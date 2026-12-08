@@ -754,6 +754,24 @@ public:
         std::uint64_t, std::uint32_t, std::span<const std::uint32_t>, TokenSampler*) { return {}; }
     // Device split of the last native step (STRIX_SERVE_SPEC_ROUND_RECEIPT); empty when it was not timed.
     [[nodiscard]] virtual std::optional<spec::RoundDeviceTimes> resident_round_device_times() const { return std::nullopt; }
+    // The backend's own single-request cycle (draft, verify and commit on the lane's runtime): the same function the
+    // engine's single-request command runs, so a lone served lane and that command share one decode loop and one
+    // lever set. The decoder calls it on the native route (DecodeRoute::native: one live greedy lane, no selection)
+    // in place of NativeLaneDecoder. `anchor` is the lane's pending id at committed `position` (the backend checks it
+    // against its own pending row); `out` receives the committed ids (1..room; the last is the next anchor).
+    // Unavailable (the default) keeps the shared native lane.
+    struct NativeCycle {
+        std::uint32_t rows = 0;      // target rows the cycle verified (1 = a plain step)
+        std::uint32_t proposed = 0;  // drafted candidates it offered
+        std::uint32_t accepted = 0;  // candidates it kept
+        double draft_ms = 0.0, verify_ms = 0.0;
+    };
+    [[nodiscard]] virtual bool native_cycle_available(std::uint32_t /*lane*/) const { return false; }
+    virtual NativeCycle native_cycle(std::uint32_t /*lane*/, std::uint32_t /*anchor*/, std::uint64_t /*position*/,
+                                     std::uint32_t /*room*/, std::span<const std::uint32_t> /*stops*/,
+                                     std::vector<std::uint32_t>& /*out*/) {
+        throw std::logic_error("cohort backend: no native cycle");
+    }
     // (Appended last.) Lane state for the shared KV home (CohortConfig::lane_home, serve/cohort_lane_store.hpp): the
     // named-session capture / restore / view of one lane. Only lane_state_supported() == true backends are asked.
     // capture_lane freezes the lane's committed rows [0, rows) and every recurrent / conv / draft piece the next row

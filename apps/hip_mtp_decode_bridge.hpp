@@ -1442,6 +1442,22 @@ struct MtpBatchSlotSetup {
     DirectLaunchDispatcher* dispatcher = nullptr;
     MtpDecodeWindowFactory make_window;
 };
+// One single-request MTP cycle: the wide copy cycle when the caller admits it (`wide` non-null; the cycle may still
+// decline), else the greedy runtime's cycle. The single-request command, the batch runner's lone slot and the served
+// lone lane (HipMtpCohortBackend::native_cycle) all decode through this one body, so a lever bound to the greedy
+// runtime or the wide copy cycle reaches every route at once.
+struct MtpNativeCycleResult {
+    HipMtpGreedyCycleResult result;
+    bool wide = false;  // the wide copy cycle ran (not an 8-row verifier window)
+};
+[[nodiscard]] inline MtpNativeCycleResult mtp_native_cycle(HipMtpGreedyRuntime& greedy, MtpWideCopyCycle* wide,
+    const HipMtpTargetHiddenTicket& pending, std::uint32_t depth, std::uint32_t budget,
+    std::span<const std::uint32_t> stops, MtpSelectionTransaction* transaction) {
+    if (wide)
+        if (auto result = wide->cycle(greedy, pending, budget, stops)) return {std::move(*result), true};
+    return {greedy.cycle(pending, depth, budget, stops, transaction), false};
+}
+
 class MtpBatchRunner {
     struct EngineCall {
         bool& active;
@@ -2098,6 +2114,21 @@ private:
         for (const auto& o : slots_) if (o.get() != &s && o->active) return false;
         return !paused_;
     }
+public:
+    // A lone slot's cycle (mtp_native_cycle): the runner's own scheduler and the served lone lane
+    // (HipMtpCohortBackend::native_cycle) run it; the caller publishes the result.
+    [[nodiscard]] MtpNativeCycleResult solo_cycle(Slot& s, std::uint32_t budget, std::span<const std::uint32_t> stops) {
+        if (!s.greedy) throw std::logic_error("batched MTP: a lone cycle needs the slot's greedy runtime");
+        const auto& m = options_.mtp;
+        auto transaction = s.request.constraint ? s.request.constraint->window_transaction() : nullptr;
+        // Sampled requests with --mtp-sample-speculation off propose no drafts (as on the single route).
+        const auto depth = s.request.sampler && !m.sample_speculation ? 0U : m.candidate_depth;
+        auto cycle = mtp_native_cycle(*s.greedy, wide_allowed(s) ? s.wide.get() : nullptr, s.pending, depth, budget,
+                                      stops, transaction.get());
+        if (cycle.wide) ++wide_cycles;
+        return cycle;
+    }
+private:
     bool run_decode_round() {
         if (startup_prefill_only_) return false;
         using clock=std::chrono::steady_clock;
@@ -2244,17 +2275,9 @@ private:
             auto& s = *live.front();
             ++stats_.solo_steps;
             try {
-                auto transaction=s.request.constraint?s.request.constraint->window_transaction():nullptr;
-                std::optional<HipMtpGreedyCycleResult> wide_result;
-                if (wide_allowed(s)) {
-                    wide_result = s.wide->cycle(*s.greedy, s.pending, budget(s), s.request.stop_tokens);
-                    if (wide_result) ++wide_cycles;
-                }
-                const bool wide_used = wide_result.has_value();
-                auto result = wide_result ? std::move(*wide_result)
-                    : s.greedy->cycle(s.pending, depth(s), budget(s), s.request.stop_tokens,transaction.get());
-                runtime_done(std::span<const HipMtpGreedyCycleResult>(&result, 1U));
-                apply(s, std::move(result), wide_used);
+                auto cycle = solo_cycle(s, budget(s), s.request.stop_tokens);
+                runtime_done(std::span<const HipMtpGreedyCycleResult>(&cycle.result, 1U));
+                apply(s, std::move(cycle.result), cycle.wide);
                 receipt_done();
             } catch(const serve::ConstraintError& e) {
                 if(s.session->health==SerialSessionHealth::poisoned || (s.window && s.window->failed()))throw;
@@ -3678,9 +3701,11 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                             }
                             const auto budget=std::min<std::uint64_t>(q.max_tokens-out.generated_tokens,UINT32_MAX);
                             auto transaction=q.constraint?q.constraint->window_transaction():nullptr;
-                            auto wide=!q.constraint && !q.sampler && wide_copy?wide_copy->cycle(greedy,pending,static_cast<std::uint32_t>(budget),q.stop_tokens):std::nullopt;
                             const auto depth=q.sampler && !m.sample_speculation?0U:m.candidate_depth;
-                            auto result=wide?std::move(*wide):greedy.cycle(pending,depth,static_cast<std::uint32_t>(budget),q.stop_tokens,transaction.get());
+                            auto cycle=mtp_native_cycle(greedy,!q.constraint && !q.sampler?wide_copy.get():nullptr,pending,depth,
+                                static_cast<std::uint32_t>(budget),q.stop_tokens,transaction.get());
+                            const bool wide=cycle.wide;
+                            auto result=std::move(cycle.result);
                             if(result.emitted_tokens.empty() && !result.selection_failure)throw std::runtime_error("MTP generation made no completed target progress");
                             if(result.selection_receipt){result.selection_receipt->publish();result.selection_receipt.reset();}
                             if(result.selection_failure.has_value()) {
@@ -4268,8 +4293,10 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             PrefixAsyncCapture::reap();
             if(session.next_position>=options.context_tokens){stop="context-capacity";break;}
             const auto budget=static_cast<std::uint32_t>(options.generate_tokens-generated.size());
-            auto wide=wide_copy?wide_copy->cycle(greedy,pending,budget,eos):std::nullopt;
-            const auto result=wide?std::move(*wide):greedy.cycle(pending,sampler && !m.sample_speculation?0U:m.candidate_depth,budget,eos);
+            auto cycle=mtp_native_cycle(greedy,wide_copy.get(),pending,sampler && !m.sample_speculation?0U:m.candidate_depth,
+                budget,eos,nullptr);
+            const bool wide=cycle.wide;
+            const auto result=std::move(cycle.result);
             if(result.emitted_tokens.empty())throw std::runtime_error("MTP generation made no completed target progress");
             publish_yarn_output([&] { generated.insert(generated.end(),result.emitted_tokens.begin(),result.emitted_tokens.end()); });
             pending=result.final_target;++cycles;proposed+=result.proposed_candidates;accepted+=result.accepted_candidates;

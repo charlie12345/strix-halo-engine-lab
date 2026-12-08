@@ -2047,6 +2047,7 @@ Removal candidates, not proven dead.
 | `STRIX_SERVE_MIXED_ROUNDS` | flag | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SERVE_MIXED_ROW_COST` | flag | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_MIXED_WINDOWS` | number | site | unclassified | `docs/engine/serving/serving.md` |
+| `STRIX_SERVE_NATIVE_CYCLE` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SERVE_OBSERVE_EXPIRY_S` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_SERVE_OLLAMA` | flag | on | unclassified | `docs/engine/serving/ollama-api.md` |
 | `STRIX_SERVE_PACK_PROMPT_CHUNKS` | flag | site | unclassified | `docs/optimizations.json` |

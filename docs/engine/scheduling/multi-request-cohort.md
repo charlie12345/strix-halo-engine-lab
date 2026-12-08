@@ -56,6 +56,17 @@ READY entries describe integration candidates. Inspect effective configuration a
 `GET /v1/capabilities` where exposed before relying on a route.
 [Session KV and precision](../../architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
 
+### One decode loop for a lone request
+
+When exactly one greedy text request is live and no prompt rides the step, the shared decoder asks the backend for
+its own single-request cycle (`CohortBackend::native_cycle`) instead of a cohort pass of one lane. The Qwen HIP
+backend runs `mtp_native_cycle` on the lane's greedy runtime: the same function the single-request command runs, on a
+runtime that slot start configures as that command does (window verifier and its controller, wide copy, context
+draft, history copy). A lever bound to that cycle therefore reaches the command and the served lone lane together.
+Sampled, selected, image and packed lanes, and every step with two or more live lanes, keep the cohort pass.
+Tokens are those of the single-request command. `STRIX_SERVE_NATIVE_CYCLE=0` (and the baseline mode) keeps the cohort
+pass for the lone lane; startup prints `qwen serve native cycle on|off`.
+
 ### Selecting speculation by live concurrency
 
 Cohort scheduling can keep independent arm costs for each number of decoding lanes.

@@ -4010,8 +4010,10 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     if (speculate && !batch_policy && !plan.decode_lanes.empty())
         spec_rows = std::min(spec_rows, decode_tokens / static_cast<std::uint32_t>(plan.decode_lanes.size()));
     const bool resident_scope = speculate && !batch_policy && live_lanes == 1U && !any_ride;
-    const bool native_scope = live_lanes == 1U && !any_ride && !(admission_first && hold_round_drafts) &&
-        resolve_decode_route(config_.decode_route, live_lanes) == DecodeRoute::native;
+    // A lone lane with nothing riding its step: the backend's own single-request cycle (native_cycle), and on the
+    // native route the shared native lane.
+    const bool lone_scope = live_lanes == 1U && !any_ride && !(admission_first && hold_round_drafts);
+    const bool native_scope = lone_scope && resolve_decode_route(config_.decode_route, live_lanes) == DecodeRoute::native;
     const auto native_rows = native_scope ? std::min(decode_tokens, backend_.rows_per_forward()) : 0U;
     bool scalar_plain_round = false;
     for (const auto id : plan.decode_lanes) {
@@ -4026,8 +4028,12 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const bool try_resident = resident_scope && (!l.sampler || config_.sampled_drafts) &&
             (!resident_escape_ || l.resident_escape.allows(l.position)) &&
             backend_.resident_draft_available(l.sampler != nullptr);
-        const bool use_native = native_scope && !l.request.selection && native_rows != 0U &&
-            (greedy || (l.sampler && l.sampler->coupled() && backend_.samples_policy_on_device(l.sampler->policy())));
+        // A backend that owns a single-request cycle runs the lone greedy lane through it on every route: the served
+        // lane and the engine's single-request command then execute one decode loop (CohortBackend::native_cycle).
+        const bool own_cycle = lone_scope && greedy && !l.request.selection && decode_tokens != 0U &&
+            backend_.native_cycle_available(id);
+        const bool use_native = own_cycle || (native_scope && !l.request.selection && native_rows != 0U &&
+            (greedy || (l.sampler && l.sampler->coupled() && backend_.samples_policy_on_device(l.sampler->policy()))));
         // The calibrated singleton can hand back to ordinary decode at a
         // commit boundary, including after a temporary change in occupancy.
         const bool scalar_floor = resident_scope && greedy && lane_speculation.arm_selector.steady_plain_floor &&
@@ -4040,8 +4046,10 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             const double s0 = now_ms();
             const std::uint64_t left = token_limit(l.request) - l.result.ids.size();
             const std::uint64_t room_pos = backend_.max_positions() - l.position;
-            const std::uint64_t window = std::max<std::uint32_t>(backend_.max_window(id), 1U);
-            const auto available = use_native ? native_rows : std::min(lane_spec_rows_, spec_rows);
+            // The own cycle bounds its window itself (its verifier's owners); only the token room limits it here.
+            const std::uint64_t window = own_cycle ? std::uint64_t{decode_tokens}
+                                                   : std::max<std::uint32_t>(backend_.max_window(id), 1U);
+            const auto available = own_cycle ? decode_tokens : use_native ? native_rows : std::min(lane_spec_rows_, spec_rows);
             auto room = static_cast<std::uint32_t>(std::min({left, room_pos, window, std::uint64_t{available}}));
             // A forced fixed depth (STRIX_SPEC_FIXED_DEPTH) turns every trim off; the acceptance cap is one of them.
             if (!use_native && !l.request.selection && spec::draft::forced_fixed_depth() == 0U)
@@ -4065,7 +4073,26 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 spec::StepRecord record{};
                 std::vector<std::uint32_t> legacy_ids;
                 std::span<const std::uint32_t> out;
-                if (use_native) {
+                if (own_cycle) {
+                    if (l.speculator && l.speculator->active()) l.speculator->suspend();
+                    try {
+                        const auto cycle = backend_.native_cycle(id, l.pending, l.position, room, l.request.stop, legacy_ids);
+                        if (cycle.rows == 0U || cycle.accepted >= cycle.rows || cycle.proposed < cycle.accepted)
+                            throw std::logic_error("cohort decoder: invalid native cycle record");
+                        record.rows = cycle.rows;
+                        record.proposed = cycle.proposed;
+                        record.accepted = cycle.accepted;
+                        record.emitted = static_cast<std::uint32_t>(legacy_ids.size());
+                        record.draft_ms = cycle.draft_ms;
+                        record.verify_ms = cycle.verify_ms;
+                        record.source = cycle.proposed != 0U ? spec::Source::model : spec::Source::serial;
+                    } catch (const std::runtime_error& ex) {
+                        done.emplace_back(&l, std::string("native cycle: ") + ex.what());
+                        continue;
+                    }
+                    out = legacy_ids;
+                    ++l.result.native_steps;
+                } else if (use_native) {
                     if (l.speculator && l.speculator->active()) l.speculator->suspend();
                     try {
                         auto* draft_policy = !l.sampler || l.sampled_drafts ? round.native_draft.get() : nullptr;

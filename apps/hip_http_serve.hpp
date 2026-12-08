@@ -696,6 +696,11 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
                                 [table](std::uint64_t id) { return table->find(id); }, lane_spec, regimes,
                                 [images](std::uint64_t id) { return images->find(id); });
     backend.keep_configured_step(tier != profile::Name::fast && tier != profile::Name::turbo);
+    // One decode loop: a lone live greedy lane runs the single-request command's cycle (mtp_native_cycle) on its
+    // slot. STRIX_SERVE_NATIVE_CYCLE=0 or the baseline mode keeps the cohort pass for it.
+    const bool native_cycle = drafts && !options.baseline && strix::envcfg::flag("STRIX_SERVE_NATIVE_CYCLE", true);
+    backend.set_native_cycle(native_cycle);
+    std::fprintf(stderr, "qwen serve native cycle %s (lone greedy lane = single-request cycle)\n", native_cycle ? "on" : "off");
     // Co-forward (STRIX_SERVE_CO_FORWARD=1, FAST / TURBO): a later prompt runs its tiled run in the step where the
     // other lanes verify, instead of a pass of its own. Off: prompts never ride (the incumbent schedule). Set before
     // cohort_config: a co-forward prompt keeps its whole tiled run (no pieces beside decoding lanes).

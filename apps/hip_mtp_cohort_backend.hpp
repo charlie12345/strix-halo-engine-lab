@@ -391,6 +391,39 @@ public:
         return regime_ != serve::CohortRegime::incumbent;
     }
 
+    // A lone live text greedy lane runs the single-request cycle (MtpBatchRunner::solo_cycle = mtp_native_cycle, the
+    // command's own loop body) on the lane's greedy runtime, which slot start configures as that command does (window
+    // verifier and its controller, wide copy, context draft, history copy). Sampled, selected, image and packed lanes
+    // keep the cohort pass. STRIX_SERVE_NATIVE_CYCLE=0 (set_native_cycle(false)) keeps the cohort pass for every lane.
+    void set_native_cycle(bool on) noexcept { native_cycle_ = on; }
+    [[nodiscard]] bool native_cycle_available(std::uint32_t lane) const override {
+        if (!native_cycle_ || packed_ || lane >= state_.size()) return false;
+        const auto& st = state_[lane];
+        if (st.open || st.sampler || st.constraint || st.selection || st.image || runner_.lane_image_bound(lane)) return false;
+        const auto& slot = runner_.lane(lane);
+        return slot.greedy && slot.pending.valid() && !slot.request.sampler && !slot.request.constraint;
+    }
+    NativeCycle native_cycle(std::uint32_t lane, std::uint32_t anchor, std::uint64_t /*position*/, std::uint32_t room,
+                             std::span<const std::uint32_t> stops, std::vector<std::uint32_t>& out) override {
+        if (!native_cycle_available(lane) || room == 0U) throw std::logic_error("cohort backend: native cycle unavailable");
+        auto& slot = runner_.lane(lane);
+        if (slot.pending.predicted_token() != anchor)
+            throw std::logic_error("cohort backend: the decoder's anchor differs from the lane's pending row");
+        const auto start = std::chrono::steady_clock::now();
+        auto cycle = runner_.solo_cycle(slot, room, stops);
+        auto& result = cycle.result;
+        if (result.emitted_tokens.empty() || result.emitted_tokens.size() > room || result.selection_failure)
+            throw std::runtime_error("cohort backend: the native cycle made no admissible progress");
+        NativeCycle record;
+        record.proposed = result.proposed_candidates;
+        record.accepted = std::min(result.accepted_candidates, result.proposed_candidates);
+        record.rows = record.proposed + 1U;
+        record.verify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        out.assign(result.emitted_tokens.begin(), result.emitted_tokens.end());
+        publish(lane, std::move(result), out.back());
+        return record;
+    }
+
     [[nodiscard]] bool device_drafts() const override { return true; }
     void propose_round(std::span<const serve::CohortProposal> lanes) override {
         guarded("propose_round", [&] {
@@ -1019,6 +1052,7 @@ private:
     std::uint32_t max_positions_;
     bool wide_verify_;
     bool full_draft_round_;
+    bool native_cycle_ = false;  // set_native_cycle (serve_http_cohort: STRIX_SERVE_NATIVE_CYCLE, default on)
     serve::CohortRegimes regimes_;
     serve::CohortRegime regime_ = serve::CohortRegime::incumbent;
     std::vector<std::uint32_t> regime_lanes_;

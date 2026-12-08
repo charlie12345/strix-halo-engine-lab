@@ -583,6 +583,106 @@ void test_resident_round_inputs() {
     }
 }
 
+// A backend that owns a single-request cycle (CohortBackend::native_cycle): the decoder runs a lone greedy lane
+// through it on the default (cohort) route, with the anchor and frontier it holds, and never with two live lanes or
+// for a sampled lane. Ids equal the serial reference on every arm; off = the cohort pass.
+class NativeCycleFixture final : public FakeBackend {
+public:
+    explicit NativeCycleFixture(bool on) : FakeBackend(2U, 8U, 23U), on_(on) {}
+    [[nodiscard]] std::uint32_t max_window(std::uint32_t) const override { return 4U; }
+    [[nodiscard]] bool native_cycle_available(std::uint32_t lane) const override {
+        return on_ && lane < lanes_ && !ctx_[lane].empty();
+    }
+    NativeCycle native_cycle(std::uint32_t lane, std::uint32_t anchor, std::uint64_t position, std::uint32_t room,
+                             std::span<const std::uint32_t> stops, std::vector<std::uint32_t>& out) override {
+        check(on_ && room >= 1U, "native cycle only when offered, with room");
+        std::uint32_t live = 0U;
+        for (const auto& c : ctx_) live += c.empty() ? 0U : 1U;
+        check(live == 1U, "native cycle only for a lone live lane");
+        auto& ctx = ctx_.at(lane);
+        check(ctx.size() == position, "native cycle consumes the committed frontier");
+        // A cycle wider than the cohort owner (wide copy): up to 6 rows, bounded only by the room.
+        const auto width = std::min(room, 6U);
+        max_width = std::max(max_width, width);
+        out.clear();
+        auto pending = anchor;
+        for (std::uint32_t i = 0; i < width; ++i) {
+            ctx.push_back(pending);
+            pending = next_id(ctx, vocab_);
+            out.push_back(pending);
+            if (std::ranges::find(stops, pending) != stops.end()) break;
+        }
+        ++cycles;
+        NativeCycle record;
+        record.proposed = width - 1U;
+        record.accepted = static_cast<std::uint32_t>(out.size()) - 1U;
+        record.rows = width;
+        return record;
+    }
+    std::uint32_t cycles = 0U, max_width = 0U;
+
+private:
+    bool on_;
+};
+
+void test_native_cycle_lone_lane() {
+    CohortConfig cfg;  // decode_route = cohort: the own cycle does not depend on the native route
+    cfg.context_draft = false;
+    CohortRequest request;
+    request.id = 1U;
+    request.prompt = {1U, 3U, 4U, 5U};
+    request.max_tokens = 29U;
+    const auto reference = solo(request, 23U);
+    {
+        NativeCycleFixture backend(true);
+        CohortDecoder decoder(backend, cfg);
+        decoder.submit(request);
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == 1U && results.front().error.empty() && results.front().ids == reference,
+              "native cycle: a lone greedy lane keeps the serial ids");
+        check(backend.cycles > 0U && results.front().native_steps == backend.cycles && backend.max_width > 4U,
+              "native cycle: the lone lane runs the backend's own cycle, wider than its cohort window");
+    }
+    {
+        NativeCycleFixture backend(true);
+        CohortDecoder decoder(backend, cfg);
+        auto second = request;
+        second.id = 2U;
+        second.prompt = {2U, 7U, 9U};
+        second.max_tokens = 17U;
+        decoder.submit(request);
+        decoder.submit(second);
+        decoder.run();
+        auto results = decoder.take_finished();
+        std::ranges::sort(results, {}, &CohortResult::id);
+        check(results.size() == 2U && results[0].error.empty() && results[1].error.empty() &&
+              results[0].ids == reference && results[1].ids == solo(second, 23U),
+              "native cycle: two live lanes keep the serial ids");
+        check(backend.forwards > 0U, "native cycle: two live lanes run the cohort pass");
+    }
+    {
+        NativeCycleFixture backend(true);
+        CohortDecoder decoder(backend, cfg);
+        auto sampled = request;
+        sampled.sampling.temperature = 0.6F;
+        decoder.submit(sampled);
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == 1U && backend.cycles == 0U, "native cycle: a sampled lane keeps the cohort pass");
+    }
+    {
+        NativeCycleFixture backend(false);
+        CohortDecoder decoder(backend, cfg);
+        decoder.submit(request);
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == 1U && results.front().error.empty() && results.front().ids == reference &&
+              backend.cycles == 0U && results.front().native_steps == 0U && backend.forwards > 0U,
+              "native cycle off: the cohort pass, same ids");
+    }
+}
+
 void test_sampled_resident_lane() {
     ResidentLaneFixture backend;
     CohortConfig cfg;
@@ -4167,6 +4267,7 @@ int main(int argc, char** argv) {
         return failures == 0 ? 0 : 1;
     }
     test_spec_round_receipt();
+    test_native_cycle_lone_lane();
     test_decode_overlap();
     test_window_overlap();
     test_lane_spec_regime();

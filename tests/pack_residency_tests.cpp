@@ -1,6 +1,7 @@
 // Residency policy of repacked weight images (include/strix/core/pack_residency.hpp): the budget rule, no
 // eviction on a cyclic layer order (the decode round), scratch fallback past the budget, epoch release.
 #include "strix/core/pack_residency.hpp"
+#include "strix/core/q8_lane_policy.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -97,12 +98,29 @@ void test_epoch_release() {
     check(!(kc == ka), "shape is part of the key");
 }
 
+// The lane form's admission (include/strix/core/q8_lane_policy.hpp): 16-row decode windows take the VOPD form,
+// 32-row and wider launches keep the lane form, the old shape rules stay, and STRIX_Q8_ROWS_LANE_MIN_ROWS=16
+// restores the lane form at 16 rows.
+void test_lane_admission() {
+    namespace lane = strix::core::q8_lane;
+    const auto admits = [](unsigned rows, std::uint32_t width, std::uint32_t outputs, unsigned min_rows = lane::kMinRows) {
+        return lane::admits(true, rows, width, outputs, min_rows, lane::kMinOutputs);
+    };
+    check(!admits(16U, 2048U, 12288U), "16-row GDN input window takes the VOPD form");
+    check(!admits(16U, 4096U, 2048U), "16-row GDN output window takes the VOPD form");
+    check(admits(32U, 2048U, 12288U) && admits(64U, 2048U, 12288U), "32-row and wider launches keep the lane form");
+    check(admits(16U, 2048U, 12288U, 16U), "MIN_ROWS=16 restores the lane form at 16 rows");
+    check(!admits(64U, 2304U, 12288U) && !admits(64U, 2048U, 1280U), "width and output rules unchanged");
+    check(!lane::admits(false, 64U, 2048U, 12288U, lane::kMinRows, lane::kMinOutputs), "STRIX_Q8_ROWS_LANE=0 disables the form");
+}
+
 } // namespace
 
 int main() {
     test_budget_rule();
     test_cyclic_schedule();
     test_epoch_release();
+    test_lane_admission();
     if (failures != 0) return EXIT_FAILURE;
     std::puts("pack_residency_tests: PASS");
     return EXIT_SUCCESS;

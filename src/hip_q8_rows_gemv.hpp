@@ -49,6 +49,7 @@
 #include "strix/decode_projection_group.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/core/pack_residency.hpp"
+#include "strix/core/q8_lane_policy.hpp"
 #include "strix/projection_role_policy.hpp"
 #include "strix/prompt_tail_plan.hpp"
 #include "core/gemv_rows.hpp"
@@ -1944,11 +1945,14 @@ inline void invalidate_lane_weights() { lane_epoch().fetch_add(1U, std::memory_o
 template <class Site> constexpr bool lane_site() {
     return Site::rows >= 16U && Site::rows % 16U == 0U && fused_fma_of<Site>();
 }
-// Even chunk counts (two steps per asm block) and at least 32 output groups (one block per group: the
-// 1280-output shared gate/up launch, 20 blocks, is slower than the VOPD kernel; STRIX_Q8_ROWS_LANE_MIN_OUTPUTS).
+// Even chunk counts (two steps per asm block), at least 32 output groups and at least 32 rows: the shared rule and
+// its measured regimes are in strix/core/q8_lane_policy.hpp (STRIX_Q8_ROWS_LANE_MIN_OUTPUTS, STRIX_Q8_ROWS_LANE_MIN_ROWS;
+// 16-row decode windows take the VOPD kernels, same bits).
 template <class Site> bool lane_admits(const Site& site) {
-    static const unsigned min_outputs = strix::env_number<unsigned>("STRIX_Q8_ROWS_LANE_MIN_OUTPUTS", 2048U);
-    return lane_enabled() && site.width % 512U == 0U && site.outputs >= min_outputs;
+    namespace lane = strix::core::q8_lane;
+    static const unsigned min_outputs = strix::env_number<unsigned>("STRIX_Q8_ROWS_LANE_MIN_OUTPUTS", lane::kMinOutputs);
+    static const unsigned min_rows = strix::env_number<unsigned>("STRIX_Q8_ROWS_LANE_MIN_ROWS", lane::kMinRows);
+    return lane::admits(lane_enabled(), Site::rows, site.width, site.outputs, min_rows, min_outputs);
 }
 struct LaneBuffer {
     void* base = nullptr;

@@ -1643,8 +1643,10 @@ Removal candidates, not proven dead.
 | `STRIX_Q8_ROWS_LANE` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_Q8_ROWS_LANE_EXP` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_Q8_ROWS_LANE_MIN_OUTPUTS` | number | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_Q8_ROWS_LANE_MIN_ROWS` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_Q8_ROWS_LANE_PREFETCH` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_Q8_ROWS_LANE_PROBE_CACHE` | number | site | diagnostic | **UNDOCUMENTED** |
+| `STRIX_Q8_ROWS_LANE_RESIDENT_MIB` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_Q8_ROWS_LANE_STAGE` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_Q8_ROWS_LANE_WAVES` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_Q8_ROWS_SHORT_K` | flag | on | exact | **UNDOCUMENTED** |

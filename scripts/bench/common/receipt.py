@@ -22,8 +22,10 @@ Each has evicted_ms and valid_<window>; --scope (default request) picks `valid`.
 duration must use request scope. Power/clock telemetry is labelled as an estimated prefill envelope.
 
 Validity (a receipt with valid=false is excluded by abab.py and its reasons are printed):
-  rc != 0; kfd evicted_ms grew inside the timed window (memory pressure moved our buffers while timing; growth
-  during model load is a warning, --evict-whole-run makes it fatal); MemAvailable fell below --min-avail-gb;
+  rc != 0 (a kit stop after the client finished, --intentional-shutdown with rc 143 = TERM or 137 = KILL after
+  the stop grace, is a teardown: valid, recorded in "teardown", 137 warns); kfd evicted_ms grew inside the timed
+  window (memory pressure moved our buffers while timing; growth during model load is a warning, --evict-whole-run
+  makes it fatal); MemAvailable fell below --min-avail-gb;
   kernel log events (amdgpu / kfd / thunderbolt / oom / reset) in the run are a warning (--strict-klog: fatal);
   --require REGEX lines missing from both streams; --reject REGEX lines present.
 """
@@ -49,11 +51,21 @@ def family_rows(text, family):
     return [m.groupdict() for m in re.finditer(FAMILY_PREFILL[family], text, re.M)]
 
 
-def process_reasons(meta):
+def teardown_class(meta):
+    """How the run ended: 'exit' (rc 0), 'term' / 'kill' (stopped by the kit after its client finished: TERM, or KILL
+    after the KIT_STOP_GRACE_S grace) or 'failed' (any other rc, or a signal the kit did not send)."""
     rc = meta.get("rc")
-    if rc == 0 or (meta.get("intentional_shutdown") and rc == 143):
+    if rc == 0:
+        return "exit"
+    if meta.get("intentional_shutdown") and rc in (143, 137):
+        return "term" if rc == 143 else "kill"
+    return "failed"
+
+
+def process_reasons(meta):
+    if teardown_class(meta) != "failed":
         return []
-    return ["rc=%s" % rc]
+    return ["rc=%s" % meta.get("rc")]
 
 
 def telemetry_reasons(rows, min_avail_gb, evictions, klog=(), sampler_error=""):
@@ -358,6 +370,9 @@ def cmd_summarize(args):
     sampler_error = read_text(os.path.join(d, "sampler.error"))
     warnings = []
     common = process_reasons(meta)
+    rec["teardown"] = teardown_class(meta)
+    if rec["teardown"] == "kill":
+        warnings.append("teardown needed KILL after the stop grace (rc=137, after the client finished)")
     if "host_preflight" in meta:
         rec["host_preflight"] = meta["host_preflight"]
         common.extend(meta["host_preflight"]["failures"])

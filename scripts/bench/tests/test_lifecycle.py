@@ -253,6 +253,54 @@ class ShellRegressions(unittest.TestCase):
         self.assertFalse(rec["valid"])
         self.assertEqual(rec["client_rc"], 1)
 
+    def client_ok(self):
+        return "--client-cmd 'printf \"{\\\"completed\\\": 1, \\\"failed\\\": 0}\" >\"$KIT_RUN_DIR/client-result.json\"'"
+
+    @unittest.skipUnless(Path("/proc/self/comm").exists(), "Linux /proc required")
+    def test_slow_teardown_after_client_is_graceful(self):
+        # TERM handler that needs 2 s (more than the old 1 s grace): the server exits 0 and the arm stays valid.
+        started = time.monotonic()
+        r = self.serve("slow", self.client_ok(), "trap 'sleep 2; exit 0' TERM; echo READY; sleep 30 & wait")
+        self.assertLess(time.monotonic() - started, 12)
+        rec = load(self.d / "out/slow/client")
+        self.assertEqual((rec["rc"], rec["teardown"]), (0, "exit"), r.stdout[-800:] + r.stderr[-800:])
+        self.assertFalse([x for x in rec["invalid_reasons"] if x.startswith("rc=")], rec["invalid_reasons"])
+
+    @unittest.skipUnless(Path("/proc/self/comm").exists(), "Linux /proc required")
+    def test_kill_after_client_is_teardown_and_early_death_is_not(self):
+        self.env["KIT_STOP_GRACE_S"] = "1"
+        r = self.serve("deaf", self.client_ok(), "trap '' TERM; echo READY; sleep 30")
+        rec = load(self.d / "out/deaf/client")
+        self.assertEqual((rec["rc"], rec["teardown"], rec["intentional_shutdown"]), (137, "kill", True),
+                         r.stdout[-800:] + r.stderr[-800:])
+        self.assertFalse([x for x in rec["invalid_reasons"] if x.startswith("rc=")], rec["invalid_reasons"])
+        # Killed while the client still ran: never a teardown.
+        self.serve("died", "--client-cmd 'sleep 1.5'", "echo READY; sleep 0.3; kill -KILL $$")
+        rec = load(self.d / "out/died/client")
+        self.assertEqual((rec["rc"], rec["teardown"]), (137, "failed"))
+        self.assertIn("rc=137", rec["invalid_reasons"])
+
+    def test_sampler_survives_unreadable_eviction_entry(self):
+        # A kfd entry that vanishes after the glob used to abort the sampler (empty arithmetic operand).
+        kfd, hw, dev, run = (self.d / n for n in ("kfd", "hw", "dev", "run"))
+        write(kfd / "4242/stats_a/evicted_ms", "7\n")
+        (kfd / "4242/stats_b/evicted_ms").mkdir(parents=True)  # readable name, failing read
+        write(kfd / "4242/stats_c/evicted_ms", "garbage\n")
+        for name, value in (("power1_average", "1"), ("freq1_input", "2"), ("temp1_input", "3")):
+            write(hw / name, value + "\n")
+        write(dev / "gpu_busy_percent", "4\n")
+        write(dev / "mem_info_gtt_used", "5\n")
+        write(run / "pid", "4242\n")
+        self.env["KIT_KFD_PROC"] = kfd.as_posix()
+        q = " ".join(shlex.quote(x.as_posix()) for x in (run, hw, dev))
+        script = (r'source scripts/bench/common/runlib.sh; set -- %s; '
+                  r'bash -c "$(declare -f kit_sample_loop); kit_sample_loop \"\$@\"" s "$1" amd "$2" "$3" '
+                  r'>"$1/samples.tsv" & p=$!; sleep 0.6; kill $p; wait $p; true')
+        r = self.bash(script % q)
+        rows = receipt.samples(run / "samples.tsv")
+        self.assertGreaterEqual(len(rows), 2, r.stderr[-800:])
+        self.assertEqual(rows[-1][8], 7)
+
     def test_readiness_and_warmup_share_deadline(self):
         self.env["KIT_BUDGET"] = "19"
         started = time.monotonic()

@@ -75,15 +75,23 @@ cleanup() {
     ((cleaned)) && return
     cleaned=1
     [[ -z $client_pid ]] || kit_stop_group "$client_pid"
+    local peer_stop='' grace=${KIT_STOP_GRACE_S:-10}
+    if [[ -n $ppid_ ]]; then
+        # Only the timeout group recorded by this run1 belongs to us. The remote
+        # wrapper remains alive to record the actual status and sampler failures.
+        # The peer stops with the same graceful kit_stop_group, concurrently with the local server.
+        timeout -k 1 $((grace + 4)) ssh -n -o BatchMode=yes -o ConnectTimeout=2 "$KIT_PEER" \
+            "cd $(printf %q "$(kit_peer_root)") && p=\$(cat $(printf %q "$peer_run_dir/pid") 2>/dev/null); if test -n \"\$p\" && kill -0 \"\$p\" 2>/dev/null; then touch $(printf %q "$peer_run_dir/intentional-shutdown"); KIT_STOP_GRACE_S=$grace bash -c '. scripts/bench/common/runlib.sh && kit_stop_group \"\$1\"' stop \"\$p\"; fi" >/dev/null 2>&1 &
+        peer_stop=$!
+    fi
     if [[ -n $spid ]]; then
+        # Alive at cleanup = stopped by the kit after the client phase (a receipt is written only on that path),
+        # so a TERM (143) or a KILL after the grace (137) is a teardown, not a failed run.
         kill -0 "$spid" 2>/dev/null && intentional=1
         kit_stop_group "$spid"; server_rc=$KIT_STOP_RC
     fi
     if [[ -n $ppid_ ]]; then
-        # Only the timeout group recorded by this run1 belongs to us. The remote
-        # wrapper remains alive to record the actual status and sampler failures.
-        timeout -k 1 3 ssh -n -o BatchMode=yes -o ConnectTimeout=2 "$KIT_PEER" \
-            "p=\$(cat $(printf %q "$peer_run_dir/pid") 2>/dev/null); if test -n \"\$p\" && kill -0 \"\$p\" 2>/dev/null; then touch $(printf %q "$peer_run_dir/intentional-shutdown"); kill -TERM \"\$p\"; sleep 1; kill -KILL -- -\"\$p\" 2>/dev/null || true; fi" >/dev/null 2>&1 || true
+        wait "$peer_stop" 2>/dev/null || true
         for ((j=0; j<20; j++)); do kill -0 "$ppid_" 2>/dev/null || break; sleep 0.1; done
         kit_stop_group "$ppid_"
     fi

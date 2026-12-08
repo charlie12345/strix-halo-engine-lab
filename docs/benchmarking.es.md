@@ -27,7 +27,7 @@ Cada directorio de ejecución guarda `cmd.txt`, `stdout`, `stdout.ts`, `stderr`,
 
 **Validez** (una ejecución que falla cualquier comprobación se lista con sus motivos y queda fuera de todas las medianas):
 
-- el código de salida no es 0;
+- el código de salida no es 0, salvo un servidor que el kit paró después de terminar su cliente: el kit envía TERM, espera hasta `KIT_STOP_GRACE_S` (10 s por defecto, dentro del presupuesto del ticket) y luego KILL; esa ejecución registra `teardown` = `term` o `kill` (este con un aviso) y sigue siendo válida, mientras que un servidor que murió antes es un fallo;
 - el `evicted_ms` de kfd de los procesos de la ejecución creció dentro de la ventana medida. Si crece durante la carga del modelo solo es un aviso; `--evict-whole-run` lo vuelve fatal, como hacen los kits de decodificación;
 - `MemAvailable` bajó de `KIT_MIN_AVAIL_GB` (2 por defecto);
 - faltan líneas `--require` o aparecen líneas `--reject` (por defecto: `what()`, `timed out` y `declined` fuera de las líneas de política de caché).

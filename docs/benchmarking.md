@@ -27,7 +27,7 @@ Every run directory holds `cmd.txt`, `stdout`, `stdout.ts`, `stderr`, `stderr.ts
 
 **Validity** (a run that fails any check is listed with its reasons and left out of every median):
 
-- the exit code is not 0;
+- the exit code is not 0, except a server the kit stopped after its client finished: the kit sends TERM, waits up to `KIT_STOP_GRACE_S` (default 10 s, within the ticket budget) and then KILLs; such a run records `teardown` = `term` or `kill` (the latter with a warning) and stays valid, while a server that died earlier is a failure;
 - kfd `evicted_ms` of the run's processes grew inside the timed window. Growth during model load is only a warning; `--evict-whole-run` makes it fatal, as the decode kits do;
 - `MemAvailable` fell below `KIT_MIN_AVAIL_GB` (default 2);
 - `--require` lines are missing, or `--reject` lines are present (defaults: `what()`, `timed out`, and `declined` outside cache-policy lines).
@@ -101,7 +101,7 @@ and prompt formats.
 
 Vision scores are synthetic-image word-matching heuristics, not a general image-understanding accuracy measure. ABAB comparisons require an explicit `--base ARM` within a comparable workload group.
 
-Served runs share the ticket deadline and require both ranks, telemetry and completed requests to pass. Custom clients must write `KIT_RUN_DIR/client-result.json` with positive `completed` and zero `failed`, and exit successfully. Intentional TERM shutdown is recorded separately from server failure. Missing prefill timings remain unqualified; request latency is a separate metric.
+Served runs share the ticket deadline and require both ranks, telemetry and completed requests to pass. Custom clients must write `KIT_RUN_DIR/client-result.json` with positive `completed` and zero `failed`, and exit successfully. Intentional shutdown (TERM, or KILL after the stop grace) is recorded separately from server failure. Missing prefill timings remain unqualified; request latency is a separate metric.
 
 TURBO ablations are provisional experiments, not qualification evidence. `no-gdn_chunk` removes the dependent GDN gates as well as the chunk kernel. Groups after the first have a default anchor but no full-bundle anchor; do not claim marginal gains under drift without adding an `all` anchor and rotating arm order. Pending manifest rows are inspection-only until their adapters and qualification gates exist.
 

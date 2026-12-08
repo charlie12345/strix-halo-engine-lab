@@ -2,6 +2,7 @@
 #include "strix/compact_stage_images.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include "strix/spec/verify/compiled_speculative_verify.hpp"
+#include "strix/indexed_attention_workspace.hpp"
 #include "strix/known_prefill_limits.hpp"
 #include "../src/hip_gdn_identity.hpp"
 
@@ -848,6 +849,42 @@ void known_prefix_prefill_tests(const strix::ModelContract& model) {
         strix::KnownPrefillRequest request;request.compact_prefill_storage_built=true;request.logical_rows=16;request.r2_shared_expert=true;request.r2_gdn=true;request.r2_gdn_f32_gates=true;
         request.workspace_budget_bytes=UINT64_MAX;request.host_metadata_payload_budget_bytes=UINT64_MAX;
         const auto good=strix::compile_known_prefix_prefill(model,f.source.serial,f.source.manifest,f.source.access,request);
+        {
+            // AT-233: the decode split-K extent ends each serial QSA row workspace; packed prefill rows drop it, so
+            // the T-row arena equals the split-off one and the extent is never replicated T times.
+            strix::ExecutionBufferRequest buffers;
+            buffers.q4k_a8g32_gate_up=buffers.grouped_exact_q51_down=buffers.q51_slot_parallel_down=true;
+            buffers.qsa_split_partials=true;
+            auto split=f.source.serial;
+            split.arena=strix::build_serial_execution_arena_plan(model,buffers,split.execution,split.io);
+            split.qsa_split_partials=true;
+            const auto extent=strix::qsa_split_partials_bytes(model,256);
+            const auto qsa_bytes=[](const strix::ExecutionArenaPlan& arena) {
+                std::uint64_t bytes=0;
+                for(const auto& a:arena.allocations)
+                    if(a.use.buffer.buffer_class==strix::ExecutionBufferClass::indexed_attention_workspace) bytes=a.bytes;
+                return bytes;
+            };
+            expect(extent!=0U&&qsa_bytes(split.arena)==qsa_bytes(f.source.serial.arena)+extent,
+                "split-K serial QSA row workspace holds the partial extent at its tail");
+            const auto trimmed=strix::compile_known_prefix_prefill(model,split,f.source.manifest,f.source.access,request);
+            strix::validate_compiled_known_prefix_prefill(trimmed,split);
+            expect(trimmed.qsa_split_partials_trim==extent&&good.qsa_split_partials_trim==0U,
+                "split-K trim is the extent with split-K and zero without");
+            expect(qsa_bytes(trimmed.arena.row_view.front())==qsa_bytes(good.arena.row_view.front())&&
+                trimmed.arena.physical.total_bytes==good.arena.physical.total_bytes,
+                "packed T rows keep the split-off QSA bytes: no T-fold extent");
+            auto bad=trimmed;bad.qsa_split_partials_trim=0U;bool rejected=false;
+            try {strix::validate_compiled_known_prefix_prefill(bad,split);} catch(const std::exception&) {rejected=true;}
+            expect(rejected,"a split-K serial plan without the prefill trim is rejected");
+            rejected=false;
+            try {strix::validate_compiled_known_prefix_prefill(trimmed,f.source.serial);} catch(const std::exception&) {rejected=true;}
+            expect(rejected,"a prefill trim over a split-off serial plan is rejected");
+            auto tight=request;tight.workspace_budget_bytes=good.arena.physical.total_bytes;
+            const auto fits=strix::compile_known_prefix_prefill(model,split,f.source.manifest,f.source.access,tight);
+            expect(fits.arena.physical.total_bytes==good.arena.physical.total_bytes,
+                "split-K admits under the split-off prefill budget");
+        }
         for(unsigned fault=0;fault<6;++fault) {
             auto bad=good;
             if(fault==0) bad.logical_rows=8;

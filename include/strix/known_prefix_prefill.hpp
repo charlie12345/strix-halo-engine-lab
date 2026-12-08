@@ -49,6 +49,9 @@ struct CompiledKnownPrefixPrefill {
     bool terminal_logits_arena=false;
     std::uint64_t compact_qsa_output_savings=0;
     std::uint64_t compact_qsa_input_savings=0;
+    // Decode split-K partial extent removed from every packed indexed-attention row (0 when the serial plan has
+    // none). Prefill rows never run the verify-window split and are >= 16 rows, so they keep the split-off bytes.
+    std::uint64_t qsa_split_partials_trim=0;
     // Closed selection/format contract only. Its row plans are never relabelled
     // as a T-row window or executed as complete eight-row forwards.
     CompiledKnownPrefixWindow tile8;

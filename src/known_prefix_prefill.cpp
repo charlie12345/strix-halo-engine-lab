@@ -175,6 +175,9 @@ CompiledKnownPrefixPrefill compile_known_prefix_prefill(const ModelContract& mod
         plan.compact_qsa_output_savings = full.total_bytes - output.total_bytes;
         plan.compact_qsa_input_savings = compact_qsa_input_savings(model, compact_output, input_admission);
     }
+    // AT-233: the decode split-K extent (tail of the serial row workspace, execution_buffers.cpp) serves one-row
+    // decode and the 2/4/8-row verify windows only. Packed prefill rows drop it and keep the split-off row bytes.
+    if (serial.qsa_split_partials) plan.qsa_split_partials_trim = qsa_split_partials_bytes(model, 256);
     static const char* const dump=::strix::levers::process_raw("STRIX_QRTX_STEP_DUMP"); // R2-13: read once
     plan.terminal_logits_arena=request.exact_memory && !serial.device_graph_inputs &&
         request.output_policy!=KnownWindowOutputPolicy::all_rows && (!dump || !*dump) &&
@@ -182,13 +185,14 @@ CompiledKnownPrefixPrefill compile_known_prefix_prefill(const ModelContract& mod
     // Every stripe/interval scales uniformly from the closed eight-row arena.
     // Its offsets are multiples of eight alignments, including odd T shapes.
     require(plan.tile8.arena.physical.total_bytes%8U==0U,"known prefill tile arena cannot be uniformly scaled");
-    if(!plan.external_qsa_score_bytes && !plan.terminal_logits_arena) {
+    if(!plan.external_qsa_score_bytes && !plan.terminal_logits_arena && !plan.qsa_split_partials_trim) {
         const auto uniform=multiply(plan.tile8.arena.physical.total_bytes/8U,request.logical_rows);
         if(uniform>request.workspace_budget_bytes)
             workspace_budget_exceeded(request,plan.tile8.arena,uniform,0U,false,"eight-row tile scaled to T");
     }
     plan.arena=build_known_prefill_arena(serial.arena,serial.arena.alignment,request.logical_rows,
-        plan.external_qsa_score_bytes,plan.terminal_logits_arena,true,add(plan.compact_qsa_output_savings,plan.compact_qsa_input_savings));
+        plan.external_qsa_score_bytes,plan.terminal_logits_arena,true,
+        add(add(plan.compact_qsa_output_savings,plan.compact_qsa_input_savings),plan.qsa_split_partials_trim));
     if(plan.arena.physical.total_bytes>request.workspace_budget_bytes)
         workspace_budget_exceeded(request,plan.arena,plan.arena.physical.total_bytes,plan.external_qsa_score_bytes,
             plan.terminal_logits_arena,"packed T-row arena");
@@ -227,7 +231,8 @@ void validate_compiled_known_prefix_prefill(const CompiledKnownPrefixPrefill& pl
         plan.compact_qsa_output_savings % serial.arena.alignment == 0), "compact QSA output admission differs");
     require(!plan.compact_qsa_input_savings || (plan.external_qsa_score_bytes &&
         plan.compact_qsa_input_savings % serial.arena.alignment == 0), "compact QSA input admission differs");
-    const auto image_savings=add(plan.compact_qsa_output_savings,plan.compact_qsa_input_savings);
+    require((plan.qsa_split_partials_trim!=0)==serial.qsa_split_partials,"known prefill split-K extent trim differs");
+    const auto image_savings=add(add(plan.compact_qsa_output_savings,plan.compact_qsa_input_savings),plan.qsa_split_partials_trim);
     const auto expected=build_known_prefill_arena(serial.arena,serial.arena.alignment,plan.logical_rows,
         plan.external_qsa_score_bytes,plan.terminal_logits_arena,false,image_savings);
     require(plan.exact_grouped_moe==grouped_moe_workspace(plan,serial,expected.physical) &&
@@ -254,7 +259,7 @@ void validate_compiled_known_prefix_prefill(const CompiledKnownPrefixPrefill& pl
         const auto* original=find_arena_allocation(serial.arena,a.use);
         require(original!=nullptr,"known prefill lost source allocation");
         auto bytes=original->bytes;
-        if(plan.external_qsa_score_bytes && a.use.buffer.buffer_class==ExecutionBufferClass::indexed_attention_workspace)
+        if((plan.external_qsa_score_bytes || image_savings) && a.use.buffer.buffer_class==ExecutionBufferClass::indexed_attention_workspace)
             bytes-=(plan.external_qsa_score_bytes+serial.arena.alignment-1)/serial.arena.alignment*serial.arena.alignment + image_savings;
         row_bytes.push_back(bytes);
     }

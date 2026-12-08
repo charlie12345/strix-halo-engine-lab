@@ -427,6 +427,7 @@ CompiledSerialExecution compile_serial_execution(
         throw std::invalid_argument("device graph topology requires explicit graph-safe C1 selection");
     }
     compiled.device_graph_inputs = binding_request.device_graph_inputs;
+    compiled.qsa_split_partials = buffer_request.qsa_split_partials;
     compiled.logical_rows =
         binding_request.logical_rows;
     compiled.request_concurrency =

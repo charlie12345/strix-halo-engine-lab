@@ -4,6 +4,7 @@
 // duplex stream for frames and ACKs. Frame and execution order come from regime.hpp.
 // Wire v4 adds [43] boundary and [44] StageMap FNV-1a. A two-rank map with one stage per rank uses wire v3.
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -148,6 +149,10 @@ inline StageMap balance_map(std::span<const double> layer_ms, double tail_ms, st
 struct StageLayerCost {
     double ms_per_row = 0.0;
     double ms_per_pair = 0.0;
+    // Share of the layer's row / pair cost that runs before its half-layer seam (the attention sub-block), in [0, 1].
+    // 0.5 prices a half cut as half of its layer (the incumbent rule when the engine has not measured the split).
+    double first_half_row_share = 0.5;
+    double first_half_pair_share = 0.5;
 };
 // Costs of a layer pipeline per (stage, window) step, so the cuts follow the event model (regime.hpp
 // interleaved_steps_wall_ms: fill, drain, two-slot pipes, rank loads) instead of the slowest stage alone: the per-layer
@@ -164,7 +169,8 @@ struct StageCostModel {
 };
 
 // Predicted wall of `map` for a prompt of `rows` in windows of `chunk` rows (the last window holds the remainder).
-// A half cut splits its layer's cost in two. +inf for a shape the event model refuses.
+// A half cut splits its layer's cost at the layer's first-half shares (0.5: in two). +inf for a shape the event model
+// refuses.
 [[nodiscard]] inline double stage_map_wall_ms(const StageMap& map, const StageCostModel& model, std::uint64_t rows,
     std::uint32_t chunk, std::uint32_t group = stage_group_chunks) {
     const auto layers = static_cast<std::uint32_t>(model.layers.size());
@@ -175,8 +181,13 @@ struct StageCostModel {
     // Prefix sums in half-layer units: a stage [a, b) costs row_ms[b] - row_ms[a] per row, pair_ms[b] - pair_ms[a] per pair.
     std::vector<double> row_ms(2U * layers + 1U, 0.0), pair_ms(2U * layers + 1U, 0.0);
     for (std::uint32_t unit = 0; unit < 2U * layers; ++unit) {
-        row_ms[unit + 1U] = row_ms[unit] + model.layers[unit / 2U].ms_per_row / 2.0;
-        pair_ms[unit + 1U] = pair_ms[unit] + model.layers[unit / 2U].ms_per_pair / 2.0;
+        const auto& layer = model.layers[unit / 2U];
+        const bool first = unit % 2U == 0U;
+        if (!(layer.first_half_row_share >= 0.0 && layer.first_half_row_share <= 1.0) ||
+            !(layer.first_half_pair_share >= 0.0 && layer.first_half_pair_share <= 1.0))
+            throw std::invalid_argument("pair stage cost: a first-half share lies outside [0, 1]");
+        row_ms[unit + 1U] = row_ms[unit] + layer.ms_per_row * (first ? layer.first_half_row_share : 1.0 - layer.first_half_row_share);
+        pair_ms[unit + 1U] = pair_ms[unit] + layer.ms_per_pair * (first ? layer.first_half_pair_share : 1.0 - layer.first_half_pair_share);
     }
     const std::uint64_t chunks = rows / chunk + (rows % chunk != 0U);
     const auto window = [&](std::uint64_t c) { return std::min<std::uint64_t>(chunk, rows - c * chunk); };
@@ -194,41 +205,58 @@ struct StageCostModel {
     return interleaved_steps_wall_ms(chunks, map.virtual_stages(), step, hop, model.one_link, group, map.world);
 }
 
-// Whole-layer cuts of world*v stages (each at least `min_layers` layers, every inner cut `legal`) with the smallest
-// stage_map_wall_ms. Exhaustive while the candidate count stays within `budget` (ties keep the earliest cuts); above it,
-// a descent from the balance_map cuts that moves one inner cut by one layer at a time while the wall drops.
+// The half-cut rule of an engine without half cuts (one named type, so the half search instantiates its whole-layer
+// seed once).
+struct NoHalfCut {
+    constexpr bool operator()(std::uint32_t) const noexcept { return false; }
+};
+
+// Cuts of world*v stages (each at least `min_layers` layers, every inner cut legal) with the smallest
+// stage_map_wall_ms, searched in half-layer units: a whole cut at layer c where `legal(c)`, a half cut inside layer c
+// (after its first sub-block, StageCut{c, true}) where `legal_half(c)`. Exhaustive while the candidate count stays
+// within `budget` (ties keep the earliest cuts); above it, a descent from the balance_map cuts that moves one inner cut
+// by one layer (and, where half cuts are legal, by half a layer) at a time while the wall drops. With no legal half cut
+// the candidates, their order and the result are those of the whole-layer search.
 // Scheduling only: every layer still sees the same windows in prompt order, so the bits do not depend on the map.
-template <class Legal>
-[[nodiscard]] StageMap balance_map_wall(const StageCostModel& model, std::uint64_t rows, std::uint32_t chunk, std::uint32_t v,
-    Legal&& legal, std::uint32_t min_layers = 4U, unsigned world = 2U, std::uint64_t budget = std::uint64_t{1} << 16U) {
+template <class Legal, class LegalHalf>
+[[nodiscard]] StageMap balance_map_wall_halves(const StageCostModel& model, std::uint64_t rows, std::uint32_t chunk,
+    std::uint32_t v, Legal&& legal, LegalHalf&& legal_half, std::uint32_t min_layers = 4U, unsigned world = 2U,
+    std::uint64_t budget = std::uint64_t{1} << 16U) {
     const auto layers = static_cast<std::uint32_t>(model.layers.size());
     const std::uint32_t least = std::max(min_layers, 1U);
     if (world < 2U || v == 0U || static_cast<std::uint64_t>(world) * v * least > layers)
         throw std::invalid_argument("pair stage map: invalid world or more stages than layers");
     const std::uint32_t stages = world * v;
+    const std::uint32_t units = 2U * layers, span = 2U * least;
+    const auto cut_of = [](std::uint32_t unit) { return StageCut(unit / 2U, unit % 2U != 0U); };
+    const auto legal_unit = [&](std::uint32_t unit) {
+        return unit % 2U == 0U ? static_cast<bool>(legal(unit / 2U)) : static_cast<bool>(legal_half(unit / 2U));
+    };
+    // Sizes in std::size_t: stages <= layers (checked above), so stages + 1 never wraps and the last index exists.
+    const std::size_t count = static_cast<std::size_t>(stages) + 1U;
     StageMap map;
     map.world = world;
-    map.cuts.assign(stages + 1U, StageCut(0U));
-    map.cuts.back() = StageCut(layers);
+    map.cuts.assign(count, StageCut(0U));
+    map.cuts[count - 1U] = StageCut(layers);
     const auto wall_of = [&](const std::vector<std::uint32_t>& cuts) {
-        for (std::uint32_t k = 1; k < stages; ++k) map.cuts[k] = StageCut(cuts[k]);
+        for (std::uint32_t k = 1; k < stages; ++k) map.cuts[k] = cut_of(cuts[k]);
         return stage_map_wall_ms(map, model, rows, chunk);
     };
-    // ways[k][e]: candidate cut sequences for stages k.. when stage k starts at layer e (saturating).
-    std::vector<std::vector<double>> ways(stages + 1U, std::vector<double>(layers + 1U, 0.0));
-    ways[stages][layers] = 1.0;
+    // ways[k][e]: candidate cut sequences for stages k.. when stage k starts at unit e (saturating).
+    std::vector<std::vector<double>> ways(count, std::vector<double>(static_cast<std::size_t>(units) + 1U, 0.0));
+    ways[stages][units] = 1.0;
     for (std::uint32_t k = stages; k-- > 0U;)
-        for (std::uint32_t e = 0; e <= layers; ++e) {
-            if (k != 0U && (e == 0U || !legal(e))) continue;
+        for (std::uint32_t e = 0; e <= units; ++e) {
+            if (k != 0U && (e == 0U || !legal_unit(e))) continue;
             if (k == 0U && e != 0U) continue;
             double total = 0.0;
-            for (std::uint32_t f = e + least; f <= layers; ++f)
-                if ((k + 1U == stages) == (f == layers)) total += ways[k + 1U][f];
+            for (std::uint32_t f = e + span; f <= units; ++f)
+                if ((k + 1U == stages) == (f == units)) total += ways[k + 1U][f];
             ways[k][e] = std::min(total, 1e18);
         }
     if (ways[0][0] == 0.0) throw std::invalid_argument("pair stage map: no legal cuts");
-    std::vector<std::uint32_t> cuts(stages + 1U, 0U), best;
-    cuts.back() = layers;
+    std::vector<std::uint32_t> cuts(count, 0U), best;
+    cuts[count - 1U] = units;
     double best_ms = std::numeric_limits<double>::infinity();
     const auto offer = [&](const std::vector<std::uint32_t>& candidate) {
         const double ms = wall_of(candidate);
@@ -239,32 +267,40 @@ template <class Legal>
         // Depth-first in ascending cut order: the first of equal walls (the earliest cuts) is kept.
         const std::function<void(std::uint32_t)> visit = [&](std::uint32_t k) {
             if (k == stages) { offer(cuts); return; }
-            for (std::uint32_t f = cuts[k - 1U] + least; f + least * (stages - k) <= layers; ++f)
+            for (std::uint32_t f = cuts[k - 1U] + span; f + span * (stages - k) <= units; ++f)
                 if (ways[k][f] > 0.0) { cuts[k] = f; visit(k + 1U); }
         };
         visit(1U);
     } else {
-        // Seed: the slowest-stage balance of one average window (balance_map), or the uniform cuts when that seed
-        // leaves a stage under `min_layers`; then single-cut moves while the wall drops.
+        // Seed: with a legal half cut, the best whole-layer map (this search without half cuts), so the result is never
+        // slower than the whole-layer search. Else the slowest-stage balance of one average window (balance_map, whole
+        // cuts), or the uniform cuts when that seed leaves a stage under `min_layers`. Then single-cut moves while the
+        // wall drops.
+        bool halves = false;
+        for (std::uint32_t l = 0; l < layers && !halves; ++l) halves = static_cast<bool>(legal_half(l));
+        if (halves) {
+            const auto whole = balance_map_wall_halves(model, rows, chunk, v, legal, NoHalfCut{}, min_layers, world, budget);
+            for (std::uint32_t k = 0; k <= stages; ++k) cuts[k] = static_cast<std::uint32_t>(whole.cuts[k].units());
+        } else {
         std::vector<double> weight(layers);
         const auto window = static_cast<double>(std::min<std::uint64_t>(chunk, rows));
         const double past = static_cast<double>(rows) / 2.0;
         for (std::uint32_t l = 0; l < layers; ++l)
             weight[l] = (model.layers[l].ms_per_row + model.layers[l].ms_per_pair * past) * window;
         auto seed = balance_map(weight, model.tail_ms, v, std::function<bool(std::uint32_t)>(legal), world);
-        for (std::uint32_t k = 0; k <= stages; ++k) cuts[k] = seed.cuts[k].layer;
+        for (std::uint32_t k = 0; k <= stages; ++k) cuts[k] = static_cast<std::uint32_t>(seed.cuts[k].units());
         bool feasible = true;
         for (std::uint32_t k = 1; k <= stages; ++k)
-            feasible = feasible && cuts[k] >= cuts[k - 1U] + least && (k == stages || ways[k][cuts[k]] > 0.0);
+            feasible = feasible && cuts[k] >= cuts[k - 1U] + span && (k == stages || ways[k][cuts[k]] > 0.0);
         if (!feasible) {
             // The balance seed leaves a stage under `min_layers` or uses an illegal cut: take, cut by cut, the legal
-            // layer nearest the uniform target from which the remaining stages still complete (ways > 0). Equals the
+            // unit nearest the uniform target from which the remaining stages still complete (ways > 0). Equals the
             // uniform cuts whenever those are legal; never refuses a shape that has a legal map (ways[0][0] > 0).
             const auto uniform = uniform_stage_map(layers, v, world);
             for (std::uint32_t k = 1; k < stages; ++k) {
-                const std::uint32_t target = uniform.cuts[k].layer;
+                const auto target = static_cast<std::uint32_t>(uniform.cuts[k].units());
                 std::uint32_t pick = 0U;
-                for (std::uint32_t f = cuts[k - 1U] + least; f + least * (stages - k) <= layers; ++f)
+                for (std::uint32_t f = cuts[k - 1U] + span; f + span * (stages - k) <= units; ++f)
                     if (ways[k][f] > 0.0 && (pick == 0U || (f > target ? f - target : target - f) <
                                                            (pick > target ? pick - target : target - pick)))
                         pick = f;
@@ -272,34 +308,89 @@ template <class Legal>
                 cuts[k] = pick;
             }
         }
+        }
         offer(cuts);
         for (bool improved = true; improved;) {
             improved = false;
             auto from = best;
             for (std::uint32_t k = 1; k < stages; ++k)
-                for (const int step : {-1, 1}) {
+                for (const int step : {-2, -1, 1, 2}) {   // units: -1 / +1 reach a half cut (or leave one)
                     auto candidate = from;
                     candidate[k] = static_cast<std::uint32_t>(static_cast<int>(candidate[k]) + step);
-                    if (candidate[k] < candidate[k - 1U] + least || candidate[k] + least > candidate[k + 1U] || !legal(candidate[k])) continue;
+                    if (candidate[k] < candidate[k - 1U] + span || candidate[k] + span > candidate[k + 1U] ||
+                        !legal_unit(candidate[k]))
+                        continue;
                     improved |= offer(candidate);
                 }
         }
     }
     if (best.empty()) throw std::invalid_argument("pair stage map: no candidate completes the event model");
-    for (std::uint32_t k = 1; k < stages; ++k) map.cuts[k] = StageCut(best[k]);
+    for (std::uint32_t k = 1; k < stages; ++k) map.cuts[k] = cut_of(best[k]);
     map.validate(layers);
     return map;
 }
 
+// Whole-layer cuts only (`legal(layer)` is the engine's cut rule): balance_map_wall_halves with no legal half cut.
+template <class Legal>
+[[nodiscard]] StageMap balance_map_wall(const StageCostModel& model, std::uint64_t rows, std::uint32_t chunk, std::uint32_t v,
+    Legal&& legal, std::uint32_t min_layers = 4U, unsigned world = 2U, std::uint64_t budget = std::uint64_t{1} << 16U) {
+    return balance_map_wall_halves(model, rows, chunk, v, legal, NoHalfCut{}, min_layers, world, budget);
+}
+
 // Default stage map from engine costs: the default_stage_map v rule (v = 1 for one window, stages of at least
-// `min_layers`), cuts by balance_map_wall for this prompt and window.
+// `min_layers`), cuts by balance_map_wall for this prompt and window. `legal_half(layer)` (empty: none) admits a half
+// cut inside that layer; give it only with measured first-half shares in `model` (an unmeasured split prices a half
+// cut as half of its layer).
 [[nodiscard]] inline StageMap default_stage_map(const StageCostModel& model, std::uint64_t rows, std::uint32_t chunk,
-    std::uint32_t v = 3U, std::uint32_t min_layers = 4U, unsigned world = 2U, std::uint64_t max_windows = 0U) {
+    std::uint32_t v = 3U, std::uint32_t min_layers = 4U, unsigned world = 2U, std::uint64_t max_windows = 0U,
+    const std::function<bool(std::uint32_t)>& legal_half = {}) {
     const auto layers = static_cast<std::uint32_t>(model.layers.size());
     const std::uint64_t windows = chunk == 0U ? 1U : rows / chunk + (rows % chunk != 0U);
     const auto shape = default_stage_map(layers, windows, v, min_layers, world, max_windows);
     if (shape.virtual_stages() <= 1U) return shape;
-    return balance_map_wall(model, rows, chunk, shape.virtual_stages(), [](std::uint32_t) { return true; }, min_layers, world);
+    if (!legal_half)
+        return balance_map_wall(model, rows, chunk, shape.virtual_stages(), [](std::uint32_t) { return true; }, min_layers, world);
+    return balance_map_wall_halves(model, rows, chunk, shape.virtual_stages(), [](std::uint32_t) { return true; },
+        legal_half, min_layers, world);
+}
+
+// Stage costs from an engine's measured per-layer prefill costs (calibration data, never compiled constants):
+// `ms_per_row[l]` per window row of layer l, `first_half_ms_per_row[l]` its part before the half-layer seam (empty: no
+// measured split, half cuts priced at half), `ms_per_pair[l]` per causal query/key pair (empty: none), the terminal
+// head per row of the last window, and the measured frame hop (latency + per row).
+[[nodiscard]] inline StageCostModel stage_cost_from_layers(std::span<const double> ms_per_row,
+    std::span<const double> first_half_ms_per_row, std::span<const double> ms_per_pair, double tail_ms,
+    double hop_latency_ms, double hop_ms_per_row, bool one_link = false) {
+    const auto finite = [](double value) { return std::isfinite(value) && value >= 0.0; };
+    if (ms_per_row.empty()) throw std::invalid_argument("pair stage cost: no layer costs");
+    if ((!first_half_ms_per_row.empty() && first_half_ms_per_row.size() != ms_per_row.size()) ||
+        (!ms_per_pair.empty() && ms_per_pair.size() != ms_per_row.size()))
+        throw std::invalid_argument("pair stage cost: sub-block or pair costs differ from the layer count");
+    if (!finite(tail_ms) || !finite(hop_latency_ms) || !finite(hop_ms_per_row))
+        throw std::invalid_argument("pair stage cost: tail and hop costs must be finite and nonnegative");
+    StageCostModel model;
+    model.layers.resize(ms_per_row.size());
+    for (std::size_t l = 0; l < ms_per_row.size(); ++l) {
+        auto& layer = model.layers[l];
+        layer.ms_per_row = ms_per_row[l];
+        if (!finite(layer.ms_per_row)) throw std::invalid_argument("pair stage cost: layer costs must be finite and nonnegative");
+        if (!ms_per_pair.empty()) {
+            layer.ms_per_pair = ms_per_pair[l];
+            if (!finite(layer.ms_per_pair)) throw std::invalid_argument("pair stage cost: pair costs must be finite and nonnegative");
+            layer.first_half_pair_share = 1.0;   // causal pairs are attention work, before the half seam
+        }
+        if (!first_half_ms_per_row.empty()) {
+            const double first = first_half_ms_per_row[l];
+            if (!finite(first) || first > layer.ms_per_row)
+                throw std::invalid_argument("pair stage cost: a first sub-block costs more than its layer");
+            layer.first_half_row_share = layer.ms_per_row > 0.0 ? first / layer.ms_per_row : 0.5;
+        }
+    }
+    model.tail_ms = tail_ms;
+    model.hop_latency_ms = hop_latency_ms;
+    model.hop_ms_per_row = hop_ms_per_row;
+    model.one_link = one_link;
+    return model;
 }
 
 // Measured pipeline cost as a function of the prompt length n: one window of u rows costs

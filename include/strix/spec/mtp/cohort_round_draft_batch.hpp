@@ -52,8 +52,14 @@ inline constexpr lever::Decl cohort_round_draft_batch_lever{
     return (full_round || split_on) && batch_on && drafting > capacity;
 }
 
+// STRIX_MTP_DRAFT_BATCH_SPLIT: a requested batch above the head's row capacity runs as balanced physical batches.
+// Default ON. Without it, a served round in the incumbent regime (no measured regime costs, the shipped default)
+// asked for one batch of every drafting lane; above 8 lanes the batch declined on capacity and each lane drafted
+// alone (16 lanes: 16 chains, each reading the draft layer and head). Split: ceil(n / 8) batches, 16 lanes -> 2.
+// Each row equals its own chain bit for bit (the batch's row contract), so tokens are unchanged. 0 keeps the
+// incumbent: per-lane chains above capacity outside full rounds.
 [[nodiscard]] inline bool mtp_draft_batch_split() {
-    static const bool enabled = envcfg::flag("STRIX_MTP_DRAFT_BATCH_SPLIT", false);
+    static const bool enabled = envcfg::flag("STRIX_MTP_DRAFT_BATCH_SPLIT", true);
     return enabled;
 }
 

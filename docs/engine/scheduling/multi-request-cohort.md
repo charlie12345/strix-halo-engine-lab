@@ -177,9 +177,12 @@ before promotion.
   Q5_1 down. The separately admitted A8 down uses the integer WMMA down
   body for Q5_1 or Q8_0. The switch leaves the weight and activation policy
   selection to the existing loader and profile resolver.
-- `STRIX_MTP_DRAFT_BATCH_SPLIT=1` partitions a served draft round above
-  eight members into balanced physical batches when the shared draft batch
-  is enabled. Every member keeps its own draft state and order.
+- `STRIX_MTP_DRAFT_BATCH_SPLIT` (default on) partitions a served draft round
+  above eight members into balanced physical batches when the shared draft
+  batch is enabled. Every member keeps its own draft state and order, and
+  every row equals its own chain bit for bit. `0` restores the earlier
+  behavior: outside full rounds, a round above eight members drafts each
+  lane alone.
 - `STRIX_SERVE_CYCLE_PACK=1` gathers completion records for target windows,
   predictor chains and reconciliations. A batched predictor transfers its
   stream dependency to each owner before the pack reads the status words.

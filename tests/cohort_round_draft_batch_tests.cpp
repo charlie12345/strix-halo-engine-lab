@@ -3,6 +3,7 @@
 #include "strix/spec/mtp/cohort_round_draft_batch.hpp"
 #include "strix/spec/resident_runtime.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <iostream>
@@ -101,6 +102,29 @@ void split_passes() {
     }
 }
 
+// AT-085: the incumbent-regime served round (no full-round request) splits by default above the head's 8 rows, so
+// 16 / 64 drafting lanes run 2 / 8 batches instead of 16 / 64 single-lane chains; at most 8 never splits.
+void split_default() {
+    const bool split = spec::mtp_draft_batch_split();
+    check(split, "STRIX_MTP_DRAFT_BATCH_SPLIT defaults on");
+    check(!spec::cohort_split_draft_batches(false, split, true, 8U, 8U), "eight lanes stay one batch");
+    check(!spec::cohort_split_draft_batches(false, split, false, 64U, 8U), "batch off: per-lane chains (override kept)");
+    std::array<unsigned, 64> lanes{};
+    for (unsigned i = 0; i < lanes.size(); ++i) lanes[i] = i;
+    for (const auto width : {9U, 16U, 24U, 64U}) {
+        check(spec::cohort_split_draft_batches(false, split, true, width, 8U), "incumbent round above 8 splits");
+        std::size_t passes = 0, visited = 0, widest = 0;
+        spec::for_each_resident_draft_pass(std::span<const unsigned>(lanes).first(width), 8U,
+            spec::DraftPassPacking::balanced, [&](auto part, std::size_t first) {
+                ++passes;
+                widest = std::max(widest, part.size());
+                check(first == visited && part.size() >= 2U, "every pass is a multi-lane batch, in order");
+                visited += part.size();
+            });
+        check(passes == (width + 7U) / 8U && visited == width && widest <= 8U, "ceil(n / 8) batches of at most 8");
+    }
+}
+
 // cx-rev57 HIGH 1: a member whose device cut is armed never joins the ungated shared Q8 rows launch; it keeps its own
 // gated launch over all of its rows, and only joined members skip the shared prefix.
 void q8_shared_members() {
@@ -133,6 +157,7 @@ int main() {
     switch_values();
     round_preference();
     split_passes();
+    split_default();
     q8_shared_members();
     if (failures) {
         std::cerr << failures << " failure(s)\n";

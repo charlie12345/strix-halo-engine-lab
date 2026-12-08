@@ -1229,7 +1229,7 @@
 {"STRIX_MTP_DRAFT_BATCH_GEMV_GROUP", "text", "site", "unclassified", ""},
 {"STRIX_MTP_DRAFT_BATCH_LOG", "flag", "off", "diagnostic", ""},
 {"STRIX_MTP_DRAFT_BATCH_PROJ_GROUP", "text", "site", "unclassified", ""},
-{"STRIX_MTP_DRAFT_BATCH_SPLIT", "flag", "off", "unclassified", "docs/engine/scheduling/multi-request-cohort.md"},
+{"STRIX_MTP_DRAFT_BATCH_SPLIT", "flag", "on", "unclassified", "docs/engine/scheduling/multi-request-cohort.md"},
 {"STRIX_MTP_DRAFT_BATCH_VERIFY", "text", "site", "unclassified", "docs/getting-started/engine-reference.md"},
 {"STRIX_MTP_DRAFT_BATCH_VERIFY_STAGGER", "flag", "off", "unclassified", ""},
 {"STRIX_MTP_DRAFT_CACHE", "text", "site", "unclassified", "docs/engine/speculative/mtp-depth-controller.md"},

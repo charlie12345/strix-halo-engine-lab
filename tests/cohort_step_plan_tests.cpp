@@ -42,6 +42,19 @@ static_assert(strix::known_window_qsa_exact_wide(true, false, false, 16U, false)
 // A served C4 / C8 TURBO window (no dense A8) now plans the 16-row step: with the QSA term complete the planner keeps
 // cohort_step_rows() instead of the owner width.
 static_assert(strix::cohort_plan_step_rows(16U, false, strix::known_window_qsa_exact_wide(true, false, false, 16U, true), 8U) == 16U);
+// Merged verify form of the exact QSA tile: served C8 d=1 (8 x 2 rows) and C16 (16 x 2 rows, one 32-row tile) take
+// it; it needs the merged prelude, its switch and no split-K, and fits the merged tables (<= 32 rows, <= 16 sessions).
+static_assert(strix::known_window_qsa_merged_verify({true, true, false, 16U, 8U}));
+static_assert(strix::known_window_qsa_merged_verify({true, true, false, 32U, 16U}));
+static_assert(strix::known_window_qsa_merged_verify({true, true, false, 32U, 4U}));   // 4 x 8 rows
+static_assert(strix::known_window_qsa_merged_verify({true, true, false, 12U, 3U}));   // irregular 8 + 2 + 2
+static_assert(!strix::known_window_qsa_merged_verify({false, true, false, 16U, 8U})); // prelude off: per-session
+static_assert(!strix::known_window_qsa_merged_verify({true, false, false, 16U, 8U})); // STRIX_COHORT_QSA2_VERIFY=0
+static_assert(!strix::known_window_qsa_merged_verify({true, true, true, 16U, 8U}));   // FAST split-K verify form
+static_assert(!strix::known_window_qsa_merged_verify({true, true, false, 8U, 4U}));   // <= 8 rows: not the exact tile
+static_assert(!strix::known_window_qsa_merged_verify({true, true, false, 34U, 17U})); // beyond the merged tables
+static_assert(!strix::known_window_qsa_merged_verify({true, true, false, 16U, 1U}));
+static_assert(strix::kQsaMergedVerifyRows == 32U && strix::kQsaMergedVerifySessions == 16U);
 // Wide row launchers pack whole sessions, in order, into launches of at most `capacity` rows (C8 x 2 rows on the
 // exact 8-row HC launch: 8 + 8 rows; a session never straddles two launches; every row is covered once).
 void check_session_tiles() {

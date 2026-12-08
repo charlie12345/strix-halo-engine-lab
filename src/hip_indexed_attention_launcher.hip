@@ -4960,12 +4960,15 @@ __global__ __launch_bounds__(256) void attention_output_rows_group_prefetch_kern
 // ascending slot order (so it takes this file's contraction exactly as the body does), the same BF16 roundings and
 // gate; the quantizer is wave-local (32 features of one head). A launch may split each head's features over
 // gridDim.z blocks of head_dim / gridDim.z threads (a multiple of 32); each feature keeps its own chain.
-template <bool Compact, unsigned Rows, unsigned G, bool Int8>
-__device__ __forceinline__ void attention_output_rows_window_group_form(const QsaRowsAttentionViews<Rows>& views,
+// block_x / row / block_z: the launch's blockIdx (x, y, z); the merged cohort verify form (hip_qsa_cohort_part2.inc)
+// passes one session's views and that session's row there.
+template <bool Compact, unsigned Rows, unsigned G, bool Int8, class Views = QsaRowsAttentionViews<Rows>>
+__device__ __forceinline__ void attention_output_rows_window_group_form(const Views& views,
     const std::uint16_t* kv_state, std::uint32_t maximum_selected, std::uint32_t attention_heads, std::uint32_t kv_heads,
-    std::uint32_t head_dim, std::int8_t* a8_codes, float* a8_deltas) {
-    const auto head0 = static_cast<std::uint32_t>(blockIdx.x) * G, r = static_cast<std::uint32_t>(blockIdx.y);
-    const auto feature = static_cast<std::uint32_t>(blockIdx.z * blockDim.x + threadIdx.x);
+    std::uint32_t head_dim, std::int8_t* a8_codes, float* a8_deltas, std::uint32_t block_x, std::uint32_t row,
+    std::uint32_t block_z) {
+    const auto head0 = block_x * G, r = row;
+    const auto feature = static_cast<std::uint32_t>(block_z * blockDim.x + threadIdx.x);
     if (head0 >= attention_heads || feature >= head_dim) return;
     const auto count = views.count[r];
     const auto kv_head = head0 / (attention_heads / kv_heads);
@@ -5030,14 +5033,16 @@ template <unsigned Rows, unsigned G, bool Int8 = false>
 __global__ __launch_bounds__(256) void attention_output_rows_window_group_kernel(QsaRowsAttentionViews<Rows> views,
     const std::uint16_t* kv_state, std::uint32_t maximum_selected, std::uint32_t attention_heads, std::uint32_t kv_heads,
     std::uint32_t head_dim, std::int8_t* a8_codes, float* a8_deltas) {
-    attention_output_rows_window_group_form<false, Rows, G, Int8>(views, kv_state, maximum_selected, attention_heads, kv_heads, head_dim, a8_codes, a8_deltas);
+    attention_output_rows_window_group_form<false, Rows, G, Int8>(views, kv_state, maximum_selected, attention_heads, kv_heads, head_dim, a8_codes, a8_deltas,
+        blockIdx.x, blockIdx.y, blockIdx.z);
 }
 
 template <unsigned Rows, unsigned G, bool Int8 = false>
 __global__ __launch_bounds__(256) void attention_output_rows_window_group_kernel_compact(QsaRowsAttentionViews<Rows> views,
     const std::uint16_t* kv_state, std::uint32_t maximum_selected, std::uint32_t attention_heads, std::uint32_t kv_heads,
     std::uint32_t head_dim, std::int8_t* a8_codes, float* a8_deltas) {
-    attention_output_rows_window_group_form<true, Rows, G, Int8>(views, kv_state, maximum_selected, attention_heads, kv_heads, head_dim, a8_codes, a8_deltas);
+    attention_output_rows_window_group_form<true, Rows, G, Int8>(views, kv_state, maximum_selected, attention_heads, kv_heads, head_dim, a8_codes, a8_deltas,
+        blockIdx.x, blockIdx.y, blockIdx.z);
 }
 
 // Q7 arm E, MTP draft only (STRIX_QPERSIST_DRAFT_ATTN, default on; draft_exact, teacher forward and the
@@ -5382,16 +5387,19 @@ __device__ __forceinline__ void qsa_pinned_scatter(float (&v)[P], unsigned lane)
         qsa_pinned_scatter<P, Order, Step + 1U>(v, lane);
     }
 }
-template <bool Compact, unsigned Rows, unsigned G, unsigned Slots, QsaScoreOrder Order, bool LongWalk>
-__device__ __forceinline__ void attention_score_rows_pinned_form(const QsaRowsAttentionViews<Rows>& views,
+// block_x: the launch's blockIdx.x; the merged cohort verify form (hip_qsa_cohort_part2.inc) passes one session's
+// views and that session's block there.
+template <bool Compact, unsigned Rows, unsigned G, unsigned Slots, QsaScoreOrder Order, bool LongWalk,
+    class Views = QsaRowsAttentionViews<Rows>>
+__device__ __forceinline__ void attention_score_rows_pinned_form(const Views& views,
     const std::uint16_t* kv_state, std::uint32_t maximum_selected, std::uint32_t attention_heads, std::uint32_t kv_heads,
-    std::uint32_t head_dim, std::uint32_t slots, const std::uint32_t* halt) {
+    std::uint32_t head_dim, std::uint32_t slots, const std::uint32_t* halt, std::uint32_t block_x) {
 #pragma clang fp contract(off)
     if (mtp_stage_halted(halt)) return;
     static_assert(Slots <= 32U);
     constexpr unsigned Dim = qsa_shape::kHeadDim; // head_dim == Dim (checked by the caller)
     const auto lane = threadIdx.x % 32U;
-    const auto wave = blockIdx.x * 8U + threadIdx.x / 32U;
+    const auto wave = block_x * 8U + threadIdx.x / 32U;
     const auto groups = (slots + Slots - 1U) / Slots, head_groups = attention_heads / G;
     const auto r = wave / (head_groups * groups);
     if (r >= Rows) return;
@@ -5455,14 +5463,16 @@ template <unsigned Rows, unsigned G, unsigned Slots, QsaScoreOrder Order, bool L
 __global__ __launch_bounds__(256) void attention_score_rows_pinned_kernel(QsaRowsAttentionViews<Rows> views,
     const std::uint16_t* kv_state, std::uint32_t maximum_selected, std::uint32_t attention_heads, std::uint32_t kv_heads,
     std::uint32_t head_dim, std::uint32_t slots, const std::uint32_t* halt) {
-    attention_score_rows_pinned_form<false, Rows, G, Slots, Order, LongWalk>(views, kv_state, maximum_selected, attention_heads, kv_heads, head_dim, slots, halt);
+    attention_score_rows_pinned_form<false, Rows, G, Slots, Order, LongWalk>(views, kv_state, maximum_selected, attention_heads, kv_heads, head_dim, slots, halt,
+        blockIdx.x);
 }
 
 template <unsigned Rows, unsigned G, unsigned Slots, QsaScoreOrder Order, bool LongWalk = false>
 __global__ __launch_bounds__(256) void attention_score_rows_pinned_kernel_compact(QsaRowsAttentionViews<Rows> views,
     const std::uint16_t* kv_state, std::uint32_t maximum_selected, std::uint32_t attention_heads, std::uint32_t kv_heads,
     std::uint32_t head_dim, std::uint32_t slots, const std::uint32_t* halt) {
-    attention_score_rows_pinned_form<true, Rows, G, Slots, Order, LongWalk>(views, kv_state, maximum_selected, attention_heads, kv_heads, head_dim, slots, halt);
+    attention_score_rows_pinned_form<true, Rows, G, Slots, Order, LongWalk>(views, kv_state, maximum_selected, attention_heads, kv_heads, head_dim, slots, halt,
+        blockIdx.x);
 }
 
 // Draft attention variants (host). Score: the production instantiation (w4) or wider forms that are
@@ -6931,6 +6941,22 @@ float2* qsa_group_rope_table() {
     return table;
 }
 
+// Value/gate shape of a `rows`-row known window (STRIX_QSA_WINDOW_OUT_GROUP / _TABLE, see enqueue_qsa_known_rows):
+// query heads per block (0 = the per-head kernel; only verify windows group) and feature blocks per head. The
+// single-session verify window and the merged cohort verify form (hip_qsa_cohort_part2.inc) both read it here.
+struct QsaWindowOutputShape { unsigned group = 0U, split = 1U; };
+QsaWindowOutputShape qsa_window_output_shape(unsigned rows, bool verify_window) {
+    static const unsigned choice = [] {
+        const int n = strix::envcfg::integer("STRIX_QSA_WINDOW_OUT_GROUP", 4);
+        return n == 0 || n == 2 || n == 3 || n == 4 || n == 6 || n == 12 ? static_cast<unsigned>(n) : 4U;
+    }();
+    static const bool group_on = qpf2k::long_context_item_enabled("STRIX_QSA_WINDOW_OUT_GROUP", false);
+    static const bool table = group_on && qpf2k::long_context_item_enabled("STRIX_QSA_WINDOW_OUT_TABLE", false);
+    static const bool table_default = table && !::strix::levers::raw("STRIX_QSA_WINDOW_OUT_GROUP");
+    return {!verify_window || !group_on ? 0U : rows == 8U ? choice : rows == 4U && table ? 2U : 0U,
+        rows == 8U && table_default ? 2U : rows == 4U && table ? 4U : 1U};
+}
+
 // parts: 1 input projections, 2 norm/store/selection/attention, 4 output projection. Rows > 8
 // (prefill groups of 8-row tiles) store every row's index key and K/V before any row selects
 // or attends; each row reads only positions at or before its own, so this equals the serial
@@ -7552,17 +7578,10 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
         // R8 G4 with each head's features over 2 blocks, R4 G2 over 4 blocks, R2 the per-head kernel. Kernel bench
         // (2052 / 1031 slots): R8 G4 96.1 -> 95.3 / 49.5 -> 48.4 us, R4 82.6 -> 81.7 / 41.9 -> 41.6 us; R2 has no
         // faster exact form (more groups, feature splits or 2-4 features per thread are all slower). =0 keeps R8 G4
-        // unsplit and R4 per-head.
-        static const unsigned window_out_group_choice = [] {
-            const int n = strix::envcfg::integer("STRIX_QSA_WINDOW_OUT_GROUP", 4);
-            return n == 0 || n == 2 || n == 3 || n == 4 || n == 6 || n == 12 ? static_cast<unsigned>(n) : 4U;
-        }();
-        static const bool window_out_group_on = qpf2k::long_context_item_enabled("STRIX_QSA_WINDOW_OUT_GROUP", false);
-        static const bool window_out_table = window_out_group_on && qpf2k::long_context_item_enabled("STRIX_QSA_WINDOW_OUT_TABLE", false);
-        static const bool window_out_default = window_out_table && !::strix::levers::raw("STRIX_QSA_WINDOW_OUT_GROUP");
-        const unsigned window_out_group = !verify_window || !window_out_group_on ? 0U
-            : Rows == 8U ? window_out_group_choice : Rows == 4U && window_out_table ? 2U : 0U;
-        const unsigned window_out_split = Rows == 8U && window_out_default ? 2U : Rows == 4U && window_out_table ? 4U : 1U;
+        // unsplit and R4 per-head. The shape is read through qsa_window_output_shape (the merged cohort verify form
+        // reads the same one).
+        const auto window_out = qsa_window_output_shape(Rows, verify_window);
+        const unsigned window_out_group = window_out.group, window_out_split = window_out.split;
         // STRIX_QSA_WINDOW_ATTN_V2 (default on): the operand-pinned grouped score for single-session verify windows
         // (see window_attn_v2_route).
         const bool window_v2 = window_attn_v2_route(qsa_window_attn_v2_enabled(), verify_window, Rows, Int8, fast,
@@ -9070,10 +9089,26 @@ void enqueue_qsa_cohort_tile(const QsaCohortPrepared& prepared, std::span<const 
             std::ranges::none_of(prepared.segments, [](const auto& segment) {
                 return std::visit([](const auto& p) { return p.row[0].workspace.compact_qsa_inputs; }, segment);
             });
-        if (batch_prelude) enqueue_qsa_cohort_prelude(prepared, segments);
-        // Score and select with the original verify kernels at each session's
-        // own KV frontier, including its grouped-score and tail policies.
-        per_session(batch_prelude ? 124U : 127U);
+        // Merged verify form (known_window_qsa_merged_verify): every stage once for all sessions, each session
+        // scored, selected and attended at its own KV frontier with its own verify window's kernels.
+        const bool merged_verify = known_window_qsa_merged_verify({batch_prelude,
+            known_window_qsa_merged_verify_enabled() && !known_window_cohort_feature_off("qsa2v"),
+            std::ranges::any_of(segments, [](const auto& segment) { return segment.config->qsa_decode_split_k; }),
+            prepared.count, prepared.segments.size()});
+        if (merged_verify) {
+            static const bool noted = [&] {
+                std::fprintf(stderr, "lever active: STRIX_COHORT_QSA2_VERIFY (first launch: %zu segments, %zu rows)\n",
+                    segments.size(), prepared.count);
+                return true;
+            }();
+            static_cast<void>(noted);
+            enqueue_qsa_cohort_part2(prepared, segments, pools, slot, true);
+        } else {
+            if (batch_prelude) enqueue_qsa_cohort_prelude(prepared, segments);
+            // Score and select with the original verify kernels at each session's
+            // own KV frontier, including its grouped-score and tail policies.
+            per_session(batch_prelude ? 124U : 127U);
+        }
     } else if (merge_part2 && !pool_checks && !known_window_cohort_feature_off("qsaseg") && !known_window_cohort_feature_off("qsa2")) {
         static const bool noted = [&] {
             std::fprintf(stderr, "lever active: STRIX_COHORT_QSA2_MERGED (%s, first launch: %zu segments)\n",
@@ -9081,7 +9116,7 @@ void enqueue_qsa_cohort_tile(const QsaCohortPrepared& prepared, std::span<const 
             return true;
         }();
         static_cast<void>(noted);
-        enqueue_qsa_cohort_part2(prepared, segments, pools, slot);
+        enqueue_qsa_cohort_part2(prepared, segments, pools, slot, false);
     } else if (merge) {
         all_rows(1U); per_session(2U | 4U); all_rows(8U); per_session(16U); all_rows(32U); per_session(64U);
     } else per_session(127U);

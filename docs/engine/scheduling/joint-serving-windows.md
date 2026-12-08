@@ -39,6 +39,24 @@ once per lane (`STRIX_COHORT_WIDE_LOG=2`: `own ... 5:<2 x layers>`, `wide-moe 0`
 EXACT and quality leave it off pending a served per-request identity receipt;
 `STRIX_COHORT_EXACT_BATCH=0` restores the per-lane schedule in any tier.
 
+The rest of that indexed-attention step (block scores, selection, attention
+scores, softmax, value/gate) runs in the merged verify form: one launch per
+stage covers every request of the 16- or 32-row tile. Each request keeps its
+own KV frontier and the kernels of its own verify window: the window score
+with pinned operand order and the value/gate shape of its window size. A
+fused softmax and value/gate tail keeps the same bodies and order. Only the
+block and request indices are virtualized, so each request's bytes stay those
+of its own window. It needs the merged prelude and at most 16 requests per
+tile. The split-K verify form has no merged form and keeps per-request
+launches. `STRIX_COHORT_QSA2_VERIFY=0` restores the per-request stages
+(in-process A/B name `qsa2v`). The first merged launch logs
+`lever active: STRIX_COHORT_QSA2_VERIFY`. Identity is the
+`strix-hip-known-window-tests --qsa-cohort-exact` fixture: every scratch and
+state byte equals the request's own window at C8 and C16 shapes, and with
+`STRIX_COHORT_QSA_IRREGULAR=1` on mixed 8-, 4- and 2-row tiles. Both fixture
+runs passed on gfx1151. Served Qwen4 FAST C8 and C16 produced the same token
+ids with the switch on and off.
+
 Every tier plans the served cohort step at the owner width
 (`cohort_plan_step_rows`): GDN, shared expert, HC and QSA run once per 8-row
 chunk through their 1..8-row forms (each row keeps its R1 bits) instead of once

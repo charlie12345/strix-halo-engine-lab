@@ -53,6 +53,29 @@ inline constexpr bool kKnownWindowExactBatchDefault = true;
     static const bool enabled = envcfg::flag("STRIX_COHORT_QSA_IRREGULAR", false);
     return enabled;
 }
+// Part 2 of an exact QSA cohort tile (> 8 rows, no dense A8) in the merged verify form (hip_qsa_cohort_part2.inc,
+// enqueue_qsa_cohort_part2 with verify): one launch per stage for every session of the tile, running the kernels
+// and arithmetic each session's own verify window runs (window-v2 score, the verify value/gate shape), instead of
+// the merged prelude followed by every stage once per session. It needs the merged prelude (batch_prelude: merged
+// part 2 selected for the regime, no pooled/selection witness, no compact QSA inputs, qsa2/qsaseg not switched
+// off), the merged argument tables (at most 32 rows, 16 sessions) and no FAST split-K verify form (it has no
+// merged form). STRIX_COHORT_QSA2_VERIFY=0 (or STRIX_COHORT_AB_OFF=qsa2v) restores the per-session stages.
+struct QsaMergedVerifyInputs {
+    bool batch_prelude = false;
+    bool enabled = true;
+    bool split_k = false;
+    std::size_t rows = 0;
+    std::size_t sessions = 0;
+};
+inline constexpr std::size_t kQsaMergedVerifyRows = 32U, kQsaMergedVerifySessions = 16U;
+[[nodiscard]] constexpr bool known_window_qsa_merged_verify(const QsaMergedVerifyInputs& in) noexcept {
+    return in.batch_prelude && in.enabled && !in.split_k && in.sessions >= 2U && in.sessions <= kQsaMergedVerifySessions &&
+        in.rows > 8U && in.rows <= kQsaMergedVerifyRows;
+}
+[[nodiscard]] inline bool known_window_qsa_merged_verify_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_COHORT_QSA2_VERIFY", true);
+    return enabled;
+}
 [[nodiscard]] constexpr bool known_window_qsa_exact_wide(bool exact_wide, bool dense_f16, bool dense_trellis,
                                                          std::size_t total, bool irregular) noexcept {
     return exact_wide && !dense_f16 && !dense_trellis &&

@@ -1330,7 +1330,8 @@ void qsa_cohort_family(bool dense, bool bf16_indexer, bool exact_wide = false) {
     std::vector<std::vector<std::uint32_t>> shapes{{2U, 2U}, {4U, 4U}, {2U, 2U, 4U}, {4U, 2U, 2U}};
     const bool irregular = known_window_qsa_irregular_enabled();
     if (exact_wide) {
-        shapes = {std::vector<std::uint32_t>(8U, 2U), std::vector<std::uint32_t>(8U, 4U)};
+        // C8 d=1 / d=3 and C16 d=1 (one 32-row tile of 16 sessions: the merged verify tables' capacity).
+        shapes = {std::vector<std::uint32_t>(8U, 2U), std::vector<std::uint32_t>(8U, 4U), std::vector<std::uint32_t>(16U, 2U)};
         if (irregular) shapes.insert(shapes.end(), {{4U, 2U, 2U, 2U}, {4U, 4U, 2U, 2U}, {8U, 8U, 4U, 2U, 2U}});
     }
     if (dense)

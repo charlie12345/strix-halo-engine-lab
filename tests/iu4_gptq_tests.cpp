@@ -1,7 +1,10 @@
-// Host tests: core/iu4_gptq.hpp (error-compensated IU4 g64 copies) and core/null_ulp.hpp (one-ulp sensitivity null).
+// Host tests: core/iu4_gptq.hpp (error-compensated IU4 g64 copies), core/iu4r.hpp (rotated IU4 contract) and
+// core/null_ulp.hpp (one-ulp sensitivity null).
 #include "core/iu4_gptq.hpp"
+#include "core/iu4r.hpp"
 #include "core/null_ulp.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -116,10 +119,92 @@ void null_tests() {
     for (std::uint32_t seed = 1; seed < 9U; ++seed) check(nu::bits_of(nu::value(4.0F, seed, seed)) == nu::bits_of(4.0F) + 1U, "power of two goes up");
 }
 
+// core/iu4r.hpp: the rotation is orthogonal, the wave schedule is bitwise the reference, the product is kept, and the
+// rotated copy is an ordinary IU4 g64 copy of W R^T (identity Hessian == RTN of the rotated weights).
+void rotation_tests() {
+    namespace rot = strix::core::iu4r;
+    namespace gq = strix::core::gptq;
+    std::mt19937 rng(7);
+    std::normal_distribution<float> nd(0.0F, 1.0F);
+    std::vector<float> v(rot::kBlock), r(rot::kBlock), w8(rot::kBlock);
+    for (auto& x : v) x = nd(rng);
+    r = v;
+    rot::rotate256(r.data());
+    w8 = v;
+    rot::rotate256_wave_schedule(w8.data());
+    check(std::memcmp(r.data(), w8.data(), r.size() * 4U) == 0, "iu4r: wave schedule == rotate256 bitwise");
+    double n0 = 0, n1 = 0, back = 0;
+    std::vector<float> u = r;
+    rot::unrotate256(u.data());
+    for (unsigned i = 0; i < rot::kBlock; ++i) {
+        n0 += double(v[i]) * v[i];
+        n1 += double(r[i]) * r[i];
+        back = std::max(back, std::fabs(double(u[i]) - v[i]));
+    }
+    check(std::fabs(n1 / n0 - 1.0) < 1e-5, "iu4r: norm kept");
+    check(back < 1e-5, "iu4r: unrotate(rotate(v)) == v");
+    std::vector<float> e(rot::kBlock, 0.0F);
+    e[37] = 1.0F;
+    rot::rotate256(e.data());
+    bool flat = true;
+    for (const float x : e) flat = flat && std::fabs(x) == rot::kScale;
+    check(flat, "iu4r: a unit input spreads to +-1/16 over its block");
+    // Product kept: (R w) . (R x) == w . x.
+    const std::size_t n = 64, k = 512, rows = 768;
+    std::vector<float> w(n * k), x(rows * k);
+    for (auto& a : w) a = 0.02F * nd(rng);
+    for (std::size_t c = 0; c < n; ++c) w[c * k + (c * 13U) % k] = 0.6F;  // one outlier weight per row
+    for (std::size_t i = 0; i < rows * k; ++i) x[i] = nd(rng) * (i % k == 5U ? 20.0F : 1.0F);  // one outlier channel
+    std::vector<float> wr = w, xr = x;
+    rot::rotate_rows(wr.data(), n, k);
+    rot::rotate_rows(xr.data(), rows, k);
+    double worst = 0;
+    for (std::size_t c = 0; c < 4U; ++c)
+        for (std::size_t q = 0; q < 4U; ++q) {
+            double a = 0, b = 0;
+            for (std::size_t i = 0; i < k; ++i) {
+                a += double(w[c * k + i]) * x[q * k + i];
+                b += double(wr[c * k + i]) * xr[q * k + i];
+            }
+            worst = std::max(worst, std::fabs(a - b) / (std::fabs(a) + 1e-3));
+        }
+    check(worst < 1e-4, "iu4r: rotated product == product");
+    // Identity Hessian: the rotated copy is RTN of W R^T; its output error (measured in the original basis after the
+    // inverse) is below plain RTN on outlier-bearing weights and inputs.
+    const int rule = strix::core::iu4_scale_rule_mse;
+    std::vector<float> q_plain, q_rot;
+    gq::quantise(w.data(), n, k, {}, {}, rule, &q_plain);
+    const auto c_rot = gq::quantise(wr.data(), n, k, {}, {}, rule, &q_rot);
+    std::vector<float> q_back = q_rot;
+    rot::unrotate_rows(q_back.data(), n, k);
+    const double e_plain = gq::relative_output_error(w.data(), q_plain.data(), n, k, x.data(), rows);
+    const double e_rot = gq::relative_output_error(w.data(), q_back.data(), n, k, x.data(), rows);
+    const double e_rot_basis = gq::relative_output_error(wr.data(), q_rot.data(), n, k, xr.data(), rows);
+    check(std::fabs(e_rot / e_rot_basis - 1.0) < 1e-3, "iu4r: output error identical in both bases");
+    check(e_rot < 0.5 * e_plain, "iu4r: rotated RTN error < 0.5 x plain RTN with outliers");
+    std::vector<std::uint8_t> nodead;
+    const auto c_diag = gq::quantise(wr.data(), n, k, std::vector<float>{}, nodead, rule);
+    check(c_diag.packed == c_rot.packed && c_diag.scales == c_rot.scales, "iu4r: no feedback == RTN of W R^T");
+    // LDLQ in the rotated basis: Hessian of the rotated rows, error feedback; lower output error than rotated RTN.
+    std::vector<std::uint8_t> dead;
+    std::vector<double> h;
+    gq::accumulate_hessian(xr.data(), rows, k, h);
+    const auto uf = gq::inverse_factor(h, k, 0.01, dead);
+    std::vector<float> q_ldlq;
+    gq::quantise(wr.data(), n, k, uf, dead, rule, &q_ldlq);
+    const double e_ldlq = gq::relative_output_error(wr.data(), q_ldlq.data(), n, k, xr.data(), rows);
+    check(e_ldlq < e_rot_basis, "iu4r: LDLQ output error < rotated RTN");
+    std::printf("iu4r synthetic rel_out_err: rtn %.3e rot %.3e rot+ldlq %.3e\n", e_plain, e_rot, e_ldlq);
+    bool refused = false;
+    try { rot::rotate_rows(w.data(), 1, 320); } catch (const std::invalid_argument&) { refused = true; }
+    check(refused, "iu4r: K % 256 != 0 refused");
+}
+
 }  // namespace
 
 int main() {
     gptq_tests();
+    rotation_tests();
     null_tests();
     std::printf("%s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;

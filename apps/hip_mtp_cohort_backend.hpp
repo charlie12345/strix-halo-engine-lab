@@ -20,6 +20,7 @@
 #include "strix/serve/cohort_regimes.hpp"
 #include "strix/known_window_cohort.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
+#include "strix/profiles/qwen.hpp"
 #include "strix/spec/draft/adaptive_draft.hpp"
 #include "strix/serve/packed_slot_cohort.hpp"
 
@@ -79,6 +80,7 @@ public:
     struct VerifyPolicy {
         bool wide_verify = false;
         bool incumbent_trial = false;
+        bool speculation_floor = false;  // serve::CohortConfig::speculation_floor (qwen::profile::served_speculation_floor)
         std::string_view mode = "off";
         serve::CohortRegimes regimes;
     };
@@ -89,6 +91,8 @@ public:
         const char* setting = strix::envcfg::text("STRIX_SERVE_COHORT_REGIMES");
         VerifyPolicy out;
         out.wide_verify = !options.baseline && strix::envcfg::flag("STRIX_SERVE_WIDE_VERIFY", false);
+        out.speculation_floor = ::strix::qwen::profile::served_speculation_floor(
+            qwen4 && model_data::qwen4_35b_a3b::drafter::policy::served_speculation_floor, options.baseline, tier);
         out.incumbent_trial = qwen4 && setting && std::string_view(setting) == "off";
         if (options.baseline || !qwen4 || tier == profile::Name::quality) return out;
         out.mode = setting ? setting : "auto";

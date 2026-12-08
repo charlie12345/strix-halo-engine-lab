@@ -135,6 +135,15 @@ proposal_quant = "q4_0"
 group_by_depth = true
 require_width_identity = true
 
+# Served cohort policy (FAST/TURBO, HIP HTTP cohort route). served_speculation_floor binds the shared speculation
+# floor (strix/serve/speculation_grant.hpp): a round that may draft drafts at least depth 1 instead of a wall-clock
+# "plain" choice; the floor guard is its live exit. Each lane's verify owner pays two rows even for a plain row, so
+# the depth-1 draft adds no verify row. Served C4 TURBO: the round-arm selector held plain for all 63 rounds of one
+# run (4 tokens per 39 ms) where the same binary drafted at about 7.5 tokens per 41 ms in another; the ids were
+# identical (scheduling only). EXACT never floors. STRIX_SERVE_SPEC_FLOOR=0 is the off switch.
+[drafter.policy]
+served_speculation_floor = true
+
 # FAST gate v2 receipt for the explicit STRIX_QWEN_LEVER_CAPABILITY=fast column. Column: A8 routed gate/up +
 # grouped Q5_1 down and split-K HC decode (Mode::fast), FP16 eight-head prefill
 # attention, capability prompt FP16 program. Gate (tools/strix-gate/README.md "FAST gate v2", class rule): HIP gfx1151,

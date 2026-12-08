@@ -702,6 +702,7 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     const auto phase = serve::co_forward_phase_program(options.product_profile.profile, {});
     backend.set_phase_program(phase);
     auto cohort = backend.cohort_config(drafts, lane_spec);
+    cohort.speculation_floor = drafts && verify.speculation_floor;  // the model's served floor (FAST/TURBO)
     cohort.forward_prompts = phase.enabled;
     serve::print_co_forward_receipt(stderr, "qwen-hip-mtp", phase, backend.forward_prompt_rows().phase_programs);
     // Whole prompts ready together run as the runner's prompt groups (prefill_group): the family's short limit is

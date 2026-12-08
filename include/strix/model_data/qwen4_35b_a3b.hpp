@@ -48,6 +48,9 @@ inline constexpr bool require_width_identity = true;
 } // namespace solo
 } // namespace decode
 inline constexpr std::string_view kind = "model";
+namespace policy {
+inline constexpr bool served_speculation_floor = true;
+} // namespace policy
 inline constexpr std::string_view weights = "q8_0";
 } // namespace drafter
 namespace formats {

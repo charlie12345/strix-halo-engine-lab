@@ -1,4 +1,5 @@
 #include "../apps/qwen_effective_config.hpp"
+#include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/model_description.hpp"
 #include <algorithm>
 #include <cstdlib>
@@ -884,9 +885,23 @@ void numerical_profile_tier_override() {
         }
     }
 }
+// The served speculation floor is model data bound in FAST/TURBO only: EXACT, the baseline route and a model that
+// does not declare it keep the incumbent schedule.
+void served_speculation_floor_binding() {
+    using strix::profile::Name;
+    constexpr bool declared = strix::model_data::qwen4_35b_a3b::drafter::policy::served_speculation_floor;
+    static_assert(declared, "qwen4 declares [drafter.policy] served_speculation_floor");
+    check(pr::served_speculation_floor(declared, false, Name::fast), "FAST binds the served floor");
+    check(pr::served_speculation_floor(declared, false, Name::turbo), "TURBO binds the served floor");
+    check(!pr::served_speculation_floor(declared, false, Name::standard), "EXACT keeps its schedule");
+    check(!pr::served_speculation_floor(declared, false, Name::quality), "quality keeps its schedule");
+    check(!pr::served_speculation_floor(declared, true, Name::fast), "the baseline route keeps its schedule");
+    check(!pr::served_speculation_floor(false, false, Name::turbo), "an undeclared model keeps its price");
+}
 }
 int main(int argc,char** argv) try {
     emit=argc==2 && std::string_view(argv[1])=="--fixtures";
+    served_speculation_floor_binding();
     pending_weights_inspection();
     route_prune_startup_binding();
     prefill_startup_binding();

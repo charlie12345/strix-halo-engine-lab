@@ -36,6 +36,14 @@ using ::strix::profile::parse;  // shared tier words: exact|fast|quality|turbo
 // wait for --allow-pending. `--profile exact` names the bit-exact reference.
 inline constexpr Name kImplicit = Name::fast;
 inline constexpr std::string_view kTurboVersion = "qwen-turbo-v1";
+// Served cohort speculation floor (serve::CohortConfig::speculation_floor, strix/serve/speculation_grant.hpp): bound
+// when the model data declares [drafter.policy] served_speculation_floor, in FAST and TURBO, never on the baseline
+// route; EXACT keeps the incumbent schedule. Scheduling only: the served FAST/TURBO ids do not depend on the draft
+// depth. Without it the wall-clock round-arm selector can hold "off" for a whole run although each lane's verify
+// owner already pays the draft row. STRIX_SERVE_SPEC_FLOOR=0/1 overrides the binding.
+[[nodiscard]] constexpr bool served_speculation_floor(bool model_declares, bool baseline, Name tier) noexcept {
+    return model_declares && !baseline && (tier == Name::fast || tier == Name::turbo);
+}
 // KV precision (--kv, strix/session/kv_precision.hpp): native BF16; the HIP 8-bit form is int8 (kv-int8-tok-v1, admitted
 // routes in validate_resolved_attention_kv_storage). gfx1151 has no FP8, so --kv fp8 is refused. The TURBO default is
 // data in the shared KV form table (kv_forms qwen-hip row): once its turbo_default names int8 (the table admits that only

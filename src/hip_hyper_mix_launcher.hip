@@ -1959,16 +1959,19 @@ template <bool Q6>
 __device__ __forceinline__ float lane_chain_scale(const unsigned char* row, std::uint32_t rank, std::uint32_t block);
 template <bool Q6>
 __device__ __forceinline__ std::uint64_t lane_chain_codes(const unsigned char* row, std::uint32_t rank, std::uint32_t block, std::uint32_t g);
-template <typename Storage, bool Q6 = false, bool TightQ8 = false>
+// Features (core::hc::LaneChainOutputCta): output features per stream per CTA; 32 = one stream per wave (incumbent),
+// 16 = two streams per wave and half the LDS per CTA. Lane L keeps row L of its wave's tile, so the chain is unchanged.
+template <typename Storage, bool Q6 = false, bool TightQ8 = false, std::uint32_t Features = 32U>
 __global__ void lane_chain_hyper_output_kernel(const float* normalized,const float* low,const void* up,
     std::uint32_t hidden,std::uint32_t streams,std::uint32_t rank,Storage* output,float* router_copy,const std::uint32_t* halt, bool loads_ahead){
     if(mtp_stage_halted(halt))return;
     extern __shared__ __align__(16) unsigned char staging[];
-    const auto lane=threadIdx.x&31U,stream=threadIdx.x/32U;
-    const std::uint64_t row=blockIdx.y,first=static_cast<std::uint64_t>(blockIdx.x)*32U;
+    using Cta=::strix::core::hc::LaneChainOutputCta<Features>;
+    const auto lane=threadIdx.x&31U,wave=threadIdx.x/32U;
+    const auto stream=Cta::stream(wave,lane),own_feature=Cta::feature(lane);
+    const std::uint64_t row=blockIdx.y,first=static_cast<std::uint64_t>(blockIdx.x)*Features;
     const std::uint64_t tile_bytes=::strix::core::hc::LaneChainTile<Q6>::tile_bytes(rank),row_bytes=::strix::core::hc::LaneChainTile<Q6>::row_bytes(rank);
-    auto* stage=staging+stream*tile_bytes;
-    const auto* source=static_cast<const unsigned char*>(up)+(static_cast<std::uint64_t>(stream)*hidden+first)*row_bytes;
+    auto* stage=staging+wave*tile_bytes;
     // Inputs ahead (rank <= 32 * kLaneOutputLowRegs, block-uniform; Qwen4 rank 256): the chain read low[] per 32-code
     // block through scalar loads waited one at a time (two s_load_b512 + lgkmcnt(0) per block) and stream 0 read the
     // four streams' normalized values after the last barrier, one global load per stream. Here each lane loads
@@ -1984,10 +1987,23 @@ __global__ void lane_chain_hyper_output_kernel(const float* normalized,const flo
 #pragma unroll
         for(std::uint32_t b=0;b<kLaneOutputLowRegs;++b)
             low_reg[b]=32U*b<rank?low[row*rank+LowRegs::loaded(lane,b)]:0.0F;
-        own_normalized=normalized[row*static_cast<std::uint64_t>(hidden)*streams+static_cast<std::uint64_t>(stream)*hidden+first+lane];
+        own_normalized=normalized[row*static_cast<std::uint64_t>(hidden)*streams+static_cast<std::uint64_t>(stream)*hidden+first+own_feature];
     }
-    static_assert(!Q6 || !TightQ8);
-    stage_tile16<8U, TightQ8>(stage,source,tile_bytes,lane);
+    if constexpr (Features == 32U) {
+        const auto* source=static_cast<const unsigned char*>(up)+(static_cast<std::uint64_t>(stream)*hidden+first)*row_bytes;
+        stage_tile16<8U, TightQ8>(stage,source,tile_bytes,lane);
+    } else {
+        // The wave's streams' Features-row slices, back to back: row L of the tile is lane L's row. Depth 9 covers a
+        // Qwen4 rank-256 Q8_0 slice (4,352 bytes) in one load round.
+        const std::uint64_t slice=Cta::template stream_bytes<Q6>(rank);
+#pragma unroll
+        for(std::uint32_t j=0;j<Cta::streams_per_wave;++j){
+            const auto* source=static_cast<const unsigned char*>(up)+
+                (static_cast<std::uint64_t>(wave*Cta::streams_per_wave+j)*hidden+first)*row_bytes;
+            stage_tile16<9U>(stage+j*slice,source,slice,lane);
+        }
+    }
+    static_assert((!Q6 || !TightQ8) && (Features == 32U || !TightQ8));
     __syncthreads();
     float gate=0.0F;
     if(ahead){
@@ -2021,19 +2037,20 @@ __global__ void lane_chain_hyper_output_kernel(const float* normalized,const flo
         ::strix::core::hc::lane_chain_q8_block<false,1U>(weight,[&](std::uint32_t,std::uint32_t k) STRIX_HC_LANE_ACCESSOR {return low[row*rank+static_cast<std::uint64_t>(block)*32U+k];},
             [&](std::uint32_t) STRIX_HC_LANE_ACCESSOR ->float&{return gate;});
     }
-    auto* sig=reinterpret_cast<float*>(staging+static_cast<std::uint64_t>(streams)*tile_bytes);
-    sig[stream*32U+lane]=sigmoid(gate);
+    auto* sig=reinterpret_cast<float*>(staging+static_cast<std::uint64_t>(Cta::waves(streams))*tile_bytes);
+    sig[stream*Features+own_feature]=sigmoid(gate);
     if (ahead) {
         __syncthreads();  // Finish all weight reads before reusing the staged tile.
         reinterpret_cast<float*>(stage)[lane] = own_normalized;
     }
     __syncthreads();
-    if(stream==0U){
-        float mixed=0.0F;const auto feature=first+lane;
+    if(wave==0U && lane<Features){
+        float mixed=0.0F;const auto feature=first+own_feature;
         for(std::uint32_t t=0;t<streams;++t){
-            const float value=ahead?reinterpret_cast<const float*>(staging+static_cast<std::uint64_t>(t)*tile_bytes)[lane]:
+            const float value=ahead?reinterpret_cast<const float*>(staging+static_cast<std::uint64_t>(t/Cta::streams_per_wave)*tile_bytes)[
+                    (t%Cta::streams_per_wave)*Features+own_feature]:
                 normalized[row*static_cast<std::uint64_t>(hidden)*streams+static_cast<std::uint64_t>(t)*hidden+feature];
-            mixed+=value*sig[t*32U+lane];
+            mixed+=value*sig[t*Features+own_feature];
         }
         store_activation(&output[row*hidden+feature],mixed/static_cast<float>(streams));
         if(router_copy)router_copy[row*hidden+feature]=mixed/static_cast<float>(streams);
@@ -4757,16 +4774,34 @@ void launch_typed(
                 }else if(config.lane_chain_output){
                     // The registered Q6P32 copy of the up tensor replaces it (same bits).
                     const auto* q6_up=q6p::find(reinterpret_cast<const void*>(up_runtime.address));
-                    if(q6_up && q6_up->kind==q6p::Kind::q6p32 && q6_up->cols==config.lowrank &&
-                       q6_up->rows==config.hidden_size*config.hc_count)
+                    const bool q6_copy=q6_up && q6_up->kind==q6p::Kind::q6p32 && q6_up->cols==config.lowrank &&
+                       q6_up->rows==config.hidden_size*config.hc_count;
+                    // STRIX_HC_OUTPUT_CTA16 ("0" = the 32-feature CTA): 16 features per stream per CTA, two streams per
+                    // wave (core::hc::LaneChainOutputCta<16>): half the LDS per CTA, twice the CTAs, the same chain,
+                    // gate and mix order per output (same bits).
+                    using Cta16=::strix::core::hc::LaneChainOutputCta<16U>;
+                    static const bool cta16_enabled=strix::envcfg::flag("STRIX_HC_OUTPUT_CTA16", true);
+                    const bool cta16=cta16_enabled && Cta16::admits(config.hidden_size,config.hc_count);
+                    const void* up_bytes=q6_copy?reinterpret_cast<const void*>(q6_up->base):reinterpret_cast<const void*>(up_runtime.address);
+                    if(cta16){
+                    const auto lds16=static_cast<std::size_t>(Cta16::lds_bytes(config.hc_count,config.lowrank));
+                    if(q6_copy)
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<Storage,true,false,16U>),
+                        dim3(config.hidden_size/16U,context.logical_rows),dim3(32U*Cta16::waves(config.hc_count)),lds16,hip_execution_stream(),
+                        normalized,low,up_bytes,config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output.address),router_copy, nullptr, hc_loads_ahead_enabled());
+                    else
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<Storage,false,false,16U>),
+                        dim3(config.hidden_size/16U,context.logical_rows),dim3(32U*Cta16::waves(config.hc_count)),lds16,hip_execution_stream(),
+                        normalized,low,up_bytes,config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output.address),router_copy, nullptr, hc_loads_ahead_enabled());
+                    }else if(q6_copy)
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<Storage,true>),
                         dim3(config.hidden_size/32U,context.logical_rows),dim3(32U*config.hc_count),
                         static_cast<std::size_t>(lane_chain_hyper_output_lds(config.hc_count,config.lowrank)),hip_execution_stream(),
-                        normalized,low,reinterpret_cast<const void*>(q6_up->base),config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output.address),router_copy, nullptr, hc_loads_ahead_enabled());
+                        normalized,low,up_bytes,config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output.address),router_copy, nullptr, hc_loads_ahead_enabled());
                     else if (context.logical_rows == 1U && core::q8_c1::hc_up_enabled() &&
                              config.lowrank == core::q8_c1::HcUpStage::rank &&
                              core::q8_c1::wide_rows(config.lowrank, up_runtime.address))
-                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<Storage,false,true>),
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<Storage,false,true,32U>),
                         dim3(config.hidden_size/32U),dim3(32U*config.hc_count),
                         static_cast<std::size_t>(lane_chain_hyper_output_lds(config.hc_count,config.lowrank)),hip_execution_stream(),
                         normalized,low,reinterpret_cast<const void*>(up_runtime.address),config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output.address),router_copy, nullptr, hc_loads_ahead_enabled());
@@ -4774,7 +4809,7 @@ void launch_typed(
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<Storage>),
                         dim3(config.hidden_size/32U,context.logical_rows),dim3(32U*config.hc_count),
                         static_cast<std::size_t>(lane_chain_hyper_output_lds(config.hc_count,config.lowrank)),hip_execution_stream(),
-                        normalized,low,reinterpret_cast<const void*>(up_runtime.address),config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output.address),router_copy, nullptr, hc_loads_ahead_enabled());
+                        normalized,low,up_bytes,config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output.address),router_copy, nullptr, hc_loads_ahead_enabled());
                 }else if (config.prefetch_q8_output) {
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_batched_hyper_output_kernel<Storage>),
                         dim3((config.hidden_size + kStagedOutputs - 1U) / kStagedOutputs, context.logical_rows),
@@ -7793,7 +7828,11 @@ void testing::enqueue_lane_chain_hyper_output_test(const HipHyperMixLauncherConf
     auto selected=config;selected.lane_chain_output=lane_chain;validate_config(selected);
     if(!rows || rows>65535 || !normalized || !low || !up || !output || (lane_chain && reinterpret_cast<std::uintptr_t>(up)%16U))throw std::invalid_argument("lane-chain HC output test owner/rows invalid");
     const auto launch=[&]<typename Storage>(){
-        if(lane_chain){STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<Storage>),dim3(config.hidden_size/32U,rows),dim3(32U*config.hc_count),static_cast<std::size_t>(lane_chain_hyper_output_lds(config.hc_count,config.lowrank)),stream,normalized,low,up,config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output),nullptr,nullptr, hc_loads_ahead_enabled());}
+        // The decode launch's CTA selection (STRIX_HC_OUTPUT_CTA16), so the fixture covers the form decode runs.
+        using Cta16=::strix::core::hc::LaneChainOutputCta<16U>;
+        const bool cta16=strix::envcfg::flag("STRIX_HC_OUTPUT_CTA16", true) && Cta16::admits(config.hidden_size,config.hc_count);
+        if(lane_chain && cta16){STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<Storage,false,false,16U>),dim3(config.hidden_size/16U,rows),dim3(32U*Cta16::waves(config.hc_count)),static_cast<std::size_t>(Cta16::lds_bytes(config.hc_count,config.lowrank)),stream,normalized,low,up,config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output),nullptr,nullptr, hc_loads_ahead_enabled());}
+        else if(lane_chain){STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<Storage>),dim3(config.hidden_size/32U,rows),dim3(32U*config.hc_count),static_cast<std::size_t>(lane_chain_hyper_output_lds(config.hc_count,config.lowrank)),stream,normalized,low,up,config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output),nullptr,nullptr, hc_loads_ahead_enabled());}
         else{STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_batched_hyper_output_kernel<Storage>),dim3((config.hidden_size+kStagedOutputs-1U)/kStagedOutputs,rows),dim3(kStagedThreads),0,stream,normalized,low,up,config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output),nullptr);}
     };
     if(config.activation==HipActivationStorage::bf16)launch.template operator()<std::uint16_t>();else launch.template operator()<float>();

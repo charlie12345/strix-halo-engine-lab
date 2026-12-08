@@ -73,6 +73,31 @@ static_assert(hc::prompt_recompute_enabled(1U, true, true, false) &&
               !hc::prompt_recompute_enabled(1U, false, true, true) &&
               !hc::prompt_recompute_enabled(1U, true, false, true));
 
+// One-row lane-chain HC output CTA (LaneChainOutputCta): every (stream, feature) output of a CTA has exactly one
+// (wave, lane), lane L reads row L of its wave's tile (the streams' slices back to back), Features 32 is the incumbent
+// sizing, and the Qwen4 rank-256 4-stream CTA of Features 16 fits four per 64 KiB (all 128 CTAs of a row resident).
+template <std::uint32_t Features>
+bool output_cta_maps(std::uint32_t streams, std::uint32_t rank) {
+    using Cta = hc::LaneChainOutputCta<Features>;
+    if (!Cta::admits(2048U, streams)) return false;
+    unsigned seen[8][32] = {};
+    for (std::uint32_t wave = 0; wave < Cta::waves(streams); ++wave)
+        for (std::uint32_t lane = 0; lane < 32U; ++lane) {
+            const auto stream = Cta::stream(wave, lane), feature = Cta::feature(lane);
+            if (stream >= streams || feature >= Features) return false;
+            ++seen[stream][feature];
+            // Row offset of the lane's weights inside the wave tile: slice j = lane / Features, row feature.
+            const auto slice = static_cast<std::uint64_t>(stream - wave * Cta::streams_per_wave);
+            if (slice * Cta::template stream_bytes<false>(rank) + feature * hc::LaneChainTile<false>::row_bytes(rank) !=
+                static_cast<std::uint64_t>(lane) * hc::LaneChainTile<false>::row_bytes(rank)) return false;
+        }
+    for (std::uint32_t stream = 0; stream < streams; ++stream)
+        for (std::uint32_t feature = 0; feature < Features; ++feature)
+            if (seen[stream][feature] != 1U) return false;
+    return Cta::template stream_bytes<false>(rank) % 16U == 0U && Cta::template stream_bytes<true>(rank) % 16U == 0U &&
+        Cta::waves(streams) * 32U == streams * Features;
+}
+
 }  // namespace
 
 int main() {
@@ -114,6 +139,19 @@ int main() {
            recompute_pack_matches<Geometry, 4U>(), "FlashNext recompute weight pack");
     expect(recompute_pack_matches<Prompt, 1U>() && recompute_pack_matches<Prompt, 2U>() &&
            recompute_pack_matches<Prompt, 4U>(), "Qwen4 recompute weight pack");
+    for (const std::uint32_t rank : {32U, 64U, 256U, 320U, 512U})
+        for (const std::uint32_t streams : {2U, 4U, 8U}) {
+            expect(output_cta_maps<32U>(streams, rank) && output_cta_maps<16U>(streams, rank), "output CTA map 32/16");
+            if (streams % 4U == 0U) expect(output_cta_maps<8U>(streams, rank), "output CTA map 8");
+            expect(hc::LaneChainOutputCta<32U>::lds_bytes(streams, rank) == streams * (34ULL * rank + 128ULL),
+                   "output CTA 32 keeps the incumbent LDS size");
+            expect(2U * hc::LaneChainOutputCta<16U>::lds_bytes(streams, rank) == hc::LaneChainOutputCta<32U>::lds_bytes(streams, rank),
+                   "output CTA 16 halves the LDS");
+        }
+    expect(!hc::LaneChainOutputCta<16U>::admits(2048U, 3U) && !hc::LaneChainOutputCta<16U>::admits(2056U, 4U),
+           "output CTA 16 declines odd streams and hidden % 16");
+    expect(hc::LaneChainOutputCta<16U>::lds_bytes(4U, 256U) == 17664U && 4U * 17664U <= 65536U &&
+           hc::LaneChainOutputCta<32U>::lds_bytes(4U, 256U) == 35328U, "Qwen4 output CTA LDS 35,328 -> 17,664 bytes");
     if (failures != 0) return 1;
     std::puts("hc geometry tests PASS");
     return 0;

@@ -118,6 +118,37 @@ struct LaneChainTile {
     static constexpr std::uint64_t tile_bytes(std::uint32_t rank) noexcept { return block_bytes * rank; }
 };
 
+// CTA organisation of the one-row lane-chain HC output: Features output features per stream per CTA and
+// 32 / Features streams per wave, one lane per (stream, feature) output. Lane L of wave W owns stream
+// W * (32 / Features) + L / Features and feature L % Features; its weight row is row L of the wave's 32-row tile
+// (the streams' Features-row slices are staged back to back), so every output keeps its own chain, gate and mix order.
+// Features 32 is the incumbent form (one stream per wave, 34 * rank + 128 LDS bytes per stream at Q8_0); Features 16
+// halves the LDS per CTA and doubles the CTA count (Qwen4 rank 256, 4 streams: 17,664 instead of 35,328 bytes, so
+// all 128 CTAs of a row are resident in one round on a 128 KiB-per-WGP part instead of 64 CTAs in two rounds).
+template <std::uint32_t Features>
+struct LaneChainOutputCta {
+    static_assert(Features == 32U || Features == 16U || Features == 8U);
+    static constexpr std::uint32_t features = Features;
+    static constexpr std::uint32_t streams_per_wave = 32U / Features;
+    static constexpr bool admits(std::uint64_t hidden, std::uint64_t streams) noexcept {
+        return streams != 0U && streams % streams_per_wave == 0U && hidden % Features == 0U;
+    }
+    static constexpr std::uint32_t waves(std::uint32_t streams) noexcept { return streams / streams_per_wave; }
+    static constexpr std::uint32_t stream(std::uint32_t wave, std::uint32_t lane) noexcept {
+        return wave * streams_per_wave + lane / Features;
+    }
+    static constexpr std::uint32_t feature(std::uint32_t lane) noexcept { return lane % Features; }
+    // Bytes of one stream's staged slice (Features rows); a multiple of 16 when rank % 32 == 0.
+    template <bool Q6P32>
+    static constexpr std::uint64_t stream_bytes(std::uint32_t rank) noexcept {
+        return LaneChainTile<Q6P32>::row_bytes(rank) * Features;
+    }
+    // LDS of one CTA (Q8_0 sizing also covers the smaller Q6P32 tiles): the staged rows plus one FP32 gate per output.
+    static constexpr std::uint64_t lds_bytes(std::uint64_t streams, std::uint32_t rank) noexcept {
+        return streams * (stream_bytes<false>(rank) + 4U * Features);
+    }
+};
+
 // Cooperative staging of the one-row Q8_0 lane chain (LaneX form): a wave of Lanes lanes owns Chains weight rows and
 // walks them one 256-feature group at a time (8 Q8_0 blocks = 272 bytes = 17 words of 16 bytes per row). The group
 // of all Chains rows is Chains * 17 words; lane L loads words w = L + Lanes * j (j < words_per_lane), word w being

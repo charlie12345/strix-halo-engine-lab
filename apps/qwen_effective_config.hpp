@@ -212,7 +212,8 @@ inline Environment requested_prefill_environment(Get get) {
             "STRIX_QWEN_PROFILE_ALLOW_PENDING", "STRIX_QPF2K_QSA_UNION_CAP"})
         if (const char* value = get(name)) env.emplace(name, value);
     for (const char* name : {"STRIX_TURBO_ONFLY_GROUPS", "STRIX_TURBO_ONFLY_KEEP_LAYERS", "STRIX_TURBO_ONFLY_SCALE",
-            "STRIX_IU4_ROW_REDUCTION", "STRIX_IU4_R8_SINGLE_DECODE"})
+            "STRIX_IU4_ROW_REDUCTION", "STRIX_IU4_R8_SINGLE_DECODE",
+            "STRIX_QWEN_DECODE_IU4_PACK"})
         if (const char* value = get(name)) env.emplace(name, value);
     for (const char* name : {"STRIX_BITCALC_LOGITS_OUT", "STRIX_BITCALC_FORCE_TOKENS"})
         if (get(name)) env.emplace(name, "1");
@@ -794,11 +795,22 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
             const auto it = result.environment.find(name);
             return it == result.environment.end() ? std::string() : it->second;
         };
+        // A calibrated pack (STRIX_QWEN_DECODE_IU4_PACK, strix-lowbit-calib-pack, plain or iu4r-h256 coded) replaces the
+        // load-time rounding: same copies, registry and rows kernel as --turbo-weights converted, in the row's own tiers.
+        // Its content identity enters the profile fingerprint, so caches never mix two packs or a pack and the RTN copies.
+        const auto pack = scope("STRIX_QWEN_DECODE_IU4_PACK");
+        if (!pack.empty() && !std::filesystem::is_regular_file(pack))
+            throw std::invalid_argument("decode IU4 pack is missing: " + pack);
         o.turbo = onfly_i4::resolve({scope("STRIX_TURBO_ONFLY_GROUPS"), "mse", scope("STRIX_TURBO_ONFLY_KEEP_LAYERS")},
             [](const char* name) -> const char* {
             return std::string_view(name) == "STRIX_IU4_R8_SINGLE_DECODE" ? "0" : nullptr;
-        }, onfly_i4::Source::onfly);
+        }, pack.empty() ? onfly_i4::Source::onfly : onfly_i4::Source::converted, pack);
         o.turbo.single_row = true;  // the plain one-row step reads the copies too (same canonical bits as the windows)
+        if (!pack.empty()) o.product_profile.decode_iu4_pack_identity = model_content_identity_hex(pack_content_identity(pack));
+    } else if (const auto it = result.environment.find("STRIX_QWEN_DECODE_IU4_PACK");
+               it != result.environment.end() && !it->second.empty()) {
+        throw std::invalid_argument("STRIX_QWEN_DECODE_IU4_PACK requires the decode_iu4 row (STRIX_QWEN_DECODE_IU4=1) on its "
+                                    "admitted route");
     }
     o.product_profile.onfly = o.turbo;
     validate_onfly_i4_routes(o);
@@ -1223,6 +1235,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
                                                                     "projections");
         result.options.turbo = qwen_request_turbo_weights(request, result);
         result.options.product_profile.onfly = result.options.turbo;
+        result.options.product_profile.decode_iu4_pack_identity.clear();
         validate_onfly_i4_routes(result.options);
     }
     result.options.ple_paged = page_ple;

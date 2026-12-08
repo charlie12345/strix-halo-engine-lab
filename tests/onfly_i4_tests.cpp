@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -491,6 +493,60 @@ int main() {
             });
             expect(captured.contains("STRIX_TURBO_ONFLY_KEEP_LAYERS") && captured.contains("STRIX_TURBO_ONFLY_GROUPS"),
                    "the process environment capture carries both scope keys to the resolver");
+        }
+        {
+            // Calibrated decode_iu4 pack (STRIX_QWEN_DECODE_IU4_PACK): FAST and TURBO serve converted copies under the
+            // row (same loader / registry / rows kernel as --turbo-weights converted); the pack's content identity
+            // enters the fingerprint (two packs never share a cache space with each other or with the RTN copies); a
+            // missing file and a pack without the row are refused; the environment capture carries the key.
+            namespace fs = std::filesystem;
+            const auto dir = fs::temp_directory_path() / "strix-onfly-i4-tests-iu4-pack";
+            fs::create_directories(dir / "a");
+            fs::create_directories(dir / "b");
+            const auto pack_a = (dir / "a" / "qwen4.lowbit-pack").string(), pack_b = (dir / "b" / "qwen4.lowbit-pack").string();
+            { std::ofstream(pack_a, std::ios::binary) << "pack-a"; }
+            { std::ofstream(pack_b, std::ios::binary) << "pack-b"; }
+            const auto expect_throws = [](const auto& body, const char* message) {
+                bool refused = false;
+                try { body(); } catch (const std::invalid_argument&) { refused = true; }
+                expect(refused, message);
+            };
+            for (const auto tier : {p::Name::fast, p::Name::turbo}) {
+                auto options = options_for({});
+                p::Inputs inputs;
+                inputs.env = [](const char* key) -> const char* {
+                    return std::string_view(key) == "STRIX_QWEN_DECODE_IU4" ? "1" : nullptr;
+                };
+                options.product_profile = p::resolve(tier, inputs);
+                const auto rtn = decode_cli::initialize_prefill_config({options, {}});
+                const auto a = decode_cli::initialize_prefill_config({options, {{"STRIX_QWEN_DECODE_IU4_PACK", pack_a}}});
+                const auto b = decode_cli::initialize_prefill_config({options, {{"STRIX_QWEN_DECODE_IU4_PACK", pack_b}}});
+                expect(a.options.qwen_decode_iu4 && a.options.turbo.converted() && a.options.turbo.pack == pack_a &&
+                       a.options.turbo.single_row && a.options.turbo.groups == onfly_i4::all_groups &&
+                       rtn.options.turbo.source == onfly_i4::Source::onfly && rtn.options.product_profile.decode_iu4_pack_identity.empty(),
+                       "decode_iu4 with a pack serves the converted copies on the plain step and the windows");
+                expect(a.options.product_profile.decode_iu4_pack_identity.size() == 64U &&
+                       a.options.product_profile.decode_iu4_pack_identity != b.options.product_profile.decode_iu4_pack_identity &&
+                       a.options.product_profile.fingerprint() != b.options.product_profile.fingerprint() &&
+                       a.options.product_profile.fingerprint() != rtn.options.product_profile.fingerprint() &&
+                       a.options.turbo.identity() != rtn.options.turbo.identity(),
+                       "the pack content identity enters the profile fingerprint and the weight identity");
+                expect(a.options.product_profile.json().find(a.options.product_profile.decode_iu4_pack_identity) != std::string::npos,
+                       "the effective configuration names the pack identity on the decode_iu4 row");
+                expect_throws([&] { (void)decode_cli::initialize_prefill_config({options, {{"STRIX_QWEN_DECODE_IU4_PACK",
+                                    (dir / "absent.lowbit-pack").string()}}}); },
+                              "a missing decode_iu4 pack is refused");
+                auto off = options_for({});
+                off.product_profile = p::resolve(tier, {});
+                expect_throws([&] { (void)decode_cli::initialize_prefill_config({off, {{"STRIX_QWEN_DECODE_IU4_PACK", pack_a}}}); },
+                              "a decode_iu4 pack without the row is refused");
+            }
+            const auto captured = decode_cli::requested_prefill_environment([&](const char* name) -> const char* {
+                return std::string_view(name) == "STRIX_QWEN_DECODE_IU4_PACK" ? pack_a.c_str() : nullptr;
+            });
+            expect(captured.contains("STRIX_QWEN_DECODE_IU4_PACK"), "the environment capture carries the decode_iu4 pack");
+            std::error_code ec;
+            fs::remove_all(dir, ec);
         }
         {
             // decode_q6p=2: q6p32-mse-v2 dense copies (head Q8_0) under fast|turbo; EXACT refuses; unknown values throw.

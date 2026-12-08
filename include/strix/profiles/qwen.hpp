@@ -78,6 +78,8 @@ struct Resolution {
     ::strix::profile::turbo::Weights weights{};  // weight toggle (native outside turbo)
     ::strix::onfly_i4::Resolved onfly{};
     std::string decode_q4_pack_identity{};
+    // Content identity of the calibrated decode_iu4 pack (STRIX_QWEN_DECODE_IU4_PACK; empty = load-time rounding).
+    std::string decode_iu4_pack_identity{};
     bool is_turbo() const { return profile == Name::turbo; }
     std::string versioned() const { return is_turbo() ? std::string(kTurboVersion) : std::string(name(profile)); }
     // Effective lever values (not how they were set), as in the shared strix::profile::Resolution::fingerprint().
@@ -86,6 +88,7 @@ struct Resolution {
         h = ::strix::host_fnv::field(h, qualification());
         h = ::strix::host_fnv::field(h, weights.identity());
         if (!decode_q4_pack_identity.empty()) h = ::strix::host_fnv::field(h, decode_q4_pack_identity);
+        if (!decode_iu4_pack_identity.empty()) h = ::strix::host_fnv::field(h, "decode_iu4_pack:" + decode_iu4_pack_identity);
         for (const auto& entry : entries) {
             if (entry.lever->omit_builtin_ladder && entry.value == entry.lever->builtin) continue;
             h = ::strix::host_fnv::field(h, entry.lever->name);
@@ -141,6 +144,10 @@ struct Resolution {
             if (!entry.promotion_reference.empty())
                 row.set("promotion_reference", serve::Json(entry.promotion_reference));
             if (!entry.reason.empty()) row.set("reason", serve::Json(entry.reason));
+            if (lever.name == "decode_iu4" && !decode_iu4_pack_identity.empty()) {
+                row.set("weights", serve::parse_json(onfly.json()));
+                row.set("pack_identity", serve::Json(decode_iu4_pack_identity));
+            }
             rows.set(std::string(lever.name), std::move(row));
             if (entry.status == Status::pending) {
                 auto item = serve::Json::object();

@@ -69,6 +69,10 @@ block, so the group maximum that sets the 4-bit step moves towards the RMS.
   launcher reads (`q6p::iu4::find_rows`); a consumer that does not rotate (the `q4_g64` head and HC rows) is refused.
   A site whose segments mix bases keeps its Q8_0 launch. Qwen reads it through `--turbo-weights converted
   --turbo-weights-pack PACK`; the load receipt counts `rotated_h256` copies.
+- The Qwen `decode_iu4` row (FAST and TURBO, `STRIX_QWEN_DECODE_IU4=1`) takes a calibrated pack with
+  `STRIX_QWEN_DECODE_IU4_PACK=PACK` instead of rounding at load: same copies, registry and rows kernel as the converted
+  weights, under the row's own tiers and gate. The pack content identity enters the profile fingerprint and the
+  effective configuration (`decode_iu4.pack_identity`); a missing pack, or a pack without the row, is refused.
 - `strix-iu4-gptq --rotate h256` reports, per tensor and per class, the RTN error of both bases (data-free without
   `--calib`: the relative weight error, which is the output error for isotropic inputs) and can write a quality
   `--proxy` GGUF (Q8_0 of the copy taken back to the original basis; pessimistic, because it also changes the prompt).

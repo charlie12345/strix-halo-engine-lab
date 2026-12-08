@@ -186,3 +186,15 @@ fidelity and complete-workload performance qualification remain future gates.
 This host fixture grants no device exactness, speed claim or automatic numerical
 opt-in. A future rebase may publish a new immutable checkpoint only at a validated
 sync point; this implementation never mutates or republishes its base.
+
+## Packed recurrent matrices in Qwen HIP
+
+The FAST and TURBO profiles admit the explicit `STRIX_RECURRENT_STATE=f16`
+and `STRIX_RECURRENT_STATE=bf16` values. FP32 remains the default in all three tiers. The shared model
+contract prices the selected matrix element width and records its encoding in
+the state layout identity. Both packed formats use FP32 recurrence arithmetic.
+At each token boundary the tile prefill and verification paths round the
+retained state to the selected encoding, including between rows in the same
+call. The HIP FP16 WMMA prefill scan keeps FP32 accumulators within each 32-row
+chunk and rounds the carried state at chunk boundaries. Use
+`--print-effective-config` to see the selected encoding.

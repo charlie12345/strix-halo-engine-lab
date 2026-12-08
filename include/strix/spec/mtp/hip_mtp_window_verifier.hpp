@@ -2,7 +2,9 @@
 #include <memory>
 #include <string>
 #include "strix/spec/mtp/hip_mtp_target_hidden.hpp"
-#include "strix/mtp_depth_window_controller.hpp"
+#include "strix/spec/mtp/mtp_depth_window_controller.hpp"
+#include "strix/spec/mtp/hip_mtp_device_accept.hpp"
+#include "strix/spec/mtp/mtp_depth_window_controller.hpp"
 #include "strix/spec/mtp/mtp_decode_policy.hpp"
 #include "strix/spec/mtp/hip_mtp_target_window.hpp"
 #include "strix/spec/mtp/hip_mtp_target_checkpoint.hpp"
@@ -41,6 +43,8 @@ struct HipMtpVerifiedTargetRows {
     // Shared cohort execution is counted once by the caller, not per member.
     std::uint64_t target_forwards=0;
     std::uint32_t chosen_rows=1; // window owner rows, 1 = serial target steps
+    HipMtpDeviceSeed device_seed;
+    std::optional<HipMtpTargetWindowCompletion> target_completion;
 };
 // Min-p controller cost samples per owner (rows 1 = serial, per emitted token); cycle_ms_ema is the current
 // estimate (EMA with STRIX_MTP_WINDOW_COST=legacy, else robust, D-042); probes = re-probe choices.
@@ -112,13 +116,17 @@ public:
         const HipMtpTargetHiddenTicket& initial,std::span<const std::uint32_t> candidates,
         std::uint32_t output_budget,std::span<const std::uint32_t> eos_tokens,
         std::span<const float> candidate_probabilities={},std::span<const TokenDraft> sampled_drafts={},
-        std::span<const float> candidate_runner_ups={},MtpSelectionTransaction* transaction=nullptr);
+        std::span<const float> candidate_runner_ups={},MtpSelectionTransaction* transaction=nullptr,
+        const HipMtpResidentDraft* resident=nullptr);
+    [[nodiscard]] std::uint32_t resident_rows(const SerialSessionContext&,std::uint32_t drafts,
+        std::uint32_t budget) const noexcept;
     [[nodiscard]] bool policy_selection_admitted() const noexcept;
     // Whether one more draft can still pay off. Min-p controller: the next larger window, with the remaining
     // drafts assumed as likely as the last one, beats the best window the current drafts already allow.
     // Survival controller: some longer chain, at the calibrated lookahead acceptance, beats the best option
     // of the drafts so far (plus one exploration draft after a weak first draft).
     [[nodiscard]] bool worth_drafting(std::span<const float> probabilities,std::span<const float> runner_ups={}) const;
+    [[nodiscard]] spec::MtpDraftSchedule draft_schedule() const;
     [[nodiscard]] bool survival_controller() const noexcept;
     [[nodiscard]] bool depth_controller() const noexcept;
     [[nodiscard]] std::vector<MtpDepthWindowController::CostStats> depth_cost_stats() const;
@@ -151,6 +159,9 @@ public:
                                        std::uint32_t budget) const;
     [[nodiscard]] bool cohort_fits(const SerialSessionContext&,std::uint32_t rows,std::size_t candidates,
         std::uint32_t output_budget) const;
+    // Greedy grouped verification may keep a shorter prefix of a padded owner.
+    [[nodiscard]] bool cohort_prefix_fits(const SerialSessionContext&,std::uint32_t rows,std::uint32_t active,
+        std::uint32_t output_budget) const;
     [[nodiscard]] std::shared_ptr<HipKnownPrefixWindow> owner_with_rows(std::uint32_t rows) const;
     // Verifies the drafts of several sessions with one cohort window
     // (HipKnownPrefixWindow::execute_mtp_cohort) on primary, an idle owner of the requests' total
@@ -176,7 +187,7 @@ public:
     class CohortPass;
     [[nodiscard]] static std::shared_ptr<CohortPass> forward_cohort(std::span<const HipMtpCohortVerifyRequest> requests,
         std::span<HipKnownPrefixWindow* const> primaries,std::span<const std::size_t> chunks,
-        std::span<const std::size_t> chunks_per_pass = {});
+        std::span<const std::size_t> chunks_per_pass = {}, bool tiled_wide = false);
     [[nodiscard]] static std::span<const std::uint32_t> selected(const CohortPass& pass,std::size_t request);
     // A selection transaction's refusal in request a of a pending pass (its selected rows stop before the refused row).
     [[nodiscard]] static std::optional<std::string> selection_failure(const CohortPass& pass,std::size_t request);

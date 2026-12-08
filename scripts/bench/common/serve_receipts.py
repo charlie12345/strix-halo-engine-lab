@@ -16,6 +16,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import receipt  # noqa: E402
+from serve_request_ids import collect  # noqa: E402
 
 
 def main(argv=None):
@@ -42,6 +43,12 @@ def main(argv=None):
     base = receipt.process_reasons(meta) + receipt.telemetry_reasons(
         rows, args.min_avail_gb, receipt.growth(ev), klog,
         receipt.read_text(os.path.join(sdir, "sampler.error")))
+    stderr = os.path.join(sdir, "stderr")
+    if os.path.isfile(stderr):
+        try:
+            collect(stderr, os.path.join(args.dir, "req_ids.txt"))
+        except (OSError, ValueError) as error:
+            base.append("per-request IDs: %s" % error)
     preflight = meta.get("host_preflight")
     if preflight is not None:
         base.extend(preflight["failures"])

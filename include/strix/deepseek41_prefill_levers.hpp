@@ -50,8 +50,8 @@ inline constexpr std::string_view kPrefillLeverSources[] = {
     "src/hip_ds41_rn_table.hip",
     "src/hip_ds41_rn_wide.hip",
     "src/hip_ds41_routes_fast.hip",
-    "src/hip_ds41_trellis.hip",
-    "src/hip_ds41_trellis_group.hip",
+    "src/core/lowprec_hip/ds41_trellis.hip",
+    "src/core/lowprec_hip/ds41_trellis_group.hip",
 };
 
 inline constexpr PrefillLever kPrefillLevers[] = {
@@ -171,6 +171,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_PREFILL_DENSE_MIN_ROWS", PrefillLeverClass::construct},
     {"STRIX_DS41_PREFILL_DENSE_SITES", PrefillLeverClass::construct},
     {"STRIX_DS41_PREFILL_EARLY_QB", PrefillLeverClass::construct},  // row_split only
+    {"STRIX_DS41_PREFILL_EARLY_QB_MIB", PrefillLeverClass::construct},  // extra row-split q_b scratch
     {"STRIX_DS41_PREFILL_EXPERT_TP", PrefillLeverClass::reload},  // expert ownership and the weights loaded
     {"STRIX_DS41_PREFILL_FINAL_KV", PrefillLeverClass::cached},
     {"STRIX_DS41_PREFILL_FP16_A8", PrefillLeverClass::construct},
@@ -218,6 +219,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_PREFILL_WINDOW_MEAN", PrefillLeverClass::reload},
     {"STRIX_DS41_PREPARED_ROOT", PrefillLeverClass::reload},  // where the weights are loaded from
     {"STRIX_DS41_PROFILE_ALLOW_PENDING", PrefillLeverClass::reload},
+    {"STRIX_DS41_PROMPT_Q8_F16", PrefillLeverClass::construct},
     {"STRIX_DS41_QA_KV", PrefillLeverClass::reload},
     {"STRIX_DS41_R1FUSE_QNORM_A8", PrefillLeverClass::reload},
     {"STRIX_DS41_R1FUSE_ROUTES", PrefillLeverClass::cached},

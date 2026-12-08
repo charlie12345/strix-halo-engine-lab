@@ -17,6 +17,7 @@
 #include <random>
 #include <string>
 #include <vector>
+#include "strix/levers.hpp"
 
 #include "cpu/core/routed_expert.hpp"
 #include "strix/env_flags.hpp"
@@ -402,7 +403,7 @@ int main() {
     Rng rng(0x5eedULL);
     std::string dir;
     bool synthetic = false;
-    if (const char* e = std::getenv("STRIX_EXP_TABLES")) dir = e;
+    if (const char* e = ::strix::levers::raw("STRIX_EXP_TABLES")) dir = e;
     else {
         dir = (std::filesystem::temp_directory_path() / "strix_expert_test_tables").string();
         write_tables(dir, rng);
@@ -416,12 +417,13 @@ int main() {
     const std::vector<Sz> sizes = {{{512, 256}, {1, 2, 3, 5, 8, 13, 16, 40}, 6}, {{2560, 640}, {1, 5, 16, 40}, 4}};
     const unsigned thread_counts[] = {1, 3, 16};
     for (const auto& sz : sizes)
-        for (int gf = 0; gf < 2; ++gf)
-            for (int df = 0; df < 2; ++df) {
-                const Layer L = make_layer(rng, sz.sh, static_cast<ex::GateFormat>(gf), static_cast<ex::DownFormat>(df), sz.experts);
+        for (const auto gf : {ex::GateFormat::q4_k, ex::GateFormat::q5_k})
+            for (const auto df : {ex::DownFormat::q5_1, ex::DownFormat::q8_0}) {
+                const Layer L = make_layer(rng, sz.sh, gf, df, sz.experts);
                 for (u32 n : sz.counts) {
                     Case c = make_case(rng, sz.sh.hidden, sz.experts, n, false);
-                    const std::string tag = std::string(gf ? "q5k" : "q4k") + (df ? "/q8_0 " : "/q5_1 ") + std::to_string(sz.sh.hidden) + "x" +
+                    const std::string tag = std::string(gf == ex::GateFormat::q5_k ? "q5k" : "q4k") +
+                                            (df == ex::DownFormat::q8_0 ? "/q8_0 " : "/q5_1 ") + std::to_string(sz.sh.hidden) + "x" +
                                             std::to_string(sz.sh.ffn) + " n=" + std::to_string(n);
                     const u32 rows = static_cast<u32>(c.rows.size());
                     Out ref = blank(rows, sz.sh.hidden), orc = blank(rows, sz.sh.hidden);

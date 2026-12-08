@@ -1,6 +1,8 @@
 #include "strix/qwen_model_description.hpp"
+#include "strix/model/a4_policy_value.hpp"
 #include "strix/model_data/qwen3_8_flash_next.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
+#include "strix/qwen/model_geometry.hpp"
 
 #include <cmath>
 #include <limits>
@@ -105,7 +107,8 @@ struct Checks {
     }
     void unknown(const Value::Table& table, const std::string& prefix = "") {
         for (const auto& [key, value] : table) {
-            if (prefix.empty() && model_description::is_launch_metadata(key)) continue;
+            // The state handoff consumes [pair] through generated descriptors, outside the tensor contract.
+            if (prefix.empty() && (model_description::is_launch_metadata(key) || key == "pair")) continue;
             const auto path = prefix + key;
             if (known.contains(path)) continue;
             if (const auto* child = std::get_if<Value::Table>(&value.data)) {
@@ -221,6 +224,18 @@ ModelContract read_contract(const ModelDescription& file, Checks& check, const M
         check.fixed(file, "formats.dense_projection", Value{std::string(f::dense_projection)});
         check.fixed(file, "formats.normalization", Value{std::string(f::normalization)});
         check.fixed(file, "formats.index_projection", Value{std::string(f::index_projection)});
+        // Image tower geometry and vision token ids (src/qwen/vision/qwen_vision.hpp reads the compiled copy).
+        namespace v = model_data::qwen4_35b_a3b::vision;
+        const std::pair<const char*, std::int64_t> vision_ints[] = {
+            {"vision.depth", v::depth}, {"vision.hidden_size", v::hidden_size}, {"vision.num_heads", v::num_heads},
+            {"vision.intermediate_size", v::intermediate_size}, {"vision.patch_size", v::patch_size},
+            {"vision.temporal_patch_size", v::temporal_patch_size}, {"vision.spatial_merge_size", v::spatial_merge_size},
+            {"vision.num_position_embeddings", v::num_position_embeddings}, {"vision.out_hidden_size", v::out_hidden_size},
+            {"vision.image_token_id", v::image_token_id}, {"vision.video_token_id", v::video_token_id},
+            {"vision.vision_start_token_id", v::vision_start_token_id}, {"vision.vision_end_token_id", v::vision_end_token_id}};
+        for (const auto& [key, value] : vision_ints) check.fixed(file, key, Value{value});
+        check.fixed(file, "vision.hidden_act", Value{std::string(v::hidden_act)});
+        check.fixed(file, "vision.projector_type", Value{std::string(v::projector_type)});
     }
     // Residency thresholds and grouped-prefill bands are model data; the generated header is the
     // compiled copy the CUDA hybrid and the qualification registry consume, so the file must equal it.
@@ -242,6 +257,15 @@ ModelContract read_contract(const ModelDescription& file, Checks& check, const M
         }
         check.fixed(file, "moe.prefill_operands", Value{std::move(bands)});
     }
+    // W4A4 expert recipe (strix/lowprec/a4_policy.hpp): the file must equal the compiled copy.
+    const auto a4_leaves = [&](const Value& policy) {
+        for (const auto& [key, leaf] : std::get<Value::Table>(policy.data)) check.fixed(file, "moe.a4_policy." + key, leaf);
+    };
+    if (flash_next) a4_leaves(STRIX_A4_POLICY_VALUE(model_data::qwen3_8_flash_next::moe));
+    else if (out.name == "qwen4-35b-a3b") a4_leaves(STRIX_A4_POLICY_VALUE(model_data::qwen4_35b_a3b::moe));
+    // FAST gate v2 receipt of the lever column (ModelContract::fast_gate_v2): the file must equal the compiled copy.
+    if (out.name == "qwen4-35b-a3b")
+        check.fixed(file, "gates.fast_v2", Value{std::string(model_data::qwen4_35b_a3b::gates::fast_v2)});
     check.unknown(file.fields);
     if (check.errors.empty()) {
         const auto error = out.validate();
@@ -373,20 +397,15 @@ ModelContract resolve_gguf_contract(const gguf::FileInfo& file) {
         if (e->signed_value && *e->signed_value >= 0) return static_cast<std::uint64_t>(*e->signed_value);
         return std::nullopt;
     };
-    std::vector<ModelContract> same_arch;
+    // Two described packs share one converter architecture name (qwen4exp): width and depth pick the model through
+    // the shared Qwen geometry selector (strix/qwen/model_geometry.hpp), the one the CUDA engine uses too.
+    const std::string prefix = *arch->string_value + ".";
+    if (const auto* geometry = qwen::select_geometry(*arch->string_value, read_uint(prefix + "embedding_length"),
+                                                     read_uint(prefix + "block_count")))
+        if (auto described = ModelContract::described_qwen_contract(geometry->name)) return *described;
     for (auto& m : ModelContract::described_qwen_contracts())
-        if (m.gguf_architecture == *arch->string_value) same_arch.push_back(std::move(m));
-    if (same_arch.empty()) return ModelContract::qwen38_flash_next();  // assert_gguf_matches refuses it as before
-    // Two described packs share one converter architecture name (qwen4exp): width and depth pick the contract.
-    // A pack holding the MTP layer counts it in block_count (hidden layers + 1).
-    for (const auto& m : same_arch) {
-        const std::string prefix = std::string(m.gguf_architecture) + ".";
-        const auto hidden = read_uint(prefix + "embedding_length"), layers = read_uint(prefix + "block_count");
-        if ((!hidden || *hidden == m.hidden_size) &&
-            (!layers || *layers == m.hidden_layers || *layers == m.hidden_layers + m.mtp_full_attention_layers))
-            return m;
-    }
-    return same_arch.front();  // nothing fits: its GGUF check reports every mismatching key
+        if (m.gguf_architecture == *arch->string_value) return m;  // nothing fits: its GGUF check reports every key
+    return ModelContract::qwen38_flash_next();  // assert_gguf_matches refuses it as before
 }
 
 } // namespace strix::qwen_description

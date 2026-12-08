@@ -34,7 +34,7 @@ rank = 64
 softcap = 30.0
 
 [moe]
-grouped_decode_min_slots = 16
+expert_batch_decode_min_slots = 16
 # Physical row heights to evaluate in host route-trace replay.
 expert_tile_capacities = [16, 32, 48]
 mxfp8_first = 20
@@ -44,6 +44,20 @@ up_softcap = 25.0
 
 # Explicit TURBO decode/verify candidate, pending its own gate v2 and timing.
 # Zero-based logical visits in the last pass through the repeated core.
+
+# W4A4 expert activation recipe (strix/lowprec/a4_policy.hpp, contract moe-a4-policy-v1): [gate_up, down] pairs.
+# A FAST candidate until its gate v2 receipt (wave4 TICKET); EXACT never reads it. a8_layers keep the A8 class.
+# Layers 20-23 are the checkpoint's own MXFP8 expert layers (mxfp8_first).
+[moe.a4_policy]
+rotation = [128, 128]
+group = [32, 32]
+weight = "mse_clip"
+smooth_gate_up = "off"
+smooth_down = "off"
+smooth_alpha = 0.5
+a8_layers = ["0:all", "20-23:all"]
+evidence = "tools/a4_quality/README.md"
+
 [moe.route_prune]
 first_visit = 30
 end_visit = 42
@@ -128,6 +142,9 @@ lookup = true
 probe_drafts = true
 
 # FAST/TURBO adaptive draft policy. The block contains the anchor and up to seven proposals.
+# Its per-live cap is max_draft_by_live above (STRIX_SPEC_ADAPTIVE_TABLE=declared, the default). The opt-in value
+# verify caps it with the table the serving verify path admits (the full-round {7,7} where the server widens it);
+# opt-in until the per-round C1/C8 device A/B is on record. Startup prints strix-adaptive-table/v1.
 [drafter.policy.adaptive]
 block_rows = 8
 sidecar_from = 49152
@@ -246,6 +263,14 @@ objective = "throughput"
 
 # Two or more requests ready at once (strix-serve --concurrency N, strix-router with N endpoints): each request runs on
 # one node with the single-node identity, so both nodes work instead of one. A single request keeps the default.
+# Explicit experimental placement exposed for inspection pending the native adapter.
+[multi_device.forms.hybrid_ep_tp]
+ranks = 2
+components = ["moe"]
+expert_partition = "expert_ids"
+expert_schedule = "route-balanced"
+wire = "reference"
+
 [multi_device.regimes.concurrent]
 phase = "request"
 min_ready_requests = 2
@@ -254,3 +279,32 @@ prefer = ["replica"]
 # Catalogue engines whose levers --all-on may turn on for this model (docs/optimizations.json "all_on" rows).
 [catalogue]
 engines = ["inkling2-mini"]
+
+# Executable decode spec (strix-model/v2 stage graph) that src/exec/lowering.cpp lowers onto the backend catalogue.
+[exec]
+spec = "spec/inkling2-mini.toml"
+
+[multi_device.partition]
+# PP prices logical visit cuts from the native loop and counts checkpoint weights once for residency.
+# At the widest cut the seam has seven FP32 images (mini_seam_layout).
+tensor_prefix = "model.llm."
+head_prefix = "unembed."
+native_visits = true
+prefill_chunk_rows = 8192
+layers = 24
+width = 2304
+mixer_units = 8 # TP slices the eight GQA groups, each with three query heads.
+dense_units = 1
+experts = 128
+top_k = 8
+vocab_units = 200058
+state_bytes_per_context_row = 4096 # BF16 K and V per visit. Uses full context as an upper bound for sliding visits.
+state_fixed_bytes = 79872 # Three FP32 history rows across 2 x 1024 and 2 x 2304 channels, per visit.
+state_bytes_per_row = 196608 # BF16 K and V across all 48 visits, before sliding-window clipping.
+join_bytes_per_row = 9216
+seam_bytes_per_row = 64512
+join = "reduce" # The TP output projection folds partial sums. There is no qualified multi-rank EXACT fold.
+expert_join = "slots" # EP returns routed rows in slot order for the reference combine.
+resident_experts = true
+reduce_reference_world = 0
+drafter = true

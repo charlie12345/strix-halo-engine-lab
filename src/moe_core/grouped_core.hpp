@@ -22,12 +22,12 @@ struct Accum {
 };
 
 // No launch policy lives here: adapters retain their kernel signatures and row policy.
-template <template <int> class WeightDecode> struct GroupedDecodeTraits {
+template <template <int> class WeightDecode> struct ExpertBatchDecodeTraits {
     template <int Bits> using Decode = ScalarDecode<Bits, WeightDecode>;
 };
 
 template <template <int> class WeightDecode, class ExpertLayout, class InputTransform, class Epilogue,
-          class Traits = GroupedDecodeTraits<WeightDecode>, class Policy = GroupedPrefillPolicy<>>
+          class Traits = ExpertBatchDecodeTraits<WeightDecode>, class Policy = GroupedPrefillPolicy<>>
 struct GroupedCore : Policy {
     using Input = InputTransform;
     using Output = Epilogue;

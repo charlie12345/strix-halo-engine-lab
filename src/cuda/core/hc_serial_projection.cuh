@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/hc_core.hpp"
+#include "norms/lds_tree.cuh"
 #include "trellis_math.cuh"
 
 #include <cuda_runtime.h>
@@ -17,19 +18,7 @@ struct PolynomialArithmetic {
     __host__ __device__ static float sigmoid(float x) { return 1.f / (1.f + exp(-x)); }
 };
 
-template <unsigned L>
-__device__ float lds_tree(float* s, float a) {
-    const unsigned l = threadIdx.x;
-    s[l] = a;
-    __syncthreads();
-    for (unsigned h = L / 2; h; h /= 2) {
-        if (l < h) s[l] += s[l + h];
-        __syncthreads();
-    }
-    const float sum = s[0];
-    __syncthreads();
-    return sum;
-}
+using row_math::lds_tree;
 
 __device__ inline float inv_sqrt(float x) { return 1.f / sqrtf(x); }
 
@@ -131,7 +120,7 @@ __global__ __launch_bounds__(256) void hc_pre_staged(const float* X, const float
 }
 
 template <class Plan>
-__global__ void hc_expand_kernel(const float* X, const float* mix, const float* y, float* Xo, unsigned* flag, unsigned flag_stride) {
+__global__ void hc_residual_expand_kernel(const float* X, const float* mix, const float* y, float* Xo, unsigned* flag, unsigned flag_stride) {
     const unsigned r = blockIdx.y, d = blockIdx.x * 256 + threadIdx.x;
     if (d >= Plan::hidden) return;
     if (flag) flag += static_cast<std::size_t>(r) * flag_stride;  // stride 0: one flag for the call; 1: per-row flags (spec)

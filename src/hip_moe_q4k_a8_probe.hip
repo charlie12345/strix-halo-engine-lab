@@ -9,7 +9,7 @@
 #include "strix/hip_launch_context.hpp"
 #include "strix/deferred_moe_status.hpp"
 #include "strix/moe_slot_merge.hpp"
-#include "moe_core/grouped_decode_plan.hpp"
+#include "moe_core/expert_batch_decode_plan.hpp"
 #if defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
 #error "Q4K A8G32 requires nonfinite checks and strict floating-point semantics"
 #endif
@@ -87,22 +87,28 @@ __global__ void quantize(const void* input, unsigned hidden, signed char* codes,
 // Only defined entries are written. Experts <= 512 <= blockDim. The union holds
 // the first `active` rows; batches keep the physical `rows` cap of the kernels (at most 8:
 // opt-in 16-row cohorts use 16-assignment batches). Histogram
-// buckets saturate at 8.
-__device__ void build_csr(const known_rows::PrologueRows& v, unsigned rows, unsigned active, unsigned experts, unsigned top_k, unsigned batch_cap) {
+// buckets saturate at 8. Rows: the by-value PrologueRows or a wide cohort union's PrologueRowsTable, whose
+// assignments (up to max_cohort_assignments) exceed the CTA and are strided over it.
+template<unsigned Assignments,class Body> __device__ __forceinline__ void each_assignment(unsigned count,Body&& body) {
+    if constexpr(Assignments<=1024U){if(threadIdx.x<count)body(static_cast<unsigned>(threadIdx.x));}
+    else for(unsigned a=threadIdx.x;a<count;a+=blockDim.x)body(a);
+}
+template<class Rows,unsigned Assignments>
+__device__ void build_csr(const Rows& v, unsigned rows, unsigned active, unsigned experts, unsigned top_k, unsigned batch_cap) {
     const auto& csr=v.csr;
     const unsigned t=threadIdx.x,count=active*top_k;
-    __shared__ unsigned expert_of[known_rows::max_assignments],first[known_rows::max_assignments],start[512],scan[3][512],hist[16],failure,duplicates,maximum;
+    __shared__ unsigned expert_of[Assignments],first[Assignments],start[512],scan[3][512],hist[16],failure,duplicates,maximum;
     const unsigned cap=min(rows,batch_cap);
     if(t==0){failure=0U;duplicates=0U;maximum=0U;}
     if(t<16U)hist[t]=0U;
     __syncthreads();
-    if(t<count) {
-        const unsigned e=v.routes[t/top_k][t%top_k];expert_of[t]=e;
-        if(e>=experts||!isfinite(v.route_weights[t/top_k][t%top_k]))atomicOr(&failure,invalid_route);
-    }
+    each_assignment<Assignments>(count,[&](unsigned a) {
+        const unsigned e=v.routes[a/top_k][a%top_k];expert_of[a]=e;
+        if(e>=experts||!isfinite(v.route_weights[a/top_k][a%top_k]))atomicOr(&failure,invalid_route);
+    });
     __syncthreads();
     if(failure){if(t<32U)csr.summary[t]=t==0U?failure:t==3U?count:t==6U?active:t==7U?1U:0U;return;}
-    if(t<count){unsigned f=1U;for(unsigned a=t-t%top_k;a<t;++a)f&=expert_of[a]!=expert_of[t];first[t]=f;}
+    each_assignment<Assignments>(count,[&](unsigned x){unsigned f=1U;for(unsigned a=x-x%top_k;a<x;++a)f&=expert_of[a]!=expert_of[x];first[x]=f;});
     __syncthreads();
     unsigned n=0U,unique=0U;
     if(t<experts)for(unsigned a=0;a<count;++a)if(expert_of[a]==t){++n;unique+=first[a];}
@@ -126,11 +132,11 @@ __device__ void build_csr(const known_rows::PrologueRows& v, unsigned rows, unsi
         }
     }
     __syncthreads();
-    if(t<count) {
-        const unsigned e=expert_of[t];unsigned rank=0U;
-        for(unsigned a=0;a<t;++a)rank+=expert_of[a]==e;
-        csr.rows[start[e]+rank]=t/top_k;csr.slots[start[e]+rank]=t%top_k;
-    }
+    each_assignment<Assignments>(count,[&](unsigned x) {
+        const unsigned e=expert_of[x];unsigned rank=0U;
+        for(unsigned a=0;a<x;++a)rank+=expert_of[a]==e;
+        csr.rows[start[e]+rank]=x/top_k;csr.slots[start[e]+rank]=x%top_k;
+    });
     if(t==0U)csr.begins[scan[2][511]]=count;
     if(t<32U)csr.summary[t]=t==1U?scan[1][511]:t==2U?scan[2][511]:t==3U?count:t==4U?duplicates:t==5U?maximum:
         t==6U?active:t==7U?1U:t>=8U&&t<24U?hist[t-8U]:0U;
@@ -138,11 +144,11 @@ __device__ void build_csr(const known_rows::PrologueRows& v, unsigned rows, unsi
 // Window prologue, 1024-thread CTA per row: the incumbent clear, both route
 // validators and the quantizer in their original order; status is written
 // once by thread 0. CTA `rows` builds the CSR of the first `active` rows concurrently.
-template<bool Bf16>
-__global__ void window_prologue(known_rows::PrologueRows v, unsigned rows, unsigned hidden, unsigned top_k, unsigned experts,
+template<bool Bf16,class Rows=known_rows::PrologueRows,unsigned Assignments=known_rows::max_assignments>
+__global__ void window_prologue(Rows v, unsigned rows, unsigned hidden, unsigned top_k, unsigned experts,
     unsigned clear_words, unsigned active, unsigned batch_cap) {
     const unsigned row=blockIdx.x;
-    if(row==rows){build_csr(v,rows,active,experts,top_k,batch_cap);return;}
+    if(row==rows){build_csr<Rows,Assignments>(v,rows,active,experts,top_k,batch_cap);return;}
     __shared__ unsigned route_bits;
     if(threadIdx.x==0) route_bits=0;
     for(unsigned i=threadIdx.x;i<clear_words;i+=blockDim.x) v.clear[row][i]=0.0F;
@@ -391,7 +397,7 @@ __device__ __forceinline__ float paired_shared(const unsigned char* packed,int4 
     const float c0=e0*t0,c1=e1*t1;
     return c0+c1;
 }
-__global__ void project_shared_gate_up(const unsigned char* gate,const unsigned char* up,const unsigned* routes,
+__global__ void project_shared_expert_gate_and_up(const unsigned char* gate,const unsigned char* up,const unsigned* routes,
     const signed char* codes,const float* deltas,const int* sums,const unsigned* status,
     float* output,unsigned hidden,unsigned rows) {
     __shared__ __align__(16) signed char local_codes[max_hidden];
@@ -512,7 +518,7 @@ void enqueue_serial_prologue_probe(const Request& request,const Bindings& b,floa
     hip_check(hipGetLastError(),"Q4K A8 serial prologue enqueue");
     enqueue_projection(request,b,stream);
 }
-void enqueue_probe_shared_gate_up(const Request& request,const Bindings& b,hipStream_t stream) {
+void enqueue_probe_shared_expert_gate_and_up(const Request& request,const Bindings& b,hipStream_t stream) {
     validate(request,b);
     if (request.gate_type != 12) throw std::invalid_argument("shared gate/up staging supports Q4K only");
     hip_check(hipPeekAtLastError(),"Q4K A8 pre-enqueue stale error");
@@ -526,7 +532,7 @@ void enqueue_probe_shared_gate_up(const Request& request,const Bindings& b,hipSt
     if(request.input==InputKind::bf16) STRIX_HIP_LAUNCH(Wave32, quantize<true><<<1,256,0,stream>>>(input,request.shape.hidden,codes,deltas,sums,status));
     else STRIX_HIP_LAUNCH(Wave32, quantize<false><<<1,256,0,stream>>>(input,request.shape.hidden,codes,deltas,sums,status));
     hip_check(hipGetLastError(),"Q4K A8 quantizer enqueue");
-    STRIX_HIP_LAUNCH(Wave32, project_shared_gate_up<<<dim3(request.shape.rows/32U,1,request.shape.top_k),256,0,stream>>>(
+    STRIX_HIP_LAUNCH(Wave32, project_shared_expert_gate_and_up<<<dim3(request.shape.rows/32U,1,request.shape.top_k),256,0,stream>>>(
         reinterpret_cast<const unsigned char*>(b.gate.address),reinterpret_cast<const unsigned char*>(b.up.address),
         routes,codes,deltas,sums,status,reinterpret_cast<float*>(b.output.address),request.shape.hidden,request.shape.rows));
     hip_check(hipGetLastError(),"Q4K A8 shared gate/up projection enqueue");
@@ -556,6 +562,18 @@ void enqueue_prologue(const Request& request,const PrologueRows& rows,unsigned c
     if(request.input==InputKind::bf16)STRIX_HIP_LAUNCH(Wave32, window_prologue<true><<<count+1U,1024,0,stream>>>(rows,count,request.shape.hidden,request.shape.top_k,request.shape.experts,clear_words,active,batch_cap));
     else STRIX_HIP_LAUNCH(Wave32, window_prologue<false><<<count+1U,1024,0,stream>>>(rows,count,request.shape.hidden,request.shape.top_k,request.shape.experts,clear_words,active,batch_cap));
     hip_check(hipGetLastError(),"A8 window prologue enqueue");
+}
+void enqueue_prologue(const Request& request,const PrologueRowsTable& rows,unsigned count,unsigned clear_words,hipStream_t stream,
+    unsigned active, unsigned batch_cap) {
+    if(!active) active=count;
+    if(count==0U||count>known_rows::max_cohort_union_rows||count*request.shape.top_k>known_rows::max_cohort_assignments||
+       request.shape.experts>512U||active>count)
+        throw std::invalid_argument("A8 wide window prologue geometry is invalid");
+    hip_check(hipPeekAtLastError(),"A8 wide window prologue stale error");
+    constexpr unsigned wide=known_rows::max_cohort_assignments;
+    if(request.input==InputKind::bf16)STRIX_HIP_LAUNCH(Wave32, (window_prologue<true,PrologueRowsTable,wide><<<count+1U,1024,0,stream>>>(rows,count,request.shape.hidden,request.shape.top_k,request.shape.experts,clear_words,active,batch_cap)));
+    else STRIX_HIP_LAUNCH(Wave32, (window_prologue<false,PrologueRowsTable,wide><<<count+1U,1024,0,stream>>>(rows,count,request.shape.hidden,request.shape.top_k,request.shape.experts,clear_words,active,batch_cap)));
+    hip_check(hipGetLastError(),"A8 wide window prologue enqueue");
 }
 void enqueue_prefill_prologue(const Request& request,const PrefillRows& rows,unsigned count,unsigned clear_words,hipStream_t stream,
     bool kquant_gate_a8) {
@@ -998,7 +1016,7 @@ void enqueue_down_rawdots(const DownRequest& r,const DownBindings& b,hipStream_t
 // calls (tests/hip_moe_a8_union_tests.hip). Only the weight reads (one per distinct expert) and the launches (5 per window
 // instead of 5 per row) change.
 namespace {
-namespace grouped = strix::moe_core::grouped_decode;
+namespace grouped = strix::moe_core::expert_batch_decode;
 
 // quantize, one CTA per row (row r at input + r * hidden values; codes / deltas / sums at the row's C1 extent).
 template<bool Bf16>

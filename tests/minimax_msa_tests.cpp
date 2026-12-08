@@ -4,6 +4,7 @@
 #include "strix/minimax/pair_state.hpp"
 #include "strix/minimax_msa.hpp"
 #include "strix/minimax_moe.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -196,7 +197,7 @@ void test_norm_rope() {
             ref[i] = a * std::cos(ang) - b * std::sin(ang);
             ref[i + 32] = b * std::cos(ang) + a * std::sin(ang);
         }
-        msa::head_norm_rope(x.data(), w.data(), rope);
+        msa::normalize_and_rotate_heads(x.data(), w.data(), rope);
         check(rel_err(x, ref) < 2e-6, "norm+rope vs double");
     }
 }
@@ -290,7 +291,7 @@ void test_real_case(const std::string& dir) {
     const auto rope = msa::rope_row(pos[0], theta);
     double worst = 0;
     for (unsigned h = 0; h < 64; ++h) {
-        msa::head_norm_rope(q_raw0.data() + h * 128, qw.data(), rope);
+        msa::normalize_and_rotate_heads(q_raw0.data() + h * 128, qw.data(), rope);
         std::vector<float> got(q_raw0.begin() + h * 128, q_raw0.begin() + (h + 1) * 128);
         std::vector<double> want(q.begin() + h * 128, q.begin() + (h + 1) * 128);
         worst = std::max(worst, rel_err(got, want));
@@ -341,7 +342,7 @@ int main() {
     test_norm_rope();
     test_selection();
     test_attention();
-    if (const char* dir = std::getenv("STRIX_MINIMAX_MSA_CASE")) test_real_case(dir);
+    if (const char* dir = ::strix::levers::raw("STRIX_MINIMAX_MSA_CASE")) test_real_case(dir);
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

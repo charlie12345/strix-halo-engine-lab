@@ -365,8 +365,8 @@ struct HipMoeOverlapDispatcher::Impl {
         require(resources.scratch == resource_snapshot.scratch && resources.scratch && same_memory(*resources.scratch,scratch) &&
             resources.model_manifest == resource_snapshot.model_manifest && resources.model_weights == resource_snapshot.model_weights &&
             resources.tensor_access == resource_snapshot.tensor_access && resources.session_state_layout == resource_snapshot.session_state_layout &&
-            resources.session_state_memory == resource_snapshot.session_state_memory && resources.ple_lookup == resource_snapshot.ple_lookup &&
-            resources.ple_hash_contract == resource_snapshot.ple_hash_contract && resources.ple_prefetch == resource_snapshot.ple_prefetch &&
+            resources.session_state_memory == resource_snapshot.session_state_memory && resources.ple_embedding_lookup == resource_snapshot.ple_embedding_lookup &&
+            resources.ple_history_hash_contract == resource_snapshot.ple_history_hash_contract && resources.ple_prefetch == resource_snapshot.ple_prefetch &&
             resources.model_manifest->layout_identity == manifest_identity && resources.tensor_access->plan_identity == access_identity &&
             same_state_memory(*resources.session_state_memory,state_memory) && same_layout(*resources.session_state_layout,state_layout) &&
             resources.model_weights->manifest_layout_identity == weights.manifest_layout_identity &&
@@ -445,7 +445,16 @@ struct HipMoeOverlapDispatcher::Impl {
                         streams.fork_shared(layer.layer);
                         {
                             HipSharedExpertSideScope side(streams.main_stream(), streams.side_stream());
-                            direct.dispatch_kernel(c);
+                            if (c.shared_gate && c.shared_gate->gate && c.shared_gate->stream == streams.main_stream()) {
+                                // The fork wait orders the router's gate store before the side stream.
+                                auto handoff = *c.shared_gate;
+                                handoff.stream = streams.side_stream();
+                                auto shared = c;
+                                shared.shared_gate = &handoff;
+                                direct.dispatch_kernel(shared);
+                            } else {
+                                direct.dispatch_kernel(c);
+                            }
                         }
                         streams.record_shared_done(layer.layer);
                     }

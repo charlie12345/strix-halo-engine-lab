@@ -1,4 +1,5 @@
 #include "strix/spec/verify/greedy_prefix.hpp"
+#include "../../spec/dspark/markov_wave_dot.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark.hpp"
 
 #include <algorithm>
@@ -77,7 +78,7 @@ std::vector<float> rms_norm(std::span<const float> x, std::uint32_t rows, std::s
     return out;
 }
 
-std::vector<float> q8_linear(const Q8Matrix& w, std::span<const float> x, std::uint32_t rows) {
+std::vector<float> q8_linear(const Q8WeightGrid& w, std::span<const float> x, std::uint32_t rows) {
     require(rows != 0U && w.width % 32U == 0U && x.size() == static_cast<std::size_t>(rows) * w.width &&
                 w.bytes.size() == w.row_bytes() * w.outputs,
             "q8 linear geometry");
@@ -312,7 +313,7 @@ void draft_head(const Weights& w, std::span<const float> streams, std::span<cons
     std::vector<float> value(size);
     for (std::uint32_t i = 0; i < rows; ++i) {
         float* e = out.markov.data() + static_cast<std::size_t>(i) * markov_rank;
-        const std::uint16_t* row = w.markov_embed.bits.data() + static_cast<std::size_t>(out.tokens[i]) * markov_rank;
+        const std::uint16_t* row = w.transition_token_embedding.bits.data() + static_cast<std::size_t>(out.tokens[i]) * markov_rank;
         for (std::uint32_t j = 0; j < markov_rank; ++j) e[j] = f16_value(row[j]);
         const float* l = logits.data() + static_cast<std::size_t>(i) * size;
         parallel_for(size, [&](std::size_t j) {
@@ -334,18 +335,10 @@ void draft_head(const Weights& w, std::span<const float> streams, std::span<cons
 }
 
 float markov_dot(const std::uint16_t* head_row, const float* e) noexcept {
-    float lane[32];
-    for (std::uint32_t l = 0; l < 32U; ++l) {
-        float acc = 0.0F;
-        for (std::uint32_t k = 0; k < 8U; ++k) acc = acc + f16_value(head_row[8U * l + k]) * e[8U * l + k];
-        lane[l] = acc;
-    }
-    for (std::uint32_t d = 16; d != 0U; d /= 2U) {
-        float next[32];
-        for (std::uint32_t l = 0; l < 32U; ++l) next[l] = lane[l] + lane[l ^ d];
-        for (std::uint32_t l = 0; l < 32U; ++l) lane[l] = next[l];
-    }
-    return lane[0];
+    static_assert(markov_rank == 256U);
+    return ::strix::spec::dspark::markov_wave_dot_256(
+        [&](std::uint32_t i) { return f16_value(head_row[i]); },
+        [&](std::uint32_t i) { return e[i]; });
 }
 
 Draft draft(const Weights& w, const State& state, std::uint32_t token, bool keep_logits, const Vocab& vocabulary) {

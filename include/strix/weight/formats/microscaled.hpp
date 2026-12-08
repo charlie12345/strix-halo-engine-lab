@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/weight/decoder_format.hpp"
 #include "strix/weight/formats/ieee_half.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 #include "strix/weight/formats/sp_storage.hpp"
@@ -20,7 +21,7 @@
 
 namespace strix::weight::microscaled {
 
-enum class MatrixFormat { nvfp4, mxfp8, sp3, affine4 };
+using MatrixFormat = ::strix::weight::DecoderFormat;
 enum class RowOrder { contiguous, interleaved_halves };
 
 STRIX_MICROSCALED_HD constexpr std::size_t physical_row(RowOrder order, std::size_t rows, std::size_t logical_row) {
@@ -398,6 +399,39 @@ struct PackedOperand<MatrixFormat::sp3> {
         return load_chunk<Aligned>(row_address(logical_row), k);
     }
 
+    // One lane's K64 run for the register-decode schedules: four K16 magnitude dwords, the 64 sign bits and the two
+    // scale bytes of its K32 groups. take_fragment(i) yields exactly load_tile16(row, k + 16 i) (fixed register window).
+    static constexpr unsigned kStageColumns = 64U;
+    static constexpr bool kSp3Run = true;
+    struct Tile64 {
+        std::uint32_t low[4];
+        std::uint32_t sign[2];
+        std::uint32_t scales;
+
+        STRIX_MICROSCALED_HD Tile16 take_fragment(unsigned index) {
+            const Tile16 tile{low[0], sign[0] & 0xFFFFU,
+                              static_cast<std::uint8_t>(scales >> (8U * (index * kTileColumns / Storage::group)))};
+            low[0] = low[1];
+            low[1] = low[2];
+            low[2] = low[3];
+            sign[0] = (sign[0] >> 16U) | (sign[1] << 16U);
+            sign[1] >>= 16U;
+            return tile;
+        }
+    };
+
+    // Contiguous SP3 rows (52-byte superblocks, any alignment); k_start a multiple of 64.
+    STRIX_MICROSCALED_HD Tile64 load_tile64(std::size_t logical_row, std::size_t k_start) const {
+        const auto* block = row_address(logical_row) + (k_start / Storage::elements) * Storage::bytes;
+        const auto j = static_cast<unsigned>(k_start % Storage::elements);
+        Tile64 tile;
+        for (unsigned i = 0; i < 4U; ++i) tile.low[i] = load_u32(block + j / 4U + 4U * i);
+        for (unsigned i = 0; i < 2U; ++i) tile.sign[i] = load_u32(block + Storage::elements / 4U + j / 8U + 4U * i);
+        tile.scales = unsigned{Storage::scale_byte(block, j / Storage::group)} |
+                      (unsigned{Storage::scale_byte(block, j / Storage::group + 1U)} << 8U);
+        return tile;
+    }
+
     struct Table {
         std::uint32_t codes;
         int base;
@@ -578,6 +612,33 @@ inline void decode_mxfp8_row(std::span<const std::uint8_t> codes,
             output[i] = weight;
         }
     }
+}
+
+// Weight bytes one packed matrix streams: rows x PackedOperand<Format>::row_bytes(columns) (codes plus block scales;
+// Affine4 also its per-row multiplier, SP3 its superblocks). Per-matrix constants (the outer scale, Affine4's pair
+// table) are not counted. Host accounting (route union receipt); 0 for an empty matrix.
+inline std::uint64_t packed_matrix_bytes(MatrixFormat format, const PackedMatrix& matrix) {
+    const auto columns = static_cast<unsigned>(matrix.columns);
+    std::uint64_t row = 0;
+    switch (format) {
+    case MatrixFormat::nvfp4: row = PackedOperand<MatrixFormat::nvfp4>::row_bytes(columns); break;
+    case MatrixFormat::mxfp8: row = PackedOperand<MatrixFormat::mxfp8>::row_bytes(columns); break;
+    case MatrixFormat::sp3: row = PackedOperand<MatrixFormat::sp3>::row_bytes(columns); break;
+    case MatrixFormat::affine4: row = PackedOperand<MatrixFormat::affine4>::row_bytes(columns); break;
+    default: throw std::invalid_argument("packed_matrix_bytes: not a packed microscaled matrix format");
+    }
+    return std::uint64_t{matrix.rows} * row;
+}
+
+inline const char* matrix_format_name(MatrixFormat format) {
+    switch (format) {
+    case MatrixFormat::nvfp4: return "nvfp4";
+    case MatrixFormat::mxfp8: return "mxfp8";
+    case MatrixFormat::sp3: return "sp3";
+    case MatrixFormat::affine4: return "affine4";
+    default: break;
+    }
+    return "unknown";
 }
 
 } // namespace strix::weight::microscaled

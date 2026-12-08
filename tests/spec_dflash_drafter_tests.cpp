@@ -1,12 +1,13 @@
 // Host invariants of the shared block-diffusion drafter (strix::spec::dflash).
-#include "strix/spec/dflash_drafter.hpp"
+#include "strix/spec/dflash/dflash_drafter.hpp"
 #include "strix/lowprec/q6p32.hpp"
 #include "strix/spec/dflash/linears.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/token_sampling.hpp"
-#include "../src/spec/dflash_rows.hpp"
+#include "../src/spec/dflash/dflash_rows.hpp"
 #include "../src/spec/dflash/resident_plan.hpp"
+#include "strix/profile/drafter.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,6 +23,8 @@
 #include <random>
 #include <span>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -311,9 +314,104 @@ bool same(const Draft& a, const Draft& b) {
 
 }  // namespace
 
+// Wide-cohort launch plan of one drafter round: the block K/V store + flash take one launch each per 64 lanes (16, 17
+// and 64 lanes: 2 per layer; the 16-lane decode band took 2 / 4 / 8), the committed taps of 255 / 256 / 257 rows take
+// 1 / 1 / 2 context passes at the incumbent 256-row pass and one pass under STRIX_DRAFT_CONTEXT_ROWS=512, and each
+// pass widens / rotates / stores its slices in one tap launch per 64 slices.
+void resident_round_launch_plan() {
+    using namespace strix::spec;
+    const auto c = Config::from_json_text(kInklingConfig);
+    const ResidentPlan incumbent(c, 200058U, 512U, row_ops::kMaxTopK, true);
+    const ResidentPlan wide(c, 200058U, 512U, row_ops::kMaxTopK, true, 512U);
+    const ResidentPlan bounded(c, 200058U, 384U, row_ops::kMaxTopK, true, 4096U);
+    check(incumbent.context_chunk == 256U && wide.context_chunk == 512U && bounded.context_chunk == 384U,
+          "context pass rows: incumbent 256, widened up to the target's dense rows");
+    check(ResidentPlan(c, 200058U, 128U, row_ops::kMaxTopK, true, 512U).context_chunk == 128U,
+          "a widened pass never exceeds the dense rows");
+    for (const auto [lanes, launches] : {std::pair{1U, 2U}, std::pair{16U, 2U}, std::pair{17U, 2U},
+                                         std::pair{64U, 2U}, std::pair{65U, 4U}})
+        check(ResidentPlan::attention_launches(lanes) == launches, "block store + flash launches per layer");
+    // `lanes` lanes share `rows` newly committed rows (first lanes take the remainder), each from its own frontier.
+    const auto ranges = [](unsigned lanes, unsigned rows) {
+        std::vector<LaneTapRange> out;
+        for (unsigned l = 0; l < lanes; ++l) {
+            const unsigned take = rows / lanes + (l < rows % lanes ? 1U : 0U);
+            const unsigned begin = 1000U + 37U * l;
+            out.push_back({begin, begin + take});
+        }
+        return out;
+    };
+    struct Case {
+        unsigned lanes, rows, passes;
+    };
+    for (const auto& k : {Case{16U, 255U, 1U}, Case{16U, 256U, 1U}, Case{16U, 257U, 2U}, Case{17U, 255U, 1U},
+                          Case{17U, 256U, 1U}, Case{17U, 257U, 2U}, Case{64U, 255U, 1U}, Case{64U, 256U, 1U},
+                          Case{64U, 257U, 2U}}) {
+        const auto lanes = ranges(k.lanes, k.rows);
+        const auto passes = incumbent.context_passes(lanes);
+        const auto wide_passes = wide.context_passes(lanes);
+        unsigned rows = 0U, wide_rows = 0U, slices = 0U;
+        for (const auto& pass : passes) {
+            rows += pass.rows;
+            slices += pass.slices;
+            check(pass.rows <= 256U && pass.tap_launches == (pass.slices + 63U) / 64U, "incumbent pass shape");
+        }
+        for (const auto& pass : wide_passes) {
+            wide_rows += pass.rows;
+            check(pass.tap_launches == (pass.slices + 63U) / 64U, "wide pass shape");
+        }
+        check(passes.size() == k.passes && wide_passes.size() == 1U, "context passes per round");
+        check(rows == k.rows && wide_rows == k.rows, "every committed row projects once");
+        check(slices == k.lanes + (k.passes - 1U), "a pass boundary splits the last lane's slice");
+        check(passes.front().slices == k.lanes, "the first pass opens every lane");
+        check(wide_passes.front().slices == k.lanes && wide_passes.front().tap_launches == 1U,
+              "one tap launch per 64 slices");
+    }
+    {  // A full C64 round of block 8: two incumbent passes of 32 lanes, one widened pass of 64.
+        const auto lanes = ranges(64U, 512U);
+        const auto passes = incumbent.context_passes(lanes);
+        const auto wide_passes = wide.context_passes(lanes);
+        check(passes.size() == 2U && passes[0].slices == 32U && passes[1].slices == 32U && wide_passes.size() == 1U &&
+              wide_passes[0].rows == 512U && wide_passes[0].slices == 64U && wide_passes[0].tap_launches == 1U,
+              "C64 block-8 round: 2 passes at 256 rows, 1 at 512");
+    }
+    // The 16-slice tap band of the incumbent took 4 launches for the 64-lane pass.
+    check(strix::attn::lanes::launch_count(64U) == 4U &&
+              strix::attn::lanes::launch_count(64U, ResidentPlan::lane_band) == 1U,
+          "64 slices: 4 launches at the decode band, 1 at the block band");
+}
+
+// STRIX_DRAFT_CONTEXT_ROWS: unset / empty / 0 keep the incumbent; a row count >= 256 under FAST or TURBO; refused
+// elsewhere and when malformed or narrower.
+void draft_context_rows_lever() {
+    namespace drafter = strix::profile::drafter;
+    using strix::profile::Name;
+    const auto with = [](const char* value) {
+        return strix::profile::Lookup([value](const char* key) -> const char* {
+            return std::string_view(key) == drafter::kContextRowsEnv ? value : nullptr;
+        });
+    };
+    check(drafter::context_rows(Name::standard, with(nullptr)) == 0U && drafter::context_rows(Name::turbo, with("")) == 0U &&
+          drafter::context_rows(Name::standard, with("0")) == 0U, "unset, empty and 0 keep the 256-row pass");
+    check(drafter::context_rows(Name::turbo, with("512")) == 512U && drafter::context_rows(Name::fast, with("256")) == 256U,
+          "explicit rows under FAST / TURBO");
+    for (const char* bad : {"255", "12x", "-1", "99999999999"}) {
+        try {
+            (void)drafter::context_rows(Name::turbo, with(bad));
+            check(false, "malformed or narrow context rows are refused");
+        } catch (const std::invalid_argument&) {}
+    }
+    try {
+        (void)drafter::context_rows(Name::standard, with("512"));
+        check(false, "explicit context rows outside FAST / TURBO are refused");
+    } catch (const std::invalid_argument&) {}
+}
+
 int main() {
     resident_selector_path();
     resident_plan_matches_host();
+    resident_round_launch_plan();
+    draft_context_rows_lever();
     resident_selector_matches_host();
     {  // the published file's geometry and inventory
         const auto c = Config::from_json_text(kInklingConfig);

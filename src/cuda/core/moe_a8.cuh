@@ -846,6 +846,16 @@ static_assert(kNativeStageTasks % kNativeThreads == 0U, "whole staging tasks per
 // Completes this thread's cp.async copies; the clobber keeps the shared-memory reads that follow after it.
 __device__ __forceinline__ void native_copies_done() { asm volatile("cp.async.wait_all;" ::: "memory"); }
 
+// Eight adjacent lanes stage one K32 group, four consecutive values per
+// lane. Every lane in the warp participates, including the padded CSR rows.
+__device__ __forceinline__ float4 native_h32(float4 x, unsigned fragment) {
+    float values[4]{x.x, x.y, x.z, x.w};
+    moe_core::h32::butterfly_fragment(values, 4U * fragment, [](float value, unsigned stride) {
+        return __shfl_xor_sync(0xffffffffU, value, static_cast<int>(stride), 8);
+    });
+    return make_float4(values[0], values[1], values[2], values[3]);
+}
+
 // grid (tiles, ffn / 32), 256 threads. Writes h = native_activation(gate, up) into intermediates[row][slot * 2 * ffn + o].
 template <class Source, class Binding>
 __global__ __launch_bounds__(kNativeThreads, 2) void native_project_kernel(const std::uint8_t* gate, const std::uint8_t* up,
@@ -907,8 +917,10 @@ __global__ __launch_bounds__(kNativeThreads, 2) void native_project_kernel(const
                 p.x = unsigned(srow[u][32U * g]) | unsigned(srow[u][32U * g + 1U]) << 16U;
                 p.y = unsigned(srow[u][32U * g + 2U]) | unsigned(srow[u][32U * g + 3U]) << 16U;
             }
-            *reinterpret_cast<float4*>(&X[buf][sr][4U * sp]) = make_float4(__uint_as_float(p.x << 16U), __uint_as_float(p.x & 0xFFFF0000U),
-                                                                           __uint_as_float(p.y << 16U), __uint_as_float(p.y & 0xFFFF0000U));
+            auto x = make_float4(__uint_as_float(p.x << 16U), __uint_as_float(p.x & 0xFFFF0000U),
+                                 __uint_as_float(p.y << 16U), __uint_as_float(p.y & 0xFFFF0000U));
+            if constexpr (Source::h32) x = native_h32(x, sp);
+            *reinterpret_cast<float4*>(&X[buf][sr][4U * sp]) = x;
         }
     };
     // Decode task of the last two warps: (matrix, output) = (task / 32, task % 32), one row pointer live per thread.
@@ -1021,7 +1033,17 @@ __global__ __launch_bounds__(kNativeThreads, 2) void native_down_kernel(const st
             }
         }
     };
-    auto store_x = [&]() { native_copies_done(); };
+    auto store_x = [&](unsigned buf) {
+        native_copies_done();
+        if constexpr (Source::h32) {
+#pragma unroll
+            for (unsigned u = 0; u < kNativeStagePerThread; ++u) {
+                const unsigned task = t + kNativeThreads * u, sr = task >> 3, sp = task & 7U;
+                auto& fragment = *reinterpret_cast<float4*>(&X[buf][sr][4U * sp]);
+                fragment = native_h32(fragment, sp);
+            }
+        }
+    };
     const bool decoder = t >= kNativeDecodeBase;
     const unsigned dout = (t - kNativeDecodeBase) & 63U;
     const std::uint8_t* drow = decoder ? down + (static_cast<std::uint64_t>(expert) * hidden + out_base + dout) *
@@ -1029,7 +1051,7 @@ __global__ __launch_bounds__(kNativeThreads, 2) void native_down_kernel(const st
     auto decode_w = [&](unsigned buf, unsigned g) {
         if (decoder) Source::decode(type, drow, g, &W[buf][dout][0]);  // into shared memory: no value array beside the tree
     };
-    load_x(0U, 0U); store_x(); decode_w(0U, 0U);
+    load_x(0U, 0U); store_x(0U); decode_w(0U, 0U);
     __syncthreads();
     // Item n = 4 i + k: row r0 + i, output o0 + 16 k.
     nr::TreeCounter<16, volatile float> tree;
@@ -1062,7 +1084,7 @@ __global__ __launch_bounds__(kNativeThreads, 2) void native_down_kernel(const st
                     }
                 }
             }
-            if (more) store_x();
+            if (more) store_x(buf ^ 1U);
             __syncthreads();
             ++s;
         }

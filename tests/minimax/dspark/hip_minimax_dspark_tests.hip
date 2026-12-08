@@ -7,6 +7,7 @@
 #include "../../../src/minimax/dspark/hip_minimax_dspark.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -210,10 +211,10 @@ void test_kernels(DeviceDrafter& dd) {
     for (std::uint32_t r = 0; r < 7; ++r) {
         std::array<float, 32> c{}, sn{};
         rope_table(4100 + r, c.data(), sn.data());
-        head_norm_rope(hq.data() + r * q_width, heads, hw.data(), c.data(), sn.data());
+        normalize_and_rotate_heads(hq.data() + r * q_width, heads, hw.data(), c.data(), sn.data());
     }
     auto* dq = dev_copy(std::vector<float>(x.begin(), x.begin() + 7U * q_width));
-    dd.head_norm_rope(dq, 7, heads, dhw, 4100, nullptr);
+    dd.normalize_and_rotate_heads(dq, 7, heads, dhw, 4100, nullptr);
     ok(hipDeviceSynchronize(), "sync");
     check(same_bits(host_copy(dq, 7U * q_width), hq), "head norm + RoPE kernel == host (positions 4100..4106)");
     for (void* p : {static_cast<void*>(dc), static_cast<void*>(ds), static_cast<void*>(db), static_cast<void*>(dx),
@@ -295,8 +296,8 @@ void test_real(DeviceDrafter& dd, const std::string& cases) {
         std::uint32_t t = anchor;
         for (std::uint32_t k = 0; k < block; ++k) {
             const float* row = d_base + static_cast<std::size_t>(k) * vocab;
-            dd.markov_step(t, row, 0, split, dc, nullptr);
-            dd.markov_step(t, row + split, split, vocab, dc + 1, nullptr);
+            dd.apply_transition_bias(t, row, 0, split, dc, nullptr);
+            dd.apply_transition_bias(t, row + split, split, vocab, dc + 1, nullptr);
             const auto c = host_copy(dc, 2);
             t = combine(c[0], c[1]).id;
             split_ok &= t == d.tokens[k];
@@ -326,8 +327,8 @@ void test_real(DeviceDrafter& dd, const std::string& cases) {
         const double t_a1 = median_ms([&] { dd.append(0, d_taps + (n - 1) * tap_width, 1, n - 1, nullptr); });
         const double t_a8 = median_ms([&] { dd.append(0, d_taps + (n - 8) * tap_width, 8, n - 8, nullptr); });
         const double t_a32 = median_ms([&] { dd.append(0, d_taps + (n - 32) * tap_width, 32, n - 32, nullptr); });
-        const double t_mf = median_ms([&] { dd.markov_step(anchor, d_base, 0, vocab, dc, nullptr); });
-        const double t_mh = median_ms([&] { dd.markov_step(anchor, d_base, 0, split, dc, nullptr); });
+        const double t_mf = median_ms([&] { dd.apply_transition_bias(anchor, d_base, 0, vocab, dc, nullptr); });
+        const double t_mh = median_ms([&] { dd.apply_transition_bias(anchor, d_base, 0, split, dc, nullptr); });
         std::printf("TIME %s context %zu: block %.3f ms, append 1/8/32 rows %.3f/%.3f/%.3f ms, markov step full %.3f ms half %.3f ms "
                     "=> draft (block + 7 half steps) %.3f ms\n",
                     cs.c_str(), static_cast<std::size_t>(P - (P > context_keys ? P - context_keys : 0)), t_block, t_a1, t_a8, t_a32, t_mf,
@@ -341,8 +342,8 @@ void test_real(DeviceDrafter& dd, const std::string& cases) {
 
 int main() {
     try {
-        const char* dir = std::getenv("STRIX_MM_DSPARK_DIR");
-        const char* cases = std::getenv("STRIX_MM_DSPARK_CASE");
+        const char* dir = ::strix::levers::raw("STRIX_MM_DSPARK_DIR");
+        const char* cases = ::strix::levers::raw("STRIX_MM_DSPARK_CASE");
         std::unique_ptr<DraftFile> file;
         Weights w{};
         if (dir != nullptr) {

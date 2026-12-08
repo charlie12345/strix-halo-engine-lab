@@ -3,6 +3,7 @@
 #include "strix/qpf2k_defaults.hpp"
 #include "strix/hip_known_prompt_backend.hpp"
 #include "strix/known_prefill_limits.hpp"
+#include "strix/levers.hpp"
 
 #include "strix/hip_known_prefix_window.hpp"
 #include "strix/dispatch_resources.hpp"
@@ -178,7 +179,7 @@ struct HipKnownPromptBackend::Impl {
             };
             // STRIX_PREFILL_PIPE bit 8: the model binding is validated once for the hand-offs and the block (each
             // validation inside this scope is skipped for the same manifest/weights pair, which the scope validated).
-            static const bool one_validation=[]{const char* v=std::getenv("STRIX_PREFILL_PIPE");return v&&(std::strtoul(v,nullptr,0)&8UL)!=0UL;}();
+            static const bool one_validation=[]{const char* v=::strix::qpf2k::raw("STRIX_PREFILL_PIPE");return v&&(std::strtoul(v,nullptr,0)&8UL)!=0UL;}();
             std::optional<ValidatedModelBindingScope> binding_scope;
             if (one_validation && !qpf2k::suppressed(qpf2k::Item::pipe, window->gsq_model()) && handoff && handoff->first.resources && !handoff->first.resources->distributed_stage &&
                 handoff->first.resources->model_manifest && handoff->first.resources->model_weights)

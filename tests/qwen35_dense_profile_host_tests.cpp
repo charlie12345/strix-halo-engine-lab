@@ -6,7 +6,7 @@
 #include "strix/profiles/qwen_dense_cuda.hpp"
 #include "strix/qwen35/cuda_weight_source.hpp"
 #include "strix/core/dense_activation.hpp"
-#include "strix/spec/block_drafter.hpp"
+#include "strix/spec/block/block_drafter.hpp"
 
 #include <cstdio>
 #include <optional>

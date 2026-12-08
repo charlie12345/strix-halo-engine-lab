@@ -3,6 +3,7 @@
 #include "strix/file_snapshot.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/deepseek41_device_forward.hpp"
+#include "strix/ds41_dense_geometry.hpp"
 
 #include "strix/deepseek41_attention_host.hpp"
 #include "strix/dist/communicator_hip.hpp"
@@ -32,6 +33,7 @@
 #include "core/hip_range_weight_loader.hpp"
 #include "core/tp_join_sum.hpp"
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -188,7 +190,7 @@ __global__ void touch_spans_kernel(TouchSpans s, std::uint32_t* __restrict__ nev
 // product (every output's product and add unchanged, so the same bits). 1 / unset: one product, one exchange.
 std::uint32_t ob_split(std::uint32_t hidden) {
     static const std::uint32_t k = [] {
-        const char* v = std::getenv("STRIX_DS41_OB_SPLIT");
+        const char* v = ::strix::levers::raw("STRIX_DS41_OB_SPLIT");
         return v && *v ? static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10)) : 1U;
     }();
     if (k <= 1U) return 1U;
@@ -384,7 +386,7 @@ struct DeviceForward::Impl {
     std::vector<std::vector<std::uint32_t>> boundary_topk;  // host staging of the boundary's top-k sections
     Dev<std::uint8_t> control;        // exchange_host staging: [send | receive] x control_chunk
     static constexpr std::size_t control_chunk = 1U << 20U;  // a whole verify window's STEP frame in one exchange
-    [[nodiscard]] bool distributed() const noexcept { return options.world == 2U; }
+    [[nodiscard]] bool distributed() const noexcept { return options.world == ds41::dense_geometry::kTpWorld; }
     [[nodiscard]] double comm_seconds() const { return distributed() ? options.communicator->stats().seconds : 0.0; }
 
     std::span<const std::uint8_t> host_tensor(const std::string& name) const {
@@ -457,9 +459,9 @@ namespace {
 // the exact storage forms STRIX_DS41_ROUTER_BF16 / STRIX_DS41_F16_AS_F8 (0 off, 1 on; unset: the caller's option).
 DeviceForwardOptions with_env_overlay(DeviceForwardOptions o) {
     if (o.weights_overlay.empty())
-        if (const char* e = std::getenv("STRIX_DS41_OVERLAY"); e != nullptr && *e != 0) {
+        if (const char* e = ::strix::levers::raw("STRIX_DS41_OVERLAY"); e != nullptr && *e != 0) {
             o.weights_overlay = e;
-            if (const char* c = std::getenv("STRIX_DS41_CB4"); c != nullptr && *c == '1') o.cb4_overlay = true;
+            if (const char* c = ::strix::levers::raw("STRIX_DS41_CB4"); c != nullptr && *c == '1') o.cb4_overlay = true;
         }
     const auto flag = [](const char* name, bool& value) {
         if (const char* v = std::getenv(name); v != nullptr && (*v == '0' || *v == '1')) value = *v == '1';
@@ -469,13 +471,13 @@ DeviceForwardOptions with_env_overlay(DeviceForwardOptions o) {
     flag("STRIX_DS41_F16_AS_F8", o.f16_as_f8);
     // native FP8 dense weights (default off): STRIX_DS41_NATIVE_FP8=DIR of the original checkpoint, STRIX_DS41_NATIVE_FP8_SITES=classes
     if (o.native_fp8.empty())
-        if (const char* e = std::getenv("STRIX_DS41_NATIVE_FP8"); e != nullptr && *e != 0) o.native_fp8 = e;
-    if (const char* e = std::getenv("STRIX_DS41_NATIVE_FP8_SITES"); e != nullptr && *e != 0) o.native_fp8_sites = e;
+        if (const char* e = ::strix::levers::raw("STRIX_DS41_NATIVE_FP8"); e != nullptr && *e != 0) o.native_fp8 = e;
+    if (const char* e = ::strix::levers::raw("STRIX_DS41_NATIVE_FP8_SITES"); e != nullptr && *e != 0) o.native_fp8_sites = e;
     // trellis dense sites (default off): STRIX_DS41_TRELLIS=pack dir or STRIX_DS41_TRELLIS_MIX=class=dir,... (mixed K
     // per class, ds41_trellis.hpp), STRIX_DS41_TRELLIS_SITES=classes
     if (o.trellis.empty())
         if (const auto spec = ds41::trellis_env_spec(); !spec.empty()) o.trellis = spec;
-    if (const char* e = std::getenv("STRIX_DS41_TRELLIS_SITES"); e != nullptr && *e != 0) o.trellis_sites = e;
+    if (const char* e = ::strix::levers::raw("STRIX_DS41_TRELLIS_SITES"); e != nullptr && *e != 0) o.trellis_sites = e;
     flag("STRIX_DS41_SHEXP_TP", o.trellis_shexp_tp);
     return o;
 }
@@ -495,9 +497,11 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     const auto t_load = std::chrono::steady_clock::now();
     auto& m = *impl_;
     m.options = options;
-    if (options.world != 1U && options.world != 2U) throw std::invalid_argument("deepseek41 device forward: world must be 1 or 2");
-    if (options.world == 2U && (options.communicator == nullptr || options.rank > 1U))
-        throw std::invalid_argument("deepseek41 device forward: world 2 needs a communicator and rank 0 or 1");
+    if (options.world != 1U && !m.distributed())
+        throw std::invalid_argument("deepseek41 device forward: world must be 1 or the declared TP width");
+    if (m.distributed() && (!options.communicator || options.rank >= options.world ||
+                            options.communicator->group().rank != options.rank || options.communicator->group().world != options.world))
+        throw std::invalid_argument("deepseek41 device forward: needs a matching TP rank and communicator");
     m.model = validate_target(read_file(gguf));
     if (options.first_layer != 0U && (options.first_layer >= options.layers || !options.head))
         throw std::invalid_argument("deepseek41 device forward: a pipeline TAIL runs layers [first_layer, layers) and the head");
@@ -511,7 +515,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     for (const auto& t : m.model.manifest.tensors) m.tensors.emplace(t.name, &t);
     check(hipStreamCreateWithFlags(&m.stream, hipStreamNonBlocking), "stream");
     if (options.world == 2U) {  // default 2 MB per row (=0 off)
-        const char* pf = std::getenv("STRIX_DS41_DECODE_PREFETCH");
+        const char* pf = ::strix::levers::raw("STRIX_DS41_DECODE_PREFETCH");
         m.prefetch_bytes = strix::ds41::prefetch_bytes(pf, strix::ds41::PrefetchPath::decode);
         if (m.prefetch_bytes) {
             int least = 0, greatest = 0;
@@ -533,7 +537,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
             m.expert_first = 0;
             m.expert_end = cfg.n_routed_experts;
         }
-        m.head_slice = m.distributed() ? ds41::vocab_slice(cfg.vocab_size, 2U, options.rank) : ds41::VocabSlice{0U, cfg.vocab_size};
+        m.head_slice = m.distributed() ? ds41::vocab_slice(cfg.vocab_size, options.world, options.rank) : ds41::VocabSlice{0U, cfg.vocab_size};
     }
     std::set<std::string> names;
     for (const auto& s : m.plan.steps)
@@ -972,7 +976,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     // two ranks: the split shared expert is opt-in (options.split_shared or STRIX_DS41_SPLIT_SHARED=1). P10 measured it
     // equal to the overlapped form at R1 and 6-7 ms slower per verify window at R >= 2 (its extra exchanges).
     m.split_shared = m.distributed() && (options.split_shared || [] {
-        const char* v = std::getenv("STRIX_DS41_SPLIT_SHARED");
+        const char* v = ::strix::levers::raw("STRIX_DS41_SPLIT_SHARED");
         return v && *v == '1';
     }());
     // P13 defaults (after P12): HC_SITE, QA_KV, ENGRAM_ASYNC and COMPRESS_RING on, =0 turns each off.
@@ -1703,7 +1707,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
     };
     // Native FP8 shared expert (fp8_swiglu_identity): gate and up rows [first, first + count) as products, then the clamped
     // SwiGLU and its A8 rows (count values each) into act_codes / act_deltas / act_sums.
-    const auto fp8_shared_gate_up = [&](const Step& s, std::uint32_t first, std::uint32_t count, std::int8_t* act_codes, float* act_deltas,
+    const auto fp8_shared_expert_gate_and_up = [&](const Step& s, std::uint32_t first, std::uint32_t count, std::int8_t* act_codes, float* act_deltas,
                                         std::int32_t* act_sums) {
         fp8_site(s.weights[0], H, first, count, m.codes.p, m.deltas.p, m.fp8_gate.p, count);
         fp8_site(s.weights[1], H, first, count, m.codes.p, m.deltas.p, m.fp8_up.p, count);
@@ -1732,7 +1736,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
             return;
         }
         if (m.native_fp8.contains(s.weights[0])) {
-            fp8_shared_gate_up(s, 0U, I, m.sh_act_codes.p, m.sh_act_deltas.p, m.sh_act_sums.p);
+            fp8_shared_expert_gate_and_up(s, 0U, I, m.sh_act_codes.p, m.sh_act_deltas.p, m.sh_act_sums.p);
             fp8_site(s.weights[2], I, 0U, H, m.sh_act_codes.p, m.sh_act_deltas.p, m.shared.p, H);
             return;
         }
@@ -2636,7 +2640,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                 // activation halves are exchanged while the routed experts run; the down rows follow in the combine.
                 const std::uint32_t hI = I / 2U;
                 if (m.native_fp8.contains(s.weights[0])) {
-                    fp8_shared_gate_up(s, hI * m.options.rank, hI, reinterpret_cast<std::int8_t*>(m.shx_own.p),
+                    fp8_shared_expert_gate_and_up(s, hI * m.options.rank, hI, reinterpret_cast<std::int8_t*>(m.shx_own.p),
                                        reinterpret_cast<float*>(m.shx_own.p + std::size_t{R} * hI), m.sh_act_sums.p);
                     split_raw_exchange.emplace(*m.options.communicator, st, m.shx_own.p, m.shx_other.p, std::size_t{R} * hI + std::size_t{R} * hI / 32U * 4U,
                                                   dist::Tag{static_cast<std::uint32_t>(dist::TagKind::raw_slots), layer, position});

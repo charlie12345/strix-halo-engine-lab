@@ -130,7 +130,7 @@ private:
     }
     Matrix matrix(const std::string& name, std::uint32_t outputs, std::uint32_t inputs) {
         const auto& t = tensor(name, {inputs, outputs});
-        WeightFormat format{};
+        WeightFormat format = WeightFormat::bf16;
         if (t.ggml_type == 8) format = WeightFormat::q8_0;
         else if (t.ggml_type == 30) format = WeightFormat::bf16;
         else if (t.ggml_type == 0) format = WeightFormat::f32;

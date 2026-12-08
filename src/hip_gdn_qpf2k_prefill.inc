@@ -569,7 +569,7 @@ __device__ __forceinline__ void store_release(unsigned* p, unsigned v) {
 // (1) BF16 raw inputs of the 3 rows before every segment start (segments 1..S-1) of the q/k channels, read before
 // the segment kernel rewrites any row in place: side[s][i][channel] = bf16(qkv[s * L - 3 + i][channel]).
 // Segment 0 rows come from the conv history (copied here, so the last segment may rewrite the history).
-template <unsigned Taps = kGdnWindowKernel>
+template <unsigned Taps = kGdnRowSpanKernel>
 __global__ __launch_bounds__(256)
 void gdn_qk_boundary_kernel(GdnPrefillRows rows, std::uint32_t seg_rows, std::uint32_t qk_channels, const std::uint16_t* conv_state,
     std::uint16_t* side) {
@@ -577,7 +577,7 @@ void gdn_qk_boundary_kernel(GdnPrefillRows rows, std::uint32_t seg_rows, std::ui
     for (auto i = threadIdx.x + blockIdx.x * 256U; i < 3U * qk_channels; i += gridDim.x * 256U) {
         const auto r = i / qk_channels, c = i % qk_channels;
         side[(static_cast<std::uint64_t>(s) * 3U + r) * qk_channels + c] = s == 0U
-            ? conv_state[static_cast<std::uint64_t>(c) * kGdnWindowKernel + 1U + r]
+            ? conv_state[static_cast<std::uint64_t>(c) * kGdnRowSpanKernel + 1U + r]
             : rows.raw(s * seg_rows - 3U + r, c);
     }
 }
@@ -597,18 +597,18 @@ void gdn_qk_conv_kernel(GdnPrefillRows rows, std::uint32_t count, std::uint32_t 
     const auto qk_channels = key_heads * 2U * head_dim;
     const bool is_key = block >= key_heads;
     const float q_scale = is_key ? 1.0F : rsqrtf(static_cast<float>(head_dim));
-    auto* history = conv_state + static_cast<std::uint64_t>(base) * kGdnWindowKernel;
+    auto* history = conv_state + static_cast<std::uint64_t>(base) * kGdnRowSpanKernel;
     const auto begin = seg * seg_rows, end = min(count, begin + seg_rows);
     // Ring slot of row r is (r - begin + Ring) % Ring; rows begin-3..begin-1 in slots Ring-3..Ring-1.
     for (auto i = thread; i < 3U * 128U; i += Waves * 32U)
         raw[Ring - 3U + i / 128U][i % 128U] = side[(static_cast<std::uint64_t>(seg) * 3U + i / 128U) * qk_channels + base + i % 128U];
-    float weight[4][kGdnWindowKernel];
+    float weight[4][kGdnRowSpanKernel];
 #pragma unroll
     for (std::uint32_t part = 0; part < 4U; ++part)
 #pragma unroll
-        for (std::uint32_t index = 0; index < kGdnWindowKernel; ++index)
+        for (std::uint32_t index = 0; index < kGdnRowSpanKernel; ++index)
             weight[part][index] = load_small(conv_weights, conv_kind,
-                static_cast<std::uint64_t>(base + part * 32U + lane) * kGdnWindowKernel + index);
+                static_cast<std::uint64_t>(base + part * 32U + lane) * kGdnRowSpanKernel + index);
     for (std::uint32_t first = begin; first < end; first += Chunk) {
         for (auto i = thread; i < Chunk * 128U; i += Waves * 32U) {
             const auto row = first + i / 128U;
@@ -621,7 +621,7 @@ void gdn_qk_conv_kernel(GdnPrefillRows rows, std::uint32_t count, std::uint32_t 
             for (std::uint32_t part = 0; part < 4U; ++part) {
                 const auto channel = part * 32U + lane;
                 float sum = 0.0F;
-                for (std::uint32_t index = 0; index < kGdnWindowKernel; ++index)
+                for (std::uint32_t index = 0; index < kGdnRowSpanKernel; ++index)
                     sum += bf16_to_float(raw[(row - begin + Ring - 3U + index) % Ring][channel]) * weight[part][index];
                 const float silu = sum / (1.0F + expf(-sum));
                 value[part] = round_bf16(silu);
@@ -637,16 +637,16 @@ void gdn_qk_conv_kernel(GdnPrefillRows rows, std::uint32_t count, std::uint32_t 
         __syncthreads();
     }
     if (end == count)
-        for (auto i = thread; i < kGdnWindowKernel * 128U; i += Waves * 32U)
-            history[(i % 128U) * kGdnWindowKernel + i / 128U] = raw[(count - begin - kGdnWindowKernel + i / 128U) % Ring][i % 128U];
+        for (auto i = thread; i < kGdnRowSpanKernel * 128U; i += Waves * 32U)
+            history[(i % 128U) * kGdnRowSpanKernel + i / 128U] = raw[(count - begin - kGdnRowSpanKernel + i / 128U) % Ring][i % 128U];
 }
 // One v channel conv/SiLU output: gdn_prefill_conv_kernel expressions, outside any fp-contract pragma (the
 // production conv kernel contracted 4-tap sum from 0).
 template <unsigned Ring, unsigned Columns>
-__device__ __forceinline__ float gdn_v_conv_value(const std::uint16_t (&vraw)[Ring][Columns], const float (&vweight)[Columns][kGdnWindowKernel],
+__device__ __forceinline__ float gdn_v_conv_value(const std::uint16_t (&vraw)[Ring][Columns], const float (&vweight)[Columns][kGdnRowSpanKernel],
     unsigned row, unsigned lc) {
     float sum = 0.0F;
-    for (std::uint32_t index = 0; index < kGdnWindowKernel; ++index)
+    for (std::uint32_t index = 0; index < kGdnRowSpanKernel; ++index)
         sum += bf16_to_float(vraw[(row + Ring - 3U + index) % Ring][lc]) * vweight[lc][index];
     const float silu = sum / (1.0F + expf(-sum));
     return round_bf16(silu);
@@ -664,10 +664,10 @@ template <unsigned G, unsigned Chunk> struct KrStage {
 // gdn_v_conv_value's expressions up to the SiLU (before round_bf16): the witness kernel tests it for NaN, because
 // float_to_bf16 maps some NaN payloads to infinities or zeros (a NaN whose payload depends on operand order could vanish).
 template <unsigned Ring, unsigned Columns>
-__device__ __forceinline__ float gdn_v_conv_silu(const std::uint16_t (&vraw)[Ring][Columns], const float (&vweight)[Columns][kGdnWindowKernel],
+__device__ __forceinline__ float gdn_v_conv_silu(const std::uint16_t (&vraw)[Ring][Columns], const float (&vweight)[Columns][kGdnRowSpanKernel],
     unsigned row, unsigned lc) {
     float sum = 0.0F;
-    for (std::uint32_t index = 0; index < kGdnWindowKernel; ++index)
+    for (std::uint32_t index = 0; index < kGdnRowSpanKernel; ++index)
         sum += bf16_to_float(vraw[(row + Ring - 3U + index) % Ring][lc]) * vweight[lc][index];
     return sum / (1.0F + expf(-sum));
 }
@@ -728,7 +728,7 @@ void gdn_core_kernel(GdnPrefillRows rows, std::uint32_t count, float* state, std
         std::conditional_t<Tight, ColsStageTight<G, Cc, W, Chunk>, ColsStage<G, Cc, W, Chunk, Pad>>>;
     __shared__ Stage stage[Single ? 1U : 2U];
     __shared__ std::uint16_t vraw[Ring][Columns];
-    __shared__ float vweight[Columns][kGdnWindowKernel];
+    __shared__ float vweight[Columns][kGdnRowSpanKernel];
     const auto thread = static_cast<std::uint32_t>(threadIdx.x), lane = thread % 32U, wave = thread / 32U;
     const auto sub = thread % G, local = thread / G * Cc;
     // Arrival tickets pair fresh dispatches independently of physical block order or whole-grid co-residency.
@@ -750,13 +750,13 @@ void gdn_core_kernel(GdnPrefillRows rows, std::uint32_t count, float* state, std
         return bf16_to_float(rows.compact.z_row(row)[z_offset + channel]);
     };
     const auto value_offset = key_width * 2U + value_head * 128U;   // conv channel of value column c: value_offset + c
-    for (auto i = thread; i < Columns * kGdnWindowKernel; i += Threads) {
-        const auto lc = i / kGdnWindowKernel, t = i % kGdnWindowKernel;
-        vweight[lc][t] = load_small(conv_weights, conv_kind, static_cast<std::uint64_t>(value_offset + column_of(lc)) * kGdnWindowKernel + t);
+    for (auto i = thread; i < Columns * kGdnRowSpanKernel; i += Threads) {
+        const auto lc = i / kGdnRowSpanKernel, t = i % kGdnRowSpanKernel;
+        vweight[lc][t] = load_small(conv_weights, conv_kind, static_cast<std::uint64_t>(value_offset + column_of(lc)) * kGdnRowSpanKernel + t);
     }
     for (auto i = thread; i < 3U * Columns; i += Threads)
         vraw[Ring - 3U + i / Columns][i % Columns] =
-            conv_state[static_cast<std::uint64_t>(value_offset + column_of(i % Columns)) * kGdnWindowKernel + 1U + i / Columns];
+            conv_state[static_cast<std::uint64_t>(value_offset + column_of(i % Columns)) * kGdnRowSpanKernel + 1U + i / Columns];
     float4 key_query[KeyQuads];
     std::conditional_t<Compact, ushort4, float4> values[ValueQuads];
     float scalar = 0.0F;
@@ -1351,9 +1351,9 @@ void gdn_core_kernel(GdnPrefillRows rows, std::uint32_t count, float* state, std
     // conv history of this block's v channels: the last 4 raw rows (ring slots).
     std::uint16_t* const conv_target = Witness ? xch.conv_out : conv_state;
     float* const state_target = Witness ? xch.state_out : state;
-    for (auto i = thread; i < Columns * kGdnWindowKernel; i += Threads) {
-        const auto lc = i / kGdnWindowKernel, t = i % kGdnWindowKernel;
-        conv_target[static_cast<std::uint64_t>(value_offset + column_of(lc)) * kGdnWindowKernel + t] = vraw[(count - kGdnWindowKernel + t) % Ring][lc];
+    for (auto i = thread; i < Columns * kGdnRowSpanKernel; i += Threads) {
+        const auto lc = i / kGdnRowSpanKernel, t = i % kGdnRowSpanKernel;
+        conv_target[static_cast<std::uint64_t>(value_offset + column_of(lc)) * kGdnRowSpanKernel + t] = vraw[(count - kGdnRowSpanKernel + t) % Ring][lc];
     }
 #pragma unroll
     for (unsigned c = 0; c < Cc; ++c)

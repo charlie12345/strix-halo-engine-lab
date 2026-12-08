@@ -32,7 +32,7 @@ add_library(strix_qwen_cuda STATIC
     src/cuda/models/qwen/qwen_plemtp.cu src/cuda/models/qwen/qwen_mtp_draft.cu src/cuda/models/qwen/qwen_transcode.cu src/cuda/tiered_experts.cu src/cuda/weight/registry.cu ${STRIX_CUDA_CORE_AMD_MATH_SOURCES} src/gguf_reader.cpp src/gguf_fused_rows.cpp
     src/cuda/core/nvfp4_a8.cu src/cuda/core/nvfp4_a8_reference.cpp src/cuda/core/nvfp4_reference.cpp
     src/cuda/core/recur_decode.cu
-    src/cuda/core/lookup_cuda.cu)
+    src/cuda/core/lookup_cuda.cu src/cuda/core/image_rows.cu)
 # Public headers reach shared src/ headers (strix/onfly_i4.hpp -> core/iu4_rows_plan.hpp), as strix_core exports.
 target_include_directories(strix_qwen_cuda PUBLIC include src src/cuda/models/qwen)
 target_link_libraries(strix_qwen_cuda PUBLIC strix-weight strix_nvfp4)
@@ -159,6 +159,9 @@ add_test(NAME native_source_binding COMMAND native_source_binding_test)
 add_executable(qwen_cohort_plan_test tests/cuda/qwen_cohort_plan_test.cpp)
 target_include_directories(qwen_cohort_plan_test PRIVATE include)
 add_test(NAME qwen_cohort_plan COMMAND qwen_cohort_plan_test)
+add_executable(qwen_image_cohort_host_test tests/cuda/qwen_image_cohort_host_test.cpp)
+target_include_directories(qwen_image_cohort_host_test PRIVATE include)
+add_test(NAME qwen_image_cohort_host COMMAND qwen_image_cohort_host_test)
 # Native SIMT expert contract (cuda-native-iq-fp32@1): CPU oracle of decoded-weight reuse, register fold and code view.
 add_executable(native_reuse_host_test tests/cuda/native_reuse_host_test.cpp)
 target_include_directories(native_reuse_host_test PRIVATE include)
@@ -393,8 +396,8 @@ function(strix_qwen_cuda_shape suffix shape_id)
         endif()
     endforeach()
     target_compile_definitions(${lib} PUBLIC STRIX_QWEN_EXP_SHAPE=${shape_id})
-    # The binaries a model run needs: serve, prefill service, logits (also writes the TURBO pack), decode e2e (smoke).
-    foreach(app strix-cuda-qwen-serve strix-cuda-qwen-prefill-service strix-cuda-qwen-logits qwen_decode_e2e)
+    # Runtime binaries and the teacher-forced gate for the same compiled shape.
+    foreach(app strix-cuda-qwen-serve strix-cuda-qwen-prefill-service strix-cuda-qwen-logits qwen_decode_e2e qwen_tf_logits)
         get_target_property(app_srcs ${app} SOURCES)
         add_executable(${app}${suffix} ${app_srcs})
         foreach(prop INCLUDE_DIRECTORIES COMPILE_OPTIONS COMPILE_DEFINITIONS CUDA_ARCHITECTURES)

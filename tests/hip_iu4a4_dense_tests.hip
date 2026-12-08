@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <algorithm>
 #include <cstring>
 #include <random>
@@ -189,9 +190,93 @@ int run_rule_case(unsigned in, unsigned n, unsigned seed) {
                 ok ? "PASS" : "FAIL", rot::identity(rot::WeightRule::mse_clip), in, n, bad_w, bad_s, clipped, n * blocks);
     return ok ? 0 : 1;
 }
+// --timing ROWS: rate of the A4W4 class (activation quantiser + GEMM, default and staged store) on the Qwen4 35B-A3B
+// dense prefill projections, random data (a memset image under-reports WMMA power). Prints one line per shape and the
+// per-prompt-pass total at the trace call counts (30 GDN, 10 attention, 40 shared-expert layers), to hold against the
+// traced Q8_0 tiled family (project_kernel<..>, 738 ms for two 4,096-row passes, g24 TURBO 8K).
+struct Shape {
+    const char* name;
+    unsigned in, n, calls;
+};
+int run_timing(unsigned rows) {
+    const Shape shapes[] = {{"gdn_in qkvz", 2048U, 12352U, 30U}, {"gdn_out", 4096U, 2048U, 30U}, {"attn_in qkv+gate", 2048U, 9216U, 10U},
+                            {"attn_out", 4096U, 2048U, 10U},     {"shared gate+up", 2048U, 1024U, 40U}, {"shared down", 512U, 2048U, 40U}};
+    std::mt19937 g(77U);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    double pass_ms[2] = {0.0, 0.0};
+    for (const auto& sh : shapes) {
+        std::vector<std::uint8_t> pack(std::size_t(sh.n) * sh.in / 2U);
+        for (auto& e : pack) e = static_cast<std::uint8_t>(g());
+        std::vector<std::uint16_t> sc(std::size_t(sh.n) * (sh.in / 64U));
+        for (auto& e : sc) e = static_cast<std::uint16_t>(((5U + g() % 7U) << 10U) | (g() & 1023U));
+        std::vector<float> x(std::size_t(rows) * sh.in);
+        for (auto& e : x) e = nd(g);
+        std::uint8_t *dpack = nullptr, *dw = nullptr, *dcodes = nullptr;
+        std::uint16_t* dsc = nullptr;
+        float *dstep = nullptr, *dx = nullptr, *dbase = nullptr, *dy = nullptr;
+        std::uint32_t* du = nullptr;
+        CHECK(hipMalloc(&dpack, pack.size()));
+        CHECK(hipMalloc(&dsc, sc.size() * 2U));
+        CHECK(hipMalloc(&dw, ad::weight_code_bytes(sh.in, sh.n)));
+        CHECK(hipMalloc(&dstep, ad::weight_step_bytes(sh.in, sh.n)));
+        CHECK(hipMalloc(&dx, x.size() * 4U));
+        CHECK(hipMalloc(&dcodes, ad::act_code_bytes(rows, sh.in)));
+        CHECK(hipMalloc(&du, ad::act_u_bytes(rows, sh.in)));
+        CHECK(hipMalloc(&dbase, ad::act_base_bytes(rows)));
+        CHECK(hipMalloc(&dy, std::size_t(rows) * sh.n * 4U));
+        CHECK(hipMemcpy(dpack, pack.data(), pack.size(), hipMemcpyHostToDevice));
+        CHECK(hipMemcpy(dsc, sc.data(), sc.size() * 2U, hipMemcpyHostToDevice));
+        CHECK(hipMemcpy(dx, x.data(), x.size() * 4U, hipMemcpyHostToDevice));
+        const ad::Act act{dcodes, du, dbase, rows, sh.in};
+        const ad::Weights wt{dw, dstep, sh.in, sh.n};
+        ad::enqueue_requantise(dpack, dsc, sh.in, sh.n, dw, dstep, nullptr);
+        hipEvent_t e0, e1, e2;
+        CHECK(hipEventCreate(&e0));
+        CHECK(hipEventCreate(&e1));
+        CHECK(hipEventCreate(&e2));
+        float ms[2] = {0.0f, 0.0f}, qms = 0.0f;
+        constexpr int kIters = 20;
+        for (int store = 0; store < 2; ++store) {
+            for (int it = -2; it < kIters; ++it) {  // two warm-up calls
+                if (it == 0) CHECK(hipEventRecord(e0, nullptr));
+                ad::enqueue_quantise(dx, sh.in, act, nullptr);
+                if (it == kIters - 1) CHECK(hipEventRecord(e1, nullptr));
+                if (store) ad::enqueue_gemm(wt, act, ad::OutCols{dy, sh.n, sh.n / 16U}, nullptr, ad::StagedRawStore{});
+                else ad::enqueue_gemm(wt, act, ad::OutCols{dy, sh.n, sh.n / 16U}, nullptr);
+            }
+            CHECK(hipEventRecord(e2, nullptr));
+            CHECK(hipGetLastError());
+            CHECK(hipEventSynchronize(e2));
+            CHECK(hipEventElapsedTime(&ms[store], e0, e2));
+            ms[store] /= float(kIters);
+        }
+        // quantiser alone (same image, no GEMM between): its share of the call
+        CHECK(hipEventRecord(e0, nullptr));
+        for (int it = 0; it < kIters; ++it) ad::enqueue_quantise(dx, sh.in, act, nullptr);
+        CHECK(hipEventRecord(e1, nullptr));
+        CHECK(hipEventSynchronize(e1));
+        CHECK(hipEventElapsedTime(&qms, e0, e1));
+        qms /= float(kIters);
+        const double ops = 2.0 * rows * sh.in * double(sh.n);
+        std::printf("timing dense a4w4 %-17s rows %u in %u n %u: default %.3f ms %.1f TOPS, staged %.3f ms %.1f TOPS, quantise %.3f ms\n",
+                    sh.name, rows, sh.in, sh.n, ms[0], ops / (ms[0] * 1e9), ms[1], ops / (ms[1] * 1e9), qms);
+        pass_ms[0] += ms[0] * sh.calls, pass_ms[1] += ms[1] * sh.calls;
+        CHECK(hipEventDestroy(e0));
+        CHECK(hipEventDestroy(e1));
+        CHECK(hipEventDestroy(e2));
+        for (void* p : {static_cast<void*>(dpack), static_cast<void*>(dsc), static_cast<void*>(dw), static_cast<void*>(dstep),
+                        static_cast<void*>(dx), static_cast<void*>(dcodes), static_cast<void*>(du), static_cast<void*>(dbase),
+                        static_cast<void*>(dy)})
+            CHECK(hipFree(p));
+    }
+    std::printf("timing dense a4w4 qwen4 pass rows %u: default %.1f ms, staged %.1f ms (x2 passes at 8K vs traced Q8_0 tiled 738 ms)\n", rows,
+                pass_ms[0], pass_ms[1]);
+    return 0;
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 3 && std::strcmp(argv[1], "--timing") == 0) return run_timing(static_cast<unsigned>(std::strtoul(argv[2], nullptr, 10)));
     int fails = 0;
     fails += run_rule_case(1280, 272, 11U);  // weight rule v2: device image == host rule
     fails += run_rule_case(384, 16, 12U);

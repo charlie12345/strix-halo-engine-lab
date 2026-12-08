@@ -1,6 +1,6 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
-#include "moe_core/grouped_decode_plan.hpp"
+#include "moe_core/expert_batch_decode_plan.hpp"
 #include "../../moe_core/decode.hpp"
 #include "../../moe_core/route.hpp"
 #include "../../core/exl3_rows_plan.hpp"
@@ -9,6 +9,7 @@
 // minimax-m3 decode MoE and dense EXL3 linears (identity and launch structure: mmx_moe.hpp).
 #include "minimax/moe/mmx_moe.hpp"
 #include "xport/split_frame.hpp"
+#include "strix/levers.hpp"
 
 #include "minimax/moe/mmx_trellis_device.hpp"
 #include "strix/minimax_msa.hpp"
@@ -28,7 +29,7 @@ namespace strix::minimax::moe::opt {
 namespace {
 
 namespace d = dev;
-namespace grouped = strix::moe_core::grouped_decode;
+namespace grouped = strix::moe_core::expert_batch_decode;
 using RouteTable = grouped::CompactStorage<kMaxRows * kTopE>;
 namespace route = strix::minimax::route;
 
@@ -1097,11 +1098,11 @@ Args make_args(const MoeView& v) {
     a.single_reader_counts = v.single_reader_counts;
     a.wide_down_stage = strix::moe_core::decode_wide_down_stage(v.rows);
     a.compact_routes = grouped::admit(v.rows, 2U);
-    const char* interleave = std::getenv("STRIX_MMX_MOE_GU_INTERLEAVE");
+    const char* interleave = ::strix::levers::raw("STRIX_MMX_MOE_GU_INTERLEAVE");
     if (interleave != nullptr && std::string(interleave) != "0" && std::string(interleave) != "1")
         throw std::invalid_argument("STRIX_MMX_MOE_GU_INTERLEAVE must be 0 or 1");
     a.interleave_gu = route::moe_interleave(a.rows, interleave != nullptr && std::string(interleave) == "1");  // default 1 via mm_defaults
-    const char* down = std::getenv("STRIX_MMX_MOE_DOWN_SPLIT");
+    const char* down = ::strix::levers::raw("STRIX_MMX_MOE_DOWN_SPLIT");
     if (down != nullptr && std::string(down) != "0" && std::string(down) != "1" && std::string(down) != "2")
         throw std::invalid_argument("STRIX_MMX_MOE_DOWN_SPLIT must be 0, 1 or 2");
     // default 1 via mm_defaults (measured regime only, see route::moe_down_split); read per call
@@ -1124,7 +1125,7 @@ const Dispatch* moe_dispatch(const MoeWorkspace& ws) { return static_cast<const 
 // STRIX_MMX_ROUTER: 1 = 16 CTAs x 8 experts (also the fused post-exchange form), 2 = one CTA per expert (inputs y).
 int router_version() {
     static const int v = [] {
-        const char* e = std::getenv("STRIX_MMX_ROUTER");
+        const char* e = ::strix::levers::raw("STRIX_MMX_ROUTER");
         const int x = e != nullptr ? std::atoi(e) : 2;  // measurement: v2 0.67 (N1) / 0.80 (N8) of route_row; v1 1.08 / 1.66
         if (x != 1 && x != 2) throw std::invalid_argument("STRIX_MMX_ROUTER must be 1 or 2");
         return x;
@@ -1145,13 +1146,13 @@ namespace {
 // activations spills above it) and 0 beyond.
 int moe_depth(unsigned rows) {
     static const int depth = [] {
-        const char* e = std::getenv("STRIX_MMX_MOE_DEPTH");
+        const char* e = ::strix::levers::raw("STRIX_MMX_MOE_DEPTH");
         const int v = e != nullptr ? std::atoi(e) : kDefaultDepth;
         if (v != 0 && v != 4 && v != 8) throw std::invalid_argument("STRIX_MMX_MOE_DEPTH must be 0, 4 or 8");
         return v;
     }();
     static const unsigned maxr = [] {
-        const char* e = std::getenv("STRIX_MMX_MOE_DEPTH_MAXR");
+        const char* e = ::strix::levers::raw("STRIX_MMX_MOE_DEPTH_MAXR");
         return e != nullptr ? static_cast<unsigned>(std::atoi(e)) : 2U;
     }();
     return rows <= maxr ? depth : 0;
@@ -1181,7 +1182,7 @@ template <int Depth> void launch_experts3_rows(const Args& a, hipStream_t stream
 // STRIX_MMX_MOE_W: waves per v4 CTA, 4 (default: one 64-output column group per split) or 8 (a 128-output block).
 int moe_waves() {
     static const int w = [] {
-        const char* e = std::getenv("STRIX_MMX_MOE_W");
+        const char* e = ::strix::levers::raw("STRIX_MMX_MOE_W");
         const int x = e != nullptr ? std::atoi(e) : 4;
         if (x != 4 && x != 8) throw std::invalid_argument("STRIX_MMX_MOE_W must be 4 or 8");
         return x;
@@ -1195,7 +1196,7 @@ int moe_waves() {
 // Measurement (two-node decode, in-process A/B, logits bitwise): N2 58.9-59.3 -> 57.3-57.7 ms/step, N4 81.8-82.6 ->
 // 80.6-80.8; N1 44.13-44.17 -> 44.24-44.27 ms/token (hence excluded).
 unsigned moe_pipe() {
-    const char* value = std::getenv("STRIX_MMX_MOE_PIPE");
+    const char* value = ::strix::levers::raw("STRIX_MMX_MOE_PIPE");
     if (value == nullptr || *value == 0 || std::string(value) == "0") return 0;
     if (std::string(value) == "1") return 1;
     if (std::string(value) == "2") return 2;
@@ -1208,7 +1209,7 @@ unsigned moe_pipe() {
 // wide/4-column brackets N2 0.941-0.954, N3 0.909-0.926, N4 0.906-0.917.
 int moe_wide() {
     static const int w = [] {
-        const char* e = std::getenv("STRIX_MMX_MOE_WIDE");
+        const char* e = ::strix::levers::raw("STRIX_MMX_MOE_WIDE");
         const int x = e != nullptr ? std::atoi(e) : 2;
         if (x < 0 || x > 2) throw std::invalid_argument("STRIX_MMX_MOE_WIDE must be 0, 1 or 2");
         return x;
@@ -1221,14 +1222,14 @@ bool wide_for(unsigned rows) { return route::wide_for(rows, moe_wide()); }
 // once, so the rows dropped never did work; the kept CTAs have the same block indices, work and bits. At N = 1 this
 // removes 28 of 33 rows (about 10,000 empty CTAs per launch, two launches per MoE layer).
 unsigned moe_grid_slots(unsigned rows) {
-    const char* value = std::getenv("STRIX_MMX_MOE_TIGHT_GRID");
+    const char* value = ::strix::levers::raw("STRIX_MMX_MOE_TIGHT_GRID");
     if (value != nullptr && std::string(value) == "0") return kMaxSlots + 1;
     if (value != nullptr && std::string(value) != "1") throw std::invalid_argument("STRIX_MMX_MOE_TIGHT_GRID must be 0 or 1");
     return std::min(kMaxSlots, kTopE * std::max(rows, 1U)) + 1;
 }
 // Default 1 via mm_defaults (STRIX_MM_BASELINE=1 or =0 switches it off). Read on every call for in-process A/B.
 bool moe_single() {
-    const char* value = std::getenv("STRIX_MMX_MOE_SINGLE");
+    const char* value = ::strix::levers::raw("STRIX_MMX_MOE_SINGLE");
     if (value == nullptr || std::string(value) == "0") return false;
     if (std::string(value) == "1") return true;
     throw std::invalid_argument("STRIX_MMX_MOE_SINGLE must be 0 or 1");
@@ -1332,7 +1333,7 @@ void launch_experts4w(const Args& a, hipStream_t stream, hipEvent_t* marks) {
 // 2 = a shallower ring (lower register pressure for 8 rows; same bits).
 int moe_depth8r() {
     static const int d = [] {
-        const char* e = std::getenv("STRIX_MMX_MOE_DEPTH8R");
+        const char* e = ::strix::levers::raw("STRIX_MMX_MOE_DEPTH8R");
         const int x = e != nullptr ? std::atoi(e) : 0;
         if (x != 0 && x != 2) throw std::invalid_argument("STRIX_MMX_MOE_DEPTH8R must be 0 or 2");
         return x;
@@ -1341,7 +1342,7 @@ int moe_depth8r() {
 }
 int moe_overlap() {
     static const int o = [] {
-        const char* e = std::getenv("STRIX_MMX_MOE_OVERLAP");
+        const char* e = ::strix::levers::raw("STRIX_MMX_MOE_OVERLAP");
         return e != nullptr ? std::atoi(e) : 1;  // measurement: exact, B/A 0.48-0.56 vs 0.51-0.60 without, every N
     }();
     return o;
@@ -1378,7 +1379,7 @@ template <int Depth> void launch_experts4_rows(const Args& a, hipStream_t stream
 }
 int moe_version() {
     static const int v = [] {
-        const char* e = std::getenv("STRIX_MMX_MOE_V");
+        const char* e = ::strix::levers::raw("STRIX_MMX_MOE_V");
         const int x = e != nullptr ? std::atoi(e) : kDefaultVersion;
         if (x != 1 && x != 3 && x != 4) throw std::invalid_argument("STRIX_MMX_MOE_V must be 1, 3 or 4");
         return x;
@@ -1387,7 +1388,7 @@ int moe_version() {
 }
 int moe_depth3() {
     static const int depth = [] {
-        const char* e = std::getenv("STRIX_MMX_MOE_DEPTH3");
+        const char* e = ::strix::levers::raw("STRIX_MMX_MOE_DEPTH3");
         const int x = e != nullptr ? std::atoi(e) : 4;  // measurement: depth 4 fastest for MoE v4 at N = 1..8
         if (x != 4 && x != 8 && x != 12) throw std::invalid_argument("STRIX_MMX_MOE_DEPTH3 must be 4, 8 or 12");
         return x;
@@ -2461,7 +2462,7 @@ LinPlan plan_linears(const LinearJob* jobs, unsigned count, unsigned rows) {
 
 int linear_version() {
     static const int v = [] {
-        const char* e = std::getenv("STRIX_MMX_LINEAR_V");
+        const char* e = ::strix::levers::raw("STRIX_MMX_LINEAR_V");
         const int x = e != nullptr ? std::atoi(e) : 0;  // 0 = the measured schedule (scheduled_linear_version)
         if (x != 0 && x != 1 && (x < 3 || x > 10)) throw std::invalid_argument("STRIX_MMX_LINEAR_V must be 0, 1 or 3..10");
         return x;
@@ -2519,7 +2520,7 @@ template <int Depth, int V> void launch_linear_core56(const LinPlan& p, hipStrea
 }
 int v9_mode() {
     static const int m = [] {
-        const char* e = std::getenv("STRIX_MMX_V9_MODE");
+        const char* e = ::strix::levers::raw("STRIX_MMX_V9_MODE");
         return e != nullptr ? std::atoi(e) : 0;
     }();
     return m;
@@ -2533,7 +2534,7 @@ int v9_mode() {
 namespace {
 bool linear_v11_enabled() {
     static const bool on = [] {
-        const char* e = std::getenv("STRIX_MMX_LINEAR_V11");
+        const char* e = ::strix::levers::raw("STRIX_MMX_LINEAR_V11");
         return e == nullptr || e[0] != '0';
     }();
     return on;

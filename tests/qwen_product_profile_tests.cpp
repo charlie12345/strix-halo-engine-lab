@@ -1,8 +1,13 @@
 #include "../apps/qwen_effective_config.hpp"
 #include "strix/session_state_cache.hpp"
+#include "strix/known_window_cohort.hpp"
+#include "strix/profiles/qwen_cuda.hpp"
+#include "strix/residual_precision_route.hpp"
 #include <array>
 #include <iostream>
 #include <map>
+#include <memory>
+#include "strix/levers.hpp"
 #ifndef _WIN32
 #include <sys/wait.h>
 #include <unistd.h>
@@ -12,7 +17,7 @@ namespace pr = strix::qwen::profile;
 namespace dc = strix::decode_cli;
 namespace {
 unsigned checks = 0;
-void check(bool ok, const char* message) {
+void check(bool ok, const std::string& message) {
     ++checks;
     if (!ok) throw std::runtime_error(message);
 }
@@ -53,6 +58,36 @@ dc::Options parse(std::vector<std::string> args) {
 void product() {
     const Env empty;
     pr::Inputs inputs{{}, lookup(empty), false};
+    for (const auto tier : {pr::Name::standard, pr::Name::fast, pr::Name::turbo, pr::Name::quality}) {
+        for (const char* value : {"0", "1"}) {
+            const Env env{{"STRIX_QSA_DECODE_SPLIT_K", value}};
+            // Heap copies: GCC 15 -Wmaybe-uninitialized misreads the by-value copy of the large Options aggregate.
+            const auto cli_owner = std::make_unique<dc::Options>();
+            auto& cli = *cli_owner;
+            cli.product_profile = pr::resolve(tier, {{}, lookup(env), false});
+            const auto http_owner = std::make_unique<dc::Options>(cli);
+            auto& http = *http_owner;
+            http.http_serve = http.http_batch_explicit = true;
+            std::string cli_error, http_error;
+            dc::resolve_qsa_decode_split_k(cli, true, false, cli_error);
+            dc::resolve_qsa_decode_split_k(http, true, false, http_error);
+            const bool admits = value[0] == '1' && (tier == pr::Name::fast || tier == pr::Name::turbo);
+            check(cli.qsa_decode_split_k == admits && http.qsa_decode_split_k == admits && cli_error == http_error,
+                "QSA split-K tier and single-request CLI/HTTP parity");
+            check(cli_error.empty() == (admits || value[0] == '0'), "QSA split-K opt-in requires FAST/TURBO");
+            if (admits) {
+                http.mtp.enabled = true;
+                dc::resolve_qsa_decode_split_k(http, true, false, http_error);
+                check(http.qsa_decode_split_k && http_error.empty(), "QSA split-K admits the speculative route");
+            }
+        }
+        const auto off_owner = std::make_unique<dc::Options>();
+        auto& off = *off_owner;
+        off.product_profile = pr::resolve(tier, inputs);
+        std::string error;
+        dc::resolve_qsa_decode_split_k(off, true, false, error);
+        check(!off.qsa_decode_split_k && error.empty(), "QSA split-K defaults to off");
+    }
     check(pr::parse("default") == pr::Name::standard && pr::parse("fast") == pr::Name::fast &&
         pr::parse("quality") == pr::Name::quality, "three profile names");
     refuses([] { (void)pr::parse("turbbo"); }, "exact (default), fast, quality or turbo");
@@ -65,7 +100,7 @@ void product() {
             const bool provisional = profile == pr::Name::fast;
             // Fast applies the runnable GDN chunk row as provisional, with or without permission.
             const bool gdn = provisional;
-            check(exported.size() == (provisional ? (gdn ? 6U : 4U) : 2U),
+            check(exported.size() == (provisional ? (gdn ? 8U : 6U) : 2U),
                 "provisional runnable rows and provenance export without permission (EXACT and quality export the HC output WMMA off value)");
             check(provisional || exported.at("STRIX_PREFILL_HC_OUTPUT_WMMA") == "0", "EXACT switches the HC output WMMA off");
             if (gdn) check(exported.at("STRIX_QPF2K_GDN_FP16_CHUNK") == "1" &&
@@ -74,16 +109,21 @@ void product() {
                 check(exported.at("STRIX_QPF2K_MOE_ROUTE_BF16") == "1", "fast exports BF16 storage without permission");
                 check(exported.at("STRIX_QWEN_PROFILE_OWNED_moe_route_bf16") == "fast:provisional:1",
                     "fast exports distinct provisional provenance without permission");
+                check(exported.at("STRIX_COHORT_EXACT_BATCH") == "1" &&
+                    exported.at("STRIX_QWEN_PROFILE_OWNED_cohort_exact_batch") == "fast:provisional:1",
+                    "fast runs the served cohort union over non-A8 packs (CLI and HTTP share the export)");
+            } else {
+                check(!exported.contains("STRIX_COHORT_EXACT_BATCH"), "EXACT and quality leave the cohort union opt-in");
             }
-            check(r.qualification() == (provisional ? "qualification in progress: qsa_budget,moe_route_bf16,gdn_fp16_chunk" : "qualified"), "qualification names applied provisional rows");
-            check(r.entries.size() == (profile == pr::Name::fast ? 6U : 2U) + kHeldRows,
+            check(r.qualification() == (provisional ? "qualification in progress: qsa_budget,moe_route_bf16,cohort_exact_batch,gdn_fp16_chunk" : "qualified"), "qualification names applied provisional rows");
+            check(r.entries.size() == (profile == pr::Name::fast ? 7U : 2U) + kHeldRows,
                 "fast carries the product rows; EXACT and quality only the FP16 prefill off rows (plus the incumbent-held rows)");
             const auto json = strix::serve::parse_json_unique(r.json());
             check(json.find("profile")->as_string() == pr::name(profile), "JSON profile name");
             check(json.find("unqualified")->size() == 0U, "provisional is distinct from unqualified rows");
-            check(json.find("provisional")->size() == (provisional ? 3U : 0U) &&
+            check(json.find("provisional")->size() == (provisional ? 4U : 0U) &&
                 (!provisional || json.find("provisional")->as_array()[0].as_string() == "qsa_budget"), "JSON provisional list");
-            check(json.find("pending")->size() == r.entries.size() - (provisional ? 4U : 2U) - (gdn ? 1U : 0U) - kHeldRows, "JSON pending rows");
+            check(json.find("pending")->size() == r.entries.size() - (provisional ? 5U : 2U) - (gdn ? 1U : 0U) - kHeldRows, "JSON pending rows");
             for (const auto& entry : r.entries) {
                 if (held_at_incumbent(entry.lever->name)) {
                     check(entry.status == pr::Status::builtin && entry.value == entry.lever->builtin, "held rows keep the incumbent");
@@ -96,6 +136,8 @@ void product() {
                         "JSON retains honest source text");
                 } else if (provisional && entry.lever->name == "qsa_budget") {
                     check(entry.status == pr::Status::provisional && entry.value == "1536", "provisional QSA budget applies");
+                } else if (provisional && entry.lever->name == "cohort_exact_batch") {
+                    check(entry.status == pr::Status::provisional && entry.value == "1", "provisional cohort union applies");
                 } else if (gdn && entry.lever->name == "gdn_fp16_chunk") {
                     check(entry.status == pr::Status::provisional && entry.value == "1", "provisional GDN chunk row applies");
                 } else if (entry.lever->name == "prefill_f16wmma" || entry.lever->name == "hc_output_wmma") {
@@ -123,6 +165,9 @@ void product() {
         pr::resolve(pr::Name::standard, inputs).json().find("\"note\"") == std::string::npos, "quality receipt names the default it runs");
     for (const auto& lever : pr::levers()) {
         check(!lever.name.empty() && (!lever.option.empty() || !lever.env.empty() || lever.name == "prefill_f16wmma") && !lever.source.empty(), "editable table has provenance and a CLI or environment control");
+        if (lever.name == "cohort_exact_batch")
+            check(lever.builtin == "1" && lever.off == "0" && strix::kKnownWindowExactBatchDefault,
+                  "served cohort exact batch is on by default in every tier (EXACT ids == C1 serial), =0 restores per lane");
         if (held_at_incumbent(lever.name)) {
             bool incumbent = !lever.env.empty();
             for (std::size_t c = 0; c < lever.value.size(); ++c)
@@ -134,10 +179,15 @@ void product() {
         check(exact_off ? lever.value[0] == lever.off && lever.value[2] == lever.off : lever.value[0].empty() && lever.value[2].empty(),
             "default and quality leave every lever alone except the FP16 WMMA prefill rows, which they switch off");
         check((exact_off ? lever.ready[1] && lever.value[1] == lever.builtin : !lever.ready[1]) && lever.runnable[1] == (lever.name == "qsa_budget" || lever.name == "moe_route_bf16" || lever.name == "gdn_fp16_chunk" ||
-                lever.name == "moe_route_prune" || lever.name == "decode_q6p" || lever.name == "moe_decode_dot2" || exact_off),
-            "FAST table lists runnable prefill and decode candidates");
+                lever.name == "moe_route_prune" || lever.name == "decode_q6p" || lever.name == "moe_decode_dot2" ||
+                lever.name == "decode_f32_residual" || lever.name == "qsa_decode_split_k" || lever.name == "cohort_exact_batch" ||
+                lever.name == "q8_bf16" || lever.name == "moe_bf16_code" || lever.name == "hc_inject_norm" ||
+                lever.name == "hc_down_i8" || lever.name == "q8_decode_layout" || lever.name == "decode_iu4" ||
+                lever.name == "index_score_wmma" || lever.name == "qsa_attend_tr8" || exact_off),
+            "FAST table lists runnable prefill and decode candidates: " + std::string(lever.name));
         check(!lever.provisional[0] && !lever.provisional[2] &&
-            lever.provisional[1] == (lever.name == "qsa_budget" || lever.name == "moe_route_bf16" || lever.name == "gdn_fp16_chunk"),
+            lever.provisional[1] == (lever.name == "qsa_budget" || lever.name == "moe_route_bf16" || lever.name == "gdn_fp16_chunk" ||
+                lever.name == "cohort_exact_batch"),
             "fast QSA budget, MoE route storage and the GDN chunk route are provisional");
         if (lever.env.empty() || lever.value[1].empty()) continue;  // an optional lever in no profile has no fast value to export
         Env env{{std::string(lever.env), std::string(lever.value[1])}};
@@ -150,7 +200,7 @@ void product() {
         check(off.find(lever.name)->status == pr::Status::off, "explicit env off wins");
         if (lever.name == "moe_route_bf16") {
             // The provisional GDN chunk row stays applied.
-            check(off.qualification() == "qualification in progress: qsa_budget,gdn_fp16_chunk", "explicit off removes MoE provisional qualification");
+            check(off.qualification() == "qualification in progress: qsa_budget,cohort_exact_batch,gdn_fp16_chunk", "explicit off removes MoE provisional qualification");
             unsigned writes = 0;
             pr::apply(off, [&](const char* key, const char*) {
                 writes += std::string_view(key).find("MOE_ROUTE_BF16") != std::string_view::npos ||
@@ -170,6 +220,15 @@ void resolver() {
           explicit_index.qualification() == "unqualified: index_score_wmma" &&
           explicit_index.json().find("\"unqualified\":[\"index_score_wmma\"]") != std::string::npos,
           "explicit unqualified index arithmetic is stamped in its receipt");
+    env.clear();
+    // TURBO q4_g64 head: pending (tier below) until a ladder row admits it; the explicit switch runs it in TURBO.
+    const auto head_default = pr::resolve(pr::Name::turbo, inputs).find("head_q4");
+    check(head_default && head_default->value == "0" && head_default->status == pr::Status::pending,
+          "TURBO head_q4 waits for its ladder row");
+    env["STRIX_QWEN_HEAD_Q4"] = "1";
+    const auto head_explicit = pr::resolve(pr::Name::turbo, inputs).find("head_q4");
+    check(head_explicit && head_explicit->value == "1" && head_explicit->status == pr::Status::explicit_env,
+          "explicit TURBO head_q4 runs");
     env.clear();
     auto r = pr::resolve(pr::Name::fast, inputs, synthetic);
     check(r.find("ready")->status == pr::Status::set, "ready row applies");
@@ -455,9 +514,9 @@ void native_switch_and_yarn() {
         check(row->status == (on ? pr::Status::explicit_cli : pr::Status::off) && row->value == (on ? "1" : "0"), "native CLI wins over profile");
         unsigned writes = 0;
         pr::apply(o.product_profile, [&](const char*, const char*) { ++writes; return true; });
-        // Fast also exports the provisional GDN chunk row (switch + provenance).
-        check(writes == 4U, "native CLI retains optional field while other profile rows export");
-        const std::string expected = std::string("qualification in progress: qsa_budget,gdn_fp16_chunk") +
+        // Fast also exports the provisional GDN chunk and cohort union rows (switch + provenance each).
+        check(writes == 6U, "native CLI retains optional field while other profile rows export");
+        const std::string expected = std::string("qualification in progress: qsa_budget,cohort_exact_batch,gdn_fp16_chunk") +
             (on ? "; unqualified: moe_route_bf16" : "");
         check(o.product_profile.qualification() == expected,
             "the native override retains its source and stamps explicitly enabled unqualified arithmetic");
@@ -467,10 +526,13 @@ void native_switch_and_yarn() {
         std::vector<std::string> in_regime{"decoder","model.gguf","1","--profile","fast","--prefill-moe-route-bf16",value};
         if (allow) in_regime.push_back("--allow-pending");
         check(parse(std::move(in_regime)).product_profile.qualification() ==
-                (on ? "unqualified: moe_route_bf16" : "qualified"),
+                (on ? "qualification in progress: cohort_exact_batch; unqualified: moe_route_bf16" :
+                      "qualification in progress: cohort_exact_batch"),
             "only the explicit opt-in is unqualified inside the automatic bundle's band");
     }
-    check(parse({"decoder","model.gguf","1","--profile","fast"}).product_profile.qualification() == "qualified",
+    // In band the ledger qualifies the automatic prefill bundle; the served cohort union row stays provisional.
+    check(parse({"decoder","model.gguf","1","--profile","fast"}).product_profile.qualification() ==
+              "qualification in progress: cohort_exact_batch",
         "the automatic FAST bundle retains its in-band qualification");
     refuses([] { (void)parse({"decoder","model.gguf","1","--prefill-moe-route-bf16","maybe"}); }, "requires on or off");
     refuses([] { (void)parse({"decoder","model.gguf","1","--prefill-moe-route-bf16","on","--prefill-moe-route-bf16","off"}); }, "once");
@@ -507,7 +569,7 @@ void native_switch_and_yarn() {
     pr::Inputs inputs{{}, lookup(env), false};
     env["STRIX_QWEN_PROFILE_ALLOW_PENDING"] = "1";
     auto r = pr::resolve(pr::Name::fast, inputs);
-    check(r.qualification() == "qualification in progress: qsa_budget,moe_route_bf16,gdn_fp16_chunk",
+    check(r.qualification() == "qualification in progress: qsa_budget,moe_route_bf16,cohort_exact_batch,gdn_fp16_chunk",
         "allow-pending alias preserves provisional status");
     pr::apply(r, [&](const char* key, const char* value) { env[key] = value; return true; });
     check(env.at("STRIX_QPF2K_GDN_FP16_CHUNK") == "1", "fast applies the GDN chunk row");
@@ -520,7 +582,7 @@ void native_switch_and_yarn() {
     {
         const auto again = pr::resolve(pr::Name::fast, inputs);
         const auto *a = again.find("moe_route_bf16"), *b = r.find("moe_route_bf16");
-        check(a->status == b->status && a->value == b->value && again.qualification() == "qualification in progress: qsa_budget,moe_route_bf16,gdn_fp16_chunk",
+        check(a->status == b->status && a->value == b->value && again.qualification() == "qualification in progress: qsa_budget,moe_route_bf16,cohort_exact_batch,gdn_fp16_chunk",
             "MoE route BF16 provenance re-resolves identically");
     }
     env["STRIX_QPF2K_MOE_ROUTE_BF16"] = "0";
@@ -539,9 +601,10 @@ void declined_provenance() {
     const auto erase = [&](const char* key) { env.erase(key); return true; };
     pr::withdraw_declined(got.options.product_profile, lookup(env), erase);
     pr::apply(got.options.product_profile, [&](const char* key, const char* value) { env[key] = value; return true; });
-    check(env.size() == 4 && env.at("STRIX_QPF2K_QSA_BUDGET") == "1536" &&
+    check(env.size() == 6 && env.at("STRIX_QPF2K_QSA_BUDGET") == "1536" &&
             env.count("STRIX_QWEN_PROFILE_OWNED_qsa_budget") == 1 && env.at("STRIX_QPF2K_GDN_FP16_CHUNK") == "1" &&
-            env.count("STRIX_QWEN_PROFILE_OWNED_gdn_fp16_chunk") == 1,
+            env.count("STRIX_QWEN_PROFILE_OWNED_gdn_fp16_chunk") == 1 && env.at("STRIX_COHORT_EXACT_BATCH") == "1" &&
+            env.count("STRIX_QWEN_PROFILE_OWNED_cohort_exact_batch") == 1,
         "declined inherited proposal and provenance are removed before runtime");
     env.erase("STRIX_QPF2K_QSA_BUDGET");
     env.erase("STRIX_QWEN_PROFILE_OWNED_qsa_budget");
@@ -570,7 +633,7 @@ int restart_child() {
                                                  "fixture", 8, 8, 1, 1, 1.1, 0.01, "host fixture"};
     const auto r = pr::resolve(pr::Name::fast, inputs, synthetic, std::span(&timing, 1));
     pr::apply(r);
-    if (!std::getenv("STRIX_TEST_PROFILE_REEXEC")) {
+    if (!::strix::levers::raw("STRIX_TEST_PROFILE_REEXEC")) {
         if (!pr::export_environment("STRIX_TEST_PROFILE_REEXEC", "1")) return 4;
         ::execl("/proc/self/exe", "qwen-product-profile-tests", "--restart-child", nullptr);
         return 2;
@@ -592,6 +655,112 @@ void provenance_restart() {
 }
 #endif
 }
+// decode_f32_residual route admission: one resolver for the CLI, the server and MTP (strix/residual_precision_route.hpp).
+void residual_precision_routes() {
+    namespace rp = strix::residual_precision;
+    // Resolver: off is untouched; the serial decode and the serial MTP verify carry the layout; every organisation that
+    // reads the canonical streams or decodes several rows declines with its own reason.
+    rp::RouteShape serial;
+    serial.parallel_hyper_mix = true;
+    check(rp::resolve(false, serial).outcome == rp::Outcome::off && rp::resolve(false, serial).reason.empty(), "off row is untouched");
+    check(rp::resolve(true, serial).fp32() && rp::resolve(true, serial).route == "cli-serial", "serial decode admits FP32");
+    auto mtp = serial;
+    mtp.mtp = true;
+    check(rp::resolve(true, mtp).fp32() && rp::resolve(true, mtp).route == "cli-mtp-serial", "serial MTP verify admits FP32");
+    auto http = mtp;
+    http.http_serve = true;
+    check(rp::resolve(true, http).outcome == rp::resolve(true, mtp).outcome && rp::resolve(true, http).route == "http-mtp-serial",
+          "the same shape decides the same on the server");
+    const std::pair<bool rp::RouteShape::*, std::string_view> organisations[] = {
+        {&rp::RouteShape::deferred_hc_norm, "deferred HC normalisation"}, {&rp::RouteShape::hc_next_tile_prefetch, "next-tile"},
+        {&rp::RouteShape::fast_prompt_components, "fast prompt"}, {&rp::RouteShape::known_prefix_window, "known-prefix window"},
+        {&rp::RouteShape::known_prefix_prefill_rows, "prefill rows"}, {&rp::RouteShape::prompt_lookup, "prompt-lookup"},
+        {&rp::RouteShape::http_batch_slots, "HTTP batch slots"}, {&rp::RouteShape::mtp_cohort, "MTP cohort"},
+        {&rp::RouteShape::mtp_target_windows, "MTP target verify windows"}};
+    for (const auto& [field, needle] : organisations) {
+        auto shape = mtp;
+        shape.*field = true;
+        const auto decision = rp::resolve(true, shape);
+        check(decision.outcome == rp::Outcome::declined && decision.reason.find(needle) != std::string_view::npos,
+              "each canonical-only organisation declines with its own reason");
+        shape.http_serve = true;
+        check(rp::resolve(true, shape).reason == decision.reason, "CLI and server decline with the same reason");
+    }
+    auto mixer = serial;
+    mixer.parallel_hyper_mix = false;
+    check(rp::resolve(true, mixer).reason == "the serial HC mixer", "serial HC mixer keeps its earlier reason");
+    auto cuda = serial;
+    cuda.backend = rp::Backend::cuda;
+    check(rp::resolve(true, cuda).reason.find("prefill-only") != std::string_view::npos,
+          "CUDA prefill-only entry declines with its own reason");
+    cuda.cuda_resident_decode = true;
+    check(rp::resolve(true, cuda).fp32() && rp::resolve(true, cuda).route == "cuda-cli", "CUDA admits resident target decode");
+    cuda.http_serve = cuda.http_batch_slots = cuda.mtp_target_windows = cuda.mtp_cohort = true;
+    check(rp::resolve(true, cuda).fp32() && rp::resolve(true, cuda).route == "cuda-http",
+          "CUDA batch and MTP verification use the same FP32 resident target windows");
+
+    // Options binding (the entry both the command line and the server run).
+    const Env on{{"STRIX_QWEN_DECODE_F32_RESIDUAL", "1"}};
+    pr::Inputs in;
+    in.env = lookup(on);
+    const auto fast = pr::resolve(strix::profile::Name::fast, in);
+    check(fast.find("decode_f32_residual") && fast.find("decode_f32_residual")->value == "1", "fast resolves the opt-in row");
+    auto base = parse({"decoder","model.gguf","1"});
+    base.parallel_hyper_mix = true;
+    base.product_profile = fast;
+    base.qwen_decode_f32_residual = true;
+    const auto run = [](dc::Options o, bool deferred = false) {
+        const auto decision = dc::resolve_decode_f32_residual(o, deferred, false);
+        return std::pair{decision, o};
+    };
+    const auto [cli, cli_o] = run(base);
+    check(cli.fp32() && cli_o.qwen_decode_f32_residual && cli_o.qwen_decode_f32_residual_route == "cli-serial" &&
+          cli_o.qwen_decode_f32_residual_reason.empty() && cli_o.product_profile.find("decode_f32_residual")->value == "1",
+          "CLI serial decode keeps the row on");
+    auto mtp_o = base;
+    mtp_o.mtp.enabled = true;
+    check(run(mtp_o).first.fp32(), "MTP without target windows verifies serially with FP32");
+    mtp_o.mtp.window_rows = 4U;
+    const auto [windows, windows_o] = run(mtp_o);
+    const auto* declined_row = windows_o.product_profile.find("decode_f32_residual");
+    check(!windows.fp32() && !windows_o.qwen_decode_f32_residual && windows_o.qwen_decode_f32_residual_reason.find("verify windows") != std::string::npos &&
+          declined_row->status == strix::profile::Status::off && declined_row->value == "0" && declined_row->target == "1",
+          "MTP target windows decline and the receipt records the row off");
+    auto served = mtp_o;
+    served.http_serve = true;
+    served.known_prefix_window = true;  // the server route always builds the known-prefix windows
+    auto cli_windowed = mtp_o;
+    cli_windowed.known_prefix_window = true;
+    check(run(served).first.reason == run(cli_windowed).first.reason && run(served).first.reason.starts_with("the known-prefix window"),
+          "the server and the CLI tiled route decline with the same reason");
+    auto batch = base;
+    batch.http_serve = true;
+    batch.http_batch = 4U;
+    check(run(batch).first.reason.find("HTTP batch slots") != std::string_view::npos, "HTTP batch slots decline");
+    check(run(base, true).first.reason == "the deferred HC normalisation", "deferred HC norm declines");
+    auto off = base;
+    off.qwen_decode_f32_residual = false;
+    const auto [none, none_o] = run(off);
+    check(none.outcome == strix::residual_precision::Outcome::off && none_o.qwen_decode_f32_residual_route.empty() &&
+          none_o.product_profile.find("decode_f32_residual")->value == "1", "an off flag leaves the options untouched");
+
+    // Identities: golden tags and cache argv change only while the layout is on.
+    auto plain = parse({"decoder","model.gguf","1"});
+    check(dc::decode_lever_identity_tags(plain).empty(), "default golden identity keeps its bytes");
+    auto tagged = plain;
+    tagged.qwen_decode_f32_residual = true;
+    check(dc::decode_lever_identity_tags(tagged) == ":f32r", "FP32 residual keys the MTP golden");
+    const auto argv_on = dc::effective_prefill_argv(tagged);
+    check(argv_on != dc::effective_prefill_argv(plain) &&
+          std::find(argv_on.begin(), argv_on.end(), "fp32-residual-router-v1") != argv_on.end(),
+          "the cache argv never mixes the canonical and the FP32 residual layout");
+
+    // CUDA keeps the row opt-in in the two allowed tiers.
+    const pr::Lever* cuda_row = nullptr;
+    for (const auto& lever : strix::qwen::cuda_profile::levers()) if (lever.name == "decode_f32_residual") cuda_row = &lever;
+    check(cuda_row && cuda_row->builtin == "0" && !cuda_row->runnable[0] && cuda_row->runnable[1] && !cuda_row->runnable[2] &&
+          cuda_row->runnable[3], "the CUDA table lists decode_f32_residual as FAST/TURBO opt-in");
+}
 int main(int argc, char** argv) try {
 #ifndef _WIN32
     if (argc == 2 && std::string_view(argv[1]) == "--restart-child") return restart_child();
@@ -600,6 +769,7 @@ int main(int argc, char** argv) try {
     (void)argc; (void)argv;
 #endif
     product(); resolver(); provisional_resolution(); cli_and_receipts(); q6p_promotion(); native_switch_and_yarn(); declined_provenance(); identity();
+    residual_precision_routes();
     std::cout << checks << " profile checks passed\n";
     return 0;
 } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

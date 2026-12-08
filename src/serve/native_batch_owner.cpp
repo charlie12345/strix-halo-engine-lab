@@ -46,7 +46,7 @@ SessionHooks NativeBatchOwner::owner_hooks() {
 NativeBatchOwner::NativeBatchOwner(GenerationQueue& q, std::uint64_t context,
     std::uint32_t capacity, Native native)
     : queue_(q), context_(context), native_(std::move(native)),
-      engine_(context, capacity, "native-control owner has no generic state execution"),
+      engine_(context, capacity, "native-control owner has no generic state execution", false, 1, native_.embed_rows),
       leases_(capacity, 1, engine_.logical_hooks()),
       runtime_(q, engine_, leases_, NativeControlEngine::retention_disabled(), owner_hooks()),
       protection_(queued_prefix_protection_policy_from_env(), native_.queue_protection) {
@@ -104,13 +104,13 @@ void NativeBatchOwner::admit(const Submit& submit) {
     if (!reserved) throw std::logic_error(native_.family + " admission without owner reservation");
     // The reference taken while this job waited; held until its restore lookup has run (first output or end).
     // Empty when the protection is off, missed, or the job is refused below (the reference is dropped then).
-    auto hold = std::make_shared<RestoreHold>(protection_.take(reserved->ticket));
+    Callbacks callbacks;
+    auto hold = std::make_shared<RestoreHold>(protection_.take(reserved->ticket, &callbacks.prepared_prefix));
     if (reserved->job.prompt.empty() || reserved->job.prompt.size() >= context_) {
         runtime_.refuse({}, "prompt is empty or fills the context"); return;
     }
     auto lease = runtime_.activate(0, true);
     if (!lease.taken.job.session_id.empty()) { named(lease); return; }
-    Callbacks callbacks;
     callbacks.tokens = [this, h=lease.state, hold](auto ids) { hold->release(); return runtime_.publish(h, ids, true, true); };
     callbacks.progress = [this, h=lease.state](auto p) { runtime_.publish_progress(h, p); };
     callbacks.cancelled = [this, h=lease.state] {

@@ -11,7 +11,7 @@ namespace strix::intel {
 // Admission is pure host code. The only accepted physical device is a
 // discrete Xe2 Arc device with device USM. XMX is not needed.
 [[nodiscard]] std::string_view reference_refusal(Status, const Capabilities&) noexcept;
-[[nodiscard]] std::size_t q8_matrix_bytes(core::Q8Rows);
+[[nodiscard]] std::size_t q8_weight_grid_bytes(core::Q8Rows);
 [[nodiscard]] std::size_t linear_batch(core::F32Rows, std::size_t input, std::size_t output);
 
 // The matrix draft narrows FP32 operands to FP16 and accumulates in FP32.

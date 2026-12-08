@@ -113,6 +113,16 @@ inline constexpr bool tie_word_embeddings = false;
 inline constexpr std::string_view license = "Apache-2.0";
 inline constexpr std::string_view model_type = "ernie5_5_moe";
 namespace moe {
+namespace a4_policy {
+inline constexpr std::string_view a8_layers[] = {"1:all", "42:all"};
+inline constexpr std::string_view evidence = "tools/a4_quality/README.md";
+inline constexpr std::int64_t group[] = {32, 32};
+inline constexpr std::int64_t rotation[] = {128, 128};
+inline constexpr double smooth_alpha = 0x1p-1 /* 0.5 */;
+inline constexpr std::string_view smooth_down = "off";
+inline constexpr std::string_view smooth_gate_up = "off";
+inline constexpr std::string_view weight = "mse_clip";
+} // namespace a4_policy
 inline constexpr double activation_situ_beta = 0x1p+2 /* 4 */;
 inline constexpr double activation_situ_linear_beta = 0x1.9p+4 /* 25 */;
 inline constexpr std::int64_t first_k_dense_replace = 1;
@@ -135,6 +145,23 @@ inline constexpr std::string_view scoring_func = "sigmoid";
 inline constexpr std::int64_t topk_group = 1;
 inline constexpr std::string_view topk_method = "noaux_tc";
 } // namespace moe
+namespace multi_device {
+namespace partition {
+inline constexpr std::int64_t dense_units = 1;
+inline constexpr bool drafter = true;
+inline constexpr std::string_view expert_join = "slots";
+inline constexpr std::int64_t experts = 512;
+inline constexpr std::string_view join = "gather";
+inline constexpr std::int64_t join_bytes_per_row = 16384;
+inline constexpr std::int64_t layers = 43;
+inline constexpr std::int64_t mixer_units = 64;
+inline constexpr std::int64_t reduce_reference_world = 0;
+inline constexpr std::int64_t seam_bytes_per_row = 8192;
+inline constexpr std::int64_t top_k = 10;
+inline constexpr std::int64_t vocab_units = 201216;
+inline constexpr std::int64_t width = 4096;
+} // namespace partition
+} // namespace multi_device
 inline constexpr std::string_view name = "ernie-5.5-flash-preview";
 namespace presets {
 inline constexpr std::string_view default_ = "fast";

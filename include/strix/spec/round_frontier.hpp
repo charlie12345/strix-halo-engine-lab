@@ -2,6 +2,10 @@
 
 #include "strix/exec/draft_graph.hpp"
 
+#include <limits>
+#include <span>
+#include <vector>
+
 namespace strix::spec {
 
 struct RoundFrontier {
@@ -54,6 +58,29 @@ struct RoundDraftNext {
     RoundFrontier frontier;
     unsigned slot = 0U;
 };
+
+// Host-fed chaining matches by slot and exact grant depth, independent of lane order.
+// The slot index belongs to the single pending successor. Consuming a lane
+// removes its entry so only unused or failed frontiers are reset afterwards.
+template <class Lane, class Reuse, class Reset>
+void reconcile_host_round_drafts(std::span<const Lane> lanes, std::span<const Lane> prior_lanes,
+    std::span<const RoundDraftNext> prepared, std::span<std::uint32_t> by_slot,
+    std::vector<std::size_t>& foreground, Reuse reuse, Reset reset) {
+    constexpr auto missing = std::numeric_limits<std::uint32_t>::max();
+    for (std::size_t i = 0; i < lanes.size(); ++i) {
+        const auto& lane = lanes[i];
+        auto& prior = by_slot[lane.slot];
+        const RoundFrontier expected{lane.sequence, lane.position, lane.anchor, lane.count, true};
+        if (prior != missing && !lane.sampler && prior_lanes[prior].taps.data() == lane.taps.data() &&
+            prepared[prior].slot == lane.slot && prepared[prior].frontier == expected && reuse(i, prior)) {
+            prior = missing;
+        } else {
+            foreground.push_back(i);
+        }
+    }
+    for (const auto& prior : prior_lanes)
+        if (by_slot[prior.slot] != missing) reset(prior.slot);
+}
 
 [[nodiscard]]
 #if defined(__CUDACC__) || defined(__HIPCC__)

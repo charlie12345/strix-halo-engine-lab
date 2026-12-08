@@ -397,8 +397,28 @@ limits allow. On long prompts and on MoE models, two things unrelated to the lev
 - **Biased labels and too few rows.** dNLL taken on the reference's own greedy tokens is pushed up by any change.
   With 64-256 rows its standard error is as large as the 0.01 limit.
 
-v2 keeps the limits: KL <= 0.02, top-1 >= 0.93 and dNLL <= 0.01, applied both pooled and **per window** (per prompt).
-It changes what they are measured on:
+v2 keeps the limits: KL <= 0.02, top-1 >= 0.93 and dNLL <= 0.01. It changes where they apply and what they are
+measured on.
+
+**FAST verdict: per class and total (the class rule).** The FAST verdict is given by each content class (final at
+>= 800 scored rows; 13 windows of 63 rows = 819) and by the total over all windows, in the replay and the free-running
+run alike. Each bar is max(absolute, mean + 2 sd of the K >= 3 null arms) on the same rows (KL; top-1 disagreement;
+dNLL, capped at 0.03), the per-arm null values pooled row-weighted over the class or the total. With fewer than three
+null arms the bars stay as before this rule: a class at max(absolute, 1.5 x its null), the total at the absolute limits.
+A receipt that passed under the per-window rule still passes, unless one of its windows has top-1 below 0.85 (the old
+window bar allowed that only when its null disagreed on more than 10 % of rows). With three or more null KL arms but no
+per-arm null top-1 / NLL, the top-1 and dNLL bars are the absolute ones. A window only fails
+the catastrophe guard: KL > max(0.06, 3 x its mean null KL) or top-1 < 0.85. The per-window bars of the table below are
+still printed as `[advisory ...]`, but they do not decide. The pooled free-running KL and the free route-flip ratio
+<= 1.5 still apply. Why: with 63 autocorrelated rows per window, a one-seed null with a 30-50 % coefficient of
+variation and 52 windows x 3 bars x 2 runs that must all pass, a lossless candidate fails some window with high
+probability, while a regression confined to one domain still fails its class. The same rule applies wherever
+`gate_v2.window_stats` / `verdict` run with the FAST tier (`qual`, `fast_logit_gate.py --rule v2`). TURBO keeps the
+per-window rule of the table, with its catastrophic window limits (KL 0.5, top-1 0.70).
+
+Under the class rule the dNLL standard error is the se of the scored rows (window, class or total), no longer capped at
+1.5 x the null's se: an exact replay null has se ~1e-4, which made the dNLL test two-state at the window's own noise.
+TURBO keeps the cap.
 
 | rule | what is measured |
 |---|---|
@@ -406,7 +426,7 @@ It changes what they are measured on:
 | R2 null-relative window KL | For each window, the KL limit is max(0.02, 1.5 x the null arm's KL on that same window). The null is a one-ulp perturbation, measured under the same replay as the lever. The pooled limits follow the null floor below. Top-1 and dNLL limits stay absolute per window. |
 | R3 held-out dNLL | dNLL is scored on token ids that neither arm generated: the recorded continuation of the text. The gate refuses a window of at least 32 rows, or a pooled set of at least 32 scored rows, if all of its labels equal an arm's own top-1. At least 800 scored rows are needed pooled, and the standard error is printed. |
 
-| R2b three states per window | Top-1 and dNLL pass at the limit (disagreement <= L = max(0.07, 1.5 x the null's disagreement); dNLL <= 0.01), fail above the limit plus 2 standard errors of the window's rows (dNLL se at most 1.5 x the null's se on that window) and are UNRESOLVED in between. An unresolved window is cleared only by its content class (`--classes C.json`, declared before scoring; default the prompt-length band with a manifest, else one class): the class rows are pooled and judged by the same rule, final on >= 800 rows. |
+| R2b three states per window | Top-1 and dNLL pass at the limit (disagreement <= L = max(0.07, 1.5 x the null's disagreement); dNLL <= 0.01), fail above the limit plus 2 standard errors of the window's rows (TURBO: dNLL se at most 1.5 x the null's se on that window) and are UNRESOLVED in between. An unresolved window is cleared only by its content class (`--classes C.json`, declared before scoring; default the prompt-length band with a manifest, else one class): the class rows are pooled and judged by the same rule, final on >= 800 rows. |
 | R4 reference check | A window is "reference suspect" when the lever beats the exact reference by more than 3 se and the paired lever-minus-null difference is also below -3 se. A window is "off-distribution" when its reference NLL exceeds max(3 x median, median + 2 nats). Either condition holds the verdict. The ordinary gate uses the median of the judged set when it has at least three windows. [Frozen R4 qualification](#frozen-r4-qualification) uses the original windows of each preregistered content class and judges replacements against the same fixed bar. A sparse class is provisional and the pooled bar is diagnostic. |
 
 ### Frozen R4 qualification
@@ -539,7 +559,14 @@ its router writes the selected ids and weights. Three environment switches drive
   or down by a seeded hash.
 - `STRIX_MOE_ROUTE_STATS=1` is a statistics mode that never changes ids or weights. It counts, per layer and per call
   width, the calls, rows, assignments and distinct experts per call, and the rows a one-expert-per-tile grouped GEMM
-  pads at tile heights 16 and 64. The exit line gains a `"stats"` object.
+  pads at tile heights 16 and 64. The exit line gains a `"stats"` object. It reads only the ids. An engine that
+  publishes call views (`RouteViewScope`; the Inkling 2 Mini HIP and CUDA forward does) counts only the live rows of a
+  call, so empty or not admitted cohort slots and width padding never count. It also adds `"padding_rows"`,
+  `"union_bytes"` and a `"visits"` table: per layer visit, expert image, phase and route form, the format, the weight
+  bytes per expert, `u_sum` and `union_bytes = u x expert bytes`. The tap waits on every router call, so while it is on,
+  the server declines its captured programs and runs eagerly. A stats-only tap keeps the eager cohort lanes, which
+  route the cohort rows in one call. The server returns the receipt so far as `"moe_route"` in `GET /api/status`, under
+  the same access rule as `"route"`.
 
 At exit the process prints one `strix-route-file/v1 {json}` line on stderr. It holds the records written and consumed,
 the local flips per layer (the arm's own picks against the replayed ones) and the null's nudge count. With no switch
@@ -646,6 +673,10 @@ Its “would be” assessment has no qualification authority. The ordinary gate 
 before diagnostic I/O. The diagnostic reads a regular file and emits at most 4 KiB to stderr on a best-effort basis.
 If stderr aliases a gate input or output, the diagnostic is refused and a one-line notice goes to a separate terminal
 when available.
+The full-stderr-pipe tests fill an OS pipe through `fill_pipe` in `test_gate_v2.py`: `os.set_blocking` where the
+Python provides it for pipes, otherwise the Windows pipe handle mode (`PIPE_NOWAIT`), restored to blocking before the
+gate runs. They run on POSIX and on Windows Python 3.10+; `FullPipeFixture` covers a writer blocked on the full pipe,
+its exit after a bounded drain and its error once the reader is closed.
 The independent frozen R4 ledger uses the [pinned plan and run receipts](#frozen-r4-qualification).
 
 ### TURBO tier: `qual --tier turbo`

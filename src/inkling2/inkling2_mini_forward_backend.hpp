@@ -13,10 +13,15 @@
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/serve/hip_grouped_moe_default.hpp"
 #include "moe_core/expert_gemm_select.hpp"
+#include "strix/lowprec/a4_policy.hpp"
+#include "strix/model_data/inkling2_mini.hpp"
 #include "moe_core/grouped_plan_tile.hpp"
 #include "strix/device_allocation_error.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/moe/route_file.hpp"
+#include "strix/weight/formats/microscaled.hpp"
+#include "exec/visit_cut_switch.hpp"
 #include "inkling2_mini_row_weights.hpp"
 #include "strix/lowprec/prefill_gemm.hpp"
 #include "inkling2_mini_calibration.hpp"
@@ -29,7 +34,7 @@
 #include "serve/resident_dense_rows.hpp"
 #endif
 #include "inkling2_mini_weight_options.hpp"
-#include "moe_core/microscaled_grouped_decode.hpp"
+#include "moe_core/microscaled_expert_batch_decode.hpp"
 #include "moe_core/route_prune.hpp"
 
 #include <algorithm>
@@ -59,6 +64,7 @@
 #include "exec/cuda_decode_residual_fusion.hpp"
 #include "serve/resident_attention_split.hpp"
 #include "inkling2_mini_attention_cuda.hpp"
+#include "cuda/core/dense/bf16_rows_tail.hpp"
 #include "cuda/core/dense/controller_block_cuda.hpp"
 #include "inkling2_mini_attention_prepare_cuda.hpp"
 #include "inkling2_mini_moe_cuda.hpp"
@@ -199,6 +205,8 @@ public:
 #if defined(__HIPCC__)
         // ReadoutTail's block counter starts at zero; every launch returns it to zero.
         check(hipMemset(tail_readout_counter_.data(), 0, sizeof(unsigned)));
+        // The split residual schedule's counter starts at zero; every launch returns it to zero.
+        check(hipMemset(residual_split_counter_.data(), 0, sizeof(unsigned)));
 #endif
         try {
             for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
@@ -213,6 +221,10 @@ public:
             }
             check(bind_mini_convolution_weights(weights_, lag_weights_.data(), stream_));
             mini_gpu::clear(zero_padding_.data(), zero_padding_.span().size_bytes(), stream_);
+#if !defined(__HIPCC__)
+            // The persistent visit kernel's barrier words start at zero; every launch returns them to zero.
+            mini_gpu::clear(visit_barrier_.data(), visit_barrier_.span().size_bytes(), stream_);
+#endif
 #if defined(__HIPCC__)
             // The one-launch controller site's counters start at zero; every launch returns them to zero.
             mini_gpu::clear(controller_site_counters_.data(), controller_site_counters_.span().size_bytes(), stream_);
@@ -263,7 +275,20 @@ public:
         return rows_profile_ ? &*rows_profile_ : nullptr;
     }
 #endif
-    void check(mini_gpu::Status status) const { mini_gpu::check(status, "Inkling 2 Mini stage"); }
+    void check(mini_gpu::Status status) const {
+#if !defined(__HIPCC__)
+        if (status != cudaSuccess) {
+            visit_barrier_stale_ = true;
+            // A failed stage inside an open controller site: nothing stays held (a later layer_input outside a
+            // batch would otherwise take a slice and its tail would never launch).
+            cuda_controller_site_.open = false;
+            cuda_controller_site_.held = {};
+            cuda_controller_site_.slices = 0U;
+            held_layer_input_ = {};  // never launched: the failed chunk is abandoned
+        }
+#endif
+        mini_gpu::check(status, "Inkling 2 Mini stage");
+    }
     void set_gate_route_tap(strix::moe::RouteTap* tap) {
         programs_.invalidate_step_graph();
         programs_.invalidate_width_graphs();
@@ -342,12 +367,13 @@ public:
         packed_paged_attention_.configure(selected, kQueryHeads, kHeadWidth);
     }
 
-    void bind_cuda_decode_attention(serve::ResidentCudaDecodeAttention choice, bool supported_kv,
+    // paged_kv: this decoder's K/V is paged (the packed request-tile plan has no paged consumer).
+    void bind_cuda_decode_attention(serve::ResidentCudaDecodeAttention choice, bool supported_kv, bool paged_kv,
                                     unsigned mixed_rows, unsigned context) {
         cuda_decode_lanes_ = choice.layout;
-        programs_.set_decode_attention_planning(
-            step_attention_split_.configure(supported_kv, choice.row_split, choice.layout, kQueryHeads, kHeadWidth,
-                                             mixed_rows, context, choice.workspace_rows));
+        programs_.set_decode_attention_planning(step_attention_split_.configure(
+            serve::plan_resident_cuda_decode_attention(supported_kv, paged_kv, choice, mixed_rows, context),
+            kQueryHeads, kHeadWidth));
     }
 #endif
 
@@ -398,7 +424,17 @@ public:
 #if defined(__HIPCC__)
         force_wide_verify_ = core::fma_rows::wide_bf16_verify_candidate(tier);
 #else
-        cuda_small_moe_union_ = moe_core::grouped_decode::cuda_small_union_selected(tier);
+        cuda_small_moe_union_ = moe_core::expert_batch_decode::cuda_small_union_selected(tier);
+        bind_route_fold(tier);
+#endif
+    }
+
+    // Lever moe-route-fold: FAST / TURBO by request, never the EXACT tier. Bound at the tier binding, so a run that
+    // selects no integer projection (set_integer_projection skipped) still honours STRIX_MOE_ROUTE_FOLD.
+    void bind_route_fold([[maybe_unused]] lowprec::Tier tier) {
+#if !defined(__HIPCC__)
+        moe_route_fold_ = exec::visit_cut::route_fold_admitted(exec::visit_cut::route_fold_requested(),
+                                                               tier == lowprec::Tier::exact);
 #endif
     }
 
@@ -435,7 +471,8 @@ public:
             mini_grouped::hip_repacked_prefill_rows_invariant(weights_.expert_format(0U),
                 hip::arch::detail::current_device_caps().arch);
 #else
-        return false;
+        return stable_weights() && weights_.narrow_experts() &&
+            mini_grouped::cuda_repacked_prefill_rows_invariant(weights_.expert_format(0U));
 #endif
     }
 
@@ -455,7 +492,13 @@ public:
             const auto caps = lowprec::capabilities(lowprec::device_for_gfx(properties.gcnArchName));
             if (!lowprec::has_prefill_gemm(lowprec::PrefillGemm::grouped_iu4a4, caps))
                 throw std::invalid_argument("no native grouped IU4A4 prefill body on this device");
-            build_iu4_images();
+            // Selected through the shared expert GEMM table (STRIX_MOE_EXPERT_GEMM=w4a4): the model's a4_policy gives the
+            // weight rule and the layers that keep the BF16 tile. The model's own switch keeps its v1 image.
+            namespace gemm = moe_core::expert_gemm;
+            const bool table = gemm::override_from_env() == gemm::Override::w4a4 &&
+                gemm::select(gemm::ExpertWeights::nvfp4, caps, kMiniPolicyPrefillRows, gemm::Tier::fast, gemm::Override::w4a4) ==
+                    gemm::Body::grouped_iu4a4;
+            build_iu4_images(table);
         }
         iu4_on_ = iu4 && moe_iu4_;
 #else
@@ -503,8 +546,8 @@ public:
         // the same grouped block-scaled body (m16n8k64 mxf4nvf4, small-M tile policy of sm120/grouped_w4a4_layout.hpp)
         // instead of the scalar rows launch. Same refusals as the explicit image; EXACT never binds a W4A4 class.
         // The body comes from the shared expert GEMM table (moe_core/expert_gemm_select.hpp) for the decode / verify
-        // regime: NVFP4 (W4A4) and MXFP8 (coda) x sm_120 x small-M / mid, STRIX_MOE_EXPERT_GEMM=w4a4 (bound by the
-        // CUDA wide preset). The shared dispatch picks the body per launch (expert_small_m::selected); this adapter only
+        // regime: NVFP4 (W4A4) and MXFP8 (coda) x sm_120 x small-M / mid.
+        // The shared dispatch picks the body per launch (expert_small_m::selected); this adapter only
         // binds the block-scaled image (same admission predicate as the explicit switch) and reserves the arena.
         if (enabled && w4a4_decode_rows_selected(mx) && !moe_decode_image_ &&
             mini_grouped::block_scaled_decode_refusal(block_scaled_decode_request()) == nullptr) {
@@ -525,14 +568,16 @@ public:
     [[nodiscard]] mini_grouped::BlockScaledDecodeRequest block_scaled_decode_request() const {
         return {lowprec::block_scaled_decode_capability(mini_integer::device_caps()).available() &&
                     mini_grouped::CudaBackend::native_mxfp8_supported(),
-                wide_grouped_decode_.min_rows != 0U, route_prune_,
+                wide_expert_batch_decode_.min_rows != 0U, route_prune_,
                 integer_ && integer_->moe_active(MiniAppendKind::decode)};
     }
     // Arena of the shared small-M decode / verify path (moe_core/expert_small_m.hpp), sized for this decoder's launch rows.
     void reserve_small_m_arena() {
         if (small_m_arena_ || !moe_decode_image_) return;
+        namespace gemm = moe_core::expert_gemm;
+        const bool fused = expert_gemm_turbo_ && !gemm::fused_policy_identity(gemm::override_from_env()).empty();
         const auto bytes = moe_core::expert_small_m::bytes(max_rows_, kExpertsPerToken, kExperts, MiniMoeConfig::hidden,
-                                                           MiniMoeConfig::intermediate);
+                                                           MiniMoeConfig::intermediate, fused);
         if (bytes == 0U) return;
         small_m_arena_ = std::make_unique<mini_gpu::Buffer<std::uint8_t>>(bytes);
         programs_.reset_step_graph();
@@ -640,11 +685,14 @@ public:
         unsigned decode_cohort_width = 0U) const noexcept {
         static_assert(kMiniWideVerifyRows <= kMiniLowBitStepBand);
         bool fixed_sp4 = kBackendHip ? sp4_decode_bound() : cuda_sp4_decode_bound();
-        if (kBackendHip && weights_.compact() && weights_.bf16_bound()) {
-            // The SP4 gate pack keeps the fixed SP4 accumulator for every row count.
-            const auto& gate = weights_.compact_attention(0U).matrix[static_cast<unsigned>(MiniAttentionProjection::output_gate)];
-            const auto* compact = std::get_if<weight::ResidentMatrixView>(&gate);
-            if (compact && compact->storage == weight::kSP4TWeightStorage) fixed_sp4 = true;
+        if constexpr (kBackendHip) {
+            if (weights_.compact() && weights_.bf16_bound()) {
+                // The SP4 gate pack keeps the fixed SP4 accumulator for every row count.
+                const auto& gate =
+                    weights_.compact_attention(0U).matrix[static_cast<unsigned>(MiniAttentionProjection::output_gate)];
+                const auto* compact = std::get_if<weight::ResidentMatrixView>(&gate);
+                if (compact && compact->storage == weight::kSP4TWeightStorage) fixed_sp4 = true;
+            }
         }
         return serve::resident_compact_weight_pass(weights_.compact() || weights_.compact_head_bound(),
             weights_.bf16_bound(), serve::ResidentCompactWeights::all, fixed_sp4, kind, rows,
@@ -663,6 +711,16 @@ public:
     }
 
     void start_chunk(unsigned rows, MiniAppendKind kind, unsigned decode_cohort_width = 0U, unsigned live_rows = 0U) {
+#if !defined(__HIPCC__)
+        // A failure this thread's runtime still reports (a graph replay that failed outside check(), any stage of
+        // the previous chunk): the next persistent launch zeroes the barrier words first. Best effort on top of
+        // the launches' epochs (cuda/core/visit_barrier.cuh), which already keep a launch from counting another
+        // launch's arrivals; an open controller site of a chunk that did not finish is dropped too.
+        if (cudaPeekAtLastError() != cudaSuccess) visit_barrier_stale_ = true;
+        cuda_controller_site_.open = false;
+        cuda_controller_site_.held = {};
+        held_layer_input_ = {};
+#endif
         // Route capture/replay reads or writes host data synchronously. The step graph itself is
         // decided by try_step_graph; the route only picks the row geometry here.
         select_route(rows, kind, decode_cohort_width, live_rows);
@@ -674,9 +732,17 @@ public:
         select_route(rows, kind, decode_cohort_width, live_rows);
     }
 
+#if defined(__HIPCC__)
+    void bind_stage_program_flags(std::span<unsigned> flags) noexcept { stage_program_flags_ = flags; }
+    [[nodiscard]] std::size_t stage_program_flag_capacity() { return flags_.span().size(); }
+    void bind_stage_program_arithmetic(core::LowBitArithmetic arithmetic) noexcept { lowbit_arithmetic_ = arithmetic; }
+    [[nodiscard]] bool stage_programs_supported() const noexcept { return host_taps_off() && stable_weights(); }
+    [[nodiscard]] bool stage_program_rows_supported(unsigned rows) const noexcept { return rows != 1U || !bank_batch_; }
+#endif
+
     // Bind resident expert images and resize the shared CSR arena at startup.
     // kv_reserve_bytes: what the KV/slot plan still needs after the pretile image (serve binding).
-    void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps,
+    void set_wide_expert_batch_decode(lowprec::ExpertBatchDecodeCapability caps,
         [[maybe_unused]] std::uint64_t kv_reserve_bytes = 0U, [[maybe_unused]] std::uint64_t device_budget = 0U) {
 #if defined(__HIPCC__)
         const auto bank = [this](unsigned image) -> std::span<const MiniMoeExpert> {
@@ -684,6 +750,15 @@ public:
             const bool alternate = image >= kPhysicalLayers;
             if (weights_.expert_format(layer, alternate) != weight::microscaled::MatrixFormat::nvfp4)
                 return {};
+            return weights_.experts(layer, alternate);
+        };
+        // SP3 format trait of the short program (STRIX_HIP_MOE_SP3_SHORT): SP3 banks get the SP3 N128 image instead.
+        const bool sp3_image = weights_.sp3_experts() && moe_core::grouped_microscaled::register_wmma::sp3_short_enabled();
+        const auto image_format = sp3_image ? weight::microscaled::MatrixFormat::sp3 : weight::microscaled::MatrixFormat::nvfp4;
+        const auto image_bank = [this, image_format](unsigned image) -> std::span<const MiniMoeExpert> {
+            const unsigned layer = image % kPhysicalLayers;
+            const bool alternate = image >= kPhysicalLayers;
+            if (weights_.expert_format(layer, alternate) != image_format) return {};
             return weights_.experts(layer, alternate);
         };
         const unsigned banks = kPhysicalLayers * (weights_.has_alternate_experts() ? 2U : 1U);
@@ -697,8 +772,9 @@ public:
             serve::HipGroupedMoeInputs in;
             in.explicit_pretile = serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data()));
             in.pretile_bytes = moe_core::grouped_dispatch::SparsePretileBank::resident_bytes(
-                banks, bank, kExperts,
-                caps.uses_hip_fp16() || moe_core::grouped_microscaled::register_wmma::wide_pretile_planned());
+                banks, image_bank, kExperts,
+                sp3_image || caps.uses_hip_fp16() || moe_core::grouped_microscaled::register_wmma::wide_pretile_planned(),
+                image_format);
             in.reserve_bytes = kv_reserve_bytes;
             const auto memory = mini_gpu::memory_info();
             in.lazy_budget = lazy_budget;
@@ -723,8 +799,9 @@ public:
         }
         // Lazy: a refused image is never allocated. OFF: the eager incumbent's process-identity rule alone.
         if ((pretile_budgeted || !lazy_budget) && !sparse_pretile_ &&
-            mini_grouped::needs_sparse_pretile(caps, stable_weights()))
-            sparse_pretile_.emplace(banks, bank, matrices_.span(), kExperts, stream_, mini_grouped::uses_wide_pretile(caps));
+            (mini_grouped::needs_sparse_pretile(caps, stable_weights()) || (sp3_image && stable_weights())))
+            sparse_pretile_.emplace(banks, image_bank, matrices_.span(), kExperts, stream_,
+                                    sp3_image || mini_grouped::uses_wide_pretile(caps), image_format);
         caps = mini_grouped::bind_resident_fp16_pretile(caps, sparse_pretile_ ? &*sparse_pretile_ : nullptr,
                                                       banks, std::cerr);
         const auto capacity = mini_grouped::pretile_tile_capacity(max_rows_, kExpertsPerToken, kExperts,
@@ -742,9 +819,9 @@ public:
             tiles_ = capacity;
         }
 #endif
-        if (wide_grouped_decode_.hip_fp16 != caps.hip_fp16)
+        if (wide_expert_batch_decode_.hip_fp16 != caps.hip_fp16)
             programs_.invalidate_step_graph();
-        wide_grouped_decode_ = caps;
+        wide_expert_batch_decode_ = caps;
         programs_.invalidate_width_graphs();
     }
 
@@ -753,8 +830,8 @@ public:
     // Binding: what the bound grouped decode runs, for the shared strict receipt (serve and command line).
     [[nodiscard]] serve::HipGroupedMoeReceipt hip_moe_receipt() const {
         serve::HipGroupedMoeReceipt receipt;
-        receipt.grouped = wide_grouped_decode_.min_rows != 0U;
-        receipt.register_wmma = wide_grouped_decode_.register_wmma;
+        receipt.grouped = wide_expert_batch_decode_.min_rows != 0U;
+        receipt.register_wmma = wide_expert_batch_decode_.register_wmma;
         receipt.pretile_decided = serve::hip_pretile_load::enabled();
 #if defined(__HIPCC__)
         if (sparse_pretile_) receipt.pretile_bytes = sparse_pretile_->device_bytes();
@@ -762,8 +839,7 @@ public:
         return receipt;
     }
 
-    // The profile tier of the shared expert GEMM table: true only for the TURBO column default of the block-scaled decode
-    // image (provisional). Set before enable_block_scaled_moe_decode / set_moe_w4a4; FAST and explicit settings keep false.
+    // The profile tier of the shared expert GEMM table. Bind before enabling the block-scaled image.
     void set_expert_gemm_turbo(bool turbo) noexcept { expert_gemm_turbo_ = turbo; }
 
     void enable_block_scaled_moe_decode() {
@@ -786,8 +862,10 @@ public:
         small_m_ready_ = binding.small_m_ready;
         if (w4a4_decode_rows_selected(false) || w4a4_decode_rows_selected(true)) reserve_small_m_arena();
         programs_.reset_step_graph();
+        const auto policy = mini_expert_gemm_identity(expert_gemm_turbo_);
+        const auto identity = policy.empty() ? lowprec::kBlockScaledDecodeIdentity : policy;
         std::fprintf(stderr, "strix-moe-block-scaled-decode %s nvfp4=%u mxfp8=%u workspace=%zu descriptor_capacity=%u\n",
-                     lowprec::kBlockScaledDecodeIdentity.data(), binding.nvfp4_layers, binding.mxfp8_layers,
+                     identity.data(), binding.nvfp4_layers, binding.mxfp8_layers,
                      binding.workspace_bytes, tiles_);
 #endif
     }
@@ -969,11 +1047,31 @@ public:
                 }
             }
         }
-        check(block::enqueue(args, stream_, row_limit));
+        check(block::enqueue(args, stream_, row_limit, serve::hip_controller_row_tile(),
+                             serve::hip_controller_widen_one_row()));
 #else
         args.norm_epsilon = kMiniController.epsilon;
         const bool wide = dense_policy_.prefers_cuda_controller(chunk_kind_, args.rows);
-        if (!cuda_core::controller_block_admits(args, wide)) return false;
+        // Banks form (visit cut, site controller_read): the narrow down launch computes the readout itself, so the
+        // controller has no readout launch. Declined (the caller then issues the readout and calls again with the
+        // message) wherever the site is off or the form does not admit.
+        const bool banks = cuda_core::controller_block_banks_form(args);
+        if (banks) {
+            if (wide || !controller_read_site_enabled(args.rows) || !cuda_core::controller_block_banks_admits(args))
+                return false;
+        } else if (!cuda_core::controller_block_admits(args, wide)) {
+            return false;
+        }
+        // A controller of the open site (visit cut, site controller_site): held on its own scratch slice (layer_input
+        // gave it one, with its message) and launched by end_controller_batch with the site's other controllers.
+        // One form per site launch: a controller of the other form launches on its own.
+        if (!wide && cuda_controller_site_.open && cuda_controller_site_.held.count < core::controller_block::kMaxStreams &&
+            (cuda_controller_site_.held.count == 0U ||
+             cuda_core::controller_block_banks_form(cuda_controller_site_.held.args[0]) == banks) &&
+            cuda_controller_site_.owns(args.scratch)) {
+            cuda_controller_site_.held.args[cuda_controller_site_.held.count++] = args;
+            return true;
+        }
         check(cuda_core::enqueue_controller_block(args, stream_, wide));
 #endif
         return true;
@@ -987,6 +1085,14 @@ public:
 #if defined(__HIPCC__)
         controller_batch_ = {};
         controller_batch_open_ = controller_site_switch_;
+#else
+        // CUDA (visit cut, site controller_site): the narrow tails of a decode window's q / k / v controllers launch as
+        // one down and one gate launch (cuda_core::controller_block_down / _gate over Streams: grid z = controller,
+        // every stream the values of its own two launches).
+        cuda_controller_site_.held = {};
+        cuda_controller_site_.slices = 0U;
+        cuda_controller_site_.open = cuda_controller_site_.scratch != nullptr &&
+            exec::visit_cut::admitted(exec::visit_cut::enabled(), chunk_kind_ == serve::ResidentAppendKind::prefill, true);
 #endif
     }
 
@@ -1003,6 +1109,17 @@ public:
             return;
         }
         for (unsigned i = 0; i < site.count; ++i) check(block::enqueue(site.args[i], stream_, row_limit));
+#else
+        cuda_controller_site_.open = false;
+        const core::controller_block::Streams site = cuda_controller_site_.held;
+        cuda_controller_site_.held = {};
+        if (site.count == 0U) return;
+        if (site.count > 1U && cuda_core::controller_block_site_narrow_admits(site)) {
+            check(cuda_core::controller_block_down(site, stream_));
+            check(cuda_core::controller_block_gate(site, stream_));
+            return;
+        }
+        for (unsigned i = 0; i < site.count; ++i) check(cuda_core::enqueue_controller_block(site.args[i], stream_));
 #endif
     }
 
@@ -1076,12 +1193,30 @@ public:
             return;
         }
 #endif
+#if !defined(__HIPCC__)
+        // Site norm_join: the pass-0 norm of a decode window's q / k / v input is held for the join's launch.
+        if (visit.pass == 0U && path != MessagePath::moe && hold_layer_norm(visit, path, input, output)) return;
+        // An open controller site: this controller's message and tail scratch on its own slice, so the held tail
+        // still reads its own message when the site launches (the next controller's readout would overwrite it).
+        if (const auto slice = cuda_controller_site_.slice(visit.pass != 0U ? rows_of(input) : 0U); !slice.empty()) {
+            enqueue_mini_layer_input(weights_, visit, path, rows_of(input), input, previous_bank, output, slice, *this);
+            return;
+        }
+#endif
         enqueue_mini_layer_input(weights_, visit, path, rows_of(input), input, previous_bank,
                                  output, controller_.span(), *this);
     }
 
     void residual_read(std::span<const MiniConstRows> blocks, MiniConstRows current, std::string_view site,
                        std::span<const MiniMutableRows> output) {
+#if defined(__HIPCC__)
+        if (residual_split_switch_ && chunk_kind_ != serve::ResidentAppendKind::prefill) {
+            check(core::residual_mix::launch_residual_read_split(blocks, current, weights_.f32(site), output,
+                                                                 kHiddenWidth, kMaxContext, 1e-6F, residual_split(),
+                                                                 stream_));
+            return;
+        }
+#endif
         check(launch_mini_residual_read(weights_, blocks, current, site, output, stream_));
     }
 
@@ -1097,6 +1232,11 @@ public:
             gains[q] = weights_.bf16(mini_layer_parameter(
                 visit.physical_layer, mini_input_norm_suffix(visit, path))).data();
         }
+#if !defined(__HIPCC__)
+        if (first_path == MessagePath::query &&
+            hold_layer_read_norm(blocks, current, site, raw, normalized, std::span(gains).first(raw.size())))
+            return true;
+#endif
         return try_residual_read_norm(blocks, current, site, raw, normalized, std::span(gains).first(raw.size()));
     }
 
@@ -1176,7 +1316,13 @@ public:
     unsigned bind_paged_attention(LayerVisit visit, const MiniResidentSessionState& state, std::size_t sequence,
                                   MiniVisitKvCache& cache) {
         const auto& step = programs_.paged_attention().step();
-        if (!cache.pages || step.rows() == 0U) return 0U;
+        if (!cache.pages) {
+#if defined(__HIPCC__)
+            bind_fp8_ring(cache);
+#endif
+            return 0U;
+        }
+        if (step.rows() == 0U) return 0U;
         paged_attention_group_ = state.plan().visit(visit).page_group;
         cache.pages = step.bind(paged_attention_group_, sequence, cache.pages);
         return step.query_offset(sequence);
@@ -1213,6 +1359,27 @@ public:
 
 private:
 #if defined(__HIPCC__)
+    // TURBO STRIX_HIP_DECODE_FP8_RING (HipDecodeWmma::fp8_rows): a linear BF16 visit ring holds E4M3 group-32 rows
+    // (kv-e4m3-e8m0-g32-pow2-v1, 1,056 of the 2,048 bytes of a slot) addressed as one affine page run over its own
+    // planes (kv_grouped_rows::contiguous_ring_pages, no directory reads). Every visit of the session binds it from
+    // the first prompt row, so the prepared glue writes and the shared paged flash / WMMA kernels read that form.
+    void bind_fp8_ring(MiniVisitKvCache& cache) const {
+        constexpr auto form = kv::Form::e4m3_e8m0_g32;
+        constexpr attn::kv_grouped_rows::Row<form> layout{kKvHeads, kHeadWidth};
+        static_assert(layout.bytes() <= std::size_t{kKvWidth} * sizeof(std::uint16_t));
+        // One-lane decode only: the lane replay planes (cohort capture, window lanes) address pages through a per-lane
+        // directory and cannot carry the ring's affine run.
+        if (!hip_attention_wmma_.fp8_rows || cache.form != kv::Form::bf16 || cache.host_keys || cache.slots == 0U ||
+            programs_.cohort_capturing() || programs_.active_window_lanes())
+            return;
+        const auto pages = attn::kv_grouped_rows::contiguous_ring_pages(cache.keys, cache.values, cache.slots,
+                                                                        layout.bytes());
+        if (!pages) return;
+        cache.pages = pages;
+        cache.form = form;
+        cache.writer = kv::effective_writer(form, kv::Writer::standard);
+    }
+
     bool residual_read_norm_enabled(MiniConstRows current) const {
         const bool prefill = chunk_kind_ == serve::ResidentAppendKind::prefill;
         return exec::hip_decode::residual_fusion_admitted(prefill, current.size() == kHiddenWidth) ||
@@ -1225,10 +1392,11 @@ private:
                                 std::span<const MiniMutableRows> raw, std::span<const MiniMutableRows> normalized,
                                 std::span<const std::uint16_t* const> gains) {
         // A prefill chunk binds all its rows (one transition block per row); decode keeps its one row.
+        const bool prefill = chunk_kind_ == serve::ResidentAppendKind::prefill;
         const auto rows = static_cast<unsigned>(current.size() / kHiddenWidth);
         const auto result = core::residual_mix::try_launch_residual_read_norm(
             blocks, current, weights_.f32(site), raw, normalized, gains, kHiddenWidth, 1e-6F, kMiniHipRmsEpsilon,
-            stream_, rows);
+            stream_, rows, prefill ? core::residual_mix::SplitScratch{} : residual_split());
         if (!result) return false;
         check(*result);
         return true;
@@ -1238,7 +1406,9 @@ private:
     // do not depend on the live width. A prefill chunk keeps its split chain.
     bool residual_read_norm_enabled(MiniConstRows current) const {
         namespace fusion = exec::cuda_decode_fusion;
-        return fusion::admitted(fusion::enabled(), chunk_kind_ == serve::ResidentAppendKind::prefill,
+        // The visit cut (STRIX_VISIT_CUT) binds this site too (exec/visit_cut_switch.hpp, Site::read_norm).
+        return fusion::admitted(fusion::enabled() || exec::visit_cut::enabled(),
+                                chunk_kind_ == serve::ResidentAppendKind::prefill,
                                 !current.empty() && current.size() % kHiddenWidth == 0U &&
                                     current.size() / kHiddenWidth <= core::residual_mix::kTransitionMaxRows);
     }
@@ -1338,7 +1508,8 @@ public:
                                 const Groups& groups, MiniMutableRows convolution, MiniConstRows residual,
                                 MiniMutableRows sum, bool convolution_first, bool round_sum) {
         namespace fusion = exec::cuda_decode_fusion;
-        if (!fusion::admitted(fusion::enabled(), chunk_kind_ == serve::ResidentAppendKind::prefill,
+        if (!fusion::admitted(fusion::enabled() || exec::visit_cut::enabled(),
+                              chunk_kind_ == serve::ResidentAppendKind::prefill,
                               static_cast<bool>(programs_.active_cohort_lanes()))) return false;
         if (residual.size() != input.size() || sum.size() != input.size())
             throw std::invalid_argument("Inkling 2 Mini: incompatible lane residual rows");
@@ -1348,6 +1519,26 @@ public:
         return true;
     }
 #endif
+
+    // Visit cut, site conv_window (both backends, one shared body): the post convolution of a decode window of one
+    // sequence as ONE launch with its tape store, its history commit and, with a `residual` (CUDA), the residual add
+    // (attn_core::try_prepared_gqa_window_post_convolution: the bits of the separate launches). `tape` empty: no tape.
+    // false: not admitted (switch off, prefill, one row, more rows than a window), the caller keeps its launches.
+    bool try_convolve_window(LayerVisit visit, MiniConvolutionStream path, MiniConstRows input,
+                             MiniMutableRows history, MiniMutableRows tape, MiniMutableRows output,
+                             MiniConstRows residual, bool convolution_first, bool round_sum) {
+        if (path != MiniConvolutionStream::attention && path != MiniConvolutionStream::moe) return false;
+        const bool bound = input.size() % kHiddenWidth == 0U && exec::visit_cut::window_rows(input.size() / kHiddenWidth) &&
+                           output.size() == input.size() && history.size() == (kConvTaps - 1U) * kHiddenWidth;
+        if (!exec::visit_cut::admitted(exec::visit_cut::enabled(), chunk_kind_ == serve::ResidentAppendKind::prefill,
+                                       bound)) return false;
+        const auto* weights = mini_post_convolution_weights(lag_weights_.data(), visit, path == MiniConvolutionStream::moe);
+        const auto status = attn_core::try_prepared_gqa_window_post_convolution<MiniPreparedGqaShape>(
+            true, weights, input, history, tape, residual, output, convolution_first, round_sum, stream_);
+        if (!status) return false;
+        check(*status);
+        return true;
+    }
 
     // Lane mode: one post convolution launch over every lane; `history` is lane 0's visit history of this
     // stream (its plane offset), each lane's own history is resolved on the device.
@@ -1391,12 +1582,180 @@ public:
     void moe(LayerVisit visit, MiniConstRows input, MiniMutableRows output);
 #endif
 
+    // Visit cut, site moe_tail (both backends, one shared body): a decode window of one sequence whose grouped combine
+    // runs, in its own launch, the MoE post convolution with its tape store, its history commit and the residual add
+    // (moe_core::grouped_rows::combine_window: the thread of a channel combines the window's rows and then convolves
+    // them with the functions of the separate launches, so the stored bytes are the split chain's). Five launches of a
+    // taped window (combine, tape copy, convolution, commit, add) become one.
+    const moe_core::grouped_rows::CombineWindowTail* combine_tail_ = nullptr;  // of the moe() call in flight
+    bool* combine_tail_done_ = nullptr;
+    [[nodiscard]] bool moe_window_tail_enabled(unsigned rows) const {
+        return exec::visit_cut::admitted(exec::visit_cut::enabled(), chunk_kind_ == serve::ResidentAppendKind::prefill,
+                                         exec::visit_cut::window_rows(rows)) && calibration_ == nullptr;
+    }
+    // Visit cut, site moe_plan (CUDA): the grouped plan of a decode window from one launch
+    // (moe_core::device_grouped::enqueue_sparse; grouped_dispatch admits it per visit, else the five launches run).
+    [[nodiscard]] bool moe_plan_site_enabled(unsigned rows) const {
+        return !kBackendHip && exec::visit_cut::admitted(exec::visit_cut::enabled(),
+            chunk_kind_ == serve::ResidentAppendKind::prefill, exec::visit_cut::plan_rows(rows));
+    }
+    // Visit cut, sites expert_prologue and gather_gate_up (CUDA): the expert stage of a decode window's grouped MoE.
+    [[nodiscard]] bool moe_expert_stage_site_enabled(unsigned rows) const {
+        return !kBackendHip && calibration_ == nullptr &&
+            exec::visit_cut::admitted(exec::visit_cut::enabled(), chunk_kind_ == serve::ResidentAppendKind::prefill,
+                                      exec::visit_cut::window_rows(rows));
+    }
+    bool moe_route_fold_ = false;  // bind_route_fold (tier binding): FAST class lever, requested and not the EXACT tier
+    // Visit cut, site qkv_join (CUDA): the projection groups of a decode window's attention prologue issue as one
+    // grouped rows launch (the batch of the one-row decode: the same rows tile, K chains and epilogue per job).
+    // Only on the dense routes whose separate launches run that tile's text (exec::visit_cut::join_route_admitted;
+    // review P2-2): the ordinary short projection (automatic) and the rows planner of a packed verify window. The
+    // tensor route (another kernel family) and the wide packed route keep their own launches.
+    [[nodiscard]] bool qkv_join_site_enabled(unsigned rows) const {
+#if defined(__HIPCC__)
+        (void)rows;
+        return false;
+#else
+        const auto route = cuda_dense_rows();
+        const auto join = route == serve::ResidentDenseRows::automatic ? exec::visit_cut::JoinRoute::short_rows :
+            route == serve::ResidentDenseRows::packed_window ? exec::visit_cut::JoinRoute::planner_window :
+            exec::visit_cut::JoinRoute::other;
+        return exec::visit_cut::join_route_admitted(join) && exec::visit_cut::admitted(exec::visit_cut::enabled(),
+            chunk_kind_ == serve::ResidentAppendKind::prefill, exec::visit_cut::join_rows(rows));
+#endif
+    }
+#if !defined(__HIPCC__)
+    // Sites norm_join and read_norm_join (CUDA, decode windows of 2..8 rows on a join route): the producer of the
+    // q / k / v input rows of the attention() call that follows is held here instead of launched. The join's batch
+    // takes it (bind_join_input) and either binds it into its one launch or calls flush_layer_inputs() first; every
+    // other path of attention_grouped flushes before its first launch, so the held rows are always produced before
+    // anything reads them. A producer still held when another one arrives is a sequencing error (it throws).
+    struct HeldLayerInput {
+        cuda_core::Bf16JoinSite site{};
+        core::residual_mix::TransitionArgs transition{};  // storage of site.read_norm
+        unsigned rows = 0U;
+        bool read_norm = false;
+        [[nodiscard]] bool held() const noexcept { return read_norm || site.count != 0U; }
+    };
+    mutable HeldLayerInput held_layer_input_{};
+    [[nodiscard]] bool join_input_site_enabled(unsigned rows) const {
+        return calibration_ == nullptr && rows_profile_.has_value() && qkv_join_site_enabled(rows);
+    }
+    bool hold_layer_norm(LayerVisit visit, MessagePath path, MiniConstRows input, MiniMutableRows output) {
+        const auto rows = rows_of(input);
+        auto& held = held_layer_input_;
+        if (!join_input_site_enabled(rows) || input.size() != output.size() || held.read_norm ||
+            held.site.count >= cuda_core::kBf16JoinMaxNorms || (held.site.count != 0U && held.rows != rows))
+            return false;
+        held.rows = rows;
+        held.site.epsilon = kMiniCudaRmsEpsilon;
+        held.site.norms[held.site.count++] = {input.data(), output.data(), weights_.bf16(mini_layer_parameter(
+            visit.physical_layer, mini_input_norm_suffix(visit, path))).data()};
+        return true;
+    }
+    // The persistent form, only where it was chosen by measured cost (exec::visit_cut::persistent()).
+    bool hold_layer_read_norm(std::span<const MiniConstRows> blocks, MiniConstRows current, std::string_view site,
+                              std::span<const MiniMutableRows> raw, std::span<const MiniMutableRows> normalized,
+                              std::span<const std::uint16_t* const> gains) {
+        const auto rows = static_cast<unsigned>(current.size() / kHiddenWidth);
+        auto& held = held_layer_input_;
+        if (held.held()) throw std::logic_error("Inkling 2 Mini: a held layer input was not consumed");
+        if (!join_input_site_enabled(rows) || !exec::visit_cut::persistent_chosen(exec::visit_cut::persistent()))
+            return false;
+        core::residual_mix::TransitionArgs args{};
+        if (!core::residual_mix::bind_residual_read_norm(args, blocks, current, weights_.f32(site), raw, normalized,
+                                                         gains, kHiddenWidth, 1e-6F, kMiniCudaRmsEpsilon,
+                                                         std::min(rows, core::residual_mix::kTransitionMaxRows)) ||
+            !core::residual_mix::read_norm_rows_admits(args))
+            return false;
+        held.transition = args;
+        held.rows = rows;
+        held.read_norm = true;
+        return true;
+    }
+    // The held producer's own launches (the split chain), in the order it was held; nothing held: nothing.
+    void flush_layer_inputs() {
+        const HeldLayerInput held = std::exchange(held_layer_input_, {});
+        if (held.read_norm) {
+            const auto status = cuda::mix::enqueue_read_norm(held.transition, stream_);
+            if (status == cudaSuccess) {
+                exec::record_fusion_site(exec::FusionSite::read_norm);
+                exec::record_fusion_site(exec::FusionSite::read_norm_queries, core::residual_mix::norm_count(held.transition));
+            }
+            check(status);
+        }
+        for (unsigned n = 0; n < held.site.count; ++n)
+            rms(held.site.norms[n].raw, held.site.norms[n].gain, held.site.norms[n].normalized, held.rows);
+    }
+    void joined_layer_inputs() { held_layer_input_ = {}; }
+    // Binds the held producer for the join's batch; false: nothing held (or another window's rows: flushed).
+    bool bind_join_input(detail::MiniJoinInput& join, unsigned rows) {
+        auto& held = held_layer_input_;
+        if (!held.held()) return false;
+        if (held.rows != rows) {
+            flush_layer_inputs();
+            return false;
+        }
+        join.site = held.site;
+        if (held.read_norm) {
+            if (visit_barrier_stale_) {
+                mini_gpu::clear(visit_barrier_.data(), visit_barrier_.span().size_bytes(), stream_);
+                visit_barrier_stale_ = false;
+            }
+            join.site.read_norm = &held.transition;
+            join.site.barrier = visit_barrier_.data();
+        }
+        join.context = this;
+        join.separate = [](void* self) -> cudaError_t {
+            static_cast<MiniForwardBackend*>(self)->flush_layer_inputs();
+            return cudaSuccess;
+        };
+        return true;
+    }
+#endif
+    // Visit cut, site controller_read (CUDA): a pass 1-2 controller of a decode window computes its readout in its
+    // down launch (cuda_core::controller_block_banks_admits), so the readout launch disappears.
+    [[nodiscard]] bool controller_read_site_enabled(unsigned rows) const {
+        return !kBackendHip && calibration_ == nullptr &&
+            exec::visit_cut::admitted(exec::visit_cut::enabled(), chunk_kind_ == serve::ResidentAppendKind::prefill,
+                                      rows >= 2U && rows <= core::controller_block::kMaxRows);
+    }
+    // moe(), with the tail bound for its combine: sum = residual + convolved rows, BF16-rounded (the incumbent
+    // add(residual, conv, sum, true)). `tape` empty: no tape. false: the visit's route has no grouped combine or did
+    // not admit the tail; moe() ran unchanged and the caller convolves and adds.
+    bool moe_window_tail(LayerVisit visit, MiniConstRows input, MiniMutableRows moe_output, MiniMutableRows history,
+                         MiniMutableRows tape, MiniConstRows residual, MiniMutableRows sum) {
+        // A shape the tail does not admit keeps the split chain (the site rule): moe() runs unchanged.
+        if (!moe_window_tail_enabled(rows_of(input)) || history.size() != (kConvTaps - 1U) * kHiddenWidth ||
+            moe_output.size() != input.size() || residual.size() != input.size() || sum.size() != input.size() ||
+            (!tape.empty() && tape.size() != input.size())) {
+            moe(visit, input, moe_output);
+            return false;
+        }
+        const moe_core::grouped_rows::CombineWindowTail tail{
+            attn_core::prepared_gqa_post_convolution_plan<MiniPreparedGqaShape>(),
+            mini_post_convolution_weights(lag_weights_.data(), visit, true), history.data(), tape_rows(tape),
+            sum.data(), residual.data(), false, true, attn_core::kPreparedGqaPostConvolutionRound};
+        bool done = false;
+        combine_tail_ = &tail;
+        combine_tail_done_ = &done;
+        struct Reset {
+            MiniForwardBackend& backend;
+            ~Reset() {
+                backend.combine_tail_ = nullptr;
+                backend.combine_tail_done_ = nullptr;
+            }
+        } reset{*this};
+        moe(visit, input, moe_output);
+        return done;
+    }
+
 #if defined(__HIPCC__)
     // MoE post-convolution and residual add inside the R1 down-combine launch (moe_core/r1_tail.hpp): one routed row on
     // the packed decode route. Read once at construction; STRIX_MOE_TAIL=0 keeps the separate convolution and add.
     [[nodiscard]] bool packed_moe_tail() const noexcept {
-        return route_.packed_moe && !wide_grouped_decode_.uses_hip_fp16() &&
-               !wide_grouped_decode_.admits_target(chunk_rows_, integer_kind_ == MiniAppendKind::decode,
+        return route_.packed_moe && !wide_expert_batch_decode_.uses_hip_fp16() &&
+               !wide_expert_batch_decode_.admits_target(chunk_rows_, integer_kind_ == MiniAppendKind::decode,
                                                   chunk_kind_ == MiniAppendKind::prefill);
     }
     // The grouped route (short-WMMA image down) takes the same tail as the per-panel epilogue of its down launch
@@ -1551,6 +1910,100 @@ public:
             }
         }
         return attention_tail_ran_;
+    }
+#else
+    // Visit cut, site attention_tail (exec/visit_cut_switch.hpp): a decode window of 2..8 rows of one sequence whose
+    // output projection runs its sigmoid gate as the tile's prologue and stores its rounded rows, and in the same
+    // launch the attention post convolution with its tape store, its history commit and the residual add
+    // (cuda_core::dense_bf16_mma3_rows_gated_tail: the gate, round, convolution and add functions of the separate
+    // launches on the rows tile's K chains, so the stored bytes are the split chain's). Seven launches of a taped add
+    // visit (gate, projection, round, tape copy, convolution, commit, add) become one.
+    // The residual readout + layer-input norm of the MoE site that follows an add visit's tail (the launch
+    // try_layer_read_norm would run next): with the persistent visit chosen (STRIX_PERSISTENT_VISIT and its measured
+    // costs, exec/visit_cut_switch.hpp) and a pass-0 site, the tail launch runs it as a second phase behind a grid
+    // barrier and sets `done`; otherwise the caller reads and norms as before.
+    struct WindowReadout {
+        std::span<const MiniConstRows> blocks;
+        std::string_view site;
+        MiniMutableRows output;
+        MiniMutableRows normalized;
+        bool done = false;
+    };
+    // The tail bound for the output stage of the attention() call in flight (null: none).
+    struct WindowTail {
+        const float* taps;
+        float* history;
+        float* tape;
+        float* output;
+        const float* residual;
+        WindowReadout* readout;
+        bool ran = false;
+    };
+    WindowTail* window_tail_ = nullptr;
+    // Epoch-tagged barrier words of the persistent visit kernels (cuda/core/visit_barrier.cuh ClearingWords: two
+    // 64-bit words per barrier; every persistent kernel of this backend uses barrier 0 of its own launch).
+    mini_gpu::Buffer<unsigned long long> visit_barrier_{2U};
+    // Releases this backend's claim on the process's barrier kernels (cuda/core/visit_barrier.cuh) with the words.
+    struct BarrierClaim {
+        const void* words;
+        ~BarrierClaim() { cuda_core::release_persistent_visit(words); }
+    } visit_barrier_claim_{visit_barrier_.data()};
+    // Site controller_site of the visit cut: the held controller tails of the open site and one scratch slice per
+    // controller (message + tail scratch of a window of at most kRows rows). No buffer with the switch off.
+    struct CudaControllerSite {
+        static constexpr unsigned kRows = core::controller_block::kMaxRows;
+        static constexpr std::size_t kStride = (kMiniController.scratch_elements(kRows) + 3U) / 4U * 4U;
+        std::optional<mini_gpu::Buffer<float>> buffer;
+        float* scratch = nullptr;
+        core::controller_block::Streams held{};
+        unsigned slices = 0U;
+        bool open = false;
+        CudaControllerSite() {
+            if (!exec::visit_cut::enabled()) return;
+            buffer.emplace(core::controller_block::kMaxStreams * kStride);
+            scratch = buffer->data();
+        }
+        [[nodiscard]] bool owns(const float* p) const noexcept {
+            return scratch != nullptr && p >= scratch && p < scratch + core::controller_block::kMaxStreams * kStride;
+        }
+        // The next slice of the open site for a window of `rows` rows (2..kRows); empty: the shared scratch.
+        [[nodiscard]] std::span<float> slice(unsigned rows) noexcept {
+            if (!open || rows < 2U || rows > kRows || slices >= core::controller_block::kMaxStreams) return {};
+            return {scratch + std::size_t{slices++} * kStride, kStride};
+        }
+    };
+    mutable CudaControllerSite cuda_controller_site_{};  // check() drops it on a failed stage
+    // Set by a failed stage (check(), or an error start_chunk still finds on the runtime, e.g. a failed graph
+    // replay): the next persistent launch zeroes the barrier words first. Best effort: the launches' epochs are what
+    // keeps a launch from passing on another launch's partial count.
+    mutable bool visit_barrier_stale_ = false;
+    [[nodiscard]] bool attention_window_tail_enabled(unsigned rows) const {
+        return exec::visit_cut::admitted(exec::visit_cut::enabled(), chunk_kind_ == serve::ResidentAppendKind::prefill,
+                                         exec::visit_cut::tail_rows(rows)) && calibration_ == nullptr;
+    }
+    // attention(), with the tail bound for its output stage. `addend` empty: the visit starts a residual block and
+    // tail_output receives the convolved rows; otherwise tail_output receives convolved + addend (the incumbent
+    // add(conv, addend, false)). `tape` empty: no tape. false: the stage did not admit the tail, attention ran
+    // unchanged and the caller convolves and adds.
+    bool attention_window_tail(LayerVisit visit, MiniResidentChunk chunk, MiniConstRows query, MiniConstRows key,
+                               MiniConstRows value, const MiniResidentVisitState& state, MiniMutableRows output,
+                               MiniMutableRows history, MiniMutableRows tape, MiniMutableRows tail_output,
+                               MiniConstRows addend, WindowReadout* readout = nullptr) {
+        if (readout) readout->done = false;
+        // A shape the tail does not admit keeps the split chain (the site rule): attention() runs unchanged.
+        if (!attention_window_tail_enabled(rows_of(query)) || history.size() != (kConvTaps - 1U) * kHiddenWidth ||
+            output.size() != query.size() || tail_output.size() != output.size() ||
+            (!tape.empty() && tape.size() != output.size()) || (!addend.empty() && addend.size() != output.size())) {
+            attention(visit, chunk, query, key, value, state, output);
+            return false;
+        }
+        WindowTail tail{mini_post_convolution_weights(lag_weights_.data(), visit, false), history.data(),
+                        tape_rows(tape), tail_output.data(), addend.empty() ? nullptr : addend.data(),
+                        addend.empty() ? nullptr : readout};
+        window_tail_ = &tail;
+        struct Reset { WindowTail*& slot; ~Reset() { slot = nullptr; } } reset{window_tail_};
+        attention(visit, chunk, query, key, value, state, output);
+        return tail.ran;
     }
 #endif
 
@@ -1711,8 +2164,19 @@ private:
 
     // Rotated images of both expert projections of every admitted layer (gate/up in the paired column order), built once
     // from the resident matrices; a layer whose matrices do not sit at one code stride keeps the BF16 tile.
-    void build_iu4_images() {
+    static constexpr unsigned kMiniPolicyPrefillRows = 128U;  // a row count of the table's prefill regime
+    void build_iu4_images(bool policy_recipe) {
         namespace gi = moe_core::grouped_iu4a4;
+        namespace a4 = lowprec::a4;
+        static constexpr a4::Policy policy = STRIX_A4_POLICY(model_data::inkling2_mini::moe);
+        // The class runs both projections of a layer or neither, with H128 and activation groups of 32: a policy layer
+        // with either projection at A8 keeps the BF16 tile.
+        static_assert(policy.gate_up.rotation == 128U && policy.gate_up.group == 32U && policy.down.rotation == 128U &&
+                      policy.down.group == 32U && policy.gate_up.smooth == a4::Smooth::off && policy.down.smooth == a4::Smooth::off,
+                      "the inkling2-mini a4_policy must stay inside grouped-iu4a4-rot");
+        const auto rule = policy_recipe && policy.gate_up.weight == a4::WeightRule::mse_clip ? gi::rot::WeightRule::mse_clip
+                                                                                             : gi::rot::WeightRule::amax;
+        unsigned policy_kept = 0U;
         using weight::microscaled::MatrixFormat;
         constexpr unsigned gate_width = 2U * kExpertWidth;
         const std::size_t gate_codes = gi::image_code_bytes(kHiddenWidth, gate_width);
@@ -1723,6 +2187,11 @@ private:
         for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
             const auto experts = weights_.experts(layer);
             if (experts.size() != kExperts || kExperts < 2U) continue;
+            if (policy_recipe && (policy.act_class(layer, a4::Projection::gate_up) != a4::ActClass::a4 ||
+                                  policy.act_class(layer, a4::Projection::down) != a4::ActClass::a4)) {
+                ++policy_kept;
+                continue;
+            }
             std::array<weight::microscaled::PackedMatrix, kExperts> gate{}, down{};
             for (unsigned e = 0; e < kExperts; ++e) gate[e] = experts[e].gate_up, down[e] = experts[e].down;
             const auto stride = [](const auto& m) { return static_cast<std::size_t>(m[1].codes - m[0].codes); };
@@ -1742,9 +2211,9 @@ private:
             for (unsigned e = 0; e < kExperts; ++e) {
                 const auto run = [&]<MatrixFormat F>() {
                     gi::enqueue_requantise_expert<F>(gate[e], kExpertWidth, kHiddenWidth, gate_width,
-                                                     im.gate_up.codes + e * gate_codes, im.gate_up.steps + e * gate_steps, stream_);
+                                                     im.gate_up.codes + e * gate_codes, im.gate_up.steps + e * gate_steps, stream_, rule);
                     gi::enqueue_requantise_expert<F>(down[e], 0U, kExpertWidth, kHiddenWidth,
-                                                     im.down.codes + e * down_codes, im.down.steps + e * down_steps, stream_);
+                                                     im.down.codes + e * down_codes, im.down.steps + e * down_steps, stream_, rule);
                 };
                 if (MiniMoeConfig::format(layer) == MatrixFormat::nvfp4) run.template operator()<MatrixFormat::nvfp4>();
                 else run.template operator()<MatrixFormat::mxfp8>();
@@ -1756,7 +2225,12 @@ private:
         moe_iu4_ = built > 0U;
         const auto act = gi::act_bytes(max_rows_, max_rows_ * kExpertsPerToken, kHiddenWidth, kExpertWidth);
         if (moe_iu4_ && !moe_nvfp4_) moe_nvfp4_.emplace(act);
-        std::fprintf(stderr, "strix-moe-iu4a4 %s layers %u/%u (rotated expert images %.2f GB)\n", moe_core::grouped_iu4a4::kArithmeticId,
+        if (policy_recipe)
+            std::fprintf(stderr, "strix-moe-iu4a4 selected by the shared expert GEMM table: a4_policy recipe gate/up %s down %s, "
+                                 "%u layers kept on the BF16 tile by a8_layers\n",
+                         a4::identity(policy.gate_up).data(), a4::identity(policy.down).data(), policy_kept);
+        std::fprintf(stderr, "strix-moe-iu4a4 %s layers %u/%u (rotated expert images %.2f GB)\n",
+                     rule == gi::rot::WeightRule::mse_clip ? "grouped-iu4a4-rot-v2" : moe_core::grouped_iu4a4::kArithmeticId,
                      built, kPhysicalLayers, double(built) * double(kExperts) * double(gate_codes + down_codes + 4U * (gate_steps + down_steps)) / 1e9);
     }
 #endif
@@ -1797,11 +2271,13 @@ private:
                               rows > 1U && rows <= moe::expert_union::max_rows;
         route_flag_rows_ = route_.packed_moe ? rows : 1U;
         chunk_rows_ = rows;
+        chunk_live_rows_ = live_rows;
         attention_weights_.select(weight_kind, rows, live_rows ? live_rows : rows);
     }
 
     void clear_flags() {
-        mini_gpu::clear(flags_.data(), active_flags().size_bytes(), stream_);
+        const auto flags = active_flags();
+        mini_gpu::clear(flags.data(), flags.size_bytes(), stream_);
 #if !defined(__HIPCC__)
         if (prompt_fp8_chunk())
             mini_gpu::clear(prompt_fp8_->activation.sticky_failure, sizeof(unsigned), stream_);
@@ -1809,7 +2285,11 @@ private:
     }
 
     [[nodiscard]] std::span<unsigned> active_flags() {
-        return flags_.span().first((1U + route_flag_rows_) * kLogicalVisits);
+        auto flags = flags_.span();
+#if defined(__HIPCC__)
+        if (!stage_program_flags_.empty()) flags = stage_program_flags_;
+#endif
+        return flags.first((1U + route_flag_rows_) * kLogicalVisits);
     }
 
 #if defined(__HIPCC__)
@@ -1820,13 +2300,13 @@ private:
                                MiniMutableRows output, MiniMoeResidentRouteBuffers route,
                                std::span<const MiniMoeExpert> matrices, unsigned* failure, moe_core::RoutePrune prune,
                                unsigned* packed_ids, float* packed_weights, const Tail& tail,
-                               const moe_core::microscaled_r1::GroupedDecodeWorkspace& scratch);
+                               const moe_core::microscaled_r1::ExpertBatchDecodeWorkspace& scratch);
 
     template <unsigned TopK, class Tail>
     void enqueue_packed_experts(unsigned layer, unsigned rows, MiniConstRows input, MiniMutableRows output,
                                 const unsigned* ids, const float* route_weights, std::span<const MiniMoeExpert> matrices,
                                 unsigned* failure, [[maybe_unused]] const Tail& tail,
-                                const moe_core::microscaled_r1::GroupedDecodeWorkspace& scratch);
+                                const moe_core::microscaled_r1::ExpertBatchDecodeWorkspace& scratch);
 #endif
 
 #if defined(__HIPCC__)
@@ -1968,6 +2448,7 @@ private:
             throw std::runtime_error("Inkling 2 Mini: device rejected a route or an attention row");
     }
     unsigned chunk_rows_ = 0U;
+    unsigned chunk_live_rows_ = 0U;  // rows of the chunk that belong to a request (0: every row)
 #if defined(__HIPCC__)
     // Fused decode transitions (HIP), read once: the residual bank batch of each pass's controller messages
     // (STRIX_RESIDUAL_BANK_BATCH=0 keeps one readout per controller) and the MoE tail (STRIX_MOE_TAIL=0).
@@ -1999,6 +2480,15 @@ private:
     core::controller_block::Streams controller_batch_{};
     mini_gpu::Buffer<float> controller_site_scratch_{core::controller_block::kMaxStreams * kControllerSiteStride};
     mini_gpu::Buffer<unsigned> controller_site_counters_{core::controller_block::kMaxStreams};
+    // TURBO plain preset (residual-split): one-row decode readouts and read+norm transitions on the split schedule
+    // (core::residual_mix::launch_transition_split, the same bits on kSplitGroups workgroups). Off: the one-block launch.
+    bool residual_split_switch_ = envcfg::flag("STRIX_HIP_RESIDUAL_SPLIT", false);
+    mini_gpu::Buffer<unsigned> residual_split_counter_{1U};
+    mini_gpu::Buffer<float> residual_split_partials_{core::residual_mix::kSplitPartials};
+    core::residual_mix::SplitScratch residual_split() {
+        if (!residual_split_switch_) return {};
+        return {residual_split_counter_.data(), residual_split_partials_.data()};
+    }
 #endif
     MiniResidentRoute route_{};
     serve::ResidentExpertRoute expert_route_{weights_.has_alternate_experts()};
@@ -2006,7 +2496,7 @@ private:
     bool packed_prompt_projections_ = false;
     bool route_prune_ = false;
     bool route_ksplit_ = false;
-    lowprec::GroupedDecodeCapability wide_grouped_decode_{};
+    lowprec::ExpertBatchDecodeCapability wide_expert_batch_decode_{};
 #if defined(__HIPCC__)
     moe_core::HipGroupedWidthReceipt wide_grouped_width_receipt_;
 #endif
@@ -2019,7 +2509,37 @@ private:
     bool expert_calibration_{};
     std::optional<std::size_t> calibration_window_;
     std::vector<float> calibration_rows_;
-    [[nodiscard]] bool host_taps_off() const noexcept { return !gate_route_tap_ && !gate_order_null_ && !calibration_; }
+    // The process route tap (STRIX_MOE_ROUTES_OUT / _IN / _ROUTE_NULL / _ROUTE_STATS through route_tap_config_from_env,
+    // the resolver the CLI and the server share; read once). It copies and waits per router call, so every captured
+    // program declines while it is active (a captured router call would refuse it). Statistics only keep the eager
+    // lane passes: their router runs once over the cohort rows, the union the experts read.
+    bool process_route_tap_ = strix::moe::RouteTap::instance().active();
+    bool process_route_stats_only_ = strix::moe::RouteTap::instance().config().stats_only();
+    [[nodiscard]] bool lane_taps_off() const noexcept {
+        return !gate_route_tap_ && !gate_order_null_ && !calibration_ && (!process_route_tap_ || process_route_stats_only_);
+    }
+    [[nodiscard]] bool host_taps_off() const noexcept { return lane_taps_off() && !process_route_tap_; }
+    // The call view of one MoE dispatch for the route statistics (RouteViewScope; built only while a tap is active):
+    // live rows of the chunk (cohort padding excluded), the layer visit, the expert image and its format-exact bytes per
+    // expert, and the route state (phase, packed / grouped form, prune).
+    [[nodiscard]] strix::moe::RouteCallView moe_route_view(unsigned rows, unsigned visit, unsigned image,
+                                                           weight::microscaled::MatrixFormat format,
+                                                           std::span<const MiniMoeExpert> host_matrices,
+                                                           const char* route) const {
+        strix::moe::RouteCallView view;
+        view.live_rows = std::min(chunk_live_rows_ ? chunk_live_rows_ : rows, rows);
+        view.keyed = true;
+        view.visit = visit;
+        view.image = image;
+        view.expert_bytes = host_matrices.empty() ? 0U  // host descriptors (matrices_ is the device copy)
+            : weight::microscaled::packed_matrix_bytes(format, host_matrices.front().gate_up) +
+              weight::microscaled::packed_matrix_bytes(format, host_matrices.front().down);
+        view.format = weight::microscaled::matrix_format_name(format);
+        view.phase = chunk_kind_ == MiniAppendKind::prefill ? "prefill"
+            : chunk_kind_ == MiniAppendKind::verify ? "verify" : "decode";
+        view.route = route;
+        return view;
+    }
     unsigned tiles_;
     bool narrow_decode_expert_tiles_ = false;
     bool expert_gemm_turbo_ = false;
@@ -2047,6 +2567,9 @@ private:
     std::optional<mini_gpu::Buffer<unsigned>> moe_nan_seen_;  // only while the down-image lever is active
 #endif
     mini_gpu::Buffer<unsigned> flags_;
+#if defined(__HIPCC__)
+    std::span<unsigned> stage_program_flags_;
+#endif
     mini_gpu::Buffer<std::uint16_t> zero_padding_;
 #if !defined(__HIPCC__)
     std::optional<device::Profile> rows_profile_;

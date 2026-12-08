@@ -134,6 +134,20 @@ dc::Options options(std::vector<std::string> args) {
     for (auto& arg : args) argv.push_back(arg.data());
     return dc::parse_options(static_cast<int>(argv.size()),argv.data(),true);
 }
+void q8_layout_startup() {
+    using strix::q8_decode::Layout;
+    const auto native = options({"decode", "weights.gguf", "1", "--profile", "exact", "--no-mtp"});
+    const auto packed = options({"decode", "weights.gguf", "1", "--profile", "exact", "--no-mtp",
+        "--residency", "copy", "--q8-decode-layout=planes4"});
+    check(pr::q8_layout(native.product_profile) == Layout::native &&
+        pr::q8_layout(packed.product_profile) == Layout::planes4, "Q8 layout defaults to native and is selectable from the CLI");
+    auto http_inputs = packed.product_profile_inputs;
+    http_inputs.regime = strix::profile::startup_prefill_regime("gfx1151");
+    const auto http = pr::resolve_requested(packed.product_profile_requested, http_inputs);
+    check(pr::q8_layout(http) == Layout::planes4, "Q8 layout resolves the same way at HTTP startup");
+    const auto replay = dc::effective_prefill_argv(packed);
+    check(std::find(replay.begin(), replay.end(), "--q8-decode-layout") != replay.end(), "effective command replays Q8 residency policy");
+}
 void defaults_matrix() {
     const auto saved=strix::qpf2k::baseline;
     for (bool base : {false,true}) for (auto allowed : {~0U,strix::qpf2k::startup_items}) {
@@ -316,7 +330,7 @@ void identities() {
             fixture("pair-hash",std::to_string(strix::numerical_profile_pair_identity(pair)));
         }
     }
-    for (unsigned mask=0;mask<(1U<<strix::kPrefillOptions.size());++mask) {
+    for (unsigned mask=0;mask<strix::kPrefillGdnChunkRev3;++mask) {
         check(strix::prefill_identity_hash(mask)==legacy_hash(strix::prefill_identity_name(mask)),"historical prefill name hash");
         for (std::uint64_t seed : {UINT64_C(0),UINT64_C(1),UINT64_C(0xcbf29ce484222325),UINT64_C(0xffffffffffffffff)})
             fixture("bind-hash",std::to_string(strix::bind_prefill_option_identity(seed,mask)));
@@ -429,6 +443,35 @@ void prefill_storage_and_append_switches() {
     }
 }
 
+void qsa_prefill_candidates() {
+    const Env env{{"STRIX_PREFILL_INDEX_SCORE_WMMA", "2"}, {"STRIX_PREFILL_QSA_ATTEND_TR8", "1"},
+        {"STRIX_QSA_POOL_PACKED", "1"}};
+    const auto score = strix::prefill_option_bit(strix::PrefillOption::index_score_wmma);
+    const auto tr8 = strix::prefill_option_bit(strix::PrefillOption::qsa_attend_tr8);
+    const auto candidate = score | strix::kPrefillIndexScoreTall | tr8;
+    for (const auto* tier : {"fast", "turbo"}) {
+        auto cli = options({"decoder", "model.gguf", "1", "--profile", tier, "--no-mtp"});
+        auto server = cli;
+        server.http_serve = true;
+        const auto a = dc::initialize_prefill_config({cli, env});
+        const auto b = dc::initialize_prefill_config({server, env});
+        check((a.prefill_option_mask & candidate) == candidate && a.prefill_option_mask == b.prefill_option_mask,
+            "CLI and HTTP bind the same explicit tall score and TR=8 values");
+        check(strix::prefill_identity_hash(a.prefill_option_mask, 0U, 0U) ==
+            strix::prefill_identity_hash(b.prefill_option_mask, 0U, 0U), "CLI and HTTP share the candidate identity");
+        check(!(dc::initialize_prefill_config({cli, {}}).prefill_option_mask & (strix::kPrefillIndexScoreTall | tr8)),
+            "incumbent tier keeps the new QSA variants off");
+        cli.prefill_disabled = strix::parse_prefill_option_list("index_score_wmma,qsa_attend_tr8");
+        check(!(dc::initialize_prefill_config({cli, env}).prefill_option_mask & candidate),
+            "individual disables clear the options and tall discriminator");
+    }
+    const auto exact = options({"decoder", "model.gguf", "1", "--profile", "exact", "--no-mtp"});
+    bool refused = false;
+    try { (void)dc::initialize_prefill_config({exact, env}); }
+    catch (const std::invalid_argument&) { refused = true; }
+    check(refused, "EXACT refuses both new QSA candidates");
+}
+
 void implicit_preset_is_the_model_preset() {
     const auto description = strix::model_description::load(std::string(STRIX_SOURCE_DIR) + "/models/qwen3.8-flash-next.toml");
     const auto* declared = description.find("presets.default");
@@ -479,6 +522,8 @@ int main(int argc,char** argv) try {
     exact_resolves_no_bit_changing_prefill_lever();
     implicit_preset_is_the_model_preset();
     prefill_storage_and_append_switches();
+    qsa_prefill_candidates();
+    q8_layout_startup();
     product_matrix(); admission_matrix(); defaults_matrix(); config_matrix(); identities();
 #ifndef STRIX_STEP1_ORIGINAL
     common_adapters();

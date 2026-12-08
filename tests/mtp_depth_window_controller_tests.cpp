@@ -1,10 +1,12 @@
-#include "strix/mtp_depth_window_controller.hpp"
+#include "strix/spec/mtp/mtp_depth_window_controller.hpp"
 #include "strix/serial_request.hpp"
 #include "strix/spec/mtp/mtp_decode_policy.hpp"
+#include "strix/spec/mtp/mtp_confidence_depth.hpp"
 #include <array>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -45,17 +47,66 @@ struct Env {
 int main() {
     const std::array<std::uint8_t,3> all{1,1,1};
     {
-        using strix::spec::flash_mtp_decode_policy;
-        const auto solo = flash_mtp_decode_policy("gfx1151:xnack-", 1U, true, true);
-        const auto shared = flash_mtp_decode_policy("gfx1150", 4U, true, true);
+        using strix::profile::Name;
+        using strix::spec::MtpConfidenceDepth;
+        const auto disabled=MtpConfidenceDepth::resolve(Name::standard,{});
+        expect(!disabled.enabled() && disabled.limit(8U)==8U && disabled.accepts(0.1F),
+            "disabled policy preserves incumbent proposal depth and acceptance");
+        for(const auto tier:{Name::fast,Name::turbo}) {
+            const auto cut=MtpConfidenceDepth::resolve(tier,0.9);
+            expect(cut.enabled() && cut.limit(8U)==7U && cut.limit(3U)==3U && cut.limit(0U)==0U,
+                "confidence depth honors remaining room and caps at seven");
+            expect(cut.accepts(0.9F) && !cut.accepts(std::nextafter(0.9F,0.0F)) &&
+                !cut.accepts(std::numeric_limits<float>::quiet_NaN()),
+                "the first probability below threshold ends the proposal");
+        }
+        bool rejected=false;
+        try { static_cast<void>(MtpConfidenceDepth::resolve(Name::standard,0.9)); }
+        catch(const std::invalid_argument&) { rejected=true; }
+        expect(rejected,"EXACT refuses an explicit experimental confidence cut");
+        rejected=false;
+        try { static_cast<void>(MtpConfidenceDepth::resolve(Name::fast,1.01)); }
+        catch(const std::invalid_argument&) { rejected=true; }
+        expect(rejected,"the confidence threshold must be a probability");
+    }
+    {
+        C c({2,4,8},.7F);
+        const std::array copy{.75};
+        const std::array p{.75F,.95F,.92F};
+        c.set_external_rows(0,copy);
+        expect(c.choose(p,p.size(),all)==1U,"the predictor can fill the window after a short context prefix");
+        c.calibrate(p,0U,p.size());
+        expect(c.depth_acceptance(1).tested==0,"a rejected copy censors the predictor suffix");
+        c.calibrate(p,2U,p.size());
+        expect(c.depth_acceptance(0).tested==0 && c.depth_acceptance(1).accepted==1 &&
+            c.depth_acceptance(2).tested==1 && c.depth_acceptance(2).accepted==0,
+            "calibration credits only predictor rows reached beyond the copy");
+    }
+    {
+        using strix::spec::mtp_decode_declaration;
+        using strix::spec::mtp_decode_policy;
+        const auto flash = mtp_decode_declaration("qwen3.8-flash-next");
+        const auto qwen4 = mtp_decode_declaration("qwen4-35b-a3b");
+        expect(!qwen4.empty() && qwen4 != flash && mtp_decode_declaration("qwen3.8-27b").empty(),
+            "declarations are selected by model name and unknown models have no candidate");
+        const auto solo = mtp_decode_policy(flash, "gfx1151:xnack-", 1U, true, true);
+        const auto shared = mtp_decode_policy(flash, "gfx1150", 4U, true, true);
         expect(solo.confidence_cut == .8F && !solo.group_by_depth && solo.require_width_identity,
             "solo gfx115x resolves the declared 0.8 cut and its identity requirement");
         expect(!shared.confidence_cut && shared.group_by_depth && shared.proposal_vocabulary_rows == 32768U,
             "shared gfx115x groups by depth with a capped proposal vocabulary");
-        expect(!flash_mtp_decode_policy("gfx11510", 1U, true, true).confidence_cut &&
-            !flash_mtp_decode_policy("gfx1201", 4U, true, true).group_by_depth &&
-            !flash_mtp_decode_policy("gfx1151", 4U, false, true).group_by_depth &&
-            !flash_mtp_decode_policy("gfx1151", 4U, true, false).group_by_depth,
+        const auto qwen4_solo = mtp_decode_policy(qwen4, "gfx1151", 1U, true, true);
+        const auto qwen4_shared = mtp_decode_policy(qwen4, "gfx1151", 4U, true, true);
+        expect(qwen4_solo.confidence_cut == .75F && qwen4_solo.group_by_depth && qwen4_solo.proposal_q4_0 &&
+            qwen4_solo.proposal_vocabulary_rows == 32768U && qwen4_solo.require_width_identity &&
+            qwen4_shared.confidence_cut == .8F && qwen4_shared.group_by_depth && qwen4_shared.proposal_q4_0 &&
+            qwen4_shared.proposal_vocabulary_rows == 32768U && qwen4_shared.require_width_identity,
+            "Qwen4 binds its own solo and shared decode rows");
+        expect(!mtp_decode_policy(flash, "gfx11510", 1U, true, true).confidence_cut &&
+            !mtp_decode_policy(qwen4, "gfx1201", 4U, true, true).group_by_depth &&
+            !mtp_decode_policy(qwen4, "gfx1151", 4U, false, true).group_by_depth &&
+            !mtp_decode_policy(qwen4, "gfx1151", 4U, true, false).group_by_depth &&
+            !mtp_decode_policy({}, "gfx1151", 4U, true, true).group_by_depth,
             "wrong devices, sampled lanes and the off switch keep the baseline policy");
 
         C c({2,4,8}, solo.confidence_cut.value());

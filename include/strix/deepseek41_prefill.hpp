@@ -8,6 +8,7 @@
 #include "strix/ds41_fast_profile.hpp"
 #include "strix/lever_cache.hpp"
 #include "strix/profile/promotion_scope.hpp"
+#include "strix/levers.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -39,6 +40,7 @@ namespace strix::deepseek41 {
 
 struct PrefillOptions {
     bool fp16_dense = false;          // non-exact, optional hipBLASLt backend
+    bool prompt_q8_f16 = false;       // explicit FP16 WMMA on full Q8_0 projection views
     bool bf16_attention = false;      // non-exact, prefill only, independent of dense
     // FAST lever ds41-attn-f16wmma-v1 (STRIX_DS41_FAST_ATTN=1): non-exact f16 WMMA attention, prefill only, layers
     // [approx_layer_first, approx_layer_end); bf16_attention wins where both are set
@@ -157,6 +159,20 @@ struct PrefillOptions {
     std::uint32_t group_members = 0;
     std::uint32_t group_rows = 64;
 };
+
+// Rows of the explicit prompt tile (core::prompt_projection::kMinRows, checked where both are visible): a prompt of at
+// least this many rows pins the tile on every call (DevicePrefill::prompt_route); a shorter prompt never takes it.
+inline constexpr std::uint32_t kPromptTileRows = 256U;
+
+// Layer admission of prompt_q8_f16 (the explicit Q8 FP16 prompt projection): the lever is on, the FP16 backend is
+// off (fp16_dense wins), the layer lies in the approximate-layer window [approx_layer_first, approx_layer_end) the
+// other non-exact prefill levers honor, and below exact_dense_from (the decoder layers the bounded replay pins to the
+// exact dense form; ~0 = no pin). Outside it the layer keeps the exact dense route. The view checks follow in dense().
+[[nodiscard]] constexpr bool prompt_q8_f16_at(const PrefillOptions& o, std::uint32_t layer,
+                                              std::uint32_t exact_dense_from = 0xFFFFFFFFU) noexcept {
+    return o.prompt_q8_f16 && !o.fp16_dense && layer >= o.approx_layer_first && layer < o.approx_layer_end &&
+           layer < exact_dense_from;
+}
 
 // One member of a group pass: a fresh sequence from position 0 (no resume, no snapshot points, no splice).
 struct PrefillSegment {
@@ -378,6 +394,18 @@ public:
     // Continue a sequence from a state (another run's export, read from a file): rings, caches, carries, the Engram
     // history of state.tokens and the rows so far = state.position (a multiple of window_rows); then extend().
     void import_state(const AttentionState& state);
+    // The explicit prompt tile's whole-prompt route pin (strix/prefill_dense_plan.hpp prompt_route_pin; 0 off, 1 the tile
+    // on every q_a / kv / q_b call of the prompt's admitted layers): resolved from the rows of the WHOLE prompt, never
+    // from a piece, so the route a prompt gets is independent of its pieces and cache hits. A prefix cache files states
+    // under it and looks a prompt up with it (PrefixCache::lookup route). 0 whatever the rows when the tile is off.
+    [[nodiscard]] std::uint8_t prompt_route(std::uint64_t prompt_rows) const noexcept;
+    // Declares the rows of the whole prompt whose pieces the next run / extend / begin_* starts (a caller that cuts a
+    // prompt, or resumes it from a cached prefix, declares it before the first piece; consumed by that run). A fresh
+    // sequence (run) takes the declared prompt's pin, else its own rows'. A continuation (extend after run or
+    // import_state) keeps its sequence's pin (the first run's, or the imported state's AttentionState::prompt_route);
+    // a declared prompt of another pin throws std::logic_error (never a mixed-route state). export_state* record the
+    // sequence's pin in AttentionState::prompt_route. Without a lever the pin is 0 and nothing changes.
+    void set_prompt_rows(std::uint64_t prompt_rows);
     // In-run snapshots (the serve's --prefix-inrun-snapshots): positions p of the next run / extend / begin_* (P0 < p <
     // P0 + rows, multiples of window_rows) where that run also keeps the attention state, so a prefix cache snapshots p
     // without splitting the run there (a split reads every expert once more and replays the cone again). The decoder
@@ -434,7 +462,14 @@ public:
     // attention runs on per-member BF16 mirrors, FAST dense keeps each member's solo route per site (the route plan,
     // strix/ds41_dense_plan.hpp: a call's bits depend on its route and K split, never on its rows), the relaxed MoE's
     // products are per row (grouping changes which rows share an expert's weights, not a row's sum); BF16 / f16wmma
-    // attention run per window on the member's own view. Still solo (limits of this implementation, not of the math):
+    // attention run per window on the member's own view. The explicit prompt tile (prompt_q8_f16) groups by the same
+    // plan: a site runs the tile only where every member's solo run took it (route prompt_tile: each member's whole
+    // prompt at or above the tile's 256 rows pins it on every call), and members below the tile share the pass with the
+    // tile off at that site; its group
+    // identity is pending on a device (strix::ds41::kGroupPromptTileQualified: explicit group requests only). Still
+    // solo (limits of this implementation, not of the math):
+    //   prompt-tile-rope-image-rows     the prompt tile with FAST dense rows above its 256 tile rows: q_b's RoPE image
+    //                                   (taken first on flash layers) would be chosen by the summed rows
     //   fp16-solver-geometry-unpinned   the hipBLASLt FP16 backend picks its solver by the call's shape
     //   diagnostic-output-not-segmented trace / stream hashes / routing loads / quality head rows / null ULP / embed extras
     //                                   report one sequence's run
@@ -452,6 +487,10 @@ public:
         if (o.fp16_dense) return "fp16-solver-geometry-unpinned";
         if (o.fast_i4 > 0 || (o.fast_i4 < 0 && ds41::fast_profile::moe_i4_on()))
             return "moe-iu4-group-unqualified";
+        // q_b's RoPE image (flash layers, FAST dense) runs ahead of the prompt tile from the FAST dense rows; above the
+        // tile's 256 rows that threshold would split one tile route between image and tile by the summed rows
+        if (o.prompt_q8_f16 && (o.fast_dense || ds41::fast_profile::dense_on()) && ds41::fast_profile::dense_min_rows() > 256U)
+            return "prompt-tile-rope-image-rows";
         if (o.trace || o.stream_hashes || o.routing_loads || o.quality_head_rows > 1U || o.null_ulp_layer >= 0 || o.verify_embed_extras)
             return "diagnostic-output-not-segmented";
         if (o.fast_shared) return "shared-fast-group-unqualified";
@@ -460,6 +499,11 @@ public:
         return nullptr;
     }
     [[nodiscard]] static bool group_options_supported(const PrefillOptions& o) noexcept { return group_decline_reason(o) == nullptr; }
+    // The whole-prompt route pin of the explicit prompt tile for options `o` (prompt_route on a constructed object).
+    [[nodiscard]] static bool prompt_tile_lever(const PrefillOptions& o) noexcept { return o.prompt_q8_f16 && !o.fp16_dense; }
+    [[nodiscard]] static std::uint8_t prompt_route_of(const PrefillOptions& o, std::uint64_t prompt_rows) noexcept {
+        return static_cast<std::uint8_t>(prefill_plan::prompt_route_pin(prompt_tile_lever(o), prompt_rows, kPromptTileRows));
+    }
     // The PrefillOptions part of the per-object lever resolution: the request's values, then the current environment
     // (the FAST profile strix/ds41_fast_profile.hpp, STRIX_DS41_PREFILL_FP16_* / _BF16_ATTN / _APPROX_LAYERS). ONE
     // resolver: Impl::resolve_levers (constructor and apply_levers) and the serve's group admission
@@ -512,6 +556,7 @@ private:
 
 inline void DevicePrefill::resolve_option_levers(PrefillOptions& opts, const PrefillOptions& req) {
     opts.fp16_dense = req.fp16_dense;
+    opts.prompt_q8_f16 = strix::envcfg::flag("STRIX_DS41_PROMPT_Q8_F16", req.prompt_q8_f16, EnvFlagMatch::exact);
     opts.bf16_attention = req.bf16_attention;
     opts.fast_attention = req.fast_attention;
     opts.fast_attention_flash = req.fast_attention_flash;
@@ -522,8 +567,8 @@ inline void DevicePrefill::resolve_option_levers(PrefillOptions& opts, const Pre
     opts.fp16_keep_a8 = req.fp16_keep_a8;
     opts.fp16_fast = req.fp16_fast;
     opts.fp16_wsplit = req.fp16_wsplit;
-    if(const char* e=std::getenv("STRIX_DS41_PREFILL_FP16_DENSE");e && std::string(e)=="1")opts.fp16_dense=true;
-    if(const char* e=std::getenv("STRIX_DS41_PREFILL_BF16_ATTN");e && std::string(e)=="1")opts.bf16_attention=true;
+    if(const char* e=::strix::levers::raw("STRIX_DS41_PREFILL_FP16_DENSE");e && std::string(e)=="1")opts.fp16_dense=true;
+    if(const char* e=::strix::levers::raw("STRIX_DS41_PREFILL_BF16_ATTN");e && std::string(e)=="1")opts.bf16_attention=true;
     if (const char* e = ds41::fast_profile::attention(); ds41::fast_profile::attention_on()) {  // the lever or STRIX_DS41_FAST_PREFILL
         opts.fast_attention = true;
         if (e[0] == '2') opts.fast_attention_flash = true;  // ds41-attn-bf16flash-v1
@@ -537,7 +582,7 @@ inline void DevicePrefill::resolve_option_levers(PrefillOptions& opts, const Pre
     // Per-shape selector of the FP16 backend: STRIX_DS41_PREFILL_FP16_PROJ (comma list of q_a, kv, q_b, o_a, o_b),
     // STRIX_DS41_PREFILL_FP16_MIN_ROWS (calls of at least that many rows), STRIX_DS41_PREFILL_APPROX_LAYERS=first-end,
     // STRIX_DS41_PREFILL_FP16_A8=1 (operands from the A8 codes)
-    if (const char* e = std::getenv("STRIX_DS41_PREFILL_FP16_PROJ"); e != nullptr && *e != 0) {
+    if (const char* e = ::strix::levers::raw("STRIX_DS41_PREFILL_FP16_PROJ"); e != nullptr && *e != 0) {
         std::uint32_t mask = 0;
         std::stringstream ss(e);
         for (std::string t; std::getline(ss, t, ',');) {
@@ -550,17 +595,17 @@ inline void DevicePrefill::resolve_option_levers(PrefillOptions& opts, const Pre
         }
         opts.fp16_projections = mask;
     }
-    if (const char* e = std::getenv("STRIX_DS41_PREFILL_FP16_MIN_ROWS"); e != nullptr && *e != 0)
+    if (const char* e = ::strix::levers::raw("STRIX_DS41_PREFILL_FP16_MIN_ROWS"); e != nullptr && *e != 0)
         opts.fp16_min_rows = static_cast<std::uint32_t>(std::strtoul(e, nullptr, 10));
-    if (const char* e = std::getenv("STRIX_DS41_PREFILL_APPROX_LAYERS"); e != nullptr && *e != 0) {
+    if (const char* e = ::strix::levers::raw("STRIX_DS41_PREFILL_APPROX_LAYERS"); e != nullptr && *e != 0) {
         char* end = nullptr;
         opts.approx_layer_first = static_cast<std::uint32_t>(std::strtoul(e, &end, 10));
         if (end == nullptr || *end != '-') throw std::invalid_argument("STRIX_DS41_PREFILL_APPROX_LAYERS: first-end");
         opts.approx_layer_end = static_cast<std::uint32_t>(std::strtoul(end + 1, nullptr, 10));
     }
-    if (const char* e = std::getenv("STRIX_DS41_PREFILL_FP16_A8"); e != nullptr && std::string(e) == "1") opts.fp16_keep_a8 = true;
-    if (const char* e = std::getenv("STRIX_DS41_PREFILL_FP16_FAST"); e != nullptr && std::string(e) == "1") opts.fp16_fast = true;
-    if (const char* e = std::getenv("STRIX_DS41_PREFILL_FP16_WSPLIT"); e != nullptr && std::string(e) == "1") opts.fp16_wsplit = true;
+    if (const char* e = ::strix::levers::raw("STRIX_DS41_PREFILL_FP16_A8"); e != nullptr && std::string(e) == "1") opts.fp16_keep_a8 = true;
+    if (const char* e = ::strix::levers::raw("STRIX_DS41_PREFILL_FP16_FAST"); e != nullptr && std::string(e) == "1") opts.fp16_fast = true;
+    if (const char* e = ::strix::levers::raw("STRIX_DS41_PREFILL_FP16_WSPLIT"); e != nullptr && std::string(e) == "1") opts.fp16_wsplit = true;
 }
 
 }  // namespace strix::deepseek41

@@ -2,7 +2,7 @@
 
 #include "strix/engine_profile.hpp"
 #include "strix/exec/cohort_programs.hpp"
-#include "strix/lowprec/grouped_decode.hpp"
+#include "strix/lowprec/expert_batch_decode.hpp"
 #include "strix/profile/tensor_weights.hpp"
 #include "strix/serve/resident_head_policy.hpp"
 #include "strix/serve/controller_fusion.hpp"
@@ -42,8 +42,9 @@ struct ResidentDecodeStepMembers {
     std::string_view expert_bank;
     ResidentCudaControllerBand controller;
     bool paged, host_tail, packed, block_scaled;
-    lowprec::GroupedDecodeCapability grouped_moe;
+    lowprec::ExpertBatchDecodeCapability grouped_moe;
     bool graphs, async, drafter;
+    std::string_view block_scaled_body{};
 };
 
 struct ResidentDecodeStepSettings {
@@ -68,7 +69,7 @@ struct ResidentDecodeStepPlan {
     bool graphs{};
     bool async{};
     bool draft{};
-    // STRIX_SERVE_FIXED_ROUND composed this plan (FixedSpecRound::implied): the step's own W8A8 head defaults off (it
+    // STRIX_SERVE_FIXED_ROUND=1 composed this plan: the step's own W8A8 head defaults off (it
     // failed the FAST gate by one window) and the model's fixed A16 tensor head is bound instead, unless set explicitly.
     bool fixed_round_head{};
 
@@ -79,10 +80,16 @@ struct ResidentDecodeStepPlan {
         return enabled && moe && (head || fixed_tensor_head) && attention && graphs && draft;
     }
 
+    // The shaped round binds its own target, attention and continuation.
+    // A separately enabled step may still explicitly disable graphs or drafting.
+    [[nodiscard]] constexpr bool allows_shaped_round() const noexcept {
+        return !enabled || (graphs && draft);
+    }
+
     [[nodiscard]] constexpr bool block_scaled() const noexcept { return moe && turbo; }
     [[nodiscard]] constexpr bool packed_decode(bool incumbent) const noexcept { return incumbent || moe; }
 
-    // `implied`: the composed default of STRIX_SERVE_FIXED_ROUND for this process (FixedSpecRound::implied(tier)): the
+    // `implied`: the composed default of STRIX_SERVE_FIXED_ROUND=1 for this process. The
     // unset control reads "1" and the unset step head reads "0". An explicit value of either still wins.
     [[nodiscard]] static ResidentDecodeStepPlan resolve(profile::Name tier, bool cuda,
                                                           const profile::Lookup& source = {}, bool implied = false) {
@@ -174,6 +181,7 @@ struct ResidentDecodeStepPlan {
             case lowprec::TensorWeight::e4m3_row: return "e4m3-row"sv;
             case lowprec::TensorWeight::w6_group32: return "w6-group32"sv;
             case lowprec::TensorWeight::w8_group32: return "w8-group32"sv;
+            default: break;  // TensorWeight is the shared DecoderFormat key; other keys never reach a resident tensor.
             }
             return "unknown"sv;
         };
@@ -190,17 +198,19 @@ struct ResidentDecodeStepPlan {
         const auto& tensors = members.tensors;
         // INT8 row heads name their activation policy; a BF16 head names wide / pad-narrow / incumbent.
         const auto head_id = tensors.head == lowprec::TensorWeight::int8_row
-            ? resident_head_identity(tensors.head, tensors.head_activation, tensors.wide_bf16_head)
+            ? resident_head_identity(tensors.head, tensors.head_activation, tensors.wide_bf16_head, tensors.short_int8_head,
+                tensors.cuda_head_narrow_bf16)
             : resident_bf16_head_identity(tensors.wide_bf16_head, tensors.pad_narrow_head);
         const auto fields = std::to_array<std::pair<std::string_view, std::string_view>>({
             {"tier", turbo ? "turbo"sv : "fast"sv},
-            {"moe", members.block_scaled ? lowprec::kBlockScaledDecodeIdentity :
+            {"moe", members.block_scaled
+                ? (members.block_scaled_body.empty() ? lowprec::kBlockScaledDecodeIdentity : members.block_scaled_body) :
                 grouped != "off" ? grouped : members.packed ? "packed-r1"sv : "incumbent-grouped"sv},
             {"expert_bank", members.expert_bank},
             {"moe_tiles", block_scaled() && members.block_scaled ? "narrow"sv : "incumbent"sv},
             {"head", head_id}, {"head_weight", image(tensors.head)},
             {"head_activation", tensors.head == lowprec::TensorWeight::bf16
-                ? "bf16"sv : activation(tensors.head_activation_policy())},
+                ? "bf16"sv : tensors.short_int8_head ? "w8a8-short"sv : activation(tensors.head_activation_policy())},
             {"attention_qkvr_weight", image(tensors.qkvr)}, {"attention_o_weight", image(tensors.wo)},
             {"attention_activation", tensors.attention() ? activation(tensors.attention_activation) : "bf16"sv},
             {"attention_projection", !tensors.attention() ? "bf16"sv :

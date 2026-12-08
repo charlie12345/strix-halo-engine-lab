@@ -82,6 +82,7 @@
 #include "strix/serve/secure_equal.hpp"
 
 #include <cuda_runtime.h>
+#include "strix/levers.hpp"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -519,6 +520,7 @@ private:
 };
 
 struct Job {
+    std::shared_ptr<const strix::levers::LeverSet> levers;
     std::vector<std::uint32_t> tokens;
     std::optional<Handoff> handoff;
     Json session;
@@ -579,6 +581,7 @@ public:
 
     // Queues the job; empty optional when the queue is full.
     std::optional<std::future<std::pair<int, std::string>>> submit(std::unique_ptr<Job> job, std::string& refused) {
+        job->levers = levers_;
         auto f = job->done.get_future();
         {
             const std::lock_guard lock(mu_);
@@ -847,6 +850,7 @@ private:
     }
 
     void loop() {
+        using strix::levers::RequestScope;
         for (;;) {
             std::vector<std::unique_ptr<Job>> jobs;
             {
@@ -857,6 +861,8 @@ private:
                 if (o_.pass_rows) { p_.clear_cancel(); active_ = jobs[0].get(); }
                 busy_ = true;
             }
+            // All jobs in this closed batch share the loaded engine's startup values.
+            const RequestScope scope(*jobs.front()->levers, RequestScope::Layer::startup);
             std::vector<std::unique_ptr<Captured>> caps;
             bool ok = true;
             int error_status = 500;
@@ -908,6 +914,7 @@ private:
     }
 
     void handoff_loop() {
+        using strix::levers::RequestScope;
         for (;;) {
             std::unique_ptr<Captured> cap;
             {
@@ -920,6 +927,7 @@ private:
             }
             hcv_full_.notify_all();
             cap->t_dequeued = Clock::now();
+            const RequestScope scope(*cap->job->levers, RequestScope::Layer::startup);
             finish(*cap);
             {
                 const std::lock_guard lock(mu_);
@@ -1287,6 +1295,8 @@ private:
     CudaPrefill& p_;
     const CudaPrefillOptions o_;
     Config c_;
+    const std::shared_ptr<const strix::levers::LeverSet> levers_ =
+        std::make_shared<const strix::levers::LeverSet>(strix::levers::capture_process());
     std::atomic<std::uint64_t> pinned_snapshot_{0};
     std::mutex mu_, run_mu_;
     std::condition_variable cv_, hcv_, hcv_full_;

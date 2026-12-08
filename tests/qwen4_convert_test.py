@@ -8,6 +8,7 @@ import os
 import struct
 import sys
 import tempfile
+from pathlib import Path
 
 try:
     import numpy as np
@@ -81,6 +82,106 @@ def f32_of(t):
     q = np.frombuffer(raw, np.uint8).reshape(-1, 34)
     d = q[:, :2].copy().view(np.float16).astype(np.float32)
     return (q[:, 2:].view(np.int8).astype(np.float32) * d).reshape(shape)
+
+
+def test_gdn_planes4(tmp):
+    hf = os.path.join(tmp, "hf_planes4")
+    cv.synthetic_hf(hf)
+    native = os.path.join(tmp, "native.gguf")
+    packed = os.path.join(tmp, "planes4.gguf")
+    cv.convert(hf, native, "q8_0")
+    selected = ("blk.0.attn_qkv.weight", "blk.2.ssm_out.weight")
+    receipt = cv.convert(hf, packed, "q8_0", reuse=native, q8_gdn_planes4=selected)
+    check(tuple(receipt["main"]["q8_0_planes4"]) == selected, "explicit planes4 selection in receipt")
+    meta_native, tensors_native = read_gguf(native)
+    meta_packed, tensors_packed = read_gguf(packed)
+    check(meta_native == meta_packed and tensors_native.keys() == tensors_packed.keys(), "planes4 header census")
+    for name, old in tensors_native.items():
+        new = tensors_packed[name]
+        if name not in selected:
+            check(old == new, name + " remains byte-identical")
+            continue
+        _, (rows, width), raw = old
+        blocks = width // 32
+        rebuilt = bytearray()
+        offset = 0
+        for first in range(0, rows, 4):
+            active = min(4, rows - first)
+            scales = offset + active * blocks * 32
+            for row in range(active):
+                for block in range(blocks):
+                    index = block * active + row
+                    rebuilt += new[2][scales + index * 2:scales + index * 2 + 2]
+                    code = offset + index * 32
+                    rebuilt += new[2][code:code + 32]
+            offset += active * blocks * 34
+        check(new[0] == cv.q8_planes4.GGUF_TYPE and bytes(rebuilt) == raw, name + " preserves scale and code bytes")
+
+    restored = os.path.join(tmp, "restored.gguf")
+    restored_receipt = cv.convert(hf, restored, "q8_0", reuse=packed)
+    check(read_gguf(restored) == (meta_native, tensors_native), "packed reuse restores the native pack byte-for-byte")
+    check(restored_receipt["main"]["reused_tensors"] == len(tensors_native), "packed planes4 tensors reused")
+    mixed = os.path.join(tmp, "mixed.gguf")
+    mixed_selection = (selected[0], "blk.2.attn_gate.weight")
+    cv.convert(hf, mixed, "q8_0", reuse=packed, q8_gdn_planes4=mixed_selection)
+    _, tensors_mixed = read_gguf(mixed)
+    check(tensors_mixed[selected[0]] == tensors_packed[selected[0]], "retained layout preserves packed bytes")
+    check(tensors_mixed[selected[1]] == tensors_native[selected[1]], "omitted matrix restores the native layout")
+    check(tensors_mixed[mixed_selection[1]][0] == cv.q8_planes4.GGUF_TYPE, "new matrix selects the packed layout")
+
+    # Partitions are deliberately unrelated to blocks, rows and tiles.
+    raw = bytes(i % 251 for i in range(7 * 3 * 34))
+    reference = b"".join(cv.q8_planes4.pack_chunks([raw], 96))
+    for split in (1, 33, 71, 409, 612):
+        assert b"".join(cv.q8_planes4.pack_chunks((raw[i:i+split] for i in range(0, len(raw), split)), 96)) == reference
+        assert b"".join(cv.q8_planes4.unpack_chunks(
+            (reference[i:i+split] for i in range(0, len(reference), split)), 96)) == raw
+    for name in ("blk.3.attn_output.weight", "blk.4.attn_qkv.weight", "output.weight"):
+        try:
+            cv.convert(hf, packed, "q8_0", plan_only=True, q8_gdn_planes4=(name,))
+        except cv.Refused:
+            pass
+        else:
+            raise AssertionError("planes4 admitted " + name)
+
+
+def test_ple_q8_weight_projections(tmp):
+    hf = os.path.join(tmp, "hf_ple_proj")
+    tc = cv.synthetic_hf(hf)
+    reference, candidate, receipt = (os.path.join(tmp, name) for name in ("ple_bf16.gguf", "ple_q8.gguf", "ple.json"))
+    cv.convert(hf, reference, "q4_k")
+    check(cv.main([hf, candidate, "--pack", "q4_k", "--ple-proj-q8", "--take-from", reference,
+                   "--take", "^blk\\.", "--reuse", reference, "--receipt", receipt]) == 0, "PLE Q8 converter CLI")
+    ref_meta, ref_tensors = read_gguf(reference)
+    meta, tensors = read_gguf(candidate)
+    projection_label = "turbo:qwen4-ple-proj-q8-v1"
+    check(meta.pop("qwen4exp.ple.projection_pack") == projection_label and meta == ref_meta, "PLE pack identity")
+    with open(receipt, encoding="utf-8") as f:
+        check(json.load(f)["main"]["ple_projection_pack"] == projection_label, "PLE projection pack receipt")
+
+    layer = cv.ple_layer(tc)
+    st = base.SafeTensors(hf)
+    for role in ("key", "value"):
+        name = f"blk.{layer}.ple_{role}.weight"
+        old_type, old_shape, _ = ref_tensors.pop(name)
+        ty, shape, raw = tensors.pop(name)
+        check(old_type == cv.GGML_BF16 and ty == cv.GGML_Q8_0 and shape == old_shape, f"{role} projection type")
+        source = f"{LM}layers.{layer}.ple.{role}_proj.weight"
+        block_values = base.as_f32(st.read(source, 0, 3)).reshape(-1, 32)
+        blocks = np.frombuffer(raw, np.uint8).reshape(shape[0], shape[1] // 32, 34)[:3].reshape(-1, 34)
+        expected = []
+        for index, values in enumerate(block_values):
+            scale = np.max(np.abs(values)) / np.float32(127)
+            normalized = values * (np.float32(1) / scale) if scale else np.zeros_like(values)
+            codes = np.copysign(np.floor(np.abs(normalized) + np.float32(0.5)), normalized).astype(np.int8)
+            expected.append(codes.astype(np.float32) * np.float32(np.float16(scale)))
+            check(blocks[index].tobytes() == struct.pack("<e", scale) + codes.tobytes(),
+                  f"{role} Q8_0 block bytes")
+        decoded = f32_of((ty, (3, shape[1]), blocks.tobytes())).reshape(-1, 32)
+        check(np.array_equal(decoded, expected), f"{role} Q8_0 round trip")
+    check(tensors == ref_tensors, "only the PLE projection tensors changed")
+    check(cv.main([hf, candidate, "--pack", "bf16", "--ple-proj-q8", "--plan-only"]) == 2,
+          "BF16 reference refuses the lossy projection pack")
 
 
 def check(ok, what):
@@ -186,7 +287,11 @@ def test_layout(tmp):
     check(err4 < 0.06, "q4_k dequant close (%g)" % err4)
     # --ple-type: the PLE table in another gather type, everything else byte-equal to the default (IQ4_NL) q4_k pack
     table = np.concatenate(shards).astype(np.float32)
-    for name, gt, deq in (("q5_1", cv.GGML_Q5_1, gq_quant.dequant_q5_1), ("iq4_nl", cv.GGML_IQ4_NL, gq_quant.dequant_iq4_nl)):
+    def deq_q8_0(raw, rows, k):
+        b = np.frombuffer(raw, np.uint8).reshape(-1, 34)
+        return (b[:, 2:].view(np.int8).astype(np.float32) * b[:, :2].copy().view(np.float16).astype(np.float32)).reshape(rows, k)
+    for name, gt, deq in (("q5_1", cv.GGML_Q5_1, gq_quant.dequant_q5_1), ("q8_0", cv.GGML_Q8_0, deq_q8_0),
+                          ("iq4_nl", cv.GGML_IQ4_NL, gq_quant.dequant_iq4_nl)):
         outp = os.path.join(tmp, "m4-%s.gguf" % name)
         recp = cv.convert(hf, outp, "q4_k", ple_type=name)
         _, TP = read_gguf(outp)
@@ -196,6 +301,17 @@ def test_layout(tmp):
         y = deq(pt[2], table.shape[0], table.shape[1])
         rel = np.sqrt(((y - table) ** 2).mean()) / np.sqrt((table ** 2).mean())
         check(rel < 0.12, "ple %s relative rms error %g" % (name, rel))
+        if name == "q8_0":
+            check(rel < 0.01, "ple q8_0 relative rms error %g" % rel)
+            try:
+                import torch  # noqa: F401  (ref_forward needs it)
+            except ImportError:
+                print("SKIP reference PackPle Q8_0 rows: torch is not installed")
+            else:
+                import ref_forward
+                pp = ref_forward.PackPle(outp)
+                check(pp.type == "Q8_0" and all(np.array_equal(pp.row(r).numpy(), y[r]) for r in (0, 1, table.shape[0] - 1)),
+                      "reference PackPle reads the Q8_0 rows the pack stores")
         if name == "iq4_nl":
             check(all(TP[n] == T4[n] for n in T4), "explicit iq4_nl = the q4_k default")
         # --repack-ple: the BF16-PLE q4_k pack re-stored gives the converter's bytes, without the release
@@ -211,6 +327,25 @@ def test_layout(tmp):
         recr = cv.convert(hf, outr, "q4_k", ple_type=name, reuse=out4)
         check(recr["main"]["reused_tensors"] == len(T4) - (0 if name == "iq4_nl" else 1) and
               open(outr, "rb").read() == open(outp, "rb").read(), "--reuse gives the same bytes (%s)" % name)
+    # --dense-bf16: only the per-token dense matrices change type (Q8_0 -> BF16, release values); embedding / head
+    # stay Q8_0 and every other tensor is byte-equal to the default q4_k pack
+    outd = os.path.join(tmp, "m4-dense-bf16.gguf")
+    recd = cv.convert(hf, outd, "q4_k", dense_bf16=True)
+    _, TD = read_gguf(outd)
+    dense = [n for n in TD if cv.DENSE_BF16_RE.match(n)]
+    check(recd["dense_bf16"] and len(dense) >= 10 and all(TD[n][0] == cv.GGML_BF16 and T4[n][0] == cv.GGML_Q8_0
+          for n in dense), "dense matrices stored BF16 (%d)" % len(dense))
+    check(any(n.endswith("hc_attn_down.weight") for n in dense) and any(n.endswith("ffn_down_shexp.weight") for n in dense)
+          and any(n.endswith("ssm_out.weight") for n in dense), "dense set covers hyper-connection, shexp and GDN out")
+    check(TD["token_embd.weight"] == T4["token_embd.weight"] and TD["output.weight"] == T4["output.weight"],
+          "embedding and head keep Q8_0")
+    check(all(TD[n] == T4[n] for n in T4 if n not in dense), "only the dense matrices change")
+    try:
+        cv.convert(hf, os.path.join(tmp, "x.gguf"), "q4_k", plan_only=True, dense_bf16=True,
+                   take=([out4], r"attn_q\.weight$"))
+        raise AssertionError("--take-from of a dense matrix accepted with --dense-bf16")
+    except cv.Refused as e:
+        check("--dense-bf16 matrix" in str(e), "dense take refusal: %s" % e)
     try:
         cv.convert(hf, os.path.join(tmp, "x.gguf"), "bf16", plan_only=True, ple_type="iq4_nl")
         raise AssertionError("lossy PLE accepted for the bf16 reference")
@@ -378,6 +513,65 @@ def test_iq4_nl(tmp):
         oa, os_ = objective(a), objective(s)
         check(abs(oa - os_) <= 1e-5 * os_, "iq4_nl block %d differs from the scalar port beyond a tie (%g vs %g)" % (i, oa, os_))
     check(same >= len(B) - 1, "iq4_nl byte-equal to the scalar port on %d/%d blocks" % (same, len(B)))
+
+
+def test_h32_iq4_nl(tmp):
+    # Dense Sylvester matrix gives an independent reference for block order,
+    # sign placement and the transposed inverse.
+    h = np.ones((1, 1), dtype=np.float64)
+    for _ in range(5):
+        h = np.block([[h, h], [h, -h]])
+    signs = np.array([-1 if (0x6A09E667 >> i) & 1 else 1 for i in range(32)])
+    basis = signs[:, None] * h / np.sqrt(32.0)
+    rng = np.random.default_rng(59)
+    w = rng.standard_normal((6, 96), dtype=np.float32)
+    w[0, :32] = 0.0
+    w[1, 32:64] = np.eye(32, dtype=np.float32)[3]
+    x = rng.standard_normal((4, 96), dtype=np.float32)
+    wr = (w.reshape(-1, 32) @ basis).reshape(w.shape)
+    xr = (x.reshape(-1, 32) @ basis).reshape(x.shape)
+    got = gq_quant.h32_transform(w)
+    np.testing.assert_allclose(got, wr, atol=6e-7, rtol=0)
+    np.testing.assert_allclose(gq_quant.h32_transform(got, inverse=True), w, atol=7e-7, rtol=0)
+    np.testing.assert_allclose(xr @ wr.T, x.astype(np.float64) @ w.T, atol=2e-14, rtol=0)
+
+    raw = gq_quant.quant_h32_iq4_nl(w)
+    blocks = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 18)
+    scales = blocks[:, :2].copy().view("<f2").astype(np.float64)
+    codes = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113])
+    q = blocks[:, 2:]
+    qr = np.concatenate((codes[q % 16], codes[q // 16]), axis=1) * scales
+    ref = (qr @ basis.T).reshape(w.shape)
+    np.testing.assert_allclose(gq_quant.dequant_h32_iq4_nl(raw, *w.shape), ref, atol=7e-7, rtol=0)
+    actual = gq_quant.h32_transform(x) @ gq_quant.dequant_iq4_nl(raw, *w.shape).T
+    np.testing.assert_allclose(actual, x @ ref.T, atol=5e-6, rtol=0)
+    check(np.linalg.norm(actual - x @ w.T) < 0.14 * np.linalg.norm(x @ w.T),
+          "H32 IQ4_NL matmul quality on the synthetic fixture")
+
+    hf, bf16, packed, mtp = (os.path.join(tmp, p) for p in ("hf", "bf16.gguf", "h32.gguf", "mtp.gguf"))
+    cv.synthetic_hf(hf)
+    cv.convert(hf, bf16, "bf16")
+    rec = cv.convert(hf, packed, "h32_iq4_nl", mtp_out=mtp)
+    _, original = read_gguf(bf16)
+    candidate_meta, candidate = read_gguf(packed)
+    draft_meta, draft = read_gguf(mtp)
+    check(candidate_meta["strix.expert_basis"] == "h32-iq4-nl-v1", "versioned GGUF expert basis")
+    check("strix.expert_basis" not in draft_meta, "MTP has its own unrotated contract")
+    check(rec["main"]["expert_basis"] == "h32-iq4-nl-v1", "versioned basis receipt")
+    check(candidate["per_layer_token_embd.weight"] == original["per_layer_token_embd.weight"], "BF16 PLE passthrough")
+    experts = {n for n in candidate if n.endswith("_exps.weight")}
+    check(bool(experts), "synthetic release has routed experts")
+    for n in experts:
+        gt, shape, raw = candidate[n]
+        check(gt == 201 and raw == gq_quant.quant_h32_iq4_nl(f32_of(original[n])), "H32 pack expert " + n)
+    check(all(gt != 201 for n, (gt, _, _) in candidate.items() if n not in experts), "H32 is routed only")
+    check(all(gt != 201 for gt, _, _ in draft.values()), "draft keeps the Q8_0 pack")
+    try:
+        gq_quant.h32_transform(np.zeros((2, 33), dtype=np.float32))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("partial H32 block must be refused")
 
 
 def test_golden_compare(tmp):
@@ -692,8 +886,178 @@ def test_pack_ref_q8_0(tmp):
     print("ok test_pack_ref_q8_0")
 
 
+
+def test_q8hc_recipe(tmp):
+    recipes = Path(cv.__file__).parent / "recipes"
+    work = Path(tmp)
+    hf = str(work / "hf")
+    cv.synthetic_hf(hf)
+    out, ref, mtp = (str(work / name) for name in ("q8hc.gguf", "bf16.gguf", "mtp.gguf"))
+    receipt = work / "receipt.json"
+    assert cv.main([hf, out, "--recipe", str(recipes / "q8hc.json"), "--receipt", str(receipt),
+                    "--mtp-out", mtp]) == 0
+    cv.convert(hf, ref, "bf16")
+    _, tensors = read_gguf(out)
+    _, reference = read_gguf(ref)
+    assert tensors.keys() == reference.keys()
+    for name, old in reference.items():
+        ty, shape, raw = tensors[name]
+        assert shape == old[1], name
+        hc = name.startswith("output_hc_") or ".hc_attn_" in name or ".hc_ffn_" in name
+        if hc or old[0] == cv.GGML_F32:
+            assert (ty, raw) == (old[0], old[2]), name
+        else:
+            assert ty == cv.GGML_Q8_0 and raw == base.quant_q8_0(f32_of(old).reshape(-1, shape[-1])), name
+    rec = json.loads(receipt.read_text(encoding="utf-8"))
+    assert rec["pack"] == "qwen4-strix-q8hc-v1" and rec["ple_type"] == "q8_0"
+    assert rec["main"]["bytes"] == sum(len(t[2]) for t in tensors.values())
+    legacy_mtp = str(work / "legacy-mtp.gguf")
+    cv.convert(hf, out, "q8_0", mtp_out=legacy_mtp, mtp_only=True)
+    assert Path(mtp).read_bytes() == Path(legacy_mtp).read_bytes()
+
+    # The legacy dense-BF16 mix is expressible while preserving its Q8 embedding, head and output mixer.
+    recipe_path = work / "mixed.json"
+    mixed = json.loads((recipes / "q8hc.json").read_text(encoding="utf-8"))
+    mixed["id"] = "qwen4-test-mixed-v1"
+    mixed["formats"].update(dense="BF16", hc_output="Q8_0", indexer="BF16", ple_proj="BF16")
+    recipe_path.write_text(json.dumps(mixed), encoding="utf-8")
+    cv.convert(hf, out, "bf16", recipe=cv.read_recipe(recipe_path))
+    cv.convert(hf, ref, "q4_k", ple_type="q8_0", dense_bf16=True,
+               raises=cv.parse_expert_raise("gate_up:q8_0,down:q8_0", 4))
+    assert Path(out).read_bytes() == Path(ref).read_bytes()
+
+
+def test_g5_recipe(tmp):
+    work = Path(tmp)
+    hf = str(work / "hf")
+    cv.synthetic_hf(hf, expert_width=256)
+    source, legacy, out = (str(work / name) for name in ("source.gguf", "legacy.gguf", "g5.gguf"))
+    cv.convert(hf, source, "q4_k", ple_type="q5_1", raises=cv.parse_expert_raise(
+        "gate_up:q5_k@2-3,down:q5_k@0-1,down:q6_k@2-3", 4))
+    recipe_path = Path(cv.__file__).parent / "recipes" / "g5.json"
+    recipe = cv.read_recipe(recipe_path)
+    assert recipe.id == "qwen4-udplus-g5-q5ple-v1"
+    plan = cv.convert(hf, out, "bf16", plan_only=True, recipe=recipe, recipe_source=source)
+    assert plan["main"]["taken"]["tensors"] == 4  # only downs are in the copy range of this four-block fixture
+    assert not Path(out).exists()
+    data = json.loads(recipe_path.read_text(encoding="utf-8"))
+    data["formats"]["expert_gate_up"]["copy_from_block"] = 2
+    fixture_recipe = work / "g5.json"
+    fixture_recipe.write_text(json.dumps(data), encoding="utf-8")
+    recipe = cv.read_recipe(fixture_recipe)
+    cv.convert(hf, legacy, "q4_k", ple_type="q5_1", take=([source], r"\.ffn_(gate|up|down)_exps\.weight$"),
+               raises=cv.parse_expert_raise("gate_up:q5_k@0-1", 4))
+    rec = cv.convert(hf, out, "bf16", recipe=recipe, recipe_source=source)
+    assert rec["main"]["taken"]["types"] == {"Q5_K": 6, "Q6_K": 2}
+    assert Path(out).read_bytes() == Path(legacy).read_bytes()
+    for kwargs in ({}, {"recipe_source": source, "ple_type": "bf16"}, {"recipe_source": out}):
+        try:
+            cv.convert(hf, out, "bf16", recipe=recipe, plan_only=True, **kwargs)
+        except cv.Refused:
+            pass
+        else:
+            raise AssertionError("recipe accepted conflicting arguments: %r" % kwargs)
+    data["formats"]["ple_table"] = "Q5_K"
+    fixture_recipe.write_text(json.dumps(data), encoding="utf-8")
+    try:
+        cv.read_recipe(fixture_recipe)
+    except cv.Refused:
+        pass
+    else:
+        raise AssertionError("recipe accepted an unsupported PLE format")
+
+
+def test_ple_gather_fixture_bytes(tmp):
+    """tests/ple_gather_fixture.hpp holds the bytes the converter stores for one Q8_0 and one Q5_1 PLE row and the BF16
+    RNE of their F32 dequant; the C++ host and CUDA gather tests decode them. Keep the three in step."""
+    import re
+    with open(os.path.join(ROOT, "tests", "ple_gather_fixture.hpp"), encoding="utf-8") as f:
+        src = f.read()
+
+    def hexconst(name):
+        m = re.search(r"%s =\s*((?:\"[0-9a-f]*\"\s*)+);" % name, src)
+        return bytes.fromhex("".join(re.findall(r'"([0-9a-f]*)"', m.group(1))))
+
+    def bf16const(name):
+        m = re.search(r"%s\{([^}]*)\}" % name, src)
+        return [int(v, 16) for v in re.findall(r"0x[0-9a-f]+", m.group(1))]
+
+    i = np.arange(64, dtype=np.int64)
+    x = (((i * 7919) % 1000).astype(np.float32) / np.float32(250) - np.float32(2)).astype(np.float32)
+    x[5], x[40], x[63] = np.float32(0), np.float32(3.75), np.float32(-0.001)
+    x = x.reshape(1, 64)
+
+    def bf16(v):
+        b = np.asarray(v, np.float32).view(np.uint32).astype(np.uint64)
+        return [int(w) for w in ((b + 0x7FFF + ((b >> 16) & 1)) >> 16).ravel()]
+
+    q8, q5 = base.quant_q8_0(x), gq_quant.quant_q5_1(x)
+    check(q8 == hexconst("kConverterQ8_0Hex"), "fixture Q8_0 bytes == converter quant_q8_0")
+    check(q5 == hexconst("kConverterQ5_1Hex"), "fixture Q5_1 bytes == converter quant_q5_1")
+    check(bf16(gq_quant.dequant_q8_0(q8, 1, 64)) == bf16const("kConverterQ8_0Bf16"), "fixture Q8_0 BF16 == converter dequant")
+    check(bf16(gq_quant.dequant_q5_1(q5, 1, 64)) == bf16const("kConverterQ5_1Bf16"), "fixture Q5_1 BF16 == converter dequant")
+    # the converter's PLE writer uses these quantizers for --ple-type q8_0 / q5_1
+    check(cv.PLE_TYPES["q8_0"] == cv.GGML_Q8_0 and cv.PLE_TYPES["q5_1"] == cv.GGML_Q5_1, "PLE table types")
+    check(cv.Writer.quantizers.get(cv.GGML_Q5_1) is not None, "Q5_1 writer quantizer present")
+
+
+def test_mixpack(tmp):
+    hf = os.path.join(tmp, "hf")
+    cv.synthetic_hf(hf, k_quant_width=256)
+    mixed, sidecar = (os.path.join(tmp, name) for name in ("mix.gguf", "mtp.gguf"))
+    plan = cv.convert(hf, mixed, "mixpack", sidecar, plan_only=True)
+    check(not os.path.exists(mixed) and not os.path.exists(sidecar), "mixpack plan writes no weights")
+    rec = cv.convert(hf, mixed, "mixpack", sidecar)
+    meta, tensors = read_gguf(mixed)
+    check(meta[cv.MIXPACK_KEY] == rec["main"]["pack_id"] == cv.MIXPACK_ID, "versioned target pack")
+    check(rec["main"]["bytes_by_type"] == plan["main"]["bytes_by_type"], "plan and converted census agree")
+    check(sum(rec["main"]["bytes_by_type"].values()) == rec["main"]["bytes"], "census covers the payload")
+    st = base.SafeTensors(hf)
+    layer = LM + "layers.0."
+    experts = base.as_f32(st.read(layer + "mlp.experts.down_proj")[0])
+    check(tensors["blk.0.ffn_down_exps.weight"][2][:len(experts) * 144] == gq_quant.quant_q4_k(experts),
+          "routed down is directly quantized from BF16 to Q4_K")
+    q = base.as_f32(st.read(LM + "layers.3.self_attn.q_proj.weight"))
+    check(tensors["blk.3.attn_q.weight"][2] == gq_quant.quant_q6_k(q), "full attention stored as Q6_K")
+    check(tensors["blk.0.hc_attn_up.weight"][0] == cv.GGML_Q6_K, "mixing stored as Q6_K")
+    check(tensors["output_hc_down.weight"][0] == cv.GGML_Q6_K, "output mixing stored as Q6_K")
+    check(tensors["blk.0.ssm_alpha.weight"][0] == cv.GGML_Q8_0, "recurrent projection remains Q8_0")
+    check(tensors["blk.0.ssm_a"][0] == cv.GGML_F32, "recurrent gain remains F32")
+    check(tensors["output.weight"][0] == cv.GGML_Q8_0, "LM head remains Q8_0")
+    check(tensors["blk.3.indexer.q_proj.weight"][0] == cv.GGML_BF16, "indexer remains BF16")
+    check(tensors["per_layer_token_embd.weight"][0] == cv.GGML_Q5_1, "PLE table matches the incumbent format")
+    mtp_meta, mtp_tensors = read_gguf(sidecar)
+    check(cv.MIXPACK_KEY not in mtp_meta and mtp_meta["qwen4exp.nextn_shared_target_tensors"], "native sidecar header")
+    pm = cv.plan_mtp(st, cv.text_config(hf), "q8_0")
+    native_sidecar = os.path.join(tmp, "native-mtp.gguf")
+    tc = cv.text_config(hf)
+    cv.write(pm, native_sidecar, tc, ht.build(hf), tc["num_hidden_layers"] + 1, 1, None)
+    check(read_gguf(native_sidecar) == (mtp_meta, mtp_tensors), "mixpack sidecar equals existing Q8_0 recipe")
+
+    reused = os.path.join(tmp, "reuse.gguf")
+    rec_reuse = cv.convert(hf, reused, "mixpack", reuse=mixed)
+    check(rec_reuse["main"]["reused_tensors"] == len(tensors) and rec_reuse["main"]["sha256"] == rec["main"]["sha256"],
+          "reuse of matching target tensors yields identical bytes")
+    for opts, expected in (({"ple_type": "bf16"}, "fixes the tensor formats"),
+                           ({"reuse": mixed}, "separate source file"),
+                           ({"take": ([mixed], "output")}, "fixes the tensor formats"),
+                           ({"mtp_out": mixed}, "distinct paths")):
+        try:
+            cv.convert(hf, mixed, "mixpack", plan_only=True, **opts)
+            check(False, "invalid mixpack override")
+        except cv.Refused as e:
+            check(expected in str(e), str(e))
+    with open(os.path.join(hf, "model.safetensors.index.json"), "w", encoding="utf-8") as f:
+        json.dump({"weight_map": {"a": "missing-a.safetensors", "b": "missing-b.safetensors"}}, f)
+    try:
+        cv.convert(hf, mixed, "mixpack", plan_only=True)
+        check(False, "incomplete local release")
+    except cv.Refused as e:
+        check("missing-a.safetensors, missing-b.safetensors" in str(e), str(e))
+
+
 def main():
-    for fn in (test_kquant_dequant, test_pack_ref_q8_0, test_expert_raise, test_q8_expert_layers, test_take_from, test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
+    for fn in (test_ple_gather_fixture_bytes, test_q8hc_recipe, test_g5_recipe, test_gdn_planes4, test_ple_q8_weight_projections, test_kquant_dequant, test_pack_ref_q8_0, test_expert_raise, test_q8_expert_layers, test_take_from, test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_h32_iq4_nl, test_layout, test_refusals, test_mixpack, test_tokenizer_merge_rule):
         with tempfile.TemporaryDirectory() as tmp:
             fn(tmp)
         print("PASS", fn.__name__)

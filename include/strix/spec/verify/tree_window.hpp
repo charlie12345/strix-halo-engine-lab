@@ -14,7 +14,7 @@
 // Commit of an accepted root path (path[0] = 0, then chain rows, optionally ending on a leaf) = replay rows [0, end) with
 // the leaves not on the path skipped (or, when the path is every chain row of the window, keep the window's own state),
 // and move the K/V of a final leaf from its index to its position. Rejected leaves are never committed.
-// Home: shared (host spec layer); the CUDA core implements it (RowMap::self, gdn_window leaf mask, gdn_commit_path,
+// Home: shared (host spec layer); the CUDA core implements it (RowMap::self, gdn_row_span leaf mask, gdn_commit_path,
 // kv_move_row), HIP lists the same kernel bodies.
 
 #include <array>

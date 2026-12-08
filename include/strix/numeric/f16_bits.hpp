@@ -12,10 +12,12 @@
 #define STRIX_F16_BITS_HD
 #endif
 
-#if defined(__HIPCC__) || defined(__CUDA_ARCH__)
+#if defined(__HIPCC__) || (defined(__CUDA_ARCH__) && (!defined(_MSC_VER) || defined(__clang__)))
 #define STRIX_F16_BITS_COPY __builtin_memcpy
 #else
-#define STRIX_F16_BITS_COPY std::memcpy  // The host pass of NVCC can use MSVC.
+// The host pass of NVCC can use MSVC, and its device pass then keeps the MSVC front end (no GNU builtins);
+// CUDA declares memcpy for device code, which lowers the same 4-byte copy.
+#define STRIX_F16_BITS_COPY std::memcpy
 #endif
 
 namespace strix::numeric::f16_bits {

@@ -21,7 +21,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
+#include <string_view>
 #include <vector>
+
+// The host build declares the BF16 row combine without a body (its launch is device code); the small-M dispatch fixture
+// below completes it with a recording launch.
+namespace strix::moe_core::grouped_dispatch {
+struct Bf16Combine {
+    static int launch(const grouped_rows::CombineArgs& args, int stream);
+};
+}  // namespace strix::moe_core::grouped_dispatch
 
 namespace {
 
@@ -36,6 +46,236 @@ void check(bool ok, const char* what) {
         std::printf("FAIL %s\n", what);
     }
 }
+
+// Fused small-M body admission: the shared form rule (expert_small_m::fused_decline) and the dispatch's fallback to the
+// split body, decided before anything is enqueued; after the fused body was entered a refusal stays a step error.
+namespace fused_fixture {
+namespace gd = strix::moe_core::grouped_dispatch;
+namespace sm = strix::moe_core::expert_small_m;
+namespace act = strix::moe_core::expert_activation;
+namespace gemm = strix::moe_core::expert_gemm;
+
+struct Args {
+    bool mxfp8{};
+    const unsigned* ids{};
+    unsigned rows{}, top_k{}, experts{}, hidden{}, intermediate{};
+    const std::uint32_t* csr_combine_rows{};
+    const float* csr_weights{};
+    const unsigned* failure{};
+    const packed::PackedMatrix* matrices{};
+    std::uint8_t* arena{};
+    const float* input{};
+    std::uint8_t* token_image{};
+    gw::ScaleRule rule{gw::ScaleRule::nearest};
+    float gate_cap{}, up_cap{};
+};
+bool same(const Args& a, const Args& b) {
+    return a.mxfp8 == b.mxfp8 && a.rows == b.rows && a.top_k == b.top_k && a.experts == b.experts && a.hidden == b.hidden &&
+           a.intermediate == b.intermediate && a.failure == b.failure && a.rule == b.rule && a.gate_cap == b.gate_cap &&
+           a.up_cap == b.up_cap && (a.token_image == nullptr) == (b.token_image == nullptr);
+}
+
+struct Calls {
+    std::vector<std::string> order;
+    Args last{};
+    int fused_status = 0;
+} calls;
+
+struct Backend {
+    using Status = int;
+    using Stream = int;
+    using SmallMArgs = Args;
+    static constexpr Status success = 0, invalid_value = 1, launch_failure = 2;
+    static Status small_m_gate(const Args& a, bool* fused, Stream) {
+        calls.order.emplace_back("gate");
+        calls.last = a;
+        *fused = false;
+        return success;
+    }
+    static Status small_m_down(const Args&, Stream) {
+        calls.order.emplace_back("down");
+        return success;
+    }
+    static Status small_m_fused(const Args& a, float*, Stream) {
+        calls.order.emplace_back("fused");
+        calls.last = a;
+        return calls.fused_status;
+    }
+};
+struct SplitOnlyBackend {
+    using Status = int;
+    using Stream = int;
+    using SmallMArgs = Args;
+    static constexpr Status success = 0, invalid_value = 1;
+    static constexpr auto small_m_gate = Backend::small_m_gate;
+    static constexpr auto small_m_down = Backend::small_m_down;
+};
+
+struct ActivationArgs {
+    float* fp32;
+    std::uint16_t* bf16;
+    unsigned rows, width, stride, out_stride;
+    const unsigned* failure;
+};
+struct OtherCombine {
+    static int launch(const strix::moe_core::grouped_rows::CombineArgs&, int) {
+        calls.order.emplace_back("combine");
+        return 0;
+    }
+};
+
+template <class CombineT, packed::MatrixFormat Format, act::Form ActForm, float Gate, float Up>
+struct Config {
+    static constexpr unsigned top_k = 2U, experts = 8U, hidden = 256U, intermediate = 128U;
+    static constexpr packed::MatrixFormat format(unsigned) { return Format; }
+    struct Activation {
+        static constexpr act::Form form = ActForm;
+        static constexpr float gate_cap = Gate, up_cap = Up;
+        static int launch(const ActivationArgs&, int) {
+            calls.order.emplace_back("activation");
+            return 0;
+        }
+    };
+    using Combine = CombineT;
+};
+constexpr auto nv = packed::MatrixFormat::nvfp4;
+constexpr auto mx = packed::MatrixFormat::mxfp8;
+constexpr auto swiglu = act::Form::softcapped_swiglu;
+using NvFused = Config<gd::Bf16Combine, nv, swiglu, 10.0F, 12.0F>;
+using MxFused = Config<gd::Bf16Combine, mx, swiglu, 10.0F, 12.0F>;
+using NvOtherCombine = Config<OtherCombine, nv, swiglu, 10.0F, 12.0F>;
+using MxGelu = Config<gd::Bf16Combine, mx, act::Form::gelu_tanh, 0.0F, 0.0F>;
+using NvHugeCaps = Config<gd::Bf16Combine, nv, swiglu, 1.0e30F, 1.0e30F>;
+
+struct Launch {
+    unsigned rows = 5U;
+    gw::Activations activations = gw::Activations::nvfp4;
+    std::size_t arena_bytes = 0U;  // 0: the fused layout of `rows`
+    gemm::Body body = gemm::Body::grouped_fused;
+};
+
+template <class C, class B = Backend>
+int run(const Launch& l) {
+    calls.order.clear();
+    calls.last = {};
+    const unsigned rows = l.rows;
+    std::vector<unsigned> ids(std::size_t{rows} * C::top_k, 0U);
+    std::vector<std::uint32_t> combine_rows(ids.size(), 0U);
+    std::vector<float> weights(ids.size(), 0.5F), input(std::size_t{rows} * C::hidden, 1.0F), output(input.size(), 0.0F);
+    std::vector<gd::ExpertWeights> matrices(C::experts);
+    const std::size_t bytes = l.arena_bytes != 0U
+        ? l.arena_bytes
+        : sm::layout(rows, C::top_k, C::experts, C::hidden, C::intermediate, true).bytes;
+    std::vector<std::uint8_t> arena(bytes, 0U), image(4096U, 0U);
+    unsigned failure = 0U;
+    gd::DevicePlan plan{};
+    plan.physical_layer = 0U;
+    plan.rows = rows;
+    plan.combine_rows = combine_rows;
+    plan.assignment_weights = weights;
+    plan.failure = &failure;
+    plan.activations = l.activations;
+    gd::Workspace ws{};
+    ws.small_m.arena = arena;
+    ws.nvfp4 = image;
+    const auto status = gd::detail::enqueue_small_m<C, B>(plan, input, output, ws, ids, matrices, l.body, 0);
+    // Nothing a test above reads may outlive the vectors.
+    calls.last.ids = nullptr;
+    calls.last.arena = nullptr;
+    calls.last.input = nullptr;
+    calls.last.failure = nullptr;
+    return status;
+}
+
+const std::vector<std::string> kSplitActivated{"gate", "activation", "down", "combine"};
+const std::vector<std::string> kFused{"fused"};
+
+std::size_t decline_rows(std::string_view reason) {
+    std::size_t n = 0U;
+    for (const auto& d : strix::profile::process_declines().snapshot())
+        if (d.lever == gemm::kOverrideEnv && d.requested == "fused" && d.reason == reason) ++n;
+    return n;
+}
+
+void run_all() {
+    using D = sm::FusedDecline;
+    const auto nearest = gw::ScaleRule::nearest, mse = gw::ScaleRule::mse;
+    // 1. The shared form rule.
+    check(sm::fused_decline({true, true, false, 10.0F, 12.0F, nearest, true}) == D::none, "fused: NVFP4 softcapped admitted");
+    check(sm::fused_decline({true, true, true, 10.0F, 12.0F, mse, true}) == D::none,
+          "fused: MXFP8 ignores the NVFP4 scale rule");
+    check(sm::fused_decline({false, true, false, 10.0F, 12.0F, nearest, true}) == D::backend, "fused: no backend body");
+    check(sm::fused_decline({true, false, true, 10.0F, 12.0F, nearest, true}) == D::combine, "fused: other combine");
+    check(sm::fused_decline({true, true, true, 0.0F, 0.0F, nearest, true}) == D::activation, "fused: not softcapped");
+    check(sm::fused_decline({true, true, false, std::numeric_limits<float>::infinity(), 12.0F, nearest, true}) ==
+              D::activation, "fused: infinite cap");
+    check(sm::fused_decline({true, true, false, -1.0F, 12.0F, nearest, true}) == D::activation, "fused: negative cap");
+    check(sm::fused_decline({true, true, false, 10.0F, 12.0F, mse, true}) == D::scale_rule, "fused: NVFP4 mse rule");
+    check(sm::fused_decline({true, true, false, 1.0e30F, 1.0e30F, nearest, true}) == D::row_scale,
+          "fused: NVFP4 row scale overflows");
+    check(sm::fused_decline({true, true, true, 1.0e30F, 1.0e30F, nearest, true}) == D::none,
+          "fused: MXFP8 keeps its per-32 scales (no common row scale)");
+    check(sm::fused_decline({true, true, true, 10.0F, 12.0F, nearest, false}) == D::arena, "fused: arena too small");
+    check(sm::fused_row_scale(10.0F, 12.0F) == (10.0F * 12.0F) / gw::kRowScaleDiv, "fused: row scale expression");
+
+    // 2. Dispatch: admitted forms enter only the fused body, with the caps and the rule.
+    calls.fused_status = Backend::success;
+    check(run<NvFused>({}) == Backend::success && calls.order == kFused && calls.last.gate_cap == 10.0F &&
+              calls.last.up_cap == 12.0F && calls.last.rule == nearest && calls.last.token_image != nullptr,
+          "dispatch: NVFP4 fused admitted");
+    check(run<MxFused>({5U, gw::Activations::mxfp8}) == Backend::success && calls.order == kFused &&
+              calls.last.mxfp8 && calls.last.gate_cap == 10.0F, "dispatch: MXFP8 fused admitted");
+
+    // 3. Declined forms run the split body with the arguments a direct split launch gets (no fused call first).
+    const auto split_matches = [](auto direct, auto fallback, const char* what) {
+        const int ds = direct();
+        const auto order = calls.order;
+        const auto args = calls.last;
+        const int fs = fallback();
+        check(ds == Backend::success && fs == Backend::success && order == calls.order && same(args, calls.last) &&
+                  std::find(calls.order.begin(), calls.order.end(), "fused") == calls.order.end(), what);
+    };
+    const auto mse_reason = sm::fused_decline_reason(D::scale_rule);
+    const std::size_t mse_rows = decline_rows(mse_reason);
+    split_matches([] { return run<NvFused>({5U, gw::Activations::nvfp4_mse, 0U, gemm::Body::grouped_w4a4}); },
+                  [] { return run<NvFused>({5U, gw::Activations::nvfp4_mse}); }, "dispatch: NVFP4 mse falls back to split");
+    check(calls.order == kSplitActivated && calls.last.rule == mse, "dispatch: mse split keeps its rule");
+    check(decline_rows(mse_reason) == 1U && mse_rows <= 1U, "dispatch: mse decline recorded once");
+    split_matches([] { return run<NvOtherCombine>({5U, gw::Activations::nvfp4, 0U, gemm::Body::grouped_w4a4}); },
+                  [] { return run<NvOtherCombine>({}); }, "dispatch: other combine falls back to split");
+    split_matches([] { return run<MxGelu>({5U, gw::Activations::mxfp8, 0U, gemm::Body::grouped_mxfp8}); },
+                  [] { return run<MxGelu>({5U, gw::Activations::mxfp8}); }, "dispatch: MXFP8 non-swiglu falls back");
+    check(calls.last.gate_cap == 0.0F && calls.last.up_cap == 0.0F, "dispatch: MXFP8 non-SwiGLU has no epilogue caps");
+    split_matches([] { return run<MxFused>({5U, gw::Activations::mxfp8, 0U, gemm::Body::grouped_mxfp8}); },
+                  [] { return run<MxFused, SplitOnlyBackend>({5U, gw::Activations::mxfp8}); },
+                  "dispatch: backend without fused body falls back");
+    check(calls.last.gate_cap == 10.0F && calls.last.up_cap == 12.0F, "dispatch: MXFP8 split receives the SwiGLU caps");
+    split_matches([] { return run<NvHugeCaps>({5U, gw::Activations::nvfp4, 0U, gemm::Body::grouped_w4a4}); },
+                  [] { return run<NvHugeCaps>({}); }, "dispatch: NVFP4 overflowing row scale falls back");
+    const auto split_bytes = sm::layout(5U, NvFused::top_k, NvFused::experts, NvFused::hidden, NvFused::intermediate).bytes;
+    check(split_bytes < sm::layout(5U, 2U, 8U, 256U, 128U, true).bytes, "fixture: the fused layout is larger");
+    split_matches([&] { return run<NvFused>({5U, gw::Activations::nvfp4, split_bytes, gemm::Body::grouped_w4a4}); },
+                  [&] { return run<NvFused>({5U, gw::Activations::nvfp4, split_bytes}); },
+                  "dispatch: split-sized arena falls back");
+    check(decline_rows(sm::fused_decline_reason(D::arena)) == 1U, "dispatch: arena decline recorded");
+    check(run<NvFused>({5U, gw::Activations::nvfp4, split_bytes - 256U}) == Backend::invalid_value && calls.order.empty(),
+          "dispatch: an arena too small for either body is refused before any launch");
+
+    // 4. A refusal after the fused body was entered is the step's error: no split launch over its arena.
+    calls.fused_status = Backend::launch_failure;
+    check(run<NvFused>({}) == Backend::launch_failure && calls.order == kFused, "dispatch: fused failure is fatal");
+    calls.fused_status = Backend::invalid_value;
+    check(run<MxFused>({5U, gw::Activations::mxfp8}) == Backend::invalid_value && calls.order == kFused,
+          "dispatch: fused refusal after entry is not retried");
+    calls.fused_status = Backend::success;
+
+    // 5. Non-fused bodies record no fused decline.
+    const auto before = strix::profile::process_declines().snapshot().size();
+    check(run<NvFused>({5U, gw::Activations::nvfp4, 0U, gemm::Body::grouped_w4a4}) == Backend::success &&
+              calls.order == kSplitActivated && strix::profile::process_declines().snapshot().size() == before,
+          "dispatch: split body records no decline");
+}
+}  // namespace fused_fixture
 
 void expert_calibration() {
     namespace cal = strix::weight::calib;
@@ -785,6 +1025,11 @@ void mxfp8_layout_round_trip() {
 
 }  // namespace
 
+int strix::moe_core::grouped_dispatch::Bf16Combine::launch(const grouped_rows::CombineArgs&, int) {
+    fused_fixture::calls.order.emplace_back("combine");
+    return 0;
+}
+
 int main() {
     expert_calibration();
     mxfp8_vectors();
@@ -820,10 +1065,11 @@ int main() {
           gw::decode_tile_rows(32U) == 64U && gw::decode_tile_rows(33U) == 64U &&
           gw::decode_tile_rows(64U) == 64U && gw::decode_tile_rows(65U) == 128U,
           "decode tile geometry and unknown bound");
+    fused_fixture::run_all();
     if (failures != 0) {
         std::printf("grouped_w4a4_host_test: %d failure(s)\n", failures);
         return 1;
     }
-    std::printf("grouped_w4a4_host_test: PASS (admission + fragment simulation, %zu cases)\n", std::size(cases) + 6U);
+    std::printf("grouped_w4a4_host_test: PASS (admission + fragment simulation, %zu cases; fused small-M admission)\n", std::size(cases) + 6U);
     return 0;
 }

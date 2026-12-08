@@ -44,7 +44,7 @@ std::string expert_prefix(unsigned layer, unsigned expert) {
     return target_layer_prefix(layer).append(names::moe_prefix).append(names::experts_prefix) + std::to_string(expert);
 }
 
-bool target_expert_matrix(std::string_view name) {
+bool target_expert_weight_view(std::string_view name) {
     const auto layer = target_layer(name);
     if (!layer || !layer_has_moe(*layer)) return false;
     name.remove_prefix(name.find('.', names::layer_prefix.size()) + 1U);
@@ -174,7 +174,7 @@ struct PackedExpertOverrides::Impl {
 
 PackedExpertOverrides::PackedExpertOverrides(const std::filesystem::path& checkpoint,
                                              const std::filesystem::path& sidecar, std::size_t max_pack_bytes)
-    : impl_(std::make_unique<Impl>(Impl{{checkpoint, sidecar, max_pack_bytes, target_expert_matrix}})) {}
+    : impl_(std::make_unique<Impl>(Impl{{checkpoint, sidecar, max_pack_bytes, target_expert_weight_view}})) {}
 
 PackedExpertOverrides::~PackedExpertOverrides() = default;
 

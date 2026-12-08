@@ -1,4 +1,13 @@
 #include "moe_core/grouped_policy.hpp"
+#include "moe_core/kquant_code_operand.hpp"
+#include "core/wmma_tiled_panel_plan.hpp"
+#include "strix/moe_q4k_a8_contract.hpp"
+#include "strix/numeric/bf16_bits.hpp"
+
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <span>
 
 using namespace strix::moe_core;
 struct HostDecodeOps { static constexpr unsigned marker = 7U; };
@@ -48,4 +57,121 @@ constexpr bool mapping_matches() {
 }
 
 static_assert(mapping_matches());
-int main() { return mapping_matches() ? 0 : 1; }
+namespace {
+namespace codes = strix::moe_core::kquant_code;
+namespace bf16 = strix::numeric::bf16_bits;
+namespace panels = strix::core::wmma_panel;
+static_assert(codes::ways({0U, 0U, 8U, 8U, 16U, 1U, 2U, 3U}) == 3U);
+
+float round_bf16(float value) {
+    return bf16::bf16_to_float(bf16::float_to_bf16(value));
+}
+
+struct Projection {
+    float code = 0.0F, reference = 0.0F, reference_operand = 0.0F, negative = 0.0F;
+    float magnitude = 0.0F, operand_drift = 0.0F;
+
+    bool agrees() const {
+        return std::abs(code - reference_operand) <= 2.0e-5F * (1.0F + magnitude);
+    }
+};
+
+Projection project(std::span<const float> input, std::span<const float> reference_input,
+                   unsigned type, unsigned expert, unsigned column) {
+    Projection out;
+    const unsigned period = type == 14U ? 16U : 32U;
+    for (unsigned start = 0; start < input.size(); start += period) {
+        const unsigned g = start / period;
+        const float d = g < input.size() / (2U * period) ? 0.00390625F : 0.0068359375F;
+        const float dm = 0.001953125F;
+        const unsigned sc = 5U + (g + expert) % 17U, mn = 3U + g % 7U;
+        const int signed_scale = static_cast<int>((g + expert) % 31U) - 19;
+        const auto coeff = type == 14U ? codes::Affine{codes::q6_scale(d, signed_scale), 0.0F} :
+            type == 8U ? codes::Affine{d, 0.0F} : codes::affine(d, dm, sc, mn);
+        float dot = 0.0F, sum = 0.0F;
+        for (unsigned k = start; k < start + period; ++k) {
+            const unsigned bits = (k * 7U + expert + g * 5U + column * 13U) % 256U;
+            const int q = type == 8U ? static_cast<int>(bits) - 128 : type == 14U ? static_cast<int>(bits % 64U) - 32
+                : static_cast<int>(bits % (type == 12U ? 16U : 32U));
+            const float qf = static_cast<float>(q);
+            const float weight = type == 8U ? d * qf : type == 14U ? (d * static_cast<float>(signed_scale)) * qf
+                : std::fma(d * static_cast<float>(sc), qf, -(dm * static_cast<float>(mn)));
+            out.reference = std::fma(weight, reference_input[k], out.reference);
+            out.reference_operand = std::fma(weight, input[k], out.reference_operand);
+            out.magnitude += std::abs(weight * input[k]);
+            out.operand_drift += std::abs(weight * (reference_input[k] - input[k]));
+            const float code = type == 14U ? 4.0F * qf : qf;
+            dot = std::fma(input[k], round_bf16(code), dot);
+            sum += input[k];
+        }
+        out.code = codes::fold_affine(out.code, coeff, dot, sum);
+        out.negative = codes::fold_affine(out.negative, {coeff.scale, 0.0F}, dot, sum);
+    }
+    return out;
+}
+
+float swiglu(float gate, float up) {
+    return (gate / (1.0F + std::exp(-gate))) * up;
+}
+
+// A two-superblock input feeds gate/up, SwiGLU, down, and the ascending slot
+// merge. The Q8_0 shared contribution appears in each row; the other expert
+// changes by row. Compare a 24-row tail against the complete FP32 chain.
+bool code_chain() {
+    constexpr unsigned rows = 24U, width = 512U, intermediate = 256U;
+    for (unsigned type : {12U, 13U, 14U}) {
+        std::array<float, rows + 1U> result{};
+        result.back() = -12345.0F;
+        unsigned negative_hits = 0U;
+        for (unsigned r = 0; r < rows; ++r) {
+            std::array<float, width> x{};
+            for (unsigned k = 0; k < width; ++k)
+                x[k] = round_bf16(static_cast<float>(static_cast<int>((r + k) % 29U) - 9) / 32.0F);
+            float reference = 0.0F, candidate = 0.0F, rounding_budget = 0.0F;
+            bool negative = false;
+            for (unsigned slot = 0; slot < 2; ++slot) {
+                const unsigned expert = slot ? 1U + r % 3U : 0U;
+                const float route = slot ? 0.25F : 1.0F;
+                const unsigned gate_type = slot ? (type == 14U ? 12U : type) : 8U;
+                const unsigned down_type = slot ? type : 8U;
+                std::array<float, intermediate> h{}, reference_h{};
+                for (unsigned c = 0; c < intermediate; ++c) {
+                    const auto gate = project(x, x, gate_type, expert, c);
+                    const auto up = project(x, x, gate_type, expert, c + intermediate);
+                    if (!gate.agrees() || !up.agrees()) return false;
+                    h[c] = round_bf16(swiglu(gate.code, up.code));
+                    reference_h[c] = swiglu(gate.reference, up.reference);
+                    if (slot && c == 0U) negative = std::abs(gate.negative - gate.reference) > 0.01F;
+                }
+                const auto down = project(h, reference_h, down_type, expert, r % 3U);
+                if (!down.agrees()) return false;
+                reference = std::fma(route, down.reference, reference);
+                candidate = std::fma(route, down.code, candidate);
+                rounding_budget += route * (down.operand_drift + 2.0e-5F * (1.0F + down.magnitude));
+            }
+            result[r] = candidate;
+            if (std::abs(result[r] - reference) > rounding_budget + 2.0e-5F) return false;
+            if (negative) ++negative_hits;
+        }
+        if (result.back() != -12345.0F || negative_hits != rows) return false;
+    }
+    return true;
+}
+}
+
+int main() {
+    using Panel = panels::Tile<panels::WeightClass::gate_up_q4k, panels::Width::rows64>;
+    constexpr auto linear = codes::panel_lds_census(Panel::pitch / 8U, false);
+    constexpr auto xor_slots = codes::panel_lds_census(Panel::pitch / 8U, true);
+    std::printf("MoE panel LDS b128 model (read/gate_a/down_a/b): linear %u/%u/%u/%u XOR %u/%u/%u/%u\n",
+        linear.reads, linear.gate_writes, linear.down_writes, linear.code_writes,
+        xor_slots.reads, xor_slots.gate_writes, xor_slots.down_writes, xor_slots.code_writes);
+    const bool formats = strix::moe_q4k_a8::kquant_f16_weights_supported(12U, 12U, 14U) &&
+        strix::moe_q4k_a8::kquant_f16_weights_supported(13U, 13U, 13U) &&
+        !strix::moe_q4k_a8::kquant_f16_weights_supported(12U, 13U, 14U) &&
+        !strix::moe_q4k_a8::kquant_f16_weights_supported(12U, 12U, 8U);
+    const bool ok = formats && mapping_matches() && code_chain() && linear.reads == 1U && xor_slots.reads >= linear.reads;
+    std::printf("MoE code/F32 fixture (Q4_K, Q5_K, Q6_K, Q8_0 shared, tail, dropped bias/scale control): %s\n",
+        ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}

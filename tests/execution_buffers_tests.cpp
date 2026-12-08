@@ -110,7 +110,47 @@ int main() {
     expect(invalid,
            "zero-row execution buffer plan is rejected");
 
+    {
+        // HipResidualPrecision: FP32 HC streams double the stream buffer; the FP32 router input sizes every hidden
+        // slot for FP32 elements; a model without HC streams refuses both.
+        strix::ExecutionBufferRequest wide;
+        wide.stream_element_bytes = 4;
+        const auto streams = strix::build_serial_execution_buffer_plan(model, wide);
+        expect(streams.expanded_hidden_bytes == 2ULL * c1.expanded_hidden_bytes && streams.hidden_bytes == c1.hidden_bytes,
+               "FP32 streams widen only the HC stream buffer");
+        wide.fp32_router_input = true;
+        const auto routed = strix::build_serial_execution_buffer_plan(model, wide);
+        expect(routed.hidden_bytes == 2560ULL * 4ULL && routed.expanded_hidden_bytes == streams.expanded_hidden_bytes,
+               "FP32 router input sizes the hidden slots for FP32");
+        auto plain = model;
+        plain.hc_count = 1;
+        bool refused = false;
+        try { (void)strix::build_serial_execution_buffer_plan(plain, wide); } catch (const std::invalid_argument&) { refused = true; }
+        expect(refused, "residual precision requires HC streams");
+        strix::ExecutionBufferRequest odd;
+        odd.stream_element_bytes = 3;
+        refused = false;
+        try { (void)strix::build_serial_execution_buffer_plan(model, odd); } catch (const std::invalid_argument&) { refused = true; }
+        expect(refused, "stream element bytes are 2 or 4");
+    }
+
     strix::ExecutionBufferRequest router_request;
+    router_request.moe_route_validation = true;
+    expect(strix::build_serial_execution_buffer_plan(model, router_request).route_index_bytes == 40U,
+        "fused validation requires parallel router topology");
+    router_request.parallel_moe_router = true;
+    const auto validated = strix::build_serial_execution_buffer_plan(model, router_request);
+    expect(validated.route_index_bytes == 52U && validated.route_weight_bytes == 40U,
+        "C1 top-10 reserves one aligned validation word without changing weights");
+    router_request.shared_router_gate = true;
+    const auto combined = strix::build_serial_execution_buffer_plan(model, router_request);
+    expect(combined.route_index_bytes == 52U && combined.route_weight_bytes == 44U,
+        "shared gate and route validation own separate tails");
+    router_request.logical_rows = 8U;
+    const auto wide = strix::build_serial_execution_buffer_plan(model, router_request);
+    expect(wide.route_index_bytes == 320U && wide.route_weight_bytes == 320U,
+        "wide routes keep the incumbent layout");
+    router_request = {};
     expect(strix::build_serial_execution_buffer_plan(model, router_request).router_workspace_bytes == 0,
            "default request admits no router workspace");
     router_request.parallel_moe_router = true;

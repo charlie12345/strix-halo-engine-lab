@@ -249,6 +249,16 @@ void queued_promotion() {
     release.set_value();
     require(critical.get()==0 && background.get()==1024 && cache.stats().reads==1025,"promoted page read exactly once");
 }
+void capped_reads() {
+    std::array<std::uint64_t, 16> pages{};
+    for (std::size_t i = 0; i < pages.size(); ++i) pages[i] = 2U * i;
+    for (const auto backend : {DirectPageCache::TestRing{EPERM, false}, DirectPageCache::TestRing{0, true}}) {
+        DirectPageCache cache(-1, 32U * page, page, 16U * page, synthetic(), backend, false, 1U);
+        require(cache.ensure(pages, false) == pages.size(), "one-read cap still completes every sparse read");
+        require(cache.stats().peak_inflight == 1U, "one-read cap bounds the reader");
+        for (const auto pg : pages) check_row(cache, pg * page + 17U);
+    }
+}
 void ring_faults() {
     auto base=synthetic();
     for (int code:{ENOSYS,EPERM,EINVAL}) {
@@ -479,7 +489,7 @@ int main() {
     try {
 #if defined(__linux__)
         setup_prime(); logic_and_faults(); concurrent_reads(); critical_order(false); critical_order(true);
-        queued_promotion(); ring_faults(); backend_fallback_bytes(); block_order(); owned_decode_lru(); adaptive_replay();
+        queued_promotion(); capped_reads(); ring_faults(); backend_fallback_bytes(); block_order(); owned_decode_lru(); adaptive_replay();
         filesystem();
 #else
         bool refused = false;

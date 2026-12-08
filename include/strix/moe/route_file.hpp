@@ -14,7 +14,12 @@
 //                               distinct experts per call (u_sum) and the rows a one-expert-per-tile grouped GEMM pads
 //                               at tile heights 16 and 64; per call width (rows) the calls, u_sum and assignments
 //                               (at most kRouteStatsMaxWidths distinct widths, the rest fold into "other"). Adds a
-//                               "stats":{...} object to the exit line below.
+//                               "stats":{...} object to the exit line below. An engine that publishes call views
+//                               (RouteViewScope) counts only live rows (cohort padding is never counted) and adds
+//                               "padding_rows", "union_bytes" and "visits":[{"visit":V,"image":I,"phase":..,
+//                               "route":..,"format":..,"expert_bytes":..,"calls":..,"rows":..,"assignments":..,
+//                               "u_sum":..,"pad16":..,"pad64":..,"union_bytes":..}] (u_sum x expert_bytes per call).
+//                               A server also returns the receipt in its status view (route_stats_status()).
 //
 // File strix-route-file/v1 (little-endian): 16-byte header "STXROUT1", u32 version 1, u32 0; then per call
 // u32 layer, u32 rows, u32 top_k, u32 0, u32 ids[rows * top_k], f32 weights[rows * top_k] (row-major).
@@ -112,10 +117,72 @@ inline RouteCallStats route_call_stats(const std::uint32_t* ids, std::uint32_t r
 struct RouteStatsSums {
     std::uint64_t calls = 0, rows = 0, assignments = 0, u_sum = 0, pad16 = 0, pad64 = 0;
 };
+
+// The engine's view of one router call, published around its MoE dispatch with RouteViewScope (no scope: the call
+// counts every row under its physical layer, as before). Only the statistics read it; record / replay / null always
+// see every row of the call.
+//   live_rows    rows that belong to a request; the rows after them (empty or not admitted cohort slots, width-class
+//                padding) are never counted. kRouteAllRows: every row is live.
+//   keyed        also count the call under (visit, image, phase, route): visit = the layer visit of the forward
+//                (a model that runs a physical layer twice has two visits), image = the expert image the experts
+//                read, expert_bytes = the weight bytes one expert of that image streams (format-exact), so
+//                union_bytes = u * expert_bytes is the expert weight traffic the call needs at its route union.
+inline constexpr std::uint32_t kRouteAllRows = 0xFFFFFFFFU;
+struct RouteCallView {
+    std::uint32_t live_rows = kRouteAllRows;
+    bool keyed = false;
+    std::uint32_t visit = 0, image = 0;
+    std::uint64_t expert_bytes = 0;
+    const char* format = "";
+    const char* phase = "";
+    const char* route = "";
+};
+
+// Publishes a RouteCallView for the router calls of the current thread until it leaves scope (nests). An engine
+// constructs it only while a tap is active, so an inactive tap costs nothing.
+class RouteViewScope {
+public:
+    explicit RouteViewScope(const RouteCallView& view) noexcept : view_(view), previous_(slot()) { slot() = &view_; }
+    ~RouteViewScope() { slot() = previous_; }
+    RouteViewScope(const RouteViewScope&) = delete;
+    RouteViewScope& operator=(const RouteViewScope&) = delete;
+    static const RouteCallView* current() noexcept { return slot(); }
+
+private:
+    static const RouteCallView*& slot() noexcept {
+        thread_local const RouteCallView* current = nullptr;
+        return current;
+    }
+    RouteCallView view_;
+    const RouteCallView* previous_;
+};
+
+inline constexpr std::size_t kRouteStatsMaxVisits = 4096;
+struct RouteVisitKey {
+    std::uint32_t visit = 0, image = 0;
+    std::string phase, route;
+    bool operator<(const RouteVisitKey& o) const {
+        if (visit != o.visit) return visit < o.visit;
+        if (image != o.image) return image < o.image;
+        if (phase != o.phase) return phase < o.phase;
+        return route < o.route;
+    }
+};
+struct RouteVisitSums {
+    RouteStatsSums sums;
+    std::uint64_t expert_bytes = 0, union_bytes = 0;
+    std::string format;
+};
 struct RouteStats {
     std::map<std::uint32_t, RouteStatsSums> layers;
-    std::map<std::uint32_t, RouteStatsSums> widths;  // keyed by rows (at most kRouteStatsMaxWidths entries)
+    std::map<std::uint32_t, RouteStatsSums> widths;  // keyed by live rows (at most kRouteStatsMaxWidths entries)
     RouteStatsSums other;                            // widths beyond the cap
+    // Filled only by calls that carry a RouteViewScope.
+    bool viewed = false;
+    std::uint64_t padding_rows = 0;                  // rows past live_rows, never counted
+    std::map<RouteVisitKey, RouteVisitSums> visits;  // keyed calls (at most kRouteStatsMaxVisits entries)
+    RouteVisitSums other_visits;                     // keyed calls beyond the cap
+    std::uint64_t union_bytes = 0;                   // every keyed call
 };
 
 struct RouteTapConfig {
@@ -125,6 +192,8 @@ struct RouteTapConfig {
     std::uint32_t null_layer = 0;
     std::uint64_t null_seed = 0;
     bool active() const { return !out_path.empty() || !in_path.empty() || null_on || stats_on; }
+    // Statistics only: the tap never writes ids or weights back and reads only the ids.
+    bool stats_only() const { return stats_on && out_path.empty() && in_path.empty() && !null_on; }
 };
 
 // "L:SEED" (or "L", seed 0); refuses anything else.
@@ -242,15 +311,34 @@ public:
         }
         if (out_.is_open() && !in_.is_open()) record_call(h, n, ids, weights);
         if (config_.stats_on) {  // the ids the experts will read (after replay)
-            const auto c = route_call_stats(ids, rows, top_k, stats_scratch_);
+            const RouteCallView* view = RouteViewScope::current();
+            const std::uint32_t live = view ? std::min(view->live_rows, rows) : rows;  // leading rows; the rest pad
+            const auto c = route_call_stats(ids, live, top_k, stats_scratch_);
             const auto add = [&](RouteStatsSums& t) {
-                ++t.calls; t.rows += rows; t.assignments += c.assignments; t.u_sum += c.u; t.pad16 += c.pad16; t.pad64 += c.pad64;
+                ++t.calls; t.rows += live; t.assignments += c.assignments; t.u_sum += c.u; t.pad16 += c.pad16; t.pad64 += c.pad64;
             };
             add(stats_.layers[layer]);
-            const auto w = stats_.widths.find(rows);
+            const auto w = stats_.widths.find(live);
             if (w != stats_.widths.end()) add(w->second);
-            else if (stats_.widths.size() < kRouteStatsMaxWidths) add(stats_.widths[rows]);
+            else if (stats_.widths.size() < kRouteStatsMaxWidths) add(stats_.widths[live]);
             else add(stats_.other);
+            if (view) {
+                stats_.viewed = true;
+                stats_.padding_rows += rows - live;
+                if (view->keyed) {
+                    const RouteVisitKey key{view->visit, view->image, view->phase, view->route};
+                    auto at = stats_.visits.find(key);
+                    if (at == stats_.visits.end() && stats_.visits.size() < kRouteStatsMaxVisits)
+                        at = stats_.visits.emplace(key, RouteVisitSums{}).first;
+                    RouteVisitSums& v = at == stats_.visits.end() ? stats_.other_visits : at->second;
+                    add(v.sums);
+                    const std::uint64_t bytes = std::uint64_t{c.u} * view->expert_bytes;
+                    v.union_bytes += bytes;
+                    v.expert_bytes = view->expert_bytes;
+                    v.format = view->format;
+                    stats_.union_bytes += bytes;
+                }
+            }
         }
         return changed;
     }
@@ -354,7 +442,22 @@ private:
             l += (l.empty() ? "" : ",") + std::string("{\"layer\":") + std::to_string(layer) + "," + sums_json(t, true) + "}";
         for (const auto& [rows, t] : stats_.widths)
             w += (w.empty() ? "" : ",") + std::string("{\"rows\":") + std::to_string(rows) + "," + sums_json(t, false) + "}";
-        return "{\"layers\":[" + l + "],\"widths\":[" + w + "],\"other\":{" + sums_json(stats_.other, false) + "}}";
+        std::string s = "{\"layers\":[" + l + "],\"widths\":[" + w + "],\"other\":{" + sums_json(stats_.other, false) + "}";
+        if (stats_.viewed) {  // only when the engine publishes call views (the incumbent line is unchanged otherwise)
+            std::string v;
+            for (const auto& [key, t] : stats_.visits)
+                v += (v.empty() ? "" : ",") + std::string("{\"visit\":") + std::to_string(key.visit) + ",\"image\":" +
+                     std::to_string(key.image) + ",\"phase\":" + quote(key.phase) + ",\"route\":" + quote(key.route) + "," +
+                     visit_json(t) + "}";
+            s += ",\"padding_rows\":" + std::to_string(stats_.padding_rows) + ",\"union_bytes\":" +
+                 std::to_string(stats_.union_bytes) + ",\"visits\":[" + v + "],\"other_visits\":{" +
+                 visit_json(stats_.other_visits) + "}";
+        }
+        return s + "}";
+    }
+    static std::string visit_json(const RouteVisitSums& t) {
+        return "\"format\":" + quote(t.format) + ",\"expert_bytes\":" + std::to_string(t.expert_bytes) + "," +
+               sums_json(t.sums, true) + ",\"union_bytes\":" + std::to_string(t.union_bytes);
     }
 
     struct Flips { std::uint64_t slots = 0, ids = 0, rows_changed = 0; };
@@ -451,6 +554,14 @@ inline RouteTap& RouteTap::instance() {
 inline void route_tap_sequence(std::uint64_t seq) {
     RouteTap& tap = RouteTap::instance();
     tap.sequence(seq, [](const std::string& receipt) { detail::RouteTapProcess::print_receipt(receipt); });
+}
+
+// Server status view: the process tap's receipt (the JSON of the exit line, totals so far) when
+// STRIX_MOE_ROUTE_STATS=1, else empty. The switch is read once through the same resolver as the tap, so a server
+// without it never constructs the tap here.
+inline std::string route_stats_status() {
+    static const bool stats = route_tap_config_from_env().stats_on;
+    return stats ? RouteTap::instance().receipt() : std::string();
 }
 
 }  // namespace strix::moe

@@ -16,9 +16,10 @@ namespace strix::cli {
 struct DeploymentBinding {
     std::unique_ptr<deploy::FootprintProvider> (*footprints)(const std::filesystem::path&);
     std::unique_ptr<deploy::RouteProvider> (*route)(const deploy::FootprintProvider&);
+    bool specification_only = false;
 };
 
-[[nodiscard]] const DeploymentBinding* deployment_binding(std::string_view family);
+[[nodiscard]] const DeploymentBinding* deployment_binding(std::string_view family, std::string_view model = {});
 void validate_description(const model_registry::Entry&, const model_description::ModelDescription&);
 [[nodiscard]] std::string_view platform_name(Platform);
 [[nodiscard]] std::string support_row(const support::Row&);

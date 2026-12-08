@@ -231,4 +231,48 @@ template <class Site> bool launch_iu4_rows(const Site& site, hipStream_t stream,
     }
 }
 
+// Sites whose only per-segment member is output[segment][row] declare `iu4_partial_segments = true`: a launch of such a
+// site may run a subset of its segments (core::iu4_rows::split_segments).
+template <class Site> constexpr bool iu4_partial_segments_of() {
+    if constexpr (requires { Site::iu4_partial_segments; }) return Site::iu4_partial_segments; else return false;
+}
+// The site restricted to segments order[0..count), in that order (outputs renumbered, output pointers carried along).
+template <class Site> Site iu4_segment_subsite(const Site& site, const unsigned* order, unsigned count) {
+    Site sub = site;
+    sub.segments = {};
+    core::iu4_rows::subset_first(site.segments.first, order, count, sub.segments.first);
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned m = order[i];
+        sub.segments.weights[i] = site.segments.weights[m];
+        sub.segments.types[i] = site.segments.types[m];
+        for (unsigned r = 0; r < Site::rows; ++r) sub.output[i][r] = site.output[m][r];
+    }
+    sub.segments.count = count;
+    sub.outputs = sub.segments.first[count];
+    return sub;
+}
+// Partly copied launch: the copied segments run on INT4 here; `rest` gets the others for the caller's Q8_0 launch.
+// False (nothing launched) when the site has every copy, none, or a calibration tap is open.
+template <class Site>
+bool launch_iu4_partial(const Site& site, hipStream_t stream, bool any_order, const DenseA8Slot* slot, Site& rest) {
+    if constexpr (!iu4_partial_segments_of<Site>() || Site::rows > 8U || !iu4_group_of<Site>()) return false;
+    else {
+        static_assert(!requires { site.compact_segments; }, "IU4 partial segments: per-segment compact flags are not carried");
+        if (!q6p::iu4::count() || q6p::iu4::suspended() || q6p::iu4::tap_active() || site.segments.count < 2U) return false;
+        unsigned copied = 0U;
+        for (unsigned m = 0; m < site.segments.count; ++m) {
+            const auto t = q6p::iu4::find(site.segments.weights[m]);
+            if (t && t->cols == site.width && t->rows == site.segments.first[m + 1U] - site.segments.first[m] &&
+                !site.segments.types[m])
+                copied |= 1U << m;
+        }
+        const auto split = core::iu4_rows::split_segments(site.segments.count, copied);
+        if (!split.partial()) return false;
+        if (!launch_iu4_rows(iu4_segment_subsite(site, split.copied.data(), split.copied_count), stream, any_order, slot))
+            return false;
+        rest = iu4_segment_subsite(site, split.rest.data(), split.rest_count);
+        return true;
+    }
+}
+
 

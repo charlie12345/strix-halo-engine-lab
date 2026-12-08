@@ -121,3 +121,14 @@ allow_pending_env = ""
 defaults = ["include/strix/profiles/inkling2_mini.hpp", "src/inkling2/inkling2_mini_serve.hpp"]
 apps = ["apps/inkling2_mini_cpu.cpp", "apps/inkling2_mini_hip.hip", "apps/inkling2_mini_cuda.cu", "apps/strix_serve_main.cpp"]
 adapter = ["src/inkling2/inkling2_mini_config.hpp", "include/strix/model_data/inkling2_mini.hpp", "src/inkling2/inkling2_mini_serve.cpp", "src/inkling2/inkling2_mini_serve_hip.hip", "src/inkling2/inkling2_mini_serve_cuda.cu"]
+
+[models.inkling2_small]
+name = "inkling2-small"
+description = "models/inkling2-small.toml"
+family = "inkling2"
+select = "exact"
+profile_tag = ""
+allow_pending_env = ""
+defaults = ["include/strix/model_data/inkling2_small.hpp"]
+apps = ["apps/strix_inspection_bindings.cpp"]
+adapter = ["src/inkling2/inkling2_small_spec.hpp"]

@@ -52,7 +52,7 @@
 #include "strix/serve/pair_sampling.hpp"
 #include "strix/serve/pair_lane_spec.hpp"
 #include "strix/serve/replicated_cohort.hpp"
-#include "strix/spec/pair_round.hpp"
+#include "strix/spec/verify/pair_round.hpp"
 
 #include <algorithm>
 #include <array>
@@ -94,6 +94,7 @@ struct Options {
                                          // restore_alignment)
     strix::serve::PairLaneSpec lane_spec = strix::serve::PairLaneSpec::legacy;
     std::uint32_t step_rows = kStepRows;
+    bool single_slot_copy_verify = false;
 };
 
 template <class Native>
@@ -348,7 +349,9 @@ public:
     [[nodiscard]] std::uint32_t max_mixed_round_rows() const {
         return strix::serve::pair_round_rows(options_.lane_spec, static_cast<std::uint32_t>(frontier_.size()), options_.step_rows);
     }
-    [[nodiscard]] std::uint32_t max_slot_window() const { return kStepRows; }
+    [[nodiscard]] std::uint32_t max_slot_window() const {
+        return options_.single_slot_copy_verify ? options_.step_rows : kStepRows;
+    }
     [[nodiscard]] strix::serve::CohortVerifyWork mixed_slot_work() const { return mixed_work_; }
     [[nodiscard]] strix::serve::CohortVerifyWork decode_slot_work() const { return decode_work_; }
 
@@ -578,7 +581,7 @@ public:
 private:
     static constexpr const char* kWho = "minimax cohort";
     [[nodiscard]] strix::serve::SlotWindowLimits limits() const {
-        return {static_cast<std::uint32_t>(frontier_.size()), kStepRows, max_mixed_round_rows()};
+        return {static_cast<std::uint32_t>(frontier_.size()), max_slot_window(), max_mixed_round_rows()};
     }
     [[nodiscard]] bool wide() const { return options_.lane_spec != strix::serve::PairLaneSpec::legacy; }
     [[nodiscard]] bool batch_drafts() const { return options_.lane_spec == strix::serve::PairLaneSpec::speculate; }

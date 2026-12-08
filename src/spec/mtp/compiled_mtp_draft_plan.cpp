@@ -185,7 +185,7 @@ compile_mtp_draft_plan(
     plan.steps = {
         MtpDraftPlanStep::input_fusion,
         MtpDraftPlanStep::attention_hyper_mix,
-        MtpDraftPlanStep::qsa_indexer,
+        MtpDraftPlanStep::sparse_index_projection,
         MtpDraftPlanStep::sparse_attention,
         MtpDraftPlanStep::attention_combine,
         MtpDraftPlanStep::mlp_hyper_mix,

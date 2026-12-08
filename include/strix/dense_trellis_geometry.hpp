@@ -4,7 +4,7 @@
 // is written here). The pack replaces one input projection per block: the gated query projection of a full-attention
 // block (attn_q: hidden -> 2 x n_heads x head_dim, the query carries its output gate) and the output-gate projection
 // of a GDN block (attn_gate: hidden -> value_heads x value_head_dim). Block b is full attention when
-// (b + 1) % full_attention_interval == 0, as every Qwen hybrid reader (q8_projection_manifest.hpp).
+// (b + 1) % full_attention_interval == 0, as every Qwen hybrid reader (q8_weight_projection_manifest.hpp).
 // Host and device usable: no HIP include, no runtime type. hip_dense_trellis_pack.cpp validates and sizes the pack
 // from DenseTrellisPackGeometry::of(contract); hip_dense_trellis.hip instantiates its staged activation load for
 // kDenseTrellisStagedInputs.

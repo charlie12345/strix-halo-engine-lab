@@ -19,7 +19,7 @@ namespace strix::weight { class TensorLookup; }
 namespace strix::weight::microscaled {
 
 struct MatrixView {
-    MatrixFormat format{};
+    MatrixFormat format = MatrixFormat::nvfp4;
     std::size_t rows{};
     std::size_t columns{};
     Slice codes;
@@ -72,7 +72,7 @@ struct ExpertSlabNames {
 // Raw source layout for one physical projection's [expert][row][column]
 // checkpoints. Codes and scales can be uploaded in two spans with no widening.
 struct ExpertSlabView {
-    MatrixFormat format{};
+    MatrixFormat format = MatrixFormat::nvfp4;
     RowOrder row_order{};
     std::size_t experts{};
     std::size_t rows{};
@@ -228,7 +228,7 @@ public:
     }
 
 private:
-    MatrixFormat format_{};
+    MatrixFormat format_ = MatrixFormat::nvfp4;
     RowOrder order_{};
     std::size_t rows_{};
     std::size_t columns_{};

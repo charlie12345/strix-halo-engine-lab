@@ -145,15 +145,15 @@ HipSerialGraph::HipSerialGraph(CompiledSerialExecution compiled, std::shared_ptr
     if(model.qwen_rotary_table != p.compiled.rotary_table)
         throw std::invalid_argument("whole graph catalog and compiled rotary allocation differ");
     const auto& resources = p.owner->current();
-    if (!resources.session_state_layout || !resources.session_state_memory || resources.ple_lookup ||
-        resources.ple_prefetch || resources.ple_hash_contract)
+    if (!resources.session_state_layout || !resources.session_state_memory || resources.ple_embedding_lookup ||
+        resources.ple_prefetch || resources.ple_history_hash_contract)
         throw std::invalid_argument("whole graph resources must omit eager host lookup/preprocessing");
     p.catalog->register_for_compiled_execution(p.compiled, p.launchers, &resources);
     // Catalog must register the dedicated no-host-write position implementation.
     const auto* position = p.launchers.find_runtime_launcher(SerialOp::position_prepare);
     if (!position || position->implementation_identity != graph_position_identity || position->function != &graph_position_prepare)
         throw std::invalid_argument("whole graph catalog has a host position consumer");
-    p.launches = compile_launch_plan(p.compiled, p.launchers);
+    p.launches = HipLauncherCatalog::compile_resident_step(p.compiled, p.launchers);
     hip_check(hipGetDevice(&p.device), "graph device");
     struct Range { std::uintptr_t base; std::uint64_t bytes; };
     const auto valid_range = [](Range range) {

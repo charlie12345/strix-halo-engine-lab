@@ -58,7 +58,7 @@ template <bool RoundBf16 = false>
 inline hipError_t linear(const Matrix& m, const float* x, float* y, unsigned rows, hipStream_t stream) {
     if (core::decoded_f16::use_decoded_tile(m.tile, rows)) {
         namespace tg = core::f16_tile_gemm;
-        tg::Q8ProjectionGroup<1> group{};
+        tg::Q8WeightProjectionGroup<1> group{};
         group.append({m.view.data, m.view.outputs, y});
         if (m.format == wd::Format::e4m3_b128)
             return tg::gemm_decoded_projections<wd::Format::e4m3_b128, RoundBf16>(x, rows, m.view.inputs, group, stream);
@@ -79,8 +79,9 @@ public:
     using Fp8 = weight::BlockScaledE4M3<128, 128, float>;
 
     explicit Weights(const std::string& dir, CheckpointReadPolicy policy = {}, const std::string& expert_pack = {},
-                     bool decoded_tile = env_flag_default_off("STRIX_DECODED_TILE"), bool expert_grouping = true)
-        : decoded_tile_(decoded_tile), expert_grouping_(expert_grouping) {
+                     bool decoded_tile = env_flag_default_off("STRIX_DECODED_TILE"), bool expert_grouping = true,
+                     bool prompt_e4m3_f16 = false)
+        : decoded_tile_(decoded_tile), expert_grouping_(expert_grouping), prompt_e4m3_f16_(prompt_e4m3_f16) {
         Inventory inventory;
         if (const auto status = inspect_weights(dir, inventory); !status)
             throw std::runtime_error("ERNIE device inventory: " + status.detail);
@@ -176,7 +177,8 @@ public:
         if (image.size() != std::size_t{outputs} * row_bytes) throw std::runtime_error("ERNIE device: image size " + key);
         auto* d = static_cast<std::uint8_t*>(allocate(image.size()));
         check(hipMemcpy(d, image.data(), image.size(), hipMemcpyHostToDevice), "upload matrix");
-        const bool tile = decoded_tile_ && core::decoded_f16::fits_decoded(format, inputs, 1U);
+        const bool tile = (decoded_tile_ || (prompt_e4m3_f16_ && format == wd::Format::e4m3_b128)) &&
+                          core::decoded_f16::fits_decoded(format, inputs, 1U);
         return matrices_[key] = Matrix{dl::View{d, inputs, outputs, row_bytes}, format, tile};
     }
 
@@ -248,7 +250,7 @@ private:
             throw std::runtime_error("ERNIE device: row window outside " + name);
         return it->second;
     }
-    bool decoded_tile_, expert_grouping_;
+    bool decoded_tile_, expert_grouping_, prompt_e4m3_f16_;
     std::map<std::string, const float*> vectors_;
     std::vector<void*> owned_;
     std::size_t bytes_ = 0;

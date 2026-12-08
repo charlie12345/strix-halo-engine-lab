@@ -20,6 +20,7 @@
 #include <regex>
 #include <sstream>
 #include <stdexcept>
+#include "strix/levers.hpp"
 
 namespace strix::gemma4::gpu {
 struct FlashPrefillPack {
@@ -39,15 +40,15 @@ namespace {
 // with the context grows by doubling, so a pass issues no null-stream work, synchronous copy or frequent
 // reallocation beside another thread's decode pass. Off: the previous synchronous buffer calls.
 bool queue_io_enabled() {
-    const auto* p = std::getenv("STRIX_G4_PREFILL_QUEUE_IO");
+    const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_QUEUE_IO");
     return !p || std::string_view(p) != "0";
 }
 bool pack_reuse_enabled() {
-    static const bool enabled = [] { const auto* p = std::getenv("STRIX_G4_PREFILL_PACK_REUSE"); return !p || std::string_view(p) != "0"; }();
+    static const bool enabled = [] { const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_PACK_REUSE"); return !p || std::string_view(p) != "0"; }();
     return enabled;
 }
 bool qkv_share_enabled() {
-    static const bool enabled = [] { const auto* p = std::getenv("STRIX_G4_PREFILL_QKV_SHARE"); return !p || std::string_view(p) != "0"; }();
+    static const bool enabled = [] { const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_QKV_SHARE"); return !p || std::string_view(p) != "0"; }();
     return enabled;
 }
 using gpu::Buffer;
@@ -114,6 +115,7 @@ struct DevicePrefill::Impl {
     LowBitWeights low_bit_weights;
     LowBitWeights::Scratch low_bit_scratch, side_low_bit_scratch;
     LowBit low_bit = LowBit::off;
+    bool packed_ple = false;
     bool low_bit_engaged = false;
     Buffer sliding, global, residual, x, q, k, v, att, out, gate, up, ple, logits, taps;
     Buffer tokens, positions, reads, writes, scores, maxima, partials, failure, halves, maximum, attention_halves, global_halves, pair_halves, last_row;
@@ -416,7 +418,8 @@ struct DevicePrefill::Impl {
         (linear ? stats.linear_ms : stats.other_ms) += elapsed;
         if (profile) { auto& p = stats.kernels[name]; ++p.calls; p.ms += elapsed; p.matrix_ms += linear ? elapsed : 0.0; p.flops += flops; }
     }
-    void dot(const std::string& name, LinearView matrix, const float* input, float* output, unsigned rows, bool preconverted = false) {
+    void dot(const std::string& name, LinearView matrix, const float* input, float* output, unsigned rows,
+             bool preconverted = false, bool pack_ple = false) {
         const auto index = unsigned(ranges.size());
         ranges.push_back({name, 0.0F});
         const auto before = stats.linear_ms;
@@ -453,11 +456,12 @@ struct DevicePrefill::Impl {
             }
             return;
         }
+        const bool packed = pack_ple && packed_ple && packed_f16_supported(matrix);
         timing(stats.linear_ms, [&] {
             const auto it = prepared.find(matrix.data);
             prefill::linear(matrix, input, rows, output, halves.data(), failure.as<unsigned>(), maximum.as<unsigned>() + index, queue,
-                            true, (rows > 8 || stats.direct >= 3) && it != prepared.end() ? it->second.get() : nullptr, converted, preconverted,
-                            precision);
+                            true, !packed && (rows > 8 || stats.direct >= 3) && it != prepared.end() ? it->second.get() : nullptr,
+                            converted, preconverted, precision, packed);
         });
         if (profile) {
             auto& p = stats.kernels[name]; ++p.calls; p.ms += stats.linear_ms - before;
@@ -467,7 +471,8 @@ struct DevicePrefill::Impl {
             p.flops += 2.0 * rows * matrix.inputs * matrix.outputs;
             // Algorithmic minimum traffic, not a hardware bandwidth counter.
             p.bytes += double(rows) * (matrix.inputs + matrix.outputs) * sizeof(float) +
-                       (stats.prepared && (rows > 8 || stats.direct >= 3) ? 2.0 * matrix.inputs * matrix.outputs : double(matrix.row_bytes) * matrix.outputs);
+                       (!packed && stats.prepared && (rows > 8 || stats.direct >= 3) ?
+                        2.0 * matrix.inputs * matrix.outputs : double(matrix.row_bytes) * matrix.outputs);
         }
     }
     // q, k and v read the same normalized input: k and v may reuse the panels
@@ -511,7 +516,7 @@ struct DevicePrefill::Impl {
     }
 };
 DevicePrefill::DevicePrefill(HostWeights weights, RopeTables t, Residency residency, bool profile, AttentionMode attention,
-                             Linears linears, LowBit low_bit) : impl_(std::make_unique<Impl>()) {
+                             Linears linears, LowBit low_bit, bool packed_ple) : impl_(std::make_unique<Impl>()) {
     detail::validate_weights(weights);
     gpu::require_device();
     if (std::fegetround() != FE_TONEAREST) throw std::invalid_argument("prefill requires RNE");
@@ -524,6 +529,9 @@ DevicePrefill::DevicePrefill(HostWeights weights, RopeTables t, Residency reside
     b.stats.linears = linears;
     b.low_bit = low_bit;
     b.stats.tiled = linears == Linears::wmma && tiled_enabled();
+    b.packed_ple = packed_ple;
+    if (packed_ple && (!b.stats.tiled || low_bit != LowBit::off))
+        throw std::invalid_argument("packed PLE requires tiled v1 FP16 with low-bit overrides off");
     b.stats.prepared = prepared_enabled() && b.stats.tiled;
     b.stats.direct = b.stats.prepared ? direct_mode() : 0;
     if (profile) { checked(hipEventCreate(&b.start)); checked(hipEventCreate(&b.stop)); checked(hipEventCreate(&b.converted)); }
@@ -543,18 +551,24 @@ DevicePrefill::DevicePrefill(HostWeights weights, RopeTables t, Residency reside
     b.low_bit_weights.prepare(low_bit, b.w, b.queue);
     b.stats.low_bit_matrices = b.low_bit_weights.count();
     b.stats.prepared_bytes += b.low_bit_weights.bytes();
-    if (b.stats.prepared) {
-        const auto prepare = [&](LinearView matrix) {
-            if (matrix.data && !b.prepared.contains(matrix.data)) {
-                auto p = std::make_unique<PreparedLinear>(matrix, b.queue);
-                b.stats.prepared_bytes += p->panels().size();
-                b.prepared.emplace(matrix.data, std::move(p));
-            }
-        };
-        prepare(b.w.head.data ? b.w.head : b.w.embedding); prepare(b.w.ple_model);
-        for (const auto& y : b.w.layer)
-            for (auto matrix : {y.q, y.k, y.v, y.o, y.gate, y.up, y.down, y.ple_gate, y.ple_projection}) prepare(matrix);
+    const auto prepare = [&](LinearView matrix, bool ple = false) {
+        if (ple && packed_ple && packed_f16_supported(matrix)) {
+            ++b.stats.packed_ple_matrices;
+            return;
+        }
+        if (b.stats.prepared && matrix.data && !b.prepared.contains(matrix.data)) {
+            auto p = std::make_unique<PreparedLinear>(matrix, b.queue);
+            b.stats.prepared_bytes += p->panels().size();
+            b.prepared.emplace(matrix.data, std::move(p));
+        }
+    };
+    prepare(b.w.head.data ? b.w.head : b.w.embedding); prepare(b.w.ple_model, true);
+    for (const auto& y : b.w.layer) {
+        for (auto matrix : {y.q, y.k, y.v, y.o, y.gate, y.up, y.down}) prepare(matrix);
+        prepare(y.ple_gate, true); prepare(y.ple_projection, true);
     }
+    if (packed_ple && b.stats.packed_ple_matrices == 0U)
+        throw std::invalid_argument("packed PLE found no supported Q4_K or Q6_K PLE matrices");
     if (linears == Linears::a8)
         for (const auto& y : b.w.layer)
             for (auto matrix : {y.q, y.k, y.v, y.o, y.gate, y.up, y.down, y.ple_gate, y.ple_projection})
@@ -575,7 +589,7 @@ DevicePrefill::DevicePrefill(HostWeights weights, RopeTables t, Residency reside
     b.last_row.resize(std::size_t(c.hidden) * sizeof(float));
     // Engine-visible selector until the profile row lands: the LinearPolicy
     // spec of the WMMA linears (e.g. 'ple_model=fp16;.*=hilo').
-    if (const auto* p = std::getenv("STRIX_G4_PREFILL_LINEAR_POLICY"); p && *p && linears == Linears::wmma)
+    if (const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_LINEAR_POLICY"); p && *p && linears == Linears::wmma)
         set_linear_policy(LinearPolicy::parse(p));
 }
 DevicePrefill::~DevicePrefill() = default;
@@ -645,7 +659,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
     if ((stage_a || stage_b) && (parts.size() != 1 || all_logits || (stage_a && logits) || ps.cut == 0 || ps.cut >= c.layers))
         throw std::invalid_argument("pair prefill runs one stream per pass, stage A without logits, 0 < cut < layers");
     const unsigned first_layer = stage_b ? ps.cut : 0, end_layer = stage_a ? ps.cut : c.layers;
-    static const bool pair_breakdown = [] { const auto* v = std::getenv("STRIX_G4_PAIR_BREAKDOWN"); return v && std::string_view(v) == "1"; }();
+    static const bool pair_breakdown = [] { const auto* v = ::strix::levers::raw("STRIX_G4_PAIR_BREAKDOWN"); return v && std::string_view(v) == "1"; }();
     if ((stage_a || stage_b) && pair_breakdown && !impl_->profile) set_profile(true);
     const double waited_before = ps.wait_ms;
     // PINNED_TAPS: unconsumed taps are never copied; consumed taps and hidden
@@ -767,8 +781,8 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
         const bool side = !b.profile && !stage_b && lever_enabled(lever_side_stream);
         if (side) { b.reserve_exl3(n); b.side_ready(); result.levers |= lever_side_stream; }
         const auto pn = n * c.layers * c.ple_dim;
-        const auto ple_stage = [&] {
-            b.dot("ple_model", w.ple_model, b.residual.as<float>(), b.ple.as<float>(), n);
+        const auto ple_prepared_rows = [&] {
+            b.dot("ple_model", w.ple_model, b.residual.as<float>(), b.ple.as<float>(), n, false, true);
             hipLaunchKernelGGL(scale_ple, dim3((pn + 255U) / 256U), dim3(256), 0, b.queue, b.ple.as<float>(), pn);
             launched();
             gpu::norm(b.ple.as<float>(), w.ple_model_norm, b.ple.as<float>(), n * c.layers, c.ple_dim, b.queue, b.failure.as<unsigned>());
@@ -778,7 +792,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
             if (!b.fuse) b.finite(b.ple, pn);
         };
         bool ple_pending = side, ple_queued = !side;
-        if (!side) ple_stage();
+        if (!side) ple_prepared_rows();
         // Descriptors are immutable for the chunk: upload every layer's reads
         // and the producers' writes once instead of draining the queue before a
         // synchronous upload in each layer. The canonical kernel also reads the
@@ -891,7 +905,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
             if (a.producer == l) {
                 if (side) {
                     b.on_side(b.joined, kv); checked(hipStreamWaitEvent(b.queue, b.joined, 0));
-                    if (!ple_queued) { b.on_side(b.ple_done, ple_stage); ple_queued = true; }
+                    if (!ple_queued) { b.on_side(b.ple_done, ple_prepared_rows); ple_queued = true; }
                 }
                 else kv();
             }
@@ -975,7 +989,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
             }
             });
             b.dot(name + "o", y.o, b.att.as<float>(), b.out.as<float>(), live);
-            if (!ple_queued) { b.fork(); b.on_side(b.ple_done, ple_stage); ple_queued = true; }
+            if (!ple_queued) { b.fork(); b.on_side(b.ple_done, ple_prepared_rows); ple_queued = true; }
             if (ple_pending) { checked(hipStreamWaitEvent(b.queue, b.ple_done, 0)); ple_pending = false; }
             if (!b.add(b.out, y.post_attention_norm, live, {}, y.pre_ffn_norm)) b.norm(b.residual, y.pre_ffn_norm, b.x, live, c.hidden);
             if (b.stats.linears == Linears::exact && b.exl3_ffn(name, y.gate, y.up, y.down, live)) {
@@ -1013,12 +1027,13 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
                 b.dot(name + "down", y.down, b.gate.as<float>(), b.out.as<float>(), live);
             }
             b.add(b.out, y.post_ffn_norm, live);
-            b.dot(name + "ple_gate", y.ple_gate, b.residual.as<float>(), b.gate.as<float>(), live);
+            b.dot(name + "ple_gate", y.ple_gate, b.residual.as<float>(), b.gate.as<float>(), live, false, true);
             hipLaunchKernelGGL(ple_product, dim3((live * c.ple_dim + 255U) / 256U), dim3(256), 0, b.queue, b.gate.as<float>(),
                                b.ple.as<float>(), live * c.ple_dim, c.ple_dim, c.layers, l, b.fused_flag());
             launched();
             if (!b.fuse) b.finite(b.gate, std::size_t(live) * c.ple_dim);
-            b.dot(name + "ple_projection", y.ple_projection, b.gate.as<float>(), b.out.as<float>(), live); x_ready = b.add(b.out, y.post_ple_norm, live, y.scalar, l + 1 < c.layers ? w.layer[l + 1].input_norm : w.final_norm);
+            b.dot(name + "ple_projection", y.ple_projection, b.gate.as<float>(), b.out.as<float>(), live, false, true);
+            x_ready = b.add(b.out, y.post_ple_norm, live, y.scalar, l + 1 < c.layers ? w.layer[l + 1].input_norm : w.final_norm);
             if (want_taps) for (unsigned t = 0; t < 5; ++t) if (tap_layers[t] == l)
                 checked(hipMemcpy2DAsync(b.taps.as<float>() + t * c.hidden, 5ULL * c.hidden * sizeof(float), b.residual.data(),
                                         std::size_t(c.hidden) * sizeof(float), std::size_t(c.hidden) * sizeof(float), live, hipMemcpyDeviceToDevice, b.queue));
@@ -1142,7 +1157,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
 }
 namespace {
 bool defer_head_enabled() {
-    static const bool enabled = [] { const auto* p = std::getenv("STRIX_G4_PREFILL_DEFER_HEAD"); return !p || std::string_view(p) != "0"; }();
+    static const bool enabled = [] { const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_DEFER_HEAD"); return !p || std::string_view(p) != "0"; }();
     return enabled;
 }
 } // namespace
@@ -1172,6 +1187,8 @@ LinearPrecision LinearPolicy::lookup(const std::string& op) const {
 }
 void DevicePrefill::set_linear_policy(const LinearPolicy& policy) {
     auto& b = *impl_;
+    if (b.packed_ple && !policy.empty())
+        throw std::invalid_argument("packed PLE requires the v1 FP16 linear policy");
     bool split = false;
     for (const auto& r : policy.rules) split |= r.mode == LinearPrecision::hilo || r.mode == LinearPrecision::hilo_k128;
     if (split && !b.stats.prepared) throw std::invalid_argument("hilo linear precision needs prepared WMMA panels");

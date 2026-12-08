@@ -1,6 +1,7 @@
 // Host-only tests for the shared prefill grouping rule (several short prompts in one device prefill pass).
 #include "strix/serve/prefill_group.hpp"
 #include "strix/serve/prefill_group_rows.hpp"
+#include "strix/serve/resident_attention_weight_policy.hpp"
 
 #include <array>
 #include <cstdint>
@@ -46,6 +47,33 @@ void resident_refusals() {
     check(std::string_view(prefill_group_refusal(nvfp4)) == "integer-prefill-class",
           "the narrow BF16 proof does not admit an active IU4 operand");
     check(refusal(&PrefillGroupFacts::draft_taps) == "draft-taps", "tap refusal is shared");
+    // Tensor images count only when a prompt pass reads them.
+    check(prompt_group_tensor_rows_invariant({}), "no tensor image: invariant");
+    check(!prompt_group_tensor_rows_invariant({.head_bound = true}), "a row-banded head without a proof refuses");
+    check(prompt_group_tensor_rows_invariant({.head_bound = true, .head_fixed = true}),
+          "a fixed head takes one arithmetic at every height");
+    check(prompt_group_tensor_rows_invariant({.head_bound = true, .head_rows_invariant = true}),
+          "a proven head is invariant");
+    check(!prompt_group_tensor_rows_invariant({.attention_bound = true}),
+          "attention images a prompt pass reads need their own proof");
+    check(prompt_group_tensor_rows_invariant({.attention_bound = true, .attention_prompt_bf16 = true}),
+          "attention images kept off prompt passes (BF16 prompt rows) do not count");
+    check(prompt_group_tensor_rows_invariant({.attention_bound = true, .attention_rows_invariant = true}),
+          "proven attention images are invariant");
+    check(!prompt_group_tensor_rows_invariant({.head_bound = true, .head_fixed = true, .attention_bound = true}),
+          "a fixed head does not prove the attention images");
+    check(!prompt_group_tensor_rows_invariant({.head_bound = true, .attention_bound = true,
+                                               .attention_prompt_bf16 = true}),
+          "BF16 prompt attention does not prove a banded head");
+    check(prompt_group_tensor_rows_invariant({.head_bound = true, .head_fixed = true, .attention_bound = true,
+                                              .attention_prompt_bf16 = true}),
+          "the resident step's CUDA binding (fixed head, E4M3 decode attention) groups prompts");
+    // The policy predicates the Inkling binding reads: E4M3 CUDA attention keeps BF16 prompt rows; a replacing
+    // tensor attention reads its images on prompt passes.
+    constexpr ResidentAttentionWeightPolicy e4m3{.tensor_bound = true, .cuda_e4m3 = true};
+    constexpr ResidentAttentionWeightPolicy replacing{.tensor_bound = true};
+    static_assert(!e4m3.use_tensor(ResidentAppendKind::prefill, 512U) && e4m3.use_tensor(ResidentAppendKind::decode, 1U));
+    static_assert(replacing.use_tensor(ResidentAppendKind::prefill, 512U));
     for (auto field : {&PrefillGroupFacts::iu4, &PrefillGroupFacts::w4a4, &PrefillGroupFacts::a4w4}) {
         check(refusal(field) == "integer-prefill-class", "a bound integer image is refused before execution");
         auto pending = bf16;
@@ -175,6 +203,10 @@ void one_pass_burst() {
     cap.member_rows = 8192U;
     cap.max_rows_per_pass = 8192U;
     cap.max_members_per_pass = 64U;
+    check(cap.decoding_group_rows(128U, 8192U) == 8192U, "decoding group uses the admitted multi-pass row budget");
+    check(cap.decoding_group_rows(128U, 0U) == 0U, "disabled decoding group has no rows");
+    check(cap.decoding_group_rows(128U, 65536U) == cap.rows, "decoding group fits the physical capacity");
+    check(cap.single_pass().decoding_group_rows(128U, 8192U) == 128U, "one pass still shares a slice with decode");
     const auto wide = policy.widened_for_burst(cap);
     check(policy.max_members == 8U && wide.max_members == 64U && wide.max_rows == 8192U && wide.short_rows == 8193U,
           "burst widens members to the certified pass and rows to ONE physical pass");

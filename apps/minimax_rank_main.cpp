@@ -97,14 +97,15 @@
 #include "hip_minimax_dspark.hpp"
 #include "minimax/dspark/minimax_auto.hpp"
 #include "minimax/serve/minimax_tokenizer.hpp"
-#include "strix/spec/pair_round.hpp"
+#include "strix/spec/verify/pair_round.hpp"
 #include "minimax/serve/minimax_device_draft.hpp"
 #include "minimax/serve/minimax_speculation.hpp"
-#include "strix/session/speculation_default.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
 #include "markov_cand.hpp"
 #include "minimax/session/runtime.hpp"
 #include "strix/minimax/session_startup.hpp"
 #include "minimax_ngram.hpp"
+#include "strix/levers.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -229,7 +230,7 @@ bool g_exact_fail = false;
 // The prefill exchange module of this process (stats prints), or null.
 strix::minimax::pfx::Exchanger* g_pfx = nullptr;
 bool state_fnv_on() {
-    const char* v = std::getenv("STRIX_MM_STATE_FNV");
+    const char* v = ::strix::levers::raw("STRIX_MM_STATE_FNV");
     return v == nullptr || v[0] != '0';
 }
 
@@ -404,8 +405,8 @@ std::vector<std::uint32_t> session(mm::Engine& eng, const std::string& name, con
     const auto t0 = Clock::now();
     // STRIX_MM_QUALITY_SELECT=1 with STRIX_MM_QUALITY_OUT=PREFIX: the block ids every sparse prefill batch selected,
     // as PREFIX-<name>-sel-r<rank>.u32 (msa_select_dump.hpp; synchronizes each batch: quality runs only).
-    const char* const qsel = std::getenv("STRIX_MM_QUALITY_SELECT");
-    const char* const qsel_out = std::getenv("STRIX_MM_QUALITY_OUT");
+    const char* const qsel = ::strix::levers::raw("STRIX_MM_QUALITY_SELECT");
+    const char* const qsel_out = ::strix::levers::raw("STRIX_MM_QUALITY_OUT");
     const bool sel_dump = qsel != nullptr && std::strcmp(qsel, "1") == 0 && qsel_out != nullptr && *qsel_out != '\0';
     if (sel_dump)
         strix::minimax::msa::fused::set_select_dump(
@@ -438,7 +439,7 @@ std::vector<std::uint32_t> session(mm::Engine& eng, const std::string& name, con
     }
     // STRIX_MM_QUALITY_OUT=PREFIX: the prefill's head logits (this rank's vocabulary slice) and its last final normed row
     // as raw FP32 files PREFIX-<name>-{logits,row}-r<rank>.f32 (quality comparisons between payload formats).
-    if (const char* qo = std::getenv("STRIX_MM_QUALITY_OUT"); qo != nullptr && *qo != '\0') {
+    if (const char* qo = ::strix::levers::raw("STRIX_MM_QUALITY_OUT"); qo != nullptr && *qo != '\0') {
         const auto lg = eng.last_logits(1);
         const auto rows = eng.prefill_out_rows();
         const std::string base = std::string(qo) + "-" + name + "-";
@@ -451,7 +452,7 @@ std::vector<std::uint32_t> session(mm::Engine& eng, const std::string& name, con
         if (rows.size() >= kHidden) put("row", rows.data() + rows.size() - kHidden, kHidden);
         // STRIX_MM_QUALITY_ROWS=N (default 0): also the head logits of the last N prompt positions (this rank's slice,
         // [N][slice]) as PREFIX-<name>-tf-r<rank>.f32, for teacher-forced per-token KL / NLL / top-1 (mq.py).
-        if (const char* qr = std::getenv("STRIX_MM_QUALITY_ROWS"); qr != nullptr && *qr != '\0') {
+        if (const char* qr = ::strix::levers::raw("STRIX_MM_QUALITY_ROWS"); qr != nullptr && *qr != '\0') {
             const auto tf = eng.prefill_out_logits(std::stoul(qr));
             put("tf", tf.data(), tf.size());
         }
@@ -712,7 +713,7 @@ unsigned markov_cand_env(const char* name, unsigned dflt) {
 // chunks through host memory). Same payload bytes either way -> same picks.
 bool markov_xchg_device() {
     static const bool dev = [] {
-        const char* e = std::getenv("STRIX_MM_MARKOV_XCHG");
+        const char* e = ::strix::levers::raw("STRIX_MM_MARKOV_XCHG");
         const std::string m = e != nullptr && *e != '\0' ? e : "device";
         if (m != "device" && m != "host") throw std::invalid_argument("STRIX_MM_MARKOV_XCHG must be device or host");
         return m == "device";
@@ -722,7 +723,7 @@ bool markov_xchg_device() {
 // STRIX_MM_DSPARK_DESKEW=1 (diagnostic, only with STRIX_MM_DSPARK_PROFILE): an 8-byte peer rendezvous after the head lap so
 // arrival skew between the ranks is reported as 'rendezvous' instead of landing in the first Markov exchange (full and cand alike).
 bool dspark_deskew() {
-    static const bool on = std::getenv("STRIX_MM_DSPARK_DESKEW") != nullptr && std::getenv("STRIX_MM_DSPARK_DESKEW")[0] == '1';
+    static const bool on = ::strix::levers::raw("STRIX_MM_DSPARK_DESKEW") != nullptr && ::strix::levers::raw("STRIX_MM_DSPARK_DESKEW")[0] == '1';
     return on;
 }
 // Defaults ON: the cand form at C 4096 / |H| 8192 with top-C v2 (measured: acceptance unchanged, verify exact).
@@ -731,7 +732,7 @@ bool dspark_deskew() {
 // env > STRIX_MM_BASELINE > default) before any reader runs, so the fallbacks below only matter without apply().
 bool mm_baseline() { return strix::minimax::defaults::baseline([](const char* n) { return std::getenv(n); }); }
 std::string markov_mode() {
-    const char* e = std::getenv("STRIX_MM_MARKOV");
+    const char* e = ::strix::levers::raw("STRIX_MM_MARKOV");
     const std::string m = e != nullptr && *e != '\0' ? e : (mm_baseline() ? "full" : "cand");
     if (m != "full" && m != "cand" && m != "ab") throw std::invalid_argument("STRIX_MM_MARKOV must be full, cand or ab");
     return m;
@@ -770,7 +771,7 @@ struct SpecStats {
     double t_draft = 0, t_verify = 0, t_append = 0, wall = 0;
     double t_fwd = 0, t_head = 0, t_markov = 0, t_conf = 0;  // STRIX_MM_DSPARK_PROFILE=1 (synchronised)
     // markov detail (always; host clock reads at existing syncs only): cand chain-hash exchange; full path steps executed,
-    // their markov_step_host (step incl. its sync) and peer2 + combine (exchange) time
+    // their apply_transition_bias_host (step incl. its sync) and peer2 + combine (exchange) time
     double t_hash = 0, t_fstep = 0, t_fx = 0;
     double t_rdv = 0;  // STRIX_MM_DSPARK_DESKEW=1 (with PROFILE): rendezvous after the head lap, reported apart
     std::uint64_t draft_fnv = 14695981039346656037ULL;  // every cycle's verify inputs (window size + drafted tokens)
@@ -806,7 +807,7 @@ std::vector<std::uint32_t> spec_session(mm::Engine& eng, ds::DeviceDrafter& dd, 
         output.write(reinterpret_cast<const char*>(gen.data()), static_cast<std::streamsize>(gen.size() * 4));
         return gen;
     }
-    const bool dump_y = std::getenv("STRIX_MM_DSPARK_DUMP_Y") != nullptr && eng.rank() == 0;
+    const bool dump_y = ::strix::levers::raw("STRIX_MM_DSPARK_DUMP_Y") != nullptr && eng.rank() == 0;
     std::ofstream ydump;
     if (dump_y) ydump.open(out_dir + "/y-" + name + "-" + std::to_string(steps) + ".f32", std::ios::binary | std::ios::app);
     // auto:legacy = the original SurvivalController + DraftGate; auto:nogate = the window controller alone
@@ -842,19 +843,19 @@ std::vector<std::uint32_t> spec_session(mm::Engine& eng, ds::DeviceDrafter& dd, 
     const auto [v0, vn] = eng.vocab_range();
     SpecStats st;
     const bool use_cand = markov_cand_session();
-    const bool markov_check = std::getenv("STRIX_MM_MARKOV_CHECK") == nullptr || std::getenv("STRIX_MM_MARKOV_CHECK")[0] != '0';
+    const bool markov_check = ::strix::levers::raw("STRIX_MM_MARKOV_CHECK") == nullptr || ::strix::levers::raw("STRIX_MM_MARKOV_CHECK")[0] != '0';
     if (use_cand) ensure_cand(eng, dd);
     const ds::CandMarkov::Stats cs0 = g_cand ? g_cand->stats() : ds::CandMarkov::Stats{};
     std::vector<double> cost(ds::block + 1, 0.0);  // cost[k] = draft (k > 0) + verify of k + 1 rows, measured online
     // auto: window by ds::SurvivalController on measured costs (verify EMA per row count; unmeasured row counts scaled from
     // the measured ones by 1 + 0.12 (R - 1), the measurement slope; draft EMA)
     ds::SurvivalController survival(16);
-    const bool profile = std::getenv("STRIX_MM_DSPARK_PROFILE") != nullptr;
+    const bool profile = ::strix::levers::raw("STRIX_MM_DSPARK_PROFILE") != nullptr;
     const auto lin0 = dd.linear_seconds();  // per-session deltas (the drafter is shared by the sessions of a load)
     const auto app0 = dd.append_linear_seconds();
     // per-cycle trace on rank 0 (gate / controller design on real sequences)
     // (STRIX_MM_DSPARK_TRACE=1; repeated sessions of one prompt and policy append, each starting with its header)
-    std::FILE* trace = eng.rank() == 0 && std::getenv("STRIX_MM_DSPARK_TRACE") != nullptr
+    std::FILE* trace = eng.rank() == 0 && ::strix::levers::raw("STRIX_MM_DSPARK_TRACE") != nullptr
                            ? std::fopen((out_dir + "/trace-" + name + "-" + policy + ".tsv").c_str(), "a")
                            : nullptr;
     if (trace) std::fputs("cycle\tdrafted\tk\taccepted\temitted\tdraft_ms\tverify_ms\tappend_ms\tconf0\tconf1\tconf2\tconf3\tconf4\tconf5\tconf6\td1ok\n", trace);
@@ -978,7 +979,7 @@ std::vector<std::uint32_t> spec_session(mm::Engine& eng, ds::DeviceDrafter& dd, 
             for (std::uint32_t i = 0; i < n_steps && !cand_done; ++i) {
                 prev[i] = t;
                 const auto f0 = Clock::now();
-                const ds::Candidate mine = dd.markov_step_host(t, logits + static_cast<std::size_t>(i) * vn, v0, v0 + vn, nullptr);
+                const ds::Candidate mine = dd.apply_transition_bias_host(t, logits + static_cast<std::size_t>(i) * vn, v0, v0 + vn, nullptr);
                 const auto f1 = Clock::now();
                 const auto theirs = eng.peer2(__builtin_bit_cast(std::uint32_t, mine.value), mine.id);
                 t = ds::combine(mine, ds::Candidate{__builtin_bit_cast(float, theirs[0]), theirs[1]}).id;
@@ -1244,12 +1245,12 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
     const int idx_conc0 = eng.prefill_index_concurrent();
     kv_tile::Arms kv_tiles{kv_tile::kOff, kv_tile::kAuto};
     if (flag == "pfkvtile") {
-        if (const char* value = std::getenv("STRIX_MM_AB_KVTILE"))
+        if (const char* value = ::strix::levers::raw("STRIX_MM_AB_KVTILE"))
             kv_tiles = kv_tile::parse_arms(value, "STRIX_MM_AB_KVTILE");
     }
     int idx_conc_b = 2;
     if (flag == "pfidxconc") {
-        if (const char* value = std::getenv("STRIX_MM_AB_IDXCONC")) {
+        if (const char* value = ::strix::levers::raw("STRIX_MM_AB_IDXCONC")) {
             const std::string mode(value);
             if (mode != "1" && mode != "2") throw std::invalid_argument("STRIX_MM_AB_IDXCONC must be 1 or 2");
             idx_conc_b = mode == "1" ? 1 : 2;
@@ -1259,12 +1260,12 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
     const bool fused_prefill0 = eng.fused_prefill_attention();
     unsigned rework_mode = 1U, rework_base = 0U;
     if (flag == "pfmsarework") {
-        if (const char* mode = std::getenv("STRIX_MM_AB_REWORK")) {
+        if (const char* mode = ::strix::levers::raw("STRIX_MM_AB_REWORK")) {
             if (std::string(mode) != "10" && (std::string(mode).size() != 1 || mode[0] < '1' || mode[0] > '9'))
                 throw std::invalid_argument("STRIX_MM_AB_REWORK must be 1..10");
             rework_mode = std::string(mode) == "10" ? 10U : std::string(mode) == "9" ? 9U : std::string(mode) == "8" ? 8U : std::string(mode) == "7" ? 7U : std::string(mode) == "6" ? 6U : std::string(mode) == "5" ? 5U : std::string(mode) == "4" ? 4U : std::string(mode) == "3" ? 3U : std::string(mode) == "2" ? 2U : 1U;
         }
-        if (const char* base = std::getenv("STRIX_MM_AB_REWORK_BASE")) {
+        if (const char* base = ::strix::levers::raw("STRIX_MM_AB_REWORK_BASE")) {
             const std::string mode = base;
             if (mode != "10" && (mode.size() != 1 || mode[0] < '0' || mode[0] > '9'))
                 throw std::invalid_argument("STRIX_MM_AB_REWORK_BASE must be 0..10");
@@ -1290,8 +1291,8 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
     const FlashArm fb = flag == "pfmsaflash" ? flash_arm("STRIX_MM_AB_FLASH_B", "3") : FlashArm{0U, 0U};
     const unsigned flash0 = eng.prefill_msa_flash(), rg_rows0 = eng.prefill_rg_rows();
     if (flag == "pfmsaflash") std::printf("pfmsaflash arms A=%u r%u B=%u r%u\n", fa.mode, fa.rows, fb.mode, fb.rows);
-    const std::string pipe_on = std::getenv("STRIX_MM_AB_PIPE") != nullptr ? std::getenv("STRIX_MM_AB_PIPE") : "2";  // moepipe B form
-    const char* pipe_env = std::getenv("STRIX_MMX_MOE_PIPE");  // restored after the A/B
+    const std::string pipe_on = ::strix::levers::raw("STRIX_MM_AB_PIPE") != nullptr ? ::strix::levers::raw("STRIX_MM_AB_PIPE") : "2";  // moepipe B form
+    const char* pipe_env = ::strix::levers::raw("STRIX_MMX_MOE_PIPE");  // restored after the A/B
     const std::string moe_pipe0 = pipe_env != nullptr ? pipe_env : "";
     const bool had_moe_pipe = pipe_env != nullptr;
     auto set = [&](bool on) {
@@ -1313,10 +1314,10 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
         else if (flag == "xbpub") eng.set_xb_publish(on);  // on top of the process XB_INPLACE (env)
         else if (flag == "xbilp") eng.set_xb_postilp(on);
         else if (flag == "xbset") {  // a whole flag set: STRIX_MM_AB_XBSET letters w i p u m l (B) vs all six off (A)
-            const char* e = std::getenv("STRIX_MM_AB_XBSET");
+            const char* e = ::strix::levers::raw("STRIX_MM_AB_XBSET");
             const std::string t = e != nullptr ? e : "wim";  // default: the ON-eligible set (X1, X2, X5)
             auto has = [&](char x) { return on && t.find(x) != std::string::npos; };
-            const char* m = std::getenv("STRIX_MM_AB_WARM");
+            const char* m = ::strix::levers::raw("STRIX_MM_AB_WARM");
             eng.set_xb_wait(has('w'));
             eng.set_xb_inplace(has('i'));
             eng.set_xb_prep(has('p'));
@@ -1325,13 +1326,13 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
             eng.set_xb_postilp(has('l'));
         }
         else if (flag == "xbwarm") {  // exchange-wait warm: 0 vs STRIX_MM_AB_WARM MB (default 8)
-            const char* m = std::getenv("STRIX_MM_AB_WARM");
+            const char* m = ::strix::levers::raw("STRIX_MM_AB_WARM");
             eng.set_xb_warm(on ? (m != nullptr ? static_cast<unsigned>(std::strtoul(m, nullptr, 10)) : 8U) : 0U);
         }  // the other xb flags keep the process setting (env)
         else if (flag == "moegrid") setenv("STRIX_MMX_MOE_TIGHT_GRID", on ? "1" : "0", 1);  // MoE v4 grids: 33 slot rows (A) vs 4 N + 1 (B)
         else if (flag == "moepipe") setenv("STRIX_MMX_MOE_PIPE", on ? pipe_on.c_str() : "0", 1);  // routed gate/up + down one launch
         else if (flag == "xbwarmo") {  // MSA-window o_proj warm: 0 vs STRIX_MM_AB_WARM_O MB (default 8)
-            const char* m = std::getenv("STRIX_MM_AB_WARM_O");
+            const char* m = ::strix::levers::raw("STRIX_MM_AB_WARM_O");
             eng.set_xb_warm_o(on ? (m != nullptr ? static_cast<unsigned>(std::strtoul(m, nullptr, 10)) : 8U) : 0U);
         }
         else if (flag == "pfx") eng.set_prefill_xchg(on);
@@ -1345,7 +1346,7 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
             eng.set_prefill_msa_rework(on ? rework_mode : rework_base);
         }
         else if (flag == "pftxuc") {
-            const char* mode = std::getenv("STRIX_MM_PF_INTERLEAVE");
+            const char* mode = ::strix::levers::raw("STRIX_MM_PF_INTERLEAVE");
             if (mode != nullptr && std::string(mode) == "comm")
                 throw std::invalid_argument("--ab pftxuc requires the PFX backend (STRIX_MM_PF_INTERLEAVE != comm)");
             eng.set_prefill_xchg(true);
@@ -1366,13 +1367,13 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
         else if (flag == "pfkvtile") eng.set_prefill_kv_tile(on ? kv_tiles.b : kv_tiles.a);
         else if (flag == "pfrouter") eng.set_prefill_router_batch(on);
         else if (flag == "pfrouterrows") {  // batch router: 8 rows (A) vs STRIX_MM_AB_ROUTER_ROWS (B, default 32 = tiled)
-            const char* e = std::getenv("STRIX_MM_AB_ROUTER_ROWS");
+            const char* e = ::strix::levers::raw("STRIX_MM_AB_ROUTER_ROWS");
             const unsigned rows = e != nullptr ? static_cast<unsigned>(std::strtoul(e, nullptr, 10)) : 32U;
             eng.set_prefill_router_batch(true);
             eng.set_prefill_router_rows(on ? rows : 8U);
         }
         else if (flag == "core8v2") {  // production MT8 (A: process PIPE/core8) vs PIPE 0 + core8 STRIX_MM_AB_CORE8 (B, default 2)
-            const char* e = std::getenv("STRIX_MM_AB_CORE8");
+            const char* e = ::strix::levers::raw("STRIX_MM_AB_CORE8");
             const std::string value = e != nullptr ? e : "2";
             if (value != "1" && value != "2") throw std::invalid_argument("STRIX_MM_AB_CORE8 must be 1 or 2");
             eng.set_prefill_mtfit(1);
@@ -1387,13 +1388,13 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
         else if (flag == "pfil") eng.set_prefill_interleave(on);
         else if (flag == "pfxip") eng.set_prefill_inplace(on);
         else if (flag == "pfpipe") {
-            const char* e = std::getenv("STRIX_MM_AB_PIPE");
+            const char* e = ::strix::levers::raw("STRIX_MM_AB_PIPE");
             const std::string value = e == nullptr ? "2" : e;
             if (value != "1" && value != "2") throw std::invalid_argument("STRIX_MM_AB_PIPE must be 1 or 2");
             eng.set_prefill_pipe(on ? (value == "1" ? 1 : 2) : 0);
         }
         else if (flag == "core8") {
-            const char* e = std::getenv("STRIX_MM_AB_CORE8");
+            const char* e = ::strix::levers::raw("STRIX_MM_AB_CORE8");
             const std::string value = e != nullptr ? e : "1";
             if (value != "1" && value != "2") throw std::invalid_argument("STRIX_MM_AB_CORE8 must be 1 or 2");
             eng.set_prefill_mtfit(1);
@@ -1442,7 +1443,7 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
     const bool xb_w0 = eng.xb_wait(), xb_i0 = eng.xb_inplace(), xb_p0 = eng.xb_prep(), xb_u0 = eng.xb_publish();
     const unsigned xb_m0 = eng.xb_warm(), xb_o0 = eng.xb_warm_o();
     const auto xb_oc0 = eng.xb_warm_o_count();
-    const char* grid_env = std::getenv("STRIX_MMX_MOE_TIGHT_GRID");
+    const char* grid_env = ::strix::levers::raw("STRIX_MMX_MOE_TIGHT_GRID");
     const std::string grid0 = grid_env != nullptr ? grid_env : "";
     const bool xb_l0 = eng.xb_postilp();
     const auto xb_lc0 = eng.xb_postilp_count();
@@ -1451,7 +1452,7 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
     std::vector<double> ttft[2], step_ms[2];
     std::vector<std::uint32_t> first(6);
     std::vector<std::uint64_t> states, outs;  // per arm: K/V/IK state FNV, final-rows FNV (this rank only; never in the cross-rank hash)
-    const bool hash_state = ((flag == "pfattn4" || flag == "pfmsa" || flag == "pfheadless" || flag == "x16fmt" || flag == "pfdensemlp" || flag == "pfflashkeys" || flag == "pfmsaflash" || flag == "pfmsarework" || flag == "mtfit" || flag == "core8" || flag == "pftab" || flag == "pfgufuse" || flag == "pftails" || flag == "pfgpre" || flag == "pfpair" || flag == "pfidx" || flag == "pftxuc" || flag == "pfpipe" || flag == "pfrouter" || flag == "pfrouterrows" || flag == "core8v2" || flag == "pfidxconc" || flag == "pfkvtile" || flag == "pftiled" || flag == "pfall")) || (state_fnv_on() && (flag == "pfx" || flag == "pfil" || flag == "pfxip" || std::getenv("STRIX_MM_AB_STATE") != nullptr));
+    const bool hash_state = ((flag == "pfattn4" || flag == "pfmsa" || flag == "pfheadless" || flag == "x16fmt" || flag == "pfdensemlp" || flag == "pfflashkeys" || flag == "pfmsaflash" || flag == "pfmsarework" || flag == "mtfit" || flag == "core8" || flag == "pftab" || flag == "pfgufuse" || flag == "pftails" || flag == "pfgpre" || flag == "pfpair" || flag == "pfidx" || flag == "pftxuc" || flag == "pfpipe" || flag == "pfrouter" || flag == "pfrouterrows" || flag == "core8v2" || flag == "pfidxconc" || flag == "pfkvtile" || flag == "pftiled" || flag == "pfall")) || (state_fnv_on() && (flag == "pfx" || flag == "pfil" || flag == "pfxip" || ::strix::levers::raw("STRIX_MM_AB_STATE") != nullptr));
     // pfattn4 / pfmsa / pfmsarework / mtfit / core8 / pftab / pfgufuse / pfidx / pftxuc / pfrouter / pfidxconc / pfkvtile / pftiled: A B A B A B A (every B bracketed by two A prefills); the other prefill flags: A B A B A B
     const int prefills = flag == "attn" || flag == "linears" || flag == "xfer" || flag == "idxdec" || flag == "idxconc" || flag == "xbfold" || flag == "xbwait" || flag == "xbinplace" || flag == "xbboth" || flag == "xbprep" || flag == "xbpub" || flag == "xbwarm" || flag == "xbwarmo" || flag == "moegrid" || flag == "moepipe" || flag == "xbilp" || flag == "xbset" ? 1 : (flag == "pfattn4" || flag == "pfmsa" || flag == "pfmsarework" || flag == "mtfit" || flag == "core8" || flag == "pftab" || flag == "pfgufuse" || flag == "pftails" || flag == "pfgpre" || flag == "pfpair" || flag == "pfidx" || flag == "pftxuc" || flag == "pfpipe" || flag == "pfrouter" || flag == "pfrouterrows" || flag == "core8v2" || flag == "pfidxconc" || flag == "pfkvtile" || flag == "pftiled" || flag == "pfall" || flag == "pfi4") ? 7 : 6;  // idxattn: both  // decode-only flags: one prefill, no TTFT cells
     first.resize(static_cast<std::size_t>(prefills));
@@ -1598,7 +1599,7 @@ std::uint64_t ab_flag(mm::Engine& eng, const std::string& flag, const std::vecto
         std::printf("rank %u ab-%s: prep fold %llu layers, self-publish %llu exchanges, warm %llu, post-ilp %llu\n", eng.rank(), flag.c_str(),
                     static_cast<unsigned long long>(eng.xb_prep_count() - xb_pc0), static_cast<unsigned long long>(eng.xb_publish_count() - xb_uc0),
                     static_cast<unsigned long long>(eng.xb_warm_count() - xb_mc0), static_cast<unsigned long long>(eng.xb_postilp_count() - xb_lc0));
-        const char* wo = std::getenv("STRIX_MM_AB_WARM_O");
+        const char* wo = ::strix::levers::raw("STRIX_MM_AB_WARM_O");
         std::printf("rank %u ab-%s: o_proj warms %llu (B = %s MB)\n", eng.rank(), flag.c_str(),
                     static_cast<unsigned long long>(eng.xb_warm_o_count() - xb_oc0), wo != nullptr ? wo : "8");
         const auto c1 = eng.xb_counts();
@@ -1981,23 +1982,23 @@ void xb_check(mm::Engine& eng, const std::string& name, const std::vector<std::u
     const bool w0 = eng.xb_wait(), i0 = eng.xb_inplace(), p0x = eng.xb_prep(), u0 = eng.xb_publish();
     const unsigned m0 = eng.xb_warm();
     const bool l0 = eng.xb_postilp();
-    const char* cw = std::getenv("STRIX_MM_XB_CHECK_WARM");  // MB used by the warm configurations (default 8)
+    const char* cw = ::strix::levers::raw("STRIX_MM_XB_CHECK_WARM");  // MB used by the warm configurations (default 8)
     const unsigned warm_mb = cw != nullptr ? static_cast<unsigned>(std::strtoul(cw, nullptr, 10)) : 8U;
     const unsigned o0 = eng.xb_warm_o();
-    const char* co = std::getenv("STRIX_MM_XB_CHECK_WARM_O");  // MB used by the o_proj warm configurations (default 8)
+    const char* co = ::strix::levers::raw("STRIX_MM_XB_CHECK_WARM_O");  // MB used by the o_proj warm configurations (default 8)
     const unsigned warm_o_mb = co != nullptr ? static_cast<unsigned>(std::strtoul(co, nullptr, 10)) : 8U;
-    const char* grid_env = std::getenv("STRIX_MMX_MOE_TIGHT_GRID");
+    const char* grid_env = ::strix::levers::raw("STRIX_MMX_MOE_TIGHT_GRID");
     const std::string grid0 = grid_env != nullptr ? grid_env : "";
     // Configurations: STRIX_MM_XB_CHECK_SET = comma list of flag sets (w wait, i inplace, p prep, u self-publish, m warm;
     // o o_proj warm, g tight MoE grid, f routed gate/up + down pipeline (form STRIX_MM_XB_CHECK_PIPE, default 2); '-' none; the first one is the reference), e.g. "-,w,i,iu,p,m,ip,wiupm";
     // unset: the 4 (wait, inplace) sets.
-    const std::string pipe_form = std::getenv("STRIX_MM_XB_CHECK_PIPE") != nullptr ? std::getenv("STRIX_MM_XB_CHECK_PIPE") : "2";
-    const char* xpipe_env = std::getenv("STRIX_MMX_MOE_PIPE");
+    const std::string pipe_form = ::strix::levers::raw("STRIX_MM_XB_CHECK_PIPE") != nullptr ? ::strix::levers::raw("STRIX_MM_XB_CHECK_PIPE") : "2";
+    const char* xpipe_env = ::strix::levers::raw("STRIX_MMX_MOE_PIPE");
     const std::string xpipe0 = xpipe_env != nullptr ? xpipe_env : "";
     const bool had_xpipe = xpipe_env != nullptr;
     struct Cfg { std::string label; bool w, i, p, u, m, l, o, g, f; };
     std::vector<Cfg> cfgs;
-    std::string set_list = std::getenv("STRIX_MM_XB_CHECK_SET") != nullptr ? std::getenv("STRIX_MM_XB_CHECK_SET") : "";
+    std::string set_list = ::strix::levers::raw("STRIX_MM_XB_CHECK_SET") != nullptr ? ::strix::levers::raw("STRIX_MM_XB_CHECK_SET") : "";
     const bool legacy = set_list.empty();
     if (legacy) set_list = "-,w,i,wi";
     for (std::size_t pos = 0; pos <= set_list.size();) {
@@ -2087,7 +2088,7 @@ void xb_check(mm::Engine& eng, const std::string& name, const std::vector<std::u
 // route's 16K threshold), slots 1..N-1 = copies of its first P - i positions, then K teacher-forced decode steps of N rows
 // (or ':v' one slot, an N-row verify window per step); this rank's logits of every step must be bitwise equal across arms.
 void sel_check(mm::Engine& eng, const std::string& name, const std::vector<std::uint32_t>& prompt, std::size_t k, unsigned n, bool verify) {
-    const char* lenv = std::getenv("STRIX_MM_SEL_CHECK_LEN");
+    const char* lenv = ::strix::levers::raw("STRIX_MM_SEL_CHECK_LEN");
     const std::size_t want = lenv != nullptr ? std::strtoull(lenv, nullptr, 10) : 17000;
     const std::size_t need = verify ? k * n : k + n;
     const std::size_t P = std::min(want, prompt.size() > need ? prompt.size() - need : 0);
@@ -2150,7 +2151,7 @@ int main(int argc, char** argv) {
         opt.model_dir = argv[1];
         g_auto_model = opt.model_dir;
         const auto auto_cli = strix::minimax::defaults::parse_cli("rank", std::vector<std::string>(argv + 1, argv + argc));
-        g_auto_prior = ds::parse_prior(auto_cli.dspark_prior.empty() ? std::getenv("STRIX_MM_DSPARK_PRIOR") : auto_cli.dspark_prior.c_str());
+        g_auto_prior = ds::parse_prior(auto_cli.dspark_prior.empty() ? ::strix::levers::raw("STRIX_MM_DSPARK_PRIOR") : auto_cli.dspark_prior.c_str());
         opt.rank = static_cast<std::uint32_t>(std::stoul(argv[2]));
         opt.slots = 8;
         const std::string out_dir = argv[4];
@@ -2271,7 +2272,7 @@ int main(int argc, char** argv) {
         strix::dist::Group group;
         group.transport_capabilities = capabilities;
         group.rank = opt.rank;
-        group.world = 2;
+        group.world = opt.world;
         group.plan = 0x4d4d4531ULL;  // "MME1"
         const std::size_t max_bytes = std::max<std::size_t>(std::size_t{opt.max_rows} * kHidden, 256 * 782 * 128) * sizeof(float);
         // STRIX_MM_XFER=load|on: exchange module for decode steps (shares the host transport)
@@ -2289,7 +2290,7 @@ int main(int argc, char** argv) {
             std::printf("rank %u: exchange module %s\n", opt.rank, exchanger->name().c_str());
         }
         // Unset loads the module and enables it on USB4 outside baseline mode.
-        const char* pfx_base = std::getenv("STRIX_MM_BASELINE");
+        const char* pfx_base = ::strix::levers::raw("STRIX_MM_BASELINE");
         const bool pfx_default_on = std::string_view(argv[3]).starts_with("usb4") &&
                                     (pfx_base == nullptr || std::string_view(pfx_base) != "1");
         auto [pfx, pfx_on] = strix::minimax::pfx::open(*transport, opt.rank, opt.max_rows, true, pfx_default_on);
@@ -2297,7 +2298,7 @@ int main(int argc, char** argv) {
             g_pfx = pfx.get();
             std::printf("rank %u: prefill exchange module %s, %s, interleave %s\n", opt.rank, pfx->name().c_str(),
                         pfx_on ? "on" : "loaded (off)",
-                        std::getenv("STRIX_MM_PF_INTERLEAVE") != nullptr && std::getenv("STRIX_MM_PF_INTERLEAVE")[0] == '1' ? "on" : "off");
+                        ::strix::levers::raw("STRIX_MM_PF_INTERLEAVE") != nullptr && ::strix::levers::raw("STRIX_MM_PF_INTERLEAVE")[0] == '1' ? "on" : "off");
         }
         const bool borrow = xfer_load || pfx != nullptr;
         // Keep the host owner alive for both modules even when direct is present.
@@ -2434,7 +2435,7 @@ int main(int argc, char** argv) {
             const auto c1 = s.find(':'), c2 = s.rfind(':');
             const bool prof = s[0] == '@';
             const std::string name = s.substr(prof ? 1 : 0, c1 - (prof ? 1 : 0)), path = s.substr(c1 + 1, c2 - c1 - 1);
-            eng.set_profiling(prof || std::getenv("STRIX_MM_PROFILE") != nullptr);
+            eng.set_profiling(prof || ::strix::levers::raw("STRIX_MM_PROFILE") != nullptr);
             const int steps = std::stoi(s.substr(c2 + 1));
             if (default_draft && steps > 0 && !default_drafter) {
                 default_draft_file = ds::DraftFile::open(dspark_dir, dspark_exl3.empty());
@@ -2559,11 +2560,11 @@ int main(int argc, char** argv) {
                 ds::DeviceDrafter::Options dopt;
                 dopt.capacity = opt.capacity;
                 // drafter attention kernels (1..3 gated bit-identical to 0, 4 / 5 not gated): STRIX_MM_DSPARK_ATTN=0..5 (DeviceDrafter::Options::attn_variant, default 2; 0 = the d4 kernels)
-                if (const char* e = std::getenv("STRIX_MM_DSPARK_ATTN")) dopt.attn_variant = static_cast<std::uint32_t>(std::atoi(e));
+                if (const char* e = ::strix::levers::raw("STRIX_MM_DSPARK_ATTN")) dopt.attn_variant = static_cast<std::uint32_t>(std::atoi(e));
                 drafter = std::make_unique<ds::DeviceDrafter>(draft_file->weights(), dopt);
                 if (!dspark_exl3.empty()) eng.attach_draft_exl3(dspark_exl3, *drafter);
                 for (const std::string& h : dspark_heads) eng.attach_draft_head(h);
-                drafter->set_profile(std::getenv("STRIX_MM_DSPARK_PROFILE") != nullptr);
+                drafter->set_profile(::strix::levers::raw("STRIX_MM_DSPARK_PROFILE") != nullptr);
                 if (markov_mode() != "full") ensure_cand(eng, *drafter);  // prewarm (cand or ab)
                 std::printf("rank %u: dspark %s loaded in %.1f s (%.2f GB device, ring %.0f MB)\n", opt.rank, dspark_dir.c_str(),
                             secs(t0, Clock::now()), static_cast<double>(drafter->weight_bytes()) / 1e9,
@@ -2572,18 +2573,18 @@ int main(int argc, char** argv) {
             }
             const std::string spec_name = sp.substr(0, sp.find(':'));
             const std::size_t spec_index = spec_count[spec_name]++;  // per prompt name: each prompt's sessions run A B A B ...
-            if (std::getenv("STRIX_MM_DRAFT_AB") != nullptr) {  // with STRIX_MM_DRAFT_LIN=load (A = strix_gemv)
+            if (::strix::levers::raw("STRIX_MM_DRAFT_AB") != nullptr) {  // with STRIX_MM_DRAFT_LIN=load (A = strix_gemv)
                 const bool on = spec_index % 2 == 1;
                 eng.set_draft_linears_opt(on);
                 // STRIX_MM_DSPARK_ATTN_B=N: attention follows the same A/B (A = STRIX_MM_DSPARK_ATTN or 2, B = N)
-                if (const char* att = std::getenv("STRIX_MM_DSPARK_ATTN_B")) {
-                    const char* a0 = std::getenv("STRIX_MM_DSPARK_ATTN");
+                if (const char* att = ::strix::levers::raw("STRIX_MM_DSPARK_ATTN_B")) {
+                    const char* a0 = ::strix::levers::raw("STRIX_MM_DSPARK_ATTN");
                     drafter->set_attn_variant(static_cast<std::uint32_t>(std::atoi(on ? att : (a0 ? a0 : "2"))));
                 }
                 std::printf("rank %u: spec %s #%zu drafter %s\n", opt.rank, spec_name.c_str(), spec_index,
                             on ? "B (enqueue_linears_scheduled, attention B)" : "A (strix_gemv, attention A)");
             }
-            if (std::getenv("STRIX_MM_DRAFT_HEAD_AB") != nullptr) {  // with H x --dspark-head: per prompt the spec runs rotate
+            if (::strix::levers::raw("STRIX_MM_DRAFT_HEAD_AB") != nullptr) {  // with H x --dspark-head: per prompt the spec runs rotate
                 const int h = static_cast<int>(spec_index % static_cast<std::size_t>(eng.draft_heads() + 1)) - 1;  // -1 = target
                 eng.set_draft_head(h);
                 std::printf("rank %u: spec %s #%zu head %d (%s)\n", opt.rank, spec_name.c_str(), spec_index, h,
@@ -2653,7 +2654,7 @@ int main(int argc, char** argv) {
             const std::string ppath = b.substr(c0 + 1, c - c0 - 1);
             const auto ref = g_session_tokens.find(ppath);
             std::string name = b.substr(0, c0);
-            const char* wo_env = std::getenv("STRIX_MM_AB_WARM_O");
+            const char* wo_env = ::strix::levers::raw("STRIX_MM_AB_WARM_O");
             const std::string wo0 = wo_env != nullptr ? wo_env : "";
             const bool wo_set = name.rfind("xbwarmo=", 0) == 0;
             if (wo_set) {  // xbwarmo=MB: this run's B value (several sizes in one process); the env is restored below

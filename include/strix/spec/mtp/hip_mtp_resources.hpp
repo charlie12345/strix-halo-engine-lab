@@ -1,10 +1,11 @@
 #pragma once
+#include "strix/spec/verify/device_window_accept.hpp"
 #include <span>
-#include "strix/compiled_mtp_draft_plan.hpp"
+#include "strix/spec/mtp/compiled_mtp_draft_plan.hpp"
 #include "strix/hip_model_residency.hpp"
 #include "strix/hip_runtime_allocator.hpp"
 #include "strix/indexed_attention_workspace.hpp"
-#include "strix/mtp_draft_state_memory.hpp"
+#include "strix/spec/mtp/mtp_draft_state_memory.hpp"
 #include "strix/spec/mtp/hip_mtp_input_fusion.hpp"
 #include <array>
 #include <memory>
@@ -63,6 +64,10 @@ struct MtpNativeContext {
     const MtpNativeTensorViews* tensors=nullptr;
     const HipMtpResources* resources=nullptr;
     std::uint64_t position=0;
+    spec::MtpContinuationRead continuation{};
+    // Stage gate of an armed draft chain (HipMtpDraftHead::armed_halt): every draft-step kernel exits at entry
+    // once the word is non-zero. nullptr outside an armed chain step: the stages run ungated.
+    const std::uint32_t* halt=nullptr;
 };
 // Independent proposal allocations; no SerialSessionContext or target state
 // identity is synthesized. One caller owns progress and keeps metadata stable.
@@ -124,6 +129,10 @@ public:
     void require_idle(bool carry_deferred=false) const;
     void mark_submitted();
     void complete();
+    // The target waits for the event recorded after this copy. The caller
+    // passes the pinned status only after target completion.
+    void enqueue_joined_status(std::uint32_t* pinned_status);
+    void complete_joined(const std::uint32_t* pinned_status);
     // STRIX_MTP_DEVICE_HANDOFF: submitted work stays queued without a host fence; its first-error status
     // (sticky) is read by the next completion on this stream. Only an entry that admits with
     // carry_deferred may enqueue behind it; any other entry (require_idle, admit_native_entry) and

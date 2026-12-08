@@ -78,10 +78,13 @@ public:
 
     // Speculation keeps the full lm_head on both ranks and binds the DSpark tensors on the drafter rank.
     // Plain decode can split the head by vocabulary. The caller owns the stream used by the pair gather.
+    // prompt_e4m3_f16: the explicit E4M3 projection staging (Weights) on this rank's row halves; prompt windows only
+    // (more than 16 rows), so decode and verify rows keep the row sweep. Both ranks agree it (pair::prompt_program).
     TpRank(unsigned rank, const std::string& model, unsigned positions, ::strix::pair::GatherFn gather, hipStream_t stream,
-           bool speculate, bool wide_prefill, bool split_head)
+           bool speculate, bool wide_prefill, bool split_head, bool prompt_e4m3_f16 = false)
         : rank_(rank), stream_(stream), wide_prefill_(wide_prefill), head_split_(split_head),
-          w_(model, tp_checkpoint_read_policy(rank, speculate)) {
+          w_(model, tp_checkpoint_read_policy(rank, speculate), {}, env_flag_default_off("STRIX_DECODED_TILE"), true,
+             prompt_e4m3_f16) {
         set_tp_windows(w_, rank, head_split_);  // before any layer loads: this node uploads only its halves
         const auto residency = ::strix::pair::experts::Residency::by_rates(kFfnExperts, std::array{1.0, 1.0});
         const unsigned rows_cap = wide_prefill_ ? kPrefillRows : kRows;

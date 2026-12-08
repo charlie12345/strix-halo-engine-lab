@@ -39,7 +39,7 @@ constexpr bool check_projection_panels() {
         group.first_panel[2] == 1U + largest_panels && group.first_panel[3] == 3U + largest_panels;
 }
 
-static_assert(check_projection_panels<core::f16_tile_gemm::Q8ProjectionGroup<3>, core::f16_tile_gemm::Q8Projection>());
+static_assert(check_projection_panels<core::f16_tile_gemm::Q8WeightProjectionGroup<3>, core::f16_tile_gemm::Q8WeightProjection>());
 static_assert(
     check_projection_panels<core::f16_tile_gemm::Bf16ProjectionGroup<3>, core::f16_tile_gemm::Bf16Projection>());
 
@@ -147,8 +147,8 @@ void check_projection(std::mt19937& rng) {
                                 core::ResidentRowProjection{matrices[1], second_n, yb.data}};
     const std::array short_group{core::ResidentRowProjection{matrices[0], first_n, sa.data},
                                  core::ResidentRowProjection{matrices[1], second_n, sb.data}};
-    hip_check(core::enqueue_resident_q8_projections<2>(x.data, width, rows, long_group, nullptr), "2048 rows");
-    hip_check(core::enqueue_resident_q8_projections<2>(x.data, width, short_rows, short_group, nullptr), "17 rows");
+    hip_check(core::enqueue_resident_q8_weight_projections<2>(x.data, width, rows, long_group, nullptr), "2048 rows");
+    hip_check(core::enqueue_resident_q8_weight_projections<2>(x.data, width, short_rows, short_group, nullptr), "17 rows");
     hip_check(core::enqueue_resident_q8_rows(matrices[0], first_n, x.data, short_rows, solo.data, nullptr), "solo tile");
     std::vector<float> solo_rows(short_rows * first_n);
     solo.download(solo_rows);

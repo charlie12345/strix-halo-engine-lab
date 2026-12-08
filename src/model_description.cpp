@@ -137,10 +137,17 @@ private:
         std::vector<std::string> path;
         do {
             whitespace(false);
-            const auto begin = position_;
-            while (!end() && key_byte(peek())) ++position_;
-            if (position_ == begin) fail("expected bare key");
-            path.emplace_back(input_.substr(begin, position_ - begin));
+            if (!end() && (peek() == '"' || peek() == '\'')) {
+                // Quoted key (basic or literal string): any name, e.g. a tensor name with dots.
+                auto key = string();
+                if (key.empty()) fail("empty quoted key");
+                path.push_back(std::move(key));
+            } else {
+                const auto begin = position_;
+                while (!end() && key_byte(peek())) ++position_;
+                if (position_ == begin) fail("expected bare key");
+                path.emplace_back(input_.substr(begin, position_ - begin));
+            }
             whitespace(false);
         } while (take('.'));
         return path;

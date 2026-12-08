@@ -1,5 +1,8 @@
 // Diagnostic teacher forcing over the production CUDA engine; no sampling or draft tokens.
 #include "strix/cuda/qwen_options.hpp"
+#include "strix/cuda/qwen_image_prompt.hpp"
+#include "qwen/vision/qwen_image_binding.hpp"
+#include "strix/vision/image_rows_files.hpp"
 #include "strix/device/cuda_enumerator.hpp"
 #include <algorithm>
 #include <cmath>
@@ -30,7 +33,7 @@ template<class T> static void put(std::ofstream& f, T value) {
 int main(int argc, char** argv) {
     try {
         strix::device::bind_cuda_main(argc, argv);
-        if (argc < 9) throw std::invalid_argument("usage: strix-cuda-qwen-logits MODEL TABLES ROPE IDS POSITIONS CAP OUT BLOCK_ROWS [STEP_ROWS=1] [--profile TIER] [--turbo-save-pack PATH] (text uint IDs/positions; positions predict IDS[p+1])");
+        if (argc < 9) throw std::invalid_argument("usage: strix-cuda-qwen-logits MODEL TABLES ROPE IDS POSITIONS CAP OUT BLOCK_ROWS [STEP_ROWS=1] [--profile TIER] [--turbo-save-pack PATH] [--image-rows FILE]... (text uint IDs/positions; positions predict IDS[p+1]; --image-rows: Qwen4 image rows files in prompt order, eager, every position after the last image row)");
         const auto input = ids(argv[4]);
         std::ifstream pf(argv[5]);
         std::vector<std::uint64_t> positions;
@@ -63,8 +66,14 @@ int main(int argc, char** argv) {
         // --turbo-save-pack PATH: write the nvfp4-a8 images of this TURBO onfly load as a converted pack, then exit
         // (strix/weight/formats/nvfp4_a8_pack.hpp; read back by --turbo-weights converted --turbo-weights-pack PATH).
         std::string save_pack;
+        std::vector<std::string> image_rows;  // --image-rows FILE (repeatable): images of the prompt (strix-qwen4-vision encode)
         if (first_option < argc) {
             for (int i = first_option; i < argc; ++i) {
+                if (std::string_view(argv[i]) == "--image-rows") {
+                    if (i + 1 >= argc) throw std::invalid_argument("--image-rows needs a FILE");
+                    image_rows.emplace_back(argv[++i]);
+                    continue;
+                }
                 if (std::string_view(argv[i]) == "--turbo-save-pack") {
                     if (i + 1 >= argc) throw std::invalid_argument("--turbo-save-pack needs a PATH");
                     save_pack = argv[++i];
@@ -97,6 +106,17 @@ int main(int argc, char** argv) {
         output.write(reinterpret_cast<const char*>(input.data()), input.size() * sizeof(input[0]));
         output.write(reinterpret_cast<const char*>(positions.data()), positions.size() * sizeof(positions[0]));
         // Prefix rows before the first selection need no LM head. Every later input is still consumed.
+        // Image rows: the shared image prompt plan bound to the Qwen spec; the prefix run holds every image row.
+        strix::vision::ImagePromptPlan image_plan;
+        if (!image_rows.empty()) {
+            image_plan = strix::vision::plan_image_rows_files(image_rows, input, strix::qwen_vision::qwen4_image_prompt_binding(), cap);
+            const auto& last = image_plan.spans.back();
+            if (positions.front() < last.first + last.count) throw std::invalid_argument("--image-rows: select positions after the last image row");
+            std::cerr << "image prompt: " << image_plan.spans.size() << " images, " << image_plan.image_rows() << " rows, rotary delta "
+                      << image_plan.delta << '\n';
+        }
+        const strix::cuda::qwen_prefill::ScopedImagePrompt image_scope(engine, image_plan, strix::qwen_vision::qwen4_rotary_axis(),
+                                                                       strix::qwen_vision::qwen4_pool_group());
         if (positions.front()) engine.run(input, positions.front(), [](const qp::Piece&) {});
         std::size_t selected = 0;
         for (std::uint64_t p = positions.front(); p <= positions.back();) {

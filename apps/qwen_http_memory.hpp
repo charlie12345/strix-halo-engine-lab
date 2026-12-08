@@ -1,12 +1,14 @@
 #pragma once
+#include "strix/qpf2k_defaults.hpp"
 #include "http_slot_capacity.hpp"
 #include <cstdlib>
 #include "qwen_prompt_organization.hpp"
 #include "strix/indexed_attention_workspace.hpp"
 #include "strix/indexed_attention_state.hpp"
-#include "strix/mtp_payload_geometry.hpp"
+#include "strix/spec/mtp/mtp_payload_geometry.hpp"
 #include "strix/q51_known_rows.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
+#include "strix/levers.hpp"
 
 namespace strix::decode_cli {
 // Tap bytes of one tiled MTP prompt: T rows per buffer plus the held row. The prompt allocates two buffers only
@@ -17,7 +19,7 @@ inline std::uint64_t http_mtp_prompt_tap_bytes(std::uint64_t rows, std::uint64_t
     return prefill_checked_mul(prefill_checked_add(prefill_checked_mul(buffers,rows),1U),width);
 }
 inline bool http_mtp_prompt_tap_double(bool gsq) {
-    const char* pipe=std::getenv("STRIX_PREFILL_PIPE");
+    const char* pipe=::strix::qpf2k::raw("STRIX_PREFILL_PIPE");
     return pipe && (std::strtoul(pipe,nullptr,0)&1U) && !qpf2k::suppressed(qpf2k::Item::pipe,gsq);
 }
 // Geometry bounds for owners built by the MTP bridge/window factory. The primary
@@ -83,7 +85,7 @@ inline HttpServingMemory http_mtp_memory(const Options& o, const ModelContract& 
             if (o.mtp.window_prefix) slot=add(slot,add(mul(mul(16U,saved),model.gdn_layers),8U));
             const auto conv=mul(mul(width,model.ple_conv_kernel_size-1U),model.ngram_size);
             slot=add(slot,add(mul(n,add(conv,mul(mul(model.hidden_size,model.hc_count+1U),4U))),
-                mul(mul(2U,n),PleHashContract::maximum_heads*512U)));
+                mul(mul(2U,n),ple_window_staging_stride(model,o.ple_paged))));
             slot=add(slot,8U<<20U); // known-window shared-expert workspace
             if (!o.mtp.window_prefix) // full checkpoint bounds include alignment
                 slot=add(slot,add(add(state.device_total_bytes,state.host_total_bytes),65536U));

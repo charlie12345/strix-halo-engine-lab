@@ -7,7 +7,7 @@
 // discarded), and a cohort that drafts through it under the live-lane rule emits the ids of one-row decode.
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/phase_program_identity.hpp"
-#include "strix/spec/block_drafter.hpp"
+#include "strix/spec/block/block_drafter.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2298,8 +2298,42 @@ void fixed_kv_generic_phase_programs() {
           "fixed KV generic: no phase program, no co-forward");
 }
 
+void fixed_kv_phase_programs_without_prefill_pick() {
+    FixedKvCohort<GreedyDecoder> solo(std::make_unique<GreedyDecoder>(), 64U, 4U, 3U);
+    auto engine = std::make_unique<GreedyDecoder>();
+    auto* raw = engine.get();
+    FixedKvCohort<GreedyDecoder> step(std::move(engine), 64U, 4U, 3U);
+    step.set_phase_program({.enabled = true});
+    check(step.forward_prompt_rows().phase_programs && !step.prefill_emits_first(),
+          "fixed KV generic: plain prefill binds without changing its first-id contract");
+
+    const std::array<std::uint32_t, 2> prompt{3U, 1U};
+    const std::array<strix::serve::CohortPrompt, 1> prompts{{{1U, prompt, true, 64U, true, 3U}}};
+    const std::array<CohortGroup, 1> anchor{{{0U, 1U}}};
+    const std::array<std::uint32_t, 1> input{5U};
+    std::array<std::uint32_t, 1> solo_top{}, step_top{};
+    const std::array<std::uint32_t, 1> keep{1U};
+    solo.prefill(1U, prompt, true);
+    solo.verify(anchor, input, solo_top);
+    step.verify_with_prompts(prompts, anchor, input, step_top);
+    check(raw->prefilled == std::vector<std::uint32_t>{3U} && solo_top == step_top,
+          "fixed KV generic: plain prompt and anchor use their solo entries");
+    check(throws([&] { (void)step.prefill_top(1U); }), "fixed KV generic: plain prefill publishes no first id");
+    solo.commit(keep);
+    step.commit(keep);
+
+    const std::array<CohortGroup, 1> first_decode{{{1U, 1U}}};
+    const std::array<std::uint32_t, 1> last_prompt{4U};
+    solo.verify(first_decode, last_prompt, solo_top);
+    step.verify(first_decode, last_prompt, step_top);
+    check(solo_top == step_top, "fixed KV generic: the last prompt token still supplies the first decode row");
+    solo.commit(keep);
+    step.commit(keep);
+}
+
 int main() {
     fixed_kv_generic_phase_programs();
+    fixed_kv_phase_programs_without_prefill_pick();
     test_settle_releases_startup_drafter_lanes();
     test_prefill_arena_fence_error();
     test_shared_prefill_arena();

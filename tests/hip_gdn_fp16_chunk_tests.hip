@@ -17,8 +17,10 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "strix/levers.hpp"
 
 #include "row_fixture_stride.hpp"
+#include "ops/recur/gated_delta_projection_tile.hpp"
 #include "ops/recur/gated_delta_window.hpp"
 
 // Production definitions the route uses (copied from hip_gdn_launcher.hip; trees and layout from the shared form).
@@ -39,7 +41,7 @@ __device__ float load_small(const void* values, SmallWeightKind kind, std::uint6
     default: return bf16_to_float(static_cast<const std::uint16_t*>(values)[index]);
     }
 }
-constexpr std::uint32_t kGdnWindowKernel = 4;
+constexpr std::uint32_t kGdnRowSpanKernel = 4;
 
 #include "../src/core/wave_uniform.hpp"
 #include "../src/hip_gdn_fp16_chunk.inc"
@@ -136,9 +138,9 @@ Problem make_problem(std::uint32_t count, std::uint32_t kh, std::uint32_t vh, bo
         if (r < count) for (std::uint32_t h = 0; h < vh; ++h) p.rows[std::size_t{r} * p.g.stride + p.g.gate + h] = -INFINITY;
     for (const auto r : tiny)
         if (r < count) for (std::uint32_t h = 0; h < vh; ++h) p.rows[std::size_t{r} * p.g.stride + p.g.gate + h] = -30.0F;
-    p.weights.resize(p.g.conv * kGdnWindowKernel);
+    p.weights.resize(p.g.conv * kGdnRowSpanKernel);
     for (auto& w : p.weights) w = 0.5F * uni(rng);
-    p.history.resize(p.g.conv * kGdnWindowKernel);
+    p.history.resize(p.g.conv * kGdnRowSpanKernel);
     for (auto& h : p.history) h = bf16_bits(0.7F * normal(rng));
     p.norm.resize(kD);
     for (auto& w : p.norm) w = 1.0F + 0.2F * uni(rng);
@@ -160,7 +162,7 @@ Expect expect(const Problem& p) {
     for (std::uint64_t c = 0; c < g.conv; ++c)
         for (std::uint32_t t = 0; t < T; ++t) {
             float sum = 0.0F;
-            for (std::uint32_t j = 0; j < kGdnWindowKernel; ++j) {
+            for (std::uint32_t j = 0; j < kGdnRowSpanKernel; ++j) {
                 const auto u = static_cast<std::int64_t>(t) - 3 + j;
                 const float x = u < 0 ? from_bits(p.history[c * 4U + 1U + static_cast<unsigned>(u + 3)])
                                       : bf16(p.rows[static_cast<std::size_t>(u) * g.stride + c]);
@@ -253,6 +255,7 @@ struct Device {
         ck(hipMalloc(&x16, h.size() * 2U), "x16");
         ck(hipMemcpy(x16, h.data(), h.size() * 2U, hipMemcpyHostToDevice), "up x16");
     }
+    template <strix::RecurrentStateType State = strix::RecurrentStateType::f32>
     void run(const Problem& p, std::uint32_t first, std::uint32_t count, bool normed) {
         GdnPrefillRows v = view;
         const std::uint64_t xw = p.g.conv + p.g.vw;
@@ -261,9 +264,9 @@ struct Device {
         v.qkv += off; v.z += off; v.beta += off; v.gate += off; v.core += off;
         const auto go = [&]<GdnRecurrentStorage S>() {
             if (normed)
-                launch_gdn_fp16_chunk_conv_fast<S>(v, count, state, history, weights, SmallWeightKind::f32, p.g.kh, p.g.vh, kEps,
+                launch_gdn_fp16_chunk_conv_fast<S, TestNorm, State>(v, count, state, history, weights, SmallWeightKind::f32, p.g.kh, p.g.vh, kEps,
                     nullptr, TestNorm{v, norm, kNormEps}, x, xw, p.g.conv);
-            else launch_gdn_fp16_chunk_conv_fast<S>(v, count, state, history, weights, SmallWeightKind::f32, p.g.kh, p.g.vh, kEps,
+            else launch_gdn_fp16_chunk_conv_fast<S, gdn_fp16_chunk::RawCore, State>(v, count, state, history, weights, SmallWeightKind::f32, p.g.kh, p.g.vh, kEps,
                     nullptr, gdn_fp16_chunk::RawCore{}, x, xw, p.g.conv);
         };
         if (p.vk) go.template operator()<GdnRecurrentStorage::value_key>();
@@ -291,6 +294,28 @@ struct Device {
 int failures = 0;
 void expect_true(bool ok, const std::string& what) {
     if (!ok) { ++failures; std::printf("FAIL %s\n", what.c_str()); }
+}
+void case_bf16_state(const Problem& p) {
+    using strix::attn_core::rstate::bf16_from_f32;
+    constexpr auto state_type = strix::RecurrentStateType::bf16;
+    std::vector<std::uint16_t> encoded(p.state.size());
+    std::transform(p.state.begin(), p.state.end(), encoded.begin(), bf16_from_f32);
+    Device full(p), split(p);
+    full.make_x16(p);
+    split.make_x16(p);
+    const auto bytes = encoded.size() * sizeof(encoded.front());
+    for (auto* device : {&full, &split})
+        ck(hipMemcpy(device->state, encoded.data(), bytes, hipMemcpyHostToDevice), "up BF16 matrix");
+    full.run<state_type>(p, 0U, p.count, true);
+    split.run<state_type>(p, 0U, 64U, true);
+    split.run<state_type>(p, 64U, p.count - 64U, true);
+    const auto f32_digest = Device::digest;
+    const auto a = full.read(p), b = split.read(p);
+    Device::digest = f32_digest;
+    expect_true(std::memcmp(a.rows.data(), b.rows.data(), a.rows.size() * sizeof(float)) == 0 &&
+        std::memcmp(a.state.data(), b.state.data(), bytes) == 0 && a.history == b.history,
+        "BF16 state aligned split preserves output, matrix and convolution bytes");
+    expect_true(std::memcmp(a.state.data(), encoded.data(), bytes) != 0, "BF16 matrix is written");
 }
 struct Err { double maxrel = 0.0, rel_l2 = 0.0; bool finite = true; };
 Err compare(const std::vector<double>& ref, const float* got, std::size_t n, std::size_t pitch_ref, std::size_t pitch_got,
@@ -507,6 +532,30 @@ int time_main() {
     mix(st.data(), st.size());
     std::printf("rows stride_bytes=%llu tight_bytes=%llu hash=%016llx\n", static_cast<unsigned long long>(p.g.stride * 4U),
         static_cast<unsigned long long>(tight * 4U), static_cast<unsigned long long>(h));
+    // Typed recurrent state (RecurrentStateType trait): the BF16-row scan+norm above with the matrix stored as FP32 /
+    // FP16 / BF16, each from the encoded initial state; the hash covers the rows and the stored matrix bytes after the
+    // 23 timed calls (an identity line for an A/B of the scan kernel).
+    const auto typed = [&]<strix::RecurrentStateType State>(const char* name) {
+        using Codec = strix::attn_core::rstate::Codec<State>;
+        using Elem = typename Codec::Elem;
+        std::vector<Elem> matrix(p.state.size());
+        std::transform(p.state.begin(), p.state.end(), matrix.begin(), [](float v) { return Codec::store(v); });
+        ck(hipMemcpy(d.state, matrix.data(), matrix.size() * sizeof(Elem), hipMemcpyHostToDevice), "up typed state");
+        const float ms = median([&] {
+            enqueue_gdn_fp16_chunk_scan<GdnRecurrentStorage::value_key, TestNorm, State>(scratch, d.view, p.count, d.state, conv16,
+                16U, 48U, nullptr, norm);
+        });
+        ck(hipMemcpy(matrix.data(), d.state, matrix.size() * sizeof(Elem), hipMemcpyDeviceToHost), "down typed state");
+        ck(hipMemcpy(out.data(), d.rows, out.size() * 4U, hipMemcpyDeviceToHost), "down rows");
+        h = 1469598103934665603ULL;
+        for (std::uint32_t r = 0; r < p.count; ++r) mix(&out[std::size_t{r} * p.g.stride], tight);
+        const auto* bytes = reinterpret_cast<const unsigned char*>(matrix.data());
+        for (std::size_t i = 0; i < matrix.size() * sizeof(Elem); ++i) { h ^= bytes[i]; h *= 1099511628211ULL; }
+        std::printf("time typed state %s: scan+norm %.3f ms | hash=%016llx\n", name, ms, static_cast<unsigned long long>(h));
+    };
+    typed.template operator()<strix::RecurrentStateType::f32>("f32");
+    typed.template operator()<strix::RecurrentStateType::f16>("f16");
+    typed.template operator()<strix::RecurrentStateType::bf16>("bf16");
     return 0;
 }
 } // namespace
@@ -519,7 +568,7 @@ int main(int argc, char** argv) {
     }
     try {
         std::printf("%s (STRIX_QPF2K_GDN_FP16_CHUNK=%s)\n", gdn_fp16_chunk::identity(),
-            std::getenv("STRIX_QPF2K_GDN_FP16_CHUNK") ? std::getenv("STRIX_QPF2K_GDN_FP16_CHUNK") : "unset");
+            ::strix::levers::raw("STRIX_QPF2K_GDN_FP16_CHUNK") ? ::strix::levers::raw("STRIX_QPF2K_GDN_FP16_CHUNK") : "unset");
         if (argc > 1 && std::string(argv[1]) == "--time") return time_main();
         for (const std::uint32_t t : {1U, 3U, 31U, 32U, 33U, 64U, 100U, 257U})
             case_screen("len " + std::to_string(t) + " 4/12 vk", make_problem(t, 4U, 12U, true, 11U + t));
@@ -535,6 +584,7 @@ int main(int argc, char** argv) {
         case_bitwise("bitwise 16/48 kv", make_problem(300U, 16U, 48U, false, 22U), 128U);
         case_b16("b16 16/48 vk", make_problem(333U, 16U, 48U, true, 23U), 160U);
         case_b16("b16 4/12 kv", make_problem(97U, 4U, 12U, false, 24U), 64U);
+        case_bf16_state(make_problem(97U, 4U, 12U, false, 27U));
         for (const bool vk : {false, true})
             for (const std::uint32_t cut : {1U, 15U, 31U, 33U, 47U, 64U, 100U, 255U})
                 case_open_tail(std::string("open tail 4/12") + (vk ? " vk" : " kv"), make_problem(300U, 4U, 12U, vk, 30U + cut), cut);

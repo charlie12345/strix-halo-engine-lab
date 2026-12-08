@@ -1,6 +1,6 @@
 #pragma once
 
-#include "attn_core/turbo_prefill_rel_attn.hpp"
+#include "attn_core/bf16_relative_bias_prefill.hpp"
 #include "strix/serve/resident_arithmetic.hpp"
 #include "strix/serve/resident_decode_step.hpp"
 
@@ -23,7 +23,7 @@
 #include "strix/serve/resident_window_policy.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/spec/draft/draft_depth.hpp"
-#include "strix/spec/probe_policy.hpp"
+#include "strix/spec/selector/probe_policy.hpp"
 #include "strix/weight/lowbit_pack.hpp"
 #include "strix/weight/resolve.hpp"
 
@@ -55,7 +55,8 @@ inline constexpr serve::ResidentDecodeStepSettings kMiniDecodeStepSettings{
 
 using MiniTensorWeights = profile::TensorW6Weights;
 
-inline MiniTensorWeights mini_tensor_weights(const profile::Resolution& tier, bool hip) {
+inline MiniTensorWeights mini_tensor_weights(const profile::Resolution& tier, bool hip,
+                                             const profile::Lookup& source = {}) {
     namespace formats = model_data::inkling2_mini::weights::tensor_formats;
     using lowprec::tensor_weight;
     const auto incumbent = profile::resolve_tensor_weights(tier,
@@ -63,7 +64,7 @@ inline MiniTensorWeights mini_tensor_weights(const profile::Resolution& tier, bo
         {tensor_weight(hip ? formats::hip::head : formats::cuda::head),
          tensor_weight(hip ? formats::hip::qkvr : formats::cuda::qkvr),
          tensor_weight(hip ? formats::hip::wo : formats::cuda::wo),
-         tensor_weight(hip ? formats::hip::drafter : formats::cuda::drafter)}, hip);
+         tensor_weight(hip ? formats::hip::drafter : formats::cuda::drafter)}, hip, source);
     return profile::apply_tensor_w6(incumbent, tier, kMiniW6Head, kMiniW6Attention, kMiniW6Draft,
         kMiniTensorAttentionSchedule, {kMiniW6TiledAttention, kMiniW6DraftSplitK4, kMiniW6DraftHead, hip, kMiniW6RegisterB});
 }
@@ -265,7 +266,7 @@ inline void apply_mini_lowbit_head(MiniWeightOptions& options, const profile::Re
     if (other_arm && !explicit_arm) return;
     if (other_arm) throw std::invalid_argument("STRIX_INK_LOWBIT_HEAD combines with no other weight arm");
     const weight::RoleStorage pack{policy->target, policy->head_target(), policy->gate_target(), policy->scope};
-    const auto roles = profile::resolve_resident_weight_roles(mini_tensor_weights(tier, hip), pack, !explicit_arm);
+    const auto roles = profile::resolve_resident_weight_roles(mini_tensor_weights(tier, hip, options.tier.env), pack, !explicit_arm);
     if (!roles.has_compact()) {
         std::cerr << "strix-weight-roles/v1 compact " << policy->id.name << " replaced by tensor head/attention roles\n";
         return;
@@ -743,15 +744,16 @@ MiniDecoderLevers configure_mini_decoder(Decoder& decoder, moe_core::grouped_w4a
                                          bool screened_head, unsigned verify_rows, bool route_prune,
                                          unsigned dense_a4w4 = 0U, bool fp8_attention = false,
                                          bool block_scaled_moe_decode = false, bool expert_gemm_turbo = false,
-                                         bool route_ksplit = false) {
+                                         bool route_ksplit = false, bool block_scaled_moe_column = false) {
     decoder.set_route_prune(route_prune);
     decoder.set_expert_gemm_turbo(block_scaled_moe_decode && expert_gemm_turbo);
     if constexpr (requires { decoder.set_route_ksplit(route_ksplit); }) decoder.set_route_ksplit(route_ksplit);
     else if (route_ksplit) throw std::invalid_argument("STRIX_HIP_MOE_ROUTE_KSPLIT: this decoder has no fused router");
-    if (block_scaled_moe_decode && !expert_gemm_turbo) {
+    namespace gemm = moe_core::expert_gemm;
+    if (block_scaled_moe_decode && (!block_scaled_moe_column || gemm::override_from_env() == gemm::Override::fused)) {
         decoder.enable_block_scaled_moe_decode();  // explicit request: a refusal refuses the load
     } else if (block_scaled_moe_decode) {
-        // The TURBO column default (expert_gemm_turbo = the image comes from the column): a device or build without
+        // For the TURBO column default, a device or build without
         // the SM120 image declines it (the decoder already recorded the strix-decline/v1 line) and keeps FAST's MoE.
         try {
             decoder.enable_block_scaled_moe_decode();
@@ -782,7 +784,8 @@ MiniDecoderLevers configure_mini_decoder(Decoder& decoder, const profile::Resolu
                                   mini_screened_head(tier), mini_verify_rows(tier), mini_route_prune(tier),
                                   mini_dense_a4w4(tier), mini_prompt_fp8_attention(tier),
                                   mini_block_scaled_moe_decode(tier, kMiniBuildBackend),
-                                  mini_expert_gemm_turbo(tier), mini_route_ksplit(tier, kMiniBuildBackend));
+                                  mini_expert_gemm_turbo(tier), mini_route_ksplit(tier, kMiniBuildBackend),
+                                  mini_block_scaled_moe_from_column(tier));
 }
 
 // The expert operand class a run on `backend` ("hip", "cuda") executes. The NVFP4 W4A4 classes run on the CUDA backend only
@@ -805,10 +808,20 @@ inline moe_core::grouped_w4a4::Activations admit_mini_moe_w4a4(moe_core::grouped
     return activations;
 }
 
+// The shared expert GEMM switch (STRIX_MOE_EXPERT_GEMM=w4a4, moe_core/expert_gemm_select.hpp) on the HIP backend: the
+// table's body for NVFP4 / MXFP8 banks on RDNA prefill launches is the rotated integer class, under the model's a4_policy
+// recipe (Decoder::set_moe_w4a4 reads the policy when the switch is set). It selects the class wherever the model's own
+// lever (STRIX_INK_MOE_W4A4) resolves to the BF16 tile; a class that lever selects is kept.
+inline bool mini_table_iu4(std::string_view backend) {
+    return backend == "hip" && moe_core::expert_gemm::override_from_env() == moe_core::expert_gemm::Override::w4a4;
+}
 inline moe_core::grouped_w4a4::Activations admit_mini_moe_w4a4(const profile::Resolution& tier, std::string_view backend) {
     if (mini_prompt_fp8_attention(tier) && backend != "cuda")
         throw std::invalid_argument("STRIX_INK_PREFILL_FP8=attn requires CUDA sm120");
-    return admit_mini_moe_w4a4(mini_moe_w4a4_class(tier), backend);
+    const auto selected = mini_moe_w4a4_class(tier);
+    if (selected == moe_core::grouped_w4a4::Activations::bf16 && mini_table_iu4(backend))
+        return admit_mini_moe_w4a4(moe_core::grouped_w4a4::Activations::iu4_rot, backend);
+    return admit_mini_moe_w4a4(selected, backend);
 }
 
 // The charged re-probe episodes this backend's build runs: the model TOML's [drafter.policy.probe_loss] row for it
@@ -996,11 +1009,11 @@ inline bool mini_block_scaled_decode_requested() {
 // and the fingerprint name it. The regime is startup configuration (admitted speculation, configured lanes), never the
 // live width. `route_ok`: no route prune, no integer MoE decode and no grouped decode flag. Returns true when the
 // switch bound the fixed image (the policy's cuda_fixed_grouped fact, ResidentArithmeticPolicy::bound).
-inline bool mini_bind_cuda_fixed_grouped(profile::Resolution& tier, bool cuda, bool grouped_decode_flag,
+inline bool mini_bind_cuda_fixed_grouped(profile::Resolution& tier, bool cuda, bool expert_batch_decode_flag,
                                          serve::ResidentArithmeticPolicy::ServedMoeRegime regime, std::ostream& out) {
     using Policy = serve::ResidentArithmeticPolicy;
     if (!cuda || !profile::includes_fast(tier.profile)) return false;
-    const bool route_ok = !grouped_decode_flag && !mini_route_prune(tier) &&
+    const bool route_ok = !expert_batch_decode_flag && !mini_route_prune(tier) &&
                           mini_integer_selection(tier).decode_moe == MiniIntegerMode::off &&
                           // A block-scaled MoE decode (explicit, review P2, or the TURBO column) keeps its own image:
                           // decline the grouped bind.
@@ -1137,6 +1150,8 @@ inline moe_core::grouped_w4a4::Activations mini_prompt_moe(const MiniWeightOptio
 inline bool mini_prompt_moe_may_select(const MiniWeightOptions& options, std::string_view device,
                                        moe_core::grouped_w4a4::Activations wanted, const MiniPromptExecution& run = {}) {
     if (mini_moe_w4a4_class(profile::resolve(kMiniProfile, options.tier)) == wanted) return true;
+    if (wanted == moe_core::grouped_w4a4::Activations::iu4_rot && mini_table_iu4(run.backend))
+        return true;
     // Probe at the row's effective lower edge (a narrowed band starts above min_context); a row with no usable edge
     // (ladder_min_context 0) selects nothing.
     for (const auto& row : kMiniProfile.ladder) {
@@ -1187,7 +1202,7 @@ inline MiniTensorWeights mini_tensor_weights(const MiniWeightOptions& options, b
     const auto resolved = mini_resolve_decode_weights(options, device, extent, run);
     if (run.promotion != nullptr && run.promotion->known())
         mini_print_promotion_receipt(resolved, profile::Phase::decode);
-    return mini_tensor_weights(resolved, hip);
+    return mini_tensor_weights(resolved, hip, options.tier.env);
 }
 
 inline profile::Entry mini_decode_lowbit_head(MiniWeightOptions& options, std::string_view device,
@@ -1236,7 +1251,7 @@ inline profile::Entry mini_decode_lowbit_head(MiniWeightOptions& options, std::s
     return selected;
 }
 
-// The SP4 gate arm bound by a serve preset (options.preset_gate; turbo-wide binds the head-only sp4t) keeps the measured band of its ladder
+// The SP4 gate arm bound by a serve preset (options.preset_gate; turbo-wide binds it on plain decode) keeps the measured band of its ladder
 // row (kMiniSp4GateDecodeBand: device, decode context, lanes), which the profile never checks for an env-bound value.
 // The command line (prompt + generated positions, one lane) and the server (configured context, configured slots,
 // before the compact one-lane leg) call this one rule on the instance's extent after mini_decode_lowbit_head.

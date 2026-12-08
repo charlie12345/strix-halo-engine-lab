@@ -2,6 +2,8 @@
 
 #include <hip/hip_runtime.h>
 
+#include <type_traits>
+
 #ifndef STRIX_DPP_REDUCE
 #define STRIX_DPP_REDUCE 1
 #endif
@@ -10,6 +12,15 @@
 #endif
 
 namespace strix::hip_wave32_dpp {
+
+// Exchange policy (STRIX_DPP_REDUCE): which instructions the exchanges below use. DppExchange takes the gfx1151 wave32
+// DPP / permlanex16 route, ShuffleExchange the HIP shuffles (ds_bpermute). Both return the same bits for every caller
+// contract below. DefaultExchange is the build's choice (the STRIX_DPP_REDUCE definition): callers that do not name a
+// policy compile exactly as before. A kernel made run-time selectable takes the policy as a template parameter and
+// passes it to every exchange of its body (strix::dpp_reduce_selected() picks the instance at launch).
+struct ShuffleExchange { static constexpr bool dpp = false; };
+struct DppExchange { static constexpr bool dpp = true; };
+using DefaultExchange = std::conditional_t<STRIX_DPP_REDUCE != 0, DppExchange, ShuffleExchange>;
 
 // Shared form of the project-owned lane_xor/lane_down helpers. Exchange bits
 // only: callers retain their original arithmetic and tree order.
@@ -23,12 +34,12 @@ namespace strix::hip_wave32_dpp {
 // FI is false. See AMD's ISA and cross-lane operation descriptions:
 // https://gpuopen.com/learn/amd-gcn-assembly-cross-lane-operations/
 // https://www.amd.com/content/dam/amd/en/documents/radeon-tech-docs/instruction-set-architectures/rdna3-shader-instruction-set-architecture-feb-2023_0.pdf
-template <unsigned D, class T>
+template <unsigned D, class X = DefaultExchange, class T>
 __device__ __forceinline__ T xor32(T value) {
     static_assert(D == 1 || D == 2 || D == 4 || D == 8 || D == 16);
     static_assert(sizeof(T) == sizeof(int) || sizeof(T) == 2 * sizeof(int));
-#if STRIX_DPP_REDUCE && defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1151__)
-    if constexpr (sizeof(T) == sizeof(int)) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1151__)
+    if constexpr (X::dpp && sizeof(T) == sizeof(int)) {
         if (__builtin_amdgcn_wavefrontsize() != 32) return __shfl_xor(value, D, 32);
         int bits;
         __builtin_memcpy(&bits, &value, sizeof(bits));
@@ -56,12 +67,12 @@ __device__ __forceinline__ T xor32(T value) {
 // behavior there. Do not use this helper in an unguarded all-lane tree.
 // Source inactivity is handled identically to xor32. Whole inactive waves,
 // partial blocks do not fetch stale VGPR data; wave64 uses the HIP fallback.
-template <unsigned D, class T>
+template <unsigned D, class X = DefaultExchange, class T>
 __device__ __forceinline__ T down_tree32(T value) {
     static_assert(D == 1 || D == 2 || D == 4 || D == 8 || D == 16);
     static_assert(sizeof(T) == sizeof(int) || sizeof(T) == 2 * sizeof(int));
-#if STRIX_DPP_REDUCE && defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1151__)
-    if constexpr (sizeof(T) == sizeof(int)) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1151__)
+    if constexpr (X::dpp && sizeof(T) == sizeof(int)) {
         if (__builtin_amdgcn_wavefrontsize() != 32) return __shfl_down(value, D, 32);
         int bits;
         __builtin_memcpy(&bits, &value, sizeof(bits));
@@ -88,17 +99,17 @@ __device__ __forceinline__ T down_tree32(T value) {
 // directly in OFF/wave64/FP64/other-ISA builds, without a dispatch tree.
 // On the DPP route each case selects an immediate; no impossible default
 // ds_bpermute path is emitted when a compiler leaves a loop rolled.
-template <class T>
+template <class X = DefaultExchange, class T>
 __device__ __forceinline__ T xor32(T value, unsigned distance) {
-#if STRIX_DPP_REDUCE && defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1151__)
-    if constexpr (sizeof(T) == sizeof(int)) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1151__)
+    if constexpr (X::dpp && sizeof(T) == sizeof(int)) {
         if (__builtin_amdgcn_wavefrontsize() == 32) {
             switch (distance) {
-            case 1: return xor32<1>(value);
-            case 2: return xor32<2>(value);
-            case 4: return xor32<4>(value);
-            case 8: return xor32<8>(value);
-            case 16: return xor32<16>(value);
+            case 1: return xor32<1, X>(value);
+            case 2: return xor32<2, X>(value);
+            case 4: return xor32<4, X>(value);
+            case 8: return xor32<8, X>(value);
+            case 16: return xor32<16, X>(value);
             default: __builtin_unreachable();
             }
         }
@@ -108,21 +119,21 @@ __device__ __forceinline__ T xor32(T value, unsigned distance) {
 }
 
 // Loop counters are usually int: forward them without a sign-conversion warning at every caller.
-template <class T>
+template <class X = DefaultExchange, class T>
 __device__ __forceinline__ T xor32(T value, int distance) {
-    return xor32(value, static_cast<unsigned>(distance));
+    return xor32<X>(value, static_cast<unsigned>(distance));
 }
-template <class T>
+template <class X = DefaultExchange, class T>
 __device__ __forceinline__ T down_tree32(T value, unsigned distance) {
-#if STRIX_DPP_REDUCE && defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1151__)
-    if constexpr (sizeof(T) == sizeof(int)) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1151__)
+    if constexpr (X::dpp && sizeof(T) == sizeof(int)) {
         if (__builtin_amdgcn_wavefrontsize() == 32) {
             switch (distance) {
-            case 1: return down_tree32<1>(value);
-            case 2: return down_tree32<2>(value);
-            case 4: return down_tree32<4>(value);
-            case 8: return down_tree32<8>(value);
-            case 16: return down_tree32<16>(value);
+            case 1: return down_tree32<1, X>(value);
+            case 2: return down_tree32<2, X>(value);
+            case 4: return down_tree32<4, X>(value);
+            case 8: return down_tree32<8, X>(value);
+            case 16: return down_tree32<16, X>(value);
             default: __builtin_unreachable();
             }
         }

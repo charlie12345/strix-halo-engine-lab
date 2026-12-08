@@ -13,7 +13,7 @@
 #include "moe_core/grouped_microscaled_rows.hpp"
 #include "core/work_submission.hpp"
 #include "strix/env_flags.hpp"
-#include "strix/lowprec/grouped_decode.hpp"
+#include "strix/lowprec/expert_batch_decode.hpp"
 
 #include <type_traits>
 #include <utility>
@@ -470,6 +470,12 @@ inline hipError_t launch_tiles(const A& args, hipStream_t stream) {
     }
     if (args.schedule == Schedule::short_wmma) {
         using Operand = decltype(std::declval<typename Binding::Tile>().weights);
+        if constexpr (std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::sp3>>) {
+            // SP3 format trait: the same short program on the SP3 N128 image (register_wmma::launch_short_sp3).
+            if (k64 && args.outputs % core::microscaled_pretile::kWideColumns == 0U &&
+                args.max_tile_rows != 0U && args.max_tile_rows <= kSparseDecodeRows && register_wmma::sparse_device())
+                return register_wmma::launch_short_sp3<Binding>(args, stream);
+        }
         if constexpr (std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::nvfp4>> ||
                       std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::mxfp8>>) {
             if constexpr (!Operand::kNvfp4)
@@ -573,7 +579,8 @@ inline bool admits_image_combine(const DownImageCombineArgs& args) {
 
 template <packed::MatrixFormat Format>
 inline hipError_t launch_image_combine(const DownImageCombineArgs& args, hipStream_t stream) {
-    static_assert(Format == packed::MatrixFormat::nvfp4 || Format == packed::MatrixFormat::mxfp8);
+    static_assert(Format == packed::MatrixFormat::nvfp4 || Format == packed::MatrixFormat::mxfp8 ||
+                  Format == packed::MatrixFormat::sp3);
     if (!fits(args) || !args.image_from || !args.image || !args.nan_seen ||
         reinterpret_cast<std::uintptr_t>(args.image) % alignof(std::uint32_t) != 0U || !admits_image_combine(args))
         return hipErrorInvalidValue;

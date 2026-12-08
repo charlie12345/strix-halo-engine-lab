@@ -1,5 +1,5 @@
 // Native ABI doubles in this translation unit are host control evidence only.
-#include "strix/deepseek41_batch_dspark.hpp"
+#include "strix/deepseek41/dspark/deepseek41_batch_dspark.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "strix/deepseek41_session_cache.hpp"
@@ -320,7 +320,6 @@ void actual_lead(Args a,const Prepare& prepare) {
     Server server;
     config.on_drain=[&]{state.draining.store(true);queue.shutdown();};
     prepare(queue,api,config,imports,session_jobs);
-    std::thread http_thread([]{});
     const bool pair_import_commit=a.pair_import_commit;
     const bool engine_samples=stage==nullptr;  // the serve main's capability word (outside the extracted region)
 #include "ownership.inc"
@@ -328,6 +327,9 @@ void actual_lead(Args a,const Prepare& prepare) {
     bool http_stopped=false;
     native_stop_http=[&]{if(!http_stopped){server.stop();http_stopped=true;}};
 #endif
+    // The actual lead runs the owner through native_run (serve_native_loop in the serve binary); the fixture has no listener.
+    bool native_serving=true;
+    const auto native_run=[&]{runtime.run();};
 #define session_generation fixture_session_generation
 #include "owner.inc"
 #undef session_generation

@@ -1,11 +1,15 @@
 #pragma once
 
+#include "strix/compact_prefill_storage.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include <bit>
 #include <cstdint>
 #include <cstdlib>
+#include <stdexcept>
+#include <string>
 #include <string_view>
+#include "strix/levers.hpp"
 
 namespace strix {
 
@@ -14,9 +18,9 @@ constexpr bool compact_stage_images_requested(const char* value) noexcept {
     return !value || value[0] != '0';
 }
 inline bool compact_stage_images_enabled() {
-    static const bool enabled = compact_stage_images_requested(std::getenv("STRIX_QPF2K_COMPACT_IMAGES")) &&
-        compact_stage_images_requested(std::getenv("STRIX_QPF2K_DEFAULTS")) &&
-        !(std::getenv("STRIX_BASELINE") && std::string_view(std::getenv("STRIX_BASELINE")) == "1");
+    static const bool enabled = compact_stage_images_requested(::strix::levers::raw("STRIX_QPF2K_COMPACT_IMAGES")) &&
+        compact_stage_images_requested(::strix::levers::raw("STRIX_QPF2K_DEFAULTS")) &&
+        !(::strix::levers::raw("STRIX_BASELINE") && std::string_view(::strix::levers::raw("STRIX_BASELINE")) == "1");
     return enabled && !qpf2k::baseline;
 }
 
@@ -32,6 +36,14 @@ inline bool compact_qsa_inputs_enabled() {
             !(baseline && std::string_view(baseline) == "1");
     }();
     return enabled && !qpf2k::baseline;
+}
+// Plan-time admission of the QSA input storage lever (built = this binary's capability; tests pass both values).
+inline CompactPrefillAdmission compact_qsa_inputs_admission(bool built = kCompactPrefillStorage) {
+    return compact_prefill_admission(compact_qsa_inputs_enabled(), built);
+}
+inline void require_compact_qsa_inputs_admitted(CompactPrefillAdmission admission) {
+    if (admission == CompactPrefillAdmission::refused_build)
+        throw std::invalid_argument(std::string("STRIX_QPF2K_COMPACT_INPUTS=1 needs a build with ") + kCompactPrefillStorageOption);
 }
 
 // Store the upper bits of an ALREADY rounded FP32 result. Do not use a hardware

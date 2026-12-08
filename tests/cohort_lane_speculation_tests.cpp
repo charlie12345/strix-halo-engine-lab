@@ -15,15 +15,15 @@
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/cohort_pass_limits.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
-#include "strix/serve/lane_speculation.hpp"
+#include "strix/spec/lane/lane_speculation.hpp"
 #include "strix/serve/mixed_verify.hpp"
 #include "strix/serve/proposal_depth.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/serve/speculation_grant.hpp"
 #include "strix/session/staged_commit_counters.hpp"
-#include "strix/spec/arm_selector.hpp"
-#include "strix/spec/block_setup.hpp"
-#include "strix/spec/greedy_continuation.hpp"
+#include "strix/spec/selector/arm_selector.hpp"
+#include "strix/spec/selector/block_setup.hpp"
+#include "strix/spec/verify/greedy_continuation.hpp"
 #include "strix/spec/lane/block_batch.hpp"
 #include "strix/spec/lane/round_depth.hpp"
 #include "strix/spec/resident_runtime.hpp"
@@ -3547,6 +3547,162 @@ void test_speculation_floor_startup_unquoted(unsigned capacity, bool ragged) {
 // fell back under the old 5 s default. Keep at least 4x headroom.
 static_assert(strix::serve::kChainCalibrationBudgetMs >= 4U * 4780U);
 
+// The acceptance estimator and the verify path read one table (STRIX_SPEC_ADAPTIVE_TABLE). Negative first: a model
+// table {7,2} beside a served round table {7,7} caps the estimator at depth 2 on eight live lanes while verify admits
+// 7 (24 logical rows padded to 32 on the 8-row ladder). The declared default keeps that incumbent cap and only
+// reports the difference; "verify" plans with the admitted table.
+void test_adaptive_table_policy() {
+    namespace sp = strix::spec;
+    const sp::DraftAcceptance fresh;  // prior rate 0.8 = full width
+    {
+        auto declared = sp::resolve_adaptive_draft("auto", true, 8, 49152, {7U, 2U});
+        check(declared.table_receipt() ==
+                  "strix-adaptive-table/v1 source=declared declared=7,2 verify=unbound effective=7,2 "
+                  "differs_from_live=none", "an unbound table reports unbound");
+        declared.bind_verify_table({7U, 7U}, 7U);
+        check(declared.depth(7U, 8U, fresh) == 2U, "declared: C8 estimator capped at the model's 2 under verify 7");
+        check(declared.depth(7U, 1U, fresh) == 7U, "declared: C1 keeps 7");
+        check(declared.tables_differ_from_live() == 2U && declared.table_receipt() ==
+                  "strix-adaptive-table/v1 source=declared declared=7,2 verify=7,7 effective=7,2 differs_from_live=2",
+              "declared: the receipt names the mismatch from two live lanes");
+        auto verify = sp::resolve_adaptive_draft("auto", true, 8, 49152, {7U, 2U}, "verify");
+        verify.bind_verify_table({7U, 7U}, 7U);
+        for (const unsigned live : {1U, 8U, 64U})
+            check(verify.depth(7U, live, fresh) == 7U, "verify: C" + std::to_string(live) + " plans with verify's 7");
+        check(verify.table_receipt() ==
+                  "strix-adaptive-table/v1 source=verify declared=7,2 verify=7,7 effective=7,7 differs_from_live=2",
+              "verify: the effective table is the admitted one");
+    }
+    {
+        // Partial tables and verify limits: an empty verify table is its cap everywhere; entries past the cap are
+        // clamped; the block geometry (block_rows - 1) caps a wider table; room caps the result.
+        auto policy = sp::resolve_adaptive_draft("auto", true, 8, 49152, {7U}, "verify");
+        policy.bind_verify_table({}, 5U);
+        check(policy.verify_by_live == std::vector<std::uint32_t>({5U}) && policy.depth(7U, 64U, fresh) == 5U,
+              "empty verify table = its cap at every width");
+        policy.bind_verify_table({12U, 9U, 3U}, 10U);
+        check(policy.verify_by_live == std::vector<std::uint32_t>({10U, 9U, 3U}), "verify entries clamp to the cap");
+        check(policy.depth(20U, 1U, fresh) == 7U, "block geometry caps a wider verify table");
+        check(policy.depth(20U, 2U, fresh) == 7U && policy.depth(20U, 8U, fresh) == 3U &&
+                  policy.depth(20U, 64U, fresh) == 3U, "the last entry covers every wider width");
+        check(policy.depth(2U, 8U, fresh) == 2U && policy.depth(0U, 8U, fresh) == 0U, "room caps the depth");
+        check(policy.tables_differ_from_live() == 3U, "declared {7} vs verify {10,9,3} differ from C3");
+    }
+    {
+        // A regime-capped verify table (cap_draft_by_live: widths past the regime draft nothing) is a fallback at
+        // C64 under verify, priced in rows; the declared source keeps drafting there.
+        std::vector<std::uint32_t> regime{7U, 7U};
+        strix::serve::cap_draft_by_live(regime, 4U, 7U);
+        auto verify = sp::resolve_adaptive_draft("auto", true, 8, 49152, {7U, 2U}, "verify");
+        verify.bind_verify_table(regime, 7U);
+        sp::AdaptiveDraftLedger ledger;
+        check(verify.depth(7U, 64U, fresh, &ledger) == 0U && ledger.fallbacks == 1U && ledger.fallback_rows == 7U,
+              "verify: C64 past the regime falls back to plain and records the declined rows");
+        auto declared = sp::resolve_adaptive_draft("auto", true, 8, 49152, {7U, 2U});
+        declared.bind_verify_table(regime, 7U);
+        check(declared.depth(7U, 64U, fresh) == 2U, "declared: C64 keeps the model's cap");
+    }
+    {
+        // The probe price: at poor acceptance the estimator holds one proposal below a wider cap.
+        auto policy = sp::resolve_adaptive_draft("auto", true, 8, 49152, {7U, 7U});
+        sp::DraftAcceptance poor;
+        for (int i = 0; i < 32; ++i) poor.observe(7U, 0U);
+        sp::AdaptiveDraftLedger ledger;
+        check(policy.verify_rows(8U, 8U, poor, &ledger) == 2U, "poor acceptance verifies anchor + one probe");
+        check(policy.depth(1U, 8U, poor, &ledger) == 1U, "a room of one is not a probe");
+        check(ledger.rounds == 2U && ledger.probes == 1U && ledger.trimmed == 1U && ledger.trimmed_rows == 6U,
+              "the ledger counts the probe and the trimmed rows");
+        check(ledger.line() == "strix-adaptive-ledger/v1 rounds=2 trimmed=1 trimmed_rows=6 probes=1 probe_rows=1 "
+                               "fallbacks=0 fallback_rows=0", "ledger line");
+    }
+    {
+        // Overrides: empty and declared are the incumbent; an unknown value is an error on every tier; EXACT and
+        // off run no policy, so binding is inert and the receipt says off.
+        check(sp::resolve_adaptive_table_source("") == sp::AdaptiveTableSource::declared &&
+                  sp::resolve_adaptive_table_source("declared") == sp::AdaptiveTableSource::declared &&
+                  sp::resolve_adaptive_table_source("verify") == sp::AdaptiveTableSource::verify,
+              "table source values");
+        for (const bool fast : {true, false}) {
+            bool threw = false;
+            try { (void)sp::resolve_adaptive_draft("auto", fast, 8, 49152, {7U, 2U}, "served"); }
+            catch (const std::invalid_argument&) { threw = true; }
+            check(threw, "an unknown table source is an error");
+        }
+        auto exact = sp::resolve_adaptive_draft("auto", false, 8, 49152, {7U, 2U}, "verify");
+        exact.bind_verify_table({7U, 7U}, 7U);
+        check(!exact.enabled() && !exact.verify_bound && exact.depth(7U, 8U, fresh) == 7U &&
+                  exact.table_receipt() == "strix-adaptive-table/v1 effective=off", "EXACT: no policy, binding inert");
+        auto off = sp::resolve_adaptive_draft("off", true, 8, 49152, {7U, 2U}, "verify");
+        off.bind_verify_table({7U, 7U}, 7U);
+        check(!off.enabled() && off.depth(7U, 8U, fresh) == 7U, "off: binding inert");
+    }
+}
+
+// The decoder binds the table its own verify path admits: the round table when lanes verify in rounds, the lane
+// speculator's table otherwise; the declared default keeps the incumbent cap. Widths 1, 8 and 64 finish with the
+// target-greedy IDs under both sources.
+void test_adaptive_table_decoder() {
+    {
+        auto config = batch_config(4U);
+        config.max_draft_by_live = {3U, 3U};
+        config.lane_speculation.max_draft_by_live = {2U};
+        config.lane_speculation.adaptive_draft = spec::resolve_adaptive_draft("auto", true, 8, 49152, {3U, 1U});
+        auto lanes_only = config;
+        lanes_only.lane_speculation.batch_verify = false;
+        bind_adaptive_verify_table(config);
+        bind_adaptive_verify_table(lanes_only);
+        check(config.lane_speculation.adaptive_draft.verify_by_live == std::vector<std::uint32_t>({3U, 3U}),
+              "rounds bind the round table");
+        check(lanes_only.lane_speculation.adaptive_draft.verify_by_live == std::vector<std::uint32_t>({2U}),
+              "lanes bind the lane table");
+        check(config.lane_speculation.adaptive_draft.max_by_live == std::vector<std::uint32_t>({3U, 1U}),
+              "the declared default keeps the model's cap");
+    }
+    for (const unsigned width : {1U, 8U, 64U}) {
+        std::vector<std::vector<std::uint32_t>> ids[2];
+        for (const int verify_source : {0, 1}) {
+            SpecBackend engine(width, false, false);
+            engine.native_drafts = true;
+            engine.physical_rows = engine.mixed_rows = 16U;
+            engine.split_rows = width * 3U;
+            auto config = batch_config(4U);
+            config.lane_speculation.verify_pass = MixedVerifyPass::prefer_single;
+            config.lane_speculation.cost_policy = LaneCostPolicy::measured;
+            config.lane_speculation.round_proposer = true;
+            config.lane_speculation.adaptive_draft = spec::resolve_adaptive_draft(
+                "auto", true, 8, 49152, {3U, 1U}, verify_source != 0 ? "verify" : "declared");
+            CohortDecoder decoder(engine, config);
+            decoder.set_fake_clock(0.01);
+            engine.measured_decoder = &decoder;
+            const auto label = std::string("adaptive table ") + (verify_source != 0 ? "verify" : "declared") + " C" +
+                std::to_string(width);
+            const auto& bound = decoder.adaptive_draft_policy();
+            check(bound.verify_bound && bound.verify_by_live == std::vector<std::uint32_t>({3U}),
+                  label + ": the decoder binds its round table");
+            check(bound.max_by_live == (verify_source != 0 ? std::vector<std::uint32_t>({3U})
+                                                           : std::vector<std::uint32_t>({3U, 1U})),
+                  label + ": effective table by source");
+            for (unsigned lane = 0U; lane < width; ++lane)
+                decoder.submit(request(lane + 1U, {3U, lane % kVocab, 1U}, 48U));
+            decoder.run();
+            auto results = decoder.take_finished();
+            check(results.size() == width, label + ": every request completed");
+            std::ranges::sort(results, {}, [](const auto& result) { return result.id; });
+            for (const auto& result : results) {
+                const auto lane = static_cast<unsigned>(result.id - 1U);
+                check(result.error.empty() && result.ids == solo(request(result.id, {3U, lane % kVocab, 1U}, 48U)),
+                      label + ": target-greedy output");
+                ids[verify_source].push_back(result.ids);
+            }
+            const auto& ledger = decoder.adaptive_draft_ledger();
+            check(ledger.trimmed_rows <= ledger.rounds * 3U && ledger.probes <= ledger.rounds,
+                  label + ": ledger bounded by its rounds");
+            engine.measured_decoder = nullptr;
+        }
+        check(ids[0] == ids[1], "adaptive table C" + std::to_string(width) + ": same IDs under both sources");
+    }
+}
+
 void test_adaptive_draft_rounds() {
     const ScopedEnv floor_off("STRIX_SERVE_SPEC_FLOOR", "0");
     const ScopedEnv fixed_plan("STRIX_SERVE_FIXED_COHORT_PLAN", "1");
@@ -3575,6 +3731,11 @@ void test_adaptive_draft_rounds() {
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--adaptive-draft") {
         test_adaptive_draft_rounds();
+        return failures != 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--adaptive-table") {
+        test_adaptive_table_policy();
+        test_adaptive_table_decoder();
         return failures != 0;
     }
     test_speculation_floor_resolver();

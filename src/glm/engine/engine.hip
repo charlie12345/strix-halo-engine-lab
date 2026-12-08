@@ -1,4 +1,6 @@
 #include "engine_impl.hpp"
+#include "core/hc_prompt_wmma.hpp"
+#include "strix/levers.hpp"
 
 namespace strix::glm::engine {
 
@@ -49,7 +51,7 @@ __global__ void stage_copy_kernel(const float4* __restrict__ src, float4* __rest
 // stream only gets between the long prefill kernels. Same p0 + p1 adds in rank order, same bits.
 bool pf_staged_enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("STRIX_GLM_PF_STAGED");
+        const char* v = ::strix::levers::raw("STRIX_GLM_PF_STAGED");
         if (v == nullptr || *v == '\0') return true;
         const std::string s(v);
         if (s != "0" && s != "1") throw std::invalid_argument("STRIX_GLM_PF_STAGED must be 0 or 1");
@@ -456,48 +458,59 @@ std::atomic<int> g_xb_publish{-1};
 }  // namespace
 void set_decode_producer_publish(int mode) { g_xb_publish.store(mode, std::memory_order_relaxed); }
 
-Engine::Impl::Impl(Options o, dist::Communicator* c) : opt(std::move(o)), comm(c), pack(opt.model_dir), lib(pack, opt.raw_linears) {
-    const char* shard_env = std::getenv("STRIX_GLM_KV_SHARD");
+Engine::Impl::Impl(Options o, dist::Communicator* c, const pair::TpBinding* stage)
+    : opt([&] {
+          if (stage) {
+              pair::check_tp_stage(*stage, kLayers, reference_world);
+              if (o.layers != kLayers || o.mtp || o.spec || o.external_exchange || c == nullptr)
+                  throw std::invalid_argument("GLM grouped decode requires the full model plan, an internal pair and MTP/spec off");
+              o.rank = stage->rank;
+              o.world = stage->world;
+          }
+          return std::move(o);
+      }()),
+      resident(stage ? *stage : pair::TpBinding{opt.rank, opt.world, 0, opt.layers, false, true}),
+      comm(c), pack(opt.model_dir), lib(pack, opt.raw_linears) {
+    const char* shard_env = ::strix::levers::raw("STRIX_GLM_KV_SHARD");
     const std::string shard_policy = shard_env == nullptr ? "0" : shard_env;
     if (shard_policy != "0" && shard_policy != "1" && shard_policy != "auto")
         throw std::invalid_argument("STRIX_GLM_KV_SHARD must be 0, 1 or auto");
     kv_shard_auto = shard_policy == "auto";
     const bool shard_requested = shard_policy == "1";
     if (shard_requested || kv_shard_auto) {
-        if (opt.world != 2 || opt.rank > 1 || opt.slots != 1 || opt.spec || opt.mtp ||
+        if (resident.grouped || opt.world != 2 || opt.rank > 1 || opt.slots != 1 || opt.spec || opt.mtp ||
             opt.external_exchange || c == nullptr || opt.pf_pipeline != 1)
             throw std::invalid_argument("STRIX_GLM_KV_SHARD: draft TP2 plain decode only; requires communicator, one slot, MTP/spec OFF, pipeline 1");
         (void)kvshard::storage_tokens(opt.capacity);
         if (shard_requested) kv_shard = std::make_unique<KvShard>(*c, opt.rank);
     }
-    opt.pf_pipeline = xfer::prefill_pipeline(opt.pf_pipeline, std::getenv("STRIX_GLM_PF_PIPELINE"));
+    opt.pf_pipeline = xfer::prefill_pipeline(opt.pf_pipeline, ::strix::levers::raw("STRIX_GLM_PF_PIPELINE"));
     if ((kv_shard || kv_shard_auto) && opt.pf_pipeline != 1) throw std::invalid_argument("kvshard: prefill pipeline 1 required");
     // STRIX_GLM_PF_SEQPAR: auto (default) | 1 | 0. auto = on for ordinary TP2 replicated attention ownership,
     // off (declined, legacy path) for TP1, external exchange or any KV-shard policy; 1 refuses those cases.
-    const char* seqpar_env = std::getenv("STRIX_GLM_PF_SEQPAR");
-    const std::string seqpar_policy = seqpar_env == nullptr ? "auto" : seqpar_env;
-    if (seqpar_policy != "0" && seqpar_policy != "1" && seqpar_policy != "auto")
-        throw std::invalid_argument("STRIX_GLM_PF_SEQPAR must be 0, 1 or auto");
+    const auto seqpar_mode = profile::resolve_pair_collective(kOwnerNorm, true, false);
     const bool seqpar_eligible = opt.world == 2 && opt.rank <= 1 && c != nullptr && !opt.external_exchange &&
                                  !kv_shard && !kv_shard_auto;
-    if (seqpar_policy == "1" && !seqpar_eligible)
-        throw std::invalid_argument("glm seqpar: requires TP2 communicator and ordinary attention cache ownership");
-    pf_seqpar = seqpar_policy == "1" || (seqpar_policy == "auto" && seqpar_eligible);
-    pf_seqpar_auto_eligible = seqpar_policy == "auto" && seqpar_eligible;
-    if (const char* value = std::getenv("STRIX_GLM_PF_STREAMS")) pf_streams = xfer::seqpar_compute_streams(value);
+    pf_seqpar = profile::admit_pair_collective(seqpar_mode, seqpar_eligible,
+        "glm seqpar: requires TP2 communicator and ordinary attention cache ownership");
+    pf_seqpar_auto_eligible = seqpar_mode == profile::PairCollectiveMode::automatic && seqpar_eligible;
+    if (const char* value = ::strix::levers::raw("STRIX_GLM_PF_STREAMS")) pf_streams = xfer::seqpar_compute_streams(value);
     if (pf_streams == 1 && !pf_seqpar)
         throw std::invalid_argument("STRIX_GLM_PF_STREAMS=1 requires seqpar TP2 prefill");
-    if (seqpar_policy == "auto" && !seqpar_eligible && opt.world == 2)
+    if (seqpar_mode == profile::PairCollectiveMode::automatic && !seqpar_eligible && opt.world == 2)
         std::fprintf(stderr, "glm prefill seqpar auto declined: %s; legacy path\n",
                      kv_shard || kv_shard_auto ? "kv-shard policy" : opt.external_exchange ? "external exchange" : "no TP2 communicator");
-    if (opt.world != 1 && opt.world != 2) throw std::invalid_argument("world must be 1 or 2");
+    if (opt.world != 1 && opt.world != reference_world) throw std::invalid_argument("world must be 1 or the reference TP width");
+    if (opt.rank >= opt.world || (opt.world == reference_world && comm &&
+                                  (comm->group().world != opt.world || comm->group().rank != opt.rank)))
+        throw std::invalid_argument("GLM needs a matching TP rank and communicator");
     // STRIX_GLM_LOAD_TEST=1: one rank's slice loaded without a peer (load timing only; any forward throws).
-    load_test = opt.world == 2 && comm == nullptr && std::getenv("STRIX_GLM_LOAD_TEST") != nullptr &&
-                std::string(std::getenv("STRIX_GLM_LOAD_TEST")) == "1";
+    load_test = opt.world == 2 && comm == nullptr && ::strix::levers::raw("STRIX_GLM_LOAD_TEST") != nullptr &&
+                std::string(::strix::levers::raw("STRIX_GLM_LOAD_TEST")) == "1";
     if (opt.world == 2 && comm == nullptr && !load_test && !opt.external_exchange)
         throw std::invalid_argument("world 2 needs a communicator (or Options::external_exchange + set_exchange)");
     if (opt.capacity % kKpool != 0) throw std::invalid_argument("capacity must be a multiple of 4");
-    if (const char* env = std::getenv("STRIX_GLM_IDENTITY")) {
+    if (const char* env = ::strix::levers::raw("STRIX_GLM_IDENTITY")) {
         const std::string mode(env);
         if (mode == "r1") identity = IdentityMode::kR1;
         else if (mode == "r1b") identity = IdentityMode::kR1b;
@@ -513,7 +526,7 @@ Engine::Impl::Impl(Options o, dist::Communicator* c) : opt(std::move(o)), comm(c
     dense_i = kDenseI / opt.world;
     vocab_n = kVocab / opt.world;
     vocab0 = opt.rank * vocab_n;
-    const char* attn_env = std::getenv("STRIX_GLM_ATTN");
+    const char* attn_env = ::strix::levers::raw("STRIX_GLM_ATTN");
     if ((kv_shard || kv_shard_auto) && attn_env != nullptr && std::string(attn_env) == "ref")
         throw std::invalid_argument("kvshard: fast attention seam required");
     if (attn_env != nullptr && std::string(attn_env) == "ref") attn = std::make_shared<DefaultAttn>(scr);
@@ -532,7 +545,7 @@ Engine::Impl::Impl(Options o, dist::Communicator* c) : opt(std::move(o)), comm(c
         const char* why = nullptr;
         if (!moe_fast) why = "needs --world 2 and the MoE kernels (STRIX_GLM_MOE=ref refused)";
         else if (!glm::pf::exact_moe::iu4::built() || !moe::fast_i4_built()) why = "this build has no IU4 / W4A16 core (shared stored INT4 core)";
-        else if (std::getenv("STRIX_GLM_PF_IU4") != nullptr && std::string(std::getenv("STRIX_GLM_PF_IU4")) == "1")
+        else if (::strix::levers::raw("STRIX_GLM_PF_IU4") != nullptr && std::string(::strix::levers::raw("STRIX_GLM_PF_IU4")) == "1")
             why = "replaces STRIX_GLM_PF_IU4=1 (the duplicate-copy opt-in): unset it";
         else if (kv_shard || kv_shard_auto) why = "is not qualified with STRIX_GLM_KV_SHARD";
         if (why) throw std::invalid_argument(std::string("STRIX_GLM_MODEL_FORMAT=fast_i4 ") + why);
@@ -545,7 +558,7 @@ Engine::Impl::Impl(Options o, dist::Communicator* c) : opt(std::move(o)), comm(c
           : opt.external_exchange   ? std::shared_ptr<Exchange>(std::make_shared<MissingExchange>())
                                     : std::shared_ptr<Exchange>(std::make_shared<CommExchange>(*comm, opt.rank, std::max(8U, opt.exchange_rows ? opt.exchange_rows : opt.max_rows)));  // decode / verify calls carry up to 8 rows
     fallback_xch = xch;
-    if (const char* v = std::getenv("STRIX_GLM_DECODE_XCH"); v != nullptr) {
+    if (const char* v = ::strix::levers::raw("STRIX_GLM_DECODE_XCH"); v != nullptr) {
         const std::string kind(v);
         if (kind != "comm" && kind != "xfer") throw std::invalid_argument("STRIX_GLM_DECODE_XCH must be comm or xfer");
         opt.decode_xfer = kind == "xfer";
@@ -592,6 +605,59 @@ void Engine::Impl::load_hc(LayerW& w, unsigned l) {
     }
 }
 
+// STRIX_GLM_PF_HC_BANK=1: narrow every mHC site's FP32 fn once into a resident FP16 image for the explicit prompt mHC
+// WMMA projection (the FP32 fn stay; same operands and bits as the per-CTA narrowing). Admitted after the planned load
+// against the free device memory like the other later owners; any decline keeps the per-CTA narrowing source.
+void Engine::Impl::bind_hc_bank() {
+    namespace cb = strix::hc::coeff_bank;
+    if (!opt.prefill_hc_bank) return;
+    constexpr std::uint64_t elements = std::uint64_t{kHcMix} * kHc * kHidden;
+    std::vector<cb::Source> sources;
+    for (const auto& lw : layers) {
+        if (lw.mtp) continue;
+        for (const HcSite* h : {&lw.hc_attn, &lw.hc_ffn})
+            if (h->fn != nullptr) sources.push_back({h->fn, elements});
+    }
+    const auto t0 = Clock::now();
+    const cb::Plan plan = cb::plan(sources);
+    std::size_t free_bytes = 0, total_bytes = 0;
+    if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess) {
+        (void)hipGetLastError();
+        free_bytes = 0;
+    }
+    cb::Outcome outcome = cb::admit(true, opt.prefill_hc_wmma, plan, free_bytes);
+    if (outcome == cb::Outcome::on && hipMalloc(&hc_bank_arena.ptr, plan.bytes) != hipSuccess) {
+        (void)hipGetLastError();
+        hc_bank_arena.ptr = nullptr;
+        outcome = cb::Outcome::allocation;
+    }
+    if (outcome != cb::Outcome::on) {
+        std::printf("rank %u: prefill mHC bank %s (sites %zu, %llu bytes; %s)\n", opt.rank, cb::outcome_text(outcome).data(),
+                    sources.size(), static_cast<unsigned long long>(plan.bytes), plan.ok() ? "fp32 narrowing kept" : plan.error.c_str());
+        std::fflush(stdout);
+        return;
+    }
+    hc_bank.prepare(plan, hc_bank_arena.ptr, [&](const void* f32, void* f16, std::uint64_t n) {
+        core::hc::prompt_wmma::narrow_bank(static_cast<const float*>(f32), static_cast<std::uint16_t*>(f16), n, stream);
+        hip_ok(hipGetLastError(), "glm hc bank narrow");
+    });
+    hip_ok(hipStreamSynchronize(stream), "glm hc bank sync");
+    std::size_t bound = 0;
+    for (auto& lw : layers) {
+        if (lw.mtp) continue;
+        for (HcSite* h : {&lw.hc_attn, &lw.hc_ffn}) {
+            h->fn16 = h->fn != nullptr ? hc_bank.find(h->fn, elements) : nullptr;
+            if (h->fn != nullptr && h->fn16 == nullptr) throw std::logic_error("glm hc bank: a planned site has no slot");
+            bound += h->fn16 != nullptr ? 1U : 0U;
+        }
+    }
+    std::printf("rank %u: prefill mHC bank on (%s; sites %zu, slots %zu, %llu bytes resident, fp32 %llu bytes kept, setup %.2f ms)\n",
+                opt.rank, cb::kResidencyIdentity.data(), bound, hc_bank.slots(), static_cast<unsigned long long>(hc_bank.bytes()),
+                static_cast<unsigned long long>(plan.source_bytes),
+                std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    std::fflush(stdout);
+}
+
 // STRIX_GLM_DECODE_SP4: place this rank's slices of the transcoded SP4 pack beside the trellis image and bind them to the
 // attention linears. Declines to the trellis incumbent, with a receipt line, whenever the pack is absent, not the pinned
 // one, lacks a tensor in the expected geometry or the device has no room for it; nothing is half bound. Runs after the
@@ -610,7 +676,7 @@ void Engine::Impl::bind_sp4_decode() {
     const char* pin_env = strix::envcfg::text("STRIX_GLM_SP4_PACK_ID");
     const std::string pin = pin_env != nullptr ? pin_env : "";
     // The shared rank-pack rule (strix/weight/sp4_rank_pack.hpp): this rank's needs, the pack facts, one decision.
-    const auto needs = sa::needs(want, opt.rank, d, kP);
+    const auto needs = sa::needs(want, opt.rank, d, kP, resident.layer_begin, resident.layer_end);
     w::LowbitPack pk;
     std::error_code ec;
     const bool exists = std::filesystem::exists(path, ec);
@@ -656,7 +722,7 @@ void Engine::Impl::bind_sp4_decode() {
                                      need.cut.slice_columns(), w::sp4_slice::row_bytes(need.cut.slice_columns()), false,
                                      static_cast<std::int32_t>(e->sp_header->base)};
     };
-    for (unsigned L = 0; L < opt.layers; ++L) {
+    for (unsigned L = resident.layer_begin; L < resident.layer_end; ++L) {
         auto& lw = layers.at(L);
         if (lw.kda != sa::is_kda_layer(L, opt.layers)) throw std::logic_error("decode sp4: layer kind differs from the attention pattern");
         if (lw.kda) {
@@ -757,6 +823,7 @@ void Engine::Impl::load_moe(LayerW& w, const std::string& m) {
     auto* ed = static_cast<Mlp*>(lib.arena(sizeof(Mlp) * kExperts));
     if (!lib.planning()) hip_ok(hipMemcpy(ed, w.moew.experts.data(), sizeof(Mlp) * kExperts, hipMemcpyHostToDevice), "experts_d");
     w.moew.experts_d = ed;
+    w.moew.layer = w.index;
 }
 
 // fast_i4: one dedicated allocation per MoE layer: per matrix the nibbles, the FP16 scales and the [288] svh table.
@@ -964,13 +1031,14 @@ void Engine::Impl::load_layer(unsigned l) {
         w.hnorm = static_cast<const std::uint16_t*>(lib.upload_rows(p + "hnorm.weight"));
         w.head_norm = static_cast<const std::uint16_t*>(lib.upload_rows(p + "shared_head.norm.weight"));
     }
-    layers.push_back(std::move(w));
+    if (resident.grouped) layers[l] = std::move(w);
+    else layers.push_back(std::move(w));
 }
 
 // STRIX_GLM_MEMTRACE=FILE ('-' = stderr): one memory line per second for the engine's lifetime (load + forwards).
 // Watchdog (default ON, STRIX_GLM_WATCHDOG=0 off): aborts the process (exit 86) near the OOM line (glm_mem.hpp).
 void Engine::Impl::start_monitor() {
-    const char* tp = std::getenv("STRIX_GLM_MEMTRACE");
+    const char* tp = ::strix::levers::raw("STRIX_GLM_MEMTRACE");
     monitor = std::make_unique<mem::Monitor>(probe, tp ? std::string(tp) : std::string(), mem::Watchdog::from_env(opt.host_budget));
     monitor->phase("plan");
 }
@@ -980,7 +1048,7 @@ void Engine::Impl::start_monitor() {
 // skips the measurement; no counters -> 2 MiB assumed.
 void Engine::Impl::calibrate() {
     const std::uint64_t size = plan.dominant_size();
-    if (const char* e = std::getenv("STRIX_GLM_ALLOC_GRANULE"); e != nullptr && *e) {
+    if (const char* e = ::strix::levers::raw("STRIX_GLM_ALLOC_GRANULE"); e != nullptr && *e) {
         amodel = mem::AllocModel{};
         amodel.granule = std::strtoull(e, nullptr, 10);
         if (amodel.granule == 0) throw std::invalid_argument("STRIX_GLM_ALLOC_GRANULE must be > 0 bytes");
@@ -1082,14 +1150,14 @@ LoadReport Engine::Impl::load_checked(const std::function<unsigned(const mem::Lo
     }
     // STRIX_GLM_SMOKE_HEAD=1 (test only): the head on a truncated stack, allowed only for a synthetic model
     // (tools/glm/make_synth_model.py writes "synthetic": true into the index metadata); refused for any other model.
-    if (const char* e = std::getenv("STRIX_GLM_SMOKE_HEAD"); e != nullptr && std::string(e) == "1" && opt.layers != kLayers) {
+    if (const char* e = ::strix::levers::raw("STRIX_GLM_SMOKE_HEAD"); e != nullptr && std::string(e) == "1" && opt.layers != kLayers) {
         std::ifstream f(opt.model_dir + "/model.safetensors.index.json");
         const std::string idx((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
         if (idx.find("\"synthetic\": true") == std::string::npos)
             throw std::invalid_argument("STRIX_GLM_SMOKE_HEAD=1 is only allowed on a synthetic model");
         smoke_head = true;
     }
-    const bool want_head = opt.layers == kLayers || smoke_head;
+    const bool want_head = resident.head && (opt.layers == kLayers || smoke_head);
 
     // 1. Plan: the exact list of device allocations, staging and file bytes, before the first byte is allocated.
     margins = mem::Margins::from_env();
@@ -1147,7 +1215,7 @@ LoadReport Engine::Impl::load_checked(const std::function<unsigned(const mem::Lo
         std::size_t dev_free = 0, dev_total = 0;
         hip_ok(hipMemGetInfo(&dev_free, &dev_total), "fast_i4 budget");
         unsigned n = 0, total = 0;
-        for (unsigned l = 0; l < opt.layers; ++l) {
+        for (unsigned l = resident.layer_begin; l < resident.layer_end; ++l) {
             n += i4_layer_at(l) ? 1U : 0U;
             total += l != kMtpLayer && is_moe_layer(l) ? 1U : 0U;
         }
@@ -1232,7 +1300,7 @@ LoadReport Engine::Impl::load_checked(const std::function<unsigned(const mem::Lo
     const std::uint64_t phys = plan.physical(amodel);
     mem::Snapshot s0 = probe.read();
     std::fprintf(stderr, "mem: rank %u %s\nmem: node %s\n", opt.rank, plan.summary(amodel).c_str(), mem::describe(s0).c_str());
-    if (const char* e = std::getenv("STRIX_GLM_MEM_ADMIT"); e != nullptr && std::string(e) == "0") {
+    if (const char* e = ::strix::levers::raw("STRIX_GLM_MEM_ADMIT"); e != nullptr && std::string(e) == "0") {
         std::fprintf(stderr, "mem: WARNING admission check disabled (STRIX_GLM_MEM_ADMIT=0); the watchdog stays on\n");
     } else {
         // A node that is short may still be getting memory back from a process that is exiting (the previous run):
@@ -1250,7 +1318,7 @@ LoadReport Engine::Impl::load_checked(const std::function<unsigned(const mem::Lo
                    terms,
                    s0, margins);
     }
-    if (const char* e = std::getenv("STRIX_GLM_MEM_PLAN_ONLY"); e != nullptr && std::string(e) == "1") {  // --mem-plan
+    if (const char* e = ::strix::levers::raw("STRIX_GLM_MEM_PLAN_ONLY"); e != nullptr && std::string(e) == "1") {  // --mem-plan
         monitor->phase("plan-only");
         LoadReport rep;
         rep.seconds = std::chrono::duration<double>(Clock::now() - t0).count();
@@ -1301,6 +1369,7 @@ LoadReport Engine::Impl::load_checked(const std::function<unsigned(const mem::Lo
     // allocations; the RAM headroom / swap / PSI / RSS thresholds stay on
     if (load_limit) monitor->set_max_gtt_used(0);
     bind_sp4_decode();
+    bind_hc_bank();
     monitor->phase("ready");
     loaded = true;
     if (make_prefill || (pf_installed && pf)) vote_prefill_install([&] {
@@ -1335,7 +1404,7 @@ void Engine::Impl::check_step(const std::string& name, std::size_t i, Clock::tim
         throw mem::BudgetError("memory budget: STOPPED at " + name + ": device memory used grew " + std::to_string(measured >> 20) +
                                " MiB but the plan predicts " + std::to_string(pred >> 20) + " MiB (" + amodel.str() +
                                "): the allocation model is wrong; nothing more is allocated. node: " + mem::describe(s));
-    if (std::getenv("STRIX_GLM_MEM_ADMIT") == nullptr || std::string(std::getenv("STRIX_GLM_MEM_ADMIT")) != "0")
+    if (::strix::levers::raw("STRIX_GLM_MEM_ADMIT") == nullptr || std::string(::strix::levers::raw("STRIX_GLM_MEM_ADMIT")) != "0")
         mem::admit("rest of the load after " + name, {{"device plan still to allocate", total > pred ? total - pred : 0, 0},
                                                       {"first-forward reserve", fwd_reserve(), 0},
                                                       {"pageable whole-tensor reads", 0, plan.whole_max}},
@@ -1526,7 +1595,7 @@ void Engine::Impl::layers_forward_pipeline(std::span<const Row> rows, unsigned n
     const bool hc_fuse = glm::pf::hc_expand_norm_enabled();
     const bool mixnorm = glm::pf::hc_mix_norm_enabled();
     CommExchange* async_xch = nullptr;
-    if (const char* v = std::getenv("STRIX_DIST_ASYNC_START"); v && std::string(v) == "1")
+    if (const char* v = ::strix::levers::raw("STRIX_DIST_ASYNC_START"); v && std::string(v) == "1")
         async_xch = dynamic_cast<CommExchange*>(xch.get());
     // Every Comm rank votes (the async start is part of the vote: only its half regions use the staging views).
     if (auto* cx = dynamic_cast<CommExchange*>(xch.get())) cx->agree_staged(stream, async_xch != nullptr);
@@ -1542,14 +1611,14 @@ void Engine::Impl::layers_forward_pipeline(std::span<const Row> rows, unsigned n
         const std::size_t q = h.offset;
         if (mixnorm) {
             if (h.normed) glm::pf::hc_pre_rows_normed(h.x, site.fn, site.base, site.scale, hrr + q,
-                                                      hz + q * kHcMix, mix + q * kHcMix, norm, xn + q * kHidden, h.count, stream);
+                                                      hz + q * kHcMix, mix + q * kHcMix, norm, xn + q * kHidden, h.count, stream, hc_projection(site));
             else glm::pf::hc_pre_rows_v2(h.x, site.fn, site.base, site.scale, F + q * kHc * kHidden,
-                                         hz + q * kHcMix, mix + q * kHcMix, norm, xn + q * kHidden, h.count, stream);
+                                         hz + q * kHcMix, mix + q * kHcMix, norm, xn + q * kHidden, h.count, stream, hc_projection(site));
         } else {
             if (h.normed) glm::pf::hc_pre_rows_normed(h.x, site.fn, site.base, site.scale, hrr + q,
-                                                      hz + q * kHcMix, mix + q * kHcMix, xc + q * kHidden, h.count, stream);
+                                                      hz + q * kHcMix, mix + q * kHcMix, xc + q * kHidden, h.count, stream, hc_projection(site));
             else glm::pf::hc_pre_rows(h.x, site.fn, site.base, site.scale, F + q * kHc * kHidden,
-                                      hz + q * kHcMix, mix + q * kHcMix, xc + q * kHidden, h.count, stream);
+                                      hz + q * kHcMix, mix + q * kHcMix, xc + q * kHidden, h.count, stream, hc_projection(site));
             D::GlmNorm::run(xc + q * kHidden, norm, D::WType::BF16, kHidden, kEps, xn + q * kHidden, h.count, stream);
         }
         h.normed = false;
@@ -1663,12 +1732,16 @@ void Engine::Impl::layers_forward_pipeline(std::span<const Row> rows, unsigned n
 }
 
 Engine::Engine(Options options, dist::Communicator* comm) : impl_(std::make_unique<Impl>(std::move(options), comm)) {}
+Engine::Engine(Options options, dist::Communicator* comm, const pair::TpBinding& stage)
+    : impl_(std::make_unique<Impl>(std::move(options), comm, &stage)) {}
 Engine::~Engine() {
     impl_->decode_graph_stats.pair_summary(impl_->pair_graphs.instantiations(), impl_->pair_graphs.runs());
 }
 LoadReport Engine::load(const std::function<unsigned(const mem::LoadAdmission&)>& select_max_rows,
                         const std::function<void(const mem::LoadAdmission&)>& admit_prefill,
                     const std::function<std::shared_ptr<PrefillPath>(bool)>& make_prefill) {
+    if (impl_->resident.grouped && (admit_prefill || make_prefill))
+        throw std::invalid_argument("GLM grouped decode does not install a prefill path");
     for (;;) {
         try {
             return impl_->load(select_max_rows, admit_prefill, make_prefill);
@@ -1798,6 +1871,13 @@ void Engine::restore_trunk_logits() {
 }
 std::vector<std::uint8_t> Engine::state_bytes_upto(std::uint32_t slot, std::uint64_t frontier) const {
     return impl_->state_bytes(slot, frontier);
+}
+std::vector<std::uint8_t> Engine::state_bytes_layers(std::uint32_t slot, std::uint64_t frontier,
+                                                    unsigned first_layer, unsigned end_layer) const {
+    if (slot >= impl_->opt.slots || first_layer >= end_layer || first_layer < impl_->resident.layer_begin ||
+        end_layer > impl_->resident.layer_end || impl_->kv_shard)
+        throw std::invalid_argument("state_bytes_layers: slot, layer range or KV layout");
+    return impl_->state_bytes(slot, frontier, first_layer, end_layer);
 }
 void Engine::restore_state(std::uint32_t slot, std::span<const std::uint8_t> bytes, std::uint64_t frontier) {
     impl_->restore_state(slot, bytes, frontier);

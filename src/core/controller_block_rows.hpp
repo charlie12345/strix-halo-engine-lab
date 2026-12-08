@@ -18,6 +18,8 @@
 //   butterfly levels (xor 2, xor 1) run inside each four-lane group: the same sums;
 // - controller (core::controller_mix) on those FP32 sums, the raw row and the message;
 // - final norm: ops::norm::rmsnorm_row_regs with Bf16ScaleSqrtDivTraits (what rmsnorm_strided_kernel runs per row).
+// Row-tile form (enqueue's row_tile, controller_block_plan.hpp resolved_row_tile): the same bodies' per-row steps over
+// the rows of a tile, each block's weights loaded once per tile instead of once per row.
 // Every down block recomputes its row's message and operand rows (the same values) and stores eight latents (wave w of
 // block b: latent 8b + w); block 0 stores the readout message (banks form) and zeroes the row's ticket. Each gate block
 // stores the controller values of its kGateOutputs positions; the last gate block of the row to take the ticket
@@ -158,7 +160,8 @@ template <unsigned Inputs>
 struct DownWeights {
     static_assert(Inputs % (16U * 32U) == 0U);
     weight_decode::Chunk<weight_decode::Format::bf16> chunk[Inputs / (16U * 32U)];
-    __device__ __forceinline__ DownWeights(const std::uint8_t* row, unsigned lane) {
+    __device__ __forceinline__ DownWeights(const std::uint8_t* row, unsigned lane, bool active = true) {
+        if (!active) return;
 #pragma unroll
         for (unsigned j = 0; j < Inputs / (16U * 32U); ++j) chunk[j] = {row, (lane + 32U * j) * 16U};
     }
@@ -180,11 +183,18 @@ __device__ __forceinline__ float down_lane_chain(const DownWeights<Inputs>& weig
 
 // One gate output n of the pair on a four-lane group (member = lane & 3 holds chunk 16 * member of K = 64): every lane of
 // the group ends with the two FP32 sums.
-__device__ __forceinline__ void gate_pair_sums(const Args& a, unsigned n, unsigned member, const float (&lat)[16],
-                                               float& forget, float& gain) {
-    using Chunk = weight_decode::Chunk<weight_decode::Format::bf16>;
-    const Chunk forget_chunk(reinterpret_cast<const std::uint8_t*>(a.forget) + std::size_t{n} * kRank * 2U, 16U * member);
-    const Chunk gain_chunk(reinterpret_cast<const std::uint8_t*>(a.gain) + std::size_t{n} * kRank * 2U, 16U * member);
+using GateChunk = weight_decode::Chunk<weight_decode::Format::bf16>;
+
+// The forget / gain chunks of gate output n held by group member `member` (loaded once, reused by every row of a tile).
+struct GateWeights {
+    GateChunk forget, gain;
+    __device__ __forceinline__ GateWeights(const Args& a, unsigned n, unsigned member)
+        : forget(reinterpret_cast<const std::uint8_t*>(a.forget) + std::size_t{n} * kRank * 2U, 16U * member),
+          gain(reinterpret_cast<const std::uint8_t*>(a.gain) + std::size_t{n} * kRank * 2U, 16U * member) {}
+};
+
+__device__ __forceinline__ void gate_pair_sums(const GateChunk& forget_chunk, const GateChunk& gain_chunk,
+                                               const float (&lat)[16], float& forget, float& gain) {
     forget = 0.0F;
     gain = 0.0F;
 #pragma unroll
@@ -201,15 +211,21 @@ __device__ __forceinline__ void gate_pair_sums(const Args& a, unsigned n, unsign
     gain = gain + __shfl_xor(gain, 1, 32);
 }
 
+__device__ __forceinline__ void gate_pair_sums(const Args& a, unsigned n, unsigned member, const float (&lat)[16],
+                                               float& forget, float& gain) {
+    const GateWeights weights(a, n, member);
+    gate_pair_sums(weights.forget, weights.gain, lat, forget, gain);
+}
+
 // Launch 1 over (kDownBlocks, rows): the row's message and operand rows (recomputed by every block), then one
 // latent per wave. `block` is the block's index among the row's down blocks; a non-null `publish` (one-launch form) is
 // counted once by the block after its latents are visible device-wide.
-template <unsigned Regs>
+template <unsigned Regs, unsigned Latents = kThreads / 32U>
 __device__ __forceinline__ void controller_down_body(const Args& a, unsigned block, unsigned* publish) {
     constexpr unsigned width = kThreads * Regs;
     constexpr unsigned inputs = 2U * width;  // down K
     constexpr unsigned groups = kThreads / 32U;
-    static_assert(kDownBlocks * groups == kRank);
+    static_assert(Latents <= groups && kRank % Latents == 0U);
 
     __shared__ float message_row[width];
     __shared__ float stage[2U * width];  // operand rows [raw | message]
@@ -221,10 +237,11 @@ __device__ __forceinline__ void controller_down_body(const Args& a, unsigned blo
     const unsigned t = threadIdx.x, lane = t & 31U, wave = t >> 5U, row = blockIdx.y;
     const std::size_t offset = std::size_t{row} * width;
     const SplitRows out = split_rows(a);
-    const unsigned o = block * groups + wave;
+    const unsigned o = block * Latents + wave % Latents;
     // Row operands, then the down weights (in flight under the LDS-only prologue).
     const RowOperands<Regs> operands = row_operands<Regs>(a, offset);
-    const DownWeights<inputs> weights(reinterpret_cast<const std::uint8_t*>(a.down) + std::size_t{o} * inputs * 2U, lane);
+    const DownWeights<inputs> weights(reinterpret_cast<const std::uint8_t*>(a.down) + std::size_t{o} * inputs * 2U,
+                                      lane, wave < Latents);
 
     message_row_of<Regs>(a, operands, message_row, raw_row, scratch_a, scratch_b);
     if (block == 0U) {
@@ -236,6 +253,9 @@ __device__ __forceinline__ void controller_down_body(const Args& a, unsigned blo
     }
     operand_rows_of<Regs>(a, raw_row, message_row, stage, scratch_a);
 
+    // Narrow blocks are used only by the two-launch schedule. All waves help with the prologue.
+    if constexpr (Latents < groups)
+        if (wave >= Latents) return;
     const float sum = dense_linear::wave_sum32(down_lane_chain<inputs>(weights, stage, lane));
     if (lane == 0U) out.latent[std::size_t{row} * kRank + o] = ::strix::attn::group_indexer::bf16_round(sum);
     if (publish != nullptr) {
@@ -248,12 +268,12 @@ __device__ __forceinline__ void controller_down_body(const Args& a, unsigned blo
 // Launch 2 over (width / kGateOutputs, rows): kGateOutputs gate pairs and their controller values per block;
 // the row's last block to take the ticket (the one that reads `last_ticket`) runs the final norm over the whole
 // controller row. `block` is the block's index among the row's gate blocks; `reset` returns the ticket to zero.
-template <unsigned Regs>
+template <unsigned Regs, unsigned Outputs = kGateOutputs>
 __device__ __forceinline__ void controller_gate_body(const Args& a, unsigned block, unsigned* ticket,
                                                      unsigned last_ticket, bool reset) {
     constexpr unsigned width = kThreads * Regs;
     constexpr unsigned groups = kThreads / 32U;
-    static_assert(kGateOutputs % (8U * groups) == 0U);
+    static_assert(Outputs % (8U * groups) == 0U && width % Outputs == 0U);
 
     __shared__ float scratch_a[kThreads];
     __shared__ bool last;
@@ -269,8 +289,8 @@ __device__ __forceinline__ void controller_gate_body(const Args& a, unsigned blo
 #pragma unroll
     for (unsigned e = 0; e < 16U; ++e) lat[e] = out.latent[std::size_t{row} * kRank + 16U * member + e];
 #pragma unroll
-    for (unsigned step = 0; step < kGateOutputs / (8U * groups); ++step) {
-        const unsigned n = block * kGateOutputs + step * 8U * groups + 8U * wave + group;
+    for (unsigned step = 0; step < Outputs / (8U * groups); ++step) {
+        const unsigned n = block * Outputs + step * 8U * groups + 8U * wave + group;
         float forget = 0.0F, gain = 0.0F;
         gate_pair_sums(a, n, member, lat, forget, gain);
         if (member == 0U) out.controlled[offset + n] = ::strix::core::controller_mix(raw[n], message[n], forget, gain);
@@ -291,14 +311,131 @@ __device__ __forceinline__ void controller_gate_body(const Args& a, unsigned blo
         offset, ops::norm::NoStore{});
 }
 
+// Row-tile form of launch 1 over (kDownBlocks, row_tiles(rows, tile)): the block's eight latents' down weights are
+// loaded once, then every row of its tile runs controller_down_body's per-row steps in ascending row order (the next
+// row's operands are loaded after the previous row's chains; the LDS rows are reused behind one barrier).
 template <unsigned Regs>
-__global__ __launch_bounds__(kThreads) void controller_down_kernel(Args a) {
-    controller_down_body<Regs>(a, blockIdx.x, nullptr);
+__device__ __forceinline__ void controller_down_tile_body(const Args& a, unsigned block, unsigned tile) {
+    constexpr unsigned width = kThreads * Regs;
+    constexpr unsigned inputs = 2U * width;
+    constexpr unsigned groups = kThreads / 32U;
+    static_assert(kDownBlocks * groups == kRank);
+
+    __shared__ float message_row[width];
+    __shared__ float stage[2U * width];
+    float* const raw_row = stage + width;
+    __shared__ float scratch_a[kThreads], scratch_b[kThreads];
+
+    const unsigned t = threadIdx.x, lane = t & 31U, wave = t >> 5U;
+    const unsigned first = tile_first_row(tile, blockIdx.y), count = tile_row_count(a.rows, tile, blockIdx.y);
+    const SplitRows out = split_rows(a);
+    const unsigned o = block * groups + wave;
+    RowOperands<Regs> operands = row_operands<Regs>(a, std::size_t{first} * width);
+    const DownWeights<inputs> weights(reinterpret_cast<const std::uint8_t*>(a.down) + std::size_t{o} * inputs * 2U, lane);
+
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned row = first + i;
+        const std::size_t offset = std::size_t{row} * width;
+        if (i != 0U) {
+            PrologueBarrier::sync();  // every wave's chains of the previous row have read stage
+            operands = row_operands<Regs>(a, offset);
+        }
+        message_row_of<Regs>(a, operands, message_row, raw_row, scratch_a, scratch_b);
+        if (block == 0U) {
+            if (a.bank0 != nullptr) {
+#pragma unroll
+                for (unsigned k = 0; k < Regs; ++k)
+                    out.message[offset + t + k * kThreads] = message_row[t + k * kThreads];
+            }
+            if (t == 0U) out.ticket[row] = 0U;
+        }
+        operand_rows_of<Regs>(a, raw_row, message_row, stage, scratch_a);
+        const float sum = dense_linear::wave_sum32(down_lane_chain<inputs>(weights, stage, lane));
+        if (lane == 0U) out.latent[std::size_t{row} * kRank + o] = ::strix::attn::group_indexer::bf16_round(sum);
+    }
+}
+
+// Row-tile form of launch 2 over (width / kGateOutputs, row_tiles(rows, tile)): the block's forget / gain chunks are
+// loaded once, then every row of its tile stores its kGateOutputs controller values (controller_gate_body's per-row
+// sums). One ticket per row as in the per-row form: the block that takes a row's last ticket runs that row's final norm.
+template <unsigned Regs>
+__device__ __forceinline__ void controller_gate_tile_body(const Args& a, unsigned block, unsigned tile) {
+    constexpr unsigned width = kThreads * Regs;
+    constexpr unsigned groups = kThreads / 32U;
+    constexpr unsigned steps = kGateOutputs / (8U * groups);
+    static_assert(kGateOutputs % (8U * groups) == 0U);
+    static_assert(kMaxRowTile <= kThreads);
+
+    __shared__ float scratch_a[kThreads];
+    __shared__ bool last[kMaxRowTile];
+
+    const unsigned t = threadIdx.x, lane = t & 31U, wave = t >> 5U;
+    const unsigned first = tile_first_row(tile, blockIdx.y), count = tile_row_count(a.rows, tile, blockIdx.y);
+    const SplitRows out = split_rows(a);
+    const float* const messages = a.bank0 != nullptr ? out.message : a.message;
+
+    const unsigned member = lane & 3U, group = lane >> 2U;
+    GateChunk forget_w[steps], gain_w[steps];
+#pragma unroll
+    for (unsigned step = 0; step < steps; ++step) {
+        const GateWeights w(a, block * kGateOutputs + step * 8U * groups + 8U * wave + group, member);
+        forget_w[step] = w.forget;
+        gain_w[step] = w.gain;
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned row = first + i;
+        const std::size_t offset = std::size_t{row} * width;
+        float lat[16];
+#pragma unroll
+        for (unsigned e = 0; e < 16U; ++e) lat[e] = out.latent[std::size_t{row} * kRank + 16U * member + e];
+#pragma unroll
+        for (unsigned step = 0; step < steps; ++step) {
+            const unsigned n = block * kGateOutputs + step * 8U * groups + 8U * wave + group;
+            float forget = 0.0F, gain = 0.0F;
+            gate_pair_sums(forget_w[step], gain_w[step], lat, forget, gain);
+            if (member == 0U)
+                out.controlled[offset + n] = ::strix::core::controller_mix(a.raw[offset + n], messages[offset + n],
+                                                                           forget, gain);
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    if (t < count) last[t] = atomicAdd(out.ticket + first + t, 1U) == gridDim.x - 1U;
+    __syncthreads();
+    bool fenced = false;
+    for (unsigned i = 0; i < count; ++i) {
+        if (!last[i]) continue;
+        if (fenced) {
+            __syncthreads();  // the previous final norm is done with scratch_a
+        } else {
+            __threadfence();
+            fenced = true;
+        }
+        const std::size_t offset = std::size_t{first + i} * width;
+        ops::norm::rmsnorm_row_regs<ops::norm::Bf16ScaleSqrtDivTraits, kThreads, false, Regs>(
+            scratch_a, out.controlled + offset, nullptr, nullptr, a.scale, 0, width, a.norm_epsilon, a.output + offset,
+            offset, ops::norm::NoStore{});
+    }
 }
 
 template <unsigned Regs>
+__global__ __launch_bounds__(kThreads) void controller_down_tile_kernel(Args a, unsigned tile) {
+    controller_down_tile_body<Regs>(a, blockIdx.x, tile);
+}
+
+template <unsigned Regs>
+__global__ __launch_bounds__(kThreads) void controller_gate_tile_kernel(Args a, unsigned tile) {
+    controller_gate_tile_body<Regs>(a, blockIdx.x, tile);
+}
+
+template <unsigned Regs, unsigned Latents = kThreads / 32U>
+__global__ __launch_bounds__(kThreads) void controller_output_projection_kernel(Args a) {
+    controller_down_body<Regs, Latents>(a, blockIdx.x, nullptr);
+}
+
+template <unsigned Regs, unsigned Outputs = kGateOutputs>
 __global__ __launch_bounds__(kThreads) void controller_gate_kernel(Args a) {
-    controller_gate_body<Regs>(a, blockIdx.x, split_rows(a).ticket + blockIdx.y, gridDim.x - 1U, false);
+    controller_gate_body<Regs, Outputs>(a, blockIdx.x, split_rows(a).ticket + blockIdx.y, gridDim.x - 1U, false);
 }
 
 // One-launch form (one row, blockIdx.z = stream; controller_block_plan.hpp one_launch_admits): blocks
@@ -348,13 +485,36 @@ inline hipError_t enqueue_site(const Streams& s, unsigned* counters, hipStream_t
     return hipGetLastError();
 }
 
-// The fused controller over a.rows rows (two launches). hipErrorInvalidValue, nothing launched, where the arguments are
-// not admitted.
-inline hipError_t enqueue(const Args& a, hipStream_t stream, unsigned row_limit = kMaxRows) {
+// The fused controller over a.rows rows (two launches). `row_tile` (explicit request, resolved_row_tile) above 1 runs the
+// row-tile form: the same values, the weights loaded once per tile; 1 (or one row) keeps the per-row kernels.
+// hipErrorInvalidValue, nothing launched, where the arguments are not admitted.
+inline hipError_t enqueue(const Args& a, hipStream_t stream, unsigned row_limit = kMaxRows, unsigned row_tile = 1U,
+                          bool widen_one_row = false) {
     if (!admits(a, row_limit)) return hipErrorInvalidValue;
+    const unsigned tile = resolved_row_tile(a.rows, row_tile);
     switch (row_regs(a.width)) {
     case InstantiatedShape::regs: {
-        detail::controller_down_kernel<InstantiatedShape::regs><<<dim3(kDownBlocks, a.rows), kThreads, 0, stream>>>(a);
+        if (widen_one_row && a.rows == 1U) {
+            constexpr unsigned latents = 2U, outputs = 64U;
+            detail::controller_output_projection_kernel<InstantiatedShape::regs, latents>
+                <<<dim3(kRank / latents, 1U), kThreads, 0, stream>>>(a);
+            const hipError_t status = hipGetLastError();
+            if (status != hipSuccess) return status;
+            detail::controller_gate_kernel<InstantiatedShape::regs, outputs>
+                <<<dim3(a.width / outputs, 1U), kThreads, 0, stream>>>(a);
+            break;
+        }
+        if (tile > 1U) {
+            const unsigned tiles = row_tiles(a.rows, tile);
+            detail::controller_down_tile_kernel<InstantiatedShape::regs>
+                <<<dim3(kDownBlocks, tiles), kThreads, 0, stream>>>(a, tile);
+            const hipError_t status = hipGetLastError();
+            if (status != hipSuccess) return status;
+            detail::controller_gate_tile_kernel<InstantiatedShape::regs>
+                <<<dim3(a.width / kGateOutputs, tiles), kThreads, 0, stream>>>(a, tile);
+            break;
+        }
+        detail::controller_output_projection_kernel<InstantiatedShape::regs><<<dim3(kDownBlocks, a.rows), kThreads, 0, stream>>>(a);
         const hipError_t status = hipGetLastError();
         if (status != hipSuccess) return status;
         detail::controller_gate_kernel<InstantiatedShape::regs><<<dim3(a.width / kGateOutputs, a.rows), kThreads, 0, stream>>>(a);

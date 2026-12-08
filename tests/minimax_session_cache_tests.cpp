@@ -5,6 +5,7 @@
 #include "strix/minimax/session_startup.hpp"
 #include "strix/minimax/model_assets.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/levers.hpp"
 #ifndef _WIN32
 #include "minimax/engine/mm_common.hpp"
 #endif
@@ -643,7 +644,7 @@ int main() {
                 << sha(Bytes(original.begin(), original.end())) << " loaded_key="
                 << sha(Bytes(loaded_two.begin(), loaded_two.end())) << " closed_path=refused\n";
       // A cold cache must reject opening one to hash a snapshot of two.
-      const char* hash_setting = std::getenv("STRIX_HASH_CACHE");
+      const char* hash_setting = ::strix::levers::raw("STRIX_HASH_CACHE");
       const bool had_hash_setting = hash_setting != nullptr;
       const std::string previous_hash_setting = hash_setting ? hash_setting : "";
       setenv("STRIX_HASH_CACHE", "0", 1);
@@ -695,7 +696,7 @@ int main() {
       check(before_collision.find(expected_root) != std::string::npos,
             "inventory must retain both references to the same real shard");
       {
-        const char* value = std::getenv("STRIX_MM_LOAD_DIRECT");
+        const char* value = ::strix::levers::raw("STRIX_MM_LOAD_DIRECT");
         const bool had_setting = value != nullptr;
         const std::string previous = value ? value : "";
         Bytes baseline(sizeof(float));
@@ -862,6 +863,15 @@ int main() {
     check(!disk_lru.on_disk("A") && disk_lru.on_disk("B") && disk_lru.on_disk("C"), "disk LRU eviction");
     check(disk_lru.stats().disk_bytes <= 1400000, "aggregate disk cap");
     check(disk_lru.describe().size() == 2, "restart disk list metadata");
+    const auto tie_dir = dir / "disk-lru-tie";
+    Cache disk_tie(c.compat, 0, 1, 32ULL << 20, tie_dir, self, 8, 1400000);
+    ca.id = "B"; disk_tie.checkpoint(ca);
+    ca.id = "A"; disk_tie.checkpoint(ca);
+    const auto tied = std::filesystem::file_time_type::clock::now() - std::chrono::hours(24);
+    for (const auto& file : std::filesystem::directory_iterator(tie_dir))
+      if (file.path().extension() == ".session") std::filesystem::last_write_time(file.path(), tied);
+    ca.id = "C"; disk_tie.checkpoint(ca);
+    check(!disk_tie.on_disk("A") && disk_tie.on_disk("B") && disk_tie.on_disk("C"), "disk LRU breaks mtime ties by id");
     Cache tiny_disk(c.compat, 0, 1, 32ULL << 20, dir / "tiny-disk", self, 8, 1);
     refuses([&] { tiny_disk.checkpoint(sample()); });
     check(!tiny_disk.on_disk("A"), "oversized disk checkpoint unpublished");

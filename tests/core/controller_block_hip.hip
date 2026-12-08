@@ -128,11 +128,12 @@ struct ServedOperations : Operations {
 
 struct FusedOperations : Operations {
     unsigned taken = 0;
+    unsigned row_tile = 1U;  // block::enqueue's row-tile request (1 = the per-row kernels)
     bool fused_controller(block::Args args) {
         args.norm_epsilon = kEpsilon;
         const auto row_limit = exact_wide ? strix::exec::kCohortTableMaxRows : block::kMaxRows;
         if (!block::admits(args, row_limit)) return false;
-        check(block::enqueue(args, s, row_limit));
+        check(block::enqueue(args, s, row_limit, row_tile));
         ++taken;
         return true;
     }
@@ -154,7 +155,7 @@ std::size_t identical(const std::vector<float>& a, const std::vector<float>& b, 
 
 // One case: both forms, apart and in place. Adds to same / total; returns false on a launch failure or a form not taken.
 bool run(unsigned rows, Kind kind, std::mt19937& random, std::size_t& same, std::size_t& total,
-         bool exact_wide) {
+         bool exact_wide, unsigned row_tile = 1U) {
     const mix::LowRankController plan{kWidth, kRank, 2U, 1e-6F, true, true};
     const std::size_t elements = std::size_t{rows} * kWidth, scratch_elements = plan.scratch_elements(rows);
     const bool edge = kind != Kind::random;
@@ -189,6 +190,7 @@ bool run(unsigned rows, Kind kind, std::mt19937& random, std::size_t& same, std:
         Operations base;
         FusedOperations fused, fused_tail;
         base.exact_wide = fused.exact_wide = fused_tail.exact_wide = exact_wide;
+        fused.row_tile = fused_tail.row_tile = row_tile;
         // In place for the second pass of the larger cases: output = raw.
         const bool in_place = rows == 8U || rows == 3U;
         float* const target_ref = in_place ? raw_ref : out_ref;
@@ -238,10 +240,10 @@ bool run(unsigned rows, Kind kind, std::mt19937& random, std::size_t& same, std:
 
 // --bench: one decode pass worth of controller tails (kBenchControllers, each with its own weights, so the weight bytes
 // stream from memory as in a pass) captured as one graph per form; ABAB replays, the median per form. Prints
-// "controller-fused bench rows R: launches X us fused Y us per controller (ratio)".
+// "controller-fused bench row tile T rows R: six X served Y fused Z us per controller (ratio ...)".
 constexpr unsigned kBenchControllers = 96U, kBenchReps = 15U;
 
-bool bench(unsigned rows, std::mt19937& random, bool exact_wide = false) {
+bool bench(unsigned rows, std::mt19937& random, bool exact_wide = false, unsigned row_tile = 1U) {
     const mix::LowRankController plan{kWidth, kRank, 2U, 1e-6F, true, true};
     const std::size_t elements = std::size_t{rows} * kWidth, scratch_elements = plan.scratch_elements(rows);
     const std::size_t down_count = std::size_t{kRank} * 2U * kWidth, gate_count = std::size_t{kWidth} * kRank;
@@ -268,6 +270,7 @@ bool bench(unsigned rows, std::mt19937& random, bool exact_wide = false) {
         FusedOperations fused;
         six.s = served.s = fused.s = stream;
         six.exact_wide = served.exact_wide = fused.exact_wide = exact_wide;
+        fused.row_tile = row_tile;
         hipGraph_t graph = nullptr;
         good = ok(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
         try {
@@ -317,9 +320,9 @@ bool bench(unsigned rows, std::mt19937& random, bool exact_wide = false) {
         }
         const std::size_t served_same = identical(host[0], host[1], false);
         const std::size_t fused_same = identical(host[0], host[2], false);
-        std::printf("controller-fused bench rows %u: six %.2f served %.2f fused %.2f us per controller (fused/served "
+        std::printf("controller-fused bench row tile %u rows %u: six %.2f served %.2f fused %.2f us per controller (fused/served "
                     "%.3f; fused taken %u of %u; bits served %zu fused %zu of %zu)\n",
-                    rows, us[0], us[1], us[2], us[2] / us[1], taken[2], kBenchControllers, served_same, fused_same,
+                    row_tile, rows, us[0], us[1], us[2], us[2] / us[1], taken[2], kBenchControllers, served_same, fused_same,
                     elements);
         good = served_same == elements && fused_same == elements && taken[2] == kBenchControllers;
     } else {
@@ -332,6 +335,93 @@ bool bench(unsigned rows, std::mt19937& random, bool exact_wide = false) {
     if (stream) (void)hipStreamDestroy(stream);
     release({raw, message, query, down, forget, gain, norm, out[0], out[1], out[2], scratch});
     return good;
+}
+
+// One-launch controller site (block::enqueue_site, blockIdx.z = stream) of 1 and 3 one-row streams against
+// block::enqueue of each stream (two launches): every output row bitwise, twice (the counters return to zero). Then a
+// no-model latency of the site launch (us per launch, launch gap included). Returns false on a mismatch.
+bool site_case(unsigned count, Kind kind, std::mt19937& random, bool time_it) {
+    std::vector<void*> owned;
+    const auto keep = [&](auto* p) {
+        owned.push_back(p);
+        return p;
+    };
+    const bool edge = kind != Kind::random;
+    block::Streams ref{}, site{};
+    ref.count = site.count = count;
+    std::vector<float*> out_ref(count), out_site(count);
+    const std::size_t scratch_elements = block::scratch_elements_for(1U, kWidth);
+    bool good = true;
+    for (unsigned z = 0; z < count; ++z) {
+        block::Args a{};
+        a.raw = keep(upload(make_rows(1U, kind, 3.0F, random)));
+        a.bank0 = keep(upload(make_rows(1U, kind, 1.5F, random)));
+        a.bank1 = keep(upload(make_rows(1U, kind, 1.5F, random)));
+        a.query = keep(upload(make_rows(1U, Kind::random, 0.2F, random)));
+        a.down = keep(upload(bf16_weights(std::size_t{kRank} * 2U * kWidth, random, 0.05F, edge)));
+        a.forget = keep(upload(bf16_weights(std::size_t{kWidth} * kRank, random, 0.2F, edge)));
+        a.gain = keep(upload(bf16_weights(std::size_t{kWidth} * kRank, random, 0.2F, edge)));
+        a.scale = keep(upload(bf16_weights(kWidth, random, 1.0F, edge)));
+        a.rows = 1U;
+        a.width = kWidth;
+        a.rank = kRank;
+        a.operand_epsilon = 1e-6F;
+        a.norm_epsilon = 1e-6F;
+        a.round_operands = a.round_latent = true;
+        a.scratch_elements = scratch_elements;
+        float *o0 = nullptr, *o1 = nullptr, *s0 = nullptr, *s1 = nullptr;
+        good = good && ok(hipMalloc(&o0, kWidth * sizeof(float))) && ok(hipMalloc(&o1, kWidth * sizeof(float))) &&
+               ok(hipMalloc(&s0, scratch_elements * sizeof(float))) &&
+               ok(hipMalloc(&s1, scratch_elements * sizeof(float)));
+        owned.insert(owned.end(), {o0, o1, s0, s1});
+        ref.args[z] = a;
+        ref.args[z].output = out_ref[z] = o0;
+        ref.args[z].scratch = s0;
+        site.args[z] = a;
+        site.args[z].output = out_site[z] = o1;
+        site.args[z].scratch = s1;
+    }
+    unsigned* counters = nullptr;
+    good = good && ok(hipMalloc(&counters, block::kMaxStreams * sizeof(unsigned))) &&
+           ok(hipMemset(counters, 0, block::kMaxStreams * sizeof(unsigned)));
+    owned.push_back(counters);
+    std::size_t bad = 0;
+    for (unsigned z = 0; good && z < count; ++z) good = ok(block::enqueue(ref.args[z], nullptr));
+    for (int launch = 0; launch < 2; ++launch) {
+        for (unsigned z = 0; good && z < count; ++z) good = ok(hipMemset(out_site[z], 0x5A, kWidth * sizeof(float)));
+        good = good && ok(block::enqueue_site(site, counters, nullptr)) &&
+               ok(hipDeviceSynchronize());
+        std::vector<float> a(kWidth), b(kWidth);
+        for (unsigned z = 0; good && z < count; ++z) {
+            good = ok(hipMemcpy(a.data(), out_ref[z], kWidth * sizeof(float), hipMemcpyDeviceToHost)) &&
+                   ok(hipMemcpy(b.data(), out_site[z], kWidth * sizeof(float), hipMemcpyDeviceToHost));
+            bad += kWidth - identical(a, b, kind == Kind::nonfinite);
+        }
+        std::vector<unsigned> c(count, 1U);
+        good = good && ok(hipMemcpy(c.data(), counters, count * sizeof(unsigned), hipMemcpyDeviceToHost));
+        for (const unsigned v : c) bad += v != 0U ? 1U : 0U;
+    }
+    std::printf("controller-site streams %u kind %d: %s (%zu mismatching values)\n", count, static_cast<int>(kind),
+                good && bad == 0 ? "ok" : "FAIL", bad);
+    if (good && time_it) {
+        constexpr int kLaunches = 1000;
+        hipEvent_t start{}, stop{};
+        (void)hipEventCreate(&start);
+        (void)hipEventCreate(&stop);
+        for (int i = 0; i < 20; ++i) (void)block::enqueue_site(site, counters, nullptr);
+        (void)hipEventRecord(start, nullptr);
+        for (int i = 0; i < kLaunches; ++i) (void)block::enqueue_site(site, counters, nullptr);
+        (void)hipEventRecord(stop, nullptr);
+        (void)hipEventSynchronize(stop);
+        float ms = 0.0F;
+        (void)hipEventElapsedTime(&ms, start, stop);
+        (void)hipEventDestroy(start);
+        (void)hipEventDestroy(stop);
+        std::printf("controller-site timing streams %u: %.2f us per launch\n", count,
+                    static_cast<double>(ms * 1000.0F / kLaunches));
+    }
+    for (void* p : owned) (void)hipFree(p);
+    return good && bad == 0;
 }
 
 }  // namespace
@@ -348,6 +438,13 @@ int main(int argc, char** argv) {
         for (const unsigned rows : {17U, 32U, 64U}) good = bench(rows, random, true) && good;
         return good ? 0 : 1;
     }
+    // --bench-tile: the wide heights per row tile (tile 1 = the per-row kernels), the controller_mix A/B of the ticket.
+    if (argc > 1 && std::strcmp(argv[1], "--bench-tile") == 0) {
+        bool good = true;
+        for (const unsigned tile : {1U, 2U, 4U, 8U})
+            for (const unsigned rows : {48U, 49U, 63U, 64U}) good = bench(rows, random, true, tile) && good;
+        return good ? 0 : 1;
+    }
     int failures = 0;
     for (const unsigned rows : {1U, 2U, 3U, 5U, 8U, 9U, 12U, 16U, 17U, 32U, 64U}) {
         std::size_t same = 0, total = 0;
@@ -357,6 +454,20 @@ int main(int argc, char** argv) {
         std::printf("controller-fused rows %u: identical %zu/%zu\n", rows, same, total);
         if (!good || same != total) ++failures;
     }
+    for (const unsigned count : {1U, 3U})
+        for (const Kind kind : {Kind::random, Kind::edge, Kind::nonfinite})
+            if (!site_case(count, kind, random, kind == Kind::random)) ++failures;
+    // Row-tile form against the incumbent launches at the wide verify heights, tails included (48 = whole 8-row tiles,
+    // 49 = a one-row tail, 63 = a seven-row tail, 64 = whole tiles).
+    for (const unsigned rows : {48U, 49U, 63U, 64U})
+        for (const unsigned tile : {2U, 4U, 8U}) {
+            std::size_t same = 0, total = 0;
+            bool good = true;
+            for (const Kind kind : {Kind::random, Kind::edge, Kind::nonfinite})
+                good = run(rows, kind, random, same, total, true, tile) && good;
+            std::printf("controller-fused row tile %u rows %u: identical %zu/%zu\n", tile, rows, same, total);
+            if (!good || same != total) ++failures;
+        }
     if (failures == 0) std::printf("controller-fused: PASS\n");
     else std::printf("controller-fused: FAIL (%d row counts)\n", failures);
     return failures == 0 ? 0 : 1;

@@ -15,16 +15,24 @@
 #define STRIX_NULL_HD
 #endif
 
+// MSVC hosts (cl.exe, and nvcc with cl.exe) have no __builtin_memcpy; memcpy is host and CUDA device callable.
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <cstring>
+#define STRIX_NULL_COPY(dst, src, n) ::memcpy(dst, src, n)
+#else
+#define STRIX_NULL_COPY(dst, src, n) __builtin_memcpy(dst, src, n)
+#endif
+
 namespace strix::core::null_ulp {
 
 STRIX_NULL_HD inline std::uint32_t bits_of(float f) {
     std::uint32_t b;
-    __builtin_memcpy(&b, &f, 4);
+    STRIX_NULL_COPY(&b, &f, 4);
     return b;
 }
 STRIX_NULL_HD inline float float_of(std::uint32_t b) {
     float f;
-    __builtin_memcpy(&f, &b, 4);
+    STRIX_NULL_COPY(&f, &b, 4);
     return f;
 }
 

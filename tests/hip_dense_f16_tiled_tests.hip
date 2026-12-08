@@ -14,6 +14,7 @@
 #include "serve/resident_dense_rows.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -30,6 +31,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #pragma clang fp contract(off)
@@ -267,6 +269,86 @@ template <class In, unsigned EngineRows> void reference(const Problem& p, float*
         q8_rows::launch_dense_f16(site, stream, false);
     }
 }
+// Two packed segments and a partial output tile. Use the same FP32 FMA
+// oracle for both WMMA forms, without a model or the whole-T benchmark.
+template <class In, unsigned Rows>
+void check_q8_operand(hipStream_t stream, unsigned width) {
+    constexpr unsigned outputs = 129U, split = 67U;
+    std::mt19937 rng(4192U);
+    const auto w = make_weights(width, outputs, 0U, rng);
+    const auto x = make_inputs(Rows, width, sizeof(In) == 2U, 0U, rng);
+    std::vector<In> input(x.size());
+    std::transform(x.begin(), x.end(), input.begin(), [](float v) -> In {
+        if constexpr (sizeof(In) == 2U) return bf16(v);
+        else return v;
+    });
+    Buffer weights(w.size()), activation(input.size() * sizeof(In)), output((Rows * outputs + 1U) * sizeof(float));
+    weights.upload(w);
+    activation.upload(input);
+    const auto* packed = weights.as<unsigned char>();
+    RefSite<In, Rows> site{activation.as<unsigned char>(), width * sizeof(In),
+        q8_rows::segments({{packed, split}, {packed + split * (width / 32U) * 34U, outputs - split}}),
+        width, outputs, output.as<float>()};
+    std::vector<float> exact(Rows * outputs);
+    double reference_abs = 0.0;
+    for (unsigned r = 0; r < Rows; ++r)
+        for (unsigned c = 0; c < outputs; ++c) {
+            float sum = 0.0F;
+            for (unsigned j = 0; j < width / 32U; ++j) {
+                const auto* block = w.data() + (c * (width / 32U) + j) * 34U;
+                const auto bits = static_cast<std::uint16_t>(block[0] | (block[1] << 8U));
+                const float scale = std::bit_cast<_Float16>(bits);
+                for (unsigned k = 0; k < 32U; ++k)
+                    sum = std::fma(x[r * width + 32U * j + k], scale * static_cast<float>(static_cast<std::int8_t>(block[2U + k])), sum);
+            }
+            exact[r * outputs + c] = sum;
+            reference_abs += std::fabs(sum);
+        }
+    for (const auto form : {q8_rows::OperandForm::F16Product, q8_rows::OperandForm::Bf16CodeScaleK32}) {
+        check(hipMemsetAsync(output.p, 0xff, output.bytes, stream), "poison output");
+        q8_rows::launch_dense_f16(site, stream, false, form);
+        check(hipGetLastError(), "Q8 operand launch");
+        check(hipStreamSynchronize(stream), "Q8 operand completion");
+        std::vector<float> actual(exact.size() + 1U);
+        check(hipMemcpy(actual.data(), output.p, output.bytes, hipMemcpyDeviceToHost), "Q8 operand download");
+        double sum = 0.0, max = 0.0;
+        for (std::size_t i = 0; i < exact.size(); ++i) {
+            require(std::isfinite(actual[i]), "Q8 operand produced nonfinite output or missed a store");
+            const auto abs = std::fabs(static_cast<double>(exact[i]) - actual[i]);
+            sum += abs;
+            max = std::max(max, abs);
+        }
+        const bool candidate = form == q8_rows::OperandForm::Bf16CodeScaleK32;
+        std::cout << "dense " << Rows << 'x' << width << " " << (sizeof(In) == 2U ? "bf16" : "fp32")
+                  << " " << (candidate ? "Bf16CodeScaleK32" : "F16Product")
+                  << " max_abs=" << max << " mean_abs=" << sum / static_cast<double>(exact.size()) << '\n';
+        require(std::bit_cast<std::uint32_t>(actual.back()) == 0xffffffffU && sum < 0.01 * reference_abs,
+            "Q8 operand excess error or padding overwrite");
+    }
+}
+template <class In>
+void check_q8_code_epoch(hipStream_t stream, unsigned flavor) {
+    constexpr unsigned rows = 264U;
+    const Shape shape{"BF16 code epoch", 640U, {128U, 130U}, sizeof(In) == 2U, 256U};
+    const auto p = make_problem(shape, rows, flavor, 194U);
+    Buffer ref(p.out->bytes);
+    for (unsigned r = 0; r < p.rows_up; r += 256U) {
+        const RefSite<In, 256U> site{p.input->as<unsigned char>() + r * p.stride(), p.stride(), p.segments(),
+            p.width, p.outputs, ref.as<float>() + static_cast<std::size_t>(r) * p.outputs};
+        q8_rows::launch_dense_f16(site, stream, false, q8_rows::OperandForm::Bf16CodeScaleK32);
+    }
+    check(hipMemsetAsync(p.out->p, 0xa5, p.out->bytes, stream), "poison full-span output");
+    q8_rows::tiled::launch_bf16_code_epoch(tiled_site<In>(p, p.out->as<float>()), rows, stream);
+    check(hipGetLastError(), "BF16 code epoch launch");
+    check(hipStreamSynchronize(stream), "BF16 code epoch sync");
+    std::vector<std::uint32_t> expected(rows * p.outputs), actual(p.rows_up * p.outputs);
+    check(hipMemcpy(expected.data(), ref.p, expected.size() * sizeof(float), hipMemcpyDeviceToHost), "striped BF16 code result");
+    check(hipMemcpy(actual.data(), p.out->p, p.out->bytes, hipMemcpyDeviceToHost), "full-span BF16 code result");
+    require(std::equal(expected.begin(), expected.end(), actual.begin()), "BF16 code epoch differs from the striped K32 chain");
+    require(std::all_of(actual.begin() + static_cast<std::ptrdiff_t>(expected.size()), actual.end(),
+            [](std::uint32_t word) { return word == 0xa5a5a5a5U; }), "BF16 code epoch wrote padded rows");
+}
+
 unsigned overflow_now() { return q8_rows::dense_f16_overflow_count(); }
 
 std::vector<std::uint32_t> download_u32(const Buffer& b, std::size_t n) {
@@ -702,10 +784,10 @@ void bench_ab_ksweep(hipStream_t stream) {
     }
 }
 void bench_ab(hipStream_t stream) {
-    if (std::getenv("STRIX_QPF2K_DENSE_AB")[0] == '5') { bench_ab_ksweep(stream); return; }
-    if (std::getenv("STRIX_QPF2K_DENSE_AB")[0] == '4') { bench_ab_fp16a(stream); return; }
-    if (std::getenv("STRIX_QPF2K_DENSE_AB")[0] == '2') { bench_ab_raster(stream); return; }
-    if (std::getenv("STRIX_QPF2K_DENSE_AB")[0] == '3') { bench_ab_inline(stream); return; }
+    if (::strix::levers::raw("STRIX_QPF2K_DENSE_AB")[0] == '5') { bench_ab_ksweep(stream); return; }
+    if (::strix::levers::raw("STRIX_QPF2K_DENSE_AB")[0] == '4') { bench_ab_fp16a(stream); return; }
+    if (::strix::levers::raw("STRIX_QPF2K_DENSE_AB")[0] == '2') { bench_ab_raster(stream); return; }
+    if (::strix::levers::raw("STRIX_QPF2K_DENSE_AB")[0] == '3') { bench_ab_inline(stream); return; }
     Buffer flush(256U << 20U);
     const unsigned reps = 16U;  // even: balanced AB / BA order
     // 1. Complete linears (convert + projection) of the FP16-scratch sites, forms 3 and 4.
@@ -744,14 +826,14 @@ void bench_ab(hipStream_t stream) {
 }
 void bench(hipStream_t stream) {
     Buffer flush(256U << 20U);
-    const char* only = std::getenv("STRIX_QPF2K_DENSE_BENCH_SHAPE");
+    const char* only = ::strix::levers::raw("STRIX_QPF2K_DENSE_BENCH_SHAPE");
     for (const auto& shape : shapes()) {
         if (std::string(shape.name).rfind("tail", 0) == 0) continue;
         if (only && std::string(shape.name).find(only) == std::string::npos) continue;
         // STRIX_QPF2K_DENSE_BENCH_ROWS=8192: that row count only; a comma list (e.g. 512,1024,1536) benches those
         // counts (short calls such as the tail chunk of a 17.7K prompt also take the tiled form from min_rows 512).
         std::vector<std::uint32_t> row_list{2048U, 4096U, 8192U};
-        if (const char* only_rows = std::getenv("STRIX_QPF2K_DENSE_BENCH_ROWS")) {
+        if (const char* only_rows = ::strix::levers::raw("STRIX_QPF2K_DENSE_BENCH_ROWS")) {
             row_list.clear();
             for (const char* s = only_rows; *s;) {
                 char* end = nullptr;
@@ -903,7 +985,7 @@ void fixed_bf16_rows_concurrent(hipStream_t serial) {
     fixed_trace::bf16_fixed_trace_receipt(std::cerr);  // allocates before any capture when the trace is set
     struct Shape { unsigned K, N, pitch; };
     std::vector<Shape> shapes{{2304U, 2304U, 0U}, {2304U, 512U, 0U}, {4096U, 2304U, 4096U + 64U}};
-    if (const char* raw = std::getenv("STRIX_FIXED_REPLAY_SHAPES"); raw && *raw) {
+    if (const char* raw = ::strix::levers::raw("STRIX_FIXED_REPLAY_SHAPES"); raw && *raw) {
         shapes.clear();
         const std::string text(raw);
         for (std::size_t at = 0; at < text.size();) {
@@ -915,7 +997,7 @@ void fixed_bf16_rows_concurrent(hipStream_t serial) {
             at = end + 1U;
         }
     }
-    const char* reps_raw = std::getenv("STRIX_FIXED_REPLAY_REPS");
+    const char* reps_raw = ::strix::levers::raw("STRIX_FIXED_REPLAY_REPS");
     const unsigned reps = reps_raw ? static_cast<unsigned>(std::strtoul(reps_raw, nullptr, 10)) : 20U;
     std::array<hipStream_t, kStreams> streams{};
     hipStream_t noise = nullptr;
@@ -1081,14 +1163,26 @@ void bench_fixed_bf16_rows(hipStream_t stream) {
 }
 }  // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
+    const bool q8_operand = argc == 2 && std::string_view(argv[1]) == "--q8-operand";
+    require(argc == 1 || q8_operand, "expected --q8-operand or no arguments");
     hipStream_t stream = nullptr;
     check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create stream");
-    if (std::getenv("STRIX_TEST_BF16_FIXED_ROWS")) fixed_bf16_rows(stream);
-    else if (std::getenv("STRIX_TEST_BF16_FIXED_CONCURRENT")) fixed_bf16_rows_concurrent(stream);
-    else if (std::getenv("STRIX_TEST_BF16_FIXED_BENCH")) bench_fixed_bf16_rows(stream);
-    else if (std::getenv("STRIX_QPF2K_DENSE_AB")) bench_ab(stream);
-    else if (std::getenv("STRIX_QPF2K_DENSE_BENCH")) bench(stream);
+    if (q8_operand) {
+        check_q8_operand<std::uint16_t, 64U>(stream, 2048U);
+        check_q8_operand<float, 32U>(stream, 512U);
+        for (unsigned flavor = 0; flavor < 2U; ++flavor) {
+            check_q8_code_epoch<std::uint16_t>(stream, flavor);
+            check_q8_code_epoch<float>(stream, flavor);
+        }
+        check(hipStreamDestroy(stream), "destroy stream");
+        return 0;
+    }
+    if (::strix::levers::raw("STRIX_TEST_BF16_FIXED_ROWS")) fixed_bf16_rows(stream);
+    else if (::strix::levers::raw("STRIX_TEST_BF16_FIXED_CONCURRENT")) fixed_bf16_rows_concurrent(stream);
+    else if (::strix::levers::raw("STRIX_TEST_BF16_FIXED_BENCH")) bench_fixed_bf16_rows(stream);
+    else if (::strix::levers::raw("STRIX_QPF2K_DENSE_AB")) bench_ab(stream);
+    else if (::strix::levers::raw("STRIX_QPF2K_DENSE_BENCH")) bench(stream);
     else gates(stream);
     check(hipStreamDestroy(stream), "destroy stream");
     return 0;

@@ -3,7 +3,7 @@
 // synchronisations differ), so ids and state bits cannot change; (2) a verify window never starts on a busy stream;
 // (3) a drafter graph replay never starts while work other than the commit tail is in flight; (4) switch off = the old
 // behaviour (every commit synchronises, nothing pending).
-#include "strix/spec/commit_tail.hpp"
+#include "strix/spec/verify/commit_tail.hpp"
 
 #include <cstdint>
 #include <cstdio>

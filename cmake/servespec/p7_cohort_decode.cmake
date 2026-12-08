@@ -63,6 +63,14 @@ strix_servespec_host_test(NAME strix-cohort-lane-hooks-tests
 strix_servespec_host_test(NAME strix-cohort-forward-prompts-tests
     SOURCES tests/cohort_forward_prompts_tests.cpp
     LIBS strix_serve)
+if(TARGET strix-cohort-forward-prompts-tests)
+    add_test(NAME strix-cohort-phase-receipt-tests COMMAND strix-cohort-forward-prompts-tests --phase-receipt)
+    set_tests_properties(strix-cohort-phase-receipt-tests PROPERTIES
+        TIMEOUT 60
+        ENVIRONMENT "STRIX_SERVE_RECEIPT=1"
+        FAIL_REGULAR_EXPRESSION "FAIL:"
+        PASS_REGULAR_EXPRESSION "verify_ms=10[.]000000 host_ms=3[0-9][0-9][0-9][.][0-9]+ ms=3[0-9][0-9][0-9][.][0-9]+ prompt=1")
+endif()
 if(TARGET strix_backend_cpu)
     strix_servespec_host_test(NAME strix-mixed-forward-reference-tests
         SOURCES tests/mixed_forward_reference_tests.cpp
@@ -75,6 +83,7 @@ strix_servespec_host_test(NAME strix-cohort-lane-speculation-tests
     LIBS strix_serve)
 if(TARGET strix-cohort-lane-speculation-tests)
     add_test(NAME strix-adaptive-draft-cohort-tests COMMAND strix-cohort-lane-speculation-tests --adaptive-draft)
+    add_test(NAME strix-adaptive-table-cohort-tests COMMAND strix-cohort-lane-speculation-tests --adaptive-table)
 endif()
 # Composed full-depth speculative round switch (STRIX_SERVE_FIXED_ROUND): resolution, receipt, implied defaults.
 strix_servespec_host_test(NAME strix-fixed-spec-round-tests
@@ -83,6 +92,15 @@ strix_servespec_host_test(NAME strix-fixed-spec-round-tests
 # Fixed served depth switch (STRIX_SERVE_FIXED_DEPTH): K for every live lane, structural caps only, receipt.
 strix_servespec_host_test(NAME strix-fixed-serve-depth-tests
     SOURCES tests/serve/fixed_serve_depth_tests.cpp
+    LIBS strix_serve)
+# Tail rounds of the fixed depth (STRIX_SERVE_TAIL_DEPTH): one depth per round from lane acceptance and measured walls;
+# busy-window steady / tail / wall receipt fields.
+strix_servespec_host_test(NAME strix-tail-round-depth-tests
+    SOURCES tests/serve/tail_round_depth_tests.cpp
+    LIBS strix_serve)
+# Chained served round (STRIX_SERVE_ROUND_CHAIN, default off): the settled fixed-depth round carries its successor draft.
+strix_servespec_host_test(NAME strix-round-chain-tests
+    SOURCES tests/serve/round_chain_tests.cpp
     LIBS strix_serve)
 # Wide mixed verify graphs (STRIX_SERVE_WIDE_MIXED_GRAPHS, default off): verify-kind passes above the verify rows get a
 # padded class up to the pass budget; off keeps the incumbent clamp.

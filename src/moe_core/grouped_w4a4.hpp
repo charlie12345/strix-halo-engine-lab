@@ -83,6 +83,15 @@ static_assert(narrow_decode_tile(64U, true, 4U) == Tile{16U, 64U, 3U, 2U} &&
                   narrow_decode_tile(8U, false, 0U) == Tile{16U, 32U, 3U, 2U},
               "narrow decode tile: 16 rows at a routed mean <= 16 or a bound <= 16");
 
+// Wide decode pays for the union of experts. Keep the existing expert
+// descriptors and use the two-panel load schedule for their projections.
+constexpr bool wide_decode_tiles(unsigned rows) noexcept { return rows >= 64U && rows <= 512U; }
+
+inline bool wide_decode_tiles_enabled() {
+    static const bool enabled = ::strix::env_flag_default_off("STRIX_CUDA_MOE_WIDE_NATIVE_TILE");
+    return enabled;
+}
+
 constexpr unsigned decode_tile_stages(unsigned rows) {
     if (rows <= 32U) return 2U;
     return rows == 64U ? 3U : 4U;

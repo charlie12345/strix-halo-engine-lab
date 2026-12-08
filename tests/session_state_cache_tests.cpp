@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <iterator>
 #include <optional>
+#include "strix/levers.hpp"
 #if defined(__linux__)
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -511,7 +512,7 @@ int main() {
         { std::ofstream f(model,std::ios::binary|std::ios::trunc); f<<"second complete file, different length"; }
         check(first!=strix::session_cached_file_hash(model),"file identity cache failed to invalidate");
         EnvGuard restore_test_env("STRIX_SESSION_CPU_TEST");
-        const char* old_env = std::getenv("STRIX_SESSION_CPU_TEST");
+        const char* old_env = ::strix::levers::raw("STRIX_SESSION_CPU_TEST");
         const std::optional<std::string> old_value = old_env ? std::optional<std::string>{old_env} : std::nullopt;
         const auto set_test_env = [](const char* value) {
 #ifdef _WIN32

@@ -12,6 +12,7 @@
 #include "strix/cuda/ds41_core.hpp"
 #include "strix/cuda/ds41_layer_core.hpp"
 #include "strix/cuda/ds41_weights.hpp"
+#include "strix/levers.hpp"
 
 #include "strix/deepseek41_model.hpp"
 #include "strix/deepseek41_plan.hpp"
@@ -106,7 +107,7 @@ int run_layer_core(c::TensorFile& w, const Capture& cap, const m::Config& cfg) {
     c::Stream st;
     const auto s = st.get();
     c::LayerCore core(w, 0, cap.layers, true, true, 1, s);
-    const char* fuse = std::getenv("STRIX_DS41_CUDA_TAP_FUSE");
+    const char* fuse = ::strix::levers::raw("STRIX_DS41_CUDA_TAP_FUSE");
     if (fuse && std::string(fuse) == "1") core.set_decode_fusions(true, true);
     std::uint32_t failures = 0, equal = 0;
     const StepCapture* step = nullptr;

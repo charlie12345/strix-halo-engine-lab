@@ -46,7 +46,7 @@ __device__ __forceinline__ void project_f16x_body(const unsigned char* gate,cons
 #undef STRIX_F16X_BATCH_TILE
 #undef STRIX_F16X_LDS
 }
-// Clamp trait of the same body (project_prefill_f16x_clamped's lines: h = silu(min(g, L)) * clamp(u, -L, L)), Q4_K, Core 0;
+// Clamp trait of the same body (project_quantized_prefill_f16x_clamped's lines: h = silu(min(g, L)) * clamp(u, -L, L)), Q4_K, Core 0;
 // the item form of the K-quant envelope's DA16 gate/up (hip_moe_prefill_da16.inc).
 template<unsigned Tune,bool Reuse,class Tile=F16TileX<Tune,0U>>
 __device__ __forceinline__ void project_f16x_body_clamped(const unsigned char* gate,const unsigned char* up,const PrefillRows& view,
@@ -92,7 +92,7 @@ inline unsigned* p1_counter_pool(bool setup = false) {
 // STRIX_QPF2K_MOE_LAG (tests / measurement; 1..65535, default 6): the lag L in batches (>= the batch count: every gate/up
 // ticket before every down ticket; 65535: the strict control, see P1Args).
 inline unsigned p1_lag() {
-    static const unsigned lag=[]{const char* v=std::getenv("STRIX_QPF2K_MOE_LAG");const int n=v?std::atoi(v):6;
+    static const unsigned lag=[]{const char* v=::strix::levers::raw("STRIX_QPF2K_MOE_LAG");const int n=v?std::atoi(v):6;
         return n>=1&&n<=65535?static_cast<unsigned>(n):6U;}();
     return lag;
 }

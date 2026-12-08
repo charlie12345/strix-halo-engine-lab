@@ -1,3 +1,4 @@
+#include "strix/session/paired_disk_quota.hpp"
 #include "strix/minimax/session_cache.hpp"
 #include "strix/session/checkpoint_io.hpp"
 #include "strix/minimax/model_assets.hpp"
@@ -847,49 +848,27 @@ void Cache::checkpoint(Checkpoint c) {
   agree(ok, exchange_, "session_budget: disk-lock");
   // Keep the lock through admission, eviction, payload write and manifest
   // publication. Existing generations remain charged during replacement.
-  // Rank 0 selects the disk LRU victim; both ranks delete the same id. Orphan
-  // generations are pruned too, so interrupted publication cannot bypass the cap.
-  for (;;) {
-    bool fits = true;
-    std::string victim;
-    try {
-      fits = stats().disk_bytes <= disk_budget_ - b.size();
-      if (!fits && rank_ == 0) {
-        auto oldest = std::filesystem::file_time_type::max();
-        for (const auto& e : std::filesystem::directory_iterator(directory_)) {
-          if (e.path().extension() != ".session") continue;
-          const auto name = e.path().filename().string();
-          const auto dot = name.find('.');
-          if (dot == std::string::npos || name.substr(0,dot)==c.id) continue;
-          if (e.last_write_time() < oldest) { oldest = e.last_write_time(); victim = name.substr(0, dot); }
-        }
-      }
-    } catch (...) { ok = false; }
-    agree(ok, exchange_, "session_budget: disk-scan");
-    const auto peer_fit = exchange_(Bytes{static_cast<std::uint8_t>(fits)});
-    if (fits && !peer_fit.empty() && peer_fit[0]) break;
-    if (rank_ == 0 && victim.empty()) {
-      // The peer may have more orphan bytes. Select its oldest id if local fits.
-      victim = "";
+  // Both ranks delete the same victim, including any orphaned generations.
+  const auto fits = [&] { return stats().disk_bytes <= disk_budget_ - b.size(); };
+  const auto scan = [&] {
+    namespace fs = std::filesystem;
+    ::strix::session::OldestDiskEntry<fs::file_time_type, std::string> oldest;
+    for (const auto& entry : fs::directory_iterator(directory_)) {
+      if (entry.path().extension() != ".session") continue;
+      const auto filename = entry.path().filename().string();
+      const auto dot = filename.find('.');
+      if (dot == std::string::npos) continue;
+      auto candidate = filename.substr(0, dot);
+      if (candidate != c.id) oldest.offer(entry.last_write_time(), std::move(candidate));
     }
-    std::string local_victim = victim;
-    try {
-    if (rank_ != 0 && !fits) {
-      auto oldest = std::filesystem::file_time_type::max();
-      for (const auto& e : std::filesystem::directory_iterator(directory_))
-        if (e.path().extension() == ".session" && e.path().filename().string().substr(0,e.path().filename().string().find('.')) != c.id && e.last_write_time() < oldest) {
-          oldest = e.last_write_time(); local_victim = e.path().filename().string().substr(0, e.path().filename().string().find('.'));
-        }
-    }
-    } catch (...) { ok = false; }
-    agree(ok, exchange_, "session_budget: peer-disk-scan");
-    auto peer_victim = exchange_(string_bytes(local_victim));
-    if (rank_ == 0 && victim.empty()) victim.assign(peer_victim.begin(), peer_victim.end());
-    peer_victim = exchange_(string_bytes(victim));
-    if (rank_ != 0) victim.assign(peer_victim.begin(), peer_victim.end());
-    require(!victim.empty(), "session_budget: no disk LRU victim");
-    erase_locked(victim); ++evictions_;
-  }
+    return std::move(oldest).victim();
+  };
+  const auto remove = [&](const std::string& victim) { erase_locked(victim); ++evictions_; };
+  const auto disk_peer = ::strix::session::disk_quota_peer(rank_ == 0,
+      ::strix::session::DiskQuotaWire::lead_scan_before_fit,
+      {"session_budget: disk-scan", "session_budget: peer-disk-scan"},
+      exchange_, [&](bool success, const char* phase) { agree(success, exchange_, phase); });
+  require(::strix::session::paired_disk_reserve(fits, scan, remove, disk_peer), "session_budget: no disk LRU victim");
   ok = true;
   try {
     const auto write_start = std::chrono::steady_clock::now();

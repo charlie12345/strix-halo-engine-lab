@@ -8,6 +8,7 @@
 
 #include "dflash_math.hpp"
 #include "strix/attn/cache_rows.hpp"
+#include "strix/attn/prepared_lanes.hpp"
 #include "strix/exec/draft_graph.hpp"
 #include "strix/spec/draft/pick_confidence.hpp"
 #include "strix/spec/round_frontier.hpp"
@@ -73,8 +74,8 @@ struct WidenRoundTaps {
     }
 };
 
-struct GroupedConvBlocks {
-    GroupedConv<std::uint16_t, true> block;
+struct GroupedDeltaConvolutionBlocks {
+    GroupedDeltaConvolution<std::uint16_t, true> block;
     unsigned rows, delta_width;
 
     STRIX_DFLASH_HD void operator()(std::size_t i) const {
@@ -145,7 +146,7 @@ STRIX_DFLASH_HD inline std::uint64_t rank_key(float value, std::uint32_t id) {
     if (magnitude >= 0x7f800000U) return 0U;
     if (magnitude == 0U) bits = 0U;
     const auto ordered = (bits & 0x80000000U) != 0U ? ~bits : bits ^ 0x80000000U;
-    return (std::uint64_t{ordered} << 32U) | ~id;
+    return (std::uint64_t{ordered} << 32U) | std::uint64_t{static_cast<std::uint32_t>(~id)};
 }
 
 STRIX_DFLASH_HD inline std::uint32_t rank_id(std::uint64_t key) {
@@ -476,8 +477,10 @@ struct TapSlice {
     unsigned offset, position;
 };
 
+// A by-value launch argument; the capacity is the block lane band, so one C64 context batch (one slice per lane, plus
+// the slice a chunk boundary splits) widens, rotates and stores in one launch each instead of four.
 struct TapBlock {
-    static constexpr unsigned capacity = 16U;
+    static constexpr unsigned capacity = attn::lanes::kMaxPreparedBf16BlockLanes;
     TapSlice slices[capacity];
     unsigned count, rows;
 
@@ -651,7 +654,9 @@ struct BatchPaths {
             }
             return;
         }
-        if (!Sampled || input.temperature == 0.0 || K == 1U) {
+        bool greedy = !Sampled;  // a non-const flag: the constant template test is no MSVC C4127 under /WX
+        greedy = greedy || input.temperature == 0.0 || K == 1U;
+        if (greedy) {
             GreedyPath{edges, ids, depth, K, selected, claims}(0U);
             return;
         }

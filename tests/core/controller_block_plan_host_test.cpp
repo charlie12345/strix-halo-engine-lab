@@ -1,12 +1,14 @@
 // Host admission and row policy of the fused controller (no device access).
 #include "core/controller_block_plan.hpp"
 #include "cuda/core/dense/controller_block_cuda_plan.hpp"
+#include "strix/serve/controller_fusion.hpp"
 #include "strix/serve/resident_dense_policy.hpp"
 
 #include <sstream>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <vector>
 
 namespace cb = strix::core::controller_block;
 
@@ -89,6 +91,105 @@ void expect(const char* name, bool got, bool want) {
     if (got != want) {
         std::printf("controller-block-plan: FAIL %s admitted %d expected %d\n", name, got ? 1 : 0, want ? 1 : 0);
         ++failures;
+    }
+}
+
+// Host oracle of the row-tile form: walks the launch grids of the per-row form (tile 1) and of the row-tile form the
+// way the device bodies do (blocks in any order, rows of a block ascending) and checks that every (row, latent) and
+// every (row, gate output) is produced exactly once, that a row's latents are all produced before its gate values
+// (down launch first), that each row's ticket reaches gridDim.x of the gate launch exactly once (one final norm), and
+// that the per-row value each schedule stores is the same. The stored value is a function of the row's operands and
+// the output index only (that is what the device bodies keep), modelled by value_of.
+float value_of(unsigned row, unsigned index) {
+    return static_cast<float>(row * 7919U + index) * 0.5F - 3.0F;
+}
+
+struct Schedule {
+    std::vector<float> latent, controlled;
+    std::vector<unsigned> latent_writes, controlled_writes, tickets, norms;
+    bool ordered = true;
+};
+
+Schedule walk(unsigned rows, unsigned requested) {
+    constexpr unsigned width = cb::InstantiatedShape::width, groups = cb::kThreads / 32U;
+    const unsigned tile = cb::resolved_row_tile(rows, requested);
+    const unsigned tiles = cb::row_tiles(rows, tile), gate_blocks = width / cb::kGateOutputs;
+    Schedule s;
+    s.latent.assign(std::size_t{rows} * cb::kRank, 0.0F);
+    s.latent_writes.assign(s.latent.size(), 0U);
+    s.controlled.assign(std::size_t{rows} * width, 0.0F);
+    s.controlled_writes.assign(s.controlled.size(), 0U);
+    s.tickets.assign(rows, 0U);
+    s.norms.assign(rows, 0U);
+    // Launch 1: blocks visited y-major in reverse (the dispatch order is free), rows of a block ascending.
+    for (unsigned y = tiles; y-- > 0U;)
+        for (unsigned block = cb::kDownBlocks; block-- > 0U;) {
+            unsigned previous = 0U;
+            for (unsigned i = 0; i < cb::tile_row_count(rows, tile, y); ++i) {
+                const unsigned row = cb::tile_first_row(tile, y) + i;
+                if (i != 0U && row <= previous) s.ordered = false;
+                previous = row;
+                if (block == 0U) s.tickets[row] = 0U;
+                for (unsigned wave = 0; wave < groups; ++wave) {
+                    const unsigned o = block * groups + wave;
+                    s.latent[std::size_t{row} * cb::kRank + o] = value_of(row, o);
+                    ++s.latent_writes[std::size_t{row} * cb::kRank + o];
+                }
+            }
+        }
+    // Launch 2: every latent of a row is in place (stream order); per-row tickets.
+    for (unsigned y = 0; y < tiles; ++y)
+        for (unsigned block = 0; block < gate_blocks; ++block) {
+            const unsigned first = cb::tile_first_row(tile, y), count = cb::tile_row_count(rows, tile, y);
+            for (unsigned i = 0; i < count; ++i) {
+                float sum = 0.0F;  // the row's latents (each must be in place)
+                for (unsigned r = 0; r < cb::kRank; ++r) sum += s.latent[std::size_t{first + i} * cb::kRank + r];
+                for (unsigned n = block * cb::kGateOutputs; n < (block + 1U) * cb::kGateOutputs; ++n) {
+                    const std::size_t at = std::size_t{first + i} * width + n;
+                    s.controlled[at] = value_of(first + i, n) + sum;
+                    ++s.controlled_writes[at];
+                }
+            }
+            for (unsigned i = 0; i < count; ++i)
+                if (s.tickets[first + i]++ == gate_blocks - 1U) ++s.norms[first + i];
+        }
+    return s;
+}
+
+void row_tile_oracle() {
+    static_assert(cb::resolved_row_tile(64U, 1U) == 1U && cb::resolved_row_tile(64U, 0U) == 1U);
+    static_assert(cb::resolved_row_tile(1U, 8U) == 1U && cb::resolved_row_tile(3U, 8U) == 3U);
+    static_assert(cb::resolved_row_tile(64U, 4U) == 4U && cb::resolved_row_tile(64U, 32U) == cb::kMaxRowTile);
+    static_assert(cb::row_tiles(48U, 8U) == 6U && cb::row_tiles(49U, 8U) == 7U && cb::row_tiles(63U, 8U) == 8U);
+    static_assert(cb::row_tiles(64U, 8U) == 8U && cb::row_tiles(49U, 4U) == 13U && cb::row_tiles(5U, 0U) == 0U);
+    static_assert(cb::tile_row_count(49U, 8U, 6U) == 1U && cb::tile_row_count(63U, 8U, 7U) == 7U);
+    static_assert(cb::tile_row_count(64U, 8U, 7U) == 8U && cb::tile_row_count(48U, 8U, 6U) == 0U);
+    static_assert(cb::tile_row_count(63U, 4U, 15U) == 3U && cb::tile_first_row(4U, 15U) == 60U);
+    // The lever's values: unset / "1" / unknown keep the per-row form.
+    static_assert(serve::hip_controller_row_tile_of(0) == 1U && serve::hip_controller_row_tile_of(1) == 2U);
+    static_assert(serve::hip_controller_row_tile_of(2) == 4U && serve::hip_controller_row_tile_of(3) == 8U);
+    static_assert(serve::hip_controller_row_tile_of(-1) == 1U && serve::hip_controller_row_tile_of(4) == 1U);
+    for (const unsigned rows : {1U, 2U, 3U, 16U, 17U, 48U, 49U, 63U, 64U}) {
+        const Schedule reference = walk(rows, 1U);
+        for (const unsigned requested : {1U, 2U, 4U, 8U}) {
+            const Schedule tiled = walk(rows, requested);
+            bool once = tiled.ordered;
+            for (unsigned w : tiled.latent_writes) once = once && w == 1U;
+            for (unsigned w : tiled.controlled_writes) once = once && w == 1U;
+            for (unsigned n : tiled.norms) once = once && n == 1U;
+            const bool same = tiled.latent == reference.latent && tiled.controlled == reference.controlled;
+            char name[96];
+            std::snprintf(name, sizeof name, "row tile %u rows %u: every output once, one norm per row", requested, rows);
+            expect(name, once, true);
+            std::snprintf(name, sizeof name, "row tile %u rows %u: same values as the per-row form", requested, rows);
+            expect(name, same, true);
+        }
+        // Tail rows: the last tile of the 8-row form holds rows % 8 (or 8).
+        const unsigned tile = cb::resolved_row_tile(rows, 8U), tiles = cb::row_tiles(rows, tile);
+        unsigned covered = 0U;
+        for (unsigned y = 0; y < tiles; ++y) covered += cb::tile_row_count(rows, tile, y);
+        expect("row tiles cover the rows", covered == rows &&
+               cb::tile_row_count(rows, tile, tiles - 1U) == (rows % tile == 0U ? tile : rows % tile), true);
     }
 }
 
@@ -276,6 +377,8 @@ int main() {
     a.rows = 64U;
     a.scratch_elements = cb::scratch_elements_for(a.rows, width) - 1U;
     expect("CUDA Split-K scratch one word short", cuda::controller_block_admits(a, true), false);
+
+    row_tile_oracle();
 
     if (failures == 0) std::printf("controller-block-plan: PASS\n");
     return failures == 0 ? 0 : 1;

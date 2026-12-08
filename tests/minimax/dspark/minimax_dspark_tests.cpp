@@ -4,6 +4,7 @@
 // (host_y.f32, host.json) for the device test.
 #include "../../../src/minimax/dspark/minimax_dspark.hpp"
 #include "../../../src/minimax/dspark/minimax_ngram.hpp"
+#include "strix/levers.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -248,8 +249,8 @@ void test_copy_drafter() {
 }
 
 void test_real() {
-    const char* dir = std::getenv("STRIX_MM_DSPARK_DIR");
-    const char* case_env = std::getenv("STRIX_MM_DSPARK_CASE");
+    const char* dir = ::strix::levers::raw("STRIX_MM_DSPARK_DIR");
+    const char* case_env = ::strix::levers::raw("STRIX_MM_DSPARK_CASE");
     if (dir == nullptr || case_env == nullptr) {
         std::printf("SKIP real weights (set STRIX_MM_DSPARK_DIR and STRIX_MM_DSPARK_CASE)\n");
         return;

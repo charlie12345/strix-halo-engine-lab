@@ -1,5 +1,6 @@
-#include "strix/mtp_context_draft.hpp"
-#include "strix/mtp_window_controller.hpp"
+#include "strix/spec/lookup/mtp_context_draft.hpp"
+#include "strix/spec/mtp/mtp_window_controller.hpp"
+#include "strix/spec/verify/greedy_prefix.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -74,6 +75,30 @@ V prompt_like(std::size_t n, std::uint32_t seed) {
 }
 int main() {
     {
+        MtpContextDraft d;
+        d.reset(V{1,1});
+        std::vector<double> acceptance;
+        auto proposal=d.begin_lookup_first(1,7,acceptance);
+        check(proposal==V{1} && acceptance.size()==1,"lookup-first returns a short prefix with room for MTP");
+        proposal.push_back(4);
+        proposal.push_back(9);
+        const V truth{1,4,5};
+        const auto accepted=strix::spec::greedy_matching_prefix(proposal,truth);
+        check(accepted==2U,"the exact verifier rejects a model continuation after a matching copy");
+        d.finish_cycle(truth,proposal.size(),accepted);
+        check(d.stats().accepted_rows==1U && d.stats().copy_first_cycles==0,
+            "the MTP suffix does not count towards context acceptance");
+        check(d.begin_lookup_first(5,7,acceptance).empty() && acceptance.empty(),
+            "a context miss leaves the full depth to MTP");
+
+        d.reset(V{1,2,3,4,1});
+        check(d.begin_lookup_first(2,2,acceptance)==V({3,4}) && d.stats().copy_first_cycles==1,
+            "a full lookup avoids the MTP predictor");
+        d.finish_cycle(V{7},2U,0U);
+        check(d.stats().accepted_rows==0U && d.stats().extension_rows==2U,
+            "the target may reject the very first candidate of a full lookup");
+    }
+    {
         MtpContextDraftConfig c; c.max_suffix = 2;
         MtpContextDraft d(c);
         // The most recent occurrence disagrees with two older ones; vote must win.
@@ -112,6 +137,21 @@ int main() {
         d.finish_cycle(V{777}, 1, 0);
         check(d.stats().extension_rows == 1 && d.stats().accepted_rows == 0, "rejected copy input counted as delivered, never accepted");
         check(d.acceptance(2, true, 0) < 0.7, "a cold miss immediately lowers posterior below gate (single occurrence = unanimous)");
+    }
+    {
+        V prompt;
+        for (std::uint32_t token = 1U; token <= 50U; ++token) prompt.push_back(token);
+        prompt.push_back(1U);
+        for (const std::uint32_t cap : {7U, 15U, 31U}) {
+            MtpContextDraftConfig config;
+            config.max_rows = cap;
+            MtpContextDraft d(config);
+            d.reset(prompt);
+            std::vector<double> acceptance;
+            const auto draft = d.begin_cycle(2U, {}, 0U, 32U, acceptance);
+            check(draft == V(prompt.begin() + 2, prompt.begin() + 2 + cap) && acceptance.size() == cap,
+                  "context copy honors 8, 16 and 32 row verify budgets");
+        }
     }
     {
         MtpContextDraft d; d.reset(V{1,2,3,4,5,6,99,1});

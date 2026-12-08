@@ -10,10 +10,13 @@
 #include "msa_inblock_layout.hpp"
 #include "msa_select_dump.hpp"
 #include "attn_core/chunk_exact_combine.hpp"
+#include "attn_core/select_mark_radix_hip.hpp"
 #include "attn_core/index_score_band.hpp"
 #include "attn_core/index_score_wmma.hpp"
 #include "attn_core/sparse_flash_keysplit.hpp"
 #include "attn_core/sparse_flash_rowgroup.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/levers.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -31,7 +34,6 @@ constexpr unsigned kChunks16 = kBlock * kHeadDim * 2 / 16;  // 16-byte pieces of
 constexpr unsigned kPartial = 2 + kHeadDim;
 using InblockLayout = inblock::Layout<kHeadDim, kMaxChunks, kGroup, kTile>;
 static_assert(InblockLayout::kSharedBytes == 18496);
-constexpr unsigned kCountMax = 256;         // selection: rank by counting up to this many candidates, else radix
 
 // butterfly_sum, norm_rope_lane: msa_norm_rope.hpp (shared with the q projection finish)
 // Chunk-partial combine: the shared exact form (attn_core/chunk_exact_combine.hpp) with the declared exp.
@@ -582,98 +584,9 @@ static_assert(IdxWmmaPolicyT<false>::kRows == 64U && IdxWmmaPolicyT<true>::kRows
 
 // ---------------------------------------------------------------- attend launch (K3 + K4 + combine)
 
-__device__ __forceinline__ std::uint32_t order_key(float x) {
-    const std::uint32_t b = f2u(x == 0.0F ? 0.0F : x);
-    return (b & 0x80000000U) != 0U ? ~b : (b | 0x80000000U);
-}
-// Inclusive block scan of one flag per thread (NT threads); returns the prefix and the block total.
-template <unsigned NT> __device__ __forceinline__ unsigned block_scan(bool flag, unsigned* wave_tot, unsigned& total) {
-    const unsigned lane = threadIdx.x & 31U, wave = threadIdx.x >> 5U;
-    const unsigned mask = static_cast<unsigned>(__ballot(flag));
-    const unsigned in_wave = static_cast<unsigned>(__popc(mask & ((2U << lane) - 1U)));
-    if (lane == 31U) wave_tot[wave] = static_cast<unsigned>(__popc(mask));
-    __syncthreads();
-    unsigned before = 0;
-    total = 0;
-    for (unsigned w = 0; w < NT / 32; ++w) {
-        if (w < wave) before += wave_tot[w];
-        total += wave_tot[w];
-    }
-    __syncthreads();
-    return before + in_wave;
-}
-// Marks chosen[i] for the k best of n keys by (key desc, index asc), n > k: rank by counting for small n, else a
-// 4-pass 8-bit radix threshold (digit found by a parallel suffix scan of the histogram; each thread owns 256 / NT
-// consecutive digits from the top) and the ties at the threshold in index order. Same total order as the K3 kernel,
-// so the same set. Integer counts only.
-template <unsigned NT>
-__device__ void choose_topk(const std::uint32_t* keys, std::uint32_t n, std::uint32_t k, std::uint8_t* chosen,
-                            unsigned* hist, unsigned* wave_tot, std::uint32_t* sh) {
-    constexpr unsigned D = NT >= 256 ? 1U : 256 / NT;  // digits per thread (threads past 256 own none)
-    const unsigned tid = threadIdx.x, lane = tid & 31U, wave = tid >> 5U;
-    if (n <= kCountMax) {
-        for (std::uint32_t i = tid; i < n; i += NT) {
-            const std::uint32_t key = keys[i];
-            std::uint32_t beaten = 0;
-            for (std::uint32_t o = 0; o < n; ++o) {
-                const std::uint32_t ko = keys[o];
-                beaten += (ko > key || (ko == key && o < i)) ? 1U : 0U;
-            }
-            chosen[i] = beaten < k ? 1U : 0U;
-        }
-        __syncthreads();
-        return;
-    }
-    std::uint32_t prefix = 0, prefix_mask = 0, need = k;
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        for (unsigned i = tid; i < 256; i += NT) hist[i] = 0;
-        __syncthreads();
-        for (unsigned i = tid; i < n; i += NT)
-            if ((keys[i] & prefix_mask) == prefix) atomicAdd(&hist[(keys[i] >> shift) & 255U], 1U);
-        __syncthreads();
-        // Thread t owns digits 255 - (t * D + i), i < D: count of keys with digit >= each, by an inclusive scan.
-        unsigned h[D], own = 0;
-        if (tid * D < 256) {
-            for (unsigned i = 0; i < D; ++i) {
-                h[i] = hist[255U - (tid * D + i)];
-                own += h[i];
-            }
-        }
-        unsigned incl = own;
-        for (unsigned d = 1; d < 32; d <<= 1U) {
-            const unsigned y = static_cast<unsigned>(__shfl_up(static_cast<int>(incl), d, 32));
-            if (lane >= d) incl += y;
-        }
-        if (lane == 31U) wave_tot[wave] = incl;
-        __syncthreads();
-        if (tid * D < 256) {
-            for (unsigned w = 0; w < wave; ++w) incl += wave_tot[w];
-            unsigned above = incl - own;  // keys with a larger digit than this thread's first ("above" of the serial search)
-            for (unsigned i = 0; i < D; ++i) {
-                if (above < need && above + h[i] >= need) {
-                    sh[0] = prefix | ((255U - (tid * D + i)) << shift);
-                    sh[1] = need - above;
-                }
-                above += h[i];
-            }
-        }
-        __syncthreads();
-        prefix = sh[0];
-        need = sh[1];
-        prefix_mask |= 255U << shift;
-    }
-    unsigned ties_before = 0;
-    for (std::uint32_t base = 0; base < n; base += NT) {
-        const std::uint32_t i = base + tid;
-        const std::uint32_t key = i < n ? keys[i] : 0U;
-        const bool tie = i < n && key == prefix;
-        unsigned tie_total = 0;
-        const unsigned tie_rank = ties_before + block_scan<NT>(tie, wave_tot, tie_total);  // inclusive
-        if (i < n) chosen[i] = (key > prefix || (tie && tie_rank <= need)) ? 1U : 0U;
-        ties_before += tie_total;
-    }
-    __syncthreads();
-}
+using attn_core::select::block_scan;
+using attn_core::select::mark_radix_topk;
+using attn_core::select::order_key_zero_equal;
 
 template <unsigned NT> struct SelScratch {
     std::uint32_t keys[kMaxBlocks];
@@ -739,9 +652,9 @@ template <unsigned HW, bool DENSE> __global__ __launch_bounds__(HW * 32) void at
         cnt = kTopK;
         const std::uint32_t rest = nb - 1;
         const float* sc = v.scores + static_cast<std::size_t>(rg) * v.max_blocks;  // index head g = KV head g
-        for (unsigned b = tid; b < rest; b += NT) S.sel.keys[b] = order_key(sc[b]);
+        for (unsigned b = tid; b < rest; b += NT) S.sel.keys[b] = order_key_zero_equal(sc[b]);
         __syncthreads();
-        choose_topk<NT>(S.sel.keys, rest, kTopK - 1, S.sel.chosen, S.sel.hist, S.sel.wave_tot, S.sel.sh);
+        mark_radix_topk<NT, true>(S.sel.keys, rest, kTopK - 1, S.sel.chosen, S.sel.hist, S.sel.wave_tot, S.sel.sh);
         const bool out = c == 0 && part == 0;
         unsigned before = 0;  // ascending compaction (block scans), slot c's id is this block's chunk
         for (std::uint32_t base = 0; base < rest; base += NT) {
@@ -1050,9 +963,9 @@ __global__ __launch_bounds__(HW * 32) void attend2_kernel(View input, int select
             blk = rest;  // the newest block, always last: no need to select
         } else {
             const float* sc = v.scores + static_cast<std::size_t>(rg) * v.max_blocks;  // index head g = KV head g
-            for (unsigned b = tid; b < rest; b += NT) sel.keys[b] = order_key(sc[b]);
+            for (unsigned b = tid; b < rest; b += NT) sel.keys[b] = order_key_zero_equal(sc[b]);
             __syncthreads();
-            choose_topk<NT>(sel.keys, rest, kTopK - 1, sel.chosen, sel.hist, sel.wave_tot, sel.sh);
+            mark_radix_topk<NT, true>(sel.keys, rest, kTopK - 1, sel.chosen, sel.hist, sel.wave_tot, sel.sh);
             const bool out = c == 0 && part == 0;
             unsigned before = 0;  // ascending compaction (block scans), slot c's id is this block's chunk
             for (std::uint32_t base = 0; base < rest; base += NT) {
@@ -1335,7 +1248,7 @@ __global__ __launch_bounds__(256) void prefill_index_refine_kernel(PrefillView p
         norm_rope_lane(x, v.iq_w, v.rope[r], lane);
         *reinterpret_cast<float4*>(q + lane * kDimsPerLane) = make_float4(x[0], x[1], x[2], x[3]);
     }
-    for (unsigned b = tid; b < rest; b += 256) sel.keys[b] = order_key(sc[b]);
+    for (unsigned b = tid; b < rest; b += 256) sel.keys[b] = order_key_zero_equal(sc[b]);
     __syncthreads();
     const auto fmax = [](float a, float b) { return a > b ? a : b; };
     const auto fmin = [](float a, float b) { return a < b ? a : b; };
@@ -1343,7 +1256,7 @@ __global__ __launch_bounds__(256) void prefill_index_refine_kernel(PrefillView p
     const float wq = aidx::group_reduce(tid < kIdxDim ? __builtin_fabsf(1.0F + v.iq_w[tid]) : 0.0F, fslot, fmax);
     const float wk = aidx::group_reduce(tid < kIdxDim ? __builtin_fabsf(1.0F + v.ik_w[tid]) : 0.0F, fslot, fmax);
     const float delta = aidx::kSplitDotRelError * (static_cast<float>(kIdxDim) * 1.01F) * wq * wk * kScale;
-    choose_topk<256>(sel.keys, rest, kTopK - 1, sel.chosen, sel.hist, sel.wave_tot, sel.sh);
+    mark_radix_topk<256, true>(sel.keys, rest, kTopK - 1, sel.chosen, sel.hist, sel.wave_tot, sel.sh);
     __syncthreads();
     float mine = __builtin_inff();
     for (unsigned b = tid; b < rest; b += 256)
@@ -1380,9 +1293,9 @@ __global__ __launch_bounds__(256) void prefill_select_kernel(PrefillView p) {
         SelView<256> sel(selection_mem, v.max_blocks);
         const unsigned rest = nb - 1;
         const float* sc = v.scores + static_cast<std::size_t>(rg) * v.max_blocks;
-        for (unsigned b = tid; b < rest; b += 256) sel.keys[b] = order_key(sc[b]);
+        for (unsigned b = tid; b < rest; b += 256) sel.keys[b] = order_key_zero_equal(sc[b]);
         __syncthreads();
-        choose_topk<256>(sel.keys, rest, kTopK - 1, sel.chosen, sel.hist, sel.wave_tot, sel.sh);
+        mark_radix_topk<256, true>(sel.keys, rest, kTopK - 1, sel.chosen, sel.hist, sel.wave_tot, sel.sh);
         unsigned before = 0;
         for (unsigned base = 0; base < rest; base += 256) {
             const unsigned i = base + tid;
@@ -1670,9 +1583,9 @@ __global__ __launch_bounds__(kGroup / HPW * 32, INBLOCK ? 12 : 1) void attend4_k
             blk = rest;
         } else {
             const float* sc = v.scores + static_cast<std::size_t>(rg) * v.max_blocks;
-            for (unsigned b = tid; b < rest; b += NT) sel.keys[b] = order_key(sc[b]);
+            for (unsigned b = tid; b < rest; b += NT) sel.keys[b] = order_key_zero_equal(sc[b]);
             __syncthreads();
-            choose_topk<NT>(sel.keys, rest, kTopK - 1, sel.chosen, sel.hist, sel.wave_tot, sel.sh);
+            mark_radix_topk<NT, true>(sel.keys, rest, kTopK - 1, sel.chosen, sel.hist, sel.wave_tot, sel.sh);
             const bool out = c == 0;
             unsigned before = 0;
             for (std::uint32_t base = 0; base < rest; base += NT) {
@@ -2137,7 +2050,7 @@ __global__ __launch_bounds__(1024) void prefill_r16_kernel(PrefillView input) {
 }
 
 // Selection once per (row, KV head) (DecodeView::select_once): the K3 work of the attend launch's selecting blocks,
-// done by one 256-thread block per (row, KV head) instead of by every chunk block. Same order keys, same choose_topk,
+// done by one 256-thread block per (row, KV head) instead of by every chunk block. Same order keys, same radix selection,
 // same ascending compaction with the newest block last, so idx / idx_count are the bytes the attend launch writes
 // with select; the attend launch then runs with select = false.
 #include "minimax/attn/msa_flash_policy.hpp"
@@ -2155,9 +2068,9 @@ template <unsigned NT> __global__ __launch_bounds__(NT) void select_kernel(Decod
     }
     const std::uint32_t rest = nb - 1;
     const float* sc = v.scores + static_cast<std::size_t>(rg) * v.max_blocks;  // index head g = KV head g
-    for (unsigned b = tid; b < rest; b += NT) sel.keys[b] = order_key(sc[b]);
+    for (unsigned b = tid; b < rest; b += NT) sel.keys[b] = order_key_zero_equal(sc[b]);
     __syncthreads();
-    choose_topk<NT>(sel.keys, rest, kTopK - 1, sel.chosen, sel.hist, sel.wave_tot, sel.sh);
+    mark_radix_topk<NT, true>(sel.keys, rest, kTopK - 1, sel.chosen, sel.hist, sel.wave_tot, sel.sh);
     unsigned before = 0;
     for (std::uint32_t base = 0; base < rest; base += NT) {
         const std::uint32_t i = base + tid;
@@ -2179,7 +2092,7 @@ using strix::hip_check;
 
 namespace {
 unsigned g_index_grid_cap = [] {
-    const char* e = std::getenv("STRIX_MMATTN_INDEX_GRID");
+    const char* e = ::strix::levers::raw("STRIX_MMATTN_INDEX_GRID");
     const long x = e != nullptr ? std::strtol(e, nullptr, 10) : 0;
     return x > 0 ? static_cast<unsigned>(x) : 160U;
 }();
@@ -2291,14 +2204,20 @@ template <bool DENSE> void launch_prefill_attend(const PrefillView& p, unsigned 
             const unsigned rows = scheduled.rows - p.first_window * kMaxRows;
             const MsaFlashArgs args{scheduled, DENSE ? 1U : 0U};
             const unsigned rg = p.rg_rows != 0U ? p.rg_rows : DENSE ? 8U : 4U;
-            const auto go = [&](auto rows_c) {
+            static const bool lazy = envcfg::flag("STRIX_MM_PF_MSA_LAZY_RESCALE", true, EnvFlagMatch::exact);
+            const auto go = [&](auto rows_c, auto opt_c) {
                 constexpr unsigned R = decltype(rows_c)::value;
+                constexpr unsigned Opt = decltype(opt_c)::value;
                 using RG = ks::RowGroup<kGroup, kHeadDim, MsaFlashPolicy::kMaxSegs, R>;
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (ks::flash_rowgroup_kernel<MsaFlashPolicy, ks::kRgLazyRescale, R>),
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (ks::flash_rowgroup_kernel<MsaFlashPolicy, Opt, R>),
                                    dim3((rows + RG::kRows - 1) / RG::kRows * v.kv_heads), dim3(RG::kThreads), 0, stream, args);
             };
-            if (rg == 8U) go(std::integral_constant<unsigned, 8>{});
-            else go(std::integral_constant<unsigned, 4>{});
+            const auto launch = [&](auto rows_c) {
+                if (lazy) go(rows_c, std::integral_constant<unsigned, ks::kRgLazyRescale>{});
+                else go(rows_c, std::integral_constant<unsigned, 0U>{});
+            };
+            if (rg == 8U) launch(std::integral_constant<unsigned, 8>{});
+            else launch(std::integral_constant<unsigned, 4>{});
             hip_check(hipGetLastError(), "minimax prefill flash attend (row groups)");
             if (flash_launches != nullptr) ++(*flash_launches)[rg == 8U ? 6U : 5U];
             return;

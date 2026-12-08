@@ -73,7 +73,8 @@ struct HipTensorW6Levers {
     weights.w6_tiled_attention = select_hip(hip.tiled_attention);
     weights.w6_attention = tensor_w6_selected(tier, attention) || weights.w6_tiled_attention;
     if ((weights.activation8 && (weights.w6_head || weights.w6_attention)) ||
-        (weights.head_activation_policy() == lowprec::TensorActivationPolicy::fixed_int8 && weights.w6_head))
+        ((weights.short_int8_head || weights.head_activation_policy() == lowprec::TensorActivationPolicy::fixed_int8) &&
+         weights.w6_head))
         throw std::invalid_argument("8-bit activation images conflict with W6 target weights");
     constexpr auto w6 = lowprec::TensorWeight::w6_group32;
     if (weights.w6_head) weights.head = w6;

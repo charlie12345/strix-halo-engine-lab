@@ -1,5 +1,5 @@
 #pragma once
-#include "strix/compiled_mtp_draft_plan.hpp"
+#include "strix/spec/mtp/compiled_mtp_draft_plan.hpp"
 #include "strix/hip_model_residency.hpp"
 #include "strix/spec/mtp/mtp_sidecar_binding.hpp"
 #include <filesystem>

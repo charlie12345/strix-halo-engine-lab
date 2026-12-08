@@ -1,5 +1,6 @@
 #include "strix/indexed_attention_workspace.hpp"
-#include "strix/qsa_selection_plan.hpp"
+#include "strix/sparse_key_selection_plan.hpp"
+#include "attn_core/eager_selected_split_plan.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -231,6 +232,22 @@ build_indexed_attention_workspace_layout(
         align_up(
             cursor,
             alignment);
+    return layout;
+}
+
+std::uint64_t qsa_split_partials_bytes(const ModelContract& model, std::uint64_t alignment) {
+    const auto per_head = attn_core::eager_selected::GroupedSplitK::extent_floats_per_head(
+        static_cast<unsigned>(std::min<std::uint64_t>(model.head_dim, std::numeric_limits<unsigned>::max())));
+    return align_up(checked_mul(checked_mul(model.attention_heads, per_head), sizeof(float)), alignment);
+}
+
+IndexedAttentionWorkspaceLayout append_qsa_split_partials(IndexedAttentionWorkspaceLayout layout,
+                                                         const ModelContract& model) {
+    if (layout.split_partials_bytes) return layout;
+    auto cursor = layout.total_bytes;
+    append(cursor, qsa_split_partials_bytes(model, layout.alignment), layout.alignment, layout.split_partials_offset,
+           layout.split_partials_bytes);
+    layout.total_bytes = align_up(cursor, layout.alignment);
     return layout;
 }
 

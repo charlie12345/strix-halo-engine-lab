@@ -5,7 +5,7 @@
 // Exactness notes (HIP sources at engine commit bf60d9d2; ISA = the gfx1151 disassembly):
 // - The routed-MoE HIP TUs are built with -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee
 //   and #pragma clang fp contract(off) (hip_moe_q4k_a8_known_rows.hip:14, hip_moe_q4k_a8_probe.hip:12). ISA check of
-//   project_prefill_wmma<{0,1},16> (hip_moe_q4k_a8_known_rows.s:193768 / :188834): its 10 v_fma_f32 + 6 v_fmac_f32 +
+//   project_quantized_prefill_wmma<{0,1},16> (hip_moe_q4k_a8_known_rows.s:193768 / :188834): its 10 v_fma_f32 + 6 v_fmac_f32 +
 //   1 v_dual_fmac_f32 are exactly the expf sequence (1 fma + 1 fmac) and three correctly rounded divisions
 //   (v_div_scale/v_rcp/3x v_fma/2x v_fmac/v_div_fmas/v_div_fixup): g/(1+e), x/127, hv/delta. The chain epilogue is v_mul/
 //   v_sub/v_add only. down_prefill_wmma<{1,0},16> (:197936 / :200810) has no FMA at all; float(r) is v_add_f32 0xcb400000
@@ -27,7 +27,7 @@
 #include "../../core/moe_turbo_i8.cuh"
 #include "strix/cuda/core/decode_rows.hpp"
 #include "strix/cuda/qwen_moe.hpp"
-#include "strix/cuda/qwen_quant.cuh"
+#include "../../weight/ggml_sources.cuh"
 #include "strix/cuda/qwen_route_bf16.hpp"
 #include "moe_core/expert_gemm_select.hpp"
 // Shared expert GEMM table (moe_core/expert_gemm_select.hpp): the Qwen4 CUDA MoE expert storage has no table row on any backend
@@ -108,7 +108,7 @@ __global__ __launch_bounds__(256) void prologue_kernel(Rows v, std::uint32_t cle
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// csr: build_prefill_csr_waves (known_rows.hip:460-532) with cap 16, transcribed (32 waves of 32 lanes; the AMD
+// csr: assemble_prefill_row_offsets_waves (known_rows.hip:460-532) with cap 16, transcribed (32 waves of 32 lanes; the AMD
 // ballot/shfl peer loop becomes __match_any_sync, and a __syncwarp separates the position reads from the leader updates,
 // which the AMD wave executes in lockstep). Also emits this port's tiles (runs of <= tcap assignments of one expert, cut at
 // multiples of tcap of the expert's run). tcap is a compile-time trait: tile_rows (64) for every route, kWideRows (128) for
@@ -196,7 +196,7 @@ template <unsigned tcap> __global__ __launch_bounds__(1024) void csr_kernel(Rows
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// project: project_prefill_wmma<Q5K,16> (known_rows.hip:860-909) for a tile of <= 64 assignments of one expert and 64
+// project: project_quantized_prefill_wmma<Q5K,16> (known_rows.hip:860-909) for a tile of <= 64 assignments of one expert and 64
 // outputs of both gate and up. 16 warps: warp w covers rows 16*(w%4).. and outputs 16*(w/4).. of both matrices
 // (2 n8 tiles each). Per (row, output) element and matrix, four chains acc[p] (p = pair of groups 2p, 2p+1 of a K block),
 // K blocks ascending, per pair (gate_up_chains :831-840):
@@ -285,6 +285,14 @@ template<unsigned T> void launch_gsq_down(const Rows& v,unsigned rows,const Weig
     check(cudaGetLastError(),"GSQ A8 down");
 }
 void validate_expert_arithmetic(const Weights& w,bool moe_mma) {
+    namespace h32 = ::strix::moe_core::h32;
+    const bool rotated = w.gate_type == h32::gguf_type || w.down_type == h32::gguf_type;
+    if (rotated || w.arithmetic == ExpertArithmetic::h32_iq4_nl) {
+        if (w.gate_type != h32::gguf_type || w.down_type != h32::gguf_type ||
+            w.arithmetic != ExpertArithmetic::h32_iq4_nl || moe_mma)
+            throw std::invalid_argument("CUDA H32 IQ4_NL requires paired native gate/up/down experts");
+        return;
+    }
     if(w.arithmetic==ExpertArithmetic::incumbent) return;
     const std::string name(::strix::qwen_packs::expert_arithmetic_name(w.arithmetic));
     if(!gsq_types(w)) throw std::invalid_argument(name+": unsupported expert storage");
@@ -370,6 +378,8 @@ void enqueue_csr(const Rows& v, std::uint32_t rows, cudaStream_t s, std::uint32_
 }
 void enqueue_project(const Rows& v, std::uint32_t rows, const Weights& w, const amdmath::Tables& tables, cudaStream_t s, bool moe_mma) {
     validate_expert_arithmetic(w,moe_mma);
+    if (w.arithmetic == ExpertArithmetic::h32_iq4_nl)
+        throw std::invalid_argument("CUDA H32 IQ4_NL requires the native grouped expert entry");
     if(w.arithmetic==ExpertArithmetic::gsq_a8_dot4) {
         switch(w.gate_type) {
         case 18: launch_gsq_project<18>(v,rows,w,tables,s); break;
@@ -420,6 +430,8 @@ void enqueue_project(const Rows& v, std::uint32_t rows, const Weights& w, const 
 template <bool RouteBF16>
 void enqueue_down_storage(const Rows& v, std::uint32_t rows, const Weights& w, cudaStream_t s, bool moe_mma) {
     validate_expert_arithmetic(w,moe_mma);
+    if (w.arithmetic == ExpertArithmetic::h32_iq4_nl)
+        throw std::invalid_argument("CUDA H32 IQ4_NL requires the native grouped expert entry");
     if(w.arithmetic==ExpertArithmetic::gsq_a8_dot4) {
         if(w.down_type==20) launch_gsq_down<20>(v,rows,w,s);
         else if(w.down_type==42) launch_gsq_down<42>(v,rows,w,s);
@@ -609,7 +621,8 @@ bool enqueue_routed(const Rows& v, std::uint32_t rows, const Weights& w, const a
     enqueue_csr(v, rows, s, wide_mma ? native_mma::kWideRows : tile_rows);
     if (native_types(w)) {
         if (!v.intermediates.base) throw std::invalid_argument("MoE native expert types need Rows::intermediates");
-        if (quant::geometry(w.gate_type).block_elements == 0 || quant::geometry(w.down_type).block_elements == 0)
+        if (w.arithmetic != ExpertArithmetic::h32_iq4_nl &&
+            (quant::geometry(w.gate_type).block_elements == 0 || quant::geometry(w.down_type).block_elements == 0))
             throw std::invalid_argument("MoE expert type without a decoder");
         const unsigned tiles = csr_sizes(rows).max_tiles;
         if (w.arithmetic == ExpertArithmetic::gsq_bf16_mma) {

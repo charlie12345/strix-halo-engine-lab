@@ -18,9 +18,7 @@ __global__ void rope_kernel(float* x, GroupedView v, std::uint32_t half, const f
     const std::size_t tb = static_cast<std::size_t>(pos) * half;
     for (std::uint32_t i = threadIdx.x; i < half; i += blockDim.x) {
         const float c = cos_t[tb + i], s = sin_t[tb + i];
-        const float x1 = p[i], x2 = p[i + half];
-        p[i] = cuda::core::row_math::rotate_half(x1, x2, c, s, false);
-        p[i + half] = cuda::core::row_math::rotate_half(x2, x1, c, s, true);
+        cuda::core::row_math::rotate_pair(p[i], p[i + half], c, s);
     }
 }
 

@@ -1,8 +1,8 @@
 // Gemma's draft context adapter. The committed target rows drive both arms.
 #include "lookup.hpp"
 #include "strix/env_flags.hpp"
-#include "strix/spec/arm_selector.hpp"
-#include "strix/spec/greedy_prefix.hpp"
+#include "strix/spec/selector/arm_selector.hpp"
+#include "strix/spec/verify/greedy_prefix.hpp"
 
 #include <algorithm>
 #include <cstdlib>

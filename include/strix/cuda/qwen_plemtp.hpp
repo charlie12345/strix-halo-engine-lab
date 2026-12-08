@@ -2,12 +2,12 @@
 // of the MTP predictor cache rows over the prompt, bit-identical to the HIP gfx1151 engine (family
 // "plemtp"). Host launch API: device pointers and sizes only, no engine types. Every launch is stream ordered.
 //
-// PLE (HIP: src/ple_lookup.cpp, src/iq4_nl.cpp, src/hip_ple_launcher.hip, src/hip_q8_rows_gemv.hpp):
-//   host   ple_hash_rows            3-gram hashing, EOS cut rule, n-gram history       (ple_lookup.cpp:71-256)
-//   host   ple_gather_iq4nl_host     IQ4_NL head rows -> BF16 RNE, up to N threads      (ple_lookup.cpp:600-656)
+// PLE (HIP: src/ple_embedding_lookup.cpp, src/iq4_nl.cpp, src/hip_ple_launcher.hip, src/hip_q8_rows_gemv.hpp):
+//   host   ple_history_hash_rows            3-gram hashing, EOS cut rule, n-gram history       (ple_embedding_lookup.cpp:71-256)
+//   host   ple_gather_iq4nl_host     IQ4_NL head rows -> BF16 RNE, up to N threads      (ple_embedding_lookup.cpp:600-656)
 //   device launch_ple_gather_iq4nl   the same from a mapped (pinned host) or device table
 //   device launch_ple_project        Q8_0 key (10240) / value (2560) projections, FP32 lane chain with the fixed
-//                                    256-leaf tree (project_wave8_q8_bf16_to_fp32_rows_kernel, :496-538, and its
+//                                    256-leaf tree (project_wave8_bf16_to_fp32_rows_kernel<q8_0>, :496-538, and its
 //                                    lane-kernel equivalent project_wide_rows_lane_kernel<Site,16,8,2>)
 //   device launch_ple_tail           ple_rows_gate_norm_kernel, ple_rows_conv_residual_kernel,
 //                                    ple_rows_conv_state_kernel (hip_ple_launcher.hip:882-1054)
@@ -36,7 +36,7 @@ constexpr bool is_prime_ce(std::uint64_t v) {
     for (std::uint64_t d = 3; d <= v / d; d += 2) if (v % d == 0ULL) return false;
     return true;
 }
-// Sum of the kPleHeads primes following base - 1 (ple_hash_contract in qwen_plemtp.cu walks the same chain).
+// Sum of the kPleHeads primes following base - 1 (ple_history_hash_contract in qwen_plemtp.cu walks the same chain).
 constexpr std::uint64_t table_rows_ce(std::uint64_t base, std::uint32_t heads) {
     std::uint64_t prime = base - 1ULL, sum = 0;
     for (std::uint32_t h = 0; h < heads; ++h) {
@@ -50,24 +50,24 @@ constexpr std::uint64_t table_rows_ce(std::uint64_t base, std::uint32_t heads) {
 // Minimum per_layer_token_embd rows: the rows the n-gram hash can address (sum of the kPleHeads head primes); upload_ple
 // refuses a table with fewer rows. Flash Next: 320001446 addressed rows; its file holds 320001536 (the old pinned
 // constant, the same sum rounded up to 512 rows), so the shipped table is admitted as before.
-constexpr std::uint64_t kPleTableRows = ple_detail::table_rows_ce(::strix::cuda::qwen_exp::kShape.ple_hash_base, kPleHeads);
+constexpr std::uint64_t kPleTableRows = ple_detail::table_rows_ce(::strix::cuda::qwen_exp::kShape.ple_history_hash_base, kPleHeads);
 static_assert(STRIX_QWEN_EXP_SHAPE != 0 || (kPleTableRows == 320001446ULL && (kPleTableRows + 511U) / 512U * 512U == 320001536ULL),
               "Flash Next: PLE hash rows 320001446, file rows 320001536");
 constexpr std::uint32_t kIq4RowBytes = kPleHeadDim / 32U * 18U;   // IQ4_NL: 18 B per 32 elements
 static_assert(STRIX_QWEN_EXP_SHAPE != 0 || kIq4RowBytes == 90U);
 
-struct PleHashContract {
+struct PleHistoryHashContract {
     std::uint64_t multipliers[kNgram]{};
     std::uint64_t head_offsets[kPleHeads]{};
     std::uint64_t head_vocab_sizes[kPleHeads]{};
     std::uint64_t minimum_table_rows = 0;
 };
 // The production contract (vocab 248320, seed 1234, base 20,000,000, 8 heads per n-gram, n = 3).
-[[nodiscard]] PleHashContract ple_hash_contract();
+[[nodiscard]] PleHistoryHashContract ple_history_hash_contract();
 // Hashes `rows` consecutive prompt tokens starting at absolute position `position0`. history[2] (oldest first) is
 // the session's n-gram word: ignored at position 0 (then {EOS, EOS}), updated to the last row's next context.
 // row_ids: [rows][16].
-void ple_hash_rows(const PleHashContract& contract, const std::uint32_t* tokens, std::uint32_t rows,
+void ple_history_hash_rows(const PleHistoryHashContract& contract, const std::uint32_t* tokens, std::uint32_t rows,
     std::uint64_t position0, std::uint32_t history[2], std::uint64_t* row_ids);
 // Gathers and decodes [rows][16] head rows of the IQ4_NL table (host memory, e.g. pinned) into BF16 [rows][2560]
 // (row stride out_stride elements). Throws on a non-finite block scale or an out-of-range row (as the engine).
@@ -86,11 +86,12 @@ void launch_ple_gather_iq4nl(const std::uint8_t* table, std::uint64_t table_rows
 void launch_ple_project(const std::uint16_t* input, std::uint32_t in_stride, std::uint32_t rows, const void* weights,
     std::uint32_t width, std::uint32_t outputs, float* out, std::uint32_t out_stride, cudaStream_t stream);
 
-struct PleTailArgs {
+template <class Stream>
+struct PleTailArgsT {
     float* keys; std::uint32_t key_stride;                 // FP32 [rows][10240]; overwritten by the normalized values
     const float* values; std::uint32_t value_stride;       // FP32 [rows][2560]
-    const std::uint16_t* input; std::uint32_t input_stride;    // BF16 wide residual [rows][10240] (the query)
-    std::uint16_t* output; std::uint32_t output_stride;        // BF16 [rows][10240]; may equal input
+    const Stream* input; std::uint32_t input_stride;       // wide residual [rows][10240] (the query)
+    Stream* output; std::uint32_t output_stride;           // [rows][10240]; may equal input
     std::uint16_t* conv_state;                             // BF16 [10240][9], read then rewritten
     std::uint16_t* const* conv_state_slot;                 // non-null: conv_state is read from this device word instead
     const float* norm_key; const float* norm_query; const float* norm_conv;   // F32 [10240]
@@ -99,7 +100,10 @@ struct PleTailArgs {
     std::uint32_t rows;
     float epsilon;                                         // rms_norm_epsilon (1e-6)
 };
+using PleTailArgs = PleTailArgsT<std::uint16_t>;
+using PleTailF32Args = PleTailArgsT<float>;
 void launch_ple_tail(const PleTailArgs& args, const amdmath::Tables& tables, cudaStream_t stream);
+void launch_ple_tail(const PleTailF32Args& args, const amdmath::Tables& tables, cudaStream_t stream);
 // PLE conv history after the first `keep` rows of a tail call: `before` = the history before it, keys = that call's
 // normalized keys (the tail rewrites PleTailArgs::keys in place).
 void launch_ple_conv_rollback(const std::uint16_t* before, const float* keys, std::uint32_t key_stride, std::uint32_t keep,

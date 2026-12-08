@@ -43,7 +43,7 @@
 namespace strix::cuda_core {
 
 bool use_prepared_flash_bias_ahead(const PreparedBf16Flash& p) {
-    static const bool enabled = envcfg::flag("STRIX_CUDA_FLASH_BIAS_AHEAD", false, EnvFlagMatch::exact);
+    static const bool enabled = envcfg::flag("STRIX_CUDA_FLASH_BIAS_AHEAD", true, EnvFlagMatch::exact);
     return enabled && prepared_flash_bias_ahead(p);
 }
 
@@ -336,14 +336,19 @@ bool packed_decode_lanes() {
 }
 
 // Launch geometry of the row split only (attn::RowSplitWork): the arithmetic and
-// the attention identity are those of the row grid. Default off until timed.
-bool row_split_compact_grid() {
-    static const bool enabled = [] {
-        const bool on = envcfg::flag("STRIX_CUDA_ROW_SPLIT_COMPACT", false, EnvFlagMatch::exact);
-        std::fprintf(stderr, "cuda_row_split_grid=%s (STRIX_CUDA_ROW_SPLIT_COMPACT)\n", on ? "compact" : "rows");
-        return on;
+// the attention identity are those of the row grid. A packed launch takes the
+// compact grid: its row grid gives every follower row of a tile (up to 7 of 8)
+// and every shard past a row's splits a CTA that only reads the lane words and
+// exits. Unset: compact for packed launches, row grid otherwise; 1: compact
+// always; 0: row grid always (the same-build control).
+bool row_split_compact_grid(bool pack) {
+    static const int mode = [] {
+        const int m = envcfg::integer("STRIX_CUDA_ROW_SPLIT_COMPACT", -1);
+        std::fprintf(stderr, "cuda_row_split_grid=%s (STRIX_CUDA_ROW_SPLIT_COMPACT)\n",
+                     m == 1 ? "compact" : m == 0 ? "rows" : "packed-compact");
+        return m;
     }();
-    return enabled;
+    return mode == 1 || (mode != 0 && pack);
 }
 
 bool wide_decode_lane_tiles() {
@@ -2061,7 +2066,8 @@ template <int KeyBlock, unsigned Panels, bool Split>
 __global__ void __launch_bounds__(128, KeyBlock == 32 ? 2 : 1)
 flash_planned_step_tiles(AttentionDims d, PreparedBf16Flash shape, PreparedBf16LaneImages images,
                          PreparedBf16StepLanes lanes, const attn::DecodeRequestTile* tiles, float* scratch,
-                         unsigned partial_rows, std::uint16_t* direct_bf16_output) {
+                         unsigned partial_rows, std::uint16_t* direct_bf16_output, bool overlap) {
+    resident_tail::enter_if(overlap);
     using LY = PlannedDecodeLayout<KeyBlock>;
     const auto tile = tiles ? tiles[blockIdx.y] : attn::DecodeRequestTile{0U, lanes.lanes.lanes};
     if (tile.live_rows == 0U) return;
@@ -2144,7 +2150,8 @@ struct PagedCanonicalLanes {
 template <class Lanes>
 __global__ void __launch_bounds__(128, 1)
 flash_row_split_decode_tiles(AttentionDims d, PreparedBf16Flash shape, PreparedBf16LaneImages images,
-                             Lanes lanes, unsigned first, unsigned width, bool pack, float* records) {
+                             Lanes lanes, unsigned first, unsigned width, bool pack, float* records, bool overlap) {
+    resident_tail::enter_if(overlap);
     if constexpr (requires { lanes.failure; })
         if (*lanes.failure != 0U) return;
     using Row = attn::DecodeRowSplit;
@@ -2193,7 +2200,9 @@ constexpr unsigned row_split_work_threads = 128U;
 template <class Lanes>
 __global__ void __launch_bounds__(row_split_work_threads, 1)
 flash_row_split_decode_work(AttentionDims d, PreparedBf16Flash shape, PreparedBf16LaneImages images,
-                            Lanes lanes, unsigned first, unsigned width, unsigned bound, bool pack, float* records) {
+                            Lanes lanes, unsigned first, unsigned width, unsigned bound, bool pack, float* records,
+                            bool overlap) {
+    resident_tail::enter_if(overlap);
     if constexpr (requires { lanes.failure; })
         if (*lanes.failure != 0U) return;
     using Row = attn::DecodeRowSplit;
@@ -2297,7 +2306,9 @@ flash_row_split_decode_work(AttentionDims d, PreparedBf16Flash shape, PreparedBf
 
 template <class Lanes>
 __global__ void merge_row_split_decode_tiles(AttentionDims d, unsigned window, PreparedBf16LaneImages images,
-                                             Lanes lanes, unsigned first, unsigned width, const float* workspace) {
+                                             Lanes lanes, unsigned first, unsigned width, const float* workspace,
+                                             bool overlap) {
+    resident_tail::enter_if(overlap);
     if constexpr (requires { lanes.failure; })
         if (*lanes.failure != 0U) return;
     const unsigned row = first + blockIdx.y, head = blockIdx.x, component = threadIdx.x;
@@ -2392,9 +2403,8 @@ cudaError_t launch_planned_step_tiles(const AttentionDims& d, const PreparedBf16
     const auto* tiles = planning.one_full_window ? nullptr : planning.tiles.data();
     auto* workspace = lanes.split.workspace.data();
     const auto partial_rows = planning.requests.partial_rows(lanes.lanes.lanes);
-    kernel<<<dim3(d.kv_heads, plan.tiles, plan.splits), 128U, bytes, stream>>>(
-        d, shape, images, lanes, tiles, workspace, partial_rows, planning.direct_bf16_output);
-    const auto status = cudaGetLastError();
+    const auto status = resident_tail::launch_step(kernel, dim3(d.kv_heads, plan.tiles, plan.splits), 128U, bytes,
+        stream, d, shape, images, lanes, tiles, workspace, partial_rows, planning.direct_bf16_output);
     if (status != cudaSuccess || plan.splits == 1U) return status;
     return launch_pdl(merge_planned_step_tiles, dim3(d.heads, lanes.lanes.lanes), dim3(d.head_dim), stream,
                       d, images, lanes.lanes, static_cast<const float*>(workspace), partial_rows,
@@ -2427,7 +2437,7 @@ __global__ void __launch_bounds__(256, 1)
 template <bool RowWindow, bool Indirect>
 __global__ void __launch_bounds__(256, 1)
 flash_prepared_blocks_kernel(AttentionDims dims, PreparedBf16Flash shape, PreparedBf16LaneImages image,
-                             attn::lanes::LaneBlock block, unsigned rows, unsigned tiles,
+                             attn::lanes::BlockLaneBlock block, unsigned rows, unsigned tiles,
                              attn::lanes::DeviceLanePositions positions, attn::lanes::DeviceLaneCaches caches,
                              bool overlap) {
     resident_tail::enter_if(overlap);
@@ -2653,8 +2663,9 @@ cudaError_t launch_canonical_row_split(const AttentionDims& d, const PreparedBf1
     unsigned split_bound, bool pack, cudaStream_t stream) {
     const unsigned slice = lanes_detail::row_split_slice_rows(d, workspace, split_bound);
     if (slice == 0U) return cudaErrorInvalidValue;
+    pack = pack && packed_decode_lanes();
     constexpr auto bytes = planned_decode_smem<attn::DecodeRowSplit::key_block, 2U>();
-    if (row_split_compact_grid()) {
+    if (row_split_compact_grid(pack)) {
         if (split_bound > attn::RowSplitWork::max_shards) return cudaErrorInvalidValue;  // 8-bit shard field
         if (const auto status = flash_smem::reserve<bytes>(flash_row_split_decode_work<Lanes>); status != cudaSuccess)
             return status;
@@ -2676,12 +2687,12 @@ cudaError_t launch_canonical_row_split(const AttentionDims& d, const PreparedBf1
             const unsigned width = std::min(compact_slice, count - first);
             const unsigned ctas = attn::RowSplitWork::grid(width, split_bound, resident.second, resident.first,
                                                            d.kv_heads);
-            flash_row_split_decode_work<Lanes><<<dim3(d.kv_heads, ctas), row_split_work_threads, bytes, stream>>>(
-                d, shape, images, lanes, first, width, split_bound, pack, workspace.data());
-            if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
-            merge_row_split_decode_tiles<Lanes><<<dim3(d.heads, width), d.head_dim, 0, stream>>>(
-                d, shape.window, images, lanes, first, width, workspace.data());
-            if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
+            if (const auto status = resident_tail::launch_step(flash_row_split_decode_work<Lanes>, dim3(d.kv_heads, ctas),
+                    row_split_work_threads, bytes, stream, d, shape, images, lanes, first, width, split_bound, pack,
+                    workspace.data()); status != cudaSuccess) return status;
+            if (const auto status = resident_tail::launch_step(merge_row_split_decode_tiles<Lanes>, dim3(d.heads, width),
+                    d.head_dim, 0, stream, d, shape.window, images, lanes, first, width, workspace.data());
+                status != cudaSuccess) return status;
             first += width;
         }
         return cudaSuccess;
@@ -2690,12 +2701,12 @@ cudaError_t launch_canonical_row_split(const AttentionDims& d, const PreparedBf1
         return status;
     for (unsigned first = 0U; first < count;) {
         const unsigned width = std::min(slice, count - first);
-        flash_row_split_decode_tiles<Lanes><<<dim3(d.kv_heads, width, split_bound), 128U, bytes, stream>>>(
-            d, shape, images, lanes, first, width, pack, workspace.data());
-        if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
-        merge_row_split_decode_tiles<Lanes><<<dim3(d.heads, width), d.head_dim, 0, stream>>>(
-            d, shape.window, images, lanes, first, width, workspace.data());
-        if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
+        if (const auto status = resident_tail::launch_step(flash_row_split_decode_tiles<Lanes>,
+                dim3(d.kv_heads, width, split_bound), 128U, bytes, stream, d, shape, images, lanes, first, width, pack,
+                workspace.data()); status != cudaSuccess) return status;
+        if (const auto status = resident_tail::launch_step(merge_row_split_decode_tiles<Lanes>, dim3(d.heads, width),
+                d.head_dim, 0, stream, d, shape.window, images, lanes, first, width, workspace.data());
+            status != cudaSuccess) return status;
         first += width;
     }
     return cudaSuccess;
@@ -2705,10 +2716,9 @@ cudaError_t lanes_detail::launch_prepared_bf16_row_split(const AttentionDims& d,
     const PreparedBf16LaneImages& images, RowSplitLanes lanes, std::span<float> workspace,
     unsigned split_bound, bool pack, cudaStream_t stream) {
     const unsigned count = lanes.indirect() ? lanes.step.lanes.lanes : lanes.eager.count;
-    pack = pack && packed_decode_lanes();
     const auto status = launch_canonical_row_split(d, shape, images, lanes, count, workspace, split_bound, pack, stream);
     if (status != cudaSuccess || !decode_plan_receipt_enabled()) return status;
-    receipt_row_split_decode<<<1, 1, 0, stream>>>(lanes, count, shape.window, split_bound, pack);
+    receipt_row_split_decode<<<1, 1, 0, stream>>>(lanes, count, shape.window, split_bound, pack && packed_decode_lanes());
     return cudaGetLastError();
 }
 
@@ -2721,11 +2731,7 @@ cudaError_t launch_paged_row_split(const AttentionDims& d, const PreparedBf16Fla
         return launch_canonical_row_split(d, shape, images, PagedCanonicalLanes<Form, Block>{block, failure},
             block.count, row_split.workspace, splits, row_split.pack_queries, stream);
     };
-    switch (form) {
-        case kv::Form::bf16: return launch.template operator()<kv::Form::bf16>();
-        case kv::Form::nvfp4_g16_paged: return launch.template operator()<kv::Form::nvfp4_g16_paged>();
-        default: return cudaErrorNotSupported;
-    }
+    return attn::kv_grouped_rows::dispatch_row_split_paged(form, launch, cudaErrorNotSupported);
 }
 
 cudaError_t lanes_detail::launch_prepared_bf16_step_lanes_flash(const AttentionDims& d, const PreparedBf16Flash& shape,
@@ -2796,9 +2802,10 @@ cudaError_t attention_prefill_prepared_bf16_blocks(const AttentionDims& dims, co
         : (shape.row_window ? flash_prepared_blocks_kernel<true, false> : flash_prepared_blocks_kernel<false, false>);
     if (const auto status = flash_smem::reserve<smem_bytes<Layout>()>(kernel); status != cudaSuccess) return status;
     const auto tiles = (rows + QB - 1U) / QB;
-    const auto launches = attn::lanes::launch_count(lanes.size());
+    constexpr auto band = attn::lanes::kMaxPreparedBf16BlockLanes;
+    const auto launches = attn::lanes::launch_count(lanes.size(), band);
     for (unsigned i = 0; i < launches; ++i) {
-        const auto block = attn::lanes::make_block(lanes, i);
+        const auto block = attn::lanes::make_block<band>(lanes, i);
         if (const auto status = resident_tail::launch_step(kernel, dim3(tiles * dims.heads, block.count), 256, smem_bytes<Layout>(), stream,
             dims, shape, image, block, rows, tiles, positions, caches); status != cudaSuccess) return status;
     }

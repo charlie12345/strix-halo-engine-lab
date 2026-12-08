@@ -17,8 +17,8 @@
 #include "strix/serve/engine.hpp"
 #include "strix/serve/prefill_interleave.hpp"
 #include "strix/serve/row_budget.hpp"
-#include "strix/spec/arm_selector.hpp"
-#include "strix/spec/drafting.hpp"
+#include "strix/spec/selector/arm_selector.hpp"
+#include "strix/spec/selector/drafting.hpp"
 #include "strix/session/prefill_session.hpp"
 #include "strix/session/embed_rows.hpp"
 #include "strix/session/mark_plan.hpp"
@@ -293,11 +293,17 @@ public:
     // On an engine / protocol failure every running request finishes with the error, then it rethrows (no shutdown
     // round: the peer's state is unknown).
     void loop() {
-        last_round_ = Clock::now();
-        quiesce_due_ = cfg_.quiesce_idle_transport;
+        begin_serving();
         owner_.runtime().run();
     }
+    // Round clock and idle-transport quiesce for a loop started by the shared serve lifecycle (runtime().run()).
+    void begin_serving() {
+        last_round_ = Clock::now();
+        quiesce_due_ = cfg_.quiesce_idle_transport;
+    }
     strix::serve::SessionRuntime& runtime() noexcept { return owner_.runtime(); }
+    // True once the runtime reported a failed loop (set before it unwinds).
+    [[nodiscard]] bool failing() const noexcept { return failing_; }
 
     [[nodiscard]] LeadStats stats() const {
         std::lock_guard<std::mutex> l(m_);

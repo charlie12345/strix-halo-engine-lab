@@ -1,7 +1,7 @@
 // Included by the HIP and CUDA sampling translation units.
 #include "strix/token_sampling_timing.hpp"
 #include "strix/serve/resident_tail.hpp"
-#include "strix/session/draft_verify_runner.hpp"
+#include "strix/spec/verify/draft_verify_runner.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -185,9 +185,23 @@ struct ResidentSamplePicks {
     }
 };
 
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+__device__ bool resident_target_failed(const unsigned* flags, std::size_t count) {
+    for (std::size_t i = 0U; i < count; ++i)
+        if (flags[i] != 0U) return true;
+    return false;
+}
+#endif
+
 __global__ void finish_resident_sample_kernel(ResidentSampleRows args, const Result* results,
     const std::uint32_t* valid, SampledAcceptance acceptance, const RowState* state) {
     enter_sample_tail(state != nullptr);
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    if (resident_target_failed(args.target_flags, args.target_flag_count)) {
+        *args.output = {};
+        return;
+    }
+#endif
     session::decide_resident_verify_into(*args.input, *args.metadata, *args.output,
         ResidentSamplePicks{args.metadata, results, state, *valid, acceptance});
 }
@@ -1373,6 +1387,7 @@ void STRIX_SAMPLE_TARGET::enqueue_resident(const TokenSamplingPolicy& policy, Sa
     auto& engine = impl_->engine;
     const auto width = args.width;
     require(args.input && args.metadata && args.logits && args.output && width > 0U &&
+            (args.target_flag_count == 0U || args.target_flags) &&
             width <= exec::kResidentDraftVerifyRows && width <= engine.max_rows && args.stride >= engine.capacity &&
             args.stride <= (std::numeric_limits<std::size_t>::max() - engine.capacity) / width,
             "invalid resident sampling binding");
@@ -1785,8 +1800,17 @@ struct ResidentGreedyPicks {
 
 __global__ void decide_resident_greedy_kernel(const exec::ResidentDraftVerifyInput* input,
     const session::ResidentVerifyMetadata* metadata, const std::uint32_t* tokens, exec::ResidentDraftVerifyOutput* output,
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    const unsigned* flags, std::size_t flag_count,
+#endif
     bool early) {
     enter_sample_tail(early);
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    if (resident_target_failed(flags, flag_count)) {
+        *output = {};
+        return;
+    }
+#endif
     session::decide_resident_verify_into(*input, *metadata, *output, ResidentGreedyPicks{&metadata->step, tokens});
 }
 
@@ -1801,11 +1825,21 @@ void STRIX_PREPARE_RESIDENT_VERIFY(const ResidentVerify& args, void* stream) {
 
 void STRIX_DECIDE_RESIDENT_GREEDY(const exec::ResidentDraftVerifyInput* input,
     const session::ResidentVerifyMetadata* metadata, const std::uint32_t* target_tokens,
-    exec::ResidentDraftVerifyOutput* output, void* stream) {
+    exec::ResidentDraftVerifyOutput* output, void* stream
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    , std::span<const unsigned> flags
+#endif
+    ) {
     if (!input || !metadata || !target_tokens || !output)
         throw std::invalid_argument("invalid resident greedy verify binding");
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    STRIX_SAMPLE_TAIL_LAUNCH(decide_resident_greedy_kernel, dim3(1), dim3(1), static_cast<Stream>(stream),
+                            input, metadata, target_tokens, output, flags.data(), flags.size(),
+                            serve::resident_tail_overlap_enabled());
+#else
     STRIX_SAMPLE_TAIL_LAUNCH(decide_resident_greedy_kernel, dim3(1), dim3(1), static_cast<Stream>(stream),
                             input, metadata, target_tokens, output, serve::resident_tail_overlap_enabled());
+#endif
 }
 
 } // namespace strix

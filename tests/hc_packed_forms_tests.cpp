@@ -1,6 +1,6 @@
 #include "core/hc_core.hpp"
 #include "glm/common/glm_math.hpp"
-#include "strix/ds41_dspark.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark.hpp"
 
 #include <array>
 #include <bit>

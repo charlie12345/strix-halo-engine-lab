@@ -1,6 +1,6 @@
 #include "strix/hip_check.hpp"
 #include "strix/spec/mtp/hip_mtp_target_window.hpp"
-#include "strix/mtp_payload_geometry.hpp"
+#include "strix/spec/mtp/mtp_payload_geometry.hpp"
 #include "strix/hip_generation_output.hpp"
 #include "strix/hip_token_sampling.hpp"
 #include "strix/hip_setup_quiescence.hpp"
@@ -9,8 +9,8 @@
 #include "strix/prompt_terminal_diagnostics.hpp"
 #include "strix/hip_token_sampling.hpp"
 #include "strix/model_content_hash.hpp"
-#include "strix/mtp_step_logits_digest.hpp"
-#include "strix/mtp_logits_dump.hpp"
+#include "strix/spec/mtp/mtp_step_logits_digest.hpp"
+#include "strix/spec/mtp/mtp_logits_dump.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
@@ -54,6 +54,7 @@ struct HipMtpTargetWindowCapture::Impl {
     const HipGreedyRowsReply* device_greedy=nullptr;
     HipMtpTargetWindowCapture::RowSelection row_selection;
     HipMtpTargetWindowCapture::TransactionSelection transaction_selection;
+    HipMtpTargetWindowCapture::DeviceAcceptance device_acceptance;
     std::vector<MtpDeviceView> snapshots;
     std::shared_ptr<HipMtpTargetWindowBatch::Lease> active;
     std::weak_ptr<const HipMtpTargetWindowBatch::Lease> previous;
@@ -173,7 +174,27 @@ void HipMtpTargetWindowCapture::record_row(const ExecutionDispatchContext& c){
     hip_check(hipMemcpyAsync(reinterpret_cast<void*>(i.snapshots[row].address),reinterpret_cast<const void*>(i.source_views[row].address),
         static_cast<std::size_t>(i.row_bytes),hipMemcpyDeviceToDevice,i.scope.stream));
 }
+void HipMtpTargetWindowCapture::mark_graph_rows(bool submitted) {
+    auto& i=*impl_;
+    require(i.active && !i.active->completed,"MTP graph rows require an active window capture");
+    std::fill(i.active->recorded.begin(),i.active->recorded.end(),submitted?1U:0U);
+}
 void HipMtpTargetWindowCapture::use_device_greedy(const HipGreedyRowsReply* replies) noexcept {impl_->device_greedy=replies;}
+void HipMtpTargetWindowCapture::set_device_acceptance(DeviceAcceptance acceptance) {
+    impl_->device_acceptance=std::move(acceptance);
+}
+void HipMtpTargetWindowCapture::enqueue_device_acceptance(const GdnRowSpanControl* control) {
+    auto& i=*impl_;
+    if(i.device_acceptance) i.device_acceptance(i.device_greedy,control,i.scope.stream);
+}
+void HipMtpTargetWindowCapture::set_completed_inputs(std::uint32_t pending,std::span<const std::uint32_t> drafts) {
+    auto& i=*impl_;
+    require(i.active && !i.active->completed && drafts.size()+1U==i.rows && pending<i.vocab &&
+        std::all_of(drafts.begin(),drafts.end(),[&](auto token){return token<i.vocab;}),
+        "MTP resident window inputs do not match the completed capture");
+    i.active->tokens.front()=pending;
+    std::copy(drafts.begin(),drafts.end(),i.active->tokens.begin()+1);
+}
 void HipMtpTargetWindowCapture::completed_before_publish(){
     auto& i=*impl_;i.require_pool();require(i.active && std::all_of(i.active->recorded.begin(),i.active->recorded.end(),[](auto x){return x==1U;}),
         "MTP window completed without every wide snapshot");

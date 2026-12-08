@@ -6,9 +6,11 @@
 // call the shared binder (no private copy of the set binding).
 #include "inkling2/inkling2_mini_serve_preset.hpp"
 #include "inkling2/inkling2_mini_weight_options.hpp"
+#include "strix/env_arms.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/profile/drafter.hpp"
 #include "strix/serve/resident_kv.hpp"
+#include "strix/spec/draft/fixed_depth.hpp"
 
 #include <array>
 #include <cstdlib>
@@ -51,7 +53,18 @@ struct Outcome {
 
 using Env = std::map<std::string, std::string>;
 
+// The CUDA TURBO pipeline members (draft/verify overlap, lagged reply, window append, prologue PDL).
+constexpr std::array<const char*, 4> kTurboPipelineSwitches{
+    "STRIX_SERVE_ROUND_CHAIN", "STRIX_SPEC_LAGGED_COMMIT", "STRIX_SERVE_PREPARED_GQA_WINDOW_APPEND",
+    "STRIX_SERVE_PREPARED_GQA_PROLOGUE_PDL"};
+
 profile::Lookup lookup_of(const Env& env) {
+    // Each case is one process start: the CUDA TURBO program exports its fixed depth band, so drop a value a
+    // previous case exported (an explicit value in `env` is still read through the lookup).
+    env_arms::set_env("STRIX_SERVE_FIXED_DEPTH", std::nullopt);
+    env_arms::set_env("STRIX_SERVE_DECODING_GROUP_ROWS", std::nullopt);
+    env_arms::set_env("STRIX_MOE_EXPERT_GEMM", std::nullopt);
+    for (const char* pipeline : kTurboPipelineSwitches) env_arms::set_env(pipeline, std::nullopt);
     return [&env](const char* key) -> const char* {
         const auto it = env.find(key);
         return it == env.end() ? nullptr : it->second.c_str();
@@ -219,7 +232,62 @@ int main() {
             check(env == &base_on ? cv == nullptr : cv != nullptr, "CUDA skips the HIP-only register-B member");
             check(want_on ? (v && std::string_view(v) == "1") : (!v || std::string_view(v) != "1"),
                   "preset W6 register-B member follows the tier");
+            // The CUDA TURBO decode program: the W8A8 row band and the fixed depth 512-row band bind only under
+            // TURBO on CUDA; HIP never binds them.
+            const bool cuda_turbo = tier == profile::Name::turbo;
+            const char* w8 = profile::environment(cuda_lookup, "STRIX_INK_TENSOR_W8A8");
+            const char* depth = profile::environment(cuda_lookup, "STRIX_SERVE_FIXED_DEPTH");
+            check(cuda_turbo ? (w8 && std::string_view(w8) == "band") : (!w8 || std::string_view(w8) != "band"),
+                  "CUDA TURBO program binds the W8A8 row band");
+            check(cuda_turbo ? (depth && std::string_view(depth) == "512") : (!depth || std::string_view(depth) != "512"),
+                  "CUDA TURBO program binds the 512-row fixed depth band");
+            const char* group_rows = profile::environment(cuda_lookup, "STRIX_SERVE_DECODING_GROUP_ROWS");
+            check(cuda_turbo ? (group_rows && std::string_view(group_rows) == "8192") : group_rows == nullptr,
+                  "CUDA TURBO program binds the 8192-row decoding prompt groups");
+            // The pipeline requires an explicit request in the CUDA TURBO wide preset.
+            for (const char* pipeline : kTurboPipelineSwitches) {
+                check(profile::environment(cuda_lookup, pipeline) == nullptr,
+                      std::string("CUDA TURBO wide keeps the default for ") + pipeline);
+                check(profile::environment(lookup, pipeline) == nullptr, std::string("HIP skips ") + pipeline);
+            }
+            const char* hip_w8 = profile::environment(lookup, "STRIX_INK_TENSOR_W8A8");
+            check(!hip_w8 || std::string_view(hip_w8) != "band", "HIP skips the CUDA W8A8 row band member");
         }
+    }
+    {
+        Env env = base_on;
+        env["STRIX_SERVE_TURBO_WIDE_PIPELINE"] = "1";
+        env[kTurboPipelineSwitches[0]] = "0";
+        const auto s = server(env, std::nullopt, "cuda", profile::Name::turbo);
+        const auto c = cli(env, std::nullopt, "cuda", profile::Name::turbo);
+        check(s == c && !s.refused, "explicit CUDA TURBO wide pipeline: CLI = server");
+        auto lookup = lookup_of(env);
+        static_cast<void>(bind_mini_serve_preset(profile::Name::turbo, "cuda", lookup));
+        for (const char* pipeline : kTurboPipelineSwitches) {
+            const char* bound = profile::environment(lookup, pipeline);
+            check(bound && std::string_view(bound) == (pipeline == kTurboPipelineSwitches[0] ? "0" : "1"),
+                  std::string("explicit CUDA pipeline member ") + pipeline);
+        }
+    }
+    // C1 depth 7 on the CUDA TURBO program is an explicit rehearsal, never a preset member: the 512-row band
+    // (STRIX_SERVE_FIXED_DEPTH) applies from two lanes, so C1 names the chain depth itself (STRIX_SPEC_FIXED_DEPTH=7).
+    // The resolver passes the explicit value through on both paths; without it the preset binds no chain depth.
+    {
+        Env c1 = base_on;
+        c1["STRIX_SPEC_FIXED_DEPTH"] = "7";
+        for (const Env* env : std::array<const Env*, 2>{&base_on, &c1}) {
+            const auto s = server(*env, std::nullopt, "cuda", profile::Name::turbo);
+            const auto c = cli(*env, std::nullopt, "cuda", profile::Name::turbo);
+            check(s == c && !s.refused, "C1 depth rehearsal: CLI = server");
+            profile::Lookup lookup = lookup_of(*env);
+            std::ostringstream receipt;
+            static_cast<void>(bind_mini_serve_preset(profile::Name::turbo, "cuda", lookup, &receipt));
+            const char* chain = profile::environment(lookup, "STRIX_SPEC_FIXED_DEPTH");
+            check(env == &c1 ? (chain && std::string_view(chain) == "7") : chain == nullptr,
+                  "C1 chain depth 7 is explicit only (the CUDA TURBO preset binds none)");
+        }
+        static_assert(spec::draft::fixed_depth_k(7U, {.max_block = 8U, .max_rows = 8U, .remaining = 64U}) == 7U,
+                      "C1: an explicit K = 7 drafts 7 rows in an 8-row block");
     }
     Env base_override = base_on;
     base_override["STRIX_INK_TENSOR_HEAD"] = "0";
@@ -233,8 +301,7 @@ int main() {
     const std::string_view backends[] = {"cuda", "hip"};
     unsigned cases = 0;
     for (const char* pe : paged_env) {
-        if (pe) setenv("STRIX_INK_KV_PAGED", pe, 1);
-        else unsetenv("STRIX_INK_KV_PAGED");
+        env_arms::set_env("STRIX_INK_KV_PAGED", pe ? std::optional<std::string>{pe} : std::nullopt);
         for (const auto& env : envs)
             for (const auto& kv : kvs)
                 for (const auto tier : tiers)
@@ -277,14 +344,21 @@ int main() {
                             // Startup: the preset's own K/V choice is never declined by the backend admission.
                             if (!kv) check(!s.kv_declined, "preset K/V admitted at startup " + tag + ": " + s.kv_word);
                             check(s.receipt.find("[serve-preset] wide members:") == 0, "receipt " + tag);
-                            check(s.receipt.find("STRIX_SERVE_FIXED_DEPTH") == std::string::npos &&
+                            const bool program = tier == profile::Name::turbo && backend == "cuda";
+                            check((s.receipt.find("STRIX_SERVE_FIXED_DEPTH=512(bound)") != std::string::npos) ==
+                                          program &&
+                                      (s.receipt.find("STRIX_CUDA_DECODE_LANE_ROWS8=1(bound)") != std::string::npos) ==
+                                          program &&
+                                      (s.receipt.find("STRIX_SERVE_DECODING_GROUP_ROWS=8192(bound)") !=
+                                       std::string::npos) == program &&
                                       s.receipt.find("STRIX_SERVE_WIDE_MIXED_GRAPHS=1(bound)") != std::string::npos,
                                   "serve switches bound " + tag);
                             check(s.receipt.find("(absent)") == std::string::npos, "every member present " + tag);
                             const bool cuda_set = s.receipt.find("[serve-preset-cuda] wide members:") != std::string::npos;
                             check(backend == "cuda" ? cuda_set &&
                                           s.receipt.find("STRIX_INK_MOE_BLOCK_SCALED_DECODE=1(bound)") != std::string::npos &&
-                                          s.receipt.find("STRIX_MOE_EXPERT_GEMM=w4a4(bound)") != std::string::npos
+                                          s.receipt.find(program ? "STRIX_MOE_EXPERT_GEMM=table(bound)"
+                                                                 : "STRIX_MOE_EXPERT_GEMM=w4a4(bound)") != std::string::npos
                                                     : !cuda_set,
                                   "CUDA tensor-core MoE members " + tag);
                         }
@@ -320,7 +394,7 @@ int main() {
                    profile_at = text.find("resolve_mini_profile(");
         check(step != std::string::npos && step < preset && preset < profile_at, std::string("bind order in ") + rel);
     }
-    unsetenv("STRIX_INK_KV_PAGED");
+    env_arms::set_env("STRIX_INK_KV_PAGED", std::nullopt);
     // turbo-wide all-low-bit members through the option stage, the command line's and the server's call shape (the
     // launcher's --kv request and the dispatcher's preset_gate): SP4 head (one format per role: W6 tiled attention keeps
     // the attention roles) + NVFP4 experts bound, no preset K/V word (the shared resolver keeps native BF16: compact KV is
@@ -387,12 +461,27 @@ int main() {
     // A value other than the preset's is refused on both paths; "0" is off.
     check(server(Env{{"STRIX_SERVE_PRESET", "1"}}, std::nullopt, "cuda", profile::Name::fast).refused, "value 1 refused");
     // The serve-core members reach the process environment the serve core reads (both paths call the one binder).
+    (void)server(base_on, std::nullopt, "cuda", profile::Name::fast);
     check(envcfg::lookup_unrecorded("STRIX_SERVE_FIXED_DEPTH") == nullptr &&
+              envcfg::lookup_unrecorded("STRIX_SERVE_DECODING_GROUP_ROWS") == nullptr &&
               envcfg::lookup_unrecorded("STRIX_SERVE_WIDE_MIXED_GRAPHS") != nullptr &&
               std::string_view(envcfg::lookup_unrecorded("STRIX_SERVE_WIDE_MIXED_GRAPHS")) == "1" &&
               envcfg::lookup_unrecorded("STRIX_MOE_EXPERT_GEMM") != nullptr &&
               std::string_view(envcfg::lookup_unrecorded("STRIX_MOE_EXPERT_GEMM")) == "w4a4",
           "serve switches exported");
+    const auto turbo_moe = server(base_on, std::nullopt, "cuda", profile::Name::turbo);
+    const char* gemm_policy = envcfg::lookup_unrecorded("STRIX_MOE_EXPERT_GEMM");
+    check(turbo_moe.members.at("STRIX_MOE_EXPERT_GEMM") == "table" &&
+              gemm_policy && std::string_view(gemm_policy) == "table",
+          "TURBO wide exports the regime policy");
+    for (const char* body : {"fused", "w4a4", "incumbent"}) {
+        Env own = base_on;
+        own["STRIX_MOE_EXPERT_GEMM"] = body;
+        const auto bound = server(own, std::nullopt, "cuda", profile::Name::turbo);
+        check(bound == cli(own, std::nullopt, "cuda", profile::Name::turbo) &&
+                  bound.members.at("STRIX_MOE_EXPERT_GEMM") == body,
+              std::string("explicit TURBO MoE body wins: ") + body);
+    }
     // Startup admission of every preset on every backend it claims, each tier it accepts, no explicit --kv: the
     // command-line / server sequence (option stage, tier stage, paging + K/V, resolve) ends in the same admission
     // the resident decoder calls before allocating (serve::admit_resident_kv_form), which must not decline.

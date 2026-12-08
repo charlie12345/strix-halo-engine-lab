@@ -67,6 +67,14 @@ constexpr Lever low_bit_prefill{
     .identity = {{{"off", "v1"}, {"0", "v1"}, {"q8_a8", prefill::low_bit_identity(prefill::LowBit::q8_a8)},
                   {"iu4a4", prefill::low_bit_identity(prefill::LowBit::iu4a4)}}}};
 
+// App::engine is the resolution of both the one-prompt CLI and strix-gemma4-serve (prepare_serve -> parse_options),
+// so the HTTP entry admits and refuses this arm exactly as the CLI does (shared_api_tests packed_ple_serve_parity).
+constexpr Lever packed_ple_prefill{
+    .name = packed_ple_lever, .env = packed_ple_switch, .builtin = "0",
+    .kind = Kind::bit_changing, .apps = engine, .off = "0",
+    .source = "packed Q4_K/Q6_K PLE with v1 FP16 WMMA, unqualified FAST/TURBO measurement only",
+    .identity = {{{"1", packed_ple_identity}}}};
+
 // Profile columns: default, fast, quality, turbo (an empty turbo cell reads the fast cell). One row per lever;
 // an owner merge (or a passed gate) flips its own `runnable` / `ready` column (and, if its switch name differs, `env`) on its own row.
 constexpr Lever table[] = {
@@ -445,6 +453,18 @@ Resolution resolve(Name profile, App app, const Inputs& inputs, std::span<const 
             }
             out.entries.push_back(std::move(entry));
     });
+    if (app == App::engine) {
+        const auto* given = lookup(inputs.cli, packed_ple_lever);
+        const char* exported = environment(inputs.env, packed_ple_switch);
+        const auto value = given ? std::string_view(*given) : exported ? std::string_view(exported) : std::string_view{};
+        if (value == "1") {
+            if (profile != Name::fast && profile != Name::turbo)
+                throw std::invalid_argument("STRIX_G4_PREFILL_PACKED_PLE=1 requires FAST or TURBO");
+            out.entries.push_back({&packed_ple_prefill, "1", given ? Status::explicit_cli : Status::explicit_env});
+        } else if (!value.empty() && value != "0") {
+            throw std::invalid_argument("STRIX_G4_PREFILL_PACKED_PLE must be 0 or 1");
+        }
+    }
     if (app == App::engine && (profile == Name::fast || profile == Name::turbo)) {
         const auto* given = lookup(inputs.cli, low_bit_prefill.name);
         const char* exported = environment(inputs.env, prefill::low_bit_switch);

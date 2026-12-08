@@ -10,6 +10,16 @@ HEADER_SUFFIXES = {".h", ".hpp", ".cuh", ".hh", ".hxx", ".inl"}
 NATIVE_PREFIXES = ("include/strix/cuda/", "include/strix/hip_", "src/core/lowprec_hip/")  # HIP low-precision bodies
 # Native bindings and kernel bodies sharing directories with neutral contracts.
 NATIVE_HEADERS = {
+    "include/strix/attn/rounded_stage_image.hpp",  # __HIPCC__-guarded HIP runtime include for __forceinline__.
+    "include/strix/device/hip_completion_wait.hpp",  # HIP event and stream completion wait.
+    "include/strix/spec/mtp/hip_mtp_target_window.hpp",  # HIP event of the native MTP target window.
+    "src/moe_core/hip_h32.hpp",  # HIP body of the H32 IQ4_NL expert operand.
+    "src/attn_core/sparse_block_indexer_wmma.hpp",  # HIP WMMA body of the sparse-block indexer score (QSA prefill).
+    "src/core/bf16_rows_f16.hpp",  # HIP launch of the BF16 rows on the shared FP16 dense tall body (PLE prefill).
+    "src/moe_core/grouped_iu4a4_csr.hpp",  # HIP CSR binding of the rotated integer W4A4 expert class.
+    "src/moe_core/hip_grouped_iu4_g64.hpp",  # HIP body of the grouped integer W4A4 g64 expert GEMM.
+    "src/moe_core/exl3_rot_source.hpp",  # HIP rotated W4A4 code source streamed from the stored EXL3 experts.
+    "src/moe_core/routed_iu4a4.hpp",  # HIP routed integer W4A4 prefill (planner + rot binding launch).
     "src/hip_ds41_carry_restore.hpp",  # HIP-only carry restoration kernel.
     "include/strix/cuda_core/attention.hpp",
     "include/strix/cuda_core/attention_step_lanes.hpp",
@@ -57,7 +67,10 @@ NATIVE_HEADERS = {
     "src/attn_core/decode_qkv_post_hip.hpp",
     "src/core/bf16_fixed_trace_hip.hpp",  # HIP body of the BF16 fixed WMMA determinism trace (rf_candet7).  # HIP body of the fused decode QKV post kernels.
     "src/core/lds_barrier.hpp",  # HIP LDS-only workgroup barrier body (sdense3).
-    "src/attn_core/turbo_prefill_rel_attn.hpp",  # HIP body of the TURBO prefill attention.
+    "src/core/packed_f16_prefill.hpp",  # HIP launch of the packed FP16 prefill panels (kernel body included by HIP TUs).
+    "src/attn_core/select_mark_radix_hip.hpp",  # HIP radix selection body.
+    "src/core/hc_prompt_wmma.hpp",  # HIP launch of the HC prompt WMMA coefficient narrowing.
+    "src/attn_core/bf16_relative_bias_prefill.hpp",  # HIP body of the TURBO prefill attention.
     "src/attn_core/split_kv_window_decode.hpp",  # HIP body of the TURBO split-KV window drafter attention.
     "src/attn_core/compressor_pool.hpp",
     "src/attn_core/dense_decode.hpp",
@@ -164,7 +177,7 @@ NATIVE_HEADERS = {
     "src/moe_core/expert_activation.hpp",
     "src/moe_core/expert_rows_plan.hpp",
     "src/moe_core/grouped_a8_f16.hpp",
-    "src/moe_core/microscaled_grouped_decode.hpp",  # HIP/CUDA bodies and launches of the grouped decode.
+    "src/moe_core/microscaled_expert_batch_decode.hpp",  # HIP/CUDA bodies and launches of the grouped decode.
     "src/moe_core/grouped_dispatch.hpp",
     "src/moe_core/grouped_integer_decode.hpp",
     "src/moe_core/grouped_integer_projection.hpp",  # HIP/CUDA launch of the grouped integer expert projections.
@@ -178,7 +191,7 @@ NATIVE_HEADERS = {
     "src/moe_core/route.hpp",
     "src/moe_core/route_prune.hpp",
     "src/moe_core/route_tap_hip.hpp",
-    "src/moe_core/route_project_kernel.hpp",  # HIP-only route projection body; the neutral route_project.hpp remains SDK-free.
+    "src/moe_core/router_logit_projection_kernel.hpp",  # HIP-only route projection body; the neutral router_logit_projection.hpp remains SDK-free.
     "src/moe_core/route_wave_kernel.hpp",
     "src/moe_core/route_wave_split.hpp",
     "src/moe_core/split_trellis_kernels.hpp",  # HIP split-K expert bodies shared from the DeepSeek K2 adapter.
@@ -211,6 +224,12 @@ NATIVE_HEADERS = {
     "src/core/wmma_tiled_panel_hip.hpp",
     "src/moe_core/slot_owner_join.hpp",  # HIP slot owner join of the split-weight pair pass.
     "src/xport/tp_rows_join_hip.hpp",
+    "include/strix/device/hip_completion_wait.hpp",  # HIP event/stream completion wait (cx-gpupoll).
+    "include/strix/spec/mtp/hip_mtp_target_window.hpp",  # HIP resident draft handoff event (cx-sw01).
+    "src/attn_core/select_mark_radix_hip.hpp",  # HIP radix selection body shared by the MSA kernels.
+    "src/moe_core/hip_h32.hpp",  # HIP H32 IQ4_NL expert lane exchange.
+    "src/core/hc_prompt_wmma.hpp",  # HIP launch of the ragged FP32 HC dense WMMA projections (cx-pf-mmglm).
+    "src/core/packed_f16_prefill.hpp",  # HIP launch of the packed FP16 prompt weight staging (cx-pf-ink).
 }
 COMMENT_OR_LITERAL = re.compile(
     r"""(?P<comment>//[^\r\n]*|/\*[\s\S]*?\*/)|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'"""

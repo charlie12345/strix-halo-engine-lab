@@ -2,12 +2,17 @@
 // --http-serve: the OpenAI/Anthropic-compatible HTTP front end (strix_serve) over the MTP bridge's
 // request runner. The bridge thread executes the generation queue; HTTP connections run on their
 // own threads and only exchange tokens with it through tickets (docs/engine/serving/serving.md).
+#if defined(STRIX_QWEN_VISION_SERVE)
+#include "qwen/vision/qwen_serve_vision.hpp"
+#endif
+#include "strix/qwen_resident_decode.hpp"
 #include "hip_decode_options.hpp"
 #include "http_session_completion.hpp"
 #include "qwen_effective_config.hpp"
 #include "hip_mtp_decode_bridge.hpp"
 #include "hip_mtp_cohort_backend.hpp"
 #include "strix/spec/mtp/resident_causal.hpp"
+#include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "rtx_state_import_routes.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/co_forward_policy.hpp"
@@ -22,6 +27,7 @@
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/job_sampling.hpp"
+#include "strix/serve/request_fields.hpp"
 #include "strix/serve/serial_session_owner.hpp"
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/run.hpp"
@@ -46,8 +52,12 @@
 namespace strix::decode_cli {
 
 inline void append_mtp_pool_receipt(serve::GenerationStats& stats, const MtpServeResult& result) {
+    if (result.history_copy) {
+        stats.engine_extra.emplace_back("mtp_history_copy",mtp_history_copy_receipt(&*result.history_copy));
+    }
+    if (result.qsa_mtp_pool_active || result.history_copy || serve::cycle_receipt_enabled())
+        stats.engine_extra.emplace_back("mtp_paid_drafts",std::to_string(result.paid_drafts));
     if (!result.qsa_mtp_pool_active) return;
-    stats.engine_extra.emplace_back("mtp_paid_drafts",std::to_string(result.paid_drafts));
     std::string rows="{";
     for(std::size_t r=1;r<result.chosen_window_rows.size();++r)
         rows+=(r>1?",":"")+std::string("\"")+std::to_string(r)+"\":"+std::to_string(result.chosen_window_rows[r]);
@@ -62,11 +72,48 @@ inline void add_prefill_capabilities(serve::Json& out) {
     const auto fields = serve::parse_json("{" + prefill_identity_fields(prefill_options_active()) + "," + http_exact_prefill_fields() + "}");
     for (const auto& [key, value] : fields.as_object()) out.set(key, value);
     out.set("prefill_override_scope", serve::Json("server-level only"));
+    out.set("prefill_regime_scope", serve::Json("tiled prompt length"));
 }
 
-inline void add_prefill_stats(serve::GenerationStats& stats) {
+inline void add_prefill_stats(serve::GenerationStats& stats, const MtpServeResult& result) {
+    const auto* policy = result.prefill_policy ? &*result.prefill_policy : nullptr;
+    const RequestPrefillScope prefill_scope(policy);
     const auto fields = serve::parse_json("{" + prefill_identity_fields(prefill_options_active()) + "," + http_exact_prefill_fields() + "}");
     for (const auto& [key, value] : fields.as_object()) stats.engine_extra.emplace_back(key, value.dump());
+    if (policy) stats.engine_extra.emplace_back("prefill_moe_route_bf16_effective", policy->moe_route_bf16 ? "true" : "false");
+    if (!result.terminal_logits_digest.empty())
+        stats.engine_extra.emplace_back("terminal_logits_digest", serve::Json(result.terminal_logits_digest).dump());
+}
+
+inline void bind_http_q8_decode_layout(serve::ApiConfig& config, const Options& options) {
+    constexpr std::string_view field = "q8_decode_layout";
+    const auto layout = qwen::profile::q8_layout(options.product_profile);
+    auto capabilities = std::move(config.capabilities_extra);
+    config.capabilities_extra = [capabilities = std::move(capabilities), layout,
+        labeled = options.q8_planes4_tensors](serve::Json& out) {
+        if (capabilities) capabilities(out);
+        out.set("q8_decode_layout", serve::Json(std::string(q8_weight_projection_organization::decode_layout_name(layout))));
+        out.set("q8_planes4_tensors", serve::Json(static_cast<std::uint64_t>(labeled)));
+        out.set("q8_decode_layout_scope", serve::Json("model-load"));
+    };
+    config.chat_extension_fields.emplace_back(field);
+    auto validate = std::move(config.validate_request);
+    config.validate_request = [validate = std::move(validate), layout, field](const serve::HttpRequest& request,
+        const serve::Json& body) {
+        if (validate) validate(request, body);
+        const auto* value = body.find(field);
+        if (!value) return;
+        if (!value->is_string() || value->as_string().empty())
+            throw serve::RequestFieldError(std::string(field), "q8_decode_layout must be native or planes4");
+        q8_decode::Layout requested;
+        try {
+            requested = q8_weight_projection_organization::resolve_decode_layout(value->as_string());
+        } catch (const std::invalid_argument& error) {
+            throw serve::RequestFieldError(std::string(field), error.what());
+        }
+        if (requested != layout)
+            throw serve::RequestFieldError(std::string(field), "q8_decode_layout must match the server's model-load layout");
+    };
 }
 
 // Used only on the bridge thread. The tokenizer-wide trie is built lazily once
@@ -113,10 +160,11 @@ public:
     MtpBridgeEngine(const MtpServeRunner& run, std::uint64_t context_tokens,
         HttpConstraintRequests& constraints, bool enabled, bool thinking_enabled, bool selection_mtp_available,
         serve::BackendProbeSlot* probe = nullptr, strix::qwen::profile::Resolution profile = {},
-        bool samples = false, TokenSamplerOptions sampler_options = {})
+        bool samples = false, TokenSamplerOptions sampler_options = {},
+        std::optional<MtpFrameDraftConfig> frame_draft = {})
         : run_(run), context_(context_tokens), constraints_(constraints), constraints_enabled_(enabled),
           thinking_enabled_(thinking_enabled), selection_mtp_available_(selection_mtp_available), probe_(probe),
-          profile_(std::move(profile)), samples_(samples), sampler_options_(sampler_options) {}
+          profile_(std::move(profile)), samples_(samples), sampler_options_(sampler_options), frame_draft_(frame_draft) {}
     serve::GenerationStats generate(serve::GenerationJob& job) override {
         if (failed_.load()) throw std::runtime_error("the engine failed during an earlier request; restart the server");
         if (job.prompt.empty() || job.prompt.size() >= context_) throw std::invalid_argument("prompt is empty or fills the context");
@@ -134,6 +182,8 @@ public:
         request.max_tokens = job.max_tokens;
         request.stop_tokens = job.stop_tokens;
         request.ngram_draft = job.ngram_draft;
+        if(job.tool_draft.value_or(request.sampler && mtp_sampled_tool_draft_default()))
+            request.frame_draft=frame_draft_;
         request.on_tokens = job.on_tokens;
         request.on_progress = job.on_progress;
         MtpServeResult result;
@@ -151,7 +201,7 @@ public:
             if (!request.constraint) throw;
             serve::GenerationStats stats;
             stats.engine_extra.emplace_back("profile", profile_.json());
-            add_prefill_stats(stats);
+            add_prefill_stats(stats, result);
             stats.prompt_tokens = job.prompt.size();
             stats.finish = "execution_failure";
             stats.constraint = request.constraint->verdict(stats.finish);
@@ -161,7 +211,7 @@ public:
         }
         serve::GenerationStats stats;
         stats.engine_extra.emplace_back("profile", profile_.json());
-        add_prefill_stats(stats);
+        add_prefill_stats(stats, result);
         stats.prompt_tokens = job.prompt.size();
         stats.cached_tokens = result.restored_tokens;
         stats.generated_tokens = result.generated_tokens;
@@ -210,6 +260,7 @@ private:
     strix::qwen::profile::Resolution profile_;
     bool samples_;
     TokenSamplerOptions sampler_options_;
+    std::optional<MtpFrameDraftConfig> frame_draft_;
 };
 
 inline std::atomic<bool>& http_serve_stop_requested() {
@@ -301,6 +352,76 @@ private:
     std::function<bool()> engine_failed_;
 };
 
+// An image job (GenerationJob::embeds) run as one request on this thread: its virtual ids resolve to vocabulary ids and
+// the backend's image prompt opens on this thread for that request only (rows splice, per-row rotary). The bridge's
+// runner keys the prefix state cache and sessions by the open prompt's vision::image_cache_key
+// (active_image_cache_key: same images at the same positions share a prefix; a text prompt never matches). Single
+// route and the batch route's named session turns.
+inline serve::GenerationStats generate_image_job(MtpBridgeEngine& inner, const ImageRequestScope& scope, serve::GenerationJob& job) {
+    if (!scope) throw std::invalid_argument("unsupported or invalid request field: embeds");
+    ImageRequestPrompt request = scope(job.prompt, job.embeds, true);
+    const std::shared_ptr<void> hooks = std::move(request.prompt);
+    serve::GenerationJob image = job;
+    image.prompt = std::move(request.tokens);
+    image.embeds = nullptr;
+    image.ngram_draft = false;
+    return inner.generate(image);
+}
+// The batch route's helpers of its native-control binding (the binding names them only).
+// A named (session) job: an image job opens its prompt on this, the bridge, thread between batch jobs.
+inline serve::GenerationStats generate_named_job(MtpBridgeEngine& engine, const Options& options, serve::GenerationJob& job) {
+    return job.embeds ? generate_image_job(engine, options.image_request_scope, job) : engine.generate(job);
+}
+// The runner takes image jobs (--vision with its image prompt scope).
+inline bool batch_embed_rows(const Options& options) noexcept {
+    return !options.vision_projector.empty() && static_cast<bool>(options.image_request_scope);
+}
+// An image job of the batch route: the request's vocabulary ids and its image prompt (deferred: uploaded at admission
+// on the bridge thread, entered by its own slot steps only; its key, vision::image_cache_key, keys the prefix cache and
+// in-flight joins). Invalid content finishes the job with a 400 and returns false.
+inline bool bind_batch_image_request(const Options& options, const serve::GenerationJob& job, MtpBatchRequest& request,
+                                     serve::NativeBatchOwner::Callbacks& callbacks) {
+    try {
+        if (!options.image_request_scope) throw std::invalid_argument("unsupported or invalid request field: embeds");
+        ImageRequestPrompt image = options.image_request_scope(job.prompt, job.embeds, false);
+        request.prompt = std::move(image.tokens);
+        request.image = std::static_pointer_cast<HipImagePrompt>(std::move(image.prompt));
+        if (!request.image) throw std::logic_error("image request without an image prompt");
+        request.cache_key = request.image->cache_key();
+        return true;
+    } catch (const std::exception& e) {
+        serve::GenerationStats stats;
+        stats.prompt_tokens = job.prompt.size();
+        stats.finish = "admission_refused";
+        stats.error_status = 400;
+        stats.error_code = "invalid_request_error";
+        callbacks.finish(std::move(stats), e.what());
+        return false;
+    }
+}
+// Image prompts of the serial route (--vision): wraps the bridge engine. A job with GenerationJob::embeds runs through
+// generate_image_job; every other job passes through unchanged.
+class ImagePromptEngine final : public serve::GenerationEngine {
+public:
+    ImagePromptEngine(MtpBridgeEngine& inner, ImageRequestScope scope) : inner_(inner), scope_(std::move(scope)) {}
+    serve::GenerationStats generate(serve::GenerationJob& job) override {
+        if (!job.embeds) return inner_.generate(job);
+        return generate_image_job(inner_, scope_, job);
+    }
+    [[nodiscard]] std::uint64_t context_tokens() const override { return inner_.context_tokens(); }
+    [[nodiscard]] bool supports_sampling() const override { return inner_.supports_sampling(); }
+    [[nodiscard]] bool supports_thinking_budget() const override { return inner_.supports_thinking_budget(); }
+    [[nodiscard]] bool supports_constraints() const override { return inner_.supports_constraints(); }
+    [[nodiscard]] std::vector<std::string> constraint_execution_routes() const override { return inner_.constraint_execution_routes(); }
+    [[nodiscard]] bool supports_embed_rows() const override { return static_cast<bool>(scope_); }
+    [[nodiscard]] bool failed() const noexcept { return inner_.failed(); }
+    void set_scope(ImageRequestScope scope) { scope_ = std::move(scope); }
+
+private:
+    MtpBridgeEngine& inner_;
+    ImageRequestScope scope_;
+};
+
 inline void run_http_service(const Options& options, QwenHttpService& service,
     const std::function<void()>& before_listen, const serve::ServiceFactory::ServeScoped* scoped) {
     if (before_listen) before_listen();
@@ -321,15 +442,44 @@ inline void run_http_service(const Options& options, QwenHttpService& service,
     serve::serve_session(config, service, true);
 }
 
+inline MtpServeResult run_resident_http_request(qwen_resident::DecodePair& pair, const MtpServeRequest& request) {
+    MtpServeResult result;
+    if (!request.max_tokens || !request.on_tokens || !pair.accepts_prompt(request.prompt) ||
+        request.prompt.size() == pair.context()) {
+        result.error = "resident request exceeds context or has no output budget";
+        return result;
+    }
+    if (request.on_admitted) request.on_admitted();
+    const auto start = std::chrono::steady_clock::now();
+    auto decode_start = start;
+    pair.request(request.prompt, [&](std::uint32_t token) {
+        if (result.generated_tokens == 0) {
+            decode_start = std::chrono::steady_clock::now();
+            result.prompt_ms = std::chrono::duration<double, std::milli>(decode_start - start).count();
+        }
+        ++result.generated_tokens;
+        if (!request.on_tokens(std::span(&token, 1))) result.finish = "cancelled";
+        else if (std::find(request.stop_tokens.begin(), request.stop_tokens.end(), token) != request.stop_tokens.end())
+            result.finish = "stop";
+        else if (pair.position() == pair.context()) result.finish = "context";
+        return result.finish == "length" && result.generated_tokens < request.max_tokens;
+    });
+    result.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - decode_start).count();
+    result.final_state_position = pair.position();
+    return result;
+}
+
 // rtx_import (--rtx-state-import): the /admin/rtx-import/* routes over these imports; null: no route.
 inline MtpDecodeServe make_http_serve(const Options& options, std::string engine_description,
     std::shared_ptr<RtxStateImportRegistry> rtx_import = {},
     std::optional<StartupPreflight> startup = {}, serve::Json assets = {}, std::function<void()> before_listen = {},
-    serve::DeploymentCallbacks deployment = {}, const serve::ServiceFactory::ServeScoped* scoped = nullptr) {
+    serve::DeploymentCallbacks deployment = {}, const serve::ServiceFactory::ServeScoped* scoped = nullptr,
+    std::shared_ptr<const serve::BpeTokenizer> supplied_tokenizer = {}) {
     return [&options, engine_description = std::move(engine_description), rtx_import, startup, assets, before_listen,
-        deployment = std::move(deployment), scoped](const MtpServeRunner& run,bool selection_mtp_available) {
+        deployment = std::move(deployment), scoped, supplied_tokenizer = std::move(supplied_tokenizer)]
+        (const MtpServeRunner& run, bool selection_mtp_available) {
         if(options.cache_readiness_recheck) options.cache_readiness_recheck();
-        const auto tokenizer = serve::BpeTokenizer::load_gguf(options.model_path);
+        const auto tokenizer = supplied_tokenizer ? supplied_tokenizer : serve::BpeTokenizer::load_gguf(options.model_path);
         serve::ApiConfig config;
         config.deployment = deployment;
         config.model_id = options.http_model_id;
@@ -343,6 +493,8 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
         config.capabilities = options.http_capabilities;
         config.capabilities_extra = [modes=session_modes_json(options), policy=cache_activation_json(options), &options](serve::Json& out) {
             out.set("profile", serve::parse_json(options.product_profile.json()));
+            if (options.mtp.history_copy!=lookup::HistoryCopyMode::off)
+                out.set("mtp_history_copy",mtp_history_copy_policy(options));
             out.set("kv", serve::parse_json(options.kv.json()));
             qwen_rotary_capabilities(out);
             out.set("cache_policy",policy);
@@ -357,6 +509,7 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
         config.engine_progress = true;
         config.engine_description = engine_description;
         qwen::bind_http_session_support(config, options.session_management_requested);
+        bind_http_q8_decode_layout(config, options);
         if (options.session_management_requested || options.prefix_cache_host_bytes) {
             if (options.session_management_requested) {
                 MtpServeRequest stats; stats.session_operation="stats"; (void)run(stats);
@@ -395,9 +548,28 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
             queue.set_idle_control([&] { probe.boundary(serve::BackendProof::control_only); });
             config.health_provider = [&] { return probe.snapshot(); };
         }
-        MtpBridgeEngine engine(run, options.context_tokens, constraints, config.engine_constraints, config.engine_thinking_budget,
+        MtpBridgeEngine bridge(run, options.context_tokens, constraints, config.engine_constraints, config.engine_thinking_budget,
             selection_mtp_available, probing ? &probe : nullptr, options.product_profile,
-            options.http_sampling_policy == "sample", options.mtp.sampler_options);
+            options.http_sampling_policy == "sample", options.mtp.sampler_options, mtp_tool_frame_config(*tokenizer));
+        ImagePromptEngine engine(bridge, {});
+        // --vision: image_url content parts (shared media bridge on the Qwen adapter), one request at a time.
+#if defined(STRIX_QWEN_VISION_SERVE)
+        std::unique_ptr<qwen_vision::ServeVisionStack> vision_stack;
+        if (!options.vision_projector.empty()) {
+            if (!options.image_request_scope) throw std::invalid_argument("--vision: this serving route takes no image rows");
+            vision_stack = qwen_vision::make_serve_vision_stack(options.vision_projector,
+                [&tokenizer](const std::string& text) { return tokenizer->encode(text); }, options.image_hidden,
+                config.vision.media.limits, options.image_tower_backend);
+            config.vision.adapters = {vision_stack->bridge};
+            // Cached image prefixes are keyed by content (vision::image_cache_key), never by virtual ids: an interner
+            // epoch change withdraws nothing.
+            config.vision.on_epoch = [](std::uint64_t) {};
+            engine.set_scope(options.image_request_scope);
+            std::fprintf(stderr, "vision: Qwen image input on (%s tower)\n", vision_stack->encoder->arithmetic());
+        }
+#else
+        if (!options.vision_projector.empty()) throw std::invalid_argument("--vision: built without the Qwen vision serving libraries");
+#endif
         // Serial native-control binding begin.
         serve::SerialSessionOwner owner(queue, engine);
         // Serial native-control binding end.
@@ -471,23 +643,36 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
         }
     };
     auto table = std::make_shared<ConstraintTable>();
+    // An image request's prompt by request id (--vision): resolved and uploaded in prepare (deferred: entered only by
+    // that lane's own prompt and below-boundary steps), bound at admission (bind_lane), dropped with its annotation.
+    struct ImageTable {
+        std::mutex mutex;
+        std::unordered_map<std::uint64_t, std::shared_ptr<HipImagePrompt>> prompts;
+        std::shared_ptr<HipImagePrompt> find(std::uint64_t id) {
+            std::lock_guard<std::mutex> lock(mutex);
+            const auto it = prompts.find(id);
+            return it == prompts.end() ? nullptr : it->second;
+        }
+        void drop(std::uint64_t id) {
+            std::lock_guard<std::mutex> lock(mutex);
+            prompts.erase(id);
+        }
+    };
+    auto images = std::make_shared<ImageTable>();
     const bool wide_verify = !options.baseline && strix::envcfg::flag("STRIX_SERVE_WIDE_VERIFY", false);
     // Keep the sidecar loaded in the plain A/B arm: the HIP HTTP route
     // requires it at startup even when no speculative row is requested.
     const bool drafts = !strix::envcfg::flag("STRIX_QWEN_FLASH_SPEC_OFF", false);
     const bool lane_spec = serve::bind_lane_spec_opt_in("STRIX_QWEN_LANE_SPEC",
         !drafts ? "drafts-disabled" : options.baseline ? "baseline-route" : nullptr);
+    const auto tier = options.product_profile.profile;
+    const auto regime_mode = std::string(HipMtpCohortBackend::regime_mode(options, runner.model_name()));
+    const auto regimes = HipMtpCohortBackend::resolve_regimes(options, runner.model_name());
     HipMtpCohortBackend backend(runner, static_cast<std::uint32_t>(options.context_tokens), wide_verify,
-                                [table](std::uint64_t id) { return table->find(id); }, lane_spec);
-    serve::CohortConfig cohort;
-    cohort.context_draft = false;                  // the lanes draft on the device (MTP), never the host n-gram drafter
-    cohort.max_draft = drafts ? HipMtpCohortBackend::kOwnerRows - 1U : 0U;
-    if (drafts)
-        cohort.max_draft_by_live = HipMtpCohortBackend::draft_rows_by_live(
-            static_cast<std::uint32_t>(runner.slots_capacity), wide_verify);
-    cohort.price_mixed_rows = lane_spec;
-    cohort.prompt_slice = static_cast<std::uint32_t>(options.context_tokens);  // one tiled prompt run per request
-    cohort.prompt_share = 0;
+                                [table](std::uint64_t id) { return table->find(id); }, lane_spec, regimes,
+                                [images](std::uint64_t id) { return images->find(id); });
+    backend.keep_configured_step(tier != profile::Name::fast && tier != profile::Name::turbo);
+    auto cohort = backend.cohort_config(drafts, lane_spec);
     // Co-forward (STRIX_SERVE_CO_FORWARD=1, FAST / TURBO): a later prompt runs its tiled run in the step where the
     // other lanes verify, instead of a pass of its own. Off: prompts never ride (the incumbent schedule).
     const auto phase = serve::co_forward_phase_program(options.product_profile.profile, {});
@@ -501,7 +686,6 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
         serve::PrefillGroupPolicy::Mode::automatic, static_cast<std::uint32_t>(options.context_tokens));
     if (!strix::envcfg::text("STRIX_SERVE_PREFILL_GROUP_ROWS"))
         cohort.prompt_group.max_rows = static_cast<std::uint32_t>(options.context_tokens);
-    cohort.trace_steps = strix::envcfg::flag("STRIX_COHORT_TRACE_STEPS", false);  // diagnostic: one line per step
     serve::CohortSessionHooks hooks;
     // A burst reaching the idle cohort starts as one prompt group (qflash_fix t12: requests land a few ms apart, and a
     // lone 416-row prompt pass costs ~1.1 s that the next request waited behind; 15 ms is <= 0.4 % of a C1 request).
@@ -509,12 +693,25 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     hooks.validate = [vocab = runner.vocabulary()](const serve::GenerationJob& job) {
         if (job.copy_rows || job.window_rows)
             throw std::invalid_argument("--serve-route cohort: copy_rows and window_rows are unavailable");
+        if (job.embeds && !job.prompt.empty()) return;  // virtual ids: the shared admission validated them on the table
         if (job.prompt.empty() || std::any_of(job.prompt.begin(), job.prompt.end(), [vocab](std::uint32_t id) { return id >= vocab; }))
             throw std::invalid_argument("invalid prompt token IDs");
     };
     // A sampled request's sampler has the options the private route's job sampler has (make_http_mtp_sampler: the
     // startup acceptance, coupled by default, and request identity), so a seed draws the same ids on both routes.
-    hooks.prepare = [samples, &options, &constraints, table](const serve::GenerationJob& job, serve::CohortRequest& request) {
+    hooks.prepare = [samples, &options, &constraints, table, images](const serve::GenerationJob& job, serve::CohortRequest& request) {
+        if (job.embeds) {
+            // An image request: vocabulary ids for the decoder, its image prompt for the lane (bind_lane).
+            if (!batch_embed_rows(options)) throw std::invalid_argument("unsupported or invalid request field: embeds");
+            ImageRequestPrompt image = options.image_request_scope(job.prompt, job.embeds, false);
+            auto prompt = std::static_pointer_cast<HipImagePrompt>(std::move(image.prompt));
+            if (!prompt || image.tokens.size() != job.prompt.size())
+                throw std::invalid_argument("image request without its image prompt");
+            request.prompt = std::move(image.tokens);
+            request.traits = {HipMtpCohortBackend::kImageTrait};
+            std::lock_guard<std::mutex> lock(images->mutex);
+            images->prompts[request.id] = std::move(prompt);
+        }
         if (job.constraint) {
             // greedy selections (response_format, thinking budget, logprobs, logit transforms) on the MTP window route
             if (job.sampling.temperature != 0.0)
@@ -532,12 +729,27 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
         if (!make_http_mtp_sampler(job.sampling, error, options)) throw std::invalid_argument(error);
         request.sampler_options = options.mtp.sampler_options;
     };
-    hooks.annotate = [table, &runner, state_import = bool(rtx_import)](const serve::GenerationJob&, const serve::CohortResult& result, serve::GenerationStats& stats) {
+    hooks.withdraw = [table, images](std::uint64_t id) {
+        images->drop(id);
+        std::lock_guard<std::mutex> lock(table->mutex);
+        table->rows.erase(id);
+    };
+    hooks.annotate = [table, images, &runner, state_import = bool(rtx_import)](const serve::GenerationJob&, const serve::CohortResult& result, serve::GenerationStats& stats) {
         // CohortSession collects the finished step before it can admit another request into this lane.
-        if (state_import && result.lane != UINT32_MAX && result.first_from_prefill && result.error.empty()) {
+        images->drop(result.id);  // the lane holds it until its release
+        if (result.lane != UINT32_MAX && result.first_from_prefill && result.error.empty()) {
             const auto& receipt = runner.lane(result.lane).result;
-            stats.cached_tokens = receipt.restored_tokens;
-            if (!receipt.rtx_import_json.empty()) stats.engine_extra.emplace_back("rtx_import", receipt.rtx_import_json);
+            add_prefill_stats(stats, receipt);
+            if (state_import) {
+                stats.cached_tokens = receipt.restored_tokens;
+                if (!receipt.rtx_import_json.empty()) stats.engine_extra.emplace_back("rtx_import", receipt.rtx_import_json);
+            }
+            if (!receipt.final_target_state_digest.empty()) {
+                stats.engine_extra.emplace_back("final_state_position", std::to_string(receipt.final_state_position));
+                stats.engine_extra.emplace_back("final_target_state_digest", serve::Json(receipt.final_target_state_digest).dump());
+                if (!receipt.final_state_components.empty())
+                    stats.engine_extra.emplace_back("final_state_components", receipt.final_state_components);
+            }
         }
         std::shared_ptr<MtpConstraintRow> row;
         {
@@ -553,6 +765,7 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     hooks.thinking_budget = config.engine_thinking_budget;
     hooks.logprobs = config.engine_logprobs;
     hooks.logit_transforms = config.engine_logit_transforms;
+    hooks.embed_rows = batch_embed_rows(options);
     serve::CohortSession session(queue, backend, std::move(cohort), std::move(hooks));
     // The session's generic API fields (configure_api) are the engine's here: the startup sampling policy, and the
     // selections as the private route advertises them (computed by the caller). No session routes on this route.
@@ -571,10 +784,12 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     };
     const auto extra = config.capabilities_extra;
     const bool resident_runtime = drafts && spec::causal_resident_runtime_enabled();
-    config.capabilities_extra = [extra, wide_verify, lane_spec, drafts, resident_runtime](serve::Json& out) {
+    config.capabilities_extra = [extra, wide_verify, lane_spec, drafts, resident_runtime, regime_mode, regimes](serve::Json& out) {
         if (extra) extra(out);
         out.set("scheduler", "cohort");
         out.set("wide_verify", wide_verify);
+        out.set("cohort_regimes", regime_mode);
+        out.set("cohort_regimes_selected", regimes.enabled());
         out.set("lane_speculation", lane_spec);
         out.set("resident_draft_runtime", resident_runtime);
         out.set("speculation", drafts);
@@ -613,6 +828,8 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
         prefix_batch_cert_capabilities(cert,options);
         cert.set("cache_policy",cache_activation_json(options));
         prefix_cache_capabilities(cert,options);
+        if (options.mtp.history_copy!=lookup::HistoryCopyMode::off)
+            cert.set("mtp_history_copy",mtp_history_copy_policy(options));
         config.capabilities_extra = [modes=session_modes_json(options), cert=std::move(cert), profile=options.product_profile](serve::Json& out) {
             out.set("profile", serve::parse_json(profile.json()));
             qwen_rotary_capabilities(out);
@@ -626,6 +843,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
         config.engine_progress = true;
         config.engine_description = engine_description;
         qwen::bind_http_session_support(config, options.session_management_requested);
+        bind_http_q8_decode_layout(config, options);
         if (options.session_management_requested || options.prefix_cache_host_bytes) {
             if (options.session_management_requested) {
                 MtpServeRequest stats; stats.session_operation="stats"; (void)runner.session_run(stats);
@@ -671,6 +889,23 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
             return serve::ServeCapacity{runner.slots(), q.running, std::nullopt, q.queued};
         };
         std::atomic<bool> failed{false};
+        // --vision: image_url content parts on the batch route (per-slot image scopes, MtpBatchRunner) and on the
+        // cohort route (per-lane image scopes, HipMtpCohortBackend).
+#if defined(STRIX_QWEN_VISION_SERVE)
+        std::unique_ptr<qwen_vision::ServeVisionStack> vision_stack;
+        if (!options.vision_projector.empty()) {
+            if (!options.image_request_scope) throw std::invalid_argument("--vision: this serving route takes no image rows");
+            vision_stack = qwen_vision::make_serve_vision_stack(options.vision_projector,
+                [&tokenizer](const std::string& text) { return tokenizer->encode(text); }, options.image_hidden,
+                config.vision.media.limits, options.image_tower_backend);
+            config.vision.adapters = {vision_stack->bridge};
+            config.vision.on_epoch = [](std::uint64_t) {};  // content keys (vision::image_cache_key): nothing to withdraw
+            std::fprintf(stderr, "vision: Qwen image input on the %s route (%s tower)\n",
+                         serve_route_cohort(options) ? "cohort" : "batch", vision_stack->encoder->arithmetic());
+        }
+#else
+        if (!options.vision_projector.empty()) throw std::invalid_argument("--vision: built without the Qwen vision serving libraries");
+#endif
         if (serve_route_cohort(options)) {
             serve_http_cohort(options, runner, tokenizer, queue, std::move(config), samples, failed, before_listen, scoped,
                               constraints, rtx_import);
@@ -680,6 +915,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
         // Qwen native-control binding begin.
         serve::NativeBatchOwner::Native native;
         native.family = "Qwen";
+        native.embed_rows = batch_embed_rows(options);
         const auto translate = [&](const serve::GenerationJob& job, serve::NativeBatchOwner::Callbacks callbacks,
                                    const MtpBatchRunner::AdmissionSink& submit) {
             MtpBatchRequest request;
@@ -698,7 +934,9 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
                 return;
             }
             request.cache_retention = job.cache_retention;
-            request.prompt = job.prompt;
+            request.prepared_prefix = std::static_pointer_cast<const PrefixLookupTicket>(std::move(callbacks.prepared_prefix));
+            if (!job.embeds) request.prompt = job.prompt;
+            else if (!bind_batch_image_request(options, job, request, callbacks)) return;
             request.stable_prefix = job.stable_prefix;
             request.prefix_intermediate_limit = job.prefix_intermediate_limit;
             request.message_starts = job.message_starts;
@@ -732,7 +970,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
                                  profile=options.product_profile](const MtpServeResult& result) {
                 serve::GenerationStats stats;
                 stats.engine_extra.emplace_back("profile", profile.json());
-                add_prefill_stats(stats);
+                add_prefill_stats(stats, result);
                 stats.prompt_tokens = prompt_tokens;
                 stats.cached_tokens = result.restored_tokens;
                 stats.generated_tokens = result.generated_tokens;
@@ -816,7 +1054,8 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
             }
             MtpBridgeEngine engine(runner.session_run, options.context_tokens, constraints, false, false, false,
                 probing ? &probe : nullptr, options.product_profile);
-            try { return engine.generate(job); }
+            // A named image turn runs here, on the bridge thread, between batch jobs: its hooks open on this thread.
+            try { return generate_named_job(engine, options, job); }
             catch (...) { named_engine_failed = engine.failed(); throw; }
         };
         native.named_failed = [&] { return named_engine_failed; };

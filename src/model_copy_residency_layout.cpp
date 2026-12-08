@@ -4,6 +4,7 @@
 #include <string_view>
 #include <limits>
 #include <stdexcept>
+#include "strix/levers.hpp"
 namespace strix {
 std::vector<CopyResidencyRange> build_registered_residency_ranges(const ModelManifest& manifest,
     const HipModelResidencyPolicy& policy, std::uint64_t file_bytes, std::uint64_t page) {
@@ -88,7 +89,7 @@ std::uint64_t selective_copy_payload_bytes(const ModelManifest& manifest, HipMod
 }
 unsigned hip_model_copy_all_mode() noexcept {
     static const unsigned mode = [] {
-        const char* v = std::getenv("STRIX_MODEL_COPY_ALL");
+        const char* v = ::strix::levers::raw("STRIX_MODEL_COPY_ALL");
         if (!v || !v[0] || v[0] == '0') return 0U;
         if (std::string_view(v) == "fine") return 2U;
         if (std::string_view(v) == "uc") return 3U;

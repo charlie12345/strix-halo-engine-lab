@@ -13,14 +13,26 @@
 
 namespace strix::serve {
 
-// STRIX_SERVE_FIXED_DEPTH (strix/serve/fixed_kv_cohort.hpp FixedServeDepth) and STRIX_SERVE_WIDE_MIXED_GRAPHS
+// STRIX_SERVE_FIXED_DEPTH (strix/serve/fixed_kv_cohort.hpp FixedServeDepth: "1" every width, a row count >= 16 the
+// program's own fixed-depth band, e.g. "512" = up to 64 live lanes at depth 7) and STRIX_SERVE_WIDE_MIXED_GRAPHS
 // (strix/serve/mixed_verify.hpp) are read from the process environment by the serve core. The MoE decode member of the
 // wide set is an engine lever (STRIX_INK_MOE_BLOCK_SCALED_DECODE), not a serve switch.
 // STRIX_MOE_EXPERT_GEMM (moe_core/expert_gemm_select.hpp) is the shared MoE core's body override, read the same way.
-inline constexpr std::array<std::string_view, 3> kServeSwitches{
+// STRIX_SERVE_ROUND_CHAIN (strix/serve/round_chain.hpp): the chained served round of a managed fixed-depth cohort.
+// STRIX_SERVE_DECODING_GROUP_ROWS (CohortConfig::decoding_group_rows, serve/cohort_decode.cpp) is the row budget of
+// one prompt group beside decoding lanes.
+// STRIX_SPEC_LAGGED_COMMIT (strix/serve/spec_lagged_commit.hpp): round N+1 is enqueued before round N's reply is read.
+// STRIX_SERVE_PREPARED_GQA_WINDOW_APPEND and STRIX_SERVE_PREPARED_GQA_PROLOGUE_PDL (serve/prepared_kv_write.hpp): the
+// replayed verify window's K/V store in the fused prologue, and the prologue's programmatic launch edge.
+inline constexpr std::array<std::string_view, 8> kServeSwitches{
     "STRIX_SERVE_FIXED_DEPTH",
     "STRIX_SERVE_WIDE_MIXED_GRAPHS",
     "STRIX_MOE_EXPERT_GEMM",
+    "STRIX_SERVE_ROUND_CHAIN",
+    "STRIX_SERVE_DECODING_GROUP_ROWS",
+    "STRIX_SPEC_LAGGED_COMMIT",
+    "STRIX_SERVE_PREPARED_GQA_WINDOW_APPEND",
+    "STRIX_SERVE_PREPARED_GQA_PROLOGUE_PDL",
 };
 
 [[nodiscard]] constexpr bool serve_switch_defined(std::string_view env) noexcept {

@@ -1,5 +1,5 @@
 #include "strix/moe_q4k_a8_contract.hpp"
-#include "moe_core/grouped_decode_plan.hpp"
+#include "moe_core/expert_batch_decode_plan.hpp"
 #include "strix/exec/cohort_limits.hpp"
 #include "strix/moe/expert_union.hpp"
 #if defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
@@ -242,13 +242,13 @@ float evaluate_q20_row(std::span<const std::byte> weights, const QuantizedRow& r
 }
 namespace {
 constexpr std::uint64_t gsq_iq2s_grid[1024] = {
-#include "strix/qwen_iq2_s_grid.inc"
+#include "strix/ggml_iq2_s_grid.inc"
 };
 constexpr std::uint32_t gsq_iq3xxs_grid[256] = {
-#include "strix/qwen_iq3_xxs_grid.inc"
+#include "strix/ggml_iq3_xxs_grid.inc"
 };
 constexpr std::uint32_t gsq_iq3s_grid[512] = {
-#include "strix/qwen_iq3_s_grid.inc"
+#include "strix/ggml_iq3_s_grid.inc"
 };
 constexpr std::array<std::int8_t,16> gsq_kvalues{-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 std::uint32_t u8(std::span<const std::byte> b, std::size_t at) { return byte(b[at]); }
@@ -375,7 +375,7 @@ void validate(const Request& request, const Bindings& b) {
 std::uint64_t compact_union_plan_bytes(unsigned rows, unsigned top_k, unsigned experts) noexcept {
     if (rows == 0U || rows > exec::kCohortTableMaxRows || top_k == 0U || top_k > c1_max_top_k ||
         experts == 0U || experts > max_experts) return 0U;
-    return moe_core::grouped_decode::compact_tile_bytes(rows, top_k, experts);
+    return moe_core::expert_batch_decode::compact_tile_bytes(rows, top_k, experts);
 }
 
 void validate_union(const Request& request, const Bindings& b, DeviceBytes plan, UnionPlanLayout layout) {

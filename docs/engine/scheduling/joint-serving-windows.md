@@ -26,6 +26,38 @@ capture, token selection and prefix commit. Padding is never published. These
 paths retain the selected arithmetic expression for every row; native identity
 qualification is required before promotion.
 
+`STRIX_COHORT_EXACT_BATCH=1` opts into cross-session execution for admitted
+non-A8 verify operators. Routed wave-row layers share one expert list over the
+tile and keep each output row's slot-ordered accumulation. Indexed attention
+shares the input and output projections at 16 or 32 rows. Compatible
+workspaces also share the norm and KV-append launches. Norm uses each
+request's RMS epsilon. Each request scores and selects against its own KV
+frontier. On the Qwen HIP profiles the FAST and TURBO columns export it
+(`cohort_exact_batch`, provisional until the served FAST gate and timing
+receipt): without it a served C8 pass over a Q4_K pack runs the routed experts
+once per lane (`STRIX_COHORT_WIDE_LOG=2`: `own ... 5:<2 x layers>`, `wide-moe 0`).
+EXACT and quality leave it off pending a served per-request identity receipt;
+`STRIX_COHORT_EXACT_BATCH=0` restores the per-lane schedule in any tier.
+
+Every tier plans the served cohort step at the owner width
+(`cohort_plan_step_rows`): GDN, shared expert, HC and QSA run once per 8-row
+chunk through their 1..8-row forms (each row keeps its R1 bits) instead of once
+per member. Under the exact batch, GDN and shared-expert rows above 8 also run
+in one pass through the exact FP32 Q8 wide forms (T = 16 / 32, bitwise R1 per
+row) while no lossy IU4 / Q6P decode-window copy is registered
+(`known_window_exact_wide_rows`). `STRIX_COHORT_EXACT_CONFIGURED_STEP=1`
+restores the former 16-row / per-member step on EXACT routes.
+
+Diagnostics of a served cohort pass (both off by default): with
+`STRIX_STEP_FAMILY_TIMER=1` the pass stamps a family boundary whenever the step
+family changes (`recurrent`, `attn_core`, `shared_expert`, `moe_route`,
+`moe_experts`, `mixing`, `conv_residual`, `head`), so the
+`strix-step-family/v1` receipt partitions the pass by operation class; with
+`STRIX_COHORT_WIDE_LOG` the `cohort call` line ends with `issue_ms` (host time
+spent issuing the pass) and the issue time per step mode. Issue time close to
+the round's verify time means the pass is bound by eager host issue, not by
+device work.
+
 Diagnostics (off unless explicitly enabled):
 
 - `STRIX_MTP_BATCH_LOG=1`: cohort geometry, emitted tokens, wall time and steady

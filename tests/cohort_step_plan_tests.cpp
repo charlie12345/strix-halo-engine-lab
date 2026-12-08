@@ -1,4 +1,6 @@
 #include "strix/cohort_step_plan.hpp"
+#include "strix/known_window_cohort.hpp"
+#include "strix/serve/cohort_regimes.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -12,6 +14,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <utility>
+#include "strix/levers.hpp"
 
 namespace {
 void require(bool pass, std::source_location at = std::source_location::current()) {
@@ -20,6 +23,40 @@ void require(bool pass, std::source_location at = std::source_location::current(
 static_assert(strix::cohort_row_split(24U)[1].offset == 16U);
 static_assert(strix::cohort_row_split(15U)[0].rows == 16U);
 static_assert(strix::cohort_row_split(31U)[0].rows == 32U);
+// Wide row launchers pack whole sessions, in order, into launches of at most `capacity` rows (C8 x 2 rows on the
+// exact 8-row HC launch: 8 + 8 rows; a session never straddles two launches; every row is covered once).
+void check_session_tiles() {
+    using V = std::vector<std::size_t>;
+    const std::vector<std::uint32_t> c8(8U, 2U);
+    require(strix::cohort_session_tiles(c8, 8U) == V{4U, 8U});
+    require(strix::cohort_session_tiles(c8, 32U) == V{8U});
+    require(strix::cohort_session_tiles(std::vector<std::uint32_t>{4U, 2U, 4U, 8U, 2U}, 8U) == V{2U, 3U, 4U, 5U});
+    require(strix::cohort_session_tiles(std::vector<std::uint32_t>{}, 8U).empty());
+    bool refused = false;
+    try { (void)strix::cohort_session_tiles(std::vector<std::uint32_t>{2U, 9U}, 8U); } catch (const std::invalid_argument&) { refused = true; }
+    require(refused);
+    refused = false;
+    try { (void)strix::cohort_session_tiles(std::vector<std::uint32_t>{0U}, 8U); } catch (const std::invalid_argument&) { refused = true; }
+    require(refused);
+    std::mt19937 random(7U);
+    for (int trial = 0; trial < 500; ++trial) {
+        const std::uint32_t capacity = trial % 2 ? 8U : 32U;
+        std::vector<std::uint32_t> rows(1U + random() % 64U);
+        for (auto& r : rows) r = std::array<std::uint32_t, 3>{2U, 4U, 8U}[random() % 3U];
+        const auto ends = strix::cohort_session_tiles(rows, capacity);
+        require(!ends.empty() && ends.back() == rows.size());
+        std::size_t first = 0;
+        for (std::size_t t = 0; t < ends.size(); ++t) {
+            require(ends[t] > first);
+            std::uint32_t sum = 0;
+            for (std::size_t s = first; s < ends[t]; ++s) sum += rows[s];
+            require(sum <= capacity);
+            // greedy: the next session would not have fit
+            if (t + 1U < ends.size()) require(sum + rows[ends[t]] > capacity);
+            first = ends[t];
+        }
+    }
+}
 void check_row_splits() {
     constexpr std::array<std::array<std::size_t, 3>, 23> expected{{
         {8,1,0}, {8,2,0}, {8,3,0}, {8,4,0}, {8,5,0}, {8,6,0}, {16,0,0}, // 9..15
@@ -32,7 +69,8 @@ void check_row_splits() {
         bool unused = false;
         for (std::size_t i = 0; i < plan.size(); ++i) {
             const auto& launch = plan[i];
-            if (count >= 9U && count <= 31U) require(launch.rows == expected[count - 9U][i]);
+            if (i >= 3U) require(launch.rows == 0U);  // the narrow band never needs the wide entries
+            else if (count >= 9U && count <= 31U) require(launch.rows == expected[count - 9U][i]);
             else require(launch.rows == (i == 0U ? count : 0U));
             if (launch.rows == 0U) {
                 unused = true;
@@ -45,8 +83,27 @@ void check_row_splits() {
         }
         require(total == count + (count == 15U || count == 31U ? 1U : 0U));
     }
+    // 33..128 rows: full 32-row launches, then the narrow rule on the tail (incl. its 15/31 pad).
+    for (std::size_t count = 33U; count <= 128U; ++count) {
+        const auto plan = strix::cohort_row_split(count);
+        const auto full = (count - 1U) / 32U;
+        const auto tail = strix::cohort_row_split(count - full * 32U);
+        std::size_t total = 0;
+        for (std::size_t i = 0; i < plan.size(); ++i) {
+            if (i < full) require(plan[i].offset == i * 32U && plan[i].rows == 32U);
+            else if (i - full < 3U) require(plan[i].rows == tail[i - full].rows &&
+                (plan[i].rows == 0U || plan[i].offset == full * 32U + tail[i - full].offset));
+            else require(plan[i].rows == 0U);
+            total += plan[i].rows;
+        }
+        const auto rest = count - full * 32U;
+        require(total == count + (rest == 15U || rest == 31U ? 1U : 0U) && total <= 128U);
+    }
+    static_assert(strix::cohort_row_split(127U)[3].offset == 96U && strix::cohort_row_split(127U)[3].rows == 32U);
+    static_assert(strix::cohort_row_split(126U)[5].offset == 120U && strix::cohort_row_split(126U)[5].rows == 6U);
+    require(strix::cohort_row_split(33U)[1].offset == 32U && strix::cohort_row_split(33U)[1].rows == 1U);
     bool rejected = false;
-    try { static_cast<void>(strix::cohort_row_split(33U)); }
+    try { static_cast<void>(strix::cohort_row_split(129U)); }
     catch (const std::invalid_argument&) { rejected = true; }
     require(rejected);
 }
@@ -257,7 +314,7 @@ void check_joint_plan() {
     // Its table equals the joint table up to 4 live lanes; from 5 lanes a full round holds at most one step of rows.
     {
         const auto priced = strix::cohort_priced_rows();
-        if (std::getenv("STRIX_COHORT_ROWS") == nullptr) require(priced == strix::cohort_step_rows());
+        if (::strix::levers::raw("STRIX_COHORT_ROWS") == nullptr) require(priced == strix::cohort_step_rows());
         else require(priced == strix::cohort_joint_rows());
         const auto table = strix::cohort_draft_rows_by_live(std::max(priced, 16U), 8U, 8U);
         const auto joint = strix::cohort_draft_rows_by_live(32U, 8U, 8U);
@@ -277,10 +334,133 @@ void check_joint_plan() {
             (std::vector<std::vector<std::size_t>>{{0, 1, 2, 3}, {4, 5}}));
     std::cout << "joint plan: " << cases << " cases equal the former inline plan, " << shared_steps << " shared steps\n";
 }
+
+void check_wide_width_plan() {
+    using strix::cohort_step_plan;
+    using strix::cohort_width_limits;
+    const auto selected = strix::serve::CohortRegimes::resolve("auto", "17:9:8,32:9:9,33:9:10,64:9:8");
+    require(selected.select(17U) == strix::serve::CohortRegime::batched);
+    require(selected.select(32U) == strix::serve::CohortRegime::incumbent);
+    require(selected.select(33U) == strix::serve::CohortRegime::incumbent);
+    require(selected.select(63U) == strix::serve::CohortRegime::incumbent);
+    require(selected.select(64U) == strix::serve::CohortRegime::wide);
+    require(selected.select(65U) == strix::serve::CohortRegime::incumbent);
+
+    for (std::uint32_t width = 1U; width <= 64U; ++width) {
+        const auto& limits = cohort_width_limits(width);
+        const auto expected_step = width <= 16U ? 16U : width <= 32U ? 32U : 64U;
+        require(limits.step_rows == expected_step && limits.joint_rows == 2U * expected_step);
+        const auto budget = std::max(16U, 2U * width);
+        const auto draft = strix::cohort_draft_rows_for_width(budget, 8U, width, limits.draft_rows_per_lane);
+        require(draft == (width <= 16U ? strix::cohort_draft_rows_for_width(budget, 8U, width) : 3U));
+
+        if (width <= 16U) continue;
+        const std::vector<std::uint32_t> anchors(width, 2U);
+        require(strix::cohort_budget_groups(anchors, limits.joint_rows).size() == 1U);
+        const auto plan = cohort_step_plan(anchors, limits.step_rows);
+        require(plan.size() == 2U && plan[0].size() == expected_step / 2U &&
+                plan[1].size() == width - plan[0].size());
+        std::size_t next = 0;
+        for (const auto& bin : plan) for (const auto index : bin) require(index == next++);
+        OwnerBook book;
+        const auto chunks = strix::cohort_step_chunks<FakeOwner>(anchors, 16U, 8U,
+            [&](std::size_t lane, std::uint32_t rows) { return book.get(lane, rows); }, limits.step_rows);
+        next = 0;
+        for (const auto& chunk : chunks) {
+            require(chunk.members.size() <= 8U);
+            for (const auto index : chunk.members) require(index == next++);
+        }
+        require(next == width);
+    }
+    const std::array<std::uint32_t, 4> ragged{8U, 8U, 4U, 2U};
+    require(cohort_step_plan(ragged, 64U) ==
+            (std::vector<std::vector<std::size_t>>{{0, 1, 2, 3}}));
+    require(cohort_step_plan(ragged, 16U) == (std::vector<std::vector<std::size_t>>{{0, 1}, {2}, {3}}));
+}
+}
+// The planned step (cohort_plan_step_rows): a window that does not run every chunk-shared family wide plans steps of
+// at most one owner, so every chunk of two or more sessions has an idle owner holding exactly its rows (the chunk
+// family runs once per chunk); a complete window keeps the wide 16-row step (one chunk, the R8 owner leased for it).
+static void check_planned_step() {
+    using strix::cohort_plan_step_rows;
+    static_assert(cohort_plan_step_rows(16U, false, false, 8U) == 8U);
+    static_assert(cohort_plan_step_rows(16U, false, true, 8U) == 16U);
+    static_assert(cohort_plan_step_rows(16U, true, false, 8U) == 16U);  // STRIX_COHORT_STEP_ROWS=16 as set
+    static_assert(cohort_plan_step_rows(8U, false, false, 8U) == 8U);
+    static_assert(cohort_plan_step_rows(8U, false, true, 8U) == 8U);
+    struct Owner { std::uint32_t rows; };
+    for (const bool complete : {false, true}) {
+        // owners per session by width (2 / 4 / 8 rows), as each lane's window verifier holds them
+        std::vector<std::array<std::shared_ptr<Owner>, 3>> pool(8);
+        for (auto& lane : pool) lane = {std::make_shared<Owner>(Owner{2}), std::make_shared<Owner>(Owner{4}),
+                                        std::make_shared<Owner>(Owner{8})};
+        const auto owner = [&](std::size_t k, std::uint32_t n) -> std::shared_ptr<Owner> {
+            return n == 2U ? pool[k][0] : n == 4U ? pool[k][1] : n == 8U ? pool[k][2] : nullptr;
+        };
+        const std::array<std::uint32_t, 8> rows{2, 2, 2, 2, 2, 2, 2, 2};  // C8, pending + one draft per lane
+        const auto steps = strix::cohort_step_chunks<Owner>(rows, cohort_plan_step_rows(16U, false, complete, 8U), 8U, owner);
+        require(steps.size() == (complete ? 1U : 2U));
+        std::size_t sessions = 0;
+        for (const auto& step : steps) {
+            std::uint32_t total = 0;
+            for (const auto j : step.members) total += rows[j];
+            sessions += step.members.size();
+            require(step.primary != nullptr);
+            // incomplete: the owner holds the chunk's rows (shared once per chunk); complete: one 16-row wide step
+            require(complete ? total == 16U && step.primary->rows == 8U : total == 8U && step.primary->rows == total);
+        }
+        require(sessions == rows.size());
+    }
+}
+// The priced budget (cohort_priced_budget) holds two rows per lane: an 8-row step at C8 still prices one draft per
+// lane (the regime cap of k-c8gap TICKET arm B priced 8 / 8 = the certain row only, 0 drafts); the default 16-row
+// budget is unchanged at 1..8 lanes. Every selected regime pads an all-plain round of two or more lanes.
+static void check_priced_budget() {
+    using strix::cohort_draft_rows_for_width;
+    using strix::cohort_priced_budget;
+    static_assert(cohort_priced_budget(8U, 8U) == 16U);
+    static_assert(cohort_priced_budget(16U, 4U) == 16U);
+    static_assert(cohort_priced_budget(16U, 12U) == 24U);
+    require(cohort_draft_rows_for_width(8U, 8U, 8U) == 0U);  // the incumbent arm-B cap
+    require(cohort_draft_rows_for_width(cohort_priced_budget(8U, 8U), 8U, 8U) == 1U);
+    for (std::uint32_t lanes = 1U; lanes <= 8U; ++lanes) {
+        require(cohort_priced_budget(16U, lanes) == 16U);  // default: the previous cap, unchanged
+        require(cohort_draft_rows_for_width(cohort_priced_budget(8U, lanes), 8U, lanes) >= 1U);
+    }
+    using strix::serve::CohortRegime;
+    using strix::serve::CohortRegimes;
+    static_assert(CohortRegimes::draft_cap(CohortRegime::speculative, 1U, 1.0) == 7U);
+    static_assert(CohortRegimes::draft_cap(CohortRegime::speculative, 8U, 1.0) == 3U);
+    static_assert(CohortRegimes::draft_cap(CohortRegime::batched, 12U, 1.0) == 2U);
+    static_assert(CohortRegimes::draft_cap(CohortRegime::batched, 24U, 1.0) == 1U);
+    static_assert(CohortRegimes::draft_cap(CohortRegime::wide, 64U, 0.45) == 1U);
+    static_assert(CohortRegimes::draft_cap(CohortRegime::wide, 64U, 0.449) == 0U);
+}
+// The served step policy per tier (strix::cohort_keep_configured_step): every tier plans at the owner width unless
+// STRIX_COHORT_EXACT_CONFIGURED_STEP=1 pins EXACT / quality routes to the configured 16-row / per-member step. Exact wide
+// GDN / shared rows (known_window_exact_wide_rows) follow the exact batch lever and decline under any lossy copy.
+static void check_exact_step_policy() {
+    using strix::cohort_keep_configured_step;
+    using strix::cohort_plan_step_rows;
+    static_assert(!cohort_keep_configured_step(false, false));  // EXACT default: owner-width plan
+    static_assert(cohort_keep_configured_step(false, true));    // EXACT rollback pin
+    static_assert(!cohort_keep_configured_step(true, true) && !cohort_keep_configured_step(true, false));  // FAST / TURBO
+    // EXACT C8 (16 configured rows, 8-row owners, window not wide-complete): 8-row chunks by default, 16 when pinned.
+    static_assert(cohort_plan_step_rows(16U, false, cohort_keep_configured_step(false, false), 8U) == 8U);
+    static_assert(cohort_plan_step_rows(16U, false, cohort_keep_configured_step(false, true), 8U) == 16U);
+    const char* pin = std::getenv("STRIX_COHORT_EXACT_CONFIGURED_STEP");
+    if (!pin) require(!strix::cohort_exact_configured_step_requested());
+    require(!strix::known_window_exact_wide_rows(true));
+    require(strix::known_window_exact_wide_rows(false) == strix::known_window_exact_batch_enabled());
+    if (!std::getenv("STRIX_COHORT_EXACT_BATCH")) require(strix::known_window_exact_wide_rows(false));
 }
 int main(int argc, char* argv[]) {
+    check_priced_budget();
+    check_planned_step();
     check_joint_plan();
+    check_wide_width_plan();
     check_row_splits();
+    check_session_tiles();
     check_combine_joins();
     if (argc > 1) require(strix::cohort_step_rows() == (std::string_view(argv[1]) == "16" ? 16U : 8U));
     check(std::array<std::uint32_t, 8>{2,2,2,2,2,2,2,2}, 2, 1);
@@ -291,5 +471,6 @@ int main(int argc, char* argv[]) {
     check(std::array<std::uint32_t, 0>{}, 0, 0);
     check(std::array<std::uint32_t, 1>{8}, 1, 1);
     require(strix::cohort_step_rows() == 8U || strix::cohort_step_rows() == 16U);
+    check_exact_step_policy();
     std::cout << "PASS: row order, session windows, padding, step counts and combine admission\n";
 }

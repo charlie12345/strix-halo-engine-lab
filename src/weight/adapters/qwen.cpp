@@ -1,7 +1,10 @@
 #include "schema.hpp"
+#include "strix/moe/h32.hpp"
+#include "strix/qwen/q8_planes4.hpp"
 #include "strix/cuda/dense_kernel_ids.hpp"
 #include "strix/hip_indexed_attention_launcher.hpp"
 #include "strix/qwen/qsa_output_weight_plan.hpp"
+#include "strix/weight/registry.hpp"
 #include <algorithm>
 #include <iterator>
 #include <utility>
@@ -11,7 +14,7 @@ namespace {
 constexpr std::string_view qsa_output_suffix = ".attn_output.weight";
 }
 
-Status bind_qwen(const TensorIndex& index,WeightMap& out) {
+Status bind_qwen(const TensorIndex& index,WeightMap& out,bool prepare_q8_planes4) {
     static constexpr FormatId linear[] = {{"plain.f32",1},{"plain.f16",1},{"plain.bf16",1},{"gguf.q4_0",1},{"gguf.q5_0",1},{"gguf.q5_1",1},{"gguf.q8_0",1},{"gguf.q3_k",1},{"gguf.q4_k",1},{"gguf.q5_k",1},{"gguf.q6_k",1},{"gguf.iq4_nl",1},{"gguf.iq4_xs",1},{"gguf.iq2_s",1},{"gguf.iq3_xxs",1},{"gguf.iq3_s",1},{"gguf.q2_0.strix",1}};
     static constexpr FormatId plain[] = {{"plain.f32",1},{"plain.f16",1},{"plain.bf16",1},{"gguf.q4_0",1},{"gguf.q5_0",1},{"gguf.q5_1",1},{"gguf.q8_0",1},{"gguf.q3_k",1},{"gguf.q4_k",1},{"gguf.q5_k",1},{"gguf.q6_k",1},{"gguf.iq4_nl",1},{"gguf.iq4_xs",1},{"gguf.iq2_s",1},{"gguf.iq3_xxs",1},{"gguf.iq3_s",1},{"gguf.q2_0.strix",1}};
     static constexpr FormatId auxiliary[] = {{"plain.f32",1}};
@@ -21,8 +24,21 @@ Status bind_qwen(const TensorIndex& index,WeightMap& out) {
     {"q_proj",Role::attention_q},{"attn_q",Role::attention_q},{"k_proj",Role::attention_k},{"attn_k",Role::attention_k},
     {"v_proj",Role::attention_v},{"attn_v",Role::attention_v},{"o_proj",Role::attention_o},{"attn_output",Role::attention_o},
     {"down",Role::dense_down},{"gate",Role::dense_gate},{"up",Role::dense_up}};
+    for (const auto& tensor : index.tensors) {
+        if (tensor.wire_type == gguf::type_strix_q8_0_planes4) {
+            if (!prepare_q8_planes4 || tensor.shape.rank != 2 || !qwen::q8_planes4::gdn_tensor(tensor.name))
+                return {Error::unsupported_role, "Q8 planes4 requires an admitted GDN matrix and a preparation owner"};
+        }
+        if (tensor.wire_type != moe_core::h32::gguf_type) continue;
+        if (tensor.shape.rank != 3 ||
+            !(tensor.name.ends_with(".ffn_gate_exps.weight") || tensor.name.ends_with(".ffn_up_exps.weight") ||
+              tensor.name.ends_with(".ffn_down_exps.weight")))
+            return {Error::unsupported_role, "H32 IQ4_NL requires a routed expert tensor"};
+    }
     auto native_linear=std::vector<FormatId>(std::begin(linear),std::end(linear));
     native_linear.push_back({"nvidia.nvfp4",1});
+    native_linear.push_back({"gguf.h32_iq4_nl.strix",1});
+    if (prepare_q8_planes4) native_linear.push_back(kQ8Planes4WeightStorage);
     const detail::FamilySchema schema{"qwen",native_linear,plain,roles,false,false,false,false,auxiliary};
     return detail::bind_model(index,schema,out);
 }

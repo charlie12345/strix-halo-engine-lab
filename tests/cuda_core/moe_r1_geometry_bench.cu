@@ -6,7 +6,7 @@
 // --grouped measures the complete grouped decode schedule at serving widths.
 // --grouped --format mxfp8|nvfp4 selects one process arm for interleaved timing.
 
-#include "moe_core/microscaled_grouped_decode.hpp"
+#include "moe_core/microscaled_expert_batch_decode.hpp"
 
 #include <cuda_runtime.h>
 
@@ -25,7 +25,7 @@ namespace {
 namespace packed = strix::weight::microscaled;
 namespace r1 = strix::moe_core::microscaled_r1;
 namespace grouped = strix::moe_core::device_grouped;
-namespace decode = strix::moe_core::grouped_decode;
+namespace decode = strix::moe_core::expert_batch_decode;
 using packed::MatrixFormat;
 
 constexpr unsigned kHidden = 2304, kInter = 1152, kExperts = 128, kTop = 8, kSets = 16;
@@ -239,7 +239,7 @@ void run_grouped_format(int iters, bool check_only, bool shared_routes) {
     check(cudaMalloc(&projections, projection_words * sizeof(float)), "malloc projections");
     std::uint64_t expert_bytes = 0U;
     const auto b = make<F>(expert_bytes, max_rows, shared_routes);
-    const r1::GroupedDecodeWorkspace scratch{std::size_t{max_rows} * kTop * kInter,
+    const r1::ExpertBatchDecodeWorkspace scratch{std::size_t{max_rows} * kTop * kInter,
                                              {routes, route_words}, {projections, projection_words}};
     const char* format = F == MatrixFormat::nvfp4 ? "nvfp4" : "mxfp8";
     const char* distribution = shared_routes ? "shared" : "spread";
@@ -255,13 +255,13 @@ void run_grouped_format(int iters, bool check_only, bool shared_routes) {
             }
             if constexpr (F == MatrixFormat::nvfp4) {
                 if (compact) {
-                    const auto status = r1::try_launch_staged_grouped_decode<F, kExperts, kTop>(
+                    const auto status = r1::try_launch_staged_expert_batch_decode<F, kExperts, kTop>(
                         args, rows, scratch, nullptr);
                     check(status.value_or(cudaErrorInvalidValue), "compact");
                     return;
                 }
             }
-            check(r1::launch_grouped_decode<F, kTop>(args, rows, scratch.activations, nullptr), "grouped");
+            check(r1::launch_expert_batch_decode<F, kTop>(args, rows, scratch.activations, nullptr), "grouped");
         };
         const bool compare = F == MatrixFormat::nvfp4 && rows > 1U;
         if (compare || check_only) {

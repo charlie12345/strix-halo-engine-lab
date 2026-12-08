@@ -1,6 +1,7 @@
 #pragma once
 #include "source.cuh"
-#include "strix/cuda/qwen_quant.cuh"
+#include "ggml_sources.cuh"
+#include "strix/moe/h32.hpp"
 #include "strix/weight/formats/ggml.hpp"
 #include "gsq_decode.cuh"
 
@@ -283,6 +284,7 @@ struct OperandSource<GgmlTag<T>,SignedA8Tag,Arch,GsqIq3SA8Dot4Cuda> {
 struct RuntimeGgmlTag {};
 template<class Arch>
 struct OperandSource<RuntimeGgmlTag,NativeScalarTag,Arch,CudaNativeFp32> {
+    static constexpr bool h32 = false;
     __host__ __device__ static std::uint64_t row_bytes(unsigned type,unsigned width) {
         const auto geometry=quant::geometry(type);
         return std::uint64_t(width)/geometry.block_elements*geometry.block_bytes;
@@ -300,6 +302,7 @@ struct OperandSource<RuntimeGgmlTag,NativeScalarTag,Arch,CudaNativeFp32> {
 template<std::uint32_t Type> struct TypedGgmlTag {};
 template<std::uint32_t Type,class Arch>
 struct OperandSource<TypedGgmlTag<Type>,NativeScalarTag,Arch,CudaNativeFp32> {
+    static constexpr bool h32 = false;
     static constexpr std::uint32_t storage_type=Type;
     __host__ __device__ static std::uint64_t row_bytes(unsigned,unsigned width) {
         const auto geometry=quant::geometry(Type);
@@ -310,6 +313,15 @@ struct OperandSource<TypedGgmlTag<Type>,NativeScalarTag,Arch,CudaNativeFp32> {
     }
 };
 
+// Type 201 has ordinary IQ4_NL bytes in the H32 basis. Only this expert
+// source attaches the basis transform, leaving the ordinary IQ4_NL readers intact.
+template<class Arch>
+struct OperandSource<TypedGgmlTag<moe_core::h32::gguf_type>,NativeScalarTag,Arch,CudaNativeFp32>
+    : OperandSource<TypedGgmlTag<quant::t_iq4_nl>,NativeScalarTag,Arch,CudaNativeFp32> {
+    static constexpr bool h32 = true;
+    static constexpr std::uint32_t storage_type = moe_core::h32::gguf_type;
+};
+
 // Calls f.template operator()<Source>() with the typed source for the storage types the native expert route meets
 // in the shipped packs (GSQ-RCO gate/up IQ2_S / IQ3_XXS / IQ3_S / IQ4_XS, down IQ4_NL / Q2_0) and with the
 // runtime-type source for every other decodable type. Values are identical either way; only the decode code differs.
@@ -317,6 +329,9 @@ template<class Arch,class F> void with_native_source(std::uint32_t type,F&& f) {
     switch(type) {
     case quant::t_iq3_xxs: f.template operator()<OperandSource<TypedGgmlTag<quant::t_iq3_xxs>,NativeScalarTag,Arch,CudaNativeFp32>>(); return;
     case quant::t_iq4_nl:  f.template operator()<OperandSource<TypedGgmlTag<quant::t_iq4_nl>,NativeScalarTag,Arch,CudaNativeFp32>>(); return;
+    case moe_core::h32::gguf_type:
+        f.template operator()<OperandSource<TypedGgmlTag<moe_core::h32::gguf_type>,NativeScalarTag,Arch,CudaNativeFp32>>();
+        return;
     case quant::t_iq3_s:   f.template operator()<OperandSource<TypedGgmlTag<quant::t_iq3_s>,NativeScalarTag,Arch,CudaNativeFp32>>(); return;
     case quant::t_iq2_s:   f.template operator()<OperandSource<TypedGgmlTag<quant::t_iq2_s>,NativeScalarTag,Arch,CudaNativeFp32>>(); return;
     case quant::t_iq4_xs:  f.template operator()<OperandSource<TypedGgmlTag<quant::t_iq4_xs>,NativeScalarTag,Arch,CudaNativeFp32>>(); return;

@@ -9,11 +9,14 @@
 #include <atomic>
 #include "strix/device/decode_geometry.hpp"
 #include "dense_mma.hpp"
+#include "bf16_rows_tail.hpp"
+#include "bf16_rows_join.hpp"
 #include "rows_bf16_narrow.cuh"
 #include "core/dense_bf16_narrow_plan.hpp"
 #include "controller_block_cuda.hpp"
 #include "core/controller_mix.hpp"
 #include "core/residual_mix.hpp"
+#include "core/row_transforms.hpp"
 #include "ops/norm/norm_device.hpp"
 #include "../norms/row_math.cuh"
 #include "strix/attn/group_indexer.hpp"
@@ -22,6 +25,7 @@
 
 #include "../common.cuh"
 #include "../step_rows.cuh"
+#include "../visit_barrier.cuh"
 
 #include <algorithm>
 #include <limits>
@@ -104,6 +108,96 @@ __device__ __forceinline__ void split8(const float* xp, bool valid, std::uint32_
     }
 }
 
+// The same split of eight values a row prologue computed (below), instead of eight stored values. split8 keeps its
+// own text: the incumbent kernels' machine code does not move.
+template <int TERMS>
+__device__ __forceinline__ void split_values(const float (&v)[8], std::uint32_t (&t)[3][4]) {
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        t[0][w] = pack_bf16(v[2 * w], v[2 * w + 1]);
+        t[1][w] = t[2][w] = 0;
+        if constexpr (TERMS > 1) {
+            const float r0 = __fsub_rn(v[2 * w], __uint_as_float(t[0][w] << 16));
+            const float r1 = __fsub_rn(v[2 * w + 1], __uint_as_float(t[0][w] & 0xFFFF0000u));
+            t[1][w] = pack_bf16(r0, r1);
+            if constexpr (TERMS > 2)
+                t[2][w] = pack_bf16(__fsub_rn(r0, __uint_as_float(t[1][w] << 16)), __fsub_rn(r1, __uint_as_float(t[1][w] & 0xFFFF0000u)));
+        }
+    }
+}
+
+// Row-local prologue of the activation (a trait of mma_dot): the tile reads the producer's operands and computes the
+// eight values of element index..index + 7 with the producer's own function, instead of reading rows a separate launch
+// stored. NoRowPrologue: the stored activation (the incumbent load).
+struct NoRowPrologue {};
+
+// The sigmoid gate of an output projection (core::row_transforms::Bf16SigmoidProduct, the function of the gate launch).
+// Input = float: the FP32 rows; Input = std::uint16_t: their BF16 image (Bf16SigmoidProductFromImage).
+template <class Input>
+struct SigmoidGatePrologue {
+    const Input* input;
+    const float* gate_logits;
+    __device__ __forceinline__ void load(const float*, std::size_t index, bool valid, float (&v)[8]) const {
+        if constexpr (std::is_same_v<Input, std::uint16_t>) {
+            // The eight image elements and logits as 16-byte loads (index is a multiple of eight, both planes are
+            // 16-byte aligned): the same function on the same values.
+            std::uint16_t image[8];
+            float logits[8];
+            if (valid) {
+                const uint4 words = *reinterpret_cast<const uint4*>(input + index);
+                const float4 lo = reinterpret_cast<const float4*>(gate_logits + index)[0];
+                const float4 hi = reinterpret_cast<const float4*>(gate_logits + index)[1];
+                const std::uint32_t w[4] = {words.x, words.y, words.z, words.w};
+                const float l[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    image[i] = static_cast<std::uint16_t>(w[i >> 1] >> (16 * (i & 1)));
+                    logits[i] = l[i];
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                v[i] = valid ? core::row_transforms::Bf16SigmoidProduct::value(image, logits, static_cast<std::size_t>(i))
+                             : 0.0f;
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                v[i] = valid ? core::row_transforms::Bf16SigmoidProduct::value(input, gate_logits, index + i) : 0.0f;
+        }
+    }
+};
+
+// The layer-input RMSNorm of the activation row (norms/norm_body.inc, Mode::rms_bf16) as a row-addressed prologue:
+// the eight values are the norm's store expression on the raw row, round_bf16(x * inverse [* gain]), with the RMS
+// factor of the thread's own row (NT = 1: thread row g = lane / 4), which the kernel reduced with the norm's tree
+// before the tile. A row-addressed prologue receives (row, K, column) instead of a flat index.
+struct RmsRowPrologue {
+    using RowAddressed = void;  // mma_dot hands it (row, K, column)
+    const std::uint16_t* gain;  // [K] BF16, 16-byte aligned, or null: unit gain
+    float inverse;
+    __device__ __forceinline__ void load_row(const float* x, std::uint32_t row, std::uint32_t in, std::uint32_t column,
+                                             bool valid, float (&v)[8]) const {
+        float raw[8] = {0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
+        std::uint32_t scale[4] = {0U, 0U, 0U, 0U};
+        if (valid) {
+            const float4* const p = reinterpret_cast<const float4*>(x + static_cast<std::size_t>(row) * in + column);
+            const float4 a = p[0], b = p[1];
+            raw[0] = a.x; raw[1] = a.y; raw[2] = a.z; raw[3] = a.w;
+            raw[4] = b.x; raw[5] = b.y; raw[6] = b.z; raw[7] = b.w;
+            if (gain != nullptr) {
+                const uint4 words = *reinterpret_cast<const uint4*>(gain + column);
+                scale[0] = words.x; scale[1] = words.y; scale[2] = words.z; scale[3] = words.w;
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float value = __fmul_rn(raw[i], inverse);
+            if (gain != nullptr) value = __fmul_rn(value, (i & 1) ? bf16_hi(scale[i >> 1]) : bf16_lo(scale[i >> 1]));
+            v[i] = valid ? __bfloat162float(__float2bfloat16_rn(value)) : 0.0F;
+        }
+    }
+};
+
 // Raw weight data of one k32 block for the thread's two rows (g and g + 8).
 template <WeightFormat F>
 struct WLoad {
@@ -181,10 +275,12 @@ __device__ __forceinline__ void wload_sp4(WLoad<WeightFormat::bf16>& load, const
 
 // OT output tiles (16 outputs each, at o0 + 16 * ot) share every split activation fragment, so the CTA reads and splits
 // the activation once for OT tiles. Accumulator tot[ot * NT + nt] sees the same (block, nt, step, term) sequence as OT = 1.
-template <WeightFormat F, int NT, int TERMS, int U, bool SplitOutputs = false, bool Sp4 = false, int OT = 1>
+template <WeightFormat F, int NT, int TERMS, int U, bool SplitOutputs = false, bool Sp4 = false, int OT = 1,
+          class Prologue = NoRowPrologue>
 __device__ __forceinline__ void mma_dot(const void* base, std::uint32_t in, std::uint32_t o0, const float* x, std::uint32_t rows, int warp,
                                         int g, int qd, float (&tot)[OT * NT][4], uint4* stg, int lane, bool upper = false,
-                                        int exponent = 0, unsigned outputs = 0U) {
+                                        int exponent = 0, unsigned outputs = 0U,
+                                        [[maybe_unused]] const Prologue prologue = {}) {
     static_assert(OT == 1 || (F == WeightFormat::bf16 && !SplitOutputs && !Sp4));
     const std::uint32_t nkb = in >> 5;
     const bool staged = F == WeightFormat::q8_0 && (in & 255) == 0;  // rows 16 B aligned: stage 16 rows x 8 blocks (272 B each) through smem
@@ -242,7 +338,17 @@ __device__ __forceinline__ void mma_dot(const void* base, std::uint32_t in, std:
             for (int nt = 0; nt < NT; ++nt) {
                 std::uint32_t t[3][4];
                 const std::uint32_t r = nt * 8 + g;
-                split8<TERMS>(x + static_cast<std::size_t>(r) * in + kb * 32 + 8 * qd, r < rows, t);
+                if constexpr (std::is_same_v<Prologue, NoRowPrologue>) {
+                    split8<TERMS>(x + static_cast<std::size_t>(r) * in + kb * 32 + 8 * qd, r < rows, t);
+                } else if constexpr (requires { typename Prologue::RowAddressed; }) {
+                    float v[8];
+                    prologue.load_row(x, r, in, kb * 32 + 8 * qd, r < rows, v);
+                    split_values<TERMS>(v, t);
+                } else {
+                    float v[8];
+                    prologue.load(x, static_cast<std::size_t>(r) * in + kb * 32 + 8 * qd, r < rows, v);
+                    split_values<TERMS>(v, t);
+                }
                 float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
                 for (int ot = 0; ot < OT; ++ot) {
@@ -271,6 +377,10 @@ __device__ __forceinline__ int warp_id_of(int t) { return t >> 5; }
 // changed nvcc's thread-index range analysis and the legacy SASS.
 // The staging area is reused for reduction. Element e = nt * 128 + o * 8 + c,
 // where o is the output within the tile and c is the activation row within nt.
+// STRIX_MMA_TILE_PROLOGUE: the row prologue argument of the tile's first mma_dot (empty: the stored activation).
+// STRIX_MMA_TILE_STORE(v): the value the tile stores for a completed sum (the incumbent round of RoundBf16).
+#define STRIX_MMA_TILE_PROLOGUE
+#define STRIX_MMA_TILE_STORE(v) (RoundBf16 ? attn::group_indexer::bf16_round(v) : v)
 #define STRIX_MMA_TILE_BODY_WEIGHT(Sp4, Exponent) \
     static_assert(OT == 1 || !FUSED); \
     float a0[OT * NT][4], a1[NT][4]; \
@@ -288,7 +398,7 @@ _Pragma("unroll") \
         if constexpr (FUSED) prefetch_tile<F>(w1, in, o0); \
     } \
     pdl_wait(); \
-    mma_dot<F, NT, TERMS, U, false, Sp4, OT>(wsel, in, o0, x, rows, warp, g, qd, a0, stg, lane, false, Exponent, out); \
+    mma_dot<F, NT, TERMS, U, false, Sp4, OT>(wsel, in, o0, x, rows, warp, g, qd, a0, stg, lane, false, Exponent, out STRIX_MMA_TILE_PROLOGUE); \
     if constexpr (FUSED) { __syncwarp(); mma_dot<F, NT, TERMS, U>(w1, in, o0, x, rows, warp, g, qd, a1, stg, lane); } \
 _Pragma("unroll") \
     for (int ot = 0; ot < OT; ++ot) { \
@@ -318,7 +428,7 @@ _Pragma("unroll") \
         float v = s; \
         if constexpr (FUSED) v = __fmul_rn(cc_silu(s), u); \
         else if (resid != nullptr) v = __fadd_rn(resid[idx], s); \
-        y[idx] = RoundBf16 ? attn::group_indexer::bf16_round(v) : v; \
+        y[idx] = STRIX_MMA_TILE_STORE(v); \
     } \
     }
 
@@ -392,6 +502,216 @@ __global__ void __launch_bounds__(256) mma_kernel(const __grid_constant__ MmaGro
     const bool RoundBf16 = F == WeightFormat::bf16 && job.round_bf16;
     STRIX_MMA_TILE_BODY
 }
+
+// Tail trait of the site kernel below: the decode window convolution of the tile's stored rows. After the tile's
+// store, thread c of the CTA owns output channel o0 + c for every row: core::causal_conv::detail::convolve_channel,
+// the body of the window kernel (convolve_window_store), with its tape store, rounded store, residual add and history
+// commit. `round` is the projection's store round (the function of the separate BF16 round pass).
+template <bool RoundOutput, class Store>
+struct WindowTail {
+    core::ShortConvolution plan;
+    core::causal_conv::Args args;  // input: the projection's stored rows; output: the tail's rows
+    core::causal_conv::TapedStore<Store> store;
+
+    __device__ static __forceinline__ float round(float value) { return weight::scalar_float::bf16_round(value); }
+    __device__ __forceinline__ void finish(std::uint32_t o0, std::uint32_t out) const {
+        __syncthreads();  // every row of the tile's sixteen channels is stored
+        const std::size_t channel = std::size_t{o0} + threadIdx.x;
+        if (threadIdx.x < rows::kTileOut && channel < out)
+            core::causal_conv::detail::convolve_channel<false, true, RoundOutput, false, core::causal_conv::OrderedOps>(
+                plan, args, 0U, channel, 0U, 1U, store);
+    }
+};
+
+// One projection of up to eight rows with a row prologue and a tail (bf16_rows_tail.hpp): the BF16 MMA3 rows tile of
+// mma_kernel (same K chains, same warp fold), whose activation comes from `prologue` and whose stored rows `tail`
+// consumes in the same CTA.
+#undef STRIX_MMA_TILE_PROLOGUE
+#undef STRIX_MMA_TILE_STORE
+#define STRIX_MMA_TILE_PROLOGUE , prologue
+#define STRIX_MMA_TILE_STORE(v) Tail::round(v)
+// NT: the CTA holds 8 * NT rows of its sixteen channels (by_nt's choice of the separate rounded projection: 1 up to
+// eight rows, then 2, 3, 4), so the tail still owns every row of its channels.
+template <int NT, class Prologue, class Tail>
+__global__ void __launch_bounds__(256) mma_rows_site_kernel(MmaArgs ma, const float* x, std::uint32_t in,
+                                                            std::uint32_t rows, const Prologue prologue,
+                                                            const Tail tail) {
+    constexpr auto F = WeightFormat::bf16;
+    constexpr int TERMS = 3, OT = 1;
+    constexpr bool FUSED = false;
+    constexpr const void* w1 = nullptr;
+    constexpr const float* resid = nullptr;
+#include "rows_mma_body.inc"
+    tail.finish(o0, out);
+}
+
+// Persistent visit kernel, two phases of one grid (bf16_rows_tail.hpp, Bf16TailReadNorm): the site kernel above, a grid
+// barrier, then the row-grid read + norm of the next site in CTA r for row r (the text of mix::detail::bank_softmax_rms:
+// mix_body.inc and its norm epilogue; a CTA beyond the rows runs neither loop). Each phase stores what its own launch
+// stores; the barrier gives phase 1 the ordering of a launch boundary.
+template <class Prologue, class Tail, bool Normalized>
+__global__ void __launch_bounds__(256) mma_rows_site_read_norm_kernel(
+    MmaArgs ma, const float* x, std::uint32_t in, std::uint32_t rows, const Prologue prologue, const Tail tail,
+    const cuda::core::visit_barrier::ClearingWords words, const core::residual_mix::TransitionArgs transition) {
+    {
+        constexpr auto F = WeightFormat::bf16;
+        constexpr int NT = 1, TERMS = 3, OT = 1;
+        constexpr bool FUSED = false;
+        constexpr const void* w1 = nullptr;
+        constexpr const float* resid = nullptr;
+#include "rows_mma_body.inc"
+        tail.finish(o0, out);
+    }
+    cuda::core::visit_barrier::cross(words);
+    {
+        namespace residual = ::strix::core::residual_mix;
+        namespace norm = ::strix::ops::norm;
+        using ::strix::cuda::mix::detail::bank_value;
+        using ::strix::cuda::mix::detail::dot_partial;
+        using ::strix::cuda::mix::detail::kLanes;
+        using ::strix::cuda::mix::detail::kPairedLanes;
+        constexpr unsigned kReadNormRegs = residual::kTransitionMaxWidth / kLanes;  // mix_cuda_read_norm.cuh
+        constexpr bool ParallelBanks = false;
+        constexpr bool Masked = false;
+        [[maybe_unused]] const cuda::core::StepRows<1> binding{};
+        const residual::MixArgs& args = transition.mix;
+#include "../mix_body.inc"
+        if (blockIdx.x < args.rows) {
+#include "../mix_read_norm_epilogue.inc"
+        }
+    }
+}
+#undef STRIX_MMA_TILE_PROLOGUE
+#undef STRIX_MMA_TILE_STORE
+
+// The grouped rows tile of mma_kernel<bf16, 1> over MmaGroupArgs (bf16_rows_join.hpp) with the launch that produces
+// its input rows bound into it. Both keep the tile's text (STRIX_MMA_TILE_BODY: K chains, three terms, warp fold, the
+// job's residual and round).
+#define STRIX_MMA_TILE_STORE(v) (RoundBf16 ? attn::group_indexer::bf16_round(v) : v)
+
+// Per job of the table: the raw rows its norm reads, the norm's gain, and where the job's first tile stores the
+// normalized rows (null: another job of the same norm stores them).
+struct GroupNormArgs {
+    const float* raw[core::rows::kMaxJobs];
+    const std::uint16_t* gain[core::rows::kMaxJobs];
+    float* store[core::rows::kMaxJobs];
+    float epsilon;
+};
+
+// norm_join: the reduction of norm_kernel<rms_bf16, NREG> for each row of the job's raw input in this CTA (256
+// threads, the norm kernel's block: thread t adds the squares of x[t + 256 i], i ascending, padding +0; block_sum256;
+// the correctly rounded inverse), then the tile with RmsRowPrologue. NREG >= K / 256: the padded terms add +0 to a
+// sum that is never -0, as between the norm kernel's own NREG instances. Launched without the PDL attribute (the
+// reduction reads the predecessor's rows before the tile's own wait).
+#define STRIX_MMA_TILE_PROLOGUE , prologue
+template <int NREG>
+__global__ void __launch_bounds__(256) mma_group_norm_kernel(const __grid_constant__ MmaGroupArgs args,
+                                                             const __grid_constant__ GroupNormArgs norm,
+                                                             std::uint32_t rows) {
+    constexpr auto F = WeightFormat::bf16;
+    constexpr int NT = 1, U = 4, TERMS = 3, OT = 1;
+    constexpr bool FUSED = false;
+    constexpr const void* w1 = nullptr;
+    __shared__ __align__(16) unsigned char smem[8 * NT * 128 * sizeof(float)];
+    __shared__ float fold[8];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, qd = lane & 3;
+    auto* red = reinterpret_cast<float(*)[8][NT * 128]>(smem);
+    uint4* const stg = nullptr;  // the Q8 staging area: not a BF16 path
+    unsigned member;
+    std::uint32_t local;
+    decode::locate(args.tiles.first, args.tiles.count, blockIdx.x, member, local);
+    const auto& job = args.jobs[member];
+    const auto* wsel = job.w;
+    const auto in = job.in, out = job.out, o0 = local * core::rows::kTileOut;
+    const float* const x = norm.raw[member];
+    auto* y = job.y;
+    const auto* resid = job.residual;
+    const bool RoundBf16 = job.round_bf16;
+    const std::uint16_t* const gain = norm.gain[member];
+    float* const store = local == 0U ? norm.store[member] : nullptr;
+    float inverse = 0.0F;
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        const float* const xp = x + static_cast<std::size_t>(r) * in;
+        float xr[NREG];
+        float p = 0.0F;
+#pragma unroll
+        for (int i = 0; i < NREG; ++i) {
+            const std::uint32_t idx = threadIdx.x + 256U * static_cast<std::uint32_t>(i);
+            xr[i] = idx < in ? xp[idx] : 0.0F;
+        }
+#pragma unroll
+        for (int i = 0; i < NREG; ++i) p = __fadd_rn(p, __fmul_rn(xr[i], xr[i]));
+        const float ss = block_sum256<false>(p, fold);
+        const float inv = STRIX_CUDA_RMS_INVERSE_RN(ss, static_cast<float>(in), norm.epsilon);
+        if (r == static_cast<std::uint32_t>(g)) inverse = inv;
+        if (store != nullptr) {
+            float* const yp = store + static_cast<std::size_t>(r) * in;
+#pragma unroll
+            for (int i = 0; i < NREG; ++i) {
+                const std::uint32_t idx = threadIdx.x + 256U * static_cast<std::uint32_t>(i);
+                if (idx < in) {
+                    float v = __fmul_rn(xr[i], inv);
+                    if (gain != nullptr) v = __fmul_rn(v, bf16_lo(gain[idx]));
+                    yp[idx] = __bfloat162float(__float2bfloat16_rn(v));
+                }
+            }
+        }
+    }
+    const RmsRowPrologue prologue{gain, inverse};
+    STRIX_MMA_TILE_BODY
+}
+#undef STRIX_MMA_TILE_PROLOGUE
+
+// read_norm_join, persistent: phase 0 is the row-grid read + norm of the site in CTA r for row r (the text of
+// mix::detail::bank_softmax_rms, as in mma_rows_site_read_norm_kernel above; a CTA beyond the rows runs neither
+// loop), then the grid barrier, then the tile on the rows phase 0 stored. Launched without the PDL attribute.
+#define STRIX_MMA_TILE_PROLOGUE
+template <bool Normalized>
+__global__ void __launch_bounds__(256) mma_read_norm_join_kernel(
+    const __grid_constant__ MmaGroupArgs table, std::uint32_t rows,
+    const cuda::core::visit_barrier::ClearingWords words, const core::residual_mix::TransitionArgs transition) {
+    {
+        namespace residual = ::strix::core::residual_mix;
+        namespace norm = ::strix::ops::norm;
+        using ::strix::cuda::mix::detail::bank_value;
+        using ::strix::cuda::mix::detail::dot_partial;
+        using ::strix::cuda::mix::detail::kLanes;
+        using ::strix::cuda::mix::detail::kPairedLanes;
+        constexpr unsigned kReadNormRegs = residual::kTransitionMaxWidth / kLanes;  // mix_cuda_read_norm.cuh
+        constexpr bool ParallelBanks = false;
+        constexpr bool Masked = false;
+        [[maybe_unused]] const cuda::core::StepRows<1> binding{};
+        const residual::MixArgs& args = transition.mix;
+#include "../mix_body.inc"
+        if (blockIdx.x < args.rows) {
+#include "../mix_read_norm_epilogue.inc"
+        }
+    }
+    cuda::core::visit_barrier::cross(words);
+    {
+        constexpr auto F = WeightFormat::bf16;
+        constexpr int NT = 1, U = 4, TERMS = 3, OT = 1;
+        constexpr bool FUSED = false;
+        constexpr const void* w1 = nullptr;
+        __shared__ __align__(16) unsigned char smem[8 * NT * 128 * sizeof(float)];
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, qd = lane & 3;
+        auto* red = reinterpret_cast<float(*)[8][NT * 128]>(smem);
+        uint4* const stg = nullptr;
+        unsigned member;
+        std::uint32_t local;
+        decode::locate(table.tiles.first, table.tiles.count, blockIdx.x, member, local);
+        const auto& job = table.jobs[member];
+        const auto* wsel = job.w;
+        const auto in = job.in, out = job.out, o0 = local * core::rows::kTileOut;
+        const auto* x = job.x;
+        auto* y = job.y;
+        const auto* resid = job.residual;
+        const bool RoundBf16 = job.round_bf16;
+        STRIX_MMA_TILE_BODY
+    }
+}
+#undef STRIX_MMA_TILE_PROLOGUE
+#undef STRIX_MMA_TILE_STORE
 
 #undef STRIX_MMA_TILE_BODY
 #undef STRIX_MMA_TILE_BODY_WEIGHT
@@ -640,6 +960,167 @@ cudaError_t dense_sp4t_mma1_rows(const core::Sp4Mma1Rows& group, cudaStream_t st
     return launch.template operator()<4>();
 }
 
+cudaError_t dense_bf16_mma3_rows_gated_tail(const Bf16GatedTailRows& a, cudaStream_t stream) {
+    if (!bf16_gated_tail_rows_admits(a)) return cudaErrorInvalidValue;
+    static_assert(kBf16TailMaxRows == 32U, "the site kernel holds 8 * NT rows per CTA, NT = 1..4");
+    MmaArgs ma{};
+    const std::uint32_t tiles = a.out / rows::kTileOut;
+    ma.w[0] = a.weights;
+    ma.y[0] = a.output;
+    ma.out[0] = a.out;
+    for (auto& end : ma.tile_end) end = tiles;
+    const device::LaunchGeometry geometry = device::decode_geometry::dense_mma(tiles);
+    const core::causal_conv::Args window{a.rows, a.output, a.taps, nullptr, a.history, a.tail_output};
+    const auto launch = [&]<class Input, class Store>(const Input* input, Store store) {
+        using Tail = WindowTail<true, Store>;
+        const auto with = [&]<int NT>() {
+            return launch_pdl(mma_rows_site_kernel<NT, SigmoidGatePrologue<Input>, Tail>, geometry.grid<dim3>(),
+                              geometry.block<dim3>(), stream, ma, a.attended, a.in, a.rows,
+                              SigmoidGatePrologue<Input>{input, a.gate_logits},
+                              Tail{a.plan, window, {store, a.output, a.tape}});
+        };
+        // The row tiles per CTA of the separate projection (by_nt).
+        if (a.rows <= 8U) return with.template operator()<1>();
+        if (a.rows <= 16U) return with.template operator()<2>();
+        if (a.rows <= 24U) return with.template operator()<3>();
+        return with.template operator()<4>();
+    };
+    const auto gated = [&]<class Store>(Store store) {
+        return a.attended_image ? launch(a.attended_image, store) : launch(a.attended, store);
+    };
+    using core::causal_conv::ResidualStore;
+    if (!a.residual) return gated(core::causal_conv::detail::StoreOutput{});
+    if (a.convolution_first)
+        return a.round_sum ? gated(ResidualStore<true, true>{a.residual}) : gated(ResidualStore<true, false>{a.residual});
+    return a.round_sum ? gated(ResidualStore<false, true>{a.residual}) : gated(ResidualStore<false, false>{a.residual});
+}
+
+cudaError_t dense_bf16_mma3_rows_gated_tail_read_norm(const Bf16GatedTailRows& a, const Bf16TailReadNorm& phase,
+                                                      cudaStream_t stream) {
+    if (!bf16_tail_read_norm_admits(a, phase)) return cudaErrorInvalidValue;
+    MmaArgs ma{};
+    const std::uint32_t tiles = a.out / rows::kTileOut;
+    ma.w[0] = a.weights;
+    ma.y[0] = a.output;
+    ma.out[0] = a.out;
+    for (auto& end : ma.tile_end) end = tiles;
+    const device::LaunchGeometry geometry = device::decode_geometry::dense_mma(tiles);
+    const core::causal_conv::Args window{a.rows, a.output, a.taps, nullptr, a.history, a.tail_output};
+    // A fresh epoch per launch call: counts another launch left on the words are never this launch's.
+    const cuda::core::visit_barrier::ClearingWords words{phase.barrier, tiles, cuda::core::visit_barrier::next_epoch()};
+    const auto launch = [&]<bool Normalized, class Input, class Store>(const Input* input, Store store) {
+        using Tail = WindowTail<true, Store>;
+        const auto kernel = mma_rows_site_read_norm_kernel<SigmoidGatePrologue<Input>, Tail, Normalized>;
+        // The barrier needs every CTA of the grid on the device at once. Blocks the device holds of this
+        // instantiation, cached per device (one static per instantiation, as resident_ctas above); 0: not known yet.
+        constexpr int kDevices = 16;
+        static std::atomic<std::uint32_t> capacity[kDevices];
+        int device = 0;
+        if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kDevices) {
+            (void)cudaGetLastError();
+            return cudaErrorNotSupported;
+        }
+        std::uint32_t held = capacity[device].load(std::memory_order_relaxed);
+        if (held == 0U) {
+            int processors = 0, per_processor = 0;
+            if (cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_processor, kernel, 256, 0) != cudaSuccess ||
+                processors <= 0 || per_processor <= 0) {
+                (void)cudaGetLastError();
+                return cudaErrorNotSupported;
+            }
+            held = static_cast<std::uint32_t>(processors) * static_cast<std::uint32_t>(per_processor);
+            capacity[device].store(held, std::memory_order_relaxed);
+        }
+        if (!cuda::core::visit_barrier::resident(tiles, held, 1U)) return cudaErrorNotSupported;
+        // One barrier kernel owner per process: grids of two streams (target and drafter, two sessions) could each
+        // hold blocks the other waits for. Any other stream's words keep the two launches.
+        if (!cuda::core::visit_barrier::claim(phase.barrier)) return cudaErrorNotSupported;
+        return launch_pdl(kernel, geometry.grid<dim3>(), geometry.block<dim3>(), stream, ma, a.attended, a.in, a.rows,
+                          SigmoidGatePrologue<Input>{input, a.gate_logits},
+                          Tail{a.plan, window, {store, a.output, a.tape}}, words, phase.transition);
+    };
+    const auto select = [&]<class Input>(const Input* input) {
+        const core::causal_conv::ResidualStore<true, false> store{a.residual};
+        return phase.transition.mix.normalized ? launch.template operator()<true>(input, store)
+                                               : launch.template operator()<false>(input, store);
+    };
+    // The form of an add visit (convolution + residual, unrounded sum); every other tail keeps its two launches.
+    if (!a.residual || !a.convolution_first || a.round_sum) return cudaErrorNotSupported;
+    return a.attended_image ? select(a.attended_image) : select(a.attended);
+}
+
+void release_persistent_visit(const void* barrier) noexcept { cuda::core::visit_barrier::release(barrier); }
+
+cudaError_t dense_mma3_rows_grouped_site(const rows::Plan& plan, const Bf16JoinSite& site, cudaStream_t stream) {
+    if (plan.launches().size() != 1U || plan.prologue() != 0) return cudaErrorNotSupported;
+    const auto& launch = plan.launches().front();
+    const auto live = plan.rows();
+    if (!launch.jobs[0].w.has_format(weight::kBf16WeightStorage) || live == 0U || live > kBf16JoinMaxRows)
+        return cudaErrorNotSupported;
+    for (unsigned j = 0; j < launch.tiles.count; ++j) {
+        const auto& job = launch.jobs[j];
+        if (!job.w.has_format(weight::kBf16WeightStorage) ||
+            (job.epilogue != 0 && job.epilogue != kRowsRoundBf16 &&
+             !(job.epilogue == kRowsAddResidual && job.aux[0].data)))
+            return cudaErrorNotSupported;
+    }
+    const MmaGroupArgs args{mma_group_args(launch, kRowsAddResidual, kRowsRoundBf16)};
+    const std::uint32_t tiles = args.tiles.total();
+    // The grid of the separate grouped launch must be the one-tile, one-row-block form (grouped_by_nt, NT = 1).
+    if (rows::row_grid(live, tiles, 8U, kMaxShortRows, 0U).row_blocks != 1U) return cudaErrorNotSupported;
+    const auto geometry = device::decode_geometry::dense_mma(tiles, 1U);
+    const auto grid = geometry.grid<dim3>(), block = geometry.block<dim3>();
+    if (site.read_norm == nullptr) {
+        if (!bf16_norm_join_admits(args, live, site)) return cudaErrorNotSupported;
+        GroupNormArgs norm{};
+        norm.epsilon = site.epsilon;
+        bool stored[kBf16JoinMaxNorms] = {};
+        for (unsigned j = 0; j < args.tiles.count; ++j) {
+            const unsigned n = detail::join_norm_of(site, args.jobs[j].x);
+            norm.raw[j] = site.norms[n].raw;
+            norm.gain[j] = site.norms[n].gain;
+            norm.store[j] = stored[n] ? nullptr : site.norms[n].normalized;
+            stored[n] = true;
+        }
+        if (args.jobs[0].in <= 2048U) mma_group_norm_kernel<8><<<grid, block, 0, stream>>>(args, norm, live);
+        else mma_group_norm_kernel<16><<<grid, block, 0, stream>>>(args, norm, live);
+        return cudaGetLastError();
+    }
+    if (!bf16_read_norm_join_admits(args, live, site)) return cudaErrorNotSupported;
+    const auto launch_phase = [&]<bool Normalized>() {
+        const auto kernel = mma_read_norm_join_kernel<Normalized>;
+        // Every CTA of the grid on the device at once (the barrier's precondition), cached per device.
+        constexpr int kDevices = 16;
+        static std::atomic<std::uint32_t> capacity[kDevices];
+        int device = 0;
+        if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kDevices) {
+            (void)cudaGetLastError();
+            return cudaErrorNotSupported;
+        }
+        std::uint32_t held = capacity[device].load(std::memory_order_relaxed);
+        if (held == 0U) {
+            int processors = 0, per_processor = 0;
+            if (cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_processor, kernel, 256, 0) != cudaSuccess ||
+                processors <= 0 || per_processor <= 0) {
+                (void)cudaGetLastError();
+                return cudaErrorNotSupported;
+            }
+            held = static_cast<std::uint32_t>(processors) * static_cast<std::uint32_t>(per_processor);
+            capacity[device].store(held, std::memory_order_relaxed);
+        }
+        if (!cuda::core::visit_barrier::resident(tiles, held, 1U)) return cudaErrorNotSupported;
+        if (!cuda::core::visit_barrier::claim(site.barrier)) return cudaErrorNotSupported;
+        const cuda::core::visit_barrier::ClearingWords words{site.barrier, tiles,
+                                                             cuda::core::visit_barrier::next_epoch()};
+        kernel<<<grid, block, 0, stream>>>(args, live, words, *site.read_norm);
+        return cudaGetLastError();
+    };
+    return site.read_norm->mix.normalized ? launch_phase.template operator()<true>()
+                                          : launch_phase.template operator()<false>();
+}
+
 bool dense_mma_supported(const MmaCall& c) {
     return dense_mma_supported_up_to(c, kMaxShortRows);
 }
@@ -780,29 +1261,41 @@ cudaError_t dense_bf16_mma3_step(const float* input, unsigned in,
 }
 
 cudaError_t controller_block_down(const core::controller_block::Args& args, cudaStream_t stream) {
-    if (!controller_block_admits(args)) return cudaErrorInvalidValue;
+    if (!controller_block_narrow_admits(args)) return cudaErrorInvalidValue;
     const auto geometry = controller_down_geometry(args.rows);
-    return launch_pdl(controller_down_kernel<OneController>, geometry.grid<dim3>(), geometry.block<dim3>(), stream,
+    if (controller_block_banks_form(args))
+        return launch_pdl(controller_output_projection_kernel<OneController, true>, geometry.grid<dim3>(), geometry.block<dim3>(),
+                          stream, OneController{args});
+    return launch_pdl(controller_output_projection_kernel<OneController>, geometry.grid<dim3>(), geometry.block<dim3>(), stream,
                       OneController{args});
 }
 
 cudaError_t controller_block_gate(const core::controller_block::Args& args, cudaStream_t stream) {
-    if (!controller_block_admits(args)) return cudaErrorInvalidValue;
+    if (!controller_block_narrow_admits(args)) return cudaErrorInvalidValue;
     const auto geometry = controller_gate_geometry(args.width, args.rows);
+    if (controller_block_banks_form(args))
+        return launch_pdl(controller_gate_kernel<OneController, true>, geometry.grid<dim3>(), geometry.block<dim3>(),
+                          stream, OneController{args});
     return launch_pdl(controller_gate_kernel<OneController>, geometry.grid<dim3>(), geometry.block<dim3>(), stream,
                       OneController{args});
 }
 
 cudaError_t controller_block_down(const core::controller_block::Streams& site, cudaStream_t stream) {
-    if (!controller_block_site_admits(site)) return cudaErrorInvalidValue;
+    if (!controller_block_site_narrow_admits(site)) return cudaErrorInvalidValue;
     const auto geometry = controller_down_geometry(site.args[0].rows, site.count);
-    return launch_pdl(controller_down_kernel<SiteControllers>, geometry.grid<dim3>(), geometry.block<dim3>(), stream,
+    if (controller_block_banks_form(site.args[0]))
+        return launch_pdl(controller_output_projection_kernel<SiteControllers, true>, geometry.grid<dim3>(), geometry.block<dim3>(),
+                          stream, SiteControllers{site});
+    return launch_pdl(controller_output_projection_kernel<SiteControllers>, geometry.grid<dim3>(), geometry.block<dim3>(), stream,
                       SiteControllers{site});
 }
 
 cudaError_t controller_block_gate(const core::controller_block::Streams& site, cudaStream_t stream) {
-    if (!controller_block_site_admits(site)) return cudaErrorInvalidValue;
+    if (!controller_block_site_narrow_admits(site)) return cudaErrorInvalidValue;
     const auto geometry = controller_gate_geometry(site.args[0].width, site.args[0].rows, site.count);
+    if (controller_block_banks_form(site.args[0]))
+        return launch_pdl(controller_gate_kernel<SiteControllers, true>, geometry.grid<dim3>(), geometry.block<dim3>(),
+                          stream, SiteControllers{site});
     return launch_pdl(controller_gate_kernel<SiteControllers>, geometry.grid<dim3>(), geometry.block<dim3>(), stream,
                       SiteControllers{site});
 }

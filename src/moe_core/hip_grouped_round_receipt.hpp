@@ -1,7 +1,7 @@
 #pragma once
 
 #include "strix/env_flags.hpp"
-#include "strix/lowprec/grouped_decode.hpp"
+#include "strix/lowprec/expert_batch_decode.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/serve/cycle_receipt.hpp"
 
@@ -24,7 +24,7 @@ inline bool hip_moe_round_trace_enabled() {
 // Capture sees the same dispatch as eager execution. A replay uses that program.
 class HipGroupedWidthReceipt {
 public:
-    void observe(lowprec::GroupedDecodeCapability capability, unsigned rows, bool decode, bool prefill,
+    void observe(lowprec::ExpertBatchDecodeCapability capability, unsigned rows, bool decode, bool prefill,
                  bool packed, bool grouped, bool fp16 = false) {
         if (!enabled_) return;
         if (fp16) {
@@ -58,7 +58,7 @@ private:
 // does not run the host-side MoE dispatcher again.
 class HipGroupedRoundReceipt {
 public:
-    HipGroupedRoundReceipt(lowprec::GroupedDecodeCapability capability, bool packed)
+    HipGroupedRoundReceipt(lowprec::ExpertBatchDecodeCapability capability, bool packed)
         : capability_(capability), incumbent_(packed ? "packed-r1" : "grouped-bf16-auto") {}
 
     void bind_format(weight::microscaled::MatrixFormat format) {
@@ -100,13 +100,13 @@ private:
         if (work.max_pass_rows > capability_.max_rows ||
             (solo_passes == 1U && solo_rows > capability_.max_rows))
             return {"mixed-or-incumbent", "row-limit", register_wmma};
-        if (unsupported_) return {"mixed-grouped-decode", "weight-format", register_wmma};
+        if (unsupported_) return {"mixed-format-expert-batch-decode", "weight-format", register_wmma};
         // Register scheduling uses the device-side expert histogram. Pass
         // geometry alone identifies the arithmetic, but cannot resolve that schedule.
         return {capability_.identity().data(), "none"};
     }
 
-    lowprec::GroupedDecodeCapability capability_;
+    lowprec::ExpertBatchDecodeCapability capability_;
     const char* incumbent_;
     bool supported_ = false, unsupported_ = false;
 };

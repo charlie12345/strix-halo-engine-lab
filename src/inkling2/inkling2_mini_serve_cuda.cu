@@ -21,7 +21,7 @@ MiniServeCohort make_mini_cuda_cohort(const MiniServeOptions& opt) {
     // the resident step plan, or STRIX_CUDA_FAST_GROUPED_MOE=1 through mini_bind_cuda_fixed_grouped).
     const auto grouped = serve::ResidentArithmeticPolicy::from_env(opt.tier, false).bind_cuda_grouped_switch(
         opt.wide_grouped_moe, opt.cuda_fixed_grouped_moe, envcfg::text(serve::kHipWideGroupedSwitch.data()),
-        !opt.grouped_decode_flag && !opt.route_prune && opt.integer_projection.decode_moe == MiniIntegerMode::off,
+        !opt.expert_batch_decode_flag && !opt.route_prune && opt.integer_projection.decode_moe == MiniIntegerMode::off,
         lowprec::capabilities(device), kMiniWideGroupedMoe, std::cerr);
     return make_mini_device_cohort(opt, *bound, "CUDA", cold_layers, grouped);
 }

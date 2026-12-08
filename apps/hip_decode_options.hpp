@@ -1,8 +1,11 @@
+#include "strix/deploy/resident_pair.hpp"
 #include "strix/ctx_exact_memory.hpp"
+#include "strix/q4k_a8_runtime.hpp"
 #include "strix/deploy/binding.hpp"
 #include "strix/serve/serve_config.hpp"
 #pragma once
 #include "strix/env_flags.hpp"
+#include "strix/pair/pipe.hpp"
 #include "strix/rotary_descriptor.hpp"
 #include "strix/qsa_committed_pool.hpp"
 #include <iostream>
@@ -10,6 +13,7 @@
 #include "strix/qwen/cache_admission.hpp"
 #include "strix/profiles/qwen.hpp"
 #include "strix/profile/promotion_scope.hpp"
+#include "strix/levers.hpp"
 
 #include "qwen_prefill_options.hpp"
 #include "strix/decode_execution_options.hpp"
@@ -34,16 +38,23 @@
 #include "strix/token_sampling.hpp"
 #include "strix/serve/job_sampling.hpp"
 #include "strix/serve/sampling_cli.hpp"
-#include "strix/mtp_draft_profiles.hpp"
+#include "strix/qwen35/mtp/mtp_draft_profiles.hpp"
 #include "strix/onfly_i4.hpp"
 #include "strix/qwen_onfly_i4.hpp"
+#include "strix/moe_w4a4_images.hpp"
+#include "strix/moe/h32_image.hpp"
 #include "qwen_mtp_bundle.hpp"
-#include "strix/session/mtp_draft_discovery.hpp"
-#include "strix/session/drafter_discovery.hpp"
-#include "strix/session/speculation_default.hpp"
-#include "strix/spec/wide_window.hpp"
-#include "strix/mtp_depth_window_controller.hpp"
+#include "strix/qwen35/mtp/mtp_draft_discovery.hpp"
+#include "strix/spec/draft/drafter_discovery.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
+#include "strix/spec/verify/wide_window.hpp"
+#include "strix/spec/mtp/mtp_depth_window_controller.hpp"
+#include "strix/spec/lookup/history_copy.hpp"
+#include "strix/spec/mtp/mtp_depth_window_controller.hpp"
 #include "strix/spec/mtp/mtp_decode_policy.hpp"
+#include "strix/spec/mtp/mtp_depth_policy.hpp"
+#include "strix/spec/mtp/mtp_window_schedule.hpp"
+#include "strix/spec/mtp/mtp_confidence_depth.hpp"
 #include "strix/spec/mtp/hip_mtp_draft_head.hpp"
 #include <cerrno>
 #include <charconv>
@@ -60,8 +71,28 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <span>
 #include <utility>
+#include "strix/qsa_shape.hpp"
 #include "strix/qwen_lever_capability.hpp"
+#include "strix/hc_split_geometry.hpp"
+#include "strix/qwen_weight_packs.hpp"
+
+namespace strix::session { class EmbedTable; }
+namespace strix::vision { struct EncoderConfig; struct EncoderWeights; class EncoderBackend; }
+namespace strix::decode_cli {
+// One image request of a serving route (Options::image_request_scope): (prompt with virtual ids, its table, open
+// here) -> the resolved vocabulary ids and the backend's image prompt of that request (it carries the request's prefix
+// cache / session key, vision::image_cache_key: same images at the same positions share, text never matches).
+// open_here: its hooks open on the calling thread for the prompt's lifetime (single-request route, named turns);
+// false: deferred, the batch runner uploads it at admission and enters it per slot step.
+struct ImageRequestPrompt {
+    std::vector<std::uint32_t> tokens;
+    std::shared_ptr<void> prompt;
+};
+using ImageRequestScope = std::function<ImageRequestPrompt(std::span<const std::uint32_t>,
+    const std::shared_ptr<const strix::session::EmbedTable>&, bool open_here)>;
+}  // namespace strix::decode_cli
 
 namespace strix::decode_cli {
 inline std::uint64_t parse_u64(
@@ -160,6 +191,8 @@ struct MtpCliOptions {
     // draft early-stop probability (negative = unset: 0.5 with a row set, else 0).
     std::vector<std::uint32_t> window_rows_set;
     double spec_min_p=-1.0;
+    std::optional<double> confidence_cut;
+    spec::MtpConfidenceDepth confidence_depth;
     spec::MtpDecodePolicy decode_policy, shared_decode_policy;
     std::uint64_t window_arena_bytes=0,window_capture_bytes=0,window_checkpoint_bytes=0,window_total_bytes=0,window_history_intervals=0;
     double max_hidden_error=0.0,max_logit_error=0.0;
@@ -177,9 +210,12 @@ struct MtpCliOptions {
     // default (=auto) runs it wherever it is admissible: its learned per-request gate stays closed unless
     // the output copies the context.
     bool ngram_draft=false,ngram_off=false;
+    lookup::HistoryCopyMode history_copy=lookup::HistoryCopyMode::off;
+    bool history_copy_ordinary_controller=true;
     // =ctx / =copy (experimental, never by default): the context drafter (strix/mtp_context_draft.hpp) replaces
     // the extension, required like =on; copy also lets long context spans replace confident drafts.
     bool ngram_context=false,ngram_copy_edit=false;
+    bool ngram_lookup_first=false;
     // =wide: the extension as =on for every ordinary cycle, plus the copy context drafter only observing and proposing
     // --mtp-copy-wide-rows cycles (no ordinary cycle changes). The served default (copy_wide_default) sets the same
     // observing drafter without forcing the extension.
@@ -254,20 +290,35 @@ inline void apply_mtp_proposal_policy(HipMtpDraftHeadConfig& draft, const MtpCli
     std::span<const std::uint32_t> prompt, std::uint32_t vocabulary) {
     const auto cap = std::min(vocabulary, options.decode_policy.proposal_vocabulary_rows);
     if (!cap) return;
-    const auto ordered = draft.base_tokens.empty() ? prompt : std::span<const std::uint32_t>(draft.base_tokens);
     const auto context = std::min(draft.context_capacity, cap - 1U);
-    auto base = spec::mtp_proposal_vocabulary(ordered, vocabulary, cap - context);
+    const auto* profile = find_mtp_draft_profile_by_sha256(options.sidecar_sha256);
+    const auto ordered = draft.base_tokens.empty() ? prompt : std::span<const std::uint32_t>(draft.base_tokens);
+    std::vector<std::uint32_t> ranked;
+    if (profile) {
+        const auto& target = profile->target;
+        for (auto id = target.draft_control_first; id < target.draft_control_end; ++id) ranked.push_back(id);
+    }
+    ranked.insert(ranked.end(), ordered.begin(), ordered.end());
+    if (profile && ranked.size() < cap - context) {
+        const auto ranked_prefix = std::min(profile->target.draft_prefix_rows, cap);
+        for (std::uint32_t id = 0; id < ranked_prefix; ++id) ranked.push_back(id);
+    }
+    auto base = spec::mtp_proposal_vocabulary(ranked, vocabulary, cap - context);
     if (base.empty()) return;
     draft.base_tokens = std::move(base);
     draft.context_capacity = context;
     draft.full = false;
+    draft.q4 = draft.q4 || options.decode_policy.proposal_q4_0;
 }
-// The n-gram extension runs: explicitly required, or by default (auto) where it is admissible:
-// greedy, one request, the draft chain with prefix windows, a generation route. The bridge also leaves
-// it off in auto under the survival controller (the extension works with the D-022 controller only).
+inline bool mtp_history_sampling_admissible(const MtpCliOptions& m) noexcept {
+    return !m.sample_options || (m.sample_speculation && !m.ngram_wide_only &&
+        m.sampler_options.acceptance == SampledAcceptance::rejection);
+}
+// The rejection arm can bind history proposals on a sampled prefix-window route.
 inline bool mtp_ngram_draft_admissible(const MtpCliOptions& m) noexcept {
-    return m.draft_chain && m.window_rows && m.window_prefix && !m.sample_options && !m.metadata_only &&
-        m.cohort.empty() && m.golden_dump.empty();
+    return m.draft_chain && m.window_rows && m.window_prefix &&
+        (!m.sample_options || (m.ngram_draft && mtp_history_sampling_admissible(m))) &&
+        !m.metadata_only && m.cohort.empty() && m.golden_dump.empty();
 }
 inline bool mtp_ngram_draft_requested(const MtpCliOptions& m) noexcept {
     return m.ngram_draft || (!m.ngram_off && mtp_ngram_draft_admissible(m));
@@ -337,7 +388,14 @@ struct Options {
     bool qwen_router_bf16 = true;
     // FAST decode dense weights (profile row decode_q6p): load-time Q6P32 copies, resolved by initialize_prefill_config.
     bool qwen_decode_q6p = false;
+    bool qwen_head_q4 = false;  // TURBO: load-time q4_g64 copy of the Q8_0 LM head (row head_q4)
+    bool qwen_decode_iu4 = false;
+    // FAST decode residual precision (profile row decode_f32_residual): FP32 HC streams and FP32 router input.
+    bool qwen_decode_f32_residual = false;
+    // Route decision of that row (strix::residual_precision::resolve): deciding route and, when declined, the reason.
+    std::string qwen_decode_f32_residual_route, qwen_decode_f32_residual_reason;
     std::string qwen_decode_q4_pack, qwen_decode_q4_tap;
+    bool qwen_hc_q4_only = false;
     // TURBO+ onfly INT4 weights: as typed (CLI) and as resolved by initialize_prefill_config (CLI + environment).
     strix::onfly_i4::Request turbo_request;
     strix::onfly_i4::Resolved turbo;
@@ -347,11 +405,13 @@ struct Options {
     std::string deploy_file;
     bool deploy_check = false;
     std::shared_ptr<const strix::deploy::Spec> deployment_spec;
+    std::optional<strix::deploy::resident::Form> pair_form;
     bool print_model_graph = false, print_plan = false;
     bool print_cache_family = false;
     strix::RotaryDescriptor rotary = strix::RotaryDescriptor::native();
     bool prefill_exact_fp16 = false;
     unsigned prefill_disabled = 0U;
+    std::size_t q8_planes4_tensors = 0U;
     std::optional<unsigned> resolved_prefill_option_mask;
     std::optional<std::uint32_t> resolved_qsa_prefill_budget;
     bool automatic_prefill = false;
@@ -384,12 +444,19 @@ struct Options {
     qwen_lever::Extensions lever_ext;
     bool hc_q8_injection = false;
     bool hc_lane_chain_projection = false;
+    // FAST-identity capability lever (resolve_capability_profile, Mode::fast only): the HC down/inject projections run
+    // the eager FP32 split-K form (single row and known-window rows) at a compiled split-K geometry
+    // (strix/hc_split_geometry.hpp). The catalog takes it as splitk_hyper_projection; EXACT keeps the lane chains.
+    bool hc_splitk_capability = false;
     bool moe_wave_rows = false;
     // STRIX_QWEN_MOE_WAVE_PAIR read once by parse_options (unset / 0 = off, the default; 1 = on): moe-wave-rows with
     // two output rows per wave (bitwise the one-row wave path). Applies only where moe_wave_rows is admitted.
     bool moe_wave_pair_request = false;
     bool moe_wave_pair = false;
+    bool moe_h32_stage_request = false;
+    bool moe_h32_stage = false;
     bool moe_decode_dot2 = false;
+    bool qsa_decode_split_k = false;
     // Set by resolve_capability_profile when the capability set applied: widens the Q5_1 slot-parallel admission from
     // the Flash Next layer map to the contract envelope (moe_q4k_a8::validate_slot_parallel_manifest).
     bool lever_capability_applied = false;
@@ -402,11 +469,53 @@ struct Options {
     // STRIX_QWEN_PROMPT_GROUPED_MOE (read once by parse_options; absent = default on) and its resolution on the EXACT
     // capability profile (no A8 arithmetic): the prompt route plans the routed experts as the exact known-window union.
     std::optional<bool> prompt_grouped_moe_request;
-    bool prompt_moe_wmma_request = false;
+    std::optional<bool> prompt_moe_wmma_request;  // unset: regime auto-select (qwen_lever::prompt_moe_wmma_auto)
+    std::optional<bool> prompt_moe_bf16_code_request;
+    bool prompt_moe_bf16_code_schedule_request = false;
+    std::uint32_t prompt_moe_components = 0U;
+    bool prompt_moe_wmma_bf16_request = false;
     bool prompt_grouped_moe = false;
     // STRIX_QWEN_PROMPT_MOE_WMMA=1 (FAST/TURBO tier only, unqualified): the grouped prompt MoE runs on the K-quant FP16
     // WMMA envelope instead of the exact chain (fast component kFastPrefillMoeKQuant). Never on EXACT/quality.
     bool prompt_moe_wmma = false;
+    // prompt_moe_wmma came from the regime auto-select (no switch, no operand request): HTTP requests shorter than its
+    // bound withdraw it per request (qwen_lever::prompt_moe_wmma_request_withdrawn, resolve_http_prefill_policy).
+    bool prompt_moe_wmma_auto_selected = false;
+    // STRIX_MOE_EXPERT_GEMM=w4a4 on the routed prompt MoE (the grouped WMMA prompt MoE of the capability route, or the
+    // fast-prefill MoE of the qualified route): the shared expert GEMM table's integer W4A4 body (Body::grouped_iu4a4) on
+    // load-time images of the routed experts, under the model's [moe.a4_policy] recipe. STRIX_MOE_W4A4_ARM=p1 (default) |
+    // p3 | p2 picks the arm, STRIX_MOE_W4A4_ACT=policy (default) | rot | h128 | plain the form, STRIX_MOE_W4A4_SMOOTH
+    // the calibration moments of the smoothing folds (fast components kFastPrefillMoeW4a4*). Never on EXACT/quality.
+    bool prompt_moe_w4a4_request = false, prompt_moe_w4a4_act_given = false;
+    strix::moe_core::expert_gemm::W4a4Activation prompt_moe_w4a4_form = strix::moe_core::expert_gemm::W4a4Activation::h128;
+    strix::moe_core::expert_gemm::W4a4Arm prompt_moe_w4a4_arm = strix::moe_core::expert_gemm::W4a4Arm::p1;
+    std::string prompt_moe_w4a4_smooth, prompt_moe_w4a4_receipt;
+    // STRIX_MOE_W4A4_IMAGE=stream (default) | resident: the rot form's streamed image (steps + folds resident, codes encoded
+    // per pass into one layer scratch) or the whole resident image.
+    bool prompt_moe_w4a4_stream = true;
+    bool prompt_moe_w4a4 = false;
+    // TURBO prompt MoE on load-time H32 IQ4_NL images of the stored experts (STRIX_MOE_H32_IMAGE=1; resolve_prompt_moe_h32):
+    // the loader builds the images (HipModelResidency::prepare_moe_h32), the K-quant prompt envelope runs the shared H32
+    // FP16 WMMA kernels on them with FP32 raw slot dots. Decode keeps the stored experts.
+    bool prompt_moe_h32 = false;
+    std::string prompt_moe_h32_receipt;
+    // STRIX_PREFILL_QSA_EIGHT_HEADS and STRIX_QWEN_CAPABILITY_PROMPT_F16 follow the shared prompt policy.
+    std::optional<bool> prompt_qsa_eight_heads_request;
+    bool prompt_qsa_eight_heads = false;
+    // resolution (resolve_capability_profile): the kFastPrefillCap* families whose kernels admit the contract geometry
+    // run the FP16 WMMA prompt arithmetic on explicit request in FAST or TURBO.
+    std::optional<bool> capability_prompt_f16_request;
+    std::optional<bool> capability_prompt_q8_bf16_request;
+    bool capability_prompt_q8_bf16_epoch_request = false;
+    std::optional<bool> capability_prompt_hc_down_i8_request;
+    std::optional<bool> capability_prompt_hc_inject_norm_request;
+    bool capability_prompt_hc_next_inject_request = false;
+    // STRIX_PREFILL_TAIL_MASK32=1 (read once by parse_options): tail-mask32-v1, TURBO only, with the admitted dense FP16
+    // families; the incumbent exact-rows tail otherwise (the receipt names the decline).
+    bool capability_prompt_tail_mask32_request = false;
+    std::uint32_t capability_prompt_f16 = 0;
+    std::string capability_prompt_f16_receipt;
+    bool prompt_moe_wmma_bf16 = false;
     bool capability_wave8_lm_head = false;
     bool capability_wave8_qsa_output = false;
     strix::DecodeNumericalProfile numerical_profile = strix::DecodeNumericalProfile::exact_v5;
@@ -438,6 +547,7 @@ struct Options {
     std::optional<std::uint64_t> model_retained_budget, model_setup_peak_budget;
     std::uint64_t coalesce_gap_bytes = 4096;
     bool planned_ple_io = false;
+    bool ple_paged = false;
     bool parallel_hyper_mix = false;
     bool staged_hyper_projections = false;
     bool fused_staged_hyper_mix = false;
@@ -467,6 +577,7 @@ struct Options {
     bool virtual_q8_gdn_output = false;
     std::uint64_t ple_max_rows_per_io = 4;
     std::uint64_t ple_max_inflight_ios = 4;
+    unsigned ple_paged_inflight_ios = 0; // zero keeps the paged reader pool's automatic limit
     std::string reference_path;
     double max_logit_abs_error = 1e-3;
     std::uint64_t generate_tokens = 0;
@@ -504,6 +615,9 @@ struct Options {
     // --kv (and its serve-config key `kv`): the shared KV precision toggle; --attention-kv-storage is its legacy spelling.
     strix::session::kv_precision::Request kv_request;
     strix::session::kv_precision::Resolution kv;  // resolved with the product tier at the end of parse_options
+    // The fast prefill QSA kernels read kv-int8-tok-v1 through their int8 loaders: STRIX_QSA_FAST_INT8=1, or the TURBO
+    // tier default (the tier that picked int8 KV also takes the int8 fast prefill attention).
+    bool qsa_fast_int8 = false;
     std::uint32_t known_prefix_rows = 2;
     bool known_prefix_rows_explicit = false;
     std::uint32_t ple_cpu_helper_threads = 0;
@@ -538,7 +652,11 @@ struct Options {
     bool prompt_lookup_snapshot_explicit = false, prompt_lookup_snapshot_bytes_explicit = false;
     bool device_queue_trace = false;
     std::uint32_t known_prefix_prefill_rows = 0;
-    // Qwen pair: the prompt prefix qwen_pp::resolve_pair_route chose (set once by the CLI pair block, with its reason
+    // Qwen pair: the CLI resolves the stage boundary and prompt route before creating the tiled owners.
+    strix::pair::StageCut qwen_pair_cut;
+    bool qwen_pair_fixed_tiles = false;
+    bool qwen_pair_native_tail = false;
+    // The prompt prefix qwen_pp::resolve_pair_route chose (with its reason
     // literal); the MTP hand-off runs this route instead of deciding again.
     std::uint64_t qwen_pair_prefix = 0;
     const char* qwen_pair_reason = "single-short";
@@ -652,6 +770,19 @@ struct Options {
     bool rtx_state_import = false;
     std::uint64_t rtx_state_import_position = 0; // CPU-validated CLI prefix boundary.
     std::string rtx_state_import_file;  // CLI canonical JSON/bin pair; shares the import registry.
+    // --image-rows FILE (repeatable, prompt order): the images of the prompt (embed rows files of strix-qwen4-vision;
+    // the prompt holds their image placeholder runs, see strix-qwen4-vision expand). Eager execution; multi-axis rotary
+    // rows (strix/vision/image_prompt.hpp).
+    std::vector<std::string> image_rows;
+    // --vision MMPROJ.gguf (--http-serve): image_url content parts through the shared media bridge (Qwen4 projector).
+    std::string vision_projector;
+    // Set by the engine setup when the serving route can run image prompts: resolves a request's virtual ids into
+    // vocabulary ids and returns the backend's image prompt of that request (vision::plan_image_prompt; open on the
+    // calling thread, or deferred for the batch runner).
+    ImageRequestScope image_request_scope;
+    std::uint32_t image_hidden = 0;  // LM hidden width the projector must feed
+    // The device tower of --vision (empty: the shared host reference).
+    std::function<std::unique_ptr<vision::EncoderBackend>(const vision::EncoderConfig&, const vision::EncoderWeights&)> image_tower_backend;
     // --rtx-state-import-decode-threads N: background workers that decode X-Chunk-Encoding: bp-v1 chunks (the
     // connection thread decodes too; created on the first encoded chunk).
     std::uint32_t rtx_state_import_decode_threads = 4;
@@ -660,9 +791,42 @@ struct Options {
 // Qualification only: the bound production MTP command, independent of the
 // storage/certificate identity. Q4 weights derive from the pinned sidecar bytes;
 // auto vocabulary contents are checked separately before constructing FAMILY.
+inline lookup::HistoryCopyAdmission mtp_history_copy_admission(const Options& o) noexcept {
+    const auto tier=o.product_profile.profile;
+    const bool native_window=o.mtp.enabled && o.mtp.draft_chain && o.mtp.window_prefix && o.mtp.window_rows &&
+        !o.baseline && !o.mtp.metadata_only && o.mtp.golden_dump.empty() && o.rotary.mode()!=RotaryMode::yarn;
+    return lookup::resolve_history_copy(o.mtp.history_copy,
+        tier==decltype(o.product_profile.profile)::fast || tier==decltype(o.product_profile.profile)::turbo,
+        native_window,!mtp_sampling(o.mtp),o.mtp.history_copy_ordinary_controller);
+}
+
+inline const char* mtp_history_copy_reason(lookup::HistoryCopyAdmission admission) noexcept {
+    using enum lookup::HistoryCopyAdmission;
+    switch(admission) {
+    case off: return "off";
+    case tier: return "tier";
+    case route: return "route";
+    case selection: return "selection";
+    case controller: return "controller";
+    case gpu: return "admitted-for-greedy-prefix-windows";
+    }
+    return "route";
+}
+
+inline serve::Json mtp_history_copy_policy(const Options& o) {
+    const auto admission=mtp_history_copy_admission(o);
+    auto json=serve::Json::object();
+    json.set("requested",serve::Json(o.mtp.history_copy==lookup::HistoryCopyMode::gpu?"gpu":"off"));
+    json.set("admitted",serve::Json(admission==lookup::HistoryCopyAdmission::gpu));
+    json.set("reason",serve::Json(mtp_history_copy_reason(admission)));
+    json.set("identity",serve::Json(std::string(lookup::history_copy_identity)));
+    return json;
+}
+
 inline bool cache_mtp_contract_qualified(const Options& o) {
     const auto& m=o.mtp;
     return m.enabled==true &&
+        !spec::configured_mtp_depth_policy().fixed() &&
         m.metadata_only==false &&
         m.draft_chain==true &&
         m.draft_exact==false &&
@@ -713,7 +877,7 @@ inline bool cache_mtp_contract_qualified(const Options& o) {
         m.golden_dump.empty() && m.draft_profile.empty() && m.draft_vocab.starts_with("auto:") &&
         m.draft_vocab.size()>5 && m.sidecar_residency=="register" &&
         !o.rtx_state_import && o.rtx_state_import_decode_threads==4 &&
-        !std::getenv("STRIX_RTX_EXPORT_STATE");
+        !::strix::levers::raw("STRIX_RTX_EXPORT_STATE");
 }
 
 // One T4096 tile is the measured boundary for resident PLE on the native MTP CLI.
@@ -824,6 +988,21 @@ template<class Get>
     return mode;
 }
 
+// Known-prefix plain greedy continuation (no MTP, sampling, scoring, serving,
+// lookup, RAW/reference/final-state evidence): the shared device argmax
+// (HipGreedyOutput: first-max, all-finite status) replaces the per-step
+// full-vocabulary D2H + host first-max. Same ids by construction; runtime
+// full-logit consumers (digest/bitcalc env) are excluded at the call site.
+[[nodiscard]] inline bool known_prefix_device_greedy(const Options& o) noexcept {
+    return o.known_prefix_window && o.generate_tokens && !o.mtp.enabled && !o.mtp.supplied &&
+        !mtp_sampling(o.mtp) && !o.http_serve && !o.prompt_lookup && o.serving_prefix_files.empty() &&
+        !o.teacher_forced_score && o.logprob_token_ids.empty() && o.raw_recording_path.empty() &&
+        o.reference_path.empty() && o.validation_final_state_path.empty() && !o.prefix_cache_roundtrip &&
+        o.session_save.empty() && o.session_load.empty() && !o.session_live_control && !o.session_management_requested &&
+        o.execution.mode == strix::DecodeExecutionMode::eager &&
+        o.execution.integer_head == strix::DecodeIntegerHead::none;
+}
+
 // The wrapper can omit a terminal stateless head without allocating a GPU
 // selector. Only the explicit known-prefix state-only route needs that seam
 // independently of token-output mode; all other CPU/RAW routes stay unchanged.
@@ -854,7 +1033,14 @@ inline void validate_serving_prefix_cache_limits(const Options& options) {
 // (route_owned_beyond_mtp stays false). Every other --mtp* option of the parser (golden dump, metadata only,
 // sampling, n-gram modes, copy-wide rows, calibration rows, cohorts, draft profile/exact, bundle, prefill gate,
 // adaptive/k/spec) owns a route of its own.
+inline bool mtp_native_history_option(std::string_view argument,const char* acceptance) noexcept {
+    if (argument=="--mtp-ngram-draft=first") return true;
+    if (!acceptance || std::string_view(acceptance)!="rejection") return false;
+    return argument=="--mtp-ngram-draft" || argument=="--mtp-ngram-draft=on" ||
+        argument=="--mtp-ngram-draft=ctx" || argument=="--mtp-ngram-draft=copy";
+}
 inline bool mtp_window_organization_option(std::string_view argument) {
+    if (mtp_native_history_option(argument,envcfg::lookup_unrecorded("STRIX_MTP_SAMPLED_ACCEPT"))) return true;
     const auto key = argument.substr(0, argument.find('='));
     for (const std::string_view option : {
         // 3. MTP sidecar, provenance and budgets.
@@ -872,7 +1058,7 @@ inline bool mtp_window_organization_option(std::string_view argument) {
         "--mtp-window-arena-bytes", "--mtp-window-capture-bytes", "--mtp-window-checkpoint-bytes", "--mtp-window-total-bytes",
         "--mtp-window-history-intervals", "--mtp-window-expert-union", "--mtp-window-expert-union-bytes",
         "--mtp-window-prefix", "--mtp-window-hyper-mix", "--mtp-window-qsa-rows",
-        "--mtp-draft-chain", "--mtp-spec-min-p", "--mtp-draft-q4", "--mtp-draft-vocab", "--mtp-draft-context-vocab"})
+        "--mtp-draft-chain", "--mtp-spec-min-p", "--mtp-confidence-cut", "--mtp-draft-q4", "--mtp-draft-vocab", "--mtp-draft-context-vocab"})
         if (key == option) return true;
     for (const std::string_view option : {
         "--q51-slot-parallel-down", "--batched-moe-activation", "--q4k-a8g32-gate-up", "--grouped-exact-q51-down",
@@ -1006,6 +1192,75 @@ inline void validate_numerical_profile_cli(const Options& options) {
         throw std::invalid_argument("dense A8 numerical profile excludes GDN islands");
 }
 
+// The resolved capability prompt MoE bits (K-quant envelope, BF16 code operands) plus the compact BF16 slot dots.
+inline std::uint32_t prompt_moe_components(const Options& options) noexcept {
+    return options.prompt_moe_components |
+        (options.prompt_moe_wmma && options.prompt_moe_wmma_bf16 && !options.prompt_moe_h32 ? strix::kFastPrefillMoeKQuantBF16 : 0U) |
+        (options.prompt_moe_wmma && options.prompt_moe_h32 ? strix::kFastPrefillMoeH32Image : 0U);
+}
+
+// prompt_moe_components plus the FP16 eight-head prefill attention bit.
+inline std::uint32_t capability_prompt_components(const Options& options) noexcept {
+    return prompt_moe_components(options) | (options.prompt_qsa_eight_heads ? strix::kFastPrefillQsaEightHeads : 0U);
+}
+
+inline strix::moe_w4a4::Request prompt_moe_w4a4_plan_request(const Options& options) noexcept {
+    return {options.prompt_moe_w4a4_arm, options.prompt_moe_w4a4_act_given, options.prompt_moe_w4a4_form,
+            !options.prompt_moe_w4a4_smooth.empty(), options.prompt_moe_w4a4_stream};
+}
+// The identity bits of the resolved body: its form and arm (prompt_moe_w4a4 is set by the resolver of the route that
+// runs it: resolve_capability_profile for the grouped WMMA prompt MoE, resolve_fast_prefill_moe_w4a4 for the fast-prefill MoE).
+inline std::uint32_t prompt_moe_w4a4_components(const Options& options) noexcept {
+    namespace g = strix::moe_core::expert_gemm;
+    return !options.prompt_moe_w4a4 ? 0U :
+        (options.prompt_moe_w4a4_form == g::W4a4Activation::plain ? strix::kFastPrefillMoeW4a4Plain :
+         options.prompt_moe_w4a4_form == g::W4a4Activation::rot ? strix::kFastPrefillMoeW4a4Rot : strix::kFastPrefillMoeW4a4H128) |
+        (options.prompt_moe_w4a4_arm == g::W4a4Arm::p2 ? strix::kFastPrefillMoeW4a4P2 :
+         options.prompt_moe_w4a4_arm == g::W4a4Arm::p3 ? strix::kFastPrefillMoeW4a4P3 : 0U);
+}
+// H32 IQ4_NL expert images of the capability prompt MoE (TURBO; STRIX_MOE_H32_IMAGE, default off until gate v2 TURBO
+// and a measured prefill gain): the K-quant prompt envelope must own the prompt MoE, the file's experts must have a
+// reference dequant (not already H32) and the W4A4 body must not own the layers. The envelope runs FP32 raw slot dots on
+// this route (the H32 down has no BF16 slot writer), so the BF16 slot image bit is cleared. Returns the receipt word.
+inline std::string resolve_prompt_moe_h32(Options& options, const ModelManifest& manifest, bool requested) {
+    options.prompt_moe_h32 = false;
+    if (!requested) return options.prompt_moe_h32_receipt = {};
+    const char* why = options.product_profile.profile != strix::qwen::profile::Name::turbo ? "tier (TURBO only)" :
+        !options.prompt_moe_wmma || !(options.prompt_moe_components & strix::kFastPrefillMoeKQuant) ? "no K-quant prompt envelope" :
+        options.prompt_moe_w4a4 ? "W4A4 body owns the prompt MoE" : nullptr;
+    std::size_t layers = 0;
+    if (!why) {
+        layers = strix::moe_core::h32::image_layers(manifest).size();
+        if (layers == 0U) why = "no routed expert layer with a reference dequant format";
+    }
+    if (!why) {
+        options.prompt_moe_h32 = true;
+        options.prompt_moe_wmma_bf16 = false;
+        options.prompt_moe_components &= ~strix::kFastPrefillMoeKQuantBF16;
+    }
+    options.prompt_moe_h32_receipt = why ? std::string(" moe_h32_image=declined (") + why + ")" :
+        std::string(" moe_h32_image=") + std::string(strix::moe_core::h32::version) + "-" + std::to_string(layers) +
+            "-layers-unqualified";
+    return options.prompt_moe_h32_receipt;
+}
+// Resolution shared by both routes: the plan of the manifest under the request decides; the resolved form (the policy's
+// unless one was typed) is what the identity and the loader use. Returns the receipt word.
+inline std::string resolve_prompt_moe_w4a4(Options& options, const ModelManifest& manifest, bool route_runs_it, const char* no_route) {
+    options.prompt_moe_w4a4 = false;
+    if (!options.prompt_moe_w4a4_request) return {};
+    const auto plan = strix::moe_w4a4::plan(manifest, prompt_moe_w4a4_plan_request(options));
+    options.prompt_moe_w4a4 = route_runs_it && !plan.layers.empty();
+    if (options.prompt_moe_w4a4) options.prompt_moe_w4a4_form = plan.recipe.activation;
+    namespace a4 = strix::lowprec::a4;
+    options.prompt_moe_w4a4_receipt = options.prompt_moe_w4a4 ?
+        std::string(" moe_w4a4=") + std::string(strix::moe_w4a4::i4::word(options.prompt_moe_w4a4_arm)) + "-" +
+            a4::identity(strix::moe_w4a4::i4::effective(plan.recipe, a4::Projection::gate_up)).data() + "/" +
+            a4::identity(strix::moe_w4a4::i4::effective(plan.recipe, a4::Projection::down)).data() +
+            (plan.recipe.activation == strix::moe_w4a4::i4::Activation::rot ?
+                 (options.prompt_moe_w4a4_stream ? "-image-stream" : "-image-resident") : "") + "-unqualified" :
+        !route_runs_it ? std::string(" moe_w4a4=declined-") + no_route : std::string(" moe_w4a4=declined (") + plan.refusal + ")";
+    return options.prompt_moe_w4a4_receipt;
+}
 // The resolved prefill/decode arithmetic pair. Without --prefill-numerical-profile the prefill
 // runs the decode profile, so every existing route keeps its single-profile behaviour.
 inline strix::NumericalProfilePair numerical_profile_pair(const Options& options) noexcept {
@@ -1013,7 +1268,12 @@ inline strix::NumericalProfilePair numerical_profile_pair(const Options& options
     return {prefill, options.numerical_profile,
         (strix::numerical_profile_fast_prefill(prefill) ? (options.prefill_fast_components.value_or(strix::kFastPrefillAll) |
             (options.prefill_moe_route_bf16 ? strix::kFastPrefillMoeRouteBF16 : 0U)) : 0U) |
-        (options.prompt_moe_wmma ? strix::kFastPrefillMoeKQuant : 0U)};
+        capability_prompt_components(options) |
+        // The W4A4 body needs the route it rides in the same set (fast_prefill_moe_w4a4_admitted).
+        (options.prompt_moe_wmma || (strix::numerical_profile_fast_prefill(prefill) &&
+            (options.prefill_fast_components.value_or(strix::kFastPrefillAll) & strix::kFastPrefillMoe) != 0U)
+            ? prompt_moe_w4a4_components(options) : 0U) |
+        (options.capability_prompt_f16 & strix::kFastPrefillCapWmma)};
 }
 
 // A split pair is admitted only where the code runs it: the tiled known-prefix prefill
@@ -1040,6 +1300,9 @@ inline void validate_prefill_numerical_profile_cli(const Options& options) {
     if (governed_mtp && (pair.fast_components & strix::kFastPrefillHc) &&
         (option_mask & strix::prefill_option_bit(strix::PrefillOption::hc_output_wmma)))
         throw std::invalid_argument("MTP fast HC output WMMA is unqualified; use --prefill-disable hc_output_wmma");
+    if (governed_mtp && (pair.fast_components & strix::kFastPrefillQsa) &&
+        (option_mask & strix::prefill_option_bit(strix::PrefillOption::qsa_attend_tr8)))
+        throw std::invalid_argument("MTP QSA TR=8 attend is unqualified; use --prefill-disable qsa_attend_tr8");
     if (governed_mtp && strix::index_wmma_unqualified_route(option_mask, pair.fast_components))
         throw std::invalid_argument((option_mask & strix::prefill_option_bit(strix::PrefillOption::index_score_wmma)) ?
             "MTP index score WMMA is unqualified; use --prefill-disable index_proj_wmma,index_score_wmma" :
@@ -1065,7 +1328,7 @@ inline void validate_resolved_prefix_roundtrip(const Options& options) {
 
 // New organizations overlay the resolved base; the base's qualification does
 // not qualify the overlay. Manual/fallback modes must supply prerequisites.
-inline void validate_resolved_q8_projection_organization(const Options& options) {
+inline void validate_resolved_q8_weight_projection_organization(const Options& options) {
     if (options.wave8_q8_gdn_output && !options.virtual_q8_gdn_output)
         throw std::invalid_argument("wave8 Q8 GDN output requires virtual Q8 GDN output");
     if (options.prefetch_q8_lm_head && !options.virtual_q8_lm_head)
@@ -1269,7 +1532,7 @@ inline void validate_resolved_teacher_forced_score(const Options& options, std::
         !o.session_management_requested && o.prefix_cache_dir.empty() && o.prefix_cache_then_prompts.empty() &&
         o.serving_prefix_files.empty() && !o.rtx_state_import && !o.prefix_cache_roundtrip &&
         o.mtp.sample_repeats==1U && (o.http_batch ? o.rotary.mode()!=RotaryMode::yarn : qualified_rotary);
-    const char* explicit_on=std::getenv("STRIX_QSA_MTP_POOL");
+    const char* explicit_on=::strix::levers::raw("STRIX_QSA_MTP_POOL");
     if (!qualified_cli && !qualified_http && !o.qsa_mtp_pool_explicit_opt_in &&
         !(explicit_on && std::string_view(explicit_on)=="1"))
         return "unqualified-route-requires-STRIX_QSA_MTP_POOL=1";
@@ -1300,7 +1563,7 @@ inline void validate_resolved_teacher_forced_score(const Options& options, std::
     static constexpr std::string_view skip[]{"--prompt-ids", "--seqs-file", "--json", "--qual-dump", "--session-dump",
         "--state-out", "--logprob-token", "--chat-logits", "--http-api-key-file", "--http-bind", "--http-model-id",
         "--http-max-connections", "--http-max-queue", "--http-sse-keepalive", "--http-sse-progress-interval",
-        "--http-stream-receipts", "--mtp-ngram-draft", "--mtp-copy-wide-rows"};
+        "--http-stream-receipts", "--mtp-ngram-draft", "--mtp-copy-wide-rows", "--image-rows", "--vision"};
     for (const auto s : skip) if (s == name) return false;
     return true;
 }
@@ -1379,8 +1642,27 @@ inline std::string http_batch_incompatibility(const Options& o) {
         return "missing prefix windows, draft chain or rows 2,4,8";
     return {};
 }
+[[nodiscard]] inline bool resident_pair_requested(const Options& o) {
+    return o.pair_form && deploy::resident::split_state(*o.pair_form);
+}
+
+[[nodiscard]] inline bool resident_layer_pair(const Options& o) {
+    return o.pair_form == deploy::resident::Form::layer_pair_serve;
+}
+
 inline void resolve_http_route(Options& o) {
     if (!o.http_serve) return;
+    if (resident_pair_requested(o)) {
+        if (o.http_batch_cap > 1 || o.http_build_slots_at_admission)
+            throw std::invalid_argument("layer-pair-serve supports one HTTP slot");
+        if (o.http_sampling && *o.http_sampling != "greedy" && *o.http_sampling != "reject")
+            throw std::invalid_argument("layer-pair-serve serves greedy requests");
+        o.http_batch = 0;
+        o.http_slot_reason = "resident pair C1";
+        o.http_sampling_policy = o.http_sampling == "greedy" ? "greedy" : "reject";
+        o.http_constraints = o.http_thinking_budget = o.http_logprobs = o.http_logit_transforms = false;
+        return;
+    }
     o.http_slot_reason = http_batch_incompatibility(o);
     if (o.http_batch_explicit && !o.http_batch_cap) {
         o.http_batch = 0;
@@ -1429,8 +1711,10 @@ inline void resolve_http_route(Options& o) {
 [[nodiscard]] inline bool serve_route_cohort(const Options& o) noexcept {
     if (o.serve_route == "cohort") return true;
     if (o.serve_route != "auto") return false;
+    // --vision: auto keeps image requests on the private batch route (per-slot image scopes, MtpBatchRunner);
+    // --serve-route cohort serves them too (per-lane scopes, HipMtpCohortBackend).
     return o.http_serve && o.http_batch && !o.session_live_control && !o.session_management_requested &&
-           !o.http_build_slots_at_admission;
+           !o.http_build_slots_at_admission && o.vision_projector.empty();
 }
 
 // HTTP serving runs the tiled MTP route after one calibration replay.
@@ -1452,16 +1736,11 @@ inline void validate_http_serve(const Options& o, bool defer_prefill = false) {
     }
     if (o.rtx_state_import_decode_threads > 64U) throw std::invalid_argument("--rtx-state-import-decode-threads is 0..64");
     if (!o.http_serve) return;
-    // The HTTP cohort decides drafted rows by coupled acceptance (a seed keeps one stream whatever the draft schedule).
-    // The command line uses the same default; an explicit rejection override is refused on the server.
-    if (o.mtp.sampler_options.acceptance == SampledAcceptance::rejection)
-        throw std::invalid_argument("STRIX_MTP_SAMPLED_ACCEPT=rejection is refused with --http-serve: the server decides "
-            "drafted rows by coupled acceptance so that a seed gives one token stream");
-    const char* pair = std::getenv("STRIX_QWEN_PF_PIPE");
+    const char* pair = ::strix::levers::raw("STRIX_QWEN_PF_PIPE");
     if ((pair && std::string_view(pair) == "1") ||
         (o.deployment_spec && deploy::staged_topology(o.deployment_spec->topology)))
         throw std::invalid_argument("Qwen pipeline is a CLI prefill/handoff route; HTTP pipeline is unavailable");
-    if ((!defer_prefill && !mtp_tiled_prompt(o)) || !o.mtp.enabled || !o.mtp.golden_dump.empty() || o.mtp.metadata_only)
+    if (!resident_pair_requested(o) && ((!defer_prefill && !mtp_tiled_prompt(o)) || !o.mtp.enabled || !o.mtp.golden_dump.empty() || o.mtp.metadata_only))
         throw std::invalid_argument("--http-serve requires the tiled MTP route (--mtp with a calibration golden, "
             "--known-prefix-window --known-prefix-full-rows --known-prefix-prefill-rows T)");
     if (o.http_port > 65535U || o.http_bind.empty() || o.http_model_id.empty() || !o.http_default_max_tokens ||
@@ -1519,14 +1798,14 @@ inline void apply_default_known_prefill_tail_rows(Options& options, const char* 
     // T = 8192). The ladder (T blocks, then the largest tail that fits, then < 16 serial rows; with bit 4 balanced blocks
     // and no tails) is the same on the pf cursor and the tiled MTP prompt. Not with anything that can start the prompt
     // elsewhere or run other prompts (serving, cohorts, prefix caches / imports, wide copy cycles, lookup).
-    if (const char* v = (schedule ? schedule : std::getenv("STRIX_QPF2K_SCHED")); !strix::qpf2k::suppressed(strix::qpf2k::Item::sched) && v && (std::strtoul(v, nullptr, 0) & 8UL) != 0UL &&
+    if (const char* v = (schedule ? schedule : ::strix::qpf2k::raw("STRIX_QPF2K_SCHED")); !strix::qpf2k::suppressed(strix::qpf2k::Item::sched) && v && (std::strtoul(v, nullptr, 0) & 8UL) != 0UL &&
         !options.tokens.empty() && !options.session_options_requested && options.session_save.empty() && options.session_load.empty() &&
         options.session_then_prompt.empty() && options.session_logits.empty() && !options.session_live_control &&
         !options.session_validate_only && !options.session_first_generate &&
         !options.http_serve && options.mtp.cohort.empty() && options.serving_prefix_files.empty() &&
         options.mtp.copy_wide_rows.empty() && !options.prefix_cache_roundtrip && !options.prefix_cache_host_bytes &&
         options.prefix_cache_dir.empty() && !options.prefix_cache_block_rows && options.prefix_cache_then_prompts.empty() &&
-        !options.rtx_state_import && !options.prompt_lookup && !std::getenv("STRIX_RTX_EXPORT_STATE") && !std::getenv("STRIX_MTP_TILED_START") && !std::getenv("STRIX_MTP_WIDE_COST")) {
+        !options.rtx_state_import && !options.prompt_lookup && !::strix::levers::raw("STRIX_RTX_EXPORT_STATE") && !::strix::levers::raw("STRIX_MTP_TILED_START") && !::strix::levers::raw("STRIX_MTP_WIDE_COST")) {
         // Balanced blocks (bit 16) and merged tails (bit 4) apply only where both drivers apply them: terminal-row
         // output, no all-rows heads (the defaults path already excludes teacher forcing and state-only).
         const auto bits = std::strtoul(v, nullptr, 0);
@@ -1606,12 +1885,13 @@ inline void validate_known_prefill_options(const Options& options) {
         (!options.automatic_prefill && (!options.known_prefill_workspace_explicit || !options.known_prefill_metadata_explicit ||
         !options.known_prefill_uma_explicit || !options.known_prefill_headroom_explicit)) ||
         !options.known_prefill_workspace_budget || options.known_prefill_metadata_budget < 2U || !options.known_prefill_uma_budget)
-        throw std::invalid_argument("known prefill requires explicit T16..16384, window, all budgets/headroom and no small-row or lookup selector");
+        throw std::invalid_argument("known prefill requires explicit T" + strix::known_prefill_rows_range() +
+            ", window, all budgets/headroom and no small-row or lookup selector");
     if (options.known_prefix_output_policy == strix::KnownWindowOutputPolicy::state_only && options.generate_tokens)
         throw std::invalid_argument("tiled state-only prefill cannot generate without a terminal output frontier");
     // STRIX_QPF2K_SCHED bits 4/16 (merged / balanced blocks) are bitwise only where a dense row's form does not depend on its
     // launch's row count: the dense8 component picks G64 or dense A8 by launch size (hip_dense_f16_wmma.hpp launch_prefill).
-    if (const char* v = std::getenv("STRIX_QPF2K_SCHED"); !strix::qpf2k::suppressed(strix::qpf2k::Item::sched) && v && (std::strtoul(v, nullptr, 0) & 20UL) != 0UL &&
+    if (const char* v = ::strix::qpf2k::raw("STRIX_QPF2K_SCHED"); !strix::qpf2k::suppressed(strix::qpf2k::Item::sched) && v && (std::strtoul(v, nullptr, 0) & 20UL) != 0UL &&
         (numerical_profile_pair(options).fast_components & strix::kFastPrefillDense8) != 0U)
         throw std::invalid_argument("STRIX_QPF2K_SCHED bits 4/16 (merged / balanced prefill blocks) exclude the dense8 prefill component");
     if (!options.known_prefix_tail_rows.empty() && (options.known_prefix_tail_rows.front() >= options.known_prefix_prefill_rows ||
@@ -1647,7 +1927,7 @@ inline void validate_resolved_known_prefix_window(const Options& options) {
     if (options.known_prefix_expert_union && !exact_prefix_union && (!options.q4k_a8g32_gate_up ||
         !options.grouped_exact_q51_down || !options.q51_slot_parallel_down || !options.deferred_moe_status))
         throw std::invalid_argument("known-prefix expert union requires resolved A8/grouped Q5_1/slot-parallel/D1");
-    if ((!options.generate_tokens && !(options.known_prefix_prefill_rows &&
+    if ((!options.generate_tokens && !resident_layer_pair(options) && !(options.known_prefix_prefill_rows &&
           options.known_prefix_output_policy == strix::KnownWindowOutputPolicy::state_only)) ||
         options.execution.mode != strix::DecodeExecutionMode::eager ||
         options.execution.integer_head != strix::DecodeIntegerHead::none || options.gpu_greedy_token ||
@@ -1768,28 +2048,56 @@ inline void validate_resolved_qsa_hierarchical_selection(const Options& options)
 // kv-int8-tok-v1 is admitted on the routes whose KV writers and readers implement it and
 // were checked with it: eager C1 decode (including the automatic v5 organization), the
 // known-prefix windows and tiled prefill, teacher-forced scoring and prefix-accepting MTP
-// windows. Everything else is rejected.
+// windows. The served routes take the same writers and readers: the cohort / multi-slot decode
+// (indexed_attention_known_window_cohort_launch: qsa2_store_int8_kernel + attend<Int8>, and the
+// per-session enqueue_qsa_known_rows), serving prefill (the known-window producer), cohort MTP
+// windows and the prefix state cache (whole rows sized by the layout; the cache family binds the KV
+// precision). Each slot's KV is sized by the same layout (10,400 instead of 20,480 B per token), so
+// the slot fit admits about twice the contexts. Everything else is rejected.
+// The route this run takes without int8 KV readers, or empty when every route it takes reads kv-int8-tok-v1. The
+// validator refuses an int8 request on such a route; the TURBO tier default keeps BF16 there and names it.
+inline std::string_view attention_kv_int8_route_refusal(const Options& options) {
+    if (options.execution.mode != strix::DecodeExecutionMode::eager) return "graph decode";
+    if (options.execution.integer_head != strix::DecodeIntegerHead::none) return "integer head";
+    if (options.gpu_greedy_token) return "GPU greedy token";
+    if (options.prefix_cache_roundtrip) return "prefix-cache roundtrip";
+    if (options.prompt_lookup) return "prompt lookup";
+    if (!options.serving_prefix_files.empty()) return "serving prefix files";
+    if (options.qsa_gqa_heads_per_block != 1 || options.qsa_hierarchical_selection) return "QSA GQA/hierarchical selection";
+    if (!options.reference_path.empty() || !options.raw_recording_path.empty()) return "RAW/reference recording";
+    if (!options.offline_tuning_cache_path.empty() || !options.offline_compile_provenance_path.empty()) return "offline tuning";
+    return {};
+}
 inline void validate_resolved_attention_kv_storage(const Options& options) {
     if (options.attention_kv_storage == strix::AttentionKvStorage::bf16) return;
     if (options.attention_kv_storage != strix::AttentionKvStorage::int8_token)
         throw std::invalid_argument("attention KV storage must be bf16 or kv-int8-tok-v1");
-    if (options.execution.mode != strix::DecodeExecutionMode::eager ||
-        options.execution.integer_head != strix::DecodeIntegerHead::none || options.gpu_greedy_token || options.prefix_cache_roundtrip ||
-        options.prompt_lookup || !options.serving_prefix_files.empty() || options.serving_concurrency != 1 ||
-        options.serving_tensor_cohort_rows != 1 || options.serving_prefill_rows ||
-        options.qsa_gqa_heads_per_block != 1 || options.qsa_hierarchical_selection ||
-        !options.reference_path.empty() || !options.raw_recording_path.empty() ||
-        !options.offline_tuning_cache_path.empty() || !options.offline_compile_provenance_path.empty())
-        throw std::invalid_argument("kv-int8-tok-v1 requires eager C1 decode, known-prefix windows/prefill or MTP windows "
-            "without graph/integer head, GPU greedy, prefix cache, prompt lookup, serving, QSA GQA/hierarchical, "
-            "RAW/reference or offline tuning");
+    if (!attention_kv_int8_route_refusal(options).empty())
+        throw std::invalid_argument("kv-int8-tok-v1 requires eager decode, known-prefix windows/prefill, MTP windows or "
+            "serving without graph/integer head, GPU greedy, prefix-cache roundtrip, prompt lookup, serving prefix files, "
+            "QSA GQA/hierarchical, RAW/reference or offline tuning");
     // The fast prefill QSA component reads BF16 keys and values; its identity would not describe an int8 cache.
-    // STRIX_QSA_FAST_INT8=1 (opt-in) gives the fast prefill QSA kernels int8 loaders (identity: fp16_rne of the
-    // dequantized value); without it the component reads BF16 keys and values and is rejected.
-    if ((numerical_profile_pair(options).fast_components & strix::kFastPrefillQsa) != 0U && !strix::qsa_fast_int8_enabled())
+    // The int8 loaders of the fast prefill QSA kernels (identity: fp16_rne of the dequantized value) run with
+    // STRIX_QSA_FAST_INT8=1 or under the TURBO int8 tier default (options.qsa_fast_int8); otherwise it is rejected.
+    if ((numerical_profile_pair(options).fast_components & strix::kFastPrefillQsa) != 0U && !options.qsa_fast_int8)
         throw std::invalid_argument("kv-int8-tok-v1 cannot run with the fast prefill QSA component (STRIX_QSA_FAST_INT8=1 admits it)");
-    if (!options.mtp.cohort.empty() || prefix_state_cache_requested(options) || options.http_serve)
-        throw std::invalid_argument("kv-int8-tok-v1 is not admitted with cohort windows, the prefix state cache or HTTP serving");
+}
+// The run's KV precision for a tier: --kv when given (EXACT refuses non-native), else the tier policy (kTurboKv, data in
+// the shared KV form table: TURBO reads kv-int8-tok-v1 once the table names it; EXACT and FAST BF16). A TURBO int8
+// default on a route without int8 readers keeps BF16 and the receipt names the route. The product-profile resolver
+// reads the same function before the KV is stored.
+inline strix::session::kv_precision::Resolution qwen_tier_kv(const Options& options, strix::profile::Name tier,
+    strix::session::kv_precision::TierDefault policy = strix::qwen::profile::kTurboKv) {
+    namespace kvp = strix::session::kv_precision;
+    auto kv = kvp::resolve(tier, options.kv_request, strix::qwen::profile::kKvCaps, policy);
+    kvp::decline_tier_default(kv, attention_kv_int8_route_refusal(options), strix::qwen::profile::kKvCaps);
+    return kv;
+}
+// The fast prefill QSA kernels read an int8 cache through their int8 loaders with STRIX_QSA_FAST_INT8=1, or when the
+// TURBO tier picked the int8 KV (that tier takes the int8 fast prefill attention with it).
+inline bool qwen_qsa_fast_int8(const strix::session::kv_precision::Resolution& kv) {
+    return strix::qsa_fast_int8_enabled() || (kv.precision == strix::session::kv_precision::Precision::int8 &&
+        kv.source == strix::session::kv_precision::Source::tier);
 }
 
 inline void validate_resolved_gdn_recurrent_storage(const Options& options) {
@@ -1881,6 +2189,7 @@ inline void apply_mtp_copy_wide_default(Options& o, bool serve_switch) {
 [[nodiscard]] inline std::vector<std::uint32_t> mtp_wide_copy_rows_effective(const Options& o,
     bool serve_switch=strix::envcfg::flag("STRIX_MTP_SERVE_WIDE",true)) {
     if(!o.mtp.enabled || !o.mtp.ngram_copy_edit || o.mtp.copy_wide_rows.empty()) return {};
+    if(o.mtp.draft_chain && !mtp_sampling(o.mtp) && spec::configured_mtp_depth_policy().fixed()) return {};
     if(o.http_serve && !serve_switch) return {};
     return o.mtp.copy_wide_rows;
 }
@@ -1892,6 +2201,12 @@ inline void validate_mtp_cli(const Options& o,bool resolved=false) {
     const bool tiled=mtp_tiled_prompt(o) || http_prefill_pending(o) ||
         (!resolved && o.mtp_native_bundle && !o.known_prefix_window); // the automatic prompt route tiles it
     if(!m.enabled){if(m.supplied)throw std::invalid_argument("MTP parameters require --mtp");return;}
+    // A fixed depth refuses the draft readback diagnostics here (CLI and HTTP startup) for every run whose
+    // cycles can be greedy; a sampled CLI run keeps the adaptive chain, so its diagnostics stay admitted.
+    if(o.http_serve || !mtp_sampling(o.mtp)) spec::validate_configured_mtp_depth_policy();
+    else (void)spec::configured_mtp_depth_policy();
+    (void)spec::mtp_resident_window_enabled();
+    (void)spec::mtp_window_graph_enabled();
     if(o.execution.mode!=DecodeExecutionMode::eager || o.execution.integer_head!=DecodeIntegerHead::none ||
        o.prepared_eager || o.moe_shared_overlap || o.moe_token_cost_policy || o.gdn_islands || o.gpu_greedy_token ||
        o.prefix_cache_roundtrip || o.prompt_lookup || (o.known_prefix_window && !tiled) || !o.serving_prefix_files.empty() ||
@@ -1947,8 +2262,16 @@ inline void validate_mtp_cli(const Options& o,bool resolved=false) {
         throw std::invalid_argument("MTP window QSA rows and prefix acceptance require an actual target window");
     if((!m.draft_vocab.empty() || m.draft_context_vocab || m.draft_exact || m.draft_q4) && !m.draft_chain)
         throw std::invalid_argument("MTP draft vocabulary options require --mtp-draft-chain");
-    if(m.ngram_draft && (!m.draft_chain || !m.window_rows || !m.window_prefix || m.sample_options || m.metadata_only || !m.cohort.empty()))
-        throw std::invalid_argument("--mtp-ngram-draft requires --mtp-draft-chain, prefix target windows, greedy selection and one request");
+    if(m.ngram_draft && (!m.draft_chain || !m.window_rows || !m.window_prefix || !mtp_history_sampling_admissible(m) ||
+       m.metadata_only || !m.cohort.empty()))
+        throw std::invalid_argument("--mtp-ngram-draft requires --mtp-draft-chain, prefix target windows, greedy or rejection sampling, and one request");
+    if((m.ngram_lookup_first || m.confidence_cut) &&
+       (!m.draft_chain || !m.window_prefix || m.metadata_only || !mtp_history_sampling_admissible(m) ||
+        (m.confidence_cut && m.sample_options) || !m.golden_dump.empty() ||
+        o.session_mtp_fixed || o.baseline || o.rotary.mode()!=RotaryMode::native))
+        throw std::invalid_argument("MTP lookup-first requires native MTP prefix windows; confidence depth also requires greedy selection");
+    if(m.confidence_cut && m.spec_min_p>=0.0)
+        throw std::invalid_argument("--mtp-confidence-cut and --mtp-spec-min-p are mutually exclusive");
     if(!m.copy_wide_rows.empty()) {
         if(!m.ngram_copy_edit || !tiled || m.metadata_only || !m.golden_dump.empty())
             throw std::invalid_argument("--mtp-copy-wide-rows requires --mtp-ngram-draft=copy or =wide on the tiled MTP prompt, "
@@ -2148,7 +2471,7 @@ inline std::uint64_t ordinary_http_batch_slots(const Options& options) {
 // STRIX_BATCH_PROMPT_SMALL=1 opts in (HTTP batch runners and CLI cohorts). Default off: under several queued long
 // prompts tail-size units delayed first tokens (TTFT p50 +37 % at 4, +60 % at 8 concurrent 8.5K prompts).
 inline bool batch_prompt_small(const Options&) {
-    const char* value = std::getenv("STRIX_BATCH_PROMPT_SMALL");
+    const char* value = ::strix::levers::raw("STRIX_BATCH_PROMPT_SMALL");
     return value && value[0] == '1';
 }
 // Cache controls own storage policy, never numerical routing or tail selection.
@@ -2159,7 +2482,7 @@ inline unsigned prefix_batch_cert_execution_mode(const Options& o) {
 // Match the upstream tiled route, including plain CLI, and final-only diagnostics.
 inline bool cache_startup_observer_required(const Options& o, bool import_export, bool prompt_digest) {
     return cache_observer_required(o.known_prefix_prefill_rows && o.known_prefix_window,
-        import_export, prompt_digest || std::getenv("STRIX_FINAL_STATE_DIGEST"));
+        import_export, prompt_digest || ::strix::levers::raw("STRIX_FINAL_STATE_DIGEST"));
 }
 inline bool automatic_cache_work(const Options& o) {
     const auto& a=*o.cache_activation;
@@ -2266,12 +2589,14 @@ inline std::vector<std::uint64_t> read_teacher_logits_rows(std::istream& input) 
 inline std::span<const strix::serve::config_file::Option> hip_serve_config_options() {
     using strix::serve::config_file::Kind;
     static constexpr strix::serve::config_file::Option table[] = {
-        {"context", "--context", Kind::value}, {"deploy", "--deploy", Kind::value},
+        {"context", "--context", Kind::value}, {"deploy", "--deploy", Kind::value}, {"pair_form", "--pair-form", Kind::value},
+        {"residency", "--residency", Kind::value},
         {"mtp_bundle", "--mtp-bundle", Kind::path}, {"release_manifest", "--release-manifest", Kind::path},
         {"model_retained_budget", "--model-retained-budget", Kind::value}, {"model_setup_peak_budget", "--model-setup-peak-budget", Kind::value},
         {"prefill.exact_fp16", "--prefill-exact-fp16", Kind::flag, 0, "--config"},
         {"prefill.disable", "--prefill-disable", Kind::list, ',', "--config"},
         {"http.serve", "--http-serve", Kind::flag}, {"http.port", "--http-port", Kind::value}, {"http.bind", "--http-bind", Kind::value},
+        {"http.q8_decode_layout", "--q8-decode-layout", Kind::value},
         {"http.model_id", "--http-model-id", Kind::value}, {"http.api_key_file", "--http-api-key-file", Kind::path},
         {"http.batch", "--http-batch", Kind::value}, {"http.slot_build", "--http-slot-build", Kind::value},
         {"http.max_queue", "--http-max-queue", Kind::value},
@@ -2326,16 +2651,20 @@ inline bool qwen_promotion_key_wanted(strix::profile::Name tier) {
                 return !row.promotion.empty() && (row.tier == tier || (tier == Name::turbo && row.tier == Name::fast));
             });
 }
-inline bool qwen_decode_q4_cli(const Options& o) {
+inline bool qwen_decode_q4_cli(const Options& o, bool onfly_iu4 = false) {
     const char* registry = strix::profile::environment(o.product_profile_inputs.env, "STRIX_Q6P");
     return (!registry || registry[0] != '0') && !o.http_serve && !o.deployment_spec && o.mtp.cohort.empty() && o.generate_tokens > 0U &&
         !o.baseline && o.optimization_profile == OptimizationProfile::automatic && !o.any_low_level_flag &&
-        !o.route_owned && !o.prompt_lookup && !o.teacher_forced_score && !o.numerical_profile_explicit &&
+        (!o.route_owned || (onfly_iu4 && o.mtp.enabled && !o.route_owned_beyond_mtp)) && !o.prompt_lookup &&
+        (!o.teacher_forced_score || (onfly_iu4 && !o.teacher_prompt_route && !o.known_prefix_window)) &&
+        !o.numerical_profile_explicit &&
         !o.session_options_requested && o.session_save.empty() && o.session_load.empty() && !o.rtx_state_import &&
         !prefix_state_cache_requested(o) &&
         o.dense_q6p_pack_path.empty() && o.dense_trellis_pack_path.empty() &&
         o.rotary.mode() == RotaryMode::native && o.execution.mode == DecodeExecutionMode::eager &&
-        (!o.kv_request.value || *o.kv_request.value == session::kv_precision::Precision::bf16) &&
+        // The IU4 copies replace dense weight reads only; the attention KV form (BF16 or kv-int8-tok-v1) composes with
+        // them (the joint TURBO 4-bit dense + int8 KV). The calibrated decode_q4 / q6p arms keep the native KV.
+        (onfly_iu4 || !o.kv_request.value || *o.kv_request.value == session::kv_precision::Precision::bf16) &&
         (!o.mtp.enabled || (o.mtp_native_bundle && o.mtp.draft_chain && o.mtp.window_prefix &&
             !o.mtp.metadata_only && !o.mtp.draft_exact && !mtp_sampling(o.mtp)));
 }
@@ -2387,6 +2716,9 @@ inline strix::qwen::profile::Resolution resolve_request_product_profile(const Op
     inputs.regime.promotion_execution = promotion_execution;
     auto resolution = strix::qwen::profile::resolve_requested(o.product_profile_requested, inputs);
     if (!resolution.is_turbo()) return resolution;
+    // The decode promotion rows are priced with native KV: a TURBO run on the int8 tier default takes them as an
+    // explicit --kv int8 run does (not at all).
+    if (qwen_tier_kv(o, resolution.profile).changes_output()) return resolution;
     const auto decode_execution = qwen_decode_promotion_execution(o, prompt_tokens, resolution.weights);
     if (decode_execution.empty()) return resolution;
     inputs.decode_regime = strix::profile::Regime{strix::profile::Phase::decode, prompt_tokens, 1, o.profile_device_class};
@@ -2406,6 +2738,35 @@ inline strix::qwen::profile::Resolution resolve_request_product_profile(const Op
     if (const auto* row = resolution.find("decode_q4"); row && row->value == "1")
         resolution.decode_q4_pack_identity = std::move(decode_q4_identity);
     return resolution;
+}
+
+// The server prepares the short-prompt arithmetic owners at load. Only the
+// profile-owned defaults may be withdrawn when a particular prompt is longer.
+inline bool request_prefill_default(const qwen::profile::Resolution& profile, std::string_view name) {
+    const auto* row = profile.find(name);
+    return row && strix::profile::applied(row->status) && !row->cli_override &&
+        row->value != row->lever->builtin && row->value != row->lever->off;
+}
+
+inline RequestPrefillPolicy admitted_prefill_policy(const Options& o) {
+    return {o.resolved_prefill_option_mask.value_or(0U), o.resolved_qsa_prefill_budget.value_or(0U),
+        o.prefill_moe_route_bf16 || (o.prompt_moe_components & kFastPrefillMoeKQuantRoute16) != 0U};
+}
+
+inline RequestPrefillPolicy resolve_http_prefill_policy(const Options& o, std::uint64_t prompt_tokens) {
+    auto policy = admitted_prefill_policy(o);
+    if (!o.http_serve) return policy;
+    const auto request = resolve_request_product_profile(o, prompt_tokens);
+    const auto withdrawn = [&](std::string_view name) {
+        return request_prefill_default(o.product_profile, name) && !request_prefill_default(request, name);
+    };
+    if (withdrawn("qsa_budget")) policy.qsa_budget = 0U;
+    if (withdrawn("gdn_fp16_chunk"))
+        policy.option_mask = normalize_prefill_options(policy.option_mask & ~prefill_option_bit(PrefillOption::gdn_fp16_chunk));
+    if (withdrawn("moe_route_bf16") && !o.prompt_moe_wmma_bf16) policy.moe_route_bf16 = false;
+    if (qwen_lever::prompt_moe_wmma_request_withdrawn(o.prompt_moe_wmma_auto_selected, prompt_tokens))
+        policy.moe_kquant_wmma = false;
+    return policy;
 }
 
 // EXACT (--profile exact) runs the dense-a8 reference prefill: the product profile's prefill_f16wmma row resolved
@@ -2432,6 +2793,21 @@ inline qwen_lever::Tier lever_tier(strix::profile::Name tier) noexcept {
     return qwen_lever::Tier::fast;
 }
 
+// Peek only after the server config has expanded. Later CLI flags take precedence.
+[[nodiscard]] inline std::optional<deploy::resident::Form> pair_form_option(int argc, char* const* argv) {
+    std::optional<deploy::resident::Form> form;
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg != "--pair-form" && !arg.starts_with("--pair-form=")) continue;
+        const auto value = arg == "--pair-form" ?
+            (i + 1 < argc ? std::string_view(argv[++i]) : std::string_view{}) : arg.substr(12);
+        deploy::resident::Request request;
+        deploy::resident::apply_field(request, "--pair-form", value);
+        form = request.form;
+    }
+    return form;
+}
+
 inline Options parse_options(
     int argc,
     char** argv, bool defer_qpf2k_defaults = false, std::string bundle_path = {},
@@ -2445,6 +2821,7 @@ inline Options parse_options(
             return parse_options(static_cast<int>(pointers.size()), pointers.data(), defer_qpf2k_defaults, bundle_path, assets, device_class, device_product);
         }
     }
+    const auto pair_form = pair_form_option(argc, argv);
     // The turbo preset's model file replaces the given model before anything reads it (drafter discovery below hashes
     // argv[1]); the parse loop sees the option again, finds the file already given and keeps it.
     for (int i = 2; i < argc; ++i) {
@@ -2464,9 +2841,9 @@ inline Options parse_options(
     }
     if (argc>=2 && bundle_path.empty()) {
         std::string bundle;
-        const char* inherited_yarn=std::getenv("STRIX_QWEN_ROPE_YARN");
+        const char* inherited_yarn=::strix::levers::raw("STRIX_QWEN_ROPE_YARN");
         bool explicit_mtp=false, yarn=inherited_yarn && std::string_view(inherited_yarn)!="off";
-        const char* inherited_baseline=std::getenv("STRIX_BASELINE");
+        const char* inherited_baseline=::strix::levers::raw("STRIX_BASELINE");
         bool baseline=inherited_baseline && std::string_view(inherited_baseline)=="1";
         std::vector<std::string> expanded;
         // The plain production command: MODEL, prompt tokens, a generation budget and nothing that owns a route.
@@ -2474,12 +2851,19 @@ inline Options parse_options(
         std::size_t prompt_tokens=0, leading_tokens=0;
         std::string prompt_ids_path;
         std::uint64_t generate=0;
+        const auto* acceptance=envcfg::lookup_unrecorded("STRIX_MTP_SAMPLED_ACCEPT");
         for (int i=0;i<argc;++i) {
             const std::string arg=argv[i];
             const auto eq=arg.find('=');
             const auto flag=std::string_view(arg).substr(0,eq);
             const bool sample_flag=serve::SamplingCli::matches(flag) || flag=="--mtp-sample-speculation";
+            const bool draft_policy_flag=mtp_native_history_option(arg,acceptance) || arg.starts_with("--mtp-confidence-cut=");
             if (strix::session::speculation_opt_out_argument(arg)) {no_mtp=true;continue;}
+            if (i >= 2 && (flag == "--pair-form")) {
+                expanded.push_back(arg);
+                if (eq == std::string::npos) expanded.emplace_back(argv[++i]);
+                continue;
+            }
             if (i>=2) {
                 if (value_next) {
                     value_next=false;
@@ -2496,7 +2880,7 @@ inline Options parse_options(
                 else if (arg.starts_with("--")) {
                     leading=false;
                     http_serve |= arg=="--http-serve";
-                    plain &= sample_flag || arg.starts_with("--context=") || arg=="--unqualified-context" ||
+                    plain &= sample_flag || draft_policy_flag || arg.starts_with("--context=") || arg=="--unqualified-context" ||
                         strix::session::speculation_neutral_inline_option(arg) || strix::onfly_i4::weight_format_inline_option(arg) ||
                         arg=="--print-effective-config" || arg=="--mtp-bundle" || arg.starts_with("--mtp-bundle=");
                 } else {
@@ -2513,7 +2897,7 @@ inline Options parse_options(
                 if (bundle.empty()) throw std::invalid_argument("--mtp-bundle requires FILE");
                 continue;
             }
-            explicit_mtp |= !sample_flag && (arg=="--mtp" || arg.starts_with("--mtp-"));
+            explicit_mtp |= !sample_flag && !draft_policy_flag && (arg=="--mtp" || arg.starts_with("--mtp-"));
             if (arg=="--baseline") baseline=true;
             if (arg=="--rope-yarn" && i+1<argc) yarn=std::string_view(argv[i+1])!="off";
             if (arg.starts_with("--rope-yarn=")) yarn=arg.substr(12)!="off";
@@ -2528,11 +2912,14 @@ inline Options parse_options(
         }
         yarn &= !baseline;
         if (!bundle.empty() && explicit_mtp) throw std::invalid_argument("explicit MTP flags and bundle are mutually exclusive");
-        const char* env=std::getenv("STRIX_QWEN_YARN_MTP");
+        const char* env=::strix::levers::raw("STRIX_QWEN_YARN_MTP");
         // Shared default resolution; this engine declares an exact, faster path that needs a drafter bundle.
         constexpr strix::session::SpeculationCapability capability{"qwen",true,true,true,true};
         strix::session::SpeculationRequest speculation;
-        speculation.cli_opt_out=no_mtp;
+        const bool pair_owns_route = pair_form && deploy::resident::split_state(*pair_form);
+        if (pair_owns_route && (explicit_mtp || !bundle.empty()))
+            throw std::invalid_argument("resident pair currently requires target-only generation");
+        speculation.cli_opt_out=no_mtp || pair_owns_route;
         speculation.environment=std::getenv(strix::session::speculation_environment);
         speculation.baseline=baseline;
         speculation.explicit_speculation=explicit_mtp || !bundle.empty();
@@ -2548,7 +2935,7 @@ inline Options parse_options(
         std::vector<std::string> rejected_drafters;
         std::optional<strix::session::DrafterDiscovery> profile_drafter;
         // The YaRN route keeps its own contract: only an explicit or adjacent bundle selects MTP there.
-        if (bundle.empty() && !bundle_json_present && !explicit_mtp && !no_mtp && !yarn) {
+        if (bundle.empty() && !bundle_json_present && !explicit_mtp && !speculation.cli_opt_out && !yarn) {
             // Placement alone does not bind a draft: the model must declare the draft's target identity.
             const std::filesystem::path model_path(argv[1]);
             const auto candidates=strix::session::mtp_drafter_candidates(model_path,strix::session::mtp_target_shape(model_path),&rejected_drafters);
@@ -2590,6 +2977,7 @@ inline Options parse_options(
                     inputs.target_sha256=model_content_identity_hex(target.file_sha256);
                     inputs.target_content=model_content_identity_hex(target.content_identity);
                     if (std::filesystem::is_directory(directory/"draft-vocab")) inputs.vocabulary_dir=directory/"draft-vocab";
+                    inputs.served=http_serve;
                     profile_bundle=profile_mtp_bundle_arguments(*find_mtp_draft_profile(profile_drafter->name),inputs);
                     bundle=(directory/("mtp-profile-"+profile_drafter->name+".bundle")).string();
                     profile_bundle_made=true;
@@ -2653,11 +3041,11 @@ inline Options parse_options(
         throw std::invalid_argument(
             "usage: strix-hip-decode-token MODEL.gguf [TOKEN_ID ...] "
             "[--mtp-bundle FILE] "
-            "[--mtp --mtp-sidecar FILE --mtp-sidecar-sha256 HEX (--mtp-golden FILE --mtp-golden-sha256 HEX | --mtp-golden-dump FILE) [--mtp-window-expert-union --mtp-window-expert-union-bytes N] [--mtp-window-hyper-mix] [--mtp-window-qsa-rows] [--mtp-window-prefix] [--mtp-draft-chain [--mtp-draft-vocab FILE[,FILE...]|auto:DIR] [--mtp-draft-context-vocab N] [--mtp-draft-exact] [--mtp-draft-q4] [--mtp-ngram-draft[=on|off|auto|ctx|copy|wide]]] [--mtp-draft-profile base|distill-d|distill-g] (explicit source/conversion/cast/budget options required)] "
+            "[--mtp --mtp-sidecar FILE --mtp-sidecar-sha256 HEX (--mtp-golden FILE --mtp-golden-sha256 HEX | --mtp-golden-dump FILE) [--mtp-window-expert-union --mtp-window-expert-union-bytes N] [--mtp-window-hyper-mix] [--mtp-window-qsa-rows] [--mtp-window-prefix] [--mtp-draft-chain [--mtp-draft-vocab FILE[,FILE...]|auto:DIR] [--mtp-draft-context-vocab N] [--mtp-draft-exact] [--mtp-draft-q4] [--mtp-ngram-draft[=on|off|auto|ctx|copy|wide|first]] [--mtp-confidence-cut=P]] [--mtp-draft-profile base|distill-d|distill-g] (explicit source/conversion/cast/budget options required)] "
             "[--profile exact|fast|turbo] [--allow-pending] [--optimization-profile auto|manual] [--prefill-moe-route-bf16 on|off] [--baseline] [--print-effective-config] [--prefill-exact-fp16] [--prefill-disable NAME[,NAME...]] [--config FILE] [--execution-inventory] [--host-dispatch-telemetry] [--execution-telemetry-trace] [--device-queue-trace] "
             "[--numerical-profile exact-v5|hc-splitk-f32-v1|q51-a8-down-v1|hc-splitk-f32+q51-a8-down-v1|q51-q80-a8-down-v1|hc-splitk-f32+q51-q80-a8-down-v1|hc-splitk-f32+q51-q80-a8-down+q5k-a8-gateup-v1|hc-deferred-norm-f32+q51-q80-a8-down-v1|hc-deferred-norm-f32+q51-q80-a8-down+q5k-a8-gateup-v1|hc-splitk-f32+q51-q80-a8-down+q5k-a8-gateup+dense-a8-v1|hc-deferred-norm-f32+q51-q80-a8-down+q5k-a8-gateup+dense-a8-v1] [--prefill-numerical-profile NAME] "
             "[--teacher-forced-score[=prompt] --generate 1 [--teacher-logits-file PATH [--teacher-logits-rows PATH]]] [--dense-q6p-pack PATH] [--dense-trellis-pack PATH] "
-            "[--gpu-greedy-token] [--logprob-token ID ...] [--offline-tuning-cache FILE [--offline-compile-provenance FILE]] [--gdn-recurrent-layout baseline|stride32|stride33|transposed] [--gdn-recurrent-storage key-value|value-key] [--kv native|bf16|int8 (= legacy --attention-kv-storage bf16|kv-int8-tok-v1)] [--known-prefix-window --known-prefix-rows 2|4|8 --known-prefix-expert-union] [--known-window-router-rows] [--known-prefix-prefill-rows 16..16384 --known-prefix-workspace-budget-bytes N --known-prefix-host-metadata-budget-bytes N --known-prefix-uma-budget-bytes N --known-prefix-host-headroom-bytes N] [--prompt-lookup [--prompt-lookup-depth 0|1|2 | --prompt-lookup-adaptive] [--prompt-lookup-snapshot occupied-kv-v1 --prompt-lookup-snapshot-bytes N]] [--serve-prefix-u32le FILE ... --serve-concurrency 1|2|4 [--serve-tensor-cohort-rows 2|4 | --serve-prefill-rows 2|4|8|16..2048 --serve-prefill-workspace-budget-bytes N --serve-prefill-host-metadata-budget-bytes N] --serve-memory-budget-bytes N --serve-request-budget-bytes N --serve-headroom-bytes N] [--gdn-islands] [--qsa-hierarchical-selection] [--qsa-gqa-heads-per-block 1|2|4] [--prepared-eager] [--moe-shared-overlap [--moe-token-cost-policy]] [--moe-overlap-arena-budget-bytes N] [--batched-moe-activation] [--validation-final-state DIR] [--validation-final-state-max-bytes N] [--reference FILE] [--max-logit-error X] "
+            "[--gpu-greedy-token] [--logprob-token ID ...] [--offline-tuning-cache FILE [--offline-compile-provenance FILE]] [--gdn-recurrent-layout baseline|stride32|stride33|transposed] [--gdn-recurrent-storage key-value|value-key] [--kv native|bf16|int8 (= legacy --attention-kv-storage bf16|kv-int8-tok-v1)] [--known-prefix-window --known-prefix-rows 2|4|8 --known-prefix-expert-union] [--known-window-router-rows] [--known-prefix-prefill-rows 16..32768 --known-prefix-workspace-budget-bytes N --known-prefix-host-metadata-budget-bytes N --known-prefix-uma-budget-bytes N --known-prefix-host-headroom-bytes N] [--prompt-lookup [--prompt-lookup-depth 0|1|2 | --prompt-lookup-adaptive] [--prompt-lookup-snapshot occupied-kv-v1 --prompt-lookup-snapshot-bytes N]] [--serve-prefix-u32le FILE ... --serve-concurrency 1|2|4 [--serve-tensor-cohort-rows 2|4 | --serve-prefill-rows 2|4|8|16..2048 --serve-prefill-workspace-budget-bytes N --serve-prefill-host-metadata-budget-bytes N] --serve-memory-budget-bytes N --serve-request-budget-bytes N --serve-headroom-bytes N] [--gdn-islands] [--qsa-hierarchical-selection] [--qsa-gqa-heads-per-block 1|2|4] [--prepared-eager] [--moe-shared-overlap [--moe-token-cost-policy]] [--moe-overlap-arena-budget-bytes N] [--batched-moe-activation] [--validation-final-state DIR] [--validation-final-state-max-bytes N] [--reference FILE] [--max-logit-error X] "
             "[--context N [--unqualified-context]] [--residency register|copy] [--coalesce-gap BYTES] [--model-copy-tier none|normalization|hot_nonexpert|experts --model-copy-payload-bytes N --model-retained-budget N --model-setup-peak-budget N] "
             "[--planned-ple-io] [--ple-cpu-helper-threads 1..8] [--ple-cache-rows N --ple-cache-budget-bytes N] [--ple-max-rows-per-io N] [--ple-max-inflight-ios N] "
             "[--generate N] [--eos-token TOKEN_ID] [--prefix-cache-roundtrip] "
@@ -2668,16 +3056,17 @@ inline Options parse_options(
     }
 
     Options options;
-    if (const char* value = std::getenv("STRIX_PRINT_MODEL_GRAPH")) options.print_model_graph = std::string_view(value) == "1";
-    if (const char* value = std::getenv("STRIX_PRINT_EXEC_PLAN")) options.print_plan = std::string_view(value) == "1";
+    options.pair_form = pair_form;
+    if (const char* value = ::strix::levers::raw("STRIX_PRINT_MODEL_GRAPH")) options.print_model_graph = std::string_view(value) == "1";
+    if (const char* value = ::strix::levers::raw("STRIX_PRINT_EXEC_PLAN")) options.print_plan = std::string_view(value) == "1";
     if (bundle_path!="serial-retry") options.mtp_bundle_path=std::move(bundle_path);
     if (!options.mtp_bundle_path.empty()) options.yarn_decode_source=options.mtp_bundle_path;
-    else if (yarn_bundle_serial_retry || (std::getenv("STRIX_QWEN_YARN_MTP") &&
-        std::string_view(std::getenv("STRIX_QWEN_YARN_MTP"))=="0")) options.yarn_decode_source="env";
+    else if (yarn_bundle_serial_retry || (::strix::levers::raw("STRIX_QWEN_YARN_MTP") &&
+        std::string_view(::strix::levers::raw("STRIX_QWEN_YARN_MTP"))=="0")) options.yarn_decode_source="env";
     std::optional<std::string> yarn_env, yarn_cli;
-    if (const char* value = std::getenv("STRIX_QWEN_ROPE_YARN"))
+    if (const char* value = ::strix::levers::raw("STRIX_QWEN_ROPE_YARN"))
         yarn_env = value;
-    if (const char* value = std::getenv("STRIX_BASELINE")) options.baseline = std::string_view(value) == "1";
+    if (const char* value = ::strix::levers::raw("STRIX_BASELINE")) options.baseline = std::string_view(value) == "1";
     options.model_path =
         argv[1];
     std::set<std::string_view> execution_option_names;
@@ -2702,6 +3091,15 @@ inline Options parse_options(
         }
         if (strix::qwen::profile::take_option(argc, argv, index,
                 options.product_profile_requested, options.product_profile_inputs)) continue;
+        if (argument == "--q8-decode-layout" || argument.starts_with("--q8-decode-layout=")) {
+            const auto value = equals != std::string_view::npos ? argument.substr(equals + 1U) :
+                (index + 1 < argc ? std::string_view(argv[++index]) : std::string_view{});
+            if (value.empty()) throw std::invalid_argument("--q8-decode-layout requires native or planes4");
+            const auto layout = q8_weight_projection_organization::resolve_decode_layout(value);
+            options.product_profile_inputs.cli.emplace_back("q8_decode_layout",
+                q8_weight_projection_organization::decode_layout_name(layout));
+            continue;
+        }
         // These switches alter arithmetic only; they must not claim an explicit
         // organization route or prevent automatic prefill admission.
         if (argument == "--no-early-setup") { options.early_setup = false; continue; }
@@ -2726,6 +3124,17 @@ inline Options parse_options(
             const auto value = equal != std::string_view::npos ? argument.substr(equal + 1) :
                 (index + 1 < argc ? std::string_view(argv[++index]) : std::string_view{});
             yarn_cli = value;
+            continue;
+        }
+        if (argument == "--image-rows") {
+            if (index + 1 >= argc || std::string_view(argv[index + 1]).empty()) throw std::invalid_argument("missing --image-rows value");
+            options.image_rows.emplace_back(argv[++index]);
+            continue;
+        }
+        if (argument == "--vision") {
+            if (!options.vision_projector.empty() || index + 1 >= argc || std::string_view(argv[index + 1]).empty())
+                throw std::invalid_argument("duplicate or missing --vision value");
+            options.vision_projector = argv[++index];
             continue;
         }
         if (argument == "--rtx-state-import-file") {
@@ -2756,6 +3165,10 @@ inline Options parse_options(
         if (argument == "--print-model-graph") { options.print_model_graph = true; continue; }
         if (argument == "--print-plan") { options.print_plan = true; continue; }
         if (argument == "--print-effective-config") { options.print_effective_config = true; continue; }
+        if (argument == "--pair-form" || argument.starts_with("--pair-form=")) {
+            if (argument == "--pair-form") ++index;
+            continue;
+        }
         if (argument == "--deploy") {
             if (!options.deploy_file.empty() || index + 1 >= argc) throw std::invalid_argument("--deploy requires one FILE|auto");
             options.deploy_file = argv[++index];
@@ -2795,7 +3208,10 @@ inline Options parse_options(
             }
             if (turbo_flag) continue;
         }
+        // --kv is the shared KV precision toggle (strix/session/kv_precision.hpp), not a route: it keeps the automatic
+        // organization (the TURBO 8-bit tier default resolves the same run without the flag).
         if (argument.starts_with("--") && argument != "--generate" && !argument.starts_with("--generate=") &&
+            argument != "--kv" && !argument.starts_with("--kv=") &&
             argument != "--context" && !argument.starts_with("--context=") && argument != "--unqualified-context" &&
             !argument.starts_with("--optimization-profile") && argument != "--prefill-moe-route-bf16" &&
             !argument.starts_with("--numerical-profile") &&
@@ -3000,12 +3416,19 @@ inline Options parse_options(
         if(argument=="--mtp-ngram-draft" || argument.starts_with("--mtp-ngram-draft=")) {
             if(!mtp_option_names.insert("--mtp-ngram-draft").second)throw std::invalid_argument("duplicate MTP option");
             const auto mode=argument=="--mtp-ngram-draft"?std::string_view("on"):argument.substr(18);
-            if(mode!="on" && mode!="off" && mode!="auto" && mode!="ctx" && mode!="copy" && mode!="wide")
-                throw std::invalid_argument("--mtp-ngram-draft is on, off, auto, ctx, copy or wide");
+            if(mode!="on" && mode!="off" && mode!="auto" && mode!="ctx" && mode!="copy" && mode!="wide" && mode!="first")
+                throw std::invalid_argument("--mtp-ngram-draft is on, off, auto, ctx, copy, wide or first");
             options.mtp.supplied=true;options.mtp.ngram_mode_explicit=true;options.mtp.ngram_off=mode=="off";
-            options.mtp.ngram_context=mode=="ctx" || mode=="copy" || mode=="wide";
+            options.mtp.ngram_lookup_first=mode=="first";
+            options.mtp.ngram_context=mode=="ctx" || mode=="copy" || mode=="wide" || mode=="first";
             options.mtp.ngram_copy_edit=mode=="copy" || mode=="wide";options.mtp.ngram_wide_only=mode=="wide";
             options.mtp.ngram_draft=mode=="on" || options.mtp.ngram_context;continue;
+        }
+        if(argument.starts_with("--mtp-confidence-cut=")) {
+            if(!mtp_option_names.insert("--mtp-confidence-cut").second)throw std::invalid_argument("duplicate MTP option");
+            options.mtp.supplied=true;
+            options.mtp.confidence_cut=parse_double(argument.substr(std::string_view("--mtp-confidence-cut=").size()),"MTP confidence threshold");
+            continue;
         }
         if(argument=="--mtp-draft-q4") {
             if(!mtp_option_names.insert(std::string(argument)).second)throw std::invalid_argument("duplicate MTP option");
@@ -3645,6 +4068,7 @@ inline Options parse_options(
 #ifndef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
             throw std::invalid_argument("--qsa-hierarchical-selection requires the experimental runtime build capability");
 #else
+            strix::require_q4k_a8_runtime("--qsa-hierarchical-selection requires the experimental runtime build capability");
             if (options.qsa_hierarchical_selection) throw std::invalid_argument("duplicate hierarchical QSA option");
             options.qsa_hierarchical_selection = true;
             continue;
@@ -3654,6 +4078,7 @@ inline Options parse_options(
 #ifndef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
             throw std::invalid_argument("--gdn-islands requires the experimental runtime build capability");
 #else
+            strix::require_q4k_a8_runtime("--gdn-islands requires the experimental runtime build capability");
             if (options.gdn_islands) throw std::invalid_argument("duplicate GDN islands option");
             options.gdn_islands = true;
             continue;
@@ -3663,6 +4088,7 @@ inline Options parse_options(
 #ifndef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
             throw std::invalid_argument("--batched-moe-activation requires the experimental runtime build capability");
 #else
+            strix::require_q4k_a8_runtime("--batched-moe-activation requires the experimental runtime build capability");
             if (options.batched_moe_activation)
                 throw std::invalid_argument("duplicate batched MoE activation option");
             options.batched_moe_activation = true;
@@ -3734,6 +4160,7 @@ inline Options parse_options(
 #ifndef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
             throw std::invalid_argument("--grouped-exact-q51-down requires the experimental runtime build capability");
 #else
+            strix::require_q4k_a8_runtime("--grouped-exact-q51-down requires the experimental runtime build capability");
             if(options.grouped_exact_q51_down) throw std::invalid_argument("duplicate grouped exact Q5_1 down option");
             options.grouped_exact_q51_down=true;
             continue;
@@ -3743,6 +4170,7 @@ inline Options parse_options(
 #ifndef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
             throw std::invalid_argument("--q4k-a8g32-gate-up requires the experimental runtime build capability");
 #else
+            strix::require_q4k_a8_runtime("--q4k-a8g32-gate-up requires the experimental runtime build capability");
             if (options.q4k_a8g32_gate_up) throw std::invalid_argument("duplicate Q4K A8G32 gate/up option");
             options.q4k_a8g32_gate_up = true;
             continue;
@@ -4086,6 +4514,7 @@ inline Options parse_options(
     // Baseline keeps the same semantic validators as historical argv resolution.
     validate_model_copy_cli(options);
     if (!options.print_model_graph && !options.print_plan && options.tokens.empty() && options.serving_prefix_files.empty() &&
+        !(options.http_serve && resident_pair_requested(options)) &&
         options.reference_path.empty()) {
         throw std::invalid_argument(
             "at least one token id or --reference is required");
@@ -4232,7 +4661,7 @@ inline Options parse_options(
     const bool deploy_pair = options.deployment_spec &&
         (deploy::staged_topology(options.deployment_spec->topology) ||
          (options.deployment_spec->topology == "auto" && pipe && std::string_view(pipe) == "1"));
-    if (served_context_implies_unqualified(options) ||
+    if (served_context_implies_unqualified(options) || (resident_layer_pair(options) && options.context_explicit && options.context_tokens != 8192U) ||
         (deploy_pair && options.context_explicit && options.context_tokens != 8192U))
         options.unqualified_context = true;
     if (options.unqualified_context && !options.context_explicit)
@@ -4326,30 +4755,20 @@ inline Options parse_options(
     if (auto& pack = options.product_profile_inputs.weights.profile_pack;
         pack && !pack->empty() && std::filesystem::path(*pack).is_relative())
         *pack = (std::filesystem::path(options.model_path).parent_path() / *pack).string();
-    // Regime of the FAST cells (strix/qwen_profile_table.hpp fast_regimes): the CLI prompt, or the serving context bound.
+    // Load the HTTP owners for the short-prompt FAST band. The actual request
+    // length selects the launch policy; the context cap sizes the owners.
     const bool serving_profile = options.http_serve || options.teacher_prompt_route;
-    options.product_profile_inputs.max_prompt_tokens =
+    options.product_profile_inputs.max_prompt_tokens = options.http_serve ? 1U :
         serving_profile || options.tokens.empty() ? options.context_tokens : static_cast<std::uint64_t>(options.tokens.size());
     options.product_profile_inputs.regimes = strix::qwen::profile::fast_regimes;
     options.profile_device_class = std::string(device_class);
     options.profile_device_product = std::string(device_product);
-    const bool evaluate_mtp_policy = options.mtp.enabled && options.mtp.draft_chain && options.mtp.window_prefix &&
-        !options.mtp.metadata_only && !options.mtp.draft_exact && !options.baseline && !options.session_mtp_fixed &&
-        options.rotary.mode() == RotaryMode::native && strix::envcfg::flag("STRIX_MTP_FLASH_POLICY", false);
-    const bool known_solo = options.mtp.cohort.empty() && (!options.http_serve || options.http_batch == 0U);
-    options.mtp.decode_policy = spec::flash_mtp_decode_policy(device_class, known_solo ? 1U : 2U,
-        !mtp_sampling(options.mtp), evaluate_mtp_policy);
-    options.mtp.shared_decode_policy = spec::flash_mtp_decode_policy(device_class, 2U,
-        !mtp_sampling(options.mtp), evaluate_mtp_policy);
-    if (!strix::envcfg::flag("STRIX_MTP_FLASH_CONFIDENCE", true)) options.mtp.decode_policy.confidence_cut.reset();
-    if (!strix::envcfg::flag("STRIX_MTP_FLASH_VOCAB", true)) options.mtp.decode_policy.proposal_vocabulary_rows = 0U;
     const auto promotion_tier = options.product_profile_requested.value_or(strix::qwen::profile::kImplicit);
     options.promotion = strix::profile::promotion_scope(
         !device_product.empty() && qwen_promotion_key_wanted(promotion_tier), std::string(device_product),
         options.model_path, serving_profile ? "serve" : "cli", 1U);
-    // A serving capacity is not a request's actual prompt length: HTTP keeps the startup regime (no execution key), so
-    // the band rows (for example TURBO cap9 on 4,096-32,768 prompt tokens) are CLI-only. The server's levers are process
-    // global; a per-request resolution needs request-scoped levers first.
+    // Timing ladder rows still need a matching execution key. HTTP only binds
+    // the three FAST prefill defaults at request time.
     if (serving_profile) {
         options.product_profile_inputs.regime = strix::profile::startup_prefill_regime(device_class);
         options.product_profile = strix::qwen::profile::resolve_requested(
@@ -4357,11 +4776,13 @@ inline Options parse_options(
     } else {
         options.product_profile = resolve_request_product_profile(options, options.tokens.size());
     }
-    // KV precision: native BF16 in every tier (no FP8 here, so turbo keeps BF16 with a note); only --kv changes it.
-    options.kv = strix::session::kv_precision::resolve(options.product_profile.profile, options.kv_request,
-        strix::qwen::profile::kKvCaps);
+    options.mtp.confidence_depth=spec::MtpConfidenceDepth::resolve(
+        options.product_profile_requested.value_or(profile::Name::standard),options.mtp.confidence_cut);
+    // KV precision: --kv, else the tier policy (qwen_tier_kv: BF16 in EXACT / FAST; TURBO per the shared KV form table).
+    options.kv = qwen_tier_kv(options, options.product_profile.profile);
     options.attention_kv_storage = options.kv.precision == strix::session::kv_precision::Precision::int8
         ? strix::AttentionKvStorage::int8_token : strix::AttentionKvStorage::bf16;
+    options.qsa_fast_int8 = qwen_qsa_fast_int8(options.kv);
     // One startup refusal for a bad value (the resolver never parses the environment).
     options.lever_capability = qwen_lever::parse_switch(strix::envcfg::lookup_unrecorded("STRIX_QWEN_LEVER_CAPABILITY"));
     options.lever_ext = qwen_lever::parse_extensions(strix::envcfg::lookup_unrecorded("STRIX_QWEN_LEVER_EXT"));
@@ -4370,17 +4791,108 @@ inline Options parse_options(
         if (v != "0" && v != "1") throw std::invalid_argument("STRIX_QWEN_MOE_WAVE_PAIR must be 0 or 1");
         options.moe_wave_pair_request = v == "1";
     }
+    options.moe_h32_stage_request = strix::envcfg::flag("STRIX_MOE_H32_DECODE_STAGE", false);
     // The capability prompt route is on by default (with or without a drafter bundle; the bundle's verify window is
     // that route's window); STRIX_QWEN_PROMPT_CAPABILITY=0 turns it off. The resolver still admits it only for a
     // contract whose rows families qualify (capability_prompt_candidate); the qualified Flash Next content never enters.
+    if (const char* history = strix::envcfg::lookup_unrecorded("STRIX_MTP_HISTORY_COPY"))
+        options.mtp.history_copy = lookup::parse_history_copy_mode(history);
+    if (options.mtp.history_copy==lookup::HistoryCopyMode::gpu) {
+        const char* controller=strix::envcfg::lookup_unrecorded("STRIX_MTP_CONTROLLER");
+        options.mtp.history_copy_ordinary_controller=(!controller || std::string_view(controller)!="survival") &&
+            !strix::envcfg::flag("STRIX_MTP_DIAG_FULL_CHAIN",false);
+    }
     options.prompt_capability = qwen_lever::parse_prompt_switch(strix::envcfg::lookup_unrecorded("STRIX_QWEN_PROMPT_CAPABILITY"));
     options.prompt_grouped_moe_request =
         qwen_lever::parse_grouped_moe_switch(strix::envcfg::lookup_unrecorded("STRIX_QWEN_PROMPT_GROUPED_MOE"));
     options.prompt_moe_wmma_request =
-        strix::envcfg::flag("STRIX_QWEN_PROMPT_MOE_WMMA", false, strix::EnvFlagMatch::exact);
+        qwen_lever::parse_prompt_moe_wmma_switch(strix::envcfg::text("STRIX_QWEN_PROMPT_MOE_WMMA"));
+    if (const char* code = strix::envcfg::text("STRIX_PREFILL_MOE_BF16_CODE"); code && *code)
+        options.prompt_moe_bf16_code_request = strix::envcfg::parse_flag(code, false, strix::EnvFlagMatch::exact);
+    const char* code_tile = strix::envcfg::lookup_unrecorded("STRIX_PREFILL_MOE_BF16_CODE_TILE");
+    const bool wide_code = code_tile && *code_tile
+        ? std::string_view(code_tile) == "128"
+        : strix::envcfg::parse_flag(strix::envcfg::lookup_unrecorded("STRIX_PREFILL_MOE_BF16_CODE_TILE_128"), false,
+            strix::EnvFlagMatch::exact);
+    options.prompt_moe_bf16_code_schedule_request = wide_code ||
+        strix::envcfg::parse_flag(strix::envcfg::lookup_unrecorded("STRIX_PREFILL_MOE_BF16_CODE_ACTIVATION"), false,
+            strix::EnvFlagMatch::exact) ||
+        strix::envcfg::parse_flag(strix::envcfg::lookup_unrecorded("STRIX_PREFILL_MOE_BF16_CODE_PERSISTENT"), false,
+            strix::EnvFlagMatch::exact);
+    options.prompt_qsa_eight_heads_request =
+        qwen_lever::parse_prompt_qsa_eight_heads_switch(strix::envcfg::text("STRIX_PREFILL_QSA_EIGHT_HEADS"));
+    {   // Shared MoE core switches (strix/moe/expert_gemm_override.hpp), read here for the Qwen prompt route.
+        const char* body = strix::envcfg::lookup_unrecorded("STRIX_MOE_EXPERT_GEMM");
+        options.prompt_moe_w4a4_request = body != nullptr && std::string_view(body) == "w4a4";
+        const char* act = strix::envcfg::lookup_unrecorded("STRIX_MOE_W4A4_ACT");
+        bool ok = true;
+        options.prompt_moe_w4a4_form = strix::moe_core::expert_gemm::parse_w4a4_activation(act ? act : "", ok,
+            options.prompt_moe_w4a4_act_given);
+        if (!ok) throw std::invalid_argument("STRIX_MOE_W4A4_ACT must be policy, rot (or g32), h128 (or h32) or plain");
+        const char* arm = strix::envcfg::lookup_unrecorded("STRIX_MOE_W4A4_ARM");
+        options.prompt_moe_w4a4_arm = strix::moe_core::expert_gemm::parse_w4a4_arm(arm ? arm : "", ok);
+        if (!ok) throw std::invalid_argument("STRIX_MOE_W4A4_ARM must be p1, p2 or p3");
+        const char* smooth = strix::envcfg::lookup_unrecorded("STRIX_MOE_W4A4_SMOOTH");
+        options.prompt_moe_w4a4_smooth = smooth ? smooth : "";
+        const char* image = strix::envcfg::lookup_unrecorded("STRIX_MOE_W4A4_IMAGE");
+        options.prompt_moe_w4a4_stream = strix::moe_core::expert_gemm::parse_w4a4_image_stream(image ? image : "", ok);
+        if (!ok) throw std::invalid_argument("STRIX_MOE_W4A4_IMAGE must be stream or resident");
+    }
+    options.capability_prompt_f16_request =
+        qwen_lever::parse_prompt_f16_switch(strix::envcfg::text("STRIX_QWEN_CAPABILITY_PROMPT_F16"));
+    if (const char* bf16 = strix::envcfg::text("STRIX_PREFILL_Q8_BF16"); bf16 && *bf16)
+        options.capability_prompt_q8_bf16_request = strix::envcfg::parse_flag(bf16, false, strix::EnvFlagMatch::exact);
+    options.capability_prompt_q8_bf16_epoch_request =
+        strix::envcfg::flag("STRIX_PREFILL_Q8_BF16_EPOCH", false, strix::EnvFlagMatch::exact);
+    if (const char* down = strix::envcfg::text("STRIX_PREFILL_HC_DOWN_I8"); down && *down)
+        options.capability_prompt_hc_down_i8_request = strix::envcfg::parse_flag(down, false, strix::EnvFlagMatch::exact);
+    if (const char* fold = strix::envcfg::text("STRIX_PREFILL_HC_INJECT_NORM"); fold && *fold)
+        options.capability_prompt_hc_inject_norm_request = strix::envcfg::parse_flag(fold, false, strix::EnvFlagMatch::exact);
+    options.capability_prompt_hc_next_inject_request =
+        strix::envcfg::flag("STRIX_PREFILL_HC_NEXT_INJECT", false, strix::EnvFlagMatch::exact);
+    // STRIX_PREFILL_MOE_KQUANT_BF16 names the same compact BF16 slot dots (one lever, two spellings).
+    options.prompt_moe_wmma_bf16_request =
+        strix::envcfg::flag("STRIX_QWEN_PROMPT_MOE_WMMA_BF16", false, strix::EnvFlagMatch::exact) ||
+        strix::envcfg::flag("STRIX_PREFILL_MOE_KQUANT_BF16", false, strix::EnvFlagMatch::exact);
+    options.capability_prompt_tail_mask32_request =
+        strix::envcfg::flag("STRIX_PREFILL_TAIL_MASK32", false, strix::EnvFlagMatch::exact);
     // EXACT stays exact by construction: the explicit A8 set under --profile exact/quality is refused here, once.
     qwen_lever::check_switch_tier(options.lever_capability, lever_tier(options.product_profile.profile));
     return options;
+}
+
+// Both generation entry points bind the TOML for the admitted target contract.
+inline void resolve_mtp_decode_policies(Options& o, const ModelContract& model) {
+    auto& m = o.mtp;
+    m.decode_policy = {};
+    m.shared_decode_policy = {};
+    if (!m.enabled || !m.draft_chain || !m.window_prefix || m.metadata_only || m.draft_exact ||
+        o.baseline || o.session_mtp_fixed || o.rotary.mode() != RotaryMode::native || mtp_sampling(m))
+        return;
+
+    const auto tier = o.product_profile_requested;
+    const bool candidate = (tier == qwen::profile::Name::fast || tier == qwen::profile::Name::turbo) &&
+        strix::envcfg::flag("STRIX_MTP_DECODE_POLICY", false);
+    // Keep the old explicit opt-in as an alias, now resolving the loaded model's rows.
+    const bool legacy = strix::envcfg::flag("STRIX_MTP_FLASH_POLICY", false);
+    if (!candidate && !legacy) return;
+
+    const auto declaration = spec::mtp_decode_declaration(model.name);
+    m.shared_decode_policy = spec::mtp_decode_policy(declaration, o.profile_device_class, 2U, true, true);
+    const bool solo = m.cohort.empty() && (!o.http_serve || o.http_batch == 0U);
+    m.decode_policy = solo ? spec::mtp_decode_policy(declaration, o.profile_device_class, 1U, true, true)
+                           : m.shared_decode_policy;
+    const bool confidence = strix::envcfg::flag("STRIX_MTP_DECODE_CONFIDENCE", true) &&
+        (!legacy || strix::envcfg::flag("STRIX_MTP_FLASH_CONFIDENCE", true));
+    const bool vocabulary = strix::envcfg::flag("STRIX_MTP_DECODE_VOCAB", true) &&
+        (!legacy || strix::envcfg::flag("STRIX_MTP_FLASH_VOCAB", true));
+    for (auto* policy : {&m.decode_policy, &m.shared_decode_policy}) {
+        if (!confidence) policy->confidence_cut.reset();
+        if (!vocabulary) {
+            policy->proposal_vocabulary_rows = 0U;
+            policy->proposal_q4_0 = false;
+        }
+    }
 }
 
 inline constexpr std::string_view validated_model_content_identity =
@@ -4401,10 +4913,18 @@ inline bool ordinary_cpu_generation(const Options& options, bool permit_generati
         !options.prefetch_hc_projection_next_tile && !options.prefetch_q8_lm_head && !options.wave8_q8_lm_head &&
         !options.wave8_q8_qsa_output;
 }
-// Whether the A8 routed set of this contract passed FAST gate v2 (then FAST takes it by default). No capability-path
-// contract holds that receipt yet (models/qwen4-35b-a3b.toml [presets]: every preset resolves the EXACT column until
-// gate v2); the qualified Flash Next content has its own path. Flip per contract with the gate v2 PASS receipt.
-inline bool qwen_fast_gate_v2(const ModelContract&) noexcept { return false; }
+// The receipt is model data. The explicit FAST capability set uses it to select
+// the qualified prompt options alongside the A8 routed set and split-K HC.
+inline bool qwen_fast_gate_v2(const ModelContract& model) noexcept { return !model.fast_gate_v2.empty(); }
+
+// The FAST tier's default column is the gate v2 column (A8 routed gate/up + grouped Q5_1 down + split-K HC, FP16
+// eight-head prefill attention, FP16 prompt program) only for a file that admits that whole measured column: the
+// receipt covers those components together. A file of the same contract whose A8 admission falls to another route
+// (another pack) keeps the exact set by default until its own gate; an explicit STRIX_QWEN_LEVER_CAPABILITY=fast
+// still selects the column.
+inline bool qwen_fast_column_admitted(const ModelContract& model, const qwen_lever::Capability& cap) noexcept {
+    return qwen_fast_gate_v2(model) && cap.a8_gate_up && cap.a8_q51_down;
+}
 
 // A receipt string inside a JSON string field: admission reasons are free text.
 inline std::string json_safe_receipt(std::string text) {
@@ -4424,6 +4944,9 @@ inline OptimizationProfileResolution resolve_capability_profile(
     qwen_lever::Mode mode, bool has_q4k_a8_runtime, bool permit_generation_defaults) {
     OptimizationProfileResolution result;
     const auto cap = qwen_lever::capability(model, manifest, info, has_q4k_a8_runtime, options.lever_ext);
+    if (mode == qwen_lever::Mode::fast && !options.lever_capability &&
+        lever_tier(options.product_profile.profile) == qwen_lever::Tier::fast && !qwen_fast_column_admitted(model, cap))
+        mode = qwen_lever::Mode::exact;   // FAST default column only where the gated column is admitted whole
     result.capability_receipt = qwen_lever::receipt(mode, cap);
     if (!cap.hyper_parallel || !cap.router_parallel) {
         result.reason = "capability-not-admitted";
@@ -4440,10 +4963,22 @@ inline OptimizationProfileResolution resolve_capability_profile(
     options.prefetch_q8_hyper_output = cap.hyper_q8_output;
     options.lane_chain_hyper_output = cap.hyper_lane_chain;
     options.hc_q8_injection = options.lever_ext.hc_q8_inject && cap.hyper_typed;
+    // Split-K HC sums each output in 16 tile chains plus an ordered tile sum, not the single ascending chain of the
+    // EXACT projections: a FAST identity, so only Mode::fast (TURBO; FAST after its gate v2 receipt) takes it. It
+    // replaces the lane-chain projection where the catalog binds it (eager decode: the split-K launcher is not
+    // graph safe; validate_config admits one of the two projections).
+    // STRIX_HC_SPLITK_DECODE=0 keeps the lane-chain projection (leave-one-out switch).
+    options.hc_splitk_capability = fast && cap.hyper_typed &&
+        hc_split::admits(model.hidden_size, model.hc_count, model.hc_lowrank) &&
+        strix::envcfg::flag("STRIX_HC_SPLITK_DECODE", true);
     options.hc_lane_chain_projection = cap.hyper_lane_projection;
+    if (options.hc_splitk_capability) result.capability_receipt += " hc-splitk=fast";
     options.moe_wave_rows = cap.moe_wave_rows;
     options.moe_wave_pair = cap.moe_wave_rows && options.moe_wave_pair_request;
     if (options.moe_wave_pair) result.capability_receipt += " moe-wave-pair=on";  // one-line receipt (default off: unchanged)
+    options.moe_h32_stage = options.moe_h32_stage_request && cap.moe_wave_rows &&
+        options.product_profile.profile == strix::profile::Name::turbo && qwen_packs::has_h32_experts(info);
+    if (options.moe_h32_stage) result.capability_receipt += " moe-h32-decode=fp32-stage-v1";
     options.parallel_moe_router = true;
     options.deferred_moe_status = true;
     if (!options.ranked_moe_router_topk && cap.router_wave) options.wave_moe_router_topk = true;
@@ -4462,15 +4997,137 @@ inline OptimizationProfileResolution resolve_capability_profile(
         const auto prompt = qwen_lever::prompt_capability(model, manifest, cap);
         options.prompt_rows_admitted = prompt.admitted();
         const auto tier = lever_tier(options.product_profile.profile);
-        const bool requested_wmma = options.prompt_moe_wmma_request;
+        // H32 grouped rows use their own activation trait with the same basis as wave decode.
+        const bool h32 = qwen_packs::has_h32_experts(info);
+        bool kquant_experts = !h32, any_expert = false;
+        for (const auto& t : manifest.tensors) {
+            const bool gate_up = t.name.ends_with(".ffn_gate_exps.weight") || t.name.ends_with(".ffn_up_exps.weight");
+            const bool down = t.name.ends_with(".ffn_down_exps.weight");
+            if (!gate_up && !down) continue;
+            any_expert = true;
+            kquant_experts = kquant_experts && (gate_up ? (t.ggml_type == 12U || t.ggml_type == 13U) :
+                (t.ggml_type == 12U || t.ggml_type == 13U || t.ggml_type == 14U));
+        }
+        const bool prefill_master_off = options.prefill_exact_fp16 ||
+            strix::envcfg::flag("STRIX_PREFILL_EXACT_FP16", false, strix::EnvFlagMatch::exact);
+        const bool code_requested = qwen_lever::prompt_moe_bf16_code_requested(options.prompt_moe_bf16_code_request,
+            tier, options.prompt_moe_bf16_code_schedule_request);
+        const bool operand_requested = !prefill_master_off && (code_requested || options.prompt_moe_wmma_bf16_request);
+        // The served form loads with max_prompt_tokens 1 (short-prompt owners); the envelope auto-select reads the
+        // serving context bound instead, and each shorter request withdraws it (resolve_http_prefill_policy).
+        const auto prompt_tokens = options.http_serve ? options.context_tokens :
+            options.product_profile_inputs.max_prompt_tokens;
+        const bool wmma_allowed_for_pack = !h32 ||
+            (!prefill_master_off && strix::envcfg::flag("STRIX_PREFILL_FULL_MOE", true));
+        const bool requested_wmma = wmma_allowed_for_pack &&
+            qwen_lever::prompt_moe_wmma_requested(options.prompt_moe_wmma_request, tier,
+                prompt_tokens, kquant_experts && any_expert, operand_requested);
+        const bool auto_wmma = !options.prompt_moe_wmma_request &&
+            qwen_lever::prompt_moe_wmma_auto(tier, prompt_tokens, kquant_experts && any_expert);
         const bool tier_admits_wmma = qwen_lever::prompt_moe_wmma(requested_wmma, true, tier);
-        options.prompt_grouped_moe = options.prompt_rows_admitted && !options.moe_wave_rows && !a8 && !a8_down &&
+        // H32 joins the grouped prompt (and with it the prefill union of its 201 triplet) only with the WMMA envelope:
+        // without it the union never ran H32 and the steps stay on the per-token row loop. The decode lever
+        // moe-wave-rows no longer sends the other files to the serial row loop (prompt_grouped_moe_kind).
+        const bool grouped_kind = qwen_lever::prompt_grouped_moe_kind(h32, tier_admits_wmma, options.moe_wave_rows);
+        options.prompt_grouped_moe = options.prompt_rows_admitted && grouped_kind && !a8 && !a8_down &&
             options.prompt_grouped_moe_request.value_or(true);
         options.prompt_moe_wmma = tier_admits_wmma && options.prompt_grouped_moe;
+        options.prompt_moe_wmma_auto_selected = options.prompt_moe_wmma && auto_wmma && !operand_requested && !h32;
+        options.prompt_moe_components = qwen_lever::prompt_moe_components(options.prompt_moe_wmma,
+            code_requested && !prefill_master_off && !h32, tier);   // BF16 codes: K-quant only
+        options.prompt_moe_wmma_bf16 = options.prompt_moe_wmma && options.prompt_moe_wmma_bf16_request &&
+            !prefill_master_off && !h32;
+        const bool fast_gate = mode == qwen_lever::Mode::fast && qwen_fast_gate_v2(model);
+        const bool eight_heads_auto = !options.prompt_qsa_eight_heads_request.has_value() &&
+            qwen_lever::prompt_qsa_eight_heads_auto(tier, fast_gate);
+        const bool eight_heads_wanted = options.prompt_qsa_eight_heads_request.value_or(eight_heads_auto);
+        options.prompt_qsa_eight_heads = eight_heads_wanted && options.prompt_rows_admitted &&
+            (tier == qwen_lever::Tier::fast || tier == qwen_lever::Tier::turbo) && !prefill_master_off &&
+            options.attention_kv_storage == AttentionKvStorage::bf16 &&
+            qsa_shape::prefill_eight_heads(model.attention_heads, model.kv_heads, model.head_dim);
         result.prompt_capability_receipt = qwen_lever::prompt_receipt(true, prompt, options.prompt_grouped_moe);
         if (requested_wmma)
-            result.prompt_capability_receipt += options.prompt_moe_wmma ? " moe_wmma=kquant-f16-fast-unqualified" :
+            result.prompt_capability_receipt += options.prompt_moe_wmma ?
+                (h32 ? (tier == qwen_lever::Tier::turbo ? " moe_wmma=h32-iq4-nl-f16-turbo-unqualified" :
+                                                        " moe_wmma=h32-iq4-nl-f16-fast-unqualified") :
+                       auto_wmma ? " moe_wmma=kquant-f16-fast-auto-8k" : " moe_wmma=kquant-f16-fast-unqualified") :
                 tier_admits_wmma ? " moe_wmma=declined-no-grouped-moe" : " moe_wmma=declined-tier";
+        if (code_requested)
+            result.prompt_capability_receipt += (options.prompt_moe_components & strix::kFastPrefillMoeBf16Code)
+                ? " moe_operand=moe-kquant-bf16-code-v1" : " moe_operand=declined";
+        if (eight_heads_wanted)
+            result.prompt_capability_receipt += options.prompt_qsa_eight_heads ?
+                (!eight_heads_auto ? " qsa_eight_heads=fp16-v1-candidate" :
+                 tier == qwen_lever::Tier::turbo ? " qsa_eight_heads=fp16-v1-turbo-default" :
+                                                   " qsa_eight_heads=fp16-v1-fast-gate-v2-explicit-column") :
+                " qsa_eight_heads=declined";
+        // The integer W4A4 body rides that route: same tiers, and only where the loader will build images.
+        result.prompt_capability_receipt += resolve_prompt_moe_w4a4(options, manifest, options.prompt_moe_wmma, "no-wmma-prompt-moe");
+        options.capability_prompt_f16 = 0;
+        options.capability_prompt_f16_receipt.clear();
+        const bool q8_bf16_requested = qwen_lever::prompt_q8_bf16_requested(options.capability_prompt_q8_bf16_request,
+            tier, options.capability_prompt_q8_bf16_epoch_request);
+        const bool q8_bf16 = !prefill_master_off && q8_bf16_requested &&
+            qwen_lever::prompt_f16(options.capability_prompt_f16_request.value_or(true), tier, fast_gate);
+        // FP16 WMMA prompt arithmetic of dense and HC families: the tier default (TURBO; FAST with the gate v2 receipt).
+        const bool all_f16 = qwen_lever::prompt_f16(options.capability_prompt_f16_request, tier, fast_gate) || q8_bf16;
+        const auto hc = qwen_lever::prompt_hc_requests(options.capability_prompt_hc_down_i8_request,
+            options.capability_prompt_hc_inject_norm_request, tier, options.capability_prompt_hc_next_inject_request);
+        const bool hc_f16 = (hc.down_i8 || hc.inject_norm) &&
+            qwen_lever::prompt_f16(options.capability_prompt_f16_request.value_or(true), tier, fast_gate);
+        if (!prefill_master_off && options.prompt_rows_admitted && (all_f16 || hc_f16)) {
+            const auto f16 = qwen_lever::prompt_f16_families(model, prompt, cap);
+            options.capability_prompt_f16 = all_f16 ? f16.families : (f16.families & strix::kFastPrefillCapHc);
+            if (all_f16) options.capability_prompt_f16_receipt = "prompt_f16=explicit" + f16.receipt;
+            else options.capability_prompt_f16_receipt = (options.capability_prompt_f16 != 0U)
+                ? "prompt_f16=hc-only" : "prompt_f16=declined-hc-family";
+        } else if (options.capability_prompt_f16_request == false) {
+            options.capability_prompt_f16_receipt = "prompt_f16=off-explicit";
+        } else if (options.capability_prompt_f16_request == true) {
+            options.capability_prompt_f16_receipt = prefill_master_off ? "prompt_f16=declined-master-off" :
+                options.prompt_rows_admitted ? "prompt_f16=declined-tier" : "prompt_f16=declined-prompt-rows";
+        }
+        if (q8_bf16 && options.capability_prompt_f16 != 0U) {
+            options.capability_prompt_f16 |= strix::kFastPrefillCapQ8Bf16;
+            options.capability_prompt_f16_receipt += " q8_operand=bf16-code-k32-v1";
+        } else if (q8_bf16_requested || options.capability_prompt_q8_bf16_epoch_request) {
+            if (!options.capability_prompt_f16_receipt.empty()) options.capability_prompt_f16_receipt += " ";
+            options.capability_prompt_f16_receipt += "q8_operand=declined";
+        }
+        if (hc.down_i8) {
+            const bool admitted = (options.capability_prompt_f16 & strix::kFastPrefillCapHc) != 0U;
+            if (admitted) options.capability_prompt_f16 |= strix::kFastPrefillCapHcDownI8;
+            if (!options.capability_prompt_f16_receipt.empty()) options.capability_prompt_f16_receipt += " ";
+            options.capability_prompt_f16_receipt += admitted ? "hc_down=hc-down-q8-a8-k32-v1:launcher-gated" :
+                "hc_down=declined:requires-capability-hc-wmma-and-master-on";
+        }
+        if (hc.inject_norm) {
+            const bool enabled = (options.capability_prompt_f16 & strix::kFastPrefillCapHc) != 0U;
+            if (enabled) options.capability_prompt_f16 |= strix::kFastPrefillCapHcInjectNorm;
+            if (!options.capability_prompt_f16_receipt.empty()) options.capability_prompt_f16_receipt += " ";
+            options.capability_prompt_f16_receipt += enabled ? "hc_inject_norm=launcher-gated:hc-inject-norm-v1" :
+                prefill_master_off ? "hc_inject_norm=declined:master-off" : "hc_inject_norm=declined:requires-capability-hc";
+            if (enabled && (options.capability_prompt_f16 & strix::kFastPrefillCapHcDownI8))
+                options.capability_prompt_f16_receipt += " hc_fold_down=launcher-gated:hc-fold-a8-k32-v2";
+        }
+        // tail-mask32-v1: TURBO explicit opt-in over the admitted dense families (GDN / shared expert bind the tail).
+        if (options.capability_prompt_tail_mask32_request) {
+            constexpr std::uint32_t tail_families = strix::kFastPrefillCapGdn | strix::kFastPrefillCapShared;
+            const bool master = options.prefill_exact_fp16 ||
+                strix::envcfg::flag("STRIX_PREFILL_EXACT_FP16", false, strix::EnvFlagMatch::exact);
+            const bool admitted = tier == qwen_lever::Tier::turbo && !master && (options.capability_prompt_f16 & tail_families) != 0U;
+            if (admitted) options.capability_prompt_f16 |= strix::kFastPrefillCapTailMask32;
+            if (!options.capability_prompt_f16_receipt.empty()) options.capability_prompt_f16_receipt += " ";
+            options.capability_prompt_f16_receipt += admitted ? "prompt_tail=tail-mask32-v1" :
+                tier != qwen_lever::Tier::turbo ? "prompt_tail=declined-tier" :
+                master ? "prompt_tail=declined-master" : "prompt_tail=declined-no-f16";
+        }
+        if (!options.capability_prompt_f16_receipt.empty())
+            result.prompt_capability_receipt += " " + options.capability_prompt_f16_receipt;
+        if (options.prompt_moe_wmma_bf16_request)
+            result.prompt_capability_receipt += options.prompt_moe_wmma_bf16 ?
+                " moe_wmma_rawdots=bf16-unqualified" : prefill_master_off ? " moe_wmma_rawdots=declined-exact-prefill" :
+                " moe_wmma_rawdots=declined-no-wmma";
     }
     result.automatic_applied = true;
     const std::string base = fast ? "capability-fast-a8-v1" : "capability-exact-v1";
@@ -4520,9 +5177,10 @@ inline OptimizationProfileResolution resolve_optimization_profile(
         return fallback("explicit-replay-reference");
     // STRIX_GSQ_Q20_A8=1: the operator admits a GSQ-RCO file (or a GSQ/production composite) to the same
     // bundle; its non-Q8 tensors run the GSQ kernels (own numerical identities and CPU oracles).
-    const char* gsq_admit = std::getenv("STRIX_GSQ_Q20_A8");
+    const char* gsq_admit = ::strix::levers::raw("STRIX_GSQ_Q20_A8");
     // Every other described Qwen contract takes the capability path BY DEFAULT: the tier's lever set (qwen_lever::tier_mode:
-    // EXACT/quality -> exact set, FAST -> exact set until the contract holds a gate v2 PASS, TURBO -> + A8 routed set).
+    // EXACT/quality -> exact set, FAST -> the gate v2 column where the file admits it whole (qwen_fast_column_admitted),
+    // else the exact set, TURBO -> + A8 routed set).
     // STRIX_QWEN_LEVER_CAPABILITY=0 is the off switch, exact|fast an explicit set. The qualified Flash Next content
     // never enters; another Flash Next file keeps the reasons below unless the switch names a set explicitly. A contract
     // the capability does not admit (no hyper-connections / no router, e.g. dense) falls through to the reasons below
@@ -4638,7 +5296,7 @@ inline void apply_numerical_profile(
         throw std::invalid_argument("unknown numerical profile");
     const auto canonical = ModelContract::qwen38_flash_next();
     // STRIX_GSQ_Q20_A8=1 admits GSQ-RCO content to the same profile (as in resolve_optimization_profile).
-    const char* gsq_admit = std::getenv("STRIX_GSQ_Q20_A8");
+    const char* gsq_admit = ::strix::levers::raw("STRIX_GSQ_Q20_A8");
     const bool gsq_content = gsq_admit && std::string_view(gsq_admit) == "1";
     if (!has_q4k_a8_runtime)
         throw std::invalid_argument("numerical profile requires the Q4K A8 runtime: this build lacks it, configure with "

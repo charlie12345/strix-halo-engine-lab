@@ -1,7 +1,7 @@
 #include "engine_impl.hpp"
 
 #include "strix/qwen35/iu4_draft_head.hpp"
-#include "strix/spec/draft_rows.hpp"
+#include "strix/spec/draft/draft_rows.hpp"
 
 #include "../../attn_core/dense_decode.hpp"
 #include "../../attn_core/dense_decode_flash.hpp"
@@ -102,7 +102,7 @@ void HipEngine::Impl::reset_state() {
     HK(hipStreamSynchronize(stream));
 }
 
-void HipEngine::Impl::begin_gdn_window(unsigned rows) {
+void HipEngine::Impl::begin_gdn_row_span(unsigned rows) {
     if (!n_gdn) return;
     if (!round_mode) {
         HK(hipMemcpyAsync(bak_conv, conv_all, cb * n_gdn, hipMemcpyDeviceToDevice, stream));
@@ -141,7 +141,7 @@ void HipEngine::Impl::replay_legacy(unsigned keep) {
     }
 }
 
-void HipEngine::Impl::commit_gdn_window(unsigned keep) {
+void HipEngine::Impl::commit_gdn_row_span(unsigned keep) {
     const auto commit = session::plan_recurrent_commit(
         round_mode.value_or(session::RollbackMode::replay), pending, keep);
     using Source = session::RecurrentCommitSource;
@@ -173,11 +173,11 @@ void HipEngine::Impl::commit_gdn_window(unsigned keep) {
 
 HipRowsOut HipEngine::Impl::run_tp(const std::uint32_t* tokens, unsigned n, LogitRows want, bool defer) {
     if (n < 1U || n > kMaxRows) throw std::invalid_argument("tensor-parallel windows take 1..16 rows");
-    if (pending) { commit_gdn_window(0U); pending = 0; }  // an uncommitted window is discarded
+    if (pending) { commit_gdn_row_span(0U); pending = 0; }  // an uncommitted window is discarded
     core::require_capacity(committed, n, opt.max_positions);
     core::validate_token_ids(tokens, n, cfg.vocab);
     const unsigned pos = committed;
-    if (defer) begin_gdn_window(n);
+    if (defer) begin_gdn_row_span(n);
     HK(hipMemcpyAsync(d_ids, tokens, n * 4U, hipMemcpyHostToDevice, stream));
     STRIX_HIP_LAUNCH(Rdna3Layout, core::embedding::embedding_rows_kernel<<<n, 256, 0, stream>>>(embd.data, embd.fmt, embd.row_bytes, H, d_ids, x));
     const unsigned nb = (n * H + 255U) / 256U;
@@ -210,7 +210,7 @@ HipRowsOut HipEngine::Impl::run_tp(const std::uint32_t* tokens, unsigned n, Logi
             g.kernel = cfg.gdn_conv_kernel; g.rows = n; g.qk_epsilon = 1e-6F; g.rms_epsilon = cfg.rms_eps;
             g.norm_kind = HipGdnGatedNorm::swish;
             tp_dims(y, g);
-            if (defer) bind_gdn_window(g, gi);
+            if (defer) bind_gdn_row_span(g, gi);
             hip_gdn_decode_step_dims(g, stream);
             const bool xh = tp_join_x(tp.core, n, core);
             tp_cols_x(y.out, core, xh, tp.oc0, tp.ocn, slot, tp.ocn, n);
@@ -607,7 +607,7 @@ HipRowsOut HipEngine::Impl::run_looped(unsigned first, unsigned last, const std:
     if (defer || packed || first != 0U || last != cfg.layers)
         throw std::invalid_argument("looped depth: committed windows over the whole model only (no forward_rows, slots or layer ranges)");
     if (n < 1U || n > std::max(kMaxRows, opt.prefill_rows)) throw std::invalid_argument("rows must be 1..prefill_rows");
-    if (pending) { commit_gdn_window(0U); pending = 0; }
+    if (pending) { commit_gdn_row_span(0U); pending = 0; }
     core::require_capacity(committed, n, opt.max_positions);
     core::validate_token_ids(tokens, n, cfg.vocab);
     const unsigned pos = committed;
@@ -700,13 +700,13 @@ HipRowsOut HipEngine::Impl::run_range(unsigned first, unsigned last, const std::
     if (n == 0U || n > limit)
         throw std::invalid_argument("rows exceed the Qwen forward window");
     if (packed.empty()) {
-        if (pending) { commit_gdn_window(0U); pending = 0; }  // an uncommitted window is discarded
+        if (pending) { commit_gdn_row_span(0U); pending = 0; }  // an uncommitted window is discarded
         core::require_capacity(committed, n, opt.max_positions);
         if (first == 0U && !resident) core::validate_token_ids(tokens, n, cfg.vocab);
     }
     const unsigned pos = committed;
     // GDN matrices: a deferred window reads the committed buffer and writes the spare (gdn_buf), no snapshot copy.
-    if (defer) begin_gdn_window(n);
+    if (defer) begin_gdn_row_span(n);
     if (first == 0U) {
         if (!resident) HK(hipMemcpyAsync(d_ids, tokens, n * 4U, hipMemcpyHostToDevice, stream));
         const auto* ids = resident ? reinterpret_cast<const int*>(resident->input) : d_ids;
@@ -754,7 +754,7 @@ HipRowsOut HipEngine::Impl::run_range(unsigned first, unsigned last, const std::
             if (packed.empty()) {
                 auto g = gdn_step(y, n);
                 g.qkv = operands.qkv; g.beta = operands.beta; g.gate = operands.gate;
-                if (defer) bind_gdn_window(g, gi);
+                if (defer) bind_gdn_row_span(g, gi);
                 hip_gdn_decode_step_dims(g, stream);
             } else {
                 if (eager < packed.size())

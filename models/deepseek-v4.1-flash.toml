@@ -75,6 +75,16 @@ scoring_func = "sqrtsoftplus"
 swiglu_limit = 10.0
 topk_method = "noaux_tc"
 
+[moe.a4_policy]
+a8_layers = ["0:all", "39:all"]
+evidence = "tools/a4_quality/README.md"
+group = [32, 32]
+rotation = [128, 128]
+smooth_alpha = 0.5
+smooth_down = "off"
+smooth_gate_up = "off"
+weight = "mse_clip"
+
 [tokens]
 bos_token_id = 0
 eos_token_id = 1
@@ -122,6 +132,17 @@ levers = "turbo"
 # The RTX replica supports the FAST column; native TURBO is implemented by the pair engine.
 levers = "fast"
 
+# Explicit experimental placement exposed for inspection pending the native adapter.
+[multi_device]
+version = 1
+
+[multi_device.forms.hybrid_ep_tp]
+ranks = 2
+components = ["moe"]
+expert_partition = "expert_ids"
+expert_schedule = "route-balanced"
+wire = "reference"
+
 # Engine-read switches of this model that a [multi_device] key is planned to replace (listed in the effective
 # config when set; they still act inside the engine).
 [multi_device.legacy_env]
@@ -132,3 +153,19 @@ STRIX_DS41_EXPERT_SLOTS = "forms.tensor.expert_partition"
 # Catalogue engines whose levers --all-on may turn on for this model (docs/optimizations.json "all_on" rows).
 [catalogue]
 engines = ["deepseek", "deepseek-rtx", "deepseek41", "deepseek-v4.1-flash"]
+
+[multi_device.partition]
+# Weight byte counts are derived from the selected tensor table.
+layers = 40
+width = 5120
+mixer_units = 64
+dense_units = 1
+experts = 384
+top_k = 6
+vocab_units = 129280
+join_bytes_per_row = 20480
+seam_bytes_per_row = 10240
+join = "reduce"
+expert_join = "slots"
+reduce_reference_world = 2
+drafter = true

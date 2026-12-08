@@ -2,6 +2,7 @@
 #include "strix/route_receipt.hpp"
 #include "serve_runtime.hpp"
 #include <stdexcept>
+#include "strix/levers.hpp"
 #ifdef STRIX_MINIMAX_NATIVE
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/device/hip_gate.hpp"
@@ -229,6 +230,10 @@ public:
         opt.step_rows = sv::pair_step_rows(wide_cohort && sv::wide_cohort_rows_enabled(),
             cohort::kStepRows, opt.slots, lane_spec == sv::PairLaneSpec::speculate ? cohort::kStepRows : 1U, opt.max_rows,
             sv::cohort_startup_step_limits());
+        const auto copy_verify_choice = strix::envcfg::choice("STRIX_MM_COPY_VERIFY_ROWS", {"0", "8", "16", "32"}, 0);
+        const std::uint32_t copy_verify_rows = copy_verify_choice > 0 && opt.slots == 1U && !wide_cohort
+            ? cohort::kStepRows << static_cast<unsigned>(copy_verify_choice - 1) : 0U;
+        if (copy_verify_rows != 0U && opt.max_rows >= copy_verify_rows) opt.step_rows = copy_verify_rows;
         strix::dist::Group group;
         group.transport_capabilities = capabilities;
         group.rank = opt.rank;
@@ -302,7 +307,7 @@ public:
             dopt.slots = opt.slots;
             dopt.packed_blocks = lane_spec == sv::PairLaneSpec::speculate;
             dopt.capacity = opt.capacity;
-            if (const char* e = std::getenv("STRIX_MM_DSPARK_ATTN")) dopt.attn_variant = static_cast<std::uint32_t>(std::atoi(e));  // as the rank app
+            if (const char* e = ::strix::levers::raw("STRIX_MM_DSPARK_ATTN")) dopt.attn_variant = static_cast<std::uint32_t>(std::atoi(e));  // as the rank app
             drafter = std::make_unique<ds::DeviceDrafter>(draft_file->weights(), dopt);
             if (!dspark_exl3.empty()) eng.attach_draft_exl3(dspark_exl3, *drafter);
             eng.set_taps(true);  // for the drafter-context gate; then the startup policy below (both ranks)
@@ -324,13 +329,14 @@ public:
         const bool session_cli = !session_options.prompt.empty() || !session_options.load.empty();
         try { session_config = strix::minimax::defaults::session_policy(cli, lookup, session_cli); }
         catch (const std::exception& e) { session_config.enabled = false; session_config.reason = e.what(); }
-        const char* session_switch = std::getenv("STRIX_SESSION_CACHE");
+        const char* session_switch = ::strix::levers::raw("STRIX_SESSION_CACHE");
         const bool session_explicit = session_cli || (session_switch &&
             (std::string(session_switch) == "1" || std::string(session_switch) == "on"));
         bool prefix_agreed = false;
         // The cohort route retains prefixes by default (its slots' prefill rows, restored at the reuse alignment: ids equal
         // the cold prefill); STRIX_MM_SERVE_PREFIX=0 turns that off. The private lead keeps its opt-in.
-        const bool cohort_request = wide_cohort || cohort_route_requested(eng.slots());
+        const bool copy_verify = copy_verify_rows != 0U && eng.max_step_rows() == copy_verify_rows;
+        const bool cohort_request = wide_cohort || copy_verify || cohort_route_requested(eng.slots());
         const bool cohort_prefix = cohort_request && cohort_prefix_requested();
         const bool prefix_requested = session_config.reason != "baseline" && (lead::prefix_cache_requested() || cohort_prefix);
         bool conversation_agreed = false;
@@ -420,7 +426,7 @@ public:
             // first turn took 22 s instead of 13 s) and fixed-width-one drafting gave no decode gain there; output ids
             // are the same either way (target greedy). STRIX_MM_SESSION_DRAFT=1 keeps the drafter for named sessions.
             if (!session_cli) {
-                const char* draft_env = std::getenv("STRIX_MM_SESSION_DRAFT");
+                const char* draft_env = ::strix::levers::raw("STRIX_MM_SESSION_DRAFT");
                 session_options.draft = drafter != nullptr && draft_env != nullptr && std::string_view(draft_env) == "1";
             }
             session_runtime = strix::minimax::session::admit_runtime_pair(
@@ -465,6 +471,7 @@ public:
             cohort_options.capacity = eng.capacity();
             cohort_options.lane_spec = lane_spec;
             cohort_options.step_rows = eng.max_step_rows();
+            cohort_options.single_slot_copy_verify = copy_verify;
             cohort_options.sampling = shared.sampling && eng.slots() <= cohort::score_rows(cohort_options.step_rows);
             cohort_options.drafter_inflight = drafter == nullptr || dspark_mode == ds::Mode::off || lane_spec == sv::PairLaneSpec::plain ? 0U :
                 dspark_mode == ds::Mode::automatic && !slot_draft && !wide_cohort ? std::min<std::uint32_t>(dspark_inflight, 1U) : dspark_inflight;
@@ -488,13 +495,13 @@ public:
             shared.nest_rows = eng.nested_rows();
             shared.nest_reason = eng.nested_reason();
             shared.nest_taps = drafter != nullptr;
-            shared.policy.sched = ms::sched_mode(std::getenv("STRIX_MM_SERVE_SCHED"));
-            shared.policy.service_ms = ms::service_ms(std::getenv("STRIX_MM_SERVE_SERVICE_MS"));
+            shared.policy.sched = ms::sched_mode(::strix::levers::raw("STRIX_MM_SERVE_SCHED"));
+            shared.policy.service_ms = ms::service_ms(::strix::levers::raw("STRIX_MM_SERVE_SERVICE_MS"));
             shared.policy.short_first = env_num("STRIX_MM_SERVE_SHORT_FIRST", 1) != 0;
             shared.unlimited_reason = eng.prefill_unlimited_reason();
-            shared.policy.gap_ms = ms::gap_ms(std::getenv("STRIX_MM_SERVE_GAP_MS"));
+            shared.policy.gap_ms = ms::gap_ms(::strix::levers::raw("STRIX_MM_SERVE_GAP_MS"));
             shared.policy.dspark_mode = dspark_mode;
-            const char* lookup_env = std::getenv("STRIX_MM_LOOKUP");
+            const char* lookup_env = ::strix::levers::raw("STRIX_MM_LOOKUP");
             shared.policy.lookup = lookup_env == nullptr ? draft_data::lookup : std::strcmp(lookup_env, "0") != 0;
             shared.policy.dspark_prior = dspark_prior;
             shared.policy.inflight = dspark_inflight;
@@ -592,6 +599,14 @@ public:
             const char* lookup_windows = lookup("STRIX_MM_LOOKUP");  // =0 drops the lookup windows, as on the Lead
             cohort_config.context_draft = lane_spec != sv::PairLaneSpec::plain &&
                 (lookup_windows == nullptr || std::strcmp(lookup_windows, "0") != 0);
+            if (copy_verify) {
+                cohort_config.sampled_drafts = false;
+                const auto depth = copy_verify_rows - 1U;
+                cohort_config.max_draft = depth;
+                cohort_config.max_draft_by_live = {depth, depth, 0U};
+                cohort_config.draft.max_rows = depth;
+                std::fprintf(stderr, "strix-minimax-copy-verify/v1 max_rows=%u mode=greedy\n", copy_verify_rows);
+            }
             // STRIX_SERVE_STEP_TRACE=1: one stderr line per scheduler step (diagnostic; no schedule or bits change)
             const char* step_trace = lookup("STRIX_SERVE_STEP_TRACE");
             cohort_config.trace_steps = step_trace != nullptr && std::strcmp(step_trace, "1") == 0;

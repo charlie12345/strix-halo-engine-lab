@@ -52,6 +52,24 @@ int main() try {
         b.prefill_exact_fp16 && a.prefill_exact_fp16 == b.prefill_exact_fp16 && a.prefill_disabled != 0U && a.prefill_disabled == b.prefill_disabled,
         "argv and TOML resolve to the same effective options");
 #endif
+    const auto pair_file = cf::expand_text("pair_form = \"layer-pair-serve\"\ncontext = 8192\n[http]\nserve = true\n",
+        "/cfg/serve.toml", {"decoder", "model.gguf", "--profile", "exact"}, table);
+    check(join(pair_file.argv).find("--pair-form layer-pair-serve ") != std::string::npos,
+          "server pair_form expands to the same parser option as the CLI");
+#if !defined(STRIX_TEST_CONFIG_EXPANSION_ONLY)
+    const auto pair_cli = parse({"decoder", "model.gguf", "1", "--profile", "exact", "--context", "8192",
+                                  "--pair-form=layer-pair-serve"});
+    const auto pair_server = parse(pair_file.argv);
+    check(resident_layer_pair(pair_cli) && resident_layer_pair(pair_server) && pair_server.http_serve &&
+          pair_cli.context_tokens == pair_server.context_tokens && !pair_server.mtp.enabled && pair_server.http_batch == 0,
+          "real decoder options bind the same resident form for CLI and server startup");
+    const auto auto_cli = parse({"decoder", "model.gguf", "1", "--pair-form=auto"});
+    check(auto_cli.pair_form == strix::deploy::resident::Form::automatic, "explicit auto remains available");
+    bool bad_pair = false;
+    try { (void)parse({"decoder", "model.gguf", "1", "--pair-form"}); }
+    catch (const std::invalid_argument&) { bad_pair = true; }
+    check(bad_pair, "missing pair form rejected by startup parser");
+#endif
     // 2. the command line wins, and a list given on the command line replaces the file's whole list
     const auto cli = cf::expand_text("http.port = 1\nprefill.disable = [\"hc_output_wmma\"]\n", "/cfg/serve.toml",
         {"decoder", "model.gguf", "--http-port", "2", "--prefill-disable=x"}, table);

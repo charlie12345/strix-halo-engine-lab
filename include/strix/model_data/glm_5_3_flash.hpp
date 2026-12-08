@@ -90,6 +90,16 @@ inline constexpr std::string_view attention_pattern = "kda,kda,kda,dsa";
 inline constexpr std::string_view ffn_pattern = "dense:0-2,moe:3-44";
 } // namespace graph
 namespace moe {
+namespace a4_policy {
+inline constexpr std::string_view a8_layers[] = {"3:all", "44:all"};
+inline constexpr std::string_view evidence = "tools/a4_quality/README.md";
+inline constexpr std::int64_t group[] = {32, 32};
+inline constexpr std::int64_t rotation[] = {128, 128};
+inline constexpr double smooth_alpha = 0x1p-1 /* 0.5 */;
+inline constexpr std::string_view smooth_down = "off";
+inline constexpr std::string_view smooth_gate_up = "off";
+inline constexpr std::string_view weight = "mse_clip";
+} // namespace a4_policy
 inline constexpr std::int64_t experts = 288;
 inline constexpr std::int64_t first_layer = 3;
 inline constexpr std::int64_t intermediate = 2048;
@@ -115,10 +125,35 @@ inline constexpr std::int64_t shared = 1;
 inline constexpr std::int64_t top_k = 8;
 } // namespace moe
 namespace multi_device {
+namespace forms {
+namespace hybrid_ep_tp {
+inline constexpr std::string_view components[] = {"moe"};
+inline constexpr std::string_view expert_partition = "expert_ids";
+inline constexpr std::string_view expert_schedule = "route-balanced";
+inline constexpr std::int64_t ranks = 2;
+inline constexpr std::string_view wire = "reference";
+} // namespace hybrid_ep_tp
+} // namespace forms
 namespace legacy_env {
 inline constexpr std::string_view STRIX_GLM_PF_PIPELINE = "forms.layers";
 inline constexpr std::string_view STRIX_GLM_PF_STAGED = "forms.layers";
 } // namespace legacy_env
+namespace partition {
+inline constexpr std::int64_t dense_units = 1;
+inline constexpr bool drafter = true;
+inline constexpr std::string_view expert_join = "reduce";
+inline constexpr std::int64_t experts = 288;
+inline constexpr std::string_view join = "reduce";
+inline constexpr std::int64_t join_bytes_per_row = 16384;
+inline constexpr std::int64_t layers = 45;
+inline constexpr std::int64_t mixer_units = 64;
+inline constexpr std::int64_t reduce_reference_world = 2;
+inline constexpr std::int64_t seam_bytes_per_row = 8192;
+inline constexpr std::int64_t top_k = 8;
+inline constexpr std::int64_t vocab_units = 154880;
+inline constexpr std::int64_t width = 4096;
+} // namespace partition
+inline constexpr std::int64_t version = 1;
 } // namespace multi_device
 inline constexpr std::string_view name = "glm-5.3-flash";
 namespace pair {

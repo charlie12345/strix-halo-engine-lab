@@ -16,7 +16,7 @@ catch (const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); 
 #include "strix/model_contract.hpp"
 #include "strix/model_manifest.hpp"
 #include "strix/model_runtime_binding.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 #include "strix/session_state_layout.hpp"
 #include "strix/session_state_memory.hpp"
 
@@ -87,7 +87,7 @@ struct Q8Block {
 static_assert(sizeof(Q8Block) == 34);
 
 class FixtureLookup final
-    : public strix::PleLookupBackend {
+    : public strix::PleEmbeddingLookupBackend {
 public:
     explicit FixtureLookup(
         std::vector<std::uint16_t> gathered)
@@ -98,8 +98,8 @@ public:
         return 0x504c455445535401ULL;
     }
 
-    strix::PleLookupHandle start(
-        const strix::PleLookupRequest& request) override {
+    strix::PleEmbeddingLookupHandle start(
+        const strix::PleEmbeddingLookupRequest& request) override {
         if (active_) {
             throw std::logic_error(
                 "fixture lookup already active");
@@ -113,7 +113,7 @@ public:
     }
 
     void finish(
-        strix::PleLookupHandle handle,
+        strix::PleEmbeddingLookupHandle handle,
         std::span<std::byte> destination) override {
         if (!active_ || handle != 1) {
             throw std::invalid_argument(
@@ -134,7 +134,7 @@ public:
     }
 
     void cancel(
-        strix::PleLookupHandle handle) noexcept override {
+        strix::PleEmbeddingLookupHandle handle) noexcept override {
         if (handle == 1) {
             active_ = false;
         }
@@ -224,14 +224,14 @@ void pure_preflight_cases(const strix::ExecutionDispatchContext& source,
     config.upload_pool = nullptr;
     config.enable_owned_event_upload = false;
     config.enable_resident_graph = false;
-    auto contract = strix::build_ple_hash_contract(config.model);
+    auto contract = strix::build_ple_history_hash_contract(config.model);
     auto manifest = *source.resources->model_manifest;
     auto runtime = *source.resources->model_weights;
     auto access = *source.resources->tensor_access;
     auto resources = *source.resources;
     auto context = source;
-    strix::FileMappedPleLookupBackend backend;
-    strix::PleLookupPrefetchState pending;
+    strix::FileMappedPleEmbeddingLookupBackend backend;
+    strix::PleEmbeddingLookupPrefetchState pending;
     // Nonfinite payloads are deliberate: metadata admission must never inspect
     // table/activation/history values or produce the future row's hash.
     std::vector<std::uint16_t> table(
@@ -251,8 +251,8 @@ void pure_preflight_cases(const strix::ExecutionDispatchContext& source,
     resources.model_manifest = &manifest;
     resources.model_weights = &runtime;
     resources.tensor_access = &access;
-    resources.ple_lookup = &backend;
-    resources.ple_hash_contract = &contract;
+    resources.ple_embedding_lookup = &backend;
+    resources.ple_history_hash_contract = &contract;
     resources.ple_prefetch = &pending;
     context.resources = &resources;
     auto launcher = strix::make_hip_ple_launcher("test.ple.pure-preflight", &config);
@@ -337,7 +337,7 @@ void pure_preflight_cases(const strix::ExecutionDispatchContext& source,
     rebind_manifest(); reject(extent_error);
     --manifest.tensors[0].byte_size; rebind_manifest(); reject(extent_error);
     contract.ngram_size = 0; reject(hash_error);
-    contract.ngram_size = strix::PleHashContract::maximum_ngram + 1U; reject(hash_error);
+    contract.ngram_size = strix::PleHistoryHashContract::maximum_ngram + 1U; reject(hash_error);
     contract.multipliers[0] ^= 2U; reject(hash_error);
     contract.row_bytes += 2U; reject(hash_error);
     contract.head_offsets[0] += 1U; reject(hash_error);
@@ -381,11 +381,11 @@ void pure_preflight_cases(const strix::ExecutionDispatchContext& source,
     check(hipStreamDestroy(stream), "destroy pure PLE capture stream");
     unchanged();
 
-    // FileMappedPleLookupBackend is final. Its first real handle proves that
+    // FileMappedPleEmbeddingLookupBackend is final. Its first real handle proves that
     // none of the preceding callbacks started even a subsequently cancelled
     // lookup. This request reads no table payload and performs no upload.
     const std::array<std::uint64_t, 1> row{0};
-    strix::PleLookupRequest lookup;
+    strix::PleEmbeddingLookupRequest lookup;
     lookup.row_ids = row; lookup.row_bytes = contract.row_bytes;
     lookup.table_manifest = &manifest.tensors[0]; lookup.table_runtime = &runtime.tensors[0];
     const auto first_handle = backend.start(lookup);
@@ -418,9 +418,12 @@ template <class T> struct TailBuffer {
     }
 };
 
-void ple_tail_rows_cases() {
-    constexpr std::uint32_t hidden = 2560, streams = 4, taps = 4, ngram = 3, expanded = hidden * streams,
-        history = (taps - 1U) * ngram, max_rows = 300;
+void ple_tail_rows_cases(bool fuse_value_norm = false, bool fuse_history = false) {
+    constexpr std::uint32_t streams = 4, taps = 4, ngram = 3, history = (taps - 1U) * ngram;
+    const std::uint32_t hidden = (fuse_value_norm || fuse_history) ? 2048U : 2560U;
+    const std::uint32_t expanded = hidden * streams, max_rows = fuse_value_norm ? 2U : 300U;
+    const auto row_counts = fuse_value_norm ? std::vector<std::uint32_t>{1U, 2U, 1U}
+        : std::vector<std::uint32_t>{1U, 2U, 9U, 10U, 300U};
     std::uint64_t seed = 0x9e3779b97f4a7c15ULL;
     const auto uniform = [&] {
         seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
@@ -456,12 +459,20 @@ void ple_tail_rows_cases() {
             TailBuffer<std::uint16_t> in_a(std::size_t{max_rows} * in_stride), in_b(in_a.n);
             TailBuffer<std::uint16_t> out_a(std::size_t{max_rows} * out_stride), out_b(out_a.n);
             TailBuffer<std::uint16_t> state_a(std::size_t{expanded} * history), state_b(state_a.n);
+            TailBuffer<std::uint16_t> snapshot(state_a.n);
             const auto state = bf16(state_a.n, 2.0F);
             state_a.put(state); state_b.put(state);
             bool same = true;
             std::size_t compared = 0;
-            // Blocks of 1, 2, 9 (the history), 10 and 300 rows chained on the same state.
-            for (const std::uint32_t rows : {1U, 2U, 9U, 10U, 300U}) {
+            if (!fuse_value_norm) {
+                strix::testing::enqueue_ple_tail(true, keys_b.p, values.p, in_b.p, in_stride, out_b.p, out_stride,
+                    state_b.p, nk, nq, nc, cv, bf16_weights, 0U, hidden, streams, taps, ngram, 1e-6F, scratch_b.p, stream,
+                    false, fuse_history ? snapshot.p : nullptr);
+                check(hipStreamSynchronize(stream), "empty PLE tail synchronize");
+                expect(state_b.read() == state, "empty PLE tail preserves state");
+            }
+            // Chain blocks on the same state, including prefill blocks of the history length.
+            for (const std::uint32_t rows : row_counts) {
                 const auto keys = f32(std::size_t{rows} * expanded, 3.0F);
                 const auto input = bf16(std::size_t{rows} * in_stride, 4.0F);
                 keys_a.put(keys); keys_b.put(keys); values.put(f32(std::size_t{rows} * hidden, 3.0F));
@@ -470,8 +481,9 @@ void ple_tail_rows_cases() {
                 auto* ob = in_place ? in_b.p : out_b.p;
                 strix::testing::enqueue_ple_tail(false, keys_a.p, values.p, in_a.p, in_stride, oa, out_stride, state_a.p, nk, nq, nc,
                     cv, bf16_weights, rows, hidden, streams, taps, ngram, 1e-6F, scratch_a.p, stream);
-                strix::testing::enqueue_ple_tail(true, keys_b.p, values.p, in_b.p, in_stride, ob, out_stride, state_b.p, nk, nq, nc,
-                    cv, bf16_weights, rows, hidden, streams, taps, ngram, 1e-6F, scratch_b.p, stream);
+                strix::testing::enqueue_ple_tail(!fuse_value_norm, keys_b.p, values.p, in_b.p, in_stride, ob, out_stride, state_b.p, nk, nq, nc,
+                    cv, bf16_weights, rows, hidden, streams, taps, ngram, 1e-6F, scratch_b.p, stream, fuse_value_norm,
+                    fuse_history ? snapshot.p : nullptr);
                 check(hipStreamSynchronize(stream), "PLE tail synchronize");
                 const auto ra = in_place ? in_a.read() : out_a.read();
                 const auto rb = in_place ? in_b.read() : out_b.read();
@@ -482,19 +494,91 @@ void ple_tail_rows_cases() {
                 same = same && sa == sb;
                 compared += std::size_t{rows} * expanded + sa.size();
             }
-            std::cout << "PLE tail rows " << (bf16_weights ? "BF16" : "F32") << " weights, "
+            std::cout << (fuse_value_norm ? "PLE fused decode " : fuse_history ? "PLE fused history " : "PLE tail rows ")
+                      << (bf16_weights ? "BF16" : "F32") << " weights, "
                       << (in_place ? "in place" : "separate output") << ": " << compared << " values "
                       << (same ? "identical" : "DIFFER") << '\n';
-            expect(same, "PLE tail rows form is bit-exact against the per-row kernels");
+            expect(same, "PLE scheduled form is bit-exact against the separate kernels");
         }
     }
     check(hipStreamDestroy(stream), "destroy PLE tail stream");
+}
+
+// PLE key/value projection rows with BF16 weights at the Qwen4 shapes (2048 -> 8192 key, 2048 -> 2048
+// value): the launcher's rows shapes (64-row wide groups in tiles of four, then groups of up to eight
+// rows) must reproduce the per-row core::gemv_tree launch bit for bit for every row.
+void ple_bf16_rows_cases() {
+    constexpr std::uint32_t width = 2048, in_stride = width + 64U, max_rows = 141;
+    std::uint64_t seed = 0x2545f4914f6cdd1dULL;
+    const auto uniform = [&] {
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<float>(static_cast<std::uint32_t>(seed >> 40U)) / 16777216.0F * 2.0F - 1.0F;
+    };
+    const auto bf16 = [&](std::size_t count, float scale) {
+        std::vector<std::uint16_t> v(count);
+        for (auto& e : v) e = float_to_bf16(uniform() * scale);
+        return v;
+    };
+    hipStream_t stream = nullptr;
+    check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create PLE BF16 rows stream");
+    TailBuffer<std::uint16_t> input(std::size_t{max_rows} * in_stride);
+    input.put(bf16(input.n, 3.0F));
+    for (const std::uint32_t outputs : {8192U, 2048U}) {
+        TailBuffer<std::uint16_t> weights(std::size_t{outputs} * width);
+        weights.put(bf16(weights.n, 0.05F));
+        TailBuffer<float> rows_out(std::size_t{max_rows} * outputs), row_out(rows_out.n);
+        bool same = true;
+        std::size_t compared = 0;
+        for (const std::uint32_t rows : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 64U, 141U}) {
+            // Clears on the launch stream: hipMemset runs on the null stream, which does not order
+            // against a non-blocking stream, so a clear could land after the projection's stores.
+            check(hipMemsetAsync(rows_out.p, 0xff, rows_out.n * sizeof(float), stream), "clear PLE BF16 rows output");
+            check(hipMemsetAsync(row_out.p, 0, row_out.n * sizeof(float), stream), "clear PLE BF16 row output");
+            strix::testing::enqueue_ple_bf16_projection_rows(true, input.p, in_stride, weights.p, width, outputs, rows, rows_out.p, stream);
+            strix::testing::enqueue_ple_bf16_projection_rows(false, input.p, in_stride, weights.p, width, outputs, rows, row_out.p, stream);
+            check(hipStreamSynchronize(stream), "PLE BF16 rows synchronize");
+            const auto a = rows_out.read(), b = row_out.read();
+            const auto values = std::size_t{rows} * outputs;
+            std::size_t differ = 0, unwritten = 0, first_differ = values;
+            for (std::size_t i = 0; i < values; ++i) {
+                std::uint32_t x = 0, y = 0;
+                std::memcpy(&x, &a[i], 4U);
+                std::memcpy(&y, &b[i], 4U);
+                if (x == y) continue;
+                if (first_differ == values) first_differ = i;
+                ++differ;
+                unwritten += x == 0xffffffffU || y == 0U;
+            }
+            if (differ) {
+                std::uint32_t x = 0, y = 0;
+                std::memcpy(&x, &a[first_differ], 4U);
+                std::memcpy(&y, &b[first_differ], 4U);
+                std::cout << "  rows " << rows << ": " << differ << " differ (" << unwritten << " cleared), first row "
+                          << first_differ / outputs << " output " << first_differ % outputs << std::hex << " rows 0x" << x
+                          << " row 0x" << y << std::dec << '\n';
+            }
+            same = same && differ == 0;
+            compared += values;
+        }
+        std::cout << "PLE BF16 rows " << width << " -> " << outputs << ": " << compared << " values "
+                  << (same ? "identical" : "DIFFER") << '\n';
+        expect(same, "PLE BF16 rows projection is bit-exact against the per-row gemv_tree launches");
+    }
+    check(hipStreamDestroy(stream), "destroy PLE BF16 rows stream");
 }
 
 #include "ple_tile_device.inc"
 }  // namespace
 
 int main(int argc, char** argv) try {
+    if (argc == 2 && std::string(argv[1]) == "--ple-tail-prefill-history") {
+        ple_tail_rows_cases(false, true);
+        return failures == 0 ? 0 : 1;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--ple-tail-decode") {
+        ple_tail_rows_cases(true);
+        return failures == 0 ? 0 : 1;
+    }
     if (argc == 2 && std::string(argv[1]) == "--ple-tile-host") return ple_tile_host::run();
     if (argc == 2 && (std::string(argv[1]) == "--ple-tile-exact" || std::string(argv[1]) == "--ple-tile-inactive")) {
         ple_tile_exact_cases(std::string(argv[1]) == "--ple-tile-inactive");
@@ -506,11 +590,16 @@ int main(int argc, char** argv) try {
         ple_tile_case(rows, 2560U, 10240U, 2560U, 8U, 1, true, false, true);
         return 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--ple-bf16-rows") {
+        ple_bf16_rows_cases();
+        return failures == 0 ? 0 : 1;
+    }
+    ple_bf16_rows_cases();
     ple_tail_rows_cases();
     const auto model =
         strix::ModelContract::qwen38_flash_next();
     const auto hash_contract =
-        strix::build_ple_hash_contract(
+        strix::build_ple_history_hash_contract(
             model);
 
     const auto plan =
@@ -897,7 +986,7 @@ int main(int argc, char** argv) try {
         &state_layout;
     resources.session_state_memory =
         &state_memory;
-    resources.ple_lookup =
+    resources.ple_embedding_lookup =
         &lookup_backend;
 
     strix::ExecutionDispatchContext context;
@@ -948,8 +1037,8 @@ int main(int argc, char** argv) try {
     strix::AllocationGenerationSource upload_generations;
     strix::HipHostUploadBackend upload_backend(1);
     strix::HostUploadPool uploads(upload_backend, upload_generations,
-        {1, strix::PleHashContract::maximum_heads * 512,
-         strix::PleHashContract::maximum_heads * 512, 4096});
+        {1, strix::PleHistoryHashContract::maximum_heads * 512,
+         strix::PleHistoryHashContract::maximum_heads * 512, 4096});
     config.upload_pool = &uploads;
 
     auto launcher =
@@ -960,7 +1049,7 @@ int main(int argc, char** argv) try {
         context,
         launcher.user_data);
     expect(uploads.active_uploads() == 0 &&
-               uploads.allocated_bytes() == strix::PleHashContract::maximum_heads * 512,
+               uploads.allocated_bytes() == strix::PleHistoryHashContract::maximum_heads * 512,
            "PLE event upload retires its exact-generation host source before projections");
 
     std::vector<std::uint16_t> actual(

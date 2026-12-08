@@ -2,6 +2,8 @@
 
 #include "strix/core/loop_spec.hpp"
 #include "strix/engine_profile.hpp"
+#include "strix/pair/partition_spec.hpp"
+#include "strix/lowprec/a4_policy.hpp"
 #include "strix/profile/moe_prefill.hpp"
 #include "strix/session/ring_plan.hpp"
 #include "strix/weight/levers.hpp"
@@ -242,8 +244,52 @@ void validate_moe_prefill(const Value& value) {
     }
 }
 
+// [moe.a4_policy]: the W4A4 expert activation recipe (strix/lowprec/a4_policy.hpp). Every key is checked here so that
+// the generated constants always project into a valid lowprec::a4::Policy.
+void validate_a4_policy(const Value& value) {
+    const std::string path = "moe.a4_policy";
+    const auto& table = expect<Value::Table>(value, path, "a table");
+    known_fields(table, path, {"rotation", "group", "weight", "smooth_gate_up", "smooth_down", "smooth_alpha",
+                               "a8_layers", "evidence"});
+    for (const char* key : {"rotation", "group"}) {
+        const auto& v = required(table, key, path);
+        const auto& list = expect<Value::Array>(v, path + "." + key, "[gate_up, down]");
+        if (list.size() != 2U) bad_field(path + "." + key, "expected [gate_up, down]");
+        for (const auto& item : list) {
+            const auto n = expect<std::int64_t>(item, path + "." + key, "an integer");
+            if (std::string_view(key) == "rotation" ? !lowprec::a4::valid_rotation(n) : !lowprec::a4::valid_group(n))
+                bad_field(path + "." + key, std::string_view(key) == "rotation" ? "expected 0, 32, 64 or 128"
+                                                                                  : "expected 16, 32 or 64");
+        }
+    }
+    lowprec::a4::WeightRule rule{};
+    if (!lowprec::a4::parse_weight(expect<std::string>(required(table, "weight", path), path + ".weight", "a string"),
+                                   rule))
+        bad_field(path + ".weight", "expected amax or mse_clip");
+    for (const char* key : {"smooth_gate_up", "smooth_down"}) {
+        lowprec::a4::Smooth smooth{};
+        if (!lowprec::a4::parse_smooth(expect<std::string>(required(table, key, path), path + "." + key, "a string"),
+                                       smooth))
+            bad_field(path + "." + key, "expected off or calibrated");
+    }
+    if (const auto alpha = table.find("smooth_alpha"); alpha != table.end()) {
+        const auto a = expect<double>(alpha->second, path + ".smooth_alpha", "a real");
+        if (!(a > 0.0 && a < 1.0)) bad_field(path + ".smooth_alpha", "expected 0 < alpha < 1");
+    }
+    if (const auto layers = table.find("a8_layers"); layers != table.end()) {
+        const auto& list = expect<Value::Array>(layers->second, path + ".a8_layers", "an array of words");
+        if (list.size() > lowprec::a4::kMaxFallbacks) bad_field(path + ".a8_layers", "too many fallback ranges");
+        for (const auto& item : list) {
+            lowprec::a4::LayerFallback f{};
+            if (!lowprec::a4::parse_fallback(expect<std::string>(item, path + ".a8_layers", "a string"), f))
+                bad_field(path + ".a8_layers", "expected L[-M]:gate_up|down|all");
+        }
+    }
+}
+
 void validate_and_project(model_description::ModelDescription& description, std::string_view model,
                           std::span<const std::string_view> lever_names) {
+    (void)pair::partition::declared_spec(description);
     if (const auto* drafter = description.find("drafter"))
         validate_drafter(expect<Value::Table>(*drafter, "drafter", "a table"));
     if (const auto* weights = description.find("weights"))
@@ -264,6 +310,7 @@ void validate_and_project(model_description::ModelDescription& description, std:
         (void)core::loop_spec(description);
     }
     if (const auto* prefill = description.find("moe.prefill_operands")) validate_moe_prefill(*prefill);
+    if (const auto* a4 = description.find("moe.a4_policy")) validate_a4_policy(*a4);
     if (auto found = description.fields.find("profile"); found != description.fields.end())
         project_profiles(found->second, model, lever_names);
 }

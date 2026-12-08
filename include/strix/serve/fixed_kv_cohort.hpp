@@ -16,7 +16,7 @@
 #include "strix/serve/slot_windows.hpp"
 #include "strix/session/kv.hpp"
 #include "strix/session/slot_rows.hpp"
-#include "strix/spec/drafter_source.hpp"
+#include "strix/spec/draft/drafter_source.hpp"
 #include "strix/spec/verify/resident_block_policy.hpp"
 
 #include <algorithm>
@@ -139,10 +139,14 @@ public:
     virtual void release_round_draft_lane(std::uint32_t) {}
     virtual void set_resident_lane_count(unsigned) {}
     virtual void report_round_draft_memory(std::string_view) const {}
+    // The binding's counters over the busy window that just closed (CohortBackend::run_window_receipt).
+    [[nodiscard]] virtual std::string run_window_receipt() { return {}; }
     virtual void admit_round_draft_lane(std::uint32_t) {}
     [[nodiscard]] virtual bool round_draft_ready(std::uint32_t, std::uint64_t) const { return true; }
     [[nodiscard]] virtual bool wide_draft_eligible(std::uint64_t) const { return true; }
     virtual bool reserve_resident_round(std::span<CohortProposal>) { return false; }
+    // STRIX_SERVE_ROUND_CHAIN: a settled fixed-depth round of these windows chains with device-resident proposals.
+    [[nodiscard]] virtual bool chains_resident_round(std::span<const session::SlotRows>) const { return false; }
     virtual void propose_round(std::span<const CohortProposal>) {}
     virtual void propose(std::uint32_t, std::uint32_t, std::vector<std::uint32_t>&, std::vector<double>&) {}
 };
@@ -169,7 +173,12 @@ public:
 }
 // STRIX_SERVE_FIXED_DEPTH: the reference rule (K drafts for every request every step, no cost gate). Unset, the
 // engine's band decides (CohortConfig::fixed_depth_rows, model data: a batched round whose fixed shape, width x (K + 1)
-// rows, fits the band runs fixed; 0 = no band); "1" forces it at every width, "0" keeps the incumbent policy everywhere.
+// rows, fits the band runs fixed; 0 = no band); "1" forces it at every width, "0" keeps the incumbent policy everywhere;
+// a row count of at least one two-lane fixed round (16) replaces the engine's band with that band, so a serve program
+// binds its own width limit with one value ("512": every round of up to 64 live lanes drafts K, wider rounds keep the
+// price). The floor guard is never consulted by a fixed round, so inside the band it cannot suspend speculation.
+// An explicit setting ("1" or a band) also bypasses the per-lane acceptance trim (AdaptiveDraftPolicy::depth,
+// cohort_decode.cpp rooms), which otherwise cut a K = 7 grant to 2-3 drafts per lane; the engine band keeps the trim.
 // Every live lane of a batched served
 // round (two or more lanes, not a wide round) is offered depth min(max_draft, K) capped only by the structural
 // limits (verify budget, physical rows, the lane's window/positions/tokens); the measured lane-cost policy, the
@@ -178,28 +187,68 @@ public:
 struct FixedServeDepth {
     static constexpr auto control = "STRIX_SERVE_FIXED_DEPTH";
     static constexpr std::uint32_t depth = 7U;
+    static constexpr std::uint32_t every_width = std::numeric_limits<std::uint32_t>::max();
+    static constexpr std::uint32_t min_band_rows = 2U * (depth + 1U);
 
+    // Band rows of an explicit setting: "1" -> every width; a whole row count >= min_band_rows -> that band; any
+    // other value -> 0 (off). Unset or empty (nullptr / "") is not a setting: the caller keeps the engine's band.
+    [[nodiscard]] static constexpr std::uint32_t setting_band(const char* value) noexcept {
+        if (value == nullptr || *value == '\0') return 0U;
+        if (value[0] == '1' && value[1] == '\0') return every_width;
+        std::uint64_t rows = 0U;
+        for (const char* c = value; *c != '\0'; ++c) {
+            if (*c < '0' || *c > '9' || rows > every_width / 10U) return 0U;
+            rows = rows * 10U + static_cast<std::uint64_t>(*c - '0');
+        }
+        return rows >= min_band_rows && rows < every_width ? static_cast<std::uint32_t>(rows) : 0U;
+    }
+    // The band a round is measured against: the explicit setting (empty is off, like any value that is neither "1"
+    // nor a band), else the engine's rows.
+    [[nodiscard]] static constexpr std::uint32_t resolve_band(const char* value, std::uint32_t engine_rows) noexcept {
+        return value == nullptr ? engine_rows : setting_band(value);
+    }
+    // Read once and kept as an owned copy: a later change of the process environment cannot leave it dangling.
+    [[nodiscard]] static const char* setting() {
+        static const std::optional<std::string> value = [] {
+            const char* text = envcfg::text(control);
+            return text != nullptr ? std::optional<std::string>(text) : std::optional<std::string>();
+        }();
+        return value ? value->c_str() : nullptr;
+    }
+    // Explicitly on: at every width ("1") or inside an explicit band.
     [[nodiscard]] static bool requested() {
-        static const bool on = envcfg::flag(control, false, EnvFlagMatch::exact);
+        static const bool on = setting_band(setting()) != 0U;
         return on;
     }
-    // The explicit setting: unset -> the band decides; "1" -> on at every width; any other value -> off.
     [[nodiscard]] static bool overridden() {
-        static const bool set = envcfg::text(control) != nullptr;
+        static const bool set = setting() != nullptr;
         return set;
     }
-    // Whether a round of `width` live lanes runs the fixed depth: the explicit setting, else the engine's band.
+    // A fixed round of an explicit row band keeps its K rows against the per-lane acceptance trim. "1" (every width,
+    // bound by other presets) keeps the trim, so only a program that names its band changes that schedule.
+    [[nodiscard]] static constexpr bool bypasses_trim(bool fixed_round, const char* value) noexcept {
+        const auto band = setting_band(value);
+        return fixed_round && band != 0U && band != every_width;
+    }
+    [[nodiscard]] static bool bypasses_trim(bool fixed_round) { return bypasses_trim(fixed_round, setting()); }
+    // Whether a round of `width` live lanes runs the fixed depth inside `band_rows` (every_width: always).
     [[nodiscard]] static constexpr bool in_band(std::uint32_t width, std::uint32_t band_rows) noexcept {
         return band_rows != 0U && static_cast<std::uint64_t>(width) * (depth + 1U) <= band_rows;
     }
     [[nodiscard]] static bool active(std::uint32_t width, std::uint32_t band_rows) {
-        return overridden() ? requested() : in_band(width, band_rows);
+        return in_band(width, resolve_band(setting(), band_rows));
     }
-    [[nodiscard]] static std::string band_receipt(std::uint32_t band_rows) {
-        return std::string("strix-fixed-depth-band/v1 depth=") + std::to_string(depth) + " band_rows=" +
-               std::to_string(band_rows) + " max_width=" + std::to_string(band_rows / (depth + 1U)) + " source=" +
-               (overridden() ? (requested() ? "env-on" : "env-off") : band_rows != 0U ? "engine" : "none");
+    [[nodiscard]] static std::string band_receipt(const char* value, std::uint32_t engine_rows) {
+        const auto rows = resolve_band(value, engine_rows);
+        const bool set = value != nullptr;
+        const auto shown = rows == every_width ? std::string("all") : std::to_string(rows);
+        const auto width = rows == every_width ? std::string("all") : std::to_string(rows / (depth + 1U));
+        return std::string("strix-fixed-depth-band/v1 depth=") + std::to_string(depth) + " band_rows=" + shown +
+               " max_width=" + width + " source=" +
+               (set ? (rows == every_width ? "env-on" : rows != 0U ? "env-band" : "env-off")
+                    : rows != 0U ? "engine" : "none");
     }
+    [[nodiscard]] static std::string band_receipt(std::uint32_t band_rows) { return band_receipt(setting(), band_rows); }
     // The depth a fixed round offers: the configured maximum, capped by K and by the structural round limit.
     [[nodiscard]] static constexpr std::uint32_t offer(std::uint32_t max_draft, std::uint32_t structural) noexcept {
         return std::min({max_draft, depth, structural});
@@ -517,6 +566,9 @@ public:
             if (!staged_) decoder_->backfill_served_slots(live);
         }
     }
+    [[nodiscard]] std::string run_window_receipt() override {
+        return lanes_binding_ ? lanes_binding_->run_window_receipt() : std::string{};
+    }
     // Idle release (lazy decoders): the decoder lists lanes idle for its hold; a lane live here or still waiting for
     // a deferred release is never returned. The lane's drafter context goes with its decoder slot, in one batch.
     std::uint32_t release_idle_lanes(std::chrono::steady_clock::time_point now) override {
@@ -740,7 +792,7 @@ public:
         if constexpr (kCoForward) {
             if (emits_first_ && lanes_ > 1U) return decoder_->co_forward_limits();
         } else {
-            if (emits_first_ && lanes_ > 1U) return phase_program_rows(phase_, rows_per_forward());
+            if (lanes_ > 1U) return phase_program_rows(phase_, rows_per_forward());
         }
         return {};
     }
@@ -769,11 +821,19 @@ public:
         }
     }
 
+    [[nodiscard]] bool admits_staged_programs(std::span<const CohortPrompt> prompts,
+                                               std::span<const CohortGroup> groups, std::size_t rows) const override {
+        if constexpr (kStageMixedForward && requires(const Decoder& decoder) {
+            decoder.admits_staged_programs(prompts, groups, rows);
+        }) return decoder_->admits_staged_programs(prompts, groups, rows);
+        return false;
+    }
+
     void verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
                              std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) override {
         if constexpr (kPhasePrograms || kGenericPhases) {
             const auto limits = forward_prompt_rows();
-            if (limits.phase_programs && !prompts.empty()) {
+            if (limits.phase_programs && !prompts.empty() && !admits_staged_programs(prompts, groups, tokens.size())) {
                 verify_phase_programs(prompts, groups, tokens, top, limits);
                 return;
             }
@@ -832,14 +892,27 @@ public:
                 if (!decode_first) append_decode();
 
                 co_forward_top_.resize(scores);
-                auto lease = lease_co_forward(prompt_rows + tokens.size());
+                auto lease = limits.phase_programs ? lease_co_forward(prompt_rows) :
+                                                     lease_co_forward(prompt_rows + tokens.size());
                 try {
                     const auto staged_members = staged ? groups.size() : 0U;
                     if constexpr (kStageMixedForward) {
                         // The backend owns the KV transaction until this call returns. On failure it must unwind
                         // any new window or prompt state before the cohort withdraws the unpublished replies.
                         const MixedForwardBatch batch(co_forward_members_, limits.co_forward_rows, scores, staged_members);
-                        decoder_->forward_slots_mixed(batch, co_forward_top_);
+                        if constexpr (std::same_as<decltype(decoder_->forward_slots_mixed(batch, co_forward_top_)), bool>) {
+                            if (!decoder_->forward_slots_mixed(batch, co_forward_top_)) {
+                                if constexpr (kPhasePrograms || kGenericPhases) {
+                                    if (limits.phase_programs) {
+                                        if (lease) lease->complete();
+                                        lease.reset();
+                                        verify_phase_programs(prompts, groups, tokens, top, limits);
+                                        return;
+                                    }
+                                }
+                                throw std::runtime_error("fixed KV cohort: staged program declined without a fallback");
+                            }
+                        } else decoder_->forward_slots_mixed(batch, co_forward_top_);
                     } else {
                         decoder_->forward_slots_with_prompts(co_forward_members_, co_forward_top_, staged_members);
                     }
@@ -1421,6 +1494,9 @@ public:
         } else {
             propose(lane.lane, lane.room, tokens, probability);
         }
+    }
+    [[nodiscard]] bool chains_resident_round(std::span<const session::SlotRows> windows) const override {
+        return !kProposes && lanes_binding_ && lanes_binding_->chains_resident_round(windows);
     }
     [[nodiscard]] bool proposes_in_round() const override {
         if constexpr (kRoundProposes && requires(const Decoder& view) { { view.proposes_in_round() } -> std::convertible_to<bool>; })
@@ -2072,14 +2148,13 @@ private:
                                ForwardPromptRows limits) requires(kPackedPromptPieces || kGenericPhases) {
         before_work();
         validate_decode_groups(groups, tokens, top);
-        if (tokens.size() > limits.co_forward_rows ||
-            (limits.members != 0U && prompts.size() + groups.size() > limits.members))
+        limits.validate_combined_rows(prompts, tokens.size());
+        if (limits.members != 0U && prompts.size() + groups.size() > limits.members)
             throw std::invalid_argument("fixed KV cohort: mixed iteration exceeds its capacity");
         std::size_t prompt_rows = 0;
         for (const auto& member : prompts) {
             if (member.lane >= lanes_ || active_slots_[member.lane] != 0U || member.tokens.empty() ||
-                member.tokens.size() > limits.piece(member.first) || member.tokens.size() > limits.rows - prompt_rows ||
-                member.tokens.size() > limits.co_forward_rows - tokens.size() - prompt_rows)
+                member.tokens.size() > limits.piece(member.first) || member.tokens.size() > limits.rows - prompt_rows)
                 throw std::invalid_argument("fixed KV cohort: invalid mixed iteration prompt");
             active_slots_[member.lane] = 1U;
             prompt_rows += member.tokens.size();
@@ -2102,12 +2177,13 @@ private:
         while (!prompts.empty()) {
             const auto& first = prompts.front();
             std::size_t count = 1U, rows = 0U;
-            if constexpr (kPackedPromptPieces)
-                count = std::max(std::size_t{1U}, phase_prompt_prefix(prompts, capacity));
+            if constexpr (kPackedPromptPieces) {
+                if (emits_first_) count = std::max(std::size_t{1U}, phase_prompt_prefix(prompts, capacity));
+            }
             if (count == 1U) {
                 rows = first.tokens.size();
                 prefill_request(first.lane, first.tokens, first.first, phase_prompt_scope(first));
-                if (first.final) retain(first, prefill_top(first.lane), 0U);
+                if (emits_first_ && first.final) retain(first, prefill_top(first.lane), 0U);
             } else if constexpr (kPackedPromptPieces) {
                 const auto chunks = prompts.first(count);
                 auto lease = lease_prefill_group(chunks);
@@ -2323,7 +2399,8 @@ private:
                 windows_.push_back({group.lane, group.lane, static_cast<std::uint32_t>(offset), group.rows, group.reads_scores});
                 mixed_lanes_.push_back({group.lane, group.rows});
                 mixed_prompt_windows_.push_back(static_cast<std::uint8_t>(group.prompt_window));
-                if (kMixedScoreReaderSet || !usable.empty()) mixed_score_readers_.push_back(group.reads_scores);
+                if constexpr (kMixedScoreReaderSet) mixed_score_readers_.push_back(group.reads_scores);
+                else if (!usable.empty()) mixed_score_readers_.push_back(group.reads_scores);
                 const auto rows = tokens.subspan(offset, group.rows);
                 window_tokens_.insert(window_tokens_.end(), rows.begin(), rows.end());
                 staged_rows += group.rows;

@@ -32,6 +32,10 @@ namespace strix::gemma4::profile {
 using strix::profile::Name;
 using strix::profile::name;
 enum class App : unsigned { engine = 1, decode_bench = 2, prefill_bench = 4 };
+
+inline constexpr char packed_ple_lever[] = "prefill_packed_ple";
+inline constexpr char packed_ple_switch[] = "STRIX_G4_PREFILL_PACKED_PLE";
+inline constexpr char packed_ple_identity[] = "g4-wmma-pf-v1-packed-ple-v1";
 using strix::profile::Kind;
 using strix::profile::kind_name;
 

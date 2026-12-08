@@ -44,7 +44,7 @@ __device__ __forceinline__ void core(const Args& p,
 // Staging: the Q8_0 block decoder, or a low-bit storage decoder of the same interface (core/lowbit_f16_staging.hpp,
 // core/decoded_f16_staging.hpp). kRoundBf16 stores the BF16-rounded FP32 sum (round_stored, RoundStore::incumbent).
 template <unsigned Capacity, class Staging = q8_f16_staging::Q8F16Staging, bool kRoundBf16 = false>
-__device__ __forceinline__ void q8_core(const Args& p, Storage& lds, const Q8ProjectionGroup<Capacity>& group) {
+__device__ __forceinline__ void q8_core(const Args& p, Storage& lds, const Q8WeightProjectionGroup<Capacity>& group) {
     constexpr bool kA16 = false;
 #else
 template <Layout L, class Store, bool kA16 = false>

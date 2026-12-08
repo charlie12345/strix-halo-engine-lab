@@ -503,7 +503,8 @@ void narrow_bits(std::mt19937& rng, cudaStream_t stream) {
         for (const auto& [k, n] : {std::pair{2304U, 2304U}, std::pair{1152U, 2304U}}) {
             NarrowVisit<F> v(k, n, narrow_runs(r), 1U, rng);
             for (const auto decode : {view::Decode::reference, view::Decode::shift}) {
-                if (F != Format::nvfp4 && decode == view::Decode::shift) continue;
+                if constexpr (F != Format::nvfp4)
+                    if (decode == view::Decode::shift) continue;
                 const auto ref = narrow_run(v, Arm::staged, decode, stream);
                 for (const Arm arm : {Arm::r16, Arm::r16_pdl, Arm::tall, Arm::r64_pdl}) {
                     char label[160];

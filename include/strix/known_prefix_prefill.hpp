@@ -1,8 +1,9 @@
 #pragma once
 
-#include "strix/compiled_speculative_verify.hpp"
+#include "strix/compact_prefill_storage.hpp"
+#include "strix/spec/verify/compiled_speculative_verify.hpp"
+#include "strix/spec/verify/speculative_verify_runtime.hpp"
 #include "strix/moe/exact_grouped_workspace.hpp"
-#include "strix/speculative_verify_runtime.hpp"
 #include <stdexcept>
 
 namespace strix {
@@ -34,6 +35,9 @@ struct KnownPrefillRequest {
     // Owner may preserve the complete legacy stage-image ABI.
     bool compact_stage_images=true;
     bool exact_grouped_moe=false;
+    // Build capability the plan admits BF16 workspace levers against (this binary's by default; host tests model both).
+    // Last field: positional initializers in apps/ and tests/ keep their meaning.
+    bool compact_prefill_storage_built=kCompactPrefillStorage;
 };
 struct CompiledKnownPrefixPrefill {
     std::uint32_t logical_rows=0;
@@ -53,6 +57,17 @@ struct CompiledKnownPrefixPrefill {
     std::uint64_t workspace_budget_bytes=0,host_metadata_payload_budget_bytes=0;
     std::uint64_t host_metadata_payload_bytes=0;
 };
+
+enum class KnownPrefillMoeRows { tiled, a8_csr, grouped };
+
+// Native H32 borrows the eight-row union metadata and reserves WMMA scratch
+// separately. Only the incumbent block-GEMV chain needs the grouped scratch.
+[[nodiscard]] KnownPrefillMoeRows known_prefill_moe_rows(const CompiledKnownPrefixPrefill& plan,
+    bool full_moe, bool a8_q51, bool a8_q80, bool prompt_wmma) noexcept;
+// Per-row bytes the BF16 QSA input images save on the full-T workspace (0 when the lever is off or the smaller layout
+// would alias an incumbent one). refused_build throws invalid_argument naming the build option.
+[[nodiscard]] std::uint64_t compact_qsa_input_savings(const ModelContract& model, bool compact_output,
+    CompactPrefillAdmission admission);
 [[nodiscard]] CompiledKnownPrefixPrefill compile_known_prefix_prefill(
     const ModelContract&,const CompiledSerialExecution&,const ModelManifest&,
     const ExecutionTensorAccessPlan&,const KnownPrefillRequest&);

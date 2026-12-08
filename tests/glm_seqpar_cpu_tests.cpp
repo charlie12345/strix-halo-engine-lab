@@ -162,13 +162,13 @@ void bandwidth_bound() {
 // Exercise the production scheduler over consecutive layers. Lane state models
 // publications/consumers, independently of how quickly the DMA queue progresses.
 void single_stream_schedule(unsigned tiles) {
-    using S = SeqparStep;
+    using S = strix::pair::RowShardStep;
     struct Lane { unsigned gather = 0, reduce = 0, attention = 0, post = 0; };
     std::array<Lane, 2> lanes{};
     unsigned grouped = 0;
     for (unsigned layer = 0; layer < 3; ++layer) {
         unsigned attention_done = 0;
-        seqpar_single_layer(tiles, [&](S step, unsigned i) {
+        strix::pair::run_row_shard_layer(tiles, [&](S step, unsigned i) {
             require(i < tiles);
             auto& lane = lanes[i];
             switch (step) {
@@ -326,8 +326,8 @@ int main() {
         rejects([=] { (void)seqpar_compute_streams(value); });
     rejects([] { (void)seqpar_moe_piece(0, 0); });
     rejects([] { (void)seqpar_moe_piece(8192, 8192); });
-    rejects([] { seqpar_single_layer(0, [](SeqparStep, unsigned) {}); });
-    rejects([] { seqpar_single_layer(3, [](SeqparStep, unsigned) {}); });
+    rejects([] { strix::pair::run_row_shard_layer(0, [](strix::pair::RowShardStep, unsigned) {}); });
+    rejects([] { strix::pair::run_row_shard_layer(3, [](strix::pair::RowShardStep, unsigned) {}); });
     single_stream_schedule(1);
     single_stream_schedule(2);
     for (unsigned rows : {2U, 6U, 4096U, 8192U, 8194U, 16384U, 32768U, 65536U}) moe_pieces(rows);

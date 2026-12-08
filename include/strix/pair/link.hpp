@@ -20,6 +20,10 @@ namespace strix::pair {
 // (strix/dist/open_transport.hpp). Both ranks block here until the peer appears: the first common
 // point of a pair run.
 inline dist::OpenedTransport open_device_link(unsigned rank, std::string_view prefix, std::uint16_t port, bool device = true) {
+    // This overload opens the legacy single link. N-rank routes take the neighbor list from resolve_pair_flags.
+    const auto* topology = device::resolved_process_topology();
+    if (rank > 1U || (topology && topology->size() > 2U))
+        throw std::invalid_argument("pair prefill: single-link opener requires a two-rank route");
     const std::string base(prefix);
     const char* transport_env = std::getenv((base + "_TRANSPORT").c_str());
     std::string spec = transport_env ? transport_env : "usb4auto";

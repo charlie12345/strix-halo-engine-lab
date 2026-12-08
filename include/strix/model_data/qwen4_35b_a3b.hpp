@@ -29,6 +29,24 @@ inline constexpr std::int64_t vocab = 248320;
 } // namespace dims
 namespace drafter {
 inline constexpr std::string_view arms[] = {"mtp", "lookup"};
+namespace decode {
+namespace shared {
+inline constexpr double confidence_cut = 0x1.999999999999ap-1 /* 0.8 */;
+inline constexpr std::string_view device = "gfx115?";
+inline constexpr bool group_by_depth = true;
+inline constexpr std::string_view proposal_quant = "q4_0";
+inline constexpr std::int64_t proposal_vocabulary_rows = 32768;
+inline constexpr bool require_width_identity = true;
+} // namespace shared
+namespace solo {
+inline constexpr double confidence_cut = 0x1.8p-1 /* 0.75 */;
+inline constexpr std::string_view device = "gfx115?";
+inline constexpr bool group_by_depth = true;
+inline constexpr std::string_view proposal_quant = "q4_0";
+inline constexpr std::int64_t proposal_vocabulary_rows = 32768;
+inline constexpr bool require_width_identity = true;
+} // namespace solo
+} // namespace decode
 inline constexpr std::string_view kind = "model";
 inline constexpr std::string_view weights = "q8_0";
 } // namespace drafter
@@ -39,6 +57,9 @@ inline constexpr std::string_view expert_gate_up[] = {"q8_0"};
 inline constexpr std::string_view index_projection = "bf16";
 inline constexpr std::string_view normalization = "f32";
 } // namespace formats
+namespace gates {
+inline constexpr std::string_view fast_v2 = "k-gatev2-q4k-l2048-r120-v1";
+} // namespace gates
 namespace gdn {
 inline constexpr std::int64_t conv_kernel = 4;
 inline constexpr bool conv_silu = true;
@@ -62,6 +83,16 @@ inline constexpr std::int64_t kv_heads = 1;
 inline constexpr std::int64_t n_heads = 4;
 } // namespace indexer
 namespace moe {
+namespace a4_policy {
+inline constexpr std::string_view a8_layers[] = {"0:all", "39:all"};
+inline constexpr std::string_view evidence = "tools/a4_quality/README.md";
+inline constexpr std::int64_t group[] = {32, 32};
+inline constexpr std::int64_t rotation[] = {128, 128};
+inline constexpr double smooth_alpha = 0x1p-1 /* 0.5 */;
+inline constexpr std::string_view smooth_down = "off";
+inline constexpr std::string_view smooth_gate_up = "off";
+inline constexpr std::string_view weight = "mse_clip";
+} // namespace a4_policy
 inline constexpr std::int64_t experts = 256;
 inline constexpr std::int64_t intermediate = 512;
 inline constexpr bool norm_topk_probability = true;
@@ -77,6 +108,13 @@ namespace multi_device {
 inline constexpr std::string_view default_ = "single";
 inline constexpr std::string_view fallback = "single";
 namespace forms {
+namespace hybrid_ep_tp {
+inline constexpr std::string_view components[] = {"moe"};
+inline constexpr std::string_view expert_partition = "expert_ids";
+inline constexpr std::string_view expert_schedule = "route-balanced";
+inline constexpr std::int64_t ranks = 2;
+inline constexpr std::string_view wire = "reference";
+} // namespace hybrid_ep_tp
 namespace replica {
 inline constexpr std::string_view objective = "throughput";
 inline constexpr std::int64_t ranks = 2;
@@ -90,6 +128,21 @@ inline constexpr std::string_view STRIX_QWEN_PF_PIPE = "forms.layers";
 inline constexpr std::string_view STRIX_QWEN_PF_PIPE_CHUNK = "forms.layers.window_rows";
 inline constexpr std::string_view STRIX_QWEN_PF_PIPE_CUT = "forms.layers.cut";
 } // namespace legacy_env
+namespace partition {
+inline constexpr std::int64_t dense_units = 1;
+inline constexpr bool drafter = true;
+inline constexpr std::string_view expert_join = "slots";
+inline constexpr std::int64_t experts = 256;
+inline constexpr std::string_view join = "gather";
+inline constexpr std::int64_t join_bytes_per_row = 8192;
+inline constexpr std::int64_t layers = 40;
+inline constexpr std::int64_t mixer_units = 16;
+inline constexpr std::int64_t reduce_reference_world = 0;
+inline constexpr std::int64_t seam_bytes_per_row = 20496;
+inline constexpr std::int64_t top_k = 8;
+inline constexpr std::int64_t vocab_units = 248320;
+inline constexpr std::int64_t width = 2048;
+} // namespace partition
 namespace regimes {
 namespace concurrent {
 inline constexpr std::int64_t min_ready_requests = 2;
@@ -131,7 +184,7 @@ namespace hip {
 inline constexpr std::string_view model_file = "qwen4fix4-g5.gguf";
 inline constexpr std::string_view model_pack = "qwen4-udplus-g5-q5ple-v1";
 } // namespace hip
-inline constexpr std::string_view levers = "fast";
+inline constexpr std::string_view levers = "turbo";
 } // namespace turbo
 } // namespace presets
 namespace rope {
@@ -153,6 +206,23 @@ inline constexpr std::string_view attention_kv = "bf16";
 inline constexpr std::int64_t bytes_bf16 = 2;
 inline constexpr std::int64_t bytes_fp32 = 4;
 } // namespace storage
+namespace vision {
+inline constexpr std::int64_t depth = 27;
+inline constexpr std::string_view hidden_act = "gelu_pytorch_tanh";
+inline constexpr std::int64_t hidden_size = 1152;
+inline constexpr std::int64_t image_token_id = 248056;
+inline constexpr std::int64_t intermediate_size = 4304;
+inline constexpr std::int64_t num_heads = 16;
+inline constexpr std::int64_t num_position_embeddings = 2304;
+inline constexpr std::int64_t out_hidden_size = 2048;
+inline constexpr std::int64_t patch_size = 16;
+inline constexpr std::string_view projector_type = "qwen3vl_merger";
+inline constexpr std::int64_t spatial_merge_size = 2;
+inline constexpr std::int64_t temporal_patch_size = 2;
+inline constexpr std::int64_t video_token_id = 248057;
+inline constexpr std::int64_t vision_end_token_id = 248054;
+inline constexpr std::int64_t vision_start_token_id = 248053;
+} // namespace vision
 namespace weights {
 namespace role {
 inline constexpr std::string_view dense = "q8_0";

@@ -1,3 +1,4 @@
+#include "strix/levers.hpp"
 #include "strix/spec/mtp/mtp_window_controller.hpp"
 #include "strix/spec/mtp/mtp_batch_window_controller.hpp"
 #include "strix/serve/row_budget.hpp"
@@ -81,7 +82,8 @@ bool MtpMinPWindowController::fresh() const noexcept {
 // Calibrated acceptance: the bin's observed rate with a two-draft prior at p.
 double MtpMinPWindowController::acceptance(float p) const {const auto b=bin(p);return (accepted_[b]+2.0*p)/(tested_[b]+2.0);}
 void MtpMinPWindowController::calibrate(std::span<const float> p,std::size_t accepted_drafts,std::size_t verified_rows) {
-    for(std::size_t j=0;j<p.size() && j<external_first_ && j<verified_rows && j<=accepted_drafts;++j){
+    for(std::size_t j=0;j<p.size() && j<verified_rows && j<=accepted_drafts;++j){
+        if(j>=external_first_ && j-external_first_<external_.size())continue;
         const auto b=bin(p[j]);tested_[b]+=1.0;if(j<accepted_drafts)accepted_[b]+=1.0;}
 }
 void MtpMinPWindowController::set_external_rows(std::size_t first,std::span<const double> acceptance) {
@@ -97,7 +99,22 @@ double MtpMinPWindowController::expected_tokens(std::uint32_t rows,std::span<con
         expected+=run;}
     return expected;
 }
+spec::MtpDraftSchedule MtpMinPWindowController::draft_schedule() const {
+    spec::MtpDraftSchedule plan;
+    if (timing_independent_ || min_probability_ <= 0.0F || owners_.size() > plan.max_depth ||
+        owners_.back().rows - 1U > plan.max_depth || !external_.empty()) return plan;
+    plan.kind = spec::MtpDraftSchedule::Kind::min_p;
+    plan.serial = cost(serial_, serial_prior_);
+    std::copy(accepted_.begin(), accepted_.end(), plan.accepted);
+    std::copy(tested_.begin(), tested_.end(), plan.tested);
+    for (const auto& owner : owners_)
+        plan.owners[plan.count++] = {cost(owner.cost, owner.prior), owner.rows, single_sample(owner)};
+    return plan;
+}
 bool MtpMinPWindowController::worth_drafting(std::span<const float> p) const {
+    const auto plan = draft_schedule();
+    if (plan.kind != spec::MtpDraftSchedule::Kind::off && p.size() <= plan.max_depth)
+        return plan.keep(static_cast<std::uint32_t>(p.size()), p.data(), nullptr);
     if(timing_independent_ || min_probability_<=0.0F || p.empty()) return true;
     const auto usable=p.size()+1U;
     double best=known(serial_,serial_prior_)?1.0/cost(serial_,serial_prior_):0.0;
@@ -185,7 +202,7 @@ std::array<std::uint32_t,3> batch_key(std::span<const std::uint32_t> rows) {
 }
 }
 MtpBatchWindowController::Rule MtpBatchWindowController::rule_from_env(bool baseline) {
-    const char* v=std::getenv("STRIX_MTP_JOINT_PLAN");
+    const char* v=::strix::levers::raw("STRIX_MTP_JOINT_PLAN");
     if(!v && !baseline && mtp_serve_row_budget_enabled()) return parse_rule("budget");
     return v?parse_rule(v):parse_rule(baseline?"production":"calibrated-c3");
 }
@@ -200,9 +217,10 @@ std::uint32_t mtp_serve_joint_group_lanes(std::uint64_t cycle) noexcept {
         try {
             const char* raw=envcfg::text("STRIX_SERVE_JOINT_GROUP_LANES");
             if(raw && std::string_view(raw)=="ab") return 0U;
-            // Default 16: above the lane bound one group (one weight read) takes up to 16 requests. Same token ids
-            // as 8 per request; 9 lanes 171.8 against 211.8 ms per cycle (joint16 receipt, 16-nov). The earlier
-            // 9-lane stall was the wide launchers' eight-session tables (kCohortWideMaxSessions). 8 = old form.
+            // Default kMtpJointGroupLanesMax (64): above the lane bound one group (one weight read, one verify pass)
+            // takes every request of the round up to 64. Same token ids as 8 per request; 9 lanes 171.8 against
+            // 211.8 ms per cycle (joint16 receipt, 16-nov). Rounds of up to 16 requests group exactly as with the
+            // former default 16. The earlier 9-lane stall was the wide launchers' session tables. 8 = old form.
             return envcfg::number<std::uint32_t>("STRIX_SERVE_JOINT_GROUP_LANES",kMtpJointGroupLanesMax,8U,kMtpJointGroupLanesMax);
         } catch(...) {return kMtpJointGroupLanesMax;}}();
     return lanes?lanes:(cycle&1U)?8U:kMtpJointGroupLanesMax;
@@ -264,7 +282,7 @@ double MtpBatchWindowController::expected(const Request& q,std::uint32_t rows,bo
     for(std::uint32_t d=0;d+1U<rows;++d) {
         if(!prior && d>=q.probabilities.size()) break;
         const double p=prior?base:std::clamp(static_cast<double>(q.probabilities[d]),0.0,1.0);
-        if(!prior && rule_.calibrated && plan_members_>=rule_.calibrated_min_members && d<q.external_first) {
+        if(!prior && rule_.calibrated && plan_members_>=rule_.calibrated_min_members && !q.external(d)) {
             const auto b=calibration_bin(p);
             const double global=(accepted_[b]+2.0*p)/(tested_[b]+2.0);
             s*=(h.accepted[b]+4.0*global)/(h.tested[b]+4.0);
@@ -367,7 +385,7 @@ std::vector<std::uint32_t> MtpBatchWindowController::budget_rows(std::span<const
     // Above the lane bound the plan is fixed (no search), so a group may hold up to kMtpJointGroupLanesMax requests.
     const std::size_t most=q.size()>mtp_serve_row_budget_max_lanes()?kMtpJointGroupLanesMax:8U;
     if(q.empty() || q.size()>most || budget<2U*q.size())
-        throw std::invalid_argument("joint MTP windows require 1..8 requests (16 above the lane bound) and two physical rows each");
+        throw std::invalid_argument("joint MTP windows require 1..8 requests (64 above the lane bound) and two physical rows each");
     for(const auto& r:q) if(r.limit!=2U && r.limit!=4U && r.limit!=8U)
         throw std::invalid_argument("joint MTP window limit must be an admitted owner");
     if(measured_plans(q.size())) {
@@ -575,8 +593,9 @@ void MtpBatchWindowController::observe(std::span<const Request> q,std::span<cons
     if(steps && draft_ms>0.0) draft_.add(draft_ms/steps);
     for(std::size_t k=0;k<q.size();++k) {
         auto& h=history_.at(q[k].slot);
-        // Predictor histories and bins: only predictor drafts (context candidates from external_first on are not).
-        for(std::size_t d=0;d<q[k].probabilities.size() && d<q[k].external_first && d+1U<rows[k] && d<=accepted[k];++d) {
+        // Predictor histories and bins exclude the context range.
+        for(std::size_t d=0;d<q[k].probabilities.size() && d+1U<rows[k] && d<=accepted[k];++d) {
+            if(q[k].external(d))continue;
             h.seen[d]+=1.0;if(d<accepted[k]) h.hits[d]+=1.0;
             // Calibration bins (read only by the calibrated rule): every verified predictor draft that was reached.
             const auto b=calibration_bin(std::clamp(static_cast<double>(q[k].probabilities[d]),0.0,1.0));

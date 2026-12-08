@@ -50,9 +50,11 @@ LEDGER_SCHEMA = "strix.serve.cycle_ledger.v1"
 SERVE_CYCLE = re.compile(r"^.*?serve cycle (seq=.*)$", re.M)
 BATCH_CYCLE = re.compile(r"^.*?batch cycle (sessions=.*)$", re.M)
 PAIR = re.compile(r"(\w+)=(\S+)")
+HOST_USAGE_COUNTERS = ("majflt", "minflt", "nivcsw", "process_page_faults", "thread_context_switches")
 COHORT_COUNTERS = ("admission_ms", "prompt_ms", "prompt_rows", "spec_ms", "decision_ms", "commit_ms",
                    "queue_depth", "capacity_blocks", "physical_cap", "graph_captures", "graph_replays",
-                   "eager_passes", "pass_rows", "h2d_bytes", "d2h_bytes", "d2d_bytes")
+                   "eager_passes", "pass_rows", "h2d_bytes", "d2h_bytes", "d2d_bytes", "row_plan_ms",
+                   "unaccounted_ms", *HOST_USAGE_COUNTERS)
 RESTORED_KEYS = ("restored_tokens", "prefix_restored_tokens", "inflight_restored_tokens", "prompt_tokens_restored")
 ID_KEYS = ("token_ids", "generated_ids")
 
@@ -102,7 +104,8 @@ def parse_cycles(log):
                            begin_ns=values.get("begin_ns"), end_ns=values.get("end_ns"),
                            admitted=values.get("admitted"), forwards=values.get("forwards"), solo=solo,
                            slot_digest=fields.get("slot_digest"), rng_digest=fields.get("rng_digest"),
-                           **{k: values[k] for k in COHORT_COUNTERS if values.get(k) is not None}))
+                           **{k: values[k] for k in COHORT_COUNTERS if values.get(k) is not None
+                              and (k not in HOST_USAGE_COUNTERS or values[k] >= 0)}))
     if cycles:
         return cycles
     for line in BATCH_CYCLE.findall(log):
@@ -117,15 +120,22 @@ def parse_cycles(log):
 
 
 def parse_startup(log):
+    startup = {}
     for line in log.splitlines():
-        if not line.startswith("serve startup "):
+        _, marker, payload = line.partition("serve startup ")
+        if not marker:
             continue
-        fields = dict(PAIR.findall(line))
+        fields = dict(PAIR.findall(payload))
+        if fields.get("stage") == "model_load":
+            begin = _number(fields.get("begin_ns", ""))
+            end = _number(fields.get("end_ns", ""))
+            if type(begin) is int and type(end) is int and end >= begin >= 0:
+                startup["model_load_ms"] = (end - begin) / 1e6
         ready = _number(fields.get("ready_ns", ""))
         first = _number(fields.get("first_token_ns", ""))
-        if type(ready) is int and type(first) is int and first >= ready >= 0:
-            return dict(ready_ns=ready, first_token_ns=first, ready_to_first_token_ms=(first - ready) / 1e6)
-    return None
+        if "ready_to_first_token_ms" not in startup and type(ready) is int and type(first) is int and first >= ready >= 0:
+            startup.update(ready_ns=ready, first_token_ns=first, ready_to_first_token_ms=(first - ready) / 1e6)
+    return startup or None
 
 
 def fit_from_sums(s):
@@ -459,7 +469,8 @@ def burst_report(concurrency, max_tokens, events, cycles, slots, ledger_before=N
                                for c in cycles if c.get("slot_digest") or c.get("rng_digest")]
     counters = {k: [c[k] for c in cycles if k in c] for k in COHORT_COUNTERS}
     report["cohort_work"] = {k: (max(values) if k in ("queue_depth", "physical_cap", "pass_rows") else sum(values))
-                             for k, values in counters.items() if values}
+                             for k, values in counters.items() if values
+                             and (k not in HOST_USAGE_COUNTERS or len(values) == len(cycles))}
     if report["cohort_work"]:
         report["cohort_work"]["peak_live"] = max((c.get("admitted") or 0 for c in cycles), default=0)
         report["cohort_work"]["peak_step_rows"] = max((c["rows"] for c in cycles), default=0)
@@ -899,6 +910,7 @@ def main(argv=None):
             prompts.append(ids)
         base = args.url.rstrip("/")
         url = base + (args.path or ("/v1/chat/completions" if args.chat else "/v1/completions"))
+        startup = parse_startup(read_from(args.log, 0)) if args.log else None
         regimes = (args.concurrency if args.workload in ("burst", "closed") else [args.requests])
         for max_tokens in args.max_tokens:
             for concurrency in regimes:
@@ -920,7 +932,8 @@ def main(argv=None):
                 after = get_status(base, args.status_path) if args.status_path else None
                 report = burst_report(concurrency, max_tokens, events, cycles, slots if isinstance(slots, int) else None,
                                       find_ledger(status), find_ledger(after),
-                                      limiting if isinstance(limiting, str) else None, parse_startup(log))
+                                      limiting if isinstance(limiting, str) else None,
+                                      {**(startup or {}), **(parse_startup(log) or {})} or None)
                 report["request_count"] = len(events)
                 report["client_concurrency_limit"] = concurrency if args.workload in ("burst", "closed") else None
                 bursts.append(report)

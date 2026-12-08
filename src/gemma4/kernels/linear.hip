@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <string_view>
+#include "strix/levers.hpp"
 
 namespace strix::gemma4::gpu {
 namespace {
@@ -245,7 +246,7 @@ bool chunk_dispatch_impl(LinearView w, LinearView up, const float* x, unsigned r
         !(staged_input_enabled(rows) && w.inputs % 16U == 0 && reinterpret_cast<std::uintptr_t>(x) % 16U == 0))
         return false;
     static const bool tiled = [] {
-        const auto* p = std::getenv("STRIX_G4_OUTPUT_TILE");
+        const auto* p = ::strix::levers::raw("STRIX_G4_OUTPUT_TILE");
         return p && std::string_view(p) == "1";
     }();
     if (tiled && rows <= 4U && w.inputs % 16U == 0) {
@@ -269,7 +270,7 @@ bool chunk_dispatch_impl(LinearView w, LinearView up, const float* x, unsigned r
     }
     if constexpr (!Gate) {
         static const bool cached_input = [] {
-            const auto* p = std::getenv("STRIX_G4_INPUT_CACHE");
+            const auto* p = ::strix::levers::raw("STRIX_G4_INPUT_CACHE");
             return p && std::string_view(p) == "1";
         }();
         if (cached_input && rows == 1U && w.inputs >= 256U && w.inputs <= 4096U &&
@@ -282,7 +283,7 @@ bool chunk_dispatch_impl(LinearView w, LinearView up, const float* x, unsigned r
         }
     }
     static const bool prefetch = [] {
-        const auto* p = std::getenv("STRIX_G4_CHUNK_PREFETCH");
+        const auto* p = ::strix::levers::raw("STRIX_G4_CHUNK_PREFETCH");
         return p ? std::string_view(p) == "1" : Format == WeightFormat::bf16;
     }();
     if (prefetch && rows == 1U && w.inputs >= 1024U && w.inputs % 16U == 0) {
@@ -331,7 +332,7 @@ bool chunk_dispatch_impl(LinearView w, LinearView up, const float* x, unsigned r
         // Four outputs per wave for single-matrix passes with at least four rows
         // (STRIX_G4_QUAD_TILE=1, opt-in until measured), otherwise two.
         static const bool quad = [] {
-            const auto* p = std::getenv("STRIX_G4_QUAD_TILE");
+            const auto* p = ::strix::levers::raw("STRIX_G4_QUAD_TILE");
             return p && std::string_view(p) == "1";
         }();
         const unsigned per_block = !Gate && quad && rows >= 4U ? 16U : 8U;
@@ -428,7 +429,7 @@ bool chunk_dispatch_policy(LinearView w, LinearView up, const float* x, unsigned
     }
     if constexpr (Format == WeightFormat::q4_k || Format == WeightFormat::q6_k) {
         static const bool wide_header = [] {
-            const auto* p = std::getenv("STRIX_G4_PACKED_HEADER");
+            const auto* p = ::strix::levers::raw("STRIX_G4_PACKED_HEADER");
             return !p || std::string_view(p) != "0";
         }();
         if (wide_header)
@@ -447,13 +448,13 @@ template <bool Gate>
 bool dispatch(LinearView w, LinearView up, const float* x, unsigned rows, float* out, Queue q, unsigned* failure,
               const LinearEpilogue& epilogue = {}) {
     static const bool hardware_half = [] {
-        const auto* p = std::getenv("STRIX_G4_HARDWARE_HALF");
+        const auto* p = ::strix::levers::raw("STRIX_G4_HARDWARE_HALF");
         return !p || std::string_view(p) != "0";
     }();
     auto ep = epilogue;
     ep.hardware_half = hardware_half;
     static const bool chunks = [] {
-        const auto* p = std::getenv("STRIX_G4_CHUNK_DECODE");
+        const auto* p = ::strix::levers::raw("STRIX_G4_CHUNK_DECODE");
         return !p || std::string_view(p) != "0";
     }();
     if (chunks && (!Gate || w.format == up.format)) {
@@ -496,7 +497,7 @@ bool dispatch(LinearView w, LinearView up, const float* x, unsigned rows, float*
 } // namespace
 bool store_fusion_enabled() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_STORE_FUSION");
+        const auto* p = ::strix::levers::raw("STRIX_G4_STORE_FUSION");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
@@ -508,7 +509,7 @@ bool store_fusion_enabled() {
 // slices above eight rows).
 bool staged_input_enabled(unsigned rows) {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_STAGED_INPUT");
+        const auto* p = ::strix::levers::raw("STRIX_G4_STAGED_INPUT");
         return !p || std::string_view(p) != "0";
     }();
     return enabled && rows >= 3U && rows <= strix::core::gemv_rows::max_rows;
@@ -540,7 +541,7 @@ bool linear_staged_rows(LinearView w, const LinearView* up, const float* x, unsi
 // 0 off; 1 every row count.
 bool pair_tile_enabled(unsigned rows) {
     static const int policy = [] {
-        const auto* p = std::getenv("STRIX_G4_PAIR_TILE");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PAIR_TILE");
         return p ? (std::string_view(p) == "1" ? 1 : 0) : -1;
     }();
     return policy < 0 ? rows >= 8U : policy == 1;
@@ -548,7 +549,7 @@ bool pair_tile_enabled(unsigned rows) {
 // Opt-in (measured slower than the plain chunk kernel at C1, C2 and C4).
 bool row_prefetch_enabled(unsigned) {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_ROW_PREFETCH");
+        const auto* p = ::strix::levers::raw("STRIX_G4_ROW_PREFETCH");
         return p && std::string_view(p) == "1";
     }();
     return enabled;

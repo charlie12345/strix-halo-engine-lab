@@ -8,7 +8,7 @@
 #include "ernie/hip/dspark/ernie_dspark_device.hpp"
 #include "ernie/hip/rank_device.hpp"
 #include "strix/env_flags.hpp"
-#include "strix/spec/dspark_block_forward.hpp"
+#include "strix/spec/dspark/dspark_block_forward.hpp"
 
 #include <algorithm>
 #include <cstdio>

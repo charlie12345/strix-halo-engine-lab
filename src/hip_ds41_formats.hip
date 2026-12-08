@@ -13,9 +13,10 @@
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 #include "moe_core/compact_route_plan.hpp"
-#include "moe_core/route.hpp"
-#include "moe_core/route_project_kernel.hpp"
+#include "moe_core/route_block_scores.hpp"
+#include "moe_core/router_logit_projection_kernel.hpp"
 
 #include "strix/ds41_moe.hpp"
 #include "strix/dist/staged_ready_hip.hpp"
@@ -28,12 +29,33 @@
 
 #include "strix/lever_cache.hpp"
 
-
+// Run-time cache policy lever STRIX_EXPERIMENTAL_MALL_Q2_DOWN_NT: src/hip_ds41_formats_mall_q2_nt.hip compiles this
+// translation unit a second time with STRIX_EXPERIMENTAL_MALL_Q2_DOWN_NT and STRIX_DS41_FORMATS_VARIANT=mall_q2_nt, so
+// every Q2_K weight load of that instance is non-temporal. The default instance below is compiled exactly as before and
+// forwards its Q2_K entry points to the variant when the switch is set (off by default).
 namespace strix::ds41 {
+#if defined(STRIX_DS41_FORMATS_VARIANT)
+namespace STRIX_DS41_FORMATS_VARIANT {
+void enqueue_quantize_a8(const float* values, std::uint32_t width, std::uint32_t rows, std::uint32_t pitch, std::int8_t* codes,
+                         float* deltas, std::int32_t* sums, void* stream);
+#else
+namespace mall_q2_nt {
+void enqueue_decode_blocks(WeightFormat format, const void* blocks, std::size_t block_count, float* out, void* stream);
+void enqueue_product(WeightFormat format, const ProductView& view, void* stream);
+void enqueue_routes_product(WeightFormat format, const RoutesProductView& view, void* stream);
+void enqueue_routes_product_groups(WeightFormat format, const RoutesProductView& view, void* stream, bool half_tail);
+}  // namespace mall_q2_nt
+#endif
 namespace {
+#if !defined(STRIX_DS41_FORMATS_VARIANT)
+bool mall_q2_nt_selected(WeightFormat format) {
+    static const bool enabled = strix::envcfg::flag("STRIX_EXPERIMENTAL_MALL_Q2_DOWN_NT", false);
+    return format == WeightFormat::q2_k && enabled;
+}
+#endif
 
 __device__ const unsigned long long iq2_grid_device[256] = {
-#include "strix/ds41_iq2_xxs_grid.inc"
+#include "strix/ggml_iq2_xxs_grid.inc"
 };
 
 void check(hipError_t status, const char* what) {
@@ -1210,7 +1232,7 @@ __device__ __forceinline__ void build_routes_body(const BuildRoutesView& view) {
 
 __global__ __launch_bounds__(64) void build_routes_kernel(BuildRoutesView view) { build_routes_body(view); }
 
-namespace grouped = strix::moe_core::grouped_decode;
+namespace grouped = strix::moe_core::expert_batch_decode;
 
 __host__ __device__ grouped::CompactSplitPlan compact_split_plan(const BuildRoutesView& view) {
     return {view.ids, view.rows * view.top_k, view.top_k, view.first, view.end, view.base, view.split,
@@ -1244,7 +1266,7 @@ __global__ __launch_bounds__(256) void combine_kernel(CombineView view) {
 // The block (4 waves, 4 experts) stages the window rows of x in LDS a chunk at a time and every lane
 // loads its weights of the chunk ahead of the products; the order of each lane's sum is unchanged.
 constexpr unsigned router_waves = 4U, router_chunk = 512U;
-// The lane chain and butterfly of every router form: the shared unfused projection chain (strix/moe/route_project.hpp).
+// The lane chain and butterfly of every router form: the shared unfused projection chain (strix/moe/router_logit_projection.hpp).
 using Ds41RouterDot = strix::moe::RouteLaneDot<strix::moe::RouteAccMulAdd, 32U>;
 struct RouterXor {
     __device__ __forceinline__ float operator()(float v, int d) const { return __shfl_xor(v, d, 32); }
@@ -1324,7 +1346,7 @@ __global__ __launch_bounds__(256) void router_scores_wave_kernel(RouterView view
         }
 }
 
-// Router scores, one wave per (expert, row): the shared F3 projection form (moe_core/route_project_kernel.hpp) with
+// Router scores, one wave per (expert, row): the shared F3 projection form (moe_core/router_logit_projection_kernel.hpp) with
 // the unfused chain of the forms above (lane l: elements l, l + 32, ... ascending, acc = acc + w * x), the same
 // butterfly and router_score. Each lane keeps the next 16 products' operands in flight; hidden % 512 == 0.
 constexpr unsigned router_row_waves = 8U, router_row_ahead = 16U;
@@ -1334,57 +1356,12 @@ struct RouterScore {
 template <class W>
 __device__ __forceinline__ void router_row_body(const float* __restrict__ x, const W* __restrict__ weight, float* __restrict__ scores,
                                                 unsigned rows, unsigned hidden, unsigned experts) {
-    strix::moe_core::route_project_row_body<strix::moe::RouteAccMulAdd, RouterScore, router_row_ahead, router_row_waves>(
+    strix::moe_core::router_logit_projection_row_body<strix::moe::RouteAccMulAdd, RouterScore, router_row_ahead, router_row_waves>(
         x, weight, scores, rows, hidden, experts);
 }
 __global__ __launch_bounds__(32U * router_row_waves) void router_row_kernel(RouterView view) {
     if (view.weight_bf16) router_row_body(view.x, view.weight_bf16, view.scores, view.rows, view.hidden, view.experts);
     else router_row_body(view.x, view.weight, view.scores, view.rows, view.hidden, view.experts);
-}
-
-// Top-k selection of one row per block: repeated arg-max of score + bias (larger value, then lower
-// id), then the normalized and scaled weights computed by one thread in selection order.
-struct BlockRoutePolicy {
-    static constexpr unsigned threads = 256, max_top_k = 16;
-    const RouterView& view;
-    const float* scores;
-    const float* biased;
-    std::uint32_t* ids;
-    float* weights;
-    __device__ unsigned get_experts() const { return view.experts; }
-    __device__ unsigned get_top_k() const { return view.top_k; }
-    __device__ float score(unsigned e) const { return scores[e]; }
-    __device__ void seed(unsigned t, unsigned k, const unsigned* chosen, float& value, unsigned& out_index) const {
-        float v = 0.0F;
-        unsigned index = view.experts;
-        for (unsigned e = t; e < view.experts; e += 256U) {
-            bool taken = false;
-            for (unsigned j = 0; j < k; ++j) taken = taken || chosen[j] == e;
-            if (taken) continue;
-            if (index == view.experts || biased[e] > v) { v = biased[e]; index = e; }
-        }
-        value = v; out_index = index;
-    }
-    __device__ void write(unsigned r, unsigned k, unsigned id, float denominator) const {
-        const float s = scores[id];
-        ids[r * view.top_k + k] = id;
-        weights[r * view.top_k + k] = (view.top_k > 1U ? s / denominator : s) * view.route_scale;
-    }
-};
-
-__device__ __forceinline__ void router_select_body(const RouterView& view, const float* __restrict__ scores,
-                                                   const float* __restrict__ bias, std::uint32_t* __restrict__ ids,
-                                                   float* __restrict__ weights) {
-    __shared__ float biased[1024];
-    const unsigned r = blockIdx.x, t = threadIdx.x;
-    for (unsigned e = t; e < view.experts; e += 256U) biased[e] = scores[e] + bias[e];
-    __syncthreads();
-    strix::moe_core::route_block_topk(BlockRoutePolicy{view, scores, biased, ids, weights}, r, t);
-}
-__global__ __launch_bounds__(256) void router_select_kernel(RouterView view) {
-    const unsigned r = blockIdx.x;
-    router_select_body(view, view.scores + static_cast<unsigned long long>(r) * view.experts,
-                       strix::moe::route_row_bias(view.image_rows, r, view.bias_image, view.bias), view.ids, view.weights);
 }
 
 // ---- STRIX_DS41_ROUTER_FAST=1 (default off): wide scores, then a one-wave selection ----------------------------------
@@ -1395,13 +1372,10 @@ __global__ __launch_bounds__(256) void router_select_kernel(RouterView view) {
 // and router_score. The block stages the rows of x in LDS (whole rows when they fit, else router_fast_x / R elements).
 constexpr unsigned router_fast_depth = 4U, router_fast_x = 6144U;
 
-// The selection of router_select_body done by one wave, the same comparisons in the same tree: lane l stands for the
+// The block-tree selection done by one wave, the same comparisons in the same tree: lane l stands for the
 // block's threads l + 32 i (i = 0..7), virtual thread t scans experts t, t + 256, ... in that order, the reduction
 // pairs t with t + stride for strides 128, 64, 32 (inside the lane) and 16 .. 1 (across lanes), so the chosen ids are
 // the block's for every input (NaN included); the weight sum is taken in selection order as there.
-__device__ __forceinline__ bool router_better(float ov, unsigned oi, float bv, unsigned bi, unsigned experts) {
-    return oi != experts && (bi == experts || ov > bv || (ov == bv && oi < bi));
-}
 __device__ void router_select_wave(const RouterView& view, unsigned r, unsigned lane) {
     const unsigned experts = view.experts, top_k = view.top_k;
     const float* scores = view.scores + static_cast<unsigned long long>(r) * experts;
@@ -1430,14 +1404,14 @@ __device__ void router_select_wave(const RouterView& view, unsigned r, unsigned 
         for (unsigned s = 4U; s; s /= 2U)  // strides 128, 64, 32
 #pragma unroll
             for (unsigned i = 0; i < s; ++i)
-                if (router_better(v[i + s], index[i + s], v[i], index[i], experts)) { v[i] = v[i + s]; index[i] = index[i + s]; }
+                if (moe_core::route_block_better(v[i + s], index[i + s], v[i], index[i], experts)) { v[i] = v[i + s]; index[i] = index[i + s]; }
         float bv = v[0];
         unsigned bi = index[0];
 #pragma unroll
         for (unsigned d = 16U; d; d /= 2U) {  // strides 16 .. 1
             const float ov = __shfl(bv, static_cast<int>(lane + d), 32);
             const unsigned oi = static_cast<unsigned>(__shfl(static_cast<int>(bi), static_cast<int>(lane + d), 32));
-            if (lane < d && router_better(ov, oi, bv, bi, experts)) { bv = ov; bi = oi; }
+            if (lane < d && moe_core::route_block_better(ov, oi, bv, bi, experts)) { bv = ov; bi = oi; }
         }
         const unsigned c = static_cast<unsigned>(__shfl(static_cast<int>(bi), 0, 32));
         if (lane == c % 32U) taken |= 1U << (c / 32U);
@@ -2028,6 +2002,7 @@ bool tp_down(const RoutesProductView& view, bool packed, hipStream_t stream) {
 
 } // namespace
 
+#if !defined(STRIX_DS41_FORMATS_VARIANT)  // one tuning state, shared by both instances
 MoeKernelTuning& moe_kernel_tuning() {
     static MoeKernelTuning tuning = [] {
         MoeKernelTuning t;
@@ -2048,8 +2023,12 @@ MoeKernelTuning& moe_kernel_tuning() {
     }();
     return tuning;
 }
+#endif
 
 void enqueue_decode_blocks(WeightFormat format, const void* blocks, std::size_t block_count, float* out, void* stream) {
+#if !defined(STRIX_DS41_FORMATS_VARIANT)
+    if (mall_q2_nt_selected(format)) return mall_q2_nt::enqueue_decode_blocks(format, blocks, block_count, out, stream);
+#endif
     const auto groups = static_cast<unsigned long long>(block_count) * block_elements(format) / 32U;
     if (!groups) return;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, decode_kernel, dim3(static_cast<unsigned>((groups + 255U) / 256U)), dim3(256), 0,
@@ -2085,6 +2064,9 @@ void enqueue_quantize_a8(const float* values, std::uint32_t width, std::uint32_t
     check(hipGetLastError(), "A8 quantize launch");
 }
 void enqueue_product(WeightFormat format, const ProductView& view, void* stream) {
+#if !defined(STRIX_DS41_FORMATS_VARIANT)
+    if (mall_q2_nt_selected(format)) return mall_q2_nt::enqueue_product(format, view, stream);
+#endif
     const auto elements = block_elements(format);
     if (!view.weights || !view.experts || !view.codes || !view.deltas || !view.out || view.rows == 0U ||
         view.rows > product_max_rows || view.width == 0U || view.width % elements != 0U || view.outputs == 0U ||
@@ -2101,6 +2083,9 @@ void enqueue_product(WeightFormat format, const ProductView& view, void* stream)
     check(hipGetLastError(), "product launch");
 }
 void enqueue_routes_product(WeightFormat format, const RoutesProductView& view, void* stream) {
+#if !defined(STRIX_DS41_FORMATS_VARIANT)
+    if (mall_q2_nt_selected(format)) return mall_q2_nt::enqueue_routes_product(format, view, stream);
+#endif
     const auto elements = block_elements(format);
     if (!view.weights || !view.routes.experts || !view.routes.begins || !view.routes.inputs || !view.routes.outputs ||
         !view.codes || !view.deltas || !view.out || view.routes.expert_count == 0U || view.routes.max_rows == 0U ||
@@ -2120,6 +2105,9 @@ void enqueue_routes_product(WeightFormat format, const RoutesProductView& view, 
     check(hipGetLastError(), "routes product launch");
 }
 void enqueue_routes_product_groups(WeightFormat format, const RoutesProductView& view, void* stream, bool half_tail) {
+#if !defined(STRIX_DS41_FORMATS_VARIANT)
+    if (mall_q2_nt_selected(format)) return mall_q2_nt::enqueue_routes_product_groups(format, view, stream, half_tail);
+#endif
     const std::uint64_t need = half_tail ? view.width / 256U * q2_k_block_bytes + 44U : (view.width + 255U) / 256U * q2_k_block_bytes;
     if (format != WeightFormat::q2_k || (half_tail && view.width % 256U != 128U) || view.row_bytes < need || !view.weights ||
         !view.routes.experts || !view.routes.begins || !view.routes.inputs || !view.routes.outputs || !view.codes || !view.deltas || !view.out || view.routes.expert_count == 0U || view.routes.max_rows == 0U ||
@@ -2198,7 +2186,7 @@ static void enqueue_router_impl(const RouterView& view, void* stream, const Buil
     // STRIX_DS41_ROUTER_FAST=1 (default off; RouterView::fast for tests): the one-wave selection, fused in the scores
     // kernel's last block when RouterView::tickets is set, after the row-wave scores (1) or the wide ones (4 / 8 / 16).
     // Same bits.
-    static strix::lever_cache<unsigned> fast_env{[] { const char* e = std::getenv("STRIX_DS41_ROUTER_FAST"); return e && *e == '1' ? 1U : 0U; }};
+    static strix::lever_cache<unsigned> fast_env{[] { const char* e = ::strix::levers::raw("STRIX_DS41_ROUTER_FAST"); return e && *e == '1' ? 1U : 0U; }};
     const unsigned fast = view.fast ? view.fast : fast_env.get();
     if (fast == 1U && view.hidden % (32U * router_row_ahead) == 0U) {
         launch_router_row_select(view, queue);
@@ -2225,14 +2213,14 @@ static void enqueue_router_impl(const RouterView& view, void* stream, const Buil
         const bool compact = fast_routes && view.rows > 1U && routes->end - routes->first <= 256U && grouped::selected();
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_select_routes_kernel, dim3(1), dim3(256), 0, queue, view, *routes, fast_routes, compact);
     } else {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_select_kernel, dim3(view.rows), dim3(256), 0, queue, view);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, moe_core::route_block_scores_kernel<RouterView>, dim3(view.rows), dim3(256), 0, queue, view);
     }
     check(hipGetLastError(), "router launch");
 }
 void enqueue_router(const RouterView& view, void* stream) { enqueue_router_impl(view, stream, nullptr); }
 bool enqueue_router_routes(const RouterView& view, const BuildRoutesView& routes, void* stream) {
     // Fast router modes already fuse selection into a producer. Preserve those launch contracts.
-    const char* fast = std::getenv("STRIX_DS41_ROUTER_FAST");
+    const char* fast = ::strix::levers::raw("STRIX_DS41_ROUTER_FAST");
     if (view.fast || (fast && fast[0] == '1') || !view.rows || view.rows > product_max_rows ||
         view.rows != routes.rows || view.top_k != routes.top_k || view.ids != routes.ids ||
         view.rows * view.top_k > 64U) return false;
@@ -2319,4 +2307,7 @@ void enqueue_build_routes(const BuildRoutesView& view, void* stream) {
     else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, build_routes_kernel, dim3(1), dim3(64), 0, static_cast<hipStream_t>(stream), view);
     check(hipGetLastError(), "build routes launch");
 }
+#if defined(STRIX_DS41_FORMATS_VARIANT)
+}  // namespace STRIX_DS41_FORMATS_VARIANT
+#endif
 } // namespace strix::ds41

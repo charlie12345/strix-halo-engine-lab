@@ -88,22 +88,28 @@ Json plan(const model_registry::Entry& entry, const Request& request) {
         {"status", "refused"}, {"device_budgets", budgets}};
     deploy::Spec spec;
     spec.context = request.context;
+    const auto* binding = deployment_binding(entry.family, entry.name);
+    const bool specification_only = binding && binding->specification_only;
+    if (specification_only) {
+        output.set("planning_source", "model-specification");
+        output.set("execution", false);
+    }
+    const auto* fits_reason = specification_only ? "fits the declared planning ceilings; execution is pending"
+        : "fits the declared planning ceilings; runtime admission still required";
     const auto record = [&](const deploy::Plan& planned) {
         output.set("deployment", serve::parse_json(planned.to_json()));
         output.set("status", planned.refused ? "refused" : "planned");
-        output.set("reason", planned.refused ? planned.refusal : "fits the declared planning ceilings; runtime admission still required");
+        output.set("reason", planned.refused ? planned.refusal : fits_reason);
     };
-    const auto* binding = deployment_binding(entry.family);
     if (!binding) {
         output.set("reason", "no asset-only deployment provider is bound for family " + entry.family);
-    } else if (request.model == entry.id || request.model == entry.name) {
+    } else if (!specification_only && (request.model == entry.id || request.model == entry.name)) {
         output.set("reason", "supply the registered model asset path to read its weight headers");
     } else if (facts.empty()) {
         output.set("reason", "supply a --devices declaration with device memory budgets");
     } else {
         const auto provider = binding->footprints(request.model);
-        if (binding->route) {
-            const auto route_provider = binding->route(*provider);
+        if (binding->route || specification_only) {
             if (active.size() == 1 && active[0]->count == 2 && !active[0]->interconnect.empty()) {
                 spec.link = active[0]->interconnect;
             } else if (active.size() == 2 && facts.size() == 2) {
@@ -117,6 +123,9 @@ Json plan(const model_registry::Entry& entry, const Request& request) {
                     }
                 }
             }
+        }
+        if (binding->route) {
+            const auto route_provider = binding->route(*provider);
             const auto native = deploy::resolve_native_route(spec, facts, *route_provider);
             output.set("route", serve::parse_json(native.route_json));
             record(native);

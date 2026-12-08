@@ -12,6 +12,7 @@
 #include <csignal>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -28,6 +29,7 @@ void usage() {
         "usage: strix-router --replica http://HOST:PORT [--replica ...] [options]\n"
         "  --listen HOST:PORT        address to serve on (default 127.0.0.1:8090)\n"
         "  --work-aware              place by outstanding token estimates (opt-in)\n"
+        "  --kv-bytes-per-token N    reserve estimated KV on placement, 0 = off (default 0)\n"
         "  --poll-ms N               status poll period per replica set (default 250)\n"
         "  --connect-timeout-ms N    connect timeout to a replica (default 2000)\n"
         "  --idle-timeout-s N        longest silence accepted from a replica, 0 = none (default 0)\n"
@@ -83,6 +85,8 @@ int main(int argc, char** argv) {
             else if (arg == "--connect-timeout-ms") proxy_config.connect_timeout_ms = static_cast<int>(number(arg, value, 1, 600000));
             else if (arg == "--idle-timeout-s") proxy_config.idle_timeout_ms = static_cast<int>(number(arg, value, 0, 86400) * 1000);
             else if (arg == "--block-bytes") proxy_config.block_bytes = static_cast<std::size_t>(number(arg, value, 16, 1 << 20));
+            else if (arg == "--kv-bytes-per-token") proxy_config.kv_bytes_per_token =
+                static_cast<std::uint64_t>(number(arg, value, 0, std::numeric_limits<long long>::max()));
             else if (arg == "--affinity-entries") proxy_config.affinity_entries = static_cast<std::size_t>(number(arg, value, 1, 1 << 24));
             else if (arg == "--max-connections") server_config.max_connections = static_cast<unsigned>(number(arg, value, 1, 65535));
             else if (arg == "--status-target") proxy_config.status_target = std::string(value);

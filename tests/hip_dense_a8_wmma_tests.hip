@@ -4,6 +4,7 @@
 #include "../src/hip_q8_rows_sites.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -535,6 +536,11 @@ void exact_case(hipStream_t stream, const Shape& shape, std::uint32_t rows, unsi
 // Engine forms (q8_rows::launch_dense_a8: quantizer + dot4 rows <= 8 / WMMA 16, 32, 64) through a
 // two-segment site, against the serial reference. Rows of one launch are rows base..base+R-1 of
 // the fixture; every R must give each row the reference bits.
+// The shape table defaults to never (no a8_row_tile_rows member): the EngineSite has none.
+struct TraitlessSite {};
+struct WideInputTraitSite { static constexpr unsigned a8_row_tile_rows = 0U; };
+static_assert(q8_rows::a8_row_tile_mask<TraitlessSite>() == 0U && q8_rows::a8_row_tile_mask<WideInputTraitSite>() == 0U);
+static_assert(!q8_rows::a8_row_tile_mask_has(q8_rows::a8_row_tile_mask<WideInputTraitSite>(), 8U));
 template <class In, unsigned Rows> struct EngineSite {
     using Input = In;
     static constexpr unsigned rows = Rows, a8_family = 3U;
@@ -547,7 +553,9 @@ template <class In, unsigned Rows> struct EngineSite {
     __device__ static float add(float lower, float upper) { return lower + upper; }
     __device__ void store(std::uint32_t out, unsigned r, float value) const { output[static_cast<std::uint64_t>(r) * outputs + out] = value; }
 };
-template <class In, unsigned Rows>
+// Tile = true: quantizer into the family slot, then the 16-row tile kernel with a partial tile
+// (2..15 rows), whatever the shape table and STRIX_DENSE_A8_ROW_TILE say.
+template <class In, unsigned Rows, bool Tile = false>
 void launch_engine(const Activations& a, std::uint32_t base, const Buffer& weights, std::uint32_t outputs, Buffer& out,
     hipStream_t stream) {
     EngineSite<In, Rows> site{};
@@ -558,7 +566,12 @@ void launch_engine(const Activations& a, std::uint32_t base, const Buffer& weigh
         site.input[r] = a.input.as<unsigned char>() + static_cast<std::uint64_t>(base + r) * a.width * sizeof(In);
     site.width = a.width; site.outputs = outputs; site.output = out.as<float>();
     // Over 64 rows only the dense A8 form exists (the prompt sites call it directly).
-    if constexpr (Rows > 64U) q8_rows::launch_dense_a8(site, stream, false);
+    if constexpr (Tile) {
+        const auto slot = q8_rows::dense_a8_slot(q8_rows::a8_family_of<decltype(site)>());
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, q8_rows::dense_a8_quantize_kernel<decltype(site)>, dim3((Rows * (a.width / 8U) + 255U) / 256U),
+            dim3(256), 0, stream, site, slot.codes, slot.deltas);
+        q8_rows::launch_dense_a8_projection(site, slot, stream);
+    } else if constexpr (Rows > 64U) q8_rows::launch_dense_a8(site, stream, false);
     else q8_rows::launch(site, true, stream);
     check(hipGetLastError(), "engine dense A8 launch");
 }
@@ -641,6 +654,32 @@ void engine_case(hipStream_t stream, const Shape& shape, unsigned flavor, std::u
                         describe(std::bit_cast<std::uint32_t>(g)));
             }
         ++cases;
+    }
+    if constexpr (Total == 64U) {
+        // Partial tile (2..8 real rows, unused tile rows repeat the last real row): the dot4 bits per real row.
+        const auto tile = [&](unsigned rows, std::uint32_t base) {
+            switch (rows) {
+#define STRIX_TILE_CASE(R) case R: if (a.bf) launch_engine<std::uint16_t, R, true>(a, base, weights, outputs, out, stream);                 else launch_engine<float, R, true>(a, base, weights, outputs, out, stream); break;
+            STRIX_TILE_CASE(2U) STRIX_TILE_CASE(3U) STRIX_TILE_CASE(4U) STRIX_TILE_CASE(5U) STRIX_TILE_CASE(6U) STRIX_TILE_CASE(7U) STRIX_TILE_CASE(8U)
+#undef STRIX_TILE_CASE
+            default: break;
+            }
+        };
+        for (unsigned rows = 2U; rows <= 8U; ++rows) {
+            const std::uint32_t base = (rows * 5U) % (total - rows + 1U);
+            out.poison(stream);
+            tile(rows, base);
+            check(hipGetLastError(), "engine partial tile launch");
+            check(hipStreamSynchronize(stream), "engine partial tile");
+            const auto got = out.download<float>();
+            for (std::uint32_t r = 0; r < rows; ++r)
+                for (std::uint32_t n = (base + r) % step_n; n < outputs; n += step_n)
+                    if (std::bit_cast<std::uint32_t>(reference[static_cast<std::size_t>(base + r) * outputs + n]) !=
+                        std::bit_cast<std::uint32_t>(got[static_cast<std::size_t>(r) * outputs + n]))
+                        throw std::runtime_error(tag + " partial tile rows=" + std::to_string(rows) + ": row " + std::to_string(base + r) +
+                            " output " + std::to_string(n) + " differs from the dot4 form");
+            ++cases;
+        }
     }
 }
 
@@ -835,7 +874,7 @@ void schedule_shape(const Shape& shape, hipStream_t stream, unsigned flavor) {
         if constexpr (Tune == 0U) baseline = tuned;
         else require(tuned == baseline, "dense FP16 schedule changed bytes");
         // STRIX_INTPREFILL_SCHED_BENCH=1: kernel time of this tile and tune (median of 30, warm L2/MALL).
-        if (std::getenv("STRIX_INTPREFILL_SCHED_BENCH") && flavor == 0U) {
+        if (::strix::levers::raw("STRIX_INTPREFILL_SCHED_BENCH") && flavor == 0U) {
             const float us = median_us([&] {
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(Rows / BM * ((shape.outputs + BN-1U) / BN)), dim3(256), 0, stream, s16, halves.as<_Float16>());
             }, stream);
@@ -1250,7 +1289,7 @@ void group_bench(const std::string& spec, hipStream_t stream) {
 int main() try {
     hipStream_t stream = nullptr;
     check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create stream");
-    if (const char* groups = std::getenv("STRIX_Q8_ROWS_GROUP_BENCH")) {
+    if (const char* groups = ::strix::levers::raw("STRIX_Q8_ROWS_GROUP_BENCH")) {
         group_bench(groups, stream);
         check(hipStreamDestroy(stream), "destroy stream");
         return 0;
@@ -1267,8 +1306,8 @@ int main() try {
         }
         std::cout << "small quantized WMMA == dot4 == serial reference; canaries intact: 84 cases\n";
     }
-    if (std::getenv("STRIX_DENSE_F16_ROWS_BENCH")) { rows_bench(stream); return 0; }
-    if (std::getenv("STRIX_INTPREFILL_GATES")) {
+    if (::strix::levers::raw("STRIX_DENSE_F16_ROWS_BENCH")) { rows_bench(stream); return 0; }
+    if (::strix::levers::raw("STRIX_INTPREFILL_GATES")) {
         for (const auto& shape : shapes) {
             const auto run = [&]<class In>() {
                 schedule_shape<In,32U>(shape,stream,0U);
@@ -1283,7 +1322,7 @@ int main() try {
         check(hipStreamDestroy(stream), "destroy schedule stream");
         return 0;
     }
-    if (!std::getenv("STRIX_DENSE_A8_BENCH_ONLY")) {
+    if (!::strix::levers::raw("STRIX_DENSE_A8_BENCH_ONLY")) {
         std::uint32_t engine_cases = 0;
         for (const auto& shape : shapes) {
             for (unsigned flavor = 0; flavor < 3U; ++flavor) engine_case(stream, shape, flavor, shape.outputs, engine_cases);
@@ -1294,7 +1333,7 @@ int main() try {
         }
         std::cout << "dense A8 engine forms (rows 1..8, 16, 32, 64, 128, 256) == serial reference: " << engine_cases << " cases\n";
     }
-    if (!std::getenv("STRIX_DENSE_A8_BENCH_ONLY") && !std::getenv("STRIX_DENSE_A8_ENGINE_ONLY")) {
+    if (!::strix::levers::raw("STRIX_DENSE_A8_BENCH_ONLY") && !::strix::levers::raw("STRIX_DENSE_A8_ENGINE_ONLY")) {
         std::uint32_t cases = 0;
         for (const auto& shape : shapes) {
             for (const std::uint32_t rows : {64U, 128U, 256U})
@@ -1308,11 +1347,11 @@ int main() try {
         }
         std::cout << "dense A8: quantizer == reference, WMMA == dot4 == serial reference bitwise: " << cases << " cases\n";
     }
-    if (std::getenv("STRIX_DENSE_F16")) f16_bench(stream, std::getenv("STRIX_DENSE_F16")[0] == '2');
-    if (std::getenv("STRIX_DENSE_A8_PROMPT_BENCH")) prompt_bench(stream);
-    if (std::getenv("STRIX_DENSE_A8_EXACT_BENCH")) exact_bench(stream);
-    if (std::getenv("STRIX_DENSE_A8_BENCH")) engine_bench(stream);
-    if (std::getenv("STRIX_DENSE_A8_BENCH") && !std::getenv("STRIX_DENSE_A8_ENGINE_ONLY")) bench(stream);
+    if (::strix::levers::raw("STRIX_DENSE_F16")) f16_bench(stream, ::strix::levers::raw("STRIX_DENSE_F16")[0] == '2');
+    if (::strix::levers::raw("STRIX_DENSE_A8_PROMPT_BENCH")) prompt_bench(stream);
+    if (::strix::levers::raw("STRIX_DENSE_A8_EXACT_BENCH")) exact_bench(stream);
+    if (::strix::levers::raw("STRIX_DENSE_A8_BENCH")) engine_bench(stream);
+    if (::strix::levers::raw("STRIX_DENSE_A8_BENCH") && !::strix::levers::raw("STRIX_DENSE_A8_ENGINE_ONLY")) bench(stream);
     check(hipStreamDestroy(stream), "destroy stream");
     return 0;
 } catch (const std::exception& error) {

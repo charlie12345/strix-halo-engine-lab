@@ -14,6 +14,7 @@
 #include "strix/serve/resident_decode_step.hpp"
 #include "serve/resident_async_decode.hpp"
 #include "serve/resident_forward_programs.hpp"
+#include "strix/serve/mixed_forward.hpp"
 #include "serve/resident_upload.hpp"
 #include "strix/serve/resident_kv.hpp"
 #include "strix/serve/resident_lane_pool.hpp"
@@ -25,7 +26,7 @@
 #include "core/resident_greedy.hpp"
 #include "core/cohort_greedy_prefix.hpp"
 #include "moe_core/grouped_w4a4.hpp"
-#include "strix/lowprec/grouped_decode.hpp"
+#include "strix/lowprec/expert_batch_decode.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/weight/levers.hpp"
 #include "serve/speculative_round.hpp"
@@ -1051,21 +1052,42 @@ public:
     // which decode widths share an iteration) cannot move a row onto another image. A low-bit timing table needs no
     // refusal: each phase pass selects its arithmetic from its own phase, live lanes and rows, as the solo pass does
     // (the fused co-forward pass had one mixed shape).
-    void set_co_forward(bool enabled) {
+    void set_co_forward(bool enabled, [[maybe_unused]] bool stage_programs = false) {
         const auto images = co_forward_phase_images();
         co_forward_enabled_ = enabled && served_cli_route_ && !weights_.has_alternate_experts() &&
             !tensor_formats_.attention_policy().retain_bf16() &&
             decode_rows_ > 1U && prefill_rows_ > 1U && kv_windows_supported() && !backend_.integer_prefill() &&
             images.has_value();
         co_forward_images_ = images.value_or(CoForwardPhaseImages{});
+#if defined(__HIPCC__)
+        stage_programs_enabled_ = co_forward_enabled_ && stage_programs;
+#endif
     }
+
+#if defined(__HIPCC__)
+    [[nodiscard]] const char* stage_program_refusal(std::span<const serve::CohortPrompt> prompts,
+                                                   std::span<const serve::CohortGroup> target, std::size_t rows) const;
+    [[nodiscard]] bool admits_staged_programs(std::span<const serve::CohortPrompt> prompts,
+                                             std::span<const serve::CohortGroup> target, std::size_t rows) const {
+        const auto* reason = stage_program_refusal(prompts, target, rows);
+        if (reason && stage_programs_enabled_ && !prompts.empty() && !target.empty() &&
+            env_flag_default_off("STRIX_SERVE_RECEIPT"))
+            std::fprintf(stderr, "strix-mixed-forward/v1 program=phases reason=%s\n", reason);
+        return reason == nullptr;
+    }
+    bool forward_slots_mixed(const serve::MixedForwardBatch& batch, std::span<unsigned> tops);
+#endif
 
     [[nodiscard]] serve::ForwardPromptRows co_forward_limits() const noexcept {
         if (!co_forward_enabled_) return {};
         return {.rows = prefill_rows_ + tail_rows_, .lane_rows = prefill_rows_ + tail_rows_,
                 .prompt_rows = std::numeric_limits<unsigned>::max(),
                 .co_forward_rows = prefill_rows_ + tail_rows_ + std::max(decode_rows_, mixed_verify_rows_),
-                .members = decode_rows_, .decode_windows = true, .phase_programs = true,
+                .members = decode_rows_, .decode_windows = true,
+#if defined(__HIPCC__)
+                .unified_verify_rows = stage_programs_enabled_ ? std::max(decode_rows_, mixed_verify_rows_) : 0U,
+#endif
+                .phase_programs = true,
                 .prefill_compact = co_forward_images_.prefill, .decode_compact = co_forward_images_.decode};
     }
 
@@ -1131,6 +1153,7 @@ public:
         prompt_group_arithmetic_ = std::move(rule);
     }
     void set_sliced_prefill_group(bool selected) noexcept { sliced_prefill_group_ = selected; }
+    void set_packed_group_projections(bool selected) noexcept { packed_group_projections_ = selected; }
 
     [[nodiscard]] auto prefill_group_expert_operands(moe_core::grouped_w4a4::Activations requested) const noexcept {
         return !sliced_prefill_group_ && repacked_prefill_groups_
@@ -1207,14 +1230,13 @@ public:
     [[nodiscard]] Backend& step_program_backend() noexcept { return backend_; }
     // Both backends: the HIP wide MoE round receipt reads the bound expert formats.
     [[nodiscard]] const Weights& step_program_weights() const noexcept { return weights_; }
-#if !defined(__HIPCC__)
+    // Both backends: the CUDA step programs and the HIP TOML spec walk (src/exec/hip_inkling2_walk.hpp) bind these.
     [[nodiscard]] AppendState& step_program_state() noexcept { return slots_.front()->state(); }
     [[nodiscard]] ForwardWorkspace step_program_workspace() noexcept {
         return workspace();
     }
     [[nodiscard]] std::span<float> step_program_embeddings() noexcept { return embeddings_.span().first(Model::hidden_width); }
     [[nodiscard]] std::span<float> step_program_hidden() noexcept { return hidden_.span().first(Model::hidden_width); }
-#endif
 
     // The owner supplies the startup A/B setting. The loaded decoder supplies
     // the effective KV placement, graph support and the verify route.
@@ -1296,6 +1318,21 @@ public:
     }
     void step_program_screened_pick() { note_screened_pick(); }
 #endif
+    // HIP TOML spec walk runner (tests/exec/spec_decode.hip): the one decode row's embedding, its full softcap head and
+    // greedy pick exactly as append() runs them for a decode row that returns its score row (no screened head). No
+    // production path calls these.
+    void step_program_embed(unsigned token) {
+        embed(std::span<const unsigned>(&token, 1U), embeddings_.span().first(Model::hidden_width), 1U,
+              ResidentAppendKind::decode);
+    }
+    void step_program_head(const float* final_row) {
+        const auto row_scores = logits_.span().subspan(::strix::head::logit_row_offset(0U, kLogitPitch),
+                                                       Model::output_vocabulary);
+        project_head(final_row, row_scores, true);
+        greedy_.enqueue(row_scores, stream_.get(), true);
+    }
+    [[nodiscard]] std::span<float> step_program_scores() noexcept { return logits_.span().first(Model::output_vocabulary); }
+    [[nodiscard]] unsigned step_program_pick() { return checked_token(greedy_, 0U); }
 
     void with_decode_overlap(serve::DecodeOverlap& overlap, const serve::DecodeOverlap::Forward& forward) {
         backend_.programs().with_decode_overlap(overlap, forward);
@@ -1743,11 +1780,19 @@ public:
     void bind_live_cohort_tiles(LiveCohortTiles tiles) noexcept { live_cohort_tiles_ = tiles; }
     void bind_wide_verify(WideVerifyPlan plan, bool grouped_target, bool row_split, bool hip_fixed) {
         if (plan.rows == 0U) return;
+        const bool shaped = serve::FixedSpecRound::shape_guard();
         const char* reason = !grouped_target ? "resident grouped MoE must include verify"
             : Backend::kBackendHip && !hip_fixed ? "HIP requires the fixed FAST resident arithmetic"
             : !Backend::kBackendHip && !row_split ? "CUDA requires admitted resident row-split attention"
-            : !Backend::kBackendHip && (!has_tensor_head() || !head_policy().fixed_int8() ||
-                !decode_step_.wide_verify_identity(true)) ? "CUDA requires the fixed resident step and a fixed tensor head"
+            : !Backend::kBackendHip && shaped && !decode_step_.allows_shaped_round()
+                ? "CUDA shaped round requires graphs and drafting"
+            : !Backend::kBackendHip && shaped && (!has_tensor_head() || head_policy().short_int8 ||
+                !head_policy().supports_wide_round(true))
+                ? "CUDA shaped round requires a fixed or all-rows INT8 tensor head"
+            : !Backend::kBackendHip && !shaped &&
+                (!has_tensor_head() || head_policy().short_int8 || !head_policy().supports_wide_round(false) ||
+                 !decode_step_.wide_verify_identity(true))
+                ? "CUDA requires the fixed resident step and a fixed tensor head"
             : nullptr;
         if (reason) {
             decline_wide_verify(reason);
@@ -1782,8 +1827,8 @@ public:
         return live_cohort_tiles_.verify_rows(live, chained ? std::min(offered, max_mixed_rows()) : offered, chained);
     }
 
-    void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps, std::uint64_t kv_reserve_bytes = 0U) {
-        backend_.set_wide_grouped_decode(caps, kv_reserve_bytes, resident_device_budget_);
+    void set_wide_expert_batch_decode(lowprec::ExpertBatchDecodeCapability caps, std::uint64_t kv_reserve_bytes = 0U) {
+        backend_.set_wide_expert_batch_decode(caps, kv_reserve_bytes, resident_device_budget_);
     }
     [[nodiscard]] auto hip_moe_receipt() const { return backend_.hip_moe_receipt(); }
     // Profile tier of the shared expert GEMM table (TURBO column of the block-scaled decode image); set before the image.
@@ -1842,6 +1887,8 @@ public:
     }
 
     void set_integer_projection(IntegerSelection selection, profile::Name tier) {
+        if constexpr (requires { backend_.bind_route_fold(Model::integer_tier(tier)); })
+            backend_.bind_route_fold(Model::integer_tier(tier));
         if (!selection.active()) return;
         backend_.set_integer_projection(selection, Model::integer_tier(tier));
 #if !defined(__HIPCC__)
@@ -2548,7 +2595,8 @@ private:
              tensor_weights_->head->activation(rows) != lowprec::TensorActivation::bf16);
     }
 
-    void note_resident_head(ResidentHeadPath path, unsigned rows, unsigned batches) {
+    void note_resident_head(ResidentHeadPath path, unsigned rows, unsigned batches,
+                            const char* activation = "") {
 #if defined(__HIPCC__)
         const unsigned min_rows = has_w6_head() ? 1U : kLegacyResidentScreenRows + 1U;
 #else
@@ -2560,21 +2608,27 @@ private:
         auto& seen = reported_head_rows_[index];
         if (seen.test(rows - 1U)) return;
         seen.set(rows - 1U);
-        std::fprintf(stderr, "strix-resident-head/v1 model=%s backend=%s path=%s rows=%u batches=%u\n",
-                     Model::short_name, Model::backend_kind.data(), kResidentHeadPaths[index], rows, batches);
+        std::fprintf(stderr, "strix-resident-head/v1 model=%s backend=%s path=%s rows=%u batches=%u%s\n",
+                     Model::short_name, Model::backend_kind.data(), kResidentHeadPaths[index], rows, batches, activation);
     }
 
     bool project_tensor_head(const float* input, unsigned rows, std::span<float> output,
-                             unsigned pitch, bool softcap, bool report = true) {
-        if (!tensor_head_preferred(rows)) return false;
+                             unsigned pitch, bool softcap, bool report = true, bool allow_short_w8a8 = true) {
+        if (head_policy().choose(rows, allow_short_w8a8) == ResidentHeadChoice::incumbent) return false;
+        const bool short_w8a8 = allow_short_w8a8 && head_policy().short_w8a8(rows);
         if (output.size() < ::strix::head::logit_rows_elements(rows, Model::output_vocabulary, pitch))
             throw std::invalid_argument("invalid tensor head output extent");
         backend_.check(tensor_weights_->head->project(input, rows, output.data(), pitch,
             softcap ? lowprec::TensorEpilogue::bf16_softcap : lowprec::TensorEpilogue::raw,
-            tensor_weights_->workspaces->head, stream_.get(), Model::logit_softcap));
-        if (softcap && report)
-            note_resident_head(ResidentHeadPath::tensor, rows, resident_head_batches(
-                rows, lowprec::tensor_projection_chunk_rows(tensor_weights_->head->activation(rows))));
+            tensor_weights_->workspaces->head, stream_.get(), Model::logit_softcap, short_w8a8));
+        if (softcap && report) {
+            const auto activation = short_w8a8
+                ? lowprec::TensorActivation::int8_row : tensor_weights_->head->activation(rows);
+            note_resident_head(ResidentHeadPath::tensor, rows,
+                resident_head_batches(rows, lowprec::tensor_projection_chunk_rows(activation)),
+                short_w8a8 ? " activation=w8a8-short" :
+                activation == lowprec::TensorActivation::bf16 ? " activation=bf16" : " activation=a8");
+        }
         return true;
     }
 
@@ -2677,7 +2731,8 @@ private:
 #endif
 
     // `rows` consecutive input rows (rows > 1 only without the softcap) into rows x vocabulary scores.
-    void project_head(const float* input, std::span<float> row_scores, bool softcap, unsigned rows = 1U);
+    void project_head(const float* input, std::span<float> row_scores, bool softcap, unsigned rows = 1U,
+                      unsigned score_rows = 0U);
 
     void reserve_staged_logits(std::size_t elements) {
         if (elements <= staged_logits_size_) return;
@@ -2771,7 +2826,8 @@ private:
         if (!try_project_batched_head(pending.input, pending.rows, scores)) {
             for (unsigned row = 0; row < pending.rows; ++row)
                 project_head(pending.input + std::size_t{row} * Model::hidden_width,
-                             scores.subspan(::strix::head::logit_row_offset(row, kLogitPitch), Model::output_vocabulary), true);
+                             scores.subspan(::strix::head::logit_row_offset(row, kLogitPitch), Model::output_vocabulary),
+                             true, 1U, pending.rows);
         }
         pending_scores_ = {};
     }
@@ -2959,6 +3015,9 @@ private:
     std::vector<unsigned> pass_picks_;  // decode_slots picks, published after the last pass
     bool co_forward_enabled_ = false;
     CoForwardPhaseImages co_forward_images_{};
+#if defined(__HIPCC__)
+    bool stage_programs_enabled_ = false;
+#endif
     std::optional<device::native::Buffer<float>> group_heads_;  // the last row of each member of the last prompt group
     int group_taps_switch_ = group_taps_switch();
     bool group_taps_bound_ = false;     // unbound residents keep refusing draft taps
@@ -2967,6 +3026,7 @@ private:
     bool repacked_prefill_groups_ = false;
     std::function<PrefillGroupArithmetic(std::uint64_t, std::uint64_t)> prompt_group_arithmetic_;
     bool sliced_prefill_group_ = false;
+    bool packed_group_projections_ = false;
     bool calibrated_decode_;            // calibrated decode-only image bound (BF16 prefill rows, compact decode rows)
     bool decode_only_weight_routes_ = false;
     bool fixed_decode_weight_image_ = false;
@@ -3313,7 +3373,7 @@ private:
         });
     }
 
-    bool prepare_speculative_histories(std::span<const ::strix::session::SlotRows> lanes, bool wide);
+    bool prepare_speculative_histories(std::span<const ::strix::session::SlotRows> lanes, bool wide, bool slot_free);
     bool bind_round_history(unsigned slot, const AppendState& state, std::span<const float> checkpoint);
     bool enqueue_mixed_history_repair(std::span<const typename AppendState::StagedPrefix> prefixes);
 
@@ -3377,7 +3437,11 @@ private:
         const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::mixed,
             .epilogue = epilogue,
             .layout = (static_cast<std::uint64_t>(lanes.size()) << 32U) | taped,
-            .format = ((repair_tapes ? speculative_round_history_epoch_ : 0U) << 4U) | format,
+            // A slot-free chained round stages its history views per launch: no slot epoch in its key, but a
+            // reserved epoch value so it never shares a key with a round that repairs nothing (epoch 0).
+            .format = ((repair_tapes ? (speculative_round_slot_free_ ? kSlotFreeHistoryEpoch
+                                                                    : speculative_round_history_epoch_) : 0U) << 4U) |
+                      format,
             .profile = (static_cast<std::uint64_t>(backend_.lowbit_arithmetic()) << 40U) |
                        (static_cast<std::uint64_t>(kind) << 32U) |
                        (static_cast<std::uint64_t>(ids.size()) << 16U) | cohort_width,
@@ -3387,7 +3451,7 @@ private:
             resident_draft_identity(), static_cast<unsigned>(kind), cohort_width, tape_rows,
             attention_requests.graph_key()};
         // The chained reply stages and repairs its own histories.
-        const bool stage_histories = wide || stages_speculative_bucket();
+        const bool stage_histories = wide || stages_speculative_bucket() || speculative_round_slot_free_;
         const auto stage_chain_history = [&] {
             std::size_t history_work = 0U;
             if (repair_tapes && stage_histories) {
@@ -3512,7 +3576,8 @@ private:
         constexpr bool try_full_step = false;
 #endif
         std::size_t history_work = 0U;
-        if (repair_tapes && (staged_bucket || try_full_step))
+        const bool slot_free = speculative_round_slot_free_ && !staged_bucket;
+        if (repair_tapes && (staged_bucket || try_full_step || slot_free))
             for (const auto& history : speculative_round_history_views_)
                 history_work = std::max(history_work, history.elements());
         const auto stage_history = [&] {
@@ -3569,8 +3634,10 @@ private:
                 continuation_binding, enqueue_inputs, enqueue_target,
                 [&](const auto* table, bool capturing) { finish(table, capturing, true); }, enqueue_draft));
         }
+        // A slot-free chained round stages its history views before the launch (one program per lane count).
+        if (slot_free) stage_history();
         return finish_preview(speculative_round_graph_->submit(submission.rows, key, resident, rows,
-            [&](auto* table, bool capturing) { dispatch(table, capturing, false); }));
+            [&](auto* table, bool capturing) { dispatch(table, capturing, slot_free); }));
     }
 
     [[nodiscard]] bool reserve_mixed_preview(std::span<const ::strix::session::SlotRows> lanes) {
@@ -3657,6 +3724,10 @@ private:
     std::vector<serve::RoundHistoryView> speculative_round_history_views_;
     std::vector<std::uint32_t> speculative_round_history_slots_, speculative_round_keeps_;
     std::uint64_t speculative_round_history_epoch_ = 0U;
+    // The speculative round being submitted is a slot-free chained round (SpeculativeRoundDraft::stages_slot_free_round):
+    // its history repair is staged through the device view table and its program key names no slot epoch.
+    bool speculative_round_slot_free_ = false;
+    static constexpr std::uint64_t kSlotFreeHistoryEpoch = ~std::uint64_t{0} >> 5U;
     bool speculative_round_allocation_failed_ = false;
     bool cheap_mixed_verify_ = false;
     bool wide_mixed_graphs_ = false;  // STRIX_SERVE_WIDE_MIXED_GRAPHS read once at bind_mixed_verify_profile
@@ -3669,6 +3740,7 @@ private:
     // and the last one printed (one receipt line per change).
     const char* wide_round_missing_ = nullptr;
     const char* wide_round_reported_ = nullptr;
+    std::vector<serve::FixedRoundLane> shape_lanes_;  // STRIX_SERVE_FIXED_ROUND=shape capture scratch
     std::uint64_t wide_round_engaged_ = 0U;
     bool resident_sampled_launch_failed_ = false;
     std::optional<ResidentSampleInputReply> sampled_input_reply_;

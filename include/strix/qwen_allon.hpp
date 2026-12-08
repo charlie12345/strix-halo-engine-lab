@@ -46,7 +46,7 @@ inline constexpr std::array levers{
     Lever{"qsa_kv_pair", "STRIX_QSA_FAST_KV_PAIR", "1", false,
         "single-image paired QSA attend loader; fixture byte-equal, native pending"},
     Lever{"mtp_device_handoff", "STRIX_MTP_DEVICE_HANDOFF", "1", false,
-        "MTP cycle without a host fence; same launches and stream order"},
+        "default on (off under YaRN, STRIX_MTP_DEVICE_HANDOFF=0 off; with STRIX_MTP_DEVICE_ACCEPT and STRIX_MTP_CONTINUATION, same default): MTP cycle without a host fence; same launches and stream order; g32f Q4_K C1 256 tokens 5457 vs 5471 ms, ids identical"},
     Lever{"decode_fuse", "STRIX_QWEN_DECODE_FUSE", "1", false,
         "single-row GDN preparation fusion; host and fixture checks"},
     Lever{"router_bf16", "STRIX_QWEN_ROUTER_BF16", "1", false,
@@ -93,7 +93,7 @@ inline bool selected(const Lever& lever, Mode value) noexcept {
     return value == Mode::fast || (value == Mode::exact && !lever.fast);
 }
 
-// Startup provenance, like qpf2k::pre_injected: never infer automatic ownership
+// Startup provenance: never infer automatic ownership
 // merely from ALLON being present. Explicit per-lever values retain their contract.
 inline std::array<bool, levers.size()> injected{};
 inline bool injected_by_profile(std::string_view name) {

@@ -2,12 +2,13 @@
 #include "inkling2_mini_serve.hpp"
 #include "inkling2_mini_drafters.hpp"
 #include "inkling2_mini_serve_preset.hpp"
-#include "strix/session/speculation_default.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
 #include "inkling2_mini_config.hpp"
 #include "inkling2_mini_schedule.hpp"
 
 #include "core/gemv_rows.hpp"
 #include "serve/resident_attention_layout.hpp"
+#include "strix/model_data/inkling2_small.hpp"
 #include "strix/serve/async_decode.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
@@ -55,6 +56,8 @@ struct ResolvedService {
 };
 
 ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServeBackends& backends) {
+    if (selection.model.name == model_data::inkling2_small::name)
+        throw std::invalid_argument("Inkling 2 Small provides host inspection and planning only");
     ResolvedService resolved;
     auto& out = resolved.options;
     const auto& args = selection.arguments;
@@ -80,8 +83,8 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
             decode_by_slots = true;
             continue;
         }
-        if (name == "--packed-decode" || name == "--grouped-decode") {
-            (name == "--packed-decode" ? out.packed_decode_flag : out.grouped_decode_flag) = true;
+        if (name == "--packed-decode" || name == "--expert-batch-decode") {
+            (name == "--packed-decode" ? out.packed_decode_flag : out.expert_batch_decode_flag) = true;
             continue;
         }
         if (name == "--screened-head" || name == profile::kIdentityVariantOption) {
@@ -138,7 +141,9 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     // STRIX_SERVE_PRESET: the one dispatcher (same calls as the command line). Option stage, before anything reads
     // the switches: turbo-wide binds here (and its tier when none was requested); an unknown value is refused here.
     out.weight_options.preset_gate = bind_mini_serve_preset_options(resolved.backend, out.weight_options.tier.profile,
-        out.dflash_off, no_mtp || explicit_speculation == std::optional<bool>(false), &std::cerr,
+        out.dflash_off,
+        no_mtp || explicit_speculation == std::optional<bool>(false) || session::speculation_environment_requested_off(),
+        &std::cerr,
         out.weight_options.tier.env, mini_serve_preset::export_preset_switch, &kv_request).preset_gate;
     if (!out.weight_options.tier.profile)
         out.weight_options.tier.profile = profile::parse(model_data::inkling2_mini::presets::default_);
@@ -146,19 +151,35 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     const unsigned configured_lanes =
         out.slots != 0U ? out.slots : std::min(explicit_rows.value_or(kMiniServeLaneRows), out.context);
     // STRIX_SERVE_FIXED_ROUND: bound with the backend fact and the MoE regime at the configured lanes BEFORE the step
-    // plan, whose defaults it composes (CUDA wide verify needs the step and a fixed head); receipt when set.
+    // plan, whose defaults it composes. The selected service reports whether it admitted wide verify.
     const auto requested_tier = *out.weight_options.tier.profile;
     const bool fixed_round_regime = serve::ResidentArithmeticPolicy::fixed_round_grouped_regime(configured_lanes);
-    (void)serve::FixedSpecRound::bind(requested_tier, resolved.backend == "hip", &std::cerr, fixed_round_regime);
+    // The named fixed depth band this process binds (explicit STRIX_SERVE_FIXED_DEPTH, else the member the wide preset
+    // binds at the tier stage below): a band over every configured lane already holds the shape arm's depth.
+    const auto fixed_depth_text = [&]() -> const char* {
+        if (const char* text = profile::environment(out.weight_options.tier.env, serve::FixedServeDepth::control))
+            return text;
+        if (requested_tier != profile::Name::turbo ||
+            mini_serve_preset_requested(out.weight_options.tier.env) != MiniServePreset::wide)
+            return nullptr;
+        for (const auto& member : kMiniServePresetTurboMembers)
+            if (member.env == serve::FixedServeDepth::control && profile::switch_set::applies(member, resolved.backend))
+                return member.value.data();
+        return nullptr;
+    }();
+    const auto fixed_round = serve::FixedSpecRound::bind(requested_tier, resolved.backend == "hip", nullptr,
+        fixed_round_regime, configured_lanes, serve::FixedServeDepth::setting_band(fixed_depth_text));
+    const bool shaped_round = fixed_round.arm == serve::FixedRoundArm::shape;
     out.decode_step = serve::ResidentDecodeStepPlan::resolve(requested_tier, resolved.backend == "cuda",
-        out.weight_options.tier.env, serve::FixedSpecRound::implied(requested_tier));
+        out.weight_options.tier.env, fixed_round.arm == serve::FixedRoundArm::composed);
     const bool named_packed = std::ranges::any_of(out.weight_options.tier.variants, [](const auto& variant) {
         return variant.id == kMiniPackedVariant;
     });
-    if (decode_by_slots && !out.packed_decode_flag && !out.grouped_decode_flag && !named_packed) {
+    if (decode_by_slots && !out.packed_decode_flag && !out.expert_batch_decode_flag && !named_packed) {
         out.packed_decode_flag =
+            shaped_round ||
             out.decode_step.packed_decode(mini_packed_decode_for_slots(resolved.backend == "hip", configured_lanes));
-        out.grouped_decode_flag = !out.packed_decode_flag;
+        out.expert_batch_decode_flag = !out.packed_decode_flag;
     }
     if (resolved.backend == "hip" && out.packed_decode_flag && !named_packed) {
         profile::request_variant(kMiniProfile, out.weight_options.tier, kMiniPackedVariant, profile::VariantOrigin::serve);
@@ -168,12 +189,27 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     // STRIX_SERVE_PRESET tier stage: wide binds here as one switch set (FAST or TURBO; explicit values win).
     const bool serve_preset =
         bind_mini_serve_preset(requested_tier, resolved.backend, out.weight_options.tier.env, &std::cerr);
+    if (shaped_round) {
+        // The shape arm's head: INT8 for its wide programs, the tier's own head on narrow passes
+        // (serve::FixedSpecRound::head_all_rows_value).
+        out.weight_options.tier.env = [source = std::move(out.weight_options.tier.env),
+                                       head_rows = serve::FixedSpecRound::head_all_rows_value(requested_tier)](
+                                          const char* key) {
+            if (const char* value = profile::environment(source, key)) return value;
+            const std::string_view name(key);
+            if (name == kMiniDecodeStepSettings.head) return "1";
+            if (name == profile::kCudaTensorHeadAllRows) return head_rows;
+            return static_cast<const char*>(nullptr);
+        };
+    }
     auto resolution = resolve_mini_profile(out.weight_options, true);
     out.packed_decode_flag = out.packed_decode_flag || resolution.selected(kMiniPackedVariant);
     out.tier = resolution.profile;
     // A resolution that moved the tier re-binds the round for the resolved tier (its step defaults stay as resolved).
     if (out.tier != requested_tier)
-        (void)serve::FixedSpecRound::bind(out.tier, resolved.backend == "hip", &std::cerr, fixed_round_regime);
+        (void)serve::FixedSpecRound::bind(out.tier, resolved.backend == "hip", nullptr,
+                                         fixed_round_regime, configured_lanes,
+                                         serve::FixedServeDepth::setting_band(fixed_depth_text));
     const auto arithmetic = serve::ResidentArithmeticPolicy::from_env(out.tier, resolved.backend == "hip");
     {
         profile::Regime co_forward_regime{};
@@ -203,19 +239,20 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         mini_speculation_policy(explicit_speculation.value_or(mini_speculation(resolution)),
                                 explicit_speculation.has_value()).admitted;
     out.cuda_fixed_grouped_bound = mini_bind_cuda_fixed_grouped(resolution, resolved.backend == "cuda",
-        out.grouped_decode_flag, {.speculation = regime_speculation, .lanes = configured_lanes}, std::cerr);
+        out.expert_batch_decode_flag, {.speculation = regime_speculation, .lanes = configured_lanes}, std::cerr);
     out.wide_grouped_moe = mini_wide_grouped_moe(resolution);
     out.cuda_fixed_grouped_moe = mini_cuda_fixed_grouped_moe(resolution);
     if (out.cuda_fixed_grouped_moe && resolved.backend != "cuda")
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=all requires CUDA SM120");
     out.hip_register_moe = mini_hip_register_grouped_moe(resolution);
     out.hip_moe_fp16 = lowprec::request_hip_grouped_fp16(resolution, resolved.backend, std::cerr);
+    lowprec::request_hip_prefill_moe_wide(resolution, resolved.backend, out.hip_moe_fp16, std::cerr);
     if (out.hip_register_moe && resolved.backend != "hip")
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=wmma requires HIP gfx1151");
     out.block_scaled_moe_decode = mini_block_scaled_moe_decode(resolution, resolved.backend);
     out.block_scaled_moe_column = out.block_scaled_moe_decode && mini_block_scaled_moe_from_column(resolution);
     out.expert_gemm_turbo = out.block_scaled_moe_decode && mini_expert_gemm_turbo(resolution);
-    if (out.wide_grouped_moe && (out.grouped_decode_flag || out.route_prune ||
+    if (out.wide_grouped_moe && (out.expert_batch_decode_flag || out.route_prune ||
                                 out.integer_projection.decode_moe != MiniIntegerMode::off))
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires packed decode without route or MoE overrides");
     if (out.hip_register_moe) out.packed_decode_flag = true;
@@ -289,7 +326,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.served_route_requested = resolution.selected(kMiniServedPrefillVariant) || mini_served_route_request(resolution);
     out.served_cli_route = mini_served_prefill_emits_first(hip, out.served_route_requested);
     require_mini_route_prune_decode(out.route_prune,
-        mini_served_packed_decode(hip, out.served_cli_route, out.packed_decode_flag, out.grouped_decode_flag));
+        mini_served_packed_decode(hip, out.served_cli_route, out.packed_decode_flag, out.expert_batch_decode_flag));
     // The prompt chunk: --prefill-rows, else the route's from the command line's schedule resolver (the held-back
     // route: the command line's chunk where the backend's prefill is chunk-invariant (CUDA), else 128 rows; the lever:
     // the command line's chunk and tail rule), clamped to the context. Lanes: mini_serve_lane_rows.
@@ -306,7 +343,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         if (explicit_rows) out.lane_rows = out.prefill_rows;
         out.prefill_tail = mini_prefill_tail_capacity(out.prefill_rows, schedule.tail_divisor, out.context);
     }
-    if (hip && out.served_cli_route && !out.grouped_decode_flag && out.slots == 0U && !explicit_rows) {
+    if (hip && out.served_cli_route && !out.expert_batch_decode_flag && out.slots == 0U && !explicit_rows) {
         // Size the offer for one exact decode pass. The resident memory check
         // sets the actual slots. Eight slots cover the expected busy cohort.
         out.lane_rows = core::gemv_rows::max_rows;
@@ -553,7 +590,7 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             const auto& opt = resolved.options;
             if (opt.decode_step.enabled) {
                 const auto tier = resolve_mini_weight_profile(opt.weight_options, opt.weight_options.tier);
-                auto tensors = mini_tensor_weights(tier, false);
+                auto tensors = mini_tensor_weights(tier, false, opt.weight_options.tier.env);
                 const auto form = mini_kv_form(opt.kv);
                 const bool tail = opt.kv_host_tail_rows != 0U;
                 const bool row_split = serve::resident_cuda_row_split_kv(form, opt.kv_paged, tail,
@@ -571,9 +608,10 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
                 opt.decode_step.report(out, {tensors, form, attention.identity(), opt.experts_nvfp4 && experts
                         ? std::string_view(experts->value) : "checkpoint", controller, opt.kv_paged, tail,
                     opt.packed_decode_flag, opt.block_scaled_moe_decode,
-                    opt.wide_grouped_moe ? lowprec::grouped_decode_capability(lowprec::capabilities(lowprec::Device::sm_120),
+                    opt.wide_grouped_moe ? lowprec::expert_batch_decode_capability(lowprec::capabilities(lowprec::Device::sm_120),
                         opt.cuda_fixed_grouped_moe)
-                        : lowprec::GroupedDecodeCapability{}, graphs, advance, opt.speculation}, "config");
+                        : lowprec::ExpertBatchDecodeCapability{}, graphs, advance, opt.speculation,
+                    mini_expert_gemm_identity(opt.expert_gemm_turbo)}, "config");
             }
             out << opt.kv.receipt() << '\n';
             out << "kv_layout=" << serve::resident_kv_layout(serve::resident_page_rows(opt.kv_paged, mini_kv_form(opt.kv), true)) << '\n';
@@ -594,7 +632,7 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             const auto of_backend = [backend](const weight::WeightLoadDecision& row) { return row.scope.backend == backend; };
             const auto capacity = backend == weight::Backend::cuda
                 ? mini_cuda_cohort_capacity(opt, mini_served_packed_decode(
-                    false, opt.served_cli_route, opt.packed_decode_flag, opt.grouped_decode_flag))
+                    false, opt.served_cli_route, opt.packed_decode_flag, opt.expert_batch_decode_flag))
                 : mini_hip_cohort_capacity(opt);
             if (backend == weight::Backend::cuda)
                 out << " physical_rows_offer " << capacity.rows << " cuda_slot_cap " << capacity.slots

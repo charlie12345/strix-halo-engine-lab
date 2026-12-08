@@ -1,15 +1,17 @@
 # Model specification
 
-A model specification describes the checkpoint and the forward pass to bind to the shared
-core. Start with the model's tensor roles and the stages that use them. Record the model's
-required arithmetic and state layout so that the binding preserves its reference behavior.
+*[Español](model-specification.es.md)*
 
-Add a model under `models/` as a specification of the shared runtime. Map each forward
-stage to the shared operation that already implements it on each backend. Extend that
-operation with a trait or policy when the model needs a different operand or epilogue.
-The family adapter supplies checkpoint tensor names, model-required numerics and the
-hooks the shared runtime calls. Loaders, tokenization, kernels, cache ownership, draft
-selection, serving and placement belong to the shared runtime.
+A model is a TOML specification of its checkpoint and forward pass. Register its
+`models/<model>.toml` description in `models/registry.toml`. An executable declaration
+under `models/spec/` uses `strix-model/v2` and is referenced by `[exec].spec` on routes
+that bind it. A `strix-model/v1` description can also supply presets and family data
+for a compiled binding. Creating a registry row alone adds a selectable description.
+
+Map each stage to a shared operation. Extend its existing form with a trait or policy
+when the model needs a different operand or epilogue. The family supplies checkpoint
+tensor names, required arithmetic, state views and typed launch arguments. The shared
+runtime owns loading, tokenization, kernels, caches, draft selection, placement and serving.
 
 ## What to declare
 
@@ -23,20 +25,30 @@ selection, serving and placement belong to the shared runtime.
 | KV layout | The key/value state representation, dimensions, data type, scope and retention or rollback behavior. Recurrent and index state can have their own declarations. |
 | Drafters | `[drafter]` declares the kind, model contract and any ordered arm list. `[drafter.policy]` holds asset discovery, admission limits and backend or tier settings used by the binding. |
 | Tiers and levers | The default tier, the lever column selected for EXACT, FAST or TURBO, and any backend override or tier-specific KV policy. A lever is a named execution option. Its registry entry carries the versioned identity, admission conditions, receipts, defaults and off switch. |
-| Pair layout | The prompt state pieces passed between ranks, their owners and layer coverage, and whether their extent is fixed or depends on stored rows. |
+| Placement and state transfer | Admitted placement policy, prompt state pieces passed between ranks, owners and layer coverage, and whether extents are fixed or depend on stored rows. |
 
 ## How the shared core uses it
 
-The graph declaration reader expands templates and layer classes into stages and resolves
-tensor name patterns and shapes. It can inspect the declaration by itself or check its tensor
-requirements against a checkpoint index at load time. The backend catalogue supplies the
-operation, decoder and state layout keys used for
-admission. The generic CPU executor uses the stage graph, bound weights and planned state to
-compile execution with the kernels supplied by its binding.
-[Graph declaration reader](../src/graph/model_decl.cpp) · [Generic CPU executor](../src/exec/generic_engine.cpp)
+1. The graph reader expands templates and layer classes into ordered stages and resolves
+   tensor name patterns and shapes. The shared reader indexes the checkpoint. Admission
+   checks tensor roles, shapes and storage formats before constructing operand images.
+2. The shared exec compiler matches stage and route requirements to the catalogue in
+   `data/catalog/`. Entries identify operation form, operand and storage classes, row
+   regime, exactness and backend launcher. The HIP and CUDA bindings select supported
+   entries and bind their launch arguments to the arena and model state. Unsupported
+   operation forms are rejected at admission.
+3. The executor submits the bound program for its backend. CUDA has compiled catalogue
+   paths. The executable TOML lowering on HIP covers decode declarations for Hy4 Flash
+   and Inkling 2 Mini in the UNIFY fold. Their binders reuse production calls. Native
+   parity and default promotion are separate gates for each route. The CPU executor
+   provides a host correctness reference for its supported graph and bindings.
+
+[Graph reader](../src/graph/model_decl.cpp) · [Exec catalogue](../include/strix/exec/catalog.hpp) ·
+[Exec compiler](../src/exec/compiler.cpp) · [Weight formats](engine/weight-formats.md)
 
 The preset resolver selects the tier, lever column and KV policy for CLI and serving.
-The engine's registry and runtime facts determine which levers apply. The drafter
+The profile tables and runtime facts determine which levers apply. The generated registry
+in `docs/levers/` inventories their environment switches. The drafter
 binding reads constants generated from the model TOML. Shared speculation verifies
 every candidate against the resolved target. Each route applies its declared arm
 order, asset requirements and eligibility limits. When model assets are unavailable,
@@ -44,20 +56,17 @@ an eligible lookup arm can propose from committed context. Use the route's
 run-time off control to compare against target-only steps. Shared
 session and serving code own lane lifetimes, KV and request scheduling. The pair planner
 uses ownership and extent declarations for prompt-state hand-off and device profiles
-for eligible placement cuts. The optional `multi_device` policy describes available
-placement forms and their selection rules.
-[Preset resolver](../src/profile/model_preset.cpp) · [Pair planner](../include/strix/pair/state_owners.hpp)
+for eligible placement cuts. N-rank planning describes partitions per phase and regime.
+The optional `[multi_device]` policy controls which forms a launcher may select. Each
+selected execution form must have a runtime binding.
+[Preset resolver](../src/profile/model_preset.cpp) · [Topology and partition forms](engine/topology.md) ·
+[Shared serve shell](engine/session-layer.md#shell-build-and-inspection)
 
 For each new model, record `stage | shared component | model-specific code` and explain
 each family file that the specification and existing bindings cannot express. Land shared
 extensions first with identity evidence for existing consumers. Qualify the model binding
 on its own arithmetic, device and workload. [Family registration](engine/adding-a-model.md) ·
 [Tiers and gate v2](methodology.md#tiers-and-gate-v2).
-
-The model files in `models/` also carry family descriptions and preset data. For a family
-description, the adapter validates architecture fields against the compiled contract and
-supplies any bindings that are expressed in code.
-[Family registration guide](engine/adding-a-model.md)
 
 ## Worked example: GLM Flash
 

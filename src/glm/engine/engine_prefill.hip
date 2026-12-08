@@ -46,16 +46,16 @@ void Engine::Impl::layers_forward_seqpar(std::span<const Row> rows, unsigned n_l
         if (normed[i]) {
             if (mixnorm)
                 glm::pf::hc_pre_rows_normed(local, site.fn, site.base, site.scale, hrr + q, hz + q * kHcMix,
-                                            mix + q * kHcMix, norm, sp_xn + hidden_offset, own.count, half_stream);
+                                            mix + q * kHcMix, norm, sp_xn + hidden_offset, own.count, half_stream, hc_projection(site));
             else
                 glm::pf::hc_pre_rows_normed(local, site.fn, site.base, site.scale, hrr + q, hz + q * kHcMix,
-                                            mix + q * kHcMix, xc + hidden_offset, own.count, half_stream);
+                                            mix + q * kHcMix, xc + hidden_offset, own.count, half_stream, hc_projection(site));
         } else if (mixnorm) {
             glm::pf::hc_pre_rows_v2(local, site.fn, site.base, site.scale, F + residual_offset, hz + q * kHcMix,
-                                   mix + q * kHcMix, norm, sp_xn + hidden_offset, own.count, half_stream);
+                                   mix + q * kHcMix, norm, sp_xn + hidden_offset, own.count, half_stream, hc_projection(site));
         } else {
             glm::pf::hc_pre_rows(local, site.fn, site.base, site.scale, F + residual_offset, hz + q * kHcMix,
-                                mix + q * kHcMix, xc + hidden_offset, own.count, half_stream);
+                                mix + q * kHcMix, xc + hidden_offset, own.count, half_stream, hc_projection(site));
         }
         if (!mixnorm)
             D::GlmNorm::run(xc + hidden_offset, norm, D::WType::BF16, kHidden, kEps, sp_xn + hidden_offset, own.count, half_stream);
@@ -138,16 +138,16 @@ void Engine::Impl::layers_forward_seqpar(std::span<const Row> rows, unsigned n_l
             LayerW& w = layers[li];
             cur_layer = li;
             if (pf_streams == 1) {
-                xfer::seqpar_single_layer(tiles, [&](xfer::SeqparStep step, unsigned i) {
+                pair::run_row_shard_layer(tiles, [&](pair::RowShardStep step, unsigned i) {
                     switch (step) {
-                    case xfer::SeqparStep::pre_attn: pre(i, w.hc_attn, w.in_norm); break;
-                    case xfer::SeqparStep::attn: consume_column(i, w, false); break;
-                    case xfer::SeqparStep::reduce_attn:
-                    case xfer::SeqparStep::reduce_ffn: start_rs(i); break;
-                    case xfer::SeqparStep::post_attn:
-                    case xfer::SeqparStep::post_ffn: post(i); break;
-                    case xfer::SeqparStep::pre_ffn: pre(i, w.hc_ffn, w.post_norm); break;
-                    case xfer::SeqparStep::ffn:
+                    case pair::RowShardStep::pre_attn: pre(i, w.hc_attn, w.in_norm); break;
+                    case pair::RowShardStep::attn: consume_column(i, w, false); break;
+                    case pair::RowShardStep::reduce_attn:
+                    case pair::RowShardStep::reduce_ffn: start_rs(i); break;
+                    case pair::RowShardStep::post_attn:
+                    case pair::RowShardStep::post_ffn: post(i); break;
+                    case pair::RowShardStep::pre_ffn: pre(i, w.hc_ffn, w.post_norm); break;
+                    case pair::RowShardStep::ffn:
                         // Both normalized halves must arrive before the one grouped call.
                         // Attention/dense call sizes and recurrence order stay legacy.
                         for (unsigned lane = 0; lane < tiles; ++lane)

@@ -6,6 +6,7 @@
 #include "strix/dist/host_copy.hpp"
 #include "strix/dist/transport.hpp"
 #include "strix/pair/replicated_state.hpp"
+#include "strix/levers.hpp"
 
 #include "dist_stream_link.hpp"
 
@@ -543,7 +544,7 @@ void cost(const char* label) {
             const auto out = pattern(std::size_t{64} << 20, static_cast<unsigned>(r));
             std::vector<std::byte> in(out.size());
             auto& tr = *t[static_cast<std::size_t>(r)];
-            const bool big = std::string(std::getenv("STRIX_LINK_TEST_COST")) != "small";
+            const bool big = std::string(::strix::levers::raw("STRIX_LINK_TEST_COST")) != "small";
             if (big) tr.exchange(out, in);  // warm
             const auto t0 = std::chrono::steady_clock::now();
             for (int i = 0; big && i < 4; ++i) tr.exchange(out, in);
@@ -588,7 +589,7 @@ int main() {
     test_small_damage();
     test_size_mismatch();
     for (unsigned seed = 1; seed <= 12; ++seed) test_random(seed);
-    if (std::getenv("STRIX_LINK_TEST_COST")) {
+    if (::strix::levers::raw("STRIX_LINK_TEST_COST")) {
         ::setenv("STRIX_DIST_USB4_INTEGRITY", "0", 1);
         cost("integrity off");
         ::unsetenv("STRIX_DIST_USB4_INTEGRITY");

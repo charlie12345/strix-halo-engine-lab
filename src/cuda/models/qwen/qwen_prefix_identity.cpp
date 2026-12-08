@@ -2,6 +2,7 @@
 #include "strix/cuda/qwen_options.hpp"
 #include "strix/cuda/qwen_cohort.hpp"
 #include "strix/cuda/qwen_prefix_plan.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -50,6 +51,7 @@ IdentityFields identity_fields(const qwen_prefill::Config& c, std::uint32_t bloc
     };
     put("layout", "qwen-rtx-prefix-v1");
     if (c.qsa_kv_fp16) put("kv.storage", std::string(qwen::cuda_profile::kFp16KvIdentity));
+    if (c.decode_f32_residual) put("target.residual", std::string(residual_precision::kIdentity));
     // Preserve every OFF key byte. Experimental identities have their own pair
     // even while candidate cache admission is refused.
     if (qwen_options::resolve_route(c).route_policy->enabled) {
@@ -93,7 +95,7 @@ IdentityFields identity_fields(const qwen_prefill::Config& c, std::uint32_t bloc
     for (const auto* name : {"STRIX_QRTX_DECODE_KERNELS", "STRIX_QRTX_SIDE_SHARED", "STRIX_QRTX_GRAPHS",
                             "STRIX_QRTX_GRAPH_TABLE", "STRIX_QRTX_MULTISEG", "STRIX_QRTX_HEAD1",
                             "STRIX_QRTX_DRAFT_SYNC", "STRIX_QSA_SCORE_WAVE", "STRIX_QRTX_NVTX"}) {
-        const char* raw = std::getenv(name);
+        const char* raw = levers::raw(name);
         const bool default_on = std::string(name) == "STRIX_QRTX_DECODE_KERNELS" || std::string(name) == "STRIX_QRTX_SIDE_SHARED" ||
             std::string(name) == "STRIX_QRTX_GRAPHS" || std::string(name) == "STRIX_QRTX_GRAPH_TABLE" || std::string(name) == "STRIX_QRTX_MULTISEG";
         put(name, (default_on ? !(raw && raw[0] == '0') : raw && raw[0] == '1') ? "1" : "0");
@@ -101,7 +103,7 @@ IdentityFields identity_fields(const qwen_prefill::Config& c, std::uint32_t bloc
     // Cohort readers in include/strix/cuda/qwen_cohort.hpp (effective values).
     put("STRIX_QRTX_WINDOW_ROWS", std::to_string(strix::cuda::qwen_cohort::window_rows_default()));
     put("STRIX_QRTX_DRAFT_BATCH", strix::cuda::qwen_cohort::draft_batch_default() ? "1" : "0");
-    const auto* cap = std::getenv("STRIX_QRTX_GRAPH_CACHE");
+    const auto* cap = ::strix::levers::raw("STRIX_QRTX_GRAPH_CACHE");
     put("STRIX_QRTX_GRAPH_CACHE", std::to_string(cap ? std::max<unsigned long>(1, std::strtoul(cap, nullptr, 10)) : 512));
     return f;
 }

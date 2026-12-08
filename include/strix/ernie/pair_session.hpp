@@ -23,7 +23,7 @@
 #include "strix/pair/rank_layout.hpp"
 #include "strix/pair/cohort_layers.hpp"
 #include "strix/pair/layer_pipeline.hpp"
-#include "strix/session/speculation_default.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
 #include "strix/profiles/ernie.hpp"
 #include "strix/token_sampling.hpp"
 
@@ -124,12 +124,15 @@ struct Settings {
     bool no_mtp = false;
     std::uint32_t draft_depth = kVerifyRows - 1U;
     bool decoded_tile = false;
+    bool prompt_e4m3_f16 = false;
     bool expert_grouping = true;
     bool greedy_id_only = false;
     bool window_given = false;
     std::string expert_pack;
-    std::optional<unsigned> prefill_iu4;     // STRIX_ERNIE_PREFILL_IU4_LAYER: one routed layer on the grouped IU4 prefill arm (explicit)
+    PrefillIu4 prefill_iu4;                  // STRIX_MOE_EXPERT_GEMM=w4a4 (fast/turbo): routed layers on the grouped W4A4 prefill, by the a4 policy
     profile::Resolution product;
+
+    [[nodiscard]] bool approximate_prefill() const noexcept { return decoded_tile || prompt_e4m3_f16; }
     std::uint32_t window = kDefaultWindow;   // --prefill-window N: prompt window rows (the lead's choice, sent to rank 1)
     // --window-costs R:MS[,R:MS...]: measured half-window (one stage, one window) ms per window width on this deployment;
     // when given, each prompt takes layers::two_stage_window_rows over them (prompt_window), else `window`.
@@ -175,9 +178,12 @@ inline void resolve_profile(std::vector<std::string>& args, Settings& settings, 
     if (settings.draft_depth >= kVerifyRows)
         throw std::invalid_argument("--draft-depth must be 0.." + std::to_string(kVerifyRows - 1U));
     settings.decoded_tile = boolean("decoded_tile");
+    settings.prompt_e4m3_f16 = boolean("prompt_e4m3_f16");
     settings.expert_grouping = boolean("expert_grouping");
     if (settings.decoded_tile && settings.product.profile != profile::Name::fast && !settings.product.is_turbo())
         throw std::invalid_argument("decoded_tile requires --profile fast or turbo");
+    if (settings.prompt_e4m3_f16 && settings.product.profile != profile::Name::fast && !settings.product.is_turbo())
+        throw std::invalid_argument("prompt_e4m3_f16 requires --profile fast or turbo");
     settings.greedy_id_only = boolean("greedy_id_only");
     settings.product.weights.require_honoured();
     static_assert(kDefaultWindow == 2048U && kVerifyRows == 8U);  // ERNIE profile builtin values
@@ -267,6 +273,18 @@ using ::strix::pair::RankOptions;
 using ::strix::pair::rank_layout_name;
 using ::strix::pair::resolve_rank_layout;
 
+// The prompt program word of this rank (pair::prompt_program_word): the declared identity of the explicit E4M3
+// projection value when it is on, else 0 (the incumbent, also with decoded_tile, which TP declines on its own).
+// CLI ranks agree it in the layout hello, the HTTP layer pair in agree_cohort.
+[[nodiscard]] inline std::uint64_t prompt_program(const Settings& settings) {
+    if (!settings.prompt_e4m3_f16) return 0U;
+    const auto* entry = settings.product.find("prompt_e4m3_f16");
+    if (entry != nullptr && entry->lever != nullptr)
+        for (const auto& declared : entry->lever->identity)
+            if (declared.value == "1") return ::strix::pair::prompt_program_word(declared.identity);
+    throw std::logic_error("prompt_e4m3_f16 has no declared identity");
+}
+
 template <class Link>
 RankOptions agree_rank_layout(Link& link, unsigned rank, const RankOptions& options) {
     constexpr std::uint32_t kNativeRankProtocol = 0x45525031U;  // ERNIE rank startup v1
@@ -312,16 +330,19 @@ struct LeadResult {
 using ::strix::pair::layers::receive_value;
 using ::strix::pair::layers::send_value;
 
-// Both peers must allocate the same number of histories and enforce the same
-// context ceiling. Check the plan before either peer accepts a prompt.
+// Both peers must allocate the same number of histories, enforce the same
+// context ceiling and run the same prompt program (prompt_program; folded into
+// the protocol word, so a pair at the incumbent program sends the same bytes).
+// Check the plan before either peer accepts a prompt.
 template <class Link>
 void agree_cohort(Link& link, unsigned rank, std::uint32_t slots, std::uint32_t context,
-                  bool grouped = false, bool drafted_rounds = false) {
+                  bool grouped = false, bool drafted_rounds = false, std::uint64_t program = 0U) {
     constexpr auto packed_protocol = 0x34524345U;
     constexpr auto drafted_protocol = 0x35524345U;
     const auto protocol = drafted_rounds ? drafted_protocol + (grouped ? 0x01000000U : 0U)
                                          : grouped ? packed_protocol : kRequestProtocol;
-    const std::array local{protocol, slots, context};
+    const auto program_fold = static_cast<std::uint32_t>(program ^ (program >> 32U));
+    const std::array local{protocol ^ program_fold, slots, context};
     std::array<std::uint32_t, 3> peer{};
     if (rank == 0U) {
         send_value(link, local);
@@ -330,7 +351,7 @@ void agree_cohort(Link& link, unsigned rank, std::uint32_t slots, std::uint32_t 
         receive_value(link, peer);
         send_value(link, local);
     }
-    if (local != peer) throw std::runtime_error("ernie pair: serve protocol, slots or context differ between ranks");
+    if (local != peer) throw std::runtime_error("ernie pair: serve protocol, prompt program, slots or context differ between ranks");
 }
 
 inline void check_window(std::uint32_t window) {

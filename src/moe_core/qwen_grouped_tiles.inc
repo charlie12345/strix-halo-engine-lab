@@ -48,7 +48,7 @@ template<unsigned Batch> struct F16Rows { unsigned row[Batch],slot[Batch]; int e
 // are gate outputs, 128..255 the same up outputs; wave w owns gate and up columns 16w.. of every
 // row, so one lane holds g and u of the same (row, output) for the fused SwiGLU.
 template<bool Q5K,unsigned Tune=0U>
-__global__ __launch_bounds__(256) void project_prefill_f16(const unsigned char* gate,const unsigned char* up,PrefillRows view,
+__global__ __launch_bounds__(256) void project_quantized_prefill_f16(const unsigned char* gate,const unsigned char* up,PrefillRows view,
     unsigned hidden,unsigned outputs) {
     constexpr unsigned Batch=64U,Columns=256U,Outputs=Columns/2U;
     const unsigned batch=blockIdx.y,tile=blockIdx.x;
@@ -297,11 +297,12 @@ template<unsigned Tune> struct F16Tile {
     static constexpr unsigned Waves=Batch*Columns/2048U,Threads=32U*Waves,Groups=Columns/32U;
     static constexpr unsigned TPC=Threads/Columns,AChunks=Batch*8U/Threads;
 };
-template<strix::core::wmma_panel::WeightClass Weight, strix::core::wmma_panel::Width Width>
+template<strix::core::wmma_panel::WeightClass Weight, strix::core::wmma_panel::Width Width,
+    unsigned Routes = strix::core::wmma_panel::Tile<Weight, Width>::rows>
 struct F16GroupedPanel : strix::core::wmma_panel::Tile<Weight, Width> {
     using Plan = strix::core::wmma_panel::Tile<Weight, Width>;
     static constexpr bool Wide=false,Table=true;
-    static constexpr unsigned Batch=Plan::rows,Columns=Plan::columns,LTune=80U;
+    static constexpr unsigned Batch=Routes,Columns=Plan::columns,LTune=80U;
     static constexpr unsigned Threads=Plan::threads,Groups=Columns/32U,TPC=Threads/Columns;
     static constexpr unsigned AChunks=(Batch*8U+Threads-1U)/Threads;
     static constexpr unsigned RowTiles=Batch*Groups/(16U*Plan::waves);
@@ -311,8 +312,43 @@ struct F16GroupedPanel : strix::core::wmma_panel::Tile<Weight, Width> {
         __device__ uint4* a16(unsigned row,unsigned half) { return reinterpret_cast<uint4*>(a+row*pitch+half); }
         __device__ uint4* b16(unsigned row,unsigned half) { return reinterpret_cast<uint4*>(b+row*pitch+half); }
     };
-    static_assert(sizeof(Stage)+sizeof(F16Rows<Batch>)==Plan::lds_bytes);
+    static_assert(Batch<=Threads && Batch%Plan::rows==0U);
+    static_assert(Batch!=Plan::rows || sizeof(Stage)+sizeof(F16Rows<Batch>)==Plan::lds_bytes);
 };
+// Numeric trait on the existing panel. Q4_K/Q5_K use one scale and bias
+// per K32. For Q6_K the second word is the scale of the second K16.
+template<strix::core::wmma_panel::WeightClass Weight, strix::core::wmma_panel::Width Width,
+    unsigned Routes = strix::core::wmma_panel::Tile<Weight, Width>::rows>
+struct Bf16CodeGroupedPanel : F16GroupedPanel<Weight, Width, Routes> {
+    using Base=F16GroupedPanel<Weight, Width, Routes>;
+    static constexpr bool code_operand=true;
+    struct Stage : Base::Stage {
+        static constexpr bool code_k16=Weight==strix::core::wmma_panel::WeightClass::down_q6k;
+        float scale[Base::Columns], second[Base::Columns];
+    };
+    static_assert(sizeof(Stage)+sizeof(F16Rows<Base::Batch>)<=strix::core::wmma_panel::kMaxLds);
+};
+
+template<class T> inline constexpr bool f16_code_operand=requires { T::code_operand; };
+
+namespace code_wmma=strix::core::q8_wmma;
+namespace kquant_code=strix::moe_core::kquant_code;
+
+__device__ __forceinline__ unsigned bf16_word(float value) {
+    return strix::numeric::bf16_bits::float_to_bf16(value);
+}
+__device__ __forceinline__ uint2 bf16_code_bytes(unsigned word,bool sign=false) {
+    const auto code=[&](unsigned shift) {
+        const unsigned byte=(word>>shift)&255U;
+        return bf16_word(static_cast<float>(sign?static_cast<int>(byte^128U)-128:static_cast<int>(byte)));
+    };
+    return {code(0U)|(code(8U)<<16U),code(16U)|(code(24U)<<16U)};
+}
+__device__ __forceinline__ uint4 bf16_from_f32(uint4 a,uint4 b) {
+    const auto pair=[](unsigned x,unsigned y) { return bf16_word(__uint_as_float(x))|(bf16_word(__uint_as_float(y))<<16U); };
+    return {pair(a.x,a.y),pair(a.z,a.w),pair(b.x,b.y),pair(b.z,b.w)};
+}
+
 template<class T,class = void> struct F16StageOf {
     using type=F16Stage<T::Batch,T::Columns,T::LTune>;
     static constexpr unsigned row_tiles=4U;
@@ -378,6 +414,43 @@ __device__ __forceinline__ void f16_panel_pipeline(unsigned steps,const Fetch& f
     }
 }
 
+template<class Stage,unsigned RowTiles>
+__device__ __forceinline__ void f16_accumulate_code_rows(const Stage& s,unsigned rbase,unsigned mb,
+    const unsigned (&cols)[2],unsigned i,f32x8 (&acc)[RowTiles][2]) {
+    constexpr auto form=code_wmma::OperandForm::Bf16CodeScaleK32;
+    const unsigned col0=cols[0]+i,col1=cols[1]+i;
+    const float d0=s.scale[col0],d1=s.scale[col1],m0=s.second[col0],m1=s.second[col1];
+    f16x16 ones{};
+#pragma unroll
+    for(unsigned j=0;j<16U;++j)ones[j]=code_wmma::operand<form>(1.0F);
+    const auto b00=f16_pair(s.b+col0*Stage::pitch,0U,8U);
+    const auto b01=f16_pair(s.b+col0*Stage::pitch,16U,24U);
+    const auto b10=f16_pair(s.b+col1*Stage::pitch,0U,8U);
+    const auto b11=f16_pair(s.b+col1*Stage::pitch,16U,24U);
+#pragma unroll
+    for(unsigned mi=0;mi<RowTiles;++mi)if(mi<mb) {
+        const auto* row=s.a+(rbase+16U*mi+i)*Stage::pitch;
+        const auto a0=f16_pair(row,0U,8U),a1=f16_pair(row,16U,24U);
+        const auto q0=code_wmma::dot<form>(a0,b00,f32x8{0});
+        const auto q1=code_wmma::dot<form>(a0,b10,f32x8{0});
+        if constexpr(Stage::code_k16) {
+            acc[mi][0]=code_wmma::scale_dot(m0,code_wmma::dot<form>(a1,b01,f32x8{0}),
+                code_wmma::scale_dot(d0,q0,acc[mi][0]));
+            acc[mi][1]=code_wmma::scale_dot(m1,code_wmma::dot<form>(a1,b11,f32x8{0}),
+                code_wmma::scale_dot(d1,q1,acc[mi][1]));
+        } else {
+            const auto sum0=code_wmma::dot<form>(a0,ones,f32x8{0});
+            const auto sum=code_wmma::dot<form>(a1,ones,sum0);
+            const auto dot0=code_wmma::dot<form>(a1,b01,q0),dot1=code_wmma::dot<form>(a1,b11,q1);
+#pragma unroll
+            for(unsigned e=0;e<8U;++e) {
+                acc[mi][0][e]=kquant_code::fold_affine(acc[mi][0][e],{d0,m0},dot0[e],sum[e]);
+                acc[mi][1][e]=kquant_code::fold_affine(acc[mi][1][e],{d1,m1},dot1[e],sum[e]);
+            }
+        }
+    }
+}
+
 template<class Stage,class Acc,class Store>
 __device__ __forceinline__ void f16_consume_panel(Stage& s,unsigned rbase,unsigned mb,const unsigned (&cols)[2],unsigned lane,
                                                 Acc& acc,const Store& store) {
@@ -386,9 +459,11 @@ __device__ __forceinline__ void f16_consume_panel(Stage& s,unsigned rbase,unsign
     Issue::barrier();
     store.template operator()<0U>();
     Issue::barrier();
-    f16_accumulate_rows<units,false>(s,rbase,mb,cols,lane,acc);
+    if constexpr(requires { Stage::code_k16; }) f16_accumulate_code_rows(s,rbase,mb,cols,lane,acc);
+    else f16_accumulate_rows<units,false>(s,rbase,mb,cols,lane,acc);
     Issue::barrier();
     store.template operator()<1U>();
     Issue::barrier();
-    f16_accumulate_rows<units,false>(s,rbase,mb,cols,lane,acc);
+    if constexpr(requires { Stage::code_k16; }) f16_accumulate_code_rows(s,rbase,mb,cols,lane,acc);
+    else f16_accumulate_rows<units,false>(s,rbase,mb,cols,lane,acc);
 }

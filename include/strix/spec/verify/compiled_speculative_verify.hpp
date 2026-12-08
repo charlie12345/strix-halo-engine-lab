@@ -146,6 +146,9 @@ struct CompiledKnownPrefixWindow {
     // Rows-variant operand geometry of the compiled contract (implied by the serial kernel ids; not an identity input).
     KnownWindowGeometry geometry{};
     bool exact_grouped_moe = false;
+    // A routed union step admitted the H32 IQ4_NL triplet (exact_grouped_moe prefill only): no exact grouped scratch; the
+    // launcher runs the K-quant WMMA prompt envelope or per-token wave rows.
+    bool h32_routed_union = false;
     std::uint32_t shared_rows_steps = 0;
     std::uint32_t gdn_rows_steps = 0;
     std::uint32_t routed_expert_union_steps = 0;

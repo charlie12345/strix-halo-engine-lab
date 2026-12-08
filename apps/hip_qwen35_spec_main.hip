@@ -30,10 +30,10 @@
 #include "strix/profiles/qwen_dense_hip.hpp"
 #include "strix/qwen35/hip_spec_defaults.hpp"
 #include "../src/core/dense_linear_iu4.hpp"  // dense_iu4::scalar_x (the costs' bucket form)
-#include "strix/spec/block_drafter.hpp"
+#include "strix/spec/block/block_drafter.hpp"
 #include "strix/gguf_reader.hpp"
-#include "strix/spec/engine_target.hpp"
-#include "strix/spec/mtp_chain.hpp"
+#include "strix/spec/verify/engine_target.hpp"
+#include "strix/spec/mtp/mtp_chain.hpp"
 #include "../src/core/dense_linear.hpp"
 #include "device/hip_cost_identity.hpp"
 

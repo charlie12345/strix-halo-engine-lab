@@ -2,6 +2,9 @@
 // defaults equal today's single-device behaviour, regime selection, tier rules for the wire, explicit placement,
 // legacy environment reports, and the registered model descriptions.
 #include "strix/model_registry.hpp"
+#include "strix/pair/link_flags.hpp"
+#include "strix/pair/placement_inputs.hpp"
+#include "strix/pair/partition_spec.hpp"
 #include "strix/profile/model_preset.hpp"
 #include "strix/profile/multi_device.hpp"
 
@@ -315,6 +318,87 @@ void legacy_environment(const std::filesystem::path& root) {
 // Regression (review r5): the form's declared wire never contradicts the regime's effective wire in the report.
 std::string word(const strix::serve::Json* value) { return value ? value->as_string() : "<absent>"; }
 
+void prefill_decode_placement() {
+    const auto description = strix::model_description::parse(R"(
+[multi_device]
+version = 1
+order = ["mixed", "concurrent"]
+[multi_device.forms.prefill_decode]
+ranks = 2
+wire = "reference"
+[multi_device.forms.replica]
+ranks = 2
+[multi_device.regimes.mixed]
+phase = "prefill"
+min_prompt_rows = 32768
+min_ready_requests = 2
+prefer = ["prefill_decode"]
+lever = "prefill-decode@1"
+measured = true
+[multi_device.regimes.concurrent]
+min_ready_requests = 2
+prefer = ["replica"]
+)");
+    const auto p = md::parse_policy(description);
+    require(md::parse_form("prefill_decode") == md::Form::prefill_decode, "the shared explicit switch parses");
+    auto q = query(Name::standard, 2, md::Phase::prefill, 32768, 3);
+    md::BandReceipt receipt{"id", "model", "prefill-decode@1", "pair", "usb4", "whole", "device", 32768, 65536,
+                            32768, 65536, 1, 128, 1.24, 1.50, 0.02};
+    receipt.prefill_decode = md::PrefillDecodeBand{Name::standard, 1, 4, 19500.0, 20000.0, 0.90};
+    q.execution = {"model", "pair", "usb4", "whole", "device", 40000, 128, &receipt};
+    require(md::select(p, q).form == md::Form::replica, "an unbound executor keeps replica scheduling");
+    q.placement = md::Form::prefill_decode;
+    refuses([&] { (void)md::select(p, q); }, "bound producer");
+    q.placement.reset();
+    q.prefill_decode = md::PrefillDecodeAdmission{true, true, true, 2};
+    const auto expected = md::resolve(description, q);
+    require(expected.form == md::Form::prefill_decode && expected.ranks == 2 && expected.rule == "regime:mixed" &&
+            expected.wire == "reference" && !expected.ladder_reference.empty(), "qualified candidate resolves on the reference wire");
+    md::admit(expected, md::Executor::prefill_decode);
+    refuses([&] { md::admit(expected, md::Executor::engine); }, "prefill/decode scheduler");
+    const auto preset = strix::profile::resolve_model_preset(description, Name::standard, "hip", q);
+    require(preset.placement.form == expected.form && preset.placement.ladder_reference == expected.ladder_reference &&
+            word(expected.json(p, q).find("executed_by")) == "prefill_decode", "CLI/serve preset uses the same decision");
+
+    const auto fallback = [&](md::Query other) {
+        require(md::select(p, other).form == md::Form::replica, "outside the mixed receipt band keeps the replica policy");
+    };
+    auto other = q;
+    other.execution.receipt = nullptr;
+    fallback(other);
+    other.placement = md::Form::prefill_decode;
+    require(md::select(p, other).rule == "explicit", "the bound explicit experiment is independent of performance receipts");
+    other.prefill_decode->decode_slot_reserved = false;
+    refuses([&] { (void)md::select(p, other); }, "reserved decode slot");
+    other = q;
+    other.prompt_rows = 32767;
+    fallback(other);
+    other = q;
+    other.prefill_decode->active_decodes = 0;
+    fallback(other);
+    other.prefill_decode->active_decodes = 5;
+    fallback(other);
+    other = q;
+    other.prefill_decode->producer_available = false;
+    fallback(other);
+    other = q;
+    other.tier = Name::fast;
+    fallback(other);
+    other = q;
+    other.execution.link = "other";
+    fallback(other);
+    receipt.prefill_decode->p99_itl_ratio = 1.01;
+    fallback(q);
+    receipt.prefill_decode->p99_itl_ratio = 0.90;
+    receipt.prefill_decode->p95_ttft_ms = 20001.0;
+    fallback(q);
+
+    refuses([] { (void)policy("[multi_device]\nversion = 1\n[multi_device.forms.prefill_decode]\nwire = 'bf16-exact'\n"); },
+            "reference wire");
+    refuses([] { (void)policy("[multi_device]\nversion = 1\ndefault = 'prefill_decode'\n[multi_device.forms.prefill_decode]\n"); },
+            "measured regime or explicit placement");
+}
+
 void effective_wire_report() {
     const auto p = policy(R"(
 [multi_device]
@@ -383,12 +467,55 @@ void launch_applies_single_and_replica() {
     md::admit(single.placement, md::Executor::engine);
 }
 
+void measured_expert_schedule() {
+    const std::string source = R"(
+name = "x"
+[multi_device]
+version = 1
+default = "hybrid_ep_tp"
+[multi_device.forms.hybrid_ep_tp]
+ranks = 2
+expert_partition = "expert_ids"
+expert_schedule = "route-balanced"
+wire = "reference"
+[multi_device.regimes.try_experts]
+prefer = ["hybrid_ep_tp"]
+)";
+    const auto description = strix::model_description::parse(source);
+    auto q = query(Name::standard, 2);
+    const auto implicit = md::resolve(description, q);
+    require(implicit.form == md::Form::single && implicit.expert_schedule == md::ExpertSchedule::incumbent,
+            "neither defaults nor regimes activate route-balanced experts");
+    q.placement = md::Form::hybrid_ep_tp;
+    for (auto tier : {Name::standard, Name::fast, Name::turbo}) {
+        q.tier = tier;
+        const auto direct = md::resolve(description, q);
+        const auto preset = strix::profile::resolve_model_preset(description, tier, "hip", q);
+        require(direct.expert_schedule == md::ExpertSchedule::route_balanced &&
+                preset.placement.expert_schedule == direct.expert_schedule && preset.placement.wire == direct.wire,
+                "CLI and server resolver paths select the same requested expert schedule");
+        require(preset.config.dump().find("\"expert_schedule\":\"route-balanced\"") != std::string::npos,
+                "effective config reports the descriptor schedule");
+        refuses([&] { md::admit(direct, md::Executor::engine); }, "is not executed by any engine yet");
+    }
+    q.devices = 1;
+    refuses([&] { (void)md::resolve(description, q); }, "needs 2 devices");
+    for (const auto& [from, to] : {std::pair{"ranks = 2", "ranks = 3"},
+                                   std::pair{"wire = \"reference\"", "wire = \"fp16\""},
+                                   std::pair{"expert_partition = \"expert_ids\"", "# no expert partition"}}) {
+        auto bad = source;
+        bad.replace(bad.find(from), std::strlen(from), to);
+        refuses([&] { (void)policy(bad); }, "needs two ranks, expert_ids and the reference wire");
+    }
+}
+
 void registered_models(const std::filesystem::path& root) {
     const auto entries = strix::model_registry::load((root / "models/registry.toml").string());
     require(!entries.empty(), "registry has models");
     for (const auto& entry : entries) {
         const auto description = strix::model_description::load((root / entry.description).string());
         const auto p = md::parse_policy(description);
+        require(strix::pair::partition::declared_spec(description).has_value(), entry.name + ": partition specification");
         // Today's behaviour: one device always resolves single, whatever the model declares.
         for (Name tier : {Name::standard, Name::fast, Name::turbo}) {
             const auto d = md::select(p, query(tier, 1, md::Phase::prefill, 65536, 16));
@@ -427,14 +554,32 @@ void registered_models(const std::filesystem::path& root) {
             require(strix::profile::resolve_replica_router(description, {}, 2).placement.rule == "regime:concurrent",
                     "hy4-flash: the router's endpoints are concurrent requests");
         }
-        // Whole-model engines that fit one node and declare only single + replica.
+        const bool expert_pair = entry.name == "inkling2-mini" || entry.name == "qwen3.8-flash-next" ||
+            entry.name == "qwen4-35b-a3b" || entry.name == "deepseek-v4.1-flash" ||
+            entry.name == "minimax-m3.1-flash" || entry.name == "glm-5.3-flash";
+        if (expert_pair) {
+            auto q = query(Name::standard, 2);
+            require(md::select(p, q).expert_schedule == md::ExpertSchedule::incumbent, entry.name + ": default is incumbent");
+            q.placement = md::Form::hybrid_ep_tp;
+            require(md::select(p, q).expert_schedule == md::ExpertSchedule::route_balanced,
+                    entry.name + ": explicit expert placement is described");
+        }
+        // Whole-model engines that fit one node and serve one request or concurrent replicas by default.
         if (entry.name == "inkling2-mini" || entry.name == "qwen3.8-flash-next" || entry.name == "qwen4-35b-a3b" ||
             entry.name == "nemotron-3.5-bolt-e4b") {
             const std::string name = entry.name;
             // Two whole-model devices: single for one ready request, replicas for two or more (G21), explicit replicas
             // for every tier and phase.
-            require(p.regimes.size() == 1 && p.regimes[0].name == "concurrent" && p.forms.size() == 2,
-                    name + ": single + replica, one concurrency regime");
+            if (name == "qwen3.8-flash-next") {
+                require(p.forms.size() == (expert_pair ? 4U : 3U) && p.forms.contains(md::Form::prefill_decode) &&
+                        p.regimes.size() == 2 && p.regimes.front().name == "prefill_with_active_decode" &&
+                        !p.regimes.front().enabled,
+                        name + ": the new prefill candidate ships disabled");
+            } else {
+                require(p.regimes.size() == 1 && p.forms.size() == (expert_pair ? 3U : 2U),
+                        name + ": one concurrency regime and the expected explicit forms");
+            }
+            require(!p.regimes.empty() && p.regimes.back().name == "concurrent", name + ": incumbent concurrency regime");
             for (Name tier : {Name::standard, Name::fast, Name::turbo})
                 for (auto phase : {md::Phase::request, md::Phase::prefill, md::Phase::decode}) {
                     auto selected = query(tier, 2, phase, 32768, 1);
@@ -510,6 +655,168 @@ void placement_agreement() {
                 two_ranks(tensor, garbage)[0].find("no placement vote") != std::string::npos,
             "a peer that sends no vote is refused");
 }
+
+void n_rank_topology() {
+    using namespace strix;
+    const auto nodes = R"(
+schema = "strix-topology-v1"
+[nodes.a]
+rank = 0
+host = "host-a"
+profile = "strix-halo-128"
+[nodes.b]
+rank = 1
+host = "host-b"
+profile = "strix-halo-128"
+[nodes.c]
+rank = 2
+host = "host-c"
+profile = "strix-halo-128"
+[links.bc]
+between = ["b", "c"]
+class = "10gbe"
+[links.ab]
+between = ["a", "b"]
+class = "usb4"
+)";
+    const auto line = device::parse_topology(nodes);
+    const auto flags = pair::resolve_pair_flags({}, device::resolve_topology(&line, {"", 1, "", ""}));
+    require(flags.rank == "1" && flags.neighbors.size() == 2, "three-rank line has two neighbors at the center");
+    require(flags.neighbors[0].rank == 0 && flags.neighbors[0].peer == "host-a" && flags.neighbors[0].transport.empty() &&
+            flags.neighbors[1].rank == 2 && flags.neighbors[1].peer == "host-c" && flags.neighbors[1].transport == "tcp",
+            "neighbors are ordered by rank and keep their own transport");
+    const auto endpoint = pair::resolve_pair_flags({}, device::resolve_topology(&line, {"", 2, "", ""}));
+    require(endpoint.rank == "2" && endpoint.neighbors.size() == 1 && endpoint.neighbors[0].rank == 1,
+            "rank 2 resolves the line endpoint");
+    require(pair::parse_rank("2") == 2 && !pair::parse_rank("-0") && !pair::parse_rank("2x"), "rank grammar");
+    refuses([&] { (void)device::resolve_topology(&line, {"", 3, "", ""}); }, "ranks 0..2");
+    refuses([&] { (void)device::legacy_pair_topology(2, "tcp"); }, "ranks 0 and 1");
+    const auto triangle = device::parse_topology(std::string(nodes) + R"(
+[links.ac]
+between = ["a", "c"]
+class = "10gbe"
+)");
+    const auto mesh = pair::resolve_pair_flags({"2", "", "tcp"}, device::resolve_topology(&triangle, {"", 2, "", ""}));
+    require(mesh.neighbors.size() == 2 && mesh.neighbors[0].rank == 0 && mesh.neighbors[1].rank == 1,
+            "ring/mesh adds the closing neighbor");
+    const auto legacy = device::legacy_pair_topology(1, "usb4auto");
+    const auto old_flags = pair::resolve_pair_flags({"1", "peer", "tcp"}, legacy);
+    require(old_flags.rank == "1" && old_flags.peer == "peer" && old_flags.transport == "tcp" && old_flags.neighbors.size() == 1,
+            "two-rank overrides keep the legacy values");
+}
+
+void n_rank_placement() {
+    const auto p = policy(R"(
+[multi_device]
+version = 1
+[multi_device.forms.layers]
+cuts = [3, 7]
+[multi_device.forms.tensor]
+ranks = 3
+[multi_device.regimes.measured]
+phase = "decode"
+min_tier = "fast"
+prefer = ["tensor"]
+ranks = 3
+lever = "n-tensor"
+measured = true
+)");
+    auto q = query(Name::standard, 3, md::Phase::prefill);
+    q.placement = md::Form::layers;
+    const auto layers = md::select(p, q);
+    require(layers.ranks == 3 && layers.cuts == std::vector<std::uint32_t>{3, 7} &&
+            layers.json(p, q).find("cuts")->as_array().size() == 2, "cuts determine the stages, and enter effective config");
+    q.devices = 2;
+    refuses([&] { (void)md::select(p, q); }, "needs 3 devices");
+    refuses([] { (void)policy(R"(
+[multi_device]
+version = 1
+[multi_device.forms.layers]
+cuts = [4, 3]
+)"); }, "multi_device.forms.layers.cuts");
+
+    q = query(Name::fast, 3, md::Phase::decode, 1024);
+    md::BandReceipt receipt{"receipt", "fixture", "n-tensor", "set", "mesh", "layout", "device",
+                            128, 512, 512, 2048, 8, 16, 1.25, 1.25, 0.01, 3};
+    q.execution = {receipt.model, receipt.pair, receipt.link, receipt.layout, receipt.device, 256, 8, &receipt};
+    const auto measured = md::select(p, q);
+    require(measured.form == md::Form::tensor && measured.ranks == 3 &&
+            measured.ladder_reference.find("/ranks=3") != std::string::npos, "three-rank ladder receipt wins in its own world");
+    q.devices = 4;
+    require(md::select(p, q).form == md::Form::single, "three-rank receipt does not admit a fourth rank");
+    q.devices = 3;
+    receipt.ranks = 2;
+    require(md::select(p, q).form == md::Form::single, "two-rank receipt cannot admit three ranks");
+
+    auto distinct = layers;
+    distinct.cuts = {4, 7};
+    const auto vote = md::placement_vote(layers);
+    const auto changed = md::placement_vote(distinct);
+    require(vote.reference != changed.reference, "different cuts change the vote");
+    for (const auto world : {3U, 4U}) {
+        for (std::uint32_t rank = 0; rank < world; ++rank) {
+            std::vector<std::uint32_t> peers;
+            md::agree_placement(vote, rank, world, [&](std::uint32_t peer, auto out, auto in) {
+                peers.push_back(peer);
+                require(out.size() == 16 && std::memcmp(out.data(), &vote, out.size()) == 0, "vote preserves its 16-byte wire");
+                std::memcpy(in.data(), &vote, in.size());
+            });
+            require(peers.size() == world - 1 && std::ranges::is_sorted(peers) &&
+                    std::ranges::find(peers, rank) == peers.end(), "mesh votes visit every other rank in order");
+        }
+        try {
+            md::agree_placement(vote, 0, world, [&](std::uint32_t peer, auto, auto in) {
+                std::memcpy(in.data(), peer == world - 1 ? &changed : &vote, in.size());
+            });
+            require(false, "a different cut must refuse");
+        } catch (const std::runtime_error& e) {
+            require(std::string(e.what()).find("rank " + std::to_string(world - 1)) != std::string::npos,
+                    "mesh refusal identifies the dissenting rank");
+        }
+    }
+}
+
+void partition_tensor_sizes() {
+    namespace partition = strix::pair::partition;
+    namespace place = strix::pair::place;
+    const auto declared = partition::declared_spec(strix::model_description::parse(R"(
+[multi_device.partition]
+layers = 2
+width = 16
+experts = 4
+top_k = 1
+)"));
+    using Role = place::PartitionRole;
+    const std::array records{place::Record{0, "mix", 64}, place::Record{1, "mix", 32},
+        place::Record{0, "expert", 128}, place::Record{1, "expert", 256}, place::Record{1, "shared", 40},
+        place::Record{-1, "head", 32}, place::Record{2, "draft", 8}};
+    const auto role = [](std::string_view name, auto) {
+        if (name == "expert") return Role::experts;
+        if (name == "head") return Role::head;
+        if (name == "shared") return Role::shared_expert;
+        return Role::mixer;
+    };
+    const auto spec = place::partition_spec(*declared, records, role);
+    require(spec.resident_bytes == 560 && spec.mixer_bytes == 48 && spec.expert_bytes == 48 &&
+            spec.shared_expert_bytes == 20 && spec.head_bytes == 32, "tensor table assigns resident and pass bytes");
+    const strix::core::LoopPlan loop{2, 1, 2, 3};
+    const auto repeated = place::partition_spec(*declared, records, role, &loop);
+    require(repeated.layers == 4 && repeated.resident_bytes == spec.resident_bytes && repeated.head_bytes == spec.head_bytes &&
+            repeated.mixer_bytes == 40 && repeated.expert_bytes == 56 && repeated.shared_expert_bytes == 30,
+            "native loop repeats pass reads and keeps resident weights unique");
+    auto chain = spec;
+    chain.layers = 6;
+    const partition::Cluster cluster{{1000, 1000, 1000}, {}, {0.01, 100000}, partition::Graph::line};
+    const std::array<std::uint32_t, 2> cuts{1, 4};
+    partition::Query pass;
+    pass.phase = partition::Phase::prefill;
+    pass.layer_cuts = cuts;
+    pass.require_gain = false;
+    const auto plans = partition::resolve(chain, cluster, pass, 3);
+    const auto& layers = plans.all[static_cast<std::size_t>(partition::Form::layers)];
+    require(layers.admissible && layers.groups.size() == 3 && layers.groups[0].layer_end == 1 &&
+            layers.groups[1].layer_end == 4 && layers.groups[2].layer_end == 6, "costed layer groups use declared boundaries");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -524,9 +831,14 @@ int main(int argc, char** argv) {
     validation();
     legacy_environment(argv[1]);
     effective_wire_report();
+    prefill_decode_placement();
     launch_applies_single_and_replica();
+    measured_expert_schedule();
     registered_models(argv[1]);
     placement_agreement();
+    n_rank_topology();
+    n_rank_placement();
+    partition_tensor_sizes();
     if (failures) {
         std::cerr << failures << " failure(s)\n";
         return 1;

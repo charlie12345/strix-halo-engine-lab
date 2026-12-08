@@ -2,6 +2,7 @@
 
 #include "strix/env_flags.hpp"
 #include "strix/execution_runtime.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -25,6 +26,36 @@ inline bool& known_window_cohort_flag() noexcept {
     return active;
 }
 [[nodiscard]] inline bool known_window_cohort_active() noexcept { return known_window_cohort_flag(); }
+
+// The segmented cohort batch is the default in every tier: served C8 EXACT per-request ids equal the C1 serial ids (allin56
+// g30b, 9 requests) at +17 % aggregate. STRIX_COHORT_EXACT_BATCH=0 restores the per-lane schedule.
+inline constexpr bool kKnownWindowExactBatchDefault = true;
+[[nodiscard]] inline bool known_window_exact_batch_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_COHORT_EXACT_BATCH", kKnownWindowExactBatchDefault);
+    return enabled;
+}
+// Exact wide dense rows (> 8 rows, Q8_0 without dense A8) for the GDN and shared-expert cohort steps: the FP32 Q8
+// wide forms (T = 16 / 32 / 64) keep the R1 arithmetic of every row (tests/hip_q8_rows_projection_tests.hip: rows
+// 1..8 and 16/32/64 equal R1 bitwise for the GDN input/output and shared gate+up/down sites), so one pass over the
+// cohort's rows gives each row the bits of its own 1..8-row chunk. They run under the exact batch lever and only
+// while no lossy weight copy is registered (IU4 / Q6P decode-window copies are read by the 1..8-row forms only, so a
+// wide pass would change those rows' weight image). lossy_registration: q6p::registered_count() / iu4 count / tap.
+[[nodiscard]] inline bool known_window_exact_wide_rows(bool lossy_registration) {
+    return known_window_exact_batch_enabled() && !lossy_registration;
+}
+
+// Served cohort step plan per tier. Every tier takes the owner-width plan (cohort_plan_step_rows): the chunk-shared
+// dense families (GDN, shared expert, HC, QSA) run once per owner-width chunk through their 1..8-row forms, every row
+// with its R1 bits, instead of once per member at the configured 16-row step. The EXACT pin (a5c1a9e6fb) was set on
+// cycle digests, which are schedule-sensitive; the decisive EXACT check is per-request ids == C1 serial ids.
+// STRIX_COHORT_EXACT_CONFIGURED_STEP=1 restores the pin on EXACT / quality routes (rollback).
+[[nodiscard]] constexpr bool cohort_keep_configured_step(bool fast_or_turbo, bool exact_pin) noexcept {
+    return !fast_or_turbo && exact_pin;
+}
+[[nodiscard]] inline bool cohort_exact_configured_step_requested() {
+    static const bool pinned = envcfg::flag("STRIX_COHORT_EXACT_CONFIGURED_STEP", false);
+    return pinned;
+}
 
 class KnownWindowCohortScope {
 public:
@@ -61,7 +92,7 @@ inline std::uint64_t& known_window_cohort_cycle() noexcept {
 }
 [[nodiscard]] inline bool known_window_cohort_feature_off(std::string_view feature) {
     if (!known_window_cohort_ab() || !(known_window_cohort_cycle() & 1U)) return false;
-    static const std::string list = [] { const char* v = std::getenv("STRIX_COHORT_AB_OFF"); return std::string(v ? v : ""); }();
+    static const std::string list = [] { const char* v = ::strix::levers::raw("STRIX_COHORT_AB_OFF"); return std::string(v ? v : ""); }();
     std::size_t at = 0;
     while (at <= list.size()) {
         const auto end = std::min(list.find(',', at), list.size());

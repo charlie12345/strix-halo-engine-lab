@@ -6,6 +6,7 @@
 #include "strix/engine_profile.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
+#include "strix/moe/expert_gemm_override.hpp"
 #include "strix/profile/tensor_w6.hpp"
 #include "strix/profile/drafter.hpp"
 #include "strix/profile/switch_set.hpp"
@@ -443,7 +444,7 @@ inline constexpr std::array<profile::LadderRow, 5> kMiniStartupLadder{{
      .identity = attn::HipDecodeWmma::window_identity, .startup_backends = "hip"},
 }};
 
-inline constexpr std::array<profile::Lever, 49> kMiniLevers{{
+inline constexpr std::array<profile::Lever, 50> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", ""}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
      "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "
@@ -617,6 +618,7 @@ inline constexpr std::array<profile::Lever, 49> kMiniLevers{{
                    {"wmma", lowprec::kHipGroupedBf16DecodeIdentity},
                    {lowprec::kCudaFixedGroupedBf16Value, lowprec::kCudaFixedGroupedBf16DecodeIdentity}}}, .omit_builtin_ladder = true},
     lowprec::kHipGroupedFp16Lever,
+    lowprec::kHipPrefillMoeWideLever,
     mini_integer_measurement_lever(kMiniIntegerPrefillDense, "STRIX_INK_INTEGER_PREFILL_DENSE"),
     mini_integer_measurement_lever(kMiniIntegerPrefillMoe, "STRIX_INK_INTEGER_PREFILL_MOE"),
     mini_integer_measurement_lever(kMiniIntegerDecodeDense, "STRIX_INK_INTEGER_DECODE_DENSE"),
@@ -640,7 +642,7 @@ inline constexpr std::array<profile::Lever, 49> kMiniLevers{{
      .source = "Startup receipt for resident DFlash2 INT8 draft weights",
      .omit_builtin_fingerprint = true,
      .identity = {{{"0", "v1"}, {"1", kMiniTensorDraftIdentity}}}, .omit_builtin_ladder = true},
-    profile::tensor_weight_lever(kMiniTensorW8A8, "STRIX_INK_TENSOR_W8A8", lowprec::kTensorW8A8Identity,
+    profile::tensor_w8a8_lever(kMiniTensorW8A8, "STRIX_INK_TENSOR_W8A8", lowprec::kTensorW8A8Identity,
                                 kMiniTensorFormatBands),
     profile::tensor_w6_lever(kMiniW6Head, "STRIX_INK_W6_HEAD", kMiniTensorFormatBands,
                              "tensor-q6p32-head-screened@1"),
@@ -691,14 +693,40 @@ inline constexpr std::array<profile::switch_set::Member, 5> kMiniServePresetMemb
 inline constexpr profile::switch_set::Set kMiniServePreset{"STRIX_SERVE_PRESET", "wide", "serve-preset",
                                                            kMiniServePresetMembers};
 inline constexpr std::string_view kMiniServePresetKv = "nvfp4-recip";
-// TURBO members of the same set (bound only under --profile turbo; HIP only): W6 register-B K64 decode projection
-// on the tiled W6 attention images it requires. CUDA skips them (switch_set member backend).
-inline constexpr std::array<profile::switch_set::Member, 2> kMiniServePresetTurboMembers{{
+// TURBO members of the same set (bound only under --profile turbo). HIP: W6 register-B K64 decode projection on the
+// tiled W6 attention images it requires. CUDA (the CUDA TURBO decode program, one switch: --profile turbo +
+// STRIX_SERVE_PRESET=wide): every live request drafts the fixed depth 7 up to 512 verify rows (64 requests) with no
+// cost gate or floor guard inside that band (STRIX_SERVE_FIXED_DEPTH=512, serve/fixed_kv_cohort.hpp), the decode
+// row split packs the verify rows of one request into one tile so each K/V tile is read once per request, KV head
+// and shard instead of once per row (STRIX_CUDA_DECODE_LANE_ROWS8=1, serve/resident_attention_layout.hpp), and the wide
+// rows (M > 16) of the per-row E4M3 attention projections and the per-row INT8 head run the row-band W8A8 tensor-core
+// body with per-row quantised activations (STRIX_INK_TENSOR_W8A8=band, cuda/core/lowprec/row_weight_mma.cuh). With
+// the wide set above (paged K/V on the row-split decode path, INT8 head, E4M3 attention, INT8 drafter, wide mixed
+// graphs) and the CUDA set below (block-scaled NVFP4 / MXFP8 experts with quantised activations), this is the whole
+// decode program; while lanes decode, waiting prompts prefill in groups that take the executor's group passes and
+// up to 64 members (STRIX_SERVE_DECODING_GROUP_ROWS=8192, the reference token budget, capped by the group capacity;
+// serve/cohort_decode.cpp; scheduling only: each member keeps its solo route class). Each member keeps its own tier
+// column, identity and receipt. Members a backend skips stay unbound.
+inline constexpr std::array<profile::switch_set::Member, 6> kMiniServePresetTurboMembers{{
     {"STRIX_INK_W6_TILED_ATTENTION", "1", "hip"},  // register-B runs on the tiled W6 attention images
     {"STRIX_INK_W6_REGISTER_B", "1", "hip"},       // HIP gfx1151 body only (profile/tensor_w6.hpp)
+    {"STRIX_INK_TENSOR_W8A8", "band", "cuda"},     // row-band W8A8 tensor-core body for M > 16 (sm_120)
+    {"STRIX_SERVE_FIXED_DEPTH", "512", "cuda"},    // fixed depth 7 for every live request up to 512 verify rows
+    {"STRIX_CUDA_DECODE_LANE_ROWS8", "1", "cuda"}, // row split packs a request's verify rows: K/V read once per request
+    {"STRIX_SERVE_DECODING_GROUP_ROWS", "8192", "cuda"}, // prompt groups beside decode take the group passes
 }};
 inline constexpr profile::switch_set::Set kMiniServePresetTurbo{"STRIX_SERVE_PRESET", "wide", "serve-preset-turbo",
                                                                 kMiniServePresetTurboMembers};
+
+inline constexpr std::array<profile::switch_set::Member, 4> kMiniServeTurboPipelineMembers{{
+    {"STRIX_SERVE_ROUND_CHAIN", "1", "cuda"},              // successor draft inside the settled verify program
+    {"STRIX_SPEC_LAGGED_COMMIT", "1", "cuda"},             // reply read after the next round is enqueued
+    {"STRIX_SERVE_PREPARED_GQA_WINDOW_APPEND", "1", "cuda"}, // verify window K/V stored by the fused prologue
+    {"STRIX_SERVE_PREPARED_GQA_PROLOGUE_PDL", "1", "cuda"},  // programmatic edge into the prologue
+}};
+inline constexpr profile::switch_set::Set kMiniServeTurboPipeline{
+    .env = "STRIX_SERVE_TURBO_WIDE_PIPELINE", .value = "1",
+    .name = "serve-turbo-wide-pipeline", .members = kMiniServeTurboPipelineMembers};
 // TURBO members bound only on the HIP backend: the block drafter's split-KV window attention (shared drafter lever,
 // strix/profile/drafter.hpp; it refuses on any other drafter, so the CUDA preset never binds it).
 inline constexpr std::array<profile::switch_set::Member, 1> kMiniServePresetTurboHipMembers{{
@@ -709,22 +737,27 @@ inline constexpr profile::switch_set::Set kMiniServePresetTurboHip{"STRIX_SERVE_
                                                                    kMiniServePresetTurboHipMembers};
 // CUDA members of the same set (FAST and TURBO, backend cuda only): tensor-core MoE at every served width. The
 // block-scaled NVFP4/MXFP8 decode and verify image (STRIX_INK_MOE_BLOCK_SCALED_DECODE, sm_120; its FAST default
-// waits for gate v2) and the small-M / mid block-scaled expert bodies (STRIX_MOE_EXPERT_GEMM=w4a4,
-// moe_core/expert_gemm_select.hpp; the grouped MXFP8 small-M device test checks every output within 2^-14 of the
-// exact product sum, the NVFP4 one bitwise). HIP keeps its own MoE. Without this set, the NVFP4 small-M / mid body
-// of the shared table is the TURBO default (Tier::turbo, provisional) exactly where the block-scaled image binds from
-// its TURBO column: one decision, mini_expert_gemm_turbo, for the command line and the server.
+// waits for gate v2) and the small-M / mid expert bodies. FAST wide binds the split body, and TURBO wide
+// binds the shared table's per-launch policy. HIP keeps its own MoE.
 inline constexpr std::array<profile::switch_set::Member, 2> kMiniServePresetCudaMembers{{
     {"STRIX_INK_MOE_BLOCK_SCALED_DECODE", "1", "cuda"},
     {"STRIX_MOE_EXPERT_GEMM", "w4a4", "cuda"},
 }};
 inline constexpr profile::switch_set::Set kMiniServePresetCuda{"STRIX_SERVE_PRESET", "wide", "serve-preset-cuda",
                                                                kMiniServePresetCudaMembers};
+inline constexpr std::array<profile::switch_set::Member, 2> kMiniServePresetCudaTurboMembers{{
+    kMiniServePresetCudaMembers[0],
+    {"STRIX_MOE_EXPERT_GEMM", "table", "cuda"},
+}};
+inline constexpr profile::switch_set::Set kMiniServePresetCudaTurbo{"STRIX_SERVE_PRESET", "wide", "serve-preset-cuda",
+                                                                    kMiniServePresetCudaTurboMembers};
 
-// A member is present when it is a lever of this profile, the K/V paging switch (read by mini_kv_paged), or a serve
-// switch the tree defines (serve::kServeSwitches).
+// A member is present when it is a lever of this profile, the K/V paging switch (read by mini_kv_paged), the decode
+// query-packing lever (read from the tier lookup by serve::resolve_resident_cuda_decode_attention), or a serve switch
+// the tree defines (serve::kServeSwitches).
 [[nodiscard]] inline bool mini_serve_preset_member_present(std::string_view env) {
-    if (env == "STRIX_INK_KV_PAGED" || env == profile::drafter::kSplitKvWindowEnv || serve::serve_switch_defined(env))
+    if (env == "STRIX_INK_KV_PAGED" || env == "STRIX_CUDA_DECODE_LANE_ROWS8" ||
+        env == profile::drafter::kSplitKvWindowEnv || serve::serve_switch_defined(env))
         return true;
     for (const auto& lever : kMiniLevers)
         if (lever.env == env) return true;
@@ -748,12 +781,16 @@ inline constexpr profile::switch_set::Set kMiniServePresetCuda{"STRIX_SERVE_PRES
     if (on && requested_tier == profile::Name::turbo)
         env = profile::switch_set::bind(std::move(env), kMiniServePresetTurbo, mini_serve_preset_member_present,
                                         receipt, backend);
+    if (on && requested_tier == profile::Name::turbo && backend == "cuda")
+        env = profile::switch_set::bind(std::move(env), kMiniServeTurboPipeline, mini_serve_preset_member_present,
+                                        receipt, backend);
     if (on && requested_tier == profile::Name::turbo && backend == "hip")
         env = profile::switch_set::bind(std::move(env), kMiniServePresetTurboHip, mini_serve_preset_member_present,
                                         receipt, backend);
     if (on && backend == "cuda")
-        env = profile::switch_set::bind(std::move(env), kMiniServePresetCuda, mini_serve_preset_member_present,
-                                        receipt, backend);
+        env = profile::switch_set::bind(std::move(env), requested_tier == profile::Name::turbo ?
+                                            kMiniServePresetCudaTurbo : kMiniServePresetCuda,
+                                        mini_serve_preset_member_present, receipt, backend);
     // Serve-core members are read from the process environment: export the bound ones (an explicit value stays).
     if (on)
         (void)serve::export_serve_switches([&env](const char* key) { return profile::environment(env, key); },
@@ -929,6 +966,8 @@ inline constexpr profile::Engine kMiniProfileWithoutSerialGate = [] {
 // HIP keeps the scheduling trial explicit pending mixed-workload receipts.
 inline constexpr std::string_view kMiniCoForward = "serve.chunked-prefill";
 inline constexpr std::string_view kMiniCoForwardIdentity = "phase-programs@2";
+inline constexpr std::string_view kMiniStageCoForwardIdentity = "stage-programs@1";
+enum class MiniCoForwardMode { off, phases, stages };
 inline constexpr std::array<profile::Lever, 1> kMiniCoForwardLevers{{
     {.name = kMiniCoForward, .env = "STRIX_INK_CO_FORWARD", .option = "",
      .value = {"", "1", "", "1"}, .builtin = "0", .kind = profile::Kind::bit_changing,
@@ -937,7 +976,7 @@ inline constexpr std::array<profile::Lever, 1> kMiniCoForwardLevers{{
                "declines the provisional column with a receipt (explicit =1 still runs); gate v2 mixed-workload "
                "identity pending",
      .provisional = {false, true, false, true},
-     .identity = {{{"0", "alternating@1"}, {"1", kMiniCoForwardIdentity}}}},
+     .identity = {{{"0", "alternating@1"}, {"1", kMiniCoForwardIdentity}, {"2", kMiniStageCoForwardIdentity}}}},
 }};
 inline constexpr std::string_view kMiniCoForwardCudaReceipt =
     "PROVISIONAL (gate v2 mixed-workload identity pending). Served RTX PRO 6000 sm_120, FAST, speculation off, "
@@ -959,10 +998,10 @@ inline constexpr profile::Engine kMiniCoForwardProfile{
 // `regime.backend` names the serving backend: the provisional FAST / TURBO cell binds where its startup row matches
 // (CUDA). On another backend the unset cell declines with a strix-decline/v1 line on `decline` (when given); an explicit
 // STRIX_INK_CO_FORWARD=1 still runs, =0 turns it off, EXACT never runs it.
-inline bool mini_co_forward_requested(profile::Name tier, const profile::Lookup& env = {},
-                                      const profile::Regime& regime = {}, std::ostream* decline = nullptr) {
+inline MiniCoForwardMode mini_co_forward_mode(profile::Name tier, const profile::Lookup& env = {},
+                                                const profile::Regime& regime = {}, std::ostream* decline = nullptr) {
     // bit_changing until the mixed-workload byte-identity receipt: EXACT never runs it, even when set explicitly.
-    if (tier != profile::Name::fast && tier != profile::Name::turbo) return false;
+    if (tier != profile::Name::fast && tier != profile::Name::turbo) return MiniCoForwardMode::off;
     profile::Inputs inputs;
     inputs.profile = tier;
     inputs.regime = regime;
@@ -976,9 +1015,20 @@ inline bool mini_co_forward_requested(profile::Name tier, const profile::Lookup&
         (void)profile::record_decline({std::string(kMiniCoForward), "1", "0", profile::DeclineOrigin::backend, {},
                                        "provisional column binds on CUDA only; set STRIX_INK_CO_FORWARD=1 to run"},
                                       *decline);
-    if (!entry || entry->value == "0") return false;
-    if (entry->value != "1") throw std::invalid_argument("STRIX_INK_CO_FORWARD must be 0 or 1");
-    return true;
+    if (!entry || entry->value == "0") return MiniCoForwardMode::off;
+    if (entry->value == "1") return MiniCoForwardMode::phases;
+    if (entry->value == "2") {
+        if (regime.backend != "cuda") return MiniCoForwardMode::stages;
+        if (decline) (void)profile::record_decline({std::string(kMiniCoForward), "2", "1",
+            profile::DeclineOrigin::backend, {}, "stage programs require HIP"}, *decline);
+        return MiniCoForwardMode::phases;
+    }
+    throw std::invalid_argument("STRIX_INK_CO_FORWARD must be 0, 1 or 2");
+}
+
+inline bool mini_co_forward_requested(profile::Name tier, const profile::Lookup& env = {},
+                                      const profile::Regime& regime = {}, std::ostream* decline = nullptr) {
+    return mini_co_forward_mode(tier, env, regime, decline) != MiniCoForwardMode::off;
 }
 
 // An explicit SP3 qualification has its own set of sealed controls. The normal
@@ -1036,11 +1086,15 @@ inline bool mini_hip_register_grouped_moe(const profile::Resolution& tier) {
            (entry->status == profile::Status::provisional || entry->status == profile::Status::set);
 }
 
-// The TURBO tier of the shared expert body table (moe_core/expert_gemm_select.hpp, Tier::turbo) follows the
-// block-scaled TURBO column: the one binding of the TURBO expert body, read by the command line and the server
-// (configure_mini_decoder also requires the image to have bound).
+[[nodiscard]] inline std::string_view mini_expert_gemm_identity(bool expert_gemm_turbo) {
+    namespace gemm = moe_core::expert_gemm;
+    return expert_gemm_turbo ? gemm::fused_policy_identity(gemm::override_from_env()) : std::string_view{};
+}
+
+// The image may come from the TURBO column, the wide preset, or an explicit request.
 [[nodiscard]] inline bool mini_expert_gemm_turbo(const profile::Resolution& tier) {
-    return tier.profile == profile::Name::turbo && mini_block_scaled_moe_from_column(tier);
+    const auto* entry = tier.find(kMiniBlockScaledMoeDecode);
+    return tier.profile == profile::Name::turbo && entry && entry->value == "1";
 }
 
 inline bool mini_block_scaled_moe_decode(const profile::Resolution& tier, std::string_view backend) {

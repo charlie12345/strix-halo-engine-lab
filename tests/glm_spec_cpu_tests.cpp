@@ -11,7 +11,7 @@
 #include "glm/spec/glm_spec_host.hpp"
 #include "glm/spec/glm_spec_merge.hpp"
 #include "serve/pair_verify_device.hpp"
-#include "strix/spec/drafting.hpp"
+#include "strix/spec/selector/drafting.hpp"
 
 #include <bit>
 #include <cmath>

@@ -1,6 +1,6 @@
 #include "strix/exec/verify_program.hpp"
-#include "strix/session/draft_verify_runner.hpp"
-#include "strix/session/linear_verify_step.hpp"
+#include "strix/spec/verify/draft_verify_runner.hpp"
+#include "strix/spec/verify/linear_verify_step.hpp"
 #include "strix/graph/model_decl.hpp"
 
 #include "executor_cpu_binding.hpp"

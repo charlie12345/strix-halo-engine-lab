@@ -1,10 +1,12 @@
 #pragma once
 
+#include "core/short_convolution.hpp"
 #include "strix/device/launch_geometry.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
@@ -65,6 +67,68 @@ struct CombineImageArgs {
     const unsigned* failure = nullptr;
 };
 #endif
+
+// Window tail of the combine (visit cut, exec/row_epilogue_plan.hpp): the per-channel consumers of the combined rows
+// of a decode window of one sequence, run by the thread that combined the channel: the tape store of the combined
+// rows, their causal convolution (rounded store when round_convolution), the residual add and the history commit.
+struct CombineWindowTail {
+    core::ShortConvolution plan{};
+    const float* taps = nullptr;      // [plan.taps][width]
+    float* history = nullptr;         // [plan.taps - 1][width]
+    float* tape = nullptr;            // [rows][width] or null: receives the combined rows
+    float* output = nullptr;          // [rows][width]: the convolved rows, or their sum with `residual`
+    const float* residual = nullptr;  // [rows][width] or null; may be `output` itself
+    bool convolution_first = false;   // operand order of the residual add
+    bool round_sum = false;           // the add's own BF16 round
+    bool round_convolution = false;
+};
+
+inline constexpr unsigned kCombineWindowMaxRows = 64U;
+
+// Shape and aliasing of combine + tail as one launch. A thread owns its channel of every row, so each element is read
+// before the same thread stores it (`residual` may be `output` itself); nothing the tail writes may share a byte with
+// an operand another channel's thread reads.
+[[nodiscard]] inline bool combine_window_admits(const CombineArgs& args, const CombineWindowTail& tail) {
+    constexpr auto max_elements = std::numeric_limits<std::size_t>::max() / sizeof(float);
+    if (!args.grouped || !args.combine_rows || !args.assignment_weights || !args.output || args.top_k == 0U ||
+        args.width == 0U || args.grouped_stride < args.width || args.output_stride != args.width ||
+        args.rows < 2U || args.rows > kCombineWindowMaxRows ||
+        args.rows > std::numeric_limits<std::uint32_t>::max() / args.top_k ||
+        args.rows > max_elements / args.top_k / args.grouped_stride)
+        return false;
+    if (!core::valid_short_convolution_plan(tail.plan) || tail.plan.channels != args.width ||
+        tail.plan.dynamic_groups != 0U || !tail.taps || !tail.output || (tail.plan.taps > 1U && !tail.history))
+        return false;
+    const std::size_t rows_bytes = std::size_t{args.rows} * args.width * sizeof(float);
+    struct Range {
+        const void* data;
+        std::size_t bytes;
+    };
+    const auto disjoint = [](const Range& a, const Range& b) {
+        if (!a.data || !b.data || a.bytes == 0U || b.bytes == 0U) return true;
+        const auto x = reinterpret_cast<std::uintptr_t>(a.data), y = reinterpret_cast<std::uintptr_t>(b.data);
+        return x + a.bytes <= y || y + b.bytes <= x;
+    };
+    const std::size_t assignments = std::size_t{args.rows} * args.top_k;
+    const Range reads[] = {{args.grouped, assignments * args.grouped_stride * sizeof(float)},
+                           {args.combine_rows, assignments * sizeof(std::uint32_t)},
+                           {args.assignment_weights, assignments * sizeof(float)},
+                           {tail.taps, tail.plan.taps * std::size_t{args.width} * sizeof(float)},
+                           {args.failure, sizeof(unsigned)}};
+    const Range writes[] = {{args.output, rows_bytes},
+                            {tail.history, (tail.plan.taps - 1U) * std::size_t{args.width} * sizeof(float)},
+                            {tail.tape, rows_bytes},
+                            {tail.output, rows_bytes}};
+    const Range residual{tail.residual, rows_bytes};
+    for (const auto& write : writes) {
+        for (const auto& read : reads)
+            if (!disjoint(write, read)) return false;
+        for (const auto& other : writes)
+            if (&other != &write && !disjoint(write, other)) return false;
+        if (write.data != tail.output && !disjoint(write, residual)) return false;
+    }
+    return tail.residual == nullptr || tail.residual == tail.output || disjoint({tail.output, rows_bytes}, residual);
+}
 
 inline constexpr unsigned kThreads = 256U;
 inline constexpr unsigned kGridRows = 65535U;
@@ -191,7 +255,53 @@ static __global__ __launch_bounds__(kThreads) void combine_kernel(typename Opera
         combine_column<Operand, Weighted>(args, state, row, column);
 }
 
+// The combine of a decode window with its tail: the thread of a channel combines the window's rows in order (the
+// combine_kernel traversal on a grid of one row group, same failure guard), then convolves them
+// (core::causal_conv::detail::convolve_channel, the body of the window convolution kernel). A raised failure word
+// skips the combine only, as the separate launches do.
+template <class Operand, bool Weighted, bool RoundOutput, class Store>
+static __global__ __launch_bounds__(kThreads) void combine_window_kernel(
+    typename Operand::Args args, core::ShortConvolution plan, core::causal_conv::Args window,
+    core::causal_conv::TapedStore<Store> store) {
+    const auto column = std::size_t(blockIdx.x) * kThreads + threadIdx.x;
+    if (column >= args.width) return;
+    if (!(args.failure && *args.failure != 0U)) {
+        const auto state = Operand::begin(args);
+        for (std::size_t row = 0; row < args.rows; ++row) combine_column<Operand, Weighted>(args, state, row, column);
+    }
+    core::causal_conv::detail::convolve_channel<false, true, RoundOutput, false, core::causal_conv::OrderedOps>(
+        plan, window, 0U, column, 0U, 1U, store);
+}
+
 }  // namespace detail
+
+// combine() of a decode window followed, in the same launch, by its window tail (CombineWindowTail). The stored bytes
+// are those of combine(), the tape copy, the window convolution with its history commit and the residual add as
+// separate launches. Not admitted (combine_window_admits): detail::invalid, nothing enqueued.
+// Weighted = false (FAST class, lever moe-route-fold): the down rows arrive weighted, the combine adds them.
+template <bool Weighted = true>
+inline detail::Error combine_window(const CombineArgs& args, const CombineWindowTail& tail, detail::Stream stream) {
+    if (!combine_window_admits(args, tail)) return detail::invalid;
+    const auto shape = row_launch(args.width, 1U);
+    const core::causal_conv::Args window{args.rows, args.output, tail.taps, nullptr, tail.history, tail.output};
+    const auto launch = [&]<bool RoundOutput, class Store>(Store store) {
+        detail::combine_window_kernel<detail::Fp32Operand, Weighted, RoundOutput, Store>
+            <<<shape.grid<dim3>(), shape.block<dim3>(), shape.shared_bytes, stream>>>(
+                args, tail.plan, window, core::causal_conv::TapedStore<Store>{store, args.output, tail.tape});
+        return detail::launch_error();
+    };
+    const auto rounded = [&]<class Store>(Store store) {
+        return tail.round_convolution ? launch.template operator()<true>(store)
+                                      : launch.template operator()<false>(store);
+    };
+    using core::causal_conv::ResidualStore;
+    if (!tail.residual) return rounded(core::causal_conv::detail::StoreOutput{});
+    if (tail.convolution_first)
+        return tail.round_sum ? rounded(ResidualStore<true, true>{tail.residual})
+                              : rounded(ResidualStore<true, false>{tail.residual});
+    return tail.round_sum ? rounded(ResidualStore<false, true>{tail.residual})
+                          : rounded(ResidualStore<false, false>{tail.residual});
+}
 
 // The validated grouping plan supplies assignment_rows and an optional
 // asynchronous failure word. Keep buffers disjoint and live through the stream.

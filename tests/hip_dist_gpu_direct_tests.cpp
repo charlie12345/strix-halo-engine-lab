@@ -11,6 +11,7 @@
 
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/gpu_direct.hpp"
+#include "strix/levers.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -353,7 +354,7 @@ void test_exchanges(bool chunk_overlap) {
     expect(bad == 0U, "GPU-direct exchanges byte-exact (" + std::to_string(bad.load()) + " of " + std::to_string(checked.load()) + " differ)");
     {
         const auto st = c0.device_exchange()->stats();
-        const char* pp = std::getenv("STRIX_DIST_GPU_PREPOST");
+        const char* pp = ::strix::levers::raw("STRIX_DIST_GPU_PREPOST");
         if (!(pp && pp[0] == '0'))
             expect(st.preposted > 0U && st.prepost_misses > 0U, "early receives used (" + std::to_string(st.preposted) + ") and wrong guesses recovered (" +
                                                                      std::to_string(st.prepost_misses) + ")");

@@ -5,6 +5,7 @@ constexpr unsigned kQsa2Rows = 32U, kQsa2Sessions = kQsa2Rows / 2U;
 struct Qsa2NormArgs {
     float* values[kQsa2Rows];
     std::uint64_t position[kQsa2Rows];
+    float epsilon[kQsa2Rows];
     bool skip[kQsa2Rows];
 };
 struct Qsa2StoreRow {
@@ -404,10 +405,10 @@ __device__ __forceinline__ void qsa2_attention_group256_body(Qsa2AttentionRows<R
 
 template <SmallWeightKind Kind, class... Source>
 __global__ void qsa2_norm_kernel(Qsa2NormArgs args, unsigned heads, unsigned dim, unsigned stride,
-    const void* weights, float epsilon, unsigned rotary, float theta, Source... source) {
+    const void* weights, unsigned rotary, float theta, Source... source) {
     const auto r = blockIdx.y;
     if (!args.skip[r]) norm_rope_body<Kind, Source...>(args.values[r], heads, dim, stride, weights,
-        epsilon, rotary, theta, args.position[r], GraphPositionKernelArguments{}, source...);
+        args.epsilon[r], rotary, theta, args.position[r], GraphPositionKernelArguments{}, source...);
 }
 __global__ void qsa2_store_kernel(Qsa2StoreArgs args, unsigned index_dim, unsigned kv_width) {
     const auto& r = args.row[blockIdx.y];
@@ -523,6 +524,65 @@ __global__ void qsa2_output_kernel(Qsa2AttentionArgs args, unsigned heads, unsig
     }
 }
 
+void enqueue_qsa_cohort_prelude(const QsaCohortPrepared& prepared,
+    std::span<const HipQsaCohortSegment> segments) {
+    const auto& config = *segments.front().config;
+    const auto& model = config.model;
+    const auto& a = std::visit([](const auto& p) -> const PreparedIndexedLaunch& { return p.row[0]; },
+        prepared.segments[0]);
+    const auto& tensors = a.tensors;
+    const auto stream = hip_execution_stream();
+    const auto count = static_cast<unsigned>(prepared.count);
+    const auto sessions = static_cast<unsigned>(prepared.segments.size());
+    const auto rotary = checked_u32(model.rotary_dim(), "rotary_dim");
+    const auto index_heads = checked_u32(model.indexer_n_heads, "indexer_n_heads");
+    const bool int8 = model.attention_kv_storage == AttentionKvStorage::int8_token;
+    Qsa2StoreArgs store{};
+    for (unsigned s = 0; s < sessions; ++s) std::visit([&](const auto& p) {
+        for (unsigned r = 0; r < p.row.size(); ++r) {
+            const auto i = prepared.first[s] + r;
+            const auto& w = p.row[r].workspace;
+            store.row[i] = {w.current_index_key, w.current_k, w.current_v,
+                reinterpret_cast<std::uint16_t*>(p.row[r].raw_state.address), reinterpret_cast<std::uint16_t*>(p.row[r].kv_state.address),
+                p.journal ? p.journal + static_cast<std::uint64_t>(r) * a.index_dim : nullptr, p.position[r]};
+        }
+    }, prepared.segments[s]);
+    // Keep each session's norm epsilon and skip-index decision with its row views.
+    const auto norm = [&](const TensorPair& weights, float* WorkspacePointers::* target, unsigned heads, unsigned dim, unsigned stride, bool is_index) {
+        Qsa2NormArgs args{};
+        for (unsigned s = 0; s < sessions; ++s) std::visit([&](const auto& p) {
+            bool skip = is_index && qsa_skip_index_q_enabled();
+            for (unsigned r = 0; skip && r < p.row.size(); ++r) skip = p.selection[r].complete_blocks <= p.selection[r].block_topk;
+            for (unsigned r = 0; r < p.row.size(); ++r) {
+                const auto i = prepared.first[s] + r;
+                args.values[i] = p.row[r].workspace.*target;
+                args.position[i] = p.position[r];
+                args.epsilon[i] = segments[s].config->model.rms_norm_epsilon;
+                args.skip[i] = skip;
+            }
+        }, prepared.segments[s]);
+        dispatch_small_kind(weights.manifest->ggml_type, [&](auto kind) {
+            with_qwen_rotary(model, stream, [&](auto... source) {
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa2_norm_kernel<decltype(kind)::value, decltype(source)...>), dim3(heads, count), dim3(dim),
+                    2ULL * dim * sizeof(float), stream, args, heads, dim, stride, reinterpret_cast<const void*>(weights.runtime->address),
+                    rotary, model.rope_theta, source...);
+            });
+        });
+        check_hip(hipGetLastError(), "QSA2 cohort norm/rope launch");
+    };
+    norm(tensors.index_q_norm, &WorkspacePointers::index_query, index_heads, a.index_dim, a.index_dim, true);
+    norm(tensors.q_norm, &WorkspacePointers::q_gate, a.attention_heads, a.head_dim, a.head_dim * 2U, false);
+    norm(tensors.k_norm, &WorkspacePointers::current_k, a.kv_heads, a.head_dim, a.head_dim, false);
+    const auto bf16_width = int8 ? 0U : a.kv_width;
+    hipLaunchKernelGGL(qsa2_store_kernel, dim3((std::max(bf16_width, a.index_dim) + kThreads - 1U) / kThreads, count),
+        dim3(kThreads), 0, stream, store, a.index_dim, bf16_width);
+    check_hip(hipGetLastError(), "QSA2 cohort raw-index/KV append");
+    if (int8) {
+        hipLaunchKernelGGL(qsa2_store_int8_kernel, dim3(a.kv_heads, 2U, count), dim3(kThreads), 0, stream, store, a.kv_width, a.kv_heads, a.head_dim);
+        check_hip(hipGetLastError(), "QSA2 cohort int8 KV append");
+    }
+}
+
 void enqueue_qsa_cohort_part2(const QsaCohortPrepared& prepared, std::span<const HipQsaCohortSegment> segments,
     const std::vector<QsaPrefillPool*>& pools, const q8_rows::DenseA8Slot& slot) {
     const auto& config = *segments[0].config;
@@ -534,10 +594,10 @@ void enqueue_qsa_cohort_part2(const QsaCohortPrepared& prepared, std::span<const
     const auto rotary = checked_u32(model.rotary_dim(), "rotary_dim");
     const auto index_heads = checked_u32(model.indexer_n_heads, "indexer_n_heads");
     const bool int8 = model.attention_kv_storage == AttentionKvStorage::int8_token;
-    Qsa2StoreArgs store{}; Qsa2IndexArgs index{}; Qsa2SelectArgs select{}; Qsa2AttentionArgs attention{};
+    Qsa2IndexArgs index{}; Qsa2SelectArgs select{}; Qsa2AttentionArgs attention{};
     unsigned build_blocks = 0U, raw_blocks = 0U, pool_blocks = 0U;
     static const unsigned pooled_rows = [] {
-        const char* v = std::getenv("STRIX_QSA_POOLED_ROWS"); const int n = v ? std::atoi(v) : 4;
+        const char* v = ::strix::levers::raw("STRIX_QSA_POOLED_ROWS"); const int n = v ? std::atoi(v) : 4;
         return n == 1 || n == 2 || n == 8 ? static_cast<unsigned>(n) : 4U;
     }();
     for (unsigned s = 0; s < sessions; ++s) std::visit([&](const auto& p) {
@@ -551,9 +611,6 @@ void enqueue_qsa_cohort_part2(const QsaCohortPrepared& prepared, std::span<const
         for (unsigned r = 0; r < Rows; ++r) {
             const auto i = first + r; const auto& w = p.row[r].workspace; const auto& sel = p.selection[r];
             require_qsa_score_source(!p.row[r].workspace_layout.block_scores_bytes, w.block_scores != nullptr);
-            store.row[i] = {w.current_index_key, w.current_k, w.current_v,
-                reinterpret_cast<std::uint16_t*>(p.row[r].raw_state.address), reinterpret_cast<std::uint16_t*>(p.row[r].kv_state.address),
-                p.journal ? p.journal + static_cast<std::uint64_t>(r) * a.index_dim : nullptr, p.position[r]};
             idx.score.index_query[r] = w.index_query; idx.score.block_scores[r] = w.block_scores;
             idx.score.blocks[r] = sel.complete_blocks > sel.block_topk ? sel.complete_blocks : 0U;
             idx.blocks = std::max(idx.blocks, idx.score.blocks[r]);
@@ -573,37 +630,7 @@ void enqueue_qsa_cohort_part2(const QsaCohortPrepared& prepared, std::span<const
             pool_blocks = std::max(pool_blocks, idx.grid);
         } else raw_blocks = std::max(raw_blocks, idx.blocks);
     }, prepared.segments[s]);
-    // Norms preserve the per-session skip-index decision, including unused workspace bytes.
-    const auto norm = [&](const TensorPair& weights, float* WorkspacePointers::* target, unsigned heads, unsigned dim, unsigned stride, bool is_index) {
-        Qsa2NormArgs args{};
-        for (unsigned s = 0; s < sessions; ++s) std::visit([&](const auto& p) {
-            bool skip = is_index && qsa_skip_index_q_enabled();
-            for (unsigned r = 0; skip && r < p.row.size(); ++r) skip = p.selection[r].complete_blocks <= p.selection[r].block_topk;
-            for (unsigned r = 0; r < p.row.size(); ++r) {
-                const auto i = prepared.first[s] + r;
-                args.values[i] = p.row[r].workspace.*target; args.position[i] = p.position[r]; args.skip[i] = skip;
-            }
-        }, prepared.segments[s]);
-        dispatch_small_kind(weights.manifest->ggml_type, [&](auto kind) {
-            with_qwen_rotary(model, stream, [&](auto... source) {
-                hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa2_norm_kernel<decltype(kind)::value, decltype(source)...>), dim3(heads, count), dim3(dim),
-                    2ULL * dim * sizeof(float), stream, args, heads, dim, stride, reinterpret_cast<const void*>(weights.runtime->address),
-                    model.rms_norm_epsilon, rotary, model.rope_theta, source...);
-            });
-        });
-        check_hip(hipGetLastError(), "QSA2 cohort norm/rope launch");
-    };
-    norm(tensors.index_q_norm, &WorkspacePointers::index_query, index_heads, a.index_dim, a.index_dim, true);
-    norm(tensors.q_norm, &WorkspacePointers::q_gate, a.attention_heads, a.head_dim, a.head_dim * 2U, false);
-    norm(tensors.k_norm, &WorkspacePointers::current_k, a.kv_heads, a.head_dim, a.head_dim, false);
-    const auto bf16_width = int8 ? 0U : a.kv_width;
-    hipLaunchKernelGGL(qsa2_store_kernel, dim3((std::max(bf16_width, a.index_dim) + kThreads - 1U) / kThreads, count),
-        dim3(kThreads), 0, stream, store, a.index_dim, bf16_width);
-    check_hip(hipGetLastError(), "QSA2 cohort raw-index/KV append");
-    if (int8) {
-        hipLaunchKernelGGL(qsa2_store_int8_kernel, dim3(a.kv_heads, 2U, count), dim3(kThreads), 0, stream, store, a.kv_width, a.kv_heads, a.head_dim);
-        check_hip(hipGetLastError(), "QSA2 cohort int8 KV append");
-    }
+    enqueue_qsa_cohort_prelude(prepared, segments);
     dispatch_small_kind(tensors.index_k_norm.manifest->ggml_type, [&](auto kind) {
         with_qwen_rotary(model, stream, [&](auto... source) {
             if (build_blocks) hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa2_pool_kernel<decltype(kind)::value, decltype(source)...>),
@@ -628,8 +655,8 @@ void enqueue_qsa_cohort_part2(const QsaCohortPrepared& prepared, std::span<const
     for (unsigned s = 0; s < sessions; ++s) if (index.session[s].pooled) pools[s]->valid = std::max(pools[s]->valid, index.session[s].blocks);
     hipLaunchKernelGGL(qsa2_select_kernel, dim3(count), dim3(kSelectThreads), 0, stream, select);
     check_hip(hipGetLastError(), "QSA2 cohort selection launch");
-    static const int head_group_requested = strix::envcfg::integer("STRIX_QSA_PREFILL_GROUP", -1);
-    static const unsigned window_slots = [] { const char* v = std::getenv("STRIX_QSA_WINDOW_SLOTS"); const int n = v ? std::atoi(v) : 8;
+    static const int head_group_requested = strix::envcfg::integer("STRIX_QSA_PREFILL_GROUP", strix::attn_core::kv_head_group_default);
+    static const unsigned window_slots = [] { const char* v = ::strix::levers::raw("STRIX_QSA_WINDOW_SLOTS"); const int n = v ? std::atoi(v) : 8;
         return n == 4 || n == 16 ? static_cast<unsigned>(n) : 8U; }();
     const auto per_kv = a.kv_heads && a.attention_heads % a.kv_heads == 0U ? a.attention_heads / a.kv_heads : 0U;
     const unsigned head_group = qsa_head_group(head_group_requested, per_kv);
@@ -653,8 +680,8 @@ void enqueue_qsa_cohort_part2(const QsaCohortPrepared& prepared, std::span<const
         if (a.head_dim > kThreads) hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa2_score_block_kernel<Int8>), dim3(score_blocks, count),
             dim3(kThreads), 0, stream, attention, a.attention_heads, a.kv_heads, a.head_dim);
         else if (grouped) {
-            static const bool scatter = [] { const char* v = std::getenv("STRIX_QSA_PREFILL_SCATTER"); return !v || v[0] != '0'; }();
-            static const bool prefetch = [] { const char* v = std::getenv("STRIX_QSA_SCORE_PREFETCH"); return !v || v[0] != '0'; }();
+            static const bool scatter = [] { const char* v = ::strix::levers::raw("STRIX_QSA_PREFILL_SCATTER"); return !v || v[0] != '0'; }();
+            static const bool prefetch = [] { const char* v = ::strix::levers::raw("STRIX_QSA_SCORE_PREFETCH"); return !v || v[0] != '0'; }();
             const auto launch = [&]<unsigned G, unsigned S>() {
                 const auto run = [&]<bool Scatter, bool Prefetch>() {
                     hipLaunchKernelGGL(HIP_KERNEL_NAME(qsa2_score_group_kernel<G, S, Scatter, Prefetch, Int8>), dim3(score_blocks, sessions),

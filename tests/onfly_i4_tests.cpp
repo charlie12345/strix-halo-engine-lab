@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 #include <optional>
+#include <stdexcept>
+#include <utility>
 
 using namespace strix;
 namespace {
@@ -58,9 +60,97 @@ int clamp_rne(float x, int lo) {  // independent round-half-even
     if (fr > 0.5 || (fr == 0.5 && (q & 1))) ++q;
     return q < lo ? lo : (q > 7 ? 7 : q);
 }
+// Synthetic packed Q8_0 with per-block scales, using the Qwen4 input widths
+// and a partial output tile. Measure dense output error against the Q8_0 rows.
+void decode_iu4_fixture(std::size_t k) {
+    constexpr std::size_t outputs = 65;
+    constexpr unsigned activation_rows = 8;
+    const auto row_bytes = core::onfly::q8_row_bytes(k);
+    std::vector<std::uint8_t> source(outputs * row_bytes);
+    std::uint32_t seed = 41;
+    for (std::size_t block = 0; block < source.size(); block += 34) {
+        const auto scale = core::onfly::f32_to_f16_bits(0x1p-12f * static_cast<float>(1U + lcg(seed) % 17U));
+        source[block] = static_cast<std::uint8_t>(scale);
+        source[block + 1U] = static_cast<std::uint8_t>(scale >> 8U);
+        for (std::size_t j = 0; j < 32U; ++j)
+            source[block + 2U + j] = static_cast<std::uint8_t>(static_cast<int>(lcg(seed) % 255U) - 127);
+    }
+    const auto copy = core::onfly::convert_q8_0_host(source.data(), outputs, k, onfly_i4::kScaleMse);
+    const auto padded = core::onfly::padded_outputs(outputs);
+    std::vector<float> activations(activation_rows * k);
+    for (auto& x : activations) x = 0x1p-7f * static_cast<float>(static_cast<int>(lcg(seed) % 255U) - 127);
+    double ref_energy = 0.0, error_energy = 0.0, wrong_sign_energy = 0.0;
+    for (unsigned row = 0; row < activation_rows; ++row) {
+        for (std::size_t c = 0; c < outputs; ++c) {
+            double reference = 0.0, projected = 0.0;
+            for (std::size_t j = 0; j < k; ++j) {
+                const auto* block = source.data() + c * row_bytes + j / 32U * 34U;
+                const auto scale = core::onfly::f16_bits_to_f32(static_cast<std::uint16_t>(block[0] | block[1] << 8U));
+                const auto byte = ((j / 16U * (padded / 16U) + c / 16U) * 16U + c % 16U) * 8U + (j % 16U) / 2U;
+                const auto four = static_cast<int>((copy.packed[byte] >> (j % 2U * 4U)) & 15U);
+                const auto four_scale = core::onfly::f16_bits_to_f32(copy.scales[c * (k / 64U) + j / 64U]);
+                const double x = activations[row * k + j];
+                reference += x * static_cast<std::int8_t>(block[2U + j % 32U]) * scale;
+                projected += x * (four < 8 ? four : four - 16) * four_scale;
+            }
+            ref_energy += reference * reference;
+            error_energy += (projected - reference) * (projected - reference);
+            wrong_sign_energy += (projected + reference) * (projected + reference);
+        }
+    }
+    const auto nrmse = std::sqrt(error_energy / ref_energy);
+    std::cout << "decode IU4 fixture K=" << k << " NRMSE=" << nrmse << '\n';
+    expect(std::isfinite(nrmse) && nrmse < 0.16, "IU4 projection fixture matches the Q8_0 error envelope");
+    expect(std::sqrt(wrong_sign_energy / ref_energy) > 0.16, "IU4 fixture rejects a sign-inverted projection");
+}
+// A partly copied launch (the all-Q8 GDN window: qkv, z copied; beta, alpha not) splits into an INT4 and a Q8_0 launch
+// in which every output keeps its original segment and row, and only a partly copied launch splits.
+void segment_split_fixture() {
+    namespace rows = strix::core::iu4_rows;
+    const std::uint32_t first[5] = {0U, 8192U, 12288U, 12320U, 12352U};  // qkv 8192, z 4096, beta 32, alpha 32
+    const auto window = rows::split_segments(4U, 0b0011U);
+    expect(window.partial() && window.copied_count == 2U && window.rest_count == 2U && window.copied[0] == 0U &&
+           window.copied[1] == 1U && window.rest[0] == 2U && window.rest[1] == 3U, "GDN window: qkv/z INT4, beta/alpha Q8_0");
+    expect(!rows::split_segments(4U, 0b1111U).partial() && !rows::split_segments(4U, 0U).partial() &&
+           !rows::split_segments(1U, 1U).partial(), "full, empty and one-segment launches do not split");
+    const auto mixed = rows::split_segments(4U, 0b0101U);
+    expect(mixed.copied[0] == 0U && mixed.copied[1] == 2U && mixed.rest[0] == 1U && mixed.rest[1] == 3U,
+           "split keeps segment order");
+    bool threw = false;
+    try { static_cast<void>(rows::split_segments(rows::kMaxSplitSegments + 1U, 1U)); } catch (const std::invalid_argument&) { threw = true; }
+    expect(threw, "split refuses more segments than it can hold");
+    std::uint32_t seen[12352] = {};
+    for (const auto& [order, count] : {std::pair{window.copied.data(), window.copied_count}, std::pair{window.rest.data(), window.rest_count}}) {
+        std::uint32_t sub[5] = {};
+        rows::subset_first(first, order, count, sub);
+        for (unsigned i = 0U; i < count; ++i)
+            for (std::uint32_t j = sub[i]; j < sub[i + 1U]; ++j) ++seen[first[order[i]] + (j - sub[i])];
+    }
+    bool once = true;
+    for (const auto n : seen) once = once && n == 1U;
+    expect(once, "every original output is produced exactly once, by its own segment row");
+    std::cout << "IU4 segment split fixture ok\n";
+}
 }  // namespace
 
 int main() {
+    segment_split_fixture();
+    decode_iu4_fixture(2048U);
+    decode_iu4_fixture(4096U);
+    // Decode Q4 pack: the HC down tensor of every core HC geometry ([rank][hidden * streams]: flash-next 10240 x 320,
+    // Qwen4 8192 x 256) takes the Q4G64 layout; a mixed shape or an HC up tensor does not.
+    {
+        const auto hc = [](const char* name, std::uint64_t k, std::uint64_t n) {
+            ManifestTensor t;
+            t.name = name; t.dimensions = {k, n}; t.ggml_type = 8U; t.byte_size = n * (k / 32U) * 34U;
+            return strix::qwen_decode_q4_layout(t);
+        };
+        const auto q4 = strix::q6p::iu4::Layout::q4_g64;
+        expect(hc("blk.3.hc_attn_down.weight", 10240U, 320U) == q4, "flash-next HC down Q4G64");
+        expect(hc("blk.3.hc_ffn_down.weight", 8192U, 256U) == q4, "Qwen4 HC down Q4G64");
+        expect(!hc("blk.3.hc_ffn_down.weight", 8192U, 320U).has_value(), "mixed HC down shape stays Q8_0");
+        expect(!hc("blk.3.hc_ffn_up.weight", 8192U, 256U).has_value(), "HC up stays Q8_0");
+    }
     // binary16 software conversion: all finite halves round-trip; hand-checked rounding cases; oracle on random floats.
     for (std::uint32_t h = 0; h < 0x7c00U; ++h)
         if (core::onfly::f32_to_f16_bits(core::onfly::f16_bits_to_f32(static_cast<std::uint16_t>(h))) != h) { expect(false, "f16 round trip"); break; }
@@ -311,12 +401,68 @@ int main() {
     const auto cli = decode_cli::initialize_prefill_config({options_for({"--profile", "turbo", "--turbo-weights", "onfly", "--turbo-onfly-groups=gdn_in,gdn_out"}), {}});
     const auto serve = decode_cli::initialize_prefill_config({options_for({"--profile", "turbo", "--turbo-weights", "onfly"}), {{"STRIX_TURBO_ONFLY_GROUPS", "gdn_in,gdn_out"}}});
     const auto native = decode_cli::initialize_prefill_config({options_for({}), {}});
+    {
+        namespace p = strix::qwen::profile;
+        const auto run = [&](p::Name tier, const char* value, bool http = false) {
+            auto options = options_for({});
+            options.http_serve = http;
+            p::Inputs inputs;
+            inputs.env = [value](const char* key) -> const char* {
+                return std::string_view(key) == "STRIX_QWEN_DECODE_IU4" ? value : nullptr;
+            };
+            options.product_profile = p::resolve(tier, inputs);
+            return decode_cli::initialize_prefill_config({options, {}});
+        };
+        for (const auto tier : {p::Name::turbo, p::Name::fast}) {
+            const auto off = run(tier, nullptr);
+            const auto explicit_off = run(tier, "0");
+            const auto on = run(tier, "1");
+            expect(!off.options.turbo.active() && !explicit_off.options.turbo.active() &&
+                   off.options.product_profile.fingerprint() == explicit_off.options.product_profile.fingerprint(),
+                   "unqualified IU4 candidate preserves the incumbent profile fingerprint");
+            expect(on.options.qwen_decode_iu4 && on.options.turbo.active() &&
+                   on.options.turbo.scale_rule == onfly_i4::kScaleMse &&
+                   on.options.turbo.row_reduction.effective == core::iu4_rows::RowReduction::canonical &&
+                   on.options.product_profile.fingerprint() != off.options.product_profile.fingerprint(),
+                   "explicit IU4 candidate binds MSE conversion and canonical rows with a separate fingerprint");
+            expect(on.options.turbo.single_row && on.options.turbo.identity().ends_with("-iu4-g64g96-gc32-v1-r1"),
+                   "explicit IU4 candidate serves the plain one-row step and names it in its identity");
+        }
+        {
+            // Joint TURBO 4-bit dense + int8 KV: the IU4 copies replace dense weight reads only, so decode_iu4 runs with
+            // kv-int8-tok-v1 (it threw before); the calibrated decode_q4 / q6p predicate keeps native KV.
+            auto options = options_for({"--kv", "int8"});
+            options.qsa_fast_int8 = true;  // the int8 fast prefill QSA loaders (STRIX_QSA_FAST_INT8 or the TURBO default)
+            p::Inputs inputs;
+            inputs.env = [](const char* key) -> const char* {
+                return std::string_view(key) == "STRIX_QWEN_DECODE_IU4" ? "1" : nullptr;
+            };
+            options.product_profile = p::resolve(p::Name::turbo, inputs);
+            const auto joint = decode_cli::initialize_prefill_config({options, {}});
+            expect(joint.options.qwen_decode_iu4 && joint.options.turbo.single_row &&
+                   joint.options.attention_kv_storage == AttentionKvStorage::int8_token,
+                   "decode_iu4 composes with the int8 KV");
+            expect(decode_cli::qwen_decode_q4_cli(joint.options, true) && !decode_cli::qwen_decode_q4_cli(joint.options),
+                   "the IU4 predicate admits int8 KV; decode_q4 / q6p keep native KV");
+            auto bf16 = options_for({});
+            expect(decode_cli::qwen_decode_q4_cli(bf16, true) && decode_cli::qwen_decode_q4_cli(bf16),
+                   "native KV: both predicates admit the same run");
+        }
+        for (const auto tier : {p::Name::standard, p::Name::quality, p::Name::turbo}) {
+            bool refused = false;
+            try { static_cast<void>(run(tier, "1", tier == p::Name::turbo)); }
+            catch (const std::invalid_argument&) { refused = true; }
+            expect(refused, "IU4 candidate is refused in EXACT, quality and HTTP");
+        }
+    }
     expect(cli.options.turbo.identity() == serve.options.turbo.identity() && cli.options.turbo.active(), "CLI and server resolve the same effective turbo value");
     expect(cli.options.product_profile.onfly.identity() == cli.options.turbo.identity() &&
            serve.options.product_profile.onfly.identity() == serve.options.turbo.identity(), "capabilities retain the resolved request");
     expect(decode_cli::effective_prefill_argv(cli.options) == decode_cli::effective_prefill_argv(serve.options), "CLI and server give the same cache argv");
     expect(decode_cli::effective_prefill_argv(cli.options) != decode_cli::effective_prefill_argv(native.options), "onfly never shares a cache key with native");
     expect(!native.options.turbo.active(), "native default");
+    expect(!cli.options.turbo.single_row && !serve.options.turbo.single_row,
+           "the incumbent --turbo-weights onfly binding keeps window-only copies");
     const auto& cli_rows = cli.options.turbo.row_decode;
     const auto& serve_rows = serve.options.turbo.row_decode;
     using RowsPolicy = core::iu4_rows::SingleDecodePolicy;
@@ -451,6 +597,25 @@ int main() {
     expect(q6p::iu4::find(&tensor) != nullptr, "unregister of another owner's copy is a no-op");
     q6p::iu4::unregister_tensor(&tensor, copy);
     expect(q6p::iu4::find(&tensor) == nullptr && q6p::iu4::count() == 0, "retired");
+
+    // Plain one-row decode detour: only single-row IU4 copies of a launchable shape, never the window-only copies.
+    expect(!q6p::single_row_copy(&tensor, 2048, 70), "no copy keeps the incumbent one-row kernel");
+    q6p::iu4::register_tensor(&tensor, {copy, 70, 2048, backing});
+    expect(!q6p::single_row_copy(&tensor, 2048, 70), "a window-only IU4 copy keeps the incumbent one-row kernel");
+    q6p::iu4::unregister_tensor(&tensor, copy);
+    q6p::iu4::register_tensor(&tensor, {copy, 70, 2048, backing, q6p::iu4::Layout::tiled, false, true});
+    expect(q6p::single_row_copy(&tensor, 2048, 70), "a single-row IU4 copy takes the one-row q8_rows site");
+    expect(!q6p::single_row_copy(&tensor, 2048, 71) && !q6p::single_row_copy(&tensor, 4096, 70),
+           "the one-row detour is shape checked");
+    {
+        const q6p::iu4::SuspendScope reference;
+        expect(!q6p::single_row_copy(&tensor, 2048, 70), "prompt / reference rows keep the Q8_0 one-row kernel");
+    }
+    q6p::iu4::unregister_tensor(&tensor, copy);
+    q6p::iu4::register_tensor(&tensor, {copy, 70, 192, backing, q6p::iu4::Layout::tiled, false, true});
+    expect(!q6p::single_row_copy(&tensor, 192, 70), "K without an instantiated row plan keeps the incumbent kernel");
+    q6p::iu4::unregister_tensor(&tensor, copy);
+    expect(q6p::iu4::count() == 0, "single-row fixtures retired");
 
     q6p::iu4::register_tensor(&tensor, {copy, 70, 256, backing, q6p::iu4::Layout::q4_g64});
     expect(!q6p::iu4::find(&tensor) && !q6p::iu4::find_q4_g64(&tensor, 70, 128), "row Q4 is layout and shape checked");

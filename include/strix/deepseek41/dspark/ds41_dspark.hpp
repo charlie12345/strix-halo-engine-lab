@@ -24,6 +24,7 @@
 
 #include "strix/ds41_formats.hpp"
 #include "strix/ds41_moe.hpp"
+#include "strix/model_data/deepseek_v4_1_flash.hpp"
 
 #include <array>
 #include <cstdint>
@@ -38,11 +39,11 @@
 
 namespace strix::ds41::dspark {
 
-inline constexpr std::uint32_t hidden = 5120;
+inline constexpr auto hidden = static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::dims::hidden);  // 5120
 inline constexpr std::uint32_t hc = 4;
 inline constexpr std::uint32_t stream_width = hc * hidden;        // 20480
 inline constexpr std::uint32_t mix_count = (2U + hc) * hc;        // 24: pre[4], post[4], comb[4][4]
-inline constexpr std::uint32_t block_size = 5;
+inline constexpr auto block_size = static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::drafter::block);  // [drafter] block = 5
 inline constexpr std::uint32_t window = 128;
 inline constexpr std::uint32_t heads = 64;
 inline constexpr std::uint32_t head_dim = 512;
@@ -56,8 +57,8 @@ inline constexpr std::uint32_t o_width = o_groups * o_rank;       // 8192
 inline constexpr std::uint32_t stages = 3;
 inline constexpr std::uint32_t target_layers = 3;                 // 37, 38, 39
 inline constexpr std::uint32_t main_width = target_layers * hidden; // 15360
-inline constexpr std::uint32_t vocab = 129280;
-inline constexpr std::uint32_t markov_rank = 256;
+inline constexpr auto vocab = static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::dims::vocab);  // 129280
+inline constexpr auto markov_rank = static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::extras::dspark_markov_rank);  // 256
 inline constexpr std::uint32_t confidence_width = hidden + markov_rank; // 5376
 inline constexpr std::uint32_t experts = 128;
 inline constexpr std::uint32_t top_k = 3;
@@ -172,7 +173,7 @@ STRIX_DSPARK_HD inline bool better(float value, std::uint32_t index, float best,
 
 // ---- weights (views of the file bytes) ----
 
-struct Q8Matrix {
+struct Q8WeightGrid {
     std::span<const std::uint8_t> bytes; // `outputs` rows of `width` Q8_0 values
     std::uint32_t width = 0, outputs = 0;
     [[nodiscard]] std::uint64_t row_bytes() const noexcept { return width / 32U * q8_0_block_bytes; }
@@ -189,19 +190,19 @@ struct StageWeights {
     std::span<const float> sinks;                          // [64]
     std::span<const float> q_norm;                         // [1280]
     std::span<const float> kv_norm;                        // [512]
-    Q8Matrix q_a, q_b, kv, out_a, out_b;
+    Q8WeightGrid q_a, q_b, kv, out_a, out_b;
     std::span<const float> router, bias, bias_image;       // [128][5120], [128], [128]
     ExpertTensors routed, shared;                          // MXFP4 [128] / Q8_0 [1]
 };
 struct Weights {
-    Q8Matrix main_proj;                                    // [5120][15360]
+    Q8WeightGrid main_proj;                                    // [5120][15360]
     std::span<const float> main_norm;                      // [5120]
     std::array<StageWeights, stages> stage;
     std::span<const float> final_norm;                     // mtp.2.norm [5120]
-    F16Matrix markov_embed, markov_head;                   // [129280][256]
+    F16Matrix transition_token_embedding, markov_head;                   // [129280][256]
     std::span<const float> confidence;                     // [5376]
     F16Matrix token_embd;                                  // target [129280][5120]
-    Q8Matrix output;                                       // target head [129280][5120]
+    Q8WeightGrid output;                                       // target head [129280][5120]
 };
 
 // ---- declared operations (host side; each is one or a few device kernels) ----
@@ -242,7 +243,7 @@ float chunk_sum(std::uint32_t n, Term term) {
 // RMSNorm per row: rstd = 1 / sqrt(chunk_sum(x * x) / width + eps); y = (x * rstd) * w.
 [[nodiscard]] std::vector<float> rms_norm(std::span<const float> x, std::uint32_t rows, std::span<const float> weight);
 // Q8_0 linear: per row A8 quantization, then the declared Q8_0 product for every output.
-[[nodiscard]] std::vector<float> q8_linear(const Q8Matrix& w, std::span<const float> x, std::uint32_t rows);
+[[nodiscard]] std::vector<float> q8_linear(const Q8WeightGrid& w, std::span<const float> x, std::uint32_t rows);
 // Hyper-connection coefficients of each row of streams [rows][4][5120]: mix_j = chunk_sum(fn_j * x) * rstd
 // with rstd = 1 / sqrt(chunk_sum(x * x) / 20480 + norm_eps); then the Sinkhorn split.
 // Output per row: pre[4], post[4], comb[16] (comb[j * 4 + k]).

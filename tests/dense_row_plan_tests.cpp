@@ -12,6 +12,7 @@
 #include "strix/serve/fixed_weight_image.hpp"
 #include "strix/serve/resident_dense_policy.hpp"
 #include "strix/serve/resident_lowbit_calibration.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -116,6 +117,19 @@ constexpr bool check_hip_verify_row_batches() {
         !sp4_m32_rows(33U, 80U, 0U) && !sp4_m32_rows(32U, 0U, 40U);
 }
 static_assert(check_hip_verify_row_batches());
+
+// SP4 head row tiles: one M64 block reads each panel once at 33..64 rows (the 200058-output head has 3126 panels),
+// M32 at 17..32 rows, M16 at <= 16 or > kWideVerifyRows rows; narrow grids fall back to the M32 / M16 geometry.
+constexpr bool check_sp4_head_row_tiles() {
+    using strix::core::sp4_head_row_tiles;
+    return sp4_head_row_tiles(16U, 3126U, 40U) == 1U && sp4_head_row_tiles(17U, 3126U, 40U) == 2U &&
+        sp4_head_row_tiles(32U, 3126U, 40U) == 2U && sp4_head_row_tiles(33U, 3126U, 40U) == 4U &&
+        sp4_head_row_tiles(64U, 3126U, 40U) == 4U && sp4_head_row_tiles(65U, 3126U, 40U) == 1U &&
+        sp4_head_row_tiles(64U, 40U, 40U) == 4U && sp4_head_row_tiles(64U, 39U, 40U) == 2U &&
+        sp4_head_row_tiles(64U, 19U, 40U) == 1U && sp4_head_row_tiles(17U, 39U, 40U) == 1U &&
+        sp4_head_row_tiles(64U, 0U, 40U) == 1U && sp4_head_row_tiles(64U, 3126U, 0U) == 1U;
+}
+static_assert(check_sp4_head_row_tiles());
 
 // Panel-major row grid (STRIX_HIP_DENSE_PANEL_MAJOR): the same cells as the incumbent column-major grid, each owned by
 // exactly one workgroup, and the row blocks of one weight panel on consecutive workgroup indices (x fastest).
@@ -1126,6 +1140,15 @@ static bool check_resident_dense_rows() {
     static_assert(qualified.graph_width(63U, 64U) == 63U && qualified.graph_width(128U, 192U) == 128U);
     static_assert(default_band(Tier::turbo, false, "fixture").prefers_cuda_tensor(64U));
     static_assert(!default_band(Tier::fast, false, "unmatched").cuda_candidate());
+    // Zero bands (the shape of a profile with no sealed CUDA receipt yet) stay a constant expression and admit no
+    // CUDA tensor width; a value-initialized band admits nothing without an explicit trial.
+    static constexpr std::array<strix::profile::DecodeWidthBand, 0> no_receipts{};
+    static_assert(!ResidentDensePolicy::resolve(Tier::fast, false, true, false, ResidentCudaDenseBand::automatic,
+                                                no_receipts, "fixture").cuda_candidate());
+    static_assert(!ResidentDensePolicy::resolve(Tier::turbo, false, true, false, ResidentCudaDenseBand::automatic,
+                                                no_receipts, "fixture").prefers_cuda_tensor(64U));
+    static_assert(!strix::profile::DecodeWidthBand{}.admits(strix::profile::Name::turbo, {}, 0U));
+    static_assert(strix::profile::DecodeWidthBand{}.first_lane_count == 0U && !strix::profile::DecodeWidthBand{}.qualified);
     static_assert(!default_band(Tier::fast, true, "fixture").cuda_candidate());
     static_assert(!default_band(Tier::exact, false, "fixture").cuda_candidate());
     static_assert(exact.packed_route(ResidentAppendKind::verify, true, 8U, true) == ResidentDenseRows::packed_window);
@@ -1258,7 +1281,7 @@ static bool check_fixed_wmma_bindings() {
                   tile::Bf16RegisterRowsShape::pitch % 8U == 4U);
     static_assert(tile::Bf16RegisterRowsShape::panel ==
                   16U * tile::Bf16RegisterRowsShape::wave_col_tiles * tile::Bf16RegisterRowsShape::waves);
-    if (std::getenv("STRIX_HIP_BF16_FIXED_REGISTER") == nullptr &&
+    if (::strix::levers::raw("STRIX_HIP_BF16_FIXED_REGISTER") == nullptr &&
         strix::core::fma_rows::bf16_fixed_register_enabled()) {
         std::cerr << "STRIX_HIP_BF16_FIXED_REGISTER default must be OFF\n";
         return false;

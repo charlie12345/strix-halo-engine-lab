@@ -30,7 +30,11 @@ public:
     // Pieces of this size or less stay on the host transport.
     static constexpr std::size_t eager_bytes = 65536U;
     // `plan`: the communicator's group plan word (both ranks the same); `label`: stderr prefix of the receipts.
-    DeviceLink(unsigned rank, std::uint64_t plan, dist::OpenedTransport opened, std::string label) : label_(std::move(label)) {
+    DeviceLink(unsigned rank, std::uint64_t plan, dist::OpenedTransport opened, std::string label)
+        : DeviceLink(dist::Group{rank, 2U, 0U, plan}, std::move(opened), std::move(label)) {}
+    // One pipe edge in a larger group, with global rank and peer in the device envelope.
+    DeviceLink(dist::Group group, dist::OpenedTransport opened, std::string label) : label_(std::move(label)) {
+        if (!group.valid_link() || !opened.host) throw std::invalid_argument("pair link: invalid link");
         if (!opened.receipt.empty()) std::fprintf(stderr, "%s transport: %s\n", label_.c_str(), opened.receipt.c_str());
         if (!opened.direct) {
             host_ = std::move(opened.host);
@@ -42,7 +46,6 @@ public:
         // outlives its queued copies, including failure teardown.
         check(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking));
         try {
-            dist::Group group{rank, 2U, 0U, plan};
             comm_ = std::make_unique<dist::Communicator>(group, std::move(opened.host), std::move(opened.direct), seam_piece_bytes);
         } catch (...) { (void)hipStreamDestroy(stream_); throw; }
         std::fprintf(stderr, "%s transport routes: %s; seam pieces %s, %s CRC\n", label_.c_str(), comm_->route_text().c_str(),
@@ -64,6 +67,8 @@ public:
     DeviceLink& operator=(const DeviceLink&) = delete;
     void send(std::span<const std::byte> data) { transport().send(data); }
     void receive(std::span<std::byte> data) { transport().receive(data); }
+    // Use the host channel before a pipe starts consuming its control stream.
+    void exchange_control(std::span<const std::byte> out, std::span<std::byte> in) { transport().exchange(out, in); }
     void abort(const std::string& why) { if (comm_) comm_->cancel_pending(why); else host_->abort(why); }
     // After the pipe joined: retires what the device route still holds and prints the link's byte receipt.
     void finish() {

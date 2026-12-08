@@ -2,6 +2,7 @@
 
 #include "strix/execution_memory.hpp"
 #include "strix/known_prefill_limits.hpp"
+#include "strix/cohort_step_plan.hpp"
 #include <cstdint>
 #include <cstddef>
 #include <memory>
@@ -29,7 +30,17 @@ static_assert(offsetof(Summary, status) == 0U && offsetof(Summary, batch_size_hi
 struct ScratchLayout {
     std::uint64_t header = 0, offsets = 0, touched = 0, rows = 0, slots = 0;
     std::uint64_t batch_experts = 0, batch_begins = 0, bytes = 0;
+    std::uint64_t tables = 0;  // wide cohort unions only (0 = none): row_table_columns pointer columns of `rows` entries
 };
+// Decode unions: verify windows of 2/4/8 rows and cohort unions of several sessions' windows. Up to
+// kCohortNarrowRows rows the kernels take their per-row tables by value; a wider union (up to
+// kCohortOperatorMaxRows) keeps them as pointer columns in the workspace (the same kernels read them there).
+inline constexpr std::uint32_t decode_max_rows = kCohortOperatorMaxRows;
+inline constexpr std::uint32_t row_table_columns = 32U;
+[[nodiscard]] constexpr bool row_tables_in_workspace(std::uint32_t rows) noexcept { return rows > kCohortNarrowRows; }
+[[nodiscard]] constexpr std::uint64_t row_table_bytes(std::uint32_t rows) noexcept {
+    return static_cast<std::uint64_t>(rows) * row_table_columns * sizeof(std::uint64_t);
+}
 // Known-prompt prefill: one CSR over all T rows of a step (T a multiple of 8).
 inline constexpr std::uint32_t prefill_max_rows = known_prefill_max_rows;
 // Prefill CSR: the layout is linear in rows x top_k (the device plan is generic in top_k); 16 = the f16x K-quant envelope
@@ -37,8 +48,8 @@ inline constexpr std::uint32_t prefill_max_rows = known_prefill_max_rows;
 inline constexpr std::uint32_t prefill_max_top_k = 16;
 [[nodiscard]] inline ScratchLayout scratch_layout(std::uint32_t rows,
     std::uint32_t experts, std::uint32_t top_k, bool prefill = false) {
-    // Windows: 2, 4 or 8 rows; cohort unions of several sessions' windows: up to 32 rows.
-    if ((prefill ? rows < 16U || rows % 8U || rows > prefill_max_rows : rows < 2U || rows > 32U) ||
+    // Windows: 2, 4 or 8 rows; cohort unions of several sessions' windows: up to decode_max_rows rows.
+    if ((prefill ? rows < 16U || rows % 8U || rows > prefill_max_rows : rows < 2U || rows > decode_max_rows) ||
         !experts || experts > 512U || !top_k || top_k > (prefill ? prefill_max_top_k : 10U) || top_k > experts)
         throw std::invalid_argument("Q5_1 known rows CSR geometry is invalid");
     const auto align = [](std::uint64_t n) { return (n + 255U) / 256U * 256U; };
@@ -50,6 +61,10 @@ inline constexpr std::uint32_t prefill_max_top_k = 16;
     out.batch_experts = out.slots + align(4ULL * rows * top_k);
     out.batch_begins = out.batch_experts + align(4ULL * rows * top_k);
     out.bytes = out.batch_begins + align(4ULL * (rows * top_k + 1U));
+    if (!prefill && row_tables_in_workspace(rows)) {
+        out.tables = out.bytes;
+        out.bytes = out.tables + align(row_table_bytes(rows));
+    }
     return out;
 }
 [[nodiscard]] inline std::uint64_t required_scratch_bytes(std::uint32_t rows,

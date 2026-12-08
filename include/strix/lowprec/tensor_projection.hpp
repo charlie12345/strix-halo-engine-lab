@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/weight/decoder_format.hpp"
 #include "strix/exec/cuda_width_band.hpp"
 #include "strix/lowprec/row_weight_plan.hpp"
 #include "strix/lowprec/resolver.hpp"
@@ -14,7 +15,7 @@ namespace strix::lowprec {
 
 // The images contain weights only. Activation conversion and the FP32
 // accumulator are shared across the head, attention and draft projections.
-enum class TensorWeight : std::uint8_t { bf16, int8_row, e4m3_row, w6_group32, w8_group32 };
+using TensorWeight = ::strix::weight::DecoderFormat;
 enum class TensorEpilogue : std::uint8_t { raw, bf16, bf16_softcap };
 enum class TensorSchedule : std::uint8_t {
     incumbent, w6_decode, w6_attention_output, attention, w6_tiled_attention, w6_draft_split_k4,
@@ -112,7 +113,7 @@ inline constexpr unsigned kTensorInt8DotMaxK =
 
 struct TensorProjectionCapability {
     std::string_view identity;
-    TensorWeight weight;
+    TensorWeight weight = TensorWeight::bf16;
     InstructionFamily family;
     unsigned k_alignment;
     bool split_k;
@@ -155,8 +156,47 @@ inline constexpr unsigned kTensorProjectionMaxRows = 64U;
 // the large output-sized split-K plane. Keep a wide physical pass intact.
 inline constexpr unsigned kTensorW8A8MaxRows = 512U;
 
+// Row-band W8A8 tensor-core body (TURBO value of the W8A8 lever): rows above kTensorW8A16MaxRows of a row-scaled
+// e4m3 or INT8 image run one BM x 64 output tile per CTA. BM follows the live row band (32 / 64 / 128) and halves
+// while the grid would leave compute units idle, so a weight panel serves as many rows as the device can still fill.
+inline constexpr std::string_view kTensorW8A8BandValue = "band";
+inline constexpr std::string_view kTensorW8A8BandIdentity = "tensor-row-w8a8-band-mma@1";
+inline constexpr unsigned kTensorW8A8BandCols = 64U;
+inline constexpr unsigned kTensorW8A8BandMinRows = 32U;
+inline constexpr unsigned kTensorW8A8BandMaxRows = 128U;
+
+// Which images may run the row band above kTensorW8A16MaxRows rows. A by-rows image with 8-bit wide activations binds
+// it only under the TURBO band lever: its wide rows leave the W8A16 body, so the bits change. A fixed INT8 image
+// (the fixed W8A8 head) binds it in every tier: its wide rows already run the 32 x 32 staged W8A8 tile, whose INT32
+// chain and scale epilogue the band repeats (tests/cuda_core/row_weight_mma_cuda.cu: bitwise at 17..512 rows), so the
+// band only stages one weight panel for up to 128 rows instead of streaming the whole image once per 32 rows.
+enum class TensorW8A8BandBind : std::uint8_t { none, turbo_lever, always };
+[[nodiscard]] constexpr TensorW8A8BandBind tensor_w8a8_band_bind(TensorActivationPolicy policy,
+                                                                 TensorActivation wide) noexcept {
+    if (wide == TensorActivation::bf16) return TensorW8A8BandBind::none;
+    if (policy == TensorActivationPolicy::by_rows) return TensorW8A8BandBind::turbo_lever;
+    return policy == TensorActivationPolicy::fixed_int8 && wide == TensorActivation::int8_row
+        ? TensorW8A8BandBind::always : TensorW8A8BandBind::none;
+}
+
+[[nodiscard]] constexpr unsigned tensor_w8a8_band_rows(std::size_t rows, std::size_t outputs, unsigned units) noexcept {
+    unsigned band = rows <= kTensorW8A8BandMinRows ? kTensorW8A8BandMinRows :
+        rows <= 2U * kTensorW8A8BandMinRows ? 2U * kTensorW8A8BandMinRows : kTensorW8A8BandMaxRows;
+    const auto columns = (outputs + kTensorW8A8BandCols - 1U) / kTensorW8A8BandCols;
+    while (band > kTensorW8A8BandMinRows && units != 0U && columns * ((rows + band - 1U) / band) < units) band /= 2U;
+    return band;
+}
+
 [[nodiscard]] constexpr unsigned tensor_projection_chunk_rows(TensorActivation activation) noexcept {
     return activation == TensorActivation::bf16 ? kTensorProjectionMaxRows : kTensorW8A8MaxRows;
+}
+
+// Rows of the 8-bit activation codes a resident workspace plans (WorkspaceShape::chunk_rows reads them back as the
+// wide chunk). When every image on the workspace binds the row band, a wide call runs one quantiser and one band
+// launch per projection at any height up to the shared chunk (the widest captured verify width), so the codes cover
+// kTensorW8A8MaxRows rows; otherwise the binder's planned rows stay (a 512-row call then takes 512 / 64 chunks).
+[[nodiscard]] constexpr unsigned tensor_w8a8_workspace_rows(bool band, unsigned planned) noexcept {
+    return band ? kTensorW8A8MaxRows : std::min(planned, kTensorW8A8MaxRows);
 }
 
 // Rows one prepared BF16 image takes in a single launch of a tiled W6 HIP projection whose K split is 1 at every height.

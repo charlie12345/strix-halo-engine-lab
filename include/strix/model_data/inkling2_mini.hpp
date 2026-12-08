@@ -93,6 +93,9 @@ inline constexpr double per_row_gb = 0x1.9c511dc3a41dfp-3 /* 0.201326592 */;
 } // namespace verify_bytes
 } // namespace policy
 } // namespace drafter
+namespace exec {
+inline constexpr std::string_view spec = "spec/inkling2-mini.toml";
+} // namespace exec
 namespace fusion {
 inline constexpr std::string_view groups[] = {"qkv", "conv4.clip.kv_append"};
 } // namespace fusion
@@ -113,9 +116,19 @@ inline constexpr std::int64_t passes_max = 3;
 inline constexpr std::int64_t passes_native = 3;
 } // namespace loop
 namespace moe {
+namespace a4_policy {
+inline constexpr std::string_view a8_layers[] = {"0:all", "20-23:all"};
+inline constexpr std::string_view evidence = "tools/a4_quality/README.md";
+inline constexpr std::int64_t group[] = {32, 32};
+inline constexpr std::int64_t rotation[] = {128, 128};
+inline constexpr double smooth_alpha = 0x1p-1 /* 0.5 */;
+inline constexpr std::string_view smooth_down = "off";
+inline constexpr std::string_view smooth_gate_up = "off";
+inline constexpr std::string_view weight = "mse_clip";
+} // namespace a4_policy
+inline constexpr std::int64_t expert_batch_decode_min_slots = 16;
 inline constexpr std::int64_t expert_tile_capacities[] = {16, 32, 48};
 inline constexpr double gate_softcap = 0x1p+2 /* 4 */;
-inline constexpr std::int64_t grouped_decode_min_slots = 16;
 inline constexpr std::int64_t mxfp8_first = 20;
 namespace route_prune {
 inline constexpr std::int64_t end_visit = 42;
@@ -130,11 +143,41 @@ namespace multi_device {
 inline constexpr std::string_view default_ = "single";
 inline constexpr std::string_view fallback = "single";
 namespace forms {
+namespace hybrid_ep_tp {
+inline constexpr std::string_view components[] = {"moe"};
+inline constexpr std::string_view expert_partition = "expert_ids";
+inline constexpr std::string_view expert_schedule = "route-balanced";
+inline constexpr std::int64_t ranks = 2;
+inline constexpr std::string_view wire = "reference";
+} // namespace hybrid_ep_tp
 namespace replica {
 inline constexpr std::string_view objective = "throughput";
 inline constexpr std::int64_t ranks = 2;
 } // namespace replica
 } // namespace forms
+namespace partition {
+inline constexpr std::int64_t dense_units = 1;
+inline constexpr bool drafter = true;
+inline constexpr std::string_view expert_join = "slots";
+inline constexpr std::int64_t experts = 128;
+inline constexpr std::string_view head_prefix = "unembed.";
+inline constexpr std::string_view join = "reduce";
+inline constexpr std::int64_t join_bytes_per_row = 9216;
+inline constexpr std::int64_t layers = 24;
+inline constexpr std::int64_t mixer_units = 8;
+inline constexpr bool native_visits = true;
+inline constexpr std::int64_t prefill_chunk_rows = 8192;
+inline constexpr std::int64_t reduce_reference_world = 0;
+inline constexpr bool resident_experts = true;
+inline constexpr std::int64_t seam_bytes_per_row = 64512;
+inline constexpr std::int64_t state_bytes_per_context_row = 4096;
+inline constexpr std::int64_t state_bytes_per_row = 196608;
+inline constexpr std::int64_t state_fixed_bytes = 79872;
+inline constexpr std::string_view tensor_prefix = "model.llm.";
+inline constexpr std::int64_t top_k = 8;
+inline constexpr std::int64_t vocab_units = 200058;
+inline constexpr std::int64_t width = 2304;
+} // namespace partition
 namespace regimes {
 namespace concurrent {
 inline constexpr std::int64_t min_ready_requests = 2;

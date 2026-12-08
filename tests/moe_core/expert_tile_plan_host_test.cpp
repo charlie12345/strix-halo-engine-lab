@@ -4,6 +4,7 @@
 #include "moe_core/expert_tile_plan.hpp"
 #include "moe_core/expert_small_m.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <random>
 #include <utility>
@@ -38,7 +39,7 @@ void reference(const std::vector<int>& ids, unsigned experts, etp::Plan p, std::
     tiles[2u * p.max_ctas] = live;
 }
 
-// Reference tile by TOKEN count (vLLM 7cb5dae22 inkling2/nvidia/ops/trtllm_bmm.py:66 _TILES, tokens <= 4096 here).
+// Reference tile selection by token count, for at most 4096 tokens.
 unsigned reference_tile(unsigned tokens) {
     return tokens <= 8u ? 8u : tokens <= 128u ? 16u : tokens <= 384u ? 32u : tokens <= 768u ? 64u : tokens <= 4096u ? 128u : 256u;
 }
@@ -52,6 +53,52 @@ unsigned weight_passes(const std::vector<int>& ids, unsigned experts, unsigned t
         tiles += (c + tile - 1u) / tile;
     }
     return tiles;
+}
+
+// Exercise producer counts on the real expert plan, with arbitrary CTA arrival order and no padding producers.
+bool fused_schedule(unsigned rows, unsigned experts, unsigned outputs_per_tile, std::mt19937& rng) {
+    namespace sm = strix::moe_core::expert_small_m;
+    constexpr unsigned top_k = 8U, hidden = 2304U, intermediate = 1152U;
+    const auto l = sm::layout(rows, top_k, experts, hidden, intermediate, true);
+    const auto base = sm::layout(rows, top_k, experts, hidden, intermediate);
+    if (l.arrivals != base.bytes || l.image != base.image || l.bytes > sm::bytes(64U, top_k, experts, hidden, intermediate, true))
+        return false;
+    std::vector<int> ids(rows * top_k);
+    for (unsigned token = 0U; token < rows; ++token)
+        for (unsigned k = 0U; k < top_k; ++k)
+            ids[token * top_k + k] = static_cast<int>((token * 7U + k) % experts);
+    std::vector<unsigned> plan(etp::tiles_len(l.plan)), sorted(l.plan.rows);
+    etp::build_host(ids.data(), rows, top_k, experts, l.plan, plan.data(), sorted.data());
+    const unsigned panels = hidden / outputs_per_tile;
+    std::vector<unsigned> arrivals(rows * panels), expected_last(rows * panels);
+    std::vector<unsigned> producers;
+    for (unsigned tile = 0U; tile < plan[2U * l.plan.max_ctas]; ++tile)
+        for (unsigned s = tile * l.plan.tile; s < plan[l.plan.max_ctas + tile]; ++s) {
+            if (sorted[s] >= ids.size()) return false;
+            for (unsigned panel = 0U; panel < panels; ++panel)
+                producers.push_back(sm::down_arrival(sorted[s] / top_k, panel, panels));
+        }
+    std::shuffle(producers.begin(), producers.end(), rng);
+    for (const unsigned i : producers) {
+        if (i >= arrivals.size()) return false;
+        if (sm::last_down_arrival(arrivals[i]++, top_k)) ++expected_last[i];
+    }
+    return std::ranges::all_of(arrivals, [](unsigned n) { return n == top_k; }) &&
+           std::ranges::all_of(expected_last, [](unsigned n) { return n == 1U; });
+}
+
+bool paired_channels() {
+    namespace sm = strix::moe_core::expert_small_m;
+    constexpr unsigned width = 1152U;
+    std::vector<bool> seen(2U * width);
+    for (unsigned output = 0U; output < 2U * width; output += 64U)
+        for (unsigned lane = 0U; lane < 32U; ++lane) {
+            const auto g = sm::paired_gate_channel(output + lane, width);
+            const auto u = sm::paired_gate_channel(output + lane + 32U, width);
+            if (g != output / 2U + lane || u != g + width || seen[g] || seen[u]) return false;
+            seen[g] = seen[u] = true;
+        }
+    return std::ranges::all_of(seen, [](bool hit) { return hit; });
 }
 
 }  // namespace
@@ -121,6 +168,36 @@ int main() {
                     ++failures;
                 }
             }
+        }
+    }
+    for (const unsigned r : {1U, 8U, 64U})
+        for (const unsigned e : {16U, 128U})
+            for (const unsigned panel : {32U, 64U}) {
+                ++cases;
+                if (!fused_schedule(r, e, panel, rng)) {
+                    ++failures;
+                    std::printf("FAIL fused schedule rows=%u experts=%u panel=%u\n", r, e, panel);
+                }
+            }
+    ++cases;
+    if (!paired_channels()) {
+        ++failures;
+        std::puts("FAIL paired gate/up channels");
+    }
+    namespace gemm = strix::moe_core::expert_gemm;
+    namespace lp = strix::lowprec;
+    constexpr auto caps = lp::capabilities(lp::Device::sm_120);
+    using enum gemm::Tier;
+    using enum gemm::ExpertWeights;
+    for (const auto w : {nvfp4, mxfp8}) {
+        ++cases;
+        if (gemm::select(w, caps, 64U, turbo, gemm::Override::fused) != gemm::Body::grouped_fused ||
+            gemm::select(w, caps, 64U, exact, gemm::Override::fused) != gemm::Body::incumbent ||
+            gemm::select(w, caps, 64U, fast, gemm::Override::fused) != gemm::select(w, caps, 64U, fast) ||
+            gemm::select(w, caps, 64U, turbo) == gemm::Body::grouped_fused ||
+            gemm::select(w, caps, 65U, turbo, gemm::Override::fused) == gemm::Body::grouped_fused) {
+            ++failures;
+            std::puts("FAIL fused tier admission");
         }
     }
     std::printf("expert_tile_plan: %d cases, %d failures\n", cases, failures);

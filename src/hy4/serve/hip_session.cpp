@@ -250,23 +250,47 @@ struct SlotService {
 };
 class PairStage {
 public:
-    explicit PairStage(hb::Forward& forward) : forward_(forward) {}
+    explicit PairStage(hb::Forward& forward)
+        : forward_(forward), prefill_cap_(forward.prompt_windows() ? forward.max_positions() : rows::kMaxVerifyRows) {}
 
     std::uint32_t vocab() const { return forward_.config().vocab; }
-    void configure_slots(std::uint32_t n) { forward_.configure_slots(n, rows::kMaxVerifyRows); }
+    void configure_slots(std::uint32_t n) { forward_.configure_slots(n, prefill_cap_); }
     void reset_slot(std::uint32_t lane) { forward_.reset_slot(lane); }
     void release_slot(std::uint32_t) {}  // the next first prompt or restore seats the lane
     void commit_slots(std::span<const std::uint32_t> keep) { forward_.commit_slots(keep.data()); }
 
     void forward_slots(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> ids,
                        std::uint32_t eager, std::span<std::uint32_t> picks) {
+        prompt_ = false;
         (void)forward_.forward_slots(groups.data(), static_cast<std::uint32_t>(groups.size()), ids.data(), eager);
         if (forward_.has_head()) std::ranges::copy(forward_.rows_greedy(), picks.begin());
+    }
+    // Prompt windows (prompt_rows > 0 on both stages): a lone prompt piece runs over this stage's layer range unit by
+    // unit, each unit's X rows crossing the seam (PackedLayerStage); the head stage picks the piece's last row by the
+    // first-max rule from its logits (the one-node slot engine's rule, hy4_hip_rows.hpp SlotEngine).
+    bool prompt_units_on() const { return forward_.prompt_windows(); }
+    template <class Seam>
+    void prompt_units(const session::SlotRows& piece, std::span<const std::uint32_t> ids, std::span<std::uint32_t> picks,
+                      Seam& seam) {
+        prompt_ = false;
+        const hb::Forward::SeamHand hand{[&seam](std::span<std::byte> in) { seam.receive(in); },
+                                         [&seam](std::span<const std::byte> out) { seam.send(out); }};
+        forward_.forward_slot_prompt(piece, ids.data(), hand);
+        prompt_ = true;
+        if (!forward_.has_head()) return;
+        const auto& logits = forward_.slot_prompt_logits();
+        if (logits.size() != vocab() || picks.empty()) throw std::logic_error("hy4 pair: prompt piece logits");
+        picks.back() = static_cast<std::uint32_t>(std::ranges::max_element(logits) - logits.begin());
     }
     std::size_t hidden_row_bytes() const { return forward_.seam_row_bytes(); }
     void export_hidden(float* out, std::uint32_t rows) { forward_.export_slot_hidden(out, rows); }
     void import_hidden(const float* in, std::uint32_t rows) { forward_.import_slot_hidden(in, rows); }
     void read_slot_logits(std::uint32_t row, std::span<float> out) {
+        if (prompt_) {  // only a piece's last row is asked (PackedSlotCohort::read_final_logits)
+            const auto& logits = forward_.slot_prompt_logits();
+            std::copy_n(logits.begin(), std::min(out.size(), logits.size()), out.begin());
+            return;
+        }
         forward_.read_f32(forward_.rows_logits_device() + std::size_t{row} * vocab(), out.size(), out.data());
     }
     std::size_t packed_slot_state_bytes(std::uint32_t rows) const { return forward_.slot_state_bytes(rows); }
@@ -279,6 +303,8 @@ public:
 
 private:
     hb::Forward& forward_;
+    std::uint32_t prefill_cap_;
+    bool prompt_ = false;  // the last pass was a windowed prompt piece
 };
 
 struct PairAssets {
@@ -294,13 +320,13 @@ struct PairAssets {
 };
 
 SessionAssets load_pair_service(const Options& options, const PackFacts& pack, hb::ForwardOptions native,
-                                std::uint64_t profile) {
+                                std::uint64_t profile, std::uint32_t prompt_rows) {
     const auto rank = options.pair_rank.value();
     const auto layers = Config::from_gguf(native.parts.front()).layers;
     if (options.pair_cut >= layers) throw std::invalid_argument("--pair-cut must leave Hy4 layers on both ranks");
     native.first = rank == 0U ? 0U : options.pair_cut;
     native.last = rank == 0U ? options.pair_cut : layers;
-    native.prompt_rows = 0U;
+    native.prompt_rows = prompt_rows;  // 0: the verify rows (hy4 profile pair_prompt_rows)
     native.head_q8 = false;
     std::vector<ModelContentFile> files;
     for (std::size_t i = 0; i < native.parts.size(); ++i)
@@ -317,11 +343,17 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
     hello.placement = options.pair_cut;
     hello.contract[0] = layers;
     hello.contract[1] = local->forward.seam_row_bytes();
+    hello.contract[2] = prompt_rows;  // both stages run the same prompt plan
     (void)sv::agree_pair_cohort(local->backend, *link, hello);
     const auto grouping = sv::PrefillGroupPolicy::from_process_env();
     const auto width = rows::kMaxVerifyRows;
-    const auto group_policy = sv::bind_pair_packed_prompts(local->backend, *link, grouping,
-        sv::packed_short_prompt_passes(width, width, 0U, true, true, {1U, 0U}));
+    const bool windows = prompt_rows != 0U;
+    // Prompt windows: a whole prompt is one lone piece (the one-node slot serve's rule: the same window plan, no rider
+    // or group); else short verify-row passes that may group and ride.
+    auto passes = windows ? sv::packed_short_prompt_passes(native.context, width, 0U, false, false)
+                          : sv::packed_short_prompt_passes(width, width, 0U, true, true, {1U, 0U});
+    if (windows) passes.group_reason = "hy4-solo-tiled-prefill";
+    const auto group_policy = sv::bind_pair_packed_prompts(local->backend, *link, grouping, passes);
     sv::ReplicaOptions replica;
     replica.collective_reads = true;
     SessionAssets assets;
@@ -329,7 +361,8 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
         assets.pair = std::make_unique<sv::PairCohortFollower>(local->backend, *link, replica, local);
         return assets;
     }
-    const auto schedule = layer_pair_schedule(group_policy, local->backend.prompt_group_capacity().burst_rows != 0U);
+    const auto schedule = layer_pair_schedule(group_policy, local->backend.prompt_group_capacity().burst_rows != 0U,
+                                              windows ? native.context : width);
     sv::CohortSessionHooks hooks;
     hooks.validate = [vocab = local->stage.vocab()](const sv::GenerationJob& job) {
         if (job.copy_rows || job.window_rows || job.prompt.size() < 2U ||
@@ -339,16 +372,18 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
     if (grouping.groups()) hooks.arrival_gather = std::chrono::milliseconds(2);
     sv::ApiConfig api;
     bind_api(api, options, pack);
-    api.engine_description = "HIP Hy4 verify-row layer pair";
+    api.engine_description = windows ? "HIP Hy4 prompt-window layer pair" : "HIP Hy4 verify-row layer pair";
     api.status_slots = options.slots;
     api.request_timings = true;
     api.strict_context_limit = true;
-    api.capabilities_extra = [cut = options.pair_cut, groups = grouping.groups()](sv::Json& out) {
+    api.capabilities_extra = [cut = options.pair_cut, groups = grouping.groups() && !windows, prompt_rows](sv::Json& out) {
         out.set("layer_cut", sv::Json(std::uint64_t{cut}));
+        out.set("prompt_window_rows", sv::Json(std::uint64_t{prompt_rows}));
         out.set("prefill_group_rows", sv::Json(std::uint64_t{groups ? rows::kMaxVerifyRows : 0U}));
     };
     if (options.prefix_cache_mb != 0U) {
-        const auto topology = "layers:" + std::to_string(options.pair_cut);
+        const auto topology = "layers:" + std::to_string(options.pair_cut) +
+                              (windows ? ":windows:" + std::to_string(prompt_rows) : std::string{});
         hooks.retention.identity = {model_content_identity_hex(model), std::to_string(profile), "hy4-slots-v1-" + topology, 1};
         hooks.retention.policy.max_entries = 64U;
         hooks.retention.policy.max_bytes = std::uint64_t{options.prefix_cache_mb} << 20U;
@@ -456,7 +491,9 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     namespace hp = ::strix::hy4::profile;
     // Price the largest admitted prompt when sizing a persistent forward.
     const auto topology = options.pair_cut ? hp::Topology::pair : hp::Topology::one_node;
-    const auto resolved = hp::resolve({hp::device_of(prop.gcnArchName), topology, context - 1U}, options.profile);
+    hp::Regime regime{hp::device_of(prop.gcnArchName), topology, context - 1U};
+    regime.tensor_split = options.tensor_pair;  // the same admission as the native rank's --tp-rank
+    const auto resolved = hp::resolve(regime, options.profile);
     hb::ForwardOptions native;
     native.context = static_cast<std::uint32_t>(context);
     native.verify_rows = rows::kMaxVerifyRows;
@@ -468,13 +505,20 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     native.decode_q6 = load_profile.decode_q6;
     native.moe_route_bf16 = load_profile.moe_route_bf16;
     native.prefill_expert_a8 = resolved->prefill_expert_a8;
+    native.prefill_moe_w4a4 = resolved->prefill_moe_w4a4;
+    native.prompt_q8_f16 = load_profile.prompt_q8_f16;
     const bool exact = resolved->resolution.profile == ::strix::profile::Name::standard;
     if (options.pair_cut != 0U) {
         sv::CohortConfig pair_schedule;
         (void)sv::bind_served_mixed_rounds(pair_schedule, options.mixed_rounds, options.slots, exact,
                                           "hy4-layer-pair-no-drafter");
         ::strix::profile::apply(resolved->resolution);
-        return load_pair_service(options, pack, std::move(native), resolved->resolution.fingerprint());
+        const auto pair_rows = hp::pair_prompt_rows(resolved->resolution.profile, native.prompt_rows,
+                                                    native.prompt_q8_f16, options.prompt_rows.has_value());
+        std::cerr << "hy4 serve layer pair prompt="
+                  << (pair_rows != 0U ? "windows rows=" + std::to_string(pair_rows) : std::string("verify-rows"))
+                  << (native.prompt_q8_f16 ? " q8-f16" : "") << '\n';
+        return load_pair_service(options, pack, std::move(native), resolved->resolution.fingerprint(), pair_rows);
     }
     if (options.tensor_pair) {
         sv::report_serial_prefill_group(sv::PrefillGroupPolicy::from_process_env(), options.slots,

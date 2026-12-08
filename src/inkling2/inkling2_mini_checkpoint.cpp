@@ -104,7 +104,7 @@ std::vector<MiniTextTensorSpec> mini_text_tensor_schema() {
             }
         }
 
-        const auto expert_matrix = [&](MiniExpertProjection projection) {
+        const auto expert_weight_view = [&](MiniExpertProjection projection) {
             const auto names = mini_expert_slab_names(layer, projection);
             const auto [columns, rows] = mini_expert_geometry(projection);
             const auto expert_tensor = [&](const std::string& name, std::string_view dtype, Extents extents,
@@ -125,8 +125,8 @@ std::vector<MiniTextTensorSpec> mini_text_tensor_schema() {
                 expert_tensor(names.block_scales, "U8", {kExperts, rows, columns / kMxfp8BlockColumns});
             }
         };
-        expert_matrix(MiniExpertProjection::gate_up);
-        expert_matrix(MiniExpertProjection::down);
+        expert_weight_view(MiniExpertProjection::gate_up);
+        expert_weight_view(MiniExpertProjection::down);
     }
     return specs;
 }
@@ -174,7 +174,7 @@ weight::Status MiniTextWeights::expert_layer(unsigned physical, MiniExpertProjec
     return {Error::ok, {}};
 }
 
-weight::Status MiniTextWeights::expert_matrix(unsigned physical, unsigned expert, MiniExpertProjection projection,
+weight::Status MiniTextWeights::expert_weight_view(unsigned physical, unsigned expert, MiniExpertProjection projection,
                                              weight::microscaled::MatrixView& out) const {
     if (expert >= kExperts) return {Error::unsupported_shape, "Mini expert address outside checkpoint"};
     MiniExpertLayerView slab;

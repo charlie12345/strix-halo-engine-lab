@@ -1,6 +1,6 @@
 // Host harness for verbatim production scheduling/lifecycle blocks. Device work is
 // represented by recorded admissions/outcomes; this does not qualify GPU numerics.
-#include "strix/spec/cohort_arms.hpp"
+#include "strix/spec/selector/cohort_arms.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -21,7 +21,7 @@ using clock_type = std::chrono::steady_clock;
 double since(clock_type::time_point t) { return std::chrono::duration<double>(clock_type::now() - t).count(); }
 void check(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
 
-constexpr std::uint32_t max_copy_drafts = 7;
+constexpr std::uint32_t max_copy_proposed_ids = 7;
 struct Sequence {
     std::uint32_t slot = 0;
     std::uint32_t position = 0;
@@ -43,7 +43,7 @@ struct BatchSpeculator {
     std::uint64_t planned_key_ = 0;
     struct LookupSlot { std::unique_ptr<spec::CohortDraftArms> arms; std::uint64_t next_position = 0; };
     std::vector<LookupSlot> lookup_slots_;
-    std::vector<std::array<std::uint32_t, max_copy_drafts + 1U>> looked_tokens_;
+    std::vector<std::array<std::uint32_t, max_copy_proposed_ids + 1U>> looked_tokens_;
     std::vector<std::vector<std::uint32_t>> observed_rows_;  // what COLLECT queued: slot, row, kept
 
     // The admission of one plan (the production block runs verbatim over these inputs).
@@ -67,7 +67,7 @@ struct BatchSpeculator {
         struct { std::uint32_t fixed_rows, align; } options_{in.fixed_rows, in.align};
         struct { std::uint32_t capacity(std::uint32_t) const { return 4096; } } target_;
         struct { double lookup_seconds = 0.0; } stats_;
-        const std::uint32_t copy_drafts_ = 5;
+        const std::uint32_t copy_proposed_ids_ = 5;
         const auto nd = static_cast<std::uint32_t>(in.requests.size());
         const std::uint32_t budget = in.budget;
         std::vector<Sequence> storage(nd);

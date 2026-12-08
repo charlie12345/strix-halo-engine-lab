@@ -68,7 +68,7 @@ __device__ __forceinline__ int fp4_word(unsigned codes) {
     unsigned word = 0;
     for (unsigned i = 0; i < 4; ++i) {
         const auto code = static_cast<std::uint8_t>((codes >> (4U * i)) & 15U);
-        word |= (static_cast<unsigned>(codec::e2m1_doubled(code)) & 255U) << (8U * i);
+        word |= (static_cast<unsigned>(codec::fp4_e2m1_times_two(code)) & 255U) << (8U * i);
     }
     return static_cast<int>(word);
 }

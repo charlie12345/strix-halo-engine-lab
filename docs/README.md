@@ -10,10 +10,13 @@ work as it stood on their date; documents marked **Superseded** name their repla
 - [Getting started: requirements, build and run](getting-started/README.md) ([Español](getting-started/README.es.md)): Requirements per engine, the complete build, where each engine's launch command lives.
 - [Install the release packages](install.md) ([Español](install.es.md)): Support matrix (OS x backend x arch, qualified or not), runtime dependencies, DEB / RPM / tar.gz / Windows ZIP, service, smoke test, package build kit (`packaging/`).
 - [Using a discrete GPU (optional)](discrete-gpu.md) ([Español](discrete-gpu.es.md)): Tested card, driver and CUDA, what runs where for each NVIDIA route, measured gains, when a route does not help, pinning the GPU, troubleshooting.
-- [Model specifications](model-specification.md) describe how checkpoints, execution stages and drafters bind to the shared core.
+- [Model specifications](model-specification.md) ([Español](model-specification.es.md)) describe how checkpoints, execution stages and drafters bind to the HIP and CUDA catalogue.
+- [Topology and N-node partitions](engine/topology.md) ([Español](engine/topology.es.md)) cover cluster facts, predicted placements and bound routes.
+- [Shared weight and execution owners](engine/shared-cores.md#execution-and-weight-admission) ([Español](engine/shared-cores.es.md#ejecución-y-admisión-de-pesos)) map readers, formats and device capability admission.
+- [Shared serve shell](engine/session-layer.md#shell-build-and-inspection) ([Español](engine/session-layer.es.md)) describes registry selection, inspection and the HTTP lifecycle.
 - [Device profiles and rank splits](devices.md#adding-or-tuning-a-profile-unequal-pairs) cover tunable per-rank budgets and placement.
 - [Engine reference](getting-started/engine-reference.md): Decode configuration, build options, full CLI, prefill, draft vocab, env switches, repo layout, docs map.
-- [Toggles](toggles.md) ([Español](toggles.es.md)): Every switch, its default, profiles, the regime rule, CLI flags, CMake options and env index.
+- [Toggles](toggles.md) ([Español](toggles.es.md)): Profile selection, the generated lever registry, CLI flags, CMake options and environment controls.
 
 ## Models
 
@@ -51,7 +54,7 @@ work as it stood on their date; documents marked **Superseded** name their repla
 - [Trellis library adapters](models/deepseek-v4.1/trellis-library-api.md): STRIX_DS41_TRELLIS_API CMake selection of trellis library adapters (v12, tp03, splitk04).
 - [Optional single-session latency kernels](models/qwen3.8/latency-kernels.md): Optional STRIX_QKERN_* single-session latency kernel switches for Qwen decode.
 - [Qwen attention, draft and recurrent dispatch experiments](models/qwen3.8/persistence-kernels.md): STRIX_QPERSIST_* attention, draft and recurrent persistent dispatch experiments for Qwen.
-- [Shared down R8 organization (draft)](models/qwen3.8/shared-down-r8.md): Draft STRIX_QWEN_SHARED_DOWN_NARROW shared-expert down projection organization for R8 windows.
+- [Shared down R8 organization](models/qwen3.8/shared-down-r8.md): Default STRIX_QWEN_SHARED_DOWN_NARROW shared-expert down projection organization for R8 windows.
 
 
 ## Performance
@@ -95,7 +98,7 @@ work as it stood on their date; documents marked **Superseded** name their repla
 - [Experimental exact grouped Q5_1 down probe](engine/kernels/q51-grouped-down-probe.md): Standalone exact grouped Q5_1 down probe: workgroup layout, shapes, host tests, build target. *Historical.*
 - [Opt-in exact grouped Q5_1 down runtime](engine/kernels/q51-grouped-down-runtime.md): Opt-in exact grouped Q5_1 down-projection runtime (--grouped-exact-q51-down): contract, identity, qualification status.
 - [Slot-parallel Q5_1 down projection](engine/kernels/q51-slot-parallel.md): Experimental slot-parallel Q5_1 down projection with ordered weighted merge.
-- [Experimental Q8 projection organizations](engine/kernels/q8-projection-organization.md): Experimental Q8 LM-head and GDN input projection organizations (prefetch, wave8).
+- [Experimental Q8 projection organizations](engine/kernels/q8-weight-projection-organization.md): Experimental Q8 LM-head and GDN input projection organizations (prefetch, wave8).
 - [Selected-attention GQA reuse diagnostic](engine/kernels/qsa-gqa-reuse.md): QSA GQA reuse: 2/4 query heads per workgroup sharing KV (--qsa-gqa-heads-per-block).
 - [Hierarchical QSA selection diagnostic](engine/kernels/qsa-hierarchical-selection.md): Hierarchical QSA top-512 block selection (--qsa-hierarchical-selection) diagnostic and integration.
 - [Experimental staged router logits](engine/kernels/staged-router-logits.md): Experimental staged router logits organization (--staged-moe-router-logits).

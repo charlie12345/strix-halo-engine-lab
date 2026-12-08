@@ -2,7 +2,7 @@
 
 #include "minimax/dspark/hip_minimax_dspark.hpp"
 #include "strix/minimax/engine.hpp"
-#include "strix/spec/greedy_prefix.hpp"
+#include "strix/spec/verify/greedy_prefix.hpp"
 
 #include <array>
 #include <bit>
@@ -17,7 +17,7 @@ inline std::array<std::uint32_t, dspark::block> draft_block(
     const float* logits = eng.head_logits(drafter.y(), dspark::block);
     std::array<std::uint32_t, dspark::block> tokens{};
     for (std::uint32_t i = 0; i < count; ++i) {
-        const auto mine = drafter.markov_step_host(anchor, logits + static_cast<std::size_t>(i) * width,
+        const auto mine = drafter.apply_transition_bias_host(anchor, logits + static_cast<std::size_t>(i) * width,
                                                    base, base + width, nullptr);
         anchor = mine.id;
         if (merge_peer) {

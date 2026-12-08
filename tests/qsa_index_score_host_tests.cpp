@@ -1,5 +1,6 @@
 #include "qsa_index_score_fixture.hpp"
 #include "strix/prefill_identity.hpp"
+#include "strix/qsa_prefill_stage_plan.hpp"
 #include <iostream>
 #include <limits>
 
@@ -30,6 +31,29 @@ int main() try {
         prefill_identity_hash(3U) == UINT64_C(0xde0052de9ed6494d), "main identity bytes changed");
     require(index_wmma_unqualified_route(score, kFastPrefillQsa) &&
         !index_wmma_unqualified_route(score, kFastPrefillHc), "MTP/nested exclusion");
+    const auto tall = [](const char* key) -> const char* {
+        return std::string_view(key) == "STRIX_PREFILL_INDEX_SCORE_WMMA" ? "2" : nullptr;
+    };
+    const auto tall_mask = 1U | score | kPrefillIndexScoreTall;
+    require(resolve_prefill_options(tall) == tall_mask, "tall arm lost its score variant");
+    require(prefill_identity_name(tall_mask, 0U, 0U) == "fp16-v1+hcout16+idxscore16-tall-v1", "tall score tag");
+    require(resolve_prefill_options(tall, false, score) == 1U && resolve_prefill_options(tall, true) == 0U,
+        "tall score restores incumbent with individual and master OFF");
+    using Tile = QsaTallScoreTile;
+    for (unsigned count : {1U, 4U, 5U, 8U, 9U}) {
+        const auto tiles = Tile::group_tiles(count);
+        require((tiles - 1U) * Tile::groups < count && tiles * Tile::groups >= count,
+            "last CTA covers exactly the partial group suffix within a lease");
+    }
+    require(Tile::block_tiles(32768U / ratio) == 32U && Tile::block_tiles(131072U / ratio) == 128U &&
+        Tile::block_tiles(131072U / ratio + 1U) == 129U && Tile::block_tiles(UINT32_MAX) == 16777216U,
+        "long-context block grid or overflow-safe final strip");
+    using Attend = QsaAttendEightRowTile;
+    require(Attend::rows * Attend::heads == 64U && Attend::threads == 384U, "eight-row wave geometry");
+    require(Attend::admitted(true, true, 0U, 0U) && Attend::admitted(true, true, 1U, 0U) &&
+        !Attend::admitted(true, true, 2U, 0U) && !Attend::admitted(true, true, 1U, 768U) &&
+        !Attend::admitted(false, true, 1U, 0U) && !Attend::admitted(true, false, 1U, 0U),
+        "TR=8 requires ordered batching of an uncapped eight-head union in one split");
     std::vector<float> q(heads * dim, 0.0F), k(dim, 0.0F);
     k[0] = 1.0F; q[0] = 2.0F; q[dim] = -4.0F; q[2U * dim] = 1.0F;
     require(panel_score(q.data(), k.data()) == 3.0F / std::sqrt(128.0F), "headwise ReLU lost");

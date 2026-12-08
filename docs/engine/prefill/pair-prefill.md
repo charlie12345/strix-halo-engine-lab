@@ -30,6 +30,30 @@ bytes. Final-state wire v2 uses two pinned 16 MiB slots, a separate copy stream,
 CRC32C per piece and one completion ACK after all H2D installs. Both ranks must
 use this wire version. Memory overhead is 32 MiB pinned host per active handoff.
 
+## Fixed native tiles for pair qualification
+
+Set `STRIX_QWEN_PAIR_FORCE_PIPELINE=1` on both ranks of the explicit handoff
+route to compare placement using the one-node tile size. Use the same
+`--known-prefix-prefill-rows` on all arms. Leave the pair chunk unset or set it
+to `legacy` or to that same row count. The prompt must be fresh and contain at
+least two full tiles. Both ranks agree on the prompt, model, layer cut, frame
+plan and execution identities before the first seam. The ordinary pair policy
+still applies when this switch is off.
+
+`STRIX_QWEN_PAIR_NATIVE_TAIL=1` is a FAST and TURBO experiment. On the explicit MTP
+handoff route it requires forced native tiles. On resident layer pairs the same
+prefill check applies to CLI and HTTP requests. Where two or more full tiles
+fit, the solo cursor must agree on every native frame and on the boundary of the
+serial suffix. Both ranks must use the same setting. Device qualification is pending.
+
+For the opt-in Qwen4 35B-A3B descriptor, the seam is 20,496 bytes per token.
+At a whole-layer cut of 20, each stage executes 15 recurrent and five
+attention layers. The prefill handoff gathers the second stage's state and
+terminal logits into rank 0. Generation after the handoff is local to rank 0.
+The switch is intended for identity and timing measurements. Native speed
+and identity require the full model gates. For concurrent HTTP requests on
+two independent Qwen workers, use [the replica router](../../router.md).
+
 ## One-way seam pieces on the device route
 
 With `usb4gpu`, a seam piece above 64 KiB is eligible for a one-way transfer only when
@@ -227,3 +251,41 @@ For Qwen, `--baseline` or `STRIX_BASELINE=1` disables both automatic pair defaul
 `balance_map` (whole-layer cuts minimising the slowest stage) and `StagePipes` (one two-slot pipe per direction, each on
 its own ordered transport; execution order = groups of at most 4 chunks, depth-first inside a group, so both
 directions stay live with two slots). Wire v4 (`[43]` boundary, `[44]` map FNV) only when v > 1; v = 1 stays wire v3.
+
+### Resident pair forms after the prefill
+
+`strix/deploy/resident_pair.hpp` declares how a session keeps its state once the pair prefill ends. The incumbents stay
+the default: `auto` resolves to `single` on one node and `replica` (two whole-model replicas, the C4 HTTP route) on two.
+`--pair-form` and `pair_form` use the same parser. The explicit `layer-pair-serve` alias selects the `layers`
+partition and retains layer ownership through decode. Each cut carries a seam row forward and a token ID back per
+step. Every layer runs whole on its owner, so EXACT may use it. The explicit `tp2-resident` alias selects the
+two-rank `tensor` partition (FAST/TURBO for Qwen because the joins re-associate expert and head sums).
+The partition resolver prices the layer line. The deployment provider uses its groups to check the actual
+per-stage layer weights and state. Admission compares link time per step with the measured one-node step.
+For two ranks, the Qwen4 binding in `strix/qwen_resident_pair.hpp` keeps its 20,496-byte seam row and default
+cut at layer 20. The session protocol (open, step, cancel, return and reopen) runs over the two-rank Exchange.
+`strix-resident-pair-tests` covers two-rank host session behavior and the three-stage host deployment plan.
+
+`layer-pair-serve` runs on two ranks over the pair prefill transport. Use the same
+profile, context and tiled prefill settings on both ranks. Pass `--rank 0|1` and
+select the link with `--transport`. Declare its payload rate in the node topology
+or supply `STRIX_QWEN_PAIR_LINK_BPS` in bytes per second on both ranks.
+`STRIX_QWEN_PAIR_SINGLE_STEP_US` supplies the measured one-node step for the link
+cost comparison. Startup prints the form, route digest and admission reason.
+
+The ranks keep their respective layers through tiled prefill, any serial prompt
+suffix, and token decode. The Qwen4 cut is before layer 20 (zero-based). The tiled
+seam carries 20,496 bytes per prompt row. The serial seam carries the 16,384-byte
+BF16 residual row forward. Rank 0 also sends a 32-byte step or cancellation frame.
+Rank 1 validates its epoch and sequence and returns an eight-byte token ID after
+the terminal head on decode steps. Both ranks agree on the route before placing state. Rank 0 owns
+the HTTP listener, ends the epoch at a token boundary and reopens the pair for the
+next request. The HIP owner currently reserves the full backing on each node,
+so admission checks that envelope in addition to the layer placement plan.
+
+The resident HTTP binding serves one fresh greedy request at a time. Use the
+`layer-pair-serve` form with the eager target path and tiled prefill. The
+`tp2-resident` form is reserved for FAST/TURBO because it reorders expert and
+head reductions. The Qwen HIP entry refuses it until a TP2 executor is bound.
+The host checks cover session control and config parity. Device token, logit,
+and state qualification is pending.

@@ -1,7 +1,9 @@
 // CUDA port of project-owned node mHC kernels; retain ascending chains and FP32 nonlinear arithmetic.
 // Shared CUDA bodies first: <windows.h> (below) defines `small`, a name the shared numeric headers use.
-#include "cuda/core/route_project_serial.cuh"
+#include "cuda/core/router_logit_projection_serial.cuh"
 #include "cuda/core/hc_serial_projection.cuh"
+#include "cuda/core/norms/bf16_halving.cuh"
+#include "ops/topk/key_rank.hpp"
 #include "strix/device/graph_inspection.hpp"
 #include "cuda/core/kda.cuh"
 #include "cuda/core/indexed_mtp.cuh"
@@ -78,17 +80,15 @@ static_assert(::strix::model_data::glm_5_3_flash::moe::experts > 0 &&
               ::strix::model_data::glm_5_3_flash::moe::top_k == std::int64_t{mtp_moe_top_k},
               "GLM MoE dims are outside the shared trellis / MTP members");
 __global__ void norm(const float* x,const U16* w,float* y,unsigned rows){
-    __shared__ float s[256];unsigned r=blockIdx.x,l=threadIdx.x;float a=0;
-    for(unsigned d=l;d<4096;d+=256){float v=x[std::size_t(r)*4096+d];a=__fmaf_rn(v,v,a);}
-    float rr=inv_sqrt(lds_tree<256>(s,a)/4096+1.e-5f);
-    for(unsigned d=l;d<4096;d+=256)y[std::size_t(r)*4096+d]=(x[std::size_t(r)*4096+d]*rr)*bf16_to_float(w[d]);
+    __shared__ float squares[256];
+    ::strix::cuda::core::row_math::rms_bf16_halving_row<true>(x, w, y, 4096U, 1.e-5F, false, squares);
 }
 __global__ void embed(const U16* e,const U32* ids,float* x,unsigned rows,unsigned streams){
     auto j=std::size_t(blockIdx.x)*256+threadIdx.x;if(j>=std::size_t(rows)*streams*4096)return;
     unsigned r=j/(streams*4096),d=j%4096;x[j]=bf16_to_float(e[std::size_t(ids[r])*4096+d]);
 }
 __global__ void add(const float* a,const float* b,float* y,std::size_t n,unsigned* flag){auto j=std::size_t(blockIdx.x)*256+threadIdx.x;if(j<n){float v=a[j]+b[j];flag_if(flag,v);y[j]=v;}}
-// Router logits: the shared serial-lane route projection (src/cuda/core/route_project_serial.cuh, the one-lane
+// Router logits: the shared serial-lane route projection (src/cuda/core/router_logit_projection_serial.cuh, the one-lane
 // RouteLaneDot<RouteAccFma, 1>: each expert's ascending fmaf chain over the 4096 inputs from +0, FP16 weights
 // widened exactly; its plan stages one block row per token up to 4 rows and 64 x 64 tiles above). GLM's part is
 // this epilogue (nonfinite flag on the logit, sg = sigmoid(z), key = ordered(sg + bias)) and router_select, which
@@ -100,7 +100,7 @@ struct RouteScore{
 __global__ __launch_bounds__(288) void router_select(const float* sg,const U32* keys,U32* ids,float* rates){
     __shared__ U32 k[288];__shared__ unsigned chosen[288];__shared__ unsigned pick[8];
     const unsigned e=threadIdx.x,r=blockIdx.x;sg+=std::size_t(r)*288;keys+=std::size_t(r)*288;ids+=std::size_t(r)*8;rates+=std::size_t(r)*8;k[e]=keys[e];__syncthreads();
-    unsigned rank=0;for(unsigned j=0;j<288;++j)rank+=k[j]>k[e]||(k[j]==k[e]&&j<e);
+    const unsigned rank = ops::topk::descending_key_rank(k, 288, e, ops::topk::IndexId{});
     chosen[e]=rank<8;__syncthreads();
     if(chosen[e]){unsigned pos=0;for(unsigned j=0;j<e;++j)pos+=chosen[j];pick[pos]=e;}
     __syncthreads();if(e)return;
@@ -516,7 +516,7 @@ struct Runtime::Impl {
         else hc_pre_kernel<HcPlan><<<n,256,0,compute.s>>>(x,hc.fn,hc.base,hc.scale,F.as<float>(),mix.as<float>(),collapsed.as<float>());
         norm<<<n,256,0,compute.s>>>(collapsed.as<float>(),weight,normalized_out,n);
     }
-    void post(const float* x,const float* y,float* out,unsigned n){hc_expand_kernel<HcPlan><<<dim3(16,n),256,0,compute.s>>>(x,mix.as<float>(),y,out,flag.as<unsigned>(),0);}
+    void post(const float* x,const float* y,float* out,unsigned n){hc_residual_expand_kernel<HcPlan><<<dim3(16,n),256,0,compute.s>>>(x,mix.as<float>(),y,out,flag.as<unsigned>(),0);}
     void export_state(unsigned l,unsigned P,const StateSink& sink,strix::state::RawRows index_rows){
         ck(cudaStreamSynchronize(compute.s));unsigned bad=0;ck(cudaMemcpy(&bad,flag.p,4,cudaMemcpyDeviceToHost));need(!bad,"nonfinite prefix; abort handoff");
         auto release=Json::object();release.set("layer",int(l));release.set("state_ready_ms",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-request_start).count());releases.push(release);

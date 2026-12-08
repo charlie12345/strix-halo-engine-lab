@@ -460,6 +460,13 @@ Batch-certificate staging is a shared reserve derived from the target registry a
 MTP budget ceilings are limits, not simultaneous allocations; their sum is never charged.
 Automatic T declines target `--residency copy`, selective `--model-copy-tier` and
 `STRIX_MODEL_COPY_ALL` with a notice; preserve those requests and supply an explicit tiled route.
+For a labeled Qwen4 HIP pack, start the server with `--residency copy --q8-decode-layout planes4`
+and an explicit tiled route. In `--serve-config`, the equivalent settings are top-level
+`residency = "copy"` and `q8_decode_layout = "planes4"` under `[http]`. The server and CLI
+resolve the same model-load setting. `GET /v1/capabilities` reports `q8_decode_layout` and
+`q8_planes4_tensors`. A generation request can pin the expected layout with the optional
+`q8_decode_layout` field. A different value returns HTTP 400. Restart with the intended layout
+to change the resident bank.
 The workspace limit applies to each compiled arena. The automatic limit is bounded by the compiled
 primary-plus-tail requirement and the bytes left in both memory pools after reserving the other owners.
 Serving retains uniform logits storage and all tail owners, and charges their combined storage to
@@ -478,6 +485,20 @@ failures or the final HTTP slot count (`http_slots.slots` remains null for a bat
 Later HTTP slot admission refuses zero capacity, including explicit `--http-batch 0`, measures stack costs, reserves active peaks and
 headroom, and rechecks available memory before lazy growth; a larger shared prefill arena can
 reduce admitted slot capacity. Contexts beyond 8,192 keep the existing longer-context qualification status.
+
+The Qwen HIP tiled generation path uses the tokenized prompt length to resolve
+the same FAST prefill defaults as the CLI. The preset's qualified band for
+`qsa_budget`, `gdn_fp16_chunk` and `moe_route_bf16` includes prompts through
+8,192 tokens, even when the server allocates a larger `--context`. Route and
+writer admission still apply. The response's `strix` fields report the effective
+prefill options for that request. Prefix checkpoints carry the numerical policy
+of the prompt that produced them, including when a later request crosses the
+8,192-token boundary.
+The K-quant FP16 WMMA prompt MoE envelope follows the same rule in the other
+direction: FAST and TURBO auto-select it for prompts of at least 8,192 tokens, so
+a server whose `--context` reaches that bound loads it, and each shorter request
+runs the exact grouped chain as the CLI does for that prompt. An explicit
+`STRIX_QWEN_PROMPT_MOE_WMMA=0|1` applies to every request.
 
 The slot arithmetic is shared by every serving family (`include/strix/serve/slot_capacity.hpp`):
 a slot has retained bytes (persistent state, paid by every built slot) and an active peak

@@ -1,6 +1,8 @@
 #include "fixture.hpp"
 #include "cases.hpp"
 #include "strix/ggml_dequant.hpp"
+#include "strix/q8_decode_layout.hpp"
+#include "strix/moe/h32.hpp"
 #include "strix/ds41_formats.hpp"
 #include "strix/ds41_packed.hpp"
 #include "strix/ds41_native_fp8.hpp"
@@ -45,6 +47,7 @@ WeightView fixture(const FormatDescriptor& format,std::uint32_t seed) {
  auto width=std::uint64_t(g.block_elements),rows=std::uint64_t(1);
  if(name=="block.e4m3-e8m0.32x32") { width=32; rows=32; }
   if(format.id==mxfp8.id) { width=2*mxfp8.group_elements; rows=2; }
+ if(format.id==kQ8Planes4WeightStorage) { width=96; rows=5; }
  if(name=="nvidia.nvfp4") width=64;
  if(name.starts_with("linear.")) { width=256; rows=2; view.parameters.transform="convrot256"; }
  if(name.starts_with("exl3.")) { width=128; rows=128; view.parameters.transform="hadamard128"; }
@@ -57,6 +60,11 @@ WeightView fixture(const FormatDescriptor& format,std::uint32_t seed) {
    raw[offset]=Byte{0}; raw[offset+1]=Byte{0x3c};
    if(g.block_bytes>4) { raw[offset+2]=Byte{0}; raw[offset+3]=Byte{0}; }
   }
+ }
+ if(format.id==kQ8Planes4WeightStorage) {
+  const auto matrix=q8_decode::Matrix::from_shape(static_cast<std::uint32_t>(width),static_cast<std::uint32_t>(rows));
+  std::vector<std::uint8_t> scratch(matrix.staging_bytes());
+  q8_decode::repack_in_place(matrix,{reinterpret_cast<std::uint8_t*>(raw.data()),raw.size()},scratch,q8_decode::Layout::planes4);
  }
  if(name=="plain.f32") raw=floats(rows*width,-0.0F);
  if(name=="plain.f16" || name=="plain.bf16") raw=halves(rows*width);
@@ -98,8 +106,38 @@ bool legacy_decode(const WeightView& view,std::vector<float>& out) {
  const auto rows=view.shape.dims[0],width=view.shape.dims[1]; out.resize(rows*width);
  const auto* bytes=reinterpret_cast<const std::uint8_t*>(raw.data());
  const auto type=gguf_type(view.storage);
+ if(view.storage==kQ8Planes4WeightStorage) {
+  const auto blocks=width/32;
+  std::vector<Byte> canonical(raw.size());
+  for(std::size_t first=0;first<rows;first+=4) {
+   const auto active=std::min<std::size_t>(4,rows-first);
+   const auto base=first*blocks*34;
+   for(std::size_t row=0;row<active;++row) for(std::size_t block=0;block<blocks;++block) {
+    const auto slot=block*active+row;
+    const auto target=base+(row*blocks+block)*34;
+    std::memcpy(canonical.data()+target,raw.data()+base+32*blocks*active+2*slot,2);
+    std::memcpy(canonical.data()+target+2,raw.data()+base+32*slot,32);
+   }
+  }
+  ggml_dequant::dequantize_row(8,canonical,out);
+  return true;
+ }
  if(type!=UINT32_MAX && ggml_dequant::supported(type)) {
   ggml_dequant::dequantize_row(type,raw,out); return true;
+ }
+ if(type==moe_core::h32::gguf_type) {
+  // h32-iq4-nl-v1 oracle from the expert operand's own transform (strix/moe/h32.hpp butterfly_fragment, whole K32
+  // block in one fragment, so no lane exchange): the pack holds x = H S w, so w = S H x = S (H S)(S x). Sign flips
+  // are exact, hence the result must be bitwise the semantic decoder's S H IQ4_NL(x).
+  namespace h32=strix::moe_core::h32;
+  ggml_dequant::dequantize_row(static_cast<std::uint32_t>(ggml_dequant::Type::iq4_nl),raw,out);
+  for(std::size_t base=0;base+h32::width<=out.size();base+=h32::width) {
+   float lanes[h32::width];
+   for(unsigned j=0;j<h32::width;++j) lanes[j]=h32::sign(out[base+j],j);
+   h32::butterfly_fragment<h32::width>(lanes,0U,[](float,unsigned) { return 0.0F; });
+   for(unsigned j=0;j<h32::width;++j) out[base+j]=h32::sign(lanes[j],j);
+  }
+  return true;
  }
  if(name=="gguf.iq2_xxs") {
   for(std::size_t block=0;block<out.size()/256;++block) ds41::decode_iq2_xxs(std::span<const std::uint8_t,66>(bytes+66*block,66),std::span<float,256>(out.data()+256*block,256)); return true;

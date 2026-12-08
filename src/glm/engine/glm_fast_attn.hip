@@ -9,6 +9,7 @@
 #include "glm/engine/glm_kvshard.hpp"
 #include "glm/engine/glm_kvshard_dump.hpp"
 #include <cstdlib>
+#include "strix/levers.hpp"
 
 #include "glm/attn/glm_attn_fast.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"  // STRIX_HIP_WMMA_* and STRIX_HIP_LAUNCH: core/resident_q8_rows.hpp expands them
@@ -46,7 +47,7 @@ TB::Mat mat(const Linear& l) { return TB::Mat{l.raw.trellis, l.raw.suh, l.raw.sv
 // the trellis image. The same input rows, the same output placement as the Tier B group they replace.
 bool sp4_on(const CallCtx& c, const Linear& l) { return c.decode && c.split_cols == 0 && l.has_sp4(); }
 void sp4_launch(const float* x, unsigned width, unsigned rows, std::span<const strix::core::ResidentRowProjection> pr, hipStream_t s) {
-    const auto st = strix::core::enqueue_resident_q8_projections<4>(x, width, rows, pr, s, strix::core::LowBitArithmetic::f16_group_scale);
+    const auto st = strix::core::enqueue_resident_q8_weight_projections<4>(x, width, rows, pr, s, strix::core::LowBitArithmetic::f16_group_scale);
     if (st != hipSuccess) throw std::runtime_error("fast attention: SP4 decode launch refused (geometry or alignment)");
 }
 void sp4_one(const Linear& l, const float* x, unsigned rows, float* out, hipStream_t s) {
@@ -80,7 +81,7 @@ class FastAttn final : public AttnPath {
 public:
     FastAttn(unsigned kda_heads, unsigned mla_heads, std::uint64_t cap)
         : Hk_(kda_heads), Hm_(mla_heads), C_(kda_heads * kKdaDim), cap_(cap), kstride_(static_cast<unsigned>(cap / kKpool)) {
-        if (const char* directory = std::getenv("STRIX_GLM_KVSHARD_DUMP")) dump_directory_ = directory;
+        if (const char* directory = ::strix::levers::raw("STRIX_GLM_KVSHARD_DUMP")) dump_directory_ = directory;
         skip_query_ = strix::sparse_select::query_skip_enabled();
         constexpr std::size_t R = F::kMaxRows;
         qkv3_ = dalloc<float>(3 * R * C_);

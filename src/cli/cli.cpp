@@ -1,5 +1,6 @@
 #include "strix/cli/cli.hpp"
 #include "strix/build_info.hpp"
+#include "strix/pair/link_flags.hpp"
 #include "strix/profile/all_on.hpp"
 #include "strix/serve/prefix_mark_options.hpp"
 #include "strix/profile/loop.hpp"
@@ -19,8 +20,10 @@ constexpr std::string_view usage =
     "       strix models list [--json] | inspect MODEL [--json]\n"
     "       strix plan MODEL --context N [--devices FILE] --json\n"
     "       strix run|serve [--model] MODEL [--profile exact|fast|quality|turbo] [--loop off|N|auto] [--loop-exit off|on] [--backend hip|cuda]\n"
-    "             [--asset PATH] [--device-count N] [--concurrency N] [--placement single|replica|layers|tensor|speculation]\n"
-    "             [--kv PRECISION] [--native-profile] [--print-effective-config] [--dry-run] [-- ENGINE_ARGS]\n"
+    "             [--asset PATH] [--device-count N] [--concurrency N] [--placement FORM]\n"
+    "             (placement: single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode)\n"
+    "             [--topology FILE] [--rank R] [--placement-prompt-rows N] [--kv PRECISION] [--native-profile]\n"
+    "             [--print-effective-config] [--dry-run] [-- ENGINE_ARGS]\n"
     "             (serve also takes --host H, --port P and --prefix-cache-intermediate-limit N)\n"
     "       strix update | rollback\n";
 
@@ -72,7 +75,11 @@ profile::multi_device::Query placement_query(const Request& req) {
     profile::multi_device::Query query;
     if (req.device_count) query.devices = req.device_count;
     if (req.concurrency) query.ready_requests = req.concurrency;
+    query.prompt_rows = req.placement_prompt_rows;
     if (!req.placement.empty()) query.placement = profile::multi_device::parse_form(req.placement);
+    profile::multi_device::configure_topology(query, req.topology,
+        req.device_count ? std::optional(req.device_count) : std::nullopt, req.rank, req.args);
+    query.asset = req.asset;
     return query;
 }
 
@@ -109,16 +116,18 @@ std::string_view option(const std::vector<std::string>& args, std::string_view f
     return *(it + 1);
 }
 
-void check_route(const Route& route, const std::vector<std::string>& args) {
+void check_route(const Route& route, const std::vector<std::string>& args, std::uint32_t world) {
     if (route.pair == Route::positional) {
-        if (args.size() < 3 || (args[0] != "0" && args[0] != "1") ||
+        if (args.size() < 3 || !pair::parse_rank(args[0]) || static_cast<unsigned>(*pair::parse_rank(args[0])) >= world ||
             !value_token(args[1]) || !value_token(args[2]))
             invalid("this route requires RANK (0 or 1), TRANSPORT and OUTPUT_DIR after the model asset");
     } else if (route.pair != Route::none) {
-        if (route.pair == Route::world && option(args, "--world") != "2")
-            invalid("this pair route requires --world 2");
+        if (route.pair == Route::world && option(args, "--world") != std::to_string(world))
+            invalid("this pair route requires --world " + std::to_string(world));
         const auto rank = option(args, "--rank");
-        if (rank != "0" && rank != "1") invalid("--rank must be 0 or 1");
+        const auto parsed = pair::parse_rank(rank);
+        if (!parsed || static_cast<unsigned>(*parsed) >= world)
+            invalid(world == 2 ? "--rank must be 0 or 1" : "--rank outside the declared topology");
         (void)option(args, "--transport");
     }
     if (route.rtx_assets) {
@@ -214,6 +223,11 @@ Request parse(const std::vector<std::string>& args) {
             r.profile = profile::parse_tier(arg == "--profile" ? std::string_view(value()) : std::string_view(arg).substr(10));
         else if (launch && session::kv_precision::take(arg, value, r.kv)) {}
         else if (launch && arg == "--asset" && r.asset.empty()) r.asset = value();
+        else if (launch && arg == "--topology" && r.topology.empty()) r.topology = value();
+        else if (launch && arg == "--rank" && r.rank.empty()) {
+            r.rank = value();
+            if (!pair::parse_rank(r.rank)) invalid("--rank requires a nonnegative integer");
+        }
         else if (launch && arg == "--backend" && r.backend.empty()) {
             r.backend = value();
             if (r.backend != "hip" && r.backend != "cuda") invalid("--backend requires hip or cuda");
@@ -228,10 +242,12 @@ Request parse(const std::vector<std::string>& args) {
             r.device_count = number(value(), "--device-count", 1, 64);
         else if (launch && arg == "--concurrency" && !r.concurrency)
             r.concurrency = number(value(), "--concurrency", 1, 4096);
+        else if (launch && arg == "--placement-prompt-rows" && !r.placement_prompt_rows)
+            r.placement_prompt_rows = number(value(), "--placement-prompt-rows", 1, UINT32_MAX - 1U);
         else if (launch && arg == "--placement" && r.placement.empty()) {
             r.placement = value();
             if (!profile::multi_device::parse_form(r.placement))
-                invalid("--placement requires single, replica, layers, tensor or speculation");
+                invalid("--placement requires single, replica, layers, tensor, speculation, hybrid_ep_tp or prefill_decode");
         } else if (r.verb == Verb::plan && arg == "--devices" && r.devices.empty())
             r.devices = value();
         else if (r.verb == Verb::plan && arg == "--context" && !r.context)
@@ -247,6 +263,7 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
                 const ExecutableExists& exists, const model_description::ModelDescription* description) {
     const auto& entry = model(entries, req.model);
     const bool serving = req.verb == Verb::serve;
+    const auto placement = placement_query(req);
     bool registered = false;
     bool supported = false, installed_refusal = false, refusal_has_row = false;
     std::string refusal;
@@ -301,10 +318,20 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
             rest.emplace_back(session::kv_precision::kOption);
             rest.emplace_back(req.kv.native ? "native" : session::kv_precision::word(*req.kv.value));
         }
-        if (!req.print_effective_config) check_route(route, rest);
+        if (!req.rank.empty()) {
+            if (route.pair == Route::positional) rest.insert(rest.begin(), req.rank);
+            else rest.insert(rest.end(), {"--rank", req.rank});
+        }
+        const auto world = placement.topology ? placement.topology->size() : 2U;
+        if (!req.print_effective_config) {
+            check_route(route, rest, world);
+            if (world > 2 && route.pair != Route::none && !req.dry_run)
+                invalid("this native route executes two ranks");
+        }
         const bool hy4_rank = route.binary == "strix-hy4-rank";
         const bool hy4_shell = route.binary == "strix-serve";
-        auto query = placement_query(req);
+        auto query = placement;
+        query.asset = asset;
         const bool native_pair = hy4_rank && query.devices == 2 &&
             (!query.placement || query.placement == profile::multi_device::Form::layers ||
              query.placement == profile::multi_device::Form::tensor);
@@ -325,6 +352,7 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
                    std::ranges::find(rest, "--http-port") == rest.end()) {
             cmd.args.insert(cmd.args.end(), {"--http-port", "8080"});
         }
+        if (!req.topology.empty()) cmd.args.insert(cmd.args.end(), {"--topology", req.topology});
         if (!hy4_shell) cmd.args.insert(cmd.args.end(), rest.begin(), rest.end());
         if (native_pair) {
             cmd.args.emplace_back("--pair-expected");
@@ -337,6 +365,8 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
             if (req.native_profile) cmd.args.emplace_back("--native-profile");
             if (req.device_count) cmd.args.insert(cmd.args.end(), {"--device-count", std::to_string(req.device_count)});
             if (req.concurrency) cmd.args.insert(cmd.args.end(), {"--concurrency", std::to_string(req.concurrency)});
+            if (req.placement_prompt_rows)
+                cmd.args.insert(cmd.args.end(), {"--placement-prompt-rows", std::to_string(*req.placement_prompt_rows)});
             if (!req.placement.empty()) cmd.args.insert(cmd.args.end(), {"--placement", req.placement});
             if (req.print_effective_config) cmd.args.emplace_back("--print-effective-config");
             cmd.args.emplace_back("--");
@@ -382,12 +412,18 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
         req.args = std::move(local.args);
         if (req.backend.empty()) req.backend = std::move(local.backend);
     }
-    if (req.print_effective_config && !req.dry_run && description && req.asset.empty() &&
-        req.args.empty() && alias(entry, req.model)) {
+    auto query = placement_query(req);
+    if (query.topology && query.asset.empty()) {
+        if (!alias(entry, req.model)) query.asset = req.model;
+        else if (!req.args.empty() && value_token(req.args.front())) query.asset = req.args.front();
+    }
+    const bool n_rank_inspection = query.devices > 2;
+    if (req.print_effective_config && !req.dry_run && description &&
+        (n_rank_inspection || (req.asset.empty() && req.args.empty() && alias(entry, req.model)))) {
         if (req.native_profile) invalid("--native-profile inspection requires an engine asset");
         if (req.kv.given()) invalid("--kv inspection requires an engine asset");
         auto config = profile::resolve_model_preset(*description, req.profile, req.backend.empty() ? "hip" : req.backend,
-                                                    placement_query(req)).config;
+                                                    query).config;
         if (const auto loop = profile::loop::launch(description, req.profile, req.loop, req.loop_exit); loop.reported())
             config.set("loop", loop.json());
         out << config.dump() << '\n';

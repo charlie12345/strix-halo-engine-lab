@@ -14,7 +14,7 @@ Math (engine file:line of the shared family):
 - HC mix  tests/hip_hyper_mix_launcher_tests.hip:417-464, src/cuda/core/hc_wide_low_rank_body.inc:60-104:
   n_s = rms(W_s) * (g+1); t = down . n / hc; low = silu(t); gate = sigmoid(up . low); x = sum_s n_s*gate_s / hc;
   inj = 2 sigmoid(inject . n / hc); after the block W_s += out * inj_s. Final mix (no inject) -> lm_head.
-- PLE  (n-gram context: the token's own EOS does not cut it, an EOS predecessor does) src/ple_lookup.cpp:79-264, src/cuda/models/qwen/qwen_plemtp.cu:279-369 (dilation = ngram_size,
+- PLE  (n-gram context: the token's own EOS does not cut it, an EOS predecessor does) src/ple_embedding_lookup.cpp:79-264, src/cuda/models/qwen/qwen_plemtp.cu:279-369 (dilation = ngram_size,
   src/hip_ple_launcher.hip:1811), before layer ple's attention mix.
 - GDN  tests/hip_gdn_launcher_tests.hip:239-599 (release head order: value head j reads key head j // (v/k)).
 - attention  src/hip_indexed_attention_launcher.hip:880-1038 (q|gate per head, rotate-half RoPE on the first
@@ -76,7 +76,7 @@ def silu(x):
 
 
 class PackPle:
-    """PLE n-gram rows read from a pack's per_layer_token_embd.weight (BF16 / Q5_1 / IQ4_NL, dequantized with the
+    """PLE n-gram rows read from a pack's per_layer_token_embd.weight (BF16 / Q5_1 / Q8_0 / IQ4_NL, dequantized with the
     ggml reference formulas) in place of the release shards: the reference then sees the same table values as an
     engine run on that pack, so a logit comparison measures the forward math alone."""
 
@@ -90,12 +90,18 @@ class PackPle:
         gtype, shape, off = conv.gguf_index(path)["per_layer_token_embd.weight"]
         self.rows, self.dim = shape
         q = conv.ggml_ref_quant
-        blk = {conv.GGML_BF16: (1, 2), conv.GGML_Q5_1: (32, 24), conv.GGML_IQ4_NL: (32, 18)}
+        blk = {conv.GGML_BF16: (1, 2), conv.GGML_Q5_1: (32, 24), conv.GGML_Q8_0: (32, 34), conv.GGML_IQ4_NL: (32, 18)}
         if gtype not in blk or self.dim % blk[gtype][0]:
             raise RuntimeError("unsupported PLE table type %d / dim %d in %s" % (gtype, self.dim, path))
         self.row_bytes = self.dim // blk[gtype][0] * blk[gtype][1]
         if gtype == conv.GGML_BF16:
             self.deq = lambda raw: torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).to(F)
+        elif gtype == conv.GGML_Q8_0:  # value = int8 code x fp16 scale (exact in float32)
+            def deq(raw):
+                b = np.frombuffer(raw, np.uint8).reshape(-1, 34)
+                d = b[:, :2].copy().view(np.float16).astype(np.float32)
+                return torch.from_numpy((b[:, 2:].view(np.int8).astype(np.float32) * d).reshape(-1).copy())
+            self.deq = deq
         else:
             fn = q.dequant_q5_1 if gtype == conv.GGML_Q5_1 else q.dequant_iq4_nl
             self.deq = lambda raw: torch.from_numpy(np.asarray(fn(raw, 1, self.dim), np.float32).reshape(-1).copy())
@@ -158,7 +164,7 @@ class Model:
     # --- PLE ------------------------------------------------------------------------------------------------------
     def ple_rows(self, pos):
         # The token's own EOS does not cut its context; an EOS predecessor (or a position before the start) replaces
-        # itself and every older one (src/ple_lookup.cpp context loop).
+        # itself and every older one (src/ple_embedding_lookup.cpp context loop).
         g = self.c["ngram_size"]
         ctx = [self.tokens[pos]] + [self.tokens[pos - i] if pos - i >= 0 else self.eos for i in range(1, g)]
         for i in range(1, g):

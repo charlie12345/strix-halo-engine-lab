@@ -1,6 +1,6 @@
 // Load-time transcoding of GGUF tensors into the storage forms the RTX kernels take (see cuda_qwen_transcode.hpp).
 #include "strix/cuda/qwen_transcode.hpp"
-#include "strix/cuda/qwen_quant.cuh"
+#include "../../weight/ggml_sources.cuh"
 
 #include "../../core/dense/q8_0_encode.cuh"
 

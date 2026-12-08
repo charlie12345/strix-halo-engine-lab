@@ -12,6 +12,14 @@
 // - final norm (norms.cu norm_kernel<rms_bf16>): the same expressions with NREG = 9 (the 16-register incumbent adds +0
 //   products of zero padding to a sum that is never -0), block_sum256, BF16 gain, BF16-rounded output.
 //
+// - readout (Banks form only; mix_cuda_latency.cuh bank_softmax_tiled<true>, the launch launch_mix issues for a
+//   normalized two-bank readout of one query): thread (lane = x % 128, bank = x / 128) holds the two strided FMA
+//   chains of its bank (virtual lanes lane and lane + 128), their sum enters bank_halving_lane_zero over the bank's
+//   128 lanes, the score is scaled by 1 / sqrt(width), thread 0 runs the two-bank softmax, and every message
+//   element is fmaf(p1, bank1, fmaf(p0, bank0, 0)). The eight down blocks of a row each compute the row's message
+//   (the operand norm reads it from shared memory); block 0 also stores it in the scratch's readout plane, where
+//   the gate launch reads it. Block and thread geometry equal the tiled readout's (128 x 2 threads, x-major).
+//
 // Source policy of both kernels: OneController binds one controller's Args (the incumbent instance); SiteControllers
 // binds the independent controllers of one site (the q / k / v layer inputs of a visit, plan::Streams, streams_admit)
 // and each z slice of the grid runs the same body on its own Args. No arithmetic depends on blockIdx.z, so every
@@ -25,9 +33,9 @@ struct SiteControllers {
     __device__ __forceinline__ const core::controller_block::Args& at() const { return site.args[blockIdx.z]; }
 };
 
-template <class Source>
+template <class Source, bool Banks = false>
 __global__ void __launch_bounds__(core::controller_block::kThreads)
-controller_down_kernel(const __grid_constant__ Source source) {
+controller_output_projection_kernel(const __grid_constant__ Source source) {
     const core::controller_block::Args& a = source.at();
     namespace plan = core::controller_block;
     constexpr unsigned kWidth = kControllerWidth, kIn = 2U * kWidth;
@@ -47,11 +55,62 @@ controller_down_kernel(const __grid_constant__ Source source) {
     const unsigned row = blockIdx.y;
     const auto offset = std::size_t{row} * kWidth;
     using BankNorm = core::residual_mix::detail::BankNorm;
+    if constexpr (Banks) {
+        namespace mix = ::strix::cuda::mix::detail;
+        static_assert(plan::kThreads == 2U * mix::kPairedLanes && kWidth % mix::kLanes == 0U);
+        __shared__ float readout[kWidth];
+        __shared__ float probability[2];
+        const unsigned bank_lane = threadIdx.x % mix::kPairedLanes, bank = threadIdx.x / mix::kPairedLanes;
+        const float* const source = (bank != 0U ? a.bank1 : a.bank0) + offset;
+        const float width = static_cast<float>(a.width);
+        const float score_scale = 1.0F / sqrtf(width);
+        float dot_low = 0.0F, dot_high = 0.0F;
+#pragma unroll
+        for (unsigned k = 0; k < kControllerRegs; ++k) {
+            const unsigned i = bank_lane + k * mix::kLanes;
+            dot_low = fmaf(a.query[i], source[i], dot_low);
+            dot_high = fmaf(a.query[i + mix::kPairedLanes], source[i + mix::kPairedLanes], dot_high);
+        }
+        const float dot = mix::bank_halving_lane_zero(dot_low + dot_high, bank_lane, scratch + bank * mix::kPairedLanes);
+        if (bank_lane == 0U) probability[bank] = dot * score_scale;
+        __syncthreads();
+        if (threadIdx.x == 0U) {
+            float maximum = probability[0];
+            maximum = fmaxf(maximum, probability[1]);
+            float denominator = 0.0F;
+#pragma unroll
+            for (unsigned b = 0; b < 2U; ++b) {
+                probability[b] = expf(probability[b] - maximum);
+                denominator += probability[b];
+            }
+#pragma unroll
+            for (unsigned b = 0; b < 2U; ++b) probability[b] /= denominator;
+        }
+        __syncthreads();
+        float* const published = plan::split_rows(a).message + offset;
+#pragma unroll
+        for (unsigned k = 0; k < kControllerRegs; ++k) {
+            const unsigned i = threadIdx.x + k * plan::kThreads;
+            float value = 0.0F;
+            value = fmaf(probability[0], a.bank0[offset + i], value);
+            value = fmaf(probability[1], a.bank1[offset + i], value);
+            readout[i] = value;
+            if (blockIdx.x == 0U) published[i] = value;
+        }
+        __syncthreads();
+        // The operand norms of the message form below, the message read from shared memory.
+        ops::norm::rmsnorm_row_regs<BankNorm, plan::kThreads, false, kControllerRegs>(scratch, a.raw + offset, nullptr, nullptr, nullptr, true,
+            kWidth, a.operand_epsilon, stage, 0, ops::norm::NoStore{});
+        __syncthreads();
+        ops::norm::rmsnorm_row_regs<BankNorm, plan::kThreads, false, kControllerRegs>(scratch, readout, nullptr, nullptr, nullptr, true,
+            kWidth, a.operand_epsilon, stage + kWidth, 0, ops::norm::NoStore{});
+    } else {
     ops::norm::rmsnorm_row_regs<BankNorm, plan::kThreads, false, kControllerRegs>(scratch, a.raw + offset, nullptr, nullptr, nullptr, true,
         kWidth, a.operand_epsilon, stage, 0, ops::norm::NoStore{});
     __syncthreads();
     ops::norm::rmsnorm_row_regs<BankNorm, plan::kThreads, false, kControllerRegs>(scratch, a.message + offset, nullptr, nullptr, nullptr, true,
         kWidth, a.operand_epsilon, stage + kWidth, 0, ops::norm::NoStore{});
+    }
     __syncthreads();
     const auto state = plan::split_rows(a);
     if (blockIdx.x == 0U && threadIdx.x == 0U) state.ticket[row] = 0U;
@@ -68,7 +127,8 @@ controller_down_kernel(const __grid_constant__ Source source) {
     }
 }
 
-template <class Source>
+// Banks: the message is the readout plane of the scratch (stored by block 0 of the row's down launch).
+template <class Source, bool Banks = false>
 __global__ void __launch_bounds__(core::controller_block::kThreads)
 controller_gate_kernel(const __grid_constant__ Source source) {
     const core::controller_block::Args& a = source.at();
@@ -99,6 +159,9 @@ controller_gate_kernel(const __grid_constant__ Source source) {
             const unsigned n = o0 + static_cast<unsigned>(g) + 8U * static_cast<unsigned>(half);
             // The 8-warp sum of the other warps' +0 accumulators.
             const float f = __fadd_rn(forget[0][2 * half], 0.0F), c = __fadd_rn(gain[0][2 * half], 0.0F);
+            if constexpr (Banks)
+                controlled[n] = core::controller_mix(a.raw[offset + n], state.message[offset + n], f, c);
+            else
             controlled[n] = core::controller_mix(a.raw[offset + n], a.message[offset + n], f, c);
         }
     }

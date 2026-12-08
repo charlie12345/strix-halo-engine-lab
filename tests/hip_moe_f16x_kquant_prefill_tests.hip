@@ -9,6 +9,7 @@
 // - fail-closed admission (top_k 17, form 4, clamp with a Q8_0 down, short BF16 slot pitch).
 // Bench mode (`bench [REPS [ROWS]]`): E512 T=ROWS (default 4096; 2048 = one 8K-prompt window of the first binder) K16 H1536 I1536,
 // Q6_K and Q4_K down with clamp 10; prologue+CSR / gate-up / down ms per layer.
+// bf16-code / bf16-code-f16: same fixtures, runtime forms 68 and 3, plus per-stage timings.
 // Check mode also prints a DIGEST line per case (FNV-1a 64 of the h and raw-dot bits): equal across builds = bitwise equal.
 // Real mode (`real GGUF GATE_AT UP_AT DOWN_AT DOWN_TYPE`): one model-B MoE layer's experts read from the pack at the absolute
 // tensor offsets (synthetic BF16 rows, uniform random top-16 routes, clamp 10): windows of 16 / 512 / 2048 / 4096 rows, stage
@@ -16,6 +17,7 @@
 #include <fstream>
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
 #include "strix/moe_route_bf16.hpp"
+#include "strix/numeric/bf16_bits.hpp"
 #include "strix/q51_known_rows.hpp"
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -38,8 +40,13 @@ void check(hipError_t e, const char* what) {
 struct Buffer {
     void* base = nullptr; std::uint64_t stride = 0, bytes = 0;
     Buffer() = default;
-    Buffer(std::uint64_t rows, std::uint64_t row_bytes) : stride((row_bytes + 255U) / 256U * 256U), bytes(rows * stride + 256U) {
+    Buffer(std::uint64_t rows, std::uint64_t row_bytes, std::uint64_t tail_bytes = 256U)
+        : stride((row_bytes + 255U) / 256U * 256U), bytes(rows * stride + tail_bytes) {
         check(hipMalloc(&base, bytes), "alloc"); check(hipMemset(base, 0, bytes), "clear");
+        // hipMemset runs on the null stream and may return before it completes. The fixture stream is
+        // non-blocking, so a poison fill enqueued there could otherwise land before this zero fill and
+        // leave zero words in the guards (allin56 g26: whole row pads + the whole tail, varying per run).
+        check(hipDeviceSynchronize(), "clear done");
     }
     Buffer(const Buffer&) = delete;
     Buffer& operator=(const Buffer&) = delete;
@@ -58,9 +65,13 @@ std::uint64_t mix(std::uint64_t x) {
 __device__ std::uint64_t dmix(std::uint64_t x) {
     x ^= x >> 33U; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33U; x *= 0xc4ceb9fe1a85ec53ULL; x ^= x >> 33U; return x;
 }
+__host__ __device__ constexpr unsigned block_bytes(unsigned type) {
+    return type == 12U ? 144U : type == 13U ? 176U : 210U;
+}
+
 // Random K-quant blocks; scale words in bounded ranges (Q4_K d, dmin in [2^-12, 2^-10); Q6_K d in [2^-13, 2^-11)).
 __global__ void fill_kquant(unsigned char* w, std::uint64_t blocks, unsigned type, std::uint64_t seed) {
-    const unsigned bytes = type == 12U ? 144U : 210U;
+    const unsigned bytes = block_bytes(type);
     for (std::uint64_t b = blockIdx.x * 256ULL + threadIdx.x; b < blocks; b += 256ULL * gridDim.x) {
         unsigned char* p = w + b * bytes;
         std::uint64_t r = dmix(seed ^ (b * 0x9e3779b97f4a7c15ULL));
@@ -69,7 +80,7 @@ __global__ void fill_kquant(unsigned char* w, std::uint64_t blocks, unsigned typ
         const auto half_bits = [&](unsigned exponent) {  // FP16 with biased exponent `exponent`, random mantissa
             return static_cast<unsigned short>((exponent << 10U) | static_cast<unsigned>((r >>= 10U) & 1023U));
         };
-        if (type == 12U) {
+        if (type != 14U) {
             const unsigned short d = half_bits(3U + static_cast<unsigned>(r & 1U)), m = half_bits(3U + static_cast<unsigned>((r >> 1U) & 1U));
             p[0] = static_cast<unsigned char>(d); p[1] = static_cast<unsigned char>(d >> 8U);
             p[2] = static_cast<unsigned char>(m); p[3] = static_cast<unsigned char>(m >> 8U);
@@ -82,15 +93,17 @@ __global__ void fill_kquant(unsigned char* w, std::uint64_t blocks, unsigned typ
 float half_to_float(unsigned short h) { return static_cast<float>(std::bit_cast<_Float16>(h)); }
 float round_half(float v) { return static_cast<float>(static_cast<_Float16>(v)); }
 // One FP16 weight as the kernel decodes it (row = one output row of width k superblocks).
-float q4k_weight(const unsigned char* row, unsigned k, bool round = true) {
-    const unsigned char* b = row + (k / 256U) * 144U;
+float affine_weight(const unsigned char* row, unsigned k, unsigned type, bool round) {
+    const unsigned char* b = row + (k / 256U) * block_bytes(type);
     const unsigned g = (k % 256U) / 32U, l = k % 32U;
     const auto s = [&](unsigned i) { return static_cast<unsigned>(b[4U + i]); };
     const unsigned sc = g < 4U ? s(g) & 63U : (s(g + 4U) & 15U) | ((s(g - 4U) >> 6U) << 4U);
     const unsigned m = g < 4U ? s(g + 4U) & 63U : (s(g + 4U) >> 4U) | ((s(g) >> 6U) << 4U);
     const float d = half_to_float(static_cast<unsigned short>(b[0] | b[1] << 8U));
     const float dm = half_to_float(static_cast<unsigned short>(b[2] | b[3] << 8U));
-    const unsigned q = (static_cast<unsigned>(b[16U + 32U * (g / 2U) + l]) >> (4U * (g % 2U))) & 15U;
+    const unsigned qs = type == 12U ? 16U : 48U;
+    unsigned q = (static_cast<unsigned>(b[qs + 32U * (g / 2U) + l]) >> (4U * (g % 2U))) & 15U;
+    if (type == 13U) q |= ((static_cast<unsigned>(b[16U + l]) >> g) & 1U) << 4U;
     const float v = std::fma(d * static_cast<float>(sc), static_cast<float>(q), -(dm * static_cast<float>(m)));
     return round ? round_half(v) : v;
 }
@@ -104,12 +117,15 @@ float q6k_weight(const unsigned char* row, unsigned k, bool round = true) {  // 
     const float sc = static_cast<float>(static_cast<signed char>(b[192U + 8U * n + 2U * j + l / 16U]));
     return round ? round_half(d * sc * static_cast<float>(q)) : d * sc * static_cast<float>(q);
 }
+float weight_at(const unsigned char* row, unsigned k, unsigned type, bool round) {
+    return type == 14U ? q6k_weight(row, k, round) : affine_weight(row, k, type, round);
+}
 int f16_exponent(float peak) {
     if (!(peak > 0.0F) || !std::isfinite(peak)) return 0;
     int e; (void)std::frexp(peak, &e);
     return std::min(120, std::max(-120, 14 - e));
 }
-struct Case { const char* name; unsigned H, I, E, T, K, down; float limit, x_scale; };
+struct Case { const char* name; unsigned H, I, E, T, K, down; float limit, x_scale; unsigned gate = 12U; };
 struct RealWeights { const char* gguf; std::uint64_t gate_at, up_at, down_at; };  // one layer of the pack (absolute offsets)
 void read_file(const char* path, std::uint64_t at, std::uint64_t bytes, void* device) {
     std::ifstream f(path, std::ios::binary);
@@ -120,7 +136,13 @@ void read_file(const char* path, std::uint64_t at, std::uint64_t bytes, void* de
     if (!f) throw std::runtime_error("short read of GGUF tensor");
     check(hipMemcpy(device, host.data(), bytes, hipMemcpyHostToDevice), "upload real weights");
 }
-struct Run { std::vector<float> h, raw; unsigned tune = 0; };
+struct Run {
+    std::vector<float> h, raw;
+    float limit;
+    int form;
+    unsigned tune;
+    bool da16;
+};
 struct Fixture {
     Case c; hipStream_t stream = nullptr; a8::Request request;
     Buffer gate, up, down, input, routes, weights, codes, deltas, sums, status, output, clear, dcodes, ddeltas, dsums, rawdots, csr;
@@ -130,17 +152,17 @@ struct Fixture {
     explicit Fixture(const Case& cs, bool host_copy, const RealWeights* pack = nullptr) : c(cs) {
         check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "stream");
         request.enabled = true; request.input = a8::InputKind::bf16; request.shape = {c.H, c.I, c.E, c.K, c.T};
-        request.gate_type = request.up_type = 12U; request.swiglu_limit = c.limit;
-        gate_row = c.H / 256U * 144U; down_row = c.I / 256U * (c.down == 12U ? 144U : 210U);
+        request.gate_type = request.up_type = c.gate; request.swiglu_limit = c.limit;
+        gate_row = c.H / 256U * block_bytes(c.gate); down_row = c.I / 256U * block_bytes(c.down);
         const std::uint64_t gb = static_cast<std::uint64_t>(c.E) * c.I * (c.H / 256U), db = static_cast<std::uint64_t>(c.E) * c.H * (c.I / 256U);
-        gate = Buffer(1, gb * 144U); up = Buffer(1, gb * 144U); down = Buffer(1, db * (c.down == 12U ? 144U : 210U));
+        gate = Buffer(1, gb * block_bytes(c.gate)); up = Buffer(1, gb * block_bytes(c.gate)); down = Buffer(1, db * block_bytes(c.down));
         const std::uint64_t seed = mix(c.H * 7U + c.I * 13U + c.E * 31U + c.T + c.down);
         if (pack) {
-            read_file(pack->gguf, pack->gate_at, gb * 144U, gate.base); read_file(pack->gguf, pack->up_at, gb * 144U, up.base);
-            read_file(pack->gguf, pack->down_at, db * (c.down == 12U ? 144U : 210U), down.base);
+            read_file(pack->gguf, pack->gate_at, gb * block_bytes(c.gate), gate.base); read_file(pack->gguf, pack->up_at, gb * block_bytes(c.gate), up.base);
+            read_file(pack->gguf, pack->down_at, db * block_bytes(c.down), down.base);
         } else {
-        hipLaunchKernelGGL(fill_kquant, dim3(1024), dim3(256), 0, stream, static_cast<unsigned char*>(gate.base), gb, 12U, seed ^ 1U);
-        hipLaunchKernelGGL(fill_kquant, dim3(1024), dim3(256), 0, stream, static_cast<unsigned char*>(up.base), gb, 12U, seed ^ 2U);
+        hipLaunchKernelGGL(fill_kquant, dim3(1024), dim3(256), 0, stream, static_cast<unsigned char*>(gate.base), gb, c.gate, seed ^ 1U);
+        hipLaunchKernelGGL(fill_kquant, dim3(1024), dim3(256), 0, stream, static_cast<unsigned char*>(up.base), gb, c.gate, seed ^ 2U);
         hipLaunchKernelGGL(fill_kquant, dim3(1024), dim3(256), 0, stream, static_cast<unsigned char*>(down.base), db, c.down, seed ^ 3U);
         }
         check(hipGetLastError(), "fill");
@@ -197,12 +219,12 @@ struct Fixture {
         kr::enqueue_prefill(q, view, rows ? rows : c.T, c.H, static_cast<const unsigned char*>(gate.base), static_cast<const unsigned char*>(up.base),
             down_type ? down_type : c.down, static_cast<const unsigned char*>(down.base), stream, form);
     }
-    Run run(float limit, unsigned rows = 0U) {
+    Run run(float limit, unsigned rows = 0U, int form = 3) {
         check(hipMemsetAsync(output.base, 0xa5, output.bytes, stream), "poison h");
         check(hipMemsetAsync(rawdots.base, 0xa5, rawdots.bytes, stream), "poison raw");
-        enqueue(limit, 0U, 3, rows);
+        enqueue(limit, 0U, form, rows);
         check(hipStreamSynchronize(stream), "run");
-        Run out; out.tune = kr::prefill_last_tune(); out.h = output.read<float>(); out.raw = rawdots.read<float>();
+        Run out{output.read<float>(), rawdots.read<float>(), limit, form, kr::prefill_last_tune(), kr::prefill_da16_ran()};
         unsigned summary = 0; check(hipMemcpy(&summary, view.csr.summary, 4U, hipMemcpyDeviceToHost), "summary");
         const auto st = status.read<unsigned>();
         unsigned bad = 0; for (unsigned t = 0; t < (rows ? rows : c.T); ++t) bad |= st[t * (status.stride / 4U)];
@@ -210,10 +232,67 @@ struct Fixture {
         return out;
     }
 };
+bool compact_slots_match(Fixture& f, const Run& fp32) {
+    const auto& c = f.c;
+    const auto slots = std::uint64_t{c.K} * c.H;
+    // Include enough tail guard to contain an accidental FP32 store on the last row.
+    Buffer compact(c.T, strix::moe_route_row_bytes(c.H, c.K, true) + 32U, f.rawdots.stride);
+    check(hipMemsetAsync(compact.base, 0xa5, compact.bytes, f.stream), "poison compact slots");
+    const auto original = f.view;
+    f.view.rawdots = compact.rows<float>();
+    f.view.route_bf16 = true;
+    f.enqueue(fp32.limit, 0U, fp32.form);
+    const unsigned tune = kr::prefill_last_tune();
+    const bool da16 = kr::prefill_da16_ran();
+    check(hipStreamSynchronize(f.stream), "compact slots");
+    f.view = original;
+    const auto words = compact.read<std::uint16_t>();
+    const auto stride = compact.stride / sizeof(std::uint16_t);
+    std::uint64_t dot_mismatches = 0U, unwritten_fp32 = 0U, guard_mismatches = 0U, guard_zero = 0U;
+    long long first_guard = -1;
+    const auto guard = [&](std::uint64_t i) {
+        if (words[i] == 0xa5a5U) return;
+        if (first_guard < 0) first_guard = static_cast<long long>(i);
+        ++guard_mismatches;
+        guard_zero += words[i] == 0U;
+    };
+    for (unsigned row = 0U; row < c.T; ++row) {
+        const auto source_row = row * (f.rawdots.stride / sizeof(float));
+        for (std::uint64_t i = 0U; i < slots; ++i) {
+            const auto bits = std::bit_cast<std::uint32_t>(fp32.raw[source_row + i]);
+            const auto actual = words[row * stride + i];
+            const auto expected = strix::moe_route_bf16_bits(bits);
+            unwritten_fp32 += bits == 0xa5a5a5a5U;
+            if (actual != expected) {
+                if (dot_mismatches == 0U) {
+                    std::printf("%s first compact mismatch row %u slot %u column %u: fp32=%08x expected=%04x actual=%04x\n",
+                        c.name, row, static_cast<unsigned>(i / c.H), static_cast<unsigned>(i % c.H), bits,
+                        static_cast<unsigned>(expected), static_cast<unsigned>(actual));
+                }
+                ++dot_mismatches;
+            }
+        }
+        for (std::uint64_t i = slots; i < stride; ++i) guard(row * stride + i);
+    }
+    for (std::uint64_t i = c.T * stride; i < words.size(); ++i) guard(i);
+    // Separate verdicts: the live BF16 words (dots) and the guard words. Zero guard words point at the
+    // allocation clear; non-zero ones at a store outside the view.
+    const bool config = tune == fp32.tune && da16 == fp32.da16;
+    const bool dots_ok = config && !dot_mismatches && !unwritten_fp32;
+    const bool guards_ok = !guard_mismatches;
+    std::printf("%s %s: compact slots dots match BF16 RNE (form=%d tune=%u/%u da16=%d/%d dots=%llu unwritten_fp32=%llu)\n",
+        dots_ok ? "PASS" : "FAIL", c.name, fp32.form, fp32.tune, tune, fp32.da16, da16,
+        static_cast<unsigned long long>(dot_mismatches), static_cast<unsigned long long>(unwritten_fp32));
+    std::printf("%s %s: compact slots preserve guards (guards=%llu zero=%llu written=%llu first_word=%lld row_pitch_words=%llu rows=%u)\n",
+        guards_ok ? "PASS" : "FAIL", c.name, static_cast<unsigned long long>(guard_mismatches),
+        static_cast<unsigned long long>(guard_zero), static_cast<unsigned long long>(guard_mismatches - guard_zero),
+        first_guard, static_cast<unsigned long long>(stride), c.T);
+    return dots_ok && guards_ok;
+}
 // Sampled rows vs the host double reference; returns the number of failures.
 struct Drift { double e16 = 0.0, e32 = 0.0, n32 = 0.0; };  // squared error vs the FP16-operand / FP32-weight reference, |ref32|^2
 unsigned compare(Fixture& f, const Run& run, float limit, unsigned& clamped, unsigned& checked, unsigned rows = 0U, unsigned npick = 6U,
-    Drift* drift = nullptr) {
+    Drift* drift = nullptr, bool code = false) {
     const unsigned H = f.c.H, I = f.c.I, K = f.c.K;
     const std::uint64_t hs = f.output.stride / 4U, rs = f.rawdots.stride / 4U;
     unsigned fails = 0;
@@ -225,10 +304,10 @@ unsigned compare(Fixture& f, const Run& run, float limit, unsigned& clamped, uns
         const unsigned t = picks[pi];
         float peak = 0.0F;
         for (unsigned k = 0; k < H; ++k) peak = std::max(peak, std::fabs(std::bit_cast<float>(static_cast<std::uint32_t>(f.x[t * (f.input.stride / 2U) + k]) << 16U)));
-        const int s = f16_exponent(peak);
+        const int s = code ? 0 : f16_exponent(peak);
         for (unsigned k = 0; k < H; ++k) {
             x32[k] = std::bit_cast<float>(static_cast<std::uint32_t>(f.x[t * (f.input.stride / 2U) + k]) << 16U);
-            a[k] = round_half(static_cast<float>(x32[k]) * std::ldexp(1.0F, s));
+            a[k] = code ? static_cast<float>(x32[k]) : round_half(static_cast<float>(x32[k]) * std::ldexp(1.0F, s));
         }
         for (unsigned slot = 0; slot < K; ++slot) {
             const unsigned e = f.rt[t * (f.routes.stride / 4U) + slot];
@@ -238,9 +317,9 @@ unsigned compare(Fixture& f, const Run& run, float limit, unsigned& clamped, uns
                 const unsigned char* gr = f.hg.data() + (static_cast<std::uint64_t>(e) * I + o) * f.gate_row;
                 const unsigned char* ur = f.hu.data() + (static_cast<std::uint64_t>(e) * I + o) * f.gate_row;
                 for (unsigned k = 0; k < H; ++k) {
-                    const double wg = q4k_weight(gr, k), wu = q4k_weight(ur, k);
+                    const double wg = weight_at(gr, k, f.c.gate, !code), wu = weight_at(ur, k, f.c.gate, !code);
                     g += a[k] * wg; u += a[k] * wu; sg += std::fabs(a[k] * wg); su += std::fabs(a[k] * wu);
-                    if (drift) { g32 += x32[k] * q4k_weight(gr, k, false); u32 += x32[k] * q4k_weight(ur, k, false); }
+                    if (drift) { g32 += x32[k] * weight_at(gr, k, f.c.gate, false); u32 += x32[k] * weight_at(ur, k, f.c.gate, false); }
                 }
                 const double un = std::ldexp(1.0, -s);
                 g *= un; u *= un; sg *= un; su *= un;
@@ -263,20 +342,20 @@ unsigned compare(Fixture& f, const Run& run, float limit, unsigned& clamped, uns
             // Down over the device h, staged as the kernel does (row/slot max |h| exponent, FP16 rounding).
             float hp = 0.0F;
             for (unsigned o = 0; o < I; ++o) hp = std::max(hp, std::fabs(hdev[o]));
-            const int s2 = f16_exponent(hp);
-            for (unsigned k = 0; k < I; ++k) a2[k] = round_half(hdev[k] * std::ldexp(1.0F, s2));
+            const int s2 = code ? 0 : f16_exponent(hp);
+            for (unsigned k = 0; k < I; ++k) a2[k] = code ? strix::numeric::bf16_bits::round_bf16(hdev[k]) : round_half(hdev[k] * std::ldexp(1.0F, s2));
             const float* rdev = run.raw.data() + t * rs + static_cast<std::uint64_t>(slot) * H;
             for (unsigned o = 0; o < H; ++o) {
                 const unsigned char* dr = f.hd.data() + (static_cast<std::uint64_t>(e) * H + o) * f.down_row;
                 double sum = 0.0, mag = 0.0;
                 for (unsigned k = 0; k < I; ++k) {
-                    const double w = f.c.down == 12U ? q4k_weight(dr, k) : q6k_weight(dr, k);
+                    const double w = weight_at(dr, k, f.c.down, !code);
                     sum += a2[k] * w; mag += std::fabs(a2[k] * w);
                 }
                 const double un = std::ldexp(1.0, -s2), ref = sum * un, tol = 2e-5 * mag * un + 1e-30;
                 if (drift) {
                     double r32 = 0.0;
-                    for (unsigned k = 0; k < I; ++k) r32 += h32[k] * (f.c.down == 12U ? q4k_weight(dr, k, false) : q6k_weight(dr, k, false));
+                    for (unsigned k = 0; k < I; ++k) r32 += h32[k] * weight_at(dr, k, f.c.down, false);
                     drift->e16 += (rdev[o] - ref) * (rdev[o] - ref); drift->e32 += (rdev[o] - r32) * (rdev[o] - r32); drift->n32 += r32 * r32;
                 }
                 if (!(std::fabs(rdev[o] - ref) <= tol)) {
@@ -295,14 +374,14 @@ void hook1(void* user, hipStream_t s) {
     (void)hipEventRecord(static_cast<BenchHook*>(user)->ev[1], s);
     kr::set_prefill_stage_hook(hook2, user, 2U);
 }
-void stage_times(Fixture& f, float limit, unsigned rows, unsigned reps, double (&out)[3]) {
+void stage_times(Fixture& f, float limit, unsigned rows, unsigned reps, double (&out)[3], int form = 3) {
     BenchHook hk{};
     for (auto& e : hk.ev) check(hipEventCreate(&e), "event");
     std::vector<double> v[3];
     for (unsigned i = 0; i <= reps; ++i) {
         check(hipEventRecord(hk.ev[0], f.stream), "ev0");
         kr::set_prefill_stage_hook(hook1, &hk, 1U);
-        f.enqueue(limit, 0U, 3, rows);
+        f.enqueue(limit, 0U, form, rows);
         check(hipEventRecord(hk.ev[3], f.stream), "ev3");
         check(hipStreamSynchronize(f.stream), "timed run");
         for (unsigned j = 0; j < 3U; ++j) { float m = 0.0F; check(hipEventElapsedTime(&m, hk.ev[j], hk.ev[j + 1U]), "elapsed"); if (i) v[j].push_back(m); }
@@ -333,6 +412,77 @@ int real(const char* gguf, std::uint64_t gate_at, std::uint64_t up_at, std::uint
     }
     std::printf("%s real layer (%u failures)\n", fails == 0U ? "PASS" : "FAIL", fails);
     return fails == 0U ? 0 : 1;
+}
+int code_fixture(bool code, unsigned reps) {
+    const float limit = a8::Request{}.swiglu_limit;
+    const Case cases[]{
+        {"q4k-q4k", 512U, 512U, 3U, 24U, 2U, 12U, limit, 0.125F},
+        {"q5k-q5k", 512U, 512U, 3U, 40U, 2U, 13U, limit, 0.125F, 13U},
+        {"q4k-q6k", 512U, 512U, 3U, 72U, 2U, 14U, limit, 0.125F},
+    };
+    const int form = code ? a8::kquant_bf16_code_form : 3;
+    unsigned failures = 0U;
+    for (const auto& c : cases) {
+        Fixture f(c, true);
+        // The CPU reference below observes the plain gate/up FP32 output.
+        if (code) kr::set_prefill_da16(0);
+        Run output = f.run(limit, 0U, form);
+        unsigned clamped = 0, checked = 0;
+        Drift drift;
+        const unsigned bad = compare(f, output, limit, clamped, checked, 0U, 6U, &drift, code);
+        const auto guarded = [&](const std::vector<float>& values, const Buffer& buf, unsigned live) {
+            const auto pitch = buf.stride / sizeof(float);
+            for (std::uint64_t i = 0; i < values.size(); ++i)
+                if ((i / pitch >= c.T || i % pitch >= live) &&
+                    std::bit_cast<std::uint32_t>(values[i]) != 0xa5a5a5a5U) return false;
+            return true;
+        };
+        const bool guards = guarded(output.h, f.output, 2U * c.K * c.I) &&
+            guarded(output.raw, f.rawdots, c.K * c.H);
+        bool image_ok = true;
+        if (code) {
+            const auto pitch = f.rawdots.stride / sizeof(float);
+            kr::prefill_test_poison_da16(f.stream, c.T);
+            kr::set_prefill_da16(1);
+            const Run image = f.run(limit, 0U, form);
+            image_ok = kr::prefill_da16_ran() && image.raw.size() == output.raw.size() &&
+                std::memcmp(image.raw.data(), output.raw.data(), output.raw.size() * sizeof(float)) == 0;
+            const std::uint64_t slots = std::uint64_t{c.K} * c.H;
+            Buffer compact(c.T, strix::moe_route_row_bytes(c.H, c.K, true) + 32U);
+            check(hipMemsetAsync(compact.base, 0xa5, compact.bytes, f.stream), "poison compact code slots");
+            const auto original = f.view;
+            f.view.rawdots = compact.rows<float>();
+            f.view.route_bf16 = true;
+            f.enqueue(limit, 0U, form);
+            check(hipStreamSynchronize(f.stream), "compact code slots");
+            f.view = original;
+            image_ok &= kr::prefill_da16_ran();
+            const auto words = compact.read<std::uint16_t>();
+            const auto stride = compact.stride / sizeof(std::uint16_t);
+            for (std::size_t i = 0; i < words.size(); ++i) {
+                const auto row = i / stride, column = i % stride;
+                const auto expected = row < c.T && column < slots
+                    ? strix::moe_route_bf16_bits(std::bit_cast<std::uint32_t>(output.raw[row * pitch + column]))
+                    : 0xa5a5U;
+                image_ok &= words[i] == expected;
+            }
+            kr::set_prefill_da16(-1);
+            std::printf("%s %s: BF16 code DA16 dots bitwise; compact slots match RNE and preserve guards\n",
+                image_ok ? "PASS" : "FAIL", c.name);
+        }
+        output.raw[0] += 1e5F;
+        const bool negative = compare(f, output, limit, clamped, checked, 0U, 1U, nullptr, code) != 0U;
+        const bool declined = !code || (throws([&] { f.enqueue(limit, 8U, form); }) &&
+            throws([&] { f.enqueue(limit, 0U, form, 8U); }));
+        double ms[3]{};
+        if (reps) stage_times(f, limit, c.T, reps, ms, form);
+        std::printf("%s %s %s rows=%u ref_fail=%u guards=%u negative_detected=%u "
+            "unsupported_declined=%u rel_l2_f32=%.6g csr_ms=%.4f gate_up_ms=%.4f down_ms=%.4f\n",
+            bad == 0U && guards && negative && declined && image_ok ? "PASS" : "FAIL", code ? "bf16-code" : "f16-product", c.name,
+            c.T, bad, guards ? 1U : 0U, negative ? 1U : 0U, declined ? 1U : 0U, std::sqrt(drift.e32 / drift.n32), ms[0], ms[1], ms[2]);
+        failures += bad + (guards && negative && declined && image_ok ? 0U : 1U);
+    }
+    return failures ? 1 : 0;
 }
 int bench(unsigned reps, unsigned rows) {
     int rc = 0;
@@ -371,6 +521,8 @@ int main(int argc, char** argv) {
     try {
         const std::string mode = argc > 1 ? argv[1] : "check";
         kr::reserve_prefill_pools(6560U, 1536U);  // ceil(4096 * 16 / 10) rows of CSR capacity, rounded to 8; DA16 image for I 1536
+        if (mode == "bf16-code" || mode == "bf16-code-f16")
+            return code_fixture(mode == "bf16-code", argc > 2 ? static_cast<unsigned>(std::atoi(argv[2])) : 0U);
         if (mode == "bench")
             return bench(argc > 2 ? static_cast<unsigned>(std::atoi(argv[2])) : 10U, argc > 3 ? static_cast<unsigned>(std::atoi(argv[3])) : 4096U);
         if (mode == "real" && argc == 7)
@@ -397,31 +549,7 @@ int main(int argc, char** argv) {
             std::printf("%s %s: tune %u, %u h checked, %u clamped, %u failures\n", bad == 0U && coverage ? "PASS" : "FAIL", c.name, r.tune,
                 checked, clamped, bad);
             fails += bad + (coverage ? 0U : 1U);
-            {
-                const auto slots = std::uint64_t{c.K} * c.H;
-                Buffer compact(c.T, strix::moe_route_row_bytes(c.H, c.K, true) + 32U);
-                check(hipMemsetAsync(compact.base, 0xa5, compact.bytes, f.stream), "poison compact slots");
-                const auto original = f.view;
-                f.view.rawdots = compact.rows<float>();
-                f.view.route_bf16 = true;
-                f.enqueue(c.limit);
-                check(hipStreamSynchronize(f.stream), "compact slots");
-                f.view = original;
-                const auto words = compact.read<std::uint16_t>();
-                const auto stride = compact.stride / sizeof(std::uint16_t);
-                bool same = true;
-                for (unsigned row = 0U; row < c.T; ++row) {
-                    const auto source_row = row * (f.rawdots.stride / sizeof(float));
-                    for (std::uint64_t i = 0U; i < slots; ++i) {
-                        const auto bits = std::bit_cast<std::uint32_t>(r.raw[source_row + i]);
-                        same &= words[row * stride + i] == strix::moe_route_bf16_bits(bits);
-                    }
-                    for (std::uint64_t i = slots; i < stride; ++i) same &= words[row * stride + i] == 0xa5a5U;
-                }
-                for (std::uint64_t i = c.T * stride; i < words.size(); ++i) same &= words[i] == 0xa5a5U;
-                std::printf("%s %s: compact slots match BF16 RNE and preserve guards\n", same ? "PASS" : "FAIL", c.name);
-                fails += same ? 0U : 1U;
-            }
+            fails += compact_slots_match(f, r) ? 0U : 1U;
             {  // DA16 image down (h converted once per batch into the shared FP16 image, poisoned first) == the plain down
                // (FP32 h converted per column tile), bitwise on h and raw dots; each arm must have taken its path.
                 kr::prefill_test_poison_da16(f.stream, 6560U);

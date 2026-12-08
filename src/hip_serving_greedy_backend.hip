@@ -223,7 +223,7 @@ struct HipServingGreedyBackend::Impl {
         catalog.register_for_compiled_execution(serial, registry, &resources);
         serving_require(catalog.audit(serial, registry).missing_steps == 0,
             "serving backend native catalog coverage is incomplete");
-        launch_plan = compile_launch_plan(serial, registry);
+        launch_plan = HipLauncherCatalog::compile_resident_step(serial, registry);
         direct = std::make_unique<DirectLaunchDispatcher>(launch_plan);
         output_dispatcher = std::make_unique<GenerationOutputDispatcher>(*direct, serial);
         EagerExecutionRequest prototype;
@@ -553,8 +553,8 @@ void HipServingGreedyBackend::publish_cohort_target(const SerialGreedyTargetInpu
 }
 void HipServingGreedyBackend::poison_cohort_target() noexcept {
     impl_->broken=true; impl_->cohort_pending=false; impl_->selected_valid=false;
-    if(impl_->resources.ple_lookup && impl_->resources.ple_prefetch)
-        cancel_ple_lookup_prefetch(*impl_->resources.ple_lookup,*impl_->resources.ple_prefetch);
+    if(impl_->resources.ple_embedding_lookup && impl_->resources.ple_prefetch)
+        cancel_ple_embedding_lookup_prefetch(*impl_->resources.ple_embedding_lookup,*impl_->resources.ple_prefetch);
     // The original device is established even on a different scheduler worker.
     try { impl_->enter_worker(); } catch(...) { std::_Exit(3); }
     impl_->guard->recover_or_fail_stop();

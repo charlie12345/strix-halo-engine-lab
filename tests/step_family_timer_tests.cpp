@@ -3,6 +3,7 @@
 // family that issued them, rounds), window deltas and the receipt line, and the off switch.
 #include "strix/env_flags.hpp"
 #include "strix/serve/step_family_timer.hpp"
+#include "strix/serve/known_window_step_family.hpp"
 
 #include <array>
 #include <cstdint>
@@ -112,7 +113,29 @@ void cohort_round() {
     for (std::size_t i = 0; i < sv::kStepFamilies; ++i)
         for (std::size_t j = i + 1U; j < sv::kStepFamilies; ++j)
             CHECK(std::string(sv::step_family_names[i]) != sv::step_family_names[j]);
-    CHECK(sv::kStepFamilies < 255U);  // the packed family field is 8 bits holding family + 1
+    static_assert(sv::kStepFamilies < 255U);  // the packed family field is 8 bits holding family + 1
+}
+
+// A served cohort pass stamps the family of each known-window step mode: every mode lands on a device-work family
+// (never host / setup / copies), and the mixed layer families of a hybrid model stay apart.
+void known_window_families() {
+    using F = sv::StepFamily;
+    using M = strix::KnownWindowStepMode;
+    for (unsigned m = 0; m <= static_cast<unsigned>(M::inject_rows); ++m) {
+        const auto family = sv::known_window_step_family(static_cast<M>(m));
+        CHECK(family != F::host && family != F::setup && family != F::copies && family != F::count);
+    }
+    static_assert(sv::known_window_step_family(M::gdn_deferred_rows) == F::recurrent);
+    static_assert(sv::known_window_step_family(M::routed_expert_union) == F::moe_experts);
+    static_assert(sv::known_window_step_family(M::moe_combine_rows) == F::moe_experts);
+    static_assert(sv::known_window_step_family(M::moe_route_rows) == F::moe_route);
+    static_assert(sv::known_window_step_family(M::hyper_mix_rows) == F::mixing);
+    static_assert(sv::known_window_step_family(M::shared_rows) == F::shared_expert);
+    static_assert(sv::known_window_step_family(M::qsa_rows) == F::attn_core);
+    static_assert(sv::known_window_step_family(M::lm_head_rows) == F::head);
+    const auto line = sv::step_family_line(0, sv::StepFamilyTotals{}, 1.0, 0);
+    for (const char* name : {" recurrent_ms=", " mixing_ms=", " shared_expert_ms=", " copies_ms="})
+        CHECK(line.find(name) != std::string::npos);
 }
 
 int window_reads = 0;
@@ -158,6 +181,7 @@ int main() {
     window_line();
     cohort_round();
     window_hooks();
+    known_window_families();
     // Unset switch: off (the hooks of the serving loop return at once).
     if (!strix::envcfg::lookup_unrecorded("STRIX_STEP_FAMILY_TIMER")) CHECK(sv::step_family_timer_level() == 0U);
     sv::step_family_round_begin();

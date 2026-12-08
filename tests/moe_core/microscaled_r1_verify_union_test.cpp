@@ -1,4 +1,4 @@
-#include "moe_core/microscaled_grouped_decode.hpp"
+#include "moe_core/microscaled_expert_batch_decode.hpp"
 #include "route_replay.hpp"
 #include "verify_union_reference.hpp"
 
@@ -41,7 +41,7 @@ void require(bool ok, const char* message) {
 }
 
 void grouped_tile_capacity() {
-    namespace grouped = strix::moe_core::grouped_decode;
+    namespace grouped = strix::moe_core::expert_batch_decode;
     static_assert(grouped::slices(0U, 0U) == 0U);
     static_assert(grouped::slices(32U, 0U) == 1U);
     static_assert(grouped::slices(17U, 16U) == 2U);

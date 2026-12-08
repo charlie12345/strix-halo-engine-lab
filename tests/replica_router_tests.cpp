@@ -220,6 +220,21 @@ void status_and_request_parsing() {
     require(rc.session_key.empty() && rc.prompt_bytes.empty(), "empty request");
 }
 
+void kv_reservation() {
+    ReplicaRouter router(2);
+    std::vector<ReplicaState> states{replica(0), replica(0)};
+    states[0].capacity.kv_bytes_free = 64U;
+    states[1].capacity.kv_bytes_free = 128U;
+    const RouteRequest request{"", "", 0U, 80U};
+    require(router.place(request, states) == 1U, "placement accounts for landing KV");
+    require(router.place(request, states) == kNoReplica, "in-flight credit prevents stale capacity oversubscription");
+    router.finished(1U, request);
+    require(router.place(request, states) == 1U, "release permits retry");
+    router.finished(1U, request);
+    states[1].capacity.kv_bytes_free.reset();
+    require(router.place(request, states) == kNoReplica, "unknown capacity cannot commit a landing credit");
+}
+
 } // namespace
 
 int main() {
@@ -235,6 +250,7 @@ int main() {
         prefix_affinity();
         unhealthy_and_excluded();
         status_and_request_parsing();
+        kv_reservation();
     } catch (const std::exception& e) {
         std::cerr << "replica_router_tests: " << e.what() << "\n";
         return 1;

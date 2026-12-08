@@ -184,7 +184,7 @@ Linear prepare(strix_context ctx, const Transport& t, hipStream_t s, float* qx, 
     L.columns = t.meta.columns;
     const auto d = t.desc();
     const auto ss = sstream(s);
-    check(strix_weights_prepare(ctx, &d, &ss, &L.w), "weights_prepare");
+    check(strix_stage_resident_weights(ctx, &d, &ss, &L.w), "stage_resident_weights");
     check(hipStreamSynchronize(s), "prepare sync");
     for (std::uint32_t B = 1; B <= 8; ++B) {
         auto md = desc_for(L, qx, qy, B);

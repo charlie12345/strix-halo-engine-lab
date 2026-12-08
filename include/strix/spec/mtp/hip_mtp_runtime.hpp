@@ -1,12 +1,15 @@
 #pragma once
+#include "strix/spec/mtp/mtp_depth_policy.hpp"
+#include "strix/spec/mtp/mtp_confidence_depth.hpp"
 #include <string>
 #include <utility>
 #include <optional>
 #include "strix/spec/mtp/hip_mtp_draft_head.hpp"
+#include "strix/spec/mtp/hip_mtp_device_accept.hpp"
 #include "strix/spec/mtp/hip_mtp_resources.hpp"
 #include "strix/spec/mtp/hip_mtp_target_hidden.hpp"
-#include "strix/mtp_shared_execution_witness.hpp"
-#include "strix/qualified_mtp_forward_runtime.hpp"
+#include "strix/spec/mtp/mtp_shared_execution_witness.hpp"
+#include "strix/spec/mtp/qualified_mtp_forward_runtime.hpp"
 #include "strix/token_sampling.hpp"
 #include <array>
 #include <functional>
@@ -14,6 +17,7 @@
 #include <vector>
 
 namespace strix {
+struct HipMtpResidentDraft;
 struct HipMtpReplayRow {
     HipMtpTargetHiddenTicket hidden;
     std::uint32_t next_input_token=0;
@@ -126,13 +130,25 @@ public:
     // The same chain in phases, so that a cohort can enqueue step k of every session (each on its own
     // stream) before waiting for any: begin (false: depth 0, nothing to draft), then while launch_step()
     // and after_step() (false: the chain stops), then finish() for the drafts. Each session's launches and
-    // waits are exactly those of propose_chain.
+    // waits are exactly those of propose_chain for the adaptive policy. Fixed
+    // greedy chains feed the device slots and collect their replies at finish.
+    // An opt-in lookup prefix is borrowed until finish; its known tokens seed
+    // the unused head steps. An enabled confidence depth stops at the first
+    // head step below its threshold.
     [[nodiscard]] bool propose_chain_begin(const QualifiedMtpDraftPlan&,const ActivatedMtpDraftPlan&,
         const SerialSessionContext&,const DraftProposalStateContext&,std::uint32_t depth,float min_probability=0.0F,
-        const std::function<bool(std::span<const float>)>& keep_drafting={});
+        const std::function<bool(std::span<const float>)>& keep_drafting={},
+        std::span<const std::uint32_t> lookup_prefix={},spec::MtpConfidenceDepth confidence_depth={},spec::MtpDepthPolicy={},const spec::MtpDraftSchedule& schedule={});
     [[nodiscard]] bool propose_chain_launch_step();
     [[nodiscard]] bool propose_chain_after_step();
     [[nodiscard]] std::vector<std::uint32_t> propose_chain_finish();
+    // Called only for already-materialized proposal tokens. A hint never adds a device wait.
+    void bind_draft_token_hint(std::function<void(std::uint32_t, std::uint32_t)> hint);
+    // C1 fixed-chain handoff. The target must wait on ready before reading the
+    // draft words and fence its stream before propose_chain_finish_joined().
+    void enqueue_resident_fixed_chain();
+    [[nodiscard]] HipMtpResidentDraft propose_chain_resident();
+    [[nodiscard]] std::vector<std::uint32_t> propose_chain_finish_joined();
     // Multi-session draft batch (STRIX_MTP_DRAFT_BATCH=1, apps cohort/joint cycles): open chains of several
     // sessions run step k as ONE multi-token forward on a batch stream, each row with its own position, caches,
     // wide state, workspaces, status words and draft head reply; every row's results equal its own
@@ -185,6 +201,9 @@ public:
     [[nodiscard]] std::uint32_t read_greedy_token(const QualifiedMtpDraftPlan&,const MtpDraftCycleInput&,
         const MtpForwardExecutionResult&,std::uint32_t candidate_index) override;
 private:
+    friend class HipMtpGreedyRuntime;
+    void begin_cycle(std::uint32_t actual_pending_token,const HipMtpTargetHiddenTicket&,
+        HipMtpDeviceSeed device_seed);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

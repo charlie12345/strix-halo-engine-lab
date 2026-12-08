@@ -1,11 +1,11 @@
 // Multi-session MTP draft batch (STRIX_MTP_DRAFT_BATCH): every batched draft launcher against the one-token
 // launcher run on each row alone, bit for bit, for 1..8 rows in permuted orders (synthetic canonical-sidecar
 // weights: Q8_0 with registered Q4 copies where production reads them).
-#include "strix/hip_mtp_fast_draft.hpp"
-#include "strix/hip_mtp_input_fusion.hpp"
-#include "strix/hip_mtp_prime_rows.hpp"
-#include "strix/hip_mtp_draft_head.hpp"
-#include "strix/hip_mtp_attention.hpp"
+#include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
+#include "strix/spec/mtp/hip_mtp_input_fusion.hpp"
+#include "strix/spec/mtp/hip_mtp_prime_rows.hpp"
+#include "strix/spec/mtp/hip_mtp_draft_head.hpp"
+#include "strix/spec/mtp/hip_mtp_attention.hpp"
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "strix/levers.hpp"
 namespace {
 void require(bool x,const std::string& m){if(!x)throw std::runtime_error(m);}
 void check(hipError_t e){if(e!=hipSuccess)throw std::runtime_error(hipGetErrorString(e));}
@@ -304,26 +305,28 @@ void prime_fusion_cases(){
             }
         }
     }
-    const char* mode=std::getenv("STRIX_MTP_PRIME_PROJ_ROWS");
+    const char* mode=::strix::levers::raw("STRIX_MTP_PRIME_PROJ_ROWS");
     ok(std::string("prime-rows input fusion == one-token draft fusion per row (both roundings, 2..64 rows, permuted, rows/wave ")+
         (mode && std::string(mode)=="1"?"1":"4")+")",all);
 }
 
-// HC mix: draft split-K/lane-chain mix with and without injection.
-void hyper_cases(){
+// HC mix: draft split-K/lane-chain mix with and without injection, for every core HC geometry (hidden x 4 x rank):
+// the pinned flash-next trait (2560 x 4 x 320) and the Qwen4 trait (2048 x 4 x 256).
+template<std::uint32_t Hd,std::uint32_t R> void hyper_cases(){
     Stream st;std::mt19937 g(13);
-    constexpr std::uint32_t W=H*HC,R=320;
+    constexpr std::uint32_t W=Hd*HC;
+    const strix::HipMtpHyperGeometry geometry{Hd,HC,R};
     Device<std::uint8_t> down(static_cast<std::size_t>(R)*W/32*34),inject(static_cast<std::size_t>(HC)*W/32*34),up(static_cast<std::size_t>(W)*R/32*34);
     q8_random(down,50,-8,st.s);q8_random(inject,51,-12,st.s);q8_random(up,52,-8,st.s);
     Device<float> norm(W),inject_f32(HC*W);norm.write(random_f32(W,g,1,0.2F));
     strix::launch_hip_mtp_dequantize_q8(inject.p,HC*W,inject_f32.p,st.s);check(hipStreamSynchronize(st.s));
-    struct Row {Device<std::uint16_t> input{W},out{H},ref{H};Device<float> ws{W+R},inj{HC},inj_ref{HC};};
+    struct Row {Device<std::uint16_t> input{W},out{Hd},ref{Hd};Device<float> ws{W+R},inj{HC},inj_ref{HC};};
     constexpr std::uint32_t N=strix::hip_mtp_draft_batch_rows;
     std::vector<std::unique_ptr<Row>> rows;
     for(std::uint32_t t=0;t<N;++t){rows.push_back(std::make_unique<Row>());rows.back()->input.write(random_bf16(W,g,3));}
     bool all=true;
     for(const bool with_inject:{true,false}){
-        for(auto& r:rows) strix::enqueue_hip_mtp_hyper_mix_q8(r->input.p,norm.p,down.p,with_inject?static_cast<const void*>(inject_f32.p):nullptr,up.p,
+        for(auto& r:rows) strix::enqueue_hip_mtp_hyper_mix_q8(geometry,r->input.p,norm.p,down.p,with_inject?static_cast<const void*>(inject_f32.p):nullptr,up.p,
             r->ws.p,with_inject?r->inj_ref.p:nullptr,r->ref.p,1e-6F,true,st.s);
         check(hipStreamSynchronize(st.s));
         // The F32 workspace (normalised streams and low-rank activations) is compared too, not only the BF16 output.
@@ -332,7 +335,7 @@ void hyper_cases(){
             const auto perm=order(N,g);strix::HipMtpHyperDraftRows v{};
             for(std::uint32_t r=0;r<count;++r){auto& row=*rows[perm[r]];row.out.poison();row.inj.poison();row.ws.poison();
                 v.input[r]=row.input.p;v.output[r]=row.out.p;v.workspace[r]=row.ws.p;v.injection[r]=with_inject?row.inj.p:nullptr;}
-            strix::enqueue_hip_mtp_hyper_mix_q8_rows(v,count,norm.p,down.p,with_inject?inject_f32.p:nullptr,up.p,1e-6F,st.s);
+            strix::enqueue_hip_mtp_hyper_mix_q8_rows(geometry,v,count,norm.p,down.p,with_inject?inject_f32.p:nullptr,up.p,1e-6F,st.s);
             check(hipStreamSynchronize(st.s));
             for(std::uint32_t r=0;r<count;++r){auto& row=*rows[perm[r]];
                 where="hc inject="+std::to_string(with_inject)+" count="+std::to_string(count)+" row="+std::to_string(r)+" (out,ws,inj)";
@@ -340,13 +343,14 @@ void hyper_cases(){
                     (!with_inject || same(row.inj.read(),row.inj_ref.read()));}
         }
     }
-    ok("batched draft HC mix == one-token draft HC mix per row (output, injection, F32 workspace; with/without injection, 1..8 rows, permuted)",all);
+    ok("batched draft HC mix == one-token draft HC mix per row (hidden "+std::to_string(Hd)+", rank "+std::to_string(R)+
+        "; output, injection, F32 workspace; with/without injection, 1..8 rows, permuted)",all);
 }
 
 // Draft head: Q4 subset heads with one base set and different context rows (shared prefix + own tails), every
 // head's logits, selected token, probability and runner-up probability.
-void head_cases(bool runner_up){
-    Stream st;std::mt19937 g(runner_up?17U:19U);
+void head_cases(bool runner_up,bool q4=true){
+    Stream st;std::mt19937 g(runner_up?17U:(q4?19U:23U));
     constexpr std::uint32_t V=12000,N=strix::hip_mtp_draft_batch_rows,depth=8;
     Device<std::uint8_t> head(static_cast<std::size_t>(V)*H/32*34);q8_random(head,60,-9,st.s);
     std::vector<std::uint32_t> ids(V);std::iota(ids.begin(),ids.end(),0U);std::shuffle(ids.begin(),ids.end(),g);
@@ -355,7 +359,7 @@ void head_cases(bool runner_up){
     for(std::uint32_t t=0;t<N;++t){
         streams.push_back(std::make_unique<Stream>());
         strix::HipMtpDraftHeadConfig c;c.hidden_size=H;c.vocab_size=V;c.max_depth=depth;c.full=false;c.base_tokens=base;c.context_capacity=1024;
-        c.q4=true;c.runner_up=runner_up;
+        c.q4=q4;c.runner_up=runner_up;
         heads.push_back(std::make_unique<strix::HipMtpDraftHead>(head.p,c,streams.back()->s));
         // Context rows: heads 0 and 1 observe the same tokens (longer shared prefix), the others their own.
         std::vector<std::uint32_t> seen;std::uniform_int_distribution<std::uint32_t> pick(0,V-1);
@@ -365,7 +369,8 @@ void head_cases(bool runner_up){
     }
     std::vector<strix::HipMtpDraftHead*> all_heads;for(auto& h:heads) all_heads.push_back(h.get());
     const auto shared_all=strix::HipMtpDraftHead::shared_rows(all_heads);
-    ok(std::string("draft head shared prefix covers the base rows")+(runner_up?" (runner-up)":""),shared_all!=UINT32_MAX && shared_all>=6000U);
+    const std::string form=q4?"":" (Q8_0 rows)";
+    ok(std::string("draft head shared prefix covers the base rows")+(runner_up?" (runner-up)":"")+form,shared_all!=UINT32_MAX && shared_all>=6000U);
     std::vector<std::unique_ptr<Device<std::uint16_t>>> hidden;
     for(std::uint32_t t=0;t<N;++t){hidden.push_back(std::make_unique<Device<std::uint16_t>>(H));}
     bool all=true;
@@ -407,7 +412,7 @@ void head_cases(bool runner_up){
             std::vector<std::uint32_t> slot(3);check(hipMemcpy(slot.data(),hs[r]->device_token(0),12,hipMemcpyDeviceToHost));all=all && slot==tokens[r];
         }
     }
-    ok(std::string("batched draft head == one-token head per row (logits per step, slots, tokens, probability")+(runner_up?", runner-up":"")+", 1..8 rows)",all);
+    ok(std::string("batched draft head == one-token head per row (logits per step, slots, tokens, probability")+(runner_up?", runner-up":"")+", 1..8 rows)"+form,all);
     // Row-local fault: head 0 gets a NaN hidden row. Alone its step fails (read() throws, probability 0); in the batch
     // exactly that happens to head 0 while every other head stays exact.
     {
@@ -426,13 +431,13 @@ void head_cases(bool runner_up){
                 std::bit_cast<std::uint32_t>(heads[r]->probability(0))==std::bit_cast<std::uint32_t>(p_alone[r]) &&
                 std::bit_cast<std::uint32_t>(heads[r]->runner_up_probability(0))==std::bit_cast<std::uint32_t>(q_alone[r]);
         }
-        ok("batched draft head row-local fault: only the NaN head fails, the others stay exact",iso);
+        ok("batched draft head row-local fault: only the NaN head fails, the others stay exact"+form,iso);
     }
 }
 } // namespace
 int main(){
     try{
-        gemv_cases(false);gemv_cases(true);bf16_linear_cases();moe_cases();fusion_cases();prime_fusion_cases();hyper_cases();head_cases(false);head_cases(true);
+        gemv_cases(false);gemv_cases(true);bf16_linear_cases();moe_cases();fusion_cases();prime_fusion_cases();hyper_cases<2560U,320U>();hyper_cases<2048U,256U>();head_cases(false);head_cases(true);head_cases(false,false);head_cases(true,false);
     }catch(const std::exception& e){std::printf("FAIL exception: %s\n",e.what());return 1;}
     std::printf("%s (%d failures)\n",failures?"FAILED":"ALL PASS",failures);
     return failures?1:0;

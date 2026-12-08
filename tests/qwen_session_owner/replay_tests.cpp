@@ -19,6 +19,7 @@
 #include <thread>
 
 #define CHECK(x) do { if (!(x)) throw std::runtime_error(std::string("check: ") + #x); } while (false)
+namespace strix { struct PrefixLookupTicket; }  // the binding forwards the prepared prefix lookup opaquely
 namespace strix::decode_cli {
 namespace serve = strix::serve;
 static std::vector<std::string> events;
@@ -51,7 +52,7 @@ struct MtpServeResult : serve::GenerationStats {
     unsigned service=3;
 };
 static std::string batch_service_receipt(unsigned s) { return "\"points\":"+std::to_string(s); }
-static void add_prefill_stats(serve::GenerationStats& s) { s.engine_extra.emplace_back("prefill", "{\"identity\":17}"); }
+static void add_prefill_stats(serve::GenerationStats& s,const MtpServeResult& = {}) { s.engine_extra.emplace_back("prefill", "{\"identity\":17}"); }
 static void append_mtp_pool_receipt(serve::GenerationStats& s,const MtpServeResult&) { s.engine_extra.emplace_back("pool","11"); }
 struct MtpBatchRequest {
     std::shared_ptr<MtpConstraintRow> constraint;
@@ -60,6 +61,7 @@ struct MtpBatchRequest {
     std::uint32_t stable_prefix=0;
     std::optional<std::uint64_t> prefix_intermediate_limit;
     std::vector<std::uint32_t> message_starts;
+    std::shared_ptr<const PrefixLookupTicket> prepared_prefix{};
     std::uint64_t max_tokens=0;
     std::shared_ptr<TokenSampler> sampler;
     std::optional<bool> ngram_draft,tool_draft,ngram_peers;
@@ -189,6 +191,16 @@ struct MtpBridgeEngine {
     }
     bool failed()const{return bad;}
 };
+// Image-job helpers the production binding names (apps/hip_http_serve.hpp): this host replay serves text jobs only.
+static bool batch_embed_rows(const Options&) noexcept { return false; }
+static bool bind_batch_image_request(const Options&, const serve::GenerationJob& j, MtpBatchRequest&,
+                                     serve::NativeBatchOwner::Callbacks& callbacks) {
+    serve::GenerationStats s;s.prompt_tokens=j.prompt.size();s.error_status=400;
+    callbacks.finish(std::move(s),"unsupported or invalid request field: embeds");return false;
+}
+static serve::GenerationStats generate_named_job(MtpBridgeEngine& engine, const Options&, serve::GenerationJob& j) {
+    return engine.generate(j);
+}
 static serve::GenerationJob job(unsigned id,unsigned count=1) {
     serve::GenerationJob j;j.prompt={id};j.max_tokens=count;
     j.on_admitted=[id]{events.push_back("admitted:"+std::to_string(id));};

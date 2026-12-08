@@ -490,7 +490,7 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
     if (witness && pair_rounds) throw std::invalid_argument("TP prefill witness requires greedy decode with --draft off");
     const auto t_load = clock_type::now();
     dev::TpRank device(rank, settings.model, settings.context, strix::pair::GatherFn{&late, &LateGather::fn}, stream,
-                       speculate, plan.wide_prefill, plan.split_head);
+                       speculate, plan.wide_prefill, plan.split_head, settings.prompt_e4m3_f16);
     dev::StepClock prefill_clock;
     const bool profile_prefill = strix::env_flag_default_off("STRIX_ERNIE_PAIR_PROFILE");
     if (profile_prefill) device.profile_prefill(&prefill_clock);
@@ -711,10 +711,10 @@ int run(int argc, char** argv) {
 
     pr::resolve_settings(settings);
     const char* iu4 = strix::envcfg::text("STRIX_ERNIE_PREFILL_IU4_LAYER");
-    settings.prefill_iu4 = strix::ernie::prefill_iu4_layer(settings.product.profile, iu4 != nullptr ? iu4 : "");
-    if (settings.prefill_iu4 && (*settings.prefill_iu4 >= pr::kLayers || !strix::ernie::layer_has_moe(*settings.prefill_iu4) ||
-                                 !settings.expert_pack.empty()))
-        throw std::invalid_argument("STRIX_ERNIE_PREFILL_IU4_LAYER requires a routed checkpoint layer without a sidecar");
+    settings.prefill_iu4 = strix::ernie::prefill_iu4_layers(settings.product.profile, strix::moe_core::expert_gemm::override_from_env(),
+                                                            iu4 != nullptr ? iu4 : "");
+    if (settings.prefill_iu4.any() && !settings.expert_pack.empty())
+        throw std::invalid_argument("the W4A4 routed prefill (STRIX_MOE_EXPERT_GEMM=w4a4) requires checkpoint experts without a sidecar");
     for (const auto& c : chats)
         if (c.prompt.empty() || c.prompt.size() + generate > settings.context)
             throw std::invalid_argument("chat too long for --ctx " + std::to_string(settings.context));
@@ -729,7 +729,7 @@ int run(int argc, char** argv) {
             (settings.product.allow_pending || settings.product.find("decoded_tile")->status != strix::profile::Status::provisional);
         const pr::RankOptions options{
             .layout = layout,
-            .tensor_supported = !trace && settings.expert_pack.empty() && !settings.prefill_iu4 && !use_decoded_tile &&
+            .tensor_supported = !trace && settings.expert_pack.empty() && !settings.prefill_iu4.any() && !use_decoded_tile &&
                                 !settings.window_given && settings.window_costs.empty(),
             .wide_prefill = strix::envcfg::flag("STRIX_ERNIE_TP_PREFILL_WIDE", true),
             .channel = strix::envcfg::flag("STRIX_TP_CHANNEL", true),
@@ -738,6 +738,7 @@ int run(int argc, char** argv) {
                          (settings.draft_depth != 0U && pr::draft_mode(settings) != "off"),
             .split_head = strix::envcfg::flag("STRIX_ERNIE_TP_HEAD_SPLIT", true),
             .context = settings.context,
+            .prompt_program = pr::prompt_program(settings),
         };
         const char* tp_transport = layout == pr::RankLayout::tensor ? strix::envcfg::text("STRIX_TP_TRANSPORT") : nullptr;
         const auto t_link = clock_type::now();
@@ -747,8 +748,9 @@ int run(int argc, char** argv) {
         std::printf("rank%u pair layout=%s link_s=%.1f\n", rank, pr::rank_layout_name(plan.layout).data(),
                     ms_since(t_link) / 1000.0);
         if (plan.layout == pr::RankLayout::tensor) {
-            std::printf("rank%u pair arithmetic=checkpoint-order%s\n", rank,
-                        settings.decoded_tile ? " decoded_tile=provisional-declined" : "");
+            std::printf("rank%u pair arithmetic=checkpoint-order%s%s\n", rank,
+                        settings.decoded_tile ? " decoded_tile=provisional-declined" : "",
+                        settings.prompt_e4m3_f16 ? " prompt=e4m3-prompt-f16-v1" : "");
             return tp_run(settings, chats, generate, plan, std::move(opened), sampling_policy);
         }
         link = std::move(opened.host);

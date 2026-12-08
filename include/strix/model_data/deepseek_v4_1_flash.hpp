@@ -83,6 +83,16 @@ inline constexpr std::int64_t hc_sinkhorn_iters = 20;
 inline constexpr std::int64_t num_nextn_predict_layers = 3;
 } // namespace extras
 namespace moe {
+namespace a4_policy {
+inline constexpr std::string_view a8_layers[] = {"0:all", "39:all"};
+inline constexpr std::string_view evidence = "tools/a4_quality/README.md";
+inline constexpr std::int64_t group[] = {32, 32};
+inline constexpr std::int64_t rotation[] = {128, 128};
+inline constexpr double smooth_alpha = 0x1p-1 /* 0.5 */;
+inline constexpr std::string_view smooth_down = "off";
+inline constexpr std::string_view smooth_gate_up = "off";
+inline constexpr std::string_view weight = "mse_clip";
+} // namespace a4_policy
 inline constexpr std::string_view hidden_act = "silu";
 inline constexpr std::int64_t n_routed_experts = 384;
 inline constexpr std::int64_t n_shared_experts = 1;
@@ -102,11 +112,36 @@ inline constexpr double swiglu_limit = 0x1.4p+3 /* 10 */;
 inline constexpr std::string_view topk_method = "noaux_tc";
 } // namespace moe
 namespace multi_device {
+namespace forms {
+namespace hybrid_ep_tp {
+inline constexpr std::string_view components[] = {"moe"};
+inline constexpr std::string_view expert_partition = "expert_ids";
+inline constexpr std::string_view expert_schedule = "route-balanced";
+inline constexpr std::int64_t ranks = 2;
+inline constexpr std::string_view wire = "reference";
+} // namespace hybrid_ep_tp
+} // namespace forms
 namespace legacy_env {
 inline constexpr std::string_view STRIX_DS41_EXPERT_SLOTS = "forms.tensor.expert_partition";
 inline constexpr std::string_view STRIX_DS41_EXPERT_TP = "forms.tensor.expert_partition";
 inline constexpr std::string_view STRIX_DS41_EXPERT_TP_LAYOUT = "forms.tensor.expert_partition";
 } // namespace legacy_env
+namespace partition {
+inline constexpr std::int64_t dense_units = 1;
+inline constexpr bool drafter = true;
+inline constexpr std::string_view expert_join = "slots";
+inline constexpr std::int64_t experts = 384;
+inline constexpr std::string_view join = "reduce";
+inline constexpr std::int64_t join_bytes_per_row = 20480;
+inline constexpr std::int64_t layers = 40;
+inline constexpr std::int64_t mixer_units = 64;
+inline constexpr std::int64_t reduce_reference_world = 2;
+inline constexpr std::int64_t seam_bytes_per_row = 10240;
+inline constexpr std::int64_t top_k = 6;
+inline constexpr std::int64_t vocab_units = 129280;
+inline constexpr std::int64_t width = 5120;
+} // namespace partition
+inline constexpr std::int64_t version = 1;
 } // namespace multi_device
 inline constexpr std::string_view name = "deepseek-v4.1-flash";
 namespace presets {

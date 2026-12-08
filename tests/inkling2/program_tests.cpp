@@ -12,6 +12,7 @@
 #include "strix/exec/dry_capture.hpp"
 #include "../graph/capture_packet.hpp"
 #include "core/residual_image_pool.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -245,7 +246,7 @@ namespace grouped_view = strix::moe_core::grouped_microscaled;
 // arm is the ctest inkling2_program_host_narrow (default, no env); inkling2_program_host pins 0 (incumbent trace). With
 // CUDA bindings the ON arm needs an sm_120 device (the catalog queries the opt-in budget).
 tall::NarrowMode fixture_narrow() {
-    static const tall::NarrowMode mode = [] { return tall::narrow_mode_from(std::getenv("STRIX_MOE_CUDA_NARROW")); }();
+    static const tall::NarrowMode mode = [] { return tall::narrow_mode_from(::strix::levers::raw("STRIX_MOE_CUDA_NARROW")); }();
     return mode;
 }
 constexpr std::size_t kSm120OptinShared = 101376U;  // cudaDevAttrMaxSharedMemoryPerBlockOptin on sm_120
@@ -402,7 +403,7 @@ exec::KernelBinding bind_physical_fixture(const A& a) {
             if constexpr (std::is_same_v<A, ScreenedHeadPick>) return {"screened-head-pick", grid(a.launch.lanes)};
             if constexpr (std::is_same_v<A, grouped_rows::GatherArgs>)
                 return {"grouped-gather-r1", grid((a.width + 255U) / 256U, 256U, a.assignments)};
-            if constexpr (std::is_same_v<A, GroupedProjection>) {
+            if constexpr (std::is_same_v<A, BatchedExpertProjection>) {
                 const auto name = a.format == strix::weight::microscaled::MatrixFormat::nvfp4
                     ? "grouped-nvfp4-projection-r1" : "grouped-mxfp8-projection-r1";
                 return {name, r1_projection_grid(a.args, a.format == strix::weight::microscaled::MatrixFormat::nvfp4)};
@@ -968,8 +969,8 @@ std::uint64_t check_physical_plan(unsigned position, FixtureWeights& weights, de
     const MiniCudaStepRows buffers{embeddings, hidden, logits, partials.data(), &picked, &reply,
                                    screened ? &screen_launch : nullptr};
     exec::StepBlock descriptor{};
-    std::vector<unsigned> words(decode::GroupedDecodeScratch::word_count(kExperts, kExpertsPerToken));
-    std::vector<float> values_scratch(decode::GroupedDecodeScratch::value_count(kHiddenWidth, kExpertWidth, kExpertsPerToken));
+    std::vector<unsigned> words(decode::ExpertBatchDecodeScratch::word_count(kExperts, kExpertsPerToken));
+    std::vector<float> values_scratch(decode::ExpertBatchDecodeScratch::value_count(kHiddenWidth, kExpertWidth, kExpertsPerToken));
     std::vector<strix::moe_core::device_grouped::TileRows> descriptors(2U * kExpertsPerToken);
     auto bind_position = position;
     const auto build_recipe = [&](bool fusion, bool reject_fp32 = false, bool grouped_projections = false,
@@ -1370,9 +1371,9 @@ std::uint64_t check_physical_plan(unsigned position, FixtureWeights& weights, de
             if (narrow)
                 check(projection_grid(mini::kHiddenWidth).shared_bytes <= kSm120OptinShared,
                       "narrow form fits the opt-in shared memory");
-            const auto up = trace.kernel<decode::GroupedProjection>(projection, projection_grid(mini::kHiddenWidth));
+            const auto up = trace.kernel<decode::BatchedExpertProjection>(projection, projection_grid(mini::kHiddenWidth));
             const auto activation = trace.kernel<decode::GroupedActivation>("grouped-swiglu-r1", grid(9U, 128U, 8U));
-            const auto down = trace.kernel<decode::GroupedProjection>(projection, projection_grid(mini::kExpertWidth));
+            const auto down = trace.kernel<decode::BatchedExpertProjection>(projection, projection_grid(mini::kExpertWidth));
             const auto combine = trace.kernel<grouped_rows::CombineArgs>("grouped-combine-r1", grid(9U));
             check(gather.assignment_rows == plan.csr.rows && gather.grouped == plan.workspace.bf16 &&
                   up.format == format && down.format == format &&

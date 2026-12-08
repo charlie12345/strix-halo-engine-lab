@@ -2,7 +2,7 @@
 #include "attn_core/block_gqa_reference.hpp"
 #include "attn_core/masks.hpp"
 #include "core/bf16_reference.hpp"
-#include "core/markov_head_reference.hpp"
+#include "../../src/spec/dspark/markov_head_reference.hpp"
 
 #include <cstring>
 #include <iostream>

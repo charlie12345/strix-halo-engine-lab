@@ -30,9 +30,11 @@ enum class Route : std::uint8_t { sweep, bf16, iu4 };
 #if defined(__HIPCC__)
 #include "core/iu4a4_dense.hpp"
 #include "core/mxfp4_rows_operand.hpp"
+#include "moe_core/grouped_iu4a4_csr.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/lowprec/capability.hpp"
 
+#include <array>
 #include <span>
 
 namespace strix::moe_core::grouped_row_iu4 {
@@ -45,32 +47,80 @@ inline bool device_supported() {
            lowprec::capabilities(lowprec::device_for_gfx(device.arch)).supports(lowprec::MatrixClass::iu4);
 }
 
+// FP32 value of input k of one MXFP4 row image (17-byte blocks: E8M0 scale, 16 code bytes): the BF16 operand value the
+// decoder gives, widened. The one element decode of the requantiser source and of the streamed encoder.
+__device__ __forceinline__ float mxfp4_element(const std::uint8_t* row, unsigned k) {
+    const auto* packed = row + k / 32U * 17U;
+    const auto code = (static_cast<unsigned>(packed[1U + k % 32U / 2U]) >> (4U * (k & 1U))) & 15U;
+    const auto bits = core::Mxfp4RowsOperand::weight_bf16(code, weight::scalar_float::e8m0(packed[0]));
+    return weight::scalar_float::u2f(bits << 16U);
+}
+
+// Load-time requantiser source (dense::enqueue_requantise_source): the step search under `rule` runs here, once.
 struct Mxfp4Source {
     core::Mxfp4RowsOperand matrix;
+    i4::rot::WeightRule rule = i4::rot::WeightRule::amax;
     __device__ __forceinline__ float requantise(unsigned column, unsigned block, unsigned outputs, std::uint8_t* dst) const {
-        const auto value = [&](unsigned i) {
-            const unsigned k = block * i4::rot::kBlock + i;
-            const auto* packed = matrix.rows + std::size_t{column} * matrix.row_bytes + k / 32U * 17U;
-            const auto code = (static_cast<unsigned>(packed[1U + k % 32U / 2U]) >> (4U * (k & 1U))) & 15U;
-            const auto bits = core::Mxfp4RowsOperand::weight_bf16(code, weight::scalar_float::e8m0(packed[0]));
-            return weight::scalar_float::u2f(bits << 16U);
-        };
-        return i4::rot::requantise_values(value, block, column, outputs, dst);
+        const std::uint8_t* row = matrix.rows + std::size_t{column} * matrix.row_bytes;
+        const auto value = [&](unsigned i) { return mxfp4_element(row, block * i4::rot::kBlock + i); };
+        return i4::rot::requantise_values(value, block, column, outputs, dst, rule);
     }
 };
 
-inline hipError_t prepare_mxfp4(i4::ExpertImage image, std::span<const std::uint8_t* const> experts,
-                                unsigned inputs, unsigned outputs, hipStream_t stream) {
-    if (!supported(inputs, outputs) || !image.codes || !image.steps || experts.size() != image.experts ||
-        image.code_bytes != i4::image_code_bytes(inputs, outputs) || image.step_floats != i4::image_step_floats(inputs, outputs))
-        return hipErrorInvalidValue;
+// Per-pass encoder source (grouped_iu4a4_csr::hip::enqueue_stream_matrix): column(e, col, b) = a functor f(i) = input
+// b * 128 + i of row `col` of expert e (one output per row; no pairing, no folds), the same element decode as
+// Mxfp4Source. experts: device table of the experts' row images.
+struct Mxfp4StreamSource {
+    struct Column {
+        const std::uint8_t* row;
+        unsigned base;
+        __device__ __forceinline__ float operator()(unsigned i) const { return mxfp4_element(row, base + i); }
+    };
+    const std::uint8_t* const* experts;
+    std::size_t row_bytes;
+    __device__ __forceinline__ Column column(unsigned e, unsigned col, unsigned b) const {
+        return {experts[e] + std::size_t{col} * row_bytes, b * i4::rot::kBlock};
+    }
+};
+
+// Layer scratch of the streamed image: the codes of the projections (gate, up, down), 256-byte aligned each. down = false:
+// gate and up only.
+struct StreamScratch {
+    std::array<std::size_t, 3> offset{};
+    std::size_t bytes = 0;
+};
+[[nodiscard]] constexpr StreamScratch stream_scratch(unsigned experts, unsigned latent, unsigned width, bool down) {
+    StreamScratch l{};
+    for (unsigned m = 0; m < (down ? 3U : 2U); ++m) {
+        l.offset[m] = l.bytes;
+        l.bytes += i4::align256(experts * i4::image_code_bytes(m == 2U ? width : latent, m == 2U ? latent : width));
+    }
+    return l;
+}
+
+// Load time: the resident step table of one projection (steps: experts * image_step_floats(inputs, outputs) floats) from
+// the checkpoint experts under the policy's weight rule. The codes the requantiser writes go to `codes` (a throwaway
+// region of the layer scratch, experts * image_code_bytes); the per-pass encode below reproduces them bitwise.
+inline hipError_t prepare_steps_mxfp4(std::uint8_t* codes, float* steps, std::span<const std::uint8_t* const> experts,
+                                      unsigned inputs, unsigned outputs, i4::rot::WeightRule rule, hipStream_t stream) {
+    if (!supported(inputs, outputs) || !codes || !steps) return hipErrorInvalidValue;
+    const auto cb = i4::image_code_bytes(inputs, outputs);
+    const auto sf = i4::image_step_floats(inputs, outputs);
     for (std::size_t e = 0; e < experts.size(); ++e) {
-        const Mxfp4Source source{{experts[e], core::Mxfp4RowsOperand::row_image_bytes(inputs)}};
-        dense::enqueue_requantise_source(source, inputs, outputs, image.codes + e * image.code_bytes,
-                                        image.steps + e * image.step_floats, stream);
+        const Mxfp4Source source{{experts[e], core::Mxfp4RowsOperand::row_image_bytes(inputs)}, rule};
+        dense::enqueue_requantise_source(source, inputs, outputs, codes + e * cb, steps + e * sf, stream);
         if (const auto status = hipGetLastError(); status != hipSuccess) return status;
     }
     return hipSuccess;
+}
+
+// Per pass: the 4-bit codes of one projection, encoded at its resident steps into `codes` (experts * image_code_bytes).
+// table: device table of the experts' row images.
+inline hipError_t stream_codes_mxfp4(std::uint8_t* codes, const float* steps, const std::uint8_t* const* table, unsigned experts,
+                                     unsigned inputs, unsigned outputs, hipStream_t stream) {
+    if (!supported(inputs, outputs) || !table) return hipErrorInvalidValue;
+    return grouped_iu4a4_csr::hip::enqueue_stream_matrix(
+        Mxfp4StreamSource{table, core::Mxfp4RowsOperand::row_image_bytes(inputs)}, experts, inputs, outputs, codes, steps, stream);
 }
 
 struct Projection {

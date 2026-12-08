@@ -1,7 +1,7 @@
-#include "strix/cost_table_cache.hpp"
-#include "strix/mtp_cost_table_session.hpp"
-#include "strix/mtp_window_controller.hpp"
-#include "strix/spec/verify_cost_table.hpp"
+#include "strix/spec/cost/cost_table_cache.hpp"
+#include "strix/spec/mtp/mtp_cost_table_session.hpp"
+#include "strix/spec/mtp/mtp_window_controller.hpp"
+#include "strix/spec/cost/verify_cost_table.hpp"
 
 #include <array>
 #include <cmath>

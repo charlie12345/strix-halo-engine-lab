@@ -86,6 +86,26 @@ struct PrefillGroupFacts {
     return nullptr;
 }
 
+// The tensor images a grouped prompt pass reads. A group call's height is the members' summed rows, so every image a
+// prompt pass reads must give a row the same bits at each height up to the pass rows. A fixed head takes one route
+// and one arithmetic at every height (ResidentHeadPolicy::fixed_int8, the wide verify identity's head contract); an
+// attention image whose policy keeps BF16 prompt rows (ResidentAttentionWeightPolicy::use_tensor) is never read by a
+// prompt pass. Every other bound image needs its own height-invariance proof.
+struct PromptGroupTensorImages {
+    bool head_bound = false;
+    bool head_fixed = false;
+    bool head_rows_invariant = false;
+    bool attention_bound = false;
+    bool attention_prompt_bf16 = false;
+    bool attention_rows_invariant = false;
+};
+
+[[nodiscard]] constexpr bool prompt_group_tensor_rows_invariant(const PromptGroupTensorImages& images) noexcept {
+    const bool head = !images.head_bound || images.head_fixed || images.head_rows_invariant;
+    const bool attention = !images.attention_bound || images.attention_prompt_bf16 || images.attention_rows_invariant;
+    return head && attention;
+}
+
 template<class Env>
 [[nodiscard]] bool group_taps_refused(bool fallback, const char* bound_setting, Env env) {
     const char* generic = env("STRIX_SERVE_GROUP_TAPS_REFUSE");
@@ -178,10 +198,8 @@ struct PrefillGroupCapacity {
     std::uint32_t rejected_class_mask = 0;
     const char* reason = "eligible-routes-only";
     bool fast = false;  // the owner runs non-exact levers (a FAST profile): see qualify_fast
-    // Sub-passes one group work may run (default 1: the group is one pass). With passes > 1 the scheduler offers a group
-    // up to passes x one slice unit of rows while no lane decodes (a burst of waiting prompts then starts decoding
-    // together); beside a decoding lane the group stays within one slice unit (and the priced gap). The owner splits the
-    // members into its sub-passes; `rows` still bounds the whole group.
+    // Sub-passes the executor can run for one admitted group. The scheduler accounts for the decode gap and
+    // requested budget. The owner splits the members into sub-passes; `rows` still bounds the whole group.
     std::uint32_t passes = 1;
     // Scheduling window for a burst. The executor may split it into multiple passes.
     std::uint32_t burst_rows = 0;
@@ -230,6 +248,12 @@ struct PrefillGroupCapacity {
         if (burst_requires_group_request)
             capacity.burst_rows = requested_grouping ? std::min(capacity.burst_rows, policy_rows) : 0U;
         return capacity;
+    }
+
+    // An unpriced decoding group with several admitted passes can use their physical row budget.
+    // The usual single-pass path still shares one scheduler slice with decode.
+    [[nodiscard]] constexpr std::uint64_t decoding_group_rows(std::uint64_t slice, std::uint32_t requested) const noexcept {
+        return std::min<std::uint64_t>(requested, passes > 1U ? rows : std::min(rows, slice));
     }
 
     [[nodiscard]] constexpr PrefillGroupCapacity single_pass() const noexcept {
@@ -442,9 +466,10 @@ inline void report_serial_prefill_group(const PrefillGroupPolicy& policy, std::u
 // FAST qualification of a family's group pass (the identity fixture "every member of a FAST group == its solo FAST run",
 // logits and state on every rank, passed on the family's nodes = fast_qualified). Until then a FAST capacity groups only
 // under an explicit STRIX_SERVE_PREFILL_GROUP=auto and otherwise reports pending-group-fast-identity; an explicit 0 always
-// wins. Exact capacities are unchanged.
+// wins. Exact capacities are unchanged. A capacity whose own arms are still pending (group_requires_request) is
+// unqualified whatever the family's value, as in for_schedule.
 [[nodiscard]] inline PrefillGroupCapacity qualify_fast(PrefillGroupCapacity cap, const PrefillGroupPolicy& policy, bool fast_qualified) noexcept {
-    return cap.qualify_fast(policy.explicit_mode, fast_qualified);
+    return cap.qualify_fast(policy.explicit_mode, fast_qualified && !cap.group_requires_request);
 }
 // Accumulates one pass without changing any member's solo row count or route. Owners with already
 // sliced prompts can use the same fit rule while walking their chosen admission order.

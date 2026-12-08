@@ -153,16 +153,20 @@ struct DirectPageCache::Impl {
     std::exception_ptr error;
     bool stopping = false, uring = false, emulated = false;
     const bool credit_only;
+    const unsigned max_inflight;
     int fallback = 0;
     DirectStats counters;
 #if defined(__linux__)
     std::unique_ptr<Ring> ring;
 #endif
 
-    Impl(int owned_fd, std::uint64_t size, std::uint64_t p, std::uint64_t cap, Read seam, TestRing test, bool verify_only)
-        : fd{owned_fd}, bytes(size), page(p), capacity(cap), read(std::move(seam)), credit_only(verify_only) {
+    Impl(int owned_fd, std::uint64_t size, std::uint64_t p, std::uint64_t cap, Read seam, TestRing test, bool verify_only,
+        unsigned inflight_limit)
+        : fd{owned_fd}, bytes(size), page(p), capacity(cap), read(std::move(seam)), credit_only(verify_only),
+          max_inflight(inflight_limit) {
         if (page != 4096 || !bytes || capacity < page || capacity % page ||
-            capacity > std::numeric_limits<std::size_t>::max() || bytes > static_cast<std::uint64_t>(INT64_MAX))
+            capacity > std::numeric_limits<std::size_t>::max() || bytes > static_cast<std::uint64_t>(INT64_MAX) ||
+            !max_inflight || max_inflight > queue_depth)
             throw std::invalid_argument("PLE O_DIRECT: invalid 4 KiB reader geometry");
 #if defined(__linux__)
         const bool synthetic = static_cast<bool>(read);
@@ -244,7 +248,8 @@ struct DirectPageCache::Impl {
         if (credit_only) return;
         try {
             if (uring) pool.emplace_back([this] { ring_worker(); });
-            else for (std::size_t i = 0; i < workers; ++i) pool.emplace_back([this] { worker(); });
+            else for (std::size_t i = 0; i < std::min(workers, static_cast<std::size_t>(max_inflight)); ++i)
+                pool.emplace_back([this] { worker(); });
         } catch (...) { stop(); throw; }
     }
     ~Impl() { stop(); }
@@ -346,7 +351,7 @@ struct DirectPageCache::Impl {
                         wake.wait(lock, [&] { return stopping || available(); });
                         if (!available()) return;
                     }
-                    while (available() && inflight_count < queue_depth) {
+                    while (available() && inflight_count < max_inflight) {
                         auto job = take();
                         while (inflight[next]) next = (next + 1U) % queue_depth;
                         const auto tag = next;
@@ -446,8 +451,9 @@ struct DirectPageCache::Impl {
     }
 };
 
-DirectPageCache::DirectPageCache(int fd, std::uint64_t bytes, std::uint64_t page, std::uint64_t cap, Read read, TestRing test, bool credit_only)
-    : impl_(std::make_shared<Impl>(fd, bytes, page, cap, std::move(read), test, credit_only)) {}
+DirectPageCache::DirectPageCache(int fd, std::uint64_t bytes, std::uint64_t page, std::uint64_t cap, Read read, TestRing test,
+    bool credit_only, unsigned max_inflight)
+    : impl_(std::make_shared<Impl>(fd, bytes, page, cap, std::move(read), test, credit_only, max_inflight)) {}
 DirectPageCache::~DirectPageCache() = default;
 const char* DirectPageCache::reader() const noexcept { return impl_->uring ? (impl_->emulated ? "io_uring-test" : "io_uring") : "pread-pool"; }
 int DirectPageCache::fallback_errno() const noexcept { return impl_->fallback; }

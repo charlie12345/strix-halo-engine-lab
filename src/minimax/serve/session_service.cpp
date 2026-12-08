@@ -6,9 +6,10 @@
 #include "minimax/engine/mm_defaults.hpp"
 #include "strix/deploy/minimax_layercut.hpp"
 #include "strix/serve/session_api.hpp"
-#include "strix/session/speculation_default.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
 #include <charconv>
 #include "strix/cli/registry_root.hpp"
+#include "strix/levers.hpp"
 
 #include <filesystem>
 #include <iostream>
@@ -255,8 +256,8 @@ ServePreparation prepare_serve(const std::vector<std::string>& arguments) {
         if (no_mtp || strix::session::speculation_environment_requested_off()) dspark_mode_value = "off";
         if (opt.rank > 1) throw std::invalid_argument("--rank: 0 or 1");
         if (opt.capacity == 0 || opt.max_rows == 0) throw std::invalid_argument("capacity and max-rows must be positive");
-        const auto dspark_prior = ds::parse_prior(dspark_prior_value.empty() ? std::getenv("STRIX_MM_DSPARK_PRIOR") : dspark_prior_value.c_str());
-        const char* const env_mode = std::getenv("STRIX_MM_SERVE_DSPARK");
+        const auto dspark_prior = ds::parse_prior(dspark_prior_value.empty() ? ::strix::levers::raw("STRIX_MM_DSPARK_PRIOR") : dspark_prior_value.c_str());
+        const char* const env_mode = ::strix::levers::raw("STRIX_MM_SERVE_DSPARK");
         const auto dspark_mode = ds::parse_mode(dspark_mode_value.empty() ? (env_mode ? env_mode : "auto") : dspark_mode_value);
         if (check_child_layers == 0 || (check_child_layers != ~0U && check_child_layers >= 60))
             throw std::invalid_argument("--resume-check-child-layers: 1..59");
@@ -303,12 +304,12 @@ ServePreparation prepare_serve(const std::vector<std::string>& arguments) {
             if (spec.profile != "auto" && spec.profile != "default")
                 throw std::invalid_argument("MiniMax deployment profile pin unavailable in this build");
             if (!dspark_dir.empty()) throw std::invalid_argument("deployment DSpark peak sizing unavailable; disable DSpark");
-            const auto* session_cache = std::getenv("STRIX_SESSION_CACHE");
+            const auto* session_cache = ::strix::levers::raw("STRIX_SESSION_CACHE");
             if (!session_cache || (std::string_view(session_cache) != "0" && std::string_view(session_cache) != "off") ||
                 !session_options.load.empty() || !session_options.save.empty() || !session_options.prompt.empty())
                 throw std::invalid_argument("deployment session-cache peak sizing unavailable; use --session-cache off and no session restore/save");
             std::uint64_t scratch_extra = 0;
-            if (const auto* cap = std::getenv("STRIX_MM_PF_MSA_SCRATCH_MB")) {
+            if (const auto* cap = ::strix::levers::raw("STRIX_MM_PF_MSA_SCRATCH_MB")) {
                 std::size_t end = 0; const auto mb = std::stoull(cap,&end);
                 if (end != std::string_view(cap).size() || mb < 64 || mb > 8192)
                     throw std::invalid_argument("deployment invalid MSA scratch cap");

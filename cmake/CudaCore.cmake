@@ -94,6 +94,9 @@ if(MSVC)
     target_compile_options(strix_qwen35_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
 endif()
 include(${CMAKE_CURRENT_LIST_DIR}/StrixStateCache.cmake)  # strix_state_cache in the CUDA-core-only configuration too
+# strix_session target (not a raw -lstrix_session) in the CUDA-core-only configuration too; include_guard(GLOBAL)
+# makes this a no-op in the full build, which includes it earlier.
+include(${CMAKE_CURRENT_LIST_DIR}/StrixSession.cmake)
 add_executable(strix-cuda-qwen35-decode ${_cc_root}/apps/cuda_qwen35_decode_main.cu)
 target_link_libraries(strix-cuda-qwen35-decode PRIVATE strix_qwen35_cuda strix_device strix_spec strix_state_cache)  # promotion_scope.hpp: pack content identity
 target_compile_options(strix-cuda-qwen35-decode PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false>)
@@ -108,7 +111,8 @@ add_executable(strix-cuda-qwen35-cohort ${_cc_root}/apps/cuda_qwen35_cohort_main
     ${_cc_root}/src/serve/conversation_keep.cpp ${_cc_root}/src/serve/prefix_directory.cpp
     ${_cc_root}/src/token_sampling.cpp ${_cc_root}/src/spec/verify/speculation_rng.cpp
     ${_cc_root}/src/spec/verify/mtp_selection_transaction.cpp)  # shared window selection (sampled/constrained lanes)
-target_link_libraries(strix-cuda-qwen35-cohort PRIVATE strix_qwen35_cuda strix_spec strix_state_cache)
+target_link_libraries(strix-cuda-qwen35-cohort PRIVATE strix_qwen35_cuda strix_spec strix_state_cache
+    strix_session)  # cohort_decode retains named state through session::NamedStateCache
 if(MSVC)
     target_compile_options(strix-cuda-qwen35-cohort PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
 endif()
@@ -249,7 +253,9 @@ add_executable(gguf_pack_writer_test ${_cc_root}/tests/gguf_pack_writer_test.cpp
 target_include_directories(gguf_pack_writer_test PRIVATE ${_cc_root}/include)
 
 if(MSVC)
-    set(_cc_mini_warnings -Xcompiler=/W4)
+    # The host pass keeps the root MSVC exemptions of CXX targets (CMakeLists.txt: C4702 after inlined constant
+    # branches, conversions enforced by the GCC -Werror build); every other /W4 warning stays an error.
+    set(_cc_mini_warnings -Xcompiler=/W4,/wd4068,/wd4324,/wd4702,/wd4244,/wd4267,/wd4389,/wd4459)
     set(_cc_mini_host_werror -Xcompiler=/WX)
 else()
     # nvcc emits GNU line markers in its generated host C++; -Wpedantic rejects that output.
@@ -329,6 +335,9 @@ if(BUILD_TESTING)
         if(MSVC)
             target_compile_options(strix-cuda-grouped-w4a4-small-m-test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
         endif()
+        add_test(NAME strix-cuda-mxfp8-gate-quantize-test COMMAND strix-cuda-grouped-w4a4-small-m-test --fused-only)
+        set_tests_properties(strix-cuda-mxfp8-gate-quantize-test PROPERTIES LABELS "gpu;cuda;moe;exactness"
+            ENVIRONMENT "STRIX_CUDA_MOE_MXFP8_GATE_QUANTIZE=1" SKIP_RETURN_CODE 77 TIMEOUT 120)
         # Device vs host expert tile plan (moeport D): build kernel bytes == expert_tile_plan::build_host. Skip = 77.
         add_executable(strix-cuda-expert-tile-plan-test ${_cc_root}/tests/moe_core/expert_tile_plan_cuda.cu)
         target_include_directories(strix-cuda-expert-tile-plan-test PRIVATE ${_cc_root}/src ${_cc_root}/include)
@@ -374,7 +383,7 @@ if(BUILD_TESTING)
     target_include_directories(strix-cuda-kv-pack-variants-test PRIVATE ${_cc_root}/include ${_cc_root}/src)
     target_compile_options(strix-cuda-kv-pack-variants-test PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false>)
-    foreach(_lp_case lowprec-gemm kv-q-read kv-q-resident row-weight kv-nvfp4-decode w6-post-scale)
+    foreach(_lp_case lowprec-gemm kv-q-read kv-q-resident row-weight row-weight-mma kv-nvfp4-decode w6-post-scale)
         if(_lp_case STREQUAL "lowprec-gemm")
             set(_lp_src ${_cc_root}/tests/cuda_lowprec_tests.cu)
         elseif(_lp_case STREQUAL "kv-q-read")
@@ -386,6 +395,9 @@ if(BUILD_TESTING)
         elseif(_lp_case STREQUAL "w6-post-scale")
             # W6 q6p32 pre (EXACT) vs post-scale against FP64; sm_120 only (skip = 77). --bench is for tk_runner tickets.
             set(_lp_src ${_cc_root}/tests/cuda_core/w6_post_scale_cuda.cu)
+        elseif(_lp_case STREQUAL "row-weight-mma")
+            # Row-band W8A8 tensor-core body: quantiser bytes, FP64 host reference, bits vs the staged tile; sm_120 only.
+            set(_lp_src ${_cc_root}/tests/cuda_core/row_weight_mma_cuda.cu)
         else()
             set(_lp_src ${_cc_root}/tests/cuda_core/row_weight_cuda.cu)
         endif()
@@ -410,6 +422,13 @@ if(BUILD_TESTING)
         endif()
         add_test(NAME strix-cuda-${_lp_case}-test COMMAND strix-cuda-${_lp_case}-test)
         set_tests_properties(strix-cuda-${_lp_case}-test PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;cuda;lowprec;exactness")
+        if(_lp_case STREQUAL "row-weight")
+            # The packed INT8 candidate screen through the five screened-head stages (the bench runs the same path
+            # at the 200058 x 2304 head shape).
+            add_test(NAME strix-cuda-row-weight-packed-head-test COMMAND strix-cuda-${_lp_case}-test --packed-head)
+            set_tests_properties(strix-cuda-row-weight-packed-head-test PROPERTIES SKIP_RETURN_CODE 77
+                LABELS "gpu;cuda;lowprec;exactness")
+        endif()
     endforeach()
 endif()
 if(BUILD_TESTING)

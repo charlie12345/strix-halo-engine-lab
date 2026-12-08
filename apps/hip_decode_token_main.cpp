@@ -1,4 +1,7 @@
 #include "strix/lowprec/capability.hpp"
+#include "strix/profile/decline.hpp"
+#include "strix/q4k_a8_runtime.hpp"
+#include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/qwen/prefill_allocation.hpp"
 #include "strix/qwen_fused_rows.hpp"
 #include "strix/qwen_weight_packs.hpp"
@@ -11,7 +14,9 @@
 #include "strix/weight/admission.hpp"
 #include "strix/device/hip_gate.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/qpf2k_defaults.hpp"
 #include "../src/core/chunk_contract.hpp"
+#include "../src/hip_hc_geometries.hpp"
 #include "qwen_pair_transport.hpp"
 #include "strix/qwen_prefill_pair.hpp"
 #include "strix/qwen_prefill_stages.hpp"
@@ -23,10 +28,10 @@
 #include "strix/power/sampler.hpp"
 #include "strix/route_receipt.hpp"
 #include "strix/device_profile.hpp"
-#include "strix/mtp_cost_table_session.hpp"
-#include "strix/mtp_forward_payload.hpp"
+#include "strix/spec/mtp/mtp_cost_table_session.hpp"
+#include "strix/spec/mtp/mtp_forward_payload.hpp"
 #include "http_slot_capacity.hpp"
-#include "strix/hip_mtp_native_validation.hpp"
+#include "strix/spec/mtp/hip_mtp_native_validation.hpp"
 #include "qwen_prefill_plan.hpp"
 #include "qwen_deploy_provider.hpp"
 #include "qwen_model_description_hook.hpp"
@@ -59,7 +64,7 @@
 #include "strix/hip_gdn_islands.hpp"
 #include "strix/hip_known_prefix_window.hpp"
 #include "strix/hip_known_prompt_backend.hpp"
-#include "strix/hip_prompt_lookup_runtime.hpp"
+#include "strix/qwen35/lookup/hip_prompt_lookup_runtime.hpp"
 #include "strix/hip_serving_greedy_backend.hpp"
 #include "strix/hip_serving_cohort.hpp"
 #include "strix/hip_serving_prefix_cache.hpp"
@@ -73,6 +78,7 @@
 #include "strix/offline_compile_provenance.hpp"
 #include "offline_tuning_build_context.hpp"
 #include "strix/hip_model_residency.hpp"
+#include "strix/qwen/q8_planes4.hpp"
 #include "strix/hip_qwen_moe_prepared.hpp"
 #include "strix/linux_uma_observation.hpp"
 #include "strix/hip_event_queue_trace.hpp"
@@ -86,8 +92,10 @@
 #include "strix/model_manifest.hpp"
 #include "strix/wave_router_contract.hpp"
 #include "strix/model_tensor_index.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
+#include "strix/ple_paged.hpp"
 #include "strix/ple_serve_policy.hpp"
+#include "strix/levers.hpp"
 #if defined(__linux__)
 #include <sys/mman.h>
 #include <unistd.h>
@@ -110,19 +118,22 @@
 #include "strix/moe_q4k_a8_contract.hpp"
 #include "hip_decode_experiment.hpp"
 #include "hip_decode_options.hpp"
+#include "hip_qwen_resident_dispatch.hpp"
+#include "qwen_resident_binding.hpp"
+#include "strix/qwen_resident_decode.hpp"
 #include "bitcalc_measurement.hpp"
 #include "hip_mtp_decode_bridge.hpp"
 #include "hip_http_serve.hpp"
 #include "hip_prefix_state_cache.hpp"
-#include "strix/mtp_step_logits_digest.hpp"
+#include "strix/spec/mtp/mtp_step_logits_digest.hpp"
 #include "qwen_cache_family_contract.hpp"
 #include "hip_mtp_cohort_bridge.hpp"
 #include "hip_mtp_cohort_tiled.hpp"
 #if defined(STRIX_MTP_MODEL_QUALIFICATION_RUNNER)
 #include "../tests/hip_mtp_model_qualification.hpp"
 #endif
-#include "strix/q8_projection_organization.hpp"
-#include "strix/q8_projection_manifest.hpp"
+#include "strix/q8_weight_projection_organization.hpp"
+#include "strix/q8_weight_projection_manifest.hpp"
 #include "strix/hc_projection_prefetch.hpp"
 #include "hip_deferred_moe_status.hpp"
 #include "hip_decode_receipt_json.hpp"
@@ -139,8 +150,14 @@
 #include "ple_reclaim_mapping.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/hip_image_prompt.hpp"
+#include "strix/vision/image_rows_files.hpp"
+#include "qwen/vision/qwen_image_binding.hpp"
 
 #include <algorithm>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <array>
 #include <memory>
 #include <cerrno>
@@ -172,30 +189,38 @@ namespace {
 // Another process can evict them, turning those reads into random disk I/O while the GPU waits
 // (and every fault pulls a whole readahead window for a ~100-byte row). Mark them random-access
 // and populate them once, after the model registration. STRIX_PLE_WARM=0 skips it.
+bool warm_file_backed_tensor(const strix::ManifestTensor& tensor, bool paged_ple) {
+    return tensor.residency == strix::ResidencyPolicy::file_backed_candidate && tensor.byte_size &&
+        !(paged_ple && tensor.role == strix::TensorRole::ngram_table);
+}
+
 std::uint64_t warm_file_backed_tensors(const strix::MappedModelFile& mapped, const strix::ModelManifest& manifest,
     bool before_listening = false) {
 #if defined(__linux__)
-    const char* v = std::getenv("STRIX_PLE_WARM");
+    const char* v = ::strix::levers::raw("STRIX_PLE_WARM");
     if (v && v[0] == '0') return 0;
     const auto page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
     const auto t0 = std::chrono::steady_clock::now();
+    const bool paged_ple = strix::ple_paged_enabled();
     std::uint64_t bytes = 0, reserved = 0;
     // Cold page cache (another model's turn evicted the table): one random-access populate reads 4 KiB per fault,
     // 0.2 GB/s for the 28.8 GB table. First read the table from several threads with normal readahead; the
     // random-access pass below then normally finds the pages resident. Same bytes, same state.
     // STRIX_PLE_WARM_PARALLEL=0 keeps the single random-access pass.
-    const char* parallel_env = std::getenv("STRIX_PLE_WARM_PARALLEL");
+    const char* parallel_env = ::strix::levers::raw("STRIX_PLE_WARM_PARALLEL");
     if (!before_listening && !strix::hip_model_copy_all_mode() && !(parallel_env && parallel_env[0] == '0')) {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
         for (const auto& tensor : manifest.tensors)
-            if (tensor.residency == strix::ResidencyPolicy::file_backed_candidate && tensor.byte_size)
+            if (warm_file_backed_tensor(tensor, paged_ple))
                 ranges.emplace_back(tensor.absolute_offset, tensor.byte_size);
-        const auto populated = mapped.prefault_parallel(ranges);
-        std::fprintf(stderr, "file-backed tensors: parallel prefault of %zu 64 MiB chunks in %.1f s\n", populated,
+        if (!ranges.empty() || !paged_ple) {
+            const auto populated = mapped.prefault_parallel(ranges);
+            std::fprintf(stderr, "file-backed tensors: parallel prefault of %zu 64 MiB chunks in %.1f s\n", populated,
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        }
     }
     for (const auto& tensor : manifest.tensors) {
-        if (tensor.residency != strix::ResidencyPolicy::file_backed_candidate || !tensor.byte_size) continue;
+        if (!warm_file_backed_tensor(tensor, paged_ple)) continue;
         if (tensor.absolute_offset > mapped.bytes() || tensor.byte_size > mapped.bytes() - tensor.absolute_offset) continue;
         const auto begin = (mapped.base_address() + tensor.absolute_offset) & ~(page - 1U);
         const auto end = mapped.base_address() + tensor.absolute_offset + tensor.byte_size;
@@ -235,11 +260,12 @@ std::uint64_t warm_file_backed_tensors(const strix::MappedModelFile& mapped, con
 // Bytes of the file-backed tensors not resident in the page cache now (mincore); nullopt when unknown.
 std::optional<std::uint64_t> file_backed_missing_bytes(const strix::MappedModelFile& mapped, const strix::ModelManifest& manifest) {
 #if defined(__linux__)
+    const bool paged_ple = strix::ple_paged_enabled();
     const auto page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
     std::uint64_t missing = 0;
     std::vector<unsigned char> resident;
     for (const auto& tensor : manifest.tensors) {
-        if (tensor.residency != strix::ResidencyPolicy::file_backed_candidate || !tensor.byte_size) continue;
+        if (!warm_file_backed_tensor(tensor, paged_ple)) continue;
         if (tensor.absolute_offset > mapped.bytes() || tensor.byte_size > mapped.bytes() - tensor.absolute_offset) continue;
         const auto begin = (mapped.base_address() + tensor.absolute_offset) & ~(page - 1U);
         const auto end = mapped.base_address() + tensor.absolute_offset + tensor.byte_size;
@@ -259,13 +285,14 @@ std::optional<std::uint64_t> file_backed_missing_bytes(const strix::MappedModelF
 std::uint64_t rewarm_file_backed_capped(const strix::MappedModelFile& mapped, const strix::ModelManifest& manifest,
     std::uint64_t budget) {
 #if defined(__linux__)
+    const bool paged_ple = strix::ple_paged_enabled();
     const auto page = static_cast<std::uint64_t>(sysconf(_SC_PAGESIZE));
     constexpr std::uint64_t chunk = std::uint64_t{64} << 20;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> selected, tables;
     std::vector<unsigned char> resident;
     std::uint64_t taken = 0;
     for (const auto& tensor : manifest.tensors) {
-        if (tensor.residency != strix::ResidencyPolicy::file_backed_candidate || !tensor.byte_size) continue;
+        if (!warm_file_backed_tensor(tensor, paged_ple)) continue;
         if (tensor.absolute_offset > mapped.bytes() || tensor.byte_size > mapped.bytes() - tensor.absolute_offset) continue;
         const auto first = tensor.absolute_offset / page * page, last = tensor.absolute_offset + tensor.byte_size;
         tables.emplace_back(first, last - first);
@@ -417,8 +444,10 @@ public:
             throw std::invalid_argument("checked completion requires the owned native token executor");
         if (output_dispatcher_ && (recording_ || track_logit_hashes_))
             throw std::invalid_argument("state-only output dispatcher cannot omit requested full-logit evidence");
-        if (greedy_output_ && !output_dispatcher_)
-            throw std::invalid_argument("scalar greedy output requires its prefix output dispatcher");
+        // Without a prefix output dispatcher, state-only prefix rows keep the
+        // full-logits head (the unchanged base execute_state path).
+        if (greedy_output_ && (recording_ || track_logit_hashes_))
+            throw std::invalid_argument("scalar greedy output cannot omit requested full-logit evidence");
     }
 
     void execute_state(std::uint32_t input_token, std::uint64_t position) override {
@@ -451,13 +480,19 @@ public:
 
     std::uint32_t execute_greedy(std::uint32_t input_token, std::uint64_t position,
                                  std::uint64_t vocab_size) override {
-        if (!greedy_output_) {
+        // A full-logits observer needs the vocabulary row: keep the host path.
+        if (!greedy_output_ || logits_observer_) {
+            const auto start = std::chrono::steady_clock::now();
             auto logits = execute(input_token, position);
             auto correlation = strix::current_execution_correlation();
             correlation.position = position; correlation.row = 0; correlation.rows = 1;
             strix::ExecutionCorrelationScope select_correlation(correlation);
             strix::ExecutionPhaseScope selection(strix::ExecutionPhase::selection);
-            return strix::select_greedy_token(logits, vocab_size);
+            const auto token = strix::select_greedy_token(logits, vocab_size);
+            // The step receipt covers the whole token: producer, D2H and host selection.
+            if (!elapsed_ms_.empty()) elapsed_ms_.back() = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+            return token;
         }
         auto correlation = strix::current_execution_correlation();
         correlation.position = position; correlation.execution_identity = compiled_->execution_identity;
@@ -535,12 +570,6 @@ public:
             "hipDeviceSynchronize(greedy serial token)");
         } catch (...) { if (recording_drain_) recording_drain_(); throw; }
 
-        const auto stop =
-            std::chrono::steady_clock::now();
-        elapsed_ms_.push_back(
-            std::chrono::duration<double, std::milli>(
-                stop - start).count());
-
         const auto logits_address =
             strix::resolve_execution_buffer(
                 compiled_->execution_identity,
@@ -578,6 +607,10 @@ public:
         strix::validate_serial_decode_engine_logits(
             logits,
             vocab_size_);
+        // The step receipt covers the delivered row (D2H + finite check), not
+        // only the producer; diagnostic hashing/recording stays outside.
+        elapsed_ms_.push_back(std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count());
         if (track_logit_hashes_) logit_hashes_.push_back(strix::model_content_identity_hex(
             strix::sha256_bytes(std::as_bytes(std::span<const float>(logits)))));
         if (recording_) recording_(input_token, position, logits);
@@ -744,16 +777,16 @@ public:
         std::shared_ptr<const strix::HipSetupQuiescenceGuard> guard,
         strix::ModelContract model, strix::CompiledSerialExecution compiled,
         strix::ModelManifest manifest, std::shared_ptr<const strix::WaveRouterManifestAdmission> admitted_manifest,
-        strix::ExecutionTensorAccessPlan access, strix::SerialSessionStateLayout layout, strix::PlannedPleLookupPolicy ple_policy,
-        bool planned, std::uint64_t epoch, std::uint64_t request_id,
+        strix::ExecutionTensorAccessPlan access, strix::SerialSessionStateLayout layout, strix::PlannedPleEmbeddingLookupPolicy ple_policy,
+        bool planned, bool paged, unsigned paged_inflight, std::uint64_t epoch, std::uint64_t request_id,
         bool telemetry, bool trace)
         : mapped_(std::move(mapped)), weights_(std::move(weights)), guard_(std::move(guard)),
           compiled_(std::move(compiled)), manifest_(std::move(manifest)), admitted_manifest_(std::move(admitted_manifest)),
           access_(std::move(access)),
           layout_(std::move(layout)), generations_(epoch), mapped_io_(*mapped_),
-          ple_policy_(ple_policy),
+          mapped_lookup_(paged,paged_inflight), ple_policy_(ple_policy),
           planned_lookup_(mapped_io_, {ple_policy.max_rows_per_io, ple_policy.max_inflight_ios, ple_policy.cpu_helper_threads}),
-          hash_(strix::build_ple_hash_contract(model)),
+          hash_(strix::build_ple_history_hash_contract(model)),
           planned_(planned), epoch_(epoch), request_id_(request_id), telemetry_(telemetry) {
         if (!mapped_ || !weights_ || !guard_ || !epoch_) throw std::invalid_argument("serving requires retained model and fresh epoch");
         counters.enable_trace(trace);
@@ -792,9 +825,9 @@ public:
         resources.model_manifest = admitted_manifest_ ? &admitted_manifest_->manifest() : &manifest_;
         resources.model_weights = &weights_->binding(); resources.tensor_access = &access_;
         resources.session_state_layout = &layout_; resources.session_state_memory = &memory_.state();
-        resources.ple_lookup = planned_ ? (cached_lookup_ ? static_cast<strix::PleLookupBackend*>(&*cached_lookup_) :
-            static_cast<strix::PleLookupBackend*>(&planned_lookup_)) : &mapped_lookup_;
-        resources.ple_hash_contract = &hash_; resources.ple_prefetch = &prefetch_;
+        resources.ple_embedding_lookup = planned_ ? (cached_lookup_ ? static_cast<strix::PleEmbeddingLookupBackend*>(&*cached_lookup_) :
+            static_cast<strix::PleEmbeddingLookupBackend*>(&planned_lookup_)) : &mapped_lookup_;
+        resources.ple_history_hash_contract = &hash_; resources.ple_prefetch = &prefetch_;
         session.runtime_compatibility_identity = strix::build_runtime_execution_identities(
             compiled_.execution_identity, compiled_.arena, resources).compatibility_identity;
     }
@@ -826,13 +859,13 @@ private:
     strix::AllocationGenerationSource generations_;
     strix::RuntimeExecutionMemoryOwner memory_;
     MappedModelIoSource mapped_io_;
-    strix::FileMappedPleLookupBackend mapped_lookup_;
-    strix::PlannedPleLookupPolicy ple_policy_;
+    strix::FileMappedPleEmbeddingLookupBackend mapped_lookup_;
+    strix::PlannedPleEmbeddingLookupPolicy ple_policy_;
     std::shared_ptr<MappedModelIoSource> cache_source_;
-    strix::PlannedPleLookupBackend planned_lookup_;
-    std::optional<strix::PlannedPleLookupBackend> cached_lookup_;
-    strix::PleHashContract hash_;
-    strix::PleLookupPrefetchState prefetch_;
+    strix::PlannedPleEmbeddingLookupBackend planned_lookup_;
+    std::optional<strix::PlannedPleEmbeddingLookupBackend> cached_lookup_;
+    strix::PleHistoryHashContract hash_;
+    strix::PleEmbeddingLookupPrefetchState prefetch_;
     bool planned_ = false;
     std::uint64_t epoch_ = 0, request_id_ = 0;
     bool telemetry_ = false, touched_ = false;
@@ -1150,6 +1183,8 @@ static strix::decode_cli::CacheFamilyIdentity resolved_cache_family(
         cache_family.build_family=std::string(__VERSION__)+":"+std::to_string(runtime)+":"+std::to_string(driver);
     cache_family.kv_precision=std::to_string(static_cast<unsigned>(options.attention_kv_storage));
     cache_family.recurrent_precision=std::to_string(static_cast<unsigned>(options.gdn_recurrent_storage));
+    if(model.recurrent_state!=strix::RecurrentStateType::f32)
+        cache_family.recurrent_precision += std::string(":") + strix::recurrent_state_contract(model.recurrent_state);
     const auto profiles=numerical_profile_pair(options);
     cache_family.prefill_profile=numerical_profile_name(profiles.prefill);
     cache_family.decode_profile=numerical_profile_name(profiles.decode);
@@ -1159,7 +1194,7 @@ static strix::decode_cli::CacheFamilyIdentity resolved_cache_family(
         cache_family_execution_cli(options),options.baseline,strix::qpf2k::has_gsq_gate(manifest),model.rotary_identity(),sched_defers));
     cache_family.tails=options.known_prefix_tail_rows;
     const auto number=[](const char* name,std::uint64_t fallback) {
-        const char* value=std::getenv(name); return value?static_cast<std::uint64_t>(std::strtoull(value,nullptr,0)):fallback;
+        const char* value=strix::qpf2k::raw(name); return value?static_cast<std::uint64_t>(std::strtoull(value,nullptr,0)):fallback;
     };
     auto& c=cache_family.scheduler;
     c.schedule=strix::qpf2k::effective_sched(number("STRIX_QPF2K_SCHED",0),sched_defers); c.pipe=number("STRIX_PREFILL_PIPE",0);
@@ -1170,9 +1205,9 @@ static strix::decode_cli::CacheFamilyIdentity resolved_cache_family(
     if(options.batch_cache_solo && runner==strix::decode_cli::CacheRunner::batch_mtp) {c.groups=false;c.cohort=false;c.nest_rows=0;}
     c.lookahead=number("STRIX_BATCH_SERVICE_LOOKAHEAD",2); c.cancel=number("STRIX_BATCH_CANCEL_POINTS",1)!=0;
     c.interleave=number("STRIX_BATCH_INTERLEAVE",options.http_serve?1:0);
-    const char* service=std::getenv("STRIX_BATCH_SERVICE_MS"); c.service_ms=service?std::max(0.0,std::atof(service)):250;
-    const char* share=std::getenv("STRIX_BATCH_PROMPT_SHARE"); c.prompt_share=share?std::max(0.0,std::atof(share)):0;
-    const char* shared=std::getenv("STRIX_PROMPT_BATCH_SHARED"); c.shared=shared?shared:"hc,router,moe,elementwise";
+    const char* service=::strix::levers::raw("STRIX_BATCH_SERVICE_MS"); c.service_ms=service?std::max(0.0,std::atof(service)):250;
+    const char* share=::strix::levers::raw("STRIX_BATCH_PROMPT_SHARE"); c.prompt_share=share?std::max(0.0,std::atof(share)):0;
+    const char* shared=::strix::levers::raw("STRIX_PROMPT_BATCH_SHARED"); c.shared=shared?shared:"hc,router,moe,elementwise";
     c.priming=(c.pipe&2)!=0; c.worker=(c.pipe&32)!=0;
     c.tiled_start=number("STRIX_MTP_TILED_START",1)!=0;
     c.merge=(c.schedule&16)!=0; c.balance=(c.schedule&4)!=0;
@@ -1201,7 +1236,9 @@ static int run_decode_entry(
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
         std::cout << "Usage: strix-hip-decode-token MODEL.gguf TOKEN_ID ... [options]\n"
             "  --context N --generate N --eos-token ID --residency register|copy\n"
+            "  --q8-decode-layout native|planes4 (HIP; planes4 requires labeled Q8 weights and --residency copy)\n"
             "  --deploy FILE|auto --deploy-check (host-only deployment JSON; includes effective config)\n"
+            "  --pair-form auto|single|replica|layer-pair-serve|tp2-resident (server config: pair_form)\n"
             "  --profile exact|fast|turbo (none: the FAST preset; exact: the bit-exact reference; also accepts quality)\n"
             "  --allow-pending (benchmark runnable pending profile rows; unqualified)\n"
             "  --optimization-profile auto|manual (default auto, qualified checkpoint only)\n"
@@ -1278,7 +1315,9 @@ static int run_decode_entry(
         throw std::invalid_argument("pair handoff decode requires STRIX_QWEN_PF_PIPE=1");
     std::vector<char*> pair_arguments;
     const bool deploy_requested = std::any_of(argv + 1, argv + argc, [](const char* a) {
-        return std::string_view(a) == "--deploy" || std::string_view(a) == "--deploy-check";
+        const std::string_view arg(a);
+        return arg == "--deploy" || arg == "--deploy-check" || arg == "--pair-form" ||
+            arg.starts_with("--pair-form=") || arg == "--serve-config" || arg.starts_with("--serve-config=");
     });
     if (strix::qwen_pp::pipe_enabled() || deploy_requested) {
         // The shared pair flag strip (pair/link_flags.hpp): legacy --rank/--peer/--transport or a node topology;
@@ -1291,16 +1330,45 @@ static int run_decode_entry(
                                  bound ? std::string_view(bound->visible.arch) : std::string_view{},
                                  bound ? std::string_view(device_product) : std::string_view{});
     QwenDeployment deployment;
-    if (options.deployment_spec && strix::deploy::staged_topology(options.deployment_spec->topology)) {
-        const char* r = std::getenv("STRIX_QWEN_PF_PIPE_RANK");
+    strix::qwen_resident::Binding resident_pair;
+    const bool resident_requested = strix::decode_cli::resident_pair_requested(options);
+    options.qwen_pair_native_tail = strix::qwen_pp::native_tail_requested();
+    if (resident_requested && (strix::qwen_pp::pipe_enabled() || strix::qwen_pp::decode_enabled()))
+        throw std::invalid_argument("--pair-form selects its own executor; clear the legacy pair prefill/handoff switches");
+    if (strix::decode_cli::resident_layer_pair(options) &&
+        (options.mtp.enabled || strix::decode_cli::mtp_sampling(options.mtp) || options.session_options_requested ||
+         options.rtx_state_import || options.prompt_lookup || options.prefix_cache_host_bytes || options.prefix_cache_roundtrip ||
+         !options.reference_path.empty() || !options.raw_recording_path.empty() || !options.validation_final_state_path.empty() ||
+         !options.serving_prefix_files.empty() || options.teacher_forced_score || !options.logprob_token_ids.empty() ||
+         options.rotary.mode() != strix::RotaryMode::native || options.execution.mode != strix::DecodeExecutionMode::eager ||
+         options.execution.integer_head != strix::DecodeIntegerHead::none))
+        throw std::invalid_argument("layer-pair-serve needs a fresh greedy eager target session");
+    if (resident_requested && options.deployment_spec && !options.print_effective_config)
+        throw std::invalid_argument("resident pair exchanges live device facts; --deploy is supported for inspection only");
+    if (!resident_requested && options.deployment_spec && strix::deploy::staged_topology(options.deployment_spec->topology)) {
+        const char* r = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_RANK");
         if ((r && std::string_view(r) != "0" && std::string_view(r) != "1") ||
             (!r && !options.print_effective_config))
             throw std::invalid_argument("deployment pair requires --rank 0|1");
         (void)::setenv("STRIX_QWEN_PF_PIPE", "1", 1);
         (void)::setenv("STRIX_QWEN_PF_PIPE_DECODE", "1", 1);
     }
+    if (strix::envcfg::flag(strix::qwen_pp::force_pipeline_env, false) &&
+        (!strix::qwen_pp::pipe_enabled() || !strix::qwen_pp::decode_enabled()))
+        throw std::invalid_argument("STRIX_QWEN_PAIR_FORCE_PIPELINE requires the explicit pair handoff route");
+    if (options.qwen_pair_native_tail &&
+        ((!strix::decode_cli::resident_layer_pair(options) && !strix::qwen_pp::pipe_enabled()) ||
+         (options.product_profile.profile != strix::profile::Name::fast &&
+          options.product_profile.profile != strix::profile::Name::turbo)))
+        throw std::invalid_argument("STRIX_QWEN_PAIR_NATIVE_TAIL requires a FAST or TURBO pair executor");
+    const auto h32_tier_admitted = [&] {
+        return options.product_profile.profile == strix::profile::Name::fast ||
+            options.product_profile.profile == strix::profile::Name::turbo;
+    };
     if (options.print_model_graph || options.print_plan) {
-        const auto weights = strix::qwen_fused::read_model_header(options.model_path);
+        auto weights = strix::qwen_fused::read_model_header(options.model_path);
+        strix::qwen::q8_planes4::admit(weights);
+        strix::qwen_packs::require_qwen4_h32_pack(weights, h32_tier_admitted());
         auto described_model = strix::qwen_description::resolve_described_model(weights);
         described_model.attention_kv_storage = options.attention_kv_storage;
         strix::qwen_description::refuse_unless_described(described_model, weights);
@@ -1312,8 +1380,8 @@ static int run_decode_entry(
         if (options.print_plan) std::cout << strix::model_graph::dump(plan);
         return 0;
     }
-    if (strix::qwen_pp::pipe_enabled() && ((options.mtp.enabled && !strix::qwen_pp::decode_enabled()) || options.supplied_options.contains("--http") ||
-        options.supplied_options.contains("--rope-yarn") || std::getenv("STRIX_QWEN_PF_SPLIT_TEST")))
+    if (strix::qwen_pp::pipe_enabled() && ((options.mtp.enabled && !strix::qwen_pp::decode_enabled()) || options.http_serve ||
+        options.supplied_options.contains("--rope-yarn") || ::strix::levers::raw("STRIX_QWEN_PF_SPLIT_TEST")))
         throw std::invalid_argument("pair prefill requires tiled CLI prefill, no HTTP, YaRN or layer-split split test; MTP requires pair handoff");
     if (strix::qwen_pp::pipe_enabled() && options.mtp.enabled &&
         (!strix::decode_cli::mtp_tiled_prompt(options) || strix::decode_cli::mtp_sampling(options.mtp) ||
@@ -1418,7 +1486,15 @@ static int run_decode_entry(
     if (host_telemetry.enabled) setup_phase.emplace(strix::ExecutionPhase::admission);
 
     // Described contract from the GGUF header (Flash Next unless another described contract is opted in).
-    auto model = strix::qwen_description::resolve_described_model(strix::qwen_fused::read_model_header(options.model_path));
+    // Published fused-row tensors (e.g. attn_qkv_gate) become the split tensors every role reads, as byte
+    // sub-ranges of the same file (strix/qwen_fused_rows.hpp); a split-layout file is returned unchanged.
+    strix::gguf::FusedRowReceipt fused_rows;
+    auto info = strix::qwen_fused::read_model_header(options.model_path, &fused_rows);
+    const auto planes4_tensors = options.q8_planes4_tensors = strix::qwen::q8_planes4::admit(info);
+    strix::q8_weight_projection_organization::validate_decode_layout(strix::qwen::profile::q8_layout(options.product_profile),
+        planes4_tensors, options.residency == strix::HipModelResidencyMode::resident_copy);
+    auto model = strix::qwen_description::resolve_described_model(info);
+    strix::decode_cli::resolve_mtp_decode_policies(options, model);
     // Opt-in KV identity: every state size, layout/execution identity and launcher derives from it.
     model.attention_kv_storage = options.attention_kv_storage;
 
@@ -1498,21 +1574,34 @@ static int run_decode_entry(
     }
 
 
-    // Published fused-row tensors (e.g. attn_qkv_gate) become the split tensors every role reads, as byte
-    // sub-ranges of the same file (strix/qwen_fused_rows.hpp); a split-layout file is returned unchanged.
-    strix::gguf::FusedRowReceipt fused_rows;
-    const auto info = strix::qwen_fused::read_model_header(options.model_path, &fused_rows);
-    if (!fused_rows.splits.empty()) {
+    strix::qwen_packs::require_qwen4_h32_pack(info, h32_tier_admitted());
+    // The PLE projection label (shared reader and tier rule, strix/qwen_weight_packs.hpp): checked before any receipt,
+    // printed after the pack census, which stays the census of the tensor types.
+    const auto ple_projection = strix::qwen_packs::read_ple_projection_label(info);
+    if (const auto refusal = strix::qwen_packs::ple_projection_refusal(
+            ple_projection, {options.product_profile.profile == strix::qwen::profile::Name::turbo,
+                             !options.turbo_profile_model.empty() && options.turbo_profile_model_note.empty()});
+        !refusal.empty())
+        throw std::invalid_argument(refusal);
+    const auto weight_pack = strix::qwen_packs::admit_qwen4_pack(info);
+    const bool mixpack = strix::qwen_packs::declares_qwen4_mixpack(info);
+    if (mixpack) {
+        if (!weight_pack.pack) throw std::invalid_argument("Qwen4 weight pack not admitted: " + weight_pack.reason);
+        if (options.product_profile.profile != strix::profile::Name::turbo || options.baseline)
+            throw std::invalid_argument("Qwen4 mixed weight pack requires --profile turbo");
+    }
+    if (!mixpack && !fused_rows.splits.empty()) {
         // Startup receipt of a published fused-layout file: the split census and the declared pack it matches.
         const auto pack = strix::qwen_packs::admit_qwen4_ud(info);
         std::cerr << fused_rows.line() << "\n"
                   << "weight-pack: " << (pack.pack ? std::string(pack.pack->id) + " " + std::string(pack.pack->arithmetic)
                                                    : "undeclared (" + pack.reason + ")") << "\n";
-    } else if (const auto pack = strix::qwen_packs::admit_qwen4_pack(info);
-               pack.pack != nullptr && strix::qwen_packs::turbo_class(*pack.pack)) {
-        // Split-layout TURBO-class pack (G5, UD+5): the same receipt line, so a run on lossy bits is always labelled.
-        std::cerr << "weight-pack: " << pack.pack->id << " " << pack.pack->arithmetic << "\n";
+    } else if (weight_pack.pack != nullptr && (strix::qwen_packs::turbo_class(*weight_pack.pack) ||
+                                               weight_pack.pack->id == strix::qwen_packs::qwen4_q8hc_pack_id)) {
+        // Report declared split-layout packs selected by their tensor inventory (the mixpack by its label).
+        std::cerr << "weight-pack: " << weight_pack.pack->id << " " << weight_pack.pack->arithmetic << "\n";
     }
+    if (ple_projection.labelled) std::cerr << ple_projection.line() << "\n";
     if (!options.turbo_profile_model.empty()) {
         // The turbo preset's model file (models/<model>.toml [presets.turbo.hip] model_file / model_pack): the file
         // that is loaded must hold the declared pack, by the shared admission (types), never by a file hash.
@@ -1524,11 +1613,10 @@ static int run_decode_entry(
                   << (applied ? "loaded " + options.model_path
                               : options.turbo_profile_model_note + " (given model kept)") << "\n";
         if (applied) {
-            const auto pack = strix::qwen_packs::admit_qwen4_pack(info);
-            if (pack.pack == nullptr || pack.pack->id != options.turbo_profile_model_pack)
+            if (weight_pack.pack == nullptr || weight_pack.pack->id != options.turbo_profile_model_pack)
                 throw std::invalid_argument("turbo profile model " + options.model_path + " is not pack " +
                                             options.turbo_profile_model_pack + " (" +
-                                            (pack.pack ? std::string(pack.pack->id) : pack.reason) + ")");
+                                            (weight_pack.pack ? std::string(weight_pack.pack->id) : weight_pack.reason) + ")");
         }
     }
     strix::qwen_description::refuse_unless_described(model, info);
@@ -1537,7 +1625,7 @@ static int run_decode_entry(
     strix::weight::TensorIndex weight_index;
     if (weight_status) weight_status = strix::weight::index_gguf(info, weight_source, weight_index);
     strix::weight::WeightMap admitted_weights;
-    if (weight_status) weight_status = strix::weight::bind_qwen(weight_index, admitted_weights);
+    if (weight_status) weight_status = strix::weight::bind_qwen(weight_index, admitted_weights, planes4_tensors != 0U);
     if (!weight_status) throw std::runtime_error("Qwen weight admission: " + weight_status.detail);
     const auto manifest =
         strix::build_model_manifest(
@@ -1553,11 +1641,8 @@ static int run_decode_entry(
         ? strix::session_cached_file_hash(options.model_path, mapped.file_sha256())
         : strix::ModelContentIdentity{};
 
-#ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
-    constexpr bool has_auto_a8_runtime = true;
-#else
-    constexpr bool has_auto_a8_runtime = false;
-#endif
+    // Built in every HIP runtime build; STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME selects it (default: the build option).
+    const bool has_auto_a8_runtime = strix::q4k_a8_runtime_enabled();
     // A dense Q6P32 pack built from the validated checkpoint admits its emulated
     // derivative (the pinned file) under the validated content's profiles.
     auto admitted_content = strix::model_content_identity_hex(mapped.content_identity());
@@ -1686,7 +1771,7 @@ static int run_decode_entry(
         config->credit_only = true; // probes and verified credit only; runtime activates prompt work
         try {
             yarn_preflight_reclaimer = std::make_unique<strix::ple_reclaim::Prefetcher>(*config,
-                strix::build_ple_hash_contract(model),candidate.tokens,true);
+                strix::build_ple_history_hash_contract(model),candidate.tokens,true);
             return yarn_preflight_reclaimer->credit_bytes();
         } catch (const strix::ple_reclaim::DiscardSafetyError&) { throw; }
         catch (const std::exception& error) {
@@ -1707,13 +1792,7 @@ static int run_decode_entry(
         if (text.starts_with("STRIX_") && equal != std::string_view::npos) {
             const auto name = text.substr(0, equal);
             if (strix::qwen::profile::metadata_environment(name)) continue;
-            // The pre-injection marker is startup provenance (it survives an image restart), never a request.
-            const bool injected = name == strix::qpf2k::pre_injected_env ||
-                (name == "STRIX_QPF2K_MOE_DEFAULTED" && strix::qpf2k::pre_injected_moe_marker) ||
-                std::any_of(strix::qpf2k::defaults.begin(), strix::qpf2k::defaults.end(), [&](const auto& item) {
-                    return name == item.name && (strix::qpf2k::pre_injected & strix::qpf2k::bit(item.item));
-                });
-            if (!injected) requested_environment.emplace(std::string(name),std::string(text.substr(equal+1U)));
+            requested_environment.emplace(std::string(name),std::string(text.substr(equal+1U)));
         }
     }
 #endif
@@ -1744,10 +1823,13 @@ static int run_decode_entry(
             << " source=" << (mtp.runtime_automatic ? "automatic-bundle" : "explicit") << '\n';
     }
     std::optional<strix::qwen_pp::PairPolicy> pair_policy;
-    if (strix::qwen_pp::pipe_enabled())
+    if (strix::qwen_pp::pipe_enabled()) {
         pair_policy = strix::qwen_pp::resolve_pair_policy(options.tokens.size(),
             strix::qwen_pp::decode_enabled() ? strix::qwen_pp::PairExecution::handoff :
                                              strix::qwen_pp::PairExecution::prefill_only, options.baseline);
+        if (pair_policy->native_tail && (!options.mtp.enabled || options.http_serve))
+            throw std::invalid_argument("STRIX_QWEN_PAIR_NATIVE_TAIL requires FAST or TURBO one-shot tiled MTP handoff");
+    }
     {
         // Shared route receipt: the prefill route this entry point resolved (the CLI and the HTTP server resolve
         // differently from the same switches), requested vs effective, with the selector's own reason text.
@@ -1782,6 +1864,13 @@ static int run_decode_entry(
                   options.known_prefix_prefill_rows ? rr::Reason::selected : rr::Reason::disabled, true, effective.serve_prefill_notice);
         if (!effective.arithmetic_fallback.empty())
             rr::lever("qwen.prefill_arithmetic", "auto", "fallback", rr::Reason::no_match, true, effective.arithmetic_fallback);
+        // Capability prompt route FP16 WMMA families (STRIX_QWEN_CAPABILITY_PROMPT_F16=1): each family
+        // engaged or declined with its reason.
+        if (!options.capability_prompt_f16_receipt.empty())
+            rr::lever("qwen.capability_prompt_f16", options.capability_prompt_f16_request ? "explicit" : "tier",
+                      options.capability_prompt_f16 ? "families=" + std::to_string(options.capability_prompt_f16) : "off",
+                      options.capability_prompt_f16 ? rr::Reason::selected : rr::Reason::disabled, true,
+                      options.capability_prompt_f16_receipt);
         if (!effective.tile_fallback.empty())
             rr::lever("qwen.prefill_tile", "auto", "fallback", rr::Reason::no_match, true, effective.tile_fallback);
     }
@@ -1838,9 +1927,25 @@ static int run_decode_entry(
     const auto deployment_owners = [&](const auto& candidate) {
         return strix::decode_cli::compile_prompt_requirements(candidate, model, manifest, mapped.bytes(), nullptr, true);
     };
+    if (options.pair_form) {
+        resident_pair.resolve(options, model, manifest, mapped.file_sha256(), deployment_owners);
+        if (options.print_effective_config && (resident_requested || !options.deployment_spec)) {
+            auto json = strix::serve::parse_json(strix::decode_cli::effective_config_json(effective));
+            json.set("resident_pair", resident_pair.json());
+            std::cout << strix::device::with_topology_field(json.dump()) << '\n';
+            return resident_pair.route.admitted ? 0 : 2;
+        }
+        if (!resident_pair.route.admitted) throw std::invalid_argument(resident_pair.route.reason);
+    }
+    strix::qwen_resident::AbortOnUnwind resident_abort(resident_pair.link.get());
     if (options.print_effective_config && options.deployment_spec) {
         deployment.resolve(effective, model, manifest, prompt_memory, deployment_owners);
-        const auto config = deployment.json();
+        auto config = deployment.json();
+        if (options.pair_form) {
+            auto json = strix::serve::parse_json(config);
+            json.set("resident_pair", resident_pair.json());
+            config = json.dump();
+        }
         std::cout << (pair_policy ? strix::qwen_pp::inspect_pair_policy(config, *pair_policy) : config) << '\n';
         return deployment.plan->refused ? 2 : 0;
     }
@@ -1848,7 +1953,12 @@ static int run_decode_entry(
         strix::decode_cli::validate_effective_startup(effective);
     strix::decode_cli::validate_http_serving_memory(options,prompt_memory);
     if (options.print_effective_config) {
-        const auto config = strix::device::with_topology_field(strix::decode_cli::effective_config_json(effective));
+        auto config = strix::device::with_topology_field(strix::decode_cli::effective_config_json(effective));
+        if (mixpack) {
+            auto json = strix::serve::parse_json(config);
+            json.set("weight_pack", strix::weight_pack::to_json(weight_pack));
+            config = json.dump() + "\n";
+        }
         std::cout << (pair_policy ? strix::qwen_pp::inspect_pair_policy(config, *pair_policy) : config);
         return 0;
     }
@@ -1872,18 +1982,22 @@ static int run_decode_entry(
     strix::decode_cli::YarnMemoryWatchdogScope yarn_watchdog_scope(yarn_watchdog.get());
     { strix::startup::Phase marker("preflight_reset");
       yarn_preflight_reclaimer.reset(); } // runtime owns a fresh verified drop after registration
-    strix::qpf2k::undo_pre_injected([](const char* name) { ::unsetenv(name); });
-    strix::qpf2k::baseline = options.baseline;
+    strix::qpf2k::ResolvedLevers prefill_levers;
+    prefill_levers.baseline = options.baseline;
     for (const auto& [name, value] : effective.environment) {
-        if (!std::getenv(name.c_str()) || options.baseline) ::setenv(name.c_str(), value.c_str(), 1);
+        if (strix::qpf2k::owns_setting(name)) {
+            prefill_levers.values.set(name, value);
+        } else if (!strix::envcfg::lookup_unrecorded(name.c_str()) || options.baseline) {
+            ::setenv(name.c_str(), value.c_str(), 1);
+        }
     }
-    strix::qpf2k::defaulted_items = 0U;
     for (const auto& entry : strix::qpf2k::defaults) {
         const auto source = effective.sources.find(entry.name);
         if (source != effective.sources.end() && source->second == strix::decode_cli::OptionSource::automatic)
-            strix::qpf2k::defaulted_items |= strix::qpf2k::bit(entry.item);
+            prefill_levers.defaulted |= strix::qpf2k::bit(entry.item);
     }
-    // Validate after the resolver injected its environment: the saved key was computed with it (CPU only, no upload).
+    const strix::qpf2k::ResolvedLeversScope prefill_lever_binding(prefill_levers);
+    // Session preflight uses the same resolved settings as execution.
     if (options.session_validate_only) {
         if (options.session_load.empty()) throw std::invalid_argument("session validation requires --session-load");
         strix::preflight_session_checkpoint(options.session_load, strix::session_cached_file_hash("/proc/self/exe"),
@@ -1918,7 +2032,7 @@ static int run_decode_entry(
     if(target_input_export)strix::tests::validate_mtp_target_input_export(options,true);
 #endif
     strix::decode_cli::validate_resolved_prefix_roundtrip(options);
-    strix::decode_cli::validate_resolved_q8_projection_organization(options);
+    strix::decode_cli::validate_resolved_q8_weight_projection_organization(options);
     strix::decode_cli::validate_resolved_hc_projection_next_tile(options);
     strix::decode_cli::validate_resolved_q51_slot_parallel_down(options);
     strix::decode_cli::validate_resolved_gdn_islands(options);
@@ -1966,9 +2080,9 @@ static int run_decode_entry(
             options.offline_compile_provenance_path, provenance_executable_sha,
             strix::decode_cli::offline_tuning_declared_build_context_hex));
     }
-    strix::PlannedPleLookupPolicy requested_ple_policy{options.ple_max_rows_per_io, options.ple_max_inflight_ios,
+    strix::PlannedPleEmbeddingLookupPolicy requested_ple_policy{options.ple_max_rows_per_io, options.ple_max_inflight_ios,
         options.ple_cpu_helper_threads, options.ple_cache_rows, options.ple_cache_budget_bytes, mapped.content_identity()};
-    const auto requested_ple_cache_bytes = strix::PlannedPleLookupBackend::cache_reservation_bytes(requested_ple_policy);
+    const auto requested_ple_cache_bytes = strix::PlannedPleEmbeddingLookupBackend::cache_reservation_bytes(requested_ple_policy);
     const std::string ple_cpu_helper_receipt = options.ple_cpu_helper_threads
         ? "  \"ple_cpu_helper_budget_requested\":" + std::to_string(options.ple_cpu_helper_threads) + ",\n" +
           "  \"ple_cpu_helper_budget_scope\":\"per-planned-backend-including-coordinator-excluding-custom-source-internal-threads\",\n" +
@@ -1976,6 +2090,7 @@ static int run_decode_entry(
         : std::string{};
     std::string optimization_profile_receipt =
         "  \"profile\":" + options.product_profile.json() + ",\n" +
+        "  \"gdn_recurrent_state\": \"" + std::string(strix::recurrent_state_type_name(model.recurrent_state)) + "\",\n" +
         "  \"kv\":" + options.kv.json() + ",\n" +  // KV precision of every run (strix/session/kv_precision.hpp)
         strix::decode_cli::prefill_identity_fields(effective.prefill_option_mask) + ",\n" +
         "  \"optimization_profile_requested\": \"" + optimization_profile.requested + "\",\n" +
@@ -2088,7 +2203,7 @@ static int run_decode_entry(
                 << "  \"q5k_a8g32_numerical_identity\":\"" << (q5k_a8_gateup ? strix::moe_q4k_a8::q5k_numerical_identity : std::string_view{"none"}) << "\",\n"
                 << "  \"dense_a8_configured\":" << (dense_a8 ? "true" : "false") << ",\n"
                 << "  \"dense_a8_steps\":\"" << (dense_a8 ? "gated_delta_net,indexed_attention,shared_expert" : "") << "\",\n"
-                << "  \"dense_a8_numerical_identity\":\"" << (dense_a8 ? strix::q8_projection_organization::dense_a8_numerical_identity : std::string_view{"none"}) << "\",\n";
+                << "  \"dense_a8_numerical_identity\":\"" << (dense_a8 ? strix::q8_weight_projection_organization::dense_a8_numerical_identity : std::string_view{"none"}) << "\",\n";
             std::cout << "  \"hc_splitk_f32_selected_model_steps\":" << hc_splitk_selected_steps << ",\n"
                 << "  \"a8_down_q51_configured\":" << (a8_down_q51 ? "true" : "false") << ",\n"
                 << "  \"a8_down_q80_configured\":" << (a8_down_q80 ? "true" : "false") << ",\n"
@@ -2158,6 +2273,7 @@ static int run_decode_entry(
 
     };
     strix::HipModelResidencyPolicy lane_chain_policy;lane_chain_policy.mode=options.residency;lane_chain_policy.coalesce_gap_bytes=options.coalesce_gap_bytes;lane_chain_policy.promote_file_backed_candidates=options.execution.mode==strix::DecodeExecutionMode::graph;
+    lane_chain_policy.keep_q8_planes4 = strix::qwen::profile::q8_layout(options.product_profile) == strix::q8_decode::Layout::planes4;
     std::uint32_t lane_chain_total=0;
     const auto lane_chain_steps=options.lane_chain_hyper_output?strix::lane_chain_hyper_output_steps(model,manifest,lane_chain_policy,&lane_chain_total):std::vector<std::uint32_t>{};
     if (hc_deferred_norm && (lane_chain_total != 97U || lane_chain_steps.size() != 97U))
@@ -2165,7 +2281,7 @@ static int run_decode_entry(
     const auto tensor_index =
         strix::build_model_tensor_index(
             manifest);
-    const auto q8_organization_plan = strix::q8_projection_organization::build_manifest_plan(
+    const auto q8_organization_plan = strix::q8_weight_projection_organization::build_manifest_plan(
         model, manifest, options.prefetch_q8_lm_head, options.wave8_q8_gdn_input,
         options.wave8_q8_gdn_output, options.wave8_q8_qsa_output);
     if (options.virtual_q8_lm_head) {
@@ -2215,7 +2331,7 @@ static int run_decode_entry(
         std::make_shared<strix::qsa_input_prefetch::RuntimeDispatchStats>() : nullptr;
     const auto qsa_gqa_stats = options.qsa_gqa_heads_per_block != 1 ?
         std::make_shared<strix::QsaHierarchicalSelectionStats>() : nullptr;
-    const auto qsa_selection_stats = options.qsa_hierarchical_selection ?
+    const auto sparse_key_selection_stats = options.qsa_hierarchical_selection ?
         std::make_shared<strix::QsaHierarchicalSelectionStats>() : nullptr;
     const auto shared_prefetch_plan=options.prefetch_q8_shared_expert?strix::shared_expert_prefetch::build_plan(model,manifest):strix::shared_expert_prefetch::Plan{};
     std::string shared_mode_receipt="  \"prefetch_q8_shared_expert\": "+std::string(options.prefetch_q8_shared_expert?"true":"false")+",\n";
@@ -2239,7 +2355,7 @@ static int run_decode_entry(
             receipt += "  \"wave8_q8_gdn_input\": " + std::string(options.wave8_q8_gdn_input ? "true" : "false") + ",\n";
             receipt += "  \"wave8_q8_gdn_output\": " + std::string(options.wave8_q8_gdn_output ? "true" : "false") + ",\n";
             receipt += "  \"wave8_q8_qsa_output\": " + std::string(options.wave8_q8_qsa_output ? "true" : "false") + ",\n";
-            receipt += "  \"q8_projection_organization_qualification\": \"not_assessed\",\n";
+            receipt += "  \"q8_weight_projection_organization_qualification\": \"not_assessed\",\n";
         }
         return receipt;
     };
@@ -2274,6 +2390,11 @@ static int run_decode_entry(
     binding_request.require_graph_safe = graph_mode;
     binding_request.device_graph_inputs = graph_mode;
     strix::HipLauncherCatalogConfig catalog_config;
+    // The full-size scratch also covers the compact image. Reserve it only
+    // when an admitted HTTP prompt can use both representations.
+    catalog_config.request_scoped_moe_route_bf16 = options.http_serve &&
+        strix::decode_cli::admitted_prefill_policy(options).moe_route_bf16 &&
+        !strix::decode_cli::resolve_http_prefill_policy(options, options.context_tokens - 1U).moe_route_bf16;
     catalog_config.activation = strix::HipActivationStorage::bf16;
     catalog_config.enable_device_graph_inputs = graph_mode;
     catalog_config.parallel_hyper_mix = options.parallel_hyper_mix;
@@ -2284,19 +2405,46 @@ static int run_decode_entry(
     catalog_config.prefetch_hc_projection_next_tile = options.prefetch_hc_projection_next_tile;
     catalog_config.numerical_profile = options.numerical_profile;
     // The capability prompt route's WMMA MoE rides the unsplit decode profile: its component reaches the window here.
-    if (options.prompt_moe_wmma) catalog_config.fast_prefill_components |= strix::kFastPrefillMoeKQuant;
-    catalog_config.splitk_hyper_projection = hc_splitk_f32;
+    catalog_config.fast_prefill_components |= strix::decode_cli::capability_prompt_components(options);
+    if (options.prompt_moe_wmma) catalog_config.fast_prefill_components |= strix::decode_cli::prompt_moe_w4a4_components(options);
+    catalog_config.qsa_fast_int8 = options.qsa_fast_int8;
+    catalog_config.capability_prefill_f16 = options.capability_prompt_f16 & strix::kFastPrefillCapWmma;
+    // The HC split-K numerical profiles, or the FAST capability lever (eager only: the split-K launcher is not graph safe).
+    const bool hc_splitk_projection = hc_splitk_f32 || (options.hc_splitk_capability && !graph_mode);
+    catalog_config.splitk_hyper_projection = hc_splitk_projection;
+    catalog_config.splitk_hyper_rows_eager = options.hc_splitk_capability && !graph_mode;
+    // The launcher the catalog and the known-window rows actually build (hc_geometries::splitk_launcher): a split-K
+    // request on a geometry outside the fast path without the eager rows lever stays non-split.
+    const bool hc_splitk_launcher = strix::hc_geometries::splitk_launcher(catalog_config.splitk_hyper_projection,
+        catalog_config.splitk_hyper_rows_eager, model.hidden_size, model.hc_count, model.hc_lowrank);
     catalog_config.splitk_deferred_norm = hc_deferred_norm;
     catalog_config.splitk_hyper_projection_fp64 = false;
+    // FAST residual precision (row decode_f32_residual): FP32 HC streams and FP32 router input in the serial C1
+    // decode. The CLI, the server and MTP resolve their route shape through one resolver (residual_precision_route.hpp):
+    // the serial decode and the serial MTP verify carry it; organisations that read the raw BF16 streams or decode
+    // several rows at once keep the canonical layout (declined, noted, row recorded off).
+    if (options.qwen_decode_f32_residual) {
+        const auto decision = strix::decode_cli::resolve_decode_f32_residual(options, hc_deferred_norm,
+            catalog_config.fast_prefill_components != 0U);
+        if (decision.fp32())
+            catalog_config.residual_precision = {strix::HipActivationStorage::fp32, true};
+        else
+            strix::profile::record_decline({"decode_f32_residual", "1", "0", strix::profile::DeclineOrigin::conflict, {},
+                                            "route " + std::string(decision.route) + ": " + std::string(decision.reason) +
+                                                " keeps the canonical BF16 streams"},
+                                           std::cerr);
+    }
     catalog_config.arithmetic_stats = hyper_arithmetic_stats;
     binding_request.prefetch_hc_projection_next_tile = options.prefetch_hc_projection_next_tile;
     catalog_config.prefetch_q8_hyper_output = options.prefetch_q8_hyper_output;
     catalog_config.lane_chain_hyper_output=options.lane_chain_hyper_output;
     catalog_config.hc_q8_injection = options.hc_q8_injection;
-    catalog_config.hc_lane_chain_projection = options.hc_lane_chain_projection;
+    catalog_config.hc_lane_chain_projection = options.hc_lane_chain_projection && !hc_splitk_projection;
     catalog_config.moe_wave_rows = options.moe_wave_rows;
     catalog_config.moe_decode_dot2 = options.moe_decode_dot2;
+    catalog_config.qsa_decode_split_k = options.qsa_decode_split_k;
     catalog_config.moe_wave_pair = options.moe_wave_pair;
+    catalog_config.moe_h32_stage = options.moe_h32_stage;
     binding_request.lane_chain_hyper_output=options.lane_chain_hyper_output;
     binding_request.lane_chain_hyper_output_eligible_steps=lane_chain_steps;
     catalog_config.virtual_q8_lm_head = options.virtual_q8_lm_head;
@@ -2323,7 +2471,7 @@ static int run_decode_entry(
     // only where one process appends to one session (no MTP windows, serving, prompt lookup, prefix/session restores).
     catalog_config.qsa_decode_pool = strix::decode_cli::qsa_decode_pool_route(options, strix::qpf2k::gsq_model);
     catalog_config.qsa_decode_pool_bf16 = strix::decode_cli::qsa_decode_pool_bf16(options, strix::qpf2k::gsq_model);
-    catalog_config.qsa_selection_stats = qsa_selection_stats;
+    catalog_config.sparse_key_selection_stats = sparse_key_selection_stats;
     catalog_config.qsa_gqa_heads_per_block = binding_request.qsa_gqa_heads_per_block = options.qsa_gqa_heads_per_block;
     catalog_config.qsa_gqa_stats = qsa_gqa_stats;
     binding_request.qsa_hierarchical_selection = options.qsa_hierarchical_selection;
@@ -2365,6 +2513,17 @@ static int run_decode_entry(
             {original_work_device->device_index(), original_work_device->observed_binding_identity(), target_architecture});
     }
 
+    // Shared router gate admission precedes registration: the route launchers take this load's gate binding from
+    // the catalog configuration, and the resident router owner publishes its rows into it once it is loaded.
+    // Geometry comes from the manifest: a router with its F32 scalar gate row of the same width. The staged one-row
+    // router declines other widths at launch.
+    const auto shared_gate_tier = options.product_profile.profile;
+    const bool shared_router_gate = !options.baseline && options.parallel_moe_router &&
+        (shared_gate_tier == strix::profile::Name::fast || shared_gate_tier == strix::profile::Name::turbo) &&
+        strix::envcfg::flag("STRIX_ROUTER_SHARED_GATE", false) &&
+        strix::hip_shared_router_gate_reservation(manifest) != 0U;
+    const auto shared_gate_binding = shared_router_gate ? strix::make_hip_shared_router_gate_binding() : nullptr;
+    catalog_config.shared_router_gate = shared_gate_binding;
     strix::kernels::KernelRegistry
         kernel_registry;
     strix::register_complete_hip_kernel_catalog(
@@ -2377,6 +2536,13 @@ static int run_decode_entry(
         buffer_request;
     buffer_request.logical_rows = 1;
     buffer_request.parallel_moe_router = options.parallel_moe_router;
+    if (!catalog_config.residual_precision.canonical(catalog_config.activation)) {
+        buffer_request.stream_element_bytes = static_cast<std::uint32_t>(catalog_config.residual_precision.streams);
+        buffer_request.fp32_router_input = catalog_config.residual_precision.fp32_router_input;
+    }
+    buffer_request.moe_route_validation = !options.baseline &&
+        strix::envcfg::flag("STRIX_MOE_ROUTE_VALIDATE_FUSED", false);
+    buffer_request.shared_router_gate = shared_router_gate;
     buffer_request.q4k_a8g32_gate_up = options.q4k_a8g32_gate_up;
     buffer_request.grouped_exact_q51_down = options.grouped_exact_q51_down;
     buffer_request.moe_wave_rows = options.moe_wave_rows;
@@ -2387,6 +2553,7 @@ static int run_decode_entry(
     buffer_request.dense_a8 = dense_a8;
     buffer_request.qsa_hierarchical_selection = options.qsa_hierarchical_selection;
     buffer_request.qsa_gqa_heads_per_block = options.qsa_gqa_heads_per_block;
+    buffer_request.qsa_split_partials = options.qsa_decode_split_k;
     buffer_request.activation_element_bytes =
         2;
     buffer_request.control_element_bytes =
@@ -2407,6 +2574,7 @@ static int run_decode_entry(
             buffer_request,
             256);
     if (hc_splitk_f32) {
+        const auto mixer_count = strix::hc_tile::of(model).mixers();
         for (const auto& step : compiled.bindings.bindings)
             if (step.kernel_id && step.kernel_id->find(".splitk-hc-proj-fp32-v1") != std::string::npos)
                 ++hc_splitk_selected_steps;
@@ -2414,11 +2582,11 @@ static int run_decode_entry(
             for (const auto& step : compiled.bindings.bindings)
                 if (step.kernel_id && step.kernel_id->find(".hc-deferred-norm-v1") != std::string::npos &&
                     step.kernel_id->ends_with(strix::lane_chain_hyper_output_suffix)) ++hc_deferred_selected_steps;
-            if (hc_deferred_selected_steps != 97U)
+            if (hc_deferred_selected_steps != mixer_count)
                 throw std::invalid_argument("HC deferred normalization rejects partial or fallback compiled mixers");
         }
-        if (hc_splitk_selected_steps != 97)
-            throw std::invalid_argument("HC numerical profile requires all 97 compiled splitk FP32 mixer steps");
+        if (hc_splitk_selected_steps != mixer_count)
+            throw std::invalid_argument("HC numerical profile requires all compiled split-K FP32 mixer steps");
     }
     // Split prefill numerical profile: the prompt prefill runs a sibling serial execution whose
     // dense Q8_0 projections follow the prefill profile (kernel ids, binding/buffer identities and,
@@ -2426,6 +2594,7 @@ static int run_decode_entry(
     const auto profile_pair = strix::decode_cli::numerical_profile_pair(options);
     std::optional<strix::CompiledSerialExecution> compiled_prefill;
     auto prefill_catalog_config = catalog_config;
+    prefill_catalog_config.residual_precision = {};  // prompt rows keep the canonical BF16 streams
     if (profile_pair.split()) {
         const bool prefill_dense_a8 = strix::numerical_profile_dense_a8(profile_pair.prefill);
         // A fast prefill profile keeps its decode sibling's kernel plan (dense A8 equal) and differs in the
@@ -2441,6 +2610,8 @@ static int run_decode_entry(
                 "or in the prefill-only arithmetic of a fast prefill profile");
         auto prefill_binding_request = binding_request;
         auto prefill_buffer_request = buffer_request;
+        prefill_buffer_request.shared_router_gate = false;
+        prefill_buffer_request.moe_route_validation = false;
         prefill_binding_request.dense_a8 = prefill_buffer_request.dense_a8 = prefill_dense_a8;
         std::string gsq_moe_receipt;
         if (fast) {
@@ -2483,6 +2654,8 @@ static int run_decode_entry(
             "  \"prefill_dense_a8_configured\": " + std::string(prefill_dense_a8 ? "true" : "false") + ",\n" +
             "  \"prefill_fast_components\": " + std::to_string(profile_pair.fast_components) + ",\n" +
             "  \"prefill_moe_route_bf16\": " + std::string(options.prefill_moe_route_bf16 ? "true" : "false") + ",\n" +
+            "  \"prompt_moe_kquant_route16\": " +
+                std::string((profile_pair.fast_components & strix::kFastPrefillMoeKQuantRoute16) ? "true" : "false") + ",\n" +
             "  \"prefill_storage_identity\": " + ((profile_pair.fast_components & strix::kFastPrefillMoe) ?
                 "\"" + std::string(strix::moe_prefill_storage_name(options.prefill_moe_route_bf16)) + "\"" : "null") + ",\n" +
             "  \"prefill_storage_identity_hash\": " + ((profile_pair.fast_components & strix::kFastPrefillMoe) ?
@@ -2611,7 +2784,8 @@ static int run_decode_entry(
     const auto wave_fallback_steps = compiled.execution.moe_route_steps - wave_eligible_steps;
     const std::string wave_router_mode_receipt =
         "  \"staged_moe_router_logits\": " + std::string(options.staged_moe_router_logits ? "true" : "false") + ",\n" +
-        "  \"staged_moe_router_logits_admission\": \"runtime-F32-H2560-E512-weight16B-otherwise-original-logits\",\n" +
+        "  \"staged_moe_router_logits_admission\": \"" +
+            strix::staged_router_logits_admission(strix::staged_router_opt_in().pair_logits) + "\",\n" +
         "  \"staged_moe_router_logits_qualification\": \"experimental-not-assessed\",\n" +
         "  \"wave_moe_router_topk\": " + std::string(options.wave_moe_router_topk ? "true" : "false") + ",\n" +
         "  \"wave_moe_router_topk_eligible_steps\": " + std::to_string(wave_eligible_steps) + ",\n" +
@@ -2649,6 +2823,7 @@ static int run_decode_entry(
     // its PLE table; registered/file-backed views cannot enter capture.
     residency_policy.promote_file_backed_candidates = graph_mode;
     residency_policy.copy_tier = options.model_copy_tier;
+    residency_policy.keep_q8_planes4 = lane_chain_policy.keep_q8_planes4;
     residency_policy.copy_payload_bytes = options.model_copy_payload_bytes;
     residency_policy.reservation_limits.retained_bytes = options.model_retained_budget;
     residency_policy.reservation_limits.setup_peak_bytes = options.model_setup_peak_budget;
@@ -2671,7 +2846,7 @@ static int run_decode_entry(
     // reservations find the released memory free, so the load reclaim never invalidates registered model pages
     // (an invalidated userptr range evicts every queue of the process until it is revalidated).
     void* load_balloon = nullptr;
-    if (const char* v = std::getenv("STRIX_LOAD_BALLOON_BYTES"); v && std::strtoull(v, nullptr, 10) &&
+    if (const char* v = ::strix::levers::raw("STRIX_LOAD_BALLOON_BYTES"); v && std::strtoull(v, nullptr, 10) &&
         options.residency == strix::HipModelResidencyMode::registered_file_mapping) {
         const auto bytes = static_cast<std::size_t>(std::strtoull(v, nullptr, 10));
         if (hipMalloc(&load_balloon, bytes) != hipSuccess) { load_balloon = nullptr; (void)hipGetLastError(); }
@@ -2706,7 +2881,24 @@ static int run_decode_entry(
     auto model_owner = std::make_shared<strix::HipModelResidency>(
         strix::HipModelResidency::create(mapped_owner, manifest, generations, residency_policy));
     auto& model_residency = *model_owner;
+    if (planes4_tensors)
+        std::cerr << "weight-preparation: q8_decode_layout="
+                  << strix::q8_weight_projection_organization::decode_layout_name(strix::qwen::profile::q8_layout(options.product_profile))
+                  << " labeled_tensors=" << planes4_tensors
+                  << " planes4_reserved_bytes=" << model_residency.reservation().q8_planes4_reserved_bytes << "\n";
     if(options.prefill_moe_direct_b)model_residency.prepare_qwen_moe_direct_b(mapped,manifest);
+    // Integer W4A4 expert images of the routed prompt MoE (STRIX_MOE_EXPERT_GEMM=w4a4), in the resolved form and arm.
+    if(options.prompt_moe_w4a4) {
+        // The resolver stored the resolved form: pass it as given so the loader builds exactly that image.
+        const auto request=strix::decode_cli::prompt_moe_w4a4_plan_request(options);
+        model_residency.prepare_moe_w4a4(mapped,manifest,request.arm,true,request.activation,options.prompt_moe_w4a4_smooth,request.stream);
+    }
+    // H32 IQ4_NL images of the routed prompt MoE (STRIX_MOE_H32_IMAGE=1, TURBO; resolve_prompt_moe_h32).
+    if(options.prompt_moe_h32&&model_residency.prepare_moe_h32(mapped,manifest)==0U)
+        throw std::runtime_error("prompt MoE H32 image: no routed expert layer is resident");
+    // Calibration tap of the routed experts (STRIX_IU4_TAP_DIR): names the expert tensors; the grouped WMMA prompt MoE
+    // records the rows (and does not run the W4A4 body while the tap is open).
+    if(const char* tap=strix::envcfg::text("STRIX_IU4_TAP_DIR");tap&&*tap)model_residency.prepare_moe_tap(manifest,tap);
     const auto direct_b_completed_receipt=[&]() {
         if(!options.prefill_moe_direct_b_requested)return std::string{};
         const auto& p=model_residency.binding().qwen_moe_prepared;
@@ -2727,7 +2919,14 @@ static int run_decode_entry(
                   << " BF16 tensors, " << dense_q6p_pack->q6p_bytes << " bytes replace " << dense_q6p_pack->replaced_bytes
                   << (strix::q6p::kernels_enabled() ? "" : " (STRIX_Q6P=0: not read)") << '\n';
     }
-    const auto router_reservation = strix::qwen_router_bf16_reservation(manifest, options.qwen_router_bf16);
+    auto router_reservation = strix::qwen_router_bf16_reservation(manifest, options.qwen_router_bf16);
+    if (buffer_request.shared_router_gate) {
+        const auto gate_bytes = strix::hip_shared_router_gate_reservation(manifest);
+        if (router_reservation.setup_host_bytes > UINT64_MAX - router_reservation.device_bytes ||
+            gate_bytes > UINT64_MAX - router_reservation.device_bytes - router_reservation.setup_host_bytes)
+            throw std::overflow_error("Qwen router storage reservation overflow");
+        router_reservation.device_bytes += gate_bytes;
+    }
     auto shared_model_inventory = model_residency.owner_inventory(model_owner, mapped_owner);
     if (dense_q6p_pack) {
         const auto pack_inventory = dense_q6p_pack->residency->owner_inventory(dense_q6p_pack->residency, dense_q6p_pack->mapped);
@@ -2748,7 +2947,8 @@ static int run_decode_entry(
             throw std::runtime_error("Qwen router BF16 shared storage exceeds available UMA/GTT");
     }
     const auto router_bf16_owner = strix::load_hip_qwen_router_bf16(mapped, manifest,
-        model_residency.binding(), options.qwen_router_bf16);
+        model_residency.binding(), options.qwen_router_bf16, buffer_request.shared_router_gate);
+    if (shared_gate_binding) (void)strix::bind_hip_shared_router_gate(shared_gate_binding, router_bf16_owner);
     {
         const auto inventory = router_bf16_owner->owner_inventory(router_bf16_owner);
         auto views = shared_model_inventory.pinned_views;
@@ -2757,11 +2957,12 @@ static int run_decode_entry(
     }
     // FAST decode dense weights (row decode_q6p): load-time Q6P32 copies of the Q8_0 dense decode projections and the head,
     // admitted against shared storage like the router copy, registered before any kernel plan. Prefill keeps Q8_0.
-    const strix::OnflyQ6pSelect q6p_select = !options.qwen_decode_q4_pack.empty() ?
+    const strix::OnflyQ6pSelect q6p_select = !options.qwen_decode_q4_pack.empty() && !options.qwen_hc_q4_only ?
         +[](const strix::ManifestTensor& tensor) noexcept {
             return strix::qwen_onfly_q6p_candidate(tensor) || (strix::onfly_q6p_shape(tensor) &&
                 tensor.dimensions[0] == 320U && tensor.dimensions[1] == 10240U && strix::qwen_decode_q4_hc_up(tensor.name));
-        } : options.qwen_decode_q6p ? &strix::qwen_onfly_q6p_candidate : nullptr;
+        } : options.qwen_decode_q6p ? (options.qwen_head_q4 ? &strix::qwen_onfly_q6p_dense_candidate :
+            &strix::qwen_onfly_q6p_candidate) : nullptr;
     if (const auto q6p_plan = strix::plan_onfly_q6p(manifest, q6p_select); q6p_plan.device_bytes) {
         (void)strix::plan_uma_reservation_growth(shared_model_inventory, q6p_plan.device_bytes, q6p_plan.setup_host_bytes,
             {options.model_retained_budget, options.model_setup_peak_budget});
@@ -2788,29 +2989,59 @@ static int run_decode_entry(
     auto decode_q4_pack = options.qwen_decode_q4_pack.empty() ? nullptr :
         strix::lowbit_iu4::open_converted_pack(options.qwen_decode_q4_pack, options.model_path);
     std::string decode_q4_sha;
+    strix::QwenDecodeQ4Plan q4_plan;
     if (decode_q4_pack) {
         decode_q4_sha = strix::model_content_identity_hex(strix::pack_content_identity(options.qwen_decode_q4_pack));
         if (decode_q4_sha != options.product_profile.decode_q4_pack_identity)
             throw std::invalid_argument("decode Q4 pack changed after profile resolution");
-        const auto plan = strix::plan_qwen_decode_q4(manifest, options.turbo, *decode_q4_pack);
-        (void)strix::plan_uma_reservation_growth(shared_model_inventory, plan.device_bytes, plan.staging_bytes,
+        if (options.qwen_hc_q4_only) {
+            if (!hc_splitk_launcher)
+                throw std::invalid_argument("HC Q4 pack requires an admitted split-K HC launcher");
+            for (const auto& entry : decode_q4_pack->pack.entries())
+                if (!strix::qwen_decode_q4_hc_down(entry.tensor))
+                    throw std::invalid_argument("HC Q4 pack contains a non-HC down tensor: " + entry.tensor);
+        }
+        q4_plan = strix::plan_qwen_decode_q4(manifest, options.turbo, *decode_q4_pack);
+    } else if (options.qwen_decode_iu4) {
+        q4_plan.device_bytes = strix::qwen_onfly_i4_reservation(manifest, options.turbo);
+    }
+    if (options.qwen_head_q4 && !decode_q4_pack) {
+        const auto head = strix::qwen_head_q4_bytes(manifest);
+        q4_plan.device_bytes += head;
+        q4_plan.staging_bytes = std::max<std::uint64_t>(q4_plan.staging_bytes, 3U * head);  // Q8_0 source (~2x) + encoded rows
+    }
+    if (q4_plan.device_bytes) {
+        (void)strix::plan_uma_reservation_growth(shared_model_inventory, q4_plan.device_bytes, q4_plan.staging_bytes,
             {options.model_retained_budget, options.model_setup_peak_budget});
         strix::decode_cli::PrefillCapabilities caps;
         const auto free = strix::decode_cli::observe_prefill_memory(caps);
-        if ((free.available && plan.device_bytes + plan.staging_bytes > *free.available) ||
+        if ((free.available && q4_plan.device_bytes + q4_plan.staging_bytes > *free.available) ||
             (free.gtt_limit && free.gtt_used && (*free.gtt_used > *free.gtt_limit ||
-                plan.device_bytes > *free.gtt_limit - *free.gtt_used)))
-            throw std::runtime_error("decode Q4 copies exceed available UMA/GTT");
+                q4_plan.device_bytes > *free.gtt_limit - *free.gtt_used)))
+            throw std::runtime_error(options.qwen_decode_iu4 ? "decode IU4 copies exceed available UMA/GTT" :
+                "decode Q4 copies exceed available UMA/GTT");
     }
     const auto onfly_i4_owner = strix::load_hip_qwen_onfly_i4(manifest, model_residency.binding(), options.turbo,
-        options.model_path, decode_q4_pack.get(), options.qwen_decode_q4_tap);
-    if (options.turbo.active()) {
+        options.model_path, decode_q4_pack.get(), options.qwen_decode_q4_tap, options.qwen_head_q4);
+    if (options.turbo.active() || onfly_i4_owner->head_q4 || options.qwen_hc_q4_only) {
         const auto inventory = onfly_i4_owner->owner_inventory(onfly_i4_owner);
         auto views = shared_model_inventory.pinned_views;
         views.insert(views.end(), inventory.pinned_views.begin(), inventory.pinned_views.end());
         shared_model_inventory = strix::build_uma_owner_inventory(views);
+    }
+    if (options.qwen_head_q4) {
+        const auto& h = *onfly_i4_owner;
+        const std::string fields = "\"tensors\":" + std::to_string(h.head_q4) + ",\"device_bytes\":" +
+            std::to_string(h.head_q4_bytes) + ",\"source_bytes\":" + std::to_string(h.head_q4_source_bytes) +
+            ",\"seconds\":" + std::to_string(h.head_q4_seconds) + ",\"pack_head\":" + std::to_string(h.decode_q4_head);
+        optimization_profile_receipt += "  \"qwen_head_q4\":{" + fields + "},\n";
+        std::cerr << "head_q4 (TURBO q4_g64 LM head): {" << fields << "}" <<
+            (h.head_q4 || h.decode_q4_head ? "\n" : " -- no admissible Q8_0 head, the head stays as loaded\n");
+    }
+    if (options.turbo.active()) {
         optimization_profile_receipt += onfly_i4_owner->receipt_json();
-        const auto extra = onfly_i4_owner->decode_q4_dense + onfly_i4_owner->decode_q4_head + onfly_i4_owner->decode_q4_hc;
+        const auto extra = onfly_i4_owner->decode_q4_dense + onfly_i4_owner->decode_q4_head + onfly_i4_owner->decode_q4_hc +
+            onfly_i4_owner->head_q4;
         std::cerr << "turbo-weights onfly " << onfly_i4_owner->resolved.identity() << ": " << onfly_i4_owner->copies.size() - extra << " tensors, "
                   << onfly_i4_owner->source_bytes - onfly_i4_owner->decode_q4_source_bytes << " Q8_0 bytes -> "
                   << onfly_i4_owner->copy_bytes - onfly_i4_owner->decode_q4_bytes << " INT4 bytes in "
@@ -2863,6 +3094,13 @@ static int run_decode_entry(
         "  \"qwen_router_bf16_tensors\":" + std::to_string(router_bf16_owner->copies.size()) + ",\n" +
         "  \"qwen_router_bf16_skipped\":" + std::to_string(router_bf16_owner->skipped) + ",\n" +
         "  \"qwen_router_bf16_reused\":" + std::to_string(router_bf16_owner->reused) + ",\n";
+    if (buffer_request.shared_router_gate) {
+        std::uint64_t gate_row_bytes = 0;
+        for (const auto& row : router_bf16_owner->shared_gate_copies) gate_row_bytes += row.bytes;
+        optimization_profile_receipt += "  \"qwen_router_shared_gate_rows\":" +
+            std::to_string(router_bf16_owner->shared_gate_copies.size()) + ",\n" +
+            "  \"qwen_router_shared_gate_bytes\":" + std::to_string(gate_row_bytes) + ",\n";
+    }
     std::shared_ptr<const strix::HipDenseTrellisPack> dense_trellis_pack;
     std::string dense_trellis_configuration_receipt;
 #if defined(STRIX_HAS_EXPERIMENTAL_DENSE_TRELLIS)
@@ -2887,10 +3125,34 @@ static int run_decode_entry(
     };
     // Auto tries the same admission as =1, falling back silently to the warm path if setup cannot establish it.
     // Admitted runs retain =1's data path, credit, diagnostics and receipt (src/ple_reclaim.cpp).
-    const auto ple_reclaim_mode = strix::decode_cli::ple_reclaim_mode(options, residency_policy, graph_mode);
+    std::uint64_t paged_ple_interior_bytes = 0;
+    std::shared_ptr<strix::PagedPleSource> paged_ple_source;
+    if (options.ple_paged) {
+        const auto& table = strix::paged_ple_table(manifest);
+        const auto index = static_cast<std::uint32_t>(&table - manifest.tensors.data());
+        const auto* binding = strix::find_runtime_tensor_binding(model_residency.binding(), index);
+        if (!binding) throw std::invalid_argument("STRIX_PLE_PAGED requires a bound n-gram table");
+        auto registered = model_residency.registered_file_backings();
+        if (dense_q6p_pack) {
+            const auto other = dense_q6p_pack->residency->registered_file_backings();
+            registered.insert(registered.end(), other.begin(), other.end());
+        }
+        paged_ple_interior_bytes = strix::prepare_paged_ple_table(mapped, table, *binding, registered);
+        paged_ple_source = std::make_shared<strix::PagedPleSource>(mapped_owner, table, *binding,
+            options.ple_paged_inflight_ios);
+        std::cerr << "ple-paged: " << paged_ple_source->reader() << ", " << paged_ple_interior_bytes
+                  << " table bytes advised away\n";
+        optimization_profile_receipt += "  \"ple_paged_table_interior_bytes\":" +
+            std::to_string(paged_ple_interior_bytes) + ",\n";
+        optimization_profile_receipt += "  \"ple_paged_reader\":\"" + std::string(paged_ple_source->reader()) + "\",\n";
+        optimization_profile_receipt += "  \"ple_paged_direct_cache_bytes\":" +
+            std::to_string(strix::ple_paged_cache_bytes) + ",\n";
+    }
+    const auto ple_reclaim_mode = options.ple_paged ? strix::ple_reclaim::Mode::off :
+        strix::decode_cli::ple_reclaim_mode(options, residency_policy, graph_mode);
     const bool ple_reclaim_requested = ple_reclaim_mode != strix::ple_reclaim::Mode::off;
-    if (!ple_reclaim_requested && strix::ple_reclaim::requested() != strix::ple_reclaim::Mode::off) {
-        const char* rolling = std::getenv("STRIX_PLE_ROLLING"), *exact = std::getenv("STRIX_CTX_EXACT_MEMORY");
+    if (!options.ple_paged && !ple_reclaim_requested && strix::ple_reclaim::requested() != strix::ple_reclaim::Mode::off) {
+        const char* rolling = ::strix::levers::raw("STRIX_PLE_ROLLING"), *exact = ::strix::levers::raw("STRIX_CTX_EXACT_MEMORY");
         if ((!rolling || rolling[0] != '0') && (!exact || exact[0] != '0')) {
             const auto witness = strix::decode_cli::ple_reclaim_inactive_witness(options, residency_policy, graph_mode);
             std::fputs(witness.c_str(), stderr);
@@ -2924,17 +3186,17 @@ static int run_decode_entry(
         model_owner_inventory.emplace(shared_model_inventory);
     std::shared_ptr<strix::ple_reclaim::Prefetcher> ple_reclaimer;
     if (ple_reclaim_requested) {
-        const auto rolling_h = strix::decode_cli::ple_rolling_prompt_supported(options) && strix::ctx_exact_memory_enabled("STRIX_PLE_ROLLING") ? strix::ple_reclaim::rolling_positions(std::getenv("STRIX_PLE_ROLLING"),
-            std::getenv("STRIX_CTX_EXACT_MEMORY"), std::getenv("STRIX_PLE_ROLLING_POSITIONS")) : 0U;
+        const auto rolling_h = strix::decode_cli::ple_rolling_prompt_supported(options) && strix::ctx_exact_memory_enabled("STRIX_PLE_ROLLING") ? strix::ple_reclaim::rolling_positions(::strix::levers::raw("STRIX_PLE_ROLLING"),
+            ::strix::levers::raw("STRIX_CTX_EXACT_MEMORY"), ::strix::levers::raw("STRIX_PLE_ROLLING_POSITIONS")) : 0U;
         const auto cap = rolling_h
-            ? strix::ple_reclaim::rolling_cap_bytes(std::getenv("STRIX_PLE_ROLLING_CAP_BYTES")) : 0U;
+            ? strix::ple_reclaim::rolling_cap_bytes(::strix::levers::raw("STRIX_PLE_ROLLING_CAP_BYTES")) : 0U;
         ple_reclaimer = strix::decode_cli::setup_ple_or_resident(ple_reclaim_mode, [&] {
             const strix::ManifestTensor* table = nullptr;
             for (const auto& tensor : manifest.tensors) {
                 if (tensor.residency != strix::ResidencyPolicy::file_backed_candidate) continue;
                 if (table || tensor.role != strix::TensorRole::ngram_table || tensor.dimensions.size() != 2 ||
                     !strix::ple_stored_row_bytes(tensor.ggml_type, tensor.dimensions[0]))
-                    throw std::invalid_argument("STRIX_PLE_RECLAIMABLE=1 requires one BF16, IQ4_NL or Q5_1 file-backed n-gram table");
+                    throw std::invalid_argument("STRIX_PLE_RECLAIMABLE=1 requires one BF16, IQ4_NL, Q5_1 or Q8_0 file-backed n-gram table");
                 table = &tensor;
             }
             if (!table || !model_owner_inventory) throw std::invalid_argument("STRIX_PLE_RECLAIMABLE=1: no file-backed PLE table");
@@ -2976,7 +3238,7 @@ static int run_decode_entry(
                 config.rolling_positions = 0;
                 std::fprintf(stderr, "ple-rolling: prompt-wide mode retained: mapper protects interior PLE pages\n");
             }
-            const auto contract = strix::build_ple_hash_contract(model);
+            const auto contract = strix::build_ple_history_hash_contract(model);
             config.bounded_turns = options.mtp.enabled;
             strix::decode_cli::bind_ple_reclaim_mapping(config,mapped_owner);
             // The leased route charges a fixed replaceable source cache. Target
@@ -2984,7 +3246,7 @@ static int run_decode_entry(
             // The historical route retains its G-dependent allowance.
             const std::uint64_t lookups_per_token = options.mtp.enabled
                 ? (options.mtp.candidate_depth ? options.mtp.candidate_depth + 1ULL : 9ULL) : 1ULL;
-            const char* decode_bytes = std::getenv("STRIX_PLE_RECLAIM_DECODE_BYTES");
+            const char* decode_bytes = ::strix::levers::raw("STRIX_PLE_RECLAIM_DECODE_BYTES");
             config.decode_allowance_bytes = strix::ple_reclaim::decode_allowance(config.rolling_positions ? 0U : options.generate_tokens, config.rolling_positions ? 1U : lookups_per_token,
                 contract.head_count, page, decode_bytes ? std::strtoull(decode_bytes, nullptr, 10) : 0U);
             if (!options.http_serve && !options.rtx_state_import_file.empty())
@@ -2992,10 +3254,10 @@ static int run_decode_entry(
             config.ahead_rows = 2U * options.known_prefix_prefill_rows;
             if (config.rolling_positions)
                 config.critical_rows = options.known_prefix_prefill_rows;
-            if (const char* v = std::getenv("STRIX_PLE_RECLAIM_AHEAD_ROWS"); v && std::strtoull(v, nullptr, 10))
+            if (const char* v = ::strix::levers::raw("STRIX_PLE_RECLAIM_AHEAD_ROWS"); v && std::strtoull(v, nullptr, 10))
                 config.ahead_rows = std::strtoull(v, nullptr, 10);
-            if (const char* v = std::getenv("STRIX_PLE_RECLAIM_STRICT")) config.strict = v[0] != '0';   // default strict
-            if (const char* v = std::getenv("STRIX_PLE_STAGE_PREFETCH")) config.stage_prefetch = v[0] != '0';
+            if (const char* v = ::strix::levers::raw("STRIX_PLE_RECLAIM_STRICT")) config.strict = v[0] != '0';   // default strict
+            if (const char* v = ::strix::levers::raw("STRIX_PLE_PREPARED_ROWS_PREFETCH")) config.stage_prefetch = v[0] != '0';
             return std::make_shared<strix::ple_reclaim::Prefetcher>(config, contract,
                 std::span<const std::uint32_t>(options.tokens.data(), options.tokens.size()),
                 ple_reclaim_mode == strix::ple_reclaim::Mode::automatic);
@@ -3116,7 +3378,7 @@ static int run_decode_entry(
             "  \"model_setup_peak_reserved_bytes\":" + std::to_string(reservation.setup_peak_reserved_bytes) + ",\n" +
             "  \"model_copy_reservation_scope\":\"declared-virtual-backing-not-physical-residency\",\n";
     }();
-    strix::q8_projection_organization::validate_resident_weights(q8_organization_plan, model_residency.binding());
+    strix::q8_weight_projection_organization::validate_resident_weights(q8_organization_plan, model_residency.binding());
     // Admission of actual device views happens before any token can enqueue work.
     for(const auto& projection:qsa_prefetch_plan.projections) {
         if(!projection.eligible) continue;
@@ -3258,7 +3520,7 @@ static int run_decode_entry(
             auto owner = std::make_shared<ServingSessionOwner>(mapped_owner, model_owner, original_work_device,
                 model, compiled, manifest, wave_router_admission, tensor_access, state_layout,
                 requested_ple_policy,
-                options.planned_ple_io, epoch, static_cast<std::uint64_t>(i) + 1U,
+                options.planned_ple_io, options.ple_paged, options.ple_paged_inflight_ios, epoch, static_cast<std::uint64_t>(i) + 1U,
                 options.host_dispatch_telemetry, options.execution_telemetry_trace);
             strix::SerialGreedyRequest serve_request{prefixes[i], model.vocab_size, options.context_tokens,
                 options.generate_tokens, generation_eos};
@@ -3268,7 +3530,7 @@ static int run_decode_entry(
                     std::optional<strix::ExecutionTelemetryBinding> observed;
                     if (owner->telemetry()) observed.emplace(&owner->counters, owner->correlation(0));
                     owner->initialize([&](const strix::ExecutionMemoryBinding& scratch) {
-                        strix::q8_projection_organization::validate_output_steps(q8_organization_plan,
+                        strix::q8_weight_projection_organization::validate_output_steps(q8_organization_plan,
                             model, compiled, tensor_access, scratch, model_residency.binding());
                         strix::hc_projection_prefetch::validate_runtime(hc_next_tile_plan,
                             model, manifest, compiled, tensor_access, scratch, model_residency.binding());
@@ -3415,7 +3677,7 @@ static int run_decode_entry(
         correlation.phase = strix::ExecutionPhase::prepare;
         strix::set_execution_correlation(correlation);
     }
-    strix::q8_projection_organization::validate_output_steps(
+    strix::q8_weight_projection_organization::validate_output_steps(
         q8_organization_plan, model, compiled, tensor_access, memory.scratch(), model_residency.binding());
     strix::hc_projection_prefetch::validate_runtime(
         hc_next_tile_plan, model, manifest, compiled, tensor_access, memory.scratch(), model_residency.binding());
@@ -3424,11 +3686,11 @@ static int run_decode_entry(
         memory.scratch(),
         memory.state());
 
-    strix::FileMappedPleLookupBackend
-        mapped_ple_lookup;
+    strix::FileMappedPleEmbeddingLookupBackend
+        mapped_ple_embedding_lookup(options.ple_paged,options.ple_paged_inflight_ios,paged_ple_source);
     // Only the explicit MTP request needs an independently retained PLE parent.
     auto mtp_mapped_ple_owner = options.mtp.enabled
-        ? std::make_shared<strix::FileMappedPleLookupBackend>() : std::shared_ptr<strix::FileMappedPleLookupBackend>{};
+        ? std::make_shared<strix::FileMappedPleEmbeddingLookupBackend>(options.ple_paged,options.ple_paged_inflight_ios,paged_ple_source) : std::shared_ptr<strix::FileMappedPleEmbeddingLookupBackend>{};
     auto ple_turn = ple_reclaimer && options.mtp.enabled ? ple_reclaimer->begin_turn() : nullptr;
     if (mtp_mapped_ple_owner) mtp_mapped_ple_owner->bind_residency(ple_turn);
     MappedModelIoSource
@@ -3437,28 +3699,28 @@ static int run_decode_entry(
     const auto planned_ple_policy = requested_ple_policy;
     auto retained_ple_source = options.ple_cache_rows || options.known_prefix_prefill_rows || options.mtp.enabled
         ? std::make_shared<MappedModelIoSource>(mapped_owner) : std::shared_ptr<MappedModelIoSource>{};
-    std::optional<strix::PlannedPleLookupBackend> local_planned_ple_lookup;
-    std::shared_ptr<strix::PlannedPleLookupBackend> prefill_ple_owner;
+    std::optional<strix::PlannedPleEmbeddingLookupBackend> local_planned_ple_embedding_lookup;
+    std::shared_ptr<strix::PlannedPleEmbeddingLookupBackend> prefill_ple_owner;
     if (options.known_prefix_prefill_rows || options.mtp.enabled)
-        prefill_ple_owner = std::make_shared<strix::PlannedPleLookupBackend>(*retained_ple_source,
+        prefill_ple_owner = std::make_shared<strix::PlannedPleEmbeddingLookupBackend>(*retained_ple_source,
             planned_ple_policy, retained_ple_source);
-    else local_planned_ple_lookup.emplace(retained_ple_source ? *retained_ple_source : mapped_model_io,
+    else local_planned_ple_embedding_lookup.emplace(retained_ple_source ? *retained_ple_source : mapped_model_io,
         planned_ple_policy, retained_ple_source);
-    auto& planned_ple_lookup = prefill_ple_owner ? *prefill_ple_owner : *local_planned_ple_lookup;
+    auto& planned_ple_embedding_lookup = prefill_ple_owner ? *prefill_ple_owner : *local_planned_ple_embedding_lookup;
     const auto ple_cache_completed_receipt = [&]() -> std::string {
-        return options.ple_cache_rows ? "  \"ple_row_cache\":" + ple_row_cache_json(planned_ple_lookup.cache_stats()) + ",\n" : std::string{};
+        return options.ple_cache_rows ? "  \"ple_row_cache\":" + ple_row_cache_json(planned_ple_embedding_lookup.cache_stats()) + ",\n" : std::string{};
     };
-    strix::PleLookupBackend* ple_lookup =
+    strix::PleEmbeddingLookupBackend* ple_embedding_lookup =
         options.planned_ple_io
-            ? static_cast<strix::PleLookupBackend*>(
-                  &planned_ple_lookup)
-            : static_cast<strix::PleLookupBackend*>(
-                  mtp_mapped_ple_owner ? mtp_mapped_ple_owner.get() : &mapped_ple_lookup);
+            ? static_cast<strix::PleEmbeddingLookupBackend*>(
+                  &planned_ple_embedding_lookup)
+            : static_cast<strix::PleEmbeddingLookupBackend*>(
+                  mtp_mapped_ple_owner ? mtp_mapped_ple_owner.get() : &mapped_ple_embedding_lookup);
 
-    const auto ple_hash_contract =
-        strix::build_ple_hash_contract(
+    const auto ple_history_hash_contract =
+        strix::build_ple_history_hash_contract(
             model);
-    strix::PleLookupPrefetchState
+    strix::PleEmbeddingLookupPrefetchState
         ple_prefetch;
 
     strix::ExecutionRuntimeResources
@@ -3475,10 +3737,10 @@ static int run_decode_entry(
         &state_layout;
     resources.session_state_memory =
         &memory.state();
-    resources.ple_lookup =
-        ple_lookup;
-    resources.ple_hash_contract =
-        &ple_hash_contract;
+    resources.ple_embedding_lookup =
+        ple_embedding_lookup;
+    resources.ple_history_hash_contract =
+        &ple_history_hash_contract;
     resources.ple_prefetch =
         &ple_prefetch;
 
@@ -3540,7 +3802,10 @@ static int run_decode_entry(
         gdn_islands ? &deferred_moe->resources() : &resources, gdn_islands);
     if (launcher_catalog->audit(compiled, launchers).missing_steps)
         throw std::logic_error("HIP launcher catalog is incomplete for actual compiled execution");
-    const auto launch_plan = strix::compile_launch_plan(compiled, launchers);
+    const auto launch_plan = strix::HipLauncherCatalog::compile_resident_step(compiled, launchers);
+    if (launch_plan.catalogued_steps)
+        std::cerr << "HIP resident catalogue: " << launch_plan.catalogued_steps << " bound serial stages"
+                  << " execution " << launch_plan.execution_identity << " launch plan " << launch_plan.plan_identity << '\n';
     std::string uma_setup_observation_receipt,base_runtime_owner_inventory_receipt;
     if (options.execution_inventory) {
         const auto observed = strix::observe_linux_uma_memory();
@@ -3592,7 +3857,7 @@ static int run_decode_entry(
         prefill_launcher_catalog->register_for_compiled_execution(*compiled_prefill, prefill_launchers, &prefill_resources);
         if (prefill_launcher_catalog->audit(*compiled_prefill, prefill_launchers).missing_steps)
             throw std::logic_error("HIP launcher catalog is incomplete for the prefill serial execution");
-        prefill_launch_plan.emplace(strix::compile_launch_plan(*compiled_prefill, prefill_launchers));
+        prefill_launch_plan.emplace(strix::HipLauncherCatalog::compile_resident_step(*compiled_prefill, prefill_launchers));
         prefill_dispatcher.emplace(*prefill_launch_plan, active_observer);
     }
     std::unique_ptr<strix::HipMoeOverlapDispatcher> moe_overlap;
@@ -3621,6 +3886,20 @@ static int run_decode_entry(
         graph_memory.capture_peak_bytes = options.execution.graph_capture_peak_bytes;
         graph_memory.budget_bytes = options.execution.graph_budget_bytes;
         graph = std::make_unique<strix::HipSerialGraph>(compiled, launcher_catalog, experiment_owner, graph_memory);
+    }
+    // --image-rows: the images of the prompt for the whole run (shared image prompt hooks, Qwen spec binding).
+    std::unique_ptr<strix::HipImagePrompt> image_prompt;
+    if (!options.image_rows.empty()) {
+        if (model.qwen_rotary_table) throw std::invalid_argument("--image-rows needs the native rotary (no YaRN)");
+        const auto binding = strix::qwen_vision::qwen4_image_prompt_binding();
+        if (binding.width != model.hidden_size) throw std::invalid_argument("--image-rows: the model is not the bound Qwen4 width");
+        const auto plan = strix::vision::plan_image_rows_files(options.image_rows, options.tokens, binding, options.context_tokens);
+        const strix::HipImageRotary rotary{strix::qwen_vision::qwen4_rotary_axis(), model.rope_theta,
+                                           static_cast<std::uint32_t>(model.rotary_dim()), strix::qwen_vision::qwen4_pool_group()};
+        image_prompt = std::make_unique<strix::HipImagePrompt>(plan, &rotary);
+        for (const auto& span : plan.spans)
+            std::fprintf(stderr, "image rows: %u rows at prompt index %llu\n", span.count, static_cast<unsigned long long>(span.first));
+        std::fprintf(stderr, "image prompt: %zu images, rotary delta %lld\n", plan.spans.size(), static_cast<long long>(plan.delta));
     }
 
     const auto identities =
@@ -3661,11 +3940,11 @@ static int run_decode_entry(
     strix::qwen_pp::PairGeometry pair_geometry;
     if (strix::qwen_pp::pipe_enabled())
         pair_geometry = strix::qwen_pp::PairGeometry::of(model.hidden_layers, model.hidden_size, model.hc_count);
-    const char* pair_cut_env = std::getenv("STRIX_QWEN_PF_PIPE_CUT");
-    const char* pair_cost_env = std::getenv("STRIX_QWEN_PF_PIPE_COSTS");
+    const char* pair_cut_env = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_CUT");
+    const char* pair_cost_env = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_COSTS");
     // PR-3 stage emulation: the pair chunk (STRIX_QWEN_PF_PIPE_CHUNK) is the tile, as the pair route sets it.
     if (!strix::qwen_pp::pipe_enabled() && strix::envcfg::text("STRIX_QWEN_PF_STAGE_EMULATE") && options.known_prefix_prefill_rows)
-        if (const char* emulate_chunk = std::getenv("STRIX_QWEN_PF_PIPE_CHUNK"); emulate_chunk && *emulate_chunk)
+        if (const char* emulate_chunk = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_CHUNK"); emulate_chunk && *emulate_chunk)
             options.known_prefix_prefill_rows = static_cast<std::uint32_t>(std::strtoul(emulate_chunk, nullptr, 10));
     if (strix::qwen_pp::pipe_enabled()) {
         strix::qwen_pp::LegalCuts pair_legal{};
@@ -3688,17 +3967,20 @@ static int run_decode_entry(
                 strix::qwen_pp::choose_cut(pair_costs, pair_legal, pair_legal_half, strix::pair::chain::process_stage_cost_scale());
         } else {
             const auto pair_cut = strix::qwen_pp::resolve_stage_cut(pair_cut_env, pair_legal, pair_legal_half,
-                pair_policy->half_cut.on, pair_geometry);
+                pair_policy->half_cut.on && (!options.mtp.enabled || pair_policy->force_pipeline), pair_geometry);
             pair_prediction.cut = pair_cut.layer;
             pair_prediction.half = pair_cut.half;
         }
         const auto pair_legacy_rows = options.known_prefix_prefill_rows;
         const auto pair_route = strix::qwen_pp::resolve_pair_route(options.tokens.size(), pair_legacy_rows,
-            std::getenv("STRIX_QWEN_PF_PIPE_CHUNK"), pair_cost_bucket ? &*pair_cost_bucket : nullptr, pair_prediction,
-            pair_policy->chunk_policy.on, pair_policy->single_tiles.on, pair_policy->execution);
+            ::strix::levers::raw("STRIX_QWEN_PF_PIPE_CHUNK"), pair_cost_bucket ? &*pair_cost_bucket : nullptr, pair_prediction,
+            pair_policy->chunk_policy.on, pair_policy->single_tiles.on, pair_policy->execution, pair_policy->force_pipeline,
+            pair_policy->native_tail);
         const auto& choice = pair_route.chunk;
         options.known_prefix_prefill_rows = pair_route.tile_rows;
         pair_prompt_route = pair_route.route;
+        options.qwen_pair_cut = pair_prediction.stage();
+        options.qwen_pair_fixed_tiles = pair_policy->force_pipeline;
         options.qwen_pair_prefix = pair_prompt_route.prefix;
         options.qwen_pair_reason = pair_prompt_route.reason;
         std::fprintf(stderr, "qwen-pair regime policy=%s mode=%s chunk=%u chunks=%llu model-pipeline-ms=%.0f "
@@ -3712,7 +3994,7 @@ static int run_decode_entry(
             throw std::invalid_argument("session save after a two-node prefill requires a prompt length "
                 "that is a multiple of the chunk size");
         if (strix::qwen_pp::decode_enabled() && !pair_prompt_route.prefix &&
-            std::getenv("STRIX_QWEN_PF_PIPE_RANK")[0] == '1') return 0;
+            ::strix::levers::raw("STRIX_QWEN_PF_PIPE_RANK")[0] == '1') return 0;
         std::fprintf(stderr, "qwen-pair chunk-rows=%u legacy-rows=%u chunk-source=%s cost-bucket=%llu\n",
             choice.rows, pair_legacy_rows, choice.reason, static_cast<unsigned long long>(pair_bucket));
     }
@@ -4029,12 +4311,13 @@ static int run_decode_entry(
                 effective.options.session_ram_bytes=options.session_ram_bytes;
                 setup_growth=known_prefill_runtime_payload;
             } else {
+                const auto mapping_credit = ple_reclaimer ? ple_reclaimer->credit_bytes() : paged_ple_interior_bytes;
                 if (options.http_serve && !deployment.plan) {
                     // Refit against the actual retained ledger before enforcing
                     // its unchanged limits. A default cap is never a hard owner.
                     const auto actual = strix::decode_cli::plan_known_prefill_reservation(
                         prefill_live, growth, known_prefill_runtime_payload, {},
-                        ple_reclaimer ? ple_reclaimer->credit_bytes() : 0U, rolling_metadata, mtp_growth);
+                        mapping_credit, rolling_metadata, mtp_growth);
                     strix::decode_cli::fit_http_session_ram(options,actual.setup_peak_reserved_bytes,
                         options.known_prefill_uma_budget);
                     effective.options.session_ram_bytes=options.session_ram_bytes;
@@ -4042,7 +4325,7 @@ static int run_decode_entry(
                 known_prefill_reservation = strix::decode_cli::plan_known_prefill_reservation(
                     prefill_live, growth, known_prefill_runtime_payload,
                     {options.known_prefill_uma_budget, options.known_prefill_uma_budget},
-                    ple_reclaimer ? ple_reclaimer->credit_bytes() : 0U, rolling_metadata, mtp_growth);
+                    mapping_credit, rolling_metadata, mtp_growth);
                 growth=add(growth,add(rolling_metadata,mtp_growth.retained));
                 setup_growth=add(known_prefill_runtime_payload,mtp_growth.temporary);
             }
@@ -4162,7 +4445,7 @@ static int run_decode_entry(
             if (compiled_prefill)
                 known_tail_backends.back()->set_executor_handoff({&compiled, &resources}, {&*compiled_prefill, &prefill_resources});
         }
-        if (const char* group_env = std::getenv("STRIX_PROMPT_BATCH_ROWS");
+        if (const char* group_env = ::strix::levers::raw("STRIX_PROMPT_BATCH_ROWS");
             group_env && known_prefill_plan && strix::decode_cli::mtp_tiled_prompt(options) &&
             std::strtoull(group_env, nullptr, 10) > options.known_prefix_prefill_rows) {
             const auto group_rows = std::strtoull(group_env, nullptr, 10);
@@ -4193,7 +4476,7 @@ static int run_decode_entry(
         const bool rtx_state_registry = session_cache_enabled || (!strix::decode_cli::prefix_state_cache_requested(options) &&
             (options.known_prefix_prefill_rows && options.known_prefix_window) &&
                 (options.rtx_state_import || strix::decode_cli::rtx_state_export_request() ||
-                    strix::decode_cli::prompt_state_digest_request(options.prefix_batch_cert) || std::getenv("STRIX_FINAL_STATE_DIGEST")));
+                    strix::decode_cli::prompt_state_digest_request(options.prefix_batch_cert) || ::strix::levers::raw("STRIX_FINAL_STATE_DIGEST")));
         if (strix::decode_cli::prefix_state_cache_requested(options) || rtx_state_registry) {
             if (!known_prefill_plan || !known_prefix_backend)
                 throw std::logic_error("prefix state cache reached a route other than the tiled known-prefix prefill");
@@ -4337,11 +4620,11 @@ static int run_decode_entry(
     }
 #endif
     if (options.mtp.enabled) {
-        std::shared_ptr<strix::PleLookupBackend> owned_ple = options.planned_ple_io
-            ? std::static_pointer_cast<strix::PleLookupBackend>(prefill_ple_owner)
-            : std::static_pointer_cast<strix::PleLookupBackend>(mtp_mapped_ple_owner);
+        std::shared_ptr<strix::PleEmbeddingLookupBackend> owned_ple = options.planned_ple_io
+            ? std::static_pointer_cast<strix::PleEmbeddingLookupBackend>(prefill_ple_owner)
+            : std::static_pointer_cast<strix::PleEmbeddingLookupBackend>(mtp_mapped_ple_owner);
         auto parents = std::make_shared<strix::decode_cli::MtpDecodeTargetParents>(
-            experiment_owner, launcher_catalog, std::move(owned_ple), ple_hash_contract);
+            experiment_owner, launcher_catalog, std::move(owned_ple), ple_history_hash_contract);
         parents->assets = ple_mtp_assets;
         if (compiled_prefill && !strix::decode_cli::mtp_tiled_prompt(options)) {
             if (!prefill_dispatcher || !prefill_scratch) throw std::logic_error("MTP split prefill lacks its prompt launchers");
@@ -4582,17 +4865,18 @@ static int run_decode_entry(
             request_experiment->resources.model_manifest = experiment_owner->resources.model_manifest;
             request_experiment->resources.tensor_access = experiment_owner->resources.tensor_access;
             request_experiment->resources.session_state_layout = experiment_owner->resources.session_state_layout;
-            std::shared_ptr<strix::PleLookupBackend> request_ple = options.planned_ple_io
-                ? std::static_pointer_cast<strix::PleLookupBackend>(std::make_shared<strix::PlannedPleLookupBackend>(
+            std::shared_ptr<strix::PleEmbeddingLookupBackend> request_ple = options.planned_ple_io
+                ? std::static_pointer_cast<strix::PleEmbeddingLookupBackend>(std::make_shared<strix::PlannedPleEmbeddingLookupBackend>(
                     *retained_ple_source, planned_ple_policy, retained_ple_source))
-                : std::static_pointer_cast<strix::PleLookupBackend>(std::make_shared<strix::FileMappedPleLookupBackend>());
+                : std::static_pointer_cast<strix::PleEmbeddingLookupBackend>(std::make_shared<strix::FileMappedPleEmbeddingLookupBackend>(
+                    options.ple_paged,options.ple_paged_inflight_ios,paged_ple_source));
             auto request_catalog = std::make_shared<strix::HipLauncherCatalog>(model, catalog_config);
             stack->parents = std::make_shared<strix::decode_cli::MtpDecodeTargetParents>(
-                request_experiment, request_catalog, std::move(request_ple), ple_hash_contract);
+                request_experiment, request_catalog, std::move(request_ple), ple_history_hash_contract);
             request_catalog->register_for_compiled_execution(compiled, stack->launchers, &stack->parents->resources);
             if (request_catalog->audit(compiled, stack->launchers).missing_steps)
                 throw std::logic_error("HIP launcher catalog is incomplete for a cohort request");
-            stack->plan.emplace(strix::compile_launch_plan(compiled, stack->launchers));
+            stack->plan.emplace(strix::HipLauncherCatalog::compile_resident_step(compiled, stack->launchers));
             stack->dispatcher.emplace(*stack->plan, active_observer);
             const auto request_identities = strix::build_runtime_execution_identities(
                 compiled.execution_identity, compiled.arena, stack->parents->resources);
@@ -4740,9 +5024,9 @@ static int run_decode_entry(
             // Resident unlocked registered model pages count as reclaimable in MemAvailable,
             // but reclaiming them evicts every GPU queue of this process: not available to slots.
             const auto unlocked_registered = model_residency.registered_bytes() - model_residency.registered_locked_bytes();
-            const auto reserve_env = std::getenv("STRIX_PLE_SERVE_RESERVE");
+            const auto reserve_env = ::strix::levers::raw("STRIX_PLE_SERVE_RESERVE");
             // Opt-in: reserving the table can cost T8192 and slots on a full node.
-            const bool reserve_ple = !strix::hip_model_copy_all_mode() && reserve_env && reserve_env[0] == '1';
+            const bool reserve_ple = !options.ple_paged && !strix::hip_model_copy_all_mode() && reserve_env && reserve_env[0] == '1';
             std::uint64_t reserved_table_bytes = 0;
             if (reserve_ple && warmed_file_backed_bytes) {
                 strix::HipModelResidencyPolicy policy;
@@ -4872,7 +5156,7 @@ static int run_decode_entry(
         std::size_t eager_slots = batch_slots;
         const auto rewarm_before_listen = [&] {
             // Slot allocation after the startup warm reclaims part of the table. STRIX_PLE_REWARM=0 skips it.
-            const auto rewarm = std::getenv("STRIX_PLE_REWARM");
+            const auto rewarm = ::strix::levers::raw("STRIX_PLE_REWARM");
             if(!warmed_file_backed_bytes || ple_reclaimer || strix::hip_model_copy_all_mode() || (rewarm && rewarm[0]=='0')) return;
             // Repopulating may reclaim other pages: only with every registered model byte locked (a reclaimed
             // registration evicts the process's GPU queues) and only if the missing pages fit with 4 GiB to spare.
@@ -4906,7 +5190,7 @@ static int run_decode_entry(
             (void)warm_file_backed_tensors(mapped,manifest,true);
         };
         if (options.http_serve && batch_slots) {
-            const char* eager = std::getenv("STRIX_HTTP_EAGER_SLOTS");
+            const char* eager = ::strix::levers::raw("STRIX_HTTP_EAGER_SLOTS");
             std::uint32_t count = strix::serve::kDefaultEagerSlots;
             if (eager) {
                 const auto parsed = strix::decode_cli::parse_u64(eager, "STRIX_HTTP_EAGER_SLOTS");
@@ -4961,7 +5245,7 @@ static int run_decode_entry(
                 future=prefill_checked_add(future,prefill_checked_mul(model.vocab_size,prefill_checked_add(row,77U)));
                 future=prefill_checked_add(future,prefill_checked_add(prefill_checked_mul((model.vocab_size+255U)/256U,32U),4096U));
                 future=prefill_checked_add(future,4U*(11U*640U+1U)+2U*4U*10240U*4U);
-                const char* pipe=std::getenv("STRIX_PREFILL_PIPE");
+                const char* pipe=::strix::qpf2k::raw("STRIX_PREFILL_PIPE");
                 const auto copies=pipe && (std::strtoul(pipe,nullptr,0)&1U)?2U:1U;
                 cache_prompt_transient=prefill_checked_mul(prefill_checked_mul(prefill_checked_mul(
                     options.known_prefix_prefill_rows,model.hidden_size),model.hc_count),2U*copies);
@@ -5108,6 +5392,39 @@ static int run_decode_entry(
             };
         }
         auto make_window = window_factory_for(parents, batch_stream);
+        // --vision: image prompts run under the shared HIP image hooks (rows splice and per-row rotary), bound to the
+        // Qwen spec, on the single-request route (hooks open on the bridge thread for the request) and on the batch
+        // route (per-request resources, entered per slot step; rows below the override boundary never share a run).
+        // Prefix state cache and sessions key an image prompt by vision::image_cache_key.
+        if (!options.vision_projector.empty()) {
+            if (!options.http_serve) throw std::invalid_argument("--vision serves on --http-serve");
+            if (model.qwen_rotary_table) throw std::invalid_argument("--vision needs the native rotary (no YaRN)");
+            // State import / export move a peer's state keyed by vocabulary ids; its envelope holds no image identity.
+            if (options.rtx_state_import || !options.rtx_state_import_file.empty() || strix::decode_cli::rtx_state_export_request())
+                throw std::invalid_argument("--vision: run without RTX state import / export");
+            options.image_hidden = static_cast<std::uint32_t>(model.hidden_size);
+            options.image_request_scope = [&model, context = options.context_tokens](std::span<const std::uint32_t> ids,
+                const std::shared_ptr<const strix::session::EmbedTable>& table, bool open_here) {
+                const auto plan = strix::vision::plan_image_prompt(ids, table, strix::qwen_vision::qwen4_image_prompt_binding(), context);
+                const strix::HipImageRotary rotary{strix::qwen_vision::qwen4_rotary_axis(), model.rope_theta,
+                                                   static_cast<std::uint32_t>(model.rotary_dim()), strix::qwen_vision::qwen4_pool_group()};
+                strix::decode_cli::ImageRequestPrompt out;
+                out.tokens = plan.tokens;
+                out.prompt = open_here ? std::make_shared<strix::HipImagePrompt>(plan, &rotary)
+                                       : std::make_shared<strix::HipImagePrompt>(plan, &rotary, strix::HipImagePrompt::Deferred{});
+                return out;
+            };
+#if defined(STRIX_QWEN_VISION_SERVE)
+            options.image_tower_backend = [](const strix::vision::EncoderConfig& c, const strix::vision::EncoderWeights& w)
+                -> std::unique_ptr<strix::vision::EncoderBackend> {
+                std::string why;
+                if (!strix::vision::hip_supported(c, &why)) throw std::runtime_error("--vision: tower not supported on the device: " + why);
+                auto e = std::make_unique<strix::vision::Encoder>(c);
+                e->load(w);
+                return e;
+            };
+#endif
+        }
         if (options.http_serve && !batch_slots)
             parents->serve = strix::decode_cli::make_http_serve(options, "native MTP greedy decode, profile " +
                 std::string(optimization_profile.selected) + ", context " + std::to_string(options.context_tokens),
@@ -5216,16 +5533,16 @@ static int run_decode_entry(
         }
         return result + "],\n";
     };
-    const auto qsa_selection_receipt = [&]() -> std::string {
-        if (!qsa_selection_stats) return {};
+    const auto sparse_key_selection_receipt = [&]() -> std::string {
+        if (!sparse_key_selection_stats) return {};
         std::string result = "  \"qsa_hierarchical_selection\": true,\n"
             "  \"qsa_hierarchical_selection_qualification\": \"not_assessed\",\n"
             "  \"qsa_hierarchical_selection_submissions\": " +
-            std::to_string(qsa_selection_stats->submissions.load(std::memory_order_relaxed)) + ",\n";
+            std::to_string(sparse_key_selection_stats->submissions.load(std::memory_order_relaxed)) + ",\n";
         result += "  \"qsa_hierarchical_selection_layer_submissions\": [";
-        for (std::size_t layer = 0; layer < qsa_selection_stats->layer_submissions.size(); ++layer) {
+        for (std::size_t layer = 0; layer < sparse_key_selection_stats->layer_submissions.size(); ++layer) {
             if (layer) result += ',';
-            result += std::to_string(qsa_selection_stats->layer_submissions[layer].load(std::memory_order_relaxed));
+            result += std::to_string(sparse_key_selection_stats->layer_submissions[layer].load(std::memory_order_relaxed));
         }
         return result + "],\n";
     };
@@ -5264,8 +5581,11 @@ static int run_decode_entry(
         correlation.execution_identity = compiled.execution_identity;
         correlation.row = 0; correlation.rows = 1; correlation.step_id = UINT32_MAX;
         strix::ExecutionCorrelationScope token_correlation(correlation);
-        strix::ExecutionPhaseScope token_phase(session.next_position < options.tokens.size() || !options.generate_tokens
-            ? strix::ExecutionPhase::prefill : strix::ExecutionPhase::token);
+        const bool prompt_row = session.next_position < options.tokens.size() || !options.generate_tokens;
+        strix::ExecutionPhaseScope token_phase(prompt_row ? strix::ExecutionPhase::prefill : strix::ExecutionPhase::token);
+        std::optional<strix::q6p::iu4::SuspendScope> prompt_reference;
+        // The serial scorer consumes held-out tokens through these decode steps.
+        if (options.qwen_decode_iu4 && prompt_row && !options.teacher_forced_score) prompt_reference.emplace();
         original_work_device->require_original();
         if (arena_pin) {
             if (input_access_epoch == UINT64_MAX) throw std::overflow_error("integer input epochs exhausted");
@@ -5297,7 +5617,11 @@ static int run_decode_entry(
                 }
                 throw;
             }
-        } else if (graph) static_cast<void>(graph->execute(session, token));
+        } else if (graph && !(strix::active_hip_image_prompt() &&
+                              strix::active_hip_image_prompt()->release_at(session.next_position)))
+            // graph mode: rows under an image prompt's overrides run eager below; from override_until() the prompt is
+            // released (bitwise native) and the native graph replays. Text runs: no prompt, unchanged.
+            static_cast<void>(graph->execute(session, token));
         else if (prepared_eager) static_cast<void>(strix::execute_prepared_serial_token(
             *prepared_eager, session, resources, token, dispatcher));
         else static_cast<void>(strix::execute_serial_token(compiled, session, resources, token, dispatcher));
@@ -5403,7 +5727,7 @@ static int run_decode_entry(
             metadata.numerical_identity += ";" + std::string(strix::moe_q4k_a8::q5k_gate_up_raw_identity);
         if (dense_a8)
             metadata.numerical_identity += ";dense-a8-q80-v1";
-        if (catalog_config.splitk_hyper_projection)
+        if (hc_splitk_launcher)
             metadata.numerical_identity += ";" + std::string(hc_deferred_norm ? strix::deferred_hc_numerical_identity :
                 catalog_config.splitk_hyper_projection_fp64 ? strix::splitk_hc_fp64_numerical_identity : strix::splitk_hc_fp32_numerical_identity);
         if (metadata.numerical_identity.size() > 512U)
@@ -5465,6 +5789,9 @@ static int run_decode_entry(
     };
 
     setup_phase.reset();
+    if (resident_pair.link) {
+#include "hip_qwen_resident_run.inc"
+    }
     if (options.generate_tokens != 0 || options.known_prefix_window) {
         if (options.prefix_cache_roundtrip) {
             HipSerialGreedyStepBackend
@@ -5647,7 +5974,7 @@ static int run_decode_entry(
                 << optimization_profile_receipt << dense_trellis_completed_receipt() << eager_submission_receipt << overlap_receipt() << execution_inventory_receipt << gdn_output_mode_receipt() << wave_router_mode_receipt << deferred_moe_mode_receipt
                 << strix::decode_detail::qsa_input_dispatch_receipt(qsa_prefetch_stats.get())
                 << shared_dispatch_receipt.completed_counts()
-                << ple_cache_completed_receipt() << qsa_gqa_receipt() << gdn_recurrent_layout_receipt() << qsa_selection_receipt() << gdn_islands_receipt() << strix::decode_detail::deferred_moe_completed_tokens_receipt(deferred_moe.get())
+                << ple_cache_completed_receipt() << qsa_gqa_receipt() << gdn_recurrent_layout_receipt() << sparse_key_selection_receipt() << gdn_islands_receipt() << strix::decode_detail::deferred_moe_completed_tokens_receipt(deferred_moe.get())
                 << "  \"model_content_identity\": \""
                 << strix::model_content_identity_hex(
                        model_residency.binding().
@@ -5742,7 +6069,18 @@ static int run_decode_entry(
         }
 
         std::unique_ptr<strix::HipGreedyOutput> greedy_output;
-        if (options.gpu_greedy_token) {
+        const char* prefill_digest_env=::strix::levers::raw("STRIX_PREFILL_LOGITS_DIGEST");
+        const bool prefill_digest=prefill_digest_env && prefill_digest_env[0]=='1';
+        // Known-prefix plain greedy continuation: EXACT device selection by default unless
+        // a full-logit consumer (RAW, digest, bitcalc, step ledger) is bound for this run.
+        // The rc 139 of the implicit default (allin57 g32f) was the null output dispatcher dereferenced by the
+        // greedy-output receipt below (fixed: omitted_heads_or_zero); it stays an explicit request
+        // (STRIX_KNOWN_PREFIX_DEVICE_GREEDY=1) until its same-build identity + wall device check.
+        static const bool device_greedy_requested = strix::envcfg::flag("STRIX_KNOWN_PREFIX_DEVICE_GREEDY", false);
+        const bool known_prefix_device_greedy = device_greedy_requested &&
+            strix::decode_cli::known_prefix_device_greedy(options) &&
+            !raw_recording && !prefill_digest && !bitcalc.enabled() && !strix::mtp_step_logits_digest_enabled();
+        if (options.gpu_greedy_token || known_prefix_device_greedy) {
             if (model.vocab_size > std::numeric_limits<std::uint32_t>::max())
                 throw std::invalid_argument("GPU greedy vocabulary exceeds uint32");
             greedy_output = std::make_unique<strix::HipGreedyOutput>(
@@ -5751,8 +6089,6 @@ static int run_decode_entry(
                 original_work_device);
         }
         std::function<void(std::uint32_t, std::uint64_t, std::span<const float>)> greedy_recording;
-        const char* prefill_digest_env=std::getenv("STRIX_PREFILL_LOGITS_DIGEST");
-        const bool prefill_digest=prefill_digest_env && prefill_digest_env[0]=='1';
         if (raw_recording || prefill_digest) greedy_recording = [&](std::uint32_t token, std::uint64_t position,
                                                    std::span<const float> values) {
             if(raw_recording) raw_recording->record_token(token, position, values, session, raw_state_reader);
@@ -6070,12 +6406,14 @@ static int run_decode_entry(
         if (const char* emulate_text = strix::envcfg::text("STRIX_QWEN_PF_STAGE_EMULATE");
             emulate_text && *emulate_text && !strix::qwen_pp::pipe_enabled()) {
             const auto emulate_v = static_cast<std::uint32_t>(std::strtoul(emulate_text, nullptr, 10));
-            if (!known_prefill_plan || !known_prefix_owner || model.hidden_layers != 48 || options.tokens.empty())
-                throw std::invalid_argument("stage emulation requires the 48-layer tiled model and a prompt");
+            // Any tiled HC model (Flash Next 48 layers, Qwen4 40): the layers come from the model, the seam row from
+            // SeamGeometry::of(hidden, HC streams), which refuses a model the seam wire cannot carry.
+            if (!known_prefill_plan || !known_prefix_owner || options.tokens.empty())
+                throw std::invalid_argument("stage emulation requires the tiled model and a prompt");
             strix::pair::StageMap emulate_map;
             if (const char* map_text = strix::envcfg::text("STRIX_PAIR_STAGE_MAP"); map_text && *map_text && emulate_v)
                 emulate_map = strix::pair::StageMap::parse(map_text, pair_model_layers);
-            else if (emulate_v) emulate_map = strix::qwen_pp::even_map(emulate_v, pair_model_layers);
+            else if (emulate_v) emulate_map = strix::pair::uniform_stage_map(pair_model_layers, emulate_v);
             else emulate_map.cuts = {strix::pair::StageCut(0U), strix::pair::StageCut(pair_model_layers)};
             const auto emulate_stages = emulate_map.stages();
             strix::KnownPromptChunkRequest emulate_req;
@@ -6157,9 +6495,11 @@ static int run_decode_entry(
                 pair_prompt_size % 8U != 0U || (pair_prompt_size % known_prefill_plan->logical_rows != 0U &&
                 pair_prompt_size % known_prefill_plan->logical_rows < 16U))
                 throw std::invalid_argument("pair prefill requires the tiled model and full tiles or a 16+ row multiple-of-8 tail (prefill-only mode has no handoff for a remainder; set STRIX_QWEN_PF_PIPE_DECODE=1 for any prompt length)");
-            const unsigned pair_rank = std::getenv("STRIX_QWEN_PF_PIPE_RANK")[0] == '0' ? 0U : 1U;
+            const unsigned pair_rank = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_RANK")[0] == '0' ? 0U : 1U;
             if (pair_cost_bucket && session.next_position != 0U)
                 throw std::invalid_argument("pair prefill cost-driven chunk selection requires a fresh prompt");
+            if (options.qwen_pair_fixed_tiles && session.next_position != 0U)
+                throw std::invalid_argument("forced pair prefill requires a fresh prompt");
             const auto pair_cut_text = pair_prediction.stage().text();
             const auto pair_range = pair_rank == 0U ? "0:" + pair_cut_text : pair_cut_text + ":" + std::to_string(pair_geometry.layers);
 #if defined(_WIN32)
@@ -6206,6 +6546,12 @@ static int run_decode_entry(
                 throw std::invalid_argument("pair prefill plan has " + std::to_string(pair_plan.serial_rows) +
                     " serial rows in the pipelined " + std::to_string(pair_prompt_size) + "-row prefix (no seam for a serial row; "
                     "the tail owners must cover the remainder on the 16-row grain)");
+            if (options.qwen_pair_fixed_tiles) {
+                pair_plan.check_fixed_tiles(pair_prompt_size, pair_req.logical_rows);
+                pair_link->agree_prefill(pair_rank, pair_geometry, pair_prediction.stage(), pair_plan,
+                    pair_req.prompt_tokens, mapped.file_sha256(), session.state_layout_identity,
+                    known_prefill_plan->prefill_execution_identity, known_prefill_plan->prefill_kernel_plan_identity);
+            }
             std::fprintf(stderr, "qwen-pair plan frames=%llu rows=%llu last-frame-rows=%llu\n",
                 static_cast<unsigned long long>(pair_plan.units), static_cast<unsigned long long>(pair_plan.rows),
                 static_cast<unsigned long long>(pair_plan.unit_rows.back()));
@@ -6244,8 +6590,7 @@ static int run_decode_entry(
                     const auto pair_chunk_start = std::chrono::steady_clock::now();
                     if (!pair_chunks.advance()) break;
                     const auto pair_rows = static_cast<std::size_t>(pair_chunks.last_unit().end - pair_chunks.last_unit().begin);
-                    if (pair_context.sequence >= pair_plan.units || pair_rows != pair_plan.unit_rows[pair_context.sequence])
-                        throw std::logic_error("pair prefill cursor left its cold plan");
+                    pair_plan.check_frame(pair_context.sequence, pair_rows);
                     if (pair_rank == 1U) pair_pipe.release(pair_context.sequence);
                     if (pair_timeline.enabled()) {
                         const auto pair_chunk_end = std::chrono::steady_clock::now();
@@ -6380,7 +6725,7 @@ static int run_decode_entry(
             if(prefix_state) {
                 strix::decode_cli::QwenTiledPlanConfig plan;
                 plan.rows=paired.logical_rows;
-                const char* sched=std::getenv("STRIX_QPF2K_SCHED");
+                const char* sched=::strix::qpf2k::raw("STRIX_QPF2K_SCHED");
                 plan.schedule=static_cast<std::uint32_t>(strix::qpf2k::effective_sched(
                     sched?std::strtoul(sched,nullptr,0):0UL,paired.schedule_defer));
                 plan.suppressed=strix::qpf2k::suppressed(strix::qpf2k::Item::sched,known_prefix_backend->gsq_model());
@@ -6446,7 +6791,7 @@ static int run_decode_entry(
                         digest_history.empty() ? prompt : digest_history,pending)).c_str());
             }
             // PLE pre-issue: plain eager CLI decode only (prompt consumed above; never an MTP session).
-            if (!options.mtp.enabled && ple_lookup == &mapped_ple_lookup) mapped_ple_lookup.enable_preissue(true);
+            if (!options.mtp.enabled && ple_embedding_lookup == &mapped_ple_embedding_lookup) mapped_ple_embedding_lookup.enable_preissue(true);
             const auto& generated = chunks.finish_greedy();
             if (session_cache_enabled) std::cerr << "session initial_generation_ms=" << std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - initial_generation_start).count() << '\n';
@@ -6469,20 +6814,23 @@ static int run_decode_entry(
         // Plans, streams, arenas, prepared tensor maps and pool reservations above already
         // precede this timer. Move only the remaining immutable first-block admission here;
         // this is startup work, not removed work. No prompt is read or kernel launched.
-        if (options.early_setup && known_prefill_plan && known_prefix_owner &&
-            !options.mtp.enabled && !options.http_serve && !session_cache_enabled && !prefix_state &&
-            !rtx_state_session && options.tokens.size()>=known_prefill_plan->logical_rows &&
-            session.next_position==0 && generation_request_timing_enabled) {
+        if (strix::qpf2k::startup_first_block_decline({.early_setup=options.early_setup,
+                .tiled_owner=known_prefill_plan && known_prefix_owner, .mtp=options.mtp.enabled,
+                .http_serve=options.http_serve, .session_cache=session_cache_enabled, .prefix_state=bool(prefix_state),
+                .rtx_state=bool(rtx_state_session), .request_timing=generation_request_timing_enabled,
+                .prompt_rows=options.tokens.size(), .tile_rows=known_prefill_plan ? known_prefill_plan->logical_rows : 0U,
+                .next_position=session.next_position}).empty()) {
             const auto setup_start=std::chrono::steady_clock::now();
             // Use the existing sibling handoff on a copy; the live decode session and
             // persistent state stay at their original frontier until the real block.
-            strix::qpf2k::prepare_first_block_admission(true, strix::qpf2k::PrefillConstruction::startup,
+            const bool prepared = strix::qpf2k::prepare_first_block_admission(true,
+                strix::qpf2k::PrefillConstruction::startup,
                 *known_prefix_owner,session,[&](auto& setup_session) {
                 if(compiled_prefill)
                     strix::hand_off_serial_session(setup_session,{&compiled,&resources},{&*compiled_prefill,&prefill_resources});
             });
-            const char* timing=std::getenv("STRIX_PREFILL_TIMING");
-            if(timing && timing[0]=='1')
+            const char* timing=::strix::levers::raw("STRIX_PREFILL_TIMING");
+            if(prepared && timing && timing[0]=='1')
                 std::fprintf(stderr,"prefill startup static-setup %.2f ms (outside generation request)\n",
                     std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-setup_start).count());
         }
@@ -6896,7 +7244,8 @@ static int run_decode_entry(
                     << ",\"tiled_rows\":" << tiled_rows << ",\"input_rows\":" << options.tokens.size()
                     << ",\"tier\":\"" << (tier == strix::profile::Name::standard ? "exact" : strix::profile::name(tier))
                     << "\",\"grouped_moe\":" << (options.known_prefix_expert_union ? "true" : "false")
-                    << ",\"moe_wmma\":" << (options.prompt_moe_wmma ? "true" : "false") << "}\n";
+                    << ",\"moe_wmma\":" << (options.prompt_moe_wmma ? "true" : "false")
+                    << ",\"moe_wmma_bf16\":" << (options.prompt_moe_wmma_bf16 ? "true" : "false") << "}\n";
             }
             std::cout << "  \"teacher_forced_route\":\"" << (known_prefill_plan ? "tiled-known-prefix-prefill" : "serial-eager") << "\",\n"
                 << "  \"teacher_forced_tiled_input_rows\":" << tiled_rows << ",\n"
@@ -6982,7 +7331,7 @@ static int run_decode_entry(
                 << "\",\n  \"known_prefix_output_policy_qualification\":\"not_assessed\",\n";
             // This dispatcher sees only the serial suffix/generation path.
             // Native window omissions are reported separately by its owner.
-            std::cout << "  \"known_prefix_serial_lm_heads_omitted\":" << (output_dispatcher ? output_dispatcher->omitted_heads() : 0U)
+            std::cout << "  \"known_prefix_serial_lm_heads_omitted\":" << strix::omitted_heads_or_zero(output_dispatcher.get())
                 << ",\n  \"known_prefix_serial_state_only_steps\":" << backend.prefix_state_elapsed_ms().size() << ",\n";
             const auto observed = known_prefix_main_stats ? *known_prefix_main_stats : known_prefix_backend->stats();
             std::cout << prefix_cache_receipt;
@@ -7092,7 +7441,9 @@ static int run_decode_entry(
                 << "  \"generation_output_full_logits_d2h_bytes\":0,\n"
                 << "  \"generation_output_result_d2h_bytes\":" << stats.result_d2h_bytes << ",\n"
                 << "  \"generation_output_pool_requested_bytes\":" << greedy_output->scratch_bytes() << ",\n"
-                << "  \"prefill_lm_heads_omitted\":" << output_dispatcher->omitted_heads() << ",\n"
+                // The known-prefix greedy route binds no state-only dispatcher (k-graph3: the
+                // unguarded dereference here was the rc 139 of the plain EXACT C1 decode).
+                << "  \"prefill_lm_heads_omitted\":" << strix::omitted_heads_or_zero(output_dispatcher.get()) << ",\n"
                 << "  \"generation_output_timing_scope\":\"full-output-steps-producer-through-selection-and-readback\",\n";
         }
         std::cout << direct_b_completed_receipt();
@@ -7100,7 +7451,7 @@ static int run_decode_entry(
         emit_q4k_a8_counts();
         std::cout << strix::decode_detail::qsa_input_dispatch_receipt(qsa_prefetch_stats.get());
         std::cout << shared_dispatch_receipt.completed_counts();
-        std::cout << ple_cache_completed_receipt() << qsa_gqa_receipt() << gdn_recurrent_layout_receipt() << qsa_selection_receipt() << gdn_islands_receipt() << strix::decode_detail::deferred_moe_completed_tokens_receipt(deferred_moe.get());
+        std::cout << ple_cache_completed_receipt() << qsa_gqa_receipt() << gdn_recurrent_layout_receipt() << sparse_key_selection_receipt() << gdn_islands_receipt() << strix::decode_detail::deferred_moe_completed_tokens_receipt(deferred_moe.get());
         std::cout
             << "  \"model_content_identity\": \""
             << strix::model_content_identity_hex(
@@ -7113,7 +7464,7 @@ static int run_decode_entry(
             << "  \"runtime_compatibility_identity\": "
             << identities.compatibility_identity
             << ",\n"
-            << "  \"ple_lookup\": \""
+            << "  \"ple_embedding_lookup\": \""
             << (options.planned_ple_io
                     ? "planned-pread"
                     : "mapped")
@@ -7220,6 +7571,11 @@ static int run_decode_entry(
               << ',' << '\n'
               << "  \"ranked_moe_router_topk\": " << (options.ranked_moe_router_topk ? "true" : "false") << ",\n"
               << "  \"parallel_moe_router\": " << (options.parallel_moe_router ? "true" : "false") << ",\n"
+              << "  \"decode_f32_residual\": " << (options.qwen_decode_f32_residual ? "true" : "false") << ",\n"
+              // Present only when the row was requested: the route that decided and, when declined, the reason.
+              << (options.qwen_decode_f32_residual_route.empty() ? std::string() :
+                  "  \"decode_f32_residual_route\": \"" + options.qwen_decode_f32_residual_route + "\",\n"
+                  "  \"decode_f32_residual_reason\": \"" + options.qwen_decode_f32_residual_reason + "\",\n")
               << "  \"launch_plan_identity\": "
               << launch_plan.plan_identity
               << ',' << '\n'
@@ -7246,7 +7602,7 @@ static int run_decode_entry(
               << "  \"copied_bytes\": "
               << model_residency.copied_bytes()
               << ',' << '\n'
-              << "  \"ple_lookup\": \""
+              << "  \"ple_embedding_lookup\": \""
               << (options.planned_ple_io
                       ? "planned-pread"
                       : "mapped")
@@ -7257,8 +7613,8 @@ static int run_decode_entry(
               << "  \"ple_max_inflight_ios\": "
               << options.ple_max_inflight_ios
               << ',' << '\n'
-              << "  \"ple_lookup_identity\": "
-              << ple_lookup->implementation_identity()
+              << "  \"ple_embedding_lookup_identity\": "
+              << ple_embedding_lookup->implementation_identity()
               << ',' << '\n'
               << "  \"tokens\": [" << '\n';
 
@@ -7429,7 +7785,7 @@ static int run_decode_entry(
     std::cout << overlap_receipt();
     std::cout << strix::decode_detail::qsa_input_dispatch_receipt(qsa_prefetch_stats.get());
     std::cout << shared_dispatch_receipt.completed_counts();
-    std::cout << ple_cache_completed_receipt() << qsa_gqa_receipt() << gdn_recurrent_layout_receipt() << qsa_selection_receipt() << gdn_islands_receipt() << strix::decode_detail::deferred_moe_completed_tokens_receipt(deferred_moe.get());
+    std::cout << ple_cache_completed_receipt() << qsa_gqa_receipt() << gdn_recurrent_layout_receipt() << sparse_key_selection_receipt() << gdn_islands_receipt() << strix::decode_detail::deferred_moe_completed_tokens_receipt(deferred_moe.get());
     std::cout
         << "  \"decode_elapsed_ms_total\": "
         << decode_elapsed_ms_total

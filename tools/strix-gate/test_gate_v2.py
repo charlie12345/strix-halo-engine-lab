@@ -2,8 +2,10 @@
 import contextlib
 import hashlib
 import copy
+import errno
 import io
 import json
+import math
 import os
 import pathlib
 import subprocess
@@ -19,6 +21,81 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import gate_v2 as v2  # noqa: E402
 import fast_logit_gate as sealed  # noqa: E402
 import test_fast_logit_gate as tfg  # noqa: E402
+
+
+def _pipe_mode_api():
+    """(set_blocking, get_blocking) for a pipe fd, or None when this platform cannot switch it.
+
+    os.set_blocking covers POSIX and Windows pipes from Python 3.12; older Windows Pythons lack it,
+    so switch the anonymous pipe handle between PIPE_WAIT and PIPE_NOWAIT directly.
+    """
+    if hasattr(os, "set_blocking") and hasattr(os, "get_blocking"):
+        return os.set_blocking, os.get_blocking
+    if os.name != "nt":
+        return None
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    set_state = kernel32.SetNamedPipeHandleState
+    set_state.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p, ctypes.c_void_p)
+    set_state.restype = wintypes.BOOL
+    get_state = kernel32.GetNamedPipeHandleStateW
+    get_state.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p, ctypes.c_void_p,
+                          ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD)
+    get_state.restype = wintypes.BOOL
+    nowait = 0x1  # PIPE_NOWAIT; PIPE_WAIT is 0 and byte read mode is 0.
+
+    def handle(fd):
+        return wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+
+    def set_blocking(fd, blocking):
+        mode = wintypes.DWORD(0 if blocking else nowait)
+        if not set_state(handle(fd), ctypes.byref(mode), None, None):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def get_blocking(fd):
+        state = wintypes.DWORD(0)
+        if not get_state(handle(fd), ctypes.byref(state), None, None, None, None, 0):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return not state.value & nowait
+
+    return set_blocking, get_blocking
+
+
+def fill_pipe(test, write_fd):
+    """Fill the pipe behind write_fd and leave it blocking; return the byte count written.
+
+    Nonblocking writes stop at the first short or refused write, so no writer is left pending.
+    Skips the test when the platform cannot switch the pipe mode.
+    """
+    api = _pipe_mode_api()
+    if api is None:
+        test.skipTest("requires switchable pipe blocking mode to fill the fixture")
+    set_blocking, get_blocking = api
+    try:
+        set_blocking(write_fd, False)
+    except OSError:
+        test.skipTest("requires nonblocking pipes to fill the fixture")
+    filled = 0
+    try:
+        for size in (512, 1):
+            while True:
+                try:
+                    written = os.write(write_fd, b"x" * size)
+                except BlockingIOError:
+                    break
+                except OSError as e:
+                    if e.errno != errno.ENOSPC:  # The C runtime maps a zero-byte PIPE_NOWAIT write to ENOSPC.
+                        raise
+                    break
+                if not written:
+                    break
+                filled += written
+    finally:
+        set_blocking(write_fd, True)
+    test.assertTrue(get_blocking(write_fd))
+    return filled
 
 
 def write_routes(path, calls):
@@ -49,9 +126,24 @@ def window(name, n, kl, top1, dnll, null_kl, rng, hit=0.5, scale=0.05, null_top1
                            null_kl_rows=null_kl_rows)
 
 
+# The per-window rule (TURBO, and the advisory window bars of FAST) with the FAST numbers and no catastrophe guard.
+WINDOW_RULE = dict(v2.LIMITS, rule="window", catastrophic_window_kl=math.inf, catastrophic_window_null_factor=0.0,
+                   catastrophic_window_top1=0.0)
+
+
+def use_window_rule(test):
+    """Run test's default-limit calls under WINDOW_RULE (window_stats / verdict default to the LIMITS object)."""
+    saved = dict(v2.LIMITS)
+    v2.LIMITS.update(WINDOW_RULE)
+    test.addCleanup(lambda: (v2.LIMITS.clear(), v2.LIMITS.update(saved)))
+
+
 class Statistics(unittest.TestCase):
+    """The per-window statistics (TURBO's rule and FAST's advisory window bars)."""
+
     def setUp(self):
         self.rng = np.random.default_rng(3)
+        use_window_rule(self)
 
     def test_resident_step_gate_receipt_pins_a_single_composite(self):
         digest = "d0123456789abcde"
@@ -78,6 +170,11 @@ class Statistics(unittest.TestCase):
                     good + b"prompt MoE WMMA declined for a step: not reserved\n"):
             with self.subTest(bad=bad), self.assertRaisesRegex(v2.GateError, "a.FAST"):
                 v2.check_teacher_prompt_capture(bad, **args)
+        h32_witness = b"MoE prompt rows: grouped FP16 WMMA H32 IQ4_NL (TURBO, unqualified)"
+        h32 = good.replace(b'"tier":"fast"', b'"tier":"turbo"').replace(witness, h32_witness)
+        self.assertEqual(v2.check_teacher_prompt_capture(h32, **dict(args, tier="turbo")), (4096, 1024))
+        with self.assertRaises(v2.GateError):
+            v2.check_teacher_prompt_capture(h32.replace(b'"tier":"turbo"', b'"tier":"fast"'), **args)
         args.update(tier="exact", wmma=False)
         with self.assertRaises(v2.GateError):
             v2.check_teacher_prompt_capture(good, **args)
@@ -480,6 +577,134 @@ class Statistics(unittest.TestCase):
             v2.route_receipt(b"no receipt\n", "x")
 
 
+def kwin(name, cls, rng, kl=0.012, top1=0.96, dnll=0.002, null_kls=(0.008, 0.010, 0.012),
+         null_top1s=(0.97, 0.96, 0.97), null_dnlls=(0.0, 0.001, -0.001), n=63, limits=None):
+    """One window with K null arms (default three) under the default FAST limits (the class rule)."""
+    nll_ref = np.full(n, 2.0)
+    nulls = [nll_ref + rows_with_mean(n, m, 0.05, rng) for m in null_dnlls]
+    return v2.window_stats(name, np.full(n, kl), np.arange(n) < round(top1 * n), nll_ref,
+                           nll_ref + rows_with_mean(n, dnll, 0.05, rng), list(null_kls),
+                           null_top1s=list(null_top1s), null_nlls=nulls, cls=cls, limits=limits or v2.LIMITS)
+
+
+def pack(rng, classes=("chat", "code", "en", "es"), per=13, **over):
+    """A synthetic receipt: per windows of 63 rows in each class (13 x 63 = 819 rows per class)."""
+    return [kwin(f"{c}-{i}", c, rng, **over.get(c, {})) for c in classes for i in range(per)]
+
+
+class ClassRule(unittest.TestCase):
+    """FAST verdict per class and total against max(absolute, mean + 2 sd of >= 3 nulls); windows: catastrophe guard."""
+
+    def setUp(self):
+        self.rng = np.random.default_rng(11)
+
+    def test_clean_pack_passes_even_where_a_window_fails_its_advisory_bar(self):
+        ws = pack(self.rng)
+        ws[5] = kwin("chat-5", "chat", self.rng, kl=0.035)   # above 1.5 x its null, below the guard
+        p = v2.verdict(ws)
+        self.assertEqual(p["state"], "PASS", v2.pooled_line(p))
+        self.assertEqual(ws[5]["advisory"]["state"], "fail")
+        self.assertEqual(ws[5]["state"], "pass")
+        self.assertEqual({c["name"]: (c["rows"], c["state"]) for c in p["classes"]},
+                         dict.fromkeys(("chat", "code", "en", "es"), (819, "pass")))
+        self.assertEqual(p["total"]["null_spread"]["k"], 3)
+        self.assertIn("TOTAL (class rule)", v2.pooled_line(p))
+
+    def test_localised_domain_regression_fails_its_class(self):
+        ws = pack(self.rng, code={"kl": 0.04, "top1": 0.92})
+        p = v2.verdict(ws)
+        self.assertLessEqual(p["kl"], 0.02)               # the total alone would pass
+        self.assertEqual(p["state"], "FAIL")
+        self.assertFalse(p["checks"]["classes"])
+        self.assertTrue(p["checks"]["windows"])
+        self.assertEqual({c["name"]: c["state"] for c in p["classes"]},
+                         {"chat": "pass", "code": "fail", "en": "pass", "es": "pass"})
+
+    def test_broken_window_trips_the_guard(self):
+        for name, over, bar in (("kl", {"kl": 0.2}, "kl"), ("top1", {"top1": 0.80}, "top1")):
+            with self.subTest(name):
+                ws = pack(self.rng)
+                ws[20] = kwin("code-7", "code", self.rng, **over)
+                p = v2.verdict(ws)
+                self.assertEqual(p["state"], "FAIL")
+                self.assertFalse(p["checks"]["windows"])
+                self.assertEqual(ws[20]["catastrophic"], [bar])
+                self.assertIn("catastrophic window", v2.window_line(ws[20]))
+
+    def test_guard_follows_three_times_the_null(self):
+        w = kwin("noisy", "chat", self.rng, kl=0.08, null_kls=(0.03, 0.03, 0.03))
+        self.assertAlmostEqual(w["guard_kl"], 0.09)
+        self.assertEqual(w["state"], "pass")
+        w = kwin("noisy", "chat", self.rng, kl=0.10, null_kls=(0.03, 0.03, 0.03))
+        self.assertEqual(w["catastrophic"], ["kl"])
+
+    def test_class_limit_is_mean_plus_two_sd_of_at_least_three_nulls(self):
+        nulls = (0.015, 0.020, 0.025)               # mean 0.02, sd 0.005: limit 0.03
+        p = v2.verdict(pack(self.rng, chat={"kl": 0.028, "null_kls": nulls}))
+        chat = next(c for c in p["classes"] if c["name"] == "chat")
+        self.assertAlmostEqual(chat["kl_limit"], 0.03)
+        self.assertEqual(chat["states"]["kl"], "pass")
+        # two nulls: the class keeps the bar it had before the class rule (1.5 x mean null), the total stays absolute
+        p = v2.verdict(pack(self.rng, chat={"kl": 0.028, "null_kls": nulls[:2], "null_top1s": (0.97, 0.96),
+                                            "null_dnlls": (0.0, 0.001)},
+                            **{c: {"null_kls": nulls[:2], "null_top1s": (0.97, 0.96), "null_dnlls": (0.0, 0.001)}
+                               for c in ("code", "en", "es")}))
+        chat = next(c for c in p["classes"] if c["name"] == "chat")
+        self.assertAlmostEqual(chat["kl_limit"], 1.5 * 0.0175)
+        self.assertEqual((chat["states"]["kl"], p["state"]), ("fail", "FAIL"))
+        self.assertFalse(chat["null_spread"]["enough"])
+        self.assertEqual(p["total"]["kl_limit"], 0.02)
+
+    def test_exact_replay_nulls_keep_the_absolute_bars_and_dnll_uses_row_se(self):
+        exact = {"null_kls": (0.0, 0.0, 0.0), "null_top1s": (1.0, 1.0, 1.0), "null_dnlls": (0.0, 0.0, 0.0)}
+        p = v2.verdict(pack(self.rng, **{c: dict(exact, dnll=0.004) for c in ("chat", "code", "en", "es")}))
+        self.assertEqual(p["state"], "PASS", v2.pooled_line(p))
+        t = p["total"]
+        self.assertEqual((t["kl_limit"], t["dnll_pass"]), (0.02, 0.01))
+        d = np.concatenate([w["_rows"]["dnll"] for w in pack(self.rng)])
+        self.assertGreater(t["dnll_se"], 0.0)
+        self.assertAlmostEqual(t["dnll_limit"], 0.01 + 2.0 * t["dnll_se"])
+        self.assertLess(abs(t["dnll_se"] - d.std(ddof=1) / math.sqrt(d.size)), 1e-3)
+
+    def test_fast_window_and_class_dnll_se_are_the_row_se(self):
+        # an exact replay null (se 0) does not shrink the candidate's own se under the class rule
+        exact = {"null_kls": (0.0, 0.0, 0.0), "null_top1s": (1.0, 1.0, 1.0), "null_dnlls": (0.0, 0.0, 0.0)}
+        ws = pack(self.rng, **{c: exact for c in ("chat", "code", "en", "es")})
+        d = ws[0]["_rows"]["dnll"]
+        self.assertAlmostEqual(ws[0]["dnll_se"], d.std(ddof=1) / math.sqrt(d.size))
+        self.assertNotIn("dnll_se_rows", ws[0])
+
+    def test_null_floor_clears_an_unresolved_total(self):
+        ws = pack(self.rng, **{c: {"dnll": 0.0115} for c in ("chat", "code", "en", "es")})
+        p = v2.verdict(ws)
+        self.assertEqual(p["total"]["states"]["dnll"], "unresolved")
+        self.assertIn("total", p["unresolved"])
+        for w in ws:
+            w["_rows"]["null_dnll"] = w["_rows"]["dnll"] - 0.003
+        p = v2.verdict(ws, allow_null_floor=True)
+        self.assertTrue(p["null_floor"]["dnll"]["pass"])
+        self.assertNotIn("total", p["unresolved"])
+
+    def test_dnll_bar_is_capped(self):
+        loud = {"null_dnlls": (0.0, 0.05, 0.10)}       # mean + 2 sd = 0.15: capped at 0.03
+        p = v2.verdict(pack(self.rng, chat=dict(loud, dnll=0.02)))
+        chat = next(c for c in p["classes"] if c["name"] == "chat")
+        self.assertAlmostEqual(chat["dnll_pass"], 0.03)
+        self.assertEqual(chat["states"]["dnll"], "pass")
+
+    def test_aggregate_flip_ratio_still_gates(self):
+        flips = [{"cand": {"slots": 100, "ids": 20}, "null": {"slots": 100, "ids": 10}}]
+        p = v2.verdict(pack(self.rng), flips)
+        self.assertEqual(p["flips"]["ratio"], 2.0)
+        self.assertEqual(p["state"], "FAIL")
+        self.assertFalse(p["checks"]["flip_ratio"])
+
+    def test_turbo_keeps_the_window_rule(self):
+        w = kwin("t", "chat", self.rng, kl=0.2, null_kls=(0.01, 0.01, 0.01), limits=v2.TURBO_LIMITS)
+        self.assertNotIn("advisory", w)
+        self.assertEqual((w["kl_limit"], w["state"]), (0.12, "fail"))
+
+
 class FastLogitGateRuleV2(unittest.TestCase):
     """fast_logit_gate.py compare --rule v2 on sealed synthetic arms (helpers of test_fast_logit_gate)."""
     setUp, tearDown, selection, arm, cmp, noisy = (tfg.Case.setUp, tfg.Case.tearDown, tfg.Case.selection, tfg.Case.arm,
@@ -875,9 +1100,10 @@ class HeadFormat(unittest.TestCase):
         self.assertEqual((fast["kl_limit"], turbo["kl_limit"]), (0.02, 0.12))
         self.assertEqual((fast["state"], turbo["state"]), ("fail", "pass"))
         self.assertAlmostEqual(turbo["top1_pass"], 0.85)
-        self.assertEqual(set(v2.TURBO_LIMITS) - set(v2.LIMITS), {"catastrophic_window_kl", "catastrophic_window_top1"})
+        self.assertEqual(set(v2.TURBO_LIMITS), set(v2.LIMITS))
         self.assertEqual({k for k in v2.LIMITS if v2.LIMITS[k] != v2.TURBO_LIMITS[k]},
-                         {"max_kl", "min_top1", "max_dnll", "max_flip_ratio"})
+                         {"max_kl", "min_top1", "max_dnll", "max_flip_ratio", "rule", "catastrophic_window_kl",
+                          "catastrophic_window_null_factor", "catastrophic_window_top1"})
 
     def test_turbo_catastrophic_window_cannot_be_cleared_by_the_null_or_class(self):
         limits = v2.TURBO_LIMITS
@@ -934,6 +1160,67 @@ class HeadFormat(unittest.TestCase):
             self.assertIn("candidate trace layers (0, 1, 3, 7) differ from null layers (0, 1, 2, 3)", out)
 
 
+class FullPipeFixture(unittest.TestCase):
+    """The full-pipe fixture used by the R4 diagnostic tests, on POSIX and Windows alike."""
+
+    WRITER = "import os, sys\ntry: os.write(2, sys.argv[1].encode('ascii'))\nexcept OSError: sys.exit(3)\n"
+
+    def writer(self, fd, text):
+        return subprocess.Popen([sys.executable, "-I", "-S", "-c", self.WRITER, text],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=fd)
+
+    def read_exactly(self, fd, count, timeout=5):
+        got = []
+
+        def drain():
+            data = b""
+            while len(data) < count:
+                chunk = os.read(fd, count - len(data))
+                if not chunk:
+                    break
+                data += chunk
+            got.append(data)
+
+        thread = threading.Thread(target=drain, daemon=True)
+        thread.start()
+        thread.join(timeout)
+        self.assertFalse(thread.is_alive(), "pipe drain did not finish in time")
+        return got[0]
+
+    def test_child_blocks_on_full_pipe_then_exits_after_drain(self):
+        read_fd, write_fd = os.pipe()
+        try:
+            filled = fill_pipe(self, write_fd)
+            self.assertGreater(filled, 0)
+            blocked = self.writer(write_fd, "y")
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    blocked.wait(timeout=0.5)
+            finally:
+                blocked.kill()
+                blocked.wait(timeout=5)
+            self.assertEqual(self.read_exactly(read_fd, filled), b"x" * filled)
+            done = self.writer(write_fd, "z")
+            self.assertEqual(done.wait(timeout=5), 0)
+            self.assertIn(self.read_exactly(read_fd, 1), (b"y", b"z"))
+        finally:
+            os.close(write_fd)
+            os.close(read_fd)
+
+    def test_child_reports_error_on_pipe_without_reader(self):
+        read_fd, write_fd = os.pipe()
+        try:
+            fill_pipe(self, write_fd)
+            os.close(read_fd)
+            read_fd = None
+            failed = self.writer(write_fd, "e")
+            self.assertNotEqual(failed.wait(timeout=5), 0)
+        finally:
+            os.close(write_fd)
+            if read_fd is not None:
+                os.close(read_fd)
+
+
 class FrozenR4Diagnostic(unittest.TestCase):
     kit, gate = HeadFormat.kit, HeadFormat.gate
     gate_args = staticmethod(HeadFormat.gate_args)
@@ -968,11 +1255,11 @@ class FrozenR4Diagnostic(unittest.TestCase):
             self.assertEqual(plain[0], 4)
             self.assertIn("-> HOLD off-distribution reference toy-3", plain[1])
             plain_json = (d / "g.json").read_bytes()
-            # Snapshots of the same synthetic run on origin/main (8820d1a29), with portable JSON line endings.
+            # Snapshots of the same synthetic run (FAST class rule), with portable JSON line endings.
             self.assertEqual(hashlib.sha256(plain[1].encode()).hexdigest(),
-                             "22b9da213c22c9c630ac6c8ad24f111bad980dc636e57884647d46d3a49f50a0")
+                             "36ff937f4b6e22002e73193182eb963916cabac3fcf73066306bb859004d07f6")
             self.assertEqual(hashlib.sha256(plain_json.replace(b"\r\n", b"\n")).hexdigest(),
-                             "1da7688904a3f72e8d061c655ca77201fb192cc2cf8db22a51439f104e35c766")
+                             "774d66d2b11b2846b48691180fb04845de7efe8901fa30ae22137ad6344c8ac0")
 
             report = io.StringIO()
             with contextlib.redirect_stderr(report):
@@ -1348,20 +1635,9 @@ class FrozenR4Diagnostic(unittest.TestCase):
             self.assertIn(b"R4 DIAGNOSTIC ONLY: frozen-bar assessment would be ", assessed.stderr)
             read_fd, write_fd = os.pipe()
             try:
-                try:
-                    os.set_blocking(write_fd, False)
-                except OSError:
-                    self.skipTest("requires nonblocking pipes to fill the fixture")
-                for size in (512, 1):
-                    while True:
-                        try:
-                            if not os.write(write_fd, b"x" * size):
-                                break
-                        except BlockingIOError:
-                            break
-                os.set_blocking(write_fd, True)
+                fill_pipe(self, write_fd)
                 assessed = subprocess.run(diagnostic, stdout=subprocess.PIPE, stderr=write_fd, timeout=5)
-                self.assertTrue(os.get_blocking(write_fd))
+                self.assertTrue(_pipe_mode_api()[1](write_fd))
             finally:
                 os.close(write_fd)
                 os.close(read_fd)
@@ -1375,21 +1651,7 @@ class FrozenR4Diagnostic(unittest.TestCase):
             receipt = (d / "g.json").read_bytes()
             read_fd, write_fd = os.pipe()
             with os.fdopen(read_fd, "rb", buffering=0) as reader, os.fdopen(write_fd, "wb", buffering=0) as stderr:
-                try:
-                    os.set_blocking(write_fd, False)
-                except OSError:
-                    self.skipTest("requires nonblocking pipes to fill the fixture")
-                filled = 0
-                for size in (512, 1):
-                    while True:
-                        try:
-                            written = os.write(write_fd, b"x" * size)
-                        except BlockingIOError:
-                            break
-                        if not written:
-                            break
-                        filled += written
-                os.set_blocking(write_fd, True)
+                filled = fill_pipe(self, write_fd)
                 with contextlib.redirect_stderr(stderr):
                     assessed = self.gate(d, *args, "--r4-assess", str(original))
                 # Keep the calling process alive and drain only after qual() returns.

@@ -212,9 +212,10 @@ void test_patches_and_layout() {
     }
     CHECK(chain);
     const vision::PositionInputs d = vision::default_positions(ec, vision::EncoderWeights{}, g);
-    double far = 0.0;
-    for (std::size_t i = 0; i < d.angles.size(); ++i) far = std::max(far, std::fabs(double(d.angles[i]) - double(p.angles[i])));
-    CHECK(far < 1e-5);
+    double farthest = 0.0;
+    for (std::size_t i = 0; i < d.angles.size(); ++i)
+        farthest = std::max(farthest, std::fabs(double(d.angles[i]) - double(p.angles[i])));
+    CHECK(farthest < 1e-5);
 
     // An image over the budget is refused by the grid check of a caller's own grid, not resized silently there.
     vision::PatchGrid big = g;
@@ -398,8 +399,8 @@ void test_identity() {
     r = {};
     r.post_norm_eps = 0.0F;
     CHECK(throws([&] { glm::VisionAdapter(c, kSha, kToken, r); }, "post_norm_eps"));
-    CHECK(glm::kImageBeginToken == 154830 && glm::kImageEndToken == 154831 && glm::kImageToken == 154854);
-    CHECK(glm::kLanguageHidden == 4096 && glm::kLanguageVocab == 154880);
+    static_assert(glm::kImageBeginToken == 154830 && glm::kImageEndToken == 154831 && glm::kImageToken == 154854);
+    static_assert(glm::kLanguageHidden == 4096 && glm::kLanguageVocab == 154880);
 }
 
 void test_rows_file() {

@@ -248,7 +248,8 @@ LauncherCoverage audit_launcher_coverage(
 
 CompiledLaunchPlan compile_launch_plan(
     const CompiledSerialExecution& compiled,
-    const ExecutionLauncherRegistry& launchers) {
+    const ExecutionLauncherRegistry& launchers,
+    SerialLauncherBinder bind) {
     if (compiled.execution_identity == 0 ||
         compiled.bindings.bindings.size() !=
             compiled.execution.steps.size()) {
@@ -297,6 +298,10 @@ CompiledLaunchPlan compile_launch_plan(
                     *binding.kernel_id);
         }
 
+        if (bind) {
+            launcher = bind(binding, compiled.logical_rows, launcher);
+            if (launcher) ++plan.catalogued_steps;
+        }
         if (launcher == nullptr) {
             throw std::invalid_argument(
                 "compiled step has no registered launcher");

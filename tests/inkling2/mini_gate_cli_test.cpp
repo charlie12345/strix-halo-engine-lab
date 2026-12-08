@@ -1,6 +1,7 @@
 #if defined(STRIX_INKLING2_APP_CLI_TEST)
 #include "inkling2_mini_cli.hpp"
 #endif
+#include "inkling2/inkling2_mini_drafters.hpp"
 #include "inkling2/inkling2_mini_resident_route.hpp"
 #include "strix/session/cli_output.hpp"
 #include "strix/session/head_gate_cli.hpp"
@@ -615,8 +616,8 @@ void test_options() {
             "CUDA forced verify comparison must use the native CLI parser");
     expect_invalid([] { (void)parse({"1", "--verify-compare"}); });
     require(parse({"1"}).generation.packed_decode, "expected packed default");
-    require(!parse({"1", "--grouped-decode"}).generation.packed_decode, "expected grouped override");
-    expect_invalid([] { (void)parse({"1", "--packed-decode", "--grouped-decode"}); });
+    require(!parse({"1", "--expert-batch-decode"}).generation.packed_decode, "expected grouped override");
+    expect_invalid([] { (void)parse({"1", "--packed-decode", "--expert-batch-decode"}); });
     // The command line's decode form for every tier and flag, against the shared resolver the server also calls
     // (the server side of the same table is tested in mini_serve_test).
     for (const char* tier : {"exact", "fast", "turbo"}) {
@@ -624,9 +625,9 @@ void test_options() {
         require(parse({"1", "--profile", tier}).generation.packed_decode == packed, "tier changed the default decode form");
         require(parse({"1", "--profile", tier, "--packed-decode"}).generation.packed_decode ==
                     strix::inkling2::mini_packed_decode(true, false), "--packed-decode not honoured");
-        require(parse({"1", "--profile", tier, "--grouped-decode"}).generation.packed_decode ==
-                    strix::inkling2::mini_packed_decode(false, true), "--grouped-decode not honoured");
-        expect_invalid([&] { (void)parse({"1", "--profile", tier, "--grouped-decode", "--packed-decode"}); });
+        require(parse({"1", "--profile", tier, "--expert-batch-decode"}).generation.packed_decode ==
+                    strix::inkling2::mini_packed_decode(false, true), "--expert-batch-decode not honoured");
+        expect_invalid([&] { (void)parse({"1", "--profile", tier, "--expert-batch-decode", "--packed-decode"}); });
     }
     expect_invalid([] { (void)parse({"--messages", "chat.json", "--tokenize", "input.txt"}); });
     expect_invalid([] { (void)parse({"--tokenize", "input.txt", "--generate", "0"}); });
@@ -702,6 +703,51 @@ void test_options() {
         try { (void)ink::mini_depth_by_live(Name::fast); } catch (const std::invalid_argument&) { threw = true; }
         require(threw, "an unknown depth table is an error");
         require(set_table(nullptr) == 0, "cannot clear the depth table");
+    }
+    {
+        // Adaptive table source (STRIX_SPEC_ADAPTIVE_TABLE): the command line and the server resolve one policy
+        // (mini_adaptive_draft). The server binds its round table ({7,7} on the CUDA full-round depth); the command
+        // line runs one live lane, where both tables give 7, so the shared route keeps one depth at C1 for every
+        // source. At C8 the declared default keeps the model's 2 and verify plans with the admitted 7.
+        namespace ink = strix::inkling2;
+        namespace sp = strix::spec;
+        using strix::profile::Name;
+        const auto set_source = [](const char* value) {
+#if defined(_WIN32)
+            return _putenv_s(sp::kAdaptiveTableControl, value ? value : "");
+#else
+            return value ? setenv(sp::kAdaptiveTableControl, value, 1) : unsetenv(sp::kAdaptiveTableControl);
+#endif
+        };
+        const sp::DraftAcceptance fresh;
+        for (const char* source : {static_cast<const char*>(nullptr), "declared", "verify"}) {
+            require(set_source(source) == 0, "cannot set the adaptive table source");
+            const bool verify = source != nullptr && std::string_view(source) == "verify";
+            for (const auto tier : {Name::fast, Name::turbo}) {
+                const auto cli = ink::mini_adaptive_draft(tier);
+                auto server = ink::mini_adaptive_draft(tier);
+                const auto depth = ink::mini_depth_by_live(tier);
+                server.bind_verify_table(ink::mini_served_draft_by_live(true, &depth), 7U);
+                require(cli.enabled() && cli.table_source == server.table_source &&
+                            cli.depth(7U, 1U, fresh) == 7U && server.depth(7U, 1U, fresh) == 7U,
+                        "adaptive table: command line and server share the C1 depth");
+                require(server.depth(7U, 8U, fresh) == (verify ? 7U : 2U) &&
+                            server.depth(7U, 64U, fresh) == (verify ? 7U : 2U),
+                        "adaptive table: C8/C64 cap follows the source");
+                require(server.table_receipt() ==
+                            std::string("strix-adaptive-table/v1 source=") + (verify ? "verify" : "declared") +
+                                " declared=7,2 verify=7,7 effective=" + (verify ? "7,7" : "7,2") +
+                                " differs_from_live=2",
+                        "adaptive table: the receipt states declared, verify and effective tables");
+            }
+            const auto exact = ink::mini_adaptive_draft(Name::standard);
+            require(!exact.enabled(), "adaptive table: EXACT runs no adaptive policy");
+        }
+        require(set_source("served") == 0, "cannot set the adaptive table source");
+        bool threw = false;
+        try { (void)ink::mini_adaptive_draft(Name::fast); } catch (const std::invalid_argument&) { threw = true; }
+        require(threw, "adaptive table: an unknown source is an error");
+        require(set_source(nullptr) == 0, "cannot clear the adaptive table source");
     }
     // Sampled speculation is lossless on scored windows (the resident block sampler): T > 0 keeps the drafter.
     (void)parse({"1", "--speculation", "auto", "--dspark", "mtp.safetensors", "--temperature", "1"});

@@ -5,7 +5,9 @@
 #include "minimax/engine/route_identity.hpp"
 #include "core/trellis_tile_policy.hpp"
 #include "core/trellis_wmma_tile.hpp"
+#define STRIX_TRELLIS_WMMA_TILE_LINKED 1 // The test supplies both C hooks below.
 #include "core/trellis_wmma_tile_scope.hpp"
+#undef STRIX_TRELLIS_WMMA_TILE_LINKED
 #include "strix/sparse_select_policy.hpp"
 #include "minimax/engine/mm_defaults.hpp"
 #include "minimax/rtxpf/fp32_identity.hpp"
@@ -64,10 +66,11 @@ struct ScopeRule { const char* dir; const char* prefix; bool recursive; const ch
 constexpr ScopeRule scope_rules[] = {
     {"tests/minimax/dspark", "", true, "MiniMax DSpark qualification"},
     {"tools/minimax/dspark/ref", "", true, "MiniMax DSpark reference tools"},
+    {"tools/bench/minimax", "", true, "MiniMax HIP qualification and shared identity fixtures"},
+    {"tools/bench/cuda/minimax", "", true, "MiniMax CUDA qualification and benchmarks"},
     {"src/minimax", "", true, "strix_minimax_{engine,assets,defaults,session,serve,pfx,dspark,moe_opt_hip,model_description}"},
     {"src/moe_core", "", true, "shared MoE device core included by the MiniMax engine kernels"},
     {"src/cuda/models/minimax", "", true, "MiniMax RTX prefill (CUDA backend, was src/minimax/rtxpf/cuda)"},
-    {"src/dspark_common", "", true, "drafter kernels included by strix_minimax_dspark"},
     {"src/xport", "", true, "strix_xport INTERFACE linked by strix_minimax_engine (xfer)"},
     {"include/strix/minimax", "", true, "public headers of the strix_minimax_* libraries"},
     {"include/strix/session", "", true, "shared contracts and storage APIs consumed by MiniMax"},
@@ -92,10 +95,12 @@ constexpr const char* exact_scope_files[] = {
     "include/strix/serve/pair_lane_spec.hpp",
     "include/strix/serve/prefill_group.hpp",
     "include/strix/serve/proposal_depth.hpp",
+    "include/strix/serve/tail_round_depth.hpp",
     "include/strix/serve/speculation_grant.hpp",
     "include/strix/serve/replicated_cohort.hpp",
     "include/strix/serve/slot_windows.hpp",
     "src/spec/dspark/device/markov_cand_kernels.hpp",
+    "src/spec/dspark/markov_wave_dot.hpp",
     "include/strix/qwen35/mtp/mtp_draft_discovery.hpp",
     "include/strix/spec/draft/drafter_discovery.hpp",
     "include/strix/spec/draft/speculation_default.hpp",
@@ -129,10 +134,11 @@ constexpr const char* exact_scope_files[] = {
     "cmake/StrixSession.cmake", "include/strix/serve/engine.hpp",
     "src/serve/engine.cpp", "src/serve/session_runtime.cpp",
     "include/strix/serve/replicated_cohort.hpp", "src/serve/replicated_cohort.cpp",
-    "include/strix/dist/deadline.hpp", "include/strix/weight/shard_integrity.hpp",
+    "include/strix/dist/block_partials.hpp", "include/strix/dist/deadline.hpp", "include/strix/weight/shard_integrity.hpp",
     "src/weight/posix_read.hpp", "src/weight/readers/pack_integrity.hpp",
     "src/weight/readers/pack_safetensors.hpp", "src/weight/readers/posix_safetensors.hpp",
     "include/strix/model_data/minimax_m3_1_flash.hpp", "models/minimax-m3.1-flash.toml",
+    "include/strix/pair/tp_binding.hpp",
     "include/strix/spec/lane/lane_speculation.hpp", "src/spec/lane/lane_speculation.cpp",
     "include/strix/spec/selector/arm_selector.hpp", "include/strix/spec/block/block_drafter.hpp",
     "include/strix/spec/selector/block_setup.hpp", "include/strix/spec/verify/greedy_prefix.hpp",

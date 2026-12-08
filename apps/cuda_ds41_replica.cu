@@ -91,17 +91,17 @@
 #include "strix/cuda/ds41_tier_site.hpp"
 #include "strix/deepseek41_attention_state.hpp"
 #include "strix/deepseek41_model.hpp"
-#include "strix/ds41_dspark_driver.hpp"
-#include "strix/ds41_dspark_files.hpp"
-#include "strix/ds41_dspark_vocab.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_files.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
 #include "strix/ds41_rtx_schedule.hpp"
 #include "strix/ds41_rtx_budget.hpp"
-#include "strix/ds41_rtx_drafter_select.hpp"
+#include "strix/deepseek41/dspark/ds41_rtx_drafter_select.hpp"
 #include "strix/profiles/ds41_rtx.hpp"
-#include "strix/session/drafter_discovery.hpp"
-#include "strix/session/speculation_default.hpp"
-#include "strix/spec/cohort_arms.hpp"
-#include "strix/spec/greedy_prefix.hpp"
+#include "strix/spec/draft/drafter_discovery.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
+#include "strix/spec/selector/cohort_arms.hpp"
+#include "strix/spec/verify/greedy_prefix.hpp"
 
 #include "cuda_ds41_replica_serve.hpp"
 #include "cuda_ds41_session_draft.hpp"
@@ -110,6 +110,7 @@
 #include "strix/cuda/ds41_moe_v2.hpp"
 
 #include <cuda_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -389,7 +390,7 @@ int main(int argc, char** argv) {
     // cover every expert nothing changes (same tiers, same library path). --ram-inclusive-gib G|auto|0: pinned blocks
     // device experts keep as clean copies (eviction = a drop, no write-back); default 0 until measured.
     double ram_expert_gib = -1.0, ram_inclusive_gib = 0.0;
-    const char* file_tier_env = std::getenv("STRIX_DS41_FILE_TIER");
+    const char* file_tier_env = ::strix::levers::raw("STRIX_DS41_FILE_TIER");
     bool file_tier = !(file_tier_env && std::string(file_tier_env) == "0");
     bool disk_prefetch = false;       // --disk-prefetch: predictions may read file-tier experts (default: demand only)
     std::uint32_t disk_staging = 8;   // --disk-staging N: pinned staging buffers of the file reads
@@ -397,7 +398,7 @@ int main(int argc, char** argv) {
     // clamp(3 x read locations, 4, 8): one drive 4 (measured at 24+32 on tierstream's serialization fixes: 4 in flight
     // +20 % plain / +26 % DSpark vs one at a time, 16 = 4, identical bytes; one drive saturates at 4), two 6, three or more 8;
     // a library without the auto value gets 4. STRIX_DS41_DISK_QUEUE=auto|N sets it, --disk-queue 1 / --baseline = one at a time.
-    const char* disk_queue_env = std::getenv("STRIX_DS41_DISK_QUEUE");
+    const char* disk_queue_env = ::strix::levers::raw("STRIX_DS41_DISK_QUEUE");
     std::uint32_t disk_queue = disk_queue_env && std::string(disk_queue_env) != "auto"
                                    ? static_cast<std::uint32_t>(std::strtoul(disk_queue_env, nullptr, 10)) : strix::ds41::cuda::kDiskQueueAuto;
     // Whole-device budgets (strix/ds41_rtx_budget.hpp; tierstream ss_budget_plan / ss_budget_ledger): --vram-total-gib N = the WHOLE device
@@ -419,8 +420,8 @@ int main(int argc, char** argv) {
     // Given flags / env win over the bound device's declared budget (profile / memory_gib; strix/device/budget.hpp).
     std::optional<double> vram_given, ram_given;
     bool vram_card_cap = false;  // caps.vram_total_gib came from the bound entry (profile / memory_gib): a whole-card cap
-    if (const char* v = std::getenv("STRIX_DS41_VRAM_TOTAL_GIB"); v && *v) vram_given = caps.vram_total_gib = total_gib_value("STRIX_DS41_VRAM_TOTAL_GIB", v);
-    if (const char* v = std::getenv("STRIX_DS41_RAM_TOTAL_GIB"); v && *v) ram_given = caps.ram_total_gib = total_gib_value("STRIX_DS41_RAM_TOTAL_GIB", v);
+    if (const char* v = ::strix::levers::raw("STRIX_DS41_VRAM_TOTAL_GIB"); v && *v) vram_given = caps.vram_total_gib = total_gib_value("STRIX_DS41_VRAM_TOTAL_GIB", v);
+    if (const char* v = ::strix::levers::raw("STRIX_DS41_RAM_TOTAL_GIB"); v && *v) ram_given = caps.ram_total_gib = total_gib_value("STRIX_DS41_RAM_TOTAL_GIB", v);
     std::string receipt, cache_kind = "tierstream";
     bool chat_logits = false, moe_v1b3 = false, router_form0 = false, qakv_auto = false, dsrtxk_on = true, fuse_on = true, flush_ready = false;
     std::uint32_t wb_alt = 0;  // --wb-alt N: chats phases alternate the spare target --spares / 0 every N decode tokens
@@ -434,18 +435,18 @@ int main(int argc, char** argv) {
     if (!TierSite::can_auto_evict()) std::fprintf(stderr, "eviction: auto needs a tierstream with ts_dg_end_rows; using lru\n");
     bool census = false;  // --census: per-cycle census in the summaries (~15x the JSON of a request, measured)
     bool wb_defer = true;  // adopted default: deferred write-backs; --no-wb-defer = boundary write-backs
-    const char* ce_env = std::getenv("STRIX_DS41_CE_PACING");
+    const char* ce_env = ::strix::levers::raw("STRIX_DS41_CE_PACING");
     bool ce_pacing = !(ce_env && std::string(ce_env) == "0");  // default ON (PRO A/B: exact, not slower)
     // tierstream dg_wb_stream: deferred write-backs on their own D2H stream (overlapping the next layer's demand H2D)
     // instead of the demand stream; default ON (PRO copy bench: duplex 43.3 -> 44.8 GB/s; transport only)
-    const char* wbs_env = std::getenv("STRIX_DS41_WB_STREAM");
+    const char* wbs_env = ::strix::levers::raw("STRIX_DS41_WB_STREAM");
     bool wb_stream = !(wbs_env && std::string(wbs_env) == "0");
     std::string draft_file, draft_vocab = "auto", window_arg = "controller", controller_scope = "chat";
     bool phases_explicit = false;  // --phases auto (explicit only): chats with a history file pick DSpark / copy / plain per request
     // --drafter auto|on|off (strix/ds41_rtx_drafter_select.hpp; STRIX_DS41_DRAFTER): whether --draft loads; auto = off
     // when a file tier is certain on one read location (plain decode measured faster there), else on; --baseline = on
     strix::ds41::rtx::DrafterMode drafter_mode = strix::ds41::rtx::DrafterMode::automatic;
-    if (const char* v = std::getenv("STRIX_DS41_DRAFTER"); v && *v && !strix::ds41::rtx::parse_drafter_mode(v, drafter_mode))
+    if (const char* v = ::strix::levers::raw("STRIX_DS41_DRAFTER"); v && *v && !strix::ds41::rtx::parse_drafter_mode(v, drafter_mode))
         usage("STRIX_DS41_DRAFTER must be auto, on or off");
     std::string draft_keep_from;  // --draft-keep-from FILE: route_stats lines of an earlier run (summed)
     std::uint32_t draft_keep = 64;  // --draft-keep N: the N most routed experts per drafter stage stay (0: all); adopted default 64
@@ -526,7 +527,7 @@ int main(int argc, char** argv) {
 #endif
         }
     };
-    const char* baseline_env = std::getenv("STRIX_DS41_RTX_BASELINE");
+    const char* baseline_env = ::strix::levers::raw("STRIX_DS41_RTX_BASELINE");
     if (baseline_env && std::string(baseline_env) == "1") baseline();
     const auto parse_args = [&](const std::vector<std::string>& args) {
     for (std::size_t i = 0; i < args.size(); ++i) {
@@ -885,7 +886,7 @@ int main(int argc, char** argv) {
     if (drafter_off) draft_file.clear();
     if (arena_gib < 0) arena_gib = draft_file.empty() ? 80.0 : baseline_arena ? 71.5 : draft_keep == 64 ? 74.8 : draft_keep == 32 ? 76.5 : 71.5;
     if (draft_vocab == "auto") {
-        const char* dir = std::getenv("STRIX_DS41_DRAFT_VOCAB");
+        const char* dir = ::strix::levers::raw("STRIX_DS41_DRAFT_VOCAB");
         std::error_code ec;
         fs::path vp = dir && *dir ? fs::path(dir) : fs::path();
         if (vp.empty() || !fs::is_directory(vp, ec)) vp = fs::path(draft_file).parent_path() / "ds41-draft-vocab";
@@ -896,7 +897,7 @@ int main(int argc, char** argv) {
             if (!draft_file.empty()) std::fprintf(stderr, "draft vocab: no auto directory; using full\n");
         }
     }
-    const char* residency_env = std::getenv("STRIX_DS41_RESIDENCY");
+    const char* residency_env = ::strix::levers::raw("STRIX_DS41_RESIDENCY");
     const std::string auto_path = residency_env && *residency_env ? residency_env : model + ".residency";
     if (residency_seed == "auto") {
         residency_auto = true;
@@ -2203,10 +2204,10 @@ int main(int argc, char** argv) {
         // request): the same state a fresh process has right after its load (design notes).
         const auto configure_request = [&]() {
             {
-                const char* v = std::getenv("STRIX_DS41_CUDA_ENGRAM_CHECK");
+                const char* v = ::strix::levers::raw("STRIX_DS41_CUDA_ENGRAM_CHECK");
                 engram_check_env = v && v[0] == '1';
                 engram_check_on = engram_check_env;
-                const char* w = std::getenv("STRIX_DS41_REPLICA_WINDOW_ENGRAM_PREFETCH");
+                const char* w = ::strix::levers::raw("STRIX_DS41_REPLICA_WINDOW_ENGRAM_PREFETCH");
                 window_engram_prefetch = !(w && w[0] == '0');
             }
             controller = strix::ds41::dspark::WindowController{};
@@ -2884,7 +2885,7 @@ int main(int argc, char** argv) {
                     const auto it = ref.find(p.position());
                     if (it == ref.end()) throw std::runtime_error("smoke: the reference log has no token for this position");
                     (void)do_step({it->second.fed}, ph + "#" + std::to_string(occurrence), i, i >= warm, false);
-                    if (i == 0U && std::getenv("STRIX_DSRTX_STEP0_STATE")) {  // diagnostic: the attention state of every layer after step 0
+                    if (i == 0U && ::strix::levers::raw("STRIX_DSRTX_STEP0_STATE")) {  // diagnostic: the attention state of every layer after step 0
                         std::string line = "{\"event\":\"state0\",\"phase\":\"" + ph + "\"";
                         for (const auto& [label, v] : p.state_hashes()) line += ",\"" + label + "\":\"" + hex(v) + "\"";
                         emit(line + "}");

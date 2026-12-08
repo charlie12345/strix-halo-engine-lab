@@ -20,6 +20,18 @@ Solo necesitas esta página para inspeccionar una ruta, depurar o llevar el moto
 - Si falta una precondición (pack, biblioteca, memoria), el elemento se descarta y se imprime una línea en stderr.
 - Las apps de par necesitan el mismo valor en los dos ranks.
 
+## Registro de palancas
+
+La [referencia generada de palancas](levers/README.md) enumera las variables `STRIX_*`
+con sus tipos, valores por defecto o lugares donde se deciden, metadatos de tier
+y documentación. `tools/levers_registry_gen.py` actualiza esa referencia y la
+tabla compilada `levers_registry.inc` a partir del censo de variables. Modifica
+la declaración que las gobierna y regenera ambos archivos. Las filas de perfil
+gobiernan la cualificación, la admisión y los valores por tier. La CLI y el servidor
+publican los valores resueltos mediante `strix::levers`. Usa `levers::raw()` o los
+accesores de `envcfg` y consulta `--print-effective-config` para ver los valores
+que aplicó la ruta.
+
 <a id="perfiles-exacto-frente-a-fast"></a>
 
 ## Perfiles y admisión automática
@@ -190,7 +202,7 @@ Las variables de entorno cuyo nombre contiene `TRACE`, `DUMP`, `DEBUG`, `LOG`, `
 | `STRIX_FAMILY_GEMMA4` | OFF | Compila la familia Nemotron 3.5 Bolt. | - |
 | `STRIX_FAMILY_H3` | OFF | Compila la familia H3. | - |
 | `STRIX_DS41_TRELLIS`, `STRIX_DS41_TRELLIS_LIBRARY`, `STRIX_DS41_TRELLIS_INCLUDE_DIR` | OFF | Enlaza la biblioteca trellis para los packs densos de DeepSeek. Sin ella los packs se omiten. | Más útil cuando el ancho de banda limita el decode. |
-| `STRIX_DS41_PREFILL_FP16_LT` | OFF | Backend de prefill FP16 denso (con `STRIX_DS41_PREFILL_FP16_DENSE=1`). | GPUs con matrix cores FP16 rápidos. |
+| `STRIX_DS41_PREFILL_FP16_DENSE` | OFF | Prefill FP16 denso si el backend hipBLASLt está disponible. | GPUs con matrix cores FP16 rápidos. |
 | `STRIX_DPP_REDUCE` | OFF | Intercambios DPP exactos en las reducciones protegidas de Qwen. | Prueba ON en GPUs RDNA con DPP; déjalo OFF en otras. |
 | `STRIX_MINIMAX_GU4_SCALAR` | ON | Direccionamiento exacto de expertos MoE gu4 de MiniMax. OFF compila el lector anterior. | - |
 
@@ -310,7 +322,7 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_PREFILL_PIPE` | qwen | 255 | [qwen-prefill-pipe](optimizations.md#qwen-prefill-pipe) |
 | `STRIX_PREFILL_PLE_BATCH` | qwen | 1 | [qwen-ple-batch](optimizations.md#qwen-ple-batch) |
 | `STRIX_PREFILL_ROUTER_SELECT` | qwen | ON | [qwen-router](optimizations.md#qwen-router) |
-| `STRIX_QPF2K_COMPACT_IMAGES` | qwen | ON for eligible full-T score-ring owners | [exact-compact-qsa-attention-output](optimizations.md#exact-compact-qsa-attention-output) |
+| `STRIX_QPF2K_COMPACT_IMAGES` | qwen | ON for eligible full-T score-ring owners | [exact-compact-indexed-key-attention-output](optimizations.md#exact-compact-indexed-key-attention-output) |
 | `STRIX_QPF2K_DEFAULTS` | qwen | ON | [qwen-defaults](optimizations.md#qwen-defaults) |
 | `STRIX_QPF2K_DENSE` | qwen | 1 | [qwen-dense](optimizations.md#qwen-dense) |
 | `STRIX_QPF2K_EARLY_SETUP` | qwen | ON for eligible fresh plain-command f... | [early-tiled-prefill-geometry-setup](optimizations.md#early-tiled-prefill-geometry-setup) |
@@ -546,7 +558,7 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_PLE_RECLAIMABLE` | qwen | auto | [qwen-l1](optimizations.md#qwen-l1) |
 | `STRIX_PLE_REWARM` | qwen | ON (bounded) | [serving-ple-table-re-warm](optimizations.md#serving-ple-table-re-warm) |
 | `STRIX_PLE_ROLLING` | qwen | table-backed QSA MTP pool and rolling... | [qwen-yarn-mtp](optimizations.md#qwen-yarn-mtp) |
-| `STRIX_PLE_STAGE_SERVE` | qwen | ON | [prompt-group-ple-gather-staging](optimizations.md#prompt-group-ple-gather-staging) |
+| `STRIX_PLE_PREPARED_ROWS_SERVE` | qwen | ON | [prompt-group-ple-gather-staging](optimizations.md#prompt-group-ple-gather-staging) |
 | `STRIX_PLE_WARM_PARALLEL` | qwen | ON | [qwen-ple-warm-parallel](optimizations.md#qwen-ple-warm-parallel) |
 | `STRIX_PLE_WINDOW_WARM` | qwen | ON | [qwen-ple-warm](optimizations.md#qwen-ple-warm) |
 | `STRIX_PREFLIGHT` | qwen | ON | [operations/startup-preflight.md](operations/startup-preflight.md) |

@@ -2,7 +2,7 @@
 
 See the [generated shared-component consumer table](../support-matrix.md#shared-component-consumers).
 
-*[Español](shared-cores.es.md)*
+*[EspaÃƒÂ±ol](shared-cores.es.md)*
 
 The engine builds each mechanism once, in a shared home, and a model family only binds it: it picks a policy,
 supplies a small adapter or traits class, or reads a table row. This page maps the shared homes to the code and
@@ -13,6 +13,23 @@ Engines named below: Qwen (Qwen 3.8, `src/` top level and `include/strix/qwen_*`
 `*deepseek41*`, `src/deepseek41/`), GLM-5.3 (`src/glm/`), MiniMax M3.1 (`src/minimax/`), Gemma 4 / Nemotron
 (`src/gemma4/`), and the vision tower (`src/vision/`). "Users" lists the files that include the shared header on
 the main branch; it is a starting point for reading, not a full call graph.
+
+## Execution and weight admission
+
+The [exec catalogue](../../include/strix/exec/catalog.hpp) describes shared
+operation forms for HIP and CUDA. The model's TOML graph and family data provide
+stage, tensor and state information. Backend bindings select launchers and bind
+buffers. Shared operator bodies live in their common HIP and CUDA kernel homes.
+[Model specifications](../model-specification.md)
+
+GGUF, safetensors and Strix pack container readers live in
+[`src/weight/readers/`](../../src/weight/readers/). Shared admission maps tensor
+roles to shapes and storage formats. `include/strix/weight/formats/` defines format
+semantics, while the [low-precision capability table](../../include/strix/lowprec/capability.hpp)
+describes the instruction classes and tiles available on each architecture. A route
+needs a readable container, an admitted format and a compatible backend operation.
+Existing family adapters can retain their loaded views while sharing reader and
+admission logic. [Weight formats](weight-formats.md)
 
 ## Summary
 
@@ -64,7 +81,7 @@ packed weights and, from 2,048 rows, x pre-rounded into k-tile-major FP16 tiles.
 the index projections (`STRIX_MM_PF_IDX_WMMA=1`, layers `STRIX_MM_PF_IDX_WMMA_LAYERS`, default 40-59, opt-in until its
 gate), GLM for the WMMA groups of x in `kda_wmma::dense_group` (KDA f_a | g_a | b; `STRIX_GLM_PF_X16=0` = direct form)
 and its FAST indexer projections `glm-pf-idxproj-wmma-v1` (`STRIX_GLM_PF_IDXPROJ_WMMA=1`, opt-in until its gate). Kit:
-`STRIX_MMATTN_BENCH=wmma` on `src/minimax/attn/index_proj_tests.hip` (strict ABAB, series `x16` / `diag` / `orders`
+`STRIX_MMATTN_BENCH=wmma` on `tools/bench/minimax/index_proj_tests.hip` (strict ABAB, series `x16` / `diag` / `orders`
 in `STRIX_MMATTN_WMMA_SERIES`; build line in the file header).
 
 **Tiled core and integer mainloops** ([`src/core/tiled_core.hpp`](../../src/core/tiled_core.hpp)). The library
@@ -176,3 +193,26 @@ an existing family needs a description and registry row. A changed checkpoint co
 supports it. See the [model guide](adding-a-model.md) and [engine binding guide](../adding-an-engine.md). A default stays bitwise; anything that changes
 bits ships under a named FAST policy and passes the [quality gate](../../tools/strix-gate/README.md)
 ([toggles: profiles](../toggles.md#profiles-exact-vs-fast)).
+
+### Qwen decode catalogue and CUDA model geometry
+
+With `STRIX_HIP_CATALOGUE_STEP=1`, every compiled serial HIP schedule binds its stages through the shared
+executable catalogue in every tier. The switch covers the decode step, the
+known-prefix window rows, the MTP prompt prefill plan and the cohort request
+stacks, on CLI and HTTP. Each stage has one catalogue key per rows class; the
+catalogue hands back the retained typed launcher, so the launch plan (steps,
+functions, user data, plan identity) is the registry plan field for field and
+the machine code is unchanged. Startup reports the bound stage count and the
+two plan identities. The registry-only plan remains the default.
+The existing arithmetic and workspace selection remain with each
+operator.
+
+The CUDA driver resolves its host geometry from the first GGUF shard and the
+model rows generated from the TOML specifications. It checks declared geometry
+in continuation shards before binding storage. Shape-specific CUDA kernels
+still require a matching build. A checkpoint that selects a different geometry
+is refused before the driver allocates device state.
+
+The shared Qwen prefill resolver binds its selected values to the HIP
+runtime at startup. The supplied switches remain resolver inputs, and
+session compatibility includes the applied settings.

@@ -18,6 +18,7 @@ LinearRecipe cuda_projection() {
         case WeightFormat::q4_k: format = Format::q4_k; break;
         case WeightFormat::q6_k: format = Format::q6_k; break;
         case WeightFormat::exl3_mul1: return false;  // preserve the transformed reference recipe
+        default: return false;
         }
         projection->project({view.data, view.inputs, view.outputs, view.row_bytes, format},
                             static_cast<std::uint32_t>(rows), {x, rows * view.inputs}, {out, rows * view.outputs});

@@ -15,6 +15,7 @@
 // calls; the engine owns weights and state, seams own only their scratch.
 #include "glm/spec/glm_spec_merge.hpp"
 #include "strix/session/embed_splice.hpp"
+#include "strix/model_data/glm_5_3_flash.hpp"
 #include "strix/pair/producer_publish.hpp"
 #include "strix/block_summary_state.hpp"
 #include "strix/weight/resident_slices.hpp"
@@ -35,6 +36,7 @@
 namespace strix::dist {
 class Communicator;
 }
+namespace strix::pair { struct TpBinding; }
 
 namespace strix::serve {
 class DecodeOverlap;
@@ -119,6 +121,7 @@ struct MoeLayerWeights {
     const std::uint16_t* router_packed = nullptr;  // optional R1b v5 copy
     I4Routed i4;                                   // fast_i4 only (else empty)
     I4Routed prefill_i4;                           // prefill-only pilot; source EXL3 remains resident
+    std::uint32_t layer = ~0U;                     // layer index (the W4A4 policy's layer set)
 };
 
 // ---------------------------------------------------------------- per-slot state (device memory, owned by the engine)
@@ -364,9 +367,11 @@ inline const char* identity_mode_name(IdentityMode mode) {
 }
 inline constexpr unsigned kPrefillIu4Layer = 44U;
 
+inline constexpr auto reference_world = static_cast<std::uint32_t>(model_data::glm_5_3_flash::pair::world);
+
 struct Options {
     std::string model_dir;
-    std::uint32_t rank = 0, world = 2;   // world 1 = one node (all heads / full I / full vocab)
+    std::uint32_t rank = 0, world = reference_world;   // group-local; world 1 holds the full tensors
     std::uint32_t slots = 1;
     std::uint64_t capacity = 8192;       // positions per slot (multiple of 4)
     bool auto_rows = false;             // recheck admission after communication growth, before weights
@@ -395,6 +400,8 @@ struct Options {
                                          // added to the watchdog's default RSS limit (STRIX_GLM_WD_RSS_GIB overrides)
     unsigned pf_pipeline = 1;           // 1: current schedule; 2: half-row whole-layer overlap
                                          // STRIX_GLM_PF_PIPELINE=1|2 overrides this option on both ranks.
+    bool prefill_hc_wmma = false;        // Explicit FAST/TURBO mHC projection for chunked prefill
+    bool prefill_hc_bank = false;        // STRIX_GLM_PF_HC_BANK=1: resident FP16 fn image for that projection (same bits)
 };
 struct LoadReport {
     double seconds = 0, gib_read = 0, device_gib = 0;
@@ -415,6 +422,8 @@ void set_decode_producer_publish(int mode);
 class Engine {
 public:
     Engine(Options options, dist::Communicator* comm);  // comm may be null when world == 1
+    // The plan supplies the local rank, width and resident layer segment for grouped decode.
+    Engine(Options options, dist::Communicator* comm, const pair::TpBinding& stage);
     ~Engine();
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
@@ -448,6 +457,9 @@ public:
     // One target forward within the loaded workspace; returns each row's merged greedy token.
     [[nodiscard]] std::uint32_t max_step_rows() const;
     std::vector<std::uint32_t> step(std::span<const Row> rows);
+    // Both ranks use the binding passed at construction. The front writes FP32
+    // [rows][HC][hidden] to seam. The tail reads it and returns the head's decisions.
+    std::vector<std::uint32_t> step_group(std::span<const Row> rows, const pair::TpBinding& stage, std::span<float> seam);
     void with_decode_overlap(::strix::serve::DecodeOverlap& overlap, const std::function<void()>& forward);
     // Reset a slot (sequence start): token caches emptied, KDA / conv state zeroed.
     void reset(std::uint32_t slot);
@@ -518,7 +530,7 @@ public:
     // pairs into the MTP DSA cache (its frontier is implicit: later passes overwrite) and returns each row's merged
     // greedy draft, the last row's merged confidence (softmax probability of its argmax) and a drafter non-finite flag
     // (drafts are then discarded; output exactness never depends on the drafter). h' rows: mtp_hidden().
-    // v1 selects the indexer pools afresh for every row (llama.cpp variant; vLLM/SGLang index sharing to follow).
+    // v1 selects a fresh indexer pool for each row. Index sharing is a separate policy.
     static constexpr unsigned kMtpRows = 8U;  // row capacity of the packed drafter workspace
     struct MtpOut {
         std::vector<std::uint32_t> id;
@@ -594,6 +606,9 @@ public:
     // closed below it (positions written by rejected verify rows beyond the frontier are excluded); KDA S / conv in full
     // (call flush first).
     std::vector<std::uint8_t> state_bytes_upto(std::uint32_t slot, std::uint64_t frontier) const;
+    // Same per-layer bytes for the half-open target range of a grouped stage.
+    std::vector<std::uint8_t> state_bytes_layers(std::uint32_t slot, std::uint64_t frontier,
+                                                unsigned first_layer, unsigned end_layer) const;
     // Inverse of state_bytes_upto (same capacity / layers / mtp): reset(slot), then every segment written back, so the
     // slot continues at `frontier` as if it had run there (G4 runs across turns; gate SR). Throws on a size mismatch.
     void restore_state(std::uint32_t slot, std::span<const std::uint8_t> bytes, std::uint64_t frontier);

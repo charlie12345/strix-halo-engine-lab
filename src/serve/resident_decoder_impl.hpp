@@ -942,6 +942,238 @@ void ResidentDecoder<Binding>::commit_slot_rows(std::span<const ::strix::session
         });
 }
 
+#if defined(__HIPCC__)
+template <class Binding>
+const char* ResidentDecoder<Binding>::stage_program_refusal(std::span<const serve::CohortPrompt> prompts,
+    std::span<const serve::CohortGroup> target, std::size_t rows) const {
+    if (!stage_programs_enabled_ || prompts.empty() || target.empty()) return "phase-programs";
+    if (!backend_.stage_programs_supported() || backend_.programs().decode_overlap_bound() || async_decode_.pending() ||
+        resident_prefill_graph() || backend_.integer_prefill() || backend_.moe_w4a4_bound() || sliced_prefill_group_ ||
+        visit_first_ != 0U || visit_last_ != Model::visits || stage_lag_)
+        return "live-program-binding";
+    const bool staged = rows != target.size();
+    const bool packed = target.size() > 1U;
+    if (std::ranges::any_of(target, &serve::CohortGroup::prompt_window)) return "prompt-window";
+    if (staged && (rows > mixed_verify_rows_ || (packed && mixed_graphs_enabled_ && backend_.programs().cohort_step_graphs())))
+        return "verify-program-geometry";
+    if (!staged && packed) {
+        const auto limit = wide_served_rows_ ? decode_rows_ : kCohortPassRows;
+        if (rows > Model::cohort_pass_cap(backend_.packed_decode(), limit) ||
+            (hip_eager_lanes_ && (backend_.programs().cohort_step_graphs() ||
+                                  live_cohort_tiles_.eager_lane_rows(static_cast<unsigned>(rows)))))
+            return "decode-program-geometry";
+    }
+    if (!packed && (staged ? window_programs() : backend_.programs().step_graphs())) return "single-replay";
+    if (!backend_.stage_program_rows_supported(static_cast<unsigned>(rows))) return "controller-bank-scratch";
+    std::size_t scores = rows;
+    for (const auto& member : prompts) {
+        const auto piece = static_cast<unsigned>(member.tokens.size());
+        if (!co_forward_prompt_eligible({member.prompt_rows, member.positions, member.final}) ||
+            (piece > prefill_rows_ && Model::call_first_chunk(piece, prefill_rows_, call_tail_rows(piece)) != piece) ||
+            !backend_.stage_program_rows_supported(piece)) return "prompt-program-geometry";
+        rows += piece;
+        scores += member.final ? 1U : 0U;
+    }
+    return rows <= max_rows_ && scores <= std::max(decode_rows_, mixed_verify_rows_) ? nullptr : "resident-arena";
+}
+
+template <class Binding>
+bool ResidentDecoder<Binding>::forward_slots_mixed(const serve::MixedForwardBatch& batch, std::span<unsigned> tops) {
+    struct Program {
+        ResidentAppendKind kind;
+        unsigned width;
+        unsigned first_score;
+        unsigned scores;
+        bool reads_scores;
+        core::LowBitArithmetic arithmetic{};
+    };
+    const auto initial_arithmetic = backend_.lowbit_arithmetic();
+    const auto members = batch.members();
+    const auto targets = static_cast<std::size_t>(std::ranges::find(members, serve::ForwardRowRole::prompt,
+        &serve::CohortForwardMember::role) - members.begin());
+    if (targets == 0U || targets == members.size()) throw std::invalid_argument("resident mixed forward needs both roles");
+    const bool staged = batch.staged_members() != 0U;
+    const bool packed = targets > 1U;
+    const auto rows = static_cast<unsigned>(batch.rows().size());
+    const auto score_rows = std::ranges::count_if(batch.rows(), [](const auto& row) {
+        return row.score != serve::MixedForwardRow::no_score;
+    });
+    if (rows > max_rows_ || static_cast<std::size_t>(score_rows) != tops.size() ||
+        tops.size() > logits_.span().size() / kLogitPitch || (staged && batch.staged_members() != targets))
+        throw std::invalid_argument("resident mixed forward: invalid program or score extent");
+    std::vector<AppendGroup> append_groups;
+    std::vector<Program> passes;
+    std::vector<typename Forward::StageProgram> stages;
+    std::vector<unsigned> ids;
+    std::vector<unsigned> picks(tops.size());
+    append_groups.reserve(members.size());
+    passes.reserve(1U + members.size() - targets);
+    stages.reserve(passes.capacity());
+    ids.reserve(rows);
+    staged_groups_.clear();
+    const auto flags_per_program = backend_.stage_program_flag_capacity();
+    device::native::Buffer<unsigned> flags((1U + members.size() - targets) * flags_per_program);
+    // Validate all token and context extents before resetting any new slot.
+    for (const auto& member : members) {
+        if (member.first) {
+            if (!layout_.admits_sequence(0U, member.tokens.size()) ||
+                std::ranges::any_of(member.tokens, [](unsigned id) { return id >= Model::vocabulary; }))
+                throw std::invalid_argument("resident mixed forward: invalid fresh prompt");
+            ensure_slot(member.lane);
+        } else validate_inputs(slots_.at(member.lane)->state(), member.tokens, {});
+    }
+    settle_pending_scores(false);
+    retained_mixed_scores_ = false;
+    last_logit_rows_ = 0U;
+    backend_.programs().set_step_token(std::nullopt);
+    for (const auto& member : members) {
+        if (member.first) reset_slot(member.lane);
+        auto& state = slots_.at(member.lane)->state();
+        const session::KvAppendChunk chunk{state.committed(), static_cast<unsigned>(member.tokens.size())};
+        append_groups.push_back({&state, chunk});
+        stage_cohort_group(member.lane, state, chunk);
+        staged_groups_.back().publish = !staged || member.role == serve::ForwardRowRole::prompt;
+        ids.insert(ids.end(), member.tokens.begin(), member.tokens.end());
+    }
+    const auto groups = std::span<const AppendGroup>(append_groups);
+    unsigned at = 0U, score = 0U;
+    std::size_t activation_offset = 0U;
+    const auto add = [&](std::span<const AppendGroup> program_groups, unsigned count, Program pass, bool batched) {
+        auto work = batched ? workspace(nullptr, staged ? GroupTapCapture::cohort : GroupTapCapture::disabled) :
+                              workspace(program_groups.front().state);
+        const auto elements = Model::activation_elements(count);
+        work.activations = activations_.span().subspan(activation_offset, elements);
+        stages.push_back({at, count, program_groups, work, batched});
+        pass.arithmetic = initial_arithmetic;
+        const auto position = program_groups.front().chunk.first_position;
+        if (lowbit_timing_) {
+            if (batched && !incumbent_decode_weight_route()) {
+                const bool uniform = std::ranges::all_of(program_groups, [position](const auto& group) {
+                    return group.chunk.first_position == position;
+                });
+                pass.arithmetic = resolve_lowbit_arithmetic(ResidentAppendKind::decode, uniform ? position + 1U : 0U,
+                    {static_cast<unsigned>(program_groups.size()), count});
+            } else if (!batched && (!decode_only_weight_routes_ || backend_.lowbit_applies(pass.kind, count))) {
+                pass.arithmetic = resolve_lowbit_arithmetic(pass.kind,
+                    pass.kind == ResidentAppendKind::verify ? 0U : position + count, {1U, count});
+            }
+        }
+        passes.push_back(pass);
+        at += count;
+        activation_offset += elements;
+    };
+    unsigned target_rows = 0U;
+    bool target_scores = false;
+    for (const auto& member : members.first(targets)) {
+        target_rows += static_cast<unsigned>(member.tokens.size());
+        target_scores = target_scores || member.reads_scores;
+    }
+    const auto kind = staged ? (packed ? dense_policy_.arithmetic.mixed_kind(ResidentAppendKind::verify) :
+                                         ResidentAppendKind::verify) :
+        (packed && target_rows <= kMaxVerifyRows ? ResidentAppendKind::verify : ResidentAppendKind::decode);
+    const auto width = packed ? target_rows : 0U;
+    add(groups.first(targets), target_rows, {kind, width, score, target_rows, target_scores}, packed);
+    score += target_rows;
+    for (std::size_t i = targets; i < members.size(); ++i) {
+        const auto& member = members[i];
+        add(groups.subspan(i, 1U), static_cast<unsigned>(member.tokens.size()),
+            {ResidentAppendKind::prefill, 0U, score, member.scores, member.reads_scores}, false);
+        score += member.scores;
+    }
+    const bool slot0_taps_skipped = packed && (!staged || cohort_tap_rows_ == 0U) && !draft_taps_.span().empty() &&
+        std::ranges::find(members.first(targets), 0U, &serve::CohortForwardMember::lane) != members.first(targets).end();
+    const auto elements = std::size_t{rows} * Model::hidden_width;
+    const auto embeddings = embeddings_.span().first(elements);
+    const auto hidden = hidden_.span().first(elements);
+    const auto bind_flags = [&](unsigned index) {
+        backend_.bind_stage_program_flags(flags.span().subspan(index * flags_per_program, flags_per_program));
+    };
+    const auto bind = [&](unsigned index) {
+        bind_flags(index);
+        backend_.bind_stage_program_arithmetic(passes[index].arithmetic);
+        backend_.prepare_route(stages[index].rows, passes[index].kind, passes[index].width);
+    };
+    struct Clear {
+        Backend& backend;
+        core::LowBitArithmetic arithmetic;
+        ~Clear() {
+            backend.bind_stage_program_flags({});
+            backend.bind_stage_program_arithmetic(arithmetic);
+        }
+    } clear{backend_, initial_arithmetic};
+    const auto finish = [&] { device::native::synchronize(stream_.get()); };
+    const auto score_program = [&](unsigned index, std::span<const unsigned> physical_rows) {
+        const auto& stage = stages[index];
+        const auto& pass = passes[index];
+        const auto* input = hidden.data() + std::size_t{physical_rows.front()} * Model::hidden_width;
+        auto scores = logits_.span().subspan(::strix::head::logit_row_offset(pass.first_score, kLogitPitch),
+                                              std::size_t{pass.scores} * kLogitPitch);
+        const bool screened = pass.scores == 1U && screen_ && screen_matches(pass.kind, stage.rows) &&
+            head_policy().screen_matches(1U) && !(pass.reads_scores && tensor_head_preferred(1U));
+        const bool lanes_screened = pass.scores > 1U && stage.packed &&
+            Model::served_pass_screened(served_lanes_pick_ && head_policy().screen_matches(pass.scores),
+                pass.reads_scores, !screen_matches(ResidentAppendKind::decode, pass.scores),
+                pass.scores, pass.scores, screen_ ? screen_->max_lanes() : 0U);
+        const bool verify_screened = pass.scores > 1U && !stage.packed && !pass.reads_scores && verify_lanes_pick_ &&
+            screen_matches(pass.kind, stage.rows) && head_policy().screen_matches(pass.scores) && pass.scores <= verify_screen_lanes();
+        if (screened) {
+            greedy_.enqueue_produced([&](HipGreedyRowsReply* reply) {
+                backend_.check(screen_->enqueue(input, reply, stream_.get()));
+            });
+        } else if (lanes_screened || verify_screened) {
+            enqueue_screened_rows(input, pass.scores, greedy_);
+        }
+        if (pass.scores == 1U) project_head(input, scores.first(Model::output_vocabulary), true);
+        else if (stage.packed || verify_rows_) project_head_rows(input, pass.scores, scores);
+        else if (!try_project_batched_head(input, pass.scores, scores) &&
+            !project_tensor_head(input, pass.scores, scores, static_cast<unsigned>(kLogitPitch), true)) {
+            for (unsigned row = 0U; row < pass.scores; ++row)
+                project_head(input + std::size_t{row} * Model::hidden_width,
+                    scores.subspan(std::size_t{row} * kLogitPitch, Model::output_vocabulary), true, 1U, pass.scores);
+        }
+        if (!screened && !lanes_screened && !verify_screened)
+            greedy_.enqueue_rows(scores, pass.scores, kLogitPitch, stream_.get());
+        backend_.programs().finish();
+        for (unsigned row = 0U; row < pass.scores; ++row)
+            picks[pass.first_score + row] = checked_token(greedy_, row);
+    };
+    const auto work = [&] {
+        for (unsigned index = 0U; index < stages.size(); ++index) {
+            const auto& stage = stages[index];
+            const auto& pass = passes[index];
+            bind(index);
+            embed(std::span(ids).subspan(stage.first_row, stage.rows),
+                  embeddings.subspan(std::size_t{stage.first_row} * Model::hidden_width,
+                                     std::size_t{stage.rows} * Model::hidden_width),
+                  stage.rows, pass.kind, pass.width);
+        }
+        Forward forward(backend_, workspace());
+        forward.run_stage_programs(batch, stages, embeddings, hidden, bind, score_program);
+        for (unsigned index = 0U; index < stages.size(); ++index) {
+            if (passes[index].scores != 0U) continue;
+            bind(index);
+            backend_.programs().finish();
+        }
+    };
+    try {
+        AppendState::stage_batch(backend_.programs(), staged_groups_, work, [] {}, {}, finish, finish);
+    } catch (const std::runtime_error&) {
+        if (std::ranges::any_of(groups, [](const auto& group) { return group.state->poisoned(); })) throw;
+        if (env_flag_default_off("STRIX_SERVE_RECEIPT"))
+            std::fprintf(stderr, "strix-mixed-forward/v1 program=phases reason=restored-stage-failure\n");
+        return false;
+    }
+    if (slot0_taps_skipped) slot0_taps_stale_ = true;
+    std::ranges::copy(picks, tops.begin());
+    last_logit_rows_ = score;
+    static const bool trace = env_flag_default_off("STRIX_SERVE_RECEIPT");
+    if (trace) std::fprintf(stderr, "strix-mixed-forward/v1 program=stages rows=%u target=%u prompts=%zu staged=%u "
+                            "prefill_compact=%u decode_compact=%u\n", rows, target_rows, members.size() - targets,
+                            unsigned{staged}, unsigned{co_forward_images_.prefill}, unsigned{co_forward_images_.decode});
+    return true;
+}
+#endif
+
 template <class Binding>
 void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slots,
     std::span<const std::span<const unsigned>> prompts, std::span<unsigned> tops) {
@@ -1004,7 +1236,8 @@ void ResidentDecoder<Binding>::prefill_group_chunks(std::span<const serve::Cohor
     // The prompt head is the lone prefill's: pick_next on the call's last row, no host scores, kind prefill.
     const auto heads = static_cast<unsigned>(scored);
     const bool screened = screen_matches(ResidentAppendKind::prefill, Model::group_solo_rows + 1U) &&
-        resident_screened_pick(screen_.has_value() && head_policy().screen_matches(1U), true, false, false);
+        resident_screened_pick(screen_.has_value() && head_policy().screen_matches(1U, head_policy().short_w8a8(heads)),
+                               true, false, false);
     const bool pinned = resident_prefill_pinned();
     const bool batch_screened = whole_group && (sliced_prefill_group_ || pinned) && screened &&
         head_policy().screen_matches(heads) && scored <= screen_->max_lanes();
@@ -1036,7 +1269,8 @@ void ResidentDecoder<Binding>::prefill_group_chunks(std::span<const serve::Cohor
         const auto embeddings = embeddings_.span().first(std::size_t{total} * Model::hidden_width);
         const auto hidden = hidden_.span().first(embeddings.size());
         auto scope = backend_.programs().prefill_pass(total, static_cast<unsigned>(pass.size()), Model::model_id);
-        backend_.set_packed_prompt_projections(sliced_prefill_group_);
+        const bool packed_group = packed_group_projections_ && repacked_prefill_groups_ && pass.size() > 1U;
+        backend_.set_packed_prompt_projections(sliced_prefill_group_ || packed_group);
         try {
             // A whole-prompt pass shares one expert CSR across the concatenated
             // rows. Each stateful stage still receives the member's own chunk.
@@ -1078,7 +1312,7 @@ void ResidentDecoder<Binding>::prefill_group_chunks(std::span<const serve::Cohor
             } else {
                 const auto row_scores = logits_.span().subspan(
                     ::strix::head::logit_row_offset(static_cast<unsigned>(m), kLogitPitch), Model::output_vocabulary);
-                project_head(input, row_scores, true);
+                project_head(input, row_scores, true, 1U, heads);
                 if (batch_reply) continue;
                 greedy_.enqueue(row_scores, stream_.get());
             }
@@ -1215,7 +1449,7 @@ unsigned ResidentDecoder<Binding>::prewarm_window_programs(bool allow_allocation
     if (free_before > free_after) window_program_bytes_ += free_before - free_after;
     window_prewarm_rows_ = 0U;
     window_extra_reserve_ = 0U;
-    if (warm_extra_slots && lazy_served_slots_) {
+    if constexpr (Backend::kBackendHip) if (warm_extra_slots && lazy_served_slots_) {  // HIP-only (C4127 on CUDA hosts)
         // The extra-slot keys of unbacked slots are captured at their first growth (prewarm_grown_slot_windows):
         // price them now so the load plan keeps their bytes, and replay only warmed keys in service.
         const auto plan = extra_window_prewarm_plan(static_cast<std::uint32_t>(slots_.size()), max_rows,
@@ -1367,10 +1601,6 @@ ResidentDecoder<Binding>::prewarm_mixed_programs(unsigned lanes, const std::func
         return finish("no-wide-route");
     if (!budget(0U)) return finish("capacity");
     if (staged_window_ || async_decode_.pending()) return finish("slots-busy");
-    for (std::uint32_t slot = 0U; slot < count; ++slot) {
-        const auto& state = slots_.at(slot)->state();
-        if (state.committed() != 0U || state.staged() || state.poisoned()) return finish("slots-busy");
-    }
     // Only the startup owner calls this on unused slots: no scheduler or prefix store sees the synthetic rows.
     auto& graphs = backend_.programs().mixed_graphs(mixed_verify_rows_);
     synchronize();
@@ -1390,6 +1620,11 @@ ResidentDecoder<Binding>::prewarm_mixed_programs(unsigned lanes, const std::func
         const auto before = graphs.instantiations();
         std::uint32_t width = 0U;
         try {
+            if (const auto* decline = serve::prepare_mixed_prewarm_slots(slots_, n,
+                    [this](unsigned slot) { reset_slot(slot); })) {
+                reason = decline;
+                break;
+            }
             stage_mixed_slots(round, tokens, top, false, {}, {}, {}, {}, {});
             width = mixed_slot_work_.max_pass_rows;
             commit_slot_rows(round, tokens, keep);
@@ -2005,11 +2240,14 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
     const bool may_screen = screen_ && head_.reason == HeadReason::lever;
     const bool padded_tensor_head = tensor_head_w8a8(width) &&
         !(cohort_policy_.stable_decode_epilogue ? may_screen : lanes_screened);
-    // When the head can run in a padded bucket, the live rows must choose the same activation class.
-    assert(warming || !padded_tensor_head || rows == width || !cohort_policy_.stable_decode_epilogue ||
-           !cohort_policy_.capture_padded_output || tensor_head_w8a8(rows));
-    const auto key = cohort_policy_.decode_key(rows, width, padded_tensor_head, lanes_screened, reads_scores,
-                                               backend_.lowbit_chunk(), batched_reply);
+    auto graph_policy = cohort_policy_;
+    // Keep forward replay when padding would cross the head activation boundary. Score the live rows afterwards.
+    if (head_policy().short_w8a8(rows) != head_policy().short_w8a8(width))
+        graph_policy.capture_output = false;
+    assert(warming || !padded_tensor_head || rows == width || !graph_policy.stable_decode_epilogue ||
+           !graph_policy.capture_output || !graph_policy.capture_padded_output || tensor_head_w8a8(rows));
+    const auto key = graph_policy.decode_key(rows, width, padded_tensor_head, lanes_screened, reads_scores,
+                                             backend_.lowbit_chunk(), batched_reply);
     const bool capture_output = key.capture_output;
     const bool device_graph_reply = capture_output && decode_step_.graphs;
     const bool score_variant = cohort_policy_.stable_decode_epilogue && reads_scores;
@@ -2323,7 +2561,7 @@ void ResidentDecoder<Binding>::project_cuda_cohort_scores(const float* input, un
     }
     for (unsigned row = 0; row < rows; ++row)
         project_head(input + std::size_t{row} * Model::hidden_width,
-                     logits.subspan(::strix::head::logit_row_offset(row, kLogitPitch), Model::output_vocabulary), true);
+                     logits.subspan(::strix::head::logit_row_offset(row, kLogitPitch), Model::output_vocabulary), true, 1U, rows);
     note_resident_head(ResidentHeadPath::per_row, rows, rows);
 }
 #endif
@@ -2352,17 +2590,20 @@ void ResidentDecoder<Binding>::project_resident_verify_head(const float* input, 
     }
     for (unsigned row = 0U; row < rows; ++row)
         project_head(input + std::size_t{row} * Model::hidden_width,
-                     scores.subspan(row * kLogitPitch, Model::output_vocabulary), true);
+                     scores.subspan(row * kLogitPitch, Model::output_vocabulary), true, 1U, rows);
 }
 #endif
 
 template <class Binding>
-void ResidentDecoder<Binding>::project_head(const float* input, std::span<float> row_scores, bool softcap, unsigned rows) {
+void ResidentDecoder<Binding>::project_head(const float* input, std::span<float> row_scores, bool softcap,
+                                            unsigned rows, unsigned score_rows) {
     const HeadFamilySpan<decltype(stream_.get())> head_span(stream_.get());
     const auto stream = stream_.get();
     if (rows == 0U || (softcap && rows != 1U) || row_scores.size() / Model::output_vocabulary < rows)
         throw std::invalid_argument("invalid head projection rows");
-    if (project_tensor_head(input, rows, row_scores, Model::output_vocabulary, softcap)) return;
+    // A wide score pass can fall back to individual launches. Keep its original score height for the short override.
+    const bool allow_short_w8a8 = score_rows == 0U || head_policy().short_w8a8(score_rows);
+    if (project_tensor_head(input, rows, row_scores, Model::output_vocabulary, softcap, true, allow_short_w8a8)) return;
     if (weights_.compact_head_bound() && backend_.compact_weight_format() == ResidentCompactWeights::all) {
         const auto& head = weights_.compact_head();
         if (softcap) {
@@ -2560,7 +2801,7 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
                     }
                     const auto row_scores = scores.subspan(
                         ::strix::head::logit_row_offset(multi_pick ? static_cast<unsigned>(row) : 0U, kLogitPitch), Model::output_vocabulary);
-                    if (!rows_head) project_head(input, row_scores, true);
+                    if (!rows_head) project_head(input, row_scores, true, 1U, head_rows);
                     if (pick_next && !multi_pick) greedy.enqueue(row_scores, stream_.get(), !device_only);
                     if (!decode_step && !window && !host_logits.empty())
                         device::native::copy(staged_logits_.get() + row * Model::output_vocabulary, row_scores.data(),
@@ -2755,6 +2996,27 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
         wide_fallback = !prefix ? "eager:prefix-metadata" : "eager:dense-regime";
         wide_bucket = 0U;
     }
+    // Recheck the granted rows and the head band before submitting the padded
+    // graph. A resident reservation can shrink the structural grant.
+    if (wide_bucket != 0U && serve::FixedSpecRound::shape_guard()) {
+        shape_lanes_.clear();
+        for (const auto& lane : lanes)
+            shape_lanes_.push_back({lane.slot, lane.rows == 0U ? 0U : lane.rows - 1U, true});
+        serve::FixedRoundLimits limits;  // named fields (the CUDA host compiler rejects these designated initialisers)
+        limits.plan_rows = wide_verify_plan().rows;
+        limits.verify_budget = (std::numeric_limits<std::uint32_t>::max)();
+        limits.physical_rows = max_mixed_rows();
+        limits.resident_drafts = resident;
+        limits.full_depth = true;
+        const auto shape = serve::FixedSpecRound::capture(shape_lanes_, limits);
+        if (!shape.valid() || shape.rows != wide_bucket) {
+            wide_fallback = "narrow:fixed-shape";
+            wide_bucket = 0U;
+        } else if (!head_policy().same_nonempty_route(rows, wide_bucket)) {
+            wide_fallback = "narrow:head-regime";
+            wide_bucket = 0U;
+        }
+    }
 #if defined(__HIPCC__)
     const auto width_kind = ResidentAppendKind::verify;
 #else
@@ -2803,6 +3065,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
     constexpr bool host_fed_full_step = false;
 #endif
     bool speculative_ready = false;
+    speculative_round_slot_free_ = false;
     bool round_foreground = false;
     bool optional_host_setup = false;
     if (admits_draft || host_fed_full_step) {
@@ -2840,7 +3103,12 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
                                                      storage.chained, storage.native);
                 }
                 if (speculative_round_graph_->native_reply()) greedy_.reserve_device_only();
-                if (draft_key != 0U && !resident_sampled) repair_tapes = prepare_speculative_histories(lanes, wide_bucket != 0U);
+                // A chained round whose successor binds no slot stages its history views per launch (one program
+                // per lane count, strix/serve/round_chain.hpp); every other round keeps its incumbent repair.
+                speculative_round_slot_free_ = draft_key != 0U && wide_bucket == 0U && !resident_sampled &&
+                    draft->stages_slot_free_round();
+                if (draft_key != 0U && !resident_sampled)
+                    repair_tapes = prepare_speculative_histories(lanes, wide_bucket != 0U, speculative_round_slot_free_);
                 speculative_ready = true;
             }
         } catch (const std::runtime_error& error) {
@@ -3159,7 +3427,7 @@ bool ResidentDecoder<Binding>::enqueue_mixed_history_repair(
 
 template <class Binding>
 bool ResidentDecoder<Binding>::prepare_speculative_histories(std::span<const ::strix::session::SlotRows> lanes,
-                                                                bool wide) {
+                                                                bool wide, [[maybe_unused]] bool slot_free) {
     for (const auto& group : staged_groups_)
         if (!group.state->admits_resident_tape(group.chunk, group.history_checkpoint, group.kv_checkpoint))
             return false;
@@ -3187,8 +3455,12 @@ bool ResidentDecoder<Binding>::prepare_speculative_histories(std::span<const ::s
     if (wide) {
         speculative_round_graph_->reserve_history();
         speculative_round_history_views_.resize(lanes.size());
+    } else if (slot_free && !staged) {
+        // Optional staging: a refused reservation keeps the per-slot repair and the slot epoch in the program key.
+        if (speculative_round_graph_->try_reserve_history()) speculative_round_history_views_.resize(lanes.size());
+        else slot_free = speculative_round_slot_free_ = false;
     }
-    const bool stage_history_views = staged || wide;
+    const bool stage_history_views = staged || wide || slot_free;
 #endif
     bool rebind = false;
     if (!stages_speculative_bucket()) {

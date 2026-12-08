@@ -28,6 +28,7 @@
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <array>
 #include <type_traits>
@@ -805,7 +806,8 @@ __device__ __forceinline__ void inverse_rope_a8_body(const InverseRopeA8View& v,
         const unsigned q = j - tail, p = q / 2U;
         const std::size_t t = static_cast<std::size_t>(v.positions[r]) * v.pairs + p;
         const float cs = v.rope_cos[t], sn = -v.rope_sin[t];
-        y = (q & 1U) ? partner * sn + y * cs : y * cs - partner * sn;
+        y = (q & 1U) ? ops::rope::rotate_half_native<true>(y, partner, cs, sn)
+                     : ops::rope::rotate_half_native<false>(y, partner, cs, sn);
     }
     const std::size_t g = static_cast<std::size_t>(r) * (n / 32U) + group;
     a8_group(y, l, codes + static_cast<std::size_t>(r) * n + i, deltas + g, sums + g);
@@ -2262,7 +2264,7 @@ void enqueue_fp8_a8(const Q8A8View& view, hipStream_t q) {
     }
     // Outputs per wave (1, 2 or 4; same bits): STRIX_DS41_FP8_W, default 1 at 1-2 rows (one contiguous row stream per
     // wave) and 2 from 3 rows (each row's unpacked A8 codes serve two outputs). 5-8 rows take at most 2 (4 spills).
-    static strix::lever_cache<unsigned> env_w{[] { const char* e = std::getenv("STRIX_DS41_FP8_W"); return e && (e[0] == '1' || e[0] == '2' || e[0] == '4') ? unsigned(e[0] - '0') : 0U; }};
+    static strix::lever_cache<unsigned> env_w{[] { const char* e = ::strix::levers::raw("STRIX_DS41_FP8_W"); return e && (e[0] == '1' || e[0] == '2' || e[0] == '4') ? unsigned(e[0] - '0') : 0U; }};
     const unsigned set = fp8_outputs_per_wave ? fp8_outputs_per_wave : env_w.get();
     const unsigned want = set ? set : view.rows <= 2 ? 1U : 2U;
     const bool w4 = want >= 4U && view.per_group % 4U == 0, w2 = want >= 2U && view.per_group % 2U == 0;
@@ -2352,7 +2354,7 @@ void enqueue_q8_0_a8(const Q8A8View& v, void* stream) {
     // W outputs per wave share every activation load; W must divide the group size.
     // Packed rows (CB4/U5/U6) at 1-2 rows: STRIX_DS41_PACKED_W=1|2|4 caps the outputs per wave (same bits,
     // W-independent). Default 1: P10 turn A, R1 greedy 46.85 -> 43.85 ms/token against 4.
-    static strix::lever_cache<unsigned> packed_w_cache{[] { const char* e = std::getenv("STRIX_DS41_PACKED_W"); return e && (e[0] == '2' || e[0] == '4') ? unsigned(e[0] - '0') : 1U; }};
+    static strix::lever_cache<unsigned> packed_w_cache{[] { const char* e = ::strix::levers::raw("STRIX_DS41_PACKED_W"); return e && (e[0] == '2' || e[0] == '4') ? unsigned(e[0] - '0') : 1U; }};
     const unsigned packed_w = packed_w_cache.get();
     const bool cap = view.packed != 0U && v.rows <= 2;
     const bool w4 = view.per_group % 4U == 0 && !(cap && packed_w < 4U), w2 = view.per_group % 2U == 0 && !(cap && packed_w < 2U);
@@ -2391,7 +2393,7 @@ void launch_q8_ready(const Q8A8View& v, dist::ProducerStage stage, hipStream_t q
 template <unsigned P>
 void launch_q8_ready_rows(const Q8A8View& v, dist::ProducerStage stage, hipStream_t q) {
     static strix::lever_cache<unsigned> packed_w_cache{[] {
-        const char* e = std::getenv("STRIX_DS41_PACKED_W");
+        const char* e = ::strix::levers::raw("STRIX_DS41_PACKED_W");
         return e && (e[0] == '2' || e[0] == '4') ? unsigned(e[0] - '0') : 1U;
     }};
     const unsigned packed_w = packed_w_cache.get();
@@ -2453,7 +2455,7 @@ void enqueue_q8_0_a8_pair(const Q8A8View& a, const Q8A8View& b, void* stream) {
         enqueue_q8_0_a8(b, stream);
         return;
     }
-    static strix::lever_cache<unsigned> packed_w_cache{[] { const char* e = std::getenv("STRIX_DS41_PACKED_W"); return e && (e[0] == '1' || e[0] == '2') ? unsigned(e[0] - '0') : 4U; }};
+    static strix::lever_cache<unsigned> packed_w_cache{[] { const char* e = ::strix::levers::raw("STRIX_DS41_PACKED_W"); return e && (e[0] == '1' || e[0] == '2') ? unsigned(e[0] - '0') : 4U; }};
     const unsigned packed_w = packed_w_cache.get();
     const bool cap = x.packed != 0U && x.rows <= 2;
     const bool w4 = x.per_group % 4U == 0 && y.per_group % 4U == 0 && !(cap && packed_w < 4U);
@@ -2500,10 +2502,10 @@ void enqueue_f16_rows(const F16RowsView& v, void* stream) {
     // prefill rows: the LDS-tiled kernel, else the many-rows kernel (same lane classes, same bits)
     const bool tiled = v.width % f16t_slab == 0U && v.x_stride % 4U == 0U && (reinterpret_cast<std::uintptr_t>(v.x) & 15U) == 0U &&
                        (reinterpret_cast<std::uintptr_t>(v.weight) & 15U) == 0U && v.width % 8U == 0U;
-    if (const char* env = std::getenv("STRIX_DS41_F16_TILED"); tiled && (env == nullptr || env[0] != '0')) {  // 0: old kernel
+    if (const char* env = ::strix::levers::raw("STRIX_DS41_F16_TILED"); tiled && (env == nullptr || env[0] != '0')) {  // 0: old kernel
         // STRIX_DS41_F16_TILE: a 32 x 32 (8 waves), b 64 x 32 (16 waves), c 64 x 64 (32 waves; default); then the LDS read
         // width 1, 2 or 4 (default 2), e.g. "b4"
-        const char* tile = std::getenv("STRIX_DS41_F16_TILE");
+        const char* tile = ::strix::levers::raw("STRIX_DS41_F16_TILE");
         const char t = tile != nullptr ? tile[0] : 'c';
         const char w = tile != nullptr && tile[0] != 0 && tile[1] != 0 ? tile[1] : '2';
         const auto launch = [&]<unsigned V>() {
@@ -2562,7 +2564,7 @@ void enqueue_engram_f16_pf(const F16RowsView& v, void* stream) {
     // A stream under graph capture keeps the separate form: the flag allocation is not capturable and graphs captured on
     // one stream would share the flag word when replayed on different streams. So does the per-thread default stream:
     // one handle names a different stream on every host thread, so a flag keyed by the handle would be shared.
-    const char* f = std::getenv("STRIX_DS41_ENGRAM_PF_FMA");
+    const char* f = ::strix::levers::raw("STRIX_DS41_ENGRAM_PF_FMA");
     bool fma = !(f && f[0] == '0') && as_stream(stream) != hipStreamPerThread;
     if (fma) {
         hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
@@ -2571,7 +2573,7 @@ void enqueue_engram_f16_pf(const F16RowsView& v, void* stream) {
     }
     // Tile unset = auto: 48 x 64 whenever the fused form can run (measured up to 3.8 % faster than 48 x 32 at 1056 and 2048
     // rows); with the separate form only, 48 x 32 up to 2048 rows (0.2-0.8 % faster there) and 48 x 64 above.
-    const char* e = std::getenv("STRIX_DS41_ENGRAM_PF_TILE");
+    const char* e = ::strix::levers::raw("STRIX_DS41_ENGRAM_PF_TILE");
     const std::string tile = e && e[0] ? e : (fma || v.rows > 2048U ? "48" : "48x32");
     fma = fma && tile != "24" && tile != "48x32";
     unsigned* flag = nullptr;
@@ -2609,7 +2611,7 @@ void enqueue_engram_f16_pf(const F16RowsView& v, void* stream) {
 }
 
 #if STRIX_DS41_ENGRAM_DIAG
-// Test-enabled builds only (hip_ds41_engram_diag.hpp).
+// Test-enabled builds only (tests/hip_ds41_engram_diag.hpp).
 bool engram_f16_pf_x_exact(const F16RowsView& v) {
     require(engram_f16_pf_supported(v), "Engram F16 prefetch tile view");
     unsigned* flag = nullptr;
@@ -2737,7 +2739,7 @@ static bool enqueue_engram_f16_wmma(const F16RowsView& v, void* stream) {
 
 void enqueue_engram_f16_rows(const F16RowsView& v, void* stream, bool fast_engram) {
     // Read on every call (in-process A/B); =0 restores enqueue_f16_rows with all its controls.
-    const char* e = std::getenv("STRIX_DS41_ENGRAM_F16_PF");
+    const char* e = ::strix::levers::raw("STRIX_DS41_ENGRAM_F16_PF");
     if (fast_engram && !(e && e[0] == '0') && engram_f16_wmma_supported(v) && enqueue_engram_f16_wmma(v, stream)) return;
     if (!(e && e[0] == '0') && engram_f16_pf_admitted(v)) enqueue_engram_f16_pf(v, stream);
     else enqueue_f16_rows(v, stream);
@@ -2794,11 +2796,11 @@ void enqueue_engram_rows_bf16(const std::uint8_t* rows, std::uint32_t row_count,
     hip_check(hipGetLastError(), "Engram bf16 launch");
 }
 
-PrefillRoutes prefill_site_routes(std::uint32_t rows, std::uint32_t groups, std::uint32_t batch_rows) {
+PrefillExpertAssignments prefill_site_routes(std::uint32_t rows, std::uint32_t groups, std::uint32_t batch_rows) {
     require(rows && groups, "prefill site routes");
     std::vector<std::uint32_t> ids(static_cast<std::size_t>(rows) * groups);
     for (std::size_t i = 0; i < ids.size(); ++i) ids[i] = static_cast<std::uint32_t>(i % groups);
-    return build_prefill_routes(ids, rows, groups, groups, groups, batch_rows);
+    return build_prefill_expert_assignments(ids, rows, groups, groups, groups, batch_rows);
 }
 
 void enqueue_q8_0_a8_prefill(const Q8A8PrefillView& v, void* stream) {
@@ -2847,7 +2849,7 @@ static bool enqueue_q8_0_a8_dense_prefill_core(const Q8A8DensePrefillView& v, vo
         return false;
     }
     static strix::lever_cache<unsigned> tall_env_cache{[] {
-        const char* e = std::getenv("STRIX_DS41_DENSE_TALL");
+        const char* e = ::strix::levers::raw("STRIX_DS41_DENSE_TALL");
         return e && std::strcmp(e, "auto") == 0 ? 1U : e ? unsigned(std::strtoul(e, nullptr, 10)) : 0U;
     }};
     const unsigned tall_env = tall_env_cache.get();
@@ -2862,7 +2864,7 @@ static bool enqueue_q8_0_a8_dense_prefill_core(const Q8A8DensePrefillView& v, vo
     }
     // STRIX_DS41_DENSE_STATS=1 (diagnostics): calls and rows per (form, width, count, row_width), printed at exit
     static strix::lever_cache<bool> stats_cache{[] {
-        const char* e = std::getenv("STRIX_DS41_DENSE_STATS");
+        const char* e = ::strix::levers::raw("STRIX_DS41_DENSE_STATS");
         return e != nullptr && e[0] == '1';
     }};
     const bool stats = stats_cache.get();
@@ -3350,7 +3352,7 @@ bool enqueue_q8_0_a8_dense_prefill(const Q8A8DensePrefillView& v, void* stream) 
     // from the gfx1151 smoke (prefill measurements): >= 3072 rows, or 2048 rows and >= 1024 outputs: 1 x 4 (q_a / kv);
     // >= 256 rows with >= 4096 outputs and width >= 4096: 1 x 2 (wo_b halves); else the wide form. Every form: the same bits.
     static strix::lever_cache<unsigned> tall_env_cache{[] {
-        const char* e = std::getenv("STRIX_DS41_DENSE_TALL");
+        const char* e = ::strix::levers::raw("STRIX_DS41_DENSE_TALL");
         if (e != nullptr && std::string(e) == "auto") return 1U;
         return e ? static_cast<unsigned>(std::strtoul(e, nullptr, 10)) : 0U;
     }};
@@ -3369,7 +3371,7 @@ bool enqueue_q8_0_a8_dense_prefill(const Q8A8DensePrefillView& v, void* stream) 
         // STRIX_DS41_DENSE_TALL_ROTATE=1 (exactness gates only): every call takes the next of 814 / 914 / 822 in turn,
         // whatever its shape, so one --reference run covers the three selector forms on every site
         static strix::lever_cache<bool> rotate_cache{[] {
-            const char* e = std::getenv("STRIX_DS41_DENSE_TALL_ROTATE");
+            const char* e = ::strix::levers::raw("STRIX_DS41_DENSE_TALL_ROTATE");
             return e != nullptr && e[0] == '1';
         }};
         const bool rotate = rotate_cache.get();
@@ -3381,7 +3383,7 @@ bool enqueue_q8_0_a8_dense_prefill(const Q8A8DensePrefillView& v, void* stream) 
     }
     // STRIX_DS41_DENSE_STATS=1 (diagnostics): calls and rows per (form, width, count, row_width), printed at exit
     static strix::lever_cache<bool> stats_cache{[] {
-        const char* e = std::getenv("STRIX_DS41_DENSE_STATS");
+        const char* e = ::strix::levers::raw("STRIX_DS41_DENSE_STATS");
         return e != nullptr && e[0] == '1';
     }};
     const bool stats = stats_cache.get();

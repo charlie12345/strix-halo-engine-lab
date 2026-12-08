@@ -14,6 +14,7 @@
 #include "strix/serve/replica_router.hpp"
 #include "strix/serve/resident_dense_policy.hpp"
 #include "strix/serve/speculation_grant.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -37,8 +38,8 @@ namespace sv = strix::serve;
 namespace mini = strix::inkling2;
 
 // Served decode form: HIP packs only with the admitted lever; CUDA runs the command line's packed form at every width.
-static_assert(strix::inkling2::mini_packed_decode_for_slots(true, strix::inkling2::kMiniGroupedDecodeMinSlots - 1U));
-static_assert(!strix::inkling2::mini_packed_decode_for_slots(true, strix::inkling2::kMiniGroupedDecodeMinSlots));
+static_assert(strix::inkling2::mini_packed_decode_for_slots(true, strix::inkling2::kMiniExpertBatchDecodeMinSlots - 1U));
+static_assert(!strix::inkling2::mini_packed_decode_for_slots(true, strix::inkling2::kMiniExpertBatchDecodeMinSlots));
 static_assert(!strix::inkling2::mini_packed_decode_for_slots(false, 1U));
 
 static_assert(strix::inkling2::mini_served_packed_decode(true, true) &&
@@ -1161,7 +1162,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                         "explicit slots set the cap and auto slots follow expected concurrency");
                 const bool packed = mini::mini_served_packed_decode(true, loaded->served_cli_route,
                                                                     loaded->packed_decode_flag,
-                                                                    loaded->grouped_decode_flag);
+                                                                    loaded->expert_batch_decode_flag);
                 require(packed, "the qualified HIP served route uses packed rows in both slot regimes");
                 const auto spec = mini::mini_served_lane_speculation(true, loaded->probe_loss, 1U);
                 require(spec.enabled && spec.max_live == 1U && !spec.select_by_live,
@@ -1812,7 +1813,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         // The served route lever (the builtin of every profile column): every server runs the command line's route unless
         // STRIX_INK_SERVED_CLI_ROUTE=0.
         const bool hip_backend = std::string_view(backend) == "hip";
-        const char* route_env = std::getenv("STRIX_INK_SERVED_CLI_ROUTE");
+        const char* route_env = ::strix::levers::raw("STRIX_INK_SERVED_CLI_ROUTE");
         const bool explicit_off = route_env != nullptr && std::string_view(route_env) == "0";
         const bool route = cli_route || !explicit_off;
         require(options.served_route_requested == route && options.served_cli_route == route,
@@ -1825,10 +1826,10 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         // The field names the lever decoder's decode form: the CUDA flags (HIP takes none).
         if (route && !hip_backend) {
             auto grouped = options;
-            grouped.grouped_decode_flag = true;
+            grouped.expert_batch_decode_flag = true;
             require(mini::mini_served_route_startup_field(grouped).starts_with(
                         "on qualification qualified moe_decode grouped "),
-                    "served route receipt: a CUDA --grouped-decode lever decoder is named grouped");
+                    "served route receipt: a CUDA --expert-batch-decode lever decoder is named grouped");
         }
         require(route ? field.starts_with("on qualification qualified moe_decode packed ") : field == "off",
                 "served route receipt: off or on with its qualification");
@@ -1993,7 +1994,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         const bool hip = std::string_view(backend) == "hip";
         // FAST binds the SP4 attention + head instance (sp4t-attn, the one-lane compact leg, 175..32,832 positions) on the served
         // request route at any slot count: one slot, explicit slots above one, or the automatic slot target.
-        const char* route_env = std::getenv("STRIX_INK_SERVED_CLI_ROUTE");
+        const char* route_env = ::strix::levers::raw("STRIX_INK_SERVED_CLI_ROUTE");
         const bool route_on = cli_route || route_env == nullptr || std::string_view(route_env) != "0";
         const bool cohort_route = route_on && (shape.slots.value_or(0U) > 1U || (!shape.prefill_rows && !shape.slots)) &&
                                   (!shape.context || *shape.context >= 175U);
@@ -2066,7 +2067,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
                 "served speculation: an explicit off wins over the row");
     }
     // Both backends accept an explicit decode form and reject contradictory requests before native load.
-    for (const auto* flag : {"--packed-decode", "--grouped-decode"}) {
+    for (const auto* flag : {"--packed-decode", "--expert-batch-decode"}) {
         std::ostringstream out, error;
         strings.insert(strings.end(), {flag, "--family-inspect"});
         const auto rc = run({}, out, error);
@@ -2075,7 +2076,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
     }
     {
         std::ostringstream out, error;
-        strings.insert(strings.end(), {"--packed-decode", "--grouped-decode"});
+        strings.insert(strings.end(), {"--packed-decode", "--expert-batch-decode"});
         const auto rc = run({}, out, error);
         strings.resize(strings.size() - 2U);
         require(rc == 2 && !created &&
@@ -2084,7 +2085,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
     }
     {
         std::ostringstream out, error;
-        strings.insert(strings.end(), {"--decode-by-slots", "--grouped-decode", "--family-inspect"});
+        strings.insert(strings.end(), {"--decode-by-slots", "--expert-batch-decode", "--family-inspect"});
         const auto rc = run({}, out, error);
         strings.resize(strings.size() - 3U);
         require(rc == 0 && !created, "explicit decode form must win over the slot rule");
@@ -2169,7 +2170,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
             // The served route lever: absent without a request (the held-back route), else requested / admitted /
             // qualification of the admitted route. Every backend requests the column (on unless an explicit 0).
             const auto* route = effective.find("served_route");
-            const char* route_env = std::getenv("STRIX_INK_SERVED_CLI_ROUTE");
+            const char* route_env = ::strix::levers::raw("STRIX_INK_SERVED_CLI_ROUTE");
             const bool explicit_off = route_env != nullptr && std::string_view(route_env) == "0";
             const bool admitted = cli_route || !explicit_off;
             const bool route_ok =
@@ -2543,7 +2544,7 @@ void cuda_served_route_incumbent() {
 
 } // namespace
 
-// A serve preset that binds the SP4 gate arm (options.preset_gate; turbo-wide binds the head-only sp4t) keeps its
+// A serve preset that binds the SP4 gate arm (options.preset_gate; turbo-wide binds it on plain decode) keeps its
 // measured band (kMiniSp4GateDecodeBand: gfx1151, context 2,286..8,230, one lane). Inside: the gate pack is required. Outside (or the arm did not apply): the
 // arm lowers to sp4t-attn, the cell states it, and the pack is not required.
 void preset_gate_band() {
@@ -2599,17 +2600,22 @@ void preset_gate_band() {
 // them) goes through the real profile resolution and the resident tensor-weight admission of the command line and the
 // server (resolve_mini_profile + mini_tensor_weights), which refuse a member whose prerequisite lever is missing
 // (e.g. W6 register-B without the tiled W6 attention). Generic: no member list is repeated here.
-void preset_members_admitted() {
+// plain: speculation off, so the plain member set (SP4 gate arm, no W6 attention) replaces its switches.
+void preset_members_admitted(bool plain) {
     std::optional<strix::profile::Name> tier;
     strix::profile::Lookup env = [](const char* key) -> const char* {
         return std::string_view(key) == "STRIX_SERVE_PRESET" ? "turbo-wide" : nullptr;
     };
-    (void)mini::bind_mini_serve_preset_options("hip", tier, false, false, nullptr, env,
+    (void)mini::bind_mini_serve_preset_options("hip", tier, false, plain, nullptr, env,
                                                [](const char*, const char*) { return true; });
     require(tier == strix::profile::Name::turbo, "turbo-wide binds TURBO");
     for (const auto& member : mini::mini_serve_preset::kTurboWideMembers) {
+        std::string_view want = member.value;
+        if (plain)
+            for (const auto& over : mini::mini_serve_preset::kTurboWidePlainMembers)
+                if (over.env == member.env) want = over.value;
         const char* v = strix::profile::environment(env, std::string(member.env).c_str());
-        require(v != nullptr && std::string_view(v) == member.value, "every member is in the bound lookup");
+        require(v != nullptr && std::string_view(v) == want, "every member is in the bound lookup");
     }
     mini::MiniWeightOptions options;
     options.tier.profile = tier;
@@ -2624,8 +2630,28 @@ void preset_members_admitted() {
     }
 }
 
+void small_specification_does_not_bind_mini(const std::string& root) {
+    sv::ServiceFactories factories;
+    mini::install_mini_service(factories, {});
+    const auto run = [&](std::vector<std::string> args, std::ostream& out, std::ostream& err) {
+        std::vector<char*> argv;
+        for (auto& arg : args) argv.push_back(arg.data());
+        return sv::run(static_cast<int>(argv.size()), argv.data(), factories, out, err);
+    };
+    std::ostringstream alias, alias_error;
+    require(run({"strix-serve", "--registry-root", root, "--model", "inkling2", "--inspect"}, alias, alias_error) == 0 &&
+            alias.str().starts_with("inkling2_mini\tinkling2-mini\t"), "the Inkling family alias selects Mini");
+
+    std::ostringstream out, error;
+    require(run({"strix-serve", "--registry-root", root, "--model", "inkling2-small",
+                 "--checkpoint", "MODEL.safetensors"}, out, error) == 2 &&
+            error.str().find("Inkling 2 Small provides host inspection and planning only") != std::string::npos,
+            "Small refuses the Mini serve adapter before resolving its assets");
+}
+
 int main(int argc, char** argv) try {
-    preset_members_admitted();
+    preset_members_admitted(false);
+    preset_members_admitted(true);
     preset_gate_band();
     test_resident_screen_identity();
     test_packed_head_role_arbitration();
@@ -2648,6 +2674,7 @@ int main(int argc, char** argv) try {
         return 0;
     }
     require(argc == 2, "expected repository root");
+    small_specification_does_not_bind_mini(argv[1]);
     set_image_env(nullptr);
     // The wiring matrix pins the round fold off (its own switch); its default (on) is checked below.
     set_round_fold_env("0");
@@ -2658,9 +2685,17 @@ int main(int argc, char** argv) try {
     using Profile = strix::profile::Name;
     {
         using strix::inkling2::mini_co_forward_requested;
+        using strix::inkling2::mini_co_forward_mode;
+        using strix::inkling2::MiniCoForwardMode;
         strix::profile::Regime cuda{}, hip{};
         cuda.backend = "cuda";
         hip.backend = "hip";
+        const auto stages = [](const char*) { return "2"; };
+        require(mini_co_forward_mode(Profile::fast, stages, hip) == MiniCoForwardMode::stages &&
+                mini_co_forward_mode(Profile::turbo, stages, hip) == MiniCoForwardMode::stages &&
+                mini_co_forward_mode(Profile::standard, stages, hip) == MiniCoForwardMode::off &&
+                mini_co_forward_mode(Profile::fast, stages, cuda) == MiniCoForwardMode::phases,
+                "stage co-forward is explicit HIP FAST/TURBO; EXACT declines and CUDA keeps phase programs");
         std::ostringstream declined;
         // EXACT never runs it; FAST / TURBO provisional: the CUDA startup row binds, HIP declines with a receipt;
         // explicit values win on every backend.

@@ -13,7 +13,7 @@
 // src/minimax/moe/mmx_moe.hip: make_args / launch_experts4_grid
 {"decode-moe-interleave", 'a', "EXL3 matrix+fixed split/k/reduction chain; v4 N8 grid", "hip_mmx_moe_bench.hip --diverse --test four-switch output/workspace/routes and rows==alone gate", ""},
 // src/minimax/moe/mmx_moe.hip: compact dispatch after router selection.
-{"decode-moe-compact-routes", 'a', "STRIX_MOE_GROUPED_DECODE=0 selects the shared reference table producer; rows > 1 defaults to compact packing in the same (expert, row, slot) order", "Pair offsets follow the same expert and row order; native device identity and timing pending", ""},
+{"decode-moe-compact-routes", 'a', "STRIX_MOE_BATCH_DECODE=0 selects the shared reference table producer; rows > 1 defaults to compact packing in the same (expert, row, slot) order", "Pair offsets follow the same expert and row order; native device identity and timing pending", ""},
 // src/minimax/moe/mmx_moe.hip: single_stream_for / singleton3_core
 {"decode-moe-singleton", 'a', "EXL3 matrix+fixed split/k/reduction chain; N/U/S+slot occupancy+K3+narrow W4+Depth4", "hip_mmx_moe_bench.hip --diverse --test reader counters+resources; --diverse-fallback --test wide/K5/W8/Depth8+12", ""},
 // src/minimax/moe/mmx_moe.hip: launch_experts4_grid / down4_combine_kernel
@@ -182,5 +182,6 @@
 {"decode-sp4", 'b', "STRIX_MM_DECODE_SP4=0 default off; =1 attention q/k/v/o + head, attn / head modes; SP4 rank pack sha + rank cuts + 2..4 bit codes; FAST/TURBO pending", "minimax_sp4_attn_tests.cpp host pack/slice/decline gates; lossy by design, decode quality gate v2 pending before any profile admits it", ""},
 // src/minimax/engine/engine.hip; src/minimax/pfx/pf_exchange.hip; src/xport/row_slabs.hpp (integ16 port of pairpar/mmslab-1105)
 {"prefill-pfx-slabs", 'c', "STRIX_MM_PFX_SLABS=0 default off (0/1 off, 2..8 slabs); slab count in the pfx identity rank[31:16]; same exchanged bytes, post-exchange launch per slab", "UNCOVERED: host xport_minimax_pfx_tests slab sizing/identity/flag order only; native slabs-vs-whole post-exchange bytes and corrupt-slab drain gate pending", "post-exchange router/MoE launch split by slab rows"},
+{"prefill-pfx-block-partials", 'b', "STRIX_TP2_EXCHANGE_FMT=i8b64|i6b64|i4b64 under an explicit TURBO profile; per-rank block scales, full frames, fixed rank-order sum", "pair_block_partials_tests host bytes and bounds; minimax_defaults_tests tier and identity; UNCOVERED native PFX parity, gate v2 and timing", ""},
 // src/minimax/engine/engine.hip; src/moe_core/route_tap_hip.hpp (integ16 port of sp/calib)
 {"route-tap", 'b', "STRIX_MOE_ROUTES_OUT / _IN / STRIX_MOE_ROUTE_NULL / _STATS default off; strix-route-file/v1; decode replay = scratch router pass + controlled routes", "moe_route_file_tests / moe_route_tap_exchange_tests host gates; diagnostic only (replayed routes are not the model's), graph capture refused", ""},

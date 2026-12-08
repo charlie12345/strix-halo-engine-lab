@@ -37,7 +37,7 @@
                                     : std::span<std::uint16_t>(operand_rows, std::size_t{max_rows_} * kQueryWidth);
 #endif
         const auto* lag = mini_convolution_layer(lag_weights_.data(), visit);
-        auto* failure = flags_.data() + visit.logical_layer;
+        auto* failure = active_flags().data() + visit.logical_layer;
         [[maybe_unused]] const auto* step = programs_.capture_descriptor();  // HIP split workspaces
         // The one-row step's position, or a captured verify window's first row (its clips take + row).
         const auto* device_position = programs_.capture_position();
@@ -65,6 +65,7 @@
             return programs_.paged_attention().lanes_for(lanes, paged_attention_group_, lanes.front().paged_first_row,
                 rows, route_.attention_rows == 1U, eager, [](const auto& group) { return group.state.kv.pages; });
         };
+        const ResidentCohortLanes* window_prologue = nullptr;
 #if defined(__HIPCC__)
         const unsigned fixed_chunk = attn_core::dense::fixed_identity_chunk_keys();
         const auto cache_of = [&](const MiniResidentAttentionGroup& group) {
@@ -84,6 +85,8 @@
         };
         namespace dense = attn_core::dense;
         const auto* cohort = programs_.active_cohort_lanes() ? &*programs_.active_cohort_lanes() : nullptr;
+        // The replayed-window K/V append (attn_core::PreparedGqaWindowAppend) has no HIP lane-store backend:
+        // window_prologue stays nullptr here.
         // Fixed identity: generated rows take one kernel form at every width (packed decode flash, own-row partition):
         // no packed WMMA decode (its crossover and panels follow the neighbouring rows). The shared-KV and paged cohort
         // launchers run that same packed kernel, so they stay bound while packed decode is on (the default).
@@ -194,13 +197,29 @@
                 kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, image, lanes_, zero_padding_.data(),
                 failure, stream_, attention_partials_.span(), attention_wmma);
         };
+        // Prologue lane append (STRIX_SERVE_PREPARED_GQA_HIP_LANE_APPEND): a captured cohort over contiguous BF16
+        // caches runs its attention as step lanes on the cohort's own lane view, the view the prologue reads; the
+        // cohort owns one slot per request, and the binder admits the ring. Every other route keeps its own store.
+        const bool lane_append = cohort && indirect == cohort && !front_kv.pages &&
+            attn_core::prepared_gqa_prologue_enabled() && attn_core::prepared_gqa_hip_lane_append_enabled() &&
+            std::ranges::none_of(visits, [](const auto& group) { return group.kv_pages || group.state.kv.pages; });
+        if (lane_append)
+            kv_write.prologue_lanes = attn_core::bind_prepared_gqa_hip_cache_lanes(front_kv, *cohort, rows,
+                mini_prepared_gqa_window(visit), failure, true);
         const auto launch_visits = [&](std::span<const MiniResidentAttentionGroup> lanes) {
             const auto paged = bind_paged_lanes(lanes, !indirect);
+            // Single write: only the contiguous step-lane branch below consumes the prologue's published store.
+            const bool stored = kv_write.prologue_lanes.slots != 0U && kv_write.written;
+            if (stored && (!indirect || paged.device.lanes || lanes.front().state.kv.pages))
+                throw std::logic_error("Inkling 2 Mini: the prologue lane append left the step-lane route");
             if (indirect && !paged.device.lanes) {
                 auto packed = image_of(lanes.front(), 0U);
                 packed.count = rows;
                 const auto& kv = lanes.front().state.kv;
                 if (kv.pages) {
+                    if (attn::kv_grouped_rows::is_contiguous_ring(kv.pages, kv.keys))
+                        throw std::invalid_argument("Inkling 2 Mini: the E4M3 visit ring is one-lane only "
+                                                    "(STRIX_HIP_DECODE_FP8_RING=0 for lane replay)");
                     const unsigned window = mini_prepared_gqa_window(visit);
                     unsigned eager_splits = 0U;
                     if (host_attention_positions()) {
@@ -219,7 +238,8 @@
                 check(attn_core::dense::append_prepared_bf16_step_lanes<detail::MiniHipAttentionPolicy>(
                     kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, packed,
                     {indirect->lanes, indirect->plane(kResidentLaneKeys, kv.keys), indirect->plane(kResidentLaneValues, kv.values),
-                     kv.slots, kv.wrapped}, zero_padding_.data(), failure, stream_, attention_partials_.span(), 0U, attention_wmma));
+                     kv.slots, kv.wrapped}, zero_padding_.data(), failure, stream_, attention_partials_.span(), 0U, attention_wmma,
+                    stored));
                 return;
             }
             if (!paged.host.empty()) {
@@ -264,12 +284,24 @@
         // projection groups as one grouped rows call before preparation consumes the images.
         // Resident Q8_0 weights use the plain adapter.
         const auto prepare_with = [&](const auto& body) {
-            if (rows_profile_ && rows == 1U && !lowbit_chunk() && !integer_dense && !tensor_layer) {
+            // Site qkv_join of the visit cut: a decode window issues its groups the same way (rows 2..8).
+            // A low-precision prompt plan on the linears (native.e4m3) is another projection family: no join.
+            if (rows_profile_ && (rows == 1U || (qkv_join_site_enabled(rows) && native.e4m3 == nullptr)) &&
+                !lowbit_chunk() && !integer_dense && !tensor_layer) {
+                // Sites norm_join / read_norm_join: the held producer of this window's input rows joins the
+                // batch's one launch, or runs on its own first (join_input.separate) where the form is declined.
+                detail::MiniJoinInput join_input{};
+                const bool held = bind_join_input(join_input, rows);
                 const detail::MiniResidentGqaBackend<detail::MiniPreparedCudaProjectionBatch> batch{
                     // No K-split scratch: Bf16RowsSplit and the split_k fixture serve force_multirow only.
-                    {native, rows, *rows_profile_, std::span<float>{}}, adapter.null_applications};
-                return body(batch);
+                    {native, rows, *rows_profile_, std::span<float>{}, held ? &join_input : nullptr},
+                    adapter.null_applications};
+                const auto status = body(batch);
+                if (join_input.joined) joined_layer_inputs();
+                else flush_layer_inputs();  // a body that never reached finish_projections
+                return status;
             }
+            flush_layer_inputs();
             return body(adapter);
         };
         unsigned* operand_failure = nullptr;  // CUDA validates with the append.
@@ -285,11 +317,43 @@
         };
         if (single) kv_write.prologue_cache = cache_for_prologue(*single);
         const auto* replay = programs_.active_window_lanes() ? programs_.active_window_lanes() : cohort;
+        // A replayed verify window may run the prologue in lane mode over its window lanes and store its K/V there
+        // (opt-in, attn_core::PreparedGqaWindowAppend): the same producer and planes as the cohort below.
         if (replay && replay == cohort) {
             const auto& kv = visits.front().state.kv;
             kv_write.prologue_lanes = attn_core::bind_prepared_gqa_cache_lanes(kv, *replay, failure);
         } else if (replay) {
             kv_write.prologue_cache = {};
+            attn_core::PreparedGqaWindowAppendFacts facts{};
+            facts.lever = attn_core::prepared_gqa_prologue_lever(attn_core::PreparedGqaPrologueLever::window_append);
+            facts.prologue = attn_core::prepared_gqa_prologue_enabled();
+            facts.window_replay = true;
+            facts.cohort_replay = false;
+            facts.multiple_rows = rows > 1U;
+#if !defined(__HIPCC__)
+            facts.lane_store_backend = true;
+#endif
+            attn_core::PreparedGqaCacheLanes lanes{};
+            // A one-row window may take the one-row projection batch backend, which has no lane mode: keep it out.
+            if (facts.lever && facts.prologue && facts.lane_store_backend && facts.multiple_rows) {
+                lanes = attn_core::bind_prepared_gqa_cache_lanes(visits.front().state.kv, *replay, failure);
+                facts.cache_lanes_bound = lanes.slots != 0U;
+                facts.taped = std::ranges::any_of(visits, [](const auto& group) {
+                    return !group.state.tape[0].empty() || !group.state.tape[1].empty();
+                });
+                facts.tape_planes_bound =
+                    replay->tape_plane(visits, static_cast<unsigned>(MiniConvolutionStream::key)).state !=
+                        state::kNoLanePlane &&
+                    replay->tape_plane(visits, static_cast<unsigned>(MiniConvolutionStream::value)).state !=
+                        state::kNoLanePlane;
+            }
+            const auto append = attn_core::prepared_gqa_window_append(facts);
+            if (append == attn_core::PreparedGqaWindowAppend::prologue) {
+                kv_write.prologue_lanes = lanes;
+                window_prologue = replay;
+            } else {
+                attn_core::report_prepared_gqa_window_append_decline(append);
+            }
         }
         const auto launch_group = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
             const auto launch = [&](const auto& window) {
@@ -383,15 +447,17 @@
                                         });
         }
         std::optional<attn_core::PreparedGqaStepLanes> prep_step;
-        if (cohort) {
+        if (const auto* lanes = cohort ? cohort : window_prologue) {
             const auto& front = visits.front().state;
-            prep_step = attn_core::PreparedGqaStepLanes{cohort->lanes,
-                cohort->plane(kResidentLaneHistory, front.history[static_cast<unsigned>(MiniConvolutionStream::key)].data()),
-                cohort->plane(kResidentLaneHistory, front.history[static_cast<unsigned>(MiniConvolutionStream::value)].data()),
-                cohort->tape_plane(visits, static_cast<unsigned>(MiniConvolutionStream::key)),
-                cohort->tape_plane(visits, static_cast<unsigned>(MiniConvolutionStream::value))};
+            prep_step = attn_core::PreparedGqaStepLanes{lanes->lanes,
+                lanes->plane(kResidentLaneHistory, front.history[static_cast<unsigned>(MiniConvolutionStream::key)].data()),
+                lanes->plane(kResidentLaneHistory, front.history[static_cast<unsigned>(MiniConvolutionStream::value)].data()),
+                lanes->tape_plane(visits, static_cast<unsigned>(MiniConvolutionStream::key)),
+                lanes->tape_plane(visits, static_cast<unsigned>(MiniConvolutionStream::value))};
         }
         const attn_core::PreparedGqaStepLanes* prep_lanes = prep_step ? &*prep_step : nullptr;
+        // Lane mode reads every row's position from the lanes; the window's device position stays with its attention.
+        const auto* prep_position = window_prologue ? nullptr : device_position;
         const auto enqueue = [&](const auto& weights) {
             {
                 std::size_t base = 0;
@@ -403,7 +469,7 @@
             const auto prepare = [&](const auto& backend) {
                 return attn_core::enqueue_prepared_gqa<MiniPreparedGqaShape>(
                     backend, is_full_attention(visit.physical_layer), single ? single->chunk.first_position : 0U,
-                    rows, inputs, weights, work, prep, operand_failure, device_position, prep_groups_, prep_lanes,
+                    rows, inputs, weights, work, prep, operand_failure, prep_position, prep_groups_, prep_lanes,
                     &kv_write);
             };
 #if defined(__HIPCC__)
@@ -426,6 +492,7 @@
                     projected{{{{{{stream_}, prepared_round_fold_, false, dense_policy_}, operand_image}},
                                 chunk_a4w4_ ? &a4w4_ : nullptr}, nullptr,
                               lowbit_arithmetic_, integer_dense, tensor_layer, tensor_workspace, sp4_split_k};
+                kv_write.prologue_lanes = {};  // the projected flash stores its own rows
                 check(prepare(projected));
                 if (single) {
                     check(enqueue_mini_hip_attention_projected<true>(visit, image_of(*single, 0U), cache_of(*single),
@@ -460,10 +527,11 @@
             // preparation of q / k / v, with no second admission.
             const auto* bias_weights =
                 attn_core::detail::bf16_projection(weights.projection(MiniAttentionProjection::relative_bias));
-            bool projected_route = !row_split && attention_projected_bias_ && single && !single->state.kv.pages && !cohort && !adapter.null_applications &&
+            bool projected_route = !row_split && attention_projected_bias_ && single && !single->state.kv.pages && !cohort && !window_prologue && !adapter.null_applications &&
                                    route_.attention_rows >= rows &&
                                    mini_cuda_bias_in_attention(rows, device_position, work.relative_features, bias_weights);
             if (projected_route) {
+                flush_layer_inputs();
                 auto ran = MiniCudaAttentionRoute::image;
                 check(dispatch_mini_cuda_attention(
                     visit, image_of(*single, 0U), single->state.kv, work.relative_features, bias_weights, failure, stream_,
@@ -525,7 +593,62 @@
                 attention_tail_ran_ = true;
             } else
 #else
-            if (direct_bf16) {
+            // attention_window_tail(): gate, projection, round, tape store, post convolution, history commit and
+            // residual add as one launch where the stage would run gate + BF16 MMA3 rows + round on these operands
+            // (the attended rows or their BF16 image, a contiguous BF16 output matrix, no integer / tensor / null-order
+            // route).
+            bool tailed = false;
+            if (window_tail_ && single && !integer_dense && !tensor_layer && !adapter.null_applications &&
+                native.arithmetic == cuda_core::DenseArith::mma3 && weights.output_row_bytes == 0U) {
+                const auto* matrix =
+                    attn_core::detail::bf16_projection(weights.projection(MiniAttentionProjection::output));
+                const std::array wo{MiniAttentionLinear{matrix, kHiddenWidth, output.data()}};
+                const cuda_core::Bf16GatedTailRows site{
+                    matrix, kQueryWidth, kHiddenWidth, rows, direct_bf16 ? nullptr : attended, prep.gate_logits,
+                    output.data(), attn_core::prepared_gqa_post_convolution_plan<MiniPreparedGqaShape>(),
+                    window_tail_->taps, window_tail_->history, window_tail_->tape, window_tail_->output,
+                    window_tail_->residual, true, false, attn_core::kPreparedGqaPostConvolutionRound,
+                    direct_bf16 ? attended_bf16 : nullptr};
+                // The separate projection reads the gated rows through the 16-byte MMA3 rows entry: the same admission.
+                if (matrix && reinterpret_cast<std::uintptr_t>(gated) % 16U == 0U && gated != output.data() &&
+                    cuda_core::detail::valid_bf16_dense_row_group({gated, kQueryWidth, wo}, rows, false) &&
+                    cuda_core::detail::bf16_mma3_tile(kQueryWidth, kHiddenWidth) &&
+                    cuda_core::bf16_gated_tail_rows_admits(site)) {
+                    // Persistent visit: the MoE-site readout + norm as the launch's second phase, where chosen.
+                    bool persistent = false;
+                    if (auto* read = window_tail_->readout;
+                        read && visit.pass == 0U && exec::visit_cut::persistent_chosen(exec::visit_cut::persistent())) {
+                        cuda_core::Bf16TailReadNorm phase{};
+                        const std::array raw{read->output}, normalized{read->normalized};
+                        const std::array<const std::uint16_t*, 1> gains{weights_.bf16(mini_layer_parameter(
+                            visit.physical_layer, mini_input_norm_suffix(visit, MessagePath::moe))).data()};
+                        phase.barrier = visit_barrier_.data();
+                        // The binding of try_layer_read_norm on the rows the tail stores.
+                        if (core::residual_mix::bind_residual_read_norm(
+                                phase.transition, read->blocks, MiniConstRows(window_tail_->output, output.size()),
+                                weights_.f32(read->site), std::span<const MiniMutableRows>(raw),
+                                std::span<const MiniMutableRows>(normalized),
+                                std::span<const std::uint16_t* const>(gains), kHiddenWidth, 1e-6F,
+                                kMiniCudaRmsEpsilon, std::min(rows, core::residual_mix::kTransitionMaxRows)) &&
+                            cuda_core::bf16_tail_read_norm_admits(site, phase)) {
+                            if (visit_barrier_stale_) {
+                                mini_gpu::clear(visit_barrier_.data(), visit_barrier_.span().size_bytes(), stream_);
+                                visit_barrier_stale_ = false;
+                            }
+                            const auto status =
+                                cuda_core::dense_bf16_mma3_rows_gated_tail_read_norm(site, phase, stream_);
+                            if (status != cudaErrorNotSupported) {
+                                check(status);
+                                read->done = persistent = true;
+                            }
+                        }
+                    }
+                    if (!persistent) check(cuda_core::dense_bf16_mma3_rows_gated_tail(site, stream_));
+                    window_tail_->ran = tailed = true;
+                }
+            }
+            if (tailed) {
+            } else if (direct_bf16) {
                 check(attn_core::enqueue_prepared_gqa_output<MiniPreparedGqaShape>(
                     adapter, rows, weights.projection(MiniAttentionProjection::output), attended_bf16, prep.gate_logits,
                     gated, output.data(), weights.output_row_bytes));

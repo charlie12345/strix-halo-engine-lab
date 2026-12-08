@@ -25,7 +25,7 @@
 #include "strix/serve/resident_kv.hpp"
 #include "strix/serve/paged_prefix.hpp"
 #include "strix/serve/row_budget.hpp"
-#include "strix/spec/drafter_source.hpp"
+#include "strix/spec/draft/drafter_source.hpp"
 
 #include <functional>
 #include <stdexcept>
@@ -50,7 +50,7 @@ inline constexpr bool kServeHip = false;
 inline MiniServeCohort make_mini_device_cohort(
     const MiniServeOptions& opt, const device::Bound& device_binding, std::string_view backend,
     unsigned cold_layers = 0U,
-    lowprec::GroupedDecodeCapability wide_grouped_moe = {}) {
+    lowprec::ExpertBatchDecodeCapability wide_grouped_moe = {}) {
     // Lazy resident KV: bind the backend fact (HIP gfx1151 integrated -> default ON; CUDA -> eager) before any
     // budget read, one receipt line with the value and its origin. An explicit STRIX_SERVE_KV_LAZY=0/1 wins.
     const auto kv_lazy = mini_gpu::bind_served_kv_lazy(std::cerr);
@@ -60,11 +60,11 @@ inline MiniServeCohort make_mini_device_cohort(
               << " enabled=" << (serve::wide_mixed_graphs_enabled() ? 1 : 0) << '\n';
     const auto arithmetic = serve::ResidentArithmeticPolicy::bound(opt.tier, kServeHip, opt.cuda_fixed_grouped_bound);
     if (!kServeHip)
-        wide_grouped_moe = arithmetic.bind_grouped_decode(wide_grouped_moe, kMiniWideGroupedMoe, std::cerr);
+        wide_grouped_moe = arithmetic.bind_expert_batch_decode(wide_grouped_moe, kMiniWideGroupedMoe, std::cerr);
     const auto& budget = device_binding.budget;
     // Packed rows preserve the same arithmetic when a logical round is divided into different passes.
     const bool packed_decode =
-        mini_served_packed_decode(kServeHip, opt.served_cli_route, opt.packed_decode_flag, opt.grouped_decode_flag);
+        mini_served_packed_decode(kServeHip, opt.served_cli_route, opt.packed_decode_flag, opt.expert_batch_decode_flag);
     // The TURBO column's block-scaled image declines without resident expert banks; an explicit request refuses.
     const bool block_scaled_moe_decode = opt.block_scaled_moe_decode && !(opt.block_scaled_moe_column && cold_layers != 0U);
     if (opt.block_scaled_moe_decode && !block_scaled_moe_decode)
@@ -310,7 +310,7 @@ inline MiniServeCohort make_mini_device_cohort(
             decoder->set_wide_served_rows(wide_rows);
             decoder->bind_live_cohort_tiles(live_tiles);
             const auto& expert_weights = decoder->step_program_weights();
-            bound_grouped_moe = lowprec::bind_resident_grouped_decode(wide_grouped_moe,
+            bound_grouped_moe = lowprec::bind_resident_expert_batch_decode(wide_grouped_moe,
                 std::max({row_plan.decode_pass, decoder->max_slot_window(), decoder->max_mixed_rows()}),
                 kPhysicalLayers * (expert_weights.has_alternate_experts() ? 2U : 1U),
                 [&](unsigned image) { return expert_weights.expert_format(image % kPhysicalLayers,
@@ -322,13 +322,13 @@ inline MiniServeCohort make_mini_device_cohort(
                 if (bound_grouped_moe.min_rows != 0U) {
                     const auto slot = wide ? decoder->slot_footprint(wants_windows && packed_decode)
                         : serve::ResidentSlotFootprint{decoder->slot_bytes(), mode.paged ? 0U : decoder->slot_bytes()};
-                    decoder->set_wide_grouped_decode(bound_grouped_moe,
+                    decoder->set_wide_expert_batch_decode(bound_grouped_moe,
                         serve::hip_pretile_kv_reserve(slot.bytes, slot.first_resident, slot_cap, opt.kv_bytes));
                     std::cerr << serve::require_hip_moe_arm(decoder->hip_moe_receipt(),
                         envcfg::text(serve::kHipWideGroupedSwitch.data()),
                         serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data()))) << '\n';
                 } else {
-                    decoder->set_wide_grouped_decode(bound_grouped_moe);
+                    decoder->set_wide_expert_batch_decode(bound_grouped_moe);
                 }
             }
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {
@@ -354,7 +354,7 @@ inline MiniServeCohort make_mini_device_cohort(
                                             opt.attn_projected_bias, opt.screened_head, draft_verify_rows,
                                             opt.route_prune, opt.dense_a4w4, opt.fp8_attention,
                                             block_scaled_moe_decode,
-                                            opt.expert_gemm_turbo, opt.route_ksplit);
+                                            opt.expert_gemm_turbo, opt.route_ksplit, opt.block_scaled_moe_column);
             // Admitted speculation: one-lane verify windows on any slot (per-slot tapes count in the slot's bytes). The
             // decoder declines windows on a calibrated low-bit target (mini_speculation_policy never requests both).
             windows = decoder->set_slot_windows(wants_windows);
@@ -362,11 +362,13 @@ inline MiniServeCohort make_mini_device_cohort(
             windows_declined = "decoder declined verify windows";
 
 #if !defined(__HIPCC__)
+            const bool shape_attention = wide_verify.rows != 0U && serve::FixedSpecRound::shape_guard();
+            const bool row_split = opt.decode_step.attention || shape_attention;
             const bool row_split_kv = serve::resident_cuda_row_split_kv(kv_form, mode.paged,
-                opt.kv_host_tail_rows != 0U, opt.decode_step.attention);
+                opt.kv_host_tail_rows != 0U, row_split);
             const auto attention = serve::resolve_resident_cuda_decode_attention(opt.tier, row_split_kv,
-                opt.weight_options.tier.env, opt.decode_step.attention, &std::cerr);
-            decoder->step_program_backend().bind_cuda_decode_attention(attention, row_split_kv,
+                opt.weight_options.tier.env, row_split, &std::cerr);
+            decoder->step_program_backend().bind_cuda_decode_attention(attention, row_split_kv, mode.paged,
                 decoder->max_mixed_rows(), opt.context);
             attention_scan = attention.identity();
 #endif
@@ -414,7 +416,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 });
             if (lazy_budget) {
                 // Lazy: the image is admitted after windows and taps, against the host-clamped budget.
-                decoder->set_wide_grouped_decode(bound_grouped_moe,
+                decoder->set_wide_expert_batch_decode(bound_grouped_moe,
                     serve::hip_pretile_kv_reserve(footprint(), slot_cap, opt.kv_bytes));
                 if (bound_grouped_moe.min_rows != 0U)
                     std::cerr << serve::require_hip_moe_arm(decoder->hip_moe_receipt(),
@@ -506,6 +508,10 @@ inline MiniServeCohort make_mini_device_cohort(
                     };
                 });
                 decoder->set_sliced_prefill_group(opt.sliced_prefill && route);
+#if defined(__HIPCC__)
+                decoder->set_packed_group_projections(route &&
+                    envcfg::flag("STRIX_INK_PACKED_PROJECTIONS", false, EnvFlagMatch::exact));
+#endif
             }
 #if !defined(__HIPCC__)
             decoder->set_packed_paged_attention_split(arithmetic.allow_width_dependent_trial(mode.paged &&
@@ -514,13 +520,14 @@ inline MiniServeCohort make_mini_device_cohort(
 #endif
             profile::Regime co_forward_regime{profile::Phase::prefill, opt.context, lanes, scope.device_class};
             co_forward_regime.backend = kServeHip ? "hip" : "cuda";
-            const bool co_forward = mini_co_forward_requested(opt.tier, opt.weight_options.tier.env, co_forward_regime,
-                                                              &std::cerr);
+            const auto co_forward = mini_co_forward_mode(opt.tier, opt.weight_options.tier.env, co_forward_regime,
+                                                           &std::cerr);
             // HIP: a calibrated pack co-forwards where each phase program reads one image (the decoder checks it:
             // the SP4 head / attention+head images decode on SP4 at every width and prefill on BF16); a dual image
             // whose decode image follows the cohort width, live experts and live-width routes still decline (decoder
             // phase images / alternate experts, cohort live routes). CUDA calibrated packs keep the incumbent rule.
-            decoder->set_co_forward(co_forward && route && (!calibrated || kServeHip) && cold_layers == 0U);
+            decoder->set_co_forward(co_forward != MiniCoForwardMode::off && route &&
+                (!calibrated || kServeHip) && cold_layers == 0U, co_forward == MiniCoForwardMode::stages);
             // HIP packed decode splits a wide round over the resident pass limit. The slot count still
             // sizes the decoder's logical row images. A lone verify window has its own forward budget.
             const auto forward_rows = std::max({row_plan.decode_pass, windows ? decoder->max_slot_window() : 1U,
@@ -627,9 +634,11 @@ inline MiniServeCohort make_mini_device_cohort(
         ? cohort->prepare_window_programs(slot_budget, admission_memory, admitted_footprint, ready_memory,
                                           mini_gpu::memory_info)
         : serve::ResidentWindowPreparation{};
-    serve::WideVerifyPlan::report_reservation(wide_verify, cohort->wide_verify_plan(), lanes,
+    const auto admitted_wide_verify = cohort->wide_verify_plan();
+    serve::FixedSpecRound::admit_wide_verify(admitted_wide_verify.rows, std::cerr);
+    serve::WideVerifyPlan::report_reservation(wide_verify, admitted_wide_verify, lanes,
         wide_target_row_bytes, window_programs.bytes, admitted_footprint.bytes, admitted_footprint.first_resident,
-        ready_memory.free, windows_declined);
+        ready_memory.free, windows ? "wide verify route not admitted" : windows_declined);
     cohort->prepare_round_drafts();
     cohort->prepare_cohort_programs(slot_budget, admission_memory.free, admitted_footprint,
         window_programs.decline ? 0U : window_programs.bytes, ready_memory, mini_gpu::memory_info);
@@ -646,7 +655,8 @@ inline MiniServeCohort make_mini_device_cohort(
                 ? std::string_view(experts->value) : "checkpoint",
             serve::controller_fusion_enabled() ? dense_policy.cuda_controller : serve::ResidentCudaControllerBand::off,
             selected_kv.paged, tail, packed_decode, block_scaled_moe_decode, wide_grouped_moe,
-            served_graphs, advance, lanes_bound && drafters.block.enabled()}, "load");
+            served_graphs, advance, lanes_bound && drafters.block.enabled(),
+            mini_expert_gemm_identity(block_scaled_moe_decode && opt.expert_gemm_turbo)}, "load");
     }
 #endif
     if constexpr (kServeHip) {

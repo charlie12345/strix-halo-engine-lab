@@ -12,6 +12,7 @@
 // Overflow/nonfinite at any conversion or transform is a hard failure.
 // WMMA uses the same transforms and a separately named prefill identity.
 #include "core/trellis_scalar.hpp"
+#include "strix/lowprec/trellis_identity.hpp"
 #include "strix/weight/formats/exl3_transport.hpp"
 #include "gemma4/contracts/g4_types.hpp"
 #include "gemma4/prefill/prefill.hpp"
@@ -19,9 +20,10 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string_view>
+#include "strix/levers.hpp"
 
 namespace strix::gemma4::exl3 {
-inline constexpr char identity[] = "g4-exl3-v1";
+inline constexpr auto& identity = lowprec::trellis::transport_v1;
 // g4-exl3-v2 keeps v1's codec, scales, transforms and FP16 boundaries and
 // replaces only the core dot order (cooperative tile layout):
 // splits S = v2_splits(I, O) partition the I/16 chunks into equal contiguous
@@ -30,9 +32,9 @@ inline constexpr char identity[] = "g4-exl3-v1";
 // (exact FP16 product, one FP32 rounding). The split partial is
 // (acc0 + acc2) + (acc1 + acc3); the core value is p0, then + p1, + p2, ...
 // in increasing s. Selected process-wide with STRIX_G4_EXL3_IDENTITY=v2.
-inline constexpr char identity_v2[] = "g4-exl3-v2";
+inline constexpr auto& identity_v2 = lowprec::trellis::transport_v2;
 // g4-exl3-v3 is v2 with splits capped at 8 instead of 4 (same order otherwise).
-inline constexpr char identity_v3[] = "g4-exl3-v3";
+inline constexpr auto& identity_v3 = lowprec::trellis::transport_v3;
 // Process-wide core identity: 1 (v1), 2 (v2) or 3 (v3), fixed once per process
 // (one pack and one session), never per step.
 // STRIX_G4_EXL3_IDENTITY=v1|v2|v3 forces it; unset or "auto" lets the app call
@@ -43,7 +45,7 @@ inline constexpr char identity_v3[] = "g4-exl3-v3";
 // count: STRIX_G4_EXL3_IDENTITY=v1 keeps an M5 pack on v1 at eight slots.
 [[nodiscard]] inline unsigned forced_version() {
     static const unsigned forced = [] {
-        const auto* p = std::getenv("STRIX_G4_EXL3_IDENTITY");
+        const auto* p = ::strix::levers::raw("STRIX_G4_EXL3_IDENTITY");
         if (!p || std::string_view(p) == "auto") return 0U;
         if (std::string_view(p) == "v1") return 1U;
         if (std::string_view(p) == "v2") return 2U;
@@ -94,7 +96,7 @@ inline unsigned v2_splits(unsigned inputs, unsigned outputs) {
     while (s < cap && s * 2U * tiles <= 1024U && chunks % (s * 2U) == 0 && chunks / (s * 2U) >= 16U) s *= 2U;
     return s;
 }
-inline constexpr char prefill_identity[] = "g4-exl3-wmma-pf-v1";
+inline constexpr auto& prefill_identity = lowprec::trellis::transport_wmma_v1;
 inline constexpr float hscale = 0.08838834613561630249F;
 
 // One contiguous payload: suh[I] F16, svh[O] F16, then

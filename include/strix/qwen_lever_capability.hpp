@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/moe/wave_rows.hpp"
 
 // Capability of a Qwen-family checkpoint for the decode lever set, from its described contract and its tensor types.
 // Backend-neutral: every predicate is the existing whole-model admission of that lever (the same function the decode
@@ -6,14 +7,17 @@
 // EXACT levers are bitwise the lever-off arithmetic (each has a device test against its off path); the A8 routed set is
 // a separate numerical identity (int8 activations) and is reported apart so that only an explicit FAST request uses it.
 
+#include "strix/decode_numerical_profile.hpp"
 #include "strix/gdn_output_admission.hpp"
 #include "strix/hip_model_residency.hpp"
 #include "strix/known_window_geometry.hpp"
 #include "strix/lane_chain_hyper_output.hpp"
 #include "strix/model_contract.hpp"
+#include "strix/model_data/qwen3_8_flash_next.hpp"
+#include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/model_manifest.hpp"
 #include "strix/moe_q4k_a8_runtime.hpp"
-#include "strix/q8_projection_manifest.hpp"
+#include "strix/q8_weight_projection_manifest.hpp"
 #include "strix/qsa_input_prefetch.hpp"
 #include "strix/shared_expert_prefetch.hpp"
 #include "strix/wave_router_contract.hpp"
@@ -100,10 +104,114 @@ enum class Tier : std::uint8_t { exact, quality, fast, turbo };
     if (std::string_view(value) == "0") return false;
     throw std::invalid_argument("STRIX_QWEN_PROMPT_GROUPED_MOE must be 0 or 1");
 }
-// STRIX_QWEN_PROMPT_MOE_WMMA=1 (opt-in, unqualified, lossy vs the serial row loop): the grouped prompt MoE runs on the
+// STRIX_QWEN_PROMPT_MOE_WMMA=1 (explicit override): the grouped prompt MoE runs on the
 // K-quant FP16 WMMA envelope. FAST and TURBO tiers only; EXACT and quality keep the grouped exact chain.
 [[nodiscard]] constexpr bool prompt_moe_wmma(bool requested, bool grouped_moe, Tier tier) noexcept {
     return requested && grouped_moe && (tier == Tier::fast || tier == Tier::turbo);
+}
+// Which expert files take the grouped prompt MoE. moe-wave-rows is a decode-step form (one wave per output row,
+// bitwise the block GEMV): the known prefill window runs its prompt rows on the grouped chain and keeps wave rows for
+// the decode step only (it drops wave_rows where the prefill plan binds the grouped workspace), so a K-quant / GSQ /
+// Q8 expert file groups with or without the decode lever. H32 joins the grouped prompt only with the WMMA envelope,
+// and its per-token fallback is the wave-rows step, so the H32 union also needs moe-wave-rows.
+[[nodiscard]] constexpr bool prompt_grouped_moe_kind(bool h32, bool tier_admits_wmma, bool moe_wave_rows) noexcept {
+    return h32 ? tier_admits_wmma && moe_wave_rows : true;
+}
+// STRIX_QWEN_PROMPT_MOE_WMMA: 1 = on, 0 = off, unset/empty = the regime auto-select below. Any other value is refused.
+[[nodiscard]] inline std::optional<bool> parse_prompt_moe_wmma_switch(const char* value) {
+    if (!value || !*value) return std::nullopt;
+    if (std::string_view(value) == "1") return true;
+    if (std::string_view(value) == "0") return false;
+    throw std::invalid_argument("STRIX_QWEN_PROMPT_MOE_WMMA must be 0 or 1");
+}
+// Regime auto-select for K-quant weights: FAST and TURBO prompts (CLI prompt length, or the serving context bound)
+// of at least kPromptMoeWmmaAutoMinTokens. Receipt: allin50-q4 (Qwen4 35B-A3B K-quant, gfx1151, p8192 FAST,
+// all-on 14672 ms vs all-on minus the envelope 31935 ms). Longer prompts run the same per-pass kernels in more passes
+// of kquant_prompt_pass_rows() rows; shorter prompts have no receipt and keep the exact grouped chain.
+inline constexpr std::uint64_t kPromptMoeWmmaAutoMinTokens = 8192U;
+// kquant_experts: every routed expert layer is a K-quant triplet the envelope admits (gate == up in Q4_K|Q5_K, down
+// Q4_K|Q5_K|Q6_K). Native H32 uses the explicit WMMA switch.
+[[nodiscard]] constexpr bool prompt_moe_wmma_auto(Tier tier, std::uint64_t max_prompt_tokens, bool kquant_experts) noexcept {
+    return (tier == Tier::fast || tier == Tier::turbo) && kquant_experts && max_prompt_tokens >= kPromptMoeWmmaAutoMinTokens;
+}
+// The served form (--http-serve) auto-selects at load against the serving context bound (the owners are sized for it)
+// and each request takes the envelope only when its own prompt would have auto-selected it on the CLI: a shorter
+// request withdraws the auto-selected envelope and runs the exact grouped chain, so CLI and HTTP resolve one prompt
+// alike. An explicit switch or an operand request is never withdrawn.
+[[nodiscard]] constexpr bool prompt_moe_wmma_request_withdrawn(bool auto_selected, std::uint64_t request_prompt_tokens) noexcept {
+    return auto_selected && request_prompt_tokens < kPromptMoeWmmaAutoMinTokens;
+}
+static_assert(!prompt_moe_wmma_request_withdrawn(false, 1U) && prompt_moe_wmma_request_withdrawn(true, 8191U) &&
+                  !prompt_moe_wmma_request_withdrawn(true, 8192U),
+              "an auto-selected served envelope holds exactly for requests the CLI rule selects");
+
+// STRIX_PREFILL_QSA_EIGHT_HEADS: 1 = on, 0 = off, unset/empty = the tier default below. Any other value is refused.
+[[nodiscard]] inline std::optional<bool> parse_prompt_qsa_eight_heads_switch(const char* value) {
+    if (!value || !*value) return std::nullopt;
+    if (std::string_view(value) == "1") return true;
+    if (std::string_view(value) == "0") return false;
+    throw std::invalid_argument("STRIX_PREFILL_QSA_EIGHT_HEADS must be 0 or 1");
+}
+// Tier default of the FP16 eight-head prefill attention (no explicit switch): TURBO on; FAST on when the contract holds
+// a FAST gate v2 PASS of its lever column (fast_gate_v2, ModelContract::fast_gate_v2); EXACT and quality off.
+// Cause: the fused union attend groups G x (16 / TR) query heads per KV head (12 at the default tile), so a model with
+// eight query heads per KV head (Qwen4 35B-A3B: 16 / 2) is declined by the fused route and runs the exact score /
+// softmax / value groups; the eight-head form (TR 4, G 2) is the only fused attend that covers it. Receipt: allin54 mx
+// (Qwen4 35B-A3B UD-Q4_K_XL, gfx1151, p8192 TURBO, cluster1) ref 9361.6 ms -> eight heads 5220.3 ms prefill, generated
+// ids identical over the 8 decode steps, logits changed (lossy). FAST takes it with the contract's gate v2 receipt.
+[[nodiscard]] constexpr bool prompt_qsa_eight_heads_auto(Tier tier, bool fast_gate_v2) noexcept {
+    return tier == Tier::turbo || (tier == Tier::fast && fast_gate_v2);
+}
+
+// A request for an operand on a compatible pack can select its grouped
+// envelope. The explicit envelope-off and prefill master switches win.
+[[nodiscard]] constexpr bool prompt_moe_wmma_requested(std::optional<bool> requested, Tier tier,
+    std::uint64_t prompt_tokens, bool kquant_experts, bool operand_requested) noexcept {
+    return requested.value_or(kquant_experts && (operand_requested ||
+        prompt_moe_wmma_auto(tier, prompt_tokens, kquant_experts)));
+}
+
+[[nodiscard]] constexpr bool prompt_moe_bf16_code_requested(std::optional<bool> requested,
+    Tier tier, bool child_requested) noexcept {
+    return requested.value_or(tier == Tier::turbo && child_requested);
+}
+
+[[nodiscard]] constexpr bool prompt_q8_bf16_requested(std::optional<bool> requested,
+    Tier tier, bool epoch_requested) noexcept {
+    return requested.value_or(tier == Tier::turbo && epoch_requested);
+}
+
+struct PromptHcRequests {
+    bool down_i8;
+    bool inject_norm;
+};
+
+[[nodiscard]] constexpr PromptHcRequests prompt_hc_requests(std::optional<bool> down_i8,
+    std::optional<bool> inject_norm, Tier tier, bool next_inject_requested) noexcept {
+    const bool imply_fold = tier == Tier::turbo && next_inject_requested &&
+        down_i8 != false && inject_norm != false;
+    return {down_i8.value_or(imply_fold), inject_norm.value_or(imply_fold)};
+}
+
+[[nodiscard]] constexpr std::uint32_t prompt_moe_components(bool envelope, bool code, Tier tier) noexcept {
+    if (!prompt_moe_wmma(envelope, true, tier)) return 0U;
+    return kFastPrefillMoeKQuant | (code ? kFastPrefillMoeBf16Code : 0U);
+}
+
+// STRIX_QWEN_CAPABILITY_PROMPT_F16 (1 = on, 0 = off; unset/empty = the tier default). Any other value is refused.
+[[nodiscard]] inline std::optional<bool> parse_prompt_f16_switch(const char* value) {
+    if (!value || !*value) return std::nullopt;
+    if (std::string_view(value) == "1") return true;
+    if (std::string_view(value) == "0") return false;
+    throw std::invalid_argument("STRIX_QWEN_CAPABILITY_PROMPT_F16 must be 0 or 1");
+}
+// The capability prompt route's FP16 WMMA prompt arithmetic (FP16 operand rounding vs the serial rows: a lossy
+// numerical identity). TURBO takes it by default (record value); FAST by default when the contract holds a FAST
+// gate v2 PASS of its lever column (fast_gate_v2), else only on the explicit 1; EXACT and quality never (their explicit
+// 1 is declined in the receipt); an explicit 0 turns it off under every tier.
+[[nodiscard]] constexpr bool prompt_f16(std::optional<bool> requested, Tier tier, bool fast_gate_v2) noexcept {
+    if (tier == Tier::exact || tier == Tier::quality) return false;
+    return requested.value_or(tier == Tier::turbo || (tier == Tier::fast && fast_gate_v2));
 }
 
 [[nodiscard]] constexpr Mode tier_mode(Tier tier, bool fast_gate_v2) noexcept {
@@ -180,16 +288,8 @@ struct Capability {
     }
 };
 
-// moe-wave-rows kind set as ggml-type bit masks over all trunk layers (mirrors wave_rows_kinds of the HIP launcher):
-// gate/up kinds in {Q4_K 12, Q5_K 13, Q8_0 8} with the same set for gate and up, down kinds in {Q5_1 7, Q8_0 8,
-// Q5_K 13}. A layer whose own gate and up kinds differ keeps the incumbent launches (the launcher checks per layer).
-[[nodiscard]] constexpr bool moe_wave_rows_kinds(std::uint32_t gate_mask, std::uint32_t up_mask,
-    std::uint32_t down_mask) noexcept {
-    constexpr std::uint32_t gate_up_set = (1U << 12U) | (1U << 13U) | (1U << 8U);
-    constexpr std::uint32_t down_set = (1U << 7U) | (1U << 8U) | (1U << 13U);
-    return gate_mask != 0U && gate_mask == up_mask && (gate_mask & gate_up_set) == gate_mask && down_mask != 0U &&
-        (down_mask & down_set) == down_mask;
-}
+using moe_core::moe_wave_rows_kinds;
+using moe_core::moe_wave_rows_triplet;
 
 namespace detail {
 template <typename F>
@@ -257,17 +357,27 @@ inline bool hc_tensor(std::string_view name, std::string_view kind) {
         if ((model.hidden_size * model.hc_count) % 256U) throw std::invalid_argument("hc width % 256");
     }, miss, "hc-lane-proj");
     c.moe_wave_rows = ext.moe_wave_rows && detail::admits([&] {
-        std::uint32_t gate = 0, up = 0, down = 0, layers = 0;
+        // Per layer, as the launcher decides (wave_rows_kinds / H32 paired on each layer's own tensors): a layer whose
+        // kinds are in the wave set (or all three the rotated H32 basis) runs the wave chain, the other layers keep the
+        // incumbent launches. The lever is admitted when at least one trunk layer qualifies.
+        struct Kinds { std::uint32_t gate = ~0U, up = ~0U, down = ~0U; };
+        std::vector<Kinds> layers(model.hidden_layers);
         for (const auto& t : manifest.tensors) {
-            if (!trunk(t)) continue;
-            if (t.name.ends_with(".ffn_gate_exps.weight")) {
-                gate |= 1U << (t.ggml_type & 31U);
-                ++layers;
-            } else if (t.name.ends_with(".ffn_up_exps.weight")) up |= 1U << (t.ggml_type & 31U);
-            else if (t.name.ends_with(".ffn_down_exps.weight")) down |= 1U << (t.ggml_type & 31U);
+            if (!t.layer || *t.layer >= model.hidden_layers) continue;
+            auto& k = layers[*t.layer];
+            if (t.name.ends_with(".ffn_gate_exps.weight")) k.gate = t.ggml_type;
+            else if (t.name.ends_with(".ffn_up_exps.weight")) k.up = t.ggml_type;
+            else if (t.name.ends_with(".ffn_down_exps.weight")) k.down = t.ggml_type;
         }
-        if (layers == 0U) throw std::invalid_argument("no separate routed gate/up tensors");
-        if (!moe_wave_rows_kinds(gate, up, down)) throw std::invalid_argument("routed kinds outside the wave set");
+        std::uint32_t separate = 0, admitted = 0;
+        for (const auto& k : layers) {
+            if (k.gate == ~0U) continue;
+            ++separate;
+            if (k.up == ~0U || k.down == ~0U) continue;
+            if (moe_wave_rows_triplet(k.gate, k.up, k.down)) ++admitted;
+        }
+        if (separate == 0U) throw std::invalid_argument("no separate routed gate/up tensors");
+        if (admitted == 0U) throw std::invalid_argument("routed kinds outside the wave set");
     }, miss, "moe-wave-rows");
     // Router: parallel bounds (E <= 512, K <= 16), then the wave contract.
     c.router_parallel = detail::admits([&] {
@@ -291,7 +401,7 @@ inline bool hc_tensor(std::string_view name, std::string_view kind) {
         if (heads != 1U) throw std::invalid_argument("not exactly one output head");
     }, miss, "head-q8");
     c.lm_head_wave8 = c.lm_head_q8 && detail::admits([&] {
-        (void)q8_projection_organization::build_manifest_plan(model, manifest, true, false, false, false);
+        (void)q8_weight_projection_organization::build_manifest_plan(model, manifest, true, false, false, false);
     }, miss, "head-wave8");
     c.gdn_input_q8 = detail::admits([&] {
         if (model.full_attention_interval == 0U || model.hidden_size % 32U)
@@ -304,17 +414,17 @@ inline bool hc_tensor(std::string_view name, std::string_view kind) {
         throw std::invalid_argument("no Q8_0 GDN input projection");
     }, miss, "gdn-in-q8");
     c.gdn_input_wave8 = c.gdn_input_q8 && detail::admits([&] {
-        (void)q8_projection_organization::build_manifest_plan(model, manifest, false, true, false, false);
+        (void)q8_weight_projection_organization::build_manifest_plan(model, manifest, false, true, false, false);
     }, miss, "gdn-in-wave8");
     c.gdn_output_q8 = detail::admits([&] { validate_virtual_q8_gdn_output_manifest(model, manifest); },
         miss, "gdn-out-q8");
     c.gdn_output_wave8 = c.gdn_output_q8 && detail::admits([&] {
-        (void)q8_projection_organization::build_manifest_plan(model, manifest, false, false, true, false);
+        (void)q8_weight_projection_organization::build_manifest_plan(model, manifest, false, false, true, false);
     }, miss, "gdn-out-wave8");
     c.qsa_input_prefetch = detail::admits([&] { (void)qsa_input_prefetch::build_plan(model, manifest); },
         miss, "qsa-in-prefetch");
     c.qsa_output_wave8 = detail::admits([&] {
-        (void)q8_projection_organization::build_manifest_plan(model, manifest, false, false, false, true);
+        (void)q8_weight_projection_organization::build_manifest_plan(model, manifest, false, false, false, true);
     }, miss, "qsa-out-wave8");
     c.shared_expert_prefetch = detail::admits([&] { (void)shared_expert_prefetch::build_plan(model, manifest); },
         miss, "shared-prefetch");
@@ -379,7 +489,7 @@ struct ManifestIndex {
 inline bool shaped(const ManifestTensor* t, std::uint64_t width, std::uint64_t rows) {
     return t && t->dimensions == std::vector<std::uint64_t>{width, rows};
 }
-inline bool q8_matrix(const ManifestTensor* t, std::uint64_t width, std::uint64_t rows) {
+inline bool q8_weight_grid(const ManifestTensor* t, std::uint64_t width, std::uint64_t rows) {
     return shaped(t, width, rows) && t->ggml_type == 8U && width % 32U == 0U &&
         t->byte_size == KnownWindowGeometry::q8_bytes(width, rows);
 }
@@ -405,13 +515,13 @@ inline void require(bool ok, const std::string& what) { if (!ok) throw std::inva
         for (std::uint64_t l = 0; l < model.hidden_layers; ++l) {
             if (!gdn_layer(l)) continue;
             const auto at = "layer " + std::to_string(l);
-            detail::require(detail::q8_matrix(index.find(blk(l, "attn_qkv.weight")), g.hidden, g.gdn_qkv_rows()) &&
-                detail::q8_matrix(index.find(blk(l, "attn_gate.weight")), g.hidden, g.gdn_value_width()) &&
-                detail::q8_matrix(index.find(blk(l, "ssm_out.weight")), g.gdn_value_width(), g.hidden),
+            detail::require(detail::q8_weight_grid(index.find(blk(l, "attn_qkv.weight")), g.hidden, g.gdn_qkv_rows()) &&
+                detail::q8_weight_grid(index.find(blk(l, "attn_gate.weight")), g.hidden, g.gdn_value_width()) &&
+                detail::q8_weight_grid(index.find(blk(l, "ssm_out.weight")), g.gdn_value_width(), g.hidden),
                 at + ": Q8_0 qkv/gate/out at the contract shape");
             for (const char* gate : {"ssm_beta.weight", "ssm_alpha.weight"}) {
                 const auto* t = index.find(blk(l, gate));
-                detail::require(detail::q8_matrix(t, g.hidden, g.gdn_value_heads) ||
+                detail::require(detail::q8_weight_grid(t, g.hidden, g.gdn_value_heads) ||
                     (detail::shaped(t, g.hidden, g.gdn_value_heads) && t->ggml_type == 0U &&
                         t->byte_size == g.gdn_f32_gate_bytes()), at + ": beta/alpha Q8_0 or F32 at the contract shape");
             }
@@ -422,14 +532,14 @@ inline void require(bool ok, const std::string& what) { if (!ok) throw std::inva
         for (std::uint64_t l = 0; l < model.hidden_layers; ++l) {
             if (gdn_layer(l)) continue;
             const auto at = "layer " + std::to_string(l);
-            detail::require(detail::q8_matrix(index.find(blk(l, "attn_q.weight")), g.hidden, g.qsa_q_rows()) &&
-                detail::q8_matrix(index.find(blk(l, "attn_k.weight")), g.hidden, g.qsa_kv_rows()) &&
-                detail::q8_matrix(index.find(blk(l, "attn_v.weight")), g.hidden, g.qsa_kv_rows()) &&
-                detail::q8_matrix(index.find(blk(l, "attn_output.weight")), g.qsa_out_width(), g.hidden),
+            detail::require(detail::q8_weight_grid(index.find(blk(l, "attn_q.weight")), g.hidden, g.qsa_q_rows()) &&
+                detail::q8_weight_grid(index.find(blk(l, "attn_k.weight")), g.hidden, g.qsa_kv_rows()) &&
+                detail::q8_weight_grid(index.find(blk(l, "attn_v.weight")), g.hidden, g.qsa_kv_rows()) &&
+                detail::q8_weight_grid(index.find(blk(l, "attn_output.weight")), g.qsa_out_width(), g.hidden),
                 at + ": Q8_0 attention q/k/v/out at the contract shape");
             const auto* q = index.find(blk(l, "indexer.q_proj.weight"));
             const auto* k = index.find(blk(l, "indexer.k_proj.weight"));
-            const bool q8 = detail::q8_matrix(q, g.hidden, g.index_q_rows()) && detail::q8_matrix(k, g.hidden, g.index_k_rows());
+            const bool q8 = detail::q8_weight_grid(q, g.hidden, g.index_q_rows()) && detail::q8_weight_grid(k, g.hidden, g.index_k_rows());
             const bool bf16 = detail::shaped(q, g.hidden, g.index_q_rows()) && q->ggml_type == 30U &&
                 detail::shaped(k, g.hidden, g.index_k_rows()) && k->ggml_type == 30U;
             detail::require(q8 || bf16, at + ": indexer Q8_0 or BF16 at the contract shape");
@@ -440,9 +550,9 @@ inline void require(bool ok, const std::string& what) { if (!ok) throw std::inva
         for (std::uint64_t l = 0; l < model.hidden_layers; ++l) {
             const auto at = "layer " + std::to_string(l);
             const auto* scalar = index.find(blk(l, "ffn_gate_inp_shexp.weight"));
-            detail::require(detail::q8_matrix(index.find(blk(l, "ffn_gate_shexp.weight")), g.hidden, g.shared_intermediate) &&
-                detail::q8_matrix(index.find(blk(l, "ffn_up_shexp.weight")), g.hidden, g.shared_intermediate) &&
-                detail::q8_matrix(index.find(blk(l, "ffn_down_shexp.weight")), g.shared_intermediate, g.hidden) &&
+            detail::require(detail::q8_weight_grid(index.find(blk(l, "ffn_gate_shexp.weight")), g.hidden, g.shared_intermediate) &&
+                detail::q8_weight_grid(index.find(blk(l, "ffn_up_shexp.weight")), g.hidden, g.shared_intermediate) &&
+                detail::q8_weight_grid(index.find(blk(l, "ffn_down_shexp.weight")), g.shared_intermediate, g.hidden) &&
                 scalar && scalar->dimensions == std::vector<std::uint64_t>{g.hidden} && scalar->ggml_type == 0U &&
                 scalar->byte_size == 4U * g.hidden, at + ": Q8_0 shared expert and F32 scalar gate at the contract shape");
         }
@@ -454,7 +564,7 @@ inline void require(bool ok, const std::string& what) { if (!ok) throw std::inva
     }, p.first_missing, "hyper-rows");
     p.head_rows = detail::admits([&] {
         detail::require(decode.lm_head_q8, "decode virtual Q8 head not admitted");
-        detail::require(detail::q8_matrix(index.find("output.weight"), g.hidden, model.vocab_size),
+        detail::require(detail::q8_weight_grid(index.find("output.weight"), g.hidden, model.vocab_size),
             "Q8_0 head at the contract shape");
     }, p.first_missing, "head-rows");
     return p;
@@ -466,6 +576,69 @@ inline void require(bool ok, const std::string& what) { if (!ok) throw std::inva
         " gdn_rows=" + yn(p.gdn_rows) + " qsa_rows=" + yn(p.qsa_rows) + " shared_rows=" + yn(p.shared_rows) +
         " hyper_rows=" + yn(p.hyper_rows) + " head_rows=" + yn(p.head_rows) + " moe=" + (grouped_moe ? "grouped-exact" : "serial-row-loop") + " missing " +
         (p.first_missing.empty() ? std::string("none") : p.first_missing);
+}
+
+// The wide HC geometry forms of the HIP hyper-mix launcher (src/hip_hc_geometries.hpp, bound from the same model
+// descriptions; strix-qwen-prompt-capability-tests checks the two lists agree): the fast path (split-K + lane-chain wide
+// rows and their FP16 WMMA prompt forms) or a prompt-only WMMA geometry (the WMMA projection and outputs alone).
+enum class HcPromptForm : std::uint8_t { none, fast_path, prompt_wmma };
+[[nodiscard]] constexpr HcPromptForm hc_prompt_form(std::uint64_t hidden, std::uint64_t streams, std::uint64_t rank) noexcept {
+    namespace fn = model_data::qwen3_8_flash_next;
+    namespace q4 = model_data::qwen4_35b_a3b;
+    const auto is = [&](std::int64_t h, std::int64_t c, std::int64_t r) {
+        return hidden == static_cast<std::uint64_t>(h) && streams == static_cast<std::uint64_t>(c) &&
+            rank == static_cast<std::uint64_t>(r);
+    };
+    if (is(fn::dims::hidden, fn::hc::count, fn::hc::lowrank)) return HcPromptForm::fast_path;
+    if (is(q4::dims::hidden, q4::hc::count, q4::hc::lowrank)) return HcPromptForm::prompt_wmma;
+    return HcPromptForm::none;
+}
+
+// Per-family admission of the FP16 WMMA prompt arithmetic (prompt_f16 selected) at the contract geometry. A dense
+// launcher family (GDN, QSA, shared expert) is engaged only when its rows family is on the prompt route, every one of
+// its dense widths is one launch_dense_f16 takes (q8_rows::dense_a8_width: a positive multiple of 64, at most 8192) and
+// each of its sites reaches that form on this route (no dense A8): the QSA output needs the decode wave8 Q8_0 output
+// organization (otherwise its rows run the 8-row exact slices). An engaged family runs launch_dense_f16 (or the
+// same-bits STRIX_QPF2K_DENSE tiled form) on every whole 32-row group of the prompt at any row count, whatever the dense
+// A8 row width or STRIX_QPF2K_DENSE; the 8..24-row remainder keeps the exact rows, as in the fast prefill profile. The
+// HC family is admitted for the geometries the launcher compiles WMMA forms for (hc_prompt_form), which then gates it
+// at run time (fast path: split-K + lane-chain wide rows; prompt-only: hc_prompt_wmma_rows) and otherwise runs its
+// generic path.
+struct PromptF16 {
+    std::uint32_t families = 0;  // kFastPrefillCap* bits
+    std::string receipt;         // one "family=engaged|declined:reason" entry per dense site, then HC
+};
+[[nodiscard]] constexpr bool prompt_f16_width(std::uint64_t width) noexcept {
+    return width != 0U && width % 64U == 0U && width <= 8192U;
+}
+[[nodiscard]] inline PromptF16 prompt_f16_families(const ModelContract& model, const PromptCapability& p,
+    const Capability& decode) {
+    PromptF16 r;
+    const auto g = KnownWindowGeometry::of(model);
+    // missing: the site's own route requirement that is not met (nullptr = none).
+    struct Site { const char* name; std::uint64_t width; const char* missing = nullptr; };
+    const auto family = [&](std::uint32_t bit, bool rows, const char* rows_name, std::initializer_list<Site> sites) {
+        bool widths = true, reached = true;
+        for (const auto& s : sites) { widths = widths && prompt_f16_width(s.width); reached = reached && !s.missing; }
+        if (rows && widths && reached) r.families |= bit;
+        for (const auto& s : sites)
+            r.receipt += std::string(" ") + s.name + "=" + (!rows ? std::string("declined:") + rows_name + "-not-admitted" :
+                !prompt_f16_width(s.width) ? "declined:width-" + std::to_string(s.width) :
+                s.missing ? std::string("declined:") + s.missing : !widths ? std::string("declined:family-width") :
+                !reached ? std::string("declined:family-site") : std::string("engaged"));
+    };
+    family(kFastPrefillCapGdn, p.gdn_rows, "gdn-rows", {{"gdn_in", g.hidden}, {"gdn_out", g.gdn_value_width()}});
+    family(kFastPrefillCapQsa, p.qsa_rows, "qsa-rows", {{"qsa_qkv", g.hidden},
+        {"qsa_out", g.qsa_out_width(), decode.qsa_output_wave8 ? nullptr : "qsa-out-wave8-not-admitted"}});
+    family(kFastPrefillCapShared, p.shared_rows, "shared-rows",
+        {{"shared_expert_gate_and_up", g.hidden}, {"shared_down", g.shared_intermediate}});
+    const auto hc = hc_prompt_form(model.hidden_size, model.hc_count, model.hc_lowrank);
+    if (p.hyper_rows && hc != HcPromptForm::none) r.families |= kFastPrefillCapHc;
+    r.receipt += !p.hyper_rows ? " hc=declined:hyper-rows-not-admitted" :
+        hc == HcPromptForm::fast_path ? " hc=launcher-gated:fast-path-geometry+split-k+lane-chain" :
+        hc == HcPromptForm::prompt_wmma ? " hc=launcher-gated:prompt-wmma-geometry+q8-packs+out16-or-output2" :
+        " hc=declined:no-wmma-geometry";
+    return r;
 }
 
 } // namespace strix::qwen_lever

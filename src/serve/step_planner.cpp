@@ -135,6 +135,8 @@ void StepPlanner::plan(std::span<const StepLane> lanes, const StepLimits& limits
                  out.decode_lanes.size() + out.prompt.size() >= limits.members_per_forward)) return;
             const auto capacity = lane_rows(lane, whole_forward ? room : std::min<std::uint64_t>(room, unit));
             auto rows = lane.fixed_prompt_rows == 0U ? capacity : lane.fixed_prompt_rows;
+            if (rows > capacity && lane.prompt_chunk_remaining != 0U)
+                rows = clamp_rows(co_forward_piece_rows(lane.prompt_chunk_remaining, capacity, lane.prompt_cut));
             if (rows > capacity) return;
             if (rows == lane.prompt_remaining && rows != 0U) {
                 if (terminal == 0U) {

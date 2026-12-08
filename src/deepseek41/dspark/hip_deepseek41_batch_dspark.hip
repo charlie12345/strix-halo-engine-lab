@@ -6,6 +6,7 @@
 #include "strix/hip_check.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -92,9 +93,9 @@ BatchSpeculator::BatchSpeculator(BatchForward& target, ds::DeviceDrafter* drafte
     if (options_.world == 0U || options_.world > 2U || options_.rank >= options_.world || (options_.world == 2U && (!drafter_ || !options_.exchange)))
         throw std::invalid_argument("deepseek41 batch dspark: drafts on two ranks need rank, world 2 and an exchange");
     calib_ = options_.calib;
-    if (const char* v = std::getenv("STRIX_DS41_DSPARK_CALIB"); v != nullptr) calib_ = std::strcmp(v, "0") != 0;
+    if (const char* v = ::strix::levers::raw("STRIX_DS41_DSPARK_CALIB"); v != nullptr) calib_ = std::strcmp(v, "0") != 0;
     if (options_.rank == 0U) std::fprintf(stderr, "dspark: cost calibration %s\n", calib_ ? "on" : "off (old estimator)");
-    if (const char* v = std::getenv("STRIX_DS41_DSPARK_COSTLOG"); v != nullptr && std::strcmp(v, "1") == 0) cost_log_ = true;
+    if (const char* v = ::strix::levers::raw("STRIX_DS41_DSPARK_COSTLOG"); v != nullptr && std::strcmp(v, "1") == 0) cost_log_ = true;
     if (calib_) controller_.seed_serving_prior();
     prompts_.resize(slots);
     positions_.assign(slots, 0U);
@@ -110,21 +111,21 @@ BatchSpeculator::BatchSpeculator(BatchForward& target, ds::DeviceDrafter* drafte
     auto& S = *slots_;
     S.count = slots;
     lookup_on_ = options_.lookup && options_.rank == 0U;
-    if (const char* v = std::getenv("STRIX_DS41_LOOKUP"); v != nullptr && v[0] == '0') lookup_on_ = false;
+    if (const char* v = ::strix::levers::raw("STRIX_DS41_LOOKUP"); v != nullptr && v[0] == '0') lookup_on_ = false;
     if (lookup_on_ && options_.world == 2U && slots > 32U) {  // the step command carries lookup windows as a 32-slot mask
         lookup_on_ = false;
         std::fprintf(stderr, "dspark: prompt lookup off (%u slots; at most 32 with two ranks)\n", slots);
     }
     if (lookup_on_) {
         lookup_slots_.resize(slots);
-        if (const char* v = std::getenv("STRIX_DS41_LOOKUP_MARGIN"); v != nullptr && *v) lookup_margin_ = std::clamp(std::atof(v), 1.0, 2.0);
-        if (const char* v = std::getenv("STRIX_DS41_LOOKUP_LOG"); v != nullptr && v[0] == '1') lookup_log_ = true;
-        if (const char* v = std::getenv("STRIX_DS41_LOOKUP_TOKENS"); v != nullptr && *v)
+        if (const char* v = ::strix::levers::raw("STRIX_DS41_LOOKUP_MARGIN"); v != nullptr && *v) lookup_margin_ = std::clamp(std::atof(v), 1.0, 2.0);
+        if (const char* v = ::strix::levers::raw("STRIX_DS41_LOOKUP_LOG"); v != nullptr && v[0] == '1') lookup_log_ = true;
+        if (const char* v = ::strix::levers::raw("STRIX_DS41_LOOKUP_TOKENS"); v != nullptr && *v)
             lookup_capacity_ = static_cast<std::uint32_t>(std::clamp(std::atof(v), 64.0, 4194304.0));
         // spec.copy_rows (6 = today, 8 = one request's maximum segment) and spec.arbiter.ds41 (the shared per-request
         // selector, opt-in); registered for the effective config, the same for every entry point of this speculator
         const auto settings = pair_defaults::resolve_dspark_settings();
-        copy_drafts_ = settings.copy_rows8 ? max_copy_drafts : ds::block_size;
+        copy_proposed_ids_ = settings.copy_rows8 ? max_copy_proposed_ids : ds::block_size;
         arbiter_on_ = settings.arbiter;
     }
     if (!drafter_ && !arbiter_on_)
@@ -546,18 +547,18 @@ const PlannedStep& BatchSpeculator::plan(std::span<BatchSequence* const> seqs, s
             const auto& s = *seqs[dec[k]];
             if (!L.backlog.empty() || L.next_position != std::uint64_t{s.position} + 1U)  // not current
                 continue;
-            // copy windows: up to copy_drafts_ drafts (STRIX_DS41_COPY_ROWS), within the request's room, budget, alignment
+            // copy windows: up to copy_proposed_ids_ drafts (STRIX_DS41_COPY_ROWS), within the request's room, budget, alignment
             const std::uint32_t room = target_.capacity(slot) > s.position ? target_.capacity(slot) - s.position : 1U;
-            std::uint32_t climit = std::max(1U, std::min({copy_drafts_ + 1U, remaining[dec[k]], room, budget - (nd - 1U)}));
+            std::uint32_t climit = std::max(1U, std::min({copy_proposed_ids_ + 1U, remaining[dec[k]], room, budget - (nd - 1U)}));
             if (options_.align != 0U) climit = std::max(1U, std::min(climit, options_.align - s.position % options_.align));
-            const auto m = L.index->longest({}, lookup_min_match, copy_drafts_);
+            const auto m = L.index->longest({}, lookup_min_match, copy_proposed_ids_);
             const bool matched = m.length >= lookup_min_match && m.available != 0U;
             const auto b = lookup_bucket(m.length);
             bool enough = false;
             if (matched) {
                 if (lookup_log_) {
                     auto& tr = lookup_trace_[dec[k]];
-                    tr.candidate = true, tr.length = m.length, tr.bucket = b, tr.available = std::min<std::uint32_t>(m.available, copy_drafts_);
+                    tr.candidate = true, tr.length = m.length, tr.bucket = b, tr.available = std::min<std::uint32_t>(m.available, copy_proposed_ids_);
                     for (std::uint32_t j = 0; j < tr.available; ++j) tr.token[j] = m.next[j];
                 }
                 // the evidence (decayed) that this bucket's candidates survive, scored on what this request commits
@@ -568,7 +569,7 @@ const PlannedStep& BatchSpeculator::plan(std::span<BatchSequence* const> seqs, s
                 if (L.pending.size() < lookup_pending) {
                     LookupSlot::Pending p;
                     p.first = std::uint64_t{s.position} + 1U;
-                    p.count = std::min<std::uint32_t>(m.available, copy_drafts_);
+                    p.count = std::min<std::uint32_t>(m.available, copy_proposed_ids_);
                     p.bucket = b;
                     for (std::uint32_t j = 0; j < p.count; ++j) p.token[j] = m.next[j];
                     L.pending.push_back(p);
@@ -598,7 +599,7 @@ const PlannedStep& BatchSpeculator::plan(std::span<BatchSequence* const> seqs, s
                 dspark_rate = L.dspark.mean_tokens() / (base + row * (L.dspark.rows / L.dspark.n) + draft);
             }
             const double alternative = std::max(1.0 / base, dspark_rate) * lookup_margin_;
-            std::uint32_t depth = std::min<std::uint32_t>({m.available, copy_drafts_, climit - 1U, budget - nd - lookup_rows});
+            std::uint32_t depth = std::min<std::uint32_t>({m.available, copy_proposed_ids_, climit - 1U, budget - nd - lookup_rows});
             if (options_.fixed_rows != 0U) depth = std::min(depth, options_.fixed_rows - 1U);
             double best = alternative, survival = 1.0, yield = 1.0;
             std::uint32_t cap = 0;
@@ -654,10 +655,10 @@ const PlannedStep& BatchSpeculator::plan(std::span<BatchSequence* const> seqs, s
             if (!lane.arms || lane.next_position != std::uint64_t{s.position} + 1U) continue;  // not current: unchanged plan
             const std::uint32_t room = target_.capacity(s.slot) > s.position ? target_.capacity(s.slot) - s.position : 1U;
             const std::uint32_t spare = budget - nd > lookup_rows + model_rows ? budget - nd - lookup_rows - model_rows : 0U;
-            std::uint32_t cap = std::max(1U, std::min({copy_drafts_ + 1U, remaining[i], room, spare + 1U}));
+            std::uint32_t cap = std::max(1U, std::min({copy_proposed_ids_ + 1U, remaining[i], room, spare + 1U}));
             if (options_.align != 0U) cap = std::max(1U, std::min(cap, options_.align - s.position % options_.align));
             if (options_.fixed_rows != 0U) cap = std::min(cap, options_.fixed_rows);
-            choices_[i] = lane.arms->choose(nd, s.position, cap, drafting[k], copy_drafts_);
+            choices_[i] = lane.arms->choose(nd, s.position, cap, drafting[k], copy_proposed_ids_);
             if (choices_[i].arm == spec::ArmSelector::kNone) continue;  // no spare row: the controller's plan stands
             drafting[k] = choices_[i].source == spec::Source::model && limit1[k] > 1U;
             if (drafting[k]) ++model_rows;
@@ -768,7 +769,7 @@ const PlannedStep& BatchSpeculator::plan(std::span<BatchSequence* const> seqs, s
     }
     for (std::uint32_t k = 0; k < nd && nlookup != 0U; ++k)
         if (!given[k].empty()) {
-            drafts[k] = ds::Draft{};  // a lookup window: its row tokens are looked_tokens_ (up to copy_drafts_ drafts)
+            drafts[k] = ds::Draft{};  // a lookup window: its row tokens are looked_tokens_ (up to copy_proposed_ids_ drafts)
             drafts[k].tokens[0] = looked_tokens_[dec[k]][0];
             drafts_[dec[k]] = drafts[k];
             drafted_[dec[k]] = true;

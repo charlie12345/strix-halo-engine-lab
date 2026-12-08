@@ -11,6 +11,7 @@
 #include "strix/env_flags.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -85,23 +86,74 @@ inline bool shape_supported(const void* device_weights, unsigned rows, unsigned 
     return head_shape_supported(device_weights, rows, width, bits) && softcap > 0.0F && std::isfinite(softcap);
 }
 
+// First failing condition of a launch (diagnostics: an owner or a harness names it instead of a bare invalid-value
+// status). Host only, no device query; none == the launch contract holds.
+enum class LaunchFault : std::uint8_t {
+    none,
+    missing_x,
+    missing_scratch,
+    missing_weights,
+    candidates,
+    capacity,
+    plane_rows,
+    plane_width,
+    bound_width,
+    width,
+    plane_layout,
+    x_alignment,
+    weights_alignment,
+    plane_alignment,
+    scratch_alignment,
+    grids,
+    rows,
+    lanes,
+    pass1_lanes,
+    x_stride,
+};
+inline constexpr std::array<std::string_view, 20> kLaunchFaultNames{
+    "none", "missing x", "missing scratch", "missing weights", "invalid packed candidates", "capacity 0",
+    "plane rows != head rows", "plane width != head width", "bound width != head width", "width over kMaxWidth or not 16-aligned",
+    "plane layout unsupported or row bytes not 16-aligned", "x not 16-byte aligned", "weights not 16-byte aligned",
+    "plane not 16-byte aligned", "scratch not 256-byte aligned", "a zero grid", "rows >= 2^30",
+    "lanes 0 or over kMaxLanes", "pass-1 lanes not a power of two covering the lanes", "x stride below width or not 4-aligned"};
+static_assert(kLaunchFaultNames.size() == static_cast<std::size_t>(LaunchFault::x_stride) + 1U, "one name per fault");
+constexpr std::string_view launch_fault_name(LaunchFault fault) noexcept {
+    const auto i = static_cast<std::size_t>(fault);
+    return i < kLaunchFaultNames.size() ? kLaunchFaultNames[i] : std::string_view{"unknown"};
+}
+
 // Launch-argument contract shared by every backend (all pointers are device pointers; alignment is checked on the value).
-inline bool launch_args_valid(const PlaneView& plane, const screened_head::Bound& bound, const HeadSpec& head,
-                              const float* x, const std::uint8_t* scratch, unsigned capacity, const Grids& grids) noexcept {
+inline LaunchFault launch_args_fault(const PlaneView& plane, const screened_head::Bound& bound, const HeadSpec& head,
+                                     const float* x, const std::uint8_t* scratch, unsigned capacity,
+                                     const Grids& grids) noexcept {
     const bool packed = head.candidates.format != screened_head_candidates::Format::none;
     const void* weights = head.weights;
     if (packed) {
-        if (!screened_head_candidates::valid(head.candidates, head.width)) return false;
+        if (!screened_head_candidates::valid(head.candidates, head.width)) return LaunchFault::candidates;
         weights = head.candidates.data;
     }
-    return !(!x || !scratch || !weights || capacity == 0U || plane.rows != head.rows ||
-             plane.width != head.width || bound.width != head.width || head.width > kMaxWidth ||
-             !screened_head::layout_supported(head.width, plane.bits) || head.width % 16U != 0U ||
-             reinterpret_cast<std::uintptr_t>(x) % 16U != 0U ||
-             reinterpret_cast<std::uintptr_t>(weights) % 16U != 0U ||
-             reinterpret_cast<std::uintptr_t>(plane.data) % 16U != 0U || plane.row_bytes % 16U != 0U ||
-             reinterpret_cast<std::uintptr_t>(scratch) % 256U != 0U || grids.pass1 == 0U || grids.compact == 0U ||
-             grids.pass2 == 0U || head.rows >= (1U << 30U));
+    const auto misaligned = [](const void* p, std::uintptr_t to) { return reinterpret_cast<std::uintptr_t>(p) % to != 0U; };
+    if (!x) return LaunchFault::missing_x;
+    if (!scratch) return LaunchFault::missing_scratch;
+    if (!weights) return LaunchFault::missing_weights;
+    if (capacity == 0U) return LaunchFault::capacity;
+    if (plane.rows != head.rows) return LaunchFault::plane_rows;
+    if (plane.width != head.width) return LaunchFault::plane_width;
+    if (bound.width != head.width) return LaunchFault::bound_width;
+    if (head.width > kMaxWidth || head.width % 16U != 0U) return LaunchFault::width;
+    if (!screened_head::layout_supported(head.width, plane.bits) || plane.row_bytes % 16U != 0U)
+        return LaunchFault::plane_layout;
+    if (misaligned(x, 16U)) return LaunchFault::x_alignment;
+    if (misaligned(weights, 16U)) return LaunchFault::weights_alignment;
+    if (misaligned(plane.data, 16U)) return LaunchFault::plane_alignment;
+    if (misaligned(scratch, 256U)) return LaunchFault::scratch_alignment;
+    if (grids.pass1 == 0U || grids.compact == 0U || grids.pass2 == 0U) return LaunchFault::grids;
+    if (head.rows >= (1U << 30U)) return LaunchFault::rows;
+    return LaunchFault::none;
+}
+inline bool launch_args_valid(const PlaneView& plane, const screened_head::Bound& bound, const HeadSpec& head,
+                              const float* x, const std::uint8_t* scratch, unsigned capacity, const Grids& grids) noexcept {
+    return launch_args_fault(plane, bound, head, x, scratch, capacity, grids) == LaunchFault::none;
 }
 
 // Host result of the resident-screen build: the plane (to upload as three buffers), the bound, the scratch size.
@@ -331,7 +383,12 @@ inline device::LaunchGeometry lane_grid(const Launch& launch) {
 inline device::LaunchGeometry compact_grid(const Launch& launch) {
     return device::decode_geometry::row_groups(launch.grids.compact, launch.lanes, kCompactThreads);
 }
+// Packed candidate rows: one rescore warp per candidate row, kRescoreWaves warps per block (the packed pass-2 kernels'
+// launch bound on both backends). BF16 rows: the incumbent mapped R=1 body's own block.
+inline constexpr unsigned kPackedPass2Threads = screened_head_candidates::kRescoreWaves * 32U;
 inline device::LaunchGeometry pass2_grid(const Launch& launch) {
+    if (launch.head.candidates.format != screened_head_candidates::Format::none)
+        return device::decode_geometry::row_groups(launch.grids.pass2, launch.lanes, kPackedPass2Threads);
     return device::decode_geometry::mapped_dense(launch.grids.pass2, launch.lanes);
 }
 
@@ -341,11 +398,13 @@ constexpr bool pass1_lanes_valid(unsigned per_group, unsigned lanes) noexcept {
     return per_group != 0U && per_group <= cover && (per_group & (per_group - 1U)) == 0U;
 }
 
-inline bool launch_valid(const Launch& a) noexcept {
-    if (a.lanes == 0U || a.lanes > kMaxLanes || !pass1_lanes_valid(a.pass1_lanes, a.lanes)) return false;
-    if (a.lanes > 1U && (a.x_stride < a.head.width || a.x_stride % 4U != 0U)) return false;
-    return launch_args_valid(a.plane, a.bound, a.head, a.x, a.scratch, a.capacity, a.grids);
+inline LaunchFault launch_fault(const Launch& a) noexcept {
+    if (a.lanes == 0U || a.lanes > kMaxLanes) return LaunchFault::lanes;
+    if (!pass1_lanes_valid(a.pass1_lanes, a.lanes)) return LaunchFault::pass1_lanes;
+    if (a.lanes > 1U && (a.x_stride < a.head.width || a.x_stride % 4U != 0U)) return LaunchFault::x_stride;
+    return launch_args_fault(a.plane, a.bound, a.head, a.x, a.scratch, a.capacity, a.grids);
 }
+inline bool launch_valid(const Launch& a) noexcept { return launch_fault(a) == LaunchFault::none; }
 
 // Diagnostics of a finished enqueue (host copy of one lane's State): the candidate count pass 2 ran, or kAllRows-like
 // fallback (count > capacity: every row ran).

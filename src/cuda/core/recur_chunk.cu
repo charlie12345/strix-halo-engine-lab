@@ -501,7 +501,7 @@ __global__ void __launch_bounds__(128) chunk_norm_kernel(float* __restrict__ out
 
 std::size_t gdn_chunk_workspace_floats(const GdnDims& d, std::uint32_t rows) { return gc::workspace_floats(d.value_heads, rows); }
 
-cudaError_t gdn_chunk_delta(const GdnDims& d, const GdnLayer& layer, const GdnState& state, const GdnWindow& win, const float* z,
+cudaError_t gdn_chunk_delta(const GdnDims& d, const GdnLayer& layer, const GdnState& state, const GdnRowSpan& win, const float* z,
                             float* out, std::uint32_t rows, float eps, const std::uint32_t* parity_dev, const GdnChunkWork& w,
                             cudaStream_t stream) {
     if (d.key_dim != gc::kDim || d.value_dim != gc::kDim || rows == 0 || rows > 65535u || w.ws == nullptr ||

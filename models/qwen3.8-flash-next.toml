@@ -63,6 +63,18 @@ experts = 512
 top_k = 10
 norm_topk_probability = true
 
+# W4A4 expert activation recipe (strix/lowprec/a4_policy.hpp, contract moe-a4-policy-v1): [gate_up, down] pairs.
+# A FAST candidate until its gate v2 receipt (wave4 TICKET); EXACT never reads it. a8_layers keep the A8 class.
+[moe.a4_policy]
+rotation = [128, 128]
+group = [32, 32]
+weight = "mse_clip"
+smooth_gate_up = "off"
+smooth_down = "off"
+smooth_alpha = 0.5
+a8_layers = ["0:all", "47:all"]
+evidence = "tools/a4_quality/README.md"
+
 [ple]
 layer_1based = 2
 embed_dim = 2560
@@ -166,10 +178,33 @@ weights_pack = "Qwen3.8-Flash-Next-UD-Q4_K_XL-merged.turbo-q4g64-v1.lowbit-pack"
 version = 1
 default = "single"
 fallback = "single"
+order = ["prefill_with_active_decode", "concurrent"]
 
 [multi_device.forms.replica]
 ranks = 2
 objective = "throughput"
+
+[multi_device.forms.prefill_decode]
+ranks = 2
+wire = "reference"
+
+# Explicit experimental placement exposed for inspection pending the native adapter.
+[multi_device.forms.hybrid_ep_tp]
+ranks = 2
+components = ["moe"]
+expert_partition = "expert_ids"
+expert_schedule = "route-balanced"
+wire = "reference"
+
+# Candidate band for qualification. Requires the whole-model state binder and a winning receipt under load.
+[multi_device.regimes.prefill_with_active_decode]
+phase = "prefill"
+min_prompt_rows = 32768
+min_ready_requests = 2
+prefer = ["prefill_decode"]
+lever = "prefill-decode@1"
+measured = true
+enabled = false
 
 # Two or more requests ready at once (strix-serve --concurrency N, strix-router with N endpoints): each request runs on
 # one node with the single-node identity, so both nodes work instead of one. A single request keeps the default.
@@ -188,6 +223,48 @@ STRIX_PAIR_STAGE_MAP = "forms.layers.cut"
 STRIX_QWEN_PF_PIPE_CHUNK = "forms.layers.window_rows"
 STRIX_QWEN_PAIR_CHUNK_POLICY = "forms.layers.window_rows"
 
+# Prompt-state geometry shared by the layer-owned and whole-model placements.
+[pair]
+family = "qwen3.8-flash-next"
+rows_of = "N"
+world = 2
+block_rows = 64
+prefix_rows_invariant = false
+shared_once_default = false
+shared_once_source = "no shared pieces"
+state = [
+    { name = "qsa_kv", kind = 0, owner = "stage", extent = "rows", bytes = 2048, layers = 12, layer0 = 3, layer_stride = 4, row_div = 1, rows_less = 0, source = "src/hip_indexed_attention_launcher.hip:4384-4440" },
+    { name = "qsa_ik", kind = 1, owner = "stage", extent = "rows", bytes = 256, layers = 12, layer0 = 3, layer_stride = 4, row_div = 1, rows_less = 0, source = "apps/hip_prefix_state_cache.hpp:349-373" },
+    { name = "gdn_s_0", kind = 2, owner = "stage", extent = "fixed", bytes = 3145728, layers = 12, layer0 = 0, layer_stride = 4, row_div = 1, rows_less = 0, source = "src/hip_gdn_launcher.hip:1490-1508" },
+    { name = "gdn_s_1", kind = 2, owner = "stage", extent = "fixed", bytes = 3145728, layers = 12, layer0 = 1, layer_stride = 4, row_div = 1, rows_less = 0, source = "src/hip_gdn_launcher.hip:1490-1508" },
+    { name = "gdn_s_2", kind = 2, owner = "stage", extent = "fixed", bytes = 3145728, layers = 12, layer0 = 2, layer_stride = 4, row_div = 1, rows_less = 0, source = "src/hip_gdn_launcher.hip:1490-1508" },
+    { name = "gdn_conv_0", kind = 3, owner = "stage", extent = "fixed", bytes = 81920, layers = 12, layer0 = 0, layer_stride = 4, row_div = 1, rows_less = 0, source = "src/hip_gdn_launcher.hip:1217-1248" },
+    { name = "gdn_conv_1", kind = 3, owner = "stage", extent = "fixed", bytes = 81920, layers = 12, layer0 = 1, layer_stride = 4, row_div = 1, rows_less = 0, source = "src/hip_gdn_launcher.hip:1217-1248" },
+    { name = "gdn_conv_2", kind = 3, owner = "stage", extent = "fixed", bytes = 81920, layers = 12, layer0 = 2, layer_stride = 4, row_div = 1, rows_less = 0, source = "src/hip_gdn_launcher.hip:1217-1248" },
+    { name = "ple", kind = 4, owner = "stage", extent = "fixed", bytes = 184320, layers = 1, layer0 = 0, layer_stride = 1, row_div = 1, rows_less = 0, source = "src/hip_ple_launcher.hip:1066-1094" },
+    { name = "mtp_kv", kind = 5, owner = "stage", extent = "rows", bytes = 2048, layers = 1, layer0 = 0, layer_stride = 1, row_div = 1, rows_less = 1, source = "apps/hip_prefix_state_cache.hpp:317-331" },
+    { name = "mtp_ik", kind = 6, owner = "stage", extent = "rows", bytes = 256, layers = 1, layer0 = 0, layer_stride = 1, row_div = 1, rows_less = 1, source = "apps/hip_prefix_state_cache.hpp:317-331" },
+    { name = "mtp_held", kind = 7, owner = "stage", extent = "fixed", bytes = 20480, layers = 1, layer0 = 0, layer_stride = 1, row_div = 1, rows_less = 0, source = "apps/hip_prefix_state_cache.hpp:317-331" },
+    { name = "ngram_ids", kind = 8, owner = "stage", extent = "fixed", bytes = 8, layers = 1, layer0 = 0, layer_stride = 1, row_div = 1, rows_less = 0, source = "src/memory_plan.cpp:167-179" },
+    { name = "position", kind = 9, owner = "replica", extent = "fixed", bytes = 8, layers = 1, layer0 = 0, layer_stride = 1, row_div = 1, rows_less = 0, source = "src/memory_plan.cpp:167-179" },
+]
+
 # Catalogue engines whose levers --all-on may turn on for this model (docs/optimizations.json "all_on" rows).
 [catalogue]
 engines = ["qwen", "qwen3.8-flash-next", "qwen-rtx-moe"]
+
+[multi_device.partition]
+# Weight byte counts are derived from the selected tensor table.
+layers = 48
+width = 2560
+mixer_units = 24
+dense_units = 1
+experts = 512
+top_k = 10
+vocab_units = 248320
+join_bytes_per_row = 10240
+seam_bytes_per_row = 25616
+join = "gather"
+expert_join = "slots"
+reduce_reference_world = 0
+drafter = true

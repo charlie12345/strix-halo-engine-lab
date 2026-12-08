@@ -5,7 +5,7 @@
 #include "strix/model_content_hash.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/prefill_group.hpp"
-#include "strix/spec/arm_selector.hpp"
+#include "strix/spec/selector/arm_selector.hpp"
 #include "strix/spec/verify/row_rule.hpp"
 #include "gemma4/prefill/prefill.hpp"
 

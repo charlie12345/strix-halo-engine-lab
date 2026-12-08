@@ -27,13 +27,24 @@ std::uint64_t row_bytes(Format f, std::uint64_t width) {
             // One scale byte per block. NVFP4 outer scales belong to the tensor or expert.
             return width / info.block_elements * (info.block_bytes + 1U);
         }
-        case Format::none: break;
+        default: break;
     }
     throw std::invalid_argument("stage graph: operand without a format");
 }
 
+std::vector<Visit> visits(const StageGraph& g) {
+    if (!g.visits.empty()) return g.visits;
+    std::vector<Visit> out;
+    out.reserve(g.layers.size());
+    for (std::size_t l = 0; l < g.layers.size(); ++l) out.push_back({static_cast<std::uint32_t>(l), 0U, g.layers[l]});
+    return out;
+}
+
 bool active(const StageGraph& g, const StageDecl& s, std::int32_t layer, std::uint32_t slot) {
-    const Traits t = layer < 0 ? Traits{0} : g.layers.at(static_cast<std::size_t>(layer));
+    return active(g, s, layer < 0 ? Traits{0} : g.layers.at(static_cast<std::size_t>(layer)), slot);
+}
+
+bool active(const StageGraph& g, const StageDecl& s, Traits t, std::uint32_t slot) {
     if ((t & s.when_all) != s.when_all || (t & s.when_none) != 0U) return false;
     switch (s.pos) {
         case Pos::any: return true;
@@ -58,15 +69,18 @@ Format format_of(const StageGraph& g, std::string_view tensor, std::int32_t laye
 
 std::vector<Instance> instances(const StageGraph& g, std::uint32_t slot) {
     std::vector<Instance> out;
-    const auto add = [&](std::span<const StageDecl> table, std::int32_t layer) {
+    const auto add = [&](std::span<const StageDecl> table, std::int32_t layer, Traits traits, std::uint32_t pass) {
         for (const auto& s : table) {
-            if (!active(g, s, layer, slot)) continue;
-            out.push_back({&s, layer, s.operand.tensor.empty() ? Format::none : format_of(g, s.operand.tensor, layer)});
+            if (!active(g, s, traits, slot)) continue;
+            out.push_back({&s, layer, s.operand.tensor.empty() ? Format::none : format_of(g, s.operand.tensor, layer), pass});
         }
     };
-    add(g.before, -1);
-    for (std::size_t l = 0; l < g.layers.size(); ++l) add(g.layer, static_cast<std::int32_t>(l));
-    add(g.after, -1);
+    add(g.before, -1, 0U, 0U);
+    for (const auto& v : visits(g)) {
+        if (v.layer >= g.layers.size()) throw std::invalid_argument("stage graph: visit names a layer past the trunk");
+        add(g.layer, static_cast<std::int32_t>(v.layer), v.traits, v.pass);
+    }
+    add(g.after, -1, 0U, 0U);
     return out;
 }
 
@@ -115,12 +129,13 @@ void check_table(const StageGraph& g, std::span<const StageDecl> table, bool tru
         bool live = !trunk;
         if (!trunk && (s.when_all != 0U || s.when_none != 0U))
             throw std::invalid_argument("stage graph: edge stage with a layer guard: " + id);
-        for (std::size_t l = 0; trunk && l < g.layers.size(); ++l) {
-            const Traits t = g.layers[l];
+        for (const auto& v : trunk ? visits(g) : std::vector<Visit>{}) {
+            if (v.layer >= g.layers.size()) throw std::invalid_argument("stage graph: visit names a layer past the trunk");
+            const Traits t = v.traits;
             if ((t & s.when_all) != s.when_all || (t & s.when_none) != 0U) continue;
             live = true;
             if (!s.operand.tensor.empty())
-                (void)row_bytes(format_of(g, s.operand.tensor, static_cast<std::int32_t>(l)), s.operand.cols);
+                (void)row_bytes(format_of(g, s.operand.tensor, static_cast<std::int32_t>(v.layer)), s.operand.cols);
         }
         if (!trunk && !s.operand.tensor.empty()) (void)row_bytes(format_of(g, s.operand.tensor, -1), s.operand.cols);
         if (!live) throw std::invalid_argument("stage graph: stage active on no layer: " + id);

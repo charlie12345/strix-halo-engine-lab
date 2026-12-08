@@ -5,6 +5,7 @@
 #include "moe_core/decode.hpp"
 // GLM-5.3-Flash decode MoE (identity and launch structure: glm_moe.hpp).
 #include "glm/moe/glm_moe.hpp"
+#include "strix/levers.hpp"
 
 #include "glm/common/glm_math.hpp"
 #include "glm/moe/glm_trellis_device.hpp"
@@ -50,7 +51,7 @@ constexpr std::size_t kOffPart = kOffY + align256(std::size_t{kMaxPairs} * kHidd
 constexpr std::size_t kOffLogits = kOffPart + align256(std::size_t{kMaxPairs} * 2 * kGateSplits * kInter * 4);
 constexpr std::size_t kOffCount = kOffLogits + align256(std::size_t{kMaxRows} * kExperts * 4);
 constexpr unsigned kCounters = kMaxSlots * kInterBlocks + kDnGroups + 1;
-namespace grouped = strix::moe_core::grouped_decode;
+namespace grouped = strix::moe_core::expert_batch_decode;
 using RouteTable = grouped::CompactStorage<kMaxRows * kTopE>;
 constexpr std::size_t kOffRouteTable = kOffCount + align256(std::size_t{kCounters} * 4);
 constexpr std::size_t kMoeBytes = kOffRouteTable + align256(sizeof(RouteTable));
@@ -750,7 +751,7 @@ Args make_args(const MoeView& v, bool router) {
 // R8 (1199 vs 1221); SG4 / SG8 never fastest. STRIX_GLM_MOE_SG overrides for every row count.
 unsigned split_group(unsigned max_rows) {
     static const unsigned forced = [] {
-        const char* s = std::getenv("STRIX_GLM_MOE_SG");
+        const char* s = ::strix::levers::raw("STRIX_GLM_MOE_SG");
         const unsigned v = s != nullptr && *s != '\0' ? static_cast<unsigned>(std::stoul(s)) : 0U;
         if (v != 0 && v != 1 && v != 2 && v != 4 && v != 8) throw std::invalid_argument("STRIX_GLM_MOE_SG must be 1, 2, 4 or 8");
         return v;
@@ -878,7 +879,7 @@ void enqueue_moe_pipe(const MoeView& v, hipStream_t stream, hipEvent_t* marks) {
 void enqueue_experts_pipe(const MoeView& v, hipStream_t stream, hipEvent_t* marks) { launch<true>(v, false, stream, marks); }
 bool pipe_enabled() {
     static const bool enabled = [] {
-        const char* v = std::getenv("STRIX_GLM_MOE_PIPE");
+        const char* v = ::strix::levers::raw("STRIX_GLM_MOE_PIPE");
         return v != nullptr && std::string(v) == "1";
     }();
     return enabled;

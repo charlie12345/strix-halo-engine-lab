@@ -1,4 +1,4 @@
-#include "strix/speculation_sampling.hpp"
+#include "strix/spec/verify/speculation_sampling.hpp"
 
 #include <algorithm>
 #include <array>

@@ -7,6 +7,14 @@
 
 namespace strix::ops::rope {
 
+// Rotation of one component with the caller's FP contraction mode. The
+// upper component keeps its sine product first in the sum.
+template <bool Upper>
+__device__ __forceinline__ float rotate_half_native(float value, float peer, float cosine, float sine) {
+    if constexpr (Upper) return peer * sine + value * cosine;
+    else return value * cosine - peer * sine;
+}
+
 template <Round R>
 __global__ __launch_bounds__(256) void rope_kernel(View v) {
     const unsigned index = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
@@ -18,8 +26,8 @@ __global__ __launch_bounds__(256) void rope_kernel(View v) {
     const float2 ab = *reinterpret_cast<const float2*>(x + 2 * p);
     float2 y;
     if constexpr (R == Round::none) {
-        y.x = ab.x * c - ab.y * s;
-        y.y = ab.x * s + ab.y * c;
+        y.x = rotate_half_native<false>(ab.x, ab.y, c, s);
+        y.y = rotate_half_native<true>(ab.y, ab.x, c, s);
     } else {
         y = ab;
         rotate_bf16_pair(y.x, y.y, c, s);

@@ -29,6 +29,10 @@ public:
         (void)send_verified(link_, header, bytes, link_chunk_bytes);
     }
 
+    // A send does not wait for the peer's acknowledgement (the transport verifies delivery), so a second payload may
+    // be sent while the peer's reply to the first is still unread (the cross-cohort rotation of strix/pair/lane_overlap.hpp).
+    [[nodiscard]] bool one_way() const noexcept { return verifies_delivery_; }
+
     void receive(std::span<std::byte> bytes) {
         if (verifies_delivery_) {
             receive_chunked(link_, bytes);
@@ -62,6 +66,16 @@ public:
         }
     }
 
+    // A lone prompt piece that a stage runs unit by unit over its layer range (prompt windows): `run` moves each unit's
+    // rows itself through send / receive (in unit order: the first stage sends after a unit, the head stage receives
+    // before it), so the head stage's unit k overlaps the first stage's unit k + 1 on a one-way link. The packed picks
+    // then return as in forward().
+    template <class Run>
+    void forward_units(bool head, std::span<std::uint32_t> picks, Run&& run) {
+        run();
+        if (!head) receive(std::as_writable_bytes(picks));
+        else send(std::as_bytes(picks));
+    }
     template <class Read>
     void read_scores(bool head, std::span<float> scores, Read&& read) {
         if (head) {

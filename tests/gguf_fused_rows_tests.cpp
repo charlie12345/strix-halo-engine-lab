@@ -4,6 +4,7 @@
 #include "strix/qwen_fused_rows.hpp"
 #include "strix/qwen_weight_packs.hpp"
 
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -261,6 +262,25 @@ int main() {
                   strix::qwen_packs::qwen4_turbo_pack_id == strix::qwen_packs::qwen4_g5_pack_id &&
                   g5_pack.pack->arithmetic == "turbo:qwen4-udplus-native-v1" && strix::qwen_packs::turbo_class(*g5_pack.pack),
               "G5 inventory (Q5_K gate/up everywhere) admitted as the Qwen4 TURBO pack");
+        auto quality = g5.info;
+        for (auto& tensor : quality.tensors) {
+            if (tensor.ggml_type == f32) continue;
+            const bool hc = tensor.name.starts_with("output_hc_") ||
+                            tensor.name.find(".hc_attn_") != std::string::npos ||
+                            tensor.name.find(".hc_ffn_") != std::string::npos;
+            tensor.ggml_type = hc ? bf16 : q8_0;
+        }
+        auto hc_norm = quality.tensors.front();
+        hc_norm.name = "blk.0.hc_attn_norm.weight";
+        hc_norm.ggml_type = f32;
+        quality.tensors.push_back(hc_norm);
+        const auto quality_pack = strix::qwen_packs::admit_qwen4_pack(quality);
+        check(quality_pack.pack && quality_pack.pack->id == strix::qwen_packs::qwen4_q8hc_pack_id,
+              "Q8 PLE and BF16 HC identify the Qwen4 Q8HC pack");
+        for (auto& tensor : quality.tensors)
+            if (tensor.name == "output_hc_down.weight") tensor.ggml_type = q8_0;
+        check(!strix::qwen_packs::admit_qwen4_pack(quality).pack, "Q8HC refuses quantized HC projections");
+
         auto g5_one_q4 = g5;  // a single Q4_K gate/up block is UD+5, never G5
         for (auto& t : g5_one_q4.info.tensors)
             if (t.name == "blk.0.ffn_gate_exps.weight" || t.name == "blk.0.ffn_up_exps.weight") t.ggml_type = q4_k;
@@ -280,6 +300,108 @@ int main() {
         for (auto& t : exact.info.tensors)
             if (t.name.find("_exps") != std::string::npos) t.ggml_type = q8_0;
         check(!strix::qwen_packs::admit_qwen4_pack(exact.info).pack, "Q8_0 experts: no TURBO-class label");
+        auto h32 = udp;
+        constexpr auto rotated = strix::moe_core::h32::gguf_type;
+        for (auto& t : h32.info.tensors)
+            if (t.name.ends_with("_exps.weight")) t.ggml_type = rotated;
+        const auto geom = strix::gguf::tensor_type_geometry(rotated);
+        check(geom && geom->block_elements == 32 && geom->block_bytes == 18, "H32 IQ4_NL wire geometry");
+        const auto h32_pack = strix::qwen_packs::admit_qwen4_pack(h32.info);
+        check(h32_pack.pack && h32_pack.pack->id == strix::qwen_packs::qwen4_h32_pack_id &&
+              strix::qwen_packs::turbo_class(*h32_pack.pack), "H32 experts use the explicit TURBO pack identity");
+        strix::qwen_packs::require_qwen4_h32_pack(h32.info, true);
+        const auto refuses_h32 = [](const auto& info, bool fast_or_turbo) {
+            try { strix::qwen_packs::require_qwen4_h32_pack(info, fast_or_turbo); }
+            catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        check(refuses_h32(h32.info, false), "HIP H32 pack requires FAST or TURBO");
+        namespace basis = strix::moe_core::h32;
+        namespace packs = strix::qwen_packs;
+        check(!packs::admit_cuda_h32(h32.info).pack, "CUDA requires the H32 version marker");
+        Builder cuda_h32;
+        cuda_h32.info.metadata = {h32.info.metadata.front(), u("qwen4exp.block_count", 1),
+            u("qwen4exp.embedding_length", 96), u("qwen4exp.expert_feed_forward_length", 64),
+            u("qwen4exp.expert_count", 2)};
+        MetadataEntry marker;
+        marker.key = basis::metadata_key;
+        marker.type = strix::gguf::ValueType::string;
+        marker.string_value = basis::version;
+        cuda_h32.info.metadata.push_back(marker);
+        const auto add_expert = [&](const char* name, unsigned k, unsigned n) {
+            cuda_h32.add(name, rotated, k, n * 2U);
+            cuda_h32.info.tensors.back().dimensions = {k, n, 2};
+        };
+        add_expert("blk.0.ffn_gate_exps.weight", 96, 64);
+        add_expert("blk.0.ffn_up_exps.weight", 96, 64);
+        add_expert("blk.0.ffn_down_exps.weight", 64, 96);
+        cuda_h32.add("per_layer_token_embd.weight", packs::t::bf16, 32, 2);
+        cuda_h32.add("token_embd.weight", q8_0, 96, 2);
+        cuda_h32.add("output.weight", q8_0, 96, 2);
+        check(row_bytes(rotated, 96) == 54, "CUDA H32 K96 uses three 18-byte blocks");
+        const auto accept_cuda = [&](const FileInfo& info) { return packs::admit_file(info, basis::version).pack; };
+        check(accept_cuda(cuda_h32.info) && accept_cuda(cuda_h32.info)->id == packs::qwen4_h32_pack_id,
+              "CUDA admits the versioned H32 pack");
+        check(!packs::admit_file(cuda_h32.info).pack, "the incumbent CUDA/EXACT reader rejects type 201");
+        for (const auto ple_type : {packs::t::bf16, packs::t::iq4_nl, packs::t::q5_1}) {
+            auto ple_info = cuda_h32.info;
+            ple_info.tensors[3].ggml_type = ple_type;
+            check(accept_cuda(ple_info) != nullptr, "H32 keeps an admitted PLE type");
+        }
+        auto bad = cuda_h32.info;
+        bad.metadata.back().string_value = "h32-iq4-nl-v2";
+        check(!accept_cuda(bad), "CUDA refuses an unknown H32 version");
+        bad = cuda_h32.info;
+        bad.tensors[2].dimensions[0] = 33;
+        check(!accept_cuda(bad), "CUDA refuses a partial K32 group");
+        bad = cuda_h32.info;
+        bad.tensors[2].dimensions.pop_back();
+        check(!accept_cuda(bad), "CUDA refuses the wrong expert tensor rank");
+        bad = cuda_h32.info;
+        bad.tensors.erase(bad.tensors.begin() + 2);
+        check(!accept_cuda(bad), "CUDA refuses a missing down projection");
+        bad = cuda_h32.info;
+        bad.tensors[1].ggml_type = iq4_nl;
+        check(!accept_cuda(bad), "CUDA refuses a mixed expert basis");
+
+        for (unsigned block = 0; block < 3; ++block) {
+            float values[basis::width]{}, original[basis::width]{};
+            for (unsigned j = 0; j < basis::width; ++j)
+                values[j] = original[j] = static_cast<float>(static_cast<int>(j * 3U + block) % 17 - 8);
+            basis::butterfly_fragment(values, 0, [](float value, unsigned) { return value; });
+            for (unsigned out = 0; out < basis::width; ++out) {
+                float sum = 0.0F;
+                for (unsigned j = 0; j < basis::width; ++j) {
+                    const bool minus = ((0x6a09e667U >> j) ^ static_cast<unsigned>(std::popcount(j & out))) & 1U;
+                    sum += minus ? -original[j] : original[j];
+                }
+                check(values[out] == sum * basis::norm, "H32 signed butterfly matches the Sylvester matrix");
+            }
+            // Emulate the CUDA eight-lane exchange with an independent
+            // direct evaluation of each requested peer at the previous stage.
+            for (unsigned lane = 0; lane < 8; ++lane) {
+                float fragment[4]{};
+                for (unsigned j = 0; j < 4; ++j) fragment[j] = original[4U * lane + j];
+                unsigned calls = 0;
+                basis::butterfly_fragment(fragment, 4U * lane, [&](float, unsigned stride) {
+                    const unsigned span = stride * 4U;
+                    const unsigned peer = 4U * (lane ^ stride) + calls++ % 4U;
+                    const unsigned base = peer - peer % span;
+                    float sum = 0.0F;
+                    for (unsigned j = 0; j < span; ++j) {
+                        const bool minus = ((0x6a09e667U >> (base + j)) ^
+                            static_cast<unsigned>(std::popcount(j & (peer % span)))) & 1U;
+                        sum += minus ? -original[base + j] : original[base + j];
+                    }
+                    return sum;
+                });
+                for (unsigned j = 0; j < 4; ++j)
+                    check(fragment[j] == values[4U * lane + j], "H32 CUDA fragment traversal covers all signs and groups");
+            }
+        }
+        for (auto& t : h32.info.tensors)
+            if (t.name == "blk.0.ffn_up_exps.weight") t.ggml_type = q8_0;
+        check(refuses_h32(h32.info, true), "H32 mixed basis is refused");
         auto ple = udp;  // an IQ4_NL PLE table with Q8_0 embedding/head is neither UD nor UD+5
         for (auto& t : ple.info.tensors)
             if (t.name == "per_layer_token_embd.weight") t.ggml_type = iq4_nl;
@@ -294,6 +416,191 @@ int main() {
               "UD+5 refused without its PLE table");
         check(!without("_exps").pack, "UD+5 refused without routed experts (an all-Q8_0 file of another model)");
         check(!without("token_embd.weight").pack, "UD+5 refused without the embedding (token_embd also covers the PLE name)");
+        // G5 with the two PLE projections Q8_0 and the projection label: the census still names G5 (TURBO class), the
+        // label is read apart and admitted.
+        auto g5_ple = g5;
+        g5_ple.add("blk.1.ple_key.weight", q8_0, 2048, 1024);
+        g5_ple.add("blk.1.ple_value.weight", q8_0, 2048, 256);
+        MetadataEntry label;
+        label.key = std::string(strix::qwen_packs::qwen4_ple_projection_key);
+        label.type = strix::gguf::ValueType::string;
+        label.string_value = std::string(strix::qwen_packs::qwen4_ple_proj_q8_label);
+        g5_ple.info.metadata.push_back(label);
+        const auto g5_ple_pack = strix::qwen_packs::admit_qwen4_pack(g5_ple.info);
+        const auto g5_ple_label = strix::qwen_packs::read_ple_projection_label(g5_ple.info);
+        check(g5_ple_pack.pack == g5_pack.pack && g5_ple_label.refusal.empty() && g5_ple_label.pairs == 1,
+              "G5 + Q8_0 PLE projections: census G5, label admitted apart");
+    }
+    {  // Qwen4 PLE projection label (convert.py --ple-proj-q8): shared reader, tier rule, receipt, census kept apart.
+        namespace qp = strix::qwen_packs;
+        constexpr std::uint32_t bf16 = 30, iq4_nl = 20;
+        const auto label_entry = [](std::string value) {
+            MetadataEntry e;
+            e.key = std::string(qp::qwen4_ple_projection_key);
+            e.type = strix::gguf::ValueType::string;
+            e.string_value = std::move(value);
+            return e;
+        };
+        // Two PLE blocks and the PLE table; `projections` and `table` are their storage types. One input width (2048);
+        // the key projection's rows are the expanded width (4 x 256), the value projection's the hidden width (256).
+        const auto ple_file = [&](std::uint32_t projections, std::uint32_t table) {
+            auto b = qwen4_geometry();
+            b.add("per_layer_token_embd.weight", table, 256, 64);
+            for (const char* block : {"blk.0.", "blk.4."}) {
+                b.add(std::string(block) + "ple_key.weight", projections, 2048, 1024);
+                b.add(std::string(block) + "ple_value.weight", projections, 2048, 256);
+            }
+            return b;
+        };
+        const qp::PleProjectionRequest turbo{true, false}, fast{false, false}, preset{true, true};
+
+        // Existing files: no key, nothing read, every profile admitted (Q8_0 table or Q8_0 projections alike).
+        for (const auto projections : {bf16, q8_0}) {
+            const auto plain = ple_file(projections, q8_0);
+            const auto label = qp::read_ple_projection_label(plain.info);
+            check(!label.labelled && label.refusal.empty() && qp::ple_projection_refusal(label, fast).empty(),
+                  "an unlabelled file keeps its admission on every profile");
+        }
+        // The candidate: both projections Q8_0 in every block.
+        auto candidate = ple_file(q8_0, iq4_nl);
+        candidate.info.metadata.push_back(label_entry(std::string(qp::qwen4_ple_proj_q8_label)));
+        const auto admitted = qp::read_ple_projection_label(candidate.info);
+        check(admitted.labelled && admitted.refusal.empty() && admitted.pairs == 2, "the Q8_0 projection label is read");
+        check(qp::ple_projection_refusal(admitted, turbo).empty(), "TURBO with an explicit path admits the label");
+        check(qp::ple_projection_refusal(admitted, fast).find("--profile turbo") != std::string::npos,
+              "the label refuses a non-TURBO profile");
+        check(qp::ple_projection_refusal(admitted, preset).find("explicit model path") != std::string::npos,
+              "the label refuses a preset-substituted model path");
+        check(qp::ple_projection_refusal(admitted, {false, true}).find("--profile turbo") != std::string::npos,
+              "the profile rule is reported first");
+        check(admitted.line() == "ple-projection-pack: turbo:qwen4-ple-proj-q8-v1 q8_0 pairs 2 (candidate)",
+              "the receipt line names label, type and pair count");
+        // The pack census stays the census of the tensor types: an admitted label changes neither admission.
+        const auto unlabelled = ple_file(q8_0, iq4_nl);
+        const auto family_labelled = qp::admit_file(candidate.info), family_plain = qp::admit_file(unlabelled.info);
+        check(family_labelled.pack == family_plain.pack && family_labelled.reason == family_plain.reason &&
+                  family_labelled.fingerprint == family_plain.fingerprint,
+              "an admitted label leaves the shared family admission to the tensor types");
+        const auto qwen4_labelled = qp::admit_qwen4_pack(candidate.info), qwen4_plain = qp::admit_qwen4_pack(unlabelled.info);
+        check(qwen4_labelled.pack == qwen4_plain.pack && qwen4_labelled.reason == qwen4_plain.reason,
+              "the Qwen4 pack census ignores the label");
+
+        // A Q8_0 PLE table with BF16 projections is not the Q8_0 projection pack.
+        auto table_only = ple_file(bf16, q8_0);
+        table_only.info.metadata.push_back(label_entry(std::string(qp::qwen4_ple_proj_q8_label)));
+        const auto confused = qp::read_ple_projection_label(table_only.info);
+        check(confused.refusal.find("ple_key.weight in Q8_0") != std::string::npos &&
+                  !qp::ple_projection_refusal(confused, turbo).empty(),
+              "a Q8_0 PLE table does not stand for Q8_0 projections");
+        check(!qp::admit_file(table_only.info).pack, "the shared admission refuses a label its tensors do not hold");
+
+        // Unknown and malformed labels are refused on every profile and by the shared admission.
+        auto unknown = ple_file(q8_0, iq4_nl);
+        unknown.info.metadata.push_back(label_entry("turbo:qwen4-ple-proj-q4-v9"));
+        const auto unknown_label = qp::read_ple_projection_label(unknown.info);
+        check(unknown_label.refusal.find("unknown Qwen4 PLE projection pack") != std::string::npos &&
+                  qp::ple_projection_refusal(unknown_label, turbo) == unknown_label.refusal,
+              "an unknown label is refused even under TURBO");
+        const auto unknown_admission = qp::admit_file(unknown.info);
+        check(!unknown_admission.pack && unknown_admission.reason == unknown_label.refusal,
+              "the shared admission refuses an unknown label");
+        auto numeric = ple_file(q8_0, iq4_nl);
+        numeric.info.metadata.push_back(u(std::string(qp::qwen4_ple_projection_key), 1));
+        check(qp::read_ple_projection_label(numeric.info).refusal.find("not a string") != std::string::npos,
+              "a non-string label is refused");
+
+        // Half-converted or mixed files.
+        auto half = ple_file(q8_0, iq4_nl);
+        half.info.metadata.push_back(label_entry(std::string(qp::qwen4_ple_proj_q8_label)));
+        std::erase_if(half.info.tensors, [](const auto& t) { return t.name == "blk.4.ple_value.weight"; });
+        check(qp::read_ple_projection_label(half.info).refusal.find("both PLE projections of blk.4") != std::string::npos,
+              "a block missing one projection is refused");
+        auto mixed = ple_file(q8_0, iq4_nl);
+        mixed.info.metadata.push_back(label_entry(std::string(qp::qwen4_ple_proj_q8_label)));
+        for (auto& t : mixed.info.tensors)
+            if (t.name == "blk.0.ple_value.weight") t.ggml_type = bf16;
+        check(!qp::read_ple_projection_label(mixed.info).refusal.empty(), "a mixed Q8_0/BF16 pair is refused");
+        auto widths = ple_file(q8_0, iq4_nl);
+        widths.info.metadata.push_back(label_entry(std::string(qp::qwen4_ple_proj_q8_label)));
+        for (auto& t : widths.info.tensors)
+            if (t.name == "blk.4.ple_value.weight") t.dimensions[0] = 1024;
+        check(qp::read_ple_projection_label(widths.info).refusal.find("one input width") != std::string::npos,
+              "projections of one block with different input widths are refused");
+        auto ragged = ple_file(q8_0, iq4_nl);
+        ragged.info.metadata.push_back(label_entry(std::string(qp::qwen4_ple_proj_q8_label)));
+        for (auto& t : ragged.info.tensors)
+            if (t.name.find(".ple_") != std::string::npos && t.name.ends_with("_key.weight")) t.dimensions = {2050, 1024};
+        check(qp::read_ple_projection_label(ragged.info).refusal.find("multiple of 32") != std::string::npos,
+              "an input width that is not whole Q8_0 blocks is refused");
+        auto flat = ple_file(q8_0, iq4_nl);
+        flat.info.metadata.push_back(label_entry(std::string(qp::qwen4_ple_proj_q8_label)));
+        for (auto& t : flat.info.tensors)
+            if (t.name == "blk.0.ple_key.weight") t.dimensions = {2048};
+        check(!qp::read_ple_projection_label(flat.info).refusal.empty(), "a projection that is not 2-D is refused");
+        auto none = qwen4_geometry();
+        none.info.metadata.push_back(label_entry(std::string(qp::qwen4_ple_proj_q8_label)));
+        check(qp::read_ple_projection_label(none.info).refusal.find("requires the PLE key/value projections") !=
+                  std::string::npos,
+              "a label without projections is refused");
+    }
+    {
+        namespace packs = strix::qwen_packs;
+        using packs::t::bf16;
+        using packs::t::q4_k;
+        using packs::t::q5_1;
+        using packs::t::q6_k;
+        auto b = qwen4_geometry();
+        b.info.tensors.clear();
+        b.info.metadata.push_back(u("qwen4exp.embedding_length", 2048));
+        b.info.metadata.push_back(u("qwen4exp.block_count", 40));
+        b.info.metadata.push_back(u("qwen4exp.nextn_predict_layers", 0));
+        b.add("blk.0.ffn_gate_exps.weight", q4_k, 2048, 512);
+        b.add("blk.0.ffn_up_exps.weight", q4_k, 2048, 512);
+        b.add("blk.0.ffn_down_exps.weight", q4_k, 512, 2048);
+        b.add("blk.0.hc_attn_inject.weight", q6_k, 8192, 4);
+        b.add("blk.0.hc_ffn_up.weight", q6_k, 256, 8192);
+        b.add("blk.0.hc_ffn_norm.weight", f32, 8192, 1);
+        b.add("blk.0.ssm_alpha.weight", q8_0, 2048, 32);
+        b.add("blk.0.ssm_a", f32, 32, 1);
+        b.add("blk.1.ple_value.weight", bf16, 2048, 2048);
+        b.add("blk.3.attn_output.weight", q6_k, 4096, 2048);
+        b.add("blk.3.indexer.q_proj.weight", bf16, 2048, 512);
+        b.add("blk.3.indexer.q_norm.weight", f32, 128, 1);
+        b.add("output_hc_down.weight", q6_k, 8192, 256);
+        b.add("output_hc_up.weight", q6_k, 256, 8192);
+        b.add("per_layer_token_embd.weight", q5_1, 128, 8);
+        b.add("token_embd.weight", q8_0, 2048, 8);
+        b.add("output.weight", q8_0, 2048, 8);
+        check(!packs::admit_qwen4_pack(b.info).pack, "an untagged pattern cannot claim the mixpack");
+        MetadataEntry marker;
+        marker.key = packs::qwen4_mixpack_key;
+        marker.type = strix::gguf::ValueType::string;
+        marker.string_value = packs::qwen4_mixpack_id;
+        b.info.metadata.push_back(marker);
+        const auto candidate = packs::admit_qwen4_pack(b.info);
+        check(candidate.pack == &packs::qwen4_mixpack && packs::turbo_class(*candidate.pack),
+              "tagged 4/6/8-bit target is explicitly TURBO-class");
+        check(candidate.tensors_by_type.at(q4_k) == 3 && candidate.tensors_by_type.at(q6_k) == 5,
+              "mixed inventory counts separate the 4- and 6-bit classes");
+        check(!packs::admit_file(b.info).pack, "CUDA must not silently transcode the HIP candidate");
+        const auto wrong_type = [&](std::string_view name, std::uint32_t type) {
+            auto bad = b.info;
+            for (auto& tensor : bad.tensors)
+                if (tensor.name == name) tensor.ggml_type = type;
+            return packs::admit_qwen4_pack(bad);
+        };
+        check(!wrong_type("blk.0.ffn_up_exps.weight", q5_k).pack, "mismatched expert pair refused");
+        check(!wrong_type("blk.3.attn_output.weight", q8_0).pack, "Q8 attention inside a tagged pack refused");
+        check(!wrong_type("output_hc_down.weight", q8_0).pack, "Q8 output mixer inside a tagged pack refused");
+        check(!wrong_type("output.weight", q6_k).pack, "Q6 LM head inside a tagged pack refused");
+        auto wrong_model = b.info;
+        wrong_model.metadata[5].unsigned_value = 4096;
+        check(!packs::admit_qwen4_pack(wrong_model).pack, "wrong target shape refused");
+        auto missing_output_mix = b.info;
+        std::erase_if(missing_output_mix.tensors, [](const auto& t) { return t.name == "output_hc_up.weight"; });
+        check(!packs::admit_qwen4_pack(missing_output_mix).pack, "missing Q6 mixer refused");
+        b.info.metadata.back().string_value = "other";
+        check(!packs::admit_qwen4_pack(b.info).pack, "unknown marker cannot fall through to a legacy pack");
     }
     if (failures != 0) {
         std::fprintf(stderr, "gguf fused rows tests: %d failure(s)\n", failures);

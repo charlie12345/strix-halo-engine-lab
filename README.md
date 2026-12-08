@@ -29,6 +29,8 @@ They use shared plans and model-declared settings. The default preserves each mo
 native depth, including Inkling 2 Mini's trained loop.
 [Q-gate](docs/quality/q-gate.md) evaluates explicit quality modes against paired controls.
 
+The [Qwen4 GGUF converter](tools/qwen4/convert.py) builds a target and can emit a separate MTP sidecar.
+
 ## Results
 
 The Strix Halo measurements use Ryzen AI Max+ 395 nodes with Radeon 8060S graphics, 128 GB per node and

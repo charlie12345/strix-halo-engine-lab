@@ -49,24 +49,24 @@ QQ_HD Geometry geometry(std::uint32_t t) {
 namespace detail {
 
 static constexpr std::uint64_t iq2s_grid_h[1024] = {
-#include "strix/qwen_iq2_s_grid.inc"
+#include "strix/ggml_iq2_s_grid.inc"
 };
 static constexpr std::uint32_t iq3xxs_grid_h[256] = {
-#include "strix/qwen_iq3_xxs_grid.inc"
+#include "strix/ggml_iq3_xxs_grid.inc"
 };
 static constexpr std::uint32_t iq3s_grid_h[512] = {
-#include "strix/qwen_iq3_s_grid.inc"
+#include "strix/ggml_iq3_s_grid.inc"
 };
 static constexpr std::int8_t kvalues_iq4nl_h[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 #ifdef __CUDACC__
 static __device__ const std::uint64_t iq2s_grid_d[1024] = {
-#include "strix/qwen_iq2_s_grid.inc"
+#include "strix/ggml_iq2_s_grid.inc"
 };
 static __device__ const std::uint32_t iq3xxs_grid_d[256] = {
-#include "strix/qwen_iq3_xxs_grid.inc"
+#include "strix/ggml_iq3_xxs_grid.inc"
 };
 static __device__ const std::uint32_t iq3s_grid_d[512] = {
-#include "strix/qwen_iq3_s_grid.inc"
+#include "strix/ggml_iq3_s_grid.inc"
 };
 static __device__ const std::int8_t kvalues_iq4nl_d[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 #endif

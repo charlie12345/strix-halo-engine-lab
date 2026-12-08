@@ -1,3 +1,4 @@
+#include "strix/levers.hpp"
 #include "strix/host_phase_timing.hpp"
 #include <cstdlib>
 #include <cstdio>
@@ -259,7 +260,7 @@ namespace {
 struct WindowHostTiming {
     double admit = 0, preflight = 0, plan = 0, launch = 0, complete = 0; std::uint64_t windows = 0;
     double known_admit = 0, known_preflight = 0, known_plan = 0; std::uint64_t known = 0;
-    bool enabled = std::getenv("STRIX_WINDOW_TIMING") != nullptr;
+    bool enabled = ::strix::levers::raw("STRIX_WINDOW_TIMING") != nullptr;
     ~WindowHostTiming() {
         if (enabled && windows)
             std::fprintf(stderr, "window host timing: %llu windows, per window ms: admit %.3f preflight %.3f plan %.3f launch %.3f complete %.3f\n",
@@ -293,6 +294,8 @@ struct KnownWindowRun::State {
     std::vector<ExecutionRuntimeResources> resources;
     std::vector<EagerExecutionRequest> requests;
     std::vector<std::vector<ExecutionDispatchContext>> contexts;
+    // One router-to-shared-expert gate record per row (STRIX_ROUTER_SHARED_GATE), cleared every cycle.
+    std::vector<ExecutionSharedGate> shared_gates;
     std::vector<const KnownWindowR2Entry*> selected;
     std::vector<const KnownWindowRowsEntry*> selected_rows;
     const void* binding_preflight_key = nullptr;
@@ -322,7 +325,7 @@ struct KnownWindowRun::State {
         // contract. Check rebinding too; contexts retain pointers into this State.
         const auto bindings = [](const ExecutionRuntimeResources& v) {
             return std::tie(v.scratch, v.model_manifest, v.model_weights, v.tensor_access,
-                v.session_state_layout, v.session_state_memory, v.ple_lookup, v.ple_hash_contract,
+                v.session_state_layout, v.session_state_memory, v.ple_embedding_lookup, v.ple_history_hash_contract,
                 v.ple_prefetch, v.distributed_stage, v.qsa_committed_pool, v.qsa_pool_speculative);
         };
         return admitted && &window == &w && &serial == &s && &serial_resources == &r &&
@@ -514,6 +517,7 @@ KnownWindowRun::KnownWindowRun(
     if (!reuse) {
         contexts.resize(steps);
         for (auto& step_rows : contexts) step_rows.resize(rows);
+        st.shared_gates.assign(rows, ExecutionSharedGate{});
         selected.assign(steps, nullptr);
         selected_rows.assign(steps, nullptr);
         std::array<bool, known_window_r2_variant_slots> seen{};
@@ -540,6 +544,8 @@ KnownWindowRun::KnownWindowRun(
     result.logical_row_steps-=result.omitted_lm_heads;
     result.logical_projection_weight_bytes_avoided = window.logical_projection_weight_bytes_avoided;
     result.projection_launches_saved = window.projection_launches_saved;
+    // A record names the router step, its hidden row and its stream; a previous cycle's would match all three.
+    for (auto& gate : st.shared_gates) gate = ExecutionSharedGate{};
     for (std::size_t i = 0; i < steps; ++i) {
         const auto& step = serial.execution.steps[i];
         for (std::size_t flag = 0; flag < window_state_flags.size(); ++flag)
@@ -563,6 +569,7 @@ KnownWindowRun::KnownWindowRun(
             c.session_state_memory = resources[r].session_state_memory;
             c.resources = &resources[r]; c.reads_state = step.reads_state; c.writes_state = step.writes_state;
             if (!binding.host_or_runtime_step) c.kernel_id = std::string_view(*binding.kernel_id);
+            c.shared_gate = &st.shared_gates[r];
         }
         if (!reuse && window.mode[i] != KnownWindowStepMode::r1_row_loop) {
             // QSA rows read each row's own context position, never the host word.
@@ -684,14 +691,14 @@ KnownWindowRun::KnownWindowRun(
     // throws before host/device mutation is an admission/start failure, not a
     // poisoned target. The backend owns cancellation of any failed start.
     host_phase_mark("6 window admission");
-    if (serial_resources.ple_lookup && serial_resources.ple_hash_contract && serial_resources.ple_prefetch) {
+    if (serial_resources.ple_embedding_lookup && serial_resources.ple_history_hash_contract && serial_resources.ple_prefetch) {
             const auto ple = std::find_if(serial.execution.steps.begin(), serial.execution.steps.end(),
                 [](const ExecutionStep& step) { return step.op == SerialOp::ple; });
             if (ple == serial.execution.steps.end()) throw std::logic_error("known window has PLE resources without a PLE step");
-            start_ple_lookup_prefetch(*serial_resources.ple_hash_contract, ple->id, tokens[0], session.next_position,
+            start_ple_embedding_lookup_prefetch(*serial_resources.ple_history_hash_contract, ple->id, tokens[0], session.next_position,
                 *serial_resources.model_manifest, *serial_resources.model_weights, *serial_resources.tensor_access,
                 *serial_resources.session_state_layout, *serial_resources.session_state_memory,
-                *serial_resources.ple_lookup, *serial_resources.ple_prefetch, false);
+                *serial_resources.ple_embedding_lookup, *serial_resources.ple_prefetch, false);
     }
 }
 
@@ -782,7 +789,7 @@ void KnownWindowRun::launch_step(std::size_t i) {
     // arithmetic, every row admitted as its one-row launch admits it) runs all rows in one launch when the form
     // takes them (buffers at one pitch); otherwise row by row below. Position readers, PLE, runtime steps, the
     // terminal head and a wrapped launcher (the MTP capture tap) stay per row. STRIX_WINDOW_ROW_LOOP_ROWS=0: per row.
-    static const bool rows_loops = [] { const char* v = std::getenv("STRIX_WINDOW_ROW_LOOP_ROWS"); return !v || v[0] != '0'; }();
+    static const bool rows_loops = [] { const char* v = ::strix::levers::raw("STRIX_WINDOW_ROW_LOOP_ROWS"); return !v || v[0] != '0'; }();
     if (rows_loops && !known_window_cohort_feature_off("rowloop") && rows > 1U && i + 1U != steps && !window_reads_position(step.reads_state) && step.op != SerialOp::ple &&
         !current_execution_telemetry()) {
         const CompiledStepLauncher* first = nullptr;
@@ -836,6 +843,30 @@ void KnownWindowRun::launch_step(std::size_t i) {
     observe();
 }
 
+const KnownWindowResult& KnownWindowRun::launch_receipt() const noexcept {
+    return state_->result;
+}
+void KnownWindowRun::restore_launch_receipt(KnownWindowResult receipt) {
+    auto& st=*state_;
+    if(st.admission_only || st.completed || st.failed)
+        throw std::logic_error("known window graph receipt requires an admitted window");
+    st.result=std::move(receipt);
+}
+void KnownWindowRun::replay_launch_receipt(const KnownWindowResult& receipt) {
+    auto& st=*state_;
+    auto generations=st.result.execution.state;
+    if(receipt.logical_row_steps!=st.result.logical_row_steps || receipt.omitted_lm_heads ||
+        st.result.omitted_lm_heads || st.result.execution.completed_steps)
+        throw std::invalid_argument("known window replay receipt differs from the admitted all-head window");
+    for(const auto& step:st.serial.execution.steps) {
+        if(!generations.contains(step.reads_state))
+            throw std::logic_error("known window replay requires its recorded state dependencies");
+        for(std::uint32_t row=0;row<st.rows;++row) generations.publish_write(step.writes_state);
+    }
+    restore_launch_receipt(receipt);
+    st.result.execution.state=generations;
+}
+
 void KnownWindowRun::record_external_step(std::size_t i) {
     auto& st = *state_;
     if (st.admission_only || st.completed || st.failed || i >= st.steps || (!st.selected_rows[i] && !st.selected[i]))
@@ -867,8 +898,8 @@ void KnownWindowRun::fail() {
     auto& st = *state_;
     if (st.failed) return;
     st.failed = true;
-    if (st.serial_resources.ple_lookup && st.serial_resources.ple_prefetch)
-        cancel_ple_lookup_prefetch(*st.serial_resources.ple_lookup, *st.serial_resources.ple_prefetch);
+    if (st.serial_resources.ple_embedding_lookup && st.serial_resources.ple_prefetch)
+        cancel_ple_embedding_lookup_prefetch(*st.serial_resources.ple_embedding_lookup, *st.serial_resources.ple_prefetch);
     st.session->health = SerialSessionHealth::poisoned;
     st.session->arithmetic_lineage.tainted = true;
     try { st.hooks.quiesce_or_fail_stop(); } catch (...) { std::terminate(); }

@@ -83,7 +83,7 @@ build-cuda/strix-inkling2-mini-cuda MODEL.safetensors \
 ```
 
 Decode runs the experts on the one-row packed form by default on the command
-line (both backends; `--grouped-decode` selects the grouped tile kernel there,
+line (both backends; `--expert-batch-decode` selects the grouped tile kernel there,
 printed as `moe_decode` in `strix-decode-route/v1`). `strix-serve` holds
 the last prompt token back and decodes it. On HIP it keeps its existing
 route in every profile and takes no decode form flag: prompts run in 128-row
@@ -93,7 +93,7 @@ batched forward, whose lane bits depend on the cohort width as before. On
 CUDA it runs the command line's decode form (every decode row takes the
 packed one-row body at any cohort width, so every lane's bits equal its lone
 run, and every prefill row the grouped tile; `--packed-decode` /
-`--grouped-decode` as on the command line) and, without `--prefill-rows`, the command line's prompt chunk:
+`--expert-batch-decode` as on the command line) and, without `--prefill-rows`, the command line's prompt chunk:
 it keeps the largest of 8192, 2048 and 128 rows whose load leaves the slot
 count of the 128-row chunk (startup line `prefill_chunk`), and a prompt
 admitted beside a decoding lane runs in the shared long pieces of 1024 rows
@@ -177,6 +177,15 @@ It is off by default on both backends (the drafter's packed projection)
 until a measured receipt decides a default. EXACT uses BF16 for both.
 [Default drafting by route](../../architecture/09-speculative-decoding.md#default-drafting-by-route).
 
+The drafter's block K/V store and flash launch once per 64 lanes, and its
+committed-tap passes widen, rotate and store up to 64 lane slices per launch
+(`include/strix/attn/prepared_lanes.hpp`, block lane band); each lane keeps its
+one-lane arithmetic. In FAST and TURBO, `STRIX_DRAFT_CONTEXT_ROWS=<rows>`
+(a whole number of at least 256) widens the drafter's 256-row context
+projection pass up to the target's dense rows, so a wide cohort's committed
+taps project in one pass. It is off by default and refused under EXACT until a
+device receipt decides it.
+
 Set `STRIX_DFLASH_ROW_WINDOW=1` to use the DFlash 2 host reference's
 sliding context on CUDA and HIP. For anchor `A`, block length `R`, and
 nonzero window `W`, row `r` sees keys in
@@ -204,7 +213,9 @@ every tier; it gives the same bits as the decode body. `STRIX_MOE_CUDA_NARROW=0`
 On CUDA, BF16 expert chunks of 65 to 1024 rows (mean of at most 64 routed rows per expert) run 64-row tall
 panels in every tier; the bits are those of the 128-row panel. `STRIX_MOE_CUDA_PLAN_TILE=0` restores the 128-row panel.
 On CUDA TURBO, block-scaled NVFP4/MXFP8 expert decode is the default; `STRIX_INK_MOE_BLOCK_SCALED_DECODE=0`
-disables it.
+disables it. Set `STRIX_CUDA_MOE_MXFP8_GATE_QUANTIZE=1` to enable the fused gate-up epilogue on MXFP8 layers whose
+64-output tile owns complete 32-channel scale blocks. The epilogue applies SwiGLU and writes the UE8M0 scales and
+activation codes consumed by down. The default uses separate activation and quantizer launches.
 The HIP controller fuses eligible decode, verify and cohort calls of 1–16 rows in every tier.
 `STRIX_RESIDUAL_CONTROLLER_FUSED=0` restores the separate launches. Prepared attention round
 folding and the shared multirow expert union are on in every HIP tier where admitted.
@@ -264,6 +275,12 @@ slot. Paged attention currently uses eager resident launches.
   The server and the command line bind the set through one function
   (`bind_mini_serve_preset`); `strix-inkling-serve-preset-parity-tests` checks
   that both give the same members, K/V request, paging, writer and refusal.
+- `STRIX_INK_TENSOR_HEAD=w8a8-short` is a CUDA FAST/TURBO trial for the INT8
+  head. It quantizes activations to INT8 for 1–8 live score rows, including
+  solo speculative verification, and follows `STRIX_INK_TENSOR_HEAD=1` above
+  eight rows. Use `1` for the tier's usual head policy, `w8a8` to force W8A8
+  at every width, or `0` to disable the tensor head. The trial awaits a
+  same-device timing receipt and Gate v2 qualification.
 - Decode and verify attention on HIP gfx1151 under FAST (and plain TURBO, which nests it) uses the row-invariant
   BQ16 WMMA window `attn.hip.decode-wmma-bq16-window@1` (`STRIX_HIP_DECODE_WMMA=window`): every row reduces as a
   one-row tile, so its bits do not depend on the window, the pass width or its neighbours. Gate v2 FAST PASS (replay
@@ -277,8 +294,20 @@ slot. Paged attention currently uses eager resident launches.
   at fixed depth 7 with W6 projections and head, split-KV window drafter
   attention, replayed round and step, decode fusions, window WMMA decode
   attention for the verify rows (`STRIX_HIP_DECODE_WMMA=1`; its BQ32 reduction
-  depends on the window, so FAST refuses it), FP16 MoE and
-  TURBO prefill attention. It binds no K/V word: the shared K/V resolver
+  depends on the window, so FAST refuses it), FP16 MoE and TURBO prefill
+  attention. With the
+  drafter the attention projections are W6 tiled register-B images and SP4
+  takes the head (`sp4t`). Plain decode (`--speculation off` or `--dflash off`,
+  command line and server alike) binds the plain set instead: SP4 attention
+  projections, output gate and head (`STRIX_INK_LOWBIT_HEAD=sp4t-attn-gate`,
+  decode only). The K-split router stays off in both sets
+  (explicit `STRIX_HIP_MOE_ROUTE_KSPLIT=1` still selects it): it runs only on
+  visits of at most 8 rows, shows no cost change there, and changes the router
+  weight bits, so long requests follow another token stream and their round
+  counts differ in either direction. Inside the gate arm's measured band (gfx1151, one lane,
+  2,286..8,230 positions) the gate pack is required; outside it the arm lowers
+  to `sp4t-attn` with a decline line. gfx1151 C1 6.4K, same binary: plain
+  43.4 (W6) -> 46.0 tok/s, speculative 94.5 (W6) -> 81.1 (SP4), hence the split. It binds no K/V word: the shared K/V resolver
   keeps native BF16 (compact K/V is a capacity lever on HIP), and an explicit `--kv`
   selects any admitted form. One `strix-serve-preset/v1` startup line lists every
   member and its source. One dispatcher reads `STRIX_SERVE_PRESET` for both

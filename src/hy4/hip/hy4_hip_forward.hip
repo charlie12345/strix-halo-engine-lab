@@ -21,6 +21,7 @@
 #include "attn_core/group_select_kernel.hpp"
 #include "attn_core/sparse_flash_mla.hpp"
 #include "core/f16_dense_q8a8.hpp"
+#include "core/hip_prompt_projection.hpp"
 #include "core/hc_core.hpp"
 #include "core/wmma_tiled.hpp"
 #include "core/hip_range_weight_loader.hpp"
@@ -42,6 +43,9 @@
 #include "strix/gguf_reader.hpp"
 #include "strix/hc/hc_contract.hpp"
 #include "strix/hy4/presets.hpp"
+#include "moe_core/grouped_iu4_g64.hpp"
+#include "moe_core/grouped_iu4a4_gguf_steps.hpp"
+#include "strix/model_data/hy4_flash.hpp"
 #include "strix/hip_lowbit_iu4_copies.hpp"
 #include "strix/profiles/hy4.hpp"
 #include "strix/q6p_registry.hpp"
@@ -58,7 +62,7 @@
 #include "strix/hip_generation_output.hpp"
 #include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/hip_lm_head_launcher.hpp"
-#include "strix/hip_mtp_draft_head.hpp"
+#include "strix/spec/mtp/hip_mtp_draft_head.hpp"
 #include "xport/bf16_wire_hip.hpp"
 #include "xport/tp_join_bf16_hip.hpp"
 #include "../../hip_q8_rows_sites.hpp"
@@ -106,157 +110,7 @@ namespace xbw = strix::xport::bf16_wire;
 
 void check(hipError_t e, const char* what) { strix::hip_check_prefixed("hy4 hip forward: ", e, what); }
 
-constexpr hcs::Spec kSub = preset::hc_spec(hcs::Site::sublayer);
-constexpr hcs::Spec kHead = preset::hc_spec(hcs::Site::head);
-
-// RMSNorm of this model: the BF16 module's double rounding (ops/norm OutputForm::bf16_double), F32 weights, the declared
-// square root: the shared preset.
-using NormTraits = strix::ops::norm::DeclaredF32Traits<strix::ops::norm::OutputForm::bf16_double>;
-
-// Decode FFN input group (STRIX_DECODE_FUSE, default on; 0 = the separate launches): the Q8_0 Linears that read xn in ONE
-// q8_rows launch, the shared GLU projection group (ops/glu/q8_rows_glu_pair.hpp): MoE layers latent down -> z plus the
-// shared expert gate / up -> act = swiglu; the dense layer gate / up -> act. Bits unchanged (bf16 Linear store, DeclaredExp,
-// no clamp: the separate stores and swiglu launch it replaces), 3 (dense layer: 2) launches fewer.
-
-// Sparse MLA flash policies (strix/hy4/presets.hpp dsa / swa): 32 heads per group.
-struct DsaSpec {
-    static constexpr unsigned kHeads = 32U, kLat = 512U, kRope = 64U, kGroups = 1U;
-    static constexpr float kScale = 0.0625F;  // (192 + 64)^-1/2, exact
-    static constexpr strix::attn::mla::Select kSelect = strix::attn::mla::Select::List;
-    static constexpr bool kSink = true;
-};
-struct SwaSpec {
-    static constexpr unsigned kHeads = 32U, kLat = 512U, kRope = 64U, kGroups = 2U;  // 64 heads = 2 groups of 32
-    static constexpr float kScale = 0.0625F;
-    static constexpr strix::attn::mla::Select kSelect = strix::attn::mla::Select::Window;
-    static constexpr bool kSink = true;
-};
-// Tensor-parallel share of an indexed layer (Forward::enable_tp): 16 of the 32 heads per rank, one M tile of the same
-// kernel (H = 16 is a declared tile, sparse_flash_wmma.hpp Geometry). A sliding layer's share is one of SwaSpec's two
-// groups: SwaPolicy itself over one row (grid 1) with the group's qt / sinks / out offsets. Verify rows under TP hold a
-// rank's share tight per row ([R][16 or 32 heads][row]): DsaHalfSpec / SwaHalfSpec (one group per token) run the rows
-// of a layer in ONE launch, row = token (sparse_flash_mla.hpp LatentPolicy), the same work-group per row.
-struct DsaHalfSpec : DsaSpec {
-    static constexpr unsigned kHeads = 16U;
-};
-struct SwaHalfSpec : SwaSpec {
-    static constexpr unsigned kGroups = 1U;
-};
-using DsaPolicy = mla::LatentPolicy<DsaSpec>;
-using DsaDraftPolicy = mla::SharedPrefixPolicy<DsaSpec>;
-using DsaHalfPolicy = mla::LatentPolicy<DsaHalfSpec>;
-using SwaPolicy = mla::LatentPolicy<SwaSpec>;
-using SwaHalfPolicy = mla::LatentPolicy<SwaHalfSpec>;
-static_assert(DsaSpec::kHeads * DsaSpec::kGroups == preset::dsa().g.heads);
-static_assert(SwaSpec::kHeads * SwaSpec::kGroups == preset::swa().g.heads);
-// Expanded-MHA prompt form of a sliding layer (pf_mha, FAST): per head K = [k_nope 192 | the shared rope key 64] and V 256,
-// expanded per window from the latent by one K = 512 GEMM each, on the shared dense flash core (sink, row-major V and
-// MLA rope-key traits). 512 MAC per key per head instead of the absorbed 576 + 512. D = qk 256 = v_head 256.
-struct SwaMhaPolicy {
-    struct Args {
-        const float* q;               // [rows][heads][256] FP32: q_nope | roped q tail
-        const std::uint16_t* k;       // [pos - k0][heads][192] bf16 (expanded k_nope)
-        const std::uint16_t* v;       // [pos - k0][heads][256] bf16 (expanded v)
-        const std::uint16_t* latent;  // the layer's latent ring [ring][576] bf16: rope key = row (pos & mask) + 512
-        const float* sinks;           // [heads]
-        float* out;                   // [rows][heads][256]
-        unsigned* failure;
-        unsigned rows, p0, k0, window, mask;
-    };
-    static constexpr unsigned kHeads = SwaSpec::kHeads * SwaSpec::kGroups, kNope = 192U, kRope = SwaSpec::kRope, kLat = SwaSpec::kLat;
-    static constexpr unsigned kDim = kNope + kRope;
-    using Shape = strix::attn_core::dense::Shape<kDim, 1U, 2U, 64U>;  // MHA: one head x 64 positions per work-group
-    static constexpr float kScaleLog2 = SwaSpec::kScale * 1.4426950408889634F;
-    static constexpr strix::attn_core::tile::Operand kOp = strix::attn_core::tile::Operand::bf16;
-    static constexpr bool kValueRows = true;
-    __device__ static bool valid(const Args& a) { return a.q && a.k && a.v && a.latent && a.sinks && a.out && a.window && a.p0 >= a.k0; }
-    __host__ __device__ static unsigned rows(const Args& a) { return a.rows; }
-    __device__ static unsigned position(const Args& a) { return a.p0; }
-    __device__ static unsigned window(const Args& a) { return a.window; }
-    __device__ static const float* query(const Args& a, unsigned row, unsigned h) { return a.q + (std::size_t{row} * kHeads + h) * kDim; }
-    __device__ static float* out(const Args& a, unsigned row, unsigned h) { return a.out + (std::size_t{row} * kHeads + h) * kDim; }
-    __device__ static const std::uint16_t* key(const Args& a, unsigned p, unsigned h) { return a.k + (std::size_t{p - a.k0} * kHeads + h) * kNope; }
-    __device__ static const std::uint16_t* rope_key(const Args& a, unsigned p) { return a.latent + std::size_t{p & a.mask} * (kLat + kRope) + kLat; }
-    __device__ static const std::uint16_t* value(const Args& a, unsigned p, unsigned h) { return a.v + (std::size_t{p - a.k0} * kHeads + h) * kDim; }
-    __device__ static float sink(const Args& a, unsigned, unsigned h) { return a.sinks[h]; }
-    __device__ static unsigned* failure(const Args& a) { return a.failure; }
-};
-
-// ---- indexer views (data over the shared pool / score scan / select cores) -------------------------------------
-namespace gpl = strix::attn::group_pool;  // gi = strix::attn::group_indexer (hy4_hip_plan.hpp)
-constexpr unsigned kIdxDim = preset::indexer.head_dim, kIdxHeads = preset::indexer.heads, kIdxRatio = preset::indexer.ratio;
-
-// Pooling weights of one indexed layer (Pooling::GatedSoftmaxApe): the pack's Q8_0 value / gate [128][128] (out, in)
-// decoded exactly per element by the shared GGUF element decode; ape [ratio][128] and norm [128] F32.
-struct Q8Ape {
-    const std::uint8_t* wv;
-    const std::uint8_t* wg;
-    const float* ape_w;
-    const float* norm_w;
-    float eps_v;
-    __device__ static float q8(const std::uint8_t* w, unsigned o, unsigned i) {
-        return strix::hip_ggml::block_element<strix::hip_ggml::type_q8_0>(
-            w + (static_cast<std::size_t>(o) * (kIdxDim / 32U) + i / 32U) * 34U, i % 32U);
-    }
-    __device__ float v(unsigned o, unsigned i) const { return q8(wv, o, i); }
-    __device__ float g(unsigned o, unsigned i) const { return q8(wg, o, i); }
-    __device__ float ape(unsigned j, unsigned o) const { return ape_w[static_cast<std::size_t>(j) * kIdxDim + o]; }
-    __device__ float norm(unsigned o) const { return norm_w[o]; }
-    __device__ float eps() const { return eps_v; }
-};
-// The same pooling weights stored BF16 (the next-token block's indexer): value / gate [128][128] (out, in), exact values.
-struct Bf16Ape {
-    const std::uint16_t* wv;
-    const std::uint16_t* wg;
-    const float* ape_w;
-    const float* norm_w;
-    float eps_v;
-    __device__ float v(unsigned o, unsigned i) const { return gpl::bf16_value(wv[static_cast<std::size_t>(o) * kIdxDim + i]); }
-    __device__ float g(unsigned o, unsigned i) const { return gpl::bf16_value(wg[static_cast<std::size_t>(o) * kIdxDim + i]); }
-    __device__ float ape(unsigned j, unsigned o) const { return ape_w[static_cast<std::size_t>(j) * kIdxDim + o]; }
-    __device__ float norm(unsigned o) const { return norm_w[o]; }
-    __device__ float eps() const { return eps_v; }
-};
-
-// Block b pools group *first + b from the token-key ring; out [b][128] = the bf16-valued pooled key before RoPE.
-// W: the pooling weights' storage (Q8Ape / Bf16Ape), a trait of the one shared pool kernel.
-template <class W>
-struct PoolViewOf {
-    static constexpr unsigned kRatio = kIdxRatio, kDim = kIdxDim;
-    const std::uint16_t* ring;   // token keys bf16 [ring_rows][128], slot = position % ring_rows
-    unsigned ring_rows;
-    const std::uint32_t* first;  // device: first group of the launch
-    W w;
-    float* out;
-    __device__ bool live(unsigned) const { return true; }
-    __device__ unsigned group(unsigned b) const { return *first + b; }
-    __device__ float key(unsigned g, unsigned j, unsigned i) const {
-        return gpl::bf16_value(ring[static_cast<std::size_t>((g * kRatio + j) % ring_rows) * kDim + i]);
-    }
-    __device__ const W& weights() const { return w; }
-    __device__ float exp(float x) const { return strix::ds41::declared_exp(x); }
-    __device__ void store(unsigned g, unsigned lane, const float* o) const {
-        out[static_cast<std::size_t>(g - *first) * kDim + lane] = o[lane];
-    }
-};
-using PoolView = PoolViewOf<Q8Ape>;
-
-// Score scan rows: the layer's group-key cache (bf16, rotated) and each row's query slot (visible groups = t / 4).
-struct ScanRows {
-    const std::uint16_t* keys;
-    const std::uint32_t* tpos;
-};
-struct ScanView {
-    using Rows = ScanRows;
-    using Key = std::uint16_t;
-    static constexpr unsigned kHeads = kIdxHeads, kDim = kIdxDim;
-    __device__ static const Key* keys(const Rows& d, unsigned) { return d.keys; }
-    __device__ static unsigned pools(const Rows& d, unsigned r) { return gi::visible_groups(preset::indexer, d.tpos[r]); }
-    __device__ static float weight(float raw) { return raw * __builtin_bit_cast(float, kIndexHeadScaleBits); }  // InHeadWeight
-    __device__ static float scaled(float dot) { return dot; }
-    __device__ static std::uint32_t key_of(float score) { return gi::score_key(score); }
-};
-using SelectView = strix::attn_core::group_select::PositionView<preset::indexer, kIndexListStride>;
+#include "hy4_hip_views.inc"
 
 constexpr std::uint32_t kTypeBf16 = 30U;  // GGML_TYPE_BF16 (the next-token block's storage)
 
@@ -316,6 +170,13 @@ struct Forward::Impl {
     // Explicit candidate until the grouped attention projections pass the model identity check.
     bool attn_group = false;
     bool pf_expert_a8 = false;
+    // Routed prefill experts on the shared integer W4A4 rot body (STRIX_MOE_EXPERT_GEMM=w4a4, FAST/TURBO, resolved by
+    // strix/profiles/hy4.hpp): per A4 layer of the model's [moe.a4_policy] a LayerImage with the resident step table only;
+    // the codes are encoded per pass from the stored experts into ONE layer scratch (build_w4a4).
+    bool pf_w4a4 = false;
+    std::vector<std::optional<strix::moe_core::grouped_iu4_g64::LayerImage>> w4a4_layers;
+    bool prompt_q8_f16 = false;
+    bool window_q8_f16 = false;
     bool pf_store_epilogue = true;  // STRIX_HY4_PF_STORE_EPILOGUE: prompt windows' bf16 epilogues in the producer's store (EXACT)
     bool q_image = false;           // pf_store_epilogue: K_b stores the bf16 query operand image in the GEMM (allocate_prompt)
     // STRIX_HY4_PF_MHA (FAST, default off until gate v2): the sliding layers' prompt attention in the expanded-MHA form
@@ -1022,6 +883,88 @@ struct Forward::Impl {
                              std::to_string(static_cast<double>(source_bytes) / 1073741824.0) + " copy_GiB=" +
                              std::to_string(static_cast<double>(copy_bytes) / 1073741824.0) + " s=" + std::to_string(sec) + "\n";
     }
+    // Resident step tables of the streamed W4A4 layers (host build under the policy's weight rule, ggml_dequant rows of the
+    // stored experts copied from the device one expert at a time), the stream sources, and the one layer scratch.
+    void build_w4a4() {
+        namespace i4 = strix::moe_core::grouped_iu4_g64;
+        namespace r4 = strix::moe_core::grouped_iu4a4_csr;
+        w4a4_layers.assign(c.layers, std::nullopt);
+        const auto started = std::chrono::steady_clock::now();
+        const auto policy = STRIX_A4_POLICY(strix::model_data::hy4_flash::moe);
+        const auto recipe = i4::recipe(policy, false, i4::Activation::rot, i4::Arm::p1);
+        if (!recipe.ok || recipe.activation != i4::Activation::rot || recipe.smooth_gate_up || recipe.smooth_down) {
+            std::fprintf(stderr, "hy4 W4A4 prefill experts: the model's a4_policy is outside the rot class (rotation, group, "
+                                 "weight rule or a calibrated smoothing fold); incumbent kernels\n");
+            return;
+        }
+        const auto rule = r4::weight_rule(recipe.weight);
+        const unsigned L = c.latent, I = c.expert_ff, E = c.experts;
+        if (!r4::supported(L, I) || !i4::rot_shape(L, I)) {
+            std::fprintf(stderr, "hy4 W4A4 prefill experts: geometry %u x %u outside the rot class; incumbent kernels\n", L, I);
+            return;
+        }
+        std::size_t scratch_bytes = 0, step_bytes = 0;
+        std::uint32_t full_layers = 0, gate_up_layers = 0;
+        for (std::uint32_t l = first; l < last; ++l) {
+            if (c.dense[l]) continue;
+            const auto mode = i4::layer_mode(policy, l, i4::Arm::p1);
+            if (mode == i4::LayerMode::none) continue;
+            const bool full = mode == i4::LayerMode::full;
+            const Tensor* m[3] = {&t(blk(l, "ffn_gate_exps.weight")), &t(blk(l, "ffn_up_exps.weight")), &t(blk(l, "ffn_down_exps.weight"))};
+            const auto shaped = [&](const Tensor& x, std::uint64_t k, std::uint64_t n) {
+                return x.p && x.dims.size() == 3U && x.dims[0] == k && x.dims[1] == n && x.dims[2] == E &&
+                       strix::ggml_dequant::supported(x.type) && x.bytes == std::uint64_t{E} * n * strix::ggml_dequant::row_bytes(x.type, k);
+            };
+            if (!shaped(*m[0], L, I) || !shaped(*m[1], L, I) || m[0]->type != m[1]->type || !r4::gguf_streamable(m[0]->type) ||
+                (full && (!shaped(*m[2], I, L) || !r4::gguf_streamable(m[2]->type)))) {
+                std::fprintf(stderr, "hy4 W4A4 prefill experts: layer %u keeps the incumbent kernels (stored types / shapes)\n", l);
+                continue;
+            }
+            const std::size_t gu_row = strix::ggml_dequant::row_bytes(m[0]->type, L);
+            const std::size_t dn_row = full ? strix::ggml_dequant::row_bytes(m[2]->type, I) : 0U;
+            const std::size_t expert_bytes[3] = {std::size_t{I} * gu_row, std::size_t{I} * gu_row, std::size_t{L} * dn_row};
+            const auto steps = r4::step_table_from_gguf(
+                [&](unsigned mat, unsigned e, std::span<std::byte> dst) {
+                    check(hipMemcpy(dst.data(), m[mat]->p + std::size_t{e} * expert_bytes[mat], dst.size(), hipMemcpyDeviceToHost),
+                          "W4A4 expert bank read");
+                },
+                m[0]->type, m[2]->type, E, L, I, full, rule);
+            auto* device = alloc<float>(steps.size());
+            check(hipMemcpy(device, steps.data(), steps.size() * 4U, hipMemcpyHostToDevice), "W4A4 step table upload");
+            i4::LayerImage im{};
+            im.experts = E;
+            im.hidden = L;
+            im.intermediate = I;
+            im.activation = i4::Activation::rot;
+            im.down_a4 = full;
+            im.steps[0] = device;
+            im.steps[1] = full ? device + std::size_t{E} * i4::rot_step_count(L, 2U * I) : nullptr;
+            im.stream.gate = m[0]->p;
+            im.stream.up = m[1]->p;
+            im.stream.down = full ? m[2]->p : nullptr;
+            im.stream.gate_up_row_bytes = gu_row;
+            im.stream.gate_up_expert_bytes = expert_bytes[0];
+            im.stream.down_row_bytes = dn_row;
+            im.stream.down_expert_bytes = expert_bytes[2];
+            im.stream.gate_up_type = m[0]->type;
+            im.stream.down_type = m[2]->type;
+            w4a4_layers[l] = im;
+            scratch_bytes = std::max(scratch_bytes, r4::stream_layout(E, L, I, full).bytes);
+            step_bytes += steps.size() * 4U;
+            ++(full ? full_layers : gate_up_layers);
+        }
+        if (full_layers + gate_up_layers == 0U) return;
+        auto* scratch = alloc<std::uint8_t>(scratch_bytes);  // hipMalloc: 256-byte aligned
+        for (auto& im : w4a4_layers)
+            if (im) im->stream.scratch = scratch;
+        strix::moe_q4k_a8::known_rows::reserve_prefill_w4a4(rmax, L, I, E, c.top_k);
+        std::fprintf(stderr, "hy4 W4A4 prefill experts: %u layers full + %u gate/up only (a4_policy %s), image stream "
+                             "(step tables %.1f MiB, one layer scratch %.1f MiB), built in %.1f s\n",
+                     full_layers, gate_up_layers, std::string(i4::identity(recipe.activation, recipe.weight)).c_str(),
+                     static_cast<double>(step_bytes) / 1048576.0, static_cast<double>(scratch_bytes) / 1048576.0,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+    }
+
     void build_q6() {
         namespace hp = strix::hy4::profile;
         if (q6_set.empty()) return;
@@ -1778,6 +1721,9 @@ struct Forward::Impl {
             throw std::runtime_error("hy4 hip forward: shape of " + name);
         a8_drop(y);
         if (tw.type == 8U) {
+            if (window_q8_f16 && round && strix::core::prompt_projection::try_q8_f16(
+                    {tw.p, x, y, width, outputs, R, width, outputs, bias, true}, s))
+                return;
             // pf_store_epilogue: the epilogue below runs in the GEMM's store instead (same function, same FP32 sum: same bits)
             const bool fused = round && pf_store_epilogue;
             q8a8_rows(tw.p, width, outputs, R, x, width, y, outputs, 1U, 0U, 0U, fused, bias);
@@ -1807,7 +1753,14 @@ struct Forward::Impl {
     void linear_rows_pre(const std::string& name, const Pre& op, Separate&& separate, float* x, std::uint32_t width, std::uint32_t outputs,
                          std::uint32_t R, float* y) {
         const std::uint32_t pitch = strix::a8_row_pitch(width);
-        if (!pf_a8_producer || t(name).type != 8U || width % 32U != 0U || R > rmax) {
+        const auto& weight = t(name);
+        if (window_q8_f16 && weight.type == 8U && strix::core::prompt_projection::supports_q8_f16(
+                {weight.p, x, y, width, outputs, R, width, outputs})) {
+            separate();
+            linear_rows(name, x, width, outputs, R, y);
+            return;
+        }
+        if (!pf_a8_producer || weight.type != 8U || width % 32U != 0U || R > rmax) {
             separate();
             linear_rows(name, x, width, outputs, R, y);
             return;
@@ -2101,7 +2054,13 @@ struct Forward::Impl {
         const auto lay = strix::q51_known_rows::scratch_layout(R, c.experts, c.top_k, true);
         const auto ptr = [&](std::uint64_t at) { return reinterpret_cast<unsigned*>(pr.csr + at); };
         v.csr = {ptr(lay.header), ptr(lay.offsets), ptr(lay.touched), ptr(lay.rows), ptr(lay.slots), ptr(lay.batch_experts), ptr(lay.batch_begins)};
-        const bool use_a8 = pf_expert_a8 &&
+        // Integer W4A4 rot body on the layers the a4_policy keeps at A4 (the plain form 3; the raw slot dots and the combine
+        // stay this model's). The route check admits the call (rows, top-k, stored down type; BF16-compact dots decline).
+        const strix::moe_core::grouped_iu4_g64::LayerImage* w4a4 = nullptr;
+        if (pf_w4a4 && l < w4a4_layers.size() && w4a4_layers[l] && !v.route_bf16 &&
+            kr::prefill_w4a4_route(rq, R, wd.type, 3, w4a4_layers[l]->down_a4))
+            w4a4 = &*w4a4_layers[l];
+        const bool use_a8 = pf_expert_a8 && !w4a4 &&
             a8::kquant_gate_a8_supported(c.latent, c.expert_ff, c.experts, c.top_k, R, wg.type, wu.type, wd.type);
         if (use_a8) {
             static const bool witness = [] {
@@ -2110,7 +2069,7 @@ struct Forward::Impl {
             }();
             (void)witness;
         }
-        kr::enqueue_prefill(rq, v, R, c.latent, wg.p, wu.p, wd.type, wd.p, s, use_a8 ? a8::kquant_gate_a8_form : 3);
+        kr::enqueue_prefill(rq, v, R, c.latent, wg.p, wu.p, wd.type, wd.p, s, use_a8 ? a8::kquant_gate_a8_form : 3, {}, w4a4);
         check(hipGetLastError(), "grouped expert prefill launch");
         status_host.assign(std::size_t{R} * 64U, 0U);
         check(hipMemcpyAsync(status_host.data(), pr.status, status_host.size() * 4U, hipMemcpyDeviceToHost, s), "expert rows status read");
@@ -2178,6 +2137,11 @@ struct Forward::Impl {
     // window's Engram rows stay queued for its later ranges (released by the last range or engram_release_all).
     void prefill_window(std::uint32_t p0, std::uint32_t R, bool head, bool resident = false, bool keep_engram = false,
                         const std::function<void()>& prefetch_next = {}) {
+        struct PromptScope {
+            bool& active;
+            ~PromptScope() { active = false; }
+        } projection_scope{window_q8_f16};
+        window_q8_f16 = prompt_q8_f16;
         engram_submit(p0, R, [this](std::uint32_t q) { return tokens[q]; });  // no-op when prefill() queued it ahead
         struct EngramRelease {  // after the window sync below (or on a throw): the uploads have consumed the rows
             Impl& m;
@@ -2243,16 +2207,33 @@ struct Forward::Impl {
 
     const std::vector<float>& prefill(const std::vector<std::uint32_t>& prompt) {
         if (first != 0U || last != c.layers) throw std::runtime_error("hy4 hip forward: the batched prompt runs on a whole-model rank");
+        return prefill_range(prompt, nullptr);
+    }
+
+    // The batched prompt over this forward's layer range [first, last): one plan (prompt_plan: lead steps, windows, tail
+    // steps) and one per-unit work for the whole model and for a stage of a layer split. The cut is the only policy:
+    // `hand` (null on a whole-model rank) brings a unit's X rows in before it on a range without the embedding and takes
+    // them out after it on a range without the head. Every unit's rows are computed as in the one-node prefill, so a
+    // layer split at the same rmax holds the one-node bits (stage-plan invariant, hy4_hip_plan.hpp).
+    const std::vector<float>& prefill_range(const std::vector<std::uint32_t>& prompt, const Forward::SeamHand* hand) {
+        const bool takes = first != 0U, gives = last != c.layers;
+        if ((takes || gives) && (hand == nullptr || rmax == 0U || seam == nullptr))
+            throw std::logic_error("hy4 hip forward: a layer-range prompt needs prompt rows and a seam hand");
         if (prompt.empty()) throw std::invalid_argument("hy4 hip forward: empty prompt");
         if (pos + prompt.size() > context) throw std::runtime_error("hy4 hip forward: context full");
         const auto plan = prompt_plan(pos, static_cast<std::uint32_t>(prompt.size()), rmax);
-        std::vector<float> state;
+        const std::size_t n = 4U * std::size_t{c.hidden};
+        std::vector<float> state, rows_host;
+        if (takes) state.resize(n);
         const std::vector<float>* out = &empty;
         std::size_t i = 0;
-        for (std::uint32_t k = 0; k < plan.lead; ++k) {
-            out = &step(prompt[i++], state);
-            prompt_hidden_step();
-        }
+        auto unit_step = [&](std::uint32_t id) {  // one position; its X row crosses the cut by the hand
+            if (takes) hand->receive(std::as_writable_bytes(std::span(state)));
+            out = &step(id, state);
+            if (gives) hand->send(std::as_bytes(std::span(state)));
+            else prompt_hidden_step();
+        };
+        for (std::uint32_t k = 0; k < plan.lead; ++k) unit_step(prompt[i++]);
         const auto start = std::chrono::steady_clock::now();
         StepTimes sum{};
         struct EngramReleaseAll {  // a failed window leaves no queued rows behind (the next prompt may reuse a position)
@@ -2285,11 +2266,23 @@ struct Forward::Impl {
                 }
             }
             times = {};
-            const bool head = wi + 1U == plan.windows.size() && plan.tail == 0U;
+            const bool head = !gives && wi + 1U == plan.windows.size() && plan.tail == 0U;
+            const std::size_t bytes = n * win.rows * 4U;
+            if (takes) {  // the window's X rows from the previous range into the seam (prefill_window reads them there)
+                rows_host.resize(n * win.rows);
+                hand->receive(std::as_writable_bytes(std::span(rows_host)));
+                check(hipMemcpyAsync(seam, rows_host.data(), bytes, hipMemcpyHostToDevice, s), "range rows in");
+            }
             const auto tw0 = std::chrono::steady_clock::now();
             prefill_window(win.p0, win.rows, head, false, false, next_engram);
             const auto tw1 = std::chrono::steady_clock::now();
-            prompt_hidden_rows(win.p0, win.rows, true, i < prompt.size() ? &prompt[i] : nullptr);
+            if (gives) {  // prefill_window left the window's X rows in the seam (synchronised at its end)
+                rows_host.resize(n * win.rows);
+                check(hipMemcpy(rows_host.data(), seam, bytes, hipMemcpyDeviceToHost), "range rows out");
+                hand->send(std::as_bytes(std::span(rows_host)));
+            } else {
+                prompt_hidden_rows(win.p0, win.rows, true, i < prompt.size() ? &prompt[i] : nullptr);
+            }
             if (pf_trace) {  // STRIX_HY4_PF_TRACE: window and drafter-feed walls (the feed synchronised)
                 check(hipStreamSynchronize(s), "trace sync");
                 const auto tw2 = std::chrono::steady_clock::now();
@@ -2302,10 +2295,7 @@ struct Forward::Impl {
             if (head) out = &logits;
         }
         sum.total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-        for (std::uint32_t k = 0; k < plan.tail; ++k) {
-            out = &step(prompt[i++], state);
-            prompt_hidden_step();
-        }
+        for (std::uint32_t k = 0; k < plan.tail; ++k) unit_step(prompt[i++]);
         times = sum;  // the windows' stage sums (the lead / tail steps are not included)
         return *out;
     }
@@ -3030,6 +3020,8 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     impl_->head_q8_on = o.head_q8;
     impl_->iu4_set = o.decode_iu4;
     impl_->pf_expert_a8 = o.prefill_expert_a8;
+    impl_->pf_w4a4 = o.prefill_moe_w4a4;
+    impl_->prompt_q8_f16 = o.prompt_q8_f16;
     impl_->q6_set = o.decode_q6;
     impl_->nx.on = o.nextn;  // before load(): wanted() admits the next-token block
     impl_->nx.head = o.nextn_head;
@@ -3042,6 +3034,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     impl_->build_iu4();
     impl_->build_q6();
     if (impl_->rmax) impl_->allocate_prompt(o.moe_route_bf16);
+    if (impl_->rmax && impl_->pf_w4a4) impl_->build_w4a4();
     if (impl_->vr.max) impl_->allocate_verify();
     if (impl_->nx.on) impl_->allocate_nextn(o.wide_cohort);
     if (!o.dfly.empty()) impl_->allocate_dfly(o.dfly, o.dfly_format);
@@ -3079,6 +3072,12 @@ void Forward::bind_slot(std::uint32_t slot) {
 const float* Forward::forward_slots(const session::SlotRows* groups, std::uint32_t n, const std::uint32_t* tokens,
                                     std::uint32_t eager) {
     return impl_->forward_slots(groups, n, tokens, eager);
+}
+bool Forward::prompt_windows() const noexcept {
+    return impl_->rmax != 0U && (impl_->first != 0U || impl_->last != impl_->c.layers);
+}
+void Forward::forward_slot_prompt(const session::SlotRows& piece, const std::uint32_t* tokens, const SeamHand& hand) {
+    impl_->forward_slot_prompt(piece, tokens, hand);
 }
 void Forward::export_slot_hidden(float* host, std::uint32_t rows) const {
     const auto& m = *impl_;
@@ -3419,5 +3418,58 @@ void Forward::load_state(const std::filesystem::path& file) {
 }
 void Forward::set_timing(bool on) noexcept { impl_->timing = on; }
 const StepTimes& Forward::times() const noexcept { return impl_->times; }
+
+Forward::ExecState Forward::exec_state() const {
+    const auto* m = impl_.get();
+    ExecState e;
+    e.context = m->context;
+    e.group_cap = m->group_cap;
+    e.latent = m->latent;
+    e.token_keys = m->tkeys;
+    e.group_keys = m->gkeys;
+    e.query_image = m->qt;
+    e.cos_idx = m->cos_idx;
+    e.sin_idx = m->sin_idx;
+    e.cos_swa = m->cos_swa;
+    e.sin_swa = m->sin_swa;
+    e.device_position = m->dpos;
+    e.flag = m->flag;
+    e.hc_partial = m->partial;
+    e.iota = m->iota;
+    e.list_n = m->list_n;
+    e.host_list_n = m->stage ? m->stage->list_n : nullptr;
+    e.index_list = m->ilist;
+    e.score_keys = m->skeys;
+    e.hist = m->hist0;
+    e.gate_codes = m->pcodes;
+    e.down_codes = m->dcodes;
+    e.gate_deltas = m->pdeltas;
+    e.gate_sums = m->psums;
+    e.down_deltas = m->ddeltas;
+    e.down_sums = m->dsums;
+    e.expert_status = m->dstatus_all;
+    e.greedy_partials = m->greedy_partials;
+    e.greedy_bytes = m->greedy_bytes;
+    e.greedy_reply = m->greedy_reply;
+    for (const auto& [layer, w1] : m->engram_w1) e.engram_w1.emplace(layer, w1);
+    e.engram_stage = m->engram_stage;
+    e.engram_read = [m](std::uint32_t ordinal, std::span<const std::uint32_t> tokens, std::uint32_t position,
+                        std::span<std::uint8_t> rows) {
+        if (!m->engram_hash || !m->engram_reader) throw std::logic_error("hy4 exec state: no Engram table");
+        std::vector<std::uint64_t> ids(m->c.engram_heads());
+        m->engram_hash->at(tokens, position, ordinal, ids);
+        std::vector<strix::engram::RowRequest> req;
+        for (const auto r : ids) req.push_back({0U, r});
+        if (ids.size() * m->c.engram_dim != rows.size()) throw std::invalid_argument("hy4 exec state: Engram rows size");
+        m->engram_reader->read(req, rows);
+    };
+    e.weight = [m](const std::string& name) {
+        const auto it = m->w.find(name);
+        if (it == m->w.end()) throw std::out_of_range("hy4 exec state: no tensor " + name);
+        const auto& t = it->second;
+        return ExecWeight{t.p, t.type, t.bytes, t.dims.empty() ? 0U : t.dims.front()};
+    };
+    return e;
+}
 
 }  // namespace strix::hy4::hipbind

@@ -28,7 +28,7 @@ void geometry() {
     const auto fp8 = r1::make_layer_plan(MatrixFormat::mxfp8, 288U, 160U, {2U, 4U});
     require(fp8 && fp8->format == MatrixFormat::mxfp8 && fp8->columns_gate_up == 2U &&
                 fp8->columns_down == 4U, "different layer descriptor");
-    require(!r1::make_layer_plan(static_cast<MatrixFormat>(-1), 288U, 160U), "invalid format");
+    require(!r1::make_layer_plan(static_cast<MatrixFormat>(0xFFU), 288U, 160U), "invalid format");
     require(!r1::make_layer_plan(MatrixFormat::nvfp4, 0U, 144U), "empty width");
     require(!r1::make_layer_plan(MatrixFormat::nvfp4, 288U, 144U, {3U, 4U}), "invalid device limit");
     require(!r1::valid({MatrixFormat::nvfp4, 288U, 16U, 4U, 1U}), "invalid plan geometry");
@@ -43,7 +43,7 @@ void route(bool tied) {
     std::array<float, b8::experts> scores, choices;
     for (unsigned e = 0; e < b8::experts; ++e) {
         const auto row = std::span{args.weights}.subspan(std::size_t{e} * b8::hidden, b8::hidden);
-        const auto pair = moe::route_project_sigmoid_ref<moe::RouteStridedFmaXor32, b8::Math>(
+        const auto pair = moe::router_logit_projection_sigmoid_ref<moe::RouteStridedFmaXor32, b8::Math>(
             args.input, row, args.bias[e]);
         scores[e] = pair.unbiased;
         choices[e] = pair.biased;

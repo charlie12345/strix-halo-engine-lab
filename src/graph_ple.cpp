@@ -1,4 +1,5 @@
 #include "strix/graph_ple.hpp"
+#include "strix/ple_table.hpp"
 #include <array>
 #include <limits>
 #include <stdexcept>
@@ -12,17 +13,21 @@ void check(Range r, std::uint64_t bytes, std::uint64_t alignment) {
         throw std::invalid_argument("graph PLE range is invalid");
 }
 }
-void validate_graph_ple_bindings(const PleHashContract& h, std::uint32_t vocabulary,
+void validate_graph_ple_bindings(const PleHistoryHashContract& h, std::uint32_t vocabulary,
     std::uint64_t context, const RuntimeTensorBinding& table,
     const GraphDynamicArguments& args, const ExecutionMemoryBinding& status,
     const ExecutionBufferAddress& gathered, const ExecutionMemoryBinding& previous,
-    const ExecutionMemoryBinding& next) {
-    if (h.ngram_size < 2 || h.ngram_size > PleHashContract::maximum_ngram ||
+    const ExecutionMemoryBinding& next, std::uint32_t table_type) {
+    const auto table_row_bytes = ple_resident_row_bytes(table_type, h.head_dim);
+    if (!table_row_bytes)
+        throw std::invalid_argument("graph PLE resident gather admits BF16 or Q8_0 tables only");
+    if (h.ngram_size < 2 || h.ngram_size > PleHistoryHashContract::maximum_ngram ||
         !h.heads_per_ngram || h.head_count != (h.ngram_size - 1) * h.heads_per_ngram ||
-        h.head_count > PleHashContract::maximum_heads || !h.head_dim || h.head_dim > 256 ||
+        h.head_count > PleHistoryHashContract::maximum_heads || !h.head_dim || h.head_dim > 256 ||
         h.row_bytes != static_cast<std::uint64_t>(h.head_dim) * 2 || !vocabulary ||
         h.eos_token_id >= vocabulary || !context || !h.minimum_table_rows ||
-        h.minimum_table_rows > std::numeric_limits<std::uint64_t>::max() / h.row_bytes)
+        h.minimum_table_rows > std::numeric_limits<std::uint64_t>::max() / h.row_bytes ||
+        h.minimum_table_rows > std::numeric_limits<std::uint64_t>::max() / table_row_bytes)
         throw std::invalid_argument("graph PLE hash geometry is invalid");
     for (std::uint32_t i = 0; i < h.head_count; ++i)
         if (!h.head_vocab_sizes[i] || h.head_offsets[i] >= h.minimum_table_rows ||
@@ -40,7 +45,7 @@ void validate_graph_ple_bindings(const PleHashContract& h, std::uint32_t vocabul
         {args.memory.arena_base, args.memory.arena_bytes}, {status.arena_base, status.arena_bytes},
         {gathered.address, gathered.bytes}, {previous.arena_base, previous.arena_bytes},
         {next.arena_base, next.arena_bytes}}};
-    check(ranges[0], h.minimum_table_rows * h.row_bytes, 2);
+    check(ranges[0], h.minimum_table_rows * table_row_bytes, 2);
     check(ranges[1], graph_input_layout(1).bytes, 8);
     check(ranges[2], 4, 4);
     check(ranges[3], h.head_count * h.row_bytes, 2);

@@ -309,7 +309,8 @@ inline bool pick_fold_enabled() {
 namespace candidates = screened_head_candidates;
 
 template <candidates::Format Format, bool Tiled = false>
-__global__ void __launch_bounds__(128) packed_pass2_kernel(HeadSpec head, const float* x, unsigned stride, float* y,
+__global__ void __launch_bounds__(screened_head_plan::kPackedPass2Threads) packed_pass2_kernel(HeadSpec head,
+    const float* x, unsigned stride, float* y,
     const State* state, const std::uint32_t* ids, unsigned capacity, std::size_t y_stride, std::size_t ids_stride) {
     const std::size_t row = blockIdx.y;
     candidates::rescore<Format, Tiled>(head.candidates, head.width, head.rows, capacity, x + row * stride,
@@ -323,7 +324,8 @@ inline void launch_packed_pass2(HeadSpec head, const float* x, unsigned stride, 
     using enum candidates::Format;
     const auto kernel = head.candidates.format == int8_row ? packed_pass2_kernel<int8_row> :
         head.candidates.tiled ? packed_pass2_kernel<q6p32, true> : packed_pass2_kernel<q6p32>;
-    kernel<<<grid, 128, 0, stream>>>(head, x, stride, y, state, ids, capacity, y_stride, ids_stride);
+    kernel<<<grid, screened_head_plan::kPackedPass2Threads, 0, stream>>>(head, x, stride, y, state, ids, capacity, y_stride,
+        ids_stride);
 }
 
 // The five launches. x: FP32 [width], 16-byte aligned (the incumbent's requirement too). scratch: scratch_layout bytes,

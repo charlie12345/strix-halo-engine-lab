@@ -49,7 +49,7 @@ using codec::e2m1_encode;
 DS41A_HD float e8m0_value(std::uint8_t e) { return codec::e8m0(e); }
 DS41A_HD float e4m3_value(std::uint8_t c) { return codec::e4m3(c); }
 DS41A_HD float e2m1_value(std::uint8_t c) { return codec::e2m1(c); }
-DS41A_HD int e2m1_int2(std::uint8_t c) { return codec::e2m1_doubled(c); }
+DS41A_HD int e2m1_int2(std::uint8_t c) { return codec::fp4_e2m1_times_two(c); }
 DS41A_HD int log2_ceil(float x) {  // ceil(log2(x)) from the bits, x > 0 (the reference's fast_log2_ceil)
     return codec::log2_ceil_positive_normal(x);
 }

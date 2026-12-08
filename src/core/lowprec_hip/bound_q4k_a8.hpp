@@ -2,7 +2,7 @@
 
 // Included after the routed A8 view and dot-product traits.
 
-// iu8 WMMA forms of project_prefill/down_prefill, bit-identical to them. A CSR batch holds at
+// iu8 WMMA forms of project_quantized_prefill/down_prefill, bit-identical to them. A CSR batch holds at
 // most 16 assignments of one expert: the M = 16 rows of v_wmma_i32_16x16x16_iu8 (rows past the
 // batch are zero codes, their D elements are never stored and skip the epilogue in pairs). Per
 // 32-value group, two WMMAs (K = 16 + 16) on an accumulator of 0x4b400000 give the exact int32
@@ -15,7 +15,7 @@
 // ascending groups, same tree. Q4_K/Q5_K nibbles (plus the Q5 high bit) and Q5_1 u5 codes are
 // unsigned 0..31, Q8_0 signed: all exact as signed int8 operands. Layouts (wave32): A lane
 // i%16 = row i, B lane i%16 = output i, D element e of lane l = (row 2e + l/16, output l%16);
-// the upper half wave repeats A/B. The epilogue quantizer and the stores are project_prefill's.
+// the upper half wave repeats A/B. The epilogue quantizer and the stores are project_quantized_prefill's.
 typedef int wmma_v4i __attribute__((ext_vector_type(4)));
 typedef int wmma_v8i __attribute__((ext_vector_type(8)));
 struct __attribute__((aligned(4))) Dword4 { unsigned x,y,z,w; };
@@ -159,7 +159,7 @@ __device__ __forceinline__ void gate_up_chains(const unsigned char* w,const Wmma
 // Gate/up of one CSR batch (<= 16 assignments) for Waves/2 16-output tiles: wave w runs matrix
 // w%2 (gate, up) of tile w/2. Grid x = batch, y = output tile.
 template<bool Q5K,unsigned Waves,bool KQuantBatch=false,bool FloatDown=false>
-__global__ __launch_bounds__(32U*Waves) void project_prefill_wmma(const unsigned char* gate,const unsigned char* up,PrefillRows view,
+__global__ __launch_bounds__(32U*Waves) void project_quantized_prefill_wmma(const unsigned char* gate,const unsigned char* up,PrefillRows view,
     unsigned hidden,unsigned outputs,float swiglu_limit) {
     constexpr unsigned Outs=8U*Waves,Groups=max_hidden/32U;
     const auto& csr=view.csr;
@@ -191,7 +191,7 @@ __global__ __launch_bounds__(32U*Waves) void project_prefill_wmma(const unsigned
 #pragma unroll
     for(unsigned e=0;e<8U;++e)if(2U*e+h<count)lds.tile[m][2U*e+h][16U*t+i]=result[e];
     __syncthreads();
-    // Serial down_activation_quantize (project_prefill's epilogue) for each staged (row, slot)
+    // Serial down_activation_quantize (project_quantized_prefill's epilogue) for each staged (row, slot)
     // and 32-output group of the CTA, one wave per pair.
     constexpr unsigned Quads=Outs/32U;
     for(unsigned job=wave;job<count*Quads;job+=Waves) {

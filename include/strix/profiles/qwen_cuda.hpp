@@ -151,6 +151,13 @@ inline constexpr Lever table[] = {
      .kind = Kind::exact, .ready = {true, true, true, true}, .runnable = {true, true, true, true},
      .target = "", .off = "0",
      .source = "wide 128-row tile form of the tensor-core GSQ experts: exact by construction (bitwise the tile form); timing pending", .identity = {{{"0", "v1"}}}},
+    // FP32 residual streams and router input for resident target decode and verify. Explicit FAST/TURBO only.
+    {.name = "decode_f32_residual", .env = "STRIX_QWEN_DECODE_F32_RESIDUAL", .option = "", .value = {},
+     .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, false},
+     .runnable = {false, true, false, true}, .target = "fp32-residual-router-v1", .off = "0",
+     .source = "opt-in FP32 HC streams and router input in CUDA resident target decode and verify; gate pending",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "fp32-residual-router-v1"}}},
+     .omit_builtin_ladder = true},
 };
 inline std::span<const Lever> levers() { return table; }
 // Ladder rows of this table: incumbent grants of the cells the resolver ran (provisional) before the ladder rule.

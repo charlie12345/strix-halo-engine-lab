@@ -1,7 +1,13 @@
 #pragma once
 
 #include "strix/ernie/pair_session.hpp"
+#include "strix/pair/lane_overlap.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
+
+#include <chrono>
+#include <functional>
+#include <map>
+#include <string>
 
 namespace strix::ernie::pair {
 
@@ -73,6 +79,10 @@ public:
     // host bookkeeping on both ranks, and the reply is one id. Not for a sampled lane (the reply carries the scores)
     // nor a lane that feeds the model drafter (the follower's draft.keep reads the last forward's rows).
     [[nodiscard]] bool decode_overlappable() const { return !scores_ && !live_; }
+    // The packed decode round replies to this lane with its id only (no score frame), so the reply may stay unread while
+    // the lead still sends the other cohort's seam. The follower advances a live lane's drafter inside the round, so a
+    // live lane needs nothing more in a packed round.
+    [[nodiscard]] bool decode_reply_small() const { return !scores_; }
     [[nodiscard]] std::uint32_t decode_frontier(std::uint32_t rows = 1U) const {
         if (!opened_ || position_ >= end_ - 1U || rows > verify_room(position_) || rows > end_ - 1U - position_)
             throw std::logic_error("ernie pair: decode round exceeds a lane's frontier");
@@ -179,13 +189,12 @@ private:
 
 // Lead half of the packed decode command. Each slot owns its score row and
 // frontier, as with a solo verify. The caller aborts the pair on a wire error.
+// Issue half: stage 0 of the packed round and its sends (command, members, seam).
 template <class Device, class Link, class SlotFor>
-void lead_group_decode(Device& device, Link& link, ::strix::pair::layers::CohortLayers& payload,
-                       ::strix::pair::layers::LayerDecodeRound& round,
-                       std::span<const std::uint32_t> lanes, std::span<const std::uint32_t> ids,
-                       std::span<std::uint32_t> top, SlotFor&& slot_for) {
-    if (lanes.size() != ids.size() || ids.size() != top.size())
-        throw std::invalid_argument("ernie pair: decode round token extent");
+void issue_group_decode(Device& device, Link& link, ::strix::pair::layers::CohortLayers& payload,
+                        ::strix::pair::layers::LayerDecodeRound& round,
+                        std::span<const std::uint32_t> lanes, std::span<const std::uint32_t> ids, SlotFor&& slot_for) {
+    if (lanes.size() != ids.size()) throw std::invalid_argument("ernie pair: decode round token extent");
     const auto plan = round.plan(lanes, [&](std::uint32_t lane) { return slot_for(lane).decode_frontier(); });
     const auto hidden = device.lead_group(plan, ids);
     if (hidden.size() != lanes.size() * kFlatFloats)
@@ -193,9 +202,232 @@ void lead_group_decode(Device& device, Link& link, ::strix::pair::layers::Cohort
     send_value(link, CohortCommand{CohortOp::decode_round, static_cast<std::uint32_t>(lanes.size())});
     link.send(std::as_bytes(lanes));
     payload.send(std::as_bytes(hidden));
+}
+
+// Finish half: the last stage's ids (and each scored lane's frame), then every member's frontier advances.
+template <class SlotFor>
+void finish_group_decode_round(::strix::pair::layers::CohortLayers& payload, std::span<const std::uint32_t> lanes,
+                               std::span<std::uint32_t> top, SlotFor&& slot_for) {
+    if (lanes.size() != top.size()) throw std::invalid_argument("ernie pair: decode round token extent");
     payload.receive(std::as_writable_bytes(top));
     for (const auto lane : lanes) slot_for(lane).finish_group_decode();
 }
+
+template <class Device, class Link, class SlotFor>
+void lead_group_decode(Device& device, Link& link, ::strix::pair::layers::CohortLayers& payload,
+                       ::strix::pair::layers::LayerDecodeRound& round,
+                       std::span<const std::uint32_t> lanes, std::span<const std::uint32_t> ids,
+                       std::span<std::uint32_t> top, SlotFor&& slot_for) {
+    if (lanes.size() != ids.size() || ids.size() != top.size())
+        throw std::invalid_argument("ernie pair: decode round token extent");
+    issue_group_decode(device, link, payload, round, lanes, ids, slot_for);
+    finish_group_decode_round(payload, lanes, top, slot_for);
+}
+
+// --pair-decode-shape (rank 0, with --pair-decode-batch on). grouped: one packed round of every ready row (the control
+// and the default). rotated: the rows of each step go out as two cohorts whenever the step is admitted. auto: the shared
+// choose_decode_shape picks from this lead's own stage timings, and the shared meter demotes rotation when its measured
+// rounds do not beat grouped. The follower is unchanged: it serves the cohorts' commands in arrival order.
+enum class DecodeShapeMode : std::uint8_t { grouped, rotated, automatic };
+
+[[nodiscard]] inline std::optional<DecodeShapeMode> parse_decode_shape(std::string_view word) {
+    if (word == "grouped") return DecodeShapeMode::grouped;
+    if (word == "rotated") return DecodeShapeMode::rotated;
+    if (word == "auto") return DecodeShapeMode::automatic;
+    return std::nullopt;
+}
+[[nodiscard]] inline const char* decode_shape_mode_name(DecodeShapeMode mode) noexcept {
+    switch (mode) {
+    case DecodeShapeMode::grouped: return "grouped";
+    case DecodeShapeMode::rotated: return "rotated";
+    case DecodeShapeMode::automatic: return "auto";
+    }
+    return "?";
+}
+
+// What one step ran (decode work for the shared receipts) and, when rotation was asked for but not run, why.
+struct DecodeShapeStep {
+    ::strix::pair::DecodeShape shape = ::strix::pair::DecodeShape::grouped;
+    std::uint32_t passes = 1U, max_pass_rows = 0U;
+    const char* kept_grouped = nullptr;
+};
+
+// The ERNIE binder of the shared cohort rotation (strix/pair/lane_overlap.hpp). The shared scheduler hands it one step
+// at a time, so the two cohorts rotate inside the step: issue A, issue B, finish A, finish B (rotate_decode_cohorts with
+// one round per cohort, drained_steps pricing). A cohort of two or more rows is a packed decode round; a one-row cohort
+// is that lane's own decode (issue_decode / finish_decode).
+// Admission of a step (otherwise the step is one packed round):
+//   - a one-way payload (CohortLayers::one_way: the transport verifies delivery); an acknowledged bulk send would read
+//     the first cohort's reply as its acknowledgement;
+//   - rows_invariant: the binder's contract that a row's ids depend neither on the other rows nor on the row count
+//     (the rank's batch-invariant decode); without it neither cohort may leave the packed round;
+//   - two non-empty cohorts;
+//   - the first cohort's reply stays unread while the second's seam is sent, so it must be ids only
+//     (decode_reply_small) and, for a one-row cohort, overlappable (its commit is sent after the second cohort).
+//     The second cohort is finished last, so it may read scores or feed the drafter.
+// Timings (auto and rotated): stage 0 = the lead's issue time per cohort (stage-0 forward + sends); last = the wait for
+// a reply of a pass that ran alone (packed rounds only). Exactness: each row keeps its own state and frontier; with the
+// rows_invariant contract the ids equal the packed round's. Failure: a throw leaves up to two rounds on the wire, the
+// caller aborts the pair (as for every wire error).
+class PairDecodeShapes {
+public:
+    using Clock = std::function<double()>;  // milliseconds, monotonic
+
+    PairDecodeShapes(DecodeShapeMode mode, bool rows_invariant, Clock now = {}, std::size_t window = 64U,
+                     std::size_t min_samples = 8U)
+        : mode_(mode), rows_invariant_(rows_invariant), now_(now ? std::move(now) : Clock(steady_ms)),
+          meter_(window, min_samples) {}
+
+    [[nodiscard]] DecodeShapeMode mode() const { return mode_; }
+    [[nodiscard]] ::strix::pair::DecodeShapeMeter& meter() { return meter_; }
+    [[nodiscard]] const ::strix::pair::DecodeShapeMeter& meter() const { return meter_; }
+    [[nodiscard]] std::uint64_t kept_grouped(std::string_view reason) const {
+        const auto it = kept_.find(std::string(reason));
+        return it == kept_.end() ? 0U : it->second;
+    }
+
+    // select(lane): the lead device's slot selection before a one-row cohort's own decode.
+    template <class Device, class Link, class SlotFor, class Select>
+    DecodeShapeStep decode(Device& device, Link& link, ::strix::pair::layers::CohortLayers& payload,
+                           ::strix::pair::layers::LayerDecodeRound& round, std::span<const std::uint32_t> lanes,
+                           std::span<const std::uint32_t> ids, std::span<std::uint32_t> top, SlotFor&& slot_for,
+                           Select&& select) {
+        namespace sp = ::strix::pair;
+        if (lanes.size() != ids.size() || ids.size() != top.size())
+            throw std::invalid_argument("ernie pair: decode round token extent");
+        const auto rows = static_cast<std::uint32_t>(lanes.size());
+        if (mode_ == DecodeShapeMode::grouped) {  // the incumbent packed round, untimed
+            lead_group_decode(device, link, payload, round, lanes, ids, top, slot_for);
+            return {sp::DecodeShape::grouped, 1U, rows, nullptr};
+        }
+        if (rows < 2U) throw std::logic_error("ernie pair: a packed decode round needs two rows");
+        for (std::size_t i = 0; i < lanes.size(); ++i)
+            for (std::size_t j = 0; j < i; ++j)
+                if (lanes[i] == lanes[j]) throw std::invalid_argument("ernie pair: duplicate decode round lane");
+        rows_.clear();
+        double state = 0.0;
+        for (std::uint32_t i = 0; i < rows; ++i) {
+            const double context = static_cast<double>(slot_for(lanes[i]).decode_frontier());
+            rows_.push_back({i, context});
+            state += context;
+        }
+        sp::DecodeShapeInputs in;
+        in.rows = rows_;
+        in.rows_invariant = rows_invariant_;
+        in.lanes_allowed = false;  // the per-lane form is the --pair-decode-batch off route
+        in.drained_steps = true;
+        auto cohorts = sp::split_decode_cohorts(rows_);
+        const char* refusal = payload.one_way() ? admit(cohorts, lanes, slot_for) : "acked-payload";
+        const auto choice = meter_.choose(in);  // nullopt until both stages have their samples
+        const double grouped_ms = choice ? choice->grouped_ms : 0.0;
+        const double rotated_ms = choice && std::isfinite(choice->rotated_ms) ? choice->rotated_ms : 0.0;
+        if (!refusal && mode_ == DecodeShapeMode::automatic) {
+            if (!choice) refusal = "unmeasured";
+            else if (meter_.demoted(sp::DecodeShape::rotated)) refusal = "demoted";
+            else if (choice->shape != sp::DecodeShape::rotated) refusal = "predicted-grouped";
+        }
+        if (refusal) {
+            ++kept_[refusal];
+            const double t0 = now_();
+            issue_group_decode(device, link, payload, round, lanes, ids, slot_for);
+            const double t1 = now_();
+            finish_group_decode_round(payload, lanes, top, slot_for);
+            const double t2 = now_();
+            meter_.first.add(rows, state, t1 - t0);
+            meter_.last.add(rows, state, t2 - t1);
+            meter_.record(sp::DecodeShape::grouped, grouped_ms, grouped_ms, t2 - t0);
+            return {sp::DecodeShape::grouped, 1U, rows, refusal};
+        }
+        std::array<std::vector<std::uint32_t>, 2> c_lanes, c_ids, c_top;
+        std::array<double, 2> c_state{};
+        for (std::size_t c = 0; c < 2U; ++c)
+            for (const auto row : cohorts[c]) {
+                c_lanes[c].push_back(lanes[row]);
+                c_ids[c].push_back(ids[row]);
+                c_top[c].push_back(0U);
+                c_state[c] += rows_[row].state_cost;
+            }
+        std::array<bool, 2> issued{};
+        const double t0 = now_();
+        const auto stats = sp::rotate_decode_cohorts(
+            [&](std::size_t c) {
+                if (issued[c]) return false;  // one round per cohort: the step drains
+                issued[c] = true;
+                const double start = now_();
+                if (c_lanes[c].size() == 1U) {
+                    select(c_lanes[c][0]);
+                    slot_for(c_lanes[c][0]).issue_decode(c_ids[c]);
+                } else {
+                    issue_group_decode(device, link, payload, round, c_lanes[c], c_ids[c], slot_for);
+                }
+                meter_.first.add(c_lanes[c].size(), c_state[c], now_() - start);
+                return true;
+            },
+            [&](std::size_t c) {
+                if (c_lanes[c].size() == 1U) {
+                    select(c_lanes[c][0]);
+                    slot_for(c_lanes[c][0]).finish_decode(c_ids[c], c_top[c]);
+                } else {
+                    finish_group_decode_round(payload, c_lanes[c], c_top[c], slot_for);
+                }
+            });
+        meter_.record(sp::DecodeShape::rotated, rotated_ms, grouped_ms, now_() - t0);
+        if (stats.finished != 2U) throw std::logic_error("ernie pair: a decode cohort did not finish");
+        for (std::size_t c = 0; c < 2U; ++c)
+            for (std::size_t k = 0; k < cohorts[c].size(); ++k) top[cohorts[c][k]] = c_top[c][k];
+        return {sp::DecodeShape::rotated, 2U,
+                static_cast<std::uint32_t>(std::max(cohorts[0].size(), cohorts[1].size())), nullptr};
+    }
+
+    // One receipt line: mode, contract, rounds per shape with mean predicted and measured ms, regret, refusals.
+    [[nodiscard]] std::string describe() const {
+        namespace sp = ::strix::pair;
+        std::string out = std::string("ernie pair decode shape mode=") + decode_shape_mode_name(mode_) +
+                          " rows_invariant=" + (rows_invariant_ ? "1" : "0");
+        for (const auto shape : {sp::DecodeShape::grouped, sp::DecodeShape::rotated}) {
+            const auto& r = meter_.total(shape);
+            const double n = r.rounds == 0U ? 1.0 : static_cast<double>(r.rounds);
+            out += std::string(" ") + sp::decode_shape_name(shape) + "{rounds=" + std::to_string(r.rounds) +
+                   " predicted_ms=" + std::to_string(r.predicted_ms / n) + " measured_ms=" +
+                   std::to_string(r.measured_ms / n) + "}";
+        }
+        out += " rotated_regret_ms=" + std::to_string(meter_.regret_ms(sp::DecodeShape::rotated));
+        for (const auto& [reason, count] : kept_) out += " kept_grouped." + reason + "=" + std::to_string(count);
+        return out;
+    }
+
+private:
+    static double steady_ms() {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    // Orders the cohorts so the first one may stay unread; nullptr when the step may rotate.
+    template <class SlotFor>
+    const char* admit(::strix::pair::DecodeCohorts& cohorts, std::span<const std::uint32_t> lanes,
+                      SlotFor&& slot_for) const {
+        if (!rows_invariant_) return "rows-not-invariant";
+        if (cohorts[0].empty() || cohorts[1].empty()) return "one-cohort";
+        const auto may_lead = [&](const std::vector<std::uint32_t>& cohort) {
+            for (const auto row : cohort) {
+                auto& slot = slot_for(lanes[row]);
+                if (!slot.decode_reply_small()) return false;
+                if (cohort.size() == 1U && !slot.decode_overlappable()) return false;
+            }
+            return true;
+        };
+        const bool first = may_lead(cohorts[0]), second = may_lead(cohorts[1]);
+        if (!first && !second) return "scored-reply";
+        // Prefer a packed round first: the lone lane's own decode then runs last, with nothing issued after it.
+        if (!first || (second && cohorts[0].size() == 1U && cohorts[1].size() > 1U)) std::swap(cohorts[0], cohorts[1]);
+        return nullptr;
+    }
+
+    DecodeShapeMode mode_;
+    bool rows_invariant_;
+    Clock now_;
+    ::strix::pair::DecodeShapeMeter meter_;
+    std::vector<::strix::pair::DecodeRow> rows_;
+    std::map<std::string, std::uint64_t> kept_;
+};
 
 // One grouped target pass, with a separate prefix commit for each slot.
 template <class Device, class Link, class SlotFor>

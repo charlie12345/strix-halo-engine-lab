@@ -1,6 +1,6 @@
 #pragma once
 // Device side of the TP2 exchange format (xport/exchange_format.hpp), HIP backend core: the pack body a producer /
-// copy kernel runs (FP32 to a packed 16-bit format, RNE) and the exact widening loads the consumer uses.
+// copy kernel runs and the widening loads the consumer uses.
 #include <hip/hip_runtime.h>
 #include "exchange_format.hpp"
 
@@ -76,6 +76,45 @@ __device__ inline bool pack_half_grid(void* dst, const float* src, std::size_t e
         else d[i] = pack_f16x8(s[2 * i], s[2 * i + 1], overflow);
     }
     return overflow;
+}
+
+// Sixteen adjacent lanes cover one scale group. Each lane owns an integral
+// packet of bytes, so packs at every width need no overlapping stores.
+template<unsigned Bits>
+__device__ inline bool pack_block_grid(void* dst, const float* src, std::size_t elems) {
+    using namespace dist::block_partials;
+    const auto thread = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const auto stride = static_cast<std::size_t>(gridDim.x) * blockDim.x / kPackets;
+    const unsigned packet = threadIdx.x % kPackets;
+    const auto count = blocks(elems);
+    bool invalid = false;
+    for (std::size_t b = thread / kPackets; b < count; b += stride) {
+        std::uint32_t words[kPacketValues], scale = 0;
+        const auto first = b * kValues + packet * kPacketValues;
+#pragma unroll
+        for (unsigned i = 0; i < kPacketValues; ++i) {
+            words[i] = first + i < elems ? float_word(src[first + i]) : 0U;
+            const auto mag = magnitude(words[i]);
+            invalid |= mag >= kInfinity;
+            if (mag < kInfinity && mag > scale) scale = mag;
+        }
+#pragma unroll
+        for (int step = static_cast<int>(kPackets) / 2; step != 0; step >>= 1) {
+            const auto peer = __shfl_xor(scale, step, static_cast<int>(kPackets));
+            if (peer > scale) scale = peer;
+        }
+        auto* block = static_cast<std::byte*>(dst) + b * kBlockBytes<Bits>;
+        if (packet == 0) write_word<kScaleBytes>(block, scale);
+        pack_packet<Bits>(block + kScaleBytes + packet * kPacketBytes<Bits>, words, scale);
+    }
+    return invalid;
+}
+
+template<unsigned Bits>
+__device__ inline void widen_block_packet(const void* src, std::size_t packet, float* dst) {
+    using namespace dist::block_partials;
+    const auto* block = static_cast<const std::byte*>(src) + (packet / kPackets) * kBlockBytes<Bits>;
+    unpack_packet<Bits>(block, static_cast<unsigned>(packet % kPackets), dst);
 }
 
 }  // namespace strix::xport::hip

@@ -49,6 +49,9 @@ inline constexpr std::array yarn_environment_rules{
     // STRIX_QWEN_ALLON (include/strix/qwen_allon.hpp) only fills the per-lever variables that are still unset, before
     // main; it has no execution effect of its own. Each variable it exports is classified by its own row, so a lever
     // this table refuses is named in the refusal instead of the profile switch.
+    YarnEnvironmentRule{"STRIX_HIP_CATALOGUE_STEP", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_HC_LOADS_AHEAD", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_MOE_WAVE_AHEAD", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_QWEN_ALLON", YarnEnvironmentClass::nonrotary, "0|1|exact|fast"},
     // ---- levers admitted after a rotary-site audit (qwen/yarn-levers) ----
     // Q4_K routed MoE direct-B fragments (STRIX_QPF2K_MOE_DIRECT_B): prepared planes from the mapped file and a different B-operand read (src/hip_moe_direct_b.inc);
@@ -64,6 +67,11 @@ inline constexpr std::array yarn_environment_rules{
     // MTP device handoff (STRIX_MTP_DEVICE_HANDOFF) is read by the MTP cycle only (src/hip_mtp_greedy_runtime.hip:26), so on the plain serial route it is
     // inert and admitted; yarn_mtp_environment_refusal refuses "1" with --mtp until the YaRN reader-ticket lifetime across its deferred completion is audited.
     YarnEnvironmentRule{"STRIX_MTP_DEVICE_HANDOFF", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_MTP_WINDOW_GRAPH", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_MTP_RESIDENT_WINDOW", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_MTP_DEVICE_ACCEPT", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_MTP_CONTINUATION", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_MTP_HISTORY_COPY", YarnEnvironmentClass::nonrotary, "off|gpu"},
     // Serving prompt-group size by load (STRIX_PROMPT_BATCH_AUTO) and sampled MTP acceptance (STRIX_MTP_SAMPLED_ACCEPT): both are inert on this route.
     // yarn_route_refusal refuses HTTP serving and MTP sampling before either reader runs, so the variables choose nothing and the composition profile
     // can export them (the sampled reader accepts rejection or coupled, src/token_sampling.cpp:68).
@@ -111,6 +119,22 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_PREFIX_FAIR_RECLAIM_IDLE", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_PREFILL_EXACT_FP16", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_PREFILL_HC_OUTPUT_WMMA", YarnEnvironmentClass::nonrotary, ""},
+    YarnEnvironmentRule{"STRIX_PREFILL_MOE_BF16_CODE", YarnEnvironmentClass::nonrotary, ""},
+    YarnEnvironmentRule{"STRIX_PREFILL_MOE_BF16_CODE_TILE_128", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_PREFILL_MOE_BF16_CODE_PERSISTENT", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_PREFILL_MOE_BF16_CODE_ACTIVATION", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_QWEN_CAPABILITY_PROMPT_F16", YarnEnvironmentClass::nonrotary, ""},
+    YarnEnvironmentRule{"STRIX_PREFILL_Q8_BF16", YarnEnvironmentClass::nonrotary, ""},
+    YarnEnvironmentRule{"STRIX_PREFILL_Q8_BF16_EPOCH", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_PREFILL_QSA_ATTEND_TR8", YarnEnvironmentClass::off_switch, "0"},
+    YarnEnvironmentRule{"STRIX_PREFILL_QSA_EIGHT_HEADS", YarnEnvironmentClass::off_switch, "0"},
+    YarnEnvironmentRule{"STRIX_PREFILL_GDN_SCAN_HISTORY", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_PREFILL_HC_NEXT_INJECT", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_PREFILL_PLE_DEDUP_IQ4", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_PREFILL_PLE_RAW_GPU", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_PREFILL_HC_DOWN_I8", YarnEnvironmentClass::nonrotary, ""},
+    YarnEnvironmentRule{"STRIX_PREFILL_HC_INJECT_NORM", YarnEnvironmentClass::nonrotary, ""},
+    YarnEnvironmentRule{"STRIX_PREFILL_TAIL_MASK32", YarnEnvironmentClass::nonrotary, ""},
     // These controls perform no rotation. MOE_DEFAULTED is a two-bit
     // provenance mask (0..3), not a boolean execution feature.
     YarnEnvironmentRule{"STRIX_QPF2K_MOE_DEFAULTED", YarnEnvironmentClass::nonrotary, ""},
@@ -147,6 +171,7 @@ inline constexpr std::array yarn_environment_rules{
     // R1 GDN preparation has no rotary arithmetic; QSA norm/RoPE is unchanged.
     YarnEnvironmentRule{"STRIX_QWEN_DECODE_FUSE", YarnEnvironmentClass::nonrotary, "0|1"},
     // Serial MoE glue launches (clear, route checks, quantizer, merge, scan, commit, status) perform no rotation.
+    YarnEnvironmentRule{"STRIX_MOE_ROUTE_VALIDATE_FUSED", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_MOE_R1_GLUE_FUSE", YarnEnvironmentClass::nonrotary, ""},
     // Last-layer cache-only QSA step (strix/qsa_cache_only.hpp): its only rotary site is the k norm/rope of the
     // full step (norm_rope group/wave/per-set kernels under with_qwen_rotary) with the q / index-query heads left out.
@@ -177,6 +202,7 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_SERIAL_LOGITS_DIGEST", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_PREFILL_LOGITS_DIGEST", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_PLE_ROLLING", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{ple_paged_switch, YarnEnvironmentClass::nonrotary, "0"},
     YarnEnvironmentRule{"STRIX_PLE_ROLLING_STATS", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_PLE_PRESTART_PROMPT", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_PLE_GAP_WITNESS", YarnEnvironmentClass::nonrotary, "0|1"},
@@ -184,6 +210,8 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_PLE_DIRECT_IO_STATS", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_DRAFT_Q4_ALL", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_DRAFT_WORTH", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_MTP_DEPTH_POLICY", YarnEnvironmentClass::nonrotary,
+        "adaptive|fixed:1|fixed:2|fixed:3|fixed:4|fixed:5|fixed:6|fixed:7|fixed:8"},
     YarnEnvironmentRule{"STRIX_MTP_CHAIN_SHADOW", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_DRAFT_POLL", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_DRAFT_TOP2", YarnEnvironmentClass::nonrotary, "0|1"},
@@ -213,7 +241,10 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_MTP_DOWN_WAVES", YarnEnvironmentClass::nonrotary, "8|16|32"},
     // These source-page scheduling/accounting controls add no rotary work.
     YarnEnvironmentRule{"STRIX_PLE_RECLAIM_STRICT", YarnEnvironmentClass::nonrotary, "0|1"},
-    YarnEnvironmentRule{"STRIX_PLE_STAGE_PREFETCH", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_PLE_PREPARED_ROWS_PREFETCH", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_PLE_BF16_ROWS", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_HIP_SHARED_GATE_SERIAL_ORDER", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_MOE_R1_CANONICAL_LANES", YarnEnvironmentClass::nonrotary, "0|1"},
     // OFF switches of code-default exact items (docs/optimizations.json off_switch); "1" is the code default.
     // Each OFF arm is the incumbent launch with the same bits and none adds a rotary site: the union merge
     // orders selections already made (hip_indexed_attention_launcher.hip:5969,6090); SCORE_ROWS64 picks the
@@ -227,6 +258,8 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_PREFILL_MOE_MERGE_VEC", YarnEnvironmentClass::off_switch, "0|1"},
     YarnEnvironmentRule{"STRIX_QPF2K_WMMA_PIN", YarnEnvironmentClass::off_switch, "0|1"},
     YarnEnvironmentRule{"STRIX_QPF2K_HC_UPCOPY", YarnEnvironmentClass::off_switch, "0|1"},
+    // Scratch placement only (setup reservation vs first-use allocation); the copied bytes are the same.
+    YarnEnvironmentRule{"STRIX_QPF2K_HC_UPCOPY_SETUP", YarnEnvironmentClass::off_switch, "0|1"},
     // HC_LOW32=1 keeps the FP32 low tail store an out16 projection skips by default (no reader; same bits either way);
     // HC_LOW32_POISON=1 fills that tail with NaN after the projection (census seam: the final hash must not move).
     YarnEnvironmentRule{"STRIX_QPF2K_HC_LOW32", YarnEnvironmentClass::off_switch, "0|1"},
@@ -257,6 +290,7 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_HCW_NORM16", YarnEnvironmentClass::refused, "", "changes HC norm arithmetic"},
     YarnEnvironmentRule{"STRIX_HCW_NORMFREE", YarnEnvironmentClass::refused, "", "HC norm route not qualified on YaRN"},
     YarnEnvironmentRule{"STRIX_QSA_FAST_TILE", YarnEnvironmentClass::refused, "", "QSA attend tiling not qualified on YaRN"},
+    YarnEnvironmentRule{"STRIX_QSA_DECODE_SPLIT_K", YarnEnvironmentClass::refused, "", "changes the decode attention split combine"},
     YarnEnvironmentRule{"STRIX_QSA_FAST_SPLITS", YarnEnvironmentClass::refused, "", "changes the QSA attend split combine"},
     YarnEnvironmentRule{"STRIX_QPF2K_GDN_PARTS", YarnEnvironmentClass::refused, "", "selects unqualified GDN parts"},
     YarnEnvironmentRule{"STRIX_QPF2K_QSA_TRACE", YarnEnvironmentClass::refused, "", "device trace not audited for YaRN"},
@@ -335,8 +369,15 @@ inline std::string yarn_environment_refusal(const Environment& environment, unsi
 }
 // Environment values that are classified per variable but only safe off the MTP route.
 inline std::string yarn_mtp_environment_refusal(const Options& o, const Environment& environment) {
+    // The deferred levers default OFF under YaRN (spec::mtp_deferred_default_on); only an explicit =1 is refused.
     if (o.mtp.enabled && env_is(environment, "STRIX_MTP_DEVICE_HANDOFF", "1"))
         return "YaRN MTP with STRIX_MTP_DEVICE_HANDOFF=1 is not audited (the rotary reader ticket must outlive the deferred completion); set it to 0";
+    if (o.mtp.enabled && env_is(environment, "STRIX_MTP_CONTINUATION", "1"))
+        return "YaRN MTP with STRIX_MTP_CONTINUATION=1 requires qualification of deferred rotary readers; set it to 0";
+    if (o.mtp.enabled && env_is(environment, "STRIX_MTP_RESIDENT_WINDOW", "1"))
+        return "YaRN MTP with STRIX_MTP_RESIDENT_WINDOW=1 is not audited; set it to 0";
+    if (o.mtp.enabled && env_is(environment, "STRIX_MTP_DEVICE_ACCEPT", "1"))
+        return "YaRN MTP with STRIX_MTP_DEVICE_ACCEPT=1 is not audited for deferred completion; set it to 0";
     if (o.mtp.enabled && env_is(environment, "STRIX_MTP_CONTROLLER", "depth") &&
         product_profile_prefill_f16_off(o))
         return "YaRN MTP depth controller is a candidate for FAST and TURBO";
@@ -503,6 +544,7 @@ inline EffectiveConfig resolve_yarn_config(const RequestedOptions& request,
                 // Bind storage arithmetic before compiling the admission identities.
                 std::string route_error;
                 resolve_moe_route_bf16(o, result.environment, false, capabilities.fp16_operands, route_error);
+                if (resolve_moe_kquant_route16(o, result.environment, manifest)) route_error.clear();
                 // The outer resolver withdraws declined profile proposals after admission.
                 if (!route_error.empty() && !moe_route_bf16_profile_owned(o)) return refuse(route_error);
                 validate_effective_options(o,model);

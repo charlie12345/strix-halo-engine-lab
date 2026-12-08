@@ -16,9 +16,9 @@
 
 unsigned qpf2k_hc_mask() {
     static const unsigned mask = [] {
-        const char* on = std::getenv("STRIX_QPF2K_HC");
+        const char* on = ::strix::qpf2k::raw("STRIX_QPF2K_HC");
         if (!on || on[0] != '1') return 0U;
-        const char* m = std::getenv("STRIX_QPF2K_HC_MASK");
+        const char* m = ::strix::qpf2k::raw("STRIX_QPF2K_HC_MASK");
         return m ? static_cast<unsigned>(std::strtoul(m, nullptr, 0)) : 0xffU;
     }();
     return qpf2k::suppressed(qpf2k::Item::hc) ? 0U : mask;
@@ -112,13 +112,14 @@ void qpf2k_compare(const char* what, const std::vector<unsigned char>& reference
 __global__ __launch_bounds__(256) void qpf2k_hc_pack_coef_kernel(const unsigned char* __restrict__ up, float4* __restrict__ coef,
     std::uint32_t hidden) {
     const unsigned index = blockIdx.x * 256U + threadIdx.x;
-    if (index >= hidden * 10U) return;
+    constexpr unsigned kBlocks = HcwGeometry::rank_blocks;  // fast-path geometry only (packed-coefficient output)
+    if (index >= hidden * kBlocks) return;
     const unsigned f = index % hidden, b = index / hidden;
     const unsigned char* block[4];
     float scale[4];
 #pragma unroll
     for (unsigned s = 0; s < 4U; ++s) {
-        block[s] = up + (static_cast<std::uint64_t>(s) * hidden + f) * 340U + b * 34U;
+        block[s] = up + (static_cast<std::uint64_t>(s) * hidden + f) * (kBlocks * 34U) + b * 34U;
         scale[s] = __half2float(__ushort_as_half(static_cast<unsigned short>(block[s][0] | (block[s][1] << 8U))));
     }
 #pragma unroll 4
@@ -278,7 +279,7 @@ __device__ __forceinline__ float qpf2k_cvt_ubyte(unsigned w, unsigned b) {
     }
 }
 bool qpf2k_hc_output3() {
-    static const bool on = strix::envcfg::flag("STRIX_QPF2K_HC_OUTPUT3", false);
+    static const bool on = ::strix::qpf2k::flag("STRIX_QPF2K_HC_OUTPUT3", false);
     return on && !qpf2k::suppressed(qpf2k::Item::hc_output3) && qpf2k_hc_mask() != 0U;
 }
 // STRIX_QPF2K_HC_OUTPUT3_BAND (0 default, 1..8, 12, 16, 24, 32, 48, 64): CTA permutation only; identical chains/epilogue.
@@ -287,7 +288,7 @@ constexpr bool qpf2k_hc_output3_band_valid(unsigned band) {
 }
 unsigned qpf2k_hc_output3_band() {
     static const unsigned band = [] {
-        const char* v = std::getenv("STRIX_QPF2K_HC_OUTPUT3_BAND");
+        const char* v = ::strix::qpf2k::raw("STRIX_QPF2K_HC_OUTPUT3_BAND");
         if (!v || !*v) return 0U;
         unsigned value = 0U;
         for (; *v; ++v) {
@@ -311,14 +312,15 @@ unsigned qpf2k_hc_output3_band() {
 constexpr std::uint32_t kQpf2kLowBandRows = 512U;
 unsigned qpf2k_hc_lowband() {
     static const unsigned mode = [] {
-        const char* v = std::getenv("STRIX_QPF2K_HC_LOWBAND");
+        const char* v = ::strix::qpf2k::raw("STRIX_QPF2K_HC_LOWBAND");
         if (!v || !v[0] || v[1] || v[0] < '0' || v[0] > '3') return 0U;
         return static_cast<unsigned>(v[0] - '0');
     }();
     return !qpf2k::suppressed(qpf2k::Item::hc_lowband) && qpf2k_hc_mask() != 0U ? mode : 0U;
 }
+template <class G = HcwGeometry>
 __device__ __forceinline__ std::uint64_t qpf2k_low_band_index(std::uint32_t k, std::uint32_t r) {
-    return static_cast<std::uint64_t>(r / kQpf2kLowBandRows) * (kHcwRank * kQpf2kLowBandRows) + k * kQpf2kLowBandRows +
+    return static_cast<std::uint64_t>(r / kQpf2kLowBandRows) * (G::rank * kQpf2kLowBandRows) + k * kQpf2kLowBandRows +
         r % kQpf2kLowBandRows;
 }
 // Bulk scalar-cache prefetch (Q > 0): one s_load_b32 per 64-byte line of the low values of Q rank steps, into a dummy SGPR
@@ -356,29 +358,82 @@ __global__ __launch_bounds__(256) void qpf2k_hc_up_copy_kernel(const uint4* __re
     const std::uint64_t i = static_cast<std::uint64_t>(blockIdx.x) * 256U + threadIdx.x;
     if (i < n) to[i] = from[i];
 }
-// The copy is a kernel on the call's stream (no copy-engine path or host staging); the per-stream scratch is reused by the
-// next call only after this call's output kernel (in-order stream). Declines (returns the original pointer): during stream
-// capture (no allocation there), for unaligned sizes/pointers, and below kQpf2kUpCopyMinRows rows (t2 trace: at 32 rows v3
-// alone already beats the base, 55 vs 79 us, and a 3.5 MB copy would cost about as much as the call).
+// The copy is a kernel on the call's stream (no copy-engine path or host staging). Declines (returns the original
+// pointer, same bytes read): during stream capture, for unaligned sizes/pointers, below kQpf2kUpCopyMinRows rows (t2
+// trace: at 32 rows v3 alone already beats the base, 55 vs 79 us, and a 3.5 MB copy would cost about as much as the
+// call), and when no scratch fits.
 constexpr std::uint32_t kQpf2kUpCopyMinRows = 256U;
+// One scratch image of the largest up weight an HC output site reads (streams x hidden Q8_0 rows of rank codes, over
+// the prompt WMMA geometries and the default HC geometry). It is a prefill pool like the other HC scratch: reserved at
+// owner setup (reserve_hyper_mix_prefill_pools) so the first prompt of at least kQpf2kUpCopyMinRows rows does not
+// allocate inside its timed prefill, and shared under the pool contract (one scheduler orders its launches: a site's
+// copy is consumed by its output kernel before the next site rewrites it).
+template <class... Gs>
+constexpr std::uint64_t qpf2k_hc_up_copy_capacity(::strix::core::hc::GeometryList<Gs...>) {
+    const auto bytes = [](std::uint64_t streams, std::uint64_t hidden, std::uint64_t rank_blocks) {
+        return streams * hidden * rank_blocks * 34U;
+    };
+    std::uint64_t m = bytes(HcwGeometry::streams, HcwGeometry::hidden, HcwGeometry::rank_blocks);
+    ((m = bytes(Gs::streams, Gs::hidden, Gs::rank_blocks) > m ? bytes(Gs::streams, Gs::hidden, Gs::rank_blocks) : m), ...);
+    return m;
+}
+// STRIX_QPF2K_HC_UPCOPY_SETUP=0 restores the first-use allocation (the comparison arm of the cold-start probe).
+bool qpf2k_hc_up_copy_setup() {
+    static const bool on = strix::envcfg::flag("STRIX_QPF2K_HC_UPCOPY_SETUP", true);
+    return on;
+}
+HipPrefillPool& qpf2k_hc_up_copy_pool() {
+    static HipPrefillPool pool;
+    return pool;
+}
+std::atomic<std::uint64_t> qpf2k_hc_up_copy_counters[4]{};  // setup bytes, first-use allocations, their host us, declines
+void qpf2k_hc_up_copy_reserve() {
+    if (!qpf2k_hc_upcopy() || !qpf2k_hc_up_copy_setup()) return;
+    const auto bytes = qpf2k_hc_up_copy_capacity(HcPromptGeometries{});
+    if (!qpf2k_hc_up_copy_pool().get(bytes, "HC up-weight copy scratch", true, false, true)) {
+        strix::profile::record_decline({"STRIX_QPF2K_HC_UPCOPY_SETUP", "1", "0", strix::profile::DeclineOrigin::memory, {},
+                                        "HC up copy scratch: setup reservation of " + std::to_string(bytes) +
+                                            " bytes (out of memory)"},
+                                       std::cerr);
+        return;
+    }
+    if (qpf2k_hc_up_copy_counters[0].exchange(bytes) != bytes)
+        std::fprintf(stderr, "qpf2k HC up copy scratch: %llu bytes reserved at setup\n", static_cast<unsigned long long>(bytes));
+}
 const void* qpf2k_hc_up_copy(const void* up, std::uint64_t bytes, std::uint32_t rows, hipStream_t stream) {
     if (rows < kQpf2kUpCopyMinRows || bytes % 16U || reinterpret_cast<std::uintptr_t>(up) % 16U) return up;
     hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
     if (hipStreamIsCapturing(stream, &capture) != hipSuccess || capture != hipStreamCaptureStatusNone) return up;
-    static std::mutex mutex;
-    static std::map<hipStream_t, std::pair<void*, std::uint64_t>> pools;
-    void* copy = nullptr;
-    {
+    auto& pool = qpf2k_hc_up_copy_pool();
+    void* copy = pool.reserved(bytes);
+    if (!copy) {
+        // No setup reservation (setup off, or an owner without HC setup): allocate once at first use, at the full
+        // capacity so every site fits, and report the host time it took. A failed allocation is not retried.
+        static std::mutex mutex;
+        static bool attempted = false;
         const std::lock_guard lock(mutex);
-        auto& pool = pools[stream];
-        // The copy is an optional optimization (default ON with v3): no scratch (allocation failed once, or a larger site) =
-        // decline and read the original weights, never fail the call.
-        if (!pool.first && !pool.second) {
-            if (hipMalloc(&pool.first, bytes) != hipSuccess) { (void)hipGetLastError(); pool.first = nullptr; pool.second = 1U; return up; }
-            pool.second = bytes;
+        if (!attempted && pool.empty()) {
+            attempted = true;
+            const auto capacity = std::max(bytes, qpf2k_hc_up_copy_capacity(HcPromptGeometries{}));
+            const auto start = std::chrono::steady_clock::now();
+            const bool ok = pool.get(capacity, "HC up-weight copy scratch", true, false, true) != nullptr;
+            const auto us = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - start).count());
+            qpf2k_hc_up_copy_counters[1].fetch_add(1U);
+            qpf2k_hc_up_copy_counters[2].fetch_add(us);
+            std::fprintf(stderr, "qpf2k HC up copy scratch: first-use allocation of %llu bytes %s in %llu us (rows %u)\n",
+                static_cast<unsigned long long>(capacity), ok ? "done" : "declined", static_cast<unsigned long long>(us), rows);
+            if (!ok)
+                strix::profile::record_decline({"STRIX_QPF2K_HC_UPCOPY", "1", "0", strix::profile::DeclineOrigin::memory, {},
+                                                "HC up copy scratch: first-use allocation of " + std::to_string(capacity) +
+                                                    " bytes failed"},
+                                               std::cerr);
         }
-        if (!pool.first || pool.second < bytes) return up;
-        copy = pool.first;
+        copy = pool.reserved(bytes);
+        if (!copy) {
+            qpf2k_hc_up_copy_counters[3].fetch_add(1U);
+            return up;
+        }
     }
     const std::uint64_t n = bytes / 16U;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, qpf2k_hc_up_copy_kernel, dim3(static_cast<unsigned>((n + 255U) / 256U)), dim3(256U), 0, stream,
@@ -435,9 +490,10 @@ __global__ __launch_bounds__(128) void qpf2k_hc_output3_band_kernel(HyperWideRow
 // LowMode (STRIX_QPF2K_HC_LOWBAND): bit 0 low_t in 512-row bands, bit 1 no low16 stores; the stored values are unchanged.
 // Bit 2 (qpf2k_hc_low32_skip(), out16 calls only): no FP32 low tail normalized[kHcwWidth + col]. Its readers are the FP32
 // outputs (lane-chain / tiled / persist) and the check snapshot, none of which an out16 call runs; low16 is unchanged.
-template <unsigned Depth, unsigned LowMode = 0U, bool Recompute = false>
+template <unsigned Depth, unsigned LowMode = 0U, bool Recompute = false, class G = HcwGeometry>
 __global__ __launch_bounds__(256) void qpf2k_hc_projection_kernel(HyperWideRows rows, const _Float16* __restrict__ pack,
     const float* __restrict__ inject, unsigned streams, _Float16* __restrict__ low16) {
+    using H = HcwShape<G>;
     static_assert(kHcwPitch == 40U, "recompute inverses occupy the eight K32 padding halves");
     __shared__ __align__(16) _Float16 bs[2][kHcwProjCols * kHcwPitch];
     __shared__ __align__(16) _Float16 as[8][32U * kHcwPitch];
@@ -456,8 +512,8 @@ __global__ __launch_bounds__(256) void qpf2k_hc_projection_kernel(HyperWideRows 
 #pragma unroll
     for (unsigned q = 0; q < 8U; ++q) valid |= (row0 + 4U * q + rq < rows.count ? 1U : 0U) << q;
     const bool injecting = inject && cb < streams;
-    const float* w = injecting ? inject + static_cast<std::uint64_t>(cb) * kHcwWidth + 4U * sub : inject;
-    const auto* bsrc = reinterpret_cast<const uint4*>(pack + static_cast<std::uint64_t>(cb) * kHcwStages * kHcwProjCols * 32U) + threadIdx.x;
+    const float* w = injecting ? inject + static_cast<std::uint64_t>(cb) * H::width + 4U * sub : inject;
+    const auto* bsrc = reinterpret_cast<const uint4*>(pack + static_cast<std::uint64_t>(cb) * H::stages * kHcwProjCols * 32U) + threadIdx.x;
     const unsigned bdst = (threadIdx.x / 4U) * kHcwPitch + (threadIdx.x % 4U) * 8U;
     struct ImageStage { float4 xa[8]; uint4 bw; float4 c; };
     struct RecomputeStage { uint2 xa[8]; uint4 bw; float4 c, nw; };
@@ -511,7 +567,7 @@ __global__ __launch_bounds__(256) void qpf2k_hc_projection_kernel(HyperWideRows 
             if constexpr (Recompute) {
                 const float weights[4] = {cur.nw.x, cur.nw.y, cur.nw.z, cur.nw.w};
                 const unsigned words[2] = {cur.xa[q].x, cur.xa[q].y};
-                const float inv = qpf2k_hc_padded_inverse(&as[0][0], kHcwPitch, wave * 32U + 4U * q + rq, stage / HcwGeometry::stream_stages);
+                const float inv = qpf2k_hc_padded_inverse(&as[0][0], kHcwPitch, wave * 32U + 4U * q + rq, stage / H::stream_stages);
                 float n[4];
 #pragma unroll
                 for (unsigned j = 0; j < 4U; ++j) {
@@ -545,7 +601,7 @@ __global__ __launch_bounds__(256) void qpf2k_hc_projection_kernel(HyperWideRows 
         __builtin_amdgcn_s_barrier();
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
         // Unconditional (the last Depth stages reload the final stage, never used): the waits stay countable.
-        load(cur, stage + Depth < kHcwStages ? stage + Depth : kHcwStages - 1U);
+        load(cur, stage + Depth < H::stages ? stage + Depth : H::stages - 1U);
 #pragma unroll
         for (unsigned h = 0; h < 2U; ++h) {
             const hcw_v16h a0 = hcw_lds_fragment(as[wave] + (lane % 16U) * kHcwPitch + 16U * h);
@@ -559,12 +615,12 @@ __global__ __launch_bounds__(256) void qpf2k_hc_projection_kernel(HyperWideRows 
         }
     };
     if constexpr (Depth == 2U) {
-        for (unsigned stage = 0; stage < kHcwStages; stage += 2U) {
+        for (unsigned stage = 0; stage < H::stages; stage += 2U) {
             body(sa, stage);
             body(sb, stage + 1U);
         }
     } else {
-        for (unsigned stage = 0; stage < kHcwStages; ++stage) body(sa, stage);
+        for (unsigned stage = 0; stage < H::stages; ++stage) body(sa, stage);
     }
     const float divisor = static_cast<float>(streams);
 #pragma unroll
@@ -576,9 +632,9 @@ __global__ __launch_bounds__(256) void qpf2k_hc_projection_kernel(HyperWideRows 
                 const unsigned r = row0 + 16U * t + 2U * e + lane / 16U, col = cb * kHcwProjCols + 16U * c + lane % 16U;
                 if (r >= rows.count) continue;
                 const float scaled = acc[t][c][e] / divisor, low = scaled * sigmoid(scaled);
-                if constexpr (!(LowMode & 4U)) wide_row(rows.normalized, rows.normalized_stride, r)[kHcwWidth + col] = low;
-                if constexpr (!(LowMode & 2U)) low16[static_cast<std::uint64_t>(r) * kHcwRank + col] = static_cast<_Float16>(low);
-                if constexpr ((LowMode & 1U) != 0U) rows.low_t[qpf2k_low_band_index(col, r)] = low;
+                if constexpr (!(LowMode & 4U)) wide_row(rows.normalized, rows.normalized_stride, r)[H::width + col] = low;
+                if constexpr (!(LowMode & 2U)) low16[static_cast<std::uint64_t>(r) * H::rank + col] = static_cast<_Float16>(low);
+                if constexpr ((LowMode & 1U) != 0U) rows.low_t[qpf2k_low_band_index<G>(col, r)] = low;
                 else if (rows.low_t) rows.low_t[static_cast<std::uint64_t>(col) * rows.low_t_pitch + r] = low;
             }
     if (!injecting) return;
@@ -770,9 +826,14 @@ struct Qpf2kInjectNormRows {
     float* normalized; std::uint64_t normalized_stride;
     float* recompute_inverse = nullptr; // [row][4], written by the existing norm reduction
     std::uint16_t* mirror = nullptr; std::uint64_t mirror_stride = 0; // recompute route: second copy of the stream rows
-    const float* norm;  // FP32 norm weights [4][2560] (ggml type 0; other types decline the fold)
+    const float* norm;  // FP32 norm weights [streams][hidden] (other types decline the fold)
     std::uint32_t count, hidden_size;
     float epsilon;
+    std::int8_t* down_codes = nullptr;
+    float* down_deltas = nullptr;
+    const float* next_inject = nullptr;
+    float* next_gates = nullptr;
+    std::uint64_t next_gates_stride = 0;
 };
 template <typename T> __device__ __forceinline__ T* qpf2k_row(T* base, std::uint64_t stride, std::uint32_t row) {
     return reinterpret_cast<T*>(reinterpret_cast<std::uintptr_t>(base) + static_cast<std::uint64_t>(row) * stride);
@@ -789,9 +850,12 @@ __device__ __forceinline__ std::uint32_t qpf2k_round_bf16(float value) {
 template <unsigned D> __device__ __forceinline__ float qpf2k_from_lane(float value) {
     return __shfl_down(value, D, 32);
 }
-template <bool Combine, bool Recompute = false>
-__global__ __launch_bounds__(128) void qpf2k_inject_norm_kernel(Qpf2kInjectNormRows a) {
-    constexpr unsigned H = kInjectNormHidden, C = H / 256U;
+template <bool Combine, bool Recompute, class Geometry, bool DownI8 = false, bool NextInject = false>
+__global__ __launch_bounds__(32U * Geometry::streams) void qpf2k_inject_norm_kernel(Qpf2kInjectNormRows a) {
+    constexpr unsigned H = Geometry::hidden, C = H / 256U;
+    static_assert(H % 256U == 0U && Geometry::streams == kInjectNormStreams);
+    static_assert(!NextInject || (DownI8 && !Recompute));
+    __shared__ __align__(16) float normalized_tile[NextInject ? Geometry::streams * H : 1U];
     const unsigned row = blockIdx.x, s = threadIdx.x / 32U, t = threadIdx.x % 32U;
     const auto* hyper = qpf2k_row(a.hyper, a.hyper_stride, row) + s * H + 8U * t;
     const auto* hidden = qpf2k_row(a.hidden, a.hidden_stride, row) + 8U * t;
@@ -867,7 +931,7 @@ __global__ __launch_bounds__(128) void qpf2k_inject_norm_kernel(Qpf2kInjectNormR
     const float total = __shfl(qpf2k_add(sum[1], sum[0]), 0, 32);
     const float inverse = rsqrtf(total / static_cast<float>(a.hidden_size) + a.epsilon);
     if constexpr (Recompute) {
-        if (t == 0U) a.recompute_inverse[4ULL * row + s] = inverse;
+        if (t == 0U) a.recompute_inverse[std::uint64_t{Geometry::streams} * row + s] = inverse;
         return;
     }
     const float* weight = a.norm + s * H + 8U * t;
@@ -881,13 +945,43 @@ __global__ __launch_bounds__(128) void qpf2k_inject_norm_kernel(Qpf2kInjectNormR
         for (unsigned j = 0; j < 8U; ++j) n[j] = qpf2k_mul(qpf2k_mul(inverse, qpf2k_bf16(w[j / 2U], j % 2U)), nw[j]);
         *reinterpret_cast<float4*>(normalized + 256U * c) = make_float4(n[0], n[1], n[2], n[3]);
         *reinterpret_cast<float4*>(normalized + 256U * c + 4U) = make_float4(n[4], n[5], n[6], n[7]);
+        if constexpr (NextInject) {
+            auto* next = normalized_tile + s * H + 8U * t + 256U * c;
+            reinterpret_cast<float4*>(next)[0] = make_float4(n[0], n[1], n[2], n[3]);
+            reinterpret_cast<float4*>(next)[1] = make_float4(n[4], n[5], n[6], n[7]);
+        }
+        if constexpr (DownI8) {
+            const auto offset = (std::uint64_t{row} * Geometry::streams + s) * H + 256U * c + 8U * t;
+            store_hc_down_i8_packet(n, a.down_codes + offset, a.down_deltas + offset / 32U, t);
+        }
+    }
+    if constexpr (NextInject) {
+        __syncthreads();
+        const auto* weights = a.next_inject + s * Geometry::streams * H;
+        const auto value = hcw_injection_chain<Geometry>(normalized_tile, weights, t & 7U);
+        if (t == 0U) qpf2k_row(a.next_gates, a.next_gates_stride, row)[s] = value;
     }
 }
 
-void qpf2k_launch_inject_norm(const Qpf2kInjectNormRows& a, bool combine, hipStream_t stream) {
-    const auto launch = [&]<bool Recompute>() {
-        if (combine) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_inject_norm_kernel<true, Recompute>), dim3(a.count), dim3(128U), 0, stream, a);
-        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_inject_norm_kernel<false, Recompute>), dim3(a.count), dim3(128U), 0, stream, a);
+void qpf2k_launch_inject_norm(const Qpf2kInjectNormRows& a, bool combine,
+    const HipHyperMixLauncherConfig& config, hipStream_t stream) {
+    const auto launch = [&]<class G>() {
+        const auto form = [&]<bool Recompute, bool DownI8 = false, bool NextInject = false>() {
+            if (combine) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_inject_norm_kernel<true, Recompute, G, DownI8, NextInject>),
+                dim3(a.count), dim3(32U * G::streams), 0, stream, a);
+            else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_inject_norm_kernel<false, Recompute, G, DownI8, NextInject>),
+                dim3(a.count), dim3(32U * G::streams), 0, stream, a);
+        };
+        if constexpr (std::is_same_v<G, HcwGeometry>) {
+            if (a.recompute_inverse) {
+                form.template operator()<true>();
+                return;
+            }
+        }
+        if (a.next_inject) form.template operator()<false, true, true>();
+        else if (a.down_codes) form.template operator()<false, true>();
+        else form.template operator()<false>();
     };
-    if (a.recompute_inverse) launch.template operator()<true>(); else launch.template operator()<false>();
+    if (!strix::core::hc::with_geometry(HcPromptGeometries{}, config.hidden_size, config.hc_count, config.lowrank, launch))
+        throw std::invalid_argument("HC inject norm geometry not compiled");
 }

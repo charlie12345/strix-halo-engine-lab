@@ -194,6 +194,14 @@ __device__ __forceinline__ void route_softmax_insert(
     }
 }
 
+// Both the LDS tree and its virtual-lane schedule use this comparison. The
+// sentinel test precedes the float comparison, including for NaN keys.
+__device__ __forceinline__ bool route_block_better(float other_value, unsigned other_index, float value, unsigned index,
+                                                   unsigned experts) {
+    return other_index != experts &&
+           (index == experts || other_value > value || (other_value == value && other_index < index));
+}
+
 // Block-tree k-pass selection. Policies retain the distinct per-thread scan
 // (single candidate versus strided experts), storage sizes and weight expression.
 template <class Policy>
@@ -208,8 +216,7 @@ __device__ __forceinline__ void route_block_topk(const Policy& policy, unsigned 
             if (t < stride) {
                 const float ov = best_value[t + stride];
                 const unsigned oi = best_index[t + stride];
-                const bool better = oi != policy.get_experts() &&
-                    (best_index[t] == policy.get_experts() || ov > best_value[t] || (ov == best_value[t] && oi < best_index[t]));
+                const bool better = route_block_better(ov, oi, best_value[t], best_index[t], policy.get_experts());
                 if (better) { best_value[t] = ov; best_index[t] = oi; }
             }
             __syncthreads();

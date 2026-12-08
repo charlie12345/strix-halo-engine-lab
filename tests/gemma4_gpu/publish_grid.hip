@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include "strix/levers.hpp"
 
 using namespace strix::gemma4;
 using namespace strix::gemma4::gpu;
@@ -169,7 +170,7 @@ void bench() {
 int main(int argc, char** argv) try {
     require_device();
     // The grid policy must not silently change existing Gemma4 serving.
-    if (std::getenv("STRIX_G4_KV_PUBLISH_GRID") == nullptr)
+    if (::strix::levers::raw("STRIX_G4_KV_PUBLISH_GRID") == nullptr)
         CHECK(g4kv::publish_order() == g4kv::PublishOrder::ordered);
     unsigned cases = 0;
     for (const auto& [start, rows] : std::vector<std::pair<std::uint64_t, unsigned>>{

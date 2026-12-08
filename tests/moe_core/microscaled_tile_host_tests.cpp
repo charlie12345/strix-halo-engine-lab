@@ -30,14 +30,14 @@ namespace packed = strix::weight::microscaled;
 using Small = tile::TileShape<native::kDecodeMBlocks, tile::kDecodeOutputs>;
 using Wide = tile::TileShape<native::kTileMBlocks, tile::kTileOutputs>;
 
-bool resident_grouped_decode_admission() {
+bool resident_expert_batch_decode_admission() {
     namespace lp = strix::lowprec;
     using enum packed::MatrixFormat;
-    const auto normal = lp::grouped_decode_capability(lp::capabilities(lp::Device::rdna35));
+    const auto normal = lp::expert_batch_decode_capability(lp::capabilities(lp::Device::rdna35));
     const auto registers = lp::hip_register_decode_capability("gfx1151:xnack-");
     std::array format{nvfp4, mxfp8, nvfp4, mxfp8};
     const auto bind = [&](auto requested, unsigned max_rows, std::ostream& receipt) {
-        return lp::bind_resident_grouped_decode(requested, max_rows, static_cast<unsigned>(format.size()),
+        return lp::bind_resident_expert_batch_decode(requested, max_rows, static_cast<unsigned>(format.size()),
             [&](unsigned image) { return format[image]; }, "STRIX_INK_WIDE_GROUPED_MOE", receipt);
     };
     for (const auto caps : {normal, registers}) {
@@ -68,6 +68,10 @@ constexpr bool narrow_prefill_admission() {
            !hip_repacked_prefill_rows_invariant(Format::mxfp8, "gfx1151") &&
            !hip_repacked_prefill_rows_invariant(Format::sp3, "gfx1151") &&
            !hip_repacked_prefill_rows_invariant(Format::affine4, "gfx1151") &&
+           cuda_repacked_prefill_rows_invariant(Format::nvfp4) &&
+           !cuda_repacked_prefill_rows_invariant(Format::mxfp8) &&
+           !cuda_repacked_prefill_rows_invariant(Format::sp3) &&
+           !cuda_repacked_prefill_rows_invariant(Format::affine4) &&
            hip_prompt_expert_operands(iu4_rot, true) == iu4_rot &&
            hip_prompt_expert_operands(iu4_rot, false) == bf16 &&
            hip_prompt_expert_operands(bf16, false) == bf16;
@@ -150,6 +154,69 @@ bool nvfp4_pretile() {
                     }
                 }
             }
+        }
+    }
+    return true;
+}
+
+// SP3 format trait of the N128 image: every K64 run of the SP3 wide image yields exactly the K16 tiles and BF16 operand
+// words of the contiguous SP3 rows the packed SP3 kernels read (PackedOperand<sp3>::load_tile16 / decode_bf16), for
+// plain and gate/up-interleaved columns and both row orders. A one-byte corruption of the image must be caught.
+template<bool Paired>
+bool sp3_pretile() {
+    namespace pretile = strix::core::microscaled_pretile;
+    using Sp3 = pretile::Sp3;
+    using Storage = strix::weight::sp::SP3Storage;
+    constexpr unsigned outputs = 256U, inputs = 384U;
+    constexpr std::size_t bytes = pretile::sp3_wide_matrix_bytes(inputs, outputs);
+    static_assert(bytes == inputs * outputs * 13U / 32U && bytes == outputs * Storage::row_bytes(inputs));
+    static_assert(pretile::sp3_wide_matrix_bytes(inputs, 96U) == 0U && pretile::sp3_wide_matrix_bytes(65U, outputs) == 0U);
+    static_assert(pretile::wide_matrix_bytes<packed::MatrixFormat::sp3>(inputs, outputs) == bytes);
+    static_assert(pretile::wide_matrix_bytes<packed::MatrixFormat::nvfp4>(inputs, outputs) ==
+                  pretile::matrix_bytes(inputs, outputs, pretile::kWideColumns));
+    std::vector<std::uint8_t> rows(outputs * Storage::row_bytes(inputs));
+    const std::array<std::uint8_t, 4> table{3, 10, 18, 30};
+    std::mt19937 rng(Paired ? 977U : 653U);
+    for (auto& byte : rows) byte = static_cast<std::uint8_t>(rng());
+    for (const auto order : {packed::RowOrder::contiguous, packed::RowOrder::interleaved_halves}) {
+        const Sp3 original{{rows.data(), table.data(), outputs, inputs, -9.0F, order}};
+        std::vector<std::uint8_t> image(bytes + 16U, 0xA5U);
+        const auto check = [&](bool expect_equal) {
+            const pretile::Sp3WideOperand candidate{original, image.data()};
+            bool equal = true;
+            for (unsigned column = 0U; column < outputs; ++column) {
+                const unsigned logical = pretile::wide_logical_column(column, outputs, Paired);
+                for (unsigned k = 0U; k < inputs; k += pretile::kInputs) {
+                    auto stage = candidate.load_tile64(column, k);
+                    auto rows64 = original.load_tile64(logical, k);
+                    for (unsigned j = 0U; j < 4U; ++j) {
+                        const auto a = original.load_tile16(logical, k + j * 16U);
+                        const auto b = stage.take_fragment(j);
+                        const auto c = rows64.take_fragment(j);
+                        std::uint32_t wa[8], wb[8];
+                        original.decode_bf16(a, wa);
+                        candidate.decode_bf16(b, wb);
+                        equal = equal && a.magnitudes == b.magnitudes && a.signs == b.signs &&
+                                a.scale_code == b.scale_code && a.magnitudes == c.magnitudes && a.signs == c.signs &&
+                                a.scale_code == c.scale_code && std::ranges::equal(wa, wb);
+                    }
+                }
+            }
+            return equal == expect_equal;
+        };
+        for (unsigned column = 0U; column < outputs; ++column)
+            for (unsigned k = 0U; k < inputs; k += pretile::kInputs)
+                pretile::repack_sp3_wide_lane<Paired>(original.matrix, image.data(), column, k);
+        // The image covers exactly its planes: the guard bytes past it are untouched.
+        if (!std::all_of(image.begin() + static_cast<std::ptrdiff_t>(bytes), image.end(),
+                         [](std::uint8_t b) { return b == 0xA5U; }))
+            return false;
+        if (!check(true)) return false;
+        // Negative control: one corrupted byte in each plane (magnitudes, signs, scales) must be seen.
+        for (const std::size_t at : {std::size_t{77}, bytes * 16U / 26U + 5U, bytes - 3U}) {
+            image[at] ^= 0x10U;
+            if (!check(false)) return false;
+            image[at] ^= 0x10U;
         }
     }
     return true;
@@ -1001,6 +1068,11 @@ int main() {
         return 1;
     }
     std::cout << "K64/N32 and K64/N128 packed layouts and cached scale operands: bitwise equal\n";
+    if (!sp3_pretile<false>() || !sp3_pretile<true>()) {
+        std::cerr << "SP3 K64/N128 image differs from the contiguous SP3 rows (or missed a corrupted byte)\n";
+        return 1;
+    }
+    std::cout << "SP3 K64/N128 image: K16 tiles and BF16 operand words bitwise equal to the SP3 rows, corruption caught\n";
     if (!wave_panel_coverage() || !pretile_panel_coverage()) {
         std::cerr << "WMMA expert row panel coverage failed\n";
         return 1;
@@ -1076,7 +1148,7 @@ int main() {
         }
     }
     if (!whole_visit_admission() || !small_scale_admission() || !wide_wmma_admission() ||
-        !resident_grouped_decode_admission()) {
+        !resident_expert_batch_decode_admission()) {
         std::cerr << "small-form visit or scale admission failed\n";
         return 1;
     }

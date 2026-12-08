@@ -28,16 +28,43 @@ int main() {
               "nvfp4 sm120 table default", rows);
         check(g::select(g::ExpertWeights::nvfp4, sm120, rows, g::Tier::fast) == (small ? g::Body::incumbent : g::Body::grouped_w4a4),
               "nvfp4 sm120 fast tier", rows);
-        check(g::select(g::ExpertWeights::nvfp4, sm120, rows, g::Tier::turbo) == g::Body::grouped_w4a4,
-              "nvfp4 sm120 turbo tier default", rows);
+        using F = strix::weight::DecoderFormat;
+        for (const auto tier : {g::Tier::exact, g::Tier::fast, g::Tier::turbo}) {
+            check(g::select(F::nvfp4, sm120, rows, tier) == g::select(g::ExpertWeights::nvfp4, sm120, rows, tier),
+                "typed NVFP4 selection", rows);
+            check(g::select(F::mxfp8, sm120, rows, tier) == g::select(g::ExpertWeights::mxfp8, sm120, rows, tier),
+                "typed MXFP8 selection", rows);
+            check(g::select(F::q4_k, rdna35, rows, tier, g::Override::w4a4) ==
+                      g::select(g::ExpertWeights::gguf_kquant, rdna35, rows, tier, g::Override::w4a4),
+                "typed GGUF selection", rows);
+        }
+        const bool fuse = rows <= 16U;
+        check(g::select(g::ExpertWeights::nvfp4, sm120, rows, g::Tier::turbo) ==
+                  (fuse ? g::Body::grouped_fused : g::Body::grouped_w4a4), "nvfp4 turbo table", rows);
         check(g::select(g::ExpertWeights::nvfp4, sm120, rows, g::Tier::turbo, g::Override::incumbent) == g::Body::incumbent,
               "nvfp4 turbo override incumbent", rows);
         check(g::select(g::ExpertWeights::nvfp4, sm120, rows, g::Tier::exact, g::Override::w4a4) == g::Body::incumbent,
               "nvfp4 exact tier", rows);
         for (const auto caps : {sm90, rdna35})
             check(g::select(g::ExpertWeights::nvfp4, caps, rows, g::Tier::turbo) == g::Body::incumbent, "turbo other backend", rows);
-        check(g::select(g::ExpertWeights::mxfp8, sm120, rows, g::Tier::turbo) == g::Body::incumbent,
-              "mxfp8 turbo stays opt-in (small-M device check pending)", rows);
+        check(g::select(g::ExpertWeights::mxfp8, sm120, rows, g::Tier::turbo) ==
+                  (fuse ? g::Body::grouped_fused : small ? g::Body::grouped_mxfp8 : g::Body::incumbent),
+              "mxfp8 turbo table", rows);
+        for (const auto weights : {g::ExpertWeights::nvfp4, g::ExpertWeights::mxfp8}) {
+            const auto split = weights == g::ExpertWeights::nvfp4 ? g::Body::grouped_w4a4
+                             : small ? g::Body::grouped_mxfp8 : g::Body::incumbent;
+            check(g::select(weights, sm120, rows, g::Tier::turbo, g::Override::w4a4) == split,
+                  "fixed split at all widths", rows);
+            check(g::select(weights, sm120, rows, g::Tier::turbo, g::Override::fused) ==
+                      (small ? g::Body::grouped_fused : split), "fixed fused through mid", rows);
+            check(g::select(weights, sm120, rows, g::Tier::fast, g::Override::fused) ==
+                      (small ? g::Body::incumbent : split), "no fused body in FAST", rows);
+            for (const auto over : {g::Override::table, g::Override::fused, g::Override::w4a4, g::Override::incumbent})
+                check(g::select(weights, sm120, rows, g::Tier::exact, over) == g::Body::incumbent,
+                      "EXACT override is inert", rows);
+            check(g::select(weights, rdna35, rows, g::Tier::turbo, g::Override::fused) == g::Body::incumbent,
+                  "fused override requires block-scaled capability", rows);
+        }
         check(g::select(g::ExpertWeights::nvfp4, sm120, rows, true, g::Override::w4a4) == g::Body::grouped_w4a4,
               "nvfp4 sm120 override w4a4", rows);
         check(g::select(g::ExpertWeights::nvfp4, sm120, rows, true, g::Override::incumbent) == g::Body::incumbent,
@@ -45,9 +72,15 @@ int main() {
         // EXACT never selects a body, whatever the override.
         check(g::select(g::ExpertWeights::nvfp4, sm120, rows, false, g::Override::w4a4) == g::Body::incumbent, "exact", rows);
         // No body: other backends, and formats without a block-scaled body (MXFP8 coda, GGUF, EXL3).
-        for (const auto caps : {sm90, rdna35})
-            check(g::select(g::ExpertWeights::nvfp4, caps, rows, true, g::Override::w4a4) == g::Body::incumbent,
-                  "nvfp4 other backend", rows);
+        check(g::select(g::ExpertWeights::nvfp4, sm90, rows, true, g::Override::w4a4) == g::Body::incumbent, "nvfp4 other backend", rows);
+        // RDNA: NVFP4 / MXFP8 banks take the integer W4A4 body on prefill launches only, and only when asked.
+        for (const auto weights : {g::ExpertWeights::nvfp4, g::ExpertWeights::mxfp8}) {
+            check(g::select(weights, rdna35, rows, true, g::Override::w4a4) == (small ? g::Body::incumbent : g::Body::grouped_iu4a4),
+                  "rdna integer body: explicit, prefill only", rows);
+            check(g::select(weights, rdna35, rows, true) == g::Body::incumbent && g::select(weights, rdna35, rows, g::Tier::turbo) == g::Body::incumbent,
+                  "rdna integer body is opt-in in every tier", rows);
+            check(g::select(weights, rdna35, rows, false, g::Override::w4a4) == g::Body::incumbent, "rdna exact", rows);
+        }
         for (const auto weights : {g::ExpertWeights::gguf_kquant, g::ExpertWeights::gguf_iq, g::ExpertWeights::exl3_trellis})
             check(g::select(weights, sm120, rows, true, g::Override::w4a4) == g::Body::incumbent, "unsupported format", rows);
         // MXFP8 coda banks: small-M / mid body opt-in, prefill incumbent, never EXACT, never off sm_120.
@@ -56,13 +89,18 @@ int main() {
                   (small ? g::Body::grouped_mxfp8 : g::Body::incumbent), "mxfp8 override", rows);
         check(g::select(g::ExpertWeights::mxfp8, sm120, rows, false, g::Override::w4a4) == g::Body::incumbent, "mxfp8 exact", rows);
         check(g::select(g::ExpertWeights::mxfp8, sm90, rows, true, g::Override::w4a4) == g::Body::incumbent, "mxfp8 sm90", rows);
-        cases += 18U;
+        ++cases;
     }
     check(g::has_body(g::ExpertWeights::nvfp4, sm120), "has_body nvfp4", 0U);
     check(g::has_body(g::ExpertWeights::mxfp8, sm120), "has_body mxfp8", 0U);
     for (const auto weights : {g::ExpertWeights::gguf_kquant, g::ExpertWeights::gguf_iq, g::ExpertWeights::exl3_trellis})
         check(!g::has_body(weights, sm120), "has_body unsupported", 0U);
     check(!g::has_body(g::ExpertWeights::nvfp4, lp::capabilities(lp::Device::cpu_reference)), "has_body cpu", 0U);
-    std::printf("expert_gemm_select: %u cases, %d failures\n", cases, failures);
+    check(g::select(g::ExpertWeights::nvfp4, sm120, 0U, g::Tier::turbo) == g::Body::incumbent, "empty launch", 0U);
+    check(g::fused_policy_identity(g::Override::table) == g::kRegimeIdentity &&
+              g::fused_policy_identity(g::Override::fused) == g::kFusedIdentity &&
+              g::fused_policy_identity(g::Override::w4a4).empty() &&
+              g::fused_policy_identity(g::Override::incumbent).empty(), "fused workspace policy", 0U);
+    std::printf("expert_gemm_select: %u launch widths, %d failures\n", cases, failures);
     return failures == 0 ? 0 : 1;
 }

@@ -155,7 +155,7 @@ STRIX_GW4_HD unsigned live_blocks(unsigned warp, unsigned rows) {
 }
 
 
-// Small-M tile policy (moeport B; table adapted from vLLM (Apache-2.0), Inkling2 sm_120 overlay moe_sm120.py, bmm tile table):
+// Small-M tile policy. See src/core/NOTICE.md for the tile table attribution.
 // BM = routed rows per CTA (mma n side here: activations), BN = outputs per CTA (mma m side: weights), BK = inputs per
 // pipeline stage (two 128-input panels), Stages = cp.async ring depth. A policy is a trait of `projection` (grouped_w4a4.cuh,
 // small_m_projection): the same m16n8k64 block-scaled body, the same MMA order per accumulator, so every policy produces the
@@ -194,7 +194,7 @@ static_assert(select_small_m_tile(1U, 1152U) == small_m_tile_of<SmallM16N32>() &
               select_small_m_tile(17U, 1152U) == small_m_tile_of<SmallM64N64>() &&
               select_small_m_tile(65U, 2304U) == small_m_tile_of<SmallM128N64>());
 
-// Expert-tile plan (moe_align form; producer moe_core/expert_tile_plan.hpp): words [0, max_ctas) expert of plan tile i,
+// Expert-tile plan (expert_tile_assignment form; producer moe_core/expert_tile_plan.hpp): words [0, max_ctas) expert of plan tile i,
 // [max_ctas, 2 max_ctas) row_end (exclusive) of tile i, word 2 max_ctas = live tile count. Plan tile i covers sorted
 // assignment rows [i tile_rows, row_end); padding assignments are kPlanPadding and never inside a live range.
 inline constexpr std::uint32_t kPlanPadding = 0xffffffffU;

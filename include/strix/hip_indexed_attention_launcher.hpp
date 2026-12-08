@@ -6,7 +6,7 @@
 #include "strix/model_contract.hpp"
 #include "strix/graph_attention_state.hpp"
 #include "strix/qsa_input_prefetch.hpp"
-#include "strix/qsa_selection_plan.hpp"
+#include "strix/sparse_key_selection_plan.hpp"
 #include "strix/session_state_layout.hpp"
 #include "strix/session_state_memory.hpp"
 #include "strix/weight/tensor_launch_plan.hpp"
@@ -106,6 +106,7 @@ struct HipIndexedAttentionLauncherConfig {
     bool wave8_q8_output = false;
     std::vector<std::uint32_t> prefetch_eligible_layers;
     std::shared_ptr<qsa_input_prefetch::RuntimeDispatchStats> prefetch_stats;
+    bool qsa_decode_split_k = false;
     bool qsa_hierarchical_selection = false;
     std::uint32_t qsa_gqa_heads_per_block = 1;
     std::shared_ptr<QsaHierarchicalSelectionStats> selection_stats;
@@ -116,6 +117,11 @@ struct HipIndexedAttentionLauncherConfig {
     bool dense_a8_projections = false;
     // fast-prefill-f16wmma-v1: prompt launches of 32..256 rows run q8_rows::launch_dense_f16 (prefill only).
     bool dense_f16_prefill = false;
+    // The capability prompt route's FP16 family of this launcher (kFastPrefillCap* bit; dense_f16_prefill is then set
+    // without dense A8): every prompt launch of 32..256 rows runs launch_dense_f16, whatever the dense A8 row width and
+    // the STRIX_QPF2K_DENSE tiled forms (same bits), so the family is FP16 at every 32-row group of any row count.
+    bool capability_prompt_f16 = false;
+    bool prefill_q8_bf16 = false;
     // fast-prefill component dense8: prompt launches of 64..256 rows run q8_rows::launch_dense_g64 (prefill only).
     bool dense_g64_prefill = false;
     // Select either projection independently for a mixed allocation.
@@ -123,6 +129,12 @@ struct HipIndexedAttentionLauncherConfig {
     bool dense_trellis_projections = false;
     // fast-prefill-f16wmma-v1, qsa component: prefill groups run the fused union attention (hip_qsa_fast_prefill.inc).
     bool qsa_fast_prefill = false;
+    bool qsa_prefill_eight_heads = false;
+    // kv-int8-tok-v1 prefill groups also run the fast kernels (int8 loaders); HipLauncherCatalogConfig::qsa_fast_int8.
+    bool qsa_fast_int8 = false;
+    [[nodiscard]] bool fast_prefill_attention() const noexcept {
+        return qsa_fast_prefill || qsa_prefill_eight_heads;
+    }
     std::shared_ptr<HipQsaWindowPool> window_pool;
     std::shared_ptr<HipQsaCommittedPool> committed_pool;
     // Eager serial decode of an append-only session (the plain CLI route; set through HipLauncherCatalogConfig::
@@ -202,7 +214,7 @@ void launch_hip_qsa_output_projection_probe(HipQsaOutputProjectionMode,
 // or wave8 output (FP32 -> BF16) Q8_0 projection: the q8_rows engine (exact or
 // A8) or the C1 kernel once per row. Same ownership rules as the probes above.
 enum class HipQsaRowsProjection { input, output };
-enum class HipQsaRowsProbeMode { rows, rows_a8, row_loop };
+enum class HipQsaRowsProbeMode { rows, rows_a8, row_loop, decode_native, decode_planes4 };
 void launch_hip_qsa_rows_projection_probe(HipQsaRowsProjection, HipQsaRowsProbeMode,
     std::span<const HipQsaInputProjectionView> input, HipQsaInputProjectionView weights,
     std::span<const HipQsaInputProjectionView> output, std::uint32_t width, std::uint32_t outputs, void* stream);

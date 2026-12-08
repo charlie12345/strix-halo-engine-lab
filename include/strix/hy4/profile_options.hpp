@@ -58,14 +58,13 @@ struct ForwardProfile {
     std::optional<bool> head_q8;
     std::string decode_iu4;  // TURBO decode_iu4 classes: calibrated packs beside the parts
     bool moe_route_bf16 = false;
+    bool prompt_q8_f16 = false;
     std::string decode_q6;   // FAST decode_q6 classes: lossy 6-bit copies made at load
 };
 
 inline ForwardProfile forward_profile(const ::strix::profile::Resolution& resolved) {
     namespace sp = ::strix::profile;
     ForwardProfile out;
-    if (const auto* e = resolved.find("prompt_rows"); e && sp::applied(e->status))
-        out.prompt_rows = static_cast<std::uint32_t>(std::stoul(e->value));
     if (const auto* e = resolved.find("head_q8"); e && sp::applied(e->status))
         out.head_q8 = e->value == "1";
     // A decode copy lever's classes: "" when off or not applied; a value named explicitly (environment or CLI) runs
@@ -80,6 +79,10 @@ inline ForwardProfile forward_profile(const ::strix::profile::Resolution& resolv
     out.decode_q6 = copy_classes("decode_q6");
     out.moe_route_bf16 = (resolved.profile == sp::Name::fast || resolved.profile == sp::Name::turbo) &&
         copy_classes("moe_route_bf16") == "1";
+    out.prompt_q8_f16 = copy_classes("prompt_q8_f16") == "1";
+    if (const auto* e = resolved.find("prompt_rows");
+        e && (sp::applied(e->status) || (out.prompt_q8_f16 && e->status == sp::Status::explicit_cli)))
+        out.prompt_rows = static_cast<std::uint32_t>(std::stoul(e->value));
     return out;
 }
 

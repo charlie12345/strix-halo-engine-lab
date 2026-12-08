@@ -51,6 +51,20 @@ private:
     std::vector<std::unique_ptr<Slot>> slots_;
 };
 
+// Startup may have backing for every slot while only slot zero has a sequence.
+template <class Slot, class Reset>
+[[nodiscard]] const char* prepare_mixed_prewarm_slots(ResidentLanePool<Slot>& slots, unsigned count, Reset reset) {
+    for (unsigned slot = 0U; slot < count; ++slot) {
+        auto* owner = slots.get_if(slot);
+        if (!owner) return "slots-unbacked";
+        const auto* state = owner->active_state();
+        if (state && (state->committed() != 0U || state->staged() || state->poisoned())) return "slots-busy";
+    }
+    for (unsigned slot = 0U; slot < count; ++slot)
+        if (!slots.at(slot)->active_state()) reset(slot);
+    return nullptr;
+}
+
 // The (slot, rows) served-window bindings the eager startup warm-up captures outside slot 0: rows outer from 2,
 // slots inner from 1, at most `entries` keys. A lazy server warms the same keys when each slot first grows, so the
 // set of replayable window graphs equals the eager server's and nothing is captured inside a decode step.

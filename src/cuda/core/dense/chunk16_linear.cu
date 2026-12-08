@@ -105,6 +105,7 @@ std::size_t row_bytes(Chunk16Weight format, std::uint32_t inputs) {
     case Chunk16Weight::q8_0: return inputs % 32U == 0 ? std::size_t(inputs / 32U) * 34U : 0U;
     case Chunk16Weight::q4_k: return inputs % 256U == 0 ? std::size_t(inputs / 256U) * 144U : 0U;
     case Chunk16Weight::q6_k: return inputs % 256U == 0 ? std::size_t(inputs / 256U) * 210U : 0U;
+        default: break;
     }
     return 0U;
 }
@@ -149,6 +150,7 @@ void Chunk16Linear::project(Chunk16Matrix matrix, std::uint32_t rows, std::span<
     case Format::q8_0: launch<Format::q8_0>(matrix, resident.device.get(), x.device.get(), y.device.get(), rows); break;
     case Format::q4_k: launch<Format::q4_k>(matrix, resident.device.get(), x.device.get(), y.device.get(), rows); break;
     case Format::q6_k: launch<Format::q6_k>(matrix, resident.device.get(), x.device.get(), y.device.get(), rows); break;
+        default: break;
     }
     check(cudaGetLastError());
     check(cudaMemcpy(output.data(), y.device.get(), output.size_bytes(), cudaMemcpyDeviceToHost));

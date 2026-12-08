@@ -11,44 +11,86 @@
 //
 //   bf16 (FAST only): the same rank-order sum using bfloat16 RNE operands.
 //
-// Only an explicit FAST opt-in may select a 16-bit format (resolve() refuses it where the engine forbids FAST: fail closed); no
-// profile selects it by default. Both ranks must
+//   i8b64 / i6b64 / i4b64: block-scaled signed partials, with the same rank-order sum.
+//
+// Packed formats are explicit opt-ins. Both ranks must
 // resolve the same value: the value is a bit-changing row of the engine's product profile (exchange_format_lever()),
 // so the existing rank agreement of the profile fingerprint compares it at load, and the exchange headers carry the
 // message size, so a disagreement that slipped through fails at the first exchange.
 // Engines bind it with exchange_format_lever() (profile row), resolve() (one resolver) and the device helpers of
 // xport/exchange_format_hip.hpp (pack kernel body, widening loads).
+#include "strix/dist/block_partials.hpp"
 #include "strix/engine_profile.hpp"
 #include "strix/numeric/bf16_bits.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
 namespace strix::xport {
 
-enum class ExchangeFormat : std::uint32_t { f32 = 0, f16 = 1, bf16 = 2 };
+enum class ExchangeFormat : std::uint32_t { f32 = 0, f16 = 1, bf16 = 2, i8b64 = 3, i6b64 = 4, i4b64 = 5 };
 
 inline constexpr const char* kExchangeFormatEnv = "STRIX_TP2_EXCHANGE_FMT";
 
-inline constexpr const char* exchange_format_name(ExchangeFormat f) { return f == ExchangeFormat::f32 ? "f32" : f == ExchangeFormat::f16 ? "f16" : "bf16"; }
-inline constexpr std::size_t exchange_elem_bytes(ExchangeFormat f) { return f == ExchangeFormat::f32 ? 4 : 2; }
-inline constexpr std::size_t exchange_payload_bytes(ExchangeFormat f, std::size_t rows, std::size_t width) {
-    return rows * width * exchange_elem_bytes(f);
+inline constexpr const char* exchange_format_name(ExchangeFormat f) {
+    switch (f) {
+    case ExchangeFormat::f32: return "f32";
+    case ExchangeFormat::f16: return "f16";
+    case ExchangeFormat::bf16: return "bf16";
+    case ExchangeFormat::i8b64: return "i8b64";
+    case ExchangeFormat::i6b64: return "i6b64";
+    case ExchangeFormat::i4b64: return "i4b64";
+    }
+    return "unknown";
 }
 
-// "f32" | "f16" | "bf16" (null / empty: f32).
+inline constexpr unsigned exchange_block_bits(ExchangeFormat f) {
+    switch (f) {
+    case ExchangeFormat::i8b64: return 8;
+    case ExchangeFormat::i6b64: return 6;
+    case ExchangeFormat::i4b64: return 4;
+    default: return 0;
+    }
+}
+
+inline constexpr std::size_t exchange_payload_bytes(ExchangeFormat f, std::size_t rows, std::size_t width) {
+    constexpr auto max = std::numeric_limits<std::size_t>::max();
+    if (width != 0 && rows > max / width) throw std::overflow_error("TP2 exchange element count overflow");
+    const unsigned bits = exchange_block_bits(f);
+    const std::size_t elems = rows * width;
+    const std::size_t count = bits == 0 ? elems : dist::block_partials::blocks(elems);
+    const std::size_t stride = bits == 0 ? (f == ExchangeFormat::f32 ? 4U : 2U)
+                                         : dist::block_partials::kScaleBytes + bits * dist::block_partials::kValues / 8;
+    if (count > max / stride) throw std::overflow_error("TP2 exchange payload size overflow");
+    return count * stride;
+}
+
 inline ExchangeFormat parse_exchange_format(const char* raw) {
     if (raw == nullptr || *raw == 0) return ExchangeFormat::f32;
     const std::string_view v(raw);
     if (v == "f32") return ExchangeFormat::f32;
     if (v == "f16") return ExchangeFormat::f16;
     if (v == "bf16") return ExchangeFormat::bf16;
-    throw std::invalid_argument(std::string(kExchangeFormatEnv) + " must be f32, f16 or bf16 (got '" + std::string(v) + "')");
+    if (v == "i8b64") return ExchangeFormat::i8b64;
+    if (v == "i6b64") return ExchangeFormat::i6b64;
+    if (v == "i4b64") return ExchangeFormat::i4b64;
+    throw std::invalid_argument(std::string(kExchangeFormatEnv) +
+                                " must be f32, f16, bf16, i8b64, i6b64 or i4b64 (got '" + std::string(v) + "')");
 }
+
+// Engine descriptors list the block formats their producer and consumer can
+// run, and the tier under which each can be selected explicitly.
+struct BlockExchangeCapability {
+    ExchangeFormat format;
+    profile::Name minimum;
+};
 
 struct ExchangeFormatChoice {
     ExchangeFormat format = ExchangeFormat::f32;
@@ -57,9 +99,24 @@ struct ExchangeFormatChoice {
 
 // The one resolution of an engine: `raw` = the engine's lookup of kExchangeFormatEnv, `fast_policy` = the engine's
 // named FAST prefill policy is effective, `policy` = its name (reason text). A 16-bit format without the FAST policy throws.
-inline ExchangeFormatChoice resolve_exchange_format(const char* raw, bool fast_policy, std::string_view policy) {
+inline ExchangeFormatChoice resolve_exchange_format(const char* raw, bool fast_policy, std::string_view policy,
+                                                     std::span<const BlockExchangeCapability> block_formats = {},
+                                                     profile::Name tier = profile::Name::standard, bool baseline = false) {
     ExchangeFormatChoice c;
     c.format = parse_exchange_format(raw);
+    if (exchange_block_bits(c.format) != 0) {
+        const auto cap = std::ranges::find(block_formats, c.format, &BlockExchangeCapability::format);
+        const std::string format_name = exchange_format_name(c.format);
+        if (cap == block_formats.end())
+            throw std::invalid_argument(std::string(kExchangeFormatEnv) + "=" + format_name + " is unavailable on this engine");
+        const bool tier_allows = tier == profile::Name::turbo ||
+                                (tier == profile::Name::fast && cap->minimum == profile::Name::fast);
+        if (baseline || !tier_allows)
+            throw std::invalid_argument(std::string(kExchangeFormatEnv) + "=" + format_name +
+                                        " requires --profile " + profile::name(cap->minimum) + " with baseline disabled");
+        c.reason = "explicit " + format_name + " under " + profile::name(tier) + " (bit-changing, gate required)";
+        return c;
+    }
     if (c.format != ExchangeFormat::f32 && !fast_policy)
         throw std::invalid_argument(std::string(kExchangeFormatEnv) + "=" + exchange_format_name(c.format) +
                                     " changes logits: it needs the FAST prefill policy (" +
@@ -74,8 +131,9 @@ inline ExchangeFormatChoice resolve_exchange_format(const char* raw, bool fast_p
 inline constexpr profile::Lever exchange_format_lever() {
     return {"tp2_exchange_fmt", kExchangeFormatEnv, "", {"", "", "", ""}, "f32", profile::Kind::bit_changing,
             {true, false, true, false}, {true, true, true, false}, "", "f32",
-            "TP2 prefill exchange element format: f32 exact; f16 and bf16 FAST only (rounded partials, fixed rank-order sum)", false, {}, true,
-            {}, {{{"f32", "v1"}, {"f16", "v1"}, {"bf16", "rne-v1"}}}};
+            "TP2 prefill partials. f32 exact, f16/bf16 FAST, block-scaled integers pending gate v2", false, {}, true,
+            {}, {{{"f32", "v1"}, {"f16", "v1"}, {"bf16", "rne-v1"}, {"i8b64", "maxabs-v1"},
+                  {"i6b64", "maxabs-v1"}, {"i4b64", "maxabs-v1"}}}};
 }
 
 // Operate on words so host fixtures and the HIP packer use identical rounding.

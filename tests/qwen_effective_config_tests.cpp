@@ -3,7 +3,7 @@
 #include "../apps/qwen_http_memory.hpp"
 #include "../apps/mtp_asset_verification.hpp"
 #include "../apps/qwen_cache_family_contract.hpp"
-#include "strix/mtp_selection_transaction.hpp"
+#include "strix/spec/verify/mtp_selection_transaction.hpp"
 #include "../apps/qwen_prefill_plan.hpp"
 #include "../apps/prefix_state_cache_identity.hpp"
 #include "qwen_prefill_contract.hpp"
@@ -37,11 +37,12 @@
 #include "strix/profile/all_on_engaged.hpp"
 #include <limits>
 #include <set>
-#include "strix/q8_projection_organization.hpp"
+#include "strix/q8_weight_projection_organization.hpp"
 #include <filesystem>
 #include <chrono>
 #include <optional>
 #include <tuple>
+#include "strix/levers.hpp"
 
 // Host inspection exercises the app binding. Opening a live link here is a failure.
 namespace strix::dist {
@@ -159,7 +160,7 @@ strix::kernels::KernelRegistry config_test_registry(
                 shape,
                 measured_seconds);
         using namespace strix;
-        using namespace q8_projection_organization;
+        using namespace q8_weight_projection_organization;
         if (step.op==SerialOp::gated_delta_net) {
             if(request.wave8_q8_gdn_input) variant.id+=gdn_wave8_marker;
             if(request.wave8_q8_gdn_output) variant.id+=gdn_output_wave8_marker;
@@ -572,15 +573,17 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             expect(!make_http_mtp_sampler(greedy_job,error,server) && error.empty(),
                 "Qwen sampler binding: temperature 0 builds no sampler (greedy reference)");
         }
-        const auto* previous=std::getenv("STRIX_MTP_SAMPLED_ACCEPT");
+        const auto* previous=::strix::levers::raw("STRIX_MTP_SAMPLED_ACCEPT");
         const auto saved=previous?std::optional<std::string>(previous):std::nullopt;
         setenv("STRIX_MTP_SAMPLED_ACCEPT","rejection",1);
         expect(parse(sampled).mtp.sampler_options.acceptance==SampledAcceptance::rejection,
             "Qwen CLI: explicit rejection reaches the sampler options");
-        bool refused=false;
-        try { (void)parse(args); }
-        catch(const std::invalid_argument& e) { refused=std::string_view(e.what()).find("by coupled acceptance")!=std::string_view::npos; }
-        expect(refused,"Qwen HTTP: explicit rejection is refused during startup");
+        auto rejection_server=parse(args);
+        (void)admit_http_batch_slots(rejection_server,two.slots,false);
+        std::string rejection_error;
+        const auto http_rejection=make_http_mtp_sampler(http_job(7U),rejection_error,rejection_server);
+        expect(http_rejection && rejection_error.empty() && !http_rejection->coupled(),
+            "Qwen HTTP: explicit rejection reaches the request sampler");
         if(saved) setenv("STRIX_MTP_SAMPLED_ACCEPT",saved->c_str(),1); else unsetenv("STRIX_MTP_SAMPLED_ACCEPT");
     }
     RequestedOptions request{parse(args),{{"STRIX_BATCH_PROMPT_SMALL","0"}}};
@@ -684,13 +687,13 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         };
         // Opt-in strict audit keeps unresolved output differences visible instead of blessing broad allowances.
         const auto report=sp::compare(view(cli),view(served),allowed,
-            std::getenv("STRIX_TEST_SERVE_OUTPUT_PARITY") != nullptr);
+            ::strix::levers::raw("STRIX_TEST_SERVE_OUTPUT_PARITY") != nullptr);
         if(!report.ok()) std::cerr<<sp::text("qwen",report);
         expect(report.ok(),"qwen: projected CLI/server route fields and environment match within the listed allowances");
     }
     {
         // Compare the profile consumed by the entry point, including the entire stable lever receipt.
-        // Match an explicit off switch on both arms because the server cannot apply band-scoped env per request.
+        // Match the explicit route-prune override on both arms.
         const auto parsed_options = [](std::vector<std::string> words) {
             std::vector<char*> pointers;
             for (auto& word : words) pointers.push_back(word.data());
@@ -700,9 +703,6 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         for (const auto* tier : {"exact", "fast", "turbo"}) {
             // The server arm is this function's serving command line (a server needs its tiled MTP route); the rank
             // arm is the same words without the serving switches.
-            // A server resolves the FAST cells (fast_regimes) at its context bound and the rank at its prompt length:
-            // a context inside the qualified 8,192-token band puts both arms in the same regime (above it the server
-            // keeps those rows provisional; checked below).
             auto request_words = args;
             for (const auto& [flag, value] : {std::pair<const char*, const char*>{"--profile", tier},
                                               {"--prefill-moe-route-prune", "off"}, {"--context", "8192"}}) {
@@ -749,23 +749,90 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
                        "Qwen HIP matched request facts produce the full same profile receipt");
             }
         }
-        // Above the 8,192-token band a server (C24576) cannot claim the 8K FAST gate at start-up, while a short rank
-        // prompt does.
+        // Exercise the HTTP launch policy, including the end of the qualified
+        // FAST band and its first excluded prompt, using actual parsed CLI argv.
         auto server_words = args;
-        if (const auto it = std::find(server_words.begin(), server_words.end(), "--profile"); it != server_words.end())
-            *(it + 1) = "fast";
-        else server_words.insert(server_words.end(), {"--profile", "fast"});
+        *std::next(std::find(server_words.begin(), server_words.end(), "--context")) = "32768";
         auto rank_words = server_words;
         std::erase(rank_words, std::string("--http-serve"));
         if (const auto batch = std::find(rank_words.begin(), rank_words.end(), "--http-batch"); batch != rank_words.end())
             rank_words.erase(batch, batch + 2);
-        const auto server_wide = parsed_options(std::move(server_words)).product_profile;
-        const auto rank_short = parsed_options(std::move(rank_words)).product_profile;
-        const auto* wide = server_wide.find("qsa_budget");
-        const auto* narrow = rank_short.find("qsa_budget");
-        expect(wide && narrow && wide->value == narrow->value && wide->status == strix::qwen::profile::Status::provisional &&
-                   narrow->status == strix::qwen::profile::Status::set,
-               "Qwen HIP: a server above the 8K band keeps the FAST bundle provisional; a short rank prompt qualifies");
+        rank_words.insert(rank_words.end(), {"--known-prefix-window", "--known-prefix-full-rows",
+            "--known-prefix-prefill-rows", "2048", "--known-prefix-workspace-budget-bytes", "8589934592",
+            "--known-prefix-host-metadata-budget-bytes", "1073741824", "--known-prefix-uma-budget-bytes", "128849018880",
+            "--known-prefix-host-headroom-bytes", "4294967296"});
+        auto server = parsed_options(server_words);
+        const auto gdn = prefill_option_bit(PrefillOption::gdn_fp16_chunk);
+        // Simulate an owner that admits every candidate. This fixture isolates
+        // the size policy from pack, writer and GPU admission.
+        const auto admit = [gdn](Options& o) {
+            o.resolved_qsa_prefill_budget = request_prefill_default(o.product_profile, "qsa_budget") ? 1536U : 0U;
+            o.resolved_prefill_option_mask = kPrefillOptionsReady |
+                (request_prefill_default(o.product_profile, "gdn_fp16_chunk") ? gdn : 0U);
+            o.prefill_moe_route_bf16 = request_prefill_default(o.product_profile, "moe_route_bf16");
+        };
+        admit(server);
+        const RequestPrefillPolicy short_policy{kPrefillOptionsReady | gdn, 1536U, true};
+        const RequestPrefillPolicy long_policy{kPrefillOptionsReady, 0U, false};
+        for (const auto rows : {8192U, 8193U, 8192U}) {
+            auto words = rank_words;
+            const auto startup = parsed_options(words).tokens.size();
+            words.insert(words.end(), rows - startup, "1");
+            auto cli = parsed_options(std::move(words));
+            admit(cli);
+            const auto policy = resolve_http_prefill_policy(server, rows);
+            expect(server.context_tokens == 32768U && cli.context_tokens == 32768U && cli.tokens.size() == rows &&
+                policy == admitted_prefill_policy(cli) && policy == (rows == 8192U ? short_policy : long_policy),
+                "HTTP C32768 and CLI select the same QSA, GDN and MoE policy across the 8K boundary");
+            const RequestPrefillScope scope(&policy);
+            expect(qsa_prefill_budget_active() == policy.qsa_budget && prefill_options_active() == policy.option_mask,
+                "the launch readers consume the request policy");
+        }
+        expect(!RequestPrefillScope::get(), "request prefill scopes restore the startup readers");
+        {
+            // The K-quant prompt MoE envelope auto-selected at load against the serving context bound: a request takes
+            // it exactly when the CLI rule selects it for that prompt length; an explicit one is never withdrawn.
+            auto served = server;
+            served.prompt_moe_wmma = served.prompt_moe_wmma_auto_selected = true;
+            for (const auto rows : {1U, 4096U, 8191U, 8192U, 32768U})
+                expect(resolve_http_prefill_policy(served, rows).moe_kquant_wmma == (rows >= 8192U),
+                    "HTTP withdraws the auto-selected MoE envelope below the CLI auto bound only");
+            served.prompt_moe_wmma_auto_selected = false;
+            expect(resolve_http_prefill_policy(served, 4096U).moe_kquant_wmma,
+                "an explicitly requested MoE envelope stays on every request");
+            expect(admitted_prefill_policy(served).moe_kquant_wmma, "the load policy keeps the envelope");
+        }
+        {
+            auto withdrawn = long_policy;
+            withdrawn.moe_kquant_wmma = false;
+            const auto base = prefix_effective_execution_signature("http-prefill-regime", false, false);
+            expect(prefix_request_execution_identity(base, withdrawn) != prefix_request_execution_identity(base, long_policy),
+                "prefix state keys separate requests with and without the MoE envelope");
+        }
+        const auto cache = prefix_effective_execution_signature("http-prefill-regime", false, false);
+        const auto long_key = prefix_request_execution_identity(cache, long_policy);
+        expect(cache != long_key && prefix_request_execution_identity(cache, short_policy) != long_key,
+            "prefix state keys separate the admitted arithmetic of short and long requests");
+        auto overrides = server_words;
+        overrides.insert(overrides.end(), {"--prefill-moe-route-bf16", "on"});
+        auto pinned = parsed_options(std::move(overrides));
+        pinned.product_profile_inputs.env = [](std::string_view key) -> const char* {
+            if (key == "STRIX_QPF2K_QSA_BUDGET") return "0";
+            if (key == "STRIX_QPF2K_GDN_FP16_CHUNK") return "3";
+            return nullptr;
+        };
+        pinned.product_profile = resolve_request_product_profile(pinned, 8192U);
+        pinned.resolved_qsa_prefill_budget = 0U;
+        pinned.resolved_prefill_option_mask = kPrefillOptionsReady | gdn | kPrefillGdnChunkRev3;
+        pinned.prefill_moe_route_bf16 = true;
+        expect(resolve_http_prefill_policy(pinned, 8193U) == admitted_prefill_policy(pinned),
+            "HTTP keeps the explicit QSA, GDN revision and MoE settings above the default band");
+        server_words.insert(server_words.end(), {"--profile", "exact"});
+        const auto exact = parsed_options(std::move(server_words));
+        expect(!request_prefill_default(exact.product_profile, "qsa_budget") &&
+            !request_prefill_default(exact.product_profile, "gdn_fp16_chunk") &&
+            !request_prefill_default(exact.product_profile, "moe_route_bf16"),
+            "EXACT keeps the three FAST defaults off in the HTTP startup plan");
     }
     {
         // Native joining gate shape: pinned MTP server args (C24576, T8192 serving prefill),
@@ -2055,6 +2122,9 @@ void yarn_lever_admission_tests(const gguf::FileInfo& info, const ModelManifest&
             yarn_mtp_environment_refusal(mtp, Environment{}).empty(), "YaRN device handoff is inert off MTP and admitted off");
         expect(yarn_mtp_environment_refusal(mtp, on).find("STRIX_MTP_DEVICE_HANDOFF=1") != std::string::npos,
             "YaRN MTP refuses the unaudited device handoff by name");
+        const Environment fixed{{"STRIX_MTP_DEPTH_POLICY", "fixed:3"}};
+        expect(yarn_mtp_environment_refusal(mtp, fixed).empty(),
+            "YaRN MTP admits the unset handoff: the deferred default is off under YaRN");
     }
     {
         // STRIX_QPF2K_T16K=1 on plain YaRN prefill: T16384 first with the native fallback to T8192, budgets taken from the plan.
@@ -2326,8 +2396,27 @@ void yarn_admission_tests(const gguf::FileInfo& info, const ModelManifest& manif
             std::string yarn_error,native_error;
             resolve_moe_route_bf16(yarn,env,route==8U,route!=9U,yarn_error);
             resolve_moe_route_bf16(native,env,route==8U,route!=9U,native_error);
+            if(route==8U) {
+                expect(yarn.prefill_moe_route_bf16 && native.prefill_moe_route_bf16 && yarn_error.empty() && native_error.empty() &&
+                    yarn.prefill_moe_route_bf16_reason.find("GSQ FP16 WMMA down")!=std::string_view::npos,
+                    "GSQ owners admit BF16 route storage on the GSQ FP16 down");
+                continue;
+            }
             expect(!yarn.prefill_moe_route_bf16 && !yarn_error.empty() && yarn_error==native_error,
-                "YaRN unsupported controllers, tails, GSQ and backend keep native decline reasons");
+                "YaRN unsupported controllers, tails and backend keep native decline reasons");
+        }
+        // GSQ: the A8 forms (STRIX_GSQ_PREFILL_F16=0) and the I8 plane have no GSQ writer; pruning stays DA16-only.
+        for (const auto& [name,value] : Environment{{"STRIX_GSQ_PREFILL_F16","0"},{"STRIX_PREFILL_MOE_ROUTE_I8","1"}}) {
+            auto env=off.environment; env[key]="1"; env[name]=value;
+            auto gsq=off.options; std::string error;
+            resolve_moe_route_bf16(gsq,env,true,true,error);
+            expect(!gsq.prefill_moe_route_bf16 && error.find("GSQ route storage")!=std::string::npos,
+                "GSQ route storage declines the A8 forms and the I8 plane");
+        }
+        {
+            auto env=off.environment; env[key]="1";
+            expect(moe_da16_route_refusal(off.options,env,true,true)=="GSQ writers are unsupported",
+                "GSQ owners keep the DA16-only pruning refusal");
         }
     }
     {
@@ -2369,7 +2458,7 @@ void yarn_admission_tests(const gguf::FileInfo& info, const ModelManifest& manif
             compact.tails = 200000000U;
             const YarnPrefillOwnerGeometry geometry{true,671088640U,993280U,decode,672081920U};
             append_yarn_owner_requirements(sized,model,state,compact.model_backing,compact,geometry);
-            expect(compact.owners.at("qsa_selection_maxima")==0 &&
+            expect(compact.owners.at("sparse_key_selection_maxima")==0 &&
                 compact.owners.at("qsa_batch_maxima_growth_peak")==0,
                 "compact YaRN removes embedded maxima owners");
             expect(compact.owners.at("qsa_score_ring")+compact.owners.at("terminal_logits_stripes")+
@@ -2559,44 +2648,25 @@ void yarn_admission_tests(const gguf::FileInfo& info, const ModelManifest& manif
         expect(plain.admitted && plain.environment.at("STRIX_QPF2K_SCHED") == "12",
             "YaRN with the default schedule resolves to 12, not the native default 14");
     }
-    // The recorded startup environment as a restarted image sees it: eager code loading re-executes the process
-    // before undo_pre_injected, so the new image inherits every injected value. The startup marker hands their
-    // provenance over; the binary's capture still excludes them and YaRN resolves the defaulted schedule to 12.
+    // A restarted image binds the native defaults from the original user
+    // environment. YaRN still resolves its own automatic schedule.
     {
-        const auto saved_injected = qpf2k::pre_injected, saved_defaulted = qpf2k::defaulted_items;
-        const auto saved_marker = qpf2k::pre_injected_moe_marker;
-        const auto get_in = [](const Environment& env) {
-            return [&env](const char* name) -> const char* {
-                const auto it = env.find(name);
-                return it == env.end() ? nullptr : it->second.c_str();
-            };
+        const auto get = [&](const char* name) -> const char* {
+            const auto it = request.environment.find(name);
+            return it == request.environment.end() ? nullptr : it->second.c_str();
         };
-        const auto put_in = [](Environment& env) {
-            return [&env](const char* name, const char* value) { return env.emplace(name,value).second; };
-        };
-        auto parent = request.environment;
-        qpf2k::pre_injected = qpf2k::defaulted_items = 0U; qpf2k::pre_injected_moe_marker = false;
-        qpf2k::initialize_before_main(get_in(parent),put_in(parent));
-        const auto parent_injected = qpf2k::pre_injected;
-        auto child = parent; // execv hands the environment over unchanged
-        qpf2k::pre_injected = qpf2k::defaulted_items = 0U; qpf2k::pre_injected_moe_marker = false;
-        qpf2k::initialize_before_main(get_in(child),put_in(child));
-        expect(child == parent && qpf2k::pre_injected == parent_injected && qpf2k::pre_injected_moe_marker &&
-            (qpf2k::pre_injected & qpf2k::bit(qpf2k::Item::sched)) && qpf2k::defaulted_items == parent_injected,
-            "restarted image keeps the startup injections as defaulted");
+        const auto startup_values = qpf2k::resolve_startup(get);
+        const qpf2k::ResolvedLeversScope startup_binding(startup_values);
         auto restarted = startup;
-        restarted.environment = requested_prefill_environment(get_in(child));
+        restarted.environment = requested_prefill_environment(get);
         expect(!restarted.environment.contains("STRIX_QPF2K_SCHED") &&
-            !restarted.environment.contains("STRIX_QPF2K_MOE_DEFAULTED") &&
-            !restarted.environment.contains(qpf2k::pre_injected_env), "restarted capture excludes startup injections");
+            !restarted.environment.contains("STRIX_QPF2K_MOE_DEFAULTED"), "restarted capture excludes startup injections");
         const auto resolved = resolve(restarted,memory);
         expect(resolved.admitted && !resolved.admission.empty() &&
             resolved.environment.at("STRIX_QPF2K_SCHED") == "12" &&
             resolved.sources.at("STRIX_QPF2K_SCHED") == OptionSource::automatic &&
             resolved.sources.at("STRIX_QPF2K_MOE_DEFAULTED") == OptionSource::automatic,
             "YaRN after an image restart resolves the defaulted schedule to 12, not a refusal");
-        qpf2k::pre_injected = saved_injected; qpf2k::defaulted_items = saved_defaulted;
-        qpf2k::pre_injected_moe_marker = saved_marker;
     }
     // An explicit 14 (the native default's value, requested by name) is still refused, as before.
     {
@@ -2628,7 +2698,7 @@ void yarn_admission_tests(const gguf::FileInfo& info, const ModelManifest& manif
     }
     for (const auto* knob : {"STRIX_PLE_ROLLING_POSITIONS","STRIX_PLE_ROLLING_CAP_BYTES",
             "STRIX_PLE_RECLAIM_DECODE_BYTES","STRIX_PLE_RECLAIM_AHEAD_ROWS",
-            "STRIX_PLE_RECLAIM_STRICT","STRIX_PLE_STAGE_PREFETCH","STRIX_PLE_ROLLING_STATS",
+            "STRIX_PLE_RECLAIM_STRICT","STRIX_PLE_PREPARED_ROWS_PREFETCH","STRIX_PLE_ROLLING_STATS",
             "STRIX_PLE_DIRECT_IO","STRIX_PLE_DIRECT_IO_STATS"}) {
         auto controls=request.environment; controls[knob]="1";
         expect(yarn_environment_refusal(controls,2).empty(),"YaRN classifies documented PLE controls as no rotary");
@@ -3146,6 +3216,76 @@ void t16k_admission_tests(const RequestedOptions& original, const ModelContract&
         return r;
     };
     const auto estimate = memory.estimate;
+    {
+        const auto costs = parse_prompt_call_costs(R"([
+            {"prompt_rows":32768,"call_rows":16384,"prefill_us":20000},
+            {"prompt_rows":32768,"call_rows":32768,"prefill_us":18000},
+            {"prompt_rows":32768,"call_rows":8192,"prefill_us":19000},
+            {"prompt_rows":32768,"call_rows":4096,"prefill_us":19000},
+            {"prompt_rows":32768,"call_rows":2048,"prefill_us":20000},
+            {"prompt_rows":65536,"call_rows":32768,"prefill_us":16000}
+        ])");
+        expect(strix::prefill::faster_measured_calls(costs, 33280U, 16384U) ==
+            std::vector<std::uint32_t>{32768U, 4096U, 8192U}, "cost ranking uses one prompt shape and breaks ties by rows");
+        expect(strix::prefill::faster_measured_calls(costs, 65536U, 16384U).empty() &&
+            strix::prefill::faster_measured_calls(costs, 32767U, 8192U).empty(),
+            "cost ranking requires a matching incumbent and never borrows a larger prompt");
+        for (const auto invalid : {
+                R"([{"prompt_rows":65536,"call_rows":65536,"prefill_us":100}])",
+                R"([{"prompt_rows":16384,"call_rows":32768,"prefill_us":100}])",
+                R"([{"prompt_rows":32768,"call_rows":32768,"prefill_us":0}])",
+                R"([{"prompt_rows":32768,"call_rows":32768,"prefill_us":100},{"prompt_rows":32768,"call_rows":32768,"prefill_us":101}])"}) {
+            bool rejected = false;
+            try { (void)parse_prompt_call_costs(invalid); }
+            catch (const std::invalid_argument&) { rejected = true; }
+            expect(rejected, "invalid or duplicate measured calls are rejected");
+        }
+        const auto path = std::filesystem::temp_directory_path() / ("strix-prefill-call-costs-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".json");
+        {
+            std::ofstream file(path);
+            file << R"([{"prompt_rows":32768,"call_rows":16384,"prefill_us":20000},
+                        {"prompt_rows":32768,"call_rows":32768,"prefill_us":18000}])";
+        }
+        auto prompt = original;
+        prompt.environment.erase("STRIX_QPF2K_T16K");
+        prompt.environment["STRIX_QPF2K_CALL_COSTS"] = path.string();
+        prompt.options.tokens.resize(32768U, 1U);
+        prompt.options.generate_tokens = 1U;
+        auto server = prompt;
+        server.options.tokens.clear();
+        server.options.http_serve = server.options.route_owned = true;
+        server.options.context_tokens = 33280U;
+        server.options.context_explicit = server.options.unqualified_context = true;
+        auto measured_memory = memory;
+        measured_memory.estimate = [&](const Options& options) {
+            auto required = estimate(options);
+            if (options.known_prefix_prefill_rows == 32768U) required.workspace = 16U * gib_bytes;
+            return required;
+        };
+        const auto cli = resolve(prompt, measured_memory);
+        const auto http = resolve(server, measured_memory);
+        expect(cli.admitted && cli.options.known_prefix_prefill_rows == 32768U &&
+            cli.reason == "measured-prefill-call-cost", "CLI admits measured T32768");
+        expect(http.options.known_prefix_prefill_rows == 32768U &&
+            http.serve_prefill_notice.find("measured-prefill-call-cost") != std::string::npos &&
+            numerical_profile_pair(http.options).prefill == numerical_profile_pair(cli.options).prefill,
+            "HTTP admits measured T32768 with the same prefill arithmetic");
+        measured_memory.estimate = [&](const Options& options) {
+            auto required = estimate(options);
+            if (options.known_prefix_prefill_rows == 32768U) required.workspace = 128U * gib_bytes;
+            return required;
+        };
+        const auto cli_fallback = resolve(prompt, measured_memory);
+        const auto http_fallback = resolve(server, measured_memory);
+        expect(cli_fallback.options.known_prefix_prefill_rows == 16384U &&
+            cli_fallback.tile_fallback.find("T32768:insufficient-memory") != std::string::npos,
+            "CLI retains T16384 under T32768 memory pressure");
+        expect(http_fallback.options.known_prefix_prefill_rows == 16384U &&
+            http_fallback.serve_prefill_notice.find("T32768:memory") != std::string::npos,
+            "HTTP retains T16384 under T32768 memory pressure");
+        std::filesystem::remove(path);
+    }
     for (const auto count : {32767U,32768U,65535U,65536U,131072U,262143U}) {
         auto request = original;
         request.options.tokens.resize(count,1U); request.options.generate_tokens = 1U;
@@ -3364,7 +3504,7 @@ void t16k_admission_tests(const RequestedOptions& original, const ModelContract&
 }
 void long_context_admission_tests(const RequestedOptions& original, const ModelContract& model,
     const gguf::FileInfo& info, ModelManifest manifest, const PrefillCapabilities& capabilities) {
-    const auto contract = build_ple_hash_contract(model);
+    const auto contract = build_ple_history_hash_contract(model);
     ManifestTensor table;
     table.name = "ple.ngram_table.weight";
     table.role = TensorRole::ngram_table;
@@ -3458,7 +3598,7 @@ void long_context_admission_tests(const RequestedOptions& original, const ModelC
             {{config.table_offset + 4096U,config.table_offset + 8192U}});
         const auto plan = ple_reclaim::plan_prompt(config,contract,original.options.tokens);
         std::set<std::uint64_t> touched;
-        std::array<std::uint32_t,PleHashContract::maximum_ngram - 1U> previous{};
+        std::array<std::uint32_t,PleHistoryHashContract::maximum_ngram - 1U> previous{};
         const auto count = contract.ngram_size - 1U;
         std::fill_n(previous.begin(),count,contract.eos_token_id);
         std::size_t row_index = 0;
@@ -3881,7 +4021,7 @@ void prefill_identity_plumbing_tests() {
         return resolve_effective_config({std::move(parsed), std::move(env)},
             ModelContract::qwen38_flash_next(), {}, {}, "", {}, {});
     };
-    const char* old_env = std::getenv("STRIX_PREFILL_HC_OUTPUT_WMMA");
+    const char* old_env = ::strix::levers::raw("STRIX_PREFILL_HC_OUTPUT_WMMA");
     const std::optional<std::string> saved_env = old_env ? std::optional<std::string>(old_env) : std::nullopt;
     const auto set_option_env = [](const char* value) {
 #ifdef _WIN32
@@ -4168,6 +4308,25 @@ void pair_deploy_context_tests(const ModelContract& model, const gguf::FileInfo&
 }
 
 int main(int argc, char** arguments) {
+    {
+        Options cli;
+        cli.mtp.enabled = cli.mtp.draft_chain = cli.mtp.window_prefix = true;
+        cli.mtp.window_rows = 8U;
+        cli.product_profile.profile = strix::qwen::profile::Name::fast;
+        Options http = cli;
+        http.http_serve = true;
+        using strix::lookup::HistoryCopyAdmission;
+        using strix::lookup::HistoryCopyMode;
+        expect(mtp_history_copy_admission(cli)==HistoryCopyAdmission::off, "MTP history copy defaults off");
+        cli.mtp.history_copy = http.mtp.history_copy = HistoryCopyMode::gpu;
+        expect(mtp_history_copy_admission(cli)==HistoryCopyAdmission::gpu &&
+            mtp_history_copy_policy(cli).dump()==mtp_history_copy_policy(http).dump(),
+            "MTP history copy resolves the same model, profile and lever in CLI and HTTP");
+        cli.product_profile.profile = strix::qwen::profile::Name::standard;
+        expect(mtp_history_copy_admission(cli)==HistoryCopyAdmission::tier, "MTP history copy declines EXACT");
+        http.mtp.sample_temperature = 0.8;
+        expect(mtp_history_copy_admission(http)==HistoryCopyAdmission::selection, "MTP history copy declines sampling");
+    }
     {   // all-on record: routed-MoE organisations declined by route control / route I8 / tune / alignment
         setenv("STRIX_ALL_ON_LEVERS", "qwen_moe_tiers:STRIX_QPF2K_MOE_TIERS,qwen_moe_down_lds_epilogue:STRIX_QPF2K_MOE_DOWN_LDS_EPI", 1);
         const auto policy = [](bool ctrl, const char* tiers, const char* lds) {
@@ -4276,7 +4435,8 @@ int main(int argc, char** arguments) {
         return failures ? 1 : 0;
     }
     if (argc==2 && std::string_view(arguments[1])=="--serve-prefill-admission") {
-        serve_prefill_admission_tests(model,manifest);
+        try { serve_prefill_admission_tests(model,manifest); }
+        catch (const std::exception& e) { std::cerr << "serve prefill admission: " << e.what() << '\n'; return 1; }
         return failures ? 1 : 0;
     }
     if (argc==2 && std::string_view(arguments[1])=="--yarn-owner-inventory") {
@@ -4316,6 +4476,43 @@ int main(int argc, char** arguments) {
     const auto resolve = [&](const RequestedOptions& value, const PrefillMemory& observation) {
         return resolve_w7_case(value,model,info,manifest,validated_model_content_identity,capabilities,observation);
     };
+    {
+        auto paged = request;
+        paged.environment[ple_paged_switch] = "1";
+        const auto config = resolve(paged, memory);
+        expect(config.options.ple_paged && config.ple_reclaim_credit == 0 &&
+            !config.options.ple_rolling_explicit_opt_in, "paged PLE excludes rolling credit");
+        auto sized = config.options;
+        sized.known_prefix_prefill_rows = 2048U;
+        sized.known_prefix_tail_rows.clear();
+        const auto compact = prefill_native_pools(sized, model).bytes.at("native_ple_staging");
+        sized.ple_paged = false;
+        const auto incumbent = prefill_native_pools(sized, model).bytes.at("native_ple_staging");
+        expect(compact == 2U * 2048U * model.ple_embed_dim * model.bytes_bf16 && compact < incumbent,
+            "paged PLE prices both compact device-visible slots in prefill admission");
+
+        paged.environment["STRIX_PLE_RECLAIMABLE"] = "1";
+        bool rejected = false;
+        try { (void)resolve(paged, memory); } catch (const std::invalid_argument&) { rejected = true; }
+        expect(rejected, "the CLI rolling reclaimer and paged route are mutually exclusive");
+        paged.options.http_serve = true;
+        paged.environment.erase(ple_paged_switch);
+        auto resident = resolve_paged_ple(paged);
+        expect(resident.enabled && resident.resident_reclaim && resident.inflight_ios == ple_paged_max_readers,
+            "explicit resident reclamation admits paging with the direct reader limit");
+        paged.options.supplied_options.emplace("--ple-max-inflight-ios");
+        paged.options.ple_max_inflight_ios = 12U;
+        resident = resolve_paged_ple(paged);
+        expect(resident.inflight_ios == 12U, "resident paging uses the requested cap");
+        paged.environment["STRIX_PLE_RECLAIMABLE"] = "auto";
+        resident = resolve_paged_ple(paged);
+        expect(!resident.enabled && !resident.resident_reclaim, "automatic resident reclaim keeps resident backing");
+        paged.environment["STRIX_PLE_RECLAIMABLE"] = "1";
+        paged.environment[ple_paged_switch] = "0";
+        rejected = false;
+        try { (void)resolve_paged_ple(paged); } catch (const std::invalid_argument&) { rejected = true; }
+        expect(rejected, "required resident reclaim refuses explicit paging off");
+    }
     {
         namespace p = strix::profile;
         namespace q = strix::qwen::profile;
@@ -4453,7 +4650,7 @@ int main(int argc, char** arguments) {
                 expect(moe_prefill_storage_name(got.options.prefill_moe_route_bf16) ==
                     std::string_view(enabled ? "fp16-v1+moeroute16" : "fp16-v1") &&
                     got.options.product_profile.qualification() == (enabled ?
-                        "qualification in progress: qsa_budget,moe_route_bf16,gdn_fp16_chunk"
+                        "qualification in progress: qsa_budget,moe_route_bf16,cohort_exact_batch,gdn_fp16_chunk"
                         : "qualified"),
                     "product receipt and actual storage identity agree");
                 const auto pair = numerical_profile_pair(got.options);
@@ -4577,6 +4774,10 @@ int main(int argc, char** arguments) {
             if(route==4U)o.prefill_fast_components=kFastPrefillDense;
             if(route==5U)o.serving_concurrency=2;
             resolve_moe_route_bf16(o,env,route==6U,route!=7U,error);
+            if(route==6U) { // GSQ owner: BF16 storage on the GSQ FP16 down; pruning stays DA16-only
+                expect(o.prefill_moe_route_bf16 && error.empty(),"GSQ owner admits BF16 route storage");
+                continue;
+            }
             expect(!o.prefill_moe_route_bf16 && !error.empty(),"excluded controller/writer/backend declines");
         }
         {
@@ -4668,7 +4869,8 @@ int main(int argc, char** arguments) {
             expect(row && row->status == qwen::profile::Status::pending && row->value == "0" &&
                 row->reason == reason && !reason.empty() && reason != "off" &&
                 // Short prompt / default serving context: inside the qualified regime (qwen_profile_table.hpp fast_regimes).
-                got.options.product_profile.qualification() == "qualified" &&
+                // The served cohort union row stays provisional until its served FAST gate.
+                got.options.product_profile.qualification() == "qualification in progress: cohort_exact_batch" &&
                 got.options.product_profile.find("qsa_budget")->status == qwen::profile::Status::set &&
                 got.options.product_profile.find("gdn_fp16_chunk")->status == qwen::profile::Status::set,
                 "declined row reports builtin, pending and the storage decline reason");
@@ -5203,7 +5405,7 @@ int main(int argc, char** arguments) {
         auto no_cache=http; no_cache.environment["STRIX_PREFIX_CACHE"]="0";
         expect(resolve(no_cache,memory).options.prefix_cache_block_rows==0,"disabled cache gets no checkpoint default");
         auto cli=fast.options; cli.http_serve=false;
-        const char* prior_small=std::getenv("STRIX_BATCH_PROMPT_SMALL");
+        const char* prior_small=::strix::levers::raw("STRIX_BATCH_PROMPT_SMALL");
         const auto saved=prior_small ? std::optional<std::string>(prior_small) : std::nullopt;
         unsetenv("STRIX_BATCH_PROMPT_SMALL");
         expect(!batch_prompt_small(fast.options) && !batch_prompt_small(cli),"SMALL is opt-in for HTTP and CLI");
@@ -5283,7 +5485,7 @@ int main(int argc, char** arguments) {
             launch.environment=requested_prefill_environment();
             const auto report=serve::parse_json(effective_config_json(resolve(launch,memory)));
             const auto* policy=report.find("gdn_core_launch");
-            const bool present=std::getenv("STRIX_QPF2K_GDN_COOP_LAUNCH")!=nullptr;
+            const bool present=::strix::levers::raw("STRIX_QPF2K_GDN_COOP_LAUNCH")!=nullptr;
             expect(policy && (present ? policy->find("requested")->as_string()==value : policy->find("requested")->is_null()) &&
                 policy->find("effective")->as_string()==(value && value[0]=='1'?"cooperative":"plain") &&
                 policy->find("read_once_per_process")->as_bool(),
@@ -5321,21 +5523,21 @@ int main(int argc, char** arguments) {
         set_measurement("STRIX_BITCALC_LOGITS_OUT",saved_out?saved_out->c_str():nullptr);
         set_measurement("STRIX_BITCALC_FORCE_TOKENS",saved_force?saved_force->c_str():nullptr);
     }
-    // Model the runtime TU's pre-main environment before exercising the same
-    // capture/resolver and baseline cleanup used by decode-token.
+    // Model the runtime TU's pre-main policy before exercising the same
+    // capture/resolver and baseline resolution used by decode-token.
     {
         Environment startup{{"STRIX_QPF2K_DENSE", "0"}, {"STRIX_QPF2K_GDN", "1"}};
         const auto get = [&](const char* name) -> const char* {
             const auto it = startup.find(name);
             return it == startup.end() ? nullptr : it->second.c_str();
         };
-        const auto put = [&](const char* name, const char* value) { return startup.emplace(name,value).second; };
-        qpf2k::initialize_before_main(get,put);
-        expect((qpf2k::pre_injected & qpf2k::bit(qpf2k::Item::sched)) != 0U &&
-            qpf2k::defaulted_items == qpf2k::pre_injected, "runtime startup restores shared default provenance");
+        const auto startup_values = qpf2k::resolve_startup(get);
+        const qpf2k::ResolvedLeversScope startup_binding(startup_values);
+        expect((startup_values.defaulted & qpf2k::bit(qpf2k::Item::sched)) != 0U &&
+            qpf2k::defaulted_items == startup_values.defaulted, "runtime startup resolves shared default provenance");
         for (const auto& entry : qpf2k::defaults)
             if (static_cast<unsigned>(entry.item) > static_cast<unsigned>(qpf2k::Item::ple_reclaim))
-                expect(!startup.contains(entry.name), "non-decoder startup injects none of the new wrapper settings");
+                expect(!startup_values.values.get(entry.name), "non-decoder startup only binds startup settings");
         auto captured = request;
         captured.environment = requested_prefill_environment(get);
         expect(!captured.environment.contains("STRIX_QPF2K_SCHED") &&
@@ -5350,14 +5552,12 @@ int main(int argc, char** arguments) {
             "explicit value equal to the default stays explicit");
         captured.options.baseline = true;
         expect(resolve(captured,memory).reason == "baseline", "CLI baseline dominates startup defaults");
-        qpf2k::undo_pre_injected([&](const char* name) { startup.erase(name); });
-        expect(startup == Environment{{"STRIX_QPF2K_DENSE", "0"}, {"STRIX_QPF2K_GDN", "1"}} && qpf2k::baseline &&
-            qpf2k::defaulted_items == 0U && qpf2k::pre_injected == 0U, "baseline unsets exactly its startup injections and clears provenance");
-        qpf2k::baseline = false;
+        expect(startup == Environment{{"STRIX_QPF2K_DENSE", "0"}, {"STRIX_QPF2K_GDN", "1"}},
+            "baseline leaves the user's requested settings in place");
         for (const auto* disable : {"STRIX_QPF2K_DEFAULTS", "STRIX_BASELINE"}) {
             startup = {{disable, std::string_view(disable) == "STRIX_BASELINE" ? "1" : "0"}};
-            qpf2k::initialize_before_main(get,put);
-            expect(startup.size() == 1U && qpf2k::pre_injected == 0U && qpf2k::defaulted_items == 0U,
+            const auto disabled_startup = qpf2k::resolve_startup(get);
+            expect(disabled_startup.values.entries.empty() && disabled_startup.defaulted == 0U,
                 "startup honors defaults-off and baseline environment");
             if (std::string_view(disable) == "STRIX_QPF2K_DEFAULTS") {
                 captured = request; captured.environment = requested_prefill_environment(get);
@@ -5503,6 +5703,9 @@ int main(int argc, char** arguments) {
         expect(enabled.environment.at("STRIX_QPF2K_COMPACT_INPUTS") == "1" &&
             effective_config_json(enabled).find("\"compact_qsa_inputs_requested\":true") != std::string::npos,
             "explicit QSA input storage reaches the shared resolver and receipt");
+        expect(effective_config_json(enabled).find(std::string("\"compact_qsa_inputs_admission\":\"") +
+                (strix::kCompactPrefillStorage ? "admitted" : "refused_build") + '"') != std::string::npos,
+            "the receipt publishes the plan-time admission of the explicit request against this build");
         compact.environment["STRIX_QPF2K_DEFAULTS"] = "0";
         const auto disabled = resolve(compact, memory);
         expect(disabled.environment.at("STRIX_QPF2K_COMPACT_INPUTS") == "0" &&

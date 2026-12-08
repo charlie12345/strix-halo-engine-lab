@@ -51,6 +51,7 @@ TRELLIS_GIT = 'https://github.com/hyukudan/strix-trellis.git'
 TRELLIS_COMMIT = 'a34516bf91b9c66166bf6d3678d10fc68d6c122c'
 DRIVER_GIT = 'https://github.com/hyukudan/strix-halo-usb4-driver.git'
 DRIVER_COMMIT = '4668b95451cddd613c1268a0c85eedf0c7ae2898'
+DRIVER_DIR = DRIVER_GIT.rsplit('/', 1)[1].removesuffix('.git')
 DKMS_PACKAGE = 'strix-usb4/0.1.0'
 LINUX_COMMIT = '72d3fcf802c45d00b300f25b848a93c3a2bd7c7e'  # the upstream tree the driver series applies to (7.3-rc5)
 LINUX_GIT = 'https://github.com/torvalds/linux.git'
@@ -615,7 +616,7 @@ def linux_tree(deps):
     """The pinned upstream tree with the driver series applied (downloaded and verified once)."""
     tree = deps / f'linux-{LINUX_COMMIT[:12]}'
     stamp = tree / '.ds41-pair-series'
-    driver = deps / 'strix-halo-usb4-driver'
+    driver = deps / DRIVER_DIR
     series = [l.split('#')[0].strip() for l in (driver / 'patches' / 'series').read_text().splitlines()]
     series = [l for l in series if l]
     want = DRIVER_COMMIT + ' ' + ' '.join(series)
@@ -728,7 +729,7 @@ def cmd_driver(args):
         return 0
     if not (args.rebuild or args.kernel or args.full or args.dkms) and (
             module_loaded('thunderbolt_stream') or out(['modinfo', '-n', 'thunderbolt_stream'])):
-        driver = git_checkout(DRIVER_GIT, DRIVER_COMMIT, deps / 'strix-halo-usb4-driver')
+        driver = git_checkout(DRIVER_GIT, DRIVER_COMMIT, deps / DRIVER_DIR)
         say('PASS', 'driver', 'using the installed thunderbolt_stream and setting up host USB4 streams')
         steps = pair_service_steps(driver, staged, settings)
         root_steps(args, steps, notes, 'Then reboot and run ds41-pair driver-verify on both nodes.')
@@ -741,7 +742,7 @@ def cmd_driver(args):
     config_text, config_src = kernel_config()
     if not config_text:
         die(f'no configuration of the running kernel (/boot/config-{release} or /proc/config.gz)')
-    driver = git_checkout(DRIVER_GIT, DRIVER_COMMIT, deps / 'strix-halo-usb4-driver')
+    driver = git_checkout(DRIVER_GIT, DRIVER_COMMIT, deps / DRIVER_DIR)
     tree = linux_tree(deps)
     kver = out(['make', '-s', '-C', str(tree), 'kernelversion'], timeout=120)
     same = bool(kver) and (release == kver or release.startswith(kver + '-') or release.startswith(kver + '+'))
@@ -759,7 +760,7 @@ def driver_dkms(args, deps, release, staged, settings, notes):
     headers = sysp(f'/lib/modules/{release}/build')
     if not (headers / 'Module.symvers').is_file():
         die(f'{headers}/Module.symvers missing; install the matching kernel headers')
-    driver = git_checkout(DRIVER_GIT, DRIVER_COMMIT, deps / 'strix-halo-usb4-driver')
+    driver = git_checkout(DRIVER_GIT, DRIVER_COMMIT, deps / DRIVER_DIR)
     status = out(['dkms', 'status', DKMS_PACKAGE, '-k', release]) or ''
     if ': installed' in status:
         if args.rebuild:
@@ -1073,7 +1074,7 @@ def cmd_build(args):
     run(['cmake', '-S', REPO, '-B', bd, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
          '-DCMAKE_HIP_ARCHITECTURES=gfx1151', f'-DCMAKE_HIP_COMPILER={hipc}', '-DSTRIX_ENABLE_HIP_RUNTIME=ON',
          f'-DSTRIX_USE_OPENSSL_SHA256={"ON" if openssl else "OFF"}', '-DSTRIX_FAMILY_DEEPSEEK41=ON',
-         '-DSTRIX_DS41_TRELLIS=ON', '-DSTRIX_DS41_TRELLIS_API=dense_r1', f'-DSTRIX_DS41_TRELLIS_LIBRARY={lib}',
+         '-DSTRIX_DS41_TRELLIS_API=dense_r1', f'-DSTRIX_DS41_TRELLIS_LIBRARY={lib}',
          f'-DSTRIX_DS41_TRELLIS_INCLUDE_DIR={trellis / "include"}', '-DBUILD_TESTING=OFF'], env=env, capture=True)
     run(['ninja', '-C', bd, '-j', jobs, *BINARIES], env=env)
     commit = out(['git', '-C', str(REPO), 'rev-parse', 'HEAD']) or 'unknown'

@@ -177,8 +177,7 @@ ModelPreset resolve_model_preset(const model_description::ModelDescription& desc
     auto query = placement;
     query.tier = requested == Name::quality ? column : requested;   // quality places like its base tier
     const auto policy = multi_device::parse_policy(description);
-    auto decision = multi_device::select(policy, query);
-    decision.legacy = multi_device::legacy_overrides(policy);
+    auto decision = multi_device::resolve(description, policy, query);
     config.set("multi_device", decision.json(policy, query));
     if (!weights_pack.empty()) config.set("weights_pack", weights_pack);
     if (!weights_groups.empty()) config.set("weights_groups", weights_groups);
@@ -272,7 +271,8 @@ void ModelPreset::append_options(std::vector<std::string>& args) const {
         }
     }
     // The preset's TURBO model file is a default in the same way: an explicit weight request keeps the given model.
-    if (requested == Name::turbo && !model_file.empty() && !has(turbo::kWeightsOption) && !has(turbo::kBitsOption) &&
+    if (requested == Name::turbo && !model_file.empty() && envcfg::flag(turbo::kPresetModelSwitch, true) &&
+        !has(turbo::kWeightsOption) && !has(turbo::kBitsOption) &&
         !has(turbo::kPackOption) && !has(turbo::kProfilePackOption) && !has(turbo::kProfileModelOption) &&
         !has(turbo::kProfileModelPackOption)) {
         args.emplace_back(turbo::kProfileModelOption);

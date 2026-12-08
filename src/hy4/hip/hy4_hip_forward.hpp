@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <span>
 #include <string>
@@ -43,6 +44,8 @@ struct ForwardOptions {
     std::uint32_t context = 4096;              // positions this forward may hold
     std::uint32_t prompt_rows = 0;             // batched prompt window (rows per launch, multiple of 8, >= 16); 0 = none
     bool prefill_expert_a8 = false;           // Explicit FAST/TURBO routed gate/up on the shared IU8 tile
+    bool prefill_moe_w4a4 = false;            // FAST/TURBO + STRIX_MOE_EXPERT_GEMM=w4a4: routed prefill experts on the shared integer W4A4 rot body (streamed image)
+    bool prompt_q8_f16 = false;              // Explicit FAST/TURBO Q8_0 projections with FP16 operands
     bool head_q8 = false;                      // FAST weights.head.q8_0@1: Q8_0 copy of the BF16 head for the decode head
     std::string decode_iu4;                    // TURBO decode_iu4 classes ("" off): calibrated IU4 copies from the packs beside the parts
     bool moe_route_bf16 = false;
@@ -179,7 +182,8 @@ public:
     [[nodiscard]] std::uint32_t max_positions() const noexcept;      // options.context
 
     // ---- slots (shared bookkeeping strix/session/slot_book.hpp; serve binding strix/serve/packed_slot_cohort.hpp) ----
-    // configure_slots(n, prefill_cap): n sequences (verify_rows > 0). A layer stage uses verify rows for prompts too. Slot 0 is the forward's own
+    // configure_slots(n, prefill_cap): n sequences (verify_rows > 0). A layer stage runs its prompt pieces by verify rows (prompt_rows = 0) or by
+    // forward_slot_prompt (prompt_rows > 0). Slot 0 is the forward's own
     // sequence; slots 1 .. n-1 get their own cross-position caches (latent rows, indexer token / group keys, the next-token
     // block's), position and token history. The lone-sequence API (step, prefill, forward_rows, nextn_rows, ...) acts on the
     // BOUND slot: slot 0 until bind_slot / a slot call binds another (binding swaps host pointers only). Refused under TP,
@@ -201,6 +205,18 @@ public:
     void bind_slot(std::uint32_t slot);
     const float* forward_slots(const session::SlotRows* groups, std::uint32_t n, const std::uint32_t* tokens,
                                std::uint32_t eager);
+    // Layer split with prompt_rows > 0 (prompt_windows()): a lone prompt piece on its slot runs the batched prompt over
+    // this forward's layer range (prefill()'s plan and per-unit work: lead steps, windows of prompt_rows, tail steps), and
+    // each unit's X rows cross the cut through `hand` (host bytes, rows x seam_row_bytes(): receive before a unit on a
+    // range without the embedding, send after it on a range without the head). The slot book advances as for
+    // forward_slots' prompt piece; the head stage's last-row logits are slot_prompt_logits(). Both stages must see the
+    // same piece at the same slot position and prompt_rows (the plan is a function of them). Synchronises.
+    struct SeamHand {
+        std::function<void(std::span<std::byte>)> receive;
+        std::function<void(std::span<const std::byte>)> send;
+    };
+    [[nodiscard]] bool prompt_windows() const noexcept;  // a stage of a layer split with prompt_rows > 0
+    void forward_slot_prompt(const session::SlotRows& piece, const std::uint32_t* tokens, const SeamHand& hand);
     // Layer split, verify-row forwards only. Residuals use the same FP32
     // representation as the single-rank path at the cut.
     void export_slot_hidden(float* host, std::uint32_t rows) const;
@@ -317,6 +333,39 @@ public:
     [[nodiscard]] std::uint32_t tp_gathers_per_step() const noexcept;  // 0 before enable_tp
     [[nodiscard]] std::string tp_receipt() const;                      // one line: rank, shares, gathers and bytes per step
     [[nodiscard]] std::uint64_t tensor_bytes(const std::string& name) const noexcept;  // loaded tensor bytes (0: absent)
+
+    // ---- read-only state export for the TOML spec path (src/exec/hip_binders_hy4.hpp Hy4BindState; the runner
+    // tests/exec/spec_decode.cpp binds a spec Program to THIS forward's allocations). No behaviour change: the export
+    // copies pointers of the bound slot; every pointer is owned by the forward and outlives it only while it lives. ----
+    struct ExecWeight {
+        const std::uint8_t* data = nullptr;
+        std::uint32_t type = 0;   // ggml type id
+        std::uint64_t bytes = 0, width = 0;  // width = dims[0]
+    };
+    struct ExecState {
+        std::uint32_t context = 0, group_cap = 0;
+        std::vector<std::uint16_t*> latent, token_keys, group_keys;  // by layer (nullptr where the layer has none)
+        std::uint16_t* query_image = nullptr;
+        const float *cos_idx = nullptr, *sin_idx = nullptr, *cos_swa = nullptr, *sin_swa = nullptr;
+        std::uint32_t *device_position = nullptr, *flag = nullptr;
+        float* hc_partial = nullptr;
+        const std::uint32_t* iota = nullptr;
+        std::uint32_t *list_n = nullptr, *host_list_n = nullptr, *index_list = nullptr, *score_keys = nullptr, *hist = nullptr;
+        std::int8_t *gate_codes = nullptr, *down_codes = nullptr;
+        float *gate_deltas = nullptr, *gate_sums = nullptr, *down_deltas = nullptr, *down_sums = nullptr;
+        std::uint32_t* expert_status = nullptr;
+        std::uint8_t* greedy_partials = nullptr;
+        std::uint64_t greedy_bytes = 0;
+        void* greedy_reply = nullptr;  // device strix::HipGreedyRowsReply
+        std::map<std::uint32_t, const float*> engram_w1;
+        std::uint8_t* engram_stage = nullptr;
+        // The forward's Engram host read: hash rows of Engram ordinal `ordinal` at `position` of `tokens`, page read into `rows`.
+        std::function<void(std::uint32_t ordinal, std::span<const std::uint32_t> tokens, std::uint32_t position,
+                           std::span<std::uint8_t> rows)> engram_read;
+        // The loaded tensor map by GGUF name; throws when absent.
+        std::function<ExecWeight(const std::string& name)> weight;
+    };
+    [[nodiscard]] ExecState exec_state() const;
 
 private:
     struct Impl;

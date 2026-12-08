@@ -136,8 +136,9 @@ struct KnownWindowRowsEntry {
     void (*launch)(std::span<const ExecutionDispatchContext>, void*) = nullptr;
     std::uint64_t implementation_identity = 0;
     bool binds_qsa_score_ring = false;
-    // Optional host staging; the callback must snapshot the borrowed contexts.
-    void (*stage)(std::span<const ExecutionDispatchContext>, void*) = nullptr;
+    // Optional host staging for the current launch or its successor.
+    // The callback snapshots the borrowed contexts and reports whether it started.
+    bool (*stage)(std::span<const ExecutionDispatchContext>, void*, bool current) = nullptr;
 };
 
 struct KnownWindowResult {
@@ -221,6 +222,11 @@ public:
     // Step i is dispatched through a wide entry or through pair entries.
     [[nodiscard]] bool promoted_step(std::size_t i) const;
     void launch_step(std::size_t i);
+    // Closed-window graph owners keep the launch receipt with the executable.
+    // State generations for replay are derived anew from the admitted session.
+    [[nodiscard]] const KnownWindowResult& launch_receipt() const noexcept;
+    void restore_launch_receipt(KnownWindowResult);
+    void replay_launch_receipt(const KnownWindowResult&);
     void record_external_step(std::size_t i);
     void complete();
     void fail();

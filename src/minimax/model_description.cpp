@@ -1,5 +1,6 @@
 #include "strix/minimax/model_description.hpp"
 #include "engine/mm_common.hpp"
+#include "strix/model/a4_policy_value.hpp"
 #include "strix/serve/json.hpp"
 #include <algorithm>
 #include <charconv>
@@ -10,6 +11,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
+#include "strix/levers.hpp"
 
 namespace strix::minimax::description {
 namespace {
@@ -240,6 +242,18 @@ void validate(const Model& model) {
             check.errors.push_back(key + ": expected " + list + "], actual " + repr(v));
         }
     }
+    // W4A4 expert recipe (strix/lowprec/a4_policy.hpp): when present it must equal the compiled copy.
+    constexpr auto* a4_policy_key = "moe.a4_policy";
+    if (model.find(a4_policy_key)) {
+        const auto expected = STRIX_A4_POLICY_VALUE(c::toml::moe);
+        for (const auto& [key, leaf] : std::get<Value::Table>(expected.data)) {
+            const auto path = std::string(a4_policy_key) + "." + key;
+            fields.insert(path);
+            const auto* actual = model.find(path);
+            if (!actual || *actual != leaf)
+                check.errors.push_back(path + ": expected " + repr(&leaf) + ", actual " + repr(actual));
+        }
+    }
     const auto unknown = [&](const auto& self, const Value::Table& table, const std::string& prefix) -> void {
         for (const auto& [key, v] : table) {
             if (prefix.empty() && model_description::is_launch_metadata(key)) continue;
@@ -324,7 +338,7 @@ bool check_enabled() {
     std::free(value);
     return !off;
 #else
-    const char* value = std::getenv("STRIX_MM_MODEL_DESCRIPTION_CHECK");
+    const char* value = ::strix::levers::raw("STRIX_MM_MODEL_DESCRIPTION_CHECK");
     return value == nullptr || std::string_view(value) != "0";
 #endif
 }

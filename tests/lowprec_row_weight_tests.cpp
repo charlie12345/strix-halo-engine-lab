@@ -222,6 +222,20 @@ void tensor_projection_capabilities() {
                 lp::tensor_projection_activation(i8, rows, false, lp::TensorActivationPolicy::fixed_bf16) == small,
                 "resident activation policies bind one operand type across all widths");
     }
+    // Row band bind rule: a fixed INT8 image binds it in every tier (same bits as its staged tile), a by-rows 8-bit
+    // image only under the TURBO lever, a BF16-wide or fixed A16 image never.
+    {
+        using enum lp::TensorW8A8BandBind;
+        using P = lp::TensorActivationPolicy;
+        static_assert(lp::tensor_w8a8_band_bind(P::fixed_int8, i8) == always);
+        static_assert(lp::tensor_w8a8_band_bind(P::fixed_int8, small) == none);
+        static_assert(lp::tensor_w8a8_band_bind(P::fixed_int8, f8) == none);
+        static_assert(lp::tensor_w8a8_band_bind(P::by_rows, i8) == turbo_lever &&
+                      lp::tensor_w8a8_band_bind(P::by_rows, f8) == turbo_lever);
+        static_assert(lp::tensor_w8a8_band_bind(P::by_rows, small) == none &&
+                      lp::tensor_w8a8_band_bind(P::fixed_bf16, i8) == none &&
+                      lp::tensor_w8a8_band_bind(P::fixed_bf16, small) == none);
+    }
     // Grouped prefill: a by_rows class is group-safe only when it does not change with the call height.
     const auto hip_w6 = lp::tensor_w8a8_activation(lp::TensorWeight::w6_group32, lp::capabilities(lp::Device::gfx1151), 2304U);
     require(hip_w6 == small && lp::tensor_projection_activation_rows_invariant(hip_w6, lp::kTensorW8A8MaxRows) &&
@@ -267,6 +281,49 @@ void tiled_w6_chunk_rows() {
             shape.chunk_rows(bf16, 3072U, 200U) == 128U, "image chunk bounded by the staged rows");
     shape.activations = std::size_t{64U} * 3072U;
     require(shape.chunk_rows(bf16, 3072U, 128U) == 64U, "64-row workspace keeps 64-row launches");
+}
+
+// TURBO row band on the Inkling 2 Mini attention workspace (64 planned rows, widest input the 3072-wide output
+// projection): a band workspace codes the full shared chunk, so a wide verify pass runs one quantiser plus one band
+// launch per projection at every captured width. Launches per round of the qkvr calls (48 visits: 20 local pass-0
+// visits with one 6-projection call, 20 local repeat visits with q4 + k1 + v1 calls, 8 full visits with q4 + k1 + v1
+// calls plus the two BF16 tap projections) plus the one prologue glue per visit: the measured 456 (64 rows) and 3200
+// (512 padded rows, 8 chunks) without the band workspace.
+void band_workspace_chunk_rows() {
+    namespace rp = lp::resident_projection;
+    constexpr auto e4m3 = lp::TensorActivation::e4m3_row;
+    constexpr unsigned planned = lp::kTensorProjectionMaxRows, widest = 3072U, hidden = 2304U;
+    static_assert(lp::tensor_w8a8_workspace_rows(true, planned) == lp::kTensorW8A8MaxRows &&
+                  lp::tensor_w8a8_workspace_rows(false, planned) == planned &&
+                  lp::tensor_w8a8_workspace_rows(false, 1024U) == lp::kTensorW8A8MaxRows);
+    const auto shape_of = [&](bool band) {
+        const auto rows = lp::tensor_w8a8_workspace_rows(band, planned);
+        rp::WorkspaceShape shape;
+        shape.a8_codes = std::size_t{rows} * widest;
+        shape.a8_scales = rows;
+        return shape;
+    };
+    const auto call = [](unsigned rows, unsigned chunk, unsigned projections) {
+        return (rows + chunk - 1U) / chunk * (1U + projections);
+    };
+    const auto per_round = [&](unsigned rows, unsigned chunk) {
+        constexpr unsigned visits = 48U, local_first = 20U, local_repeat = 20U, full = 8U, taps = 2U;
+        return local_first * call(rows, chunk, 6U) +
+               local_repeat * (call(rows, chunk, 4U) + 2U * call(rows, chunk, 1U)) +
+               full * (call(rows, chunk, 4U) + 2U * call(rows, chunk, 1U) + taps) + visits;
+    };
+    const auto narrow = shape_of(false), band = shape_of(true);
+    require(narrow.chunk_rows(e4m3, hidden) == 64U && narrow.chunk_rows(e4m3, widest) == 64U,
+            "planned attention workspace: 64-row W8A8 chunks");
+    require(band.chunk_rows(e4m3, hidden) == lp::kTensorW8A8MaxRows &&
+            band.chunk_rows(e4m3, widest) == lp::kTensorW8A8MaxRows, "band workspace: one chunk up to 512 rows");
+    require(per_round(64U, narrow.chunk_rows(e4m3, hidden)) == 456U &&
+            per_round(512U, narrow.chunk_rows(e4m3, hidden)) == 3200U, "planned workspace reproduces the measured launches");
+    const auto chunk = band.chunk_rows(e4m3, hidden);
+    require(per_round(64U, chunk) == 456U && per_round(256U, chunk) == 456U && per_round(512U, chunk) == 456U,
+            "band workspace: the same launches at every captured width");
+    require(band.bytes() - narrow.bytes() == std::size_t{lp::kTensorW8A8MaxRows - planned} * (widest + sizeof(float)),
+            "band workspace growth: codes and scales of 448 more rows");
 }
 
 void cuda_head_width_bands() {
@@ -459,16 +516,45 @@ void cuda_head_all_rows_switch() {
     using Choice = strix::serve::ResidentHeadChoice;
     constexpr profile::TensorWeights formats{.head = lp::TensorWeight::int8_row};
     constexpr profile::TensorWeightLevers levers{"head", "attention", "drafter", "a8"};
-    constexpr auto lever = profile::tensor_weight_lever("head", "TEST_HEAD", lp::kTensorCudaW8AttentionIdentity, {});
-    const auto resolve = [&](profile::Name name, bool hip) {
+    constexpr auto lever = profile::tensor_head_lever("head", "TEST_HEAD", lp::kTensorCudaW8AttentionIdentity,
+                                                       strix::serve::kResidentFixedInt8HeadIdentity, {});
+    const auto resolve = [&](profile::Name name, bool hip, std::string_view value = "1") {
         profile::Resolution tier;
         tier.profile = name;
         auto& head = tier.entries.emplace_back();
         head.lever = &lever;
-        head.value = "1";
+        head.value = value;
         return profile::resolve_tensor_weights(tier, levers, formats, hip);
     };
+    const auto check_short = [&](profile::Name tier) {
+        const auto incumbent = resolve(tier, false).head_policy();
+        const auto fixed = resolve(tier, false, profile::kFixedInt8HeadValue).head_policy();
+        const auto trial = resolve(tier, false, profile::kShortInt8HeadValue).head_policy();
+        require(trial.short_w8a8_rows() == 8U && trial.retain_bf16() == incumbent.retain_bf16() &&
+                trial.workspace_rows(512U) == incumbent.workspace_rows(512U), "short W8A8 retains the incumbent plan");
+        for (unsigned rows = 0U; rows <= 512U; ++rows) {
+            const bool narrow = rows >= 1U && rows <= 8U;
+            require(trial.choose(rows) == (narrow ? fixed.choose(rows) : incumbent.choose(rows)),
+                    "only live rows 1..8 use the short override");
+            require(trial.choose(rows, false) == incumbent.choose(rows), "wide serial fallback keeps incumbent");
+            require(trial.screen_matches(rows) == (!narrow && incumbent.screen_matches(rows)),
+                    "screen admission follows score width");
+        }
+        require(trial.screen_matches(1U, false) == incumbent.screen_matches(1U),
+                "physical single row from a wide pass keeps incumbent screen admission");
+    };
     set_head_all_rows(nullptr);
+    check_short(profile::Name::fast);
+    check_short(profile::Name::turbo);
+    for (const auto& [tier, hip] : {std::pair{profile::Name::standard, false}, std::pair{profile::Name::fast, true}}) {
+        bool rejected = false;
+        try {
+            (void)resolve(tier, hip, profile::kShortInt8HeadValue);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        require(rejected, "short W8A8 requires CUDA FAST or TURBO");
+    }
     const auto fast = resolve(profile::Name::fast, false);
     require(fast.head_activation == lp::TensorActivationPolicy::fixed_bf16 && !fast.cuda_head_all_rows,
             "FAST CUDA default keeps the fixed A16 head");
@@ -485,6 +571,7 @@ void cuda_head_all_rows_switch() {
     const auto hip_on = resolve(profile::Name::fast, true);
     require(!hip_on.cuda_head_all_rows && !hip_on.cuda_head_activation8, "the switch is CUDA only");
     set_head_all_rows("0");
+    check_short(profile::Name::turbo);
     const auto turbo_off = resolve(profile::Name::turbo, false);
     require(!turbo_off.cuda_head_all_rows, "TURBO takes =0");
     set_head_all_rows(nullptr);
@@ -498,6 +585,7 @@ int main() try {
     plans_and_resolution();
     tensor_projection_capabilities();
     tiled_w6_chunk_rows();
+    band_workspace_chunk_rows();
     cuda_head_width_bands();
     cuda_attention_projection_phases();
     cuda_head_all_rows_switch();

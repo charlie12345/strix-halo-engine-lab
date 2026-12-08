@@ -1,11 +1,12 @@
 #include <hip/hip_runtime.h>
 #include "device.hpp"
 #include "gemma4/model/model.hpp"
-#include "spec/dflash_f32_resident.hpp"
+#include "../../spec/dflash/dflash_f32_resident.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
 #include <string_view>
+#include "strix/levers.hpp"
 
 // Gemma / Nemotron adapter of the shared declared-FP32 block drafter (spec/dflash_f32_resident.hpp): the g4-dflash-v1.1
 // policy (plan, declared exp / SiLU / tanh, GQA group, attention scale) and the target's strict g4-v1 primitives.
@@ -40,7 +41,7 @@ struct Ops {
         gpu::norm(in, w, out, rows, width);
     }
     void rotate(float* values, const LinearView& w, unsigned rows, unsigned heads, unsigned dim, const std::uint64_t* positions) {
-        gpu::head_norm_rope(values, w, rows, heads, dim, positions, rope, false);
+        gpu::normalize_and_rotate_heads(values, w, rows, heads, dim, positions, rope, false);
     }
     void residual(float* x, const float* branch, std::size_t count) {
         gpu::residual(x, branch, static_cast<std::uint32_t>(count));
@@ -135,7 +136,7 @@ DeviceDrafter::DeviceDrafter(std::shared_ptr<const DraftModel> model, bool share
     auto& d = *impl_; d.model = std::move(model);
     const auto& m = *d.model->impl_;
     d.s = m.s; d.embedding_rows = m.embedding.outputs;
-    const auto* off = std::getenv("STRIX_G4_SHARED_WEIGHTS");
+    const auto* off = ::strix::levers::raw("STRIX_G4_SHARED_WEIGHTS");
     Ops ops;
     ops.embedding = m.embedding; ops.rope = m.rope.as<float>();
     ops.shared = shared && (!off || std::string_view(off) != "0");

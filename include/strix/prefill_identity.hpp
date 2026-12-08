@@ -21,8 +21,35 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include "strix/levers.hpp"
 
 namespace strix {
+
+struct RequestPrefillPolicy {
+    unsigned option_mask = 0U;
+    std::uint32_t qsa_budget = 0U;
+    bool moe_route_bf16 = false;
+    // false: this request withdraws the load-admitted K-quant FP16 WMMA prompt MoE (a served prompt shorter than the
+    // auto-select bound) and runs the exact grouped chain.
+    bool moe_kquant_wmma = true;
+
+    friend bool operator==(const RequestPrefillPolicy&, const RequestPrefillPolicy&) = default;
+};
+
+// Bound on the thread issuing a tiled prompt launch, including worker launches.
+// Decode, other requests and startup readers keep their own arithmetic.
+class RequestPrefillScope {
+public:
+    explicit RequestPrefillScope(const RequestPrefillPolicy* policy) noexcept : previous_(active_) { active_ = policy; }
+    ~RequestPrefillScope() { active_ = previous_; }
+    RequestPrefillScope(const RequestPrefillScope&) = delete;
+    RequestPrefillScope& operator=(const RequestPrefillScope&) = delete;
+    static const RequestPrefillPolicy* get() noexcept { return active_; }
+
+private:
+    inline static thread_local const RequestPrefillPolicy* active_ = nullptr;
+    const RequestPrefillPolicy* previous_;
+};
 
 enum class PrefillOption : unsigned {
     hc_output_wmma,     // HC output: FP16 low values and coefficients, WMMA accumulation (was ordered FP32 chains)
@@ -31,6 +58,7 @@ enum class PrefillOption : unsigned {
     index_score_wmma,   // Candidate FAST BF16 index scores; explicit opt-in until qualified
     ple_rows_f16,       // Candidate FAST PLE key/value rows on the shared FP16 dense core (q8_rows::tiled); explicit opt-in until qualified
     gdn_gates_f16,      // Candidate FAST GDN beta/alpha gates on the shared FP16 dense core (f16_dense_tall); needs gdn_fp16_chunk
+    qsa_attend_tr8,     // Candidate eight-head QSA with eight prompt rows per tile
     count
 };
 
@@ -47,26 +75,34 @@ inline constexpr std::array<PrefillOptionInfo, static_cast<unsigned>(PrefillOpti
     {"index_score_wmma", "STRIX_PREFILL_INDEX_SCORE_WMMA", "idxscore16"},
     {"ple_rows_f16", "STRIX_PREFILL_PLE_ROWS_F16", "plef16"},
     {"gdn_gates_f16", "STRIX_PREFILL_GDN_GATES_F16", "gatef16"},
+    {"qsa_attend_tr8", "STRIX_PREFILL_QSA_ATTEND_TR8", "qsa-tr8-v1"},
 }};
 
-// Options whose implementation is built in and enabled by default. An option joins this mask only when it is READY;
-// Unqualified candidates stay default OFF and require an explicit environment opt-in.
-inline constexpr unsigned kPrefillOptionsReady = 1U << static_cast<unsigned>(PrefillOption::hc_output_wmma);
-
-// Revision discriminator, not another user option: admission/disable/accounting still use gdn_fp16_chunk.
-inline constexpr unsigned kPrefillGdnChunkRev3 = 1U << static_cast<unsigned>(PrefillOption::count);
-// Implemented candidates may be exercised explicitly without promotion to READY.
-inline constexpr unsigned kPrefillOptionsCandidates = (1U << static_cast<unsigned>(PrefillOption::index_proj_wmma)) |
-    (1U << static_cast<unsigned>(PrefillOption::gdn_fp16_chunk)) |
-    (1U << static_cast<unsigned>(PrefillOption::index_score_wmma)) |
-    (1U << static_cast<unsigned>(PrefillOption::ple_rows_f16)) |
-    (1U << static_cast<unsigned>(PrefillOption::gdn_gates_f16));
+// Bit 6 is part of the existing GDN rev 3 identity and must stay reserved.
+inline constexpr unsigned kPrefillGdnChunkRev3 = 1U << 6U;
+inline constexpr unsigned kPrefillIndexScoreTall = 1U << 31U;
+inline constexpr unsigned prefill_option_bit(unsigned index) {
+    return 1U << (index < 6U ? index : index + 1U);
+}
+inline constexpr unsigned prefill_option_bit(PrefillOption option) {
+    return prefill_option_bit(static_cast<unsigned>(option));
+}
+static_assert(prefill_option_bit(PrefillOption::qsa_attend_tr8) == (1U << 7U));
+static_assert(static_cast<unsigned>(PrefillOption::count) < 31U);
+// Only qualified options join the default mask. Candidates require an explicit opt-in.
+inline constexpr unsigned kPrefillOptionsReady = prefill_option_bit(PrefillOption::hc_output_wmma);
+inline constexpr unsigned kPrefillOptionsCandidates = prefill_option_bit(PrefillOption::index_proj_wmma) |
+    prefill_option_bit(PrefillOption::gdn_fp16_chunk) |
+    prefill_option_bit(PrefillOption::index_score_wmma) |
+    prefill_option_bit(PrefillOption::ple_rows_f16) |
+    prefill_option_bit(PrefillOption::gdn_gates_f16) |
+    prefill_option_bit(PrefillOption::qsa_attend_tr8);
 
 // Candidate index arithmetic is not qualified for MTP or nested scheduling.
 inline constexpr bool index_wmma_unqualified_route(unsigned mask, unsigned fast_components) {
     return (fast_components & kFastPrefillQsa) &&
-        (mask & ((1U << static_cast<unsigned>(PrefillOption::index_proj_wmma)) |
-                 (1U << static_cast<unsigned>(PrefillOption::index_score_wmma))));
+        (mask & (prefill_option_bit(PrefillOption::index_proj_wmma) |
+                 prefill_option_bit(PrefillOption::index_score_wmma)));
 }
 
 namespace detail {
@@ -82,13 +118,12 @@ inline PrefillIdentityOverride& prefill_identity_override() {
 }
 }  // namespace detail
 
-inline unsigned prefill_option_bit(PrefillOption option) { return 1U << static_cast<unsigned>(option); }
-
 // Apply after resolving controls or removing route options, before publishing an identity.
 inline unsigned normalize_prefill_options(unsigned mask) {
     if (!(mask & prefill_option_bit(PrefillOption::gdn_fp16_chunk)))
         mask &= ~(kPrefillGdnChunkRev3 | prefill_option_bit(PrefillOption::gdn_gates_f16));
-    return mask & (kPrefillOptionsReady | kPrefillOptionsCandidates | kPrefillGdnChunkRev3);
+    if (!(mask & prefill_option_bit(PrefillOption::index_score_wmma))) mask &= ~kPrefillIndexScoreTall;
+    return mask & (kPrefillOptionsReady | kPrefillOptionsCandidates | kPrefillGdnChunkRev3 | kPrefillIndexScoreTall);
 }
 
 // Command line: --prefill-exact-fp16 and --prefill-disable a,b. Call before the first prefill (the mask is read per call).
@@ -109,7 +144,7 @@ inline unsigned parse_prefill_option_list(std::string_view list) {
         const auto item = list.substr(0, comma);
         bool found = false;
         for (unsigned i = 0; i < kPrefillOptions.size(); ++i)
-            if (item == kPrefillOptions[i].name) { mask |= 1U << i; found = true; }
+            if (item == kPrefillOptions[i].name) { mask |= prefill_option_bit(i); found = true; }
         if (!found) throw std::invalid_argument("unknown prefill option '" + std::string(item) + "'");
         list = comma == std::string_view::npos ? std::string_view{} : list.substr(comma + 1);
     }
@@ -124,11 +159,13 @@ inline unsigned resolve_prefill_options(Get get, bool exact = false, unsigned di
     unsigned mask = kPrefillOptionsReady & ~disabled;
     for (unsigned i = 0; i < kPrefillOptions.size(); ++i) {
         const char* value = get(kPrefillOptions[i].env.data());
-        const auto bit = 1U << i;
+        const auto bit = prefill_option_bit(i);
         const bool rev3 = i == static_cast<unsigned>(PrefillOption::gdn_fp16_chunk) && value && std::string_view(value) == "3";
-        if (value && (std::string_view(value) == "1" || rev3) && (kPrefillOptionsCandidates & bit) && !(disabled & bit)) {
+        const bool tall = i == static_cast<unsigned>(PrefillOption::index_score_wmma) && value && std::string_view(value) == "2";
+        if (value && (std::string_view(value) == "1" || rev3 || tall) && (kPrefillOptionsCandidates & bit) && !(disabled & bit)) {
             mask |= bit;
             if (rev3) mask |= kPrefillGdnChunkRev3;
+            if (tall) mask |= kPrefillIndexScoreTall;
         }
         if (!envcfg::parse_flag(value, true, EnvFlagMatch::exact)) mask &= ~bit;
     }
@@ -137,6 +174,7 @@ inline unsigned resolve_prefill_options(Get get, bool exact = false, unsigned di
 
 // The active set: environment, then the command line override.
 inline unsigned prefill_options_active() {
+    if (const auto* policy = RequestPrefillScope::get()) return policy->option_mask;
     unsigned mask = resolve_prefill_options([](const char* name) { return std::getenv(name); });
     const auto& o = detail::prefill_identity_override();
     if (o.set) mask = o.exact ? 0U : mask & ~o.disabled;
@@ -155,7 +193,7 @@ inline std::uint32_t parse_qsa_union_cap(std::string_view text) {
 }
 inline std::uint32_t qsa_union_cap_active() {
     static const auto cap = [] {
-        const char* value = std::getenv("STRIX_QPF2K_QSA_UNION_CAP");
+        const char* value = ::strix::levers::raw("STRIX_QPF2K_QSA_UNION_CAP");
         return parse_qsa_union_cap(value ? value : "");
     }();
     static const bool exact = envcfg::flag("STRIX_PREFILL_EXACT_FP16", false, EnvFlagMatch::exact);
@@ -163,12 +201,13 @@ inline std::uint32_t qsa_union_cap_active() {
 }
 
 inline std::uint32_t qsa_prefill_budget_active() {
+    if (const auto* policy = RequestPrefillScope::get()) return policy->qsa_budget;
     const auto& override = detail::prefill_identity_override();
     if (override.exact) return 0U;
     if (override.qsa_budget) return *override.qsa_budget;
     if (envcfg::flag("STRIX_PREFILL_EXACT_FP16", false, EnvFlagMatch::exact)) return 0U;
     static const auto budget = [] {
-        const char* value = std::getenv("STRIX_QPF2K_QSA_BUDGET");
+        const char* value = ::strix::levers::raw("STRIX_QPF2K_QSA_BUDGET");
         return parse_qsa_prefill_budget(value ? value : "");
     }();
     return budget;
@@ -185,10 +224,13 @@ inline std::string prefill_identity_name(unsigned mask, std::uint32_t qsa_budget
     std::uint32_t union_cap = qsa_union_cap_active()) {
     std::string name = "fp16-v1";
     for (unsigned i = 0; i < kPrefillOptions.size(); ++i)
-        if (mask & (1U << i)) {
+        if (mask & prefill_option_bit(i)) {
             name += '+';
-            name += i == static_cast<unsigned>(PrefillOption::gdn_fp16_chunk) && (mask & kPrefillGdnChunkRev3) ?
-                "gdnchunk16r3" : kPrefillOptions[i].tag;
+            if (i == static_cast<unsigned>(PrefillOption::gdn_fp16_chunk) && (mask & kPrefillGdnChunkRev3))
+                name += "gdnchunk16r3";
+            else if (i == static_cast<unsigned>(PrefillOption::index_score_wmma) && (mask & kPrefillIndexScoreTall))
+                name += "idxscore16-tall-v1";
+            else name += kPrefillOptions[i].tag;
         }
     if (qsa_budget) name += "+qsab" + std::to_string(qsa_budget);
     if (union_cap) name += "+qsauc" + std::to_string(union_cap);

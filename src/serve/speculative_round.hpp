@@ -189,7 +189,7 @@ public:
 
     void enqueue(unsigned lane, const core::CohortGreedyPrefix& prefix, device::native::Stream stream) const {
         if (stride_ == 0U) return;
-        device::native::check(core::pointwise::elements(stride_ * device_.span().size(),
+        device::native::check(core::pointwise::resident_elements(stride_ * device_.span().size(),
             RepairRoundHistory{device_.data(), stride_, prefix.device_batch(), prefix.device_keeps(), lane}, stream),
             "repair speculative round history");
     }
@@ -297,6 +297,9 @@ public:
     virtual std::uint64_t prepare(std::span<const session::SlotRows>, std::span<const std::uint32_t>, bool resident,
                                   unsigned wide_lanes) = 0;
     [[nodiscard]] virtual bool supports_wide_verify() const { return false; }
+    // The round just prepared is a chained round whose successor binds no slot (strix/serve/round_chain.hpp): its
+    // history repair is staged through the device view table, so its program replays across lane-set changes.
+    [[nodiscard]] virtual bool stages_slot_free_round() const { return false; }
     [[nodiscard]] virtual ResidentRoundInputs resident_inputs() const = 0;
     [[nodiscard]] virtual ResidentRoundInputs enqueue_sampled_inputs() { return {}; }
     virtual void finish_sampled_inputs(std::span<const session::SlotRows>, std::span<const std::uint32_t>) noexcept {}
@@ -346,6 +349,43 @@ struct SnapshotChainedRound {
         }
     }
 };
+
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+// Pack the reply's boolean failure word with the token snapshot. The first
+// block reduces the flags and overwrites status on every replay.
+template <class Snapshot>
+__global__ void snapshot_round_reply(Snapshot snapshot, unsigned rows, const unsigned* flags,
+                                     std::size_t flag_count, unsigned* status, bool overlap) {
+    cuda_core::resident_tail::enter_if(overlap);
+    if (blockIdx.x == 0U) {
+        bool failed = false;
+        for (std::size_t i = threadIdx.x; i < flag_count; i += blockDim.x)
+            failed |= flags[i] != 0U;
+        const auto any_failure = __syncthreads_or(failed);
+        if (threadIdx.x == 0U) *status = static_cast<unsigned>(any_failure != 0);
+    }
+    const auto row = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+    if (row < rows) snapshot(row);
+}
+#endif
+
+template <class Snapshot>
+auto enqueue_round_reply(Snapshot snapshot, unsigned rows, std::span<const unsigned> flags, unsigned* status,
+                         device::native::Stream stream) {
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    constexpr unsigned threads = 128U;
+    const unsigned blocks = rows == 0U ? 1U : 1U + (rows - 1U) / threads;
+    return cuda_core::resident_tail::launch_step(snapshot_round_reply<Snapshot>, blocks, threads, 0, stream,
+                                               snapshot, rows, flags.data(), flags.size(), status);
+#else
+    device::native::clear(status, sizeof(unsigned), stream);
+    if (!flags.empty()) {
+        const auto rc = core::pointwise::resident_elements(flags.size(), CollectRoundStatus{flags.data(), status}, stream);
+        if (rc != core::pointwise::Status{}) return rc;
+    }
+    return core::pointwise::resident_elements(rows, snapshot, stream);
+#endif
+}
 
 [[nodiscard]] inline bool speculative_bucket_graph_enabled() {
     static const bool enabled = envcfg::flag("STRIX_SERVE_SPECULATIVE_BUCKET_GRAPH", true, EnvFlagMatch::exact);
@@ -672,20 +712,24 @@ public:
 
     void reserve_history() { (void)histories_.device_data(); }
 
-#if defined(__HIPCC__)
+    // Optional staging (HIP full-step replay, CUDA chained rounds): a refused reservation is remembered and the
+    // caller keeps its per-slot repair.
     [[nodiscard]] bool try_reserve_history() noexcept {
         if (history_unavailable_) return false;
         try {
             reserve_history();
             return true;
         } catch (const std::exception&) {
+#if defined(__HIPCC__)
             (void)hipGetLastError();
+#else
+            (void)cudaGetLastError();
+#endif
             histories_.reset();
             history_unavailable_ = true;
             return false;
         }
     }
-#endif
 
     void stage_history(std::span<const RoundHistoryView> views, std::size_t capacity = 0U) {
         if (capacity == 0U) capacity = views.size();
@@ -698,7 +742,7 @@ public:
 
     void enqueue_history(const core::CohortGreedyPrefix& prefix, std::size_t lanes, std::size_t elements_per_lane) {
         if (elements_per_lane == 0U) return;
-        device::native::check(core::pointwise::elements(lanes * elements_per_lane,
+        device::native::check(core::pointwise::resident_elements(lanes * elements_per_lane,
             RepairRoundHistories{histories_.device_data(), elements_per_lane, prefix.device_batch(),
                 prefix.device_keeps()}, stream_), "repair speculative round history batch");
     }
@@ -706,7 +750,7 @@ public:
     void enqueue_resident_inputs(const ResidentRoundInputs& inputs, exec::CohortTableRow* table,
                                  const core::CohortGreedyPrefix& prefix, std::size_t lanes) {
         const auto prepared = native_reply_ ? native_reply_->prepared.span() : std::span<PreparedRoundTokens>{};
-        device::native::check(core::pointwise::elements(lanes,
+        device::native::check(core::pointwise::resident_elements(lanes,
             ApplyResidentRoundInputs{inputs, table, prefix.device_batch(), prefix.device_usable(),
                                     prepared.data(), prepared.size()}, stream_),
             "apply resident round proposals");
@@ -716,7 +760,7 @@ public:
         if (!native_reply_ || inputs.next_lanes == 0U || !inputs.frontiers) return;
         if (inputs.next_lanes > native_reply_->prepared.span().size())
             throw std::logic_error("too many prepared draft windows");
-        device::native::check(core::pointwise::elements(inputs.next_lanes,
+        device::native::check(core::pointwise::resident_elements(inputs.next_lanes,
             PackRoundTokens{inputs, native_reply_->prepared.data()}, stream_), "prepare next target inputs");
     }
 
@@ -724,22 +768,22 @@ public:
                        unsigned rows, const core::CohortGreedyPrefix* prefix = nullptr, unsigned lanes = 0U,
                        bool padded = false) {
         auto* status = native_reply_ ? native_reply_->device.data() : status_.data();
-        device::native::clear(status, sizeof(unsigned), stream_);
-        if (!flags.empty())
-            device::native::check(core::pointwise::elements(flags.size(), CollectRoundStatus{flags.data(), status},
-                                 stream_), "collect speculative round status");
         if (prefix) {
-            device::native::check(core::pointwise::elements(rows, SnapshotChainedRound{
+            device::native::check(enqueue_round_reply(SnapshotChainedRound{
                 {picks, status + 1U}, prefix->device_keeps(), prefix->device_usable(), status + 1U + rows, lanes,
-                padded ? prefix->device_batch() : nullptr},
-                stream_), "snapshot chained speculative reply");
+                padded ? prefix->device_batch() : nullptr}, rows, flags, status, stream_),
+                "snapshot chained speculative reply");
             return;
         }
         if (native_reply_) {
-            device::native::check(core::pointwise::elements(rows,
-                SnapshotDecodePicks<core::ResidentGreedy::DevicePicks>{picks, status + 1U}, stream_),
+            device::native::check(enqueue_round_reply(
+                SnapshotDecodePicks<core::ResidentGreedy::DevicePicks>{picks, status + 1U}, rows, flags, status, stream_),
                 "snapshot speculative target picks");
         } else {
+            device::native::clear(status, sizeof(unsigned), stream_);
+            if (!flags.empty())
+                device::native::check(core::pointwise::resident_elements(flags.size(), CollectRoundStatus{flags.data(), status},
+                                     stream_), "collect speculative round status");
             device::native::copy(host_status_.host().data(), status, sizeof(unsigned),
                                  device::native::device_to_host, stream_);
         }
@@ -985,8 +1029,8 @@ private:
     std::uint64_t launch_epoch_ = 0U;
 #if defined(__HIPCC__)
     HipFullStepReceipt full_step_receipt_;
-    bool history_unavailable_ = false;
 #endif
+    bool history_unavailable_ = false;
     using PhaseEvents = std::array<SpeculativeReplyFence, static_cast<unsigned>(Phase::count)>;
     std::unique_ptr<PhaseEvents> phases_;
     std::unique_ptr<NativeReply> native_reply_;

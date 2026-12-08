@@ -1271,7 +1271,252 @@ bool wide_row_split() {
     return pass;
 }
 
+// One paged K or V row of the scaled FP8 form (kv-e4m3-e8m0-g32-token-rows-v1) from `values`, and its decoded BF16 row
+// (the values the row split's tile loader reads). E8M0 scales 2^-1, 2^0 or 2^1 per 32 columns; codes are the E4M3 cast
+// of value / scale (finite: the cast saturates).
+template <class Row>
+void make_fp8_row(Values& values, const Row& layout, float amplitude, std::uint8_t* row, __nv_bfloat16* decoded) {
+    namespace kv_rows = strix::attn::kv_grouped_rows;
+    for (unsigned head = 0U; head < layout.heads; ++head) {
+        auto* const codes = layout.codes(row, head);
+        auto* const scales = layout.scales(row, head);
+        for (unsigned group = 0U; group < layout.dim / Row::group; ++group) {
+            const auto bias = static_cast<int>(std::lround(values.next(1.0F)));
+            scales[group] = static_cast<std::uint8_t>(127 + bias);
+            const float scale = std::ldexp(1.0F, bias);
+            for (unsigned c = group * Row::group; c < (group + 1U) * Row::group; ++c) {
+                codes[c] = kv_rows::Fp8Unit::encode(values.next(amplitude) / scale);
+                const std::uint16_t bits = kv_rows::Fp8::decode(codes[c], scales[group]);
+                std::memcpy(static_cast<void*>(decoded + std::size_t{head} * layout.dim + c), &bits, sizeof(bits));
+            }
+        }
+    }
+}
+
+// The decoded BF16 row of one stored FP8 row (the device reader's values).
+template <class Row>
+void decode_fp8_row(const Row& layout, const std::uint8_t* row, __nv_bfloat16* decoded) {
+    namespace kv_rows = strix::attn::kv_grouped_rows;
+    for (unsigned head = 0U; head < layout.heads; ++head)
+        for (unsigned c = 0U; c < layout.dim; ++c) {
+            const std::uint16_t bits = kv_rows::Fp8::decode(layout.codes(row, head)[c], layout.scales(row, head)[c / Row::group]);
+            std::memcpy(static_cast<void*>(decoded + std::size_t{head} * layout.dim + c), &bits, sizeof(bits));
+        }
+}
+
+// C1 verify window (one request, 4 rows) at the Mini GQA shape (24 query / 8 KV heads, D128): the paged row split
+// equals the contiguous BF16 row split bit for bit on the same K/V values (same kernel body, GQA-packed tiles, merge;
+// only the tile loader resolves pages). Sliding window 1024 on a ring (contexts 300 and 1100, the latter wraps the
+// ring) and one full-attention case; unpacked and packed rows. The pages are permuted (non-affine table). Paged FP8
+// (E4M3 + E8M0 / 32): the contiguous cache holds the decoded BF16 values of the same rows, so the claim is that the
+// FP8 piece reader feeds the BF16 tile exactly the values the BF16 cache holds. FP8 uses the served page width
+// (page_rows_for: 128 rows) and runs a second arm where the paged FP8 writer stores the window's 4 rows first
+// (kv_written = false); the contiguous cache then takes the decoded bytes the writer left in the pages.
+template <strix::kv::Form Form>
+bool paged_c1() {
+    namespace kv_rows = strix::attn::kv_grouped_rows;
+    using Split = strix::attn::DecodeRowSplit;
+    constexpr bool fp8 = Form == strix::kv::Form::e4m3_e8m0_g32;
+    static_assert(fp8 || Form == strix::kv::Form::bf16);
+    constexpr unsigned width = 4U, heads = 24U, kv_heads = 8U, dim = 128U, bias_extent = 64U, context = 4096U;
+    constexpr unsigned q_width = heads * dim, kv_width = kv_heads * dim, page_rows =
+        fp8 ? kv_rows::page_rows_for(Form) : kv_rows::prefix_page_rows;
+    constexpr kv_rows::Row<Form> row_layout{kv_heads, dim};
+    constexpr std::size_t row_bytes = row_layout.bytes();
+    constexpr auto plane_bytes = std::size_t{page_rows} * row_bytes;
+    static_assert(fp8 || row_bytes == std::size_t{kv_width} * sizeof(__nv_bfloat16));
+    struct Case { unsigned position, window, slots; };
+    constexpr std::array cases{Case{300U, 1024U, 1056U}, Case{1100U, 1024U, 1056U}, Case{1100U, 0U, 1152U}};
+    strix::device::native::StreamOwner stream;
+    bool ok = true;
+    for (const auto& c : cases) {
+        const bool wrapped = c.window != 0U;
+        const unsigned page_count = (c.slots + page_rows - 1U) / page_rows;
+        Values values(9157U + c.position + c.window);
+        std::vector<__nv_bfloat16> keys, vals;
+        std::vector<std::uint8_t> key_rows, value_rows;
+        if constexpr (fp8) {
+            keys.resize(std::size_t{c.slots} * kv_width);
+            vals.resize(keys.size());
+            key_rows.resize(std::size_t{c.slots} * row_bytes);
+            value_rows.resize(key_rows.size());
+            for (unsigned slot = 0U; slot < c.slots; ++slot) {
+                make_fp8_row(values, row_layout, 0.9F, key_rows.data() + slot * row_bytes, keys.data() + slot * kv_width);
+                make_fp8_row(values, row_layout, 1.1F, value_rows.data() + slot * row_bytes, vals.data() + slot * kv_width);
+            }
+        } else {
+            keys = values.make<__nv_bfloat16>(std::size_t{c.slots} * kv_width, 0.9F);
+            vals = values.make<__nv_bfloat16>(std::size_t{c.slots} * kv_width, 1.1F);
+            const auto bytes = [](const std::vector<__nv_bfloat16>& rows) {
+                std::vector<std::uint8_t> out(rows.size() * sizeof(__nv_bfloat16));
+                std::memcpy(out.data(), rows.data(), out.size());
+                return out;
+            };
+            key_rows = bytes(keys);
+            value_rows = bytes(vals);
+        }
+        std::vector<std::uint8_t> paged(std::size_t{page_count} * 2U * plane_bytes, 0U);
+        const auto physical = [&](unsigned page) { return (page * 7U + 3U) % page_count; };
+        for (unsigned slot = 0U; slot < c.slots; ++slot) {
+            const auto base = physical(slot / page_rows) * 2U * plane_bytes + std::size_t{slot % page_rows} * row_bytes;
+            std::copy_n(key_rows.begin() + std::size_t{slot} * row_bytes, row_bytes, paged.begin() + base);
+            std::copy_n(value_rows.begin() + std::size_t{slot} * row_bytes, row_bytes, paged.begin() + base + plane_bytes);
+        }
+        Device<__nv_bfloat16> key_cache(keys), value_cache(vals);
+        Device<std::uint8_t> page_storage(paged);
+        std::vector<std::uintptr_t> table(page_count);
+        for (unsigned page = 0U; page < page_count; ++page)
+            table[page] = reinterpret_cast<std::uintptr_t>(page_storage.data() + physical(page) * 2U * plane_bytes);
+        Device<std::uintptr_t> page_table(table);
+        Directory contiguous(2U, 1U), paged_directory(1U, 1U);
+        contiguous.set(0U, 0U, key_cache.data());
+        contiguous.set(1U, 0U, value_cache.data());
+        paged_directory.set(0U, 0U, page_table.data());
+        contiguous.publish();
+        paged_directory.publish();
+        const std::array windows{ex::CohortWindow{0U, c.position, width, false}};
+        const std::vector<unsigned> tokens(width, 7U);
+        const auto step = ex::make_cohort_window_step(windows, tokens, width, 1U, context);
+        contiguous.upload_step(step);
+        paged_directory.upload_step(step);
+        Device<float> q(values.make<float>(width * q_width, 1.0F)), k(values.make<float>(width * kv_width, 0.9F)),
+            v(values.make<float>(width * kv_width, 0.8F)), bias(values.make<float>(width * heads * bias_extent, 0.5F)),
+            sinks(values.make<float>(width * heads, 1.5F)), out_contiguous(width * q_width), out_paged(width * q_width);
+        constexpr auto partials = Split::workspace_floats(8U, Split::max_splits, heads, dim);
+        Device<float> scratch(partials);
+        Device<unsigned> failure(std::vector<unsigned>{0U});
+        const std::span<float> work{scratch.data(), partials};
+        const cc::AttentionDims dims{heads, kv_heads, dim, 0.09F, c.slots};
+        const cc::PreparedBf16Flash shape{nullptr, nullptr, bias_extent, c.window, wrapped};
+        const kv_rows::Pages geometry{nullptr, 0U, plane_bytes, {}, page_rows};
+        const strix::attn::PagedStepLanes paged_step{paged_directory.lanes(width), {0U, 0U}, geometry, 0U, width};
+        const cc::PreparedBf16StepLanes contiguous_step{contiguous.lanes(width), {0U, 0U}, {1U, 0U}, c.slots,
+                                                        wrapped ? 1U : 0U, {work, 1U}};
+        for (const bool written : {true, false}) {
+          if (!written && !fp8) continue;
+          for (const bool pack : {false, true}) {
+            const auto layout = pack ? cc::PreparedDecodeLanes::packed_queries : cc::PreparedDecodeLanes::four_rows;
+            for (auto* out : {&out_contiguous, &out_paged})
+                check(cudaMemsetAsync(out->data(), 0xff, width * q_width * sizeof(float), stream.get()), "poison C1 output");
+            // written: the K/V rows of the window are already in both caches (kv_written), the claim is the attention
+            // read. Otherwise the paged writer stores them first and the contiguous cache takes their decoded bytes.
+            const cc::PreparedBf16LaneImages paged_images{q.data(), k.data(), v.data(), bias.data(), sinks.data(),
+                                                          out_paged.data()};
+            check(cc::append_attention_prepared_paged_step_lanes(dims, shape, paged_images, paged_step,
+                Form, stream.get(), failure.data(), {work, pack}, written), "C1 paged row split");
+            if constexpr (fp8) {
+                if (!written) {
+                    check(cudaStreamSynchronize(stream.get()), "C1 paged write");
+                    const auto stored = page_storage.download();
+                    for (unsigned slot = 0U; slot < c.slots; ++slot) {
+                        const auto base = physical(slot / page_rows) * 2U * plane_bytes + std::size_t{slot % page_rows} * row_bytes;
+                        decode_fp8_row(row_layout, stored.data() + base, keys.data() + std::size_t{slot} * kv_width);
+                        decode_fp8_row(row_layout, stored.data() + base + plane_bytes, vals.data() + std::size_t{slot} * kv_width);
+                    }
+                    key_cache.upload(keys);
+                    value_cache.upload(vals);
+                }
+            }
+            const cc::PreparedBf16LaneImages contiguous_images{q.data(), k.data(), v.data(), bias.data(), sinks.data(),
+                                                               out_contiguous.data()};
+            check(cc::append_attention_prepared_bf16_step_lanes(dims, shape, contiguous_images, contiguous_step,
+                stream.get(), cc::FlashPipe::pad2, failure.data(), layout, {.row_split = true}, nullptr, true),
+                "C1 contiguous row split");
+            check(cudaStreamSynchronize(stream.get()), "C1 finish");
+            const auto a = out_contiguous.download(), b = out_paged.download();
+            const bool finite = std::ranges::all_of(a, [](float x) { return std::isfinite(x); });
+            const bool same = failure.download().front() == 0U && finite && same_bytes(a, b);
+            if (!same) std::fprintf(stderr, "C1 paged %s != contiguous position=%u window=%u pack=%d written=%d\n",
+                                    fp8 ? "FP8" : "BF16", c.position, c.window, static_cast<int>(pack),
+                                    static_cast<int>(written));
+            ok = ok && same;
+          }
+        }
+    }
+    std::printf("C1 paged %s row split == contiguous BF16 row split (4 rows, GQA 24/8, ctx 300/1100, window 1024 and full) %s\n",
+                fp8 ? "FP8 (E4M3 + E8M0/32, pre-written and writer arms)" : "BF16", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+// Paged BF16 row split with the verify rows of one request packed into one tile (tokens x GQA 3 in M, each K/V tile
+// loaded once per request, KV head and shard) == the same launch with one row per tile, bit for bit, per row. The
+// served wide shapes: C8 (8 rows per request) and C64 (4 rows per request), a window-1024 ring and a full layer,
+// contexts near 300 and 1100. Request positions step by 13 mod 64, so some runs cross a 64-key block edge and split.
+// Each request reads its own permuted page table over one shared K/V image.
+bool row_split_pack() {
+    namespace kv_rows = strix::attn::kv_grouped_rows;
+    using Split = strix::attn::DecodeRowSplit;
+    constexpr unsigned heads = 24U, kv_heads = 8U, dim = 128U, bias_extent = 64U, context = 4096U, max_width = 256U;
+    constexpr unsigned q_width = heads * dim, kv_width = kv_heads * dim, page_rows = kv_rows::prefix_page_rows;
+    constexpr auto plane_elements = std::size_t{page_rows} * kv_width;
+    struct Case { unsigned position, window, slots; };
+    struct Cohort { unsigned requests, rows; };
+    constexpr std::array cases{Case{300U, 1024U, 1056U}, Case{1100U, 1024U, 1056U}, Case{300U, 0U, 1280U},
+                               Case{1100U, 0U, 1280U}};
+    constexpr std::array cohorts{Cohort{8U, 8U}, Cohort{64U, 4U}};
+    strix::device::native::StreamOwner stream;
+    constexpr auto partials = Split::workspace_floats(max_width, Split::max_splits, heads, dim);
+    Device<float> scratch(partials);
+    Device<unsigned> failure(std::vector<unsigned>{0U});
+    const std::span<float> work{scratch.data(), partials};
+    bool ok = true;
+    for (const auto& c : cases) {
+        const unsigned page_count = (c.slots + page_rows - 1U) / page_rows;
+        Values values(6151U + c.position + c.window);
+        Device<__nv_bfloat16> storage(values.make<__nv_bfloat16>(std::size_t{page_count} * 2U * plane_elements, 1.0F));
+        for (const auto& cohort : cohorts) {
+            const unsigned width = cohort.requests * cohort.rows;
+            std::vector<std::uintptr_t> table(std::size_t{cohort.requests} * page_count);
+            for (unsigned r = 0U; r < cohort.requests; ++r)
+                for (unsigned page = 0U; page < page_count; ++page)
+                    table[std::size_t{r} * page_count + page] = reinterpret_cast<std::uintptr_t>(
+                        storage.data() + std::size_t{(page * 7U + 3U + r * 5U) % page_count} * 2U * plane_elements);
+            Device<std::uintptr_t> page_table(table);
+            Directory directory(1U, cohort.requests);
+            std::vector<ex::CohortWindow> windows;
+            for (unsigned r = 0U; r < cohort.requests; ++r) {
+                directory.set(0U, r, page_table.data() + std::size_t{r} * page_count);
+                windows.push_back({r, c.position + (r * 13U) % 64U, cohort.rows, false});
+            }
+            directory.publish();
+            const std::vector<unsigned> tokens(width, 7U);
+            directory.upload_step(ex::make_cohort_window_step(windows, tokens, width, cohort.requests, context));
+            Device<float> q(values.make<float>(width * q_width, 1.0F)), k(values.make<float>(width * kv_width, 0.9F)),
+                v(values.make<float>(width * kv_width, 0.8F)), bias(values.make<float>(width * heads * bias_extent, 0.5F)),
+                sinks(values.make<float>(width * heads, 1.5F)), out_rows(width * q_width), out_packed(width * q_width);
+            const cc::AttentionDims dims{heads, kv_heads, dim, 0.09F, c.slots};
+            const cc::PreparedBf16Flash shape{nullptr, nullptr, bias_extent, c.window, c.window != 0U};
+            const kv_rows::Pages geometry{nullptr, 0U, plane_elements * sizeof(__nv_bfloat16), {}, page_rows};
+            const strix::attn::PagedStepLanes step{directory.lanes(width), {0U, 0U}, geometry, 0U, width};
+            for (const bool pack : {false, true}) {
+                auto& out = pack ? out_packed : out_rows;
+                check(cudaMemsetAsync(out.data(), 0xff, width * q_width * sizeof(float), stream.get()), "poison pack output");
+                // The K/V rows are already in the pages (kv_written): the claim is the attention read.
+                const cc::PreparedBf16LaneImages images{q.data(), k.data(), v.data(), bias.data(), sinks.data(), out.data()};
+                check(cc::append_attention_prepared_paged_step_lanes(dims, shape, images, step, strix::kv::Form::bf16,
+                    stream.get(), failure.data(), {work, pack}, true), "paged row split pack");
+            }
+            check(cudaStreamSynchronize(stream.get()), "pack finish");
+            const auto a = out_rows.download(), b = out_packed.download();
+            const bool finite = std::ranges::all_of(a, [](float x) { return std::isfinite(x); });
+            const bool same = failure.download().front() == 0U && finite && same_bytes(a, b);
+            if (!same) std::fprintf(stderr, "packed != per-row position=%u window=%u requests=%u rows=%u finite=%d\n",
+                                    c.position, c.window, cohort.requests, cohort.rows, static_cast<int>(finite));
+            ok = ok && same;
+        }
+    }
+    std::printf("paged BF16 row split packed == per-row (C8x8, C64x4, GQA 24/8, ctx 300/1100, window 1024 and full) %s\n",
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--paged-c1") == 0)
+        return paged_c1<strix::kv::Form::bf16>() ? 0 : 1;
+    if (argc == 2 && std::strcmp(argv[1], "--paged-fp8-c1") == 0)
+        return paged_c1<strix::kv::Form::e4m3_e8m0_g32>() ? 0 : 1;
+    if (argc == 2 && std::strcmp(argv[1], "--row-split-pack") == 0)
+        return row_split_pack() ? 0 : 1;
     if (argc == 2 && std::strcmp(argv[1], "--row-split-wide") == 0)
         return wide_row_split<false>() && wide_row_split<true>() ? 0 : 1;
     if (argc == 2 && std::strcmp(argv[1], "--row-split") == 0)

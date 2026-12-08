@@ -1,3 +1,5 @@
+#include "strix/launch_dispatch.hpp"
+#include "strix/lowprec/capability.hpp"
 #include "strix/exec/catalog.hpp"
 // X1 and D4 headers coexist in one translation unit (no shared type names).
 #include "strix/exec/compiler.hpp"
@@ -6,6 +8,7 @@
 #include "strix/device/runtime.hpp"
 #include "strix/weight/registry.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <iostream>
@@ -16,6 +19,7 @@ namespace {
 using namespace strix::exec;
 namespace device = strix::device;
 namespace graph = strix::graph;
+namespace lowprec = strix::lowprec;
 namespace weight = strix::weight;
 
 void require(bool condition, const char* message) {
@@ -156,6 +160,51 @@ void check_launchsite_cost_scratch() {
             site.bytes_written == 16U, "CUDA cost-only LaunchSite default/scratch changed");
 }
 
+void check_operation_capabilities() {
+    using lowprec::Device;
+    using lowprec::Tier;
+    using weight::DecoderFormat;
+    using enum OperandClass;
+
+    const auto hip = lowprec::operation_capabilities(
+        {graph::Op::linear, DecoderFormat::q8_0, f32_fma, Tier::exact, Device::gfx1151});
+    // Two compiled Q8_0 linear forms: the dense rows GEMV and the per-head rows of the decode heads.
+    const auto hip_form = [&](std::string_view form) {
+        for (const auto& c : hip) if (c.form == form) return &c;
+        return static_cast<const lowprec::OperationCapability*>(nullptr);
+    };
+    const auto* hip_rows = hip_form("rows");
+    const auto* hip_heads = hip_form("rows.heads");
+    require(hip.size() == 2 && hip_rows && hip_heads && hip_rows->backend == Backend::hip &&
+            hip_rows->identity == "hip-gfx1151-dense-rows-q8-fp32-v1" && !hip_rows->requires_qualification &&
+            hip_heads->backend == Backend::hip && hip_heads->identity == "hip-gfx1151-dense-rows-heads-q8-r1-v1" &&
+            !hip_heads->requires_qualification, "EXACT HIP rows identity");
+    require(lowprec::operation_capabilities(
+        {graph::Op::linear, DecoderFormat::q8_0, fp4_mma, Tier::exact, Device::gfx1151}).empty(),
+        "activation class participates in the capability key");
+    require(lowprec::operation_capabilities(
+        {graph::Op::linear, DecoderFormat::q8_0, f32_fma, Tier::exact, Device::unknown}).empty(),
+        "unknown device must decline");
+
+    const auto trellis = lowprec::operation_capabilities(
+        {graph::Op::linear, DecoderFormat::exl3_transport, f32_fma, Tier::exact, Device::gfx1151});
+    require(trellis.size() == 1 && trellis.front().identity == "g4-exl3-v1" &&
+            !trellis.front().requires_qualification, "transport EXACT identity");
+    require(lowprec::operation_capabilities(
+        {graph::Op::linear, DecoderFormat::exl3, f32_fma, Tier::exact, Device::gfx1151}).empty(),
+        "transport and sidecar formats have distinct capability keys");
+
+    const auto cuda = lowprec::operation_capabilities(
+        {graph::Op::linear, DecoderFormat::nvfp4_tile, f16_mma, Tier::turbo, Device::sm_120});
+    require(!cuda.empty() && cuda.front().backend == Backend::cuda &&
+            cuda.front().requires_qualification, "CUDA tiled NVFP4 requires qualification");
+    for (const auto tier : {Tier::exact, Tier::fast}) {
+        require(lowprec::operation_capabilities(
+            {graph::Op::linear, DecoderFormat::nvfp4_tile, f16_mma, tier, Device::sm_120}).empty(),
+            "tiled NVFP4 is TURBO only");
+    }
+}
+
 void check_add() {
     const auto entries = Catalog::builtin_entries(Backend::cuda);
     const auto& entry = entries.front();
@@ -194,13 +243,32 @@ void check_add() {
 int main() {
     try {
         check_entries(Backend::cuda, device::ArchMask::sm120, device::ArchMask::gfx1151, 162, 54);
-        check_entries(Backend::hip, device::ArchMask::gfx1151, device::ArchMask::sm120, 25, 25);
+        check_entries(Backend::hip, device::ArchMask::gfx1151, device::ArchMask::sm120, 134, 25);
         check_named_keys();
+        const strix::ExecutionLauncher native{.key = "fixture", .implementation_identity = 1U,
+            .function = [](const strix::ExecutionDispatchContext&, void*) {}};
+        using strix::SerialOp;
+        for (const SerialOp op : {SerialOp::token_embedding, SerialOp::position_prepare, SerialOp::hyper_expand,
+                                  SerialOp::ple, SerialOp::attn_hyper_mix, SerialOp::gated_delta_net,
+                                  SerialOp::indexed_attention, SerialOp::attn_inject, SerialOp::mlp_hyper_mix,
+                                  SerialOp::moe_route, SerialOp::moe_experts, SerialOp::shared_expert,
+                                  SerialOp::moe_combine, SerialOp::mlp_inject, SerialOp::final_hyper_mix,
+                                  SerialOp::lm_head}) {
+            strix::ExecutionKernelBinding binding;
+            binding.op = op;
+            require(bind_hip_serial_stage(binding, 1U, &native) == &native, "missing typed HIP serial stage");
+            for (const std::uint32_t rows : {2U, 8U, 9U, 32U, 33U, 4096U})
+                require(bind_hip_serial_stage(binding, rows, &native) == &native,
+                        "window / prompt rows class missing a typed HIP serial stage");
+            require(!bind_hip_serial_stage(binding, 0U, &native), "empty site admitted by serial stage");
+            require(!bind_hip_serial_stage(binding, 1U, nullptr), "stage admitted without a launcher");
+        }
         check_launchsite_cost_scratch();
         check_add();
+        check_operation_capabilities();
         require(Catalog::builtin(Backend::cpu).size() == 0 && Catalog::builtin(Backend::sycl).size() == 0,
                 "unexpected CPU or SYCL builtin");
-        std::cout << "PASS exec_catalog: 159 CUDA keys, 25 HIP keys, host bindings and cost fields\n";
+        std::cout << "PASS exec_catalog: 162 CUDA keys, 134 HIP keys, host bindings and cost fields\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL exec_catalog: " << error.what() << '\n';
         return 1;

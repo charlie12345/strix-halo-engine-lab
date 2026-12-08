@@ -4,6 +4,7 @@
 #include "strix/session/kv_capacity.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -211,20 +212,30 @@ public:
     // Stage allocates all pages and updates only the private table. The
     // backend orders tail_copy() before writes to that table. It keeps both
     // table pins alive until all enqueued operations (including abort) retire.
-    [[nodiscard]] bool stage(std::uint32_t count) {
+    [[nodiscard]] bool stage(std::uint32_t count, std::uint32_t lookahead = 0U) {
         if (pending_ || count == 0U || count > max_chunk_ || count > context_ - end_)
             throw std::invalid_argument("invalid resident KV append");
         const auto rows = pool_.layout().page_rows;
         const auto first = end_ / rows;
         const auto last = (end_ + count - 1U) / rows;
-        auto allocated = pool_.acquire(static_cast<std::uint32_t>(last - first + 1U));
+        const auto next_end = end_ + count;
+        const auto reserved_end = next_end + std::min<std::uint64_t>(lookahead, context_ - next_end);
+        const auto reserved_last = (reserved_end - 1U) / rows;
+        const auto written_pages = static_cast<std::size_t>(last - first + 1U);
+        // A credit covers both the writable table and the lookahead before
+        // modifying either. A failed stage can be retried on the same frontier.
+        const auto reserved_pages = reserved_last - first + 1U;
+        if (reserved_pages > pool_.layout().pages) return false;
+        auto allocated = pool_.acquire(static_cast<std::uint32_t>(reserved_pages));
         if (!allocated) return false;
         auto next = committed_.fork();
         const auto tail = static_cast<std::size_t>(first - first_page_);
-        for (std::size_t i = 0; i < allocated->size(); ++i)
+        for (std::size_t i = 0; i < written_pages; ++i)
             if (i == 0U && end_ % rows != 0U) next.replace(tail, std::move((*allocated)[i]));
             else next.append(std::move((*allocated)[i]));
         pending_.emplace(std::move(next));
+        allocated->erase(allocated->begin(), allocated->begin() + static_cast<std::ptrdiff_t>(written_pages));
+        lookahead_ = std::move(*allocated);
         staged_rows_ = count;
         return true;
     }
@@ -250,6 +261,7 @@ public:
             end_ = end;
         }
         pending_.reset();
+        lookahead_.clear();
         staged_rows_ = 0U;
     }
 
@@ -265,6 +277,7 @@ private:
     std::uint64_t arithmetic_identity_;
     Pages committed_;
     std::optional<Pages> pending_;
+    ResidentKvPool::Batch lookahead_;
 };
 
 } // namespace strix::session

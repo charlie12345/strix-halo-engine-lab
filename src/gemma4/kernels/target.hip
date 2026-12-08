@@ -22,6 +22,7 @@
 #include <optional>
 #include <set>
 #include <string_view>
+#include "strix/levers.hpp"
 
 namespace strix::gemma4::gpu {
 namespace {
@@ -51,18 +52,18 @@ bool enabled(const char* name) {
 // cap of 8. Keys are (rows, attention stride bucket, single_rows); drafting windows of several sizes otherwise
 // recapture.
 std::size_t graph_cache_entries() {
-    const auto* p = std::getenv("STRIX_G4_GRAPH_CACHE");
+    const auto* p = ::strix::levers::raw("STRIX_G4_GRAPH_CACHE");
     return p && std::string_view(p) == "0" ? 8 : 32;
 }
 bool output_tiling() {
-    const auto* p = std::getenv("STRIX_G4_OUTPUT_TILE");
+    const auto* p = ::strix::levers::raw("STRIX_G4_OUTPUT_TILE");
     return p && std::string_view(p) == "1";
 }
 bool prefetch_matrix(LinearView v) {
     return v.data && v.inputs >= 1024U && v.inputs % 16U == 0 && v.format == WeightFormat::bf16;
 }
 bool input_cache(const HostWeights& weights, bool fusion) {
-    const auto* p = std::getenv("STRIX_G4_INPUT_CACHE");
+    const auto* p = ::strix::levers::raw("STRIX_G4_INPUT_CACHE");
     if (!p || std::string_view(p) != "1")
         return false;
     const auto eligible = [](LinearView v) {
@@ -80,7 +81,7 @@ bool input_cache(const HostWeights& weights, bool fusion) {
     return false;
 }
 bool chunk_prefetch(const HostWeights& weights) {
-    const auto* p = std::getenv("STRIX_G4_CHUNK_PREFETCH");
+    const auto* p = ::strix::levers::raw("STRIX_G4_CHUNK_PREFETCH");
     if (p)
         return std::string_view(p) == "1";
     if (prefetch_matrix(weights.embedding) || prefetch_matrix(weights.ple_model))
@@ -92,7 +93,7 @@ bool chunk_prefetch(const HostWeights& weights) {
     return false;
 }
 bool packed_headers(const HostWeights& weights) {
-    const auto* p = std::getenv("STRIX_G4_PACKED_HEADER");
+    const auto* p = ::strix::levers::raw("STRIX_G4_PACKED_HEADER");
     if (p && std::string_view(p) == "0")
         return false;
     for (const auto v : {weights.embedding, weights.ple_model})
@@ -421,12 +422,12 @@ DeviceTarget::DeviceTarget(const HostWeights& host, RopeTables tables, DeviceOpt
     b.options.fusion &= enabled("STRIX_G4_FUSION");
     b.options.graphs &= enabled("STRIX_G4_GRAPHS") && !options.profile;
     // Named identity: the option, else STRIX_G4_IDENTITY, else g4-v1. Unknown names are refused.
-    const auto* identity = options.identity ? options.identity : std::getenv("STRIX_G4_IDENTITY");
+    const auto* identity = options.identity ? options.identity : ::strix::levers::raw("STRIX_G4_IDENTITY");
     if (identity && std::string_view(identity) != arithmetic_id && std::string_view(identity) != a8::arithmetic_id)
         throw std::runtime_error(std::string("unknown gemma4 numerical identity: ") + identity);
     b.stats.a8 = identity && std::string_view(identity) == a8::arithmetic_id;
     // ON by default under g4-a8-v1 (DeviceOptions); STRIX_G4_A8_FFN_PLE_FUSE=0 (or off) runs the separate epilogue.
-    if (const auto* fuse = std::getenv("STRIX_G4_A8_FFN_PLE_FUSE"))
+    if (const auto* fuse = ::strix::levers::raw("STRIX_G4_A8_FFN_PLE_FUSE"))
         b.options.a8_ffn_ple_fuse &= std::string_view(fuse) != "0" && std::string_view(fuse) != "off";
     b.stats.a8_ffn_ple_fuse = b.stats.a8 && b.options.a8_ffn_ple_fuse;
     // Witness once per distinct resolved state (on, off) in the process.
@@ -456,7 +457,7 @@ DeviceTarget::DeviceTarget(const HostWeights& host, RopeTables tables, DeviceOpt
     b.stats.norm_finite = enabled("STRIX_G4_NORM_FINITE");
     b.stats.pinned_io = enabled("STRIX_G4_PINNED_IO");
     b.stats.norm_bounds = b.stats.norm_search && enabled("STRIX_G4_NORM_BOUNDS");
-    const auto* norm_intervals = std::getenv("STRIX_G4_NORM_INTERVALS");
+    const auto* norm_intervals = ::strix::levers::raw("STRIX_G4_NORM_INTERVALS");
     b.stats.norm_intervals = b.stats.norm_bounds && norm_intervals && std::string_view(norm_intervals) == "1";
     b.stats.norm_stage = enabled("STRIX_G4_NORM_STAGE") && host.config.hidden <= 4096U &&
                          (b.stats.norm_group || b.options.fusion);
@@ -466,7 +467,7 @@ DeviceTarget::DeviceTarget(const HostWeights& host, RopeTables tables, DeviceOpt
                                        (layer.attention == AttentionKind::sliding && layer.head_dim == 256U);
                             });
     b.stats.chunk_prefetch = b.stats.chunk_decode && chunk_prefetch(host) && !output_tiling();
-    b.stats.chunk_prefetch_bf16_only = b.stats.chunk_prefetch && !std::getenv("STRIX_G4_CHUNK_PREFETCH");
+    b.stats.chunk_prefetch_bf16_only = b.stats.chunk_prefetch && !::strix::levers::raw("STRIX_G4_CHUNK_PREFETCH");
     b.stats.packed_header = b.stats.chunk_decode && packed_headers(host);
     b.stats.streaming_weights = b.stats.chunk_decode && streaming_matrices(host, 1U);
     b.stats.streaming_weights_auto = b.stats.chunk_decode && streaming_override() < 0;
@@ -629,7 +630,7 @@ namespace {
 // taps reach the host only when a row of the pass exports them; every pass
 // returns the device greedy winners and reports its device finite fence.
 bool decode_export_trim() {
-    const auto* p = std::getenv("STRIX_G4_DECODE_EXPORT");
+    const auto* p = ::strix::levers::raw("STRIX_G4_DECODE_EXPORT");
     return !p || std::string_view(p) != "0";
 }
 } // namespace
@@ -683,7 +684,7 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
     b.stats.chunk_prefetch = n == 1U && b.stats.chunk_decode && chunk_prefetch(b.w) && !output_tiling();
     b.stats.input_cache = (n == 1U || !b.options.shared_weights) && b.stats.chunk_decode && !output_tiling() &&
                           input_cache(b.w, b.options.fusion);
-    b.stats.chunk_prefetch_bf16_only = b.stats.chunk_prefetch && !std::getenv("STRIX_G4_CHUNK_PREFETCH");
+    b.stats.chunk_prefetch_bf16_only = b.stats.chunk_prefetch && !::strix::levers::raw("STRIX_G4_CHUNK_PREFETCH");
     b.stats.kernel_ms.clear();
     b.stats.gpu_pass_ms = 0.0;
     b.stats.pass_weight_bytes = 0;
@@ -718,7 +719,7 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
     // Stable 64-position buckets alter storage/launch bounds only. Visible-key
     // iteration in every reduction still comes from the absolute row descriptor.
     stride = ((stride + attention_chunk - 1U) / attention_chunk) * attention_chunk;
-    const auto* one_chunk = std::getenv("STRIX_G4_ONE_CHUNK_ATTN");
+    const auto* one_chunk = ::strix::levers::raw("STRIX_G4_ONE_CHUNK_ATTN");
     b.stats.one_chunk_attention = b.options.fusion && stride <= attention_chunk && one_chunk &&
                                   std::string_view(one_chunk) == "1";
     const auto chunks = stride / attention_chunk;
@@ -915,7 +916,7 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
                     });
                     if (!stored) {
                         b.run("kv_norm_rope", [&] {
-                            head_norm_rope(b.k.as<float>(), y.k_norm, n, c.kv_heads, dim,
+                            normalize_and_rotate_heads(b.k.as<float>(), y.k_norm, n, c.kv_heads, dim,
                                            b.positions.as<std::uint64_t>(), table, global, b.queue,
                                            b.stats.norm_finite ? b.failure.as<unsigned>() : nullptr);
                             norm(b.v.as<float>(), {}, b.v.as<float>(), n * c.kv_heads, dim, b.queue,
@@ -988,7 +989,7 @@ ForwardResult DeviceTarget::forward_rows(std::span<const RowPlan> plans) {
                     b.a8_produced(0, b.att);
                 if (!attended) {
                     b.run("q_norm_rope", [&] {
-                        head_norm_rope(b.q.as<float>(), y.q_norm, n, c.heads, dim, b.positions.as<std::uint64_t>(),
+                        normalize_and_rotate_heads(b.q.as<float>(), y.q_norm, n, c.heads, dim, b.positions.as<std::uint64_t>(),
                                        table, global, b.queue,
                                        b.stats.norm_finite ? b.failure.as<unsigned>() : nullptr);
                         if (!b.stats.norm_finite)

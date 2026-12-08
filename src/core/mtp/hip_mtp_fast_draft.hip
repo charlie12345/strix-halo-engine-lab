@@ -1,6 +1,7 @@
 #include "strix/hip_check.hpp"
-#include "strix/hip_qwen_dpp_reduce.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
+#include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 #include <cstdlib>
 #include <hip/hip_fp16.h>
 #include <hip/hip_ext.h>
@@ -11,6 +12,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "strix/levers.hpp"
 
 namespace strix {
 namespace {
@@ -30,7 +32,7 @@ static_assert(FlashNextMoe::slots*FlashNextMoe::inter+1U==hip_mtp_fast_moe_works
 using strix::hip_check;
 __device__ __forceinline__ float wave_sum(float v) {
 #pragma unroll
-    for(unsigned d=16;d;d>>=1U) v+=strix::qwen_dpp::xor32(v, d);
+    for(unsigned d=16;d;d>>=1U) v+=strix::hip_wave32_dpp::xor32(v, d);
     return v;
 }
 __device__ __forceinline__ std::uint16_t to_bf16(float x) {
@@ -65,6 +67,9 @@ __device__ __forceinline__ float dot8(const unsigned char* row,unsigned feature,
 }
 template<class S,bool Q4>
 __device__ __forceinline__ void mtp_fast_gate_up_body(const HipMtpFastMoeViews& v) {
+    // Stage gate (rows: v is views[blockIdx.z], so each token block exits on its own cut word). A cut launch
+    // exits before the route check: it neither reads nor sets the status word.
+    if(mtp_stage_halted(v.halt)) return;
     constexpr unsigned hidden=S::hidden,inter=S::inter,experts=S::experts,slots=S::slots,routed=S::routed;
     constexpr unsigned gate_row_bytes=S::template gate_row_bytes<Q4>;
     const unsigned slot=blockIdx.y,wave=threadIdx.x/32U,lane=threadIdx.x%32U,row=blockIdx.x*waves+wave;
@@ -119,6 +124,7 @@ __device__ __forceinline__ void mtp_fast_down_body(const HipMtpFastMoeViews& v) 
     __shared__ float act[slots*inter];
     __shared__ float weight[slots];
     __shared__ const unsigned char* rows[slots];
+    if(mtp_stage_halted(v.halt)) return; // stage gate, before the status load
     if(*v.status) return;
     for(unsigned i=threadIdx.x;i<slots*inter;i+=32U*W) act[i]=v.workspace[i];
     if(threadIdx.x<slots) {
@@ -145,7 +151,8 @@ template<class S,bool Q4,unsigned W=waves>
 __global__ __launch_bounds__(32U*W) void mtp_fast_down_rows(HipMtpFastMoeRows v) {mtp_fast_down_body<S,Q4,W>(v.views[blockIdx.z]);}
 template<bool InBf16,bool OutBf16,bool Q4=false>
 __global__ __launch_bounds__(256) void mtp_draft_q8_gemv(const void* input,const unsigned char* q8,std::uint32_t width,
-    std::uint32_t rows,void* output) {
+    std::uint32_t rows,void* output,const std::uint32_t* halt) {
+    if(mtp_stage_halted(halt)) return;
     const unsigned lane=threadIdx.x%32U,row=blockIdx.x*waves+threadIdx.x/32U;
     if(row>=rows) return;
     const auto* r=q8+static_cast<std::uint64_t>(row)*(width/32U)*block_bytes<Q4>;
@@ -203,6 +210,10 @@ template<bool InBf16> __device__ __forceinline__ void load8(const void* input,un
 // Tokens come in groups of Count per block (blockIdx.y = group of `total` tokens), bounding the accumulators.
 template<bool InBf16,bool OutBf16,bool Q4,unsigned Count>
 __global__ __launch_bounds__(256) void mtp_draft_q8_gemv_rows(HipMtpDraftGemvRows g,std::uint32_t width,unsigned total) {
+    {   // Stage gate: the block's token group exits only when every token of it has cut.
+        const unsigned group=blockIdx.y*Count;
+        if(mtp_stage_rows_halted(g.halt+group,total-group<Count?total-group:Count)) return;
+    }
     const unsigned lane=threadIdx.x%32U,output=blockIdx.x*waves+threadIdx.x/32U;
     if(output>=g.first[g.segments]) return;
     const unsigned first=blockIdx.y*Count,valid=total-first<Count?total-first:Count;
@@ -267,7 +278,7 @@ __global__ void mtp_dequantize_q8(const unsigned char* q8,std::uint64_t elements
 }
 // STRIX_MTP_DOWN_WAVES=8|16|32: output rows (waves) per block sharing the activation copy.
 unsigned fast_down_waves() {
-    static const unsigned n=[]{const char* e=std::getenv("STRIX_MTP_DOWN_WAVES");
+    static const unsigned n=[]{const char* e=::strix::levers::raw("STRIX_MTP_DOWN_WAVES");
         const unsigned v=e?static_cast<unsigned>(std::atoi(e)):16U;return v==8U||v==32U?v:16U;}();
     return n;
 }
@@ -306,14 +317,14 @@ const void* hip_mtp_draft_q4(const void* q8) noexcept {
     return nullptr;
 }
 void launch_hip_mtp_draft_q8_gemv(const void* input,bool input_bf16,const void* q8,std::uint32_t width,
-    std::uint32_t rows,void* output,bool output_bf16,void* stream,bool any_order) {
+    std::uint32_t rows,void* output,bool output_bf16,void* stream,bool any_order,const std::uint32_t* halt) {
     if(!input || !q8 || !output || !stream || !rows || !width || width%32U ||
        reinterpret_cast<std::uintptr_t>(input)%(input_bf16?16U:4U) || reinterpret_cast<std::uintptr_t>(q8)%2U)
         throw std::invalid_argument("MTP draft Q8 GEMV views are invalid");
     const auto s=static_cast<hipStream_t>(stream);const dim3 grid((rows+waves-1U)/waves);
     const auto start=[&](auto kernel,const unsigned char* w) {
-        if(any_order) hipExtLaunchKernelGGL(kernel,grid,dim3(256),0,s,nullptr,nullptr,hipExtAnyOrderLaunch,input,w,width,rows,output);
-        else hipLaunchKernelGGL(kernel,grid,dim3(256),0,s,input,w,width,rows,output);
+        if(any_order) hipExtLaunchKernelGGL(kernel,grid,dim3(256),0,s,nullptr,nullptr,hipExtAnyOrderLaunch,input,w,width,rows,output,halt);
+        else hipLaunchKernelGGL(kernel,grid,dim3(256),0,s,input,w,width,rows,output,halt);
     };
     if(const auto* q4=static_cast<const unsigned char*>(hip_mtp_draft_q4(q8))) {
         if(input_bf16 && output_bf16) start(mtp_draft_q8_gemv<true,true,true>,q4);
@@ -351,7 +362,7 @@ void launch_hip_mtp_draft_q8_gemv_rows(const HipMtpDraftGemvRows& rows,std::uint
     if(any_q4 && !all_q4) throw std::invalid_argument("MTP draft batch GEMV segments mix Q4 copies and Q8 weights");
     const auto& g=all_q4?q4:rows;
     // STRIX_MTP_DRAFT_BATCH_GEMV_GROUP=1..8: tokens per block (default 4); larger groups are split across grid.y.
-    static const unsigned group=[]{const char* v=std::getenv("STRIX_MTP_DRAFT_BATCH_GEMV_GROUP");
+    static const unsigned group=[]{const char* v=::strix::levers::raw("STRIX_MTP_DRAFT_BATCH_GEMV_GROUP");
         const unsigned n=v?static_cast<unsigned>(std::atoi(v)):4U;return n>=1U&&n<=8U?n:4U;}();
     const auto per=std::min(group,count);
     const auto s=static_cast<hipStream_t>(stream);const dim3 grid((rows.first[rows.segments]+waves-1U)/waves,(count+per-1U)/per);

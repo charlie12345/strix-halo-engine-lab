@@ -3,8 +3,8 @@
 // (src/hy4/serve/session_service.cpp): the model only declares its speculative capability; the shared default
 // resolver (strix/session/speculation_default.hpp) decides. Host-only.
 #include "strix/model_data/hy4_flash.hpp"
-#include "strix/session/speculation_default.hpp"
-#include "strix/spec/drafter_source.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
+#include "strix/spec/draft/drafter_source.hpp"
 
 #include <cstdint>
 #include <string>

@@ -101,7 +101,7 @@ Matrix make_matrix(strix_context ctx, const strix_stream* st, unsigned in, unsig
     pd.trellis = {trellis.data(), tb};
     pd.suh = {m.hsuh.data(), m.hsuh.size() * 2};
     pd.svh = {svh.data(), svh.size() * 2};
-    sok(strix_weights_prepare_parts(ctx, &pd, st, &m.lib), "prepare");
+    sok(strix_stage_resident_weights_parts(ctx, &pd, st, &m.lib), "prepare");
     auto* t = dalloc<std::uint32_t>(tb / 4);
     auto* su = dalloc<std::uint16_t>(in);
     auto* sv = dalloc<std::uint16_t>(out);

@@ -37,7 +37,7 @@
         auto route_weights = values.subspan(std::size_t{max_rows_} * kExperts, assignments);
         route::Output planned{
             values.last(assignments).data(), combine, descriptors_->data(), descriptors_->data() + tiles_,
-            tile_count, flags_.data() + kLogicalVisits + visit.logical_layer * route_flag_rows_, block_scaled_decode ? tiles_ : count,
+            tile_count, active_flags().data() + kLogicalVisits + visit.logical_layer * route_flag_rows_, block_scaled_decode ? tiles_ : count,
             route::prefill_publication(chunk_kind_ == MiniAppendKind::prefill),
         };
         const auto router = weights_.bf16(mini_layer_parameter(layer, "mlp.gate.weight"));
@@ -61,6 +61,17 @@
                                          activations != A::bf16 ? image->span() : std::span<std::uint8_t>{}};
         if (block_scaled_decode) workspace.small_m = small_m_workspace();
 #endif
+        workspace.combine_tail = combine_tail_;
+        workspace.combine_tail_done = combine_tail_done_;
+#if !defined(__HIPCC__)
+        workspace.sparse_plan = moe_plan_site_enabled(rows);
+        // Sites expert_prologue and gather_gate_up: any decode window (they do not depend on the one-launch plan),
+        // each form only where its own measurement chose it (exec::visit_cut::form_chosen).
+        const bool expert_stage = moe_expert_stage_site_enabled(rows);
+        workspace.activation_prologue = expert_stage && exec::visit_cut::form_chosen(exec::visit_cut::expert_prologue());
+        workspace.gather_prologue = expert_stage && exec::visit_cut::form_chosen(exec::visit_cut::expert_gather());
+        workspace.route_fold = workspace.activation_prologue && moe_route_fold_;  // FAST class, never EXACT
+#endif
         const MiniMoeResidentRouteBuffers buffers{{ids, assignments}, {status, max_rows_},
                                                   route_scratch_.span(), route_weights};
         const bool alternate = expert_route_.alternate(integer_kind_);
@@ -70,33 +81,57 @@
         const bool decode = integer_kind_ == MiniAppendKind::decode;
         const bool prefill_phase = chunk_kind_ == MiniAppendKind::prefill;
         const bool incumbent_grouped = block_scaled_decode ||
-            wide_grouped_decode_.admits_target(rows, format, decode, prefill_phase);
+            wide_expert_batch_decode_.admits_target(rows, format, decode, prefill_phase);
 #if defined(__HIPCC__)
         if (sparse_pretile_) workspace.sparse_pretile = sparse_pretile_->view(image_layer);
         const auto program = mini_grouped::bind_pretile_program<MiniMoeConfig>(
-            moe_core::grouped_microscaled::hip_target_schedule(incumbent_grouped, wide_grouped_decode_.register_wmma),
-            rows, format, workspace, wide_grouped_decode_, prefill_phase,
-            iu4 || (wide_grouped_decode_.uses_hip_fp16() && route_prune_) || (integer_ && integer_->moe_active(integer_kind_)));
-        const auto schedule = program.schedule;
-        const bool grouped_decode = incumbent_grouped || program.fp16();
+            moe_core::grouped_microscaled::hip_target_schedule(incumbent_grouped, wide_expert_batch_decode_.register_wmma),
+            rows, format, workspace, wide_expert_batch_decode_, prefill_phase,
+            iu4 || (wide_expert_batch_decode_.uses_hip_fp16() && route_prune_) || (integer_ && integer_->moe_active(integer_kind_)));
+        auto schedule = program.schedule;
+        // SP3 format trait of the short program (STRIX_HIP_MOE_SP3_SHORT): SP3 banks with their N128 image decode on
+        // the short register-WMMA program (BF16 arithmetic) in place of the packed rows route.
+        if (weights_.sp3_experts() && decode && !prefill_phase &&
+            workspace.sparse_pretile.format == weight::microscaled::MatrixFormat::sp3 &&
+            moe_core::grouped_microscaled::register_wmma::sp3_short_enabled())
+            schedule = mini_grouped::bind_short_schedule<MiniMoeConfig>(
+                moe_core::grouped_microscaled::Schedule::sparse_decode, rows, format, workspace);
+        const bool sp3_short = schedule == moe_core::grouped_microscaled::Schedule::short_wmma && weights_.sp3_experts();
+        const bool expert_batch_decode = incumbent_grouped || program.fp16() || sp3_short;
         workspace.arithmetic = program.arithmetic;
-        wide_grouped_width_receipt_.observe(wide_grouped_decode_, rows, decode, prefill_phase,
-                                            route_.packed_moe, grouped_decode, program.fp16());
+        wide_grouped_width_receipt_.observe(wide_expert_batch_decode_, rows, decode, prefill_phase,
+                                            route_.packed_moe, expert_batch_decode, program.fp16());
 #else
-        const bool grouped_decode = incumbent_grouped;
+        const bool expert_batch_decode = incumbent_grouped;
         if (!block_scaled_decode && !prefill_phase)
-            mini_grouped::trace_incumbent_decode(layer, rows, route_.packed_moe && !grouped_decode);
+            mini_grouped::trace_incumbent_decode(layer, rows, route_.packed_moe && !expert_batch_decode);
 #endif
+        // Route statistics (STRIX_MOE_ROUTE_STATS): the router calls below count under this visit, image and route
+        // state over the chunk's live rows. Built only while a route tap is active; off, nothing is read or waited.
+        std::optional<strix::moe::RouteViewScope> route_view;
+        if (process_route_tap_ || gate_route_tap_) {
+            const bool packed_route = route_.packed_moe && !expert_batch_decode;
+#if defined(__HIPCC__)
+            const char* const grouped_name = program.fp16() ? "grouped_fp16" : "grouped";
+#else
+            const char* const grouped_name = "grouped";
+#endif
+            const char* const route_name = !packed_route ? grouped_name
+                : mini_route_prune_for_visit(route_prune_, chunk_kind_, visit.logical_layer).active() ? "packed_prune"
+                : "packed";
+            route_view.emplace(moe_route_view(rows, visit.logical_layer, image_layer, format,
+                                              weights_.experts(layer, alternate), route_name));
+        }
         std::optional<mini_grouped::ExpertCalibration> calibration;
         if (expert_calibration_ && calibration_window_ &&
             mini_expert_format(layer) == weight::microscaled::MatrixFormat::mxfp8) {
-            if (route_.packed_moe && !grouped_decode)
+            if (route_.packed_moe && !expert_batch_decode)
                 throw std::invalid_argument("Inkling expert calibration requires grouped rows");
             calibration.emplace(*calibration_, *calibration_window_,
                                 "model.llm.layers." + std::to_string(layer) + ".mlp.experts.");
             workspace.calibration = &*calibration;
         }
-        if (route_.packed_moe && !grouped_decode) {
+        if (route_.packed_moe && !expert_batch_decode) {
             const auto prune = mini_route_prune_for_visit(route_prune_, chunk_kind_, visit.logical_layer);
             const auto packed = [&](const auto& packed_tail) {
                 enqueue_packed_decode(layer, rows, input, logits, bias, output, buffers, matrices, planned.failure,
@@ -138,7 +173,7 @@
                                              route_ksplit_ ? moe_core::RouteProjection::cta_per_expert
                                                  : moe_core::RouteProjection::wave_per_expert};
         // Deferred: the resident route hook launches it (with the sparse plan as its epilogue when admitted).
-        const bool defer_route = MiniGroupedRoute::enabled() && !gate_route_tap_ && !weights_.sp3_experts() &&
+        const bool defer_route = MiniGroupedRoute::enabled() && !gate_route_tap_ && (!weights_.sp3_experts() || sp3_short) &&
             format != weight::microscaled::MatrixFormat::affine4 && grouped_route.admits();
         const auto fused_route = defer_route ? std::optional<hipError_t>{hipSuccess}
                                              : grouped_route.enqueue(stream_);
@@ -148,11 +183,13 @@
             const std::array projection{Projection{router.data(), kExperts, logits.data()}};
             dense(input.data(), kHiddenWidth, rows, projection);
         }
-        if (grouped_decode && register_scales_) workspace.register_scales = register_scales_->view(image_layer);
+        if (expert_batch_decode && register_scales_) workspace.register_scales = register_scales_->view(image_layer);
         if (weights_.sp3_experts())
             check(enqueue_mini_hip_resident_moe_for<MiniMoeSp3Config>(layer, rows, input, logits, bias, output, buffers,
                                                                       matrices, csr, planned, workspace, stream_,
-                                                                      gate_route_tap_));
+                                                                      gate_route_tap_, {}, {}, schedule,
+                                                                      sp3_short && fused_route.has_value(),
+                                                                      sp3_short && defer_route ? &grouped_route : nullptr));
         else if (format == weight::microscaled::MatrixFormat::affine4)
             check(enqueue_mini_hip_resident_moe_for<MiniMoeAffine4Config>(layer, rows, input, logits, bias, output,
                                                                         buffers, matrices, csr, planned, workspace,

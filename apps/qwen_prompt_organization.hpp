@@ -83,8 +83,14 @@ inline PromptCompilerRequests prompt_compiler_requests(const Options& options,
     catalog_config.prefetch_hc_projection_next_tile = options.prefetch_hc_projection_next_tile;
     catalog_config.numerical_profile = options.numerical_profile;
     // The capability prompt route's WMMA MoE rides the unsplit decode profile: its component reaches the window here.
-    if (options.prompt_moe_wmma) catalog_config.fast_prefill_components |= strix::kFastPrefillMoeKQuant;
-    catalog_config.splitk_hyper_projection = hc_splitk_f32;
+    catalog_config.fast_prefill_components |= capability_prompt_components(options);
+    if (options.prompt_moe_wmma) catalog_config.fast_prefill_components |= strix::decode_cli::prompt_moe_w4a4_components(options);
+    catalog_config.qsa_fast_int8 = options.qsa_fast_int8;
+    catalog_config.capability_prefill_f16 = options.capability_prompt_f16 & strix::kFastPrefillCapWmma;
+    // The HC split-K numerical profiles, or the FAST capability lever (eager only: the split-K launcher is not graph safe).
+    const bool hc_splitk_projection = hc_splitk_f32 || (options.hc_splitk_capability && !graph_mode);
+    catalog_config.splitk_hyper_projection = hc_splitk_projection;
+    catalog_config.splitk_hyper_rows_eager = options.hc_splitk_capability && !graph_mode;
     catalog_config.splitk_deferred_norm = hc_deferred_norm;
     catalog_config.splitk_hyper_projection_fp64 = false;
     catalog_config.arithmetic_stats = nullptr;
@@ -92,10 +98,11 @@ inline PromptCompilerRequests prompt_compiler_requests(const Options& options,
     catalog_config.prefetch_q8_hyper_output = options.prefetch_q8_hyper_output;
     catalog_config.lane_chain_hyper_output=options.lane_chain_hyper_output;
     catalog_config.hc_q8_injection = options.hc_q8_injection;
-    catalog_config.hc_lane_chain_projection = options.hc_lane_chain_projection;
+    catalog_config.hc_lane_chain_projection = options.hc_lane_chain_projection && !hc_splitk_projection;
     catalog_config.moe_wave_rows = options.moe_wave_rows;
     catalog_config.moe_decode_dot2 = options.moe_decode_dot2;
     catalog_config.moe_wave_pair = options.moe_wave_pair;
+    catalog_config.moe_h32_stage = options.moe_h32_stage;
     binding_request.lane_chain_hyper_output=options.lane_chain_hyper_output;
     binding_request.lane_chain_hyper_output_eligible_steps=lane_chain_steps;
     catalog_config.virtual_q8_lm_head = options.virtual_q8_lm_head;
@@ -117,7 +124,7 @@ inline PromptCompilerRequests prompt_compiler_requests(const Options& options,
     catalog_config.grouped_exact_q51_down = options.grouped_exact_q51_down;
     catalog_config.q51_slot_parallel_down = options.q51_slot_parallel_down;
     catalog_config.qsa_hierarchical_selection = options.qsa_hierarchical_selection;
-    catalog_config.qsa_selection_stats = nullptr;
+    catalog_config.sparse_key_selection_stats = nullptr;
     catalog_config.qsa_gqa_heads_per_block = binding_request.qsa_gqa_heads_per_block = options.qsa_gqa_heads_per_block;
     catalog_config.qsa_gqa_stats = nullptr;
     binding_request.qsa_hierarchical_selection = options.qsa_hierarchical_selection;
@@ -167,6 +174,7 @@ inline PromptCompilerRequests prompt_compiler_requests(const Options& options,
     buffer_request.dense_a8 = dense_a8;
     buffer_request.qsa_hierarchical_selection = options.qsa_hierarchical_selection;
     buffer_request.qsa_gqa_heads_per_block = options.qsa_gqa_heads_per_block;
+    buffer_request.qsa_split_partials = options.qsa_decode_split_k;
     buffer_request.activation_element_bytes =
         2;
     buffer_request.control_element_bytes =

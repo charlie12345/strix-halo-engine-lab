@@ -1,4 +1,5 @@
 #include "../../core/attn_index_bf16.cuh"
+#include "ops/norm/row_reduction.hpp"
 #include "strix/attn/index_fp4_operands.hpp"
 // sm_120 kernels of the deepseek41 CSA2 attention. Each kernel's arithmetic is its host reference
 // (src/ds41_attention.cpp, f16_rows of src/ds41_layer.cpp): the same chains in the same order, the same xor
@@ -32,12 +33,7 @@ __device__ __forceinline__ float warp_max(float v, unsigned from) {
 }
 // RMS norm of the warp's 512 vector (lane: dims 16l..16l+15), in place: (x * r) * w.
 __device__ __forceinline__ void norm512(float (&x)[16], const float* w, unsigned lane) {
-    float acc = 0.0F;
-#pragma unroll
-    for (unsigned i = 0; i < 16; ++i) acc = fmaf(x[i], x[i], acc);
-    const float r = 1.0F / sqrtf(warp_sum(acc) / 512.0F + kNormEps);
-#pragma unroll
-    for (unsigned i = 0; i < 16; ++i) x[i] = (x[i] * r) * w[16 * lane + i];
+    ops::norm::rmsnorm_contiguous_lane<512>(x, w, lane, kNormEps, [](float sum) { return warp_sum(sum); });
 }
 // lanes 28..31 own dims 448..511 = RoPE pairs 8(lane - 28) .. +7
 __device__ __forceinline__ void rope512(float (&x)[16], const RopeRow& rope, unsigned lane, bool inverse) {
@@ -398,7 +394,7 @@ __global__ __launch_bounds__(1024) void index_prep_kernel(IndexView v) {
 // computes d_h of the group's 32 positions (exact integer block dots by __dp4a, then the declared float terms) into a
 // shared [head][position] buffer; then lane t runs the declared head chain of position t.
 constexpr unsigned kScoreWarps = 4;
-// Four E2M1 codes (the low 16 bits, code k at bits 4k) as four int8 of the doubled values (e2m1_doubled): the
+// Four E2M1 codes (the low 16 bits, code k at bits 4k) as four int8 of the doubled values (fp4_e2m1_times_two): the
 // magnitudes {0, 1, 2, 3, 4, 6, 8, 12} by one byte permute, then the signed bytes negated.
 __device__ __forceinline__ std::uint32_t e2m1x4_doubled(std::uint32_t c) {
     const std::uint32_t mag = __byte_perm(0x03020100U, 0x0C080604U, c & 0x7777U);

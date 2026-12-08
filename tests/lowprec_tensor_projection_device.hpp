@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/lowprec_resident_projection.hpp"
+#include "strix/levers.hpp"
 
 #include "core/resident_greedy.hpp"
 #include "serve/resident_head.hpp"
@@ -81,7 +82,7 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
     // W6 output has a fixed split; for FP8 the planner gives nine tiles four-way K.
     if (local_split) device.units = 8U;
     // Test arm of the TURBO register-B W6 kernel (bound through the profile lever in the engine).
-    const char* register_b_env = std::getenv("STRIX_W6_REGISTER_B");
+    const char* register_b_env = ::strix::levers::raw("STRIX_W6_REGISTER_B");
     const bool register_b = register_b_env != nullptr && std::string_view(register_b_env) == "1" &&
         format == lp::TensorWeight::w6_group32 && schedule == lp::TensorSchedule::w6_tiled_attention;
     auto image = rp::Image::load(format, device, slice, n, k, stream, activation8, schedule,
@@ -188,6 +189,11 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
                                                        : base * static_cast<float>(k / 4U) * weight_sum;
                     // TURBO register-B W6 (scale after a K32 WMMA pair): FP32 reassociation, relative contract.
                     float tolerance = 1e-5F;
+                    // The E4M3 grid row needs 2^-9 resolution under a sum of about 252 * k / 4 (27 bits at k 2304),
+                    // so no FP32 accumulation order keeps every -2^-9 lane term: allow up to that lane's total.
+                    // Up to K 1152 the strict bound holds and still catches a flushed -2^-9 decode.
+                    if (format == lp::TensorWeight::e4m3_row && !activation8 && !varied && k > 1152U)
+                        tolerance += std::fabs(base * static_cast<float>(k / 4U) * weight_for_cell(col, 3U));
 #if defined(__HIPCC__)
                     if (register_b)
                         tolerance += 8e-3F * std::fabs(expected);  // exact d x code vs the BF16(d x code) grid
@@ -739,11 +745,26 @@ inline void packed_head_fixture(lowprec::TensorWeight format, device::native::St
                 return screen.enqueue_lanes(x.data(), lanes, width, replies, stream, true);
             });
 #else
+            // A failing enqueue names the host plan condition or the device stage (and the error already pending).
+            cuda::core::head_screened::EnqueueFault fault{};
             screened.enqueue_produced_rows(lanes, [&](std::uint32_t* tokens) {
-                return screen.enqueue(x.data(), cuda::core::head_argmax::EmitIndexOrNone{tokens}, stream, lanes, width);
+                const auto status = screen.enqueue(x.data(), cuda::core::head_argmax::EmitIndexOrNone{tokens}, stream,
+                                                   lanes, width, &fault);
+                if (status != cudaSuccess)
+                    throw std::runtime_error("packed head screen lanes=" + std::to_string(lanes) + ": " +
+                                             cuda::core::head_screened::describe(fault));
+                return status;
             }, stream);
 #endif
         };
+#if !defined(__HIPCC__)
+        if (bench) {
+            const auto launch = screen.launch(x.data(), lanes, width);
+            const std::string fault(plan::launch_fault_name(plan::launch_fault(launch)));
+            std::printf("packed-head plan lanes=%u pass1_lanes=%u pass2_threads=%u fault=%s\n", lanes,
+                launch.pass1_lanes, plan::pass2_grid(launch).block<dim3>().x, fault.c_str());
+        }
+#endif
         project();
         shortlist();
         gpu::synchronize(stream);

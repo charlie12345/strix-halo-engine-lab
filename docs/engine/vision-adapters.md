@@ -335,6 +335,90 @@ images whose padded grids exceed 4096 tokens. The standalone tower gate requires
 at most 0.02 by default for both hidden and projected rows. It reports the worst row cosine for each. The CLI
 workload also covers media admission, prompt IDs and language-model logits on CPU, HIP and CUDA.
 
+## Qwen4 35B-A3B
+
+`src/qwen/vision/qwen_vision.{hpp,cpp}`, validator `qwen_vision::validate_vision`, host test `qwen-vision`. The
+geometry is the `[vision]` table of `models/qwen4-35b-a3b.toml` (the checkpoint's `config.json` `vision_config`);
+`qwen_model_description` checks the file against the generated header, and `require_qwen4_35b_a3b_tower` refuses a
+projector file of another tower before any weight is read.
+
+The tower ships as a separate GGUF projector file (`general.architecture = clip`, `clip.projector_type =
+qwen3vl_merger`, FP32 / FP16 / BF16). Read from the file: 27 blocks, width 1152, 16 heads (head dimension 72, which
+the HIP and CUDA towers take), LayerNorm with bias (epsilon 1e-6), fused qkv, out and MLP linears with bias, GELU
+(tanh) MLP 4304, patch 16 over two frames (two patch kernels, the image fills both), a learned 48 x 48 position table,
+the merger's LayerNorm (`v.post_ln`) as the tower's final norm, merger `mm.0` (4608 to 4608) and `mm.2` (4608 to
+2048). A DeepStack layer or tensor is refused.
+
+| Stage | Shared component | Model-specific code |
+|---|---|---|
+| Canvas and resample | `vision::smart_resize`, `vision::resize` (bicubic, antialias) | factor 32, 65,536 to 16,777,216 pixels, aspect ratio at most 200, no padding |
+| Normalise, patchify | `vision::normalize_div255`, `vision::patchify` (2 frames, 2x2 block order) | mean and standard deviation from the file |
+| Positions | `EncoderConfig::Pos::rope2d_plus_learned` | the learned table at `linspace(0, 47, n)` per axis (FP32 as the framework forms it), rotary `1 / 10000^(2 i / 36)`, row angles then column angles |
+| Blocks | shared encoder (host, HIP, CUDA) | tensor names; the two patch kernels joined as one `[width][channel][frame][y][x]` weight |
+| Merger | `MergeProjector` with `packed_cells` (four consecutive rows, feature `slot * 1152 + c`), GELU (exact) | the two linears |
+| Span | `SpanLayout` | image rows only; `<\|vision_start\|>` (248053) and `<\|vision_end\|>` (248054) are prompt tokens, one `<\|image_pad\|>` (248056) per row; `lm_pos = (0, row, column)` of the merged grid |
+| Prompt positions | `vision::mrope_positions`, `vision::mrope_axis`, `vision::mrope_angles` (`include/strix/vision/mrope.hpp`) | sections `[11, 11, 10]` interleaved, from `[rope]` |
+
+M-RoPE: a text token takes the next position on all three axes; an image span starting at position `p` gives its row
+`(p, p + row, p + column)`; the text after it continues at `p + max(rows, columns)`. A prompt without images keeps the
+1D positions, so the text path is unchanged. Generated tokens sit at `index + delta` (delta = next position - prompt
+length). The host test compares these with the reference rope-index formula on a two-image prompt.
+
+Engine side (shared hooks, any family; Qwen binds them from its spec in `src/qwen/vision/qwen_image_binding.hpp`):
+
+| Piece | Shared home |
+| --- | --- |
+| Prompt plan (vocabulary ids, rows, spans, KV-aligned (t, h, w) positions) | `include/strix/vision/image_prompt.hpp` (`plan_image_prompt`: API virtual ids + `EmbedTable`, or rows files) |
+| Embedding-stage rows splice | HIP `ScopedHipEmbedRows` (`strix/hip_embedding_launcher.hpp`), CUDA `cuda_core::ImageRowSplice` (`strix/cuda/image_rows.hpp`) |
+| Per-row rotary table | HIP `HipRotaryRows` (`strix/hip_rotary_rows.hpp`, read by the existing rotary table interface), CUDA `cuda_core::gather_rotary_rows` |
+| Run helpers | HIP `HipImagePrompt` (`strix/hip_image_prompt.hpp`), CUDA `qwen_prefill::ScopedImagePrompt` |
+| Server bridge | `qwen_vision::make_serve_vision_stack` on `vision::ApiMediaBridge` (axes 3) |
+
+Entry points: `strix-hip-decode-token --image-rows FILE` (repeatable), `strix-cuda-qwen-logits ... --image-rows FILE`,
+`strix-hip-decode-token --http-serve --vision MMPROJ` and `strix-cuda-qwen-serve --vision MMPROJ` (OpenAI `image_url`
+parts, base64 / data URLs; remote URLs follow the shared fetch policy, off by default). Device tower gate:
+`strix-qwen4-vision-{hip,cuda} gate MMPROJ IMAGE`.
+
+Override boundary and graph mode: with KV-aligned positions the text after the last image sits at its KV index, so a
+plan is native from `ImagePromptPlan::native_from()` (end of the last row whose positions differ from its KV index, or
+of the last spliced row). The overrides cover KV rows below `override_until(pool_group)` (rounded up to the pooled key
+group, which rotates at its first row) and run eager there; every later row is the native path bit for bit. HIP:
+`HipImagePrompt::release_at` closes the scopes at that row and the serial graph executor replays its native graphs
+(`--execution-mode graph` with `--image-rows` / `--vision`). CUDA: blocks below the boundary read the gathered table
+(`RopeRowsBlock`), decode windows touching it run eager, captured graphs always hold the native table (`STRIX_QRTX_GRAPHS`
+stays on).
+
+Prefix cache (CUDA `strix-cuda-qwen-serve --vision`): an image prompt is keyed by `vision::image_cache_key`: every row
+below `native_from()` maps to an id outside the vocabulary mixed from `image_plan_digest` (rows, spans, positions,
+delta), so a prefix is shared only with the same images at the same positions and never with a text prompt; later rows
+keep their ids. The HIP prefix state cache and named sessions key image prompts the same way.
+
+Several concurrent image requests: the overrides belong to one request, never to the engine.
+- One rule on both engines: a prefill block or decode window with rows of a request below its `override_until` holds no
+  other request (one gathered table and one splice per block). Such a request prefills alone, outside prompt groups,
+  and decodes alone and eager until its rows reach the boundary (also when pool-group rounding puts the boundary past
+  the prompt). From the boundary on it is native bit for bit and joins groups, cohort windows and graphs like a text
+  request. Text requests are unchanged.
+- HIP: each request owns its `HipImagePrompt` resources. RAII Use / Suspend guards enter them only around that request's
+  own launches, also on the prefill worker thread. `--http-batch` accepts image requests, and `--vision auto` picks
+  the batch route. Requests below `override_until` are left out of prompt groups, prompt window cohorts, nested
+  prompts and the wide-copy cycle. In-flight prefix joins match only identical keys. RTX state import stays refused for
+  image prompts: the registry is keyed by vocabulary ids and the envelope carries no image identity.
+- CUDA (`strix-cuda-qwen-serve --vision`, any `--http-slots`): the image state lives on the engine session
+  (`Prefill::set_image_rows` / `set_rotary_rows` with a `SessionId`; the forms without one bind session 0, used by
+  `strix-cuda-qwen-logits --image-rows` and the serialized path). `run_block`, `prefill_group` and a multi-session
+  `verify_cohort` refuse a mixed block. The cohort server keeps image requests out of prompt groups below their
+  `Prefill::image_boundary` and verifies them in their own `qc::step` window (rule:
+  `strix/cuda/qwen_image_cohort.hpp`, host test `qwen_image_cohort_host`). It drops a request's hooks once its rows
+  pass the boundary. Its prefix cache uses `image_cache_key`, as the serialized path does. Image prompts neither serve
+  nor take in-flight prefix joins. Admission counts each image request's hook bytes (`Prefill::image_bytes`: the
+  provided rows, plus the gathered rotary table of `max_positions` rows) on top of its session. An image request that
+  does not fit waits for a running request, or is declined with 503 when nothing runs.
+
+Compressed index-key pool: the model pools each group of `compress_ratio` KV rows (mean, norm) and rotates the pooled
+key with the cos / sin of the group's first row at its full (t, h, w) position. Both engines' pool kernels rotate a group
+at table row `group * ratio`, so the per-row table gives that rule unchanged (host test `qwen-vision`).
+
 ## Image rows in the language model prefill
 
 An encoded image reaches the language model as rows of its hidden width that replace the embedding-table rows of

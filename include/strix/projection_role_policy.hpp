@@ -22,7 +22,10 @@ struct View {
 
 // The roles of a hybrid GDN / gated-attention block, from one model description.
 struct Roles {
-    std::uint32_t hidden, gdn_value_width, attention_width;
+    std::uint32_t hidden, gdn_value_width, attention_width, gdn_key_width;
+    [[nodiscard]] constexpr View gdn_qkv() const { return {hidden, 2U * gdn_key_width + gdn_value_width}; }
+    [[nodiscard]] constexpr View gdn_decay_input() const { return {hidden, gdn_value_width}; }
+    [[nodiscard]] constexpr View attention_query_gate() const { return {hidden, 2U * attention_width}; }
     // GDN output: value_heads x value_head_dim -> hidden.
     [[nodiscard]] constexpr View gdn_output() const { return {gdn_value_width, hidden}; }
     // Attention output: n_heads x head_dim -> hidden.
@@ -35,7 +38,8 @@ struct Roles {
     ::strix::projection_role::Roles {                                                                                 \
         ::strix::model::narrow<std::uint32_t>(NS::dims::hidden),                                                      \
             ::strix::model::narrow<std::uint32_t>(NS::gdn::value_heads * NS::gdn::value_head_dim),                    \
-            ::strix::model::narrow<std::uint32_t>(NS::dims::n_heads * NS::dims::head_dim)                             \
+            ::strix::model::narrow<std::uint32_t>(NS::dims::n_heads * NS::dims::head_dim), \
+            ::strix::model::narrow<std::uint32_t>(NS::gdn::key_heads * NS::gdn::key_head_dim) \
     }
 
 // The model the measured entries below were taken on (gfx1151 decode).

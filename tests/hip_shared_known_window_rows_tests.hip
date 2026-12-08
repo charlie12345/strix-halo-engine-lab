@@ -6,11 +6,14 @@
 #include "strix/hip_setup_quiescence.hpp"
 #include "strix/hip_shared_expert_launcher.hpp"
 
+#include "shared_pre_case_select.hpp"
+
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -405,7 +408,10 @@ void shared_pre_bench(Fixture& f) {
     }
     check(hipEventDestroy(stop), "destroy shared pre stop"); check(hipEventDestroy(start), "destroy shared pre start");
 }
-void shared_pre_fixtures(bool bench) {
+// rows: the selected matrix rows (tests/shared_pre_case_select.hpp). One SHARED_PRE_CASE line per (rows, kind, stream)
+// with its elapsed seconds; a case over case_seconds fails by name (a case that never returns is the one after the last
+// line printed before the ctest TIMEOUT).
+void shared_pre_fixtures(bool bench, const std::vector<unsigned>& selected, double case_seconds) {
     fixture_environment("STRIX_QPF2K_DENSE", "1");
     fixture_environment("STRIX_QPF2K_DENSE_SITES", "48");
     fixture_environment("STRIX_QPF2K_DENSE_MIN_ROWS", "32");
@@ -415,7 +421,7 @@ void shared_pre_fixtures(bool bench) {
         const auto b = short_rows.run_pre(true, nullptr, short_rows.owner.stream, false, -1, 1, SharedPreFallback::short_rows);
         require(a.arena == b.arena && a.overflow == b.overflow, "shared pre changed a short path");
     }
-    for (unsigned rows : {32U, 40U, 48U, 56U, 64U, 256U, 288U, 512U, 1000U, 1024U, 8192U}) {
+    for (const unsigned rows : selected) {
         Fixture f(rows, false); f.config.dense_f16_prefill = true; f.prepare(0, false);
         const auto injection = f.owner.allocate(static_cast<std::uint64_t>(rows) * 1280U * sizeof(float));
         hipStream_t side = nullptr;
@@ -426,6 +432,9 @@ void shared_pre_fixtures(bool bench) {
                 write(injection, bytes_of(values));
                 const auto* device = kind ? reinterpret_cast<const float*>(injection.address) : nullptr;
                 for (const auto stream : {f.owner.stream, side}) {
+                    const auto case_start = std::chrono::steady_clock::now();
+                    std::cout << "SHARED_PRE_CASE rows=" << rows << " kind=" << kind << " stream="
+                              << (stream == f.owner.stream ? "owner" : "side") << " start" << std::endl;
                     const unsigned pre_rows = rows / 32U * 32U;
                     const auto dead = [&](const std::vector<std::byte>& arena) { return f.mask_dead(arena, pre_rows); };
                     const auto a = f.run_pre(false, device, stream), b = f.run_pre(true, device, stream);
@@ -503,6 +512,10 @@ void shared_pre_fixtures(bool bench) {
                     require(dead(read(f.scratch)) == dead(a.arena), "queued shared pre bytes differ");
                     require(shared_expert_shared_pre_fixture_overflow_count() - queued_before == 3U * a.overflow,
                         "queued shared pre counter deltas differ");
+                    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - case_start).count();
+                    std::cout << "SHARED_PRE_CASE rows=" << rows << " kind=" << kind << " stream="
+                              << (stream == f.owner.stream ? "owner" : "side") << " seconds=" << seconds << " PASS" << std::endl;
+                    require(seconds <= case_seconds, "shared pre case exceeded its time budget (see the SHARED_PRE_CASE line above)");
                 }
             }
             // Owner suppression must defeat even the explicit opt-in seam, without changing fallback bytes.
@@ -525,7 +538,15 @@ int main(int argc, char** argv) {
     try {
         const bool fixtures_only = fixture_flag("STRIX_SHARED_PRE_FIXTURES_ONLY");
         const bool bench = fixture_flag("STRIX_SHARED_PRE_BENCH");
-        if (fixtures_only || bench) { shared_pre_fixtures(bench); return 0; }
+        if (fixtures_only || bench) {
+            // Optional arguments: a case selection (all | subset name | comma list of matrix rows) and the per-case
+            // budget in seconds (default 60).
+            const auto selected = test::shared_pre_cases::select_rows(argc > 1 ? std::string_view(argv[1]) : std::string_view{});
+            const double case_seconds = argc > 2 ? std::stod(argv[2]) : 60.0;
+            require(case_seconds > 0.0, "shared pre case budget must be positive");
+            shared_pre_fixtures(bench, selected, case_seconds);
+            return 0;
+        }
         require(argc >= 2 && argc <= 3, "usage: shared-known-window-rows ROWS [PREFETCH0OR1]");
         const auto rows = static_cast<unsigned>(std::stoul(argv[1]));
         require(rows == 4 || rows == 8, "fixture requires R4 or R8");

@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string_view>
+#include "strix/levers.hpp"
 
 // Whole-chunk schedule of the canonical g4-v1 attention (gpu::attention).
 // Every value is produced by the same separately rounded FP32 operations in
@@ -479,7 +480,7 @@ bool same_descriptor(const gpu::KvRead& a, const gpu::KvRead& b) {
 
 bool canonical_kernel_enabled() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_CANON_KERNEL");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_CANON_KERNEL");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
@@ -488,7 +489,7 @@ bool canonical_kernel_enabled() {
 // 19.26 -> 16.51 s (1,037 -> 1,138 tok/s, profiled), 8K unchanged (1,400 ms). OFF: STRIX_G4_PREFILL_CANON_ROWS_MAJOR=0.
 bool canonical_rows_major_enabled() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_CANON_ROWS_MAJOR");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_CANON_ROWS_MAJOR");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
@@ -497,7 +498,7 @@ bool canonical_rows_major_enabled() {
 // the wide values), 0 = off.
 unsigned canonical_group_rows() {
     static const unsigned g = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_CANON_GROUP");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_CANON_GROUP");
         const long v = p ? std::strtol(p, nullptr, 10) : 8;
         return v > 0 && v <= 64 ? unsigned(v) : 0U;
     }();
@@ -506,7 +507,7 @@ unsigned canonical_group_rows() {
 // STRIX_G4_PREFILL_CANON_VGROUP=G (1..64): grouped value grid, G row tiles x all column slices (0 = off).
 unsigned canonical_value_group_rows() {
     static const unsigned g = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_CANON_VGROUP");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_CANON_VGROUP");
         const long v = p ? std::strtol(p, nullptr, 10) : 0;
         return v > 0 && v <= 64 ? unsigned(v) : 0U;
     }();
@@ -516,7 +517,7 @@ unsigned canonical_value_group_rows() {
 // (same bytes; default off).
 bool canonical_tall_values_enabled() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_CANON_TALL");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_CANON_TALL");
         return p && std::string_view(p) == "1";
     }();
     return enabled;
@@ -525,21 +526,21 @@ bool canonical_tall_values_enabled() {
 // sharing one probability tile (same bytes).
 bool canonical_wide_values_enabled() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_CANON_WIDE");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_CANON_WIDE");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
 }
 bool canonical_pack_enabled() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_CANON_PACK");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_CANON_PACK");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;
 }
 bool canonical_fuse_enabled() {
     static const bool enabled = [] {
-        const auto* p = std::getenv("STRIX_G4_PREFILL_CANON_FUSE");
+        const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_CANON_FUSE");
         return !p || std::string_view(p) != "0";
     }();
     return enabled;

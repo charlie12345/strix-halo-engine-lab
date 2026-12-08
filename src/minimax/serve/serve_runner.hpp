@@ -8,10 +8,11 @@
 #include "minimax/session/runtime.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/pair/lockstep.hpp"
-#include "strix/spec/pair_round.hpp"
+#include "strix/spec/verify/pair_round.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include <algorithm>
 #include <cstdlib>
+#include "strix/levers.hpp"
 namespace strix::minimax::serve::native {
 namespace mm = strix::minimax::engine;
 namespace sv = strix::serve;
@@ -52,7 +53,7 @@ struct Runner {
     void sample_cohort_outputs(std::size_t rows, const sv::SamplingRowMask& mask,
                                std::span<const sv::PairSamplingRow> choices, std::span<std::uint32_t> out);
     // STRIX_MM_SERVE_DSPARK_STAGE=0 (or STRIX_MM_BASELINE=1 when unset) appends every cycle's rows at once (previous form).
-    const bool stage = std::getenv("STRIX_MM_SERVE_DSPARK_STAGE") != nullptr ? env_num("STRIX_MM_SERVE_DSPARK_STAGE", 1) != 0
+    const bool stage = ::strix::levers::raw("STRIX_MM_SERVE_DSPARK_STAGE") != nullptr ? env_num("STRIX_MM_SERVE_DSPARK_STAGE", 1) != 0
                                                                      : env_num("STRIX_MM_BASELINE", 0) != 1;
     // Typed operator/library activation only; ordinary service construction is OFF.
     std::shared_ptr<ms::paired::Endpoint> state_endpoint;
@@ -231,7 +232,7 @@ struct Runner {
             for (std::uint32_t depth = 0; depth < depth_max; ++depth) {
                 for (std::size_t i = 0; i < part.size(); ++i)
                     if (depth < part[i].room)
-                        local[i] = dd->markov_step_host(prev[i], dd->block_logits_row(i, depth, width), base, base + width, nullptr);
+                        local[i] = dd->apply_transition_bias_host(prev[i], dd->block_logits_row(i, depth, width), base, base + width, nullptr);
                 eng.exchange_bytes(local.data(), peer.data(), part.size() * sizeof(ds::Candidate));
                 for (std::size_t i = 0; i < part.size(); ++i)
                     if (depth < part[i].room) {

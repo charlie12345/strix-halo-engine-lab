@@ -14,7 +14,7 @@
 #include "inkling2/inkling2_mini_checkpoint.hpp"
 #include "inkling2/inkling2_mini_config.hpp"
 #include "inkling2/inkling2_mini_dspark_reference.hpp"
-#include "strix/spec/dflash_drafter.hpp"
+#include "strix/spec/dflash/dflash_drafter.hpp"
 
 #include <algorithm>
 #include <chrono>

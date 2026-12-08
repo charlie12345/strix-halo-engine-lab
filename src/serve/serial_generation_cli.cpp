@@ -1,5 +1,5 @@
 #include "strix/serve/serial_generation_cli.hpp"
-#include "strix/session/speculation_default.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
 
 #include "strix/profile/decline.hpp"
 #include "strix/quality/scl_decode.hpp"
@@ -16,10 +16,10 @@
 #include "strix/serve/prefill_chunk_fallback.hpp"
 #include "strix/session/embed_rows.hpp"
 #include "strix/session/cli_output.hpp"
-#include "strix/spec/block_setup.hpp"
-#include "strix/spec/greedy_continuation.hpp"
-#include "strix/spec/probe_policy.hpp"
-#include "strix/spec/verify_cost_table.hpp"
+#include "strix/spec/selector/block_setup.hpp"
+#include "strix/spec/verify/greedy_continuation.hpp"
+#include "strix/spec/selector/probe_policy.hpp"
+#include "strix/spec/cost/verify_cost_table.hpp"
 #include "strix/serve/sampling_cli.hpp"
 #include "strix/token_sampling.hpp"
 #include "strix/token_sampling_device.hpp"
@@ -407,7 +407,7 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
                                                     const SerialCliOption& extra) {
     SerialGenerationOptions options;
     options.sampler_options = validate_sampling_startup_environment();
-    bool grouped_decode = false, no_mtp = false;
+    bool expert_batch_decode = false, no_mtp = false;
     options.prefill_chunk = family.default_prefill_chunk;
     if (family.supports_speculation) options.speculation = family.default_speculation;
     SamplingCli sampling;
@@ -451,7 +451,7 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
         else if (family.load_tokenizer && argument == "--tokenize") options.tokenize_file = value();
         else if (family.load_tokenizer && argument == "--tokenizer") options.tokenizer = value();
         else if (family.supports_packed_decode && argument == "--packed-decode") options.packed_decode = true;
-        else if (family.supports_packed_decode && argument == "--grouped-decode") grouped_decode = true;
+        else if (family.supports_packed_decode && argument == "--expert-batch-decode") expert_batch_decode = true;
         else if (family.default_prefill_chunk && argument == "--prefill-chunk") {
             options.prefill_chunk = core::parse_u32(value());
             options.prefill_chunk_explicit = true;
@@ -476,7 +476,7 @@ SerialGenerationOptions parse_serial_generation_cli(int argc, char** argv, const
         throw std::invalid_argument("--tokenize takes no --generate, --logits or sampling options");
     if (options.tokenizer && !options.text && !options.messages && !options.tokenize_file)
         throw std::invalid_argument("--tokenizer requires --prompt, --messages or --tokenize");
-    options.packed_decode = resolve_decode_form(options.packed_decode, grouped_decode, family.packed_decode_default);
+    options.packed_decode = resolve_decode_form(options.packed_decode, expert_batch_decode, family.packed_decode_default);
     options.sampling = sampling.policy();
     if ((options.speculation == CliSpeculation::verify || options.speculation == CliSpeculation::lookup) &&
         token_sampling_enabled(options.sampling) && !family.sampled_speculation)

@@ -33,7 +33,7 @@ struct HipGdnHeadDims {
 // Instantiated from the descriptor (models/qwen3.8-flash-next.toml -> strix/model_data). Every descriptor that reaches
 // these routes today uses the same instance (tests/gdn_dims_trait_tests.cpp pins Qwen3.8 Flash Next, Qwen4-35B-A3B and
 // Qwen3.8-27B against it), so one compiled instance serves them all.
-using HipGdnWindowDims = HipGdnHeadDims<static_cast<std::uint32_t>(model_data::qwen3_8_flash_next::gdn::key_head_dim),
+using HipGdnRowSpanDims = HipGdnHeadDims<static_cast<std::uint32_t>(model_data::qwen3_8_flash_next::gdn::key_head_dim),
     static_cast<std::uint32_t>(model_data::qwen3_8_flash_next::gdn::value_head_dim),
     static_cast<std::uint32_t>(model_data::qwen3_8_flash_next::gdn::conv_kernel)>;
 
@@ -61,6 +61,14 @@ struct HipGdnLauncherConfig {
     bool dense_a8_projections = false;
     // fast-prefill-f16wmma-v1: prompt launches of 32..256 rows run q8_rows::launch_dense_f16 (prefill only).
     bool dense_f16_prefill = false;
+    // The capability prompt route's FP16 family of this launcher (kFastPrefillCap* bit; dense_f16_prefill is then set
+    // without dense A8): every prompt launch of 32..256 rows runs launch_dense_f16, whatever the dense A8 row width and
+    // the STRIX_QPF2K_DENSE tiled forms (same bits), so the family is FP16 at every 32-row group of any row count.
+    bool capability_prompt_f16 = false;
+    bool prefill_q8_bf16 = false;
+    // tail-mask32-v1 (TURBO, explicit STRIX_PREFILL_TAIL_MASK32=1, with dense_f16_prefill): a prompt tail of 8..24 rows
+    // runs one masked 32-row FP16 WMMA launch instead of exact rows (strix/prompt_tail_plan.hpp).
+    bool prefill_tail_mask32 = false;
     // fast-prefill component dense8: prompt launches of 64..256 rows run q8_rows::launch_dense_g64 (prefill only).
     bool dense_g64_prefill = false;
     // Select either projection independently for a mixed allocation.
@@ -110,13 +118,14 @@ void gdn_known_window_rows_launch(std::span<const ExecutionDispatchContext> rows
 // After acceptance the caller stores {n_keep, pending_slot ^ 1}; the standalone
 // commit applies the pending rows and the caller then stores pending_rows = 0
 // before any serial GDN token. Every GDN layer of a round shares one control.
-inline constexpr std::uint32_t gdn_window_max_rows = 8;
-// Sessions of one GDN cohort call (kCohortWideMaxSessions). The fused part 2 table holds gdn_window_max_rows segments
+inline constexpr std::uint32_t gdn_row_span_max_rows = 8;
+// Sessions of one GDN cohort call (kCohortOperatorMaxSessions). The fused part 2 table holds gdn_row_span_max_rows segments
 // (kernel argument budget), so a wider cohort launches it once per eight sessions; each block owns one session's state.
-inline constexpr std::uint32_t gdn_window_cohort_max_segments = 16;
-// Rows of one GDN cohort launch (the sessions of several 8-row chunks: 16 or 32).
-inline constexpr std::uint32_t gdn_window_cohort_max_rows = 32;
-struct GdnWindowLayer {
+inline constexpr std::uint32_t gdn_row_span_cohort_max_segments = 64;
+// Rows of one GDN cohort call (the sessions of several 8-row chunks). Parts 1 and 4 run as launches of at most 32
+// rows (16 / 32-row tiles of the same kernels); a padded tail never ends past this capacity.
+inline constexpr std::uint32_t gdn_row_span_cohort_max_rows = 128;
+struct GdnRowSpanLayer {
     // Q8_0 qkv/z/out; beta/alpha both F32 or both Q8_0; conv/dt/a/norm F32/F16/BF16 (ggml types).
     const void *qkv = nullptr, *z = nullptr, *beta = nullptr, *alpha = nullptr, *out = nullptr;
     const void *conv = nullptr, *dt = nullptr, *a = nullptr, *norm = nullptr;
@@ -125,59 +134,61 @@ struct GdnWindowLayer {
     std::uint32_t qkv_type = 8, z_type = 8, out_type = 8;
     float* matrix = nullptr;             // config.recurrent_storage order
     std::uint16_t* conv_state = nullptr; // [conv channels][kernel] BF16 history
-    void* retained = nullptr;            // gdn_window_retained_bytes(): [2 slots][8 rows]
+    void* retained = nullptr;            // gdn_row_span_retained_bytes(): [2 slots][8 rows]
+    // Alternate views for narrow exact decode. All other consumers bind qkv/z/out above.
+    std::uintptr_t qkv_planes4 = 0, z_planes4 = 0, out_planes4 = 0;
 };
 // `workspace` uses the R1 temporary layout: qkv | z | beta | gate | core (FP32).
-struct GdnWindowRow { const std::uint16_t* input = nullptr; std::uint16_t* output = nullptr; float* workspace = nullptr; };
-[[nodiscard]] std::uint64_t gdn_window_retained_row_bytes(const ModelContract& model);
-[[nodiscard]] std::uint64_t gdn_window_retained_bytes(const ModelContract& model);
+struct GdnRowSpanRow { const std::uint16_t* input = nullptr; std::uint16_t* output = nullptr; float* workspace = nullptr; };
+[[nodiscard]] std::uint64_t gdn_row_span_retained_row_bytes(const ModelContract& model);
+[[nodiscard]] std::uint64_t gdn_row_span_retained_bytes(const ModelContract& model);
 // Requires wave8 Q8 input and output projections, BF16 activations, kernel 4.
 // Any recurrent LDS layout (all share one reduction tree) and either storage.
-void gdn_window_enqueue(const GdnWindowLayer& layer, std::span<const GdnWindowRow> rows,
-    const GdnWindowControl* control, const HipGdnLauncherConfig& config, void* stream);
+void gdn_row_span_enqueue(const GdnRowSpanLayer& layer, std::span<const GdnRowSpanRow> rows,
+    const GdnRowSpanControl* control, const HipGdnLauncherConfig& config, void* stream);
 // Applies the pending rows to matrix + conv history; a no-op when none are pending.
-void gdn_window_commit_enqueue(const GdnWindowLayer& layer, const GdnWindowControl* control,
+void gdn_row_span_commit_enqueue(const GdnRowSpanLayer& layer, const GdnRowSpanControl* control,
     const HipGdnLauncherConfig& config, void* stream);
 // Mode-table form: each context is one R1 GDN row of the same layer at
 // consecutive positions (R1 admission per row). Layer L uses the retained
 // block at GDN ordinal L - (L + 1) / full_attention_interval.
-struct HipGdnWindowConfig {
+struct HipGdnRowSpanConfig {
     HipGdnLauncherConfig gdn;
-    void* retained = nullptr; // gdn_layers x gdn_window_retained_bytes(model)
+    void* retained = nullptr; // gdn_layers x gdn_row_span_retained_bytes(model)
     std::uint64_t retained_bytes = 0;
-    const GdnWindowControl* control = nullptr;
+    const GdnRowSpanControl* control = nullptr;
 };
-void gdn_window_rows_preflight(std::span<const ExecutionDispatchContext> rows, const HipGdnWindowConfig& config);
-void gdn_window_rows_launch(std::span<const ExecutionDispatchContext> rows, const HipGdnWindowConfig& config);
+void gdn_row_span_rows_preflight(std::span<const ExecutionDispatchContext> rows, const HipGdnRowSpanConfig& config);
+void gdn_row_span_rows_launch(std::span<const ExecutionDispatchContext> rows, const HipGdnRowSpanConfig& config);
 // Commit for the layer of `row` (any R1 GDN context of that layer) on the current stream.
-void gdn_window_commit_launch(const ExecutionDispatchContext& row, const HipGdnWindowConfig& config);
+void gdn_row_span_commit_launch(const ExecutionDispatchContext& row, const HipGdnRowSpanConfig& config);
 // Cohort of several sessions' windows of one layer (at most eight rows in total): each segment
-// is one session's layer state, consecutive rows and control, admitted as by gdn_window_enqueue.
+// is one session's layer state, consecutive rows and control, admitted as by gdn_row_span_enqueue.
 // The input projections, gates, gated norm and output projection run once for all rows (each
 // row's arithmetic exactly as in its own window); prepare and recurrence run per segment.
-struct GdnWindowCohortSegment {
-    GdnWindowLayer layer;
-    std::span<const GdnWindowRow> rows;
-    const GdnWindowControl* control = nullptr;
+struct GdnRowSpanCohortSegment {
+    GdnRowSpanLayer layer;
+    std::span<const GdnRowSpanRow> rows;
+    const GdnRowSpanControl* control = nullptr;
 };
-void gdn_window_cohort_enqueue(std::span<const GdnWindowCohortSegment> segments, const HipGdnLauncherConfig& config,
+void gdn_row_span_cohort_enqueue(std::span<const GdnRowSpanCohortSegment> segments, const HipGdnLauncherConfig& config,
     void* stream);
 // Cohort form: the rows of several sessions (at most eight in total), each segment one session's
 // consecutive rows with that session's own window configuration (retained rows and control). Every
 // segment passes the complete single-session binding. The input projections, gates, gated norm and
 // output projection run once for all rows (each row's arithmetic exactly as in its own window);
 // prepare and recurrence run per segment from that session's state. Same layer and weights.
-struct HipGdnWindowCohortSegment {
+struct HipGdnRowSpanCohortSegment {
     std::span<const ExecutionDispatchContext> rows;
-    const HipGdnWindowConfig* config = nullptr;
+    const HipGdnRowSpanConfig* config = nullptr;
 };
-void gdn_window_cohort_rows_preflight(std::span<const HipGdnWindowCohortSegment> segments);
-void gdn_window_cohort_rows_launch(std::span<const HipGdnWindowCohortSegment> segments);
+void gdn_row_span_cohort_rows_preflight(std::span<const HipGdnRowSpanCohortSegment> segments);
+void gdn_row_span_cohort_rows_launch(std::span<const HipGdnRowSpanCohortSegment> segments);
 
 #ifdef STRIX_BUILD_KNOWN_WINDOW_DIAGNOSTIC
 // Test-only incumbent R1 sequence (same kernels and dispatch as the serial
 // launcher, without graph validation) on the window's pointer views.
-void gdn_window_serial_row_probe(const GdnWindowLayer& layer, const GdnWindowRow& row,
+void gdn_row_span_serial_row_probe(const GdnRowSpanLayer& layer, const GdnRowSpanRow& row,
     const HipGdnLauncherConfig& config, void* stream);
 enum class GdnKnownWindowProjectionDirection { bf16_to_fp32, fp32_to_bf16 };
 enum class GdnKnownWindowProjectionMode { incumbent_row_loop, rows2 };
@@ -206,7 +217,7 @@ void gdn_known_window_r2_projection_probe(GdnKnownWindowProjectionDirection,
     GdnKnownWindowProjectionView weights, std::span<const GdnKnownWindowProjectionView, 2> output,
     std::uint32_t width, std::uint32_t outputs, void* stream);
 // T = 1..8, 16, 32 or 64 rows: the q8_rows engine (exact or A8) or the R1 kernel per row.
-enum class GdnKnownWindowRowsProbeMode { rows, rows_a8, row_loop };
+enum class GdnKnownWindowRowsProbeMode { rows, rows_a8, row_loop, decode_native, decode_planes4 };
 void gdn_known_window_rows_projection_probe(GdnKnownWindowProjectionDirection,
     std::span<const GdnKnownWindowProjectionView> input, GdnKnownWindowProjectionView weights,
     std::span<const GdnKnownWindowProjectionView> output,

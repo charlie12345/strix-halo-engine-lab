@@ -32,10 +32,11 @@ struct Request {
     std::string loop_exit;        // --loop-exit off|on (or STRIX_LOOP_EXIT): selective exit, same resolver
     bool print_effective_config = false;
     std::string backend;
-    std::string asset;
+    std::string asset, topology, rank;
     // run/serve: whole-model devices available (--device-count N; --devices stays the device-file option of strix plan and of engines) and an explicit multi-device form (--placement).
     std::uint32_t device_count = 0;
     std::uint32_t concurrency = 0;      // --concurrency N: requests expected in flight (0: one)
+    std::optional<std::uint64_t> placement_prompt_rows;
     std::string placement;
     std::optional<std::uint64_t> prefix_intermediate_limit = {};
 };

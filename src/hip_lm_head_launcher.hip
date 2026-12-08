@@ -1,22 +1,26 @@
+#include "strix/weight/decoder_format.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/numeric/bf16_bits.hpp"
 #include "core/gemv_tree.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/levers.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "strix/qpf2k_defaults.hpp"
-#include "strix/hip_mtp_native_validation.hpp"
+#include "strix/spec/mtp/hip_mtp_native_validation.hpp"
 #include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/known_window_cohort.hpp"
+#include "strix/cohort_step_plan.hpp"
 #ifdef STRIX_BUILD_GDN_LM_WAVE8_DIAGNOSTIC
 #include "strix/hip_gdn_lm_wave8_diagnostic.hpp"
 #endif
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_lm_head_launcher.hpp"
+#include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 #include "strix/known_window_rows_binding.hpp"
 #include "strix/hip_generation_output.hpp"
 #include "strix/hip_argmax_core.hpp"
-#include "strix/q8_projection_organization.hpp"
+#include "strix/q8_weight_projection_organization.hpp"
 
 #include "strix/dispatch_resources.hpp"
 #include "strix/dense_rows_tile.hpp"
@@ -55,17 +59,7 @@ using hip_ggml::Q8Block;
 using hip_ggml::IQ4NLBlock;
 using hip_ggml::IQ4XSBlock;
 
-enum class WeightKind {
-    f32,
-    f16,
-    bf16,
-    q8_0,
-    iq4_nl,
-    iq4_xs,
-#define STRIX_GGML_KIND_ENUM(kind, type) kind,
-    STRIX_GGML_KINDS_K(STRIX_GGML_KIND_ENUM) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_ENUM)
-#undef STRIX_GGML_KIND_ENUM
-};
+using WeightKind = ::strix::weight::DecoderFormat;
 
 void hash_u64(
     std::uint64_t& hash,
@@ -91,7 +85,7 @@ void check_hip(
 
 void validate_config(
     const HipLmHeadLauncherConfig& config) {
-    q8_projection_organization::validate_modes(config.virtual_q8_wave,
+    q8_weight_projection_organization::validate_modes(config.virtual_q8_wave,
         config.prefetch_q8_wave, config.wave8_q8_wave,
         config.input == HipActivationStorage::bf16, config.hidden_size, config.vocab_size);
     if (config.hidden_size == 0 ||
@@ -544,7 +538,8 @@ template <typename Input, unsigned Waves>
 __global__ __launch_bounds__(32U * Waves)
 void prefetch8_wave_q8_lm_head_kernel(
     const Input* input, const void* weights,
-    std::uint32_t input_width, std::uint32_t output_width, float* output) {
+    std::uint32_t input_width, std::uint32_t output_width, float* output, const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;  // stage gate (draft head rows); nullptr = ungated
     const auto row = static_cast<std::uint32_t>(blockIdx.x) * Waves + static_cast<std::uint32_t>(threadIdx.x) / 32U;
     if (row >= output_width) return;
     const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U;
@@ -589,9 +584,13 @@ void prefetch8_wave_q8_lm_head_kernel(
     }
 }
 
+// Kernel argument: one launch covers at most 16 rows (window or cohort piece); the table keeps
+// its 32 entries so every rows kernel's argument block is unchanged.
+inline constexpr std::uint32_t lm_head_rows_views_max = 32;
+static_assert(lm_head_cohort_max_rows == kCohortOperatorMaxRows, "the cohort head covers every cohort operator row");
 struct LmHeadRowsViews {
-    const std::uint16_t* input[lm_head_cohort_max_rows];
-    float* output[lm_head_cohort_max_rows];
+    const std::uint16_t* input[lm_head_rows_views_max];
+    float* output[lm_head_rows_views_max];
 };
 
 // Wave32 value of lane + Distance for the low lanes that consume it.
@@ -727,14 +726,16 @@ __device__ __forceinline__ void lm_head_rows_body(uint4* staged, const LmHeadRow
 template <unsigned Waves, unsigned Rows, unsigned Groups, bool Q6 = false>
 __global__ __launch_bounds__(32U * Waves)
 void prefetch8_wave_q8_lm_head_rows_kernel(LmHeadRowsViews views, const void* weights,
-    std::uint32_t input_width, std::uint32_t output_width) {
+    std::uint32_t input_width, std::uint32_t output_width, const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;  // stage gate (compact draft head); nullptr = ungated
     extern __shared__ uint4 staged[];
     lm_head_rows_body<Waves, Rows, Groups, Q6, false>(staged, views, weights, input_width, output_width, nullptr);
 }
 template <unsigned Waves, unsigned Rows, unsigned Groups>
 __global__ __launch_bounds__(32U * Waves)
 void prefetch8_wave_q4_lm_head_rows_kernel(LmHeadRowsViews views, const void* weights,
-    std::uint32_t input_width, std::uint32_t output_width) {
+    std::uint32_t input_width, std::uint32_t output_width, const std::uint32_t* halt) {
+    if (mtp_stage_halted(halt)) return;  // stage gate (compact draft head); nullptr = ungated
     extern __shared__ uint4 staged[];
     lm_head_rows_body<Waves, Rows, Groups, false, false, true>(staged, views, weights, input_width, output_width, nullptr);
 }
@@ -939,14 +940,14 @@ void launch_lean_lm_head_rows(const LmHeadRowsViews& views, const void* weights,
 
 int lm_head_rows_wide_mode() {
     static const int wide = [] {
-        const char* v = std::getenv("STRIX_LM_HEAD_ROWS_WIDE");
+        const char* v = ::strix::levers::raw("STRIX_LM_HEAD_ROWS_WIDE");
         return !v ? 0 : std::string_view(v) == "w16" ? 1 : std::string_view(v) == "direct" ? 2 : 0;
     }();
     return wide;
 }
 template <unsigned Rows, bool Q6, bool Q4 = false>
 void launch_lm_head_rows_format(const LmHeadRowsViews& views, const void* weights,
-    std::uint32_t hidden, std::uint32_t vocab, hipStream_t stream) {
+    std::uint32_t hidden, std::uint32_t vocab, hipStream_t stream, const std::uint32_t* halt = nullptr) {
     if constexpr (Q4) q6p::iu4::decode_head_launches.fetch_add(1U, std::memory_order_relaxed);
     const auto lds = static_cast<std::uint64_t>(Rows) * hidden * 2U;
     // STRIX_LM_HEAD_ROWS_WIDE=w16|direct (wide windows): 16 waves share one staged copy
@@ -957,17 +958,17 @@ void launch_lm_head_rows_format(const LmHeadRowsViews& views, const void* weight
         constexpr auto kernel = lm_head_rows_kernel<16, Rows, lm_head_rows_groups / 2U, Q6, Q4>();
         STRIX_HIP_LAUNCH_GGL(Wave32, kernel,
             dim3((vocab + rows_per_block - 1U) / rows_per_block), dim3(512), static_cast<std::uint32_t>(lds), stream,
-            views, weights, hidden, vocab);
+            views, weights, hidden, vocab, halt);
     } else if (Rows > 4U && lds <= lm_head_rows_lds_limit && wide == 0) {
         constexpr auto rows_per_block = 8U * lm_head_rows_groups;
         constexpr auto kernel = lm_head_rows_kernel<8, Rows, lm_head_rows_groups, Q6, Q4>();
         STRIX_HIP_LAUNCH_GGL(Wave32, kernel,
             dim3((vocab + rows_per_block - 1U) / rows_per_block), dim3(256), static_cast<std::uint32_t>(lds), stream,
-            views, weights, hidden, vocab);
+            views, weights, hidden, vocab, halt);
     } else {
         constexpr auto kernel = lm_head_rows_kernel<8, Rows, 1, Q6, Q4>();
         STRIX_HIP_LAUNCH_GGL(Wave32, kernel,
-            dim3((vocab + 7U) / 8U), dim3(256), 0, stream, views, weights, hidden, vocab);
+            dim3((vocab + 7U) / 8U), dim3(256), 0, stream, views, weights, hidden, vocab, halt);
     }
 }
 // Fused head + greedy partials for a staged piece (Q8_0 head, more than four rows). The grid is
@@ -1054,7 +1055,7 @@ void launch_lm_head_rows_up_to_16(unsigned rows, const LmHeadRowsViews& views, c
 // R1 prefetch8 wave8 head over a registered Q6P32 copy: the one-row rows kernel repeats the
 // R1 leaf, lane-tree and local-tree DAG. False when the head has no copy.
 bool launch_compact_head_r1(const std::uint16_t* hidden, const void* weights, std::uint32_t hidden_size,
-    std::uint32_t vocab, float* logits, hipStream_t stream) {
+    std::uint32_t vocab, float* logits, hipStream_t stream, const std::uint32_t* halt = nullptr) {
     lowbit_iu4::tap_input(weights, hidden, hidden_size, true, stream);
     const auto q4 = q6p::iu4::find_q4_g64(weights, vocab, hidden_size);
     const auto* q6 = q4 ? nullptr : q6_head(weights, hidden_size, vocab);
@@ -1062,8 +1063,8 @@ bool launch_compact_head_r1(const std::uint16_t* hidden, const void* weights, st
     LmHeadRowsViews views{};
     views.input[0] = hidden;
     views.output[0] = logits;
-    if (q4) launch_lm_head_rows_format<1, false, true>(views, q4->base, hidden_size, vocab, stream);
-    else launch_lm_head_rows_format<1, true>(views, q6->base, hidden_size, vocab, stream);
+    if (q4) launch_lm_head_rows_format<1, false, true>(views, q4->base, hidden_size, vocab, stream, halt);
+    else launch_lm_head_rows_format<1, true>(views, q6->base, hidden_size, vocab, stream, halt);
     return true;
 }
 
@@ -1085,13 +1086,13 @@ void launch_typed(
                     dim3((config.vocab_size + 7U) / 8U), dim3(256), 0, hip_execution_stream(),
                     reinterpret_cast<const Input*>(hidden.address),
                     reinterpret_cast<const void*>(weights.address), config.hidden_size,
-                    config.vocab_size, reinterpret_cast<float*>(logits.address));
+                    config.vocab_size, reinterpret_cast<float*>(logits.address), nullptr);
             } else {
                 STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(prefetch8_wave_q8_lm_head_kernel<Input, 1>),
                     dim3(config.vocab_size), dim3(32), 0, hip_execution_stream(),
                     reinterpret_cast<const Input*>(hidden.address),
                     reinterpret_cast<const void*>(weights.address), config.hidden_size,
-                    config.vocab_size, reinterpret_cast<float*>(logits.address));
+                    config.vocab_size, reinterpret_cast<float*>(logits.address), nullptr);
             }
             check_hip(hipGetLastError(), "HIP prefetch Q8 LM-head launch");
             return;
@@ -1174,6 +1175,7 @@ void launch_by_weight(
         return;
     STRIX_GGML_KINDS_K(STRIX_GGML_KIND_CASE) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
     throw std::logic_error(
         "unreachable LM-head weight kind");
@@ -1309,7 +1311,7 @@ PreparedLmHead prepare_lm_head(
     if (config.prefetch_q8_wave) {
         if (kind != WeightKind::q8_0)
             throw std::invalid_argument("prefetch LM head supports BF16/Q8_0 only");
-        q8_projection_organization::validate_views(config.hidden_size, config.vocab_size,
+        q8_weight_projection_organization::validate_views(config.hidden_size, config.vocab_size,
             {hidden.address, hidden.bytes}, {runtime_tensor.address, runtime_tensor.bytes},
             {logits.address, logits.bytes});
     }
@@ -1380,8 +1382,8 @@ std::string kernel_id(
         ".c" +
         std::to_string(
             request.request_concurrency) +
-        (config.wave8_q8_wave ? std::string(q8_projection_organization::lm_wave8_marker)
-            : config.prefetch_q8_wave ? std::string(q8_projection_organization::lm_prefetch_marker) : "") +
+        (config.wave8_q8_wave ? std::string(q8_weight_projection_organization::lm_wave8_marker)
+            : config.prefetch_q8_wave ? std::string(q8_weight_projection_organization::lm_prefetch_marker) : "") +
         (config.virtual_q8_wave ? ".virtual256.q8" : "");
 }
 
@@ -1608,8 +1610,8 @@ make_hip_lm_head_launcher(
     }
     validate_config(*config);
     if (config->prefetch_q8_wave ||
-        kernel_id_value.find(q8_projection_organization::lm_prefetch_marker) != std::string::npos ||
-        kernel_id_value.find(q8_projection_organization::lm_wave8_marker) != std::string::npos) {
+        kernel_id_value.find(q8_weight_projection_organization::lm_prefetch_marker) != std::string::npos ||
+        kernel_id_value.find(q8_weight_projection_organization::lm_wave8_marker) != std::string::npos) {
         ExecutionBindingRequest request;
         if (kernel_id_value != kernel_id(request, *config))
             throw std::invalid_argument("prefetch LM-head launcher requires its exact eager C1 kernel id");
@@ -1625,7 +1627,19 @@ make_hip_lm_head_launcher(
 }
 
 namespace {
-struct PreparedLmHeadRows { LmHeadRowsViews views{}; const void* weights = nullptr; };
+// Host table of every cohort row (up to lm_head_cohort_max_rows); views holds the first
+// lm_head_rows_views_max rows (windows of up to eight rows launch from it directly).
+struct PreparedLmHeadRows {
+    LmHeadRowsViews views{};
+    std::array<const std::uint16_t*, lm_head_cohort_max_rows> input{};
+    std::array<float*, lm_head_cohort_max_rows> output{};
+    const void* weights = nullptr;
+    LmHeadRowsViews piece(std::size_t first, unsigned n) const {
+        LmHeadRowsViews part{};
+        for (unsigned r = 0; r < n; ++r) { part.input[r] = input[first + r]; part.output[r] = output[first + r]; }
+        return part;
+    }
+};
 // Lean rows (config.rows_lean 1 or 2) stage every row's input in LDS next to its greedy slots.
 // Windows of up to four rows keep the unstaged rows kernel, which is faster there.
 bool lean_rows_admitted(const HipLmHeadLauncherConfig& config, std::size_t rows) {
@@ -1655,7 +1669,7 @@ void launch_lean_rows(std::uint32_t cols, std::size_t rows, const LmHeadRowsView
 PreparedLmHeadRows prepare_lm_head_rows(std::span<const ExecutionDispatchContext> rows,
     const HipLmHeadLauncherConfig& config) {
     if (rows.size() < 2U || rows.size() > lm_head_cohort_max_rows)
-        throw std::invalid_argument("known-window LM head supports two to eight rows (cohorts: up to 32)");
+        throw std::invalid_argument("known-window LM head supports two to eight rows (cohorts: up to 128)");
     validate_config(config);
     if (!config.prefetch_q8_wave || config.input != HipActivationStorage::bf16)
         throw std::invalid_argument("known-window LM head rows require the eager prefetch BF16/Q8_0 head");
@@ -1672,8 +1686,9 @@ PreparedLmHeadRows prepare_lm_head_rows(std::span<const ExecutionDispatchContext
             throw std::invalid_argument("known-window LM head rows must share one head tensor");
         tensor = &p.runtime_tensor;
         inputs[r] = p.hidden; outputs[r] = p.logits;
-        out.views.input[r] = reinterpret_cast<const std::uint16_t*>(p.hidden.address);
-        out.views.output[r] = reinterpret_cast<float*>(p.logits.address);
+        out.input[r] = reinterpret_cast<const std::uint16_t*>(p.hidden.address);
+        out.output[r] = reinterpret_cast<float*>(p.logits.address);
+        if (r < lm_head_rows_views_max) { out.views.input[r] = out.input[r]; out.views.output[r] = out.output[r]; }
     }
     const auto overlap = [](const ExecutionBufferAddress& a, const ExecutionBufferAddress& b) {
         return a.address < b.address + b.bytes && b.address < a.address + a.bytes;
@@ -1696,7 +1711,7 @@ void lm_head_known_window_rows_preflight(std::span<const ExecutionDispatchContex
 }
 
 bool lm_head_cohort_lean_enabled() {
-    static const bool cohort_lean = strix::envcfg::flag("STRIX_LM_HEAD_COHORT_LEAN", false);
+    static const bool cohort_lean = ::strix::qpf2k::flag("STRIX_LM_HEAD_COHORT_LEAN", false);
     return !qpf2k::suppressed(qpf2k::Item::cohort_lean) && cohort_lean;
 }
 
@@ -1721,20 +1736,18 @@ void lm_head_known_window_rows_launch(std::span<const ExecutionDispatchContext> 
         lean.rows_lean = config.rows_lean ? config.rows_lean : 2U;
         for (std::size_t first = 0; first < rows.size(); first += 8U) {
             const auto n = static_cast<unsigned>(std::min<std::size_t>(8U, rows.size() - first));
-            LmHeadRowsViews part{};
-            for (unsigned r = 0; r < n; ++r) { part.input[r] = p.views.input[first + r]; part.output[r] = p.views.output[first + r]; }
+            const auto part = p.piece(first, n);
             if (lean_rows_admitted(lean, n)) launch_lean_rows(lean.rows_lean, n, part, p.weights, h, v, nullptr, stream);
             else launch_lm_head_rows_up_to_16(n, part, p.weights, h, v, stream);
         }
         check_hip(hipGetLastError(), "known-window lean LM head cohort rows launch");
         return;
     }
-    // Cohorts of several sessions (9..32 rows): unstaged launches of at most 16 rows (per row the same DAG).
+    // Cohorts of several sessions (9..128 rows): launches of at most 16 rows in one pass (per row the same DAG).
     if (rows.size() > lm_head_window_max_rows) {
         for (std::size_t first = 0; first < rows.size(); first += 16U) {
             const auto n = static_cast<unsigned>(std::min<std::size_t>(16U, rows.size() - first));
-            LmHeadRowsViews part{};
-            for (unsigned r = 0; r < n; ++r) { part.input[r] = p.views.input[first + r]; part.output[r] = p.views.output[first + r]; }
+            const auto part = p.piece(first, n);
             launch_lm_head_rows_up_to_16(n, part, p.weights, h, v, stream);
         }
         check_hip(hipGetLastError(), "known-window LM head cohort rows launch");
@@ -1758,7 +1771,7 @@ void lm_head_known_window_rows_launch(std::span<const ExecutionDispatchContext> 
 // cover the head rows in order; anything else takes the separate launches.
 bool lm_head_rows_with_greedy_fused(std::span<const ExecutionDispatchContext> rows,
     const HipLmHeadLauncherConfig& config, std::span<const HipLmHeadGreedyRows> greedy) {
-    static const bool enabled = [] { const char* v = std::getenv("STRIX_LM_HEAD_FUSED_GREEDY"); return !v || v[0] != '0'; }();
+    static const bool enabled = [] { const char* v = ::strix::levers::raw("STRIX_LM_HEAD_FUSED_GREEDY"); return !v || v[0] != '0'; }();
     const auto h = config.hidden_size, v = config.vocab_size;
     // In-process A/B: STRIX_COHORT_AB_OFF=headgreedy.
     if (!enabled || known_window_cohort_feature_off("headgreedy") || rows.size() < 5U || rows.size() > lm_head_cohort_max_rows || lean_rows_admitted(config, rows.size())) return false;
@@ -1785,12 +1798,9 @@ bool lm_head_rows_with_greedy_fused(std::span<const ExecutionDispatchContext> ro
     check_hip(hipPeekAtLastError(), "known-window fused LM head rows stale launch error");
     for (std::size_t first = 0; first < rows.size(); first += piece) {
         const auto n = static_cast<unsigned>(std::min(piece, rows.size() - first));
-        LmHeadRowsViews part{};
+        const auto part = p.piece(first, n);
         LmHeadRowsRecords part_records{};
-        for (unsigned r = 0; r < n; ++r) {
-            part.input[r] = p.views.input[first + r]; part.output[r] = p.views.output[first + r];
-            part_records.row[r] = records[first + r];
-        }
+        for (unsigned r = 0; r < n; ++r) part_records.row[r] = records[first + r];
         launch_lm_head_rows_greedy_up_to_16(n, part, part_records, p.weights, h, v, stream);
     }
     check_hip(hipGetLastError(), "known-window fused LM head rows launch");
@@ -1908,13 +1918,13 @@ void enqueue_lm(Shape shape, Span input, Span weights, Span output, Kind kind, A
             dim3(launch.grid_x), dim3(launch.block_x), 0, stream,
             reinterpret_cast<const std::uint16_t*>(input.address),
             reinterpret_cast<const void*>(weights.address), shape.width, shape.outputs,
-            reinterpret_cast<float*>(output.address));
+            reinterpret_cast<float*>(output.address), nullptr);
     } else {
         STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(prefetch8_wave_q8_lm_head_kernel<std::uint16_t, 8>),
             dim3(launch.grid_x), dim3(launch.block_x), 0, stream,
             reinterpret_cast<const std::uint16_t*>(input.address),
             reinterpret_cast<const void*>(weights.address), shape.width, shape.outputs,
-            reinterpret_cast<float*>(output.address));
+            reinterpret_cast<float*>(output.address), nullptr);
     }
     check_hip(hipGetLastError(), "LM wave8 diagnostic launch");
 }
@@ -1957,7 +1967,7 @@ void preflight_hip_mtp_lm_head(const MtpNativeContext& c) {
     auto out=mtp_native::buffer(c,HipMtpBuffer::logits,mtp_native::product(v,4));
     mtp_native::disjoint({input,out,{t.runtime->address,t.runtime->bytes,t.runtime->allocation_generation}});
     if(recipe==HipMtpLmHeadRecipe::prefetch8_wave8_q8)
-        q8_projection_organization::validate_views(static_cast<std::uint32_t>(h),static_cast<std::uint32_t>(v),
+        q8_weight_projection_organization::validate_views(static_cast<std::uint32_t>(h),static_cast<std::uint32_t>(v),
             {input.address,input.bytes},{t.runtime->address,t.runtime->bytes},{out.address,out.bytes});
 }
 void launch_hip_mtp_lm_head(const MtpNativeContext& c,void* stream) {
@@ -1977,7 +1987,7 @@ void launch_hip_mtp_lm_head(const MtpNativeContext& c,void* stream) {
             reinterpret_cast<const std::uint16_t*>(c.resources->view(HipMtpBuffer::hidden0).address),
             reinterpret_cast<const void*>(c.tensors->lm_head.runtime->address),
             static_cast<std::uint32_t>(c.model->hidden_size),outputs,
-            reinterpret_cast<float*>(c.resources->view(HipMtpBuffer::logits).address));
+            reinterpret_cast<float*>(c.resources->view(HipMtpBuffer::logits).address),nullptr);
         check_hip(hipGetLastError(),"MTP prefetch8 wave8 LM head launch");
         return;
     }
@@ -2001,22 +2011,51 @@ void launch_hip_mtp_lm_head(const MtpNativeContext& c,void* stream) {
 #define STRIX_GGML_KIND_CASE(KIND, type) case WeightKind::KIND:launch.template operator()<WeightKind::KIND>();break;
     STRIX_GGML_KINDS_K(STRIX_GGML_KIND_CASE) STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
     check_hip(hipGetLastError(),"MTP native LM head launch");
 }
 void launch_hip_q8_head_rows(const std::uint16_t* hidden,const void* q8_rows,std::uint32_t hidden_size,
-    std::uint32_t rows,float* logits,void* stream) {
+    std::uint32_t rows,float* logits,void* stream,const std::uint32_t* halt) {
     if(!hidden || !q8_rows || !logits || !stream || !rows || !hidden_size || hidden_size%32U || hidden_size>10240U ||
        reinterpret_cast<std::uintptr_t>(q8_rows)%2U)
         throw std::invalid_argument("Q8 draft head rows geometry/views invalid");
-    if(launch_compact_head_r1(hidden,q8_rows,hidden_size,rows,logits,reinterpret_cast<hipStream_t>(stream))) {
+    if(launch_compact_head_r1(hidden,q8_rows,hidden_size,rows,logits,reinterpret_cast<hipStream_t>(stream),halt)) {
         check_hip(hipGetLastError(),"Q6P32 draft head rows launch");
         return;
     }
     STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(prefetch8_wave_q8_lm_head_kernel<std::uint16_t,8>),
         dim3(rows/8U+static_cast<std::uint32_t>(rows%8U!=0U)),dim3(256U),0,reinterpret_cast<hipStream_t>(stream),
-        hidden,q8_rows,hidden_size,rows,logits);
+        hidden,q8_rows,hidden_size,rows,logits,halt);
     check_hip(hipGetLastError(),"Q8 draft head rows launch");
+}
+bool launch_hip_q8_head_rows_shared(std::span<const std::uint16_t* const> hidden,std::span<float* const> logits,
+    const void* q8_rows,std::uint32_t hidden_size,std::uint32_t rows,void* stream) {
+    if(hidden.empty() || hidden.size()>8U || logits.size()!=hidden.size() || !q8_rows || !stream || !rows || !hidden_size ||
+       hidden_size%32U || hidden_size>10240U || reinterpret_cast<std::uintptr_t>(q8_rows)%2U)
+        throw std::invalid_argument("Q8 draft head shared rows geometry/views invalid");
+    const auto s=reinterpret_cast<hipStream_t>(stream);
+    // The one-row form runs a registered compact copy (IU4 / Q6P32) of these rows when one exists; then each
+    // member keeps that form (the caller runs launch_hip_q8_head_rows per member).
+    if(q6p::iu4::find_q4_g64(q8_rows,rows,hidden_size) || q6_head(q8_rows,hidden_size,rows)) return false;
+    LmHeadRowsViews views{};
+    for(std::size_t r=0;r<hidden.size();++r) {
+        // The staged rows forms read each input as 16-byte words.
+        if(!hidden[r] || !logits[r] || reinterpret_cast<std::uintptr_t>(hidden[r])%16U) return false;
+        views.input[r]=hidden[r];views.output[r]=logits[r];
+    }
+    for(const auto* h:hidden) lowbit_iu4::tap_input(q8_rows,h,hidden_size,true,s);
+    // Plain Q8_0 rows: lm_head_rows_body repeats prefetch8_wave_q8_lm_head_kernel's R1 leaf, lane tree and local
+    // tree per input, so every member's logits are the one-row launch's bits; each row's blocks are read once.
+    const auto run=[&]<unsigned N>() {launch_lm_head_rows_format<N,false>(views,q8_rows,hidden_size,rows,s);};
+    switch(hidden.size()) {
+    case 1:run.template operator()<1>();break;case 2:run.template operator()<2>();break;
+    case 3:run.template operator()<3>();break;case 4:run.template operator()<4>();break;
+    case 5:run.template operator()<5>();break;case 6:run.template operator()<6>();break;
+    case 7:run.template operator()<7>();break;default:run.template operator()<8>();break;
+    }
+    check_hip(hipGetLastError(),"Q8 draft head shared rows launch");
+    return true;
 }
 
 }  // namespace strix

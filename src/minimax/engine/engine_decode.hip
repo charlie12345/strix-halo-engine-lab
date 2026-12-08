@@ -1,4 +1,5 @@
 #include "engine_impl.hpp"
+#include "strix/pair/tp_binding.hpp"
 
 namespace strix::minimax::engine {
 
@@ -62,7 +63,8 @@ void Engine::Impl::post_view(std::size_t n, const strix::minimax::pfx::Exchanger
     }
     moe::hip::PostExchangeView pv{static_cast<std::uint32_t>(n), h, opt.rank == 0 ? local : peer, opt.rank == 0 ? peer : local,
                                   norm_w, hn, router_w, bias, ids_d, wts4_d};
-    pv.half_parts = pf_half();
+    pv.block_bits = pf_packed() ? strix::xport::exchange_block_bits(pf_fmt) : 0;
+    pv.half_parts = pf_packed() && pv.block_bits == 0;
     pv.bf16_parts = pv.half_parts && pf_fmt == strix::xport::ExchangeFormat::bf16;
     enqueue_post(pv, nullptr);
     if (pf_active) pf->retire();  // the only consumer of both slots is enqueued
@@ -71,7 +73,7 @@ void Engine::Impl::post_view(std::size_t n, const strix::minimax::pfx::Exchanger
 void Engine::Impl::exchange_post(std::size_t n, std::uint32_t layer, std::uint32_t which, const float* local, const float* norm_w,
                    const float* router_w, const float* bias) {
     mark();
-    const std::size_t bytes = pf_half() ? strix::xport::exchange_payload_bytes(pf_fmt, n, kHidden)
+    const std::size_t bytes = pf_packed() ? strix::xport::exchange_payload_bytes(pf_fmt, n, kHidden)
                                         : strix::minimax::pfx::PrefillTraits::payload_bytes(n, kHidden);
     if (pf_active) {  // prefill module: the copy kernel (or a publish kernel after an in-place producer), then the RX wait
         // STRIX_MM_PF_TIMELINE: the send span (copy / publish), then the post span; the stream gap before the post
@@ -81,7 +83,7 @@ void Engine::Impl::exchange_post(std::size_t n, std::uint32_t layer, std::uint32
         strix::minimax::pfx::Tag pf_tag{which + 1, layer, calls, pf_slab_bytes(n)};
         if (tl) pf_tag.timing = tl->slab_message(pf->sent() + 1, bytes, pf_tag.slab_bytes);
         // A slab tag makes Route::wait() take recv_slabs() + wait_slab(0); post_view() waits for the later slabs.
-        const auto pf_post_ticket = pf_half() ? pf_route.post_pack_half(local, n * kHidden, pf_tag, pf_fmt)
+        const auto pf_post_ticket = pf_packed() ? pf_route.post_packed(local, n * kHidden, pf_tag, pf_fmt)
                                               : pf_route.post(local, bytes, pf_tag);
         if (tl) tl->mark("exchange-send", false);
         const auto x = pf_route.wait(pf_post_ticket);
@@ -189,6 +191,8 @@ void Engine::Impl::layers_forward(std::size_t n, std::span<const Row> rows, std:
 
 // Layers [L0, L1) of the call; L0 > 0 resumes a prefill chunk paused after layer L0 - 1 (h / hn hold its rows).
 void Engine::Impl::layers_range(std::size_t n, std::span<const Row> rows, std::uint32_t slot, std::uint64_t pos0, unsigned L0, unsigned L1) {
+    if (L0 < resident.layer_begin || L1 > resident.layer_end)
+        throw std::logic_error("MiniMax layer range exceeds resident weights");
     mark();
     if (rows.empty() && attn_prefill_fused) prefill_table(slot);
     if (L0 == 0) {
@@ -651,6 +655,26 @@ void Engine::Impl::stage_ffn_impl(unsigned L, std::size_t n, float* out, const m
             f32_jobs_used = 0;
             lap(prof.route_host);
             f32_moe(y, n, out);
+        } else if (w4a4 && moe_opt && !f32 && prefill_i4 == nullptr && fakeq_a4 == mmoe::PrefillFakeq::off && n > 8 && w4a4_layer(L)) {
+            // STRIX_MOE_EXPERT_GEMM=w4a4: routed + shared experts on the rotated W4A4 body, the model's combine order (ascending id,
+            // fma, + shared). The incumbent prefill call cannot run the shared expert alone (its planner always plans the four
+            // routed pairs of a row), so the shared expert is a one-expert bank of the same body, as in the FAST_I4 chain.
+            namespace er = strix::moe_core::exl3_rot;
+            auto& st = w4a4_state;
+            if (!st.pass.ready()) hip_ok(st.pass.create(opt.max_rows, kExpertLocal), "w4a4 buffers");
+            const auto w4a4_layer_of = [&](std::map<unsigned, er::Layer>& cached, const mmoe::ExpertSlices* slices, unsigned experts_n) -> const er::Layer& {
+                auto it = cached.find(L);
+                if (it == cached.end()) {
+                    er::Layer l;
+                    hip_ok(er::build_layer(l, slices, experts_n, kHidden, kExpertLocal, w4a4_weight_rule(), nullptr), "w4a4 layer steps");
+                    it = cached.emplace(L, l).first;
+                }
+                return it->second;
+            };
+            hip_ok(st.pass.run(w4a4_layer_of(st.routed, y.experts_raw.data(), kExperts), w4a4_layer_of(st.shared, &y.shared_raw, 1U), route_d,
+                               static_cast<unsigned>(n), strix::moe_core::routed_iu4a4::F32Rows{hn, kHidden}, W4a4Swiglu{}, nullptr, 0U, out,
+                               nullptr),
+                   "w4a4 routed pass");
         } else if (moe_opt && !pf_table_stats && (prefill_i4 == nullptr || (i4_scope == fast_i4::Scope::all && i4_chain)) && mmoe::prefill_moe_device_plan(static_cast<std::uint32_t>(n))) {
             // prefill, device plan (default): routes stay on the device, the shared moe_core planner builds the
             // tables on the stream; no host sync per MoE layer. Same bits as the host plan below
@@ -760,7 +784,7 @@ void Engine::Impl::stage_ffn_impl(unsigned L, std::size_t n, float* out, const m
 // One grouped small-M SP4 launch over `count` projections of the same input (<= 8 rows, FP16 group-scale form).
 void Engine::Impl::sp4_launch(const float* x, unsigned width, unsigned rows, std::span<const strix::core::ResidentRowProjection> pr,
                 hipStream_t stream) {
-    const auto st = strix::core::enqueue_resident_q8_projections<4>(x, width, rows, pr, stream,
+    const auto st = strix::core::enqueue_resident_q8_weight_projections<4>(x, width, rows, pr, stream,
                                                                     strix::core::LowBitArithmetic::f16_group_scale);
     if (st != hipSuccess) throw std::runtime_error("decode sp4: launch refused (geometry or alignment)");
 }
@@ -870,18 +894,26 @@ void Engine::Impl::update_step_tables(std::span<const Row> rows) {
             tab_valid = true;
         }
     } else {
-        // Tile the incumbent operators without splitting a causal slot window.
-        std::vector<strix::session::SlotRows> windows;
-        windows.reserve(std::min<std::size_t>(n, opt.slots));
-        for (const auto& row : rows) {
-            if (windows.empty() || windows.back().slot != row.slot) windows.push_back({row.slot, 0U});
-            ++windows.back().rows;
+        // A single causal window can use successive tiles. Attention writes each tile's KV before the next tile reads it.
+        // Multi-slot passes keep their existing slot boundaries.
+        if (opt.slots == 1U) {
+            for (std::size_t offset = 0; offset < n; offset += kMaxStepRows) {
+                const auto count = std::min<std::size_t>(kMaxStepRows, n - offset);
+                decode_tiles.push_back({offset, count, route::step_layout(rows.subspan(offset, count))});
+            }
+        } else {
+            std::vector<strix::session::SlotRows> windows;
+            windows.reserve(std::min<std::size_t>(n, opt.slots));
+            for (const auto& row : rows) {
+                if (windows.empty() || windows.back().slot != row.slot) windows.push_back({row.slot, 0U});
+                ++windows.back().rows;
+            }
+            if (windows.size() > opt.slots) throw std::invalid_argument("MiniMax wide step requires grouped slot rows");
+            strix::serve::for_each_slot_pass(windows, kMaxStepRows, [&](std::size_t, std::size_t,
+                                                                       std::size_t offset, std::size_t count) {
+                decode_tiles.push_back({offset, count, route::step_layout(rows.subspan(offset, count))});
+            });
         }
-        if (windows.size() > opt.slots) throw std::invalid_argument("MiniMax wide step requires grouped slot rows");
-        strix::serve::for_each_slot_pass(windows, kMaxStepRows, [&](std::size_t, std::size_t,
-                                                                   std::size_t offset, std::size_t count) {
-            decode_tiles.push_back({offset, count, route::step_layout(rows.subspan(offset, count))});
-        });
         if (decode_tiles.size() > decode_table_tiles()) throw std::logic_error("MiniMax decode tiles exceed table capacity");
         if (!attn_fused) return;
         tab_valid = false;
@@ -914,10 +946,15 @@ void Engine::Impl::upload_step_tables(std::size_t tiles) {
     hip_ok(hipEventRecord(tab_free, nullptr), "cache table event");
 }
 
-std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows) {
+std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows, const pair::TpBinding* stage, std::span<float> seam) {
     if (parked.open && !child_bank) throw std::logic_error("step: parked bank must remain frozen");
     const std::size_t n = rows.size();
     if (n == 0 || n > opt.step_rows) throw std::invalid_argument("step: target row capacity");
+    pair::check_tp_step(stage, resident, n, 2U * kHidden, seam.size());
+    if (stage) {
+        no_task("grouped step");
+        if (tracing() || taps_on) throw std::invalid_argument("grouped step needs tracing and draft taps off");
+    }
     if (n > kMaxStepRows && (!linears_opt || !moe_opt || strix::moe_core::route_tap_active()))
         throw std::invalid_argument("MiniMax wide step requires the packed decode bodies");
     std::vector<std::uint32_t> toks(n);
@@ -944,7 +981,7 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows) {
         }
     } tile_owner{*this};
     update_step_tables(rows);
-    const bool ahead = n <= kMaxStepRows && use_xfer() && xf->options().run_ahead_jobs != 0U && moe_opt && !pf_active &&
+    const bool ahead = !stage && n <= kMaxStepRows && use_xfer() && xf->options().run_ahead_jobs != 0U && moe_opt && !pf_active &&
                        !profiling && !tracing() && !mom_on && !strix::moe_core::route_tap_active();
     auto enqueue_embed = [&] { embed_rows(toks.data(), n, ahead); };
     auto enqueue_layers = [&] { layers_forward(n, rows, 0, 0, kLayers); };
@@ -954,7 +991,27 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows) {
         mx::argmax_exchange(*xf, logits, static_cast<unsigned>(n), static_cast<unsigned>(vn), static_cast<unsigned>(vn),
                             opt.rank == 0 ? 0U : static_cast<std::uint32_t>(kVocabPad), calls, out_ids_d);
     };
-    if (ahead) {
+    if (stage) {
+        if (stage->layer_begin == 0U) {
+            enqueue_embed();
+        } else {
+            const auto residual = seam.first(n * kHidden);
+            const auto normalized = seam.subspan(residual.size());
+            hip_ok(hipMemcpy(h, residual.data(), residual.size_bytes(), hipMemcpyHostToDevice), "grouped residual in");
+            hip_ok(hipMemcpy(hn, normalized.data(), normalized.size_bytes(), hipMemcpyHostToDevice), "grouped norm in");
+        }
+        layers_range(n, rows, 0, 0, stage->layer_begin, stage->layer_end);
+        if (!stage->head) {
+            const auto residual = seam.first(n * kHidden);
+            const auto normalized = seam.subspan(residual.size());
+            hip_ok(hipMemcpy(residual.data(), h, residual.size_bytes(), hipMemcpyDeviceToHost), "grouped residual out");
+            hip_ok(hipMemcpy(normalized.data(), hn, normalized.size_bytes(), hipMemcpyDeviceToHost), "grouped norm out");
+            if (use_xfer()) xf->drain();
+            ++calls;
+            ++prof.calls;
+            return {};
+        }
+    } else if (ahead) {
         // Retire host staging before handing the launch array to its worker.
         hip_ok(hipEventSynchronize(tok_free), "token staging free");
         const bool first = !run_ahead;
@@ -984,6 +1041,10 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows) {
     ++calls;
     ++prof.calls;
     return out;
+}
+
+std::vector<std::uint32_t> Engine::step_group(std::span<const Row> rows, const pair::TpBinding& stage, std::span<float> seam) {
+    return impl_->step(rows, &stage, seam);
 }
 
 std::vector<float> Engine::Impl::gate_residual(std::span<const std::uint32_t> toks, unsigned n_layers) {

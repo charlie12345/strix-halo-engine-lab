@@ -45,7 +45,7 @@ std::vector<float> reference(const Case& c) {
 }
 
 // Host statement of the kernel's schedule for one lane (one feature): same staging, buffers, loads and masking.
-std::vector<float> staged(const Case& c, std::uint32_t depth) {
+std::vector<float> staged(const Case& c, std::uint32_t depth, bool pack = false) {
     const std::uint32_t items = sv::stage_items(c.heads, depth);
     std::vector<std::uint32_t> index_lds(2U * depth, 0xFFFFFFFFU), pending(items);
     std::vector<float> probability_lds(2U * c.heads * depth, NAN);
@@ -69,12 +69,20 @@ std::vector<float> staged(const Case& c, std::uint32_t depth) {
         }
     };
     const auto load_values = [&](std::uint32_t r, std::uint32_t b) {
-        for (std::uint32_t i = 0; i < depth; ++i) raw[r * depth + i] = c.value[index_lds[b * depth + i]];
+        if (pack) {  // trait Pack: offsets 2i and 2i + 1 in word i (even offset low)
+            for (std::uint32_t i = 0; i < depth / 2U; ++i)
+                raw[r * depth + i] = sv::pack_pair(c.value[index_lds[b * depth + 2U * i]], c.value[index_lds[b * depth + 2U * i + 1U]]);
+        } else
+            for (std::uint32_t i = 0; i < depth; ++i) raw[r * depth + i] = c.value[index_lds[b * depth + i]];
     };
     std::vector<float> sum(c.heads, 0.0F);
     const auto accumulate = [&](std::uint32_t r, std::uint32_t b, std::uint32_t first) {
         for (std::uint32_t i = 0; i < depth; ++i) {
-            const float v = bf16_to_float(static_cast<std::uint16_t>(raw[r * depth + i]));
+            float v;
+            if (pack) {
+                const auto bits = sv::unpack_bits(raw[r * depth + i / 2U], i);
+                std::memcpy(&v, &bits, sizeof v);
+            } else v = bf16_to_float(static_cast<std::uint16_t>(raw[r * depth + i]));
             const bool on = sv::active(first, i, c.count);
             for (std::uint32_t h = 0; h < c.heads; ++h) {
                 const float product_sum = std::fma(probability_lds[(b * c.heads + h) * depth + i], v, sum[h]);
@@ -132,11 +140,12 @@ int main() {
             c.count = count;
             for (auto& s : c.selected) s = static_cast<std::uint32_t>(rng() % tokens);
             const auto want = reference(c);
-            for (const std::uint32_t depth : {16U, 32U, 64U}) {
-                const auto got = staged(c, depth);
+            for (const std::uint32_t depth : {16U, 32U, 64U, 128U})
+            for (const bool pack : {false, true}) {
+                const auto got = staged(c, depth, pack);
                 for (std::uint32_t h = 0; h < heads; ++h)
                     if (float_bits(got[h]) != float_bits(want[h])) {
-                        std::fprintf(stderr, "FAIL heads %u count %u depth %u head %u: %08x != %08x\n", heads, count, depth, h,
+                        std::fprintf(stderr, "FAIL heads %u count %u depth %u/pack %d head %u: %08x != %08x\n", heads, count, depth, static_cast<int>(pack), h,
                             float_bits(got[h]), float_bits(want[h]));
                         return 1;
                     }
@@ -149,7 +158,16 @@ int main() {
         std::fprintf(stderr, "FAIL schedule constants\n");
         return 1;
     }
-    std::printf("staged value chain: %llu (heads, count, depth) cases bit-identical to the ascending fma chain\n",
+    for (std::uint32_t even = 0; even <= 0xFFFFU; even += 0x0101U)
+        for (std::uint32_t odd = 0; odd <= 0xFFFFU; ++odd) {
+            const auto word = sv::pack_pair(static_cast<std::uint16_t>(even), static_cast<std::uint16_t>(odd));
+            if (sv::unpack_bits(word, 0U) != even << 16U || sv::unpack_bits(word, 1U) != odd << 16U ||
+                sv::unpack_bits(word, 6U) != even << 16U || sv::unpack_bits(word, 63U) != odd << 16U) {
+                std::fprintf(stderr, "FAIL packed pair %04x %04x\n", even, odd);
+                return 1;
+            }
+        }
+    std::printf("staged value chain: %llu (heads, count, depth, pack) cases bit-identical to the ascending fma chain\n",
         static_cast<unsigned long long>(checked));
     return 0;
 }

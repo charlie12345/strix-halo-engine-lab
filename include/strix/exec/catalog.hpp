@@ -11,6 +11,11 @@
 #include <span>
 #include <string_view>
 
+namespace strix {
+struct ExecutionKernelBinding;
+struct ExecutionLauncher;
+}
+
 namespace strix::device {
 
 struct Capabilities;
@@ -95,8 +100,10 @@ struct EntryLaunch {
     using Enqueue = int (*)(void* binding, void* stream);
     Enqueue enqueue = nullptr;
     void* binding = nullptr;
+    // Serial HIP operators use the validated execution context rather than a bare stream.
+    const ExecutionLauncher* serial = nullptr;
 
-    explicit operator bool() const noexcept { return enqueue != nullptr; }
+    explicit operator bool() const noexcept { return enqueue != nullptr || serial != nullptr; }
 };
 
 // The backend resolves the typed call and arena addresses at bind time. The
@@ -151,5 +158,10 @@ private:
     };
     std::map<KernelKey, const KernelEntry*, Less> entries_;
 };
+
+// Bind one step of the compiled serial schedule to a typed HIP launcher. The
+// native launcher data is retained by the existing model/runtime owner.
+[[nodiscard]] const ExecutionLauncher* bind_hip_serial_stage(
+    const ExecutionKernelBinding& step, std::uint32_t rows, const ExecutionLauncher* launcher);
 
 } // namespace strix::exec

@@ -174,7 +174,7 @@ inline constexpr std::uint32_t kPreparedFlashBiasAheadMinWindow = 256;
            p.window <= p.relative_extent;
 }
 
-// The shared launcher defaults to the incumbent. STRIX_CUDA_FLASH_BIAS_AHEAD=1 opts in on eligible shapes.
+// Enabled on eligible shapes by default. STRIX_CUDA_FLASH_BIAS_AHEAD=0 restores the incumbent schedule.
 [[nodiscard]] bool use_prepared_flash_bias_ahead(const PreparedBf16Flash& p);
 
 // Cache append for the prepared slot-major layout. K/V inputs are contiguous

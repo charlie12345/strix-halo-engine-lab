@@ -183,6 +183,7 @@ public:
     [[nodiscard]] exec::StepBlock* cohort_block() { return cohort_graphs_.block(); }
     void set_cohort_step_graphs(bool enabled) noexcept { cohort_step_graphs_ = enabled; }
     [[nodiscard]] bool cohort_step_graphs() const noexcept { return cohort_step_graphs_; }
+    [[nodiscard]] bool decode_overlap_bound() const noexcept { return decode_overlap_ != nullptr; }
     [[nodiscard]] bool cohort_lanes_active() const noexcept { return cohort_lanes_.has_value(); }
     [[nodiscard]] bool cohort_capturing() const noexcept {
         return speculative_round_lanes_ || cohort_graphs_.capturing() ||
@@ -217,7 +218,8 @@ public:
     }
 
 #if defined(__HIPCC__)
-    [[nodiscard]] bool admits_eager_lanes() const { return model_.host_taps_off(); }
+    // Eager lanes run one router call over the cohort rows: a statistics-only route tap keeps them (lane_taps_off).
+    [[nodiscard]] bool admits_eager_lanes() const { return model_.lane_taps_off(); }
 
     template <class Work>
     void run_eager_lanes(const exec::StepBlock& block, const ResidentCohortLanes& lanes, Work&& work) {

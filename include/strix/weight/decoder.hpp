@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/weight/decoder_format.hpp"
 #include "strix/weight/formats/exl3_transport.hpp"
 
 #include "strix/weight/types.hpp"
@@ -83,15 +84,6 @@ enum class ScaleLayout : std::uint8_t {
     token_head_f32,             // F32 per token, KV head and K/V half.
 };
 
-enum class DecoderFormat : std::uint8_t {
-    f32, f16, bf16,
-    q8_0, q4_0, q5_0, q5_1, q3_k, q4_k, q5_k, q6_k,
-    iq2_s, iq3_xxs, iq3_s, iq4_nl, iq4_xs, q2_0, iq2_xxs, q2_k, mxfp4,
-    fp8_block, nvfp4, mxfp8, exl3, exl3_transport,
-    iu4_g64, q6p32, cb4, u5, u6, int8_channel, w4a8_grouped,
-    kv_e4m3, kv_int8, count,
-};
-
 struct DecoderFormatInfo {
     FormatId id;
     unsigned block_elements;
@@ -170,8 +162,11 @@ inline constexpr DecoderFormatInfo kDecoderFormats[] = {
 
 static_assert(sizeof(kDecoderFormats) / sizeof(*kDecoderFormats) == static_cast<unsigned>(DecoderFormat::count));
 
+inline constexpr DecoderFormatInfo kNoDecoder{};
+
 constexpr const DecoderFormatInfo& decoder_format(DecoderFormat format) noexcept {
-    return kDecoderFormats[static_cast<unsigned>(format)];
+    const auto index = static_cast<unsigned>(format);
+    return index < sizeof(kDecoderFormats) / sizeof(*kDecoderFormats) ? kDecoderFormats[index] : kNoDecoder;
 }
 
 constexpr const DecoderFormatInfo* find_decoder_format(FormatId id) noexcept {

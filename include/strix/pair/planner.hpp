@@ -15,8 +15,11 @@
 //     pass append its residual with split::with_measured_single before calling plan() (no second formula here);
 //   - memory fit: Request::resident_bytes larger than a unit's known memory refuses the single form on that unit
 //     ("does not fit"); a pair-only model then has no single bar and the fastest admissible two-unit form wins;
-//   - a GAIN BAR: a multi-device form is admissible only if ms x (1 + uncertainty) < single x (1 - margin);
+//   - a multi-device form must beat one device after adding its cost uncertainty;
 //   - a reason string on every refusal and one receipt line with counts and bytes, so prediction and measurement compare.
+// More than two units (Request::units, line order): the tensor form runs over all of them, a join costing as many
+// exchanges in series as the declared links allow (a mesh, a ring or a line; the slowest used link prices every trip),
+// and the layers form takes the fastest line of 2 .. N stages. Two units keep every number, hash and line.
 // Prints only: callers still choose their form (an engine binds the chosen form in its own change, with its measurement).
 // Host test: tests/pair_planner_tests.cpp.
 // Home: shared (host shared). Bound by: the qwen35 dense HIP tensor-parallel decode placement (measured trip + measured
@@ -59,7 +62,6 @@ struct Costs {
     std::array<double, 3> segment_gap_us{};
     std::array<bool, 3> gap_measured{};
     GatherRoute route = GatherRoute::staged;
-    double margin = 0.05;           // gain bar: a multi-device form must beat the best single by this fraction
     bool allow_fast = false;        // admit bit-changing joins (reduce); FAST profile only
 };
 
@@ -76,6 +78,11 @@ struct Request {
     overlap::Acceptance acceptance{};   // fresh windows (drafted after the true ids and hidden rows)
     overlap::Acceptance speculative{};  // windows drafted on the guess; empty = same as fresh (ids-only drafter)
     bool forced = false; Form force = Form::single;   // override: still printed with its prediction
+    // More than two units, in line order (empty: the pair a, b; the first two entries then replace a and b). The tensor
+    // form runs over all of them when that is admissible and faster than over the first two, the layers form over the
+    // best prefix of the line (2 .. all), the overlapped windows over the first two. Two units never read these fields.
+    std::vector<std::uint32_t> units{};
+    bool links_concurrent = false;  // every unit drives all of its links at the same time (one cable and stream set per peer)
 };
 
 struct Candidate {
@@ -85,6 +92,7 @@ struct Candidate {
     std::string reason;             // always set when !admissible; notes (priced class) when admissible
     std::vector<std::uint32_t> units;
     std::uint32_t cut = 0;          // layers forms: first layer of the second stage
+    std::vector<std::uint32_t> cuts{}; // layers over more than two units: first layer of stage 1, 2, ... (cuts[0] == cut)
     double ms = std::numeric_limits<double>::infinity();   // whole request (prefill) / per pass or window (decode)
     double compute_ms = 0.0, link_ms = 0.0, gap_ms = 0.0;
     std::uint32_t trips = 0;
@@ -101,7 +109,6 @@ struct Plan {
     Regime regime = Regime::decode_plain;
     std::uint32_t rows = 0, windows = 0;
     std::uint64_t device_hash = 0;
-    double margin = 0.0;
 };
 
 namespace detail {
@@ -146,12 +153,12 @@ inline double bytes_of(const split::Estimate& e, const tp::TripCost& c, std::uin
     if (c.bytes_per_ms <= 0.0) return 0.0;
     return std::max(0.0, e.link_ms - c.latency_ms * double(e.trips) * double(passes)) * c.bytes_per_ms;
 }
-inline void gain_bar(Candidate& c, double single_ms, double margin) {
+inline void require_gain(Candidate& c, double single_ms) {
     if (!c.admissible) return;
-    if (DeviceGain{single_ms, c.ms, c.ms * c.uncertainty}.clears(margin)) return;
+    if (DeviceGain{single_ms, c.ms, c.ms * c.uncertainty}.clears()) return;
     c.admissible = false;
     c.reason = "refused: " + fmt("%.1f", c.ms) + " ms" + (c.uncertainty > 0.0 ? fmt(" (+%.0f %% uncertainty)", 100.0 * c.uncertainty) : "") +
-               " vs single " + fmt("%.1f", single_ms) + " ms (gain bar " + fmt("%.0f", 100.0 * margin) + " %; " +
+               " vs single " + fmt("%.1f", single_ms) + " ms (" +
                std::to_string(c.trips) + " trips, link " + fmt("%.1f", c.link_ms) + " ms, gap " + fmt("%.1f", c.gap_ms) + " ms)" +
                (c.reason.empty() ? "" : "; " + c.reason);
 }
@@ -166,20 +173,25 @@ inline std::string make_line(const Plan& p, Regime regime, const device::Set& se
     const auto& c = p.chosen;
     std::string units;
     for (const auto u : c.units) units += (units.empty() ? "" : ",") + set.units.at(u).id;
+    std::string more_cuts;   // a line of more than two stages names every cut (a pair line is unchanged)
+    for (std::size_t i = 0; c.cuts.size() > 1U && i < c.cuts.size(); ++i) more_cuts += (i ? "," : " cuts=") + std::to_string(c.cuts[i]);
     char hash[24];
     std::snprintf(hash, sizeof hash, "%016llx", static_cast<unsigned long long>(p.hash));
     return std::string("plan: regime=") + regime_name(regime) + " form=" + form_name(c.form) + " units=" + units +
            " exact=" + (c.exact ? "E0" : "FAST") + detail::fmt(" pred_ms=%.1f", c.ms) + detail::fmt(" single_ms=%.1f", p.single_ms) +
            detail::fmt(" ratio=%.2f", std::isfinite(p.single_ms) && c.ms > 0.0 ? p.single_ms / c.ms : 0.0) +
            detail::fmt(" compute_ms=%.1f", c.compute_ms) + detail::fmt(" link_ms=%.1f", c.link_ms) + detail::fmt(" gap_ms=%.1f", c.gap_ms) +
-           " trips=" + std::to_string(c.trips) + detail::fmt(" link_bytes=%.0f", c.link_bytes) +
+           " trips=" + std::to_string(c.trips) + detail::fmt(" link_bytes=%.0f", c.link_bytes) + more_cuts +
            (c.form == Form::tensor ? std::string(" route=") + (route == GatherRoute::staged ? "staged" : route == GatherRoute::device_direct ? "device_direct" : "channel") : "") +
            " hash=" + hash + (c.reason.empty() ? "" : " note=\"" + c.reason + "\"");
 }
 }  // namespace detail
 
 // Every form for this request over the units of `costs.set`; the fastest admissible wins, ties keep the simpler form.
-[[nodiscard]] inline Plan plan(std::span<const split::Stage> model, const Costs& costs, const Request& q) {
+[[nodiscard]] inline Plan plan(std::span<const split::Stage> model, const Costs& costs, const Request& request) {
+    Request q = request;
+    if (q.units.size() >= 2U) { q.a = q.units[0]; q.b = q.units[1]; }
+    else if (!q.units.empty()) throw std::invalid_argument("planner: a unit list needs at least two units");
     if (costs.set == nullptr || costs.set->units.empty()) throw std::invalid_argument("planner: no device set");
     if (model.empty()) throw std::invalid_argument("planner: empty model description");
     const auto& set = *costs.set;
@@ -192,7 +204,6 @@ inline std::string make_line(const Plan& p, Regime regime, const device::Set& se
     out.rows = pass.rows;
     out.windows = pass.windows;
     out.device_hash = device::digest(set);
-    out.margin = costs.margin;
     out.all.resize(6);
     for (std::size_t f = 0; f < out.all.size(); ++f) out.all[f].form = static_cast<Form>(f);
 
@@ -280,6 +291,127 @@ inline std::string make_line(const Plan& p, Regime regime, const device::Set& se
         }
     }
 
+    // More than two units: the tensor form over all of them and the layers form over a longer line.
+    if (q.units.size() > 2U) {
+        const auto& units = q.units;
+        const std::size_t n = units.size();
+        std::string many_reason;
+        std::vector<double> all_rates;
+        for (std::size_t i = 0; i < n && many_reason.empty(); ++i) {
+            if (units[i] >= set.units.size() || std::count(units.begin(), units.end(), units[i]) != 1) many_reason = "units not in the set or repeated";
+            else if (set.units[units[i]].read_bytes_per_ms <= 0.0) many_reason = "needs nodes." + set.units[units[i]].id + ".memory_gbytes_ps";
+            else all_rates.push_back(set.units[units[i]].read_bytes_per_ms);
+        }
+        std::size_t line = 0;   // boundaries of the line that have a link, from unit 0
+        bool mesh = many_reason.empty();
+        if (many_reason.empty()) {
+            while (line + 1U < n && set.link(units[line], units[line + 1U]) != nullptr) ++line;
+            for (std::size_t i = 0; i < n; ++i)
+                for (std::size_t j = i + 1U; j < n; ++j) mesh = mesh && set.link(units[i], units[j]) != nullptr;
+        }
+        // The slowest of the links a form uses prices its trips (largest latency, lowest rate, largest uncertainty).
+        const auto worst = [&](std::span<const device::SetLink* const> links, device::GapClass gap, std::string& why) {
+            detail::Trip w;
+            for (const auto* l : links) {
+                const auto t = detail::trip_for(*l, gap, decode);
+                if (!t.known) { why = "needs links." + l->name + " measured trip cost (" + device::gap_class_name(gap) + ")"; return detail::Trip{}; }
+                if (!w.known) { w = t; continue; }
+                w.cost.latency_ms = std::max(w.cost.latency_ms, t.cost.latency_ms);
+                w.cost.bytes_per_ms = w.cost.bytes_per_ms > 0.0 && t.cost.bytes_per_ms > 0.0 ? std::min(w.cost.bytes_per_ms, t.cost.bytes_per_ms)
+                                                                                           : std::max(w.cost.bytes_per_ms, t.cost.bytes_per_ms);
+                w.uncertainty = std::max(w.uncertainty, t.uncertainty);
+                if (w.note.empty()) w.note = t.note;
+            }
+            return w;
+        };
+
+        // The tensor form over every unit replaces the pair candidate only when it is admissible and faster; a refused
+        // one leaves the pair candidate and, when that is refused too, its own reason.
+        const Candidate pair_tensor = ten;
+        ten = Candidate{};
+        ten.form = Form::tensor;
+        const auto ri = static_cast<std::size_t>(costs.route);
+        if (!many_reason.empty()) ten.reason = many_reason;
+        else if (!mesh && line + 1U < n) ten.reason = "needs links between consecutive units (a line, a ring or a mesh)";
+        else if (decode && route_waits_on_host(costs.route) && !costs.gap_measured[ri])
+            ten.reason = std::string("needs the measured host gap per join segment of route ") + gather_route_name(costs.route);
+        else {
+            std::vector<const device::SetLink*> used;
+            const bool ring = !mesh && set.link(units[n - 1U], units[0]) != nullptr;
+            if (mesh) { for (std::size_t i = 0; i < n; ++i) for (std::size_t j = i + 1U; j < n; ++j) used.push_back(set.link(units[i], units[j])); }
+            else {
+                for (std::size_t i = 0; i + 1U < n; ++i) used.push_back(set.link(units[i], units[i + 1U]));
+                if (ring) used.push_back(set.link(units[n - 1U], units[0]));
+            }
+            split::Costs c{all_rates, tp::TripCost{}, 0.0, true};
+            // Exchanges in series per join: a mesh whose links run together needs one, else every pair in turn; a ring
+            // or a line relays through neighbours (half the ring, or the whole line), twice that when a unit drives one
+            // link at a time.
+            if (mesh) c.join_rounds = q.links_concurrent ? 1U : 0U;
+            else {
+                c.join_relay = true;
+                c.join_rounds = static_cast<std::uint32_t>(ring ? n / 2U : n - 1U) * (q.links_concurrent ? 1U : 2U);
+            }
+            const auto free_est = split::tensor(model, pass, c);
+            const std::uint32_t joins = free_est.trips / split::detail::join_rounds(n, c);   // the compute gap precedes a join's first round
+            const double seg_us = joins > 0U ? 1000.0 * free_est.compute_ms / double(joins * pass.windows) : 0.0;
+            std::string why;
+            const auto tr = worst(used, device::gap_class(seg_us), why);
+            if (!tr.known) ten.reason = why;
+            else {
+                c.link = tr.cost;
+                c.allow_fast = costs.allow_fast;
+                const auto e = split::tensor(model, pass, c);
+                ten.units = units;
+                ten.exact = e.exact;
+                ten.trips = e.trips * pass.windows;
+                ten.compute_ms = e.compute_ms + draft;
+                ten.link_ms = e.link_ms;
+                ten.gap_ms = route_waits_on_host(costs.route) ? double(ten.trips) * costs.segment_gap_us[ri] / 1000.0 : 0.0;
+                ten.ms = ten.compute_ms + ten.link_ms + ten.gap_ms;
+                ten.link_bytes = detail::bytes_of(e, tr.cost, pass.windows);
+                ten.uncertainty = tr.uncertainty;
+                ten.reason = tr.note;
+                ten.admissible = e.admissible;
+                if (!e.admissible) ten.reason = "bit-changing join (reduce) needs allow_fast";
+            }
+        }
+        if (pair_tensor.admissible && (!ten.admissible || pair_tensor.ms <= ten.ms)) ten = pair_tensor;
+
+        // layers: a line of 3 .. n stages replaces the pair candidate only when it is strictly faster
+        for (std::uint32_t k = 3; many_reason.empty() && k <= n && k <= line + 1U; ++k) {
+            std::vector<const device::SetLink*> used;
+            for (std::uint32_t i = 0; i + 1U < k; ++i) used.push_back(set.link(units[i], units[i + 1U]));
+            std::string why;
+            const auto gap = decode ? device::GapClass::in_token : device::GapClass::back_to_back;
+            const auto tr = worst(used, gap, why);
+            if (!tr.known) break;
+            split::Costs c{all_rates, tr.cost, q.hop_bytes_per_row, costs.allow_fast};
+            for (const auto* l : used) {
+                std::string unused;
+                c.hops.push_back(worst(std::span<const device::SetLink* const>(&l, 1U), gap, unused).cost);
+            }
+            const auto e = split::layers_chain(model, pass, c, k);
+            if (!e.admissible) break;   // fewer layers than stages
+            const double ms = e.ms + draft;
+            if (decode && ms >= one.ms) continue;
+            if (lay.admissible && lay.ms <= ms) continue;
+            lay = Candidate{};
+            lay.form = Form::layers;
+            lay.admissible = true;
+            lay.units.assign(units.begin(), units.begin() + static_cast<std::ptrdiff_t>(k));
+            lay.cut = e.cut;
+            lay.cuts = e.cuts;
+            lay.trips = e.trips * pass.windows;
+            lay.compute_ms = e.compute_ms + draft;
+            lay.link_ms = e.link_ms;
+            lay.ms = ms;
+            lay.link_bytes = q.hop_bytes_per_row * double(pass.rows) * double(pass.windows) * double(k - 1U);
+            lay.uncertainty = tr.uncertainty;
+            lay.reason = tr.note;
+        }
+    }
+
     // layers_overlap: speculative windows on a layer split (decode_spec with a drafter and its statistics only)
     Candidate& ovl = out.all[static_cast<std::size_t>(Form::layers_overlap)];
     if (!spec) ovl.reason = "speculative decode only";
@@ -320,8 +452,8 @@ inline std::string make_line(const Plan& p, Regime regime, const device::Set& se
     out.all[static_cast<std::size_t>(Form::role)].reason = "needs binding (role placement is not bound yet)";
     out.all[static_cast<std::size_t>(Form::replica)].reason = "needs binding (serve replicas are not bound yet)";
 
-    // gain bar, then the fastest admissible (Form order breaks ties: the simpler form)
-    for (auto& c : out.all) if (c.form != Form::single) detail::gain_bar(c, out.single_ms, costs.margin);
+    // Choose the fastest admissible form. Form order breaks ties in favor of the simpler form.
+    for (auto& c : out.all) if (c.form != Form::single) detail::require_gain(c, out.single_ms);
     out.chosen = one;
     for (const auto& c : out.all)
         if (c.admissible && c.ms < out.chosen.ms) out.chosen = c;
@@ -333,6 +465,7 @@ inline std::string make_line(const Plan& p, Regime regime, const device::Set& se
     std::uint64_t h = out.device_hash;
     h = detail::mix(h, static_cast<std::uint64_t>(out.chosen.form));
     h = detail::mix(h, out.chosen.cut);
+    for (std::size_t i = 1; i < out.chosen.cuts.size(); ++i) h = detail::mix(h, out.chosen.cuts[i]);
     for (const auto u : out.chosen.units) h = detail::mix(h, u);
     h = detail::mix(h, out.chosen.exact ? 1U : 0U);
     out.hash = h;
@@ -358,7 +491,7 @@ struct SplitPhaseOption {
     std::string_view name;
     Form prefill_form = Form::layers;
     Form decode_form = Form::tensor;
-    std::array<std::uint64_t, 2> extra_resident_bytes{};
+    std::vector<std::uint64_t> extra_resident_bytes{0U, 0U};
     std::uint64_t min_prompt_rows = 1;
     std::uint64_t max_prompt_rows = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t min_context_tokens = 0;
@@ -375,7 +508,7 @@ struct SplitPhaseOption {
 struct SplitPhaseRequest {
     std::string_view placement;   // required opt-in, matching an option name
     std::uint64_t prompt_rows = 0, context_tokens = 0, ready_requests = 1;
-    std::array<std::uint64_t, 2> free_bytes{};   // per-rank headroom after the decode layout, in prefill rank order
+    std::vector<std::uint64_t> free_bytes{0U, 0U};   // per-rank headroom after the decode layout, in prefill rank order
 };
 
 struct SplitPhaseDecision {
@@ -386,9 +519,10 @@ struct SplitPhaseDecision {
     std::string reason, line;
 };
 
-// Compose two evaluated phases. The incoming estimates keep their phase gain bars and the composite also charges the
+// Compose two evaluated phases. The incoming estimates keep their phase uncertainty and the composite also charges the
 // handoff against the prefill bar. `handoff_bytes` counts the payload on the critical link path (for each serialized
-// exchange, the larger direction). A full-rate probe of the handoff route is required for transferred bytes.
+// exchange, the larger direction). Price those serialized exchanges at the slowest measured link of the
+// declared rank line. A full-rate probe of each route link is required for transferred bytes.
 [[nodiscard]] inline SplitPhaseDecision split_phase(const Costs& costs, const SplitPhaseRequest& q,
                                                    const SplitPhaseOption& option, const Plan& prefill,
                                                    const Plan& decode) {
@@ -407,8 +541,8 @@ struct SplitPhaseDecision {
         (q.prompt_rows - 1U) / prefill.rows + 1U != prefill.windows)
         return refuse("needs matching prefill windows and a decode estimate");
     if (costs.set == nullptr || prefill.device_hash != device::digest(*costs.set) ||
-        prefill.device_hash != decode.device_hash || prefill.margin != costs.margin || decode.margin != costs.margin)
-        return refuse("needs both phases evaluated for the same device and gain bar");
+        prefill.device_hash != decode.device_hash)
+        return refuse("needs both phases evaluated for the same device and link calibration");
     const auto pre = static_cast<std::size_t>(option.prefill_form);
     const auto dec = static_cast<std::size_t>(option.decode_form);
     if (pre >= prefill.all.size() || dec >= decode.all.size() || option.prefill_form == option.decode_form)
@@ -417,10 +551,20 @@ struct SplitPhaseDecision {
     out.decode = decode.all[dec];
     if (!out.prefill.admissible) return refuse("prefill: " + out.prefill.reason);
     if (!out.decode.admissible) return refuse("decode: " + out.decode.reason);
-    if (out.prefill.units.size() != 2U || out.decode.units != out.prefill.units ||
-        out.prefill.units[0] == out.prefill.units[1] || out.prefill.units[0] >= costs.set->units.size() ||
-        out.prefill.units[1] >= costs.set->units.size())
-        return refuse("needs the same pair and rank order for both phases");
+    const auto& units = out.prefill.units;
+    const auto unit_mismatch = [&] {
+        return refuse(units.size() <= 2U && out.decode.units.size() <= 2U
+            ? "needs the same pair and rank order for both phases"
+            : "needs the same units and rank order for both phases");
+    };
+    if (units.size() < 2U || out.decode.units != units) return unit_mismatch();
+    std::vector<bool> seen(costs.set->units.size());
+    for (const auto u : units) {
+        if (u >= seen.size() || seen[u]) return unit_mismatch();
+        seen[u] = true;
+    }
+    if (option.extra_resident_bytes.size() != units.size() || q.free_bytes.size() != units.size())
+        return refuse("needs footprint and headroom for every rank");
     for (std::size_t r = 0; r < option.extra_resident_bytes.size(); ++r)
         if (option.extra_resident_bytes[r] > q.free_bytes[r])
             return refuse("prefill and decode layouts exceed the declared headroom of " +
@@ -435,22 +579,27 @@ struct SplitPhaseDecision {
         return refuse("needs a finite nonnegative handoff setup cost");
     out.handoff_ms = option.handoff_setup_ms;
     if (option.handoff_trips != 0U) {
-        const auto* link = costs.set->link(out.prefill.units[0], out.prefill.units[1]);
         const auto gap = static_cast<std::size_t>(option.handoff_gap);
-        if (link == nullptr || gap >= device::kGapClasses || !link->cost_measured[gap] || !link->cost[gap].valid() ||
-            (out.handoff_bytes > 0U && link->cost[gap].us_per_byte == 0.0))
-            return refuse("needs a measured handoff route in its gap class, with a bulk rate for payload");
-        const auto& trip = link->cost[gap];
-        out.handoff_ms += trip.latency_ms() * static_cast<double>(option.handoff_trips) +
-                          trip.us_per_byte * static_cast<double>(out.handoff_bytes) / 1000.0;
+        double critical_ms = 0.0;
+        for (std::size_t r = 1; r < units.size(); ++r) {
+            const auto* link = costs.set->link(units[r - 1U], units[r]);
+            if (link == nullptr || gap >= device::kGapClasses || !link->cost_measured[gap] || !link->cost[gap].valid() ||
+                (out.handoff_bytes > 0U && link->cost[gap].us_per_byte == 0.0))
+                return refuse("needs a measured handoff route in its gap class, with a bulk rate for payload");
+            const auto& trip = link->cost[gap];
+            const double ms = trip.latency_ms() * static_cast<double>(option.handoff_trips) +
+                              trip.us_per_byte * static_cast<double>(out.handoff_bytes) / 1000.0;
+            critical_ms = std::max(critical_ms, ms);
+        }
+        out.handoff_ms += critical_ms;
     }
     out.prefill_with_handoff_ms = out.prefill.ms + out.handoff_ms;
     const DeviceGain prefill_gain{prefill.single_ms, out.prefill_with_handoff_ms,
                                   out.prefill.ms * out.prefill.uncertainty};
     const DeviceGain decode_gain{decode.single_ms, out.decode.ms, out.decode.ms * out.decode.uncertainty};
-    if (!decode_gain.clears(costs.margin)) return refuse("decode does not clear the single-device gain bar");
-    if (!prefill_gain.clears(costs.margin))
-        return refuse("prefill plus handoff does not clear the single-device gain bar");
+    if (!decode_gain.clears()) return refuse("decode does not clear the single-device estimate with uncertainty");
+    if (!prefill_gain.clears())
+        return refuse("prefill plus handoff does not beat the single-device estimate after uncertainty");
     out.admissible = true;
     out.line = "split_phase: placement=" + std::string(option.name) + " prefill_form=" + form_name(out.prefill.form) +
                " decode_form=" + form_name(out.decode.form) + " exact=" + (out.exact ? "E0" : "FAST") +

@@ -143,7 +143,7 @@ streams con el otro nodo igual que lo hace el motor e intercambia datos comproba
 
 Obtiene la biblioteca [strix-trellis](https://github.com/hyukudan/strix-trellis) en un commit fijado, la compila para
 `gfx1151` con la API densa R1 TP y después configura y compila el motor con las opciones de producción de DeepSeek
-(`STRIX_FAMILY_DEEPSEEK41=ON`, `STRIX_DS41_TRELLIS=ON`, `STRIX_DS41_TRELLIS_API=dense_r1`, la biblioteca y sus
+(`STRIX_FAMILY_DEEPSEEK41=ON`, `STRIX_DS41_TRELLIS_API=dense_r1`, la biblioteca y sus
 cabeceras; hash con OpenSSL si están las cabeceras). Los objetivos son `strix-deepseek41-serve`,
 `strix-deepseek41-rank`, `strix-tokenize`, `strix-ds41-prepare-load` y `strix-dist-host-exchange-bench`. Escribe
 `BUILD_DIR/ds41-pair-build.json` con los commits del motor y de la biblioteca y el SHA-256 de cada binario. Compile el

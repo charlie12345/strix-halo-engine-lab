@@ -45,8 +45,7 @@ struct Fp8 {
 };
 
 // Unit-scale E4M3 rows (kv-fp8-e4m3-unit-v1): code = e4m3 round-to-nearest-even satfinite cast of the value, no scale;
-// decode = e4m3 value (exact in BF16). Same 16-byte row padding as Fp8; FAST class, explicit only. vLLM's FP8 KV cache
-// (Apache-2.0) stores the same unit-scale form; this is an independent implementation.
+// decode = e4m3 value (exact in BF16). Same 16-byte row padding as Fp8; FAST class, explicit only.
 struct Fp8Unit {
     static constexpr bool scaled = false;
     static constexpr const char* identity = "kv-fp8-e4m3-unit-v1";
@@ -107,6 +106,27 @@ struct Pages {
         return row_in_block(block(slot), row_index(slot), value, stride);
     }
 };
+
+// A contiguous per-visit ring ([slot][row_bytes] for K and for V, V after K) as one affine page run: every page of
+// the ring is inside `affine`, so Pages::block() computes the address and never reads the directory. `blocks` is a
+// non-null marker only (it is never dereferenced). The rows of `row_bytes` must fit the ring's allocation (a compact
+// form inside a BF16 ring: Row<F>::bytes() <= heads x dim x 2). Empty Pages when the ring cannot be expressed.
+inline Pages contiguous_ring_pages(const void* keys, const void* values, unsigned slots, std::size_t row_bytes) {
+    constexpr unsigned block_rows = page_rows;
+    const auto k = reinterpret_cast<std::uintptr_t>(keys), v = reinterpret_cast<std::uintptr_t>(values);
+    if (keys == nullptr || values == nullptr || v <= k || slots == 0U || row_bytes == 0U ||
+        std::size_t{block_rows} * row_bytes > UINT32_MAX)
+        return {};
+    const unsigned pages = 1U + (slots - 1U) / block_rows;
+    return {reinterpret_cast<const std::uintptr_t*>(keys), 0U, static_cast<std::size_t>(v - k),
+            {k, static_cast<unsigned>(std::size_t{block_rows} * row_bytes), pages}, block_rows};
+}
+
+// True when `pages` is the contiguous ring of `keys` (contiguous_ring_pages): its `blocks` marker is the K ring itself.
+// A per-lane directory plane (PagedStepLanes) drops the affine run, so such a ring must not be read through lanes.
+inline bool is_contiguous_ring(const Pages& pages, const void* keys) {
+    return keys != nullptr && pages.blocks == reinterpret_cast<const std::uintptr_t*>(keys);
+}
 
 struct Lane {
     Pages pages;
@@ -187,6 +207,24 @@ inline constexpr bool supported(kv::Form form) {
     using enum kv::Form;
     return form == bf16 || form == e4m3_e8m0_g32 || form == int8_token ||
            form == int4_g16 || form == nvfp4_g16_row || form == nvfp4_g16_paged;
+}
+
+// The paged forms the decode row split reads (attn::DecodeRowSplit tiles): its tile loader decodes every 8-column
+// piece of a paged K/V row into the same BF16 shared tile, so a form here adds only its row reader. FP8 is the scaled
+// E4M3 row (kv-e4m3-e8m0-g32-token-rows-v1: E8M0 scale per 32 columns, so a piece never straddles two scales); the
+// unit-scale E4M3 writer is linear only and never reaches a page. One switch for the predicate and the launch.
+template <class Run, class Status>
+constexpr Status dispatch_row_split_paged(kv::Form form, Run run, Status unsupported) {
+    switch (form) {
+        case kv::Form::bf16: return run.template operator()<kv::Form::bf16>();
+        case kv::Form::e4m3_e8m0_g32: return run.template operator()<kv::Form::e4m3_e8m0_g32>();
+        case kv::Form::nvfp4_g16_paged: return run.template operator()<kv::Form::nvfp4_g16_paged>();
+        default: return unsupported;
+    }
+}
+
+inline constexpr bool row_split_paged_form(kv::Form form) {
+    return dispatch_row_split_paged(form, [form]<kv::Form F>() { return F == form; }, false);
 }
 
 template <class Run, class Status>

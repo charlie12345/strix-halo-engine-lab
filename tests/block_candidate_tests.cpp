@@ -1,4 +1,4 @@
-#include "strix/spec/block_candidate.hpp"
+#include "strix/spec/block/block_candidate.hpp"
 #include "strix/spec/block_draft_policy.hpp"
 #include "strix/serve/json.hpp"
 #include <algorithm>

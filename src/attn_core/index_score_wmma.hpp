@@ -29,6 +29,7 @@
 //   void tile_end(const Args&, const Ctx&, State&, unsigned kt)
 #include <hip/hip_runtime.h>
 #include "strix/hip/legacy_launch.hpp"
+#include "strix/levers.hpp"
 
 #include "attn_core/index_score_mode.hpp"
 #include "attn_core/index_score_tile.hpp"
@@ -62,7 +63,7 @@ static_assert(static_cast<unsigned>(Operand::bf16) == 1U && static_cast<unsigned
 // Key-tile split of the launch grid (blockIdx.x); STRIX_IDX_WMMA_SPLIT overrides (1..1024, tuning only).
 inline unsigned wmma_split(unsigned tiles, unsigned dflt = 16U) {
     unsigned s = dflt;
-    if (const char* e = std::getenv("STRIX_IDX_WMMA_SPLIT"); e != nullptr && *e != '\0') {
+    if (const char* e = ::strix::levers::raw("STRIX_IDX_WMMA_SPLIT"); e != nullptr && *e != '\0') {
         const unsigned long v = std::strtoul(e, nullptr, 10);
         if (v < 1 || v > 1024) throw std::invalid_argument("STRIX_IDX_WMMA_SPLIT must be 1..1024");
         s = static_cast<unsigned>(v);
@@ -250,7 +251,7 @@ struct Audit {
     }
 };
 inline bool audit_enabled() {
-    const char* e = std::getenv("STRIX_IDX_WMMA_AUDIT");
+    const char* e = ::strix::levers::raw("STRIX_IDX_WMMA_AUDIT");
     return e != nullptr && std::strcmp(e, "1") == 0;
 }
 

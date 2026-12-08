@@ -41,6 +41,7 @@ struct PostExchangeView {
     // Split-producer chunk frame (xport/split_frame.hpp SplitLayout{rows, 6144, split_head}): when nonzero, part0 / part1
     // (or the folded slot) hold columns [0, split_head) row-major then the rest row-major; 0 = plain R x 6144 rows.
     unsigned split_head = 0;
+    unsigned block_bits = 0;    // packed PFX block-scaled partials, zero for legacy formats
 };
 void enqueue_post_exchange(const PostExchangeView& v, hipStream_t stream);
 

@@ -1,4 +1,5 @@
 #include "deepseek41/serve/batch_forward_impl.hpp"
+#include "strix/levers.hpp"
 
 // The step mirrors DeviceForward::step_window op by op (same kernels, same views, same declared orders); what
 // differs is where each row's state lives: per request (slot) instead of one sequence. See the header.
@@ -17,7 +18,7 @@ template <class Row>
 // product (every output's product and add unchanged, so the same bits). 1 / unset: one product, one exchange.
 std::uint32_t ob_split(std::uint32_t hidden) {
     static const std::uint32_t k = [] {
-        const char* v = std::getenv("STRIX_DS41_OB_SPLIT");
+        const char* v = ::strix::levers::raw("STRIX_DS41_OB_SPLIT");
         return v && *v ? static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10)) : 1U;
     }();
     if (k <= 1U) return 1U;

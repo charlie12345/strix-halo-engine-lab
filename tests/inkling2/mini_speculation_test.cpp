@@ -1,7 +1,7 @@
 #include "inkling2/inkling2_mini_state.hpp"
 #include "strix/session/growing_visit_checkpoint.hpp"
-#include "strix/spec/engine_target.hpp"
-#include "strix/spec/greedy_continuation.hpp"
+#include "strix/spec/verify/engine_target.hpp"
+#include "strix/spec/verify/greedy_continuation.hpp"
 
 #include <functional>
 #include <iostream>

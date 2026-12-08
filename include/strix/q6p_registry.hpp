@@ -156,6 +156,8 @@ struct Tensor {
     std::shared_ptr<const void> backing;
     Layout layout = Layout::tiled;
     bool count_decode_dispatch = false;
+    // Also serve the one-row plain decode step (q6p::single_row_copy), not only the decode windows.
+    bool single_row = false;
 };
 void register_tensor(const void* original_address, const Tensor& tensor);
 void unregister_tensor(const void* original_address, const unsigned char* copy_address) noexcept;
@@ -190,5 +192,12 @@ struct SuspendScope {
     SuspendScope& operator=(const SuspendScope&) = delete;
 };
 }  // namespace iu4
+
+// One-row copy detour of the plain decode step (GDN, QSA and shared-expert one-row projections): true when the
+// launcher must run the one-row q8_rows Site instead of its incumbent Q8_0 wave kernel because a registered copy
+// replaces these weights: a Q6P32 copy of exactly outputs x width, or an IU4 copy registered with single_row whose
+// shape and K / 64 plan the W4A16 row launch takes (not suspended, no calibration tap). With the canonical reduction
+// the one-row bits equal the window bits. Without such a copy the incumbent kernel runs unchanged.
+bool single_row_copy(const void* original_address, std::uint32_t width, std::uint32_t outputs) noexcept;
 
 }  // namespace strix::q6p

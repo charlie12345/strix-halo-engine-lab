@@ -85,6 +85,29 @@ struct MiniPreparedHipBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGqa
         return attn_core::enqueue_prepared_gqa_glue<MiniPreparedGqaShape>(glue, stream, paged);
     }
 
+    // The multi-row prologue (STRIX_SERVE_PREPARED_GQA_PROLOGUE): the eight elementwise stages after the projections
+    // of a verify pass or a lane step as one launch, with the bits of the folding stage sequence. A one-row host
+    // visit keeps decode_glue, which also owns the cache append; here the append stays with the attention stage.
+    std::optional<Status> try_prologue(const attn_core::PreparedGqaGlueArgs& glue, unsigned rows,
+        std::span<const attn_core::PreparedGqaGroup> groups, const attn_core::PreparedGqaStepLanes* lanes,
+        attn_core::PreparedKvWrite* write) const {
+        if (!fold || !glue_enabled() || (!lanes && rows == 1U) || !attn_core::prepared_gqa_prologue_enabled())
+            return std::nullopt;
+        auto args = glue;
+        args.value_rms_epsilon = value_rms_epsilon();  // the epsilon of rms_values
+        args.kv = {};
+        // Device lanes with a bound BF16 lane cache (the visit owner admitted it: bind_prepared_gqa_hip_cache_lanes)
+        // also take the K/V append here; the step-lane attention then skips its store (write->written).
+        const auto* cache = lanes && write && write->prologue_lanes.slots != 0U ? &write->prologue_lanes : nullptr;
+        const auto status = attn_core::enqueue_prepared_gqa_prologue<MiniPreparedGqaShape>(args, rows, groups, lanes,
+                                                                                          stream, cache);
+        if (status == hipSuccess && write) {
+            write->prologue_prepared = true;  // tapes written
+            write->written = cache != nullptr;
+        }
+        return status;
+    }
+
     bool linear_admitted(const float* input, unsigned width, unsigned rows,
                          std::span<const MiniAttentionLinear> views) const {
         return dense_rows(rows).admits(input, width, rows, views);

@@ -1,4 +1,5 @@
 #include "engine_impl.hpp"
+#include "strix/levers.hpp"
 
 namespace strix::minimax::engine {
 
@@ -93,7 +94,21 @@ void Engine::Impl::xb_warm_o(unsigned layer) {
     ++xb_warm_o_count;
 }
 
-Engine::Impl::Impl(Options o, dist::Communicator& c) : opt(std::move(o)), comm(c), pack(opt.model_dir), lib(pack) {
+Engine::Impl::Impl(Options o, dist::Communicator& c, const pair::TpBinding* stage)
+    : opt([&] {
+          if (stage) {
+              pair::check_tp_stage(*stage, kLayers, pair::state::decl::minimax.world);
+              o.rank = stage->rank;
+              o.world = stage->world;
+          }
+          if (o.world != pair::state::decl::minimax.world || o.rank >= o.world ||
+              c.group().rank != o.rank || c.group().world != o.world)
+              throw std::invalid_argument("MiniMax needs a matching reference TP group");
+          return std::move(o);
+      }()),
+      resident(stage ? *stage : pair::TpBinding{opt.rank, opt.world, 0, kLayers, false, true}),
+      kQLocal(kQ / opt.world), kKVLocal(kKV / opt.world), kIdxLocal(kIdxQ / opt.world), kDenseLocal(kDense / opt.world),
+      kExpertLocal(strix::plan::uniform_rank_cut(kExpertI, opt.world)), comm(c), pack(opt.model_dir), lib(pack) {
     // Defaults-on resolver first (mm_defaults.hpp): every default-ON item's value (or its off value under
     // STRIX_MM_BASELINE=1) is in the environment before any switch below is read. The apps call it at start-up.
     defaults::apply();
@@ -104,8 +119,7 @@ Engine::Impl::Impl(Options o, dist::Communicator& c) : opt(std::move(o)), comm(c
     // kernels. An explicit value wins (STRIX_MMX_MOE_WIDE=0 = 4-column CTAs at every N).
     // Exported defaults are noted so later reads record them as default (receipt "set" = user values only).
     for (const auto& [sw, dv] : {std::pair{"STRIX_MMX_LINEAR_V", "4"}, std::pair{"STRIX_MMX_MOE_WIDE", "2"}})
-        if (std::getenv(sw) == nullptr && ::setenv(sw, dv, 0) == 0) strix::envcfg::note_default_export(sw, dv);
-    if (opt.rank >= kWorld) throw std::invalid_argument("rank must be 0 or 1");
+        if (strix::envcfg::lookup_unrecorded(sw) == nullptr && ::setenv(sw, dv, 0) == 0) strix::envcfg::note_default_export(sw, dv);
     if (opt.max_rows < kMaxStepRows) throw std::invalid_argument("max_rows < 8");
     if (opt.step_rows < kMaxStepRows || opt.step_rows > std::min(opt.max_rows, exec::kCohortTableMaxRows))
         throw std::invalid_argument("MiniMax step rows exceed the resident workspace");
@@ -118,10 +132,10 @@ Engine::Impl::Impl(Options o, dist::Communicator& c) : opt(std::move(o)), comm(c
     moe::opt::set_prefill_gufuse(-1);
     profiling = env_flag("STRIX_MM_PROFILE", false);
     pf_table_stats = profiling || env_flag("STRIX_MM_PF_TABLE_STATS", false);
-    const char* staging = std::getenv("STRIX_MM_STAGING");
+    const char* staging = ::strix::levers::raw("STRIX_MM_STAGING");
     fused = staging != nullptr && std::string(staging) == "fused";
     shared_first = env_flag("STRIX_MM_SHARED_FIRST", false);
-    const char* at = std::getenv("STRIX_MM_ATTN");
+    const char* at = ::strix::levers::raw("STRIX_MM_ATTN");
     attn_fused = at == nullptr || std::string(at) != "off";  // ON by default (measurement: bitwise, ABA x3 never slower); =off
     const auto index_policy = route::resolve_index_projection(strix::envcfg::text("STRIX_MM_INDEX_PROJ"),
                                                              env_flag("STRIX_MM_INDEX_DECODE", true));
@@ -138,12 +152,12 @@ Engine::Impl::Impl(Options o, dist::Communicator& c) : opt(std::move(o)), comm(c
     xb_prep = env_flag("STRIX_MM_XB_PREP", false);        // OFF (decode: not part of the measured default set)
     xb_pub = env_flag("STRIX_MM_XB_PUBLISH", true);       // ON (exchange boundary 0f1d0818: exact, 1K 48.56 -> 44.40 ms/token with the set); =0 disables; needs XB_INPLACE
     xb_postilp = true;  // mode 2 (LDS-staged partials) ON by default (exchange boundary set); STRIX_MM_XB_POSTILP=0 disables
-    if (const char* pi = std::getenv("STRIX_MM_XB_POSTILP")) {  // value = mode
+    if (const char* pi = ::strix::levers::raw("STRIX_MM_XB_POSTILP")) {  // value = mode
         const unsigned m = static_cast<unsigned>(std::strtoul(pi, nullptr, 10));
         xb_postilp = m != 0;
         if (m == 1 || m == 2) xb_postilp_mode = m;
     }
-    if (const char* pm = std::getenv("STRIX_MM_XB_POSTILP_MODE")) xb_postilp_mode = std::strtoul(pm, nullptr, 10) == 1 ? 1U : 2U;
+    if (const char* pm = ::strix::levers::raw("STRIX_MM_XB_POSTILP_MODE")) xb_postilp_mode = std::strtoul(pm, nullptr, 10) == 1 ? 1U : 2U;
     if (xb_pub && !mmoe::producer_publish_supported()) {  // default ON falls back with other cores; explicit =1 fails
         if (!defaults::from_defaults("STRIX_MM_XB_PUBLISH"))
             throw std::invalid_argument("STRIX_MM_XB_PUBLISH=1 needs the v4 linear core and the decode MoE overlap form (STRIX_MMX_LINEAR_V=4, MOE defaults)");
@@ -151,11 +165,11 @@ Engine::Impl::Impl(Options o, dist::Communicator& c) : opt(std::move(o)), comm(c
         xb_pub = false;
     }
     split_policy = defaults::split_frame_policy();  // the one resolution shared with the CLI / serve entry points
-    if (const char* wm = std::getenv("STRIX_MM_XB_WARM")) xb_warm_mb = static_cast<unsigned>(std::strtoul(wm, nullptr, 10));
-    if (const char* wo = std::getenv("STRIX_MM_XB_WARM_O")) xb_warm_o_mb = static_cast<unsigned>(std::strtoul(wo, nullptr, 10));
-    const char* apf = std::getenv("STRIX_MM_ATTN_PREFILL");
+    if (const char* wm = ::strix::levers::raw("STRIX_MM_XB_WARM")) xb_warm_mb = static_cast<unsigned>(std::strtoul(wm, nullptr, 10));
+    if (const char* wo = ::strix::levers::raw("STRIX_MM_XB_WARM_O")) xb_warm_o_mb = static_cast<unsigned>(std::strtoul(wo, nullptr, 10));
+    const char* apf = ::strix::levers::raw("STRIX_MM_ATTN_PREFILL");
     attn_prefill_fused = apf == nullptr || std::string(apf) != "off";  // ON by default (measurement: bitwise, TTFT -5.5 %); =off
-    if (const char* rework = std::getenv("STRIX_MM_PF_MSA_REWORK")) {
+    if (const char* rework = ::strix::levers::raw("STRIX_MM_PF_MSA_REWORK")) {
         const std::string mode = rework;
         if (mode != "10" && (mode.size() != 1 || mode[0] < '0' || mode[0] > '9'))
             throw std::invalid_argument("STRIX_MM_PF_MSA_REWORK must be 0..10");
@@ -177,44 +191,44 @@ Engine::Impl::Impl(Options o, dist::Communicator& c) : opt(std::move(o)), comm(c
     }
     pf_dense_mlp = env_flag("STRIX_MM_PF_DENSE_MLP", true);
     pf_dense_tail_fixed = defaults::dense_tail_fixed(strix::envcfg::text);
-    if (const char* value = std::getenv("STRIX_MM_PF_IDX_CONC")) {
+    if (const char* value = ::strix::levers::raw("STRIX_MM_PF_IDX_CONC")) {
         const std::string mode(value);
         if (mode != "0" && mode != "1" && mode != "2")
             throw std::invalid_argument("STRIX_MM_PF_IDX_CONC must be 0, 1 or 2");
         pf_idx_conc = mode == "2" ? 2 : mode == "1" ? 1 : 0;
     }
-    if (const char* value = std::getenv("STRIX_MM_PF_KV_TILE"))
+    if (const char* value = ::strix::levers::raw("STRIX_MM_PF_KV_TILE"))
         pf_kv_tile = core::trellis_tile::parse(value, "STRIX_MM_PF_KV_TILE");
     if (pf_kv_tile != -1) (void)kv_tile_available();
     pf_idx_tile = env_flag("STRIX_MM_PF_IDX_TILE", false);
     pf_dense_qkv = env_flag("STRIX_MM_PF_DENSE_QKV", true);
     pf_dense_o = env_flag("STRIX_MM_PF_DENSE_O", true);
-    if (const char* sm = std::getenv("STRIX_MM_PF_MSA_SCRATCH_MB"); sm != nullptr && *sm != '\0') {
+    if (const char* sm = ::strix::levers::raw("STRIX_MM_PF_MSA_SCRATCH_MB"); sm != nullptr && *sm != '\0') {
         const unsigned long mb = std::strtoul(sm, nullptr, 10);
         if (mb < 64 || mb > 8192) throw std::invalid_argument("STRIX_MM_PF_MSA_SCRATCH_MB must be 64..8192");
         pf_msa_scratch_mb = static_cast<unsigned>(mb);
     }
-    if (const char* ir = std::getenv("STRIX_MM_PF_IDX_ROWS")) {
+    if (const char* ir = ::strix::levers::raw("STRIX_MM_PF_IDX_ROWS")) {
         const std::string value(ir);
         if (value != "16" && value != "32" && value != "64")
             throw std::invalid_argument("STRIX_MM_PF_IDX_ROWS must be 16, 32 or 64");
         pf_idx_rows = static_cast<unsigned>(std::strtoul(ir, nullptr, 10));
     }
-    const char* lin = std::getenv("STRIX_MM_LINEARS");
+    const char* lin = ::strix::levers::raw("STRIX_MM_LINEARS");
     linears_loaded = lin == nullptr || std::string(lin) != "off";  // default ON (measurement: bitwise, ABA x3 never slower); =off
     linears_opt = lin == nullptr || std::string(lin) == "opt" || std::string(lin) == "on";  // =load: loaded, switched off
-    const char* moe = std::getenv("STRIX_MM_MOE");
+    const char* moe = ::strix::levers::raw("STRIX_MM_MOE");
     moe_opt = moe == nullptr || std::string(moe) != "off";  // default ON (measurement: bitwise, decode -15.5 %, TTFT -10.5 %); =off
     if (!linears_opt || !moe_opt || strix::moe_core::route_tap_active())
         opt.step_rows = kMaxStepRows;
-    if (const char* async_mode = std::getenv("STRIX_MM_PF_ASYNC_START")) pf_async_start = std::string(async_mode) != "0";
-    if (const char* late_fence = std::getenv("STRIX_MM_PF_LATE_SRC_FENCE")) pf_late_src_fence = std::string(late_fence) != "0";
-    pf_async_min_rows = defaults::pf_async_min_rows(std::getenv("STRIX_MM_PF_ASYNC_MIN_ROWS"));
+    if (const char* async_mode = ::strix::levers::raw("STRIX_MM_PF_ASYNC_START")) pf_async_start = std::string(async_mode) != "0";
+    if (const char* late_fence = ::strix::levers::raw("STRIX_MM_PF_LATE_SRC_FENCE")) pf_late_src_fence = std::string(late_fence) != "0";
+    pf_async_min_rows = defaults::pf_async_min_rows(::strix::levers::raw("STRIX_MM_PF_ASYNC_MIN_ROWS"));
     if (pf_async_start) comm.enable_async_start();
     // STRIX_MM_PF_INTERLEAVE: unset / 1 / on = chunk interleave over the module when it is on, else over the
     // communicator (default; measurement: tokens + K/V/IK state + final rows identical, 8K TTFT 40.0 -> 35.4 s, 1K inert);
     // comm = the communicator even with the module loaded; 0 / off = chunk-serial.
-    if (const char* il = std::getenv("STRIX_MM_PF_INTERLEAVE"); il != nullptr && *il != '\0') {
+    if (const char* il = ::strix::levers::raw("STRIX_MM_PF_INTERLEAVE"); il != nullptr && *il != '\0') {
         const std::string mode(il);
         if (mode == "0" || mode == "off") pf_interleave = false;
         else if (mode != "1" && mode != "on" && mode != "comm") throw std::invalid_argument("STRIX_MM_PF_INTERLEAVE must be 0|off|1|on|comm");
@@ -222,7 +236,7 @@ Engine::Impl::Impl(Options o, dist::Communicator& c) : opt(std::move(o)), comm(c
     }
     pf_router_batch = env_flag("STRIX_MM_PF_ROUTER_BATCH", true);
     pf_slabs = strix::env_number<unsigned>("STRIX_MM_PFX_SLABS", 0U, 0U, strix::xport::kMaxRowSlabs);
-    if (const char* rr = std::getenv("STRIX_MM_PF_ROUTER_ROWS"); rr != nullptr && *rr != '\0') {
+    if (const char* rr = ::strix::levers::raw("STRIX_MM_PF_ROUTER_ROWS"); rr != nullptr && *rr != '\0') {
         const std::string mode(rr);
         if (mode != "4" && mode != "8" && mode != "32") throw std::invalid_argument("STRIX_MM_PF_ROUTER_ROWS must be 4, 8 or 32");
         pf_router_rows = mode == "4" ? 4U : mode == "8" ? 8U : 32U;
@@ -232,15 +246,16 @@ Engine::Impl::Impl(Options o, dist::Communicator& c) : opt(std::move(o)), comm(c
     // Default 4 (was 2): the FAST_I4 slots convert a layer once per group, so a 32K prompt pays 2 instead of
     // 4 conversion episodes per layer (group 4 vs 2: 32K TTFT -5.1 %, bitwise; 8 is not better than 4). The
     // width is clamped to the prompt's chunk count at run time; an explicit value is honoured as given.
-    pf_group_explicit = std::getenv("STRIX_MM_PF_GROUP") != nullptr && *std::getenv("STRIX_MM_PF_GROUP") != '\0';
-    pf_group = strix::pair::prefill_group::width_from_env(std::getenv("STRIX_MM_PF_GROUP"), "STRIX_MM_PF_GROUP");
-    pf_moe_group = strix::pair::prefill_group::moe_width_from_env(std::getenv("STRIX_MM_PF_MOE_GROUP"), "STRIX_MM_PF_MOE_GROUP");
-    const char* pid = std::getenv("STRIX_MM_PREFILL_IDENTITY");
+    pf_group_explicit = ::strix::levers::raw("STRIX_MM_PF_GROUP") != nullptr && *::strix::levers::raw("STRIX_MM_PF_GROUP") != '\0';
+    pf_group = strix::pair::prefill_group::width_from_env(::strix::levers::raw("STRIX_MM_PF_GROUP"), "STRIX_MM_PF_GROUP");
+    pf_moe_group = strix::pair::prefill_group::moe_width_from_env(::strix::levers::raw("STRIX_MM_PF_MOE_GROUP"), "STRIX_MM_PF_MOE_GROUP");
+    const char* pid = ::strix::levers::raw("STRIX_MM_PREFILL_IDENTITY");
     fp32_prefill = route::fp32_profile(pid);
     if (fp32_prefill && (!linears_loaded || !moe_opt)) throw std::invalid_argument("STRIX_MM_PREFILL_IDENTITY=fp32 needs STRIX_MM_LINEARS and STRIX_MM_MOE on");
     // FAST_I4 is opt-in and lossy: EXL3 stays resident, with per-layer conversion into two
     // reusable IU4 buffers during prefill. Decode, including MTP, always reads EXL3.
     i4_shadow = env_flag("STRIX_MMX_FAST_I4_SHADOW", false);
+    w4a4 = strix::moe_core::expert_gemm::override_from_env() == strix::moe_core::expert_gemm::Override::w4a4;
     // FAST identity (lossy): 1 = one-term BF16 operands, 2 = two-term (hi + lo) queries and probabilities, 0 = the
     // exact in-block kernel (default: opt-in, also with the FAST_I4 format, whose INT4 layers amplify the change
     // past the gate). The layer set defaults to the deepest layers (kMsaFlashLayers): the quality gate fails
@@ -260,7 +275,9 @@ Engine::Impl::Impl(Options o, dist::Communicator& c) : opt(std::move(o)), comm(c
         pf_idx_wmma_layers = strix::core::parse_layer_set(policy.idx_wmma_layers.c_str(), 0, kLayers, "STRIX_MM_PF_IDX_WMMA_LAYERS");
         if (!policy.note.empty()) std::fprintf(stderr, "minimax fast prefill: %s\n", policy.note.c_str());
         pf_fmt = policy.exchange_fmt;
-        if (pf_fmt != strix::xport::ExchangeFormat::f32)
+        if (strix::xport::exchange_block_bits(pf_fmt) != 0)
+            std::fprintf(stderr, "TP2 block-scaled prefill exchange: %s\n", policy.exchange_fmt_reason.c_str());
+        else if (pf_fmt != strix::xport::ExchangeFormat::f32)
             std::fprintf(stderr, "prefill identity tp2-xchg-%s FAST (TP2 prefill exchange with 16-bit partials: %s)\n",
                          strix::xport::exchange_format_name(pf_fmt), policy.exchange_fmt_reason.c_str());
     }
@@ -274,16 +291,16 @@ Engine::Impl::Impl(Options o, dist::Communicator& c) : opt(std::move(o)), comm(c
     if (i4_shadow && !model_fast_i4)
         throw std::invalid_argument("STRIX_MMX_FAST_I4_SHADOW needs STRIX_MMX_MODEL_FORMAT=fast_i4");
     if (model_fast_i4) {
-        const char* base0 = std::getenv("STRIX_MM_BASELINE");
+        const char* base0 = ::strix::levers::raw("STRIX_MM_BASELINE");
         const char* why = nullptr;
         if (!moe_opt) why = "needs the MoE kernels (STRIX_MM_MOE=off refused)";
         else if (fp32_prefill) why = "is a FAST identity (STRIX_MM_PREFILL_IDENTITY=fp32 refused)";
         else if (base0 != nullptr && *base0 != '\0' && std::strcmp(base0, "0") != 0) why = "is a FAST identity (STRIX_MM_BASELINE refused)";
         else if (!mmoe::iu4_built()) why = "needs a build with the IU4 core (strix_tiled_core)";
         if (why != nullptr) throw std::invalid_argument(std::string("STRIX_MMX_MODEL_FORMAT=fast_i4 ") + why);
-        i4_scope = fast_i4::scope(std::getenv("STRIX_MMX_FAST_I4_SCOPE"));
+        i4_scope = fast_i4::scope(::strix::levers::raw("STRIX_MMX_FAST_I4_SCOPE"));
         {
-            const char* a8 = std::getenv("STRIX_MMX_FAST_I4_A8");
+            const char* a8 = ::strix::levers::raw("STRIX_MMX_FAST_I4_A8");
             const std::string_view s = a8 == nullptr ? "" : a8;
             if (s.empty() || s == "0") i4_a8 = 0U;
             else if (s == "gate_up") i4_a8 = 1U;
@@ -291,11 +308,11 @@ Engine::Impl::Impl(Options o, dist::Communicator& c) : opt(std::move(o)), comm(c
             else if (s == "all") i4_a8 = 3U;
             else throw std::invalid_argument("STRIX_MMX_FAST_I4_A8 must be 0, gate_up, down or all");
             if (i4_scope != fast_i4::Scope::all) i4_a8 &= 1U;
-            const char* al = std::getenv("STRIX_MMX_FAST_I4_A8_LAYERS");
+            const char* al = ::strix::levers::raw("STRIX_MMX_FAST_I4_A8_LAYERS");
             i4_a8_layers = strix::core::parse_layer_set(al == nullptr || al[0] == 0 ? "!" : al, kFirstMoe, kLayers,
                                                         "STRIX_MMX_FAST_I4_A8_LAYERS");
         }
-        i4_min_rows = fast_i4::min_rows(std::getenv("STRIX_MMX_FAST_I4_MIN_ROWS"));
+        i4_min_rows = fast_i4::min_rows(::strix::levers::raw("STRIX_MMX_FAST_I4_MIN_ROWS"));
         jit_prefetch = env_flag("STRIX_MMX_FAST_I4_PREFETCH", false);
         jit_stats = env_flag("STRIX_MMX_FAST_I4_STATS", false);
     }
@@ -305,8 +322,9 @@ LoadReport Engine::Impl::load() {
     const auto t0 = Clock::now();
     const unsigned layouts = route::index_projection_layouts({index_attn, index_tiled, index_decode});
     const auto needs = [layouts](route::IndexLayout layout) { return (layouts & route::index_layout_bit(layout)) != 0; };
-    const auto index_bytes = route::index_weight_bytes(layouts, kHidden, kIdxLocal, 128, kLayers);
-    const auto index_saved = route::index_weight_bytes(route::kAllIndexLayouts, kHidden, kIdxLocal, 128, kLayers) - index_bytes;
+    const auto resident_layers = resident.layer_end - resident.layer_begin;
+    const auto index_bytes = route::index_weight_bytes(layouts, kHidden, kIdxLocal, 128, resident_layers);
+    const auto index_saved = route::index_weight_bytes(route::kAllIndexLayouts, kHidden, kIdxLocal, 128, resident_layers) - index_bytes;
     std::size_t index_free = 0, index_total = 0;
     hip_ok(hipMemGetInfo(&index_free, &index_total), "index weight admission");
     route::admit_index_weights(index_free, index_bytes);
@@ -320,8 +338,8 @@ LoadReport Engine::Impl::load() {
         lib.out_slice_later(to.u, pre + nm[1], rank * inter_local, inter_local);
         lib.in_slice_later(to.d, pre + nm[2], rank * inter_local, inter_local);
     };
-    w_in0 = dupload(pack.floats(kP + "layers.0.input_layernorm.weight"));
-    {
+    if (resident.layer_begin == 0U) {
+        w_in0 = dupload(pack.floats(kP + "layers.0.input_layernorm.weight"));
         const TensorInfo& e = pack.info(kP + "embed_tokens.weight");
         if (e.dtype != "BF16" || e.bytes != kVocab * kHidden * 2) throw std::runtime_error("unexpected embedding tensor");
         embed = dalloc<std::uint16_t>(kVocab * kHidden);
@@ -337,7 +355,7 @@ LoadReport Engine::Impl::load() {
                          moe::hip::router_wmma_form(), rp.router_wmma_layers.c_str());
         }
     }
-    for (unsigned L = 0; L < kLayers; ++L) {
+    for (unsigned L = resident.layer_begin; L < resident.layer_end; ++L) {
         Layer& y = layers[L];
         const std::string lp = kP + "layers." + std::to_string(L) + ".", a = lp + "self_attn.", b = lp + "block_sparse_moe.";
         lib.out_slice_later(y.q, a + "q_proj", rank * kQLocal, kQLocal);
@@ -431,7 +449,7 @@ LoadReport Engine::Impl::load() {
     }
     const std::uint64_t v0 = rank == 0 ? 0 : kVocabPad;
     vn = rank == 0 ? kVocabPad : kVocab - kVocabPad;
-    lib.out_slice_later(head, "language_model.lm_head", v0, vn);
+    if (resident.head) lib.out_slice_later(head, "language_model.lm_head", v0, vn);
     lib.publish();  // every linear prepared, every raw slice uploaded: the one wait of the load
     hip_ok(hipDeviceSynchronize(), "load head");
     lib.release_staging();
@@ -440,7 +458,7 @@ LoadReport Engine::Impl::load() {
     if (const char* mo = strix::envcfg::text("STRIX_MM_MOMENTS_OUT"); mo != nullptr && *mo != '\0' && opt.rank == 0)
         mom_tap = std::make_unique<sp4attn::MomentTap>(mo, kP, kLayers, kHidden);
     require_invariant_dense();  // reject an unexecutable identity before receipts or inference
-    if (model_fast_i4) setup_fast_i4();
+    if (model_fast_i4 && !resident.grouped) setup_fast_i4();
     route_levers();  // shared route receipt: requested vs effective, part of the rank fingerprint
     LoadReport r;
     r.seconds = secs(t0, Clock::now());
@@ -602,14 +620,14 @@ void Engine::Impl::alloc() {
                              hipHostMallocDefault), "trace ids host");
     }
     if (linears_loaded) {  // the largest call shape of each site (q+k+v, o, dense gate+up, dense down)
-        const Layer& y0 = layers[0];
+        const Layer& y0 = layers[resident.layer_begin];
         const mmoe::LinearJob qkv[3] = {{y0.rq, hn, kHidden, q, kQLocal}, {y0.rk, hn, kHidden, k, kKVLocal},
                                         {y0.rv, hn, kHidden, v, kKVLocal}};
         const mmoe::LinearJob o1{y0.ro, attn, kQLocal, part, kHidden};
         const mmoe::LinearJob gu[2] = {{y0.rdense.gate, hn, kHidden, big1, kDenseLocal}, {y0.rdense.up, hn, kHidden, big2, kDenseLocal}};
         const mmoe::LinearJob dn{y0.rdense.down, big1, kDenseLocal, part, kHidden};
-        const std::size_t wb = std::max({mmoe::linear_workspace_bytes(qkv, 3), mmoe::linear_workspace_bytes(&o1, 1),
-                                         mmoe::linear_workspace_bytes(gu, 2), mmoe::linear_workspace_bytes(&dn, 1)});
+        std::size_t wb = std::max(mmoe::linear_workspace_bytes(qkv, 3), mmoe::linear_workspace_bytes(&o1, 1));
+        if (!y0.moe) wb = std::max({wb, mmoe::linear_workspace_bytes(gu, 2), mmoe::linear_workspace_bytes(&dn, 1)});
         hip_ok(hipMalloc(&lin_ws, wb), "linear workspace");
         hip_ok(hipMemset(lin_ws, 0, wb), "linear workspace");
     }
@@ -698,13 +716,13 @@ void Engine::Impl::alloc() {
             if (pf_comm_interleave) {
                 grp_part.push_back(dalloc<float>(T * kHidden));
                 grp_remote.push_back(dalloc<float>(T * kHidden));
-            } else if (pf_fmt != strix::xport::ExchangeFormat::f32) {  // f16 exchange: each member's FP32 partial
+            } else if (pf_fmt != strix::xport::ExchangeFormat::f32) {  // packed exchange: each member's FP32 partial
                 grp_part.push_back(dalloc<float>(T * kHidden));
             }
         }
         // f16 exchange on the module path: the communicator backend's member partials (allocated by default) or
         // the ones above are the grouped producers' FP32 outputs; the module path never reads them otherwise.
-        pf_fmt_half_ready = pf_fmt != strix::xport::ExchangeFormat::f32 && grp_part.size() + 1 >= pf_group;
+        pf_packed_ready = pf_fmt != strix::xport::ExchangeFormat::f32 && grp_part.size() + 1 >= pf_group;
     }
     for (auto& bank : pf_fences) {
         for (unsigned c = 0; c < pf_group; ++c) {
@@ -798,7 +816,8 @@ void Engine::Impl::reserve_workspace(unsigned bound_rows) {
         add(m.u, in_of(m.u.cols), out_of(m.u.rows), T);
         add(m.d, in_of(m.d.cols), out_of(m.d.rows), T);
     };
-    for (const Layer& y : layers) {
+    for (unsigned layer = resident.layer_begin; layer < resident.layer_end; ++layer) {
+        const Layer& y = layers[layer];
         for (const Lin* l : {&y.q, &y.k, &y.v, &y.o}) add(*l, in_of(l->cols), out_of(l->rows), T);
         add_mlp(y.dense);
         add_mlp(y.shared);
@@ -819,15 +838,16 @@ void Engine::Impl::reserve_workspace(unsigned bound_rows) {
 void Engine::Impl::load_sp4_decode() {
     namespace sa = sp4attn;
     namespace w = strix::weight;
-    const auto want = sa::parse_request(defaults::prefill_policy(strix::envcfg::text).decode_sp4);
+    auto want = sa::parse_request(defaults::prefill_policy(strix::envcfg::text).decode_sp4);
+    want.head = want.head && resident.head;
     if (!want.any()) return;
-    const sa::Dims d{kHidden, kQ, kKV, kVocab, kVocabPad, kLayers, kWorld};
+    const sa::Dims d{kHidden, kQ, kKV, kVocab, kVocabPad, kLayers, opt.world};
     const char* pe = strix::envcfg::text("STRIX_MM_SP4_PACK");
     const std::string path = pe != nullptr && *pe != '\0' ? std::string(pe) : opt.model_dir + "/minimax-attn-head.sp4t.pack";
     const char* pin_env = strix::envcfg::text("STRIX_MM_SP4_PACK_ID");
     const std::string pin = pin_env != nullptr ? pin_env : "";
     // The shared rank-pack rule (strix/weight/sp4_rank_pack.hpp): this rank's needs, the pack facts, one decision.
-    const auto needs = sa::needs(want, opt.rank, d, kP);
+    const auto needs = sa::needs(want, opt.rank, d, kP, resident.layer_begin, resident.layer_end);
     w::LowbitPack pk;
     std::error_code ec;
     const bool exists = std::filesystem::exists(path, ec);
@@ -862,7 +882,7 @@ void Engine::Impl::load_sp4_decode() {
     };
     if (want.attention) {
         sp4_layers.resize(kLayers);
-        for (unsigned L = 0; L < kLayers; ++L) {
+        for (unsigned L = resident.layer_begin; L < resident.layer_end; ++L) {
             sp4_layers[L].q = place(L, sa::Site::q);
             sp4_layers[L].k = place(L, sa::Site::k);
             sp4_layers[L].v = place(L, sa::Site::v);
@@ -881,6 +901,8 @@ void Engine::Impl::load_sp4_decode() {
 }
 
 Engine::Engine(Options options, dist::Communicator& comm) : impl_(std::make_unique<Impl>(std::move(options), comm)) {}
+Engine::Engine(Options options, dist::Communicator& comm, const pair::TpBinding& stage)
+    : impl_(std::make_unique<Impl>(std::move(options), comm, &stage)) {}
 Engine::~Engine() = default;
 LoadReport Engine::load() {
     try {
@@ -1058,6 +1080,7 @@ std::vector<float> Engine::gate_logits(std::span<const std::uint32_t> tokens, st
 std::uint32_t Engine::agree(std::uint32_t value) { return impl_->agree(value); }
 std::uint32_t Engine::peer(std::uint32_t value) { return impl_->peer(value); }
 std::vector<float> Engine::last_logits(std::size_t rows) const {
+    if (!impl_->resident.head) throw std::logic_error("MiniMax front has no logits");
     if (rows == 0 || rows > impl_->opt.step_rows) throw std::invalid_argument("last_logits: target row capacity");
     std::vector<float> out(rows * impl_->vn);
     hip_ok(hipMemcpy(out.data(), impl_->logits, out.size() * 4, hipMemcpyDeviceToHost), "last logits");
@@ -1104,8 +1127,10 @@ void Engine::agree_pair(const ModelContentIdentity& model, bool serving, std::ui
             "prefill framing or CRC", "prefill message chunk", strix::serve::kPairStepRowsField};
         const strix::dist::Tag tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x4d4d484cU, 0U};
         (void)strix::pair::exchange_hello(hello, [&](auto out, auto in) { m.comm.exchange_host(out, in, tag); }, fields);
-        if (m.pf_fmt == strix::xport::ExchangeFormat::bf16 && (!m.pf_on || m.pf_force_comm))
-            throw std::invalid_argument("STRIX_TP2_EXCHANGE_FMT=bf16 requires active PFX prefill on both ranks");
+        if ((m.pf_fmt == strix::xport::ExchangeFormat::bf16 || strix::xport::exchange_block_bits(m.pf_fmt) != 0) &&
+            (!m.pf_on || m.pf_force_comm))
+            throw std::invalid_argument(std::string("STRIX_TP2_EXCHANGE_FMT=") + strix::xport::exchange_format_name(m.pf_fmt) +
+                                        " requires active PFX prefill on both ranks");
         std::printf("rank %u: route fingerprint %016llx agreed with the peer\n", m.opt.rank, static_cast<unsigned long long>(hello.route));
     } catch (...) {
         m.comm.cancel_pending("MiniMax pair hello failed");
@@ -1121,6 +1146,11 @@ std::uint32_t Engine::max_step_rows() const { return impl_->opt.step_rows; }
 void Engine::copy_slot(std::uint32_t dst, std::uint32_t src, std::uint64_t positions) { impl_->copy_slot(dst, src, positions); }
 void Engine::export_rows(std::uint32_t slot, std::uint64_t pos0, std::uint64_t n, void* host) const {
     impl_->state_rows(slot, pos0, n, static_cast<std::uint8_t*>(host), true);
+}
+void Engine::export_rows_layers(std::uint32_t slot, std::uint64_t pos0, std::uint64_t n,
+                                unsigned first_layer, unsigned end_layer, void* host) const {
+    if (first_layer >= end_layer || end_layer > kLayers) throw std::invalid_argument("export_rows_layers: layer range");
+    impl_->state_rows(slot, pos0, n, static_cast<std::uint8_t*>(host), true, first_layer, end_layer);
 }
 void Engine::import_rows(std::uint32_t slot, std::uint64_t pos0, std::uint64_t n, const void* host) {
     impl_->state_rows(slot, pos0, n, static_cast<std::uint8_t*>(const_cast<void*>(host)), false);
@@ -1158,9 +1188,9 @@ void Engine::set_prefill_headless(bool on) {
 bool Engine::prefill_headless() const { return impl_->pf_headless; }
 void Engine::set_prefill_exchange_f16(bool on) {
     impl_->no_task("set_prefill_exchange_f16");
-    if (impl_->pf_fmt == strix::xport::ExchangeFormat::bf16)
+    if (impl_->pf_fmt == strix::xport::ExchangeFormat::bf16 || strix::xport::exchange_block_bits(impl_->pf_fmt) != 0)
         throw std::invalid_argument("x16fmt A/B requires the f16 route");
-    if (on && !impl_->pf_fmt_half_ready && impl_->pf_fmt != strix::xport::ExchangeFormat::f16)
+    if (on && !impl_->pf_packed_ready && impl_->pf_fmt != strix::xport::ExchangeFormat::f16)
         throw std::invalid_argument("set_prefill_exchange_f16: start the process with STRIX_TP2_EXCHANGE_FMT=f16 (FAST)");
     impl_->pf_fmt = on ? strix::xport::ExchangeFormat::f16 : strix::xport::ExchangeFormat::f32;
 }
@@ -1312,6 +1342,8 @@ void Engine::set_prefill_exchanger(pfx::Exchanger* x, bool on) {
 }
 void Engine::set_prefill_xchg(bool on) {
     impl_->no_task("set_prefill_xchg");
+    if (!on && strix::xport::exchange_block_bits(impl_->pf_fmt) != 0)
+        throw std::invalid_argument("block-scaled TP2 exchange requires PFX prefill");
     if (on && impl_->pf == nullptr) throw std::logic_error("set_prefill_xchg: no prefill exchange module (STRIX_MM_PFX)");
     impl_->pf_on = on;
 }

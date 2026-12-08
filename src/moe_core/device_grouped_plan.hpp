@@ -76,6 +76,23 @@ constexpr bool fits_sparse_decode(const Args& a) {
            a.rows <= a.rows_per_tile && std::uint64_t{a.rows} * a.top_k <= kSparseAssignments;
 }
 
+// On a failed plan (repeated expert, expert out of range, non-finite weight, route status) the one-launch plan and
+// the PackedPlan chain both raise the failure word and publish zero tiles; the BITS they raise can differ (this plan
+// ORs the row's route status into kInvalid). That is unobservable: every reader of the word on this backend tests it
+// against zero (the tile kernels' early return in cuda/core/mma_tile_projection_body.inc and mma_tile.cuh, the
+// combine, the host's flag check), never a particular bit. A consumer that decodes failure bits must exclude the
+// one-launch plan first (pinned by the `faults` column of the fixture's plan cell: word != 0 and zero tiles, both).
+// Admission of the one-launch plan on a backend without the register decode: the chunk fits the two bit planes, one
+// descriptor per expert (rows <= rows_per_tile), experts in whole waves, plain publication, no histogram verdict.
+constexpr bool sparse_plan_admits(const device_grouped::Args& args) {
+    return device_grouped::fits_sparse_decode(args) && args.experts % 32U == 0U && !args.register_selected &&
+           args.out.publication == device_grouped::Publication::separate && !args.sparse_token_input &&
+           args.sparse_panels == 0U && !args.sparse_nan_seen;
+}
+// Launches of the plan stage of a grouped visit, counted on the code paths (device_plan.hpp PackedPlan::enqueue: scratch
+// clear, count, scan, scatter; then materialize).
+constexpr unsigned plan_launches(bool sparse) { return sparse ? 1U : 5U; }
+
 // Number of launch descriptors sufficient for any routing of the chunk.
 constexpr unsigned tile_bound(unsigned rows, unsigned top_k, unsigned experts, unsigned rows_per_tile) {
     const auto assignments = std::uint64_t(rows) * top_k;
@@ -143,6 +160,7 @@ STRIX_GROUPED_PLAN_HD void publish_tile(const Args& a, unsigned tile) {
 }  // namespace strix::moe_core::device_grouped
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
+#include "core/ordered_reduce.hpp"
 #include "moe_core/device_plan.hpp"
 
 namespace strix::moe_core::device_grouped {
@@ -254,7 +272,8 @@ __global__ void materialize(Args a) {
     write_tile(a, assignment, expert, base, remaining < a.rows_per_tile ? remaining : a.rows_per_tile);
 }
 
-#if defined(__HIPCC__)
+// The one-launch plan of a short decode chunk, both backends (CUDA: warps of 32 lanes, core::ordered_reduce's CUDA scan;
+// the tables are integers, so they equal PackedPlan + materialize word for word wherever both write).
 // At most 64 token-major assignments fit in two bit planes. An expert's
 // popcount gives its CSR length, and the popcount below an assignment gives
 // its source-order rank. The expert scan and descriptor writes need one CTA.
@@ -361,6 +380,7 @@ void materialize_sparse(Args a) {
     sparse_plan_block<Experts, TopK, ClearArrivals>(a);
 }
 
+#if defined(__HIPCC__)
 // materialize_sparse as the epilogue of the grouped BF16 router/top-k launch (route_wave_kernel.hpp
 // bf16_route_topk_hip, After hook): CTA b < image_chunks writes token-image chunk b before its projection; the
 // last-arrival CTA runs sparse_plan_block after the selection. Same expressions and stores as the separate launch.
@@ -405,28 +425,47 @@ struct SparsePlanAfterRoute {
     }
 };
 
-template<unsigned Experts, unsigned TopK>
-inline hipError_t enqueue_sparse(const Args& a, hipStream_t stream) {
-    if (!fits(a) || a.experts != Experts || a.top_k != TopK || a.register_selected || !fits_sparse_decode(a))
-        return hipErrorInvalidValue;
-    constexpr unsigned threads = sparse_plan_threads(Experts);
-    if (a.sparse_panels != 0U && !a.sparse_arrivals) return hipErrorInvalidValue;
-    const auto blocks = a.sparse_token_input
-        ? (std::uint64_t{a.rows} * a.workspace.hidden - 1U) / threads + 2U : 1U;
-    if (blocks > std::numeric_limits<unsigned>::max()) return hipErrorInvalidValue;
-    const auto launch = [&]<bool TokenImage, bool ClearArrivals>() {
-        hipLaunchKernelGGL((materialize_sparse<Experts, TopK, TokenImage, ClearArrivals>),
-                           dim3(static_cast<unsigned>(blocks)), dim3(threads), 0, stream, a);
-        return hipGetLastError();
-    };
-    if (a.sparse_token_input) {
-        if (a.sparse_panels != 0U) return launch.template operator()<true, true>();
-        return launch.template operator()<true, false>();
-    }
-    if (a.sparse_panels != 0U) return launch.template operator()<false, true>();
-    return launch.template operator()<false, false>();
-}
 #endif
+
+template<unsigned Experts, unsigned TopK>
+#if defined(__HIPCC__)
+inline hipError_t enqueue_sparse(const Args& a, hipStream_t stream) {
+    constexpr auto invalid_value = hipErrorInvalidValue;
+#else
+inline cudaError_t enqueue_sparse(const Args& a, cudaStream_t stream) {
+    constexpr auto invalid_value = cudaErrorInvalidValue;
+#endif
+#if !defined(__HIPCC__)
+    // The expert scan runs in whole warps: any other expert count is refused before the kernel is instantiated.
+    if constexpr (Experts % 32U != 0U) return invalid_value;
+    else
+#endif
+    {
+        if (!fits(a) || a.experts != Experts || a.top_k != TopK || a.register_selected || !fits_sparse_decode(a))
+            return invalid_value;
+        constexpr unsigned threads = sparse_plan_threads(Experts);
+        if (a.sparse_panels != 0U && !a.sparse_arrivals) return invalid_value;
+        const auto blocks = a.sparse_token_input
+            ? (std::uint64_t{a.rows} * a.workspace.hidden - 1U) / threads + 2U : 1U;
+        if (blocks > std::numeric_limits<unsigned>::max()) return invalid_value;
+        const auto launch = [&]<bool TokenImage, bool ClearArrivals>() {
+    #if defined(__HIPCC__)
+            hipLaunchKernelGGL((materialize_sparse<Experts, TopK, TokenImage, ClearArrivals>),
+                               dim3(static_cast<unsigned>(blocks)), dim3(threads), 0, stream, a);
+            return hipGetLastError();
+    #else
+            materialize_sparse<Experts, TopK, TokenImage, ClearArrivals><<<static_cast<unsigned>(blocks), threads, 0, stream>>>(a);
+            return cudaGetLastError();
+    #endif
+        };
+        if (a.sparse_token_input) {
+            if (a.sparse_panels != 0U) return launch.template operator()<true, true>();
+            return launch.template operator()<true, false>();
+        }
+        if (a.sparse_panels != 0U) return launch.template operator()<false, true>();
+        return launch.template operator()<false, false>();
+    }
+}
 
 template<unsigned Experts, unsigned TopK>
 using Planner = device_plan::PackedPlan<CsrPolicy<Experts, TopK>>;

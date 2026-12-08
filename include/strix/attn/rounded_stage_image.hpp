@@ -3,7 +3,10 @@
 #include <bit>
 #include <cstdint>
 
-#if defined(__HIPCC__) || defined(__CUDACC__)
+#if defined(__HIPCC__)
+// = __forceinline__, spelled without the HIP runtime header (shared headers stay SDK-free).
+#define STRIX_ROUNDED_IMAGE_HD __host__ __device__ inline __attribute__((always_inline))
+#elif defined(__CUDACC__)
 #define STRIX_ROUNDED_IMAGE_HD __host__ __device__ __forceinline__
 #else
 #define STRIX_ROUNDED_IMAGE_HD inline

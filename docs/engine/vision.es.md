@@ -8,7 +8,8 @@ en el par de dos nodos. Un [runtime de visión compartido](shared-cores.es.md#lo
 |---|---|
 | DeepSeek V4.1 | sí, en el par, con `--vision` |
 | GLM-5.3 Flash | borrador: `strix-glm5-rank --embed-rows` y `strix-glm5-serve --vision`, torre en CPU; el servidor funciona en el par (dos imágenes bien respondidas), `--embed-rows` aún sin ejecutar |
-| Qwen, MiniMax, Gemma | todavía no |
+| Qwen4 35B-A3B | adaptador y posiciones M-RoPE en el host (test `qwen-vision`); falta el empalme en el modelo de lenguaje, la CLI y el servidor; el archivo del proyector no está en los nodos ([adaptador](vision-adapters.md#qwen4-35b-a3b)) |
+| MiniMax, Gemma | todavía no |
 
 ## Uso
 

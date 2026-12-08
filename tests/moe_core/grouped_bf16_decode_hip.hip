@@ -640,7 +640,7 @@ void test_prefill_splits(const Fixture& fixture, std::span<const unsigned> rows,
     // Use the prefill dispatcher for every cut, including the M32/M64
     // crossover. A one-row member here exercises the grouped MoE program,
     // independently of the model's separate tight-prefill admission.
-    constexpr strix::lowprec::GroupedDecodeCapability caps{.activation = strix::lowprec::MatrixClass::bf16, .min_rows = 1U,
+    constexpr strix::lowprec::ExpertBatchDecodeCapability caps{.activation = strix::lowprec::MatrixClass::bf16, .min_rows = 1U,
         .max_rows = 64U, .register_wmma = false, .includes_verify = true};
     const auto run = [&](std::span<const unsigned> member) {
         const auto width = static_cast<unsigned>(member.size());

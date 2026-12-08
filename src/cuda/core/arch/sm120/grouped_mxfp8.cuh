@@ -1,8 +1,8 @@
 #pragma once
 // sm_120 body of the grouped MXFP8 expert projection (moeport phase 2 part F, MXFP8 coda layers; docs:
 // wave4/merge/moeport-SPEC.md). Stage layout, policy and coordinate maps: grouped_mxfp8_layout.hpp.
-// Adapted from vLLM (Apache-2.0), Inkling2 sm_120 overlay moe_sm120.py (_mxfp8_gemm: plan-driven grid, BM 16 / 64 / 128 tile
-// table, BK 128, three stages, PDL launch) and mxfp8.py (_mxfp8_block quantiser rule). Our form: mma.sync m16n8k32
+// Plan-driven grid with BM 16 / 64 / 128 tiles (see src/core/NOTICE.md for attribution):
+// BK 128, three stages and PDL launch. The projection uses mma.sync m16n8k32
 // kind::mxf8f6f4.block_scale (E4M3 x E4M3, UE8M0 per 32 inputs, scale_vec::1X) on a cp.async ring, fused epilogue
 // (expert scale x row scale, FP32 or BF16 store), PDL through resident_tail.
 //
@@ -12,6 +12,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
+
+#include "moe_core/expert_activation.hpp"
+#include "expert_fused.cuh"
 
 #include "grouped_mxfp8_layout.hpp"
 #include "../../ptx.cuh"
@@ -29,7 +33,7 @@ struct Expert {
 // Plan-driven projection. Sorted row s (expert-sorted assignment, plan tile s / tile_rows) reads activation image row
 // row_index[s] (identity when null; padding entries are never read) and writes output + s output_row (FP32 or BF16 elements).
 struct Args {
-    const std::uint32_t* plan{};      // moe_align plan words (grouped_w4a4_layout.hpp plan_*_word), max_ctas tiles
+    const std::uint32_t* plan{};      // expert_tile_assignment plan words (grouped_w4a4_layout.hpp plan_*_word), max_ctas tiles
     const Expert* experts{};
     const std::uint8_t* act_codes{};  // image row i: codes at i K
     const std::uint8_t* act_scales{}; // image row i: scales at i K / 32
@@ -40,6 +44,15 @@ struct Args {
     unsigned inputs{}, outputs{};
     unsigned max_ctas{}, tile_rows{};  // set by launch_small_m
 };
+
+struct GateQuantize {
+    std::uint8_t* codes;
+    std::uint8_t* scales;
+    const unsigned* failure;
+    float gate_cap, up_cap;
+};
+using FusedGateArgs = expert_fused::ProjectionArgs<Args, GateQuantize>;
+using FusedDownArgs = expert_fused::ProjectionArgs<Args, expert_fused::DownTail>;
 
 // Activation quantiser input: row r of the image is source row index[r] (identity when null), `width` values.
 template <class T>
@@ -91,10 +104,11 @@ __device__ __forceinline__ void mma_m16n8k32(float (&c)[4], const unsigned (&a)[
 }  // namespace detail
 
 // One warp per 32-input block, lane = input. Grid (cdiv(width / 32, 8), rows), 256 threads.
+// The body is one warp of grid block (bx, row); the small-M prologue (grouped_w4a4.cu small_m_prologue) runs it from a
+// flattened block range of its own grid.
 template <class T>
-__global__ void __launch_bounds__(256) quantize_rows(const QuantizeArgs<T> a, bool overlap) {
-    ::strix::cuda_core::resident_tail::enter_if(overlap);
-    const unsigned lane = threadIdx.x & 31U, block = blockIdx.x * 8U + (threadIdx.x >> 5U), row = blockIdx.y;
+__device__ __forceinline__ void quantize_rows_block(const QuantizeArgs<T>& a, unsigned bx, unsigned row) {
+    const unsigned lane = threadIdx.x & 31U, block = bx * 8U + (threadIdx.x >> 5U);
     if (block >= a.width / kBlock || row >= a.rows) return;
     const std::size_t source_row = a.index ? a.index[row] : row;
     const float x = detail::load_value(a.source + source_row * a.source_row + block * kBlock + lane);
@@ -107,10 +121,73 @@ __global__ void __launch_bounds__(256) quantize_rows(const QuantizeArgs<T> a, bo
     if (lane == 0U) a.scales[std::size_t{row} * (a.width / kBlock) + block] = e;
 }
 
+template <class T>
+__global__ void __launch_bounds__(256) quantize_rows(const QuantizeArgs<T> a, bool overlap) {
+    ::strix::cuda_core::resident_tail::enter_if(overlap);
+    quantize_rows_block<T>(a, blockIdx.x, blockIdx.y);
+}
+
+// Each group of eight lanes with the same lane % 4 owns 32 channels of
+// one row (grouped_mxfp8_layout.hpp gate_quantize_*). Reduce within that group using the standalone MXFP8 quantizer's
+// exponent and NaN rules, and write codes and the scale directly from registers. Used by the split small-M gate-up
+// (small_m_gate, a 64-output tile) and the fused body alike: the codes and scales equal activation + quantize_rows.
+template <class P, unsigned Fragments>
+__device__ __forceinline__ void store_quantized_gate(const FusedGateArgs& a,
+                                                    const float (&acc)[4][Fragments][4],
+                                                    unsigned first, unsigned rows, unsigned live,
+                                                    unsigned first_output, unsigned warp, unsigned lane, float outer) {
+    namespace act = ::strix::moe_core::expert_activation::detail;
+    const ::strix::moe::SoftcappedSwiglu<act::DeviceMath> activation{a.tail.gate_cap, a.tail.up_cap};
+    const unsigned width = a.outputs / 2U;
+    const unsigned first_col = first_output / 2U;
+#pragma unroll
+    for (unsigned nt = 0U; nt < Fragments; ++nt) {
+        if (nt >= live) continue;
+#pragma unroll
+        for (unsigned z = 0U; z < 2U; ++z) {
+            float values[2][2];
+            float amax = 0.0F;
+            unsigned nan = 0U;
+#pragma unroll
+            for (unsigned mt = 0U; mt < 2U; ++mt) {
+#pragma unroll
+                for (unsigned half = 0U; half < 2U; ++half) {
+                    const unsigned j = gate_quantize_accumulator(z, half);
+                    const auto bits = act::activate_bf16(activation, __fmul_rn(acc[mt][nt][j], outer),
+                                                        __fmul_rn(acc[mt + 2U][nt][j], outer));
+                    const float value = __uint_as_float(static_cast<unsigned>(bits) << 16U);
+                    values[mt][half] = value;
+                    amax = fmaxf(amax, fabsf(value));
+                    nan |= value != value;
+                }
+            }
+#pragma unroll
+            for (int delta = 4; delta <= 16; delta *= 2) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, delta));
+                nan |= __shfl_xor_sync(0xffffffffU, nan, delta);
+            }
+            const unsigned row = acc_row<P>(warp, nt, lane, z);
+            if (row >= rows) continue;
+            const auto scale = act_block_exponent(nan ? __int_as_float(0x7fc00000) : amax);
+            const float inverse = act_block_inverse(scale);
+            const std::size_t assignment = first + row;
+            auto* dst = a.tail.codes + assignment * width + first_col;
+#pragma unroll
+            for (unsigned mt = 0U; mt < 2U; ++mt) {
+#pragma unroll
+                for (unsigned half = 0U; half < 2U; ++half)
+                    dst[gate_quantize_channel(mt, half, lane)] =
+                        detail::e4m3_rn_satfinite(__fmul_rn(values[mt][half], inverse));
+            }
+            if (gate_quantize_scale_lane(lane)) a.tail.scales[assignment * (width / kBlock) + first_col / kBlock] = scale;
+        }
+    }
+}
+
 // Grid (outputs / BN, cdiv(tile_rows, BM), max_ctas). CTA (x, y, z): outputs [BN x, BN x + BN) of plan tile z, sorted rows
 // [z tile_rows + BM y, ... + BM) clipped to the tile's row_end. Tiles at or past the live word exit.
-template <class P, bool Bf16Out = false>
-__global__ void __launch_bounds__(Policy<P>::kThreads, 1) projection(const Args a, bool overlap) {
+template <class P, bool Bf16Out = false, class ProjArgs = Args>
+__global__ void __launch_bounds__(Policy<P>::kThreads, 1) projection(const ProjArgs a, bool overlap) {
     ::strix::cuda_core::resident_tail::enter_if(overlap);
     using Q = Policy<P>;
     using L = typename Q::Layout;
@@ -118,6 +195,13 @@ __global__ void __launch_bounds__(Policy<P>::kThreads, 1) projection(const Args 
     constexpr unsigned kCodeChunks = (8U * Q::kStageRows + T - 1U) / T, kScaleChunks = (Q::kStageRows + T - 1U) / T;
     namespace ptx = ::strix::cuda::core::ptx;
 
+    constexpr bool gate = std::is_same_v<ProjArgs, FusedGateArgs>;
+    if constexpr (gate) {
+        static_assert(Q::kBN == kGateQuantizeOutputs);
+        if (a.tail.failure && *a.tail.failure != 0U) return;
+    } else if constexpr (std::is_same_v<ProjArgs, FusedDownArgs>) {
+        if (a.tail.combine.failure && *a.tail.combine.failure != 0U) return;
+    }
     const unsigned tile = blockIdx.z;
     const unsigned live_tiles = a.plan[plan_live_word(a.max_ctas)];
     if (tile >= live_tiles || tile >= a.max_ctas) return;
@@ -130,6 +214,11 @@ __global__ void __launch_bounds__(Policy<P>::kThreads, 1) projection(const Args 
     const Expert ex = a.experts[expert];
     const unsigned K = a.inputs, first_output = blockIdx.x * Q::kBN;
     const std::size_t scale_row = K / kBlock;
+    const auto weight_row = [&](unsigned r) {
+        const unsigned logical = first_output + r;
+        if constexpr (gate) return moe_core::expert_small_m::paired_gate_channel(logical, a.outputs / 2U);
+        else return logical;
+    };
     const auto image_row = [&](unsigned r) -> std::size_t { return a.row_index ? a.row_index[first + r] : first + r; };
 
     extern __shared__ __align__(16) std::uint8_t smem[];
@@ -149,7 +238,7 @@ __global__ void __launch_bounds__(Policy<P>::kThreads, 1) projection(const Args 
         code_dst[j] = base + stage_offset(r, 16U * part);
         if (!code_issue[j]) continue;
         if (r < Q::kBN) {
-            code_src[j] = ex.codes + std::size_t{first_output + r} * K + 16U * part;
+            code_src[j] = ex.codes + std::size_t{weight_row(r)} * K + 16U * part;
         } else {
             const unsigned ar = r - Q::kBN;
             code_ok[j] = ar < rows;
@@ -169,7 +258,7 @@ __global__ void __launch_bounds__(Policy<P>::kThreads, 1) projection(const Args 
         scale_dst[j] = base + stage_offset(r, kScaleOffset);
         if (!scale_issue[j]) continue;
         if (r < Q::kBN) {
-            scale_src[j] = ex.scales + std::size_t{first_output + r} * scale_row;
+            scale_src[j] = ex.scales + std::size_t{weight_row(r)} * scale_row;
         } else {
             const unsigned ar = r - Q::kBN;
             scale_ok[j] = ar < rows;
@@ -245,25 +334,31 @@ __global__ void __launch_bounds__(Policy<P>::kThreads, 1) projection(const Args 
     }
     ptx::cp_async_wait<0>();
 
-    // Fused epilogue: expert scale x row scale, one FP32 product per (row, output).
+    if constexpr (gate) {
+        store_quantized_gate<P>(a, acc, first, rows, live, first_output, warp, lane, ex.scale);
+    } else {
+        // Fused epilogue: expert scale x row scale, one FP32 product per (row, output).
 #pragma unroll
-    for (unsigned nt = 0; nt < kN; ++nt) {
-        if (nt >= live) continue;
+        for (unsigned nt = 0; nt < kN; ++nt) {
+            if (nt >= live) continue;
 #pragma unroll
-        for (unsigned z = 0; z < 4U; ++z) {
-            const unsigned row = acc_row<P>(warp, nt, lane, z);
-            if (row >= rows) continue;
-            const float rs = a.row_scale ? a.row_scale[image_row(row)] : 1.0F;
-            const float m = __fmul_rn(ex.scale, rs);
-            const std::size_t at0 = std::size_t{first + row} * a.output_row + first_output;
+            for (unsigned z = 0; z < 4U; ++z) {
+                const unsigned row = acc_row<P>(warp, nt, lane, z);
+                if (row >= rows) continue;
+                const float rs = a.row_scale ? a.row_scale[image_row(row)] : 1.0F;
+                const float m = __fmul_rn(ex.scale, rs);
+                const std::size_t at0 = std::size_t{first + row} * a.output_row + first_output;
 #pragma unroll
-            for (unsigned mt = 0; mt < kM; ++mt) {
-                const std::size_t at = at0 + acc_output<P>(warp, mt, lane, z);
-                const float v = __fmul_rn(acc[mt][nt][z], m);
-                if constexpr (Bf16Out) static_cast<std::uint16_t*>(a.output)[at] = detail::bf16_rn(v);
-                else static_cast<float*>(a.output)[at] = v;
+                for (unsigned mt = 0; mt < kM; ++mt) {
+                    const std::size_t at = at0 + acc_output<P>(warp, mt, lane, z);
+                    const float v = __fmul_rn(acc[mt][nt][z], m);
+                    if constexpr (Bf16Out) static_cast<std::uint16_t*>(a.output)[at] = detail::bf16_rn(v);
+                    else static_cast<float*>(a.output)[at] = v;
+                }
             }
         }
+        if constexpr (std::is_same_v<ProjArgs, FusedDownArgs>)
+            expert_fused::combine_down<Q::kBN, Q::kBM>(a.tail, first, rows, first_output);
     }
 }
 
@@ -277,19 +372,19 @@ cudaError_t quantize(const QuantizeArgs<T>& args, cudaStream_t stream) {
 
 // Small-M launch, parallel to grouped_w4a4::sm120::launch_small_m: Policy = a grouped_w4a4 TilePolicy (SmallM16N32 ...),
 // grid (cdiv(N, BN), cdiv(tile_rows, BM), max_ctas) read straight from the plan (no descriptor pass).
-template <class P, bool Bf16Out = false>
-cudaError_t launch_small_m(const Args& args, unsigned max_ctas, unsigned tile_rows, cudaStream_t stream) {
+template <class P, bool Bf16Out = false, class ProjArgs = Args>
+cudaError_t launch_small_m(const ProjArgs& args, unsigned max_ctas, unsigned tile_rows, cudaStream_t stream) {
     using Q = Policy<P>;
     if (args.outputs % Q::kBN != 0U || args.inputs % Q::kBK != 0U || args.inputs == 0U || max_ctas == 0U ||
         max_ctas > 65535U || tile_rows == 0U || args.plan == nullptr || args.experts == nullptr)
         return cudaErrorInvalidValue;
-    const auto kernel = &projection<P, Bf16Out>;
-    if (Q::kSmemBytes > kDefaultSharedBytes) {
+    const auto kernel = &projection<P, Bf16Out, ProjArgs>;
+    if constexpr (Q::kSmemBytes > kDefaultSharedBytes) {
         const auto attr =
             cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(Q::kSmemBytes));
         if (attr != cudaSuccess) return attr;
     }
-    Args a = args;
+    auto a = args;
     a.max_ctas = max_ctas;
     a.tile_rows = tile_rows;
     const dim3 grid(args.outputs / Q::kBN, cdiv(tile_rows, Q::kBM), max_ctas);

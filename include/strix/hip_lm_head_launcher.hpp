@@ -3,6 +3,7 @@
 #include "strix/execution_binding.hpp"
 #include "strix/hip_runtime_launchers.hpp"
 #include "strix/launch_dispatch.hpp"
+#include "strix/core/mtp_launchers.hpp"
 
 #include <cstdint>
 #include <span>
@@ -96,8 +97,9 @@ private:
 // block once and keeps each row's R1 leaf/tree arithmetic, so every row's logits
 // equal its R1 launch bitwise. All rows share one head tensor; outputs are disjoint.
 inline constexpr std::uint32_t lm_head_window_max_rows = 8;
-// Cohort windows of several sessions: 16 or 32 rows (lm_head_known_window_rows_launch only).
-inline constexpr std::uint32_t lm_head_cohort_max_rows = 32;
+// Cohort windows of several sessions: up to 128 rows (kCohortOperatorMaxRows), run as one pass of
+// launches of at most 16 rows (lm_head_known_window_rows_launch / lm_head_rows_with_greedy only).
+inline constexpr std::uint32_t lm_head_cohort_max_rows = 128;
 void lm_head_known_window_rows_preflight(std::span<const ExecutionDispatchContext> rows,
     const HipLmHeadLauncherConfig& config);
 void lm_head_known_window_rows_launch(std::span<const ExecutionDispatchContext> rows,
@@ -119,23 +121,5 @@ void lm_head_rows_with_greedy(std::span<const ExecutionDispatchContext> rows,
 void lm_head_known_window_rows_launch_greedy(std::span<const ExecutionDispatchContext> rows,
     const HipLmHeadLauncherConfig& config, ExecutionBufferAddress partials, HipGreedyRowsReply* replies);
 
-// Source-only native MTP entry points; qualification is separate.
-struct MtpNativeContext;
-struct MtpTensorView;
-enum class HipMtpLmHeadRecipe : std::uint32_t {
-    generic256=0,
-    prefetch8_wave8_q8=1,
-};
-// Pure host recipe admission: no HIP calls or qualification. Unsupported fast
-// geometry/format uses the original generic native MTP head. Actual launches
-// still require the full retained-owner context and dynamic buffer checks.
-[[nodiscard]] HipMtpLmHeadRecipe select_hip_mtp_lm_head_recipe(const ModelContract&,const MtpTensorView&);
-[[nodiscard]] std::uint64_t hip_mtp_lm_head_profile_identity(const ModelContract&,const MtpTensorView&);
-void preflight_hip_mtp_lm_head(const MtpNativeContext&);
-void launch_hip_mtp_lm_head(const MtpNativeContext&,void* stream);
-// Raw MTP draft head over Q8_0 rows [rows][hidden]: the prefetch8 wave8 recipe
-// above, so each row's logit is bit-identical to the same row of the full head.
-void launch_hip_q8_head_rows(const std::uint16_t* hidden,const void* q8_rows,std::uint32_t hidden_size,
-    std::uint32_t rows,float* logits,void* stream);
-
+// Native MTP entry points: declared by the speculation layer (strix/core/mtp_launchers.hpp).
 }  // namespace strix

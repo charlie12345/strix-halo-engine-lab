@@ -8,6 +8,8 @@
 #endif
 #if defined(__HIPCC__)
 #include "mini_window_program_device_fixture.hpp"
+#include "strix/session/cli_output.hpp"
+#include "strix/session/head_gate_cli.hpp"
 #endif
 
 #include <algorithm>
@@ -23,6 +25,86 @@
 #include <vector>
 
 namespace strix::inkling2::test {
+
+#if defined(__HIPCC__)
+// Reuse a single weight load for independent text scores and same-decoder state checks.
+inline void qualification_boundary(const char* checkpoint, const char* manifest, const std::filesystem::path& out) {
+    constexpr unsigned first_score = 1023U, score_rows = 3U, context = 2052U, chunk = 128U, width = 4U;
+    const auto windows = session::read_head_gate_manifest(manifest, session::HeadGateMode::decode,
+                                                         score_rows, context, kOutputVocabulary);
+    if (windows.size() != 1U || windows.front().ids.size() != context)
+        throw std::invalid_argument("qualification needs one 2052-token teacher sequence");
+    const auto ids = std::span(windows.front().ids);
+    MiniResidentDecoder decoder(checkpoint, context, chunk, true, false, weight::kBf16WeightStorage, width);
+    if (decoder.max_verify_rows() != width) throw std::runtime_error("qualification verify width declined");
+    const auto text = ids.first(first_score + score_rows);
+    std::vector<float> logits(std::size_t{score_rows} * kOutputVocabulary);
+    session::run_head_gate_window(decoder, text, session::HeadGateMode::prefill, score_rows, kOutputVocabulary, logits);
+    session::write_logits(out / "prefill.f32", logits);
+    session::run_head_gate_window(decoder, text, session::HeadGateMode::decode, score_rows, kOutputVocabulary, logits);
+    session::write_logits(out / "decode.f32", logits);
+
+    const auto slot = decoder.slot_view(0U);
+    const auto ring = slot.plan.visit(MiniSessionStatePlan::visits().front()).kv.ring;
+    if (ring <= text.size() || ring + width > ids.size()) throw std::runtime_error("qualification did not allocate a wrapping KV ring");
+    const auto frontier = ring - 1U;
+    (void)decoder.prefill(ids.subspan(text.size(), frontier - text.size()));
+    const auto window = ids.subspan(frontier, width);
+    auto image = [&](unsigned rows) {
+        if (decoder.committed() != rows) throw std::runtime_error("unexpected qualification frontier");
+        auto bytes = decoder.capture_slot_checkpoint(0U, rows);
+        if (bytes.empty()) throw std::runtime_error("qualification checkpoint capture failed");
+        return bytes;
+    };
+    auto restore = [&](unsigned rows, std::span<const std::uint8_t> bytes) {
+        if (!decoder.restore_slot_checkpoint(0U, rows, bytes) || !std::ranges::equal(image(rows), bytes))
+            throw std::runtime_error("restored KV or convolution checkpoint differs");
+    };
+    const auto before = image(frontier);
+    std::array<unsigned, width> picks{};
+    std::vector<float> expected(std::size_t{width} * kOutputVocabulary);
+    const auto row = [](auto& scores, unsigned index) {
+        return std::span(scores).subspan(std::size_t{index} * kOutputVocabulary, kOutputVocabulary);
+    };
+    for (unsigned index = 0; index < width; ++index)
+        picks[index] = decoder.decode(window[index], row(expected, index));
+    const auto after = image(frontier + width);
+    const auto expected_state = window_state(decoder, frontier, width, {}, false);
+    restore(frontier, before);
+    std::vector<float> staged(expected.size());
+    const auto stage = [&](const unsigned* proposals, unsigned compare_rows) {
+        const auto result = decoder.forward_rows(proposals, width, MiniResidentDecoder::LogitRows::all, staged);
+        std::array<unsigned, width> actual{};
+        decoder.read_top(result, width, actual.data());
+        if (!std::equal(actual.begin(), actual.begin() + compare_rows, picks.begin()) ||
+            std::memcmp(staged.data(), expected.data(), std::size_t{compare_rows} * row(expected, 0).size_bytes()) != 0)
+            throw std::runtime_error("staged IDs or logits differ across physical rollover");
+    };
+    stage(window.data(), width);
+    decoder.commit(0U);
+    if (image(frontier) != before) throw std::runtime_error("discard changed the live cache or histories");
+    constexpr unsigned keep = 2U; // commit both sides of the physical wrap, discard the remaining two rows
+    std::array<unsigned, width> proposals{};
+    std::copy(window.begin(), window.end(), proposals.begin());
+    for (unsigned index = keep; index < width; ++index)
+        proposals[index] = (proposals[index] + 1U) % kOutputVocabulary;
+    stage(proposals.data(), keep);
+    decoder.commit(keep);
+    if (decoder.committed() != frontier + keep) throw std::runtime_error("partial commit advanced the wrong frontier");
+    for (unsigned index = keep; index < width; ++index) {
+        const auto actual = row(staged, index);
+        if (decoder.decode(window[index], actual) != picks[index] ||
+            std::memcmp(actual.data(), row(expected, index).data(), actual.size_bytes()) != 0)
+            throw std::runtime_error("decode diverged after partial commit across rollover");
+    }
+    if (image(frontier + width) != after) throw std::runtime_error("continuation left different live KV or histories");
+    WindowCompare comparison;
+    compare_window(expected_state, window_state(decoder, frontier, width, {}, false), "post-rollback", comparison);
+    if (comparison.failed) throw std::runtime_error("continuation changed per-visit state: " + comparison.first);
+    std::cout << "PASS Inkling Mini qualification positions=1023,1024,1025 ring=" << ring
+              << " restore=bitwise discard=bitwise partial=bitwise continuation=bitwise\n";
+}
+#endif
 
 // level / round_fold: the verify rows lever (STRIX_INK_VERIFY_ROWS) and the prepared-attention round fold, set on the
 // decoder right after construction as configure_mini_decoder does. The reference is the decoder's own per-row decode
@@ -254,13 +336,17 @@ int main(int argc, char** argv) {
         }
 #endif
 #if defined(__HIPCC__)
+        if (argc == 5 && std::string_view(argv[2]) == "--qualification-boundary") {
+            inkling2::test::qualification_boundary(argv[1], argv[3], argv[4]);
+            return 0;
+        }
         if (argc > 2 && std::string_view(argv[2]) == "--window-program")
             return inkling2::test::window_program_command(argv[1],
                 std::span(argv + 3, static_cast<std::size_t>(argc - 3)));
 #endif
         if (argc < 2)
             throw std::invalid_argument(
-                "expected MODEL.safetensors [--qualify-q8] [--grouped-decode] [--verify-rows] [--lanes-pick] [--round-fold] [--wide] [--served-window] [--graph-replays] [--fixed-dense]");
+                "expected MODEL.safetensors [--qualify-q8] [--expert-batch-decode] [--verify-rows] [--lanes-pick] [--round-fold] [--wide] [--served-window] [--graph-replays] [--fixed-dense]");
         auto storage = weight::kBf16WeightStorage;
         bool packed = true, round_fold = false, wide = false, served_window = false;
         bool graph_replays = false, fixed_dense = false;
@@ -268,7 +354,7 @@ int main(int argc, char** argv) {
         for (int i = 2; i < argc; ++i) {
             const std::string_view option{argv[i]};
             if (option == "--qualify-q8") storage = weight::kQ8WeightStorage;
-            else if (option == "--grouped-decode") packed = false;
+            else if (option == "--expert-batch-decode") packed = false;
             else if (option == "--verify-rows") level = 1U;
             else if (option == "--lanes-pick") level = 2U;
             else if (option == "--round-fold") round_fold = true;

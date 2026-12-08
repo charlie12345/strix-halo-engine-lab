@@ -1,8 +1,11 @@
 #pragma once
+#include "strix/spec/mtp/mtp_draft_cut.hpp"
+
 #include <cstdint>
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace strix {
@@ -30,6 +33,13 @@ struct HipMtpDraftHeadConfig {
     // Last member: aggregate initialisers that stop before it keep the Q8_0 source.
     HipMtpDraftHeadSource source=HipMtpDraftHeadSource::q8_0; // full mode needs q8_0 (it reads the head itself)
 };
+// Draft batch admission of two heads' forms (HipMtpDraftHead::shared_rows): compact heads only, both Q4 copies or
+// both Q8_0 rows gathered from a Q8_0 head (a static prefix vocabulary keeps Q8_0 rows: Qwen4), same source, width
+// and runner-up mode. The batch then runs that form's one-token arithmetic per member (same bits).
+[[nodiscard]] inline bool hip_mtp_draft_head_batch_forms(const HipMtpDraftHeadConfig& a,const HipMtpDraftHeadConfig& b) noexcept {
+    return !a.full && !b.full && a.q4==b.q4 && a.source==b.source && (a.q4 || a.source==HipMtpDraftHeadSource::q8_0) &&
+        a.hidden_size==b.hidden_size && a.runner_up==b.runner_up;
+}
 struct HipMtpDraftHeadStats {
     std::uint32_t rows=0,base_rows=0,context_rows=0,context_dropped=0;
 };
@@ -44,8 +54,20 @@ public:
     HipMtpDraftHead& operator=(const HipMtpDraftHead&)=delete;
     // Admits unseen context ids (up to the cap) and enqueues their row gather.
     void observe(std::span<const std::uint32_t> tokens);
-    // Clears mapped status/tokens; the previous chain must have completed.
+    // Clears mapped status/tokens and disarms the device cut; the previous chain must have completed.
     void begin_chain();
+    // After begin_chain: evaluate `cut` on the device as each step's probability is produced. A cut
+    // stores the chain depth (plus one) in a device word and in the mapped reply; later head steps of
+    // this chain exit at entry (no logits, no argmax, no completion count), so the caller must not
+    // wait_step() past the cut. `stream` must be the head's stream (orders the word's reset).
+    void arm_cut(const spec::MtpDraftCut& cut,void* stream,const spec::MtpDraftSchedule& schedule={});
+    [[nodiscard]] std::uint32_t completed_steps() const;
+    // Non-blocking read of the mapped cut: 0 while no step has cut, else the chain depth plus one.
+    // Final once the chain's stream has completed.
+    [[nodiscard]] std::uint32_t cut() const;
+    // The device cut word while a cut is armed (arm_cut until the next begin_chain), else nullptr. The chain
+    // passes it to every draft-step stage (MtpNativeContext::halt), so steps past a cut exit at entry.
+    [[nodiscard]] const std::uint32_t* armed_halt() const;
     // Head over the active rows for hidden BF16[hidden], then argmax into the
     // device token slot(step) and mapped token[step].
     void launch(const std::uint16_t* hidden,std::uint32_t step,void* stream);
@@ -75,6 +97,9 @@ public:
     // arrive. Equivalent to synchronising before reading probability(step). `stream` is the stream carrying
     // the step: the head's own, or the multi-session draft batch stream (launch_rows).
     void wait_step(std::uint32_t step,void* stream) const;
+    // wait_step for a chain with an armed cut: also returns once any step has cut (a step past the cut never
+    // publishes its count).
+    void wait_step_or_cut(std::uint32_t step,void* stream) const;
     // After wait_step(step): the token the step selected (unchecked; a hint, e.g. for cache warming).
     [[nodiscard]] std::uint32_t step_token(std::uint32_t step) const;
     // Sampled drafts: after wait_step(step), copy the active rows' logits to the host,
@@ -99,8 +124,12 @@ public:
     // Device views for tests: compact logits [rows] and real ids [rows] (null in full mode).
     [[nodiscard]] const float* logits() const noexcept;
     [[nodiscard]] const std::uint32_t* ids() const noexcept;
-    // Little-endian uint32 token ids; ids >= vocabulary are rejected.
+    // A comma-separated list of little-endian uint32 token-id files and id ranges, their union in list order (first
+    // occurrence kept); ids >= vocabulary are rejected. A range entry is "prefix:N" (ids [0,N): the frequent BPE ids)
+    // or "controls:A-B" (ids [A,B): a tokenizer's added/control ids; "controls:A" runs to the vocabulary).
     [[nodiscard]] static std::vector<std::uint32_t> read_token_file(const std::string& path,std::uint32_t vocabulary);
+    // An id-range entry of the list above (not a file).
+    [[nodiscard]] static bool is_vocabulary_range(std::string_view entry) noexcept;
     // "auto:DIR": DIR/core32k.bin plus the DIR/pack-<lang>16k.bin holding the most prompt tokens, when that is
     // at least 2 tokens and 5 % of the prompt (otherwise the core alone). Any other spec is returned unchanged.
     // `chosen` receives a short description of the selection. STRIX_MTP_DRAFT_VOCAB=2 uses pack2-<lang>.bin for the
@@ -108,6 +137,7 @@ public:
     [[nodiscard]] static std::string resolve_vocabulary_spec(const std::string& spec,
         std::span<const std::uint32_t> prompt,std::uint32_t vocabulary,std::string& chosen);
 private:
+    void wait_published(std::uint32_t step,void* stream,bool or_cut) const;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

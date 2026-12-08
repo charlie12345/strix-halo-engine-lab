@@ -8,13 +8,15 @@
 #include "strix/ds41_fast_profile.hpp"
 #include "strix/ds41_prefill_precision.hpp"
 #include "strix/hip_ds41_prefill.hpp"
-#include "strix/moe/route_project.hpp"
+#include "strix/moe/router_logit_projection.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include "strix/lever_cache.hpp"
 
+#include "moe_core/route_block_scores.hpp"
 #include "moe_core/grouped_integer_decode.hpp"
 #include "moe_core/grouped_a8_f16.hpp"
 #include "moe_core/class_tree.hpp"
@@ -40,7 +42,7 @@ void check(hipError_t status, const char* what) {
 // ---- Format helpers (the decode kernels' integer forms, hip_ds41_formats.hip) ----
 
 __device__ const unsigned long long prefill_iq2_grid[256] = {
-#include "strix/ds41_iq2_xxs_grid.inc"
+#include "strix/ggml_iq2_xxs_grid.inc"
 };
 typedef int v4i __attribute__((ext_vector_type(4)));
 typedef int v8i __attribute__((ext_vector_type(8)));
@@ -270,54 +272,6 @@ __global__ __launch_bounds__(prouter2_threads) void prefill_router_scores_v2_ker
     }
 }
 
-// Top-k of one row per block, as the decode router's selection: repeated arg-max of score + bias
-// (larger value, then lower id), weights from the unbiased scores in selection order.
-__global__ __launch_bounds__(256) void prefill_router_select_kernel(RouterView view) {
-    __shared__ float biased[1024];
-    __shared__ float best_value[256];
-    __shared__ unsigned best_index[256];
-    __shared__ unsigned chosen[16];
-    const unsigned r = blockIdx.x, t = threadIdx.x;
-    const float* scores = view.scores + static_cast<unsigned long long>(r) * view.experts;
-    const float* bias = strix::moe::route_row_bias(view.image_rows, r, view.bias_image, view.bias);
-    for (unsigned e = t; e < view.experts; e += 256U) biased[e] = scores[e] + bias[e];
-    __syncthreads();
-    for (unsigned k = 0; k < view.top_k; ++k) {
-        float v = 0.0F;
-        unsigned index = view.experts;
-        for (unsigned e = t; e < view.experts; e += 256U) {
-            bool taken = false;
-            for (unsigned j = 0; j < k; ++j) taken = taken || chosen[j] == e;
-            if (taken) continue;
-            if (index == view.experts || biased[e] > v) { v = biased[e]; index = e; }
-        }
-        best_value[t] = v; best_index[t] = index;
-        __syncthreads();
-        for (unsigned stride = 128U; stride; stride /= 2U) {
-            if (t < stride) {
-                const float ov = best_value[t + stride];
-                const unsigned oi = best_index[t + stride];
-                const bool better = oi != view.experts &&
-                    (best_index[t] == view.experts || ov > best_value[t] || (ov == best_value[t] && oi < best_index[t]));
-                if (better) { best_value[t] = ov; best_index[t] = oi; }
-            }
-            __syncthreads();
-        }
-        if (t == 0U) chosen[k] = best_index[0];
-        __syncthreads();
-    }
-    if (t == 0U) {
-        float sum = 0.0F;
-        for (unsigned k = 0; k < view.top_k; ++k) sum = sum + scores[chosen[k]];
-        const float denominator = sum + 1e-20F;
-        for (unsigned k = 0; k < view.top_k; ++k) {
-            const float s = scores[chosen[k]];
-            view.ids[r * view.top_k + k] = chosen[k];
-            view.weights[r * view.top_k + k] = (view.top_k > 1U ? s / denominator : s) * view.route_scale;
-        }
-    }
-}
-
 // ---- Routes on the device ----
 
 // Experts [first, end) only (a rank's slice); expert indices below are relative to first.
@@ -328,10 +282,10 @@ __global__ __launch_bounds__(256) void route_count_kernel(const unsigned* ids, u
     const unsigned id = ids[s];
     if (id >= first && id < end) atomicAdd(counts + (id - first), 1U);
 }
-// One block, histogram split (PrefillRoutesBuffers::sparse_max > 0): sparse experts (1..sparse_max entries) first, in
+// One block, histogram split (PrefillExpertAssignmentsBuffers::sparse_max > 0): sparse experts (1..sparse_max entries) first, in
 // ascending expert, with batches of 8 in the sparse arrays; then the dense experts with batches of batch_rows.
 __global__ __launch_bounds__(1024) void route_scan_split_kernel(const unsigned* counts, unsigned experts, unsigned batch_rows,
-                                                                PrefillRoutesBuffers out) {
+                                                                PrefillExpertAssignmentsBuffers out) {
     __shared__ unsigned scan[4][1024];
     const unsigned e = threadIdx.x;
     const unsigned c = e < experts ? counts[e] : 0U;
@@ -375,7 +329,7 @@ __global__ __launch_bounds__(1024) void route_scan_split_kernel(const unsigned* 
 }
 // One block: begins (exclusive scan of the counts) and the batch descriptors in ascending expert.
 __global__ __launch_bounds__(1024) void route_scan_kernel(const unsigned* counts, unsigned experts, unsigned batch_rows,
-                                                          PrefillRoutesBuffers out) {
+                                                          PrefillExpertAssignmentsBuffers out) {
     __shared__ unsigned entries[1024], batches[1024];
     const unsigned e = threadIdx.x;
     const unsigned c = e < experts ? counts[e] : 0U, nb = (c + batch_rows - 1U) / batch_rows;
@@ -404,7 +358,7 @@ __global__ __launch_bounds__(1024) void route_scan_kernel(const unsigned* counts
 }
 // One block per expert: its slots in ascending order (ordered compaction over the id array).
 __global__ __launch_bounds__(256) void route_fill_kernel(const unsigned* ids, unsigned slots, unsigned top_k, unsigned first,
-                                                         PrefillRoutesBuffers out) {
+                                                         PrefillExpertAssignmentsBuffers out) {
     __shared__ unsigned wave_counts[8];
     const unsigned local = blockIdx.x, expert = first + local, wave = threadIdx.x / 32U, lane = threadIdx.x % 32U;
     unsigned at = out.begins[local];
@@ -427,7 +381,7 @@ __global__ __launch_bounds__(256) void route_fill_kernel(const unsigned* ids, un
 }
 // Per row: slots in ascending expert id and how many ids are below split.
 __global__ __launch_bounds__(256) void route_order_kernel(const unsigned* ids, unsigned rows, unsigned top_k, unsigned split,
-                                                          PrefillRoutesBuffers out) {
+                                                          PrefillExpertAssignmentsBuffers out) {
     const unsigned row = blockIdx.x * 256U + threadIdx.x;
     if (row >= rows) return;
     unsigned expert[16], slot[16], low = 0U;
@@ -449,7 +403,7 @@ StageLayout stage_layout(unsigned width, unsigned batch_rows) {
 // STRIX_DS41_PREFILL_STAGE=1 keeps 16-row batches on the stage kernels (comparison only).
 bool stage_forced() {
     static strix::lever_cache<bool> forced{[] {
-        const char* v = std::getenv("STRIX_DS41_PREFILL_STAGE");
+        const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_STAGE");
         return v != nullptr && std::strcmp(v, "1") == 0;
     }};
     return forced.get();
@@ -469,26 +423,26 @@ int prefill_form() {
 // v2_fma | v2_part (v2_decode measured slower than the lean decoder: opt-in only; v2_part is always added). STRIX_DS41_PREFILL_MOE_BAND: blocks in bands of N batches (0 or 1: batch-fastest order as before), default 4.
 unsigned prefill_v2() {
     if (prefill_form() != 7) return 0U;
-    const char* v = std::getenv("STRIX_DS41_PREFILL_MOE_V2");
+    const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_MOE_V2");
     if (v && std::strcmp(v, "0") == 0) return 0U;
-    const char* m = std::getenv("STRIX_DS41_PREFILL_MOE_V2_MASK");
+    const char* m = ::strix::levers::raw("STRIX_DS41_PREFILL_MOE_V2_MASK");
     unsigned mask = v2_on | (m && *m ? static_cast<unsigned>(std::strtoul(m, nullptr, 0)) & (v2_decode | v2_fma | v2_part | v2_pin | v2_signs | v2_signs16 | v2_pipe) : v2_fma | v2_part);
     // STRIX_DS41_PREFILL_MOE_V2_SIGNS (=1 / =16, read per call; opt-in): v2_signs / v2_signs16, the IQ2_XXS gate/up sign
     // masks from an LDS table (8- / 16-byte entries). Same bits; measured slower (8K gate/up +7 % / +13 %): -19 % VALU but
     // 5x the LDS wait cycles (random-index table reads).
     if (!(m && *m)) {
-        const char* sg = std::getenv("STRIX_DS41_PREFILL_MOE_V2_SIGNS");
+        const char* sg = ::strix::levers::raw("STRIX_DS41_PREFILL_MOE_V2_SIGNS");
         if (sg && std::strcmp(sg, "1") == 0) mask |= v2_signs;
         if (sg && std::strcmp(sg, "16") == 0) mask |= v2_signs16;
         // STRIX_DS41_PREFILL_MOE_V2_PIPE=1 (opt-in): v2_pipe, the IQ2_XXS decode's LDS reads one group ahead (same bits;
         // measured +10 % at 8K)
-        const char* pp = std::getenv("STRIX_DS41_PREFILL_MOE_V2_PIPE");
+        const char* pp = ::strix::levers::raw("STRIX_DS41_PREFILL_MOE_V2_PIPE");
         if (pp && std::strcmp(pp, "1") == 0) mask |= v2_pipe;
     }
     // STRIX_DS41_PREFILL_MOE_V2_PIN (=1 on, read per call; opt-in): v2_pin, the WMMAs on bank-pinned registers. Measured
     // (rank bench, same bits): routed gate/up and down neutral (+-1 %), the Q8_0 shared expert 3-14 % slower.
     if (!(m && *m)) {
-        const char* pin = std::getenv("STRIX_DS41_PREFILL_MOE_V2_PIN");
+        const char* pin = ::strix::levers::raw("STRIX_DS41_PREFILL_MOE_V2_PIN");
         if (pin && std::strcmp(pin, "1") == 0) mask |= v2_pin;
     }
     // Only implemented combinations: the sign-table and pipelined decoders exist in the pinned form (they imply v2_pin),
@@ -500,17 +454,17 @@ unsigned prefill_v2() {
 // STRIX_DS41_PREFILL_MOE_V2_Q8 (read per call; default on, =0 off; needs v2): the Q8_0 split kernels (the shared expert's
 // gate/up and down) on split_gate_up_v2_kernel / split_down_v2_kernel with direct per-lane weight reads; the same bits.
 bool prefill_v2_q8() {
-    const char* v = std::getenv("STRIX_DS41_PREFILL_MOE_V2_Q8");
+    const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_MOE_V2_Q8");
     return !(v && std::strcmp(v, "0") == 0);
 }
 unsigned prefill_band() {
-    const char* v = std::getenv("STRIX_DS41_PREFILL_MOE_BAND");
+    const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_MOE_BAND");
     return v && *v ? static_cast<unsigned>(std::strtoul(v, nullptr, 10)) : 4U;
 }
 // STRIX_DS41_PREFILL_MOE_R2=1 (opt-in, read per call; needs v2): 32-row batches, IQ2_XXS gate/up on r2_gate_up_kernel and
 // Q2_K down on split_down_v2_kernel in 16-row halves; the same bits.
 bool prefill_r2() {
-    const char* v = std::getenv("STRIX_DS41_PREFILL_MOE_R2");
+    const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_MOE_R2");
     return v && std::strcmp(v, "1") == 0 && (prefill_v2() & v2_on) != 0U && !stage_forced();
 }
 template <WeightFormat Format, unsigned L>
@@ -592,7 +546,7 @@ void launch_split_down(const PrefillDownView& view, hipStream_t stream) {
     default: launch_split_down_form<Format, 4>(view, stream); break;
     }
 }
-void require_routes(const PrefillRoutesView& r) {
+void require_routes(const PrefillExpertAssignmentsView& r) {
     if (!r.begins || !r.entry_rows || !r.entry_slots || !r.batch_expert || !r.batch_begin || !r.batch_count || !r.batch_total ||
         r.max_batches == 0U || (r.batch_rows != 16U && r.batch_rows != 32U))
         throw std::invalid_argument("ds41 prefill routes view is inconsistent");
@@ -637,8 +591,8 @@ void launch_down(const PrefillDownView& view, hipStream_t stream) {
 
 } // namespace
 
-void enqueue_build_prefill_routes(const std::uint32_t* ids, std::uint32_t rows, std::uint32_t top_k, std::uint32_t experts,
-                                  std::uint32_t split, std::uint32_t batch_rows, const PrefillRoutesBuffers& out, void* stream,
+void enqueue_build_prefill_expert_assignments(const std::uint32_t* ids, std::uint32_t rows, std::uint32_t top_k, std::uint32_t experts,
+                                  std::uint32_t split, std::uint32_t batch_rows, const PrefillExpertAssignmentsBuffers& out, void* stream,
                                   std::uint32_t first, std::uint32_t end) {
     if (end == 0U) end = experts;
     if (first >= end || end > experts) throw std::invalid_argument("ds41 prefill route build: expert range");
@@ -662,9 +616,9 @@ void enqueue_build_prefill_routes(const std::uint32_t* ids, std::uint32_t rows, 
     check(hipGetLastError(), "route build launch");
 }
 
-PrefillRoutesView prefill_routes_view(const PrefillRoutesBuffers& b, std::uint32_t rows, std::uint32_t top_k, std::uint32_t experts,
+PrefillExpertAssignmentsView prefill_expert_assignments_view(const PrefillExpertAssignmentsBuffers& b, std::uint32_t rows, std::uint32_t top_k, std::uint32_t experts,
                                       std::uint32_t batch_rows) {
-    PrefillRoutesView v;
+    PrefillExpertAssignmentsView v;
     v.begins = b.begins; v.entry_rows = b.entry_rows; v.entry_slots = b.entry_slots; v.batch_expert = b.batch_expert;
     v.batch_begin = b.batch_begin; v.batch_count = b.batch_count; v.batch_total = b.batch_total;
     v.max_batches = prefill_max_batches(rows, top_k, experts, batch_rows);
@@ -684,7 +638,7 @@ void enqueue_prefill_router(const RouterView& view, void* stream) {
     v.wide_stage = wide && view.wide_stage && view.hidden % 4U == 0U && reinterpret_cast<std::uintptr_t>(view.x) % 16U == 0U &&
                    reinterpret_cast<std::uintptr_t>(view.weight) % 16U == 0U;
     // STRIX_DS41_PREFILL_ROUTER_V2 (read per call; default on, =0 off): the v2 scores kernel, the same bits
-    const char* v2_env = std::getenv("STRIX_DS41_PREFILL_ROUTER_V2");
+    const char* v2_env = ::strix::levers::raw("STRIX_DS41_PREFILL_ROUTER_V2");
     const bool v2 = !(v2_env && v2_env[0] == '0') && v.wide_stage; // 16-byte staging admitted (alignment, hidden % 4)
     if (v2) {
         // experts fastest: the blocks of one row tile run together and share its activations in the L2
@@ -694,7 +648,7 @@ void enqueue_prefill_router(const RouterView& view, void* stream) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, prefill_router_scores_kernel, dim3((view.rows + prouter_rows - 1U) / prouter_rows,
                            (view.experts + prouter_experts - 1U) / prouter_experts), dim3(prouter_threads), 0, queue, v);
     }
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, prefill_router_select_kernel, dim3(view.rows), dim3(256), 0, queue, view);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, moe_core::route_block_scores_kernel<RouterView>, dim3(view.rows), dim3(256), 0, queue, view);
     check(hipGetLastError(), "prefill router launch");
 }
 
@@ -833,7 +787,7 @@ void enqueue_prefill_gate_up(WeightFormat format, const PrefillGateUpView& view,
     if (view.routes.batch_rows == 32U && format == WeightFormat::iq2_xxs && view.hidden % (split_chunk_groups * 32U) == 0U && prefill_r2()) {
         // STRIX_DS41_PREFILL_MOE_R2_GU=w: w2_gate_up_kernel (one pass, 32 waves) instead of r2_gate_up_kernel (same bits;
         // measured +30 % at 8K vs v2: one 32-wave workgroup per WGP, 192 VGPR with spills)
-        if (const char* gu = std::getenv("STRIX_DS41_PREFILL_MOE_R2_GU"); gu && std::strcmp(gu, "w") == 0) {
+        if (const char* gu = ::strix::levers::raw("STRIX_DS41_PREFILL_MOE_R2_GU"); gu && std::strcmp(gu, "w") == 0) {
             const unsigned m = prefill_v2();
             const dim3 grid(view.routes.max_batches, view.inter / 32U);
             if ((m & (v2_pin | v2_signs)) == (v2_pin | v2_signs))
@@ -889,7 +843,7 @@ void enqueue_prefill_down(WeightFormat format, const PrefillDownView& view, void
     if (fast_moe() && format == WeightFormat::q2_k && view.width % 256U == 0U && view.outputs % 256U == 0U &&
         view.routes.batch_rows <= relaxed_rows) {
         // STRIX_DS41_FAST_MOE_DOWN_ROWS (read per call; default 32, =64 the previous row groups): the same bits either way
-        const char* rows_env = std::getenv("STRIX_DS41_FAST_MOE_DOWN_ROWS");
+        const char* rows_env = ::strix::levers::raw("STRIX_DS41_FAST_MOE_DOWN_ROWS");
         const bool rows32 = !(rows_env && std::strcmp(rows_env, "64") == 0) && view.routes.batch_rows <= 32U;
         const bool swap = fast_moe_order() && view.routes.max_batches <= 65535U;  // grid y limit
         const dim3 grid = swap ? dim3(view.outputs / 256U, view.routes.max_batches) : dim3(view.routes.max_batches, view.outputs / 256U);
@@ -908,7 +862,7 @@ void enqueue_prefill_down(WeightFormat format, const PrefillDownView& view, void
     }
     if (view.routes.batch_rows == 32U && format == WeightFormat::q2_k && view.width % 256U == 0U && prefill_r2()) {
         // STRIX_DS41_PREFILL_MOE_R2_DOWN=0: the v2 down kernel in 16-row halves instead of r2_down_kernel
-        const char* rd = std::getenv("STRIX_DS41_PREFILL_MOE_R2_DOWN");
+        const char* rd = ::strix::levers::raw("STRIX_DS41_PREFILL_MOE_R2_DOWN");
         if (rd && std::strcmp(rd, "0") == 0) launch_split_down<WeightFormat::q2_k>(view, queue);
         else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, r2_down_kernel, dim3(view.routes.max_batches, view.outputs / 64U), dim3(split_threads), r2d_lds, queue, view,
                                 prefill_band());
@@ -958,8 +912,8 @@ PrefillMoe::PrefillMoe(const PrefillMoeWeights& weights, std::uint32_t top_k, st
         throw std::invalid_argument("ds41 prefill MoE configuration is inconsistent");
     if (w_.down_width == 0U) w_.down_width = w_.inter;
     const std::uint64_t owned = end_ - first_;
-    if (const char* v = std::getenv("STRIX_DS41_PREFILL_WINDOW_MEAN"); v && *v) window_mean_ = std::strtod(v, nullptr);
-    if (const char* v = std::getenv("STRIX_DS41_PREFILL_SELECT"); v && *v) select_hist_ = std::strcmp(v, "mean") != 0;
+    if (const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_WINDOW_MEAN"); v && *v) window_mean_ = std::strtod(v, nullptr);
+    if (const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_SELECT"); v && *v) select_hist_ = std::strcmp(v, "mean") != 0;
     const auto layout = prefill_moe_layout(chunk_rows, top_k, static_cast<std::uint32_t>(owned), w_.hidden, w_.inter, w_.down_width);
     const bool pad = w_.down_width != w_.inter;
     scratch_bytes_ = layout.bytes;
@@ -1018,7 +972,7 @@ void PrefillMoe::experts_rows(const PrefillMoeInputs& in, std::uint32_t row0, st
     // call would otherwise move small chunks onto the exact window kernels)
     const bool window = !fast_moe() && !fast_i4() && static_cast<double>(rows) * top_k_ <= window_mean_ * owned;
     const std::uint32_t batch_rows = window ? 8U : selected_batch_rows(rows);
-    enqueue_build_prefill_routes(ids, rows, top_k_, experts_, split_, batch_rows, routes_, stream, first_, end_);
+    enqueue_build_prefill_expert_assignments(ids, rows, top_k_, experts_, split_, batch_rows, routes_, stream, first_, end_);
     if (window) {
         // Each batch (<= 8 entries of one expert) is one window block of the decode kernels.
         RoutesView gr;
@@ -1040,7 +994,7 @@ void PrefillMoe::experts_rows(const PrefillMoeInputs& in, std::uint32_t row0, st
         enqueue_routes_product(w_.down_format, dn, stream);
         return;
     }
-    const auto view = prefill_routes_view(routes_, rows, top_k_, owned, batch_rows);
+    const auto view = prefill_expert_assignments_view(routes_, rows, top_k_, owned, batch_rows);
     PrefillGateUpView gu;
     gu.gate = w_.gate; gu.up = w_.up; gu.expert_stride_bytes = w_.gate_row_bytes * w_.inter; gu.row_bytes = w_.gate_row_bytes;
     gu.hidden = w_.hidden; gu.inter = w_.inter; gu.routes = view;
@@ -1063,7 +1017,7 @@ void PrefillMoe::enqueue_experts_split(const PrefillMoeInputs& in, std::uint32_t
     const auto* ids = in.ids + static_cast<std::uint64_t>(row0) * top_k_;
     routes_.sparse_max = window_mean_ > 0.0 && !fast_moe() ? static_cast<std::uint32_t>(window_mean_) : 0U;   // FAST MoE: no sparse split
     const unsigned batch_rows = selected_batch_rows(rows);
-    enqueue_build_prefill_routes(ids, rows, top_k_, experts_, split_, batch_rows, routes_, stream, first_, end_);
+    enqueue_build_prefill_expert_assignments(ids, rows, top_k_, experts_, split_, batch_rows, routes_, stream, first_, end_);
     const auto* codes = in.codes + static_cast<std::uint64_t>(row0) * w_.hidden;
     const auto* deltas = in.deltas + static_cast<std::uint64_t>(row0) * (w_.hidden / 32U);
     if (routes_.sparse_max > 0U) {
@@ -1083,7 +1037,7 @@ void PrefillMoe::enqueue_experts_split(const PrefillMoeInputs& in, std::uint32_t
         dn.width = w_.down_width; dn.outputs = w_.hidden; dn.routes = dr; dn.codes = down_codes(); dn.deltas = down_deltas(); dn.out = raw_;
         enqueue_routes_product(w_.down_format, dn, stream);
     }
-    const auto view = prefill_routes_view(routes_, rows, top_k_, owned, batch_rows);
+    const auto view = prefill_expert_assignments_view(routes_, rows, top_k_, owned, batch_rows);
     PrefillGateUpView gu;
     gu.gate = w_.gate; gu.up = w_.up; gu.expert_stride_bytes = w_.gate_row_bytes * w_.inter; gu.row_bytes = w_.gate_row_bytes;
     gu.hidden = w_.hidden; gu.inter = w_.inter; gu.routes = view; gu.codes = codes; gu.deltas = deltas;
@@ -1103,6 +1057,17 @@ void PrefillMoe::enqueue_combine(const PrefillMoeInputs& in, std::uint32_t chunk
     c.raw = raw_; c.shared = in.shared + static_cast<std::uint64_t>(row0) * w_.hidden; c.weights = in.weights + static_cast<std::uint64_t>(row0) * top_k_;
     c.order = routes_.order; c.low_counts = routes_.low_counts; c.rows = rows; c.top_k = top_k_; c.hidden = w_.hidden;
     c.out = y + static_cast<std::uint64_t>(row0) * w_.hidden;
+    strix::ds41::enqueue_combine(c, stream);
+}
+void PrefillMoe::enqueue_combine_slots(const PrefillMoeInputs& in, float* y, void* stream) {
+    if (first_ != 0U || end_ != experts_ || !in.ids || !in.weights || !in.shared || !y || in.rows == 0U || in.rows > chunk_rows_)
+        throw std::invalid_argument("ds41 prefill MoE slot combine needs every expert and one chunk of rows");
+    routes_.sparse_max = 0U;  // the order and low counts only
+    enqueue_build_prefill_expert_assignments(in.ids, in.rows, top_k_, experts_, split_, selected_batch_rows(in.rows), routes_, stream, first_, end_);
+    CombineView c;
+    c.raw = raw_; c.shared = in.shared; c.weights = in.weights;
+    c.order = routes_.order; c.low_counts = routes_.low_counts; c.rows = in.rows; c.top_k = top_k_; c.hidden = w_.hidden;
+    c.out = y;
     strix::ds41::enqueue_combine(c, stream);
 }
 // Half sums of rows [first_row, first_row + rows) of the current chunk's routes into out[row - first_row].

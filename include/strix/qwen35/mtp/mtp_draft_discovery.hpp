@@ -2,7 +2,7 @@
 
 #include "strix/gguf_reader.hpp"
 #include "strix/qwen35/mtp/mtp_draft_profiles.hpp"
-#include "strix/session/drafter_discovery.hpp"
+#include "strix/spec/draft/drafter_discovery.hpp"
 
 namespace strix::session {
 

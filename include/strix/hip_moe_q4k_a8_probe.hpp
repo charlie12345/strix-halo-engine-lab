@@ -26,8 +26,8 @@ void enqueue_quantize_only(const Request&, const Bindings&, hipStream_t stream);
 // Standalone diagnostic only. Same validation, quantizer, status and output
 // contract; one CTA stages activations once for independent gate/up sums.
 // Finite scope only; nonfinite projection payload/sign is not qualified.
-inline constexpr std::string_view shared_gate_up_staging_marker = "a8-shared-gateup-staging-v1";
-void enqueue_probe_shared_gate_up(const Request&, const Bindings&, hipStream_t stream = nullptr);
+inline constexpr std::string_view shared_expert_gate_and_up_staging_marker = "a8-shared-gateup-staging-v1";
+void enqueue_probe_shared_expert_gate_and_up(const Request&, const Bindings&, hipStream_t stream = nullptr);
 // Test-only rounded division receipt; count outputs, caller-owned storage.
 void enqueue_division_probe(const std::uint32_t* a,const std::uint32_t* b,
     std::uint32_t* output,unsigned count,hipStream_t stream = nullptr);

@@ -22,6 +22,17 @@ You only need this page to inspect a path, to debug, or to move the engine to di
 
 <a id="profiles-exact-vs-fast"></a>
 
+## Lever registry
+
+The [generated lever reference](levers/README.md) inventories `STRIX_*` switches
+with their types, recorded defaults or owning sites, tier metadata and documentation.
+`tools/levers_registry_gen.py` updates it and the compiled `levers_registry.inc`
+from the switch census. Change the owning declaration and regenerate both.
+The inventory records switch metadata. Profile rows govern qualification,
+admission and tier defaults. CLI and serving publish the resolved values through
+`strix::levers`. Use `levers::raw()` or governed `envcfg` accessors in consumers and
+inspect `--print-effective-config` to check which values the route applied.
+
 ## Profiles and automatic admission
 
 `--profile exact|fast|turbo` sets the requested tier. EXACT (also spelled `default` where
@@ -252,7 +263,7 @@ Environment variables whose names contain `TRACE`, `DUMP`, `DEBUG`, `LOG`, `PROB
 | `STRIX_FAMILY_GEMMA4` | OFF | Builds the Nemotron 3.5 Bolt family. | - |
 | `STRIX_FAMILY_H3` | OFF | Builds the H3 family. | - |
 | `STRIX_DS41_TRELLIS`, `STRIX_DS41_TRELLIS_LIBRARY`, `STRIX_DS41_TRELLIS_INCLUDE_DIR` | OFF | Links the trellis library for DeepSeek dense packs. Without it the packs are skipped. | Most useful when bandwidth limits decode. |
-| `STRIX_DS41_PREFILL_FP16_LT` | OFF | Dense FP16 prefill backend (with `STRIX_DS41_PREFILL_FP16_DENSE=1`). | GPUs with fast FP16 matrix cores. |
+| `STRIX_DS41_PREFILL_FP16_DENSE` | OFF | Dense FP16 prefill when the hipBLASLt backend is available. | GPUs with fast FP16 matrix cores. |
 | `STRIX_DPP_REDUCE` | OFF | Exact DPP exchanges in guarded Qwen reductions. | Try ON on RDNA GPUs with DPP; leave OFF elsewhere. |
 | `STRIX_MINIMAX_GU4_SCALAR` | ON | Exact MiniMax gu4 MoE expert addressing. OFF builds the former reader. | - |
 
@@ -373,7 +384,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_PREFILL_PIPE` | qwen | 255 | [qwen-prefill-pipe](optimizations.md#qwen-prefill-pipe) |
 | `STRIX_PREFILL_PLE_BATCH` | qwen | 1 | [qwen-ple-batch](optimizations.md#qwen-ple-batch) |
 | `STRIX_PREFILL_ROUTER_SELECT` | qwen | ON | [qwen-router](optimizations.md#qwen-router) |
-| `STRIX_QPF2K_COMPACT_IMAGES` | qwen | ON for eligible full-T score-ring owners | [exact-compact-qsa-attention-output](optimizations.md#exact-compact-qsa-attention-output) |
+| `STRIX_QPF2K_COMPACT_IMAGES` | qwen | ON for eligible full-T score-ring owners | [exact-compact-indexed-key-attention-output](optimizations.md#exact-compact-indexed-key-attention-output) |
 | `STRIX_QPF2K_DEFAULTS` | qwen | ON | [qwen-defaults](optimizations.md#qwen-defaults) |
 | `STRIX_QPF2K_DENSE` | qwen | 1 | [qwen-dense](optimizations.md#qwen-dense) |
 | `STRIX_QPF2K_EARLY_SETUP` | qwen | ON for eligible fresh plain-command f... | [early-tiled-prefill-geometry-setup](optimizations.md#early-tiled-prefill-geometry-setup) |
@@ -614,7 +625,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_PLE_RECLAIMABLE` | qwen | auto | [qwen-l1](optimizations.md#qwen-l1) |
 | `STRIX_PLE_REWARM` | qwen | ON (bounded) | [serving-ple-table-re-warm](optimizations.md#serving-ple-table-re-warm) |
 | `STRIX_PLE_ROLLING` | qwen | table-backed QSA MTP pool and rolling... | [qwen-yarn-mtp](optimizations.md#qwen-yarn-mtp) |
-| `STRIX_PLE_STAGE_SERVE` | qwen | ON | [prompt-group-ple-gather-staging](optimizations.md#prompt-group-ple-gather-staging) |
+| `STRIX_PLE_PREPARED_ROWS_SERVE` | qwen | ON | [prompt-group-ple-gather-staging](optimizations.md#prompt-group-ple-gather-staging) |
 | `STRIX_PLE_WARM_PARALLEL` | qwen | ON | [qwen-ple-warm-parallel](optimizations.md#qwen-ple-warm-parallel) |
 | `STRIX_PLE_WINDOW_WARM` | qwen | ON | [qwen-ple-warm](optimizations.md#qwen-ple-warm) |
 | `STRIX_PREFLIGHT` | qwen | ON | [operations/startup-preflight.md](operations/startup-preflight.md) |

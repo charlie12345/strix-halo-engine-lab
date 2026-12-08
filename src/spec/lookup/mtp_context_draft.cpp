@@ -12,7 +12,7 @@ constexpr std::size_t kRowCells = 3;    // row 0, 1-2, 3+
 MtpContextDraft::MtpContextDraft(MtpContextDraftConfig config)
     : config_(config), index_(std::max<std::uint32_t>(config.min_suffix, 1U)) {
     if (config_.min_suffix < 1 || config_.max_suffix < config_.min_suffix || config_.max_suffix > 32 ||
-        !config_.max_rows || config_.max_rows > 7 || !std::isfinite(config_.prior) ||
+        !config_.max_rows || config_.max_rows > 31U || !std::isfinite(config_.prior) ||
         !(config_.prior > 0.0 && config_.prior < 1.0) || !std::isfinite(config_.prior_weight) ||
         config_.prior_weight <= 0.0 || !std::isfinite(config_.floor) || config_.floor < 0.0 || config_.floor > 1.0 || config_.wide_anchor > config_.max_suffix ||
         (config_.chain_fresh && (config_.chain_fresh < 3 || !config_.chain_resume || config_.chain_resume > config_.chain_fresh ||
@@ -127,6 +127,13 @@ std::vector<std::uint32_t> MtpContextDraft::begin_cycle(std::uint32_t pending, s
     const auto proposal = begin_cycle_view(pending, drafts, confident, room, acceptance_out, min_probability,
                                           kept_expected);
     return {proposal.begin(), proposal.end()};
+}
+
+std::vector<std::uint32_t> MtpContextDraft::begin_lookup_first(std::uint32_t pending, std::size_t room,
+    std::vector<double>& acceptance) {
+    auto copy = begin_cycle(pending, {}, 0, room, acceptance);
+    if (room && copy.size() == room) ++stats_.copy_first_cycles;
+    return copy;
 }
 
 std::span<const std::uint32_t> MtpContextDraft::begin_cycle_view(std::uint32_t pending,

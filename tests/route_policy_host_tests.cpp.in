@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "strix/levers.hpp"
 #if defined(_MSC_VER)
 #include <crtdbg.h>
 #endif
@@ -230,7 +231,7 @@ void qwen() {
     const auto exact = qwen_fingerprint(options, p);
     // Every registered option, including explicit candidates, must enter the brief receipt fingerprint.
     for (unsigned i = 0; i < strix::kPrefillOptions.size(); ++i) {
-        p.prefill_option_mask = 1U << i;
+        p.prefill_option_mask = strix::prefill_option_bit(i);
         different(exact, qwen_fingerprint(options, p));
     }
     p.prefill_option_mask = 0;
@@ -285,7 +286,7 @@ void glm_serve_chunk() {
             const unsigned pipeline = strix::glm::xfer::prefill_pipeline(1, pending("STRIX_GLM_PF_PIPELINE"));
             require(pipeline == 2, "dry run sees the app-set pipeline");
             const auto dry = serve_prefill_interleave("gemv", 4096, pipeline, pending);
-            require(std::getenv("STRIX_GLM_PF_EXACT_X") == nullptr, "dry run applies nothing");
+            require(::strix::levers::raw("STRIX_GLM_PF_EXACT_X") == nullptr, "dry run applies nothing");
             const auto unapplied = serve_prefill_interleave("gemv", 4096, 2, [](const char* n) { return static_cast<const char*>(std::getenv(n)); });
             require(live.route_identity && dry.route_identity, "gemv interleave keeps routes");
             require(dry.describe(512) == live.describe(512), "dry-run interleave description equals the live one");

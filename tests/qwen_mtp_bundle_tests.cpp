@@ -1,5 +1,6 @@
 #include "../apps/qwen_effective_config.hpp"
 #include <iostream>
+#include "strix/levers.hpp"
 
 using namespace strix;
 using namespace strix::decode_cli;
@@ -367,28 +368,55 @@ int main(int argc,char** argv) try {
                 "registry bundle equals the recipe option");
         }
         // Qwen4-35B-A3B verifies in the batched window (HC rows: Q8_0 injection trait; routed union: the exact grouped
-        // profile without A8) with the full Q8 draft head and draft depth 1 (window rows 2).
+        // profile without A8) at draft depth 1 (window rows 2). Its draft head is the static prefix vocabulary (the
+        // 98304 most frequent BPE ids plus the 33 added ids 248044..248076) plus the context head over Q8_0 rows.
         inputs.sidecar="qwen4-35b-a3b-mtp-q8_0.gguf";inputs.vocabulary_dir.clear();
         const auto q4=profile_mtp_bundle_arguments(*find_mtp_draft_profile("qwen4-base"),inputs);
-        bool union_rows=false,hyper_rows=false,context_head=false,chain=false,pinned=false;
+        bool union_rows=false,hyper_rows=false,q4_rows=false,chain=false,pinned=false;
         std::map<std::string,std::string> q4_map;
         for(std::size_t k=0;k<q4.argv.size();++k) {
             const auto& argument=q4.argv[k];
             union_rows|=argument=="--mtp-window-expert-union";
             hyper_rows|=argument=="--mtp-window-hyper-mix";
-            context_head|=argument=="--mtp-draft-context-vocab" || argument=="--mtp-draft-q4";
+            q4_rows|=argument=="--mtp-draft-q4";
             chain|=argument=="--mtp-draft-chain";
             pinned|=argument==std::string(find_mtp_draft_profile("qwen4-base")->sidecar_sha256);
             if(argument.starts_with("--") && k+1<q4.argv.size() && !q4.argv[k+1].starts_with("--")) q4_map[argument]=q4.argv[k+1];
         }
-        // kept: the union (Qwen4 window rows on the exact grouped profile) and the HC rows (Q8_0 injection trait);
-        // dropped: the draft vocabulary (2 words) and the context head (context vocab 2 words, Q4 head switch 1 or 2
-        // words): the full Q8 draft head
-        require(union_rows && hyper_rows && !context_head && chain && pinned &&
-                (q4.argv.size()+5U==built.argv.size() || q4.argv.size()+6U==built.argv.size()),
-            "the Qwen4 registry bundle drops exactly the draft vocabulary and context head options");
+        // kept: the union, the HC rows, the context head; the draft vocabulary is the prefix spec; dropped: the Q4 copy
+        require(union_rows && hyper_rows && !q4_rows && chain && pinned && q4.argv.size()+1U==built.argv.size(),
+            "the Qwen4 registry bundle drops exactly the Q4 draft head switch");
+        require(q4_map["--mtp-draft-vocab"]=="prefix:98304,controls:248044-248077" &&
+                q4_map["--mtp-draft-context-vocab"]=="4096", "the Qwen4 registry bundle carries the prefix vocabulary");
         require(q4_map["--mtp-candidate-depth"]=="1" && q4_map["--mtp-target-window-rows"]=="2" &&
                 q4_map["--mtp-target-window-rows-set"]=="2", "the Qwen4 registry bundle drafts at depth 1 (2-row window)");
+        constexpr auto control = "STRIX_MTP_PROFILE_DRAFT_DEPTH";
+        const auto option = [&](std::string_view key) {
+            const auto plan = profile_mtp_bundle_arguments(*find_mtp_draft_profile("qwen4-base"), inputs);
+            const auto it = std::ranges::find(plan.argv, key);
+            require(it != plan.argv.end() && std::next(it) != plan.argv.end(), "Qwen4 bundle option is present");
+            return *std::next(it);
+        };
+        env(control, "adaptive");
+        require(option("--mtp-candidate-depth") == "7" && option("--mtp-target-window-rows") == "8" &&
+                    option("--mtp-target-window-rows-set") == "2,4,8", "adaptive Qwen4 admits the HTTP cohort owner set");
+        env(control, "3");
+        require(option("--mtp-candidate-depth") == "3" && option("--mtp-target-window-rows-set") == "4",
+                "explicit depth chooses one compatible owner");
+        env(control, "3tail");
+        refuses([&] { (void)option("--mtp-candidate-depth"); });
+        env(control, "");
+        // The served command (--http-serve) keeps the batched route's owner set without the environment switch; an
+        // explicit depth still chooses one owner there.
+        inputs.served = true;
+        require(option("--mtp-candidate-depth") == "7" && option("--mtp-target-window-rows") == "8" &&
+                    option("--mtp-target-window-rows-set") == "2,4,8", "served Qwen4 admits the HTTP cohort owner set");
+        env(control, "1");
+        require(option("--mtp-candidate-depth") == "1" && option("--mtp-target-window-rows-set") == "2",
+                "an explicit depth wins on the served command");
+        env(control, "");
+        inputs.served = false;
+        require(option("--mtp-target-window-rows-set") == "2", "the single-request command keeps the depth-1 default");
     }
     write(sidecar,"bad");refuses([&]{parse(base);});
     const auto cache=dir/"cache";int dumps=0;
@@ -499,7 +527,7 @@ int main(int argc,char** argv) try {
         const std::runtime_error error(failure);
         const auto status=retry_mtp_bundle_setup(state,error,[&] {
             ++attempts;
-            require(std::string(std::getenv("STRIX_PREFILL_PIPE"))=="0" && !std::getenv("STRIX_QSA_SCORE_RING_ROWS"),"retry restores requested environment");
+            require(std::string(::strix::levers::raw("STRIX_PREFILL_PIPE"))=="0" && !::strix::levers::raw("STRIX_QSA_SCORE_RING_ROWS"),"retry restores requested environment");
             require(qpf2k::defaulted_items==previous_defaulted,"retry restores default provenance");
             require(!parse(identity_base).mtp.enabled,"bundle failure retries serial even with adjacent bundle");
             const auto serial_config=resolve_identity(parse(identity_base));

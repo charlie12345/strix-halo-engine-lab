@@ -135,7 +135,7 @@ namespace strix::core::f16_tile_gemm {
 template <unsigned Capacity, weight_decode::Format F, bool RoundBf16>
 __global__ __launch_bounds__(kThreads)
 void decoded_projection_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_bytes,
-                               Q8ProjectionGroup<Capacity> group) {
+                               Q8WeightProjectionGroup<Capacity> group) {
     const Args p{a, nullptr, K, 0U, nullptr, w_row_bytes, 0U, nullptr, 0U, 0U, rows, K, 0U, 1U};
     __shared__ Storage lds;
     q8_core<Capacity, decoded_f16::Staging<F>, RoundBf16>(p, lds, group);
@@ -143,7 +143,7 @@ void decoded_projection_kernel(const float* a, unsigned rows, unsigned K, std::s
 
 template <weight_decode::Format F, bool RoundBf16, unsigned Capacity>
 inline hipError_t gemm_decoded_projections(const float* a, unsigned rows, unsigned K,
-                                           const Q8ProjectionGroup<Capacity>& group, hipStream_t stream) {
+                                           const Q8WeightProjectionGroup<Capacity>& group, hipStream_t stream) {
     static_assert(Capacity <= 32U);  // The total panel count fits unsigned.
     static_assert(decoded_f16::kStaged<F>);
     if (rows == 0U || group.count == 0U) return hipSuccess;

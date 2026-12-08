@@ -350,6 +350,29 @@ void adaptive_mixed_prefill_tests() {
           "adaptive off: all remaining rows remain available");
 }
 
+void certified_phase_budget() {
+    std::array<StepLane, 2> lanes{{{0, false, 0, 0}, {1, true, 200, 1}}};
+    lanes[1].fixed_prompt_rows = 128U;
+    StepLimits limits;
+    limits.co_forward = true;
+    limits.rows_per_forward = 128U;
+    limits.decode_rows = 40U;
+    StepPlanner planner;
+    const auto fixed = planner.plan(lanes, limits);
+    check(fixed.decode_lanes == std::vector<std::uint32_t>{0U} && fixed.prompt.empty(), "indivisible piece defers");
+    lanes[1].prompt_chunk_remaining = 200U;
+    lanes[1].prompt_cut = {16U, 16U};
+    const auto mixed = planner.plan(lanes, limits);
+    check(mixed.decode_lanes == fixed.decode_lanes && mixed.prompt.size() == 1U &&
+              mixed.prompt.front().lane == 1U && mixed.prompt.front().rows == 64U,
+          "certified prefill uses the largest aligned piece after verify");
+    limits.decode_rows = 97U;
+    check(planner.plan(lanes, limits).prompt.empty(), "insufficient space for a legal cut");
+    limits.rows_per_forward = 168U;
+    limits.decode_rows = 40U;
+    check(planner.plan(lanes, limits).prompt.front().rows == 128U, "preferred plan remains when it fits");
+}
+
 // ---- Bounded prompt slices ----------------------------------------------------------------------------------
 void decode_gap_tests() {
     const std::array<std::uint32_t, 4> units{64, 256, 1024, 4096};
@@ -495,7 +518,7 @@ void debt_tests() {
 int main() {
     time_slice_equivalence_tests(); short_first_equivalence_tests(); starvation_tests(); co_forward_equivalence_tests();
     longest_prompt_tests();
-    adaptive_mixed_prefill_tests(); decode_gap_tests(); gap_simulation_tests(); debt_tests();
+    adaptive_mixed_prefill_tests(); certified_phase_budget(); decode_gap_tests(); gap_simulation_tests(); debt_tests();
     std::cout << "step planner failures: " << failures << '\n';
     return failures ? 1 : 0;
 }

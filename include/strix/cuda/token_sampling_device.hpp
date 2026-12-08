@@ -1,5 +1,5 @@
 #pragma once
-#include "strix/session/linear_verify_step.hpp"
+#include "strix/spec/verify/linear_verify_step.hpp"
 #include "strix/token_sampling_device.hpp"
 
 #include <cstddef>
@@ -16,7 +16,8 @@ using CudaResidentSampleRows = ResidentSampleRows;
 
 void cuda_prepare_resident_verify(const CudaResidentVerify&, void* stream);
 void cuda_decide_resident_greedy(const exec::ResidentDraftVerifyInput*, const session::ResidentVerifyMetadata*,
-    const std::uint32_t* target_tokens, exec::ResidentDraftVerifyOutput*, void* stream);
+    const std::uint32_t* target_tokens, exec::ResidentDraftVerifyOutput*, void* stream,
+    std::span<const unsigned> flags = {});
 
 class CudaTokenSamplerDevice {
 public:

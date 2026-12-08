@@ -58,4 +58,11 @@ private:
     bool state_only_ = false;
     std::uint64_t omitted_heads_ = 0;
 };
+
+// Receipt count of omitted prefix LM heads. A route that binds no state-only
+// dispatcher (the known-prefix greedy continuation keeps its prefix heads)
+// omitted none; receipts must not assume the dispatcher exists.
+[[nodiscard]] inline std::uint64_t omitted_heads_or_zero(const GenerationOutputDispatcher* dispatcher) noexcept {
+    return dispatcher ? dispatcher->omitted_heads() : 0U;
+}
 } // namespace strix

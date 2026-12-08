@@ -1,7 +1,7 @@
 // Compile locally. Run only on the native test node.
 #include "cuda/core/head_emit.cuh"
 #include "strix/cuda_logprob_partials.hpp"
-#include "strix/ds41_dspark.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark.hpp"
 
 // Both private draft kernels are the incumbent oracles. Include the Qwen TU and the
 // unmodified, fixture-only DS41 kernel slice generated from its engine TU by K11c.cmake.

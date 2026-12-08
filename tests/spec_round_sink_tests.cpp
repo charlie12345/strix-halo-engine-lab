@@ -4,7 +4,7 @@
 // included; emitted = drafts[0, accepted) + greedy[accepted]) and the records rebuild the stream; (3) a detached sink sees
 // no call; (4) RoundTraceWriter's file reads back field for field. argv[1] (optional): also write the hand-made trace of the
 // scorer fixture (scripts/bench/spec/recycle_score.py --expect) to that path.
-#include "strix/spec/block_drafter.hpp"
+#include "strix/spec/block/block_drafter.hpp"
 
 #include <cstdio>
 #include <cstdlib>

@@ -1,5 +1,7 @@
+#include "strix/cohort_step_plan.hpp"
 #include "strix/exec/graph_submission.hpp"
 #include "strix/serve/cohort_passes.hpp"
+#include "strix/serve/cohort_regimes.hpp"
 #include "strix/serve/pair_forward_graph.hpp"
 
 #include <array>
@@ -238,6 +240,178 @@ void chunk_coverage() {
     check(rejects(chunks, passes, 19), "missing members", 19, 16);
 }
 
+void served_regimes() {
+    using strix::serve::CohortRegime;
+    using strix::serve::CohortRegimes;
+    const auto forced = CohortRegimes::resolve("on", {});
+    for (unsigned width = 0; width <= 65U; ++width) {
+        const auto expected = width == 0U || width > 64U ? CohortRegime::incumbent
+            : width <= 8U ? CohortRegime::speculative : width <= 24U ? CohortRegime::batched : CohortRegime::wide;
+        check(forced.select(width) == expected, "forced width chooses the intended regime", width, 64);
+    }
+    const auto measured = CohortRegimes::resolve("auto", "4:102:83,8:90:80,9:91:96,16:89:89,17:104:90,64:106:74");
+    check(measured.select(4) == CohortRegime::speculative && measured.select(8) == CohortRegime::speculative,
+          "measured speculative wins", 8, 64);
+    check(measured.select(5) == CohortRegime::incumbent && measured.select(9) == CohortRegime::incumbent &&
+              measured.select(16) == CohortRegime::incumbent, "missing, slower and tied widths keep the incumbent", 16, 64);
+    check(measured.select(17) == CohortRegime::batched && measured.select(64) == CohortRegime::wide,
+          "measured widths choose their own band", 64, 64);
+    check(CohortRegimes::resolve("auto", "9:95:70").select(9) == CohortRegime::batched, "measured batching wins", 9, 64);
+    check(CohortRegimes::resolve("auto", {}).select(8) == CohortRegime::incumbent &&
+              CohortRegimes::resolve({}, "8:95:70").select(8) == CohortRegime::incumbent,
+          "no calibration and no opt-in both preserve the incumbent", 8, 64);
+    using strix::profile::Name;
+    constexpr std::string_view costs = "1:9:1,exact/8:101:100,fast/8:89:89,fast/12:90:80,turbo/64:80:78";
+    const auto exact = CohortRegimes::resolve({}, costs, Name::standard);
+    const auto fast = CohortRegimes::resolve({}, costs, Name::fast);
+    const auto turbo = CohortRegimes::resolve({}, costs, Name::turbo);
+    check(exact.select(1U) == CohortRegime::incumbent && exact.select(8U) == CohortRegime::speculative &&
+              exact.select(12U) == CohortRegime::incumbent, "implicit auto needs a matching tier and any strict win", 8, 64);
+    check(fast.select(8U) == CohortRegime::incumbent && fast.select(12U) == CohortRegime::batched &&
+              turbo.select(64U) == CohortRegime::wide && turbo.select(12U) == CohortRegime::incumbent,
+          "tier-scoped defaults preserve ties and unmatched widths", 64, 64);
+    check(CohortRegimes::resolve("off", costs, Name::standard).select(8U) == CohortRegime::incumbent,
+          "explicit off restores the incumbent", 8, 64);
+    check(CohortRegimes::resolve("auto", "exact/8:10:10,8:10:1").select(8U) == CohortRegime::incumbent &&
+              CohortRegimes::resolve("auto", "8:10:1,exact/8:10:10").select(8U) == CohortRegime::incumbent,
+          "tier evidence takes precedence in either input order", 8, 64);
+    for (const auto* invalid : {"8:1", "8:2:0", "8:-2:1", "8:2:1,", "8:2:1,8:3:2",
+                               "65:2:1", "0:2:1", "8:2:18446744073709551616", "8:2:1:0",
+                               "unknown/8:2:1", "fast/8:2:1,fast/8:3:1"}) {
+        bool rejected = false;
+        try { static_cast<void>(CohortRegimes::resolve("auto", invalid)); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        check(rejected, "reject malformed, duplicate or unrepresentable cost", 0, 64);
+    }
+
+    strix::serve::SmallCohortProposalPrice small;
+    check(small.depth(7U) == 3U && small.depth(2U) == 2U, "small cohort prices only available depths", 6, 48);
+    for (unsigned depth = 3U; depth <= 7U; ++depth) {
+        small.observe(depth, depth == 5U ? 1.0 : 2.0);
+        small.observe(depth, depth == 5U ? 1.0 : 2.0);
+    }
+    check(small.depth(7U) == 5U && small.depth(4U) == 3U, "small cohort picks the best observed depth within its cap", 6, 48);
+
+    strix::serve::BatchedProposalPrice medium;
+    check(medium.depth(2U) == 0U, "medium pricer starts with plain", 12, 48);
+    for (unsigned sample = 0; sample < 2U; ++sample) medium.observe(0U, 10.0);
+    check(medium.depth(2U) == 1U, "medium pricer tries one proposal", 12, 48);
+    for (unsigned sample = 0; sample < 2U; ++sample) medium.observe(1U, 9.99);
+    check(medium.depth(2U) == 2U, "medium pricer tries the second available proposal", 12, 48);
+    for (unsigned sample = 0; sample < 2U; ++sample) medium.observe(2U, 12.0);
+    check(medium.depth(2U) == 1U, "medium pricer keeps a strict win over plain without a minimum gain", 12, 48);
+
+    strix::serve::WideCohortAcceptance wide;
+    check(wide.depth(0.45) == 1U && wide.depth(0.44) == 0U, "wide acceptance threshold is inclusive", 64, 128);
+    for (unsigned round = 2U; round < strix::serve::WideLivePrice::first_backoff; ++round)
+        check(wide.depth(0.44) == 0U, "plain stays in effect during the acceptance backoff", 64, 64);
+    check(wide.depth(0.44) == 1U && wide.depth(0.46) == 1U, "same-width acceptance can recover after a probe", 64, 128);
+}
+
+void wide_operator_tiles() {
+    using strix::serve::plan_cohort_operator_tiles;
+    const std::size_t chunks[]{8, 8, 8, 8, 8, 8, 8, 8};
+    const std::uint32_t rows[]{16, 16, 16, 16, 16, 16, 16, 16};
+    const auto tiles = plan_cohort_operator_tiles(chunks, rows, 64, 32);
+    check(tiles.size() == 4U, "C64 uses four bounded operator tiles inside one traversal", 64, 32);
+    for (std::size_t i = 0; i < tiles.size(); ++i)
+        check(tiles[i].first_chunk == i * 2U && tiles[i].chunks == 2U &&
+                  tiles[i].first_member == i * 16U && tiles[i].members == 16U,
+              "each C64 tile retains whole chunks in lane order", 64, 32);
+    const auto tail = plan_cohort_operator_tiles(std::array<std::size_t, 3>{8, 8, 1},
+                                                 std::array<std::uint32_t, 3>{16, 16, 2}, 17, 32);
+    check(tail.size() == 2U && tail.back().first_member == 16U && tail.back().members == 1U,
+          "C17 submits its tail in the same traversal", 17, 32);
+    bool rejected = false;
+    try { static_cast<void>(plan_cohort_operator_tiles(chunks, rows, 64, 15)); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    check(rejected, "a chunk above the launcher's row capacity is refused", 64, 15);
+}
+
+// The pre-widening row split (<= 32 rows), kept as the golden for the narrow band.
+std::array<strix::CohortRowLaunch, 3> narrow_row_split(std::size_t count) {
+    std::array<strix::CohortRowLaunch, 3> plan{};
+    if (count == 15U || count == 31U) {
+        plan[0] = {0U, count + 1U};
+        return plan;
+    }
+    std::size_t offset = 0, launch = 0;
+    while (count != 0U) {
+        const std::size_t rows = count >= 32U ? 32U : count >= 16U ? 16U : count >= 8U ? 8U : count;
+        plan[launch++] = {offset, rows};
+        offset += rows;
+        count -= rows;
+    }
+    return plan;
+}
+
+void wide_band_tiles() {
+    using strix::cohort_width_limits;
+    using strix::serve::plan_cohort_operator_tiles;
+    check(strix::kCohortOperatorMaxSessions == 64U && strix::kCohortOperatorMaxRows == 128U,
+          "operators accept the full logical band", 64, 128);
+    check(cohort_width_limits(16).joint_rows == 32U && cohort_width_limits(1).joint_rows == 32U,
+          "the narrow band keeps its 32-row tiles", 16, 32);
+    check(cohort_width_limits(64).joint_rows == 128U && cohort_width_limits(64).max_sessions == 64U,
+          "C64 admits 128 joint rows", 64, 128);
+    // C64 / R128: one tile covering every chunk and member.
+    const std::size_t chunks[]{8, 8, 8, 8, 8, 8, 8, 8};
+    const std::uint32_t rows[]{16, 16, 16, 16, 16, 16, 16, 16};
+    const auto one = plan_cohort_operator_tiles(chunks, rows, 64, cohort_width_limits(64).joint_rows);
+    check(one.size() == 1U && one[0].first_chunk == 0U && one[0].chunks == 8U && one[0].first_member == 0U &&
+              one[0].members == 64U,
+          "C64 runs one wide pass", 64, 128);
+    // C32 / R64: one tile.
+    const auto c32 = plan_cohort_operator_tiles(std::span(chunks).first(4), std::span(rows).first(4), 32,
+                                                cohort_width_limits(32).joint_rows);
+    check(c32.size() == 1U && c32[0].members == 32U, "C32 runs one wide pass", 32, 64);
+    // <= 16 sessions: the pre-widening plans (32-row operator tiles), as literal goldens.
+    struct NarrowGolden { std::uint32_t rows[2]; std::size_t tiles; };
+    const NarrowGolden narrow[]{{{16, 16}, 1U}, {{16, 8}, 1U}, {{32, 32}, 2U}, {{2, 30}, 1U}, {{31, 1}, 1U}, {{17, 16}, 2U}};
+    for (const auto& g : narrow) {
+        const std::size_t sizes[]{8, 8};
+        const auto band = plan_cohort_operator_tiles(sizes, g.rows, 16, cohort_width_limits(16).joint_rows);
+        bool same = band.size() == g.tiles;
+        for (std::size_t i = 0; same && i < band.size(); ++i)
+            same = band[i].first_chunk == (g.tiles == 1U ? 0U : i) && band[i].chunks == (g.tiles == 1U ? 2U : 1U) &&
+                   band[i].first_member == (g.tiles == 1U ? 0U : i * 8U) && band[i].members == (g.tiles == 1U ? 16U : 8U);
+        check(same, "a <= 16-session plan matches the 32-row operator golden", 16, 32);
+    }
+    bool narrow_refused = false;
+    try {
+        static_cast<void>(plan_cohort_operator_tiles(std::array<std::size_t, 1>{16}, std::array<std::uint32_t, 1>{33},
+                                                     16, cohort_width_limits(16).joint_rows));
+    } catch (const std::invalid_argument&) { narrow_refused = true; }
+    check(narrow_refused, "a 16-session chunk above 32 rows is still refused", 16, 32);
+    // Row split: identical to the narrow rule up to 32 rows; above it full 32-row launches then the narrow tail.
+    for (std::size_t count = 0; count <= 32U; ++count) {
+        const auto wide = strix::cohort_row_split(count);
+        const auto old = narrow_row_split(count);
+        bool same = wide[3].rows == 0U && wide[4].rows == 0U && wide[5].rows == 0U;
+        for (std::size_t i = 0; same && i < old.size(); ++i)
+            same = wide[i].offset == old[i].offset && wide[i].rows == old[i].rows;
+        check(same, "the row split is unchanged up to 32 rows", static_cast<unsigned>(count), 32);
+    }
+    for (std::size_t count = 33; count <= 128U; ++count) {
+        const auto plan = strix::cohort_row_split(count);
+        const auto full = (count - 1U) / 32U;
+        const auto tail = narrow_row_split(count - full * 32U);
+        bool ok = true;
+        for (std::size_t i = 0; i < full; ++i) ok = ok && plan[i].offset == i * 32U && plan[i].rows == 32U;
+        for (std::size_t i = 0; i < tail.size(); ++i)
+            ok = ok && plan[full + i].rows == tail[i].rows &&
+                 (tail[i].rows == 0U || plan[full + i].offset == full * 32U + tail[i].offset);
+        std::size_t end = 0;
+        for (const auto& l : plan) if (l.rows) end = l.offset + l.rows;
+        ok = ok && end >= count && end <= 128U && end - count <= 1U;
+        check(ok, "wide row split: full 32-row launches then the narrow tail", static_cast<unsigned>(count), 128);
+    }
+    bool rejected = false;
+    try { static_cast<void>(strix::cohort_row_split(129)); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    check(rejected, "the row split refuses more than 128 rows", 129, 128);
+}
+
 void active_row_coverage() {
     using strix::serve::CohortRowPrefix;
     using strix::serve::plan_cohort_row_order;
@@ -273,6 +447,9 @@ int main() {
     pair_forward_capture();
     chunk_coverage();
     active_row_coverage();
+    served_regimes();
+    wide_operator_tiles();
+    wide_band_tiles();
     if (failures) {
         std::fprintf(stderr, "cohort passes tests: %d failures\n", failures);
         return 1;

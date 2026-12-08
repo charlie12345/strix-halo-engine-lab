@@ -1,10 +1,11 @@
 #pragma once
 #include "strix/spec/mtp/hip_mtp_runtime.hpp"
-#include "strix/mtp_selection_transaction.hpp"
-#include "strix/mtp_context_draft.hpp"
-#include "strix/mtp_ngram_draft.hpp"
-#include "strix/mtp_frame_draft.hpp"
-#include "strix/mtp_shared_execution_witness.hpp"
+#include "strix/spec/verify/mtp_selection_transaction.hpp"
+#include "strix/spec/lookup/mtp_context_draft.hpp"
+#include "strix/spec/lookup/mtp_ngram_draft.hpp"
+#include "strix/spec/lookup/mtp_frame_draft.hpp"
+#include "strix/spec/mtp/mtp_shared_execution_witness.hpp"
+#include "strix/spec/lookup/history_copy.hpp"
 namespace strix {
 class HipMtpWindowVerifier;
 class HipKnownPrefixWindow;
@@ -46,6 +47,7 @@ public:
     // Draft chains stop after the first draft below this max softmax probability
     // (0 = full depth); the verifier receives every draft probability.
     void set_draft_min_probability(float);
+    void set_draft_confidence_depth(spec::MtpConfidenceDepth);
     // At most this many predictor drafts per cycle (0 = no cap; default STRIX_MTP_DRAFT_DEPTH_MAX): drafts only.
     void set_depth_grouping(bool enabled) noexcept;
     [[nodiscard]] bool depth_grouping() const noexcept;
@@ -60,13 +62,16 @@ public:
     // same prerequisites; it may also replace the chain with a gated context span before any predictor forward.
     // observe_only (after enable_ngram_draft): ordinary cycles keep the extension above unchanged; the context
     // drafter only learns from host shadows of each cycle and supplies propose_wide.
-    void enable_context_draft(std::span<const std::uint32_t> prompt,MtpContextDraftConfig config={},bool observe_only=false);
+    void enable_context_draft(std::span<const std::uint32_t> prompt,MtpContextDraftConfig config={},bool observe_only=false,
+        bool lookup_first=false);
     [[nodiscard]] const MtpContextDraftStats* context_stats() const noexcept;
     // Opt-in strict tool-call frame proposals (strix/mtp_frame_draft.hpp): inside a tool call, the common
     // continuation of the request's earlier frames extends the confident chain like the n-gram extension (and
     // takes precedence over it in that cycle). Same prerequisites as enable_ngram_draft; set before the first cycle.
     void enable_frame_draft(std::span<const std::uint32_t> prompt,MtpFrameDraftConfig config);
     [[nodiscard]] const MtpFrameDraftStats* frame_stats() const noexcept;
+    [[nodiscard]] bool enable_history_copy(std::span<const std::uint32_t> prompt);
+    [[nodiscard]] const lookup::HistoryCopyStats* history_copy_stats() const noexcept;
     // Prime source positions in order with actual next prompt tokens. The last
     // prompt row is reserved for begin/cycle with its actual target prediction.
     void prime_prompt(std::span<const HipMtpReplayRow>);
@@ -96,14 +101,14 @@ public:
     // the phases must be followed by fail_cycle().
     std::uint32_t begin_cycle_draft(const HipMtpTargetHiddenTicket& initial_target,
         std::uint32_t maximum_candidates,std::uint32_t token_budget,
-        std::span<const std::uint32_t> eos_tokens,bool cost_model);
+        std::span<const std::uint32_t> eos_tokens,bool cost_model,bool allow_history_copy=true);
     // begin_cycle_draft in phases (HipMtpRuntime::propose_chain_begin and the rest), so that a cohort
     // enqueues draft step k of every session before waiting for any: draft_begin (same arguments and
     // result; drafting() false: nothing to draft), then while draft_launch_step() and draft_after_step(),
     // then draft_end(). Each session's launches, waits and drafts are those of begin_cycle_draft.
     std::uint32_t draft_begin(const HipMtpTargetHiddenTicket& initial_target,
         std::uint32_t maximum_candidates,std::uint32_t token_budget,
-        std::span<const std::uint32_t> eos_tokens,bool cost_model);
+        std::span<const std::uint32_t> eos_tokens,bool cost_model,bool allow_history_copy=true);
     [[nodiscard]] bool draft_launch_step();
     [[nodiscard]] bool draft_after_step();
     void draft_end();
@@ -118,6 +123,7 @@ public:
     // Candidates from this index on came from a context source (the n-gram extension or the context drafter),
     // SIZE_MAX when none did: their probabilities are learned acceptances, not predictor probabilities.
     [[nodiscard]] std::size_t drafted_external_first() const noexcept;
+    [[nodiscard]] std::size_t drafted_external_count() const noexcept;
     // Cohort cycles (opt-in, after draft_end): the context source of the request (enable_ngram_draft or
     // enable_context_draft) continues the confident predictor prefix up to `rows`-1 candidates, keeping only the
     // leading context rows whose learned acceptance is at least `gate` (the chain gate). Returns the context rows

@@ -118,3 +118,19 @@ STRIX_G4_PAIR_CUT = "forms.layers.cut"
 # Catalogue engines whose levers --all-on may turn on for this model (docs/optimizations.json "all_on" rows).
 [catalogue]
 engines = ["gemma4", "nemotron-3.5-bolt-e4b"]
+
+[multi_device.partition]
+# Weight byte counts are derived from the selected tensor table.
+layers = 42
+width = 2560
+mixer_units = 8
+dense_units = 10240
+experts = 0
+top_k = 0
+vocab_units = 262144
+join_bytes_per_row = 10240
+seam_bytes_per_row = 5120
+join = "gather"
+expert_join = "slots"
+reduce_reference_world = 0
+drafter = true

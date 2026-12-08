@@ -2,8 +2,9 @@
 #include "qwen_prompt_organization.hpp"
 #include "qwen_yarn_owner_inventory.hpp"
 #include "qwen_mtp_owner_plan.hpp"
-#include "strix/compiled_speculative_verify.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/spec/verify/compiled_speculative_verify.hpp"
+#include "strix/ple_embedding_lookup.hpp"
+#include "strix/ple_paged.hpp"
 namespace strix::decode_cli {
 // Compile and size the admitted prompt before HIP setup or state mutation.
 inline PrefillRequirements compile_prompt_requirements(const Options& options,
@@ -89,7 +90,8 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
     // Automatic native HTTP separates registered backing from warmed file cache.
     // Registration aliases count once in UMA and also consume GTT; the uncovered
     // PLE pages are reserved separately on the host. Use registration geometry.
-    if (options.automatic_prefill && options.http_serve && options.rotary.mode()==RotaryMode::native) {
+    const bool registered_http = options.automatic_prefill && options.http_serve && options.rotary.mode()==RotaryMode::native;
+    if (registered_http || options.ple_paged) {
 #ifdef __linux__
         const auto page=::sysconf(_SC_PAGESIZE);
         if (page<=0) throw std::runtime_error("target registration page size unavailable");
@@ -97,7 +99,15 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
         throw std::runtime_error("target registration page size unavailable");
         const std::uint64_t page=0;
 #endif
-        account_http_registered_target(result,options,manifest,model_bytes,static_cast<std::uint64_t>(page));
+        if (registered_http)
+            account_http_registered_target(result,options,manifest,model_bytes,static_cast<std::uint64_t>(page));
+        else {
+            // The mapping keeps these clean file pages reclaimable. Runtime
+            // checks the actual registered aliases before admitting this bound.
+            const auto interior = paged_ple_interior(paged_ple_table(manifest), model_bytes, static_cast<std::uint64_t>(page));
+            result.model_backing -= interior.bytes;
+            result.organization["paged_ple_table_interior_bytes"] = interior.bytes;
+        }
     }
     // The serial decode pool (qsa_decode_pool_route) is retained device state from the first decode step on.
     const auto gsq = qpf2k::has_gsq_gate(manifest);
@@ -116,7 +126,7 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
     if (registered_mtp) {
         registered.base_runtime=add(add(decode_scratch,decode_alignment-1U),
             add(state.host_total_bytes,state.device_total_bytes?add(state.device_total_bytes,state.device_alignment-1U):0U));
-        const auto ple_cache=PlannedPleLookupBackend::cache_reservation_bytes({options.ple_max_rows_per_io,
+        const auto ple_cache=PlannedPleEmbeddingLookupBackend::cache_reservation_bytes({options.ple_max_rows_per_io,
             options.ple_max_inflight_ios,options.ple_cpu_helper_threads,options.ple_cache_rows,options.ple_cache_budget_bytes,{}});
         registered.caller_live=add(add(state.host_total_bytes,state.host_alignment-1U),
             add(8U,add(ple_cache,add(plan.host_metadata_payload_bytes,map_bytes))));
@@ -159,7 +169,7 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
         result.metadata = add(result.metadata, add(tail.host_metadata_payload_bytes, tail.host_metadata_payload_bytes));
         if (options.teacher_prompt_route)
             result.runtime_payload = add(result.runtime_payload, mul(mul(rows, model.vocab_size), sizeof(float)));
-        if (options.teacher_prompt_route || options.known_prefix_prefill_rows == 16384U)
+        if (options.teacher_prompt_route || options.known_prefix_prefill_rows >= 16384U)
             result.metadata = add(result.metadata, static_cast<std::uint64_t>(tail.logit_row_indices.size()) * 2U * sizeof(std::uint32_t));
     }
     if (full_owners)
@@ -233,6 +243,11 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
     // participates in every GTT formula. Split named owners without charging twice.
     account_qwen_router_bf16(result, manifest, options.qwen_router_bf16, full_owners);
     account_qwen_onfly_i4(result, manifest, options.turbo, full_owners);
+    if (options.ple_paged) {
+        result.runtime_payload = add(result.runtime_payload, ple_paged_cache_bytes);
+        if (full_owners) result.owners["ple_paged_direct_cache"] = ple_paged_cache_bytes;
+        result.organization.emplace("ple_paged_direct_cache_bytes", ple_paged_cache_bytes);
+    }
     if(mtp_prompt_phase_separation(options)) result.organization.emplace("mtp_prompt_phase_separation",1U);
     if (registered_mtp) result.registered_plan=registered;
     if(mtp_pool) result.organization.emplace("qsa_mtp_pool_bytes",mtp_pool);

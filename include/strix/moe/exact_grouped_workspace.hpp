@@ -9,6 +9,16 @@ namespace strix::moe_core {
 inline constexpr std::uint32_t exact_grouped_max_chunk_rows = 1024U;
 inline constexpr std::uint64_t exact_grouped_workspace_alignment = 256U;
 
+// LDS plan of the exact grouped projection's staged strip trait: a block's `outputs` x width FP32 weight strip,
+// decoded once per block instead of once per pair tile. Bytes of dynamic LDS, or 0 = keep the per-tile decode
+// (strip over the budget, which keeps 4 blocks of 4 waves per 128 KiB WGP).
+inline constexpr std::uint64_t exact_grouped_strip_lds_budget = 32768U;
+[[nodiscard]] constexpr std::uint64_t exact_grouped_strip_lds_bytes(std::uint64_t width, std::uint64_t outputs) {
+    if (!width || !outputs || width > exact_grouped_strip_lds_budget || outputs > exact_grouped_strip_lds_budget) return 0U;
+    const auto bytes = width * outputs * 4U;
+    return bytes <= exact_grouped_strip_lds_budget ? bytes : 0U;
+}
+
 struct ExactGroupedWorkspace {
     std::uint32_t chunk_rows = 0;
     std::uint64_t bytes = 0;

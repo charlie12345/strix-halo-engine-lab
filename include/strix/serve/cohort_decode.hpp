@@ -6,18 +6,19 @@
 #include "strix/spec/verify/batched_sampled_window.hpp"
 #include "strix/exec/descriptor.hpp"
 #include "strix/exec/route_counters.hpp"
-#include "strix/mtp_context_draft.hpp"
-#include "strix/mtp_selection_transaction.hpp"
+#include "strix/spec/lookup/mtp_context_draft.hpp"
+#include "strix/spec/verify/mtp_selection_transaction.hpp"
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/serve/prefill_group.hpp"
 #include "strix/serve/mixed_prompt_windows.hpp"
 #include "strix/serve/prompt_piece.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/serve/short_first.hpp"
+#include "strix/session/slot_rows.hpp"
 #include "strix/serve/spec_lagged_commit.hpp"
 #include "strix/serve/step_planner.hpp"
-#include "strix/spec/arm_selector.hpp"
-#include "strix/spec/chain_arm.hpp"
+#include "strix/spec/selector/arm_selector.hpp"
+#include "strix/spec/selector/chain_arm.hpp"
 #include "strix/token_sampling.hpp"
 
 #include <array>
@@ -168,6 +169,18 @@ struct ForwardPromptRows {
     [[nodiscard]] constexpr std::uint32_t piece(bool first) const noexcept {
         const std::uint32_t lane = lane_rows != 0U && lane_rows < rows ? lane_rows : rows;
         return first && first_rows != 0U && first_rows < lane ? first_rows : lane;
+    }
+    // Both programs spend the same step budget, even when submitted separately.
+    void validate_combined_rows(std::span<const CohortPrompt> prompts, std::size_t decode_rows) const {
+        if (co_forward_rows == 0U) return;  // no chunked step budget
+        if (decode_rows > co_forward_rows)
+            throw std::invalid_argument("cohort: co-forward exceeds its combined row limit");
+        std::size_t room = co_forward_rows - decode_rows;
+        for (const auto& prompt : prompts) {
+            if (prompt.tokens.size() > room)
+                throw std::invalid_argument("cohort: co-forward exceeds its combined row limit");
+            room -= prompt.tokens.size();
+        }
     }
 };
 
@@ -413,6 +426,10 @@ public:
     // proposal, using submission metadata alone. A successful offer is
     // consumed by the corresponding resident verify hook.
     virtual bool reserve_resident_round(std::span<CohortProposal>, std::size_t /*stop_ids*/) { return false; }
+    // STRIX_SERVE_ROUND_CHAIN (strix/serve/round_chain.hpp): a managed fixed-depth round of these verify windows (lane
+    // slot, K + 1 rows) is settled and chains with device-resident proposals, so the cohort may grant it resident
+    // inputs although its depth is managed. Default: false (the round keeps host-fed proposals).
+    [[nodiscard]] virtual bool chains_resident_round(std::span<const session::SlotRows> /*windows*/) const { return false; }
     virtual void verify_resident_greedy(std::span<const CohortGroup>, std::span<const std::uint32_t>,
         std::span<std::uint32_t>, std::span<const std::span<const std::uint32_t>>, std::span<std::uint32_t>,
         std::span<std::uint32_t>) {
@@ -457,6 +474,28 @@ public:
         throw std::logic_error("cohort backend does not stage sampled resident proposals");
     }
 
+    // A binding may select a regime at the decode boundary and further cap the offered draft depth.
+    [[nodiscard]] virtual std::uint32_t bind_decode_round(std::span<const std::uint32_t>, std::uint32_t offered,
+                                                         std::uint32_t /*spare*/) {
+        return offered;
+    }
+
+    // A qualified width may replace the ordinary per-live-lane cap before
+    // request, workspace and row-price limits are applied.
+    [[nodiscard]] virtual std::uint32_t draft_cap_by_width(std::span<const std::uint32_t>,
+                                                          std::uint32_t incumbent) const {
+        return incumbent;
+    }
+
+    // Live-plan geometry is separate from the backend's standing capacity.
+    [[nodiscard]] virtual std::uint32_t decode_round_rows(std::span<const std::uint32_t>,
+                                                          std::uint32_t offered) const { return offered; }
+    [[nodiscard]] virtual std::uint32_t decode_rows_per_forward(std::span<const std::uint32_t>) const {
+        return rows_per_forward();
+    }
+    // The bound depth already chose the paid verify shape for this round.
+    [[nodiscard]] virtual bool uses_bound_decode_depth() const { return false; }
+
     // When device_drafts() is true and the round asks at least one lane, the decoder calls propose_round ONCE per
     // decode round, before that round's propose calls, with every lane it will ask (greedy lanes with room > 0, in
     // the order of the propose calls, each with the room propose will receive). propose(lane, room) then hands out
@@ -489,6 +528,8 @@ public:
     // counters and the verify transaction.
     [[nodiscard]] virtual bool samples_windows_in_round() const { return false; }
     [[nodiscard]] virtual bool samples_rejection_windows() const { return false; }
+    // Native verification may already have selected and counted the committed prefix of a sampled window.
+    [[nodiscard]] virtual std::span<const std::uint32_t> decided_sample_rows(std::uint32_t) const { return {}; }
     virtual void sample_windows(std::span<CohortSampleWindow>) {}
     // Sampled-lane drafts (CohortConfig::sampled_drafts): true when any row of a sampled
     // lane's pending window can be decided, not only its last: read_row_logits(lane, row) returns the final logits of
@@ -549,6 +590,9 @@ public:
     // Idle release (lazy lanes): return the backed free lanes whose idle hold expired at `now` (never a live lane;
     // returns the lanes released). next_idle_release: when the next held lane becomes due (none: nothing pending).
     virtual std::uint32_t release_idle_lanes(std::chrono::steady_clock::time_point) { return 0U; }
+    // One receipt line of the backend's counters over the busy window that just closed (the decoder printed its
+    // "serve run" line); the counters restart for the next window. Empty: nothing to report.
+    [[nodiscard]] virtual std::string run_window_receipt() { return {}; }
     // Background backfill (lazy lanes): between forwards, install the lanes a finished backfill allocated and start
     // the next wave while `live` lanes keep most backed lanes busy (serve::lazy_backfill_wave). Residency only.
     virtual void backfill_lanes(std::uint32_t /*live*/) {}
@@ -603,6 +647,12 @@ public:
     }
     // A backend may decline a prompt whose scoped numerical route cannot share the current forward.
     [[nodiscard]] virtual bool co_forward_prompt_eligible(const CohortPrefillScope&) const { return true; }
+    // A phase-program backend may interleave its resident programs for this packet.
+    [[nodiscard]] virtual bool admits_staged_programs(std::span<const CohortPrompt>,
+                                                       std::span<const CohortGroup>, std::size_t) const {
+        return false;
+    }
+
     virtual void verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
                                      std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top);
     // First token from the prefill. Default false: the last prompt token is the lane's first decode row. True: the
@@ -977,6 +1027,12 @@ struct CohortConfig {
     // turns when its startup calibration can price the next decode deadline.
     bool rolling_prefill = false;
     std::optional<RollingPrefillCost> rolling_prefill_cost;
+    // Prompt groups beside decoding lanes (STRIX_SERVE_DECODING_GROUP_ROWS=<rows>, 0 = off: one slice per group; bound
+    // by the CUDA TURBO wide program, never under EXACT): while lanes decode, a separate prompt group may take the
+    // executor's group passes (PrefillGroupCapacity::passes x member rows, at most this many rows) and up to
+    // kBurstMaxMembers members, as the cold burst does, so waiting prompts prefill several per pass instead of one
+    // or two per decode round. Scheduling only: every member runs its solo route class (the group's R1 contract).
+    std::uint32_t decoding_group_rows = 0U;
     // Prefix sharing inside a burst (the engine's data; needs a shared KV home in prompt mode and the unbounded
     // prompt schedule; STRIX_SERVE_BURST_PREFIX_ROWS=0 is the off switch): a waiting request whose prompt shares at
     // least burst_prefix_rows rows (cut down to a multiple of burst_prefix_align, leaving each prompt its last token)
@@ -1096,6 +1152,9 @@ struct CohortConfig {
     double admission_max_wait_ms = 0.0;  // 0 leaves the overtake bound as the only age guard
     // An adapter with packed page credits sets both. Legacy position_bytes is the one-row case.
     std::uint64_t position_page_rows = 1U, position_page_bytes = 0U;
+    // Extra provisional rows beyond the normal verify window, charged while
+    // the request is live. Zero is the incumbent byte admission rule.
+    std::uint32_t kv_lookahead_rows = 0U;
     // (Appended last.) The shared KV home (CohortLaneHome): null = the backend's own restore / capture (round 1).
     // Borrowed: it must outlive the decoder (CohortSession owns its CohortLaneStore).
     CohortLaneHome* lane_home = nullptr;
@@ -1196,6 +1255,11 @@ void cap_draft_by_live(std::vector<std::uint32_t>& by_live, std::uint32_t max_li
 // The regime on a cohort configuration: the per-live draft table and the lone-lane speculator stop above
 // the configured cap. STRIX_SERVE_LANE_SPEC_MAX_LIVE can override it at startup.
 void apply_lane_spec_regime(CohortConfig& config, std::uint32_t max_live = kLaneSpecRegimeMaxLive);
+// Binds the acceptance estimator (LaneSpeculation::adaptive_draft) to the per-live table this configuration's verify
+// path admits: the batched round's max_draft_by_live (capped by max_draft) when lane speculation verifies in rounds,
+// otherwise the lane speculator's own table (capped by its window). The decoder binds it once at construction;
+// STRIX_SPEC_ADAPTIVE_TABLE=verify makes it the effective cap, the declared default only records it.
+void bind_adaptive_verify_table(CohortConfig& config);
 
 // A service can opt in to mixed verification while keeping its legacy selector when the switch is unset.
 struct ServedMixedRounds {
@@ -1333,6 +1397,11 @@ public:
     [[nodiscard]] std::uint64_t resident_escapes() const noexcept { return resident_escapes_; }
     // Speculator starts where CohortBackend::lane_speculation_ready answered false (every lane, every request).
     [[nodiscard]] std::uint64_t lane_speculation_ready_false() const noexcept { return lane_spec_ready_false_; }
+    // The acceptance estimator as bound (bind_adaptive_verify_table) and what its cap cost on live rounds.
+    [[nodiscard]] const spec::AdaptiveDraftPolicy& adaptive_draft_policy() const noexcept {
+        return config_.lane_speculation.adaptive_draft;
+    }
+    [[nodiscard]] const spec::AdaptiveDraftLedger& adaptive_draft_ledger() const noexcept { return adaptive_ledger_; }
     // Lane speculation by live lanes (LaneSpeculation::select_by_live): steps run per arm (0 = "round", 1 = "lanes") over
     // every regime, and the receipt by width (decoding lanes for batch_verify, otherwise live lanes).
     [[nodiscard]] std::uint64_t lane_select_steps(std::size_t arm) const noexcept { return arm < 2 ? lane_select_steps_[arm] : 0U; }
@@ -1393,6 +1462,7 @@ private:
                   double duration_ms = 0.0) noexcept;
     [[nodiscard]] double timeline_now_ms();
     void finish(Lane& lane, std::string error = {});
+    void complete_request(CohortResult&& result);
     // Fails every lane of a failed backend pass, even when a release throws; rethrows the first such error once.
     // A lane that emitted nothing is requeued instead (requeue_failed_lane) only when `retryable` (retryable_failure).
     void fail_lanes(std::span<Lane* const> lanes, const std::string& error, bool retryable);
@@ -1491,9 +1561,16 @@ private:
     bool resident_escape_ = false;
     std::uint64_t lane_spec_ready_false_ = 0;
     std::uint32_t lane_spec_rows_ = 0;  // the lane speculator's widest window (max_rows within rows_per_forward)
+    spec::AdaptiveDraftLedger adaptive_ledger_{};  // strix-adaptive-ledger/v1 at shutdown
     double gap_overshoot_ms_ = 0;
     double rolling_prefill_gap_ms_ = 0;  // implicit gap priced once from the admitted geometry
     std::uint32_t peak_live_ = 0;
+    // Busy-window receipt ("serve run", cycle_receipt.hpp) under STRIX_SERVE_RECEIPT=1: steady (the peak cohort's
+    // rounds), tail (smaller rounds after it) and the whole wall of one burst, each with its tokens.
+    RunWindow run_window_{};
+    CycleReceiptLog cycle_log_{};
+    std::uint64_t tail_rounds_ = 0U, tail_trimmed_ = 0U;  // priced / shallower tail rounds of the open window
+    bool run_receipt_on_ = true;  // off for startup trial decoders
     double decode_ms_ = 0, prompt_ms_ = 0, fake_clock_ms_ = 0, fake_now_ = 0;
     // Gap-bounded pieces: ms per row of the last prefill pass (its fixed cost removed) and of the last decode round.
     double last_row_ms_ = 0, last_decode_ms_ = 0;

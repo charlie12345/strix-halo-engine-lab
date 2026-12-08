@@ -37,9 +37,9 @@
 #include "strix/pair/stage_map.hpp"
 #include "strix/profiles/hy4.hpp"
 #include "strix/spec/block_parallel.hpp"
-#include "strix/spec/drafter_source.hpp"
-#include "strix/spec/drafting.hpp"
-#include "strix/spec/pair_round.hpp"
+#include "strix/spec/draft/drafter_source.hpp"
+#include "strix/spec/selector/drafting.hpp"
+#include "strix/spec/verify/pair_round.hpp"
 #include "xport/hip_pipe_staging.hpp"
 
 #include <hip/hip_runtime.h>
@@ -911,22 +911,25 @@ int run(int argc, char** argv) {
     const std::string promotion_execution = hp::rank_promotion_execution(rank_run, inputs, promotion);
     // The regime (device, topology, this prompt's length) selects the qualified FAST cells (strix/profiles/hy4.hpp).
     const hp::Regime regime{arch, layer_pair ? hp::Topology::pair : hp::Topology::one_node, prompt.size(), execution,
-                            promotion_execution};
+                            promotion_execution, tp_rank >= 0};
     const auto resolved = hp::resolve(regime, inputs);
     const auto& profile = resolved->resolution;
+    const auto load_profile = strix::hy4::forward_profile(profile);
+    o.prompt_q8_f16 = load_profile.prompt_q8_f16;
     o.prefill_expert_a8 = resolved->prefill_expert_a8;
+    o.prefill_moe_w4a4 = resolved->prefill_moe_w4a4;
     // A run that spells the promotion key prints its profile receipt (levers.LEVER.promotion_reference), the evidence a
     // promotion seal reads.
     if (!promotion_execution.empty()) std::cout << profile.json() << '\n';
     if (print_config) {
         auto config = strix::serve::parse_json(profile.json());
         if (o.prefill_expert_a8) config.set("prefill_expert_a8", strix::serve::Json(true));
+        if (o.prefill_moe_w4a4) config.set("prefill_moe_w4a4", strix::serve::Json("rot-g32-image-stream-unqualified"));
         if (placement_config) config.set("multi_device", std::move(*placement_config));
         if (!phase_cost_file.empty()) config.set("phase_costs", strix::serve::Json("pending runtime admission"));
         std::cout << config.dump() << '\n';
         return 0;
     }
-    const auto load_profile = strix::hy4::forward_profile(profile);
     if (!rows_explicit) o.prompt_rows = load_profile.prompt_rows.value_or(o.prompt_rows);
     if (!head_explicit) o.head_q8 = load_profile.head_q8.value_or(o.head_q8);
     o.decode_iu4 = load_profile.decode_iu4;

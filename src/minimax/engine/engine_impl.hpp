@@ -2,6 +2,7 @@
 
 // Internal state of the native MiniMax engine, shared by its execution phases.
 #include "strix/exec/cohort_limits.hpp"
+#include "strix/pair/tp_binding.hpp"
 #include "strix/serve/slot_windows.hpp"
 #include "strix/serve/forward_graphs.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
@@ -49,6 +50,11 @@
 #include "minimax/pfx/pf_route.hpp"
 #include "minimax/moe/mmx_moe.hpp"
 #include "minimax/moe/mmx_prefill.hpp"
+#include "minimax/moe/mmx_moe_traits.hpp"
+#include "moe_core/exl3_rot_source.hpp"
+#include "strix/lowprec/a4_policy.hpp"
+#include "strix/model_data/minimax_m3_1_flash.hpp"
+#include "strix/moe/expert_gemm_override.hpp"
 #include "moe_core/grouped_policy.hpp"
 #include "moe_core/route_tap_hip.hpp"
 #include "minimax/rtxpf/fp32_identity.hpp"
@@ -111,11 +117,8 @@ namespace mx = strix::minimax::xfer;
 namespace rtxpf = strix::minimax::rtxpf;
 using Clock = std::chrono::steady_clock;
 
-constexpr unsigned kWorld = 2;
-constexpr unsigned kQLocal = kQ / kWorld, kKVLocal = kKV / kWorld, kIdxLocal = kIdxQ / kWorld;
-static_assert(kv::pieces[kv::key].layers == kLayers && kv::rows[kv::key].width == kKVLocal &&
-              kv::rows[kv::value].width == kKVLocal && kv::rows[kv::index_key].width == msa::kIdxDim);
-constexpr unsigned kDenseLocal = kDense / kWorld, kExpertLocal = strix::plan::uniform_rank_cut(kExpertI, kWorld);
+static_assert(kv::pieces[kv::key].layers == kLayers && kv::rows[kv::key].width == kKV / pair::state::decl::minimax.world &&
+              kv::rows[kv::value].width == kv::rows[kv::key].width && kv::rows[kv::index_key].width == msa::kIdxDim);
 constexpr std::size_t kGatherRows = 256;  // G4's head gather chunk
 constexpr std::uint32_t kMaxStepRows = 8;
 constexpr std::size_t kControlBytes = std::size_t{64} << 10;
@@ -467,7 +470,7 @@ private:
         p.suh = {g.suh, g.suh_bytes};
         p.svh = {g.svh, g.svh_bytes};
         Lin l;
-        lib_ok(strix_weights_prepare_parts(ctx_, &p, &st_, &l.w), "prepare " + what);
+        lib_ok(strix_stage_resident_weights_parts(ctx_, &p, &st_, &l.w), "prepare " + what);
         l.rows = g.rows;
         l.cols = g.cols;
         l.bits = g.bits;
@@ -577,6 +580,8 @@ using namespace engine_detail;
 
 struct Engine::Impl {
     Options opt;
+    const pair::TpBinding resident;
+    const unsigned kQLocal, kKVLocal, kIdxLocal, kDenseLocal, kExpertLocal;
     dist::Communicator& comm;
     PackReader pack;
     Lib lib;
@@ -797,14 +802,14 @@ struct Engine::Impl {
     std::size_t pf_sws_bytes = 0;
     std::uint32_t pf_sws_rows = 0;
     bool pf_inplace = false;                   // STRIX_MM_PFX_INPLACE: o_proj / FFN outputs written straight into the TX slot
-    // STRIX_TP2_EXCHANGE_FMT (shared trait xport/exchange_format.hpp, one resolver mm_defaults prefill_policy): f16 =
-    // FAST only. The producers then write FP32 into device buffers (part / grp_part), the module's pack kernel rounds
+    // STRIX_TP2_EXCHANGE_FMT (resolved by prefill_policy). For packed formats the producers write FP32 into
+    // device buffers (part / grp_part), and the module's pack kernel rounds
     // them to binary16 into the TX slot, and post_exchange widens both ranks' halves (same bits on both ranks).
     strix::xport::ExchangeFormat pf_fmt = strix::xport::ExchangeFormat::f32;
-    bool pf_fmt_half_ready = false;   // resolved f16 at load: the per-member device partials exist (--ab x16fmt needs it)
+    bool pf_packed_ready = false;   // the per-member FP32 device partials exist (--ab x16fmt needs them)
     std::uint64_t pf_pack_overflow0 = 0;  // module overflow count at the prefill start
     strix::minimax::pfx::Stats pf_stats0{};  // module counters at the prefill start (exchange receipt)
-    bool pf_half() const { return pf_active && pf_fmt != strix::xport::ExchangeFormat::f32; }
+    bool pf_packed() const { return pf_active && pf_fmt != strix::xport::ExchangeFormat::f32; }
     void check_prefill_pack(bool packed);
     bool pf_async_start = true, pf_late_src_fence = true;
     std::size_t pf_async_min_rows = 2048;
@@ -911,6 +916,36 @@ struct Engine::Impl {
     unsigned i4_a8 = 0;                    // STRIX_MMX_FAST_I4_A8: bit 0 gate/up input, bit 1 down input as two A4 planes
     strix::core::LayerSet i4_a8_layers;    // STRIX_MMX_FAST_I4_A8_LAYERS: the layers it applies to (unset: all MoE layers)
     bool pf_i4_chain = mmoe::prefill_i4_chain(); // per prompt: prefill_begin sets it from the prompt rows
+    // STRIX_MOE_EXPERT_GEMM=w4a4 (FAST / TURBO, default off): the routed and shared experts of the layers the model's
+    // [moe.a4_policy] keeps at A4 run on the shared rotated W4A4 body over the stored EXL3 (moe_core/exl3_rot_source.hpp).
+    // Resident step tables per layer (built on first use), one codes scratch + buffers (created on first use).
+    bool w4a4 = false;
+    static constexpr auto kW4a4Policy = STRIX_A4_POLICY(::strix::model_data::minimax_m3_1_flash::moe);
+    static_assert(kW4a4Policy.gate_up.rotation == 128 && kW4a4Policy.gate_up.group == 32 && kW4a4Policy.down.rotation == 128 &&
+                      kW4a4Policy.down.group == 32 && kW4a4Policy.gate_up.weight == kW4a4Policy.down.weight,
+                  "the rotated W4A4 body is rotation 128, group 32, one weight rule");
+    static constexpr bool w4a4_layer(unsigned L) {
+        return kW4a4Policy.act_class(L, ::strix::lowprec::a4::Projection::gate_up) == ::strix::lowprec::a4::ActClass::a4 &&
+               kW4a4Policy.act_class(L, ::strix::lowprec::a4::Projection::down) == ::strix::lowprec::a4::ActClass::a4;
+    }
+    static constexpr strix::core::iu4a4_rot::WeightRule w4a4_weight_rule() {
+        return strix::moe_core::grouped_iu4a4_csr::weight_rule(kW4a4Policy.gate_up.weight);
+    }
+    struct W4a4Swiglu {  // mmx_moe_traits.hpp Epilogue::swiglu: min(g, 7) sigmoid(1.702 min(g, 7)) (clamp(u, +-7) + 1)
+        __device__ __forceinline__ float operator()(float g, float u) const { return mmoe::Epilogue::swiglu(g, u); }
+    };
+    struct W4a4State {
+        std::map<unsigned, strix::moe_core::exl3_rot::Layer> routed, shared;
+        strix::moe_core::exl3_rot::RoutedWithShared<kExperts, kTopE, kHidden> pass;
+        W4a4State() = default;
+        W4a4State(const W4a4State&) = delete;
+        W4a4State& operator=(const W4a4State&) = delete;
+        ~W4a4State() {
+            for (auto* m : {&routed, &shared})
+                for (auto& l : *m) strix::moe_core::exl3_rot::release_layer(l.second);
+            pass.release();
+        }
+    } w4a4_state;
     std::size_t i4_min_rows = fast_i4::kMinRows;  // STRIX_MMX_FAST_I4_MIN_ROWS: shorter prompts prefill on EXL3
     struct JitSlot {
         std::uint8_t* pack = nullptr;
@@ -933,7 +968,7 @@ struct Engine::Impl {
     std::uint32_t f32_jobs_used = 0;
     std::uint32_t *f32_map_h = nullptr, *f32_map_d = nullptr;  // [pair source rows][row slots n x 4][row weights n x 4]
 
-    Impl(Options o, dist::Communicator& c);
+    Impl(Options o, dist::Communicator& c, const pair::TpBinding* stage = nullptr);
 
     std::uint16_t* cache_rows(unsigned plane, std::uint32_t slot, unsigned layer, std::uint64_t position = 0) const {
         return cache[plane] + kv::plane_offset(plane, slot, layer, opt.capacity, position);
@@ -1067,7 +1102,7 @@ struct Engine::Impl {
     // (STRIX_MM_STAGING=fused, host-path routes only: no device-to-host copy; the post-exchange kernel then reads the
     // peer's partial in the pinned receive buffer), else the device buffer `part`.
     float* send_buffer(std::size_t n) {
-        if (pf_half()) return part;  // f16 exchange: the pack kernel reads the FP32 partial from device memory
+        if (pf_packed()) return part;  // the pack kernel reads the FP32 partial from device memory
         if (pf_active && (pf_inplace || (pf_tx_uncached && n > kMaxStepRows))) return static_cast<float*>(pf->tx());  // direct prefill TX
         if (xb_inplace_now()) {  // STRIX_MM_XB_INPLACE: the decode producer writes the module's next TX slot
             xb_tx = static_cast<float*>(xf->tx());
@@ -1117,7 +1152,7 @@ struct Engine::Impl {
     // Consumer slab bytes of an n-row FP32 prefill message (STRIX_MM_PFX_SLABS); 0 = whole message (always for the f16
     // exchange form, whose rows are not kHidden floats wide).
     std::size_t pf_slab_bytes(std::size_t n) const {
-        return pf_active && !pf_half() ? strix::xport::row_slab_bytes(n, pf_slabs, kHidden * sizeof(float)) : 0;
+        return pf_active && !pf_packed() ? strix::xport::row_slab_bytes(n, pf_slabs, kHidden * sizeof(float)) : 0;
     }
 
     void post_view(std::size_t n, const strix::minimax::pfx::Exchanger::View& x, const float* norm_w, const float* router_w,
@@ -1180,8 +1215,8 @@ struct Engine::Impl {
         if (!mmoe::prefill_order_invariant()) return;
         const char* unmet = nullptr;
         if (!linears_loaded || !moe_opt) unmet = "STRIX_MMX_PF_ORDER=invariant requires STRIX_MM_LINEARS!=off and STRIX_MM_MOE!=off";
-        for (const auto& y : layers) {
-            if (unmet != nullptr) break;
+        for (unsigned l = resident.layer_begin; l < resident.layer_end && !unmet; ++l) {
+            const auto& y = layers[l];
             const mmoe::PrefillDenseJob qkv[3] = {{y.rq, q}, {y.rk, k}, {y.rv, v}};
             const mmoe::PrefillDenseJob o1[1] = {{y.ro, part}};
             if (!dense_available(opt.max_rows, qkv) || !dense_available(opt.max_rows, o1))
@@ -1390,6 +1425,7 @@ struct Engine::Impl {
     }
 
     [[nodiscard]] std::size_t decode_table_tiles() const noexcept {
+        if (opt.slots == 1U) return (opt.step_rows + kMaxStepRows - 1U) / kMaxStepRows;
         return opt.step_rows > kMaxStepRows ? std::max(1U, std::min(opt.slots, opt.step_rows)) : 1U;
     }
 
@@ -1403,7 +1439,7 @@ struct Engine::Impl {
 
     void upload_step_tables(std::size_t tiles);
 
-    std::vector<std::uint32_t> step(std::span<const Row> rows);
+    std::vector<std::uint32_t> step(std::span<const Row> rows, const pair::TpBinding* stage = nullptr, std::span<float> seam = {});
 
     void set_trace(bool on) {
         if (on && tev.empty()) {

@@ -19,8 +19,10 @@
 #include "strix/cuda/qwen_mtp_diagnostic.hpp"
 #include "strix/qwen_weight_packs.hpp"
 #include "strix/lever.hpp"
+#include "strix/cuda/image_rows.hpp"
 #include "strix/serve/prefill_group.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -126,6 +128,7 @@ struct Config {
         bool moe_mma = false;  // routed-MoE prefill project/down: int8 IMMA block dots, ONE FP32 FMA chain per output (not the HIP four)
         bool ple_a8 = false;   // PLE key/value projections on the shared dense A8 projection (qwen_dense, int8 tensor cores)
     } forms;
+    bool decode_f32_residual = false;  // FAST/TURBO opt-in for resident target decode and verify windows
     qwen_packs::ExpertArithmetic expert_arithmetic=qwen_packs::ExpertArithmetic::incumbent;
     // Per-regime experts (TURBO, profile rows expert_turbo + expert_turbo_rows): when set, expert_arithmetic runs only on
     // prefill blocks of at least expert_regime_min_rows rows; every other MoE call (step/verify windows, smaller blocks)
@@ -294,6 +297,34 @@ public:
     // fixed pieces come last. Returns after every piece was handed over.
     Timing run(const std::vector<std::uint32_t>& tokens, std::uint64_t position, const Sink& sink, const RunOptions& options = {});
 
+    // Image prompts, bound to the shared CUDA hooks (strix/cuda/image_rows.hpp) from a vision::ImagePromptPlan, per
+    // session (the forms without a SessionId bind session 0, the engine's own session):
+    // set_rotary_rows: the QSA rotary sites (and the pooled index keys, rotated at each group's first row) of every block
+    // of the session with a row below `until` (vision::ImagePromptPlan::override_until) read the per-row positions
+    // (gather_rotary_rows on the native table); such blocks and decode windows run eager. Later rows are native bit for
+    // bit and keep the native table and graphs. An empty span restores the native table. set_image_rows: positions
+    // inside the spans take the provided rows (host BF16 [total_rows][hidden]) in place of the token embedding; each must
+    // carry `token`. No spans clears them. A prefill block or verify window with rows of a session below its
+    // image_boundary() holds no other session: prefill_group and multi-session verify_cohort refuse such members (the
+    // scheduler runs them alone). Text sessions are unchanged. Not while the session has an open window or a chunk in
+    // flight; destroy_session drops them.
+    void set_rotary_rows(std::span<const std::array<std::int64_t, 3>> positions, const std::array<std::uint8_t, 32>& axis,
+                         std::uint64_t until);
+    void set_image_rows(const std::uint16_t* rows, std::uint64_t total_rows, std::uint32_t width,
+                        std::span<const cuda_core::ImageRowSplice::Span> spans, std::uint32_t token);
+    void set_rotary_rows(SessionId session, std::span<const std::array<std::int64_t, 3>> positions,
+                         const std::array<std::uint8_t, 32>& axis, std::uint64_t until);
+    void set_image_rows(SessionId session, const std::uint16_t* rows, std::uint64_t total_rows, std::uint32_t width,
+                        std::span<const cuda_core::ImageRowSplice::Span> spans, std::uint32_t token);
+    // One past the last KV row of the session under image prompt overrides (0: none bound): rows from here are native.
+    [[nodiscard]] std::uint64_t image_boundary(SessionId session) const;
+    // Drops the session's image state whatever its window state (after a stream sync); the fallback of a failed clear,
+    // so a reused session never inherits image rows or a gathered table.
+    void drop_image(SessionId session) noexcept;
+    // Device bytes the image hooks of one session allocate: `image_rows` provided rows, plus the gathered rotary table
+    // when `rotary` (a multi-axis plan). Admission counts them on top of the session's own bytes.
+    [[nodiscard]] std::uint64_t image_bytes(std::uint64_t image_rows, bool rotary) const;
+
     // Decode step (Config::decode): computes rows [position, position + rows) of the session, 1 <= rows <= 8,
     // and their next-token logits. position must equal the session length (run()'s position plus the
     // rows of earlier steps); MTP cache rows are not advanced by step().
@@ -414,6 +445,7 @@ public:
     [[nodiscard]] std::string draft_stats() const;
     [[nodiscard]] GraphCounters graph_counters() const;
     [[nodiscard]] std::uint32_t max_positions() const;
+    [[nodiscard]] std::uint32_t hidden_size() const noexcept;  // the language model width of this build's shape
     [[nodiscard]] bool has_mtp() const;
 
     // Diagnostics for the bitwise gates: the wide residual rows after layer 47 of the last run (BF16 [rows][10240]).

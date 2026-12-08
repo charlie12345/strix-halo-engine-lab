@@ -10,7 +10,7 @@
 // - Gates: the cycle rule gains on prose, never loses on i.i.d. prose, keeps >= 97 % of the code / structured gain,
 //   reaches plain-decode speed on prose once verify widths and the drafter are installed before the decode clock, and
 //   decides deterministically.
-#include "strix/spec/drafting.hpp"
+#include "strix/spec/selector/drafting.hpp"
 
 #include <algorithm>
 #include <array>

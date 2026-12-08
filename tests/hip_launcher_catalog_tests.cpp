@@ -15,11 +15,12 @@
 #include "strix/hip_runtime_launchers.hpp"
 #include "strix/kernel_registry.hpp"
 #include "strix/model_contract.hpp"
-#include "strix/q8_projection_organization.hpp"
+#include "strix/q8_weight_projection_organization.hpp"
 #include "strix/integer_projection_runtime.hpp"
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <map>
 #include <set>
@@ -322,6 +323,46 @@ int main() {
     expect(strix::compile_launch_plan(compiled, launchers).plan_identity ==
         strix::compile_launch_plan(compiled, explicit_no_islands).plan_identity,
         "explicit absent island owner preserves ordinary launcher identity");
+    {
+        // The shared catalogue route is available at every width and hands back the retained launchers: the plan
+        // it builds is the registry plan field for field (same identity, functions, user data, preflight).
+        const auto same_plan = [](const strix::CompiledLaunchPlan& a, const strix::CompiledLaunchPlan& b) {
+            if (a.plan_identity != b.plan_identity || a.execution_identity != b.execution_identity ||
+                a.steps.size() != b.steps.size())
+                return false;
+            for (std::size_t i = 0; i < a.steps.size(); ++i) {
+                const auto& x = a.steps[i];
+                const auto& y = b.steps[i];
+                if (x.step_id != y.step_id || x.op != y.op || x.runtime_step != y.runtime_step ||
+                    x.implementation_identity != y.implementation_identity || x.function != y.function ||
+                    x.user_data != y.user_data || x.preflight != y.preflight)
+                    return false;
+            }
+            return true;
+        };
+        const auto set_catalogue = [](const char* value) {
+#ifdef _WIN32
+            (void)_putenv_s("STRIX_HIP_CATALOGUE_STEP", value ? value : "");
+#else
+            if (value) (void)::setenv("STRIX_HIP_CATALOGUE_STEP", value, 1);
+            else (void)::unsetenv("STRIX_HIP_CATALOGUE_STEP");
+#endif
+        };
+        for (const std::uint32_t rows : {1U, 2U, 8U, 9U, 32U, 33U, 512U}) {
+            auto wide = compiled;
+            wide.logical_rows = rows;
+            const auto incumbent = strix::compile_launch_plan(wide, launchers);
+            set_catalogue("1");
+            const auto resident = strix::HipLauncherCatalog::compile_resident_step(wide, launchers);
+            expect(resident.catalogued_steps == wide.execution.steps.size(),
+                "explicit resident plan binds every serial stage through the shared catalogue at every width");
+            expect(same_plan(resident, incumbent), "catalogue plan equals the registry plan");
+            set_catalogue(nullptr);
+            const auto control = strix::HipLauncherCatalog::compile_resident_step(wide, launchers);
+            expect(control.catalogued_steps == 0 && same_plan(control, incumbent),
+                "unset STRIX_HIP_CATALOGUE_STEP keeps the registry-only control with the same plan");
+        }
+    }
     {
         strix::HipLauncherCatalogConfig island_config;
         island_config.virtual_q8_gdn_input = true;
@@ -840,7 +881,7 @@ int main() {
                 expect(launcher != nullptr, "output organization has its exact bound launcher");
                 if (binding.op == strix::SerialOp::gated_delta_net) {
                     ++gdns;
-                    expect((id.find(strix::q8_projection_organization::gdn_output_wave8_marker) !=
+                    expect((id.find(strix::q8_weight_projection_organization::gdn_output_wave8_marker) !=
                         std::string::npos) == gdn_output, "GDN output marker matches request");
                     expect(id.ends_with(".virtual256.q8-output"), "GDN output marker preserves terminal suffix");
                     if (launcher) {
@@ -852,7 +893,7 @@ int main() {
                     ++qsas;
                     const bool input_prefetch = id.ends_with(strix::qsa_input_prefetch::kernel_suffix);
                     if (input_prefetch) ++prefetched;
-                    expect((id.find(strix::q8_projection_organization::qsa_output_wave8_marker) !=
+                    expect((id.find(strix::q8_weight_projection_organization::qsa_output_wave8_marker) !=
                         std::string::npos) == qsa_output, "QSA output marker survives input fallback");
                     if (launcher) {
                         const auto* actual = static_cast<const strix::HipIndexedAttentionLauncherConfig*>(launcher->user_data);

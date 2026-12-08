@@ -455,6 +455,12 @@ void test_radix_order() {
             if (std::isfinite(score[i])) reference.offer(score[i], i, k);
             keys[i] = rank_key(score[i], i);
         }
+        if (pattern == 0U) {
+            // Pins the incumbent key layout: ordered FP32 bits high, complemented 32-bit ID low.
+            expect(rank_key(1.0F, 5U) == ((std::uint64_t{0xbf800000U} << 32U) | std::uint64_t{0xfffffffaU}) &&
+                       rank_key(-1.0F, 0U) == ((std::uint64_t{0x407fffffU} << 32U) | std::uint64_t{0xffffffffU}),
+                   "radix key layout is the incumbent one");
+        }
         std::partial_sort(keys.begin(), keys.begin() + k, keys.end(), std::greater<>{});
         for (unsigned i = 0; i < k; ++i) {
             const float value = rank_value(keys[i], score.data());
@@ -475,8 +481,8 @@ void test_conv() {
     for (auto& x : base) x = to_bf16(u(rng));
     std::vector<float> rounded(in.size());
     for (unsigned side = 0; side < 2U; ++side) {
-        run(in.size(), GroupedConv{in.data(), base.data(), delta.data(), out.data(), width, taps, group, side});
-        run(in.size(), GroupedConv<std::uint16_t, true>{in.data(), base.data(), delta.data(), rounded.data(),
+        run(in.size(), GroupedDeltaConvolution{in.data(), base.data(), delta.data(), out.data(), width, taps, group, side});
+        run(in.size(), GroupedDeltaConvolution<std::uint16_t, true>{in.data(), base.data(), delta.data(), rounded.data(),
                                                        width, taps, group, side});
         for (unsigned r = 0; r < rows; ++r)
             for (unsigned c = 0; c < width; ++c) {
@@ -512,10 +518,10 @@ void test_batched_conv() {
 
     for (unsigned side = 0U; side < 2U; ++side) {
         for (unsigned block = 0U; block < blocks; ++block)
-            run(stride, GroupedConv<std::uint16_t, true>{input.data() + block * stride,
+            run(stride, GroupedDeltaConvolution<std::uint16_t, true>{input.data() + block * stride,
                 base.data(), delta.data() + block * rows * delta_width, expected.data() + block * stride,
                 width, taps, group, side});
-        run(result.size(), GroupedConvBlocks{{input.data(), base.data(), delta.data(), result.data(),
+        run(result.size(), GroupedDeltaConvolutionBlocks{{input.data(), base.data(), delta.data(), result.data(),
             width, taps, group, side}, rows, delta_width});
         expect(std::memcmp(result.data(), expected.data(), sizeof(result)) == 0,
                "batched convolution preserves bits and restarts its tap history in each block");

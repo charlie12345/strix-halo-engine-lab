@@ -41,6 +41,11 @@ inline bool onfly_q6p_shape(const ManifestTensor& t) noexcept {
 inline bool qwen_onfly_q6p_candidate(const ManifestTensor& t) noexcept {
     return onfly_q6p_shape(t) && (onfly_i4::classify(t.name) != 0U || t.name == "output.weight");
 }
+// The same dense roles without the head: a q4_g64 head copy (TURBO head_q4) is looked up first by every head launch
+// that would read a Q6P32 head, so a Q6P32 head copy beside it is never read.
+inline bool qwen_onfly_q6p_dense_candidate(const ManifestTensor& t) noexcept {
+    return onfly_q6p_shape(t) && onfly_i4::classify(t.name) != 0U;
+}
 
 struct OnflyQ6pPlan {
     std::uint64_t tensors = 0, source_bytes = 0, device_bytes = 0, setup_host_bytes = 0;

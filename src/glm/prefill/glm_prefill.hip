@@ -21,7 +21,9 @@
 #include "attn_core/selected_exact_mla.hpp"
 #include "core/fma_rows.hpp"
 #include "core/hc_expand_rows.hpp"
+#include "core/hc_prompt_wmma.hpp"
 #include "strix/route_receipt.hpp"
+#include "strix/levers.hpp"
 
 #include <cstdlib>
 #include <cstdio>
@@ -2356,7 +2358,7 @@ __global__ __launch_bounds__(256) void hc_norm_factor_rows_kernel(const float* X
     const float ss = lds_tree256_lane0(s, a);
     if (l == 0) rr_out[r] = inv_sqrt(ss / static_cast<float>(n) + kEps);
 }
-// hc_expand (dev::hc_expand_kernel expressions) fused with the next site's hc_norm_rows_kernel: lane l keeps the 64
+// hc_expand (dev::hc_residual_expand_kernel expressions) fused with the next site's hc_norm_rows_kernel: lane l keeps the 64
 // outputs it owns in the norm (element l + 256 j, j = stream * 16 + block) and runs the same fmaf chain in ascending j
 // and the same lds_tree; it stores rr per row and F is never materialised: the chain kernel forms F = X * rr on load
 // (one product, as hc_norm_rows writes it). The file is built with -ffp-contract=off, as is the expand kernel.
@@ -2530,7 +2532,7 @@ __global__ __launch_bounds__(2 * Rows) void hc_chain_rows_v2_kernel(const float*
 }
 bool hc_cols8() {  // STRIX_GLM_PF_HC_COLS = 8 (opt-in, same bits): three output groups per row tile; default 24
     static const bool on = [] {
-        const char* e = std::getenv("STRIX_GLM_PF_HC_COLS");
+        const char* e = ::strix::levers::raw("STRIX_GLM_PF_HC_COLS");
         if (e == nullptr || *e == '\0' || std::string(e) == "24") return false;
         if (std::string(e) != "8") throw std::invalid_argument("STRIX_GLM_PF_HC_COLS must be 24 or 8");
         return true;
@@ -2545,7 +2547,7 @@ void hc_chain_launch(const float* F, const float* fn, float* z, unsigned rows, c
 }
 unsigned hc_rows_tile() {  // STRIX_GLM_PF_HC_TILE = 64 | 32 | 16 (same bits), default 32
     static const unsigned t = [] {
-        const char* e = std::getenv("STRIX_GLM_PF_HC_TILE");
+        const char* e = ::strix::levers::raw("STRIX_GLM_PF_HC_TILE");
         if (e && std::string(e) == "64") return 64U;
         if (e && std::string(e) == "16") return 16U;
         return 32U;
@@ -3027,39 +3029,64 @@ void dense_rows_group_versioned(const float* x, dev::WType wt, unsigned in, cons
     ok(hipGetLastError(), "glm pf dense_rows v3");
 }
 
+namespace {
+template <bool Normalize>
+void hc_project_prompt(const float* x, const float* fn, const float* rr, float* z, unsigned rows,
+                       hipStream_t s, HcProjection proj) {
+    if (proj.wmma) {
+        if (proj.fn16 != nullptr) {
+            core::hc::prompt_wmma::launch_resident<kHc * kHidden, kHcMix, Normalize>(x, proj.fn16, rr, z, rows, s);
+            ok(hipGetLastError(), "glm pf hc projection wmma (resident fp16)");
+            hc_wmma::bank_calls.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            core::hc::prompt_wmma::launch<kHc * kHidden, kHcMix, Normalize>(x, fn, rr, z, rows, s);
+            ok(hipGetLastError(), "glm pf hc projection wmma");
+        }
+        hc_wmma::calls.fetch_add(1, std::memory_order_relaxed);
+        ::strix::route::launched(::strix::route::Product::dense, ::strix::route::Family::f16_wmma, rows);
+        return;
+    }
+    const unsigned t = hc_rows_tile();
+    if (t == 64) hc_chain_launch<64, Normalize>(x, fn, z, rows, rr, hc_cols8(), s);
+    else if (t == 16) hc_chain_launch<16, Normalize>(x, fn, z, rows, rr, hc_cols8(), s);
+    else hc_chain_launch<32, Normalize>(x, fn, z, rows, rr, hc_cols8(), s);
+}
+}  // namespace
+
 void hc_pre_rows_v1(const float* X, const float* fn, const float* base, const float* scale, float* F, float* z, float* mix, float* xc,
-                 unsigned rows, hipStream_t s) {
+                 unsigned rows, hipStream_t s, HcProjection proj) {
     if (rows == 0) return;
     STRIX_HIP_LAUNCH(Rdna3Layout, hc_norm_rows_kernel<<<rows, 256, 0, s>>>(X, F));
     ok(hipGetLastError(), "glm pf hc_norm_rows");
-    dense_rows(F, fn, dev::WType::F32, kHc * kHidden, 0, kHcMix, z, rows, s);
+    if (proj.wmma) {
+        hc_project_prompt<false>(F, fn, nullptr, z, rows, s, proj);
+    } else {
+        dense_rows(F, fn, dev::WType::F32, kHc * kHidden, 0, kHcMix, z, rows, s);
+    }
     STRIX_HIP_LAUNCH(Rdna3Layout, hc_mix_rows_kernel<<<rows, 256, 0, s>>>(X, z, base, scale, mix, xc));
     ok(hipGetLastError(), "glm pf hc_mix_rows");
 }
 
 void hc_pre_rows_v2(const float* X, const float* fn, const float* base, const float* scale, float* F, float* z, float* mix, float* xc,
-                    unsigned rows, hipStream_t s) {
+                    unsigned rows, hipStream_t s, HcProjection proj) {
     if (rows == 0) return;
     STRIX_HIP_LAUNCH(Rdna3Layout, hc_norm_rows_kernel<<<rows, 256, 0, s>>>(X, F));
     ok(hipGetLastError(), "glm pf hc_norm_rows v2");
-    const unsigned t = hc_rows_tile();
-    if (t == 64) hc_chain_launch<64, false>(F, fn, z, rows, nullptr, hc_cols8(), s);
-    else if (t == 16) hc_chain_launch<16, false>(F, fn, z, rows, nullptr, hc_cols8(), s);
-    else hc_chain_launch<32, false>(F, fn, z, rows, nullptr, hc_cols8(), s);
+    hc_project_prompt<false>(F, fn, nullptr, z, rows, s, proj);
     ok(hipGetLastError(), "glm pf hc_chain_rows v2");
     STRIX_HIP_LAUNCH(Rdna3Layout, hc_mix_rows_v2_kernel<<<(rows + kHcMixRows - 1) / kHcMixRows, 256, 0, s>>>(X, z, base, scale, mix, xc, rows));
     ok(hipGetLastError(), "glm pf hc_mix_rows v2");
 }
 
 void hc_pre_rows(const float* X, const float* fn, const float* base, const float* scale, float* F, float* z, float* mix, float* xc,
-                 unsigned rows, hipStream_t s) {
-    if (hc_version() == 2) hc_pre_rows_v2(X, fn, base, scale, F, z, mix, xc, rows, s);
-    else hc_pre_rows_v1(X, fn, base, scale, F, z, mix, xc, rows, s);
+                 unsigned rows, hipStream_t s, HcProjection proj) {
+    if (hc_version() == 2) hc_pre_rows_v2(X, fn, base, scale, F, z, mix, xc, rows, s, proj);
+    else hc_pre_rows_v1(X, fn, base, scale, F, z, mix, xc, rows, s, proj);
 }
 
 bool hc_mix_norm_enabled() {
     static const bool on = [] {
-        const char* e = std::getenv("STRIX_GLM_PF_MIXNORM");
+        const char* e = ::strix::levers::raw("STRIX_GLM_PF_MIXNORM");
         if (e == nullptr || *e == '\0') return true;
         const std::string v(e);
         if (v != "0" && v != "1") throw std::invalid_argument("STRIX_GLM_PF_MIXNORM must be 0 or 1");
@@ -3083,14 +3110,11 @@ void hc_mix_norm_rows(const float* X, const float* z, const float* base, const f
 }
 
 void hc_pre_rows_v2(const float* X, const float* fn, const float* base, const float* scale, float* F, float* z, float* mix,
-                    const std::uint16_t* norm, float* xn, unsigned rows, hipStream_t s) {
+                    const std::uint16_t* norm, float* xn, unsigned rows, hipStream_t s, HcProjection proj) {
     if (rows == 0) return;
     STRIX_HIP_LAUNCH(Rdna3Layout, hc_norm_rows_kernel<<<rows, 256, 0, s>>>(X, F));
     ok(hipGetLastError(), "glm pf hc_norm_rows v2 mixnorm");
-    const unsigned t = hc_rows_tile();
-    if (t == 64) hc_chain_launch<64, false>(F, fn, z, rows, nullptr, hc_cols8(), s);
-    else if (t == 16) hc_chain_launch<16, false>(F, fn, z, rows, nullptr, hc_cols8(), s);
-    else hc_chain_launch<32, false>(F, fn, z, rows, nullptr, hc_cols8(), s);
+    hc_project_prompt<false>(F, fn, nullptr, z, rows, s, proj);
     ok(hipGetLastError(), "glm pf hc_chain_rows v2 mixnorm");
     hc_mix_norm_rows(X, z, base, scale, mix, norm, xn, rows, s);
 }
@@ -3098,7 +3122,7 @@ void hc_pre_rows_v2(const float* X, const float* fn, const float* base, const fl
 namespace {
 unsigned hc_fuse_mode() {
     static const unsigned m = [] {
-        const char* e = std::getenv("STRIX_GLM_PF_HC_FUSE");
+        const char* e = ::strix::levers::raw("STRIX_GLM_PF_HC_FUSE");
         if (e == nullptr || *e == '\0') return 1U;  // default on: exact, pair ABBA -1.0 % 1K / -1.4 % 8K; 0 restores the unfused sites
         const std::string v(e);
         if (v != "0" && v != "1" && v != "2") throw std::invalid_argument("STRIX_GLM_PF_HC_FUSE must be 0, 1 or 2");
@@ -3130,7 +3154,7 @@ void launch_expand_norm(unsigned hoist, const float* X, const float* mix, const 
 
 unsigned hc_expand_hoist() {
     static const unsigned h = [] {
-        const char* e = std::getenv("STRIX_GLM_PF_HC_HOIST");
+        const char* e = ::strix::levers::raw("STRIX_GLM_PF_HC_HOIST");
         if (e == nullptr || *e == '\0') return 1U;  // default 1; load placement only (exact by construction); 0 = loads inside each step
         const std::string v(e);
         if (v != "0" && v != "1" && v != "2") throw std::invalid_argument("STRIX_GLM_PF_HC_HOIST must be 0, 1 or 2");
@@ -3186,7 +3210,7 @@ void hc_sum_expand_norm_rows(const float* X, const float* mix, const float* y0, 
 
 bool hc_sum_expand_enabled() {
     static const bool on = [] {
-        const char* e = std::getenv("STRIX_GLM_PF_SUMEXP");
+        const char* e = ::strix::levers::raw("STRIX_GLM_PF_SUMEXP");
         if (e == nullptr || *e == '\0') return true;  // default on: exact (same sum, same expand); 0 restores sum2 + expand
         const std::string v(e);
         if (v != "0" && v != "1") throw std::invalid_argument("STRIX_GLM_PF_SUMEXP must be 0 or 1");
@@ -3197,26 +3221,20 @@ bool hc_sum_expand_enabled() {
 
 
 void hc_pre_rows_normed(const float* X, const float* fn, const float* base, const float* scale, const float* rr, float* z, float* mix,
-                        float* xc, unsigned rows, hipStream_t s) {
+                        float* xc, unsigned rows, hipStream_t s, HcProjection proj) {
     if (rows == 0) return;
     if (hc_version() != 2) throw std::logic_error("glm pf hc_pre_rows_normed: v2 sites only");
-    const unsigned t = hc_rows_tile();
-    if (t == 64) hc_chain_launch<64, true>(X, fn, z, rows, rr, hc_cols8(), s);
-    else if (t == 16) hc_chain_launch<16, true>(X, fn, z, rows, rr, hc_cols8(), s);
-    else hc_chain_launch<32, true>(X, fn, z, rows, rr, hc_cols8(), s);
+    hc_project_prompt<true>(X, fn, rr, z, rows, s, proj);
     ok(hipGetLastError(), "glm pf hc_chain_rows normed");
     STRIX_HIP_LAUNCH(Rdna3Layout, hc_mix_rows_v2_kernel<<<(rows + kHcMixRows - 1) / kHcMixRows, 256, 0, s>>>(X, z, base, scale, mix, xc, rows));
     ok(hipGetLastError(), "glm pf hc_mix_rows normed");
 }
 
 void hc_pre_rows_normed(const float* X, const float* fn, const float* base, const float* scale, const float* rr, float* z, float* mix,
-                        const std::uint16_t* norm, float* xn, unsigned rows, hipStream_t s) {
+                        const std::uint16_t* norm, float* xn, unsigned rows, hipStream_t s, HcProjection proj) {
     if (rows == 0) return;
     if (hc_version() != 2) throw std::logic_error("glm pf hc_pre_rows_normed: v2 sites only");
-    const unsigned t = hc_rows_tile();
-    if (t == 64) hc_chain_launch<64, true>(X, fn, z, rows, rr, hc_cols8(), s);
-    else if (t == 16) hc_chain_launch<16, true>(X, fn, z, rows, rr, hc_cols8(), s);
-    else hc_chain_launch<32, true>(X, fn, z, rows, rr, hc_cols8(), s);
+    hc_project_prompt<true>(X, fn, rr, z, rows, s, proj);
     ok(hipGetLastError(), "glm pf hc_chain_rows normed mixnorm");
     hc_mix_norm_rows(X, z, base, scale, mix, norm, xn, rows, s);
 }
@@ -3343,7 +3361,7 @@ void set_mla_profile(hipEvent_t* ev6) { g_mla_prof = ev6; }
 // WMMA GEMM, which stores the same bf16 image of its own sums; else 22/23 = 20/21).
 static unsigned obar_env_version(unsigned heads) {
     static const bool forced_fused = attn_wmma::configured();
-    const bool fused = forced_fused || wmma_x::profile_enabled;
+    const bool fused = forced_fused || wmma_x::profile_enabled();
     static const unsigned keys = attn_wmma::block_keys();
     static const unsigned image = attn_wmma::qt16() ? 2U : 0U;
     if (fused && heads == 32) return (keys == 16 ? 21U : 20U) + image;

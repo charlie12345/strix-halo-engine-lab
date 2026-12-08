@@ -132,7 +132,7 @@ __device__ __forceinline__ void wave_products(unsigned char* lds, const StageLay
 }
 
 struct Batch { unsigned expert, begin, count; };
-__device__ __forceinline__ bool load_batch(const PrefillRoutesView& routes, Batch& b) {
+__device__ __forceinline__ bool load_batch(const PrefillExpertAssignmentsView& routes, Batch& b) {
     if (blockIdx.x >= *routes.batch_total) return false;
     b.expert = routes.batch_expert[blockIdx.x];
     b.begin = routes.batch_begin[blockIdx.x];

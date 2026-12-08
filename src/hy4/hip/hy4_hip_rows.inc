@@ -109,7 +109,7 @@ void allocate_verify() {
         vr.usums = alloc<std::uint8_t>(R * (L / 32U) * 4U); vr.upout = alloc<std::uint8_t>(R * K * 2U * I * 4U);
         vr.udcodes = alloc<std::uint8_t>(R * K * I); vr.uddeltas = alloc<std::uint8_t>(R * K * (I / 32U) * 4U);
         vr.udsums = alloc<std::uint8_t>(R * K * (I / 32U) * 4U);
-        const auto plan_bytes = strix::moe_core::grouped_decode::selected()
+        const auto plan_bytes = strix::moe_core::expert_batch_decode::selected()
             ? a8::compact_union_plan_bytes(vr.max, c.top_k, c.experts) : 0U;
         vr.uplan = alloc<std::uint8_t>(std::max<std::size_t>(plan_bytes, strix::moe::expert_union::plan_bytes));
     }
@@ -558,7 +558,7 @@ void expert_rows_union(std::uint32_t l, std::uint32_t R, const std::uint32_t* ro
     const std::uint32_t* const sid = row_ids != nullptr ? row_ids : vr.ids;
     float* const raw = raw_out != nullptr ? raw_out : vr.rawdots;
     const std::uint64_t K = nk, I = c.expert_ff, L = c.latent, n = R;
-    const bool compact = strix::moe_core::grouped_decode::selected();
+    const bool compact = strix::moe_core::expert_batch_decode::selected();
     const auto layout = compact ? a8::UnionPlanLayout::compact : a8::UnionPlanLayout::row_mask;
     const auto plan = dev(vr.uplan, compact ? a8::compact_union_plan_bytes(R, nk, c.experts)
                                           : strix::moe::expert_union::plan_bytes);
@@ -638,7 +638,7 @@ void ffn_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f
                 experts_dense(wg, t(blk(l, "ffn_up_exps.weight")), t(blk(l, "ffn_down_exps.weight")), vr.z + r * L, vr.ids + r * K,
                               vr.rawdots + r * K * L);
         else if (vr.expert_union && R > 1U && wg.type == 12U && kquant_down) {
-            const auto width = strix::moe_core::grouped_decode::selected() ? R : strix::moe::expert_union::max_rows;
+            const auto width = strix::moe_core::expert_batch_decode::selected() ? R : strix::moe::expert_union::max_rows;
             for (std::uint32_t base = 0; base < R; base += width) {
                 const auto at = std::size_t{base};
                 expert_rows_union(l, std::min(width, R - base), vr.ids + at * K, c.top_k,
@@ -824,7 +824,7 @@ void ffn_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, this ra
             for (std::uint32_t r = 0; r < R; ++r)
                 experts_dense(wg, t(blk(l, "ffn_up_exps.weight")), wdt, vr.z + r * L, tp.tids + r * Ks, mine + std::size_t{r} * Ks * L, Ks);
         else if (vr.expert_union && R > 1U && wg.type == 12U && kquant_down) {
-            const auto width = strix::moe_core::grouped_decode::selected() ? R : strix::moe::expert_union::max_rows;
+            const auto width = strix::moe_core::expert_batch_decode::selected() ? R : strix::moe::expert_union::max_rows;
             for (std::uint32_t base = 0; base < R; base += width) {
                 const auto at = std::size_t{base};
                 expert_rows_union(l, std::min(width, R - base), tp.tids + at * Ks, Ks,
@@ -1083,8 +1083,7 @@ const float* slot_prompt(const std::uint32_t* toks, std::uint32_t n) {
 void configure_slots(std::uint32_t n, std::uint32_t prefill_cap) {
     if (!seqs.empty()) throw std::logic_error("hy4 hip forward: slots already configured");
     if (n == 0U) throw std::invalid_argument("hy4 hip forward: slots must be >= 1");
-    if (vr.max == 0U || ((first != 0U || last != c.layers) && rmax != 0U))
-        throw std::logic_error("hy4 hip forward: slots need verify rows and split slots require prompt_rows=0");
+    if (vr.max == 0U) throw std::logic_error("hy4 hip forward: slots need verify rows");
     if (tp.world != 1U) throw std::logic_error("hy4 hip forward: slots under tensor parallelism");
     if (df.on) throw std::logic_error("hy4 hip forward: slots with the DFly2 drafter (its rows alias slot 0's caches)");
     if (pf_mha) throw std::logic_error("hy4 hip forward: slots with STRIX_HY4_PF_MHA (its halo rows are one sequence's)");
@@ -1139,6 +1138,8 @@ const float* forward_slots(const strix::session::SlotRows* groups, std::uint32_t
     if (!book.pending().empty() || vr.rows != 0U) throw std::logic_error("hy4 hip forward: commit_slots before the next forward_slots");
     if (eager > n || (n > 1U && eager != 0U && rmax != 0U))
         throw std::invalid_argument("hy4 hip forward: grouped prompts require the solo verify row prefill");
+    if (eager != 0U && rmax != 0U && (first != 0U || last != c.layers))
+        throw std::invalid_argument("hy4 hip forward: a split stage's prompt piece runs forward_slot_prompt (prompt windows)");
     const bool prompt = n == 1U && eager == 1U && first == 0U && last == c.layers;
     const auto& plan = book.plan(groups, n, prompt ? slot_prefill_cap : 0U);
     const std::uint32_t R = book.planned_rows();
@@ -1178,6 +1179,31 @@ const float* forward_slots(const strix::session::SlotRows* groups, std::uint32_t
     if (eager == n) vr.rows = 0U;
     book.finish_eager(eager);
     return hidden;
+}
+
+// A lone prompt piece of a layer split stage (Forward::forward_slot_prompt): prefill_range on the slot, the cut by `hand`.
+void forward_slot_prompt(const strix::session::SlotRows& piece, const std::uint32_t* toks, const Forward::SeamHand& hand) {
+    if (seqs.empty()) throw std::logic_error("hy4 hip forward: configure_slots first");
+    if (rmax == 0U || (first == 0U && last == c.layers))
+        throw std::logic_error("hy4 hip forward: slot prompt windows run on a layer split stage with prompt rows");
+    if (!book.pending().empty() || vr.rows != 0U) throw std::logic_error("hy4 hip forward: commit_slots before the next forward_slots");
+    const auto& plan = book.plan(&piece, 1U, slot_prefill_cap);
+    const std::uint32_t R = book.planned_rows();
+    for (std::uint32_t i = 0; i < R; ++i)
+        if (toks[i] >= c.vocab) throw std::invalid_argument("hy4 hip forward: token outside the vocabulary");
+    bind_slot(plan.front().slot);
+    const std::uint32_t p_start = pos;
+    if (p_start != plan.front().pos0) throw std::logic_error("hy4 hip forward: slot position out of step with the slot book");
+    try {
+        const auto& last_logits = prefill_range(std::vector<std::uint32_t>(toks, toks + R), &hand);
+        if (last == c.layers) slot_last = last_logits;
+    } catch (...) {  // the slot keeps its committed rows; the cohort resets it before reuse
+        pos = p_start;
+        tokens.resize(pos);
+        throw;
+    }
+    if (pos != p_start + R) throw std::logic_error("hy4 hip forward: slot prompt position");
+    book.finish(true);
 }
 
 void commit_slots(const std::uint32_t* accept) {

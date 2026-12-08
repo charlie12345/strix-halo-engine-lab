@@ -12,6 +12,7 @@
 #include "strix/serve/forward_graphs.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 #include <strix_trellis.h>
 
 #include <algorithm>
@@ -37,7 +38,7 @@ inline void lib_ok(strix_status s, const std::string& what) {
 // STRIX_GLM_ALLOC_LOG=1 (diagnostic, R >= 3 fault (review finding)): every engine device allocation's VA range on stderr,
 // to map the kernel log's faulting page to its owner.
 inline void alloc_log(const void* p, std::size_t bytes, const char* what) {
-    static const bool on = std::getenv("STRIX_GLM_ALLOC_LOG") != nullptr && std::string(std::getenv("STRIX_GLM_ALLOC_LOG")) == "1";
+    static const bool on = ::strix::levers::raw("STRIX_GLM_ALLOC_LOG") != nullptr && std::string(::strix::levers::raw("STRIX_GLM_ALLOC_LOG")) == "1";
     if (on) std::fprintf(stderr, "alloc-log: %p-%p %zu B %s\n", p, static_cast<const void*>(static_cast<const char*>(p) + bytes), bytes, what);
 }
 template <class T> inline T* dalloc(std::size_t n) {
@@ -128,7 +129,7 @@ public:
     Linear in_slice_raw(const std::string& p, std::uint64_t i0, std::uint64_t n) { return raw_only(stage_in(p, i0, n)); }
     Linear whole_raw(const std::string& p) { return out_slice_raw(p, 0, pack_.info(p + ".svh").shape[0]); }
     // Gives a raw-only Linear a prepared handle from its own device raw parts (copied back to the host, then
-    // strix_weights_prepare_parts exactly as the loader does for the file parts); the raw pointers stay. No-op if prepared.
+    // strix_stage_resident_weights_parts exactly as the loader does for the file parts); the raw pointers stay. No-op if prepared.
     void prepare_from_raw(Linear& l, const std::string& what) {
         if (l.prepared != nullptr) return;
         if (l.raw.trellis == nullptr) throw std::logic_error("prepare_from_raw: no raw parts: " + what);
@@ -222,7 +223,7 @@ public:
         allocated_ += b;
         recorded_.push_back(b);
         // STRIX_GLM_BUF_ZERO=1 (diagnostic, R >= 3 fault): touch every page of the buffer at allocation (zeroed)
-        static const bool zero = std::getenv("STRIX_GLM_BUF_ZERO") != nullptr && std::string(std::getenv("STRIX_GLM_BUF_ZERO")) == "1";
+        static const bool zero = ::strix::levers::raw("STRIX_GLM_BUF_ZERO") != nullptr && std::string(::strix::levers::raw("STRIX_GLM_BUF_ZERO")) == "1";
         return zero ? dzero<T>(n) : dalloc<T>(n);
     }
     // Requested bytes of every real device allocation made through the Lib (weights, arenas, state, buffers), and the
@@ -248,7 +249,7 @@ public:
         lib_ok(strix_matmul_workspace_bytes(ctx_, &d, &bytes), "workspace");
         // STRIX_GLM_WS_GUARD=1 (diagnostic, R >= 3 fault (review finding)): the workspace is followed by a 1 MiB guard of
         // 0xA5 bytes, re-checked after every call (stream sync); every new (N, K, rows) logs its workspace bytes.
-        static const bool guard = std::getenv("STRIX_GLM_WS_GUARD") != nullptr && std::string(std::getenv("STRIX_GLM_WS_GUARD")) == "1";
+        static const bool guard = ::strix::levers::raw("STRIX_GLM_WS_GUARD") != nullptr && std::string(::strix::levers::raw("STRIX_GLM_WS_GUARD")) == "1";
         constexpr std::uint64_t kGuard = 1ULL << 20;
         if (guard) {
             static std::set<std::tuple<std::uint64_t, std::uint64_t, unsigned>> seen;
@@ -490,7 +491,7 @@ private:
         }
     }
     Linear linear(const std::string& what, const Staged& g) {
-        if (plan_) {  // strix_weights_prepare_parts = ONE hipMalloc of the 256 B-aligned regions (prepare_regions)
+        if (plan_) {  // strix_stage_resident_weights_parts = ONE hipMalloc of the 256 B-aligned regions (prepare_regions)
             plan_->add(mem::prepared_bytes(g.tr_bytes, g.suh_bytes, g.svh_bytes, 0, STRIX_TRELLIS_WORKSPACE_ALIGNMENT));
             if (keep_raw_) (void)arena(g.tr_bytes + 256 + g.suh_bytes + 256 + g.svh_bytes);
             Linear l;
@@ -513,7 +514,7 @@ private:
         p.svh = {g.svh, g.svh_bytes};
         Linear l;
         strix_weights w = nullptr;
-        lib_ok(strix_weights_prepare_parts(ctx_, &p, &st_, &w), "prepare " + what);
+        lib_ok(strix_stage_resident_weights_parts(ctx_, &p, &st_, &w), "prepare " + what);
         all_.push_back(w);
         device_bytes_ += g.tr_bytes + g.suh_bytes + g.svh_bytes;  // the library's device copy of the parts (lower bound)
         allocated_ += mem::prepared_bytes(g.tr_bytes, g.suh_bytes, g.svh_bytes, 0, STRIX_TRELLIS_WORKSPACE_ALIGNMENT);

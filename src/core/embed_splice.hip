@@ -1,4 +1,4 @@
-#include "strix/session/embed_splice_hip.hpp"
+#include "strix/session/embed_splice_device.hpp"
 
 #include <hip/hip_runtime.h>
 

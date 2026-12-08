@@ -9,6 +9,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -40,8 +41,11 @@ public:
     ~Device() { (void)cudaFree(data); }
     Device(const Device&) = delete;
     Device& operator=(const Device&) = delete;
+    // A pageable H2D cudaMemcpy may return before its DMA lands, and the test streams are non-blocking (no implicit
+    // order with the legacy stream): wait for the copy so the next launch reads the new bytes.
     void put(std::span<const T> values) const {
         check(cudaMemcpy(data, values.data(), values.size_bytes(), cudaMemcpyHostToDevice));
+        check(cudaDeviceSynchronize());
     }
     void get(std::span<T> values) const {
         check(cudaMemcpy(values.data(), data, values.size_bytes(), cudaMemcpyDeviceToHost));
@@ -177,8 +181,11 @@ void exercise(lp::Format a_format, lp::Operand b_operand, bool exercise_graph) {
 
 // Exercise single-K, local split-K and global split-K with source values
 // on both sides of BF16 rounding ties and an unaligned live output width.
+// k = 128 runs one fused stage; k = 2304 (the head width) runs the full cp.async ring: 9 stages at splits 1, three with a
+// 64-byte last stage at splits 4, three at splits 3.
+template <unsigned k>
 void exercise_fused_a16(lp::Operand weights, lp::DeviceCaps caps) {
-    constexpr unsigned max_rows = 16U, n = 37U, k = 128U, pitch = n + 3U;
+    constexpr unsigned max_rows = 16U, n = 37U, pitch = n + 3U;
     constexpr float canary = -999.0F, softcap = 7.0F;
     std::array<float, max_rows * k> fp32{};
     std::array<std::uint16_t, max_rows * k> bf16{};
@@ -204,7 +211,9 @@ void exercise_fused_a16(lp::Operand weights, lp::DeviceCaps caps) {
     const lp::Resolution<lp::GemmQContract> resolution{{staged, "w8a16-staged-test", lp::MatrixClass::bf16,
                                                        lp::Tier::fast, true}, lp::Body::native};
     for (unsigned rows : {1U, 8U, 16U}) {
-        for (const auto& [splits, local_min] : {std::pair{1U, 0U}, std::pair{4U, 0U}, std::pair{4U, 1U}}) {
+        constexpr std::array short_k{std::pair{1U, 0U}, std::pair{4U, 0U}, std::pair{4U, 1U}};
+        constexpr std::array head_k{std::pair{1U, 0U}, std::pair{3U, 0U}, std::pair{4U, 0U}};
+        for (const auto& [splits, local_min] : k == 128U ? short_k : head_k) {
             const auto plan = lp::row_weight_plan(rows, n, k, splits);
             gpu::RowWeightLaunch a, b;
             check(gpu::prepare_tight_row_weight(staged, plan, caps, false, a, local_min));
@@ -228,8 +237,13 @@ void exercise_fused_a16(lp::Operand weights, lp::DeviceCaps caps) {
             check(gpu::enqueue_row_weight(incumbent, resolution, args, partials, graph.stream, tail, softcap));
             check(cudaStreamSynchronize(graph.stream));
             out.get(actual);
-            require(std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)) == 0,
-                    "tight A16 matches the original staged producer");
+            for (std::size_t i = 0U; i < actual.size(); ++i) {
+                if (std::bit_cast<std::uint32_t>(actual[i]) == std::bit_cast<std::uint32_t>(expected[i])) continue;
+                std::fprintf(stderr, "tight A16 mismatch: k %u rows %u splits %u local_min %u cell %zu tight %a staged %a\n",
+                             k, rows, splits, local_min, i, static_cast<double>(expected[i]),
+                             static_cast<double>(actual[i]));
+                require(false, "tight A16 matches the original staged producer");
+            }
             out.put(initial);
             check(cudaStreamBeginCapture(graph.stream, cudaStreamCaptureModeThreadLocal));
             const auto status = gpu::enqueue_fused_a16_row_weight(b, fused_args, partials, graph.stream, tail, softcap);
@@ -244,6 +258,42 @@ void exercise_fused_a16(lp::Operand weights, lp::DeviceCaps caps) {
                         "fused W8A16 staged, PDL and graph parity");
                 if (i / pitch >= rows || i % pitch >= n) require(actual[i] == canary, "fused W8A16 output tail");
             }
+        }
+    }
+    // 17..48 rows: the tight TilesM = 2 sharing producer equals the one-tile tight body bitwise (raw and softcap tails;
+    // 40 rows end on an unpaired M tile).
+    constexpr unsigned wide_rows = 48U;
+    std::array<std::uint16_t, wide_rows * k> wide{};
+    for (std::size_t i = 0U; i < wide.size(); ++i)
+        wide[i] = static_cast<std::uint16_t>(bf16[i % bf16.size()] ^ ((i / bf16.size()) << 3U));
+    Device<std::uint16_t> wide_x(wide.size());
+    Device<float> wide_out(wide_rows * pitch), wide_scratch(wide_rows * n * 4U);
+    wide_x.put(wide);
+    Graph graph;
+    for (unsigned rows : {17U, 32U, 40U}) {
+        for (unsigned splits : {1U, 4U}) {
+            const auto plan = lp::row_weight_plan(rows, n, k, splits);
+            gpu::RowWeightLaunch single, paired;
+            check(gpu::prepare_tight_row_weight(staged, plan, caps, false, single, 0U));
+            check(gpu::prepare_tight_row_weight(staged, plan, caps, true, paired, 0U, 1U));
+            require(single.reuse_producer == nullptr && paired.reuse_producer != nullptr,
+                    "tight A16 binds the TilesM=2 producer only on request");
+            const lp::GemmQArgs args{{.data = wide_x.data}, {.data = codes.data, .scales = scales.data},
+                {.data = wide_out.data, .row_stride_bytes = pitch * sizeof(float)}, rows, n, k};
+            const std::span partials(wide_scratch.data, plan.scratch_bytes / sizeof(float));
+            const auto tail = rows == 32U ? lp::RowWeightEpilogue::bf16_softcap : lp::RowWeightEpilogue::raw;
+            std::array<float, wide_rows * pitch> initial, expected, actual;
+            initial.fill(canary);
+            wide_out.put(initial);
+            check(gpu::enqueue_row_weight(single, resolution, args, partials, graph.stream, tail, softcap));
+            check(cudaStreamSynchronize(graph.stream));
+            wide_out.get(expected);
+            wide_out.put(initial);
+            check(gpu::enqueue_row_weight(paired, resolution, args, partials, graph.stream, tail, softcap));
+            check(cudaStreamSynchronize(graph.stream));
+            wide_out.get(actual);
+            require(std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)) == 0,
+                    "tight A16 TilesM=2 matches the one-tile body");
         }
     }
 }
@@ -552,6 +602,7 @@ int main(int argc, char** argv) try {
     lp::DeviceCaps caps{};
     check(gpu::gemm_q_device(caps));
     if (!caps.supports(lp::MatrixClass::bf16)) return 77;
+    if (argc > 1 && caps.device != lp::Device::sm_120) return 77;  // the fixture modes are sm_120 forms
     if (caps.device == lp::Device::sm_120) {
         const Graph fixture;
         if (argc > 1) {
@@ -575,8 +626,10 @@ int main(int argc, char** argv) try {
             strix::test::packed_head_fixture(format, fixture.stream, bench, w8a8_head);
             return 0;
         }
-        exercise_fused_a16(lp::int8_row_weight, caps);
-        exercise_fused_a16(lp::e4m3_row_weight, caps);
+        for (const auto weights : {lp::int8_row_weight, lp::e4m3_row_weight}) {
+            exercise_fused_a16<128U>(weights, caps);
+            exercise_fused_a16<2304U>(weights, caps);
+        }
         exercise_wide_tile(lp::int8_row_weight, fixture);
         exercise_wide_tile(lp::e4m3_row_weight, fixture);
         strix::test::resident_projection_composition_fixture(fixture.stream);

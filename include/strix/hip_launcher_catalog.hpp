@@ -18,12 +18,18 @@
 #include <memory>
 #include <vector>
 
+namespace strix::moe_core {
+class SharedRouterGateBinding;
+}
+
 namespace strix {
 namespace integer_projection { struct RuntimeConfig; class HipIntegerProjectionRuntimeBundle; }
 
 struct HipLauncherCatalogConfig {
     HipActivationStorage activation =
         HipActivationStorage::bf16;
+    // Residual-stream / router-input precision (FAST capability; default = canonical BF16 storage, bytes unchanged).
+    HipResidualPrecision residual_precision;
     bool enable_device_graph_inputs = false;
     bool parallel_hyper_mix = false;
     bool staged_hyper_projections = false;
@@ -38,8 +44,12 @@ struct HipLauncherCatalogConfig {
     bool moe_wave_rows = false;
     bool moe_decode_dot2 = false;
     bool moe_wave_pair = false;  // STRIX_QWEN_MOE_WAVE_PAIR: two output rows per wave-row wave
+    bool moe_h32_stage = false;  // Stage native H32 decode activations in FP32
     bool prefetch_hc_projection_next_tile = false;
     bool splitk_hyper_projection = false;
+    // The split-K request above comes from the eager split-K rows lever (TURBO capability, eager only): besides the
+    // fast-path geometries it then admits the eager split-K rows geometries (strix/hc_split_geometry.hpp).
+    bool splitk_hyper_rows_eager = false;
     bool splitk_hyper_projection_fp64 = false;
     bool virtual_q8_lm_head = false;
     bool prefetch_q8_lm_head = false;
@@ -53,6 +63,8 @@ struct HipLauncherCatalogConfig {
     bool ranked_moe_router_topk = false;
     bool wave_moe_router_topk = false;
     std::shared_ptr<const WaveRouterManifestAdmission> wave_router_manifest_admission;
+    // Set by the caller that loads the resident router owner; carried into every route launcher it registers.
+    std::shared_ptr<const moe_core::SharedRouterGateBinding> shared_router_gate;
     bool prefetch_q8_gdn_input = false;
     bool q4k_a8g32_gate_up = false;
     bool batched_moe_activation = false;
@@ -68,9 +80,10 @@ struct HipLauncherCatalogConfig {
     std::vector<std::uint32_t> shared_expert_prefetch_layers;
     std::shared_ptr<shared_expert_prefetch::RuntimeDispatchStats> shared_expert_prefetch_stats;
     HipGdnRecurrentLayout gdn_recurrent_layout = HipGdnRecurrentLayout::baseline;
+    bool qsa_decode_split_k = false;
     bool qsa_hierarchical_selection = false;
     std::uint32_t qsa_gqa_heads_per_block = 1;
-    std::shared_ptr<QsaHierarchicalSelectionStats> qsa_selection_stats;
+    std::shared_ptr<QsaHierarchicalSelectionStats> sparse_key_selection_stats;
     std::shared_ptr<QsaHierarchicalSelectionStats> qsa_gqa_stats;
     GdnRecurrentStorage gdn_recurrent_storage = GdnRecurrentStorage::key_value;
     DecodeNumericalProfile numerical_profile = DecodeNumericalProfile::exact_v5;
@@ -83,6 +96,13 @@ struct HipLauncherCatalogConfig {
     // Fast prefill profile components (kFastPrefill* bits; zero for every other profile): the prefill
     // launchers' HC (hyper_mix), dense (GDN/QSA/shared expert) and routed MoE arithmetic.
     std::uint32_t fast_prefill_components = 0;
+    // The fast prefill QSA component also runs on kv-int8-tok-v1 (its int8 loaders; the option resolver sets it with
+    // STRIX_QSA_FAST_INT8=1 or the TURBO int8 KV default). Without it an int8 cache takes the precise prefill attention.
+    bool qsa_fast_int8 = false;
+    bool request_scoped_moe_route_bf16 = false;
+    // Capability prompt WMMA families, operand and HC schedule (kFastPrefillCap* bits). They ride the unsplit
+    // decode profile; only a known-prefix prefill owner reads them.
+    std::uint32_t capability_prefill_f16 = 0;
     // Empty keeps the incumbent; otherwise one entry per layer for known-prefix prefill.
     std::vector<lowprec::PrefillProjectionSelection> prefill_projections;
     // HipIndexedAttentionLauncherConfig::decode_pool for the runtime's QSA launcher (plain append-only serial decode).
@@ -121,6 +141,9 @@ public:
         std::shared_ptr<HipGdnIslands> gdn_islands = {},
         // False constructs metadata-only descriptors: no device queries or allocations.
         bool perform_device_setup = true);
+
+    [[nodiscard]] static CompiledLaunchPlan compile_resident_step(
+        const CompiledSerialExecution& compiled, const ExecutionLauncherRegistry& registry);
 
     [[nodiscard]] const HipGdnLauncherConfig& gdn_config() const noexcept { return gdn_config_; }
 

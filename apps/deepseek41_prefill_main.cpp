@@ -12,6 +12,7 @@
 #include "strix/dist/gpu_direct.hpp"
 #include "strix/ds41_expert_tp.hpp"
 #include "deepseek41_prefill_resident.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -996,6 +997,7 @@ void run_rank(const Args& a, const std::vector<std::uint32_t>& prompt, std::uint
             if (a.select_ab) pre.set_dense_select(true);
             barrier(comm, a.repeat);
             strix::deepseek41::PrefillResult e;
+            pre.set_prompt_rows(prompt.size());  // the pieces run the whole prompt's route pin (the explicit prompt tile)
             for (std::size_t p0 = 0; p0 < prompt.size(); p0 += a.extend_check) {
                 const std::span<const std::uint32_t> part(prompt.data() + p0, std::min<std::size_t>(a.extend_check, prompt.size() - p0));
                 e = p0 == 0U ? pre.run(part) : pre.extend(part);
@@ -1138,7 +1140,7 @@ int main(int argc, char** argv) try {
     }
     if (a.model.empty() || a.prompt_path.empty()) throw std::invalid_argument("usage: strix-deepseek41-prefill MODEL.gguf --prompt FILE ...");
     validate_embed_identity_args(a);
-    if (!a.task_levels.empty() && a.mem_guard_gib > 0.0 && std::getenv("STRIX_DS41_PREFILL_MEM_GUARD_GIB") == nullptr)  // the prefill checks its exact bytes too
+    if (!a.task_levels.empty() && a.mem_guard_gib > 0.0 && ::strix::levers::raw("STRIX_DS41_PREFILL_MEM_GUARD_GIB") == nullptr)  // the prefill checks its exact bytes too
         ::setenv("STRIX_DS41_PREFILL_MEM_GUARD_GIB", std::to_string(a.mem_guard_gib).c_str(), 1);
     ttft_clock.on = a.ttft;
     ttft_clock.exec_to_main();

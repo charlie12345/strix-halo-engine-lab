@@ -1,5 +1,6 @@
 #pragma once
 #include "strix/spec/mtp/mtp_window_controller.hpp"
+#include "strix/cohort_step_plan.hpp"
 #include <array>
 #include <cstdint>
 #include <map>
@@ -52,10 +53,11 @@ inline constexpr double kMtpYieldKeep=0.875;
 // request gets the fixed table's two rows: measured, the budget wins at 2 to 6 requests and loses at 8.
 [[nodiscard]] std::uint32_t mtp_serve_row_budget_max_lanes() noexcept;
 // Most decoding requests one joint group (one target forward) takes above the lane bound, where every request has
-// the fixed two rows: STRIX_SERVE_JOINT_GROUP_LANES, 8..16 (16 = 32 rows, the widest shared step); default 16 (one
-// weight read for up to 16 requests, same ids as 8; 8 = old form, one forward per eight). "ab" alternates 8 and 16 by joint cycle (measurement).
-// Scheduling only: every row keeps its arithmetic in the 9..32-row wide steps.
-inline constexpr std::uint32_t kMtpJointGroupLanesMax=16U;
+// the fixed two rows: STRIX_SERVE_JOINT_GROUP_LANES, 8..64 (64 = 128 rows, one wide cohort step:
+// kCohortOperatorMaxSessions); default 64 (one weight read for every request of a round up to 64, same ids as 8;
+// 8 = old form, one forward per eight; 16 = the former default). "ab" alternates 8 and 64 by joint cycle (measurement).
+// Groups of up to 16 requests plan exactly as before. Scheduling only: every row keeps its arithmetic in the wide steps.
+inline constexpr std::uint32_t kMtpJointGroupLanesMax=kCohortOperatorMaxSessions;
 [[nodiscard]] std::uint32_t mtp_serve_joint_group_lanes(std::uint64_t cycle=0) noexcept;
 // Joint scheduling only: all selections still come from each request's target.
 // A non-drafting request normally uses R2, commits one row and discards padding.
@@ -64,8 +66,13 @@ public:
     struct Request {
         std::uint32_t slot=0, limit=8;
         std::span<const float> probabilities;
-        // Candidates from this index on come from another source (context rows): never calibrated as predictor.
+        // Context rows use their own acceptance. The default count covers the
+        // legacy context suffix. Lookup-first can mark a bounded prefix.
         std::size_t external_first=SIZE_MAX;
+        std::size_t external_count=SIZE_MAX;
+        [[nodiscard]] bool external(std::size_t row) const noexcept {
+            return row>=external_first && row-external_first<external_count;
+        }
     };
     using Rule=MtpBatchPlanRule;
     // Unset: calibrated-c3, or production under baseline. Explicit rules win over that default.

@@ -1,4 +1,4 @@
-#include "strix/speculation_rng.hpp"
+#include "strix/spec/verify/speculation_rng.hpp"
 
 #include <iostream>
 #include <stdexcept>

@@ -113,16 +113,17 @@
 #include "strix/handoff.hpp"
 #include "strix/deepseek41_serve_control.hpp"
 #include "strix/pair/handshake_hip.hpp"
-#include "strix/deepseek41_batch_dspark.hpp"
+#include "strix/deepseek41/dspark/deepseek41_batch_dspark.hpp"
+#include "strix/levers.hpp"
 
 #include "ds41_hetero_stage.hpp"
 #include "strix/deepseek41_batch_forward.hpp"
 #include "strix/deepseek41_batch_schedule.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
-#include "strix/session/speculation_default.hpp"
-#include "strix/ds41_dspark_files.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_files.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
-#include "strix/hip_ds41_dspark.hpp"
+#include "strix/deepseek41/dspark/hip_ds41_dspark.hpp"
 #include "strix/serve/async_decode.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_prefix_cache.hpp"
@@ -169,6 +170,8 @@
 #include "strix/serve/engine.hpp"
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/json.hpp"
+#include "strix/serve/native_loop_service.hpp"
+#include "deepseek41/serve_entry.hpp"
 
 #include <algorithm>
 #include <array>
@@ -219,6 +222,7 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     strix::TokenSamplerOptions sampler_options{};
     std::string model, transport = "usb4auto", manifest, http_bind = "127.0.0.1", api_key_file, model_id = "deepseek-v4.1-flash";
     std::string group_id = "local";
+    bool http_bind_set = false, http_port_set = false;  // the user chose the listener address (else strix-serve's own applies)
     std::uint64_t epoch = 0;
     std::uint32_t rank = 0, layers = 40, context = 4096, slots = 4, prompt_rows = 8, http_port = 0, max_queue = 64, max_connections = 64;
     std::uint32_t pool = 0;  // BatchForwardOptions::pool_positions (0: every slot owns `context` positions)
@@ -272,7 +276,7 @@ struct Args : strix::deepseek41::ServeCachePolicy {
 
 // Fill only compatible implicit settings, then apply order-independent OFF vetoes.
 void apply_cache_profile(Args& a) {
-    const char* dir = std::getenv("STRIX_DS41_PREFIX_DIR");
+    const char* dir = ::strix::levers::raw("STRIX_DS41_PREFIX_DIR");
     const char* home = std::getenv("HOME");
     // DAYAUDIT 1: no stored state under a prefill whose continuation differs from its cold run (same rule, both ranks:
     // the FAST levers are agreed by the pair); the session cache resumes through the same import + extend
@@ -282,6 +286,12 @@ void apply_cache_profile(Args& a) {
         a.session_ram_bytes = 0;
         a.session_dir.clear();
         std::fprintf(stderr, "prefix cache and session cache: off (%s)\n", a.continuation_decline.c_str());
+    } else if (const auto session = strix::deepseek41::session_continuation_decline(); !session.empty()) {
+        // the prefix tier resumes (prefill states, pinned by the whole prompt); states holding decoded rows do not
+        a.session_ram_bytes = 0;
+        a.session_dir.clear();
+        a.prefix_session = false;
+        std::fprintf(stderr, "session cache and session snapshots: off (%s)\n", session.c_str());
     }
 }
 
@@ -334,7 +344,8 @@ void apply_manifest(Args& a) {
         a.connect_timeout = static_cast<unsigned>(num(t->find("connect_timeout_s"), a.connect_timeout));
     }
     if (const auto* h = m.find("http"); h && h->is_object()) {
-        if (const auto b = str(h->find("bind")); !b.empty()) a.http_bind = b;
+        if (const auto b = str(h->find("bind")); !b.empty()) { a.http_bind = b; a.http_bind_set = true; }
+        if (h->find("port")) a.http_port_set = true;
         a.http_port = static_cast<std::uint32_t>(num(h->find("port"), a.http_port));
         if (const auto k = str(h->find("api_key_file")); !k.empty()) a.api_key_file = k;
     }
@@ -442,7 +453,7 @@ void log_dspark_memory(std::uint32_t rank, const strix::ds41::dspark::Weights& w
 // output head (BatchSpecOptions::coop; exact, the same draft). STRIX_DS41_DSPARK_COOP=0: by its owner rank alone.
 // Both ranks must agree: the hello compares it.
 bool dspark_coop_on() {
-    const char* env = std::getenv("STRIX_DS41_DSPARK_COOP");
+    const char* env = ::strix::levers::raw("STRIX_DS41_DSPARK_COOP");
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
@@ -567,7 +578,7 @@ struct PrefillOutcome {
 // STRIX_DS41_SERVE_PREFILL_LOG=1 (both ranks): the prefill lines carry state_fnv and the group position.
 bool prefill_log_enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("STRIX_DS41_SERVE_PREFILL_LOG");
+        const char* v = ::strix::levers::raw("STRIX_DS41_SERVE_PREFILL_LOG");
         return v != nullptr && std::string(v) == "1";
     }();
     return on;
@@ -808,8 +819,10 @@ public:
     [[nodiscard]] bool has_cache() const noexcept { return cache_ != nullptr; }
     void set_moe_chunk_rows(std::uint32_t r) noexcept { moe_chunk_rows_ = r; }
     [[nodiscard]] std::uint64_t weight_bytes() const noexcept { return prefill_->weight_bytes(); }  // loaded (owned) by the prefill
+    // the prompt tile's whole-prompt route pin of `prompt` (0 without the lever): the cache chain its states live in
+    [[nodiscard]] std::uint8_t prompt_route(std::span<const std::uint32_t> prompt) const { return prefill_->prompt_route(prompt.size()); }
     strix::deepseek41::PrefixLookup lookup(std::span<const std::uint32_t> prompt, bool sample = false) {
-        return cache_ ? cache_->lookup(prompt, kMinRows, sample) : strix::deepseek41::PrefixLookup{};
+        return cache_ ? cache_->lookup(prompt, kMinRows, sample, prompt_route(prompt)) : strix::deepseek41::PrefixLookup{};
     }
     [[nodiscard]] strix::deepseek41::PrefixCacheStats cache_stats() const {
         auto st = cache_ ? cache_->stats() : strix::deepseek41::PrefixCacheStats{};
@@ -855,7 +868,7 @@ public:
         disk_seconds_ = 0.0;
         if (!cache_ || hit.resume == 0U) return true;
         try {
-            loaded_ = cache_->load(prompt, hit.resume, hit.key);
+            loaded_ = cache_->load(prompt, hit.resume, hit.key, prompt_route(prompt));
             disk_bytes_ = cache_->last_load().disk_bytes;
             disk_seconds_ = cache_->last_load().disk_seconds;
             return true;
@@ -866,7 +879,7 @@ public:
     }
     void forget(std::span<const std::uint32_t> prompt, const strix::deepseek41::PrefixLookup& hit) {
         loaded_ = {};
-        cache_->forget(prompt, hit.resume);
+        cache_->forget(prompt, hit.resume, prompt_route(prompt));
     }
     [[nodiscard]] std::uint64_t disk_bytes() const noexcept { return disk_bytes_; }
     [[nodiscard]] double disk_seconds() const noexcept { return disk_seconds_; }
@@ -955,6 +968,8 @@ public:
                 sp_.prefill_->import_state(sp_.loaded_);
                 sp_.loaded_ = {};
             }
+            // every piece of this prompt (and the continuation of a cached prefix) runs the whole prompt's route pin
+            sp_.prefill_->set_prompt_rows(N);
             out_.state_seconds = std::chrono::duration<double>(Clock::now() - t0_).count();
             auto plan = ds::select_prefix_prefill_plan(hit.resume, hit.shared, N, sp_.a_.prefix_block, rows, kMinRows,
                                                        sp_.cache_ && insert_, sp_.a_.prefix_inrun, sp_.a_.prefix_before_tail,
@@ -1281,7 +1296,7 @@ private:
     std::unique_ptr<strix::deepseek41::PrefixHostLease> host_lease_;
     std::uint64_t host_budget_mb_ = 0, capture_checks_ = 0, capture_bypasses_ = 0, capture_peak_ = 0;
     std::uint64_t state_bytes_per_token_ = 0;  // exported attention state per position, token id included (admit())
-    const bool diagnostics_ = std::getenv("STRIX_DS41_PREFIX_DIAGNOSTICS") && std::string_view(std::getenv("STRIX_DS41_PREFIX_DIAGNOSTICS")) == "1";
+    const bool diagnostics_ = ::strix::levers::raw("STRIX_DS41_PREFIX_DIAGNOSTICS") && std::string_view(::strix::levers::raw("STRIX_DS41_PREFIX_DIAGNOSTICS")) == "1";
     std::array<std::uint64_t, 4> exports_{};
     std::uint64_t export_bytes_ = 0, row_layers_ = 0, planned_splits_ = 0;
     std::unique_ptr<strix::deepseek41::DevicePrefill> prefill_;
@@ -1392,7 +1407,7 @@ void transfer_frame(BatchForward& fwd, std::span<const std::byte> out, std::vect
 // loses cold C8 TTFT (+26 %); together, never slower in qualification (measured cohort:
 // first request TTFT -19 %, prefix hit +3.7 % tok/s, held-out C1 +4.8 %). Off: the previous behaviour.
 bool serve_warm_on() {
-    const char* env = std::getenv("STRIX_DS41_SERVE_WARM");
+    const char* env = ::strix::levers::raw("STRIX_DS41_SERVE_WARM");
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 constexpr std::uint32_t kWarmPrefillRows = 64;
@@ -1418,7 +1433,7 @@ void warm_up(const Args& a, BatchForward& fwd, SlotPrefill* prefill, const strix
     std::uint32_t rows = on && stage == nullptr ? std::min(fwd.row_limit(), seg * a.slots) : 0U;
     // the dummy slots must fit the KV pool (a small --pool-positions can hold real requests but not lead + seg per slot):
     // the default warm-up is skipped then (same decision on both ranks: same arguments); STRIX_DS41_SERVE_WARM=1 throws below
-    if (rows != 0U && std::getenv("STRIX_DS41_SERVE_WARM") == nullptr) {
+    if (rows != 0U && ::strix::levers::raw("STRIX_DS41_SERVE_WARM") == nullptr) {
         const std::uint32_t need = (rows + seg - 1U) / seg;
         bool fits = true;
         std::uint32_t held = 0;
@@ -2276,7 +2291,7 @@ void frames_import_session(const Args& a, ServeState& state, ImportBox& box, str
 }
 
 void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& comm, Watchdog& dog, const PrefillFactory& make_prefill, strix::ds41::hetero::Stage* stage,
-          StepTokenDigest& step_tokens, StepProfile& step_profile) {
+          StepTokenDigest& step_tokens, StepProfile& step_profile, const serve::ServiceFactory::ServeScoped* scoped = nullptr) {
     control_lock = strix::pair::Lockstep(0U);
     Args a = initial;
     dog.pause(true);
@@ -2529,7 +2544,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
             pc.set("hit_tokens", serve::Json(cs.hit_tokens));
             pc.set("inserts", serve::Json(cs.inserts));
             pc.set("evicted_snapshots", serve::Json(cs.evicted_snapshots));
-            pc.set("diagnostics", serve::Json(std::getenv("STRIX_DS41_PREFIX_DIAGNOSTICS") && std::string_view(std::getenv("STRIX_DS41_PREFIX_DIAGNOSTICS")) == "1"));
+            pc.set("diagnostics", serve::Json(::strix::levers::raw("STRIX_DS41_PREFIX_DIAGNOSTICS") && std::string_view(::strix::levers::raw("STRIX_DS41_PREFIX_DIAGNOSTICS")) == "1"));
             pc.set("export_bytes", serve::Json(cs.export_bytes));
             pc.set("export_inrun", serve::Json(cs.export_inrun));
             pc.set("export_run", serve::Json(cs.export_run));
@@ -2687,51 +2702,66 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
     };
     // DS41 request ownership binding ends.
     serve::ApiService api(config, tokenizer, queue, a.context, engine_samples);
+    // The listener config of the family's own binary; strix-serve applies its own and then configure below.
     serve::HttpServerConfig http;
     http.bind_address = a.http_bind;
     http.port = static_cast<std::uint16_t>(a.http_port);
     http.max_connections = a.max_connections;
     ImportBox imports;
     SessionBox session_jobs;
-    serve::HttpServer server(http, [&](const serve::HttpRequest& http_request, serve::HttpResponseWriter& response) {
-        if (strix::deepseek41::sched::session_admin_route(a.session_ram_bytes != 0, http_request.path))
-            return handle_session(a, config, session_jobs, http_request, response);
-        if (http_request.path == "/admin/import-state") return handle_import(a, config, state, imports, http_request, response);
-        api.handle(http_request, response);
-    });
+    // Set by the owner's stopped hook (after a failed run) or the drain; the shared lifecycle then stops the listener.
+    std::atomic<bool> http_stop{false};
     bool http_stopped = false;
     native_stop_http = [&] {
         if (!http_stopped) {
             if (state.failed.load()) api.wait_for_failed_health(std::chrono::seconds(2));
-            server.stop();
             http_stopped = true;
+            http_stop.store(true);
         }
     };
-    server.listen();
     // --import-frames PORT: the frames import listener lives as long as this function (destroyed on every exit path)
     std::unique_ptr<strix::deepseek41::pieces::FramesImportListener> frames;
-    if (a.import_frames_port != 0U) {
-        frames = std::make_unique<strix::deepseek41::pieces::FramesImportListener>(
-            static_cast<std::uint16_t>(a.import_frames_port),
-            [&](strix::handoff::Session& s, strix::deepseek41::pieces::FramesImportListener& lis) { frames_import_session(a, state, imports, s, lis); });
-        std::cerr << "strix serve: import frames listener on port " << frames->port() << std::endl;
-    }
-    api.set_state("ready");
-    std::cerr << "strix serve: listening on " << a.http_bind << ':' << server.port() << " model " << a.model_id << std::endl;
-    {
-        if (dspark_free_before != 0U) log_dspark_resident(0U, dspark_free_before, fwd.device_memory().first);
-        serve::Json ready = serve::Json::object();
-        ready.set("event", serve::Json("READY"));
-        ready.set("rank", serve::Json(0));
-        ready.set("http", serve::Json(a.http_bind + ":" + std::to_string(server.port())));
-        ready.set("model", serve::Json(a.model_id));
-        ready.set("slots", serve::Json(static_cast<std::uint64_t>(a.slots)));
-        ready.set("context", serve::Json(static_cast<std::uint64_t>(a.context)));
-        ready.set("group_id", serve::Json(a.group_id));
-        ready.set("epoch", serve::Json(a.epoch));
-        event(ready);
-    }
-    std::thread http_thread([&server] { server.serve(); });
+    bool native_serving = false;  // true once the listener is bound and READY went out (earlier failures propagate unchanged)
+    serve::NativeLoopService::Bindings http_bindings;
+    http_bindings.handle = [&](const serve::HttpRequest& http_request, serve::HttpResponseWriter& response) {
+        if (strix::deepseek41::sched::session_admin_route(a.session_ram_bytes != 0, http_request.path))
+            return handle_session(a, config, session_jobs, http_request, response);
+        if (http_request.path == "/admin/import-state") return handle_import(a, config, state, imports, http_request, response);
+        api.handle(http_request, response);
+    };
+    http_bindings.configure = [&](serve::HttpServerConfig& c) {
+        if (a.http_bind_set) c.bind_address = a.http_bind;
+        if (a.http_port_set) c.port = static_cast<std::uint16_t>(a.http_port);
+        c.max_connections = a.max_connections;
+    };
+    http_bindings.listening = [&](const serve::HttpServerConfig& bound, std::uint16_t port) {
+        if (a.import_frames_port != 0U) {
+            frames = std::make_unique<strix::deepseek41::pieces::FramesImportListener>(
+                static_cast<std::uint16_t>(a.import_frames_port),
+                [&](strix::handoff::Session& s, strix::deepseek41::pieces::FramesImportListener& lis) { frames_import_session(a, state, imports, s, lis); });
+            std::cerr << "strix serve: import frames listener on port " << frames->port() << std::endl;
+        }
+        api.set_state("ready");
+        std::cerr << "strix serve: listening on " << bound.bind_address << ':' << port << " model " << a.model_id << std::endl;
+        {
+            if (dspark_free_before != 0U) log_dspark_resident(0U, dspark_free_before, fwd.device_memory().first);
+            serve::Json ready = serve::Json::object();
+            ready.set("event", serve::Json("READY"));
+            ready.set("rank", serve::Json(0));
+            ready.set("http", serve::Json(bound.bind_address + ":" + std::to_string(port)));
+            ready.set("model", serve::Json(a.model_id));
+            ready.set("slots", serve::Json(static_cast<std::uint64_t>(a.slots)));
+            ready.set("context", serve::Json(static_cast<std::uint64_t>(a.context)));
+            ready.set("group_id", serve::Json(a.group_id));
+            ready.set("epoch", serve::Json(a.epoch));
+            event(ready);
+        }
+        native_serving = true;
+    };
+    http_bindings.stop_requested = [&] { return http_stop.load(); };
+    serve::NativeLoopService http_service(runtime, std::move(http_bindings));
+    // Serves HTTP while the owner's control turns run on this thread; returns when the owner stops.
+    const auto native_run = [&] { serve::serve_native_loop(http, http_service, scoped); };
 
     std::vector<std::uint32_t> pending_commits;  // rank 0's commits of the last step (rank 1 applies them first)
     const auto take_commits = [&](Control& c) {
@@ -3369,7 +3399,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
     double step_ema = 0.0;  // seconds per step (recent), for the deferred admission's W
     Clock::time_point decode_gap_from = Clock::now();  // throughput policy: when the decoding requests last advanced
     // STRIX_DS41_SERVE_STEP_TRACE=1: one stderr line per decode step, device prefill and held step (ms since start)
-    const bool step_trace = std::getenv("STRIX_DS41_SERVE_STEP_TRACE") != nullptr && std::string(std::getenv("STRIX_DS41_SERVE_STEP_TRACE")) == "1";
+    const bool step_trace = ::strix::levers::raw("STRIX_DS41_SERVE_STEP_TRACE") != nullptr && std::string(::strix::levers::raw("STRIX_DS41_SERVE_STEP_TRACE")) == "1";
     const auto trace_t0 = Clock::now();
     const auto trace_ms = [&](Clock::time_point t) { return std::chrono::duration<double, std::milli>(t - trace_t0).count(); };
     bool worked = false;  // a step or a prefill since the last quiesce (GPU-direct: a receive may be posted early)
@@ -4176,11 +4206,16 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
             decode_step(seqs);
     };
     try {
-        runtime.run();
-    } catch (const std::exception& e) {
-        failure = e.what();
+        native_run();
     } catch (...) {
-        failure = "engine failure";
+        if (!native_serving) throw;  // bind / READY failures propagate as they always did
+        try {
+            throw;
+        } catch (const std::exception& e) {
+            failure = e.what();
+        } catch (...) {
+            failure = "engine failure";
+        }
     }
     if (!failure.empty()) {
         comm.transport().abort_pair({0U, strix::pair::FailureReason::worker}, "DeepSeek pair worker failed");
@@ -4200,7 +4235,6 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
     }
     native_stop_http();
     queue.shutdown();
-    http_thread.join();
     if (!failure.empty()) poisoned(0U, failure);
 }
 
@@ -4485,7 +4519,7 @@ struct CohortEngineOps {
 };
 
 void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Watchdog& dog, const PrefillFactory& make_prefill,
-                  std::uint32_t rank) {
+                  std::uint32_t rank, const serve::ServiceFactory::ServeScoped* scoped = nullptr) {
     namespace dsv = strix::deepseek41::serve;
     if (!a.device_prefill || !a.vision.empty() || !a.hetero_listen.empty() || a.import_frames_port != 0U || a.session_explicit)
         throw std::invalid_argument("--serve-route cohort serves text requests on the device prefill path: no --vision, "
@@ -4646,38 +4680,44 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     http.bind_address = a.http_bind;
     http.port = static_cast<std::uint16_t>(a.http_port);
     http.max_connections = a.max_connections;
-    serve::HttpServer server(http, [&](const serve::HttpRequest& r, serve::HttpResponseWriter& w) { api.handle(r, w); });
-    server.listen();
-    std::thread http_thread([&] { server.serve(); });
     std::atomic<bool> done{false};
-    std::thread stopper([&] {
-        while (!done.load() && !stop_requested().load()) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        queue.shutdown();
-    });
-    dog.pause(true);  // the shared owner waits for work in the queue; the pair heartbeat is hooks.idle
-    api.set_state("ready");
-    std::cerr << "strix serve: listening on " << a.http_bind << ':' << server.port() << " model " << a.model_id << " route " << route << std::endl;
-    {
-        serve::Json ready = serve::Json::object();
-        ready.set("event", serve::Json("READY"));
-        ready.set("rank", serve::Json(0));
-        ready.set("http", serve::Json(a.http_bind + ":" + std::to_string(server.port())));
-        ready.set("model", serve::Json(a.model_id));
-        ready.set("slots", serve::Json(static_cast<std::uint64_t>(a.slots)));
-        ready.set("context", serve::Json(static_cast<std::uint64_t>(a.context)));
-        ready.set("group_id", serve::Json(a.group_id));
-        ready.set("epoch", serve::Json(a.epoch));
-        ready.set("route", serve::Json(std::string(route)));
-        event(ready);
-    }
+    std::thread stopper;  // started once the listener is bound; joined on every exit path
+    serve::NativeLoopService::Bindings http_bindings;
+    http_bindings.handle = [&](const serve::HttpRequest& r, serve::HttpResponseWriter& w) { api.handle(r, w); };
+    http_bindings.configure = [&](serve::HttpServerConfig& c) {
+        if (a.http_bind_set) c.bind_address = a.http_bind;
+        if (a.http_port_set) c.port = static_cast<std::uint16_t>(a.http_port);
+        c.max_connections = a.max_connections;
+    };
+    http_bindings.listening = [&](const serve::HttpServerConfig& bound, std::uint16_t port) {
+        stopper = std::thread([&] {
+            while (!done.load() && !stop_requested().load()) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            queue.shutdown();
+        });
+        dog.pause(true);  // the shared owner waits for work in the queue; the pair heartbeat is hooks.idle
+        api.set_state("ready");
+        std::cerr << "strix serve: listening on " << bound.bind_address << ':' << port << " model " << a.model_id << " route " << route << std::endl;
+        {
+            serve::Json ready = serve::Json::object();
+            ready.set("event", serve::Json("READY"));
+            ready.set("rank", serve::Json(0));
+            ready.set("http", serve::Json(bound.bind_address + ":" + std::to_string(port)));
+            ready.set("model", serve::Json(a.model_id));
+            ready.set("slots", serve::Json(static_cast<std::uint64_t>(a.slots)));
+            ready.set("context", serve::Json(static_cast<std::uint64_t>(a.context)));
+            ready.set("group_id", serve::Json(a.group_id));
+            ready.set("epoch", serve::Json(a.epoch));
+            ready.set("route", serve::Json(std::string(route)));
+            event(ready);
+        }
+    };
+    serve::NativeLoopService http_service(cohort.runtime(), std::move(http_bindings));
     const auto finish = [&] {
         done.store(true);
-        stopper.join();
-        server.stop();
-        http_thread.join();
+        if (stopper.joinable()) stopper.join();
     };
     try {
-        cohort.runtime().run();
+        serve::serve_native_loop(http, http_service, scoped);
     } catch (...) {
         api.set_state("failed");
         finish();
@@ -4697,7 +4737,7 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
 }
 
 void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport> transport,
-              std::unique_ptr<strix::dist::DeviceExchange> direct = nullptr) {
+              std::unique_ptr<strix::dist::DeviceExchange> direct = nullptr, const serve::ServiceFactory::ServeScoped* scoped = nullptr) {
     if (a.deploy_spec) resolve_live_deployment(a, rank, *transport);
     const auto caps = a.transport == "emulate" ? std::uint16_t{0} : strix::dist::all_transport_capabilities;
     try {
@@ -4791,14 +4831,14 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
     StepProfile step_profile;
     const strix::dist::PairAbortOnUnwind abort_on_failure(&comm.transport(), rank);
     if (a.cohort()) {
-        serve_cohort(a, fwd, comm, dog, make_prefill, rank);
+        serve_cohort(a, fwd, comm, dog, make_prefill, rank, scoped);
         serve::Json stopped = serve::Json::object();
         stopped.set("event", serve::Json("STOPPED"));
         stopped.set("rank", serve::Json(static_cast<std::uint64_t>(rank)));
         event(stopped);
         return;
     }
-    if (rank == 0U) lead(a, fwd, comm, dog, make_prefill, stage.get(), step_tokens, step_profile);
+    if (rank == 0U) lead(a, fwd, comm, dog, make_prefill, stage.get(), step_tokens, step_profile, scoped);
     else follow(a, fwd, comm, dog, make_prefill, stage.get(), step_tokens, step_profile);
     if (stage) stage->close();
     std::fprintf(stderr, "rank %u: %s\n", rank, plans_since_ready().c_str());
@@ -4882,7 +4922,8 @@ void describe(const Args& a) {
 
 }  // namespace
 
-int main(int argc, char** argv) try {
+// Global-scope body (unqualified names resolve as they did in main); run_serve below is the exported entry.
+static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory::ServeScoped* scoped) try {
     // Start gate: resolves the declared device (--devices FILE, --device-id ID, STRIX_DEVICES, STRIX_DEVICE), refuses an
     // excluded or undeclared one and prints the "device:" receipt line. Without a declaration the single integrated
     // GPU of a node keeps working (declared=implicit).
@@ -4894,7 +4935,7 @@ int main(int argc, char** argv) try {
         "the DeepSeek pair verifier");
     const std::vector<std::string> user_args(argv + 1, argv + argc);
     const bool session_explicit = strix::deepseek41::pair_defaults::serve_sessions_requested(
-        user_args, std::getenv("STRIX_SESSION_CACHE"));
+        user_args, ::strix::levers::raw("STRIX_SESSION_CACHE"));
     const bool route_explicit = std::ranges::find(user_args, "--serve-route") != user_args.end();
     const bool pair_import_commit = strix::envcfg::flag("STRIX_HANDOFF_PAIR_COMMIT", true);
     for (int i = 1; i < argc; ++i)
@@ -4947,8 +4988,8 @@ int main(int argc, char** argv) try {
         else if (s == "--no-tp-attention") a.tp = false, tp_set = true;
         else if (s == "--engram-direct") a.engram_direct = true;
         else if (s == "--engram-mapped") a.engram_direct = false;
-        else if (s == "--http-bind") a.http_bind = next();
-        else if (s == "--http-port") a.http_port = u32();
+        else if (s == "--http-bind") { a.http_bind = next(); a.http_bind_set = true; }
+        else if (s == "--http-port") { a.http_port = u32(); a.http_port_set = true; }
         else if (s == "--http-api-key-file") a.api_key_file = next();
         else if (s == "--http-max-queue") a.max_queue = u32();
         else if (s == "--http-max-connections") a.max_connections = u32();
@@ -5142,7 +5183,7 @@ int main(int argc, char** argv) try {
                 failure = std::current_exception();
             }
         });
-        run_rank(a, 0U, std::move(t0));
+        run_rank(a, 0U, std::move(t0), nullptr, scoped);
         peer.join();
         if (failure) std::rethrow_exception(failure);
         return 0;
@@ -5154,7 +5195,7 @@ int main(int argc, char** argv) try {
     std::fprintf(stderr, "connected (%s)\n", transport->name().c_str());
     std::printf("connected (%s)\n", transport->name().c_str());
     std::fflush(stdout);
-    run_rank(a, a.rank, std::move(transport), std::move(opened.direct));
+    run_rank(a, a.rank, std::move(transport), std::move(opened.direct), scoped);
     return 0;
 } catch (const strix::session::kv_precision::RequestError& e) {
     std::cerr << "error: " << e.what() << '\n';
@@ -5167,4 +5208,12 @@ int main(int argc, char** argv) try {
     std::fflush(stdout);
     std::cerr << "error: " << e.what() << '\n';
     return 2;
+}
+
+int strix::deepseek41::run_serve(int argc, char** argv, const strix::serve::ServiceFactory::ServeScoped* scoped) {
+    return serve_main(argc, argv, scoped);
+}
+
+void strix::deepseek41::install_session_service(strix::serve::ServiceFactories& factories) {
+    factories.install("deepseek41", strix::serve::native_entry_factory("strix-deepseek41-serve", run_serve, {}, strix::SampledAcceptance::coupled));
 }

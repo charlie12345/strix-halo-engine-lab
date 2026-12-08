@@ -7,6 +7,7 @@
 #include "core/short_convolution.hpp"
 #include "core/sp4_mma1_rows.hpp"
 #include "cuda/core/dense/controller_block_cuda_plan.hpp"
+#include "cuda/core/moe_r1_bound.hpp"
 #include "cuda/core/dense/rows_bf16_narrow_plan.hpp"
 #include "cuda/core/mix_cuda_latency_plan.hpp"
 #include "cuda/core/prepared_kv_write.hpp"
@@ -166,7 +167,10 @@ struct RoundedCausalConvolution {
     CausalConvolution convolution;
 };
 
-inline constexpr unsigned kPackedExpertsPerToken = 8;
+// Top-k of the packed microscaled R1 step and pipe: the compiled member of moe_r1_bound.hpp (the bound model's
+// adapter checks its descriptor against it); the catalog forms are instantiated for it and the identities name it.
+inline constexpr unsigned kPackedExpertsPerToken = ::strix::cuda::core::r1_bound::kStepTopK;
+static_assert(::strix::cuda::core::r1_bound::StepTopK::admits(kPackedExpertsPerToken));
 
 struct PackedGateUp {
     moe_core::microscaled_r1::Args args;
@@ -259,7 +263,7 @@ struct PackedDownCombineTail {
     moe_core::r1_tail::ConvResidualTail<kPackedConvTailTaps> tail;
 };
 
-struct GroupedProjection {
+struct BatchedExpertProjection {
     moe_core::grouped_microscaled::Args args;
     weight::microscaled::MatrixFormat format;
 };
@@ -365,7 +369,7 @@ struct ScreenedHeadPickRows {
 [[nodiscard]] KernelBinding bind(const PreparedFlashSplitBf16&);
 [[nodiscard]] KernelBinding bind(const PreparedFlashSplitHostBf16&);
 [[nodiscard]] KernelBinding bind(const moe_core::grouped_rows::GatherArgs&);
-[[nodiscard]] KernelBinding bind(const GroupedProjection&);
+[[nodiscard]] KernelBinding bind(const BatchedExpertProjection&);
 [[nodiscard]] KernelBinding bind(const GroupedActivation&);
 [[nodiscard]] KernelBinding bind(const moe_core::grouped_rows::CombineArgs&);
 

@@ -4,6 +4,7 @@
 #ifndef SERIAL_ENTRY
 #include "strix/serve/serial_session_owner.hpp"
 #include "strix/serve/session_api.hpp"
+#include "strix/spec/lookup/mtp_frame_draft.hpp"
 #endif
 #include <atomic>
 #include <algorithm>
@@ -32,6 +33,7 @@ struct MtpServeRequest {
  std::vector<std::uint32_t> message_starts;
  std::uint32_t max_tokens=0;
  std::optional<bool> ngram_draft;
+ std::optional<MtpFrameDraftConfig> frame_draft;
  std::function<bool(std::span<const std::uint32_t>)> on_tokens;
  std::function<void(serve::GenerationProgress)> on_progress;
 };
@@ -43,7 +45,9 @@ struct MtpServeResult {
 };
 using MtpServeRunner=std::function<MtpServeResult(const MtpServeRequest&)>;
 static void append_mtp_pool_receipt(serve::GenerationStats& s,const MtpServeResult&) {s.engine_extra.emplace_back("pool","7");}
-static void add_prefill_stats(serve::GenerationStats& s) {s.engine_extra.emplace_back("identity","\"0123456789abcdef\"");}
+static void add_prefill_stats(serve::GenerationStats& s,const MtpServeResult& = {}) {s.engine_extra.emplace_back("identity","\"0123456789abcdef\"");}
+// apps/hip_mtp_decode_bridge.hpp: sampled requests take tool drafts only on STRIX_BATCH_TOOL_DRAFT (unset here).
+static bool mtp_sampled_tool_draft_default() {return false;}
 #include "serial_bridge.inc"
 #ifndef SERIAL_ENTRY
 #include "serial_routes.inc"

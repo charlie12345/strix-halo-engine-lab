@@ -101,6 +101,10 @@ inline constexpr sp::Lever table[] = {
     {.name = "pf_store_epilogue", .env = "STRIX_HY4_PF_STORE_EPILOGUE", .option = "", .value = {}, .builtin = "1",
      .kind = sp::Kind::exact, .target = "", .off = "0", .source = "fuse the prefill BF16 store epilogue",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}, .env_flag_match = EnvFlagMatch::first_character},
+    {.name = "prompt_q8_f16", .env = "STRIX_HY4_PROMPT_Q8_F16", .option = "", .value = {}, .builtin = "0",
+     .kind = sp::Kind::bit_changing, .runnable = {false, true, false, true}, .target = "", .off = "0",
+     .source = "Explicit tiled Q8_0 FP16-operand projections in prompt windows (one node, layer pair stages); quality and timing pending",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "q8-prompt-f16-v1"}}}, .omit_builtin_ladder = true},
 };
 
 // decode_iu4 data: the pack of a GGUF part is the part's path + this suffix; a tensor's class is the name between
@@ -156,6 +160,9 @@ struct Regime {
     std::uint64_t prompt_tokens = 0;  // the prompt of this run (an entry point that resolves earlier: the longest it admits)
     std::string_view execution{};     // sp::Regime::execution (caller-owned; empty: no ordinary timing row decides)
     std::string_view promotion_execution{};  // sp::Regime::promotion_execution (rank_promotion_execution; empty: none decides)
+    // Tensor-parallel ranks. The topology stays one_node (TP reads the one-node cells); this only gates the values
+    // whose prompt owner is the one-node window path (prompt_q8_f16), the same way on the CLI and the server.
+    bool tensor_split = false;
 };
 // Legacy rank callers can describe the shape, but cannot match a timed row without a complete execution key.
 inline constexpr std::string_view single_greedy_8k = "hip/rank/single/full/greedy/8384/64";
@@ -341,6 +348,9 @@ struct Resolved {
     sp::Engine engine;
     sp::Resolution resolution;
     bool prefill_expert_a8 = false;
+    // STRIX_MOE_EXPERT_GEMM=w4a4 on FAST / TURBO (gfx1151): the routed prefill experts take the shared integer W4A4 rot body
+    // under [moe.a4_policy], image streamed per layer per pass (hy4_hip_forward.hip build_w4a4). Opt-in, never EXACT.
+    bool prefill_moe_w4a4 = false;
     Resolved() = default;
     Resolved(const Resolved&) = delete;
     Resolved& operator=(const Resolved&) = delete;
@@ -390,9 +400,29 @@ struct Resolved {
     scoped.regime.promotion_execution = regime.promotion_execution;
     out->resolution = sp::resolve(out->engine, scoped);
     const auto tier = out->resolution.profile;
+    const auto& prompt_f16 = out->resolution.find("prompt_q8_f16")->value;
+    if (prompt_f16 != "0" && prompt_f16 != "1")
+        throw std::invalid_argument("STRIX_HY4_PROMPT_Q8_F16 expects 0 or 1");
+    if (prompt_f16 == "1") {
+        // The value binds the prompt-window owner only (prefill windows); the verify rows stay EXACT. One node and each
+        // stage of the layer pair own their windows (the pair runs them over its layer ranges: pair_prompt_rows); TP
+        // splits the projections across ranks and has no such owner.
+        if ((tier != sp::Name::fast && tier != sp::Name::turbo) || regime.tensor_split)
+            throw std::invalid_argument(
+                std::string("STRIX_HY4_PROMPT_Q8_F16 requires FAST or TURBO on one node or the layer pair") +
+                (regime.tensor_split ? " (TP has no prompt-window projection owner)" : ""));
+        if (sp::last_setting(inputs.cli, "prompt_rows") == nullptr) {
+            scoped.cli.emplace_back("prompt_rows", table[0].value[fast]);
+            out->resolution = sp::resolve(out->engine, scoped);
+        }
+        if (out->resolution.find("prompt_rows")->value == "0")
+            throw std::invalid_argument("STRIX_HY4_PROMPT_Q8_F16 requires a nonzero prompt window");
+    }
     if ((tier == sp::Name::fast || tier == sp::Name::turbo) && regime.device == Device::gfx1151) {
         const char* a8 = sp::environment(inputs.env, "STRIX_HY4_PF_EXPERT_A8");
         out->prefill_expert_a8 = a8 != nullptr && std::string_view(a8) == "1";
+        const char* gemm = sp::environment(inputs.env, "STRIX_MOE_EXPERT_GEMM");
+        out->prefill_moe_w4a4 = gemm != nullptr && std::string_view(gemm) == "w4a4";
     }
     // Export one width. The private schedule cell only replaces a profile-selected, qualified arithmetic width.
     const auto& window = out->resolution.entries.back();
@@ -416,6 +446,14 @@ struct Resolved {
                        (where.empty() ? std::string(": no gate receipt yet") : "; qualified only for " + where);
     }
     return out;
+}
+
+// The served layer pair's prompt route: windows of `rows` over each stage's layer range when the run asked for prompt
+// windows in FAST / TURBO (the tiled Q8 prompt projection, or an explicit --prompt-rows), else 0: the verify rows, whose
+// bits the EXACT tier and the FAST default keep. (strix-hy4-rank's layer pair always runs its prompt in windows.)
+[[nodiscard]] inline std::uint32_t pair_prompt_rows(sp::Name tier, std::uint32_t rows, bool prompt_q8_f16, bool explicit_rows) {
+    if (tier != sp::Name::fast && tier != sp::Name::turbo) return 0U;
+    return prompt_q8_f16 || explicit_rows ? rows : 0U;
 }
 
 }  // namespace strix::hy4::profile

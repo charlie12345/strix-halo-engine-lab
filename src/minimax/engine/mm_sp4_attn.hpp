@@ -69,13 +69,17 @@ inline constexpr unsigned kHeadSplit = 2;  // the head is split between the two 
 
 // Every tensor the request needs on this rank, in placement order (layer by layer q, k, v, o; then the head).
 [[nodiscard]] inline std::vector<weight::sp4_rank::Need> needs(const Request& r, unsigned rank, const Dims& d,
-                                                               std::string_view prefix) {
+                                                               std::string_view prefix, unsigned first_layer, unsigned end_layer) {
     std::vector<weight::sp4_rank::Need> out;
     if (r.attention)
-        for (unsigned L = 0; L < d.layers; ++L)
+        for (unsigned L = first_layer; L < end_layer; ++L)
             for (const Site s : kAttentionSites) out.push_back({tensor_name(prefix, L, s), cut_of(s, rank, d)});
     if (r.head) out.push_back({tensor_name(prefix, 0, Site::head), cut_of(Site::head, rank, d)});
     return out;
+}
+
+[[nodiscard]] inline std::vector<weight::sp4_rank::Need> needs(const Request& r, unsigned rank, const Dims& d, std::string_view prefix) {
+    return needs(r, rank, d, prefix, 0U, d.layers);
 }
 
 // Bytes of the rank's slice of one site (device bytes added per rank by the SP4 image, next to the trellis one).

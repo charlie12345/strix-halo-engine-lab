@@ -1,6 +1,16 @@
 #include "catalog.hpp"
 #include "strix/ggml_dequant.hpp"
+#include "strix/gguf_reader.hpp"
+#include "strix/moe/h32.hpp"
 namespace strix::weight::detail {
+namespace {
+Status planes4_geometry(const Parameters& parameters, Geometry& geometry) {
+    const auto status = fixed<32,34>(parameters, geometry);
+    geometry.tile_n = 4;
+    geometry.row_addressable = false;
+    return status;
+}
+}
 std::span<const FormatDescriptor> ggml_formats() {
  static const FormatDescriptor formats[] = {
   descriptor({"gguf.q4_0",1},"GGUF:2",quantized_linear,true,fixed<32,18>),
@@ -28,12 +38,43 @@ std::span<const FormatDescriptor> ggml_formats() {
   // Converted NVFP4 tile pack (gguf_reader.hpp kNvfp4TilePack): container geometry only; global scales live in a table tensor.
   descriptor({"gguf.nvfp4_tile.strix",1},"GGUF:43",quantized_linear,false,fixed<128,72>),
   // Private IU4 g64 dense pack (core/iu4.hpp): container geometry only, no ggml semantic decoder.
-  descriptor({"gguf.iu4_g64.strix",1},"GGUF:200",quantized_linear,false,fixed<64,34>)
+  descriptor({"gguf.iu4_g64.strix",1},"GGUF:200",quantized_linear,false,fixed<64,34>),
+  // Private H32 IQ4_NL: the expert operand is in a transformed input basis; the semantic decoder (decode_ggml)
+  // returns the weights in the input basis, so admission and reference paths see the expert's own values.
+  descriptor({"gguf.h32_iq4_nl.strix",1},"GGUF:201",quantized_linear,true,fixed<32,18>),
+  descriptor(kQ8Planes4WeightStorage,"GGUF:202",quantized_linear,true,planes4_geometry)
  };
  return formats;
 }
-Status decode_ggml(const WeightView& view,const std::vector<Byte>& raw,std::vector<float>& out) {
- ggml_dequant::dequantize_row(gguf_type(view.storage),raw,out);
+Status decode_ggml(const WeightView& view,std::vector<Byte>& raw,std::vector<float>& out) {
+ auto type = gguf_type(view.storage);
+ if (type == gguf::type_strix_q8_0_planes4) {
+    const auto matrix = q8_decode::Matrix::from_shape(static_cast<std::uint32_t>(view.shape.dims[1]),
+        static_cast<std::uint32_t>(view.shape.dims[0]));
+    auto image = std::span(reinterpret_cast<std::uint8_t*>(raw.data()), raw.size());
+    std::vector<std::uint8_t> scratch(matrix.staging_bytes());
+    q8_decode::repack_in_place(matrix, image, scratch, q8_decode::Layout::native);
+    type = 8U;
+ }
+ if (type == moe_core::h32::gguf_type) {
+    // h32-iq4-nl-v1 stores IQ4_NL blocks of each K32 block in the pack basis (signs, then the normalized Sylvester
+    // Hadamard). The semantic weight is the inverse image: the Hadamard (its own inverse), then the same signs.
+    namespace h32 = moe_core::h32;
+    ggml_dequant::dequantize_row(static_cast<std::uint32_t>(ggml_dequant::Type::iq4_nl),raw,out);
+    for (std::size_t base = 0; base + h32::width <= out.size(); base += h32::width) {
+        float* v = out.data() + base;
+        for (unsigned stride = 1U; stride < h32::width; stride *= 2U)
+            for (unsigned j = 0; j < h32::width; ++j) {
+                if (j & stride) continue;
+                const float lo = v[j], hi = v[j + stride];
+                v[j] = lo + hi;
+                v[j + stride] = lo - hi;
+            }
+        for (unsigned j = 0; j < h32::width; ++j) v[j] = h32::sign(v[j] * h32::norm, j);
+    }
+    return {Error::ok,{}};
+ }
+ ggml_dequant::dequantize_row(type,raw,out);
  return {Error::ok,{}};
 }
 }

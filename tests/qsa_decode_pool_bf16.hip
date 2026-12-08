@@ -1,6 +1,7 @@
 // Standalone production pooled-scorer storage gate and bandwidth timing fixture.
 // Powers of two, boundary counts and seeded random counts span 1..262144 blocks.
 #include "strix/attn/rounded_stage_image.hpp"
+#include "strix/attn/norm_rope_append.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "../src/attn_core/index_score_decode_hip.hpp"
@@ -35,6 +36,7 @@ enum class SmallWeightKind { f32 };
 template <SmallWeightKind Kind> __device__ float load_small_weight(const void* w, std::uint32_t i) {
     static_assert(Kind == SmallWeightKind::f32); return static_cast<const float*>(w)[i];
 }
+namespace attn = strix::attn;  // attn::norm_rope_append (hip_qsa_prefill_stages.inc)
 #include "../src/hip_qsa_prefill_stages.inc"
 #include "../src/hip_qsa_scatter.inc"
 namespace qsa_shape = strix::qsa_shape;

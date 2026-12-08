@@ -19,6 +19,7 @@
 #include "strix/env_arms.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -136,7 +137,7 @@ Lin make_lin(unsigned N, unsigned K, unsigned bits) {
     p.suh = {suh.data(), suh.size() * 2};
     p.svh = {svh.data(), svh.size() * 2};
     Lin l;
-    sok(strix_weights_prepare_parts(g_ctx, &p, &g_st, &l.w), "prepare");
+    sok(strix_stage_resident_weights_parts(g_ctx, &p, &g_st, &l.w), "prepare");
     l.N = N;
     l.K = K;
     l.bits = bits;
@@ -609,7 +610,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (kArms > 2) {  // the other STRIX_ATTN_FLASH_PF loop (pipelined loads vs single stage) on arm 23: bitwise
-                const char* had = std::getenv("STRIX_ATTN_FLASH_PF");
+                const char* had = ::strix::levers::raw("STRIX_ATTN_FLASH_PF");
                 const std::optional<std::string> keep = had ? std::optional<std::string>(had) : std::nullopt;
                 const bool pf = strix::attn_core::sparse::flash_pf_enabled();
                 hipEvent_t ev0, ev1;

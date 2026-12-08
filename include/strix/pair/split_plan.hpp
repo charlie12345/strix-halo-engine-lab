@@ -15,7 +15,7 @@
 //            and combined by every rank over all slots in slot order (the one-rank combine): exact. Whole-model ranks
 //            take any slot (counts by assign_slots); a `resident` stage (split weights: rank r keeps a range of expert
 //            ids, strix/pair/expert_residency.hpp) runs each slot on the rank keeping its expert, so the counts follow
-//            the route and the barrier is priced as an expectation over them (two ranks);
+//            the route and the barrier is priced as an expectation over them (two ranks: exact; more: an upper bound);
 //   pick   - argmax candidates (value, index) folded in rank order, ties to the lowest index (tp_layout.hpp ArgPick): exact;
 //   reduce - partial sums over a split K added in rank order: FAST (bits change unless the one-rank engine adds the same
 //            partials); refused unless the caller allows bit-changing forms.
@@ -60,7 +60,7 @@ struct Stage {
     Join join = Join::none;            // exchange after the stage
     double join_bytes_per_row = 0.0;   // gather / reduce / pick: bytes of the joined row; slots: bytes of ONE slot row
     double extra_join_bytes = 0.0;     // slots: bytes per row of the always-present unit's output
-    bool resident = false;             // slots: each slot runs on the rank keeping its expert (needs pool, Join::slots)
+    bool resident = false;             // slots: each slot runs on the rank keeping its expert (needs pool and slots/reduce join)
 };
 
 enum class Regime : std::uint8_t { decode, verify, prefill };
@@ -115,6 +115,10 @@ struct Costs {
     double hop_bytes_per_row = 0.0;    // layers form: residual row crossing a cut
     bool allow_fast = false;           // admit bit-changing joins (reduce)
     bool split_weights = false;        // the whole model does not fit one rank: the single form is not admissible
+    // More than two ranks (two ranks never read these: one join is one exchange, one cut has one hop).
+    std::vector<tp::TripCost> hops{};  // layers form: the link of line boundary i (rank i -> i + 1); empty: `link` for all
+    std::uint32_t join_rounds = 0;     // tensor form: exchanges in series per join; 0: every pair of the mesh in turn
+    bool join_relay = false;           // tensor form: shares reach far ranks through neighbours, round k carries k shares
 };
 
 struct Estimate {
@@ -125,6 +129,7 @@ struct Estimate {
     double ms = 0.0;                   // whole request: windows x pass (tensor, single) or flow shop (layers)
     double compute_ms = 0.0, link_ms = 0.0;
     std::vector<double> rank_bytes;    // bytes each rank reads per pass (tensor)
+    std::vector<std::uint32_t> cuts{}; // layers form: first layer of stage 1, 2, ... (cuts[0] == cut); grouped: of each group
 };
 
 namespace detail {
@@ -148,9 +153,27 @@ inline void check(std::span<const Stage> stages, const Costs& c) {
         if (i && s.layer < stages[i - 1U].layer) throw std::invalid_argument("split: stages must be in layer order");
         if (s.bytes < 0.0 || s.bytes_per_row < 0.0 || s.ms_per_row < 0.0 || s.fixed_ms < 0.0 || s.join_bytes_per_row < 0.0)
             throw std::invalid_argument("split: negative cost");
-        if (s.resident && (s.axis != Axis::slots || s.join != Join::slots || s.pool < s.units || s.pool == 0U))
-            throw std::invalid_argument("split: a resident stage needs the slots axis, a slots join and a pool >= units");
+        if (s.resident && (s.axis != Axis::slots || (s.join != Join::slots && s.join != Join::reduce) || s.pool < s.units || s.pool == 0U))
+            throw std::invalid_argument("split: a resident stage needs the slots axis, a slots or reduce join and a pool >= units");
     }
+}
+// Exchanges in series that one join of `n` ranks costs. Two ranks: one symmetric swap. More: every pair of the mesh in
+// turn as a round-robin (n - 1 rounds for an even n, n for an odd one; dist/mesh.hpp is the host form), unless the
+// caller states the rounds of its link graph (links that run at the same time, or a relay through neighbours).
+[[nodiscard]] inline std::uint32_t join_rounds(std::size_t n, const Costs& c) {
+    if (n <= 2U) return 1U;
+    if (c.join_rounds != 0U) return c.join_rounds;
+    return static_cast<std::uint32_t>(n % 2U == 0U ? n - 1U : n);
+}
+// Link time of one join whose largest share is `bytes`. Two ranks: exactly one trip (the pair pricing, bit for bit).
+// `shares`: the join moves every rank's own share (gather, slots), so a relay round forwards the shares it already holds,
+// at most those of the other ranks; a folded row (reduce, pick) keeps its size.
+[[nodiscard]] inline double join_ms(std::size_t n, const Costs& c, double bytes, bool shares) {
+    double ms = c.link.ms(bytes);
+    const std::uint32_t rounds = join_rounds(n, c);
+    for (std::uint32_t k = 1; k < rounds; ++k)
+        ms += c.link.ms(c.join_relay && shares ? bytes * static_cast<double>(std::min<std::size_t>(k + 1U, n - 1U)) : bytes);
+    return ms;
 }
 }  // namespace detail
 
@@ -192,7 +215,9 @@ struct Calibration {
 // Tensor form over all ranks of `c.rates`: per stage each rank's share (split_units over the axis units; slots by
 // assign_slots), a barrier + exchange at every join. A resident slot stage on two ranks: the pool kept by rate
 // (experts::Residency::by_rates), the barrier = E[max over the ranks] over the hypergeometric count of the touched slots
-// rank 0 keeps; rank_bytes and the exchange use the expected counts. More than two ranks with a resident stage: refused.
+// rank 0 keeps; rank_bytes and slot-row exchanges use the expected counts. A reduce join sends one partial row per
+// input row and rank. More than two ranks: the barrier is the marginal
+// upper bound (expected_max_bound) and every join costs detail::join_rounds exchanges in series.
 [[nodiscard]] inline Estimate tensor(std::span<const Stage> stages, const Pass& p, const Costs& c) {
     detail::check(stages, c);
     const std::size_t n = c.rates.size();
@@ -209,7 +234,6 @@ struct Calibration {
         if (s.axis == Axis::replicated) {
             for (std::size_t r = 0; r < n; ++r) bytes[r] = detail::alone_bytes(s, p.rows);
         } else if (s.axis == Axis::slots && s.resident && n > 1U) {
-            if (n != 2U) throw std::invalid_argument("split: resident slots are priced for two ranks");
             const auto touched = touched_slots(s, p.rows);
             const auto keep = experts::Residency::by_rates(s.pool, c.rates);
             const auto rank_ms = [&](std::size_t r, std::uint32_t x) {
@@ -217,19 +241,29 @@ struct Calibration {
                 const double b = static_cast<double>(x) * s.bytes + (r == 0U ? s.extra_slot_bytes : 0.0) + s.bytes_per_row * rows * f;
                 return seg[r] + detail::stage_ms(s, b, s.ms_per_row * rows * f, c.rates[r]);
             };
-            pass_compute += experts::expected_max2(s.pool, keep.count(0U), touched, [&](std::uint32_t x) { return rank_ms(0U, x); },
-                                                   [&](std::uint32_t x) { return rank_ms(1U, x); });
+            if (n == 2U) {
+                pass_compute += experts::expected_max2(s.pool, keep.count(0U), touched, [&](std::uint32_t x) { return rank_ms(0U, x); },
+                                                       [&](std::uint32_t x) { return rank_ms(1U, x); });
+            } else {  // marginal upper bound of the barrier (expert_residency.hpp expected_max_bound)
+                std::vector<std::uint32_t> owned(n);
+                for (std::size_t r = 0; r < n; ++r) owned[r] = keep.count(static_cast<std::uint32_t>(r));
+                pass_compute += experts::expected_max_bound(s.pool, owned, touched,
+                                                            [&](std::uint32_t r, std::uint32_t x) { return rank_ms(r, x); });
+            }
             std::fill(seg.begin(), seg.end(), 0.0);
             double sent_max = 0.0;
             for (std::size_t r = 0; r < n; ++r) {
                 const double share = static_cast<double>(keep.count(static_cast<std::uint32_t>(r))) / static_cast<double>(s.pool);
                 e.rank_bytes[r] += static_cast<double>(touched) * share * s.bytes + (r == 0U ? s.extra_slot_bytes : 0.0) +
                                    s.bytes_per_row * rows * share;
-                sent_max = std::max(sent_max, rows * (static_cast<double>(s.units) * share * s.join_bytes_per_row +
-                                                      (r == 0U ? s.extra_join_bytes : 0.0)));
+                if (s.join == Join::slots)
+                    sent_max = std::max(sent_max, rows * (static_cast<double>(s.units) * share * s.join_bytes_per_row +
+                                                          (r == 0U ? s.extra_join_bytes : 0.0)));
             }
-            pass_link += c.link.ms(sent_max);
-            ++e.trips;
+            const bool shares = s.join == Join::slots;
+            pass_link += detail::join_ms(n, c, shares ? sent_max : rows * s.join_bytes_per_row, shares);
+            if (!exact(s.join)) e.exact = false;
+            e.trips += detail::join_rounds(n, c);
             continue;
         } else if (s.axis == Axis::slots) {
             const auto touched = touched_slots(s, p.rows);
@@ -238,8 +272,9 @@ struct Calibration {
                 frac[r] = static_cast<double>(count[r]) / static_cast<double>(touched);
                 bytes[r] = static_cast<double>(count[r]) * s.bytes + (r == 0U ? s.extra_slot_bytes : 0.0) +
                            s.bytes_per_row * rows * frac[r];
-                // rows of the slots this rank computed (each row's selected slots spread like the touched set)
-                sent[r] = rows * (static_cast<double>(s.units) * frac[r] * s.join_bytes_per_row + (r == 0U ? s.extra_join_bytes : 0.0));
+                // Slots send the selected slot rows; a reduce sends this rank's partial output instead.
+                sent[r] = s.join == Join::reduce ? rows * s.join_bytes_per_row
+                    : rows * (static_cast<double>(s.units) * frac[r] * s.join_bytes_per_row + (r == 0U ? s.extra_join_bytes : 0.0));
             }
         } else {
             const auto f = tp::fractions(tp::split_units(s.units, c.rates));
@@ -260,8 +295,8 @@ struct Calibration {
             if (!exact(s.join)) e.exact = false;
             pass_compute += *std::max_element(seg.begin(), seg.end());
             std::fill(seg.begin(), seg.end(), 0.0);
-            pass_link += c.link.ms(*std::max_element(sent.begin(), sent.end()));
-            ++e.trips;
+            pass_link += detail::join_ms(n, c, *std::max_element(sent.begin(), sent.end()), s.join == Join::gather || s.join == Join::slots);
+            e.trips += detail::join_rounds(n, c);
         }
     }
     pass_compute += *std::max_element(seg.begin(), seg.end());
@@ -276,15 +311,21 @@ struct Calibration {
 // Layers form over the first two ranks of `c.rates`: rank 0 runs the stages of layers [0, cut), rank 1 the rest; the
 // cut minimises the slower stage (ties: the earliest cut). A row of one stream visits both stages in order; prompt
 // windows overlap as a two-stage flow shop: a + b + (windows - 1) x max(a, b) + windows x hop.
-[[nodiscard]] inline Estimate layers(std::span<const Stage> stages, const Pass& p, const Costs& c) {
+[[nodiscard]] inline Estimate layers(std::span<const Stage> stages, const Pass& p, const Costs& c, std::uint32_t pinned_cut = 0U) {
     detail::check(stages, c);
     Estimate e;
     e.form = Form::layers;
     if (c.rates.size() < 2U) { e.admissible = false; return e; }
     e.ranks = 2U;
     const std::uint32_t last = stages.back().layer;
+    if (pinned_cut && (pinned_cut <= stages.front().layer || pinned_cut > last)) {
+        e.admissible = false;
+        return e;
+    }
     double best = std::numeric_limits<double>::infinity();
-    for (std::uint32_t cut = stages.front().layer + 1U; cut <= last; ++cut) {
+    const auto first_cut = pinned_cut ? pinned_cut : stages.front().layer + 1U;
+    const auto last_cut = pinned_cut ? pinned_cut : last;
+    for (std::uint32_t cut = first_cut; cut <= last_cut; ++cut) {
         double a = 0.0, b = 0.0;
         for (const auto& s : stages) {
             const double t = detail::stage_ms(s, detail::alone_bytes(s, p.rows), s.ms_per_row * static_cast<double>(p.rows),
@@ -304,6 +345,138 @@ struct Calibration {
         }
     }
     if (!std::isfinite(best)) e.admissible = false;  // one layer: nothing to cut
+    return e;
+}
+
+// Layers form over the first `ranks` ranks of `c.rates` (line order): stage s runs on rank s, every stage holds at least
+// one layer. The cuts minimise the slowest stage; ties keep the lexicographically smallest cut set. Prompt windows
+// overlap as a flow shop: sum(stages) + (windows - 1) x slowest stage, and the hops add windows x slowest hop plus the
+// other hops once. At two ranks every sum has the same terms in the same order as layers(): the same cut and bits.
+[[nodiscard]] inline Estimate layers_chain(std::span<const Stage> stages, const Pass& p, const Costs& c, std::uint32_t ranks) {
+    detail::check(stages, c);
+    Estimate e;
+    e.form = Form::layers;
+    const std::uint32_t first = stages.front().layer, depth = stages.back().layer - first + 1U;
+    if (ranks < 2U || c.rates.size() < ranks || depth < ranks || (!c.hops.empty() && c.hops.size() + 1U < ranks)) {
+        e.admissible = false;
+        return e;
+    }
+    e.ranks = ranks;
+    std::vector<std::size_t> begin(depth + 1U, stages.size());  // first stage index of each layer offset
+    for (std::size_t i = stages.size(); i-- > 0U;) begin[stages[i].layer - first] = i;
+    for (std::uint32_t l = depth; l-- > 0U;) begin[l] = std::min(begin[l], begin[l + 1U]);
+    // run[r][lo][hi]: rank r's time for layer offsets [lo, hi), added in stage order from zero (the pair's additions).
+    const auto run = [&](std::uint32_t r, std::uint32_t lo, std::uint32_t hi) {
+        double t = 0.0;
+        for (std::size_t i = begin[lo]; i < begin[hi]; ++i)
+            t += detail::stage_ms(stages[i], detail::alone_bytes(stages[i], p.rows),
+                                  stages[i].ms_per_row * static_cast<double>(p.rows), c.rates[r]);
+        return t;
+    };
+    std::vector<std::vector<std::vector<double>>> cost(ranks);
+    for (std::uint32_t r = 0; r < ranks; ++r) {
+        cost[r].assign(depth + 1U, std::vector<double>(depth + 1U, 0.0));
+        for (std::uint32_t lo = 0; lo < depth; ++lo)
+            for (std::uint32_t hi = lo + 1U; hi <= depth; ++hi) cost[r][lo][hi] = run(r, lo, hi);
+    }
+    constexpr double inf = std::numeric_limits<double>::infinity();
+    // tail[s][l]: the smallest possible slowest stage when stages s.. cover layer offsets [l, depth).
+    std::vector<std::vector<double>> tail(ranks + 1U, std::vector<double>(depth + 1U, inf));
+    tail[ranks][depth] = 0.0;
+    for (std::uint32_t s = ranks; s-- > 0U;)
+        for (std::uint32_t l = 0; l < depth; ++l)
+            for (std::uint32_t k = l + 1U; k <= depth; ++k)
+                tail[s][l] = std::min(tail[s][l], std::max(cost[s][l][k], tail[s + 1U][k]));
+    const double bound = tail[0][0];
+    if (!std::isfinite(bound)) { e.admissible = false; return e; }
+    std::vector<double> t(ranks, 0.0);
+    std::uint32_t lo = 0;
+    for (std::uint32_t s = 0; s < ranks; ++s) {
+        std::uint32_t hi = lo + 1U;
+        while (!(cost[s][lo][hi] <= bound && tail[s + 1U][hi] <= bound)) ++hi;  // the earliest cut that keeps the bound
+        t[s] = cost[s][lo][hi];
+        if (s + 1U < ranks) e.cuts.push_back(first + hi);
+        lo = hi;
+    }
+    e.cut = e.cuts.front();
+    const double w = static_cast<double>(std::max(p.windows, 1U));
+    double sum = t[0], slowest = t[0];
+    for (std::uint32_t s = 1; s < ranks; ++s) { sum += t[s]; slowest = std::max(slowest, t[s]); }
+    const double hop_bytes = c.hop_bytes_per_row * static_cast<double>(p.rows);
+    double hop_sum = 0.0, hop_max = 0.0;
+    for (std::uint32_t b = 0; b + 1U < ranks; ++b) {
+        const double hop = (c.hops.empty() ? c.link : c.hops[b]).ms(hop_bytes);
+        hop_sum += hop;
+        hop_max = std::max(hop_max, hop);
+    }
+    e.compute_ms = sum + (w - 1.0) * slowest;
+    e.link_ms = w * hop_max + (hop_sum - hop_max);
+    e.ms = e.compute_ms + e.link_ms;
+    e.trips = ranks - 1U;
+    return e;
+}
+
+// Grouped form (hybrid): contiguous layer stages on a line of GROUPS, every group a tensor split over its own ranks.
+// One group of all ranks is the tensor form, groups of one rank are the layers form; in between a join stays inside
+// its group (two ranks: one exchange) and only the residual row crosses between groups, which is what a ring or line
+// of more than three nodes needs: a join over the whole ring would relay through neighbours at every join.
+// A group of three or more ranks that is not the whole cluster is priced as a mesh in series, and a seam as one hop of
+// `c.link` to the next group: callers with another link graph inside a group price that group themselves.
+// groups[g] = {first layer of the next group (the last: one past the last layer), ranks of the group in c.rates}.
+struct Group {
+    std::uint32_t end = 0;
+    std::vector<std::uint32_t> ranks;
+};
+[[nodiscard]] inline Estimate grouped(std::span<const Stage> stages, const Pass& p, const Costs& c, std::span<const Group> groups) {
+    detail::check(stages, c);
+    if (groups.empty()) throw std::invalid_argument("split: no group");
+    Estimate e;
+    e.form = groups.size() == 1U ? Form::tensor : Form::layers;
+    e.rank_bytes.assign(c.rates.size(), 0.0);
+    std::vector<bool> used(c.rates.size(), false);
+    const Pass one{p.regime, p.rows, 1U};
+    const double w = static_cast<double>(std::max(p.windows, 1U));
+    double sum = 0.0, link = 0.0, slow_compute = 0.0, slow_link = 0.0;  // slow_*: the group with the longest pass
+    std::size_t at = 0;
+    std::uint32_t ranks = 0;
+    for (std::size_t g = 0; g < groups.size(); ++g) {
+        const auto& group = groups[g];
+        std::size_t stop = at;
+        while (stop < stages.size() && stages[stop].layer < group.end) ++stop;
+        if (stop == at || group.ranks.empty()) throw std::invalid_argument("split: every group needs layers and ranks");
+        Costs sub{{}, c.link, 0.0, c.allow_fast, c.split_weights};
+        if (group.ranks.size() == c.rates.size()) { sub.join_rounds = c.join_rounds; sub.join_relay = c.join_relay; }
+        for (const auto r : group.ranks) {
+            if (r >= c.rates.size() || used[r]) throw std::invalid_argument("split: a group rank is outside the ranks or used twice");
+            used[r] = true;
+            sub.rates.push_back(c.rates[r]);
+        }
+        const auto t = tensor(stages.subspan(at, stop - at), one, sub);
+        if (!t.exact) e.exact = false;
+        for (std::size_t i = 0; i < group.ranks.size(); ++i) e.rank_bytes[group.ranks[i]] = t.rank_bytes[i];
+        sum += t.compute_ms;
+        if (t.compute_ms + t.link_ms > slow_compute + slow_link) { slow_compute = t.compute_ms; slow_link = t.link_ms; }
+        link += t.link_ms;
+        e.trips += t.trips;
+        ranks += static_cast<std::uint32_t>(group.ranks.size());
+        if (g + 1U < groups.size()) e.cuts.push_back(group.end);
+        at = stop;
+    }
+    if (at != stages.size()) throw std::invalid_argument("split: the groups do not cover every layer");
+    e.ranks = ranks;
+    if (groups.size() == 1U) {  // the tensor form: its own totals
+        e.compute_ms = sum * w;
+        e.link_ms = link * w;
+    } else {
+        const double hop = c.link.ms(c.hop_bytes_per_row * static_cast<double>(p.rows));
+        const double seams = static_cast<double>(groups.size() - 1U);
+        e.cut = e.cuts.front();
+        e.compute_ms = sum + (w - 1.0) * slow_compute;
+        e.link_ms = link + (w - 1.0) * slow_link + w * hop + (seams - 1.0) * hop;
+        e.trips += static_cast<std::uint32_t>(groups.size() - 1U);
+    }
+    e.ms = e.compute_ms + e.link_ms;
+    e.admissible = e.exact || c.allow_fast;
     return e;
 }
 
@@ -327,6 +500,11 @@ struct Plan {
         }
     }
     out.layers = layers(stages, p, c);
+    // More than two ranks: a longer line wins only when it is strictly faster (two ranks: the pair estimate, untouched).
+    for (std::uint32_t k = 3; k <= c.rates.size(); ++k) {
+        const auto chain = layers_chain(stages, p, c, k);
+        if (chain.admissible && (!out.layers.admissible || chain.ms < out.layers.ms)) out.layers = chain;
+    }
     out.tensor = tensor(stages, p, c);
     out.chosen = out.single;
     if (!out.single.admissible) out.chosen.ms = std::numeric_limits<double>::infinity();  // split weights: any multi-rank form wins

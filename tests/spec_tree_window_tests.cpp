@@ -5,7 +5,7 @@
 // greedy_of intentionally hashes the float bits, turning this host artifact into a token mismatch.
 // Device CUDA/HIP bitwise A/B checks remain a separate qualification gate.
 // (Block::tree_rows) and accept walk (accept_tree), run through a host model of the target rules the CUDA core implements
-// (RowMap::self K/V index, gdn_window leaf mask, gdn_commit_path, kv_move_row). Invariant: every row's output and the
+// (RowMap::self K/V index, gdn_row_span leaf mask, gdn_commit_path, kv_move_row). Invariant: every row's output and the
 // committed state after each step are bitwise those of SERIAL decoding of the same tokens -> emitted ids == serial.
 #include <array>
 #include <type_traits>
@@ -18,8 +18,8 @@
 #include <stdexcept>
 #include <vector>
 
-#include "strix/spec/block_drafter.hpp"
-#include "strix/spec/tree_window.hpp"
+#include "strix/spec/block/block_drafter.hpp"
+#include "strix/spec/verify/tree_window.hpp"
 #include "../src/attn_core/masks.hpp"
 
 namespace sp = strix::spec;

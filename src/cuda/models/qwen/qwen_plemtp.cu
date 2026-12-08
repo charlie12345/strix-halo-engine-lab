@@ -42,7 +42,7 @@ __host__ __device__ __forceinline__ std::uint16_t f2bf(float v) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Host: hash contract and 3-gram hashing (literal port of src/ple_lookup.cpp:15-256)
+// Host: hash contract and 3-gram hashing (literal port of src/ple_embedding_lookup.cpp:15-256)
 constexpr std::uint64_t kGamma = 0x9E3779B97F4A7C15ULL, kM1 = 0xBF58476D1CE4E5B9ULL, kM2 = 0x94D049BB133111EBULL;
 std::uint64_t splitmix64(std::uint64_t v) {
     v = v + kGamma;
@@ -60,9 +60,9 @@ std::uint64_t next_prime(std::uint64_t v) { ++v; while (!is_prime(v)) ++v; retur
 
 }  // namespace
 
-PleHashContract ple_hash_contract() {
-    constexpr std::uint64_t vocab = ::strix::cuda::qwen_exp::kShape.vocab, seed = ::strix::cuda::qwen_exp::kShape.ple_hash_seed, base = ::strix::cuda::qwen_exp::kShape.ple_hash_base;
-    PleHashContract c;
+PleHistoryHashContract ple_history_hash_contract() {
+    constexpr std::uint64_t vocab = ::strix::cuda::qwen_exp::kShape.vocab, seed = ::strix::cuda::qwen_exp::kShape.ple_history_hash_seed, base = ::strix::cuda::qwen_exp::kShape.ple_history_hash_base;
+    PleHistoryHashContract c;
     const auto maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
     const auto half_bound = std::max<std::uint64_t>(1ULL, maximum / vocab / 2ULL);
     for (std::uint32_t i = 0; i < kNgram; ++i)
@@ -76,7 +76,7 @@ PleHashContract ple_hash_contract() {
     return c;
 }
 
-void ple_hash_rows(const PleHashContract& c, const std::uint32_t* tokens, std::uint32_t rows, std::uint64_t position0,
+void ple_history_hash_rows(const PleHistoryHashContract& c, const std::uint32_t* tokens, std::uint32_t rows, std::uint64_t position0,
     std::uint32_t history[2], std::uint64_t* row_ids) {
     // hip_ple_launcher.hip:2493-2497: position 0 starts from {EOS, EOS}, otherwise the n-gram history word.
     std::uint32_t prev[2] = {history[0], history[1]};
@@ -276,17 +276,21 @@ __device__ __forceinline__ float tree256(float* s, unsigned lane, float v) {
     return r;
 }
 
-__global__ __launch_bounds__(256) void ple_rows_gate_norm_kernel(PleTailArgs a, am::Tables t) {
+__device__ __forceinline__ float ple_stream_value(std::uint16_t value) { return bf16f(value); }
+__device__ __forceinline__ float ple_stream_value(float value) { return value; }
+
+template <class Stream>
+__global__ __launch_bounds__(256) void ple_rows_gate_norm_kernel(PleTailArgsT<Stream> a, am::Tables t) {
     const unsigned stream = blockIdx.x, row = blockIdx.y, lane = threadIdx.x;
     float* key = a.keys + static_cast<std::uint64_t>(row) * a.key_stride;
     const float* value = a.values + static_cast<std::uint64_t>(row) * a.value_stride;
-    const std::uint16_t* query = a.input + static_cast<std::uint64_t>(row) * a.input_stride;
+    const Stream* query = a.input + static_cast<std::uint64_t>(row) * a.input_stride;
     __shared__ float red[kTailThreads], red2[kTailThreads];
     __shared__ float inv_k, inv_q, gate_s, inv_rms;
     const std::uint32_t base = stream * kHidden;
     float ks = 0.0F, qs = 0.0F;
     for (std::uint32_t f = lane; f < kHidden; f += kTailThreads) {
-        const float k = key[base + f], q = bf16f(query[base + f]);
+        const float k = key[base + f], q = ple_stream_value(query[base + f]);
         ks = __fmaf_rn(k, k, ks);
         qs = __fmaf_rn(q, q, qs);
     }
@@ -306,7 +310,7 @@ __global__ __launch_bounds__(256) void ple_rows_gate_norm_kernel(PleTailArgs a, 
     for (std::uint32_t f = lane; f < kHidden; f += kTailThreads) {
         const std::uint32_t i = base + f;
         const float nk = __fmul_rn(__fmul_rn(key[i], inv_k), a.norm_key[i]);
-        const float nq = __fmul_rn(__fmul_rn(bf16f(query[i]), inv_q), a.norm_query[i]);
+        const float nq = __fmul_rn(__fmul_rn(ple_stream_value(query[i]), inv_q), a.norm_query[i]);
         dot = __fmaf_rn(nk, nq, dot);
     }
     const float dsum = tree256(red, lane, dot);
@@ -336,7 +340,8 @@ __global__ __launch_bounds__(256) void ple_rows_gate_norm_kernel(PleTailArgs a, 
 
 // ple_rows_conv_residual_kernel (ISA hip_ple_launcher.s:3203-3628): conv v_fmac_f32 taps ascending; gated v_mul;
 // (hidden + gated) then + silu (v_add_f32 :3501, :3530); silu = conv / (1 + expf(-conv)) (expf folded as above).
-__global__ __launch_bounds__(256) void ple_rows_conv_residual_kernel(PleTailArgs a, am::Tables t) {
+template <class Stream>
+__global__ __launch_bounds__(256) void ple_rows_conv_residual_kernel(PleTailArgsT<Stream> a, am::Tables t) {
     const std::uint32_t channel = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
     if (channel >= kExpanded) return;
     const std::uint16_t* state = (a.conv_state_slot ? *a.conv_state_slot : a.conv_state) + static_cast<std::uint64_t>(channel) * kConvHistory;
@@ -353,8 +358,12 @@ __global__ __launch_bounds__(256) void ple_rows_conv_residual_kernel(PleTailArgs
     const std::uint32_t stream = channel / kHidden, feature = channel % kHidden;
     const float gated = __fmul_rn(a.values[static_cast<std::uint64_t>(row) * a.value_stride + feature], a.gates[static_cast<std::uint64_t>(row) * kHc + stream]);
     const float silu = __fdiv_rn(conv, __fadd_rn(1.0F, am::amd_expf(t, -conv)));
-    const float h = bf16f(a.input[static_cast<std::uint64_t>(row) * a.input_stride + channel]);
-    a.output[static_cast<std::uint64_t>(row) * a.output_stride + channel] = f2bf(__fadd_rn(__fadd_rn(h, gated), silu));
+    const float h = ple_stream_value(a.input[static_cast<std::uint64_t>(row) * a.input_stride + channel]);
+    const float value = __fadd_rn(__fadd_rn(h, gated), silu);
+    if constexpr (sizeof(Stream) == sizeof(float))
+        a.output[static_cast<std::uint64_t>(row) * a.output_stride + channel] = value;
+    else
+        a.output[static_cast<std::uint64_t>(row) * a.output_stride + channel] = f2bf(value);
 }
 
 __global__ __launch_bounds__(256) void ple_rows_conv_state_kernel(PleTailArgs a) {
@@ -389,15 +398,32 @@ void launch_ple_conv_rollback(const std::uint16_t* before, const float* keys, st
     if (e != cudaSuccess) throw std::runtime_error(std::string("ple conv rollback launch: ") + cudaGetErrorString(e));
 }
 
-void launch_ple_tail(const PleTailArgs& args, const amdmath::Tables& tables, cudaStream_t stream) {
+namespace {
+template <class Stream>
+void launch_ple_tail_storage(const PleTailArgsT<Stream>& args, const amdmath::Tables& tables, cudaStream_t stream) {
     if (!args.rows) return;
     ple_rows_gate_norm_kernel<<<dim3(kHc, args.rows), kTailThreads, 0, stream>>>(args, tables);
     check(cudaGetLastError(), "PLE gate/norm launch");
     const unsigned blocks = (kExpanded + kTailThreads - 1U) / kTailThreads;
     ple_rows_conv_residual_kernel<<<dim3(blocks, args.rows), kTailThreads, 0, stream>>>(args, tables);
     check(cudaGetLastError(), "PLE convolution launch");
-    ple_rows_conv_state_kernel<<<blocks, kTailThreads, 0, stream>>>(args);
+    // The persistent history has the same BF16 layout and rounding for both residual widths.
+    PleTailArgs history{};
+    history.keys = args.keys;
+    history.key_stride = args.key_stride;
+    history.conv_state = args.conv_state;
+    history.conv_state_slot = args.conv_state_slot;
+    history.rows = args.rows;
+    ple_rows_conv_state_kernel<<<blocks, kTailThreads, 0, stream>>>(history);
     check(cudaGetLastError(), "PLE convolution state launch");
+}
+}  // namespace
+
+void launch_ple_tail(const PleTailArgs& args, const amdmath::Tables& tables, cudaStream_t stream) {
+    launch_ple_tail_storage(args, tables, stream);
+}
+void launch_ple_tail(const PleTailF32Args& args, const amdmath::Tables& tables, cudaStream_t stream) {
+    launch_ple_tail_storage(args, tables, stream);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

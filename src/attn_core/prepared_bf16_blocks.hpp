@@ -21,7 +21,7 @@ __host__ __device__ PreparedBf16Args bind_prepared_block(PreparedBf16Args image,
 
 template <class Policy, bool Indirect>
 __global__ __launch_bounds__(Policy::Shape::threads) __attribute__((amdgpu_waves_per_eu(waves_per_eu<Policy>())))
-void flash_prepared_blocks(PreparedBf16Args image, attn::lanes::LaneBlock block, unsigned tiles,
+void flash_prepared_blocks(PreparedBf16Args image, attn::lanes::BlockLaneBlock block, unsigned tiles,
                            attn::lanes::DeviceLanePositions positions, attn::lanes::DeviceLaneCaches caches) {
     const auto lane = blockIdx.x / tiles;
     const auto index = block.first_row + lane;
@@ -45,9 +45,10 @@ hipError_t launch_prepared_bf16_blocks(PreparedBf16Args image, std::span<const a
     }
     constexpr auto per_block = positions_per_block<Policy>();
     const unsigned tiles = (image.rows + per_block - 1U) / per_block;
-    const auto launches = attn::lanes::launch_count(lanes.size());
+    constexpr auto band = attn::lanes::kMaxPreparedBf16BlockLanes;  // the block family's lane band
+    const auto launches = attn::lanes::launch_count(lanes.size(), band);
     for (unsigned i = 0; i < launches; ++i) {
-        const auto block = attn::lanes::make_block(lanes, i);
+        const auto block = attn::lanes::make_block<band>(lanes, i);
         const auto grid = dim3(tiles * block.count, image.kv_heads);
         const auto threads = dim3(Policy::Shape::threads);
         if (caches.directory) {

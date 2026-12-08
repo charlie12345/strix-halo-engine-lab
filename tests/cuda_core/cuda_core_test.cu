@@ -996,8 +996,8 @@ int test_gdn() {
         auto* dpar = devz<std::uint32_t>(1);
         for (std::uint32_t r = 0; r < R; r += chunk) {
             const std::uint32_t n = std::min(chunk, R - r);
-            cc::GdnWindow w{draw + r * C, dqc + r * C, dar + r * hv, dbr + r * hv};
-            if (cc::gdn_window(d, L, {dcs, dst}, w, dz + r * hv * 128, dout + r * hv * 128, n, 1e-6f, dpar, nullptr) != cudaSuccess) std::printf("gdn launch fail\n");
+            cc::GdnRowSpan w{draw + r * C, dqc + r * C, dar + r * hv, dbr + r * hv};
+            if (cc::gdn_row_span(d, L, {dcs, dst}, w, dz + r * hv * 128, dout + r * hv * 128, n, 1e-6f, dpar, nullptr) != cudaSuccess) std::printf("gdn launch fail\n");
             cc::GdnCommitLayer cl{L, {dcs, dst}, w};
             if (cc::gdn_commit(d, &cl, 1, n, n, dpar, nullptr) != cudaSuccess) std::printf("gdn commit fail\n");
         }
@@ -1017,7 +1017,7 @@ int test_gdn() {
         std::copy(s0.begin(), s0.end(), two.begin());
         auto *draw = dev(qkv), *dqc = devz<float>(R * C), *dout = devz<float>(R * hv * 128), *dst = dev(two), *dcs = dev(cs0);
         auto* dpar = devz<std::uint32_t>(1);
-        cc::GdnWindow w{draw, dqc, dar, dbr};
+        cc::GdnRowSpan w{draw, dqc, dar, dbr};
         CK(cc::gdn_prefill_layer(d, L, {dcs, dst}, w, dz, dout, R, 1e-6f, dpar, nullptr));
         CK(cc::gdn_prefill_flip(dpar, nullptr));
         std::uint32_t par = 0;
@@ -1108,13 +1108,13 @@ int test_conv_row_batch() {
         auto *draw = dev(qkv), *dqc = devz<float>(R * C), *dout = devz<float>(R * hv * 128), *dst = dev(two), *dcs = dev(cs0);
         auto* dpar = devz<std::uint32_t>(1);
         if (chunk == 0) {
-            cc::GdnWindow w{draw, dqc, dar, dbr};
+            cc::GdnRowSpan w{draw, dqc, dar, dbr};
             CK(cc::gdn_prefill_layer(d, L, {dcs, dst}, w, dz, dout, R, 1e-6f, dpar, nullptr));
         } else {
             for (std::uint32_t r = 0; r < R; r += chunk) {
                 const std::uint32_t n = std::min(chunk, R - r);
-                cc::GdnWindow w{draw + r * C, dqc + r * C, dar + r * hv, dbr + r * hv};
-                CK(cc::gdn_window(d, L, {dcs, dst}, w, dz + r * hv * 128, dout + r * hv * 128, n, 1e-6f, dpar, nullptr));
+                cc::GdnRowSpan w{draw + r * C, dqc + r * C, dar + r * hv, dbr + r * hv};
+                CK(cc::gdn_row_span(d, L, {dcs, dst}, w, dz + r * hv * 128, dout + r * hv * 128, n, 1e-6f, dpar, nullptr));
                 cc::GdnCommitLayer cl{L, {dcs, dst}, w};
                 CK(cc::gdn_commit(d, &cl, 1, n, n, dpar, nullptr));
             }
@@ -1151,12 +1151,12 @@ int test_conv_row_batch() {
         auto *dpqc = devz<float>(PR * PC), *dpout = devz<float>(PR * ph * 128);
         auto* dpp = devz<std::uint32_t>(1);
         cc::GdnLayer PL{dw, dpa, dpdt, dpng};
-        cc::GdnWindow pwin{dpraw, dpqc, dpar_, dpbr};
+        cc::GdnRowSpan pwin{dpraw, dpqc, dpar_, dpbr};
         // synchronised per window: no early-launched predecessor, so a conv_pre_kernel duration is its own execution
         // (under PDL a block waiting in griddepcontrol.wait would be counted as kernel time)
         for (std::uint32_t rows : {8u, 16u})
             for (int it = 0; it < 40; ++it) {
-                CK(cc::gdn_window(P, PL, {dpcs, dpst}, pwin, dpz, dpout, rows, 1e-6f, dpp, nullptr));
+                CK(cc::gdn_row_span(P, PL, {dpcs, dpst}, pwin, dpz, dpout, rows, 1e-6f, dpp, nullptr));
                 CK(cudaDeviceSynchronize());
             }
         for (void* p : {static_cast<void*>(dw), static_cast<void*>(dpa), static_cast<void*>(dpdt), static_cast<void*>(dpng),

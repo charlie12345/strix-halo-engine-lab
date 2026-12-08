@@ -1,5 +1,6 @@
 #include "strix/known_prompt_chunks.hpp"
 #include "strix/known_prefill_limits.hpp"
+#include "strix/levers.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -388,7 +389,7 @@ int main() {
         strix::KnownPromptChunkCursor cursor(request,main_blocks,serial);
         cursor.set_tail_backend(tail_blocks);
         while(cursor.advance()) {}
-        const bool headless=[]{const char* v=std::getenv("STRIX_PREFILL_HEADLESS");return !v||v[0]!='0';}();
+        const bool headless=[]{const char* v=::strix::levers::raw("STRIX_PREFILL_HEADLESS");return !v||v[0]!='0';}();
         const std::vector<std::pair<char,std::uint64_t>> expected{{headless?'S':'H',0},{headless?'s':'h',32}};
         expect(trace==expected && serial.serials==7U && cursor.progress().windows_executed==2U &&
             cursor.progress().tail_windows==1U && cursor.progress().serial_tail_steps==7U,

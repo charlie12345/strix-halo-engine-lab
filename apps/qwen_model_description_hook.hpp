@@ -2,6 +2,7 @@
 
 #include "strix/env_flags.hpp"
 #include "strix/qwen_model_description.hpp"
+#include "strix/levers.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -12,12 +13,12 @@
 namespace strix::qwen_description {
 
 inline void refuse_unless_described(const strix::ModelContract& baked, const strix::gguf::FileInfo& info) {
-    if (const char* check = std::getenv("STRIX_QWEN_MODEL_DESCRIPTION_CHECK"); check && std::string_view(check) == "0")
+    if (const char* check = ::strix::levers::raw("STRIX_QWEN_MODEL_DESCRIPTION_CHECK"); check && std::string_view(check) == "0")
         return;
     try {
         // The returned keys describe coverage; mismatches are reported by exception.
         (void)assert_gguf_matches(baked, info);
-        if (const char* path = std::getenv("STRIX_QWEN_MODEL_DESCRIPTION"))
+        if (const char* path = ::strix::levers::raw("STRIX_QWEN_MODEL_DESCRIPTION"))
             assert_matches(baked, model_description::load(path));
     } catch (const std::exception& error) {
         std::string mismatches = error.what();

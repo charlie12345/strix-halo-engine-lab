@@ -3,6 +3,9 @@
 // model's symbols (a synthetic table with global, every-block, per-class and per-layer entries), and reports unclaimed,
 // missing, mis-shaped and mis-typed tensors. A family's own table is tested with its adapter.
 #include "gguf_test_builder.hpp"
+#include "strix/qwen/q8_planes4.hpp"
+#include "strix/weight/admission.hpp"
+#include "strix/weight/registry.hpp"
 
 #include <exception>
 
@@ -84,6 +87,66 @@ Builder synthetic_pack(const tm::Model& model) {
     return b;
 }
 
+void planes4_admission() {
+    Builder b;
+    b.str("general.architecture", "qwen4exp");
+    b.tensor("blk.0.attn_qkv.weight", {64, 5}, gguf::type_strix_q8_0_planes4, 340);
+    b.tensor("blk.0.ssm_out.weight", {64, 5}, 8, 340);
+    auto bytes = b.build();
+    auto info = parse(bytes);
+    const auto offset = info.tensors.front().absolute_offset;
+    check(info.tensors.front().byte_size == 340U, "planes4 wire extent");
+    using namespace strix::weight;
+    std::vector<std::uint8_t> native(340), scratch(272);
+    for (std::size_t p = 0; p < native.size(); p += 34U) {
+        native[p + 1U] = 0x3cU;  // 1.0, with distinguishable codes in every row.
+        for (std::size_t lane = 0; lane < 32U; ++lane)
+            native[p + 2U + lane] = static_cast<std::uint8_t>(p + lane);
+    }
+    auto packed = native;
+    using namespace strix::q8_decode;
+    repack_in_place(Matrix::from_shape(64, 5), packed, scratch, Layout::planes4);
+    std::memcpy(bytes.data() + offset, packed.data(), packed.size());
+    const auto source = memory_source(std::as_bytes(std::span(bytes)));
+    check(strix::qwen::q8_planes4::admit(info) == 1, "only labeled Qwen GDN matrix prepared");
+    check(info.tensors[0].ggml_type == 8U && info.tensors[0].source_q8_layout == Layout::planes4 &&
+          info.tensors[1].source_q8_layout == Layout::native, "logical type and wire organization kept separate");
+    TensorIndex indexed;
+    check(bool(index_gguf(info, source, indexed)), "index retains the original wire type");
+    check(indexed.tensors.size() == 2 && indexed.tensors[0].wire_type == gguf::type_strix_q8_0_planes4, "wire class");
+    WeightMap map;
+    check(!bind_qwen(indexed, map), "backend without preparation rejects planes4");
+    check(bool(bind_qwen(indexed, map, true)), "planes4 admitted by preparation owner");
+    check(map.size() == 2, "both GDN projections admitted");
+    if (map.size() == 2) {
+        const auto& weight = map[0].weight;
+        const auto* format = find_format(builtin_registry(), weight.storage);
+        check(format && format->semantic_decode_supported, "planes4 has a shared semantic decoder");
+        if (format) {
+            std::vector<float> result(5 * 64);
+            DecodeBuffer out{std::as_writable_bytes(std::span(result)), 0};
+            check(bool(format->decode_reference(weight, {0, result.size(), {}, Scalar::f32}, out)),
+                  "planes4 reference decode");
+            bool equal = true;
+            for (std::size_t i = 0; i < result.size(); ++i)
+                equal = equal && result[i] == static_cast<float>(static_cast<std::int8_t>(native[i / 32U * 34U + 2U + i % 32U]));
+            check(equal, "planes4 values and short final row group");
+        }
+    }
+
+    b.tensors[0].name = "blk.0.attn_output.weight";
+    auto wrong_role = parse(b.build());
+    bool rejected = false;
+    try { (void)strix::qwen::q8_planes4::admit(wrong_role); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    check(rejected, "unrelated tensor with planes4 label rejected");
+    b.tensors[0].dims = {64, 5, 1};
+    rejected = false;
+    try { (void)parse(b.build()); }
+    catch (const std::exception&) { rejected = true; }
+    check(rejected, "non-matrix planes4 rejected");
+}
+
 void synthetic_map() {
     const auto model = synthetic_model();
     check(model.resolve(tm::Sym::experts, 1) == 4 && model.resolve(tm::Sym::experts, 2) == 5, "per-layer symbol");
@@ -129,6 +192,7 @@ void synthetic_map() {
 int main() {
     try {
         type43_by_file();
+        planes4_admission();
         synthetic_map();
     } catch (const std::exception& e) {
         std::printf("FAIL exception: %s\n", e.what());

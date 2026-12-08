@@ -1,12 +1,17 @@
 #pragma once
 
 #include "attn_core/masks.hpp"
+#include "strix/attn/prepared_lanes.hpp"
 #include "strix/spec/dflash/dflash_drafter.hpp"
+#include "strix/spec/lane/block_batch.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <span>
 #include <stdexcept>
+#include <vector>
 
 namespace strix::spec::dflash {
 
@@ -16,12 +21,16 @@ public:
     static constexpr unsigned head_dim = 128U;
     static constexpr unsigned group = 4U;
     static constexpr unsigned max_context_chunk = 256U;
+    // Lanes per launch of the block K/V store and flash, and slices per tap launch (TapBlock::capacity).
+    static constexpr unsigned lane_band = attn::lanes::kMaxPreparedBf16BlockLanes;
 
+    // `context_rows` (0 = the incumbent max_context_chunk) widens the context pass up to the target's dense rows
+    // (profile::drafter::context_rows: FAST / TURBO, explicit). The context workspaces are sized from the result.
     ResidentPlan(const Config& c, unsigned head_vocab, unsigned dense_rows, unsigned candidate_limit,
-                 bool query_window)
+                 bool query_window, unsigned context_rows = 0U)
         : block(c.block), window(c.window), row_window(query_window || c.window == 1U) {
         constexpr auto max = std::numeric_limits<unsigned>::max();
-        context_chunk = std::min(max_context_chunk, dense_rows);
+        context_chunk = std::min(std::max(max_context_chunk, context_rows), dense_rows);
         if (block < 2U || block > dense_rows || window == 0U || window > max - block ||
             c.head_dim != head_dim || c.kv_heads == 0U || c.heads % group != 0U || c.heads / group != c.kv_heads ||
             c.heads > max / head_dim || c.heads > max / std::max(block, context_chunk) || c.embed_scale != 1.0F)
@@ -57,6 +66,27 @@ public:
     }
 
     const unsigned block, window;
+    // Block K/V store + flash launches of one drafter layer over `lanes` lanes (device_ops::attend_blocks).
+    [[nodiscard]] static constexpr unsigned attention_launches(std::size_t lanes) noexcept {
+        return 2U * attn::lanes::launch_count(lanes, lane_band);
+    }
+
+    // One context projection pass of a round: packed rows and the tap launches each per-layer store issues.
+    struct ContextPass {
+        unsigned rows = 0U, slices = 0U, tap_launches = 0U;
+    };
+    // The passes the lanes' newly committed tap ranges take (for_each_tap_batch with `capacity`, the effective
+    // context chunk; 0 = context_chunk), each split into tap launches of lane_band slices.
+    [[nodiscard]] std::vector<ContextPass> context_passes(std::span<const LaneTapRange> ranges,
+                                                          unsigned capacity = 0U) const {
+        std::vector<ContextPass> passes;
+        for_each_tap_batch(ranges, capacity ? capacity : context_chunk, [&](auto slices, unsigned rows) {
+            const auto count = static_cast<unsigned>(slices.size());
+            passes.push_back({rows, count, attn::lanes::launch_count(count, lane_band)});
+        });
+        return passes;
+    }
+
     const bool row_window;
     unsigned query_width, kv_width, delta_width, top_k, context_chunk;
 };

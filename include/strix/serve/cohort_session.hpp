@@ -36,6 +36,8 @@ struct CohortSessionHooks {
     // is published: the owner adds what only it knows, e.g. the constraint verdict of a selection it built in
     // prepare (stats.constraint), or engine receipts (stats.engine_extra). Unset: the shared stats are published.
     std::function<void(const GenerationJob&, const CohortResult&, GenerationStats&)> annotate;
+    // A request refused after prepare ran (it never reaches annotate): the owner drops what prepare stored for it.
+    std::function<void(std::uint64_t)> withdraw;
     // Shared KV home (serve/cohort_lane_store.hpp): retained prompt prefixes, progress checkpoints and complete-turn
     // snapshots in the session layer's store, through the backend's lane state. identity unknown (the default) = off:
     // the backend's own restore / capture, as before. A backend without lane state refuses a known identity.
@@ -66,6 +68,9 @@ struct CohortSessionHooks {
     bool thinking_budget = false;
     bool logprobs = false;
     bool logit_transforms = false;
+    // Image jobs (GenerationJob::embeds): the owner resolves the job's table itself in prepare (its request fields and
+    // engine state); the session advertises Capabilities::embed_rows and admits the table. Default false: refused.
+    bool embed_rows = false;
 };
 
 [[nodiscard]] Json cohort_timeline_json(const CohortTimelineEvent&);
@@ -96,6 +101,7 @@ private:
         return hooks;
     }
     session::Capabilities caps() const override;
+    void bind_embeds(session::KvHandle&, std::shared_ptr<const session::EmbedTable> table) override;
     profile::ExecutionReceipt receipt() const override { return {}; }
     void prefill(std::span<const std::uint32_t>, session::KvHandle&) override;
     session::StepResult decode(session::KvHandle&, const session::SamplerState&) override;

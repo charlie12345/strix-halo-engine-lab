@@ -13,6 +13,7 @@ namespace strix::spec {
 struct MtpDecodePolicy {
     std::optional<float> confidence_cut;
     std::uint32_t proposal_vocabulary_rows = 0;
+    bool proposal_q4_0 = false;
     bool group_by_depth = false;
     bool require_width_identity = false;
 };
@@ -22,7 +23,10 @@ struct MtpDecodePolicy {
 [[nodiscard]] MtpDecodePolicy mtp_decode_policy(std::string_view declaration, std::string_view device,
     std::uint32_t lanes, bool greedy, bool requested);
 
-// Built-in model binding used by the Flash native CLI and server.
+// The built-in declaration for the loaded model, or empty for an unbound model.
+[[nodiscard]] std::string_view mtp_decode_declaration(std::string_view model) noexcept;
+
+// Compatibility for callers that explicitly bind the Flash Next declaration.
 [[nodiscard]] MtpDecodePolicy flash_mtp_decode_policy(std::string_view device, std::uint32_t lanes,
     bool greedy, bool requested);
 

@@ -14,6 +14,20 @@ __device__ __forceinline__ float rotate_half(float x, float partner, float cosin
     return add ? __fadd_rn(a, b) : __fsub_rn(a, b);
 }
 
+// Store both elements from the original pair. Split-half and adjacent layouts
+// supply the element addresses.
+__device__ __forceinline__ void rotate_pair(float& lower, float& upper, float cosine, float sine) {
+    const float x = lower, y = upper;
+    lower = rotate_half(x, y, cosine, sine, false);
+    upper = rotate_half(y, x, cosine, sine, true);
+}
+
+// For rows whose rotary contract rounds the cosine product before an FMA.
+template <bool Upper>
+__device__ __forceinline__ float rotate_half_fma(float x, float partner, float cosine, float sine) {
+    return __fmaf_rn(Upper ? partner : -partner, sine, __fmul_rn(x, cosine));
+}
+
 }  // namespace strix::cuda::core::row_math
 
 // Keep the exact operand evaluation at each call site. An inline function

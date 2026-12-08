@@ -61,6 +61,18 @@ experts = 256
 top_k = 8
 norm_topk_probability = true
 
+# W4A4 expert activation recipe (strix/lowprec/a4_policy.hpp, contract moe-a4-policy-v1): [gate_up, down] pairs.
+# A FAST candidate until its gate v2 receipt (wave4 TICKET); EXACT never reads it. a8_layers keep the A8 class.
+[moe.a4_policy]
+rotation = [128, 128]
+group = [32, 32]
+weight = "mse_clip"
+smooth_gate_up = "off"
+smooth_down = "off"
+smooth_alpha = 0.5
+a8_layers = ["0:all", "39:all"]
+evidence = "tools/a4_quality/README.md"
+
 [ple]
 layer_1based = 2
 embed_dim = 2048
@@ -106,7 +118,34 @@ kind = "model"
 arms = ["mtp", "lookup"]
 weights = "q8_0"
 
-# No qualified row binds this contract: every preset resolves the native (EXACT-equivalent) column until gate v2.
+# Greedy gfx115x proposal policy for FAST and TURBO.
+[drafter.decode.solo]
+device = "gfx115?"
+confidence_cut = 0.75
+proposal_vocabulary_rows = 32768
+proposal_quant = "q4_0"
+group_by_depth = true
+require_width_identity = true
+
+[drafter.decode.shared]
+device = "gfx115?"
+confidence_cut = 0.80
+proposal_vocabulary_rows = 32768
+proposal_quant = "q4_0"
+group_by_depth = true
+require_width_identity = true
+
+# FAST gate v2 receipt for the explicit STRIX_QWEN_LEVER_CAPABILITY=fast column. Column: A8 routed gate/up +
+# grouped Q5_1 down and split-K HC decode (Mode::fast), FP16 eight-head prefill
+# attention, capability prompt FP16 program. Gate (tools/strix-gate/README.md "FAST gate v2", class rule): HIP gfx1151,
+# qwen4-35b-a3b-q4_k.gguf, heldout/v1 documents, L2048 + 120 forced held-out rows, route replay + free run (3 free null
+# seeds), 32 cases / 3,840 rows (chat, code, prose-en 840 each; prose-es 1,320 after its declared extension to all 11
+# parents): replay KL 0.00020, top-1 0.9924, dNLL +0.00014; free KL 0.0123, dNLL +0.0005, route flips 1.14 x null.
+# IU4 decode (STRIX_QWEN_DECODE_IU4) is NOT in the column: it fails the same gate (replay KL 0.044, dNLL +0.033).
+[gates]
+fast_v2 = "k-gatev2-q4k-l2048-r120-v1"
+
+# Presets: the native column remains the default. The explicit capability switch selects the gated column.
 [presets]
 default = "exact"
 native_kv = "bf16"
@@ -127,7 +166,7 @@ levers = "fast"
 # model_pack. UD+5 (qwen4-35b-a3b-udplus-q5ple.gguf, qwen4-udplus-q5ple-v1) stays an explicit TURBO-class file.
 # docs/optimizations.json has both entries.
 [presets.turbo]
-levers = "fast"
+levers = "turbo"
 
 [presets.turbo.hip]
 model_file = "qwen4fix4-g5.gguf"
@@ -141,6 +180,14 @@ fallback = "single"
 [multi_device.forms.replica]
 ranks = 2
 objective = "throughput"
+
+# Explicit experimental placement exposed for inspection pending the native adapter.
+[multi_device.forms.hybrid_ep_tp]
+ranks = 2
+components = ["moe"]
+expert_partition = "expert_ids"
+expert_schedule = "route-balanced"
+wire = "reference"
 
 [multi_device.regimes.concurrent]
 phase = "request"
@@ -157,5 +204,42 @@ STRIX_PAIR_STAGE_MAP = "forms.layers.cut"
 STRIX_QWEN_PF_PIPE_CHUNK = "forms.layers.window_rows"
 STRIX_QWEN_PAIR_CHUNK_POLICY = "forms.layers.window_rows"
 
+# Image tower (config.json vision_config of Qwen/Qwen4-35B-A3B @ c06f0c19). The tower runs on the shared vision core
+# (src/qwen/vision/qwen_vision.hpp: shared encoder, packed-cell merge projector, shared M-RoPE positions); the
+# projector file is a separate GGUF (clip.projector_type = qwen3vl_merger) whose geometry must equal these values.
+# Image rows take M-RoPE positions (t, h, w) with the [rope] sections; text-only prompts keep 1D positions.
+[vision]
+depth = 27
+hidden_size = 1152
+num_heads = 16
+intermediate_size = 4304
+hidden_act = "gelu_pytorch_tanh"
+patch_size = 16
+temporal_patch_size = 2
+spatial_merge_size = 2
+num_position_embeddings = 2304
+out_hidden_size = 2048
+projector_type = "qwen3vl_merger"
+image_token_id = 248056
+video_token_id = 248057
+vision_start_token_id = 248053
+vision_end_token_id = 248054
+
 [catalogue]
 engines = ["qwen", "qwen-rtx-moe"]
+
+[multi_device.partition]
+# Weight byte counts are derived from the selected tensor table.
+layers = 40
+width = 2048
+mixer_units = 16
+dense_units = 1
+experts = 256
+top_k = 8
+vocab_units = 248320
+join_bytes_per_row = 8192
+seam_bytes_per_row = 20496
+join = "gather"
+expert_join = "slots"
+reduce_reference_world = 0
+drafter = true

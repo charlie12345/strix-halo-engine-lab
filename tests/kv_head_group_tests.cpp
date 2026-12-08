@@ -10,7 +10,11 @@
 
 namespace {
 using strix::attn_core::kv_head_group;
-constexpr int kUnset = -1;
+using strix::attn_core::relative_prefill_kv_group;
+// The default the prefill / cohort launchers pass for an unset switch (it was 12 in the prefill launcher, which sent
+// 16 / 2 models to the per-head kernels).
+constexpr int kUnset = strix::attn_core::kv_head_group_default;
+static_assert(kUnset == -1);
 
 void require(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error(message);
@@ -23,6 +27,19 @@ void expect(int requested, unsigned per_kv, unsigned want) {
 
 static_assert(kv_head_group(kUnset, 12U) == 12U);
 static_assert(kv_head_group(kUnset, 8U) == 8U);
+// Verify-window v2 score group: 12 at 24 / 2, 8 at Qwen4's 16 / 2, 0 where neither divides.
+static_assert(strix::attn_core::window_score_group(12U) == 12U);
+static_assert(strix::attn_core::window_score_group(24U) == 12U);
+static_assert(strix::attn_core::window_score_group(8U) == 8U);
+static_assert(strix::attn_core::window_score_group(16U) == 8U);
+static_assert(strix::attn_core::window_score_group(6U) == 0U);
+static_assert(strix::attn_core::window_score_group(4U) == 0U);
+static_assert(strix::attn_core::window_score_group(0U) == 0U);
+static_assert(relative_prefill_kv_group(false, true, 128U, 3U) == 1U);
+static_assert(relative_prefill_kv_group(true, true, 128U, 3U) == 3U);
+static_assert(relative_prefill_kv_group(true, false, 128U, 3U) == 1U);
+static_assert(relative_prefill_kv_group(true, true, 256U, 3U) == 1U);
+static_assert(relative_prefill_kv_group(true, true, 128U, 4U) == 1U);
 } // namespace
 
 int main() {

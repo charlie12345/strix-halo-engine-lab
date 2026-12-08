@@ -2646,12 +2646,19 @@ std::string Communicator::transport_name() const {
     return direct_ ? direct_->name() + " + control " + transport_->name() + "; routes " + route_text() : transport_->name();
 }
 
-void Communicator::cancel_pending(const std::string& reason) noexcept {
-    const std::lock_guard<std::mutex> cancel_lock(cancel_mutex_);  // concurrent callers reset progress_ / CRC workers once each in turn
+void Communicator::signal_cancel(const std::string& reason) noexcept {
+    const std::lock_guard<std::mutex> cancel_lock(cancel_mutex_);  // concurrent callers signal once each in turn
     if (terminal_.empty()) terminal_ = reason;
     cancel_.store(true, std::memory_order_release);
     if (pipeline_) pipeline_->fail();
+    // Phase 1 only wakes: no progress_ / CRC-worker reset and no write of started_, because a thread that is inside
+    // start_host() / finish() on this communicator still dereferences them. retire_cancelled() frees them after it joined.
     try { transport_->abort_pair({group_.link_rank(), pair::FailureReason::worker}, reason); } catch (...) {}
+}
+
+void Communicator::retire_cancelled() noexcept {
+    const std::lock_guard<std::mutex> cancel_lock(cancel_mutex_);
+    if (!cancel_.load(std::memory_order_acquire)) return;  // nothing was signalled: nothing to retire
     // Worker destruction joins even after a timeout/error. No host job may submit
     // another HIP operation against caller-owned events after this returns.
     progress_.reset();
@@ -2660,6 +2667,12 @@ void Communicator::cancel_pending(const std::string& reason) noexcept {
         pipeline_->crc_receive.reset();
     }
     started_ = pipeline_started_ = false;
+    retired_.store(true, std::memory_order_release);
+}
+
+void Communicator::cancel_pending(const std::string& reason) noexcept {
+    signal_cancel(reason);
+    retire_cancelled();
 }
 
 Communicator::~Communicator() {
@@ -2893,6 +2906,7 @@ bool Communicator::transfer(hipStream_t stream, bool sending, void* device, std:
 }
 
 void Communicator::start(hipStream_t stream, const void* local, std::size_t bytes, const Tag& tag) {
+    if (cancel_.load(std::memory_order_acquire)) throw std::runtime_error("dist exchange: the link was cancelled");
     if (!terminal_.empty()) throw std::runtime_error("dist exchange: the communicator stopped earlier: " + terminal_);
     if (started_ || direct_started_ || staged_ || staged_prepared_ || staged_receive_held_)
         throw std::logic_error("dist exchange: start() while a staged view or exchange is in flight");
@@ -3192,6 +3206,7 @@ void Communicator::wait_receive_reuse(std::chrono::steady_clock::time_point dead
 }
 
 void Communicator::start_host(hipStream_t stream, const void* local, std::size_t bytes) {
+    if (cancel_.load(std::memory_order_acquire)) throw std::runtime_error("dist exchange: the link was cancelled");
     drain_tail();
     // Views (ready: staged_started_, fused: staged_) hand the receive buffer itself to the consumer, so their CRCs are
     // deferred: the TX CRC runs while the bytes are on the wire and travels in the next trailer, the RX CRC runs after

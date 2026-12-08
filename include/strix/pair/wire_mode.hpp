@@ -10,6 +10,13 @@
 // exchanges its PairAdmission record (protocol, pipelined prefix, prompt rows, rank-local status) before any rank-local
 // refusal or solo exit, so a refusal on one rank fails both ranks at once instead of leaving the peer at a connect deadline.
 //
+// Device transfer mode: a routed seam piece (a device link above its eager size) is moved one way (the sender posts no
+// receive, the receiver no transmit) or by the symmetric exchange (a scratch payload in the unused direction). A rank that
+// sends one way against a peer that exchanges symmetrically stalls inside the piece until the link deadline, so the mode
+// is part of the agreement and the link uses the AGREED mode, never its local switch. Rule (deterministic, same on both
+// ranks): equal -> that mode; one_way against symmetric -> symmetric (one-way only if BOTH ranks allow it); host_only
+// against a device route -> refusal naming both values (the ranks would route a piece differently).
+//
 // SerialAbort: the pipe workers, their destructors and a mux reader may each abort the same link concurrently; the link's
 // cancellation (for example dist::Communicator::cancel_pending) mutates shared state. The adapter serializes callers and
 // forwards only the first abort; later callers return after the first teardown completed.
@@ -27,18 +34,30 @@
 namespace strix::pair {
 
 enum class WireForm : std::uint64_t { two_stage = 1, interleaved = 2 };
+enum class TransferMode : std::uint64_t { host_only = 0, one_way = 1, symmetric = 2 };
+
+inline const char* transfer_mode_name(std::uint64_t mode) noexcept {
+    switch (mode) {
+    case 0U: return "host-only";
+    case 1U: return "one-way";
+    case 2U: return "symmetric";
+    default: return "unknown";
+    }
+}
 
 struct WireMode {
-    static constexpr std::uint64_t kMagic = 0x31574d5052495453ULL;  // descriptor tag (version 1)
-    static constexpr std::size_t kWords = 6;
+    static constexpr std::uint64_t kMagic = 0x32574d5052495453ULL;  // descriptor tag (version 2: transfer mode word)
+    static constexpr std::size_t kWords = 7;
     WireForm form = WireForm::two_stage;
     std::uint64_t map_fnv = 0;       // the interleaved StageMap::fnv(); 0 for the two-stage form
     std::uint64_t frames = 0;        // seam frames of the agreed prompt plan
     bool fixed_tiles = false;        // the fixed-tile hello (agree_prefill) follows
     bool handoff = false;            // post-prefill protocol: decode state handoff (true) or prefill-only exit (false)
+    TransferMode transfer = TransferMode::host_only;  // this rank's device transfer mode; reconciled, not compared
 
     std::array<std::uint64_t, kWords> words() const noexcept {
-        return {kMagic, static_cast<std::uint64_t>(form), map_fnv, frames, fixed_tiles ? 1ULL : 0ULL, handoff ? 1ULL : 0ULL};
+        return {kMagic, static_cast<std::uint64_t>(form), map_fnv, frames, fixed_tiles ? 1ULL : 0ULL, handoff ? 1ULL : 0ULL,
+                static_cast<std::uint64_t>(transfer)};
     }
 };
 
@@ -85,7 +104,7 @@ struct PairAdmission {
     std::uint64_t detail = 0;        // diagnostic value of a refusal (the offending rows or tile); not compared
 
     std::array<std::uint64_t, kWords> words() const noexcept {
-        return {kMagic, handoff ? 1ULL : 0ULL, prefix, prompt, static_cast<std::uint64_t>(status), detail};
+        return {kMagic, handoff ? 1ULL : 0ULL, prefix, prompt, static_cast<std::uint64_t>(status), detail, 0ULL};
     }
     bool solo() const noexcept { return handoff && prefix == 0U && status == PairStatus::ok; }
 };
@@ -107,20 +126,35 @@ inline std::string wire_mode_mismatch(const WireMode& mine, std::span<const std:
     const auto own = mine.words();
     static constexpr std::array<const char*, WireMode::kWords> names{"descriptor tag", "pipe form (1 two-stage, 2 interleaved)",
         "stage map", "frame count", "fixed-tile contract", "post-prefill protocol (1 state handoff, 0 prefill-only)"};
-    for (std::size_t i = 0; i < WireMode::kWords; ++i)
+    for (std::size_t i = 0; i + 1U < WireMode::kWords; ++i)  // the last word (transfer mode) is reconciled below
         if (own[i] != peer[i])
             return std::string("pair prefill wire mode differs between the ranks: ") + names[i] + " " +
                 std::to_string(own[i]) + " here, " + std::to_string(peer[i]) + " on the peer";
+    const auto mode = [](std::uint64_t value) { return std::string(transfer_mode_name(value)) + " (" + std::to_string(value) + ")"; };
+    if (peer[6] > static_cast<std::uint64_t>(TransferMode::symmetric))
+        return "pair prefill device transfer mode of the peer is unknown: " + mode(peer[6]);
+    if ((own[6] == 0U) != (peer[6] == 0U))
+        return "pair prefill device transfer routes differ between the ranks (one rank has a device route, the other is host-only): " +
+            mode(own[6]) + " here, " + mode(peer[6]) + " on the peer";
     return {};
 }
 
+// The transfer mode both ranks use after a successful agreement: one-way only when both ranks allow it.
+inline TransferMode agreed_transfer_mode(TransferMode mine, std::uint64_t peer) noexcept {
+    if (mine == TransferMode::host_only) return TransferMode::host_only;
+    return mine == TransferMode::one_way && peer == static_cast<std::uint64_t>(TransferMode::one_way) ? TransferMode::one_way
+                                                                                                      : TransferMode::symmetric;
+}
+
 // exchange(out_bytes, in_bytes): one symmetric control exchange on the link (both ranks send and receive kWords words).
+// Returns the agreed device transfer mode (agreed_transfer_mode); the caller hands it to its link before any worker starts.
 template <class Exchange>
-void agree_wire_mode(const WireMode& mine, Exchange&& exchange) {
+TransferMode agree_wire_mode(const WireMode& mine, Exchange&& exchange) {
     const auto own = mine.words();
     std::array<std::uint64_t, WireMode::kWords> peer{};
     exchange(std::as_bytes(std::span(own)), std::as_writable_bytes(std::span(peer)));
     if (auto why = wire_mode_mismatch(mine, peer); !why.empty()) throw std::runtime_error(std::move(why));
+    return agreed_transfer_mode(mine.transfer, peer[6]);
 }
 
 // Empty when both ranks admitted the same pipeline, else the named failure, in this order: the peer is at another

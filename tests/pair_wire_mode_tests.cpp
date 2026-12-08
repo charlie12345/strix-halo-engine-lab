@@ -37,6 +37,22 @@ struct ControlPair {
     }
 };
 
+// The agreed transfer mode of each rank (255 when that rank threw).
+std::array<std::uint64_t, 2> agreed_modes(strix::pair::TransferMode m0, strix::pair::TransferMode m1, bool* hung) {
+    ControlPair link;
+    std::array<std::uint64_t, 2> got{255U, 255U};
+    std::array<std::string, 2> what;
+    strix::pair::WireMode a{strix::pair::WireForm::two_stage, 0U, 4U, false, false, m0}, b = a;
+    b.transfer = m1;
+    std::thread peer([&] {
+        try { got[1] = static_cast<std::uint64_t>(strix::pair::agree_wire_mode(b, link.exchange(1U))); } catch (const std::exception& e) { what[1] = e.what(); }
+    });
+    try { got[0] = static_cast<std::uint64_t>(strix::pair::agree_wire_mode(a, link.exchange(0U))); } catch (const std::exception& e) { what[0] = e.what(); }
+    peer.join();
+    *hung = what[0] == "hang" || what[1] == "hang";
+    return got;
+}
+
 // Returns {rank 0 threw, rank 1 threw}; a hang throws "hang" on that rank and is reported as a failure.
 std::array<bool, 2> agree(const strix::pair::WireMode& r0, const strix::pair::WireMode& r1, bool* hung) {
     ControlPair link;
@@ -105,6 +121,28 @@ int main() {
         "the mismatch names the post-prefill protocol");
     r = agree(handoff, handoff, &hung);
     expect(!r[0] && !r[1] && !hung, "agreed handoff descriptors agree");
+
+    // Device transfer mode: a one-sided STRIX_PAIR_LINK_ONE_WAY=0 (either rank) agrees on symmetric for BOTH ranks; a
+    // device-route against a host-only rank is refused on both; equal modes are kept. Never a hang.
+    using strix::pair::TransferMode;
+    const auto sym = static_cast<std::uint64_t>(TransferMode::symmetric), one = static_cast<std::uint64_t>(TransferMode::one_way);
+    auto g = agreed_modes(TransferMode::one_way, TransferMode::symmetric, &hung);
+    expect(!hung && g[0] == sym && g[1] == sym, "rank 0 one-way, rank 1 symmetric: both agree on symmetric");
+    g = agreed_modes(TransferMode::symmetric, TransferMode::one_way, &hung);
+    expect(!hung && g[0] == sym && g[1] == sym, "rank 0 symmetric, rank 1 one-way: both agree on symmetric");
+    g = agreed_modes(TransferMode::one_way, TransferMode::one_way, &hung);
+    expect(!hung && g[0] == one && g[1] == one, "both one-way keeps one-way");
+    g = agreed_modes(TransferMode::symmetric, TransferMode::symmetric, &hung);
+    expect(!hung && g[0] == sym && g[1] == sym, "both symmetric keeps symmetric");
+    g = agreed_modes(TransferMode::host_only, TransferMode::host_only, &hung);
+    expect(!hung && g[0] == 0U && g[1] == 0U, "both host-only keeps host-only");
+    g = agreed_modes(TransferMode::one_way, TransferMode::host_only, &hung);
+    expect(!hung && g[0] == 255U && g[1] == 255U, "device route against host-only is refused on both ranks");
+    g = agreed_modes(TransferMode::host_only, TransferMode::symmetric, &hung);
+    expect(!hung && g[0] == 255U && g[1] == 255U, "host-only against a symmetric device route is refused on both ranks");
+    expect(strix::pair::wire_mode_mismatch(WireMode{WireForm::two_stage, 0U, 4U, false, false, TransferMode::one_way},
+               WireMode{WireForm::two_stage, 0U, 4U, false, false, TransferMode::host_only}.words())
+            .find("one-way (1) here, host-only (0) on the peer") != std::string::npos, "the refusal names both transfer modes");
 
     // Pipeline admission of a handoff pair, before the solo exit.
     using strix::pair::PairAdmission;

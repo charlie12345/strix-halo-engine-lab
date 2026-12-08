@@ -77,6 +77,13 @@ public:
     // Fatal teardown: stop and join host submission before caller events/buffers
     // can be retired. The communicator remains poisoned; caller must drain GPU work.
     void cancel_pending(const std::string& reason) noexcept;
+    // The two halves of cancel_pending for an owner whose worker thread may still be inside start() / finish():
+    // signal_cancel (phase 1, any thread, any time) poisons the exchange and wakes the transport and the waiters but
+    // frees nothing and writes no exchange state; start() / start_host() then refuse. retire_cancelled (phase 2) joins
+    // the progress worker and retires its storage, and only runs after that thread was joined.
+    void signal_cancel(const std::string& reason) noexcept;
+    void retire_cancelled() noexcept;
+    [[nodiscard]] bool cancel_retired() const noexcept { return retired_.load(std::memory_order_acquire); }
     // STRIX_DIST_ASYNC_START=1 or enable_async_start(): full-host chunked path only. Publish remote at start;
     // destination_last_use must already be recorded after its last reader. Records
     // source_free after all off-stream D2H: wait on it before overwriting local.
@@ -241,6 +248,7 @@ private:
     std::chrono::milliseconds wait_timeout_{120000};
     std::string terminal_;
     std::atomic<bool> cancel_{false};
+    std::atomic<bool> retired_{false};  // retire_cancelled() completed
     std::mutex cancel_mutex_;  // cancel_pending callers (pipe workers, destructors, mux readers) run one at a time
     std::atomic<int> phase_{0};
     std::atomic<std::uint64_t> phase_since_{0}, cmd_out_{0}, cmd_in_{0};

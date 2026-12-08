@@ -8,14 +8,16 @@
 // device part, the trailer for a host part), and no early receive is posted, so no scratch
 // payload ever travels in the unused direction. With device CRC the staging computes the seam CRC-32C on the device
 // at both ends (PipeStaging::route_device with device_checked()), so the piece is never copied to the host.
-//   STRIX_PAIR_LINK_ONE_WAY=0     the symmetric exchange (a full-size scratch payload in the unused direction);
-//                                 both ranks the same
+//   STRIX_PAIR_LINK_ONE_WAY=0     the symmetric exchange (a full-size scratch payload in the unused direction); this
+//                                 is only this rank's REQUEST: the ranks agree the mode at the wire-mode exchange
+//                                 (wire_mode.hpp: one-way only when both allow it) and the link uses the agreed mode
 //   STRIX_PAIR_LINK_DEVICE_CRC=0  host CRC of each piece on this rank (the sender copies it to the host, the
 //                                 receiver reads it back); the wire is the same, so the ranks may differ
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/dist/open_transport.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/pair/pipe.hpp"
+#include "strix/pair/wire_mode.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -57,7 +59,7 @@ public:
         std::fprintf(stderr, "%s transport routes: host-only (deployment link)\n", label_.c_str());
     }
     ~DeviceLink() {
-        if (comm_) (void)hipSetDevice(device_);
+        if (comm_) { (void)hipSetDevice(device_); comm_->retire_cancelled(); }
         if (stream_) (void)hipStreamSynchronize(stream_);
         comm_.reset();
         if (stream_) (void)hipStreamDestroy(stream_);
@@ -69,13 +71,26 @@ public:
     void receive(std::span<std::byte> data) { transport().receive(data); }
     // Use the host channel before a pipe starts consuming its control stream.
     void exchange_control(std::span<const std::byte> out, std::span<std::byte> in) { transport().exchange(out, in); }
-    void abort(const std::string& why) { if (comm_) comm_->cancel_pending(why); else host_->abort(why); }
+    // Phase 1 of cancellation: poison and wake only. The pipe worker may still be inside the communicator; the storage is
+    // retired by retire() after the pipe joined (finish() or the destructor).
+    void abort(const std::string& why) { if (comm_) comm_->signal_cancel(why); else host_->abort(why); }
+    // Phase 2: after every thread that used this link joined. Idempotent.
+    void retire() noexcept { if (comm_) comm_->retire_cancelled(); }
+    // This rank's transfer-mode request for the wire-mode agreement, and the agreed mode (set before any worker starts).
+    [[nodiscard]] TransferMode requested_transfer() const noexcept {
+        return !comm_ ? TransferMode::host_only : one_way_ ? TransferMode::one_way : TransferMode::symmetric;
+    }
+    void use_transfer(TransferMode agreed) {
+        if ((agreed == TransferMode::host_only) != !comm_) throw std::logic_error("pair link: agreed transfer mode does not match the route");
+        if (comm_) one_way_ = agreed == TransferMode::one_way;
+    }
     // Every byte of send() / receive() is checked below this link (dist::Transport::verifies_delivery, the usb4
     // integrity links): a pipe on it skips its own host piece CRC (PipeOptions::delivery_verified).
     [[nodiscard]] bool verifies_delivery() { return transport().verifies_delivery(); }
     // After the pipe joined: retires what the device route still holds and prints the link's byte receipt.
     void finish() {
         if (!comm_) return;
+        comm_->retire_cancelled();
         check(hipSetDevice(device_));
         check(hipStreamSynchronize(stream_));
         comm_->release_transport(nullptr);

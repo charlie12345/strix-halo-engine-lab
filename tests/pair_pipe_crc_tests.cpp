@@ -4,6 +4,7 @@
 #include "strix/pair/pipe.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -109,9 +110,58 @@ std::uint32_t host_crc(std::uint64_t chunk, std::size_t bytes) {
     return crc.value();
 }
 constexpr std::size_t header_bytes = sizeof(strix::pair::PipeHeader);
+
+// Two-phase link teardown (dist::Communicator::signal_cancel / retire_cancelled). A pipe stops by calling its abort
+// callback BEFORE joining its worker, and the worker may be inside the link (a host-routed piece in start_host()/finish()).
+// The callback therefore only signals; the link's storage is retired after the pipe joined. `Link` models the
+// communicator: `inside` is the worker standing in a link call, `freed` the retired progress state.
+struct FakeLink {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool signalled = false;
+    std::atomic<bool> inside{false}, freed{false};
+    std::atomic<int> used_after_free{0};
+    void signal() { std::lock_guard lock(mutex); signalled = true; cv.notify_all(); }
+    void retire() {
+        if (inside.load()) used_after_free.fetch_add(1);  // retiring while a thread is still in a link call
+        freed.store(true);
+    }
+    // A link call that blocks until the cancellation, then still touches the state it holds (progress_ in the real one).
+    void blocking_call() {
+        inside.store(true);
+        std::unique_lock lock(mutex);
+        cv.wait(lock, [&] { return signalled; });
+        lock.unlock();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));  // the wake-to-return window of the real wait
+        if (freed.load()) used_after_free.fetch_add(1);
+        inside.store(false);
+        throw std::runtime_error("link cancelled");
+    }
+};
+// retire_in_callback = true is the old order (the abort callback retires): the check must catch it.
+int teardown_violations(bool retire_in_callback) {
+    FakeLink link;
+    {
+        strix::pair::PipeOptions options;
+        options.validate = [](const strix::pair::PipeHeader&, std::uint64_t) { return std::size_t{0}; };
+        strix::pair::Pipe pipe(0U, 1U, [&link](std::span<const std::byte>) { link.blocking_call(); },
+            [](std::span<std::byte>) { throw std::runtime_error("unused receive"); },
+            [&] { link.signal(); if (retire_in_callback) link.retire(); }, options);
+        auto& frame = pipe.acquire(0U);
+        frame.header[0] = magic; frame.header[1] = 0U; frame.header[3] = 16U; frame.header[41] = 1U;
+        frame.resize(16U);
+        pipe.release(0U);
+        while (!link.inside.load()) std::this_thread::yield();  // the worker is inside the link call
+    }  // ~Pipe: abort callback (signal) -> join
+    require(!link.freed.load() || retire_in_callback, "the pipe teardown retired nothing before the owner did");
+    link.retire();  // phase 2: after the join
+    return link.used_after_free.load();
+}
 }  // namespace
 
 int main() {
+    require(teardown_violations(false) == 0, "signal, join, retire: no link state used after retirement");
+    require(teardown_violations(true) != 0, "control: retiring inside the abort callback is detected (the old order)");
     const std::size_t small = 4099;
     {  // Incumbent: both ranks check; the slot carries the host CRC.
         const auto r = run({false, false}, small, 3U);

@@ -1515,7 +1515,7 @@
 {"STRIX_QPF2K_WMMA_PIN", "flag", "on", "unclassified", "docs/measured-gains.es.md"},
 {"STRIX_QRTX_ALLOW_SYSMEM", "text", "site", "unclassified", "docs/models/qwen3.8/rtx-serve.md"},
 {"STRIX_QRTX_BLOCK_FIT", "text", "site", "profile", ""},
-{"STRIX_QRTX_COHORT", "text", "site", "unclassified", "docs/engine/speculative/mtp-native-cli.md"},
+{"STRIX_QRTX_COHORT", "text", "site", "unclassified", "docs/models/qwen3.8/rtx-serve.md"},
 {"STRIX_QRTX_COMMIT_ASYNC", "flag", "off", "exact", "docs/engine/cuda-backend.md"},
 {"STRIX_QRTX_CONTEXT_DRAFT", "text", "site", "unclassified", "docs/engine/cuda-backend.md"},
 {"STRIX_QRTX_COPY_ROWS", "text", "site", "unclassified", "docs/engine/cuda-backend.md"},

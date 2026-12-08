@@ -850,17 +850,20 @@ __device__ __forceinline__ void lean_pack(float* v, bool upper) {
     }
 }
 constexpr unsigned lm_head_lean_waves = 8;
-template <unsigned Rows, unsigned Cols, bool Greedy, bool Staged = true>
+// Halves > 1 (window_halves, strix/lm_head_rows_form.hpp): Halves windows of Rows rows are staged together and each
+// wave runs its vocabulary rows once per window, back to back, so the second window re-reads them from cache.
+template <unsigned Rows, unsigned Cols, bool Greedy, bool Staged = true, unsigned Halves = 1>
 __global__ __launch_bounds__(32U * lm_head_lean_waves)
 void lean_q8_lm_head_rows_kernel(LmHeadRowsViews views, const void* weights, std::uint32_t input_width,
     std::uint32_t output_width, LeanGreedy* partials, std::uint32_t partial_count) {
     constexpr unsigned groups = hip_greedy_rows_partial_logits / (lm_head_lean_waves * Cols);
     constexpr unsigned slots = (Rows * Cols + 3U) / 4U * 4U, regs = slots / 4U;
+    static_assert(Halves >= 1U && (!Greedy || Halves == 1U), "window halves write logits only");
     extern __shared__ uint4 staged[];
     __shared__ LeanGreedy best_lds[Greedy ? lm_head_lean_waves * slots : 1U];
     const auto words = input_width / 8U;
     if constexpr (Staged) {
-        for (auto i = static_cast<std::uint32_t>(threadIdx.x); i < Rows * words; i += 32U * lm_head_lean_waves)
+        for (auto i = static_cast<std::uint32_t>(threadIdx.x); i < Halves * Rows * words; i += 32U * lm_head_lean_waves)
             staged[i] = reinterpret_cast<const uint4*>(views.input[i / words])[i % words];
         __syncthreads();
     }
@@ -869,6 +872,8 @@ void lean_q8_lm_head_rows_kernel(LmHeadRowsViews views, const void* weights, std
     for (unsigned group = 0; group < groups; ++group) {
         const auto first = ((static_cast<std::uint32_t>(blockIdx.x) * groups + group) * lm_head_lean_waves + wave) * Cols;
         if (first >= output_width) break;
+        for (unsigned half = 0; half < Halves; ++half) {
+        const unsigned row0 = half * Rows;
         float partial[Cols][Rows][8]{};
         const Q8Block* blocks[Cols];
         std::uint64_t next_codes[Cols]{};
@@ -902,8 +907,8 @@ void lean_q8_lm_head_rows_kernel(LmHeadRowsViews views, const void* weights, std
             if (base + 256U < input_width) fetch(feature + 256U);
 #pragma unroll
             for (unsigned r = 0; r < Rows; ++r) {
-                const uint4 word = Staged ? staged[(r * input_width + feature) / 8U] :
-                    reinterpret_cast<const uint4*>(views.input[r])[feature / 8U];
+                const uint4 word = Staged ? staged[((row0 + r) * input_width + feature) / 8U] :
+                    reinterpret_cast<const uint4*>(views.input[row0 + r])[feature / 8U];
                 const std::uint32_t pair[4] = {word.x, word.y, word.z, word.w};
                 float act[8];
 #pragma unroll
@@ -948,11 +953,12 @@ void lean_q8_lm_head_rows_kernel(LmHeadRowsViews views, const void* weights, std
                 if (slot >= Rows * Cols) continue;
                 const auto row = first + slot / Rows;
                 if (row >= output_width) continue;
-                views.output[slot % Rows][row] = v[j];
+                views.output[row0 + slot % Rows][row] = v[j];
                 if constexpr (Greedy) {
                     best[j] = strix::argmax::choose(best[j], strix::argmax::load(v[j], row));
                 }
             }
+        }
         }
     }
     if constexpr (Greedy) {
@@ -1710,6 +1716,33 @@ void launch_lean_rows_cols(std::size_t rows, const LmHeadRowsViews& views, const
     default: launch_lean_lm_head_rows<8, Cols>(views, weights, h, v, partials, stream); break;
     }
 }
+// window_halves: one staged lean launch for two windows of eight rows (logits only); the staged copy uses the device's
+// per-block shared memory (strix/lm_head_rows_form.hpp), the caller checked it fits.
+void launch_lean_rows_halves(std::uint32_t cols, const LmHeadRowsViews& views, const void* weights, std::uint32_t h,
+    std::uint32_t v, hipStream_t stream) {
+    const auto lds = static_cast<std::uint32_t>(2U * lm_head_window_max_rows * h * 2U);
+    const auto blocks = (v + hip_greedy_rows_partial_logits - 1U) / hip_greedy_rows_partial_logits;
+    if (cols == 2U)
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(lean_q8_lm_head_rows_kernel<lm_head_window_max_rows, 2, false, true, 2>),
+            dim3(blocks), dim3(32U * lm_head_lean_waves), lds, stream, views, weights, h, v, nullptr, blocks);
+    else
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(lean_q8_lm_head_rows_kernel<lm_head_window_max_rows, 1, false, true, 2>),
+            dim3(blocks), dim3(32U * lm_head_lean_waves), lds, stream, views, weights, h, v, nullptr, blocks);
+}
+std::uint64_t lm_head_device_lds() {
+    static const std::uint64_t bytes = [] {
+        int device = 0, value = 0;
+        if (hipGetDevice(&device) != hipSuccess ||
+            hipDeviceGetAttribute(&value, hipDeviceAttributeMaxSharedMemoryPerBlock, device) != hipSuccess || value <= 0)
+            return std::uint64_t{0};
+        return static_cast<std::uint64_t>(value);
+    }();
+    return bytes;
+}
+bool lm_head_cohort_halves_enabled() {
+    static const bool on = ::strix::envcfg::flag("STRIX_LM_HEAD_COHORT_HALVES", false);
+    return on;
+}
 void launch_lean_rows(std::uint32_t cols, std::size_t rows, const LmHeadRowsViews& views, const void* weights,
     std::uint32_t h, std::uint32_t v, LeanGreedy* partials, hipStream_t stream) {
     if (cols == 2U) launch_lean_rows_cols<2>(rows, views, weights, h, v, partials, stream);
@@ -1807,8 +1840,16 @@ void lm_head_known_window_rows_launch(std::span<const ExecutionDispatchContext> 
         for (std::size_t first = 0; first < rows.size(); first += piece) {
             const auto n = static_cast<unsigned>(std::min<std::size_t>(piece, rows.size() - first));
             // A piece that cannot stage runs as staged lean window pieces (strix/lm_head_rows_form.hpp), same bits.
-            if (lm_head_rows_form(LmHeadRowsFormQuery{n, h, lm_head_rows_lds_limit, lm_head_window_max_rows, 16U, true,
-                    lm_head_rows_wide_mode() != 0, lm_head_cohort_window_pieces_enabled()}) == LmHeadRowsForm::window_pieces) {
+            const auto form = lm_head_rows_form(LmHeadRowsFormQuery{n, h, lm_head_rows_lds_limit, lm_head_window_max_rows, 16U,
+                true, lm_head_rows_wide_mode() != 0, lm_head_cohort_window_pieces_enabled(), lm_head_device_lds(),
+                lm_head_cohort_halves_enabled()});
+            if (form == LmHeadRowsForm::window_halves) {
+                // The columns the window pieces below would take (launch_lean_rows: two, else one).
+                const auto cols = config.rows_lean ? config.rows_lean : 2U;
+                launch_lean_rows_halves(cols == 2U ? 2U : 1U, p.piece(first, n), p.weights, h, v, stream);
+                continue;
+            }
+            if (form == LmHeadRowsForm::window_pieces) {
                 auto lean = config;
                 lean.rows_lean = config.rows_lean ? config.rows_lean : 2U;
                 for (std::size_t sub = 0; sub < n; sub += lm_head_window_max_rows) {

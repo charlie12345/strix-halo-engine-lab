@@ -12,11 +12,16 @@
 // every logit equal to R1): unstaged 8.13 ms, two 8-row staged lean pieces 5.10 ms, one 16-row direct lean piece
 // 17.2 ms (256 VGPRs, 25 spills, input rows re-read from cache). Cohort pieces that cannot stage take window_pieces;
 // windows keep their measured forms.
+//   window_halves  a cohort piece of exactly two windows runs as ONE lean launch that stages both windows (needs the
+//                  device's per-block shared memory, queried at run time) and streams each vocabulary row twice in a
+//                  row, once per window, from cache: the head is read from memory once instead of once per window.
+//                  Per row the body is the window piece's body, so the logits are the window pieces' bits.
+//                  Opt-in (halves_enabled) until its no-model bench decides the default.
 #include <cstdint>
 
 namespace strix {
 
-enum class LmHeadRowsForm : std::uint8_t { staged, window_pieces, unstaged };
+enum class LmHeadRowsForm : std::uint8_t { staged, window_pieces, unstaged, window_halves };
 
 struct LmHeadRowsFormQuery {
     std::uint32_t rows = 0;        // rows of this launch (one piece)
@@ -27,6 +32,8 @@ struct LmHeadRowsFormQuery {
     bool q8 = true;                // the lean body decodes Q8_0 only (no Q6P / IU4 copy selected)
     bool wide_override = false;    // an explicit wide-rows site choice keeps its form
     bool window_pieces_enabled = true;
+    std::uint64_t device_lds = 0;  // per-block shared memory of the device (0 = unknown: no window_halves)
+    bool halves_enabled = false;   // window_halves admitted (opt-in)
 };
 
 [[nodiscard]] constexpr std::uint64_t lm_head_rows_staged_bytes(std::uint32_t rows, std::uint32_t hidden) {
@@ -36,8 +43,11 @@ struct LmHeadRowsFormQuery {
 [[nodiscard]] constexpr LmHeadRowsForm lm_head_rows_form(const LmHeadRowsFormQuery& q) {
     if (q.rows > 4U && lm_head_rows_staged_bytes(q.rows, q.hidden) <= q.lds_limit) return LmHeadRowsForm::staged;
     if (q.window_pieces_enabled && !q.wide_override && q.q8 && q.rows > q.window_rows && q.rows <= q.cohort_piece_rows &&
-        q.hidden != 0U && q.hidden % 256U == 0U && lm_head_rows_staged_bytes(q.window_rows, q.hidden) <= q.lds_limit)
+        q.hidden != 0U && q.hidden % 256U == 0U && lm_head_rows_staged_bytes(q.window_rows, q.hidden) <= q.lds_limit) {
+        if (q.halves_enabled && q.rows == 2U * q.window_rows && lm_head_rows_staged_bytes(q.rows, q.hidden) <= q.device_lds)
+            return LmHeadRowsForm::window_halves;
         return LmHeadRowsForm::window_pieces;
+    }
     return LmHeadRowsForm::unstaged;
 }
 

@@ -49,7 +49,32 @@ int main() {
     expect(strix::lm_head_rows_form(q) == F::staged, "a larger shared-memory budget stages the piece");
     expect(strix::lm_head_cohort_piece_rows(false) == 16U, "cohort head pieces of 16 rows without a low-bit head copy");
     expect(strix::lm_head_cohort_piece_rows(true) == 8U, "a low-bit head copy keeps cohort pieces at one window");
+    // window_halves: a piece of exactly two windows whose staged copy fits the device's per-block shared memory
+    // runs as one launch (head read once); opt-in, and every other piece keeps its form.
+    const auto halves = [](std::uint32_t rows, std::uint32_t hidden, std::uint64_t device, bool on) {
+        strix::LmHeadRowsFormQuery h;
+        h.rows = rows; h.hidden = hidden; h.lds_limit = kLds; h.device_lds = device; h.halves_enabled = on;
+        return strix::lm_head_rows_form(h);
+    };
+    constexpr std::uint64_t kDevice = 64U * 1024U;
+    expect(halves(16U, 2048U, kDevice, true) == F::window_halves, "16 rows at hidden 2048 fit 64 KiB: window halves");
+    expect(halves(16U, 2048U, kDevice, false) == F::window_pieces, "halves off (default) keeps window pieces");
+    expect(halves(16U, 2048U, 0U, true) == F::window_pieces, "unknown device shared memory keeps window pieces");
+    expect(halves(16U, 2048U, kDevice - 1U, true) == F::window_pieces, "a copy that does not fit keeps window pieces");
+    expect(halves(16U, 3072U, kDevice, true) == F::window_pieces, "hidden 3072 (96 KiB) keeps window pieces");
+    for (std::uint32_t rows = 13U; rows <= 15U; ++rows)
+        expect(halves(rows, 2048U, kDevice, true) == F::window_pieces, "pieces other than two full windows keep pieces");
+    for (std::uint32_t rows = 5U; rows <= 12U; ++rows)
+        expect(halves(rows, 2048U, kDevice, true) == F::staged, "staged pieces keep the staged form with halves on");
+    expect(halves(8U, 5120U, kDevice, true) == F::unstaged, "windows keep their forms with halves on");
+    strix::LmHeadRowsFormQuery w;
+    w.rows = 16U; w.hidden = 2048U; w.lds_limit = kLds; w.device_lds = kDevice; w.halves_enabled = true; w.q8 = false;
+    expect(strix::lm_head_rows_form(w) == F::unstaged, "non-Q8 heads keep the unstaged form with halves on");
+    w.q8 = true; w.wide_override = true;
+    expect(strix::lm_head_rows_form(w) == F::unstaged, "an explicit wide-rows site keeps its form with halves on");
+    w.wide_override = false; w.window_pieces_enabled = false;
+    expect(strix::lm_head_rows_form(w) == F::unstaged, "the window-pieces rollback also turns window halves off");
     if (failures) return EXIT_FAILURE;
-    std::puts("PASS: lm head rows form (staged fits, cohort window pieces, windows/non-Q8/wide/rollback unchanged)");
+    std::puts("PASS: lm head rows form (staged fits, cohort window pieces/halves, windows/non-Q8/wide/rollback unchanged)");
     return EXIT_SUCCESS;
 }

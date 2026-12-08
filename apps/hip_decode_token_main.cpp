@@ -5594,7 +5594,10 @@ static int run_decode_entry(
             "  \"gdn_islands_kernel_nodes\": " + std::to_string(observed.kernel_nodes) + ",\n" +
             "  \"gdn_islands_setup_memory_observed\": " + (observed.memory_observed ? "true" : "false") + ",\n" +
             "  \"gdn_islands_setup_free_delta_bytes\": " + std::to_string(observed.observed_setup_free_delta_bytes) + ",\n" +
-            "  \"gdn_islands_replays\": " + std::to_string(observed.replays) + ",\n";
+            "  \"gdn_islands_replays\": " + std::to_string(observed.replays) + ",\n" +
+            "  \"gdn_islands_iu4\": " + std::to_string(observed.iu4_islands) + ",\n" +
+            "  \"gdn_islands_iu4_kernel_nodes\": " + std::to_string(observed.iu4_kernel_nodes) + ",\n" +
+            "  \"gdn_islands_iu4_replays\": " + std::to_string(observed.iu4_replays) + ",\n";
     };
     const auto overlap_receipt = [&]() -> std::string {
         if (!moe_overlap) return {};

@@ -6359,6 +6359,15 @@ int main(int argc, char** arguments) {
         mtp_pool.context_tokens=262144;
         expect(qsa_mtp_pool_route(mtp_pool),"MTP shared pool defaults ON on converted route");
         expect(qsa_mtp_pool_bytes(mtp_pool,ModelContract::qwen38_flash_next())==218644480,"one thirteen-role pool plus shared K1 scratch");
+        // Qwen4 (10 QSA layers, same indexer geometry) takes the same service: it was refused by a fixed '== 12' layer count.
+        expect(ModelContract::qwen4_35b_a3b().full_attention_layers==10U &&
+            qsa_mtp_pool_bytes(mtp_pool,ModelContract::qwen4_35b_a3b())==218644480,"Qwen4 MTP builds the committed QSA pool");
+        {
+            auto thirteen=ModelContract::qwen38_flash_next();thirteen.full_attention_layers=13;
+            auto none=thirteen;none.full_attention_layers=0;
+            expect(qsa_mtp_pool_bytes(mtp_pool,thirteen)==0 && qsa_mtp_pool_bytes(mtp_pool,none)==0,
+                "more QSA layers than target roles, or none, keep the historical key path");
+        }
         expect(!qsa_mtp_pool_route(mtp_pool,true),"GSQ suppresses MTP shared pool");
         for(const char* name:{"STRIX_QSA_MTP_POOL","STRIX_QSA_DECODE_POOL_BF16","STRIX_QPF2K_DEFAULTS"}) {
             ::setenv(name,"0",1);expect(!qsa_mtp_pool_route(mtp_pool),"off switches keep historical MTP route");::unsetenv(name);

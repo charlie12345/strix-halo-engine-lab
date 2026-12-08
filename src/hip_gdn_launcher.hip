@@ -2230,8 +2230,28 @@ struct GdnKernelNode {
     const void* function;
     dim3 grid, block;
     std::size_t shared_bytes;
+    bool iu4 = false;  // an INT4 node recorded through the q8_rows launch observer (IU4 island variant)
 };
 using GdnKernelLedger = std::vector<GdnKernelNode>;
+// The IU4 island variant (HipGdnIslands::Impl::build) binds a q8_rows INT4 launch observer while it captures. Only then does
+// an island emitter take a single-row IU4 detour; without a ledger (eager) the incumbent single_row_copy rule applies.
+bool gdn_single_row_detour(const void* weights, std::uint32_t width, std::uint32_t outputs, const void* ledger) noexcept {
+    if (!ledger) return q6p::single_row_copy(weights, width, outputs);
+    return q8_rows::iu4_launch_observer() != nullptr && q6p::iu4_single_row_copy(weights, width, outputs);
+}
+std::size_t gdn_iu4_observed_launches() noexcept {
+    const auto* observer = q8_rows::iu4_launch_observer();
+    return observer ? observer->launches.size() : 0U;
+}
+// An island detour must have launched exactly one INT4 kernel; it becomes the ledger node of this projection.
+void record_gdn_iu4_launch(std::vector<GdnKernelNode>* ledger, std::size_t before) {
+    if (!ledger) return;
+    const auto* observer = q8_rows::iu4_launch_observer();
+    if (!observer || observer->launches.size() != before + 1U)
+        throw std::runtime_error("GDN island IU4 detour did not launch exactly one INT4 kernel");
+    const auto& launch = observer->launches.back();
+    ledger->push_back({launch.function, launch.grid, launch.block, 0, true});
+}
 struct GdnEmitTarget {
     hipStream_t stream;
     std::uint32_t* graph_status;
@@ -2240,7 +2260,7 @@ struct GdnEmitTarget {
     GdnKernelLedger* ledger;
 };
 void record_gdn_kernel(GdnKernelLedger* ledger, const void* function, dim3 grid, dim3 block) {
-    if (ledger) ledger->push_back({function, grid, block, 0});
+    if (ledger) ledger->push_back({function, grid, block, 0, false});
 }
 // Returns whether Q/K normalization also ran. Guarded graphs deliberately keep
 // its status-publishing grid separate; beta/gate remains unconditional as before.
@@ -2315,14 +2335,18 @@ void launch_projection_by_kind(
             input, weights, input_width, output_width, output, stream, ledger);
         return;
     case WeightKind::q8_0:
-        if (mode == ProjectionMode::prefetch8_wave8 && !ledger && q6p::single_row_copy(reinterpret_cast<const void*>(weights.address), input_width, output_width)) {
+        if (mode == ProjectionMode::prefetch8_wave8 &&
+            gdn_single_row_detour(reinterpret_cast<const void*>(weights.address), input_width, output_width, ledger)) {
             // Registered Q6P32 copy (bitwise the prefetch8 wave8 kernel) or single-row IU4 copy: the one-row q8_rows site.
-            // Island emitters (ledger) keep the recorded Q8_0 kernel; their numerics are the same.
+            // Island emitters (ledger) keep the recorded Q8_0 kernel for Q6P32 (same numerics); their IU4 capture records
+            // the INT4 node through the launch observer (gdn_single_row_detour).
             GdnInputRowsSite<1> site{};
             site.segments = q8_rows::segments({{reinterpret_cast<const void*>(weights.address), output_width}});
             site.width = input_width; site.outputs = output_width; site.input[0] = input; site.output[0][0] = output;
+            const auto before = gdn_iu4_observed_launches();
             q8_rows::launch(site, false, stream);
             check_hip(hipGetLastError(), "HIP GDN Q6P32 input projection launch");
+            record_gdn_iu4_launch(ledger, before);
             return;
         }
         if (mode == ProjectionMode::prefetch8_wave8 && !ledger && weights.q8_planes4_address) {
@@ -2431,13 +2455,15 @@ void launch_output_by_kind(
             {reinterpret_cast<std::uintptr_t>(input), static_cast<std::uint64_t>(input_width) * sizeof(float)},
             {weights.address, weights.bytes},
             {reinterpret_cast<std::uintptr_t>(output), static_cast<std::uint64_t>(output_width) * sizeof(std::uint16_t)});
-        if (!ledger && q6p::single_row_copy(reinterpret_cast<const void*>(weights.address), input_width, output_width)) {
+        if (gdn_single_row_detour(reinterpret_cast<const void*>(weights.address), input_width, output_width, ledger)) {
             // Registered Q6P32 copy (bitwise the prefetch8 wave8 kernel) or single-row IU4 copy: the one-row q8_rows site.
             GdnOutputRowsSite<1> site{};
             site.segments = q8_rows::segments({{reinterpret_cast<const void*>(weights.address), output_width}});
             site.width = input_width; site.outputs = output_width; site.input[0] = input; site.output[0] = output;
+            const auto before = gdn_iu4_observed_launches();
             q8_rows::launch(site, false, stream);
             check_hip(hipGetLastError(), "HIP GDN Q6P32 output projection launch");
+            record_gdn_iu4_launch(ledger, before);
             return;
         }
         if (!ledger && weights.q8_planes4_address) {
@@ -6594,8 +6620,13 @@ unsigned gdn_island_node_count(const HipGdnLauncherConfig& config) {
     if (!qpf2k::decode_fuse_enabled()) return 10U;
     return config.model.gdn_key_head_dim == kRecurrentThreads ? 8U : 9U;
 }
+// STRIX_GDN_ISLAND_IU4=0: islands capture only the reference organization (IU4 copies are not read inside islands).
+bool gdn_island_iu4_enabled() {
+    static const bool enabled = env_flag_default_on("STRIX_GDN_ISLAND_IU4");
+    return enabled;
+}
 void validate_island_graph(hipGraph_t graph, const GdnKernelLedger& ledger,
-    const PreparedGdnLaunch& prepared, const HipGdnLauncherConfig& config) {
+    const PreparedGdnLaunch& prepared, const HipGdnLauncherConfig& config, bool iu4_variant) {
     const unsigned expected_nodes = gdn_island_node_count(config);
     if (ledger.size() != expected_nodes) throw std::runtime_error("GDN island emitter node count differs from resolved organization");
     std::size_t count = 0;
@@ -6616,6 +6647,18 @@ void validate_island_graph(hipGraph_t graph, const GdnKernelLedger& ledger,
             wave8_island_input_symbol(prepared.tensors.beta.manifest->ggml_type),
             wave8_island_input_symbol(prepared.tensors.alpha.manifest->ggml_type),
             reinterpret_cast<const void*>(project_prefetch8_wave8_q8_fp32_to_bf16_kernel)};
+    }
+    // Which projections the IU4 organization reads from a single-row INT4 copy, derived from the registry and the
+    // prepared geometry (qkv, z, beta, alpha, out), independently of the emitter's ledger. The reference has none.
+    std::array<bool, 5> iu4_projection{};
+    if (iu4_variant && config.wave8_q8_input_projections && config.wave8_q8_output_projection) {
+        const auto& t = prepared.tensors;
+        const auto copy = [](const TensorPair& tensor, std::uint32_t width, std::uint32_t outputs) {
+            return q6p::iu4_single_row_copy(reinterpret_cast<const void*>(tensor.runtime->address), width, outputs);
+        };
+        iu4_projection = {copy(t.qkv, prepared.hidden, prepared.conv_width), copy(t.z, prepared.hidden, prepared.value_width),
+            copy(t.beta, prepared.hidden, prepared.value_heads), copy(t.alpha, prepared.hidden, prepared.value_heads),
+            copy(t.out, prepared.value_width, prepared.hidden)};
     }
     if (!gdn_island_recurrent_layout_admitted(config.recurrent_layout) ||
         config.recurrent_storage != GdnRecurrentStorage::key_value)
@@ -6653,9 +6696,12 @@ void validate_island_graph(hipGraph_t graph, const GdnKernelLedger& ledger,
             parameters.blockDim.x != expected.block.x || parameters.blockDim.y != expected.block.y ||
             parameters.blockDim.z != expected.block.z || parameters.sharedMemBytes != expected.shared_bytes)
             throw std::runtime_error("GDN island kernel node differs from the emitter ledger");
-        if (config.wave8_q8_input_projections && config.wave8_q8_output_projection &&
-            ((ordinal < 4U && parameters.func != projection_symbols[ordinal]) ||
-             (ordinal == expected_nodes - 1U && parameters.func != projection_symbols[4])))
+        const unsigned projection = ordinal < 4U ? static_cast<unsigned>(ordinal) : ordinal == expected_nodes - 1U ? 4U : 5U;
+        const bool iu4_node = projection < 5U && iu4_projection[projection];
+        if (expected.iu4 != iu4_node)
+            throw std::runtime_error("GDN island INT4 node differs from the admitted single-row IU4 copies");
+        if (config.wave8_q8_input_projections && config.wave8_q8_output_projection && projection < 5U &&
+            (iu4_node ? parameters.func == projection_symbols[projection] : parameters.func != projection_symbols[projection]))
             throw std::runtime_error("GDN island captured projection symbol differs from its admitted wave8 organization");
         if (ordinal == 4U && expected_nodes != 10U && parameters.func !=
             (expected_nodes == 8U ? reinterpret_cast<const void*>(decode_prepare_kernel) :
@@ -6674,6 +6720,20 @@ struct HipGdnIslands::Impl {
         GdnIslandDescriptor descriptor;
         hipGraph_t graph = nullptr;
         hipGraphExec_t executable = nullptr;
+        // IU4 organization (decode_iu4 single-row copies on this layer): replayed while INT4 dispatch is live and every
+        // captured copy is still the registered one. The leases keep the copies alive for every replay.
+        hipGraph_t iu4_graph = nullptr;
+        hipGraphExec_t iu4_executable = nullptr;
+        std::vector<std::pair<const void*, std::shared_ptr<const q6p::iu4::Tensor>>> iu4_copies;
+        std::uint32_t iu4_nodes = 0;
+        [[nodiscard]] bool iu4_live() const noexcept {
+            if (!iu4_executable || !q6p::iu4::count() || q6p::iu4::suspended() || q6p::iu4::tap_active()) return false;
+            for (const auto& [original, copy] : iu4_copies) {
+                const auto current = q6p::iu4::find(original);
+                if (!current || current->base != copy->base) return false;
+            }
+            return true;
+        }
     };
     // Retain actual owners until every graph is destroyed after quiescence.
     std::shared_ptr<const void> resources_owner;
@@ -6712,6 +6772,14 @@ struct HipGdnIslands::Impl {
         if (capturing) return false;
         bool okay = true;
         for (auto& island : steps) if (island) {
+            if (island->iu4_executable) {
+                if (hipGraphExecDestroy(island->iu4_executable) == hipSuccess) island->iu4_executable = nullptr;
+                else okay = false;
+            }
+            if (island->iu4_graph) {
+                if (hipGraphDestroy(island->iu4_graph) == hipSuccess) island->iu4_graph = nullptr;
+                else okay = false;
+            }
             if (island->executable) {
                 if (hipGraphExecDestroy(island->executable) == hipSuccess) island->executable = nullptr;
                 else okay = false;
@@ -6853,22 +6921,51 @@ struct HipGdnIslands::Impl {
                         throw std::invalid_argument("GDN island tensor is outside its actual retained residency");
                 }
                 steps[i] = std::move(island);
+                const auto capture_into = [&](hipGraph_t& graph, GdnKernelLedger& ledger) {
+                    if (current_hip_launch_context())
+                        throw std::runtime_error("GDN island capture requires no active launch scope before capture");
+                    check_hip(hipStreamBeginCapture(setup_stream, hipStreamCaptureModeThreadLocal), "GDN island capture begin");
+                    capturing = true;
+                    hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+                    check_hip(hipStreamIsCapturing(setup_stream, &capture), "GDN island capture state");
+                    if (capture != hipStreamCaptureStatusActive || current_hip_launch_context())
+                        throw std::runtime_error("GDN island capture requires the explicit setup target without a launch scope");
+                    emit_gdn_sequence(prepared, config, {setup_stream, nullptr, nullptr, 0, &ledger});
+                    const auto ended = hipStreamEndCapture(setup_stream, &graph);
+                    if (ended == hipSuccess || ended == hipErrorStreamCaptureInvalidated) capturing = false;
+                    check_hip(ended, "GDN island capture end");
+                };
+                // Reference organization: the recorded Q8_0 projections (prompt rows under q6p::iu4::SuspendScope, IU4 off).
                 GdnKernelLedger ledger; ledger.reserve(10);
-                if (current_hip_launch_context())
-                    throw std::runtime_error("GDN island capture requires no active launch scope before capture");
-                check_hip(hipStreamBeginCapture(setup_stream, hipStreamCaptureModeThreadLocal), "GDN island capture begin");
-                capturing = true;
-                hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
-                check_hip(hipStreamIsCapturing(setup_stream, &capture), "GDN island capture state");
-                if (capture != hipStreamCaptureStatusActive || current_hip_launch_context())
-                    throw std::runtime_error("GDN island capture requires the explicit setup target without a launch scope");
-                emit_gdn_sequence(prepared, config, {setup_stream, nullptr, nullptr, 0, &ledger});
-                const auto ended = hipStreamEndCapture(setup_stream, &steps[i]->graph);
-                if (ended == hipSuccess || ended == hipErrorStreamCaptureInvalidated) capturing = false;
-                check_hip(ended, "GDN island capture end");
-                validate_island_graph(steps[i]->graph, ledger, prepared, config);
+                capture_into(steps[i]->graph, ledger);
+                validate_island_graph(steps[i]->graph, ledger, prepared, config, false);
                 check_hip(hipGraphInstantiate(&steps[i]->executable, steps[i]->graph, nullptr, nullptr, 0), "GDN island instantiate");
+                // IU4 organization: the same emitter with the INT4 launch observer bound, so the single-row IU4 copies the
+                // eager step reads (q6p::single_row_copy) are captured as named INT4 nodes. Only when a copy applies.
+                if (gdn_island_iu4_enabled() && q6p::iu4::count() && !q6p::iu4::suspended() && !q6p::iu4::tap_active()) {
+                    q8_rows::Iu4LaunchObserver observer;
+                    GdnKernelLedger iu4_ledger; iu4_ledger.reserve(10);
+                    hipGraph_t iu4_graph = nullptr;
+                    {
+                        const q8_rows::Iu4LaunchObserverScope observe(observer);
+                        capture_into(iu4_graph, iu4_ledger);
+                    }
+                    steps[i]->iu4_graph = iu4_graph;
+                    if (!observer.launches.empty()) {
+                        validate_island_graph(iu4_graph, iu4_ledger, prepared, config, true);
+                        check_hip(hipGraphInstantiate(&steps[i]->iu4_executable, iu4_graph, nullptr, nullptr, 0),
+                            "GDN IU4 island instantiate");
+                        for (auto& launch : observer.launches)
+                            for (auto& copy : launch.copies) steps[i]->iu4_copies.push_back(std::move(copy));
+                        steps[i]->iu4_nodes = static_cast<std::uint32_t>(observer.launches.size());
+                        ++observed.iu4_islands; observed.iu4_kernel_nodes += static_cast<std::uint32_t>(iu4_ledger.size());
+                    } else {
+                        check_hip(hipGraphDestroy(iu4_graph), "GDN IU4 island discard");
+                        steps[i]->iu4_graph = nullptr;
+                    }
+                }
             }
+            if (observed.iu4_islands) hash_u64(observed.organization_identity, 0x47444e4955343031ULL);  // GDNIU401
         } catch (...) { finish_capture(); throw; }
         check_hip(hipStreamDestroy(setup_stream), "GDN island setup stream destroy"); setup_stream = nullptr;
         const bool after_observed = hipMemGetInfo(&after, &total) == hipSuccess;
@@ -6967,7 +7064,11 @@ void HipGdnIslands::launch_gdn_island(const ExecutionDispatchContext& context, v
         auto& island = owner.impl_->admit(context, prepared);
         if (owner.impl_->observed.replays == std::numeric_limits<std::uint64_t>::max())
             throw std::overflow_error("GDN island replay counter overflow");
-        check_hip(hipGraphLaunch(island.executable, owner.impl_->scope.stream), "GDN island replay");
+        if (island.iu4_live()) {
+            check_hip(hipGraphLaunch(island.iu4_executable, owner.impl_->scope.stream), "GDN IU4 island replay");
+            ++owner.impl_->observed.iu4_replays;
+            q6p::iu4::launches.fetch_add(island.iu4_nodes, std::memory_order_relaxed);
+        } else check_hip(hipGraphLaunch(island.executable, owner.impl_->scope.stream), "GDN island replay");
         ++owner.impl_->observed.replays;
     } catch (...) { owner.impl_->failed = true; throw; }
 }

@@ -150,6 +150,29 @@ template <class Site> void tap_rows(const Site& site, hipStream_t stream) {
     q6p::iu4::tap_append(std::span<const std::uint32_t>(ids, site.segments.count), width, host.data(), Site::rows);
 }
 
+// Launch observer trait for graph emitters that name every captured kernel (GDN islands: src/hip_gdn_launcher.hip). While
+// an Iu4LaunchObserverScope is bound on the calling thread, each INT4 launch below appends its kernel symbol, grid, block
+// and the copies it reads; the emitter records the node in its ledger and holds the leases for as long as its graph
+// replays. Unbound (every eager caller), nothing is recorded and the launch is unchanged.
+struct Iu4LaunchRecord {
+    const void* function = nullptr;
+    dim3 grid{}, block{};
+    std::vector<std::pair<const void*, std::shared_ptr<const q6p::iu4::Tensor>>> copies;  // (original Q8_0 address, copy)
+};
+struct Iu4LaunchObserver { std::vector<Iu4LaunchRecord> launches; };
+inline Iu4LaunchObserver*& iu4_launch_observer() noexcept { static thread_local Iu4LaunchObserver* bound = nullptr; return bound; }
+class Iu4LaunchObserverScope {
+public:
+    explicit Iu4LaunchObserverScope(Iu4LaunchObserver& observer) noexcept : previous_(iu4_launch_observer()) {
+        iu4_launch_observer() = &observer;
+    }
+    ~Iu4LaunchObserverScope() { iu4_launch_observer() = previous_; }
+    Iu4LaunchObserverScope(const Iu4LaunchObserverScope&) = delete;
+    Iu4LaunchObserverScope& operator=(const Iu4LaunchObserverScope&) = delete;
+private:
+    Iu4LaunchObserver* previous_;
+};
+
 // True when INT4 launched. A8 slots remain exclusively for the Q8 fallback.
 // Even with a slot, use the original site rows and the serial FP16 conversion.
 template <class Site> bool launch_iu4_rows(const Site& site, hipStream_t stream, bool any_order, const DenseA8Slot* slot) {
@@ -183,6 +206,14 @@ template <class Site> bool launch_iu4_rows(const Site& site, hipStream_t stream,
             constexpr auto plan = iu4_plan(Site::rows, G, Reduction);
             constexpr unsigned S = plan.S, GC = plan.GC;
             const auto go = [&](auto kernel, const std::int8_t* codes, const float* deltas) {
+                if (auto* observer = iu4_launch_observer()) {
+                    Iu4LaunchRecord record;
+                    record.function = reinterpret_cast<const void*>(kernel);
+                    record.grid = dim3(blocks); record.block = dim3(32U * S);
+                    for (unsigned m = 0; m < site.segments.count; ++m)
+                        record.copies.emplace_back(site.segments.weights[m], leases[m]);
+                    observer->launches.push_back(std::move(record));
+                }
                 if (any_order && !slot)
                     hipExtLaunchKernelGGL(kernel, dim3(blocks), dim3(32U * S), 0, stream, nullptr, nullptr, hipExtAnyOrderLaunch, site, w,
                         codes, deltas);

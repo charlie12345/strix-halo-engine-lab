@@ -579,6 +579,7 @@
 {"STRIX_GDN_FUSED_NORM", "flag", "off", "unclassified", ""},
 {"STRIX_GDN_GATES_ANYORDER", "text", "site", "unclassified", ""},
 {"STRIX_GDN_GATES_ROWS", "flag", "off", "unclassified", ""},
+{"STRIX_GDN_ISLAND_IU4", "flag", "on", "unclassified", "docs/engine/decode/optimization-profile.md"},
 {"STRIX_GDN_LANES", "choice", "site", "unclassified", ""},
 {"STRIX_GDN_LANE_WAVES", "choice", "site", "unclassified", ""},
 {"STRIX_GDN_PREFILL_BF16_WORKSPACE", "flag", "off", "profile", "docs/optimizations.json"},

@@ -1619,7 +1619,9 @@ inline void validate_resolved_teacher_forced_score(const Options& options, std::
     return true;
 }
 [[nodiscard]] inline std::uint64_t qsa_mtp_pool_bytes(const Options& o,const ModelContract& model,bool gsq=false) {
-    if (!qsa_mtp_pool_route(o,gsq) || model.full_attention_layers!=12 || model.indexer_head_dim!=128 ||
+    // Any model whose QSA layers fit the service's target roles (Qwen3.8: 12, Qwen4: 10) with the compiled indexer geometry.
+    if (!qsa_mtp_pool_route(o,gsq) || !mtp_qsa_pool_target_layers_admitted(model.full_attention_layers) ||
+        model.indexer_head_dim!=128 ||
         model.indexer_n_heads!=4 || model.indexer_compress_ratio!=4) return 0;
     return mtp_qsa_pool_plan(o.context_tokens).reserved_bytes;
 }

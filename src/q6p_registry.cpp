@@ -532,6 +532,9 @@ void tap_append(std::span<const std::uint32_t> segment_ids, std::uint32_t width,
 bool single_row_copy(const void* original_address, std::uint32_t width, std::uint32_t outputs) noexcept {
     if (const auto* q6 = find(original_address); q6 && q6->kind == Kind::q6p32 && q6->rows == outputs && q6->cols == width)
         return true;
+    return iu4_single_row_copy(original_address, width, outputs);
+}
+bool iu4_single_row_copy(const void* original_address, std::uint32_t width, std::uint32_t outputs) noexcept {
     if (!iu4::count() || iu4::suspended() || iu4::tap_active()) return false;
     if (width % 64U != 0U || !core::iu4_rows::supports_groups(width / 64U)) return false;
     const auto t = iu4::find(original_address);

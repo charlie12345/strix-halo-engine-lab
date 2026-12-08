@@ -203,5 +203,8 @@ struct SuspendScope {
 // shape and K / 64 plan the W4A16 row launch takes (not suspended, no calibration tap). With the canonical reduction
 // the one-row bits equal the window bits. Without such a copy the incumbent kernel runs unchanged.
 bool single_row_copy(const void* original_address, std::uint32_t width, std::uint32_t outputs) noexcept;
+// The IU4 half of single_row_copy: a registered single-row IU4 copy only (never a Q6P32 copy). Graph emitters that name
+// every captured kernel (GDN islands) take only this detour, through the q8_rows INT4 launch observer.
+bool iu4_single_row_copy(const void* original_address, std::uint32_t width, std::uint32_t outputs) noexcept;
 
 }  // namespace strix::q6p

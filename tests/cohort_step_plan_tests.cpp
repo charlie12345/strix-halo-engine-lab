@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <random>
@@ -55,6 +57,66 @@ static_assert(!strix::known_window_qsa_merged_verify({true, true, false, 8U, 4U}
 static_assert(!strix::known_window_qsa_merged_verify({true, true, false, 34U, 17U})); // beyond the merged tables
 static_assert(!strix::known_window_qsa_merged_verify({true, true, false, 16U, 1U}));
 static_assert(strix::kQsaMergedVerifyRows == 32U && strix::kQsaMergedVerifySessions == 16U);
+// Route of one QSA cohort tile under the default switches (merged prelude automatic from 3 sessions, merged verify on,
+// no split-K, irregular tile on): which part 2 branch a served round of these window sizes takes, or chunked when the
+// wide QSA step is not admitted (each owner-width chunk then runs its own tile).
+enum class StepRoute { merged_verify, prelude_per_session, per_session, chunked };
+constexpr StepRoute qsa_step_route(std::initializer_list<std::size_t> windows, bool irregular_tile) {
+    std::size_t total = 0;
+    for (const auto rows : windows) {
+        if (rows != 2U && rows != 4U && rows != 8U) return StepRoute::chunked;  // cohort_wide_step member rule
+        total += rows;
+    }
+    if (!strix::known_window_qsa_exact_wide(true, false, false, total, irregular_tile)) return StepRoute::chunked;
+    const bool prelude = strix::known_window_qsa_merge_part2(-1, windows.size());
+    const bool verify = strix::known_window_qsa_merged_verify({prelude, true, false, total, windows.size()});
+    switch (strix::known_window_qsa_tile_route({true, prelude, verify, false, false})) {
+    case strix::QsaTileRoute::merged_verify: return StepRoute::merged_verify;
+    case strix::QsaTileRoute::prelude_per_session: return StepRoute::prelude_per_session;
+    default: return StepRoute::per_session;
+    }
+}
+// C8 R16 (8 x R2) and R32 (8 x R4), and mixed windows that sum to 16 / 32: every lane in the merged verify form.
+static_assert(qsa_step_route({2, 2, 2, 2, 2, 2, 2, 2}, true) == StepRoute::merged_verify);
+static_assert(qsa_step_route({4, 4, 4, 4, 4, 4, 4, 4}, true) == StepRoute::merged_verify);
+static_assert(qsa_step_route({4, 4, 2, 2, 2, 2}, true) == StepRoute::merged_verify);
+static_assert(qsa_step_route({8, 4, 4, 4, 4, 2, 2, 2, 2}, true) == StepRoute::merged_verify);
+static_assert(qsa_step_route(std::initializer_list<std::size_t>{2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2}, true) ==
+    StepRoute::merged_verify);  // C16 R2: one 32-row tile
+// Irregular totals (a lane clipped or gone: 6 x R2 = 12, 7 x R2 = 14, 8 + 8 + 4 + 2 + 2 = 24): merged verify with the
+// irregular tile (default), owner-width chunks without it (STRIX_COHORT_QSA_IRREGULAR_TILE=0, the former default).
+static_assert(qsa_step_route({2, 2, 2, 2, 2, 2}, true) == StepRoute::merged_verify);
+static_assert(qsa_step_route({2, 2, 2, 2, 2, 2, 2}, true) == StepRoute::merged_verify);
+static_assert(qsa_step_route({8, 8, 4, 2, 2}, true) == StepRoute::merged_verify);
+static_assert(qsa_step_route({2, 2, 2, 2, 2, 2}, false) == StepRoute::chunked);
+static_assert(qsa_step_route({8, 8, 4, 2, 2}, false) == StepRoute::chunked);
+// Two sessions keep the per-session part 2 (the automatic merged prelude starts at three); a 1- or 3-row window and
+// a step of <= 8 rows never take the wide QSA step.
+static_assert(qsa_step_route({8, 8}, true) == StepRoute::per_session);
+static_assert(qsa_step_route({8, 4}, true) == StepRoute::per_session);
+static_assert(qsa_step_route({2, 2, 2, 2, 1}, true) == StepRoute::chunked);
+static_assert(qsa_step_route({2, 2, 2, 2}, true) == StepRoute::chunked);
+static_assert(qsa_step_route({4, 4, 4, 4, 4, 4, 4, 4, 2}, true) == StepRoute::chunked);  // 34 rows: past one tile
+// The non-exact (dense A8 / <= 8-row) tile: merged part 2, the segment schedule, else per session.
+static_assert(strix::known_window_qsa_tile_route({false, false, false, true, true}) == strix::QsaTileRoute::merged_part2);
+static_assert(strix::known_window_qsa_tile_route({false, false, false, false, true}) == strix::QsaTileRoute::segments);
+static_assert(strix::known_window_qsa_tile_route({false, false, false, false, false}) == strix::QsaTileRoute::per_session);
+static_assert(strix::known_window_qsa_tile_route({true, false, true, true, true}) == strix::QsaTileRoute::per_session);
+static_assert(strix::known_window_qsa_merge_part2(1, 2U) && !strix::known_window_qsa_merge_part2(0, 8U) &&
+              strix::known_window_qsa_merge_part2(-1, 3U) && !strix::known_window_qsa_merge_part2(-1, 2U));
+// The census reads and resets: routes then pools, in enum order.
+void check_qsa_tile_census() {
+    static_cast<void>(strix::known_window_qsa_tile_census_take());
+    strix::known_window_qsa_tile_census_add(strix::QsaTileRoute::merged_verify);
+    strix::known_window_qsa_tile_census_add(strix::QsaTileRoute::merged_verify);
+    strix::known_window_qsa_tile_census_add(strix::QsaTileRoute::segments);
+    strix::known_window_qsa_tile_census_add(strix::QsaTilePool::window);
+    strix::known_window_qsa_tile_census_add(strix::QsaTilePool::none);
+    const auto first = strix::known_window_qsa_tile_census_take();
+    require(first == std::array<std::uint32_t, 8>{2U, 0U, 0U, 0U, 1U, 0U, 1U, 1U});
+    const auto second = strix::known_window_qsa_tile_census_take();
+    require(second == std::array<std::uint32_t, 8>{});
+}
 // Wide row launchers pack whole sessions, in order, into launches of at most `capacity` rows (C8 x 2 rows on the
 // exact 8-row HC launch: 8 + 8 rows; a session never straddles two launches; every row is covered once).
 void check_session_tiles() {
@@ -676,6 +738,7 @@ int main(int argc, char* argv[]) {
     check_session_tiles();
     check_tile_plan();
     check_combine_joins();
+    check_qsa_tile_census();
     if (argc > 1) require(strix::cohort_step_rows() == (std::string_view(argv[1]) == "16" ? 16U : 8U));
     check(std::array<std::uint32_t, 8>{2,2,2,2,2,2,2,2}, 2, 1);
     check(std::array<std::uint32_t, 6>{4,4,2,2,2,2}, 2, 1);

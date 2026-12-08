@@ -54,6 +54,8 @@ SITE_TIERS = {
     "STRIX_COHORT_QSA2_MERGED": "exact",
     # docs/engine/scheduling/joint-serving-windows.md: merged verify form keeps each session's window bytes.
     "STRIX_COHORT_QSA2_VERIFY": "exact",
+    # docs/engine/scheduling/joint-serving-windows.md: the irregular QSA tile keeps each session's window bytes.
+    "STRIX_COHORT_QSA_IRREGULAR_TILE": "exact",
     "STRIX_COHORT_EXACT_WEIGHT_REUSE": "exact",
     # docs/getting-started/engine-reference.md: GDN window columns retain identical outputs and state.
     "STRIX_GDN_ROW_SPAN_COLUMNS": "exact",

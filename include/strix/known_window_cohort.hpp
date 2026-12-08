@@ -5,6 +5,8 @@
 #include "strix/levers.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstddef>
@@ -56,6 +58,17 @@ inline constexpr bool kKnownWindowExactBatchDefault = true;
     static const bool enabled = envcfg::flag("STRIX_COHORT_QSA_IRREGULAR", false);
     return enabled;
 }
+// The irregular exact QSA tile alone: a wide QSA cohort step whose total is 9..32 rows but not 16 / 32 (mixed 2 / 4 /
+// 8-row windows, a lane clipped by its budget or leaving) runs as one tile padded to the 16 / 32-row projections and
+// the merged verify part 2, instead of once per owner-width chunk (one more pass over the QSA projection weights per
+// chunk, and the per-session part 2 for a chunk of two sessions). Identity: strix-hip-known-window-tests
+// --qsa-cohort-exact, irregular shapes {4,2,2,2} {4,4,2,2} {8,8,4,2,2} at unequal placements, bit-exact against each
+// session's own window. Default ON in every tier; STRIX_COHORT_QSA_IRREGULAR_TILE=0 restores the chunk route.
+// STRIX_COHORT_QSA_IRREGULAR (planner step width, MoE combine lone tail) keeps its own schedule and implies the tile.
+[[nodiscard]] inline bool known_window_qsa_irregular_tile_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_COHORT_QSA_IRREGULAR_TILE", true) || known_window_qsa_irregular_enabled();
+    return enabled;
+}
 // Part 2 of an exact QSA cohort tile (> 8 rows, no dense A8) in the merged verify form (hip_qsa_cohort_part2.inc,
 // enqueue_qsa_cohort_part2 with verify): one launch per stage for every session of the tile, running the kernels
 // and arithmetic each session's own verify window runs (window-v2 score, the verify value/gate shape), instead of
@@ -83,6 +96,60 @@ inline constexpr std::size_t kQsaMergedVerifyRows = 32U, kQsaMergedVerifySession
                                                          std::size_t total, bool irregular) noexcept {
     return exact_wide && !dense_f16 && !dense_trellis &&
         (total == 16U || total == 32U || (irregular && total > 8U && total < 32U));
+}
+
+// Part 2 route of one QSA cohort tile (enqueue_qsa_cohort_tile), classified once per tile so a served pass can say
+// which branch ran (STRIX_COHORT_WIDE_LOG `cohort call` line: qsa-routes / qsa-pools).
+//   merged_verify        exact tile, every stage once for all sessions (known_window_qsa_merged_verify)
+//   prelude_per_session  exact tile, merged prelude, then the verify stages once per session
+//   per_session          every stage once per session
+//   merged_part2         dense A8 / <= 8-row tile, merged part 2 (enqueue_qsa_cohort_part2 without verify)
+//   segments             STRIX_COHORT_QSA_SEGMENTS: state-free sub-parts once for all rows, the rest per session
+enum class QsaTileRoute : std::uint8_t { merged_verify, prelude_per_session, per_session, merged_part2, segments };
+inline constexpr std::size_t kQsaTileRoutes = 5U;
+struct QsaTileRouteInputs {
+    bool exact = false;          // > 8 rows without dense A8
+    bool batch_prelude = false;  // exact: merged prelude admitted
+    bool merged_verify = false;  // exact: known_window_qsa_merged_verify
+    bool merged_part2 = false;   // not exact: merged part 2 admitted
+    bool segments = false;       // not exact: STRIX_COHORT_QSA_SEGMENTS
+};
+[[nodiscard]] constexpr QsaTileRoute known_window_qsa_tile_route(const QsaTileRouteInputs& in) noexcept {
+    if (in.exact)
+        return in.batch_prelude && in.merged_verify ? QsaTileRoute::merged_verify :
+            in.batch_prelude ? QsaTileRoute::prelude_per_session : QsaTileRoute::per_session;
+    return in.merged_part2 ? QsaTileRoute::merged_part2 : in.segments ? QsaTileRoute::segments : QsaTileRoute::per_session;
+}
+// The automatic merged part 2 (STRIX_COHORT_QSA2_MERGED unset): from three sessions per tile; setting 1 forces it, 0
+// turns it off (measured on the dense A8 merged form: -0.7 ms at three sessions, +1.6 ms at two sessions of 4 rows).
+[[nodiscard]] constexpr bool known_window_qsa_merge_part2(int setting, std::size_t sessions) noexcept {
+    return setting < 0 ? sessions >= 3U : setting == 1;
+}
+// Session pool eligibility of a tile: committed pool, persistent window pool, or none (per-call scoring).
+enum class QsaTilePool : std::uint8_t { committed, window, none };
+inline constexpr std::size_t kQsaTilePools = 3U;
+// Process counters of the routes and pools since the last read (diagnostic; relaxed, read and reset per cohort call).
+struct QsaTileCensus {
+    std::array<std::atomic<std::uint32_t>, kQsaTileRoutes> route{};
+    std::array<std::atomic<std::uint32_t>, kQsaTilePools> pool{};
+};
+[[nodiscard]] inline QsaTileCensus& known_window_qsa_tile_census() noexcept {
+    static QsaTileCensus census;
+    return census;
+}
+inline void known_window_qsa_tile_census_add(QsaTileRoute route) noexcept {
+    known_window_qsa_tile_census().route[static_cast<std::size_t>(route)].fetch_add(1U, std::memory_order_relaxed);
+}
+inline void known_window_qsa_tile_census_add(QsaTilePool pool) noexcept {
+    known_window_qsa_tile_census().pool[static_cast<std::size_t>(pool)].fetch_add(1U, std::memory_order_relaxed);
+}
+// Read and reset: routes then pools, in enum order.
+[[nodiscard]] inline std::array<std::uint32_t, kQsaTileRoutes + kQsaTilePools> known_window_qsa_tile_census_take() noexcept {
+    std::array<std::uint32_t, kQsaTileRoutes + kQsaTilePools> out{};
+    auto& census = known_window_qsa_tile_census();
+    for (std::size_t i = 0; i < kQsaTileRoutes; ++i) out[i] = census.route[i].exchange(0U, std::memory_order_relaxed);
+    for (std::size_t i = 0; i < kQsaTilePools; ++i) out[kQsaTileRoutes + i] = census.pool[i].exchange(0U, std::memory_order_relaxed);
+    return out;
 }
 
 // Served cohort step plan per tier. Every tier takes the owner-width plan (cohort_plan_step_rows): the chunk-shared

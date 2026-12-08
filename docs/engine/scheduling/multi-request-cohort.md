@@ -168,9 +168,11 @@ before promotion.
 - `STRIX_SERVE_COHORT_PLAIN_SHARED=1` lets an eligible greedy lane with one
   pending token join a multi-lane pass using an existing R2 prefix owner.
   The verifier commits only the pending row for that lane.
-- `STRIX_COHORT_QSA_IRREGULAR=1` admits a 9–32-row exact Q8 QSA tile and
-  lets the planner use the configured step width when the other row families
-  also admit it. A promoted MoE combine can share the pass with a lone tail.
+- `STRIX_COHORT_QSA_IRREGULAR=1` lets the planner use the configured step
+  width when the other row families also admit it. A promoted MoE combine can
+  share the pass with a lone tail. The irregular 9–32-row exact Q8 QSA tile
+  itself is on by default (`STRIX_COHORT_QSA_IRREGULAR_TILE`, see
+  [joint serving windows](joint-serving-windows.md)).
 - `STRIX_MOE_WINDOW_WMMA=1` uses integer WMMA on admitted A8 gate/up
   windows with at least 16 active rows, whole tiles and Q4_K or Q5_K weights.
   The Qwen4 Q4_K FAST capability route can use this form with its ordered

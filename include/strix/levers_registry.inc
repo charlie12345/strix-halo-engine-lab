@@ -39,6 +39,7 @@
 {"STRIX_COHORT_QSA2_MERGED", "text", "site", "exact", "docs/engine/scheduling/multi-request-cohort.md"},
 {"STRIX_COHORT_QSA2_VERIFY", "flag", "on", "exact", "docs/engine/scheduling/joint-serving-windows.md"},
 {"STRIX_COHORT_QSA_IRREGULAR", "flag", "off", "unclassified", "docs/engine/scheduling/joint-serving-windows.md"},
+{"STRIX_COHORT_QSA_IRREGULAR_TILE", "flag", "on", "exact", "docs/engine/scheduling/joint-serving-windows.md"},
 {"STRIX_COHORT_QSA_SEGMENTS", "flag", "off", "unclassified", "docs/engine/scheduling/multi-request-cohort.md"},
 {"STRIX_COHORT_ROWS", "text", "site", "unclassified", "docs/decisions/decision-register.md"},
 {"STRIX_COHORT_SHARED", "flag", "on", "unclassified", "docs/engine/scheduling/multi-request-cohort.md"},

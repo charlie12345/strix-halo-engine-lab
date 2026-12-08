@@ -1305,8 +1305,10 @@ void qsa_cohort_family(bool dense, bool bf16_indexer, bool exact_wide = false) {
             std::memcpy(session.initial.data() + (view.address - session.state.address), values.data(), values.size() * 2U);
         }
     }
+    // reuse: a second window over the same positions on the state the first left (every row rejected, the slots
+    // reused): the pool frontier clamp and the KV rewrite of each session must match its own second window.
     const auto run = [&](const std::vector<std::uint32_t>& sizes, const std::vector<std::uint64_t>& positions, bool cohort,
-        bool mixed_epsilon = false) {
+        bool mixed_epsilon = false, bool reuse = false) {
         std::vector<HipQsaCohortSegment> segments;
         for (std::size_t k = 0; k < sizes.size(); ++k) {
             auto& session = sessions[k];
@@ -1315,12 +1317,15 @@ void qsa_cohort_family(bool dense, bool bf16_indexer, bool exact_wide = false) {
             session.config.model.rms_norm_epsilon = mixed_epsilon && k == 1U ? 1.0F : f.model.rms_norm_epsilon;
             segments.push_back({std::span<const ExecutionDispatchContext>(session.rows.data(), sizes[k]), &session.config});
         }
-        {
-            const HipLaunchScope active(f.scope());
-            if (cohort) { indexed_attention_known_window_cohort_preflight(segments); indexed_attention_known_window_cohort_launch(segments); }
-            else for (const auto& segment : segments) indexed_attention_known_window_rows_launch(segment.rows, *segment.config);
+        for (unsigned pass = 0; pass < (reuse ? 2U : 1U); ++pass) {
+            if (pass != 0U) for (std::size_t k = 0; k < sizes.size(); ++k) write(sessions[k].scratch, f.seed);
+            {
+                const HipLaunchScope active(f.scope());
+                if (cohort) { indexed_attention_known_window_cohort_preflight(segments); indexed_attention_known_window_cohort_launch(segments); }
+                else for (const auto& segment : segments) indexed_attention_known_window_rows_launch(segment.rows, *segment.config);
+            }
+            f.owner.finish();
         }
-        f.owner.finish();
         std::vector<std::vector<unsigned char>> out;
         for (std::size_t k = 0; k < sizes.size(); ++k) { out.push_back(read(sessions[k].scratch)); out.push_back(read(sessions[k].state)); }
         return out;
@@ -1328,7 +1333,7 @@ void qsa_cohort_family(bool dense, bool bf16_indexer, bool exact_wide = false) {
     unsigned compared = 0;
     // Cover both exact tile widths separately from the incumbent dense A8 cases.
     std::vector<std::vector<std::uint32_t>> shapes{{2U, 2U}, {4U, 4U}, {2U, 2U, 4U}, {4U, 2U, 2U}};
-    const bool irregular = known_window_qsa_irregular_enabled();
+    const bool irregular = known_window_qsa_irregular_tile_enabled();
     if (exact_wide) {
         // C8 d=1 / d=3 and C16 d=1 (one 32-row tile of 16 sessions: the merged verify tables' capacity).
         shapes = {std::vector<std::uint32_t>(8U, 2U), std::vector<std::uint32_t>(8U, 4U), std::vector<std::uint32_t>(16U, 2U)};
@@ -1347,13 +1352,15 @@ void qsa_cohort_family(bool dense, bool bf16_indexer, bool exact_wide = false) {
         positions.insert(positions.end(), repeat.begin(), repeat.end());
     }
     for (const auto& sizes : shapes)
-        for (const auto& positions : placements) {
-            const auto reference_bytes = run(sizes, positions, false, exact_wide);
+        for (const auto& positions : placements) for (const bool reuse : {false, true}) {
+            // Slot reject / reuse on the exact tiles, first placement (short and unequal long frontiers).
+            if (reuse && (!exact_wide || &positions != &placements.front())) continue;
+            const auto reference_bytes = run(sizes, positions, false, exact_wide, reuse);
             if (exact_wide) {
                 const auto lead_epsilon_bytes = run(sizes, positions, false);
                 require(reference_bytes[3] != lead_epsilon_bytes[3], "QSA cohort fixture must expose lead epsilon in session 1 KV");
             }
-            const auto candidate_bytes = run(sizes, positions, true, exact_wide);
+            const auto candidate_bytes = run(sizes, positions, true, exact_wide, reuse);
             // STRIX_QSA_SKIP_INDEX_Q (default ON): a rows launch skips the index-query projection only when every
             // one of its rows takes every visible token. The cohort projects the union of its segments, so a
             // session whose own window skips can get its index-query slots written by the cohort. Those rows

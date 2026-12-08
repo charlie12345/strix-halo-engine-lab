@@ -2192,7 +2192,7 @@ struct HipKnownPrefixWindow::Impl {
     static bool qsa_wide_rows(const HipIndexedAttentionLauncherConfig& qsa, std::size_t total) {
         return qsa.dense_a8_projections ||
             known_window_qsa_exact_wide(known_window_exact_batch_enabled(), qsa.dense_f16_prefill,
-                qsa.dense_trellis_projections, total, known_window_qsa_irregular_enabled() && cohort_exact_wide_rows());
+                qsa.dense_trellis_projections, total, known_window_qsa_irregular_tile_enabled() && cohort_exact_wide_rows());
     }
     // The OFF arm runs the routed experts for each slot on the same round stream.
     static bool cohort_grouped_moe_enabled() {
@@ -2881,7 +2881,11 @@ struct HipKnownPrefixWindow::Impl {
                     std::chrono::duration<double, std::milli>(IssueClock::now() - issue_begin).count());
                 for (std::size_t mode = 0; mode < issue_ms.size(); ++mode)
                     if (issue_ms[mode] > 0.0) std::fprintf(stderr, " %zu:%.3f", mode, issue_ms[mode]);
-                std::fprintf(stderr, ")\n");
+                // QSA tiles of this call by part 2 route and sessions by pool (known_window_qsa_tile_route).
+                const auto qsa_census = known_window_qsa_tile_census_take();
+                std::fprintf(stderr, "), qsa-routes merged-verify %u prelude-per-session %u per-session %u merged %u segments %u, "
+                    "qsa-pools committed %u window %u none %u\n", qsa_census[0], qsa_census[1], qsa_census[2], qsa_census[3],
+                    qsa_census[4], qsa_census[5], qsa_census[6], qsa_census[7]);
             }
             // STRIX_SERVE_CYCLE_PACK: every owner of the cycle runs on the lead stream (checked at launch), so the
             // records each owner's complete() reads with its own copy and fence are gathered by one kernel and

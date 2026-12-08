@@ -57,6 +57,22 @@ state byte equals the request's own window at C8 and C16 shapes, and with
 runs passed on gfx1151. Served Qwen4 FAST C8 and C16 produced the same token
 ids with the switch on and off.
 
+A cohort QSA step whose total is 9 to 32 rows but not 16 or 32 (mixed window
+sizes, a request clipped by its token budget or leaving the round) runs as one
+irregular tile in the same merged verify form, padded to the 16- or 32-row
+projections. Without it such a step ran once per 8-row chunk: one more pass
+over the attention projection weights per chunk, and per-request stages for
+a chunk of two requests. The irregular tile is on by default in every tier;
+`STRIX_COHORT_QSA_IRREGULAR_TILE=0` restores the chunk route. Its identity is
+the irregular shapes of the fixture above, which also replays every exact
+tile a second time over the same positions (all rows rejected, the slots
+reused). `STRIX_COHORT_QSA_IRREGULAR=1` keeps its planner meaning (configured
+step width, MoE combine lone tail) and implies the tile. With
+`STRIX_COHORT_WIDE_LOG` the `cohort call` line counts the QSA tiles of the
+call by route (`qsa-routes merged-verify`, `prelude-per-session`,
+`per-session`, `merged`, `segments`) and their requests by pool
+(`qsa-pools committed`, `window`, `none`).
+
 Every tier plans the served cohort step at the owner width
 (`cohort_plan_step_rows`): GDN, shared expert, HC and QSA run once per 8-row
 chunk through their 1..8-row forms (each row keeps its R1 bits) instead of once

@@ -8962,7 +8962,7 @@ QsaCohortPrepared prepare_qsa_cohort(std::span<const HipQsaCohortSegment> segmen
         const auto& config = *segments[0].config;
         static_assert(kQsaCohortTileRows == 32U, "the exact QSA cohort form is one 9..32-row tile");
         const bool exact = !config.dense_a8_projections && known_window_qsa_exact_wide(known_window_exact_batch_enabled(),
-            config.dense_f16_prefill, config.dense_trellis_projections, out.count, known_window_qsa_irregular_enabled());
+            config.dense_f16_prefill, config.dense_trellis_projections, out.count, known_window_qsa_irregular_tile_enabled());
         if (!exact && (!config.dense_a8_projections || p0.tensors.out.manifest->ggml_type != 8U))
             throw std::invalid_argument("QSA cohort window above 8 rows requires the exact Q8 form (9..32 rows) or dense A8 and a Q8_0 output projection");
     }
@@ -9081,6 +9081,7 @@ void enqueue_qsa_cohort_tile(const QsaCohortPrepared& prepared, std::span<const 
         else if(exact || (qsa_cohort_pool_enabled() && c.window_pool)) pools[s]=std::visit([&](const auto& p) {
             return qsa_window_pool(p.row[0],p.selection[0].ratio,c,p.position[0]);
         },prepared.segments[s]);
+        known_window_qsa_tile_census_add(c.committed_pool ? QsaTilePool::committed : pools[s] ? QsaTilePool::window : QsaTilePool::none);
     }
     const auto per_session = [&](unsigned subparts) {
         for (std::size_t s = 0; s < prepared.segments.size(); ++s)
@@ -9103,7 +9104,7 @@ void enqueue_qsa_cohort_tile(const QsaCohortPrepared& prepared, std::span<const 
         const char* v = ::strix::levers::raw("STRIX_COHORT_QSA2_MERGED");
         return !v || !*v ? -1 : v[0] == '1' && v[1] == '\0' ? 1 : 0;
     }();
-    const bool merge_part2 = merge_part2_setting < 0 ? segments.size() >= 3U : merge_part2_setting == 1;
+    const bool merge_part2 = known_window_qsa_merge_part2(merge_part2_setting, segments.size());
     // Keep the diagnostic scorer/selection witnesses on their established route.
     const bool pool_checks = [] {
         for (const char* name : {"STRIX_QSA_POOLED_CHECK", "STRIX_QSA_MTP_POOL_CHECK"}) {
@@ -9124,7 +9125,9 @@ void enqueue_qsa_cohort_tile(const QsaCohortPrepared& prepared, std::span<const 
             known_window_qsa_merged_verify_enabled() && !known_window_cohort_feature_off("qsa2v"),
             std::ranges::any_of(segments, [](const auto& segment) { return segment.config->qsa_decode_split_k; }),
             prepared.count, prepared.segments.size()});
-        if (merged_verify) {
+        const auto route = known_window_qsa_tile_route({true, batch_prelude, merged_verify, false, false});
+        known_window_qsa_tile_census_add(route);
+        if (route == QsaTileRoute::merged_verify) {
             static const bool noted = [&] {
                 std::fprintf(stderr, "lever active: STRIX_COHORT_QSA2_VERIFY (first launch: %zu segments, %zu rows)\n",
                     segments.size(), prepared.count);
@@ -9138,17 +9141,22 @@ void enqueue_qsa_cohort_tile(const QsaCohortPrepared& prepared, std::span<const 
             // own KV frontier, including its grouped-score and tail policies.
             per_session(batch_prelude ? 124U : 127U);
         }
-    } else if (merge_part2 && !pool_checks && !known_window_cohort_feature_off("qsaseg") && !known_window_cohort_feature_off("qsa2")) {
-        static const bool noted = [&] {
-            std::fprintf(stderr, "lever active: STRIX_COHORT_QSA2_MERGED (%s, first launch: %zu segments)\n",
-                merge_part2_setting < 0 ? "automatic" : "forced", segments.size());
-            return true;
-        }();
-        static_cast<void>(noted);
-        enqueue_qsa_cohort_part2(prepared, segments, pools, slot, false);
-    } else if (merge) {
-        all_rows(1U); per_session(2U | 4U); all_rows(8U); per_session(16U); all_rows(32U); per_session(64U);
-    } else per_session(127U);
+    } else {
+        const auto route = known_window_qsa_tile_route({false, false, false,
+            merge_part2 && !pool_checks && !known_window_cohort_feature_off("qsaseg") && !known_window_cohort_feature_off("qsa2"), merge});
+        known_window_qsa_tile_census_add(route);
+        if (route == QsaTileRoute::merged_part2) {
+            static const bool noted = [&] {
+                std::fprintf(stderr, "lever active: STRIX_COHORT_QSA2_MERGED (%s, first launch: %zu segments)\n",
+                    merge_part2_setting < 0 ? "automatic" : "forced", segments.size());
+                return true;
+            }();
+            static_cast<void>(noted);
+            enqueue_qsa_cohort_part2(prepared, segments, pools, slot, false);
+        } else if (route == QsaTileRoute::segments) {
+            all_rows(1U); per_session(2U | 4U); all_rows(8U); per_session(16U); all_rows(32U); per_session(64U);
+        } else per_session(127U);
+    }
     // As enqueue_qsa_window_rows: keep only the blocks committed before this window (its rows may be rejected).
     for (std::size_t s = 0; s < prepared.segments.size(); ++s)
         if (pools[s] && (accesses.empty() || !accesses[s]))

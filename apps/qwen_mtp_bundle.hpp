@@ -294,9 +294,9 @@ inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& pr
         if (!profile.target.context_draft_vocab && in.vocabulary_dir.empty() &&
             ((key=="--mtp-draft-context-vocab" && prefix_vocabulary.empty()) || key=="--mtp-draft-q4")) continue;
         if (depth != 0U) {
-            // depth d verifies d+1 rows: one window of d+1 rows (2, 4 or 8)
-            const auto rows = depth + 1U <= 2U ? 2U : depth + 1U <= 4U ? 4U : 8U;
-            if (key=="--mtp-candidate-depth") {put(key,std::to_string(depth));continue;}
+            // depth d verifies in the smallest 2/4/8-row window holding d+1 rows, drafted full (1, 3 or 7)
+            const auto rows = spec::fixed_depth_window_rows(depth);
+            if (key=="--mtp-candidate-depth") {put(key,std::to_string(spec::fixed_depth_admitted(depth)));continue;}
             if (key=="--mtp-target-window-rows" || key=="--mtp-target-window-rows-set") {put(key,std::to_string(rows));continue;}
         }
         if (key=="--mtp-draft-vocab") {

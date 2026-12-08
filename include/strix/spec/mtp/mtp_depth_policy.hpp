@@ -48,6 +48,17 @@ inline constexpr char mtp_depth_policy_env[] = "STRIX_MTP_DEPTH_POLICY";
     return target_default;
 }
 
+// A bundle depth d verifies in one window of the shared 2/4/8-row set: the smallest window holding d+1 rows. The
+// verifier admits a window only when the draft fills it (candidate depth >= rows - 1, the MTP option parser), so the
+// depth the bundle passes is that window's capacity: 1, 3 or 7. Depths 2, 4..6 round up to it; passing them as they
+// are left the window unfilled and the whole request fell back to serial decode.
+[[nodiscard]] constexpr std::uint32_t fixed_depth_window_rows(std::uint32_t depth) noexcept {
+    return depth + 1U <= 2U ? 2U : depth + 1U <= 4U ? 4U : 8U;
+}
+[[nodiscard]] constexpr std::uint32_t fixed_depth_admitted(std::uint32_t depth) noexcept {
+    return depth ? fixed_depth_window_rows(depth) - 1U : 0U;
+}
+
 // Default of STRIX_MTP_DEVICE_HANDOFF: ON (measured, g32f Q4_K EXACT C1 MTP 256 tokens, adaptive depth, ids identical),
 // OFF under YaRN. With the reconciliation's teacher rows left queued behind the next draft chain (same launches, same
 // stream order) a cycle's host waits are the chain finish and the verify window only. The depth policy does not

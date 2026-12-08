@@ -410,6 +410,14 @@ int main(int argc,char** argv) try {
         require(!profile_mtp_bundle_route_windows(*find_mtp_draft_profile("qwen4-base"), true) &&
                     !profile_mtp_bundle_route_windows(*find_mtp_draft_profile("qwen4-base"), false),
                 "a fixed depth drops the batched route's window set on both routes");
+        // A depth between window capacities fills the next window instead of leaving it unfilled (the option parser
+        // refuses candidate depth < rows - 1, and the bundle then fell back to serial decode).
+        env(control, "2");
+        require(option("--mtp-candidate-depth") == "3" && option("--mtp-target-window-rows-set") == "4",
+                "depth 2 drafts the full 4-row window");
+        env(control, "5");
+        require(option("--mtp-candidate-depth") == "7" && option("--mtp-target-window-rows") == "8",
+                "depth 5 drafts the full 8-row window");
         env(control, "3tail");
         refuses([&] { (void)option("--mtp-candidate-depth"); });
         env(control, "");

@@ -51,6 +51,18 @@ void resident_mtp_depth_policy() {
         }
     }
 
+    // A bundle depth fills its verify window: the option parser refuses a window with candidate depth < rows - 1,
+    // which turned depths 2, 4, 5 and 6 into serial decode.
+    for (std::uint32_t d = 1U; d <= 7U; ++d) {
+        const auto rows = sp::fixed_depth_window_rows(d), admitted = sp::fixed_depth_admitted(d);
+        MC_CHECK(rows == 2U || rows == 4U || rows == 8U, "depth %u verifies in a shared window (rows %u)", d, rows);
+        MC_CHECK(rows >= d + 1U && rows / 2U < d + 1U, "depth %u takes the smallest window holding it", d);
+        MC_CHECK(admitted == rows - 1U && admitted >= d, "depth %u fills its %u-row window (admitted %u)", d, rows,
+                 admitted);
+    }
+    MC_CHECK(sp::fixed_depth_admitted(0U) == 0U, "depth 0 keeps the adaptive window set");
+    MC_CHECK(sp::fixed_depth_admitted(2U) == 3U && sp::fixed_depth_admitted(5U) == 7U, "2 -> 3 and 5 -> 7");
+
     // Production bundle depth: a capped target default (Qwen4: 1) yields to fixed:N without the profile key.
     const auto adaptive_policy = sp::parse_mtp_depth_policy("adaptive");
     const auto fixed3 = sp::parse_mtp_depth_policy("fixed:3"), fixed8 = sp::parse_mtp_depth_policy("fixed:8");

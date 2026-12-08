@@ -166,6 +166,15 @@ inline constexpr Lever table[] = {
      .source = "explicit FAST/TURBO candidate on the batched eight-head route; identity and timing pending",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "qsa-tr8-v1"}}},
      .env_flag_match = EnvFlagMatch::exact, .omit_builtin_ladder = true},
+    // Explicit draft outside READY (strix/prefill_identity.hpp qsa_union_cap_active): N > 0 caps the selected union of the
+    // FAST QSA prefill route and changes attention; 0 keeps the exact selection. Every N shares one implementation
+    // identity (the cap enters the prefill identity name); "1" stands for that class in the enumerated admission.
+    {.name = "qsa_union_cap", .env = "STRIX_QPF2K_QSA_UNION_CAP", .option = "", .value = {},
+     .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, false},
+     .runnable = {false, true, false, true}, .target = "QSA prefill union cap N", .off = "0",
+     .source = "explicit draft outside READY; changes attention; quality and timing gates pending",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "qsa-union-cap-v1"}}},
+     .omit_builtin_ladder = true},
     {.name = "ple_rows_f16", .env = "STRIX_PREFILL_PLE_ROWS_F16", .option = "",
      .value = {"", "", "", "1"}, .builtin = "0",
      .kind = Kind::bit_changing, .ready = {true, false, true, false}, .runnable = {false, false, false, true},

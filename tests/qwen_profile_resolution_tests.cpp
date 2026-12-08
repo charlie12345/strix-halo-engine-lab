@@ -637,6 +637,51 @@ void prefill_candidate_pending_admission() {
         }
     }
 }
+// The QSA union cap draft through the same admission on both startup entry points: refused under EXACT / quality,
+// pending-only under FAST / TURBO; its default 0 runs everywhere.
+void qsa_union_cap_admission() {
+    const auto refused = [](const dc::Options& o, const Env& env) {
+        try { (void)dc::initialize_prefill_config({o, env}); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    for (const auto* tier : {"exact", "quality", "fast", "turbo"}) {
+        auto cli = options({"decoder", "model.gguf", "1", "--profile", tier, "--no-mtp"});
+        auto server = cli;
+        server.http_serve = true;
+        const bool exact = std::string_view(tier) == "exact" || std::string_view(tier) == "quality";
+        for (const auto* entry : {&cli, &server}) {
+            check(!refused(*entry, {{"STRIX_QPF2K_QSA_UNION_CAP", "0"}}), "the default union cap 0 runs in every tier");
+            check(refused(*entry, {{"STRIX_QPF2K_QSA_UNION_CAP", "64"}}), "a nonzero union cap needs pending admission");
+            check(refused(*entry, {{"STRIX_QPF2K_QSA_UNION_CAP", "64"}, {"STRIX_QWEN_PROFILE_ALLOW_PENDING", "1"}}) == exact,
+                  "EXACT refuses the union cap even under pending admission; FAST / TURBO run it");
+        }
+    }
+}
+// The dense-A8 recipe is the EXACT reference only on the routes that run it as such (automatic tiled prompt route,
+// MTP windows, known-prefix full-row windows); on plain serial C1 decode EXACT refuses it. exact-v5 runs everywhere.
+void dense_a8_reference_routes() {
+    struct Route { const char* name; void (*set)(dc::Options&); bool reference; };
+    const Route routes[] = {
+        {"plain serial C1", [](dc::Options&) {}, false},
+        {"automatic tiled prompt", [](dc::Options& o) { o.automatic_prefill = true; }, true},
+        {"MTP windows", [](dc::Options& o) { o.mtp.enabled = true; }, true},
+        {"known-prefix full rows", [](dc::Options& o) { o.known_prefix_window = o.known_prefix_full_rows = true; }, true},
+    };
+    for (const auto& route : routes)
+        for (const auto tier : {pr::Name::standard, pr::Name::quality, pr::Name::fast, pr::Name::turbo})
+            for (const auto recipe : {strix::DecodeNumericalProfile::exact_v5, dc::dense_a8_profile}) {
+                dc::Options o;
+                route.set(o);
+                o.product_profile_requested = tier;
+                o.numerical_profile = recipe;
+                bool refused = false;
+                try { dc::require_numerical_recipe_tier(o, true); } catch (const std::invalid_argument&) { refused = true; }
+                const bool expect = recipe == dc::dense_a8_profile && strix::profile::exact_class(tier) && !route.reference;
+                if (refused != expect)
+                    throw std::runtime_error(std::string("dense-A8 reference route: ") + route.name + " under " + pr::name(tier));
+                ++checks;
+            }
+}
 // The explicit recipe override through the startup option parser (the same parse_options the CLI and the HTTP server
 // call): EXACT and quality refuse every recipe except the reference of a supported route, before any device work.
 void numerical_profile_tier_override() {
@@ -682,6 +727,8 @@ int main(int argc,char** argv) try {
     qsa_prefill_candidates();
     explicit_admission_matrix();
     prefill_candidate_pending_admission();
+    qsa_union_cap_admission();
+    dense_a8_reference_routes();
     numerical_profile_tier_override();
     q8_layout_startup();
     product_matrix(); admission_matrix(); defaults_matrix(); config_matrix(); identities();

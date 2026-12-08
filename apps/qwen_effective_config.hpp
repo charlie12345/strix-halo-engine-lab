@@ -892,6 +892,12 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
             it == result.environment.end() ? std::string_view("1") : std::string_view(it->second), pending_allowed,
             o.product_profile_inputs);
     }
+    // The QSA union cap (an explicit draft outside READY, read by the launchers from the process environment): any
+    // nonzero cap passes the same admission through its profile row.
+    if (const auto cap = result.environment.find("STRIX_QPF2K_QSA_UNION_CAP");
+        cap != result.environment.end() && parse_qsa_union_cap(cap->second) != 0U)
+        qwen::profile::require_explicit_admission(requested_tier, "qsa_union_cap", cap->second, pending_allowed,
+            o.product_profile_inputs);
     if ((result.prefill_option_mask & (kPrefillIndexScoreTall | prefill_option_bit(PrefillOption::qsa_attend_tr8))) &&
         !o.product_profile.is_turbo() && o.product_profile.profile != strix::profile::Name::fast)
         throw std::invalid_argument("tall QSA index scores and TR=8 attend require --profile fast|turbo");

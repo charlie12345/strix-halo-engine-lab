@@ -576,7 +576,10 @@ TURBO index and PLE incumbents). Every other value (C32 rev 3, C64, tall pooled 
 scores, PLE and gate rows outside TURBO, TR=8 attend) needs `--allow-pending` / `STRIX_QWEN_PROFILE_ALLOW_PENDING=1`,
 on the CLI and the HTTP server alike, and EXACT refuses every bit-changing value. The same shared check covers every
 explicit switch of the [profile table](../include/strix/qwen_profile_table.hpp) and the final `--numerical-profile` /
-`--prefill-numerical-profile` recipe: EXACT admits only `exact-v5` and the dense-A8 reference recipe.
+`--prefill-numerical-profile` recipe: EXACT admits `exact-v5`, and the dense-A8 recipe only on the routes that run it
+as their reference (automatic tiled prompt route, MTP windows, known-prefix full-row windows; refused on plain serial
+decode). The QSA union cap draft (`STRIX_QPF2K_QSA_UNION_CAP=N`, N > 0) has a profile row of its own: EXACT refuses it
+and FAST / TURBO run it only with `--allow-pending`; 0 keeps the exact selection.
 
 Use `--prefill-exact-fp16`, `prefill_exact_fp16 = true`, or `STRIX_PREFILL_EXACT_FP16=1`
 to switch all arithmetic options in this registry off. `--prefill-disable` accepts comma-separated names and can be repeated;

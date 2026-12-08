@@ -1187,14 +1187,26 @@ inline strix::qwen::profile::Name admission_tier(const Options& options) {
     if (!options.product_profile.entries.empty()) return options.product_profile.profile;
     return options.product_profile_requested.value_or(strix::qwen::profile::kImplicit);
 }
-inline void require_numerical_recipe_tier(const Options& options) {
+// The routes whose EXACT reference recipe is the dense-A8 recipe (the row's exact_reference): the automatic tiled
+// prompt route (resolve_prompt_route, the HTTP server adoption and the YaRN route set it), the MTP windows and the
+// known-prefix full-row windows that compile the same operators. Plain serial C1 decode keeps exact-v5.
+inline bool dense_a8_reference_route(const Options& o) {
+    return o.automatic_prefill || o.mtp.enabled || (o.known_prefix_window && o.known_prefix_full_rows);
+}
+// `route_resolved`: the route is final (apply_numerical_profile), so the dense-A8 reference is admitted under EXACT
+// only on a route above; at startup parsing the route is not resolved yet and the row's declaration applies.
+inline void require_numerical_recipe_tier(const Options& options, bool route_resolved = false) {
+    namespace qp = strix::qwen::profile;
+    std::array<qp::Lever, 1> row{};
+    for (const auto& lever : qp::levers()) if (lever.name == "decode_numerical_profile") row[0] = lever;
+    if (route_resolved && !dense_a8_reference_route(options)) row[0].exact_reference = {};
     const auto tier = admission_tier(options);
     const bool allow = options.product_profile_inputs.allow_pending;
-    strix::qwen::profile::require_explicit_admission(tier, "decode_numerical_profile",
-        numerical_profile_name(options.numerical_profile), allow);
+    qp::require_explicit_admission(tier, "decode_numerical_profile", numerical_profile_name(options.numerical_profile),
+        allow, {}, row);
     if (options.prefill_numerical_profile)
-        strix::qwen::profile::require_explicit_admission(tier, "decode_numerical_profile",
-            numerical_profile_name(*options.prefill_numerical_profile), allow);
+        qp::require_explicit_admission(tier, "decode_numerical_profile",
+            numerical_profile_name(*options.prefill_numerical_profile), allow, {}, row);
 }
 
 // Arithmetic overlays never silently replace the selected submission profile.
@@ -5511,7 +5523,7 @@ inline void apply_numerical_profile(
     const Options& options, const ModelContract& model, const ModelManifest& manifest,
     std::string_view content_identity, bool has_q4k_a8_runtime,
     OptimizationProfileResolution& resolution) {
-    require_numerical_recipe_tier(options);
+    require_numerical_recipe_tier(options, true);
     if (options.numerical_profile == DecodeNumericalProfile::exact_v5) return;
     validate_model_copy_cli(options);
     validate_numerical_profile_cli(options);

@@ -93,6 +93,9 @@ struct MtpDraftProfile {
     float hip_min_probability;   // qualified on HIP (Strix)
     float cuda_min_probability;  // qualified on CUDA (RTX serve); legacy 0.7 until an RTX receipt
     MtpDraftTarget target;
+    // HIP min-p of the FAST tier where it was measured apart from the other tiers (< 0: hip_min_probability).
+    // Applied on the single-request greedy route only (mtp_profile_tier_min_probability), the route it was measured on.
+    float hip_min_probability_fast = -1.0F;
 };
 
 inline constexpr std::array<MtpDraftProfile, 5> mtp_draft_profiles{{
@@ -149,7 +152,10 @@ inline constexpr std::array<MtpDraftProfile, 5> mtp_draft_profiles{{
      "f988f8525f",
      "b673f6ffe87a4c029c9241f921044c02db3515ec07d684d4f2d978760ac71808",
      "b673f6ffe87a4c029c9241f921044c02db3515ec07d684d4f2d978760ac71808", 0.5F, 0.7F,
-     mtp_qwen4_35b_a3b_target},
+     mtp_qwen4_35b_a3b_target,
+     // FAST min-p 0.35: gfx1151 Q4_K C1 CLI, Q8_0 projections, 3 interleaved rounds, ids equal: code 1404.9 -> 1394.1 ms,
+     // prose 3627.2 -> 3566.8 ms (3/3 each); EXACT (3326/3232 -> 3619/3636) and TURBO (1422/1420 -> 1476/1483) keep 0.5.
+     0.35F},
 }};
 
 // Discovery regime of a route: one sequence at a time (the single-request CLI) or the served route (cohort rounds of

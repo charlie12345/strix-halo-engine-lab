@@ -292,6 +292,16 @@ inline spec::MtpDraftProjections mtp_draft_projections(const MtpCliOptions& m) {
     const auto* profile=find_mtp_draft_profile_by_sha256(m.sidecar_sha256);
     return spec::resolve_mtp_draft_projections(profile?profile->target.draft_projections:spec::mtp_draft_projections_incumbent);
 }
+// The FAST-tier min-p of a registry drafter measured apart from its other tiers (MtpDraftProfile::
+// hip_min_probability_fast), on the route it was measured on: the single-request greedy route (CLI, --http-batch 0).
+// STRIX_MTP_PROFILE_MIN_P (one value for every tier) wins. The CLI and the HTTP server resolve it here after the
+// product tier is known. Proposals only: emitted tokens are unchanged.
+inline std::optional<float> mtp_profile_tier_min_probability(const MtpDraftProfile& draft, strix::qwen::profile::Name tier,
+    MtpDraftRegime regime, bool greedy, bool min_p_override) noexcept {
+    if(min_p_override || !greedy || draft.hip_min_probability_fast<0.0F || tier!=strix::qwen::profile::Name::fast ||
+       regime!=MtpDraftRegime::single_request) return std::nullopt;
+    return draft.hip_min_probability_fast;
+}
 // Bind the shared ranking to the compact proposal head. Its row IDs still
 // address the full target vocabulary and the target head keeps its own storage.
 inline void apply_mtp_proposal_policy(HipMtpDraftHeadConfig& draft, const MtpCliOptions& options,
@@ -3256,6 +3266,13 @@ inline Options parse_options(
                 for (auto& arg:expanded) pointers.push_back(arg.data());
                 auto result=parse_options(static_cast<int>(pointers.size()),pointers.data(),defer_qpf2k_defaults,
                     off?"serial-retry":bundle, assets, device_class, device_product);
+                if (!off && profile_bundle_made && profile_drafter && !result.mtp.window_rows_set.empty())
+                    if (const auto fast_min_p=mtp_profile_tier_min_probability(*find_mtp_draft_profile(profile_drafter->name),
+                            result.product_profile.profile,strix::mtp_draft_regime_for_route(http_serve,http_single_route),
+                            !mtp_sampling(result.mtp),envcfg::lookup_unrecorded("STRIX_MTP_PROFILE_MIN_P")!=nullptr)) {
+                        char text[32];std::snprintf(text,sizeof text,"%.6g",static_cast<double>(*fast_min_p));
+                        result.mtp.spec_min_p=*fast_min_p;synthesized_text+=std::string("--mtp-spec-min-p-fast\n")+text+"\n";
+                    }
                 result.mtp.runtime_automatic = !off && decision.source=="default";
                 result.http_drafter_served_pinned = !off && drafter_served_pinned && profile_bundle_made;
                 if (!off) result.mtp_bundle_synthesized=synthesized_text;

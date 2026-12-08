@@ -91,6 +91,26 @@ int main() try {
     }
     require(refused, "a min-p outside [0, 1] is refused");
     env("STRIX_MTP_PROFILE_MIN_P", "");
+
+    // FAST-tier min-p (MtpDraftProfile::hip_min_probability_fast): only FAST, greedy, the single-request route and no
+    // STRIX_MTP_PROFILE_MIN_P; every other tier and route keeps the profile's hip_min_probability.
+    using Tier = strix::qwen::profile::Name;
+    const auto& q1207 = *profile;
+    const auto fast = mtp_profile_tier_min_probability(q1207, Tier::fast, MtpDraftRegime::single_request, true, false);
+    require(fast && *fast == q1207.hip_min_probability_fast && *fast < q1207.hip_min_probability,
+            "qwen4-1207 FAST single-request greedy takes its measured FAST min-p");
+    require(!mtp_profile_tier_min_probability(q1207, Tier::turbo, MtpDraftRegime::single_request, true, false) &&
+                !mtp_profile_tier_min_probability(q1207, Tier::standard, MtpDraftRegime::single_request, true, false),
+            "EXACT and TURBO keep the profile min-p (measured slower with the FAST value)");
+    require(!mtp_profile_tier_min_probability(q1207, Tier::fast, MtpDraftRegime::served, true, false),
+            "served cohorts keep the profile min-p (not measured there)");
+    require(!mtp_profile_tier_min_probability(q1207, Tier::fast, MtpDraftRegime::single_request, false, false),
+            "sampled decoding keeps the profile min-p");
+    require(!mtp_profile_tier_min_probability(q1207, Tier::fast, MtpDraftRegime::single_request, true, true),
+            "STRIX_MTP_PROFILE_MIN_P wins");
+    require(!mtp_profile_tier_min_probability(*find_mtp_draft_profile("qwen4-base"), Tier::fast,
+                                              MtpDraftRegime::single_request, true, false),
+            "a drafter without a FAST receipt keeps its min-p");
     std::cout << "mtp draft projections tests passed\n";
     return 0;
 } catch (const std::exception& error) {

@@ -101,7 +101,11 @@ keeps the target token IDs. `STRIX_MTP_DECODE_VOCAB=0` and
 For depth qualification use `STRIX_MTP_PROFILE_DRAFT_DEPTH=adaptive` with the
 registry-synthesized bundle and its 2/4/8-row verifier owners. `STRIX_MTP_PROFILE_MIN_P=P` replaces the
 profile's min-p in that bundle (`0` = no confidence cut, so `STRIX_MTP_PROFILE_DRAFT_DEPTH=3` drafts all three
-rows every cycle).
+rows every cycle). A registry drafter may carry a FAST-tier min-p measured apart from its other tiers
+(`MtpDraftProfile::hip_min_probability_fast`): qwen4-1207 drafts to min-p 0.35 under `--profile fast` on the
+single-request greedy route (CLI, `--http-batch 0`) and keeps 0.5 in EXACT, TURBO, sampled decoding and served
+cohorts (0.35 measured slower in EXACT and TURBO, unmeasured on cohorts). `STRIX_MTP_PROFILE_MIN_P` wins in every
+tier; the applied value enters the bundle identity text (`--mtp-spec-min-p-fast`).
 
 The drafter's eleven projections run from the storage its target declares
 (`include/strix/spec/mtp/mtp_draft_projections.hpp`, `MtpDraftTarget::draft_projections`): Qwen4-35B-A3B keeps

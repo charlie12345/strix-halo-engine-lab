@@ -54,6 +54,28 @@ reports `ngram_rows` and `ngram_accepted`.
 Campaign (tok/s, decode): document correction English 81.1 → 85.8 (+5.8 %), Spanish 80.3 → 86.5 (+7.7 %);
 English chat 46.1 → 46.2 and Spanish summary 55.2 → 55.0 (the gate did not open: within noise).
 
+## Greedy lookup draft (history copy): on by default
+
+The history-copy drafter (`include/strix/spec/lookup/history_copy.hpp`, identity `mtp-history-copy-gpu-v1`) keeps the
+last 2,048 committed tokens of the request. Before each greedy MTP cycle it looks for the newest earlier occurrence of
+the last eight tokens (the pending token included). On a hit it proposes the tokens that followed, as many rows as
+every matching occurrence agrees on (at most the 7 draft rows of the window), and the cycle skips the predictor
+forward. A miss costs one host scan and the cycle drafts as before.
+
+- Default: on (`STRIX_MTP_HISTORY_COPY` unset). It is admitted in EXACT, FAST and TURBO on greedy native prefix
+  windows with the ordinary controller. It only proposes; the target verifies every row on the same window owners.
+  QUALITY loops, baseline, YaRN, golden dumps, sampling and the survival controller decline it with a named reason.
+- Off switch: `STRIX_MTP_HISTORY_COPY=off` at startup. A server request with `"ngram_draft": false` also turns it off
+  for that request.
+- One binding covers the command line, the served lone lane and every served cohort lane (each lane's greedy runtime).
+  `--print-effective-config` and `GET /v1/capabilities` report `mtp_history_copy` (requested, admitted, reason,
+  identity). Responses report the probe counts, hits, proposed, verified and accepted rows and `probe_ms`.
+- The probe runs on the host: the history ring is host memory and the cycle branches on the result. The proposal is
+  the same rule the earlier one-block device pass computed (`strix-mtp-history-copy-tests` checks both forms).
+- Device evidence still required for the default: identical ids and state digests with `off` and the default in EXACT
+  and FAST (command line, served C1 and C4), and per-class decode time (copy and control prompts):
+  `tests/mtp_history_copy_gpu_gate.py`.
+
 ## Adaptive depth by decode regime
 
 Set `STRIX_SPEC_ADAPTIVE_DEPTH=regime` to evaluate separate model acceptance histories in the shared block arbiter.

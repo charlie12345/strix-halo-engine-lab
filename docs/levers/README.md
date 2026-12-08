@@ -1479,7 +1479,7 @@ Removal candidates, not proven dead.
 | `STRIX_MTP_GREEDY_ROWS` | text | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_MTP_HC_PERSISTENT` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_MTP_HC_ROWS` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_MTP_HISTORY_COPY` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_MTP_HISTORY_COPY` | text | site | unclassified | `docs/engine/speculative/decode-defaults.md` |
 | `STRIX_MTP_JOINT_PLAN` | text | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_MTP_JOINT_RULE_FILE` | text | site | unclassified | `docs/engine/scheduling/joint-serving-windows.md` |
 | `STRIX_MTP_LOGITS_DIGEST` | flag | off | unclassified | `docs/engine/decode/sampled-decoding.md` |

@@ -1249,7 +1249,7 @@
 {"STRIX_MTP_GREEDY_ROWS", "text", "site", "unclassified", "docs/decisions/decision-register.md"},
 {"STRIX_MTP_HC_PERSISTENT", "flag", "off", "unclassified", ""},
 {"STRIX_MTP_HC_ROWS", "flag", "on", "unclassified", ""},
-{"STRIX_MTP_HISTORY_COPY", "text", "site", "unclassified", ""},
+{"STRIX_MTP_HISTORY_COPY", "text", "site", "unclassified", "docs/engine/speculative/decode-defaults.md"},
 {"STRIX_MTP_JOINT_PLAN", "text", "site", "unclassified", "docs/decisions/decision-register.md"},
 {"STRIX_MTP_JOINT_RULE_FILE", "text", "site", "unclassified", "docs/engine/scheduling/joint-serving-windows.md"},
 {"STRIX_MTP_LOGITS_DIGEST", "flag", "off", "unclassified", "docs/engine/decode/sampled-decoding.md"},

@@ -212,7 +212,8 @@ struct MtpCliOptions {
     // default (=auto) runs it wherever it is admissible: its learned per-request gate stays closed unless
     // the output copies the context.
     bool ngram_draft=false,ngram_off=false;
-    lookup::HistoryCopyMode history_copy=lookup::HistoryCopyMode::off;
+    // Greedy lookup draft (history copy): on by default where admitted; STRIX_MTP_HISTORY_COPY=off disables it.
+    lookup::HistoryCopyMode history_copy=lookup::history_copy_default;
     bool history_copy_ordinary_controller=true;
     // =ctx / =copy (experimental, never by default): the context drafter (strix/mtp_context_draft.hpp) replaces
     // the extension, required like =on; copy also lets long context spans replace confident drafts.
@@ -842,8 +843,7 @@ inline lookup::HistoryCopyAdmission mtp_history_copy_admission(const Options& o)
     const auto tier=o.product_profile.profile;
     const bool native_window=o.mtp.enabled && o.mtp.draft_chain && o.mtp.window_prefix && o.mtp.window_rows &&
         !o.baseline && !o.mtp.metadata_only && o.mtp.golden_dump.empty() && o.rotary.mode()!=RotaryMode::yarn;
-    return lookup::resolve_history_copy(o.mtp.history_copy,
-        tier==decltype(o.product_profile.profile)::fast || tier==decltype(o.product_profile.profile)::turbo,
+    return lookup::resolve_history_copy(o.mtp.history_copy,tier!=decltype(o.product_profile.profile)::quality,
         native_window,!mtp_sampling(o.mtp),o.mtp.history_copy_ordinary_controller);
 }
 

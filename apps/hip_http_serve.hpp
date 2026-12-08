@@ -517,8 +517,7 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
         config.capabilities = options.http_capabilities;
         config.capabilities_extra = [modes=session_modes_json(options), policy=cache_activation_json(options), &options](serve::Json& out) {
             out.set("profile", serve::parse_json(options.product_profile.json()));
-            if (options.mtp.history_copy!=lookup::HistoryCopyMode::off)
-                out.set("mtp_history_copy",mtp_history_copy_policy(options));
+            out.set("mtp_history_copy",mtp_history_copy_policy(options));
             out.set("kv", serve::parse_json(options.kv.json()));
             qwen_rotary_capabilities(out);
             out.set("cache_policy",policy);
@@ -890,8 +889,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
         prefix_batch_cert_capabilities(cert,options);
         cert.set("cache_policy",cache_activation_json(options));
         prefix_cache_capabilities(cert,options);
-        if (options.mtp.history_copy!=lookup::HistoryCopyMode::off)
-            cert.set("mtp_history_copy",mtp_history_copy_policy(options));
+        cert.set("mtp_history_copy",mtp_history_copy_policy(options));
         config.capabilities_extra = [modes=session_modes_json(options), cert=std::move(cert), profile=options.product_profile](serve::Json& out) {
             out.set("profile", serve::parse_json(profile.json()));
             qwen_rotary_capabilities(out);

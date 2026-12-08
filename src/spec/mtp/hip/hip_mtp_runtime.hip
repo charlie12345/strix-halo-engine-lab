@@ -508,7 +508,7 @@ struct HipMtpRuntime::Impl {
             // bounded lookahead.
             // An unset switch arms the cut only with the confidence cut: an armed member leaves the shared Q8 draft
             // head rows of a multi-session draft batch (draft_q8_shared_members), which costs served Q4_K FAST C4
-            // 159.6 -> 143.1 tok/s (k-mrbuild2, cluster2). Setting the switch (1 or 0) decides it everywhere.
+            // 159.6 -> 143.1 tok/s (same binary, quiet node). Setting the switch (1 or 0) decides it everywhere.
             static const bool device_cut=envcfg::flag("STRIX_MTP_DEVICE_CUT",true);
             static const bool explicit_cut=envcfg::lookup_unrecorded("STRIX_MTP_DEVICE_CUT")!=nullptr;
             static const auto cut_ahead_setting=envcfg::integer("STRIX_MTP_DEVICE_CUT_AHEAD",0);

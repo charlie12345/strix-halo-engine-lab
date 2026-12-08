@@ -167,7 +167,7 @@ static_assert(!prompt_moe_wmma_request_withdrawn(false, 1U) && prompt_moe_wmma_r
 // A request for an operand on a compatible pack can select its grouped
 // envelope. The explicit envelope-off and prefill master switches win.
 // Native H32 (a TURBO-only pack): TURBO selects the envelope at any prompt length, because the only other H32 prompt
-// route is the per-token wave-rows step (receipt k-h32fix t1, same entry on its own build, cluster1 C1 TURBO prefill:
+// route is the per-token wave-rows step (receipt k-h32fix t1, same entry on its own build, C1 TURBO prefill:
 // 891-961 ms per-token vs 271-435 ms envelope). FAST and the other tiers keep it an explicit request until gate v2.
 [[nodiscard]] constexpr bool prompt_moe_wmma_h32_auto(Tier tier, bool native_h32) noexcept {
     return native_h32 && tier == Tier::turbo;

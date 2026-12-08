@@ -32,7 +32,7 @@ from pathlib import Path
 from statistics import median
 import sys
 from threading import Barrier
-from time import perf_counter
+from time import perf_counter, sleep
 from urllib.request import Request, urlopen
 
 PROMPTS = [
@@ -52,6 +52,22 @@ PROMPTS = [
     "Explain the principles of supply and demand with several examples.",
     "Write a detailed account of how bread is made from wheat to loaf.",
     "Explain how neural networks learn, including gradient descent.",
+    "Write a detailed history of the bicycle and how its design changed over time.",
+    "Explain how a relational database executes a join, with examples.",
+    "Describe the ecology of a coral reef and the threats it faces.",
+    "Write a long story about a clockmaker who repairs a clock that runs backwards.",
+    "Explain how the TCP protocol provides reliable delivery over an unreliable network.",
+    "Describe the causes and course of the French Revolution in depth.",
+    "Write a thorough guide to learning a new language as an adult.",
+    "Explain how vaccines train the immune system, with historical examples.",
+    "Write a detailed review of the ideas behind object oriented design.",
+    "Describe how glaciers form, move and shape the landscape.",
+    "Explain how an operating system schedules processes and threads.",
+    "Write a long diary of a traveller crossing a desert by caravan.",
+    "Describe how photosynthesis converts light into chemical energy.",
+    "Explain the basic ideas of game theory with several examples.",
+    "Write a detailed account of how paper is made from wood pulp.",
+    "Explain how a search engine indexes and ranks web pages.",
 ]
 
 
@@ -76,7 +92,9 @@ def main():
     parser.add_argument("--concurrency", default="1,8")
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--max-tokens", type=int, default=128)
-    parser.add_argument("--prompts", type=Path, help="JSON array of distinct prompts (default: 16 built in)")
+    parser.add_argument("--prompts", type=Path, help="JSON array of distinct prompts (default: 32 built in)")
+    parser.add_argument("--settle-s", type=float, default=5.0,
+                        help="before each arm, wait up to this long for the router to report both replicas idle")
     parser.add_argument("--api-key-file", type=Path)
     parser.add_argument("--exact", action="store_true", help="require equal token IDs everywhere")
     args = parser.parse_args()
@@ -139,8 +157,16 @@ def main():
     for count in levels:
         rates = {"one": [], "pair": []}
         placed = {}
+        skew = []
         for trial in range(args.trials):
             for arm in (("one", "pair") if trial % 2 == 0 else ("pair", "one")):
+                # The router's least-loaded rule counts load it polled from a worker that it did not place (the
+                # one-worker arm talks to worker A directly): start each arm only once the router reports both
+                # replicas idle, so the previous arm's tail never decides this arm's placement.
+                settled = settle(args.front, key, args.settle_s)
+                if settled is not None:
+                    print(f"SETTLE c={count} trial={trial + 1} arm={arm} timeout {args.settle_s:.1f} s load={settled}")
+                trial_placed = {}
                 barrier = Barrier(count + 1)
                 with ThreadPoolExecutor(max_workers=count) as pool:
                     work = [pool.submit(request, origins[arm], p, barrier) for p in prompts[:count]]
@@ -159,16 +185,23 @@ def main():
                     tokens += len(ids)
                     if arm == "pair":
                         placed[replica] = placed.get(replica, 0) + 1
+                        trial_placed[replica] = trial_placed.get(replica, 0) + 1
                     print(json.dumps({"arm": arm, "c": count, "trial": trial + 1, "request": i, "replica": replica,
                                       "tokens": len(ids), "ids_equal_c1": same, "queue_ms": stats.get("queue_ms"),
                                       "prefill_ms": stats.get("prefill_ms"), "decode_ms": stats.get("decode_ms")}))
                 rates[arm].append(tokens / elapsed)
+                if arm == "pair" and count >= 2:
+                    low = min(trial_placed.get(r, 0) for r in ("0", "1"))
+                    ratio = max(trial_placed.values()) / low if low else float("inf")
+                    skew.append(ratio)
+                    print(f"PLACEMENT c={count} trial={trial + 1} placed={json.dumps(trial_placed, sort_keys=True)} "
+                          f"max_over_min={ratio:.2f}")
         one, pair = median(rates["one"]), median(rates["pair"])
         alone = f" standalone_tok_s={median(standalone[count]):.1f} pair_vs_standalone={pair / median(standalone[count]):.3f}" \
             if standalone.get(count) else ""
         print(f"RESULT c={count} one_tok_s={one:.1f} pair_tok_s={pair:.1f} ratio={pair / one:.3f} "
               f"one_runs={','.join(f'{r:.1f}' for r in rates['one'])} pair_runs={','.join(f'{r:.1f}' for r in rates['pair'])} "
-              f"placed={json.dumps(placed, sort_keys=True)}{alone}")
+              f"placed={json.dumps(placed, sort_keys=True)} worst_max_over_min={max(skew) if skew else 1.0:.2f}{alone}")
     print(f"EXACT {'checked' if args.exact else 'observed'} {checked} responses equal to the "
           f"{'standalone' if args.reference else 'C1'} reference")
     status, _ = fetch(args.front, "/router/status", api_key=key)
@@ -182,6 +215,20 @@ def main():
         return 4
     print("VERDICT PASS")
     return 0
+
+
+def settle(front, key, limit_s):
+    """None once the router reports every replica idle (busy + queued + in flight = 0), else the last loads seen."""
+    deadline = perf_counter() + limit_s
+    while True:
+        status, _ = fetch(front, "/router/status", api_key=key)
+        loads = [int((r.get("capacity") or {}).get("slots_busy") or 0) + int((r.get("capacity") or {}).get("queue_depth") or 0)
+                 + int(r.get("inflight") or 0) for r in status.get("replicas", [])]
+        if loads and not any(loads):
+            return None
+        if perf_counter() >= deadline:
+            return loads
+        sleep(0.05)
 
 
 def make_request(args, key):

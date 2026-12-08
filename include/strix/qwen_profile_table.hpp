@@ -323,7 +323,30 @@ inline constexpr ::strix::profile::RegimeGate fast_regimes[] = {
 
 // TURBO gate v2 ledger (strix::profile::GateRecord tier turbo, strix/profile/gate_records.hpp; tests/profile_tier_superset_tests.cpp): every TURBO-only cell the
 // TURBO column selects names its gate v2 verdict (gate_v2.py qual --tier turbo); FAIL / HOLD rows may not be selected.
-inline constexpr std::array<::strix::profile::GateRecord, 0> turbo_gates{};
+// Gate set k-gatev2-q4k-l2048-r120 (frozen kit: 32 plain-text windows, 2,048-token prompts, 120 held-out rows each,
+// 3,840 rows; MTP off): the default qwen-turbo-v1 column on Qwen4 35B-A3B Q4_K, i.e. the FAST set plus the four
+// TURBO-only cells it selects there (index_proj_wmma, index_score_wmma, ple_rows_f16, gdn_gates_f16; head_q4,
+// decode_q6p, decode_q4, moe_route_ctrl and cap9 do not run in that regime), judged against EXACT on one k-allin62 HIP
+// binary (exact REF logits bitwise equal to the kit reference in 32/32 windows). Replay (expert routes of the reference)
+// KL 0.00020, top-1 0.9917, dNLL -0.00010 (se 0.00043); free-running KL 0.01245, top-1 0.9591, dNLL -0.00288; route flip
+// ratio 1.14; every class final and PASS under the TURBO bars, and also under the FAST bars. One prompt-length band
+// (2,048 tokens): longer prompt bands stay unjudged by this record. The record is the column's (all four cells together).
+inline constexpr ::strix::profile::ClassVerdict turbo_column_l2048_classes[] = {
+    {"chat", "L2048", ::strix::profile::GateVerdict::pass, 840},
+    {"code", "L2048", ::strix::profile::GateVerdict::pass, 840},
+    {"prose-en", "L2048", ::strix::profile::GateVerdict::pass, 840},
+    {"prose-es", "L2048", ::strix::profile::GateVerdict::pass, 1320},
+};
+inline constexpr std::array<::strix::profile::GateRecord, 4> turbo_gates{{
+    {"index_proj_wmma", "qwen4-35b-a3b-q4_k", "k-gatev2-q4k-l2048-r120 turbo column", ::strix::profile::GateVerdict::pass,
+     turbo_column_l2048_classes, Name::turbo},
+    {"index_score_wmma", "qwen4-35b-a3b-q4_k", "k-gatev2-q4k-l2048-r120 turbo column", ::strix::profile::GateVerdict::pass,
+     turbo_column_l2048_classes, Name::turbo},
+    {"ple_rows_f16", "qwen4-35b-a3b-q4_k", "k-gatev2-q4k-l2048-r120 turbo column", ::strix::profile::GateVerdict::pass,
+     turbo_column_l2048_classes, Name::turbo},
+    {"gdn_gates_f16", "qwen4-35b-a3b-q4_k", "k-gatev2-q4k-l2048-r120 turbo column", ::strix::profile::GateVerdict::pass,
+     turbo_column_l2048_classes, Name::turbo},
+}};
 
 // Receipts of the cap9 TURBO rows (eng_land Q-CAP, binary 88ce20962408081f, p8192, same ticket, FAST vs FAST+cap9):
 // 4K 2107.1 -> 2047.1 ms; 8K 4020.9 (3 valid) -> 3919.3 ms (4/4 valid), +2.6 %; 32K 16140.4 -> 15846.1 ms, +1.9 %.

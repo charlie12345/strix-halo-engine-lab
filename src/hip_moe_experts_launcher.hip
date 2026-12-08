@@ -27,6 +27,7 @@
 #include "strix/hip_moe_experts_launcher.hpp"
 #include "moe_core/route_validation.hpp"
 #include "strix/moe/exact_grouped_workspace.hpp"
+#include "strix/moe/exact_rows_plan.hpp"
 #include "strix/moe/wave_rows.hpp"
 #include "strix/hip_qwen_moe_prepared.hpp"
 #include "strix/deferred_moe_status.hpp"
@@ -4088,6 +4089,31 @@ ExactKnownRows<Addr> prepare_exact_known_rows(std::span<const ExecutionDispatchC
     return out;
 }
 #include "moe_core/hip_moe_exact_rows.inc"
+// The window union plan (Summary, status, counts / touched list, offsets, pair lists of q51_known_rows::ExactUnionLayout):
+// one exact_rows_plan_kernel block, or the clear + count + scan + fill + summary dispatches (STRIX_MOE_EXACT_PLAN_FUSED=0,
+// and every step past the block's pair budget or a narrow step over 8 rows). Same plan words either way.
+template <bool Wide, template <class> class Addr>
+void exact_rows_plan(std::uint32_t list_rows, Addr<const std::uint32_t> routes, Addr<const float> weights, std::uint32_t K,
+    std::uint32_t E, std::uint32_t summary_rows, std::uint32_t active, std::uintptr_t arena,
+    const q51_known_rows::ExactUnionLayout& layout, hipStream_t stream, const char* clear_what, const char* summary_what) {
+    const auto at = [&](std::uint64_t offset) { return reinterpret_cast<std::uint32_t*>(arena + offset); };
+    auto* status = at(layout.status);
+    auto* counts = at(layout.counts);
+    auto* summary = reinterpret_cast<q51_known_rows::Summary*>(arena);
+    static const bool fused = strix::envcfg::flag("STRIX_MOE_EXACT_PLAN_FUSED", true);
+    if (fused && moe_core::exact_plan_admitted(list_rows, K, E) && (Wide || (list_rows <= 8U && summary_rows <= 8U))) {
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_plan_kernel<Addr, Wide>), dim3(1), dim3(moe_core::exact_plan_threads),
+            0, stream, routes, weights, list_rows, K, E, summary_rows, active, summary, status, counts, at(layout.offsets),
+            at(layout.pairs));
+        check_hip(hipGetLastError(), summary_what);
+        return;
+    }
+    check_hip(hipMemsetAsync(at(0), 0, layout.offsets, stream), clear_what);
+    exact_grouped_lists(list_rows, K, E, routes, weights, status, counts, counts, at(layout.offsets), at(layout.pairs), stream);
+    STRIX_HIP_LAUNCH_GGL(Wave32, exact_rows_summary_kernel<Wide>, dim3(1), dim3(32), 0, stream, at(layout.offsets), at(layout.pairs),
+        E, K, summary_rows, active, status, summary, counts);
+    check_hip(hipGetLastError(), summary_what);
+}
 // Block-GEMV chain (q4pf-moe): the completion Summary of the last min(count, 8) rows (the 8-row tile's record) in the
 // union workspace, then the rows' serial values: the q4pf-P1 grouped chain chunk by chunk in the serial scratch, or
 // launch_typed row by row (the serial launcher's own function) without one. Inactive rows get a zero routed output.
@@ -4098,15 +4124,11 @@ void exact_serial_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const 
     const std::uint32_t E = config.expert_count, K = config.top_k, H = config.hidden_size;
     const auto at = [&](std::uint64_t offset) { return reinterpret_cast<std::uint32_t*>(x.arena + offset); };
     auto* status = at(x.layout.status);
-    auto* counts = at(x.layout.counts);
     const std::uint32_t summary_first = count > 8U ? count - 8U : 0U;
     const std::uint32_t summary_active = count > 8U ? 8U : active;
-    check_hip(hipMemsetAsync(at(0), 0, x.layout.offsets, stream), "known-window exact routed rows clear");
-    exact_grouped_lists(summary_active, K, E, exact_rows_from(x.routes, summary_first), exact_rows_from(x.weights, summary_first),
-        status, counts, counts, at(x.layout.offsets), at(x.layout.pairs), stream);
-    STRIX_HIP_LAUNCH_GGL(Wave32, exact_rows_summary_kernel<false>, dim3(1), dim3(32), 0, stream, at(x.layout.offsets), at(x.layout.pairs),
-        E, K, count - summary_first, summary_active, status, reinterpret_cast<q51_known_rows::Summary*>(x.arena), counts);
-    check_hip(hipGetLastError(), "known-window exact routed rows summary");
+    exact_rows_plan<false>(summary_active, exact_rows_from(x.routes, summary_first), exact_rows_from(x.weights, summary_first), K, E,
+        count - summary_first, summary_active, x.arena, x.layout, stream, "known-window exact routed rows clear",
+        "known-window exact routed rows summary");
     const auto& t0 = x.rows.front().tensors;
     const bool h32 = moe_core::h32::paired(t0.gate.manifest->ggml_type, t0.up.manifest->ggml_type, t0.down.manifest->ggml_type);
     if (x.serial.base && !h32) {
@@ -4170,13 +4192,10 @@ void exact_known_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const E
     auto* counts = at(x.layout.counts);  // the fill cursor after the scan
     auto* offsets = at(x.layout.offsets);
     auto* pairs = at(x.layout.pairs);
-    check_hip(hipMemsetAsync(at(0), 0, x.layout.offsets, stream), "known-window exact routed rows clear");
-    exact_grouped_lists(active, K, E, x.routes, x.weights, status, counts, counts, offsets, pairs, stream);
     auto* summary = reinterpret_cast<q51_known_rows::Summary*>(x.arena);
     constexpr bool wide = std::is_same_v<Addr<float>, ExactCohortAddr<float>>;
-    STRIX_HIP_LAUNCH_GGL(Wave32, exact_rows_summary_kernel<wide>, dim3(1), dim3(32), 0, stream, offsets, pairs, E, K, count, active,
-        status, summary, counts);
-    check_hip(hipGetLastError(), "known-window exact routed rows summary");
+    exact_rows_plan<wide>(active, x.routes, x.weights, K, E, count, active, x.arena, x.layout, stream,
+        "known-window exact routed rows clear", "known-window exact routed rows summary");
     const bool stage_h32 = wave_rows_stage_h32(config, x.gate_kind, x.up_kind, x.down_kind);
     const dim3 gate_up_grid((I + 7U) / 8U, std::min(E, active * K), 2U);
     const bool stage_weights = wide && serve::cohort_exact_weight_reuse("moeweights");
@@ -4394,14 +4413,9 @@ void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispat
     const std::uint32_t E = config.expert_count, K = config.top_k;
     const auto at = [&](std::uint64_t offset) { return reinterpret_cast<std::uint32_t*>(x.arena + offset); };
     auto* status = at(x.layout.status);
-    auto* counts = at(x.layout.counts);
     const std::uint32_t summary_first = count > 8U ? count - 8U : 0U, summary_rows = count - summary_first;
-    check_hip(hipMemsetAsync(at(0), 0, x.layout.offsets, stream), "prompt MoE WMMA union clear");
-    exact_grouped_lists(summary_rows, K, E, exact_rows_from(x.routes, summary_first), exact_rows_from(x.weights, summary_first),
-        status, counts, counts, at(x.layout.offsets), at(x.layout.pairs), stream);
-    STRIX_HIP_LAUNCH_GGL(Wave32, exact_rows_summary_kernel<false>, dim3(1), dim3(32), 0, stream, at(x.layout.offsets), at(x.layout.pairs),
-        E, K, summary_rows, summary_rows, status, reinterpret_cast<q51_known_rows::Summary*>(x.arena), counts);
-    check_hip(hipGetLastError(), "prompt MoE WMMA summary");
+    exact_rows_plan<false>(summary_rows, exact_rows_from(x.routes, summary_first), exact_rows_from(x.weights, summary_first), K, E,
+        summary_rows, summary_rows, x.arena, x.layout, stream, "prompt MoE WMMA union clear", "prompt MoE WMMA summary");
     p.status_or = status;
     moe_q4k_a8::known_rows::enqueue_kquant_prompt(p, stream);
     enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);

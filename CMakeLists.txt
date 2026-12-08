@@ -789,6 +789,13 @@ if(BUILD_TESTING)
         "${CMAKE_CURRENT_SOURCE_DIR}/models")
     set_tests_properties(strix-moe-exact-grouped-order-tests PROPERTIES LABELS "cpu;moe")
 
+    add_executable(strix-moe-exact-plan-tests tests/moe_exact_plan_tests.cpp)
+    target_include_directories(strix-moe-exact-plan-tests PRIVATE include)
+    target_compile_features(strix-moe-exact-plan-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-moe-exact-plan-tests)
+    add_test(NAME strix-moe-exact-plan-tests COMMAND strix-moe-exact-plan-tests)
+    set_tests_properties(strix-moe-exact-plan-tests PROPERTIES LABELS "cpu;moe")
+
     add_executable(strix-exact-reduce-contract-tests tests/exact_reduce_contract_tests.cpp)
     target_compile_features(strix-exact-reduce-contract-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-exact-reduce-contract-tests)

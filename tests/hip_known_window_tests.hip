@@ -2751,6 +2751,46 @@ void router_rows_family() {
 // Dedicated Q-09 fixture: exercise the model-load owner, exactness fallback,
 // reuse/retirement and the actual serial/window launchers. Compare the WHOLE
 // arena, including every logit, selected ID/weight and untouched byte.
+// Cohort router: moe_route_known_window_cohort_launch (narrow up to 32 rows, wide 32-row tiles above) against the
+// serial router, bytes. Segments repeat one window's rows, so repeated rows write the same bytes; 4-row windows leave dead
+// lanes in every tile. F32 weights and a registered BF16 copy of BF16-exact weights (the wave form reads the F32 rows).
+void router_cohort_family() {
+    for (const auto rows : {4U, 8U}) for (const bool copy_arm : {false, true}) {
+        RowsStepFixture f(rows, 0U);
+        const auto& s = f.step(SerialOp::moe_route, 0U);
+        auto config = router_config(f, false, false, true);
+        const auto launcher = make_hip_moe_route_launcher("hip.moe_route.test.parallel", &config);
+        const auto contexts = f.contexts(s, launcher.key);
+        const auto original = read(f.router);
+        Span copy{};
+        if (copy_arm) {
+            std::vector<float> exact(original.size() / 4U);
+            std::vector<std::uint16_t> half(exact.size());
+            for (std::size_t i = 0; i < exact.size(); ++i) {
+                float value; std::memcpy(&value, original.data() + 4U * i, 4U);
+                half[i] = bf16(value);
+                exact[i] = std::bit_cast<float>(static_cast<std::uint32_t>(half[i]) << 16U);
+            }
+            write(f.router, bytes_of(exact));
+            copy = f.owner.allocate(half.size() * 2U);
+            write(copy, bytes_of(half));
+            q6p::register_tensor(reinterpret_cast<const void*>(f.router.address),
+                {reinterpret_cast<const unsigned char*>(copy.address), 512U, 2560U, q6p::Kind::bf16});
+        }
+        for (const std::size_t sessions : {2U, 3U, 5U}) {
+            const std::vector<std::span<const ExecutionDispatchContext>> segments(sessions, std::span<const ExecutionDispatchContext>(contexts));
+            const auto serial = f.run([&] { for (const auto& c : contexts) launcher.function(c, launcher.user_data); }, f.seed);
+            const auto cohort = f.run([&] { moe_route_known_window_cohort_launch(segments, config); }, f.seed);
+            if (cohort != serial)
+                throw std::runtime_error("cohort router differs from the serial router: rows " + std::to_string(rows) +
+                    " sessions " + std::to_string(sessions) + (copy_arm ? " bf16 copy" : " f32"));
+            require(f.run([&] { moe_route_known_window_cohort_launch(segments, config); }, f.seed) == cohort,
+                "cohort router is not deterministic");
+        }
+        if (copy_arm) { q6p::clear(); write(f.router, original); }
+    }
+    std::cout << "router cohort 8..40 rows (narrow and wide tiles) x F32/BF16 copy equal the serial router\n";
+}
 void router_bf16_family() {
     struct SourceFile {
         std::filesystem::path path = std::filesystem::temp_directory_path() /
@@ -3124,6 +3164,7 @@ int main(int argc, char** argv) try {
         return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "--router-bf16") { router_bf16_family(); return 0; }
+    if (argc > 1 && std::string_view(argv[1]) == "--router-cohort") { router_cohort_family(); return 0; }
     if (argc > 1 && std::string_view(argv[1]) == "--qsa-pool-lifecycle") { qsa_pool_idle_owner(); return 0; }
     if (argc > 1 && std::string_view(argv[1]) == "--qsa-pool-tests") {
         for (bool prefetch : {false, true}) for (bool bf16_indexer : {false, true})
@@ -3300,6 +3341,7 @@ int main(int argc, char** argv) try {
         return 0;
     }
     router_rows_family();
+    router_cohort_family();
     elementwise_rows_family();
     family(false, false);
     family(false, true);

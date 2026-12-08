@@ -264,6 +264,13 @@ the window owners of all requests use one stream.
 4. Each request then accepts its longest prefix, commits its deferred GDN rows and PLE snapshot, rewinds
    its frontier and publishes its rows through its own target capture, as after its own window.
 
+Exact MoE plan. The exact routed-rows union
+plans in one 512-thread block (`exact_rows_plan_kernel`) instead of a clear and four dispatches (count,
+scan, fill, single-thread summary). It writes the same plan words; the pair lists are in ascending
+order, one order of the former atomic fill, and the pair order selects threads only. The block
+admits up to 1280 pairs (128 rows x top-10) and narrow windows of at most 8 rows; prompt steps keep the
+dispatch sequence. `STRIX_MOE_EXACT_PLAN_FUSED=0` restores it. This is an EXACT schedule change.
+
 `sequential` runs the requests one after another, each exactly as alone; it is the in-process reference
 for the aggregate rate.
 

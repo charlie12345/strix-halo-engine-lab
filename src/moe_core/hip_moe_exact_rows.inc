@@ -38,6 +38,100 @@ __global__ void exact_rows_summary_kernel(const std::uint32_t* offsets, const st
     }
     s->touched = touched; s->maximum_assignments = maximum; s->duplicate_assignments = duplicates; s->batches = batches;
 }
+// The plan of the window union in one block (strix/moe/exact_rows_plan.hpp): it replaces the clear of [0, offsets),
+// exact_grouped_count_kernel, exact_grouped_scan_kernel, exact_grouped_fill_kernel and exact_rows_summary_kernel above.
+// rows / routes / weights: the rows whose pairs are listed; summary_rows / active: the Summary's rows and logical rows.
+// Every word the sequence leaves in [0, offsets + E + 1) is written with the sequence's value: the Summary, the status
+// word, the zero gap up to the counts, the counts region (the fill cursor, its first `touched` words then the touched
+// experts ascending) and the offsets. When no route is invalid each expert's list holds its pairs in ascending order
+// (one order of the atomics fill); an invalid route or a nonfinite weight sets status 1 and no list is written (the
+// fill stands down on the status word). Integer counts, prefix sums and histogram sums: any grouping is exact.
+template <template <class> class Addr, bool Wide>
+__global__ __launch_bounds__(moe_core::exact_plan_threads) void exact_rows_plan_kernel(Addr<const std::uint32_t> routes,
+    Addr<const float> weights, std::uint32_t rows, std::uint32_t top_k, std::uint32_t experts, std::uint32_t summary_rows,
+    std::uint32_t active, q51_known_rows::Summary* s, std::uint32_t* status, std::uint32_t* counts, std::uint32_t* offsets,
+    std::uint32_t* pairs) {
+    constexpr std::uint32_t threads = moe_core::exact_plan_threads, invalid = 0xffffffffU;
+    __shared__ std::uint32_t count[moe_core::exact_plan_max_experts], first[moe_core::exact_plan_max_experts];
+    __shared__ std::uint32_t listed[moe_core::exact_plan_max_experts], route[moe_core::exact_plan_max_pairs];
+    // 0 bad, 1 total pairs, 2 touched, 3 maximum, 4 duplicates, 5 batches, 8..15 rows histogram, 16..23 batch histogram.
+    __shared__ std::uint32_t acc[24];
+    const auto t = static_cast<std::uint32_t>(threadIdx.x);
+    for (auto e = t; e < experts; e += threads) count[e] = 0U;
+    if (t < 24U) acc[t] = 0U;
+    __syncthreads();
+    const auto assignments = rows * top_k;
+    for (auto p = t; p < assignments; p += threads) {
+        const auto e = *routes.at(p / top_k, p % top_k);
+        const bool valid = e < experts && isfinite(*weights.at(p / top_k, p % top_k));
+        route[p] = valid ? e : invalid;
+        if (valid) atomicAdd(&count[e], 1U);
+        else atomicOr(&acc[0], 1U);
+    }
+    __syncthreads();
+    // Exclusive prefix sums of the counts and of the touched flags: wave 0, lane l owns the contiguous experts of
+    // exact_grouped_scan_range (the scan kernel's partition).
+    if (t < 32U) {
+        const auto [lo, hi] = moe_core::exact_grouped_scan_range(experts, t);
+        std::uint32_t local = 0, flags = 0;
+        for (auto e = lo; e < hi; ++e) { local += count[e]; flags += count[e] != 0U ? 1U : 0U; }
+        std::uint32_t inclusive = local, inclusive_flags = flags;
+#pragma unroll
+        for (unsigned d = 1U; d < 32U; d *= 2U) {
+            const auto up = static_cast<std::uint32_t>(__shfl_up(static_cast<int>(inclusive), d, 32));
+            const auto up_flags = static_cast<std::uint32_t>(__shfl_up(static_cast<int>(inclusive_flags), d, 32));
+            if (t >= d) { inclusive += up; inclusive_flags += up_flags; }
+        }
+        auto sum = inclusive - local, touched = inclusive_flags - flags;
+        for (auto e = lo; e < hi; ++e) {
+            first[e] = sum; sum += count[e];
+            if (count[e] != 0U) listed[touched++] = e;
+        }
+        if (t == 31U) { acc[1] = inclusive; acc[2] = inclusive_flags; }
+    }
+    __syncthreads();
+    const bool ok = acc[0] == 0U;
+    const auto cap = moe_core::exact_plan_batch_cap(summary_rows);
+    for (auto e = t; e <= experts; e += threads) offsets[e] = e < experts ? first[e] : acc[1];
+    for (auto e = t; ok && e < experts; e += threads) {
+        const auto n = count[e];
+        if (n == 0U) continue;
+        auto k = first[e];
+        const auto end = k + n;
+        std::uint32_t unique = 0, last = invalid;
+        for (std::uint32_t p = 0; p < assignments && k < end; ++p) {
+            if (route[p] != e) continue;
+            pairs[k++] = p;
+            const auto row = p / top_k;
+            if (row != last) { ++unique; last = row; }
+        }
+        const auto c = moe_core::exact_plan_expert(n, unique, cap, Wide);
+        atomicMax(&acc[3], n);
+        atomicAdd(&acc[4], c.duplicates);
+        atomicAdd(&acc[5], c.batches);
+        atomicAdd(&acc[8U + c.row_bucket], 1U);
+        if (c.full_batches) atomicAdd(&acc[16U + cap - 1U], c.full_batches);
+        if (c.tail) atomicAdd(&acc[16U + c.tail - 1U], 1U);
+    }
+    // The counts region as the sequence leaves it: the fill cursor (offsets[e + 1] after a fill, offsets[e] without
+    // one), its first `touched` words overwritten by the touched experts.
+    const auto touched = ok ? acc[2] : 0U;
+    for (auto e = t; e < experts; e += threads) counts[e] = e < touched ? listed[e] : first[e] + (ok ? count[e] : 0U);
+    // The zero words between the status word and the counts.
+    for (auto* w = status + 1U + t; w < counts; w += threads) *w = 0U;
+    __syncthreads();
+    if (t == 0U) {
+        *status = acc[0];
+        q51_known_rows::Summary out{};
+        out.status = acc[0]; out.touched = touched; out.batches = acc[5]; out.assignments = active * top_k;
+        out.duplicate_assignments = acc[4]; out.maximum_assignments = acc[3]; out.logical_rows = active; out.version = 1U;
+        for (std::uint32_t i = 0; i < 8U; ++i) {
+            out.rows_per_expert_histogram[i] = acc[8U + i];
+            out.batch_size_histogram[i] = acc[16U + i];
+        }
+        *s = out;
+    }
+}
 // Gate/up of the window's (row, slot) pairs grouped by touched expert: blockIdx.y = touched expert index, z = role
 // (gate, up), one output row per wave; the expert's pairs in list order through the wave-rows leaf chains + virtual256_tree, the serial per-row
 // arithmetic, so each weight row is read from DRAM once per window and the later pairs hit the cache.

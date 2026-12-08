@@ -75,7 +75,8 @@ static_assert(hc::prompt_recompute_enabled(1U, true, true, false) &&
 
 // One-row lane-chain HC output CTA (LaneChainOutputCta): every (stream, feature) output of a CTA has exactly one
 // (wave, lane), lane L reads row L of its wave's tile (the streams' slices back to back), Features 32 is the incumbent
-// sizing, and the Qwen4 rank-256 4-stream CTA of Features 16 fits four per 64 KiB (all 128 CTAs of a row resident).
+// sizing, and the Qwen4 rank-256 4-stream CTA of Features 16 fits seven per 128 KiB WGP (140 >= 128 CTAs of a row
+// resident in one round; the 32-feature CTA fits three, 60 of 64).
 template <std::uint32_t Features>
 bool output_cta_maps(std::uint32_t streams, std::uint32_t rank) {
     using Cta = hc::LaneChainOutputCta<Features>;
@@ -150,7 +151,8 @@ int main() {
         }
     expect(!hc::LaneChainOutputCta<16U>::admits(2048U, 3U) && !hc::LaneChainOutputCta<16U>::admits(2056U, 4U),
            "output CTA 16 declines odd streams and hidden % 16");
-    expect(hc::LaneChainOutputCta<16U>::lds_bytes(4U, 256U) == 17664U && 4U * 17664U <= 65536U &&
+    expect(hc::LaneChainOutputCta<16U>::lds_bytes(4U, 256U) == 17664U && 7U * 17664U <= 131072U && 3U * 35328U <= 131072U &&
+           4U * 35328U > 131072U &&
            hc::LaneChainOutputCta<32U>::lds_bytes(4U, 256U) == 35328U, "Qwen4 output CTA LDS 35,328 -> 17,664 bytes");
     if (failures != 0) return 1;
     std::puts("hc geometry tests PASS");

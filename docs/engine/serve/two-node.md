@@ -84,17 +84,20 @@ STRIX_QWEN_PF_PIPE=1 STRIX_QWEN_PF_PIPE_DECODE=1 \
 ```
 
 Before either rank starts a seam worker, both ranks exchange one wire
-descriptor (version 2). It names the pipe form, the interleaved map or the
-fingerprint of the two-stage cut, the frame count, the fixed-tile hello and the
-post-prefill protocol (target-only or MTP state handoff). Any difference fails
-on both ranks with the first differing field, and so does a peer with an older
-descriptor. Each rank also states whether its link verifies every delivered
-byte. The seam omits its second host CRC only when both links do. Otherwise
-both ranks keep the CRC. The Qwen3.5, Hy4 and Gemma4 pair pipes negotiate the
-same capability on their link before the pipe starts. The device pair link also
-negotiates its transfer form when it opens: seam pieces travel one way only when
-both ranks prefer it, so `STRIX_PAIR_LINK_ONE_WAY=0` on either rank selects the
-symmetric form on both. The MTP handoff runs the same agreement and accepts
+descriptor (version 3, the only version). It names the pipe form, the
+interleaved map or the fingerprint of the two-stage cut, the frame count, the
+fixed-tile hello and the post-prefill protocol (target-only or MTP state
+handoff). Any difference fails on both ranks with the first differing field,
+and so does a peer with an older descriptor. Two link facts are negotiated in
+the same descriptor instead of compared. Each rank states whether its link
+verifies every delivered byte; the seam omits its second host CRC only when
+both links do, otherwise both ranks keep the CRC. Each rank also states its
+device transfer request: seam pieces travel one way only when both ranks allow
+it, so `STRIX_PAIR_LINK_ONE_WAY=0` on either rank selects the symmetric form on
+both, and a device route against a host-only rank is refused on both ranks.
+The Gemma4, Qwen3.5 and Hy4 pair pipes run the same two rules on their link
+before the pipe starts (one link agreement, no descriptor of their own).
+The MTP handoff runs the same agreement and accepts
 `STRIX_PAIR_STAGE_MAP` only when it names its resolved two-stage cut. From the
 moment a rank owns the pair link until the state handoff completes, an
 exception on that rank aborts the link, so the peer stops with a cause. The

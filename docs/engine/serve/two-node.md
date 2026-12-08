@@ -30,7 +30,10 @@ Omitting the flag keeps the engine's existing launch behavior. An explicit
 mode refuses a missing executor or a failed admission. In `auto`, if an engine
 lacks a replica executor, its admitted split route may run and the receipt gives
 the reason. The installed RAM rating is a capacity class. Free device memory and
-the admitted owners determine the route.
+the admitted owners determine the route. With `--print-effective-config`, the
+process exits 0 exactly when the live launch would start a mode and 2 otherwise
+(including a refused deployment plan, whose reason the `pair_mode` receipt
+carries).
 
 ## Qwen4 replicas and paired prefill
 
@@ -59,7 +62,13 @@ pair-mode decision charges the plan's context and slot count, both for
 `--print-effective-config` (which then prints `pair_mode` and `deployment`) and
 for a live launch. `--http-batch` is then optional: the plan sets the slot
 count. A plan whose context differs from `--context` is refused with both
-values; pin the same `context` in the manifest and on the command line. See [the Qwen4 pack guide](../../models/qwen4-35b-a3b.md)
+values; pin the same `context` in the manifest and on the command line. A
+refused plan refuses every mode: inspection prints it with status 2, and a live
+rank opens the control link and aborts it with the plan's reason, so its peer
+stops with that cause. The HTTP worker then serves exactly the slot count the
+decision charged: if HTTP admission resolves another count (for example under
+memory pressure), the worker refuses to start instead of publishing a capacity
+the receipt did not admit. See [the Qwen4 pack guide](../../models/qwen4-35b-a3b.md)
 for the loader and drafter assets.
 
 To run paired prefill on a single CLI request, use the separate
@@ -81,13 +90,18 @@ post-prefill protocol (target-only or MTP state handoff). Any difference fails
 on both ranks with the first differing field, and so does a peer with an older
 descriptor. Each rank also states whether its link verifies every delivered
 byte. The seam omits its second host CRC only when both links do. Otherwise
-both ranks keep the CRC. The MTP handoff runs the same agreement and accepts
+both ranks keep the CRC. The Qwen3.5, Hy4 and Gemma4 pair pipes negotiate the
+same capability on their link before the pipe starts. The device pair link also
+negotiates its transfer form when it opens: seam pieces travel one way only when
+both ranks prefer it, so `STRIX_PAIR_LINK_ONE_WAY=0` on either rank selects the
+symmetric form on both. The MTP handoff runs the same agreement and accepts
 `STRIX_PAIR_STAGE_MAP` only when it names its resolved two-stage cut. From the
 moment a rank owns the pair link until the state handoff completes, an
 exception on that rank aborts the link, so the peer stops with a cause. The
 interleaved default map (`v = 3` at 2 to 4 windows) applies only inside the
-geometry and USB4 link its stage costs were measured on. Elsewhere the
-default keeps the two-stage cut and prints `stage-map-default=v1 reason=...`.
+scope its stage costs were measured on: the Qwen4 seam geometry, 2048-row
+windows, the `exact` and `turbo` tiers and a USB4 link. Elsewhere the default
+keeps the two-stage cut and prints `stage-map-default=v1 reason=...`.
 `STRIX_QWEN_PF_PAIR_FOLD=0` turns off the capability HC fold inside pair layer
 ranges. Single-node runs keep their capability set.
 
@@ -105,17 +119,23 @@ STRIX_DS41_PACKS=0 strix-serve --model deepseek-v4.1-flash \
        --no-dspark --cache-profile off --session-cache off
 ```
 
-Use the rank-0 HTTP listener. The same selector examines a whole model on
-192 GiB nodes. If it fits, inspection reports `preferred: replica`. HIP
-serving currently uses the admitted split route even in that case, because
-its whole-model worker is unbound: the HIP DeepSeek server runs two ranks only.
-`effective` stays `split` and `reason` says
-`replica executor unavailable; retaining admitted split executor`. An explicit
-`--pair-mode=replica` refuses on these nodes. Both ranks resolve `--deploy`
+Use the rank-0 HTTP listener. On nodes where both EP2 ranks fit together (the
+192 GiB class), the selector resolves `replica`: the replica executor runs both
+ranks of the same split program in one process on each node, over the
+in-memory pair, so a node is charged both ranks' weights, state, workspaces and
+staging. After both ranks agree, they release the link, and each admitted node
+serves the whole model on its own HTTP port (`--port`); put the two nodes behind
+`strix serve ... --replica` as in the Qwen4 example. A replica executes the split
+arithmetic, so it returns the split pair's tokens. A node that does not fit
+idles after its receipt. An explicit `--pair-mode=replica` refuses on 128 GiB
+nodes. In the replica executor `--prefill-rows auto` resolves to the fixed
+in-process size; pass `--prefill-rows N` to choose it. Both ranks resolve `--deploy`
 first, then compare their hello, which carries the requested mode, and then
 select the mode with the plan's final context and slots. Inspection with
 `--deploy` resolves the plan first in the same way, so it reports the geometry
-the launch will run. A rank that refuses
+the launch will run. A refused plan, or a manifest the deployment provider
+refuses (for example a profile pin that differs from `--profile`), refuses every
+mode in inspection and execution. A rank that refuses
 any of these steps aborts the link, so its peer stops with the same cause. The [DeepSeek production guide](../../models/deepseek-v4.1/production-defaults.md)
 covers the full split launcher and its assets. Drafter, heterogeneous stage,
 vision, trellis and some cache options require additional peak accounting
@@ -128,19 +148,24 @@ The router places each request on one admitted worker:
 1. A named session (a `/v1/sessions/ID` path, the `X-Session-Id` header, or a
    `session_id`, `session` or `conversation_id` body field) goes to the
    worker that holds it while that worker is healthy.
-2. Otherwise the worker with the longest run of prompt blocks it already
-   served (prefix cache affinity), unless its load exceeds the least loaded
-   worker by more than one slot.
+2. Otherwise the worker with the longest run of prompt blocks previously
+   routed to it (prefix cache affinity; the router records a placement, not a
+   confirmed cache entry), unless its load exceeds the least loaded worker by
+   more than one slot.
 3. Otherwise the least loaded worker. Load is the larger of the reported busy
-   slots plus queue and the requests this router has in flight there. Ties
-   prefer more free KV and slots, then the lower measured time per token.
+   slots plus queue and the requests this router has in flight there. When the
+   router tracks estimated work per request, it compares the estimated tokens in
+   flight instead (untracked busy requests are priced at the arriving request's
+   size) and allows the arriving request's estimated work as the imbalance
+   threshold. Ties prefer more free KV and total slots, then the lower measured
+   time per token.
 
 With `--pair` or a model description, the router admits the workers before it
 listens. Each endpoint must report its own `worker_instance_id`. Every worker
 must also report the same `execution_identity`, which is the pack, tier,
 numerical profile, bit-changing prefill set, Q4 pack, KV storage and the HTTP
-request contract (sampling policy and acceptance, default max tokens, model id
-and the constrained-output, selection, thinking-budget, logit-transform and
+request contract (sampling policy and acceptance, default max tokens, the
+context a request must fit, model id and the constrained-output, selection, thinking-budget, logit-transform and
 logprob switches). `--pair` requires the identity, and a description-only launch
 requires it once any worker reports it. The router polls the status route. A
 restarted worker with another instance is readmitted only with the admitted
@@ -156,8 +181,13 @@ instance, or no longer runs that identity, answers `409` with
 restart or a replacement at the same socket between two status sweeps. The
 router then marks the worker unhealthy and places the request on another
 admitted worker. If no admitted worker remains, it answers `503`. The worker's
-status row counts these refusals in `refused_at_dispatch`. A worker built
-before this check ignores the headers, so run the same build on both nodes.
+status row counts these refusals in `refused_at_dispatch`. A worker that
+verified the placement names its instance on the response head
+(`X-Strix-Admitted-Worker`). The router relays nothing from a placed worker
+whose response lacks that name: a worker built before this check ignores the
+expectation headers, so the router stops reading (which cancels that request),
+marks the worker unhealthy, counts `unverified_at_dispatch` and places the
+request again. Run the same build on the router and both workers.
 
 ## Prefill handoff
 
@@ -225,4 +255,4 @@ FILE`. Each family reports the following routes for these classes:
 | Model | 128 GiB nodes | 192 GiB nodes |
 | --- | --- | --- |
 | Qwen4 35B-A3B | `replica` on both nodes | `replica` on both nodes |
-| DeepSeek V4.1 Flash | `split` | `preferred: replica`, `effective: split` (HIP replica worker unbound) |
+| DeepSeek V4.1 Flash | `split` | `replica` on both nodes (both EP2 ranks in one process per node) |

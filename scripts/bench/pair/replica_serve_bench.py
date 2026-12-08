@@ -11,6 +11,18 @@ Per concurrency C, strict alternation (one, pair / pair, one) for --trials round
 equal the C1 reference of WORKER_A for the same prompt (EXACT is batch-invariant), on each worker alone and through
 the router. Output: JSON lines per request, then `RESULT` and `EXACT` summary lines. Exit 3 on an ID mismatch,
 2 on a precondition failure.
+
+Standalone reference (a separately started one-node worker, same build and flags, no pair launch):
+
+    python3 scripts/bench/pair/replica_serve_bench.py --one STANDALONE --record ref.json --concurrency 1,4 --exact
+    # stop it, start the pair and the router, then:
+    python3 scripts/bench/pair/replica_serve_bench.py --one WORKER_A --front ROUTER --workers WORKER_A WORKER_B \
+        --reference ref.json --concurrency 1,4 --exact
+
+--record writes the standalone's C1 token IDs and its tok/s per concurrency (`STANDALONE` lines). --reference makes those
+IDs the reference of every check (workers alone, the router, every concurrency) and adds the standalone tok/s to each
+`RESULT` line (sequential, not interleaved: the interleaved ratio stays `ratio`). --model auto takes the first id of
+GET /v1/models. The final `VERDICT PASS|FAIL` line is the outcome; any failure exits nonzero.
 """
 
 import argparse
@@ -55,9 +67,12 @@ def fetch(origin, path, body=None, api_key=None, timeout=600):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--one", required=True, help="worker URL measured alone")
-    parser.add_argument("--front", required=True, help="router URL")
-    parser.add_argument("--workers", required=True, nargs=2)
-    parser.add_argument("--model", default="qwen4-35b-a3b")
+    parser.add_argument("--front", help="router URL")
+    parser.add_argument("--workers", nargs=2)
+    parser.add_argument("--model", default="qwen4-35b-a3b", help="model id, or auto (first id of GET /v1/models)")
+    parser.add_argument("--record", type=Path, help="standalone mode: write C1 IDs and tok/s of --one to this file")
+    parser.add_argument("--reference", type=Path, help="use the C1 IDs of a --record file as the reference")
+    parser.add_argument("--width", type=int, default=0, help="prompts with a C1 reference (default: max concurrency)")
     parser.add_argument("--concurrency", default="1,8")
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--max-tokens", type=int, default=128)
@@ -67,38 +82,56 @@ def main():
     args = parser.parse_args()
     levels = [int(c) for c in args.concurrency.split(",")]
     prompts = json.loads(args.prompts.read_text(encoding="utf-8")) if args.prompts else PROMPTS
-    if args.trials < 3 or min(levels) < 1 or len(set(prompts)) < max(levels):
+    if args.trials < 3 or min(levels) < 1 or len(set(prompts)) < max(max(levels), args.width):
         parser.error("need --trials >= 3 and at least max(concurrency) distinct prompts")
     key = args.api_key_file.read_text(encoding="utf-8").strip() if args.api_key_file else None
+    if args.record and args.reference:
+        parser.error("--record and --reference are exclusive")
+    if not args.record and (not args.front or not args.workers):
+        parser.error("--front and --workers are required unless --record")
+    if args.model == "auto":
+        listed, _ = fetch(args.one, "/v1/models", api_key=key)
+        data = listed.get("data") or []
+        first = data[0] if data else None
+        args.model = first.get("id") if isinstance(first, dict) else first
+        if not args.model:
+            print("PRECONDITION GET /v1/models lists no model")
+            print("VERDICT FAIL precondition")
+            return 2
+    if args.record:
+        return record(args, key, levels, prompts)
 
     status, _ = fetch(args.front, "/router/status", api_key=key)
     healthy = sum(bool(r.get("healthy")) for r in status.get("replicas", []))
     print(json.dumps({"router_status_before": status}))
     if healthy != 2:
         print(f"PRECONDITION router reports {healthy} healthy replicas, need 2")
+        print("VERDICT FAIL precondition")
         return 2
 
-    def request(origin, prompt, barrier=None):
-        if barrier is not None:
-            barrier.wait(timeout=60)
-        out, replica = fetch(origin, "/v1/completions", {"model": args.model, "prompt": prompt, "temperature": 0,
-                                                         "max_tokens": args.max_tokens, "return_token_ids": True}, key)
-        stats = out.get("strix", {})
-        ids = stats.get("token_ids") or []
-        if not ids:
-            raise RuntimeError(f"{origin}: completion returned no token IDs")
-        return ids, replica, stats
-
+    request = make_request(args, key)
     for node in {args.one, args.front, *args.workers}:
         request(node, "Count from one to five.")
-    width = max(levels)
-    reference = [request(args.one, p)[0] for p in prompts[:width]]
+    width = max(max(levels), args.width)
+    standalone = {}
+    if args.reference:
+        saved = json.loads(args.reference.read_text(encoding="utf-8"))
+        if saved.get("model") != args.model or saved.get("max_tokens") != args.max_tokens or len(saved.get("ids", [])) < width:
+            print("PRECONDITION the reference file was recorded for another model, max_tokens or fewer prompts")
+            print("VERDICT FAIL precondition")
+            return 2
+        reference = saved["ids"][:width]
+        standalone = {int(c): r for c, r in saved.get("rates", {}).items()}
+        print(f"REFERENCE standalone {args.reference.name} prompts={width}")
+    else:
+        reference = [request(args.one, p)[0] for p in prompts[:width]]
     checked = 0
     if args.exact:
         for node in args.workers:
             for i, prompt in enumerate(prompts[:width]):
                 if request(node, prompt)[0] != reference[i]:
                     print(f"EXACT MISMATCH worker {node} request {i} (C1)")
+                    print("VERDICT FAIL exact")
                     return 3
                 checked += 1
 
@@ -120,6 +153,7 @@ def main():
                     same = ids == reference[i]
                     if args.exact and not same:
                         print(f"EXACT MISMATCH {arm} C{count} trial {trial + 1} request {i}")
+                        print("VERDICT FAIL exact")
                         return 3
                     checked += same
                     tokens += len(ids)
@@ -130,12 +164,68 @@ def main():
                                       "prefill_ms": stats.get("prefill_ms"), "decode_ms": stats.get("decode_ms")}))
                 rates[arm].append(tokens / elapsed)
         one, pair = median(rates["one"]), median(rates["pair"])
+        alone = f" standalone_tok_s={median(standalone[count]):.1f} pair_vs_standalone={pair / median(standalone[count]):.3f}" \
+            if standalone.get(count) else ""
         print(f"RESULT c={count} one_tok_s={one:.1f} pair_tok_s={pair:.1f} ratio={pair / one:.3f} "
               f"one_runs={','.join(f'{r:.1f}' for r in rates['one'])} pair_runs={','.join(f'{r:.1f}' for r in rates['pair'])} "
-              f"placed={json.dumps(placed, sort_keys=True)}")
-    print(f"EXACT {'checked' if args.exact else 'observed'} {checked} responses equal to the C1 reference")
+              f"placed={json.dumps(placed, sort_keys=True)}{alone}")
+    print(f"EXACT {'checked' if args.exact else 'observed'} {checked} responses equal to the "
+          f"{'standalone' if args.reference else 'C1'} reference")
     status, _ = fetch(args.front, "/router/status", api_key=key)
     print(json.dumps({"router_status_after": status}))
+    rows = status.get("replicas", [])
+    unverified = sum(int(r.get("unverified_at_dispatch", 0)) for r in rows)
+    refused = sum(int(r.get("refused_at_dispatch", 0)) for r in rows)
+    print(f"DISPATCH refused_at_dispatch={refused} unverified_at_dispatch={unverified}")
+    if refused or unverified:
+        print("VERDICT FAIL dispatch")
+        return 4
+    print("VERDICT PASS")
+    return 0
+
+
+def make_request(args, key):
+    def request(origin, prompt, barrier=None):
+        if barrier is not None:
+            barrier.wait(timeout=60)
+        out, replica = fetch(origin, "/v1/completions", {"model": args.model, "prompt": prompt, "temperature": 0,
+                                                         "max_tokens": args.max_tokens, "return_token_ids": True}, key)
+        stats = out.get("strix", {})
+        ids = stats.get("token_ids") or []
+        if not ids:
+            raise RuntimeError(f"{origin}: completion returned no token IDs")
+        return ids, replica, stats
+    return request
+
+
+def record(args, key, levels, prompts):
+    """Standalone reference: C1 IDs of --one, then its tok/s per concurrency (--trials runs each)."""
+    request = make_request(args, key)
+    request(args.one, "Count from one to five.")
+    width = max(max(levels), args.width)
+    ids = [request(args.one, p)[0] for p in prompts[:width]]
+    rates = {}
+    for count in levels:
+        rates[count] = []
+        for trial in range(args.trials):
+            barrier = Barrier(count + 1)
+            with ThreadPoolExecutor(max_workers=count) as pool:
+                work = [pool.submit(request, args.one, p, barrier) for p in prompts[:count]]
+                barrier.wait(timeout=60)
+                start = perf_counter()
+                results = [f.result() for f in work]
+                elapsed = perf_counter() - start
+            for i, (got, _, _) in enumerate(results):
+                if args.exact and got != ids[i]:
+                    print(f"EXACT MISMATCH standalone C{count} trial {trial + 1} request {i} (batch invariance)")
+                    print("VERDICT FAIL exact")
+                    return 3
+            rates[count].append(sum(len(got) for got, _, _ in results) / elapsed)
+        print(f"STANDALONE c={count} tok_s={median(rates[count]):.1f} runs={','.join(f'{r:.1f}' for r in rates[count])}")
+    args.record.write_text(json.dumps({"model": args.model, "max_tokens": args.max_tokens, "ids": ids,
+                                       "rates": {str(c): r for c, r in rates.items()}}), encoding="utf-8")
+    print(f"RECORDED {len(ids)} C1 references to {args.record.name}")
+    print("VERDICT PASS")
     return 0
 
 

@@ -108,8 +108,11 @@ that candidate. The threshold is inclusive and accepts values in `[0, 1]`.
 It can be combined with lookup-first and applies only to MTP head candidates.
 Omitting the flag keeps the incumbent depth policy. Sampled and constrained
 requests use their existing proposal paths.
-The greedy HIP draft head applies ordinary min-p and confidence cuts on the
-device by default, including EXACT. For bounded chains with a supported cost
+The greedy HIP draft head applies the confidence cut on the device by default,
+including EXACT. `STRIX_MTP_DEVICE_CUT=1` also moves the ordinary min-p cut to
+the device. It stays opt-in because a member with an armed cut leaves the shared
+Q8 draft-head rows of a multi-session draft batch: served Qwen4 Q4_K FAST C4
+measured 143.1 tok/s with it and 159.6 without. For bounded chains with a supported cost
 controller, the head also evaluates a snapshot of the current verifier costs.
 It publishes the cut before later stages read it. Those stages leave their
 outputs unwritten after a cut. The host launches the whole chain without waiting
@@ -119,7 +122,7 @@ its two separately rounded projections in the same launch.
 `STRIX_MTP_DEVICE_CUT_AHEAD=N` (1 to 16) keeps a bounded
 lookahead instead: with steps up to `k` launched the host waits for step
 `k - N` (or any cut) before launching `k + 1`. `STRIX_MTP_DEVICE_CUT=0`
-restores per-step host decisions. With `STRIX_MTP_DRAFT_LOG=1`, the
+keeps per-step host decisions for every cut. With `STRIX_MTP_DRAFT_LOG=1`, the
 `strix-mtp-device-cut/v1` line records submitted and executed rows and the
 proposal depth. The last two can differ when a below-threshold row is dropped.
 

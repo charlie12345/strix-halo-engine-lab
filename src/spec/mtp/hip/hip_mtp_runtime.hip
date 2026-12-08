@@ -506,13 +506,18 @@ struct HipMtpRuntime::Impl {
             // STRIX_MTP_DEVICE_CUT_AHEAD: after launching step k the host waits for step k - ahead (or a cut) only.
             // Default (0): the chain depth, i.e. no wait inside the chain and one read at chain_finish; 1..16 keeps a
             // bounded lookahead.
+            // An unset switch arms the cut only with the confidence cut: an armed member leaves the shared Q8 draft
+            // head rows of a multi-session draft batch (draft_q8_shared_members), which costs served Q4_K FAST C4
+            // 159.6 -> 143.1 tok/s (k-mrbuild2, cluster2). Setting the switch (1 or 0) decides it everywhere.
             static const bool device_cut=envcfg::flag("STRIX_MTP_DEVICE_CUT",true);
+            static const bool explicit_cut=envcfg::lookup_unrecorded("STRIX_MTP_DEVICE_CUT")!=nullptr;
             static const auto cut_ahead_setting=envcfg::integer("STRIX_MTP_DEVICE_CUT_AHEAD",0);
             const bool cost_cut=schedule.kind!=spec::MtpDraftSchedule::Kind::off && lookup_prefix.empty() &&
                 depth<=spec::MtpDraftSchedule::max_depth;
             cs.cut=spec::make_mtp_draft_cut(confidence_depth.enabled(),confidence_depth.threshold(),min_probability,depth);
             if(cost_cut) cs.cut.flags|=spec::MtpDraftCut::schedule;
-            cs.device_cut=device_cut && cs.cut.armed() && !sampler && !policy.fixed() &&
+            cs.device_cut=device_cut && (confidence_depth.enabled() || explicit_cut) &&
+                cs.cut.armed() && !sampler && !policy.fixed() &&
                 !draft->records_runner_up() && (!keep_drafting || cost_cut);
             cs.cut_ahead=spec::mtp_device_cut_ahead(cut_ahead_setting,depth);
             if(cs.device_cut) {

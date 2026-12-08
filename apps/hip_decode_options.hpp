@@ -1,4 +1,5 @@
 #include "strix/deploy/resident_pair.hpp"
+#include "strix/pair/mode.hpp"
 #include "strix/ctx_exact_memory.hpp"
 #include "strix/q4k_a8_runtime.hpp"
 #include "strix/deploy/binding.hpp"
@@ -426,6 +427,7 @@ struct Options {
     bool deploy_check = false;
     std::shared_ptr<const strix::deploy::Spec> deployment_spec;
     std::optional<strix::deploy::resident::Form> pair_form;
+    std::optional<strix::pair::StartupMode> pair_mode;
     bool print_model_graph = false, print_plan = false;
     bool print_cache_family = false;
     strix::RotaryDescriptor rotary = strix::RotaryDescriptor::native();
@@ -2758,6 +2760,7 @@ inline std::span<const strix::serve::config_file::Option> hip_serve_config_optio
     using strix::serve::config_file::Kind;
     static constexpr strix::serve::config_file::Option table[] = {
         {"context", "--context", Kind::value}, {"deploy", "--deploy", Kind::value}, {"pair_form", "--pair-form", Kind::value},
+        {"pair_mode", "--pair-mode", Kind::value},
         {"residency", "--residency", Kind::value},
         {"mtp_bundle", "--mtp-bundle", Kind::path}, {"release_manifest", "--release-manifest", Kind::path},
         {"model_retained_budget", "--model-retained-budget", Kind::value}, {"model_setup_peak_budget", "--model-setup-peak-budget", Kind::value},
@@ -3062,6 +3065,14 @@ inline Options parse_options(
         }
     }
     const auto pair_form = pair_form_option(argc, argv);
+    std::optional<pair::StartupMode> pair_mode;
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (pair::is_mode_option(arg))
+            pair::take_mode(pair_mode, arg, [&] {
+                return i + 1 < argc ? std::string_view(argv[++i]) : std::string_view{};
+            });
+    }
     // The turbo preset's model file replaces the given model before anything reads it (drafter discovery below hashes
     // argv[1]); the parse loop sees the option again, finds the file already given and keeps it.
     for (int i = 2; i < argc; ++i) {
@@ -3100,7 +3111,7 @@ inline Options parse_options(
             const bool sample_flag=serve::SamplingCli::matches(flag) || flag=="--mtp-sample-speculation";
             const bool draft_policy_flag=mtp_native_history_option(arg,acceptance) || arg.starts_with("--mtp-confidence-cut=");
             if (strix::session::speculation_opt_out_argument(arg)) {no_mtp=true;continue;}
-            if (i >= 2 && (flag == "--pair-form")) {
+            if (i >= 2 && (flag == "--pair-form" || flag == pair::mode_option)) {
                 expanded.push_back(arg);
                 if (eq == std::string::npos) expanded.emplace_back(argv[++i]);
                 continue;
@@ -3313,6 +3324,7 @@ inline Options parse_options(
 
     Options options;
     options.pair_form = pair_form;
+    options.pair_mode = pair_mode;
     if (const char* value = ::strix::levers::raw("STRIX_PRINT_MODEL_GRAPH")) options.print_model_graph = std::string_view(value) == "1";
     if (const char* value = ::strix::levers::raw("STRIX_PRINT_EXEC_PLAN")) options.print_plan = std::string_view(value) == "1";
     if (bundle_path!="serial-retry") options.mtp_bundle_path=std::move(bundle_path);
@@ -3421,8 +3433,15 @@ inline Options parse_options(
         if (argument == "--print-model-graph") { options.print_model_graph = true; continue; }
         if (argument == "--print-plan") { options.print_plan = true; continue; }
         if (argument == "--print-effective-config") { options.print_effective_config = true; continue; }
-        if (argument == "--pair-form" || argument.starts_with("--pair-form=")) {
-            if (argument == "--pair-form") ++index;
+        if (argument == "--pair-form" || argument.starts_with("--pair-form=") || pair::is_mode_option(argument)) {
+            if (argument == "--pair-form" || argument == pair::mode_option) ++index;
+            continue;
+        }
+        // The HTTP shell validates a copy of argv before native startup can
+        // bind the declared pair flags and export the link settings.
+        if (pair_mode && assets == DecodeAssets::defer &&
+            (argument == "--rank" || argument == "--transport" || argument == "--peer")) {
+            if (++index >= argc) throw std::invalid_argument(std::string(argument) + " needs a value");
             continue;
         }
         if (argument == "--deploy") {

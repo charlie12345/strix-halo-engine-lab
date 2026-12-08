@@ -4,6 +4,8 @@ The Qwen4 converter takes a local BF16 release directory and writes a GGUF targe
 Use `--mtp-out FILE` to emit a separate MTP drafter. Keep the matching drafter with
 the selected target and check the effective configuration before comparing CLI and HTTP.
 Described-model loading uses `STRIX_QWEN_DESCRIBED_MODELS=qwen4-35b-a3b` where required.
+See [two-node inference](../engine/serve/two-node.md#qwen4-replicas-and-paired-prefill)
+for replica admission and paired prefill.
 
 | Pack | Stored weights | Selection |
 | --- | --- | --- |

@@ -8,10 +8,14 @@ public:
     std::vector<std::string> topologies() const override { return {"tp2"}; }
     std::vector<strix::deploy::Format> formats(const std::string&) const override { return {{"native", "native"}}; }
     std::uint32_t max_slots() const override { return BatchForward::configured_row_limit(); }
-    BatchForward::Footprint native_footprint(std::uint32_t context, std::uint32_t slots, std::uint32_t rank) const {
+    BatchForward::Footprint native_footprint(std::uint32_t context, std::uint32_t slots, std::uint32_t rank,
+                                             std::uint32_t world = 2) const {
         Args selected = a_;
         selected.context = context; selected.slots = slots;
-        return BatchForward::footprint(a_.model, forward_options(selected, nullptr, rank));
+        auto options = forward_options(selected, nullptr, rank);
+        options.world = world;
+        if (world == 1) options.tp_attention = false;
+        return BatchForward::footprint(a_.model, options);
     }
     strix::deploy::Footprint footprint(const strix::deploy::Spec& spec, const strix::deploy::Candidate& c,
                                      std::uint32_t rank) const override {
@@ -24,32 +28,43 @@ public:
         if (!a_.hetero_listen.empty()) throw std::invalid_argument("heterogeneous stage: footprint not implemented");
         if (a_.prefix_cache_mb || a_.session_ram_bytes)
             throw std::invalid_argument("prefix/session cache: peak footprint not implemented; use --cache-profile off and no session RAM");
-        const auto f = native_footprint(c.context, c.slots, rank);
+        return footprint_for(c.context, c.slots, rank, 2);
+    }
+    strix::deploy::Footprint footprint_for(std::uint32_t context, std::uint32_t slots, std::uint32_t rank,
+                                           std::uint32_t world) const {
+        if (world == 1) rank = 0;
+        // These modes need a complete header-only census before startup admission.
+        if (!a_.dspark.empty() || !a_.hetero_listen.empty() || a_.prefix_cache_mb || a_.session_ram_bytes)
+            throw std::invalid_argument("pair mode: drafter, heterogeneous stage and cache peaks require an admitted footprint");
+        const auto f = native_footprint(context, slots, rank, world);
         if (f.trellis) throw std::invalid_argument("trellis: pre-load library workspace sizing unavailable");
         strix::deploy::Footprint out;
         out.weights = f.weights;
         // BatchForward's state includes KV rings/carries. Charge the complete state to
         // KV first (never a linear extrapolation across compressed-cache boundaries).
-        out.kv_total = strix::deploy::checked_add(strix::deploy::checked_mul(f.state_per_slot, c.slots), f.pool);
+        out.kv_total = strix::deploy::checked_add(strix::deploy::checked_mul(f.state_per_slot, slots), f.pool);
         out.workspace = f.workspace;
         if (a_.device_prefill) {
             namespace sc = strix::deepseek41::sched;
-            if (!sc::auto_wide_pieces(c.context, [](const char* key) {
+            if (!sc::auto_wide_pieces(context, [](const char* key) {
                     const char* value = std::getenv(key); return value ? std::string(value) : std::string();
                 })) throw std::invalid_argument("prefill workspace estimate unqualified for this context/options; use --prefill-path rows");
             strix::deepseek41::PrefillOptions po;
-            po.layers = a_.layers; po.max_positions = c.context; po.rank = rank; po.world = 2;
+            po.layers = a_.layers; po.max_positions = context; po.rank = rank; po.world = world;
             po.engram_direct_io = a_.engram_direct;
-            po.expert_tp = strix::ds41::expert_tp::enabled_from_env();
-            po.max_rows = a_.prefill_rows_auto ? std::min(sc::kAutoPrefillRows[0], c.context) : std::min(a_.prefill_rows, c.context);
+            po.expert_tp = world == 2 && strix::ds41::expert_tp::enabled_from_env();
+            po.max_rows = a_.prefill_rows_auto ? std::min(sc::kAutoPrefillRows[0], context) : std::min(a_.prefill_rows, context);
             if (po.max_rows > sc::kAutoPrefillRows[0]) throw std::invalid_argument("prefill rows exceed measured workspace estimate range");
             const auto scratch = sc::prefill_piece_bytes(po.max_rows, c.context);
             out.workspace = strix::deploy::checked_add(out.workspace, scratch);
             // The live serve passes BatchForward::file_form_weights() as shared_weights: the
             // prefill reads those in place and loads only the rest (the same rule, host-side).
             Args selected = a_;
-            selected.context = c.context; selected.slots = c.slots;
-            for (const auto& [name, bytes] : BatchForward::file_form_weight_sizes(a_.model, forward_options(selected, nullptr, rank)))
+            selected.context = context; selected.slots = slots;
+            auto options = forward_options(selected, nullptr, rank);
+            options.world = world;
+            if (world == 1) options.tp_attention = false;
+            for (const auto& [name, bytes] : BatchForward::file_form_weight_sizes(a_.model, options))
                 po.shared_weights.emplace(name, std::make_pair(static_cast<const void*>(nullptr), bytes));
             out.extra.emplace_back("prefill_own_weights", strix::deepseek41::DevicePrefill::owned_weight_bytes(a_.model, po));
         }
@@ -58,6 +73,16 @@ public:
 private:
     const Args& a_;
 };
+
+strix::pair::ModeDecision deepseek_pair_mode(const Args& a, std::span<const strix::deploy::DeviceFacts> devices) {
+    const Ds41FootprintProvider provider(a);
+    const strix::pair::ModeInventory inventory{
+        [&](unsigned rank) { return provider.footprint_for(a.context, a.slots, rank, 1); },
+        [&](unsigned rank) { return provider.footprint_for(a.context, a.slots, rank, 2); },
+        false, a.tp ? "ep2-tp" : "ep2", false};
+    const auto margin = strix::pair::mode_margin(a.deploy_spec ? *a.deploy_spec : strix::deploy::Spec{});
+    return strix::pair::resolve_mode(*a.pair_mode, devices, a.context, a.slots, margin, inventory);
+}
 
 std::string deployment_link(const std::string& transport) {
     // Never put TCP addresses or ports into a public plan.

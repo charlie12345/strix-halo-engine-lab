@@ -4,7 +4,7 @@
 
 Strix runs inference on one AMD Strix Halo node or two nodes linked by USB4, with optional NVIDIA RTX routes.
 Placement uses declared or measured memory and bandwidth. The device catalog includes a Gorgon Halo 192 GiB
-profile with adjustable rank budgets and bandwidth calibration pending. [Device topology and rank placement](docs/engine/topology.md).
+profile with adjustable rank budgets and bandwidth calibration pending. [Device topology and rank placement](docs/engine/topology.md) · [Two-node inference](docs/engine/serve/two-node.md).
 It runs Qwen3.8-Flash-Next, DeepSeek V4.1 Flash, MiniMax M3.1 Flash and GLM-5.3 Flash in production.
 Additional routes cover Qwen3.8-27B, Hy4-flash, Inkling 2 Mini, ERNIE 5.5 Flash Preview,
 Nemotron 3.5 Bolt E4B, MiniMax H3 (audio + video) and MiniMax-H3-Image (text to image).

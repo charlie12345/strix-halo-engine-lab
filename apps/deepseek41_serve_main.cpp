@@ -6,6 +6,7 @@
 #include "strix/device/hip_gate.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/dist/open_transport.hpp"
+#include "strix/pair/mode.hpp"
 // strix-deepseek41-serve: DeepSeek V4.1 Flash served by a two-node engine group (EP experts, TP attention).
 // Rank 0 runs the OpenAI/Anthropic-compatible HTTP front end (strix_serve) and the continuous-batching scheduler; rank
 // 1 has no API and is driven by rank 0 over the communicator: before every step rank 0 sends a control block (the
@@ -266,6 +267,7 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     std::uint32_t hetero_cut = 22, hetero_groups = 2;
     std::string deploy;
     bool deploy_check = false;
+    std::optional<strix::pair::StartupMode> pair_mode;
     // Auto and cohort share the text server and its KV owner. Native also supports the legacy session and handoff APIs.
     serve::DecodeRoute decode_route = serve::DecodeRoute::native;
     [[nodiscard]] bool cohort() const { return decode_route != serve::DecodeRoute::native; }
@@ -4738,6 +4740,14 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
 
 void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport> transport,
               std::unique_ptr<strix::dist::DeviceExchange> direct = nullptr, const serve::ServiceFactory::ServeScoped* scoped = nullptr) {
+    if (a.pair_mode) {
+        const auto exchange = [&](auto out, auto in) { transport->exchange(out, in); };
+        const auto devices = strix::deploy::exchange_pair_facts(rank, strix::deploy::probe_device(), exchange);
+        const auto decision = deepseek_pair_mode(a, devices);
+        strix::pair::agree_mode(decision, a.model_id, exchange);
+        strix::pair::receipt_mode(std::cerr, decision);
+        if (!decision.effective) throw std::invalid_argument("--pair-mode: " + decision.reason);
+    }
     if (a.deploy_spec) resolve_live_deployment(a, rank, *transport);
     const auto caps = a.transport == "emulate" ? std::uint16_t{0} : strix::dist::all_transport_capabilities;
     try {
@@ -4924,6 +4934,12 @@ void describe(const Args& a) {
 
 // Global-scope body (unqualified names resolve as they did in main); run_serve below is the exported entry.
 static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory::ServeScoped* scoped) try {
+    if (argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) {
+        std::cout << "strix-deepseek41-serve MODEL.gguf --rank 0|1 --transport T\n"
+                     "  --pair-mode auto|replica|split|disaggregate --print-effective-config\n"
+                     "  --context N --slots N --deploy FILE|auto [--deploy-check]\n";
+        return 0;
+    }
     // Start gate: resolves the declared device (--devices FILE, --device-id ID, STRIX_DEVICES, STRIX_DEVICE), refuses an
     // excluded or undeclared one and prints the "device:" receipt line. Without a declaration the single integrated
     // GPU of a node keeps working (declared=implicit).
@@ -4943,6 +4959,18 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
             std::cout << "handoff pair_commit " << (pair_import_commit ? "on" : "off") << '\n';
             break;
         }
+    // The usual defaults inspection exits before the model footprint is known.
+    // Keep that route for invocations that did not ask for pair inspection.
+    const bool print_pair = std::ranges::find(user_args, "--print-effective-config") != user_args.end() &&
+        std::ranges::any_of(user_args, strix::pair::is_mode_option);
+    std::vector<char*> live_args;
+    if (print_pair) {
+        for (int i = 0; i < argc; ++i)
+            if (std::string_view(argv[i]) != "--print-effective-config") live_args.push_back(argv[i]);
+        argc = static_cast<int>(live_args.size());
+        live_args.push_back(nullptr);
+        argv = live_args.data();
+    }
     const strix::deepseek41::pair_defaults::Effective production_defaults(strix::deepseek41::pair_defaults::App::serve, argc, argv, strix::deepseek41::pair_defaults::this_build());  // before any option or env read
     // The dist layer's own deadlines below the serve watchdog (120 s): a rare stall ends in the communicator's state
     // report (collective in flight, phase, per-stream bytes) instead of a bare POISONED. An explicit value wins.
@@ -4962,6 +4990,7 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
         const auto u32 = [&] { return static_cast<std::uint32_t>(std::stoul(next())); };
         if (s == "--deploy") a.deploy = next();
         else if (s == "--deploy-check") a.deploy_check = true;
+        else if (strix::pair::is_mode_option(s)) strix::pair::take_mode(a.pair_mode, s, next);
         else if (s == "--rank") a.rank = u32();
         else if (s == "--transport") a.transport = next();
         else if (s == "--group-manifest") a.manifest = next();
@@ -5083,6 +5112,8 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     // Refuse before deployment preparation and before rank 1 clears its --vision flag.
     if (!a.vision.empty() && !a.deploy.empty())
         throw std::invalid_argument("--vision is not supported with --deploy/--deploy-check: vision peak footprint not implemented");
+    if (!a.vision.empty() && a.pair_mode)
+        throw std::invalid_argument("--vision is not supported with --pair-mode: vision peak footprint not implemented");
     if (!a.vision.empty() && a.prefill_rows_auto)
         throw std::invalid_argument("--vision is not supported with --prefill-rows auto: vision peak footprint not implemented; use an explicitly sized --prefill-rows N");
     if (!a.deploy.empty()) prepare_deployment(a);
@@ -5107,7 +5138,7 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
             a.vision.clear();
         }
     }
-    if (a.deploy_check) {
+    if (a.deploy_check && !print_pair) {
         strix::ds41::expert_tp::set_decode_default(false);
         if (a.device_prefill && strix::ds41::expert_tp::enabled_from_env()) strix::ds41::expert_tp::set_packed(0);
         // Pair inspection needs the orchestrator's measured peer entry; never invented.
@@ -5166,6 +5197,16 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     // tensors (read in place, no second copy): prefill and decode give the same bits as the expert-TP decode alone.
     strix::ds41::expert_tp::set_decode_default(false);
     if (a.device_prefill && strix::ds41::expert_tp::enabled_from_env()) strix::ds41::expert_tp::set_packed(0);
+    if (print_pair) {
+        const auto local = strix::deploy::probe_device();
+        const auto spec = a.deploy_spec ? *a.deploy_spec : strix::deploy::Spec{};
+        const auto devices = strix::pair::mode_inspection_devices(spec, a.rank, local);
+        const auto decision = deepseek_pair_mode(a, devices);
+        auto config = serve::Json::object();
+        config.set("pair_mode", strix::pair::mode_json(decision));
+        std::cout << config.dump() << '\n';
+        return decision.preferred && !decision.effective ? 2 : 0;
+    }
     if (a.describe && !a.deploy_check) {
         describe(a);
         return 0;
@@ -5174,6 +5215,7 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
     if (a.transport == "emulate") {  // both ranks in this process over the in-memory pair (one-node tests, few layers)
+        if (a.pair_mode) throw std::invalid_argument("--pair-mode needs two measured nodes");
         auto [t0, t1] = strix::dist::memory_pair();
         std::exception_ptr failure;
         std::thread peer([&, t = std::move(t1)]() mutable {

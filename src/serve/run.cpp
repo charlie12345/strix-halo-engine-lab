@@ -1,4 +1,5 @@
 #include "strix/token_sampling.hpp"
+#include "strix/pair/mode.hpp"
 #include "strix/profile/all_on.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/profile/loop.hpp"
@@ -7,6 +8,7 @@
 #include "strix/serve/serve_config.hpp"
 #include "strix/session/kv_precision.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <filesystem>
 #include <iostream>
@@ -83,6 +85,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
         HttpServerConfig config;
         ServeShell::NativeRequest request;
         bool list = false, inspect = false, family_inspect = false;
+        std::optional<pair::StartupMode> pair_mode;
         std::optional<std::uint32_t> device_count;
         const auto value = [&](int& i) {
             if (++i >= argc) throw std::invalid_argument("missing option value");
@@ -96,7 +99,10 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                     "  --backend hip|cuda --native-profile --print-effective-config [-- ENGINE_ARGS]\n"
                     "  --topology FILE --rank R --device-count N --concurrency N --placement FORM --placement-prompt-rows N\n"
                     "  (placement: single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode)\n"
+                    "  --pair-mode auto|replica|split|disaggregate (native HIP Qwen and DeepSeek V4.1)\n"
                     "  --pair --replica URL --replica URL (route to two running workers)\n"
+                    "  Family options: --pair-form --pair-cut --pair-placement --pair-split-tail\n"
+                    "                  --pair-receipt --pair-timing --pair-port --pair-mbps --pair-decode-batch\n"
                     "  --prefix-cache-intermediate-limit N\n"
                     "  --registry-root DIR --registry PATH --description PATH\n"
                     "  --list-models --inspect --family-inspect --bind ADDRESS --port N\n"
@@ -108,6 +114,8 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             else if (arg == "--registry") registry = value(i);
             else if (arg == "--model") model = value(i);
             else if (arg == "--description") description = value(i);
+            else if (pair::is_mode_option(arg))
+                pair::take_mode(pair_mode, arg, [&] { return value(i); });
             else if (arg == "--pair") {
                 if (request.pair) throw std::invalid_argument("duplicate --pair");
                 request.pair = true;
@@ -246,6 +254,8 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
         if (request.pair || !request.pair_replicas.empty()) {
             if (!request.pair) throw std::invalid_argument("--replica requires --pair");
             if (!shell.launch) throw std::invalid_argument("this server shell has no pair router launcher");
+            if (pair_mode || std::ranges::any_of(selection.arguments, pair::is_mode_option))
+                throw std::invalid_argument("set --pair-mode when starting workers before launching their router");
             if (family_inspect || device_count.value_or(1U) > 1U || request.placement.placement ||
                 request.placement.prompt_rows || request.placement.ready_requests > 1)
                 throw std::invalid_argument("--pair has its own placement and cannot be combined with worker inspection");
@@ -256,6 +266,16 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             request.asset = std::move(local.asset);
             selection.arguments = std::move(local.args);
             if (request.backend.empty()) request.backend = std::move(local.backend);
+        }
+        if (pair_mode) {
+            if (request.asset.empty() && selection.arguments.empty())
+                throw std::invalid_argument("--pair-mode requires an engine asset");
+            if ((!request.backend.empty() && request.backend != "hip") ||
+                (selection.model.family != "qwen" && selection.model.family != "deepseek41"))
+                throw std::invalid_argument("--pair-mode requires a native HIP Qwen or DeepSeek V4.1 route");
+            if (request.placement.placement || device_count.value_or(1U) > 1)
+                throw std::invalid_argument("--pair-mode selects placement; omit --placement and --device-count");
+            selection.arguments.emplace_back("--pair-mode=" + std::string(pair::mode_name(*pair_mode)));
         }
         profile::multi_device::configure_topology(request.placement, request.topology, device_count, request.rank, selection.arguments);
         request.placement.asset = request.asset;

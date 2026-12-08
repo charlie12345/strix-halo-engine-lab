@@ -7,6 +7,7 @@ namespace strix::serve { class Json; struct ApiConfig; }
 
 namespace strix::qwen {
 using NativeHttp = std::function<int(const std::vector<std::string>&, const serve::ServiceFactory::ServeScoped&)>;
+inline constexpr int pair_idle_status = 64;
 void install_session_service(serve::ServiceFactories&, NativeHttp);
 void install_session_service(serve::ServiceFactories&);
 [[nodiscard]] serve::Json inspect_http_options(const decode_cli::Options&);

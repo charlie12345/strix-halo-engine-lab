@@ -1,6 +1,7 @@
 #include "strix/cli/cli.hpp"
 #include "strix/build_info.hpp"
 #include "strix/pair/link_flags.hpp"
+#include "strix/pair/mode.hpp"
 #include "strix/profile/all_on.hpp"
 #include "strix/serve/prefix_mark_options.hpp"
 #include "strix/profile/loop.hpp"
@@ -23,6 +24,9 @@ constexpr std::string_view usage =
     "             [--asset PATH] [--device-count N] [--concurrency N] [--placement FORM]\n"
     "             (placement: single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode)\n"
     "             [--topology FILE] [--rank R] [--placement-prompt-rows N] [--kv PRECISION] [--native-profile]\n"
+    "             [--pair-mode auto|replica|split|disaggregate]\n"
+    "             Family pair options: --pair-form --pair-cut --pair-placement --pair-split-tail\n"
+    "                                  --pair-receipt --pair-timing --pair-port --pair-mbps --pair-decode-batch\n"
     "             [--print-effective-config] [--dry-run] [-- ENGINE_ARGS]\n"
     "             (serve also takes --host H, --port P and --prefix-cache-intermediate-limit N)\n"
     "       strix serve MODEL --pair --replica URL --replica URL [--profile exact|fast|turbo] [--bind ADDRESS] [--port N]\n"
@@ -224,6 +228,12 @@ Request parse(const std::vector<std::string>& args) {
             r.profile = profile::parse_tier(arg == "--profile" ? std::string_view(value()) : std::string_view(arg).substr(10));
         else if (launch && session::kv_precision::take(arg, value, r.kv)) {}
         else if (launch && arg == "--asset" && r.asset.empty()) r.asset = value();
+        else if (launch && pair::is_mode_option(arg)) {
+            std::optional<pair::StartupMode> mode;
+            if (!r.pair_mode.empty()) invalid("duplicate --pair-mode");
+            pair::take_mode(mode, arg, value);
+            r.pair_mode = pair::mode_name(*mode);
+        }
         else if (launch && arg == "--topology" && r.topology.empty()) r.topology = value();
         else if (launch && arg == "--rank" && r.rank.empty()) {
             r.rank = value();
@@ -321,6 +331,13 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
             rest.emplace_back(session::kv_precision::kOption);
             rest.emplace_back(req.kv.native ? "native" : session::kv_precision::word(*req.kv.value));
         }
+        if (!req.pair_mode.empty()) {
+            if (route.backend != "hip" || (entry.family != "qwen" && entry.family != "deepseek41"))
+                invalid("--pair-mode requires a native HIP Qwen or DeepSeek V4.1 route");
+            if (!req.placement.empty() || req.device_count > 1)
+                invalid("--pair-mode selects placement; omit --placement and --device-count");
+            rest.emplace_back("--pair-mode=" + req.pair_mode);
+        }
         if (!req.rank.empty()) {
             if (route.pair == Route::positional) rest.insert(rest.begin(), req.rank);
             else rest.insert(rest.end(), {"--rank", req.rank});
@@ -412,7 +429,7 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
     if (req.pair || !req.pair_replicas.empty()) {
         if (!req.pair || req.verb != Verb::serve) invalid("--replica requires serve --pair");
         if (req.pair_replicas.size() != 2U) invalid("--pair requires two --replica endpoints");
-        if (!req.asset.empty() || !req.args.empty() || !req.backend.empty() || !req.topology.empty() ||
+        if (!req.asset.empty() || !req.args.empty() || !req.backend.empty() || !req.topology.empty() || !req.pair_mode.empty() ||
             !req.rank.empty() || req.native_profile || req.kv.given() || req.all_on ||
             !req.all_on_band.empty() || !req.loop.empty() || !req.loop_exit.empty() ||
             req.device_count > 1U || req.concurrency > 1U || req.placement_prompt_rows || !req.placement.empty() ||

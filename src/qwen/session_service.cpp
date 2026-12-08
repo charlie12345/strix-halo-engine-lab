@@ -126,6 +126,7 @@ void install_session_service(serve::ServiceFactories& factories, NativeHttp laun
             entered = true;
             run_service(service);
         });
+        if (status == pair_idle_status && !entered) return 0;
         if (status == 0 && !entered && !plan.inspect_native)
             throw std::runtime_error("Qwen startup did not construct an HTTP owner");
         return status;

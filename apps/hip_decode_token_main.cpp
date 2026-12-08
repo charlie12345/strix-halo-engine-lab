@@ -1241,6 +1241,7 @@ static int run_decode_entry(
             "  --context N --generate N --eos-token ID --residency register|copy\n"
             "  --q8-decode-layout native|planes4 (HIP; planes4 requires labeled Q8 weights and --residency copy)\n"
             "  --deploy FILE|auto --deploy-check (host-only deployment JSON; includes effective config)\n"
+            "  --pair-mode auto|replica|split|disaggregate (server config: pair_mode)\n"
             "  --pair-form auto|single|replica|layer-pair-serve|tp2-resident (server config: pair_form)\n"
             "  --profile exact|fast|turbo (none: the FAST preset; exact: the bit-exact reference; also accepts quality)\n"
             "  --allow-pending (benchmark runnable pending profile rows; unqualified)\n"
@@ -1320,7 +1321,8 @@ static int run_decode_entry(
     const bool deploy_requested = std::any_of(argv + 1, argv + argc, [](const char* a) {
         const std::string_view arg(a);
         return arg == "--deploy" || arg == "--deploy-check" || arg == "--pair-form" ||
-            arg.starts_with("--pair-form=") || arg == "--serve-config" || arg.starts_with("--serve-config=");
+            arg.starts_with("--pair-form=") || strix::pair::is_mode_option(arg) ||
+            arg == "--serve-config" || arg.starts_with("--serve-config=");
     });
     if (strix::qwen_pp::pipe_enabled() || deploy_requested) {
         // The shared pair flag strip (pair/link_flags.hpp): legacy --rank/--peer/--transport or a node topology;
@@ -1335,6 +1337,9 @@ static int run_decode_entry(
     QwenDeployment deployment;
     strix::qwen_resident::Binding resident_pair;
     const bool resident_requested = strix::decode_cli::resident_pair_requested(options);
+    if (options.pair_mode && (options.pair_form || strix::qwen_pp::pipe_enabled() ||
+        strix::qwen_pp::decode_enabled() || (options.deployment_spec && !options.print_effective_config)))
+        throw std::invalid_argument("--pair-mode selects its own executor; use --deploy only for pair inspection");
     options.qwen_pair_native_tail = strix::qwen_pp::native_tail_requested();
     if (resident_requested && (strix::qwen_pp::pipe_enabled() || strix::qwen_pp::decode_enabled()))
         throw std::invalid_argument("--pair-form selects its own executor; clear the legacy pair prefill/handoff switches");
@@ -1934,6 +1939,22 @@ static int run_decode_entry(
     const auto deployment_owners = [&](const auto& candidate) {
         return strix::decode_cli::compile_prompt_requirements(candidate, model, manifest, mapped.bytes(), nullptr, true);
     };
+    if (options.pair_mode) {
+        const auto execution = admitted_content + "|" + std::string(strix::profile::name(options.product_profile.profile)) +
+            "|" + std::to_string(strix::numerical_profile_pair_identity(strix::decode_cli::numerical_profile_pair(options))) +
+            "|" + std::to_string(effective.prefill_option_mask) + "|" + options.product_profile.decode_q4_pack_identity;
+        const auto decision = QwenDeployment::resolve_pair_mode(effective, model, manifest, prompt_memory,
+            deployment_owners, execution);
+        if (options.print_effective_config) {
+            auto config = strix::serve::parse_json(strix::decode_cli::effective_config_json(effective));
+            config.set("pair_mode", strix::pair::mode_json(decision));
+            std::cout << strix::device::with_topology_field(config.dump()) << '\n';
+            return decision.preferred && !decision.effective ? 2 : 0;
+        }
+        strix::pair::receipt_mode(std::cerr, decision);
+        if (!decision.effective) throw std::invalid_argument("--pair-mode: " + decision.reason);
+        if (!decision.replicas[QwenDeployment::rank()]) return scoped ? strix::qwen::pair_idle_status : 0;
+    }
     if (options.pair_form) {
         resident_pair.resolve(options, model, manifest, mapped.file_sha256(), deployment_owners);
         if (options.print_effective_config && (resident_requested || !options.deployment_spec)) {

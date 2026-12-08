@@ -56,6 +56,10 @@ int main() try {
         "/cfg/serve.toml", {"decoder", "model.gguf", "--profile", "exact"}, table);
     check(join(pair_file.argv).find("--pair-form layer-pair-serve ") != std::string::npos,
           "server pair_form expands to the same parser option as the CLI");
+    const auto mode_file = cf::expand_text("pair_mode = \"replica\"\n", "/cfg/serve.toml",
+        {"decoder", "model.gguf", "1", "--no-mtp"}, table);
+    check(join(mode_file.argv).find("--pair-mode replica ") != std::string::npos,
+          "server pair_mode expands to the shared startup flag");
 #if !defined(STRIX_TEST_CONFIG_EXPANSION_ONLY)
     const auto pair_cli = parse({"decoder", "model.gguf", "1", "--profile", "exact", "--context", "8192",
                                   "--pair-form=layer-pair-serve"});
@@ -69,6 +73,9 @@ int main() try {
     try { (void)parse({"decoder", "model.gguf", "1", "--pair-form"}); }
     catch (const std::invalid_argument&) { bad_pair = true; }
     check(bad_pair, "missing pair form rejected by startup parser");
+    const auto mode_cli = parse({"decoder", "model.gguf", "1", "--no-mtp", "--pair-mode=replica"});
+    check(mode_cli.pair_mode == strix::pair::StartupMode::replica && mode_cli.pair_mode == parse(mode_file.argv).pair_mode,
+          "CLI and server configuration resolve the same startup mode");
 #endif
     // 2. the command line wins, and a list given on the command line replaces the file's whole list
     const auto cli = cf::expand_text("http.port = 1\nprefill.disable = [\"hc_output_wmma\"]\n", "/cfg/serve.toml",

@@ -134,6 +134,7 @@ struct FakeReplica {
     std::atomic<bool> legacy{false};  // an older worker build: ignores the expectation headers, never names itself
     std::atomic<const char*> worker_id{nullptr};
     std::atomic<const char*> execution{nullptr};
+    std::atomic<const char*> api_key{nullptr};  // set: requests without "Bearer <key>" get 401 before the worker guard
     std::string last_auth;
     Served served;
 
@@ -150,6 +151,11 @@ struct FakeReplica {
             return;
         }
         if (q.method == "GET" && q.path == "/v1/models") { r.send(200, "application/json", "{\"data\":[\"" + name + "\"]}"); return; }
+        // Authentication first, as api.cpp checks the key before the worker guard (no admission header on a 401).
+        if (const auto* key = api_key.load(); key && q.header("authorization") != std::string("Bearer ") + key) {
+            r.send(401, "application/json", "{\"error\":\"unauthorized\"}");
+            return;
+        }
         // The shared worker guard, as api.cpp runs it before any work route.
         const auto* id = worker_id.load();
         const auto* exec = execution.load();
@@ -519,6 +525,37 @@ void legacy_worker_not_relayed() {
         "status counts the unverified dispatch");
 }
 
+// An admitted worker that rejects the client's key answers 401 before its dispatch check (no admission header): the
+// proxy relays that status and keeps the worker healthy (no quarantine, no retry to exhaustion).
+void auth_error_relayed() {
+    FakeReplica a("A"), b("B");
+    a.worker_id = "first";
+    b.worker_id = "second";
+    a.execution = b.execution = "pack1|exact|n1|0|req1";
+    a.api_key = b.api_key = "k1";
+    ReplicaProxyConfig config;
+    config.replicas = {{"127.0.0.1", a.served.port}, {"127.0.0.1", b.served.port}};
+    config.pair = true;
+    ReplicaProxy proxy(config);
+    proxy.admit_distinct_workers();
+    Served front([&](const HttpRequest& q, HttpResponseWriter& r) { proxy.handle(q, r); });
+    HttpClientRequest q;
+    q.host = "127.0.0.1"; q.port = front.port; q.method = "POST"; q.target = "/v1/chat/completions";
+    q.body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    q.headers = {{"Authorization", "Bearer wrong"}};
+    std::string body;
+    const auto r = http_fetch(q, body);
+    require(r.ok && r.head.status == 401, "an authentication failure keeps its status through the proxy");
+    require(proxy.states()[0].healthy && proxy.states()[1].healthy, "an auth failure does not quarantine an admitted worker");
+    const auto rows = proxy.status().find("replicas")->as_array();
+    require(rows[0].find("unverified_at_dispatch")->as_int() == 0 && rows[1].find("unverified_at_dispatch")->as_int() == 0,
+        "an auth failure is not an unverified dispatch");
+    q.headers = {{"Authorization", "Bearer k1"}};
+    const auto ok = http_fetch(q, body);
+    require(ok.ok && ok.head.status == 200 && !ok.head.header(strix::serve::kAdmittedWorkerHeader).empty(),
+        "the right key is served by a verifying worker");
+}
+
 void run() {
     FakeReplica a("A"), b("B");
     client_basics(a);
@@ -665,7 +702,7 @@ int main(int argc, char** argv) {
             selected != "named-alias" && selected != "numeric-scopes" && selected != "quarantine-placement" &&
             selected != "late-connect-failure" && selected != "unpinned-recovery" && selected != "unpinned-replacement" &&
             selected != "unpinned-response" && selected != "execution-admission" && selected != "dispatch-admission" &&
-            selected != "legacy-worker"))
+            selected != "legacy-worker" && selected != "auth-error"))
             throw std::invalid_argument("unknown replica proxy test selector");
         if (selected.empty() || selected == "scoped-alias") scoped_alias();
         if (selected.empty() || selected == "scoped-uri") scoped_uri();
@@ -679,6 +716,7 @@ int main(int argc, char** argv) {
         if (selected.empty() || selected == "execution-admission") execution_admission();
         if (selected.empty() || selected == "dispatch-admission") dispatch_admission();
         if (selected.empty() || selected == "legacy-worker") legacy_worker_not_relayed();
+        if (selected.empty() || selected == "auth-error") auth_error_relayed();
         if (selected.empty()) run();
     } catch (const std::exception& e) {
         std::cerr << "replica_proxy_tests: " << e.what() << "\n";

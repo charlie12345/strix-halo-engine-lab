@@ -360,8 +360,12 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
             }
             // Participation: the placed worker names itself on the head once it verified the expectations. A worker
             // that did not (an older build at the same socket ignores the headers) is never relayed: stop reading,
-            // which cancels its request, quarantine it and place the request again.
-            if (!expect_worker.empty() && head.header(kAdmittedWorkerHeader) != expect_worker) {
+            // which cancels its request, quarantine it and place the request again. Only a success answer carries
+            // work (tokens); an error the worker returns before its dispatch check (authentication 401 / 403, a bad
+            // request) did no work and is relayed as is, so an admitted worker's auth failure keeps its status and
+            // its health.
+            if (!expect_worker.empty() && head.status >= 200 && head.status < 300 &&
+                head.header(kAdmittedWorkerHeader) != expect_worker) {
                 unverified = true;
                 return false;
             }

@@ -210,7 +210,7 @@ void qwen_production() {
 
 void minimax_production() {
     namespace md = strix::minimax::defaults;
-    for (const char* format : {""}) {  // the IU4 base binds the nest in its own change
+    for (const char* format : {"", "fast_i4"}) {
         std::map<std::string, std::string> fe{{md::kProductProfileEnv, "fast"}}, te{{md::kProductProfileEnv, "turbo"}};
         if (*format) fe["STRIX_MMX_MODEL_FORMAT"] = te["STRIX_MMX_MODEL_FORMAT"] = format;
         const auto f = md::profile_resolution(env_of(fe));
@@ -330,7 +330,10 @@ int main(int argc, char** argv) try {
     qwen_production();
     minimax_production();
     gemma4_production();
-    const std::span<const Ledger> ledgers{};  // the engine tables bind their TURBO gate ledgers in their own change
+    const Ledger ledgers[] = {
+        {"qwen", q::profile::turbo_gates},
+        {"minimax-pair", mm::turbo_gates},
+    };
     turbo_gates(engines, ledgers);
     for (const auto& [note, count] : notes)
         std::printf("note (not this rule) %s [%zu regime(s)]\n", note.c_str(), count);

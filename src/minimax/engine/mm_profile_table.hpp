@@ -8,6 +8,7 @@
 // FAST still uses its existing bundle switch. Product TURBO proposals stay pending until
 // the adapter admits and exports them through prefill_policy before engine construction.
 #include "strix/engine_profile.hpp"
+#include "strix/profile/gate_records.hpp"
 #include "strix/fast_profile.hpp"
 #include "strix/lowprec/iu4_route.hpp"
 #include "strix/model_data/minimax_m3_1_flash.hpp"
@@ -135,6 +136,9 @@ inline constexpr std::array<strix::profile::Lever, 12> profile_table{{
      "mmx-pf-linear-s1-v2 opt-in; native two-rank identity and workload receipt pending", false, {}, true, {},
      {{{"0", "v1"}, {"1", "mmx-pf-linear-s1-v2"}}}},
 }};
+
+// TURBO gate v2 ledger (strix::profile::GateRecord tier turbo, strix/profile/gate_records.hpp; tests/profile_tier_superset_tests.cpp).
+inline constexpr std::array<strix::profile::GateRecord, 0> turbo_gates{};
 
 // Ladder rows (strix::profile::LadderRow): incumbent grants for the mm-fast-pf-v2 bundle members the resolver ran before
 // the ladder rule. TURBO nests FAST (it resolves over the admitted FAST set).

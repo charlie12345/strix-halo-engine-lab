@@ -109,8 +109,9 @@ the [shared resolver](../../include/strix/turbo.hpp) with versioned names
 FAST in every engine and entry point: a lever FAST runs keeps its FAST value under
 TURBO unless TURBO admits a replacement, a TURBO timing row of that regime selects
 the builtin, or an explicit setting chooses its value; a pending, unrunnable or
-refused TURBO cell keeps the FAST value and the receipt names the decline. Every
-lever keeps its own on/off switch (CLI > environment > profile > builtin). The weight
+refused TURBO cell keeps the FAST value and the receipt names the decline. MiniMax
+keeps its FAST prefill bundle under TURBO on the IU4 expert base. Every lever
+keeps its own on/off switch (CLI > environment > profile > builtin). The weight
 toggle `--turbo-weights native|onfly|converted` (`--turbo-weight-bits`,
 `--turbo-weights-pack`, or `STRIX_TURBO_WEIGHTS*`) is printed requested/effective
 with its reason, and a request the build cannot load refuses the run. TURBO

@@ -321,6 +321,10 @@ inline constexpr ::strix::profile::RegimeGate fast_regimes[] = {
     {"gdn_fp16_chunk", "1", 1, 8192, "gated in the same FAST bundle (identity fp16-v1+hcout16+gdnchunk16+qsab1536)"},
 };
 
+// TURBO gate v2 ledger (strix::profile::GateRecord tier turbo, strix/profile/gate_records.hpp; tests/profile_tier_superset_tests.cpp): every TURBO-only cell the
+// TURBO column selects names its gate v2 verdict (gate_v2.py qual --tier turbo); FAIL / HOLD rows may not be selected.
+inline constexpr std::array<::strix::profile::GateRecord, 0> turbo_gates{};
+
 // Receipts of the cap9 TURBO rows (eng_land Q-CAP, binary 88ce20962408081f, p8192, same ticket, FAST vs FAST+cap9):
 // 4K 2107.1 -> 2047.1 ms; 8K 4020.9 (3 valid) -> 3919.3 ms (4/4 valid), +2.6 %; 32K 16140.4 -> 15846.1 ms, +1.9 %.
 // Confirmed on main ca2de6ae8 (bin 12ea00ce): FAST+cap9 3937.4 ms (2/2 valid), record FAST 4041.2 ms. Quality of the

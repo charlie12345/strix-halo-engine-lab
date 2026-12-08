@@ -1,6 +1,7 @@
 #pragma once
 #include "strix/engine_profile.hpp"
 #include "strix/lowprec/iu4_route.hpp"
+#include "strix/profile/gate_records.hpp"
 #include "strix/onfly_i4.hpp"
 #include "strix/prefill_identity.hpp"
 #include "strix/q8_weight_projection_organization.hpp"

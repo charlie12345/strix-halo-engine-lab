@@ -175,7 +175,9 @@ void ReplicaProxy::refresh() {
     const bool pinned = !connect_hosts_.empty();
     if (!pinned) {
         for (std::size_t r = 0; r < config_.replicas.size(); ++r) {
+            const auto routed_before = router_.inflight(r);
             auto next = probe(r, {});
+            next.routed_at_probe = std::max(routed_before, router_.inflight(r));
             const std::lock_guard lock(mutex_);
             const bool replaced = states_[r].worker_instance_id != next.worker_instance_id;
             if ((states_[r].healthy && !next.healthy) || replaced) router_.forget(r);
@@ -188,7 +190,11 @@ void ReplicaProxy::refresh() {
     }
 
     std::vector<ReplicaState> next;
-    for (std::size_t r = 0; r < connect_hosts_.size(); ++r) next.push_back(probe(r, connect_hosts_[r]));
+    for (std::size_t r = 0; r < connect_hosts_.size(); ++r) {
+        const auto routed_before = router_.inflight(r);
+        next.push_back(probe(r, connect_hosts_[r]));
+        next.back().routed_at_probe = std::max(routed_before, router_.inflight(r));
+    }
 
     // Publish one sweep together so a changed identity cannot temporarily add a duplicate load slot.
     const std::lock_guard lock(mutex_);

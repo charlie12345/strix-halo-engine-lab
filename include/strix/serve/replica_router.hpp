@@ -25,6 +25,12 @@ struct ReplicaState {
     // Pack, tier, numerical and lever identity of the worker's execution; empty for a worker that does not publish it.
     // Two replicas with different values can return different tokens for the same request.
     std::string execution_identity{};
+    // The router's own in-flight count to this replica when the status above was probed (the larger of the counts
+    // before and after the probe), set by a front end that probes through the router. Then the reported load counts
+    // only work the router did not place (reported minus this, at least 0) and the router's own requests are counted
+    // live, so a request that finished after the probe no longer weighs on the replica until the next sweep.
+    // Unset: the reported load and the router's count are combined by their maximum (the previous rule).
+    std::optional<std::uint64_t> routed_at_probe{};
 };
 
 struct RouteRequest {

@@ -88,7 +88,15 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
         const auto free = states[r].capacity.kv_bytes_free.value_or(0U);
         return request.kv_bytes_required <= free - std::min(free, reserved_kv_bytes_[r]);
     };
-    const auto load = [&](std::size_t r) { return std::max(reported_load(states[r]), inflight_[r]); };
+    const auto load = [&](std::size_t r) -> std::uint64_t {
+        const std::uint64_t reported = reported_load(states[r]);
+        if (!states[r].routed_at_probe) return std::max(reported, inflight_[r]);
+        if (reported == ~0ULL) return reported;
+        // Untracked work (placed outside this router) as of the probe, plus the router's live count.
+        const std::uint64_t untracked = reported - std::min(reported, *states[r].routed_at_probe);
+        const std::uint64_t own = inflight_[r];
+        return untracked > ~std::uint64_t{0} - own ? ~std::uint64_t{0} : own + untracked;
+    };
     const bool work_aware = !inflight_tokens_.empty();
     const auto incoming = estimated_work(request);
     const auto work = [&](std::size_t r) {

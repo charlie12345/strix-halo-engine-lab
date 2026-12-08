@@ -155,8 +155,12 @@ The router places each request on one admitted worker:
    routed to it (prefix cache affinity; the router records a placement, not a
    confirmed cache entry), unless its load exceeds the least loaded worker by
    more than one slot.
-3. Otherwise the least loaded worker. Load is the larger of the reported busy
-   slots plus queue and the requests this router has in flight there. When the
+3. Otherwise the least loaded worker. Load is the requests this router has in
+   flight there, counted live, plus the reported busy slots and queue beyond the
+   router's own in-flight count at that status probe (work placed by other
+   clients). A request that finished after the last probe therefore no longer
+   weighs on its worker; a front end without the probe count uses the larger
+   of the two values. When the
    router tracks estimated work per request, it compares the estimated tokens in
    flight instead (untracked busy requests are priced at the arriving request's
    size) and allows the arriving request's estimated work as the imbalance

@@ -293,6 +293,9 @@ struct MtpDecodeTargetParents final {
         std::shared_ptr<HipKnownPrefixWindow> group_owner;
         // STRIX_PROMPT_WINDOW=1: the request's window verifier, which runs the serial suffix as known-row windows.
         HipMtpWindowVerifier* window = nullptr;
+        // Pair MTP handoff: the link the pair startup boundary admitted (owned by the caller; the handoff takes it for
+        // its final bilateral vote and the pipe). Null or empty: the boundary agreed a solo route.
+        std::unique_ptr<qwen_pp::PairTransport>* pair_link = nullptr;
     } tiled;
     // Set: serve requests after the calibration replay instead of the command-line request.
     MtpDecodeServe serve;

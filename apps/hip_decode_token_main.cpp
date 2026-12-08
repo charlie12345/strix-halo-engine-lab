@@ -4805,6 +4805,8 @@ static int run_decode_entry(
                 throw std::logic_error("tiled MTP prompt lacks its tiled prefill owners");
             auto& tiled = parents->tiled;
             tiled.blocks = known_prefix_backend.get(); tiled.block_owner = known_prefix_owner;
+            // The pair MTP handoff votes and pipes on the link the pair startup boundary admitted (one connection).
+            if (strix::qwen_pp::pipe_enabled()) tiled.pair_link = &pair_admitted_link;
             for (std::size_t t = 0; t < known_tail_backends.size(); ++t) {
                 if (strix::decode_cli::known_prefix_tail_tiles_prompts(options, options.known_prefix_tail_rows[t], compiled_prefill.has_value())) {
                     tiled.tails.push_back({known_tail_backends[t].get(), known_tail_owners[t], options.known_prefix_tail_rows[t]});

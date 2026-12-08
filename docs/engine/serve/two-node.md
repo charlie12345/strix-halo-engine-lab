@@ -101,7 +101,12 @@ routed piece keeps a CRC (host-only link, or the device CRC on both ranks),
 otherwise both ranks keep the CRC. The Gemma4 pair and the Qwen resident pair
 run the same rules on their link before the pipe starts, and the Qwen3.5 and
 Hy4 host pipes the CRC rule (one link agreement, no descriptor of their own).
-The MTP handoff runs the same agreement and accepts
+The MTP handoff fixes its pipelined prefix after the startup boundary (it
+clamps the admitted prefix to its tiled plan). Before any local exit, solo run
+or seam worker, both ranks vote once more on the link the boundary admitted
+(no second connection): every MTP precondition refuses through that vote, and
+both ranks take the same prefix (both solo when it is 0) or both fail with the
+refusing rank's reason. It then runs the same agreement and accepts
 `STRIX_PAIR_STAGE_MAP` only when it names its resolved two-stage cut. From the
 moment a rank owns the pair link until the state handoff completes, an
 exception on that rank aborts the link, so the peer stops with a cause. The

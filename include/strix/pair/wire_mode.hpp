@@ -27,6 +27,8 @@
 // pair_startup: the earlier pair startup boundary. Every pair rank (state handoff or prefill-only) opens the link there and
 // exchanges its PairAdmission record (protocol, pipelined prefix, prompt rows, rank-local status) before any rank-local
 // refusal or solo exit, so a refusal on one rank fails both ranks at once instead of leaving the peer at a connect deadline.
+// pair_handoff_vote: a route that fixes its prefix later (MTP handoff) votes again on that same admitted link before any
+// local exit, solo run or pipe worker.
 //
 // LinkAbortScope: from link ownership to protocol completion, an exception unwinding through the scope aborts the link,
 // so the peer stops with a cause instead of waiting in its next exchange.
@@ -341,6 +343,28 @@ auto pair_rank_startup(bool handoff, std::uint64_t prompt, Resolve&& resolve, Op
                 std::to_string(facts.tile_rows) + "; prefill-only mode has no handoff for a remainder: "
                 "enable the state handoff on both ranks for any prompt length)";
     } catch (const std::exception& e) {
+        record.status = PairStatus::route;
+        reason = e.what();
+    }
+    auto link = pair_startup(record, opener, reason);
+    return PairStartup<decltype(link)>{std::move(link), record};
+}
+
+// The final bilateral vote of a handoff route that fixes its pipelined prefix only after the startup boundary (the MTP
+// handoff clamps the admitted prefix to its own tiled plan, and its preconditions can refuse there). Same record and
+// exchange as pair_startup, on the link that boundary admitted (opener hands it over; no second connection): resolve()
+// returns this rank's final prefix (0: solo) or throws its refusal, which is reported through the exchange. Both ranks
+// then take the same prefix (an agreed 0 = both solo) or both fail with the named reason; nothing between the route and
+// the exchange may exit.
+template <class Resolve, class Opener>
+auto pair_handoff_vote(std::uint64_t prompt, Resolve&& resolve, Opener&& opener) {
+    PairAdmission record{true, 0U, prompt, PairStatus::route, 0U};
+    std::string reason;
+    try {
+        record.prefix = resolve();
+        record.status = PairStatus::ok;
+    } catch (const std::exception& e) {
+        record.prefix = 0U;
         record.status = PairStatus::route;
         reason = e.what();
     }

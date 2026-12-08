@@ -86,6 +86,37 @@ std::array<bool, 2> run_pair(Step0 step0, Step1 step1, bool* hung) {
     *hung = what[0] == "hang" || what[1] == "hang";
     return threw;
 }
+// The final bilateral vote of the MTP handoff (pair_handoff_vote) over one admitted link per rank.
+struct VoteLink {
+    std::function<void(std::span<const std::byte>, std::span<std::byte>)> exchange;
+    void exchange_control(std::span<const std::byte> out, std::span<std::byte> in) { exchange(out, in); }
+};
+struct VoteResult {
+    bool threw = false;
+    std::uint64_t prefix = ~0ULL;
+    std::string what;
+    bool same_link = false;  // the vote handed back the admitted link (no second connection)
+    int opens = 0;
+};
+std::array<VoteResult, 2> vote_pair(std::function<std::uint64_t()> r0, std::function<std::uint64_t()> r1, bool* hung) {
+    ControlPair link;
+    std::array<VoteResult, 2> got{};
+    const std::array<std::function<std::uint64_t()>, 2> resolve{std::move(r0), std::move(r1)};
+    const auto rank = [&](unsigned index) {
+        auto admitted = std::make_unique<VoteLink>(VoteLink{link.exchange(index)});
+        const VoteLink* raw = admitted.get();
+        try {
+            auto voted = strix::pair::pair_handoff_vote(4200U, resolve[index], [&] { ++got[index].opens; return std::move(admitted); });
+            got[index].prefix = voted.admission.prefix;
+            got[index].same_link = voted.link.get() == raw;
+        } catch (const std::exception& e) { got[index].threw = true; got[index].what = e.what(); }
+    };
+    std::thread peer([&] { rank(1U); });
+    rank(0U);
+    peer.join();
+    *hung = got[0].what == "hang" || got[1].what == "hang";
+    return got;
+}
 } // namespace
 
 int main() {
@@ -356,6 +387,45 @@ int main() {
     // A rank at another exchange (the wire mode) instead of the startup admission: the tags differ on both sides.
     r = run_pair(admit(piped), [&](auto exchange) { strix::pair::agree_wire_mode(two, exchange); }, &hung);
     expect(r[0] && r[1] && !hung, "admission against a peer's wire-mode descriptor fails on both ranks");
+
+    // The final bilateral vote of the MTP handoff: both rank orders of a refusal, one-sided solo, differing prefixes and a
+    // peer at another exchange all fail on BOTH ranks (no rank strands its peer); agreement hands back the admitted link.
+    {
+        const auto at = [](std::uint64_t prefix) { return std::function<std::uint64_t()>([prefix] { return prefix; }); };
+        const auto refuse = std::function<std::uint64_t()>([]() -> std::uint64_t {
+            throw std::invalid_argument("pair handoff MTP requires fresh tiled prefill without prefix/session restore");
+        });
+        auto v = vote_pair(at(4096U), at(4096U), &hung);
+        expect(!hung && !v[0].threw && !v[1].threw && v[0].prefix == 4096U && v[1].prefix == 4096U,
+               "equal final prefixes agree on both ranks");
+        expect(v[0].same_link && v[1].same_link && v[0].opens == 1 && v[1].opens == 1,
+               "the vote runs on the admitted link and hands it back (one connection per rank)");
+        v = vote_pair(at(0U), at(0U), &hung);
+        expect(!hung && !v[0].threw && !v[1].threw && v[0].prefix == 0U && v[1].prefix == 0U, "an agreed solo route (both 0)");
+        for (unsigned refusing = 0; refusing < 2U; ++refusing) {
+            v = refusing == 0U ? vote_pair(refuse, at(4096U), &hung) : vote_pair(at(4096U), refuse, &hung);
+            const auto& own = v[refusing];
+            const auto& peer = v[1U - refusing];
+            expect(!hung && own.threw && peer.threw, "a refusal on one rank fails both ranks (both rank orders)");
+            expect(own.what.find("refused on this rank") != std::string::npos &&
+                       own.what.find("fresh tiled prefill") != std::string::npos,
+                   "the refusing rank keeps its own reason");
+            expect(peer.what.find("refused by the peer rank") != std::string::npos, "the other rank names the peer's refusal");
+        }
+        v = vote_pair(at(4096U), at(0U), &hung);
+        expect(!hung && v[0].threw && v[1].threw, "a one-sided solo decision (rank 1 solo) fails on both ranks");
+        v = vote_pair(at(0U), at(4096U), &hung);
+        expect(!hung && v[0].threw && v[1].threw, "a one-sided solo decision (rank 0 solo) fails on both ranks");
+        v = vote_pair(at(4096U), at(2048U), &hung);
+        expect(!hung && v[0].threw && v[1].threw && v[0].what.find("pipelined prefix rows") != std::string::npos,
+               "differing final prefixes fail on both ranks with the field named");
+        // The peer on the plain handoff (its wire-mode agreement) while this rank votes: the tags differ on both sides.
+        r = run_pair([&](auto exchange) {
+                strix::pair::pair_handoff_vote(4200U, [] { return std::uint64_t{4096U}; },
+                    [&] { return std::make_unique<VoteLink>(VoteLink{exchange}); });
+            }, [&](auto exchange) { strix::pair::agree_wire_mode(two, exchange); }, &hung);
+        expect(r[0] && r[1] && !hung, "the final vote against a peer's wire-mode descriptor fails on both ranks");
+    }
 
     // SerialAbort: many concurrent callers (worker error, destructor, mux reader); one forward, never two inside.
     for (int round = 0; round < 50; ++round) {

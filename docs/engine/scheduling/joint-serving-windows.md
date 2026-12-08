@@ -32,11 +32,11 @@ tile and keep each output row's slot-ordered accumulation. Indexed attention
 shares the input and output projections at 16 or 32 rows. Compatible
 workspaces also share the norm and KV-append launches. Norm uses each
 request's RMS epsilon. Each request scores and selects against its own KV
-frontier. On the Qwen HIP profiles the FAST and TURBO columns export it
-(`cohort_exact_batch`, provisional until the served FAST gate and timing
-receipt): without it a served C8 pass over a Q4_K pack runs the routed experts
-once per lane (`STRIX_COHORT_WIDE_LOG=2`: `own ... 5:<2 x layers>`, `wide-moe 0`).
-EXACT and quality leave it off pending a served per-request identity receipt;
+frontier. On the Qwen HIP profiles it is the builtin in every tier
+(`cohort_exact_batch`, an exact schedule row held at its builtin `1`; served
+C8 EXACT per-request ids equal the C1 serial ids): without it a served C8 pass
+over a Q4_K pack runs the routed experts once per lane
+(`STRIX_COHORT_WIDE_LOG=2`: `own ... 5:<2 x layers>`, `wide-moe 0`).
 `STRIX_COHORT_EXACT_BATCH=0` restores the per-lane schedule in any tier.
 
 The rest of that indexed-attention step (block scores, selection, attention

@@ -101,6 +101,11 @@ int main() try {
         const auto a = default_stage_map(model, 8192U, 2048U), b = default_stage_map(model, 8192U, 2048U);
         expect(a.text() == b.text() && a.virtual_stages() == 3U, "default with costs: v = 3 at 4 windows, deterministic");
         expect(default_stage_map(model, 2048U, 2048U).text() == default_stage_map(40U, 1U).text(), "one window: the two-stage map");
+        // max_windows (the Qwen pair default, 4): v = 3 with event-model cuts at 4 windows, v = 1 above.
+        expect(default_stage_map(model, 8192U, 2048U, 3U, 4U, 2U, 4U).text() == a.text(), "max_windows 4: 4 windows keep the costed v = 3 map");
+        expect(default_stage_map(model, 32768U, 2048U, 3U, 4U, 2U, 4U).text() == default_stage_map(40U, 1U).text(),
+               "max_windows 4: 16 windows take the two-stage map");
+        expect(default_stage_map(model, 32768U, 2048U).virtual_stages() == 3U, "no max_windows: 16 windows keep v = 3");
     }
     {   // 4. Legal cuts are respected; impossible shapes are refused.
         const auto model = flat_model(16U, 0.01, 0.001);

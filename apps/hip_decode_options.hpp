@@ -764,9 +764,10 @@ struct Options {
     std::uint32_t http_batch = 0; // resolved route: zero selects the single adapter
     bool http_batch_explicit = false;
     std::uint32_t http_batch_cap = 0;
-    // Auto-capacity HTTP whose discovered drafter depends on the route regime (the served order and the single-request
-    // order name different drafts): discovery precedes the memory fit, so the route keeps the served regime the drafter
-    // was chosen for (admit_http_batch_slots admits a one-slot cohort instead of the single runner).
+    // Batched HTTP (auto or explicit cap) whose discovered drafter depends on the route regime (the served order and the
+    // single-request order name different drafts): discovery precedes the memory fit, so the route keeps the served
+    // regime the drafter was chosen for (admit_http_batch_slots admits a one-slot cohort instead of the single runner).
+    // Routes known to be single before discovery (http_route_known_single) take the single-request order instead.
     bool http_drafter_served_pinned = false;
     // Batched HTTP scheduler (--serve-route auto|private|cohort): "private" = MtpBatchRunner's own cycle; "cohort" = the
     // shared multi-request decoder (serve::CohortDecoder through serve::CohortSession, apps/hip_mtp_cohort_backend.hpp);
@@ -1705,11 +1706,23 @@ inline void resolve_http_route(Options& o) {
     else o.http_sampling_policy = "reject";
 }
 
+// Whether the HTTP route is KNOWN to be the single-request runner from the parsed options alone, before drafter
+// discovery and the memory fit: resolve_http_route sets http_batch = 0 (resident pair, --http-batch 0 in any numeric
+// spelling, state import without a slot cap) or admit_http_batch_slots returns 0 at every capacity (live session
+// control). Drafter discovery then takes the single-request order, as the CLI. The bundle-dependent cause (no 2/4/8-row
+// prefix windows: profile_mtp_bundle_route_windows) is decided once the draft is known.
+[[nodiscard]] inline bool http_route_known_single(const Options& o) noexcept {
+    return o.http_serve && (resident_pair_requested(o) || (o.http_batch_explicit && !o.http_batch_cap) ||
+                            (o.rtx_state_import && !o.http_batch_explicit) || o.session_live_control);
+}
+
 // Admission chooses the runner. Both native runners can sample an ordinary request.
 [[nodiscard]] inline std::uint32_t admit_http_batch_slots(Options& o, std::uint32_t capacity, bool deployment_planned) {
-    const bool drafter_pinned = o.http_drafter_served_pinned && !o.http_batch_explicit && o.http_batch && !o.session_live_control;
+    // A cap (auto or explicit) that the memory fit lowers to one slot keeps a one-slot cohort when the discovered drafter
+    // was chosen for served rounds, so route and drafter order agree (http_drafter_served_pinned).
+    const bool drafter_pinned = o.http_drafter_served_pinned && o.http_batch && !o.session_live_control;
     if (drafter_pinned && !capacity)
-        throw std::runtime_error("auto HTTP capacity admits no cohort slot, but the discovered drafter was chosen for served "
+        throw std::runtime_error("HTTP capacity admits no cohort slot, but the discovered drafter was chosen for served "
                                  "cohort rounds; pass --http-batch 0 (single-request drafter order, as the CLI) or free memory");
     const bool cohort = capacity && o.http_batch && !o.session_live_control &&
         (capacity > 1U || ((o.http_batch_explicit || deployment_planned || drafter_pinned) && (o.http_batch_cap == 1U || drafter_pinned)));
@@ -2891,6 +2904,55 @@ inline qwen_lever::Tier lever_tier(strix::profile::Name tier) noexcept {
     return form;
 }
 
+// The route inputs of a command line before drafter discovery, read with the option parser's spellings: --http-serve,
+// --http-batch VALUE (the parser's numeric reading; an unreadable value is left to the parser's refusal),
+// --rtx-state-import, --rtx-state-import-file FILE, --session-live-control and --pair-form. Only these fields are set;
+// http_route_known_single reads them exactly as it reads the fully parsed options.
+[[nodiscard]] inline Options http_route_options(int argc, char* const* argv) {
+    Options o;
+    o.pair_form = pair_form_option(argc, argv);
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--http-serve") o.http_serve = true;
+        else if (arg == "--rtx-state-import" || arg == "--rtx-state-import-file") o.rtx_state_import = true;
+        else if (arg == "--session-live-control") o.session_live_control = true;
+        else if (arg == "--http-batch" || arg.starts_with("--http-batch=")) {
+            const auto value = arg == "--http-batch" ? (i + 1 < argc ? std::string_view(argv[++i]) : std::string_view{})
+                                                     : arg.substr(13);
+            std::uint64_t cap = 0U;
+            try { cap = parse_u64(value, "HTTP batch"); } catch (const std::exception&) { continue; }
+            o.http_batch_explicit = true;
+            o.http_batch_cap = cap ? 1U : 0U;  // zero or not is all the route reads before the fit
+        }
+    }
+    return o;
+}
+
+// The drafter a route discovers, in the order of its regime (one shared rule, mtp_draft_regime_for_route): the CLI and
+// every HTTP route known to be the single runner before discovery (http_route_known_single) take the measured
+// single-request drafts first; batched HTTP serving (cohort rounds) keeps table order (mtp_draft_regime_first).
+// Batched HTTP fits its route after load: when the served pick's bundle lacks the batched route's windows the route is
+// the single runner, so the single-request pick is taken; otherwise, when the single-request order would take another
+// drafter, the served regime is pinned (admit_http_batch_slots) so route and drafter order cannot diverge.
+// `discover(regime, rejected)` lists the regime's candidates beside the model and returns the first one present.
+struct QwenRouteDrafter {
+    std::optional<strix::session::DrafterDiscovery> drafter;
+    bool served_pinned = false;
+};
+template <class Discover>
+[[nodiscard]] QwenRouteDrafter qwen_route_drafter(const Discover& discover, bool http_serve, bool known_single,
+                                                  std::vector<std::string>* rejected) {
+    QwenRouteDrafter result;
+    result.drafter = discover(strix::mtp_draft_regime_for_route(http_serve, known_single), rejected);
+    if (!result.drafter || !http_serve || known_single) return result;
+    std::vector<std::string> ignored;
+    auto single = discover(strix::MtpDraftRegime::single_request, &ignored);
+    const auto* profile = find_mtp_draft_profile(result.drafter->name);
+    if (single && profile && !profile_mtp_bundle_route_windows(*profile, true)) result.drafter = std::move(single);
+    else result.served_pinned = !single || single->name != result.drafter->name;
+    return result;
+}
+
 inline Options parse_options(
     int argc,
     char** argv, bool defer_qpf2k_defaults = false, std::string bundle_path = {},
@@ -2930,7 +2992,7 @@ inline Options parse_options(
         bool baseline=inherited_baseline && std::string_view(inherited_baseline)=="1";
         std::vector<std::string> expanded;
         // The plain production command: MODEL, prompt tokens, a generation budget and nothing that owns a route.
-        bool no_mtp=false, plain=true, value_next=false, http_serve=false, http_single_route=false, http_batch_given=false, prompt_ids_file=false, leading=true;
+        bool no_mtp=false, plain=true, value_next=false, http_serve=false, prompt_ids_file=false, leading=true;
         bool drafter_served_pinned=false;
         std::size_t prompt_tokens=0, leading_tokens=0;
         std::string prompt_ids_path;
@@ -2964,10 +3026,6 @@ inline Options parse_options(
                 else if (arg.starts_with("--")) {
                     leading=false;
                     http_serve |= arg=="--http-serve";
-                    // --http-batch 0: the single-request HTTP route (same draft regime as the CLI).
-                    // Same numeric reading as the option parser (--http-batch 00 is the single route too).
-                    if (arg=="--http-batch" && i+1<argc) { http_single_route=http_batch_value_single(argv[i+1]); http_batch_given=true; }
-                    else if (arg.starts_with("--http-batch=")) { http_single_route=http_batch_value_single(arg.substr(13)); http_batch_given=true; }
                     plain &= sample_flag || draft_policy_flag || arg.starts_with("--context=") || arg=="--unqualified-context" ||
                         strix::session::speculation_neutral_inline_option(arg) || strix::onfly_i4::weight_format_inline_option(arg) ||
                         arg=="--print-effective-config" || arg=="--mtp-bundle" || arg.starts_with("--mtp-bundle=");
@@ -3022,29 +3080,20 @@ inline Options parse_options(
         // Third source: a registry drafter whose sidecar sits under the model directory (shared discovery).
         std::vector<std::string> rejected_drafters;
         std::optional<strix::session::DrafterDiscovery> profile_drafter;
+        // An HTTP route known to be the single runner before discovery resolves the drafter as the CLI does.
+        const bool http_known_single=http_route_known_single(http_route_options(argc,argv));
         // The YaRN route keeps its own contract: only an explicit or adjacent bundle selects MTP there.
         if (bundle.empty() && !bundle_json_present && !explicit_mtp && !speculation.cli_opt_out && !yarn) {
             // Placement alone does not bind a draft: the model must declare the draft's target identity.
             const std::filesystem::path model_path(argv[1]);
-            // Draft order by the resolved route regime (one shared rule, mtp_draft_regime_for_route): the CLI and the
-            // single-request HTTP route take the measured single-request drafts first; batched HTTP serving (cohort
-            // rounds) keeps table order (mtp_draft_regime_first).
-            const auto candidates=strix::session::mtp_drafter_candidates(model_path,strix::session::mtp_target_shape(model_path),&rejected_drafters,
-                strix::mtp_draft_regime_for_route(http_serve,
-                    http_single_route || pair_form == deploy::resident::Form::layer_pair_serve));
-            if (!candidates.empty())
-                profile_drafter=strix::session::discover_drafter_sidecar(argv[1],candidates,
-                    mtp_recommended_draft_profile,&rejected_drafters);
-            // Auto-capacity HTTP: the route (cohort or single runner) is fitted after load. When the single-request order
-            // would take another drafter, pin the served regime so route and drafter order cannot diverge.
-            if (profile_drafter && http_serve && !http_batch_given && pair_form != deploy::resident::Form::layer_pair_serve) {
-                std::vector<std::string> ignored;
-                const auto single=strix::session::mtp_drafter_candidates(model_path,strix::session::mtp_target_shape(model_path),&ignored,
-                    strix::mtp_draft_regime_for_route(false,true));
-                const auto single_drafter=single.empty() ? std::nullopt :
-                    strix::session::discover_drafter_sidecar(argv[1],single,mtp_recommended_draft_profile,&ignored);
-                drafter_served_pinned=!single_drafter || single_drafter->name!=profile_drafter->name;
-            }
+            const auto shape=strix::session::mtp_target_shape(model_path);
+            const auto routed=qwen_route_drafter([&](strix::MtpDraftRegime regime, std::vector<std::string>* rejected) {
+                    const auto candidates=strix::session::mtp_drafter_candidates(model_path,shape,rejected,regime);
+                    return candidates.empty() ? std::nullopt : strix::session::discover_drafter_sidecar(argv[1],candidates,
+                        mtp_recommended_draft_profile,rejected);
+                }, http_serve, http_known_single, &rejected_drafters);
+            profile_drafter=routed.drafter;
+            drafter_served_pinned=routed.served_pinned;
             // The shared resolver takes a drafter by default only on a faster path: without the target's batched
             // verify window every drafted row costs a serial forward. Such a draft binds only on request
             // (STRIX_MTP=1 or on; its bundle then carries no window options).
@@ -3080,7 +3129,8 @@ inline Options parse_options(
                     inputs.target_sha256=model_content_identity_hex(target.file_sha256);
                     inputs.target_content=model_content_identity_hex(target.content_identity);
                     if (std::filesystem::is_directory(directory/"draft-vocab")) inputs.vocabulary_dir=directory/"draft-vocab";
-                    inputs.served=http_serve;
+                    // The single-request HTTP route takes the CLI's draft depth; batched serving keeps the 2/4/8 windows.
+                    inputs.served=http_serve && !http_known_single;
                     profile_bundle=profile_mtp_bundle_arguments(*find_mtp_draft_profile(profile_drafter->name),inputs);
                     bundle=(directory/("mtp-profile-"+profile_drafter->name+".bundle")).string();
                     profile_bundle_made=true;

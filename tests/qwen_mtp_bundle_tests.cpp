@@ -399,11 +399,17 @@ int main(int argc,char** argv) try {
             return *std::next(it);
         };
         env(control, "adaptive");
+        require(profile_mtp_bundle_route_windows(*find_mtp_draft_profile("qwen4-base"), true),
+                "the adaptive bundle keeps the batched route's window set");
         require(option("--mtp-candidate-depth") == "7" && option("--mtp-target-window-rows") == "8" &&
                     option("--mtp-target-window-rows-set") == "2,4,8", "adaptive Qwen4 admits the HTTP cohort owner set");
         env(control, "3");
         require(option("--mtp-candidate-depth") == "3" && option("--mtp-target-window-rows-set") == "4",
                 "explicit depth chooses one compatible owner");
+        // profile_mtp_bundle_route_windows names the bundle that keeps the batched HTTP route's 2/4/8 window set.
+        require(!profile_mtp_bundle_route_windows(*find_mtp_draft_profile("qwen4-base"), true) &&
+                    !profile_mtp_bundle_route_windows(*find_mtp_draft_profile("qwen4-base"), false),
+                "a fixed depth drops the batched route's window set on both routes");
         env(control, "3tail");
         refuses([&] { (void)option("--mtp-candidate-depth"); });
         env(control, "");

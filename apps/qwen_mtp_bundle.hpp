@@ -239,8 +239,26 @@ struct MtpProfileBundleInputs {
     std::filesystem::path sidecar;
     std::string target_sha256, target_content;
     std::filesystem::path vocabulary_dir;
-    bool served = false;  // --http-serve: keep the 2/4/8-row window set of the batched route (bundle_draft_depth)
+    // Batched HTTP serving (--http-serve not known to be the single runner, http_route_known_single): keep the 2/4/8-row
+    // window set of the batched route (bundle_draft_depth). The single-request route takes the CLI's depth.
+    bool served = false;
 };
+// STRIX_MTP_PROFILE_DRAFT_DEPTH=1..7 replaces the target's default draft depth, =adaptive keeps the production depth
+// and the shared 2/4/8-row window set (HTTP cohorts); a fixed STRIX_MTP_DEPTH_POLICY=fixed:N also replaces it.
+inline std::uint32_t profile_mtp_bundle_draft_depth(const MtpDraftProfile& profile, bool served) {
+    constexpr auto control = "STRIX_MTP_PROFILE_DRAFT_DEPTH";
+    const char* requested = strix::envcfg::text(control);
+    const bool adaptive = requested && std::string_view(requested) == "adaptive";
+    const auto depth_override = adaptive ? 0U : strix::envcfg::number<std::uint32_t>(control, 0U, 1U, 7U);
+    return spec::bundle_draft_depth(profile.target.default_draft_depth, adaptive, depth_override,
+                                    spec::configured_mtp_depth_policy(), served);
+}
+// Whether the bundle synthesized for `profile` carries the batched HTTP route's prefix windows over rows 2,4,8: a target
+// without the batched verify window drops every window option, and a fixed depth replaces the row set by one window
+// (profile_mtp_bundle_arguments). Without them the HTTP route resolves the single runner (http_batch_incompatibility).
+inline bool profile_mtp_bundle_route_windows(const MtpDraftProfile& profile, bool served) {
+    return profile.target.batched_verify && profile_mtp_bundle_draft_depth(profile, served) == 0U;
+}
 inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& profile, const MtpProfileBundleInputs& in) {
     MtpBundleArguments result{in.sidecar.string(), {"--mtp"}};
     const auto put=[&](std::string_view key,std::string value){
@@ -267,17 +285,7 @@ inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& pr
     const auto prefix_vocabulary=in.vocabulary_dir.empty() &&
         strix::envcfg::flag("STRIX_MTP_PROFILE_DRAFT_VOCAB",true) && strix::envcfg::flag("STRIX_MTP_PROFILE_PREFIX_VOCAB",true)
         ?mtp_draft_prefix_vocabulary_spec(profile.target):std::string{};
-    // STRIX_MTP_PROFILE_DRAFT_DEPTH=1..7 replaces the target's default draft depth, =adaptive keeps the production depth
-    // and the shared 2/4/8-row window set (HTTP cohorts); a fixed STRIX_MTP_DEPTH_POLICY=fixed:N also replaces it.
-    std::uint32_t depth = 0U;
-    {
-        constexpr auto control = "STRIX_MTP_PROFILE_DRAFT_DEPTH";
-        const char* requested = strix::envcfg::text(control);
-        const bool adaptive = requested && std::string_view(requested) == "adaptive";
-        const auto depth_override = adaptive ? 0U : strix::envcfg::number<std::uint32_t>(control, 0U, 1U, 7U);
-        depth = spec::bundle_draft_depth(profile.target.default_draft_depth, adaptive, depth_override,
-                                         spec::configured_mtp_depth_policy(), in.served);
-    }
+    const std::uint32_t depth = profile_mtp_bundle_draft_depth(profile, in.served);
     for (const auto& [key,value]:mtp_production_bundle_options) {
         // A target without the batched verify window verifies row by row: no window options.
         if (!profile.target.batched_verify && (key.starts_with("--mtp-target-window") || key.starts_with("--mtp-window")))

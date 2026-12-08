@@ -163,8 +163,14 @@ int main() {
         bool refused = false;
         try { (void)admit_http_batch_slots(a, 0U, false); } catch (const std::runtime_error&) { refused = true; }
         expect(refused);
-        a.http_batch_explicit = true;   // an explicit cap keeps its own admission
+        // An explicit cap of 4 that the fit lowers to one slot: the single runner unless the drafter was chosen for the
+        // served regime, which keeps a one-slot cohort (same rule as auto capacity).
+        a.http_batch_explicit = true; a.http_batch_cap = 4U;
+        expect(admit_http_batch_slots(a, 1U, false) == 1U && admit_http_batch_slots(a, 3U, false) == 3U);
+        a.http_drafter_served_pinned = false;
         expect(admit_http_batch_slots(a, 1U, false) == 0U);
+        a.session_live_control = a.http_drafter_served_pinned = true;  // live control never runs a cohort
+        expect(admit_http_batch_slots(a, 1U, false) == 0U && admit_http_batch_slots(a, 4U, false) == 0U);
     }
     std::cout << "HTTP slot tests: failures=" << failures << '\n';
     return failures ? 1 : 0;

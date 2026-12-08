@@ -314,9 +314,13 @@ Without a bundle JSON, a registered draft sidecar under `MTP/` beside the model 
 declares the draft's target. Among one target's drafts discovery takes the table order of
 `mtp_draft_profiles.hpp`, by the resolved route regime (`mtp_draft_regime_for_route`, one rule for the CLI and HTTP;
 `mtp_draft_regime_first`): batched HTTP serving (cohort rounds) keeps table order, so Qwen4 takes `qwen4-base` when
-both Qwen4 drafts are present; the single-request CLI and the single-request HTTP route (`--http-batch 0`, or the
-resident layer pair) take `qwen4-1207` first and fall back to `qwen4-base` when it is the only one. The effective configuration names the
-discovered draft.
+both Qwen4 drafts are present; the single-request CLI and every HTTP route known to be the single runner before
+discovery (`http_route_known_single`: `--http-batch 0` in any numeric spelling, `--rtx-state-import` or
+`--rtx-state-import-file` without a slot cap, `--session-live-control`, or a resident pair) take `qwen4-1207` first and
+fall back to `qwen4-base` when it is the only one; that route also takes the CLI's draft depth. Batched HTTP (auto or
+an explicit cap) fits its route after load: when the served pick's bundle has no 2/4/8-row windows the route is the
+single runner and takes the single-request pick; otherwise, when the two orders name different drafts, a fit of one
+slot keeps a one-slot cohort so route and draft order agree. The effective configuration names the discovered draft.
 
 Other engines use the same opt-out for their exact drafters (GLM MTP self-speculation, DeepSeek and MiniMax
 DSpark, Gemma4/Nemotron MTP drafter), which were already on by default.

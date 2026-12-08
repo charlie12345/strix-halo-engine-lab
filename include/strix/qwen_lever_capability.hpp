@@ -252,21 +252,24 @@ static_assert(prompt_hc_requests({}, {}, Tier::fast, false, true).inject_norm &&
     return tier == Tier::fast && !explicit_set && !column_admitted_whole && prompt_receipt;
 }
 // Split-K HC decode (16 tile chains + an ordered tile sum instead of one ascending chain: a FAST identity). Default on in
-// Mode::fast and in the FAST prompt column; STRIX_HC_SPLITK_DECODE=1 selects it explicitly under FAST / TURBO on an exact
-// set (gate candidate), =0 is the off switch everywhere; EXACT and quality never take it.
-[[nodiscard]] constexpr bool hc_splitk(std::optional<bool> requested, Tier tier, Mode mode, bool prompt_column) noexcept {
+// Mode::fast and in the FAST prompt column (its qualified receipts); STRIX_HC_SPLITK_DECODE=1 outside those is an
+// unqualified candidate and runs only under the shared pending admission (--allow-pending /
+// STRIX_QWEN_PROFILE_ALLOW_PENDING=1); =0 is the off switch everywhere; EXACT and quality never take it.
+[[nodiscard]] constexpr bool hc_splitk(std::optional<bool> requested, Tier tier, Mode mode, bool prompt_column,
+                                       bool pending_admitted) noexcept {
     if (tier == Tier::exact || tier == Tier::quality || requested == false) return false;
-    return requested == true || mode == Mode::fast || prompt_column;
+    return (requested == true && pending_admitted) || mode == Mode::fast || prompt_column;
 }
 static_assert(fast_prompt_column(Tier::fast, false, false, true) && !fast_prompt_column(Tier::fast, false, true, true) &&
                   !fast_prompt_column(Tier::fast, true, false, true) && !fast_prompt_column(Tier::exact, false, false, true) &&
                   !fast_prompt_column(Tier::turbo, false, false, true) && !fast_prompt_column(Tier::fast, false, false, false),
               "the FAST prompt column is a FAST-tier default only, on a file the whole column does not admit, with its receipt");
-static_assert(!hc_splitk(true, Tier::exact, Mode::exact, false) && !hc_splitk(std::nullopt, Tier::quality, Mode::fast, true) &&
-                  hc_splitk(std::nullopt, Tier::fast, Mode::exact, true) && !hc_splitk(std::nullopt, Tier::fast, Mode::exact, false) &&
-                  hc_splitk(true, Tier::fast, Mode::exact, false) && !hc_splitk(false, Tier::turbo, Mode::fast, true) &&
-                  hc_splitk(std::nullopt, Tier::turbo, Mode::fast, false),
-              "split-K HC: never EXACT/quality, =0 always off, default with Mode::fast or the prompt column");
+static_assert(!hc_splitk(true, Tier::exact, Mode::exact, false, true) && !hc_splitk(std::nullopt, Tier::quality, Mode::fast, true, true) &&
+                  hc_splitk(std::nullopt, Tier::fast, Mode::exact, true, false) && !hc_splitk(std::nullopt, Tier::fast, Mode::exact, false, true) &&
+                  hc_splitk(true, Tier::fast, Mode::exact, false, true) && !hc_splitk(true, Tier::fast, Mode::exact, false, false) &&
+                  !hc_splitk(true, Tier::turbo, Mode::exact, false, false) && !hc_splitk(false, Tier::turbo, Mode::fast, true, true) &&
+                  hc_splitk(std::nullopt, Tier::turbo, Mode::fast, false, false),
+              "split-K HC: never EXACT/quality, =0 always off, default with Mode::fast or the prompt column, =1 elsewhere only pending-admitted");
 // EXACT and quality stay exact by construction: an explicit A8 routed set (switch = fast, lossy) under those tiers is one
 // startup refusal, never a silent override of the tier. off/exact are admitted under every tier.
 inline void check_switch_tier(std::optional<Mode> explicit_mode, Tier tier) {

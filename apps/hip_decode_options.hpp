@@ -5030,6 +5030,9 @@ inline OptimizationProfileResolution resolve_capability_profile(
     OptimizationProfileResolution result;
     const auto cap = qwen_lever::capability(model, manifest, info, has_q4k_a8_runtime, options.lever_ext);
     const auto product_tier = lever_tier(options.product_profile.profile);
+    // The shared pending admission (as C64 and compact BF16 activation): unqualified candidate arms run only with it.
+    const bool pending_allowed = options.product_profile_inputs.allow_pending ||
+        strix::envcfg::flag("STRIX_QWEN_PROFILE_ALLOW_PENDING", false, strix::EnvFlagMatch::exact);
     const bool column_whole = qwen_fast_column_admitted(model, cap);
     if (mode == qwen_lever::Mode::fast && !options.lever_capability && product_tier == qwen_lever::Tier::fast && !column_whole)
         mode = qwen_lever::Mode::exact;   // FAST default column only where the gated column is admitted whole
@@ -5062,10 +5065,13 @@ inline OptimizationProfileResolution resolve_capability_profile(
     const char* splitk_raw = strix::envcfg::text("STRIX_HC_SPLITK_DECODE");
     const std::optional<bool> splitk_request = splitk_raw && *splitk_raw ?
         std::optional<bool>(strix::envcfg::parse_flag(splitk_raw, true)) : std::nullopt;
-    options.hc_splitk_capability = qwen_lever::hc_splitk(splitk_request, product_tier, mode, prompt_column) &&
+    options.hc_splitk_capability = qwen_lever::hc_splitk(splitk_request, product_tier, mode, prompt_column, pending_allowed) &&
         cap.hyper_typed && hc_split::admits(model.hidden_size, model.hc_count, model.hc_lowrank);
     options.hc_lane_chain_projection = cap.hyper_lane_projection;
     if (options.hc_splitk_capability) result.capability_receipt += " hc-splitk=fast";
+    else if (splitk_request == true && !pending_allowed && mode != qwen_lever::Mode::fast && !prompt_column &&
+             (product_tier == qwen_lever::Tier::fast || product_tier == qwen_lever::Tier::turbo))
+        result.capability_receipt += " hc-splitk=declined:pending";
     options.moe_wave_rows = cap.moe_wave_rows;
     options.moe_wave_pair = cap.moe_wave_rows && options.moe_wave_pair_request;
     if (options.moe_wave_pair) result.capability_receipt += " moe-wave-pair=on";  // one-line receipt (default off: unchanged)
@@ -5228,11 +5234,16 @@ inline OptimizationProfileResolution resolve_capability_profile(
             constexpr std::uint32_t tail_families = strix::kFastPrefillCapGdn | strix::kFastPrefillCapShared;
             const bool master = options.prefill_exact_fp16 ||
                 strix::envcfg::flag("STRIX_PREFILL_EXACT_FP16", false, strix::EnvFlagMatch::exact);
-            const bool admitted = tier == qwen_lever::Tier::turbo && !master && (options.capability_prompt_f16 & tail_families) != 0U;
+            // Qualification pending: the shared pending admission gates it like every other candidate arm.
+            const bool pending = options.product_profile_inputs.allow_pending ||
+                strix::envcfg::flag("STRIX_QWEN_PROFILE_ALLOW_PENDING", false, strix::EnvFlagMatch::exact);
+            const bool admitted = tier == qwen_lever::Tier::turbo && !master && pending &&
+                (options.capability_prompt_f16 & tail_families) != 0U;
             if (admitted) options.capability_prompt_f16 |= strix::kFastPrefillCapTailMask32;
             if (!options.capability_prompt_f16_receipt.empty()) options.capability_prompt_f16_receipt += " ";
             options.capability_prompt_f16_receipt += admitted ? "prompt_tail=tail-mask32-v1" :
                 tier != qwen_lever::Tier::turbo ? "prompt_tail=declined-tier" :
+                !pending ? "prompt_tail=declined-pending" :
                 master ? "prompt_tail=declined-master" : "prompt_tail=declined-no-f16";
         }
         if (!options.capability_prompt_f16_receipt.empty())

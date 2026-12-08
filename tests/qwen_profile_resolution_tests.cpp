@@ -445,7 +445,7 @@ void prefill_storage_and_append_switches() {
 
 void qsa_prefill_candidates() {
     const Env env{{"STRIX_PREFILL_INDEX_SCORE_WMMA", "2"}, {"STRIX_PREFILL_QSA_ATTEND_TR8", "1"},
-        {"STRIX_QSA_POOL_PACKED", "1"}};
+        {"STRIX_QSA_POOL_PACKED", "1"}, {"STRIX_QWEN_PROFILE_ALLOW_PENDING", "1"}};
     const auto score = strix::prefill_option_bit(strix::PrefillOption::index_score_wmma);
     const auto tr8 = strix::prefill_option_bit(strix::PrefillOption::qsa_attend_tr8);
     const auto candidate = score | strix::kPrefillIndexScoreTall | tr8;
@@ -453,6 +453,15 @@ void qsa_prefill_candidates() {
         auto cli = options({"decoder", "model.gguf", "1", "--profile", tier, "--no-mtp"});
         auto server = cli;
         server.http_serve = true;
+        {
+            // TR=8 is a candidate with its gates pending: outside the shared pending admission it is refused.
+            auto unpended = env;
+            unpended.erase("STRIX_QWEN_PROFILE_ALLOW_PENDING");
+            bool tr8_refused = false;
+            try { (void)dc::initialize_prefill_config({cli, unpended}); }
+            catch (const std::invalid_argument&) { tr8_refused = true; }
+            check(tr8_refused, "TR=8 attend runs only under the shared pending admission");
+        }
         const auto a = dc::initialize_prefill_config({cli, env});
         const auto b = dc::initialize_prefill_config({server, env});
         check((a.prefill_option_mask & candidate) == candidate && a.prefill_option_mask == b.prefill_option_mask,

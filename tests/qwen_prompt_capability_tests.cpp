@@ -1220,9 +1220,12 @@ int main() try {
         }
         // 7. STRIX_PREFILL_TAIL_MASK32 (tail-mask32-v1): TURBO only, the same on the CLI, server and scorer routes, its
         // own identity; FAST / EXACT decline by tier, the FP16 master declines it, and without the request nothing moves.
+        // Its qualification is pending: it needs the shared pending admission (--allow-pending) as well.
         for (const std::string_view tier : {"exact", "fast", "turbo"})
-            for (const bool master : {false, true}) {
+            for (const bool master : {false, true})
+            for (const bool pending : {true, false}) {
                 Options prompt;
+                prompt.product_profile_inputs.allow_pending = pending;
                 prompt.tokens.resize(1024, 1U);
                 prompt.generate_tokens = 1;
                 prompt.context_tokens = 4096;
@@ -1242,8 +1245,8 @@ int main() try {
                 const auto cli = resolve_effective_config({requested, {}, false}, q4, info, file, "other-content", caps, memory);
                 const auto served = resolve_effective_config({server, {}, false}, q4, info, file, "other-content", caps, memory);
                 const auto scored = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
-                const bool on = tier == "turbo" && !master && (base.options.capability_prompt_f16 & dense) != 0U;
-                const auto what = std::string(tier) + (master ? " master" : "");
+                const bool on = tier == "turbo" && !master && pending && (base.options.capability_prompt_f16 & dense) != 0U;
+                const auto what = std::string(tier) + (master ? " master" : "") + (pending ? "" : " no-pending");
                 expect(((cli.options.capability_prompt_f16 & kFastPrefillCapTailMask32) != 0U) == on &&
                         served.options.capability_prompt_f16 == cli.options.capability_prompt_f16 &&
                         scored.options.capability_prompt_f16 == cli.options.capability_prompt_f16,

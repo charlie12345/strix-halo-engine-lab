@@ -863,6 +863,17 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         }
         const auto exact_off = initialize_prefill_config({exact, {{"STRIX_QPF2K_GDN_FP16_CHUNK", "0"}}});
         expect(!(exact_off.prefill_option_mask & gdn), "EXACT with the GDN switch at 0 keeps the exact recurrence");
+        expect(exact_off.prefill_option_mask == 0U, "EXACT binds an empty bit-changing prefill mask");
+        // Every explicit bit-changing prefill option (PLE FP16 rows first: TURBO-runnable, review 1426b HIGH 1) is
+        // refused under EXACT before CLI or HTTP can bind its mask bit.
+        for (const char* name : {"STRIX_PREFILL_PLE_ROWS_F16", "STRIX_PREFILL_HC_OUTPUT_WMMA",
+                                 "STRIX_PREFILL_INDEX_PROJ_WMMA", "STRIX_PREFILL_QSA_ATTEND_TR8"}) {
+            bool refused = false;
+            try {
+                (void)initialize_prefill_config({exact, {{name, "1"}}});
+            } catch (const std::invalid_argument&) { refused = true; }
+            expect(refused, (std::string("EXACT refuses explicit ") + name + "=1").c_str());
+        }
     }
     {
         // Native joining gate shape: pinned MTP server args (C24576, T8192 serving prefill),

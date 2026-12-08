@@ -861,13 +861,27 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
         !env_is(request.environment, "STRIX_QWEN_PROFILE_ALLOW_PENDING", "1"))
         throw std::invalid_argument("GDN C64 (--gdn-fp16-chunk 4) is a candidate with its quality and timing gates pending; "
                                     "it runs only with --allow-pending (STRIX_QWEN_PROFILE_ALLOW_PENDING=1)");
+    if ((result.prefill_option_mask & prefill_option_bit(PrefillOption::qsa_attend_tr8)) &&
+        !o.product_profile_inputs.allow_pending && !env_is(request.environment, "STRIX_QWEN_PROFILE_ALLOW_PENDING", "1"))
+        throw std::invalid_argument("TR=8 QSA attend (STRIX_PREFILL_QSA_ATTEND_TR8) is a candidate with its identity and timing "
+                                    "gates pending; it runs only with --allow-pending (STRIX_QWEN_PROFILE_ALLOW_PENDING=1)");
     // Every chunked GDN revision (C32 rev 2 / rev 3, C64) changes logits: EXACT keeps the exact recurrence bitwise,
     // so an explicit value under a requested EXACT (or quality) profile is refused instead of reaching the launcher's
     // active GDN bit. No --profile resolves the FAST preset (kImplicit).
-    if ((result.prefill_option_mask & prefill_option_bit(PrefillOption::gdn_fp16_chunk)) && o.product_profile_requested &&
-        *o.product_profile_requested != strix::profile::Name::fast && *o.product_profile_requested != strix::profile::Name::turbo)
-        throw std::invalid_argument("chunked GDN prefill (STRIX_QPF2K_GDN_FP16_CHUNK / --gdn-fp16-chunk) changes logits "
-                                    "and requires --profile fast|turbo");
+    // The same rule covers every other option of the bit-changing registry (PLE FP16 rows, GDN gates, index
+    // projections/scores, TR=8 attend): EXACT admits none of them, so the mask CLI and HTTP bind is empty.
+    if (result.prefill_option_mask && o.product_profile_requested &&
+        *o.product_profile_requested != strix::profile::Name::fast && *o.product_profile_requested != strix::profile::Name::turbo) {
+        if (result.prefill_option_mask & prefill_option_bit(PrefillOption::gdn_fp16_chunk))
+            throw std::invalid_argument("chunked GDN prefill (STRIX_QPF2K_GDN_FP16_CHUNK / --gdn-fp16-chunk) changes logits "
+                                        "and requires --profile fast|turbo");
+        std::string names;
+        for (unsigned i = 0; i < kPrefillOptions.size(); ++i)
+            if (result.prefill_option_mask & prefill_option_bit(i))
+                names += (names.empty() ? "" : ",") + std::string(kPrefillOptions[i].name);
+        throw std::invalid_argument("bit-changing prefill option(s) " + names +
+                                    " change logits and require --profile fast|turbo (EXACT keeps the reference bits)");
+    }
     if ((result.prefill_option_mask & (kPrefillIndexScoreTall | prefill_option_bit(PrefillOption::qsa_attend_tr8))) &&
         !o.product_profile.is_turbo() && o.product_profile.profile != strix::profile::Name::fast)
         throw std::invalid_argument("tall QSA index scores and TR=8 attend require --profile fast|turbo");

@@ -234,6 +234,8 @@ struct Result {
     std::uint64_t down_differing_bytes = 0;
     std::uint64_t window_down_bytes = 0;            // 4-row known window: down grouped by expert vs per-row serial
     std::uint64_t window_down_differing_bytes = 0;
+    std::uint64_t fused_activation_bytes = 0;
+    std::uint64_t fused_activation_differing_bytes = 0;
 };
 [[nodiscard]] Result run(const Case& c, std::uint64_t seed);
 }  // namespace moe_wave_rows_probe

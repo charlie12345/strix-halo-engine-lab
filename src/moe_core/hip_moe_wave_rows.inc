@@ -16,12 +16,20 @@
 // wave_rows_stage_h32_input_kernel (decode input) or the slot producer (down), instead of rotating each K32 per row.
 // ahead > 0: the loads-ahead schedule (STRIX_MOE_WAVE_AHEAD): `ahead` whole 256-feature chunks issued, then applied in
 // order (same bits); admitted only for wave_ahead_kind formats with Rows == 1, no Dot2 and no stage_h32.
+// fused_activation (gate/up kernel, Q4_K, Rows == 1, no Dot2): one wave owns one output of one slot and reads the gate
+// and up tensors together (paired_weights in kquant_wave_chunk: row 1 of the pair reads the up tensor), reduces both
+// with the incumbent trees and stores routed_activation_value(gate, up) at slot offset 2 * slot * width, which the
+// down kernel reads: the same bits as the separate gate/up launch plus batched_routed_activation_kernel.
 struct WaveLeaf {
     bool stage_h32 = false;
     unsigned ahead = 0U;
+    bool fused_activation = false;
+    bool paired_weights = false;  // kquant_wave_chunk only: the second of two rows reads up_weights
 };
 inline constexpr WaveLeaf kWaveLeafIncumbent{};
 inline constexpr WaveLeaf kWaveLeafStageH32{true, 0U};
+inline constexpr WaveLeaf kWaveLeafFusedActivation{false, 0U, true, false};
+inline constexpr WaveLeaf kWaveLeafPairedWeights{false, 0U, false, true};
 
 // One wave per input K32 block. The same transform serves serial, striped and cohort rows.
 template <class InputView, class OutputView>
@@ -52,9 +60,11 @@ __device__ __forceinline__ Word wave_load_packed(const std::uint8_t* source) {
     return word;
 }
 
-template <unsigned Rows, typename Block, typename Input>
+template <unsigned Rows, typename Block, WaveLeaf Leaf = kWaveLeafIncumbent, typename Input>
 __device__ __forceinline__ void kquant_wave_chunk(const Input* input, const void* weights, std::uint32_t width,
-    const std::uint64_t (&rows)[Rows], std::uint32_t chunk, std::uint32_t lane, float (&partial)[Rows][8]) {
+    const std::uint64_t (&rows)[Rows], std::uint32_t chunk, std::uint32_t lane, float (&partial)[Rows][8],
+    const void* up_weights = nullptr) {
+    static_assert(!Leaf.paired_weights || Rows == 2U);
     constexpr bool five_bit = std::is_same_v<Block, Q5KBlock>;
     const auto group = lane / 4U;  // ((8 * lane + j) % 256) / 32 for every j < 8
     float a[8];
@@ -66,7 +76,8 @@ __device__ __forceinline__ void kquant_wave_chunk(const Input* input, const void
     [[maybe_unused]] std::uint64_t high[Rows];
 #pragma unroll
     for (unsigned r = 0; r < Rows; ++r) {  // every row's factors and codes issued before the first FMA
-        const auto& block = static_cast<const Block*>(weights)[rows[r] * (width / 256U) + chunk / 256U];
+        const auto* tensor = static_cast<const Block*>(Leaf.paired_weights && r == 1U ? up_weights : weights);
+        const auto& block = tensor[rows[r] * (width / 256U) + chunk / 256U];
         scale[r] = 0; minimum[r] = 0;
         k_group_factors(block.scales, group, scale[r], minimum[r]);
         d[r] = __half2float(block.d); dmin[r] = __half2float(block.dmin);
@@ -480,9 +491,25 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
     const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U;
     const auto out = (static_cast<std::uint32_t>(blockIdx.x) * 8U + static_cast<std::uint32_t>(threadIdx.x) / 32U) * Rows;
     if (out >= output_width) return;  // wave-uniform: complete waves leave together
-    const auto slot = static_cast<std::uint32_t>(blockIdx.y) / 2U, role = static_cast<std::uint32_t>(blockIdx.y) % 2U;
+    const auto y = static_cast<std::uint32_t>(blockIdx.y);
+    const auto slot = Leaf.fused_activation ? y : y / 2U, role = y % 2U;
     const auto expert = route_indices[slot];
     if (expert >= expert_count) return;
+    if constexpr (Leaf.fused_activation) {
+        static_assert(Rows == 1U && Kind == WeightKind::q4_k && !Dot2 && !Leaf.stage_h32 && Leaf.ahead == 0U);
+        // One wave, one output, two tensors. Both operands use the original leaf and reduction order.
+        // Down reads only the first half of each slot, so the up projection stays in registers.
+        const std::uint64_t row = static_cast<std::uint64_t>(expert) * output_width + out;
+        const std::uint64_t pair[2] = {row, row};
+        float partial[2][8] = {};
+        for (std::uint32_t chunk = 0; chunk < input_width; chunk += 256U)
+            kquant_wave_chunk<2U, Q4KBlock, kWaveLeafPairedWeights>(input, gate, input_width, pair, chunk, lane, partial, up);
+        wave_reduce_expert<Kind>(partial[0], lane);
+        wave_reduce_expert<Kind>(partial[1], lane);
+        if (lane == 0U)
+            slots[2ULL * slot * output_width + out] = routed_activation_value(partial[0][0], partial[1][0]);
+        return;
+    }
     const void* weights = role == 0U ? gate : up;
     std::uint64_t rows[Rows];
 #pragma unroll

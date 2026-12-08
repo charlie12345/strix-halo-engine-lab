@@ -20,6 +20,7 @@ int main() {
         {12U, 7U, 2560U, 640U, 16U, 10U, false},
         {12U, 7U, 2048U, 512U, 16U, 8U, true},
         {12U, 8U, 2048U, 512U, 16U, 8U, true},
+        {12U, 7U, 2048U, 544U, 16U, 8U, false},
         {12U, 13U, 2048U, 512U, 16U, 8U, false},
         {13U, 13U, 2048U, 512U, 16U, 8U, true},
         {13U, 7U, 2560U, 640U, 16U, 10U, true},
@@ -47,9 +48,14 @@ int main() {
             c.stage_h32 = stage;
             // The staged arm reuses its unstaged twin's data (same seed) and leaves the incumbent seed order intact.
             const auto r = strix::moe_wave_rows_probe::run(c, stage ? seed - 2U + (pair ? 1U : 0U) : seed++);
+            const bool fused = c.gate_up_type == 12U && !c.pair;
             const bool ok = r.gate_up_differing_bytes == 0U && r.down_differing_bytes == 0U &&
-                r.window_down_differing_bytes == 0U;
+                r.window_down_differing_bytes == 0U && r.fused_activation_differing_bytes == 0U &&
+                ((r.fused_activation_bytes != 0U) == fused);
             failures += ok ? 0 : 1;
+            std::printf("fused_activation_bytes=%llu fused_differing_bytes=%llu ",
+                static_cast<unsigned long long>(r.fused_activation_bytes),
+                static_cast<unsigned long long>(r.fused_activation_differing_bytes));
             std::printf("window_down_bytes=%llu window_differing_bytes=%llu ",
                 static_cast<unsigned long long>(r.window_down_bytes),
                 static_cast<unsigned long long>(r.window_down_differing_bytes));

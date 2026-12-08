@@ -581,12 +581,16 @@ struct ExactAddr {
     __host__ __device__ T* at(std::uint32_t r, std::uint32_t s) const { return base + r * row + s * slot; }
 };
 
+__device__ __forceinline__ float routed_activation_value(float gate, float up) {
+    return (gate / (1.0F + expf(-gate))) * up;
+}
+
 // The routed_activation_kernel expression on one [gate | up] slot (batched slots and the exact grouped trait).
 template <bool StageH32 = false>
 __device__ __forceinline__ void routed_activation_element(float* workspace, std::uint32_t index, std::uint32_t intermediate_size) {
     const float gate = workspace[index];
     const float up = workspace[intermediate_size + index];
-    const float value = (gate / (1.0F + expf(-gate))) * up;
+    const float value = routed_activation_value(gate, up);
     if constexpr (StageH32) {
         // Keep the FP32 store boundary of the separate SiLU-times-up stage.
         workspace[index] = moe_core::h32::lane_value(core::materialize_fp32(value), index);
@@ -990,11 +994,27 @@ bool wave_rows_ahead_enabled() {
     return enabled && !qpf2k::baseline;
 }
 
+// Fused gate/up + activation (WaveLeaf::fused_activation, hip_moe_wave_rows.inc): Q4_K gate, one row per wave, whole
+// 256-feature chunks, no Dot2 / H32 staging; the opt-in loads-ahead trait keeps its own gate/up launch in front of it.
+// Same bits as gate/up followed by batched_routed_activation_kernel; the down kernel reads the same slot layout.
+bool wave_rows_fused_activation(WeightKind gate_kind, std::uint32_t input_width, bool pair, bool dot2) {
+    return gate_kind == WeightKind::q4_k && input_width % 256U == 0U && !pair && !dot2 && !wave_rows_ahead_enabled();
+}
+
 template <bool StageH32 = false, typename Input>
 void launch_wave_rows_gate_up(WeightKind kind, const Input* input, const std::uint32_t* routes, std::uint32_t top_k,
     const RuntimeTensorBinding& gate, const RuntimeTensorBinding& up, std::uint32_t input_width,
-    std::uint32_t output_width, std::uint32_t experts, float* slots, const std::uint32_t* status, bool pair, bool dot2 = false) {
+    std::uint32_t output_width, std::uint32_t experts, float* slots, const std::uint32_t* status, bool pair,
+    bool dot2 = false, bool fused_activation = false) {
     const std::uint32_t rows_per_block = pair && !dot2 ? 16U : 8U;  // eight waves per block, one or two rows per wave
+    if (fused_activation) {  // wave_rows_fused_activation admitted it; the slots then hold the activation already
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_gate_up_kernel<1U, Input, WeightKind::q4_k, false, kWaveLeafFusedActivation>),
+            dim3((output_width + 7U) / 8U, top_k), dim3(kThreads), 0, hip_execution_stream(), input, routes,
+            reinterpret_cast<const void*>(gate.address), reinterpret_cast<const void*>(up.address),
+            input_width, output_width, experts, slots, status);
+        check_hip(hipGetLastError(), "HIP fused wave-row routed-expert gate/up activation launch");
+        return;
+    }
     const dim3 grid((output_width + rows_per_block - 1U) / rows_per_block, 2U * top_k);
     // Loads-ahead trait (hip_moe_wave_rows.inc, same bits): one-row Q4_K rows of whole 256-feature chunks.
     if (!StageH32 && wave_rows_ahead_enabled() && !pair && !dot2 && kind == WeightKind::q4_k && input_width % 256U == 0U) {
@@ -1164,10 +1184,12 @@ void launch_typed(
             STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_grouped_activation_kernel<ExactAddr, true>),
                 activation_grid, dim3(kThreads), 0, hip_execution_stream(), slot_view, K, I, status);
         } else {
+            const bool fused = wave_rows_fused_activation(gate, H, config.wave_pair, dot2);
             launch_wave_rows_gate_up(gate, input, routes, K, *tensors.gate.runtime, *tensors.up.runtime,
-                H, I, E, slots, status, config.wave_pair, dot2);
-            STRIX_HIP_LAUNCH_GGL(Wave32, batched_routed_activation_kernel, activation_grid, dim3(kThreads), 0,
-                hip_execution_stream(), slots, I, status);
+                H, I, E, slots, status, config.wave_pair, dot2, fused);
+            if (!fused)
+                STRIX_HIP_LAUNCH_GGL(Wave32, batched_routed_activation_kernel, activation_grid, dim3(kThreads), 0,
+                    hip_execution_stream(), slots, I, status);
         }
         check_hip(hipGetLastError(), "HIP wave-row routed-expert activation launch");
         launch_wave_rows_down(down, slots, routes, weights, K, *tensors.down.runtime, I, H, E,
@@ -5134,6 +5156,25 @@ Result run_typed(const Case& c, Rng& rng) {
         differing(expected, download(segmented_out, window_out_bytes));
     result.gate_up_bytes = slot_bytes;
     result.gate_up_differing_bytes = differing(download(ref_slots, slot_bytes), download(wave_slots, slot_bytes));
+    if (gk == WeightKind::q4_k && c.hidden % 256U == 0U && !c.pair) {
+        STRIX_HIP_LAUNCH_GGL(Wave32, batched_routed_activation_kernel,
+            dim3((c.intermediate + kThreads - 1U) / kThreads, c.top_k), dim3(kThreads), 0, stream,
+            static_cast<float*>(wave_slots.p), c.intermediate, st);
+        check_hip(hipGetLastError(), "wave-rows probe separate activation");
+        check_hip(hipMemsetAsync(ref_slots.p, 0xFF, slot_bytes, stream), "wave-rows probe poison fused slots");
+        launch_wave_rows_gate_up(gk, in, r, c.top_k, bg, bu, c.hidden, c.intermediate, c.experts,
+            static_cast<float*>(ref_slots.p), st, false, false, true);
+        check_hip(hipStreamSynchronize(stream), "wave-rows probe fused activation drain");
+        const auto separate = download(wave_slots, slot_bytes);
+        const auto fused = download(ref_slots, slot_bytes);
+        const auto active_bytes = static_cast<std::size_t>(c.intermediate) * sizeof(float);
+        for (std::uint32_t slot = 0; slot < c.top_k; ++slot) {
+            const auto offset = 2U * slot * active_bytes;
+            result.fused_activation_bytes += active_bytes;
+            for (std::size_t i = offset; i < offset + active_bytes; ++i)
+                result.fused_activation_differing_bytes += separate[i] != fused[i];
+        }
+    }
     result.down_bytes = out_bytes;
     result.down_differing_bytes = differing(download(ref_out, out_bytes), download(wave_out, out_bytes));
     return result;

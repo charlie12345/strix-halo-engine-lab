@@ -16,6 +16,7 @@ kit_same_binary() { :; }
 kit_peer_inputs() { :; }
 kit_left() { echo 999; }
 kit_pair_arm() { echo "peer_wait=${KIT_PEER_WAIT:-unset} base=$(basename "$1")"; }
+kit_peer() { echo "peer $*"; }
 """
 
 
@@ -51,6 +52,7 @@ class FastGateRun(unittest.TestCase):
         # Rank 1 announces itself only after rank 0 connects, so its early kv line is the ready signal; the wait is a cap.
         out = self.run_kit({})
         self.assertIn("peer_wait=30 base=m3l40", out)  # a cap: the early kv line ends the wait
+        self.assertRegex(out, r"peer mkdir -p (\S*/)?out/m3l40-r1\n")  # the peer dump prefix directory
         self.assertEqual((self.d / "out" / "m3l40.env").read_text(encoding="utf-8").strip(), "STRIX_MM_PF_MSA_FLASH=3")
 
     def test_explicit_peer_wait_wins(self):

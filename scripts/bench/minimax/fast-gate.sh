@@ -47,6 +47,8 @@ run)
     d=$out/$name
     [[ -e $d-r0 ]] && kit_die "run dir $d-r0 exists (never reused)"
     peer_out=${KIT_PEER_OUT:-$out}
+    # The peer's dump prefix lives in $peer_out/$name-r1, which seal reads; the pair runner's own peer directory differs.
+    ((rows > 0)) && { kit_peer "mkdir -p $(printf %q "$peer_out/$name-r1")" || kit_die 'peer dump directory'; }
     q=(STRIX_SESSION_CACHE=0 STRIX_MM_STATE_FNV=1) q1=() q0=()
     if ((rows > 0)); then
         q+=(STRIX_MM_QUALITY_ROWS=$rows STRIX_MM_QUALITY_SELECT=1)

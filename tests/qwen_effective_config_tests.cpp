@@ -848,6 +848,15 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             !request_prefill_default(exact.product_profile, "gdn_fp16_chunk") &&
             !request_prefill_default(exact.product_profile, "moe_route_bf16"),
             "EXACT keeps the three FAST defaults off in the HTTP startup plan");
+        for (const char* revision : {"1", "3", "4"}) {
+            bool refused = false;
+            try {
+                (void)initialize_prefill_config({exact, {{"STRIX_QPF2K_GDN_FP16_CHUNK", revision}}});
+            } catch (const std::invalid_argument&) { refused = true; }
+            expect(refused, "EXACT refuses every explicit chunked GDN revision (bit-changing C32 rev 2 / rev 3, C64)");
+        }
+        const auto exact_off = initialize_prefill_config({exact, {{"STRIX_QPF2K_GDN_FP16_CHUNK", "0"}}});
+        expect(!(exact_off.prefill_option_mask & gdn), "EXACT with the GDN switch at 0 keeps the exact recurrence");
     }
     {
         // Native joining gate shape: pinned MTP server args (C24576, T8192 serving prefill),

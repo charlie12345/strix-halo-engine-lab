@@ -3120,7 +3120,7 @@ static int run_decode_entry(
             std::string form = "native";
             if (const auto* packed = strix::q6p::find(address))
                 form = packed->kind == strix::q6p::Kind::bf16 ? "bf16-copy" : "q6p32-copy";
-            if (const auto copy = strix::q6p::iu4::find(address)) {
+            if (const auto copy = strix::q6p::iu4::find_rows(address)) {  // tiled or rotated tiled_h256
                 form = copy->count_decode_dispatch ? "decode-q4-g64-mixed-v1" : options.turbo.identity();
             } else if (strix::q6p::iu4::find(address, strix::q6p::iu4::Layout::q4_g64)) {
                 form = "decode-q4-g64-mixed-v1";

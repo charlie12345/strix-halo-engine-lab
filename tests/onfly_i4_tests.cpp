@@ -761,8 +761,18 @@ int main() {
     }
     expect(q6p::iu4::tiled_count() == 1U, "a rotated copy counts as a rows copy");
     expect(q6p::single_row_copy(&tensor, 2048, 70), "a single-row rotated copy takes the one-row q8_rows site");
+    // A graph replay that captured this rows launch (GDN IU4 islands) stays live for the rotated copy, and only for it.
+    expect(q6p::iu4::rows_copy_current(&tensor, copy), "a captured rotated rows copy is current");
+    expect(!q6p::iu4::rows_copy_current(&tensor, copy + 1), "another base is not the captured copy");
     q6p::iu4::unregister_tensor(&tensor, copy);
+    expect(!q6p::iu4::rows_copy_current(&tensor, copy), "a retired rotated copy is not current");
     expect(q6p::iu4::tiled_count() == 0U && q6p::iu4::count() == 0U, "rotated copy retired");
+    q6p::iu4::register_tensor(&tensor, {copy, 70, 2048, backing, q6p::iu4::Layout::tiled, false, true});
+    expect(q6p::iu4::rows_copy_current(&tensor, copy), "a captured plain rows copy is current");
+    q6p::iu4::unregister_tensor(&tensor, copy);
+    q6p::iu4::register_tensor(&tensor, {copy, 70, 256, backing, q6p::iu4::Layout::q4_g64});
+    expect(!q6p::iu4::rows_copy_current(&tensor, copy), "a row Q4 copy is not a rows copy");
+    q6p::iu4::unregister_tensor(&tensor, copy);
 
     q6p::iu4::register_tensor(&tensor, {copy, 70, 256, backing, q6p::iu4::Layout::q4_g64});
     expect(!q6p::iu4::find(&tensor) && !q6p::iu4::find_q4_g64(&tensor, 70, 128), "row Q4 is layout and shape checked");

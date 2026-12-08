@@ -468,6 +468,10 @@ std::shared_ptr<const Tensor> find_rows(const void* original_address) noexcept {
     r.hits.fetch_add(1U, std::memory_order_relaxed);
     return it->second;
 }
+bool rows_copy_current(const void* original_address, const unsigned char* copy_base) noexcept {
+    const auto t = find_rows(original_address);
+    return t && t->base == copy_base;
+}
 std::uint64_t count() noexcept { return registry().count.load(std::memory_order_acquire); }
 std::uint64_t tiled_count() noexcept { return registry().tiled_count.load(std::memory_order_acquire); }
 std::uint64_t hits() noexcept { return registry().hits.load(std::memory_order_relaxed); }

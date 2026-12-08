@@ -174,6 +174,9 @@ std::shared_ptr<const Tensor> find(const void* original_address, Layout layout =
 std::shared_ptr<const Tensor> find_q4_g64(const void* original_address, std::uint32_t rows, std::uint32_t cols) noexcept;
 // The copy the rows kernel reads (tiled or tiled_h256); the caller rotates its input when the layout is tiled_h256.
 std::shared_ptr<const Tensor> find_rows(const void* original_address) noexcept;
+// A captured rows copy (tiled or tiled_h256) is still the one registered for its original: graph replays that baked a
+// rows launch (GDN islands) check this before each replay, so a rotated copy replays like a plain one.
+bool rows_copy_current(const void* original_address, const unsigned char* copy_base) noexcept;
 // Registered copies (lock-free; launchers skip the lookup when zero) and successful find() calls.
 std::uint64_t count() noexcept;
 std::uint64_t tiled_count() noexcept;

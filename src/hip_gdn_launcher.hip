@@ -6748,10 +6748,8 @@ struct HipGdnIslands::Impl {
         std::uint32_t iu4_nodes = 0;
         [[nodiscard]] bool iu4_live() const noexcept {
             if (!iu4_executable || !q6p::iu4::count() || q6p::iu4::suspended() || q6p::iu4::tap_active()) return false;
-            for (const auto& [original, copy] : iu4_copies) {
-                const auto current = q6p::iu4::find(original);
-                if (!current || current->base != copy->base) return false;
-            }
+            for (const auto& [original, copy] : iu4_copies)
+                if (!q6p::iu4::rows_copy_current(original, copy->base)) return false;  // tiled or rotated tiled_h256
             return true;
         }
     };

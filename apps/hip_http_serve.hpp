@@ -696,11 +696,12 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
                                 [table](std::uint64_t id) { return table->find(id); }, lane_spec, regimes,
                                 [images](std::uint64_t id) { return images->find(id); });
     backend.keep_configured_step(tier != profile::Name::fast && tier != profile::Name::turbo);
-    auto cohort = backend.cohort_config(drafts, lane_spec);
     // Co-forward (STRIX_SERVE_CO_FORWARD=1, FAST / TURBO): a later prompt runs its tiled run in the step where the
-    // other lanes verify, instead of a pass of its own. Off: prompts never ride (the incumbent schedule).
+    // other lanes verify, instead of a pass of its own. Off: prompts never ride (the incumbent schedule). Set before
+    // cohort_config: a co-forward prompt keeps its whole tiled run (no pieces beside decoding lanes).
     const auto phase = serve::co_forward_phase_program(options.product_profile.profile, {});
     backend.set_phase_program(phase);
+    auto cohort = backend.cohort_config(drafts, lane_spec);
     cohort.forward_prompts = phase.enabled;
     serve::print_co_forward_receipt(stderr, "qwen-hip-mtp", phase, backend.forward_prompt_rows().phase_programs);
     // Whole prompts ready together run as the runner's prompt groups (prefill_group): the family's short limit is

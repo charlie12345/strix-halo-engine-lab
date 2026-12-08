@@ -98,7 +98,8 @@ public:
         return out;
     }
 
-    [[nodiscard]] serve::CohortConfig cohort_config(bool drafts, bool lane_spec) const {
+    // Binds the lane-prompt pieces (bind_prompt_pieces) too: call it after set_phase_program.
+    [[nodiscard]] serve::CohortConfig cohort_config(bool drafts, bool lane_spec) {
         serve::CohortConfig config;
         config.context_draft = false;
         config.max_draft = drafts ? kOwnerRows - 1U : 0U;
@@ -108,7 +109,29 @@ public:
         config.prompt_slice = max_positions_;
         config.prompt_share = 0;
         config.trace_steps = trace();
+        bind_prompt_pieces(config);
         return config;
+    }
+    // Shared chunked prefill (serve::bind_mixed_service): beside decoding lanes a prompt is handed in pieces of one
+    // prompt tile T (prompt share 0: one decode round per piece) and the lane's prompt advances unit by unit as they
+    // arrive (prefill_request). Whole prompts when no lane decodes. Off: STRIX_SERVE_PROMPT_PIECES=0, a co-forward
+    // phase program (its prompt rides the verify step as one lone tiled run), no tiled prompt, or a context <= T.
+    void bind_prompt_pieces(serve::CohortConfig& config) {
+        const auto tile = runner_.tile_rows();
+        const char* reason = phase_.enabled ? "co-forward" : tile == 0U ? "no-tiled-prompt" : nullptr;
+        pieces_ = false;
+        if (reason == nullptr) {
+            serve::bind_mixed_service(config, {tile, 0.0}, kPieceRule, max_positions_);
+            pieces_ = config.prompt_slice_decoding != 0U;
+            if (!pieces_) reason = tile >= max_positions_ ? "context-within-one-tile" : "off-switch";
+        }
+        std::fprintf(stderr, "qwen prompt pieces: %s rows=%u share=%g%s%s\n", pieces_ ? "on" : "off",
+                     config.prompt_slice_decoding, config.prompt_share, reason ? " reason=" : "", reason ? reason : "");
+    }
+    // Any cut keeps the bits: the lane runs only whole units of its own prompt (lane_prompt_advance), so a piece end
+    // inside a unit only moves that unit to the call that reaches past it.
+    [[nodiscard]] serve::PromptPieceRule prompt_piece_rule() const override {
+        return pieces_ ? kPieceRule : serve::PromptPieceRule{};
     }
 
     // The request's constraint (the HTTP layer's per-request MtpConstraintRow over the same ConstraintSelection as the
@@ -161,6 +184,43 @@ public:
     // decode rows as verify, in one scheduler step; the first id stays in the lane's pending state (prefill_top).
     void set_phase_program(serve::PhaseProgram program) { phase_ = program; }
     [[nodiscard]] serve::PhaseProgram phase_program() const override { return phase_; }
+    // The decoder's own prompt calls carry the whole prompt (CohortPrefillScope::prompt): a prompt handed in pieces
+    // starts on its first piece and runs the units the handed rows reach (lane_prompt_advance); its last piece ends it.
+    // A whole prompt, an image prompt and a call without the whole prompt keep prefill_scoped.
+    void prefill_request(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first,
+                         const serve::CohortPrefillScope& scope) override {
+        auto& st = state_.at(lane);
+        if (first) st.stepped = pieces_ && !scope.final && !st.image && scope.prompt.size() == scope.prompt_rows &&
+                                tokens.size() < scope.prompt.size() && std::equal(tokens.begin(), tokens.end(), scope.prompt.begin());
+        if (!st.stepped) return prefill_scoped(lane, tokens, first, scope.prompt_rows);
+        try {
+            if (first) {
+                st.prompt.assign(scope.prompt.begin(), scope.prompt.end());
+                st.open = false;
+                st.handed = 0;
+                st.ended = false;
+                runner_.lane_prompt_begin(lane, st.prompt, st.sampler, st.constraint);
+            }
+            if (st.handed + tokens.size() > st.prompt.size() || (scope.final && st.handed + tokens.size() != st.prompt.size()) ||
+                !std::equal(tokens.begin(), tokens.end(), st.prompt.begin() + static_cast<std::ptrdiff_t>(st.handed)))
+                throw std::logic_error("cohort backend: a prompt piece out of step with the lane's prompt");
+            st.handed += tokens.size();
+            if (trace()) std::fprintf(stderr, "cohort backend: lane %u prompt piece %zu rows to %llu of %zu\n", lane,
+                                      tokens.size(), static_cast<unsigned long long>(st.handed), st.prompt.size());
+            // A last unit reaching past a piece end may end the prompt before its last piece: the piece then only counts.
+            if (!st.ended) st.ended = runner_.lane_prompt_advance(lane, scope.final ? UINT64_MAX : st.handed);
+            if (scope.final && !st.ended) throw std::logic_error("cohort backend: the lane's prompt did not end on its last piece");
+        } catch (...) {
+            st.stepped = false;
+            st.ended = false;
+            report("prefill");
+            throw;
+        }
+        if (!scope.final) return;
+        st.stepped = false;
+        st.ended = false;
+        lane_ready(lane);
+    }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
         const auto held = first ? 0U : state_.at(lane).prompt.size();
         prefill_scoped(lane, tokens, first, held + tokens.size());
@@ -193,6 +253,9 @@ public:
             capacity.reason = "qwen-prompt-group-and-window-off";
             return capacity;
         }
+        // The runner's prompt group sweeps every prefilling slot into its pass: none while a lane's prompt is in pieces.
+        if (std::any_of(state_.begin(), state_.end(), [](const Lane& st) { return st.stepped; }))
+            return serve::PrefillGroupCapacity::refused("qwen-prompt-piece-open");
         serve::PrefillGroupCapacity c;
         c.members = lanes_;
         c.reason = "hip-mtp-runner-groups";
@@ -652,6 +715,9 @@ public:
     void release(std::uint32_t lane) override {
         auto& st = state_.at(lane);
         st.open = false;  // an open draft cycle ends with the request's greedy runtime
+        st.stepped = false;  // a prompt released between its pieces: the runner cancels it at the unit boundary
+        st.ended = false;
+        st.handed = 0;
         st.prompt.clear();
         st.sampler.reset();
         st.decided.clear();
@@ -671,7 +737,10 @@ private:
         std::uint32_t lane = 0, room = 0;
     };
     struct Lane {
-        std::vector<std::uint32_t> prompt;          // slices collected until the whole prompt
+        std::vector<std::uint32_t> prompt;          // slices collected until the whole prompt (stepped: the whole prompt)
+        bool stepped = false;                       // the prompt advances as its pieces arrive (prefill_request)
+        std::uint64_t handed = 0;                   // stepped: prompt rows handed so far
+        bool ended = false;                         // stepped: the runner ended the prompt (its units all ran)
         bool open = false;                          // a draft cycle is open (drafted, not yet verified)
         spec::DraftAcceptance first_draft;
         std::vector<std::uint32_t> drafts;          // the cycle's drafted candidates
@@ -966,6 +1035,8 @@ private:
     PackedSlots packed_slots_{*this};
     std::optional<serve::PackedSlotCohort<PackedSlots>> packed_;
     serve::PhaseProgram phase_{};
+    static constexpr serve::PromptPieceRule kPieceRule{1U, 0U};
+    bool pieces_ = false;  // bind_prompt_pieces bound pieces beside decoding lanes
     bool packed_pending_ = false;
     bool packed_receipt_ = false;
     std::optional<bool> wide_rows_complete_;  // the lanes' windows run every chunk-shared family wide (plan_pass)

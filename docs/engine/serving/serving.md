@@ -375,8 +375,13 @@ one decode round between pieces (shared `serve::bind_mixed_service`,
 piece instead of the whole prompt. A prompt that arrives while no lane decodes
 keeps one whole call. The decoder hands every piece together with the whole
 prompt (`CohortPrefillScope::prompt`), so a backend that plans on the whole
-prompt starts on the first piece. The joiner's first token comes about one
-decode round per extra piece later. `STRIX_SERVE_PROMPT_PIECES=0` binds no pieces for every engine that uses the
+prompt starts on the first piece. On the Qwen HIP MTP cohort route a piece is
+one prompt tile T, and the lane runs only whole prompt units (tiled blocks,
+tail blocks, serial rows) of its own solo sequence, so its tokens and logits
+equal the whole-prompt call. The joiner's first token comes about one decode
+round per extra piece later. Startup prints `qwen prompt pieces: on|off
+rows=T share=S [reason=...]`. A co-forward phase program keeps whole prompts.
+`STRIX_SERVE_PROMPT_PIECES=0` binds no pieces for every engine that uses the
 shared binder.
 
 Measure a joiner with `scripts/bench/common/joiner_gap.py --port P --incumbents N`

@@ -1685,6 +1685,17 @@ public:
     // prompt work; the prefix cache sees its content key.
     void lane_prompt(std::size_t index, std::span<const std::uint32_t> prompt, std::shared_ptr<TokenSampler> sampler = {},
                      std::shared_ptr<MtpConstraintRow> constraint = {}, std::shared_ptr<HipImagePrompt> image = {}) {
+        lane_prompt_begin(index, prompt, std::move(sampler), std::move(constraint), std::move(image));
+        (void)lane_prompt_advance(index, UINT64_MAX);
+    }
+    // Stepped lane prompt (bounded pieces beside decoding lanes, serve::CohortConfig::prompt_slice_decoding):
+    // lane_prompt_begin prepares the request as lane_prompt does; lane_prompt_advance runs the prompt's units (each a
+    // T-row tiled block, a tail block or serial rows, s.prefill->step()) while the prompt position is below `until`,
+    // and ends the prompt (complete_prompt_state) after its last unit: true then. The units and their order are those of
+    // lane_prompt whatever the caller runs between two calls (the runner's own interleaved route runs decode cycles of
+    // the other slots between the same units), so the lane's bits are its lane_prompt bits.
+    void lane_prompt_begin(std::size_t index, std::span<const std::uint32_t> prompt, std::shared_ptr<TokenSampler> sampler = {},
+                           std::shared_ptr<MtpConstraintRow> constraint = {}, std::shared_ptr<HipImagePrompt> image = {}) {
         EngineCall call(engine_call_);
         auto& s = *slots_.at(index);
         if (s.retired) throw std::runtime_error("cohort lane " + std::to_string(index) + " is retired");
@@ -1703,16 +1714,32 @@ public:
         try {
             prepare_slot(s, static_cast<std::ptrdiff_t>(index));
             if (s.waits_for) throw std::logic_error("cohort lane prompt waits for another slot's prompt");
-            const HipImagePrompt::Use image_use(s.request.image);  // this lane's prompt alone: its scope only
-            while (!s.prefill->done()) s.prefill->step();
-            complete_prompt_state(s);
         } catch (...) {
-            s.prefill.reset();s.prefilling = false;s.active = false;
-            s.greedy.reset();s.pending = {};
-            end_prefix_entries(s);
-            if (s.session->health == SerialSessionHealth::poisoned || (s.window && s.window->failed())) s.retired = true;
+            abort_lane_prompt(s);
             throw;
         }
+    }
+    bool lane_prompt_advance(std::size_t index, std::uint64_t until) {
+        EngineCall call(engine_call_);
+        auto& s = *slots_.at(index);
+        if (!s.prefilling || !s.prefill) throw std::logic_error("cohort lane " + std::to_string(index) + " has no open prompt");
+        try {
+            const HipImagePrompt::Use image_use(s.request.image);  // this lane's prompt alone: its scope only
+            while (!s.prefill->done() && s.prefill->position() < until) s.prefill->step();
+            if (!s.prefill->done()) return false;
+            complete_prompt_state(s);
+        } catch (...) {
+            abort_lane_prompt(s);
+            throw;
+        }
+        return true;
+    }
+    // A cohort lane whose open prompt failed: the slot holds no request (retired when its session cannot be reused).
+    void abort_lane_prompt(Slot& s) {
+        s.prefill.reset();s.prefilling = false;s.active = false;
+        s.greedy.reset();s.pending = {};
+        end_prefix_entries(s);
+        if (s.session->health == SerialSessionHealth::poisoned || (s.window && s.window->failed())) s.retired = true;
     }
     // lane_prompt_group: several lanes' whole prompts at once. Each lane is prepared as lane_prompt does; then the
     // prompts run as this runner's own prompt units (run_prompt_group: one segmented prefill over the members' next
@@ -1773,6 +1800,11 @@ public:
         EngineCall call(engine_call_);
         auto& s = *slots_.at(index);
         if (!s.active) return;
+        // A stepped prompt released between its units (a cancelled request): the runner's between-unit cancellation.
+        if (s.prefilling && s.prefill) {
+            cancel_prefill(s, false);
+            return;
+        }
         try {
             if (!s.retired && s.pending.valid()) collect_final_state(s);
         } catch (...) {
@@ -2335,7 +2367,8 @@ private:
         s.request = {};
         if (finish_request) finish_request(s.result);
     }
-    bool prefix_join_on() const noexcept {return options_.prefix_cache_inflight && interleave_ && !service_mode_;}
+    // Off under the shared scheduler: a joiner would wait for a producer the caller schedules (stepped lane prompts).
+    bool prefix_join_on() const noexcept {return options_.prefix_cache_inflight && interleave_ && !service_mode_ && !external_scheduler_;}
     // A prefilling unconstrained prompt may serve joins from now on (shared directory; lane = slot index).
     void announce_prefix(Slot& s) {
         if(!prefix_join_on() || s.prefix_entry || s.request.constraint) return;

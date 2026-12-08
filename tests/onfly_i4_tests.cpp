@@ -517,6 +517,7 @@ int main() {
                 inputs.env = [](const char* key) -> const char* {
                     return std::string_view(key) == "STRIX_QWEN_DECODE_IU4" ? "1" : nullptr;
                 };
+                inputs.allow_pending = true;  // the IU4 candidate runs only under the shared pending admission
                 options.product_profile = p::resolve(tier, inputs);
                 const auto rtn = decode_cli::initialize_prefill_config({options, {}});
                 const auto a = decode_cli::initialize_prefill_config({options, {{"STRIX_QWEN_DECODE_IU4_PACK", pack_a}}});

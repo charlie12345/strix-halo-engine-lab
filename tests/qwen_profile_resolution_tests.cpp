@@ -3,6 +3,10 @@
 #include <algorithm>
 #include <iostream>
 #include <map>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 #include <type_traits>
 
 namespace pr = strix::qwen::profile;
@@ -637,6 +641,44 @@ void prefill_candidate_pending_admission() {
         }
     }
 }
+// The startup entry points build the initializer's environment with requested_prefill_environment(): every switch the
+// explicit admission reads from it (the pending admission, the union cap, every prefill option) must be captured, or
+// the CLI / HTTP startup would judge a different environment than the one the process runs with.
+void startup_environment_carries_admission_inputs() {
+    const auto captured = dc::requested_prefill_environment([](const char* name) -> const char* {
+        const std::string_view n(name);
+        if (n == "STRIX_QPF2K_QSA_UNION_CAP") return "64";
+        return n.starts_with("STRIX_PREFILL_") || n == "STRIX_QWEN_PROFILE_ALLOW_PENDING" ? "1" : nullptr;
+    });
+    std::vector<std::string> keys{"STRIX_QWEN_PROFILE_ALLOW_PENDING", "STRIX_QPF2K_QSA_UNION_CAP"};
+    for (const auto& info : strix::kPrefillOptions) keys.emplace_back(info.env);
+    for (const auto& key : keys)
+        check(captured.contains(key), ("the startup environment captures the admission input " + key).c_str());
+    const auto from_process = [](std::initializer_list<std::pair<const char*, const char*>> set) {
+        return dc::requested_prefill_environment([set](const char* name) -> const char* {
+            for (const auto& [key, value] : set) if (std::string_view(name) == key) return value;
+            return nullptr;
+        });
+    };
+    const auto bit = strix::prefill_option_bit(strix::PrefillOption::index_proj_wmma);
+    for (const bool server : {false, true}) {
+        auto fast = options({"decoder", "model.gguf", "1", "--profile", "fast", "--no-mtp"});
+        fast.http_serve = server;
+        const auto pending = from_process({{"STRIX_PREFILL_INDEX_PROJ_WMMA", "1"}, {"STRIX_QWEN_PROFILE_ALLOW_PENDING", "1"}});
+        check((dc::initialize_prefill_config({fast, pending}).prefill_option_mask & bit) != 0U,
+              "the process pending admission reaches the startup prefill admission");
+        bool refused = false;
+        try { (void)dc::initialize_prefill_config({fast, from_process({{"STRIX_PREFILL_INDEX_PROJ_WMMA", "1"}})}); }
+        catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "a candidate from the process environment without pending admission is refused at startup");
+        auto exact = options({"decoder", "model.gguf", "1", "--profile", "exact", "--no-mtp"});
+        exact.http_serve = server;
+        refused = false;
+        try { (void)dc::initialize_prefill_config({exact, from_process({{"STRIX_QPF2K_QSA_UNION_CAP", "64"}})}); }
+        catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "a union cap from the process environment is refused under EXACT at startup");
+    }
+}
 // The QSA union cap draft through the same admission on both startup entry points: refused under EXACT / quality,
 // pending-only under FAST / TURBO; its default 0 runs everywhere.
 void qsa_union_cap_admission() {
@@ -728,6 +770,7 @@ int main(int argc,char** argv) try {
     explicit_admission_matrix();
     prefill_candidate_pending_admission();
     qsa_union_cap_admission();
+    startup_environment_carries_admission_inputs();
     dense_a8_reference_routes();
     numerical_profile_tier_override();
     q8_layout_startup();

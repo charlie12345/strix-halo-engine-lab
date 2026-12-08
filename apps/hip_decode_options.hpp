@@ -5247,7 +5247,9 @@ inline OptimizationProfileResolution resolve_capability_profile(
         // serving context bound instead, and each shorter request withdraws it (resolve_http_prefill_policy).
         // On the A8 envelope union the envelope's alternative is the per-token A8 row loop, not the exact grouped chain:
         // the regime auto-select holds at every prompt length there (prompt_moe_wmma_auto_tokens), never withdrawn.
-        const bool a8_union_envelope = a8 && a8_down && kquant_experts && any_expert && !h32;
+        // The A8 envelope union is gate v2 pending (prompt_grouped_moe_a8_admitted): only the shared pending admission
+        // runs it; otherwise the A8 column keeps the per-row prompt route and its incumbent bits.
+        const bool a8_union_envelope = a8 && a8_down && kquant_experts && any_expert && !h32 && pending_allowed;
         const auto prompt_tokens = qwen_lever::prompt_moe_wmma_auto_tokens(options.http_serve ? options.context_tokens :
             options.product_profile_inputs.max_prompt_tokens, a8_union_envelope);
         const bool wmma_allowed_for_pack = !h32 ||
@@ -5265,7 +5267,9 @@ inline OptimizationProfileResolution resolve_capability_profile(
         // A8 decode keeps the grouped prompt only where the FP16 envelope owns the step (its declined rows run the A8
         // row launcher, never the exact chain): the known prefill plan marks that union a8_envelope_union.
         const bool a8_admitted = qwen_lever::prompt_grouped_moe_a8_admitted(a8, a8_down, tier_admits_wmma,
-            kquant_experts && any_expert, h32);
+            kquant_experts && any_expert, h32, pending_allowed);
+        const bool a8_envelope_pending = a8 && !pending_allowed && qwen_lever::prompt_grouped_moe_a8_envelope_eligible(
+            a8_down, tier_admits_wmma, kquant_experts && any_expert, h32);
         options.prompt_grouped_moe = options.prompt_rows_admitted && grouped_kind && a8_admitted &&
             options.prompt_grouped_moe_request.value_or(true);
         options.prompt_moe_wmma = tier_admits_wmma && options.prompt_grouped_moe;
@@ -5286,6 +5290,7 @@ inline OptimizationProfileResolution resolve_capability_profile(
             options.attention_kv_storage == AttentionKvStorage::bf16 &&
             qsa_shape::prefill_eight_heads(model.attention_heads, model.kv_heads, model.head_dim);
         result.prompt_capability_receipt = qwen_lever::prompt_receipt(true, prompt, options.prompt_grouped_moe);
+        if (a8_envelope_pending) result.prompt_capability_receipt += " moe_union=a8-envelope-gate-v2-pending";
         if (options.prompt_grouped_moe && a8)   // declined rows: the A8 row launcher
             result.prompt_capability_receipt += auto_wmma && a8_union_envelope ?
                 " moe_union=a8-envelope moe_wmma_regime=a8-all-lengths" : " moe_union=a8-envelope";

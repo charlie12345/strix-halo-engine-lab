@@ -901,10 +901,14 @@ int main() try {
         // grouped Q5_1 down, envelope weight set, WMMA tier, not H32); without A8 nothing changes.
         for (const bool q51 : {false, true}) for (const bool wmma : {false, true})
             for (const bool envelope : {false, true}) for (const bool h32 : {false, true}) {
-                expect(qwen_lever::prompt_grouped_moe_a8_admitted(false, q51, wmma, envelope, h32),
-                    "no A8 set: the grouped prompt admission is unchanged");
-                expect(qwen_lever::prompt_grouped_moe_a8_admitted(true, q51, wmma, envelope, h32) ==
-                    (q51 && wmma && envelope && !h32), "A8 set: only the envelope-owned union admits the grouped prompt");
+                for (const bool pending : {false, true}) {
+                    expect(qwen_lever::prompt_grouped_moe_a8_admitted(false, q51, wmma, envelope, h32, pending),
+                        "no A8 set: the grouped prompt admission is unchanged");
+                    expect(qwen_lever::prompt_grouped_moe_a8_admitted(true, q51, wmma, envelope, h32, pending) ==
+                        (pending && q51 && wmma && envelope && !h32),
+                        "A8 set: only the envelope-owned union admits the grouped prompt, and only under the pending "
+                        "admission (gate v2 not run): the default keeps the incumbent per-row route");
+                }
             }
         // The A8 envelope union auto-selects the envelope at every prompt length; other files keep the 8K regime.
         for (const std::uint64_t n : {1ULL, 2048ULL, 8191ULL, 8192ULL, 32768ULL}) {

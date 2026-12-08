@@ -122,9 +122,17 @@ enum class Tier : std::uint8_t { exact, quality, fast, turbo };
 // prompt step: the envelope reads the BF16 rows, routes and K-quant / Q5_1 weights only (no A8 operand), and a step it
 // declines runs the serial A8 launcher per row (the row loop's bits). It needs the A8 union configuration (A8 gate/up
 // with the grouped Q5_1 slot-parallel down), the envelope weight set and a tier that admits WMMA; H32 has no A8 set.
-[[nodiscard]] constexpr bool prompt_grouped_moe_a8_admitted(bool a8, bool a8_q51_down, bool tier_admits_wmma,
+// The envelope arithmetic under the A8 column changes FAST/TURBO prompt bits and its gate v2 has not run: the union is
+// an unqualified candidate and runs only under the shared pending admission (--allow-pending /
+// STRIX_QWEN_PROFILE_ALLOW_PENDING=1); without it the A8 column keeps its per-row prompt route (the incumbent bits).
+[[nodiscard]] constexpr bool prompt_grouped_moe_a8_envelope_eligible(bool a8_q51_down, bool tier_admits_wmma,
     bool kquant_envelope, bool h32) noexcept {
-    return !a8 || (a8_q51_down && tier_admits_wmma && kquant_envelope && !h32);
+    return a8_q51_down && tier_admits_wmma && kquant_envelope && !h32;
+}
+[[nodiscard]] constexpr bool prompt_grouped_moe_a8_admitted(bool a8, bool a8_q51_down, bool tier_admits_wmma,
+    bool kquant_envelope, bool h32, bool pending_admitted) noexcept {
+    return !a8 || (pending_admitted && prompt_grouped_moe_a8_envelope_eligible(a8_q51_down, tier_admits_wmma,
+        kquant_envelope, h32));
 }
 // STRIX_QWEN_PROMPT_MOE_WMMA: 1 = on, 0 = off, unset/empty = the regime auto-select below. Any other value is refused.
 [[nodiscard]] inline std::optional<bool> parse_prompt_moe_wmma_switch(const char* value) {

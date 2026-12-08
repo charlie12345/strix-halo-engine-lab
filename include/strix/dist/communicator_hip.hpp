@@ -2,6 +2,7 @@
 // The HIP runtime comes first: shared headers below define __host__ __device__ helpers that need its device builtins.
 #include <hip/hip_runtime.h>
 #include "strix/dist/communicator.hpp"
+#include <atomic>
 #include <mutex>
 
 namespace strix::dist {
@@ -208,7 +209,7 @@ private:
     hipEvent_t receive_done_ = nullptr;
     hipEvent_t send_ready_ = nullptr;
     bool receive_pending_ = false;
-    bool started_ = false;
+    std::atomic<bool> started_{false};  // read by in-flight callers while a cancellation retires
     std::size_t bytes_ = 0;
     Tag tag_;
     std::chrono::steady_clock::time_point started_at_{}, returned_at_{};
@@ -246,7 +247,14 @@ private:
         char path = 'H';
     };
     std::chrono::milliseconds wait_timeout_{120000};
+    // The first stop / cancel reason. Written and read under terminal_mutex_, a leaf lock (nothing else is acquired
+    // while it is held), so a progress job that stops the communicator while a cancellation joins it cannot deadlock.
     std::string terminal_;
+    mutable std::mutex terminal_mutex_;
+    [[nodiscard]] std::string terminal() const {
+        const std::lock_guard<std::mutex> lock(terminal_mutex_);
+        return terminal_;
+    }
     std::atomic<bool> cancel_{false};
     std::atomic<bool> retired_{false};  // retire_cancelled() completed
     std::mutex cancel_mutex_;  // cancel_pending callers (pipe workers, destructors, mux readers) run one at a time
@@ -268,7 +276,7 @@ private:
     std::unique_ptr<Progress> progress_;
     class Pipeline;
     std::unique_ptr<Pipeline> pipeline_;
-    bool pipeline_started_ = false;
+    std::atomic<bool> pipeline_started_{false};
     bool async_start_ = false;
     void start_pipeline(hipStream_t stream, const void* local, std::size_t bytes, void* remote = nullptr,
                         hipEvent_t destination_last_use = nullptr, hipEvent_t source_free = nullptr);

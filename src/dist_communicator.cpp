@@ -219,7 +219,11 @@ public:
         }
         error_ = nullptr;
         {
+            // Publication and retirement take the same lock: a job is either published before stop_and_join() sets
+            // stop_ (then retirement completes it as cancelled if it never ran) or refused here, never published to
+            // a worker that already joined.
             std::lock_guard lock(mutex_);
+            if (stop_.load(std::memory_order_relaxed)) throw std::logic_error("dist: worker is retired");
             posted_.fetch_add(1U, std::memory_order_release);
         }
         wake_.notify_one();
@@ -2659,7 +2663,10 @@ std::string Communicator::transport_name() const {
 
 void Communicator::signal_cancel(const std::string& reason) noexcept {
     const std::lock_guard<std::mutex> cancel_lock(cancel_mutex_);  // concurrent callers signal once each in turn
-    if (terminal_.empty()) terminal_ = reason;
+    {
+        const std::lock_guard<std::mutex> terminal_lock(terminal_mutex_);
+        if (terminal_.empty()) terminal_ = reason;
+    }
     cancel_.store(true, std::memory_order_release);
     if (pipeline_) pipeline_->fail();
     // Phase 1 only wakes: no progress_ / CRC-worker reset and no write of started_, because a thread that is inside
@@ -2675,9 +2682,11 @@ void Communicator::retire_cancelled() noexcept {
     // reading it (wait(): delivered / idle), for example after a one-phase cancel_pending() from another thread, and
     // wakes with the cancellation; a later post() refuses. The communicator releases it.
     if (progress_) progress_->worker.retire_cancelled();
+    // The CRC workers retire in place as well: a caller still inside an exchange dereferences them (join, post) and
+    // then sees the cancellation; they are released with the pipeline.
     if (pipeline_) {
-        pipeline_->crc_send.reset();
-        pipeline_->crc_receive.reset();
+        if (pipeline_->crc_send) pipeline_->crc_send->retire_cancelled();
+        if (pipeline_->crc_receive) pipeline_->crc_receive->retire_cancelled();
     }
     started_ = pipeline_started_ = false;
     retired_.store(true, std::memory_order_release);
@@ -2711,7 +2720,7 @@ Communicator::~Communicator() {
         pipeline_->fail();
     }
     progress_.reset(); // no progress job may read the CRC-worker pointers after this
-    if (rx_pending_sequence_ && terminal_.empty())  // a collective sequence should end with an ordinary exchange
+    if (rx_pending_sequence_ && terminal().empty())  // a collective sequence should end with an ordinary exchange
         std::fprintf(stderr, "dist exchange: destroyed before the deferred CRC of exchange %llu was checked\n",
                      static_cast<unsigned long long>(rx_pending_sequence_ - 1U));
     if (pipeline_) {
@@ -2785,7 +2794,7 @@ void Communicator::wait_staged_flag(StagedReady* flag, std::uint64_t token, std:
 ProducerStage Communicator::prepare_staged_ready(hipStream_t stream, std::size_t bytes) {
     if (!staged_ready_bytes_ || !bytes || bytes > max_bytes_ || bytes > staged_ready_bytes_ || trace_ ||
         (direct_ && route(bytes).direct)) return {};
-    if (!terminal_.empty()) throw std::runtime_error("staged readiness: communicator stopped: " + terminal_);
+    if (const auto stopped = terminal(); !stopped.empty()) throw std::runtime_error("staged readiness: communicator stopped: " + stopped);
     if (started_ || direct_started_ || staged_ || staged_prepared_ || staged_receive_held_)
         throw std::logic_error("staged readiness: previous view or exchange not released");
     if (staged_exposed_ && stream != staged_stream_) throw std::logic_error("staged readiness: one stream per communicator");
@@ -2799,7 +2808,7 @@ ProducerStage Communicator::prepare_staged_ready(hipStream_t stream, std::size_t
 }
 
 void Communicator::start_staged_ready(hipStream_t stream, std::size_t bytes, const Tag& tag) {
-    if (!terminal_.empty()) throw std::runtime_error("staged readiness: communicator stopped: " + terminal_);
+    if (const auto stopped = terminal(); !stopped.empty()) throw std::runtime_error("staged readiness: communicator stopped: " + stopped);
     if (!staged_prepared_ || started_ || direct_started_ || bytes != staged_prepared_bytes_ || stream != staged_stream_)
         throw std::logic_error("staged readiness: start without the matching prepared producer");
     tag_ = tag;
@@ -2836,14 +2845,14 @@ void Communicator::release_staged_ready(hipStream_t stream) {
 }
 
 void* Communicator::send_staging(std::size_t bytes) const {
-    if (!fused_ || !terminal_.empty() || started_ || direct_started_ || staged_ || staged_prepared_ || staged_receive_held_ || bytes == 0U || bytes > max_bytes_) return nullptr;
+    if (!fused_ || !terminal().empty() || started_ || direct_started_ || staged_ || staged_prepared_ || staged_receive_held_ || bytes == 0U || bytes > max_bytes_) return nullptr;
     if (direct_ && route(bytes).direct) return nullptr;
     void* device = nullptr;
     if (hipHostGetDevicePointer(&device, send_host_, 0) != hipSuccess) return nullptr;
     return device;
 }
 void Communicator::start_staged(hipStream_t stream, std::size_t bytes, const Tag& tag) {
-    if (!terminal_.empty()) throw std::runtime_error("dist exchange: the communicator stopped earlier: " + terminal_);
+    if (const auto stopped = terminal(); !stopped.empty()) throw std::runtime_error("dist exchange: the communicator stopped earlier: " + stopped);
     if (send_staging(bytes) == nullptr) throw std::logic_error("dist exchange: start_staged() without a host-path staging buffer");
     if (trace_pending_) flush_trace();
     tag_ = tag;
@@ -2920,7 +2929,7 @@ bool Communicator::transfer(hipStream_t stream, bool sending, void* device, std:
 
 void Communicator::start(hipStream_t stream, const void* local, std::size_t bytes, const Tag& tag) {
     if (cancel_.load(std::memory_order_acquire)) throw std::runtime_error("dist exchange: the link was cancelled");
-    if (!terminal_.empty()) throw std::runtime_error("dist exchange: the communicator stopped earlier: " + terminal_);
+    if (const auto stopped = terminal(); !stopped.empty()) throw std::runtime_error("dist exchange: the communicator stopped earlier: " + stopped);
     if (started_ || direct_started_ || staged_ || staged_prepared_ || staged_receive_held_)
         throw std::logic_error("dist exchange: start() while a staged view or exchange is in flight");
     if (trace_pending_) flush_trace();
@@ -2967,7 +2976,7 @@ bool Communicator::start_async(hipStream_t stream, const void* local, void* remo
         start(stream, local, bytes, tag);
         return false;
     }
-    if (!terminal_.empty()) throw std::runtime_error("dist exchange: the communicator stopped earlier: " + terminal_);
+    if (const auto stopped = terminal(); !stopped.empty()) throw std::runtime_error("dist exchange: the communicator stopped earlier: " + stopped);
     if (started_ || direct_started_ || staged_ || staged_prepared_ || staged_receive_held_)
         throw std::logic_error("dist exchange: start() while a staged view or exchange is in flight");
     if (!bytes || bytes > max_bytes_ || !local || !remote || !destination_last_use || !source_free)
@@ -3451,13 +3460,17 @@ void Communicator::stop(const std::string& why, pair::FailureReason reason) {
                               std::to_string(current_.tag) + ", layer " + std::to_string(current_.layer) + ", request " +
                               std::to_string(current_.request) + "]";
     const std::string state = diagnose();
-    if (terminal_.empty()) {
-        terminal_ = why + tuple;
+    bool first = false;
+    {
+        const std::lock_guard<std::mutex> terminal_lock(terminal_mutex_);
+        if (terminal_.empty()) { terminal_ = why + tuple; first = true; }
+    }
+    if (first) {
         cancel_.store(true, std::memory_order_release);
         if (pipeline_started_) pipeline_->fail();
-        std::fprintf(stderr, "%s\n%s\n", terminal_.c_str(), state.c_str());
+        std::fprintf(stderr, "%s\n%s\n", (why + tuple).c_str(), state.c_str());
         std::fflush(stderr);
-        transport_->abort_pair({group_.link_rank(), reason}, terminal_);
+        transport_->abort_pair({group_.link_rank(), reason}, why + tuple);
     }
     throw std::runtime_error(why + tuple);
 }
@@ -3591,7 +3604,7 @@ void Communicator::flush_trace() {
 }
 
 void Communicator::exchange_host(std::span<const std::byte> local, std::span<std::byte> remote, const Tag& tag) {
-    if (!terminal_.empty()) throw std::runtime_error("dist exchange: the communicator stopped earlier: " + terminal_);
+    if (const auto stopped = terminal(); !stopped.empty()) throw std::runtime_error("dist exchange: the communicator stopped earlier: " + stopped);
     if (started_ || direct_started_) throw std::logic_error("dist exchange: exchange_host() while an exchange is in flight");
     const std::size_t bytes = local.size();
     if (bytes == 0U || bytes > max_bytes_ || (!remote.empty() && remote.size() != bytes))

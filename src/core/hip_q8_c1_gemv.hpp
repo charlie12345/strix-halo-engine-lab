@@ -37,10 +37,13 @@ struct CodesAndScale {
 
 template <unsigned Codes>
 __device__ __forceinline__ CodesAndScale load_codes(const unsigned char* group, unsigned feature) {
-    using Words = std::uint32_t __attribute__((ext_vector_type(Codes / 2U), aligned(4)));
-    static_assert(sizeof(Words) == 2U * Codes && alignof(Words) == 4U);
+    // A vector typedef cannot lower its natural alignment, so copy from the
+    // dword-aligned window: the target emits one dword-aligned vector load.
+    using Words = std::uint32_t __attribute__((ext_vector_type(Codes / 2U)));
+    static_assert(sizeof(Words) == 2U * Codes);
     const auto window = code_window<Codes>(feature);
-    const auto words = *reinterpret_cast<const Words*>(group + window.offset);
+    Words words;
+    __builtin_memcpy(&words, __builtin_assume_aligned(group + window.offset, 4U), sizeof(words));
     const auto scale = *reinterpret_cast<const std::uint16_t*>(group + feature / block_features * block_bytes);
     return {unpack_codes<Codes>(window, words), scale};
 }

@@ -202,6 +202,30 @@ inline std::function<deploy::Footprint(unsigned)> exchange_mode_owners(unsigned 
     return d;
 }
 
+// One admitted plan for inspection and execution. A family that takes --deploy with --pair-mode resolves the
+// deployment plan first and hands its geometry to resolve_mode, so the decision charges exactly what the plan admitted.
+struct PlanGeometry { std::uint32_t context = 0, slots = 0; };
+
+// launch_context: the context the engine will actually run when it does not apply the plan's context itself; a plan
+// that resolved another context is refused (pin the same value in the manifest and on the command line).
+[[nodiscard]] inline PlanGeometry plan_geometry(const deploy::Plan& plan, std::optional<std::uint64_t> launch_context = std::nullopt) {
+    if (plan.refused) throw std::invalid_argument("--pair-mode: deployment plan refused: " + plan.refusal);
+    if (!plan.chosen.context || !plan.chosen.slots) throw std::invalid_argument("--pair-mode: deployment plan has no geometry");
+    if (launch_context && *launch_context != plan.chosen.context)
+        throw std::invalid_argument("--pair-mode: the deployment plan resolved context " + std::to_string(plan.chosen.context) +
+            ", the launch runs " + std::to_string(*launch_context) + "; pin the same context in the manifest and on the command line");
+    return {plan.chosen.context, plan.chosen.slots};
+}
+
+// Execution check: the plan the launch applies is the one the decision charged.
+inline void require_plan_matches(const ModeDecision& decision, const deploy::Plan& plan) {
+    const auto g = plan_geometry(plan);
+    if (g.context != decision.context || g.slots != decision.slots)
+        throw std::invalid_argument("--pair-mode: the deployment plan resolved context " + std::to_string(g.context) + " and " +
+            std::to_string(g.slots) + " slots, the pair-mode decision admitted " + std::to_string(decision.context) + " and " +
+            std::to_string(decision.slots) + "; pin both in the deployment manifest");
+}
+
 [[nodiscard]] inline serve::Json mode_json(const ModeDecision& d) {
     using serve::Json;
     auto result = Json::object();

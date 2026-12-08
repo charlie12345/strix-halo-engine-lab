@@ -11,8 +11,12 @@
 #include <cstdio>
 #include <cstring>
 #include <future>
+#include <memory>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -45,9 +49,9 @@ std::array<std::uint64_t, 2> agreed_modes(strix::pair::TransferMode m0, strix::p
     strix::pair::WireMode a{strix::pair::WireForm::two_stage, 0U, 4U, false, false, m0}, b = a;
     b.transfer = m1;
     std::thread peer([&] {
-        try { got[1] = static_cast<std::uint64_t>(strix::pair::agree_wire_mode(b, link.exchange(1U))); } catch (const std::exception& e) { what[1] = e.what(); }
+        try { got[1] = static_cast<std::uint64_t>(strix::pair::agree_wire_mode(b, link.exchange(1U)).transfer); } catch (const std::exception& e) { what[1] = e.what(); }
     });
-    try { got[0] = static_cast<std::uint64_t>(strix::pair::agree_wire_mode(a, link.exchange(0U))); } catch (const std::exception& e) { what[0] = e.what(); }
+    try { got[0] = static_cast<std::uint64_t>(strix::pair::agree_wire_mode(a, link.exchange(0U)).transfer); } catch (const std::exception& e) { what[0] = e.what(); }
     peer.join();
     *hung = what[0] == "hang" || what[1] == "hang";
     return got;
@@ -108,14 +112,150 @@ int main() {
     fixed.fixed_tiles = true;
     r = agree(fixed, two, &hung);
     expect(r[0] && r[1] && !hung, "a fixed-tile hello on one rank only fails on both ranks before the hello");
+    // CRC elision is a negotiated capability (cx-pairrev2 HIGH 5): a rank whose link cannot verify delivery makes both
+    // ranks keep the incumbent CRC form; elision only when both can.
     auto elided = two;
     elided.crc_elided = true;
     r = agree(elided, two, &hung);
-    expect(r[0] && r[1] && !hung, "seam CRC elision on one rank only fails on both ranks before any worker");
-    expect(strix::pair::wire_mode_mismatch(elided, two.words()).find("CRC elision") != std::string::npos,
-        "the mismatch names the CRC elision bit");
-    r = agree(elided, elided, &hung);
-    expect(!r[0] && !r[1] && !hung, "agreed CRC elision passes");
+    expect(!r[0] && !r[1] && !hung, "one verifying link only: agreement passes (incumbent CRC form, no refusal)");
+    expect(strix::pair::wire_mode_mismatch(elided, two.words()).empty(), "the capability bit is not compared");
+    {
+        std::array<bool, 2> result{};
+        bool h = false;
+        (void)run_pair([&](auto exchange) { result[0] = strix::pair::agree_wire_mode(elided, exchange).crc_elided; },
+                       [&](auto exchange) { result[1] = strix::pair::agree_wire_mode(two, exchange).crc_elided; }, &h);
+        expect(!result[0] && !result[1] && !h, "both directions: CRC kept on both ranks when one link cannot verify");
+        (void)run_pair([&](auto exchange) { result[0] = strix::pair::agree_wire_mode(two, exchange).crc_elided; },
+                       [&](auto exchange) { result[1] = strix::pair::agree_wire_mode(elided, exchange).crc_elided; }, &h);
+        expect(!result[0] && !result[1] && !h, "the other direction keeps the CRC on both ranks too");
+        (void)run_pair([&](auto exchange) { result[0] = strix::pair::agree_wire_mode(elided, exchange).crc_elided; },
+                       [&](auto exchange) { result[1] = strix::pair::agree_wire_mode(elided, exchange).crc_elided; }, &h);
+        expect(result[0] && result[1] && !h, "both links verify: elided on both ranks");
+        // Sessions without a WireMode descriptor (Gemma4) negotiate the same capability.
+        for (const auto& caps : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}, std::pair{true, true}}) {
+            const bool a = caps.first, b = caps.second;
+            (void)run_pair([&](auto exchange) { result[0] = strix::pair::negotiate_delivery_verified(a, exchange); },
+                           [&](auto exchange) { result[1] = strix::pair::negotiate_delivery_verified(b, exchange); }, &h);
+            expect(result[0] == (a && b) && result[1] == (a && b) && !h, "negotiated delivery capability is the AND on both ranks");
+        }
+        // A peer at another protocol point (the wire-mode descriptor) fails on both ranks instead of hanging.
+        auto rr = run_pair([&](auto exchange) { (void)strix::pair::negotiate_delivery_verified(true, exchange); },
+                           [&](auto exchange) { (void)strix::pair::agree_wire_mode(elided, exchange); }, &h);
+        expect(rr[0] && !h, "capability exchange against another descriptor fails");
+    }
+    // v = 1 cut fingerprint: ranks that resolved different two-stage cuts fail before any worker (was map_fnv = 0).
+    auto cut20 = two, cut21 = two;
+    cut20.map_fnv = strix::pair::two_stage_fnv("20", 40U);
+    cut21.map_fnv = strix::pair::two_stage_fnv("21", 40U);
+    expect(cut20.map_fnv != cut21.map_fnv && cut20.map_fnv != strix::pair::two_stage_fnv("20", 41U) &&
+           cut20.map_fnv != strix::pair::two_stage_fnv("20.5", 40U), "the cut fingerprint names cut and layer count");
+    r = agree(cut20, cut21, &hung);
+    expect(r[0] && r[1] && !hung, "different v = 1 cuts fail on both ranks");
+    expect(strix::pair::wire_mode_mismatch(cut20, cut21.words()).find("stage map or cut") != std::string::npos,
+        "the mismatch names the cut");
+    r = agree(cut20, cut20, &hung);
+    expect(!r[0] && !r[1] && !hung, "equal v = 1 cuts agree");
+    // MTP handoff vs target-only handoff: different post-prefill protocols fail on both ranks.
+    auto target_only = cut20, mtp = cut20;
+    target_only.handoff = mtp.handoff = true;
+    mtp.mtp = true;
+    r = agree(mtp, target_only, &hung);
+    expect(r[0] && r[1] && !hung, "MTP handoff against a target-only handoff fails on both ranks");
+    r = agree(mtp, mtp, &hung);
+    expect(!r[0] && !r[1] && !hung, "equal MTP handoff descriptors agree");
+    // Mixed versions: there is one descriptor version (3). A version-1 or either former version-2 descriptor (old tag)
+    // fails on the tag, in both directions, before any worker.
+    for (const std::uint64_t old_tag : {0x31574d5052495453ULL, 0x32574d5052495453ULL}) {
+        auto old_words = two.words();
+        old_words[0] = old_tag;
+        expect(strix::pair::wire_mode_mismatch(two, old_words).find("descriptor tag") != std::string::npos,
+            "an older-version peer fails on the descriptor tag");
+        bool h = false;
+        auto rr = run_pair([&](auto exchange) { (void)strix::pair::agree_wire_mode(two, exchange); },
+            [&](auto exchange) {
+                std::array<std::uint64_t, WireMode::kWords> peer{};
+                exchange(std::as_bytes(std::span(old_words)), std::as_writable_bytes(std::span(peer)));
+                if (peer[0] != old_words[0]) throw std::runtime_error("old peer: tag");
+            }, &h);
+        expect(rr[0] && rr[1] && !h, "version 3 against an older descriptor fails on both ranks");
+    }
+    // One descriptor carries every field of both former designs: MTP bit, cut fingerprint, CRC capability and transfer
+    // mode together; each is judged by its own rule in both directions.
+    {
+        WireMode full = cut20;
+        full.handoff = full.mtp = full.crc_elided = true;
+        full.transfer = strix::pair::TransferMode::one_way;
+        WireMode peer = full;
+        peer.crc_elided = false;
+        peer.transfer = strix::pair::TransferMode::symmetric;
+        std::array<strix::pair::WireAgreement, 2> got{};
+        bool h = false;
+        auto rr = run_pair([&](auto exchange) { got[0] = strix::pair::agree_wire_mode(full, exchange); },
+                           [&](auto exchange) { got[1] = strix::pair::agree_wire_mode(peer, exchange); }, &h);
+        expect(!rr[0] && !rr[1] && !h, "negotiated words never refuse a reconcilable pair");
+        expect(!got[0].crc_elided && !got[1].crc_elided, "full descriptor: CRC kept on both ranks");
+        expect(got[0].transfer == strix::pair::TransferMode::symmetric && got[1].transfer == strix::pair::TransferMode::symmetric,
+            "full descriptor: symmetric on both ranks");
+        rr = run_pair([&](auto exchange) { got[0] = strix::pair::agree_wire_mode(peer, exchange); },
+                      [&](auto exchange) { got[1] = strix::pair::agree_wire_mode(full, exchange); }, &h);
+        expect(!rr[0] && !rr[1] && !h && got[0].transfer == got[1].transfer && got[0].crc_elided == got[1].crc_elided,
+            "full descriptor, other direction: the same agreement");
+        WireMode no_mtp = full;
+        no_mtp.mtp = false;
+        rr = run_pair([&](auto exchange) { (void)strix::pair::agree_wire_mode(no_mtp, exchange); },
+                      [&](auto exchange) { (void)strix::pair::agree_wire_mode(full, exchange); }, &h);
+        expect(rr[0] && rr[1] && !h, "MTP bit compared beside the negotiated words");
+    }
+    // Standalone link agreement (pipes without a WireMode descriptor): the same transfer-mode and CRC rules, both
+    // directions, and refusal of a device route against a host-only rank on both ranks.
+    {
+        using strix::pair::LinkOffer;
+        using strix::pair::TransferMode;
+        const TransferMode modes[3] = {TransferMode::host_only, TransferMode::one_way, TransferMode::symmetric};
+        for (const auto m0 : modes)
+            for (const auto m1 : modes)
+                for (const bool v : {false, true}) {
+                    std::array<strix::pair::LinkAgreement, 2> got{};
+                    bool h = false;
+                    auto rr = run_pair([&](auto exchange) { got[0] = strix::pair::agree_link(LinkOffer{m0, v}, exchange); },
+                                       [&](auto exchange) { got[1] = strix::pair::agree_link(LinkOffer{m1, true}, exchange); }, &h);
+                    const bool refuse = (m0 == TransferMode::host_only) != (m1 == TransferMode::host_only);
+                    expect(!h && rr[0] == refuse && rr[1] == refuse, "link agreement: refusal exactly for host-only vs device, on both ranks");
+                    if (refuse) continue;
+                    const TransferMode want = m0 == TransferMode::host_only ? TransferMode::host_only
+                        : (m0 == TransferMode::one_way && m1 == TransferMode::one_way) ? TransferMode::one_way : TransferMode::symmetric;
+                    expect(got[0].transfer == want && got[1].transfer == want, "link agreement: the same transfer mode on both ranks");
+                    expect(got[0].crc_elided == v && got[1].crc_elided == v, "link agreement: CRC elision is the AND on both ranks");
+                }
+        bool h = false;
+        auto rr = run_pair([&](auto exchange) { (void)strix::pair::agree_link(LinkOffer{}, exchange); },
+                           [&](auto exchange) { (void)strix::pair::agree_wire_mode(two, exchange); }, &h);
+        expect(rr[0] && !h, "link agreement against a wire-mode descriptor fails");
+    }
+    // Abort scope from link ownership: an exception unwinding while the pointer owns a link aborts it once; a link
+    // handed to the next owner (moved) or a scope left normally does not.
+    {
+        struct Link { int* aborts; void abort(const std::string&) { ++*aborts; } };
+        int aborts = 0;
+        try {
+            auto link = std::make_unique<Link>(Link{&aborts});
+            strix::pair::LinkAbortScope<std::unique_ptr<Link>> scope(link, "setup failed");
+            throw std::runtime_error("plan refused");
+        } catch (const std::runtime_error&) {}
+        expect(aborts == 1, "an exception between link open and handoff completion aborts the link");
+        {
+            auto link = std::make_unique<Link>(Link{&aborts});
+            strix::pair::LinkAbortScope<std::unique_ptr<Link>> scope(link, "unused");
+        }
+        expect(aborts == 1, "a completed scope does not abort");
+        try {
+            auto link = std::make_unique<Link>(Link{&aborts});
+            strix::pair::LinkAbortScope<std::unique_ptr<Link>> scope(link, "moved");
+            auto next = std::move(link);
+            throw std::runtime_error("after the hand-over");
+        } catch (const std::runtime_error&) {}
+        expect(aborts == 1, "a moved link belongs to its next owner's scope");
+    }
     const auto peer_words = inter.words();
     expect(strix::pair::wire_mode_mismatch(two, peer_words).find("pipe form") != std::string::npos,
         "the mismatch names the pipe form");

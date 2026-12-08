@@ -2,27 +2,38 @@
 
 // Pair prefill wire-mode agreement, engine-neutral. Before either rank starts a pipe worker (the two-stage Pipe at v = 1,
 // the interleaved StagePipes over a LinkMux at v > 1, or a fixed-tile hello), both ranks exchange one fixed-size
-// descriptor of the protocol they are about to speak and compare it. A rank that picked a different form, map, frame
-// plan or fixed-tile contract then fails on both sides at this point, instead of one rank waiting for a control reply
-// while the other waits for a seam header. Every rank calls agree_wire_mode unconditionally at the same program point.
+// descriptor of the protocol they are about to speak and compare it. A rank that picked a different form, map or cut,
+// frame plan, fixed-tile contract or post-prefill protocol then fails on both sides at this point, instead of one rank
+// waiting for a control reply while the other waits for a seam header. Every rank calls agree_wire_mode
+// unconditionally at the same program point. There is ONE descriptor version (3); a peer at any other version fails on
+// the tag before any worker starts.
+//
+// Compared words must be equal on both ranks. Two link facts are NEGOTIATED instead, with one rule shared by the
+// descriptor and by the standalone link agreement (agree_link, for pair sessions without a WireMode descriptor):
+// - Device transfer mode: a routed seam piece (a device link above its eager size) is moved one way (the sender posts no
+//   receive, the receiver no transmit) or by the symmetric exchange (a scratch payload in the unused direction). A rank
+//   that sends one way against a peer that exchanges symmetrically stalls inside the piece until the link deadline, so
+//   the link uses the AGREED mode, never its local switch. Rule (deterministic, same on both ranks): equal -> that mode;
+//   one_way against symmetric -> symmetric (one-way only if BOTH ranks allow it); host_only against a device route ->
+//   refusal naming both values (the ranks would route a piece differently).
+// - Seam CRC elision: a rank whose link verifies every delivered byte (dist::Transport::verifies_delivery) may omit the
+//   seam's second host CRC. The pipe elides it only when BOTH links verify; otherwise both ranks keep the incumbent CRC
+//   form (no refusal, no mid-prompt mismatch).
 //
 // pair_startup: the earlier pair startup boundary. Every pair rank (state handoff or prefill-only) opens the link there and
 // exchanges its PairAdmission record (protocol, pipelined prefix, prompt rows, rank-local status) before any rank-local
 // refusal or solo exit, so a refusal on one rank fails both ranks at once instead of leaving the peer at a connect deadline.
 //
-// Device transfer mode: a routed seam piece (a device link above its eager size) is moved one way (the sender posts no
-// receive, the receiver no transmit) or by the symmetric exchange (a scratch payload in the unused direction). A rank that
-// sends one way against a peer that exchanges symmetrically stalls inside the piece until the link deadline, so the mode
-// is part of the agreement and the link uses the AGREED mode, never its local switch. Rule (deterministic, same on both
-// ranks): equal -> that mode; one_way against symmetric -> symmetric (one-way only if BOTH ranks allow it); host_only
-// against a device route -> refusal naming both values (the ranks would route a piece differently).
+// LinkAbortScope: from link ownership to protocol completion, an exception unwinding through the scope aborts the link,
+// so the peer stops with a cause instead of waiting in its next exchange.
 //
 // SerialAbort: the pipe workers, their destructors and a mux reader may each abort the same link concurrently; the link's
-// cancellation (for example dist::Communicator::cancel_pending) mutates shared state. The adapter serializes callers and
+// cancellation (for example dist::Communicator::signal_cancel) mutates shared state. The adapter serializes callers and
 // forwards only the first abort; later callers return after the first teardown completed.
 
 #include <array>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <mutex>
 #include <span>
@@ -45,23 +56,60 @@ inline const char* transfer_mode_name(std::uint64_t mode) noexcept {
     }
 }
 
+// Fingerprint of a two-stage (v = 1) cut, so ranks that resolved different cuts fail here instead of at the seam.
+inline std::uint64_t two_stage_fnv(std::string_view cut_text, std::uint32_t layers) noexcept {
+    std::uint64_t hash = 1469598103934665603ULL;
+    const auto mix = [&](unsigned char byte) { hash = (hash ^ byte) * 1099511628211ULL; };
+    for (const char ch : std::string_view("v1-cut:")) mix(static_cast<unsigned char>(ch));
+    for (const char ch : cut_text) mix(static_cast<unsigned char>(ch));
+    for (unsigned byte = 0; byte < 4U; ++byte) mix(static_cast<unsigned char>((layers >> (8U * byte)) & 0xffU));
+    return hash;
+}
+
+// What both ranks run after a successful agreement (the descriptor or the standalone link agreement).
+struct LinkAgreement {
+    TransferMode transfer = TransferMode::host_only;  // the device transfer mode both ranks use
+    bool crc_elided = false;                          // both links verify delivery: the seam omits its second host CRC
+};
+using WireAgreement = LinkAgreement;
+
+// Empty when the two transfer-mode requests can be reconciled, else the refusal naming both values.
+inline std::string transfer_mode_mismatch(std::uint64_t own, std::uint64_t peer) {
+    const auto mode = [](std::uint64_t value) { return std::string(transfer_mode_name(value)) + " (" + std::to_string(value) + ")"; };
+    if (peer > static_cast<std::uint64_t>(TransferMode::symmetric))
+        return "pair device transfer mode of the peer is unknown: " + mode(peer);
+    if ((own == 0U) != (peer == 0U))
+        return "pair device transfer routes differ between the ranks (one rank has a device route, the other is host-only): " +
+            mode(own) + " here, " + mode(peer) + " on the peer";
+    return {};
+}
+
+// The transfer mode both ranks use after a successful agreement: one-way only when both ranks allow it.
+inline TransferMode agreed_transfer_mode(TransferMode mine, std::uint64_t peer) noexcept {
+    if (mine == TransferMode::host_only) return TransferMode::host_only;
+    return mine == TransferMode::one_way && peer == static_cast<std::uint64_t>(TransferMode::one_way) ? TransferMode::one_way
+                                                                                                      : TransferMode::symmetric;
+}
+
 struct WireMode {
-    static constexpr std::uint64_t kMagic = 0x32574d5052495453ULL;  // descriptor tag (version 2: transfer mode word)
+    // descriptor tag, version 3 (the only version): compared form / map or cut / frames / fixed tiles / post-prefill
+    // protocol with the MTP handoff bit, negotiated CRC elision and device transfer mode.
+    static constexpr std::uint64_t kMagic = 0x33574d5052495453ULL;
     static constexpr std::size_t kWords = 7;
     WireForm form = WireForm::two_stage;
-    std::uint64_t map_fnv = 0;       // the interleaved StageMap::fnv(); 0 for the two-stage form
+    std::uint64_t map_fnv = 0;       // the interleaved StageMap::fnv(), or two_stage_fnv() of the v = 1 cut
     std::uint64_t frames = 0;        // seam frames of the agreed prompt plan
     bool fixed_tiles = false;        // the fixed-tile hello (agree_prefill) follows
     bool handoff = false;            // post-prefill protocol: decode state handoff (true) or prefill-only exit (false)
-    TransferMode transfer = TransferMode::host_only;  // this rank's device transfer mode; reconciled, not compared
-    // The seam pipe omits its second host CRC because the link verifies delivery. A receiver that expects the CRC
-    // would fail in the middle of the prompt, so both ranks agree on it here (bit 1 of the fixed-tile word; a build
-    // without the bit sends 0 and a verifying peer then refuses before any worker starts).
+    TransferMode transfer = TransferMode::host_only;  // this rank's device transfer request; negotiated, not compared
+    // Capability: this rank's link verifies every delivered byte, so the seam may omit its second host CRC (bit 1 of the
+    // fixed-tile word). Negotiated, not compared: agree_wire_mode returns the AND of both ranks.
     bool crc_elided = false;
+    bool mtp = false;                // the state handoff carries the MTP drafter state (bit 1 of the post-prefill word)
 
     std::array<std::uint64_t, kWords> words() const noexcept {
         return {kMagic, static_cast<std::uint64_t>(form), map_fnv, frames,
-                (fixed_tiles ? 1ULL : 0ULL) | (crc_elided ? 2ULL : 0ULL), handoff ? 1ULL : 0ULL,
+                (fixed_tiles ? 1ULL : 0ULL) | (crc_elided ? 2ULL : 0ULL), (handoff ? 1ULL : 0ULL) | (mtp ? 2ULL : 0ULL),
                 static_cast<std::uint64_t>(transfer)};
     }
 };
@@ -126,41 +174,74 @@ inline PairAdmission pair_startup_record(bool handoff, std::uint64_t prompt, std
     return record;
 }
 
-// Empty when the peer speaks the same protocol, else the first difference in words.
+// Empty when the peer speaks the same protocol, else the first difference in words (the negotiated CRC bit and the
+// transfer mode are reconciled, not compared; an irreconcilable transfer mode is named).
 inline std::string wire_mode_mismatch(const WireMode& mine, std::span<const std::uint64_t, WireMode::kWords> peer) {
     const auto own = mine.words();
-    static constexpr std::array<const char*, WireMode::kWords> names{"descriptor tag", "pipe form (1 two-stage, 2 interleaved)",
-        "stage map", "frame count", "fixed-tile contract (bit 0) and seam CRC elision (bit 1)",
-        "post-prefill protocol (1 state handoff, 0 prefill-only)"};
-    for (std::size_t i = 0; i + 1U < WireMode::kWords; ++i)  // the last word (transfer mode) is reconciled below
-        if (own[i] != peer[i])
+    static constexpr std::array<const char*, WireMode::kWords - 1U> names{"descriptor tag", "pipe form (1 two-stage, 2 interleaved)",
+        "stage map or cut", "frame count", "fixed-tile contract", "post-prefill protocol (bit 0 state handoff, bit 1 MTP)"};
+    static constexpr std::array<std::uint64_t, WireMode::kWords - 1U> compared{~0ULL, ~0ULL, ~0ULL, ~0ULL, ~2ULL, ~0ULL};
+    for (std::size_t i = 0; i < names.size(); ++i)
+        if ((own[i] & compared[i]) != (peer[i] & compared[i]))
             return std::string("pair prefill wire mode differs between the ranks: ") + names[i] + " " +
                 std::to_string(own[i]) + " here, " + std::to_string(peer[i]) + " on the peer";
-    const auto mode = [](std::uint64_t value) { return std::string(transfer_mode_name(value)) + " (" + std::to_string(value) + ")"; };
-    if (peer[6] > static_cast<std::uint64_t>(TransferMode::symmetric))
-        return "pair prefill device transfer mode of the peer is unknown: " + mode(peer[6]);
-    if ((own[6] == 0U) != (peer[6] == 0U))
-        return "pair prefill device transfer routes differ between the ranks (one rank has a device route, the other is host-only): " +
-            mode(own[6]) + " here, " + mode(peer[6]) + " on the peer";
+    if (auto why = transfer_mode_mismatch(own[6], peer[6]); !why.empty()) return "pair prefill: " + why;
     return {};
 }
 
-// The transfer mode both ranks use after a successful agreement: one-way only when both ranks allow it.
-inline TransferMode agreed_transfer_mode(TransferMode mine, std::uint64_t peer) noexcept {
-    if (mine == TransferMode::host_only) return TransferMode::host_only;
-    return mine == TransferMode::one_way && peer == static_cast<std::uint64_t>(TransferMode::one_way) ? TransferMode::one_way
-                                                                                                      : TransferMode::symmetric;
-}
-
 // exchange(out_bytes, in_bytes): one symmetric control exchange on the link (both ranks send and receive kWords words).
-// Returns the agreed device transfer mode (agreed_transfer_mode); the caller hands it to its link before any worker starts.
+// Returns what both ranks run; the caller hands the transfer mode to its link and the CRC elision to its pipe before
+// any worker starts.
 template <class Exchange>
-TransferMode agree_wire_mode(const WireMode& mine, Exchange&& exchange) {
+WireAgreement agree_wire_mode(const WireMode& mine, Exchange&& exchange) {
     const auto own = mine.words();
     std::array<std::uint64_t, WireMode::kWords> peer{};
     exchange(std::as_bytes(std::span(own)), std::as_writable_bytes(std::span(peer)));
     if (auto why = wire_mode_mismatch(mine, peer); !why.empty()) throw std::runtime_error(std::move(why));
-    return agreed_transfer_mode(mine.transfer, peer[6]);
+    return {agreed_transfer_mode(mine.transfer, peer[6]), mine.crc_elided && (peer[4] & 2ULL) != 0U};
+}
+
+// The standalone link agreement for pair sessions without a WireMode descriptor (other engines' pair pipes): the same
+// two negotiated facts and the same rules, in one tagged symmetric exchange at the same program point on both ranks,
+// before any pipe. Its own tag and word count, so a peer at another exchange fails instead of waiting.
+struct LinkOffer {
+    static constexpr std::uint64_t kMagic = 0x33464f4c52495453ULL;  // descriptor tag (version 3, with WireMode)
+    static constexpr std::size_t kWords = 3;
+    TransferMode transfer = TransferMode::host_only;
+    bool verifies_delivery = false;
+    std::array<std::uint64_t, kWords> words() const noexcept {
+        return {kMagic, static_cast<std::uint64_t>(transfer), verifies_delivery ? 1ULL : 0ULL};
+    }
+};
+
+inline std::string link_offer_mismatch(const LinkOffer& mine, std::span<const std::uint64_t, LinkOffer::kWords> peer) {
+    if (peer[0] != LinkOffer::kMagic || peer[2] > 1U)
+        return "pair link agreement: the peer is at another protocol point or version (tag " + std::to_string(peer[0]) + ")";
+    if (auto why = transfer_mode_mismatch(static_cast<std::uint64_t>(mine.transfer), peer[1]); !why.empty())
+        return "pair link agreement: " + why;
+    return {};
+}
+
+template <class Exchange>
+LinkAgreement agree_link(const LinkOffer& mine, Exchange&& exchange) {
+    const auto own = mine.words();
+    std::array<std::uint64_t, LinkOffer::kWords> peer{};
+    exchange(std::as_bytes(std::span(own)), std::as_writable_bytes(std::span(peer)));
+    if (auto why = link_offer_mismatch(mine, peer); !why.empty()) throw std::runtime_error(std::move(why));
+    return {agreed_transfer_mode(mine.transfer, peer[1]), mine.verifies_delivery && peer[2] == 1U};
+}
+
+// The seam CRC elision alone, for a host-only pair pipe: agree_link with no device route.
+template <class Exchange>
+bool negotiate_delivery_verified(bool mine, Exchange&& exchange) {
+    return agree_link(LinkOffer{TransferMode::host_only, mine}, std::forward<Exchange>(exchange)).crc_elided;
+}
+
+// The seam CRC elision for a pipe built on a dist::Transport-like link: negotiated on that link at the pipe's
+// construction point (both ranks build their pipe there), never set from one side's link property.
+template <class Link>
+bool agreed_delivery_verified(Link& link) {
+    return negotiate_delivery_verified(link.verifies_delivery(), [&](auto out, auto in) { link.exchange(out, in); });
 }
 
 // Empty when both ranks admitted the same pipeline, else the named failure, in this order: the peer is at another
@@ -246,6 +327,29 @@ auto pair_rank_startup(bool handoff, std::uint64_t prompt, Resolve&& resolve, Op
     auto link = pair_startup(record, opener, reason);
     return PairStartup<decltype(link)>{std::move(link), record};
 }
+
+// Abort scope from link ownership: declared right after the owning pointer (so it is destroyed first), it aborts the
+// link when an exception unwinds through the scope while the pointer still owns a link. Covers every step between
+// opening the link and the end of the protocol (plan and map validation, agreements, pipes, finish, state transfer):
+// the peer then stops with a cause instead of waiting in its next exchange. A moved-from or reset pointer is a no-op,
+// so a link handed to the next owner is covered by that owner's scope only. link->abort(why) must be callable after
+// the pipe workers joined; a failing abort is swallowed (the original exception continues).
+template <class Owner>
+class LinkAbortScope {
+public:
+    LinkAbortScope(Owner& owner, std::string why) : owner_(owner), why_(std::move(why)) {}
+    ~LinkAbortScope() {
+        if (owner_ && std::uncaught_exceptions() > exceptions_) {
+            try { owner_->abort(why_); } catch (...) {}
+        }
+    }
+    LinkAbortScope(const LinkAbortScope&) = delete;
+    LinkAbortScope& operator=(const LinkAbortScope&) = delete;
+private:
+    Owner& owner_;
+    std::string why_;
+    int exceptions_ = std::uncaught_exceptions();
+};
 
 class SerialAbort {
 public:

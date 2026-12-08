@@ -1,6 +1,7 @@
 #include "strix/pair/mode.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -149,6 +150,29 @@ int main() try {
     };
     check(refused(resolve(small, qwen_bound, Mode::replica), "pack|fast"), "peer requested auto, this rank replica");
     check(refused(q128, "pack|exact"), "peer runs another execution identity");
+
+    // One admitted plan for inspection and execution (cx-pairrev2 HIGH 2): the decision charges the plan's geometry,
+    // the launch refuses a plan with another geometry or a context it would not run.
+    deploy::Plan plan;
+    plan.refused = false;
+    plan.chosen.context = 16384;
+    plan.chosen.slots = 6;
+    const auto g = pair::plan_geometry(plan);
+    check(g.context == 16384 && g.slots == 6, "plan geometry");
+    const auto planned = pair::resolve_mode(Mode::automatic, small, g.context, g.slots, 8ULL << 30, qwen_bound);
+    check(planned.context == 16384 && planned.slots == 6, "the decision charges the plan's context and slots");
+    pair::require_plan_matches(planned, plan);
+    const auto throws = [](auto&& f) {
+        try { f(); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    check(throws([&] { pair::require_plan_matches(q128, plan); }), "a decision on another geometry is refused at launch");
+    check(throws([&] { (void)pair::plan_geometry(plan, std::uint64_t{32768}); }),
+          "a plan context the launch would not run is refused");
+    check(!throws([&] { (void)pair::plan_geometry(plan, std::uint64_t{16384}); }), "the same context is admitted");
+    deploy::Plan no;
+    no.refusal = "insufficient memory";
+    check(throws([&] { (void)pair::plan_geometry(no); }), "a refused plan has no geometry");
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

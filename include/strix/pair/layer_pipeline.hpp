@@ -780,7 +780,8 @@ inline void check_stage_map(const StageMap& map, unsigned rank, bool range_bound
     if (rank >= map.world) throw std::invalid_argument("layer pipeline: rank is outside the stage map");
     if (!range_bound) throw std::invalid_argument("layer pipeline: a stage map needs the engine's range hook");
     for (const auto& cut : map.cuts)
-        if (cut.half) throw std::invalid_argument("layer pipeline: stage maps run whole-layer cuts (a half cut is not a layer range)");
+        if (cut.half && !stage_maps_run_half_cuts)
+            throw std::invalid_argument("layer pipeline: stage maps run whole-layer cuts (a half cut is not a layer range)");
 }
 
 // Consumer-side header check of a StageMap seam (StagePipes checks [42]-[44] first): the cut word names the boundary's cut.

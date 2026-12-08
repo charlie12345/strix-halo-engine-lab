@@ -532,9 +532,10 @@ inline pair::StageCostModel stage_cost_model(const LayerCosts& costs, const Pair
     return model;
 }
 // Half-layer cuts enter the interleaved map only with a measured attention sub-block (an unmeasured split would price a
-// half cut as half of its layer) and only inside layers whose feed-forward mix can carry the seam.
+// half cut as half of its layer), only inside layers whose feed-forward mix can carry the seam, and only once the shared
+// stage executor runs half cuts (pair::stage_maps_run_half_cuts; today it refuses them, so this offers none).
 inline std::function<bool(std::uint32_t)> stage_map_half_cuts(const LayerCosts* costs, const LegalCuts& legal_half) {
-    if (!costs || !costs->has_attention) return {};
+    if (!pair::stage_maps_run_half_cuts || !costs || !costs->has_attention) return {};
     return [legal_half](std::uint32_t layer) { return layer < legal_half.size() && legal_half[layer]; };
 }
 } // namespace strix::qwen_pp

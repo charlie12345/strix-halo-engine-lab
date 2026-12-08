@@ -337,10 +337,15 @@ template <class Legal>
     return balance_map_wall_halves(model, rows, chunk, v, legal, NoHalfCut{}, min_layers, world, budget);
 }
 
+// The interleaved stage executor (layer_pipeline.hpp check_stage_map) runs whole-layer stages: a half cut splits a
+// layer inside the engine and is not a layer range. Until it runs them, the default map offers no half cut (a planned
+// half cut would be refused at the first stage step); balance_map_wall_halves stays the search for that executor.
+inline constexpr bool stage_maps_run_half_cuts = false;
+
 // Default stage map from engine costs: the default_stage_map v rule (v = 1 for one window, stages of at least
 // `min_layers`), cuts by balance_map_wall for this prompt and window. `legal_half(layer)` (empty: none) admits a half
-// cut inside that layer; give it only with measured first-half shares in `model` (an unmeasured split prices a half
-// cut as half of its layer).
+// cut inside that layer when the stage executor runs half cuts (stage_maps_run_half_cuts); give it only with measured
+// first-half shares in `model` (an unmeasured split prices a half cut as half of its layer).
 [[nodiscard]] inline StageMap default_stage_map(const StageCostModel& model, std::uint64_t rows, std::uint32_t chunk,
     std::uint32_t v = 3U, std::uint32_t min_layers = 4U, unsigned world = 2U, std::uint64_t max_windows = 0U,
     const std::function<bool(std::uint32_t)>& legal_half = {}) {
@@ -348,7 +353,7 @@ template <class Legal>
     const std::uint64_t windows = chunk == 0U ? 1U : rows / chunk + (rows % chunk != 0U);
     const auto shape = default_stage_map(layers, windows, v, min_layers, world, max_windows);
     if (shape.virtual_stages() <= 1U) return shape;
-    if (!legal_half)
+    if (!legal_half || !stage_maps_run_half_cuts)
         return balance_map_wall(model, rows, chunk, shape.virtual_stages(), [](std::uint32_t) { return true; }, min_layers, world);
     return balance_map_wall_halves(model, rows, chunk, shape.virtual_stages(), [](std::uint32_t) { return true; },
         legal_half, min_layers, world);

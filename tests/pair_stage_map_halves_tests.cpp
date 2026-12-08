@@ -116,6 +116,10 @@ int main() try {
         const auto a = default_stage_map(model, 8192U, 2048U, 3U, 4U, 2U, 4U, all);
         const auto b = default_stage_map(model, 8192U, 2048U, 3U, 4U, 2U, 4U, all);
         expect(a.text() == b.text() && a.virtual_stages() == 3U, "default with half cuts: deterministic, v = 3 at 4 windows");
+        // The default map never plans a cut the stage executor refuses (it runs whole-layer stages today).
+        for (const auto& cut : a.cuts) expect(!cut.half || stage_maps_run_half_cuts, "default map: half cuts only when executed");
+        if (!stage_maps_run_half_cuts)
+            expect(a.text() == default_stage_map(model, 8192U, 2048U, 3U, 4U, 2U, 4U).text(), "default map: whole-layer stages");
         expect(default_stage_map(model, 32768U, 2048U, 3U, 4U, 2U, 4U, all).virtual_stages() == 1U,
                "max_windows rule unchanged with half cuts");
     }

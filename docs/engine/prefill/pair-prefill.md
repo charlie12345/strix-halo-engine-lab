@@ -166,9 +166,12 @@ cuts. The cut type and the half-layer balance are shared code (`strix/pair/pipe.
 
 A costs file also prices the interleaved (v > 1) default map: the per-layer rows of the bucket,
 the head over one window and the measured frame hop (`fixed_ms`, `transfer_ms_per_row`) feed the
-shared `pair::stage_cost_from_layers`, and `pair::balance_map_wall_halves` adds half-layer cuts
-where the bucket has the `attention` object and the layer's feed-forward mix can carry the seam
-(with no legal half cut it returns exactly the whole-layer map). Before this, a costs file turned
+shared `pair::stage_cost_from_layers`. The interleaved stage executor runs whole-layer stages and
+refuses a half cut (`stage maps run whole-layer cuts`, also for an explicit `STRIX_PAIR_STAGE_MAP`
+such as `0,6,12,19.5,26,33,40`), so the default map offers no half cut
+(`pair::stage_maps_run_half_cuts` is false and the line prints `half-cuts=off`). The half-layer
+search `pair::balance_map_wall_halves` is host-tested for the executor that will run them; with no
+legal half cut it returns exactly the whole-layer map. Before this, a costs file turned
 interleaving off. The `qwen-pair stage-map-balance=` line names `costs=measured-bucket|compiled`
 and `half-cuts=on|off`. Calibrate a model of another depth with
 `tools/qualification/qwen_pair_costs.py --layers N` (40 for Qwen4 35B-A3B). The map only

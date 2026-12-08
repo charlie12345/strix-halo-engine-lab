@@ -146,11 +146,13 @@ cuyas capas tengan dos subbloques residuales.
 
 Un archivo de costes también pone precio al mapa intercalado (v > 1) por defecto: las filas por capa
 del bucket, la cabeza sobre una ventana y el salto de trama medido (`fixed_ms`,
-`transfer_ms_per_row`) alimentan `pair::stage_cost_from_layers` (compartido), y
-`pair::balance_map_wall_halves` añade cortes de media capa donde el bucket trae el objeto
-`attention` y la mezcla feed-forward de la capa puede llevar la costura (sin medio corte legal
-devuelve exactamente el mapa de capas enteras). Antes, un archivo de costes desactivaba el
-intercalado. La línea `qwen-pair stage-map-balance=` indica `costs=measured-bucket|compiled` y
+`transfer_ms_per_row`) alimentan `pair::stage_cost_from_layers` (compartido). El ejecutor de etapas
+intercaladas ejecuta etapas de capas enteras y rechaza un medio corte (`stage maps run whole-layer
+cuts`, también con un `STRIX_PAIR_STAGE_MAP` explícito como `0,6,12,19.5,26,33,40`), así que el mapa
+por defecto no ofrece medios cortes (`pair::stage_maps_run_half_cuts` es falso y la línea muestra
+`half-cuts=off`). La búsqueda de media capa `pair::balance_map_wall_halves` tiene pruebas de host
+para el ejecutor que los ejecute; sin medio corte legal devuelve exactamente el mapa de capas
+enteras. Antes, un archivo de costes desactivaba el intercalado. La línea `qwen-pair stage-map-balance=` indica `costs=measured-bucket|compiled` y
 `half-cuts=on|off`. Para calibrar un modelo de otra profundidad, usa
 `tools/qualification/qwen_pair_costs.py --layers N` (40 para Qwen4 35B-A3B). El mapa solo
 reordena ventanas, así que los bits no cambian. El efecto en velocidad es una predicción hasta que haya un

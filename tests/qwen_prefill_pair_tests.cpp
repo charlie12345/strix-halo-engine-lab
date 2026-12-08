@@ -1020,19 +1020,29 @@ void geometry_checks() {
         for (std::uint32_t layer = 1; layer < 40U; ++layer) half[layer] = layer % 2U == 1U;
         require(!strix::qwen_pp::stage_map_half_cuts(&plain, half));        // no measured split: whole cuts only
         require(!strix::qwen_pp::stage_map_half_cuts(nullptr, half));
+        // The shared stage executor runs whole-layer stages (an explicit 0,6,12,19.5,.. map is refused at its first
+        // stage step), so the adapter offers no half cut and the default map stays whole-layer until it does.
         const auto halves = strix::qwen_pp::stage_map_half_cuts(&split, half);
-        require(halves && halves(3U) && !halves(4U) && !halves(40U) && !halves(1000U));
+        require(static_cast<bool>(halves) == strix::pair::stage_maps_run_half_cuts);
+        if (halves) require(halves(3U) && !halves(4U) && !halves(40U) && !halves(1000U));
+        const auto offered = [&half](std::uint32_t layer) { return layer < half.size() && half[layer]; };
         const auto split_model = strix::qwen_pp::stage_cost_model(split, q4, 4U, 2048U);
         require(std::fabs(split_model.layers[3].first_half_row_share - 0.004 / 0.0087) < 1e-12);
         const auto whole_map = strix::pair::default_stage_map(model, 8192U, 2048U, 3U, 4U, 2U, 4U);
-        const auto half_map = strix::pair::default_stage_map(split_model, 8192U, 2048U, 3U, 4U, 2U, 4U, halves);
+        const auto split_whole = strix::pair::default_stage_map(split_model, 8192U, 2048U, 3U, 4U, 2U, 4U);
+        const auto half_map = strix::pair::default_stage_map(split_model, 8192U, 2048U, 3U, 4U, 2U, 4U, offered);
         require(whole_map.virtual_stages() == 3U && half_map.virtual_stages() == 3U);
-        for (const auto& cut : half_map.cuts) require(!cut.half || half[cut.layer]);
-        require(strix::pair::stage_map_wall_ms(half_map, split_model, 8192U, 2048U) <=
-                strix::pair::stage_map_wall_ms(strix::pair::default_stage_map(split_model, 8192U, 2048U, 3U, 4U, 2U, 4U),
-                                               split_model, 8192U, 2048U));
+        for (const auto& cut : half_map.cuts) require(!cut.half || (strix::pair::stage_maps_run_half_cuts && half[cut.layer]));
+        if (!strix::pair::stage_maps_run_half_cuts) require(half_map.cuts == split_whole.cuts && half_map.world == split_whole.world);
+        // The half-cut search itself (for the executor that runs half cuts): legal cuts only, never slower.
+        const auto searched = strix::pair::balance_map_wall_halves(split_model, 8192U, 2048U, 3U,
+            [](std::uint32_t) { return true; }, offered, 4U, 2U);
+        for (const auto& cut : searched.cuts) require(!cut.half || half[cut.layer]);
+        require(strix::pair::stage_map_wall_ms(searched, split_model, 8192U, 2048U) <=
+                strix::pair::stage_map_wall_ms(split_whole, split_model, 8192U, 2048U));
         expect_throw([&] { (void)strix::qwen_pp::stage_cost_model(plain, PairGeometry::flash_next(), 4U, 2048U); });
-        std::cout << "calibrated stage map: whole " << whole_map.text() << " half " << half_map.text() << std::endl;
+        std::cout << "calibrated stage map: whole " << whole_map.text() << " default " << half_map.text() << " half search "
+                  << searched.text() << std::endl;
     }
     // Legal cuts stop at the model depth.
     struct Step { std::uint32_t layer; int op; };

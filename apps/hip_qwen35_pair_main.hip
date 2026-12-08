@@ -8,6 +8,7 @@
 // prompt as [0,K) -> export_hidden -> import_hidden -> [K,L); logits bytes and ids must be equal (no second node needed).
 // Home: specific = app glue (qwen35 engine binding); placement, seam, pipeline, topology are shared.
 #include <algorithm>
+#include "strix/pair/wire_mode.hpp"
 #include <array>
 #include <atomic>
 #include <cctype>
@@ -528,7 +529,7 @@ int main(int argc, char** argv) try {
         strix::pair::PipeOptions po;
         po.validate = layers::validator(id_prompt, count, cut, a.wide, row_bytes);
         po.profile_label = "q35-pair-profile";
-        po.delivery_verified = t->verifies_delivery();
+        po.delivery_verified = strix::pair::agreed_delivery_verified(*t);  // negotiated, both ranks the same
         return std::make_unique<strix::pair::Pipe>(role, count,
             [t](std::span<const std::byte> d) { t->send(d); }, [t](std::span<std::byte> d) { t->receive(d); },
             [t] { t->abort("qwen35 pair prefill stopped"); }, std::move(po),

@@ -11,6 +11,7 @@
 //   each loads only its layers. The prompt crosses as the X rows of each window (pair::Pipe), decode as one X row per
 //   token with the token relayed back: the same work as one node, so the ids and logits equal the one-node run.
 #include "hy4/hip/hy4_hip_forward.hpp"
+#include "strix/pair/wire_mode.hpp"
 #include "hy4/hip/hy4_hip_plan.hpp"
 #include "hy4/hip/hy4_hip_prime.hpp"
 #include "strix/profile/split_phase_cost.hpp"
@@ -329,7 +330,7 @@ int run_pair(strix::hy4::hipbind::ForwardOptions o, const std::vector<std::uint3
         strix::pair::PipeOptions po;
         po.validate = layers::validator(identity, count, cut, W, row_bytes);
         po.profile_label = "hy4-pair-profile";
-        po.delivery_verified = t->verifies_delivery();  // no second host CRC over a verifying link
+        po.delivery_verified = strix::pair::agreed_delivery_verified(*t);  // no second host CRC when both links verify
         return std::make_unique<strix::pair::Pipe>(
             role, count, [t](std::span<const std::byte> d) { t->send(d); }, [t](std::span<std::byte> d) { t->receive(d); },
             [t] { t->abort("hy4 pair prefill stopped"); }, std::move(po),
@@ -567,7 +568,7 @@ int run_pair_stages(strix::hy4::hipbind::ForwardOptions o, const std::vector<std
         strix::pair::PipeOptions po;
         po.validate = layers::stage_validator(identity, map, W, row_bytes);
         po.profile_label = "hy4-stage-profile";
-        po.delivery_verified = t->verifies_delivery();
+        po.delivery_verified = strix::pair::agreed_delivery_verified(*t);  // negotiated, both ranks the same
         auto pipes = std::make_unique<strix::pair::StagePipes>(
             rank, map, chunks, channel(0U), channel(1U), std::move(po), [&cur, W, row_bytes] {
                 return strix::pair::make_hip_pipe_staging(std::size_t{W} * row_bytes,

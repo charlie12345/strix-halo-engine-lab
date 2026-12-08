@@ -379,6 +379,11 @@ prompt starts on the first piece. The joiner's first token comes about one
 decode round per extra piece later. `STRIX_SERVE_PROMPT_PIECES=0` binds no pieces for every engine that uses the
 shared binder.
 
+Measure a joiner with `scripts/bench/common/joiner_gap.py --port P --incumbents N`
+against a running server: N streaming chats decode, then one long prompt joins.
+It prints the joiner's time to first token, the decoding chats' largest gap and
+their streamed events during the admission, and text hashes for identity checks.
+
 ## Replica routing
 
 Qwen3.8-Flash-Next, Hy4-flash, Inkling 2 Mini and Nemotron 3.5 Bolt E4B declare the

@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1951. Undocumented: 949. Unreferenced candidates: 204.
+Switches: 1956. Undocumented: 948. Unreferenced candidates: 203.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -181,7 +181,6 @@ Removal candidates, not proven dead.
 - `STRIX_RESIDENT_BATCHED_HEAD`
 - `STRIX_RESIDENT_DECODE`
 - `STRIX_RESIDENT_DRAFT_GRAPH`
-- `STRIX_RESIDENT_HEAD_RECEIPT`
 - `STRIX_RESIDENT_PACKED_HEAD_MAX_LANES`
 - `STRIX_RESIDENT_PASS_GRAPH_IO`
 - `STRIX_RESIDENT_PREFILL_EVENTS`
@@ -309,7 +308,7 @@ Removal candidates, not proven dead.
 | `STRIX_CUDA_FLASH_SMEM_CACHE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_FP8_NEUTRAL_TAIL` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_GQA_PROJECTION_TRACE` | flag | off | diagnostic | `docs/optimizations.md` |
-| `STRIX_CUDA_GQA_WIDE_PROJECTION_BATCH` | flag | off | unclassified | `docs/optimizations.md` |
+| `STRIX_CUDA_GQA_WIDE_PROJECTION_BATCH` | flag | off | turbo | `docs/optimizations.md` |
 | `STRIX_CUDA_GROUPED_TALL_PLAN_CACHE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_HEAD_PITCHED_ROWS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_MOE_ADAPTIVE_ROWS` | flag | on | unclassified | **UNDOCUMENTED** |
@@ -462,6 +461,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_DRAFTER` | text | site | unclassified | `docs/models/deepseek-v4.1/rtx-standalone.md` |
 | `STRIX_DS41_DRAFT_VOCAB` | text | site | unclassified | `docs/models/deepseek-v4.1/rtx-standalone.md` |
 | `STRIX_DS41_DSPARK` | text | site | unclassified | `docs/models/deepseek-v4.1/dspark-drafter.md` |
+| `STRIX_DS41_DSPARK_BATCH_REPLY` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_DS41_DSPARK_CALIB` | flag | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_DS41_DSPARK_COOP` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_DSPARK_COSTLOG` | text | site | unclassified | **UNDOCUMENTED** |
@@ -868,7 +868,7 @@ Removal candidates, not proven dead.
 | `STRIX_GLM_MLA_PV` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GLM_MODEL_DESCRIPTION` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GLM_MODEL_DESCRIPTION_CHECK` | text | site | diagnostic | `docs/engine/adding-a-model.es.md` |
-| `STRIX_GLM_MODEL_FORMAT` | text | site | unclassified | `docs/toggles.es.md` |
+| `STRIX_GLM_MODEL_FORMAT` | text | site | unclassified | `docs/benchmarking.es.md` |
 | `STRIX_GLM_MOE` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_GLM_MOE_PIPE` | text | site | unclassified | `docs/optimizations.md` |
 | `STRIX_GLM_MOE_SG` | text | site | unclassified | **UNDOCUMENTED** |
@@ -1195,7 +1195,7 @@ Removal candidates, not proven dead.
 | `STRIX_IU4_ROW_REDUCTION` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_IU4_ROW_REUSE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_IU4_SCALAR_X` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_IU4_TAP_DIR` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
+| `STRIX_IU4_TAP_DIR` | text | site | unclassified | `docs/engine/lowbit-calibration.md` |
 | `STRIX_KNOWN_PREFIX_DEVICE_GREEDY` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_LM_HEAD_COHORT_HALVES` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_LM_HEAD_COHORT_LEAN` | flag | off | unclassified | `docs/engine/optimization-table.md` |
@@ -1289,7 +1289,7 @@ Removal candidates, not proven dead.
 | `STRIX_MM_INDEX_CONC` | flag | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_MM_INDEX_DECODE` | flag | site | unclassified | `docs/models/minimax-m3.1/README.es.md` |
 | `STRIX_MM_INDEX_PROJ` | text | site | unclassified | `docs/models/minimax-m3.1/README.es.md` |
-| `STRIX_MM_IU4_LAYERS` | text | site | unclassified | `docs/toggles.es.md` |
+| `STRIX_MM_IU4_LAYERS` | text | site | unclassified | `docs/benchmarking.es.md` |
 | `STRIX_MM_LINEARS` | text | site | unclassified | `docs/reproduce.md` |
 | `STRIX_MM_LOAD_DIRECT` | flag | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MM_LOOKUP` | text | site | unclassified | `docs/engine/optimization-table.md` |
@@ -1519,7 +1519,7 @@ Removal candidates, not proven dead.
 | `STRIX_PAIR_PRICE_LAYER_DECODE` | flag | off | unclassified | `docs/optimizations.json` |
 | `STRIX_PAIR_ROW_SPLIT` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_PAIR_SEAM_RECHECK` | flag | off | unclassified | **UNDOCUMENTED** |
-| `STRIX_PAIR_STAGE_MAP` | text | site | unclassified | `docs/engine/serving/serving.md` |
+| `STRIX_PAIR_STAGE_MAP` | text | site | unclassified | `docs/engine/prefill/pair-prefill.es.md` |
 | `STRIX_PAIR_TIMING` | text | site | diagnostic | `docs/engine/prefill/pair-prefill.es.md` |
 | `STRIX_PF_P1` | text | site | unclassified | `docs/models/minimax-m3.1/README.es.md` |
 | `STRIX_PLACEMENT_RECEIPT` | text | site | unclassified | `docs/optimizations.json` |
@@ -1884,7 +1884,7 @@ Removal candidates, not proven dead.
 | `STRIX_QWEN35_SERVE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QWEN_CAPABILITY_PROMPT_F16` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_QWEN_DECODE_F32_RESIDUAL` | text | site | profile | `docs/optimizations.json` |
-| `STRIX_QWEN_DECODE_IU4` | text | site | profile | `docs/engine/serving/serving.md` |
+| `STRIX_QWEN_DECODE_IU4` | text | site | profile | `docs/engine/lowbit-calibration.md` |
 | `STRIX_QWEN_DECODE_Q4` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_QWEN_DECODE_Q6P` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_QWEN_DESCRIBED_MODELS` | text | site | unclassified | `docs/engine/serve/two-node.md` |
@@ -1902,6 +1902,7 @@ Removal candidates, not proven dead.
 | `STRIX_QWEN_PAIR_LOGITS_DIGEST` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QWEN_PAIR_NATIVE_TAIL` | flag | off | fast | `docs/engine/prefill/pair-prefill.md` |
 | `STRIX_QWEN_PF_LAYER_RANGE` | text | site | unclassified | `docs/engine/prefill/pair-prefill.es.md` |
+| `STRIX_QWEN_PF_PAIR_FOLD` | flag | on | unclassified | `docs/engine/serve/two-node.md` |
 | `STRIX_QWEN_PF_PIPE` | text | site | unclassified | `docs/engine/prefill/pair-prefill.es.md` |
 | `STRIX_QWEN_PF_PIPE_CHUNK` | text | site | unclassified | `docs/engine/prefill/pair-prefill.es.md` |
 | `STRIX_QWEN_PF_PIPE_COSTS` | text | site | unclassified | `docs/engine/prefill/pair-prefill.es.md` |
@@ -1927,7 +1928,8 @@ Removal candidates, not proven dead.
 | `STRIX_RESIDENT_BATCHED_HEAD` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_RESIDENT_DECODE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_RESIDENT_DRAFT_GRAPH` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_RESIDENT_HEAD_RECEIPT` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_RESIDENT_HEAD_BAND_PICK` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
+| `STRIX_RESIDENT_HEAD_RECEIPT` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_RESIDENT_PACKED_HEAD_MAX_LANES` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_RESIDENT_PACKED_HEAD_SCREEN` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_RESIDENT_PAGED_GRAPH` | flag | on | unclassified | **UNDOCUMENTED** |
@@ -2092,11 +2094,11 @@ Removal candidates, not proven dead.
 | `STRIX_SERVE_SPECULATIVE_REPLAY_TRACE` | flag | off | diagnostic | `docs/engine/serving/serving.md` |
 | `STRIX_SERVE_SPECULATIVE_REPLAY_WARM` | flag | on | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_SERVE_SPEC_FLOOR` | flag | site | unclassified | `docs/engine/serving/serving.md` |
-| `STRIX_SERVE_SPEC_ROUND_RECEIPT` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_SERVE_SPEC_ROUND_RECEIPT` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SERVE_SPLIT_SPEC` | flag | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_STEP_BUDGET` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_STEP_BUDGET_GRAPH` | flag | off | unclassified | **UNDOCUMENTED** |
-| `STRIX_SERVE_STEP_TRACE` | flag | off | diagnostic | `docs/models/inkling2-mini/README.md` |
+| `STRIX_SERVE_STEP_TRACE` | flag | off | diagnostic | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SERVE_STREAM_OVERLAP` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_TAIL_DEPTH` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_SERVE_TOKEN_MEMO` | flag | on | unclassified | `docs/engine/serving/token-memo.md` |
@@ -2127,6 +2129,7 @@ Removal candidates, not proven dead.
 | `STRIX_SPEC_ARM_WARMUP` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_SPEC_CONTENT` | text | site | unclassified | `docs/engine/speculative/decode-defaults.md` |
 | `STRIX_SPEC_CONTINUOUS_DRAFT_PROBES` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_SPEC_DEVICE_ACCEPT` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_SPEC_EDIT_COPY_SCAN` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_SPEC_FIXED_DEPTH` | number | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_SPEC_FIXED_DEPTH_MIN_ACCEPT` | number | site | unclassified | **UNDOCUMENTED** |

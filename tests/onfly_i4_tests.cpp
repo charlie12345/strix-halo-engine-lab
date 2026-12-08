@@ -473,6 +473,12 @@ int main() {
             expect(full.options.turbo.groups == onfly_i4::all_groups && full.options.turbo.keep_layers == 0U &&
                    scoped.options.turbo.identity() != full.options.turbo.identity(),
                    "unscoped decode_iu4 converts every group and layer; the scope enters the identity");
+            const auto captured = decode_cli::requested_prefill_environment([](const char* name) -> const char* {
+                const std::string_view n(name);
+                return n == "STRIX_TURBO_ONFLY_KEEP_LAYERS" ? "0,39" : n == "STRIX_TURBO_ONFLY_GROUPS" ? "gdn_out" : nullptr;
+            });
+            expect(captured.contains("STRIX_TURBO_ONFLY_KEEP_LAYERS") && captured.contains("STRIX_TURBO_ONFLY_GROUPS"),
+                   "the process environment capture carries both scope keys to the resolver");
         }
         {
             // decode_q6p=2: q6p32-mse-v2 dense copies (head Q8_0) under fast|turbo; EXACT refuses; unknown values throw.

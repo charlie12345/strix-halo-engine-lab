@@ -3,7 +3,7 @@
 #include "core/q8_c1_geometry.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/hip_ggml_weight_formats.hpp"
-#include "strix/hip_qwen_dpp_reduce.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -69,7 +69,7 @@ __device__ __forceinline__ void lane_tree(float (&partial)[Count], unsigned lane
     for (unsigned distance = 16U; distance != 0U; distance /= 2U) {
 #pragma unroll
         for (unsigned leaf = 0; leaf < Count; ++leaf) {
-            const float partner = qwen_dpp::down_tree32(partial[leaf], distance);
+            const float partner = hip_wave32_dpp::down_tree32(partial[leaf], distance);
             if (lane < distance) partial[leaf] = add(partial[leaf], partner);
         }
     }

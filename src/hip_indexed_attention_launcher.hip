@@ -2,6 +2,7 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/numeric/bf16_bits.hpp"
+#include "core/hip_rows_pair.hpp"
 #include "core/gemv_tree.hpp"
 #include "strix/spec/mtp/hip_mtp_prime_rows.hpp"
 #include "strix/attn/kv_int8_token.hpp"
@@ -828,17 +829,15 @@ void linear_prefetch8_q8_qsa_input_kernel(
     qsa_prefetch8_q8_row(input, weights, input_width, row, output);
 }
 
-// k and v projections in one launch: CTA b < outputs is row b of w0 -> out0, otherwise row b - outputs
-// of w1 -> out1 (each row the chain of qsa_prefetch8_q8_row).
-__global__ __launch_bounds__(32)
-void linear_prefetch8_q8_qsa_input_pair_kernel(
-    const std::uint16_t* input, const void* weights0, const void* weights1,
-    std::uint32_t input_width, std::uint32_t outputs, float* output0, float* output1) {
-    const auto block = static_cast<std::uint32_t>(blockIdx.x);
-    if (block >= 2U * outputs) return;
-    if (block < outputs) qsa_prefetch8_q8_row(input, weights0, input_width, block, output0);
-    else qsa_prefetch8_q8_row(input, weights1, input_width, block - outputs, output1);
-}
+// Row trait of the shared two-matrix rows kernel (core/hip_rows_pair.hpp) for the k and v projections in one
+// launch: each row the chain of qsa_prefetch8_q8_row.
+struct QsaPrefetch8Q8Row {
+    const std::uint16_t* input;
+    std::uint32_t input_width;
+    __device__ __forceinline__ void operator()(const void* weights, std::uint32_t row, float* output) const {
+        qsa_prefetch8_q8_row(input, weights, input_width, row, output);
+    }
+};
 
 // BF16 rows of the QSA indexer (index_q rows0, then index_k rows1; one launch). Per output the chain of
 // core::gemv_tree::rows_kernel<LinearToFloat<bf16>> at 256 threads: leaf t = 8 * lane + local sums features
@@ -884,15 +883,14 @@ __device__ __forceinline__ void qsa_index_bf16_row(
     }
 }
 
-__global__ __launch_bounds__(32)
-void qsa_index_bf16_pair_kernel(
-    const std::uint16_t* input, const std::uint16_t* weights0, const std::uint16_t* weights1,
-    std::uint32_t input_width, std::uint32_t rows0, std::uint32_t rows1, float* output0, float* output1) {
-    const auto block = static_cast<std::uint32_t>(blockIdx.x);
-    if (block >= rows0 + rows1) return;
-    if (block < rows0) qsa_index_bf16_row(input, weights0, input_width, block, output0);
-    else qsa_index_bf16_row(input, weights1, input_width, block - rows0, output1);
-}
+// Row trait of the shared two-matrix rows kernel for index_q (rows0) then index_k (rows1) in one launch.
+struct QsaIndexBf16Row {
+    const std::uint16_t* input;
+    std::uint32_t input_width;
+    __device__ __forceinline__ void operator()(const std::uint16_t* weights, std::uint32_t row, float* output) const {
+        qsa_index_bf16_row(input, weights, input_width, row, output);
+    }
+};
 
 template <WeightKind Kind>
 struct LinearFloatToBf16 {
@@ -2581,10 +2579,11 @@ void launch_qsa_kv_pair(
             !q6p::single_row_copy(reinterpret_cast<const void*>(t.runtime->address), input_width, output_width);
     };
     if (enabled && prefetch && plain(tk) && plain(tv) && aligned(tk) && aligned(tv) && output_width != 0) {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, linear_prefetch8_q8_qsa_input_pair_kernel, dim3(2U * output_width), dim3(32), 0,
-            hip_execution_stream(), reinterpret_cast<const std::uint16_t*>(input.address),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::rows_pair::kernel<32U, QsaPrefetch8Q8Row, void, float>),
+            dim3(2U * output_width), dim3(32), 0, hip_execution_stream(),
+            QsaPrefetch8Q8Row{reinterpret_cast<const std::uint16_t*>(input.address), input_width},
             reinterpret_cast<const void*>(tk.runtime->address), reinterpret_cast<const void*>(tv.runtime->address),
-            input_width, output_width, out_k, out_v);
+            output_width, output_width, out_k, out_v);
         check_hip(hipGetLastError(), "HIP indexed-attention paired prefetch8 Q8 k/v projection launch");
         if (stats) stats->dispatched_projections.fetch_add(2, std::memory_order_relaxed);
         return;
@@ -2606,10 +2605,12 @@ void launch_qsa_index_pair(
     };
     if (enabled && input_width % 8U == 0 && input.address % 16U == 0 && rows_q != 0 && rows_k != 0 &&
         ok(tq, rows_q) && ok(tk, rows_k)) {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, qsa_index_bf16_pair_kernel, dim3(rows_q + rows_k), dim3(32), 0,
-            hip_execution_stream(), reinterpret_cast<const std::uint16_t*>(input.address),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
+            HIP_KERNEL_NAME(core::rows_pair::kernel<32U, QsaIndexBf16Row, std::uint16_t, float>),
+            dim3(rows_q + rows_k), dim3(32), 0, hip_execution_stream(),
+            QsaIndexBf16Row{reinterpret_cast<const std::uint16_t*>(input.address), input_width},
             reinterpret_cast<const std::uint16_t*>(tq.runtime->address),
-            reinterpret_cast<const std::uint16_t*>(tk.runtime->address), input_width, rows_q, rows_k, out_q, out_k);
+            reinterpret_cast<const std::uint16_t*>(tk.runtime->address), rows_q, rows_k, out_q, out_k);
         check_hip(hipGetLastError(), "HIP indexed-attention paired BF16 indexer projection launch");
         return;
     }

@@ -1182,22 +1182,9 @@ void recurrent_step_kernel(
 #include "ops/recur/gated_delta_step_body.inc"
 }
 
-// Trait `wave` of the same F9 step (ops/recur/gated_delta_lane_tree.hpp): same launch and operands, FP32 state, both key
+// Trait `wave` of the same F9 step: the shared recurrence owner's kernel (ops/recur/gated_delta_step.hpp,
+// gated_delta_lane_tree.hpp), FP32 state with the scalar gate: same launch and operands as the block form, both key
 // trees in registers plus a residue butterfly instead of the LDS tree and its barriers; bitwise the block form.
-__global__ __launch_bounds__(kRecurrentThreads)
-void recurrent_step_wave_kernel(
-    const float* qkv,
-    const float* beta,
-    const float* gate,
-    float* state_raw,
-    float* core,
-    std::uint32_t key_heads,
-    std::uint32_t value_heads,
-    std::uint32_t head_dim, std::uint32_t* graph_status) {
-    constexpr RecurrentStateType S = RecurrentStateType::f32;
-    const ops::recur::ScalarGate policy{};
-#include "ops/recur/gated_delta_step_wave_body.inc"
-}
 
 // One-row decode step kernel: the wave trait when it applies (FP32 state, head_dim == kRecurrentThreads) and is not
 // selected (qpf2k::gdn_step_wave_enabled: STRIX_GDN_STEP_WAVE, code default, baseline masters), else the block form.
@@ -1212,7 +1199,7 @@ bool gdn_step_wave(std::uint32_t head_dim) {
 }
 template <RecurrentStateType S>
 const void* gdn_step_symbol(std::uint32_t head_dim) {
-    return gdn_step_wave<S>(head_dim) ? reinterpret_cast<const void*>(recurrent_step_wave_kernel)
+    return gdn_step_wave<S>(head_dim) ? reinterpret_cast<const void*>(&ops::recur::gated_delta_step_wave_kernel<RecurrentStateType::f32, ops::recur::ScalarGate>)
                                       : reinterpret_cast<const void*>(recurrent_step_kernel<S>);
 }
 
@@ -3444,9 +3431,9 @@ void emit_gdn_sequence(const PreparedGdnLaunch& prepared, const HipGdnLauncherCo
         record_gdn_kernel(target.ledger, gdn_step_symbol<S>(head_dim),
             dim3(value_heads * tiles), dim3(kRecurrentThreads));
         if (gdn_step_wave<S>(head_dim))
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, recurrent_step_wave_kernel, dim3(value_heads * tiles), dim3(kRecurrentThreads), 0,
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(ops::recur::gated_delta_step_wave_kernel<RecurrentStateType::f32, ops::recur::ScalarGate>), dim3(value_heads * tiles), dim3(kRecurrentThreads), 0,
                 target.stream, workspace.qkv, workspace.beta, workspace.gate, reinterpret_cast<float*>(matrix_state.address),
-                workspace.core, key_heads, value_heads, head_dim, target.graph_status);
+                workspace.core, key_heads, value_heads, head_dim, target.graph_status, ops::recur::ScalarGate{});
         else
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
             recurrent_step_kernel<S>,

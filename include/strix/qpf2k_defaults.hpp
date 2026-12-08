@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/engine_profile.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/gsq_a8_groups.hpp"
 #include "strix/model_manifest.hpp"
 #include "strix/levers.hpp"
@@ -92,7 +93,7 @@ inline const char* long_context_item_suppression(const char* name, bool gsq = gs
     if (baseline) return "baseline";
     if (gsq) return "gsq";
     if (const char* d = ::strix::levers::raw("STRIX_QPF2K_DEFAULTS"); d && d[0] == '0') return "STRIX_QPF2K_DEFAULTS=0";
-    if (const char* v = std::getenv(name); v && v[0] == '0') return "explicit-off";
+    if (const char* v = strix::envcfg::lookup_unrecorded(name); v && v[0] == '0') return "explicit-off";
     return nullptr;
 }
 inline bool long_context_item_enabled(const char* name, bool gsq = gsq_model) noexcept {
@@ -111,7 +112,7 @@ inline const char* decode_fuse_suppression(Get get, bool base, bool gsq) noexcep
     return nullptr;
 }
 inline bool decode_fuse_enabled() noexcept {
-    const char* why = decode_fuse_suppression([](const char* name) { return std::getenv(name); }, baseline, gsq_model);
+    const char* why = decode_fuse_suppression([](const char* name) { return strix::envcfg::lookup_unrecorded(name); }, baseline, gsq_model);
     // All-on record: the first suppression of the process is reported once.
     if (why != nullptr) {
         static const bool noted = [why] {
@@ -138,7 +139,7 @@ inline const char* gdn_step_wave_suppression(Get get, bool base, bool code_defau
     return code_default ? nullptr : "code-default-off";
 }
 inline bool gdn_step_wave_enabled() noexcept {
-    const char* why = gdn_step_wave_suppression([](const char* name) { return std::getenv(name); }, baseline);
+    const char* why = gdn_step_wave_suppression([](const char* name) { return strix::envcfg::lookup_unrecorded(name); }, baseline);
     if (why != nullptr && std::string_view(why) != "code-default-off") {
         static const bool noted = [why] {
             strix::profile::all_on::engaged("STRIX_GDN_STEP_WAVE", false, why, std::cerr);

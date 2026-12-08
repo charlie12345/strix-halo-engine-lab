@@ -195,7 +195,6 @@ raw-getenv include/strix/pair/link.hpp 2
 raw-getenv include/strix/pair/link_flags.hpp 2
 raw-getenv include/strix/ple_gap_witness.hpp 1
 raw-getenv include/strix/prefill_identity.hpp 1
-raw-getenv include/strix/qpf2k_defaults.hpp 2
 raw-getenv include/strix/qwen_allon.hpp 2
 raw-getenv include/strix/turbo.hpp 1
 raw-getenv include/strix/unbuffered_file.hpp 1

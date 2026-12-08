@@ -273,6 +273,9 @@ int main() try {
         !qsa_shape::prefill_eight_heads(fn.attention_heads, fn.kv_heads, fn.head_dim) &&
         !qsa_shape::prefill_eight_heads(17U, 2U, q4.head_dim) &&
         !qsa_shape::prefill_eight_heads(16U, 0U, q4.head_dim), "eight-head QSA geometry admission");
+    expect(qsa_shape::prefill_eight_heads_kv_admitted(false, false) && qsa_shape::prefill_eight_heads_kv_admitted(false, true) &&
+        !qsa_shape::prefill_eight_heads_kv_admitted(true, false) && qsa_shape::prefill_eight_heads_kv_admitted(true, true),
+        "eight-head QSA over int8 KV only with its own lever");
     expect(q4.validate().empty(), "qwen4 contract validates");
 
     {

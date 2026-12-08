@@ -1608,6 +1608,7 @@
 {"STRIX_QSA_DECODE_POOL_CHECK", "flag", "off", "diagnostic", "docs/optimizations.json"},
 {"STRIX_QSA_DECODE_SCORE_TILE", "flag", "off", "unclassified", ""},
 {"STRIX_QSA_DECODE_SPLIT_K", "text", "site", "profile", "docs/optimizations.json"},
+{"STRIX_QSA_EIGHT_HEADS_INT8", "flag", "off", "unclassified", ""},
 {"STRIX_QSA_FAST_INT8", "flag", "off", "unclassified", ""},
 {"STRIX_QSA_FAST_KV_PAIR", "flag", "off", "exact", "docs/engine/optimization-table.md"},
 {"STRIX_QSA_FAST_SPLITS", "text", "site", "unclassified", "docs/reference/qwen-yarn-host-table.md"},

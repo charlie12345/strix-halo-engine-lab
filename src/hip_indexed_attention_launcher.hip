@@ -6850,7 +6850,7 @@ bool launch_qsa_fast_prefill(const QsaKnownRows<Rows>& prepared, const PreparedI
     // kernels read them), so deferred selections are launched first.
     const auto need_selections = [&] { qpf2k_select_flush(stream); };
     if (a.head_dim != qsa_fast::kDim || !a.kv_heads || a.attention_heads % a.kv_heads) { need_selections(); return false; }
-    if (eight_heads && (Int8 || !qsa_shape::prefill_eight_heads(a.attention_heads, a.kv_heads, a.head_dim))) {
+    if (eight_heads && (!qsa_shape::prefill_eight_heads_kv_admitted(Int8, qsa_eight_heads_int8_enabled()) || !qsa_shape::prefill_eight_heads(a.attention_heads, a.kv_heads, a.head_dim))) {
         need_selections();
         return false;
     }
@@ -6937,7 +6937,7 @@ bool launch_qsa_fast_prefill(const QsaKnownRows<Rows>& prepared, const PreparedI
             EightRow::admitted(eight_heads, ordered_batch, forced_splits, cap) &&
             run.template operator()<EightRow::rows, EightRow::wave_groups>()) return true;
     }
-    if constexpr (!Int8) if (eight_heads) return run.template operator()<4U, 2U>();
+    if (eight_heads) return run.template operator()<4U, 2U>(); // Int8 only past the admission above
     if (tile == 16U) return run.template operator()<16U, 12U>();
     if (tile == 8U) return run.template operator()<8U, 6U>();
     return run.template operator()<4U, 3U>();

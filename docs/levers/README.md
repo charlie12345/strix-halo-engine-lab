@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1962. Undocumented: 946. Unreferenced candidates: 201.
+Switches: 1963. Undocumented: 947. Unreferenced candidates: 201.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1837,6 +1837,7 @@ Removal candidates, not proven dead.
 | `STRIX_QSA_DECODE_POOL_CHECK` | flag | off | diagnostic | `docs/optimizations.json` |
 | `STRIX_QSA_DECODE_SCORE_TILE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_DECODE_SPLIT_K` | text | site | profile | `docs/optimizations.json` |
+| `STRIX_QSA_EIGHT_HEADS_INT8` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_FAST_INT8` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_FAST_KV_PAIR` | flag | off | exact | `docs/engine/optimization-table.md` |
 | `STRIX_QSA_FAST_SPLITS` | text | site | unclassified | `docs/reference/qwen-yarn-host-table.md` |

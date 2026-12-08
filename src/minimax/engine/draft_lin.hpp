@@ -13,7 +13,7 @@
 #include "mm_common.hpp"
 #include "minimax/moe/mmx_moe.hpp"
 
-#include <strix_trellis.h>
+#include "strix/core/trellis_sdk.hpp"
 
 #include <hip/hip_runtime.h>
 

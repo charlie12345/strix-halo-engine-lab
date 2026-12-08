@@ -18,7 +18,7 @@
 #include "glm/attn/glm_attn_tierb.hpp"
 #include "glm/kernels/glm_tier_a.hpp"
 
-#include <strix_trellis.h>
+#include "strix/core/trellis_sdk.hpp"
 
 #include <hip/hip_runtime.h>
 

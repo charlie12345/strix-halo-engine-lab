@@ -14,7 +14,7 @@
 #include "strix/ds41_packed.hpp"
 #include "strix/hip_ds41_formats.hpp"
 #include "strix/hip_ds41_layer.hpp"
-#include "strix_trellis.h"
+#include "strix/core/trellis_sdk.hpp"
 
 #include <hip/hip_runtime.h>
 

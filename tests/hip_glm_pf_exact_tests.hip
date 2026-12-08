@@ -1,5 +1,5 @@
 // Exact tiled DOT2 gate against the linked rows=1 library, plus reuse timing.
-#include "strix_trellis.h"
+#include "strix/core/trellis_sdk.hpp"
 #include "glm/prefill/glm_pf_exact.hpp"
 #include <algorithm>
 #include <cstdlib>

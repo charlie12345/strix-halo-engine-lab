@@ -67,7 +67,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/route_receipt.hpp"
 
-#include <strix_trellis.h>
+#include "strix/core/trellis_sdk.hpp"
 
 #include <algorithm>
 #include <array>

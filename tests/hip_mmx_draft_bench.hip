@@ -18,7 +18,7 @@
 #include "minimax/engine/mm_common.hpp"
 #include "minimax/dspark/hip_minimax_dspark.hpp"
 
-#include <strix_trellis.h>
+#include "strix/core/trellis_sdk.hpp"
 
 #include <hip/hip_runtime.h>
 #include "strix/levers.hpp"

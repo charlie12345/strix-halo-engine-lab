@@ -5,7 +5,7 @@
 // (two passes bitwise equal). Reports ms per chunk and effective TOPS (25.17 MFLOP per routed row-expert).
 // usage: hip_glm_pf_moe_bench [streams]
 #include "glm/kernels/glm_tier_a.hpp"
-#include "strix_trellis.h"
+#include "strix/core/trellis_sdk.hpp"
 
 #include <hip/hip_runtime.h>
 

@@ -21,7 +21,7 @@
 #include "glm/common/glm_math.hpp"
 #include "glm/kernels/glm_tier_a.hpp"
 #include "glm/moe/glm_moe.hpp"
-#include "strix_trellis.h"
+#include "strix/core/trellis_sdk.hpp"
 
 #include <algorithm>
 #include <cmath>

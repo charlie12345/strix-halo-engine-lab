@@ -143,6 +143,13 @@ class RequestWindow(unittest.TestCase):
                     self.assertFalse(rec[key], (options, scope, key))
                 self.assertTrue(any(reason in r for r in rec["invalid_reasons"]))
 
+    def test_profile_resolver_declines_are_not_failures(self):
+        line = 'profile {"profile":"fast","declined":[{"lever":"decode_sp4","requested":"1","effective":"0"}]}'
+        rec = self.run_arm(extra=full_mode_args()[:-2] + ["--scope", "prefill"], stderr_text=line)
+        self.assertFalse(any("stderr /" in r for r in rec["invalid_reasons"]), rec["invalid_reasons"])
+        rec = self.run_arm(extra=full_mode_args()[:-2] + ["--scope", "prefill"], stderr_text="prefill route declined")
+        self.assertTrue(any("stderr /" in r for r in rec["invalid_reasons"]), rec["invalid_reasons"])
+
     def test_non_strict_klog_remains_a_warning(self):
         rec = self.run_arm(klog="amdgpu reset\n")
         self.assertTrue(all(rec[key] for key in ("valid", "valid_prefill", "valid_decode", "valid_request")))

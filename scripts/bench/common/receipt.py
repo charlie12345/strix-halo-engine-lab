@@ -38,7 +38,9 @@ import sys
 
 KIT_EVICT_PAD_S = 0.25  # retain the sample preceding the window, including boundary uncertainty
 DEFAULT_PREFILL = [r"prefill-handoff-seconds=([\d.]+)@s", r"prefill-wall-ms=([\d.]+)"]
-DEFAULT_REJECT = [r"what\(\)", r"\btimed out\b", r"^(?!.*cache policy).*\bdeclined\b"]
+# A decline line fails the run, except the profile resolver's own records (the "profile {...}" JSON line with its
+# "declined" list and strix-decline/v1 lines): a lever the tier does not admit is reported there by design.
+DEFAULT_REJECT = [r"what\(\)", r"\btimed out\b", r"^(?!.*cache policy)(?!profile \{)(?!strix-decline/v1 ).*\bdeclined\b"]
 # Producer formats; timing, row counts and agreement evidence share the same matched rows.
 FAMILY_PREFILL = {
     "ds41": r"^ttft run (?P<key>\d+): (?P<tokens>\d+) rows, wall (?P<ms>[\d.]+) ms .*logits_fnv (?P<logits>[0-9a-f]{16})$",

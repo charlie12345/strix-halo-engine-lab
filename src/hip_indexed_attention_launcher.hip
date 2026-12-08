@@ -771,22 +771,18 @@ void linear_virtual256_q8_qsa_input_kernel(
     }
 }
 
-// Distinct opt-in load organization; existing virtual and legacy kernels
-// remain unchanged. Actual ISA, not these arrays, qualifies load batching.
-__global__ __launch_bounds__(32)
-void linear_prefetch8_q8_qsa_input_kernel(
-    const std::uint16_t* input, const void* weights,
-    std::uint32_t input_width, std::uint32_t output_width, float* output) {
-    const auto row = static_cast<std::uint32_t>(blockIdx.x);
-    if (row >= output_width) return;
+// One output row of the prefetch8 Q8 QSA input projection (virtual leaf 8 * lane + local, chunk stride 256,
+// DPP tree 16..1 then local 4,2,1, legacy operand order). The single kernel and the k+v pair kernel both run it.
+// The prelaunch Q8 width%32 gate proves all eight leaves of a lane are valid together and stay inside one block.
+__device__ __forceinline__ void qsa_prefetch8_q8_row(
+    const std::uint16_t* input, const void* weights, std::uint32_t input_width,
+    std::uint32_t row, float* output) {
     const auto lane = static_cast<std::uint32_t>(threadIdx.x);
     float partial[8]{};
     const auto* blocks = static_cast<const Q8Block*>(weights) +
         static_cast<std::uint64_t>(row) * (input_width / 32U);
     for (std::uint64_t chunk = 0; chunk < input_width; chunk += 256U) {
         const auto base = chunk + 8U * lane;
-        // The prelaunch Q8 width%32 gate proves all eight leaves are valid
-        // together and remain inside one block. No tail load is speculative.
         if (base < input_width) {
             const auto feature = static_cast<std::uint32_t>(base);
             const auto& block = blocks[feature / 32U];
@@ -819,6 +815,83 @@ void linear_prefetch8_q8_qsa_input_kernel(
         partial[0] = qsa_input_legacy_tree_add(partial[0], partial[1]);
         output[row] = round_bf16(partial[0]);
     }
+}
+
+// Distinct opt-in load organization; existing virtual and legacy kernels
+// remain unchanged. Actual ISA, not these arrays, qualifies load batching.
+__global__ __launch_bounds__(32)
+void linear_prefetch8_q8_qsa_input_kernel(
+    const std::uint16_t* input, const void* weights,
+    std::uint32_t input_width, std::uint32_t output_width, float* output) {
+    const auto row = static_cast<std::uint32_t>(blockIdx.x);
+    if (row >= output_width) return;
+    qsa_prefetch8_q8_row(input, weights, input_width, row, output);
+}
+
+// k and v projections in one launch: CTA b < outputs is row b of w0 -> out0, otherwise row b - outputs
+// of w1 -> out1 (each row the chain of qsa_prefetch8_q8_row).
+__global__ __launch_bounds__(32)
+void linear_prefetch8_q8_qsa_input_pair_kernel(
+    const std::uint16_t* input, const void* weights0, const void* weights1,
+    std::uint32_t input_width, std::uint32_t outputs, float* output0, float* output1) {
+    const auto block = static_cast<std::uint32_t>(blockIdx.x);
+    if (block >= 2U * outputs) return;
+    if (block < outputs) qsa_prefetch8_q8_row(input, weights0, input_width, block, output0);
+    else qsa_prefetch8_q8_row(input, weights1, input_width, block - outputs, output1);
+}
+
+// BF16 rows of the QSA indexer (index_q rows0, then index_k rows1; one launch). Per output the chain of
+// core::gemv_tree::rows_kernel<LinearToFloat<bf16>> at 256 threads: leaf t = 8 * lane + local sums features
+// t, t + 256, ... as sum = sum + act * weight from +0; the 256-leaf LDS tree (strides 128..1) is the
+// DPP/local tree above. 16-byte weight and activation loads only change how the leaves are fetched.
+// Requires width % 8 == 0 and 16-byte aligned input and weights.
+__device__ __forceinline__ void qsa_index_bf16_row(
+    const std::uint16_t* input, const std::uint16_t* weights, std::uint32_t input_width,
+    std::uint32_t row, float* output) {
+    const auto lane = static_cast<std::uint32_t>(threadIdx.x);
+    float partial[8]{};
+    const auto* row_weights = weights + static_cast<std::uint64_t>(row) * input_width;
+    for (std::uint32_t feature = 8U * lane; feature < input_width; feature += 256U) {
+        const uint4 w = *reinterpret_cast<const uint4*>(row_weights + feature);
+        const uint4 a = *reinterpret_cast<const uint4*>(input + feature);
+        const std::uint32_t ww[4] = {w.x, w.y, w.z, w.w};
+        const std::uint32_t aa[4] = {a.x, a.y, a.z, a.w};
+#pragma unroll
+        for (unsigned pair = 0; pair < 4; ++pair) {
+#pragma unroll
+            for (unsigned half = 0; half < 2; ++half) {
+                const unsigned shift = 16U * half;
+                partial[2U * pair + half] +=
+                    bf16_to_float(static_cast<std::uint16_t>((aa[pair] >> shift) & 0xFFFFU)) *
+                    bf16_to_float(static_cast<std::uint16_t>((ww[pair] >> shift) & 0xFFFFU));
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned distance = 16; distance > 0; distance /= 2) {
+#pragma unroll
+        for (unsigned local = 0; local < 8; ++local) {
+            const auto partner = strix::qwen_dpp::down_tree32(partial[local], distance);
+            if (lane < distance) partial[local] = qsa_input_legacy_tree_add(partial[local], partner);
+        }
+    }
+    if (lane == 0) {
+        partial[0] = qsa_input_legacy_tree_add(partial[0], partial[4]); partial[1] = qsa_input_legacy_tree_add(partial[1], partial[5]);
+        partial[2] = qsa_input_legacy_tree_add(partial[2], partial[6]); partial[3] = qsa_input_legacy_tree_add(partial[3], partial[7]);
+        partial[0] = qsa_input_legacy_tree_add(partial[0], partial[2]); partial[1] = qsa_input_legacy_tree_add(partial[1], partial[3]);
+        partial[0] = qsa_input_legacy_tree_add(partial[0], partial[1]);
+        output[row] = round_bf16(partial[0]);
+    }
+}
+
+__global__ __launch_bounds__(32)
+void qsa_index_bf16_pair_kernel(
+    const std::uint16_t* input, const std::uint16_t* weights0, const std::uint16_t* weights1,
+    std::uint32_t input_width, std::uint32_t rows0, std::uint32_t rows1, float* output0, float* output1) {
+    const auto block = static_cast<std::uint32_t>(blockIdx.x);
+    if (block >= rows0 + rows1) return;
+    if (block < rows0) qsa_index_bf16_row(input, weights0, input_width, block, output0);
+    else qsa_index_bf16_row(input, weights1, input_width, block - rows0, output1);
 }
 
 template <WeightKind Kind>
@@ -2491,6 +2564,59 @@ void launch_linear_to_float(
         "unreachable indexed projection kind");
 }
 
+// k + v decode projections in one launch (same per-output chain as two linear_prefetch8_q8_qsa_input
+// launches). Falls back to two launches when any admission condition fails or
+// STRIX_QSA_KV_PAIR=0 (restores the incumbent two-launch form).
+void launch_qsa_kv_pair(
+    const TensorPair& tk, const TensorPair& tv, const ExecutionBufferAddress& input,
+    std::uint32_t input_width, std::uint32_t output_width, float* out_k, float* out_v,
+    bool prefetch, qsa_input_prefetch::RuntimeDispatchStats* stats) {
+    static const bool enabled = strix::envcfg::flag("STRIX_QSA_KV_PAIR", true);
+    const auto aligned = [&](const TensorPair& t) {
+        return t.runtime->address % 16U == 0 && t.manifest->absolute_offset % 16U == 0 &&
+            t.runtime->bytes >= qsa_input_prefetch::required_weight_bytes(input_width, output_width);
+    };
+    const auto plain = [&](const TensorPair& t) {
+        return qsa_input_prefetch::eligible(*t.manifest) &&
+            !q6p::single_row_copy(reinterpret_cast<const void*>(t.runtime->address), input_width, output_width);
+    };
+    if (enabled && prefetch && plain(tk) && plain(tv) && aligned(tk) && aligned(tv) && output_width != 0) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, linear_prefetch8_q8_qsa_input_pair_kernel, dim3(2U * output_width), dim3(32), 0,
+            hip_execution_stream(), reinterpret_cast<const std::uint16_t*>(input.address),
+            reinterpret_cast<const void*>(tk.runtime->address), reinterpret_cast<const void*>(tv.runtime->address),
+            input_width, output_width, out_k, out_v);
+        check_hip(hipGetLastError(), "HIP indexed-attention paired prefetch8 Q8 k/v projection launch");
+        if (stats) stats->dispatched_projections.fetch_add(2, std::memory_order_relaxed);
+        return;
+    }
+    launch_linear_to_float(tk, input, input_width, output_width, out_k, prefetch, stats);
+    launch_linear_to_float(tv, input, input_width, output_width, out_v, prefetch, stats);
+}
+
+// index_q + index_k BF16 projections in one launch with 16-byte loads (bitwise the gemv_tree rows
+// kernel chain). STRIX_QSA_INDEX_PAIR=0 restores the two rows_kernel launches.
+void launch_qsa_index_pair(
+    const TensorPair& tq, const TensorPair& tk, const ExecutionBufferAddress& input,
+    std::uint32_t input_width, std::uint32_t rows_q, std::uint32_t rows_k, float* out_q, float* out_k,
+    bool prefetch, qsa_input_prefetch::RuntimeDispatchStats* stats) {
+    static const bool enabled = strix::envcfg::flag("STRIX_QSA_INDEX_PAIR", true);
+    const auto ok = [&](const TensorPair& t, std::uint32_t rows) {
+        return weight_kind(t.manifest->ggml_type) == WeightKind::bf16 && t.runtime->address % 16U == 0 &&
+            t.runtime->bytes >= static_cast<std::uint64_t>(rows) * input_width * 2U;
+    };
+    if (enabled && input_width % 8U == 0 && input.address % 16U == 0 && rows_q != 0 && rows_k != 0 &&
+        ok(tq, rows_q) && ok(tk, rows_k)) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, qsa_index_bf16_pair_kernel, dim3(rows_q + rows_k), dim3(32), 0,
+            hip_execution_stream(), reinterpret_cast<const std::uint16_t*>(input.address),
+            reinterpret_cast<const std::uint16_t*>(tq.runtime->address),
+            reinterpret_cast<const std::uint16_t*>(tk.runtime->address), input_width, rows_q, rows_k, out_q, out_k);
+        check_hip(hipGetLastError(), "HIP indexed-attention paired BF16 indexer projection launch");
+        return;
+    }
+    launch_linear_to_float(tq, input, input_width, rows_q, out_q, prefetch, stats);
+    launch_linear_to_float(tk, input, input_width, rows_k, out_k, prefetch, stats);
+}
+
 template <WeightKind Kind>
 void launch_linear_float_to_bf16_typed(
     const float* input,
@@ -3497,6 +3623,10 @@ void launch_indexed_attention(const ExecutionDispatchContext& context, void* use
 
     // Indexer projections. Outputs are rounded to BF16 values represented in
     // FP32 workspace so subsequent FP32 normalization starts from model dtype.
+    if (!skip_index_q && keep(tensors.index_q) && keep(tensors.index_k)) launch_qsa_index_pair(
+        tensors.index_q, tensors.index_k, input, hidden, index_q_width, index_dim,
+        workspace.index_query, workspace.current_index_key, config.prefetch_q8_input, config.prefetch_stats.get());
+    else {
     if (!skip_index_q && keep(tensors.index_q)) launch_linear_to_float(
         tensors.index_q,
         input,
@@ -3509,6 +3639,7 @@ void launch_indexed_attention(const ExecutionDispatchContext& context, void* use
         hidden,
         index_dim,
         workspace.current_index_key, config.prefetch_q8_input, config.prefetch_stats.get());
+    }
 
     if (!skip_index_q) launch_norm_rope(
         workspace.index_query,
@@ -3627,6 +3758,10 @@ void launch_indexed_attention(const ExecutionDispatchContext& context, void* use
         hidden,
         q_gate_width,
         workspace.q_gate, config.prefetch_q8_input, config.prefetch_stats.get());
+    if (keep(tensors.k) && keep(tensors.v)) launch_qsa_kv_pair(
+        tensors.k, tensors.v, input, hidden, kv_width,
+        workspace.current_k, workspace.current_v, config.prefetch_q8_input, config.prefetch_stats.get());
+    else {
     if (keep(tensors.k)) launch_linear_to_float(
         tensors.k,
         input,
@@ -3639,6 +3774,7 @@ void launch_indexed_attention(const ExecutionDispatchContext& context, void* use
         hidden,
         kv_width,
         workspace.current_v, config.prefetch_q8_input, config.prefetch_stats.get());
+    }
 
     launch_norm_rope(
         workspace.q_gate,

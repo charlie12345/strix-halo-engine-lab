@@ -18,6 +18,7 @@
 #include "strix/spec/lane/lane_speculation.hpp"
 #include "strix/serve/proposal_depth.hpp"
 #include "strix/serve/tail_round_depth.hpp"
+#include "strix/serve/round_class_price.hpp"
 #include "strix/serve/resident_lane_pool.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/session/staged_commit_counters.hpp"
@@ -773,6 +774,9 @@ struct CohortDecoder::StepScratch {
     std::vector<std::uint32_t> rooms, bounded_rooms;       // each decoding lane's draft room this round
     std::vector<ProposalDepthLane> proposal_depth_lanes;
     ProposalDepthPlanner proposal_depth;
+    // Post-draft priced rounds: the depth class drafted, priced before the drafter (round_class_price.hpp).
+    RoundClassPrices class_prices;
+    std::vector<RoundClassLane> class_lanes;
     // Tail rounds of the fixed served depth (tail_round_depth.hpp): live walls by (width, pass rows), the
     // round's startup quotes and lane views.
     TailRoundPrices tail_prices;
@@ -5238,6 +5242,35 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         (wide_round || std::ranges::all_of(run, [](const Lane* lane) { return !lane->sampler || lane->sampler->coupled(); }));
     const bool dynamic_depth = dynamic_depth_available && !priced_depth && !startup_policy && !startup_trial &&
         !fixed_serve;
+    // A round that buys its verify rows after drafting (none of the pricers above own its depth) drafts only the
+    // depth class priced here from the lanes' accepted prefixes and measured round walls, and verifies every drafted
+    // row: no draft is computed to be dropped, no lane window pays a larger owner for a partial depth
+    // (round_class_price.hpp). Pure greedy decode rounds with a choice of depth only; off: STRIX_SERVE_ROUND_CLASS_PRICE=0.
+    std::optional<RoundClassPrices::Choice> class_choice;
+    std::size_t class_band = 0U;
+    const bool post_draft_priced = !dynamic_depth && !adaptive && !full_round_price && !fixed_serve && !wide_round &&
+        !uniform && !startup_trial && !startup_policy && !price_mixed && !schedule && !bound_depth && fixed_k == 0U &&
+        spec::draft::forced_fixed_depth() == 0U;
+    const bool pure_greedy_decode = drafts_on_device && !block_offers && !co_forward && !any_ride && riders.empty() &&
+        prompt_rows == 0U && !windows_waiting && std::ranges::all_of(run, [](const Lane* lane) {
+            return !lane->sampler && !lane->request.selection && !lane->drafter;
+        });
+    if (config_.round_class_price && round_class_price_enabled() && !config_.exact_schedule && post_draft_priced &&
+        pure_greedy_decode && n >= 2U && draft_cap >= 2U && *std::ranges::max_element(rooms) >= 2U) {
+        auto& lanes = round.class_lanes;
+        lanes.clear();
+        std::uint64_t context = 0U;
+        for (std::size_t k = 0; k < n; ++k) {
+            lanes.push_back({run[k]->tried, run[k]->kept, rooms[k]});
+            context = std::max(context, run[k]->position);
+        }
+        class_band = spec::context_bin(context);
+        class_choice = round.class_prices.choose(width, class_band, lanes, config_.accept_prior,
+                                                 std::max(1.0, config_.accept_weight));
+        for (auto& room : rooms) room = std::min(room, class_choice->depth);
+        draft_cap = std::min(draft_cap, class_choice->depth);
+        lane_cost_reason = class_choice->reason;
+    }
     const auto base_row_cost = fitted_cost(sums_, config_, width);
     auto row_cost = base_row_cost;
     if (schedule && schedule->mixed_cost) row_cost = *schedule->mixed_cost;
@@ -5509,7 +5542,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         demands[k].remaining_tokens = static_cast<std::uint32_t>(left);
         demands[k].min_rows = 1;
         demands[k].max_rows = 1U + static_cast<std::uint32_t>(drafts.size());
-        if (bound_depth || adaptive || dynamic_depth || startup_trial) demands[k].min_rows = demands[k].max_rows;
+        if (bound_depth || adaptive || dynamic_depth || startup_trial || class_choice)
+            demands[k].min_rows = demands[k].max_rows;
         demands[k].accept = accept;
         demands[k].waited_ms = l.waited_ms;
     }
@@ -5517,7 +5551,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     if (draft_capture) receipt.draft_ms = now_ms() - measured_draft_begin;
     draft_capture.reset();
     // Draft premium gate (RoundRegime::plain_ms / drafted_ms): on by default (CohortConfig::draft_premium).
-    if (!dynamic_depth && !price_mixed && regime != nullptr && config_.draft_premium && riders.empty()) {
+    if (!dynamic_depth && !class_choice && !price_mixed && regime != nullptr && config_.draft_premium && riders.empty()) {
         double extra = 0.0;
         bool any = false;
         for (std::size_t k = 0; k < n; ++k) {
@@ -5550,7 +5584,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const bool merge_windows = windows_to_merge && !resident_drafts && riders.empty();
     row_limits.rows_per_forward = verify_budget - prompt_windows_.reserve(merge_windows, verify_budget,
                                                                           static_cast<std::uint32_t>(n));
-    if (!adaptive && !dynamic_depth && config_.verify_first_device_draft && row_limits.rows_per_forward / 2U >= n) {
+    if (!adaptive && !dynamic_depth && !class_choice && config_.verify_first_device_draft &&
+        row_limits.rows_per_forward / 2U >= n) {
         for (std::size_t k = 0; k < n; ++k)
             if (round.decode[k].device_rows != 0U && demands[k].max_rows > 1U) demands[k].min_rows = 2U;
     }
@@ -6246,6 +6281,13 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const bool captured = riders.empty() && work.captures != 0U;
     const bool drafted = total_rows - window_round_rows > static_cast<std::uint32_t>(n);
     const double target_ms = std::max(0.0, decode_ms - proposal_ms);
+    if (class_choice) {
+        if (captured || window_step) {
+            if (class_choice->probe) round.class_prices.unprobe(width, class_band, class_choice->depth);
+        } else {
+            round.class_prices.observe(width, class_band, class_choice->depth, decode_ms);
+        }
+    }
     if (round.wide_verify.rows != 0U && n + spec_lanes >= 2U) {
         const auto* reason = spec_lanes != 0U ? "plain:split" :
             work.wide_result ? work.wide_result :

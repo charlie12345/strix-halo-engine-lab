@@ -554,6 +554,19 @@ static void check_priced_budget() {
     static_assert(cohort_priced_budget(16U, 12U) == 24U);
     require(cohort_draft_rows_for_width(8U, 8U, 8U) == 0U);  // the incumbent arm-B cap
     require(cohort_draft_rows_for_width(cohort_priced_budget(8U, 8U), 8U, 8U) == 1U);
+    // Under the decoder's round class price (FAST / TURBO) the budget is the joint rows: 3 drafts per lane up to C8 (the
+    // class price then picks 1 or 3 per round), one at C16 (unchanged); without it the step budget stays.
+    require(strix::cohort_priced_rows(false) == strix::cohort_priced_rows());
+    if (::strix::levers::raw("STRIX_COHORT_ROWS") == nullptr) {
+        require(strix::cohort_priced_rows(true) == strix::cohort_joint_rows());
+        if (strix::cohort_joint_rows() == 32U) {
+            for (std::uint32_t lanes = 2U; lanes <= 8U; ++lanes)
+                require(cohort_draft_rows_for_width(strix::cohort_round_budget(lanes, true), 8U, lanes) == 3U);
+            require(cohort_draft_rows_for_width(strix::cohort_round_budget(16U, true), 8U, 16U) == 1U);
+        }
+    } else {
+        require(strix::cohort_priced_rows(true) == strix::cohort_priced_rows());
+    }
     for (std::uint32_t lanes = 1U; lanes <= 8U; ++lanes) {
         require(cohort_priced_budget(16U, lanes) == 16U);  // default: the previous cap, unchanged
         require(cohort_draft_rows_for_width(cohort_priced_budget(8U, lanes), 8U, lanes) >= 1U);

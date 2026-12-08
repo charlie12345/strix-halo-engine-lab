@@ -1261,6 +1261,9 @@ struct CohortConfig {
     // Price each lane's proposal before asking its model drafter for work.
     // Applies to ragged greedy and position-coupled verify windows.
     bool dynamic_draft_depth = true;
+    // Rounds that buy verify rows after drafting draft only the depth class priced before the drafter
+    // (serve::RoundClassPrices); AND-ed with STRIX_SERVE_ROUND_CLASS_PRICE (serve::round_class_price_enabled).
+    bool round_class_price = true;
     // Let a native greedy round keep its proposal IDs on device even when
     // its lanes also have lookup indices. Those indices follow committed IDs
     // and can still supply proposals when the round declines resident input.

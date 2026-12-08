@@ -314,6 +314,7 @@ std::array<std::uint64_t, 2> run_proposal_depth(std::uint32_t lanes, bool dynami
     cfg.burst_admission = true;
     cfg.prompt_group.max_members = lanes;
     cfg.dynamic_draft_depth = dynamic;
+    cfg.round_class_price = false;  // the control drafts to the structural room (the pre-draft pricing under test is dynamic K)
     cfg.learn_cost = false;
     cfg.accept_prior = 0.9;
     cfg.prior = {32.0, 1.0, 0.0, 0.0};

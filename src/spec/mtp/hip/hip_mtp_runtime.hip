@@ -662,20 +662,23 @@ struct HipMtpRuntime::Impl {
             return;
         }
         const auto view=owner->view(HipMtpBuffer::wide_current);
-        const spec::MtpWindowGraphKey key{cs.depth,draft->stats().rows,next_source,owner->context_capacity(),
+        // The chain launchers bake context(next_source + k) positions: host scalars.
+        const spec::MtpWindowGraphKey key{cs.depth,draft->stats().rows,owner->context_capacity(),
             owner->physical_identity(),owner->plan().plan_identity,view.allocation_generation,
             {view.address,reinterpret_cast<std::uintptr_t>(draft->device_token(0)),
                 device_seed.packet?reinterpret_cast<std::uintptr_t>(device_seed.packet.get()):
                     reinterpret_cast<std::uintptr_t>(device_seed.input.get())},
-            device_seed.input?0U:checkpoint.pending,device_seed.expected.epoch};
+            spec::MtpWindowFrontierSource::host_scalars,0U,0U};
+        const spec::MtpWindowFrontier frontier{next_source,device_seed.input?0U:checkpoint.pending,
+            device_seed.expected.epoch};
         const auto stream=static_cast<hipStream_t>(owner->stream());
-        switch(fixed_graph.action(key)) {
+        switch(fixed_graph.action(key,frontier)) {
         case spec::MtpWindowGraphAction::replay:
             fixed_graph.launch(stream);
             cs.k=cs.depth;
             return;
         case spec::MtpWindowGraphAction::capture:
-            if(fixed_graph.record(key,stream,[&]{work(true);})) {
+            if(fixed_graph.record(key,frontier,stream,[&]{work(true);})) {
                 fixed_graph.launch(stream);
                 return;
             }

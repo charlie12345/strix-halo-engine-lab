@@ -644,28 +644,68 @@ void resident_window_schedule() {
         mtp_resident_window_fits(4U,{3U,4U,60U,64U,false}))
         throw std::runtime_error("resident target exceeded draft, budget, context or lineage limits");
 
-    const MtpWindowGraphKey key{4U,128U,60U,64U,17U,18U,2U,{31U,32U,33U,34U,35U},42U};
+    // Host-scalar programs: the decision equals the old whole-key rule (frontier included).
+    const MtpWindowGraphKey key{4U,128U,64U,17U,18U,2U,{31U,32U,33U,34U,35U},
+        MtpWindowFrontierSource::host_scalars,0U,0U};
+    const MtpWindowFrontier frontier{60U,7U,42U};
+    const MtpWindowGraphInstall installed{key,frontier};
     using Action=MtpWindowGraphAction;
-    if (mtp_window_graph_action(false,nullptr,key)!=Action::eager ||
-        mtp_window_graph_action(true,nullptr,key)!=Action::capture ||
-        mtp_window_graph_action(true,&key,key)!=Action::replay)
+    if (mtp_window_graph_action(false,nullptr,key,frontier)!=Action::eager ||
+        mtp_window_graph_action(true,nullptr,key,frontier)!=Action::capture ||
+        mtp_window_graph_action(true,&installed,key,frontier)!=Action::replay)
         throw std::runtime_error("MTP graph capture and replay selection differs");
     auto changed=key;
+    auto moved=frontier;
     const auto rejects_replay=[&] {
-        if (mtp_window_graph_action(true,&key,changed)!=Action::eager)
-            throw std::runtime_error("MTP graph reused an executable for a changed binding");
-        changed=key;
+        if (mtp_window_graph_action(true,&installed,changed,moved)!=Action::eager)
+            throw std::runtime_error("MTP graph reused an executable for a changed binding or frontier");
+        changed=key; moved=frontier;
     };
     ++changed.rows; rejects_replay();
-    ++changed.position; rejects_replay();
     ++changed.capacity; rejects_replay();
     ++changed.execution; rejects_replay();
     ++changed.kernel_plan; rejects_replay();
     ++changed.vocabulary_rows; rejects_replay();
     ++changed.allocation_generation; rejects_replay();
     ++changed.bindings[2]; rejects_replay();
-    ++changed.pending; rejects_replay();
-    ++changed.continuation_epoch; rejects_replay();
+    ++moved.position; rejects_replay();
+    ++moved.pending; rejects_replay();
+    ++moved.continuation_epoch; rejects_replay();
+    // A host-scalar key naming a packet is malformed: never captured.
+    changed.frontier_packet=64U; changed.frontier_packet_generation=1U;
+    if (mtp_window_graph_action(true,nullptr,changed,frontier)!=Action::eager)
+        throw std::runtime_error("MTP host-scalar graph admitted a packet binding");
+    changed=key;
+
+    // Packet programs read the frontier on the device: replay across advancing frontiers.
+    auto packet=key;
+    packet.frontier_source=MtpWindowFrontierSource::continuation_packet;
+    packet.frontier_packet=4096U; packet.frontier_packet_generation=9U;
+    const MtpWindowGraphInstall packet_installed{packet,frontier};
+    for (const MtpWindowFrontier next : {frontier,MtpWindowFrontier{57U,8U,43U},MtpWindowFrontier{0U,0U,0U}}) {
+        if (mtp_window_graph_action(true,&packet_installed,packet,next)!=Action::replay)
+            throw std::runtime_error("MTP packet graph recaptured or ran eager at an advanced frontier");
+    }
+    if (mtp_window_graph_action(true,&packet_installed,packet,MtpWindowFrontier{61U,0U,0U})!=Action::eager ||
+        mtp_window_graph_action(true,nullptr,packet,MtpWindowFrontier{64U,0U,0U})!=Action::eager)
+        throw std::runtime_error("MTP packet graph ran rows past the captured capacity");
+    auto stale=packet; ++stale.frontier_packet_generation;
+    auto moved_packet=packet; moved_packet.frontier_packet+=8U;
+    if (mtp_window_graph_action(true,&packet_installed,stale,frontier)!=Action::eager ||
+        mtp_window_graph_action(true,&packet_installed,moved_packet,frontier)!=Action::eager ||
+        mtp_window_graph_action(true,&installed,packet,frontier)!=Action::eager ||
+        mtp_window_graph_action(true,&packet_installed,key,frontier)!=Action::eager)
+        throw std::runtime_error("MTP graph replayed across a packet lifetime or frontier source");
+    auto invalid=packet;
+    invalid.frontier_packet_generation=0U;
+    if (mtp_window_graph_action(true,nullptr,invalid,frontier)!=Action::eager)
+        throw std::runtime_error("MTP packet graph admitted a packet without a generation");
+    invalid=packet; invalid.frontier_packet=4097U;
+    if (mtp_window_graph_action(true,nullptr,invalid,frontier)!=Action::eager)
+        throw std::runtime_error("MTP packet graph admitted a misaligned packet");
+    invalid=packet; invalid.frontier_packet=0U;
+    if (mtp_window_graph_action(true,nullptr,invalid,frontier)!=Action::eager)
+        throw std::runtime_error("MTP packet graph admitted a missing packet");
 
     const std::array<std::uint32_t,3> proposals{2U,3U,4U};
     const std::array<std::uint32_t,4> reject{9U,3U,4U,5U}, partial{2U,9U,4U,5U}, accept{2U,3U,4U,5U};

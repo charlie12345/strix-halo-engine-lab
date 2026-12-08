@@ -3196,22 +3196,24 @@ struct HipKnownPrefixWindow::Impl {
                     observed->pointers,observed->recorded_r2,observed->recorded_rows,hooks);
                 const auto work=[&] {for(std::size_t step=0;step<run.steps();++step)run.launch_step(step);};
                 try {
-                    const spec::MtpWindowGraphKey key{block_rows,0U,first_position,
+                    // Window launchers bake the frontier (QSA rows positions, row-0 embedding token): host scalars.
+                    const spec::MtpWindowGraphKey key{block_rows,0U,
                         resources.session_state_layout->context_tokens,window.window_execution_identity,
                         window.window_kernel_plan_identity,scratch.allocation_generation,
                         {scratch.arena_base,reinterpret_cast<std::uintptr_t>(resident->tokens),
                             reinterpret_cast<std::uintptr_t>(capture.get()),
                             resources.session_state_memory->device_base,
                             current_execution_telemetry()?1U:0U},
-                        tokens.front()};
-                    const auto action=resident_graph.action(key);
+                        spec::MtpWindowFrontierSource::host_scalars,0U,0U};
+                    const spec::MtpWindowFrontier frontier{first_position,tokens.front(),0U};
+                    const auto action=resident_graph.action(key,frontier);
                     if(action==spec::MtpWindowGraphAction::replay && resident_graph_capture.lock()==capture) {
                         run.replay_launch_receipt(resident_graph_receipt);
                         resident_graph.launch(scope.stream);
                         capture->mark_graph_rows(true);
                     } else if(action==spec::MtpWindowGraphAction::capture) {
                         auto initial_receipt=run.launch_receipt();
-                        if(resident_graph.record(key,scope.stream,work)) {
+                        if(resident_graph.record(key,frontier,scope.stream,work)) {
                             resident_graph_receipt=run.launch_receipt();
                             resident_graph_capture=capture;
                             resident_graph.launch(scope.stream);

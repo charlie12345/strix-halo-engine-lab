@@ -9,8 +9,9 @@
 namespace strix {
 
 // One executable per owner. The first instance is retained for another use
-// of exactly the same shape. Advancing scalar positions execute eagerly
-// instead of paying to instantiate a new graph at every generated token.
+// of exactly the same key. A host-scalar program at an advanced frontier
+// executes eagerly instead of paying to instantiate a new graph at every
+// generated token (spec::mtp_window_graph_action).
 class HipMtpWindowGraph {
 public:
     HipMtpWindowGraph() = default;
@@ -18,12 +19,14 @@ public:
     HipMtpWindowGraph(const HipMtpWindowGraph&) = delete;
     HipMtpWindowGraph& operator=(const HipMtpWindowGraph&) = delete;
 
-    [[nodiscard]] spec::MtpWindowGraphAction action(const spec::MtpWindowGraphKey& key) const noexcept {
-        return spec::mtp_window_graph_action(!declined_, installed_ ? &*installed_ : nullptr, key);
+    [[nodiscard]] spec::MtpWindowGraphAction action(const spec::MtpWindowGraphKey& key,
+        const spec::MtpWindowFrontier& frontier) const noexcept {
+        return spec::mtp_window_graph_action(!declined_, installed_ ? &*installed_ : nullptr, key, frontier);
     }
 
     template<class Work>
-    bool record(const spec::MtpWindowGraphKey& key, hipStream_t stream, Work&& work) {
+    bool record(const spec::MtpWindowGraphKey& key, const spec::MtpWindowFrontier& frontier,
+        hipStream_t stream, Work&& work) {
         bool capturing = false;
         const auto graph = device::native::record_step_graph(stream, capturing, work);
         if (!graph) {
@@ -38,7 +41,7 @@ public:
             declined_ = true;
             return false;
         }
-        installed_ = key;
+        installed_ = spec::MtpWindowGraphInstall{key, frontier};
         return true;
     }
 
@@ -47,7 +50,7 @@ public:
     }
 
 private:
-    std::optional<spec::MtpWindowGraphKey> installed_;
+    std::optional<spec::MtpWindowGraphInstall> installed_;
     hipGraphExec_t exec_ = nullptr;
     bool declined_ = false;
 };

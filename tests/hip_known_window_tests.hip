@@ -3104,32 +3104,33 @@ void mtp_resident_graph_fixture() {
                 reinterpret_cast<const std::uint32_t*>(ids.address)+row,
                 reinterpret_cast<float*>(output.address)+2U*row,owner.stream);
     };
-    const spec::MtpWindowGraphKey key{2U,4U,16U,64U,1U,2U,1U,
-        {weights.address,ids.address,output.address}};
+    const spec::MtpWindowGraphKey key{2U,4U,64U,1U,2U,1U,
+        {weights.address,ids.address,output.address},spec::MtpWindowFrontierSource::host_scalars,0U,0U};
+    const spec::MtpWindowFrontier frontier{16U,0U,0U};
     using Action=spec::MtpWindowGraphAction;
     HipMtpWindowGraph graph;
-    require(graph.action(key)==Action::capture && graph.record(key,owner.stream,work),
+    require(graph.action(key,frontier)==Action::capture && graph.record(key,frontier,owner.stream,work),
         "resident target embedding capture failed");
     graph.launch(owner.stream);
     owner.finish();
     require(read(output)==bytes_of(std::vector<float>{7,8,3,4}),"resident target captured the wrong rows");
 
     write(ids,bytes_of(std::vector<std::uint32_t>{2U,0U}));
-    require(graph.action(key)==Action::replay,"resident target lost an identical binding");
+    require(graph.action(key,frontier)==Action::replay,"resident target lost an identical binding");
     graph.launch(owner.stream);
     owner.finish();
     require(read(output)==bytes_of(std::vector<float>{5,6,1,2}),"resident replay did not reread proposal slots");
 
-    auto other=key;++other.position;
-    require(graph.action(other)==Action::eager,"resident target replay accepted a different position");
+    auto other=frontier;++other.position;
+    require(graph.action(key,other)==Action::eager,"resident target replay accepted a different position");
     write(ids,bytes_of(std::vector<std::uint32_t>{0U,3U}));
     work();
     owner.finish();
     require(read(output)==bytes_of(std::vector<float>{1,2,7,8}),"resident eager fallback returned stale rows");
 
     HipMtpWindowGraph declined;
-    require(!declined.record(key,owner.stream,[]{throw std::runtime_error("fixture capture decline");}) &&
-        declined.action(key)==Action::eager,"failed resident graph did not return to eager admission");
+    require(!declined.record(key,frontier,owner.stream,[]{throw std::runtime_error("fixture capture decline");}) &&
+        declined.action(key,frontier)==Action::eager,"failed resident graph did not return to eager admission");
     work();
     owner.finish();
     guards(output);

@@ -6,6 +6,7 @@
 #include "strix/env_flags.hpp"
 #include "core/iu4_onfly.hpp"
 #include "core/iu4_rows_plan.hpp"
+#include "core/iu4r.hpp"
 #include "core/wmma_tiled.hpp"
 
 #include <hip/hip_runtime.h>
@@ -498,6 +499,72 @@ void onfly_row_invariance(hipStream_t stream) {
         << (reduction == core::iu4_rows::RowReduction::canonical) << '\n';
 }
 
+// Rotated IU4 copies (iu4r-h256-v1): the rows kernel on a tiled_h256 copy with input x equals, bit for bit, the plain
+// kernel on the same copy bytes registered as tiled with the input R x computed on the host (core::iu4r::rotate256;
+// FP32-input sites, where the staged FP16 values coincide). BF16-input sites stage R x from BF16 on the plain arm, so
+// they are checked within the BF16 rounding of R x (a wrong lane mapping or sign would differ at O(1)).
+void onfly_rotation_identity(hipStream_t stream) {
+    unsigned cases = 0;
+    for (const auto site : sites) for (const unsigned width : {2048U, 2560U, 4096U, 6144U}) {
+        const auto outputs = model_shape(site).second;
+        if (!core::iu4r::admits(width) || !core::iu4_rows::supports_groups(width / 64U)) continue;
+        for (const unsigned rows : {1U, 2U, 4U, 8U}) {
+            Fixture f(site, rows, width, outputs); f.prepare(0);
+            Buffer packed(core::onfly::copy_bytes(outputs, width));
+            auto* base = reinterpret_cast<std::uint8_t*>(packed.address);
+            check(core::convert_q8_0_iu4(reinterpret_cast<const std::uint8_t*>(f.weights.address),
+                static_cast<int>(width), static_cast<int>(outputs), base,
+                reinterpret_cast<std::uint16_t*>(base + core::onfly::packed_bytes(core::onfly::padded_outputs(outputs), width)),
+                stream, core::iu4_scale_rule_mse), "rotation fixture conversion");
+            check(hipStreamSynchronize(stream), "rotation fixture conversion complete");
+            const auto* original = reinterpret_cast<const void*>(f.weights.address);
+            const bool bf = bf16_input(site);
+            std::vector<std::vector<std::uint8_t>> plain_inputs, rotated_inputs;
+            for (unsigned r = 0; r < rows; ++r) {
+                plain_inputs.push_back(f.input[r]->download());
+                std::vector<float> x(width);
+                for (std::uint32_t i = 0; i < width; ++i) {
+                    if (bf) { std::uint16_t h; std::memcpy(&h, plain_inputs[r].data() + 2U * i, 2U); x[i] = std::bit_cast<float>(std::uint32_t{h} << 16U); }
+                    else std::memcpy(&x[i], plain_inputs[r].data() + 4U * i, 4U);
+                }
+                core::iu4r::rotate_rows(x.data(), 1U, width);
+                std::vector<std::uint8_t> bytes(plain_inputs[r].size());
+                for (std::uint32_t i = 0; i < width; ++i) {
+                    if (bf) { const auto h = bf16(x[i]); std::memcpy(bytes.data() + 2U * i, &h, 2U); }
+                    else std::memcpy(bytes.data() + 4U * i, &x[i], 4U);
+                }
+                rotated_inputs.push_back(std::move(bytes));
+            }
+            q6p::iu4::register_tensor(original, {base, outputs, width, non_owning_lease(base), q6p::iu4::Layout::tiled_h256});
+            auto before = q6p::iu4::launches.load();
+            const auto rotated = f.run(Mode::rows, stream);
+            require(q6p::iu4::launches.load() > before, "rotation fixture: the tiled_h256 arm bypassed IU4");
+            q6p::iu4::unregister_tensor(original, base);
+            for (unsigned r = 0; r < rows; ++r) f.input[r]->upload(rotated_inputs[r]);
+            q6p::iu4::register_tensor(original, {base, outputs, width, non_owning_lease(base)});
+            before = q6p::iu4::launches.load();
+            const auto plain = f.run(Mode::rows, stream);
+            require(q6p::iu4::launches.load() > before, "rotation fixture: the tiled arm bypassed IU4");
+            q6p::iu4::unregister_tensor(original, base);
+            for (unsigned r = 0; r < rows; ++r) {
+                if (!bf) {
+                    require(rotated[r] == plain[r], std::string("rotation fixture: R x on device != host R x on the plain kernel, site ") + name(site));
+                    continue;
+                }
+                double err = 0, energy = 0;
+                for (std::uint32_t i = 0; i < outputs; ++i) {
+                    const double a = f.value(rotated[r], i), b = f.value(plain[r], i);
+                    err += (a - b) * (a - b);
+                    energy += b * b;
+                }
+                require(energy > 0 && err <= 1e-4 * energy, std::string("rotation fixture: BF16 site beyond the R x rounding, site ") + name(site));
+            }
+            ++cases;
+        }
+    }
+    std::cout << "onfly-rotation-identity cases=" << cases << " fp32_sites_bitwise=1 bf16_sites_within_rounding=1\n";
+}
+
 // Diagnostic only: one load-time conversion per fixture; native and IU4 use the same production site.
 // Bandwidth is logical unique weight bytes / GPU event time, not measured DRAM traffic.
 // Compare both row-half policies bytewise before timing the requested policy.
@@ -669,6 +736,11 @@ int main() try {
     }
     if (strix::envcfg::flag("STRIX_Q8_ROWS_ONFLY_ROW_INVARIANCE", false)) {
         onfly_row_invariance(stream);
+        check(hipStreamDestroy(stream), "destroy stream");
+        return 0;
+    }
+    if (strix::envcfg::flag("STRIX_Q8_ROWS_ONFLY_ROTATION", false)) {
+        onfly_rotation_identity(stream);
         check(hipStreamDestroy(stream), "destroy stream");
         return 0;
     }

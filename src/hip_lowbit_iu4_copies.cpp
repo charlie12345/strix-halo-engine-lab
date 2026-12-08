@@ -1,5 +1,7 @@
 #include "strix/hip_lowbit_iu4_copies.hpp"
 
+#include "core/iu4r.hpp"
+
 #include "strix/model_content_hash.hpp"
 #include "core/iu4_onfly.hpp"
 
@@ -25,10 +27,23 @@ std::unique_ptr<ConvertedPack> open_converted_pack(const std::string& pack, cons
     return out;
 }
 
+q6p::iu4::Layout copy_layout(const ConvertedPack& converted, const std::string& name, q6p::iu4::Layout requested) {
+    const auto* entry = converted.pack.entry(name);
+    if (!entry || !entry->coding.coder.starts_with(core::iu4r::kCoderPrefix)) return requested;
+    if (requested != q6p::iu4::Layout::tiled && requested != q6p::iu4::Layout::tiled_h256)
+        throw std::invalid_argument("converted low-bit pack: " + name + " is coded in the rotated basis (" +
+                                    std::string(core::iu4r::kIdentity) + "); its consumer here does not rotate its input");
+    return q6p::iu4::Layout::tiled_h256;
+}
+
 bool converted_copy(const ConvertedPack& converted, const std::string& name, std::uint32_t n, std::uint32_t k,
                     std::vector<std::uint8_t>& copy, q6p::iu4::Layout layout) {
     const auto* entry = converted.pack.entry(name);
     if (!entry) return false;
+    if (copy_layout(converted, name, layout) != layout)
+        throw std::invalid_argument("converted low-bit pack: " + name + " is coded in the rotated basis; load it as tiled_h256");
+    if (layout == q6p::iu4::Layout::tiled_h256 && !core::iu4r::admits(k))
+        throw std::invalid_argument("converted low-bit pack: " + name + ": a rotated copy needs K % 256 == 0");
     const auto* raw = converted.checkpoint.find(name);
     weight::PackMatrixSource source;
     if (!raw || !weight::PackMatrixSource::bind(converted.checkpoint, *raw, source) || source.rows != n || source.columns != k)

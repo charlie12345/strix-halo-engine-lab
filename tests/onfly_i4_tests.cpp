@@ -695,8 +695,21 @@ int main() {
     q6p::iu4::unregister_tensor(&tensor, copy);
     expect(q6p::iu4::count() == 0, "single-row fixtures retired");
 
+    // Rotated copies (iu4r-h256-v1): only the rows launcher (find_rows) sees them; plain consumers never do.
+    q6p::iu4::register_tensor(&tensor, {copy, 70, 2048, backing, q6p::iu4::Layout::tiled_h256, false, true});
+    expect(!q6p::iu4::find(&tensor) && !q6p::iu4::find_q4_g64(&tensor, 70, 2048), "a rotated copy is invisible to plain consumers");
+    {
+        const auto rows = q6p::iu4::find_rows(&tensor);
+        expect(rows && rows->layout == q6p::iu4::Layout::tiled_h256, "the rows launcher finds the rotated copy");
+    }
+    expect(q6p::iu4::tiled_count() == 1U, "a rotated copy counts as a rows copy");
+    expect(q6p::single_row_copy(&tensor, 2048, 70), "a single-row rotated copy takes the one-row q8_rows site");
+    q6p::iu4::unregister_tensor(&tensor, copy);
+    expect(q6p::iu4::tiled_count() == 0U && q6p::iu4::count() == 0U, "rotated copy retired");
+
     q6p::iu4::register_tensor(&tensor, {copy, 70, 256, backing, q6p::iu4::Layout::q4_g64});
     expect(!q6p::iu4::find(&tensor) && !q6p::iu4::find_q4_g64(&tensor, 70, 128), "row Q4 is layout and shape checked");
+    expect(!q6p::iu4::find_rows(&tensor), "row Q4 is not a rows-kernel copy");
     expect(q6p::iu4::find_q4_g64(&tensor, 70, 256) != nullptr, "row Q4 is visible to compatible decode sites");
     {
         const q6p::iu4::SuspendScope reference;

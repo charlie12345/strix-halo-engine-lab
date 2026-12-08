@@ -21,10 +21,15 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace strix::core::iu4r {
 
 inline constexpr std::string_view kIdentity = "iu4r-h256-v1";
+// Pack coder label prefix of a matrix coded in this basis (strix-lowbit-calib-pack --rotate h256): loaders serve such an
+// entry only to a consumer that rotates its input (q6p::iu4::Layout::tiled_h256).
+inline constexpr std::string_view kCoderPrefix = "h256-";
 inline constexpr unsigned kBlock = 256U;
 inline constexpr float kScale = 0.0625F;  // 1 / sqrt(256)
 // Fixed sign pattern: the first 32 bits of the fractional parts of the square roots of the first eight primes.
@@ -35,40 +40,54 @@ constexpr bool negated(unsigned j) noexcept { return ((kSignWords[(j / 32U) & 7U
 constexpr bool admits(std::size_t k) noexcept { return k != 0U && k % kBlock == 0U; }
 
 // Unnormalised Sylvester butterfly over one block, ascending strides (the order every backend reproduces).
-inline void butterfly256(float* v) noexcept {
+template <class T> inline void butterfly256(T* v) noexcept {
     for (unsigned s = 1U; s < kBlock; s <<= 1U)
         for (unsigned i = 0; i < kBlock; ++i)
             if ((i & s) == 0U) {
-                const float a = v[i], b = v[i + s];
+                const T a = v[i], b = v[i + s];
                 v[i] = a + b;
                 v[i + s] = a - b;
             }
 }
 
 // v <- R v on one block.
-inline void rotate256(float* v) noexcept {
+template <class T> inline void rotate256(T* v) noexcept {
     for (unsigned j = 0; j < kBlock; ++j)
         if (negated(j)) v[j] = -v[j];
     butterfly256(v);
-    for (unsigned j = 0; j < kBlock; ++j) v[j] *= kScale;
+    for (unsigned j = 0; j < kBlock; ++j) v[j] *= static_cast<T>(kScale);
 }
 
 // v <- R^T v on one block.
-inline void unrotate256(float* v) noexcept {
+template <class T> inline void unrotate256(T* v) noexcept {
     butterfly256(v);
-    for (unsigned j = 0; j < kBlock; ++j) v[j] = (negated(j) ? -v[j] : v[j]) * kScale;
+    for (unsigned j = 0; j < kBlock; ++j) v[j] = (negated(j) ? -v[j] : v[j]) * static_cast<T>(kScale);
 }
 
 // rows x k row-major values (weights W -> W R^T, or input rows x -> R x), every 256-block in place.
-inline void rotate_rows(float* x, std::size_t rows, std::size_t k) {
+template <class T> inline void rotate_rows(T* x, std::size_t rows, std::size_t k) {
     if (!admits(k)) throw std::invalid_argument("iu4r: K must be a positive multiple of 256");
     for (std::size_t r = 0; r < rows; ++r)
         for (std::size_t b = 0; b < k; b += kBlock) rotate256(x + r * k + b);
 }
-inline void unrotate_rows(float* x, std::size_t rows, std::size_t k) {
+template <class T> inline void unrotate_rows(T* x, std::size_t rows, std::size_t k) {
     if (!admits(k)) throw std::invalid_argument("iu4r: K must be a positive multiple of 256");
     for (std::size_t r = 0; r < rows; ++r)
         for (std::size_t b = 0; b < k; b += kBlock) unrotate256(x + r * k + b);
+}
+
+// Second moments of the rotated inputs: H (k x k, row-major, the lower triangle read) -> R H R^T, full and symmetric.
+// The statistics of R x without new rows: importance = its diagonal, LDLQ = error feedback through its inverse factor.
+inline void rotate_moments(std::vector<double>& h, std::size_t k) {
+    if (!admits(k) || h.size() != k * k) throw std::invalid_argument("iu4r: moments must be K x K with K % 256 == 0");
+    for (std::size_t i = 0; i < k; ++i)
+        for (std::size_t j = 0; j < i; ++j) h[j * k + i] = h[i * k + j];
+    rotate_rows(h.data(), k, k);  // H R^T
+    for (std::size_t i = 0; i < k; ++i)  // transpose, rotate the rows again: (R (H R^T))^T, symmetric
+        for (std::size_t j = 0; j < i; ++j) std::swap(h[i * k + j], h[j * k + i]);
+    rotate_rows(h.data(), k, k);
+    for (std::size_t i = 0; i < k; ++i)  // exact symmetry (the two products round differently)
+        for (std::size_t j = 0; j < i; ++j) h[j * k + i] = h[i * k + j] = 0.5 * (h[i * k + j] + h[j * k + i]);
 }
 
 // Backend emulation of the wave form: lane l of a 32-wide wave holds v[l * 8 + j], j = 0..7. Strides 1, 2, 4 are

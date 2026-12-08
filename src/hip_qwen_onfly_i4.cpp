@@ -70,6 +70,7 @@ std::string HipQwenOnflyI4::receipt_json() const {
         std::string id;
         for (const auto b : pack_identity) { id += hex[b >> 4U]; id += hex[b & 15U]; }
         out += "\"pack_identity\":\"" + id + "\",\"kept_q8\":" + std::to_string(kept_q8) + ",";
+        out += "\"rotated_h256\":" + std::to_string(rotated_h256) + ",";
     }
     out += "\"groups\":{";
     for (unsigned i = 0; i < 4U; ++i)
@@ -156,13 +157,15 @@ std::shared_ptr<const HipQwenOnflyI4> load_hip_qwen_onfly_i4(const ModelManifest
             continue;
         }
         if (!extra && !incumbent) continue;
-        const auto layout = extra ? qwen_decode_q4_layout(t).value() : q6p::iu4::Layout::tiled;
+        const auto* pack = extra ? decode_q4 : converted.get();
+        // A pack entry coded in the rotated basis (iu4r-h256-v1) is served as tiled_h256 to the rotating rows kernel.
+        const auto requested = extra ? qwen_decode_q4_layout(t).value() : q6p::iu4::Layout::tiled;
+        const auto layout = pack ? lowbit_iu4::copy_layout(*pack, t.name, requested) : requested;
         if (q6p::iu4::find(original, layout)) {
             if (extra) throw std::invalid_argument("decode Q4 tensor is already registered: " + t.name);
             ++owner->skipped;
             continue;
         }
-        const auto* pack = extra ? decode_q4 : converted.get();
         if (pack && !converted_copy(*pack, t.name, n, k, host_copy, layout)) { ++owner->kept_q8; continue; }
         const auto padded = core::onfly::padded_outputs(n);
         const auto bytes = pack ? host_copy.size() : core::onfly::copy_bytes(n, k);
@@ -180,13 +183,14 @@ std::shared_ptr<const HipQwenOnflyI4> load_hip_qwen_onfly_i4(const ModelManifest
             hip_check(hipStreamSynchronize(nullptr), "onfly INT4 convert sync");
         }
         q6p::iu4::register_tensor(original, {base, n, k, backing, layout, extra, !extra && resolved.single_row});
+        if (layout == q6p::iu4::Layout::tiled_h256) ++owner->rotated_h256;
         if (q6p::iu4::tap_active()) static_cast<void>(q6p::iu4::tap_name(original, t.name, n, k));
         owner->copy_bytes += bytes;
         owner->source_bytes += t.byte_size;
         if (extra) {
             owner->decode_q4_bytes += bytes;
             owner->decode_q4_source_bytes += t.byte_size;
-            if (layout == q6p::iu4::Layout::tiled) ++owner->decode_q4_dense;
+            if (q6p::iu4::rows_layout(layout)) ++owner->decode_q4_dense;
             else if (t.name == "output.weight") ++owner->decode_q4_head;
             else ++owner->decode_q4_hc;
             continue;

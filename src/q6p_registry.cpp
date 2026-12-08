@@ -425,8 +425,8 @@ void register_tensor(const void* original_address, const Tensor& tensor) {
     {
         const std::unique_lock lock(r.mutex);
         r.tensors[original_address].swap(snapshot);
-        const bool old_tiled = snapshot && snapshot->layout == Layout::tiled;
-        const bool new_tiled = tensor.layout == Layout::tiled;
+        const bool old_tiled = snapshot && rows_layout(snapshot->layout);
+        const bool new_tiled = rows_layout(tensor.layout);
         if (new_tiled && !old_tiled) r.tiled_count.fetch_add(1U, std::memory_order_release);
         if (old_tiled && !new_tiled) r.tiled_count.fetch_sub(1U, std::memory_order_release);
         r.count.store(r.tensors.size(), std::memory_order_release);
@@ -439,7 +439,7 @@ void unregister_tensor(const void* original_address, const unsigned char* copy_a
     const auto it = r.tensors.find(original_address);
     if (it != r.tensors.end() && it->second->base == copy_address) {
         retired = std::move(it->second);
-        if (retired->layout == Layout::tiled) r.tiled_count.fetch_sub(1U, std::memory_order_release);
+        if (rows_layout(retired->layout)) r.tiled_count.fetch_sub(1U, std::memory_order_release);
         r.tensors.erase(it);
     }
     r.count.store(r.tensors.size(), std::memory_order_release);
@@ -458,6 +458,15 @@ std::shared_ptr<const Tensor> find_q4_g64(const void* original_address, std::uin
     auto tensor = find(original_address, Layout::q4_g64);
     if (tensor && tensor->rows == rows && tensor->cols == cols) return tensor;
     return nullptr;
+}
+std::shared_ptr<const Tensor> find_rows(const void* original_address) noexcept {
+    auto& r = registry();
+    if (!r.count.load(std::memory_order_acquire)) return nullptr;
+    const std::shared_lock lock(r.mutex);
+    const auto it = r.tensors.find(original_address);
+    if (it == r.tensors.end() || !rows_layout(it->second->layout)) return nullptr;
+    r.hits.fetch_add(1U, std::memory_order_relaxed);
+    return it->second;
 }
 std::uint64_t count() noexcept { return registry().count.load(std::memory_order_acquire); }
 std::uint64_t tiled_count() noexcept { return registry().tiled_count.load(std::memory_order_acquire); }
@@ -537,7 +546,7 @@ bool single_row_copy(const void* original_address, std::uint32_t width, std::uin
 bool iu4_single_row_copy(const void* original_address, std::uint32_t width, std::uint32_t outputs) noexcept {
     if (!iu4::count() || iu4::suspended() || iu4::tap_active()) return false;
     if (width % 64U != 0U || !core::iu4_rows::supports_groups(width / 64U)) return false;
-    const auto t = iu4::find(original_address);
+    const auto t = iu4::find_rows(original_address);
     return t && t->single_row && t->rows == outputs && t->cols == width;
 }
 

@@ -194,6 +194,17 @@ void rotation_tests() {
     gq::quantise(wr.data(), n, k, uf, dead, rule, &q_ldlq);
     const double e_ldlq = gq::relative_output_error(wr.data(), q_ldlq.data(), n, k, xr.data(), rows);
     check(e_ldlq < e_rot_basis, "iu4r: LDLQ output error < rotated RTN");
+    // Moments: R H R^T of the plain rows == the Hessian of the rotated rows (no new rows needed).
+    std::vector<double> hp;
+    gq::accumulate_hessian(x.data(), rows, k, hp);
+    rot::rotate_moments(hp, k);
+    double hd = 0, hn = 0;
+    for (std::size_t i = 0; i < k; ++i)
+        for (std::size_t j = 0; j <= i; ++j) {
+            hd = std::max(hd, std::fabs(hp[i * k + j] - h[i * k + j]));
+            hn = std::max(hn, std::fabs(h[i * k + j]));
+        }
+    check(hd <= 1e-5 * hn, "iu4r: rotate_moments == Hessian of the rotated rows");
     std::printf("iu4r synthetic rel_out_err: rtn %.3e rot %.3e rot+ldlq %.3e\n", e_plain, e_rot, e_ldlq);
     bool refused = false;
     try { rot::rotate_rows(w.data(), 1, 320); } catch (const std::invalid_argument&) { refused = true; }

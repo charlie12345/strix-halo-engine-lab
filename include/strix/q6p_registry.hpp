@@ -151,7 +151,11 @@ RequantStats requantize_q8_0_q6p32(const unsigned char* q8, std::uint64_t rows, 
 // hold both (a Q6P32 copy still serves the sites that are not INT4-eligible). base = packed nibbles
 // (packed_bytes(padded rows, cols)), FP16 scales follow at base + packed_bytes; rows = real outputs.
 namespace iu4 {
-enum class Layout : std::uint8_t { tiled, q4_g64 };
+// tiled_h256: the tiled layout of W R^T (contract iu4r-h256-v1, core/iu4r.hpp): only a rows launch that rotates its input
+// reads it (find_rows); every other consumer asks for tiled / q4_g64 and never sees a rotated copy.
+enum class Layout : std::uint8_t { tiled, q4_g64, tiled_h256 };
+// Layouts the W4A16 rows kernel reads (tiled_count counts both).
+constexpr bool rows_layout(Layout layout) noexcept { return layout == Layout::tiled || layout == Layout::tiled_h256; }
 struct Tensor {
     const unsigned char* base = nullptr;
     std::uint32_t rows = 0, cols = 0;
@@ -168,6 +172,8 @@ void unregister_tensor(const void* original_address, const unsigned char* copy_a
 std::shared_ptr<const Tensor> find(const void* original_address, Layout layout = Layout::tiled) noexcept;
 // Row-major copies serve the compatible decode reductions. Suspended and calibration runs read their reference.
 std::shared_ptr<const Tensor> find_q4_g64(const void* original_address, std::uint32_t rows, std::uint32_t cols) noexcept;
+// The copy the rows kernel reads (tiled or tiled_h256); the caller rotates its input when the layout is tiled_h256.
+std::shared_ptr<const Tensor> find_rows(const void* original_address) noexcept;
 // Registered copies (lock-free; launchers skip the lookup when zero) and successful find() calls.
 std::uint64_t count() noexcept;
 std::uint64_t tiled_count() noexcept;

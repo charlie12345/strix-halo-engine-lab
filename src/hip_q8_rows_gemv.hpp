@@ -79,6 +79,7 @@
 #include "strix/known_window_cohort.hpp"
 #include "core/iu4_onfly.hpp"
 #include "core/iu4_plan.hpp"
+#include "core/lowprec_hip/iu4r_rotate.hpp"
 #include "core/w4a16.hpp"
 #include "strix/onfly_i4.hpp"
 

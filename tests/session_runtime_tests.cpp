@@ -1,7 +1,30 @@
 #include "session_replay/legacy_reference.hpp"
 #include <condition_variable>
+#include <cstdlib>
 #include <future>
+#include <new>
 #include <thread>
+
+// Test-only allocation fault injection: when session_test_fail_after >= 0, the allocation it counts down to throws
+// std::bad_alloc once (0 = the next allocation on this thread).
+thread_local int session_test_fail_after = -1;
+void* operator new(std::size_t bytes) {
+    if (session_test_fail_after >= 0 && session_test_fail_after-- == 0) throw std::bad_alloc();
+    if (auto* p = std::malloc(bytes ? bytes : 1)) return p;
+    throw std::bad_alloc();
+}
+// Out of line, so the compiler does not pair an inlined free() with a visible operator new (mismatched-new-delete).
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+void session_test_free(void* p) noexcept { std::free(p); }
+void* operator new[](std::size_t bytes) { return ::operator new(bytes); }
+void operator delete(void* p) noexcept { session_test_free(p); }
+void operator delete(void* p, std::size_t) noexcept { ::operator delete(p); }
+void operator delete[](void* p) noexcept { ::operator delete(p); }
+void operator delete[](void* p, std::size_t) noexcept { ::operator delete(p); }
 
 using namespace session_fixture;
 namespace {
@@ -224,6 +247,52 @@ int main() {
             sv::SessionRuntime r(q, e, e.store, p, h);
             auto out = execute(r, q, job()); CHECK(!out.error.empty() && out.stats.generated_tokens == 3 && out.ids.size() == 3);
             CHECK(e.releases == 1);
+        }
+        // cx-revcache10 HIGH 1: the runtime's own failure reports. A receipt hook that throws (mode 0) or a release
+        // that throws (mode 1, slot quarantined): from that point every host allocation fails in turn (N = 0, 1, ...;
+        // one-shot), including the allocation of the failure message itself. The request ends exactly once and as a
+        // failure (nonempty error), never as a success, and a slot whose release failed is never reused.
+        for (int mode = 0; mode < 2; ++mode) {
+            bool more = true;
+            for (int n = 0; more; ++n) {
+                CHECK(n < 10000);
+                FakeEngine e; e.fail_release = mode == 1;
+                sv::GenerationQueue q; ss::Policy p; p.enabled = false;
+                auto h = runtime_hooks(e);
+                bool armed = false; // the first request only
+                h.receipt = [&armed, mode, n](const sv::SessionView&, sv::GenerationStats&) {
+                    if (armed) return;
+                    armed = true;
+                    session_test_fail_after = n;
+                    if (mode == 0) throw 7;
+                };
+                sv::SessionRuntime r(q, e, e.store, p, h);
+                auto ticket = q.submit(job());
+                bool escaped_open = false;
+                for (int k = 0; k < 20; ++k) {
+                    try { r.step(); }
+                    catch (const std::bad_alloc&) {
+                        const auto s = q.snapshot();
+                        if (s.running || s.queued) escaped_open = true;
+                    }
+                    const auto s = q.snapshot();
+                    if (!s.running && !s.queued) break;
+                }
+                more = session_test_fail_after < 0;
+                session_test_fail_after = -1;
+                CHECK(!escaped_open); // an allocation failure never escapes before the request has ended
+                const auto totals = q.snapshot();
+                CHECK(totals.failed == 1 && totals.completed == 0 && totals.cancelled == 0 && !totals.running);
+                const auto out = drain(ticket);
+                CHECK(!out.error.empty()); // a failure whose message could not be allocated is still a failure
+                if (mode == 1) {
+                    const auto next = execute(r, q, job()); // slot 1
+                    if (!next.error.empty())
+                        throw std::runtime_error("release loop n=" + std::to_string(n) + ": " + next.error);
+                    auto held = e.store.acquire(); // the only other slot is the quarantined one
+                    CHECK(!execute(r, q, job()).error.empty()); e.store.release(held);
+                }
+            }
         }
         {
             FakeEngine e; sv::GenerationQueue q;

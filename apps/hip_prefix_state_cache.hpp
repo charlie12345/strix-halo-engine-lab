@@ -371,9 +371,27 @@ struct PrefixAsyncCapture : std::enable_shared_from_this<PrefixAsyncCapture> {
         d->store->record_staging(0,d->bytes,false);
         slot.reset();
     }
+    // A selected checkpoint that is cancelled here with no earlier refusal (its boundary did not complete: rows still
+    // pending, another position or an unhealthy session) is named on its request, like every other refusal.
     void commit(bool valid) noexcept {
+        const bool unnamed=publish && !cancelled && !poisoned && !(valid && metadata_complete);
         committed=valid && metadata_complete;
         cancelled=cancelled || !committed || poisoned;
+        if(unnamed) name_prefix_capture_refusal(store.get(),request.lock().get(),
+            PrefixCertificateDecline::prefix_capture_frontier_incomplete);
+    }
+    // Resolves the publication of `request`'s own capture before that request ends, so its receipt carries the outcome
+    // (published, or refused by name: budget, host allocation) and no refusal is decided after the response. Only a
+    // decided (committed or cancelled), submitted capture of this request is waited for, on its own completion event;
+    // a capture of another request is left to the ordinary reap. A device error is the reaper's fail-stop.
+    static void settle(const PrefixStateCacheRequestStats* request) {
+        auto d=slot;
+        if(!d || !request || !d->submitted.load(std::memory_order_acquire) || (!d->committed && !d->cancelled)) return;
+        if(d->request.lock().get()!=request) return;
+        if(const auto e=hipEventSynchronize(d->done); e!=hipSuccess) {
+            d->fatal();slot.reset();check(e,"prefix snapshot completion");
+        }
+        reap();
     }
     // Called explicitly after serving returns, before runtime owners disappear.
     static void shutdown() {reap(true);}

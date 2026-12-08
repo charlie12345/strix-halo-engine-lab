@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <exception>
 #include <new>
 #include <string>
@@ -94,6 +96,31 @@ std::string completion_error(Stats& stats, bool failed, std::string error) {
     stats.finish = "execution_failure";
     if (!stats.error_status) stats.error_status = 500;
     return completion_error(true, std::move(error));
+}
+
+// A request's failure text without an allocation at failure time. `reserve_failure_text()` is called when the request
+// is admitted (where an allocation failure is an ordinary admission failure) and the reserve is kept with the request.
+// `record_failure(error, reserve, text)` writes `text` into an empty `error` (a nonempty error is kept: the first
+// failure wins). When copying `text` cannot allocate, the prefix of `text` that fits the reserve's capacity is
+// written into the reserve and swapped in, so `error` is never left empty and a failure never reads as a success.
+inline constexpr std::size_t reserved_failure_capacity = 96;
+inline std::string reserve_failure_text() {
+    std::string text;
+    text.reserve(reserved_failure_capacity);
+    return text;
+}
+inline void record_failure(std::string& error, std::string& reserve, std::string_view text) noexcept {
+    if (!error.empty()) return;
+    if (text.empty()) text = "failure";
+    try {
+        error.assign(text);
+        return;
+    } catch (...) {
+    }
+    // Within the reserve's capacity: no allocation. Every std::string has a nonzero capacity (its inline buffer),
+    // so even a reserve that was already used keeps a nonempty prefix.
+    reserve.assign(text.data(), std::min(text.size(), reserve.capacity()));
+    error.swap(reserve);
 }
 
 // The completion a request ends with when its full completion (stats, receipts, error text) cannot be built, for

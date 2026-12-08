@@ -244,11 +244,12 @@ public:
 
     private:
         friend class SessionRuntime;
-        RawOutput(GenerationTicket* ticket, GenerationStats* stats, std::string* error)
-            : ticket_(ticket), stats_(stats), error_(error) {}
+        RawOutput(GenerationTicket* ticket, GenerationStats* stats, std::string* error, std::string* reserve)
+            : ticket_(ticket), stats_(stats), error_(error), reserve_(reserve) {}
         GenerationTicket* ticket_;
         GenerationStats* stats_;
         std::string* error_;
+        std::string* reserve_;  // the request's failure reserve (record_failure)
     };
     [[nodiscard]] RawOutput bind_raw_output(session::KvHandle);
     // Owner-thread native callback. Retired/foreign generations are cancelled;

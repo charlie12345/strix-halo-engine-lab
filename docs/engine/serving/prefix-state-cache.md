@@ -833,12 +833,17 @@ set without allocating. A capture refusal never fails the request: after a
 proven drain of the capture copies, generation continues without the checkpoint
 and produces the same tokens as with the cache off; only a failed drain is fatal.
 A publication refused after the request's prompt completed (an asynchronous copy
-still in flight then) is named when it is reaped before the completion; one
-reaped after the response counts in `certificate_declines` only. Every HTTP
+still in flight then) is named on that request's response: when the request ends,
+its own capture is resolved first (a copy still in flight is waited for on that
+capture's completion event), so no refusal of a selected checkpoint is decided
+after the response. A selected capture cancelled at its commit with no earlier
+refusal is `prefix-capture-frontier-incomplete`. Every HTTP
 request ends exactly once: a completion whose receipt cannot be built (host
 memory) ends with a failure reserved at admission, HTTP 500 with the fixed error
 `execution failure (completion receipt unavailable)`, never as a success without
-its receipt.
+its receipt. The shared session runtime also reserves each request's failure text
+at admission, so a failure whose message cannot be allocated (a throwing receipt
+hook, a failed release that quarantines the slot) still ends as a failure.
 An unselected boundary only prefetches rows, and a boundary already stored loses
 nothing, so their skips are counted and are not refusals. A completed certified snapshot remains
 valid after its producer is cancelled; cancellation of a later unit does not

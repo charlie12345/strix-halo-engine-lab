@@ -3296,6 +3296,9 @@ private:
         s.pending = {};
         ++stats_.finished;
         if(prefix_batch_cert_execution_mode(options_) && !options_.baseline) PrefixAsyncCapture::reap();
+        // The request's own capture is resolved before its receipt is read (a copy still in flight is waited for), so a
+        // publication refused at the reap is named on this response, never only in the store's counters.
+        if (s.cache_request) PrefixAsyncCapture::settle(s.cache_request.get());
         if (s.cache_request && s.result.capture_refusal.empty()) s.result.capture_refusal = s.cache_request->capture_refusal;
         s.cache_request.reset();
         try {

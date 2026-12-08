@@ -2519,6 +2519,67 @@ void publication_allocation_tests() {
         require(receipt && receipt->capture_refusal=="prefix-capture-budget",
             "late refusal: a budget refusal decided after prompt completion is named on the request's kept receipt");
     }
+    {
+        // A selected capture cancelled at its commit, with no earlier refusal, is named on its request.
+        auto store=make_store();
+        auto adapter=make_adapter(store);
+        operations.clear();
+        auto d=adapter->try_prepare_capture(session,tokens,producer,true,ordered);
+        require(bool(d),"commit: snapshot prepared");
+        pump(producer);
+        d->submit_predictor(predictor);
+        pump(predictor);
+        d->commit(false);
+        pump(d->download);
+        PrefixAsyncCapture::reap();
+        require(adapter->request().capture_refusal=="prefix-capture-frontier-incomplete" &&
+            store->counters().inserted==0 && !PrefixAsyncCapture::slot,
+            "commit: a selected capture cancelled at commit is named (prefix-capture-frontier-incomplete)");
+    }
+    // cx-revcache10 receipt check: the request ends while its capture's download is still pending, and the publication
+    // is refused at the reap (budget). The request's end (finish(Slot&)) settles its own capture before reading the
+    // kept receipt, then completes through an HTTP-shaped adapter (serve::deliver_completion). n = -1 runs without a
+    // fault; then every host allocation from the request's end fails in turn (N = 0, 1, ...; one-shot): the request
+    // ends exactly once, and its response names the refusal or is the reserved failure, never a silent success.
+    {
+        namespace serve=strix::serve;
+        bool more=true;
+        for(int n=-1;more;++n) {
+            require(n<10000,"terminal settle: the allocation loop terminates");
+            auto store=make_store();
+            auto adapter=make_adapter(store);
+            auto d=submit(*adapter);
+            PrefixAsyncCapture::reap();
+            require(bool(PrefixAsyncCapture::slot),"terminal settle: the download is still pending at the request's end");
+            const auto receipt=adapter->request_handle();
+            prefix_test_refuse_metadata(*store);
+            serve::ReservedCompletion<serve::GenerationStats> reserve;  // admission
+            unsigned completions=0;
+            serve::GenerationStats stats;
+            std::string error;
+            std::string_view refusal;
+            bool escaped=false;
+            prefix_test_fail_after=n;
+            try {
+                PrefixAsyncCapture::settle(receipt.get());
+                refusal=receipt->capture_refusal;
+                serve::deliver_completion(reserve,[&](serve::GenerationStats& s,std::string&) {
+                    if(!refusal.empty()) s.engine_extra.emplace_back("state_cache_capture_refusal",serve::Json(refusal).dump());
+                },[&](serve::GenerationStats s,std::string e) {++completions;stats=std::move(s);error=std::move(e);});
+            } catch(const std::bad_alloc&) {escaped=true;}
+            more=n<0 || prefix_test_fail_after<0;
+            prefix_test_fail_after=-1;
+            require(!escaped && completions==1U,"terminal settle: the request ends exactly once, whichever allocation fails");
+            require(!PrefixAsyncCapture::slot && store->counters().inserted==0,
+                "terminal settle: the request's own capture is resolved before its receipt is read");
+            require(refusal=="prefix-capture-budget" || refusal=="prefix-capture-allocation-failed",
+                "terminal settle: a publication refused after the request's last step is named on its receipt");
+            const bool named=std::ranges::any_of(stats.engine_extra,[&](const auto& e) {
+                return e.first=="state_cache_capture_refusal" && e.second=="\""+std::string(refusal)+"\"";});
+            require(error.empty() ? named : error==serve::unavailable_completion_receipt && stats.error_status==500,
+                "terminal settle: the response names the refusal, or is the reserved failure");
+        }
+    }
     snapshot_shim=false;operations.clear();
 }
 

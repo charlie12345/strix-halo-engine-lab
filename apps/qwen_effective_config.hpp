@@ -868,16 +868,18 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
     // Every chunked GDN revision (C32 rev 2 / rev 3, C64) changes logits: EXACT keeps the exact recurrence bitwise,
     // so an explicit value under a requested EXACT (or quality) profile is refused instead of reaching the launcher's
     // active GDN bit. No --profile resolves the FAST preset (kImplicit).
-    // The same rule covers every other option of the bit-changing registry (PLE FP16 rows, GDN gates, index
-    // projections/scores, TR=8 attend): EXACT admits none of them, so the mask CLI and HTTP bind is empty.
-    if (result.prefill_option_mask && o.product_profile_requested &&
+    // The same rule covers every other candidate of the bit-changing registry (PLE FP16 rows, GDN gates, index
+    // projections/scores, TR=8 attend): each dispatches on its mask bit alone, so EXACT admits none of them. The READY
+    // hc_output_wmma bit is route-gated (live only on the FP16 WMMA prefill route, which EXACT never resolves).
+    const unsigned exact_refused = result.prefill_option_mask & ~kPrefillOptionsReady;
+    if (exact_refused && o.product_profile_requested &&
         *o.product_profile_requested != strix::profile::Name::fast && *o.product_profile_requested != strix::profile::Name::turbo) {
-        if (result.prefill_option_mask & prefill_option_bit(PrefillOption::gdn_fp16_chunk))
+        if (exact_refused & prefill_option_bit(PrefillOption::gdn_fp16_chunk))
             throw std::invalid_argument("chunked GDN prefill (STRIX_QPF2K_GDN_FP16_CHUNK / --gdn-fp16-chunk) changes logits "
                                         "and requires --profile fast|turbo");
         std::string names;
         for (unsigned i = 0; i < kPrefillOptions.size(); ++i)
-            if (result.prefill_option_mask & prefill_option_bit(i))
+            if (exact_refused & prefill_option_bit(i))
                 names += (names.empty() ? "" : ",") + std::string(kPrefillOptions[i].name);
         throw std::invalid_argument("bit-changing prefill option(s) " + names +
                                     " change logits and require --profile fast|turbo (EXACT keeps the reference bits)");

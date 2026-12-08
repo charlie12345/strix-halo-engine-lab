@@ -361,9 +361,10 @@ int main() try {
         auto sk_pending = parse({"decoder", "m", "1"});
         sk_pending.product_profile_inputs.allow_pending = true;
         (void)resolve_optimization_profile(sk_pending, q4, info, q4k, "qwen4-content", false);
-        expect(!sk.hc_splitk_capability && sk_pending.hc_splitk_capability && !sk_pending.q4k_a8g32_gate_up &&
-                !sk_exact.hc_splitk_capability,
-            "explicit STRIX_HC_SPLITK_DECODE=1 off the prompt column: an unqualified candidate, pending-admitted only, EXACT never");
+        expect(!sk.hc_splitk_capability, "explicit STRIX_HC_SPLITK_DECODE=1 off the prompt column needs the pending admission");
+        expect(sk_pending.hc_splitk_capability && !sk_pending.q4k_a8g32_gate_up,
+            "explicit STRIX_HC_SPLITK_DECODE=1 under --allow-pending: FAST exact set takes it");
+        expect(!sk_exact.hc_splitk_capability, "explicit STRIX_HC_SPLITK_DECODE=1: EXACT never");
         set_splitk(nullptr);
         auto u = parse({"decoder", "m", "1"});
         u.tokens.assign(8, 1);

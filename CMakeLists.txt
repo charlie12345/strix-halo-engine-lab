@@ -5940,6 +5940,7 @@ int main() { return 0; }"
         src/hip_integer_projection_runtime.hip
         src/hip_lm_head_launcher.hip
         src/hip_generation_output.hip
+        src/device/hip_dispatch_keepalive_owner.hip
         src/hip_moe_overlap_dispatcher.hip
         src/hip_shared_expert_launcher.hip
         src/core/lowprec_hip/dense_trellis.hip

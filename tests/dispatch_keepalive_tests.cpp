@@ -2,10 +2,13 @@
 // tick while disarmed, ticks at about the period while armed, nested scopes, a failing backend stops ticking without
 // affecting the owner, destruction while armed joins.
 #include "strix/device/dispatch_keepalive.hpp"
+#include "strix/device/dispatch_keepalive_owner.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -97,11 +100,40 @@ void failure_and_teardown_test() {
 
 }  // namespace
 
+// SDK-free handle (dispatch_keepalive_owner.hpp): no owner = an empty lease; an owner's leases arm the shared
+// keepalive and nest, and the last release disarms it (the shared scope under the handle).
+void owner_lease_test() {
+    require(!strix::device::lease_dispatch_keepalive(nullptr), "a lease without an owner must be empty");
+    struct Owner final : strix::device::DispatchKeepaliveOwner {
+        std::atomic<std::uint64_t> ticks{0};
+        DispatchKeepalive<std::function<bool()>> keepalive{std::chrono::microseconds(200), [this] { ++ticks; return true; }};
+        std::shared_ptr<void> lease() override {
+            return std::make_shared<DispatchKeepalive<std::function<bool()>>::Scope>(keepalive.scope());
+        }
+    } owner;
+    {
+        const auto outer = strix::device::lease_dispatch_keepalive(&owner);
+        {
+            const auto inner = strix::device::lease_dispatch_keepalive(&owner);
+            require(outer && inner, "an owner returned an empty lease");
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (owner.ticks.load() < 3U && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        require(owner.ticks.load() >= 3U, "the outer lease stopped ticking when the nested one was released");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    const auto after = owner.ticks.load();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    require(owner.ticks.load() == after, "the keepalive ticked after the last lease was released");
+}
+
 int main() try {
     policy_test();
     arm_test();
     failure_and_teardown_test();
-    std::puts("dispatch keepalive host tests: PASS (policy, disarmed, armed period, nested scopes, refusal, teardown)");
+    owner_lease_test();
+    std::puts("dispatch keepalive host tests: PASS (policy, disarmed, armed period, nested scopes, refusal, teardown, owner leases)");
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "dispatch keepalive host tests: FAIL: %s\n", e.what());

@@ -36,6 +36,27 @@ struct QsaTallScoreTile {
     static constexpr unsigned block_tiles(unsigned count) { return count / blocks + (count % blocks != 0U); }
 };
 
+// A panel WMMA CTA owns one 16-row query panel of one descriptor and `strips` consecutive
+// 64-block key strips. The panel's BF16 query (every head) is staged once per CTA and each
+// wave takes its 16-key B fragments straight from the pool, so neither the FP32 query nor the
+// keys are re-streamed per 64-key strip. Long calls use four strips; short calls keep one so
+// the grid stays as wide as the strip count. Every 16x16 tile and its K16/head order are
+// those of the per-strip scorer, so scores and maxima keep their bits.
+struct QsaPanelScoreTile {
+    static constexpr unsigned panel_rows = 16U;
+    static constexpr unsigned strip_blocks = 64U;
+    static constexpr unsigned max_strips = 4U;
+    static constexpr unsigned fill_strips = 64U; // a CTA takes more strips only past this many per strip
+    static constexpr unsigned strip_count(unsigned blocks) { return blocks / strip_blocks + (blocks % strip_blocks != 0U); }
+    static constexpr unsigned strips(unsigned blocks) {
+        return std::clamp(strip_count(blocks) / fill_strips, 1U, max_strips);
+    }
+    static constexpr unsigned chunks(unsigned blocks) {
+        const unsigned n = strip_count(blocks), s = strips(blocks);
+        return n / s + (n % s != 0U);
+    }
+};
+
 // One ordered attend tile keeps four 16-column query groups on one KV head.
 struct QsaAttendEightRowTile {
     static constexpr unsigned rows = 8U;

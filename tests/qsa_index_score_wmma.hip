@@ -267,17 +267,22 @@ void run(unsigned position, bool timing, bool packed) {
 } // namespace
 int main(int argc, char** argv) try {
     bool timing = false, packed = false;
+    long position = -1; // --position P: one long-context call (P prior tokens) instead of the two default calls
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--time") timing = true;
         else if (arg == "--packed") packed = true;
-        else throw std::invalid_argument("usage: qsa-index-score-wmma [--time] [--packed]");
+        else if (arg == "--position" && i + 1 < argc) position = std::stol(argv[++i]);
+        else throw std::invalid_argument("usage: qsa-index-score-wmma [--time] [--packed] [--position P]");
     }
+    if (position > 0 && (position % 64 != 0 || position > (1L << 20)))
+        throw std::invalid_argument("--position must be a positive multiple of 64 up to 1048576");
     hipDeviceProp_t p{}; check(hipGetDeviceProperties(&p, 0));
     const std::string arch(p.gcnArchName);
     require((arch == "gfx1151" || arch.starts_with("gfx1151:")) && p.warpSize == 32, "requires gfx1151 wave32");
     std::cout << std::setprecision(9) << "synthetic score-only arithmetic screen; model qualification pending\n";
     tails<16U>(); tails<32U>();
-    run(0U, timing, packed); run(16384U, timing, packed);
+    if (position > 0) run(static_cast<unsigned>(position), timing, packed);
+    else { run(0U, timing, packed); run(16384U, timing, packed); }
     return 0;
 } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

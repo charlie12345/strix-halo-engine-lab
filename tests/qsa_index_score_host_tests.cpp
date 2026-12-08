@@ -86,6 +86,19 @@ int main() try {
     bool empty_rejected = false;
     try { (void)median({}); } catch (const std::runtime_error&) { empty_rejected = true; }
     require(empty_rejected, "empty median accepted");
+    // Panel WMMA scorer grid: chunks x strips x 64 covers every block once; strips is monotone in [1, 4].
+    {
+        using P = QsaPanelScoreTile;
+        unsigned previous = 1U;
+        for (unsigned blocks = 1U; blocks <= (1U << 18U); blocks += blocks < 4096U ? 1U : 61U) {
+            const unsigned s = P::strips(blocks), c = P::chunks(blocks), span = s * P::strip_blocks;
+            require(s >= 1U && s <= P::max_strips && s >= previous, "panel strips range/monotone");
+            require(static_cast<std::uint64_t>(c) * span >= blocks && (c - 1U) * span < blocks, "panel chunks cover blocks once");
+            previous = s;
+        }
+        require(P::strips(4096U) == 1U && P::chunks(4096U) == 64U, "short calls keep the per-strip grid");
+        require(P::strips(65536U) == 4U && P::chunks(65536U) == 256U, "256K calls stage four strips per CTA");
+    }
     const auto score = prefill_option_bit(PrefillOption::index_score_wmma);
     const auto empty = [](const char*) -> const char* { return nullptr; };
     const auto optin = [](const char* key) -> const char* {

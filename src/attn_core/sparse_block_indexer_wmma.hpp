@@ -88,28 +88,103 @@ __device__ __forceinline__ void score_wmma_panel(const QsaRowsScoreViews<Rows>& 
 }
 #endif
 
-// Four wave32 tiles, each 16 query rows by 16 keys.
+// One CTA per QsaPanelScoreTile: a 16-row query panel of one descriptor (grid.x, panel
+// fastest so the CTAs sharing a key chunk run together) by `strips` 64-block key strips
+// (grid.y). The panel's BF16 query for every head is staged once; each wave of four reads
+// its 16 keys' B fragments from the pool into registers. Tiles, the K16 panel order, the
+// per-head ReLU and the ascending head sum are those of score_wmma_panel (same bits).
 template <unsigned Rows, bool Batch, bool Packed>
 __global__ __launch_bounds__(128) void index_score_wmma_kernel(
     QsaRowsScoreViews<Rows> single, const void* pooled_keys, std::uint32_t scored_blocks,
-    float* maxima, std::uint32_t maxima_stride, const ScoreGroup<Rows>* groups = nullptr) {
+    float* maxima, std::uint32_t maxima_stride, const ScoreGroup<Rows>* groups, std::uint32_t strips) {
 #if STRIX_HAS_WMMA_BF16_W32
-    static_assert(Rows % 16U == 0U);
+    using Tile = QsaPanelScoreTile;
+    static_assert(Tile::panel_rows == 16U && Tile::strip_blocks == 64U && Rows % Tile::panel_rows == 0U);
+    constexpr unsigned panels = Rows / Tile::panel_rows;
+    const unsigned group = blockIdx.x / panels, r0 = blockIdx.x % panels * Tile::panel_rows;
     const auto& views = [&]() -> const QsaRowsScoreViews<Rows>& {
-        if constexpr (Batch) return groups[blockIdx.z].views;
+        if constexpr (Batch) return groups[group].views;
         else return single;
     }();
     if constexpr (Batch) {
-        const auto& g = groups[blockIdx.z];
+        const auto& g = groups[group];
         scored_blocks = g.blocks; maxima = g.maxima; maxima_stride = g.maxima_stride;
     }
-    const unsigned base = blockIdx.x * 64U, r0 = blockIdx.y * 16U;
-    if (base >= scored_blocks) return; // uniform, before any barriers
-    __shared__ __align__(32) std::uint16_t keys[64][136], query[16][136];
-    load_score_wmma_keys<Packed>(keys, pooled_keys, base, scored_blocks, threadIdx.x);
-    score_wmma_panel(views, keys, query, base, r0, maxima, maxima_stride, threadIdx.x);
+    const unsigned first = blockIdx.y * strips * Tile::strip_blocks;
+    if (first >= scored_blocks) return; // uniform, before the barrier
+    using bf16x16 = unsigned short __attribute__((ext_vector_type(16)));
+    using f32x8 = float __attribute__((ext_vector_type(8)));
+    __shared__ __align__(32) std::uint16_t query[kHeads][16][136];
+    const unsigned tid = threadIdx.x, lane = tid % 32U, wave = tid / 32U;
+    for (unsigned z = tid; z < kHeads * 16U * kDim; z += 128U) {
+        const unsigned h = z / (16U * kDim), r = r0 + z / kDim % 16U, f = z % kDim;
+        // Dense-prefix rows may have no query projection; do not read it.
+        query[h][r - r0][f] = views.blocks[r] ? static_cast<std::uint16_t>(
+            __float_as_uint(views.index_query[r][h * kDim + f]) >> 16U) : 0U;
+    }
+    __syncthreads(); // the only barrier: the staged panel is read-only below
+    const auto fragment = [](const std::uint16_t* p) {
+        bf16x16 v;
+        const uint4 lo = reinterpret_cast<const uint4*>(p)[0], hi = reinterpret_cast<const uint4*>(p)[1];
+        __builtin_memcpy(&v, &lo, 16U);
+        __builtin_memcpy(reinterpret_cast<char*>(&v) + 16U, &hi, 16U);
+        return v;
+    };
+    const unsigned end = first + min(strips * Tile::strip_blocks, scored_blocks - first);
+    for (unsigned base = first; base < end; base += Tile::strip_blocks) {
+        const unsigned b = base + wave * 16U + lane % 16U;
+        // B fragments as load_score_wmma_keys stages them: truncated BF16, zeros past the scored blocks.
+        bf16x16 key[kDim / 16U];
+#pragma unroll
+        for (unsigned k = 0U; k < kDim / 16U; ++k) {
+            uint4 lo{}, hi{};
+            if (b < scored_blocks) {
+                if constexpr (Packed) {
+                    const auto* p = reinterpret_cast<const uint4*>(static_cast<const std::uint16_t*>(pooled_keys) +
+                        static_cast<std::uint64_t>(b) * kDim + k * 16U);
+                    lo = p[0]; hi = p[1];
+                } else {
+                    const auto* p = reinterpret_cast<const uint4*>(static_cast<const float*>(pooled_keys) +
+                        static_cast<std::uint64_t>(b) * kDim + k * 16U);
+                    const auto pack = [](uint4 x, uint4 y) {
+                        return uint4{(x.x >> 16U) | (x.y & 0xffff0000U), (x.z >> 16U) | (x.w & 0xffff0000U),
+                            (y.x >> 16U) | (y.y & 0xffff0000U), (y.z >> 16U) | (y.w & 0xffff0000U)};
+                    };
+                    lo = pack(p[0], p[1]); hi = pack(p[2], p[3]);
+                }
+            }
+            __builtin_memcpy(&key[k], &lo, 16U);
+            __builtin_memcpy(reinterpret_cast<char*>(&key[k]) + 16U, &hi, 16U);
+        }
+        f32x8 total{};
+#pragma unroll
+        for (unsigned h = 0U; h < kHeads; ++h) {
+            f32x8 dot{};
+#pragma unroll
+            for (unsigned k = 0U; k < kDim / 16U; ++k) {
+                const auto a = fragment(&query[h][lane % 16U][k * 16U]);
+                const f32x8 panel = STRIX_HIP_WMMA_BF16(a, key[k], f32x8{});
+                dot += panel;
+            }
+#pragma unroll
+            for (unsigned e = 0U; e < 8U; ++e) total[e] += fmaxf(dot[e], 0.0F);
+        }
+#pragma unroll
+        for (unsigned e = 0U; e < 8U; ++e) {
+            const unsigned r = r0 + 2U * e + lane / 16U;
+            const float score = total[e] / sqrtf(static_cast<float>(kDim));
+            if (b < views.blocks[r]) views.block_scores[r][b] = score;
+            if (maxima) {
+                float m = b < views.blocks[r] ? score : -INFINITY;
+                m = fmaxf(m, __shfl_xor(m, 1, 32));
+                m = fmaxf(m, __shfl_xor(m, 2, 32));
+                if ((lane & 3U) == 0U && b < views.blocks[r])
+                    maxima[static_cast<std::uint64_t>(r) * maxima_stride + b / kGroup] = m;
+            }
+        }
+    }
 #else
-    (void)single; (void)pooled_keys; (void)scored_blocks; (void)maxima; (void)maxima_stride; (void)groups;
+    (void)single; (void)pooled_keys; (void)scored_blocks; (void)maxima; (void)maxima_stride; (void)groups; (void)strips;
 #if defined(__HIP_DEVICE_COMPILE__)
     __builtin_trap();
 #endif
@@ -119,10 +194,11 @@ template <unsigned Rows, bool Batch>
 void launch_index_score_wmma(QsaRowsScoreViews<Rows> views, const void* keys, bool packed,
     unsigned max_blocks, float* maxima, unsigned maxima_stride, const ScoreGroup<Rows>* groups,
     unsigned count, hipStream_t stream) {
+    using Tile = QsaPanelScoreTile;
     const auto launch = [&]<bool Packed>() {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(index_score_wmma_kernel<Rows, Batch, Packed>),
-            dim3((max_blocks + 63U) / 64U, Rows / 16U, count), dim3(128), 0, stream,
-            views, keys, max_blocks, maxima, maxima_stride, groups);
+            dim3(Rows / Tile::panel_rows * count, Tile::chunks(max_blocks)), dim3(128), 0, stream,
+            views, keys, max_blocks, maxima, maxima_stride, groups, Tile::strips(max_blocks));
     };
     if (packed) launch.template operator()<true>();
     else launch.template operator()<false>();

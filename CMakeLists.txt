@@ -485,6 +485,10 @@ if(BUILD_TESTING)
             COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4_convert_test.py")
         set_tests_properties(strix-qwen4-convert-tests PROPERTIES
             LABELS "cpu;qwen;tools" TIMEOUT 120 SKIP_RETURN_CODE 77)
+        add_test(NAME strix-qwen-fast-gate-long-tests
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen_fast_gate_long_tests.py")
+        set_tests_properties(strix-qwen-fast-gate-long-tests PROPERTIES
+            LABELS "cpu;qwen;tools" TIMEOUT 60 SKIP_RETURN_CODE 77)
         # The gate capture test needs numpy + torch; register it only where both import,
         # so the CI evidence step never sees a skipped case.
         execute_process(COMMAND "${Python3_EXECUTABLE}" -c "import numpy, torch"

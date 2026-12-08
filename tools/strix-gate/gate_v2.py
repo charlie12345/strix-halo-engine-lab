@@ -364,6 +364,30 @@ def merge_flips(parts):
             "rms_weight_delta": math.sqrt(sum(p["rms_weight_delta"] ** 2 for p in parts) / len(parts)) if finite else None}
 
 
+def route_sites(flips, limit):
+    """Report only: per-layer candidate/null flip ratio pooled over the windows (rates, so unequal slot counts compare),
+    the worst site and how many sites exceed the pooled limit. Never gates; flip_ratio over all layers stays the gate."""
+    acc = {}
+    for f in flips:
+        for side in ("cand", "null"):
+            for layer, (slots, ids) in (f[side].get("per_layer") or {}).items():
+                s = acc.setdefault(str(layer), {"cand": [0, 0], "null": [0, 0]})[side]
+                s[0] += slots
+                s[1] += ids
+    sites = []
+    for layer, v in acc.items():
+        cr = v["cand"][1] / v["cand"][0] if v["cand"][0] else 0.0
+        nr = v["null"][1] / v["null"][0] if v["null"][0] else 0.0
+        ratio = (1.0 if cr == 0.0 else float("inf")) if nr == 0.0 else cr / nr
+        sites.append({"layer": int(layer) if layer.lstrip("-").isdigit() else layer, "ratio": ratio,
+                      "cand_flips": v["cand"][1], "null_flips": v["null"][1]})
+    if not sites:
+        return None
+    sites.sort(key=lambda x: (-x["ratio"], -x["cand_flips"], str(x["layer"])))
+    return {"worst": sites[0], "over_limit": sum(x["ratio"] > limit for x in sites), "count": len(sites),
+            "limit": limit, "sites": sites}
+
+
 def flip_ratio(cand, null):
     if null["rate"] == 0.0:
         return 1.0 if cand["rate"] == 0.0 else float("inf")
@@ -528,6 +552,9 @@ def verdict(windows, flips=None, limits=LIMITS, allow_null_floor=False, frozen_b
         for x in (cand, null):
             x["rate"] = x["ids"] / x["slots"] if x["slots"] else 0.0
         pooled["flips"] = {"cand": cand, "null": null, "ratio": flip_ratio(cand, null)}
+        sites = route_sites(flips, limits["max_flip_ratio"])  # report only, not a check
+        if sites:
+            pooled["flips"]["route_sites"] = sites
         checks["flip_ratio"] = pooled["flips"]["ratio"] <= limits["max_flip_ratio"]
     checks["classes"] = all(c["state"] != "fail" for c in (*pooled["classes"], *secondary))
     pooled["checks"] = checks
@@ -1456,6 +1483,11 @@ def pooled_line(p, limits=LIMITS):
     lines = [class_line(c, primary) for c in p.get("classes", [])]
     lines.extend(class_line(c, p["secondary_partition"]) for c in p.get("secondary_classes", []))
     lines.append(floor_line(p))
+    rs = p.get("flips", {}).get("route_sites")
+    if rs:
+        w = rs["worst"]
+        lines.append(f"ROUTE-SITES worst L{w['layer']} ratio {w['ratio']:.2f} (cand {w['cand_flips']} / null "
+                     f"{w['null_flips']}); sites over {rs['limit']:g}: {rs['over_limit']}/{rs['count']} (report only)")
     lim = {b: p["null_floor"][b]["limit" if p["null_floor"]["enabled"] else "absolute"] for b in FLOOR_BARS}
     if "total" in p:
         t = p["total"]

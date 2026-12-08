@@ -326,9 +326,11 @@ takes the single-request order. The effective configuration names the discovered
 
 Bundle depth and draft head switches: `STRIX_MTP_PROFILE_DRAFT_DEPTH=1..7` fixes the draft depth; the verify window
 is the smallest 2/4/8-row window holding depth + 1 rows and the draft fills it, so 2 runs as 3 and 4..6 run as 7
-(`fixed_depth_window_rows`). `STRIX_MTP_PROFILE_DRAFT_Q4=1` (off by default) gathers a target's static prefix draft
-vocabulary once as Q4_0 rows instead of reading the target's Q8_0 head rows every draft step; drafts are verified,
-so emitted ids are unchanged and only acceptance and draft cost move.
+(`fixed_depth_window_rows`). The single-request route gathers a target's static prefix draft vocabulary once as
+Q4_0 rows instead of reading the target's Q8_0 head rows every draft step (Qwen4: 214 MB -> 113 MB per draft step;
+Q4_K FAST C1 generation -3.2 % on code, -5.0 % on prose, ids equal). Drafts are verified, so emitted ids are
+unchanged and only acceptance and draft cost move. The served cohort route keeps the Q8_0 rows until measured.
+`STRIX_MTP_PROFILE_DRAFT_Q4=0` restores the Q8_0 rows; `=1` forces Q4_0 on the served route.
 
 Other engines use the same opt-out for their exact drafters (GLM MTP self-speculation, DeepSeek and MiniMax
 DSpark, Gemma4/Nemotron MTP drafter), which were already on by default.

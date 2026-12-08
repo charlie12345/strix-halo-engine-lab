@@ -285,10 +285,12 @@ inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& pr
     const auto prefix_vocabulary=in.vocabulary_dir.empty() &&
         strix::envcfg::flag("STRIX_MTP_PROFILE_DRAFT_VOCAB",true) && strix::envcfg::flag("STRIX_MTP_PROFILE_PREFIX_VOCAB",true)
         ?mtp_draft_prefix_vocabulary_spec(profile.target):std::string{};
-    // STRIX_MTP_PROFILE_DRAFT_Q4=1 (default off until its device A/B): the static prefix subset is gathered once as
-    // Q4_0 rows (draft_gather_rows_q4) instead of reading the target's Q8_0 head rows every draft step (Qwen4:
-    // 98337 rows, 214 MB -> 113 MB per step). Drafts are verified by the target: acceptance may change, emitted ids not.
-    const bool prefix_q4 = !prefix_vocabulary.empty() && strix::envcfg::flag("STRIX_MTP_PROFILE_DRAFT_Q4", false);
+    // STRIX_MTP_PROFILE_DRAFT_Q4: the static prefix subset is gathered once as Q4_0 rows (draft_gather_rows_q4) instead
+    // of reading the target's Q8_0 head rows every draft step (Qwen4: 98337 rows, 214 MB -> 113 MB per step). Drafts
+    // are verified by the target: acceptance may change, emitted ids do not. Default ON for the single-request route,
+    // where it was measured (Qwen4 Q4_K FAST C1, ABBA, ids equal: code -3.2 %, prose -5.0 % generation time); the
+    // served cohort route keeps the Q8_0 rows until measured there. =0 restores the Q8_0 rows, =1 forces Q4_0.
+    const bool prefix_q4 = !prefix_vocabulary.empty() && strix::envcfg::flag("STRIX_MTP_PROFILE_DRAFT_Q4", !in.served);
     const std::uint32_t depth = profile_mtp_bundle_draft_depth(profile, in.served);
     for (const auto& [key,value]:mtp_production_bundle_options) {
         // A target without the batched verify window verifies row by row: no window options.

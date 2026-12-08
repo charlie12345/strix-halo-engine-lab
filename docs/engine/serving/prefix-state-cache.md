@@ -704,6 +704,12 @@ through the one-fence cohort restore (`cohort_restore_allowed`); in-flight joini
 stays strict L0. `--prefix-cache contract` accepts `l0` (default) and `l1`. These
 explicit modes require the existing resolved RAM budget.
 
+Explicit L1 (host budget or contract) keeps prompt groups and window cohorts but
+resolves nested prompts off (`batch_cache_l1_nest_off`, reason `l1-restore-nest-off`),
+because nesting is outside the L1 contract. With the default 2048 nest rows, a T8192
+suffix could otherwise never capture or restore. `STRIX_BATCH_CACHE_SOLO=0` keeps the
+incumbent scheduler.
+
 An L1 request without intermediate marks requests its publication endpoint, the last
 full-T boundary below the prompt end. When the next unit there belongs to another owner
 (tail, window or serial rows), a producer whose units below the boundary ran alone on

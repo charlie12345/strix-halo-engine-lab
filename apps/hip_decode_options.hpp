@@ -736,6 +736,9 @@ struct Options {
     // Batch restore admits only the solo suffix class (qwen_suffix_solo_class): no nested prompts, no prompt groups,
     // no prompt-window cohorts. resolve_batch_cache_scheduler finalizes this after HTTP slot admission.
     bool batch_cache_solo = false;
+    // Explicit L1 keeps prompt groups and window cohorts but never nests a prompt (nesting is outside the L1 contract:
+    // qwen_l1_cross_owner_capture_eligible, the L1 restore refusal). Reason "l1-restore-nest-off".
+    bool batch_cache_l1_nest_off = false;
     std::string batch_cache_solo_reason = "not-batch";
     bool prefix_cache = true;
     bool prefix_cache_contract = false;

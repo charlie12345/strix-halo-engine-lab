@@ -1631,7 +1631,7 @@ public:
         : options_(options), model_(model), compiled_(compiled), qualified_(qualified), activated_(activated),
           enable_draft_(std::move(enable_draft)), slots_(std::move(slots)), interleave_(interleave),
           serial_rows_per_step_(serial_rows_per_step ? serial_rows_per_step : 1U),joint_(slots_.size(),MtpBatchWindowController::rule_from_env(options.baseline)),policy_joint_(slots_.size(),MtpBatchWindowController::rule_from_env(options.baseline)) {
-        if(options_.batch_cache_solo) nest_rows_=0; // resolved solo suffix class (resolve_batch_cache_scheduler)
+        if(options_.batch_cache_solo || options_.batch_cache_l1_nest_off) nest_rows_=0; // resolve_batch_cache_scheduler
         stats_.nest_rows_limit=nest_rows_;
         if (slots_.empty()) throw std::invalid_argument("batched MTP decoding needs a slot");
         usable_slots_.store(slots_.size(), std::memory_order_relaxed);

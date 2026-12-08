@@ -622,6 +622,13 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         const auto kept=resolve({parse(l0),kept_env},memory).options;
         expect(!kept.batch_cache_solo && kept.prefix_batch_cert==1 && kept.batch_cache_solo_reason=="STRIX_BATCH_CACHE_SOLO=0",
             "qcq: STRIX_BATCH_CACHE_SOLO=0 keeps the incumbent scheduler");
+        auto l1=budget; l1.insert(l1.end(),{"--prefix-batch-cert","l1"});
+        const auto l1o=resolve({parse(l1),base},memory).options;
+        expect(!l1o.batch_cache_solo && l1o.batch_cache_l1_nest_off && l1o.prefix_batch_cert==3 &&
+            l1o.batch_cache_solo_reason=="l1-restore-nest-off","explicit budget + L1 keeps groups and windows, nesting off");
+        const auto l1kept=resolve({parse(l1),kept_env},memory).options;
+        expect(!l1kept.batch_cache_l1_nest_off && l1kept.batch_cache_solo_reason=="STRIX_BATCH_CACHE_SOLO=0",
+            "STRIX_BATCH_CACHE_SOLO=0 keeps nesting under L1");
         auto capture=budget; capture.insert(capture.end(),{"--prefix-batch-cert","capture"});
         const auto cap=resolve({parse(capture),base},memory).options;
         expect(!cap.batch_cache_solo && cap.prefix_batch_cert==2 && cap.batch_cache_solo_reason=="no-l0-restore",

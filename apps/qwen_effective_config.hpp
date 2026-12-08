@@ -2280,12 +2280,19 @@ inline void resolve_batch_cache_scheduler(Options& o, const Environment& env,
     std::optional<std::uint32_t> admitted_slots=std::nullopt) {
     if(admitted_slots) o.http_batch=*admitted_slots;
     o.batch_cache_solo=false;
+    o.batch_cache_l1_nest_off=false;
     if(!admitted_slots && o.http_serve && o.mtp.enabled && !o.http_batch_explicit && o.http_batch==1) {
         o.batch_cache_solo_reason="capacity-pending";return;
     }
     if(!o.http_serve || !o.mtp.enabled || o.http_batch<=1) {o.batch_cache_solo_reason="not-batch";return;}
     if(o.baseline || !cache_defaults_suppression(o,env).empty()) {o.batch_cache_solo_reason="suppressed";return;}
     auto& a=*o.cache_activation;
+    // Explicit L1 (budget or contract): groups and window cohorts stay, nesting is off (outside the L1 contract; with
+    // the default 2048 nest rows a T8192 suffix could never capture or restore). STRIX_BATCH_CACHE_SOLO=0 keeps it.
+    const bool l1=o.prefix_cache && o.prefix_batch_cert==3 &&
+        (a.automatic_path ? o.prefix_cache_contract : o.prefix_cache_host_bytes!=0);
+    if(l1 && env_is(env,"STRIX_BATCH_CACHE_SOLO","0")) {o.batch_cache_solo_reason="STRIX_BATCH_CACHE_SOLO=0";return;}
+    if(l1) {o.batch_cache_l1_nest_off=true; o.batch_cache_solo_reason="l1-restore-nest-off"; return;}
     if(a.automatic_path) {
         o.batch_cache_solo_reason=o.prefix_cache_contract?"contract-keeps-scheduler":"automatic-unqualified";
         return;
@@ -2335,6 +2342,7 @@ inline serve::Json cache_activation_json(const Options& o) {
     auto out=serve::Json::object();
     out.set("requested",serve::Json(a.prefix_requested));
     out.set("batch_cache_solo",serve::Json(o.batch_cache_solo));
+    out.set("batch_cache_l1_nest_off",serve::Json(o.batch_cache_l1_nest_off));
     out.set("batch_cache_solo_reason",serve::Json(o.batch_cache_solo_reason));
     out.set("effective",a.finalized?serve::Json(a.prefix):serve::Json());
     out.set("session_requested",serve::Json(a.session_requested));

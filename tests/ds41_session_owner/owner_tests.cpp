@@ -26,6 +26,7 @@
 #include "strix/serve/deepseek_chat.hpp"
 #include "strix/serve/prefill_admission.hpp"
 #include "strix/serve/prefill_group.hpp"
+#include "strix/serve/step_gap.hpp"
 #include "strix/ds41_dense_plan.hpp"
 #include "strix/serve/session_api.hpp"
 #include "strix/serve/session_reservation.hpp"

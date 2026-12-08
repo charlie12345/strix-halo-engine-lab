@@ -1,0 +1,109 @@
+// Residency policy of repacked weight images (include/strix/core/pack_residency.hpp): the budget rule, no
+// eviction on a cyclic layer order (the decode round), scratch fallback past the budget, epoch release.
+#include "strix/core/pack_residency.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+namespace {
+
+int failures = 0;
+void check(bool ok, const char* what) {
+    if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); ++failures; }
+}
+
+struct Key {
+    std::uintptr_t weights = 0;
+    std::uint32_t width = 0, outputs = 0;
+    bool operator==(const Key&) const = default;
+};
+
+using strix::core::PackResidencyBudget;
+using strix::core::ResidentPackTable;
+
+void test_budget_rule() {
+    constexpr std::uint64_t gib = 1ULL << 30U;
+    check(PackResidencyBudget::budget_for(64U * gib, PackResidencyBudget::kAuto) == 4U * gib, "auto budget = free / 16");
+    check(PackResidencyBudget::budget_for(64U * gib, 0U) == 0U, "override 0 turns residency off");
+    check(PackResidencyBudget::budget_for(0U, 1536U) == 1536ULL << 20U, "override in MiB ignores free memory");
+    check(PackResidencyBudget::budget_for(0U, PackResidencyBudget::kAuto - 1U) == PackResidencyBudget::kAuto, "huge override saturates");
+    PackResidencyBudget b;
+    check(!b.admit(1U), "nothing admitted before the budget is resolved");
+    b.resolve(1600U, PackResidencyBudget::kAuto);
+    b.resolve(1U << 30U, PackResidencyBudget::kAuto);
+    check(b.budget() == 100U, "first resolution wins");
+    check(!b.admit(0U), "empty image is not admitted");
+    check(b.admit(60U) && b.admit(40U) && !b.admit(1U), "admission stops exactly at the budget");
+    b.release(40U);
+    check(b.used() == 60U && b.admit(40U), "release returns bytes");
+}
+
+// Replays a decode-like schedule: `rounds` passes over `layers` matrices of `bytes` each, resident first, then two LRU
+// scratch slots (the incumbent cache). Returns the number of repacks.
+std::uint64_t replay(std::uint64_t budget_bytes, unsigned layers, unsigned rounds, std::uint64_t bytes, bool residency) {
+    PackResidencyBudget budget;
+    budget.resolve(0U, residency ? budget_bytes >> 20U : 0U);
+    ResidentPackTable<Key> table;
+    struct Slot { Key key; bool valid = false; std::uint64_t used = 0; } slots[2];
+    std::uint64_t clock = 0, packs = 0;
+    std::vector<int> storage(layers);
+    for (unsigned r = 0; r < rounds; ++r)
+        for (unsigned l = 0; l < layers; ++l) {
+            const Key key{reinterpret_cast<std::uintptr_t>(&storage[l]), 2048U, 12288U};
+            if (table.find(key, 0U)) continue;
+            bool hit = false;
+            for (auto& s : slots)
+                if (s.valid && s.key == key) { s.used = ++clock; hit = true; }
+            if (hit) continue;
+            ++packs;
+            if (budget.admit(bytes)) { table.add(key, &storage[l], bytes, 0U); continue; }
+            Slot& s = slots[0].used <= slots[1].used ? slots[0] : slots[1];
+            s = Slot{key, true, ++clock};
+        }
+    return packs;
+}
+
+void test_cyclic_schedule() {
+    constexpr std::uint64_t mib = 1ULL << 20U, image = 27U * mib;
+    // Incumbent: two slots over 30 layers miss on every call.
+    check(replay(0U, 30U, 4U, image, false) == 120U, "two scratch slots repack every layer every round");
+    // Whole working set resident: one pack per matrix, then none.
+    check(replay(30U * image, 30U, 4U, image, true) == 30U, "resident set packs each matrix once");
+    // Budget for 10 of 30: the 10 stay (no churn), the other 20 repack per round as before, never more.
+    const std::uint64_t partial = replay(10U * image, 30U, 4U, image, true);
+    check(partial == 10U + 20U * 4U, "partial budget keeps admitted images and repacks only the rest");
+    check(partial <= replay(0U, 30U, 4U, image, false), "never more repacks than the incumbent");
+    // Prefill order (each matrix used several times back to back) keeps the scratch hit pattern.
+    check(replay(0U, 1U, 8U, image, true) == 1U, "back-to-back uses of one matrix pack once");
+}
+
+void test_epoch_release() {
+    PackResidencyBudget budget;
+    budget.resolve(0U, 1U);
+    ResidentPackTable<Key> table;
+    int a = 0, b = 0;
+    const Key ka{reinterpret_cast<std::uintptr_t>(&a), 512U, 2048U}, kb{reinterpret_cast<std::uintptr_t>(&b), 512U, 2048U};
+    check(budget.admit(1000U) && budget.admit(2000U), "admit two images");
+    table.add(ka, &a, 1000U, 3U);
+    table.add(kb, &b, 2000U, 3U);
+    check(table.find(ka, 3U) == &a && table.find(kb, 3U) == &b, "keys find their own image");
+    check(table.find(ka, 4U) == nullptr, "an image of another epoch is never returned");
+    check(!table.has_stale(3U) && table.has_stale(4U), "stale detection");
+    const auto stale = table.take_stale(4U, budget);
+    check(stale.size() == 2U && table.size() == 0U && budget.used() == 0U, "epoch change releases every image and its bytes");
+    const Key kc{reinterpret_cast<std::uintptr_t>(&a), 512U, 4096U};
+    check(!(kc == ka), "shape is part of the key");
+}
+
+} // namespace
+
+int main() {
+    test_budget_rule();
+    test_cyclic_schedule();
+    test_epoch_release();
+    if (failures != 0) return EXIT_FAILURE;
+    std::puts("pack_residency_tests: PASS");
+    return EXIT_SUCCESS;
+}

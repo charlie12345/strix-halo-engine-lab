@@ -128,6 +128,140 @@ __global__ __launch_bounds__(32U * Waves) void exact_batched_expert_projection_k
     }
 }
 
+// Tile trait (pi-exact2; contract and layout: moe_core::exact_tile_* in strix/moe/exact_grouped_workspace.hpp). The same
+// dot as exact_batched_expert_projection_kernel, evaluated depth-first by one thread per (pair, output): leaf u of a slab
+// is the FMA chain acc + a * w from +0 over its M contiguous positions (features t + 256 m, m ascending), the slab's 8
+// leaves reduce as recursive halves (tree strides 128 / 64 / 32), and the 32 slab values merge through a binary counter
+// (strides 16 .. 1), left operand first as in the wave form. A block owns 64 pairs x 64 outputs of one expert; each
+// thread 4 pairs x 4 outputs. The activation and the dequantised weight slab (load_weight<Kind>, the serial values)
+// stage through LDS, so each operand load feeds 4 FMAs in registers and each staged value 64 (instead of 4).
+// v[4 i + k] is pair 4 ty + i, output 4 tx + k.
+template <std::uint32_t Terms, std::uint32_t Leaves>
+__device__ __forceinline__ void exact_tile_subtree(const float* as, const float* ws, std::uint32_t leaf,
+    std::uint32_t ta, std::uint32_t tw, float (&v)[16]) {
+    if constexpr (Leaves == 1U) {
+#pragma unroll
+        for (std::uint32_t x = 0; x < 16U; ++x) v[x] = 0.0F;
+#pragma unroll
+        for (std::uint32_t m = 0; m < Terms; ++m) {
+            const auto s = leaf * Terms + m;
+            const float4 a4 = *reinterpret_cast<const float4*>(as + s * moe_core::exact_tile_pairs + ta);
+            const float4 w4 = *reinterpret_cast<const float4*>(ws + s * moe_core::exact_tile_outputs + tw);
+            const float a[4] = {a4.x, a4.y, a4.z, a4.w}, w[4] = {w4.x, w4.y, w4.z, w4.w};
+#pragma unroll
+            for (std::uint32_t i = 0; i < 4U; ++i)
+#pragma unroll
+                for (std::uint32_t k = 0; k < 4U; ++k) v[4U * i + k] += a[i] * w[k];
+        }
+    } else {
+        float right[16];
+        exact_tile_subtree<Terms, Leaves / 2U>(as, ws, leaf, ta, tw, v);
+        exact_tile_subtree<Terms, Leaves / 2U>(as, ws, leaf + Leaves / 2U, ta, tw, right);
+#pragma unroll
+        for (std::uint32_t x = 0; x < 16U; ++x) v[x] = v[x] + right[x];
+    }
+}
+
+// Binary-counter merge of slab b's value into the pending partials (level L = tree stride 16 >> L): bit L of b set ->
+// carry = pending[L] + carry (left sibling first) and go up; clear -> park carry at level L. Compile-time levels keep
+// pending in registers.
+template <std::uint32_t L>
+__device__ __forceinline__ void exact_tile_merge(std::uint32_t b, float (&pending)[5][16], float (&carry)[16]) {
+    if (((b >> L) & 1U) == 0U) {
+#pragma unroll
+        for (std::uint32_t x = 0; x < 16U; ++x) pending[L][x] = carry[x];
+        return;
+    }
+#pragma unroll
+    for (std::uint32_t x = 0; x < 16U; ++x) carry[x] = pending[L][x] + carry[x];
+    if constexpr (L + 1U < 5U) exact_tile_merge<L + 1U>(b, pending, carry);
+}
+
+// input: rows in tile order (moe_core::exact_tile_position of width); out_group != 0 stores output o at
+// (o / out_group) * out_group + exact_tile_position(o % out_group, out_group) (the gate/up slots in the down's order).
+template <typename Input, WeightKind Kind, std::uint32_t Terms>
+__global__ __launch_bounds__(moe_core::exact_tile_threads) void exact_tiled_expert_projection_kernel(
+    ExactAddr<const Input> input, std::uint32_t top_k, const void* weights, std::uint32_t outputs,
+    const std::uint32_t* offsets, const std::uint32_t* pairs, ExactAddr<float> out, std::uint32_t out_offset,
+    std::uint32_t out_group, const std::uint32_t* status) {
+    namespace mc = moe_core;
+    static_assert(mc::exact_tile_slab_leaves == 8U && mc::exact_tile_slabs == 32U && mc::exact_tile_threads == 256U &&
+        mc::exact_tile_pairs == 64U && mc::exact_tile_outputs == 64U, "the body below is written for this tile");
+    static_assert(Kind != WeightKind::h32_iq4_nl, "lane-transformed activations stay on the wave form");
+    extern __shared__ float4 exact_tile_lds[];
+    if (*status != 0U) return;
+    const auto expert = static_cast<std::uint32_t>(blockIdx.y);
+    const auto o0 = static_cast<std::uint32_t>(blockIdx.x) * mc::exact_tile_outputs;
+    const auto begin = offsets[expert], end = offsets[expert + 1U];
+    if (begin == end) return;   // block-uniform: no thread reaches a barrier
+    static_assert(Terms >= 1U && Terms <= mc::exact_tile_max_terms);
+    constexpr std::uint32_t width = Terms * mc::exact_tile_leaves, terms = Terms;
+    constexpr std::uint32_t slab = mc::exact_tile_slab_leaves * terms;   // positions per slab
+    auto* as = reinterpret_cast<float*>(exact_tile_lds);      // [slab position][64 pairs]
+    auto* ws = as + slab * mc::exact_tile_pairs;              // [slab position][64 outputs]
+    const auto tid = static_cast<std::uint32_t>(threadIdx.x);
+    const auto ta = 4U * (tid / 16U), tw = 4U * (tid % 16U);
+    // Staging: activation row / weight row sp, quarter q. Activations: positions [q 2M, q 2M + 2M) of the slab.
+    // Weights: superblock column m = q, q + 4 (< M), all 8 leaves (one K-block per unit: shared scale loads).
+    const auto sp = tid % 64U, quarter = tid / 64U;
+    const auto wrow = static_cast<std::uint64_t>(expert) * outputs + o0 + sp;
+    for (auto tile = begin; tile < end; tile += mc::exact_tile_pairs) {
+        const auto sp_pair = pairs[tile + sp < end ? tile + sp : tile];
+        const Input* arow = input.at(sp_pair / top_k, sp_pair % top_k);
+        float pending[5][16], carry[16];
+#pragma unroll
+        for (std::uint32_t l = 0; l < 5U; ++l)
+#pragma unroll
+            for (std::uint32_t x = 0; x < 16U; ++x) pending[l][x] = 0.0F;
+        for (std::uint32_t b = 0; b < mc::exact_tile_slabs; ++b) {
+            __syncthreads();   // the previous slab's reads are done
+            const auto base = b * slab;
+#pragma unroll
+            for (std::uint32_t i = 0; i < 2U * terms; ++i) {
+                const auto s = quarter * 2U * terms + i;
+                as[s * mc::exact_tile_pairs + sp] = load_activation(arow + base + s);
+            }
+            // Leaf u of slab b is tree leaf t = bitrev8(8 b + u) = bitrev3(u) * 32 + bitrev5(b).
+            const auto residue_low = mc::exact_tile_bitrev8(b) >> 3U;
+            for (auto m = quarter; m < terms; m += 4U) {
+#pragma unroll
+                for (std::uint32_t u = 0; u < 8U; ++u) {
+                    const auto t = (mc::exact_tile_bitrev8(u) >> 5U) * 32U + residue_low;
+                    ws[(u * terms + m) * mc::exact_tile_outputs + sp] =
+                        load_weight<Kind>(weights, width, wrow, t + mc::exact_tile_leaves * m);
+                }
+            }
+            __syncthreads();
+            exact_tile_subtree<Terms, mc::exact_tile_slab_leaves>(as, ws, 0U, ta, tw, carry);
+            exact_tile_merge<0U>(b, pending, carry);
+        }
+        // After slab 31 (all counter bits set) carry holds the 16 whole dots.
+#pragma unroll
+        for (std::uint32_t i = 0; i < 4U; ++i) {
+            if (tile + ta + i >= end) break;
+            const auto pair = pairs[tile + ta + i];
+            float* row = out.at(pair / top_k, pair % top_k) + out_offset;
+#pragma unroll
+            for (std::uint32_t k = 0; k < 4U; ++k) {
+                const auto o = o0 + tw + k;
+                const auto at = out_group ? o / out_group * out_group + mc::exact_tile_position(o % out_group, out_group) : o;
+                row[at] = carry[4U * i + k];
+            }
+        }
+    }
+}
+
+// Rows of the routed input in tile order (moe_core::exact_tile_position): a copy, no arithmetic.
+template <typename Storage>
+__global__ void exact_tile_permute_rows_kernel(ExactAddr<const Storage> input, Storage* tiled, std::uint32_t width,
+    const std::uint32_t* status) {
+    if (*status != 0U) return;
+    const auto f = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const auto r = static_cast<std::uint32_t>(blockIdx.y);
+    if (f >= width) return;
+    tiled[static_cast<std::uint64_t>(r) * width + moe_core::exact_tile_position(f, width)] = input.at(r, 0U)[f];
+}
+
 template <typename Storage>
 __global__ void exact_grouped_merge_kernel(ExactAddr<const float> dots, ExactAddr<const float> route_weights,
     ExactAddr<Storage> outputs, std::uint32_t top_k, std::uint32_t hidden, const std::uint32_t* status) {

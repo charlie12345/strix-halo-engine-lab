@@ -3142,14 +3142,20 @@ int main(int argc, char** argv) try {
     if (argc > 1 && std::string_view(argv[1]) == "--rows-bench") { rows_bench(); return 0; }
     if (argc > 1 && std::string_view(argv[1]) == "--exact-moe-grouped") {
         // q4pf-P1: grouped exact routed experts == serial row loop, every output byte (argv[2] rows, default 512;
-        // argv[3] grouped chunk rows, default 0 = the prompt step's cap).
+        // argv[3] grouped chunk rows, default 0 = the prompt step's cap; argv[4] grouped form: 0 wave, 1 tile trait,
+        // default both).
         const auto rows = argc > 2 ? static_cast<std::uint32_t>(std::atoi(argv[2])) : 512U;
         const auto chunk = argc > 3 ? static_cast<std::uint32_t>(std::atoi(argv[3])) : 0U;
-        for (const std::uint32_t down : {12U, 13U, 14U, 7U}) {  // Q4_K, Q5_K, Q6_K down (UD pack), Q5_1 down (Q4_K file)
-            const auto r = moe_exact_grouped_selftest(rows, down, 11U + down, chunk);
-            std::cout << "exact grouped moe rows " << rows << " chunk " << chunk << " down " << down << ": " << r[1] << " of " << r[0]
-                      << " differ, serial " << r[2] << " ms, grouped " << r[3] << " ms\n";
-            require(r[1] == 0.0, "exact grouped routed experts differ from the serial row loop");
+        const int only = argc > 4 ? std::atoi(argv[4]) : -1;
+        for (const int tile : {0, 1}) {
+            if (only >= 0 && tile != only) continue;
+            for (const std::uint32_t down : {12U, 13U, 14U, 7U}) {  // Q4_K, Q5_K, Q6_K down (UD pack), Q5_1 down (Q4_K file)
+                const auto r = moe_exact_grouped_selftest(rows, down, 11U + down, chunk, tile);
+                std::cout << "exact grouped moe rows " << rows << " chunk " << chunk << " down " << down << " form "
+                          << (tile ? "tile" : "wave") << ": " << r[1] << " of " << r[0] << " differ, serial " << r[2]
+                          << " ms, grouped " << r[3] << " ms\n";
+                require(r[1] == 0.0, "exact grouped routed experts differ from the serial row loop");
+            }
         }
         return 0;
     }

@@ -12,6 +12,7 @@
 #include "core/gemv_tree.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
+#include "strix/lever.hpp"
 #include "core/row_layout.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "strix/moe_route_bf16.hpp"
@@ -1365,6 +1366,56 @@ void exact_grouped_project(WeightKind kind, ExactAddr<const In> input, std::uint
     check_hip(hipGetLastError(), "exact grouped projection");
 }
 
+// pi-exact2 tile trait of the projection above (exact_tiled_expert_projection_kernel): the same dots, one thread per
+// (pair, output) walking the fixed tree depth-first over operands stored in tile order. Bitwise to the wave form by
+// construction (tests/moe_exact_grouped_order_tests.cpp tile_dot; device: moe_exact_grouped_selftest grouped == serial).
+// STRIX_MOE_EXACT_TILE=0 restores the wave form.
+inline constexpr strix::lever::Decl exact_grouped_tile_lever{
+    .name = "moe_exact_grouped_tile", .env = "STRIX_MOE_EXACT_TILE", .exactness = strix::lever::Exactness::bitwise,
+    .default_on = true, .source = "moe_exact_grouped_selftest 8192 rows: grouped == serial bytes, 105-121 vs 261-275 ms per layer; Qwen4 UD "
+        "EXACT 8K prefill 21.3/22.3 -> 16.6/16.8 s, logits equal on/off"};
+bool exact_grouped_tile_enabled() {
+    static const bool on = strix::lever::select(exact_grouped_tile_lever, {}).on;
+    return on;
+}
+constexpr bool exact_tile_kind(WeightKind kind) { return kind != WeightKind::h32_iq4_nl; }
+
+template <typename In>
+void exact_grouped_project_tile(WeightKind kind, ExactAddr<const In> input, std::uint32_t K, std::uint32_t E, const void* w,
+    std::uint32_t width, std::uint32_t outs, const std::uint32_t* offsets, const std::uint32_t* pairs, ExactAddr<float> out,
+    std::uint32_t out_offset, std::uint32_t out_group, const std::uint32_t* status, hipStream_t stream) {
+    if (!moe_core::exact_tile_width(width) || outs % moe_core::exact_tile_outputs || !exact_tile_kind(kind))
+        throw std::invalid_argument("exact grouped tile projection: geometry or weight kind");
+    const auto lds = static_cast<unsigned>(moe_core::exact_tile_lds_bytes(width));
+    const dim3 grid(outs / moe_core::exact_tile_outputs, E), block(moe_core::exact_tile_threads);
+    const auto terms = width / moe_core::exact_tile_leaves;
+#define STRIX_EXACT_TILE_TERMS(kind_name, n) \
+    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_tiled_expert_projection_kernel<In, WeightKind::kind_name, n>), grid, block, lds, \
+        stream, input, K, w, outs, offsets, pairs, out, out_offset, out_group, status)
+#define STRIX_EXACT_TILE_CASE(kind_name) \
+    if (terms == 8U) STRIX_EXACT_TILE_TERMS(kind_name, 8U); \
+    else if (terms == 4U) STRIX_EXACT_TILE_TERMS(kind_name, 4U); \
+    else STRIX_EXACT_TILE_TERMS(kind_name, 2U)
+    switch (kind) {
+    case WeightKind::f32: STRIX_EXACT_TILE_CASE(f32); break;
+    case WeightKind::f16: STRIX_EXACT_TILE_CASE(f16); break;
+    case WeightKind::bf16: STRIX_EXACT_TILE_CASE(bf16); break;
+    case WeightKind::q8_0: STRIX_EXACT_TILE_CASE(q8_0); break;
+    case WeightKind::iq4_nl: STRIX_EXACT_TILE_CASE(iq4_nl); break;
+    case WeightKind::iq4_xs: STRIX_EXACT_TILE_CASE(iq4_xs); break;
+    case WeightKind::q5_1: STRIX_EXACT_TILE_CASE(q5_1); break;
+    case WeightKind::q4_k: STRIX_EXACT_TILE_CASE(q4_k); break;
+    case WeightKind::q5_k: STRIX_EXACT_TILE_CASE(q5_k); break;
+#define STRIX_GGML_KIND_CASE(k, type) case WeightKind::k: STRIX_EXACT_TILE_CASE(k); break;
+    STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE)
+#undef STRIX_GGML_KIND_CASE
+        default: break;
+    }
+#undef STRIX_EXACT_TILE_CASE
+#undef STRIX_EXACT_TILE_TERMS
+    check_hip(hipGetLastError(), "exact grouped tile projection");
+}
+
 // Whole grouped chain of `count` rows (gate/up, activation, down and merge all grouped): the serial chain's values
 // (known-window exact rows on the serial chain, exact_serial_rows_enqueue, and moe_exact_grouped_selftest). The status
 // word is sticky across consecutive row chunks: only the first chunk clears it with the counts.
@@ -1373,7 +1424,8 @@ void enqueue_exact_grouped_moe(const HipMoeExpertsLauncherConfig& c, std::uint32
     ExactAddr<const Storage> inputs, ExactAddr<const std::uint32_t> routes, ExactAddr<const float> route_weights,
     ExactAddr<Storage> outputs, WeightKind gate_kind, const void* gate, WeightKind up_kind, const void* up, bool fused,
     WeightKind down_kind, const void* down, void* workspace, std::uint64_t workspace_bytes, hipStream_t stream,
-    bool clear_status = true) {
+    bool clear_status = true, int tile_mode = -1) {
+    static_assert(sizeof(Storage) <= sizeof(float), "the tiled input copy lives in the down dots' region");
     const std::uint32_t H = c.hidden_size, I = c.intermediate_size, E = c.expert_count, K = c.top_k;
     if (H % kExactOut || I % kExactOut || (2U * I) % kExactOut || count == 0U ||
         static_cast<std::uint64_t>(count) * K > moe_core::exact_grouped_max_pairs || workspace_bytes < exact_grouped_workspace_bytes(count, c))
@@ -1390,6 +1442,32 @@ void enqueue_exact_grouped_moe(const HipMoeExpertsLauncherConfig& c, std::uint32
         hipMemsetAsync(counts, 0, E * sizeof(std::uint32_t), stream), "exact grouped clear");
     exact_grouped_lists(count, K, E, routes, route_weights, status, counts, cursor, offsets, pairs, stream);
     const ExactAddr<float> slot_addr{slots, 2ULL * I * K, 2ULL * I};
+    const bool tile = (tile_mode < 0 ? exact_grouped_tile_enabled() : tile_mode != 0) && moe_core::exact_tile_chain(H, I) &&
+        (tile_mode > 0 || moe_core::exact_tile_step(P, E)) && inputs.slot == 0U && exact_tile_kind(gate_kind) && exact_tile_kind(up_kind) && exact_tile_kind(down_kind);
+    if (tile) {
+        // Tile trait: the routed rows copied into tile order in the dots region (count x H <= P x H floats; dead until
+        // the down projection writes it), gate/up slots stored in the intermediate's tile order (the activation is
+        // elementwise), down reads them as they are and stores dots in natural order for the unchanged merge.
+        auto* tiled = reinterpret_cast<Storage*>(dots);
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_tile_permute_rows_kernel<Storage>), dim3((H + kThreads - 1U) / kThreads, count),
+            dim3(kThreads), 0, stream, inputs, tiled, H, status);
+        check_hip(hipGetLastError(), "exact grouped tile rows");
+        const ExactAddr<const Storage> rows{tiled, H, 0U};
+        if (fused) exact_grouped_project_tile<Storage>(gate_kind, rows, K, E, gate, H, 2U * I, offsets, pairs, slot_addr, 0U, I, status, stream);
+        else {
+            exact_grouped_project_tile<Storage>(gate_kind, rows, K, E, gate, H, I, offsets, pairs, slot_addr, 0U, I, status, stream);
+            exact_grouped_project_tile<Storage>(up_kind, rows, K, E, up, H, I, offsets, pairs, slot_addr, I, I, status, stream);
+        }
+        STRIX_HIP_LAUNCH_GGL(Wave32, exact_grouped_activation_kernel<ExactAddr>, dim3((I + kThreads - 1U) / kThreads, P), dim3(kThreads), 0, stream,
+            slot_addr, K, I, status);
+        check_hip(hipGetLastError(), "exact grouped activation");
+        exact_grouped_project_tile<float>(down_kind, {slots, slot_addr.row, slot_addr.slot}, K, E, down, I, H, offsets, pairs,
+            {dots, static_cast<std::uint64_t>(K) * H, H}, 0U, 0U, status, stream);
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_grouped_merge_kernel<Storage>), dim3((H + kThreads - 1U) / kThreads, count), dim3(kThreads), 0, stream,
+            ExactAddr<const float>{dots, static_cast<std::uint64_t>(K) * H, H}, route_weights, outputs, K, H, status);
+        check_hip(hipGetLastError(), "exact grouped merge");
+        return;
+    }
     if (fused) exact_grouped_project<Storage>(gate_kind, inputs, K, E, gate, H, 2U * I, offsets, pairs, slot_addr, 0U, status, stream);
     else if (gate_kind == up_kind)   // one paired launch: gate strips write slot [0, I), up strips [I, 2I)
         exact_grouped_project<Storage>(gate_kind, inputs, K, E, gate, H, 2U * I, offsets, pairs, slot_addr, 0U, status, stream,
@@ -4439,7 +4517,7 @@ std::array<double, 2> known_moe_commit_combine_selftest(std::uint32_t rows, std:
 #endif
 }
 std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32_t down_ggml_type, std::uint32_t seed,
-    std::uint32_t chunk_rows) {
+    std::uint32_t chunk_rows, int tile_mode) {
     // Qwen4-35B-A3B routed geometry; BF16 streams; separate Q4_K gate/up; Q4_K, Q5_K, Q6_K or Q5_1 down (the Q4_K file).
     HipMoeExpertsLauncherConfig c{};
     c.hidden_size = 2048U; c.intermediate_size = 512U; c.expert_count = 256U; c.top_k = 8U;
@@ -4541,7 +4619,8 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
         enqueue_exact_grouped_moe<std::uint16_t>(c, std::min(chunk, rows - first),
             {din + static_cast<std::size_t>(first) * H, H, 0}, {droute + static_cast<std::size_t>(first) * K, K, 1},
             {dweight + static_cast<std::size_t>(first) * K, K, 1}, {grouped_out + static_cast<std::size_t>(first) * H, H, 0},
-            WeightKind::q4_k, dg, WeightKind::q4_k, du, false, down_kind, dd, grouped_ws, ws_bytes, nullptr, first == 0U);
+            WeightKind::q4_k, dg, WeightKind::q4_k, du, false, down_kind, dd, grouped_ws, ws_bytes, nullptr, first == 0U,
+            tile_mode);
     check_hip(hipEventRecord(ev[2], nullptr), "self-test event");
     check_hip(hipDeviceSynchronize(), "self-test sync");
     float serial_ms = 0.0F, grouped_ms = 0.0F;

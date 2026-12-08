@@ -1150,6 +1150,7 @@
 {"STRIX_MOE_CUDA_PLAN_TILE", "choice", "site", "unclassified", "docs/models/inkling2-mini/README.md"},
 {"STRIX_MOE_CUDA_SMALL_UNION", "flag", "off", "unclassified", ""},
 {"STRIX_MOE_DECODE_DOT2", "text", "site", "profile", "docs/optimizations.json"},
+{"STRIX_MOE_EXACT_TILE", "text", "site", "profile", "docs/optimizations.md"},
 {"STRIX_MOE_EXL3_DOWN_V128", "flag", "on", "unclassified", ""},
 {"STRIX_MOE_EXPERTS_C1", "text", "site", "profile", ""},
 {"STRIX_MOE_EXPERTS_C1_DIR", "text", "site", "unclassified", ""},

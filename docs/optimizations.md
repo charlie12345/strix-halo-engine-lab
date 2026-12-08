@@ -1737,6 +1737,18 @@ Three EXACT levers, each bitwise its incumbent path:
 `STRIX_MOE_WAVE_AHEAD=1` selects the shared loads-ahead trait for admitted Q4_K and Q5_1 wave rows in decode and
 grouped verification. Both switches default to 0.
 
+The exact grouped routed experts (the full-T EXACT prompt step and the serial-chain window rows) run the tile trait
+of the grouped projection by default (`STRIX_MOE_EXACT_TILE`, `=0` restores the wave form). The exact dot keeps its
+256 leaves and fixed tree; the tree's depth-first leaf order is bitrev8 of the leaf index, so one thread walks a
+whole dot (leaves in that order, a binary counter merging left + right) and a block owns 64 pairs x 64 outputs of
+one expert with operands staged in LDS in the walk's order. Every FMA and add keeps its operands and order, so the
+bits are the wave form's. It runs for hidden and intermediate widths of 512, 1024 or 2048 when the step averages at
+least 32 (row, slot) pairs per expert; decode windows keep the wave form. Measured (one Strix node, Qwen4 35B-A3B
+geometry, 8192 rows, Q4_K gate/up, Q4_K / Q5_K / Q6_K down, every output byte equal to the serial row loop): 105-121
+ms per MoE layer against 261-275 ms for the wave form; 1024 rows: 18-20 against 42-44 ms; 256 rows: equal. Qwen4
+35B-A3B UD-Q4_K_XL EXACT 8K prefill, same node, ABBA: 21269 / 22339 ms -> 16572 / 16752 ms with identical logits
+and ids; the off switch gives 22416 ms and the same logits; EXACT C1 MTP decode is unchanged (5.30-5.36 s, same ids).
+
 For native H32 IQ4_NL packs on HIP TURBO, FP32 activation staging (`STRIX_MOE_H32_DECODE_STAGE`, default on, `=0` off) runs
 on the wave-row routed experts in both CLI and HTTP. Gate and up share one signed Hadamard image of each input
 token. The slot activation applies the same transform after SiLU-times-up for down. The packed IQ4_NL scale,

@@ -141,9 +141,9 @@ int main() try {
                 "the CLI and a single-request HTTP deployment pick the same drafter from the same directory");
         // Auto-capacity HTTP discovers before the memory fit: with both sidecars the served order names another
         // drafter, which is the condition that pins the served regime (http_drafter_served_pinned).
-        auto served = mtp_drafter_candidates(checkpoint, qwen4, nullptr, strix::mtp_draft_regime_for_route(true, false));
-        for (auto& candidate : served) candidate.bytes = 10;
-        const auto served_pick = discover_drafter_sidecar(checkpoint, served, strix::mtp_recommended_draft_profile);
+        auto served_auto = mtp_drafter_candidates(checkpoint, qwen4, nullptr, strix::mtp_draft_regime_for_route(true, false));
+        for (auto& candidate : served_auto) candidate.bytes = 10;
+        const auto served_pick = discover_drafter_sidecar(checkpoint, served_auto, strix::mtp_recommended_draft_profile);
         require(served_pick && served_pick->name != cli_pick->name,
                 "both sidecars: the served and single-request orders differ, so auto capacity must pin its regime");
     }

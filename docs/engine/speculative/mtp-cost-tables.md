@@ -66,16 +66,24 @@ For adaptive Qwen HIP greedy decode in FAST or TURBO, the default (unset `STRIX_
 `seeded-minp`) is the separately priced seeded controller when the request starts on a committed prefix shorter than 512
 positions. The CLI and single-request HTTP server use the same policy. The first cycle buys at most
 one draft. The first timed R2 cycle sets the scale for other widths and the predictor step estimate
-replaces its initial relative prior. Each additional verify row adds one quarter of the R2 cost
-until that width has a timed sample. Estimates are request-local. A wider owner runs when its
-expected yield pays for the draft and verification work, with no compulsory warm-up or re-probe.
+replaces its initial relative prior. Until the request has timed two widths, each additional
+verify row adds one quarter of the R2 cost. After that, a width without its own sample is priced
+on the slope of the request's timed widths: the line through the two widest timed widths below it,
+or between the nearest timed widths around it, never with a falling slope. A width with one timed
+sample is ranked at no more than that prediction, so one slow first window cannot rule it out. Its
+second sample decides. Estimates are request-local. A wider owner runs when its expected yield pays
+for the draft and verification work, with no compulsory warm-up or re-probe.
+The fixed quarter-per-row prior priced R8 at 2.5 x R2. That is about 1.5 x its measured cost on
+gfx1151 (R2 23.7, R4 27.8 ms verify), so no request ever drafted toward R8 or timed it, and code
+lost its 8-row windows (49 instead of 40 cycles for 127 tokens).
 
 The verifier keeps its admitted physical widths and bounds routed expert work by the candidate
 prefix. `STRIX_MTP_CONTROLLER=min-p` restores the previous controller. Measured on Qwen4 Q4_K C1
 en-prose, 256 tokens, ids equal: FAST 3,484 -> 3,418 ms (-1.9 %, 3/3 rounds) and TURBO 4,116 -> 3,988 ms
 (-3.1 %, 2/2); a 2,048-token prompt is unchanged (not engaged). Requests
 starting at 512 positions or later, EXACT, sampled decode, fixed-depth decode and explicit
-confidence cuts retain their existing policy. The CLI receipt names the candidate `seeded-minp-v1`. With
+confidence cuts retain their existing policy. The CLI receipt names the candidate `seeded-minp-v2`
+(cost model `measured-slope-prior-v2`). With
 `STRIX_CYCLE_LOG=1`, both entry points log activation at the first seeded cycle.
 
 ## Where the tables live and how to switch them off

@@ -64,10 +64,28 @@ double MtpMinPWindowController::short_prompt_cost_scale() const noexcept {
     if(base.samples()) return base.value();
     return serial_.samples()?serial_.value():1.0;
 }
+double MtpMinPWindowController::measured_width_cost(const Owner& owner) const noexcept {
+    const Owner *below=nullptr,*below2=nullptr,*above=nullptr;
+    for(const auto& o:owners_) { // ascending rows
+        if(&o==&owner || !o.cost.samples()) continue;
+        if(o.rows<owner.rows) {below2=below;below=&o;}
+        else if(!above) above=&o;
+    }
+    if(!below || (!below2 && !above)) return 0.0;
+    const Owner& a=above?*below:*below2;
+    const Owner& b=above?*above:*below;
+    const auto slope=std::max(0.0,(b.cost.value()-a.cost.value())/static_cast<double>(b.rows-a.rows));
+    return below->cost.value()+slope*static_cast<double>(owner.rows-below->rows);
+}
 double MtpMinPWindowController::owner_cost(const Owner& owner) const noexcept {
-    if(!seed_short_prompt_costs_ || owner.cost.samples()) return cost(owner.cost,owner.prior);
-    // Relative prior: each extra verifier row adds a quarter of the narrow
-    // window cost until the request measures that owner.
+    if(!seed_short_prompt_costs_) return cost(owner.cost,owner.prior);
+    const auto measured=measured_width_cost(owner);
+    // One own sample (it may carry the window's first touch) cannot price the owner above the request's measured
+    // width slope: the rate model may choose it once more and its second sample decides.
+    if(owner.cost.samples()) return owner.cost.samples()==1U && measured>0.0?std::min(owner.cost.value(),measured):owner.cost.value();
+    if(measured>0.0) return measured;
+    // Relative prior until the request has timed two widths: each extra verifier row adds a quarter of the narrow
+    // window cost.
     return short_prompt_cost_scale()*(1.0+0.25*(owner.rows-owners_.front().rows));
 }
 void MtpMinPWindowController::seed_costs(std::span<const CostPrior> priors) {

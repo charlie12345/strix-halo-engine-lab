@@ -1263,7 +1263,7 @@ void HipMtpWindowVerifier::prepare_cycle(const SerialSessionContext& session) {
         if(i.minp->set_price_draft_steps((i.price_draft_steps && greedy) || seeded,seeded)) {
             i.last_end.reset();
             if(seeded && envcfg::lookup_unrecorded("STRIX_CYCLE_LOG"))
-                std::fprintf(stderr,"mtp seeded-minp-v1 active at position=%llu\n",
+                std::fprintf(stderr,"mtp seeded-minp-v2 active at position=%llu\n",
                     static_cast<unsigned long long>(session.next_position));
         }
     }

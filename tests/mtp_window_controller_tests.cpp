@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -63,6 +64,65 @@ Run simulate(Model model,const std::vector<std::vector<float>>& script,std::size
     for(const auto& s:c.owner_stats()) out.probes+=s.probes;
     return out;
 }
+// Replay of the recorded Qwen4 Q4_K C1 MTP decode shape (same-binary receipts, gfx1151): verify-only window cost
+// R2 23.7, R4 27.8 ms (the seeded controller's own estimates), R8 38 ms (the min-p R8 cycle 45.8 ms minus about seven
+// draft steps), 24 ms per serial token, 1 ms per draft step, +6 ms on each owner's first window. Each request starts
+// cold (a fresh controller) and emits `tokens` tokens, like the recorded 127-token code and 255-token prose requests.
+// Its token stream alternates easy and hard regions (a two-state chain); a draft's confidence is uniform in
+// [easy_lo, 1) in an easy region and in [0, hard_hi) in a hard one, and it is right with that probability. Draft k of a
+// cycle proposes token pos+k with confidence conf[pos+k]; it is right when hit[pos+k], and the first wrong draft ends
+// the accepted run.
+struct Shape {double stay_easy,stay_hard,easy_lo,hard_hi;};
+struct Stream {std::vector<float> conf;std::vector<std::uint8_t> hit;};
+Stream make_stream(std::uint64_t seed,const Shape& shape,std::size_t n) {
+    Stream s;bool easy=true;
+    const auto uniform=[&seed]{seed=seed*6364136223846793005ULL+1442695040888963407ULL;
+        return static_cast<double>(seed>>11U)/9007199254740992.0;};
+    for(std::size_t t=0;t<n;++t) {
+        easy=uniform()<(easy?shape.stay_easy:1.0-shape.stay_hard);
+        const auto u=uniform();
+        const auto p=static_cast<float>(easy?shape.easy_lo+(1.0-shape.easy_lo)*u:shape.hard_hi*u);
+        s.conf.push_back(p);
+        s.hit.push_back(static_cast<std::uint8_t>(uniform()<static_cast<double>(p)?1U:0U));
+    }
+    return s;
+}
+struct Replay {double ms=0.0;std::uint64_t tokens=0,cycles=0,accepted=0,drafts=0;std::array<std::uint64_t,4> windows{};};
+Replay replay(bool seeded,const Shape& shape,std::size_t tokens,std::size_t requests,double first_r8_ms=0.0) {
+    const std::array<double,3> verify{23.7,27.8,38.0};
+    const std::array<std::uint32_t,3> rows{2U,4U,8U};
+    const std::array<std::uint8_t,3> fits{1U,1U,1U};
+    Replay out;
+    for(std::size_t r=0;r<requests;++r) {
+        MtpMinPWindowController c({2U,4U,8U},0.35F,Model::robust,64,false,seeded,seeded);
+        const auto s=make_stream(1000U+r,shape,tokens+8U);
+        std::array<bool,3> warm{};
+        for(std::size_t pos=0,cycle=0;pos<tokens;++cycle) {
+            std::vector<float> p;
+            for(std::size_t k=0;k<7U;++k) {
+                p.push_back(s.conf[pos+k]);
+                if(p.back()<0.35F || (k+1U<7U && !c.worth_drafting(p))) break;
+            }
+            const auto paid=static_cast<double>(p.size());
+            std::size_t accepted=0;while(accepted<p.size() && s.hit[pos+accepted]) ++accepted;
+            const auto chosen=c.choose(p,p.size(),fits,paid);
+            std::size_t emitted;double ms;
+            if(chosen==MtpMinPWindowController::serial) {
+                emitted=accepted+1U;ms=24.0*static_cast<double>(emitted)+paid;
+                c.calibrate(p,accepted,emitted);++out.windows[0];
+            } else {
+                emitted=std::min<std::size_t>(accepted,rows[chosen]-1U)+1U;
+                ms=verify[chosen]+paid+(warm[chosen]?0.0:chosen==2U && first_r8_ms>0.0?first_r8_ms:6.0);
+                warm[chosen]=true;
+                c.calibrate(p,emitted-1U,rows[chosen]-1U);++out.windows[chosen+1U];
+            }
+            if(cycle) c.observe(chosen,emitted,ms,static_cast<std::uint32_t>(p.size()),paid); // the first cycle is untimed
+            ++out.cycles;out.accepted+=emitted-1U;out.drafts+=p.size();out.tokens+=emitted;out.ms+=ms;pos+=emitted;
+        }
+    }
+    return out;
+}
+double rate(const Replay& r) {return static_cast<double>(r.tokens)/r.ms;}
 double share(const Run& r,std::uint32_t rows) {
     std::uint64_t total=0;for(const auto& [k,v]:r.rows) total+=v;
     return total?static_cast<double>(r.rows.count(rows)?r.rows.at(rows):0U)/static_cast<double>(total):0.0;
@@ -675,8 +735,59 @@ int main() {
         legacy.observe(2,8,93.6);legacy.observe(2,8,226.6);
         expect(legacy.choose(full,full.size(),fits)==1U,"legacy model unchanged: its first sample sets the estimate");
     }
+    // Seeded min-p on a short request: the relative prior bootstraps only until two widths are timed; then an unmeasured
+    // wider owner is priced on the request's measured slope. Recorded a62 code request: R2 23.71, R4 27.78 ms verify
+    // made the 0.25-per-row prior price R8 at 59.27 ms, so R8 was never drafted toward nor sampled.
+    std::ostringstream replay_line;
+    {
+        MtpMinPWindowController c({2U,4U,8U},0.35F,Model::robust,64,false,true,true);
+        const std::array<std::uint8_t,3> fits{1U,1U,1U};
+        c.observe(0U,2U,24.71,1U,1.0);
+        expect(std::abs(c.owner_stats()[3].cycle_ms-59.275)<1e-9,"one timed width: the relative prior prices R8");
+        c.observe(1U,4U,30.78,3U,3.0);
+        const auto stats=c.owner_stats();
+        expect(std::abs(stats[3].cycle_ms-(27.78+4.0*(27.78-23.71)/2.0))<1e-9 && stats[3].cycles==0U,
+            "two timed widths: R8 is priced on the measured slope, without inventing a sample");
+        const std::vector<float> three(3,0.95F),seven(7,0.95F);
+        expect(c.worth_drafting(three) && c.draft_schedule().keep(3U,three.data(),nullptr),
+            "confident drafts continue toward R8 on host and device snapshots");
+        expect(c.choose(seven,seven.size(),fits,7.0)==2U,"confident seven drafts choose R8 at its measured-slope price");
+        const std::vector<float> weak(3,0.6F);
+        expect(!c.worth_drafting(weak),"mid-confidence drafts still stop before R8");
+        // A cold first R8 window cannot rank it out: one more window at most, the second sample decides.
+        c.observe(2U,8U,7.0+70.0,7U,7.0);
+        expect(c.choose(seven,seven.size(),fits,7.0)==2U,"one slow R8 sample: ranked at the measured slope once more");
+        c.observe(2U,8U,7.0+70.0,7U,7.0);
+        expect(c.choose(seven,seven.size(),fits,7.0)==1U,"two slow R8 samples: R4 ranks first");
+        // Mid widths interpolate between the nearest timed owners.
+        MtpMinPWindowController mid({2U,4U,8U},0.35F,Model::robust,64,false,true,true);
+        mid.observe(0U,2U,21.0,1U,1.0);mid.observe(2U,8U,37.0,7U,7.0);
+        expect(std::abs(mid.owner_stats()[2].cycle_ms-(20.0+2.0*(30.0-20.0)/6.0))<1e-9,"R4 interpolates between R2 and R8");
+        MtpMinPWindowController unpriced({2U,4U,8U},0.35F,Model::robust);
+        unpriced.observe(0U,2U,24.0);unpriced.observe(0U,2U,24.0);unpriced.observe(1U,4U,30.0);unpriced.observe(1U,4U,30.0);
+        expect(unpriced.owner_stats()[3].cycle_ms==0.0,"the unpriced min-p controller keeps its unmeasured owners at zero");
+
+        // Shapes fitted to the recorded min-p arms: code 2.18 accepted per cycle over 40 cycles, 4.1 drafts per cycle,
+        // R2/R4/R8 13/13/13; prose 1.09 per cycle over 122 cycles, R8 5 of 122. The same replay of the previous seeded
+        // prior gives 48 code cycles per request with R8 in 4 % of them (recorded: 49 cycles, R8 never).
+        const Shape code{0.93,0.5,0.7,0.5},prose{0.8,0.6,0.5,0.6};
+        const auto sc=replay(true,code,127U,64U),mc=replay(false,code,127U,64U);
+        const auto sp=replay(true,prose,255U,64U),mp=replay(false,prose,255U,64U);
+        const auto cold=replay(true,code,127U,64U,40.0);
+        const auto share8=[](const Replay& r){return static_cast<double>(r.windows[3])/static_cast<double>(r.cycles);};
+        expect(share8(sc)>0.15 && static_cast<double>(sc.cycles)<1.1*static_cast<double>(mc.cycles),
+            "code replay: seeded uses R8 and stays within 10 % of the min-p cycle count");
+        expect(rate(sp)>=rate(mp) && share8(sp)<0.06,"prose replay: seeded is not slower than min-p and rarely widens to R8");
+        expect(share8(cold)>0.15,"code replay with a 40 ms cold first R8 window still uses R8 after its first window");
+        const auto line=[](const char* name,const Replay& r){
+            std::ostringstream o;o<<' '<<name<<' '<<rate(r)<<" tok/ms acc/cyc "<<static_cast<double>(r.accepted)/static_cast<double>(r.cycles)
+                <<" cycles/req "<<static_cast<double>(r.cycles)/64.0<<" R2/R4/R8 "<<r.windows[1]<<'/'<<r.windows[2]<<'/'<<r.windows[3]
+                <<" drafts "<<r.drafts<<';';return o.str();};
+        replay_line<<"; replay"<<line("code-seeded",sc)<<line("code-minp",mc)<<line("prose-seeded",sp)<<line("prose-minp",mp)
+            <<line("code-seeded-coldR8",cold);
+    }
     if(failures) {std::cerr<<failures<<" failure(s)\n";return 1;}
     std::cout<<"mtp window controller: json stall case tok/ms "<<json_rate<<"; legacy R2 share "<<share(stuck,2)<<", robust R8 share "<<share(fixed,8)
-             <<" with "<<fixed.probes<<" probes; tok/ms "<<stuck_rate<<" -> "<<fixed_rate<<'\n';
+             <<" with "<<fixed.probes<<" probes; tok/ms "<<stuck_rate<<" -> "<<fixed_rate<<replay_line.str()<<'\n';
     return 0;
 }

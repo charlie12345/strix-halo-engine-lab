@@ -108,6 +108,9 @@ private:
     [[nodiscard]] static bool known(const MtpWindowCostEstimate& c,double prior) noexcept {return c.samples() || prior>0.0;}
     [[nodiscard]] static double cost(const MtpWindowCostEstimate& c,double prior) noexcept {return c.samples()?c.value():prior;}
     [[nodiscard]] double short_prompt_cost_scale() const noexcept;
+    // Seeded owners: the cost this request's timed widths predict for `owner` (the line through the two widest timed
+    // owners below it, or between the nearest timed owners below and above it; slope >= 0), 0 without two of them.
+    [[nodiscard]] double measured_width_cost(const Owner& owner) const noexcept;
     [[nodiscard]] double owner_cost(const Owner&) const noexcept;
     [[nodiscard]] double acceptance(float p) const;
     [[nodiscard]] double expected_tokens(std::uint32_t rows,std::span<const float> p) const;

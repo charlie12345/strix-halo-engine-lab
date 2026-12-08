@@ -133,6 +133,7 @@ public:
     }
     [[nodiscard]] std::string name() const override { return "memory"; }
     [[nodiscard]] bool verifies_delivery() const noexcept override { return true; }  // the bytes never leave the process
+    [[nodiscard]] bool in_process() const noexcept override { return true; }
     [[nodiscard]] bool supports_peer_abort() const noexcept override { return true; }
     void abort(const std::string&) override {
         {

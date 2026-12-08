@@ -3777,7 +3777,7 @@ void test_draft_premium_gate(bool price_mixed, bool gate = true) {
     const std::uint32_t vocab = 23, lanes = 4;
     SlowDraftBackend be(lanes, 32, vocab);
     CohortConfig cfg;
-    check(!cfg.draft_premium, "premium: the incumbent gate is off by default");
+    check(cfg.draft_premium, "premium: the incumbent gate is on by default");
     cfg.draft_premium = gate;
     cfg.context_draft = true;
     cfg.prior = {13.3, 0.113, 0.13, 0.0};

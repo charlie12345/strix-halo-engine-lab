@@ -600,6 +600,99 @@ void explicit_admission_matrix() {
     check(strix::profile::explicit_admission(row_named("hc_output_wmma"), pr::Name::standard, "1", true) ==
               ExplicitAdmission::admitted, "the route-gated READY hc_output_wmma keeps its behaviour");
 }
+// Class sweep of the explicit lossy switches no profile column selects (the alternate integer LM head in all three
+// modes, the H32 prompt MoE images and the W4A4 / fused expert body), through the one shared admission
+// (explicit_admission): every tier x every value x pending admission. EXACT / quality refuse each lossy value with or
+// without pending admission; FAST / TURBO run it only under pending admission; the reference spellings run everywhere.
+// A completeness check ties every lossy environment switch of the resolver (the prefill candidate registry, the union
+// cap, the decode and indexer drafts) to a bit-changing profile row, so none of them can bypass the admission.
+void lossy_switch_class_sweep() {
+    const auto refused_by = [](auto&& admit) {
+        try { admit(); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    unsigned exact_refusals = 0, pending_refusals = 0;
+    for (const auto* tier : {"exact", "quality", "fast", "turbo"}) {
+        const bool exact = std::string_view(tier) == "exact" || std::string_view(tier) == "quality";
+        for (const bool allow : {false, true}) {
+            // Integer LM head: none, a8-iu8, a4-iu8, a4-iu4 (CLI and server options share the validator).
+            for (const auto mode : {strix::DecodeIntegerHead::none, strix::DecodeIntegerHead::a8_iu8,
+                                    strix::DecodeIntegerHead::a4_iu8, strix::DecodeIntegerHead::a4_iu4}) {
+                auto cli = options({"decoder", "model.gguf", "1", "--profile", tier, "--no-mtp"});
+                cli.product_profile_inputs.allow_pending = allow;
+                cli.execution.integer_head = mode;
+                auto server = cli;
+                server.http_serve = true;
+                for (const auto* entry : {&cli, &server}) {
+                    const bool refused = refused_by([&] { dc::require_numerical_recipe_tier(*entry, true); });
+                    const bool lossy = mode != strix::DecodeIntegerHead::none;
+                    if (refused != (lossy && (exact || !allow)))
+                        throw std::runtime_error(std::string("integer LM head ") + dc::integer_head_word(mode) + " under " + tier +
+                                                 (allow ? " with" : " without") + " pending admission");
+                    ++checks;
+                    exact_refusals += refused && exact ? 1U : 0U;
+                    pending_refusals += refused && !exact ? 1U : 0U;
+                }
+            }
+            // H32 images and the expert body, as the process or the server request carries them.
+            struct Case { const char* h32; const char* gemm; bool lossy; };
+            for (const auto& c : {Case{nullptr, nullptr, false}, Case{"0", "table", false}, Case{nullptr, "incumbent", false},
+                                  Case{"1", nullptr, true}, Case{nullptr, "w4a4", true}, Case{nullptr, "fused", true},
+                                  Case{"1", "w4a4", true}}) {
+                auto cli = options({"decoder", "model.gguf", "1", "--profile", tier, "--no-mtp"});
+                auto server = cli;
+                server.http_serve = true;
+                for (const auto* entry : {&cli, &server}) {
+                    const bool refused = refused_by([&] { dc::require_prompt_moe_switch_tier(*entry, c.h32, c.gemm, allow); });
+                    if (refused != (c.lossy && (exact || !allow)))
+                        throw std::runtime_error(std::string("prompt MoE switch ") + (c.h32 ? "H32=1 " : "") + (c.gemm ? c.gemm : "") +
+                                                 " under " + tier + (allow ? " with" : " without") + " pending admission");
+                    ++checks;
+                    exact_refusals += refused && exact ? 1U : 0U;
+                    pending_refusals += refused && !exact ? 1U : 0U;
+                }
+            }
+        }
+    }
+    check(exact_refusals > 0 && pending_refusals > 0, "the sweep exercises both refusals");
+    // The startup entry (server request environment) judges the same switches before any route resolves them.
+    for (const auto* tier : {"exact", "fast", "turbo"})
+        for (const char* key : {"STRIX_MOE_H32_IMAGE", "STRIX_MOE_EXPERT_GEMM"}) {
+            auto server = options({"decoder", "model.gguf", "1", "--profile", tier, "--no-mtp"});
+            server.http_serve = true;
+            const std::string value = std::string_view(key) == "STRIX_MOE_H32_IMAGE" ? "1" : "w4a4";
+            const bool exact = std::string_view(tier) == "exact";
+            const auto env_find = [&](const Env& e, const char* k) { auto it = e.find(k); return it == e.end() ? nullptr : it->second.c_str(); };
+            const Env env{{key, value}};
+            check(refused_by([&] { dc::require_prompt_moe_switch_tier(server, env_find(env, "STRIX_MOE_H32_IMAGE"),
+                                                                      env_find(env, "STRIX_MOE_EXPERT_GEMM"), false); }),
+                  "H32 / W4A4 from the request environment need pending admission");
+            check(refused_by([&] { dc::require_prompt_moe_switch_tier(server, env_find(env, "STRIX_MOE_H32_IMAGE"),
+                                                                      env_find(env, "STRIX_MOE_EXPERT_GEMM"), true); }) == exact,
+                  "pending admission runs H32 / W4A4 under FAST / TURBO only");
+        }
+    // Completeness: every lossy switch of the resolver has a bit-changing row; a value off its reference is refused
+    // under EXACT by the shared admission (resolve, environment spelling) and is an unqualified candidate under FAST.
+    std::vector<std::string> lossy{"STRIX_MOE_H32_IMAGE", "STRIX_MOE_EXPERT_GEMM", "STRIX_QPF2K_QSA_UNION_CAP",
+        "STRIX_MOE_DECODE_DOT2", "STRIX_QSA_DECODE_SPLIT_K"};
+    for (unsigned i = 0; i < strix::kPrefillOptions.size(); ++i)
+        if (strix::prefill_option_bit(i) & strix::kPrefillOptionsCandidates) lossy.emplace_back(strix::kPrefillOptions[i].env);
+    for (const auto& key : lossy) {
+        const pr::Lever* row = nullptr;
+        for (const auto& lever : pr::levers()) if (lever.env == key) row = &lever;
+        check(row && row->kind == pr::Kind::bit_changing, ("a bit-changing profile row owns " + key).c_str());
+        for (const auto& id : row->identity) {
+            if (id.value.empty() || id.value == row->off || id.value == row->builtin ||
+                strix::profile::bit_class_member(row->exact_reference, id.value)) continue;
+            Env env{{key, std::string(id.value)}};
+            pr::Inputs input{{}, lookup(env), false};
+            check(refuses(pr::Name::standard, input) && refuses(pr::Name::quality, input),
+                  ("EXACT refuses " + key + "=" + std::string(id.value)).c_str());
+            input.allow_pending = true;
+            check(refuses(pr::Name::standard, input), "EXACT refuses it under pending admission too");
+        }
+    }
+}
 // Every candidate bit of the prefill identity registry (outside kPrefillOptionsReady), with every value its profile
 // row declares, on both startup entry points (CLI and HTTP server options through the one prefill initializer): a
 // value the tier column does not admit is refused without pending admission and binds its bit with it.
@@ -769,6 +862,7 @@ int main(int argc,char** argv) try {
     explicit_admission_matrix();
     prefill_candidate_pending_admission();
     qsa_union_cap_admission();
+    lossy_switch_class_sweep();
     startup_environment_carries_admission_inputs();
     dense_a8_reference_routes();
     numerical_profile_tier_override();

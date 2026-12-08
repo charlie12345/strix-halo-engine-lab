@@ -1193,6 +1193,37 @@ inline strix::qwen::profile::Name admission_tier(const Options& options) {
 inline bool dense_a8_reference_route(const Options& o) {
     return o.automatic_prefill || o.mtp.enabled || (o.known_prefix_window && o.known_prefix_full_rows);
 }
+// The explicit lossy switches that no profile column selects, through the same shared explicit admission
+// (strix::profile::explicit_admission): the alternate integer LM head (all three modes), the H32 prompt MoE images and
+// the integer W4A4 / fused expert body. EXACT refuses each; FAST / TURBO run it only under pending admission.
+inline const char* integer_head_word(DecodeIntegerHead head) {
+    switch (head) {
+    case DecodeIntegerHead::a8_iu8: return "a8-iu8";
+    case DecodeIntegerHead::a4_iu8: return "a4-iu8";
+    case DecodeIntegerHead::a4_iu4: return "a4-iu4";
+    case DecodeIntegerHead::none: break;
+    }
+    return "none";
+}
+inline void require_integer_head_tier(const Options& options) {
+    if (options.execution.integer_head == DecodeIntegerHead::none) return;
+    const char* pending = strix::qwen::profile::environment(options.product_profile_inputs.env, "STRIX_QWEN_PROFILE_ALLOW_PENDING");
+    strix::qwen::profile::require_explicit_admission(admission_tier(options), "integer_lm_head",
+        integer_head_word(options.execution.integer_head),
+        options.product_profile_inputs.allow_pending || (pending && std::string_view(pending) == "1"),
+        options.product_profile_inputs);
+}
+// The values of STRIX_MOE_H32_IMAGE / STRIX_MOE_EXPERT_GEMM as the process or the server request carries them (null: unset).
+inline void require_prompt_moe_switch_tier(const Options& options, const char* h32, const char* expert_gemm,
+                                           bool pending_allowed) {
+    const auto tier = admission_tier(options);
+    const bool allow = pending_allowed || options.product_profile_inputs.allow_pending;
+    if (h32 != nullptr && h32[0] == '1')
+        strix::qwen::profile::require_explicit_admission(tier, "moe_h32_image", "1", allow, options.product_profile_inputs);
+    if (expert_gemm != nullptr && expert_gemm[0] != 0)
+        strix::qwen::profile::require_explicit_admission(tier, "moe_expert_gemm", expert_gemm, allow,
+                                                         options.product_profile_inputs);
+}
 // `route_resolved`: the route is final (apply_numerical_profile), so the dense-A8 reference is admitted under EXACT
 // only on a route above; at startup parsing the route is not resolved yet and the row's declaration applies.
 inline void require_numerical_recipe_tier(const Options& options, bool route_resolved = false) {
@@ -1207,6 +1238,7 @@ inline void require_numerical_recipe_tier(const Options& options, bool route_res
     if (options.prefill_numerical_profile)
         qp::require_explicit_admission(tier, "decode_numerical_profile",
             numerical_profile_name(*options.prefill_numerical_profile), allow, {}, row);
+    require_integer_head_tier(options);  // the final head choice: at parse time and with the final route
 }
 
 // Arithmetic overlays never silently replace the selected submission profile.
@@ -5022,6 +5054,10 @@ inline Options parse_options(
     {   // Shared MoE core switches (strix/moe/expert_gemm_override.hpp), read here for the Qwen prompt route.
         const char* body = strix::envcfg::lookup_unrecorded("STRIX_MOE_EXPERT_GEMM");
         options.prompt_moe_w4a4_request = body != nullptr && std::string_view(body) == "w4a4";
+        // The H32 images and the W4A4 / fused body are unqualified lossy candidates: the shared explicit admission.
+        const char* pending = strix::envcfg::lookup_unrecorded("STRIX_QWEN_PROFILE_ALLOW_PENDING");
+        require_prompt_moe_switch_tier(options, strix::envcfg::lookup_unrecorded("STRIX_MOE_H32_IMAGE"), body,
+            pending != nullptr && std::string_view(pending) == "1");
         const char* act = strix::envcfg::lookup_unrecorded("STRIX_MOE_W4A4_ACT");
         bool ok = true;
         options.prompt_moe_w4a4_form = strix::moe_core::expert_gemm::parse_w4a4_activation(act ? act : "", ok,

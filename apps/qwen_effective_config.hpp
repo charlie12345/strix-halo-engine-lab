@@ -2510,6 +2510,11 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
     // admission (--allow-pending / STRIX_QWEN_PROFILE_ALLOW_PENDING=1), as gate and timing runs need them.
     const bool pending_allowed = proposed.options.product_profile_inputs.allow_pending ||
         env_is(proposed.environment, "STRIX_QWEN_PROFILE_ALLOW_PENDING", "1");
+    {   // The H32 images and the W4A4 / fused expert body of the request's environment (HTTP startup and CLI alike).
+        const auto gemm = proposed.environment.find("STRIX_MOE_EXPERT_GEMM");
+        require_prompt_moe_switch_tier(proposed.options, h32_requested ? "1" : nullptr,
+            gemm == proposed.environment.end() ? nullptr : gemm->second.c_str(), pending_allowed);
+    }
     for (auto& entry : proposed.options.product_profile.entries) {
         if (entry.lever->name != "moe_kquant_bf16_activation" || entry.value != "1" ||
             (!h32_requested && !tap_requested && pending_allowed)) continue;

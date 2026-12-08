@@ -1308,7 +1308,7 @@ int main() {
         "--graph-workspace-bytes","1","--graph-executable-bytes","1",
         "--graph-capture-peak-bytes","1","--graph-budget-bytes","3"});
     fallback(graph, "execution-mode-not-qualified");
-    auto integer = parse({"decoder","m","1","--residency","copy","--integer-lm-head","a8-iu8",
+    auto integer = parse({"decoder","m","1","--residency","copy","--integer-lm-head","a8-iu8","--allow-pending",
         "--integer-internal-bytes","1","--integer-retained-bytes","1"});
     fallback(integer, "integer-head-explicit");
     auto ranked = parse({"decoder","m","1","--parallel-moe-router","--ranked-moe-router-topk"});

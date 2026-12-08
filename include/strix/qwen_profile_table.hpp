@@ -175,6 +175,33 @@ inline constexpr Lever table[] = {
      .source = "explicit draft outside READY; changes attention; quality and timing gates pending",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "qsa-union-cap-v1"}}},
      .omit_builtin_ladder = true},
+    // Explicit lossy switches outside every profile column (no cell selects them): they run only through the shared
+    // explicit admission. EXACT refuses them (the arithmetic is not the reference); FAST / TURBO run them only under
+    // pending admission, as their model-fidelity and complete-workload gates have not passed.
+    // Alternate integer LM head (--integer-lm-head): BF16 activations quantised to A8 / A4 against integer weights.
+    {.name = "integer_lm_head", .env = "", .option = "--integer-lm-head", .value = {},
+     .builtin = "none", .kind = Kind::bit_changing, .ready = {true, false, true, false},
+     .runnable = {true, true, true, true}, .target = "integer LM head", .off = "none",
+     .source = "explicit lab head: BF16 activations quantised to A8 / A4; changes logits; fidelity gates pending",
+     .omit_builtin_fingerprint = true,
+     .identity = {{{"none", "v1"}, {"a8-iu8", "v1"}, {"a4-iu8", "v1"}, {"a4-iu4", "v1"}}},
+     .omit_builtin_ladder = true},
+    // H32 IQ4_NL expert images of the capability prompt MoE (STRIX_MOE_H32_IMAGE=1, TURBO route).
+    {.name = "moe_h32_image", .env = "STRIX_MOE_H32_IMAGE", .option = "", .value = {},
+     .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, false},
+     .runnable = {false, true, false, true}, .target = "H32 IQ4_NL prompt MoE expert images", .off = "0",
+     .source = "explicit TURBO candidate; changes logits; gate v2 TURBO and timing pending",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "moe-h32-image-v1"}}},
+     .omit_builtin_ladder = true},
+    // Integer W4A4 expert body of the prompt MoE (STRIX_MOE_EXPERT_GEMM=w4a4; fused = the block-scaled fused body).
+    // table and incumbent are the shared dispatch's own selections (both the reference here: off = table, builtin = incumbent).
+    {.name = "moe_expert_gemm", .env = "STRIX_MOE_EXPERT_GEMM", .option = "", .value = {},
+     .builtin = "incumbent", .kind = Kind::bit_changing, .ready = {true, false, true, false},
+     .runnable = {false, true, false, true}, .target = "integer W4A4 prompt MoE body", .off = "table",
+     .source = "explicit FAST / TURBO candidate; changes logits; model fidelity and timing gates pending",
+     .omit_builtin_fingerprint = true,
+     .identity = {{{"table", "v1"}, {"incumbent", "v1"}, {"w4a4", "moe-w4a4-v1"}, {"fused", "moe-fused-v1"}}},
+     .omit_builtin_ladder = true},
     {.name = "ple_rows_f16", .env = "STRIX_PREFILL_PLE_ROWS_F16", .option = "",
      .value = {"", "", "", "1"}, .builtin = "0",
      .kind = Kind::bit_changing, .ready = {true, false, true, false}, .runnable = {false, false, false, true},

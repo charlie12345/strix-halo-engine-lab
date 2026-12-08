@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1942. Undocumented: 948. Unreferenced candidates: 205.
+Switches: 1943. Undocumented: 949. Unreferenced candidates: 205.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1398,10 +1398,11 @@ Removal candidates, not proven dead.
 | `STRIX_MOE_EXPERTS_NVFP4` | text | site | profile | `docs/engine/lowbit-calibration.md` |
 | `STRIX_MOE_EXPERTS_NVFP4_CACHE_DIR` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MOE_EXPERTS_SP3` | text | site | profile | `docs/engine/lowbit-calibration.md` |
-| `STRIX_MOE_EXPERT_GEMM` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
+| `STRIX_MOE_EXPERT_GEMM` | text | site | profile | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_MOE_GATEUP_CHUNK` | text | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_MOE_GROUPED_WHOLE_EXPERT` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_MOE_H32_DECODE_STAGE` | flag | on | turbo | `docs/optimizations.md` |
+| `STRIX_MOE_H32_IMAGE` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_MOE_HIP_EXPERT_TILE_PLAN` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_MOE_I4_CHAIN` | text | site | unclassified | `docs/minimax-grouped-prefill.md` |
 | `STRIX_MOE_I4_CHAIN_GSAVE` | text | site | unclassified | `docs/minimax-grouped-prefill.md` |

@@ -144,6 +144,16 @@ require_width_identity = true
 [drafter.policy]
 served_speculation_floor = true
 
+# Fixed served depth band (serve::FixedServeDepth, CohortConfig::fixed_depth_rows), HIP FAST/TURBO: a batched round
+# whose fixed shape fits these rows offers every live lane its structural depth, with no price or floor (the engine
+# band keeps the acceptance trim). The HIP incumbent verify window computes every offered draft and pads a plain lane
+# to its R2 owner, so a priced-away draft is computed and discarded. Served a61 FAST prose 64 tok (cluster2, ids equal
+# at every C): C16 = 32 physical rows per round, 19.9 useful, 3.9 of 16 lanes keep a draft, 123.8 tok/s; C32 = 64
+# rows, 36.8 useful, 4.8 of 32, 116.4 tok/s (C8 161.8). Gain of the band: not yet measured (a62 leave-one-out).
+# STRIX_SERVE_FIXED_DEPTH=0 is the off switch (1 = every width). EXACT never.
+[drafter.policy.fixed_depth_rows]
+hip = 512
+
 # FAST gate v2 receipt for the explicit STRIX_QWEN_LEVER_CAPABILITY=fast column. Column: A8 routed gate/up +
 # grouped Q5_1 down and split-K HC decode (Mode::fast), FP16 eight-head prefill
 # attention, capability prompt FP16 program. Gate (tools/strix-gate/README.md "FAST gate v2", class rule): HIP gfx1151,

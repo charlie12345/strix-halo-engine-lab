@@ -85,6 +85,7 @@ public:
         bool wide_verify = false;
         bool incumbent_trial = false;
         bool speculation_floor = false;  // serve::CohortConfig::speculation_floor (qwen::profile::served_speculation_floor)
+        std::uint32_t fixed_depth_rows = 0U;  // serve::CohortConfig::fixed_depth_rows (qwen::profile::served_fixed_depth_rows)
         std::string_view mode = "off";
         serve::CohortRegimes regimes;
     };
@@ -97,6 +98,8 @@ public:
         out.wide_verify = !options.baseline && strix::envcfg::flag("STRIX_SERVE_WIDE_VERIFY", false);
         out.speculation_floor = ::strix::qwen::profile::served_speculation_floor(
             qwen4 && model_data::qwen4_35b_a3b::drafter::policy::served_speculation_floor, options.baseline, tier);
+        out.fixed_depth_rows = ::strix::qwen::profile::served_fixed_depth_rows(
+            qwen4 ? model_data::qwen4_35b_a3b::drafter::policy::fixed_depth_rows::hip : 0, options.baseline, tier);
         out.incumbent_trial = qwen4 && setting && std::string_view(setting) == "off";
         if (options.baseline || !qwen4 || tier == profile::Name::quality) return out;
         out.mode = setting ? setting : "auto";

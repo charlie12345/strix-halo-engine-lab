@@ -49,6 +49,9 @@ inline constexpr bool require_width_identity = true;
 } // namespace decode
 inline constexpr std::string_view kind = "model";
 namespace policy {
+namespace fixed_depth_rows {
+inline constexpr std::int64_t hip = 512;
+} // namespace fixed_depth_rows
 inline constexpr bool served_speculation_floor = true;
 } // namespace policy
 inline constexpr std::string_view weights = "q8_0";

@@ -173,6 +173,10 @@ A row count of at least 16 replaces the engine's band (`[drafter.policy.fixed_de
 program binds its width limit with one value, e.g. `STRIX_SERVE_FIXED_DEPTH=512` drafts 7 on every lane of every
 batched round of up to 64 live lanes (64 x 8 rows) and keeps the price above it; `strix-fixed-depth-band/v1` then
 reports `band_rows=512 max_width=64 source=env-band`. Fixed rounds never consult the speculation floor guard.
+Model bands: Qwen4 35B-A3B binds `[drafter.policy.fixed_depth_rows] hip = 512` on the HIP HTTP cohort route in FAST
+and TURBO (EXACT, quality and the baseline route keep the price): its incumbent verify window computes every offered
+draft and pads a plain lane to a two-row owner, so a priced-away draft is computed and discarded. `STRIX_SERVE_FIXED_DEPTH=0`
+restores the price.
 
 Tail rounds (`STRIX_SERVE_TAIL_DEPTH`, default on with the fixed depth, `0` keeps 7 everywhere): once the live lanes
 no longer fill the physical round (live x 8 < physical rows), the round drafts one depth for all its lanes, the one

@@ -928,10 +928,23 @@ void served_speculation_floor_binding() {
     check(!pr::served_speculation_floor(declared, true, Name::fast), "the baseline route keeps its schedule");
     check(!pr::served_speculation_floor(false, false, Name::turbo), "an undeclared model keeps its price");
 }
+// The fixed depth band is model data bound in FAST/TURBO only, like the floor.
+void served_fixed_depth_binding() {
+    using strix::profile::Name;
+    constexpr auto rows = strix::model_data::qwen4_35b_a3b::drafter::policy::fixed_depth_rows::hip;
+    static_assert(rows >= 16, "qwen4 declares a HIP fixed depth band of at least one two-lane fixed round");
+    check(pr::served_fixed_depth_rows(rows, false, Name::fast) == rows, "FAST binds the fixed depth band");
+    check(pr::served_fixed_depth_rows(rows, false, Name::turbo) == rows, "TURBO binds the fixed depth band");
+    check(pr::served_fixed_depth_rows(rows, false, Name::standard) == 0U, "EXACT keeps the priced schedule");
+    check(pr::served_fixed_depth_rows(rows, false, Name::quality) == 0U, "quality keeps the priced schedule");
+    check(pr::served_fixed_depth_rows(rows, true, Name::fast) == 0U, "the baseline route keeps the priced schedule");
+    check(pr::served_fixed_depth_rows(0, false, Name::turbo) == 0U, "an undeclared model keeps its price");
+}
 }
 int main(int argc,char** argv) try {
     emit=argc==2 && std::string_view(argv[1])=="--fixtures";
     served_speculation_floor_binding();
+    served_fixed_depth_binding();
     pending_weights_inspection();
     route_prune_startup_binding();
     prefill_startup_binding();

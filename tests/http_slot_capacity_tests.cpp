@@ -205,27 +205,27 @@ int main() {
                 const bool verifier = strix::spec::mtp_greedy_rows_attach(strix::spec::mtp_greedy_rows_mode(mode), head_rows);
                 for (const std::uint32_t batch : {0U, 1U, 8U, 32U})
                     for (const bool explicit_cap : {false, true}) {
-                        Options o;
-                        o.http_serve = true; o.mtp.enabled = true;
-                        o.virtual_q8_lm_head = head.virtual_q8; o.prefetch_q8_lm_head = head.prefetch;
-                        o.http_batch = batch; o.http_batch_explicit = explicit_cap && batch != 0U;
-                        o.http_batch_cap = o.http_batch_explicit ? batch : 0U;
+                        Options opt;
+                        opt.http_serve = true; opt.mtp.enabled = true;
+                        opt.virtual_q8_lm_head = head.virtual_q8; opt.prefetch_q8_lm_head = head.prefetch;
+                        opt.http_batch = batch; opt.http_batch_explicit = explicit_cap && batch != 0U;
+                        opt.http_batch_cap = opt.http_batch_explicit ? batch : 0U;
                         const std::uint32_t capacity = batch ? batch : 8U;
-                        const bool wants_cohort = batch != 0U && (capacity > 1U || o.http_batch_explicit);
-                        expect(http_cohort_verify_admitted(o) == verifier);
-                        if (wants_cohort && !verifier && o.http_batch_explicit) {
+                        const bool wants_cohort = batch != 0U && (capacity > 1U || opt.http_batch_explicit);
+                        expect(http_cohort_verify_admitted(opt) == verifier);
+                        if (wants_cohort && !verifier && opt.http_batch_explicit) {
                             bool refused = false;
-                            try { (void)admit_http_batch_slots(o, capacity, false); }
+                            try { (void)admit_http_batch_slots(opt, capacity, false); }
                             catch (const std::invalid_argument& e) {
                                 refused = std::string_view(e.what()).find("cohort-verify-greedy-rows") != std::string_view::npos;
                             }
                             expect(refused);
                             continue;
                         }
-                        const auto slots = admit_http_batch_slots(o, capacity, false);
+                        const auto slots = admit_http_batch_slots(opt, capacity, false);
                         expect(slots == (wants_cohort && verifier ? capacity : 0U));
                         if (wants_cohort && !verifier)
-                            expect(o.http_slot_reason == strix::spec::mtp_cohort_verify_decline);
+                            expect(opt.http_slot_reason == strix::spec::mtp_cohort_verify_decline);
                     }
             }
         set_mode(nullptr);

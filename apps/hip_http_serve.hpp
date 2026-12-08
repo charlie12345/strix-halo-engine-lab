@@ -52,6 +52,7 @@
 namespace strix::decode_cli {
 
 inline void append_mtp_pool_receipt(serve::GenerationStats& stats, const MtpServeResult& result) {
+    stats.declined.insert(stats.declined.end(), result.declined.begin(), result.declined.end());
     if (result.history_copy) {
         stats.engine_extra.emplace_back("mtp_history_copy",mtp_history_copy_receipt(&*result.history_copy));
     }

@@ -1210,6 +1210,7 @@ spec::MtpDraftSchedule HipMtpWindowVerifier::draft_schedule(std::uint32_t max_dr
 bool HipMtpWindowVerifier::prices_draft_steps() const noexcept {
     return impl_->price_draft_steps && !impl_->target->token_sampler();
 }
+bool HipMtpWindowVerifier::draft_pricing_requested() const noexcept {return impl_->price_draft_steps;}
 bool HipMtpWindowVerifier::survival_controller() const noexcept {return impl_->survival;}
 bool HipMtpWindowVerifier::depth_controller() const noexcept {return static_cast<bool>(impl_->depth);}
 std::vector<MtpDepthWindowController::CostStats> HipMtpWindowVerifier::depth_cost_stats() const {

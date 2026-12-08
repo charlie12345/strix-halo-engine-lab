@@ -131,6 +131,8 @@ public:
         std::uint32_t max_draft_steps=spec::MtpDraftSchedule::max_depth) const;
     [[nodiscard]] spec::MtpDraftSchedule draft_schedule(std::uint32_t max_draft_steps=spec::MtpDraftSchedule::max_depth) const;
     [[nodiscard]] bool prices_draft_steps() const noexcept;
+    // The policy asked for priced draft steps (prices_draft_steps() also needs a greedy target).
+    [[nodiscard]] bool draft_pricing_requested() const noexcept;
     [[nodiscard]] bool survival_controller() const noexcept;
     [[nodiscard]] bool depth_controller() const noexcept;
     [[nodiscard]] std::vector<MtpDepthWindowController::CostStats> depth_cost_stats() const;

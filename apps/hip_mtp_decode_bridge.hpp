@@ -25,6 +25,7 @@
 #include "strix/execution_telemetry.hpp"
 #include "strix/known_prefill_limits.hpp"
 #include "strix/levers.hpp"
+#include "strix/profile/decline.hpp"
 #include "hip_decode_experiment.hpp"
 #include "hip_decode_options.hpp"
 #include "http_slot_capacity.hpp"
@@ -159,7 +160,16 @@ struct MtpServeResult {
     // --rtx-state-import: the receipt of the imported state this request started from (JSON object), else empty.
     std::string rtx_import_json;
     std::string session_json, cache_refusal;
+    // Request-time declines of this request (its receipt's strix.declined; load-time ones stay in the process log).
+    std::vector<profile::Decline> declined;
 };
+// The request's own priced min-p decline: the policy asked for priced draft steps and this request's target samples
+// its tokens, so the window controller runs unpriced min-p for it.
+inline void note_request_declines(MtpServeResult& result, const HipMtpWindowVerifier* window) {
+    if (window && window->draft_pricing_requested() && !window->prices_draft_steps())
+        result.declined.push_back({"mtp_priced_minp", "priced-minp-v1", "min-p", profile::DeclineOrigin::backend, {},
+            "this request samples its tokens; the priced window controller prices greedy targets only"});
+}
 inline std::string mtp_history_copy_receipt(const lookup::HistoryCopyStats* stats) {
     if (!stats) return "null";
     std::ostringstream out;
@@ -2900,6 +2910,7 @@ private:
             std::cerr<<out.str()<<'\n';
         }
         s.result.paid_drafts=s.runtime->execution_stats().full_forward_rows-s.draft_rows_begin;
+        note_request_declines(s.result,s.greedy ? s.greedy->window_verifier() : nullptr);
         s.result.qsa_mtp_pool_active=static_cast<bool>(s.parents->resources.qsa_committed_pool);
         s.result.chosen_window_rows=s.chosen_rows;
         mtp_pool_finish_diagnostics(*s.parents,*s.runtime,*s.session,s.pending);
@@ -3644,6 +3655,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                             if(components) out.final_state_components=parents->tiled.cache->component_digests(session.next_position);
                         }
                         out.paid_drafts=runtime->execution_stats().full_forward_rows-draft_rows_begin;
+                        note_request_declines(out,greedy.window_verifier());
                         mtp_pool_finish_diagnostics(*parents,*runtime,session,pending);
                         pending={};
                         out.decode_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-decode_start).count();

@@ -1,5 +1,6 @@
 #include "engine_impl.hpp"
 #include "strix/pair/tp_binding.hpp"
+#include "strix/serve/cohort_passes.hpp"
 
 namespace strix::minimax::engine {
 
@@ -803,13 +804,13 @@ void Engine::Impl::sp4_one(const strix::weight::ResidentMatrixView& m, unsigned 
 // The same head tiles write the target's scratch or the drafter's block-major logits.
 void Engine::Impl::enqueue_head_tiles(const float* rows_in, std::size_t n, float* out,
                                       std::size_t tile_rows, hipStream_t stream) {
-    for (std::size_t first = 0; first < n; first += tile_rows) {
-        const auto count = std::min(tile_rows, n - first);
-        const auto* x = rows_in + first * kHidden;
-        auto* y = out + first * vn;
-        if (sp4_head_on) sp4_one(sp4_head, static_cast<unsigned>(vn), x, static_cast<unsigned>(count), y, stream);
+    strix::serve::for_each_row_tile(static_cast<unsigned>(n), static_cast<unsigned>(tile_rows),
+                                    [&](unsigned first, unsigned count) {
+        const auto* x = rows_in + std::size_t{first} * kHidden;
+        auto* y = out + std::size_t{first} * vn;
+        if (sp4_head_on) sp4_one(sp4_head, static_cast<unsigned>(vn), x, count, y, stream);
         else lib.mm(head, x, y, count, true, stream);
-    }
+    });
 }
 
 void Engine::Impl::head_decode(const float* rows_in, std::size_t n) {

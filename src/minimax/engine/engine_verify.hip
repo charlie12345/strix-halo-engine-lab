@@ -1,4 +1,5 @@
 #include "engine_impl.hpp"
+#include "strix/serve/cohort_passes.hpp"
 
 namespace strix::minimax::engine {
 
@@ -27,8 +28,11 @@ void Engine::Impl::head_logits_blocks(const float* rows_in, std::size_t n, std::
         enqueue_head_tiles(rows_in, n, out, block_rows, nullptr);
         return;
     }
-    for (std::size_t first = 0; first < n; first += block_rows)
-        draft_head_tile(rows_in + first * kHidden, block_rows, out + first * vn);
+    // The shared row tiler drives both heads; the geometry check above keeps every draft tile a full block.
+    strix::serve::for_each_row_tile(static_cast<unsigned>(n), static_cast<unsigned>(block_rows),
+                                    [&](unsigned first, unsigned count) {
+        draft_head_tile(rows_in + std::size_t{first} * kHidden, count, out + std::size_t{first} * vn);
+    });
 }
 
 std::vector<float> Engine::Impl::gate_logits(std::span<const std::uint32_t> toks, std::span<const std::uint32_t> rows) {

@@ -91,6 +91,12 @@ void fixed_and_verify_tiles() {
     for_each_row_tile(17U, 8U, [&](unsigned first, unsigned count) { tiles.push_back({first, count}); });
     check(tiles == std::vector<std::array<unsigned, 2>>{{0U, 8U}, {8U, 8U}, {16U, 1U}},
           "fixed scratch tiles stay full through the last slice", 17, 8);
+    // MiniMax target and draft heads bind this tiler: a block-aligned draft geometry (n % block == 0) yields only
+    // full blocks, in ascending row order, so the draft's block-major logits keep their offsets.
+    tiles.clear();
+    for_each_row_tile(24U, 8U, [&](unsigned first, unsigned count) { tiles.push_back({first, count}); });
+    check(tiles == std::vector<std::array<unsigned, 2>>{{0U, 8U}, {8U, 8U}, {16U, 8U}},
+          "block-aligned head tiles are all full blocks", 24, 8);
 
     struct Segment { unsigned slot, n_rep, cur, row0, n; };
     struct Spec {

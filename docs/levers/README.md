@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1928. Undocumented: 942. Unreferenced candidates: 205.
+Switches: 1932. Undocumented: 942. Unreferenced candidates: 205.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1425,7 +1425,6 @@ Removal candidates, not proven dead.
 | `STRIX_MOE_W4A4_ARM` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_MOE_W4A4_IMAGE` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_MOE_W4A4_SMOOTH` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
-| `STRIX_MOE_WAVE_AHEAD` | flag | off | exact | `docs/optimizations.md` |
 | `STRIX_MOE_WINDOW_WMMA` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_MTP_ACTIVE_ROWS` | number | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_MTP_BATCH_JOINT` | flag | off | unclassified | `docs/README.md` |
@@ -1628,6 +1627,11 @@ Removal candidates, not proven dead.
 | `STRIX_Q35_GDN_ROLLBACK` | choice | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_Q35_WIDE_ATTN` | choice | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_Q6P` | flag | on | unclassified | `docs/decisions/decision-register.md` |
+| `STRIX_Q8_C1_HC` | flag | on | exact | `docs/architecture/06-quantization-and-numerics.md` |
+| `STRIX_Q8_C1_HC_ORDERED` | flag | off | exact | `docs/architecture/06-quantization-and-numerics.md` |
+| `STRIX_Q8_C1_HC_UP` | flag | off | exact | `docs/architecture/06-quantization-and-numerics.md` |
+| `STRIX_Q8_C1_HEAD` | flag | off | exact | `docs/architecture/06-quantization-and-numerics.md` |
+| `STRIX_Q8_C1_SHARED_DOWN` | flag | on | exact | `docs/architecture/06-quantization-and-numerics.md` |
 | `STRIX_Q8_ROWS_LANE` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_Q8_ROWS_LANE_EXP` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_Q8_ROWS_LANE_MIN_OUTPUTS` | number | site | unclassified | **UNDOCUMENTED** |

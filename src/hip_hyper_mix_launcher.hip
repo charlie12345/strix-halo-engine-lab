@@ -4583,7 +4583,7 @@ void launch_typed(
                                 namespace c1 = core::q8_c1;
                                 // Keep the admitted FP32 split-K identity: only the load and
                                 // number of independent output chains per CTA change.
-                                if (context.logical_rows == 1U && !q4 && !q6 && c1::hc_enabled() &&
+                                if (context.logical_rows == 1U && !q4 && !q6 && c1::hc_splitk_enabled() &&
                                     c1::wide_rows(width, down_runtime.address) &&
                                     (!q8_injection || c1::wide_rows(width, inject_runtime->address))) {
                                     constexpr auto r = c1::hc_split_rows;
@@ -4672,7 +4672,7 @@ void launch_typed(
                                 grid, dim3(32U), 0, hip_execution_stream(), normalized,
                                 reinterpret_cast<const void*>(down_runtime.address), inject_weights,
                                 static_cast<unsigned>(width), config.hc_count, config.lowrank, low, injection, low_waves);
-                        else if (context.logical_rows == 1U && c1::hc_enabled() &&
+                        else if (context.logical_rows == 1U && c1::hc_ordered_enabled() &&
                                  c1::wide_rows(width, down_runtime.address) &&
                                  (!q8_injection || c1::wide_rows(width, inject_runtime->address))) {
                             constexpr unsigned r = c1::hc_ordered_rows;
@@ -4763,7 +4763,7 @@ void launch_typed(
                         dim3(config.hidden_size/32U,context.logical_rows),dim3(32U*config.hc_count),
                         static_cast<std::size_t>(lane_chain_hyper_output_lds(config.hc_count,config.lowrank)),hip_execution_stream(),
                         normalized,low,reinterpret_cast<const void*>(q6_up->base),config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output.address),router_copy, nullptr, hc_loads_ahead_enabled());
-                    else if (context.logical_rows == 1U && core::q8_c1::hc_enabled() &&
+                    else if (context.logical_rows == 1U && core::q8_c1::hc_up_enabled() &&
                              config.lowrank == core::q8_c1::HcUpStage::rank &&
                              core::q8_c1::wide_rows(config.lowrank, up_runtime.address))
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<Storage,false,true>),

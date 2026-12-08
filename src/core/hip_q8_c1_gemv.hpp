@@ -9,18 +9,33 @@
 
 namespace strix::core::q8_c1 {
 
+// Every arm keeps the bound projection's bits. Defaults follow the gfx1151
+// device receipts: the head pairing is opt-in because the incumbent wave8 head
+// already streams at the measured roof; the ordered HC chains and the rank-256
+// up copy are opt-in (ordered measured slower, up neutral).
 inline bool head_enabled() {
     static const bool enabled = envcfg::flag("STRIX_Q8_C1_HEAD", false);
     return enabled;
 }
 
 inline bool shared_down_enabled() {
-    static const bool enabled = envcfg::flag("STRIX_Q8_C1_SHARED_DOWN", false);
+    static const bool enabled = envcfg::flag("STRIX_Q8_C1_SHARED_DOWN", true);
     return enabled;
 }
 
-inline bool hc_enabled() {
-    static const bool enabled = envcfg::flag("STRIX_Q8_C1_HC", false);
+// Two output rows per CTA on the admitted FP32 split-K HC down/inject path.
+inline bool hc_splitk_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_Q8_C1_HC", true);
+    return enabled;
+}
+
+inline bool hc_ordered_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_Q8_C1_HC_ORDERED", false);
+    return enabled;
+}
+
+inline bool hc_up_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_Q8_C1_HC_UP", false);
     return enabled;
 }
 

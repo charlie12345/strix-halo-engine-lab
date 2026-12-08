@@ -47,6 +47,8 @@ SITE_TIERS = {
     # C1 schedule candidates preserve the bound projection's reduction order.
     "STRIX_Q8_C1_HEAD": "exact",
     "STRIX_Q8_C1_HC": "exact",
+    "STRIX_Q8_C1_HC_ORDERED": "exact",
+    "STRIX_Q8_C1_HC_UP": "exact",
     "STRIX_Q8_C1_SHARED_DOWN": "exact",
     # docs/engine/scheduling/multi-request-cohort.md: merged QSA part 2 is bitwise equal.
     "STRIX_COHORT_QSA2_MERGED": "exact",

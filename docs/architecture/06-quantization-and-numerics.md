@@ -135,14 +135,17 @@ identical to the earlier reference. Row identity under batching now holds for no
 
 ### One-row HIP Q8_0 GEMV schedules
 
-`STRIX_Q8_C1_HEAD=1` and `STRIX_Q8_C1_SHARED_DOWN=1` select candidate schedules for the aligned
-Q8_0 prefetch paths. Two weight rows share one activation load per wave. A single weight row uses
-four waves that each finish two of the original virtual-256 leaves before the same final tree.
+These schedules apply to one-row (C1) raw Q8_0 projections with 256-feature-aligned widths and
+16-byte-aligned weights. Every arm keeps the bound projection's bits: the same virtual-256
+leaves, ascending K in each leaf and the same final tree. Each arm has its own `=0`/`=1` switch.
 
-`STRIX_Q8_C1_HC=1` selects four Q8_0 ordered down chains per wave, two output rows per group on
-the already-admitted FP32 split-K path, and a tighter rank-256 up tile copy. Ordered projections
-keep their ascending chain. Split-K retains its existing FP32 tile sums and tier admission.
-All three switches default to off pending device bitwise and bandwidth qualification.
+| Switch | Default | Schedule |
+|---|---|---|
+| `STRIX_Q8_C1_SHARED_DOWN` | on | Shared-expert Q8_0 down: two weight rows share one activation load per wave. A single row uses four waves, each finishing two original leaves before the same final tree. |
+| `STRIX_Q8_C1_HC` | on | HC down/inject on the admitted FP32 split-K path: two output rows per CTA with dword-aligned code windows, the same 16 tiles and tile sums. Tier admission is unchanged. |
+| `STRIX_Q8_C1_HEAD` | off | Q8_0 LM head and draft head rows: the paired-row schedule above. The incumbent wave8 head already streams at the measured board rate, so pairing does not help. |
+| `STRIX_Q8_C1_HC_ORDERED` | off | Ordered HC down: four ascending chains per wave. This arm measured slower than the incumbent. |
+| `STRIX_Q8_C1_HC_UP` | off | Rank-256 HC up: 8+8+1 tile copy without clamped rereads. It measured neutral. |
 
 ## Deterministic ties
 

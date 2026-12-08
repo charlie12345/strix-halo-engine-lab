@@ -44,8 +44,9 @@ same command.
 ## Separately priced draft work
 
 For the Qwen HIP TURBO greedy route with several admitted prefix windows, start the CLI or HTTP server
-with `STRIX_MTP_CONTROLLER=priced-minp` to try the separately priced controller. The incumbent is
-`STRIX_MTP_CONTROLLER=min-p` or an unset control. Fixed-depth, sampled and timing-independent
+with `STRIX_MTP_CONTROLLER=priced-minp` to try the separately priced controller.
+`STRIX_MTP_CONTROLLER=min-p` selects the unpriced min-p controller; an unset control selects the seeded
+controller below under FAST and TURBO. Fixed-depth, sampled and timing-independent
 verification retain their existing schedules. The single-request controller does not change cohort
 row planning.
 
@@ -61,8 +62,8 @@ host elapsed times for drafting, verification including prefix commit, and recon
 device chains report `joined=1` and their draft work can extend into the verification interval.
 Use logging-off runs for throughput. Device qualification is pending.
 
-For adaptive Qwen HIP greedy decode in FAST or TURBO, `STRIX_MTP_CONTROLLER=seeded-minp` selects
-the separately priced controller when the request starts on a committed prefix shorter than 512
+For adaptive Qwen HIP greedy decode in FAST or TURBO, the default (unset `STRIX_MTP_CONTROLLER`, or
+`seeded-minp`) is the separately priced seeded controller when the request starts on a committed prefix shorter than 512
 positions. The CLI and single-request HTTP server use the same policy. The first cycle buys at most
 one draft. The first timed R2 cycle sets the scale for other widths and the predictor step estimate
 replaces its initial relative prior. Each additional verify row adds one quarter of the R2 cost
@@ -70,7 +71,9 @@ until that width has a timed sample. Estimates are request-local. A wider owner 
 expected yield pays for the draft and verification work, with no compulsory warm-up or re-probe.
 
 The verifier keeps its admitted physical widths and bounds routed expert work by the candidate
-prefix. Use an unset control or `STRIX_MTP_CONTROLLER=min-p` for the incumbent. Requests
+prefix. `STRIX_MTP_CONTROLLER=min-p` restores the previous controller. Measured on Qwen4 Q4_K C1
+en-prose, 256 tokens, ids equal: FAST 3,484 -> 3,418 ms (-1.9 %, 3/3 rounds) and TURBO 4,116 -> 3,988 ms
+(-3.1 %, 2/2); a 2,048-token prompt is unchanged (not engaged). Requests
 starting at 512 positions or later, EXACT, sampled decode, fixed-depth decode and explicit
 confidence cuts retain their existing policy. The CLI receipt names the candidate `seeded-minp-v1`. With
 `STRIX_CYCLE_LOG=1`, both entry points log activation at the first seeded cycle.

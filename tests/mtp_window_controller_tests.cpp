@@ -74,7 +74,10 @@ int main() {
         expect(strix::mtp_seeded_minp(true,false,"seeded-minp") &&
             !strix::mtp_seeded_minp(false,false,"seeded-minp") &&
             !strix::mtp_seeded_minp(true,true,"seeded-minp") &&
-            !strix::mtp_seeded_minp(true,false,"min-p"),"seeded min-p requires an explicit FAST/TURBO request");
+            !strix::mtp_seeded_minp(true,false,"min-p") && strix::mtp_seeded_minp(true,false,"") &&
+            !strix::mtp_seeded_minp(false,false,"") && !strix::mtp_seeded_minp(true,true,"") &&
+            !strix::mtp_seeded_minp(true,false,"priced-minp") && !strix::mtp_seeded_minp(true,false,"depth"),
+            "seeded min-p is the FAST/TURBO default; min-p, another controller, EXACT and the baseline keep theirs");
         MtpMinPWindowController seeded({2U,4U,8U},0.5F,Model::robust,2,false,true,true);
         const std::array<float,1> weak{0.6F},strong{0.95F};
         const std::array<float,3> verified{0.95F,0.95F,0.95F};

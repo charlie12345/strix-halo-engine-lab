@@ -13,8 +13,12 @@ namespace strix {
 [[nodiscard]] constexpr bool mtp_priced_minp(bool turbo, bool baseline, std::string_view controller) noexcept {
     return turbo && !baseline && controller == "priced-minp";
 }
+// Seeded min-p (request-local relative cost prior, separately priced draft steps; active only for a request that starts
+// below 512 positions, hip_mtp_window_verifier.hip): the FAST/TURBO adaptive default. Measured on Qwen4 Q4_K C1 en-prose
+// 256 tokens, ids equal: FAST -1.9 % (3/3 rounds), TURBO -3.1 % (2/2); 2K unchanged (not engaged). An unset control
+// selects it; STRIX_MTP_CONTROLLER=min-p restores the incumbent and any other named controller wins.
 [[nodiscard]] constexpr bool mtp_seeded_minp(bool fast_or_turbo, bool baseline, std::string_view controller) noexcept {
-    return fast_or_turbo && !baseline && controller == "seeded-minp";
+    return fast_or_turbo && !baseline && (controller.empty() || controller == "seeded-minp");
 }
 // Cost estimate of one window owner (or of a serial row per emitted token), from cycle wall-time samples.
 // legacy: EMA (alpha 0.25), each sample capped at twice the estimate; the first sample sets it.

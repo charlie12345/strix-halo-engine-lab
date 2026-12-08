@@ -19,6 +19,12 @@ public:
     }
     strix::deploy::Footprint footprint(const strix::deploy::Spec& spec, const strix::deploy::Candidate& c,
                                      std::uint32_t rank) const override {
+        require_admissible(spec);
+        return footprint_for(c.context, c.slots, rank, 2);
+    }
+    // The manifest's refusals (profile pin, routes without a header-only census): every mode the pair selector sizes
+    // passes them too, so inspection and execution refuse the same manifests.
+    void require_admissible(const strix::deploy::Spec& spec) const {
         const auto profile = strix::profile::name(strix::deepseek41::pair_defaults::profile_resolution().profile);
         if (spec.profile != "auto" && spec.profile != profile)
             throw std::invalid_argument("profile pin differs from active --profile; select it explicitly at launch");
@@ -28,7 +34,6 @@ public:
         if (!a_.hetero_listen.empty()) throw std::invalid_argument("heterogeneous stage: footprint not implemented");
         if (a_.prefix_cache_mb || a_.session_ram_bytes)
             throw std::invalid_argument("prefix/session cache: peak footprint not implemented; use --cache-profile off and no session RAM");
-        return footprint_for(c.context, c.slots, rank, 2);
     }
     strix::deploy::Footprint footprint_for(std::uint32_t context, std::uint32_t slots, std::uint32_t rank,
                                            std::uint32_t world) const {
@@ -74,12 +79,27 @@ private:
     const Args& a_;
 };
 
-strix::pair::ModeDecision deepseek_pair_mode(const Args& a, std::span<const strix::deploy::DeviceFacts> devices) {
+// plan: the resolved deployment plan when --deploy is given (a refused plan refuses every mode).
+// Replica executor: the split program with both ranks in one process on the node (run_in_process_pair), so a node
+// is charged both ranks' owners and a replica answers with the split pair's tokens.
+strix::pair::ModeDecision deepseek_pair_mode(const Args& a, std::span<const strix::deploy::DeviceFacts> devices,
+                                             const strix::deploy::Plan* plan = nullptr) {
+    if (plan && plan->refused) return strix::pair::plan_refused_mode(*a.pair_mode, *plan);
     const Ds41FootprintProvider provider(a);
+    if (a.deploy_spec) {
+        try {
+            provider.require_admissible(*a.deploy_spec);
+        } catch (const std::exception& e) {
+            return strix::pair::refused_mode(*a.pair_mode, a.context, a.slots, std::string("deployment manifest refused: ") + e.what());
+        }
+    }
     const strix::pair::ModeInventory inventory{
-        [&](unsigned rank) { return provider.footprint_for(a.context, a.slots, rank, 1); },
+        [&](unsigned) {
+            return strix::pair::co_resident_footprint(provider.footprint_for(a.context, a.slots, 0, 2),
+                                                      provider.footprint_for(a.context, a.slots, 1, 2), a.context, a.slots);
+        },
         [&](unsigned rank) { return provider.footprint_for(a.context, a.slots, rank, 2); },
-        false, a.tp ? "ep2-tp" : "ep2", false};
+        true, a.tp ? "ep2-tp" : "ep2", false};
     const auto margin = strix::pair::mode_margin(a.deploy_spec ? *a.deploy_spec : strix::deploy::Spec{});
     return strix::pair::resolve_mode(*a.pair_mode, devices, a.context, a.slots, margin, inventory);
 }

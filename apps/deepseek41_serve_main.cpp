@@ -4819,8 +4819,11 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
     }
 }
 
+void run_in_process_pair(const Args& a, const serve::ServiceFactory::ServeScoped* scoped);
+
 void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport> transport,
               std::unique_ptr<strix::dist::DeviceExchange> direct = nullptr, const serve::ServiceFactory::ServeScoped* scoped = nullptr) {
+    std::optional<bool> replica_serves;  // set when both ranks agreed on --pair-mode replica: does this node serve?
     const auto caps = a.transport == "emulate" ? std::uint16_t{0} : strix::dist::all_transport_capabilities;
     // One abort scope from the first exchange to the startup decision: a rank that refuses tells its peer instead
     // of leaving it in an exchange. Order: deployment plan (final context and slots), the common hello (it carries
@@ -4841,13 +4844,33 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
             strix::pair::agree_mode(decision, a.model_id, exchange);
             strix::pair::receipt_mode(std::cerr, decision);
             if (!decision.effective) throw std::invalid_argument("--pair-mode: " + decision.reason);
-            // This executable binds the split pair only (world 2): never run a mode the receipt did not name.
-            if (*decision.effective != strix::pair::StartupMode::split)
-                throw std::invalid_argument("--pair-mode: the HIP DeepSeek serve executes split only");
+            // Never run a mode the receipt did not name: split (this pair) or replica (run_in_process_pair below).
+            if (*decision.effective == strix::pair::StartupMode::replica) replica_serves = decision.replicas[rank];
+            else if (*decision.effective != strix::pair::StartupMode::split)
+                throw std::invalid_argument("--pair-mode: the HIP DeepSeek serve executes split or replica");
         }
     } catch (const std::exception& e) {
         transport->abort_pair({rank, strix::pair::FailureReason::protocol}, e.what());
         throw;
+    }
+    if (replica_serves) {
+        // Both ranks agreed on replica: release the link; each admitted node serves the whole model with both ranks of
+        // the split program in this process (same arithmetic, so the split pair's tokens), its own HTTP endpoint behind
+        // a replica router. The deployment plan described the two-node split: its context and slots stay applied.
+        direct.reset();
+        transport.reset();
+        if (!*replica_serves) {
+            std::fprintf(stderr, "rank %u: pair-mode replica: this node is idle (the whole model is not admitted here)\n", rank);
+            return;
+        }
+        Args local = a;
+        local.transport = "emulate";
+        local.pair_mode.reset();
+        local.deploy_spec.reset();
+        local.deployment_plan.reset();
+        std::fprintf(stderr, "rank %u: pair-mode replica: serving both ranks of the split program in this process\n", rank);
+        run_in_process_pair(local, scoped);
+        return;
     }
     // the device prefill exchanges a chunk's MoE half sums (<= 21 MB) in one message
     strix::dist::Communicator comm(strix::dist::Group{rank, 2U, a.epoch, fnv(a.group_id)}, std::move(transport), std::move(direct),
@@ -5300,12 +5323,12 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
                 a.context = g.context; a.slots = g.slots;
             }
         }
-        const auto decision = deepseek_pair_mode(a, devices);
+        const auto decision = deepseek_pair_mode(a, devices, plan ? &*plan : nullptr);
         auto config = serve::Json::object();
         config.set("pair_mode", strix::pair::mode_json(decision));
         if (plan) config.set("deployment", serve::parse_json(plan->to_json()));
         std::cout << config.dump() << '\n';
-        return decision.preferred && !decision.effective ? 2 : 0;
+        return strix::pair::inspection_status(decision);  // 0 exactly when run_rank starts a mode
     }
     if (a.describe && !a.deploy_check) {
         describe(a);
@@ -5316,18 +5339,7 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     std::signal(SIGTERM, on_signal);
     if (a.transport == "emulate") {  // both ranks in this process over the in-memory pair (one-node tests, few layers)
         if (a.pair_mode) throw std::invalid_argument("--pair-mode needs two measured nodes");
-        auto [t0, t1] = strix::dist::memory_pair();
-        std::exception_ptr failure;
-        std::thread peer([&, t = std::move(t1)]() mutable {
-            try {
-                run_rank(a, 1U, std::move(t));
-            } catch (...) {
-                failure = std::current_exception();
-            }
-        });
-        run_rank(a, 0U, std::move(t0), nullptr, scoped);
-        peer.join();
-        if (failure) std::rethrow_exception(failure);
+        run_in_process_pair(a, scoped);
         return 0;
     }
     ::alarm(a.connect_timeout);
@@ -5351,6 +5363,30 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
     std::cerr << "error: " << e.what() << '\n';
     return 2;
 }
+
+namespace {
+// Both ranks of the split program in this process over the in-memory pair: `--transport emulate` (one-node tests) and
+// the --pair-mode replica executor. Rank 0 serves HTTP.
+void run_in_process_pair(const Args& a, const serve::ServiceFactory::ServeScoped* scoped) {
+    auto [t0, t1] = strix::dist::memory_pair();
+    std::exception_ptr failure;
+    std::thread peer([&, t = std::move(t1)]() mutable {
+        try {
+            run_rank(a, 1U, std::move(t));
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    });
+    try {
+        run_rank(a, 0U, std::move(t0), nullptr, scoped);
+    } catch (...) {
+        peer.join();
+        throw;
+    }
+    peer.join();
+    if (failure) std::rethrow_exception(failure);
+}
+}  // namespace
 
 int strix::deepseek41::run_serve(int argc, char** argv, const strix::serve::ServiceFactory::ServeScoped* scoped) {
     return serve_main(argc, argv, scoped);

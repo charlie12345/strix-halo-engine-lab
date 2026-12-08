@@ -5242,8 +5242,11 @@ inline OptimizationProfileResolution resolve_capability_profile(
             (code_requested || options.prompt_moe_wmma_bf16_request || compact_activation_requested);
         // The served form loads with max_prompt_tokens 1 (short-prompt owners); the envelope auto-select reads the
         // serving context bound instead, and each shorter request withdraws it (resolve_http_prefill_policy).
-        const auto prompt_tokens = options.http_serve ? options.context_tokens :
-            options.product_profile_inputs.max_prompt_tokens;
+        // On the A8 envelope union the envelope's alternative is the per-token A8 row loop, not the exact grouped chain:
+        // the regime auto-select holds at every prompt length there (prompt_moe_wmma_auto_tokens), never withdrawn.
+        const bool a8_union_envelope = a8 && a8_down && kquant_experts && any_expert && !h32;
+        const auto prompt_tokens = qwen_lever::prompt_moe_wmma_auto_tokens(options.http_serve ? options.context_tokens :
+            options.product_profile_inputs.max_prompt_tokens, a8_union_envelope);
         const bool wmma_allowed_for_pack = !h32 ||
             (!prefill_master_off && strix::envcfg::flag("STRIX_PREFILL_FULL_MOE", true));
         const bool requested_wmma = wmma_allowed_for_pack &&
@@ -5263,7 +5266,8 @@ inline OptimizationProfileResolution resolve_capability_profile(
         options.prompt_grouped_moe = options.prompt_rows_admitted && grouped_kind && a8_admitted &&
             options.prompt_grouped_moe_request.value_or(true);
         options.prompt_moe_wmma = tier_admits_wmma && options.prompt_grouped_moe;
-        options.prompt_moe_wmma_auto_selected = options.prompt_moe_wmma && auto_wmma && !operand_requested && !h32;
+        options.prompt_moe_wmma_auto_selected = options.prompt_moe_wmma && auto_wmma && !operand_requested && !h32 &&
+            !a8_union_envelope;
         options.prompt_moe_components = qwen_lever::prompt_moe_components(options.prompt_moe_wmma,
             code_requested && !prefill_master_off && !h32 && !q51_down_envelope, tier);   // BF16 codes: K-quant down only
         if (options.prompt_moe_wmma && compact_activation_requested && !q51_down_envelope)
@@ -5279,8 +5283,9 @@ inline OptimizationProfileResolution resolve_capability_profile(
             options.attention_kv_storage == AttentionKvStorage::bf16 &&
             qsa_shape::prefill_eight_heads(model.attention_heads, model.kv_heads, model.head_dim);
         result.prompt_capability_receipt = qwen_lever::prompt_receipt(true, prompt, options.prompt_grouped_moe);
-        if (options.prompt_grouped_moe && a8)
-            result.prompt_capability_receipt += " moe_union=a8-envelope";   // declined rows: the A8 row launcher
+        if (options.prompt_grouped_moe && a8)   // declined rows: the A8 row launcher
+            result.prompt_capability_receipt += auto_wmma && a8_union_envelope ?
+                " moe_union=a8-envelope moe_wmma_regime=a8-all-lengths" : " moe_union=a8-envelope";
         if (requested_wmma)
             result.prompt_capability_receipt += options.prompt_moe_wmma ?
                 (h32 ? (tier == qwen_lever::Tier::turbo ? " moe_wmma=h32-iq4-nl-f16-turbo-unqualified" :

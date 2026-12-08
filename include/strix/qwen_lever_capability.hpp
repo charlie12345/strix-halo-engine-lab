@@ -150,6 +150,13 @@ inline constexpr std::uint64_t kPromptMoeWmmaAutoMinTokens = 8192U;
 [[nodiscard]] constexpr bool prompt_moe_wmma_request_withdrawn(bool auto_selected, std::uint64_t request_prompt_tokens) noexcept {
     return auto_selected && request_prompt_tokens < kPromptMoeWmmaAutoMinTokens;
 }
+// Prompt length the auto-select judges. On the A8 envelope union (prompt_grouped_moe_a8_admitted) a declined step runs
+// the per-token A8 row loop, which re-reads each row's top-k experts per token (2K Qwen4: ~1.3 TB of weight reads vs
+// <= 20 GB for the envelope), so the envelope is selected at every length: the CLI and the serving bound both resolve
+// it, and the served form never withdraws it (the caller leaves auto_selected off for that union).
+[[nodiscard]] constexpr std::uint64_t prompt_moe_wmma_auto_tokens(std::uint64_t prompt_tokens, bool a8_union_envelope) noexcept {
+    return a8_union_envelope && prompt_tokens < kPromptMoeWmmaAutoMinTokens ? kPromptMoeWmmaAutoMinTokens : prompt_tokens;
+}
 static_assert(!prompt_moe_wmma_request_withdrawn(false, 1U) && prompt_moe_wmma_request_withdrawn(true, 8191U) &&
                   !prompt_moe_wmma_request_withdrawn(true, 8192U),
               "an auto-selected served envelope holds exactly for requests the CLI rule selects");

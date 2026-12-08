@@ -906,6 +906,16 @@ int main() try {
                 expect(qwen_lever::prompt_grouped_moe_a8_admitted(true, q51, wmma, envelope, h32) ==
                     (q51 && wmma && envelope && !h32), "A8 set: only the envelope-owned union admits the grouped prompt");
             }
+        // The A8 envelope union auto-selects the envelope at every prompt length; other files keep the 8K regime.
+        for (const std::uint64_t n : {1ULL, 2048ULL, 8191ULL, 8192ULL, 32768ULL}) {
+            const auto judged = qwen_lever::prompt_moe_wmma_auto_tokens(n, true);
+            expect(qwen_lever::prompt_moe_wmma_auto(qwen_lever::Tier::turbo, judged, true) &&
+                qwen_lever::prompt_moe_wmma_auto(qwen_lever::Tier::fast, judged, true) &&
+                !qwen_lever::prompt_moe_wmma_auto(qwen_lever::Tier::exact, judged, true) &&
+                (n < qwen_lever::kPromptMoeWmmaAutoMinTokens || judged == n),
+                "A8 envelope union: FAST/TURBO auto-select at every length, EXACT never");
+            expect(qwen_lever::prompt_moe_wmma_auto_tokens(n, false) == n, "other files keep their prompt length");
+        }
         constexpr std::uint64_t gib = 1ULL << 30U;
         PrefillMemory memory;
         memory.total = memory.available = memory.gtt_limit = 120U * gib;

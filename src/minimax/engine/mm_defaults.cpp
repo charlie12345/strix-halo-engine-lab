@@ -843,7 +843,7 @@ std::string effective_config(const Cli& cli, const Lookup& env) {
         if (!legacy_lane_spec) o << "serve.lane_spec=" << sv::pair_lane_spec_name(lane_spec) << "\n";
         if (draft.lanes.regime) o << "serve.lane_spec_policy=regime\n";
         if (lane_spec == sv::PairLaneSpec::speculate)
-            o << "serve.dspark_grouped=" << envcfg::parse_flag(env("STRIX_MM_SERVE_DSPARK_GROUPED"), true, EnvFlagMatch::exact) << "\n";
+            o << "serve.dspark_grouped=" << envcfg::parse_flag(env("STRIX_MM_SERVE_DSPARK_GROUPED"), false, EnvFlagMatch::exact) << "\n";
         if (draft.lanes.refusal) o << "serve.lane_spec_reason=" << draft.lanes.refusal << "\n";
         if (draft.cap != 0U)
             o << "serve.drafter_inflight_cap=" << draft.cap << "\n"

@@ -44,10 +44,10 @@ inputs. After measuring the admitted pack, attach `--pair-round-costs FILE.json`
 on the lead to bind `verify_ms` (indexed by physical rows minus one, zero for
 unmeasured rows), `draft_block_ms` per packed projection, and
 `draft_depth_ms` per proposal/reply depth. `STRIX_MM_SERVE_LANE_SPEC=0`, `plain`, or `1` explicitly requests
-the legacy, wide plain, or packed schedule. The packed schedule groups the
-draft head's output and the vocabulary shard replies by default.
-`STRIX_MM_SERVE_DSPARK_GROUPED=0` restores per-block head scratch copies and
-per-lane candidate readback for an A/B on the same packed schedule. Use the
+the legacy, wide plain, or packed schedule. `STRIX_MM_SERVE_DSPARK_GROUPED=1` groups the
+draft head's output and the vocabulary shard replies; it is opt-in until a matched pair
+receipt qualifies it. The default keeps per-block head scratch copies and
+per-lane candidate readback, so `=0` / `=1` is an A/B on the same packed schedule. Use the
 same settings on both ranks. Startup prints the admitted verify width and
 draft caps. The packed draft receipt counts candidate readback fences and
 pair exchanges.
@@ -90,17 +90,17 @@ The pair planner compares anchors alone with deeper windows, prices each physica
 verify pass and charges proposal work for depth beyond the seed. The target still
 uses the admitted pair graph for each pass geometry, with eager fallback when
 capture or replay is unavailable. The startup receipt lists the draft cap by live
-lane count. `STRIX_GLM_SERVE_G2_PRICE_SEED=0` restores the previous pricing.
-This HTTP scheduler setting defaults on for packed G2 with immediate catch-up
-and uses the existing lane-speculation admission. Rejection sampling keeps the
+lane count. `STRIX_GLM_SERVE_G2_PRICE_SEED=1` opts into the seeded pricing for packed G2
+with immediate catch-up and uses the existing lane-speculation admission; the default
+keeps the previous pricing until a matched pair receipt qualifies the change. Rejection sampling keeps the
 previous pricing because changing the window can change the random draws.
 
-The GLM loader enables `STRIX_GLM_MTP_PINNED_REPLY` by default for MTP in
-`strix-glm5-rank` and `strix-glm5-serve`. A joint catch-up or proposal writes its
+`STRIX_GLM_MTP_PINNED_REPLY=1` opts MTP in `strix-glm5-rank` and `strix-glm5-serve`
+into the pinned reply (default off until a matched pair receipt qualifies it). A joint catch-up or proposal writes its
 confidence pairs into separate entries and copies the entries after the pass.
 The shared readback waits for the pinned reply before the same rank-ordered
-merge. A single MTP call uses the same reply mechanism. Set the switch to `0`
-for the previous readback. A failed pinned allocation selects that path at load.
+merge. A single MTP call uses the same reply mechanism. Unset or `0` keeps the
+previous readback. A failed pinned allocation selects that path at load.
 
 On the HIP MTP cohort route (Qwen Flash-family targets), a draft round of two or more lanes
 runs draft step k of every open lane as one multi-row launch by default. This uses the

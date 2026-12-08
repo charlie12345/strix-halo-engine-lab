@@ -1530,7 +1530,7 @@ void Engine::Impl::alloc() {
         m_y = lib.buffer<float>(RC * kHidden);
         m_h = lib.buffer<float>(RC * kHidden);
         m_hs = lib.buffer<float>(static_cast<std::size_t>(opt.slots) * 8 * kHidden);
-        const bool pinned_reply = ::strix::envcfg::flag("STRIX_GLM_MTP_PINNED_REPLY", true,
+        const bool pinned_reply = ::strix::envcfg::flag("STRIX_GLM_MTP_PINNED_REPLY", false,
                                                        ::strix::EnvFlagMatch::exact);
         mtp_pinned_reply = pinned_reply && mtp_readback.reserve(5U * Engine::kMtpRows);
         m_mz = lib.buffer<float>(mtp_pinned_reply ? 2U * Engine::kMtpRows : 2U);

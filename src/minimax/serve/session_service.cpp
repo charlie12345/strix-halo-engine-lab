@@ -280,7 +280,7 @@ ServePreparation prepare_serve(const std::vector<std::string>& arguments) {
         p.lane_spec = draft.lanes.mode;
         p.lane_spec_regime = draft.lanes.regime;
         p.grouped_draft = p.lane_spec == sv::PairLaneSpec::speculate &&
-            strix::envcfg::flag("STRIX_MM_SERVE_DSPARK_GROUPED", true, strix::EnvFlagMatch::exact);
+            strix::envcfg::flag("STRIX_MM_SERVE_DSPARK_GROUPED", false, strix::EnvFlagMatch::exact);
         if (!p.token_prompts.empty() && (p.token_prompts.size() > opt.slots || max_tokens == 0U ||
             !p.session_arguments.empty() || !check.empty() || check_only))
             throw std::invalid_argument("--token-prompt requires at most --slots files, positive --max-tokens and a generation route");

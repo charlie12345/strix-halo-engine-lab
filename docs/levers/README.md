@@ -873,7 +873,7 @@ Removal candidates, not proven dead.
 | `STRIX_GLM_MOE_PIPE` | text | site | unclassified | `docs/optimizations.md` |
 | `STRIX_GLM_MOE_SG` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GLM_MTP_DIRECT_HANDOFF` | flag | off | unclassified | **UNDOCUMENTED** |
-| `STRIX_GLM_MTP_PINNED_REPLY` | flag | on | operational | `docs/engine/scheduling/multi-request-cohort.md` |
+| `STRIX_GLM_MTP_PINNED_REPLY` | flag | off | operational | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_GLM_OOM_SCORE_ADJ` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GLM_PF_ATTN_QWIN` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_GLM_PF_ATTN_WMMA` | text | site | unclassified | `docs/models/glm-5.3/README.es.md` |
@@ -947,7 +947,7 @@ Removal candidates, not proven dead.
 | `STRIX_GLM_SERVE_COHORT` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_GLM_SERVE_COHORT_TRACE` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_GLM_SERVE_G2` | text | site | unclassified | `docs/measured-gains.es.md` |
-| `STRIX_GLM_SERVE_G2_PRICE_SEED` | flag | on | operational | `docs/engine/scheduling/multi-request-cohort.md` |
+| `STRIX_GLM_SERVE_G2_PRICE_SEED` | flag | off | operational | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_GLM_SERVE_MTP` | text | site | unclassified | `docs/optimizations.md` |
 | `STRIX_GLM_SERVE_PREFIX_ROOT` | flag | on | unclassified | `docs/engine/serving/conversation-keep.md` |
 | `STRIX_GLM_SERVE_REPLY_KEEP` | flag | off | unclassified | `docs/engine/serving/conversation-keep.md` |
@@ -1351,7 +1351,7 @@ Removal candidates, not proven dead.
 | `STRIX_MM_SERVE_CONVERSATION` | flag | off | unclassified | `docs/engine/serving/conversation-keep.md` |
 | `STRIX_MM_SERVE_DRAFT_SLOTS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MM_SERVE_DSPARK` | flag | off | unclassified | `docs/engine/optimization-table.md` |
-| `STRIX_MM_SERVE_DSPARK_GROUPED` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
+| `STRIX_MM_SERVE_DSPARK_GROUPED` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_MM_SERVE_DSPARK_STAGE` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_MM_SERVE_GAP_MS` | text | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_MM_SERVE_NEST` | text | site | unclassified | `docs/engine/optimization-table.md` |

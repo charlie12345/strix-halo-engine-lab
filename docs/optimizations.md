@@ -352,7 +352,8 @@ NLL change -0.039 on 7 held-out prompts (1,792 teacher-forced rows); prefill 8K 
 The output head row remains pending: its builtin path continues, with one notice and its declared target in `profile.pending`.
 
 Explicit environment variables and lever options override the profile, including
-explicit off. `--allow-pending` / `STRIX_QWEN_PROFILE_ALLOW_PENDING=1` applies only
+explicit off. A bit-changing explicit value other than the builtin, `off` or the admitted tier cell is an unqualified
+candidate: FAST and TURBO run it only with `--allow-pending`, and EXACT (and quality) refuse it. `--allow-pending` / `STRIX_QWEN_PROFILE_ALLOW_PENDING=1` applies only
 runnable genuinely pending rows for benchmarks and stamps `unqualified: <rows>`.
 When combined with provisional rows, this follows the qualification-in-progress
 stamp, separated by `; `. No pending row of the table is runnable today, so this flag does not change fast's resolution. The existing
@@ -559,8 +560,8 @@ The READY mask contains `hc_output_wmma`. The product profile resolves it ON in 
 | Option | What it does | Gain | Changes bits vs FP16 identity | Measured quality | Switch off (CLI / config / API / env) |
 |---|---|---|---|---|---|
 | `hc_output_wmma` (on in FAST and TURBO; off in EXACT) | HC output: FP16 low values and Q8 coefficients, WMMA accumulation in ascending K16 order, same sigmoid and stream mix | Passed a pre-declared confirmation held-out set | yes | `hc_output_wmma` passed a pre-declared confirmation held-out set; its NLL endpoint is measured against a rounding-equivalent control whose per-case movement is capped at +-0.02 nats/token (a bounded control allowance, not an unbiased estimate of the uncapped difference); the absolute NLL change vs the exact reference also passed (-0.37 % NLL/token, upper bound +0.38 %). The off switch restores the exact output path. | `--prefill-disable hc_output_wmma` / `prefill_disable = ["hc_output_wmma"]` / server-level only / `STRIX_PREFILL_HC_OUTPUT_WMMA=0` |
-| `index_proj_wmma` (off; candidate, outside READY) | BF16 indexer q/k WMMA with independent K16 panels and ordered FP32 panel addition; tag `idxproj16` | Pending local qualification | yes | Compiler, native execution, model fidelity and complete-workload gates pending | Opt in: `STRIX_PREFILL_INDEX_PROJ_WMMA=1`; off: `STRIX_PREFILL_INDEX_PROJ_WMMA=0`, `--prefill-disable index_proj_wmma`, config `prefill_disable = ["index_proj_wmma"]`; master exact switch also disables |
-| `index_score_wmma` (off; candidate, outside READY) | FAST prefill BF16 query/pool dot products, independent K16 panels with FP32 addition, per-head ReLU, unchanged selector; tag `idxscore16` | Pending local qualification | yes | Compiler, native execution, model fidelity and complete-workload gates pending; [fixture contract](engine/prefill/index-score-wmma.md) | Opt in: `STRIX_PREFILL_INDEX_SCORE_WMMA=1`; off: `STRIX_PREFILL_INDEX_SCORE_WMMA=0`, `--prefill-disable index_score_wmma`, config `prefill_disable = ["index_score_wmma"]`; master exact switch also disables |
+| `index_proj_wmma` (off; candidate, outside READY) | BF16 indexer q/k WMMA with independent K16 panels and ordered FP32 panel addition; tag `idxproj16` | Pending local qualification | yes | Compiler, native execution, model fidelity and complete-workload gates pending | Opt in: `STRIX_PREFILL_INDEX_PROJ_WMMA=1` (TURBO incumbent; under `--profile fast` only with `--allow-pending` / `STRIX_QWEN_PROFILE_ALLOW_PENDING=1`; refused under EXACT); off: `STRIX_PREFILL_INDEX_PROJ_WMMA=0`, `--prefill-disable index_proj_wmma`, config `prefill_disable = ["index_proj_wmma"]`; master exact switch also disables |
+| `index_score_wmma` (off; candidate, outside READY) | FAST prefill BF16 query/pool dot products, independent K16 panels with FP32 addition, per-head ReLU, unchanged selector; tag `idxscore16` | Pending local qualification | yes | Compiler, native execution, model fidelity and complete-workload gates pending; [fixture contract](engine/prefill/index-score-wmma.md) | Opt in: `STRIX_PREFILL_INDEX_SCORE_WMMA=1` (TURBO incumbent; under `--profile fast` only with `--allow-pending`); tall BF16 pooled `=2` only with `--allow-pending` / `STRIX_QWEN_PROFILE_ALLOW_PENDING=1` in FAST and TURBO; refused under EXACT; off: `STRIX_PREFILL_INDEX_SCORE_WMMA=0`, `--prefill-disable index_score_wmma`, config `prefill_disable = ["index_score_wmma"]`; master exact switch also disables |
 
 The prefill identity hash is FNV-1a 64 of the identity name. The enabled-set tag is not
 executed-path evidence: OUT16 requires the fast HC component, the qualified wide shape
@@ -568,6 +569,14 @@ executed-path evidence: OUT16 requires the fast HC component, the qualified wide
 compatible output selection. Serial suffixes, incompatible normalization forms and
 non-fast profiles can retain `hcout16` without executing OUT16. The once-per-process
 stderr witness does not establish execution for every request.
+
+Candidate admission: an explicit value of a candidate (any option outside READY) runs only when the
+requested tier's column of its profile row admits that value (ready or provisional: FAST `gdn_fp16_chunk=1`, the
+TURBO index and PLE incumbents). Every other value (C32 rev 3, C64, tall pooled scores, FAST index projections and
+scores, PLE and gate rows outside TURBO, TR=8 attend) needs `--allow-pending` / `STRIX_QWEN_PROFILE_ALLOW_PENDING=1`,
+on the CLI and the HTTP server alike, and EXACT refuses every bit-changing value. The same shared check covers every
+explicit switch of the [profile table](../include/strix/qwen_profile_table.hpp) and the final `--numerical-profile` /
+`--prefill-numerical-profile` recipe: EXACT admits only `exact-v5` and the dense-A8 reference recipe.
 
 Use `--prefill-exact-fp16`, `prefill_exact_fp16 = true`, or `STRIX_PREFILL_EXACT_FP16=1`
 to switch all arithmetic options in this registry off. `--prefill-disable` accepts comma-separated names and can be repeated;

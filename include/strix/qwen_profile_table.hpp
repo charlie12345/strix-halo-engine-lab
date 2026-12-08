@@ -186,7 +186,10 @@ inline constexpr Lever table[] = {
      .kind = Kind::bit_changing, .ready = {true, false, true, false}, .runnable = {true, false, true, true},
      .target = "A8 decode recipe", .off = "exact-v5",
      .source = "explicit decode recipe (--numerical-profile); it needs the explicit low-level organization it names, so no profile cell selects it",
-     .native_option = true, .identity = {{{"exact-v5", "exact-v5"}}}},
+     .native_option = true, .identity = {{{"exact-v5", "exact-v5"}}},
+     // EXACT reference of the automatic, MTP and YaRN prompt routes (resolve_prompt_route sets it under every tier);
+     // every other recipe changes bits and is refused under EXACT (require_numerical_recipe_tier).
+     .exact_reference = "hc-splitk-f32+q51-q80-a8-down+q5k-a8-gateup+dense-a8-v1"},
     {.name = "gsq_expert_pack", .env = "STRIX_GSQ_Q20_A8", .option = "",
      .value = {"", "", "", ""}, .builtin = "0", .kind = Kind::pack,
      .ready = {true, false, true, false}, .runnable = {true, false, true, true},
@@ -203,7 +206,10 @@ inline constexpr Lever table[] = {
     {.name = "hc_output_wmma", .env = "STRIX_PREFILL_HC_OUTPUT_WMMA", .option = "",
      .value = {"0", "1", "0", ""}, .builtin = "1", .kind = Kind::bit_changing,
      .ready = {true, true, true, true}, .runnable = {true, true, true, true},
-     .target = "hcout16", .off = "0", .source = "native prefill identity registry and its route/master admission", .identity = {{{"0", "v1"}, {"1", "hcout16-v1"}}}},
+     .target = "hcout16", .off = "0", .source = "native prefill identity registry and its route/master admission", .identity = {{{"0", "v1"}, {"1", "hcout16-v1"}}},
+     // Route-gated: the bit is live only on the FP16 WMMA prefill route, which EXACT never resolves, so an explicit
+     // =1 under EXACT keeps the reference bits (unchanged READY behaviour).
+     .exact_reference = "1"},
     {.name = "moe_small", .env = "STRIX_QPF2K_MOE_SMALL", .option = "",
      .value = {"", "", "", ""}, .builtin = "0", .kind = Kind::exact,
      .ready = {true, false, true, false}, .runnable = {true, false, true, true},

@@ -64,7 +64,14 @@ void product() {
             // Heap copies: GCC 15 -Wmaybe-uninitialized misreads the by-value copy of the large Options aggregate.
             const auto cli_owner = std::make_unique<dc::Options>();
             auto& cli = *cli_owner;
-            cli.product_profile = pr::resolve(tier, {{}, lookup(env), false});
+            // =1 is a candidate: EXACT / quality refuse it, FAST / TURBO run it under pending admission only.
+            const bool exact_tier = tier == pr::Name::standard || tier == pr::Name::quality;
+            if (value[0] == '1') {
+                refuses([&] { (void)pr::resolve(tier, {{}, lookup(env), false}); },
+                        exact_tier ? "EXACT reference" : "qualification is pending");
+                if (exact_tier) continue;
+            }
+            cli.product_profile = pr::resolve(tier, {{}, lookup(env), value[0] == '1'});
             const auto http_owner = std::make_unique<dc::Options>(cli);
             auto& http = *http_owner;
             http.http_serve = http.http_batch_explicit = true;
@@ -192,7 +199,11 @@ void product() {
         if (lever.env.empty() || lever.value[1].empty()) continue;  // an optional lever in no profile has no fast value to export
         Env env{{std::string(lever.env), std::string(lever.value[1])}};
         inputs = {{}, lookup(env), true};
-        if (lever.runnable[1])
+        const bool changes_bits = lever.kind == pr::Kind::bit_changing && lever.value[1] != lever.builtin &&
+            !strix::profile::bit_class_member(lever.exact_reference, lever.value[1]);
+        if (lever.runnable[1] && changes_bits)
+            refuses([&] { (void)pr::resolve(pr::Name::standard, inputs); }, "EXACT reference");
+        else if (lever.runnable[1])
             check(pr::resolve(pr::Name::standard, inputs).find(lever.name)->status == pr::Status::explicit_env, "existing env stays explicit");
         else refuses([&] { (void)pr::resolve(pr::Name::standard, inputs); }, "not in this build");
         env[std::string(lever.env)] = std::string(lever.off);
@@ -215,9 +226,12 @@ void resolver() {
     Env env;
     pr::Inputs inputs{{}, lookup(env), false};
     env["STRIX_PREFILL_INDEX_SCORE_WMMA"] = "1";
-    const auto explicit_index = pr::resolve(pr::Name::standard, inputs);
+    // EXACT refuses the bit-changing candidate; FAST runs it only under pending admission and stamps it unqualified.
+    refuses([&] { (void)pr::resolve(pr::Name::standard, inputs); }, "EXACT reference");
+    refuses([&] { (void)pr::resolve(pr::Name::fast, inputs); }, "qualification is pending");
+    const auto explicit_index = pr::resolve(pr::Name::fast, pr::Inputs{{}, lookup(env), true});
     check(explicit_index.find("index_score_wmma")->status == pr::Status::explicit_env &&
-          explicit_index.qualification() == "unqualified: index_score_wmma" &&
+          explicit_index.qualification().find("unqualified: index_score_wmma") != std::string::npos &&
           explicit_index.json().find("\"unqualified\":[\"index_score_wmma\"]") != std::string::npos,
           "explicit unqualified index arithmetic is stamped in its receipt");
     env.clear();
@@ -703,6 +717,9 @@ void residual_precision_routes() {
     const Env on{{"STRIX_QWEN_DECODE_F32_RESIDUAL", "1"}};
     pr::Inputs in;
     in.env = lookup(on);
+    // The opt-in is a candidate (FAST gate pending): refused without the shared pending admission.
+    refuses([&] { (void)pr::resolve(strix::profile::Name::fast, in); }, "qualification is pending");
+    in.allow_pending = true;
     const auto fast = pr::resolve(strix::profile::Name::fast, in);
     check(fast.find("decode_f32_residual") && fast.find("decode_f32_residual")->value == "1", "fast resolves the opt-in row");
     auto base = parse({"decoder","model.gguf","1"});
@@ -788,7 +805,8 @@ void decode_iu4_opt_in() {
     http_mtp.route_owned_beyond_serve = true;
     check(!dc::qwen_decode_q4_cli(http_mtp, true), "a non-HTTP route-owning option keeps the IU4 arm off");
     const Env on{{"STRIX_QWEN_DECODE_IU4", "1"}};
-    options.product_profile = pr::resolve(pr::Name::turbo, {{}, lookup(on)});
+    refuses([&] { (void)pr::resolve(pr::Name::turbo, {{}, lookup(on)}); }, "qualification is pending");
+    options.product_profile = pr::resolve(pr::Name::turbo, {{}, lookup(on), true});  // the candidate under pending admission
     options.http_batch = 1U;  // batched HTTP serving: an explicit IU4 request is off its route
     refuses([&] { (void)dc::initialize_prefill_config({options, on}); }, "decode_iu4 requires");
     // Resolve the explicit value with the same native bundle and arithmetic on CLI and shared HTTP.

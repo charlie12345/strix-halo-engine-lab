@@ -1,5 +1,6 @@
 #include "../apps/qwen_effective_config.hpp"
 #include "strix/model_description.hpp"
+#include <algorithm>
 #include <iostream>
 #include <map>
 #include <type_traits>
@@ -220,8 +221,11 @@ void registered_controls_resolve_builtin() {
     constexpr const char* a8 = "hc-splitk-f32+q51-q80-a8-down+q5k-a8-gateup-v1";
     check(strix::parse_decode_numerical_profile(a8).has_value(), "the explicit recipe parses");
     pr::Inputs explicit_input{{{"decode_numerical_profile", a8}}, {}, false};
-    const auto r = pr::resolve(pr::Name::standard, explicit_input);
+    const auto r = pr::resolve(pr::Name::fast, explicit_input);
     check(r.find("decode_numerical_profile")->status == pr::Status::explicit_cli, "an explicit recipe stays explicit");
+    bool exact_refused = false;
+    try { (void)pr::resolve(pr::Name::standard, explicit_input); } catch (const std::invalid_argument&) { exact_refused = true; }
+    check(exact_refused, "EXACT refuses the bit-changing explicit recipe");
 }
 void pending_weights_inspection() {
     const auto o = options({"decoder", "model.gguf", "1", "--profile", "turbo", "--turbo-weights", "converted",
@@ -521,6 +525,150 @@ void implicit_preset_is_the_model_preset() {
     options.product_profile = pr::resolve_requested(std::nullopt, input);
     check(!dc::product_profile_prefill_f16_off(options), "no --profile runs the FP16 WMMA prefill route");
 }
+// Every explicit value of every row x every tier (iterated from the table): a bit-changing value other than the tier's
+// reference is refused under EXACT and quality with or without pending admission; under FAST / TURBO a value outside
+// the builtin, `off` and the admitted tier cell runs only under pending admission. Both explicit spellings (CLI pair
+// and environment) reach the same verdict.
+bool refuses(pr::Name tier, const pr::Inputs& input) {
+    try { (void)pr::resolve(tier, input); } catch (const std::invalid_argument&) { return true; }
+    return false;
+}
+void explicit_admission_matrix() {
+    unsigned exact_refused = 0, pending_refused = 0, admitted = 0;
+    for (const auto& row : pr::levers()) {
+        if (row.env.empty() && row.option.empty()) continue;  // no explicit entry point
+        std::vector<std::string_view> values{row.builtin, row.off};
+        for (const auto cell : row.value) values.push_back(cell);
+        for (const auto& id : row.identity) values.push_back(id.value);
+        std::sort(values.begin(), values.end());
+        values.erase(std::unique(values.begin(), values.end()), values.end());
+        const bool any_runnable = std::any_of(row.runnable.begin(), row.runnable.end(), [](bool r) { return r; });
+        for (const auto value : values) {
+            if (value.empty()) continue;
+            const bool off = value == row.off;
+            for (const auto tier : {pr::Name::standard, pr::Name::fast, pr::Name::quality, pr::Name::turbo}) {
+                const auto column = strix::profile::value_column(row, tier);
+                const auto cell = row.value[column];
+                const bool unbuilt = !off && value != row.builtin && !any_runnable;
+                const bool bits = row.kind == pr::Kind::bit_changing && !off;
+                const bool exact_ref = value == (cell.empty() ? row.builtin : cell) ||
+                    strix::profile::bit_class_member(row.exact_reference, value);
+                const bool changes_exact = bits && strix::profile::exact_class(tier) && !exact_ref;
+                const bool candidate = bits && !strix::profile::exact_class(tier) && !row.native_option &&
+                    value != row.builtin && !(value == cell && (row.ready[column] || row.provisional[column]));
+                for (const bool allow : {false, true}) {
+                    const bool expect_refusal = unbuilt || changes_exact || (candidate && !allow);
+                    Env env;
+                    pr::Inputs input{{}, lookup(env), allow};
+                    input.cli = {{std::string(row.name), std::string(value)}};
+                    const bool cli = refuses(tier, input);
+                    input.cli.clear();
+                    bool from_env = cli;
+                    if (!row.env.empty()) {
+                        env[std::string(row.env)] = std::string(value);
+                        from_env = refuses(tier, input);
+                    }
+                    if (cli != expect_refusal || from_env != expect_refusal)
+                        throw std::runtime_error("explicit admission: " + std::string(row.name) + "=" + std::string(value) +
+                            " under " + pr::name(tier) + (allow ? " with" : " without") + " pending admission");
+                    ++checks;
+                    if (unbuilt) continue;
+                    exact_refused += changes_exact ? 1U : 0U;
+                    pending_refused += candidate && !allow ? 1U : 0U;
+                    admitted += expect_refusal ? 0U : 1U;
+                }
+            }
+        }
+    }
+    check(exact_refused > 0 && pending_refused > 0 && admitted > 0, "the matrix exercises every verdict");
+    // The named review cases: a lossy recipe under EXACT, FAST index projections and the tall pooled score.
+    const auto row_named = [](std::string_view wanted) -> const pr::Lever& {
+        for (const auto& row : pr::levers()) if (row.name == wanted) return row;
+        throw std::runtime_error("missing row");
+    };
+    using strix::profile::ExplicitAdmission;
+    check(strix::profile::explicit_admission(row_named("decode_numerical_profile"), pr::Name::standard, "q51-a8-down-v1",
+              true) == ExplicitAdmission::exact_refused, "EXACT refuses q51-a8-down-v1");
+    check(strix::profile::explicit_admission(row_named("index_proj_wmma"), pr::Name::fast, "1", false) ==
+              ExplicitAdmission::needs_pending, "FAST index projections need pending admission");
+    check(strix::profile::explicit_admission(row_named("index_score_wmma"), pr::Name::turbo, "2", true) ==
+              ExplicitAdmission::needs_pending, "the tall pooled score needs pending admission");
+    check(strix::profile::explicit_admission(row_named("hc_output_wmma"), pr::Name::standard, "1", true) ==
+              ExplicitAdmission::admitted, "the route-gated READY hc_output_wmma keeps its behaviour");
+}
+// Every candidate bit of the prefill identity registry (outside kPrefillOptionsReady), with every value its profile
+// row declares, on both startup entry points (CLI and HTTP server options through the one prefill initializer): a
+// value the tier column does not admit is refused without pending admission and binds its bit with it.
+void prefill_candidate_pending_admission() {
+    for (unsigned i = 0; i < strix::kPrefillOptions.size(); ++i) {
+        const auto bit = strix::prefill_option_bit(i);
+        if (!(bit & strix::kPrefillOptionsCandidates)) continue;
+        const auto& info = strix::kPrefillOptions[i];
+        const pr::Lever* row = nullptr;
+        for (const auto& lever : pr::levers()) if (lever.name == info.name) row = &lever;
+        check(row && row->env == info.env && row->kind == pr::Kind::bit_changing,
+              "every candidate prefill bit has a bit-changing profile row on the same switch");
+        for (const auto* tier : {"fast", "turbo"}) {
+            auto cli = options({"decoder", "model.gguf", "1", "--profile", tier, "--no-mtp"});
+            auto server = cli;
+            server.http_serve = true;
+            const auto name = pr::parse(tier);
+            for (const auto& id : row->identity) {
+                if (id.value.empty() || id.value == row->off || id.value == row->builtin) continue;
+                if (info.name == "gdn_fp16_chunk" && id.value == "4" && name != pr::Name::turbo) continue;  // TURBO-only
+                const bool pending = strix::profile::explicit_admission(*row, name, id.value,
+                    pr::cell_admitted(*row, name, cli.product_profile_inputs)) == strix::profile::ExplicitAdmission::needs_pending;
+                Env env{{std::string(info.env), std::string(id.value)}};
+                if (info.name == "gdn_gates_f16") env["STRIX_QPF2K_GDN_FP16_CHUNK"] = "1";  // the gates need the chunk
+                for (const auto* entry : {&cli, &server}) {
+                    bool refused = false;
+                    try { (void)dc::initialize_prefill_config({*entry, env}); }
+                    catch (const std::invalid_argument&) { refused = true; }
+                    if (refused != pending)
+                        throw std::runtime_error("prefill candidate " + std::string(info.name) + "=" +
+                                                 std::string(id.value) + " under " + tier);
+                    ++checks;
+                    auto allowed = env;
+                    allowed["STRIX_QWEN_PROFILE_ALLOW_PENDING"] = "1";
+                    check((dc::initialize_prefill_config({*entry, allowed}).prefill_option_mask & bit) != 0U,
+                          "pending admission binds the candidate bit");
+                }
+            }
+        }
+    }
+}
+// The explicit recipe override through the startup option parser (the same parse_options the CLI and the HTTP server
+// call): EXACT and quality refuse every recipe except the reference of a supported route, before any device work.
+void numerical_profile_tier_override() {
+    const auto message = [](std::vector<std::string> args) -> std::string {
+        try { (void)options(std::move(args)); } catch (const std::invalid_argument& error) { return error.what(); }
+        return {};
+    };
+    const auto refused_exact = [](const std::string& what) { return what.find("EXACT reference") != std::string::npos; };
+    const auto q51 = message({"decode", "weights.gguf", "1", "--numerical-profile", "q51-a8-down-v1", "--profile", "exact",
+                              "--no-mtp"});
+    check(refused_exact(q51) && q51.find("q51-a8-down-v1") != std::string::npos,
+          "--numerical-profile q51-a8-down-v1 --profile exact is refused at startup, naming the recipe");
+    check(refused_exact(message({"decode", "weights.gguf", "1", "--profile", "quality",
+                                 "--numerical-profile=q51-a8-down-v1", "--no-mtp"})),
+          "quality on the EXACT base refuses the same override (HTTP: qwen_effective_config_tests)");
+    check(!refused_exact(message({"decode", "weights.gguf", "1", "--numerical-profile", "q51-a8-down-v1", "--profile",
+                                  "fast", "--no-mtp"})), "FAST keeps the explicit recipe (its native admission)");
+    const auto last = static_cast<int>(strix::DecodeNumericalProfile::dense_trellis_g1_fp32_v1);
+    for (int v = 0; v <= last; ++v) {
+        const auto recipe = std::string(strix::numerical_profile_name(static_cast<strix::DecodeNumericalProfile>(v)));
+        const bool reference = recipe == "exact-v5" ||
+            recipe == "hc-splitk-f32+q51-q80-a8-down+q5k-a8-gateup+dense-a8-v1";
+        for (const char* tier : {"exact", "quality"}) {
+            check(refused_exact(message({"decode", "weights.gguf", "1", "--profile", tier, "--no-mtp",
+                                         "--numerical-profile", recipe})) != reference,
+                  "EXACT admits exactly the reference decode recipes");
+            if (!reference) check(refused_exact(message({"decode", "weights.gguf", "1", "--profile", tier, "--no-mtp",
+                                                        "--prefill-numerical-profile", recipe})),
+                                  "EXACT refuses every bit-changing prompt recipe");
+        }
+    }
+}
 }
 int main(int argc,char** argv) try {
     emit=argc==2 && std::string_view(argv[1])=="--fixtures";
@@ -532,6 +680,9 @@ int main(int argc,char** argv) try {
     implicit_preset_is_the_model_preset();
     prefill_storage_and_append_switches();
     qsa_prefill_candidates();
+    explicit_admission_matrix();
+    prefill_candidate_pending_admission();
+    numerical_profile_tier_override();
     q8_layout_startup();
     product_matrix(); admission_matrix(); defaults_matrix(); config_matrix(); identities();
 #ifndef STRIX_STEP1_ORIGINAL

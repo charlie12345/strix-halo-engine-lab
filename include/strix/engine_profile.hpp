@@ -90,6 +90,10 @@ struct Lever {
     // An additive opt-in whose builtin is identical to the execution before the row existed.
     bool omit_builtin_ladder = false;
     const DecodeWidthBand* decode_width = nullptr;  // optional resident image admission
+    // Comma list of explicit values, besides the EXACT cell (the builtin when empty) and `off`, that are the EXACT
+    // reference arithmetic of a supported route; the route admission that owns each value refuses it elsewhere
+    // (explicit_admission()). Not part of the fingerprint.
+    std::string_view exact_reference{};
 };
 
 // True when `value` is one whole item of the comma list `list`.
@@ -1853,7 +1857,56 @@ struct SwitchPolicy {
     bool keep_cli_provenance = false;
     bool refuse_unrunnable_explicit = false;
     bool admit_builtin_column = false;
+    // Pass every explicit value through explicit_admission() (refuse_explicit_admission()).
+    bool admit_explicit = false;
+    std::string_view pending_hint = "--allow-pending";
 };
+
+// The one admission of an explicit (CLI option or environment) value of a governed row, shared by the resolver
+// (SwitchPolicy::admit_explicit) and by the later readers of a final value (the Qwen numerical recipe and the prefill
+// candidate mask). Only bit-changing rows are judged; exact schedules and packs keep their own admission.
+//   EXACT class (default/exact and quality, a requested tier): the value must be the reference of the tier: the tier
+//     cell (the builtin when the cell is empty), the declared `off`, or a member of `exact_reference`. Anything else
+//     changes bits and is refused with or without pending admission.
+//   FAST / TURBO: the builtin, `off`, and the tier cell when its column admits it (ready, regime-qualified or
+//     provisional) are admitted; any other value is an unqualified candidate that runs only under pending admission.
+//     A native option row (`native_option`) keeps its adapter's own FAST / TURBO admission.
+enum class ExplicitAdmission { admitted, exact_refused, needs_pending };
+[[nodiscard]] constexpr bool exact_class(Name tier) noexcept { return tier == Name::standard || tier == Name::quality; }
+template <class Row>
+[[nodiscard]] inline ExplicitAdmission explicit_admission(const Row& lever, Name tier, std::string_view value,
+                                                          bool column_admitted) {
+    if (lever.kind != Kind::bit_changing || value.empty() || (!lever.off.empty() && value == lever.off))
+        return ExplicitAdmission::admitted;
+    const auto cell = lever.value[value_column(lever, tier)];
+    if (exact_class(tier))
+        return value == (cell.empty() ? lever.builtin : cell) || bit_class_member(lever.exact_reference, value)
+            ? ExplicitAdmission::admitted : ExplicitAdmission::exact_refused;
+    if (lever.native_option || value == lever.builtin || (value == cell && column_admitted))
+        return ExplicitAdmission::admitted;
+    return ExplicitAdmission::needs_pending;
+}
+// Whether the tier column of `lever` admits its own cell without pending admission (`status`: the adapter's column
+// admission; a provisional column is selected ahead of qualification and admits an explicit spelling of its cell).
+template <class Row>
+[[nodiscard]] inline bool column_admits_cell(const Row& lever, unsigned column, Status status) {
+    return status == Status::set || status == Status::provisional || lever.provisional[column];
+}
+// Throws std::invalid_argument naming the switch, the value and the admission it lacks.
+template <class Row>
+inline void refuse_explicit_admission(const Row& lever, Name tier, std::string_view value, bool column_admitted,
+                                      bool allow_pending, std::string_view pending_hint) {
+    const auto verdict = explicit_admission(lever, tier, value, column_admitted);
+    if (verdict == ExplicitAdmission::admitted || (verdict == ExplicitAdmission::needs_pending && allow_pending)) return;
+    const std::string spelled = std::string(lever.env.empty() ? lever.option : lever.env) + "=" + std::string(value);
+    if (verdict == ExplicitAdmission::exact_refused)
+        throw std::invalid_argument(spelled + " (" + std::string(lever.name) + ") changes bits versus the EXACT "
+            "reference; --profile " + (tier == Name::quality ? "quality" : "exact") + " keeps the reference arithmetic "
+            "(it requires --profile fast|turbo)");
+    throw std::invalid_argument(spelled + " (" + std::string(lever.name) + ") is a candidate whose qualification is "
+        "pending under --profile " + (tier == Name::turbo ? "turbo" : "fast") + "; it runs only with " +
+        std::string(pending_hint));
+}
 
 template <class RegimeOf = DefaultLeverRegime>
 inline std::vector<Entry> resolve_switches(std::span<const Lever> table, Name tier, const Regime& regime,
@@ -1879,6 +1932,9 @@ inline std::vector<Entry> resolve_switches(std::span<const Lever> table, Name ti
                     std::none_of(lever.runnable.begin(), lever.runnable.end(), [](bool available) { return available; }))
                     throw std::invalid_argument(std::string(lever.env.empty() ? lever.option : lever.env) + "=" +
                         entry.value + " is not in this build (" + std::string(lever.source) + ")");
+                if (policy.admit_explicit && entry.status != Status::off)
+                    refuse_explicit_admission(lever, tier, entry.value,
+                        column_admits_cell(lever, column, admit_column(column)), allow_pending, policy.pending_hint);
             } else {
                 if (wanted.empty() && policy.omit_unselected) return;
                 if (!wanted.empty() && (policy.admit_builtin_column || wanted != lever.builtin)) {

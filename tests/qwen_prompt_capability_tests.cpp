@@ -972,14 +972,18 @@ int main() try {
             cli.product_profile = resolve_request_product_profile(cli, cli.tokens.size());
             const auto without = resolve_effective_config({cli, {}, false}, q4, info, file, "other-content", caps, memory);
             cli.product_profile_inputs.cli.emplace_back("moe_kquant_bf16_activation", "1");
+            // gate v2 pending: the shared explicit admission refuses the candidate without --allow-pending (and under
+            // EXACT at all) before the route reads it.
+            bool refused = false;
+            try { (void)resolve_request_product_profile(cli, cli.tokens.size()); }
+            catch (const std::invalid_argument&) { refused = true; }
+            expect(refused, "compact activation is refused without --allow-pending while its gate is pending");
+            if (tier == "exact") continue;
+            cli.product_profile_inputs.allow_pending = true;
             cli.product_profile = resolve_request_product_profile(cli, cli.tokens.size());
             auto server = cli;
             server.tokens.clear();
             server.http_serve = true;
-            // gate v2 pending: outside public resolution unless the shared pending admission is set.
-            const auto unadmitted = resolve_effective_config({cli, {}, false}, q4, info, file, "other-content", caps, memory);
-            expect(!(numerical_profile_pair(unadmitted.options).fast_components & kFastPrefillMoeKQuantBf16Activation),
-                "compact activation is not resolved without --allow-pending while its gate is pending");
             const Environment pending{{"STRIX_QWEN_PROFILE_ALLOW_PENDING", "1"}};
             const auto command = resolve_effective_config({cli, pending, false}, q4, info, file, "other-content", caps, memory);
             const auto served = resolve_effective_config({server, pending, false}, q4, info, file, "other-content", caps, memory);

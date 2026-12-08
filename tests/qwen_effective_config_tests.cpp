@@ -714,6 +714,21 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             std::erase(cli_words, std::string("--http-serve"));
             if (const auto batch = std::find(cli_words.begin(), cli_words.end(), "--http-batch"); batch != cli_words.end())
                 cli_words.erase(batch, batch + 2);
+            if (std::string_view(tier) == "exact") {
+                // The explicit lossy recipe override is refused by the same startup parser on both arms (CLI and
+                // HTTP server): EXACT keeps the reference recipe of the route.
+                for (auto words : {cli_words, request_words}) {
+                    if (const auto it = std::find(words.begin(), words.end(), "--numerical-profile"); it != words.end())
+                        *(it + 1) = "q51-a8-down-v1";
+                    else words.insert(words.end(), {"--numerical-profile", "q51-a8-down-v1"});
+                    std::string what;
+                    try { (void)parsed_options(std::move(words)); }
+                    catch (const std::invalid_argument& error) { what = error.what(); }
+                    if (what.find("EXACT reference") == std::string::npos) std::cerr << what << '\n';
+                    expect(what.find("EXACT reference") != std::string::npos,
+                        "Qwen HIP: --numerical-profile q51-a8-down-v1 --profile exact is refused at startup");
+                }
+            }
             auto cli_options = parsed_options(std::move(cli_words));
             auto serve_options = parsed_options(std::move(request_words));
             const auto& cli = cli_options.product_profile;
@@ -821,6 +836,7 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             if (key == "STRIX_QPF2K_GDN_FP16_CHUNK") return "3";
             return nullptr;
         };
+        pinned.product_profile_inputs.allow_pending = true;  // GDN rev 3 is a candidate outside the FAST cell
         pinned.product_profile = resolve_request_product_profile(pinned, 8192U);
         pinned.resolved_qsa_prefill_budget = 0U;
         pinned.resolved_prefill_option_mask = kPrefillOptionsReady | gdn | kPrefillGdnChunkRev3;
@@ -829,17 +845,19 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             "HTTP keeps the explicit QSA, GDN revision and MoE settings above the default band");
         auto c64_args = server_words;
         c64_args.insert(c64_args.end(), {"--profile", "turbo", "--gdn-fp16-chunk", "4"});
+        {
+            // The shared explicit admission refuses the candidate at startup parsing without pending admission.
+            bool refused = false;
+            try { (void)parsed_options(c64_args); } catch (const std::invalid_argument&) { refused = true; }
+            expect(refused, "C64 stays outside public resolution while its gates are pending (no --allow-pending)");
+        }
+        c64_args.push_back("--allow-pending");
         const auto c64_server = parsed_options(std::move(c64_args));
         Environment c64_env;
         qwen::profile::propose_exports(c64_server.product_profile, [&](const char* key, const char* value) {
             c64_env[key] = value;
             return true;
         });
-        {
-            bool refused = false;
-            try { (void)initialize_prefill_config({c64_server, c64_env}); } catch (const std::invalid_argument&) { refused = true; }
-            expect(refused, "C64 stays outside public resolution while its gates are pending (no --allow-pending)");
-        }
         c64_env["STRIX_QWEN_PROFILE_ALLOW_PENDING"] = "1";
         const auto c64_effective = initialize_prefill_config({c64_server, c64_env});
         for (const auto length : {8192U, 32768U}) {
@@ -1298,6 +1316,7 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             auto fast = request;
             fast.environment[name] = "1";
             fast.environment["STRIX_QPF2K_GDN_FP16_CHUNK"] = "3";
+            fast.environment["STRIX_QWEN_PROFILE_ALLOW_PENDING"] = "1";  // FAST candidates run only under pending admission
             const auto excluded = resolve(fast, memory);
             validate_effective_startup(excluded);
             const auto candidates = prefill_option_bit(PrefillOption::ple_rows_f16) |
@@ -4182,7 +4201,8 @@ void prefill_identity_plumbing_tests() {
     for (const char* name : {"STRIX_PREFILL_PLE_ROWS_F16", "STRIX_PREFILL_GDN_GATES_F16"}) {
         for (const bool chunk_off : {false, true}) {
             auto requested = plain_options;
-            Environment env{{name, "1"}, {"STRIX_QPF2K_GDN_FP16_CHUNK", chunk_off ? "3" : "0"}};
+            Environment env{{name, "1"}, {"STRIX_QPF2K_GDN_FP16_CHUNK", chunk_off ? "3" : "0"},
+                {"STRIX_QWEN_PROFILE_ALLOW_PENDING", "1"}};
             if (chunk_off) requested.prefill_disabled = prefill_option_bit(PrefillOption::gdn_fp16_chunk);
             const auto inspected = resolved(requested, env);
             expect(!(inspected.prefill_option_mask & (prefill_option_bit(PrefillOption::gdn_fp16_chunk) |
@@ -4197,7 +4217,7 @@ void prefill_identity_plumbing_tests() {
                 requested.rotary = RotaryDescriptor::yarn(2U);
             }
             const auto inspected = initialize_prefill_config({requested,
-                {{name, "1"}, {"STRIX_QPF2K_GDN_FP16_CHUNK", "3"}}});
+                {{name, "1"}, {"STRIX_QPF2K_GDN_FP16_CHUNK", "3"}, {"STRIX_QWEN_PROFILE_ALLOW_PENDING", "1"}}});
             const auto candidates = prefill_option_bit(PrefillOption::ple_rows_f16) |
                 prefill_option_bit(PrefillOption::gdn_gates_f16);
             expect(inspected.prefill_option_mask == 0U &&
@@ -4656,6 +4676,14 @@ int main(int argc, char** arguments) {
                 inputs.env = [=](const char* name) -> const char* {
                     return std::string_view(name) == dot2_key ? (on ? "1" : "0") : nullptr;
                 };
+                // An explicit =1 is a candidate: EXACT refuses it, FAST / TURBO run it under pending admission.
+                if (on) {
+                    bool refused = false;
+                    try { (void)qwen::profile::resolve(tier, inputs); } catch (const std::invalid_argument&) { refused = true; }
+                    expect(refused, "decode DOT2 =1 is refused under EXACT and without pending admission");
+                    if (tier == profile::Name::standard) continue;
+                    inputs.allow_pending = true;
+                }
                 auto cli = request.options;
                 cli.product_profile = qwen::profile::resolve(tier, inputs);
                 cli.moe_wave_rows = true;

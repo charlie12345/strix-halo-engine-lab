@@ -208,6 +208,26 @@ inline std::string marker_key(const Lever& lever) { return "STRIX_QWEN_PROFILE_O
 inline std::string marker(Name profile, Status status, std::string_view value) {
     return std::string(name(profile)) + ":" + status_name(status) + ":" + std::string(value);
 }
+inline constexpr std::string_view kPendingHint = "--allow-pending (STRIX_QWEN_PROFILE_ALLOW_PENDING=1)";
+// Whether the column `tier` reads admits its own cell without pending admission: ready, regime-qualified (FAST) or
+// provisional. resolve() reaches the same verdict through its column admission (column_admits_cell).
+inline bool cell_admitted(const Lever& lever, Name tier, const Inputs& inputs) {
+    const auto c = ::strix::profile::value_column(lever, tier);
+    return lever.ready[c] || lever.provisional[c] || (c == static_cast<unsigned>(Name::fast) &&
+        ::strix::profile::regime_gate(inputs.regimes, lever.name, lever.value[c], inputs.max_prompt_tokens));
+}
+// The shared explicit admission (strix::profile::explicit_admission) of a final value of the row `row_name`, for
+// readers after resolve(): the final numerical recipe and the prefill candidate mask. resolve() applies the same check
+// to every explicit CLI / environment value of the table.
+inline void require_explicit_admission(Name tier, std::string_view row_name, std::string_view value, bool allow_pending,
+                                       const Inputs& inputs = {}, std::span<const Lever> rows = levers()) {
+    for (const auto& lever : rows) if (lever.name == row_name) {
+        ::strix::profile::refuse_explicit_admission(lever, tier, value, cell_admitted(lever, tier, inputs),
+                                                    allow_pending, kPendingHint);
+        return;
+    }
+    throw std::logic_error("no profile row " + std::string(row_name));
+}
 // `registered`: the ladder rows of `rows` (timing receipts and incumbent grants), always read; inputs.ladder adds rows.
 inline Resolution resolve(Name profile, const Inputs& inputs = {}, std::span<const Lever> rows = levers(),
                           std::span<const ::strix::profile::LadderRow> registered = ladder_rows) {
@@ -247,7 +267,7 @@ inline Resolution resolve(Name profile, const Inputs& inputs = {}, std::span<con
             if (env && !inherited_env(lever, env)) return shared::SwitchSetting{env, env};
             return std::nullopt;
         }, {.omit_unselected = true, .keep_cli_provenance = true, .refuse_unrunnable_explicit = true,
-            .admit_builtin_column = true},
+            .admit_builtin_column = true, .admit_explicit = true, .pending_hint = kPendingHint},
         [&](const Lever& lever, const shared::Regime& fallback) -> const shared::Regime& {
             if (inputs.decode_q4_regime && lever.name == "decode_q4") return *decode_q4_ptr;   // outer local (nvcc 836)
             return inputs.decode_regime && lever.name == "decode_q6p" ? decode : fallback;

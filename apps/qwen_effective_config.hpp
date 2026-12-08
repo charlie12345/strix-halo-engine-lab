@@ -857,14 +857,6 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
     }, result.options.prefill_exact_fp16, result.options.prefill_disabled);
     if ((result.prefill_option_mask & kPrefillGdnChunkRev4) && !o.product_profile.is_turbo())
         throw std::invalid_argument("GDN C64 requires --profile turbo");
-    if ((result.prefill_option_mask & kPrefillGdnChunkRev4) && !o.product_profile_inputs.allow_pending &&
-        !env_is(request.environment, "STRIX_QWEN_PROFILE_ALLOW_PENDING", "1"))
-        throw std::invalid_argument("GDN C64 (--gdn-fp16-chunk 4) is a candidate with its quality and timing gates pending; "
-                                    "it runs only with --allow-pending (STRIX_QWEN_PROFILE_ALLOW_PENDING=1)");
-    if ((result.prefill_option_mask & prefill_option_bit(PrefillOption::qsa_attend_tr8)) &&
-        !o.product_profile_inputs.allow_pending && !env_is(request.environment, "STRIX_QWEN_PROFILE_ALLOW_PENDING", "1"))
-        throw std::invalid_argument("TR=8 QSA attend (STRIX_PREFILL_QSA_ATTEND_TR8) is a candidate with its identity and timing "
-                                    "gates pending; it runs only with --allow-pending (STRIX_QWEN_PROFILE_ALLOW_PENDING=1)");
     // Every chunked GDN revision (C32 rev 2 / rev 3, C64) changes logits: EXACT keeps the exact recurrence bitwise,
     // so an explicit value under a requested EXACT (or quality) profile is refused instead of reaching the launcher's
     // active GDN bit. No --profile resolves the FAST preset (kImplicit).
@@ -883,6 +875,22 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
                 names += (names.empty() ? "" : ",") + std::string(kPrefillOptions[i].name);
         throw std::invalid_argument("bit-changing prefill option(s) " + names +
                                     " change logits and require --profile fast|turbo (EXACT keeps the reference bits)");
+    }
+    // Every candidate bit of the registry (outside kPrefillOptionsReady) that reaches the mask passes the shared explicit
+    // admission of its profile row with the value that set it (strix::profile::explicit_admission): the tier cell its
+    // column admits (ready or provisional, e.g. FAST C32 =1, the TURBO index and PLE incumbents) runs; any other value
+    // (C32 rev 3, C64, tall pooled scores, FAST index projections and scores, PLE / gate rows outside TURBO, TR=8)
+    // is an unqualified candidate and runs only under the shared pending admission, on the CLI and HTTP alike.
+    const bool pending_allowed = o.product_profile_inputs.allow_pending ||
+        env_is(request.environment, "STRIX_QWEN_PROFILE_ALLOW_PENDING", "1");
+    const auto requested_tier = admission_tier(o);
+    for (unsigned i = 0; i < kPrefillOptions.size(); ++i) {
+        const auto bit = prefill_option_bit(i);
+        if (!(result.prefill_option_mask & bit & kPrefillOptionsCandidates)) continue;
+        const auto it = result.environment.find(std::string(kPrefillOptions[i].env));
+        qwen::profile::require_explicit_admission(requested_tier, kPrefillOptions[i].name,
+            it == result.environment.end() ? std::string_view("1") : std::string_view(it->second), pending_allowed,
+            o.product_profile_inputs);
     }
     if ((result.prefill_option_mask & (kPrefillIndexScoreTall | prefill_option_bit(PrefillOption::qsa_attend_tr8))) &&
         !o.product_profile.is_turbo() && o.product_profile.profile != strix::profile::Name::fast)

@@ -1177,6 +1177,26 @@ inline bool transposed_gdn_island_numerical_recipe(const Options& options) {
          options.numerical_profile == DecodeNumericalProfile::hc_splitk_f32_q51_q80_a8_down_q5k_a8_gateup_v1);
 }
 
+// The requested tier against the final numerical recipes (decode and prompt prefill) after every route rule ran: the
+// shared explicit admission of the decode_numerical_profile row (strix::profile::explicit_admission). EXACT admits
+// only the reference recipe of a supported route (exact-v5, or the dense-A8 recipe the automatic, MTP and YaRN prompt
+// routes run as their EXACT reference); every other recipe changes bits and is refused before any device work.
+// The tier an admission judges: the resolved product profile once it exists, else the requested tier (no --profile:
+// the implicit FAST preset).
+inline strix::qwen::profile::Name admission_tier(const Options& options) {
+    if (!options.product_profile.entries.empty()) return options.product_profile.profile;
+    return options.product_profile_requested.value_or(strix::qwen::profile::kImplicit);
+}
+inline void require_numerical_recipe_tier(const Options& options) {
+    const auto tier = admission_tier(options);
+    const bool allow = options.product_profile_inputs.allow_pending;
+    strix::qwen::profile::require_explicit_admission(tier, "decode_numerical_profile",
+        numerical_profile_name(options.numerical_profile), allow);
+    if (options.prefill_numerical_profile)
+        strix::qwen::profile::require_explicit_admission(tier, "decode_numerical_profile",
+            numerical_profile_name(*options.prefill_numerical_profile), allow);
+}
+
 // Arithmetic overlays never silently replace the selected submission profile.
 inline void validate_numerical_profile_cli(const Options& options) {
     if (options.numerical_profile == DecodeNumericalProfile::exact_v5) return;
@@ -4863,6 +4883,9 @@ inline Options parse_options(
         throw std::invalid_argument("--fused-staged-hyper-mix requires --staged-hyper-projections");
     if (options.virtual_q8_lm_head && options.execution.integer_head != strix::DecodeIntegerHead::none)
         throw std::invalid_argument("integer and virtual Q8 LM heads are mutually exclusive");
+    // The requested tier against the explicit decode and prompt recipes, before any route rule reads them (the
+    // resolver repeats the decode check for its row; apply_numerical_profile checks the final recipes).
+    require_numerical_recipe_tier(options);
     validate_teacher_forced_score(options);
     if (numerical_profile_dense_trellis(options.numerical_profile) != !options.dense_trellis_pack_path.empty())
         throw std::invalid_argument("the explicit dense trellis numerical profile and its pinned pack are required together");
@@ -5488,6 +5511,7 @@ inline void apply_numerical_profile(
     const Options& options, const ModelContract& model, const ModelManifest& manifest,
     std::string_view content_identity, bool has_q4k_a8_runtime,
     OptimizationProfileResolution& resolution) {
+    require_numerical_recipe_tier(options);
     if (options.numerical_profile == DecodeNumericalProfile::exact_v5) return;
     validate_model_copy_cli(options);
     validate_numerical_profile_cli(options);

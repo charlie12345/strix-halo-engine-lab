@@ -411,10 +411,21 @@ int main() {
             inputs.env = [value](const char* key) -> const char* {
                 return std::string_view(key) == "STRIX_QWEN_DECODE_IU4" ? value : nullptr;
             };
+            // The explicit =1 is a candidate (gate v2 FAIL): it runs only under the shared pending admission.
+            inputs.allow_pending = value && std::string_view(value) == "1";
             options.product_profile = p::resolve(tier, inputs);
             return decode_cli::initialize_prefill_config({options, {}});
         };
         for (const auto tier : {p::Name::turbo, p::Name::fast}) {
+            {
+                p::Inputs unpended;
+                unpended.env = [](const char* key) -> const char* {
+                    return std::string_view(key) == "STRIX_QWEN_DECODE_IU4" ? "1" : nullptr;
+                };
+                bool refused = false;
+                try { (void)p::resolve(tier, unpended); } catch (const std::invalid_argument&) { refused = true; }
+                expect(refused, "explicit IU4 is refused without pending admission");
+            }
             const auto off = run(tier, nullptr);
             const auto explicit_off = run(tier, "0");
             const auto on = run(tier, "1");
@@ -442,6 +453,7 @@ int main() {
             inputs.env = [](const char* key) -> const char* {
                 return std::string_view(key) == "STRIX_QWEN_DECODE_IU4" ? "1" : nullptr;
             };
+            inputs.allow_pending = true;  // the IU4 candidate runs only under the shared pending admission
             options.product_profile = p::resolve(p::Name::turbo, inputs);
             const auto joint = decode_cli::initialize_prefill_config({options, {}});
             expect(joint.options.qwen_decode_iu4 && joint.options.turbo.single_row &&
@@ -461,6 +473,7 @@ int main() {
             inputs.env = [](const char* key) -> const char* {
                 return std::string_view(key) == "STRIX_QWEN_DECODE_IU4" ? "1" : nullptr;
             };
+            inputs.allow_pending = true;  // the IU4 candidate runs only under the shared pending admission
             options.product_profile = p::resolve(p::Name::turbo, inputs);
             const auto scoped = decode_cli::initialize_prefill_config({options, {{"STRIX_TURBO_ONFLY_GROUPS", "gdn_out,shared_expert"},
                 {"STRIX_TURBO_ONFLY_KEEP_LAYERS", "0,39"}}});

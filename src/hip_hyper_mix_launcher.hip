@@ -5822,12 +5822,13 @@ void launch_hyper_rows(const PreparedHyperRows& prepared, const Rows& rows, cons
             if (fused_per_block == 2U) launch.template operator()<2U>(); else launch.template operator()<4U>();
         } else if (config.splitk_projection) {
             // Outputs per block only regroups independent output chains (bit-identical);
-            // STRIX_HC_ROWS_SPLITK_OUTPUTS=1|2|4|8 trades blocks in flight against input re-reads (2 measured best).
-            static const unsigned per_block = [] {
-                const char* v = ::strix::levers::raw("STRIX_HC_ROWS_SPLITK_OUTPUTS");
-                const unsigned n = v ? static_cast<unsigned>(std::atoi(v)) : 2U;
-                return n == 1U || n == 4U || n == 8U ? n : 2U;
-            }();
+            // STRIX_HC_ROWS_SPLITK_OUTPUTS=1|2|4|8 trades blocks in flight against input re-reads. Default
+            // (core::hc::splitk_outputs_per_block): 4 from 16 rows, else 2 (measured best up to 8 rows);
+            // STRIX_HC_ROWS_SPLITK_OUTPUTS=2 restores 2 everywhere, in-process A/B STRIX_COHORT_AB_OFF=hcsplitk4.
+            static const char* const per_block_env = ::strix::levers::raw("STRIX_HC_ROWS_SPLITK_OUTPUTS");
+            static const long per_block_value = per_block_env ? std::atol(per_block_env) : 0L;
+            const unsigned per_block = ::strix::core::hc::splitk_outputs_per_block(count, per_block_env != nullptr,
+                per_block_value, !known_window_cohort_feature_off("hcsplitk4"));
             // The registered Q6P32 copy of the down tensor replaces it (same bits); it is bound for the pinned
             // geometry only. The Q4G64 copy runs for every HcFastGeometries trait (beside a Q8_0 injection off the
             // pinned geometry). Every HcSplitGeometries width (validate_config) otherwise runs the Q8_0 form, a Q8_0
@@ -5998,7 +5999,11 @@ void launch_hyper_rows(const PreparedHyperRows& prepared, const Rows& rows, cons
             };
             const auto by_count = [&]<bool Q6>() {
                 if constexpr (!Q6 && std::is_same_v<Rows, HyperCohortRows>) {
-                    if (!config.splitk_projection && count == 16U) {
+                    // Split-K pieces too (same low table, same chains): STRIX_HC_SPLITK_ROW_SPLIT=0 keeps their
+                    // one-accumulator form; in-process A/B STRIX_COHORT_AB_OFF=hcrowsplit.
+                    static const bool row_split_env = strix::envcfg::flag("STRIX_HC_SPLITK_ROW_SPLIT", true);
+                    const bool row_split = row_split_env && !known_window_cohort_feature_off("hcrowsplit");
+                    if (::strix::core::hc::cohort_row_split_output(count, config.splitk_projection, row_split)) {
                         output.template operator()<16U, false>();
                         return;
                     }
@@ -6115,21 +6120,22 @@ void hyper_mix_known_window_cohort_launch(std::span<const std::span<const Execut
     const HipHyperMixLauncherConfig& config) {
     if(segments.size()<2U || segments.size()>kCohortOperatorMaxSessions || (config.splitk_projection && !config.lane_chain_output))
         throw std::invalid_argument("wide HC cohort requires two or more sessions and lane-chain output with split-K");
-    auto lead=prepare_hyper_rows(segments[0],config);
-    // Every session is admitted before any launch.
+    // Every session is admitted before any launch; the lead is session 0's admission (prepared once).
     std::vector<PreparedHyperRows> prepared;
     prepared.reserve(segments.size());
     std::uint32_t total=0;
     for(const auto segment:segments) {
         const auto& p=prepared.emplace_back(prepare_hyper_rows(segment,config));
+        const auto& session0=prepared.front().first;
         total+=p.count;
-        if(total>kCohortOperatorMaxRows || p.first.down_runtime->address!=lead.first.down_runtime->address ||
-            p.first.up_runtime->address!=lead.first.up_runtime->address ||
-            p.first.norm_runtime->address!=lead.first.norm_runtime->address ||
+        if(total>kCohortOperatorMaxRows || p.first.down_runtime->address!=session0.down_runtime->address ||
+            p.first.up_runtime->address!=session0.up_runtime->address ||
+            p.first.norm_runtime->address!=session0.norm_runtime->address ||
             (p.first.inject_runtime?p.first.inject_runtime->address:0U)!=
-                (lead.first.inject_runtime?lead.first.inject_runtime->address:0U))
+                (session0.inject_runtime?session0.inject_runtime->address:0U))
             throw std::invalid_argument("wide HC cohort rows or weights differ");
     }
+    auto lead=prepared.front();
     std::vector<std::uint32_t> session_rows;
     session_rows.reserve(prepared.size());
     for(const auto& p:prepared) session_rows.push_back(p.count);

@@ -4,6 +4,7 @@
 
 #include "core/hc_core.hpp"
 #include "core/hc_geometry.hpp"
+#include "core/hc_lane_chain.hpp"
 #include "core/hc_recompute.hpp"
 #include "glm/common/glm_math.hpp"
 #include "hip_hc_geometries.hpp"
@@ -14,6 +15,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstdio>
+#include <vector>
 
 namespace {
 namespace hc = strix::core::hc;
@@ -99,6 +101,58 @@ bool output_cta_maps(std::uint32_t streams, std::uint32_t rank) {
         Cta::waves(streams) * 32U == streams * Features;
 }
 
+// Gate chains of `Count` rows over one lane's Q8 weight row (rank / 32 blocks): the one-accumulator output form
+// (every row walked serially by one chain) against the row-split form (G groups, group g runs rows g, g + G, ...
+// together on one decoded coefficient), as launch_hyper_rows routes a 16-row cohort piece.
+template <std::uint32_t Count, std::uint32_t G>
+bool row_split_chains_match(std::uint32_t rank, std::uint32_t seed) {
+    constexpr std::uint32_t Own = Count / G;
+    std::vector<float> low(static_cast<std::size_t>(Count) * rank), scales(rank / 32U);
+    std::vector<signed char> codes(rank);
+    std::uint32_t state = seed;
+    const auto next = [&state] { state = state * 1664525U + 1013904223U; return state >> 8U; };
+    for (auto& x : low) x = static_cast<float>(static_cast<int>(next() % 2001U) - 1000) * 0x1.0p-9F;
+    for (auto& s : scales) s = static_cast<float>(1U + next() % 1023U) * 0x1.0p-14F;
+    for (auto& c : codes) c = static_cast<signed char>(static_cast<int>(next() % 256U) - 128);
+    std::vector<float> serial(Count), split(Count);
+    for (std::uint32_t t = 0; t < Count; ++t) {
+        float gate = 0.0F;
+        for (std::uint32_t b = 0; b < rank / 32U; ++b)
+            hc::lane_chain_block<false, 1U>(scales[b], [&](std::uint32_t k) { return codes[32U * b + k]; },
+                [&](std::uint32_t, std::uint32_t k) { return low[static_cast<std::size_t>(t) * rank + 32U * b + k]; },
+                [&](std::uint32_t) -> float& { return gate; });
+        serial[t] = gate;
+    }
+    for (std::uint32_t g = 0; g < G; ++g) {
+        float gate[Own]{};
+        for (std::uint32_t b = 0; b < rank / 32U; ++b)
+            hc::lane_chain_block<true, Own>(scales[b], [&](std::uint32_t k) { return codes[32U * b + k]; },
+                [&](std::uint32_t i, std::uint32_t k) { return low[static_cast<std::size_t>(g + G * i) * rank + 32U * b + k]; },
+                [&](std::uint32_t i) -> float& { return gate[i]; });
+        for (std::uint32_t i = 0; i < Own; ++i) split[g + G * i] = gate[i];
+    }
+    for (std::uint32_t t = 0; t < Count; ++t)
+        if (std::bit_cast<std::uint32_t>(serial[t]) != std::bit_cast<std::uint32_t>(split[t])) return false;
+    return true;
+}
+
+// Split-K projection grid: low blocks then injection blocks, `per_block` outputs each (first = block * per_block,
+// valid = min(per_block, remaining)); every rank and stream output is produced exactly once at any per_block.
+bool splitk_grid_covers(std::uint32_t rank, std::uint32_t streams, std::uint32_t per_block) {
+    const std::uint32_t low_blocks = (rank + per_block - 1U) / per_block;
+    const std::uint32_t blocks = low_blocks + (streams + per_block - 1U) / per_block;
+    std::vector<std::uint32_t> low(rank), inject(streams);
+    for (std::uint32_t block = 0; block < blocks; ++block) {
+        const bool is_inject = block >= low_blocks;
+        const std::uint32_t first = (is_inject ? block - low_blocks : block) * per_block;
+        const std::uint32_t remaining = (is_inject ? streams : rank) - first;
+        const std::uint32_t valid = remaining < per_block ? remaining : per_block;
+        for (std::uint32_t r = 0; r < valid; ++r) ++(is_inject ? inject : low)[first + r];
+    }
+    for (const auto n : low) if (n != 1U) return false;
+    for (const auto n : inject) if (n != 1U) return false;
+    return true;
+}
 }  // namespace
 
 int main() {
@@ -154,6 +208,37 @@ int main() {
     expect(hc::LaneChainOutputCta<16U>::lds_bytes(4U, 256U) == 17664U && 7U * 17664U <= 131072U && 3U * 35328U <= 131072U &&
            4U * 35328U > 131072U &&
            hc::LaneChainOutputCta<32U>::lds_bytes(4U, 256U) == 35328U, "Qwen4 output CTA LDS 35,328 -> 17,664 bytes");
+    // Multi-row launch grouping (launch_hyper_rows): the 16-row cohort piece takes the row-split output with and
+    // without split-K unless rolled back; other row counts keep their routes. Outputs per block: 4 from 16 rows,
+    // 2 below, explicit values as before, the A/B / rollback state keeps 2.
+    expect(hc::cohort_row_split_output(16U, true, true) && hc::cohort_row_split_output(16U, false, true) &&
+           hc::cohort_row_split_output(16U, false, false), "R16 row-split output admitted (split-K and exact pieces)");
+    expect(!hc::cohort_row_split_output(16U, true, false), "R16 split-K row split rollback keeps the one-accumulator form");
+    for (const std::uint32_t count : {2U, 4U, 8U, 12U, 24U, 32U})
+        expect(!hc::cohort_row_split_output(count, true, true) && !hc::cohort_row_split_output(count, false, true),
+               "row-split cohort route only at 16 rows");
+    for (const std::uint32_t count : {1U, 2U, 4U, 8U, 15U})
+        expect(hc::splitk_outputs_per_block(count, false, 0, true) == 2U, "split-K: 2 outputs per block below 16 rows");
+    for (const std::uint32_t count : {16U, 24U, 32U}) {
+        expect(hc::splitk_outputs_per_block(count, false, 0, true) == 4U, "split-K: 4 outputs per block from 16 rows");
+        expect(hc::splitk_outputs_per_block(count, false, 0, false) == 2U, "split-K: A/B off keeps 2");
+        expect(hc::splitk_outputs_per_block(count, true, 2, true) == 2U, "split-K: explicit 2 restores the incumbent");
+    }
+    for (const long value : {1L, 2L, 4L, 8L})
+        for (const std::uint32_t count : {8U, 16U})
+            expect(hc::splitk_outputs_per_block(count, true, value, true) == static_cast<std::uint32_t>(value),
+                   "split-K: explicit 1|2|4|8 kept");
+    for (const long value : {0L, 3L, 5L, 16L, -1L})
+        expect(hc::splitk_outputs_per_block(16U, true, value, true) == 2U, "split-K: other explicit values select 2");
+    for (const std::uint32_t rank : {256U, 320U, 250U})
+        for (const std::uint32_t streams : {4U, 6U})
+            for (const std::uint32_t per_block : {1U, 2U, 4U, 8U})
+                expect(splitk_grid_covers(rank, streams, per_block), "split-K grid covers every output once");
+    for (const std::uint32_t seed : {1U, 7U, 12345U}) {
+        expect(row_split_chains_match<16U, 4U>(256U, seed) && row_split_chains_match<16U, 2U>(256U, seed) &&
+               row_split_chains_match<16U, 8U>(320U, seed), "R16 row-split chains equal the serial chains bit for bit");
+        expect(row_split_chains_match<8U, 2U>(256U, seed), "R8 row-split chains equal the serial chains bit for bit");
+    }
     if (failures != 0) return 1;
     std::puts("hc geometry tests PASS");
     return 0;

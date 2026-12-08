@@ -202,4 +202,29 @@ struct OutputLowRegs {
     static constexpr std::uint32_t loaded(std::uint32_t lane, std::uint32_t b) noexcept { return 32U * b + lane; }
 };
 
+// Work grouping of the multi-row HC launch (launch_hyper_rows). Both choices regroup independent chains only, so
+// neither changes a bit; they set how many waves share one staged weight image and how often activations are reread.
+//
+// Row-split output: a cohort piece of kRowSplitRows rows runs the row-split lane-chain output (G groups of `streams`
+// waves share one staged up tile, Count / G row chains per lane, every chain in its block / code order) instead of
+// the one-accumulator form whose lane walks all rows serially. It is admitted with and without the split-K
+// projection: both projections leave the same FP32 low table that the output chains read. row_split = false keeps
+// the one-accumulator form for a split-K piece (rollback / A/B).
+inline constexpr std::uint32_t kRowSplitRows = 16U;
+constexpr bool cohort_row_split_output(std::uint32_t count, bool splitk_projection, bool row_split) noexcept {
+    return count == kRowSplitRows && (!splitk_projection || row_split);
+}
+
+// Split-K projection outputs per block. Every block reads its outputs' weight rows once and the whole normalized
+// row of every input row, so the activation rereads scale with blocks x rows; output chains (lane tree, ordered
+// tile sum) do not depend on how many outputs share a block. From kWideSplitkRows rows on, 4 outputs per block halve
+// the rereads and the activation loads at equal FMA work (the 2-output grid also needs a second residency round
+// there); below it 2 stay the default (measured best at up to 8 rows). forced: an explicit value was given; value 1,
+// 2, 4 or 8 is used as is, any other explicit value selects 2, as before. wide = false keeps 2 at every row count.
+inline constexpr std::uint32_t kWideSplitkRows = 16U;
+constexpr std::uint32_t splitk_outputs_per_block(std::uint32_t count, bool forced, long value, bool wide) noexcept {
+    if (forced) return value == 1 || value == 2 || value == 4 || value == 8 ? static_cast<std::uint32_t>(value) : 2U;
+    return wide && count >= kWideSplitkRows ? 4U : 2U;
+}
+
 }  // namespace strix::core::hc

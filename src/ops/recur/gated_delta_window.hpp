@@ -552,6 +552,44 @@ void recurrent_anyseg_kernel(Segments<B> segments, std::uint32_t key_heads, std:
     }
 #undef STRIX_RECUR_WINDOW_RECURRENT_CASE
 }
+// Window tail of one value head (blockIdx.x): sixteen independent 8-column recurrence waves own all 128 value columns
+// of the head and keep the segments recurrence's tile/leaf arithmetic and physical stores; a block barrier then replaces
+// the launch boundary before norm_kernel's 128-leaf gated RMS norm of each row. Lanes >= head_dim feed zeros to the
+// tree, write only unused LDS entries and join every barrier. epilogue(result, row, index) runs after each stored output.
+inline constexpr std::uint32_t kTailThreads = 512;
+template <class B, unsigned Rows, GdnRecurrentStorage Storage, RecurrentStateType S, class Epilogue>
+__device__ __forceinline__ void recurrent_norm_rows(const RowSet<Rows>& rows, float* state, const SavedRows& saved,
+    const typename B::Control* control, std::uint32_t key_heads, const void* norm_weights,
+    typename B::Load::Kind norm_kind, float epsilon, Epilogue epilogue) {
+    constexpr std::uint32_t head_dim = 128U;
+    static_assert(kTailThreads == 32U * (head_dim / kWindowColumns), "one 32-lane wave per 8-column tile of the head");
+    recurrence<B, Rows, Storage, kWindowColumns, false, true, S>(rows, state, saved, control, key_heads, head_dim);
+    __syncthreads();
+    __shared__ float scratch[kTailThreads];
+    const auto lane = static_cast<std::uint32_t>(threadIdx.x);
+    const auto index = static_cast<std::uint64_t>(blockIdx.x) * head_dim + lane;
+    for (unsigned row = 0; row < Rows; ++row) {
+        const float value = lane < head_dim ? rows.core[row][index] : 0.0F;
+        const float inv = rsqrtf(sum128(scratch, lane, value * value) / static_cast<float>(head_dim) + epsilon);
+        if (lane < head_dim) {
+            const float gate_value = 1.0F / (1.0F + expf(-rows.z[row][index]));
+            const float result = value * inv * B::Load::load(norm_weights, norm_kind, lane) * gate_value;
+            rows.core[row][index] = result;
+            epilogue(result, row, index);
+        }
+    }
+}
+// Cohort tail: the window tail of every session in one launch, blockIdx.y = session, every session Rows rows (one size
+// per launch keeps the register allocation of that size's window tail). Replaces the segments recurrence and the norm
+// launch over the cohort rows.
+template <class B, unsigned Rows, GdnRecurrentStorage Storage, RecurrentStateType S = RecurrentStateType::f32>
+__global__ __launch_bounds__(kTailThreads)
+void recurrent_norm_segments_kernel(Segments<B> segments, std::uint32_t key_heads, const void* norm_weights,
+    typename B::Load::Kind norm_kind, float epsilon) {
+    const auto& s = segments.segment[blockIdx.y];
+    recurrent_norm_rows<B, Rows, Storage, S>(rows_prefix<Rows>(s.rows), s.matrix, s.saved, s.control, key_heads,
+        norm_weights, norm_kind, epsilon, [](float, unsigned, std::uint64_t) {});
+}
 // Standalone commit of the pending rows: recurrence tiles, then 32-channel conv groups.
 template <class B, GdnRecurrentStorage Storage, RecurrentStateType S = RecurrentStateType::f32>
 __global__ __launch_bounds__(32)

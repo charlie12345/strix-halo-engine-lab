@@ -333,7 +333,11 @@ from the MALL by the second chunk.
 
 Inside the cohort GDN and QSA launches the per-session parts are fused across sessions too: the GDN
 prepare and recurrence of every session run as one launch each (`blockIdx.y` = session, each running the
-per-session body for its 2, 4 or 8 rows; `STRIX_COHORT_GDN_SEGMENTS=0` keeps one pair per session). With
+per-session body for its 2, 4 or 8 rows; `STRIX_COHORT_GDN_SEGMENTS=0` keeps one pair per session). When every session has the
+same size and the single-window GDN tail admits it (`STRIX_QPERSIST_GDN_TAIL`, 2 rows by default), the recurrence
+launch is that tail: one 512-lane block per value head and session runs the recurrence and then the gated RMS norm of
+the session's rows, so the norm launch over the cohort rows is skipped (same body, same bits; 8-column recurrence,
+not under dense A8). `STRIX_GDN_COHORT_TAIL=0` or the A/B name `gdntail` keeps the separate launches. With
 `STRIX_COHORT_QSA_SEGMENTS=1` the state-free QSA sub-parts (norms and rope, block selection, softmax) also run
 once for every row while the KV append, block scores, attention scores and value/gate output stay per session
 (measured neutral, so off by default). The shared expert activation and scalar gate, formerly one launch

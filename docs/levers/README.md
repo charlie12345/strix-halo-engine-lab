@@ -806,6 +806,7 @@ Removal candidates, not proven dead.
 | `STRIX_G4_STREAMING_WEIGHTS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_TOKENIZER_HEAP` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_GDN_CHUNK` | choice | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_GDN_COHORT_TAIL` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_GDN_DECAY_INPUT_HEADS` | choice | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GDN_DIMS_COLS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_GDN_DIMS_CONV_RING` | flag | on | unclassified | **UNDOCUMENTED** |

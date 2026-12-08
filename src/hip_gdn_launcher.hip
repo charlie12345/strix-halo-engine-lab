@@ -44,6 +44,7 @@ static_assert(strix::gdn_row_span_cohort_max_segments >= strix::kCohortOperatorM
 #include "strix/known_window_cohort.hpp"
 #include "strix/known_window_rows_binding.hpp"
 #include "hip_q8_rows_gemv.hpp"
+#include "strix/gdn_cohort_tail.hpp"
 #include "strix/gdn_r1_input_rows.hpp"
 #include "hip_dense_f16_tiled.hpp"
 #include "core/wave_uniform.hpp"
@@ -1686,30 +1687,23 @@ void gdn_row_span_norm_dense_a8_kernel(GdnRowSpanRows<Rows> rows, const void* no
 // They keep the incumbent tile/leaf arithmetic and physical stores. A local
 // barrier then replaces the launch boundary before the same 128-leaf norm.
 // The norm's surplus lanes write only unused LDS entries and join every barrier.
+// The body is the shared window tail (gwin::recurrent_norm_rows); dense A8 quantizes each output in its epilogue.
 template <unsigned Rows, GdnRecurrentStorage Storage, bool Dense, RecurrentStateType S = RecurrentStateType::f32>
-__global__ __launch_bounds__(512)
+__global__ __launch_bounds__(gwin::kTailThreads)
 void gdn_row_span_recurrent_norm_kernel(GdnRowSpanRows<Rows> rows, float* state, GdnRowSpanSaved saved,
     const GdnRowSpanControl* control, std::uint32_t key_heads, const void* norm_weights, SmallWeightKind norm_kind,
     float epsilon, std::int8_t* a8_codes, float* a8_deltas, std::uint32_t a8_width) {
-    constexpr std::uint32_t head_dim = 128U;
-    gwin::recurrence<GdnRowSpanBinder, Rows, Storage, 8U, false, true, S>(rows, state, saved, control, key_heads, head_dim);
-    __syncthreads();
-    __shared__ float scratch[512];
-    const auto lane = static_cast<std::uint32_t>(threadIdx.x);
-    const auto index = static_cast<std::uint64_t>(blockIdx.x) * head_dim + lane;
-    for (unsigned row = 0; row < Rows; ++row) {
-        const float value = lane < head_dim ? rows.core[row][index] : 0.0F;
-        const float inv = rsqrtf(gwin::sum128(scratch, lane, value * value) / static_cast<float>(head_dim) + epsilon);
-        if (lane < head_dim) {
-            const float gate_value = 1.0F / (1.0F + expf(-rows.z[row][index]));
-            const float result = value * inv * load_small(norm_weights, norm_kind, lane) * gate_value;
-            rows.core[row][index] = result;
+    gwin::recurrent_norm_rows<GdnRowSpanBinder, Rows, Storage, S>(rows, state, saved, control, key_heads, norm_weights,
+        norm_kind, epsilon, [&](float result, unsigned row, std::uint64_t index) {
             if constexpr (Dense)
                 q8_rows::dense_a8_quantize_lane(result, a8_codes + static_cast<std::uint64_t>(row) * a8_width + index,
                     a8_deltas + (index / 32U) * q8_rows::kDenseA8Rows + row);
-        }
-    }
+        });
 }
+// Cohort tail (include/strix/gdn_cohort_tail.hpp): the window tail of every session in one launch.
+template <unsigned Rows, GdnRecurrentStorage Storage, RecurrentStateType S = RecurrentStateType::f32>
+constexpr auto gdn_row_span_recurrent_norm_segments_kernel =
+    &gwin::recurrent_norm_segments_kernel<GdnRowSpanBinder, Rows, Storage, S>;
 // Batched F32 beta/alpha projections: per row the legacy 256-leaf chain and tree.
 __device__ __forceinline__ float gdn_decay_input_weight(const float* w, std::uint64_t i) { return w[i]; }
 __device__ __forceinline__ float gdn_decay_input_weight(const std::uint16_t* w, std::uint64_t i) { return bf16_to_float(w[i]); }
@@ -5404,10 +5398,20 @@ void validate_gdn_row_span(const GdnRowSpanLayer& layer, std::span<const GdnRowS
         for (const auto width : {static_cast<std::uint64_t>(config.model.hidden_size), static_cast<std::uint64_t>(gdn_row_span_shape(config.model).value_width)})
             if (!q8_rows::dense_a8_width(width)) throw std::invalid_argument("GDN window dense A8 width is not admitted");
 }
+// STRIX_GDN_ROW_SPAN_COLUMNS=4|2: fewer value columns per wave (more waves, shorter serial chains; same sums).
+std::uint32_t gdn_row_span_window_columns() {
+    static const std::uint32_t columns = [] {
+        const char* v = ::strix::levers::raw("STRIX_GDN_ROW_SPAN_COLUMNS");
+        const int n = v ? std::atoi(v) : 8;
+        return static_cast<std::uint32_t>(n == 4 || n == 2 ? n : 8);
+    }();
+    return columns;
+}
 // parts: 1 input projections and gates, 2 prepare and recurrence (the only parts that read or write
 // the layer's recurrent/conv state, retained rows and control), 4 gated norm and output projection.
 // Parts 1 and 4 are per-row arithmetic over weights only, so a cohort runs them once for the rows of
-// several sessions and part 2 per session.
+// several sessions and part 2 per session. 8 (with 4): the cohort tail already ran every row's gated norm
+// (gdn_row_span_recurrent_norm_segments_kernel), so part 4 is the output projection alone.
 template <unsigned Rows>
 void enqueue_gdn_row_span(const GdnRowSpanLayer& layer, std::span<const GdnRowSpanRow> input,
     const GdnRowSpanControl* control, const HipGdnLauncherConfig& config, hipStream_t stream, unsigned parts = 7U) {
@@ -5476,12 +5480,7 @@ void enqueue_gdn_row_span(const GdnRowSpanLayer& layer, std::span<const GdnRowSp
         small_weight_kind(layer.dt_type), layer.a, small_weight_kind(layer.a_type), saved, control, shape.key_heads,
         shape.value_heads, shape.head_dim, config.model.gdn_qk_l2_epsilon);
     check_hip(hipGetLastError(), "GDN window prepare launch");
-    // STRIX_GDN_ROW_SPAN_COLUMNS=4|2: fewer value columns per wave (more waves, shorter serial chains; same sums).
-    static const std::uint32_t window_columns = [] {
-        const char* v = ::strix::levers::raw("STRIX_GDN_ROW_SPAN_COLUMNS");
-        const int n = v ? std::atoi(v) : 8;
-        return static_cast<std::uint32_t>(n == 4 || n == 2 ? n : 8);
-    }();
+    const std::uint32_t window_columns = gdn_row_span_window_columns();
     if constexpr (Rows == 2U || Rows == 4U || Rows == 8U) {
         if (qpersist_gdn_row_span_tail_admitted(Rows) && (parts & 4U) && shape.head_dim == GdnHeadDims::value_head_dim && window_columns == 8U) {
             // Alternate recurrence organizations retain their own mapping.
@@ -5557,6 +5556,10 @@ void enqueue_gdn_row_span(const GdnRowSpanLayer& layer, std::span<const GdnRowSp
     // Dense A8: the gated norm (one wave per 32 features) also quantizes the out projection's
     // rows into a scratch slot, so the projection needs no quantizer launch.
     const bool dense = config.dense_a8_projections;
+    if (parts & 8U) {
+        if (dense) throw std::logic_error("GDN cohort tail ran the norm without the dense A8 quantizer");
+        fused_norm = true;
+    }
     if (dense && (shape.head_dim != GdnHeadDims::value_head_dim || shape.head_dim % 32U))
         throw std::invalid_argument("GDN window dense A8 norm quantizer requires one 128-feature head per block");
     const auto slot = fused_norm ? fused_slot : dense ? q8_rows::dense_a8_slot(0U) : q8_rows::DenseA8Slot{};
@@ -5780,14 +5783,15 @@ template <class Body> void gdn_cohort_rows_dispatch(std::size_t rows, Body&& bod
 }
 // Part 2 (prepare and recurrence) of every cohort segment in one launch each:
 // legacy 2/4/8 rows, or 1..8 through the separate ANYSEG entry points.
+// tail (gdn::cohort_tail): the recurrence launch is the cohort tail, which also runs every row's gated norm.
 static void enqueue_gdn_row_span_segments(std::span<const GdnRowSpanCohortSegment> segments, const HipGdnLauncherConfig& config,
-    hipStream_t stream, bool anyseg = false) {
+    hipStream_t stream, bool anyseg = false, bool tail = false) {
     if (segments.size() > gdn_row_span_cohort_max_segments) throw std::invalid_argument("GDN cohort segments exceed 64 sessions");
     // The kernel table holds eight segments: more sessions run as consecutive launches of at most eight. Every block
     // reads and writes only its own segment's state, so the split changes no value.
     if (segments.size() > gdn_row_span_max_rows) {
-        enqueue_gdn_row_span_segments(segments.first(gdn_row_span_max_rows), config, stream, anyseg);
-        enqueue_gdn_row_span_segments(segments.subspan(gdn_row_span_max_rows), config, stream, anyseg);
+        enqueue_gdn_row_span_segments(segments.first(gdn_row_span_max_rows), config, stream, anyseg, tail);
+        enqueue_gdn_row_span_segments(segments.subspan(gdn_row_span_max_rows), config, stream, anyseg, tail);
         return;
     }
     const auto shape = gdn_row_span_shape(config.model);
@@ -5814,11 +5818,28 @@ static void enqueue_gdn_row_span_segments(std::span<const GdnRowSpanCohortSegmen
         layer.conv, small_weight_kind(layer.conv_type), layer.dt, small_weight_kind(layer.dt_type), layer.a,
         small_weight_kind(layer.a_type), shape.key_heads, shape.value_heads, shape.head_dim, config.model.gdn_qk_l2_epsilon);
     check_hip(hipGetLastError(), "GDN cohort segments prepare launch");
-    static const std::uint32_t window_columns = [] {
-        const char* v = ::strix::levers::raw("STRIX_GDN_ROW_SPAN_COLUMNS");
-        const int n = v ? std::atoi(v) : 8;
-        return static_cast<std::uint32_t>(n == 4 || n == 2 ? n : 8);
-    }();
+    if (tail) {
+        const auto launch = [&]<unsigned Rows>() {
+            with_state_type(config.model.recurrent_state, [&]([[maybe_unused]] auto state_type) {
+                constexpr RecurrentStateType S = decltype(state_type)::value;
+                const auto kernel = config.recurrent_storage == GdnRecurrentStorage::value_key
+                    ? gdn_row_span_recurrent_norm_segments_kernel<Rows, GdnRecurrentStorage::value_key, S>
+                    : gdn_row_span_recurrent_norm_segments_kernel<Rows, GdnRecurrentStorage::key_value, S>;
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(shape.value_heads, count), dim3(512), 0, stream, all,
+                    shape.key_heads, layer.norm, small_weight_kind(layer.norm_type), config.model.rms_norm_epsilon);
+            });
+        };
+        // gdn::cohort_tail admits one size for every session (2, 4 or 8 rows).
+        switch (all.segment[0].count) {
+        case 2: launch.template operator()<2U>(); break;
+        case 4: launch.template operator()<4U>(); break;
+        case 8: launch.template operator()<8U>(); break;
+        default: throw std::logic_error("GDN cohort tail admitted a session size without a whole-head form");
+        }
+        check_hip(hipGetLastError(), "GDN cohort segments tail launch");
+        return;
+    }
+    const std::uint32_t window_columns = gdn_row_span_window_columns();
     const auto recurrence = [&]<std::uint32_t Columns>() {
         const auto tiles = dim3(shape.value_heads * (shape.head_dim / Columns), count);
         const auto launch = [&]<GdnRecurrentStorage Storage>() {
@@ -5920,7 +5941,20 @@ void gdn_row_span_cohort_enqueue(std::span<const GdnRowSpanCohortSegment> segmen
         }();
         static_cast<void>(noted);
     }
-    if (fused) enqueue_gdn_row_span_segments(segments, config, native, anyseg);
+    // Cohort tail (include/strix/gdn_cohort_tail.hpp, STRIX_GDN_COHORT_TAIL=0 or STRIX_COHORT_AB_OFF=gdntail restores the
+    // separate launches): the segments recurrence also runs the gated norm of its rows, so part 4 skips the norm launch.
+    static const bool tail_set = strix::envcfg::flag("STRIX_GDN_COHORT_TAIL", true);
+    std::array<std::uint32_t, gdn_row_span_cohort_max_segments> session_rows{};
+    std::uint32_t admitted_sizes = 0U;
+    for (std::size_t s = 0; s < segments.size(); ++s) {
+        session_rows[s] = static_cast<std::uint32_t>(segments[s].rows.size());
+        if (qpersist_gdn_row_span_tail_admitted(session_rows[s])) admitted_sizes |= gdn::cohort_tail_size_bit(session_rows[s]);
+    }
+    const bool tail = gdn::cohort_tail({.enabled = tail_set && !known_window_cohort_feature_off("gdntail"),
+        .segments_launch = fused, .dense_a8 = config.dense_a8_projections, .columns = gdn_row_span_window_columns(),
+        .head_dim = gdn_row_span_shape(config.model).head_dim,
+        .admitted_sizes = admitted_sizes, .session_rows = {session_rows.data(), segments.size()}});
+    if (fused) enqueue_gdn_row_span_segments(segments, config, native, anyseg, tail);
     else for (const auto& segment : segments)
         gdn_row_span_rows_dispatch(segment.rows.size(), [&](auto width) {
             enqueue_gdn_row_span<decltype(width)::value>(segment.layer, segment.rows, segment.control, config, native, 2U);
@@ -5929,7 +5963,7 @@ void gdn_row_span_cohort_enqueue(std::span<const GdnRowSpanCohortSegment> segmen
         if (launch.rows == 0U) break;
         gdn_cohort_rows_dispatch(launch.rows, [&](auto width) {
             enqueue_gdn_row_span<decltype(width)::value>(a, all.subspan(launch.offset, launch.rows),
-                segments[0].control, config, native, 4U);
+                segments[0].control, config, native, tail ? 12U : 4U);
         });
     }
 }

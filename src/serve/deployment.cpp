@@ -29,6 +29,7 @@ void deployment_status(Json& status, const DeploymentCallbacks& callbacks,
         return std::string(id);
     }();
     status.set("worker_instance_id", Json(instance));
+    if (callbacks.execution_identity) status.set("execution_identity", Json(callbacks.execution_identity()));
     if (queue.draining()) {
         const auto* state = status.find("state");
         if (!state || !state->is_string() || state->as_string() != "failed") status.set("state", Json("draining"));

@@ -70,6 +70,7 @@ private:
     ReplicaRouter router_;
     mutable std::mutex mutex_;
     std::vector<std::string> connect_hosts_; // populated once by policy admission, before serving
+    std::string admitted_execution_;         // the workers' common execution_identity (empty: not published)
     std::vector<ReplicaState> states_;
     std::vector<std::uint64_t> generations_; // advances when a slot's worker or availability changes
     std::vector<Counters> counters_;

@@ -34,6 +34,9 @@ struct DeploymentCallbacks {
     std::function<std::string()> deployment_json;
     std::function<std::string()> deployment_id;
     std::function<ServeCapacity()> capacity_provider;
+    // Identity of what a request executes (pack, tier, numerical profile, levers). A replica router admits only
+    // workers with equal values, so a request returns the same tokens whichever replica serves it.
+    std::function<std::string()> execution_identity;
 };
 
 // Keep direct backend requests in the same drain accounting without changing generation counters.

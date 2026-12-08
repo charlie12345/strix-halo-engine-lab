@@ -241,6 +241,8 @@ std::optional<ReplicaState> replica_state_from_status(std::string_view status_js
     ReplicaState out;
     const Json* instance = status.find("worker_instance_id");
     if (instance && instance->is_string()) out.worker_instance_id = instance->as_string();
+    const Json* execution = status.find("execution_identity");
+    if (execution && execution->is_string()) out.execution_identity = execution->as_string();
     const Json* capacity = status.find("capacity");
     if (capacity && capacity->is_object()) {
         out.capacity.slots_total = json_u64(capacity->find("slots_total"));

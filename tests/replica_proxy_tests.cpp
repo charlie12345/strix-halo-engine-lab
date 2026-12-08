@@ -131,6 +131,7 @@ struct FakeReplica {
     std::atomic<bool> saw_client_gone{false};
     std::atomic<bool> draining{false};
     std::atomic<const char*> worker_id{nullptr};
+    std::atomic<const char*> execution{nullptr};
     std::string last_auth;
     Served served;
 
@@ -141,6 +142,7 @@ struct FakeReplica {
             const auto* id = worker_id.load();
             r.send(200, "application/json", std::string("{\"state\":\"") + (draining ? "draining" : "ready")
                 + (id ? std::string("\",\"worker_instance_id\":\"") + id : "")
+                + (execution.load() ? std::string("\",\"execution_identity\":\"") + execution.load() : "")
                 + "\",\"capacity\":{\"slots_total\":4,\"slots_busy\":" + std::to_string(busy.load())
                 + ",\"kv_bytes_free\":null,\"queue_depth\":0}}");
             return;
@@ -365,6 +367,52 @@ void client_basics(FakeReplica& a) {
     require(!r.ok && r.cancelled && r.request_sent && r.stage == HttpClientStage::body, "client: sink abort");
 }
 
+template<class Action>
+void refuses_admission(Action action, std::string_view expected, const char* message) {
+    try { action(); }
+    catch (const std::invalid_argument& e) {
+        if (std::string_view(e.what()).find(expected) != std::string_view::npos) return;
+        throw std::runtime_error(std::string(message) + ": " + e.what());
+    }
+    throw std::runtime_error(std::string(message) + ": admitted");
+}
+
+// Two workers with different packs, tiers, numerics or levers can return different tokens for one request: the
+// admission requires one execution identity, and a replaced worker with another identity is not routable.
+void execution_admission() {
+    FakeReplica a("A"), b("B");
+    a.worker_id = "first";
+    b.worker_id = "second";
+    ReplicaProxyConfig config;
+    config.replicas = {{"127.0.0.1", a.served.port}, {"127.0.0.1", b.served.port}};
+    config.pair = true;
+    refuses_admission([&] { ReplicaProxy(config).admit_distinct_workers(); }, "did not report execution_identity",
+        "a pair launch needs the execution identity");
+    config.pair = false;
+    ReplicaProxy legacy(config);
+    legacy.admit_distinct_workers();
+    require(legacy.states()[0].healthy && legacy.states()[1].healthy, "workers without identities keep legacy admission");
+    a.execution = "pack1|fast|n1|0";
+    refuses_admission([&] { ReplicaProxy(config).admit_distinct_workers(); }, "did not report execution_identity",
+        "one published identity binds every worker");
+    b.execution = "pack1|exact|n1|0";
+    refuses_admission([&] { ReplicaProxy(config).admit_distinct_workers(); }, "execution_identity differs",
+        "different tiers refused");
+    b.execution = a.execution.load();
+    config.pair = true;
+    ReplicaProxy proxy(config);
+    proxy.admit_distinct_workers();
+    require(proxy.states()[0].healthy && proxy.states()[1].healthy, "equal identities admitted");
+    require(proxy.status().find("execution_identity")->as_string() == "pack1|fast|n1|0", "status names the identity");
+    b.worker_id = "replacement";
+    b.execution = "pack2|fast|n1|0";
+    proxy.refresh();
+    require(proxy.states()[0].healthy && !proxy.states()[1].healthy, "a replacement with another pack is not routable");
+    b.execution = a.execution.load();
+    proxy.refresh();
+    require(proxy.states()[1].healthy, "a replacement with the admitted identity is routable");
+}
+
 void run() {
     FakeReplica a("A"), b("B");
     client_basics(a);
@@ -510,7 +558,7 @@ int main(int argc, char** argv) {
         if (argc > 2 || (argc == 2 && selected != "scoped-alias" && selected != "scoped-uri" &&
             selected != "named-alias" && selected != "numeric-scopes" && selected != "quarantine-placement" &&
             selected != "late-connect-failure" && selected != "unpinned-recovery" && selected != "unpinned-replacement" &&
-            selected != "unpinned-response"))
+            selected != "unpinned-response" && selected != "execution-admission"))
             throw std::invalid_argument("unknown replica proxy test selector");
         if (selected.empty() || selected == "scoped-alias") scoped_alias();
         if (selected.empty() || selected == "scoped-uri") scoped_uri();
@@ -521,6 +569,7 @@ int main(int argc, char** argv) {
         if (selected.empty() || selected == "unpinned-recovery") unpinned_affinity_invalidation(AffinityFailure::connect);
         if (selected.empty() || selected == "unpinned-replacement") unpinned_affinity_invalidation(AffinityFailure::replacement);
         if (selected.empty() || selected == "unpinned-response") unpinned_affinity_invalidation(AffinityFailure::response);
+        if (selected.empty() || selected == "execution-admission") execution_admission();
         if (selected.empty()) run();
     } catch (const std::exception& e) {
         std::cerr << "replica_proxy_tests: " << e.what() << "\n";

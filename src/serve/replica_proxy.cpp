@@ -149,6 +149,23 @@ void ReplicaProxy::admit_distinct_workers() {
         if (states.size() != r + 1)
             throw std::invalid_argument(replica_label(config_.replicas[r]) + " did not report worker_instance_id");
     }
+    // One execution per placement: a request must return the same tokens whichever worker serves it. A pair launch
+    // requires the identity; otherwise it is required as soon as one worker publishes it.
+    const bool published = std::any_of(states.begin(), states.end(),
+        [](const ReplicaState& state) { return !state.execution_identity.empty(); });
+    std::string execution;
+    if (published || config_.pair) {
+        for (std::size_t r = 0; r < states.size(); ++r) {
+            if (states[r].execution_identity.empty())
+                throw std::invalid_argument(replica_label(config_.replicas[r]) + " did not report execution_identity");
+            if (states[r].execution_identity != states.front().execution_identity)
+                throw std::invalid_argument(replica_label(config_.replicas[r]) +
+                    " executes a different pack, tier, numerical profile or lever set than " +
+                    replica_label(config_.replicas.front()) + " (execution_identity differs)");
+        }
+        execution = states.front().execution_identity;
+    }
+    admitted_execution_ = std::move(execution);
     connect_hosts_ = std::move(connect_hosts);
     states_ = std::move(states);
 }
@@ -181,6 +198,8 @@ void ReplicaProxy::refresh() {
                 return peer.worker_instance_id == id;
             }) > 1)
             state.healthy = false;
+        // A replaced worker is routable only with the admitted execution (same pack, tier, numerics, levers).
+        if (!admitted_execution_.empty() && state.execution_identity != admitted_execution_) state.healthy = false;
         const bool replaced = states_[r].worker_instance_id != id;
         if ((states_[r].healthy && !state.healthy) || replaced) router_.forget(r);
         if (states_[r].healthy != state.healthy || replaced) ++generations_[r];
@@ -208,6 +227,9 @@ Json ReplicaProxy::status() const {
         row.set("index", Json(static_cast<std::uint64_t>(r)));
         row.set("endpoint", Json(config_.replicas[r].host + ":" + std::to_string(config_.replicas[r].port)));
         row.set("healthy", Json(s.healthy));
+        if (!s.execution_identity.empty()) row.set("execution_identity", Json(s.execution_identity));
+        if (!admitted_execution_.empty() && s.execution_identity != admitted_execution_)
+            row.set("refusal", Json("execution_identity differs from the admitted workers"));
         row.set("capacity", std::move(capacity));
         row.set("inflight", Json(router_.inflight(r)));
         row.set("forwarded", Json(counters_[r].forwarded));
@@ -220,6 +242,7 @@ Json ReplicaProxy::status() const {
     Json out = Json::object();
     out.set("replicas", std::move(replicas));
     if (config_.pair) out.set("pair_decode", Json("replica"));
+    if (!admitted_execution_.empty()) out.set("execution_identity", Json(admitted_execution_));
     out.set("retried_before_send", Json(retried_.load()));
     if (config_.work_aware) out.set("work_aware", Json(true));
     if (config_.kv_bytes_per_token) out.set("kv_bytes_per_token", Json(config_.kv_bytes_per_token));

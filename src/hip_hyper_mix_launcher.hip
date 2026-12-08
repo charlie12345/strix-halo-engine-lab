@@ -7454,7 +7454,7 @@ struct Qpf2kSaved {
 bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatchContext> combine_rows,
     std::span<const ExecutionDispatchContext> inject_rows, std::span<const ExecutionDispatchContext> rows,
     const HipHyperMixLauncherConfig& config, const HipElementwiseLauncherConfig& elementwise,
-    const std::function<float*(std::uint64_t)>& reserve_workspace) {
+    const std::function<float*(std::uint64_t)>& reserve_workspace, bool private_combined_row) {
     require_canonical_residual(config, "folded prefill rows");
     const bool combine = !combine_rows.empty(), capability = static_cast<bool>(reserve_workspace);
     const bool supported_form = capability ? hc_prompt_wmma_geometry(config.hidden_size, config.hc_count, config.lowrank) :
@@ -7550,7 +7550,9 @@ bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatc
     a.hidden = static_cast<const std::uint16_t*>(combine ? cb.first : in.second); a.hidden_stride = combine ? cb.first_stride : in.second_stride;
     a.routed = combine ? static_cast<const std::uint16_t*>(cb.second) : nullptr; a.routed_stride = combine ? cb.second_stride : 0U;
     a.gates = in.weights; a.gates_stride = in.weights_stride;
-    a.combined = combine ? static_cast<std::uint16_t*>(cb.output) : nullptr; a.combined_stride = combine ? cb.output_stride : 0U;
+    const bool materialize_combined = combine && (!private_combined_row || qpf2k_hc_check());
+    a.combined = materialize_combined ? static_cast<std::uint16_t*>(cb.output) : nullptr;
+    a.combined_stride = materialize_combined ? cb.output_stride : 0U;
     a.streams = static_cast<std::uint16_t*>(in.output); a.streams_stride = in.output_stride;
     a.normalized = wide.normalized; a.normalized_stride = wide.normalized_stride;
     a.norm = reinterpret_cast<const float*>(p.norm_runtime->address);
@@ -7593,7 +7595,9 @@ bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatc
     if (!qpf2k_hc_check()) {
         run();
         qpf2k_folds.fetch_add(1U, std::memory_order_relaxed);
-        if (::strix::levers::raw("STRIX_QPF2K_HC_VERBOSE")) std::fprintf(stderr, "qpf2k HC fold %s rows %u\n", combine ? "combine+inject+norm" : "inject+norm", count);
+        if (::strix::levers::raw("STRIX_QPF2K_HC_VERBOSE"))
+            std::fprintf(stderr, "qpf2k HC fold %s rows %u%s\n", combine ? "combine+inject+norm" : "inject+norm", count,
+                combine && !materialize_combined ? " combined=private" : "");
         return true;
     }
     // Check: the separate launches first (their overwritten inputs saved, then restored), then the fold; every written

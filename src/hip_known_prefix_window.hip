@@ -1123,7 +1123,8 @@ struct HipKnownPrefixWindow::Impl {
 
     bool prefill_fold(std::size_t i, const std::function<std::span<const ExecutionDispatchContext>()>& current_rows,
         const std::function<bool(std::size_t)>& full,
-        const std::function<std::vector<ExecutionDispatchContext>(std::size_t)>& contexts_of, bool capability) {
+        const std::function<std::vector<ExecutionDispatchContext>(std::size_t)>& contexts_of, bool capability,
+        bool single_device_run) {
         if (!prefill_folded.empty() && prefill_folded.front() == i) { prefill_folded.erase(prefill_folded.begin()); return true; }
         if (!prefill_folded.empty()) throw std::logic_error("known prefill folded step was not reached in order");
         auto following = core::hc::prefill_fold_steps(serial.execution.steps, i,
@@ -1145,9 +1146,11 @@ struct HipKnownPrefixWindow::Impl {
         const auto inject_rows = following == 2U ? std::span<const ExecutionDispatchContext>(inject) : rows;
         std::function<float*(std::uint64_t)> workspace;
         if (capability) workspace = [this](std::uint64_t bytes) { return reserve_hc_fold_workspace(bytes); };
+        const bool private_combined_row = following == 2U && single_device_run &&
+            core::hc::prefill_combined_row_is_private(serial.execution.steps, i);
         prefill_folded.reserve(following);
         if (!hyper_mix_known_prefill_rows_launch_folded(combine_rows, inject_rows, hc, hyper_for(hc),
-                elementwise_config, workspace)) return false;
+                elementwise_config, workspace, private_combined_row)) return false;
         for (std::size_t offset = 1U; offset <= following; ++offset) prefill_folded.push_back(i + offset);
         return true;
     }
@@ -3149,10 +3152,10 @@ struct HipKnownPrefixWindow::Impl {
                 !(pp_native_range.enabled && !strix::envcfg::flag("STRIX_QWEN_PF_PAIR_FOLD", true));
             hc_fold_declined_bytes = UINT64_MAX;
             if (prefill && (capability_hc_fold || hyper_mix_prefill_fold_enabled(false) || hyper_mix_prefill_fold_enabled(true)))
-                hooks.prefill_before_step = [this, capability_hc_fold](std::size_t i,
+                hooks.prefill_before_step = [this, capability_hc_fold, single_device_run = !pp_native_range.enabled](std::size_t i,
                     const std::function<std::span<const ExecutionDispatchContext>()>& rows,
                     const std::function<bool(std::size_t)>& full, const std::function<std::vector<ExecutionDispatchContext>(std::size_t)>& contexts_of) {
-                    return prefill_fold(i, rows, full, contexts_of, capability_hc_fold);
+                    return prefill_fold(i, rows, full, contexts_of, capability_hc_fold, single_device_run);
                 };
             hooks.preflight_memo=&preflight_memo;hooks.recipe_memo=&recipe_memo;hooks.preflight_slots=&preflight_slots;
             hooks.rows_binding_cache=&rows_binding_cache;

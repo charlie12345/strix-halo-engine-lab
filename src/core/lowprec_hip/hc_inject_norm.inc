@@ -34,14 +34,15 @@ __global__ __launch_bounds__(32U * Geometry::streams) void qpf2k_inject_norm_ker
                 const auto packet = make_uint4(o[0], o[1], o[2], o[3]);
                 if constexpr (SharedCombine) {
                     combined_tile[32U * c + t] = packet;
-                    *reinterpret_cast<uint4*>(combined + 256U * c) = packet;
+                    if (a.combined) *reinterpret_cast<uint4*>(combined + 256U * c) = packet;
                 } else h[c] = packet;
             }
         }
-        __syncthreads();
+        // A null combined row stays private to this epilogue (no store, no aliasing).
+        if (SharedCombine || a.combined) __syncthreads();
         if constexpr (!SharedCombine) {
             // The other waves must finish their reads before an aliased store.
-            if (s == 0U) {
+            if (a.combined && s == 0U) {
                 auto* combined = qpf2k_row(a.combined, a.combined_stride, row) + 8U * t;
 #pragma unroll
                 for (unsigned c = 0; c < C; ++c) *reinterpret_cast<uint4*>(combined + 256U * c) = h[c];

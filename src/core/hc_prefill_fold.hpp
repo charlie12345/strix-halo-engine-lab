@@ -2,6 +2,7 @@
 
 #include "strix/execution_plan.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <span>
 
@@ -9,6 +10,20 @@ namespace strix::core::hc {
 
 constexpr bool prefill_fold_rows(std::size_t rows) noexcept {
     return rows >= 16U && rows % 8U == 0U;
+}
+
+// For an admitted, unobserved fold, the rounded combine row can stay in the
+// epilogue when its only consumer is the immediately following MLP injection.
+inline bool prefill_combined_row_is_private(std::span<const ExecutionStep> steps, std::size_t first) {
+    if (first >= steps.size() || steps.size() - first < 2U) return false;
+    const auto& combine = steps[first];
+    const auto& inject = steps[first + 1U];
+    if (combine.op != SerialOp::moe_combine || inject.op != SerialOp::mlp_inject || combine.layer != inject.layer)
+        return false;
+    const auto consumes_combined = [&](const ExecutionStep& step) {
+        return std::ranges::find(step.dependencies, combine.id) != step.dependencies.end();
+    };
+    return consumes_combined(inject) && std::ranges::none_of(steps.subspan(first + 2U), consumes_combined);
 }
 
 // Number of subsequent steps that the owner may take with this step. The caller's

@@ -5838,7 +5838,10 @@ void launch_hyper_rows(const PreparedHyperRows& prepared, const Rows& rows, cons
             const bool q6 = !q8_inject && q6_down && q6_down->kind == q6p::Kind::q6p32 && q6_down->rows == config.lowrank &&
                 q6_down->cols == kHcWidth && width == kHcWidth;
             const bool pinned = width == kHcWidth;
-            const auto q4 = (!q8_inject || !pinned) && count <= 8U && hc_fast_width(width) ?
+            // STRIX_HC_Q4_WIDE_ROWS=0 restores the 8-row bound (a 16..32-row cohort tile then runs the Q8_0 down form).
+            static const bool q4_wide = strix::envcfg::flag("STRIX_HC_Q4_WIDE_ROWS", true);
+            const auto q4 = (!q8_inject || !pinned) && ::strix::hc_split::q4_down_admits_rows(count, hyper_row_capacity<Rows>, q4_wide) &&
+                hc_fast_width(width) ?
                 q6p::iu4::find_q4_g64(reinterpret_cast<const void*>(p.down_runtime->address), config.lowrank, width) : nullptr;
             const auto launch = [&]<unsigned outputs>() {
                 const auto blocks = (config.lowrank + outputs - 1U) / outputs;

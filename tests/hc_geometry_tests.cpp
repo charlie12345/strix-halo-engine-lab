@@ -8,6 +8,7 @@
 #include "core/hc_recompute.hpp"
 #include "glm/common/glm_math.hpp"
 #include "hip_hc_geometries.hpp"
+#include "strix/hc_split_geometry.hpp"
 #include "strix/deepseek41/dspark/ds41_dspark.hpp"
 #include "strix/model/bind.hpp"
 #include "strix/model_data/qwen3_8_flash_next.hpp"
@@ -238,6 +239,16 @@ int main() {
         expect(row_split_chains_match<16U, 4U>(256U, seed) && row_split_chains_match<16U, 2U>(256U, seed) &&
                row_split_chains_match<16U, 8U>(320U, seed), "R16 row-split chains equal the serial chains bit for bit");
         expect(row_split_chains_match<8U, 2U>(256U, seed), "R8 row-split chains equal the serial chains bit for bit");
+    }
+    {
+        using strix::hc_split::q4_down_admits_rows;
+        for (std::uint32_t n = 1U; n <= 8U; ++n)
+            expect(q4_down_admits_rows(n, 8U) && q4_down_admits_rows(n, 32U) && q4_down_admits_rows(n, 32U, false),
+                   "Q4 HC down: every window row count keeps the Q4 copy");
+        for (std::uint32_t n = 9U; n <= 32U; ++n)
+            expect(q4_down_admits_rows(n, 32U) && !q4_down_admits_rows(n, 32U, false) && !q4_down_admits_rows(n, 8U),
+                   "Q4 HC down: cohort tile rows 9..32 take it only with the wide switch");
+        expect(!q4_down_admits_rows(0U, 32U) && !q4_down_admits_rows(33U, 32U), "Q4 HC down: bounded by the row capacity");
     }
     if (failures != 0) return 1;
     std::puts("hc geometry tests PASS");

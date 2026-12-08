@@ -778,7 +778,15 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             requested && m.engram_async && m.engram_reader != nullptr,
             W * m.model.engram.rows_per_token() * 264U, m.half_other.bytes(),
             dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x6567726dU, 0U});
-        const bool channel = ds41::decode_xport_choice(::strix::envcfg::lookup_unrecorded(ds41::decode_xport_lever.env.data())).on;
+        const bool requested_channel =
+            ds41::decode_xport_choice(::strix::envcfg::lookup_unrecorded(ds41::decode_xport_lever.env.data())).on;
+        // Both ranks in this process (the replica executor's in-process pair): no device-waited Channel, the
+        // communicator carries the exchange (dist::Transport::in_process). Same arithmetic and canonical order.
+        const bool in_process = options.communicator->transport().in_process();
+        const bool channel = requested_channel && !in_process;
+        if (requested_channel && in_process)
+            std::fprintf(stderr, "ds41 decode xport: channel declined: both ranks in this process share one device "
+                                 "(device-waited frames need a device per rank); communicator route\n");
         m.decode_xport = options.communicator->agree_exchange(channel, 1U, 1U,
             dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x64787074U, 0U});
         ds41::check_decode_xport_step(channel, m.decode_xport, options.slice_logits || options.gather_logits);
@@ -789,8 +797,8 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             m.decode_eager = options.communicator->agree_exchange(eager, 1U, 1U,
                 dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x65616772U, 0U});
         }
-        if (channel || m.decode_xport)
-            std::fprintf(stderr, "ds41 decode xport: requested=%s effective=%s eager=%s\n", ds41::decode_xport_name(channel),
+        if (requested_channel || m.decode_xport)
+            std::fprintf(stderr, "ds41 decode xport: requested=%s effective=%s eager=%s\n", ds41::decode_xport_name(requested_channel),
                          ds41::decode_xport_name(m.decode_xport), m.decode_eager ? "on" : "off");
         if (m.decode_xport && dist::hip_run_ahead_enabled()) {
             m.run_ahead.emplace();

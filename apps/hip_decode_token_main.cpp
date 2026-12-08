@@ -6640,7 +6640,7 @@ static int run_decode_entry(
             // The device transfer mode (one-way against symmetric) is part of it: the link uses the agreed mode.
             pair_link->use_transfer(strix::pair::agree_wire_mode({pair_stage_map ? strix::pair::WireForm::interleaved : strix::pair::WireForm::two_stage,
                 pair_stage_map ? pair_stage_map->fnv() : 0U, pair_plan.units, options.qwen_pair_fixed_tiles,
-                strix::qwen_pp::decode_enabled(), pair_link->requested_transfer()},
+                strix::qwen_pp::decode_enabled(), pair_link->requested_transfer(), pair_link->verifies_delivery()},
                 [&](std::span<const std::byte> out, std::span<std::byte> in) { pair_link->exchange_control(out, in); }));
             // Pipe workers, their destructors and the mux reader abort the one link through this serialized adapter.
             strix::pair::SerialAbort pair_abort([&](const std::string& why) { pair_link->abort(why); });

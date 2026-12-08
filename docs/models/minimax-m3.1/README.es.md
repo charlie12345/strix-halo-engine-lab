@@ -16,7 +16,7 @@ todas las proyecciones de expertos (predeterminado) o solo gate/up. Por defecto 
 38-59 y las capas 3-37 siguen en EXL3 (`STRIX_MMX_FAST_I4_EXL3_LAYERS`, `none` = todas las capas), y los prompts de
 menos de 4096 filas hacen el prefill en EXL3 (`STRIX_MMX_FAST_I4_MIN_ROWS`): a 2K, KL 0.0139, coincidencia top-1
 96.5 %, dNLL +0.006 frente al formato exacto en cuatro prompts de chat. La conversión en serie es la predeterminada;
-`STRIX_MMX_FAST_I4_PREFETCH=1` activa la precarga ordenada por eventos, pendiente de cualificación de tiempos. Es una
+`STRIX_MMX_FAST_I4_PREFETCH=1` activa la precarga ordenada por eventos (mismos bits; neutra medida a 8K, por lo que la conversión en serie sigue por defecto). Es una
 identidad numérica con pérdida pendiente de las puertas nativas de tiempo y calidad; no hereda la cualificación de la
 ruta exacta de producción. Con el alcance `all`, la cadena MoE INT4 fusionada se ejecuta una vez por chunk de 4096
 filas por defecto (`STRIX_MOE_I4_CHAIN=0` selecciona las llamadas sin fusionar, mismos bits): prefill 8K 12.12 s

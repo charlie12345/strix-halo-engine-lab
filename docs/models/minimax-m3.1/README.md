@@ -31,7 +31,7 @@ all expert projections (default) or gate/up only. By default INT4 runs in MoE la
 EXL3 (`STRIX_MMX_FAST_I4_EXL3_LAYERS`, `none` = every layer), and prompts under 4096 rows prefill on EXL3
 (`STRIX_MMX_FAST_I4_MIN_ROWS`): 2K KL 0.0139, top-1 agreement 96.5 %, dNLL +0.006 against the exact format on four
 chat prompts. Serial conversion is the default;
-`STRIX_MMX_FAST_I4_PREFETCH=1` enables event-ordered prefetch pending timing qualification.
+`STRIX_MMX_FAST_I4_PREFETCH=1` enables event-ordered prefetch (same bits; measured neutral at 8K, so serial stays the default).
 This is a lossy numerical identity awaiting native timing and model quality gates; it does not
 inherit the exact production path's qualification. With scope `all` the fused INT4 MoE chain runs once
 per 4096-row chunk by default (`STRIX_MOE_I4_CHAIN=0` selects the unfused calls, same bits): 8K prefill

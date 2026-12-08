@@ -146,6 +146,9 @@ inline constexpr strix::profile::LadderRow ladder_rows[] = {
 
 // The IU4 contract of the transient FAST_I4 prefill (strix/lowprec/iu4_route.hpp). Decode keeps the K3 EXL3 experts:
 // an IU4 decode image would read 1.42x their bytes, against a gate_up incumbent at about 93 % of the byte roof.
+// Prefill at 8K (STRIX_MMX_FAST_I4_STATS): IU4 MoE group 79.5 ms per layer against 109.2 ms on EXL3, but the per-prefill
+// conversion costs 19.6 ms per layer of GPU work (side-stream prefetch measured neutral), so IU4 38-59 gains only
+// with the FAST bundle kept, which mm_defaults drops on IU4; the TURBO column stays pending (see kIu4Layers).
 inline constexpr strix::lowprec::iu4::Row kIu4ModelFormat{
     .lever = "model_format", .on_value = "fast_i4", .prefill = strix::lowprec::iu4::Kernel::grouped_iu4a4,
     .residency = strix::lowprec::iu4::Residency::jit, .source = {strix::weight::DecoderFormat::exl3, 3U, 0.0},
@@ -153,7 +156,9 @@ inline constexpr strix::lowprec::iu4::Row kIu4ModelFormat{
 inline constexpr strix::lowprec::iu4::Row kIu4Layers{
     .lever = "iu4_layers", .on_value = "38-59", .prefill = strix::lowprec::iu4::Kernel::grouped_iu4a4,
     .residency = strix::lowprec::iu4::Residency::jit, .source = {strix::weight::DecoderFormat::exl3, 3U, 0.0},
-    .evidence = "TURBO candidate 38-59: ladder evidence against FAST pending"};
+    .evidence = "TURBO candidate 38-59, pair 8K: as resolved (FAST bundle dropped on IU4) +6..10 % TTFT against FAST; "
+                "with the bundle kept -2.7 % (two pairs); gate vs exact 1,024 rows KL 0.126 / 0.127 (> 0.12 TURBO), "
+                "top-1 0.858 / 0.856, dNLL -0.10 / -0.12 (reference check pending): no prefill receipt"};
 static_assert(strix::lowprec::iu4::audit(kIu4ModelFormat, profile_table).empty());
 static_assert(strix::lowprec::iu4::audit(kIu4Layers, profile_table).empty());
 

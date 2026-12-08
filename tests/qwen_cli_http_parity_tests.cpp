@@ -1,10 +1,6 @@
 // CLI vs HTTP resolution parity of the Qwen HIP decode options (apps/hip_decode_options.hpp).
-// (1) Route inputs known before drafter discovery: http_route_options(argv) + http_route_known_single agree with the
-//     fully parsed options, and a known single route never admits a cohort at any capacity.
-// (2) Drafter discovery with both Qwen4 sidecars: the CLI, auto HTTP + --rtx-state-import, --http-batch 0 (any
-//     spelling) + --rtx-state-import and live session control all take the single-request pick (qwen4-1207); batched
-//     HTTP keeps the served pick and pins its regime.
-// (3) Sweep: every --serve-config option (the parser's option table, iterated) plus the documented route/profile/
+// (1) HTTP inputs known before bundle synthesis agree with the fully parsed route.
+// (2) Sweep: every --serve-config option (the parser's option table, iterated) plus the documented route/profile/
 //     prefill/KV options below resolves the same drafter, profile, prefill identity and KV precision on the CLI and on
 //     the single-request HTTP route; options only the server takes are reported as server-only. Known non-identity
 //     difference of this explicit-flag fixture: HTTP serving takes the automatic wide copy cycle
@@ -15,7 +11,6 @@
 #include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 
-#include <chrono>
 #include <filesystem>
 #include <cstdlib>
 #include <fstream>
@@ -154,83 +149,19 @@ void route_inputs() {
         windowed.mtp.window_prefix = windowed.mtp.draft_chain = true;
         windowed.mtp.window_rows_set = {2U, 4U, 8U};
         resolve_http_route(windowed);
-        for (const bool pinned : {false, true}) {
-            auto o = windowed;
-            o.http_drafter_served_pinned = pinned && !known;
-            for (std::uint32_t capacity = 1U; capacity <= 4U; ++capacity) {
-                const auto slots = admit_http_batch_slots(o, capacity, false);
-                if (known) expect(slots == 0U, "known single admits no cohort:" + label);
-                else if (capacity > 1U) expect(slots == capacity, "batched route admits its capacity:" + label);
-            }
+        for (std::uint32_t capacity = 1U; capacity <= 4U; ++capacity) {
+            const auto slots = admit_http_batch_slots(windowed, capacity, false);
+            if (known) expect(slots == 0U, "known single admits no cohort:" + label);
+            else if (capacity > 1U) expect(slots == capacity, "batched route admits its capacity:" + label);
         }
         const bool expect_known = label.find("--http-batch 0") != std::string::npos || label.find("live-control") != std::string::npos ||
                                   (label.find("rtx-state-import") != std::string::npos && label.find("--http-batch") == std::string::npos);
         expect(known == expect_known, "known single route:" + label);
     }
-    // Without --http-serve no HTTP route is known (the CLI decides its own single-request regime).
+    // Without --http-serve the prescan has no HTTP route.
     auto cli = base_args(false);
     cli.insert(cli.end(), {"--http-batch", "0"});
     expect(!http_route_known_single(prescan(cli)), "the CLI has no HTTP route");
-}
-
-void drafter_discovery() {
-    namespace fs = std::filesystem;
-    const auto dir = fs::temp_directory_path() / ("strix-qwen-parity-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    const auto checkpoint = dir / "model.gguf";
-    fs::create_directories(dir / "MTP");
-    const strix::session::MtpTargetShape qwen4{"qwen4exp", 40U, 2048U};
-    for (const auto* name : {"qwen4-base", "qwen4-1207"}) {
-        const auto* profile = strix::find_mtp_draft_profile(name);
-        std::ofstream(dir / profile->source_path).write("0123456789", 10);
-    }
-    // The same discovery parse_options binds (mtp_drafter_candidates + discover_drafter_sidecar), with the fixture's
-    // 10-byte sidecars standing in for the registry sizes.
-    const auto discover = [&](strix::MtpDraftRegime regime, std::vector<std::string>* rejected) {
-        auto candidates = strix::session::mtp_drafter_candidates(checkpoint, qwen4, rejected, regime);
-        for (auto& candidate : candidates) candidate.bytes = 10;
-        return candidates.empty() ? std::nullopt : strix::session::discover_drafter_sidecar(checkpoint, candidates,
-            strix::mtp_recommended_draft_profile, rejected);
-    };
-    const auto route = [&](std::vector<std::string> extra, bool http) {
-        auto args = base_args(false);
-        if (http) args.push_back("--http-serve");
-        args.insert(args.end(), extra.begin(), extra.end());
-        std::vector<std::string> rejected;
-        return qwen_route_drafter(discover, http, http && http_route_known_single(prescan(args)), &rejected);
-    };
-    const auto cli = route({}, false);
-    expect(cli.drafter && cli.drafter->name == "qwen4-1207" && !cli.served_pinned, "CLI takes qwen4-1207");
-    for (const auto& extra : std::vector<std::vector<std::string>>{
-             {"--rtx-state-import"}, {"--rtx-state-import", "--http-batch", "0"}, {"--rtx-state-import", "--http-batch", "00"},
-             {"--http-batch", "0"}, {"--session-live-control"}, {"--rtx-state-import-file", "state.json"}}) {
-        std::string label;
-        for (const auto& e : extra) label += " " + e;
-        const auto http = route(extra, true);
-        expect(http.drafter && cli.drafter && http.drafter->name == cli.drafter->name &&
-                   http.drafter->path == cli.drafter->path && !http.served_pinned,
-               "single HTTP route takes the CLI drafter:" + label);
-    }
-    for (const auto& extra : std::vector<std::vector<std::string>>{{}, {"--http-batch", "4"}, {"--rtx-state-import", "--http-batch", "2"}}) {
-        std::string label;
-        for (const auto& e : extra) label += " " + e;
-        const auto http = route(extra, true);
-        expect(http.drafter && http.drafter->name == "qwen4-base" && http.served_pinned,
-               "batched HTTP keeps the served pick and pins its regime:" + label);
-    }
-    // A served bundle without the 2/4/8-row windows (fixed profile depth) resolves the single runner: auto HTTP then takes
-    // the single-request pick, as the CLI.
-    expect(profile_mtp_bundle_route_windows(*strix::find_mtp_draft_profile("qwen4-base"), true), "default served windows");
-    set_env("STRIX_MTP_PROFILE_DRAFT_DEPTH", "3");
-    const bool fixed_depth_windows = profile_mtp_bundle_route_windows(*strix::find_mtp_draft_profile("qwen4-base"), true);
-    expect(!fixed_depth_windows, "a fixed draft depth drops the 2/4/8-row window set");
-    if (!fixed_depth_windows) {
-        const auto http = route({}, true);
-        expect(http.drafter && http.drafter->name == "qwen4-1207" && !http.served_pinned,
-               "auto HTTP whose served bundle has no batched windows takes the CLI drafter");
-    }
-    set_env("STRIX_MTP_PROFILE_DRAFT_DEPTH", nullptr);
-    std::error_code ec;
-    fs::remove_all(dir, ec);
 }
 
 // Sample values tried for a value option of the serve-config table; every value both arms accept is compared.
@@ -238,6 +169,7 @@ std::vector<std::string> samples(std::string_view flag, strix::serve::config_fil
     using strix::serve::config_file::Kind;
     static const std::map<std::string_view, std::vector<std::string>> known{
         {"--context", {"8192", "32768"}}, {"--deploy", {"auto"}}, {"--pair-form", {"single", "replica"}},
+        {"--pair-mode", {"auto", "replica"}},
         {"--residency", {"register", "copy"}}, {"--model-retained-budget", {"68719476736"}},
         {"--model-setup-peak-budget", {"68719476736"}}, {"--q8-decode-layout", {"native", "planes4"}},
         {"--http-sampling", {"greedy", "sample", "reject"}}, {"--kv", {"int8", "bf16", "int4"}},
@@ -256,7 +188,7 @@ const std::map<std::string_view, std::string_view> intentional{
     {"--http-default-top-k", "retired on every route (a server-only sampling default would change the stream)"},
     {"--http-default-top-p", "retired on every route (a server-only sampling default would change the stream)"},
     {"--http-default-min-p", "retired on every route (a server-only sampling default would change the stream)"},
-    {"--mtp-bundle", "exclusive with the explicit MTP fixture; bundle discovery and depth are drafter_discovery's cases"},
+    {"--mtp-bundle", "exclusive with the explicit MTP fixture; the bundle tests cover discovery and depth"},
 };
 
 void parity_sweep() {
@@ -393,7 +325,6 @@ void registry_sweep() {
 
 int main() {
     route_inputs();
-    drafter_discovery();
     parity_sweep();
     keepalive_binding_shared();
     keepalive_parity();

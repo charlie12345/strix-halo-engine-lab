@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -766,34 +767,42 @@ void drafter_opt_out() {
     }
 }
 
-// Drafter order through the shared route rule: cohort serving keeps table order (qwen4-base first); the single-request
-// serve route (--http-slots 1) and the CLI take qwen4-1207, as the HIP CLI and single-request HTTP route do.
-void drafter_regime() {
-    using strix::MtpDraftRegime;
-    qo::Request cohort, single;
-    single.single_route = true;
-    check(qo::drafter_regime(qo::Entry::serve, cohort) == MtpDraftRegime::served &&
-              qo::drafter_regime(qo::Entry::serve, single) == MtpDraftRegime::single_request &&
-              qo::drafter_regime(qo::Entry::cli, cohort) == MtpDraftRegime::single_request &&
-              qo::drafter_regime(qo::Entry::prefill_service, cohort) == MtpDraftRegime::single_request,
-          "CUDA drafter regime follows the shared route rule");
-    const auto dir = fs::temp_directory_path() / "strix-cuda-qwen-drafter-regime";
-    fs::create_directories(dir / "MTP");
-    for (const auto* name : {"qwen4-base", "qwen4-1207"})
-        std::ofstream(dir / strix::find_mtp_draft_profile(name)->source_path).write("0123456789", 10);
-    const strix::session::MtpTargetShape qwen4{"qwen4exp", 40U, 2048U};
-    const auto pick = [&](qo::Entry entry, const qo::Request& r) {
-        auto candidates = strix::session::mtp_drafter_candidates(dir / "model.gguf", qwen4, nullptr, qo::drafter_regime(entry, r));
-        for (auto& candidate : candidates) candidate.bytes = 10;  // fixture sidecars stand in for the registry sizes
-        const auto found = strix::session::discover_drafter_sidecar(dir / "model.gguf", candidates,
-                                                                    strix::mtp_recommended_draft_profile);
-        return found ? found->name : std::string{};
+void qwen4_drafter_required() {
+    const auto dir = fs::temp_directory_path() /
+        ("strix-cuda-qwen4-draft-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(dir);
+    struct Cleanup { fs::path path; ~Cleanup() { std::error_code ec; fs::remove_all(path, ec); } } cleanup{dir};
+    const auto model = dir / "model.gguf";
+    {
+        std::ofstream out(model, std::ios::binary);
+        const auto number = [&](std::uint64_t value, unsigned bytes) {
+            for (unsigned i = 0; i < bytes; ++i) out.put(static_cast<char>((value >> (8U * i)) & 0xffU));
+        };
+        const auto str = [&](std::string_view value) { number(value.size(), 8); out << value; };
+        out << "GGUF"; number(3, 4); number(0, 8); number(3, 8);
+        str("general.architecture"); number(8, 4); str("qwen4exp");
+        str("qwen4exp.block_count"); number(4, 4); number(40, 4);
+        str("qwen4exp.embedding_length"); number(4, 4); number(2048, 4);
+        while (static_cast<std::streamoff>(out.tellp()) % 32 != 0) out.put('\0');
+    }
+    const auto refuses_draft = [&](const qo::Request& r, qo::Entry entry) {
+        try { (void)qo::resolve(r, entry); }
+        catch (const strix::session::Qwen4DrafterRefusal& error) {
+            return std::string_view(error.what()).find("drafter=qwen4-1207") != std::string_view::npos;
+        }
+        return false;
     };
-    check(pick(qo::Entry::serve, cohort) == "qwen4-base", "CUDA cohort serving keeps the served pick");
-    check(pick(qo::Entry::serve, single) == "qwen4-1207" && pick(qo::Entry::cli, cohort) == "qwen4-1207",
-          "CUDA single-request serving and the CLI take the single-request pick");
-    std::error_code ec;
-    fs::remove_all(dir, ec);
+    for (const auto* tier : {"exact", "fast", "turbo"}) {
+        // Use the incumbent expert arithmetic that admits automatic CUDA MTP.
+        const Env env{{"STRIX_QRTX_EXPERT_FAST", "0"}, {"STRIX_QRTX_EXPERT_TURBO", "0"},
+                      {"STRIX_QPF2K_MOE_ROUTE_BF16", "0"}};
+        auto r = parse({"--model", model.string(), "--tables", "t", "--rope-table", "r.bin", "--profile", tier}, env);
+        check(refuses_draft(r, qo::Entry::serve), "CUDA Qwen4 names the missing 1207 sidecar");
+        r.engine.mtp_sidecar_gguf = (dir / "other.gguf").string();
+        check(refuses_draft(r, qo::Entry::cli), "a typed CUDA Qwen4 sidecar must match the 1207 pin");
+        r.no_mtp = true;
+        check(qo::resolve(r, qo::Entry::serve).config.mtp_sidecar_gguf.empty(), "CUDA Qwen4 target-only opt-out");
+    }
 }
 
 void fp32_residual_binding() {
@@ -863,7 +872,7 @@ int main(int argc, char** argv) {
     }
     fp32_residual_binding();
     drafter_opt_out();
-    drafter_regime();
+    qwen4_drafter_required();
     try {
         const Args expert={"--expert-arithmetic","gsq-iq3s-a8-dot4-cuda-v1"};
         same_request("explicit GSQ arithmetic",expert);

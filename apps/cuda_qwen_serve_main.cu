@@ -292,7 +292,6 @@ Options parse(int argc, char** argv) {
     request.auto_mtp = o.mtp_depth != 0U;
     if (const char* v = ::strix::levers::raw("STRIX_QRTX_COHORT"); v && v[0] == '0') o.http_slots = 1;
     if (o.http_slots == 0) throw std::invalid_argument("--http-slots must be >= 1");
-    request.single_route = o.http_slots == 1U;  // one request at a time: the single-request drafter order
     const auto resolved = qo::resolve(request, qo::Entry::serve);
     o.engine = resolved.config;
     if (!request.print_effective_config) {

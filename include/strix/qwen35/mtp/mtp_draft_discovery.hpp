@@ -1,8 +1,7 @@
 #pragma once
 
-#include <algorithm>
-
 #include "strix/gguf_reader.hpp"
+#include "strix/model_content_hash.hpp"
 #include "strix/qwen35/mtp/mtp_draft_profiles.hpp"
 #include "strix/spec/draft/drafter_discovery.hpp"
 
@@ -35,18 +34,39 @@ inline MtpTargetShape mtp_target_shape(const std::filesystem::path& model) {
     try { return mtp_target_shape(gguf::read_file(model)); }
     catch (const std::exception&) { return {}; }
 }
+inline bool mtp_draft_matches_shape(const MtpDraftProfile& profile, const MtpTargetShape& shape) {
+    return mtp_draft_target_matches(profile,shape.architecture,shape.layers,shape.hidden) ||
+        (shape.nextn != 0 && shape.layers > shape.nextn &&
+         mtp_draft_target_matches(profile,shape.architecture,shape.layers-shape.nextn,shape.hidden));
+}
+inline std::string required_qwen4_drafter() {
+    return "Qwen4 MTP requires drafter=" + std::string(mtp_qwen4_draft_profile.name) + " (" +
+        std::string(mtp_qwen4_draft_profile.source_path) + ")";
+}
+
+class Qwen4DrafterRefusal : public std::invalid_argument {
+public:
+    using std::invalid_argument::invalid_argument;
+};
+inline void verify_qwen4_drafter(const std::filesystem::path& path) {
+    try {
+        if (std::filesystem::file_size(path) == mtp_qwen4_draft_profile.sidecar_bytes &&
+            model_content_identity_hex(sha256_file_content(path,FileHashPolicy::cached)) == mtp_qwen4_draft_profile.sidecar_sha256)
+            return;
+    } catch (const std::exception& error) {
+        throw Qwen4DrafterRefusal(required_qwen4_drafter()+"; cannot verify "+path.string()+": "+error.what());
+    }
+    throw Qwen4DrafterRefusal(required_qwen4_drafter()+"; sidecar size/SHA-256 mismatch: "+path.string());
+}
+
 // Registry drafts trained for this target only: a draft file in MTP/ beside another model is never bound (its size and
 // name match, its weights do not). `rejected` names the drafts present beside the model but left out, and why.
-// The order is the discovery order: table order, with the route regime's first drafts ahead (mtp_draft_regime_first).
 inline std::vector<DrafterCandidate> mtp_drafter_candidates(const std::filesystem::path& model,
-    const MtpTargetShape& target, std::vector<std::string>* rejected=nullptr,
-    MtpDraftRegime regime=MtpDraftRegime::served) {
+    const MtpTargetShape& target, std::vector<std::string>* rejected=nullptr) {
     std::vector<DrafterCandidate> result;
     const auto directory=(model.has_parent_path() ? model.parent_path() : std::filesystem::path("."))/mtp_drafter_dir;
     for (const auto& p:mtp_draft_profiles) {
-        const bool counted_mtp=target.nextn!=0 && target.layers>target.nextn &&
-            mtp_draft_target_matches(p,target.architecture,target.layers-target.nextn,target.hidden);
-        if (!mtp_draft_target_matches(p,target.architecture,target.layers,target.hidden) && !counted_mtp) {
+        if (!mtp_draft_matches_shape(p,target)) {
             std::error_code ec;
             if (rejected && std::filesystem::exists(directory/p.logical_name,ec)) rejected->push_back("draft "+std::string(p.name)+" targets "+std::string(p.target.architecture)+" "+
                 std::to_string(p.target.layers)+" x "+std::to_string(p.target.hidden)+", the model declares "+
@@ -56,8 +76,6 @@ inline std::vector<DrafterCandidate> mtp_drafter_candidates(const std::filesyste
         }
         result.push_back({p.name,p.source_path,p.logical_name,p.sidecar_bytes,mtp_drafter_dir,"mtp"});
     }
-    std::stable_partition(result.begin(),result.end(),
-        [regime](const DrafterCandidate& c) { return mtp_draft_regime_first(c.name,regime); });
     return result;
 }
 }  // namespace strix::session

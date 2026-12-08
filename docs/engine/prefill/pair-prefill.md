@@ -7,6 +7,7 @@ then launch one process per rank with `--rank 0|1`. The transport default is
 the measurements below used the previous host path. See the
 [transport decision](../../coord/transport-routing.md).
 Use identical binaries, model assets, prompt IDs, numerical options and capacity.
+Qwen4 MTP handoff uses the [qwen4-1207 sidecar](../speculative/mtp-native-cli.md) on every tier.
 The default pair chunk is 4,096 rows where admitted. Session save after a
 two-node prefill requires a prompt length that is a multiple of the chunk size.
 Measured on two nodes over USB4 (release check of the merged code, one fresh pair per run): tokens, full

@@ -100,52 +100,25 @@ int main() try {
                 "the model directory beats the sibling for the same profile");
     }
 
-    // Qwen4 route regimes: served discovery keeps table order (qwen4-base first); the single-request route takes
-    // qwen4-1207 first when both sit in MTP/, and falls back to the base draft when only it is present.
     {
         const auto target = dir / "Qwen4-35B-A3B";
         const auto checkpoint = target / "model.gguf";
-        const strix::session::MtpTargetShape qwen4{"qwen4exp", 40U, 2048U};
-        auto served = mtp_drafter_candidates(checkpoint, qwen4);
-        auto single = mtp_drafter_candidates(checkpoint, qwen4, nullptr, strix::MtpDraftRegime::single_request);
-        require(served.size() == 2U && single.size() == 2U, "the Qwen4 shape has two registered drafters");
-        require(served[0].name == "qwen4-base" && served[1].name == "qwen4-1207", "served order is table order");
-        require(single[0].name == "qwen4-1207" && single[1].name == "qwen4-base", "single-request order takes 1207 first");
-        for (auto* list : {&served, &single})
-            for (auto& candidate : *list) candidate.bytes = 10;
-        make(target / "MTP" / served[0].logical_name, 10);
-        auto picked = discover_drafter_sidecar(checkpoint, single, strix::mtp_recommended_draft_profile);
-        require(picked && picked->name == "qwen4-base", "single-request falls back to the base draft when it is alone");
-        make(target / "MTP" / served[1].logical_name, 10);
-        picked = discover_drafter_sidecar(checkpoint, served, strix::mtp_recommended_draft_profile);
-        require(picked && picked->name == "qwen4-base", "served discovery keeps qwen4-base with both drafts present");
-        picked = discover_drafter_sidecar(checkpoint, single, strix::mtp_recommended_draft_profile);
-        require(picked && picked->name == "qwen4-1207", "single-request discovery takes qwen4-1207 with both present");
-        require(!strix::mtp_draft_regime_first("qwen4-1207", strix::MtpDraftRegime::served) &&
-                    strix::mtp_draft_regime_first("qwen4-1207", strix::MtpDraftRegime::single_request) &&
-                    !strix::mtp_draft_regime_first("qwen4-base", strix::MtpDraftRegime::single_request),
-                "regime rule");
-        // One route rule for CLI and HTTP: the single-request HTTP route discovers what the CLI discovers.
-        using strix::MtpDraftRegime;
-        require(strix::mtp_draft_regime_for_route(false, false) == MtpDraftRegime::single_request &&
-                    strix::mtp_draft_regime_for_route(true, true) == MtpDraftRegime::single_request &&
-                    strix::mtp_draft_regime_for_route(true, false) == MtpDraftRegime::served,
-                "CLI and single-request HTTP share the single-request regime; batched HTTP is served");
-        auto cli = mtp_drafter_candidates(checkpoint, qwen4, nullptr, strix::mtp_draft_regime_for_route(false, false));
-        auto http_single = mtp_drafter_candidates(checkpoint, qwen4, nullptr, strix::mtp_draft_regime_for_route(true, true));
-        for (auto* list : {&cli, &http_single})
-            for (auto& candidate : *list) candidate.bytes = 10;
-        const auto cli_pick = discover_drafter_sidecar(checkpoint, cli, strix::mtp_recommended_draft_profile);
-        const auto http_pick = discover_drafter_sidecar(checkpoint, http_single, strix::mtp_recommended_draft_profile);
-        require(cli_pick && http_pick && cli_pick->name == http_pick->name && cli_pick->path == http_pick->path,
-                "the CLI and a single-request HTTP deployment pick the same drafter from the same directory");
-        // Auto-capacity HTTP discovers before the memory fit: with both sidecars the served order names another
-        // drafter, which is the condition that pins the served regime (http_drafter_served_pinned).
-        auto served_auto = mtp_drafter_candidates(checkpoint, qwen4, nullptr, strix::mtp_draft_regime_for_route(true, false));
-        for (auto& candidate : served_auto) candidate.bytes = 10;
-        const auto served_pick = discover_drafter_sidecar(checkpoint, served_auto, strix::mtp_recommended_draft_profile);
-        require(served_pick && served_pick->name != cli_pick->name,
-                "both sidecars: the served and single-request orders differ, so auto capacity must pin its regime");
+        for (const auto& shape : {MtpTargetShape{"qwen4exp", 40U, 2048U},
+                                  MtpTargetShape{"qwen4exp", 41U, 2048U, 1U}}) {
+            auto candidates = mtp_drafter_candidates(checkpoint, shape);
+            require(candidates.size() == 1U && candidates.front().name == "qwen4-1207",
+                    "the Qwen4 shape has one registered drafter");
+            candidates.front().bytes = 10;
+            const auto sidecar = target / candidates.front().source_path;
+            make(target / "MTP" / "qwen4-35b-a3b-mtp-q8_0.gguf", 10);
+            require(!discover_drafter_sidecar(checkpoint, candidates, strix::mtp_recommended_draft_profile),
+                    "the earlier release file cannot satisfy Qwen4 discovery");
+            make(sidecar, 10);
+            const auto picked = discover_drafter_sidecar(checkpoint, candidates, strix::mtp_recommended_draft_profile);
+            require(picked && picked->name == "qwen4-1207" && picked->path == sidecar,
+                    "Qwen4 discovers the 1207 sidecar");
+            std::filesystem::remove(sidecar);
+        }
     }
 
     // A size-0 registry entry accepts any non-empty file only.

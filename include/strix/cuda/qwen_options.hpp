@@ -45,16 +45,8 @@ struct Request {
     bool auto_mtp = true;
     bool blocks_typed = false;             // --blocks / --block-rows typed: the schedule is the caller's
     bool no_mtp = false;                   // --no-mtp: skip the default sidecar or disable a typed one
-    bool single_route = false;             // serve entry decodes one request at a time (--http-slots 1, STRIX_QRTX_COHORT=0)
     ::strix::session::kv_precision::Request kv;  // --kv (strix/session/kv_precision.hpp)
 };
-
-// Drafter discovery order of an entry, through the shared route rule (mtp_draft_regime_for_route, the same one the HIP
-// CLI and HTTP routes bind): cohort serving keeps table order; the single-request serve route and every other entry
-// decode one sequence and take the measured single-request drafts first.
-[[nodiscard]] inline ::strix::MtpDraftRegime drafter_regime(Entry e, const Request& r) noexcept {
-    return ::strix::mtp_draft_regime_for_route(e == Entry::serve, e != Entry::serve || r.single_route);
-}
 
 // Flat prefill blocks: an untyped schedule becomes one entry, the largest block of the configured schedule (same
 // allocation: every workspace is sized from that maximum). Scheduling only: every schedule produces bit-identical
@@ -390,16 +382,24 @@ inline Resolved resolve(const Request& r, Entry entry, std::string_view default_
     }
     // Served MTP by default: a registry draft trained for this target (its declared architecture and shape) beside the
     // model; never with the incumbent arithmetic replaced, a route policy or narrowed experts; --mtp-depth 0 skips it.
-    if (entry == Entry::serve && r.auto_mtp && !mtp_off && c.mtp_sidecar_gguf.empty() &&
+    const bool discover_mtp = entry == Entry::serve && r.auto_mtp && !mtp_off && c.mtp_sidecar_gguf.empty() &&
         !c.model_gguf.empty() && !c.route_policy->enabled && !c.expert_narrow &&
-        c.expert_arithmetic == qwen_packs::ExpertArithmetic::incumbent) {
+        c.expert_arithmetic == qwen_packs::ExpertArithmetic::incumbent;
+    if (discover_mtp || !c.mtp_sidecar_gguf.empty()) {
         const std::filesystem::path model(c.model_gguf);
-        const auto candidates = session::mtp_drafter_candidates(model, session::mtp_target_shape(model), nullptr,
-                                                                drafter_regime(entry, r));
-        if (const auto draft = session::discover_drafter_sidecar(model, candidates, mtp_recommended_draft_profile)) {
-            c.mtp_sidecar_gguf = draft->path.string();
-            name("mtp_sidecar_gguf", c.mtp_sidecar_gguf, draft->how);
+        const auto shape = session::mtp_target_shape(model);
+        const bool qwen4 = session::mtp_draft_matches_shape(mtp_qwen4_draft_profile, shape);
+        if (discover_mtp) {
+            const auto candidates = session::mtp_drafter_candidates(model, shape);
+            if (const auto draft = session::discover_drafter_sidecar(model, candidates, mtp_recommended_draft_profile)) {
+                c.mtp_sidecar_gguf = draft->path.string();
+                name("mtp_sidecar_gguf", c.mtp_sidecar_gguf, draft->how);
+            } else if (qwen4) {
+                throw session::Qwen4DrafterRefusal(session::required_qwen4_drafter() +
+                    "; supply the sidecar or pass --no-mtp");
+            }
         }
+        if (qwen4) session::verify_qwen4_drafter(c.mtp_sidecar_gguf);
     }
     if (c.model_gguf.empty() || c.tables_dir.empty() || c.rope_table.empty())
         throw std::invalid_argument("--model, --tables and --rope-table are required");

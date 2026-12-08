@@ -3143,6 +3143,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
        session.health!=SerialSessionHealth::ready || session.execution_identity!=compiled.execution_identity)
         throw std::invalid_argument("MTP CLI requires a fresh actual target session");
     const auto& m=options.mtp;const auto& r=parents->resources;const auto& actual=*parents->experiment;
+    const auto* draft_profile=find_mtp_draft_profile_by_sha256(m.sidecar_sha256);
+    const auto drafter_name=draft_profile ? draft_profile->name : std::string_view{"unprofiled"};
     const auto width=mtp_cli_mul(model.hidden_size,model.hc_count);
     HipMtpForwardGolden golden;
     std::vector<std::uint32_t> session_calibration;
@@ -3486,6 +3488,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             parents->tiled.reset_state();
             session=parents->tiled.fresh;
             enable_draft(options.tokens);
+            if (options.http_serve)
+                std::cerr<<"strix-mtp-draft/v1 drafter="<<drafter_name<<" cache="<<runtime->draft_cache_profile()<<'\n';
             // The predictor's durable rows and the held h_{P-1} travel with each checkpoint; the identity
             // gains everything that changes them (cache rows use the draft kernels when the draft chain
             // is not exact). Every slot of a batched run extends its own view identically.
@@ -4436,6 +4440,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         output<<"},\n"
             <<"  \"mtp_window_cost_model\":\""<<(window && window->depth_controller()?"depth-robust-v1":window && !window->robust_cost_model()?"legacy-ema":"robust-median-reprobe-v1")<<"\",\n"
             <<"  \"mtp_draft_chain\":"<<(m.draft_chain?"true":"false")<<",\n"
+            <<"  \"mtp_drafter\":\""<<drafter_name<<"\",\n"
             <<"  \"mtp_draft_cache_profile\":\""<<runtime->draft_cache_profile()<<"\",\n"
             <<"  \"mtp_draft_exact_kernels\":"<<(m.draft_exact?"true":"false")<<",\n"
             <<"  \"mtp_draft_q4_head\":"<<(m.draft_q4?"true":"false")<<",\n"

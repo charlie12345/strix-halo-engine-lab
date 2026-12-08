@@ -317,26 +317,25 @@ declares that its path is exact, faster and needs assets:
   replaces only the serial decode rows, and its windows are verified against the target, so the tokens equal the
   plain command's.
 - `--no-mtp` or `STRIX_MTP=0` selects plain decode. `--baseline` / `STRIX_BASELINE=1` also does.
-- No bundle beside the model: plain decode and one line,
+- For targets with optional MTP assets, discovery without a bundle or sidecar selects plain decode and prints one line,
   `MTP default (qwen) unavailable; using plain decode: no drafter bundle at ...`.
-- A bundle whose sidecar is missing or does not match, or a route that cannot be admitted: plain decode and one
-  line, `MTP bundle setup unavailable; using serial decode: ...`. Neither case is a failure.
+- A bundle setup failure eligible for plain decode prints `MTP bundle setup unavailable; using serial decode: ...`.
+  Qwen4 sidecar admission requires the 1207 pin and a matching file.
 - The first run of a prompt family generates the 16-row calibration golden once and caches it under
   `$XDG_CACHE_HOME/strix-engine/goldens` (or `~/.cache`); a `goldens/` directory beside the bundle is read first.
 
-Without a bundle JSON, a registered draft sidecar under `MTP/` beside the model is discovered when the model
-declares the draft's target. Among one target's drafts discovery takes the table order of
-`mtp_draft_profiles.hpp`, by the resolved route regime (`mtp_draft_regime_for_route`, one rule for the CLI and HTTP;
-`mtp_draft_regime_first`): batched HTTP serving (cohort rounds) keeps table order, so Qwen4 takes `qwen4-base` when
-both Qwen4 drafts are present; the single-request CLI and every HTTP route known to be the single runner before
-discovery (`http_route_known_single`: `--http-batch 0` in any numeric spelling, `--rtx-state-import` or
-`--rtx-state-import-file` without a slot cap, `--session-live-control`, or a resident pair) take `qwen4-1207` first and
-fall back to `qwen4-base` when it is the only one; that route also takes the CLI's draft depth. Batched HTTP (auto or
-an explicit cap) fits its route after load: when the served pick's bundle has no 2/4/8-row windows the route is the
-single runner and takes the single-request pick; otherwise, when the two orders name different drafts, a fit of one
-slot keeps a one-slot cohort so route and draft order agree. The CUDA serve entry binds the same rule
-(`qwen_options::drafter_regime`): cohort serving keeps table order, and `--http-slots 1` or `STRIX_QRTX_COHORT=0`
-takes the single-request order. The effective configuration names the discovered draft.
+Qwen4-35B-A3B uses the pinned **qwen4-1207** sidecar for MTP on the CLI, HTTP single and
+cohort runners, and pair routes that use MTP, across every performance tier. Place
+`MTP/qwen4-35b-a3b-mtp-1207-q8_0.gguf` beside the target, or point an explicit MTP bundle
+at the same sidecar. When automatic Qwen4 MTP is selected, startup refuses a missing
+1207 sidecar and names the required drafter and path. Use `--no-mtp` or `STRIX_MTP=0`
+for target-only generation.
+
+Both backends discover registry assets by the target's declared shape. The HIP
+single-request runner uses the CLI's window policy. HTTP cohort admission uses
+the available prefix windows and measured slot capacity. Those settings govern
+verification and scheduling. The HIP MTP startup receipt prints the admitted drafter
+and the draft cache profile as `drafter=...` and `cache=...`.
 
 Bundle depth and draft head switches: `STRIX_MTP_PROFILE_DRAFT_DEPTH=1..7` fixes the draft depth; the verify window
 is the smallest 2/4/8-row window holding depth + 1 rows and the draft fills it, so 2 runs as 3 and 4..6 run as 7

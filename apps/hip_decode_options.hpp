@@ -298,9 +298,9 @@ inline spec::MtpDraftProjections mtp_draft_projections(const MtpCliOptions& m) {
 // STRIX_MTP_PROFILE_MIN_P (one value for every tier) wins. The CLI and the HTTP server resolve it here after the
 // product tier is known. Proposals only: emitted tokens are unchanged.
 inline std::optional<float> mtp_profile_tier_min_probability(const MtpDraftProfile& draft, strix::qwen::profile::Name tier,
-    MtpDraftRegime regime, bool greedy, bool min_p_override) noexcept {
+    bool single_request, bool greedy, bool min_p_override) noexcept {
     if(min_p_override || !greedy || draft.hip_min_probability_fast<0.0F || tier!=strix::qwen::profile::Name::fast ||
-       regime!=MtpDraftRegime::single_request) return std::nullopt;
+       !single_request) return std::nullopt;
     return draft.hip_min_probability_fast;
 }
 // Bind the shared ranking to the compact proposal head. Its row IDs still
@@ -365,7 +365,7 @@ inline MtpBatchLookup mtp_batch_lookup(const MtpCliOptions& m, const char* env, 
 inline void apply_mtp_draft_profile(MtpCliOptions& m) {
     if(m.draft_profile.empty()) return;
     const auto* p=find_mtp_draft_profile(m.draft_profile);
-    if(!p) throw std::invalid_argument("unknown MTP draft profile (base, distill-d, distill-g)");
+    if(!p) throw std::invalid_argument("unknown MTP draft profile (base, distill-d, distill-g, qwen4-1207)");
     const auto fill=[](std::string& field,std::string_view value){
         if(field.empty()) field=std::string(value);
         else if(field!=value) throw std::invalid_argument("MTP draft profile disagrees with an explicit sidecar pin");
@@ -785,11 +785,6 @@ struct Options {
     std::uint32_t http_batch = 0; // resolved route: zero selects the single adapter
     bool http_batch_explicit = false;
     std::uint32_t http_batch_cap = 0;
-    // Batched HTTP (auto or explicit cap) whose discovered drafter depends on the route regime (the served order and the
-    // single-request order name different drafts): discovery precedes the memory fit, so the route keeps the served
-    // regime the drafter was chosen for (admit_http_batch_slots admits a one-slot cohort instead of the single runner).
-    // Routes known to be single before discovery (http_route_known_single) take the single-request order instead.
-    bool http_drafter_served_pinned = false;
     // Batched HTTP scheduler (--serve-route auto|private|cohort): "private" = MtpBatchRunner's own cycle; "cohort" = the
     // shared multi-request decoder (serve::CohortDecoder through serve::CohortSession, apps/hip_mtp_cohort_backend.hpp);
     // "auto" (the default) = serve_route_cohort(): the cohort where it serves what the private route serves.
@@ -1803,8 +1798,7 @@ inline void resolve_http_route(Options& o) {
 // Whether the HTTP route is KNOWN to be the single-request runner from the parsed options alone, before drafter
 // discovery and the memory fit: resolve_http_route sets http_batch = 0 (resident pair, --http-batch 0 in any numeric
 // spelling, state import without a slot cap) or admit_http_batch_slots returns 0 at every capacity (live session
-// control). Drafter discovery then takes the single-request order, as the CLI. The bundle-dependent cause (no 2/4/8-row
-// prefix windows: profile_mtp_bundle_route_windows) is decided once the draft is known.
+// control). This lets the synthesized bundle use the correct window policy before the fit.
 [[nodiscard]] inline bool http_route_known_single(const Options& o) noexcept {
     return o.http_serve && (resident_pair_requested(o) || (o.http_batch_explicit && !o.http_batch_cap) ||
                             (o.rtx_state_import && !o.http_batch_explicit) || o.session_live_control);
@@ -1812,14 +1806,8 @@ inline void resolve_http_route(Options& o) {
 
 // Admission chooses the runner. Both native runners can sample an ordinary request.
 [[nodiscard]] inline std::uint32_t admit_http_batch_slots(Options& o, std::uint32_t capacity, bool deployment_planned) {
-    // A cap (auto or explicit) that the memory fit lowers to one slot keeps a one-slot cohort when the discovered drafter
-    // was chosen for served rounds, so route and drafter order agree (http_drafter_served_pinned).
-    const bool drafter_pinned = o.http_drafter_served_pinned && o.http_batch && !o.session_live_control;
-    if (drafter_pinned && !capacity)
-        throw std::runtime_error("HTTP capacity admits no cohort slot, but the discovered drafter was chosen for served "
-                                 "cohort rounds; pass --http-batch 0 (single-request drafter order, as the CLI) or free memory");
     const bool cohort = capacity && o.http_batch && !o.session_live_control &&
-        (capacity > 1U || ((o.http_batch_explicit || deployment_planned || drafter_pinned) && (o.http_batch_cap == 1U || drafter_pinned)));
+        (capacity > 1U || ((o.http_batch_explicit || deployment_planned) && o.http_batch_cap == 1U));
     if (!cohort && o.http_build_slots_at_admission)
         throw std::runtime_error("--http-slot-build admission requires a cohort; measured capacity selects the single route");
     return cohort ? capacity : 0U;
@@ -3026,31 +3014,6 @@ inline qwen_lever::Tier lever_tier(strix::profile::Name tier) noexcept {
     return o;
 }
 
-// The drafter a route discovers, in the order of its regime (one shared rule, mtp_draft_regime_for_route): the CLI and
-// every HTTP route known to be the single runner before discovery (http_route_known_single) take the measured
-// single-request drafts first; batched HTTP serving (cohort rounds) keeps table order (mtp_draft_regime_first).
-// Batched HTTP fits its route after load: when the served pick's bundle lacks the batched route's windows the route is
-// the single runner, so the single-request pick is taken; otherwise, when the single-request order would take another
-// drafter, the served regime is pinned (admit_http_batch_slots) so route and drafter order cannot diverge.
-// `discover(regime, rejected)` lists the regime's candidates beside the model and returns the first one present.
-struct QwenRouteDrafter {
-    std::optional<strix::session::DrafterDiscovery> drafter;
-    bool served_pinned = false;
-};
-template <class Discover>
-[[nodiscard]] QwenRouteDrafter qwen_route_drafter(const Discover& discover, bool http_serve, bool known_single,
-                                                  std::vector<std::string>* rejected) {
-    QwenRouteDrafter result;
-    result.drafter = discover(strix::mtp_draft_regime_for_route(http_serve, known_single), rejected);
-    if (!result.drafter || !http_serve || known_single) return result;
-    std::vector<std::string> ignored;
-    auto single = discover(strix::MtpDraftRegime::single_request, &ignored);
-    const auto* profile = find_mtp_draft_profile(result.drafter->name);
-    if (single && profile && !profile_mtp_bundle_route_windows(*profile, true)) result.drafter = std::move(single);
-    else result.served_pinned = !single || single->name != result.drafter->name;
-    return result;
-}
-
 inline Options parse_options(
     int argc,
     char** argv, bool defer_qpf2k_defaults = false, std::string bundle_path = {},
@@ -3099,7 +3062,6 @@ inline Options parse_options(
         std::vector<std::string> expanded;
         // The plain production command: MODEL, prompt tokens, a generation budget and nothing that owns a route.
         bool no_mtp=false, plain=true, value_next=false, http_serve=false, prompt_ids_file=false, leading=true;
-        bool drafter_served_pinned=false;
         std::size_t prompt_tokens=0, leading_tokens=0;
         std::string prompt_ids_path;
         std::uint64_t generate=0;
@@ -3186,20 +3148,18 @@ inline Options parse_options(
         // Third source: a registry drafter whose sidecar sits under the model directory (shared discovery).
         std::vector<std::string> rejected_drafters;
         std::optional<strix::session::DrafterDiscovery> profile_drafter;
-        // An HTTP route known to be the single runner before discovery resolves the drafter as the CLI does.
+        bool qwen4_missing_draft=false;
+        // The known single HTTP runner uses the CLI window policy.
         const bool http_known_single=http_route_known_single(http_route_options(argc,argv));
         // The YaRN route keeps its own contract: only an explicit or adjacent bundle selects MTP there.
         if (bundle.empty() && !bundle_json_present && !explicit_mtp && !speculation.cli_opt_out && !yarn) {
             // Placement alone does not bind a draft: the model must declare the draft's target identity.
             const std::filesystem::path model_path(argv[1]);
             const auto shape=strix::session::mtp_target_shape(model_path);
-            const auto routed=qwen_route_drafter([&](strix::MtpDraftRegime regime, std::vector<std::string>* rejected) {
-                    const auto candidates=strix::session::mtp_drafter_candidates(model_path,shape,rejected,regime);
-                    return candidates.empty() ? std::nullopt : strix::session::discover_drafter_sidecar(argv[1],candidates,
-                        mtp_recommended_draft_profile,rejected);
-                }, http_serve, http_known_single, &rejected_drafters);
-            profile_drafter=routed.drafter;
-            drafter_served_pinned=routed.served_pinned;
+            const auto candidates=strix::session::mtp_drafter_candidates(model_path,shape,&rejected_drafters);
+            profile_drafter=strix::session::discover_drafter_sidecar(model_path,candidates,
+                mtp_recommended_draft_profile,&rejected_drafters);
+            qwen4_missing_draft=!profile_drafter && strix::session::mtp_draft_matches_shape(mtp_qwen4_draft_profile,shape);
             // The shared resolver takes a drafter by default only on a faster path: without the target's batched
             // verify window every drafted row costs a serial forward. Such a draft binds only on request
             // (STRIX_MTP=1 or on; its bundle then carries no window options).
@@ -3216,6 +3176,11 @@ inline Options parse_options(
         }
         speculation.assets_found=!bundle.empty() || bundle_json_present || profile_drafter.has_value();
         auto decision=strix::session::resolve_speculation_default(capability,speculation);
+        if (qwen4_missing_draft && decision.source=="assets-missing") {
+            auto reason=strix::session::required_qwen4_drafter();
+            for (const auto& note:rejected_drafters) reason+="; "+note;
+            throw strix::session::Qwen4DrafterRefusal(reason+"; supply the sidecar or pass --no-mtp");
+        }
         const bool off=yarn_bundle_serial_retry || (yarn && env && std::string_view(env)=="0") ||
             decision.source=="cli-opt-out" || decision.source=="env-opt-out";
         std::optional<MtpBundleArguments> profile_bundle;
@@ -3281,18 +3246,19 @@ inline Options parse_options(
                     off?"serial-retry":bundle, assets, device_class, device_product);
                 if (!off && profile_bundle_made && profile_drafter && !result.mtp.window_rows_set.empty())
                     if (const auto fast_min_p=mtp_profile_tier_min_probability(*find_mtp_draft_profile(profile_drafter->name),
-                            result.product_profile.profile,strix::mtp_draft_regime_for_route(http_serve,http_known_single),
+                            result.product_profile.profile,!http_serve || http_known_single,
                             !mtp_sampling(result.mtp),envcfg::lookup_unrecorded("STRIX_MTP_PROFILE_MIN_P")!=nullptr)) {
                         char text[32];std::snprintf(text,sizeof text,"%.6g",static_cast<double>(*fast_min_p));
                         result.mtp.spec_min_p=*fast_min_p;synthesized_text+=std::string("--mtp-spec-min-p-fast\n")+text+"\n";
                     }
                 result.mtp.runtime_automatic = !off && decision.source=="default";
-                result.http_drafter_served_pinned = !off && drafter_served_pinned && profile_bundle_made;
                 if (!off) result.mtp_bundle_synthesized=synthesized_text;
                 if (off) {result.mtp_bundle_path.clear();result.yarn_decode_source="env";}
-                else if (assets == DecodeAssets::verify)
+                else if (assets == DecodeAssets::verify && result.mtp.sidecar_sha256 != mtp_qwen4_draft_profile.sidecar_sha256)
                     verify_mtp_bundle_sidecar(result.mtp.sidecar,result.mtp.sidecar_sha256,result.mtp.sidecar_bytes);
                 return result;
+            } catch(const strix::session::Qwen4DrafterRefusal&) {
+                throw;
             } catch(const std::exception& error) {
                 if(off) throw;
                 throw YarnBundleCalibrationFailure(error.what());
@@ -3308,7 +3274,7 @@ inline Options parse_options(
         throw std::invalid_argument(
             "usage: strix-hip-decode-token MODEL.gguf [TOKEN_ID ...] "
             "[--mtp-bundle FILE] "
-            "[--mtp --mtp-sidecar FILE --mtp-sidecar-sha256 HEX (--mtp-golden FILE --mtp-golden-sha256 HEX | --mtp-golden-dump FILE) [--mtp-window-expert-union --mtp-window-expert-union-bytes N] [--mtp-window-hyper-mix] [--mtp-window-qsa-rows] [--mtp-window-prefix] [--mtp-draft-chain [--mtp-draft-vocab FILE[,FILE...]|auto:DIR] [--mtp-draft-context-vocab N] [--mtp-draft-exact] [--mtp-draft-q4] [--mtp-ngram-draft[=on|off|auto|ctx|copy|wide|first]] [--mtp-confidence-cut=P]] [--mtp-draft-profile base|distill-d|distill-g] (explicit source/conversion/cast/budget options required)] "
+            "[--mtp --mtp-sidecar FILE --mtp-sidecar-sha256 HEX (--mtp-golden FILE --mtp-golden-sha256 HEX | --mtp-golden-dump FILE) [--mtp-window-expert-union --mtp-window-expert-union-bytes N] [--mtp-window-hyper-mix] [--mtp-window-qsa-rows] [--mtp-window-prefix] [--mtp-draft-chain [--mtp-draft-vocab FILE[,FILE...]|auto:DIR] [--mtp-draft-context-vocab N] [--mtp-draft-exact] [--mtp-draft-q4] [--mtp-ngram-draft[=on|off|auto|ctx|copy|wide|first]] [--mtp-confidence-cut=P]] [--mtp-draft-profile base|distill-d|distill-g|qwen4-1207] (explicit source/conversion/cast/budget options required)] "
             "[--profile exact|fast|turbo] [--allow-pending] [--optimization-profile auto|manual] [--prefill-moe-route-bf16 on|off] [--baseline] [--print-effective-config] [--prefill-exact-fp16] [--prefill-disable NAME[,NAME...]] [--config FILE] [--execution-inventory] [--host-dispatch-telemetry] [--execution-telemetry-trace] [--device-queue-trace] "
             "[--numerical-profile exact-v5|hc-splitk-f32-v1|q51-a8-down-v1|hc-splitk-f32+q51-a8-down-v1|q51-q80-a8-down-v1|hc-splitk-f32+q51-q80-a8-down-v1|hc-splitk-f32+q51-q80-a8-down+q5k-a8-gateup-v1|hc-deferred-norm-f32+q51-q80-a8-down-v1|hc-deferred-norm-f32+q51-q80-a8-down+q5k-a8-gateup-v1|hc-splitk-f32+q51-q80-a8-down+q5k-a8-gateup+dense-a8-v1|hc-deferred-norm-f32+q51-q80-a8-down+q5k-a8-gateup+dense-a8-v1] [--prefill-numerical-profile NAME] "
             "[--teacher-forced-score[=prompt] --generate 1 [--teacher-logits-file PATH [--teacher-logits-rows PATH]]] [--dense-q6p-pack PATH] [--dense-trellis-pack PATH] "
@@ -5021,6 +4987,17 @@ inline Options parse_options(
             throw std::invalid_argument("sampling requires fresh generation without prompt-lookup or capture modes");
     }
     apply_mtp_draft_profile(options.mtp);
+    if (options.mtp.enabled && (options.mtp.sidecar_sha256 == mtp_qwen4_draft_profile.sidecar_sha256 ||
+        strix::session::mtp_draft_matches_shape(mtp_qwen4_draft_profile, strix::session::mtp_target_shape(options.model_path)))) {
+        auto& m=options.mtp;
+        auto sha=m.sidecar_sha256;
+        for (auto& c:sha) if (c>='A' && c<='F') c=static_cast<char>(c-'A'+'a');
+        if (sha != mtp_qwen4_draft_profile.sidecar_sha256 || m.sidecar_bytes != mtp_qwen4_draft_profile.sidecar_bytes)
+            throw strix::session::Qwen4DrafterRefusal(strix::session::required_qwen4_drafter() +
+                "; sidecar size or SHA-256 pin differs");
+        m.sidecar_sha256=std::move(sha);
+        if (assets == DecodeAssets::verify) strix::session::verify_qwen4_drafter(m.sidecar);
+    }
     options.mtp.sampler_options = validate_sampling_startup_environment(SampledAcceptance::coupled);
     resolve_http_route(options);
     validate_mtp_cli(options);

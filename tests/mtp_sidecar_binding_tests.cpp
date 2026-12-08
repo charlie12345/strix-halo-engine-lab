@@ -123,13 +123,12 @@ struct Fixture {
     }
 };
 }
-// Qwen4-35B-A3B: the literal header census of the converted sidecar (tools/qwen4/convert.py --mtp-only at
-// 2ec73a5fdb, sha256 9dfa86d8...22a9, 926117472 bytes). The profile is derived from the target contract: the same
-// binding admits it under the Qwen4 contract and refuses it under the Flash Next contract (and the reverse).
+// Synthetic 32-tensor census for the Qwen4-35B-A3B shared-target layout.
+// The same binding admits it under the Qwen4 contract and refuses it under the Flash Next contract.
 void qwen4_sidecar(const Fixture& flash_next) {
     const auto model=strix::ModelContract::qwen4_35b_a3b();
     expect(model.validate().empty(),"Qwen4 contract is valid");
-    strix::gguf::FileInfo info;info.version=3;info.file_size=926117472ULL;info.data_offset=10949216;info.alignment=32;
+    strix::gguf::FileInfo info;info.version=3;info.file_size=926117504ULL;info.data_offset=10949248;info.alignment=32;
     strix::gguf::MetadataEntry architecture;architecture.key="general.architecture";
     architecture.type=strix::gguf::ValueType::string;architecture.string_value="qwen4exp";info.metadata.push_back(architecture);
     strix::gguf::MetadataEntry shared;shared.key="qwen4exp.nextn_shared_target_tensors";

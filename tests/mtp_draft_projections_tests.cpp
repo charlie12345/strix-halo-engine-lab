@@ -96,23 +96,20 @@ int main() try {
     // STRIX_MTP_PROFILE_MIN_P; every other tier and route keeps the profile's hip_min_probability.
     using Tier = strix::qwen::profile::Name;
     const auto& q1207 = *profile;
-    const auto fast = mtp_profile_tier_min_probability(q1207, Tier::fast, MtpDraftRegime::single_request, true, false);
+    const auto fast = mtp_profile_tier_min_probability(q1207, Tier::fast, true, true, false);
     require(fast && *fast == q1207.hip_min_probability_fast && *fast < q1207.hip_min_probability,
             "qwen4-1207 FAST single-request greedy takes its measured FAST min-p");
-    require(!mtp_profile_tier_min_probability(q1207, Tier::turbo, MtpDraftRegime::single_request, true, false) &&
-                !mtp_profile_tier_min_probability(q1207, Tier::standard, MtpDraftRegime::single_request, true, false),
+    require(!mtp_profile_tier_min_probability(q1207, Tier::turbo, true, true, false) &&
+                !mtp_profile_tier_min_probability(q1207, Tier::standard, true, true, false),
             "EXACT and TURBO keep the profile min-p (measured slower with the FAST value)");
-    require(!mtp_profile_tier_min_probability(q1207, Tier::fast, MtpDraftRegime::served, true, false),
+    require(!mtp_profile_tier_min_probability(q1207, Tier::fast, false, true, false),
             "served cohorts keep the profile min-p (not measured there)");
-    require(!mtp_profile_tier_min_probability(q1207, Tier::fast, MtpDraftRegime::single_request, false, false),
+    require(!mtp_profile_tier_min_probability(q1207, Tier::fast, true, false, false),
             "sampled decoding keeps the profile min-p");
-    require(!mtp_profile_tier_min_probability(q1207, Tier::fast, MtpDraftRegime::single_request, true, true),
+    require(!mtp_profile_tier_min_probability(q1207, Tier::fast, true, true, true),
             "STRIX_MTP_PROFILE_MIN_P wins");
-    require(!mtp_profile_tier_min_probability(*find_mtp_draft_profile("qwen4-base"), Tier::fast,
-                                              MtpDraftRegime::single_request, true, false),
-            "a drafter without a FAST receipt keeps its min-p");
-    std::cout << "mtp draft projections tests passed\n";
-    return 0;
+    require(!mtp_profile_tier_min_probability(*find_mtp_draft_profile("base"), Tier::fast, true, true, false),
+            "Flash Next keeps its registered min-p");
 } catch (const std::exception& error) {
     std::cerr << "mtp draft projections tests failed: " << error.what() << '\n';
     return 1;

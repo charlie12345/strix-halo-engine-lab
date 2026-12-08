@@ -253,12 +253,6 @@ inline std::uint32_t profile_mtp_bundle_draft_depth(const MtpDraftProfile& profi
     return spec::bundle_draft_depth(profile.target.default_draft_depth, adaptive, depth_override,
                                     spec::configured_mtp_depth_policy(), served);
 }
-// Whether the bundle synthesized for `profile` carries the batched HTTP route's prefix windows over rows 2,4,8: a target
-// without the batched verify window drops every window option, and a fixed depth replaces the row set by one window
-// (profile_mtp_bundle_arguments). Without them the HTTP route resolves the single runner (http_batch_incompatibility).
-inline bool profile_mtp_bundle_route_windows(const MtpDraftProfile& profile, bool served) {
-    return profile.target.batched_verify && profile_mtp_bundle_draft_depth(profile, served) == 0U;
-}
 inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& profile, const MtpProfileBundleInputs& in) {
     MtpBundleArguments result{in.sidecar.string(), {"--mtp"}};
     const auto put=[&](std::string_view key,std::string value){

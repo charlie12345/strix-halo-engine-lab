@@ -261,7 +261,7 @@ void campaign_defaults_contract(){
     auto disagree=args;disagree.insert(disagree.end(),{"--mtp-sidecar-sha256",std::string(64,'1')});
     reject_as(disagree,"MTP draft profile disagrees with an explicit sidecar pin","a disagreeing pin is rejected");
     auto unknown=request();unknown.insert(unknown.end(),{"--mtp-draft-profile","other"});
-    reject_as(unknown,"unknown MTP draft profile (base, distill-d, distill-g)","an unknown profile is rejected");
+    reject_as(unknown,"unknown MTP draft profile (base, distill-d, distill-g, qwen4-1207)","an unknown profile is rejected");
 
     // --mtp-ngram-draft[=on|off|auto]: auto (the default) runs where admissible.
     MtpCliOptions n;

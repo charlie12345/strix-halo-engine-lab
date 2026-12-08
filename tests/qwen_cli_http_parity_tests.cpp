@@ -148,6 +148,9 @@ void route_inputs() {
         auto windowed = parsed;
         windowed.mtp.window_prefix = windowed.mtp.draft_chain = true;
         windowed.mtp.window_rows_set = {2U, 4U, 8U};
+        // A target head with the multi-row greedy form (resolved from the model: virtual Q8 head with wave8 prefetch);
+        // the K-quant head case is covered by http_slot_capacity_tests (cohort verify capability).
+        windowed.virtual_q8_lm_head = windowed.prefetch_q8_lm_head = true;
         resolve_http_route(windowed);
         for (std::uint32_t capacity = 1U; capacity <= 4U; ++capacity) {
             const auto slots = admit_http_batch_slots(windowed, capacity, false);

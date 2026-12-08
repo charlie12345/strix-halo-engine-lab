@@ -183,6 +183,53 @@ int main() {
         expect(lr.steady_fits && !lr.load_fits && std::string(lr.binding()) == "load-peak" &&
             lr.load == 60 * gb + 40 * gb + gb + 4600000000ULL);
     }
+    {
+        // Served cohort verify capability (review 1426e item 5): the slot admission consults the window verifier's own
+        // predicate (spec::mtp_cohort_verify_admitted). Head classes x STRIX_MTP_GREEDY_ROWS x --http-batch {0,1,8,32}:
+        // a cohort is admitted exactly where the verifier attaches greedy rows; otherwise the automatic route keeps the
+        // single runner with the named reason and an explicit cap is refused before listen, naming the capability.
+        struct Head { bool virtual_q8, prefetch; };
+        const Head heads[] = {{true, true}, {true, false}, {false, false}, {false, true}};  // Q8 wave8, Q8 no prefetch, K-quant
+        const char* modes[] = {nullptr, "0", "1"};
+        const auto set_mode = [](const char* value) {
+#ifdef _WIN32
+            (void)_putenv_s("STRIX_MTP_GREEDY_ROWS", value ? value : "");
+#else
+            if (value) (void)setenv("STRIX_MTP_GREEDY_ROWS", value, 1); else (void)unsetenv("STRIX_MTP_GREEDY_ROWS");
+#endif
+        };
+        for (const auto& head : heads)
+            for (const char* mode : modes) {
+                set_mode(mode);
+                const bool head_rows = head.virtual_q8 && head.prefetch;
+                const bool verifier = strix::spec::mtp_greedy_rows_attach(strix::spec::mtp_greedy_rows_mode(mode), head_rows);
+                for (const std::uint32_t batch : {0U, 1U, 8U, 32U})
+                    for (const bool explicit_cap : {false, true}) {
+                        Options o;
+                        o.http_serve = true; o.mtp.enabled = true;
+                        o.virtual_q8_lm_head = head.virtual_q8; o.prefetch_q8_lm_head = head.prefetch;
+                        o.http_batch = batch; o.http_batch_explicit = explicit_cap && batch != 0U;
+                        o.http_batch_cap = o.http_batch_explicit ? batch : 0U;
+                        const std::uint32_t capacity = batch ? batch : 8U;
+                        const bool wants_cohort = batch != 0U && (capacity > 1U || o.http_batch_explicit);
+                        expect(http_cohort_verify_admitted(o) == verifier);
+                        if (wants_cohort && !verifier && o.http_batch_explicit) {
+                            bool refused = false;
+                            try { (void)admit_http_batch_slots(o, capacity, false); }
+                            catch (const std::invalid_argument& e) {
+                                refused = std::string_view(e.what()).find("cohort-verify-greedy-rows") != std::string_view::npos;
+                            }
+                            expect(refused);
+                            continue;
+                        }
+                        const auto slots = admit_http_batch_slots(o, capacity, false);
+                        expect(slots == (wants_cohort && verifier ? capacity : 0U));
+                        if (wants_cohort && !verifier)
+                            expect(o.http_slot_reason == strix::spec::mtp_cohort_verify_decline);
+                    }
+            }
+        set_mode(nullptr);
+    }
     std::cout << "HTTP slot tests: failures=" << failures << '\n';
     return failures ? 1 : 0;
 }

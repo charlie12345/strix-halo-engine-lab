@@ -1855,10 +1855,29 @@ inline void resolve_http_route(Options& o) {
         "-c" + std::to_string(o.context_tokens) + "-" + o.http_model_id;
 }
 
-// Admission chooses the runner. Both native runners can sample an ordinary request.
+// Whether the resolved target head has the multi-row greedy form the window verifier attaches (hip_mtp_window_verifier.hip:
+// the virtual Q8 LM head, with row prefetch on the server). A K-quant head (UD's Q6_K) has none.
+[[nodiscard]] inline bool mtp_window_multi_row_head(const Options& o) noexcept {
+    return o.virtual_q8_lm_head && (!o.http_serve || o.prefetch_q8_lm_head);
+}
+// Whether the batched HTTP runners may verify on this head (spec::mtp_cohort_verify_admitted, the predicate the window
+// verifier applies before the cohort executes). Resolved after the model capability, before listen.
+[[nodiscard]] inline bool http_cohort_verify_admitted(const Options& o) {
+    return strix::spec::mtp_cohort_verify_admitted(
+        strix::spec::mtp_greedy_rows_mode(strix::envcfg::text("STRIX_MTP_GREEDY_ROWS")), mtp_window_multi_row_head(o));
+}
+// Admission chooses the runner. Both native runners can sample an ordinary request. A head the cohort verify cannot
+// serve keeps the single runner (automatic capacity) or refuses an explicit slot cap, naming the capability, before listen.
 [[nodiscard]] inline std::uint32_t admit_http_batch_slots(Options& o, std::uint32_t capacity, bool deployment_planned) {
-    const bool cohort = capacity && o.http_batch && !o.session_live_control &&
+    bool cohort = capacity && o.http_batch && !o.session_live_control &&
         (capacity > 1U || ((o.http_batch_explicit || deployment_planned) && o.http_batch_cap == 1U));
+    if (cohort && o.mtp.enabled && !http_cohort_verify_admitted(o)) {
+        if (o.http_batch_explicit)
+            throw std::invalid_argument("--http-batch: " + std::string(strix::spec::mtp_cohort_verify_decline) +
+                                        " (use --http-batch 0)");
+        cohort = false;
+        o.http_slot_reason = std::string(strix::spec::mtp_cohort_verify_decline);
+    }
     if (!cohort && o.http_build_slots_at_admission)
         throw std::runtime_error("--http-slot-build admission requires a cohort; measured capacity selects the single route");
     return cohort ? capacity : 0U;
@@ -2588,7 +2607,7 @@ inline void validate_resolved_mtp_cli(const Options& o) {
     // command keeps its existing rule here. Unset = automatic (spec::mtp_greedy_rows_mode): a file without that head
     // (a K-quant head, e.g. UD's Q6_K) keeps the per-row selectors, same tokens; "0" keeps them everywhere; an
     // explicit other value requires greedy rows and is refused here when the head cannot serve them.
-    const bool multi_row_head=o.virtual_q8_lm_head && (!o.http_serve || o.prefetch_q8_lm_head);
+    const bool multi_row_head=mtp_window_multi_row_head(o);
     if(builds_windows && strix::spec::mtp_greedy_rows_refused(
            strix::spec::mtp_greedy_rows_mode(strix::envcfg::text("STRIX_MTP_GREEDY_ROWS")),multi_row_head))
         throw std::invalid_argument(std::string("MTP target windows require resolved --virtual-q8-lm-head")+

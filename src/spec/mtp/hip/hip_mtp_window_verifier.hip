@@ -910,6 +910,7 @@ std::shared_ptr<HipMtpWindowVerifier::CohortPass> HipMtpWindowVerifier::forward_
         p.inputs.reserve(q.rows);p.inputs.push_back(pending);
         for(std::uint32_t r=1;r<q.rows;++r) p.inputs.push_back(q.candidates.empty()?pending:
             q.candidates[std::min<std::size_t>(r-1U,q.candidates.size()-1U)]);
+        require(owner->greedy_replies!=nullptr,strix::spec::mtp_cohort_verify_decline.data());
         members[a]={owner->window.get(),q.session,p.inputs,p.capture,q.active_rows};
         if(q.transaction) {
             require(!sampler && q.verifier->policy_selection_admitted(),"MTP cohort policy route is not serial equivalent");
@@ -1081,7 +1082,9 @@ std::vector<std::vector<HipMtpTargetHiddenTicket>> HipMtpWindowVerifier::prompt_
         require(!i.busy && !q.verifier->failed(),"MTP prompt rows require an idle healthy window verifier");
         const auto rows=static_cast<std::uint32_t>(q.tokens.size());
         auto* owner=i.prefix && !i.target->token_sampler()?i.owner_of(rows):nullptr;
-        if(!owner || !i.fits(*q.session,*owner,rows-1U,rows)) continue;
+        // The cohort reads each member's argmax from its window's greedy rows (spec::mtp_cohort_verify_admitted); an
+        // owner with per-row selectors keeps its own prompt rows outside the cohort.
+        if(!owner || !owner->greedy_replies || !i.fits(*q.session,*owner,rows-1U,rows)) continue;
         const auto vocabulary=i.target->model().vocab_size;
         for(auto token:q.tokens)require(token<vocabulary,"MTP prompt row token outside vocabulary");
         std::shared_ptr<HipMtpTargetWindowCapture> capture;

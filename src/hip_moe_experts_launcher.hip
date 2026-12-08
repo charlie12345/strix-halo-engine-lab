@@ -4428,12 +4428,13 @@ std::array<double, 2> known_moe_commit_combine_selftest(std::uint32_t rows, std:
 }
 std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32_t down_ggml_type, std::uint32_t seed,
     std::uint32_t chunk_rows) {
-    // Qwen4-35B-A3B routed geometry; BF16 streams; separate Q4_K gate/up; Q4_K or Q5_K down.
+    // Qwen4-35B-A3B routed geometry; BF16 streams; separate Q4_K gate/up; Q4_K, Q5_K, Q6_K or Q5_1 down (the Q4_K file).
     HipMoeExpertsLauncherConfig c{};
     c.hidden_size = 2048U; c.intermediate_size = 512U; c.expert_count = 256U; c.top_k = 8U;
     const std::uint32_t H = c.hidden_size, I = c.intermediate_size, E = c.expert_count, K = c.top_k;
-    if (rows == 0U || rows > 8192U || (down_ggml_type != 12U && down_ggml_type != 13U && down_ggml_type != 14U))
-        throw std::invalid_argument("exact grouped self-test: rows 1..8192, down type 12, 13 or 14");
+    if (rows == 0U || rows > 8192U ||
+        (down_ggml_type != 12U && down_ggml_type != 13U && down_ggml_type != 14U && down_ggml_type != 7U))
+        throw std::invalid_argument("exact grouped self-test: rows 1..8192, down type 7, 12, 13 or 14");
     if (chunk_rows > 8192U) throw std::invalid_argument("exact grouped self-test: chunk rows 0..8192");
     const std::uint32_t chunk = chunk_rows ? chunk_rows : moe_core::exact_grouped_max_chunk_rows;
     std::uint64_t state = 0x2545f4914f6cdd1dULL ^ (static_cast<std::uint64_t>(seed) << 21U) ^ rows;
@@ -4450,8 +4451,10 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
     const auto gate = kblocks(static_cast<std::uint64_t>(E) * I * (H / 256U), sizeof(Q4KBlock));
     const auto up = kblocks(static_cast<std::uint64_t>(E) * I * (H / 256U), sizeof(Q4KBlock));
     constexpr std::uint32_t q6k_block = 210U;  // ql[128] qh[64] scales[16] d (FP16 at byte 208)
-    auto down = kblocks(static_cast<std::uint64_t>(E) * H * (I / 256U),
-        down_ggml_type == 12U ? sizeof(Q4KBlock) : down_ggml_type == 13U ? sizeof(Q5KBlock) : q6k_block);
+    // Q5_1: 32-element blocks with FP16 d and m in the first four bytes (kblocks writes both).
+    auto down = down_ggml_type == 7U ? kblocks(static_cast<std::uint64_t>(E) * H * (I / 32U), sizeof(Q51Block)) :
+        kblocks(static_cast<std::uint64_t>(E) * H * (I / 256U),
+            down_ggml_type == 12U ? sizeof(Q4KBlock) : down_ggml_type == 13U ? sizeof(Q5KBlock) : q6k_block);
     if (down_ggml_type == 14U)
         for (std::size_t i = 0; i < down.size(); i += q6k_block) {
             const auto d = static_cast<std::uint16_t>(0x1400U + next() % 0xc00U);
@@ -4490,7 +4493,8 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
     for (auto& e : ev) check_hip(hipEventCreate(&e), "self-test event");
     // Serial: launch_typed's sequence per row (separate gate/up), the kernels and grids of the row loop.
     check_hip(hipEventRecord(ev[0], nullptr), "self-test event");
-    const auto down_kind = down_ggml_type == 12U ? WeightKind::q4_k : down_ggml_type == 13U ? WeightKind::q5_k : WeightKind::q6_k;
+    const auto down_kind = down_ggml_type == 12U ? WeightKind::q4_k : down_ggml_type == 13U ? WeightKind::q5_k :
+        down_ggml_type == 7U ? WeightKind::q5_1 : WeightKind::q6_k;
     for (std::uint32_t r = 0; r < rows; ++r) {
         auto* acc = serial_ws + 2U * I; auto* status = reinterpret_cast<std::uint32_t*>(acc + H);
         check_hip(hipMemsetAsync(acc, 0, H * 4U + 4U, nullptr), "self-test clear");
@@ -4507,6 +4511,9 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
                     serial_ws, droute + r * K, dweight + r * K, s, dd, I, H, E, acc, status, nullptr);
             else if (down_kind == WeightKind::q6_k)
                 STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_down_accumulate_kernel<float, WeightKind::q6_k>), dim3(H), dim3(kThreads), 0, nullptr,
+                    serial_ws, droute + r * K, dweight + r * K, s, dd, I, H, E, acc, status, nullptr);
+            else if (down_kind == WeightKind::q5_1)
+                STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_down_accumulate_kernel<float, WeightKind::q5_1>), dim3(H), dim3(kThreads), 0, nullptr,
                     serial_ws, droute + r * K, dweight + r * K, s, dd, I, H, E, acc, status, nullptr);
             else
                 STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_down_accumulate_kernel<float, WeightKind::q5_k>), dim3(H), dim3(kThreads), 0, nullptr,

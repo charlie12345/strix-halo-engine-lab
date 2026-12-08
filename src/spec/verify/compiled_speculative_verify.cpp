@@ -559,8 +559,10 @@ const ManifestTensor& window_tensor(const ModelManifest& manifest,
     return *selected;
 }
 // Block-GEMV chain kinds of the exact union: the q4pf-P1 grouped chain's device-tested kinds (moe_exact_grouped_selftest:
-// Q4_K, Q5_K, Q6_K), next to the moe-wave-rows set.
-constexpr bool routed_exact_grouped_kind(std::uint32_t type) noexcept { return type==12U || type==13U || type==14U; }
+// Q4_K, Q5_K, Q6_K and the Q4_K file's Q5_1 down), next to the moe-wave-rows set.
+constexpr bool routed_exact_grouped_kind(std::uint32_t type) noexcept {
+    return type==7U || type==12U || type==13U || type==14U;
+}
 // H32 IQ4_NL triplet (private type 201 in all three roles): admitted into the prefill union only with the grouped prompt
 // request, which the resolver grants H32 files only with the K-quant WMMA prompt envelope (its H32 grouped FP16 form);
 // the launcher runs any declined row set as per-token wave rows (no exact grouped chain for 201).

@@ -3145,7 +3145,7 @@ int main(int argc, char** argv) try {
         // argv[3] grouped chunk rows, default 0 = the prompt step's cap).
         const auto rows = argc > 2 ? static_cast<std::uint32_t>(std::atoi(argv[2])) : 512U;
         const auto chunk = argc > 3 ? static_cast<std::uint32_t>(std::atoi(argv[3])) : 0U;
-        for (const std::uint32_t down : {12U, 13U, 14U}) {  // Q4_K, Q5_K, Q6_K down (the UD pack's kinds)
+        for (const std::uint32_t down : {12U, 13U, 14U, 7U}) {  // Q4_K, Q5_K, Q6_K down (UD pack), Q5_1 down (Q4_K file)
             const auto r = moe_exact_grouped_selftest(rows, down, 11U + down, chunk);
             std::cout << "exact grouped moe rows " << rows << " chunk " << chunk << " down " << down << ": " << r[1] << " of " << r[0]
                       << " differ, serial " << r[2] << " ms, grouped " << r[3] << " ms\n";

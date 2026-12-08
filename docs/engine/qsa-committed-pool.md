@@ -5,8 +5,10 @@ opted-in routes can retain one derived QSA key service per session. Twelve targe
 fallback. A separate thirteenth entry serves the predictor, including batched
 predictor dispatch. Each HTTP slot owns its own service. Any model with one to
 twelve QSA layers and the compiled indexer geometry (4 heads of 128, compress ratio 4)
-takes the service; Qwen4 (10 QSA layers) leaves two target entries unleased. Its
-identity and timing on Qwen4 are pending device receipts.
+takes the service; Qwen4 (10 QSA layers) leaves two target entries unleased. Without
+the service every verify window and every draft step re-normalised and re-roped the raw
+key of every context block (cost linear in context); on Qwen4 the EXACT MTP token ids with
+and without it are identical (32K prompt, 256 generated tokens, two interleaved pairs).
 
 `STRIX_QSA_MTP_POOL=0` restores the historical MTP key paths, admission bytes and
 inspection image. Otherwise the service defaults on when the route and memory

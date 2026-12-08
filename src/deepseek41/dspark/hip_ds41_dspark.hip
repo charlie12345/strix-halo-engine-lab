@@ -1392,12 +1392,12 @@ Draft DeviceDrafter::draft_impl(std::uint32_t token, bool keep_logits, DraftTime
         check(hipMemcpyAsync(storage + offsetof(Impl::DraftReply, confidence), m.confidence_out.data,
                              depth * sizeof(float), hipMemcpyDeviceToDevice, m.stream), "batch draft confidence reply");
     } else if (m.draft_reply) {
-        const auto reply = m.draft_reply->receive(m.stream, [&](auto& frame, auto copy) {
+        const auto received = m.draft_reply->receive(m.stream, [&](auto& frame, auto copy) {
             copy(std::span(frame.tokens).first(depth + 1U), m.tokens.data, "draft tokens readback");
             copy(std::span(frame.confidence).first(depth), m.confidence_out.data, "draft confidence readback");
         }, "draft reply completion");
-        std::copy_n(reply.tokens.begin(), depth + 1U, out.tokens.begin());
-        std::copy_n(reply.confidence.begin(), depth, out.confidence.begin());
+        std::copy_n(received.tokens.begin(), depth + 1U, out.tokens.begin());
+        std::copy_n(received.confidence.begin(), depth, out.confidence.begin());
     } else {
         const auto tokens = m.tokens.download(m.stream, depth + 1U);
         const auto conf = m.confidence_out.download(m.stream, depth);

@@ -1465,11 +1465,18 @@ bool launch_staged_router_one_row(const void* hidden, const float* f32, const vo
         reinterpret_cast<std::uintptr_t>(hidden), weights, steps16);
     if (!staged || workspace == nullptr || steps == 0U)
         return false;
-    constexpr std::uint32_t experts = 16U, loaders = 8U;
-    const dim3 grid((expert_count + experts - 1U) / experts), block(32U * (staged_router_chain_waves<1U>() + loaders));
+    // Wide geometry (STRIX_ROUTER_ONE_ROW_WIDE=0 restores 16 experts / 8 loaders = 16 CTAs on 40 CUs). Experts and
+    // Loaders are traits of the one kernel; each expert chain is the same ascending fused fmaf sequence from feature
+    // zero whatever the block holds, so the logits are bit-identical. The shared-gate form needs 32 * (chains + Loaders)
+    // >= the gate row's 256 threads, so it takes 8 experts / 8 loaders (32 CTAs, the same 288-thread block and gate
+    // row body); the plain and gated forms take 4 experts / 4 loaders (64 CTAs).
+    static const bool wide = strix::envcfg::flag("STRIX_ROUTER_ONE_ROW_WIDE", true);
     // Shared gate row (STRIX_ROUTER_SHARED_GATE): its own args form; it runs ungated (a stage gate only skips work
     // whose results the cut discards).
     if (shared_gate_output) {
+      const auto launch_gate = [&](auto experts_c, auto loaders_c) {
+        constexpr std::uint32_t experts = decltype(experts_c)::value, loaders = decltype(loaders_c)::value;
+        const dim3 grid((expert_count + experts - 1U) / experts), block(32U * (staged_router_chain_waves<1U, experts>() + loaders));
         RouterRowsArgs args{};
         args.hidden[0] = hidden;
         args.workspace[0] = workspace;
@@ -1483,10 +1490,15 @@ bool launch_staged_router_one_row(const void* hidden, const float* f32, const vo
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, 1U, Steps, loaders, false, experts, true, 128U, RouterSharedGateArgs>),
                     grid, block, 0, stream, gate_args, f32, expert_count);
         });
+      };
+      return wide ? launch_gate(std::integral_constant<std::uint32_t, 8U>{}, std::integral_constant<std::uint32_t, 8U>{})
+                  : launch_gate(std::integral_constant<std::uint32_t, 16U>{}, std::integral_constant<std::uint32_t, 8U>{});
     }
     // A gated draft step (armed cut word) takes the RouterGatedRowsArgs form; every other caller the RouterRowsArgs one.
-    const auto launch = [&](auto args) {
+    const auto launch = [&](auto args, auto experts_c, auto loaders_c) {
         using Args = decltype(args);
+        constexpr std::uint32_t Experts = decltype(experts_c)::value, Loaders = decltype(loaders_c)::value;
+        const dim3 launch_grid((expert_count + Experts - 1U) / Experts), launch_block(32U * (staged_router_chain_waves<1U, Experts>() + Loaders));
         args.hidden[0] = hidden;
         args.workspace[0] = workspace;
         // Steps is the trait of the one staged kernel, hidden / 128 of a one_row geometry (Qwen3.8 Flash Next 20,
@@ -1494,19 +1506,23 @@ bool launch_staged_router_one_row(const void* hidden, const float* f32, const vo
         return dispatch_staged_router_geometry<&StagedRouterGeometry::one_row>(steps, [&]<std::size_t G>() {
             constexpr std::uint32_t Steps = staged_router_geometries[G].steps();
             if (bf16)
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, 1U, Steps, loaders, true, experts, true, 128U, Args>),
-                    grid, block, 0, stream, args, bf16, expert_count);
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, 1U, Steps, Loaders, true, Experts, true, 128U, Args>),
+                    launch_grid, launch_block, 0, stream, args, bf16, expert_count);
             else
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, 1U, Steps, loaders, false, experts, true, 128U, Args>),
-                    grid, block, 0, stream, args, f32, expert_count);
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, 1U, Steps, Loaders, false, Experts, true, 128U, Args>),
+                    launch_grid, launch_block, 0, stream, args, f32, expert_count);
         });
     };
+    using Narrow = std::integral_constant<std::uint32_t, 16U>;
+    using NarrowLoaders = std::integral_constant<std::uint32_t, 8U>;
+    using Wide = std::integral_constant<std::uint32_t, 4U>;
+    using WideLoaders = std::integral_constant<std::uint32_t, 4U>;
     if (halt) {
         RouterGatedRowsArgs gated{};
         gated.halt[0] = halt;
-        return launch(gated);
+        return wide ? launch(gated, Wide{}, WideLoaders{}) : launch(gated, Narrow{}, NarrowLoaders{});
     }
-    return launch(RouterRowsArgs{});
+    return wide ? launch(RouterRowsArgs{}, Wide{}, WideLoaders{}) : launch(RouterRowsArgs{}, Narrow{}, NarrowLoaders{});
 }
 
 // The staged-activation window kernel (16 experts, 8 loaders per block) with the shared gate trait: the window rows'

@@ -1740,7 +1740,9 @@ std::uint64_t lm_head_device_lds() {
     return bytes;
 }
 bool lm_head_cohort_halves_enabled() {
-    static const bool on = ::strix::envcfg::flag("STRIX_LM_HEAD_COHORT_HALVES", false);
+    // Default ON (k-c8wmma t1, gfx1151 no-model 16 x 248320 x 2048: 5.05 -> 4.25 ms, every logit equal to R1);
+    // STRIX_LM_HEAD_COHORT_HALVES=0 restores the two window pieces.
+    static const bool on = ::strix::envcfg::flag("STRIX_LM_HEAD_COHORT_HALVES", true);
     return on;
 }
 void launch_lean_rows(std::uint32_t cols, std::size_t rows, const LmHeadRowsViews& views, const void* weights,

@@ -16,7 +16,8 @@
 //                  device's per-block shared memory, queried at run time) and streams each vocabulary row twice in a
 //                  row, once per window, from cache: the head is read from memory once instead of once per window.
 //                  Per row the body is the window piece's body, so the logits are the window pieces' bits.
-//                  Opt-in (halves_enabled) until its no-model bench decides the default.
+//                  Measured on gfx1151 (16 x 248320 x 2048 Q8_0, no-model, every logit equal to R1): two window
+//                  pieces 5.05 ms, window halves 4.25 ms. The backend enables it by default (halves_enabled).
 #include <cstdint>
 
 namespace strix {
@@ -33,7 +34,7 @@ struct LmHeadRowsFormQuery {
     bool wide_override = false;    // an explicit wide-rows site choice keeps its form
     bool window_pieces_enabled = true;
     std::uint64_t device_lds = 0;  // per-block shared memory of the device (0 = unknown: no window_halves)
-    bool halves_enabled = false;   // window_halves admitted (opt-in)
+    bool halves_enabled = false;   // window_halves admitted (the backend lever, default on)
 };
 
 [[nodiscard]] constexpr std::uint64_t lm_head_rows_staged_bytes(std::uint32_t rows, std::uint32_t hidden) {

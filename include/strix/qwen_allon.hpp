@@ -44,7 +44,8 @@ inline constexpr std::array levers{
     Lever{"moe_down_lds_epilogue", "STRIX_QPF2K_MOE_DOWN_LDS_EPI", "1", false,
         "down LDS-backed vector stores; byte gate and timing pending"},
     Lever{"qsa_kv_pair", "STRIX_QSA_FAST_KV_PAIR", "1", false,
-        "single-image paired QSA attend loader; fixture byte-equal, native pending"},
+        "Adjacent four-row tiles keep separate unions. Eight-head and twelve-head forms use the paired loader when it "
+        "passes resource admission. Eight-head device identity and timing pending."},
     Lever{"mtp_device_handoff", "STRIX_MTP_DEVICE_HANDOFF", "1", false,
         "default on (off under YaRN, STRIX_MTP_DEVICE_HANDOFF=0 off; with STRIX_MTP_DEVICE_ACCEPT and STRIX_MTP_CONTINUATION, same default): MTP cycle without a host fence; same launches and stream order; g32f Q4_K C1 256 tokens 5457 vs 5471 ms, ids identical"},
     Lever{"decode_fuse", "STRIX_QWEN_DECODE_FUSE", "1", false,

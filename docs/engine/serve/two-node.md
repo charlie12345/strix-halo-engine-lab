@@ -16,10 +16,15 @@ the remainder. It keeps the requested context and slots fixed.
 
 | Value | Selection |
 | --- | --- |
-| `auto` | Run an independent replica on every node that can hold the whole model. In a mixed pair, the fitting node runs its replica and the other node is idle. If neither fits, consider the engine's split route and require its assigned owners to fit on both nodes. |
+| `auto` | Run an independent replica on every node that can hold the whole model. In a mixed pair, the fitting node runs its replica and the other node is idle. If neither fits, consider the engine's split route and require its assigned owners to fit on both nodes. An engine without a split route reports that the whole model fits on neither node. |
 | `replica` | Require an available whole-model worker and a fitting footprint. Each admitted worker serves requests independently. |
 | `split` | Require the engine's bound tensor, expert or stage partition to fit on both nodes. |
-| `disaggregate` | Request separate prefill and decode ownership with state handoff. The current Qwen and DeepSeek bindings refuse this value until the same handoff is available in both generation and HTTP. |
+| `disaggregate` | Request separate prefill and decode ownership with state handoff. The current Qwen and DeepSeek bindings refuse this value with `disaggregate executor unavailable` until the same handoff is available in both generation and HTTP. See [prefill handoff](#prefill-handoff). |
+
+Pass the same `--pair-mode` value on both ranks. The ranks compare the request,
+the selected execution (pack, tier, numerical profile, bit-changing prefill
+options and KV storage) and the resulting decision before either rank loads
+weights. A difference stops both ranks with the cause.
 
 Omitting the flag keeps the engine's existing launch behavior. An explicit
 mode refuses a missing executor or a failed admission. In `auto`, if an engine
@@ -43,7 +48,15 @@ strix-serve --model qwen4-35b-a3b --asset ./qwen4.gguf --profile exact \
 
 Give the two running workers to the [HTTP router](../../router.md) with `--replica` twice, or
 send requests directly to an admitted worker. A mixed pair with one admitted
-replica uses that worker's URL. See [the Qwen4 pack guide](../../models/qwen4-35b-a3b.md)
+replica uses that worker's URL. The idle rank exits after its receipt.
+
+```sh
+strix serve qwen4-35b-a3b --pair --replica http://NODE0:8080 --replica http://NODE1:8080 --port 9000
+```
+
+With `--deploy FILE`, the deployment plan must resolve the same context and
+slot count that the pair-mode decision charged. Otherwise startup refuses and
+names both values. Pin `context` and `slots` in the manifest to keep them equal. See [the Qwen4 pack guide](../../models/qwen4-35b-a3b.md)
 for the loader and drafter assets.
 
 To run paired prefill on a single CLI request, use the separate
@@ -75,10 +88,52 @@ STRIX_DS41_PACKS=0 strix-serve --model deepseek-v4.1-flash \
 Use the rank-0 HTTP listener. The same selector examines a whole model on
 192 GiB nodes. If it fits, inspection reports `preferred: replica`. HIP
 serving currently uses the admitted split route even in that case, because
-its whole-model worker is unbound. The [DeepSeek production guide](../../models/deepseek-v4.1/production-defaults.md)
+its whole-model worker is unbound: the HIP DeepSeek server runs two ranks only.
+`effective` stays `split` and `reason` says
+`replica executor unavailable; retaining admitted split executor`. An explicit
+`--pair-mode=replica` refuses on these nodes. Both ranks resolve `--deploy`
+first, then compare their hello, which carries the requested mode, and then
+select the mode with the plan's final context and slots. A rank that refuses
+any of these steps aborts the link, so its peer stops with the same cause. The [DeepSeek production guide](../../models/deepseek-v4.1/production-defaults.md)
 covers the full split launcher and its assets. Drafter, heterogeneous stage,
 vision, trellis and some cache options require additional peak accounting
 before they can be used with the selector.
+
+## Replica routing
+
+The router places each request on one admitted worker:
+
+1. A named session (a `/v1/sessions/ID` path, the `X-Session-Id` header, or a
+   `session_id`, `session` or `conversation_id` body field) goes to the
+   worker that holds it while that worker is healthy.
+2. Otherwise the worker with the longest run of prompt blocks it already
+   served (prefix cache affinity), unless its load exceeds the least loaded
+   worker by more than one slot.
+3. Otherwise the least loaded worker. Load is the larger of the reported busy
+   slots plus queue and the requests this router has in flight there. Ties
+   prefer more free KV and slots, then the lower measured time per token.
+
+With `--pair` or a model description, the router admits the workers before it
+listens. Each endpoint must report its own `worker_instance_id`. Every worker
+must also report the same `execution_identity`, which is the pack, tier,
+numerical profile, bit-changing prefill set, Q4 pack and KV storage. A request
+then returns the same tokens whichever worker serves it. `--pair` requires the
+identity, and a description-only launch requires it once any worker reports
+it. The router polls the status route. A restarted worker with another
+instance is readmitted only with the admitted identity. Otherwise it stays
+unhealthy and `GET /router/status` shows a `refusal` on its row.
+
+## Prefill handoff
+
+`disaggregate` is reserved for prefill on one owner with decode on another.
+The two Qwen ranks can already split one CLI prompt across both nodes and hand
+the occupied state to rank 0
+([pair prefill](../prefill/pair-prefill.md)). HTTP serving does not run that
+route yet. A replica would have to accept a prefill job from its peer while it
+serves its own requests. The destination would reserve a slot and commit KV,
+index, recurrent, PLE and MTP state and the first decode input. Until then,
+the selector refuses `disaggregate` and the router serves each prompt on its
+replica.
 
 ## Pair options by executable
 
@@ -99,6 +154,9 @@ executable's `--help` for the values it accepts.
 | `--pair-decode-batch on\|off` | ERNIE packs ready decode slots into one forward per rank. Match both ranks. |
 | `--pair-decode-shape auto\|grouped\|rotated` | ERNIE pair decode arrangement. See the [ERNIE pair guide](../../models/ernie-5.5-flash-preview/device-pair.md). |
 | `--pair-model FILE` | Hy4 rank model description used by the placement binding. |
+| `--pair-expected` | Hy4 rank, added by `strix` for a native pair launch: the rank refuses to run alone. |
+| `--pair-round-costs FILE` | MiniMax serve input with measured mixed-round costs. Requires `STRIX_SERVE_MIXED_ROUNDS=1`. |
+| `--pair` (router, `strix serve`, `strix-serve`) | Route requests to two running workers given with `--replica URL` twice. The workers must report the same `execution_identity`. |
 
 ## Receipts and inspection
 
@@ -116,4 +174,19 @@ where `fits` is true. The same object lists weights, KV, workspace, staging
 and free bytes left after admission. The split executor's `connected` and
 `rank ...: weights ... loaded` lines confirm loading. The router's
 `effective-multi-device` receipt and `GET /router/status` are available when
-using its placement-aware launch.
+using its placement-aware launch. The status lists each worker's
+`execution_identity`, `healthy` state and placement counters (`by_session`,
+`by_prefix`, `by_load`), and the admitted `execution_identity` at the top level.
+
+### Inspecting the 128 GiB and 192 GiB classes
+
+Inspect with a manifest whose root `devices` array holds both nodes' measured
+facts in rank order (see [deployment manifests](../../deployment.md)). Use
+`mem_total_bytes` of the node class and `mem_free_bytes` from the measurement.
+Then run each family with `--pair-mode=auto --print-effective-config --deploy
+FILE`. Each family reports the following routes for these classes:
+
+| Model | 128 GiB nodes | 192 GiB nodes |
+| --- | --- | --- |
+| Qwen4 35B-A3B | `replica` on both nodes | `replica` on both nodes |
+| DeepSeek V4.1 Flash | `split` | `preferred: replica`, `effective: split` (HIP replica worker unbound) |

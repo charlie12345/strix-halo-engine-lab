@@ -72,9 +72,16 @@ pair::layers::StageOps stage_ops(Cursor& cursor, Session& session, std::vector<V
         struct Published {
             ~Published() { pipe_step = {}; pipe_context.seams = nullptr; pipe_context.stage_map = nullptr; }
         };
-        swap();
+        // The stage's view and frontier are swapped back on every exit, including an exception from advance():
+        // a failed step must not leave the cursor and session holding another stage's state.
+        struct Restore {
+            const decltype(swap)& again;
+            ~Restore() { again(); }
+        };
         bool ran = false;
         {
+            swap();
+            const Restore restore{swap};
             const Published published;
             const auto stages = map.stages();
             pipe_step = {true, step.stage, stages, step.chunk,
@@ -83,7 +90,6 @@ pair::layers::StageOps stage_ops(Cursor& cursor, Session& session, std::vector<V
             pipe_context.stage_map = &map;
             ran = cursor.advance();
         }
-        swap();
         if (!ran) throw std::runtime_error("qwen stage steps: cursor ended before its planned units");
         if (hook) hook(step);
     };

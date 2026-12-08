@@ -817,6 +817,19 @@ void stage_driver_checks() {
     require(done == std::vector<std::uint32_t>{10U, 11U, 30U, 31U, 50U, 51U});
     require(session.next_position == 100U && session.committed_tokens == 100U && cursor.view == -1);
     require(frontiers[0].next_position == 120U && frontiers[2].next_position == 120U && views == std::vector<int>{0, 1, 2});
+    // A cursor that throws inside advance() (a seam copy that fails): the stage's view and frontier are swapped back,
+    // so the session keeps its own state and the stage keeps what the failed step wrote; nothing stays published.
+    {
+        struct Throwing : Cursor {
+            bool advance() { session->next_position += 10U; throw std::runtime_error("seam copy failed"); }
+        };
+        Throwing throwing; throwing.session = &session;
+        const auto bad_ops = stage_ops(throwing, session, views, frontiers, map, [](std::uint32_t stage) { return stage / 2U; });
+        bool threw = false;
+        try { bad_ops.step({1U, 0U}, strix::pair::layers::Window{}, false, port); } catch (const std::runtime_error&) { threw = true; }
+        require(threw && throwing.view == -1 && views == std::vector<int>{0, 1, 2} && session.next_position == 100U &&
+                frontiers[0].next_position == 130U && !pipe_step.active && !pipe_context.seams && !pipe_context.stage_map);
+    }
     // The shared one-node executor over the same map: every stage, merged order, seams through host frames.
     {
         Session local_session;

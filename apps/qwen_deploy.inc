@@ -3,6 +3,7 @@ struct QwenDeployment {
     std::shared_ptr<const strix::deploy::Plan> plan;
     std::string effective_json;
     std::unique_ptr<strix::dist::Transport> pair_link;
+    std::string execution_identity;  // published on the HTTP status for replica admission
     static unsigned rank() {
         const char* r = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_RANK");
         return r && std::string_view(r) == "1" ? 1U : 0U;
@@ -201,8 +202,9 @@ struct QwenDeployment {
         return out + ",\"effective_config\":" + effective_json + "}";
     }
     strix::serve::DeploymentCallbacks callbacks() const {
-        if (!plan) return {};
         strix::serve::DeploymentCallbacks out;
+        if (!execution_identity.empty()) out.execution_identity = [id = execution_identity] { return id; };
+        if (!plan) return out;
         out.deployment_json = [body = json()] { return body; };
         out.deployment_id = [p = plan] { return p->hash(); };
         return out;

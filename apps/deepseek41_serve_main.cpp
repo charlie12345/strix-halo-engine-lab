@@ -476,6 +476,8 @@ strix::pair::PairHello hello(const Args& a, std::uint32_t rank, std::uint16_t ca
     c.route = fnv(strix::deepseek41::sched::serve_identity_text(
         ns, a.dspark.empty() ? 0U : std::filesystem::file_size(a.dspark), a.dspark_ranks, a.dspark_window, a.dspark_vocab + dspark_markov_identity(a)));
     c.transport_capabilities = capabilities;
+    // The requested --pair-mode (0 = omitted): both ranks must run the same startup selection.
+    c.placement = a.pair_mode ? 1U + static_cast<std::uint32_t>(*a.pair_mode) : 0U;
     c.context = a.context;
     c.slots = a.slots;
     c.max_rows = a.prefill_rows_auto ? 0U : a.prefill_rows;
@@ -4740,23 +4742,29 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
 
 void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport> transport,
               std::unique_ptr<strix::dist::DeviceExchange> direct = nullptr, const serve::ServiceFactory::ServeScoped* scoped = nullptr) {
-    if (a.pair_mode) {
-        const auto exchange = [&](auto out, auto in) { transport->exchange(out, in); };
-        const auto devices = strix::deploy::exchange_pair_facts(rank, strix::deploy::probe_device(), exchange);
-        const auto decision = deepseek_pair_mode(a, devices);
-        strix::pair::agree_mode(decision, a.model_id, exchange);
-        strix::pair::receipt_mode(std::cerr, decision);
-        if (!decision.effective) throw std::invalid_argument("--pair-mode: " + decision.reason);
-    }
-    if (a.deploy_spec) resolve_live_deployment(a, rank, *transport);
     const auto caps = a.transport == "emulate" ? std::uint16_t{0} : strix::dist::all_transport_capabilities;
+    // One abort scope from the first exchange to the startup decision: a rank that refuses tells its peer instead
+    // of leaving it in an exchange. Order: deployment plan (final context and slots), the common hello (it carries
+    // the requested --pair-mode, so ranks that disagree fail there), then the pair-mode decision on those values.
     try {
+        if (a.deploy_spec) resolve_live_deployment(a, rank, *transport);
         constexpr std::array<std::string_view, 10> fields{
             "group or deployment", "epoch", "layers or KV pool", "execution or prefix flags", "prefix RAM budget",
             "prefix disk budget", "prefix block or reach", "step or prefill rows", "DSpark seed or inflight limit", "heterogeneous cut or groups"};
         const auto peer = strix::pair::exchange_hello(hello(a, rank, caps, direct != nullptr),
             [&](auto out, auto in) { transport->exchange(out, in); }, fields);
         agree_session_limits(a, peer);
+        if (a.pair_mode) {
+            const auto exchange = [&](auto out, auto in) { transport->exchange(out, in); };
+            const auto devices = strix::deploy::exchange_pair_facts(rank, strix::deploy::probe_device(), exchange);
+            const auto decision = deepseek_pair_mode(a, devices);
+            strix::pair::agree_mode(decision, a.model_id, exchange);
+            strix::pair::receipt_mode(std::cerr, decision);
+            if (!decision.effective) throw std::invalid_argument("--pair-mode: " + decision.reason);
+            // This executable binds the split pair only (world 2): never run a mode the receipt did not name.
+            if (*decision.effective != strix::pair::StartupMode::split)
+                throw std::invalid_argument("--pair-mode: the HIP DeepSeek serve executes split only");
+        }
     } catch (const std::exception& e) {
         transport->abort_pair({rank, strix::pair::FailureReason::protocol}, e.what());
         throw;

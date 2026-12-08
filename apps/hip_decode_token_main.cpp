@@ -1939,12 +1939,17 @@ static int run_decode_entry(
     const auto deployment_owners = [&](const auto& candidate) {
         return strix::decode_cli::compile_prompt_requirements(candidate, model, manifest, mapped.bytes(), nullptr, true);
     };
+    // What a request executes here: pack, tier, numerical pair, bit-changing prefill set, Q4 pack and KV storage.
+    // Both pair ranks agree on it, and the HTTP status publishes it so a replica router admits equal workers only.
+    deployment.execution_identity = admitted_content + "|" + std::string(strix::profile::name(options.product_profile.profile)) +
+        "|" + std::to_string(strix::numerical_profile_pair_identity(strix::decode_cli::numerical_profile_pair(options))) +
+        "|" + std::to_string(effective.prefill_option_mask) + "|" + options.product_profile.decode_q4_pack_identity +
+        "|kv" + std::to_string(static_cast<unsigned>(options.attention_kv_storage));
+    std::optional<strix::pair::ModeDecision> pair_decision;
     if (options.pair_mode) {
-        const auto execution = admitted_content + "|" + std::string(strix::profile::name(options.product_profile.profile)) +
-            "|" + std::to_string(strix::numerical_profile_pair_identity(strix::decode_cli::numerical_profile_pair(options))) +
-            "|" + std::to_string(effective.prefill_option_mask) + "|" + options.product_profile.decode_q4_pack_identity;
         const auto decision = QwenDeployment::resolve_pair_mode(effective, model, manifest, prompt_memory,
-            deployment_owners, execution);
+            deployment_owners, deployment.execution_identity);
+        pair_decision = decision;
         if (options.print_effective_config) {
             auto config = strix::serve::parse_json(strix::decode_cli::effective_config_json(effective));
             config.set("pair_mode", strix::pair::mode_json(decision));
@@ -1993,6 +1998,14 @@ static int run_decode_entry(
     if (options.deployment_spec) {
         deployment.resolve(effective, model, manifest, prompt_memory, deployment_owners);
         strix::deploy::require_plan(*deployment.plan);
+        // The pair-mode decision charged this context and slot count on both nodes; a plan that resolves
+        // another geometry would load a footprint the decision never admitted.
+        if (pair_decision && (deployment.plan->chosen.context != pair_decision->context ||
+                              deployment.plan->chosen.slots != pair_decision->slots))
+            throw std::invalid_argument("--pair-mode: the deployment plan resolved context " +
+                std::to_string(deployment.plan->chosen.context) + " and " + std::to_string(deployment.plan->chosen.slots) +
+                " slots, the pair-mode decision admitted " + std::to_string(pair_decision->context) + " and " +
+                std::to_string(pair_decision->slots) + "; pin both in the deployment manifest");
         // Apply only what the plan admitted (session RAM, HTTP slot count). Copying the whole
         // effective options replaced the deferred serve-prefill/UMA settings that the plain launch
         // resolves at startup, and every --deploy HTTP launch then refused its UMA reservation.

@@ -603,9 +603,9 @@ typename Backend::Status enqueue_prepared_gqa(
             // relative features to the caller's separate outputs; nothing is enqueued here.
             if (auto* deferral = write_kv ? kv_write->glue_deferral : nullptr;
                 deferral && deferral->query_out && deferral->relative_out) {
-                glue.query_out = deferral->query_out;
-                glue.relative_out = deferral->relative_out;
-                deferral->glue = glue;
+                static_cast<PreparedGqaGlueArgs&>(deferral->glue) = glue;
+                deferral->glue.query_out = deferral->query_out;
+                deferral->glue.relative_out = deferral->relative_out;
                 deferral->deferred = true;
                 kv_write->written = true;
                 return Backend::success;

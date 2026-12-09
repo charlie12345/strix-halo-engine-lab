@@ -12,17 +12,21 @@ namespace strix::attn_core::glue_detail {
 template <unsigned Width>
 inline constexpr unsigned kClipLanes = device::decode_geometry::head_clip(1U, 1U, Width).threads[0];
 
-// Redirect: the clipped head goes to the deferral's separate output (query_out / relative_out) and the raw projection
-// stays; a compile-time trait, so the in-place kernels keep their machine code.
-template <class Shape, bool Relative, bool Redirect = false>
-__device__ __forceinline__ void clip_projected_head(const PreparedGqaGlueArgs& a, unsigned row,
+// PreparedGqaGlueRedirectArgs: the clipped head goes to the separate output (query_out / relative_out) and the raw
+// projection stays; the type selects it at compile time, so the in-place kernels keep their machine code.
+template <class Shape, bool Relative, class Args>
+__device__ __forceinline__ void clip_projected_head(const Args& a, unsigned row,
     unsigned position, unsigned head, float* reductions, unsigned lane) {
     constexpr auto width = Relative ? Shape::kRelativeWidth : Shape::kHeadWidth;
     constexpr auto threshold = Relative ? Shape::kRelativeClip : Shape::kQkClip;
     const auto scale = a.full ? ops::norm::LogPositionScale{position - row, Shape::kPositionFloor, Shape::kPositionAlpha}
                               : ops::norm::LogPositionScale{};
     auto* const image = Relative ? a.relative_features : a.query;
-    auto* const out = Redirect ? (Relative ? a.relative_out : a.query_out) : image;
+    auto* const out = [&] {
+        if constexpr (requires { a.query_out; })
+            return Relative ? a.relative_out : a.query_out;
+        else return image;
+    }();
     const auto* const gain = Relative ? a.relative_gain : a.query_gain;
     const ops::norm::Bf16HeadClipArgs clip{image, gain, out, 1U, Shape::kQueryHeads, width,
                                            Shape::kAttentionEpsilon, threshold, scale};
@@ -36,8 +40,8 @@ __device__ __forceinline__ void round_sink(const PreparedGqaGlueArgs& a, std::si
     else rt::Bf16Round{a.sinks}(line);
 }
 
-template <class Shape, bool Check, unsigned Columns>
-__device__ __forceinline__ void project_relative_columns(const PreparedGqaGlueArgs& a, std::size_t line,
+template <class Shape, bool Check, unsigned Columns, class Args>
+__device__ __forceinline__ void project_relative_columns(const Args& a, std::size_t line,
                                                         const float* features) {
     constexpr unsigned count = Shape::kRelativeExtent / Columns;
     const core::row_transforms::ShortBf16Projection<Shape::kRelativeWidth, Check, Columns>
@@ -46,9 +50,12 @@ __device__ __forceinline__ void project_relative_columns(const PreparedGqaGlueAr
         projection(line * count + column);
 }
 
-template <class Shape, bool Check, bool Redirect = false>
-__device__ __forceinline__ void project_relative_head(const PreparedGqaGlueArgs& a, std::size_t line, bool wide) {
-    const float* const features = Redirect ? a.relative_out : a.relative_features;
+template <class Shape, bool Check, class Args>
+__device__ __forceinline__ void project_relative_head(const Args& a, std::size_t line, bool wide) {
+    const float* const features = [&] {
+        if constexpr (requires { a.relative_out; }) return a.relative_out;
+        else return a.relative_features;
+    }();
     if constexpr (Shape::kRelativeWidth % 4U == 0U) {
         if (wide) {
             project_relative_columns<Shape, Check, 4U>(a, line, features);
@@ -67,7 +74,16 @@ bool prepared_gqa_glue_wide(const PreparedGqaGlueArgs& a) {
     if constexpr (Shape::kRelativeWidth % 4U != 0U) return false;
     else {
         using Wide = core::row_transforms::ShortBf16Projection<Shape::kRelativeWidth, false, 4U>;
-        return Wide::fits(a.relative_out ? a.relative_out : a.relative_features, a.relative_bias, a.relative_logits, Shape::kRelativeExtent);
+        return Wide::fits(a.relative_features, a.relative_bias, a.relative_logits, Shape::kRelativeExtent);
+    }
+}
+
+template <class Shape>
+bool prepared_gqa_glue_wide(const PreparedGqaGlueRedirectArgs& a) {
+    if constexpr (Shape::kRelativeWidth % 4U != 0U) return false;
+    else {
+        using Wide = core::row_transforms::ShortBf16Projection<Shape::kRelativeWidth, false, 4U>;
+        return Wide::fits(a.relative_out, a.relative_bias, a.relative_logits, Shape::kRelativeExtent);
     }
 }
 

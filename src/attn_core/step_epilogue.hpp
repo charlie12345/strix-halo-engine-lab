@@ -1,7 +1,7 @@
 #pragma once
 
 namespace strix::attn_core {
-struct PreparedGqaGlueArgs;
+struct PreparedGqaGlueRedirectArgs;
 }
 
 namespace strix::attn_core::dense {
@@ -17,7 +17,7 @@ struct PreparedBf16StepEpilogue {
     // Non-null: the one-row glue this step owns (PreparedGqaGlueDeferral: the preparation enqueued nothing). The step
     // runs it as its prologue (PreparedBf16StepProloguePolicy) on the epilogue route, else the grouped glue launch
     // first; glue_wide: prepared_gqa_glue_wide of the glue.
-    const PreparedGqaGlueArgs* glue = nullptr;
+    const PreparedGqaGlueRedirectArgs* glue = nullptr;
     bool glue_wide = false;
 
     // The step route takes the epilogue only with both the gate's operands (the product needs the logits and a

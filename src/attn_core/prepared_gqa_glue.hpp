@@ -73,8 +73,12 @@ struct PreparedGqaGlueArgs {
     float value_rms_epsilon{};            // the engine's RMS epsilon of the value heads
     const std::uint32_t* device_position{}; // stream-ordered decode descriptor, when replaying
     PreparedKvDestination kv{};
-    // Non-null: the clipped query / relative features go here and `query` / `relative_features` stay the raw
-    // projections (the relative logits read relative_out). Null: clipped in place (the incumbent form).
+};
+
+// The glue with separate clip outputs: the clipped query / relative features go to query_out / relative_out and
+// `query` / `relative_features` stay the raw projections (the relative logits read relative_out). A distinct type
+// (not fields of the incumbent arguments), so the in-place glue kernels keep their argument layout and machine code.
+struct PreparedGqaGlueRedirectArgs : PreparedGqaGlueArgs {
     float* query_out{};                   // [QueryHeads][HeadWidth]
     float* relative_out{};                // [QueryHeads][RelativeWidth]
 };
@@ -88,7 +92,7 @@ struct PreparedGqaGlueArgs {
 struct PreparedGqaGlueDeferral {
     float* query_out{};
     float* relative_out{};
-    PreparedGqaGlueArgs glue{};
+    PreparedGqaGlueRedirectArgs glue{};
     bool deferred{};
 };
 

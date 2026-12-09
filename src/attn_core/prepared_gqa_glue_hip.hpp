@@ -58,7 +58,7 @@ __device__ __forceinline__ void store_paged_head(const PagedGlueArgs<Form>& args
 // The J of ops::norm::enqueue_rms_bf16_rows' wave-per-row form for a row of this width.
 constexpr unsigned rms_waves(unsigned width) { return width <= 32U ? 1U : width <= 64U ? 2U : width <= 128U ? 4U : 8U; }
 
-template <class Shape, bool Full, bool Check, class Args = PreparedGqaGlueArgs, bool Redirect = false>
+template <class Shape, bool Full, bool Check, class Args = PreparedGqaGlueArgs>
 __global__ __launch_bounds__(PreparedGqaGluePlan<Shape>::kThreads) void prepared_gqa_glue_kernel(
     const Args args, const bool wide) {
     using Plan = PreparedGqaGluePlan<Shape>;
@@ -74,7 +74,7 @@ __global__ __launch_bounds__(PreparedGqaGluePlan<Shape>::kThreads) void prepared
                                            Full ? Shape::kFullConvDivisor : Shape::kLocalConvDivisor};
 
     if (block.role == PreparedGqaGlueRole::query_clip) {
-        clip_projected_head<Shape, false, Redirect>(args, 0U, position, head, reductions, lane);
+        clip_projected_head<Shape, false>(args, 0U, position, head, reductions, lane);
         if (lane == 0U) round_sink<Shape, Check>(args, head);
     } else if (block.role == PreparedGqaGlueRole::key_chain) {
         const core::causal_conv::Args conv{1U, args.raw_keys, args.key_convolution, Full ? args.dynamic_keys : nullptr,
@@ -111,10 +111,10 @@ __global__ __launch_bounds__(PreparedGqaGluePlan<Shape>::kThreads) void prepared
             store_prepared_head<Shape>(args, head, lane, false);
         }
     } else {
-        clip_projected_head<Shape, true, Redirect>(args, 0U, position, head, reductions, lane);
+        clip_projected_head<Shape, true>(args, 0U, position, head, reductions, lane);
         if (args.relative_image) {
             __syncthreads();  // the logits of this head read all its clipped features
-            project_relative_head<Shape, Check, Redirect>(args, head, wide);
+            project_relative_head<Shape, Check>(args, head, wide);
         }
     }
 }
@@ -323,7 +323,7 @@ __device__ __forceinline__ void clip_head_block(const ops::norm::Bf16HeadClipArg
 // separate outputs, the sinks round is idempotent, and only the owner (one work-group) touches the K / V state. Ends
 // with the stores visible to the work-group (device fence + barrier: the flash then stages the appended row).
 template <class Shape, unsigned Group, unsigned Threads>
-__device__ __forceinline__ void prepared_gqa_step_prologue(const PreparedGqaGlueArgs& args, unsigned kv_head,
+__device__ __forceinline__ void prepared_gqa_step_prologue(const PreparedGqaGlueRedirectArgs& args, unsigned kv_head,
                                                            bool owner, bool wide) {
     static_assert(Shape::kQueryHeads == Shape::kKvHeads * Group && Threads >= 32U);
     static_assert(kClipLanes<Shape::kHeadWidth> == 128U && kClipLanes<Shape::kRelativeWidth> == 32U);
@@ -344,7 +344,7 @@ __device__ __forceinline__ void prepared_gqa_step_prologue(const PreparedGqaGlue
             ops::norm::clip_head_lanes<32U>(relative, head, 0U, reductions, t);
             if (args.relative_image) {
                 __syncthreads();  // the logits of this head read all its clipped features
-                project_relative_head<Shape, true, true>(args, head, wide);
+                project_relative_head<Shape, true>(args, head, wide);
             }
         }
         if (!owner) return;
@@ -425,12 +425,34 @@ hipError_t enqueue_prepared_gqa_glue(const PreparedGqaGlueArgs& args, hipStream_
         return hipErrorNotSupported;
     }
     const auto launch = [&]<bool Full, bool Check> {
-        if (args.query_out && args.relative_out)  // a deferred glue whose step route declined its prologue
-            glue_detail::prepared_gqa_glue_kernel<Shape, Full, Check, PreparedGqaGlueArgs, true>
-                <<<Plan::kBlocks, Plan::kThreads, 0, stream>>>(args, wide);
-        else
-            glue_detail::prepared_gqa_glue_kernel<Shape, Full, Check>
-                <<<Plan::kBlocks, Plan::kThreads, 0, stream>>>(args, wide);
+        glue_detail::prepared_gqa_glue_kernel<Shape, Full, Check>
+            <<<Plan::kBlocks, Plan::kThreads, 0, stream>>>(args, wide);
+    };
+    if (args.full) {
+        if (args.failure) launch.template operator()<true, true>();
+        else launch.template operator()<true, false>();
+    } else {
+        if (args.failure) launch.template operator()<false, true>();
+        else launch.template operator()<false, false>();
+    }
+    return hipGetLastError();
+}
+
+// The deferred glue's grouped launch (its step route declined the prologue): the same kernel on the redirect arguments,
+// the clipped query and relative features going to query_out / relative_out. Linear caches only (no paged store).
+template <class Shape>
+hipError_t enqueue_prepared_gqa_glue(const PreparedGqaGlueRedirectArgs& args, hipStream_t stream) {
+    using Plan = PreparedGqaGluePlan<Shape>;
+    if (!args.query_out || !args.relative_out || !args.query || !args.key || !args.value || !args.raw_keys ||
+        !args.raw_values || !args.key_convolution || !args.value_convolution || !args.key_history ||
+        !args.value_history || !args.relative_features || !args.sinks || !args.query_gain || !args.relative_gain ||
+        !(args.value_rms_epsilon > 0.0F) || (args.full && (!args.dynamic_keys || !args.dynamic_values)) ||
+        (args.relative_image && (!args.relative_logits || !args.relative_bias)))
+        return hipErrorInvalidValue;
+    const bool wide = args.relative_image && prepared_gqa_glue_wide<Shape>(args);
+    const auto launch = [&]<bool Full, bool Check> {
+        glue_detail::prepared_gqa_glue_kernel<Shape, Full, Check, PreparedGqaGlueRedirectArgs>
+            <<<Plan::kBlocks, Plan::kThreads, 0, stream>>>(args, wide);
     };
     if (args.full) {
         if (args.failure) launch.template operator()<true, true>();

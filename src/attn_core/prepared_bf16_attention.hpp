@@ -246,7 +246,7 @@ struct PreparedBf16StepProloguePolicy : PreparedBf16StepEpiloguePolicy<Policy> {
     using Base = PreparedBf16StepEpiloguePolicy<Policy>;
     static_assert(GlueShape::kHeadWidth == Policy::Shape::dim && Policy::Shape::positions == 16U);
     struct Args : Base::Args {
-        PreparedGqaGlueArgs glue;
+        PreparedGqaGlueRedirectArgs glue;
         unsigned glue_wide;
     };
     __device__ static void step_prologue(const Args& a, unsigned kv_head, bool owner) {
@@ -508,7 +508,7 @@ hipError_t append_prepared_bf16(unsigned kv_heads, unsigned window, unsigned rel
     }
     // The deferred one-row glue: the prologue of the epilogue step route when every earlier route declines (probes
     // enqueue nothing), else the grouped glue launch before the attention.
-    const PreparedGqaGlueArgs* const glue = epilogue ? epilogue->glue : nullptr;
+    const PreparedGqaGlueRedirectArgs* const glue = epilogue ? epilogue->glue : nullptr;
     bool prologue = false;
     if (glue) {
         if constexpr (requires { typename Policy::PrologueShape; }) {

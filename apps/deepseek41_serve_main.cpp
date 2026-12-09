@@ -147,6 +147,7 @@
 #include "strix/deploy/binding.hpp"
 #include "strix/deepseek41_serve_observe.hpp"
 #include "strix/deepseek41_serve_sched.hpp"
+#include "strix/core/pack_residency.hpp"
 #include "strix/ds41_engram.hpp"
 #include "strix/ds41_expert_tp.hpp"
 #include "strix/ds41_trellis.hpp"
@@ -1532,6 +1533,20 @@ void warm_up(const Args& a, BatchForward& fwd, SlotPrefill* prefill, const strix
                      (static_cast<double>(free_before) - static_cast<double>(fwd.device_memory().first)) / 1048576.0, rss_mib() - rss_before);
     }
     plans_at_ready = strix::ds41::trellis_plan_stats();
+    // The target (including the full KV arena), drafter, and prefill now own their memory.
+    // The two in-process ranks share one allocator and have no joint capacity grant.
+    if (a.transport != "emulate") {
+        auto& packs = strix::core::q8_lane_residency_budget();
+        const auto device_free = fwd.device_memory().first;
+        const auto host_available = mem_available_mb() << 20U;
+        const auto headroom = strix::deepseek41::sched::AutoPrefillRoom{}.margin;
+        const auto request = strix::env_number<std::uint64_t>("STRIX_Q8_ROWS_LANE_RESIDENT_MIB", strix::core::PackResidencyBudget::kAuto);
+        packs.resolve_capacity(device_free, host_available, headroom, request);
+        const auto grant = packs.budget() - packs.used();
+        const char* reason = grant != 0U ? "capacity" : request == 0U ? "off-switch" : "no-room";
+        std::fprintf(stderr, "rank %u: q8 lane residency: %s bytes=%llu reason=%s\n", rank,
+                     grant != 0U ? "on" : "off", static_cast<unsigned long long>(grant), reason);
+    }
 }
 
 // Diagnostic token-stream checksum for this rank (FNV-1a over token ids in step order).
@@ -4967,6 +4982,7 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
     std::fprintf(stderr, "rank %u: dist %s\n", rank, comm.transport_name().c_str());
     Watchdog dog(rank, a.peer_timeout);
     dog.pause(true);  // loading the weights is not a round
+    if (a.transport != "emulate") strix::core::q8_lane_residency_budget().defer_until_capacity();
     BatchForward fwd(a.model, forward_options(a, &comm, rank));
     std::fprintf(stderr, "rank %u: weights %.2f GiB loaded in %.1f s, %u slots of %u positions (%.1f MiB state each), workspace %.1f MiB\n", rank,
                  static_cast<double>(fwd.weight_bytes()) / 1073741824.0, fwd.load_seconds(), a.slots, a.context,
@@ -5457,6 +5473,7 @@ namespace {
 // Both ranks of the split program in this process over the in-memory pair: `--transport emulate` (one-node tests) and
 // the --pair-mode replica executor. Rank 0 serves HTTP.
 void run_in_process_pair(const Args& a, const serve::ServiceFactory::ServeScoped* scoped) {
+    strix::core::q8_lane_residency_budget().defer_until_capacity();
     auto [t0, t1] = strix::dist::memory_pair();
     std::exception_ptr failure;
     std::thread peer([&, t = std::move(t1)]() mutable {

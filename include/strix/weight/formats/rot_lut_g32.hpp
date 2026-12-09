@@ -31,10 +31,10 @@
 // (a 4-byte dot per lane, or a 16 x 16 x 16 integer tensor step): fold_tile below is the single statement of it.
 //
 // FP16 evaluation (large M, its own identity): weights come from the 256-entry table
-//   fp16_lut[t << 4 | code] = fp16(float(level(code)) * tier_value(t))             (one FP32 product, RNE to FP16)
-// against rotated FP16 input rows, with s_row applied once to the FP32 sum. lut4 only.
+//   fp16_lut[t << Bits | code] = fp16(float(level(code)) * tier_value(t))          (one FP32 product, RNE to FP16)
+// against rotated FP16 input rows: acc = wmma(a, b, acc) over the K16 steps in ascending K from acc = +0, then one
+// FP32 product by s_row, whatever number of waves shares the decoded weights.
 // Model-agnostic. Home: shared (backend-neutral contract).
-#include "core/sp4_expand.hpp"
 #include "strix/weight/formats/ieee_half.hpp"
 
 #include <algorithm>
@@ -174,33 +174,153 @@ struct Header {
 using Lut4Header = Header<4>;
 using Lut6Header = Header<6>;
 
-// The lut4 magnitudes as the two byte-select sources of a device decode: byte i of lo / hi = table[i] / table[4 + i].
-struct Lut4Table {
-    std::uint32_t lo, hi;
-};
-constexpr Lut4Table lut4_table(const Lut4Header& h) noexcept {
-    Lut4Table t{};
-    for (unsigned i = 0; i < 4U; ++i) {
-        t.lo |= std::uint32_t{static_cast<std::uint8_t>(h.table[i])} << (8U * i);
-        t.hi |= std::uint32_t{static_cast<std::uint8_t>(h.table[4U + i])} << (8U * i);
+// Device decode: byte selects over 16-entry codebooks.
+//
+// byte_select(hi, lo, s) is the 32-bit byte permute of the AMD targets (v_perm_b32): result byte j is chosen by
+// selector byte j of s from the 64-bit hi:lo: 0 .. 7 = that source byte, 8 .. 11 = 0xff when source byte 1 / 3 / 5 / 7
+// is negative and 0x00 otherwise (the sign extension of the four 16-bit halves), 12 = 0x00, 13 and above = 0xff.
+// byte_select_model is the host statement of that rule and the one place it is written; the device parity fixture
+// probes the instruction against it for every selector 0 .. 15 before any kernel result is compared.
+inline constexpr std::array<unsigned, 4> kSignExtendByte{1U, 3U, 5U, 7U};
+constexpr std::uint32_t byte_select_model(std::uint32_t hi, std::uint32_t lo, std::uint32_t s) noexcept {
+    const std::uint64_t src = (std::uint64_t{hi} << 32U) | lo;
+    std::uint32_t out = 0;
+    for (unsigned j = 0; j < 32U; j += 8U) {
+        const std::uint32_t sel = (s >> j) & 255U;
+        std::uint32_t byte = 0xffU;
+        if (sel < 8U) byte = static_cast<std::uint32_t>((src >> (8U * sel)) & 255U);
+        else if (sel < 12U) byte = ((src >> (8U * kSignExtendByte[sel - 8U] + 7U)) & 1U) != 0U ? 0xffU : 0U;
+        else if (sel == 12U) byte = 0U;
+        out |= byte << j;
     }
-    return t;
+    return out;
+}
+STRIX_ROT_LUT_HD std::uint32_t byte_select(std::uint32_t hi, std::uint32_t lo, std::uint32_t s) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_perm(hi, lo, s);
+#else
+    return byte_select_model(hi, lo, s);
+#endif
 }
 
-// Signed level bytes of the eight lut4 codes of one word: byte i of even / odd = level of element 2 i / 2 i + 1 (the
-// packing of core::iu4r_a8::ActivationWords). One byte select per plane reads the magnitudes; the sign is applied
-// without leaving the byte: mask = 0xff where the sign bit is set, level = (m ^ mask) + sign = 256 - m (m >= 1, so the
-// add never carries into the next byte).
+// Sixteen arbitrary bytes addressed by a nibble in two byte selects and one XOR, with no mask and no arithmetic on
+// the result: value(n) = select(a, n) ^ select(b, n ^ 8). For n < 8 the first select reads entry n and the second
+// lands on a selector 8 .. 15, whose result depends only on b (a sign fill, 0x00 or 0xff); for n >= 8 the roles swap.
+// The stored bytes are the wanted values with that known byte already XORed in, so the XOR of the two selects is the
+// value itself. A signed level table therefore needs no sign step: the negative levels are entries like any other.
+struct Codebook16 {
+    std::uint32_t a_lo, a_hi, b_lo, b_hi;
+};
+constexpr std::uint32_t codebook16_value(const Codebook16& c, unsigned n) noexcept {
+    return (byte_select_model(c.a_hi, c.a_lo, n) ^ byte_select_model(c.b_hi, c.b_lo, n ^ 8U)) & 255U;
+}
+constexpr Codebook16 codebook16(const std::array<std::uint8_t, 16>& value) {
+    std::array<std::uint8_t, 8> a{}, b{};
+    const auto pack = [&a, &b] {
+        Codebook16 c{};
+        for (unsigned i = 0; i < 4U; ++i) {
+            c.a_lo |= std::uint32_t{a[i]} << (8U * i);
+            c.a_hi |= std::uint32_t{a[4U + i]} << (8U * i);
+            c.b_lo |= std::uint32_t{b[i]} << (8U * i);
+            c.b_hi |= std::uint32_t{b[4U + i]} << (8U * i);
+        }
+        return c;
+    };
+    // An entry depends on the signs of at most four entries of the other half and the chain ends at the entries whose
+    // partner selector is 12 .. 15; repeating the substitution reaches the fixed point in a few rounds.
+    for (unsigned i = 0; i < 8U; ++i) {
+        a[i] = value[i];
+        b[i] = value[8U + i];
+    }
+    for (unsigned round = 0; round < 16U; ++round) {
+        const Codebook16 c = pack();
+        for (unsigned i = 0; i < 8U; ++i) {
+            a[i] = static_cast<std::uint8_t>(value[i] ^ (byte_select_model(c.b_hi, c.b_lo, i + 8U) & 255U));
+            b[i] = static_cast<std::uint8_t>(value[8U + i] ^ (byte_select_model(c.a_hi, c.a_lo, i + 8U) & 255U));
+        }
+    }
+    const Codebook16 c = pack();
+    for (unsigned n = 0; n < 16U; ++n)
+        if (codebook16_value(c, n) != value[n]) throw std::logic_error("rot-lut: 16-entry codebook has no byte-select image");
+    return c;
+}
+// Four nibbles (one per byte of n, each 0 .. 15) -> their four codebook bytes.
+STRIX_ROT_LUT_HD std::uint32_t codebook16_select(const Codebook16& c, std::uint32_t n) noexcept {
+    return byte_select(c.a_hi, c.a_lo, n) ^ byte_select(c.b_hi, c.b_lo, n ^ 0x08080808U);
+}
+
+// Device tables. lut4: the sixteen signed levels, entry = code. lut6: the 32 magnitudes as two codebooks (index 0 ..
+// 15 and 16 .. 31); bit 4 of the index picks one and the code sign is applied inside the byte.
+struct Lut4Table {
+    Codebook16 level;
+};
+struct Lut6Table {
+    Codebook16 low, high;
+};
+constexpr Lut4Table lut4_table(const Lut4Header& h) {
+    std::array<std::uint8_t, 16> v{};
+    for (unsigned code = 0; code < 16U; ++code) v[code] = static_cast<std::uint8_t>(h.level(code));
+    return {codebook16(v)};
+}
+constexpr Lut6Table lut6_table(const Lut6Header& h) {
+    std::array<std::uint8_t, 16> low{}, high{};
+    for (unsigned i = 0; i < 16U; ++i) {
+        low[i] = static_cast<std::uint8_t>(h.table[i]);
+        high[i] = static_cast<std::uint8_t>(h.table[16U + i]);
+    }
+    return {codebook16(low), codebook16(high)};
+}
+template <unsigned Bits>
+struct DeviceTableOf;
+template <>
+struct DeviceTableOf<4> {
+    using type = Lut4Table;
+};
+template <>
+struct DeviceTableOf<6> {
+    using type = Lut6Table;
+};
+template <unsigned Bits>
+using DeviceTable = typename DeviceTableOf<Bits>::type;
+constexpr Lut4Table device_table(const Lut4Header& h) { return lut4_table(h); }
+constexpr Lut6Table device_table(const Lut6Header& h) { return lut6_table(h); }
+
+// Signed level bytes of the eight codes of one word: byte i of even / odd = level of element 2 i / 2 i + 1 (the
+// packing of core::iu4r_a8::ActivationWords).
 struct LevelWords {
     std::uint32_t even, odd;
 };
-STRIX_ROT_LUT_HD LevelWords decode8(std::uint32_t w, Lut4Table t) noexcept {
-    constexpr std::uint32_t kIndex = 0x07070707U, kOne = 0x01010101U, kHigh = 0x80808080U;
-    const std::uint32_t odd = w >> 4U;
-    const std::uint32_t se = (w >> 3U) & kOne, so = (odd >> 3U) & kOne;
-    const std::uint32_t me = core::sp4_expand::ByteSelect::perm(t.hi, t.lo, w & kIndex);
-    const std::uint32_t mo = core::sp4_expand::ByteSelect::perm(t.hi, t.lo, odd & kIndex);
-    return {(me ^ ((kHigh - se) ^ kHigh)) + se, (mo ^ ((kHigh - so) ^ kHigh)) + so};
+// lut4: w = the code word. Eleven integer operations for eight weights: two masks, one shift, and per plane one
+// constant XOR, two byte selects and the merging XOR.
+STRIX_ROT_LUT_HD LevelWords decode8(std::uint32_t w, const Lut4Table& t) noexcept {
+    constexpr std::uint32_t kNibble = 0x0f0f0f0fU;
+    return {codebook16_select(t.level, w & kNibble), codebook16_select(t.level, (w >> 4U) & kNibble)};
+}
+// lut6: w = the low nibbles, high = the 16-bit word of high code bits (element j at bits 2 j, 2 j + 1). The nibble
+// reads both magnitude codebooks; code bit 4 picks one through a 0x00 / 0xff byte mask (selectors 12 / 13), and the
+// sign (code bit 5) is applied without leaving the byte: level = (m ^ mask) + sign = 256 - m (m >= 1, so the add
+// never carries into the next byte).
+STRIX_ROT_LUT_HD LevelWords decode8(std::uint32_t w, std::uint32_t high, const Lut6Table& t) noexcept {
+    constexpr std::uint32_t kNibble = 0x0f0f0f0fU, kOne = 0x01010101U, kPad = 0x0c0c0c0cU;
+    std::uint32_t x = (high | (high << 8U)) & 0x00ff00ffU;
+    x = (x | (x << 4U)) & kNibble;  // byte i = high bits of elements 2 i (bits 0, 1) and 2 i + 1 (bits 2, 3)
+    const auto plane = [&t](std::uint32_t n, std::uint32_t upper, std::uint32_t sign) {
+        const std::uint32_t pick = byte_select(0U, 0U, upper | kPad), negate = byte_select(0U, 0U, sign | kPad);
+        const std::uint32_t m = (codebook16_select(t.high, n) & pick) | (codebook16_select(t.low, n) & ~pick);
+        return (m ^ negate) + sign;
+    };
+    return {plane(w & kNibble, x & kOne, (x >> 1U) & kOne), plane((w >> 4U) & kNibble, (x >> 2U) & kOne, (x >> 3U) & kOne)};
+}
+// The level words of word `lane` of a tile (elements 8 lane .. 8 lane + 7); load reads one little-endian 32-bit word.
+template <class Load32>
+STRIX_ROT_LUT_HD LevelWords decode_tile_word(const std::uint8_t* tile, unsigned lane, const Lut4Table& t, Load32 load) noexcept {
+    return decode8(load(tile + 4U * lane), t);
+}
+template <class Load32>
+STRIX_ROT_LUT_HD LevelWords decode_tile_word(const std::uint8_t* tile, unsigned lane, const Lut6Table& t, Load32 load) noexcept {
+    // One aligned word of the high plane holds the half-words of lanes lane & ~1 and lane | 1.
+    const std::uint32_t pair = load(tile + Lut6Storage::low_bytes + 4U * (lane / 2U));
+    return decode8(load(tile + 4U * lane), (pair >> (16U * (lane % 2U))) & 0xffffU, t);
 }
 
 // The two FP32 steps of the integer identity (see the file comment). Both are explicit fused multiply-adds.
@@ -352,9 +472,10 @@ constexpr std::uint32_t load32(const std::uint8_t* p) noexcept {
 
 // Reference of the lane schedule (small M): per tile, lane l decodes its word with decode8 and takes two 4-byte dots
 // against the even / odd activation bytes; four lanes make a group. One output, one input row.
-inline float reference_dot_lanes(const Lut4Image& w, std::size_t row, const ActivationPack& a, std::size_t input_row) {
+template <unsigned Bits>
+inline float reference_dot_lanes(const Image<Bits>& w, std::size_t row, const ActivationPack& a, std::size_t input_row) {
     if (a.columns != w.columns) throw std::invalid_argument("rot-lut: activation width");
-    const auto table = lut4_table(w.header);
+    const auto table = device_table(w.header);
     const std::size_t blocks = w.columns / kTile;
     float acc = 0.0F;
     for (std::size_t t = 0; t < blocks; ++t) {
@@ -364,7 +485,7 @@ inline float reference_dot_lanes(const Lut4Image& w, std::size_t row, const Acti
         for (unsigned g = 0; g < kGroups; ++g) {
             int dot = 0;
             for (unsigned lane = 4U * g; lane < 4U * g + 4U; ++lane) {
-                const auto levels = decode8(detail::load32(tile + 4U * lane), table);
+                const auto levels = decode_tile_word(tile, lane, table, detail::load32);
                 std::uint32_t even = 0, odd = 0;
                 for (unsigned i = 0; i < 4U; ++i) {
                     even |= std::uint32_t{static_cast<std::uint8_t>(codes[lane * 8U + 2U * i])} << (8U * i);
@@ -372,7 +493,7 @@ inline float reference_dot_lanes(const Lut4Image& w, std::size_t row, const Acti
                 }
                 dot += detail::dot4(levels.even, even) + detail::dot4(levels.odd, odd);
             }
-            tile_sum = fold_group(Lut4Storage::tier(tile, g), dot, tile_sum);
+            tile_sum = fold_group(Storage<Bits>::tier(tile, g), dot, tile_sum);
         }
         acc = fold_tile(tile_sum, w.row_scale[row], a.scales[input_row * blocks + t], acc);
     }
@@ -410,12 +531,13 @@ inline void reference_tile16(const Image<Bits>& w, std::size_t n0, const Activat
         }
 }
 
-// FP16 weight table of the large-M evaluation: entry t << 4 | code.
-inline std::array<std::uint16_t, 256> fp16_lut(const Lut4Header& h) {
-    std::array<std::uint16_t, 256> lut{};
+// FP16 weight table of the large-M evaluation: entry t << Bits | code (512 B for lut4, 2 KB for lut6).
+template <unsigned Bits>
+inline std::array<std::uint16_t, kTiers << Bits> fp16_lut(const Header<Bits>& h) {
+    std::array<std::uint16_t, kTiers << Bits> lut{};
     for (unsigned t = 0; t < kTiers; ++t)
-        for (unsigned code = 0; code < 16U; ++code)
-            if (!ieee_half::encode_finite(static_cast<float>(h.level(code)) * tier_value(t), lut[(t << 4U) | code]))
+        for (unsigned code = 0; code < (1U << Bits); ++code)
+            if (!ieee_half::encode_finite(static_cast<float>(h.level(code)) * tier_value(t), lut[(t << Bits) | code]))
                 throw std::logic_error("rot-lut: FP16 table entry out of range");
     return lut;
 }
@@ -430,11 +552,12 @@ inline std::vector<std::uint16_t> pack_activations_fp16(const float* rotated, st
 
 // Reference of the FP16 evaluation with the sum in double (the device sums FP32 inside the tensor instruction in an
 // order this contract does not fix, so a device compares to this within a bound, not bitwise).
-inline double reference_dot_fp16(const Lut4Image& w, std::size_t row, const std::uint16_t* a16) {
+template <unsigned Bits>
+inline double reference_dot_fp16(const Image<Bits>& w, std::size_t row, const std::uint16_t* a16) {
     const auto lut = fp16_lut(w.header);
     double sum = 0.0;
     for (std::size_t j = 0; j < w.columns; ++j)
-        sum += static_cast<double>(ieee_half::decode(lut[(w.tier(row, j) << 4U) | w.code(row, j)])) *
+        sum += static_cast<double>(ieee_half::decode(lut[(w.tier(row, j) << Bits) | w.code(row, j)])) *
                static_cast<double>(ieee_half::decode(a16[j]));
     return sum * static_cast<double>(w.row_scale[row]);
 }

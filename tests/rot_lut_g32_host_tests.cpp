@@ -7,6 +7,7 @@
 #include "strix/weight/host_rot_lut_calib.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -164,7 +165,7 @@ template <unsigned Bits> void storage_round_trip(std::mt19937& rng) {
     check(throws([&] { rl::Image<Bits> x(header, 1U, 300U); }), "K not a multiple of 256 refused");
 }
 
-// decode8 against the level table for every nibble pattern of a word half and random words, several tables.
+// lut4 decode8 against the level table for every nibble pattern of a word half and random words, several tables.
 void decode_words(std::mt19937& rng) {
     for (unsigned variant = 0; variant < 3U; ++variant) {
         rl::Lut4Header header;
@@ -184,6 +185,81 @@ void decode_words(std::mt19937& rng) {
         }
         check(ok, "decode8 = signed table level of every nibble");
     }
+}
+
+// The byte-select rule as written in the contract, and 16-entry codebooks over it for every sign pattern.
+void codebooks(std::mt19937& rng) {
+    const std::uint32_t hi = 0x8877e655U, lo = 0x44b3a211U;  // bytes 0 .. 7 = 11 a2 b3 44 55 e6 77 88
+    constexpr std::uint8_t expected[16] = {0x11, 0xa2, 0xb3, 0x44, 0x55, 0xe6, 0x77, 0x88,  // the eight source bytes
+                                           0xff, 0x00, 0xff, 0xff,                          // signs of bytes 1, 3, 5, 7
+                                           0x00, 0xff, 0xff, 0xff};                         // zero, then ones
+    bool rule = true;
+    for (unsigned sel = 0; sel < 16U; ++sel)
+        rule = rule && rl::byte_select_model(hi, lo, sel * 0x01010101U) == expected[sel] * 0x01010101U &&
+               rl::byte_select(hi, lo, sel << 16U) == ((std::uint32_t{expected[sel]} << 16U) | 0x11001111U);
+    check(rule && rl::byte_select_model(hi, lo, 0xff800e0dU) == 0xffffffffU, "byte select: 8 bytes, 4 sign fills, zero, ones");
+
+    bool exact = true;
+    for (unsigned signs = 0; exact && signs < 0x10000U; ++signs) {  // every sign pattern of the sixteen entries
+        std::array<std::uint8_t, 16> value{};
+        for (unsigned i = 0; i < 16U; ++i)
+            value[i] = static_cast<std::uint8_t>((rng() & 0x7fU) | (((signs >> i) & 1U) << 7U));
+        const auto book = rl::codebook16(value);
+        std::uint32_t nibbles = static_cast<std::uint32_t>(rng()) & 0x0f0f0f0fU;
+        for (unsigned n = 0; exact && n < 16U; ++n) {
+            nibbles = (nibbles & 0xffffff00U) | n;
+            const std::uint32_t got = rl::codebook16_select(book, nibbles);
+            for (unsigned j = 0; j < 4U; ++j) exact = exact && ((got >> (8U * j)) & 255U) == value[(nibbles >> (8U * j)) & 15U];
+        }
+    }
+    check(exact, "16-entry codebook: two selects and one XOR return every entry, any signs");
+    constexpr auto fixed = rl::lut4_table(rl::Lut4Header{rl::kVersion, 0, rl::kDefaultLut4Table});
+    static_assert(rl::codebook16_value(fixed.level, 0U) == 7U && rl::codebook16_value(fixed.level, 15U) == 0x81U,
+                  "the device table is a constant expression");
+}
+
+// lut6 decode8 against the level table: every (nibble, high bits) pattern in every element slot, and random words.
+void decode_words6(std::mt19937& rng) {
+    for (unsigned variant = 0; variant < 3U; ++variant) {
+        rl::Lut6Header header;
+        for (unsigned i = 0; i < 32U; ++i)
+            header.table[i] = static_cast<std::int8_t>(variant == 0U ? 3 + 4 * static_cast<int>(i) : variant == 1U ? 1 + static_cast<int>(i) : 96 + static_cast<int>(i));
+        check(*header.invalid() == '\0', "lut6 test table valid");
+        const auto table = rl::lut6_table(header);
+        bool ok = true;
+        for (std::uint64_t n = 0; ok && n < 0x20000U; ++n) {
+            std::uint32_t w = static_cast<std::uint32_t>(rng()), high = static_cast<std::uint32_t>(rng()) & 0xffffU;
+            if (n < 64U * 8U) {  // code n / 8 in slot n % 8, the other slots random
+                const unsigned slot = static_cast<unsigned>(n % 8U), code = static_cast<unsigned>(n / 8U);
+                w = (w & ~(15U << (4U * slot))) | ((code & 15U) << (4U * slot));
+                high = (high & ~(3U << (2U * slot))) | ((code >> 4U) << (2U * slot));
+            }
+            const auto levels = rl::decode8(w, high, table);
+            for (unsigned j = 0; ok && j < 8U; ++j) {
+                const std::uint32_t plane = j % 2U == 0U ? levels.even : levels.odd;
+                const unsigned code = ((w >> (4U * j)) & 15U) | (((high >> (2U * j)) & 3U) << 4U);
+                ok = static_cast<int>(static_cast<std::int8_t>(plane >> (8U * (j / 2U)))) == header.level(code);
+            }
+        }
+        check(ok, "lut6 decode8 = signed table level of every 6-bit code");
+    }
+    // The tile accessor: word `lane` and its half-word, against Storage::code.
+    rl::Lut6Header header;
+    for (unsigned i = 0; i < 32U; ++i) header.table[i] = static_cast<std::int8_t>(2 + 3 * static_cast<int>(i));
+    std::uint8_t tile[rl::Lut6Storage::tile_bytes];
+    for (auto& b : tile) b = static_cast<std::uint8_t>(rng());
+    const auto load = [](const std::uint8_t* q) {
+        return std::uint32_t{q[0]} | (std::uint32_t{q[1]} << 8U) | (std::uint32_t{q[2]} << 16U) | (std::uint32_t{q[3]} << 24U);
+    };
+    bool ok = true;
+    for (unsigned lane = 0; lane < 32U; ++lane) {
+        const auto levels = rl::decode_tile_word(tile, lane, rl::lut6_table(header), load);
+        for (unsigned j = 0; j < 8U; ++j) {
+            const std::uint32_t plane = j % 2U == 0U ? levels.even : levels.odd;
+            ok = ok && static_cast<int>(static_cast<std::int8_t>(plane >> (8U * (j / 2U)))) == header.level(rl::Lut6Storage::code(tile, lane * 8U + j));
+        }
+    }
+    check(ok, "lut6 tile word decode = stored codes");
 }
 
 void activation_pack(std::mt19937& rng) {
@@ -208,12 +284,12 @@ void activation_pack(std::mt19937& rng) {
 }
 
 // The lane schedule (M = 1 .. 4) and the tensor schedule (M = 5 .. 64) are the same bits.
-void schedule_identity(std::mt19937& rng) {
+template <unsigned Bits> void schedule_identity(std::mt19937& rng) {
     for (const std::size_t k : {std::size_t{512}, std::size_t{2048}}) {
         constexpr std::size_t n = 37, m = 16;
         const auto w = rotated_weights(n, k, rng, true);
-        const auto header = calib::fit_table<4>(w.data(), n, k);
-        const auto image = calib::quantise<4>(w.data(), n, k, header);
+        const auto header = calib::fit_table<Bits>(w.data(), n, k);
+        const auto image = calib::quantise<Bits>(w.data(), n, k, header);
         std::normal_distribution<float> nd(0.0F, 1.5F);
         std::vector<float> x(m * k);
         for (auto& v : x) v = nd(rng);
@@ -257,12 +333,12 @@ void schedule_identity(std::mt19937& rng) {
         }
         check(fp16, "FP16 table evaluation tracks the coded weights");
     }
-    const auto lut = rl::fp16_lut(ramp_header<4>());
-    bool ok = true;
+    const auto lut = rl::fp16_lut(ramp_header<Bits>());
+    bool ok = lut.size() == (16U << Bits);
     for (unsigned t = 0; t < 16U; ++t)
-        for (unsigned code = 0; code < 16U; ++code) {
-            const float exact = static_cast<float>(ramp_header<4>().level(code)) * rl::tier_value(t);
-            ok = ok && std::fabs(strix::weight::ieee_half::decode(lut[(t << 4U) | code]) - exact) <= std::fabs(exact) * 0x1p-11F;
+        for (unsigned code = 0; code < (1U << Bits); ++code) {
+            const float exact = static_cast<float>(ramp_header<Bits>().level(code)) * rl::tier_value(t);
+            ok = ok && std::fabs(strix::weight::ieee_half::decode(lut[(t << Bits) | code]) - exact) <= std::fabs(exact) * 0x1p-11F;
         }
     check(ok, "FP16 table entries are the rounded level x tier");
 }
@@ -506,8 +582,11 @@ int main() {
     storage_round_trip<4>(rng);
     storage_round_trip<6>(rng);
     decode_words(rng);
+    codebooks(rng);
+    decode_words6(rng);
     activation_pack(rng);
-    schedule_identity(rng);
+    schedule_identity<4>(rng);
+    schedule_identity<6>(rng);
     error_against_uniform(rng);
     inverse_identity(rng);
     coder_monotone(rng);

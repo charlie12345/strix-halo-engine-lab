@@ -1,12 +1,15 @@
 #pragma once
-// HIP bodies of rot-lut4-g32-v1 (strix/weight/formats/rot_lut_g32.hpp): one weight image, three evaluations, and the
-// input pack that feeds them. 32-lane waves throughout.
+// HIP bodies of rot-lut4-g32-v1 and rot-lut6-g32-v1 (strix/weight/formats/rot_lut_g32.hpp): one weight image, three
+// evaluations, and the input pack that feeds them. 32-lane waves throughout; Bits = 4 or 6 is a template argument of
+// the same bodies (the two widths differ only in the word decode and in the size of the FP16 table).
 //
 //   pack_a8          the hoisted input pack: every 256-block of every input row is rotated once (iu4r-h256-v1) and
 //                    coded as signed A8 with one FP32 scale (core::iu4r::stage_row_block, the existing shared body).
 //                    Both integer evaluations read this image; nothing rotates inside an output loop.
-//   rows_valu<M>     M = 1 .. 4 input rows. One wave per output: lane l decodes word l of the tile (8 levels, two byte
-//                    selects) and takes two signed 4-byte dots per input row; xor shuffles make the eight K32 sums.
+//   rows_valu<M>     M = 1 .. 4 input rows. One wave per output: lane l decodes word l of the tile into eight signed
+//                    level bytes (lut4: the nibble is the selector of a 16-entry signed codebook, four byte selects and
+//                    no sign step; lut6: two magnitude codebooks, a byte-mask pick and an in-byte sign) and takes two
+//                    signed 4-byte dots per input row; xor shuffles make the eight K32 sums.
 //   tile_iu8         M = 5 .. 64. One wave per 16 x 16 output tile: the same words decoded into the B operand of the
 //                    signed 8-bit 16 x 16 x 16 tensor step, two steps per K32 group. Elements keep the even / odd byte
 //                    order of the A8 image inside a K8 word on both operands (an integer sum has no order).
@@ -15,9 +18,15 @@
 //   (tests/hip_rot_lut_g32_parity_tests.hip; the host statement is reference_dot_lanes == reference_tile16).
 //
 //   pack_f16         rotated input rows as FP16 (RNE), for the FP16 evaluation.
-//   tile_f16         large M: weights are read from the 256-entry (tier, code) FP16 table, copied once into LDS
-//                    (512 B), so the K loop holds no scale arithmetic; the row scale multiplies the FP32 sum once.
-//                    Its own numerical identity (FP16 operands), not bit-equal to the integer evaluations.
+//   tile_f16<Waves>  large M. A workgroup of 1, 2, 4 or 8 waves covers 16 outputs x 16 * Waves input rows. Per
+//                    256-block the group decodes the 16 x 16 weight fragments (16 outputs x 16 K16 steps, 16 FP16
+//                    values each) once from the (tier, code) FP16 table held in LDS (512 B lut4, 2 KB lut6) into an
+//                    LDS stage that every wave then reads as its B operand: one decode serves all the input tiles of
+//                    the group and the K loop holds no table lookup and no scale arithmetic. Two stages alternate, so
+//                    one barrier per block separates the writers of a stage from its readers. Every output element
+//                    is acc = wmma(a, b, acc) over ascending K16 steps whatever Waves is (bitwise the one-wave
+//                    result); the row scale multiplies the FP32 sum once. Its own numerical identity (FP16
+//                    operands), not bit-equal to the integer evaluations.
 //
 // These are operand bodies and no-model kernels (fixture and bench). A model path binds them as an operand trait of
 // its existing shared family (dense rows, grouped MoE, head), it does not launch these kernels as a second family.
@@ -33,15 +42,14 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace strix::core::rot_lut4 {
+namespace strix::core::rot_lut_g32 {
 
 namespace fmt = weight::rot_lut;
-using Storage = fmt::Lut4Storage;
 using Float8 = float __attribute__((ext_vector_type(8)));
 using Half16 = _Float16 __attribute__((ext_vector_type(16)));
 using Bits16x16 = std::uint16_t __attribute__((ext_vector_type(16)));
 
-inline constexpr unsigned kMaxRowsValu = 4U, kMaxRowsInteger = 64U;
+inline constexpr unsigned kMaxRowsValu = 4U, kMaxRowsInteger = 64U, kMaxWavesF16 = 8U;
 
 // Input pack (A8): codes[row * width / 8 + block * 32 + lane], scales[row * width / 256 + block].
 struct PackA8Args {
@@ -57,10 +65,11 @@ struct PackF16Args {
     unsigned rows, width;
 };
 // Integer evaluations. out[input * outputs + output].
+template <unsigned Bits>
 struct IntegerArgs {
     const std::uint8_t* tiles;                 // outputs rows of width / 256 tiles (4-byte aligned)
     const float* row_scale;                    // outputs
-    fmt::Lut4Table table;
+    fmt::DeviceTable<Bits> table;              // weight::rot_lut::device_table(header)
     const iu4r_a8::ActivationWords* codes;     // PackA8Args::codes
     const float* scales;                       // PackA8Args::scales
     float* out;
@@ -70,7 +79,7 @@ struct IntegerArgs {
 struct F16Args {
     const std::uint8_t* tiles;
     const float* row_scale;
-    const std::uint16_t* lut;                  // weight::rot_lut::fp16_lut, 256 entries
+    const std::uint16_t* lut;                  // weight::rot_lut::fp16_lut(header), 16 << Bits entries
     const std::uint16_t* input;                // PackF16Args::output
     float* out;
     unsigned outputs, inputs, width;
@@ -81,6 +90,9 @@ __device__ __forceinline__ std::uint32_t load_word(const std::uint8_t* p) {
     __builtin_memcpy(&w, p, sizeof(w));
     return w;
 }
+struct LoadWord {
+    __device__ __forceinline__ std::uint32_t operator()(const std::uint8_t* p) const { return load_word(p); }
+};
 
 __global__ __launch_bounds__(32) void pack_a8(PackA8Args p) {
     const unsigned row = blockIdx.y;
@@ -102,20 +114,21 @@ __global__ __launch_bounds__(32) void pack_f16(PackF16Args p) {
 }
 
 // M = 1 .. 4: grid = outputs, one wave each.
-template <unsigned M>
-__global__ __launch_bounds__(32) void rows_valu(IntegerArgs p) {
+template <unsigned Bits, unsigned M>
+__global__ __launch_bounds__(32) void rows_valu(IntegerArgs<Bits> p) {
     static_assert(M >= 1U && M <= kMaxRowsValu);
+    using S = fmt::Storage<Bits>;
     const unsigned lane = threadIdx.x, output = blockIdx.x;
     const unsigned blocks = p.width / fmt::kTile;
-    const std::uint8_t* row = p.tiles + static_cast<std::size_t>(output) * Storage::row_bytes(p.width);
+    const std::uint8_t* row = p.tiles + static_cast<std::size_t>(output) * S::row_bytes(p.width);
     const float row_scale = p.row_scale[output];
     float acc[M];
 #pragma unroll
     for (unsigned m = 0; m < M; ++m) acc[m] = 0.0F;
     for (unsigned block = 0; block < blocks; ++block) {
-        const std::uint8_t* tile = row + static_cast<std::size_t>(block) * Storage::tile_bytes;
-        const fmt::LevelWords levels = fmt::decode8(load_word(tile + lane * 4U), p.table);
-        const std::uint32_t tiers = load_word(tile + Storage::tier_offset);
+        const std::uint8_t* tile = row + static_cast<std::size_t>(block) * S::tile_bytes;
+        const fmt::LevelWords levels = fmt::decode_tile_word(tile, lane, p.table, LoadWord{});
+        const std::uint32_t tiers = load_word(tile + S::tier_offset);
 #pragma unroll
         for (unsigned m = 0; m < M; ++m) {
             const auto a = p.codes[static_cast<std::size_t>(m) * (p.width / 8U) + block * 32U + lane];
@@ -138,20 +151,22 @@ __global__ __launch_bounds__(32) void rows_valu(IntegerArgs p) {
 
 // M = 5 .. 64: grid = (outputs / 16, inputs / 16), rounded up, one wave each. Lane l carries output n0 + l % 16 (B) and
 // input m0 + l % 16 (A); element e of its accumulator is input m0 + l / 16 + 2 e.
-__global__ __launch_bounds__(32) void tile_iu8(IntegerArgs p) {
+template <unsigned Bits>
+__global__ __launch_bounds__(32) void tile_iu8(IntegerArgs<Bits> p) {
+    using S = fmt::Storage<Bits>;
     const unsigned lane = threadIdx.x, lane_column = lane % 16U, lane_row = lane / 16U;
     const unsigned output = blockIdx.x * 16U + lane_column, input = blockIdx.y * 16U + lane_column;
     const unsigned first_input = blockIdx.y * 16U + lane_row;
     const unsigned blocks = p.width / fmt::kTile;
     const bool has_output = output < p.outputs, has_input = input < p.inputs;
-    const std::uint8_t* row = p.tiles + static_cast<std::size_t>(has_output ? output : 0U) * Storage::row_bytes(p.width);
+    const std::uint8_t* row = p.tiles + static_cast<std::size_t>(has_output ? output : 0U) * S::row_bytes(p.width);
     const auto* codes = p.codes + static_cast<std::size_t>(has_input ? input : 0U) * (p.width / 8U);
     const float row_scale = p.row_scale[has_output ? output : 0U];
     const std::uint32_t keep_output = has_output ? ~0U : 0U, keep_input = has_input ? ~0U : 0U;
     Float8 acc{};
     for (unsigned block = 0; block < blocks; ++block) {
-        const std::uint8_t* tile = row + static_cast<std::size_t>(block) * Storage::tile_bytes;
-        const std::uint32_t tiers = load_word(tile + Storage::tier_offset);
+        const std::uint8_t* tile = row + static_cast<std::size_t>(block) * S::tile_bytes;
+        const std::uint32_t tiers = load_word(tile + S::tier_offset);
         Float8 tile_sum{};
         for (unsigned g = 0; g < fmt::kGroups; ++g) {
             iu8_wmma::Accumulator sum{};
@@ -159,8 +174,8 @@ __global__ __launch_bounds__(32) void tile_iu8(IntegerArgs p) {
             for (unsigned step = 0; step < 2U; ++step) {
                 const unsigned word = 4U * g + 2U * step;  // two K8 words per K16 step
                 // Rows outside the matrix read row 0 (always present) and are masked to zero: no branch in the K loop.
-                const fmt::LevelWords w0 = fmt::decode8(load_word(tile + word * 4U), p.table);
-                const fmt::LevelWords w1 = fmt::decode8(load_word(tile + word * 4U + 4U), p.table);
+                const fmt::LevelWords w0 = fmt::decode_tile_word(tile, word, p.table, LoadWord{});
+                const fmt::LevelWords w1 = fmt::decode_tile_word(tile, word + 1U, p.table, LoadWord{});
                 const auto a0 = codes[block * 32U + word], a1 = codes[block * 32U + word + 1U];
                 const iu8_wmma::Fragment b{__builtin_bit_cast(int, w0.even & keep_output), __builtin_bit_cast(int, w0.odd & keep_output),
                                            __builtin_bit_cast(int, w1.even & keep_output), __builtin_bit_cast(int, w1.odd & keep_output)};
@@ -187,33 +202,71 @@ __global__ __launch_bounds__(32) void tile_iu8(IntegerArgs p) {
     }
 }
 
-// Large M: grid as tile_iu8. Operand elements are in ascending K.
-__global__ __launch_bounds__(32) void tile_f16(F16Args p) {
-    __shared__ std::uint16_t lut[256];
-    const unsigned lane = threadIdx.x, lane_column = lane % 16U, lane_row = lane / 16U;
+// The B fragment of one output and one K16 step of a tile: 16 FP16 values in ascending K, each one table read at
+// tier << Bits | code. lut is the table in LDS.
+template <unsigned Bits>
+__device__ __forceinline__ Bits16x16 f16_fragment(const std::uint8_t* tile, unsigned step, const std::uint16_t* lut) {
+    using S = fmt::Storage<Bits>;
+    const std::uint32_t base = ((load_word(tile + S::tier_offset) >> (4U * (step / 2U))) & 15U) << Bits;
+    const std::uint32_t w0 = load_word(tile + step * 8U), w1 = load_word(tile + step * 8U + 4U);
+    std::uint32_t high = 0U;  // lut6: half-words 2 step and 2 step + 1 of the high plane
+    if constexpr (Bits == 6U) high = load_word(tile + S::low_bytes + step * 4U);
+    Bits16x16 b;
 #pragma unroll
-    for (unsigned j = 0; j < 8U; ++j) lut[lane * 8U + j] = p.lut[lane * 8U + j];
+    for (unsigned j = 0; j < 8U; ++j) {
+        b[j] = lut[base | ((w0 >> (4U * j)) & 15U) | (((high >> (2U * j)) & 3U) << 4U)];
+        b[8U + j] = lut[base | ((w1 >> (4U * j)) & 15U) | (((high >> (16U + 2U * j)) & 3U) << 4U)];
+    }
+    return b;
+}
+
+// Large M: grid = (outputs / 16, inputs / (16 Waves)), rounded up, Waves waves each. Wave v of a group carries the
+// input tile blockIdx.y * Waves + v; lanes and accumulator elements as in tile_iu8, operand elements in ascending K.
+template <unsigned Bits, unsigned Waves>
+__global__ __launch_bounds__(32 * Waves) void tile_f16(F16Args p) {
+    static_assert(Waves == 1U || Waves == 2U || Waves == 4U || Waves == 8U);
+    using S = fmt::Storage<Bits>;
+    constexpr unsigned kThreads = 32U * Waves, kEntries = fmt::kTiers << Bits, kFragments = 256U;  // 16 outputs x 16 steps
+    __shared__ std::uint16_t lut[kEntries];
+    __shared__ Bits16x16 stage[2][kFragments];  // [block parity][step * 16 + output column]
+    const unsigned thread = threadIdx.x, lane = thread % 32U, wave = thread / 32U;
+    const unsigned lane_column = lane % 16U, lane_row = lane / 16U;
+#pragma unroll
+    for (unsigned i = 0; i < kEntries / kThreads; ++i) lut[i * kThreads + thread] = p.lut[i * kThreads + thread];
     __syncthreads();
-    const unsigned output = blockIdx.x * 16U + lane_column, input = blockIdx.y * 16U + lane_column;
-    const unsigned first_input = blockIdx.y * 16U + lane_row;
+    const unsigned input_tile = blockIdx.y * Waves + wave;
+    const unsigned output = blockIdx.x * 16U + lane_column, input = input_tile * 16U + lane_column;
+    const unsigned first_input = input_tile * 16U + lane_row;
     const bool has_output = output < p.outputs, has_input = input < p.inputs;
-    const std::uint8_t* row = p.tiles + static_cast<std::size_t>(has_output ? output : 0U) * Storage::row_bytes(p.width);
+    // Rows outside the matrix read row 0 (always present); their sums are never stored.
     const std::uint16_t* x = p.input + static_cast<std::size_t>(has_input ? input : 0U) * p.width;
+    const unsigned blocks = p.width / fmt::kTile;
     Float8 acc{};
-    for (unsigned k16 = 0; k16 < p.width / 16U; ++k16) {
-        const std::uint8_t* tile = row + static_cast<std::size_t>(k16 / 16U) * Storage::tile_bytes;
-        const unsigned step = k16 % 16U;
-        // Rows outside the matrix read row 0 (always present); their sums are never stored.
-        const std::uint32_t tier = (load_word(tile + Storage::tier_offset) >> (4U * (step / 2U))) & 15U;
-        const std::uint32_t w0 = load_word(tile + step * 8U), w1 = load_word(tile + step * 8U + 4U);
-        Bits16x16 b, a;
+    for (unsigned block = 0; block < blocks; ++block) {
+        Bits16x16* fragments = stage[block % 2U];
+        // Decode: fragment f = step * 16 + column, kFragments / kThreads per thread. The readers of this stage (two
+        // blocks ago) all passed the barrier of the previous block, so it is free to overwrite.
+        const auto decode = [&](unsigned i) {
+            const unsigned f = i * kThreads + thread, row = blockIdx.x * 16U + f % 16U;
+            const std::uint8_t* tile = p.tiles + static_cast<std::size_t>(row < p.outputs ? row : 0U) * S::row_bytes(p.width) +
+                                       static_cast<std::size_t>(block) * S::tile_bytes;
+            fragments[f] = f16_fragment<Bits>(tile, f / 16U, lut);
+        };
+        if constexpr (kFragments / kThreads <= 2U) {
 #pragma unroll
-        for (unsigned j = 0; j < 8U; ++j) {
-            b[j] = lut[(tier << 4U) | ((w0 >> (4U * j)) & 15U)];
-            b[8U + j] = lut[(tier << 4U) | ((w1 >> (4U * j)) & 15U)];
+            for (unsigned i = 0; i < kFragments / kThreads; ++i) decode(i);
+        } else {  // 4 or 8 fragments per thread: a rolled loop keeps the registers of one fragment
+#pragma nounroll
+            for (unsigned i = 0; i < kFragments / kThreads; ++i) decode(i);
         }
-        __builtin_memcpy(&a, x + static_cast<std::size_t>(k16) * 16U, sizeof(a));
-        acc = STRIX_HIP_WMMA_F16(__builtin_bit_cast(Half16, a), __builtin_bit_cast(Half16, b), acc);
+        __syncthreads();
+        const std::uint16_t* block_input = x + static_cast<std::size_t>(block) * fmt::kTile;
+#pragma unroll 4
+        for (unsigned step = 0; step < 16U; ++step) {
+            Bits16x16 a;
+            __builtin_memcpy(&a, block_input + step * 16U, sizeof(a));
+            acc = STRIX_HIP_WMMA_F16(__builtin_bit_cast(Half16, a), __builtin_bit_cast(Half16, fragments[step * 16U + lane_column]), acc);
+        }
     }
     if (!has_output) return;
     const float row_scale = p.row_scale[output];
@@ -239,31 +292,50 @@ inline hipError_t launch_pack_f16(const PackF16Args& p, hipStream_t stream) {
     return hipGetLastError();
 }
 // The lane schedule for exactly p.inputs = 1 .. 4 rows.
-inline hipError_t launch_rows_valu(const IntegerArgs& p, hipStream_t stream) {
+template <unsigned Bits>
+inline hipError_t launch_rows_valu(const IntegerArgs<Bits>& p, hipStream_t stream) {
     if (!shape_admitted(p.outputs, p.inputs, p.width) || p.inputs > kMaxRowsValu) return hipErrorInvalidValue;
     switch (p.inputs) {
-    case 1U: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<1U>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
-    case 2U: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<2U>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
-    case 3U: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<3U>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
-    default: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<4U>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
+    case 1U: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<Bits, 1U>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
+    case 2U: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<Bits, 2U>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
+    case 3U: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<Bits, 3U>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
+    default: STRIX_HIP_LAUNCH_GGL(Wave32, (rows_valu<Bits, 4U>), dim3(p.outputs), dim3(32U), 0U, stream, p); break;
     }
     return hipGetLastError();
 }
 // The tensor schedule for any number of rows (the fixture also runs it at M = 1 .. 4 against the lane schedule).
-inline hipError_t launch_tile_iu8(const IntegerArgs& p, hipStream_t stream) {
+template <unsigned Bits>
+inline hipError_t launch_tile_iu8(const IntegerArgs<Bits>& p, hipStream_t stream) {
     if (!shape_admitted(p.outputs, p.inputs, p.width)) return hipErrorInvalidValue;
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, tile_iu8, dim3((p.outputs + 15U) / 16U, (p.inputs + 15U) / 16U), dim3(32U), 0U, stream, p);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, tile_iu8<Bits>, dim3((p.outputs + 15U) / 16U, (p.inputs + 15U) / 16U), dim3(32U), 0U, stream, p);
     return hipGetLastError();
 }
 // M = 1 .. 4 -> rows_valu, 5 .. 64 -> tile_iu8: one identity, the schedule follows the row count.
-inline hipError_t launch_integer(const IntegerArgs& p, hipStream_t stream) {
+template <unsigned Bits>
+inline hipError_t launch_integer(const IntegerArgs<Bits>& p, hipStream_t stream) {
     if (p.inputs > kMaxRowsInteger) return hipErrorInvalidValue;
     return p.inputs <= kMaxRowsValu ? launch_rows_valu(p, stream) : launch_tile_iu8(p, stream);
 }
-inline hipError_t launch_tile_f16(const F16Args& p, hipStream_t stream) {
+
+// Waves of a tile_f16 group for a row count: the smallest of 1, 2, 4, 8 that holds every input tile, 8 beyond that.
+constexpr unsigned f16_waves(unsigned inputs) noexcept {
+    const unsigned tiles = (inputs + 15U) / 16U;
+    return tiles <= 1U ? 1U : tiles <= 2U ? 2U : tiles <= 4U ? 4U : kMaxWavesF16;
+}
+// waves = 0 chooses f16_waves(p.inputs); the result does not depend on it.
+template <unsigned Bits>
+inline hipError_t launch_tile_f16(const F16Args& p, hipStream_t stream, unsigned waves = 0U) {
     if (!shape_admitted(p.outputs, p.inputs, p.width)) return hipErrorInvalidValue;
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, tile_f16, dim3((p.outputs + 15U) / 16U, (p.inputs + 15U) / 16U), dim3(32U), 0U, stream, p);
+    if (waves == 0U) waves = f16_waves(p.inputs);
+    const dim3 grid((p.outputs + 15U) / 16U, (p.inputs + 16U * waves - 1U) / (16U * waves));
+    switch (waves) {
+    case 1U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (tile_f16<Bits, 1U>), grid, dim3(32U), 0U, stream, p); break;
+    case 2U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (tile_f16<Bits, 2U>), grid, dim3(64U), 0U, stream, p); break;
+    case 4U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (tile_f16<Bits, 4U>), grid, dim3(128U), 0U, stream, p); break;
+    case 8U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (tile_f16<Bits, 8U>), grid, dim3(256U), 0U, stream, p); break;
+    default: return hipErrorInvalidValue;
+    }
     return hipGetLastError();
 }
 
-}  // namespace strix::core::rot_lut4
+}  // namespace strix::core::rot_lut_g32

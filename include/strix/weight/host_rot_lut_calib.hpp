@@ -20,8 +20,12 @@
 //                             H~ scaled to a unit mean diagonal. Any bank (gate, up or down) feeds it its own inputs.
 //   iso_var_factor            the row-scale correction (w^T H w / q^T H q)^(alpha / 2) restoring the output variance
 //                             of a coded row (the vocabulary head).
+//   stream_routed_bank        the same moments for a bank too large to hold at once: expert windows sized from a byte
+//                             budget, the calibration rows replayed once per window, one shrunk matrix alive at a time.
 // Without moments the coder runs with H' = I (nearest level, refit of scales and tiers under the plain squared error).
-// The result never depends on the thread count.
+// The result never depends on the thread count nor on the instruction set: the element-wise loops (axpy forms) run as
+// separate multiply and add on 2, 4 or 8 doubles at a time, every reduction keeps its sequential order, and no
+// multiply-add is fused. STRIX_ROT_LUT_CALIB_SCALAR selects the plain loops instead of the dispatched ones.
 #include "core/iu4_gptq.hpp"
 #include "strix/weight/formats/rot_lut_g32.hpp"
 #include "strix/weight/host_lowbit_gptq.hpp"
@@ -50,15 +54,82 @@ constexpr double cone_tau(std::size_t k) noexcept { return k >= 2048U ? 512.0 : 
 // ---------------------------------------------------------------------------------------------------------------------
 // Moments.
 
+namespace detail {
+
+// y[j] += a * x[j], j < n: a separate multiply and add per element (never fused), so any vector width gives the same
+// bits; x and y must not overlap. GNU-compatible compilers build the loop with the vectoriser on and contraction off
+// (at -O2 the cheap cost model would otherwise leave an out-of-line loop of unknown trip count scalar), and on x86-64
+// ELF with ifunc also for AVX2 and AVX-512F, the CPU picking the widest at load.
+#if !defined(STRIX_ROT_LUT_CALIB_SCALAR) && defined(__GNUC__)
+#if defined(__x86_64__) && defined(__linux__) && defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && defined(__has_attribute)
+#if __has_attribute(target_clones)
+#define STRIX_ROT_LUT_CALIB_CLONES 1
+#endif
+#endif
+#if defined(STRIX_ROT_LUT_CALIB_CLONES) && defined(__clang__)
+#define STRIX_ROT_LUT_CALIB_KERNEL __attribute__((target_clones("avx512f", "avx2", "default")))  // never inlined
+#elif defined(STRIX_ROT_LUT_CALIB_CLONES)
+#define STRIX_ROT_LUT_CALIB_KERNEL     __attribute__((noinline, target_clones("avx512f", "avx2", "default"), optimize("O3", "fp-contract=off")))
+#elif defined(__clang__)
+#define STRIX_ROT_LUT_CALIB_KERNEL __attribute__((noinline))
+#else
+#define STRIX_ROT_LUT_CALIB_KERNEL __attribute__((noinline, optimize("O3", "fp-contract=off")))
+#endif
+STRIX_ROT_LUT_CALIB_KERNEL inline void axpy(double a, const double* __restrict x, double* __restrict y, std::size_t n) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    for (std::size_t j = 0; j < n; ++j) y[j] += a * x[j];
+}
+#undef STRIX_ROT_LUT_CALIB_KERNEL
+#ifdef STRIX_ROT_LUT_CALIB_CLONES
+inline constexpr const char* kKernelVariant = "target_clones(avx512f,avx2,default)";
+#else
+inline constexpr const char* kKernelVariant = "vectorised";
+#endif
+#else
+inline void axpy(double a, const double* x, double* y, std::size_t n) noexcept {
+    for (std::size_t j = 0; j < n; ++j) y[j] += a * x[j];
+}
+inline constexpr const char* kKernelVariant = "scalar";
+#endif
+
+// Row i of a lower triangle starts at tri(i) in the packed layout and at i * k in the full one.
+constexpr std::size_t tri(std::size_t i) noexcept { return i * (i + 1U) / 2U; }
+
+// h += weight * x x^T over the lower triangle; row(i) is the start of row i of h, xd the row converted to double.
+template <class RowStart>
+inline void accumulate_lower(const double* xd, std::size_t k, double weight, double* h, const RowStart& row) noexcept {
+    for (std::size_t i = 0; i < k; ++i) {
+        const double a = weight * xd[i];
+        if (a == 0.0) continue;
+        axpy(a, xd, h + row(i), i + 1U);
+    }
+}
+
+inline void widen(const float* x, std::size_t k, std::vector<double>& xd) {
+    xd.resize(k);
+    for (std::size_t j = 0; j < k; ++j) xd[j] = static_cast<double>(x[j]);
+}
+
+}  // namespace detail
+
+// Name of the element-wise kernel build in use: "scalar", "vectorised" (one build) or the dispatched clones.
+[[nodiscard]] constexpr const char* kernel_variant() noexcept { return detail::kKernelVariant; }
+
 // h += weight * x x^T (lower triangle, k x k row-major).
 inline void accumulate_weighted(const float* x, std::size_t k, double weight, std::vector<double>& h) {
     if (h.size() != k * k) h.assign(k * k, 0.0);
-    for (std::size_t i = 0; i < k; ++i) {
-        const double a = weight * static_cast<double>(x[i]);
-        if (a == 0.0) continue;
-        double* hi = h.data() + i * k;
-        for (std::size_t j = 0; j <= i; ++j) hi[j] += a * static_cast<double>(x[j]);
-    }
+    std::vector<double> xd;
+    detail::widen(x, k, xd);
+    detail::accumulate_lower(xd.data(), k, weight, h.data(), [k](std::size_t i) { return i * k; });
+}
+// The same into a packed lower triangle (k (k + 1) / 2 entries, row i at i (i + 1) / 2); identical sums per entry.
+inline void accumulate_weighted_packed(const float* x, std::size_t k, double weight, std::vector<double>& h) {
+    if (h.size() != detail::tri(k)) h.assign(detail::tri(k), 0.0);
+    std::vector<double> xd;
+    detail::widen(x, k, xd);
+    detail::accumulate_lower(xd.data(), k, weight, h.data(), [](std::size_t i) { return detail::tri(i); });
 }
 
 // Weight of a final hidden row for the vocabulary head: 1 - sum p^2 over the output distribution.
@@ -130,7 +201,7 @@ inline Factor verified_inverse_factor(std::vector<double> h, std::size_t k, doub
         for (std::size_t q = p; q < k; ++q) {
             const double a = f.u[p * k + q];
             const double* hq = f.h.data() + q * k;
-            for (std::size_t j = 0; j < k; ++j) tp[j] += a * hq[j];
+            detail::axpy(a, hq, tp, k);
         }
     });
     parallel_for(k, threads, [&](std::size_t i) {
@@ -138,7 +209,7 @@ inline Factor verified_inverse_factor(std::vector<double> h, std::size_t k, doub
         for (std::size_t p = 0; p <= i; ++p) {
             const double a = f.u[p * k + i];
             const double* tp = t.data() + p * k;
-            for (std::size_t j = 0; j < k; ++j) row[j] += a * tp[j];
+            detail::axpy(a, tp, row.data(), k);
         }
         row[i] -= 1.0;
         double m = 0.0;
@@ -152,60 +223,177 @@ inline Factor verified_inverse_factor(std::vector<double> h, std::size_t k, doub
     return f;
 }
 
-// Per-expert squared-gate moments of one routed bank with shrinkage towards the bank's pooled moments.
+// Per-expert squared-gate moments of one routed bank with shrinkage towards the bank's pooled moments. Raw and pooled
+// moments are packed lower triangles allocated on the first row (an expert that gets none holds nothing). Only the
+// experts of the current window [first, first + count) are kept; the default window is the whole bank.
 class RoutedConeMoments {
 public:
-    RoutedConeMoments(std::size_t experts, std::size_t k) : k_(k), raw_(experts), count_(experts, 0U) {
+    RoutedConeMoments(std::size_t experts, std::size_t k) : RoutedConeMoments(experts, k, 0U, experts) {}
+    RoutedConeMoments(std::size_t experts, std::size_t k, std::size_t first, std::size_t count) : k_(k), experts_(experts) {
         if (experts == 0U || k == 0U) throw std::invalid_argument("rot-lut calib: empty routed bank");
+        set_window(first, count);
     }
-    [[nodiscard]] std::size_t experts() const noexcept { return raw_.size(); }
+    [[nodiscard]] std::size_t experts() const noexcept { return experts_; }
     [[nodiscard]] std::size_t width() const noexcept { return k_; }
-    [[nodiscard]] std::uint64_t rows(std::size_t expert) const { return count_.at(expert); }
+    [[nodiscard]] std::size_t window_first() const noexcept { return first_; }
+    [[nodiscard]] std::size_t window_count() const noexcept { return raw_.size(); }
+    // Rows routed to `expert` inside the current window; 0 for an expert outside it.
+    [[nodiscard]] std::uint64_t rows(std::size_t expert) const {
+        if (expert >= experts_) throw std::out_of_range("rot-lut calib: expert");
+        return in_window(expert) ? count_[expert - first_] : 0U;
+    }
     [[nodiscard]] std::uint64_t pooled_rows() const noexcept { return pooled_rows_; }
+    [[nodiscard]] bool pooled_sealed() const noexcept { return sealed_; }
 
-    // One input row of the bank, whoever it was routed to (the pool every expert borrows from).
+    // Moves the window: frees every raw matrix, zeroes the row counts and seals the pooled moments (the first window
+    // sees the whole row stream once; replays for later windows must not count the pool again).
+    void set_window(std::size_t first, std::size_t count) {
+        if (count == 0U || first > experts_ || count > experts_ - first) throw std::invalid_argument("rot-lut calib: expert window");
+        if (!raw_.empty()) sealed_ = true;
+        first_ = first;
+        raw_.assign(count, {});
+        count_.assign(count, 0U);
+        released_.assign(count, 0U);
+    }
+    // One input row of the bank, whoever it was routed to (the pool every expert borrows from). Ignored once sealed.
     void add_pooled(const float* x) {
-        accumulate_weighted(x, k_, 1.0, pooled_);
+        if (sealed_) return;
+        accumulate_weighted_packed(x, k_, 1.0, pooled_);
         ++pooled_rows_;
     }
-    // One row routed to `expert` with router weight `gate`: gate^2 x x^T.
+    // One row routed to `expert` with router weight `gate`: gate^2 x x^T. An expert outside the window gets nothing: no
+    // count, no storage. An expert index beyond the bank throws.
     void add_routed(std::size_t expert, double gate, const float* x) {
-        accumulate_weighted(x, k_, gate * gate, raw_.at(expert));
-        ++count_[expert];
+        if (expert >= experts_) throw std::out_of_range("rot-lut calib: expert");
+        if (!in_window(expert)) return;
+        const std::size_t slot = expert - first_;
+        if (released_[slot]) throw std::logic_error("rot-lut calib: expert already released");
+        accumulate_weighted_packed(x, k_, gate * gate, raw_[slot]);
+        ++count_[slot];
     }
-    // Shrunk, damped moments of one expert: full, symmetric, unit mean diagonal before the damp term.
+    // Frees the raw moments of a coded expert; shrunk(expert) throws afterwards.
+    void release(std::size_t expert) {
+        require_window(expert);
+        std::vector<double>().swap(raw_[expert - first_]);
+        released_[expert - first_] = 1U;
+    }
+    // Shrunk, damped moments of one expert in the window: full, symmetric, unit mean diagonal before the damp term.
     [[nodiscard]] std::vector<double> shrunk(std::size_t expert, double tau, double damp = kDefaultDamp) const {
+        require_window(expert);
+        if (released_[expert - first_]) throw std::logic_error("rot-lut calib: expert already released");
         if (pooled_rows_ == 0U) throw std::runtime_error("rot-lut calib: routed bank without pooled rows");
         if (!(tau >= 0.0) || !(damp >= 0.0)) throw std::invalid_argument("rot-lut calib: tau and damp must be >= 0");
         const auto mean_diagonal = [this](const std::vector<double>& h) {
             double sum = 0.0;
-            for (std::size_t i = 0; i < k_; ++i) sum += h[i * k_ + i];
+            for (std::size_t i = 0; i < k_; ++i) sum += h[detail::tri(i) + i];
             return sum / static_cast<double>(k_);
         };
         const double pool_mean = mean_diagonal(pooled_);
         if (!(pool_mean > 0.0)) throw std::runtime_error("rot-lut calib: routed bank pooled moments are zero");
-        const auto& raw = raw_.at(expert);
+        const auto& raw = raw_[expert - first_];
         const double raw_mean = raw.empty() ? 0.0 : mean_diagonal(raw);
-        const double n = raw_mean > 0.0 ? static_cast<double>(count_[expert]) : 0.0;
+        const double n = raw_mean > 0.0 ? static_cast<double>(count_[expert - first_]) : 0.0;
         const double own = n + tau > 0.0 ? n / (n + tau) : 0.0;
         const double a = raw_mean > 0.0 ? own / raw_mean : 0.0, b = (1.0 - own) / pool_mean;
         std::vector<double> h(k_ * k_);
-        for (std::size_t i = 0; i < k_; ++i)
+        for (std::size_t i = 0; i < k_; ++i) {
+            const std::size_t at = detail::tri(i);
             for (std::size_t j = 0; j <= i; ++j) {
-                const double v = (a != 0.0 ? a * raw[i * k_ + j] : 0.0) + b * pooled_[i * k_ + j];
+                const double v = (a != 0.0 ? a * raw[at + j] : 0.0) + b * pooled_[at + j];
                 h[i * k_ + j] = h[j * k_ + i] = v;
             }
+        }
         for (std::size_t i = 0; i < k_; ++i) h[i * k_ + i] += damp;
         return h;
     }
 
 private:
-    std::size_t k_;
-    std::vector<std::vector<double>> raw_;
+    [[nodiscard]] bool in_window(std::size_t expert) const noexcept { return expert >= first_ && expert - first_ < raw_.size(); }
+    void require_window(std::size_t expert) const {
+        if (!in_window(expert)) throw std::out_of_range("rot-lut calib: expert outside the window");
+    }
+
+    std::size_t k_, experts_, first_ = 0;
+    std::vector<std::vector<double>> raw_;  // packed lower triangles of the window, empty until a row arrives
     std::vector<std::uint64_t> count_;
-    std::vector<double> pooled_;
+    std::vector<std::uint8_t> released_;
+    std::vector<double> pooled_;  // packed
     std::uint64_t pooled_rows_ = 0;
+    bool sealed_ = false;
 };
+
+// Memory plan of a windowed bank calibration, in bytes of the matrices it holds: the pooled moments, `window` raw
+// matrices (all packed), the full k x k matrix shrunk() returns and one widened input row. The all-at-once layout of the
+// previous version held `experts` full matrices plus a full pooled one: 256 experts at K = 2048 is 8.6 GB.
+struct BankWindowPlan {
+    std::size_t window = 0;        // experts per pass; 0 when the budget cannot hold the pool and one expert
+    std::size_t passes = 0;        // ceil(experts / window)
+    std::uint64_t peak_bytes = 0;  // accounted peak for that window
+};
+constexpr std::uint64_t packed_moment_bytes(std::size_t k) noexcept {
+    return static_cast<std::uint64_t>(k) * (static_cast<std::uint64_t>(k) + 1U) / 2U * sizeof(double);
+}
+constexpr std::uint64_t whole_bank_bytes(std::size_t experts, std::size_t k) noexcept {
+    return (static_cast<std::uint64_t>(experts) + 1U) * static_cast<std::uint64_t>(k) * k * sizeof(double);
+}
+// Bytes held besides the window: pooled moments, the full matrix shrunk() returns, one widened row.
+constexpr std::uint64_t bank_fixed_bytes(std::size_t k) noexcept {
+    return packed_moment_bytes(k) + static_cast<std::uint64_t>(k) * k * sizeof(double) + k * sizeof(double);
+}
+// Smallest budget that holds the pool and one expert.
+constexpr std::uint64_t min_bank_budget(std::size_t k) noexcept { return bank_fixed_bytes(k) + packed_moment_bytes(k); }
+constexpr BankWindowPlan plan_bank_window(std::size_t experts, std::size_t k, std::uint64_t budget_bytes) noexcept {
+    const std::uint64_t packed = packed_moment_bytes(k), fixed = bank_fixed_bytes(k);
+    if (experts == 0U || k == 0U || budget_bytes < min_bank_budget(k)) return {};
+    const std::uint64_t fit = (budget_bytes - fixed) / packed;
+    const std::size_t window = fit >= experts ? experts : static_cast<std::size_t>(fit);
+    return {window, (experts + window - 1U) / window, fixed + window * packed};
+}
+
+// What stream_routed_bank did: passes over the row stream, experts per pass, accounted peak bytes (plan_bank_window).
+struct BankStreamStats {
+    std::size_t passes = 0, window = 0;
+    std::uint64_t peak_bytes = 0;
+};
+
+// Receives the calibration rows of one pass.
+class BankRowSink {
+public:
+    explicit BankRowSink(RoutedConeMoments& bank) noexcept : bank_(bank) {}
+    void pooled(const float* x) { bank_.add_pooled(x); }
+    void routed(std::size_t expert, double gate, const float* x) { bank_.add_routed(expert, gate, x); }
+
+private:
+    RoutedConeMoments& bank_;
+};
+
+// Calibrates a routed bank in bounded memory. replay(sink) pushes the whole calibration row stream (sink.pooled(x),
+// sink.routed(expert, gate, x)) in the same order every time it is called; it is called once per window, ceil(experts /
+// window) times. consume(expert, std::vector<double>&& shrunk) is called once per expert in ascending order with the
+// matrix RoutedConeMoments::shrunk returns, which is bit-identical to the all-at-once object's. Throws when the budget
+// cannot hold the pool and one expert.
+template <class Replay, class Consume>
+inline BankStreamStats stream_routed_bank(std::size_t experts, std::size_t k, std::uint64_t budget_bytes, Replay&& replay,
+                                          Consume&& consume, double tau, double damp = kDefaultDamp) {
+    if (experts == 0U || k == 0U) throw std::invalid_argument("rot-lut calib: empty routed bank");
+    const BankWindowPlan plan = plan_bank_window(experts, k, budget_bytes);
+    if (plan.window == 0U)
+        throw std::invalid_argument("rot-lut calib: budget of " + std::to_string(budget_bytes) +
+                                    " bytes cannot hold the pooled moments and one expert (" + std::to_string(min_bank_budget(k)) +
+                                    " needed)");
+    RoutedConeMoments bank(experts, k, 0U, plan.window);
+    for (std::size_t first = 0; first < experts; first += plan.window) {
+        const std::size_t count = std::min(plan.window, experts - first);
+        if (first != 0U) bank.set_window(first, count);
+        BankRowSink sink(bank);
+        replay(sink);
+        for (std::size_t e = first; e < first + count; ++e) {
+            consume(e, bank.shrunk(e, tau, damp));
+            bank.release(e);
+        }
+    }
+    return {plan.passes, plan.window, plan.peak_bytes};
+}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Levels.
@@ -379,11 +567,10 @@ private:
     [[nodiscard]] double sigma(std::size_t group) const noexcept {
         return static_cast<double>(scale_) * static_cast<double>(tier_value(tier_[group]));
     }
-    // y += a * H[i] (a row of the symmetric moments).
+    // y += a * H[i] (a row of the symmetric moments), element-wise.
     void axpy_row(double a, std::size_t i, std::vector<double>& y) const noexcept {
         if (factor_) {
-            const double* row = factor_->h.data() + i * k_;
-            for (std::size_t j = 0; j < k_; ++j) y[j] += a * row[j];
+            axpy(a, factor_->h.data() + i * k_, y.data(), k_);
         } else {
             y[i] += a * weight(i);
         }
@@ -417,7 +604,7 @@ private:
             if (!feedback) continue;
             const double* ui = factor_->u.data() + i * k_;
             const double err = (work_[i] - s * levels_.value[index_[i]]) / ui[i];
-            for (std::size_t j = i + 1U; j < k_; ++j) work_[j] -= err * ui[j];
+            axpy(-err, ui + i + 1U, work_.data() + i + 1U, k_ - i - 1U);  // y - e x is y + (-e) x in IEEE
         }
     }
     // error_ = q - w and g_ = H error_ for the current codes, tiers and scale.
@@ -453,7 +640,7 @@ private:
         if (!(next > 0.0F) || !std::isfinite(next)) return;
         const double delta = (n * n - s * s) * c - 2.0 * (n - s) * b;
         if (!(delta < 0.0)) return;
-        for (std::size_t j = 0; j < k_; ++j) g_[j] += (n - s) * ha_[j];
+        axpy(n - s, ha_.data(), g_.data(), k_);
         energy_ += delta;
         scale_ = next;
     }
@@ -484,7 +671,7 @@ private:
             }
             if (tier == tier_[g]) continue;
             const double step = s * (static_cast<double>(tier_value(tier)) - current);
-            for (std::size_t j = 0; j < k_; ++j) g_[j] += step * ha_[j];
+            axpy(step, ha_.data(), g_.data(), k_);
             energy_ += best - cost(current);
             tier_[g] = tier;
         }

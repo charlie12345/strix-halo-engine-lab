@@ -5,11 +5,13 @@
 //   - every wire format: rank 0 and rank 1 hold the same sum bit for bit, on the device join's reference
 //     (exchange_peer_sum) and on the progress thread's fold (fold_rows), and both equal a scalar oracle that widens with
 //     the format's decode and adds once. f32 leaves the partial's bytes untouched and is the plain FP32 sum.
+//   - a subnormal-scale group decodes to the two-rounding word on every path (a recorded contraction witness).
 //   - a split-producer chunk frame with a block-aligned head carries, per scale group, the values of the unsplit
 //     message, and folds into the chunk-major layout its consumers index.
 #include "xport/row_fold.hpp"
 #include "xport/split_frame.hpp"
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -306,6 +308,42 @@ void fold_lengths() {
     }
 }
 
+// A subnormal-scale group decodes in units of 2^-149 with a multiply and then a subtract (round_positive). A fused
+// multiply-subtract rounds once and gives a different word for about one (code, scale) pair in eight; this vector is
+// one of them. The codec, the host reference and the CPU fold must all give the two-rounding word, whatever the
+// translation unit's contraction setting (block_partials.hpp keeps contraction off in the codec bodies).
+void subnormal_scale_witness() {
+    constexpr std::uint32_t scale = 0x000108d5U, code = 124U, plain = 0x00010294U, fused = 0x00010293U;
+    // The vector discriminates: the single-rounding form really gives the other word.
+    const float ratio = static_cast<float>(code) / static_cast<float>(bp::kMaxCode<8>);
+    const float mag = ratio * static_cast<float>(scale);
+    const auto whole = static_cast<std::uint32_t>(mag);
+    expect(whole + (std::fma(ratio, static_cast<float>(scale), -static_cast<float>(whole)) >= 0.5F) == fused,
+           "subnormal witness: the fused form differs");
+    expect(bits(bp::decode<8>(code, scale)) == plain, "subnormal witness: decode<8>");
+    expect(bits(bp::decode<8>((0U - code) & 0xffU, scale)) == (plain | 0x80000000U), "subnormal witness: decode<8> negative");
+
+    // The same word through the format's widening and the row fold: rank 0 holds the code at every position, rank 1
+    // all zero codes at the same scale, so the sum is the decoded word itself.
+    const Format f = Format::i8b64;
+    const std::size_t bytes = x::exchange_payload_bytes(f, 1, bp::kValues);
+    std::vector<std::byte> w0(bytes), w1(bytes);
+    bp::write_word<4>(w0.data(), scale);
+    bp::write_word<4>(w1.data(), scale);
+    for (std::size_t i = bp::kScaleBytes; i < bytes; ++i) w0[i] = static_cast<std::byte>(code);
+    std::vector<float> widened(bp::kValues);
+    x::widen_exchange(f, w0, widened);
+    std::vector<float> out(bp::kValues);
+    x::fold_rows(x::row_fold_for(f), out.data(), w0.data(), w1.data(), x::RowFoldShape{bp::kValues, 0});
+    std::vector<float> joined(bp::kValues);
+    x::exchange_peer_sum(f, w0, w1, joined);
+    for (std::size_t i = 0; i < bp::kValues; ++i) {
+        expect(bits(widened[i]) == plain, "subnormal witness: widen_exchange " + std::to_string(i));
+        expect(bits(out[i]) == plain, "subnormal witness: fold_rows " + std::to_string(i));
+        expect(bits(joined[i]) == plain, "subnormal witness: exchange_peer_sum " + std::to_string(i));
+    }
+}
+
 // Block-aligned split heads and the policy that asks for them.
 void aligned_heads() {
     static_assert(x::kSplitBlock == bp::kValues);
@@ -467,6 +505,7 @@ int main() {
         half_words();
         rank_parity();
         fold_lengths();
+        subnormal_scale_witness();
         aligned_heads();
         split_frames();
         requests();

@@ -948,7 +948,8 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
             prefill_option_bit(PrefillOption::index_proj_wmma) | prefill_option_bit(PrefillOption::gdn_fp16_chunk) |
             prefill_option_bit(PrefillOption::index_score_wmma) | prefill_option_bit(PrefillOption::qsa_attend_tr8) |
             prefill_option_bit(PrefillOption::ple_rows_f16) | prefill_option_bit(PrefillOption::gdn_gates_f16) |
-            prefill_option_bit(PrefillOption::prompt_packet) | (result.prefill_option_mask & kPrefillGdnChunkRev3);
+            prefill_option_bit(PrefillOption::prompt_packet) | prefill_option_bit(PrefillOption::qsa_threshold) |
+            (result.prefill_option_mask & kPrefillGdnChunkRev3);
         result.options.prefill_disabled |= excluded;
         result.prefill_option_mask = normalize_prefill_options(result.prefill_option_mask & ~excluded);
         // all-on record: these FAST prefill options are not run on the MTP route

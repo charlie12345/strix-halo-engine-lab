@@ -780,10 +780,12 @@ void prefill_candidate_pending_admission() {
             for (const auto& id : row->identity) {
                 if (id.value.empty() || id.value == row->off || id.value == row->builtin) continue;
                 if (info.name == "gdn_fp16_chunk" && id.value == "4" && name != pr::Name::turbo) continue;  // TURBO-only
+                if (info.name == "qsa_threshold" && name != pr::Name::turbo) continue;  // TURBO-only
                 const bool pending = strix::profile::explicit_admission(*row, name, id.value,
                     pr::cell_admitted(*row, name, cli.product_profile_inputs)) == strix::profile::ExplicitAdmission::needs_pending;
                 Env env{{std::string(info.env), std::string(id.value)}};
                 if (info.name == "gdn_gates_f16") env["STRIX_QPF2K_GDN_FP16_CHUNK"] = "1";  // the gates need the chunk
+                if (info.name == "qsa_threshold") env["STRIX_PREFILL_INDEX_SCORE_WMMA"] = "1";  // needs the panel scorer
                 for (const auto* entry : {&cli, &server}) {
                     bool refused = false;
                     try { (void)dc::initialize_prefill_config({*entry, env}); }

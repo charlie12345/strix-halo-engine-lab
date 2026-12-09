@@ -232,8 +232,8 @@ __device__ __forceinline__ void index_score_wmma_panel(
                 auto& state = states[r];
                 const bool keep = b < views.blocks[r] &&
                     threshold_plan::keep(score, radix3::order_key(score), cutoff[r - r0]);
-                const unsigned half = lane & 16U;
-                const unsigned votes = static_cast<unsigned>(__ballot(keep)) & (0xffffU << half);
+                const unsigned lane_half = lane & 16U;
+                const unsigned votes = static_cast<unsigned>(__ballot(keep)) & (0xffffU << lane_half);
                 if (votes) {
                     const unsigned leader = static_cast<unsigned>(__ffs(static_cast<int>(votes))) - 1U;
                     unsigned start = 0U;

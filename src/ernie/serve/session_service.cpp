@@ -237,6 +237,7 @@ Options parse_options(std::span<const std::string> arguments) {
     }
     if (o.world != 1U && (o.session_cache_mb != 0U || o.session_cli))
         throw std::invalid_argument("--session-cache-mb and the session CLI need --world 1");
+    pair::resolve_prefill_iu4(o.pair);
     if (o.session_cache_mb != 0U && o.pair.approximate_prefill())
         throw std::invalid_argument("--session-cache-mb requires exact KV rows");
     if (o.session_cli) {
@@ -249,11 +250,6 @@ Options parse_options(std::span<const std::string> arguments) {
     }
     namespace kvf = session::kv_forms;
     o.kv = kvf::resolve(kvf::Engine::ernie, kvf::Backend::hip, o.pair.product.profile, kv_request);
-    const char* iu4 = envcfg::text("STRIX_ERNIE_PREFILL_IU4_LAYER");
-    o.pair.prefill_iu4 = prefill_iu4_layers(o.pair.product.profile, moe_core::expert_gemm::override_from_env(),
-                                            iu4 != nullptr ? iu4 : "");
-    if (o.pair.prefill_iu4.any() && !o.pair.expert_pack.empty())
-        throw std::invalid_argument("the W4A4 routed prefill (STRIX_MOE_EXPERT_GEMM=w4a4) requires checkpoint experts without a sidecar");
     return o;
 }
 
@@ -267,6 +263,7 @@ sv::Json effective_config(const Options& options) {
     values.set("world", sv::Json(std::uint64_t{options.world}));
     values.set("session_cache_mb", sv::Json(std::uint64_t{options.session_cache_mb}));
     values.set("prefix_cache", sv::Json(options.world == 1U && options.prefix_reuse && !options.pair.approximate_prefill()));
+    values.set("prefill_program", sv::Json(std::to_string(pair::prompt_program(options.pair))));
     if (options.pair.prefill_iu4.any()) {
         values.set("prefill_iu4_layers", entry(sv::Json(std::uint64_t{options.pair.prefill_iu4.gate_up}), "env"));
         values.set("prefill_iu4_down_layers", entry(sv::Json(std::uint64_t{options.pair.prefill_iu4.down}), "env"));

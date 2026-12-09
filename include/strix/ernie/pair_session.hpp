@@ -132,7 +132,7 @@ struct Settings {
     PrefillIu4 prefill_iu4;                  // STRIX_MOE_EXPERT_GEMM=w4a4 (fast/turbo): routed layers on the grouped W4A4 prefill, by the a4 policy
     profile::Resolution product;
 
-    [[nodiscard]] bool approximate_prefill() const noexcept { return decoded_tile || prompt_e4m3_f16; }
+    [[nodiscard]] bool approximate_prefill() const noexcept { return decoded_tile || prompt_e4m3_f16 || prefill_iu4.any(); }
     std::uint32_t window = kDefaultWindow;   // --prefill-window N: prompt window rows (the lead's choice, sent to rank 1)
     // --window-costs R:MS[,R:MS...]: measured half-window (one stage, one window) ms per window width on this deployment;
     // when given, each prompt takes layers::two_stage_window_rows over them (prompt_window), else `window`.
@@ -189,9 +189,22 @@ inline void resolve_profile(std::vector<std::string>& args, Settings& settings, 
     static_assert(kDefaultWindow == 2048U && kVerifyRows == 8U);  // ERNIE profile builtin values
 }
 
+// Call after consuming pair options so inspection and execution validate the same expert storage.
+inline void resolve_prefill_iu4(Settings& settings) {
+    const char* layer = envcfg::text("STRIX_ERNIE_PREFILL_IU4_LAYER");
+    settings.prefill_iu4 = prefill_iu4_layers(settings.product.profile, moe_core::expert_gemm::override_from_env(),
+                                             layer != nullptr ? layer : "");
+    if (settings.prefill_iu4.any() && !settings.expert_pack.empty())
+        throw std::invalid_argument("the W4A4 routed prefill (STRIX_MOE_EXPERT_GEMM=w4a4) requires checkpoint experts without a sidecar");
+}
+
 [[nodiscard]] inline std::string profile_json(const Settings& settings) {
     auto json = settings.product.json();
     json.pop_back();
+    if (settings.prefill_iu4.any()) {
+        json += ",\"prefill_iu4_layers\":" + std::to_string(settings.prefill_iu4.gate_up);
+        json += ",\"prefill_iu4_down_layers\":" + std::to_string(settings.prefill_iu4.down);
+    }
     json += settings.expert_pack.empty() ? R"(,"expert_storage":"checkpoint"})" :
                                            R"(,"expert_storage":"sp2-explicit","expert_pack_qualification":"pending"})";
     return json;
@@ -273,16 +286,21 @@ using ::strix::pair::RankOptions;
 using ::strix::pair::rank_layout_name;
 using ::strix::pair::resolve_rank_layout;
 
-// The prompt program word of this rank (pair::prompt_program_word): the declared identity of the explicit E4M3
-// projection value when it is on, else 0 (the incumbent, also with decoded_tile, which TP declines on its own).
-// CLI ranks agree it in the layout hello, the HTTP layer pair in agree_cohort.
+// CLI ranks agree the explicit E4M3 and W4A4 arithmetic in the layout hello. The HTTP layer pair
+// uses the same word in agree_cohort. Legacy decoded_tile admission stays with the layout resolver.
 [[nodiscard]] inline std::uint64_t prompt_program(const Settings& settings) {
-    if (!settings.prompt_e4m3_f16) return 0U;
-    const auto* entry = settings.product.find("prompt_e4m3_f16");
-    if (entry != nullptr && entry->lever != nullptr)
-        for (const auto& declared : entry->lever->identity)
-            if (declared.value == "1") return ::strix::pair::prompt_program_word(declared.identity);
-    throw std::logic_error("prompt_e4m3_f16 has no declared identity");
+    std::string identity;
+    if (settings.prompt_e4m3_f16) {
+        const auto* entry = settings.product.find("prompt_e4m3_f16");
+        if (entry != nullptr && entry->lever != nullptr)
+            for (const auto& declared : entry->lever->identity)
+                if (declared.value == "1") identity = declared.identity;
+        if (identity.empty()) throw std::logic_error("prompt_e4m3_f16 has no declared identity");
+    }
+    if (settings.prefill_iu4.any())
+        identity += "+w4a4-r128-g32-v1:" + std::to_string(settings.prefill_iu4.gate_up) +
+                    ":" + std::to_string(settings.prefill_iu4.down);
+    return identity.empty() ? 0U : ::strix::pair::prompt_program_word(identity);
 }
 
 template <class Link>

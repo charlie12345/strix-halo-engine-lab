@@ -341,12 +341,18 @@ __device__ __forceinline__ void down_chains(const unsigned char* row_weights,con
     };
     Phase x[2];
     load(0U,x[0]);
+    // With an even phase count `phase+1 < Phases` is provable, the guard folds away and the scheduler overlaps
+    // a third phase buffer (Width 512: 227/240 VGPRs against 161/187, and the CI toolchain spills). An opaque
+    // count keeps the guards as block boundaries, as odd counts already have them; loads, WMMAs and the
+    // accumulation order are unchanged, so the bits are too. Odd counts keep their code.
+    unsigned phases=Phases;
+    if constexpr(Phases%2U==0U) asm volatile("" : "+s"(phases));
 #pragma unroll 1
-    for(unsigned phase=0;phase<Phases;phase+=2U) {
-        if(phase+1U<Phases)load(phase+1U,x[1]);
+    for(unsigned phase=0;phase<phases;phase+=2U) {
+        if(phase+1U<phases)load(phase+1U,x[1]);
         step(phase,x[0]);
-        if(phase+1U<Phases) {
-            if(phase+2U<Phases)load(phase+2U,x[0]);
+        if(phase+1U<phases) {
+            if(phase+2U<phases)load(phase+2U,x[0]);
             step(phase+1U,x[1]);
         }
     }

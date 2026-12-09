@@ -17,6 +17,7 @@
 #include "strix/weight/decoder.hpp"
 
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <span>
@@ -117,10 +118,14 @@ struct Row {
 
 // The contract defect of one row against the engine's lever table; empty when the row conforms.
 [[nodiscard]] constexpr std::string_view audit(const Row& row, std::span<const profile::Lever> table) noexcept {
-    const profile::Lever* lever = nullptr;
-    for (const auto& candidate : table)
-        if (candidate.name == row.lever) lever = &candidate;
-    if (lever == nullptr) return "iu4: the row names no lever of the engine table";
+    // An index, not a pointer compared with null: GCC with -fsanitize=undefined cannot fold that comparison in a
+    // constant expression (the static_assert audits of the engine tables).
+    std::size_t at = table.size();
+    for (std::size_t i = 0; i < table.size(); ++i)
+        if (table[i].name == row.lever) at = i;
+    if (at == table.size()) return "iu4: the row names no lever of the engine table";
+    const profile::Lever& found = table[at];
+    const profile::Lever* const lever = &found;
     if (row.on_value.empty() || profile::declared_identity(lever->identity, row.on_value).empty())
         return "iu4: the lever declares no identity for its IU4 value";
     if (lever->builtin == row.on_value || lever->off == row.on_value)

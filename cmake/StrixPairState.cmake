@@ -25,6 +25,17 @@ endif()
 add_test(NAME strix-pair-prefill-decode-tests COMMAND strix-pair-prefill-decode-tests)
 set_tests_properties(strix-pair-prefill-decode-tests PROPERTIES LABELS "cpu" TIMEOUT 30)
 
+# The same hand-off as a state machine: layer-ordered frames, landing lease, cancellation, lost acknowledgement.
+add_executable(strix-pair-disaggregate-tests ${CMAKE_CURRENT_LIST_DIR}/../tests/pair_disaggregate_tests.cpp)
+target_include_directories(strix-pair-disaggregate-tests PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../include)
+target_compile_features(strix-pair-disaggregate-tests PRIVATE cxx_std_20)
+target_link_libraries(strix-pair-disaggregate-tests PRIVATE Threads::Threads)
+if(COMMAND strix_target_warnings)
+    strix_target_warnings(strix-pair-disaggregate-tests)
+endif()
+add_test(NAME strix-pair-disaggregate-tests COMMAND strix-pair-disaggregate-tests)
+set_tests_properties(strix-pair-disaggregate-tests PROPERTIES LABELS "cpu" TIMEOUT 60)
+
 # Pin actual serialized traffic, separately from the declaration's tensor capacity estimates.
 add_executable(pair_state_serialized_tests
     ${CMAKE_CURRENT_LIST_DIR}/../tests/pair_state_serialized_tests.cpp

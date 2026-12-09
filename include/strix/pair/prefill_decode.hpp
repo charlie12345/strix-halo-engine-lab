@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <concepts>
 #include <cstddef>
@@ -40,7 +41,15 @@ struct Frame {
     std::uint64_t frontier;
     std::size_t bytes = 0;
     std::vector<Range> ranges;
+    // Last model layer whose state this frame carries: the frame can be saved once its window has run through it.
+    std::uint32_t ready_layer = 0;
 };
+
+// Order of the ranges inside one window.
+//   pieces: every layer of a piece, then the next piece (the incumbent schedule and wire identity);
+//   layers: every piece of a layer, then the next layer, so a frame is complete as soon as its last layer has run
+//           the window and its bytes travel while the later layers still compute.
+enum class Order : std::uint8_t { pieces, layers };
 
 class Plan {
 public:
@@ -50,7 +59,7 @@ public:
     // `continuation_bytes` is the native entry to the first decode step (e.g. the prompt logits).
     Plan(const state::Family& family, std::span<const std::uint64_t> frontiers,
          std::span<const std::size_t> append_only, std::size_t continuation_bytes,
-         std::size_t frame_bytes = seam_piece_bytes) {
+         std::size_t frame_bytes = seam_piece_bytes, Order order = Order::pieces) : order_(order) {
         constexpr std::size_t max_plan_entries = 1U << 20U;
         if (family.world != 1U || family.name.empty() || family.pieces.empty() || family.pieces.size() > max_plan_entries ||
             frontiers.empty() || frontiers.size() > max_plan_entries || frame_bytes == 0U || frame_bytes > seam_piece_bytes ||
@@ -70,6 +79,7 @@ public:
                 std::uint64_t{p.layers - 1U} * p.layer_stride + p.layer0 > std::numeric_limits<std::uint32_t>::max() ||
                 state::stored_rows(p, frontiers.back()) > std::numeric_limits<std::uint64_t>::max() / p.bytes)
                 throw std::invalid_argument("prefill/decode: invalid state piece geometry");
+            layers_ = std::max(layers_, std::uint64_t{p.layers - 1U} * p.layer_stride + p.layer0 + 1U);
         }
 
         std::uint64_t previous = 0;
@@ -78,32 +88,43 @@ public:
             if (frontier <= previous) throw std::invalid_argument("prefill/decode: windows must be increasing");
             windows_.push_back(frontier);
             window_first_.push_back(frames_.size());
+            // One span per (piece, layer) of this window, in the incumbent piece order.
+            struct Span { std::size_t piece; std::uint32_t layer; std::uint64_t begin, bytes; };
+            std::vector<Span> spans;
             for (std::size_t i = 0; i < family.pieces.size(); ++i) {
                 const auto& p = family.pieces[i];
                 if (!early[i] && frontier != frontiers.back()) continue;
                 const auto begin = early[i] ? state::stored_rows(p, previous) * p.bytes : 0U;
                 const auto bytes = state::piece_bytes(p, early[i] ? previous : 0U, frontier);
                 if (bytes == 0U) continue;
-                for (std::uint32_t layer = 0; layer < p.layers; ++layer) {
-                    std::uint64_t remaining = bytes;
-                    for (auto offset = begin; remaining != 0U;) {
-                        if (++entries > max_plan_entries)
-                            throw std::invalid_argument("prefill/decode: oversized frame directory");
-                        if (frames_.size() == window_first_.back() || frames_.back().bytes == frame_bytes)
-                            frames_.push_back({frontier, 0, {}});
-                        auto& frame = frames_.back();
-                        const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, frame_bytes - frame.bytes));
-                        frame.ranges.push_back({i, p.layer0 + layer * p.layer_stride, offset, length});
-                        frame.bytes += length;
-                        remaining -= length;
-                        offset += length;
-                    }
+                if (p.layers > max_plan_entries - std::min<std::size_t>(spans.size(), max_plan_entries))
+                    throw std::invalid_argument("prefill/decode: oversized frame directory");
+                for (std::uint32_t layer = 0; layer < p.layers; ++layer)
+                    spans.push_back({i, p.layer0 + layer * p.layer_stride, begin, bytes});
+            }
+            if (order == Order::layers)
+                std::ranges::stable_sort(spans, {}, [](const Span& span) { return span.layer; });
+            for (const auto& span : spans) {
+                std::uint64_t remaining = span.bytes;
+                for (auto offset = span.begin; remaining != 0U;) {
+                    if (++entries > max_plan_entries)
+                        throw std::invalid_argument("prefill/decode: oversized frame directory");
+                    if (frames_.size() == window_first_.back() || frames_.back().bytes == frame_bytes)
+                        frames_.push_back({frontier, 0, {}});
+                    auto& frame = frames_.back();
+                    const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, frame_bytes - frame.bytes));
+                    frame.ranges.push_back({span.piece, span.layer, offset, length});
+                    frame.ready_layer = std::max(frame.ready_layer, span.layer);
+                    frame.bytes += length;
+                    remaining -= length;
+                    offset += length;
                 }
             }
             previous = frontier;
         }
         if (frames_.empty()) throw std::invalid_argument("prefill/decode: empty native state");
-        frames_.push_back({frontiers.back(), continuation_bytes, {}});
+        // The continuation follows the whole final window.
+        frames_.push_back({frontiers.back(), continuation_bytes, {}, static_cast<std::uint32_t>(layers_ - 1U)});
         window_first_.push_back(frames_.size());
 
         // Same-build wire identity of the complete schedule, including the semantic piece labels.
@@ -122,14 +143,21 @@ public:
             words(frame.bytes, frame.ranges.size());
             for (const auto& r : frame.ranges) words(r.piece, r.layer, r.offset, r.bytes);
         }
+        // The piece order keeps the hash it always had; another order is part of the identity.
+        if (order != Order::pieces) words(order);
     }
 
     [[nodiscard]] std::span<const std::uint64_t> windows() const { return windows_; }
     [[nodiscard]] std::span<const Frame> frames() const { return frames_; }
     [[nodiscard]] std::size_t first_frame(std::size_t window) const { return window_first_.at(window); }
     [[nodiscard]] std::uint64_t hash() const { return hash_; }
+    [[nodiscard]] Order order() const { return order_; }
+    // One past the last model layer that carries state: the bound a window runs to.
+    [[nodiscard]] std::uint64_t layers() const { return layers_; }
 
 private:
+    Order order_;
+    std::uint64_t layers_ = 0;
     std::vector<std::uint64_t> windows_;
     std::vector<std::size_t> window_first_;
     std::vector<Frame> frames_;
@@ -145,8 +173,11 @@ struct Budget {
 
 // Window compute times exclude staging and wire waits. Uses the same two-slot and delayed-ACK ordering as Pipe.
 // This prices only transport. Supply a loaded-link calibration and measure D2H/H2D, checksum and queueing separately.
+// layer_overlap: the producer saves each frame as soon as its window has run through the frame's last layer (send()
+// with a layer-granular advance), with the window's compute spread evenly over the layers; false prices every frame
+// of a window after the whole window.
 [[nodiscard]] inline Budget budget(const Plan& plan, const dist::LinkCost& link, std::span<const double> window_us,
-                                   bool landing_vote = false) {
+                                   bool landing_vote = false, bool layer_overlap = false) {
     if (!link.valid() || link.us_per_byte == 0.0 || window_us.size() != plan.windows().size())
         throw std::invalid_argument("prefill/decode: measured link and window times are required");
     constexpr std::uint64_t overhead = sizeof(PipeHeader) + 2U * sizeof(std::uint32_t) + 2U * sizeof(std::uint64_t);
@@ -159,8 +190,15 @@ struct Budget {
         const auto elapsed = window_us[win];
         if (!std::isfinite(elapsed) || elapsed < 0.0) throw std::invalid_argument("prefill/decode: invalid window time");
         compute += elapsed;
-        producer += elapsed;
+        if (!layer_overlap) producer += elapsed;
+        double run = 0.0;   // share of this window already computed (layer overlap)
         for (std::size_t i = plan.first_frame(win); i < plan.first_frame(win + 1U); ++i) {
+            if (layer_overlap) {
+                const double through = static_cast<double>(std::uint64_t{plan.frames()[i].ready_layer} + 1U) /
+                                       static_cast<double>(plan.layers());
+                producer += elapsed * (through - run);
+                run = through;
+            }
             if (i >= 2U) producer = std::max(producer, wire);
             const auto payload = plan.frames()[i].bytes;
             const double cost = link.exchange_us(payload + overhead) + 4.0 * link.latency_us;
@@ -168,6 +206,7 @@ struct Budget {
             result.payload_bytes += payload;
             result.wire_us += cost;
         }
+        if (layer_overlap) producer += elapsed * (1.0 - run);
     }
     result.extra_us = wire - compute;
     result.wire_requests_per_s = 1e6 / result.wire_us;
@@ -183,8 +222,37 @@ struct Request {
     std::optional<std::uint64_t> lookahead_rows{};
 };
 
-enum class TransferResult { committed, retry };
+enum class TransferResult { committed, retry, cancelled };
 using ReserveLanding = std::function<std::shared_ptr<void>(std::uint64_t)>;
+
+// Where one side of a transfer stands. Forward only:
+//   idle -> agreed -> [reserved] -> streaming -> final_window -> continuation -> committed
+// and from any state before committed: retry (landing refused, nothing sent), cancelled or failed.
+enum class Stage : std::uint8_t {
+    idle, agreed, reserved, streaming, final_window, continuation, committed, retry, cancelled, failed
+};
+[[nodiscard]] constexpr bool terminal(Stage stage) noexcept { return stage >= Stage::committed; }
+
+// Written by send() / receive(), readable from any thread (a scheduler's status, a test).
+struct Progress {
+    std::atomic<Stage> stage{Stage::idle};
+    std::atomic<std::uint64_t> windows{0};   // producer: windows completed
+    std::atomic<std::uint64_t> frames{0};    // frames handed to (producer) or taken from (decoder) the pipe
+    std::atomic<std::uint64_t> bytes{0};     // their payload
+    // Decoder: the request was published and the final acknowledgement did not complete. The request is visible
+    // here; the producer cannot know and must deduplicate by Request::id.
+    std::atomic<bool> ack_uncertain{false};
+};
+
+// Cancellation and observation of one side. `cancelled` is polled before every window and frame up to the
+// continuation; once it answers true the side aborts the link and returns TransferResult::cancelled: nothing is
+// published and a landing lease is released. To interrupt a wait on the peer, set the flag and abort the transport:
+// the failed wait then reports cancelled, not an error. The peer of a cancelled side fails (its call throws) and
+// never publishes either. After the continuation the outcome is the commit's.
+struct Control {
+    std::function<bool()> cancelled{};
+    Progress* progress = nullptr;
+};
 
 namespace detail {
 inline constexpr std::uint64_t version = 1;
@@ -228,6 +296,21 @@ inline PipeHeader header(const Plan& plan, std::uint64_t sequence) {
     return h;
 }
 
+inline void enter(const Control& control, Stage stage) noexcept {
+    if (control.progress) control.progress->stage.store(stage, std::memory_order_release);
+}
+inline bool stop_requested(const Control& control) { return control.cancelled && control.cancelled(); }
+inline void count_frame(const Control& control, std::size_t bytes) noexcept {
+    if (!control.progress) return;
+    control.progress->frames.fetch_add(1U, std::memory_order_relaxed);
+    control.progress->bytes.fetch_add(bytes, std::memory_order_relaxed);
+}
+inline TransferResult cancel(dist::Transport& link, const Control& control, const char* why) noexcept {
+    try { link.abort(why); } catch (...) {}
+    enter(control, Stage::cancelled);
+    return TransferResult::cancelled;
+}
+
 inline Pipe open_pipe(dist::Transport& link, const Plan& plan, unsigned role, Pipe::Checksum checksum) {
     PipeOptions opts;
     opts.wire_version = version;
@@ -242,20 +325,49 @@ inline Pipe open_pipe(dist::Transport& link, const Plan& plan, unsigned role, Pi
 }
 } // namespace detail
 
-// advance runs exactly one native window up to `frontier`. save snapshots the requested bytes into the current slot.
+// advance(frontier) runs exactly one native window up to `frontier`. An advance that also takes a layer bound,
+// advance(frontier, layers), runs that window through layers [previous bound, layers) only: each frame is then saved
+// as soon as the window has passed its last layer and travels while the later layers compute (a Plan in
+// Order::layers makes that every layer; the final call of a window always carries Plan::layers()).
+// save snapshots the requested bytes into the current slot.
 // continuation writes the native first-step input after the final window and its state have been captured.
 template <class Advance, class Save, class Continuation>
 TransferResult send(dist::Transport& link, const Plan& plan, const Request& request, Advance&& advance, Save&& save,
-                    Continuation&& continuation, Pipe::Checksum checksum = {}) {
+                    Continuation&& continuation, Pipe::Checksum checksum = {}, const Control& control = {}) {
+    constexpr bool by_layer = std::invocable<Advance&, std::uint64_t, std::uint64_t>;
+    bool handed_over = false;   // the continuation is with the pipe: the outcome is the commit's
     try {
         detail::agree(link, plan, request, 0U);
-        if (request.lookahead_rows && !detail::landing_vote(link, detail::landing_rows(plan, request), true))
-            return TransferResult::retry;
+        detail::enter(control, Stage::agreed);
+        if (request.lookahead_rows) {
+            if (!detail::landing_vote(link, detail::landing_rows(plan, request), true)) {
+                detail::enter(control, Stage::retry);
+                return TransferResult::retry;
+            }
+            detail::enter(control, Stage::reserved);
+        }
         auto pipe = detail::open_pipe(link, plan, 0U, std::move(checksum));
+        detail::enter(control, Stage::streaming);
         for (std::size_t win = 0; win < plan.windows().size(); ++win) {
-            advance(plan.windows()[win]);
+            if (detail::stop_requested(control)) return detail::cancel(link, control, "prefill/decode: producer cancelled");
+            const auto frontier = plan.windows()[win];
+            if (win + 1U == plan.windows().size()) detail::enter(control, Stage::final_window);
+            std::uint64_t bound = 0;
+            const auto run_through = [&](std::uint64_t layers) {
+                if constexpr (by_layer) {
+                    if (layers > bound) advance(frontier, layers);
+                    bound = std::max(bound, layers);
+                } else {
+                    (void)layers;
+                    (void)bound;
+                }
+            };
+            if constexpr (!by_layer) advance(frontier);
             for (std::size_t i = plan.first_frame(win); i < plan.first_frame(win + 1U); ++i) {
                 const auto& f = plan.frames()[i];
+                run_through(f.ranges.empty() ? plan.layers() : std::uint64_t{f.ready_layer} + 1U);
+                if (detail::stop_requested(control))
+                    return detail::cancel(link, control, "prefill/decode: producer cancelled");
                 auto& slot = pipe.acquire(i);
                 slot.header = detail::header(plan, i);
                 slot.resize(f.bytes);
@@ -264,14 +376,27 @@ TransferResult send(dist::Transport& link, const Plan& plan, const Request& requ
                     save(range, bytes.first(range.bytes));
                     bytes = bytes.subspan(range.bytes);
                 }
-                if (f.ranges.empty()) continuation(bytes);
+                if (f.ranges.empty()) {
+                    detail::enter(control, Stage::continuation);
+                    continuation(bytes);
+                    handed_over = true;
+                }
                 pipe.release(i);
+                detail::count_frame(control, f.bytes);
             }
+            run_through(plan.layers());
+            if (control.progress) control.progress->windows.fetch_add(1U, std::memory_order_relaxed);
         }
         pipe.finish(plan.frames().size());
+        detail::enter(control, Stage::committed);
         return TransferResult::committed;
     } catch (...) {
+        // A wait that the canceller interrupted by aborting the link is the cancellation, not a fault.
+        bool cancelled = false;
+        if (!handed_over) { try { cancelled = detail::stop_requested(control); } catch (...) {} }
+        if (cancelled) return detail::cancel(link, control, "prefill/decode: producer cancelled");
         link.abort("prefill/decode: producer failed");
+        detail::enter(control, Stage::failed);
         throw;
     }
 }
@@ -283,39 +408,70 @@ TransferResult send(dist::Transport& link, const Plan& plan, const Request& requ
 // restore must finish using each span before it returns. publish atomically installs the complete request and
 // must either succeed or throw before making it visible. The final ACK denotes publication; if the ACK is lost,
 // the sender's outcome is unknown and the scheduler must deduplicate by Request::id before retrying.
+// The lease has exactly one of two ends: publish takes it, or receive() releases it before returning (retry,
+// cancellation, any failure). Bytes restored before a cancellation or failure stay in the private slot the lease
+// covers and are never visible. A failure after publish returned does not undo the publication: receive() then
+// reports committed and sets Progress::ack_uncertain.
 template <class Restore, class Publish>
 TransferResult receive(dist::Transport& link, const Plan& plan, const Request& request, Restore&& restore, Publish&& publish,
-                       Pipe::Checksum checksum = {}, const ReserveLanding& reserve = {}) {
+                       Pipe::Checksum checksum = {}, const ReserveLanding& reserve = {}, const Control& control = {}) {
+    bool published = false;
     try {
         constexpr bool accepts_lease = std::invocable<Publish&, std::span<const std::byte>, std::shared_ptr<void>>;
         if (request.lookahead_rows && (!reserve || !accepts_lease))
             throw std::invalid_argument("prefill/decode: landing lease requires reservation and publication hooks");
         detail::agree(link, plan, request, 1U);
+        detail::enter(control, Stage::agreed);
         std::shared_ptr<void> landing;
         if (request.lookahead_rows) {
             const auto rows = detail::landing_rows(plan, request);
             landing = reserve(rows);
-            if (!detail::landing_vote(link, rows, bool(landing))) return TransferResult::retry;
+            if (!detail::landing_vote(link, rows, bool(landing))) {
+                detail::enter(control, Stage::retry);
+                return TransferResult::retry;
+            }
+            detail::enter(control, Stage::reserved);
         }
         auto pipe = detail::open_pipe(link, plan, 1U, std::move(checksum));
+        detail::enter(control, Stage::streaming);
+        const auto final_first = plan.first_frame(plan.windows().size() - 1U);
         for (std::size_t i = 0; i < plan.frames().size(); ++i) {
+            if (detail::stop_requested(control)) return detail::cancel(link, control, "prefill/decode: decoder cancelled");
             const auto& f = plan.frames()[i];
             const auto& slot = pipe.acquire(i);
+            if (i >= final_first && !f.ranges.empty()) detail::enter(control, Stage::final_window);
             std::span<const std::byte> bytes = slot.payload;
             for (const auto& range : f.ranges) {
                 restore(range, bytes.first(range.bytes));
                 bytes = bytes.subspan(range.bytes);
             }
             if (f.ranges.empty()) {
+                detail::enter(control, Stage::continuation);
+                // Last point of return: a request cancelled while its state streamed is not published.
+                if (detail::stop_requested(control))
+                    return detail::cancel(link, control, "prefill/decode: decoder cancelled");
                 if constexpr (accepts_lease) publish(bytes, std::move(landing));
                 else publish(bytes);
+                published = true;
+                detail::enter(control, Stage::committed);
             }
             pipe.release(i);
+            detail::count_frame(control, f.bytes);
         }
         pipe.finish(plan.frames().size());
         return TransferResult::committed;
     } catch (...) {
+        if (published) {
+            // Visible here whatever happened to the acknowledgement: the producer sees a failed link and deduplicates.
+            try { link.abort("prefill/decode: acknowledgement failed after publication"); } catch (...) {}
+            if (control.progress) control.progress->ack_uncertain.store(true, std::memory_order_release);
+            return TransferResult::committed;
+        }
+        bool cancelled = false;
+        try { cancelled = detail::stop_requested(control); } catch (...) {}
+        if (cancelled) return detail::cancel(link, control, "prefill/decode: decoder cancelled");
         link.abort("prefill/decode: decoder failed");
+        detail::enter(control, Stage::failed);
         throw;
     }
 }

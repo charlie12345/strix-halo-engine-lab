@@ -1,8 +1,9 @@
 // Host unit and oracle tests of the 64-token block-tiled paged KV + index pool
 // (strix/session/paged_kv_pool.hpp, attn_core/paged_kv_block_tiled.hpp): byte layout of the three forms, element
 // addressing, BF16 / FP16 / int8 round trips through interleaved page tables, incremental sealing of the pooled index
-// trailer against a batch oracle (with draft rollback), the slot lifecycle, the cohort budget arithmetic and the
-// pre-softmax V-load hoist against the load-after-softmax order. Prints one PASS line; exit 0 only on PASS.
+// trailer against a batch oracle (with draft rollback), the stale-byte reader rule, the slot lifecycle, the cohort
+// budget arithmetic on both sides of its boundary and the pre-softmax V-load hoist against the load-after-softmax order
+// (complete blocks, partial tail blocks and poisoned stale tokens). Prints one PASS line; exit 0 only on PASS.
 #include "attn_core/paged_kv_block_tiled.hpp"
 #include "strix/session/paged_kv_pool.hpp"
 
@@ -45,7 +46,7 @@ std::uint32_t bits_of(float x) { return __builtin_bit_cast(std::uint32_t, x); }
 // pooled index key. A small shape keeps the data tests fast; the element formulas do not depend on the sizes.
 constexpr pkv::Geometry kQwen4{10U, 2U, 256U, 128U};
 constexpr pkv::Geometry kSmall{3U, 2U, 32U, 8U};
-constexpr std::uint64_t KiB = 1024U, MiB = 1024U * KiB, GiB = 1024U * MiB;
+constexpr std::uint64_t KiB = 1024U, MiB = 1024U * KiB;
 
 constexpr auto kExact = pkv::make_layout(LayoutKind::exact_bf16, kQwen4);
 constexpr auto kFast = pkv::make_layout(LayoutKind::fast_f16v, kQwen4);
@@ -71,6 +72,24 @@ void check_layout() {
             !pkv::bit_exact(LayoutKind::turbo_int8), "only the BF16 form is bit exact");
     require(pkv::pages_for(0U) == 0U && pkv::pages_for(1U) == 1U && pkv::pages_for(64U) == 1U &&
             pkv::pages_for(65U) == 2U && pkv::pages_for(1U << 20U) == 16384U, "pages_for");
+    require(pkv::pages_for(std::uint64_t{1U} << 38U) == std::uint64_t{1U} << 32U &&
+            pkv::pages_for(~std::uint64_t{0}) == std::uint64_t{1U} << 58U, "pages_for does not narrow or wrap");
+    // Any geometry: every region, and so every layer image, is a multiple of the 1 KiB quantum (a K tile read of any
+    // layer is 128-byte aligned in the page), also with an odd index width and an odd head count.
+    for (const auto kind : {LayoutKind::exact_bf16, LayoutKind::fast_f16v, LayoutKind::turbo_int8})
+        for (const auto& g : {pkv::Geometry{3U, 2U, 32U, 8U}, pkv::Geometry{5U, 3U, 48U, 7U}, pkv::Geometry{2U, 1U, 16U, 1U},
+                 pkv::Geometry{7U, 5U, 80U, 129U}}) {
+            const auto l = pkv::make_layout(kind, g);
+            require(l.k_bytes % 1024U == 0U && l.v_offset % 1024U == 0U && l.scale_offset % 1024U == 0U &&
+                    l.index_offset % 1024U == 0U && l.layer_bytes % 1024U == 0U, "regions are 1 KiB aligned");
+            require(l.index_bytes >= 16U * g.index_elements * 2U && l.index_bytes < 16U * g.index_elements * 2U + 1024U,
+                "index trailer is padded to the quantum");
+            require(l.scale_bytes >= (kind == LayoutKind::turbo_int8 ? 2U * g.kv_heads * 64U * 4U : 0U), "scale region holds FP32 scales");
+            for (std::uint32_t layer = 0; layer < g.layers; ++layer)
+                require((l.layer_page_offset(3U, layer) + l.k_offset) % 128U == 0U, "K plane of every layer is 128-byte aligned");
+            require(l.layer_bytes == l.k_bytes + l.v_bytes + l.scale_bytes + l.index_bytes &&
+                    l.page_bytes == std::uint64_t{l.layer_bytes} * g.layers, "regions are disjoint and cover the image");
+        }
     require(throws([] { (void)pkv::make_layout(LayoutKind::exact_bf16, pkv::Geometry{1U, 2U, 24U, 8U}); }),
         "head width must be a multiple of the feature tile");
 }
@@ -406,6 +425,46 @@ void check_incremental_sealing() {
     require(seals > 2000U && reseals > 100U, "sealing test covered seals and re-seals");
 }
 
+// Reader rule of the trailer: an entry at or past the sealed count is stale and is not read. A rollback leaves the old
+// key of a broken block in place; a recycled page arrives with the previous owner's keys.
+void check_stale_trailer_rule() {
+    const auto& g = kSmall;
+    Fixture fx(LayoutKind::exact_bf16, g, 4U, 2U);
+    fx.pool.open(0U);
+    require(fx.pool.append(0U, 24U), "append");
+    std::vector<std::uint32_t> tokens(24U);
+    for (std::uint32_t i = 0; i < 24U; ++i) tokens[i] = 100U + i;
+    for (std::uint32_t b = 0; b < 6U; ++b)
+        bt::seal_index_reference(fx.view(0U, 0U), {b, b + 1U}, toy_block_key(tokens, b, 0U, g.index_elements).data());
+    fx.pool.seal(0U, 6U);
+    const auto old_key = toy_block_key(tokens, 5U, 0U, g.index_elements);
+    require(fx.pool.trailer_readable(0U, 5U) && !fx.pool.trailer_readable(0U, 6U), "sealed entries are readable");
+    // Reject the last 3 rows: block 5 is no longer complete.
+    fx.pool.truncate(0U, 21U);
+    require(fx.pool.sealed_blocks(0U) == 5U && !fx.pool.trailer_readable(0U, 5U) && fx.pool.trailer_readable(0U, 4U),
+        "a broken block is outside the readable trailer");
+    require(bt::load_index_bits(fx.view(0U, 0U), 5U, 0U) == old_key[0],
+        "the stale key is still in the page: only the sealed count excludes it");
+    // Different rows complete the block: it is pending again and the new key replaces the stale one.
+    require(fx.pool.append(0U, 3U), "append");
+    for (std::uint32_t i = 21U; i < 24U; ++i) tokens[i] = 900U + i;
+    const auto pending = fx.pool.seal_pending(0U);
+    require(pending.first == 5U && pending.end == 6U && !fx.pool.trailer_readable(0U, 5U), "the block is pending, not readable");
+    const auto new_key = toy_block_key(tokens, 5U, 0U, g.index_elements);
+    require(new_key != old_key, "the key follows the rows");
+    bt::seal_index_reference(fx.view(0U, 0U), pending, new_key.data());
+    fx.pool.seal(0U, 6U);
+    for (std::uint32_t e = 0; e < g.index_elements; ++e)
+        require(bt::load_index_bits(fx.view(0U, 0U), 5U, e) == new_key[e], "the re-sealed entry holds the new key");
+    // A recycled page: the next owner's trailer starts with the previous owner's keys and none of them is readable.
+    fx.pool.close(0U);
+    fx.pool.open(1U);
+    require(fx.pool.append(1U, 24U) && fx.pool.page_of(1U, 0U) == 0U, "the page is recycled");
+    require(bt::load_index_bits(fx.view(1U, 0U), 5U, 0U) == new_key[0], "the recycled page still holds the old owner's key");
+    for (std::uint32_t b = 0; b < 6U; ++b) require(!fx.pool.trailer_readable(1U, b), "no entry of a recycled page is readable before its seal");
+    require(fx.pool.seal_pending(1U).first == 0U && fx.pool.seal_pending(1U).end == 6U, "every block of the new owner is pending");
+}
+
 void check_trailer_does_not_overlap() {
     // Sealing every block and then storing every row leaves both intact (regions are disjoint), all three forms.
     const auto run = [](auto kind_tag) {
@@ -510,59 +569,76 @@ void check_lifecycle() {
     }
 }
 
-// Cohort budget against a 44 GiB device budget. The resident line items are the work-package plan's own predicted
-// sizes, used here as fixture inputs of the arithmetic (they are not measurements and none is compiled into the pool).
+// Cohort budget arithmetic on synthetic inputs placed on both sides of the admission boundary: a budget of exactly the
+// other bytes plus N pages admits N pages, and one byte less refuses. No device or model size appears here.
 void check_budget() {
-    constexpr std::uint64_t budget = 44U * GiB;
-    constexpr std::uint64_t weights = 171U * GiB / 10U;  // 4-bit single image, 17.1 GiB
-    constexpr std::uint64_t ple_q8 = 203U * GiB / 10U, ple_q5 = 143U * GiB / 10U, drafter = 3U * GiB / 10U;
-    constexpr std::uint64_t arena = 135U * GiB / 100U;
-    constexpr std::uint64_t state_bf16 = 32270U * 1000U, state_fp32 = 64540U * 1000U;  // recurrent state of one slot
-    constexpr std::uint64_t slot_other = 1600U * 1000U + 260U * 1000U + 64U * KiB;     // conv history, lookup, page table
-    constexpr std::uint32_t provisional_lanes = 32U;
     struct Case {
-        const char* name;
         const pkv::Layout* layout;
         std::uint32_t slots;
-        std::uint64_t tokens, ple, state;
-        bool admitted;
+        std::uint64_t tokens, fixed, per_slot;
     };
     const Case cases[] = {
-        {"C32 x 4096 bf16/f16 pool, Q8 PLE, BF16 state", &kExact, 32U, 4096U, ple_q8, state_bf16, true},
-        {"C32 x 4096 f16v pool, Q8 PLE, BF16 state", &kFast, 32U, 4096U, ple_q8, state_bf16, true},
-        {"C32 x 4096 int8 pool, Q8 PLE, BF16 state", &kTurbo, 32U, 4096U, ple_q8, state_bf16, true},
-        {"C64 x 2048 int8 pool, Q8 PLE, BF16 state", &kTurbo, 64U, 2048U, ple_q8, state_bf16, true},
-        {"C64 x 2048 bf16 pool, Q5 PLE, BF16 state", &kExact, 64U, 2048U, ple_q5, state_bf16, true},
-        {"C64 x 4096 int8 pool, Q5 PLE, BF16 state", &kTurbo, 64U, 4096U, ple_q5, state_bf16, true},
-        {"C32 x 4096 bf16 pool, Q5 PLE, FP32 state", &kExact, 32U, 4096U, ple_q5, state_fp32, true},
-        // Refused by the same arithmetic: these do not fit 44 GiB with the 8-bit PLE image.
-        {"C64 x 2048 bf16 pool, Q8 PLE, BF16 state", &kExact, 64U, 2048U, ple_q8, state_bf16, false},
-        {"C32 x 4096 bf16 pool, Q8 PLE, FP32 state", &kExact, 32U, 4096U, ple_q8, state_fp32, false},
+        {&kExact, 1U, 64U, 0U, 0U},
+        {&kExact, 32U, 4096U, 5U * MiB + 3U, 70001U},
+        {&kFast, 8U, 1000U, 123456789U, 64U * KiB},
+        {&kTurbo, 64U, 2048U, 987654321U, 1U},
+        {&kTurbo, 3U, 65U, 1U, 0U},
     };
     for (const auto& c : cases) {
+        const std::uint64_t slot_pages = (c.tokens + 63U) / 64U, pages = c.slots * slot_pages;
+        const std::uint64_t other = c.fixed + c.slots * c.per_slot;
         pkv::BudgetInput in;
-        in.device_budget_bytes = budget;
-        in.fixed_bytes = weights + c.ple + drafter + arena + provisional_lanes * c.state;
-        in.per_slot_bytes = c.state + slot_other;
+        in.fixed_bytes = c.fixed;
+        in.per_slot_bytes = c.per_slot;
         in.slots = c.slots;
         in.tokens_per_slot = c.tokens;
-        const auto plan = pkv::plan_budget(*c.layout, in);
-        std::cout << "budget " << c.name << ": pool " << static_cast<double>(plan.pool_bytes) / static_cast<double>(GiB)
-                  << " GiB, total " << static_cast<double>(plan.total_bytes) / static_cast<double>(GiB) << " GiB, "
-                  << (plan.admitted ? "admitted" : "refused") << '\n';
-        require(plan.pages == std::uint64_t{c.slots} * c.tokens / 64U, "budget pages");
-        require(plan.admitted == (plan.total_bytes <= budget), "admission is total <= budget up to one page");
-        require(plan.admitted == c.admitted, std::string("budget verdict: ") + c.name);
-        if (!plan.admitted) continue;
-        // The pool executes the plan: every slot fills its share, and the capacity is the bound.
-        pkv::PagedKvIndexPool pool(pkv::PoolConfig{*c.layout, static_cast<std::uint32_t>(plan.pages), c.slots});
-        for (std::uint32_t s = 0; s < c.slots; ++s) pool.open(s);
-        for (std::uint64_t done = 0; done < c.tokens; done += 64U)
-            for (std::uint32_t s = 0; s < c.slots; ++s) require(pool.append(s, 64U), "cohort append");
-        require(pool.used_bytes() == plan.pool_bytes && pool.free_pages() == 0U && !pool.append(0U, 1U),
+        in.device_budget_bytes = other + pages * c.layout->page_bytes;  // exactly fits
+        const auto fits = pkv::plan_budget(*c.layout, in);
+        require(fits.pages == pages && fits.pool_bytes == pages * c.layout->page_bytes &&
+                fits.total_bytes == in.device_budget_bytes && fits.capacity_pages == pages && fits.admitted,
+            "a budget of exactly the planned bytes is admitted");
+        in.device_budget_bytes -= 1U;  // one byte short
+        const auto short_one = pkv::plan_budget(*c.layout, in);
+        require(short_one.capacity_pages == pages - 1U && !short_one.admitted && short_one.total_bytes == fits.total_bytes,
+            "one byte below the planned bytes is refused");
+        in.device_budget_bytes += c.layout->page_bytes;  // one byte short of one more page
+        const auto slack = pkv::plan_budget(*c.layout, in);
+        require(slack.capacity_pages == pages && slack.admitted, "slack below one page adds no capacity");
+        in.device_budget_bytes = other;  // nothing left for the pool
+        require(!pkv::plan_budget(*c.layout, in).admitted && pkv::plan_budget(*c.layout, in).capacity_pages == 0U,
+            "no room beside the other bytes");
+        in.device_budget_bytes = other > 0U ? other - 1U : 0U;
+        require(!pkv::plan_budget(*c.layout, in).admitted, "a budget below the other bytes is refused");
+        // The pool executes the admitted plan: every slot fills its share, and the capacity is the bound.
+        pkv::PagedKvIndexPool pool(pkv::PoolConfig{*c.layout, static_cast<std::uint32_t>(fits.pages), c.slots});
+        for (std::uint32_t slot = 0; slot < c.slots; ++slot) pool.open(slot);
+        for (std::uint32_t slot = 0; slot < c.slots; ++slot)
+            require(pool.append(slot, static_cast<std::uint32_t>(c.tokens)), "cohort append");
+        require(pool.used_bytes() == fits.pool_bytes && pool.free_pages() == 0U &&
+                !pool.append(0U, static_cast<std::uint32_t>(slot_pages * 64U - c.tokens) + 1U),
             "the pool holds exactly the planned bytes");
     }
-    // 131,072 aggregate positions are 2,048 pages: 2.58 GiB in the 16-bit forms, 1.35 GiB in the int8 form.
+    // Requests beyond any 32-bit page count are planned in 64 bits and refused; nothing wraps into an admitted plan.
+    pkv::BudgetInput huge;
+    huge.device_budget_bytes = ~std::uint64_t{0};
+    huge.slots = 1U;
+    huge.tokens_per_slot = std::uint64_t{1U} << 38U;  // 2^32 pages
+    auto plan = pkv::plan_budget(kTurbo, huge);
+    require(plan.pages == std::uint64_t{1U} << 32U && plan.pool_bytes == (std::uint64_t{1U} << 32U) * kTurbo.page_bytes &&
+            plan.admitted, "2^38 tokens are 2^32 pages (admitted only by a budget that holds them)");
+    huge.device_budget_bytes = 1024U * MiB * 1024U;
+    require(!pkv::plan_budget(kTurbo, huge).admitted, "2^38 tokens do not fit a budget of 2^40 bytes");
+    huge.tokens_per_slot = ~std::uint64_t{0};
+    huge.slots = 0xffffffffU;
+    huge.device_budget_bytes = ~std::uint64_t{0};
+    plan = pkv::plan_budget(kExact, huge);
+    require(plan.pool_bytes == ~std::uint64_t{0} && plan.total_bytes == ~std::uint64_t{0} && !plan.admitted,
+        "an overflowing request saturates and is refused");
+    huge.slots = 2U;
+    huge.tokens_per_slot = 64U;
+    huge.per_slot_bytes = ~std::uint64_t{0};
+    require(!pkv::plan_budget(kExact, huge).admitted, "overflowing other bytes are refused");
+    // Layout arithmetic: 131,072 positions are 2,048 pages, 2,640 MiB in the 16-bit forms and 1,380 MiB in the int8 form.
     require(2048U * kExact.page_bytes == 2640U * MiB && 2048U * kTurbo.page_bytes == 1380U * MiB, "aggregate pool bytes");
 }
 
@@ -589,7 +665,8 @@ void check_v_hoist(std::uint32_t seed) {
         std::vector<typename Hoist::Group> staged(blocks.size() * g.head_dim);
         for (std::size_t i = 0; i < blocks.size(); ++i)
             for (std::uint32_t f = 0; f < g.head_dim; ++f)
-                staged[i * g.head_dim + f] = Hoist::load(view.page(blocks[i] * 4U), l, blocks[i] % 16U, head, f);
+                staged[i * g.head_dim + f] = Hoist::load(view.page(blocks[i] * 4U), l, blocks[i] % 16U, head, f,
+                    Hoist::block_tokens(filled.rows[slot], blocks[i]));
         float sum = 0.0F;
         std::vector<float> p(score.size());
         for (std::size_t i = 0; i < score.size(); ++i) sum += (p[i] = std::exp(score[i]));
@@ -597,7 +674,7 @@ void check_v_hoist(std::uint32_t seed) {
         for (std::uint32_t f = 0; f < g.head_dim; ++f) {
             float hoisted = 0.0F, reference = 0.0F;
             for (std::size_t i = 0; i < blocks.size(); ++i)
-                hoisted = Hoist::accumulate(hoisted, p.data() + i * 4U, staged[i * g.head_dim + f]);
+                hoisted = Hoist::accumulate(hoisted, p.data() + i * 4U, staged[i * g.head_dim + f], 4U);
             // Reference reader: loads each token's value after the softmax, in key order.
             for (std::size_t i = 0; i < blocks.size(); ++i)
                 for (std::uint32_t tok = 0; tok < 4U; ++tok) {
@@ -625,6 +702,62 @@ void check_v_hoist(std::uint32_t seed) {
             !Hoist::admitted(l, 6U, 5U * g.head_dim * 16U), "hoist staging admission");
 }
 
+// Partial tail blocks and stale tokens. The arena starts as 0xff bytes (BF16 NaN, FP16 NaN, int8 scale NaN), so every
+// token the slot has not written is poison; a rollback then leaves finite stale rows behind the length. The hoisted
+// reader, given the live token count, equals the reader that stops at the last position, bit for bit, and is finite.
+template <LayoutKind Kind>
+void check_v_hoist_partial(std::uint32_t seed) {
+    using Hoist = bt::VLoadHoist<Kind>;
+    const auto& g = kSmall;
+    require(Hoist::block_tokens(0U, 0U) == 0U && Hoist::block_tokens(1U, 0U) == 1U && Hoist::block_tokens(4U, 0U) == 4U &&
+            Hoist::block_tokens(4U, 1U) == 0U && Hoist::block_tokens(7U, 1U) == 3U && Hoist::block_tokens(9U, 1U) == 4U &&
+            Hoist::block_tokens(0xffffffffU, 0x3fffffffU) == 3U && Hoist::block_tokens(5U, 0x40000000U) == 0U, "live tokens of a block");
+    std::mt19937 random(seed);
+    std::uniform_real_distribution<float> uniform(0.0F, 1.0F);
+    std::uint32_t partial_checked = 0;
+    for (std::uint32_t trial = 0; trial < 24U; ++trial) {
+        Fixture fx(Kind, g, 4U, 1U);
+        std::fill(fx.arena.begin(), fx.arena.end(), std::uint8_t{0xffU});
+        fx.pool.open(0U);
+        const auto& l = fx.layout;
+        const std::uint32_t rows = 5U + trial * 7U % 120U, rolled_back = trial % 3U == 0U ? 0U : 1U + trial % 6U;
+        require(fx.pool.append(0U, rows + rolled_back), "append");
+        const std::size_t row = std::size_t{g.kv_heads} * g.head_dim;
+        const auto k = random_rows(random, (rows + rolled_back) * row, 1.0F);
+        const auto v = random_rows(random, (rows + rolled_back) * row, 1.0F);
+        const std::uint32_t layer = trial % g.layers, head = trial % g.kv_heads;
+        const auto view = fx.view(0U, layer);
+        require(bt::append_rows_reference<Kind>(view, 0U, rows + rolled_back, k.data(), v.data()) == 0U, "store");
+        fx.pool.truncate(0U, rows);  // the draft rows stay in the page as finite stale values
+        const std::uint32_t length = fx.pool.length(0U), blocks = (length + 3U) / 4U;
+        std::vector<float> p(std::size_t{blocks} * 4U);  // weights of the live tokens; none exists for the others
+        float sum = 0.0F;
+        for (std::uint32_t t = 0; t < length; ++t) sum += (p[t] = std::exp(uniform(random) * 4.0F - 2.0F));
+        for (std::uint32_t t = 0; t < length; ++t) p[t] /= sum;
+        for (std::uint32_t f = 0; f < g.head_dim; ++f) {
+            float hoisted = 0.0F, reference = 0.0F, careless = 0.0F;
+            for (std::uint32_t b = 0; b < blocks; ++b) {
+                const std::uint32_t live = Hoist::block_tokens(length, b);
+                const auto group = Hoist::load(view.page(b * 4U), l, b % 16U, head, f, live);
+                hoisted = Hoist::accumulate(hoisted, p.data() + std::size_t{b} * 4U, group, live);
+                // What the rule forbids: all 4 tokens with zero weights for the stale ones.
+                const auto all = Hoist::load(view.page(b * 4U), l, b % 16U, head, f, 4U);
+                careless = Hoist::accumulate(careless, p.data() + std::size_t{b} * 4U, all, 4U);
+            }
+            for (std::uint32_t t = 0; t < length; ++t) {  // the incumbent order: stop at the last position
+                const float product = p[t] * bt::load_v<Kind>(view.page(t), l, t % 64U, head, f);
+                reference = reference + product;
+            }
+            require(std::isfinite(hoisted) && bits_of(hoisted) == bits_of(reference),
+                "the hoist of a partial block gives the bits of the reader that stops at the last position");
+            if (length % 4U != 0U && rolled_back == 0U)
+                require(std::isnan(careless), "a zero weight does not exclude a poisoned stale token");
+        }
+        partial_checked += length % 4U != 0U;
+    }
+    require(partial_checked >= 12U, "partial tail blocks were covered");
+}
+
 }  // namespace
 
 int main() {
@@ -635,12 +768,16 @@ int main() {
         check_fast_round_trip();
         check_int8_round_trip();
         check_incremental_sealing();
+        check_stale_trailer_rule();
         check_trailer_does_not_overlap();
         check_lifecycle();
         check_budget();
         check_v_hoist<LayoutKind::exact_bf16>(31U);
         check_v_hoist<LayoutKind::fast_f16v>(32U);
         check_v_hoist<LayoutKind::turbo_int8>(33U);
+        check_v_hoist_partial<LayoutKind::exact_bf16>(41U);
+        check_v_hoist_partial<LayoutKind::fast_f16v>(42U);
+        check_v_hoist_partial<LayoutKind::turbo_int8>(43U);
     } catch (const std::exception& error) {
         std::cerr << "FAIL paged_kv_pool_tests: " << error.what() << '\n';
         return 1;

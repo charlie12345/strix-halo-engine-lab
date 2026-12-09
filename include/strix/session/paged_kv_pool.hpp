@@ -8,7 +8,9 @@
 //                                                          16-feature tile (element index: attn_core/paged_kv_block_tiled.hpp)
 //   V      [16 pblk][kv_heads][head_dim][4 tok]            transposed: the 4 tokens of a block are adjacent per feature
 //   scales [2 planes][kv_heads][64 tok] FP32               int8 form only, padded to the 1 KiB trailer quantum
-//   index  [16 pblk][index_elements] BF16                  persistent pooled index key of each sealed 4-token block
+//   index  [16 pblk][index_elements] BF16                  persistent pooled index key of each sealed 4-token block,
+//                                                          padded to the 1 KiB trailer quantum
+// Every region is a multiple of 1 KiB, so every layer image of a page starts on a 1 KiB boundary of the page.
 // Forms (LayoutKind, each a versioned identity):
 //   exact_bf16  kv-bf16-block64-v1   BF16 K, BF16 V. A permutation of the canonical BF16 rows: no bit changes.
 //   fast_f16v   kv-f16v-block64-v1   BF16 K, FP16 V (the BF16 value converted once at the store).
@@ -17,6 +19,15 @@
 // The index trailer is BF16 in every form. The pool stores pooled keys; it does not form them: the pooled, normalised and
 // rotated key of a block comes from the shared block pool of the indexer, once, when the block seals. Positions past the
 // last sealed block (0 .. 3 tail tokens) have no trailer entry and are pooled by the scorer of the step.
+//
+// Reader rule (stale bytes). Pages are recycled between slots and stay mapped after truncate() without being cleared, so
+// bytes outside the live range are arbitrary (another slot's rows, rolled-back draft rows, or memory never written; any
+// bit pattern, NaN and Inf included):
+//   rows     positions at or past length(slot) are not read. A reader of a partial block reads its first
+//            length % 4 tokens only (VLoadHoist takes the token count).
+//   trailer  entries at or past sealed_blocks(slot) are not read (trailer_readable()).
+// A reader excludes such a row or entry by bounding or selecting, never by a zero weight: 0 x Inf is NaN, and a stale
+// finite value adds a +0.0 term the incumbent reader does not add.
 //
 // This header is host bookkeeping and layout arithmetic only. The backend owns one arena of capacity_pages * page_bytes
 // and mirrors the slot page tables; page p of layer l starts at p * page_bytes + l * layer_bytes.
@@ -113,7 +124,7 @@ struct Layout {
     const std::uint64_t element_bytes = int8 ? 1U : 2U;
     const auto quantum = [](std::uint64_t bytes) { return (bytes + kTrailerQuantum - 1U) / kTrailerQuantum * kTrailerQuantum; };
     const std::uint64_t scale_bytes = quantum(int8 ? std::uint64_t{2U} * g.kv_heads * kPageTokens * kScaleBytes : 0U);
-    const std::uint64_t index_bytes = std::uint64_t{kPageBlocks} * g.index_elements * 2U;
+    const std::uint64_t index_bytes = quantum(std::uint64_t{kPageBlocks} * g.index_elements * 2U);
     const std::uint64_t layer_bytes = 2U * elements * element_bytes + scale_bytes + index_bytes;
     if (layer_bytes > 0xffffffffULL) throw std::invalid_argument("paged KV layout: layer image exceeds 4 GiB");
     Layout l;
@@ -133,8 +144,9 @@ struct Layout {
     return l;
 }
 
-[[nodiscard]] STRIX_PAGED_KV_HD constexpr std::uint32_t pages_for(std::uint64_t tokens) noexcept {
-    return static_cast<std::uint32_t>((tokens + kPageTokens - 1U) >> kPageShift);
+// Pages of `tokens` positions, for any 64-bit count (callers narrow after their own bound check).
+[[nodiscard]] STRIX_PAGED_KV_HD constexpr std::uint64_t pages_for(std::uint64_t tokens) noexcept {
+    return (tokens >> kPageShift) + ((tokens & (kPageTokens - 1U)) != 0U ? 1U : 0U);
 }
 
 // Lowest-free-id page allocator of one arena. Shared by every paged owner (KV pages here, token history pages of the
@@ -217,7 +229,7 @@ public:
     [[nodiscard]] bool reserve(std::uint32_t slot, std::uint64_t tokens) {
         auto& s = live(slot);
         if (tokens > config_.max_slot_tokens) return false;
-        const auto want = pages_for(tokens);
+        const auto want = static_cast<std::uint32_t>(pages_for(tokens));  // <= 2^26: max_slot_tokens is 32-bit
         if (want <= s.table.size()) return true;
         const auto extra = want - static_cast<std::uint32_t>(s.table.size());
         if (extra > free_.free()) return false;
@@ -249,7 +261,7 @@ public:
     // Release the mapped pages past the last position. Returns the number released.
     std::uint32_t trim(std::uint32_t slot) {
         auto& s = live(slot);
-        const auto keep = pages_for(s.length);
+        const auto keep = static_cast<std::uint32_t>(pages_for(s.length));
         const auto released = static_cast<std::uint32_t>(s.table.size()) - keep;
         if (released == 0U) return 0U;
         for (auto i = s.table.size(); i > keep; --i) free_.release(s.table[i - 1U]);
@@ -280,6 +292,8 @@ public:
         s.sealed = end;
     }
     [[nodiscard]] std::uint32_t sealed_blocks(std::uint32_t slot) const { return live(slot).sealed; }
+    // The reader rule of the trailer: only the entries of sealed blocks hold this slot's keys.
+    [[nodiscard]] bool trailer_readable(std::uint32_t slot, std::uint32_t block) const { return block < live(slot).sealed; }
     // Positions the scorer of a step pools on the fly: [4 * sealed, length).
     [[nodiscard]] std::uint32_t unsealed_tokens(std::uint32_t slot) const {
         const auto& s = live(slot);
@@ -365,13 +379,23 @@ struct BudgetPlan {
     std::uint64_t capacity_pages = 0;  // pages that fit in the budget beside the other bytes
     bool admitted = false;
 };
+namespace detail {
+[[nodiscard]] constexpr std::uint64_t saturating_add(std::uint64_t a, std::uint64_t b) noexcept {
+    return a > ~std::uint64_t{0} - b ? ~std::uint64_t{0} : a + b;
+}
+[[nodiscard]] constexpr std::uint64_t saturating_mul(std::uint64_t a, std::uint64_t b) noexcept {
+    return a != 0U && b > ~std::uint64_t{0} / a ? ~std::uint64_t{0} : a * b;
+}
+}  // namespace detail
+// Every product and sum saturates at 2^64 - 1, so no request, however large, wraps into an admitted plan.
 [[nodiscard]] constexpr BudgetPlan plan_budget(const Layout& layout, const BudgetInput& in) noexcept {
     BudgetPlan plan;
-    plan.pages = std::uint64_t{in.slots} * pages_for(in.tokens_per_slot);
-    plan.pool_bytes = plan.pages * layout.page_bytes;
-    const auto other = in.fixed_bytes + std::uint64_t{in.slots} * in.per_slot_bytes;
-    plan.total_bytes = other + plan.pool_bytes;
-    plan.capacity_pages = in.device_budget_bytes > other ? (in.device_budget_bytes - other) / layout.page_bytes : 0U;
+    plan.pages = detail::saturating_mul(in.slots, pages_for(in.tokens_per_slot));
+    plan.pool_bytes = detail::saturating_mul(plan.pages, layout.page_bytes);
+    const auto other = detail::saturating_add(in.fixed_bytes, detail::saturating_mul(in.slots, in.per_slot_bytes));
+    plan.total_bytes = detail::saturating_add(other, plan.pool_bytes);
+    plan.capacity_pages = in.device_budget_bytes > other && layout.page_bytes != 0U
+        ? (in.device_budget_bytes - other) / layout.page_bytes : 0U;
     plan.admitted = plan.pages <= plan.capacity_pages;
     return plan;
 }

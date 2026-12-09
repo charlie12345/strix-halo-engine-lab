@@ -240,6 +240,11 @@ inline void seal_index_reference(const LayerView& view, pkv::BlockRange blocks, 
 // the softmax normalisation exists) and keep the group staged; the weighted sum afterwards reads no memory. The hoist
 // moves loads only: the values, the products and the order of the sums are the statements above, so the output bits
 // are those of the reader that loads after the softmax.
+//
+// Partial blocks. The last block of a slot may hold 1 .. 3 live tokens; the bytes of its other tokens are stale (reader
+// rule of strix/session/paged_kv_pool.hpp). load and accumulate therefore take the live token count of the block
+// (block_tokens): tokens at or past it are neither loaded nor added, exactly as the incumbent reader that stops at the
+// last position. A zero weight is not a substitute (0 x a stale Inf is NaN).
 template <LayoutKind Kind>
 struct VLoadHoist {
     struct Group {
@@ -263,20 +268,30 @@ struct VLoadHoist {
         std::uint64_t staging_capacity_bytes) noexcept {
         return staging_bytes(l, blocks) <= staging_capacity_bytes;
     }
-    // The hoisted load: the reader values of the 4 tokens of block pblk of the page.
+    // Live tokens of global block `block` of a slot holding `length` positions: 4, or 1 .. 3 for the tail block (0: none).
+    [[nodiscard]] STRIX_PKBT_HD static constexpr std::uint32_t block_tokens(std::uint32_t length,
+        std::uint32_t block) noexcept {
+        const std::uint64_t first = std::uint64_t{block} * pkv::kBlockTokens;
+        if (first >= length) return 0U;
+        const std::uint64_t live = length - first;
+        return live < pkv::kBlockTokens ? static_cast<std::uint32_t>(live) : pkv::kBlockTokens;
+    }
+    // The hoisted load: the reader values of the first `tokens` (<= 4) tokens of block pblk of the page. The other
+    // entries of the group are +0.0 and are never read by accumulate with the same count.
     [[nodiscard]] STRIX_PKBT_HD static Group load(const std::uint8_t* layer_page, const Layout& l, std::uint32_t pblk,
-        std::uint32_t kv_head, std::uint32_t feature) noexcept {
-        Group group;
-        for (std::uint32_t tok = 0; tok < pkv::kBlockTokens; ++tok)
+        std::uint32_t kv_head, std::uint32_t feature, std::uint32_t tokens) noexcept {
+        Group group{};
+        for (std::uint32_t tok = 0; tok < tokens && tok < pkv::kBlockTokens; ++tok)
             group.v[tok] = load_v<Kind>(layer_page, l, pblk * pkv::kBlockTokens + tok, kv_head, feature);
         return group;
     }
-    // acc + p[0] v[0] + p[1] v[1] + p[2] v[2] + p[3] v[3], left to right, no contraction.
-    [[nodiscard]] STRIX_PKBT_HD static float accumulate(float acc, const float* p, const Group& group) noexcept {
+    // acc + p[0] v[0] + ... + p[tokens - 1] v[tokens - 1], left to right, no contraction.
+    [[nodiscard]] STRIX_PKBT_HD static float accumulate(float acc, const float* p, const Group& group,
+        std::uint32_t tokens) noexcept {
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
-        for (std::uint32_t tok = 0; tok < pkv::kBlockTokens; ++tok) {
+        for (std::uint32_t tok = 0; tok < tokens && tok < pkv::kBlockTokens; ++tok) {
             const float product = p[tok] * group.v[tok];
             acc = acc + product;
         }

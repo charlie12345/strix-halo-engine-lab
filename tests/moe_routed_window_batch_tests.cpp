@@ -80,7 +80,7 @@ bool early_test_matches(std::uint32_t rows, std::uint32_t seed, bool failed, Dea
             // Incumbent order: scan, then the batch and group tests (no failure in this model unless 'failed').
             const bool incumbent = !failed && y < live_batches && begins[y] + g * group < begins[y + 1U];
             const bool early = y < live_batches &&
-                moe::routed_window_block_live(y, live_batches, begins[y] + g * group, begins[y + 1U]);
+                strix::moe::routed_window_block_live(y, live_batches, begins[y] + g * group, begins[y + 1U]);
             if (incumbent != early) return false;
             if (!early) continue;
             ++count.live;

@@ -66,6 +66,7 @@ static_assert(strix::gdn_row_span_cohort_max_segments >= strix::kCohortOperatorM
 #include "strix/hip_launch_context.hpp"
 #include "strix/graph_operator_control.hpp"
 
+#include <exception>
 #include <map>
 #include <mutex>
 #include <cstdio>
@@ -4266,31 +4267,94 @@ unsigned qpf2k_gdn_parts() {
 // cannot take keep the exact route.
 // STRIX_QPF2K_GDN_OUT_PROLOGUE=1 (default off; the qwen-gdn-fp16-chunk route, whole tiled calls, no dense A8 norm
 // quantizer and no scan history): the input projection splits into QKV (conv_width columns, LDS convolution, this
-// stream) and z (value_width columns, a side stream); the scan stores raw O rows (its RawCore epilogue never reads z)
-// beside the z projection; after the join the gated RMS norm runs row-panel-major as the output projection's prologue
-// (ops/recur/gated_delta_out_prologue.hpp). Same operand bits as the scan's fused norm epilogue;
-// STRIX_QPF2K_GDN_OUT_PROLOGUE_CHECK=1 compares the output projection's operand rows byte for byte on the device.
+// stream) and z (value_width columns, a side stream); the scan stores raw O rows (a RawCore epilogue never reads z)
+// beside the z projection, in spans of whole chunks into one scratch; after the join the gated RMS norm of each span
+// reads that scratch and writes the output projection's operand (ops/recur/gated_delta_out_prologue.hpp, with the byte
+// accounting). Same operand bits as the scan's fused norm epilogue. STRIX_QPF2K_GDN_OUT_PROLOGUE_CHECK=1 compares, on
+// the device, (1) everything the decoupled projections write against the coupled q|k|v|z launch and (2) the operand
+// rows and the recurrent state against the fused epilogue.
 inline bool gdn_out_prologue_requested() {
     static const bool on = strix::envcfg::flag("STRIX_QPF2K_GDN_OUT_PROLOGUE", false);
     return on;
 }
-// Side stream of the z projection with its fork / join events, one per execution stream (created on first use).
+inline bool gdn_out_prologue_check() {
+    static const bool on = strix::envcfg::flag("STRIX_QPF2K_GDN_OUT_PROLOGUE_CHECK", false);
+    return on;
+}
+// STRIX_QPF2K_GDN_OUT_PROLOGUE_BYTES declares the raw-O span scratch (suffix K/M/G/T). Unset or 0 grants none and the
+// route is refused: no size is compiled in, the operator states what share of the device's cache the scratch may take.
+inline std::uint64_t gdn_out_prologue_bytes() {
+    static const std::uint64_t bytes = [] {
+        const auto declared = strix::env_bytes("STRIX_QPF2K_GDN_OUT_PROLOGUE_BYTES", 0U);
+        strix::envcfg::record("STRIX_QPF2K_GDN_OUT_PROLOGUE_BYTES",
+            strix::envcfg::lookup_unrecorded("STRIX_QPF2K_GDN_OUT_PROLOGUE_BYTES"), std::to_string(declared));
+        return declared;
+    }();
+    return bytes;
+}
+// Side stream of the z projection with its fork / join events, one per (device, execution stream), created on first
+// use and released by gdn_out_prologue_release. pending: z is in flight and the execution stream does not wait for it yet.
 struct GdnOutPrologueFork {
     hipStream_t side = nullptr;
     hipEvent_t forked = nullptr, joined = nullptr;
+    bool pending = false;
 };
-GdnOutPrologueFork& gdn_out_prologue_fork(hipStream_t stream) {
-    static std::mutex mutex;
-    static std::map<hipStream_t, GdnOutPrologueFork> forks;
-    const std::lock_guard lock(mutex);
-    auto& fork = forks[stream];
-    if (!fork.side) {
-        check_hip(hipStreamCreate(&fork.side), "GDN output prologue side stream");
-        check_hip(hipEventCreate(&fork.forked), "GDN output prologue fork event");
-        check_hip(hipEventCreate(&fork.joined), "GDN output prologue join event");
-    }
-    return fork;
+namespace {
+struct GdnOutPrologueForks {
+    std::mutex mutex;
+    std::map<std::pair<int, hipStream_t>, GdnOutPrologueFork> forks;
+};
+GdnOutPrologueForks& gdn_out_prologue_forks() {
+    static GdnOutPrologueForks all;
+    return all;
 }
+int gdn_out_prologue_device() {
+    int device = 0;
+    check_hip(hipGetDevice(&device), "GDN output prologue device");
+    return device;
+}
+} // namespace
+GdnOutPrologueFork& gdn_out_prologue_fork(hipStream_t stream) {
+    auto& all = gdn_out_prologue_forks();
+    const auto key = std::make_pair(gdn_out_prologue_device(), stream);
+    const std::lock_guard lock(all.mutex);
+    if (const auto found = all.forks.find(key); found != all.forks.end()) return found->second;
+    // Complete or absent: a partial fork is never stored.
+    GdnOutPrologueFork fork;
+    const auto status = [&] {
+        if (const auto e = hipStreamCreate(&fork.side); e != hipSuccess) return e;
+        if (const auto e = hipEventCreate(&fork.forked); e != hipSuccess) return e;
+        return hipEventCreate(&fork.joined);
+    }();
+    if (status != hipSuccess) {
+        if (fork.forked) (void)hipEventDestroy(fork.forked);
+        if (fork.side) (void)hipStreamDestroy(fork.side);
+        check_hip(status, "GDN output prologue side stream");
+    }
+    return all.forks.emplace(key, fork).first->second;
+}
+// The execution stream waits for the z projection (once per fork).
+void gdn_out_prologue_join(GdnOutPrologueFork& fork, hipStream_t stream, const char* what) {
+    if (!fork.pending) return;
+    check_hip(hipStreamWaitEvent(stream, fork.joined, 0), what);
+    fork.pending = false;
+}
+// Scope of one call that may fork. However the scope is left, nothing queued later on the execution stream (the scratch
+// owner's drain on growth included) overtakes the side stream's writes: a fork still pending gets its join wait here,
+// and on an exception, where the join event may not have been recorded, the side stream is drained instead.
+struct GdnOutPrologueJoin {
+    hipStream_t stream = nullptr;
+    GdnOutPrologueFork* fork = nullptr;
+    GdnOutPrologueJoin(const GdnOutPrologueJoin&) = delete;
+    GdnOutPrologueJoin& operator=(const GdnOutPrologueJoin&) = delete;
+    explicit GdnOutPrologueJoin(hipStream_t execution) : stream(execution) {}
+    ~GdnOutPrologueJoin() {
+        if (!fork || !fork->pending) return;
+        fork->pending = false;
+        if (std::uncaught_exceptions() != 0 || hipStreamWaitEvent(stream, fork->joined, 0) != hipSuccess)
+            (void)hipStreamSynchronize(fork->side);
+    }
+};
 bool gdn_fp16_chunk_enabled(const GdnKnownWindowRow& first, const GdnPrefillRows& rows) {
     static const bool check = [] {
         const auto on = [](const char* name) { const char* v = ::strix::levers::raw(name); return v && v[0] == '1'; };
@@ -4523,7 +4587,7 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
     const bool fp16_chunk = gdn_fp16_chunk_enabled(first, strided);
     if (prologue && !fp16_chunk) {
         // Only the chunk route has the raw-core scan: any other route reads z in its own epilogue, after the join.
-        check_hip(hipStreamWaitEvent(stream, prologue->joined, 0), "GDN output prologue join (route without the prologue)");
+        gdn_out_prologue_join(*prologue, stream, "GDN output prologue join (route without the prologue)");
         prologue = nullptr;
     }
     if (fp16_chunk && config.model.recurrent_state != RecurrentStateType::f32) qpf2k &= ~5U;
@@ -4860,34 +4924,55 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
         const auto conv_kind = small_weight_kind(first.tensors.conv.manifest->ggml_type);
         if (prologue) {
             // Output prologue route: the scan stores raw O rows and never reads z, so it runs beside the z projection
-            // on the side stream; the join precedes the gated norm, which writes the output projection's operand.
+            // on the side stream. It runs in spans of whole chunks into one scratch; the join precedes the first
+            // span's gated norm, which reads that scratch and writes the output projection's operand.
             if (!x16 || !projection_edges || fused_a8) throw std::logic_error("GDN output prologue bound without its decoupled projection");
-            if (config.recurrent_storage == GdnRecurrentStorage::value_key)
-                launch_gdn_fp16_chunk_conv_fast<GdnRecurrentStorage::value_key>(strided, count, matrix, conv_state, conv_w, conv_kind,
-                    first.key_heads, first.value_heads, config.model.gdn_qk_l2_epsilon, stream, gdn_fp16_chunk::RawCore{}, x16, x16_width,
-                    z_offset, projection_edges);
-            else with_state_type(config.model.recurrent_state, [&](auto type) {
-                launch_gdn_fp16_chunk_conv_fast<GdnRecurrentStorage::key_value, gdn_fp16_chunk::RawCore, decltype(type)::value>(
-                    strided, count, matrix, conv_state, conv_w, conv_kind, first.key_heads, first.value_heads,
-                    config.model.gdn_qk_l2_epsilon, stream, gdn_fp16_chunk::RawCore{}, x16, x16_width, z_offset, projection_edges);
-            });
-            check_hip(hipGetLastError(), "GDN fp16 chunk conv/recurrence launch (raw core)");
-            check_hip(hipStreamWaitEvent(stream, prologue->joined, 0), "GDN output prologue join");
-            gprologue::Rows operand{strided.core, strided.stride, x16 + z_offset, x16_width, nullptr, 0U, 0U, nullptr};
+            const auto plan = gprologue::span_plan(gdn_out_prologue_bytes(), count, first.value_width, gdn_fp16_chunk::chunk_rows());
+            if (!plan.admitted()) throw std::logic_error("GDN output prologue bound without an admitted span plan");
+            const std::uint64_t raw_stride = first.value_width;
+            auto* const raw = static_cast<float*>(gdn_fp16_chunk::persistent_scratch(stream,
+                std::uint64_t{plan.span_rows} * gprologue::raw_row_bytes(first.value_width), 2U));
+            const std::uint32_t pitch16 = qpf2k_core16_pitch(first);
+            _Float16* a16 = nullptr;
+            std::uint32_t rows16 = 0U;
             if (core16) {
-                core16->a16 = qpf2k_core16_scratch(stream, core16->rows, qpf2k_core16_pitch(first));
-                operand.core16 = core16->a16;
-                operand.core16_pitch = qpf2k_core16_pitch(first);
-                operand.core16_rows = core16->rows;
-                operand.core16_overflow = q8_rows::dense_f16_overflow_counter();
+                core16->a16 = a16 = qpf2k_core16_scratch(stream, core16->rows, pitch16);
+                rows16 = core16->rows;
             }
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gdn_out_prologue_kernel, dim3(gprologue::blocks(count, first.value_heads)),
-                dim3(gprologue::kStripRows * gprologue::kLanes), 0, stream, operand, count, first.value_heads,
-                reinterpret_cast<const void*>(first.tensors.norm.runtime->address),
-                small_weight_kind(first.tensors.norm.manifest->ggml_type), config.model.rms_norm_epsilon);
-            check_hip(hipGetLastError(), "GDN gated-norm output prologue launch");
-            qpf2k_gdn_witness(operand.core16 ? "recurrence qwen-gdn-fp16-chunk (raw core, z on the side stream) + gated-norm output prologue/CORE16"
-                                             : "recurrence qwen-gdn-fp16-chunk (raw core, z on the side stream) + gated-norm output prologue", count);
+            const void* const norm_w = reinterpret_cast<const void*>(first.tensors.norm.runtime->address);
+            const auto norm_kind = small_weight_kind(first.tensors.norm.manifest->ggml_type);
+            const auto norm_span = [&](std::uint32_t first_row, std::uint32_t span) {
+                gdn_out_prologue_join(*prologue, stream, "GDN output prologue join");
+                const std::uint32_t half = first_row < rows16 ? std::min(span, rows16 - first_row) : 0U;
+                const gprologue::Rows operand{raw, raw_stride, strided.core + std::uint64_t{first_row} * strided.stride, strided.stride,
+                    x16 + z_offset + std::uint64_t{first_row} * x16_width, x16_width,
+                    half ? a16 + std::uint64_t{first_row} * pitch16 : nullptr, pitch16, half,
+                    half ? q8_rows::dense_f16_overflow_counter() : nullptr};
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gdn_out_prologue_kernel, dim3(gprologue::blocks(span, first.value_heads)),
+                    dim3(gprologue::kStripRows * gprologue::kLanes), 0, stream, operand, span, first.value_heads, norm_w, norm_kind,
+                    config.model.rms_norm_epsilon);
+                check_hip(hipGetLastError(), "GDN gated-norm output prologue launch");
+            };
+            if (config.recurrent_storage == GdnRecurrentStorage::value_key)
+                launch_gdn_fp16_chunk_conv_spans<GdnRecurrentStorage::value_key, RecurrentStateType::f32>(strided, count, matrix, conv_state,
+                    conv_w, conv_kind, first.key_heads, first.value_heads, config.model.gdn_qk_l2_epsilon, stream, x16, x16_width, z_offset,
+                    projection_edges, raw, raw_stride, plan.span_rows, norm_span);
+            else with_state_type(config.model.recurrent_state, [&](auto type) {
+                launch_gdn_fp16_chunk_conv_spans<GdnRecurrentStorage::key_value, decltype(type)::value>(strided, count, matrix, conv_state,
+                    conv_w, conv_kind, first.key_heads, first.value_heads, config.model.gdn_qk_l2_epsilon, stream, x16, x16_width, z_offset,
+                    projection_edges, raw, raw_stride, plan.span_rows, norm_span);
+            });
+            check_hip(hipGetLastError(), "GDN fp16 chunk conv/recurrence launch (raw core spans)");
+            static std::once_flag plan_once;
+            std::call_once(plan_once, [&] {
+                const auto bytes = gprologue::span_bytes(plan, count, first.value_width, first.matrix_state.bytes);
+                std::fprintf(stderr, "GDN output prologue: rows %u in %u span(s) of %u rows, raw-O scratch %llu bytes (declared %llu), "
+                    "raw store+load %llu bytes through it, state reload %llu bytes\n", count, plan.spans, plan.span_rows,
+                    static_cast<unsigned long long>(bytes.scratch), static_cast<unsigned long long>(gdn_out_prologue_bytes()),
+                    static_cast<unsigned long long>(bytes.raw_store_load), static_cast<unsigned long long>(bytes.state_reload));
+            });
+            qpf2k_gdn_witness(a16 ? "recurrence qwen-gdn-fp16-chunk (raw core spans, z on the side stream) + gated-norm output prologue/CORE16"
+                                  : "recurrence qwen-gdn-fp16-chunk (raw core spans, z on the side stream) + gated-norm output prologue", count);
             return;
         }
         GdnFp16NormEpilogue epilogue{strided, reinterpret_cast<const void*>(first.tensors.norm.runtime->address),
@@ -5239,6 +5324,7 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
     const std::uint16_t* projection_edges = nullptr;
     // Output prologue route (gdn_out_prologue_requested): set when the decoupled QKV / z projections were launched.
     GdnOutPrologueFork* prologue_fork = nullptr;
+    GdnOutPrologueJoin prologue_join(stream);
     const bool out_prologue = gdn_out_prologue_requested() && !gdn_fp16_chunk::scan_history_requested() && !fused_slot.codes &&
         first.head_dim == gprologue::kHeadDim;
     const auto tiled_in = [&]<class Output>() {
@@ -5265,10 +5351,36 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
             if (q8_rows::tiled::supports_prefill_operand(in16, rows_t, code_epoch)) {
                 using namespace gdn_fp16_chunk;
                 hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
-                if (rows_t == count && (projection_conv_requested() || out_prologue) &&
+                const bool conv_tile_shape = rows_t == count &&
                     first.conv_width == (2U * first.key_heads + first.value_heads) * kD &&
                     first.value_width == first.value_heads * kD &&
-                    hipStreamIsCapturing(stream, &capture) == hipSuccess && capture == hipStreamCaptureStatusNone) {
+                    hipStreamIsCapturing(stream, &capture) == hipSuccess && capture == hipStreamCaptureStatusNone;
+                // Output prologue admission, decided before the route is entered: the lever takes the LDS-convolution
+                // form only together with its own decoupled launches, never the coupled form on its own.
+                // QKV alone (conv_width columns) with the LDS convolution on this stream; z alone (value_width
+                // columns) on the side stream, into the same z rows the coupled launch writes.
+                GdnInputTiled16Site qkv16 = in16, z_rows = in16;
+                qkv16.segments = q8_rows::segments({{reinterpret_cast<const void*>(first.tensors.qkv.runtime->address), first.conv_width}});
+                qkv16.outputs = first.conv_width;
+                z_rows.segments = q8_rows::segments({{reinterpret_cast<const void*>(first.tensors.z.runtime->address), first.value_width}});
+                z_rows.outputs = first.value_width;
+                z_rows.output_stride = first.value_width; z_rows.z_offset = 0U;
+                bool decoupled = false;
+                if (out_prologue && conv_tile_shape) {
+                    const bool sites = q8_rows::tiled::supports_prefill_operand(qkv16, count, code_epoch) &&
+                        q8_rows::tiled::supports_prefill_operand(z_rows, count, code_epoch);
+                    const bool spans = gprologue::span_plan(gdn_out_prologue_bytes(), count, first.value_width, chunk_rows()).admitted();
+                    decoupled = sites && spans;
+                    if (!decoupled) {
+                        static std::once_flag refused_once;
+                        std::call_once(refused_once, [&] {
+                            std::fprintf(stderr, "GDN output prologue refused (the fused norm epilogue runs): %s\n",
+                                !sites ? "the decoupled q|k|v or z projection is not a supported tiled operand"
+                                       : "STRIX_QPF2K_GDN_OUT_PROLOGUE_BYTES declares no raw-O scratch that holds one scan chunk");
+                        });
+                    }
+                }
+                if (conv_tile_shape && (projection_conv_requested() || decoupled)) {
                     const auto z_elements = static_cast<std::uint64_t>(count) * first.value_width;
                     const auto edge_elements = static_cast<std::uint64_t>(projection_tile::count(count)) * projection_tile::slots * first.conv_width;
                     GdnInputConvTileSite site{};
@@ -5283,35 +5395,76 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
                     site.kind = small_weight_kind(first.tensors.conv.manifest->ggml_type);
                     site.key_heads = first.key_heads;
                     site.epsilon = config.model.gdn_qk_l2_epsilon;
-                    bool decoupled = false;
-                    if (out_prologue) {
-                        // QKV alone (conv_width columns) with the LDS convolution on this stream; z alone
-                        // (value_width columns) on the side stream, into the same z rows the coupled launch writes.
+                    // The incumbent launch: q | k | v | z in one grid.
+                    const auto launch_coupled = [&] {
+                        if (code_epoch) q8_rows::tiled::launch_bf16_code_epoch(site, count, stream);
+                        else q8_rows::tiled::launch_tile_epilogue(site, count, stream);
+                    };
+                    if (decoupled) {
                         GdnInputConvTileSite qkv = site;
-                        qkv.segments = q8_rows::segments({{reinterpret_cast<const void*>(first.tensors.qkv.runtime->address), first.conv_width}});
-                        qkv.outputs = first.conv_width;
-                        GdnInputTiled16Site z_rows = in16;
-                        z_rows.segments = q8_rows::segments({{reinterpret_cast<const void*>(first.tensors.z.runtime->address), first.value_width}});
-                        z_rows.outputs = first.value_width;
-                        z_rows.output = site.output; z_rows.output_stride = first.value_width; z_rows.z_offset = 0U;
-                        if (q8_rows::tiled::supports_prefill_operand(static_cast<const GdnInputTiled16Site&>(qkv), count, code_epoch) &&
-                            q8_rows::tiled::supports_prefill_operand(z_rows, count, code_epoch)) {
-                            auto& fork = gdn_out_prologue_fork(stream);
+                        qkv.segments = qkv16.segments;
+                        qkv.outputs = qkv16.outputs;
+                        z_rows.output = site.output;
+                        auto& fork = gdn_out_prologue_fork(stream);
+                        const auto launch_decoupled = [&] {
                             check_hip(hipEventRecord(fork.forked, stream), "GDN output prologue fork");
                             check_hip(hipStreamWaitEvent(fork.side, fork.forked, 0), "GDN output prologue fork wait");
+                            fork.pending = true;
+                            prologue_join.fork = &fork;
                             q8_rows::tiled::launch_prefill_operand(z_rows, count, fork.side, code_epoch);
                             check_hip(hipGetLastError(), "GDN prefill tiled z projection launch (side stream)");
                             check_hip(hipEventRecord(fork.joined, fork.side), "GDN output prologue join record");
                             if (code_epoch) q8_rows::tiled::launch_bf16_code_epoch(qkv, count, stream);
                             else q8_rows::tiled::launch_tile_epilogue(qkv, count, stream);
-                            prologue_fork = &fork;
-                            decoupled = true;
-                        }
-                    }
-                    if (!decoupled) {
-                        if (code_epoch) q8_rows::tiled::launch_bf16_code_epoch(site, count, stream);
-                        else q8_rows::tiled::launch_tile_epilogue(site, count, stream);
-                    }
+                        };
+                        if (gdn_out_prologue_check()) {
+                            // STRIX_QPF2K_GDN_OUT_PROLOGUE_CHECK=1, part 1: the coupled launch first, then the decoupled
+                            // pair, each into the poisoned buffers; every byte a projection writes is compared (z rows,
+                            // tile edges, staged q / k and v rows), so a difference is located in the projection.
+                            const auto rows_p = chunk_plan::padded_rows(count, geometry);
+                            struct Range { const char* name; void* at; std::uint64_t bytes; };
+                            const Range ranges[] = {
+                                {"z rows", site.output, 2U * z_elements},
+                                {"tile edges", site.edges, 2U * edge_elements},
+                                {"q/k rows", site.scratch.q16, 2U * std::uint64_t{2U} * first.key_heads * rows_p * kD},
+                                {"v rows", site.scratch.v16, 2U * std::uint64_t{first.value_heads} * rows_p * kD}};
+                            const auto image = [&](const auto& launch) {
+                                check_hip(hipStreamSynchronize(stream), "GDN output prologue projection check synchronize");
+                                std::uint64_t total = 0;
+                                for (const auto& range : ranges) {
+                                    check_hip(hipMemset(range.at, 0xA5, range.bytes), "GDN output prologue projection check poison");
+                                    total += range.bytes;
+                                }
+                                launch();
+                                check_hip(hipGetLastError(), "GDN output prologue projection check launch");
+                                check_hip(hipStreamSynchronize(fork.side), "GDN output prologue projection check synchronize");
+                                check_hip(hipStreamSynchronize(stream), "GDN output prologue projection check synchronize");
+                                std::vector<std::uint8_t> bytes(total);
+                                std::uint64_t at = 0;
+                                for (const auto& range : ranges) {
+                                    check_hip(hipMemcpy(bytes.data() + at, range.at, range.bytes, hipMemcpyDeviceToHost),
+                                        "GDN output prologue projection check copy");
+                                    at += range.bytes;
+                                }
+                                return bytes;
+                            };
+                            const auto reference = image(launch_coupled);
+                            const auto candidate = image(launch_decoupled);
+                            std::uint64_t differ = 0, at = 0;
+                            for (const auto& range : ranges) {
+                                std::uint64_t range_differ = 0, mismatch = UINT64_MAX;
+                                for (std::uint64_t i = 0; i < range.bytes; ++i)
+                                    if (reference[at + i] != candidate[at + i]) { ++range_differ; if (mismatch == UINT64_MAX) mismatch = i; }
+                                std::fprintf(stderr, "GDN output prologue projection check (%s): rows %u bytes %llu differ %llu first %lld\n",
+                                    range.name, count, static_cast<unsigned long long>(range.bytes),
+                                    static_cast<unsigned long long>(range_differ), mismatch == UINT64_MAX ? -1LL : static_cast<long long>(mismatch));
+                                differ += range_differ;
+                                at += range.bytes;
+                            }
+                            if (differ) throw std::runtime_error("GDN decoupled q|k|v and z projections differ from the coupled q|k|v|z launch");
+                        } else launch_decoupled();
+                        prologue_fork = &fork;
+                    } else launch_coupled();
                     check_hip(hipGetLastError(), "GDN prefill tiled projection convolution launch");
                     static std::once_flag projection_once;
                     std::call_once(projection_once, [&] {
@@ -5461,6 +5614,12 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
     };
     if (strided.compact.qkv) project_activations.template operator()<GdnCompactOutput>();
     else project_activations.template operator()<float>();
+    // Only the row route below takes the output prologue; every other consumer of the projection (the qpf2k and
+    // prefill check modes, the tile kernels) reads z in its own kernels, so it waits for the side stream here.
+    if (prologue_fork && (!rows || check || (qpf2k_check && qpf2k_gdn_parts()))) {
+        gdn_out_prologue_join(*prologue_fork, stream, "GDN output prologue join (check or tile route)");
+        prologue_fork = nullptr;
+    }
     // Decide before the producer: check modes and every fallback must retain FP32 core rows.
     const bool core16_candidate = rows && !check && !qpf2k_check && prepare_core16();
     if (rows && qpf2k_check && qpf2k_gdn_parts() && !check) {
@@ -5486,21 +5645,22 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
     if (!rows || !check) {
         if (rows) {
             if (fused_slot.codes) fused_a8 = &fused_slot;
-            // STRIX_QPF2K_GDN_OUT_PROLOGUE_CHECK=1: the scan with its fused norm epilogue first, on the same inputs
-            // and state; the output projection's operand rows (CORE16 prefix and FP32 tail) are compared byte for byte.
-            static const bool prologue_check = strix::envcfg::flag("STRIX_QPF2K_GDN_OUT_PROLOGUE_CHECK", false);
-            if (prologue_fork && prologue_check) {
+            // STRIX_QPF2K_GDN_OUT_PROLOGUE_CHECK=1, part 2: the incumbent scan with its fused norm epilogue first, on
+            // the projection outputs part 1 proved equal to the coupled launch's and on the same state; the output
+            // projection's operand rows (CORE16 prefix and FP32 tail) and the recurrent state it leaves (matrix and
+            // conv history, which the span scan stores and reloads) are compared byte for byte.
+            if (prologue_fork && gdn_out_prologue_check()) {
                 Qpf2kCore16Route* const route = core16_candidate ? &core16 : nullptr;
-                const auto state_bytes = [&](std::vector<std::uint8_t>& image, bool restore) {
-                    const auto conv = first.conv_state.bytes, matrix = first.matrix_state.bytes;
-                    if (!restore) image.resize(conv + matrix);
-                    const auto kind = restore ? hipMemcpyHostToDevice : hipMemcpyDeviceToHost;
-                    auto* conv_at = reinterpret_cast<void*>(first.conv_state.address);
-                    auto* matrix_at = reinterpret_cast<void*>(first.matrix_state.address);
-                    check_hip(restore ? hipMemcpy(conv_at, image.data(), conv, kind) : hipMemcpy(image.data(), conv_at, conv, kind),
+                const std::uint64_t conv_bytes = first.conv_state.bytes, matrix_bytes = first.matrix_state.bytes;
+                auto* const conv_at = reinterpret_cast<void*>(first.conv_state.address);
+                auto* const matrix_at = reinterpret_cast<void*>(first.matrix_state.address);
+                const auto state_image = [&] {
+                    std::vector<std::uint8_t> image(conv_bytes + matrix_bytes);
+                    check_hip(hipStreamSynchronize(stream), "GDN output prologue check synchronize");
+                    check_hip(hipMemcpy(image.data(), conv_at, conv_bytes, hipMemcpyDeviceToHost), "GDN output prologue check state copy");
+                    check_hip(hipMemcpy(image.data() + conv_bytes, matrix_at, matrix_bytes, hipMemcpyDeviceToHost),
                         "GDN output prologue check state copy");
-                    check_hip(restore ? hipMemcpy(matrix_at, image.data() + conv, matrix, kind)
-                                      : hipMemcpy(image.data() + conv, matrix_at, matrix, kind), "GDN output prologue check state copy");
+                    return image;
                 };
                 const auto operand_image = [&] {
                     check_hip(hipStreamSynchronize(stream), "GDN output prologue check synchronize");
@@ -5515,22 +5675,43 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
                             strided.stride * sizeof(float), row_bytes, count - half_rows, hipMemcpyDeviceToHost), "GDN output prologue check copy");
                     return image;
                 };
-                check_hip(hipStreamWaitEvent(stream, prologue_fork->joined, 0), "GDN output prologue check join");
-                check_hip(hipStreamSynchronize(stream), "GDN output prologue check synchronize");
-                std::vector<std::uint8_t> state;
-                state_bytes(state, false);
+                const auto compare = [&](const char* what, const std::vector<std::uint8_t>& reference, const std::vector<std::uint8_t>& candidate) {
+                    std::uint64_t differ = reference.size() == candidate.size() ? 0U : 1U, mismatch = UINT64_MAX;
+                    for (std::uint64_t i = 0; i < reference.size() && i < candidate.size(); ++i)
+                        if (reference[i] != candidate[i]) { ++differ; if (mismatch == UINT64_MAX) mismatch = i; }
+                    std::fprintf(stderr, "GDN output prologue check (%s): rows %u bytes %llu differ %llu first %lld\n", what, count,
+                        static_cast<unsigned long long>(reference.size()), static_cast<unsigned long long>(differ),
+                        mismatch == UINT64_MAX ? -1LL : static_cast<long long>(mismatch));
+                    return differ;
+                };
+                // Before each arm the operand rows are poisoned: a row an arm fails to write must not keep the other
+                // arm's bytes, and the row pad no arm writes holds the same bytes in both images.
+                const auto poison_operand = [&] {
+                    check_hip(hipStreamSynchronize(stream), "GDN output prologue check synchronize");
+                    const std::uint32_t half_rows = route ? route->rows : 0U;
+                    if (half_rows)
+                        check_hip(hipMemset(qpf2k_core16_scratch(stream, half_rows, qpf2k_core16_pitch(first)), 0xA5,
+                            std::uint64_t{half_rows} * qpf2k_core16_pitch(first) * sizeof(_Float16)), "GDN output prologue check poison");
+                    for (std::uint32_t row = 0; row < count; ++row)
+                        check_hip(hipMemset(strided.core + std::uint64_t{row} * strided.stride, 0xA5,
+                            std::uint64_t{first.value_width} * sizeof(float)), "GDN output prologue check poison");
+                };
+                gdn_out_prologue_join(*prologue_fork, stream, "GDN output prologue check join");
+                const auto state_in = state_image();
+                poison_operand();
                 enqueue_gdn_prefill_core_rows(tiles, strided, input_stride, config, fused_a8, qpf2k_gdn_parts(), route, x16, projection_edges);
                 const auto reference = operand_image();
-                state_bytes(state, true);
+                const auto reference_state = state_image();
+                poison_operand();
+                check_hip(hipMemcpy(conv_at, state_in.data(), conv_bytes, hipMemcpyHostToDevice), "GDN output prologue check state restore");
+                check_hip(hipMemcpy(matrix_at, state_in.data() + conv_bytes, matrix_bytes, hipMemcpyHostToDevice),
+                    "GDN output prologue check state restore");
                 enqueue_gdn_prefill_core_rows(tiles, strided, input_stride, config, fused_a8, qpf2k_gdn_parts(), route, x16, projection_edges,
                     prologue_fork);
                 const auto candidate = operand_image();
-                std::uint64_t differ = reference.size() == candidate.size() ? 0U : 1U, mismatch = UINT64_MAX;
-                for (std::uint64_t i = 0; i < reference.size() && i < candidate.size(); ++i)
-                    if (reference[i] != candidate[i]) { ++differ; if (mismatch == UINT64_MAX) mismatch = i; }
-                std::fprintf(stderr, "GDN output prologue check: rows %u bytes %llu differ %llu first %lld\n", count,
-                    static_cast<unsigned long long>(reference.size()), static_cast<unsigned long long>(differ),
-                    mismatch == UINT64_MAX ? -1LL : static_cast<long long>(mismatch));
+                const auto candidate_state = state_image();
+                const std::uint64_t differ = compare("operand rows", reference, candidate) +
+                    compare("recurrent state", reference_state, candidate_state);
                 if (differ) throw std::runtime_error("GDN gated-norm output prologue differs from the scan's fused norm epilogue");
             } else
             enqueue_gdn_prefill_core_rows(tiles, strided, input_stride, config, fused_a8, qpf2k_gdn_parts(),
@@ -5913,6 +6094,26 @@ static void enqueue_gdn_row_span_commit_layer(const GdnRowSpanLayer& layer, cons
     check_hip(hipGetLastError(), "GDN window commit launch");
 }
 
+// Output-norm prologue fork of `stream` (gdn_out_prologue_fork above): defined here, outside the launcher's internal
+// namespace, because it is the public release entry (include/strix/hip_gdn_launcher.hpp).
+void gdn_out_prologue_release(void* stream) {
+    auto& all = gdn_out_prologue_forks();
+    int device = 0;
+    if (hipGetDevice(&device) != hipSuccess) return;
+    GdnOutPrologueFork fork;
+    {
+        const std::lock_guard lock(all.mutex);
+        const auto found = all.forks.find(std::make_pair(device, static_cast<hipStream_t>(stream)));
+        if (found == all.forks.end()) return;
+        fork = found->second;
+        all.forks.erase(found);
+    }
+    // The side stream's last launches write the execution stream's scratch: drained before anything is destroyed.
+    (void)hipStreamSynchronize(fork.side);
+    (void)hipEventDestroy(fork.joined);
+    (void)hipEventDestroy(fork.forked);
+    (void)hipStreamDestroy(fork.side);
+}
 // Multi-layer, multi-span persistent commit (ops/recur/gated_delta_commit_span.hpp). STRIX_GDN_COMMIT_SPANS=1 (default
 // off: the per-layer launches) routes the callers that commit several layers or sessions through it; the
 // window-accumulate cadence always uses it (its only standalone commit). Same per-head update as the per-layer launch.
@@ -5921,27 +6122,27 @@ bool gdn_row_span_commit_spans_enabled() {
     return on;
 }
 namespace {
-// STRIX_GDN_COMMIT_SPANS_LAYERS = 1..6 (default 5): layers per launch. STRIX_GDN_COMMIT_SPANS_GROUPS = 1..1024
-// (default 160): persistent work groups per launch. Neither changes a value.
+// STRIX_GDN_COMMIT_SPANS_LAYERS = 1.. : layers per launch (unset or 0: as many whole layers as fit the span table).
+// STRIX_GDN_COMMIT_SPANS_GROUPS = 1..1024: persistent work groups per launch (unset or 0: one per compute unit the
+// runtime reports for the launch's device; no count is compiled in). Neither changes a value.
 std::uint32_t gdn_commit_spans_layers() {
-    static const std::uint32_t layers = [] {
-        const char* v = ::strix::levers::raw("STRIX_GDN_COMMIT_SPANS_LAYERS");
-        const int n = v ? std::atoi(v) : static_cast<int>(gcommit::kDefaultLayers);
-        return n >= 1 && n <= static_cast<int>(gcommit::kMaxLayers) ? static_cast<std::uint32_t>(n) : gcommit::kDefaultLayers;
-    }();
+    static const std::uint32_t layers = strix::envcfg::number<std::uint32_t>("STRIX_GDN_COMMIT_SPANS_LAYERS", 0U, 0U, gcommit::kMaxSpans);
     return layers;
 }
 std::uint32_t gdn_commit_spans_groups() {
-    static const std::uint32_t groups = [] {
-        const char* v = ::strix::levers::raw("STRIX_GDN_COMMIT_SPANS_GROUPS");
-        const int n = v ? std::atoi(v) : static_cast<int>(gcommit::kDefaultGroups);
-        return n >= 1 && n <= static_cast<int>(gcommit::kMaxGroups) ? static_cast<std::uint32_t>(n) : gcommit::kDefaultGroups;
-    }();
+    static const std::uint32_t groups = strix::envcfg::number<std::uint32_t>("STRIX_GDN_COMMIT_SPANS_GROUPS", 0U, 0U, gcommit::kMaxGroups);
     return groups;
+}
+// Compute units of the current device as the runtime reports them (0: not reported; the plan then keeps the plain grid).
+std::uint32_t gdn_commit_spans_compute_units() {
+    const auto& device = hip::arch::detail::current_device_caps();
+    const unsigned units = hip::arch::compute_units_from(device.arch, device.compute_units);
+    return units ? units : device.compute_units;
 }
 // One launch over at most kMaxSpans validated spans.
 void enqueue_gdn_commit_span_table(std::span<const GdnRowSpanCommitSpan> spans, const HipGdnLauncherConfig& config,
     hipStream_t stream) {
+    if (spans.empty() || spans.size() > gcommit::kMaxSpans) throw std::logic_error("GDN multi-span commit launch exceeds its span table");
     const auto shape = gdn_row_span_shape(config.model);
     gcommit::Table table{};
     for (std::size_t i = 0; i < spans.size(); ++i)
@@ -5951,22 +6152,23 @@ void enqueue_gdn_commit_span_table(std::span<const GdnRowSpanCommitSpan> spans, 
     const auto layout = gdn_row_span_saved(config.model, nullptr);
     const auto count = static_cast<std::uint32_t>(spans.size());
     const auto geometry = gcommit::geometry(shape.value_heads, shape.head_dim, shape.conv_width);
-    const auto grid = dim3(gcommit::groups(gcommit::total_units(geometry, count), gdn_commit_spans_groups()));
+    const auto grid = dim3(gcommit::groups(gcommit::total_units(geometry, count), gdn_commit_spans_compute_units(),
+        gdn_commit_spans_groups()));
     const auto block = dim3(gcommit::kWaves * 32U);
-    const bool accum = gdn_state_window_accum(config);
-    const auto launch = [&]<GdnRecurrentStorage Storage>() {
-        with_state_type(config.model.recurrent_state, [&]([[maybe_unused]] auto state_type) {
-            constexpr RecurrentStateType S = decltype(state_type)::value;
-            if (accum)
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_row_span_commit_spans_kernel<Storage, S, RecurrentStateCadence::window>),
-                    grid, block, 0, stream, table, count, layout, shape.key_heads, shape.value_heads, shape.head_dim, shape.conv_width);
-            else
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_row_span_commit_spans_kernel<Storage, S, RecurrentStateCadence::row>),
-                    grid, block, 0, stream, table, count, layout, shape.key_heads, shape.value_heads, shape.head_dim, shape.conv_width);
-        });
+    const auto launch = [&]<GdnRecurrentStorage Storage, RecurrentStateCadence C>(auto state_type) {
+        constexpr RecurrentStateType S = decltype(state_type)::value;
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_row_span_commit_spans_kernel<Storage, S, C>), grid, block, 0, stream,
+            table, count, layout, shape.key_heads, shape.value_heads, shape.head_dim, shape.conv_width);
     };
-    if (config.recurrent_storage == GdnRecurrentStorage::value_key) launch.template operator()<GdnRecurrentStorage::value_key>();
-    else launch.template operator()<GdnRecurrentStorage::key_value>();
+    const auto storage = [&]<RecurrentStateCadence C>(auto state_type) {
+        if (config.recurrent_storage == GdnRecurrentStorage::value_key) launch.template operator()<GdnRecurrentStorage::value_key, C>(state_type);
+        else launch.template operator()<GdnRecurrentStorage::key_value, C>(state_type);
+    };
+    // The window cadence exists for 16-bit states only: no f32 instance of it is built.
+    if (gdn_state_window_accum(config))
+        with_state16_type(config.model.recurrent_state, [&](auto state_type) { storage.template operator()<RecurrentStateCadence::window>(state_type); });
+    else
+        with_state_type(config.model.recurrent_state, [&](auto state_type) { storage.template operator()<RecurrentStateCadence::row>(state_type); });
     check_hip(hipGetLastError(), "GDN multi-span commit launch");
 }
 // Matrix and conv-history bytes of every span, in span order (STRIX_GDN_COMMIT_SPANS_CHECK).
@@ -6023,7 +6225,16 @@ void gdn_row_span_commit_spans_enqueue(std::span<const GdnRowSpanCommitSpan> spa
             enqueue_gdn_commit_span_table(spans.subspan(first, std::min<std::size_t>(per_launch, spans.size() - first)), config, native);
     };
     // STRIX_GDN_COMMIT_SPANS_CHECK=1 (row cadence): the per-layer launches on the same inputs, every state byte compared.
+    // The window cadence has no per-layer kernel to compare with (this launch is its only standalone commit): the
+    // check cannot run there and says so, once, instead of passing silently.
     static const bool check = strix::envcfg::flag("STRIX_GDN_COMMIT_SPANS_CHECK", false);
+    if (check && accum) {
+        static std::once_flag skipped_once;
+        std::call_once(skipped_once, [] {
+            std::fprintf(stderr, "GDN multi-span commit check: SKIPPED under STRIX_RECURRENT_STATE_ACCUM=window (no per-layer "
+                "reference of that cadence; qualify STRIX_GDN_COMMIT_SPANS_CHECK=1 under the row cadence first)\n");
+        });
+    }
     if (!check || accum) {
         run();
         return;
@@ -6147,7 +6358,7 @@ void gdn_row_span_commit_cohort_launch(std::span<const HipGdnRowSpanCommitSessio
     spans.reserve(lead.rows.size() * sessions.size());
     for (std::size_t layer = 0; layer < lead.rows.size(); ++layer)
         for (const auto& session : sessions) {
-            if (*session.rows[layer].layer != *lead.rows[layer].layer)
+            if (!session.rows[layer].layer || session.rows[layer].layer != lead.rows[layer].layer)
                 throw std::invalid_argument("GDN cohort commit sessions list their layers in different orders");
             spans.push_back({bind_gdn_row_span({&session.rows[layer], 1U}, *session.config, false).layer, session.config->control});
         }

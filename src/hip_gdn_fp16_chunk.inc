@@ -213,6 +213,18 @@ struct RawCore {
     __device__ void weights(unsigned, float (&)[4]) const {}
     __device__ void operator()(std::uint64_t, unsigned, const float (&)[4], const float (&)[4], const float (&)[4]) const {}
 };
+// RawCore over a chunk span of the call: the launch runs chunks [chunk_first, chunk_first + chunk_count) only and stores
+// their raw rows densely (call row r at raw + (r - chunk_first * C) * raw_stride). Every span launch loads the state and
+// stores it on a chunk boundary, i.e. the spans are an aligned split of the call (bitwise invariant, contract above; a
+// 16-bit state is already rounded at every chunk boundary and its store round trip is idempotent).
+struct RawCoreSpan {
+    static constexpr bool kRows = false;
+    float* raw;
+    std::uint64_t raw_stride;
+    std::uint32_t chunk_first, chunk_count;
+    __device__ void weights(unsigned, float (&)[4]) const {}
+    __device__ void operator()(std::uint64_t, unsigned, const float (&)[4], const float (&)[4], const float (&)[4]) const {}
+};
 
 // Pack the last four projection rows into the history for one channel.
 template <bool B16, bool Projected = false>
@@ -321,6 +333,34 @@ inline bool gdn_fp16_chunk_supported(std::uint32_t head_dim, std::uint32_t key_h
 inline std::uint16_t* gdn_fp16_chunk_input16(hipStream_t stream, std::uint32_t rows, std::uint64_t width) {
     return static_cast<std::uint16_t*>(gdn_fp16_chunk::persistent_scratch(stream, 2U * rows * width, 1U));
 }
+namespace gdn_fp16_chunk {
+// Operands of one call of the route: the per-stream scratch and the conv inputs of the scan and of preparation
+// (preparation reads the projection's tile edges when the projection ran the convolution).
+struct RouteInputs {
+    Scratch scratch;
+    Conv conv, prep_conv;
+};
+inline RouteInputs route_inputs(std::uint32_t count, std::uint16_t* conv_state, const void* conv_weights, SmallWeightKind conv_kind,
+    std::uint32_t key_heads, std::uint32_t value_heads, hipStream_t stream, const std::uint16_t* x16, std::uint64_t x16_stride,
+    std::uint64_t z_offset, const std::uint16_t* projection_edges) {
+    const unsigned geometry = chunk_rows();
+    void* base = persistent_scratch(stream, scratch_bytes(count, key_heads, value_heads, geometry));
+    const Conv conv{conv_state, conv_weights, conv_kind, x16, x16_stride, z_offset};
+    const auto edge_width = (2U * key_heads + value_heads) * kD;
+    return {scratch_view(base, count, key_heads, value_heads, geometry), conv,
+        projection_edges ? Conv{conv_state, conv_weights, conv_kind, projection_edges, edge_width} : conv};
+}
+// The new conv history, after both readers of the old one (preparation and the scan).
+inline void enqueue_conv_history(GdnPrefillRows rows, std::uint32_t count, const RouteInputs& in, std::uint16_t* conv_state,
+    std::uint32_t key_heads, std::uint32_t value_heads, hipStream_t stream, bool projected) {
+    if (projected) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, projected_conv_history_kernel, dim3(2U * key_heads + value_heads), dim3(128), 0, stream,
+        rows, count, in.prep_conv, conv_state);
+    else if (in.conv.x16) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(conv_history_kernel<true>), dim3(2U * key_heads + value_heads), dim3(128), 0, stream,
+        rows, count, in.conv, conv_state);
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(conv_history_kernel<false>), dim3(2U * key_heads + value_heads), dim3(128), 0, stream,
+        rows, count, in.conv, conv_state);
+}
+} // namespace gdn_fp16_chunk
 template <GdnRecurrentStorage Storage, class Epilogue = gdn_fp16_chunk::RawCore,
     strix::RecurrentStateType State = strix::RecurrentStateType::f32>
 void launch_gdn_fp16_chunk_conv_fast(GdnPrefillRows rows, std::uint32_t count, void* state, std::uint16_t* conv_state,
@@ -331,25 +371,45 @@ void launch_gdn_fp16_chunk_conv_fast(GdnPrefillRows rows, std::uint32_t count, v
     if (!gdn_fp16_chunk_supported(gdn_fp16_chunk::kD, key_heads, value_heads, rows))
         throw std::runtime_error("GDN fp16 chunk: unsupported geometry or alignment");
     using namespace gdn_fp16_chunk;
-    const unsigned geometry = chunk_rows();
-    void* base = persistent_scratch(stream, scratch_bytes(count, key_heads, value_heads, geometry));
-    const auto scratch = scratch_view(base, count, key_heads, value_heads, geometry);
-    const Conv conv{conv_state, conv_weights, conv_kind, x16, x16_stride, z_offset};
-    const auto edge_width = (2U * key_heads + value_heads) * kD;
-    const Conv prep_conv = projection_edges ? Conv{conv_state, conv_weights, conv_kind, projection_edges, edge_width} : conv;
-    enqueue_gdn_fp16_chunk_prep(scratch, rows, count, prep_conv, key_heads, value_heads, epsilon, stream, projection_edges != nullptr);
+    const auto in = route_inputs(count, conv_state, conv_weights, conv_kind, key_heads, value_heads, stream, x16, x16_stride, z_offset,
+        projection_edges);
+    enqueue_gdn_fp16_chunk_prep(in.scratch, rows, count, in.prep_conv, key_heads, value_heads, epsilon, stream, projection_edges != nullptr);
     if (projection_edges && x16 && scan_history_requested()) {
-        enqueue_gdn_fp16_chunk_scan<Storage, ProjectedHistoryEpilogue<Epilogue>, State>(scratch, rows, count, state, conv, key_heads, value_heads, stream,
-            ProjectedHistoryEpilogue<Epilogue>{epilogue, prep_conv, conv_state});
+        enqueue_gdn_fp16_chunk_scan<Storage, ProjectedHistoryEpilogue<Epilogue>, State>(in.scratch, rows, count, state, in.conv, key_heads, value_heads, stream,
+            ProjectedHistoryEpilogue<Epilogue>{epilogue, in.prep_conv, conv_state});
         if (hipGetLastError() != hipSuccess) throw std::runtime_error("GDN fp16 chunk: scan with history launch failed");
         return;
     }
-    enqueue_gdn_fp16_chunk_scan<Storage, Epilogue, State>(scratch, rows, count, state, conv, key_heads, value_heads, stream, epilogue);
-    if (projection_edges) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, projected_conv_history_kernel, dim3(2U * key_heads + value_heads), dim3(128), 0, stream,
-        rows, count, prep_conv, conv_state);
-    else if (x16) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(conv_history_kernel<true>), dim3(2U * key_heads + value_heads), dim3(128), 0, stream,
-        rows, count, conv, conv_state);
-    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(conv_history_kernel<false>), dim3(2U * key_heads + value_heads), dim3(128), 0, stream,
-        rows, count, conv, conv_state);
+    enqueue_gdn_fp16_chunk_scan<Storage, Epilogue, State>(in.scratch, rows, count, state, in.conv, key_heads, value_heads, stream, epilogue);
+    enqueue_conv_history(rows, count, in, conv_state, key_heads, value_heads, stream, projection_edges != nullptr);
+    if (hipGetLastError() != hipSuccess) throw std::runtime_error("GDN fp16 chunk: launch failed");
+}
+// The route with the scan split into chunk spans (the output-norm prologue, ops/recur/gated_delta_out_prologue.hpp):
+// preparation once, then per span the RawCoreSpan scan into `raw` (span_rows x raw_stride floats, overwritten by every
+// span) followed by after_span(first_row, rows), the caller's reader of those raw rows on `stream`, then the conv
+// history. span_rows is a positive multiple of the chunk. Same values as one launch_gdn_fp16_chunk_conv_fast<RawCore>.
+template <GdnRecurrentStorage Storage, strix::RecurrentStateType State, class AfterSpan>
+void launch_gdn_fp16_chunk_conv_spans(GdnPrefillRows rows, std::uint32_t count, void* state, std::uint16_t* conv_state,
+    const void* conv_weights, SmallWeightKind conv_kind, std::uint32_t key_heads, std::uint32_t value_heads, float epsilon,
+    hipStream_t stream, const std::uint16_t* x16, std::uint64_t x16_stride, std::uint64_t z_offset,
+    const std::uint16_t* projection_edges, float* raw, std::uint64_t raw_stride, std::uint32_t span_rows, AfterSpan&& after_span) {
+    if (!count) return;
+    using namespace gdn_fp16_chunk;
+    if (!gdn_fp16_chunk_supported(kD, key_heads, value_heads, rows))
+        throw std::runtime_error("GDN fp16 chunk: unsupported geometry or alignment");
+    const std::uint32_t chunk = chunk_rows();
+    if (!raw || !span_rows || span_rows % chunk != 0U || scan_history_requested())
+        throw std::logic_error("GDN fp16 chunk spans: a span is whole chunks of the scan without its history epilogue");
+    const auto in = route_inputs(count, conv_state, conv_weights, conv_kind, key_heads, value_heads, stream, x16, x16_stride, z_offset,
+        projection_edges);
+    enqueue_gdn_fp16_chunk_prep(in.scratch, rows, count, in.prep_conv, key_heads, value_heads, epsilon, stream, projection_edges != nullptr);
+    for (std::uint32_t first = 0; first < count; first += span_rows) {
+        const std::uint32_t span = std::min(span_rows, count - first);
+        enqueue_gdn_fp16_chunk_scan<Storage, RawCoreSpan, State>(in.scratch, rows, count, state, in.conv, key_heads, value_heads, stream,
+            RawCoreSpan{raw, raw_stride, first / chunk, span_rows / chunk});
+        if (hipGetLastError() != hipSuccess) throw std::runtime_error("GDN fp16 chunk: span scan launch failed");
+        after_span(first, span);
+    }
+    enqueue_conv_history(rows, count, in, conv_state, key_heads, value_heads, stream, projection_edges != nullptr);
     if (hipGetLastError() != hipSuccess) throw std::runtime_error("GDN fp16 chunk: launch failed");
 }

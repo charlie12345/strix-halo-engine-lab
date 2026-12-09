@@ -13,11 +13,15 @@
 
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace strix {
 
 inline constexpr const char* kRecurrentStateEnv = "STRIX_RECURRENT_STATE";
 inline constexpr const char* kRecurrentStateAccumEnv = "STRIX_RECURRENT_STATE_ACCUM";
+static_assert(std::string_view(kRecurrentStateEnv) == "STRIX_RECURRENT_STATE" &&
+              std::string_view(kRecurrentStateAccumEnv) == "STRIX_RECURRENT_STATE_ACCUM",
+              "the resolver reads these names as literals (recurrent_state_policy)");
 
 struct RecurrentStatePolicy {
     RecurrentStateType type = RecurrentStateType::f32;
@@ -56,8 +60,10 @@ struct RecurrentStatePolicy {
 // Process-wide resolution (read once, recorded).
 [[nodiscard]] inline RecurrentStatePolicy recurrent_state_policy() {
     static const RecurrentStatePolicy policy = [] {
-        const char* raw = envcfg::text(kRecurrentStateEnv);
-        const char* raw_accum = envcfg::text(kRecurrentStateAccumEnv);
+        // Literal names at the read site: the switch census and the lever registry (tools/levers_registry_gen.py)
+        // see only literals, and every bit-changing switch must have its registry row.
+        const char* raw = envcfg::text("STRIX_RECURRENT_STATE");
+        const char* raw_accum = envcfg::text("STRIX_RECURRENT_STATE_ACCUM");
         const auto resolved = recurrent_state_policy_from(raw, raw_accum);
         envcfg::record(kRecurrentStateEnv, raw, recurrent_state_type_name(resolved.type));
         envcfg::record(kRecurrentStateAccumEnv, raw_accum, recurrent_state_cadence_name(resolved.cadence));

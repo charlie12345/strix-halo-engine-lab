@@ -2,9 +2,10 @@
 // gated_delta_commit_span.hpp): host oracle.
 // 1. Plan: the persistent schedule (wave w of W runs units w, w + W, ...) runs every unit of every span exactly once
 //    for any wave count; the unit decode is a bijection onto (span, local unit); work groups never exceed the request
-//    or the need.
-// 2. Launch plan: layer-major items in launches of whole layers x every session, never above the table (30 layers x 8
-//    sessions at 5 layers per launch = 6 launches of 40 spans; 6 layers = 5 launches of 48).
+//    or the need, follow the reported compute units when nothing is requested, and no count is assumed for an
+//    unreported device.
+// 2. Launch plan: layer-major items in launches of whole layers x every session, never above the table (8 sessions:
+//    6 layers = 48 spans per launch unless fewer layers are requested).
 // 3. Oracle: a host model of the kernel (unit -> state tile or conv group, lane l holding keys l, l + 32, l + 64,
 //    l + 96, the window step per pending row, one load and one store per tile) applied to several spans in a shuffled
 //    wave order leaves every span's state matrix and conv history bitwise equal to the per-layer serial commit
@@ -42,15 +43,20 @@ void check(bool ok, const char* what) {
 }
 
 void check_schedule() {
-    bool once = true, decode = true, sums = true, groups_ok = true;
+    bool once = true, decode = true, sums = true, groups_ok = true, derived = true;
     for (const std::uint32_t heads : {4U, 16U, 32U, 48U}) {
         const auto g = plan::geometry(heads, 128U, (2U * (heads / 2U) + heads) * 128U);
         for (const std::uint32_t spans : {1U, 2U, 7U, 8U, 40U, plan::kMaxSpans}) {
             const auto total = plan::total_units(g, spans);
+            const std::uint32_t needed = (total + plan::kWaves - 1U) / plan::kWaves;
+            // No explicit request: the reported compute units, whatever the device; unreported: the plain grid.
+            for (const std::uint32_t units : {1U, 8U, 20U, 40U, 304U})
+                derived = derived && plan::groups(total, units) == std::min(units, needed) &&
+                    plan::groups(total, units, 3U) == std::min(3U, needed);
+            derived = derived && plan::groups(total, 0U) == needed && plan::groups(total, 0U, 5000U) == std::min(plan::kMaxGroups, needed);
             for (const std::uint32_t groups : {1U, 3U, 160U, 1024U}) {
-                const std::uint32_t waves = plan::groups(total, groups) * plan::kWaves;
-                groups_ok = groups_ok && plan::groups(total, groups) <= groups &&
-                    plan::groups(total, groups) <= (total + plan::kWaves - 1U) / plan::kWaves;
+                const std::uint32_t waves = plan::groups(total, 40U, groups) * plan::kWaves;
+                groups_ok = groups_ok && plan::groups(total, 40U, groups) <= groups && plan::groups(total, 40U, groups) <= needed;
                 std::vector<unsigned> seen(total);
                 std::uint64_t counted = 0;
                 for (std::uint32_t wave = 0; wave < waves; ++wave) {
@@ -75,14 +81,18 @@ void check_schedule() {
     check(sums, "wave_units matches the schedule");
     check(decode, "unit decode is a bijection onto (span, local unit)");
     check(groups_ok, "work groups stay within the request and the need");
+    check(derived, "without a request the work groups follow the reported compute units (none assumed when unreported)");
+    check(plan::groups(0U, 40U) == 1U && plan::groups(0U, 0U) == 1U, "an empty launch still has one work group");
     check(plan::admits(32U, 128U, 6144U) && !plan::admits(32U, 100U, 6144U) && !plan::admits(32U, 128U, 6100U) &&
         !plan::admits(0U, 128U, 6144U), "geometry admission");
 }
 
 void check_launch_plan() {
-    check(plan::launch_items(8U, 5U) == 40U && plan::launches(30U * 8U, 40U) == 6U, "30 layers x 8 sessions at 5 layers: 6 launches of 40");
-    check(plan::launch_items(8U, 6U) == 48U && plan::launches(30U * 8U, 48U) == 5U, "6 layers x 8 sessions: 5 launches of 48");
-    check(plan::launch_items(1U) == plan::kDefaultLayers && plan::launches(30U, plan::kDefaultLayers) == 6U, "one session: 5 layers per launch");
+    check(plan::launch_items(8U, 5U) == 40U && plan::launches(30U * 8U, 40U) == 6U, "30 layers x 8 sessions at 5 requested layers: 6 launches of 40");
+    check(plan::launch_items(8U) == 48U && plan::launch_items(8U, 6U) == 48U && plan::launch_items(8U, 9U) == 48U &&
+        plan::launches(30U * 8U, 48U) == 5U, "8 sessions without a request: the 6 layers that fit, 5 launches of 48");
+    check(plan::launch_items(1U) == plan::kMaxSpans && plan::launch_items(1U, 5U) == 5U && plan::launches(30U, 5U) == 6U,
+        "one session: a full table, or the requested layers");
     check(plan::launch_items(32U, 5U) == 32U && plan::launch_items(64U, 5U) == plan::kMaxSpans && plan::launch_items(0U) == 0U,
         "wide cohorts keep whole layers while they fit, then full tables");
     bool bounded = true, whole = true, covered = true;
@@ -232,7 +242,7 @@ void check_oracle(RecurrentStateCadence cadence, const char* what) {
     const auto spans = static_cast<std::uint32_t>(candidate.size());
     const auto g = plan::geometry(shape.value_heads, kD, (2U * shape.key_heads + shape.value_heads) * kD);
     const auto total = plan::total_units(g, spans);
-    const std::uint32_t waves = plan::groups(total, 7U) * plan::kWaves;
+    const std::uint32_t waves = plan::groups(total, 0U, 7U) * plan::kWaves;
     std::vector<std::uint32_t> order(waves);
     std::iota(order.begin(), order.end(), 0U);
     std::shuffle(order.begin(), order.end(), rng);

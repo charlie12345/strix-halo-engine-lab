@@ -2,14 +2,29 @@
 // F9 `recur`, kind gated_delta: gated RMS output norm as a prologue of the output projection (host and device).
 //
 // The fused prefill scan applies y = RMSNorm_g(O) * sigmoid(z) in its epilogue, so it must wait for the z projection.
-// This form lets the scan store the raw recurrence outputs O (its RawCore epilogue, the same FP32 row bytes) while the
-// z projection runs on a second stream, and applies the norm afterwards, row-panel-major, immediately before the
-// output projection reads its operand:
+// This form lets the scan store the raw recurrence outputs O (a RawCore epilogue never reads z) while the z projection
+// runs on a second stream, and applies the norm afterwards, immediately before the output projection reads its operand:
 //
 //   y[c] = O[c] * rsqrtf(sum128(O * O) / head_dim + eps) * g[c] * (1 / (1 + expf(-z[c])))        c = 0 .. 127
 //
 // the expression of gated_delta_window.hpp's norm (norm_kernel / recurrent_norm_rows) and of the prefill epilogues, in
 // the same operation order. sum128 is the 128-leaf halving tree t[l] = t[l] + t[l + h], h = 64 .. 1.
+//
+// Row spans and bytes. y is one FP32 expression rounded once (to FP16 for the CORE16 operand rows), so the value handed
+// from the scan to the norm must be FP32: a narrower hand-off rounds twice and changes bits. Handing over a whole call
+// costs, per channel and row, one FP32 store and one FP32 load that the fused epilogue does not have (+8 B; a
+// 2048 x 4096 call is 33.5 MB of raw O, far beyond any cache). The route therefore never hands over a whole call: the
+// scan runs in spans of whole chunks (span_plan) and every span writes its raw O into ONE scratch of span_rows rows
+// that the norm of that span reads back before the next span overwrites it. Per channel and row the route moves
+//   scan:  +4 B store of raw O into the scratch        (fused: 0; the same scratch lines every span)
+//   norm:  +4 B load of raw O from the scratch         (fused: 0)
+//          2 B load of z, 2 B store of the FP16 operand, or 4 B store of an FP32 tail row    (fused: the same bytes)
+// plus, per span after the first, one store and one load of the recurrent state (the scan launch boundary).
+// The scratch is the only memory the fused route does not touch. Its size is the operator's declaration
+// (STRIX_QPF2K_GDN_OUT_PROLOGUE_BYTES; no size is compiled in and none is derived from a device name). Whether those
+// +8 B stay in a cache or reach memory depends on that declaration against the device's cache and on what runs beside
+// it (the scan's own operands and the z projection share that cache): 0 B of extra memory traffic is the lower bound,
+// +8 B per channel and row (the whole-call figure) the upper bound, and only a device counter decides between them.
 //
 // 4-lane form. A (row, head) pair is owned by 4 adjacent lanes; lane p holds the 32 channels 32 s + 8 p + i
 // (s = 0..3 the K32 stage, i = 0..7), i.e. per stage the four lanes read 32 contiguous channels. The tree becomes
@@ -48,13 +63,48 @@ static_assert(kLanes * kStages * kStageValues == kHeadDim);
 STRIX_GDN_PROLOGUE_HD constexpr std::uint32_t channel(std::uint32_t stage, std::uint32_t part, std::uint32_t i) {
     return 32U * stage + kStageValues * part + i;
 }
-// Row-panel-major raster: consecutive work groups take every head of one 64-row strip, then the next strip, so a
-// strip's O and z rows are read once from memory and stay cache-resident for the projection that follows.
+// Raster of one span: consecutive work groups take every head of one 64-row strip, then the next strip, the order the
+// scan stored the span's rows in.
 constexpr std::uint32_t strips(std::uint32_t rows) { return rows / kStripRows + (rows % kStripRows != 0U); }
 constexpr std::uint32_t blocks(std::uint32_t rows, std::uint32_t value_heads) { return strips(rows) * value_heads; }
 struct Block { std::uint32_t first_row, head; };
 STRIX_GDN_PROLOGUE_HD constexpr Block block(std::uint32_t index, std::uint32_t value_heads) {
     return {index / value_heads * kStripRows, index % value_heads};
+}
+
+// Span plan of one call of `count` rows. budget_bytes is the declared size of the raw-O scratch, value_width the FP32
+// values of one row (value_heads x 128), chunk_rows the scan's chunk (its launch boundary: a span is whole chunks, so
+// every span is an aligned call split of the scan). span_rows = 0: refused (not one chunk of rows fits the budget).
+struct SpanPlan {
+    std::uint32_t span_rows = 0;  // rows of every span but the last (a multiple of chunk_rows)
+    std::uint32_t spans = 0;      // scan + norm launch pairs of the call
+    constexpr bool admitted() const { return span_rows != 0U; }
+};
+constexpr std::uint64_t raw_row_bytes(std::uint32_t value_width) { return std::uint64_t{value_width} * sizeof(float); }
+constexpr SpanPlan span_plan(std::uint64_t budget_bytes, std::uint32_t count, std::uint32_t value_width, std::uint32_t chunk_rows) {
+    if (count == 0U || value_width == 0U || chunk_rows == 0U) return {};
+    const std::uint64_t chunks_fit = budget_bytes / (raw_row_bytes(value_width) * chunk_rows);
+    if (chunks_fit == 0U) return {};
+    const std::uint64_t chunks = (std::uint64_t{count} + chunk_rows - 1U) / chunk_rows;
+    const std::uint64_t span_chunks = chunks_fit < chunks ? chunks_fit : chunks;
+    return {static_cast<std::uint32_t>(span_chunks * chunk_rows), static_cast<std::uint32_t>((chunks + span_chunks - 1U) / span_chunks)};
+}
+// Rows of span `index` (the last span takes the remainder) and its first row.
+constexpr std::uint32_t span_first(const SpanPlan& plan, std::uint32_t index) { return index * plan.span_rows; }
+constexpr std::uint32_t span_count(const SpanPlan& plan, std::uint32_t index, std::uint32_t count) {
+    const std::uint32_t first = span_first(plan, index);
+    return first >= count ? 0U : count - first < plan.span_rows ? count - first : plan.span_rows;
+}
+// The route's byte accounting against the fused epilogue, for one call (the header's table as numbers).
+struct SpanBytes {
+    std::uint64_t scratch = 0;        // raw-O scratch: the only buffer the fused route does not touch
+    std::uint64_t raw_store_load = 0; // FP32 store + load of raw O through that scratch (cache or memory: see header)
+    std::uint64_t state_reload = 0;   // recurrent state stored and loaded again at the span boundaries
+};
+constexpr SpanBytes span_bytes(const SpanPlan& plan, std::uint32_t count, std::uint32_t value_width, std::uint64_t state_bytes) {
+    if (!plan.admitted()) return {};
+    return {plan.span_rows * raw_row_bytes(value_width), 2U * std::uint64_t{count} * raw_row_bytes(value_width),
+        2U * (std::uint64_t{plan.spans} - 1U) * state_bytes};
 }
 
 // Sum of squares of one head in the 4-lane form: square[s][i] are the lane's O * O values. Returns the root in
@@ -91,16 +141,19 @@ struct WaveOps {
     }
 };
 
-// Operand rows of one call. core: FP32 rows (raw O in; rows >= core16_rows get y in place). z16: the z projection's
-// BF16 rows. core16: FP16 operand rows of the output projection for rows < core16_rows (nullptr: every row in place).
+// Operand rows of one span (every pointer at the span's first row). raw: the scan's FP32 O rows in the span scratch.
+// core: FP32 operand rows, written for rows >= core16_rows. z16: the z projection's BF16 rows. core16: FP16 operand
+// rows of the output projection for rows < core16_rows (nullptr: every row to core).
 struct Rows {
+    const float* raw;
+    std::uint64_t raw_stride;         // floats between consecutive rows of the scratch
     float* core;
     std::uint64_t core_stride;        // floats between consecutive rows
     const std::uint16_t* z16;
     std::uint64_t z_stride;           // BF16 words between consecutive rows
     _Float16* core16;
     std::uint32_t core16_pitch;       // FP16 words between consecutive rows
-    std::uint32_t core16_rows;
+    std::uint32_t core16_rows;        // rows of this span below the CORE16 boundary
     unsigned* core16_overflow;        // finite values beyond the FP16 range: one count per aligned group of 8
 };
 
@@ -116,19 +169,20 @@ void gated_norm_pack_kernel(Rows rows, std::uint32_t count, std::uint32_t value_
     if (row >= count) return;
     const WaveOps ops{thread % kLanes};
     const std::uint64_t head_base = static_cast<std::uint64_t>(where.head) * kHeadDim;
-    float* const core = rows.core + row * rows.core_stride + head_base;
+    const float* const raw = rows.raw + row * rows.raw_stride + head_base;
     float value[kStages][kStageValues], square[kStages][kStageValues];
 #pragma unroll
     for (std::uint32_t stage = 0; stage < kStages; ++stage)
 #pragma unroll
         for (std::uint32_t i = 0; i < kStageValues; ++i) {
-            value[stage][i] = core[channel(stage, ops.part, i)];
+            value[stage][i] = raw[channel(stage, ops.part, i)];
             square[stage][i] = value[stage][i] * value[stage][i];
         }
     const float inv = rsqrtf(sum128_lane4(ops, square) / static_cast<float>(kHeadDim) + epsilon);
     const std::uint16_t* const z = rows.z16 + row * rows.z_stride + head_base;
     const bool half = rows.core16 != nullptr && row < rows.core16_rows;
     _Float16* const out16 = rows.core16 + row * rows.core16_pitch + head_base;
+    float* const out32 = rows.core + row * rows.core_stride + head_base;
 #pragma unroll
     for (std::uint32_t stage = 0; stage < kStages; ++stage) {
         bool beyond = false;
@@ -140,7 +194,7 @@ void gated_norm_pack_kernel(Rows rows, std::uint32_t count, std::uint32_t value_
             if (half) {
                 out16[c] = static_cast<_Float16>(result);
                 beyond = beyond || (isfinite(result) && !(fabsf(result) <= 65504.0F));
-            } else core[c] = result;
+            } else out32[c] = result;
         }
         if (beyond) atomicAdd(rows.core16_overflow, 1U);
     }

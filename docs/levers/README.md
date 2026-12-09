@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2004. Undocumented: 951. Unreferenced candidates: 202.
+Switches: 2007. Undocumented: 951. Unreferenced candidates: 202.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -823,8 +823,8 @@ Removal candidates, not proven dead.
 | `STRIX_GDN_COHORT_TAIL` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_GDN_COMMIT_SPANS` | flag | off | exact | `docs/getting-started/engine-reference.md` |
 | `STRIX_GDN_COMMIT_SPANS_CHECK` | flag | off | diagnostic | `docs/getting-started/engine-reference.md` |
-| `STRIX_GDN_COMMIT_SPANS_GROUPS` | text | site | exact | `docs/getting-started/engine-reference.md` |
-| `STRIX_GDN_COMMIT_SPANS_LAYERS` | text | site | exact | `docs/getting-started/engine-reference.md` |
+| `STRIX_GDN_COMMIT_SPANS_GROUPS` | number | site | exact | `docs/getting-started/engine-reference.md` |
+| `STRIX_GDN_COMMIT_SPANS_LAYERS` | number | site | exact | `docs/getting-started/engine-reference.md` |
 | `STRIX_GDN_DECAY_INPUT_HEADS` | choice | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GDN_DIMS_COLS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_GDN_DIMS_CONV_RING` | flag | on | unclassified | **UNDOCUMENTED** |
@@ -1729,6 +1729,7 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_GDN_KR_G` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_GDN_KR_OPT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_GDN_OUT_PROLOGUE` | flag | off | exact | `docs/getting-started/engine-reference.md` |
+| `STRIX_QPF2K_GDN_OUT_PROLOGUE_BYTES` | bytes | site | exact | `docs/getting-started/engine-reference.md` |
 | `STRIX_QPF2K_GDN_OUT_PROLOGUE_CHECK` | flag | off | diagnostic | `docs/getting-started/engine-reference.md` |
 | `STRIX_QPF2K_GDN_OUT_TILED_PREFIX` | flag | off | unclassified | `docs/engine/prefill/known-prefix-prefill.md` |
 | `STRIX_QPF2K_GDN_PARTS` | text | site | unclassified | `docs/optimizations.json` |
@@ -1969,6 +1970,8 @@ Removal candidates, not proven dead.
 | `STRIX_QWEN_ROPE_YARN` | text | site | unclassified | `docs/reference/qwen-yarn-host-table.md` |
 | `STRIX_QWEN_SHARED_DOWN_NARROW` | flag | on | unclassified | `docs/README.md` |
 | `STRIX_QWEN_YARN_MTP` | text | site | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
+| `STRIX_RECURRENT_STATE` | text | site | fast | `docs/engine/recurrent-state.md` |
+| `STRIX_RECURRENT_STATE_ACCUM` | text | site | turbo | `docs/engine/recurrent-state.md` |
 | `STRIX_RESIDENT_ATTENTION_WEIGHT_RECEIPT` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_RESIDENT_BATCHED_HEAD` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_RESIDENT_DECODE` | flag | off | unclassified | **UNDOCUMENTED** |

@@ -64,9 +64,15 @@ SITE_TIERS = {
     "STRIX_GDN_COMMIT_SPANS": "exact",
     "STRIX_GDN_COMMIT_SPANS_LAYERS": "exact",
     "STRIX_GDN_COMMIT_SPANS_GROUPS": "exact",
+    # docs/engine/recurrent-state.md: a 16-bit stored recurrent state changes bits (FAST and TURBO admit it); the
+    # window rounding cadence of that state trades more bits and is refused outside TURBO
+    # (include/strix/recurrent_state_policy.hpp require_recurrent_state_tier).
+    "STRIX_RECURRENT_STATE": "fast",
+    "STRIX_RECURRENT_STATE_ACCUM": "turbo",
     # tests/recur_gdn_out_prologue_tests.cpp: the 4-lane norm is the serial halving tree; device comparison:
     # STRIX_QPF2K_GDN_OUT_PROLOGUE_CHECK.
     "STRIX_QPF2K_GDN_OUT_PROLOGUE": "exact",
+    "STRIX_QPF2K_GDN_OUT_PROLOGUE_BYTES": "exact",
     # docs/decisions/decision-register.md X-007: bit-exact split-K normalized rows.
     "STRIX_HC_ROWS_FUSED_NORM": "exact",
     # docs/optimizations.md#qwen-qsa: exact stages and batch scheduling.

@@ -163,8 +163,8 @@ void gdn_row_span_rows_launch(std::span<const ExecutionDispatchContext> rows, co
 // Commit for the layer of `row` (any R1 GDN context of that layer) on the current stream.
 void gdn_row_span_commit_launch(const ExecutionDispatchContext& row, const HipGdnRowSpanConfig& config);
 // Multi-layer, multi-span persistent commit (src/ops/recur/gated_delta_commit_span.hpp): the pending rows of several
-// (layer, session) spans in launches of up to 48 spans (5 layers x every session by default) instead of one launch
-// per span; each head's update is the per-layer commit's. `spans` is layer-major (every session of the first layer,
+// (layer, session) spans in launches of up to 48 spans (every session of as many whole layers as fit) instead of one
+// launch per span; each head's update is the per-layer commit's. `spans` is layer-major (every session of the first layer,
 // then the next layer); `sessions` is the session count. A no-op for spans with no pending rows.
 struct GdnRowSpanCommitSpan {
     GdnRowSpanLayer layer;
@@ -178,12 +178,16 @@ void gdn_row_span_commit_spans_enqueue(std::span<const GdnRowSpanCommitSpan> spa
 // commit when enabled, else gdn_row_span_commit_launch per layer.
 void gdn_row_span_commit_layers_launch(std::span<const ExecutionDispatchContext> rows, const HipGdnRowSpanConfig& config);
 // The same for several sessions (each lists the same layers in the same order): one multi-span launch covers
-// 5 layers x every session.
+// whole layers of every session.
 struct HipGdnRowSpanCommitSession {
     std::span<const ExecutionDispatchContext> rows;
     const HipGdnRowSpanConfig* config = nullptr;
 };
 void gdn_row_span_commit_cohort_launch(std::span<const HipGdnRowSpanCommitSession> sessions);
+// Output-norm prologue (STRIX_QPF2K_GDN_OUT_PROLOGUE): releases the side stream and events this launcher created for
+// `stream` on the current device. The owner of an execution stream calls it before destroying that stream; a no-op
+// when the route never ran on it.
+void gdn_out_prologue_release(void* stream);
 // Cohort of several sessions' windows of one layer (at most eight rows in total): each segment
 // is one session's layer state, consecutive rows and control, admitted as by gdn_row_span_enqueue.
 // The input projections, gates, gated norm and output projection run once for all rows (each

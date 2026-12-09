@@ -1291,7 +1291,8 @@ int run(int argc, char** argv) {
             std::cout << "\nspec selector mtp passes " << res.arms[0].passes << " tokens " << res.arms[0].tokens << " | dfly passes "
                       << res.arms[1].passes << " tokens " << res.arms[1].tokens << " probes " << res.arms[1].probes << " wins " << res.arms[1].wins
                       << " blocks " << res.dfly_calls << " | switches " << res.switches << " fallbacks " << res.fallbacks << " probe ledger "
-                      << std::setprecision(1) << res.probe_ledger_ms << " ms";
+                      << std::setprecision(1) << res.probe_ledger_ms << " ms | start " << (res.block_first ? "dfly" : "mtp")
+                      << " mtp probes " << res.arms[0].probes << " wins " << res.arms[0].wins;
         else if (dfly)
             std::cout << "\nspec drafter dfly blocks " << res.chain_calls << " | lookup passes " << res.arms[1].passes;
         std::cout << "\n" << std::setprecision(1) << "time prompt_ms=" << prompt_ms << " gen_ms=" << gen_ms

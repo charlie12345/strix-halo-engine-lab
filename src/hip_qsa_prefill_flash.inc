@@ -586,6 +586,22 @@ __global__ __launch_bounds__(256) void row_maxima_kernel(const float* scores, st
     for (unsigned i = 0; i < kGroup; ++i) s[i] = kGroup * g + i < blocks ? scores[kGroup * g + i] : -INFINITY;
     maxima[g] = fmaxf(fmaxf(s[0], s[1]), fmaxf(s[2], s[3]));
 }
+// Verify windows (STRIX_QSA_WINDOW_SELECT): row_maxima_kernel's expression for every row of a 2/4/8-row window, row r at
+// maxima + r * stride, over the row's complete blocks visible / compress_ratio. Rows at or under block_topk are not
+// scored and select_row_body selects them densely without reading maxima, so they write none.
+template <unsigned Rows>
+__global__ __launch_bounds__(256) void rows_maxima_kernel(QsaRowsSelectViews<Rows> views, std::uint32_t compress_ratio,
+    std::uint32_t block_topk, float* maxima, std::uint32_t stride) {
+    const auto r = blockIdx.y;
+    const auto blocks = views.visible[r] / compress_ratio;
+    const auto g = static_cast<std::uint32_t>(blockIdx.x) * 256U + threadIdx.x;
+    if (blocks <= block_topk || g >= (blocks + kGroup - 1U) / kGroup) return;
+    const float* scores = views.block_scores[r];
+    float s[kGroup];
+#pragma unroll
+    for (unsigned i = 0; i < kGroup; ++i) s[i] = kGroup * g + i < blocks ? scores[kGroup * g + i] : -INFINITY;
+    maxima[static_cast<std::uint64_t>(r) * stride + g] = fmaxf(fmaxf(s[0], s[1]), fmaxf(s[2], s[3]));
+}
 __global__ __launch_bounds__(kSelectThreads) void select_one_kernel(float* scores, std::uint32_t* selected, std::uint32_t visible,
     const float* maxima, std::uint32_t compress_ratio, std::uint32_t block_topk) {
     select_row_body<false>(scores, selected, visible, maxima, compress_ratio, block_topk, nullptr);

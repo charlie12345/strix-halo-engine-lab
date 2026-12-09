@@ -146,6 +146,7 @@ HipQsaKeyDescriptor HipQsaCommittedAccess::key() const {
     const auto& a=*impl_;check_hip(hipEventRecord(a.entry->ready,a.stream),"MTP QSA key producer fence");
     return {a.entry->pool.packed,a.service->epoch.load(),a.role,128,a.entry->pool.capacity,a.entry->ready};
 }
+std::uint32_t HipQsaCommittedPool::maxima_stride() const noexcept {return impl_->plan.maxima_stride;}
 float* HipQsaCommittedAccess::scratch() const noexcept {
     return impl_->role==13?reinterpret_cast<float*>(static_cast<unsigned char*>(impl_->service->allocation)+impl_->service->plan.key_bytes):nullptr;
 }

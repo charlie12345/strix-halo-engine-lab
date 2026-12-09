@@ -1488,7 +1488,8 @@ struct HipKnownPrefixWindow::Impl {
         if(!prefill) {
             qsa_config.committed_pool=resources.qsa_committed_pool;
             const char* pool=::strix::levers::raw("STRIX_QKERN_QSA_PERSISTENT");
-            if(!qsa_config.committed_pool && pool && pool[0]=='1') qsa_config.window_pool=make_hip_qsa_window_pool();
+            if(!qsa_config.committed_pool && pool && pool[0]=='1')
+                qsa_config.window_pool=make_hip_qsa_window_pool(strix::envcfg::flag("STRIX_QSA_WINDOW_POOL_BF16",false));
         }
         if(prefill && prefill->external_qsa_score_bytes) {
             qsa_config.exact_score_owner=make_hip_qsa_exact_score_owner(model.effective_max_positions(),

@@ -46,6 +46,9 @@ SITE_TIERS = {
     "STRIX_Q8_ROWS_SHORT_K": "exact",
     # docs/engine/prefill/index-score-wmma.md: the paired index-score schedule has the single schedule's bits.
     "STRIX_QSA_INDEX_PAIRED": "exact",
+    # docs/engine/qsa-committed-pool.md: window maxima selection (select_row_body) and packed BF16 window-pool keys.
+    "STRIX_QSA_WINDOW_SELECT": "exact",
+    "STRIX_QSA_WINDOW_POOL_BF16": "exact",
     # C1 schedule candidates preserve the bound projection's reduction order.
     "STRIX_Q8_C1_HEAD": "exact",
     "STRIX_Q8_C1_HC": "exact",

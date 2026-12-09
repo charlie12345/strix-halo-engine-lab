@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2008. Undocumented: 950. Unreferenced candidates: 202.
+Switches: 2010. Undocumented: 950. Unreferenced candidates: 202.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1696,7 +1696,7 @@ Removal candidates, not proven dead.
 | `STRIX_Q8_ROWS_WIDE_SUB` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QKERN_GDN_SCATTER` | flag | off | unclassified | `docs/models/qwen3.8/latency-kernels.md` |
 | `STRIX_QKERN_HEAD_DIRECT` | flag | off | unclassified | `docs/models/qwen3.8/latency-kernels.md` |
-| `STRIX_QKERN_QSA_PERSISTENT` | text | site | unclassified | `docs/models/qwen3.8/latency-kernels.md` |
+| `STRIX_QKERN_QSA_PERSISTENT` | text | site | unclassified | `docs/engine/qsa-committed-pool.md` |
 | `STRIX_QKERN_ROUTER8` | flag | off | unclassified | `docs/models/qwen3.8/latency-kernels.md` |
 | `STRIX_QPERSIST_DRAFT_ATTN` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPERSIST_DRAFT_ATTN_SCORE` | text | site | unclassified | **UNDOCUMENTED** |
@@ -1896,7 +1896,7 @@ Removal candidates, not proven dead.
 | `STRIX_QSA_NORM_APPEND` | flag | on | profile | `docs/optimizations.json` |
 | `STRIX_QSA_NORM_GROUP` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QSA_OUTPUT_PREFETCH` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_QSA_POOLED_CHECK` | flag | off | diagnostic | `docs/getting-started/engine-reference.md` |
+| `STRIX_QSA_POOLED_CHECK` | flag | off | diagnostic | `docs/engine/qsa-committed-pool.md` |
 | `STRIX_QSA_POOLED_ROWS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_POOL_PACKED` | text | site | exact | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_QSA_POOL_SLAB` | flag | on | unclassified | **UNDOCUMENTED** |
@@ -1922,7 +1922,9 @@ Removal candidates, not proven dead.
 | `STRIX_QSA_WINDOW_FUSED` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_WINDOW_GROUPED` | flag | off | unclassified | `docs/getting-started/engine-reference.md` |
 | `STRIX_QSA_WINDOW_OUT_GROUP` | integer | site | exact | `docs/measured-gains.es.md` |
-| `STRIX_QSA_WINDOW_POOLED` | flag | off | unclassified | `docs/getting-started/engine-reference.md` |
+| `STRIX_QSA_WINDOW_POOLED` | flag | off | unclassified | `docs/engine/qsa-committed-pool.md` |
+| `STRIX_QSA_WINDOW_POOL_BF16` | flag | off | exact | `docs/engine/qsa-committed-pool.md` |
+| `STRIX_QSA_WINDOW_SELECT` | flag | off | exact | `docs/engine/qsa-committed-pool.md` |
 | `STRIX_QSA_WINDOW_SLOTS` | text | site | unclassified | `docs/getting-started/engine-reference.md` |
 | `STRIX_QUALITY_DUMP` | text | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_QUALITY_TRACE` | text | site | diagnostic | **UNDOCUMENTED** |

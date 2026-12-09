@@ -7038,6 +7038,19 @@ QsaWindowOutputShape qsa_window_output_shape(unsigned rows, bool verify_window) 
 // subparts (part 2): 1 norms/rope, 2 KV/raw-index append, 4 block scores, 8 selection, 16 attention scores,
 // 32 softmax, 64 value/gate output. A cohort runs the state-free ones (1, 8, 32) once for the rows of every
 // session and the others per session, in this order.
+// STRIX_QSA_WINDOW_SELECT=1: verify-window maxima selection (see enqueue_qsa_known_rows). Opt-in while its 256K ABAB
+// lands; the exact long-context exclusions (baseline, STRIX_QPF2K_DEFAULTS=0, GSQ checkpoints) also keep it off.
+bool qsa_window_select_enabled() {
+    static const bool requested = strix::envcfg::flag("STRIX_QSA_WINDOW_SELECT", false);
+    return requested && qpf2k::long_context_item_enabled("STRIX_QSA_WINDOW_SELECT");
+}
+// HipQsaWindowPool is completed below; a template body binds at the end of the TU.
+template <class Pool> float* qsa_window_pool_maxima(Pool& pool, std::uint32_t floats) { return pool.maxima(floats); }
+void qsa_window_select_witness(unsigned rows, bool committed) {
+    static std::atomic<bool> printed{false};
+    if (!printed.exchange(true))
+        std::fprintf(stderr, "qsa window select maxima rows=%u storage=%s\n", rows, committed ? "committed-scratch" : "window-pool");
+}
 template <unsigned Rows>
 void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexedAttentionLauncherConfig& config,
     unsigned parts = 7U, QsaPrefillPool* pool = nullptr, unsigned skip_inputs = 0U,
@@ -7510,6 +7523,28 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
         band.ranges = qpf2k_key_ranges(pool->capacity); band.kmax = qpf2k_band_bound();
         band.scored_blocks = staged ? staged->blocks : scored_blocks; band.head_dim = a.index_dim;
     }
+    // STRIX_QSA_WINDOW_SELECT=1 (EXACT, opt-in): a 2/4/8-row verify window selects from 4-block group maxima as prefill
+    // groups and the serial decode row do (rows_maxima_kernel, then select_kernel's select_row_body: the same set, order
+    // and -inf writes as select_rows_kernel's select_blocks_parallel_body). The maxima live in the committed pool's
+    // selector scratch (lease held through this enqueue) or the persistent window pool's maxima buffer.
+    // STRIX_QSA_MTP_POOL_CHECK=1 compares every row's selection and scores with select_blocks_kernel.
+    std::unique_ptr<HipQsaCommittedAccess> window_select_lease;
+    float* window_maxima = nullptr;
+    std::uint32_t window_maxima_stride = 0U;
+    if constexpr (Rows <= 8U) if (verify_window && (subparts & 8U) && !qpf2k_maxima && !cohort_slot && scored_blocks &&
+        s0.ratio == qsa_flash::kGroup && qsa_window_select_enabled()) {
+        const auto groups = (scored_blocks + qsa_flash::kGroup - 1U) / qsa_flash::kGroup;
+        if (config.committed_pool) {
+            if (groups <= config.committed_pool->maxima_stride()) {
+                window_select_lease = config.committed_pool->selector_lease(stream);
+                window_maxima = window_select_lease->scratch();
+                window_maxima_stride = config.committed_pool->maxima_stride();
+            }
+        } else if (config.window_pool) {
+            window_maxima = qsa_window_pool_maxima(*config.window_pool, Rows * groups);
+            window_maxima_stride = groups;
+        }
+    }
     bool qpf2k_deferred = false;
     if ((subparts & 8U) && qpf2k_maxima && qpf2k_defer) {
         auto& sb = qpf2k_select_batch();
@@ -7529,6 +7564,13 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
                 select, scores, static_cast<const float*>(qpf2k_maxima), qpf2k_maxima_row_stride, s0.ratio, s0.block_topk, band);
         else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::select_kernel<Rows>), dim3(Rows), dim3(kSelectThreads), 0, stream, select,
             static_cast<const float*>(qpf2k_maxima), qpf2k_maxima_row_stride, s0.ratio, s0.block_topk);
+    } else if ((subparts & 8U) && window_maxima) {
+        const auto groups = (scored_blocks + qsa_flash::kGroup - 1U) / qsa_flash::kGroup;
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::rows_maxima_kernel<Rows>), dim3((groups + 255U) / 256U, Rows), dim3(256), 0,
+            stream, select, s0.ratio, s0.block_topk, window_maxima, window_maxima_stride);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::select_kernel<Rows>), dim3(Rows), dim3(kSelectThreads), 0, stream, select,
+            static_cast<const float*>(window_maxima), window_maxima_stride, s0.ratio, s0.block_topk);
+        qsa_window_select_witness(Rows, config.committed_pool != nullptr);
     } else if (subparts & 8U) {
         if (Rows >= 16U && !cohort_slot && qpf2k_trace_enabled()) qpf2k_launch_prod_select.fetch_add(1U, std::memory_order_relaxed);
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(select_rows_kernel<Rows>), dim3(Rows), dim3(kSelectThreads), 0, stream, select, s0.ratio, s0.block_topk);
@@ -8635,7 +8677,7 @@ void indexed_attention_known_window_rows_preflight(std::span<const ExecutionDisp
 class HipQsaWindowPool {
     // false: per-entry allocations whose failure returns no pool (the serial decode pool).
     bool slab_allowed_ = true;
-    bool bf16_keys_ = false; // serial decode only; prefill allocation and slabs stay FP32
+    bool bf16_keys_ = false; // packed-only keys (serial decode, BF16 window pools); prefill allocation and slabs stay FP32
     struct Entry {
         std::uintptr_t raw = 0, norm = 0;
         std::uint64_t raw_generation = 0, norm_generation = 0;
@@ -8755,7 +8797,11 @@ public:
         return &entries_.back().pool;
     }
 };
-std::shared_ptr<HipQsaWindowPool> make_hip_qsa_window_pool() { return std::make_shared<HipQsaWindowPool>(); }
+// bf16_keys: packed-only BF16 keys (block_pool_kernel rounds every pooled key to BF16, so the packed image holds the
+// FP32 pool's values exactly and the window scorers widen them back); per-entry allocations, no FP32 slabs.
+std::shared_ptr<HipQsaWindowPool> make_hip_qsa_window_pool(bool bf16_keys) {
+    return bf16_keys ? std::make_shared<HipQsaWindowPool>(false, true) : std::make_shared<HipQsaWindowPool>();
+}
 std::shared_ptr<HipQsaWindowPool> make_hip_qsa_decode_pool(bool bf16_keys) { return std::make_shared<HipQsaWindowPool>(false, bf16_keys); }
 
 // Serial decode from the persistent pool: the new complete blocks (at most one per step after the first) are formed by
@@ -8917,7 +8963,8 @@ void invalidate_hip_qsa_window_pool(const std::shared_ptr<HipQsaWindowPool>& poo
 // block_pool_kernel pass forms every complete block's pooled/normalised/rotated key (the statements
 // of block_score_rows_kernel's pooled part), then block_score_pooled_rows_kernel scores them with the
 // same per-(row, block, head) products and reduction order. Bitwise the same block scores
-// (STRIX_QSA_POOLED_CHECK=1 compares them). The pool is formed again by every call.
+// (STRIX_QSA_POOLED_CHECK=1 compares them). The pool persists per owner: get() keeps the blocks committed before the
+// window's first position and the call forms only the newer ones (STRIX_QKERN_QSA_PERSISTENT=1 window owners).
 namespace {
 QsaPrefillPool* qsa_window_pool(const PreparedIndexedLaunch& a, std::uint32_t ratio,
     const HipIndexedAttentionLauncherConfig& config, std::uint64_t position) {

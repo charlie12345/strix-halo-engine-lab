@@ -32,6 +32,28 @@ scratch envelope reserves eight rows of max(ceil(B / 4), 16384) FP32 words. A
 driver bookkeeping remains subject to the independent physical headroom reserve.
 The reservation is charged once before window construction and per HTTP slot.
 
+## Verify-window maxima selection
+
+`STRIX_QSA_WINDOW_SELECT=1` (EXACT, opt-in; the baseline, `STRIX_QPF2K_DEFAULTS=0`
+and GSQ checkpoints keep it off) lets the 2/4/8-row verify windows select as
+prefill groups and the serial decode row do. `rows_maxima_kernel` writes each
+row's 4-block group maxima (the expression of `row_maxima_kernel`) and then
+`select_kernel` runs `select_row_body`, which gives the same set, order and
+-inf writes as the window's full-radix `select_rows_kernel`. The maxima live
+in the selector scratch above, under the exclusive selector lease (role 13)
+held through the window's enqueue. Owners of `STRIX_QKERN_QSA_PERSISTENT=1`
+window pools use that pool's maxima buffer instead. Rows at or under top-k
+select densely and write no maxima. The window prints
+`qsa window select maxima` once. `STRIX_QSA_MTP_POOL_CHECK=1` compares every
+row's selected list and post-selection scores with `select_blocks_kernel`.
+
+The fallback window pool (`STRIX_QKERN_QSA_PERSISTENT=1` with
+`STRIX_QSA_WINDOW_POOLED=1`, when no committed service is bound) persists per
+owner and forms only the blocks after the window's committed frontier.
+`STRIX_QSA_WINDOW_POOL_BF16=1` stores its keys as packed BF16. `block_pool_kernel`
+rounds every pooled key to BF16, so this is the FP32 pool's values in half the
+bytes, and `STRIX_QSA_POOLED_CHECK=1` still compares the window scores.
+
 ## HTTP serving: single runner and batch slots
 
 The service is on by default on HTTP serving: the single-request runner (`--http-batch 0`,

@@ -139,8 +139,9 @@ inline constexpr std::uint32_t kPairVirtualStages[] = {1U, 2U, 3U, 4U, 5U};
     return n;
 }
 // Flash launches of one layer for a verify window [p0, p0 + rows): the first `batched` rows in ONE launch (a window
-// layer: every row; an indexed layer: its causal-prefix rows), then the rest (indexed rows that select). Each selecting
-// row runs its own index_select into its own list slot, then the selecting rows share flash launches (shared
+// layer: every row; an indexed layer: its causal-prefix rows), then the rest (indexed rows that select). The selecting
+// rows select into their own list slots by one rows launch per stage (select_vrows: same per-row bits as one index_select
+// per row), then the selecting rows share flash launches (shared
 // group_indexer::list_run_end over their slots: the verify window's, or the DFly2 capture ring's, which wraps).
 // Row r of the batched launch attends the keys its own launch would: a window row min(p0 + r + 1, window) by its
 // position, an indexed row iota[p0 + 1 + r] = p0 + r + 1 = index_list_tokens(p0 + r).
@@ -150,6 +151,12 @@ struct VrowsFlashSplit {
 [[nodiscard]] constexpr VrowsFlashSplit vrows_flash_split(bool indexed, std::uint32_t p0, std::uint32_t rows) {
     const std::uint32_t b = indexed ? index_dense_rows(p0, rows) : rows;
     return {b, rows - b};
+}
+// Score-scan groups of the selecting verify rows at consecutive positions [p, p + rows) in one launch (select_vrows): the
+// grid spans the last row's visible groups; a row scans only its own visible_groups(p + r) (the core reads tpos[r]), which
+// never exceeds the last row's, so the one grid covers every row's own single-row scan.
+[[nodiscard]] constexpr std::uint32_t vrows_score_groups(std::uint32_t p, std::uint32_t rows) {
+    return rows == 0U ? 0U : gi::visible_groups(preset::indexer, p + rows - 1U);
 }
 // attn_k_b (Q8_0, input 192) re-laid at load as 256-wide rows for the A8 rows GEMM (input % 128): two zero-scale Q8_0
 // blocks per row, so the padded columns (the q rope tail of each head row) add exact zero terms.

@@ -220,6 +220,18 @@ void check_prompt_plan() {
         s[2] = slot(window.data() + 2U * hb::kIndexListStride, wcount.data() + 3U);
         runs_ok(s, 0U, 3U);
     }
+    // select_vrows: the selecting rows of a group score in one launch whose grid spans vrows_score_groups(p, n) groups and
+    // select per run of the slots above (the select core writes row i at list + i * kIndexListStride and count + i, the
+    // same run invariant). Every row's own single-row grid (its visible groups) fits in the one grid, the grid is exactly
+    // the last row's, and one row is the single-row launch, across group boundaries (ratio 4) and past the dense range.
+    for (std::uint32_t p = 2040U; p < 2040U + 3U * 8U; ++p)
+        for (std::uint32_t n = 1U; n <= 8U; ++n) {
+            const std::uint32_t grid = hb::vrows_score_groups(p, n);
+            CHECK(grid == strix::attn::group_indexer::visible_groups(strix::hy4::preset::indexer, p + n - 1U));
+            for (std::uint32_t r = 0; r < n; ++r) CHECK(strix::attn::group_indexer::visible_groups(strix::hy4::preset::indexer, p + r) <= grid);
+        }
+    CHECK(hb::vrows_score_groups(5000U, 1U) == strix::attn::group_indexer::visible_groups(strix::hy4::preset::indexer, 5000U));
+    CHECK(hb::vrows_score_groups(5000U, 0U) == 0U);
 }
 
 // The pair invariant: the shared layer pipeline's windows (the same on every stage), each run as stage_window_plan,

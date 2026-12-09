@@ -179,6 +179,10 @@ inline constexpr std::array yarn_environment_rules{
     // Last-layer cache-only QSA step (strix/qsa_cache_only.hpp): its only rotary site is the k norm/rope of the
     // full step (norm_rope group/wave/per-set kernels under with_qwen_rotary) with the q / index-query heads left out.
     YarnEnvironmentRule{"STRIX_QSA_CACHE_ONLY", YarnEnvironmentClass::nonrotary, ""},
+    // Opt-in forms of that same cache-only step (the terminal-row cone launches it on a row prefix; the query skip
+    // names the q / index-query projections it may leave out): the same k norm/rope site, classified like the step.
+    YarnEnvironmentRule{"STRIX_QSA_FINAL_CONE", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_QSA_CACHE_ONLY_SKIP_Q", YarnEnvironmentClass::nonrotary, "0|1"},
     // Compact tiled-prefill memory controls choose where scores, maxima, rounded output images and terminal logits live; the score ring and
     // stage split reuse the same table-bound norm/RoPE, pool and scorer launches, so they add no rotary site.
     YarnEnvironmentRule{"STRIX_QPF2K_COMPACT_IMAGES", YarnEnvironmentClass::nonrotary, ""},
@@ -263,10 +267,10 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_QPF2K_HC_UPCOPY", YarnEnvironmentClass::off_switch, "0|1"},
     // Residency-cached HC down/up weight packs and coalesced vec8 recompute loads: exact, no rotary work.
     YarnEnvironmentRule{"STRIX_QPF2K_HC_WEIGHT_CACHE", YarnEnvironmentClass::off_switch, "0|1"},
+    // The cache's declared byte budget: an admission figure only.
+    YarnEnvironmentRule{"STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_QPF2K_HC_OUT16_VEC8", YarnEnvironmentClass::off_switch, "0|1"},
-    // QSA cache-only query skip, terminal-layer QSA cone, and GDN output/core16 tiled prefix: exact, no rotary work.
-    YarnEnvironmentRule{"STRIX_QSA_CACHE_ONLY_SKIP_Q", YarnEnvironmentClass::off_switch, "0|1"},
-    YarnEnvironmentRule{"STRIX_QSA_FINAL_CONE", YarnEnvironmentClass::off_switch, "0|1"},
+    // GDN output/core16 tiled prefix: exact, no rotary work.
     YarnEnvironmentRule{"STRIX_QPF2K_GDN_OUT_TILED_PREFIX", YarnEnvironmentClass::off_switch, "0|1"},
     // Scratch placement only (setup reservation vs first-use allocation); the copied bytes are the same.
     YarnEnvironmentRule{"STRIX_QPF2K_HC_UPCOPY_SETUP", YarnEnvironmentClass::off_switch, "0|1"},

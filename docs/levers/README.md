@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1998. Undocumented: 958. Unreferenced candidates: 202.
+Switches: 1998. Undocumented: 951. Unreferenced candidates: 202.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1724,10 +1724,10 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_GDN_GATES_BATCH` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_GDN_KR_G` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_GDN_KR_OPT` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_QPF2K_GDN_OUT_TILED_PREFIX` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_QPF2K_GDN_OUT_TILED_PREFIX` | flag | on | unclassified | `docs/engine/prefill/known-prefix-prefill.md` |
 | `STRIX_QPF2K_GDN_PARTS` | text | site | unclassified | `docs/optimizations.json` |
 | `STRIX_QPF2K_GDN_PROJECTION_CONV` | text | site | unclassified | `docs/engine/kernels/gdn-fp16-chunk.md` |
-| `STRIX_QPF2K_GDN_TILED_PREFIX` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_QPF2K_GDN_TILED_PREFIX` | flag | on | unclassified | `docs/engine/prefill/known-prefix-prefill.md` |
 | `STRIX_QPF2K_GDN_VEC_EPILOGUE` | text | site | unclassified | `docs/optimizations.md` |
 | `STRIX_QPF2K_GLU_PAIR` | integer | site | unclassified | `docs/getting-started/engine-reference.md` |
 | `STRIX_QPF2K_HC` | text | site | unclassified | `docs/engine/optimization-table.md` |
@@ -1737,7 +1737,7 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_HC_LOWBAND` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_HC_MASK` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_HC_OUT16_INVERSE_REUSE` | flag | off | exact | `docs/engine/optimization-table.md` |
-| `STRIX_QPF2K_HC_OUT16_VEC8` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_QPF2K_HC_OUT16_VEC8` | flag | on | unclassified | `docs/engine/prefill/known-prefix-prefill.md` |
 | `STRIX_QPF2K_HC_OUTPUT3` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_HC_OUTPUT3_BAND` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_HC_PROJ_TILE` | integer | site | unclassified | `docs/engine/prefill/hc-normalized-recompute.md` |
@@ -1746,8 +1746,8 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_HC_UPCOPY_BASE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_HC_UPCOPY_SETUP` | flag | on | unclassified | `docs/optimizations.md` |
 | `STRIX_QPF2K_HC_VERBOSE` | text | site | diagnostic | `docs/reference/qwen-yarn-host-table.md` |
-| `STRIX_QPF2K_HC_WEIGHT_CACHE` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES` | bytes | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_QPF2K_HC_WEIGHT_CACHE` | flag | on | unclassified | `docs/engine/prefill/known-prefix-prefill.md` |
+| `STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES` | bytes | site | unclassified | `docs/engine/prefill/known-prefix-prefill.md` |
 | `STRIX_QPF2K_MOE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_MOE_DA16` | mixed | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_MOE_DA16_ISSUE` | integer | site | unclassified | `docs/optimizations.json` |
@@ -1863,7 +1863,7 @@ Removal candidates, not proven dead.
 | `STRIX_QRTX_WINDOW_ROWS` | text | site | unclassified | `docs/models/qwen3.8/rtx-serve.md` |
 | `STRIX_QSA_ATTEND_BATCH` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QSA_ATTEND_SHARED_SOFTMAX` | flag | off | unclassified | **UNDOCUMENTED** |
-| `STRIX_QSA_CACHE_ONLY_SKIP_Q` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_QSA_CACHE_ONLY_SKIP_Q` | flag | off | unclassified | `docs/engine/prefill/known-prefix-prefill.md` |
 | `STRIX_QSA_COHORT_POOL` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_COHORT_TAIL` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_D256_WALK` | flag | off | unclassified | **UNDOCUMENTED** |
@@ -1876,7 +1876,7 @@ Removal candidates, not proven dead.
 | `STRIX_QSA_FAST_SPLITS` | text | site | unclassified | `docs/reference/qwen-yarn-host-table.md` |
 | `STRIX_QSA_FAST_STATS` | flag | off | diagnostic | `docs/reference/qwen-yarn-host-table.md` |
 | `STRIX_QSA_FAST_TILE` | text | site | unclassified | `docs/engine/prefill/prefill-numerical-profile.md` |
-| `STRIX_QSA_FINAL_CONE` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_QSA_FINAL_CONE` | flag | off | unclassified | `docs/engine/prefill/known-prefix-prefill.md` |
 | `STRIX_QSA_INDEX_BAND` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_INDEX_DOUBLE_BUFFER` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_INDEX_PAIR` | flag | on | unclassified | **UNDOCUMENTED** |

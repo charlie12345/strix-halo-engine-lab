@@ -22,3 +22,18 @@ Set `STRIX_QPF2K_CALL_COSTS` to a JSON file for the automatic CLI or HTTP prefil
 ```
 
 The planner uses the largest measured prompt length that fits the CLI prompt or the HTTP owner's context. It tries tiles with lower measured cost than the incumbent, in ascending cost order. The existing admission checks still cover the arena, host metadata, UMA and GTT, and the HTTP slots. If the incumbent has no matching measurement or the faster tiles do not fit, the planner uses the incumbent ladder. Effective configuration reports the selected tile and `measured-prefill-call-cost` when selected by the sweep. Explicit prefill geometry and `STRIX_QPF2K_T16K` take precedence. `STRIX_SERVE_ROUTE=0` or `STRIX_SERVE_T16K=0` bypasses the sweep on HTTP.
+
+## Exact prefill organisation switches pending device receipts
+
+These switches change launches, copies or scheduling only. Each is written to keep every bit, and none has a same-build device receipt yet (host tests only). The baseline and `STRIX_QPF2K_DEFAULTS=0` turn every one of them off.
+
+| Switch | Default | Effect | Restore the incumbent |
+|---|---|---|---|
+| `STRIX_QSA_FINAL_CONE` | off (opt-in, `=1`) | When the final-block cone stops right after the terminal layer's indexed-attention step, that step runs as two launches: rows `[0, split)` write only the persistent K/V and raw index keys, rows `[split, rows)` run the full step. `split` is the cone's first row rounded down to the 256-row launch grid, so no row changes kernel form; no split is taken when that leaves no prefix or fewer than 16 full rows. Needs `STRIX_QSA_CACHE_ONLY`. | unset or `0` |
+| `STRIX_QSA_CACHE_ONLY_SKIP_Q` | off (opt-in, `=1`) | Contract only: names the Q and index-Q input projections a cache-only step may leave out. No launcher binds it yet, so it changes no launch today. Needs `STRIX_QSA_CACHE_ONLY`. | unset or `0` |
+| `STRIX_QPF2K_T16K_SINGLE_PASS` | off (opt-in, `=1`) | A prompt of 8,193 to 16,384 rows takes one partial T16384 pass instead of T8192 plus a remainder. `STRIX_QPF2K_T16K=0` and `STRIX_SERVE_T16K=0` override it and the UMA/GTT fallback to T8192 applies. Outside that row range it selects nothing: the automatic wide owner keeps its file-backed table reservation. | unset or `0` |
+| `STRIX_QPF2K_HC_WEIGHT_CACHE` with `STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES` | no cache until a byte budget is declared | Packs the HC down weights and copies the HC up weights once per model residency instead of per call. The bank is built only when it fits both the declared budget (`K`/`M`/`G`/`T` suffixes accepted) and the device's free memory at build time; otherwise the decline is recorded and the per-call path runs. No budget is compiled in. | `STRIX_QPF2K_HC_WEIGHT_CACHE=0`, or leave the budget unset |
+| `STRIX_QPF2K_HC_OUT16_VEC8` | on | The HC out16 recompute epilogue loads its BF16 stream values as 16-byte vectors staged through shared memory. | `=0` |
+| `STRIX_QPF2K_GDN_OUT_TILED_PREFIX` | on | GDN output projection and FP16 core rows take the tiled prefix for calls off the 32-row grid. | `=0` (or `STRIX_QPF2K_GDN_TILED_PREFIX=0`) |
+
+A requested `STRIX_QSA_FINAL_CONE`, `STRIX_QSA_CACHE_ONLY_SKIP_Q` or `STRIX_QPF2K_T16K_SINGLE_PASS` is part of the numerical identity of session and prefix-state caches, so state written with one is not reused by a run without it. Unset or `0` leaves the identity unchanged. They leave the identity, and the cone and query skip may become defaults, only after a device receipt shows logits and all seven state payloads bit-identical to the incumbent, including row counts with `rows % 32` in {8, 16, 24}.

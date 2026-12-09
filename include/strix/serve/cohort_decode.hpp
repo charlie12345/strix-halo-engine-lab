@@ -1089,6 +1089,12 @@ struct CohortConfig {
     // kBurstMaxMembers members, as the cold burst does, so waiting prompts prefill several per pass instead of one
     // or two per decode round. Scheduling only: every member runs its solo route class (the group's R1 contract).
     std::uint32_t decoding_group_rows = 0U;
+    // Prefill drain (STRIX_SERVE_PREFILL_DRAIN=<tokens>, 0 = off; bound by the CUDA TURBO wide program, never under
+    // EXACT): while separate prompt passes serve admitted prompts (no co-forward riders, no rolling or gap pricing),
+    // the decode round waits until the prompt rows served since the last round reach this budget or no waiting
+    // prompt fits it, so a burst enters the cohort in one iteration instead of one prompt per decode round. Each
+    // prompt still runs the separate pass it would run later (same call, same rows): only the step boundary moves.
+    std::uint32_t prefill_drain_tokens = 0U;
     // Prefix sharing inside a burst (the engine's data; needs a shared KV home in prompt mode and the unbounded
     // prompt schedule; STRIX_SERVE_BURST_PREFIX_ROWS=0 is the off switch): a waiting request whose prompt shares at
     // least burst_prefix_rows rows (cut down to a multiple of burst_prefix_align, leaving each prompt its last token)

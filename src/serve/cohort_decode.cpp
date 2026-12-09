@@ -748,6 +748,7 @@ struct CohortDecoder::StepScratch {
     bool decode_due_after_prefill = false;
     std::optional<std::uint64_t> grouped_burst_through;  // legacy admission fence
     std::uint32_t held_prefill_rows = 0U;  // one cold pass already spent from this iteration
+    std::uint64_t drained_prefill_rows = 0U;  // prefill drain: prompt rows served since the last decode round
     std::vector<std::uint64_t> group;
     std::vector<std::uint32_t> others;
     std::vector<GroupCandidate> candidates;
@@ -1000,6 +1001,17 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
         config_.decoding_group_rows = config_.exact_schedule || config_.rolling_prefill ? 0U : rows;
         if (rows != 0U)
             std::fprintf(stderr, "strix-decoding-group/v1 rows=%u reason=%s\n", config_.decoding_group_rows,
+                         config_.exact_schedule ? "exact" : config_.rolling_prefill ? "rolling-prefill" : "bound");
+    }
+    {
+        // The serve program's data (STRIX_SERVE_PREFILL_DRAIN, bound by the CUDA TURBO wide program); EXACT keeps
+        // one prompt pass per decode round.
+        constexpr auto drain_option = "STRIX_SERVE_PREFILL_DRAIN";
+        const auto drain = envcfg::number<std::uint32_t>(drain_option, config_.prefill_drain_tokens, 0U,
+                                                          std::numeric_limits<std::uint32_t>::max());
+        config_.prefill_drain_tokens = config_.exact_schedule || config_.rolling_prefill ? 0U : drain;
+        if (drain != 0U)
+            std::fprintf(stderr, "strix-prefill-drain/v1 tokens=%u reason=%s\n", config_.prefill_drain_tokens,
                          config_.exact_schedule ? "exact" : config_.rolling_prefill ? "rolling-prefill" : "bound");
     }
     mixed_prompt_admission_ = config_.unified_token_budget &&
@@ -3126,6 +3138,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     // the backend's ForwardPromptRows rides in the decode round's forward; once riding, it rides to its end (its cuts
     // stay within the backend's limits). Riding lanes take no part in the prompt service below.
     const bool rolling = config_.rolling_prefill;
+    const auto prefill_rows_at_service = prefill_rows_;  // prefill drain: the rows this step's prompt service adds
     const bool grouping = config_.prompt_group.groups();
     const auto offered_capacity = grouping ? backend_.prompt_group_capacity()
         .for_schedule(config_.prompt_group_one_pass, config_.burst_admission || rolling,
@@ -3860,6 +3873,26 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         round.decode_due_after_prefill = true;
         plan.decode_lanes.clear();
     }
+    // Prefill drain (CohortConfig::prefill_drain_tokens): a separate prompt pass ran this step and another admitted
+    // prompt waits that still fits the iteration's token budget: hold the decode round, so the next step serves that
+    // prompt before the decoders run. Every held step serves prompt rows, so the hold ends within the budget.
+    if (config_.prefill_drain_tokens != 0U && !plan.decode_lanes.empty() && !chunked_step && !rolling &&
+        !gap_bounded && gap_target == 0.0 && !startup_trial) {
+        const auto served = prefill_rows_ - prefill_rows_at_service;
+        if (served != 0U) {
+            round.drained_prefill_rows += served;
+            const auto budget = std::uint64_t{config_.prefill_drain_tokens};
+            const auto left = round.drained_prefill_rows < budget ? budget - round.drained_prefill_rows : 0U;
+            bool fits = false;
+            for (std::size_t i = 0; i < lanes_.size() && !fits; ++i) {
+                const auto& c = lanes_[i];
+                fits = c && ride[i] == 0 && c->prompt_left() != 0U &&
+                    std::min<std::uint64_t>(c->prompt_left(), full_slice) <= left;
+            }
+            if (fits) plan.decode_lanes.clear();
+        }
+    }
+    if (!plan.decode_lanes.empty()) round.drained_prefill_rows = 0U;
     if (!plan.decode_lanes.empty()) {
         round.grouped_burst_through.reset();
         if (config_.decode_lanes_per_step != 0U) round.next_decode_lane = plan.decode_lanes.back() + 1U;

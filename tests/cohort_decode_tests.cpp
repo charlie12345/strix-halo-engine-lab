@@ -1267,6 +1267,60 @@ void test_mixed_drain() {
     check(copy_on.forwards * 3 < copy_off.forwards, "copy drain: drafts keep their gain (36 of 124 steps before)");
 }
 
+// Prefill drain (CohortConfig::prefill_drain_tokens): a burst of prompts arriving beside a decoding lane is served
+// before the next decode round instead of one prompt per round. Scheduling only: ids are unchanged.
+struct PrefillDrainRun {
+    std::uint64_t forwards_at_burst_end = 0;
+    std::vector<CohortResult> results;
+};
+PrefillDrainRun run_prefill_drain(std::uint32_t drain_tokens) {
+    const std::uint32_t vocab = 29;
+    FakeBackend be(4, 16, vocab);
+    CohortConfig cfg;
+    cfg.context_draft = false;
+    cfg.prompt_slice = 4;
+    cfg.prefill_drain_tokens = drain_tokens;
+    CohortDecoder dec(be, cfg);
+    dec.set_fake_clock(1.0);
+    CohortRequest lead;
+    lead.id = 1;
+    lead.prompt = {3, 4, 5, 6};
+    lead.max_tokens = 24;
+    dec.submit(lead);
+    while (be.forwards < 2U && !dec.idle()) dec.step();
+    for (std::uint64_t id = 2; id <= 4; ++id) {
+        CohortRequest r;
+        r.id = id;
+        for (std::uint32_t k = 0; k < 4U; ++k) r.prompt.push_back(static_cast<std::uint32_t>(id * 7U + k) % vocab);
+        r.max_tokens = 6;
+        dec.submit(r);
+    }
+    const auto before = be.prefills;
+    PrefillDrainRun out;
+    while (!dec.idle() && be.prefills < before + 3U) dec.step();
+    out.forwards_at_burst_end = be.forwards;
+    dec.run();
+    out.results = dec.take_finished();
+    std::sort(out.results.begin(), out.results.end(),
+              [](const CohortResult& a, const CohortResult& b) { return a.id < b.id; });
+    return out;
+}
+
+void test_prefill_drain() {
+    const auto off = run_prefill_drain(0U), on = run_prefill_drain(64U);
+    std::cout << "prefill drain: decode forwards before the burst is in: off " << off.forwards_at_burst_end << " on "
+              << on.forwards_at_burst_end << "
+";
+    check(on.forwards_at_burst_end < off.forwards_at_burst_end,
+          "prefill drain: the burst's prompts prefill before the next decode round");
+    check(on.results.size() == 4U && off.results.size() == 4U, "prefill drain: every request finishes");
+    for (std::size_t i = 0; i < on.results.size() && i < off.results.size(); ++i)
+        check(on.results[i].ids == off.results[i].ids, "prefill drain: scheduling only, ids unchanged");
+    const auto tight = run_prefill_drain(4U);
+    check(tight.forwards_at_burst_end <= off.forwards_at_burst_end,
+          "prefill drain: a one-slice budget never holds the decode round beyond the default");
+}
+
 void test_owner_callbacks_and_boundary() {
     FakeBackend be(2, 2, 13, 32);
     CohortConfig cfg;
@@ -4538,6 +4592,7 @@ int main(int argc, char** argv) {
     test_admission_bytes();
     test_zero_output_refusal();
     test_short_first();
+    test_prefill_drain();
     test_prompt_piece_rows();
     test_priced_piece_property();
     test_priced_grant_geometries();

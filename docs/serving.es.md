@@ -186,6 +186,16 @@ cortos se prellena de uno o dos por ronda. El arranque imprime
 `strix-decoding-group/v1 rows=<n> reason=<bound|exact|rolling-prefill>`. Solo planificacion: cada miembro ejecuta su
 clase de ruta en solitario, como en cualquier grupo de prompts.
 
+## Drenaje de prellenado
+
+`STRIX_SERVE_PREFILL_DRAIN=<tokens>` (0 por defecto = desactivado; el programa CUDA TURBO wide fija 8192; EXACT nunca
+lo usa) permite que las pasadas de prompt separadas gasten hasta ese numero de filas de prompt antes de la siguiente
+ronda de decodificacion. Sin el, un prompt que no viaja en el forward de decodificacion ni entra en un grupo recibe
+una pasada por ronda, y una rafaga de 64 peticiones necesita unas 64 rondas para llenar el cohorte. Con el, la ronda
+espera mientras otro prompt admitido cabe en el presupuesto restante, y la rafaga entra en una iteracion. El arranque
+imprime `strix-prefill-drain/v1 tokens=<n> reason=<bound|exact|rolling-prefill>`. Solo planificacion: cada prompt
+ejecuta la misma pasada que ejecutaria solo; solo se mueve el limite del paso.
+
 ## Lecturas adicionales
 
 - [Servicio por HTTP](engine/serving/serving.md): contratos de petición, decode por batch, prefill de prompt

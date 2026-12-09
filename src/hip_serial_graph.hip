@@ -26,6 +26,8 @@ void graph_position_prepare(const ExecutionDispatchContext& context, void*) {
 }
 constexpr std::uint64_t graph_position_identity = 0x47525048504f5331ULL;
 std::atomic<std::uint64_t> next_graph_generation{1};
+// Fixture only (testing::fail_next_serial_graph_capture_after_fork).
+std::atomic<bool> capture_fault_after_fork{false};
 std::uint64_t reserve_generation() {
     auto generation = next_graph_generation.load();
     for (;;) {
@@ -65,7 +67,11 @@ private:
     void enter() {
         if (entered_) return;
         entered_ = true;
-        if (overlap_ && resources_) overlap_->fork(*resources_);
+        if (overlap_ && resources_) {
+            overlap_->fork(*resources_);
+            if (capture_fault_after_fork.exchange(false))
+                throw std::runtime_error("injected serial graph capture failure after the device PLE fork");
+        }
     }
     DirectLaunchDispatcher direct_;
     std::uint32_t vocabulary_;
@@ -100,6 +106,9 @@ struct HipSerialGraph::Impl {
     bool history_mirrored = false;
     [[nodiscard]] bool device_ple() const noexcept { return ple_mode == ple_device::GraphMode::device; }
     // The PLE mode of the owner's resources now; throws when a captured graph may not consume them.
+    // A host PLE prefetch in flight is such a refusal, at capture and at every replay (current()): this graph
+    // has no eager fallback of its own. Its owner must not start a host prefetch while it replays graphs and
+    // must run the eager path itself for a token it prefetched. No serving owner builds this graph today.
     [[nodiscard]] ple_device::GraphMode assess_ple(const ExecutionRuntimeResources& resources) const {
         if (!resources.ple_embedding_lookup && !resources.ple_history_hash_contract && !resources.ple_prefetch)
             return ple_device::GraphMode::omitted;
@@ -134,8 +143,26 @@ struct HipSerialGraph::Impl {
         if (executable) { if (hipGraphExecDestroy(executable) != hipSuccess) return false; executable = nullptr; }
         if (graph) { if (hipGraphDestroy(graph) != hipSuccess) return false; graph = nullptr; }
         if (auxiliary) { if (hipFree(auxiliary) != hipSuccess) return false; auxiliary = nullptr; }
-        if (stream) { if (hipStreamDestroy(stream) != hipSuccess) return false; stream = nullptr; }
+        if (stream) {
+            // This stream's graphs are destroyed: the catalog's device PLE owner may serve another stream.
+            if (auto* const ple = catalog ? catalog->ple_device_gather() : nullptr) ple->release_stream(stream);
+            if (hipStreamDestroy(stream) != hipSuccess) return false; stream = nullptr;
+        }
         return true;
+    }
+    // End a capture that failed part-way. An unjoined device PLE fork makes hipStreamEndCapture return
+    // hipErrorStreamCaptureUnjoined, and an invalidated capture returns hipErrorStreamCaptureInvalidated: in
+    // both the capture is over and only its graph is unusable. What decides is the stream itself, so its
+    // status is queried instead of inferred from the result: `capturing` stays set only when the stream
+    // really is still inside a capture (or cannot be asked), which is the one case where the handles must
+    // not be destroyed.
+    void end_failed_capture() noexcept {
+        if (!capturing) return;
+        hipGraph_t invalid = nullptr;
+        (void)hipStreamEndCapture(stream, &invalid);
+        if (invalid && invalid != graph && hipGraphDestroy(invalid) != hipSuccess) abandoned_graph = invalid;
+        hipStreamCaptureStatus stream_capture{};
+        capturing = hipStreamIsCapturing(stream, &stream_capture) != hipSuccess || stream_capture != hipStreamCaptureStatusNone;
     }
     ~Impl() { (void)destroy(); }
     void replay(std::uint32_t token, std::uint64_t position) {
@@ -296,16 +323,21 @@ HipSerialGraph::HipSerialGraph(CompiledSerialExecution compiled, std::shared_ptr
         hip_check(hipStreamBeginCapture(p.stream, hipStreamCaptureModeThreadLocal), "serial graph capture begin"); p.capturing = true;
         { HipLaunchScope scope(p.scope);
           p.order = execute_compiled_serial_eager(p.compiled, resources, request, dispatcher).completion_order; }
+        // A fork the PLE step did not join (a plan whose PLE step never reached the device branch) would
+        // only surface as a generic capture-end failure: name it.
+        if (ple_device_owner && ple_device_owner->forked())
+            throw std::runtime_error("device PLE fork was not joined by the PLE step");
         hip_check(hipStreamEndCapture(p.stream, &p.graph), "serial graph capture end"); p.capturing = false;
         std::size_t nodes = 0; hip_check(hipGraphGetNodes(p.graph, nullptr, &nodes), "serial graph node inventory");
         if (!nodes || p.order.size() != p.compiled.execution.steps.size()) throw std::runtime_error("whole graph capture has missing work");
         hip_check(::strix::device::native::instantiate_segment_graph(&p.executable, p.graph, nullptr, nullptr, std::size_t{0}), "serial graph instantiate");
     } catch (...) {
         p.failed = true;
-        if (ple_device_owner) ple_device_owner->reset();
-        if (p.capturing) { hipGraph_t invalid = nullptr; const auto result = hipStreamEndCapture(p.stream, &invalid);
-            if (invalid && invalid != p.graph && hipGraphDestroy(invalid) != hipSuccess) p.abandoned_graph = invalid;
-            p.capturing = result != hipSuccess && result != hipErrorStreamCaptureInvalidated; }
+        // Order matters: end the capture first, so the auxiliary stream of an unjoined fork has left it, then
+        // let the shared owner forget the fork and verify that. The owner is left either clean (usable by the
+        // next graph of this catalog) or quarantined (it refuses until its stream is out of the capture).
+        p.end_failed_capture();
+        if (ple_device_owner) (void)ple_device_owner->reset();
         if (p.capturing || !p.drain() || !p.destroy()) (void)impl_.release();
         throw;
     }
@@ -342,6 +374,8 @@ EagerExecutionResult HipSerialGraph::execute(SerialSessionContext& session, std:
     try { return execute_serial_token(impl_->compiled, session, resources, token, dispatcher); }
     catch (...) { if (session.health == SerialSessionHealth::poisoned) impl_->failed = true; throw; }
 }
+void testing::fail_next_serial_graph_capture_after_fork() { capture_fault_after_fork.store(true); }
+void testing::clear_serial_graph_capture_fault() { capture_fault_after_fork.store(false); }
 // Used only by the explicit device-input catalog.
 void register_hip_graph_position_launcher(ExecutionLauncherRegistry& registry) {
     registry.add_runtime_launcher(SerialOp::position_prepare,

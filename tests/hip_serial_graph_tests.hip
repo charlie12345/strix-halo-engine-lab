@@ -228,12 +228,30 @@ void run(){
         rejects([&]{strix::HipSerialGraph denied(fallback->compiled,graph_catalog,fallback,memory);},
             "a host PLE lookup without device PLE mode stays refused");
     }
+    const bool overlap=device_ple&&strix::ple_l0_overlap_enabled();
+    if(overlap){
+        // A capture that fails between the device PLE fork and its join: the auxiliary stream is inside the
+        // capture, unjoined. The graph must end that capture, free its handles and leave the catalog's shared
+        // owner clean, so that the graph built next on the same catalog (below) captures and replays.
+        auto* const owner=graph_catalog->ple_device_gather();
+        strix::testing::fail_next_serial_graph_capture_after_fork();
+        rejects([&]{strix::HipSerialGraph broken(captured->compiled,graph_catalog,captured,memory);},
+            "a capture that fails after the device PLE fork is refused");
+        strix::testing::clear_serial_graph_capture_fault();
+        expect(!owner->forked()&&owner->usable(),"a failed capture leaves the shared device PLE owner unforked and usable");
+        const auto failed=owner->stats();
+        expect(failed.forks==1&&failed.joins==0&&failed.inline_gathers==0,"the failed capture forked and never joined");
+        expect(eager->device_state()==captured->device_state()&&eager->host_state()==captured->host_state(),
+            "a failed capture executes nothing");
+    }
     strix::HipSerialGraph graph(captured->compiled,graph_catalog,captured,memory);
     if(device_ple){
-        const auto stats=graph_catalog->ple_device_gather()->stats();const bool overlap=strix::ple_l0_overlap_enabled();
-        expect(stats.forks==(overlap?1U:0U)&&stats.joins==stats.forks&&stats.inline_gathers==(overlap?0U:1U),
+        const auto stats=graph_catalog->ple_device_gather()->stats();
+        expect(stats.forks==(overlap?2U:0U)&&stats.joins==(overlap?1U:0U)&&stats.inline_gathers==(overlap?0U:1U),
             "the capture records one device PLE gather: forked and joined, or inline");
         expect(stats.cache_hits==0&&stats.cache_misses==0,"capture executes no device PLE work");
+        expect(graph_catalog->ple_device_gather()->usable()&&!graph_catalog->ple_device_gather()->forked(),
+            "a completed capture leaves no fork behind");
     }
     auto es=eager->session(),gs=captured->session();
     expect(eager->device_state()==captured->device_state()&&eager->host_state()==captured->host_state(),"capture must not execute or mutate persistent state");
@@ -268,11 +286,15 @@ void run(){
     }
     expect(varied&&eager->device_state()!=initial,"fixture executes nonzero token/state work, not constant outputs");
     if(device_ple){
-        // One hit or miss per head and replay; the fixture's 12 tokens repeat n-grams, so some rows hit.
+        // The fixture's table is BF16: its rows already are the gathered bytes, so the owner gathers without
+        // the hot row cache and no counter moves. A table the cache serves counts one hit or miss per head
+        // and replay, and the fixture's 12 tokens repeat n-grams, so some rows hit.
         const auto stats=graph_catalog->ple_device_gather()->stats();
-        expect(std::uint64_t{stats.cache_hits}+stats.cache_misses==tokens.size()*hash.head_count,"every replayed head probed the hot row cache once");
-        expect(stats.cache_slots==0||stats.cache_hits!=0,"repeated n-grams hit the hot row cache");
-        std::cout<<"device PLE mode: slots "<<stats.cache_slots<<" hits "<<stats.cache_hits<<" misses "<<stats.cache_misses
+        expect(!stats.cache_active,"a BF16 table is gathered without the hot row cache");
+        expect(std::uint64_t{stats.cache_hits}+stats.cache_misses==(stats.cache_active?tokens.size()*hash.head_count:0U),
+            "every replayed head probed the hot row cache once, or the cache is inactive");
+        expect(!stats.cache_active||stats.cache_hits!=0,"repeated n-grams hit the hot row cache");
+        std::cout<<"device PLE mode: slots "<<stats.cache_slots<<" active "<<stats.cache_active<<" hits "<<stats.cache_hits<<" misses "<<stats.cache_misses
                  <<" forks "<<stats.forks<<" joins "<<stats.joins<<" inline "<<stats.inline_gathers<<"\n";
     }
     const auto full_device = captured->device_state(), full_host = captured->host_state();
@@ -317,7 +339,17 @@ void run(){
 }
 int main(int argc,char** argv)try{
     if(argc==2&&std::string_view(argv[1])=="--validate-fixture"){validate_fixture();return 0;}
-    if(argc!=1)throw std::invalid_argument("usage: strix-hip-serial-graph-tests [--validate-fixture]");
+    // --device-ple-overlap (needs STRIX_PLE_DEVICE=1 STRIX_PLE_L0_OVERLAP=1): the same graph-versus-eager
+    // comparison, a different token every replay, with a deliberately slow auxiliary branch. A replay whose
+    // main stream does not wait for the join, or a gather that ran outside the capture, projects from stale
+    // staging rows and differs from the eager token.
+    const bool slow_overlap=argc==2&&std::string_view(argv[1])=="--device-ple-overlap";
+    if(argc!=1&&!slow_overlap)throw std::invalid_argument("usage: strix-hip-serial-graph-tests [--validate-fixture|--device-ple-overlap]");
+    if(slow_overlap){
+        if(!strix::ple_device_mode_enabled()||!strix::ple_l0_overlap_enabled())
+            throw std::invalid_argument("--device-ple-overlap requires STRIX_PLE_DEVICE=1 and STRIX_PLE_L0_OVERLAP=1");
+        strix::testing::set_device_ple_fork_delay(4000000U);
+    }
     int count=0;if(hipGetDeviceCount(&count)!=hipSuccess||count==0){std::cout<<"SKIP: gfx1151 unavailable\n";return 77;}
     check(hipSetDevice(0),"full graph fixture device");hipDeviceProp_t properties{};check(hipGetDeviceProperties(&properties,0),"full graph fixture properties");
     const std::string architecture=properties.gcnArchName;if(architecture.substr(0,architecture.find(':'))!="gfx1151"){std::cout<<"SKIP: gfx1151 unavailable\n";return 77;}

@@ -3,7 +3,7 @@
 #include "gemma4/dflash/dflash.hpp"
 #include "spec/dflash/host_checks.hpp"
 #include "strix/spec/greedy_prefix.hpp"
-#include "weight/exl3/format.hpp"
+#include "gemma4/exl3/format.hpp"
 #include "strix/attn/tagged_block_plan.hpp"
 
 #include <algorithm>

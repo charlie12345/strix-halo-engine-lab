@@ -5,7 +5,7 @@
 #include "gemma4/kernels/device.hpp"
 #include "gemma4/dflash/device.hpp"
 #include "gemma4/prefill/device.hpp"
-#include "weight/exl3/device.hpp"
+#include "gemma4/exl3/device.hpp"
 #include "gemma4/kernels/a8.hpp"
 #include "gemma4/kernels/attention_fast_decode.hpp"
 

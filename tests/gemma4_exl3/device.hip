@@ -1,6 +1,6 @@
 #include <hip/hip_runtime.h>
-#include "weight/exl3/device.hpp"
-#include "weight/exl3/emulator.hpp"
+#include "gemma4/exl3/device.hpp"
+#include "gemma4/exl3/emulator.hpp"
 #include "gemma4/prefill/device.hpp"
 #include <cstring>
 #include <fstream>

@@ -1,7 +1,7 @@
 # Explicit EXL3 identity, streaming arm import and format-specific kernels.
-target_sources(strix_gemma4_model PRIVATE src/weight/exl3/host.cpp src/weight/exl3/pack.cpp)
+target_sources(strix_gemma4_model PRIVATE src/gemma4/exl3/host.cpp src/gemma4/exl3/pack.cpp)
 target_link_libraries(strix_gemma4_dflash PUBLIC strix_gemma4_model)
-target_sources(strix_gemma4_prefill_host PRIVATE src/weight/exl3/emulator.cpp)
+target_sources(strix_gemma4_prefill_host PRIVATE src/gemma4/exl3/emulator.cpp)
 if(NOT STRIX_ENABLE_HIP_RUNTIME)
     add_library(strix_gemma4_h_host_compile OBJECT EXCLUDE_FROM_ALL tools/bench/gemma4_exl3_check.cpp)
     target_link_libraries(strix_gemma4_h_host_compile PRIVATE strix_gemma4_prefill_host strix_gemma4_dflash)

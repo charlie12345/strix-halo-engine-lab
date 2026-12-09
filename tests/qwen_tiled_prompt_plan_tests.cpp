@@ -88,9 +88,48 @@ void compare(const QwenTiledPlanConfig& c,std::uint64_t n,bool small=false) {
     }
     ++shapes;
 }
+// SCHED bit 256 (prompt packet): the remainder after the T blocks runs as one partial T-owner block covering every
+// ladder unit; plans without a remainder off the 128 grid (8K, 32K) are unchanged.
+std::vector<std::uint64_t> plan_units(std::uint32_t t,std::uint32_t sched,std::uint64_t n,bool suppressed=false) {
+    QwenTiledPlanConfig c;c.rows=t;c.block={t,QwenPlanOutput::terminal};c.schedule=sched;c.tiled_start=true;c.suppressed=suppressed;
+    for(const auto r:{1024U,256U,64U,16U}) {c.tails.push_back({r,QwenPlanOutput::terminal});c.ladder.push_back(r);}
+    QwenPlanCursor cursor;std::uint64_t pos=0;std::vector<std::uint64_t> out;
+    while(pos<n) {
+        const auto u=qwen_tiled_next(c,cursor,pos,n,false);
+        if(!u) {out.push_back(n-pos);break;}  // the serial suffix
+        require(u->begin==pos && u->end>pos,"packet plan: unit does not continue the cursor");
+        out.push_back(u->end-u->begin);pos=u->end;
+    }
+    return out;
+}
+void prompt_packet_plan() {
+    const std::vector<std::uint32_t> ladder{1024U,256U,64U,16U};
+    require(known_prefill_packet_rows(3472,8192,ladder)==3472 && known_prefill_merged_tail_rows(3472,8192,ladder)==3328,
+        "packet absorbs every ladder unit, bit 4 only the 128-grid ones");
+    require(known_prefill_packet_rows(3473,8192,ladder)==3472 && known_prefill_packet_rows(1040,8192,ladder)==1040 &&
+        known_prefill_packet_rows(1024,8192,ladder)==0 && known_prefill_packet_rows(15,8192,ladder)==0 &&
+        known_prefill_packet_rows(8192,8192,ladder)==0 && known_prefill_packet_rows(11664,16384,ladder)==11664,
+        "packet rows: serial suffix kept, single units and full T blocks untouched");
+    require(known_prefill_tail_block_rows(3472,8192,ladder,true,false)==3328 && known_prefill_tail_block_rows(3472,8192,ladder,false,false)==0 &&
+        known_prefill_tail_block_rows(3472,8192,ladder,false,true)==3472 && known_prefill_tail_block_rows(1024,8192,ladder,true,true)==0,
+        "tail block selector");
+    require(known_prefill_tail_absorbed(3472,8192,ladder,64,true) && !known_prefill_tail_absorbed(3472,8192,ladder,64,false) &&
+        known_prefill_tail_absorbed(3472,8192,ladder,1024,false) && known_prefill_tail_absorbed(3472,8192,ladder,16,true) &&
+        !known_prefill_tail_absorbed(1024,8192,ladder,1024,true),
+        "owner pruning follows the packet");
+    using U=std::vector<std::uint64_t>;
+    require(plan_units(8192,12,11664)==U{8192,3328,64,64,16},"incumbent 11,664 ladder");
+    require(plan_units(8192,12U|256U,11664)==U{8192,3472} && plan_units(8192,256U,11664)==U{8192,3472},"11,664 packet");
+    require(plan_units(8192,12U|256U,11664,true)==plan_units(8192,0,11664),"defaults off restores the plain ladder");
+    require(plan_units(8192,12U|256U,11667)==U{8192,3472,3},"serial suffix kept");
+    for(const std::uint64_t n:{8192ULL,16384ULL,11520ULL}) require(plan_units(8192,12U|256U,n)==plan_units(8192,12,n),"no off-grid remainder: plan unchanged");
+    require(plan_units(16384,12U|256U,32768)==plan_units(16384,12,32768),"32K plan unchanged");
+    require(plan_units(16384,12U|256U,11664)==U{11664},"T16384 owner: one epoch for 11,664 rows");
+}
 }
 int main() {
 try {
+    prompt_packet_plan();
     prompt_group_output_admission();
     for(const std::uint32_t t:{1024U,2048U,4096U,8192U})
     for(unsigned mask=0;mask<16;++mask)

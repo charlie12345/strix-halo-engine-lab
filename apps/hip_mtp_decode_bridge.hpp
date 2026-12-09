@@ -718,8 +718,11 @@ public:
             static const bool merged_raw=[]{const char* v=::strix::qpf2k::raw("STRIX_QPF2K_SCHED");return v&&(std::strtoul(v,nullptr,0)&4UL)!=0UL;}();
             const bool defaults_off=qpf2k::suppressed(qpf2k::Item::sched,backend.gsq_model());
             const bool balanced_env=balanced_raw&&!defaults_off,merged_env=merged_raw&&!defaults_off;
+            // Bit 256 (prompt packet): every remaining ladder unit in that one partial block (bit-changing).
+            static const bool packet_raw=[]{const char* v=::strix::qpf2k::raw("STRIX_QPF2K_SCHED");return v&&(std::strtoul(v,nullptr,0)&known_prefill_sched_packet_bit)!=0UL;}();
+            const bool packet_env=packet_raw&&!defaults_off;
             // Per prompt, decided at its first unit: only where the balanced plan is bitwise equal to the ladder.
-            if(blocks && (balanced_env || merged_env) && balanced_<0) {
+            if(blocks && (balanced_env || merged_env || packet_env) && balanced_<0) {
                 std::vector<std::uint32_t> ladder=tiled_.ladder_tail_rows;
                 if(ladder.empty()) for(const auto& t:tiled_.tails) ladder.push_back(t.rows);
                 // the tiled start: the ladder may end exactly at n (heads); without it the last row is a suffix row
@@ -737,11 +740,13 @@ public:
                 }
             }
             // Bit 4 (not balanced): the ladder's leading multiple-of-128 tail units merged into one partial block of the T owner.
-            if(blocks && merged_env && balanced_==0 && !adopted_ && !small_ && !(tiled_.cache && tiled_.cache->has_store()) &&
+            if(blocks && (merged_env || packet_env) && balanced_==0 && !adopted_ && !small_ && !(tiled_.cache && tiled_.cache->has_store()) &&
                backend.output_policy()!=KnownWindowOutputPolicy::all_rows && heads) {
                 std::vector<std::uint32_t> ladder=tiled_.ladder_tail_rows;
                 if(ladder.empty()) for(const auto& t:tiled_.tails) ladder.push_back(t.rows);
-                if(const auto merged=known_prefill_merged_tail_rows(n_-pos_,rows,ladder)) {
+                if(const auto merged=known_prefill_tail_block_rows(n_-pos_,rows,ladder,merged_env,packet_env)) {
+                    if(packet_env && merged!=known_prefill_merged_tail_rows(n_-pos_,rows,ladder))
+                        std::fprintf(stderr,"qpf2k sched packet %llu of %llu remaining rows on the T%u owner\n",static_cast<unsigned long long>(merged),static_cast<unsigned long long>(n_-pos_),static_cast<unsigned>(rows));
                     const auto r=static_cast<std::uint32_t>(merged);
                     return Block{&backend,&owner,r,false,pos_+r==n_};
                 }

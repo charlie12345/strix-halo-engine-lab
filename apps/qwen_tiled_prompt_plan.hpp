@@ -100,8 +100,10 @@ inline std::optional<QwenPlanUnit> qwen_tiled_next(const QwenTiledPlanConfig& co
         const bool merged_raw=(config.schedule&4U)!=0;
         const bool defaults_off=config.suppressed;
         const bool balanced_env=balanced_raw&&!defaults_off,merged_env=merged_raw&&!defaults_off;
+        // Bit 256 (prompt packet): every remaining ladder unit in that one partial block (bit-changing; see the header).
+        const bool packet_env=(config.schedule&known_prefill_sched_packet_bit)!=0U&&!defaults_off;
         // Per prompt, decided at its first unit: only where the balanced plan is bitwise equal to the ladder.
-        if(blocks && (balanced_env || merged_env) && balanced_<0) {
+        if(blocks && (balanced_env || merged_env || packet_env) && balanced_<0) {
             std::vector<std::uint32_t> ladder=config.ladder;
             if(ladder.empty()) for(const auto& t:config.tails) ladder.push_back(t.rows);
             // the tiled start: the ladder may end exactly at n (heads); without it the last row is a suffix row
@@ -118,11 +120,11 @@ inline std::optional<QwenPlanUnit> qwen_tiled_next(const QwenTiledPlanConfig& co
             }
         }
         // Bit 4 (not balanced): the ladder's leading multiple-of-128 tail units merged into one partial block of the T owner.
-        if(blocks && merged_env && balanced_==0 && !adopted_ && !small_ &&
+        if(blocks && (merged_env || packet_env) && balanced_==0 && !adopted_ && !small_ &&
            backend.policy!=QwenPlanOutput::all_rows && heads) {
             std::vector<std::uint32_t> ladder=config.ladder;
             if(ladder.empty()) for(const auto& t:config.tails) ladder.push_back(t.rows);
-            if(const auto merged=known_prefill_merged_tail_rows(n_-pos_,rows,ladder)) {
+            if(const auto merged=known_prefill_tail_block_rows(n_-pos_,rows,ladder,merged_env,packet_env)) {
                 const auto r=static_cast<std::uint32_t>(merged);
                 return unit(r,blocks,tail_,false,pos_+r==n_,false,true,heads);
             }

@@ -2031,12 +2031,14 @@ inline void apply_default_known_prefill_tail_rows(Options& options, const char* 
         // Balanced: the ladder's units off the 128-row grid run the last m mod 128 rows; otherwise the ladder after the T
         // blocks, without the units bit 4 merges into the T owner.
         const std::uint64_t left = balanced ? options.tokens.size() % strix::known_prefill_balanced_granule : options.tokens.size() % t;
-        const bool merged = !balanced && (bits & 4UL) != 0UL && terminal;
+        // Bit 256 (prompt packet): every unit the ladder uses after the T blocks runs in the T owner's one partial block.
+        const bool packet = !balanced && (bits & strix::known_prefill_sched_packet_bit) != 0UL && terminal;
+        const bool merged = !balanced && ((bits & 4UL) != 0UL || packet) && terminal;
         std::vector<std::uint32_t> used;
         std::uint64_t m = left;
         for (const auto rows : options.known_prefix_tail_rows)
             if (m >= rows) {
-                if (!merged || !strix::known_prefill_tail_merged(left, t, options.known_prefix_tail_rows, rows)) used.push_back(rows);
+                if (!merged || !strix::known_prefill_tail_absorbed(left, t, options.known_prefix_tail_rows, rows, packet)) used.push_back(rows);
                 m %= rows;
             }
         options.known_prefix_tail_rows = used;
@@ -2102,6 +2104,11 @@ inline void validate_known_prefill_options(const Options& options) {
     if (const char* v = ::strix::qpf2k::raw("STRIX_QPF2K_SCHED"); !strix::qpf2k::suppressed(strix::qpf2k::Item::sched) && v && (std::strtoul(v, nullptr, 0) & 20UL) != 0UL &&
         (numerical_profile_pair(options).fast_components & strix::kFastPrefillDense8) != 0U)
         throw std::invalid_argument("STRIX_QPF2K_SCHED bits 4/16 (merged / balanced prefill blocks) exclude the dense8 prefill component");
+    // Bit 256 (prompt packet) moves the ladder's off-grid tail rows into the T block's forms: never on the exact prompt
+    // arithmetic (the EXACT reference is the ladder), fail closed instead of silently changing its bits.
+    if (const char* v = ::strix::qpf2k::raw("STRIX_QPF2K_SCHED"); !strix::qpf2k::suppressed(strix::qpf2k::Item::sched) && v &&
+        (std::strtoul(v, nullptr, 0) & strix::known_prefill_sched_packet_bit) != 0UL && numerical_profile_pair(options).fast_components == 0U)
+        throw std::invalid_argument("STRIX_QPF2K_SCHED bit 256 (prompt packet) changes prompt bits; it is refused on the exact prompt arithmetic (--profile fast or turbo)");
     if (!options.known_prefix_tail_rows.empty() && (options.known_prefix_tail_rows.front() >= options.known_prefix_prefill_rows ||
         !options.known_prefix_full_rows || (options.teacher_forced_score && !options.teacher_prompt_route) ||
         options.known_prefix_output_policy == strix::KnownWindowOutputPolicy::state_only))

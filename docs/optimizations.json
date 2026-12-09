@@ -127,6 +127,7 @@
   {
     "engine": "qwen",
     "name": "Compact QSA projection inputs",
+    "record_exclusion": "EXACT schedule default restored after a fold; integrated whole-workload timing is pending, so the row makes no ledger-row claim.",
     "flag_or_env": "STRIX_QPF2K_COMPACT_INPUTS",
     "default": "1 in every tier (HIP builds); 0 restores the incumbent",
     "exact": "Already rounded BF16 bits widen to the same FP32 words; integrated native identity pending.",
@@ -140,6 +141,7 @@
   {
     "engine": "qwen",
     "name": "Fused QSA norm, RoPE and KV append",
+    "record_exclusion": "EXACT schedule default restored after a fold; integrated whole-workload timing is pending, so the row makes no ledger-row claim.",
     "flag_or_env": "STRIX_QSA_NORM_APPEND",
     "default": "1 in every tier (HIP builds); 0 restores the incumbent",
     "exact": "Shared reduction order and the separate path's rotary coefficient table; integrated native identity pending with FP32 and BF16 input workspaces.",

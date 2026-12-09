@@ -856,9 +856,9 @@ __global__ __launch_bounds__(P::Shape::threads)
     }
 }
 
-// Split-K merge of one (row, head): D / 4 threads x 4 components, splits ascending. `lane` is the thread's index in
-// its D / 4 group (threadIdx.x for the combine launch; the in-flash merge runs several heads per work-group).
-template <class P>
+// Split-K merge of one (row, head): D / 4 threads x 4 components, splits ascending. InFlash: `lane` is the thread's index in
+// its D / 4 group (the in-flash merge runs several heads per work-group); otherwise the combine launch's threadIdx.x.
+template <class P, bool InFlash = false>
 __device__ __forceinline__ void combine_lanes_body(const typename P::Args& a, const float* ws, unsigned splits,
                                                    unsigned row, unsigned head, unsigned heads,
                                                    unsigned nonempty_splits, unsigned lane) {
@@ -868,7 +868,7 @@ __device__ __forceinline__ void combine_lanes_body(const typename P::Args& a, co
         }
     }
     constexpr unsigned D = P::Shape::dim;
-    const unsigned rows = P::rows(a), d = lane * 4U;
+    const unsigned rows = P::rows(a), d = (InFlash ? lane : threadIdx.x) * 4U;
     const float* st = ws + std::size_t(splits) * rows * heads * D;
     unsigned active_splits = nonempty_splits ? nonempty_splits : splits;
     if constexpr (DenseCanonicalDecode<P>) {
@@ -911,7 +911,7 @@ __device__ __forceinline__ void combine_lanes_body(const typename P::Args& a, co
 template <class P>
 __device__ __forceinline__ void combine_body(const typename P::Args& a, const float* ws, unsigned splits, unsigned row,
                                              unsigned head, unsigned heads, unsigned nonempty_splits = 0U) {
-    combine_lanes_body<P>(a, ws, splits, row, head, heads, nonempty_splits, threadIdx.x);
+    combine_lanes_body<P, false>(a, ws, splits, row, head, heads, nonempty_splits, 0U);
 }
 
 // The in-flash merge (DenseFlashMerge): every live split work-group of a column releases its partials and counts in;
@@ -953,7 +953,7 @@ __device__ __forceinline__ void flash_merge_epilogue(const typename P::Args& a, 
     const unsigned first_row = block_x * positions;
     const unsigned block_rows = rows - first_row < positions ? rows - first_row : positions;
     for (unsigned item = threadIdx.x / lanes; item < block_rows * S::group; item += S::threads / lanes)
-        combine_lanes_body<P>(a, ws, splits, first_row + item / S::group, blockIdx.y * S::group + item % S::group,
+        combine_lanes_body<P, true>(a, ws, splits, first_row + item / S::group, blockIdx.y * S::group + item % S::group,
                               heads, 0U, threadIdx.x % lanes);
 }
 

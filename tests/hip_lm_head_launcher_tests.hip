@@ -1068,28 +1068,58 @@ void bench_rows() {
     check(hipFree(partials), "free bench partials");
 }
 
-// Qwen4 C8 cohort head piece: 16 rows of a real-shape 248320 x 2048 Q8_0 head (synthetic values), bit-exact check
-// against R1 plus timing. The form follows the process levers (STRIX_LM_HEAD_COHORT_WINDOW_PIECES=0 = incumbent
-// unstaged body, STRIX_LM_HEAD_COHORT_LEAN=1 = two 8-row lean pieces).
+// Qwen4 C8 cohort head: 16, 24, 32 and 64 rows of a real-shape 248320 x 2048 Q8_0 head (synthetic values), bit-exact
+// check against R1 plus timing. The form follows the process levers (STRIX_LM_HEAD_COHORT_WINDOW_PIECES=0 = incumbent
+// unstaged body, STRIX_LM_HEAD_COHORT_LEAN=1 = 8-row lean pieces, STRIX_LM_HEAD_COHORT_ONE_PASS=1 = one window_quarters
+// launch per 17..32 rows). With STRIX_LM_HEAD_COHORT_A8_WMMA=1 the FAST A8 WMMA cohort head is timed as well for more
+// than 16 rows; its logits differ from R1 by design, so the line reports the largest difference and the greedy agreement.
 void bench_cohort_rows() {
-    constexpr std::uint32_t width = 2048U, vocab = 248320U, rows = 16U;
-    RowsHead f(rows, width, vocab);
-    f.upload_weights(make_weights(vocab, width));
-    for (std::uint32_t r = 0; r < rows; ++r) f.upload_input(r, rows_input(r, width, 0U));
-    const auto launcher = strix::make_hip_lm_head_launcher(f.id, &f.config);
-    f.poison(); f.serial(launcher);
-    const auto reference = f.read();
-    f.poison(); f.window(f.contexts);
-    const auto candidate = f.read();
-    bool same = true;
-    for (std::uint32_t r = 0; r < rows; ++r)
-        same = same && std::equal(reference[r].begin(), reference[r].begin() + vocab, candidate[r].begin());
-    expect(same, "real-shape cohort LM head piece equals every R1 logit word");
-    const auto one = median_ms(f.stream, [&] { f.scoped([&] { launcher.function(f.contexts[0], launcher.user_data); }); });
-    const auto multi = median_ms(f.stream, [&] { f.window(f.contexts); });
-    std::cout << "LM_HEAD_COHORT_BENCH shape=" << vocab << "x" << width << " T=" << rows << " r1_one_ms=" << one
-              << " rows_ms=" << multi << " rows_over_one=" << multi / one << " r1_identity=" << (same ? "PASS" : "FAIL")
-              << '\n';
+    constexpr std::uint32_t width = 2048U, vocab = 248320U;
+    const auto weights = make_weights(vocab, width);
+    const char* a8_value = ::strix::levers::raw("STRIX_LM_HEAD_COHORT_A8_WMMA");
+    const bool a8 = a8_value && a8_value[0] == '1';
+    for (const std::uint32_t rows : {16U, 24U, 32U, 64U}) {
+        RowsHead f(rows, width, vocab);
+        f.upload_weights(weights);
+        for (std::uint32_t r = 0; r < rows; ++r) f.upload_input(r, rows_input(r, width, 0U));
+        const auto launcher = strix::make_hip_lm_head_launcher(f.id, &f.config);
+        f.poison(); f.serial(launcher);
+        const auto reference = f.read();
+        f.poison(); f.window(f.contexts);
+        const auto candidate = f.read();
+        bool same = true;
+        for (std::uint32_t r = 0; r < rows; ++r)
+            same = same && std::equal(reference[r].begin(), reference[r].begin() + vocab, candidate[r].begin());
+        expect(same, "real-shape cohort LM head equals every R1 logit word");
+        const auto one = median_ms(f.stream, [&] { f.scoped([&] { launcher.function(f.contexts[0], launcher.user_data); }); });
+        const auto multi = median_ms(f.stream, [&] { f.window(f.contexts); });
+        std::cout << "LM_HEAD_COHORT_BENCH shape=" << vocab << "x" << width << " T=" << rows << " r1_one_ms=" << one
+                  << " rows_ms=" << multi << " rows_over_one=" << multi / one << " r1_identity=" << (same ? "PASS" : "FAIL")
+                  << '\n';
+        if (!a8 || rows <= 16U) continue;
+        f.config.cohort_rows_a8_wmma = true;
+        f.poison(); f.window(f.contexts);
+        const auto fast = f.read();
+        float worst = 0.0F;
+        std::uint32_t agree = 0;
+        bool written = true;
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            std::uint32_t best_reference = 0, best_fast = 0;
+            for (std::uint32_t i = 0; i < vocab; ++i) {
+                const float x = std::bit_cast<float>(reference[r][i]), y = std::bit_cast<float>(fast[r][i]);
+                written = written && fast[r][i] != 0xffffffffU && std::isfinite(y);
+                worst = std::max(worst, std::fabs(x - y));
+                if (x > std::bit_cast<float>(reference[r][best_reference])) best_reference = i;
+                if (y > std::bit_cast<float>(fast[r][best_fast])) best_fast = i;
+            }
+            agree += best_reference == best_fast ? 1U : 0U;
+        }
+        expect(written, "A8 WMMA cohort LM head writes every finite logit of every row");
+        const auto fast_ms = median_ms(f.stream, [&] { f.window(f.contexts); });
+        std::cout << "LM_HEAD_COHORT_A8_BENCH shape=" << vocab << "x" << width << " T=" << rows << " rows_ms=" << fast_ms
+                  << " exact_rows_ms=" << multi << " max_abs_diff=" << worst << " greedy_agree=" << agree << "/" << rows
+                  << " written=" << (written ? "PASS" : "FAIL") << '\n';
+    }
 }
 
 void test_reordering_negative_control() {

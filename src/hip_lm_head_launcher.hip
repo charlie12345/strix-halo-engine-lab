@@ -33,6 +33,7 @@
 #include "core/weight_decode.hpp"
 #include "core/lowprec_hip/iu4r_row_dot.hpp"
 #include "strix/hip_lowbit_iu4_copies.hpp"
+#include "hip_q8_rows_gemv.hpp"
 
 #include <cstdlib>
 #include <string_view>
@@ -882,6 +883,10 @@ __device__ __forceinline__ void lean_pack(float* v, bool upper) {
 constexpr unsigned lm_head_lean_waves = 8;
 // Halves > 1 (window_halves, strix/lm_head_rows_form.hpp): Halves windows of Rows rows are staged together and each
 // wave runs its vocabulary rows once per window, back to back, so the second window re-reads them from cache.
+// Halves > 2 (window_quarters): the shared memory holds one pair of windows, so each vocabulary group restages the
+// pair it runs next (every wave leaves the previous pair first) and partial_count carries the live row count: windows
+// past it are skipped and a last window stores only its live rows. The views' entries past the live rows repeat a
+// live input and are never stored. Per window the body, and so every logit's DAG, is the window piece's.
 template <unsigned Rows, unsigned Cols, bool Greedy, bool Staged = true, unsigned Halves = 1>
 __global__ __launch_bounds__(32U * lm_head_lean_waves)
 void lean_q8_lm_head_rows_kernel(LmHeadRowsViews views, const void* weights, std::uint32_t input_width,
@@ -889,10 +894,12 @@ void lean_q8_lm_head_rows_kernel(LmHeadRowsViews views, const void* weights, std
     constexpr unsigned groups = hip_greedy_rows_partial_logits / (lm_head_lean_waves * Cols);
     constexpr unsigned slots = (Rows * Cols + 3U) / 4U * 4U, regs = slots / 4U;
     static_assert(Halves >= 1U && (!Greedy || Halves == 1U), "window halves write logits only");
+    constexpr bool Restaged = Halves > 2U;
+    static_assert(!Restaged || (Staged && Halves % 2U == 0U), "window quarters restage pairs of windows");
     extern __shared__ uint4 staged[];
     __shared__ LeanGreedy best_lds[Greedy ? lm_head_lean_waves * slots : 1U];
     const auto words = input_width / 8U;
-    if constexpr (Staged) {
+    if constexpr (Staged && !Restaged) {
         for (auto i = static_cast<std::uint32_t>(threadIdx.x); i < Halves * Rows * words; i += 32U * lm_head_lean_waves)
             staged[i] = reinterpret_cast<const uint4*>(views.input[i / words])[i % words];
         __syncthreads();
@@ -901,9 +908,24 @@ void lean_q8_lm_head_rows_kernel(LmHeadRowsViews views, const void* weights, std
     LeanGreedy best[regs]{};
     for (unsigned group = 0; group < groups; ++group) {
         const auto first = ((static_cast<std::uint32_t>(blockIdx.x) * groups + group) * lm_head_lean_waves + wave) * Cols;
-        if (first >= output_width) break;
+        if constexpr (Restaged) {
+            // The barriers below need every wave: the group ends for the whole block, a wave past the vocabulary
+            // only skips its body.
+            if ((static_cast<std::uint32_t>(blockIdx.x) * groups + group) * lm_head_lean_waves * Cols >= output_width) break;
+        } else if (first >= output_width) break;
         for (unsigned half = 0; half < Halves; ++half) {
         const unsigned row0 = half * Rows;
+        if constexpr (Restaged) {
+            if (row0 >= partial_count) break;
+            if (half % 2U == 0U) {
+                if (group != 0U || half != 0U) __syncthreads();
+                for (auto i = static_cast<std::uint32_t>(threadIdx.x); i < 2U * Rows * words; i += 32U * lm_head_lean_waves)
+                    staged[i] = reinterpret_cast<const uint4*>(views.input[row0 + i / words])[i % words];
+                __syncthreads();
+            }
+            if (first >= output_width) continue;
+        }
+        const unsigned staged_row0 = Restaged ? row0 % (2U * Rows) : row0;
         float partial[Cols][Rows][8]{};
         const Q8Block* blocks[Cols];
         std::uint64_t next_codes[Cols]{};
@@ -937,7 +959,7 @@ void lean_q8_lm_head_rows_kernel(LmHeadRowsViews views, const void* weights, std
             if (base + 256U < input_width) fetch(feature + 256U);
 #pragma unroll
             for (unsigned r = 0; r < Rows; ++r) {
-                const uint4 word = Staged ? staged[((row0 + r) * input_width + feature) / 8U] :
+                const uint4 word = Staged ? staged[((staged_row0 + r) * input_width + feature) / 8U] :
                     reinterpret_cast<const uint4*>(views.input[row0 + r])[feature / 8U];
                 const std::uint32_t pair[4] = {word.x, word.y, word.z, word.w};
                 float act[8];
@@ -983,6 +1005,9 @@ void lean_q8_lm_head_rows_kernel(LmHeadRowsViews views, const void* weights, std
                 if (slot >= Rows * Cols) continue;
                 const auto row = first + slot / Rows;
                 if (row >= output_width) continue;
+                if constexpr (Restaged) {
+                    if (row0 + slot % Rows >= partial_count) continue;
+                }
                 views.output[row0 + slot % Rows][row] = v[j];
                 if constexpr (Greedy) {
                     best[j] = strix::argmax::choose(best[j], strix::argmax::load(v[j], row));
@@ -1790,6 +1815,91 @@ bool lm_head_cohort_halves_enabled() {
     static const bool on = ::strix::envcfg::flag("STRIX_LM_HEAD_COHORT_HALVES", true);
     return on;
 }
+// window_quarters (strix/lm_head_rows_form.hpp): one staged lean launch for 17..32 rows (logits only). `views` holds
+// the piece's rows, the entries past them repeat the last row; the shared memory holds one pair of windows.
+void launch_lean_rows_quarters(std::uint32_t cols, unsigned rows, const LmHeadRowsViews& views, const void* weights,
+    std::uint32_t h, std::uint32_t v, hipStream_t stream) {
+    static_assert(lm_head_one_pass_windows * lm_head_window_max_rows <= lm_head_rows_views_max);
+    const auto lds = static_cast<std::uint32_t>(2U * lm_head_window_max_rows * h * 2U);
+    const auto blocks = (v + hip_greedy_rows_partial_logits - 1U) / hip_greedy_rows_partial_logits;
+    if (cols == 2U)
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(lean_q8_lm_head_rows_kernel<lm_head_window_max_rows, 2, false, true, lm_head_one_pass_windows>),
+            dim3(blocks), dim3(32U * lm_head_lean_waves), lds, stream, views, weights, h, v, nullptr, rows);
+    else
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(lean_q8_lm_head_rows_kernel<lm_head_window_max_rows, 1, false, true, lm_head_one_pass_windows>),
+            dim3(blocks), dim3(32U * lm_head_lean_waves), lds, stream, views, weights, h, v, nullptr, rows);
+}
+bool lm_head_cohort_one_pass_enabled() {
+    // Default OFF until a device receipt (identity and time): STRIX_LM_HEAD_COHORT_ONE_PASS=1 runs cohort pieces of
+    // 17..32 rows as one window_quarters launch, every logit equal to R1. STRIX_COHORT_AB_OFF=headonepass is the
+    // in-process A/B.
+    static const bool on = ::strix::envcfg::flag("STRIX_LM_HEAD_COHORT_ONE_PASS", false);
+    return on && !known_window_cohort_feature_off("headonepass");
+}
+
+// Cohort head rows on the shared dense Q8_0 x A8 integer tile family (q8_rows::launch_dense_a8, numerical profile
+// dense-a8-v1: per 32-feature block an int8 activation code row and its delta, the iu8 tile dot, one FP32 chain per
+// logit). R tile rows; the first `live` are cohort rows, the others repeat the last live row and are never stored.
+// The family's per-row contract makes a row's logits independent of the launch's other rows.
+template <unsigned R>
+struct LmHeadCohortA8Site {
+    using Input = std::uint16_t;
+    static constexpr unsigned rows = R;
+    static constexpr unsigned a8_family = 3U;  // the head's own scratch slots (no other site names a family)
+    const std::uint16_t* input[R];
+    float* output[R];
+    q8_rows::Segments segments;
+    std::uint32_t width, outputs, live;
+    __device__ void store(std::uint32_t o, unsigned r, float value) const {
+        if (r < live) output[r][o] = value;
+    }
+};
+bool lm_head_cohort_a8_wmma_enabled() {
+    // FAST / TURBO lever, default OFF until its gate and a device receipt: STRIX_LM_HEAD_COHORT_A8_WMMA=1 with the
+    // configuration's cohort_rows_a8_wmma. STRIX_COHORT_AB_OFF=heada8 is the in-process timing A/B (bits differ).
+    static const bool on = ::strix::envcfg::flag("STRIX_LM_HEAD_COHORT_A8_WMMA", false);
+    return on && !known_window_cohort_feature_off("heada8");
+}
+// The family's scratch pool; a failed allocation keeps the incumbent pieces.
+bool lm_head_cohort_a8_scratch() {
+    static const bool ok = [] {
+        try { q8_rows::dense_a8_reserve(); return true; } catch (const std::exception&) { return false; }
+    }();
+    return ok;
+}
+bool lm_head_cohort_a8_selected(const HipLmHeadLauncherConfig& config, std::size_t rows, const void* weights,
+    bool low_bit_head_copy) {
+    return lm_head_cohort_a8_wmma_admitted(static_cast<std::uint32_t>(rows), config.hidden_size,
+        lm_head_cohort_a8_wmma_enabled(), config.cohort_rows_a8_wmma, low_bit_head_copy,
+        reinterpret_cast<std::uintptr_t>(weights) % 4U == 0U, lm_head_cohort_max_rows, q8_rows::kDenseA8MaxWidth) &&
+        lm_head_cohort_a8_scratch();
+}
+template <unsigned R, class Rows>
+void launch_lm_head_cohort_a8_tile(const Rows& rows, std::size_t first, unsigned live, std::uint32_t h, std::uint32_t v,
+    hipStream_t stream) {
+    LmHeadCohortA8Site<R> site{};
+    for (unsigned r = 0; r < R; ++r) {
+        const auto at = first + (r < live ? r : live - 1U);
+        site.input[r] = rows.input[at];
+        site.output[r] = rows.output[at];
+    }
+    site.segments = q8_rows::segments({{rows.weights, v}});
+    site.width = h; site.outputs = v; site.live = live;
+    q8_rows::launch_dense_a8(site, stream, false);
+}
+// Launches of up to lm_head_cohort_a8_launch_rows rows; each reads the head once.
+template <class Rows>
+void launch_lm_head_cohort_a8(const Rows& rows, std::size_t count, std::uint32_t h, std::uint32_t v, hipStream_t stream) {
+    for (std::size_t first = 0; first < count; first += lm_head_cohort_a8_launch_rows) {
+        const auto live = static_cast<unsigned>(std::min<std::size_t>(lm_head_cohort_a8_launch_rows, count - first));
+        switch (lm_head_cohort_a8_tile_rows(live)) {
+        case 16U: launch_lm_head_cohort_a8_tile<16U>(rows, first, live, h, v, stream); break;
+        case 32U: launch_lm_head_cohort_a8_tile<32U>(rows, first, live, h, v, stream); break;
+        case 48U: launch_lm_head_cohort_a8_tile<48U>(rows, first, live, h, v, stream); break;
+        default: launch_lm_head_cohort_a8_tile<64U>(rows, first, live, h, v, stream); break;
+        }
+    }
+}
 void launch_lean_rows(std::uint32_t cols, std::size_t rows, const LmHeadRowsViews& views, const void* weights,
     std::uint32_t h, std::uint32_t v, LeanGreedy* partials, hipStream_t stream) {
     if (cols == 2U) launch_lean_rows_cols<2>(rows, views, weights, h, v, partials, stream);
@@ -1838,6 +1948,8 @@ void lm_head_known_window_rows_preflight(std::span<const ExecutionDispatchContex
         throw std::invalid_argument("known-window launcher preflight requires eager scope");
     std::optional<PreparedLmHeadRows> local;
     static_cast<void>(KnownWindowRowsBindingScope::get(local, [&] { return prepare_lm_head_rows(rows, config); }));
+    // The A8 cohort head's scratch is allocated here, ahead of its first launch.
+    if (config.cohort_rows_a8_wmma && lm_head_cohort_a8_wmma_enabled()) static_cast<void>(lm_head_cohort_a8_scratch());
 }
 
 // STRIX_LM_HEAD_COHORT_WINDOW_PIECES=0 restores the unstaged rows body for cohort pieces that cannot stage;
@@ -1851,6 +1963,17 @@ bool lm_head_cohort_lean_enabled() {
     static const bool cohort_lean = ::strix::qpf2k::flag("STRIX_LM_HEAD_COHORT_LEAN", false);
     return !qpf2k::suppressed(qpf2k::Item::cohort_lean) && cohort_lean;
 }
+
+namespace {
+// The form query of a cohort piece of `rows` rows (rows == remaining rows for lm_head_next_piece_rows).
+LmHeadRowsFormQuery lm_head_cohort_query(std::uint32_t rows, std::uint32_t h, bool low_bit_head_copy) {
+    LmHeadRowsFormQuery q{rows, h, lm_head_rows_lds_limit, lm_head_window_max_rows, 16U, true,
+        lm_head_rows_wide_mode() != 0, lm_head_cohort_window_pieces_enabled(), lm_head_device_lds(),
+        lm_head_cohort_halves_enabled()};
+    q.one_pass_enabled = !low_bit_head_copy && lm_head_cohort_one_pass_enabled();
+    return q;
+}
+}  // namespace
 
 void lm_head_known_window_rows_launch(std::span<const ExecutionDispatchContext> rows,
     const HipLmHeadLauncherConfig& config) {
@@ -1870,6 +1993,11 @@ void lm_head_known_window_rows_launch(std::span<const ExecutionDispatchContext> 
         return;
     }
     const auto q4 = q6p::iu4::find_q4_g64(p.weights, v, h);
+    if (lm_head_cohort_a8_selected(config, rows.size(), p.weights, q4 != nullptr)) {
+        launch_lm_head_cohort_a8(p, rows.size(), h, v, stream);
+        check_hip(hipGetLastError(), "known-window A8 WMMA LM head cohort rows launch");
+        return;
+    }
     if (!q4 && lean_rows_admitted(config, rows.size())) {
         launch_lean_rows(config.rows_lean, rows.size(), p.views, p.weights, h, v, nullptr, stream);
         check_hip(hipGetLastError(), "known-window lean LM head rows launch");
@@ -1893,13 +2021,20 @@ void lm_head_known_window_rows_launch(std::span<const ExecutionDispatchContext> 
     // Cohorts of several sessions (9..128 rows): launches of at most 16 rows in one pass (per row the same DAG).
     // A low-bit head copy keeps the pieces at one window (lm_head_cohort_piece_rows): every row reads the same head.
     if (rows.size() > lm_head_window_max_rows) {
-        const std::size_t piece = lm_head_cohort_piece_rows(q4 != nullptr);
-        for (std::size_t first = 0; first < rows.size(); first += piece) {
-            const auto n = static_cast<unsigned>(std::min<std::size_t>(piece, rows.size() - first));
+        for (std::size_t first = 0, step = 0; first < rows.size(); first += step) {
+            // The next piece: lm_head_cohort_piece_rows rows, or one window_quarters piece of up to 32 rows.
+            const auto n = lm_head_next_piece_rows(
+                lm_head_cohort_query(static_cast<std::uint32_t>(rows.size() - first), h, q4 != nullptr), q4 != nullptr);
+            step = n;
             // A piece that cannot stage runs as staged lean window pieces (strix/lm_head_rows_form.hpp), same bits.
-            const auto form = lm_head_rows_form(LmHeadRowsFormQuery{n, h, lm_head_rows_lds_limit, lm_head_window_max_rows, 16U,
-                true, lm_head_rows_wide_mode() != 0, lm_head_cohort_window_pieces_enabled(), lm_head_device_lds(),
-                lm_head_cohort_halves_enabled()});
+            const auto form = lm_head_rows_form(lm_head_cohort_query(n, h, q4 != nullptr));
+            if (form == LmHeadRowsForm::window_quarters) {
+                auto part = p.piece(first, n);
+                for (unsigned r = n; r < lm_head_rows_views_max; ++r) part.input[r] = part.input[n - 1U];
+                const auto cols = config.rows_lean ? config.rows_lean : 2U;
+                launch_lean_rows_quarters(cols == 2U ? 2U : 1U, n, part, p.weights, h, v, stream);
+                continue;
+            }
             if (form == LmHeadRowsForm::window_halves) {
                 // The columns the window pieces below would take (launch_lean_rows: two, else one).
                 const auto cols = config.rows_lean ? config.rows_lean : 2U;
@@ -1965,6 +2100,14 @@ bool lm_head_rows_with_greedy_fused(std::span<const ExecutionDispatchContext> ro
     if (covered != rows.size()) return false;
     const auto p = prepare_lm_head_rows(rows, config);
     if (q6p::iu4::find_q4_g64_h256(p.weights, v, h)) return false;
+    // The A8 WMMA cohort head and the window_quarters piece write logits only: the separate greedy launch reads them.
+    if (cohort) {
+        const bool low_bit = q6p::iu4::find_q4_g64(p.weights, v, h) != nullptr;
+        if (lm_head_cohort_a8_selected(config, rows.size(), p.weights, low_bit)) return false;
+        const auto all = static_cast<std::uint32_t>(rows.size());
+        if (lm_head_rows_form(lm_head_cohort_query(lm_head_next_piece_rows(lm_head_cohort_query(all, h, low_bit), low_bit),
+                h, low_bit)) == LmHeadRowsForm::window_quarters) return false;
+    }
     // A low-bit head copy keeps cohort pieces at one window (lm_head_cohort_piece_rows), as the unfused launch does.
     if (cohort && q6p::iu4::find_q4_g64(p.weights, v, h)) {
         piece = lm_head_cohort_piece_rows(true);

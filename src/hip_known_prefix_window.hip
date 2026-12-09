@@ -1779,6 +1779,9 @@ struct HipKnownPrefixWindow::Impl {
         static const std::uint32_t lean=[]{const char* v=::strix::qpf2k::raw("STRIX_LM_HEAD_ROWS_LEAN");
             return v&&(v[0]=='1'||v[0]=='2')?static_cast<std::uint32_t>(v[0]-'0'):0U;}();
         head_config.rows_lean=qpf2k::suppressed(qpf2k::Item::rows_lean)?0U:lean;
+        // The A8 WMMA cohort head changes bits: only a window whose profile already runs a FAST prefill component
+        // (EXACT resolves every one off) may admit it, and only with STRIX_LM_HEAD_COHORT_A8_WMMA=1.
+        head_config.cohort_rows_a8_wmma=config.fast_prefill_components!=0U;
         const auto variant=window.logical_rows==2U?KnownWindowR2Variant::lm_head_q8_prefetch8_rows2_v1:
             window.logical_rows==4U?KnownWindowR2Variant::lm_head_q8_prefetch8_rows4_v1:KnownWindowR2Variant::lm_head_q8_prefetch8_rows8_v1;
         rows_entries.push_back({variant,this,

@@ -58,7 +58,7 @@ __device__ __forceinline__ void store_paged_head(const PagedGlueArgs<Form>& args
 // The J of ops::norm::enqueue_rms_bf16_rows' wave-per-row form for a row of this width.
 constexpr unsigned rms_waves(unsigned width) { return width <= 32U ? 1U : width <= 64U ? 2U : width <= 128U ? 4U : 8U; }
 
-template <class Shape, bool Full, bool Check, class Args = PreparedGqaGlueArgs>
+template <class Shape, bool Full, bool Check, class Args = PreparedGqaGlueArgs, bool Redirect = false>
 __global__ __launch_bounds__(PreparedGqaGluePlan<Shape>::kThreads) void prepared_gqa_glue_kernel(
     const Args args, const bool wide) {
     using Plan = PreparedGqaGluePlan<Shape>;
@@ -74,7 +74,7 @@ __global__ __launch_bounds__(PreparedGqaGluePlan<Shape>::kThreads) void prepared
                                            Full ? Shape::kFullConvDivisor : Shape::kLocalConvDivisor};
 
     if (block.role == PreparedGqaGlueRole::query_clip) {
-        clip_projected_head<Shape, false>(args, 0U, position, head, reductions, lane);
+        clip_projected_head<Shape, false, Redirect>(args, 0U, position, head, reductions, lane);
         if (lane == 0U) round_sink<Shape, Check>(args, head);
     } else if (block.role == PreparedGqaGlueRole::key_chain) {
         const core::causal_conv::Args conv{1U, args.raw_keys, args.key_convolution, Full ? args.dynamic_keys : nullptr,
@@ -111,10 +111,10 @@ __global__ __launch_bounds__(PreparedGqaGluePlan<Shape>::kThreads) void prepared
             store_prepared_head<Shape>(args, head, lane, false);
         }
     } else {
-        clip_projected_head<Shape, true>(args, 0U, position, head, reductions, lane);
+        clip_projected_head<Shape, true, Redirect>(args, 0U, position, head, reductions, lane);
         if (args.relative_image) {
             __syncthreads();  // the logits of this head read all its clipped features
-            project_relative_head<Shape, Check>(args, head, wide);
+            project_relative_head<Shape, Check, Redirect>(args, head, wide);
         }
     }
 }
@@ -344,7 +344,7 @@ __device__ __forceinline__ void prepared_gqa_step_prologue(const PreparedGqaGlue
             ops::norm::clip_head_lanes<32U>(relative, head, 0U, reductions, t);
             if (args.relative_image) {
                 __syncthreads();  // the logits of this head read all its clipped features
-                project_relative_head<Shape, true>(args, head, wide);
+                project_relative_head<Shape, true, true>(args, head, wide);
             }
         }
         if (!owner) return;
@@ -425,8 +425,12 @@ hipError_t enqueue_prepared_gqa_glue(const PreparedGqaGlueArgs& args, hipStream_
         return hipErrorNotSupported;
     }
     const auto launch = [&]<bool Full, bool Check> {
-        glue_detail::prepared_gqa_glue_kernel<Shape, Full, Check>
-            <<<Plan::kBlocks, Plan::kThreads, 0, stream>>>(args, wide);
+        if (args.query_out && args.relative_out)  // a deferred glue whose step route declined its prologue
+            glue_detail::prepared_gqa_glue_kernel<Shape, Full, Check, PreparedGqaGlueArgs, true>
+                <<<Plan::kBlocks, Plan::kThreads, 0, stream>>>(args, wide);
+        else
+            glue_detail::prepared_gqa_glue_kernel<Shape, Full, Check>
+                <<<Plan::kBlocks, Plan::kThreads, 0, stream>>>(args, wide);
     };
     if (args.full) {
         if (args.failure) launch.template operator()<true, true>();

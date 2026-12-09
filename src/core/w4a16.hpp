@@ -11,6 +11,8 @@
 #include <hip/hip_runtime.h>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
+#include "core/iu4r_a8.hpp"
 #include "core/iu4_rows_plan.hpp"
 #include "strix/decode_weight_sweep.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"  // STRIX_HIP_FDOT2
@@ -62,12 +64,19 @@ __device__ __forceinline__ float dot8(std::uint32_t w, const Half2 (&p)[4], floa
 // already the dot2 operands (no per-row pairing), and their waits use lgkmcnt instead of vmcnt. On the vector path each row's broadcast global load sits behind the weight ring
 // refills in the in-order vmcnt queue, so its s_waitcnt vmcnt(0) also waits for the DRAM refills of the next k-tiles
 // (prefetch defeated once per row and k-tile). Same operands, same dot2 order: bitwise equal to UniformX = false.
-template<int R, unsigned KPS, unsigned MaxG, bool ChunkedRows = false, bool StoreDots = false, bool UniformX = false, class Emit>
+// A8 takes the rotated, even/odd byte words in LDS and FP32 H256 scales at
+// the start of the entire staging pass. It shares the weight ring and fold.
+template<bool A8> using Activation = std::conditional_t<A8, std::uint32_t, _Float16>;
+
+template<int R, unsigned KPS, unsigned MaxG, bool ChunkedRows = false, bool StoreDots = false,
+         bool UniformX = false, bool A8 = false, class Emit>
 __device__ __forceinline__ void wave_rows(const std::uint8_t* wq, const std::uint16_t* ws, unsigned N, unsigned K, unsigned k0,
-                                          unsigned k1, unsigned col0, const _Float16* xs, unsigned xs_stride, unsigned lane,
-                                          unsigned nrows, Emit&& emit, Float2* staged_dot = nullptr) {
+                                          unsigned k1, unsigned col0, const Activation<A8>* xs, unsigned xs_stride,
+                                          unsigned lane, unsigned nrows, Emit&& emit, Float2* staged_dot = nullptr,
+                                          const float* a8_scales = nullptr) {
     static_assert(KPS % 4U == 0U && R >= 1, "split boundaries on K64 groups");
     static_assert(!StoreDots || ChunkedRows, "dot staging uses chunked activation scheduling");
+    static_assert(!A8 || (!ChunkedRows && !StoreDots && !UniformX), "A8 stages packed int8 in LDS");
     const unsigned ntiles = N / 16U, groups = K / 64U, tile = col0 + (lane >> 3U), pair = lane & 7U;
     const unsigned n0 = tile * 16U + 2U * pair;
     const auto* w4 = reinterpret_cast<const U4*>(wq);
@@ -105,11 +114,34 @@ __device__ __forceinline__ void wave_rows(const std::uint8_t* wq, const std::uin
         // UniformX indexes xw by the row inside its activation chunk: row chunks must nest inside it. (The vector form
         // keeps its previous loop: one activation chunk, row chunks of 4 may pass a bucket under 4 rows.)
         static_assert(!UniformX || XRows % Chunk == 0, "row chunks nest inside activation chunks");
-        float dot[StoreDots ? Chunk : R][2] = {};
+        using Dot = std::conditional_t<A8, std::int32_t, float>;
+        Dot dot[StoreDots ? Chunk : R][2] = {};
 #pragma unroll
         for (unsigned t = 0; t < 4U; ++t) {
             const U4 wv = ring[t];
             if (k + t + 4U < k1) ring[t] = w4[(std::size_t{k + t + 4U} * ntiles + tile) * 8U + pair];
+            if constexpr (A8) {
+                int wn[4][2];
+#pragma unroll
+                for (unsigned q = 0; q < 4U; ++q) {
+                    wn[q][0] = __builtin_bit_cast(int, iu4r_a8::expand_even(wv[q]));
+                    wn[q][1] = __builtin_bit_cast(int, iu4r_a8::expand_even(wv[q] >> 4U));
+                }
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    if (static_cast<unsigned>(r) >= nrows) break;
+                    const auto* xr = x32 + (static_cast<std::size_t>(r) * xs_stride) / 4U + (k + t - k0) * 4U;
+                    const int even0 = __builtin_bit_cast(int, xr[0]), odd0 = __builtin_bit_cast(int, xr[1]);
+                    const int even1 = __builtin_bit_cast(int, xr[2]), odd1 = __builtin_bit_cast(int, xr[3]);
+#pragma unroll
+                    for (unsigned c = 0; c < 2U; ++c) {
+                        int value = STRIX_HIP_SUDOT4(true, wn[2U * c][0], true, even0, dot[r][c], false);
+                        value = STRIX_HIP_SUDOT4(true, wn[2U * c][1], true, odd0, value, false);
+                        value = STRIX_HIP_SUDOT4(true, wn[2U * c + 1U][0], true, even1, value, false);
+                        dot[r][c] = STRIX_HIP_SUDOT4(true, wn[2U * c + 1U][1], true, odd1, value, false);
+                    }
+                }
+            } else {
             Half2 wn[4][4];
 #pragma unroll
             for (unsigned q = 0; q < 4U; ++q)
@@ -183,13 +215,22 @@ __device__ __forceinline__ void wave_rows(const std::uint8_t* wq, const std::uin
             }
             }
             }
+            }
         }
         if constexpr (!StoreDots) {
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             if (static_cast<unsigned>(r) >= nrows) break;
-            acc[r][0] = __builtin_fmaf(s0, dot[r][0], acc[r][0]);
-            acc[r][1] = __builtin_fmaf(s1, dot[r][1], acc[r][1]);
+            if constexpr (A8) {
+                // A wave's K64 split can start inside an H256 block.
+                const unsigned h256 = iu4r_a8::scale_block(k, xs_stride);
+                const float a_scale = a8_scales[static_cast<std::size_t>(r) * (xs_stride / 256U) + h256];
+                acc[r][0] = __builtin_fmaf(s0 * a_scale, static_cast<float>(dot[r][0]), acc[r][0]);
+                acc[r][1] = __builtin_fmaf(s1 * a_scale, static_cast<float>(dot[r][1]), acc[r][1]);
+            } else {
+                acc[r][0] = __builtin_fmaf(s0, dot[r][0], acc[r][0]);
+                acc[r][1] = __builtin_fmaf(s1, dot[r][1], acc[r][1]);
+            }
         }
         }
         if ((k + 4U - k0) % KPS == 0U) {

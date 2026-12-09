@@ -44,7 +44,8 @@ inline bool iu4_single_decode_device_qualified() {
 // Grid: one block per (segment, 64 output columns); G = K / 64 groups in G / GC passes, S waves split each pass.
 // Rot (contract iu4r-h256-v1, a tiled_h256 copy): each wave rotates the 256 inputs it stages (core/iu4r.hpp, R x) before
 // the FP16 conversion; the dot, the reduction and the store are unchanged. Rot = false is the incumbent kernel.
-template <class Site, unsigned S, unsigned G, unsigned GC, bool FromSlot, bool SingleDecode = false, bool Rot = false>
+template <class Site, unsigned S, unsigned G, unsigned GC, bool FromSlot, bool SingleDecode = false,
+          bool Rot = false, bool A8 = false>
 __global__ __launch_bounds__(32 * S) void project_rows_iu4_kernel(Site site, Iu4Weights weights, const std::int8_t* codes,
                                                                   const float* deltas) {
     constexpr unsigned R = Site::rows, K = G * 64U, Kc = GC * 64U, MaxG = GC / S, Threads = 32U * S;
@@ -53,7 +54,9 @@ __global__ __launch_bounds__(32 * S) void project_rows_iu4_kernel(Site site, Iu4
     static_assert(!SingleDecode || !StoreDots || R * Kc * 2U + R * 32U * S * sizeof(core::w4a16::Float2) <= 64U * 1024U);
     static_assert(Kc * 2U >= S * 256U, "partial sums alias the staged activations");
     static_assert(!Rot || Kc % core::iu4r::kBlock == 0U, "a rotated pass stages whole 256-input blocks, one per wave");
-    __shared__ __attribute__((aligned(16))) _Float16 xs[R * Kc];
+    static_assert(!A8 || (Rot && !SingleDecode && Kc >= S * 256U), "A8 uses the canonical split and H256 tiles");
+    __shared__ __attribute__((aligned(16))) core::w4a16::Activation<A8> xs[A8 ? R * Kc / 4U : R * Kc];
+    __shared__ float a8_scales[A8 ? R * (Kc / core::iu4r::kBlock) : 1U];
     __shared__ core::w4a16::Float2 staged_dot[SingleDecode && StoreDots && R >= 7U ? R * 32U * S : 1U];
     const unsigned tid = threadIdx.x, lane = tid & 31U, wave = tid / 32U;
     // Block -> (segment m, 64-column quad).
@@ -82,10 +85,19 @@ __global__ __launch_bounds__(32 * S) void project_rows_iu4_kernel(Site site, Iu4
                 } else load8(row_input(site, r) + c0 + i, x);
                 // The wave's 32 lanes hold inputs [c0 + i - 8 lane, +256): one whole block (Kc % 256 == 0, i wave-uniform).
                 if constexpr (Rot) core::iu4r::rotate256_lane8(x, lane);
-                _Float16 h[8];
+                if constexpr (A8) {
+                    float scale = 0.0F;
+                    const auto words = core::iu4r::quantize_lane8(x, scale);
+                    xs[(r * Kc + i) / 4U] = words.even;
+                    xs[(r * Kc + i) / 4U + 1U] = words.odd;
+                    if (lane == 0U) a8_scales[(r * Kc + i) / core::iu4r::kBlock] = scale;
+                } else {
+                    _Float16 h[8];
 #pragma unroll
-                for (unsigned j = 0; j < 8U; ++j) h[j] = static_cast<_Float16>(x[j] != x[j] ? x[j] : fminf(65504.0F, fmaxf(-65504.0F, x[j])));
-                *reinterpret_cast<uint4*>(xs + r * Kc + i) = *reinterpret_cast<const uint4*>(h);
+                    for (unsigned j = 0; j < 8U; ++j)
+                        h[j] = static_cast<_Float16>(x[j] != x[j] ? x[j] : fminf(65504.0F, fmaxf(-65504.0F, x[j])));
+                    *reinterpret_cast<uint4*>(xs + r * Kc + i) = *reinterpret_cast<const uint4*>(h);
+                }
             }
         __syncthreads();
         const unsigned kl = wave * MaxG * 4U, k0 = pass * GC * 4U + kl;
@@ -94,10 +106,12 @@ __global__ __launch_bounds__(32 * S) void project_rows_iu4_kernel(Site site, Iu4
         constexpr unsigned Rc = R >= 7U && !SingleDecode ? 4U : R;
 #pragma unroll
         for (unsigned h = 0; h * Rc < R; ++h)
-            core::w4a16::wave_rows<Rc, MaxG * 4U, MaxG, SingleDecode, StoreDots>(wq, ws, n_pad, K, k0, k0 + MaxG * 4U, quad * 4U, xs + h * Rc * Kc + kl * 16U, Kc,
+            core::w4a16::wave_rows<Rc, MaxG * 4U, MaxG, SingleDecode, StoreDots, false, A8>(
+                wq, ws, n_pad, K, k0, k0 + MaxG * 4U, quad * 4U, xs + (h * Rc * Kc + kl * 16U) / (A8 ? 4U : 1U), Kc,
                 lane, R - h * Rc < Rc ? R - h * Rc : Rc,
                 [&](unsigned, unsigned r, unsigned column, float value) { res[h * Rc + r][column & 1U] += value; },
-                SingleDecode && StoreDots ? staged_dot + wave * R * 32U : nullptr);
+                SingleDecode && StoreDots ? staged_dot + wave * R * 32U : nullptr,
+                A8 ? a8_scales + h * Rc * (Kc / core::iu4r::kBlock) : nullptr);
     }
     __syncthreads();  // every wave is done reading the staged rows: reuse them for the partial sums
     float* part = reinterpret_cast<float*>(xs);
@@ -213,6 +227,8 @@ template <class Site> bool launch_iu4_rows(const Site& site, hipStream_t stream,
         onfly_i4::require_serial_projection(Site::rows, false);
         const auto& execution = core::iu4_rows::execution_policy();
         const auto reduction = execution.reduction;
+        const bool a8 = rot && execution.rotated_a8 && reduction == core::iu4_rows::RowReduction::canonical &&
+            iu4_single_decode_device_qualified();
         bool launched = false;
         const auto run = [&]<unsigned G, core::iu4_rows::RowReduction Reduction>() {
             constexpr auto plan = iu4_plan(Site::rows, G, Reduction);
@@ -238,6 +254,12 @@ template <class Site> bool launch_iu4_rows(const Site& site, hipStream_t stream,
             const auto go = [&]<bool FS, bool SD>(const std::int8_t* codes, const float* deltas) {
                 if constexpr (rot_plan) {
                     if (rot) {
+                        if constexpr (!SD && Reduction == core::iu4_rows::RowReduction::canonical && GC >= 4U * S) {
+                            if (a8) {
+                                launch(project_rows_iu4_kernel<Site, S, G, GC, FS, false, true, true>, codes, deltas);
+                                return;
+                            }
+                        }
                         launch(project_rows_iu4_kernel<Site, S, G, GC, FS, SD, true>, codes, deltas);
                         return;
                     }
@@ -250,7 +272,7 @@ template <class Site> bool launch_iu4_rows(const Site& site, hipStream_t stream,
                     const unsigned outputs = site.segments.first[site.segments.count] - site.segments.first[0];
                     const bool device_qualified = policy == core::iu4_rows::SingleDecodePolicy::automatic &&
                         core::iu4_rows::measured_single_decode_admitted(Site::rows, G, outputs) && iu4_single_decode_device_qualified();
-                    if (core::iu4_rows::single_decode_applies(Site::rows, G, policy, outputs, device_qualified)) {
+                    if (!a8 && core::iu4_rows::single_decode_applies(Site::rows, G, policy, outputs, device_qualified)) {
                         core::iu4_rows::single_decode_launches.fetch_add(1, std::memory_order_relaxed);
                         if (slot) go.template operator()<true, true>(slot->codes, slot->deltas);
                         else go.template operator()<false, true>(nullptr, nullptr);

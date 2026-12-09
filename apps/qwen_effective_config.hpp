@@ -218,7 +218,7 @@ inline Environment requested_prefill_environment(Get get) {
         if (const char* value = get(name)) env.emplace(name, value);
     for (const char* name : {"STRIX_TURBO_ONFLY_GROUPS", "STRIX_TURBO_ONFLY_KEEP_LAYERS", "STRIX_TURBO_ONFLY_SCALE",
             "STRIX_IU4_ROW_REDUCTION", "STRIX_IU4_R8_SINGLE_DECODE",
-            "STRIX_QWEN_DECODE_IU4_PACK"})
+            "STRIX_QWEN_DECODE_IU4_PACK", "STRIX_IU4R_A8"})
         if (const char* value = get(name)) env.emplace(name, value);
     for (const char* name : {"STRIX_BITCALC_LOGITS_OUT", "STRIX_BITCALC_FORCE_TOKENS"})
         if (get(name)) env.emplace(name, "1");
@@ -836,6 +836,12 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
                it != result.environment.end() && !it->second.empty()) {
         throw std::invalid_argument("STRIX_QWEN_DECODE_IU4_PACK requires the decode_iu4 row (STRIX_QWEN_DECODE_IU4=1) on its "
                                     "admitted route");
+    }
+    if (const auto it = result.environment.find("STRIX_IU4R_A8");
+        it != result.environment.end() && core::iu4r_a8::requested(it->second)) {
+        if (!o.qwen_decode_iu4 || !o.turbo.converted())
+            throw std::invalid_argument("STRIX_IU4R_A8 requires decode_iu4 with a calibrated H256 pack");
+        o.turbo.rotated_a8 = true;
     }
     o.product_profile.onfly = o.turbo;
     validate_onfly_i4_routes(o);

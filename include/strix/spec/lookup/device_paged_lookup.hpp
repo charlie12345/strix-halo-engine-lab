@@ -26,7 +26,15 @@
 // length L(e) = the number of i >= 0 with h[e - i] == q[n - i] (counted up to max_suffix). The four probes
 // j = 0 .. 3 look up the query trigram ending at q[n - j]; an entry at position p gives the candidate e = p + j. A
 // candidate needs L(e) >= 6. Among the candidates the longest L wins and the newest e breaks ties (no agreement
-// between sources is required). The proposal copies h[e + 1 ..], at most `room`, 15 tokens and what is committed.
+// between sources is required).
+//
+// Copy. The proposal is the continuation of the source in the stream the match predicts: with x = history + pending +
+// the proposal itself, token k of the proposal is x[e + 1 + k], for min(room, copy cap) tokens. While e + 1 + k < n
+// that is a committed token; past the committed end the copy overlaps its own output (the match says the stream
+// repeats with period n - e, and the copy continues that period). Repeated tokens, tables and repeated lines therefore
+// get the full copy from the newest source, which is the tie winner and has only period - 1 committed tokens after it.
+// A matched lane always proposes min(room, cap) tokens, so a lane with any verify room retires from the neural
+// drafter with a full proposal (retire_matched_lanes, min_copy = 1).
 //
 // Coverage. Every e with L(e) >= 6 has exactly one indexed position in e - 3 .. e whose trigram lies inside the matched
 // suffix (min_suffix = 3 + stride - 1 is the reason for 6), so the query finds the longest / newest match of the whole
@@ -205,17 +213,19 @@ struct Proposal {
     std::uint32_t source_end = 0;
 };
 
-// The copy of a chosen candidate: h[end + 1 ..], at most room, kMaxCopy and the committed tokens.
-STRIX_PAGED_LOOKUP_HD inline void copy(const HistoryView& history, const Candidate& best, std::uint32_t room,
-    Proposal& out) noexcept {
+// The copy of a chosen candidate: min(room, kMaxCopy) tokens of x[end + 1 ..], x = history + pending + the proposal
+// (an overlapping copy past the committed end, as the header states).
+STRIX_PAGED_LOOKUP_HD inline void copy(const HistoryView& history, std::uint32_t pending, const Candidate& best,
+    std::uint32_t room, Proposal& out) noexcept {
     out.count = 0U;
     out.match_length = best.length;
     out.source_end = best.end;
     if (best.length == 0U) return;
-    const std::uint32_t available = history.size - 1U - best.end;
-    std::uint32_t rows = room < kMaxCopy ? room : kMaxCopy;
-    rows = rows < available ? rows : available;
-    for (std::uint32_t k = 0; k < rows; ++k) out.tokens[k] = history.at(best.end + 1U + k);
+    const std::uint32_t rows = room < kMaxCopy ? room : kMaxCopy;
+    for (std::uint32_t k = 0; k < rows; ++k) {
+        const std::uint32_t at = best.end + 1U + k;  // best.end <= size - 2, so at - size - 1 < k
+        out.tokens[k] = at < history.size ? history.at(at) : (at == history.size ? pending : out.tokens[at - history.size - 1U]);
+    }
     out.count = rows;
 }
 
@@ -227,11 +237,12 @@ STRIX_PAGED_LOOKUP_HD inline void propose(const std::uint32_t* index, std::uint3
         const Candidate candidate = evaluate(index, sets_log2, history, pending, c / kWays, c % kWays);
         if (better(candidate, best)) best = candidate;
     }
-    copy(history, best, room, out);
+    copy(history, pending, best, room, out);
 }
 
 // Lanes whose lookup proposal is long enough leave the neural drafter's batch before it runs. One rule for a single
-// stream (lanes == 1) and for a served cohort.
+// stream (lanes == 1) and for a served cohort. min_copy = 1 is the rule: a matched lane proposes min(room, cap) tokens
+// (the copy is never cut short by the committed end), so every matched lane with verify room carries a full proposal.
 inline constexpr std::uint32_t kMaxLanes = 64U;
 struct LaneRetirement {
     std::uint64_t matched = 0;            // bit l: lane l drafts from its proposal

@@ -1,7 +1,7 @@
 // Host unit and oracle tests of the paged-history trigram lookup (strix/spec/lookup/device_paged_lookup.hpp): the
 // query against an exhaustive scan (longest suffix >= 6, newest source on a tie) whenever no index set has evicted,
 // against an independent model of the 4-way sets always, soundness of every proposal, the copy bounds by cohort width,
-// arbitrary and corrupted index images, lane retirement, the multi-slot token
+// the overlapping copy on periodic text, arbitrary and corrupted index images, lane retirement, the multi-slot token
 // arena, the index sizing by slot capacity, and histories of 1 Mi tokens (a source ~1 Mi tokens back, and measured
 // retention of a high-entropy history at each index size). Prints one PASS line; exit 0 only on PASS.
 #include "strix/spec/lookup/device_paged_lookup.hpp"
@@ -101,7 +101,8 @@ struct SetModel {
     }
 };
 
-// The proposal is a real match of the reported length and copies the committed continuation.
+// The proposal is a real match of the reported length and copies the continuation of the source in
+// x = history + pending + proposal (the committed continuation, then the overlap).
 void check_sound(const std::vector<std::uint32_t>& h, std::uint32_t pending, std::uint32_t room, const Proposal& p) {
     if (p.match_length == 0U) {
         require(p.count == 0U, "no match proposes nothing");
@@ -109,10 +110,13 @@ void check_sound(const std::vector<std::uint32_t>& h, std::uint32_t pending, std
     }
     require(p.match_length >= 6U && p.source_end + 2U <= h.size(), "match bounds");
     require(oracle_length(h, pending, p.source_end) == p.match_length, "reported length is the real suffix length");
-    const auto rows = std::min<std::size_t>({room, 15U, h.size() - 1U - p.source_end});
-    require(p.count == rows, "copy length is min(room, 15, committed continuation)");
-    for (std::uint32_t k = 0; k < p.count; ++k)
-        require(p.tokens[k] == h[p.source_end + 1U + k], "copied tokens are the source continuation");
+    require(p.count == std::min<std::uint32_t>(room, 15U), "copy length is min(room, 15)");
+    std::vector<std::uint32_t> x = h;
+    x.push_back(pending);
+    for (std::uint32_t k = 0; k < p.count; ++k) {
+        require(p.tokens[k] == x[p.source_end + 1U + k], "copied tokens are the source continuation");
+        x.push_back(p.tokens[k]);
+    }
 }
 void check_equals(const Proposal& p, const Best& expected, const char* what) {
     require(p.match_length == expected.length && (expected.length == 0U || p.source_end == expected.end), what);
@@ -318,7 +322,8 @@ void check_semantics() {
             require(t.slot.propose(X.back() + 1U, 15U).match_length == 0U, "the pending token is matched");
             require(t.slot.propose(X.back(), 0U).count == 0U, "no room, no copy");
         }
-        {   // The copy stops at the committed tokens: a source near the end has a short continuation.
+        {   // A source near the end: the copy takes the 10 committed tokens after it, then the pending token, then its
+            // own first tokens (the stream the match predicts repeats with period 11).
             Stream s;
             fill(s, 30U + shift);
             s.append(X);
@@ -326,8 +331,12 @@ void check_semantics() {
             s.append(without_last(X));
             const auto p = s.slot.propose(X.back(), 15U);
             check_sound(s.h, X.back(), 15U, p);
-            require(p.match_length == 8U && p.count == 10U && p.tokens[0] == 600U && p.tokens[3] == X[0],
-                "the continuation is bounded by the committed tokens");
+            require(p.match_length == 8U && p.count == 15U && p.tokens[0] == 600U && p.tokens[3] == X[0] && p.tokens[9] == X[6],
+                "the committed continuation is copied first");
+            require(p.tokens[10] == X.back() && p.tokens[11] == 600U && p.tokens[13] == 602U && p.tokens[14] == X[0],
+                "past the committed end the copy continues the period: pending, then its own output");
+            const auto bounded = s.slot.propose(X.back(), 4U);
+            require(bounded.count == 4U && bounded.tokens[3] == X[0], "room bounds the copy");
         }
     }
     // Short histories never read out of range.
@@ -353,6 +362,45 @@ void check_retirement() {
     const auto solo = paged::retire_matched_lanes(proposals + 1, 1U);
     require(solo.matched == 0U && solo.neural_count == 1U && solo.neural[0] == 0U, "a single stream without a match drafts neurally");
     require(paged::retire_matched_lanes(proposals, 1U).matched == 1U, "a single stream with a match retires");
+}
+
+// Periodic text (token runs, tables, repeated lines). Every source of a periodic suffix ties at the suffix cap and the
+// newest wins, with only period - 1 committed tokens after it: the copy continues the period through the pending token
+// and its own output, so every period yields the full copy and the lane retires with a full proposal.
+void check_periodic() {
+    for (const std::uint32_t period : {1U, 2U, 3U, 5U, 8U, 12U, 20U, 37U, 100U})
+        for (const std::uint32_t lanes : {1U, 4U, 8U})
+            for (std::uint32_t phase = 0; phase < std::min(period, 9U); ++phase) {
+                Stream s;
+                const std::uint32_t length = 400U + phase;
+                const auto token = [&](std::uint32_t i) { return 7000U + i % period; };
+                for (std::uint32_t i = 0; i < length; ++i) s.append(token(i));
+                const std::uint32_t pending = token(length), cap = paged::copy_cap(lanes);
+                std::vector<const paged::Slot*> slots(lanes, &s.slot);
+                std::vector<std::uint32_t> pendings(lanes, pending), room(lanes, cap);
+                std::vector<Proposal> proposals(lanes);
+                const auto retired = paged::propose_lanes(slots, pendings, room, proposals);
+                require(retired.neural_count == 0U, "periodic lanes retire from the neural drafter");
+                for (const auto& p : proposals) {
+                    check_sound(s.h, pending, cap, p);
+                    require(p.count == cap, "periodic text yields the full copy at every period");
+                    for (std::uint32_t k = 0; k < p.count; ++k)
+                        require(p.tokens[k] == token(length + 1U + k), "the copy is the periodic continuation");
+                    // The newest admissible source: one period back (two tokens back for a run of one token, since a
+                    // source needs one committed token after it).
+                    if (period <= 64U)
+                        require(p.source_end == length - std::max(period, 2U), "the newest source of the period is chosen");
+                }
+                // A lane that retires at min_copy carries a full proposal, also when min_copy is the cap itself.
+                require(paged::retire_matched_lanes(proposals.data(), lanes, cap).neural_count == 0U, "full proposals pass any min_copy");
+            }
+    // A period that starts late: 3 committed tokens after the newest source, 15 copied.
+    Stream s;
+    for (std::uint32_t i = 0; i < 50U; ++i) s.append(100U + i);
+    for (std::uint32_t i = 0; i < 31U; ++i) s.append(9000U + i % 4U);
+    const auto p = s.slot.propose(9000U + 31U % 4U, 15U);
+    check_sound(s.h, 9000U + 31U % 4U, 15U, p);
+    require(p.count == 15U && p.source_end == s.h.size() - 4U && p.tokens[0] == 9000U && p.tokens[14] == 9002U, "late period");
 }
 
 // Any index content is safe: every proposal from an arbitrary index image is a real match or none. Covers random
@@ -603,6 +651,7 @@ int main() {
         check_random_streams();
         check_semantics();
         check_retirement();
+        check_periodic();
         check_arbitrary_index();
         check_arena_and_rebuild();
         check_million_reach();

@@ -96,7 +96,7 @@ __global__ __launch_bounds__(Threads) void query_kernel(QueryArgs a) {
         if (better(candidate, best)) best = candidate;
     }
     const std::uint32_t cap = copy_cap(a.lanes);
-    copy(history, best, a.room[lane] < cap ? a.room[lane] : cap, a.proposals[lane]);
+    copy(history, pending, best, a.room[lane] < cap ? a.room[lane] : cap, a.proposals[lane]);
 }
 
 inline hipError_t enqueue_append(const AppendArgs& a, std::uint32_t lanes, hipStream_t stream) {

@@ -63,7 +63,9 @@ instruction (main block 984 -> 695 VALU issue slots per 512 multiply-adds; the c
 device gate below memcmps it against the slices (EXACT, 22,247 cases). Measured on gfx1151 (one node, one fresh
 process per arm): q4_gate_up 512 rows variant 14 12.86 -> 11.66 ms; Nemotron Q4_K_M exact-linear prefill 8K
 (canonical attention) 547/531 -> 602/581 tok/s, the same committed KV digest and last-logits hash, and
-`prefill-check --linears exact --exact-ab --length 2048` EXACT against the decode target's eight-row passes. A wave64 build of this file gives the same bytes but runs
+`prefill-check --linears exact --exact-ab --length 2048` EXACT against the decode target's eight-row passes. With every 16x4 tile on (gate EXACT again, same digests):
+bf16 PLE projection (10752x2560) 512 rows variant 9 5.82/5.90 -> 4.94/5.08 ms, 64 rows default 0.80/0.78 ->
+0.60/0.63 ms; 8K 545/527 -> 598/585 tok/s. A wave64 build of this file gives the same bytes but runs
 16 % slower (FP32 multiply/add take two passes in wave64 on gfx1151), so the file stays wave32.
 `STRIX_G4_ROWS_TILE=0..7` forces one tile shape (same bytes);
 `STRIX_G4_PREFILL_EXACT_MANYROW=0` uses the eight-row slices. Calls of at most

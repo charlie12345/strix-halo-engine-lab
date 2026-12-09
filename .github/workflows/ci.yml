@@ -372,7 +372,7 @@ jobs:
                 cmake --build build/root-hip-runtime-offline --target strix-hip-dense-iu4-cols-probe
                 cmake --build build/root-hip-runtime-offline --target \
                   strix-hip-qwen35-decode strix-hip-qwen35-spec \
-                  strix-deepseek41-rank strix-deepseek41-serve strix-deepseek41-prefill strix-minimax-rank \
+                  strix-deepseek41-rank strix-deepseek41-serve strix-deepseek41-prefill \
                   strix_glm5_kernels strix_minimax_msa_hip strix_minimax_moe_opt_hip \
                   strix-gemma4-decode strix-gemma4-serve strix-hy4-rank strix-serve \
                   strix-hip-token-sampling-device-tests

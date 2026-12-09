@@ -249,6 +249,84 @@ void graph_rejected(strix::MoeTokenSchedule schedule = strix::MoeTokenSchedule::
     if (unexpected) std::rethrow_exception(unexpected);
     require(failed && nodes == 0, "sibling graph mode was not rejected before enqueue");
 }
+// In-graph fork/join: the same event pairs captured as graph dependencies, then replayed. Every replay must
+// produce the eager oracle with the slow branch on either side, and the host synchronizes no stream between
+// the fork and the end of the capture.
+void graph_fork_join(bool shared_slow) {
+    auto resources = std::make_shared<Resources>();
+    strix::HipMoeSiblingStreams streams(resources->main,resources,resources->guard);
+    streams.allow_graph_capture(true);
+    const auto side_iterations = shared_slow ? 20000U : 17U;
+    const auto main_iterations = shared_slow ? 17U : 20000U;
+    std::array<std::uint32_t,2> oracle{};
+    check(hipStreamBeginCapture(resources->main,hipStreamCaptureModeThreadLocal), "fixture graph begin");
+    hipGraph_t graph = nullptr;
+    std::exception_ptr failure;
+    try {
+        streams.begin_token(0,0,2);
+        require(streams.ticket().in_graph && streams.ticket().state == strix::HipMoeWorkState::prepared,
+            "capturing main did not open an in-graph token");
+        for (std::uint32_t layer = 0; layer < 2; ++layer) {
+            const auto seed = 41U + layer;
+            hipLaunchKernelGGL(producer,dim3(1),dim3(1),0,resources->main,resources->memory,seed);
+            check(hipGetLastError(), "fixture captured producer");
+            streams.fork_shared(layer);
+            hipLaunchKernelGGL(branch,dim3(1),dim3(1),0,streams.side_stream(),resources->memory,1U,side_iterations,3U);
+            check(hipGetLastError(), "fixture captured shared");
+            streams.record_shared_done(layer);
+            streams.begin_experts(layer);
+            hipLaunchKernelGGL(branch,dim3(1),dim3(1),0,resources->main,resources->memory,2U,main_iterations,7U);
+            check(hipGetLastError(), "fixture captured routed");
+            streams.join_before_combine(layer);
+            hipLaunchKernelGGL(combine,dim3(1),dim3(1),0,resources->main,resources->memory,3U+layer);
+            check(hipGetLastError(), "fixture captured combine");
+            oracle[layer] = expected(seed,side_iterations,3U) ^ expected(seed,main_iterations,7U);
+        }
+        streams.verify_before_commit();
+        require(streams.ticket().validated && !streams.ticket().gpu_completed && !streams.ticket().completion_queried,
+            "in-graph verification claimed a completion the graph launch owns");
+        reject([&] { streams.mark_committed(1,1); });
+    } catch (...) { failure = std::current_exception(); }
+    check(hipStreamEndCapture(resources->main,&graph), "fixture graph end");
+    if (failure) { if (graph) check(hipGraphDestroy(graph), "fixture graph destroy"); std::rethrow_exception(failure); }
+    std::size_t nodes = 0;
+    check(hipGraphGetNodes(graph,nullptr,&nodes), "fixture graph node count");
+    require(nodes >= 8U, "captured fork/join lost a kernel of either stream");
+    hipStreamCaptureStatus side_capture{};
+    check(hipStreamIsCapturing(streams.side_stream(),&side_capture), "fixture side capture after end");
+    require(side_capture == hipStreamCaptureStatusNone, "side stream stayed in the ended capture");
+    hipGraphExec_t exec = nullptr;
+    check(hipGraphInstantiate(&exec,graph,nullptr,nullptr,0), "fixture graph instantiate");
+    try {
+        for (unsigned replay = 0; replay < 4U; ++replay) {
+            resources->guard->run([&] { check(hipMemset(resources->memory,0,5U*sizeof(std::uint32_t)), "fixture replay clear"); });
+            check(hipGraphLaunch(exec,resources->main), "fixture graph launch");
+            check(hipStreamSynchronize(resources->main), "fixture graph completion");
+            std::array<std::uint32_t,8> result{};
+            resources->guard->run([&] { check(hipMemcpy(result.data(),resources->memory,sizeof(result),hipMemcpyDeviceToHost), "fixture replay result"); });
+            require(result[3] == oracle[0] && result[4] == oracle[1], "in-graph fork/join differs from the eager oracle");
+            require(result[5] == 0xa5a5a5a5U && result[6] == 0xa5a5a5a5U && result[7] == 0xa5a5a5a5U,
+                    "in-graph sibling kernels modified guard words");
+        }
+    } catch (...) { failure = std::current_exception(); }
+    check(hipGraphExecDestroy(exec), "fixture graph exec destroy");
+    check(hipGraphDestroy(graph), "fixture graph destroy");
+    if (failure) std::rethrow_exception(failure);
+    const auto stats = streams.stats();
+    require(stats.fork_records == 2 && stats.join_waits == 2 && stats.verified_tokens == 1 && stats.committed_tokens == 0 &&
+            stats.captured_tokens == 0 && !streams.failed(), "in-graph protocol count mismatch before mark_captured");
+    streams.mark_captured();
+    require(streams.stats().captured_tokens == 1 && streams.stats().captured_layers == 2 &&
+            streams.ticket().state == strix::HipMoeWorkState::recyclable && !streams.ticket().committed,
+            "captured token was not released as captured");
+    // The same owner returns to eager tokens: its host completion proof is unchanged.
+    streams.allow_graph_capture(false);
+    streams.begin_token(0,0,1,strix::MoeTokenSchedule::serial_expanded);
+    require(!streams.ticket().in_graph, "eager token inherited the in-graph mode");
+    streams.verify_before_commit();
+    require(streams.ticket().gpu_completed && streams.ticket().completion_queried, "eager token lost its stream proof");
+    streams.mark_committed(1,1);
+}
 namespace adapter_fixture {
 strix::PersistentState all_state() {
     using strix::PersistentState;
@@ -589,9 +667,15 @@ void actual_adapter(bool prepared_mode, bool omit_head, unsigned failure, unsign
 } // namespace adapter_fixture
 
 } // namespace
-int main() try {
+int main(int argc, char** argv) try {
     int devices = 0;
     if (hipGetDeviceCount(&devices) != hipSuccess || !devices) return 77;
+    if (argc == 2 && std::string_view(argv[1]) == "--graph-fork-join") {
+        graph_fork_join(false); graph_fork_join(true);
+        std::cout << "in-graph sibling fork/join: ok\n";
+        return 0;
+    }
+    graph_fork_join(false); graph_fork_join(true);
     positive(false); positive(true); negative_scope_and_protocol(); graph_rejected();
     graph_rejected(strix::MoeTokenSchedule::serial_expanded); serial_schedule_protocol();
     cancellation_and_owner_lifetime();

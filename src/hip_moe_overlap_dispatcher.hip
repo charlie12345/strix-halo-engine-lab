@@ -121,6 +121,8 @@ struct HipMoeSiblingStreams::Impl {
     std::uint64_t position = 0, committed_before = 0;
     std::uint32_t expected = 0, forks = 0, joins = 0, layer = 0;
     bool active = false, verified = false, broken = false;
+    // In-graph token: main is capturing, so fork/join are captured dependency edges and nothing is submitted.
+    bool allow_capture = false, captured = false;
     HipMoeWorkTicket work;
     Impl(hipStream_t borrowed, std::shared_ptr<const void> owner,
          std::shared_ptr<const HipSetupQuiescenceGuard> setup)
@@ -148,9 +150,10 @@ struct HipMoeSiblingStreams::Impl {
     ~Impl() { cleanup(); }
     void abort() noexcept {
         const bool was_active = active;
-        if (active) guard->recover_or_fail_stop();
+        // A captured token submitted no device work: its owner discards the capture; there is nothing to drain.
+        if (active && !captured) guard->recover_or_fail_stop();
         if (active && counters.aborted_tokens != std::numeric_limits<std::uint64_t>::max()) ++counters.aborted_tokens;
-        active = false; verified = false; broken = true; phase = Phase::idle;
+        active = false; verified = false; broken = true; captured = false; phase = Phase::idle;
         work.state = HipMoeWorkState::failed_drained;
         if (was_active) { work.validated = false; work.committed = false; }
     }
@@ -167,6 +170,7 @@ struct HipMoeSiblingStreams::Impl {
         require(layers <= std::numeric_limits<std::uint64_t>::max() - counters.fork_records &&
                 layers <= std::numeric_limits<std::uint64_t>::max() - counters.join_waits &&
                 layers <= std::numeric_limits<std::uint64_t>::max() - counters.committed_layers &&
+                layers <= std::numeric_limits<std::uint64_t>::max() - counters.captured_layers &&
                 counters.verified_tokens < std::numeric_limits<std::uint64_t>::max() &&
                 counters.committed_tokens < std::numeric_limits<std::uint64_t>::max() &&
                 counters.serial_tokens < std::numeric_limits<std::uint64_t>::max() &&
@@ -175,8 +179,16 @@ struct HipMoeSiblingStreams::Impl {
         hipStreamCaptureStatus main_capture{}, side_capture{};
         hip_check(hipStreamIsCapturing(main, &main_capture), "query MoE main capture");
         hip_check(hipStreamIsCapturing(side, &side_capture), "query MoE side capture");
-        require(main_capture == hipStreamCaptureStatusNone && side_capture == hipStreamCaptureStatusNone,
+        // In-graph token (explicit owner opt-in): main is capturing and side is idle; the fork wait makes side
+        // join main's capture and the join wait merges it back, so the pair is two dependency edges of the
+        // graph and no host stream call orders the branches. Anything else keeps the eager admission.
+        const bool in_graph = allow_capture && schedule == MoeTokenSchedule::fork_join &&
+            main_capture == hipStreamCaptureStatusActive && side_capture == hipStreamCaptureStatusNone;
+        require(in_graph || (main_capture == hipStreamCaptureStatusNone && side_capture == hipStreamCaptureStatusNone),
                 "MoE sibling phase one rejects graph capture");
+        require(!in_graph || counters.captured_tokens < std::numeric_limits<std::uint64_t>::max(),
+                "MoE sibling counters exhausted");
+        captured = in_graph; work.in_graph = in_graph;
         position = p; committed_before = committed; expected = schedule == MoeTokenSchedule::fork_join ? layers : 0U; forks = joins = 0;
         work.schedule = schedule;
         active = true; verified = false;
@@ -208,6 +220,13 @@ void HipMoeSiblingStreams::fork_shared(std::uint32_t layer) {
         s.work.state = HipMoeWorkState::submitted;
         hip_check(hipStreamWaitEvent(s.side, s.fork, 0), "side waits for shared input producer");
         trace_dependency(QueueDependencyKind::event_wait,s.side,s.fork,layer);
+        if (s.captured) {
+            // The wait on an event recorded in the capturing main must have put side in the same capture;
+            // otherwise the shared branch would be submitted eagerly beside a graph that is not running.
+            hipStreamCaptureStatus side_capture{};
+            hip_check(hipStreamIsCapturing(s.side, &side_capture), "query MoE side capture after fork");
+            require(side_capture == hipStreamCaptureStatusActive, "MoE sibling fork did not join the graph capture");
+        }
     } catch (...) { s.abort(); throw; }
     });
 }
@@ -236,6 +255,20 @@ void HipMoeSiblingStreams::verify_before_commit() {
     auto& s = *impl_; s.protected_call([&] {
     require(s.active && !s.broken && !s.verified && s.phase == Impl::Phase::idle &&
             s.forks == s.expected && s.joins == s.expected, "incomplete MoE sibling token cannot commit");
+    if (s.captured) {
+        // In-graph token: every fork has its join wait on main (checked above), so the captured graph orders
+        // main after the shared branch and its launch completes both. Nothing is submitted yet; the host
+        // synchronizes no stream here, and the graph owner proves completion of each replay.
+        try {
+            hipStreamCaptureStatus main_capture{};
+            hip_check(hipStreamIsCapturing(s.main, &main_capture), "query MoE main capture before graph end");
+            require(main_capture == hipStreamCaptureStatusActive,
+                    "MoE sibling capture ended before its joins were verified");
+        } catch (...) { s.abort(); throw; }
+        s.verified = true; ++s.counters.verified_tokens;
+        s.work.validated = true; s.work.state = HipMoeWorkState::validated;
+        return;
+    }
     try {
         // Collect both results before choosing a deterministic main-then-side
         // completion error. The side branch never races on D1's logical record.
@@ -253,8 +286,8 @@ void HipMoeSiblingStreams::verify_before_commit() {
 }
 void HipMoeSiblingStreams::mark_committed(std::uint64_t next, std::uint64_t committed) {
     auto& s = *impl_; s.protected_call([&] {
-    require(s.active && s.verified && !s.broken && next == s.position + 1U && committed == s.committed_before + 1U,
-            "MoE sibling completion requires actual serial-token commit");
+    require(s.active && s.verified && !s.broken && !s.captured && next == s.position + 1U &&
+            committed == s.committed_before + 1U, "MoE sibling completion requires actual serial-token commit");
     ++s.counters.committed_tokens; s.counters.committed_layers += s.expected;
     if (s.work.schedule == MoeTokenSchedule::serial_expanded) ++s.counters.serial_tokens;
     else ++s.counters.fork_join_tokens;
@@ -262,6 +295,19 @@ void HipMoeSiblingStreams::mark_committed(std::uint64_t next, std::uint64_t comm
     s.active = false; s.verified = false;
     // Completion and validation preceded commit, so this owner may now reuse
     // its persistent events and arena on the next monotonically new ticket.
+    s.work.state = HipMoeWorkState::recyclable;
+    });
+}
+void HipMoeSiblingStreams::allow_graph_capture(bool allow) {
+    require(!impl_->active, "MoE sibling capture admission cannot change inside a token");
+    impl_->allow_capture = allow;
+}
+void HipMoeSiblingStreams::mark_captured() {
+    auto& s = *impl_; s.protected_call([&] {
+    require(s.active && s.verified && !s.broken && s.captured, "MoE sibling capture has no verified in-graph token");
+    ++s.counters.captured_tokens; s.counters.captured_layers += s.expected;
+    s.active = false; s.verified = false; s.captured = false;
+    // Nothing was submitted or committed: the events and arena are reusable by the next token or capture.
     s.work.state = HipMoeWorkState::recyclable;
     });
 }

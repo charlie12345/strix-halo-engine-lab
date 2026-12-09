@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <iostream>
+#include <vector>
 
 namespace {
 
@@ -37,6 +38,59 @@ bool batch_round_trip() {
     return true;
 }
 
+// Host model of the decode CSR prologue (experts in order, batches of at most cap = rows assignments) and of the float down
+// grid (ceil(rows/G) row groups per possible batch). The early dead-block test must select exactly the blocks the incumbent
+// order runs after its status scan, and those blocks must cover every assignment once.
+struct DeadBlockCount {
+    std::uint64_t blocks = 0, live = 0;
+};
+
+bool early_test_matches(std::uint32_t rows, std::uint32_t seed, bool failed, DeadBlockCount& count) {
+    constexpr std::uint32_t experts = 256U, top_k = 8U, group = 2U;
+    std::uint32_t state = seed * 2654435761U + rows;
+    const auto next = [&state] { state = state * 1664525U + 1013904223U; return state >> 8U; };
+    std::vector<std::uint32_t> per_expert(experts, 0U);
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        std::vector<bool> used(experts, false);
+        std::uint32_t first = 0;
+        for (std::uint32_t k = 0; k < top_k;) {
+            auto e = next() % experts;
+            // Every fourth row repeats its first expert in slot 1: distinct repeated slots stay in one batch.
+            if (r % 4U == 0U && k == 1U) e = first;
+            else if (used[e]) continue;
+            if (k == 0U) first = e;
+            used[e] = true;
+            ++per_expert[e];
+            ++k;
+        }
+    }
+    std::vector<std::uint32_t> begins;
+    std::uint32_t offset = 0;
+    for (const auto n : per_expert) {
+        for (std::uint32_t b = 0; b * rows < n; ++b) begins.push_back(offset + b * rows);
+        offset += n;
+    }
+    const auto live_batches = failed ? 0U : static_cast<std::uint32_t>(begins.size());
+    begins.push_back(offset);
+    const auto groups = (rows + group - 1U) / group;
+    std::vector<std::uint32_t> covered(offset, 0U);
+    for (std::uint32_t y = 0; y < rows * top_k; ++y) {
+        for (std::uint32_t g = 0; g < groups; ++g) {
+            ++count.blocks;
+            // Incumbent order: scan, then the batch and group tests (no failure in this model unless 'failed').
+            const bool incumbent = !failed && y < live_batches && begins[y] + g * group < begins[y + 1U];
+            const bool early = y < live_batches &&
+                moe::routed_window_block_live(y, live_batches, begins[y] + g * group, begins[y + 1U]);
+            if (incumbent != early) return false;
+            if (!early) continue;
+            ++count.live;
+            for (auto a = begins[y] + g * group; a < begins[y + 1U] && a < begins[y] + (g + 1U) * group; ++a) ++covered[a];
+        }
+    }
+    for (const auto c : covered) if (c != (failed ? 0U : 1U)) return false;
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -45,4 +99,16 @@ int main() {
         return 1;
     }
     std::cout << "ROUTED_WINDOW_BATCH PASS rows=16,32 experts=512 assignments=320 cap=16\n";
+    for (const std::uint32_t rows : {8U, 16U, 32U}) {
+        DeadBlockCount count, failed;
+        for (std::uint32_t seed = 1; seed <= 64U; ++seed) {
+            if (!early_test_matches(rows, seed, false, count) || !early_test_matches(rows, seed, true, failed) ||
+                failed.live != 0U) {
+                std::cerr << "Routed-window dead-block test failed rows=" << rows << " seed=" << seed << '\n';
+                return 1;
+            }
+        }
+        std::cout << "ROUTED_WINDOW_DEAD_BLOCKS PASS rows=" << rows << " live_per_mille="
+                  << (1000U * count.live / count.blocks) << '\n';
+    }
 }

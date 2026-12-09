@@ -210,6 +210,34 @@ before promotion.
   slice once for every row group of the batch, and the matching gate/up
   schedule. Per-row arithmetic and slot order are unchanged. `0` restores the
   grid with one block per possible row group.
+- `STRIX_MOE_WINDOW_SINGLETON` (default off) lets a single-read batch of one
+  assignment, an expert routed by one row of the round, skip the staged copy:
+  each lane reads its operands from the row and the gate/up results stay in
+  registers until the SiLU store, so the block has no shared-memory copy and
+  no barrier. Operands, expressions and their order are the staged form's.
+  It stays opt-in until its device identity and timing receipt.
+- `STRIX_LM_HEAD_COHORT_ONE_PASS` (default off) runs a cohort head piece of
+  17 to 32 rows as one launch that reads each vocabulary row from memory once.
+  Four windows of BF16 rows do not fit a block's shared memory, so the block
+  restages one pair of windows per vocabulary group and runs the window
+  piece's body on each window. Every logit keeps the window piece's
+  expression order. It stays opt-in until its device identity and timing
+  receipt; the fused greedy launch declines such a piece and the separate
+  greedy launch reads the logits.
+- `STRIX_LM_HEAD_COHORT_A8_WMMA` (default off, FAST and TURBO windows only)
+  runs a cohort head of 17 to 128 rows on the shared dense Q8_0 by A8 integer
+  tile family in launches of up to 64 rows, one read of the head per launch.
+  It changes bits and has no quality gate yet, so it stays opt-in. A
+  registered low-bit head copy keeps its own route.
+- `STRIX_HC_COHORT_WMMA` (default off, FAST and TURBO windows only) runs the
+  hyper-connection step of a decode cohort round of 12 or more rows on the
+  prompt WMMA projection and output forms. The rows of several sessions are
+  normalized into one uniform-pitch staging image, the WMMA forms run on that
+  image, and one copy launch per 32 rows stores each row's output and
+  injection values. Normalized values keep their bits; low, injection and
+  output values take the WMMA arithmetic. It changes bits and has no quality
+  gate yet, so it stays opt-in; a round it does not admit runs the split-K
+  and lane-chain forms.
 - `STRIX_MTP_DRAFT_BATCH_SPLIT` (default on) partitions a served draft round
   above eight members into balanced physical batches when the shared draft
   batch is enabled. Every member keeps its own draft state and order, and

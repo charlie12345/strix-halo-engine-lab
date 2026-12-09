@@ -227,4 +227,38 @@ constexpr std::uint32_t splitk_outputs_per_block(std::uint32_t count, bool force
     return wide && count >= kWideSplitkRows ? 4U : 2U;
 }
 
+// WMMA cohort step (the backend lever, opt-in): a decode cohort round of kCohortWmmaMinRows rows or more runs the
+// prompt-time WMMA projection and WMMA output over one uniform-pitch staging image of all its rows, instead of the
+// split-K / lane-chain forms per 8..32-row piece. The norm keeps its rows kernel (same normalized bits); the low
+// values, the injection and the output take the WMMA arithmetic, so the step changes bits and belongs to the tiers
+// that admit the WMMA prompt forms (fast_wmma: never EXACT). Below the bound a 16-row WMMA tile is mostly padding
+// and the incumbent forms stay. Every other condition is a fail-closed capability of the backend at the call:
+//   wmma_geometry    the HC shape has a compiled WMMA trait;
+//   wmma_output      the resolved output form is a WMMA output (the FP32 lane-chain output keeps the incumbent);
+//   q8_weights       Q8_0 down / up weights of the geometry at the alignment the WMMA forms read;
+//   diagnostic_forms a check mode or an alternative storage form of the WMMA route is selected;
+//   captured         the launch is recorded for replay (the staging image is owned per stream, not per recording);
+//   scratch_ready    the WMMA scratch reserved at setup holds this many rows (execution never grows it).
+inline constexpr std::uint32_t kCohortWmmaMinRows = 12U;
+struct CohortWmmaQuery {
+    std::uint32_t rows = 0;
+    std::uint32_t max_rows = 0;  // cohort operator rows, bounded by the WMMA low-image rows
+    bool requested = false;      // the lever
+    bool ab_off = false;         // in-process A/B cycle with the feature listed
+    bool fast_wmma = false;
+    bool wmma_geometry = false;
+    bool wmma_output = false;
+    bool q8_weights = false;
+    bool diagnostic_forms = false;
+    bool captured = false;
+    bool scratch_ready = false;
+};
+constexpr bool cohort_wmma_rows(std::uint32_t rows, std::uint32_t max_rows) noexcept {
+    return rows >= kCohortWmmaMinRows && rows <= max_rows;
+}
+constexpr bool cohort_wmma_admitted(const CohortWmmaQuery& q) noexcept {
+    return q.requested && !q.ab_off && q.fast_wmma && cohort_wmma_rows(q.rows, q.max_rows) && q.wmma_geometry &&
+        q.wmma_output && q.q8_weights && !q.diagnostic_forms && !q.captured && q.scratch_ready;
+}
+
 }  // namespace strix::core::hc

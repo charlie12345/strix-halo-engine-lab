@@ -1631,6 +1631,7 @@
 {"STRIX_QRTX_WINDOW_ROWS", "text", "site", "unclassified", "docs/models/qwen3.8/rtx-serve.md"},
 {"STRIX_QSA_ATTEND_BATCH", "flag", "off", "unclassified", "docs/engine/optimization-table.md"},
 {"STRIX_QSA_ATTEND_SHARED_SOFTMAX", "flag", "off", "unclassified", ""},
+{"STRIX_QSA_CACHE_ONLY_SKIP_Q", "flag", "on", "unclassified", ""},
 {"STRIX_QSA_COHORT_POOL", "flag", "on", "unclassified", ""},
 {"STRIX_QSA_COHORT_TAIL", "flag", "on", "unclassified", ""},
 {"STRIX_QSA_D256_WALK", "flag", "off", "unclassified", ""},

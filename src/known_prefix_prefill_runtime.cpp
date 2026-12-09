@@ -259,6 +259,7 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
     // stops the cone at the final mix (loop below).
     static const bool cone_tail=[]{const char* v=::strix::levers::raw("STRIX_PREFILL_FINAL_CONE");return !v||!v[0]||(v[0]=='2'&&!v[1]);}();
     std::size_t cone_from=steps;std::uint32_t cone_first=0;
+    std::size_t cache_only_cone_step=SIZE_MAX;std::uint32_t cache_only_cone_split=0;
     if(final_cone&&!headless&&!result.logit_row_indices.empty()&&steps>=2U&&!hooks.preflight_only&&!current_execution_telemetry()) {
         // The coned steps keep their full-T entry (its arithmetic can differ from the 8-row tile's) on the last
         // STRIX_PREFILL_FINAL_CONE_ROWS rows (default 128, whole tiles), or from the first logit row's tile if earlier.
@@ -282,7 +283,21 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
                 result.final_cone_first_row=cone_first;result.final_cone_steps=coned;
                 for(std::size_t c=cone_from;c+1U<steps;++c) if(known_window_rows_mode(plan.tile8.mode[c])) result.final_cone_skipped_tiles+=cone_first/8U;
             }
+            // Terminal-row QSA cone (STRIX_QSA_FINAL_CONE): when the cone stops right after an unobserved
+            // indexed-attention step, rows [0, split) only need persistent KV/index writes (cache_only=true),
+            // while [split, rows) run full QSA over the complete causal prefix.
+            if(coned&&cone_from>=1U&&!hooks.prefill_step&&
+                serial.execution.steps[cone_from-1U].op==SerialOp::indexed_attention&&
+                plan.tile8.mode[cone_from-1U]==KnownWindowStepMode::qsa_rows&&
+                !(hooks.after_step&&(!hooks.after_step_observes||hooks.after_step_observes(cone_from-1U)))&&
+                strix::qsa_cache_only::terminal_cone_enabled()) {
+                cache_only_cone_split=strix::qsa_cache_only::terminal_cone_split_row(rows,cone_first);
+                if(cache_only_cone_split) cache_only_cone_step=cone_from-1U;
+            }
             if(timing&&coned) std::fprintf(stderr,"prefill final cone: steps [%zu,%zu) rows [%u,%u)\n",cone_from,steps-1U,cone_first,rows);
+            if(timing&&cache_only_cone_step!=SIZE_MAX)
+                std::fprintf(stderr,"prefill terminal QSA cone: step %zu cache-only [0,%u) full [%u,%u)\n",
+                    cache_only_cone_step,cache_only_cone_split,cache_only_cone_split,rows);
         }
     }
     result.execution.completion_order.reserve(rows*steps);
@@ -511,19 +526,30 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
                 // A step the after_step observer reads is never folded (nor folded into an earlier step's fold).
                 const auto step_observed=[&](std::size_t s) {return hooks.after_step&&(!hooks.after_step_observes||hooks.after_step_observes(s));};
                 const auto full_entry=[&](std::size_t s) {
-                    if(s>=steps||(headless&&s>=headless_from)||(s>=cone_from&&s+1U!=steps)!=coned||step_observed(s)) return false;
+                    if(s>=steps||(headless&&s>=headless_from)||(s>=cone_from&&s+1U!=steps)!=coned||s==cache_only_cone_step||step_observed(s)) return false;
                     const auto m=plan.tile8.mode[s];const auto i=static_cast<std::uint32_t>(plan.tile8.r2_variant[s]);
                     return known_window_rows_mode(m)&&full_by_id[i]!=nullptr&&rows%8U==0U;
                 };
                 const auto contexts_of=[&](std::size_t s) {
                     std::vector<ExecutionDispatchContext> v(run_rows);for(std::uint32_t r=0;r<run_rows;++r) v[r]=context(s,run_first+r);return v;
                 };
-                const strix::qsa_cache_only::Scope cache_only(step==cache_only_step);
-                // STRIX_QPF2K_SCHED first: its hook enqueues only the detached shared expert itself and records the
-                // side-stream join before every other step, so a step that the HC fold enqueues (below) is ordered after it.
-                if(!(hooks.prefill_step&&hooks.prefill_step(step,current_rows()))
-                    &&!(hooks.prefill_before_step&&!step_observed(step)&&hooks.prefill_before_step(step,current_rows,full_entry,contexts_of)))
-                    full_by_id[id]->launch(current_rows(),full_by_id[id]->config);
+                if(step==cache_only_cone_step) {
+                    {
+                        const strix::qsa_cache_only::Scope cache_only(true);
+                        full_by_id[id]->launch(fill_contexts(step,0U,cache_only_cone_split),full_by_id[id]->config);
+                    }
+                    {
+                        const strix::qsa_cache_only::Scope cache_only(false);
+                        full_by_id[id]->launch(fill_contexts(step,cache_only_cone_split,rows-cache_only_cone_split),full_by_id[id]->config);
+                    }
+                } else {
+                    const strix::qsa_cache_only::Scope cache_only(step==cache_only_step);
+                    // STRIX_QPF2K_SCHED first: its hook enqueues only the detached shared expert itself and records the
+                    // side-stream join before every other step, so a step that the HC fold enqueues (below) is ordered after it.
+                    if(!(hooks.prefill_step&&hooks.prefill_step(step,current_rows()))
+                        &&!(hooks.prefill_before_step&&!step_observed(step)&&hooks.prefill_before_step(step,current_rows,full_entry,contexts_of)))
+                        full_by_id[id]->launch(current_rows(),full_by_id[id]->config);
+                }
                 // Counted per 8-row tile, like the tile path, so receipts compare across both.
                 const auto tiles=run_rows/8U;
                 if(mode==KnownWindowStepMode::shared_rows) result.shared_rows_dispatches+=tiles;

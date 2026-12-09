@@ -406,3 +406,26 @@ Each deterministic candidate has proposal mass one. The verifier applies
 the same acceptance and residual draw as it uses for predictor proposals.
 If there is no history match the predictor drafts normally. Automatic
 sampling continues to use the incumbent source policy.
+
+### Verify-width policy library
+
+`include/strix/spec/verify_width_optimizer.hpp` holds a backend-neutral
+policy for how many draft rows a verify round should carry (up to 15 drafts
+for one request, variable per-lane counts for up to eight lanes). It only
+proposes a width: the target verifier still decides every emitted token. No
+route binds it yet; a binding adds its switch, default off, in the same
+change.
+
+- The survival model is `MtpDraftSchedule::survival` from
+  `mtp_draft_cut.hpp`. There is one implementation of its coefficients.
+- Costs, thresholds and the admitted launch widths are configuration without
+  defaults. An unset configuration is rejected.
+- A width that was never timed is priced from the configured cost shape at
+  the scale of the widths that were, so one measurement moves all of them.
+- The burst gears (4, 8, 16 rows) use a hold threshold that is never above
+  the promote threshold. A steady acceptance count settles on one gear;
+  inverted thresholds are rejected at construction.
+- The decision is the largest expected-tokens per predicted-millisecond ratio
+  over the admitted widths, under the supplied model and cost table.
+
+Host test: `strix-verify-width-optimizer-tests`.

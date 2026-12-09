@@ -31,7 +31,8 @@ using mtp_draft_selector::threads;
 using mtp_draft_selector::max_slots;
 using mtp_draft_selector::Partial;
 using mtp_draft_selector::Reply;
-constexpr std::uint32_t max_batch=hip_mtp_draft_head_max_batch;
+// Members of one batched head launch (the kernel argument arrays below). launch_rows accepts up to
+// hip_mtp_draft_head_max_batch members and runs them as consecutive strips of this size.
 constexpr std::uint32_t strip_batch=hip_mtp_draft_head_strip_size;
 // sum: sum of exp(logit - value) over the finite rows of the partial (softmax denominator at its max).
 // Armed cut of one chain: `halt` is the device copy of Reply::cut; head and argmax launches of the

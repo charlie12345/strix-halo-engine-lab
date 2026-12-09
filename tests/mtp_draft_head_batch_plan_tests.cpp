@@ -72,6 +72,46 @@ void test_tiled_strip_partition_invariants() {
     check(strix::hip_mtp_draft_head_strip_count(64U) == 8U, "C=64 -> 8 strips");
 }
 
+void test_strip_index_cannot_wrap() {
+    // strip_index * 8 in 32 bits would wrap to 0 at 2^29 and name strip 0 again.
+    for (const std::uint32_t index : {8U, 9U, 0x20000000U, 0x40000000U, 0x80000000U, 0xffffffffU}) {
+        const auto st = strix::hip_mtp_draft_head_strip(64U, index);
+        check(st.offset == 64U && st.count == 0U, "strip index past the batch is empty for every index");
+    }
+}
+
+// The runtime's batch capacity: one strip unless the wide batch is switched on.
+void test_runtime_batch_capacity_policy() {
+    using strix::spec::mtp_draft_batch_capacity;
+    constexpr unsigned strip = strix::hip_mtp_draft_head_strip_size;
+    constexpr unsigned head = strix::HipMtpDraftHead::max_batch;
+    static_assert(mtp_draft_batch_capacity(false, strip, head) == 8U);
+    static_assert(mtp_draft_batch_capacity(true, strip, head) == 64U);
+    static_assert(mtp_draft_batch_capacity(true, 8U, 4U) == 8U);  // never below one strip
+    check(!strix::spec::mtp_draft_batch_wide(), "STRIX_MTP_DRAFT_BATCH_WIDE defaults off (incumbent 8-row batches)");
+
+    // Incumbent: a 64-lane round splits into 8 batches of 8; every batch is one head strip.
+    check(strix::spec::cohort_split_draft_batches(false, true, true, 64U, mtp_draft_batch_capacity(false, strip, head)),
+          "incumbent capacity splits a 64-lane round");
+    // Wide: the same round is one batch, the head receives all 64 members and runs 8 strips.
+    check(!strix::spec::cohort_split_draft_batches(false, true, true, 64U, mtp_draft_batch_capacity(true, strip, head)),
+          "wide capacity keeps a 64-lane round in one batch");
+    check(strix::hip_mtp_draft_head_batch_admitted(mtp_draft_batch_capacity(true, strip, head)) &&
+              strix::hip_mtp_draft_head_strip_count(mtp_draft_batch_capacity(true, strip, head)) == 8U,
+          "the head admits the wide capacity as 8 strips");
+    check(strix::spec::cohort_split_draft_batches(false, true, true, 65U, mtp_draft_batch_capacity(true, strip, head)),
+          "above the head capacity the round still splits");
+    // Every batch size the runtime can form under either capacity is one the head admits, and the
+    // body strips are the head strips (same offsets, at most 8 rows each).
+    for (const bool wide : {false, true}) {
+        const unsigned capacity = mtp_draft_batch_capacity(wide, strip, head);
+        for (unsigned n = 1U; n <= capacity; ++n) {
+            check(strix::hip_mtp_draft_head_batch_admitted(n), "runtime batch size is admitted by the head");
+            if (!wide) check(strix::hip_mtp_draft_head_strip_count(n) == 1U, "incumbent batch is a single strip");
+        }
+    }
+}
+
 void test_q8_per_strip_shared_membership() {
     // Verify that tiling Q8_0 shared head rows in <=8-row strips keeps every strip within the 8-input cap
     // of launch_hip_q8_head_rows_shared and preserves per-member armed-cut gating across C=1..64.
@@ -126,6 +166,8 @@ void test_batch_form_admission() {
 int main() {
     test_batch_limits_and_constants();
     test_tiled_strip_partition_invariants();
+    test_strip_index_cannot_wrap();
+    test_runtime_batch_capacity_policy();
     test_q8_per_strip_shared_membership();
     test_batch_form_admission();
     if (failures != 0) return EXIT_FAILURE;

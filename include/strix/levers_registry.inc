@@ -1253,6 +1253,7 @@
 {"STRIX_MTP_DRAFT_BATCH_SPLIT", "flag", "on", "unclassified", "docs/engine/scheduling/multi-request-cohort.md"},
 {"STRIX_MTP_DRAFT_BATCH_VERIFY", "text", "site", "unclassified", "docs/getting-started/engine-reference.md"},
 {"STRIX_MTP_DRAFT_BATCH_VERIFY_STAGGER", "flag", "off", "unclassified", ""},
+{"STRIX_MTP_DRAFT_BATCH_WIDE", "flag", "off", "unclassified", "docs/engine/scheduling/multi-request-cohort.md"},
 {"STRIX_MTP_DRAFT_CACHE", "text", "site", "unclassified", "docs/engine/speculative/mtp-depth-controller.md"},
 {"STRIX_MTP_DRAFT_CORE", "text", "site", "unclassified", "docs/decisions/decision-register.md"},
 {"STRIX_MTP_DRAFT_DEPTH_MAX", "text", "site", "unclassified", ""},

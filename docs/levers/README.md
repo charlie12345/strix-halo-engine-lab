@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1985. Undocumented: 953. Unreferenced candidates: 203.
+Switches: 1986. Undocumented: 953. Unreferenced candidates: 203.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1484,6 +1484,7 @@ Removal candidates, not proven dead.
 | `STRIX_MTP_DRAFT_BATCH_SPLIT` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_MTP_DRAFT_BATCH_VERIFY` | text | site | unclassified | `docs/getting-started/engine-reference.md` |
 | `STRIX_MTP_DRAFT_BATCH_VERIFY_STAGGER` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_MTP_DRAFT_BATCH_WIDE` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_MTP_DRAFT_CACHE` | text | site | unclassified | `docs/engine/speculative/mtp-depth-controller.md` |
 | `STRIX_MTP_DRAFT_CORE` | text | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_MTP_DRAFT_DEPTH_MAX` | text | site | unclassified | **UNDOCUMENTED** |

@@ -1281,7 +1281,7 @@ struct DraftBatchStream {
 };
 struct DraftBatchCounters {
     std::uint64_t cycles=0,batched_cycles=0,declined=0,steps=0,rows=0,solo_rows=0,verified=0,mismatched=0;
-    std::uint64_t live[hip_mtp_draft_batch_rows+1U]{};
+    std::uint64_t live[HipMtpDraftHead::max_batch+1U]{};  // by rows of one batched step (wide batch: up to the head's capacity)
     static bool log() {
         static const bool on=strix::envcfg::flag("STRIX_MTP_DRAFT_BATCH_LOG", false);
         return on;
@@ -1292,7 +1292,7 @@ struct DraftBatchCounters {
         std::fprintf(stderr,"draft batch: cycles=%llu batched=%llu declined=%llu steps=%llu rows=%llu solo_rows=%llu live=",
             static_cast<unsigned long long>(cycles),static_cast<unsigned long long>(batched_cycles),static_cast<unsigned long long>(declined),
             static_cast<unsigned long long>(steps),static_cast<unsigned long long>(rows),static_cast<unsigned long long>(solo_rows));
-        for(std::uint32_t t=1;t<=hip_mtp_draft_batch_rows;++t) std::fprintf(stderr,t>1U?",%llu":"%llu",static_cast<unsigned long long>(live[t]));
+        for(std::uint32_t t=1;t<=HipMtpRuntime::draft_batch_capacity();++t) std::fprintf(stderr,t>1U?",%llu":"%llu",static_cast<unsigned long long>(live[t]));
         std::fprintf(stderr," verified=%llu mismatched=%llu\n",static_cast<unsigned long long>(verified),static_cast<unsigned long long>(mismatched));
     }
 };
@@ -1350,7 +1350,7 @@ std::vector<MtpSharedExecutionCycle> cohort_drafts(std::span<const HipMtpGreedyC
         for(std::size_t i=0;i<members.size();++i) {
             const auto m=(first+i)%members.size();
             if(!stepping[m]) continue;
-            if(batch.size()>=hip_mtp_draft_batch_rows) {witness[m].draft_decline=MtpDraftBatchDecline::capacity;continue;}
+            if(batch.size()>=HipMtpRuntime::draft_batch_capacity()) {witness[m].draft_decline=MtpDraftBatchDecline::capacity;continue;}
             if(auto* r=members[m].runtime->draft_batch_runtime()) {batch.push_back(m);runtimes.push_back(r);}
             else witness[m].draft_decline=members[m].runtime->draft_batch_decline();
         }
@@ -1719,14 +1719,14 @@ std::vector<bool> hip_mtp_greedy_cohort_draft(std::span<const HipMtpGreedyCohort
     const bool round_batch = spec::cohort_round_draft_batch();
     const bool prefer = spec::cohort_round_prefers_draft_batch(round_batch, full_batches, members.size());
     const bool split = cap > 1U && spec::cohort_split_draft_batches(full_batches, spec::mtp_draft_batch_split(),
-        draft_batch_enabled(members, prefer), members.size(), hip_mtp_draft_batch_rows);
+        draft_batch_enabled(members, prefer), members.size(), HipMtpRuntime::draft_batch_capacity());
     if (split) {
         for (std::size_t m = 0; m < members.size(); ++m)
             for (std::size_t other = 0; other < m; ++other)
                 require(members[m].runtime != members[other].runtime,
                         "MTP cohort cycle requires distinct sessions");
     }
-    const auto capacity = split ? hip_mtp_draft_batch_rows : std::numeric_limits<unsigned>::max();
+    const auto capacity = split ? HipMtpRuntime::draft_batch_capacity() : std::numeric_limits<unsigned>::max();
     // The served round drafts step k of all its open lanes as one multi-row launch (STRIX_COHORT_DRAFT_BATCH, bitwise
     // each lane's own chain); a member the batch cannot run declines and drafts alone on its own stream.
     return spec::open_resident_draft_round(members, capacity, spec::DraftPassPacking::balanced,

@@ -209,6 +209,17 @@ before promotion.
   every row equals its own chain bit for bit. `0` restores the earlier
   behavior: outside full rounds, a round above eight members drafts each
   lane alone.
+- `STRIX_MTP_DRAFT_BATCH_WIDE=1` (default off) lets one draft batch hold up
+  to the draft head's batch capacity (64 members) instead of eight. The draft
+  body then runs each stage as consecutive eight-row launches on the batch
+  stream, and `HipMtpDraftHead::launch_rows` takes all members in one call and
+  runs them as eight-member strips. A batch of up to eight members is one
+  strip: the same launches with the same arguments as without the switch.
+  Rows never read another row's state, so each row keeps its own chain's
+  arithmetic. The switch stays off until the device check of 9 to 64 members
+  (the draft batch verify diagnostic and the wide cases of
+  `strix-hip-mtp-draft-batch-tests`) is recorded; the split above remains the
+  default schedule.
 - `STRIX_SERVE_CYCLE_PACK=1` gathers completion records for target windows,
   predictor chains and reconciliations. A batched predictor transfers its
   stream dependency to each owner before the pack reads the status words.

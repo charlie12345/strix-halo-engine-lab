@@ -2,6 +2,7 @@
 #include "strix/spec/mtp/mtp_draft_cut.hpp"
 #include "strix/spec/mtp/mtp_draft_projections.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -46,6 +47,9 @@ struct HipMtpDraftHeadConfig {
     // from the drafter's target data and STRIX_MTP_DRAFT_Q4_ALL; proposals only.
     spec::MtpDraftProjections projections=spec::mtp_draft_projections_incumbent;
 };
+// Batch limits of HipMtpDraftHead::launch_rows. strip_size is the member capacity of one batched head launch (the
+// kernel argument block holds that many members; it equals the draft body's hip_mtp_draft_batch_rows, asserted where
+// both are visible). max_batch is how many members one launch_rows call accepts: it runs them as consecutive strips.
 inline constexpr std::uint32_t hip_mtp_draft_head_max_batch = 64U;
 inline constexpr std::uint32_t hip_mtp_draft_head_strip_size = 8U;
 
@@ -64,8 +68,10 @@ struct HipMtpDraftHeadStrip {
 
 [[nodiscard]] constexpr HipMtpDraftHeadStrip hip_mtp_draft_head_strip(std::uint32_t batch_size,
                                                                       std::uint32_t strip_index) noexcept {
-    const std::uint32_t offset = strip_index * hip_mtp_draft_head_strip_size;
-    if (offset >= batch_size) return {batch_size, 0U};
+    // 64-bit product: a strip index past the batch can never wrap back into it.
+    const std::uint64_t first = static_cast<std::uint64_t>(strip_index) * hip_mtp_draft_head_strip_size;
+    if (first >= batch_size) return {batch_size, 0U};
+    const auto offset = static_cast<std::uint32_t>(first);
     const std::uint32_t rem = batch_size - offset;
     return {offset, rem < hip_mtp_draft_head_strip_size ? rem : hip_mtp_draft_head_strip_size};
 }

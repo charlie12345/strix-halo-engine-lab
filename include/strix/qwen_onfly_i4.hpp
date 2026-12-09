@@ -2,11 +2,13 @@
 // Host-only census of the TURBO+ onfly INT4 copies (candidate tensors and reserved device bytes), shared by the
 // prefill admission plan, the effective-config print and the loader (hip_qwen_onfly_i4.cpp).
 #include "core/iu4_onfly.hpp"
+#include "core/iu4r.hpp"
 #include "core/iu4_rows_plan.hpp"
 #include "strix/hc_split_geometry.hpp"
 #include "strix/model_manifest.hpp"
 #include "strix/onfly_i4.hpp"
 #include "strix/q6p_registry.hpp"
+#include "strix/weight/host_lowbit.hpp"
 
 #include <optional>
 
@@ -39,6 +41,17 @@ inline std::optional<q6p::iu4::Layout> qwen_decode_q4_layout(const ManifestTenso
 inline bool qwen_decode_q4_head(const ManifestTensor& t) {
     return t.name == "output.weight" && qwen_decode_q4_layout(t) == q6p::iu4::Layout::q4_g64;
 }
+inline bool qwen_head_h256_a8_candidate(const ManifestTensor& t, const onfly_i4::Resolved& r) {
+    return r.rotated_a8 && r.converted() && qwen_decode_q4_head(t) && core::iu4r::admits(t.dimensions[0]) &&
+        t.dimensions[0] <= 4096U;
+}
+inline bool qwen_expert_h256_a8_candidate(const ManifestTensor& t) {
+    if (t.dimensions.size() != 3U || !t.name.starts_with("blk.") ||
+        (!t.name.ends_with(".ffn_gate_exps.weight") && !t.name.ends_with(".ffn_up_exps.weight") &&
+         !t.name.ends_with(".ffn_down_exps.weight"))) return false;
+    const auto k = t.dimensions[0], n = t.dimensions[1], e = t.dimensions[2];
+    return k <= UINT32_MAX && core::iu4r::admits(k) && n && n <= UINT32_MAX && e && e <= UINT32_MAX;
+}
 // Device bytes of that copy (0 when the head is not an admissible Q8_0 matrix).
 inline std::uint64_t qwen_head_q4_bytes(const ModelManifest& manifest) {
     for (const auto& t : manifest.tensors)
@@ -57,8 +70,12 @@ inline bool qwen_onfly_i4_candidate(const ManifestTensor& t, const onfly_i4::Res
 inline std::uint64_t qwen_onfly_i4_reservation(const ModelManifest& manifest, const onfly_i4::Resolved& r) {
     std::uint64_t total = 0;
     if (!r.active()) return 0;
-    for (const auto& t : manifest.tensors)
+    for (const auto& t : manifest.tensors) {
         if (qwen_onfly_i4_candidate(t, r)) total += core::onfly::copy_bytes(t.dimensions[1], t.dimensions[0]);
+        if (qwen_head_h256_a8_candidate(t, r)) total += t.dimensions[1] * (t.dimensions[0] / 128U) * 68U;
+        if (r.rotated_a8_experts && qwen_expert_h256_a8_candidate(t))
+            total += t.dimensions[2] * t.dimensions[1] * weight::Q4G64Storage::row_bytes(t.dimensions[0]);
+    }
     return total;
 }
 }  // namespace strix

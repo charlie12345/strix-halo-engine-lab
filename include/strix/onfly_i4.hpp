@@ -65,6 +65,7 @@ struct Resolved {
     core::iu4_rows::SingleDecodeResolution row_decode;
     core::iu4_rows::RowReductionResolution row_reduction;
     bool rotated_a8 = false;
+    bool rotated_a8_experts = false;
     // The plain one-row decode step reads the copies too (decode_iu4); off keeps the incumbent window-only binding.
     bool single_row = false;
     // converted: the calibrated pack (strix-lowbit-pack, strix.q4_g64 matrices) read instead of rounding at load; the
@@ -81,6 +82,7 @@ struct Resolved {
         if (row_reduction.effective == core::iu4_rows::RowReduction::canonical)
             value += "-" + std::string(core::iu4_rows::row_reduction_contract(row_reduction.effective));
         if (rotated_a8) value += "-" + std::string(core::iu4r_a8::kIdentity);
+        if (rotated_a8_experts) value += "-routed";
         if (single_row) value += "-r1";
         if (keep_layers) value += "-k" + keep_hex();
         return value;

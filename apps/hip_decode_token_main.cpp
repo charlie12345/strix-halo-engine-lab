@@ -3081,6 +3081,13 @@ static int run_decode_entry(
     }
     const auto onfly_i4_owner = strix::load_hip_qwen_onfly_i4(manifest, model_residency.binding(), options.turbo,
         options.model_path, decode_q4_pack.get(), options.qwen_decode_q4_tap, options.qwen_head_q4);
+    const auto h256_projection_receipt = [&] {
+        if (!options.turbo.rotated_a8) return std::string{};
+        const auto head = strix::q6p::iu4::h256_a8_head_launches.load(std::memory_order_relaxed);
+        const auto experts = strix::q6p::iu4::h256_a8_expert_launches.load(std::memory_order_relaxed);
+        return "  \"h256_a8_head_launches\": " + std::to_string(head) +
+            ",\n  \"h256_a8_expert_launches\": " + std::to_string(experts) + ",\n";
+    };
     // Digests the loaders returned for the overlay owners (converted overlay, decode Q4 pack): the prefix cache key folds
     // these, not the paths or pack base names. Fixed role order; an absent role is the zero digest.
     std::vector<strix::ModelContentIdentity> loaded_owner_content;
@@ -7571,7 +7578,9 @@ static int run_decode_entry(
         }
         bitcalc.finish();
         const auto yarn_memory_completed_receipt = strix::decode_cli::yarn_memory_receipt(true);
-        std::cout << "{\n" << yarn_memory_completed_receipt << optimization_profile_receipt << dense_trellis_completed_receipt() << eager_submission_receipt << overlap_receipt() << execution_inventory_receipt << gdn_output_mode_receipt() << wave_router_mode_receipt << deferred_moe_mode_receipt << model_copy_receipt;
+        std::cout << "{\n" << yarn_memory_completed_receipt << optimization_profile_receipt << h256_projection_receipt()
+            << dense_trellis_completed_receipt() << eager_submission_receipt << overlap_receipt() << execution_inventory_receipt
+            << gdn_output_mode_receipt() << wave_router_mode_receipt << deferred_moe_mode_receipt << model_copy_receipt;
         if (token_cost_backend) {
             const auto observed = token_cost_backend->stats();
             const strix::ObservedMoeTokenCostPolicy policy{};
@@ -7984,7 +7993,9 @@ static int run_decode_entry(
             reference->steps.size());
     }
 
-    std::cout << '{' << '\n' << optimization_profile_receipt << dense_trellis_completed_receipt() << eager_submission_receipt << execution_inventory_receipt << gdn_output_mode_receipt() << wave_router_mode_receipt << deferred_moe_mode_receipt;
+    std::cout << '{' << '\n' << optimization_profile_receipt << h256_projection_receipt()
+        << dense_trellis_completed_receipt() << eager_submission_receipt << execution_inventory_receipt
+        << gdn_output_mode_receipt() << wave_router_mode_receipt << deferred_moe_mode_receipt;
     std::cout << direct_b_completed_receipt();
     emit_q4k_a8_receipt();
     std::cout << "  \"model_content_identity\": \""

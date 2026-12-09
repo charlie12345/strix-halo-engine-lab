@@ -16,7 +16,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <map>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <vector>
 #include <cstdio>
@@ -127,14 +129,41 @@ std::shared_ptr<const HipQwenOnflyI4> load_hip_qwen_onfly_i4(const ModelManifest
             throw std::invalid_argument("STRIX_IU4R_A8 requires gfx1151 wave32");
     }
     bool rotated_bound = false;
+    std::map<std::string, unsigned> rotated_banks;
     for (std::size_t i = 0; i < manifest.tensors.size(); ++i) {
         const auto& t = manifest.tensors[i];
+        if (converted && resolved.rotated_a8_experts && qwen_expert_h256_a8_candidate(t)) {
+            std::vector<std::uint8_t> bank;
+            const auto k = static_cast<std::uint32_t>(t.dimensions[0]), n = static_cast<std::uint32_t>(t.dimensions[1]);
+            const auto experts = static_cast<std::uint32_t>(t.dimensions[2]);
+            if (!lowbit_iu4::converted_h256_bank(*converted, t.name, experts, n, k, bank)) continue;
+            const auto* runtime = find_runtime_tensor_binding(binding, static_cast<std::uint32_t>(i));
+            if (!runtime || !runtime->address || runtime->bytes < t.byte_size)
+                throw std::invalid_argument("H256 expert source binding is incomplete: " + t.name);
+            const auto* original = reinterpret_cast<const void*>(runtime->address);
+            void* device = nullptr;
+            hip_check(hipMalloc(&device, bank.size()), "H256 expert allocation");
+            const auto backing = lowbit_iu4::device_copy_backing(device, allocation_device);
+            owner->copies.push_back({original, device, bank.size(), next_uma_owner_view_identity(), backing});
+            hip_check(hipMemcpy(device, bank.data(), bank.size(), hipMemcpyHostToDevice), "H256 expert upload");
+            q6p::iu4::register_tensor(original, {static_cast<const unsigned char*>(device), n, k, backing,
+                q6p::iu4::Layout::q4_g64_h256, true, false, experts});
+            ++rotated_banks[t.name.substr(0, t.name.find(".ffn_"))];
+            ++owner->rotated_h256;
+            owner->copy_bytes += bank.size();
+            owner->source_bytes += t.byte_size;
+            rotated_bound = true;
+            continue;
+        }
         const bool extra = decode_q4 && decode_q4->pack.entry(t.name);
         const bool incumbent = resolved.active() && qwen_onfly_i4_candidate(t, resolved);
-        const bool capture = !decode_q4_tap.empty() && qwen_decode_q4_layout(t).has_value();
+        const bool rotated_head = converted && converted->pack.entry(t.name) && qwen_head_h256_a8_candidate(t, resolved);
+        const bool capture = (!decode_q4_tap.empty() && qwen_decode_q4_layout(t).has_value()) ||
+            (q6p::iu4::tap_active() && qwen_decode_q4_head(t));
         // TURBO head (row head_q4): a load-time q4_g64 copy of a Q8_0 head no pack supplies; a calibration tap reads Q8_0.
-        const bool head = head_q4 && !extra && !incumbent && decode_q4_tap.empty() && qwen_decode_q4_head(t);
-        if (!extra && !incumbent && !capture && !head) continue;
+        const bool head = head_q4 && !extra && !incumbent && !capture && !rotated_head && qwen_decode_q4_head(t);
+        if (!extra && !incumbent && !capture && !head && !rotated_head) continue;
+        if (extra && rotated_head) throw std::invalid_argument("two decode packs supply the LM head");
         const auto* runtime = find_runtime_tensor_binding(binding, static_cast<std::uint32_t>(i));
         if (!runtime || !runtime->address || runtime->bytes < t.byte_size) throw std::invalid_argument("onfly INT4 source binding is incomplete");
         const auto* original = reinterpret_cast<const void*>(runtime->address);
@@ -163,14 +192,15 @@ std::shared_ptr<const HipQwenOnflyI4> load_hip_qwen_onfly_i4(const ModelManifest
             owner->head_q4_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - head_begin).count();
             continue;
         }
-        if (!extra && !incumbent) continue;
+        if (!extra && !incumbent && !rotated_head) continue;
         const auto* pack = extra ? decode_q4 : converted.get();
         // A pack entry coded in the rotated basis (iu4r-h256-v1) is served as tiled_h256 to the rotating rows kernel.
-        const auto requested = extra ? qwen_decode_q4_layout(t).value() : q6p::iu4::Layout::tiled;
+        const auto requested = rotated_head ? q6p::iu4::Layout::q4_g64_h256 :
+            (extra ? qwen_decode_q4_layout(t).value() : q6p::iu4::Layout::tiled);
         const auto layout = pack ? lowbit_iu4::copy_layout(*pack, t.name, requested) : requested;
         if (q6p::iu4::find(original, layout)) {
             if (extra) throw std::invalid_argument("decode Q4 tensor is already registered: " + t.name);
-            rotated_bound |= layout == q6p::iu4::Layout::tiled_h256;
+            rotated_bound |= layout == q6p::iu4::Layout::tiled_h256 || rotated_head;
             ++owner->skipped;
             continue;
         }
@@ -191,14 +221,14 @@ std::shared_ptr<const HipQwenOnflyI4> load_hip_qwen_onfly_i4(const ModelManifest
             hip_check(hipStreamSynchronize(nullptr), "onfly INT4 convert sync");
         }
         q6p::iu4::register_tensor(original, {base, n, k, backing, layout, extra, !extra && resolved.single_row});
-        if (layout == q6p::iu4::Layout::tiled_h256) {
+        if (layout == q6p::iu4::Layout::tiled_h256 || rotated_head) {
             ++owner->rotated_h256;
             rotated_bound |= !extra;
         }
         if (q6p::iu4::tap_active()) static_cast<void>(q6p::iu4::tap_name(original, t.name, n, k));
         owner->copy_bytes += bytes;
         owner->source_bytes += t.byte_size;
-        if (extra) {
+        if (extra || rotated_head) {
             owner->decode_q4_bytes += bytes;
             owner->decode_q4_source_bytes += t.byte_size;
             if (q6p::iu4::rows_layout(layout)) ++owner->decode_q4_dense;
@@ -212,6 +242,9 @@ std::shared_ptr<const HipQwenOnflyI4> load_hip_qwen_onfly_i4(const ModelManifest
     }
     if (resolved.rotated_a8 && !rotated_bound)
         throw std::invalid_argument("STRIX_IU4R_A8 requires an admitted rotated IU4 matrix in the calibrated pack");
+    if (resolved.rotated_a8_experts && (rotated_banks.empty() ||
+        std::ranges::any_of(rotated_banks, [](const auto& layer) { return layer.second != 3U; })))
+        throw std::invalid_argument("STRIX_IU4R_A8_EXPERTS requires complete gate/up/down H256 expert banks");
     owner->convert_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
     return owner;
 }

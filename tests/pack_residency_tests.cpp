@@ -185,6 +185,70 @@ void test_lane_admission() {
     check(!lane::admits(false, 64U, 2048U, 12288U, lane::kMinRows, lane::kMinOutputs), "STRIX_Q8_ROWS_LANE=0 disables the form");
 }
 
+// The lane cache's placement (src/hip_q8_rows_gemv.hpp lane_weights): take, else open a slab within the budget, else
+// scratch. A fake allocator counts the device allocations one long prompt makes when it first meets every image.
+struct Placement {
+    PackResidencyBudget budget;
+    strix::core::PackSlabArena arena;
+    std::uintptr_t next = 1ULL << 40U;  // fake device addresses
+    unsigned allocations = 0, scratch = 0;
+    std::uintptr_t place(std::uint64_t bytes) {
+        if (!budget.can_admit(bytes)) { ++scratch; return 0U; }
+        std::uintptr_t at = arena.take(bytes);
+        if (at == 0U) {
+            if (const auto slab = arena.slab_for(bytes, budget.budget()); slab != 0U) {
+                arena.add(next, slab);
+                next += slab + 4096U;
+                ++allocations;
+                at = arena.take(bytes);
+            }
+        }
+        if (at == 0U || !budget.admit(bytes)) { ++scratch; return 0U; }
+        return at;
+    }
+};
+
+void test_slab_arena() {
+    using strix::core::PackSlabArena;
+    constexpr std::uint64_t mib = 1ULL << 20U;
+    // r0 of the DeepSeek pair: 433 MiB granted, ~1.2 MiB images: one allocation per slab instead of one per image.
+    Placement p;
+    p.budget.resolve_capacity(433U * mib * 16U, 433U * mib * 16U, 0U, PackResidencyBudget::kAuto);
+    check(p.budget.budget() == 433U * mib, "grant = free / 16");
+    const std::uint64_t image = 1200U * 1024U + 40U;  // not a multiple of the alignment
+    std::vector<std::uintptr_t> at;
+    for (int i = 0; i < 400; ++i) at.push_back(p.place(image));
+    const auto admitted = static_cast<std::uint64_t>(std::count_if(at.begin(), at.end(), [](std::uintptr_t a) { return a != 0U; }));
+    check(p.allocations == (433U + 63U) / 64U, "ceil(budget / 64 MiB) allocations, not one per image");
+    check(p.arena.held() <= p.budget.budget(), "slabs never hold more than the budget");
+    check(admitted + p.scratch == 400U && admitted >= 350U, "the budget's images are resident, the rest take scratch");
+    check(p.budget.used() == admitted * image, "the budget counts image bytes as before");
+    bool aligned = true, disjoint = true;
+    for (std::size_t i = 0; i < at.size(); ++i) {
+        if (at[i] == 0U) continue;
+        aligned = aligned && at[i] % PackSlabArena::kAlign == 0U;
+        if (i + 1U < at.size() && at[i + 1U] != 0U && at[i + 1U] > at[i])
+            disjoint = disjoint && at[i + 1U] - at[i] >= image;
+    }
+    check(aligned && disjoint, "images are aligned and do not overlap");
+    // An image larger than a slab gets a slab of its own size; past the unheld budget no slab opens.
+    PackSlabArena big;
+    check(big.slab_for(100U * mib, 433U * mib) == 100U * mib, "a large image opens a slab of its size");
+    check(big.slab_for(10U * mib, 20U * mib) == 20U * mib, "a slab is capped by the unheld budget");
+    big.add(1U << 20U, 20U * mib);
+    check(big.slab_for(1U, 20U * mib) == 0U && big.take(21U * mib) == 0U, "no room and no budget: scratch path");
+    // Release: no reuse while any image is live (queued readers), every slab rewinds once nothing is live.
+    PackSlabArena r;
+    r.add(4096U, 64U * mib);
+    const auto a = r.take(mib), b = r.take(mib);
+    r.release(mib);
+    check(r.take(mib) == b + mib && r.live() == 2U * mib, "a partly released arena never reuses bytes");
+    r.release(mib);
+    r.release(mib);
+    check(r.live() == 0U && r.take(mib) == a && r.held() == 64U * mib && r.slabs() == 1U, "all released: rewind, slab kept");
+    check(r.owns(a) && !r.owns(4096U + 64U * mib), "ownership covers the slab only");
+}
+
 } // namespace
 
 // No capacity owner: the first image resolves the incumbent free-memory share (or the explicit request); an owner that
@@ -222,6 +286,7 @@ int main() {
     test_weight_address_reuse();
     test_lane_admission();
     test_first_use();
+    test_slab_arena();
     if (failures != 0) return EXIT_FAILURE;
     std::puts("pack_residency_tests: PASS");
     return EXIT_SUCCESS;

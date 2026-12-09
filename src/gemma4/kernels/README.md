@@ -67,6 +67,10 @@ process per arm): q4_gate_up 512 rows variant 14 12.86 -> 11.66 ms; Nemotron Q4_
 bf16 PLE projection (10752x2560) 512 rows variant 9 5.82/5.90 -> 4.94/5.08 ms, 64 rows default 0.80/0.78 ->
 0.60/0.63 ms; 8K 545/527 -> 598/585 tok/s. A wave64 build of this file gives the same bytes but runs
 16 % slower (FP32 multiply/add take two passes in wave64 on gfx1151), so the file stays wave32.
+The same switch covers the shared decoded-weight tile of 16 outputs x 4 rows (variant 17, the wide Q6_K default):
+its step is the generated block at a 2048-byte stride (`exact_rows_vopd_16x4_s2048`) with the decoded weights in the
+LDS role and the four rows in registers, the same chain per accumulator (host test above, both strides and the
+swapped roles). Its device gate and timing are pending.
 `STRIX_G4_ROWS_TILE=0..7` forces one tile shape (same bytes);
 `STRIX_G4_PREFILL_EXACT_MANYROW=0` uses the eight-row slices. Calls of at most
 eight rows, unaligned widths and mixed gate/up formats always use the slices.

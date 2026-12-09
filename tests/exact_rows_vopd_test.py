@@ -28,6 +28,13 @@ def bits(v):
     return struct.unpack("<I", struct.pack("<f", v))[0]
 
 
+def functions(text):
+    # (name, row stride, function text) for every generated step, in file order.
+    found = re.findall(r"x\(r\) = float4 at lds \+ r \* (\d+) \(lane address\)\.\n"
+                       r"__device__ __forceinline__ void (\w+)\((.*?)\n\}\n", text, re.S)
+    return [(name, int(stride), body) for stride, name, body in found]
+
+
 def program(text):
     body = text.split('asm volatile("', 1)[1].split('"\n', 1)[0]
     return body.split("\\n\\t")
@@ -39,7 +46,7 @@ def operands(text):
     return acc, w
 
 
-def run(lines, acc_map, w_map, acc, w, x_rows):
+def run(lines, acc_map, w_map, acc, w, x_rows, stride=1024):
     reg, pending = {}, []
     for r, i in acc_map.items():
         reg[r] = acc[i]
@@ -49,8 +56,8 @@ def run(lines, acc_map, w_map, acc, w, x_rows):
         m = re.match(r"ds_load_b128 v\[(\d+):(\d+)\], %\[lds\] offset:(\d+)$", line)
         if m:
             lo, hi, off = map(int, m.groups())
-            assert hi == lo + 3 and off % 1024 == 0
-            pending.append((lo, x_rows[off // 1024]))
+            assert hi == lo + 3 and off % stride == 0 and off // stride < 16 and off < 65536
+            pending.append((lo, x_rows[off // stride]))
             continue
         m = re.match(r"s_waitcnt lgkmcnt\((\d+)\)$", line)
         if m:
@@ -97,23 +104,42 @@ def main():
     text = INC.read_text()
     generated = subprocess.run([sys.executable, str(GEN)], check=True, capture_output=True, text=True).stdout
     assert generated.replace("\r\n", "\n") == text.replace("\r\n", "\n"), "generated .inc is stale"
-    lines = program(text)
-    acc_map, w_map = operands(text)
-    assert sorted(acc_map.values()) == list(range(64)) and sorted(w_map.values()) == list(range(16))
+    fns = functions(text)
+    assert [(n, s) for n, s, _ in fns] == [("exact_rows_vopd_16x4", 1024), ("exact_rows_vopd_16x4_s2048", 2048)], fns
     rng = random.Random(1151)
     cases = 0
-    for _ in range(300):
-        acc = [sample(rng) for _ in range(64)]
-        w = [sample(rng) for _ in range(16)]
-        x_rows = [[sample(rng) for _ in range(4)] for _ in range(16)]
-        got, want = run(lines, acc_map, w_map, acc, w, x_rows), reference(acc, w, x_rows)
-        assert [bits(v) for v in got] == [bits(v) for v in want], "VOPD program differs from the reference order"
-        cases += 1
-    # The order matters: a reassociated reference must differ somewhere (the test can see order changes).
-    acc = [0.0] * 64
-    w = [1.0] * 16
-    x_rows = [[1.0, 2.0 ** 24, -(2.0 ** 24), 1.0] for _ in range(16)]
-    assert run(lines, acc_map, w_map, acc, w, x_rows)[0] == reference(acc, w, x_rows)[0] == 1.0
+    for name, stride, body in fns:
+        lines = program(body)
+        acc_map, w_map = operands(body)
+        assert sorted(acc_map.values()) == list(range(64)) and sorted(w_map.values()) == list(range(16))
+        for _ in range(300):
+            acc = [sample(rng) for _ in range(64)]
+            w = [sample(rng) for _ in range(16)]
+            x_rows = [[sample(rng) for _ in range(4)] for _ in range(16)]
+            got, want = run(lines, acc_map, w_map, acc, w, x_rows, stride), reference(acc, w, x_rows)
+            assert [bits(v) for v in got] == [bits(v) for v in want], f"{name} differs from the reference order"
+            cases += 1
+        if stride == 2048:
+            # Shared decoded-weight tile (rows_linear shared_rows_kernel<16, 4>): 16 outputs' weights in LDS, four
+            # activation rows in registers, acc[4 o + r] = RN(acc + RN(wt[o][k] * x[r][k])), k ascending: the C++
+            # chain acc[o][r] = acc[o][r] + wv.k * in[r].k of the compiler-scheduled step.
+            for _ in range(300):
+                acc = [sample(rng) for _ in range(64)]
+                x = [[sample(rng) for _ in range(4)] for _ in range(4)]
+                wt = [[sample(rng) for _ in range(4)] for _ in range(16)]
+                want = list(acc)
+                for o in range(16):
+                    for r in range(4):
+                        for k in range(4):
+                            want[4 * o + r] = f32(want[4 * o + r] + f32(wt[o][k] * x[r][k]))
+                got = run(lines, acc_map, w_map, acc, [x[r][k] for r in range(4) for k in range(4)], wt, stride)
+                assert [bits(v) for v in got] == [bits(v) for v in want], "shared-tile mapping differs"
+                cases += 1
+        # The order matters: a reassociated reference must differ somewhere (the test can see order changes).
+        acc = [0.0] * 64
+        w = [1.0] * 16
+        x_rows = [[1.0, 2.0 ** 24, -(2.0 ** 24), 1.0] for _ in range(16)]
+        assert run(lines, acc_map, w_map, acc, w, x_rows, stride)[0] == reference(acc, w, x_rows)[0] == 1.0
     print(f'{{"gate":"exact-rows-vopd-host","cases":{cases},"verdict":"EXACT"}}')
 
 

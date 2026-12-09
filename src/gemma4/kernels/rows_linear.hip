@@ -176,10 +176,14 @@ __global__ void __launch_bounds__(256) rows_linear_kernel(LinearView w, LinearVi
 // l, l + 32, ... of K and adds their 16 elements in ascending order from +0 as
 // RN(acc + RN(w * x)); wave_sum combines the 32 lane values. Same bytes as
 // rows_linear_kernel; only who decodes a weight and how often changes.
-template <WeightFormat Format, unsigned O, unsigned RW, bool HardwareHalf = false>
+// Vopd (16 outputs x 4 rows): each group step runs as the shared VOPD block (exact_rows_vopd_16x4_s2048) with the
+// decoded weights of output o at LDS lane address + o * 2048 and the four rows' float4 in registers:
+// acc[4 o + r] gets the same RN(acc + RN(w * x)) chain in the same k order.
+template <WeightFormat Format, unsigned O, unsigned RW, bool HardwareHalf = false, bool Vopd = false>
 __global__ void __launch_bounds__(256) shared_rows_kernel(LinearView w, const float* x, unsigned rows, float* out,
                                                           unsigned* failure, bool hardware_half) {
     static_assert(O % tile_waves == 0U);
+    static_assert(!Vopd || (O == 16U && RW == 4U && !HardwareHalf), "VOPD step is 16 outputs x 4 rows");
     __shared__ float4 weights[O * 4U * 32U];
     const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U;
     const unsigned first = blockIdx.y * O, row0 = (blockIdx.x * tile_waves + wave) * RW;
@@ -218,6 +222,21 @@ __global__ void __launch_bounds__(256) shared_rows_kernel(LinearView w, const fl
 #pragma unroll
                 for (unsigned r = 0; r < RW; ++r)
                     in[r] = *reinterpret_cast<const float4*>(xr[r] + c * 16U + g * 4U);
+                if constexpr (Vopd) {
+                    float xv[16];
+#pragma unroll
+                    for (unsigned r = 0; r < RW; ++r) {
+                        xv[4U * r] = in[r].x;
+                        xv[4U * r + 1U] = in[r].y;
+                        xv[4U * r + 2U] = in[r].z;
+                        xv[4U * r + 3U] = in[r].w;
+                    }
+                    // acc[o][r] is float[64] element 4 o + r: the step's accumulator layout.
+                    exact_rows_vopd_16x4_s2048(
+                        reinterpret_cast<float(&)[64]>(acc), xv,
+                        static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(&weights[g * 32U + lane])));
+                    continue;
+                }
 #pragma unroll
                 for (unsigned o = 0; o < O; ++o) {
                     const float4 wv = weights[(o * 4U + g) * 32U + lane];
@@ -286,9 +305,11 @@ int default_variant(WeightFormat format, unsigned outputs, unsigned rows) {
         return 3;
     return format == WeightFormat::q4_k && m24 ? 12 : 4;
 }
-// STRIX_G4_ROWS_VOPD (read per call; unset/1 = on, 0 = off): the 4x16x2 two-tile shape (variant 14) runs its
-// multiply-add step as the shared hand-paired VOPD block. Same bytes (rows-linear device gate, 22,247 cases, and
-// the full-model exact-ab); issue schedule only.
+// STRIX_G4_ROWS_VOPD (read per call; unset/1 = on, 0 = off): the 16-row x 4-output tiles (see launch) and the
+// 16-output x 4-row shared decoded-weight tile (variant 17, see launch_shared) run their multiply-add step as the
+// shared hand-paired VOPD block; issue schedule only. Same bytes on the 16-row tiles (rows-linear device gate,
+// 22,247 cases, and the full-model exact-ab); the shared tile has the host proof (tests/exact_rows_vopd_test.py)
+// and takes the same device gate.
 bool rows_vopd() {
     const auto* p = ::strix::levers::raw("STRIX_G4_ROWS_VOPD");
     return !p || std::string_view(p) != "0";
@@ -336,6 +357,15 @@ void launch_shared(LinearView w, const float* x, unsigned rows, float* out, Queu
         if (use_hardware_half) {
             hipLaunchKernelGGL((shared_rows_kernel<Format, O, RW, true>), grid, dim3(256), 0,
                                static_cast<hipStream_t>(q), w, x, rows, out, failure, true);
+            return;
+        }
+    }
+    // The 16-output x 4-row tile (variant 17, the wide Q6_K default) runs its step as the shared VOPD block with the
+    // decoded weights in the LDS role (2048-byte output stride): same chain per accumulator, issue schedule only.
+    if constexpr (O == 16U && RW == 4U && Format != WeightFormat::q8_0) {
+        if (rows_vopd()) {
+            hipLaunchKernelGGL((shared_rows_kernel<Format, O, RW, false, true>), grid, dim3(256), 0,
+                               static_cast<hipStream_t>(q), w, x, rows, out, failure, use_hardware_half);
             return;
         }
     }

@@ -12,9 +12,17 @@ bool qpf2k_hc_out16() {
     return strix::prefill_option_enabled(strix::PrefillOption::hc_output_wmma) && qpf2k_hc_mask() != 0U;
 }
 
+// STRIX_QPF2K_HC_OUT16_VEC8 (default on; =0 restores scalar 2-byte recompute stream loads):
+// coalesced 16-byte (8 x BF16) uint4 loads staged through the dead bs[0] LDS buffer.
+// Bit-identical to the scalar loads (same uint16_t bits, same pinned FP32 multiply order).
+bool qpf2k_hc_out16_vec8() {
+    static const bool on = strix::envcfg::flag("STRIX_QPF2K_HC_OUT16_VEC8", true);
+    return on;
+}
+
 template <typename Storage, bool Recompute = false, class G = HcwGeometry>
 __global__ __launch_bounds__(128) void qpf2k_hc_out16_kernel(HyperWideRows rows, const unsigned char* __restrict__ up,
-    const _Float16* __restrict__ low16, unsigned hidden) {
+    const _Float16* __restrict__ low16, unsigned hidden, [[maybe_unused]] bool vec8_recompute = true) {
     using H = HcwShape<G>;
     constexpr unsigned Pitch = G::stage_pitch, Band = 16U;
     __shared__ __align__(16) _Float16 bs[2][128U * Pitch];
@@ -74,20 +82,58 @@ __global__ __launch_bounds__(128) void qpf2k_hc_out16_kernel(HyperWideRows rows,
             }
         }
         if constexpr (Recompute) {
+            using Stage = ::strix::core::hc::Out16Vec8Stage;
+            static_assert(sizeof(bs[0]) >= Stage::bytes, "bs[0] LDS must hold the 32 x 144 BF16 vec8 staging tile");
             // Every stream load and inverse read is issued before the first pinned multiply. The pinned operations are
             // ordering points: loads interleaved with them were each waited for alone (one memory latency per value).
             unsigned raw[2][2][8];
             float inverse[2][8];
+            if (vec8_recompute && Stage::aligned_for_vec8(reinterpret_cast<std::uintptr_t>(rows.recompute_input),
+                                                          rows.recompute_stride, hidden)) {
+                const unsigned vec_feat0 = fb * Stage::features + Stage::load_feature0(tid);
+                uint4 loaded[Stage::iters];
 #pragma unroll
-            for (unsigned t = 0; t < 2U; ++t)
-#pragma unroll
-                for (unsigned e = 0; e < 8U; ++e) {
-                    const unsigned at = t * 16U + 2U * e + lane / 16U;
-                    inverse[t][e] = qpf2k_hc_padded_inverse(as, Pitch, at, s);
-                    const auto* input = wide_row(rows.recompute_input, rows.recompute_stride, min(row0 + at, rows.count - 1U));
-#pragma unroll
-                    for (unsigned c = 0; c < 2U; ++c) raw[t][c][e] = input[s * hidden + feature0 + c * 16U];
+                for (unsigned q = 0; q < Stage::iters; ++q) {
+                    const unsigned r_local = Stage::load_row(tid, q);
+                    const auto* input = wide_row(rows.recompute_input, rows.recompute_stride, min(row0 + r_local, rows.count - 1U));
+                    loaded[q] = *reinterpret_cast<const uint4*>(input + s * hidden + vec_feat0);
                 }
+#pragma unroll
+                for (unsigned t = 0; t < 2U; ++t)
+#pragma unroll
+                    for (unsigned e = 0; e < 8U; ++e)
+                        inverse[t][e] = qpf2k_hc_padded_inverse(as, Pitch, Stage::read_row(t, e, lane), s);
+                // All waves must finish reading bs[] from the WMMA loop before reusing bs[0] for staging.
+                __syncthreads();
+                auto* stage_u16 = reinterpret_cast<std::uint16_t*>(bs[0]);
+                const unsigned stage_feat0 = Stage::load_feature0(tid);
+#pragma unroll
+                for (unsigned q = 0; q < Stage::iters; ++q) {
+                    const unsigned r_local = Stage::load_row(tid, q);
+                    *reinterpret_cast<uint4*>(stage_u16 + r_local * Stage::pitch + stage_feat0) = loaded[q];
+                }
+                __syncthreads();
+#pragma unroll
+                for (unsigned t = 0; t < 2U; ++t)
+#pragma unroll
+                    for (unsigned e = 0; e < 8U; ++e) {
+                        const unsigned at = Stage::read_row(t, e, lane);
+#pragma unroll
+                        for (unsigned c = 0; c < 2U; ++c)
+                            raw[t][c][e] = stage_u16[at * Stage::pitch + Stage::read_feature(wave, c, lane)];
+                    }
+            } else {
+#pragma unroll
+                for (unsigned t = 0; t < 2U; ++t)
+#pragma unroll
+                    for (unsigned e = 0; e < 8U; ++e) {
+                        const unsigned at = Stage::read_row(t, e, lane);
+                        inverse[t][e] = qpf2k_hc_padded_inverse(as, Pitch, at, s);
+                        const auto* input = wide_row(rows.recompute_input, rows.recompute_stride, min(row0 + at, rows.count - 1U));
+#pragma unroll
+                        for (unsigned c = 0; c < 2U; ++c) raw[t][c][e] = input[s * hidden + feature0 + c * 16U];
+                    }
+            }
 #pragma unroll
             for (unsigned t = 0; t < 2U; ++t)
 #pragma unroll

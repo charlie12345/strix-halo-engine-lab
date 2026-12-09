@@ -45,6 +45,7 @@ struct HipHyperMixArithmeticStats {
 };
 
 class HipHcDownBank;
+class HipHcPrefillWeightBank;
 
 struct HipHyperMixLauncherConfig {
     std::uint32_t hidden_size = 0;
@@ -73,6 +74,7 @@ struct HipHyperMixLauncherConfig {
     bool fast_prefill_wmma = false;
     bool prefill_q8_bf16 = false;
     std::shared_ptr<const HipHcDownBank> prefill_down_i8;
+    std::shared_ptr<const HipHcPrefillWeightBank> prefill_weight_bank;
     HipActivationStorage activation =
         HipActivationStorage::bf16;
     // Storage of the HC streams read by this mixer when it differs from `activation` (the stored output row):
@@ -87,6 +89,12 @@ struct HipHyperMixLauncherConfig {
 
 // Called on the eager prefill owner's setup stream. Tail owners share the model's bank.
 std::shared_ptr<const HipHcDownBank> prepare_hyper_mix_down_i8(const ExecutionRuntimeResources& resources,
+    const HipHyperMixLauncherConfig& config, std::uint32_t rows);
+
+// Packs HC down weights and caches HC up weights once per model residency on the eager
+// prefill setup stream (STRIX_QPF2K_HC_WEIGHT_CACHE=0 restores per-call pack/copy).
+std::shared_ptr<const HipHcPrefillWeightBank> prepare_hyper_mix_prefill_weights(
+    const ExecutionRuntimeResources& resources,
     const HipHyperMixLauncherConfig& config, std::uint32_t rows);
 
 void register_hip_hyper_mix_kernel_variant(

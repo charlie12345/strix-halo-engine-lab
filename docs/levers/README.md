@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1992. Undocumented: 952. Unreferenced candidates: 202.
+Switches: 1994. Undocumented: 954. Unreferenced candidates: 202.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1736,6 +1736,7 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_HC_LOWBAND` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_HC_MASK` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_HC_OUT16_INVERSE_REUSE` | flag | off | exact | `docs/engine/optimization-table.md` |
+| `STRIX_QPF2K_HC_OUT16_VEC8` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_HC_OUTPUT3` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_HC_OUTPUT3_BAND` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_HC_PROJ_TILE` | integer | site | unclassified | `docs/engine/prefill/hc-normalized-recompute.md` |
@@ -1744,6 +1745,7 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_HC_UPCOPY_BASE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_HC_UPCOPY_SETUP` | flag | on | unclassified | `docs/optimizations.md` |
 | `STRIX_QPF2K_HC_VERBOSE` | text | site | diagnostic | `docs/reference/qwen-yarn-host-table.md` |
+| `STRIX_QPF2K_HC_WEIGHT_CACHE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_MOE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_MOE_DA16` | mixed | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_MOE_DA16_ISSUE` | integer | site | unclassified | `docs/optimizations.json` |

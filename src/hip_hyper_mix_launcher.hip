@@ -44,6 +44,7 @@
 #include "core/hc_geometry.hpp"
 #include "core/hc_prefill_down.hpp"
 #include "core/hc_recompute.hpp"
+#include "core/hc_weight_cache.hpp"
 #include "core/lowprec_hip/iu8_wmma.hpp"
 #include "core/hc_prefill_fold.hpp"
 #include "hip_hc_geometries.hpp"
@@ -96,6 +97,14 @@ public:
     };
     std::shared_ptr<void> allocation;
     std::vector<Entry> tensors;
+};
+
+class HipHcPrefillWeightBank {
+public:
+    std::shared_ptr<void> allocation;
+    std::vector<::strix::core::hc::WeightBankEntry> down_entries;
+    std::vector<::strix::core::hc::WeightBankEntry> up_entries;
+    bool q8_bf16 = false;
 };
 
 namespace {
@@ -6539,7 +6548,8 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
     WideHyperLowState& low_state, const std::uint64_t* low_generation,
     unsigned output3_band, bool output3_zero_low_rank_stride, unsigned low_band,
     ::strix::core::hc::DownPrefillPlan down_i8, const HipHcDownBank::Entry* bank,
-    const std::int8_t* codes, const float* deltas) {
+    const std::int8_t* codes, const float* deltas,
+    std::uint64_t down_generation = 0U, std::uint64_t up_generation = 0U) {
     using H = HcwShape<G>;
     constexpr bool kFastPath = std::is_same_v<G, HcwGeometry>;
     // The wide2 output kernel reads the transposed low values the wide2 projection writes (rows padded
@@ -6650,6 +6660,15 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
         if (wide.count > kHcwLowRows || config.hc_count != H::streams)
             throw std::invalid_argument("HC WMMA rows: row count or stream count unsupported");
         const auto scratch = hcw_scratch(wide.count);
+        const auto* weight_bank = config.prefill_weight_bank.get();
+        const _Float16* cached_down = (weight_bank && weight_bank->q8_bf16 == q8_bf16)
+            ? static_cast<const _Float16*>(::strix::core::hc::find_weight_entry(
+                weight_bank->down_entries, reinterpret_cast<std::uintptr_t>(down), down_generation))
+            : nullptr;
+        const void* cached_up = (weight_bank && qpf2k_hc_upcopy())
+            ? ::strix::core::hc::find_weight_entry(
+                weight_bank->up_entries, reinterpret_cast<std::uintptr_t>(up), up_generation)
+            : nullptr;
         if (projection_kernel == 2U) {
             const dim3 pack_grid((H::rank * H::stages + 255U) / 256U);
             const dim3 grid(H::proj_col_blocks, (wide.count + kHcwProjRows - 1U) / kHcwProjRows);
@@ -6667,22 +6686,26 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
                     std::fprintf(stderr, "hc-down-q8-a8-k32-v1 active rows=%u tile=%u last=%u\n",
                         wide.count, down_i8.tile_rows, down_i8.last_rows);
             } else if (q8_bf16) {
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(hcw_pack_down_kernel<G, Q8OperandForm::Bf16CodeScaleK32>),
-                    pack_grid, dim3(256U), 0, stream, static_cast<const unsigned char*>(down), scratch.down, scratch.overflow);
+                const _Float16* down_pack = cached_down ? cached_down : scratch.down;
+                if (!cached_down)
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(hcw_pack_down_kernel<G, Q8OperandForm::Bf16CodeScaleK32>),
+                        pack_grid, dim3(256U), 0, stream, static_cast<const unsigned char*>(down), scratch.down, scratch.overflow);
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, hcw_projection_q8_bf16_kernel<G>,
-                    grid, dim3(256U), 0, stream, wide, scratch.down, static_cast<const float*>(inject), config.hc_count, scratch.low16,
+                    grid, dim3(256U), 0, stream, wide, down_pack, static_cast<const float*>(inject), config.hc_count, scratch.low16,
                     static_cast<const unsigned char*>(down));
             } else {
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, hcw_pack_down_kernel<G>, pack_grid, dim3(256U), 0, stream,
-                    static_cast<const unsigned char*>(down), scratch.down, scratch.overflow);
+                const _Float16* down_pack = cached_down ? cached_down : scratch.down;
+                if (!cached_down)
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, hcw_pack_down_kernel<G>, pack_grid, dim3(256U), 0, stream,
+                        static_cast<const unsigned char*>(down), scratch.down, scratch.overflow);
             if (wide.normalized16) {
                 if constexpr (kFastPath)
-                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(hcw_projection_kernel<true>), grid, dim3(256U), 0, stream, wide, scratch.down,
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(hcw_projection_kernel<true>), grid, dim3(256U), 0, stream, wide, down_pack,
                         static_cast<const float*>(inject), config.hc_count, scratch.low16);
                 else fast_path_only("the FP16-row projection");
             } else if (wide.inverse) {
                 if constexpr (kFastPath)
-                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(hcw_projection_kernel<false, true>), grid, dim3(256U), 0, stream, wide, scratch.down,
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(hcw_projection_kernel<false, true>), grid, dim3(256U), 0, stream, wide, down_pack,
                         static_cast<const float*>(inject), config.hc_count, scratch.low16);
                 else fast_path_only("the norm-free projection");
             } else if ((qpf2k_hc_mask() & 8U) || qpf2k_projection) {
@@ -6697,7 +6720,7 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
                                 if constexpr (kFastPath || LowMode == 0U || LowMode == 4U) {
                                     using Tile = ::strix::core::hc::RecomputeProjectionTile<G, RT>;
                                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_hc_projection_tile_kernel<RT, LowMode, G>),
-                                        tiles, dim3(Tile::threads), 0, stream, wide, scratch.down,
+                                        tiles, dim3(Tile::threads), 0, stream, wide, down_pack,
                                         static_cast<const float*>(inject), config.hc_count, scratch.low16);
                                 } else throw std::logic_error("HC recompute: low mode not compiled for this geometry");
                             };
@@ -6717,14 +6740,14 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
                     } else if (qpf2k_projection_form == 3U) {
                         if constexpr (kFastPath)
                             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_hc_projection_kernel<2U, 0U, Recompute>), grid, dim3(256U), 0, stream,
-                                wide, scratch.down, static_cast<const float*>(inject), config.hc_count, scratch.low16);
+                                wide, down_pack, static_cast<const float*>(inject), config.hc_count, scratch.low16);
                         else fast_path_only("the v1 qpf2k projection");
                     } else {
                         const auto launch = [&]<unsigned LowMode>() {
                             // A prompt-only geometry reaches low modes 0 and 4 only (no low_t, no output v3).
                             if constexpr (kFastPath || LowMode == 0U || LowMode == 4U)
                                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_hc_projection_kernel<1U, LowMode, Recompute, G>), grid, dim3(256U), 0,
-                                    stream, wide, scratch.down, static_cast<const float*>(inject), config.hc_count, scratch.low16);
+                                    stream, wide, down_pack, static_cast<const float*>(inject), config.hc_count, scratch.low16);
                             else throw std::logic_error("HC WMMA rows: low mode not compiled for this HC geometry");
                         };
                         switch (low_mode) {
@@ -6743,7 +6766,7 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
                         check_hip(hipMemset2DAsync(wide.normalized + H::width, wide.normalized_stride, 0xff, H::rank * 4U, wide.count, stream),
                             "qpf2k HC low32 poison");
                 } else if constexpr (kFastPath) {
-                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(hcw_projection_kernel<false>), grid, dim3(256U), 0, stream, wide, scratch.down,
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(hcw_projection_kernel<false>), grid, dim3(256U), 0, stream, wide, down_pack,
                         static_cast<const float*>(inject), config.hc_count, scratch.low16);
                     const auto snap = [&] {
                         std::vector<std::vector<unsigned char>> v;
@@ -6771,7 +6794,7 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
                     qpf2k_compare(names[3], reference[n], candidate[n], wide.count);
                     std::fprintf(stderr, "qpf2k HC check call projection: rows %u all destinations equal\n", wide.count);
                 } else fast_path_only("the qpf2k projection check");
-            } else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(hcw_projection_kernel<false, false, G>), grid, dim3(256U), 0, stream, wide, scratch.down,
+            } else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(hcw_projection_kernel<false, false, G>), grid, dim3(256U), 0, stream, wide, down_pack,
                     static_cast<const float*>(inject), config.hc_count, scratch.low16);
             }
             check_hip(hipGetLastError(), "prefill HC WMMA projection launch");
@@ -6781,10 +6804,11 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
             static std::atomic<bool> witnessed{false};
             if (qpf2k_hc_out16() && !witnessed.exchange(true))
                 std::fprintf(stderr, "qpf2k HC out16 active (rows %u, FP16 low image retained)\n", wide.count);
-            // As for output3: cached byte-identical Q8 image, including copy cost.
-            const void* up16 = qpf2k_hc_upcopy() ? qpf2k_hc_up_copy(up,
-                std::uint64_t{4U} * config.hidden_size * H::up_row_bytes, wide.count, stream) : up;
+            // Residency-cached byte-identical Q8 image (zero per-call copy), or per-call copy fallback.
+            const void* up16 = cached_up ? cached_up : (qpf2k_hc_upcopy() ? qpf2k_hc_up_copy(up,
+                std::uint64_t{4U} * config.hidden_size * H::up_row_bytes, wide.count, stream) : up);
             const dim3 grid((wide.count + 31U) / 32U, config.hidden_size / 128U);
+            const bool vec8 = qpf2k_hc_out16_vec8();
             if (inverse_reuse) {
                 if constexpr (kFastPath) {
                     static std::atomic<bool> reuse_witnessed{false};
@@ -6798,9 +6822,9 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
                 } else fast_path_only("the out16 inverse reuse");
             } else if (config.activation == HipActivationStorage::bf16)
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_hc_out16_kernel<std::uint16_t, Recompute, G>), grid, dim3(128U), 0, stream,
-                    wide, static_cast<const unsigned char*>(up16), scratch.low16, config.hidden_size);
+                    wide, static_cast<const unsigned char*>(up16), scratch.low16, config.hidden_size, vec8);
             else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_hc_out16_kernel<float, Recompute, G>), grid, dim3(128U), 0, stream,
-                    wide, static_cast<const unsigned char*>(up16), scratch.low16, config.hidden_size);
+                    wide, static_cast<const unsigned char*>(up16), scratch.low16, config.hidden_size, vec8);
             check_hip(hipGetLastError(), "qpf2k HC out16 launch");
             return;
         }
@@ -6905,8 +6929,12 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
                         const dim3 grid(groups, features);
                         // Engine and fast-profile fixtures include the cached per-call copy.
                         // Ordinary seam fixtures keep their supplied buffer.
-                        const void* up3 = config.fast_prefill_wmma && qpf2k_hc_upcopy() ?
-                            qpf2k_hc_up_copy(up, std::uint64_t{kWideStreams} * config.hidden_size * (HcwGeometry::rank_blocks * 34U), wide.count, stream) : up;
+                        const void* cached_up3 = (config.fast_prefill_wmma && qpf2k_hc_upcopy() && config.prefill_weight_bank)
+                            ? ::strix::core::hc::find_weight_entry(
+                                config.prefill_weight_bank->up_entries, reinterpret_cast<std::uintptr_t>(up), up_generation)
+                            : nullptr;
+                        const void* up3 = cached_up3 ? cached_up3 : (config.fast_prefill_wmma && qpf2k_hc_upcopy() ?
+                            qpf2k_hc_up_copy(up, std::uint64_t{kWideStreams} * config.hidden_size * (HcwGeometry::rank_blocks * 34U), wide.count, stream) : up);
                         const unsigned band = output3_band_used;
                         if (wide.low_t_band && band != 16U) throw std::logic_error("qpf2k HC banded low values without output v3 band 16");
                         const auto qpf2k3 = [&] {
@@ -6990,8 +7018,12 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
                 }
                 if (output_rows_first) {
                     // STRIX_QPF2K_HC_UPCOPY_BASE (attribution): the base kernel on the cached up weight copy.
-                    const void* upb = config.fast_prefill_wmma && qpf2k_hc_upcopy_base() ?
-                        qpf2k_hc_up_copy(up, std::uint64_t{kWideStreams} * config.hidden_size * (HcwGeometry::rank_blocks * 34U), wide.count, stream) : up;
+                    const void* cached_upb = (config.fast_prefill_wmma && qpf2k_hc_upcopy_base() && config.prefill_weight_bank)
+                        ? ::strix::core::hc::find_weight_entry(
+                            config.prefill_weight_bank->up_entries, reinterpret_cast<std::uintptr_t>(up), up_generation)
+                        : nullptr;
+                    const void* upb = cached_upb ? cached_upb : (config.fast_prefill_wmma && qpf2k_hc_upcopy_base() ?
+                        qpf2k_hc_up_copy(up, std::uint64_t{kWideStreams} * config.hidden_size * (HcwGeometry::rank_blocks * 34U), wide.count, stream) : up);
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(wide2_hyper_output_kernel<Storage, R, true>), dim3(groups, features),
                         dim3(32U * kWide2OutputWaves), 0, stream, wide, upb, config.hidden_size);
                 }
@@ -7020,7 +7052,8 @@ void launch_wide_hyper_kernels(const HyperWideRows& wide, const void* down, cons
     const HipHyperMixLauncherConfig& config, unsigned projection, unsigned output, hipStream_t stream,
     unsigned band = UINT32_MAX, bool zero_stride = false, unsigned low_band = UINT32_MAX,
     std::uint64_t* low_generation = nullptr, ::strix::core::hc::DownPrefillPlan down_i8 = {},
-    const HipHcDownBank::Entry* bank = nullptr, const std::int8_t* codes = nullptr, const float* deltas = nullptr) {
+    const HipHcDownBank::Entry* bank = nullptr, const std::int8_t* codes = nullptr, const float* deltas = nullptr,
+    std::uint64_t down_generation = 0U, std::uint64_t up_generation = 0U) {
     // Shared across both template instantiations. Serialize host submissions so a
     // receipt cannot be checked concurrently with a scratch producer's launch.
     static std::mutex low_mutex;
@@ -7034,7 +7067,8 @@ void launch_wide_hyper_kernels(const HyperWideRows& wide, const void* down, cons
         const auto launch = [&]<class G>() {
             if (!wide.recompute_inverse) {
                 launch_wide_hyper_kernels_impl<false, G>(wide, down, inject, up, config, projection, output, stream,
-                    low_state, low_generation, band, zero_stride, low_band, down_i8, bank, codes, deltas);
+                    low_state, low_generation, band, zero_stride, low_band, down_i8, bank, codes, deltas,
+                    down_generation, up_generation);
                 return;
             }
             if constexpr (std::is_same_v<G, HcwGeometry>) qpf2k_hc_recompute_witness();
@@ -7046,7 +7080,8 @@ void launch_wide_hyper_kernels(const HyperWideRows& wide, const void* down, cons
                 });
             }
             launch_wide_hyper_kernels_impl<true, G>(wide, down, inject, up, config, projection, output, stream,
-                low_state, low_generation, band, zero_stride, low_band, {}, nullptr, nullptr, nullptr);
+                low_state, low_generation, band, zero_stride, low_band, {}, nullptr, nullptr, nullptr,
+                down_generation, up_generation);
         };
         if (!::strix::core::hc::with_geometry(HcPromptGeometries{}, config.hidden_size, config.hc_count, config.lowrank, launch))
             throw std::invalid_argument("HC wide rows: the HC geometry has no compiled WMMA trait");
@@ -7147,7 +7182,7 @@ bool qpf2k_hc_recompute_view(const PreparedHyperRows& prepared, HyperWideRows& w
     if (!fixed && p.norm_runtime->address % 16U) return declined("HC FP32 norm weights are not 16-byte aligned");
     const std::uint64_t stream_bytes = std::uint64_t{config.hidden_size} * config.hc_count * sizeof(std::uint16_t);
     if (!fixed && stride < stream_bytes) return declined("HC BF16 stream pitch is shorter than a row");
-    const bool mirror = core::hc::recompute_page_pitch(stride);
+    const bool mirror = core::hc::recompute_uses_mirror(stride);
     if (mirror && fixed && !fold) return false;  // Preserve the fixed-layout norm-only schedule.
     if (mirror && !fixed && !core::hc::recompute_mirror_pitch(wide.normalized_stride, stream_bytes))
         return declined("HC BF16 mirror pitch not admitted");
@@ -7292,7 +7327,8 @@ void launch_wide_hyper_rows(const PreparedHyperRows& prepared, const HyperTileRo
     // Fast prefill profile: the FP16 WMMA kernels (2, 2).
     launch_wide_hyper_kernels(rows, reinterpret_cast<const void*>(p.down_runtime->address), inject,
         reinterpret_cast<const void*>(p.up_runtime->address), config, config.fast_prefill_wmma ? 2U : wide_projection_kernel(),
-        output, hip_execution_stream(), UINT32_MAX, false, UINT32_MAX, nullptr, down.plan, down.bank, down.codes, down.deltas);
+        output, hip_execution_stream(), UINT32_MAX, false, UINT32_MAX, nullptr, down.plan, down.bank, down.codes, down.deltas,
+        p.down_runtime->allocation_generation, p.up_runtime->allocation_generation);
     if (norm && config.arithmetic_stats) {
         config.arithmetic_stats->materialized_norm_submissions.fetch_add(tiles, std::memory_order_relaxed);
         config.arithmetic_stats->splitk_f32_submissions.fetch_add(tiles, std::memory_order_relaxed);
@@ -7419,6 +7455,128 @@ std::shared_ptr<const HipHcDownBank> prepare_hyper_mix_down_i8(const ExecutionRu
             sources.size(), static_cast<unsigned long long>(bytes), ms);
         ready = std::move(bank);
         cache.push_back({resources.model_weights, device, ready});
+    });
+    return ready;
+}
+
+std::shared_ptr<const HipHcPrefillWeightBank> prepare_hyper_mix_prefill_weights(
+    const ExecutionRuntimeResources& resources,
+    const HipHyperMixLauncherConfig& config, std::uint32_t rows) {
+    namespace hc = ::strix::core::hc;
+    static const bool cache_enabled = strix::envcfg::flag("STRIX_QPF2K_HC_WEIGHT_CACHE", true);
+    if (!cache_enabled || qpf2k::suppressed(qpf2k::Item::hc) || !config.fast_prefill_wmma || rows < 16U ||
+        !resources.model_weights || !resources.tensor_access || !resources.model_manifest ||
+        !hc_prompt_wmma_geometry(config.hidden_size, config.hc_count, config.lowrank))
+        return {};
+    const bool q8_bf16 = config.prefill_q8_bf16;
+    const bool cache_up = qpf2k_hc_upcopy();
+    const int device = hip_prefill_device();
+    struct Cached {
+        const ModelRuntimeBinding* weights;
+        int device;
+        bool q8_bf16;
+        bool cache_up;
+        std::weak_ptr<const HipHcPrefillWeightBank> bank;
+    };
+    static std::mutex mutex;
+    static std::vector<Cached> cache;
+    const std::lock_guard lock(mutex);
+    std::erase_if(cache, [](const auto& entry) { return entry.bank.expired(); });
+    const auto hit = std::find_if(cache.begin(), cache.end(), [&](const auto& entry) {
+        return entry.device == device && entry.weights == resources.model_weights &&
+            entry.q8_bf16 == q8_bf16 && entry.cache_up == cache_up;
+    });
+    if (hit != cache.end()) {
+        if (auto existing = hit->bank.lock()) return existing;
+    }
+    const auto stream = hip_execution_stream();
+    std::shared_ptr<const HipHcPrefillWeightBank> ready;
+    hc::with_geometry(HcPromptGeometries{}, config.hidden_size, config.hc_count, config.lowrank, [&]<class G>() {
+        using H = HcwShape<G>;
+        using Layout = hc::PrefillWeightPackLayout<G>;
+        std::set<std::uint32_t> seen_down, seen_up;
+        std::vector<const RuntimeTensorBinding*> down_sources, up_sources;
+        for (const auto& access : resources.tensor_access->accesses) {
+            if ((access.op != SerialOp::attn_hyper_mix && access.op != SerialOp::mlp_hyper_mix &&
+                 access.op != SerialOp::final_hyper_mix) || access.tensor_indices.size() != 1U)
+                continue;
+            const auto index = access.tensor_indices.front();
+            const auto& source = resources.model_manifest->tensors.at(index);
+            const auto* binding = find_runtime_tensor_binding(*resources.model_weights, index);
+            if (!binding || binding->bytes < source.byte_size || !binding->address ||
+                !binding->allocation_generation || !runtime_tensor_gpu_visible(binding->storage))
+                continue;
+            if (access.binding_slot == 1U && seen_down.insert(index).second &&
+                source.ggml_type == 8U && source.dimensions.size() == 2U &&
+                source.dimensions[0] == G::width && source.dimensions[1] == G::rank &&
+                source.byte_size == Layout::down_raw_bytes) {
+                down_sources.push_back(binding);
+            } else if (cache_up && access.binding_slot == 2U && seen_up.insert(index).second &&
+                source.ggml_type == 8U && source.dimensions.size() == 2U &&
+                source.dimensions[0] == G::rank && source.dimensions[1] == G::width &&
+                source.byte_size == Layout::up_raw_bytes &&
+                binding->address % 16U == 0U && Layout::up_raw_bytes % 16U == 0U) {
+                up_sources.push_back(binding);
+            }
+        }
+        if (down_sources.empty() && up_sources.empty()) return;
+        const std::uint64_t payload_bytes = Layout::slab_bytes(down_sources.size(), up_sources.size());
+        if (!hc::weight_cache_fits(payload_bytes)) {
+            strix::profile::record_decline({"STRIX_QPF2K_HC_WEIGHT_CACHE", "1", "0", strix::profile::DeclineOrigin::memory, {},
+                                            "HC prefill weight cache of " + std::to_string(payload_bytes) + " bytes exceeds cap"},
+                                           std::cerr);
+            return;
+        }
+        const std::uint64_t total_bytes = payload_bytes + 256U;
+        const auto start = std::chrono::steady_clock::now();
+        void* allocation = nullptr;
+        const auto status = hipMalloc(&allocation, total_bytes);
+        if (status == hipErrorOutOfMemory) {
+            strix::profile::record_decline({"STRIX_QPF2K_HC_WEIGHT_CACHE", "1", "0", strix::profile::DeclineOrigin::memory, {},
+                                            "HC prefill weight cache allocation of " + std::to_string(total_bytes) + " bytes failed"},
+                                           std::cerr);
+            return;
+        }
+        check_hip(status, "allocate HC prefill weight cache");
+        auto bank = std::make_shared<HipHcPrefillWeightBank>();
+        bank->allocation = std::shared_ptr<void>(allocation, [](void* memory) { (void)hipFree(memory); });
+        bank->q8_bf16 = q8_bf16;
+        bank->down_entries.reserve(down_sources.size());
+        bank->up_entries.reserve(up_sources.size());
+        auto* cursor = static_cast<unsigned char*>(allocation);
+        auto* overflow = reinterpret_cast<unsigned*>(cursor + payload_bytes);
+        check_hip(hipMemsetAsync(overflow, 0, 256U, stream), "zero HC prefill weight cache overflow");
+        const dim3 pack_grid((H::rank * H::stages + 255U) / 256U);
+        for (const auto* binding : down_sources) {
+            auto* dst = reinterpret_cast<_Float16*>(cursor);
+            const auto* raw = reinterpret_cast<const unsigned char*>(binding->address);
+            if (q8_bf16)
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(hcw_pack_down_kernel<G, Q8OperandForm::Bf16CodeScaleK32>),
+                    pack_grid, dim3(256U), 0, stream, raw, dst, overflow);
+            else
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, hcw_pack_down_kernel<G>, pack_grid, dim3(256U), 0, stream,
+                    raw, dst, overflow);
+            check_hip(hipGetLastError(), "pack HC prefill down weight cache");
+            bank->down_entries.push_back({binding->address, binding->allocation_generation, dst});
+            cursor += Layout::down_slot_bytes;
+        }
+        const std::uint64_t up_vecs = Layout::up_raw_bytes / 16U;
+        const dim3 copy_grid(static_cast<unsigned>((up_vecs + 255U) / 256U));
+        for (const auto* binding : up_sources) {
+            auto* dst = reinterpret_cast<uint4*>(cursor);
+            const auto* raw = reinterpret_cast<const uint4*>(binding->address);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, qpf2k_hc_up_copy_kernel, copy_grid, dim3(256U), 0, stream,
+                raw, dst, up_vecs);
+            check_hip(hipGetLastError(), "copy HC prefill up weight cache");
+            bank->up_entries.push_back({binding->address, binding->allocation_generation, dst});
+            cursor += Layout::up_slot_bytes;
+        }
+        check_hip(hipStreamSynchronize(stream), "finish HC prefill weight cache");
+        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        std::fprintf(stderr, "qpf2k HC weight cache: down=%zu up=%zu bytes=%llu setup_ms=%.3f\n",
+            down_sources.size(), up_sources.size(), static_cast<unsigned long long>(total_bytes), ms);
+        ready = std::move(bank);
+        cache.push_back({resources.model_weights, device, q8_bf16, cache_up, ready});
     });
     return ready;
 }

@@ -2032,7 +2032,8 @@ template <class Site> LaneWeights lane_weights(const Site& site, hipStream_t str
     if (resident.has_stale(epoch) && eager()) {
         if (hipDeviceSynchronize() != hipSuccess) throw std::runtime_error("q8_rows: lane resident release");
         for (const auto& e : resident.take_stale(epoch, budget)) {
-            if (arena.owns(reinterpret_cast<std::uintptr_t>(e.base))) arena.release(e.bytes);
+            const auto address = reinterpret_cast<std::uintptr_t>(e.base);
+            if (arena.owns(address)) arena.release(address, e.bytes);
             else if (hipFree(e.base) != hipSuccess) throw std::runtime_error("q8_rows: lane resident release");
         }
     }
@@ -2068,7 +2069,7 @@ template <class Site> LaneWeights lane_weights(const Site& site, hipStream_t str
                 base = reinterpret_cast<void*>(at);
                 resident.add(key, base, image_bytes, epoch);
             } else {
-                arena.release(image_bytes);
+                arena.release(at, image_bytes);
             }
         }
     }

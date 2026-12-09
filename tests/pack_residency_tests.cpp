@@ -203,7 +203,8 @@ struct Placement {
                 at = arena.take(bytes);
             }
         }
-        if (at == 0U || !budget.admit(bytes)) { ++scratch; return 0U; }
+        if (at == 0U) { ++scratch; return 0U; }
+        if (!budget.admit(bytes)) { arena.release(at, bytes); ++scratch; return 0U; }
         return at;
     }
 };
@@ -237,16 +238,42 @@ void test_slab_arena() {
     check(big.slab_for(10U * mib, 20U * mib) == 20U * mib, "a slab is capped by the unheld budget");
     big.add(1U << 20U, 20U * mib);
     check(big.slab_for(1U, 20U * mib) == 0U && big.take(21U * mib) == 0U, "no room and no budget: scratch path");
-    // Release: no reuse while any image is live (queued readers), every slab rewinds once nothing is live.
+    // Release: a released range is reused at once (first fit), neighbours merge, a range at the top lowers the top,
+    // and every slab rewinds once nothing is live.
     PackSlabArena r;
     r.add(4096U, 64U * mib);
-    const auto a = r.take(mib), b = r.take(mib);
-    r.release(mib);
-    check(r.take(mib) == b + mib && r.live() == 2U * mib, "a partly released arena never reuses bytes");
-    r.release(mib);
-    r.release(mib);
+    const auto a = r.take(mib), b = r.take(mib), c = r.take(mib);
+    r.release(a, mib);
+    check(r.take(mib) == a && r.live() == 3U * mib, "a partly released arena reuses the released range");
+    r.release(a, mib);
+    r.release(b, mib);
+    check(r.take(2U * mib) == a, "adjacent released ranges merge");
+    r.release(a, 2U * mib);
+    r.release(c, mib);
     check(r.live() == 0U && r.take(mib) == a && r.held() == 64U * mib && r.slabs() == 1U, "all released: rewind, slab kept");
+    const auto d = r.take(mib);
+    r.release(d, mib);
+    check(r.take(mib) == d, "a release at the top lowers the top");
     check(r.owns(a) && !r.owns(4096U + 64U * mib), "ownership covers the slab only");
+    // Partial retire with a full budget (one 64 MiB slab, budget == held): retiring image A while B stays live returns
+    // A's bytes with its budget, so the next image of A's size is resident again instead of taking scratch.
+    Placement full;
+    full.budget.resolve_capacity(64U * mib * 16U, 64U * mib * 16U, 0U, PackResidencyBudget::kAuto);
+    check(full.budget.budget() == 64U * mib, "grant = one slab");
+    const std::uint64_t half = 32U * mib;
+    const auto ia = full.place(half), ib = full.place(half);
+    check(ia != 0U && ib != 0U && full.allocations == 1U && full.arena.held() == full.budget.budget(), "slab full");
+    check(full.place(half) == 0U && full.scratch == 1U, "a full budget takes scratch");
+    full.budget.release(half);
+    full.arena.release(ia, half);
+    check(full.budget.can_admit(half) && full.arena.slab_for(half, full.budget.budget()) == 0U, "no new slab may open");
+    check(full.place(half) == ia && full.allocations == 1U && full.scratch == 1U, "the retired range is resident again");
+    // A take whose budget admit fails gives its range back: the top rewinds.
+    PackSlabArena failed;
+    failed.add(4096U, 64U * mib);
+    const auto keep = failed.take(mib), lost = failed.take(mib);
+    failed.release(lost, mib);
+    check(failed.take(mib) == lost && keep == 4096U, "a failed admit returns its range");
 }
 
 } // namespace

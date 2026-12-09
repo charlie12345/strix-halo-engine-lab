@@ -5,13 +5,20 @@
 #include "core/iu4r.hpp"
 #include "core/iu4_rows_plan.hpp"
 #include "strix/hc_split_geometry.hpp"
+#include "strix/mapped_model_file.hpp"
 #include "strix/model_manifest.hpp"
 #include "strix/onfly_i4.hpp"
 #include "strix/q6p_registry.hpp"
 #include "strix/weight/host_lowbit.hpp"
+#include "strix/weight/host_q8.hpp"
 
 #include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace strix {
@@ -40,6 +47,19 @@ inline std::optional<q6p::iu4::Layout> qwen_decode_q4_layout(const ManifestTenso
 // The Q8_0 LM head a TURBO head_q4 copy replaces (the q4_g64 head the decode Q4 pack also carries).
 inline bool qwen_decode_q4_head(const ManifestTensor& t) {
     return t.name == "output.weight" && qwen_decode_q4_layout(t) == q6p::iu4::Layout::q4_g64;
+}
+// The q4_g64 code of a Q8_0 head (TURBO head_q4). The Q8_0 bytes are read from the immutable model file, never through
+// the runtime binding address: a served binding can be a device alias or a copy arena that a host copy cannot classify.
+inline std::vector<std::uint8_t> qwen_head_q4_from_file(const MappedModelFile& mapped, const ManifestTensor& t) {
+    if (t.dimensions.size() < 2U) throw std::invalid_argument("head Q4 source of " + t.name + " is not a matrix");
+    const auto k = t.dimensions[0], n = t.dimensions[1];
+    std::vector<std::byte> source(static_cast<std::size_t>(t.byte_size));
+    mapped.read_at(t.absolute_offset, source);
+    std::vector<std::uint8_t> encoded(static_cast<std::size_t>(weight::Q4G64Storage::row_bytes(k) * n));
+    if (const auto status = weight::transcode_q8_0_lowbit(source, n, k, weight::kQ4G64WeightStorage,
+            std::as_writable_bytes(std::span(encoded))); !status)
+        throw std::invalid_argument("head Q4 transcode of " + t.name + ": " + status.detail);
+    return encoded;
 }
 inline bool qwen_head_h256_a8_candidate(const ManifestTensor& t, const onfly_i4::Resolved& r) {
     return r.rotated_a8 && r.converted() && qwen_decode_q4_head(t) && core::iu4r::admits(t.dimensions[0]) &&

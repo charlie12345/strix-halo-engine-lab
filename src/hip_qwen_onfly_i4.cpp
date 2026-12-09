@@ -102,7 +102,7 @@ QwenDecodeQ4Plan plan_qwen_decode_q4(const ModelManifest& manifest, const onfly_
 using lowbit_iu4::open_converted_pack;
 std::shared_ptr<const HipQwenOnflyI4> load_hip_qwen_onfly_i4(const ModelManifest& manifest, const ModelRuntimeBinding& binding,
     const onfly_i4::Resolved& resolved, const std::string& model_path, const lowbit_iu4::ConvertedPack* decode_q4,
-    const std::string& decode_q4_tap, bool head_q4) {
+    const std::string& decode_q4_tap, bool head_q4, const MappedModelFile* mapped) {
     auto owner = std::make_shared<HipQwenOnflyI4>(resolved);
     if (!resolved.active() && !decode_q4 && decode_q4_tap.empty() && !head_q4) return owner;
     if (binding.tensors.size() != manifest.tensors.size() || binding.manifest_layout_identity != manifest.layout_identity)
@@ -172,13 +172,8 @@ std::shared_ptr<const HipQwenOnflyI4> load_hip_qwen_onfly_i4(const ModelManifest
         if (head) {
             if (q6p::iu4::find(original, q6p::iu4::Layout::q4_g64)) { ++owner->skipped; continue; }
             const auto head_begin = std::chrono::steady_clock::now();
-            std::vector<std::uint8_t> source(t.byte_size);
-            hip_check(hipMemcpy(source.data(), original, t.byte_size, hipMemcpyDefault), "head Q4 source read");
-            std::vector<std::uint8_t> encoded(weight::Q4G64Storage::row_bytes(k) * n);
-            if (const auto status = weight::transcode_q8_0_lowbit(std::as_bytes(std::span(source)), n, k,
-                    weight::kQ4G64WeightStorage, std::as_writable_bytes(std::span(encoded))); !status)
-                throw std::invalid_argument("head Q4 transcode of " + t.name + ": " + status.detail);
-            source = {};
+            if (!mapped) throw std::invalid_argument("head Q4 requires the host model mapping");
+            const auto encoded = qwen_head_q4_from_file(*mapped, t);
             void* device = nullptr;
             hip_check(hipMalloc(&device, encoded.size()), "head Q4 allocation");
             const std::shared_ptr<void> backing = lowbit_iu4::device_copy_backing(device, allocation_device);

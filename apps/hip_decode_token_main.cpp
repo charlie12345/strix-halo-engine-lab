@@ -3081,7 +3081,7 @@ static int run_decode_entry(
                 "decode Q4 copies exceed available UMA/GTT");
     }
     const auto onfly_i4_owner = strix::load_hip_qwen_onfly_i4(manifest, model_residency.binding(), options.turbo,
-        options.model_path, decode_q4_pack.get(), options.qwen_decode_q4_tap, options.qwen_head_q4);
+        options.model_path, decode_q4_pack.get(), options.qwen_decode_q4_tap, options.qwen_head_q4, &mapped);
     const auto h256_projection_receipt = [&] {
         if (!options.turbo.rotated_a8) return std::string{};
         const auto head = strix::q6p::iu4::h256_a8_head_launches.load(std::memory_order_relaxed);

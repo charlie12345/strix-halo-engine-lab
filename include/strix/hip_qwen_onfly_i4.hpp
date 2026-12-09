@@ -48,7 +48,9 @@ public:
     [[nodiscard]] std::string receipt_json() const;
 };
 // model_path: the GGUF file the binding maps (needed by a converted pack: checkpoint identity and source index).
+// mapped: the host mapping of that file; head_q4 reads its Q8_0 source there (required when head_q4 is set).
 [[nodiscard]] std::shared_ptr<const HipQwenOnflyI4> load_hip_qwen_onfly_i4(
     const ModelManifest&, const ModelRuntimeBinding&, const onfly_i4::Resolved&, const std::string& model_path = {},
-    const lowbit_iu4::ConvertedPack* decode_q4 = nullptr, const std::string& decode_q4_tap = {}, bool head_q4 = false);
+    const lowbit_iu4::ConvertedPack* decode_q4 = nullptr, const std::string& decode_q4_tap = {}, bool head_q4 = false,
+    const MappedModelFile* mapped = nullptr);
 } // namespace strix

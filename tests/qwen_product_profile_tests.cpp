@@ -108,9 +108,10 @@ void product() {
             const bool provisional = profile == pr::Name::fast;
             // Fast applies the runnable GDN chunk row as provisional, with or without permission.
             const bool gdn = provisional;
-            check(exported.size() == (provisional ? (gdn ? 6U : 4U) : 2U),
-                "provisional runnable rows and provenance export without permission (EXACT and quality export the HC output WMMA off value)");
+            check(exported.size() == (provisional ? (gdn ? 6U : 4U) : 3U),
+                "provisional runnable rows and provenance export without permission (EXACT and quality export the HC output WMMA and prompt packet off values)");
             check(provisional || exported.at("STRIX_PREFILL_HC_OUTPUT_WMMA") == "0", "EXACT switches the HC output WMMA off");
+            check(provisional || exported.at("STRIX_PREFILL_PROMPT_PACKET") == "0", "EXACT switches the prompt packet off");
             if (gdn) check(exported.at("STRIX_QPF2K_GDN_FP16_CHUNK") == "1" &&
                 exported.at("STRIX_QWEN_PROFILE_OWNED_gdn_fp16_chunk") == "fast:provisional:1", "fast applies the GDN chunk row without permission");
             if (provisional) {

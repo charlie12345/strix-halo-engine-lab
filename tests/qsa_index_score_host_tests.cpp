@@ -105,7 +105,7 @@ int main() try {
         return std::string_view(key) == "STRIX_PREFILL_INDEX_SCORE_WMMA" ? "1" : nullptr;
     };
     require(resolve_prefill_options(empty) == kPrefillOptionsReady && !(kPrefillOptionsReady & score), "default mask changed");
-    require(resolve_prefill_options(optin) == (1U | score), "opt-in missing");
+    require(resolve_prefill_options(optin) == (kPrefillOptionsReady | score), "opt-in missing");
     require(resolve_prefill_options(optin, false, score) == kPrefillOptionsReady && resolve_prefill_options(optin, true) == 0U, "OFF precedence");
     require(parse_prefill_option_list("index_score_wmma") == score, "named OFF switch");
     require(prefill_identity_name(1U | score) == "fp16-v1+hcout16+idxscore16", "score tag");

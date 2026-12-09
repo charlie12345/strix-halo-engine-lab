@@ -11,9 +11,10 @@
 // the same units in the same order whatever the scheduler runs between two pieces, so the slot's state and the first
 // id equal the whole call's (the EXACT contract of the bounded slices, CohortDecoder::piece_rows).
 // Calls the task cannot express keep the whole call: a whole prompt (first and final), a piece whose end the
-// scheduler reads as a checkpoint (CohortPrefillScope::checkpoint), and a continuation after a restored or checkpointed
-// prefix (no open task): its pieces are held and handed to prefill_slot_first as ONE call at the final piece, which
-// is the call the unbounded schedule makes.
+// scheduler reads as a checkpoint (CohortPrefillScope::checkpoint), the pieces before a checkpoint the scheduler
+// announces ahead (checkpoint_ahead: held and handed as ONE call at the checkpoint), and a continuation after a
+// restored or checkpointed prefix (no open task): its pieces are held and handed to prefill_slot_first as ONE call at
+// the final piece, which is the call the unbounded schedule makes.
 #include <concepts>
 #include <cstdint>
 #include <cstring>
@@ -57,7 +58,7 @@ public:
         const bool whole = l.held.empty() && scope.final;
         if (whole) return d.prefill_slot_first(lane, tokens, first);
         // a fresh prompt planned on the whole prompt: open its task and step it
-        if (first && !scope.checkpoint && !scope.prompt.empty() && scope.prompt.size() >= tokens.size() &&
+        if (first && !scope.checkpoint && !scope.checkpoint_ahead && !scope.prompt.empty() && scope.prompt.size() >= tokens.size() &&
             std::memcmp(scope.prompt.data(), tokens.data(), tokens.size_bytes()) == 0) {
             l.prompt.assign(scope.prompt.begin(), scope.prompt.end());
             d.prefill_slot_begin(lane, std::span<const std::uint32_t>(l.prompt));
@@ -118,7 +119,14 @@ private:
             throw std::logic_error("stepped prompts: a piece outside the lane's prompt");
         if (scope.final != (end == l.prompt.size()))
             throw std::logic_error("stepped prompts: the final piece must end the lane's prompt");
-        if (scope.checkpoint) throw std::logic_error("stepped prompts: a checkpoint inside an open prompt task");
+        if (scope.checkpoint) {
+            // A checkpoint the scheduler did not announce when the task opened: the task's units may run past `end`,
+            // so the state there is not the one to hand over. Drop the task and make the unbounded schedule's call
+            // for this prefix, one whole call ending at the checkpoint (same bits; the stepped rows run again).
+            std::vector<std::uint32_t> prefix(l.prompt.begin(), l.prompt.begin() + static_cast<std::ptrdiff_t>(end));
+            drop(d, lane, l);
+            return d.prefill_slot_first(lane, std::span<const std::uint32_t>(prefix), true);
+        }
         l.read = end;
         if (!l.done) {
             ++stepped_calls_;

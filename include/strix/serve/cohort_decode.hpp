@@ -149,6 +149,9 @@ struct CohortPrefillScope {
     // The decoder reads the lane's state at this piece's end (a burst prefix checkpoint, CohortConfig::burst_prefix_rows):
     // the backend must hold the slot's state there when the call returns (a stepped task cannot stop open).
     bool checkpoint = false;
+    // A later piece of this prompt is such a checkpoint (the boundary lies beyond this piece's end). A backend that
+    // would open one whole-prompt task on this piece keeps the unbounded schedule's calls up to the checkpoint instead.
+    bool checkpoint_ahead = false;
 };
 
 [[nodiscard]] bool unified_token_budget_enabled(bool enabled_by_default = true);

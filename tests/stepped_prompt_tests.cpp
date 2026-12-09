@@ -180,12 +180,48 @@ void test_whole_calls_kept() {
     check(id && *id == id_of(p) && d.state[0] == p, "continuation: id == the unbounded schedule's");
 }
 
+// A burst-prefix checkpoint beyond the first bounded piece (the producer cuts [0, 40) then [40, 64) ending at the
+// checkpoint). Announced (checkpoint_ahead on the earlier piece): no task opens, the pieces are held and handed as the
+// unbounded schedule's one call ending at the checkpoint. Unannounced: the open task is dropped and the same one call
+// is made instead of throwing. Either way the slot holds exactly the prefix at the checkpoint, and the continuation is
+// the unbounded schedule's whole call.
+void test_checkpoint_after_first_piece() {
+    const Rows p = prompt_of(160U, 6U);
+    const auto piece = [&](std::uint64_t at, std::uint64_t n) { return std::span<const std::uint32_t>(p).subspan(at, n); };
+    for (const bool announced : {true, false}) {
+        const std::string arm = announced ? "announced: " : "unannounced: ";
+        FakeDecoder d(1, 16U);
+        SteppedPrompts sp;
+        sp.resize(1);
+        CohortPrefillScope ahead = scope_of(p, false);
+        ahead.checkpoint_ahead = announced;
+        bool threw = false;
+        try {
+            check(!sp.call(d, 0U, piece(0U, 40U), true, ahead), arm + "no id on the first piece");
+            (void)sp.call(d, 0U, piece(40U, 24U), false, scope_of(p, false, true));
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        check(!threw, arm + "a checkpoint after the first piece does not throw");
+        check(d.begins == (announced ? 0U : 1U), arm + "a task opens only when the checkpoint was not announced");
+        check(d.cancels == (announced ? 0U : 1U), arm + "an unannounced checkpoint drops the open task");
+        check(!d.open, arm + "no task stays open at the checkpoint");
+        check(!d.whole_args.empty() && d.whole_args.back() == Rows(p.begin(), p.begin() + 64),
+              arm + "one whole call ending at the checkpoint");
+        check(d.state[0] == Rows(p.begin(), p.begin() + 64), arm + "the slot holds exactly the prefix at the checkpoint");
+        const auto id = sp.call(d, 0U, piece(64U, 96U), false, scope_of(p, true));
+        check(id && *id == id_of(p) && d.state[0] == p, arm + "continuation id == the unbounded schedule's");
+        check(!sp.any_open(), arm + "nothing held or open after the final piece");
+    }
+}
+
 }  // namespace
 
 int main() {
     test_pieces_equal_whole();
     test_settle_and_release();
     test_whole_calls_kept();
+    test_checkpoint_after_first_piece();
     if (failures != 0) {
         std::fprintf(stderr, "stepped prompt tests: %d failure(s)\n", failures);
         return EXIT_FAILURE;

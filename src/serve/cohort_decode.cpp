@@ -3786,7 +3786,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                                                             .final = prompt_rows == l.prompt_left(),
                                                             .prompt = l.request.prompt,
                                                             .checkpoint = l.share_at != 0U && !l.share_done &&
-                                                                l.prompt_read + prompt_rows == l.share_at});
+                                                                l.prompt_read + prompt_rows == l.share_at,
+                                                            .checkpoint_ahead = l.share_at != 0U && !l.share_done &&
+                                                                l.prompt_read + prompt_rows < l.share_at});
             } catch (const std::exception& ex) {
                 const std::uint32_t one[1] = {plan.prompt.front().lane};
                 if (dynamic_cast<const std::logic_error*>(&ex) != nullptr) {

@@ -1894,6 +1894,7 @@
 {"STRIX_SERVE_TURBO_WIDE_PIPELINE", "text", "site", "profile", "docs/models/inkling2-mini/README.md"},
 {"STRIX_SERVE_UNIFIED_TOKEN_BUDGET", "flag", "on", "unclassified", ""},
 {"STRIX_SERVE_UNIFORM_VERIFY_WINDOWS", "number", "site", "unclassified", ""},
+{"STRIX_SERVE_WARM_PROMPT_ROWS", "text", "site", "unclassified", ""},
 {"STRIX_SERVE_WIDE_ARBITER", "flag", "site", "unclassified", "docs/engine/serving/serving.md"},
 {"STRIX_SERVE_WIDE_ARBITER_PROBE", "number", "site", "diagnostic", "docs/engine/serving/serving.md"},
 {"STRIX_SERVE_WIDE_COHORT", "flag", "on", "unclassified", "docs/models/inkling2-mini/README.md"},

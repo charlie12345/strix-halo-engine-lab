@@ -2156,6 +2156,8 @@ struct HipKnownPrefixWindow::Impl {
         KnownWindowExecutionHooks hooks;
         std::unique_ptr<KnownWindowRun> run;
         bool begun = false, launched = false;
+        // Round plan of the GDN accepted-prefix control (STRIX_COHORT_GDN_REPLAY_PLAN): one host snapshot per round.
+        std::optional<GdnRowSpanControl> gdn_replay{};
     };
     static bool cohort_shared_mode(KnownWindowStepMode mode) noexcept {
         return mode == KnownWindowStepMode::routed_expert_union || mode == KnownWindowStepMode::hyper_mix_rows ||
@@ -2417,7 +2419,9 @@ struct HipKnownPrefixWindow::Impl {
         switch (window.mode[i]) {
         case KnownWindowStepMode::gdn_deferred_rows: {
             std::vector<HipGdnRowSpanCohortSegment> segments;
-            for (const auto& m : members) segments.push_back({m.run->step_rows(i), &m.impl->gdn_row_span_config});
+            segments.reserve(members.size());
+            for (const auto& m : members)
+                segments.push_back({m.run->step_rows(i), &m.impl->gdn_row_span_config, m.gdn_replay ? &*m.gdn_replay : nullptr});
             gdn_row_span_cohort_rows_launch(segments);
             for (const auto& m : members) m.impl->remember_gdn_layer(m.run->step_rows(i)[0]);
             break;
@@ -2692,8 +2696,14 @@ struct HipKnownPrefixWindow::Impl {
                 const auto row_limit = tiled_wide ? kCohortOperatorMaxRows : cohort_width_limits(tile.members.size()).joint_rows;
                 tile.union_order = cohort_round_union(tile.members, tile.end_chunk - tile.first_chunk, row_limit);
             }
+            // The previous keep decision is final here: every GDN layer of the round reads the same slot and prefix length,
+            // so plan it once per round (host snapshot passed by value) instead of once per layer on the device.
+            static const bool replay_plan_enabled = strix::envcfg::flag("STRIX_COHORT_GDN_REPLAY_PLAN", false);
+            const bool replay_plan = replay_plan_enabled && !known_window_cohort_feature_off("gdnreplay");
             for (auto& chunk : chunks) for (auto& m : chunk.members) {
                 auto& self = *m.impl;
+                m.gdn_replay.reset();
+                if (self.gdn_deferred) m.gdn_replay = recur::plan_gdn_round_control(replay_plan, *self.gdn_control());
                 self.validate_metadata();
                 m.observed = &self.prepared_capture(m.capture);
                 m.capture->begin(&self, *m.session, m.tokens);

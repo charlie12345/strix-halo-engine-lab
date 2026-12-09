@@ -170,6 +170,9 @@ struct GdnRowSpanCohortSegment {
     GdnRowSpanLayer layer;
     std::span<const GdnRowSpanRow> rows;
     const GdnRowSpanControl* control = nullptr;
+    // Optional host snapshot of the same control word, owned by this round until enqueue returns. When set the
+    // segmented prepare and recurrence take it by value and never read the mapped word (the commit still uses `control`).
+    const GdnRowSpanControl* replay = nullptr;
 };
 void gdn_row_span_cohort_enqueue(std::span<const GdnRowSpanCohortSegment> segments, const HipGdnLauncherConfig& config,
     void* stream);
@@ -181,6 +184,7 @@ void gdn_row_span_cohort_enqueue(std::span<const GdnRowSpanCohortSegment> segmen
 struct HipGdnRowSpanCohortSegment {
     std::span<const ExecutionDispatchContext> rows;
     const HipGdnRowSpanConfig* config = nullptr;
+    const GdnRowSpanControl* replay = nullptr;
 };
 void gdn_row_span_cohort_rows_preflight(std::span<const HipGdnRowSpanCohortSegment> segments);
 void gdn_row_span_cohort_rows_launch(std::span<const HipGdnRowSpanCohortSegment> segments);

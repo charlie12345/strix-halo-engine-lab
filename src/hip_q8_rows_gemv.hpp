@@ -1935,8 +1935,8 @@ template <class Site> void launch_dense_a8_quantized(const Site& site, const Den
 // Lane-output prompt kernel (project_wide_rows_lane_kernel): STRIX_Q8_ROWS_LANE=0 keeps the VOPD
 // kernels above. Its repacked weights are keyed by the weight pointers and shape (the image depends on
 // nothing else): an engine's weights never change. Images stay resident under one process budget
-// (strix/core/pack_residency.hpp: capacity grant or first-use free memory / 16; STRIX_Q8_ROWS_LANE_RESIDENT_MIB
-// requests a cap, 0 = off), so a decode round, which visits every layer once, repacks nothing after its first
+// (strix/core/pack_residency.hpp: capacity grant; STRIX_Q8_ROWS_LANE_RESIDENT_MIB requests a cap, 0 = off),
+// so a decode round, which visits every layer once, repacks nothing after its first
 // use; images past the budget use two scratch slots per site type, where a prefill block runs a site's
 // launches of one layer back to back (one repack per (layer, block)). Code that rewrites weight bytes in
 // place (the projection probes) calls invalidate_lane_weights() first.
@@ -1979,11 +1979,6 @@ struct LaneKey {
         return same;
     }
 };
-inline std::uint64_t lane_resident_override_mib() {
-    static const std::uint64_t mib =
-        strix::env_number<std::uint64_t>("STRIX_Q8_ROWS_LANE_RESIDENT_MIB", strix::core::PackResidencyBudget::kAuto);
-    return mib;
-}
 template <class Site> LaneWeights lane_weights(const Site& site, hipStream_t stream) {
     struct Slot {
         LaneBuffer buffer;
@@ -2014,19 +2009,15 @@ template <class Site> LaneWeights lane_weights(const Site& site, hipStream_t str
     if (void* hit = resident.find(key, epoch)) return split(hit);
     for (auto& s : slots)
         if (s.buffer.base && s.epoch == epoch && s.key == key) { s.used = ++clock; return split(s.buffer.base); }
-    if (!budget.resolved() && !budget.awaiting_capacity()) {
-        std::size_t free_bytes = 0, total_bytes = 0;
-        if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess) { (void)hipGetLastError(); free_bytes = 0; }
-        budget.resolve(free_bytes, lane_resident_override_mib());
-    }
-    // No allocation while the stream is being captured: such an image uses the scratch slots as before.
-    hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
-    if (hipStreamIsCapturing(stream, &capture) != hipSuccess) { (void)hipGetLastError(); capture = hipStreamCaptureStatusActive; }
     void* base = nullptr;
-    if (capture == hipStreamCaptureStatusNone && budget.admit(image_bytes)) {
-        // An allocation failure leaves this image to the scratch slots (same bytes, repacked per use).
-        if (hipMalloc(&base, image_bytes) == hipSuccess) resident.add(key, base, image_bytes, epoch);
-        else { (void)hipGetLastError(); budget.release(image_bytes); base = nullptr; }
+    if (budget.can_admit(image_bytes)) {
+        // Capture and allocation failure use the same scratch path as a capacity decline.
+        hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+        if (hipStreamIsCapturing(stream, &capture) != hipSuccess) { (void)hipGetLastError(); capture = hipStreamCaptureStatusActive; }
+        if (capture == hipStreamCaptureStatusNone && budget.admit(image_bytes)) {
+            if (hipMalloc(&base, image_bytes) == hipSuccess) resident.add(key, base, image_bytes, epoch);
+            else { (void)hipGetLastError(); budget.release(image_bytes); base = nullptr; }
+        }
     }
     if (!base) {
         Slot& s = slots[0].used <= slots[1].used ? slots[0] : slots[1];

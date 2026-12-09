@@ -28,12 +28,12 @@ void test_budget_rule() {
     constexpr std::uint64_t gib = 1ULL << 30U;
     check(PackResidencyBudget::budget_for(64U * gib, PackResidencyBudget::kAuto) == 4U * gib, "auto budget = free / 16");
     check(PackResidencyBudget::budget_for(64U * gib, 0U) == 0U, "override 0 turns residency off");
-    check(PackResidencyBudget::budget_for(0U, 1536U) == 1536ULL << 20U, "override in MiB ignores free memory");
+    check(PackResidencyBudget::budget_for(0U, 1536U) == 1536ULL << 20U, "override requests a budget in MiB");
     check(PackResidencyBudget::budget_for(0U, PackResidencyBudget::kAuto - 1U) == PackResidencyBudget::kAuto, "huge override saturates");
     PackResidencyBudget b;
     check(!b.admit(1U), "nothing admitted before the budget is resolved");
-    b.resolve(1600U, PackResidencyBudget::kAuto);
-    b.resolve(1U << 30U, PackResidencyBudget::kAuto);
+    b.resolve_capacity(1600U, 1600U, 0U, PackResidencyBudget::kAuto);
+    b.resolve_capacity(1U << 30U, 1U << 30U, 0U, PackResidencyBudget::kAuto);
     check(b.budget() == 100U, "first resolution wins");
     check(!b.admit(0U), "empty image is not admitted");
     check(b.admit(60U) && b.admit(40U) && !b.admit(1U), "admission stops exactly at the budget");
@@ -44,9 +44,7 @@ void test_budget_rule() {
 void test_capacity_plan() {
     constexpr std::uint64_t mib = 1U << 20U;
     PackResidencyBudget b;
-    b.defer_until_capacity();
-    b.resolve(4096U * mib, 4096U);
-    check(b.awaiting_capacity() && !b.resolved() && !b.admit(1U), "first use cannot spend pending DSpark or KV commitments");
+    check(!b.resolved() && !b.can_admit(1U) && !b.admit(1U), "first use cannot spend pending DSpark or KV commitments");
 
     b.resolve_capacity(2048U * mib, 1024U * mib, 768U * mib, 4096U);
     check(b.budget() == 256U * mib, "UMA host availability and headroom cap even an explicit override");
@@ -75,7 +73,7 @@ void test_capacity_plan() {
 // scratch slots (the incumbent cache). Returns the number of repacks.
 std::uint64_t replay(std::uint64_t budget_bytes, unsigned layers, unsigned rounds, std::uint64_t bytes, bool residency) {
     PackResidencyBudget budget;
-    budget.resolve(0U, residency ? budget_bytes >> 20U : 0U);
+    budget.resolve_capacity(budget_bytes, budget_bytes, 0U, residency ? budget_bytes >> 20U : 0U);
     ResidentPackTable<Key> table;
     struct Slot { Key key; bool valid = false; std::uint64_t used = 0; } slots[2];
     std::uint64_t clock = 0, packs = 0;
@@ -112,7 +110,7 @@ void test_cyclic_schedule() {
 
 void test_epoch_release() {
     PackResidencyBudget budget;
-    budget.resolve(0U, 1U);
+    budget.resolve_capacity(1U << 20U, 1U << 20U, 0U, 1U);
     ResidentPackTable<Key> table;
     int a = 0, b = 0;
     const Key ka{reinterpret_cast<std::uintptr_t>(&a), 512U, 2048U}, kb{reinterpret_cast<std::uintptr_t>(&b), 512U, 2048U};

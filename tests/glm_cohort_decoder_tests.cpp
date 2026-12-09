@@ -582,7 +582,8 @@ void run_sampled_pair(std::uint32_t n, strix::SampledAcceptance acceptance, bool
 
 // Returns the messages rank 1 handled. local = the served options (commit / release ride in the next call's frame).
 std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true, bool eager = true, bool batch = false,
-                       sv::PairLaneSpec lane_spec = sv::PairLaneSpec::legacy, bool pressure = false) {
+                       sv::PairLaneSpec lane_spec = sv::PairLaneSpec::legacy, bool pressure = false,
+                       bool price_seeded_drafts = false) {
     const std::string name = "pair n=" + std::to_string(n) + " kmax=" + std::to_string(kmax) + (local ? " local" : " flush") +
                              (eager ? " eager" : " lazy");
     std::cerr << name << '\n';
@@ -597,6 +598,7 @@ std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true, b
     cc.mtp = cc.mtp || wide;
     cc.batch_mtp = batch;
     cc.sparse_drafts = batch;
+    cc.price_seeded_drafts = price_seeded_drafts;
     auto b0 = gs::make_glm_cohort(e0, cc);
     auto b1 = gs::make_glm_cohort(e1, cc);
     sv::ReplicaOptions options;
@@ -1032,8 +1034,34 @@ static void linear_workspace() {
           "retry publishes the new image and its generation");
 }
 
+void seeded_draft_pricing() {
+    sv::CohortConfig plan;
+    plan.max_draft = 3U;
+    plan.prior = {30.0, 11.0, 2.5, 0.0};
+    sv::configure_pair_lane_spec(plan, 8U, 8U, 8U, 0.0, 11.0, true);
+    check(plan.max_draft_by_live[3] == 1U, "G2 C4 uses the catch-up seed in one R8 verify");
+    check(plan.max_draft_by_live[7] == 0U, "G2 C8 prefers anchors to two R8 verifies");
+    sv::configure_pair_lane_spec(plan, 8U, 16U, 8U, 0.0, 11.0, true);
+    check(plan.max_draft_by_live[7] == 1U, "G2 C8 admits a draft when R16 fits one verify");
+
+    plan.accept_prior = 0.05;
+    sv::configure_pair_lane_spec(plan, 8U, 16U, 8U, 0.0, 11.0, true);
+    check(plan.max_draft_by_live[7] == 0U, "G2 does not buy low-acceptance drafts");
+    sv::configure_pair_lane_spec(plan, 8U, 16U, 8U, 0.0, 11.0);
+    check(plan.max_draft_by_live[7] != 0U, "G2 incumbent permits its positive-depth arm");
+
+    std::array<double, 16> warm_prices{};
+    warm_prices[7] = 100.0;
+    warm_prices[15] = 104.99;
+    plan.prior.measured_verify_ms = warm_prices;
+    sv::configure_pair_lane_spec(plan, 8U, 16U, 8U, 0.0, 11.0, true);
+    check(plan.max_draft_by_live[7] == 1U, "G2 uses supplied width cost and admits any positive gain");
+}
+
 int main() {
     try {
+        seeded_draft_pricing();
+        (void)run_pair(4U, 3U, true, true, true, sv::PairLaneSpec::speculate, false, true);
         deferred_draft_context();
         group_short_boundary();
         graph_binding();

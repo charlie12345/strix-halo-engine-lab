@@ -6,6 +6,8 @@
 #include "strix/serve/engine.hpp"
 #include "strix/serve/prefill_group.hpp"
 #include "strix/spec/selector/arm_selector.hpp"
+#include "strix/serve/greedy_row_selection.hpp"
+#include "strix/serve/host_draft_round.hpp"
 #include "strix/spec/verify/row_rule.hpp"
 #include "gemma4/prefill/prefill.hpp"
 
@@ -117,10 +119,7 @@ std::uint32_t select_token(std::span<const float> logits, const Sampling& sampli
         return token;
     }
     require(!logits.empty() && logits.size() <= UINT32_MAX, "empty/oversized logits");
-    for (const auto x : logits) require(std::isfinite(x), "nonfinite target logits");
-    std::uint32_t best = 0;
-    for (std::uint32_t i = 1; i < logits.size(); ++i) if (better(logits[i],i,logits[best],best)) best = i;
-    return best;
+    return strix::serve::select_greedy_row(static_cast<std::uint32_t>(logits.size()), logits);
 }
 const char* status_name(Status s) {
     switch (s) {
@@ -983,21 +982,25 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
             return s.out.ids.empty() ? s.request.prompt.back() : s.out.ids.back();
         };
         std::array<std::optional<DraftSession::RoundProposal>, kDecodePassRows> round_proposals;
-        if (batch && multi_.config().shared_rows && plan.extra != 0U && rowed == live) {
-            std::array<DraftSession*, kDecodePassRows> pending_offers{};
-            std::size_t candidate = 0;
+        if (batch && multi_.config().shared_rows && plan.extra != 0U && rowed == live && rowed <= kDecodePassRows) {
+            std::array<DraftRoundOffer, kDecodePassRows> offers{};
+            std::array<std::size_t, kDecodePassRows> proposal_index{};
+            std::size_t candidate = 0, count = 0;
             for (std::size_t slot = 0; slot < slots_.size(); ++slot) {
                 auto& s = *slots_[slot];
                 if (!seen[slot] || s.out.status != Status::running) continue;
                 const auto offer_depth = plan.k[candidate];
-                if (offer_depth != 0U && s.draft && s.draft->enqueue_proposal(
-                        {static_cast<std::uint32_t>(slot), offer_depth, s.generation, s.state->frontier(),
-                         anchor_of(s), strix::serve::CohortOutput::greedy}))
-                    pending_offers[candidate] = s.draft.get();
+                if (offer_depth != 0U && s.draft && s.state->frontier() + 7U < backend_.config().max_positions) {
+                    offers[count] = {s.draft.get(), {static_cast<std::uint32_t>(slot), offer_depth, s.generation,
+                        s.state->frontier(), anchor_of(s), strix::serve::CohortOutput::greedy}};
+                    proposal_index[count++] = candidate;
+                }
                 ++candidate;
             }
-            for (std::size_t offer = 0; offer < candidate; ++offer)
-                if (pending_offers[offer]) round_proposals[offer] = pending_offers[offer]->finish_proposal();
+            std::array<std::optional<DraftSession::RoundProposal>, kDecodePassRows> replies{};
+            strix::serve::collect_host_draft_round(std::span(offers).first(count), std::span(replies).first(count));
+            for (std::size_t offer = 0; offer < count; ++offer)
+                round_proposals[proposal_index[offer]] = std::move(replies[offer]);
         }
         std::size_t remaining = kDecodePassRows, pending = rowed, index = 0;
         for (std::size_t i = 0; i < slots_.size(); ++i) {
@@ -1136,8 +1139,7 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
                 } else for (std::size_t r = 0; r < selected.size(); ++r) {
                     const auto row = w.start+r;
                     if (!w.retained && out.device_checked) {
-                        require(out.selected[row] < out.vocab, "device winner outside vocabulary");
-                        selected[r] = out.selected[row];
+                        selected[r] = strix::serve::select_greedy_row(out.vocab, {}, out.selected[row]);
                     } else selected[r] = select_token(row_logits(r),s.request.sampling,s.out.rng_draws);
                     if (s.request.emission_hook) {
                         // Quality capture: the hook sees this row's FP32 logits and its greedy winner and returns the

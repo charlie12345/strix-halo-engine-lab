@@ -47,6 +47,23 @@ struct Env {
 int main() {
     const std::array<std::uint8_t,3> all{1,1,1};
     {
+        // Greedy window rows: unset is automatic (multi-row head -> greedy rows, other heads -> per-row selectors, never
+        // a refusal); "0" keeps per-row selectors; an explicit other value requires the multi-row head.
+        using strix::spec::MtpGreedyRows;
+        using strix::spec::mtp_greedy_rows_attach;
+        using strix::spec::mtp_greedy_rows_mode;
+        using strix::spec::mtp_greedy_rows_refused;
+        const char* unset=nullptr;
+        expect(mtp_greedy_rows_mode(unset)==MtpGreedyRows::automatic && mtp_greedy_rows_mode("0")==MtpGreedyRows::off &&
+            mtp_greedy_rows_mode("1")==MtpGreedyRows::required,"greedy rows modes parse");
+        expect(mtp_greedy_rows_attach(MtpGreedyRows::automatic,true) && !mtp_greedy_rows_attach(MtpGreedyRows::automatic,false) &&
+            !mtp_greedy_rows_refused(MtpGreedyRows::automatic,false),"automatic greedy rows follow the head, never refuse");
+        expect(!mtp_greedy_rows_attach(MtpGreedyRows::off,true) && !mtp_greedy_rows_refused(MtpGreedyRows::off,false),
+            "greedy rows off keeps per-row selectors");
+        expect(mtp_greedy_rows_attach(MtpGreedyRows::required,true) && mtp_greedy_rows_refused(MtpGreedyRows::required,false),
+            "explicit greedy rows refuse a head without the multi-row form");
+    }
+    {
         using strix::profile::Name;
         using strix::spec::MtpConfidenceDepth;
         const auto disabled=MtpConfidenceDepth::resolve(Name::standard,{});

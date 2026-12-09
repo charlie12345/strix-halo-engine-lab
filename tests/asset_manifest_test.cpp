@@ -71,7 +71,7 @@ void draft_targets() {
         check(!strix::mtp_draft_target_matches(p, "", 0, 0));               // unreadable model identity
     }
     check(flash_next == 3U && qwen4 == 1U);
-    const auto* q = strix::find_mtp_draft_profile("qwen4-base");
+    const auto* q = strix::find_mtp_draft_profile("qwen4-1207");
     check(q != nullptr && q->source_path == "MTP/" + std::string(q->logical_name) &&
           strix::find_mtp_draft_profile_by_sha256(q->sidecar_sha256) == q &&
           strix::mtp_draft_backend_min_probability(q, strix::MtpDraftBackend::hip) == 0.5F);

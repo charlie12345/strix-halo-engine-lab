@@ -1,19 +1,38 @@
 #include "engine_impl.hpp"
+#include "strix/serve/cohort_passes.hpp"
 
 namespace strix::minimax::engine {
 
+void Engine::Impl::draft_head_tile(const float* rows_in, std::size_t n, float* out) {
+    const auto& d = dheads[static_cast<std::size_t>(dhead_sel)];
+    if (d.ws) {
+        const mmoe::LinearJob j{d.raw, rows_in, static_cast<std::uint32_t>(kHidden), out, static_cast<std::uint32_t>(vn)};
+        if (d.version != 0) mmoe::enqueue_linears_version(&j, 1, static_cast<unsigned>(n), d.ws.get(), nullptr, d.version);
+        else mmoe::enqueue_linears_scheduled(&j, 1, static_cast<unsigned>(n), d.ws.get(), nullptr);
+    } else {
+        lib.mm(d.lin, rows_in, out, n, true);
+    }
+}
+
 const float* Engine::Impl::head_logits(const float* rows_in, std::size_t n) {
     if (n == 0 || n > kMaxStepRows) throw std::invalid_argument("head_logits: 1..8 rows");
-    const DraftHead* d = dhead_sel >= 0 ? &dheads[static_cast<std::size_t>(dhead_sel)] : nullptr;
-    if (d != nullptr && d->ws) {
-        const mmoe::LinearJob j{d->raw, rows_in, static_cast<std::uint32_t>(kHidden), logits, static_cast<std::uint32_t>(vn)};
-        if (d->version != 0) mmoe::enqueue_linears_version(&j, 1, static_cast<unsigned>(n), d->ws.get(), nullptr, d->version);
-        else mmoe::enqueue_linears_scheduled(&j, 1, static_cast<unsigned>(n), d->ws.get(), nullptr);
-    } else {
-        if (d != nullptr) lib.mm(d->lin, rows_in, logits, n, true);
-        else head_decode(rows_in, n);
-    }
+    if (dhead_sel >= 0) draft_head_tile(rows_in, n, logits);
+    else head_decode(rows_in, n);
     return logits;
+}
+
+void Engine::Impl::head_logits_blocks(const float* rows_in, std::size_t n, std::size_t block_rows, float* out) {
+    if (n == 0U || n > kGatherRows || block_rows == 0U || block_rows > kMaxStepRows || n % block_rows != 0U)
+        throw std::invalid_argument("head_logits_blocks: invalid block geometry");
+    if (dhead_sel < 0) {
+        enqueue_head_tiles(rows_in, n, out, block_rows, nullptr);
+        return;
+    }
+    // The shared row tiler drives both heads; the geometry check above keeps every draft tile a full block.
+    strix::serve::for_each_row_tile(static_cast<unsigned>(n), static_cast<unsigned>(block_rows),
+                                    [&](unsigned first, unsigned count) {
+        draft_head_tile(rows_in + std::size_t{first} * kHidden, count, out + std::size_t{first} * vn);
+    });
 }
 
 std::vector<float> Engine::Impl::gate_logits(std::span<const std::uint32_t> toks, std::span<const std::uint32_t> rows) {

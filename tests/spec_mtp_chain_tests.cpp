@@ -51,6 +51,18 @@ void resident_mtp_depth_policy() {
         }
     }
 
+    // A bundle depth fills its verify window: the option parser refuses a window with candidate depth < rows - 1,
+    // which turned depths 2, 4, 5 and 6 into serial decode.
+    for (std::uint32_t d = 1U; d <= 7U; ++d) {
+        const auto rows = sp::fixed_depth_window_rows(d), admitted = sp::fixed_depth_admitted(d);
+        MC_CHECK(rows == 2U || rows == 4U || rows == 8U, "depth %u verifies in a shared window (rows %u)", d, rows);
+        MC_CHECK(rows >= d + 1U && rows / 2U < d + 1U, "depth %u takes the smallest window holding it", d);
+        MC_CHECK(admitted == rows - 1U && admitted >= d, "depth %u fills its %u-row window (admitted %u)", d, rows,
+                 admitted);
+    }
+    MC_CHECK(sp::fixed_depth_admitted(0U) == 0U, "depth 0 keeps the adaptive window set");
+    MC_CHECK(sp::fixed_depth_admitted(2U) == 3U && sp::fixed_depth_admitted(5U) == 7U, "2 -> 3 and 5 -> 7");
+
     // Production bundle depth: a capped target default (Qwen4: 1) yields to fixed:N without the profile key.
     const auto adaptive_policy = sp::parse_mtp_depth_policy("adaptive");
     const auto fixed3 = sp::parse_mtp_depth_policy("fixed:3"), fixed8 = sp::parse_mtp_depth_policy("fixed:8");
@@ -61,6 +73,9 @@ void resident_mtp_depth_policy() {
     MC_CHECK(sp::bundle_draft_depth(1U, false, 2U, fixed3) == 2U, "an explicit profile depth wins over the policy");
     MC_CHECK(sp::bundle_draft_depth(1U, true, 0U, fixed3) == 0U, "profile adaptive drops the cap");
     MC_CHECK(sp::bundle_draft_depth(0U, false, 0U, fixed3) == 0U, "an uncapped target keeps the bundle depth set");
+    MC_CHECK(sp::bundle_draft_depth(0U, false, 1U, adaptive_policy) == 1U,
+             "an explicit profile depth applies to an uncapped target (its off switch)");
+    MC_CHECK(sp::bundle_draft_depth(0U, false, 1U, adaptive_policy, true) == 1U, "and to a served one");
     MC_CHECK(sp::bundle_draft_depth(1U, false, 0U, adaptive_policy, true) == 0U,
              "a served command keeps the bundle depth and its 2/4/8 window set");
     MC_CHECK(sp::bundle_draft_depth(1U, false, 2U, adaptive_policy, true) == 2U, "an explicit depth wins when served");
@@ -629,28 +644,68 @@ void resident_window_schedule() {
         mtp_resident_window_fits(4U,{3U,4U,60U,64U,false}))
         throw std::runtime_error("resident target exceeded draft, budget, context or lineage limits");
 
-    const MtpWindowGraphKey key{4U,128U,60U,64U,17U,18U,2U,{31U,32U,33U,34U,35U},42U};
+    // Host-scalar programs: the decision equals the old whole-key rule (frontier included).
+    const MtpWindowGraphKey key{4U,128U,64U,17U,18U,2U,{31U,32U,33U,34U,35U},
+        MtpWindowFrontierSource::host_scalars,0U,0U};
+    const MtpWindowFrontier frontier{60U,7U,42U};
+    const MtpWindowGraphInstall installed{key,frontier};
     using Action=MtpWindowGraphAction;
-    if (mtp_window_graph_action(false,nullptr,key)!=Action::eager ||
-        mtp_window_graph_action(true,nullptr,key)!=Action::capture ||
-        mtp_window_graph_action(true,&key,key)!=Action::replay)
+    if (mtp_window_graph_action(false,nullptr,key,frontier)!=Action::eager ||
+        mtp_window_graph_action(true,nullptr,key,frontier)!=Action::capture ||
+        mtp_window_graph_action(true,&installed,key,frontier)!=Action::replay)
         throw std::runtime_error("MTP graph capture and replay selection differs");
     auto changed=key;
+    auto moved=frontier;
     const auto rejects_replay=[&] {
-        if (mtp_window_graph_action(true,&key,changed)!=Action::eager)
-            throw std::runtime_error("MTP graph reused an executable for a changed binding");
-        changed=key;
+        if (mtp_window_graph_action(true,&installed,changed,moved)!=Action::eager)
+            throw std::runtime_error("MTP graph reused an executable for a changed binding or frontier");
+        changed=key; moved=frontier;
     };
     ++changed.rows; rejects_replay();
-    ++changed.position; rejects_replay();
     ++changed.capacity; rejects_replay();
     ++changed.execution; rejects_replay();
     ++changed.kernel_plan; rejects_replay();
     ++changed.vocabulary_rows; rejects_replay();
     ++changed.allocation_generation; rejects_replay();
     ++changed.bindings[2]; rejects_replay();
-    ++changed.pending; rejects_replay();
-    ++changed.continuation_epoch; rejects_replay();
+    ++moved.position; rejects_replay();
+    ++moved.pending; rejects_replay();
+    ++moved.continuation_epoch; rejects_replay();
+    // A host-scalar key naming a packet is malformed: never captured.
+    changed.frontier_packet=64U; changed.frontier_packet_generation=1U;
+    if (mtp_window_graph_action(true,nullptr,changed,frontier)!=Action::eager)
+        throw std::runtime_error("MTP host-scalar graph admitted a packet binding");
+    changed=key;
+
+    // Packet programs read the frontier on the device: replay across advancing frontiers.
+    auto packet=key;
+    packet.frontier_source=MtpWindowFrontierSource::continuation_packet;
+    packet.frontier_packet=4096U; packet.frontier_packet_generation=9U;
+    const MtpWindowGraphInstall packet_installed{packet,frontier};
+    for (const MtpWindowFrontier next : {frontier,MtpWindowFrontier{57U,8U,43U},MtpWindowFrontier{0U,0U,0U}}) {
+        if (mtp_window_graph_action(true,&packet_installed,packet,next)!=Action::replay)
+            throw std::runtime_error("MTP packet graph recaptured or ran eager at an advanced frontier");
+    }
+    if (mtp_window_graph_action(true,&packet_installed,packet,MtpWindowFrontier{61U,0U,0U})!=Action::eager ||
+        mtp_window_graph_action(true,nullptr,packet,MtpWindowFrontier{64U,0U,0U})!=Action::eager)
+        throw std::runtime_error("MTP packet graph ran rows past the captured capacity");
+    auto stale=packet; ++stale.frontier_packet_generation;
+    auto moved_packet=packet; moved_packet.frontier_packet+=8U;
+    if (mtp_window_graph_action(true,&packet_installed,stale,frontier)!=Action::eager ||
+        mtp_window_graph_action(true,&packet_installed,moved_packet,frontier)!=Action::eager ||
+        mtp_window_graph_action(true,&installed,packet,frontier)!=Action::eager ||
+        mtp_window_graph_action(true,&packet_installed,key,frontier)!=Action::eager)
+        throw std::runtime_error("MTP graph replayed across a packet lifetime or frontier source");
+    auto invalid=packet;
+    invalid.frontier_packet_generation=0U;
+    if (mtp_window_graph_action(true,nullptr,invalid,frontier)!=Action::eager)
+        throw std::runtime_error("MTP packet graph admitted a packet without a generation");
+    invalid=packet; invalid.frontier_packet=4097U;
+    if (mtp_window_graph_action(true,nullptr,invalid,frontier)!=Action::eager)
+        throw std::runtime_error("MTP packet graph admitted a misaligned packet");
+    invalid=packet; invalid.frontier_packet=0U;
+    if (mtp_window_graph_action(true,nullptr,invalid,frontier)!=Action::eager)
+        throw std::runtime_error("MTP packet graph admitted a missing packet");
 
     const std::array<std::uint32_t,3> proposals{2U,3U,4U};
     const std::array<std::uint32_t,4> reject{9U,3U,4U,5U}, partial{2U,9U,4U,5U}, accept{2U,3U,4U,5U};
@@ -885,9 +940,17 @@ int main() {
         FakeRows tr;
         tr.hidden_post = tr.hidden_pre = th.data();
         ct.observe_verify(tr, 5);
+        const auto b0 = et.calls.size();
+        const std::uint32_t bad_path[3] = {0, 1, 5}, bad_emitted[3] = {701, 702, 703};
+        bool rejected = false;
+        try {
+            ct.accept_path(bad_emitted, bad_path);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        MC_CHECK(rejected, "tree path outside the verification window is refused");
         const std::uint32_t path[3] = {0, 2, 4}, temitted[3] = {601, 602, 603};
         ct.accept_path(temitted, path);
-        const auto b0 = et.calls.size();
         ct.draft({}, 1, out);
         MC_CHECK(et.calls.size() == b0 + 1 && et.calls[b0].tokens == std::vector<std::uint32_t>({601, 602, 603}), "tree catch-up tokens");
         MC_CHECK(et.calls[b0].hidden0 == std::vector<float>({100.0F, 120.0F, 140.0F}), "tree catch-up hidden = path rows");

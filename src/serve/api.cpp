@@ -1616,17 +1616,20 @@ struct ApiService::Impl {
                 job.session = session->as_string();
             }
         }
-        if (const auto* session = body.find("session"); config.sessions_enabled && !config.session_error_envelope && session && !session->is_null()) {
+        if (const auto* session = body.find("session"); (config.sessions_enabled || config.full_history_sessions) &&
+            !config.session_error_envelope && session && !session->is_null()) {
             if (!session->is_string() || session->as_string().empty() || session->as_string().size() > 128)
                 throw ApiError(400, "invalid_request_error", "session requires a valid string id", "session");
-            job.session_id = session->as_string();
-            if (!std::all_of(job.session_id.begin(), job.session_id.end(), [](unsigned char c) {
+            const auto& id = session->as_string();
+            if (!std::all_of(id.begin(), id.end(), [](unsigned char c) {
                 return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                     (c >= '0' && c <= '9') || c == '-' || c == '_';
             })) throw ApiError(400, "invalid_request_error", "invalid session id", "session");
-            if (sampling.temperature > 0.0)
+            if (config.full_history_sessions) job.cache_conversation = id;
+            else job.session_id = id;
+            if (!job.session_id.empty() && sampling.temperature > 0.0)
                 throw ApiError(400, "invalid_request_error", "sessions require greedy sampling", "temperature");
-            if (job.constraint)
+            if (!job.session_id.empty() && job.constraint)
                 throw ApiError(400, "invalid_request_error", "sessions do not support constrained output", "session");
         }
         if (const auto* ngram = body.find("ngram_draft"); ngram && !ngram->is_null()) {
@@ -3081,6 +3084,7 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
             return;
         }
         impl.authorize(request);
+        if (refuse_unexpected_worker(request, response, impl.config.deployment)) return;
         if (ollama_route) { impl.ollama_api(request, response); return; }
         if (handle_deployment_route(request, response, impl.queue, impl.config.deployment, impl.config.on_drain)) return;
         if (request.method == "GET" && request.path == "/v1/cache/stats" && impl.config.state_cache_stats) {

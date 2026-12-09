@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -403,28 +405,44 @@ int main() {
     const auto native = decode_cli::initialize_prefill_config({options_for({}), {}});
     {
         namespace p = strix::qwen::profile;
-        const auto run = [&](p::Name tier, const char* value, bool http = false) {
+        const auto run = [&](p::Name tier, const char* value, bool http = false, std::uint32_t http_batch = 0U) {
             auto options = options_for({});
             options.http_serve = http;
+            options.http_batch = http_batch;
             p::Inputs inputs;
             inputs.env = [value](const char* key) -> const char* {
                 return std::string_view(key) == "STRIX_QWEN_DECODE_IU4" ? value : nullptr;
             };
+            // The explicit =1 is a candidate (gate v2 FAIL): it runs only under the shared pending admission.
+            inputs.allow_pending = value && std::string_view(value) == "1";
             options.product_profile = p::resolve(tier, inputs);
             return decode_cli::initialize_prefill_config({options, {}});
         };
         for (const auto tier : {p::Name::turbo, p::Name::fast}) {
+            {
+                p::Inputs unpended;
+                unpended.env = [](const char* key) -> const char* {
+                    return std::string_view(key) == "STRIX_QWEN_DECODE_IU4" ? "1" : nullptr;
+                };
+                bool refused = false;
+                try { (void)p::resolve(tier, unpended); } catch (const std::invalid_argument&) { refused = true; }
+                expect(refused, "explicit IU4 is refused without pending admission");
+            }
             const auto off = run(tier, nullptr);
             const auto explicit_off = run(tier, "0");
             const auto on = run(tier, "1");
-            expect(!off.options.turbo.active() && !explicit_off.options.turbo.active() &&
-                   off.options.product_profile.fingerprint() == explicit_off.options.product_profile.fingerprint(),
-                   "unqualified IU4 candidate preserves the incumbent profile fingerprint");
+            // Opt-in in every tier (gate v2 FAIL in FAST and in TURBO windows): unset == =0, the incumbent.
+            constexpr bool tier_default = false;
+            expect(!explicit_off.options.turbo.active() && off.options.qwen_decode_iu4 == tier_default &&
+                   off.options.turbo.active() == tier_default &&
+                   (tier_default || off.options.product_profile.fingerprint() == explicit_off.options.product_profile.fingerprint()),
+                   "IU4 is opt-in in FAST and TURBO: unset keeps the incumbent profile fingerprint (= the explicit 0)");
             expect(on.options.qwen_decode_iu4 && on.options.turbo.active() &&
                    on.options.turbo.scale_rule == onfly_i4::kScaleMse &&
                    on.options.turbo.row_reduction.effective == core::iu4_rows::RowReduction::canonical &&
-                   on.options.product_profile.fingerprint() != off.options.product_profile.fingerprint(),
-                   "explicit IU4 candidate binds MSE conversion and canonical rows with a separate fingerprint");
+                   on.options.product_profile.fingerprint() != explicit_off.options.product_profile.fingerprint() &&
+                   on.options.turbo.identity() == (tier_default ? off.options.turbo.identity() : on.options.turbo.identity()),
+                   "IU4 binds MSE conversion and canonical rows with a separate fingerprint");
             expect(on.options.turbo.single_row && on.options.turbo.identity().ends_with("-iu4-g64g96-gc32-v1-r1"),
                    "explicit IU4 candidate serves the plain one-row step and names it in its identity");
         }
@@ -437,6 +455,7 @@ int main() {
             inputs.env = [](const char* key) -> const char* {
                 return std::string_view(key) == "STRIX_QWEN_DECODE_IU4" ? "1" : nullptr;
             };
+            inputs.allow_pending = true;  // the IU4 candidate runs only under the shared pending admission
             options.product_profile = p::resolve(p::Name::turbo, inputs);
             const auto joint = decode_cli::initialize_prefill_config({options, {}});
             expect(joint.options.qwen_decode_iu4 && joint.options.turbo.single_row &&
@@ -448,11 +467,127 @@ int main() {
             expect(decode_cli::qwen_decode_q4_cli(bf16, true) && decode_cli::qwen_decode_q4_cli(bf16),
                    "native KV: both predicates admit the same run");
         }
+        {
+            // decode_iu4 qualification scope: the governed group / keep-layer selections reach the IU4 copies (one
+            // resolver for CLI and server: both pass the same environment map); unset keeps every group and layer.
+            auto options = options_for({});
+            p::Inputs inputs;
+            inputs.env = [](const char* key) -> const char* {
+                return std::string_view(key) == "STRIX_QWEN_DECODE_IU4" ? "1" : nullptr;
+            };
+            inputs.allow_pending = true;  // the IU4 candidate runs only under the shared pending admission
+            options.product_profile = p::resolve(p::Name::turbo, inputs);
+            const auto scoped = decode_cli::initialize_prefill_config({options, {{"STRIX_TURBO_ONFLY_GROUPS", "gdn_out,shared_expert"},
+                {"STRIX_TURBO_ONFLY_KEEP_LAYERS", "0,39"}}});
+            const auto full = decode_cli::initialize_prefill_config({options, {}});
+            expect(scoped.options.qwen_decode_iu4 && scoped.options.turbo.groups == (onfly_i4::gdn_out | onfly_i4::shared_expert) &&
+                   scoped.options.turbo.keeps_layer(0U) && scoped.options.turbo.keeps_layer(39U) &&
+                   !scoped.options.turbo.keeps_layer(1U) && scoped.options.turbo.scale_rule == onfly_i4::kScaleMse,
+                   "decode_iu4 honours the scoped groups and kept layers");
+            expect(full.options.turbo.groups == onfly_i4::all_groups && full.options.turbo.keep_layers == 0U &&
+                   scoped.options.turbo.identity() != full.options.turbo.identity(),
+                   "unscoped decode_iu4 converts every group and layer; the scope enters the identity");
+            const auto captured = decode_cli::requested_prefill_environment([](const char* name) -> const char* {
+                const std::string_view n(name);
+                return n == "STRIX_TURBO_ONFLY_KEEP_LAYERS" ? "0,39" : n == "STRIX_TURBO_ONFLY_GROUPS" ? "gdn_out" : nullptr;
+            });
+            expect(captured.contains("STRIX_TURBO_ONFLY_KEEP_LAYERS") && captured.contains("STRIX_TURBO_ONFLY_GROUPS"),
+                   "the process environment capture carries both scope keys to the resolver");
+        }
+        {
+            // Calibrated decode_iu4 pack (STRIX_QWEN_DECODE_IU4_PACK): FAST and TURBO serve converted copies under the
+            // row (same loader / registry / rows kernel as --turbo-weights converted); the pack's content identity
+            // enters the fingerprint (two packs never share a cache space with each other or with the RTN copies); a
+            // missing file and a pack without the row are refused; the environment capture carries the key.
+            namespace fs = std::filesystem;
+            const auto dir = fs::temp_directory_path() / "strix-onfly-i4-tests-iu4-pack";
+            fs::create_directories(dir / "a");
+            fs::create_directories(dir / "b");
+            const auto pack_a = (dir / "a" / "qwen4.lowbit-pack").string(), pack_b = (dir / "b" / "qwen4.lowbit-pack").string();
+            { std::ofstream(pack_a, std::ios::binary) << "pack-a"; }
+            { std::ofstream(pack_b, std::ios::binary) << "pack-b"; }
+            const auto expect_throws = [](const auto& body, const char* message) {
+                bool refused = false;
+                try { body(); } catch (const std::invalid_argument&) { refused = true; }
+                expect(refused, message);
+            };
+            for (const auto tier : {p::Name::fast, p::Name::turbo}) {
+                auto options = options_for({});
+                p::Inputs inputs;
+                inputs.env = [](const char* key) -> const char* {
+                    return std::string_view(key) == "STRIX_QWEN_DECODE_IU4" ? "1" : nullptr;
+                };
+                inputs.allow_pending = true;  // the IU4 candidate runs only under the shared pending admission
+                options.product_profile = p::resolve(tier, inputs);
+                const auto rtn = decode_cli::initialize_prefill_config({options, {}});
+                const auto a = decode_cli::initialize_prefill_config({options, {{"STRIX_QWEN_DECODE_IU4_PACK", pack_a}}});
+                const auto b = decode_cli::initialize_prefill_config({options, {{"STRIX_QWEN_DECODE_IU4_PACK", pack_b}}});
+                expect(a.options.qwen_decode_iu4 && a.options.turbo.converted() && a.options.turbo.pack == pack_a &&
+                       a.options.turbo.single_row && a.options.turbo.groups == onfly_i4::all_groups &&
+                       rtn.options.turbo.source == onfly_i4::Source::onfly && rtn.options.product_profile.decode_iu4_pack_identity.empty(),
+                       "decode_iu4 with a pack serves the converted copies on the plain step and the windows");
+                expect(a.options.product_profile.decode_iu4_pack_identity.size() == 64U &&
+                       a.options.product_profile.decode_iu4_pack_identity != b.options.product_profile.decode_iu4_pack_identity &&
+                       a.options.product_profile.fingerprint() != b.options.product_profile.fingerprint() &&
+                       a.options.product_profile.fingerprint() != rtn.options.product_profile.fingerprint() &&
+                       a.options.turbo.identity() != rtn.options.turbo.identity(),
+                       "the pack content identity enters the profile fingerprint and the weight identity");
+                expect(a.options.product_profile.json().find(a.options.product_profile.decode_iu4_pack_identity) != std::string::npos,
+                       "the effective configuration names the pack identity on the decode_iu4 row");
+                expect_throws([&] { (void)decode_cli::initialize_prefill_config({options, {{"STRIX_QWEN_DECODE_IU4_PACK",
+                                    (dir / "absent.lowbit-pack").string()}}}); },
+                              "a missing decode_iu4 pack is refused");
+                auto off = options_for({});
+                off.product_profile = p::resolve(tier, {});
+                expect_throws([&] { (void)decode_cli::initialize_prefill_config({off, {{"STRIX_QWEN_DECODE_IU4_PACK", pack_a}}}); },
+                              "a decode_iu4 pack without the row is refused");
+            }
+            const auto captured = decode_cli::requested_prefill_environment([&](const char* name) -> const char* {
+                return std::string_view(name) == "STRIX_QWEN_DECODE_IU4_PACK" ? pack_a.c_str() : nullptr;
+            });
+            expect(captured.contains("STRIX_QWEN_DECODE_IU4_PACK"), "the environment capture carries the decode_iu4 pack");
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+        {
+            // decode_q6p=2: q6p32-mse-v2 dense copies (head Q8_0) under fast|turbo; EXACT refuses; unknown values throw.
+            const auto q6 = [&](p::Name tier, const char* value) {
+                auto options = options_for({});
+                p::Inputs inputs;
+                inputs.allow_pending = true;  // FAST decode_q6p is runnable, not ready, until its gate v2 receipt
+                inputs.env = [value](const char* key) -> const char* {
+                    return std::string_view(key) == "STRIX_QWEN_DECODE_Q6P" ? value : nullptr;
+                };
+                options.product_profile = p::resolve(tier, inputs);
+                return decode_cli::initialize_prefill_config({options, {}});
+            };
+            const auto v2 = q6(p::Name::fast, "2");
+            const auto v1 = q6(p::Name::fast, "1");
+            expect(v2.options.qwen_decode_q6p && v2.options.qwen_decode_q6p_v2 && v1.options.qwen_decode_q6p &&
+                   !v1.options.qwen_decode_q6p_v2 &&
+                   v2.options.product_profile.fingerprint() != v1.options.product_profile.fingerprint(),
+                   "decode_q6p=2 selects the mse-v2 dense copies with its own fingerprint");
+            bool refused = false, bad = false;
+            try { static_cast<void>(q6(p::Name::standard, "2")); } catch (const std::invalid_argument&) { refused = true; }
+            try { static_cast<void>(q6(p::Name::fast, "3")); } catch (const std::invalid_argument&) { bad = true; }
+            expect(refused && bad, "decode_q6p=2 is refused under EXACT; an unknown value throws");
+        }
         for (const auto tier : {p::Name::standard, p::Name::quality, p::Name::turbo}) {
             bool refused = false;
-            try { static_cast<void>(run(tier, "1", tier == p::Name::turbo)); }
+            // TURBO: explicit =1 on batched HTTP serving (cohort windows) is refused.
+            try { static_cast<void>(run(tier, "1", tier == p::Name::turbo, tier == p::Name::turbo ? 1U : 0U)); }
             catch (const std::invalid_argument&) { refused = true; }
-            expect(refused, "IU4 candidate is refused in EXACT, quality and HTTP");
+            expect(refused, "IU4 candidate is refused in EXACT, quality and batched HTTP");
+        }
+        {
+            // The single HTTP route (http_batch 0) admits the same IU4 binding as the CLI; =0 stays off.
+            const auto served = run(p::Name::turbo, "1", true);
+            const auto cli_on = run(p::Name::turbo, "1");
+            expect(served.options.qwen_decode_iu4 && served.options.turbo.single_row &&
+                   served.options.turbo.identity() == cli_on.options.turbo.identity(),
+                   "single HTTP route binds the CLI IU4 copies");
+            const auto served_off = run(p::Name::turbo, "0", true);
+            expect(!served_off.options.qwen_decode_iu4 && !served_off.options.turbo.active(), "=0 keeps the single HTTP route native");
         }
     }
     expect(cli.options.turbo.identity() == serve.options.turbo.identity() && cli.options.turbo.active(), "CLI and server resolve the same effective turbo value");
@@ -617,8 +752,31 @@ int main() {
     q6p::iu4::unregister_tensor(&tensor, copy);
     expect(q6p::iu4::count() == 0, "single-row fixtures retired");
 
+    // Rotated copies (iu4r-h256-v1): only the rows launcher (find_rows) sees them; plain consumers never do.
+    q6p::iu4::register_tensor(&tensor, {copy, 70, 2048, backing, q6p::iu4::Layout::tiled_h256, false, true});
+    expect(!q6p::iu4::find(&tensor) && !q6p::iu4::find_q4_g64(&tensor, 70, 2048), "a rotated copy is invisible to plain consumers");
+    {
+        const auto rows = q6p::iu4::find_rows(&tensor);
+        expect(rows && rows->layout == q6p::iu4::Layout::tiled_h256, "the rows launcher finds the rotated copy");
+    }
+    expect(q6p::iu4::tiled_count() == 1U, "a rotated copy counts as a rows copy");
+    expect(q6p::single_row_copy(&tensor, 2048, 70), "a single-row rotated copy takes the one-row q8_rows site");
+    // A graph replay that captured this rows launch (GDN IU4 islands) stays live for the rotated copy, and only for it.
+    expect(q6p::iu4::rows_copy_current(&tensor, copy), "a captured rotated rows copy is current");
+    expect(!q6p::iu4::rows_copy_current(&tensor, copy + 1), "another base is not the captured copy");
+    q6p::iu4::unregister_tensor(&tensor, copy);
+    expect(!q6p::iu4::rows_copy_current(&tensor, copy), "a retired rotated copy is not current");
+    expect(q6p::iu4::tiled_count() == 0U && q6p::iu4::count() == 0U, "rotated copy retired");
+    q6p::iu4::register_tensor(&tensor, {copy, 70, 2048, backing, q6p::iu4::Layout::tiled, false, true});
+    expect(q6p::iu4::rows_copy_current(&tensor, copy), "a captured plain rows copy is current");
+    q6p::iu4::unregister_tensor(&tensor, copy);
+    q6p::iu4::register_tensor(&tensor, {copy, 70, 256, backing, q6p::iu4::Layout::q4_g64});
+    expect(!q6p::iu4::rows_copy_current(&tensor, copy), "a row Q4 copy is not a rows copy");
+    q6p::iu4::unregister_tensor(&tensor, copy);
+
     q6p::iu4::register_tensor(&tensor, {copy, 70, 256, backing, q6p::iu4::Layout::q4_g64});
     expect(!q6p::iu4::find(&tensor) && !q6p::iu4::find_q4_g64(&tensor, 70, 128), "row Q4 is layout and shape checked");
+    expect(!q6p::iu4::find_rows(&tensor), "row Q4 is not a rows-kernel copy");
     expect(q6p::iu4::find_q4_g64(&tensor, 70, 256) != nullptr, "row Q4 is visible to compatible decode sites");
     {
         const q6p::iu4::SuspendScope reference;
@@ -687,6 +845,29 @@ int main() {
         bool zero = bq8[34U] == 0U && bq8[35U] == 0U;
         for (unsigned j = 0; j < 32U; ++j) zero = zero && bq8[36U + j] == 0U;
         expect(zero, "all-zero block -> d 0, q 0");
+    }
+
+    {
+        // Calibration tap site ids (last: the tap stays open for the process): a partly copied launch (GDN input:
+        // qkv and z copied, beta and alpha Q8_0 without a copy) records for its copied segments in segment order; a
+        // non-Q8_0 segment is never named; a launch without a named segment records nothing.
+        namespace fs = std::filesystem;
+        const auto dir = fs::temp_directory_path() / "strix-onfly-i4-tests-tap";
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        q6p::iu4::tap_open(dir.string());
+        static const unsigned char qkv[1] = {}, z[1] = {}, beta[1] = {}, alpha[1] = {};
+        const auto id_qkv = q6p::iu4::tap_name(qkv, "blk.0.attn_qkv.weight", 8192U, 2048U);
+        const auto id_z = q6p::iu4::tap_name(z, "blk.0.attn_gate.weight", 4096U, 2048U);
+        const unsigned char* const site[4] = {qkv, z, beta, alpha};
+        const std::uint32_t q8_types[4] = {0U, 0U, 0U, 0U}, typed[4] = {0U, 12U, 0U, 0U};
+        std::uint32_t ids[4] = {};
+        const unsigned named = q6p::iu4::tap_site_ids(site, q8_types, 4U, ids);
+        expect(named == 2U && ids[0] == id_qkv && ids[1] == id_z && id_qkv != id_z,
+               "a partly copied site records for its copied segments, in segment order");
+        expect(q6p::iu4::tap_site_ids(site, typed, 4U, ids) == 1U && ids[0] == id_qkv,
+               "a non-Q8_0 segment is never named");
+        expect(q6p::iu4::tap_site_ids(site + 2, q8_types, 2U, ids) == 0U, "a site without a copy records nothing");
     }
 
     if (failures) { std::cerr << failures << " failure(s)\n"; return 1; }

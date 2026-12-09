@@ -65,6 +65,7 @@ add_library(strix_cuda_core_kernels STATIC
     ${_cc_root}/src/cuda/core/amd_math_tables.cu  # gfx1151 math tables read by recur_decode.cu
     ${_cc_root}/src/cuda/core/step_inputs.cu  # X3 step-input scatter (plain / tree / fed rows / slots)
     ${_cc_root}/src/cuda/core/lookup_cuda.cu  # K10c token lookup family
+    ${_cc_root}/src/cuda/core/spec_accept.cu  # STRIX_SPEC_DEVICE_ACCEPT greedy accept + token ring
     ${_cc_root}/src/cuda/core/embed_splice.cu)  # provided embedding rows (session/embed_splice_device.hpp)
 option(STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH "Prefetch dense MMA weights before the PDL wait" OFF)
 if(STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH)
@@ -292,6 +293,11 @@ if(TARGET strix_inkling2_mini_checkpoint)
 endif()
 
 if(BUILD_TESTING)
+    # STRIX_SPEC_DEVICE_ACCEPT kernel entry: compile-only (the host test checks the shared accept body).
+    add_executable(cuda_core_spec_accept_compile ${_cc_root}/tests/cuda_core/spec_accept_compile.cu)
+    target_link_libraries(cuda_core_spec_accept_compile PRIVATE strix_cuda_core_kernels)
+    target_compile_options(cuda_core_spec_accept_compile PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${_cc_mini_warnings}>")
+
     add_executable(cuda_core_prepared_kv_view_test ${_cc_root}/tests/cuda_core/prepared_kv_view_test.cu)
     target_link_libraries(cuda_core_prepared_kv_view_test PRIVATE strix_cuda_core_kernels)
     target_include_directories(cuda_core_prepared_kv_view_test PRIVATE ${_cc_root}/src)

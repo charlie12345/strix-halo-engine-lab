@@ -48,6 +48,9 @@ inline constexpr bool require_width_identity = true;
 } // namespace solo
 } // namespace decode
 inline constexpr std::string_view kind = "model";
+namespace policy {
+inline constexpr bool served_speculation_floor = true;
+} // namespace policy
 inline constexpr std::string_view weights = "q8_0";
 } // namespace drafter
 namespace formats {
@@ -59,6 +62,8 @@ inline constexpr std::string_view normalization = "f32";
 } // namespace formats
 namespace gates {
 inline constexpr std::string_view fast_v2 = "k-gatev2-q4k-l2048-r120-v1";
+inline constexpr std::string_view fast_v2_a8_envelope = "gatev2-q4k-a8env-l2048-r120-v1";
+inline constexpr std::string_view fast_v2_prompt = "gatev2-ud-q4kxl-l2048-r120-v1";
 } // namespace gates
 namespace gdn {
 inline constexpr std::int64_t conv_kernel = 4;

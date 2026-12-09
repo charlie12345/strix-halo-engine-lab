@@ -36,6 +36,7 @@ struct ReplicaProxyConfig {
     std::size_t affinity_entries = 4096;
     std::size_t block_bytes = 1024;
     bool work_aware = false;
+    bool pair = false;  // use the pair capacity tie-break and report the active serving form
     std::uint64_t kv_bytes_per_token = 0;  // explicit model/layout estimate for request placement
 };
 
@@ -61,7 +62,7 @@ public:
     [[nodiscard]] Json status() const;
 
 private:
-    struct Counters { std::uint64_t forwarded = 0, failed = 0, by_session = 0, by_prefix = 0, by_load = 0; };
+    struct Counters { std::uint64_t forwarded = 0, failed = 0, by_session = 0, by_prefix = 0, by_load = 0, refused = 0, unverified = 0; };
     void forward(const HttpRequest& request, HttpResponseWriter& response);
     ReplicaState probe(std::size_t replica, const std::string& connect_host) const;
 
@@ -69,6 +70,7 @@ private:
     ReplicaRouter router_;
     mutable std::mutex mutex_;
     std::vector<std::string> connect_hosts_; // populated once by policy admission, before serving
+    std::string admitted_execution_;         // the workers' common execution_identity (empty: not published)
     std::vector<ReplicaState> states_;
     std::vector<std::uint64_t> generations_; // advances when a slot's worker or availability changes
     std::vector<Counters> counters_;

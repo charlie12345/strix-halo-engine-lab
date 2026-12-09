@@ -800,6 +800,21 @@ void paged_inkling_policy() {
           "CUDA quantized paged KV declines the chained draft/verify graph");
     check(!resident_draft_graph_kv_supported(Form::bf16, false, true, true),
           "mapped host KV declines the chained draft/verify graph");
+    using strix::serve::resident_draft_graph_kv_admits;
+    const bool chain_probe = strix::serve::cuda_paged_quantized_kv_probe();
+    for (const Form form : {Form::e4m3_e8m0_g32, Form::nvfp4_g16_paged}) {
+        check(resident_draft_graph_kv_admits(form, true, true, true, true) &&
+              !resident_draft_graph_kv_admits(form, false, true, true, true) &&
+              !resident_draft_graph_kv_admits(form, true, true, false, true) &&
+              !resident_draft_graph_kv_admits(form, true, true, true, false),
+              "CUDA compressed draft/verify requires a paged row-split probe");
+        check(resident_draft_graph_kv_supported(form, true, false, true, true) ==
+                  (chain_probe && strix::serve::resident_kv_windows_supported(form, true, false)) &&
+              !resident_draft_graph_kv_supported(form, true, true, true, true),
+              "CUDA compressed graph resolves the explicit probe and respects the host-tail veto");
+    }
+    check(!resident_draft_graph_kv_admits(Form::int8_token, true, true, true, true),
+          "the CUDA probe does not re-admit the faulting INT8 graph");
     kvp::Request cuda_int8;
     kvp::set(cuda_int8, "int8");
     check(!mini_kv_paged("cuda", Name::fast, 0U, cuda_int8), "CUDA page-only forms still require the layout switch");

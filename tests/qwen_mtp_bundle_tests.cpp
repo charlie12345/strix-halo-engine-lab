@@ -23,7 +23,7 @@ template<class F> void refuses(F f) {
     require(threw,"expected refusal");
 }
 // A header-only GGUF v3 (no tensors) declaring the drafter-target identity keys discovery reads.
-std::string target_gguf(std::uint32_t layers) {
+std::string target_gguf(std::uint32_t layers, std::uint32_t hidden=2560U) {
     std::string out("GGUF");
     const auto u32=[&](std::uint32_t v) { for(int i=0;i<4;++i)out.push_back(static_cast<char>((v>>(8*i))&255U)); };
     const auto u64=[&](std::uint64_t v) { for(int i=0;i<8;++i)out.push_back(static_cast<char>((v>>(8*i))&255U)); };
@@ -31,7 +31,7 @@ std::string target_gguf(std::uint32_t layers) {
     u32(3);u64(0);u64(3);
     str("general.architecture");u32(8);str("qwen4exp");
     str("qwen4exp.block_count");u32(4);u32(layers);
-    str("qwen4exp.embedding_length");u32(4);u32(2560);
+    str("qwen4exp.embedding_length");u32(4);u32(hidden);
     out.resize((out.size()+31U)/32U*32U,char{0});
     return out;
 }
@@ -211,6 +211,53 @@ int main(int argc,char** argv) try {
             std::count(nd_text.begin(),nd_text.end(),'\n')==1,"missing bundle is one notice and plain decode");
     }
     {
+        const auto model_dir=dir/"qwen4-only";
+        std::filesystem::create_directories(model_dir/"MTP");
+        const auto qwen_model=model_dir/"target.gguf";
+        write(qwen_model,target_gguf(40U,2048U));
+        const auto& draft=strix::mtp_qwen4_draft_profile;
+        const auto qwen_sidecar=model_dir/"MTP"/draft.logical_name;
+        const auto parse_deferred=[&](std::vector<std::string> args) {
+            std::vector<char*> pointers;
+            for (auto& arg:args) pointers.push_back(arg.data());
+            return parse_options(static_cast<int>(pointers.size()),pointers.data(),true,{},DecodeAssets::defer);
+        };
+        std::vector<std::string> cli{"decode",qwen_model.string()};
+        for (int token=1;token<=17;++token) cli.push_back(std::to_string(token));
+        cli.insert(cli.end(),{"--generate","16"});
+        auto stale=cli;
+        stale.insert(stale.end(),{"--mtp","--mtp-sidecar","old.gguf","--mtp-sidecar-sha256",std::string(64,'1')});
+        std::string stale_refusal;
+        try { (void)parse_deferred(stale); } catch(const std::invalid_argument& error) { stale_refusal=error.what(); }
+        require(stale_refusal.find("drafter=qwen4-1207")!=std::string::npos &&
+                stale_refusal.find("size or SHA-256 pin differs")!=std::string::npos,"a typed SHA cannot bypass the 1207 pin");
+        std::vector<std::vector<std::string>> routes;
+        for (const std::string tier:{"exact","fast","turbo"}) {
+            for (const auto* slots:{"cli","auto","0","1","4","8","16","32","64"}) {
+                auto args=cli;
+                args.insert(args.end(),{"--profile",tier});
+                if (std::string_view(slots)!="cli") {
+                    args.push_back("--http-serve");
+                    if (std::string_view(slots)!="auto") args.insert(args.end(),{"--http-batch",slots});
+                }
+                std::string refusal;
+                try { (void)parse_deferred(args); } catch(const std::invalid_argument& error) { refusal=error.what(); }
+                require(refusal.find("drafter=qwen4-1207")!=std::string::npos &&
+                        refusal.find(draft.source_path)!=std::string::npos,"missing Qwen4 sidecar refuses CLI and served routes");
+                routes.push_back(std::move(args));
+            }
+        }
+        cli.push_back("--no-mtp");
+        require(!parse_deferred(cli).mtp.enabled,"Qwen4 target-only opt-out needs no sidecar");
+        write(qwen_sidecar,"fixture");
+        std::filesystem::resize_file(qwen_sidecar,draft.sidecar_bytes);
+        for (const auto& args:routes) {
+            const auto picked=parse_deferred(args);
+            require(picked.mtp.enabled && picked.mtp.sidecar==qwen_sidecar.string() &&
+                    picked.mtp.sidecar_sha256==draft.sidecar_sha256,"all routes and tiers resolve the 1207 pin");
+        }
+    }
+    {
         // Discovery of a registry drafter beside the model (no bundle json): the shipped MTP/ layout, by size.
         const auto model_dir=dir/"profile-model";std::filesystem::create_directories(model_dir/"MTP");
         const auto pmodel=model_dir/"target.gguf";write(pmodel,target_gguf(48));
@@ -368,10 +415,10 @@ int main(int argc,char** argv) try {
                 "registry bundle equals the recipe option");
         }
         // Qwen4-35B-A3B verifies in the batched window (HC rows: Q8_0 injection trait; routed union: the exact grouped
-        // profile without A8) at draft depth 1 (window rows 2). Its draft head is the static prefix vocabulary (the
+        // profile without A8) at the adaptive bundle depth (window rows 2/4/8). Its draft head is the static prefix vocabulary (the
         // 98304 most frequent BPE ids plus the 33 added ids 248044..248076) plus the context head over Q8_0 rows.
-        inputs.sidecar="qwen4-35b-a3b-mtp-q8_0.gguf";inputs.vocabulary_dir.clear();
-        const auto q4=profile_mtp_bundle_arguments(*find_mtp_draft_profile("qwen4-base"),inputs);
+        inputs.sidecar="qwen4-35b-a3b-mtp-1207-q8_0.gguf";inputs.vocabulary_dir.clear();
+        const auto q4=profile_mtp_bundle_arguments(*find_mtp_draft_profile("qwen4-1207"),inputs);
         bool union_rows=false,hyper_rows=false,q4_rows=false,chain=false,pinned=false;
         std::map<std::string,std::string> q4_map;
         for(std::size_t k=0;k<q4.argv.size();++k) {
@@ -380,19 +427,21 @@ int main(int argc,char** argv) try {
             hyper_rows|=argument=="--mtp-window-hyper-mix";
             q4_rows|=argument=="--mtp-draft-q4";
             chain|=argument=="--mtp-draft-chain";
-            pinned|=argument==std::string(find_mtp_draft_profile("qwen4-base")->sidecar_sha256);
+            pinned|=argument==std::string(find_mtp_draft_profile("qwen4-1207")->sidecar_sha256);
             if(argument.starts_with("--") && k+1<q4.argv.size() && !q4.argv[k+1].starts_with("--")) q4_map[argument]=q4.argv[k+1];
         }
-        // kept: the union, the HC rows, the context head; the draft vocabulary is the prefix spec; dropped: the Q4 copy
-        require(union_rows && hyper_rows && !q4_rows && chain && pinned && q4.argv.size()+1U==built.argv.size(),
-            "the Qwen4 registry bundle drops exactly the Q4 draft head switch");
+        // kept: the union, the HC rows, the context head and (single request, measured) the Q4_0 prefix rows; the draft
+        // vocabulary is the prefix spec: the bundle carries the recipe's options unchanged in count
+        require(union_rows && hyper_rows && q4_rows && chain && pinned && q4.argv.size()==built.argv.size(),
+            "the single-request Qwen4 registry bundle keeps the Q4 draft head switch beside the prefix vocabulary");
         require(q4_map["--mtp-draft-vocab"]=="prefix:98304,controls:248044-248077" &&
                 q4_map["--mtp-draft-context-vocab"]=="4096", "the Qwen4 registry bundle carries the prefix vocabulary");
-        require(q4_map["--mtp-candidate-depth"]=="1" && q4_map["--mtp-target-window-rows"]=="2" &&
-                q4_map["--mtp-target-window-rows-set"]=="2", "the Qwen4 registry bundle drafts at depth 1 (2-row window)");
+        require(q4_map["--mtp-candidate-depth"]=="7" && q4_map["--mtp-target-window-rows"]=="8" &&
+                q4_map["--mtp-target-window-rows-set"]=="2,4,8",
+                "the Qwen4 registry bundle keeps the adaptive depth and its 2/4/8-row windows");
         constexpr auto control = "STRIX_MTP_PROFILE_DRAFT_DEPTH";
         const auto option = [&](std::string_view key) {
-            const auto plan = profile_mtp_bundle_arguments(*find_mtp_draft_profile("qwen4-base"), inputs);
+            const auto plan = profile_mtp_bundle_arguments(*find_mtp_draft_profile("qwen4-1207"), inputs);
             const auto it = std::ranges::find(plan.argv, key);
             require(it != plan.argv.end() && std::next(it) != plan.argv.end(), "Qwen4 bundle option is present");
             return *std::next(it);
@@ -403,6 +452,14 @@ int main(int argc,char** argv) try {
         env(control, "3");
         require(option("--mtp-candidate-depth") == "3" && option("--mtp-target-window-rows-set") == "4",
                 "explicit depth chooses one compatible owner");
+        // A depth between window capacities fills the next window instead of leaving it unfilled (the option parser
+        // refuses candidate depth < rows - 1, and the bundle then fell back to serial decode).
+        env(control, "2");
+        require(option("--mtp-candidate-depth") == "3" && option("--mtp-target-window-rows-set") == "4",
+                "depth 2 drafts the full 4-row window");
+        env(control, "5");
+        require(option("--mtp-candidate-depth") == "7" && option("--mtp-target-window-rows") == "8",
+                "depth 5 drafts the full 8-row window");
         env(control, "3tail");
         refuses([&] { (void)option("--mtp-candidate-depth"); });
         env(control, "");
@@ -416,7 +473,28 @@ int main(int argc,char** argv) try {
                 "an explicit depth wins on the served command");
         env(control, "");
         inputs.served = false;
-        require(option("--mtp-target-window-rows-set") == "2", "the single-request command keeps the depth-1 default");
+        // Q4_0 prefix head: default on every route (the single request and the served cohort resolve the same rule);
+        // =0 keeps the target's Q8_0 rows on both; the full draft head has no subset to requantize.
+        const auto has = [&](std::string_view key) {
+            const auto plan = profile_mtp_bundle_arguments(*find_mtp_draft_profile("qwen4-1207"), inputs);
+            return std::ranges::find(plan.argv, key) != plan.argv.end();
+        };
+        require(has("--mtp-draft-q4") && has("--mtp-draft-vocab"), "single-request Qwen4 drafts Q4_0 prefix rows");
+        inputs.served = true;
+        require(has("--mtp-draft-q4") && has("--mtp-draft-vocab"), "served Qwen4 drafts the same Q4_0 prefix rows");
+        env("STRIX_MTP_PROFILE_DRAFT_Q4", "0");
+        require(!has("--mtp-draft-q4") && has("--mtp-draft-vocab"), "STRIX_MTP_PROFILE_DRAFT_Q4=0 keeps Q8_0 rows served");
+        inputs.served = false;
+        require(!has("--mtp-draft-q4") && has("--mtp-draft-vocab"), "STRIX_MTP_PROFILE_DRAFT_Q4=0 keeps Q8_0 rows");
+        env("STRIX_MTP_PROFILE_DRAFT_Q4", "");
+        env("STRIX_MTP_PROFILE_DRAFT_VOCAB", "0");
+        require(!has("--mtp-draft-q4"), "the full draft head has no Q4 subset");
+        env("STRIX_MTP_PROFILE_DRAFT_VOCAB", "");
+        require(option("--mtp-target-window-rows-set") == "2,4,8",
+                "the single-request command takes the same adaptive window set as the served one");
+        env(control, "1");
+        require(option("--mtp-target-window-rows-set") == "2", "the depth-1 switch restores the 2-row window");
+        env(control, "");
     }
     write(sidecar,"bad");refuses([&]{parse(base);});
     const auto cache=dir/"cache";int dumps=0;

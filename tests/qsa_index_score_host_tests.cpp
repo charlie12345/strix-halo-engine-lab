@@ -1,8 +1,78 @@
 #include "qsa_index_score_fixture.hpp"
 #include "strix/prefill_identity.hpp"
 #include "strix/qsa_prefill_stage_plan.hpp"
+#include "../src/attn_core/index_score_band.hpp"
+#include "../src/attn_core/select_radix3_rule.hpp"
+#include <cstdint>
 #include <iostream>
 #include <limits>
+
+namespace {
+// Band cut (idx::band_above / band_ranks_before / band_take_valid, used by the QSA band selector instead of a second
+// radix pass): for approximate scores within delta of the exact ones, the blocks above the band plus the first
+// k - G band blocks in (exact order key descending, block ascending) are the exact top-k in that order, as a set.
+// Exact values are quantised so ties are frequent; approximate values move by at most delta (+-delta at the edges).
+void band_cut_matches_exact_topk() {
+    namespace idx = strix::attn_core::idx;
+    using strix::attn_core::select::radix3::rule::order_key;
+    constexpr float kNegInf = -std::numeric_limits<float>::infinity();
+    std::uint64_t seed = 0x9e3779b97f4a7c15ULL;
+    const auto next = [&] { seed ^= seed << 13U; seed ^= seed >> 7U; seed ^= seed << 17U; return seed; };
+    unsigned cut_cases = 0U;
+    for (unsigned trial = 0; trial < 4000U; ++trial) {
+        const unsigned n = 64U + static_cast<unsigned>(next() % 1500U), k = 1U + static_cast<unsigned>(next() % 96U);
+        const float delta = trial % 5U == 0U ? 0.0F : 0.001F * static_cast<float>(1U + next() % 64U);
+        const unsigned levels = 2U + static_cast<unsigned>(next() % 400U);
+        std::vector<float> e(n), a(n);
+        for (unsigned b = 0; b < n; ++b) {
+            e[b] = trial % 7U == 0U && b % 9U == 0U ? kNegInf : static_cast<float>(next() % levels) * 0.004F;
+            const unsigned pick = static_cast<unsigned>(next() % 5U);
+            // 0.999 delta: the float sum e + move must stay within delta of e (the scorer bounds have far more slack).
+            const float edge = 0.999F * delta;
+            const float move = pick == 0U ? edge : pick == 1U ? -edge
+                : edge * (static_cast<float>(next() % 2001U) / 1000.0F - 1.0F);
+            a[b] = e[b] > kNegInf ? e[b] + move : e[b];
+        }
+        // Exact top-k (key descending, block ascending) over counting values.
+        std::vector<unsigned> order(n);
+        for (unsigned b = 0; b < n; ++b) order[b] = b;
+        const auto before = [](const std::vector<float>& v) {
+            return [&v](unsigned x, unsigned y) { return idx::band_ranks_before(order_key(v[x]), x, order_key(v[y]), y); };
+        };
+        std::sort(order.begin(), order.end(), before(e));
+        std::vector<unsigned> want;
+        for (unsigned b : order) if (want.size() < k && e[b] > kNegInf) want.push_back(b);
+        if (want.size() < k) continue;  // the selector's few-values path, not the band
+        std::sort(order.begin(), order.end(), before(a));
+        const float t = a[order[k - 1U]];
+        std::vector<unsigned> band, got;
+        unsigned above = 0U;
+        for (unsigned b = 0; b < n; ++b) {
+            if (idx::in_band(a[b], t, delta)) band.push_back(b);
+            else if (idx::band_above(a[b], t, delta)) { ++above; got.push_back(b); }
+        }
+        if (!idx::band_take_valid(above, k, static_cast<unsigned>(band.size()))) {
+            if (band.size() <= idx::kBandRankCapacity) throw std::runtime_error("band cut: valid case refused");
+            continue;  // large band: the selector keeps its full pass
+        }
+        const unsigned slots = k - above;
+        for (unsigned j : band) {  // the device rank: counting members that precede j
+            unsigned rank = 0U;
+            for (unsigned l : band)
+                rank += e[l] > kNegInf && idx::band_ranks_before(order_key(e[l]), l, order_key(e[j]), j) ? 1U : 0U;
+            if (e[j] > kNegInf && rank < slots) got.push_back(j);
+        }
+        std::sort(got.begin(), got.end());
+        std::sort(want.begin(), want.end());
+        if (got != want) throw std::runtime_error("band cut differs from the exact top-k");
+        ++cut_cases;
+    }
+    if (cut_cases < 1500U) throw std::runtime_error("band cut: too few exercised cases");
+    if (!idx::band_take_valid(0U, 1U, 1U) || idx::band_take_valid(3U, 3U, 9U) || idx::band_take_valid(0U, 5U, 4U) ||
+        idx::band_take_valid(0U, 5U, idx::kBandRankCapacity + 1U))
+        throw std::runtime_error("band_take_valid boundaries");
+}
+}  // namespace
 
 int main() try {
     using namespace index_fixture;
@@ -31,6 +101,14 @@ int main() try {
         prefill_identity_hash(3U) == UINT64_C(0xde0052de9ed6494d), "main identity bytes changed");
     require(index_wmma_unqualified_route(score, kFastPrefillQsa) &&
         !index_wmma_unqualified_route(score, kFastPrefillHc), "MTP/nested exclusion");
+    // Scorer admission: every FAST-class attend route (fast QSA or eight-head), ordinary prefill, option active.
+    require(index_score_wmma_admitted(0U, true, true, false), "eight-head / fast QSA route must run the WMMA scorer");
+    require(!index_score_wmma_admitted(0U, true, false, false), "option off (EXACT, default FAST) keeps the exact scorer");
+    require(!index_score_wmma_admitted(0U, false, true, false), "exact attend route keeps the exact scorer");
+    require(!index_score_wmma_admitted(1U, true, true, false) && !index_score_wmma_admitted(3U, true, true, false),
+        "only ordinary prefill part 2 scores with WMMA");
+    require(!index_score_wmma_admitted(0U, true, true, true), "suppressed indexer rows keep the exact scorer");
+    require(!(resolve_prefill_options(empty) & score), "the default mask never admits the scorer");
     const auto tall = [](const char* key) -> const char* {
         return std::string_view(key) == "STRIX_PREFILL_INDEX_SCORE_WMMA" ? "2" : nullptr;
     };
@@ -68,6 +146,7 @@ int main() try {
     auto b = selected_blocks(ties.data(), static_cast<unsigned>(ties.size()));
     SelectionChanges m; m.add(a, a); m.add(a, b);
     require(m.rows == 2U && m.changed == 1U && m.maximum == 2U && m.mean() == 1.0, "selection statistic");
-    std::cout << "PASS host controls/default identity, headwise ReLU, FP32/panel oracle, 1536 budget/ties/selection metrics\n";
+    band_cut_matches_exact_topk();
+    std::cout << "PASS host controls/default identity, headwise ReLU, FP32/panel oracle, 1536 budget/ties/selection metrics, band cut\n";
     return 0;
 } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

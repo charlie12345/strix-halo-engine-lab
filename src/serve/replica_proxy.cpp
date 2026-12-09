@@ -1,5 +1,6 @@
 #include "strix/serve/replica_proxy.hpp"
 
+#include "strix/serve/deployment.hpp"
 #include "strix/serve/http_client.hpp"
 
 #include <algorithm>
@@ -113,7 +114,7 @@ void require_distinct_replicas(const std::vector<ReplicaEndpoint>& replicas) {
 
 ReplicaProxy::ReplicaProxy(ReplicaProxyConfig config)
     : config_(std::move(config)),
-      router_(config_.replicas.size(), config_.affinity_entries, config_.block_bytes, config_.work_aware),
+      router_(config_.replicas.size(), config_.affinity_entries, config_.block_bytes, config_.work_aware, config_.pair),
       states_(config_.replicas.size()), generations_(config_.replicas.size()), counters_(config_.replicas.size()) {}
 
 ReplicaState ReplicaProxy::probe(std::size_t replica, const std::string& connect_host) const {
@@ -149,6 +150,23 @@ void ReplicaProxy::admit_distinct_workers() {
         if (states.size() != r + 1)
             throw std::invalid_argument(replica_label(config_.replicas[r]) + " did not report worker_instance_id");
     }
+    // One execution per placement: a request must return the same tokens whichever worker serves it. A pair launch
+    // requires the identity; otherwise it is required as soon as one worker publishes it.
+    const bool published = std::any_of(states.begin(), states.end(),
+        [](const ReplicaState& state) { return !state.execution_identity.empty(); });
+    std::string execution;
+    if (published || config_.pair) {
+        for (std::size_t r = 0; r < states.size(); ++r) {
+            if (states[r].execution_identity.empty())
+                throw std::invalid_argument(replica_label(config_.replicas[r]) + " did not report execution_identity");
+            if (states[r].execution_identity != states.front().execution_identity)
+                throw std::invalid_argument(replica_label(config_.replicas[r]) +
+                    " executes a different pack, tier, numerical profile or lever set than " +
+                    replica_label(config_.replicas.front()) + " (execution_identity differs)");
+        }
+        execution = states.front().execution_identity;
+    }
+    admitted_execution_ = std::move(execution);
     connect_hosts_ = std::move(connect_hosts);
     states_ = std::move(states);
 }
@@ -157,7 +175,9 @@ void ReplicaProxy::refresh() {
     const bool pinned = !connect_hosts_.empty();
     if (!pinned) {
         for (std::size_t r = 0; r < config_.replicas.size(); ++r) {
+            const auto routed_before = router_.inflight(r);
             auto next = probe(r, {});
+            next.routed_at_probe = std::max(routed_before, router_.inflight(r));
             const std::lock_guard lock(mutex_);
             const bool replaced = states_[r].worker_instance_id != next.worker_instance_id;
             if ((states_[r].healthy && !next.healthy) || replaced) router_.forget(r);
@@ -170,7 +190,11 @@ void ReplicaProxy::refresh() {
     }
 
     std::vector<ReplicaState> next;
-    for (std::size_t r = 0; r < connect_hosts_.size(); ++r) next.push_back(probe(r, connect_hosts_[r]));
+    for (std::size_t r = 0; r < connect_hosts_.size(); ++r) {
+        const auto routed_before = router_.inflight(r);
+        next.push_back(probe(r, connect_hosts_[r]));
+        next.back().routed_at_probe = std::max(routed_before, router_.inflight(r));
+    }
 
     // Publish one sweep together so a changed identity cannot temporarily add a duplicate load slot.
     const std::lock_guard lock(mutex_);
@@ -181,6 +205,8 @@ void ReplicaProxy::refresh() {
                 return peer.worker_instance_id == id;
             }) > 1)
             state.healthy = false;
+        // A replaced worker is routable only with the admitted execution (same pack, tier, numerics, levers).
+        if (!admitted_execution_.empty() && state.execution_identity != admitted_execution_) state.healthy = false;
         const bool replaced = states_[r].worker_instance_id != id;
         if ((states_[r].healthy && !state.healthy) || replaced) router_.forget(r);
         if (states_[r].healthy != state.healthy || replaced) ++generations_[r];
@@ -208,10 +234,15 @@ Json ReplicaProxy::status() const {
         row.set("index", Json(static_cast<std::uint64_t>(r)));
         row.set("endpoint", Json(config_.replicas[r].host + ":" + std::to_string(config_.replicas[r].port)));
         row.set("healthy", Json(s.healthy));
+        if (!s.execution_identity.empty()) row.set("execution_identity", Json(s.execution_identity));
+        if (!admitted_execution_.empty() && s.execution_identity != admitted_execution_)
+            row.set("refusal", Json("execution_identity differs from the admitted workers"));
         row.set("capacity", std::move(capacity));
         row.set("inflight", Json(router_.inflight(r)));
         row.set("forwarded", Json(counters_[r].forwarded));
         row.set("failed", Json(counters_[r].failed));
+        row.set("refused_at_dispatch", Json(counters_[r].refused));
+        row.set("unverified_at_dispatch", Json(counters_[r].unverified));
         row.set("by_session", Json(counters_[r].by_session));
         row.set("by_prefix", Json(counters_[r].by_prefix));
         row.set("by_load", Json(counters_[r].by_load));
@@ -219,6 +250,8 @@ Json ReplicaProxy::status() const {
     }
     Json out = Json::object();
     out.set("replicas", std::move(replicas));
+    if (config_.pair) out.set("pair_decode", Json("replica"));
+    if (!admitted_execution_.empty()) out.set("execution_identity", Json(admitted_execution_));
     out.set("retried_before_send", Json(retried_.load()));
     if (config_.work_aware) out.set("work_aware", Json(true));
     if (config_.kv_bytes_per_token) out.set("kv_bytes_per_token", Json(config_.kv_bytes_per_token));
@@ -263,6 +296,7 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
         std::size_t replica;
         std::uint64_t generation = 0;
         RouteReason reason = RouteReason::none;
+        std::string expect_worker;
         {
             // Selection also publishes affinity. Order both with refresh's health and affinity updates.
             const std::lock_guard lock(mutex_);
@@ -270,6 +304,7 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
             if (replica != kNoReplica) {
                 generation = generations_[replica];
                 reason = router_.last_reason();
+                expect_worker = states_[replica].worker_instance_id;
             }
         }
         if (replica == kNoReplica) {
@@ -299,11 +334,18 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
         out.body = request.body;
         out.connect_timeout_ms = config_.connect_timeout_ms;
         out.idle_timeout_ms = config_.idle_timeout_ms;
-        for (const auto& h : request.headers) if (!hop_by_hop(h.first)) out.headers.push_back(h);
+        for (const auto& h : request.headers)
+            if (!hop_by_hop(h.first) && h.first != kExpectWorkerHeader && h.first != kExpectExecutionHeader)
+                out.headers.push_back(h);
+        // Dispatch-time admission: the worker that accepts this connection checks that it is the instance placed
+        // here and executes the admitted identity, and refuses (409 + x-strix-refusal) before any work otherwise.
+        // This covers a restart or replacement at the same socket between status sweeps.
+        if (!expect_worker.empty()) out.headers.emplace_back(std::string(kExpectWorkerHeader), expect_worker);
+        if (!admitted_execution_.empty()) out.headers.emplace_back(std::string(kExpectExecutionHeader), admitted_execution_);
 
         // Streams (SSE, or any body without a length) pass through as they arrive; a body with a Content-Length is
         // delivered whole, so the client sees the same bytes and the same framing a replica would send.
-        bool started = false, streaming = false, client_lost = false;
+        bool started = false, streaming = false, client_lost = false, refused = false, unverified = false;
         int status = 0;
         std::string content_type, buffered;
         std::vector<std::pair<std::string, std::string>> headers;
@@ -311,6 +353,22 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
         sink.cancelled = [&] { return response.client_gone(); };
         sink.on_head = [&](const HttpClientHead& head) {
             status = head.status;
+            // The worker refused the placement before doing any work: never relay it, place the request again.
+            if (head.status == 409 && head.header(kRefusalHeader) == kRefusalWorkerIdentity) {
+                refused = true;
+                return true;
+            }
+            // Participation: the placed worker names itself on the head once it verified the expectations. A worker
+            // that did not (an older build at the same socket ignores the headers) is never relayed: stop reading,
+            // which cancels its request, quarantine it and place the request again. Only a success answer carries
+            // work (tokens); an error the worker returns before its dispatch check (authentication 401 / 403, a bad
+            // request) did no work and is relayed as is, so an admitted worker's auth failure keeps its status and
+            // its health.
+            if (!expect_worker.empty() && head.status >= 200 && head.status < 300 &&
+                head.header(kAdmittedWorkerHeader) != expect_worker) {
+                unverified = true;
+                return false;
+            }
             content_type = head.header("content-type");
             for (const auto& h : head.headers)
                 if (!hop_by_hop(h.first) && h.first != "content-type" && h.first != "cache-control"
@@ -328,12 +386,30 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
             return true;
         };
         sink.on_data = [&](std::string_view data) {
+            if (refused || unverified) return true;
             if (!streaming) { buffered.append(data); return true; }
             if (!response.write(data)) { client_lost = true; return false; }
             return true;
         };
         const auto result = http_exchange(out, sink);
         placement.release();
+
+        if (refused || unverified) {
+            // Same quarantine as a failed status probe; the next sweep re-admits the worker only with the admitted
+            // execution. Nothing of this attempt reached the client, so another replica may take the request.
+            {
+                const std::lock_guard lock(mutex_);
+                if (generations_[replica] == generation) {
+                    states_[replica].healthy = false;
+                    ++generations_[replica];
+                    router_.forget(replica);
+                }
+                ++(refused ? counters_[replica].refused : counters_[replica].unverified);
+            }
+            excluded |= 1ULL << replica;
+            ++retried_;
+            continue;
+        }
 
         if (!result.ok && !result.cancelled) {
 #ifdef STRIX_REPLICA_PROXY_TEST_PAUSE

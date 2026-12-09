@@ -14,8 +14,10 @@ logits completos y estado final iguales a la ejecución en un nodo a 32K, 128K y
 32,771 tokens. Prefill 32K **12.1-12.3 s (~2,660-2,710 tok/s)** frente a 19.2 s en un nodo; 128K
 **46.5-46.9 s (~2,800 tok/s)** frente a 79.8 s.
 
-El resolvedor ejecuta las peticiones cortas íntegramente en el rango 0, sin conexión
-ni traspaso. En otro caso, canaliza un prefijo legal, restaura la ejecución del
+El resolvedor ejecuta las peticiones cortas íntegramente en el rango 0, sin costura
+ni traspaso. Antes, ambos rangos abren el enlace e intercambian un registro de admisión
+con el prefijo, el protocolo y un estado (`pair_rank_startup`); un rechazo en
+cualquiera de los dos detiene ambos rangos con el motivo. En otro caso, canaliza un prefijo legal, restaura la ejecución del
 modelo completo en el rango 0 y consume el sufijo antes de la generación. Los
 prefijos simples requieren mosaicos completos o una cola de al menos 16 filas que
 sea múltiplo de ocho. MTP respeta además su escalera real de propietarios; su
@@ -141,6 +143,20 @@ archivo de costes (`STRIX_QWEN_PF_PIPE_COSTS`) puede añadir un objeto `attentio
 de costes ofrece también cortes de media capa. El tipo de corte y el equilibrio de media capa
 son código compartido (`strix/pair/pipe.hpp`, `strix/pair/balance.hpp`) para cualquier motor
 cuyas capas tengan dos subbloques residuales.
+
+Un archivo de costes también pone precio al mapa intercalado (v > 1) por defecto: las filas por capa
+del bucket, la cabeza sobre una ventana y el salto de trama medido (`fixed_ms`,
+`transfer_ms_per_row`) alimentan `pair::stage_cost_from_layers` (compartido). El ejecutor de etapas
+intercaladas ejecuta etapas de capas enteras y rechaza un medio corte (`stage maps run whole-layer
+cuts`, también con un `STRIX_PAIR_STAGE_MAP` explícito como `0,6,12,19.5,26,33,40`), así que el mapa
+por defecto no ofrece medios cortes (`pair::stage_maps_run_half_cuts` es falso y la línea muestra
+`half-cuts=off`). La búsqueda de media capa `pair::balance_map_wall_halves` tiene pruebas de host
+para el ejecutor que los ejecute; sin medio corte legal devuelve exactamente el mapa de capas
+enteras. Antes, un archivo de costes desactivaba el intercalado. La línea `qwen-pair stage-map-balance=` indica `costs=measured-bucket|compiled` y
+`half-cuts=on|off`. Para calibrar un modelo de otra profundidad, usa
+`tools/qualification/qwen_pair_costs.py --layers N` (40 para Qwen4 35B-A3B). El mapa solo
+reordena ventanas, así que los bits no cambian. El efecto en velocidad es una predicción hasta que haya un
+recibo del par con el archivo calibrado.
 
 El empaquetado (rango 0) y la dispersión (rango 1) de la costura movían las filas de cada
 fragmento con 3 x 4,096 copias pequeñas de dispositivo (~27 ms por fragmento en cada rango).

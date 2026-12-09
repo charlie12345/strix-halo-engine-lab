@@ -4,6 +4,7 @@
 #include "strix/pair/pipe.hpp"
 #include "strix/pair/prefill_frame_plan.hpp"
 #include "strix/pair/regime.hpp"
+#include "strix/pair/stage_map.hpp"
 #include "strix/qwen_prefill_pipeline.hpp"
 #include "strix/lever.hpp"
 #include "strix/env_flags.hpp"
@@ -14,10 +15,12 @@
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <span>
 #include <string>
+#include <string_view>
 
 namespace strix::qwen_pp {
 // Interior cut layers of the model; a cut at or past the model's last layer is never legal (legal_cuts scans only
@@ -469,5 +472,70 @@ inline PromptRoute handoff_route(PromptRoute resolved, std::uint64_t tiled_end, 
     resolved.prefix = std::min(resolved.prefix, tiled_end);
     if (resolved.prefix <= tile_rows) resolved.prefix = 0U;
     return resolved;
+}
+// Stage costs of the interleaved (v > 1) pair prefill, as data for the shared pair::balance_map_wall (Home: shared
+// mechanism pair/stage_map.hpp; only these numbers are Qwen's). Calibrated on Qwen4 UD TURBO 8K, 2048-row windows,
+// uniform v=3 map (k-pf2run t8 step lines: ~17.8 ms per layer step, ~11 ms hop for 20,496 B/row, ~22 ms head on the
+// last window) and the one-node TURBO growth 8K -> 32K (2,355 -> 9,950 ms) carried by the attention layers
+// ((layer + 1) % attention_interval == 0). The link term is the seam row at 4.58 GB/s plus 2 ms per frame. Scheduling
+// only: the map changes no bit (v=2 and v=3 maps are bitwise equal to one node), and both ranks compute the same map.
+// The scope those numbers were measured in: the seam row of the calibrated geometry (20,496 B), attention every
+// fourth layer, 2048-row windows, the tiers the v=3 map was measured on (exact and turbo; k-pf2run), and a USB4 link.
+// Outside it the default keeps the incumbent v = 1 cut (an explicit STRIX_PAIR_STAGE_MAP still selects any map); the
+// reason is printed. Empty: inside the calibration scope.
+inline std::string stage_cost_model_scope_refusal(const PairGeometry& geometry, std::uint32_t attention_interval,
+                                                  std::string_view transport, std::uint32_t window_rows, std::string_view tier) {
+    constexpr std::uint64_t calibrated_seam_row_bytes = 20496U;
+    constexpr std::uint32_t calibrated_attention_interval = 4U;
+    constexpr std::uint32_t calibrated_window_rows = 2048U;
+    if (geometry.seam.row_bytes() != calibrated_seam_row_bytes)
+        return "seam row " + std::to_string(geometry.seam.row_bytes()) + " B outside the calibrated geometry";
+    if (attention_interval != calibrated_attention_interval) return "attention interval outside the calibrated geometry";
+    if (window_rows != calibrated_window_rows)
+        return "window of " + std::to_string(window_rows) + " rows outside the calibrated 2048-row windows";
+    if (tier != "exact" && tier != "turbo") return "tier " + std::string(tier) + " outside the measured exact and turbo tiers";
+    if (!transport.starts_with("usb4")) return "transport " + std::string(transport) + " outside the calibrated USB4 link";
+    return {};
+}
+inline pair::StageCostModel stage_cost_model(const PairGeometry& geometry, std::uint32_t attention_interval) {
+    constexpr double layer_ms_per_row = 0.0087;      // 17.8 ms / 2048 rows per layer step
+    constexpr double attention_ms_per_pair = 1.66e-7;
+    constexpr double link_bytes_per_ms = 4.58e6;     // 4.58 GB/s
+    pair::StageCostModel model;
+    model.layers.resize(geometry.layers);
+    for (std::uint32_t layer = 0; layer < geometry.layers; ++layer) {
+        model.layers[layer].ms_per_row = layer_ms_per_row;
+        if (attention_interval != 0U && (layer + 1U) % attention_interval == 0U) model.layers[layer].ms_per_pair = attention_ms_per_pair;
+    }
+    model.tail_ms = 22.0;
+    model.step_fixed_ms = 2.0;
+    model.hop_latency_ms = 2.0;
+    model.hop_ms_per_row = static_cast<double>(geometry.seam.row_bytes()) / link_bytes_per_ms;
+    return model;
+}
+// Stage costs of the interleaved pair prefill from a measured cost bucket (STRIX_QWEN_PF_PIPE_COSTS, written by
+// tools/qualification/qwen_pair_costs.py from this pair's own profile): per-layer ms per row, the attention sub-block
+// where the bucket carries it (then half-layer cuts are priced from it; see stage_map_half_cuts), the terminal head
+// over one window, and the measured frame hop when the bucket has transfer data (else the hop of the compiled model).
+// The bucket rows already average the attention work of its context, so no causal-pair term is added.
+inline pair::StageCostModel stage_cost_model(const LayerCosts& costs, const PairGeometry& geometry,
+                                             std::uint32_t attention_interval, std::uint32_t window_rows) {
+    if (costs.layers.size() != geometry.layers)
+        throw std::invalid_argument("pair stage costs: the cost bucket and the model differ in layers");
+    const auto compiled = stage_cost_model(geometry, attention_interval);
+    const auto first = costs.has_attention ? std::span<const double>(costs.attention) : std::span<const double>{};
+    auto model = pair::stage_cost_from_layers(costs.layers, first, {}, costs.lm_head * static_cast<double>(window_rows),
+        costs.has_transfer ? costs.fixed_ms : compiled.hop_latency_ms,
+        costs.has_transfer ? costs.transfer_ms_per_row : compiled.hop_ms_per_row);
+    // The step's seam copies are inside the measured transfer; without transfer data keep the compiled step cost.
+    model.step_fixed_ms = costs.has_transfer ? 0.0 : compiled.step_fixed_ms;
+    return model;
+}
+// Half-layer cuts enter the interleaved map only with a measured attention sub-block (an unmeasured split would price a
+// half cut as half of its layer), only inside layers whose feed-forward mix can carry the seam, and only once the shared
+// stage executor runs half cuts (pair::stage_maps_run_half_cuts; today it refuses them, so this offers none).
+inline std::function<bool(std::uint32_t)> stage_map_half_cuts(const LayerCosts* costs, const LegalCuts& legal_half) {
+    if (!pair::stage_maps_run_half_cuts || !costs || !costs->has_attention) return {};
+    return [legal_half](std::uint32_t layer) { return layer < legal_half.size() && legal_half[layer]; };
 }
 } // namespace strix::qwen_pp

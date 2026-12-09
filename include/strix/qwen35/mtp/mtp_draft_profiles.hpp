@@ -7,6 +7,7 @@
 #include <string_view>
 
 #include "strix/model_data/qwen4_35b_a3b.hpp"
+#include "strix/spec/mtp/mtp_draft_projections.hpp"
 
 namespace strix {
 // Qualified MTP draft sidecars and their decode profile (docs/engine/speculative/decode-defaults.md, D-055).
@@ -41,8 +42,9 @@ struct MtpDraftTarget {
     // token, which caps acceptance on short prompts; a target without a profiled context head keeps the full Q8 head.
     bool context_draft_vocab = true;
     // Default draft depth when the target's verify window does not yet amortise wider windows (0: the bundle's depth
-    // and window rows). Measured on Qwen4 C1: depth 1 beats plain, depth 3 does not until the window rows are
-    // weight-shared (per-row Q5_1 down, rows projections); the controller still runs inside this cap.
+    // and window rows, the adaptive controller over 2/4/8-row windows). Qwen4 is 0 since its rows forms are shared:
+    // same-build EXACT C1 (ids equal per prompt) adaptive vs depth 1: short -3.2 %, 2K -14.0 %, 32K TURBO -2.7 % time.
+    // STRIX_MTP_PROFILE_DRAFT_DEPTH=1 restores the depth-1 cap.
     std::uint32_t default_draft_depth = 0;
     // Static draft vocabulary of a target without a shipped draft-vocab directory (0 = none: the full head or the
     // context head above). BPE ids are merge-rank ordered, so the ids below draft_prefix_rows are the frequent ones;
@@ -52,6 +54,9 @@ struct MtpDraftTarget {
     // ids outside the base set); the rows keep the target's Q8_0 head (no Q4 copy). Drafts are verified by the
     // target, so this changes acceptance and draft cost, never the emitted tokens.
     std::uint32_t draft_prefix_rows = 0, draft_control_first = 0, draft_control_end = 0;
+    // Storage of the drafter's projections (spec::MtpDraftProjections): the incumbent Q4_0 copies unless the target
+    // measured another; STRIX_MTP_DRAFT_Q4_ALL=0|1 overrides it. Proposals only (acceptance and draft cost).
+    spec::MtpDraftProjections draft_projections = spec::mtp_draft_projections_incumbent;
 };
 // The --mtp-draft-vocab spec of a target's static prefix vocabulary (empty when the target has none).
 [[nodiscard]] inline std::string mtp_draft_prefix_vocabulary_spec(const MtpDraftTarget& target) {
@@ -68,10 +73,12 @@ inline constexpr MtpDraftTarget mtp_flash_next_target{"qwen4exp", 48U, 2560U, tr
 // Draft vocabulary: the 98304 most frequent BPE ids plus the 33 added tokens 248044 (<|endoftext|>, also eos) ..
 // 248076 (<|audio_pad|>) of the official tokenizer_config.json added_tokens_decoder; the head's rows
 // 248077..248319 are padding to the 248320-row vocab. Base set: 98337 Q8_0 rows (of 248320).
+// Projections: the loaded Q8_0 (gfx1151 Q4_K C1 CLI, qwen4-1207, adaptive depth, strict ABAB x3, ids equal: FAST code
+// 1452.1 -> 1404.9 ms per 128 tokens, tokens per cycle 2.91 -> 3.12; prose 3636.0 -> 3608.0 ms per 256, 2.00 -> 2.12).
 inline constexpr MtpDraftTarget mtp_qwen4_35b_a3b_target{"qwen4exp",
     static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::layers),
-    static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::hidden), true, true, false, 1U,
-    98304U, 248044U, 248077U};
+    static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::hidden), true, true, false, 0U,
+    98304U, 248044U, 248077U, spec::MtpDraftProjections::loaded};
 static_assert(mtp_qwen4_35b_a3b_target.draft_control_end <= model_data::qwen4_35b_a3b::dims::vocab &&
               mtp_qwen4_35b_a3b_target.draft_prefix_rows < mtp_qwen4_35b_a3b_target.draft_control_first,
               "the Qwen4 draft vocabulary ids lie inside the target vocabulary");
@@ -86,6 +93,9 @@ struct MtpDraftProfile {
     float hip_min_probability;   // qualified on HIP (Strix)
     float cuda_min_probability;  // qualified on CUDA (RTX serve); legacy 0.7 until an RTX receipt
     MtpDraftTarget target;
+    // HIP min-p of the FAST tier where it was measured apart from the other tiers (< 0: hip_min_probability).
+    // Applied on the single-request greedy route only (mtp_profile_tier_min_probability), the route it was measured on.
+    float hip_min_probability_fast = -1.0F;
 };
 
 inline constexpr std::array<MtpDraftProfile, 4> mtp_draft_profiles{{
@@ -115,18 +125,21 @@ inline constexpr std::array<MtpDraftProfile, 4> mtp_draft_profiles{{
      "5dfead6ba7840f708945c1da3a288a3292e22e4dceb70630ccefab00cbba1366",
      "4ea7af3e68357e554eb75f47e40275d882f48406fcaced18af1eba71acbfac0c", 0.7F, 0.7F,
      mtp_flash_next_target},
-    // Qwen4-35B-A3B: the release MTP block as the engine's sidecar profile (32 tensors, shared target embedding /
-    // head), converted by tools/qwen4/convert.py --pack q8_0 --mtp-out --mtp-only at 2ec73a5fdb from the official
-    // BF16 (revision 849378c8); the norms are re-based (+1) by the same converter (converter = norm converter).
-    // min-p: the unprofiled HIP default until a Qwen4 acceptance receipt.
-    {"qwen4-base", "9dfa86d8a892f80d465b736379cced4d6888594037ab48562d83bd7f2c6f22a9",
-     "qwen4-35b-a3b-mtp-q8_0.gguf", 926117472ULL,
-     "Qwen/Qwen4-35B-A3B", "849378c8db0d4537b7c6731738147378729d8920",
-     "MTP/qwen4-35b-a3b-mtp-q8_0.gguf",
-     "2ec73a5fdb",
-     "bb17b81ad442026ada7546f8b8b2336c9c6678fd830eb83b8b2d6a4ba68fbfd9",
-     "bb17b81ad442026ada7546f8b8b2336c9c6678fd830eb83b8b2d6a4ba68fbfd9", 0.5F, 0.7F,
-     mtp_qwen4_35b_a3b_target},
+    // Qwen4-35B-A3B, MTP weights updated upstream on 2026-12-07 (target weights unchanged): the published
+    // unsloth/Qwen4-35B-A3B-GGUF MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf (sha256 09ee7bbe..7cf6, 2006805984 bytes) re-laid
+    // into the same 32-tensor census by tools/qwen4/mtp_relayout.py (byte copy; fused hc down_inject split by rows,
+    // the head copies dropped for the shared target tensors; its norms already carry the +1 re-base).
+    {"qwen4-1207", "ba542b5c2c3e7809faf292d334530c95cfff6e5ebf9cd3eecdea1302df874822",
+     "qwen4-35b-a3b-mtp-1207-q8_0.gguf", 926117504ULL,
+     "unsloth/Qwen4-35B-A3B-GGUF", "file-sha256:09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6",
+     "MTP/qwen4-35b-a3b-mtp-1207-q8_0.gguf",
+     "f988f8525f",
+     "b673f6ffe87a4c029c9241f921044c02db3515ec07d684d4f2d978760ac71808",
+     "b673f6ffe87a4c029c9241f921044c02db3515ec07d684d4f2d978760ac71808", 0.5F, 0.7F,
+     mtp_qwen4_35b_a3b_target,
+     // FAST min-p 0.35: gfx1151 Q4_K C1 CLI, Q8_0 projections, 3 interleaved rounds, ids equal: code 1404.9 -> 1394.1 ms,
+     // prose 3627.2 -> 3566.8 ms (3/3 each); EXACT (3326/3232 -> 3619/3636) and TURBO (1422/1420 -> 1476/1483) keep 0.5.
+     0.35F},
 }};
 
 // The recommended draft (final campaign: +10 % decode over the base draft at min-p 0.85).
@@ -146,6 +159,9 @@ inline constexpr const MtpDraftProfile* find_mtp_draft_profile(std::string_view 
     for (const auto& p : mtp_draft_profiles) if (p.name == name) return &p;
     return nullptr;
 }
+inline constexpr const auto& mtp_qwen4_draft_profile = mtp_draft_profiles.back();
+static_assert(mtp_qwen4_draft_profile.name == "qwen4-1207");
+
 inline constexpr const MtpDraftProfile* find_mtp_draft_profile_by_sha256(std::string_view sha256) noexcept {
     for (const auto& p : mtp_draft_profiles) if (p.sidecar_sha256 == sha256) return &p;
     return nullptr;

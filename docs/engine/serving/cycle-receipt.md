@@ -98,3 +98,11 @@ The I/O stall totals are recorded for diagnosis.
 
 The receipt is read-only: it does not change scheduling, drafting or selection, so token ids are those of a
 run without it.
+
+## Time between steps
+
+A serve loop's "between steps" figure counts only busy gaps: gaps after which a request was still running and
+that last less than 1 s (`include/strix/serve/step_gap.hpp`). A gap during which the loop had no running request
+(startup, client turnaround, the next request's prompt) is reported apart as idle seconds, never divided by the step
+count. Where the loop records its between-step work, the busy gap is split into drafting, prompt prefill and the host
+residual. The two-node DeepSeek server prints this split on its `loop profile` and `cohort route between steps` lines.

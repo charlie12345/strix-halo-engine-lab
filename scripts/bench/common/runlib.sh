@@ -12,7 +12,7 @@
 #   KIT_OUT          output root (default ./bench-out)            KIT_BUDGET   seconds for the whole ticket
 #   KIT_PEER         ssh alias of the second node for pair arms   KIT_PEER_ROOT repo checkout on the peer (default: same path)
 #   KIT_SAMPLE_S     sampler period (default 0.2)                 KIT_KEEP_ENV  space-separated STRIX_* names kept by kit_clean_env
-#   KIT_PYTHON       python interpreter (default python3)
+#   KIT_PYTHON       python interpreter (default python3)       KIT_STOP_GRACE_S seconds a stopped run gets after TERM (10)
 #   KIT_GUARD_KEYS (below) guard the start of a run on each rank: see host_preflight.py for every limit
 #   KIT_RECEIPT_COPY_DIR durable directory: kit_summary_done copies summary.txt and every receipt there
 # shellcheck disable=SC2034
@@ -137,16 +137,51 @@ kit_warm_pagecache() {
     kit_log "page-cache warm $(($(date +%s) - t0)) s"
 }
 
-# Sampler: one row per KIT_SAMPLE_S seconds:
-#   time power_uW sclk_Hz temp_mC busy_pct gtt_used_B MemAvailable_kB MemFree_kB evicted_ms [tctl_mC]
-# evicted_ms sums /sys/class/kfd/kfd/proc/<pid>/stats_*/evicted_ms over the run's process and its children.
-# timeout owns a process group. Stop only that group, with a bounded grace period.
+# kit_pid_live PID: true while PID runs (an exited, unreaped child counts as gone).
+kit_pid_live() {
+    local s
+    if { read -r s <"/proc/$1/stat"; } 2>/dev/null; then
+        s=${s##*) }
+        [[ ${s:0:1} != [ZX] ]]
+    else
+        [[ ! -d /proc/self ]] && kill -0 "$1" 2>/dev/null
+    fi
+}
+# kit_group_members PGID: process ids of the group (pgrep, or a /proc scan where pgrep is missing).
+kit_group_members() {
+    local f s rest
+    if command -v pgrep >/dev/null 2>&1; then pgrep -g "$1" 2>/dev/null; return 0; fi
+    for f in /proc/[0-9]*/stat; do
+        { read -r s <"$f"; } 2>/dev/null || continue
+        rest=${s##*) }; read -r _ _ s _ <<<"$rest"
+        [[ $s == "$1" ]] && { f=${f#/proc/}; echo "${f%/stat}"; }
+    done
+    return 0
+}
+# timeout owns a process group. Stop only that group: TERM, wait up to KIT_STOP_GRACE_S (default 10, clamped to the
+# ticket budget) for the leader to exit, then KILL what is left. A GNU timeout leader arms its own -k KILL alarm on
+# ANY signal it receives, so it is not signalled: its processes get the TERM directly and the leader reports the
+# child's status (0 for a clean shutdown, 143 for death by TERM). KIT_STOP_RC is that status (137 after the KILL).
 kit_stop_group() {
-    local pid=${1:-} rc=0
+    local pid=${1:-} rc=0 grace=${KIT_STOP_GRACE_S:-10} left comm='' p n
     KIT_STOP_RC=0
     [[ -n $pid ]] || return 0
-    kill -TERM "$pid" 2>/dev/null || true
-    sleep 1
+    left=$(kit_left)
+    ((left - 2 < grace)) && grace=$((left > 3 ? left - 2 : 1))
+    { read -r comm <"/proc/$pid/comm"; } 2>/dev/null || true
+    if [[ $comm == timeout ]]; then
+        # The group plus the leader's direct children (a child may have left the group); each gets one TERM.
+        for p in $({ kit_group_members "$pid"; pgrep -P "$pid" 2>/dev/null; } | sort -un); do
+            [[ $p == "$pid" ]] || kill -TERM "$p" 2>/dev/null || true
+        done
+    else
+        kill -TERM -- "-$pid" 2>/dev/null || true
+        kill -TERM "$pid" 2>/dev/null || true
+    fi
+    for ((n = 0; n < grace * 10; n++)); do
+        kit_pid_live "$pid" || break
+        sleep 0.1
+    done
     pkill -KILL -P "$pid" 2>/dev/null || true
     kill -KILL -- "-$pid" 2>/dev/null || true
     kill -KILL "$pid" 2>/dev/null || true
@@ -154,6 +189,10 @@ kit_stop_group() {
     KIT_STOP_RC=$rc
 }
 
+# Sampler: one row per KIT_SAMPLE_S seconds:
+#   time power_uW sclk_Hz temp_mC busy_pct gtt_used_B MemAvailable_kB MemFree_kB evicted_ms [tctl_mC]
+# evicted_ms sums /sys/class/kfd/kfd/proc/<pid>/stats_*/evicted_ms over the run's process and its children.
+# (KIT_KFD_PROC replaces that root in the host tests.)
 kit_sample_loop() {
     export LC_ALL=C
     local dir=$1 kind=$2 hw=$3 dev=$4 ev p f tctl v
@@ -171,8 +210,10 @@ kit_sample_loop() {
             ev=0
             if [[ -s $dir/pid ]]; then
                 for p in $(cat "$dir/pid") $(pgrep -P "$(cat "$dir/pid")" 2>/dev/null); do
-                    for f in /sys/class/kfd/kfd/proc/"$p"/stats_*/evicted_ms; do
-                        [[ -r $f ]] && ev=$((ev + $(cat "$f")))
+                    # A kfd entry can vanish between the glob and the read (process or queue teardown): it adds 0
+                    # instead of an empty operand, which would abort this shell with an arithmetic error.
+                    for f in "${KIT_KFD_PROC:-/sys/class/kfd/kfd/proc}/$p"/stats_*/evicted_ms; do
+                        { read -r v <"$f"; } 2>/dev/null && [[ $v =~ ^[0-9]+$ ]] && ev=$((ev + v))
                     done
                 done
             fi

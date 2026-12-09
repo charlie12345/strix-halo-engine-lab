@@ -15,7 +15,7 @@
 #include "glm/prefill/glm_pf_mla_wmma.hpp"
 #include "glm/prefill/glm_pf_moe.hpp"
 #include "glm/prefill/glm_prefill.hpp"
-#include "strix_trellis.h"
+#include "strix/core/trellis_sdk.hpp"
 #include "strix/env_arms.hpp"
 
 #include <hip/hip_runtime.h>

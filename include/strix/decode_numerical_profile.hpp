@@ -154,11 +154,13 @@ inline constexpr std::uint32_t kFastPrefillDense8 = 32U, kFastPrefillMoeRouteBF1
 // is outside kFastPrefillKnown (no --prefill-fast-components spelling) and the catalog admits it on any profile.
 inline constexpr std::uint32_t kFastPrefillMoeKQuant = 128U;
 inline constexpr std::uint32_t kFastPrefillMoeBf16Code = 8192U;
+// FP16 gate/up with compact BF16 SwiGLU rows and BF16 code-scale down.
+inline constexpr std::uint32_t kFastPrefillMoeKQuantBf16Activation = 1U << 25U;
 // Compact BF16 raw slot dots for the K-quant prompt envelope (STRIX_QWEN_PROMPT_MOE_WMMA_BF16). Carries a separate
 // numerical identity.
 inline constexpr std::uint32_t kFastPrefillMoeKQuantBF16 = 1U << 17U;
 inline constexpr std::uint32_t kFastPrefillCapabilityMoe = kFastPrefillMoeKQuant | kFastPrefillMoeBf16Code |
-    kFastPrefillMoeKQuantBF16;
+    kFastPrefillMoeKQuantBF16 | kFastPrefillMoeKQuantBf16Activation;
 // The same BF16 slot image requested through the moe_route_bf16 spelling (apps/qwen_moe_route_bf16.hpp): one bit, one identity.
 inline constexpr std::uint32_t kFastPrefillMoeKQuantRoute16 = kFastPrefillMoeKQuantBF16;
 inline constexpr std::uint32_t kFastPrefillPromptMoe = kFastPrefillCapabilityMoe;
@@ -202,8 +204,11 @@ inline constexpr std::uint32_t kFastPrefillMoeH32Image = 1U << 24U;
 inline constexpr std::uint32_t kFastPrefillCapabilityRoute =
     kFastPrefillCapabilityMoe | kFastPrefillCapWmma | kFastPrefillQsaEightHeads | kFastPrefillMoeW4a4 | kFastPrefillMoeH32Image;
 inline constexpr bool moe_kquant_prefill_components_admitted(std::uint32_t components) noexcept {
-    return !(components & kFastPrefillMoeKQuantBF16) ||
-           (components & kFastPrefillMoeKQuant);
+    constexpr auto activation = kFastPrefillMoeKQuantBf16Activation;
+    return (!(components & (kFastPrefillMoeKQuantBF16 | activation)) ||
+            (components & kFastPrefillMoeKQuant)) &&
+           (!(components & activation) ||
+            !(components & (kFastPrefillMoeBf16Code | kFastPrefillMoeW4a4 | kFastPrefillMoeH32Image)));
 }
 [[nodiscard]] constexpr bool fast_prefill_moe_w4a4_admitted(std::uint32_t components) noexcept {
     const std::uint32_t w4a4 = components & kFastPrefillMoeW4a4, variant = components & kFastPrefillMoeW4a4Variant;
@@ -307,6 +312,11 @@ inline constexpr std::uint64_t numerical_profile_pair_identity(NumericalProfileP
     if (pair.fast_components & kFastPrefillCapHcDownI8)
         for (unsigned i = 0; i < 8; ++i) {
             hash ^= (std::uint64_t{0x3132334b38414348ULL} /* HCA8K321 */ >> (8U * i)) & 0xffU;
+            hash *= 0x100000001b3ULL;
+        }
+    if (pair.fast_components & kFastPrefillMoeKQuantBf16Activation)
+        for (const char c : std::string_view{"moe-kquant-bf16-activation-v1"}) {
+            hash ^= static_cast<unsigned char>(c);
             hash *= 0x100000001b3ULL;
         }
     if (pair.fast_components & kFastPrefillMoeKQuantBF16)

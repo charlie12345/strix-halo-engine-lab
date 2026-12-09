@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 
 namespace strix::glm::pf::wmma_x {
@@ -25,11 +26,21 @@ namespace strix::glm::pf::wmma_x {
     return value != nullptr && std::strcmp(value, "1") == 0;
 }
 
+// An explicit STRIX_GLM_PF_WMMA (process value, "0" included) wins over the per-prompt selection: the scope then
+// sets no request value, so it cannot shadow the switch on the submission thread while worker threads read the
+// process value (the served route installs its per-prompt policy only when the switch is unset, the same rule).
+[[nodiscard]] inline bool explicit_switch() noexcept {
+    const char* value = levers::process_raw("STRIX_GLM_PF_WMMA");
+    return value != nullptr && *value != '\0';
+}
+
 class ProfileScope {
 public:
-    explicit ProfileScope(bool on) : scope_(request_levers(on)) {}
+    explicit ProfileScope(bool on) {
+        if (!explicit_switch()) scope_.emplace(request_levers(on));
+    }
 private:
-    levers::RequestScope scope_;
+    std::optional<levers::RequestScope> scope_;
 };
 
 // STRIX_GLM_PF_WMMA=1 selects this identity for the exact prefill X3 calls (dense and MoE); unset or 0 = exact.

@@ -8,6 +8,7 @@
 #include "strix/pair/layer_pipeline.hpp"
 #include "strix/pair/link.hpp"
 #include "strix/pair/regime.hpp"
+#include "strix/pair/wire_mode.hpp"
 #include "xport/hip_pipe_staging.hpp"
 #include "xport/pair_device_link.hpp"
 #include <algorithm>
@@ -51,6 +52,7 @@ struct Session {
     std::uint64_t model;
     pair::DeviceLink link;
     Clock::time_point linked;
+    bool delivery_verified = false;  // agreed once per session with the transfer mode: both links verify delivery
     Session(const Runtime& runtime, unsigned r)
         : backend(*runtime.backend), rank(r), cut(pair_cut(runtime.backend->config().layers, live_layers(runtime.backend->config()))),
           chunk(runtime.backend->prefill_chunk_rows()),
@@ -59,6 +61,7 @@ struct Session {
           link(r, 0x50503447ULL /* "G4PP" */, pair::open_device_link(r, prefix, tcp_port), "g4-pair"),
           linked(Clock::now()) {
         if (!chunk) throw std::invalid_argument("pair route needs the device many-row prefill");
+        delivery_verified = link.agree_link().crc_elided;
     }
     // Both ranks must run the same model, tables, profile and cut: their words go in every seam header.
     [[nodiscard]] std::uint64_t identity(std::size_t rows) const {
@@ -73,6 +76,7 @@ std::unique_ptr<pair::Pipe> make_pipe(Session& s, std::size_t count, std::uint64
                                       std::uint64_t prompt_rows, bool taps) {
     pair::PipeOptions o;
     o.profile_label = "g4-pair-profile";
+    o.delivery_verified = s.delivery_verified;  // no second host CRC only when both links verify delivery
     o.profile = strix::env_flag_default_off("STRIX_G4_PAIR_PROFILE");
     const auto& config = s.backend.config();
     const auto chunk = s.chunk; const auto cut = s.cut;

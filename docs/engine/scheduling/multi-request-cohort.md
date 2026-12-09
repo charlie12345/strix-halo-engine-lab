@@ -22,16 +22,50 @@ existing queue and replay rules govern requests waiting for capacity.
 | Route | Default and runtime controls | Integration status |
 | --- | --- | --- |
 | MiniMax M3.1 Flash HIP pair | Shared cohort when the server has two or more slots and both ranks admit it; a one-slot server keeps the lead route, whose lone lane runs the DSpark block and prompt lookup under the shared arm selector. `STRIX_MM_SERVE_COHORT=1` / `=0` on both ranks forces either route. | READY adds grouped prompt prefill (default on, `STRIX_SERVE_PREFILL_GROUP=0` off), named turns and the shared session disk format. The latest save/load and named-turn receipts match cold token IDs and restore zero rows. The recorded lead route remains available for session reuse. |
-| GLM-5.3 Flash HIP pair | Lead route by default. Enable the text cohort with `--cohort` or `STRIX_GLM_SERVE_COHORT=1` on both ranks. | READY moves greedy verification and drafting through the shared pair contract. The latest paired 1/2/4/8-client receipt matches lead token IDs at every width. |
+| GLM-5.3 Flash HIP pair | Shared text cohort when G2 MTP admits lane speculation. `STRIX_GLM_SERVE_LANE_SPEC=0` selects the legacy policy, and `--cohort` or `STRIX_GLM_SERVE_COHORT=1` explicitly requests the text cohort. | Greedy verification and drafting use the shared pair contract. The recorded paired 1/2/4/8-client run matches lead token IDs at every width. |
 | DeepSeek V4.1 Flash HIP pair | Native route by default. Use `--serve-route cohort` on both ranks for the shared route. | READY adds shared burst-prefix checkpoints to the cohort binding. A host fixture verifies token IDs and block-aligned reuse. Set `STRIX_SERVE_BURST_PREFIX_ROWS=0` to disable burst reuse. End-to-end two-rank checks are pending. |
 | Qwen3.8-27B HIP | Packed slots with paged KV. Use `--linear-kv` to select linear slots, `--separate-prefill` to schedule prompt forwards separately or `--no-draft` to disable context proposals. | READY adds per-lane MTP when the pack carries the layer and a lone wide prompt pass with linear KV. `--no-mtp` disables MTP on this binding. The same-build capacity and throughput checks for linear slots are pending. |
 | Qwen3.8-27B CUDA | Packed cohort with per-lane MTP when the assets and policy admit it. | READY moves slot bookkeeping and batched MTP proposals into the shared implementation. |
 | Qwen3.8-Flash-Next HIP | The existing batch runner remains the default. | READY exposes greedy HTTP cohort serving with `--serve-route cohort`. Use `--serve-route private` to select the default explicitly. The latest 1/2/4/8-client trial matched the incumbent and solo token IDs. At 2–8 clients the default had higher aggregate throughput. |
 | ERNIE 5.5 Flash Preview HIP pair | One resident lane. | Multi-lane serving is pending. |
 
+The MiniMax pair uses the same service queue and loaded weights for HTTP and
+offline greedy generation. Pass `--token-prompt INPUT.u32` to
+`strix-minimax-serve` on the lead, repeating the option for a cohort. Files
+contain little-endian token IDs. `--max-tokens` limits each request and the
+CLI writes a JSON array of ID receipts in input order. The follower keeps
+its usual service command.
+
+`STRIX_SERVE_MIXED_ROUNDS=1` enables the shared pair price comparison for
+MiniMax when the drafter and cohort are admitted. It compares the predicted
+tokens per millisecond of plain anchors and packed windows, charging each
+physical verify pass, including the tail. The exact schedule uses frozen
+inputs. After measuring the admitted pack, attach `--pair-round-costs FILE.json`
+on the lead to bind `verify_ms` (indexed by physical rows minus one, zero for
+unmeasured rows), `draft_block_ms` per packed projection, and
+`draft_depth_ms` per proposal/reply depth. `STRIX_MM_SERVE_LANE_SPEC=0`, `plain`, or `1` explicitly requests
+the legacy, wide plain, or packed schedule. `STRIX_MM_SERVE_DSPARK_GROUPED=1` groups the
+draft head's output and the vocabulary shard replies; it is opt-in until a matched pair
+receipt qualifies it. The default keeps per-block head scratch copies and
+per-lane candidate readback, so `=0` / `=1` is an A/B on the same packed schedule. Use the
+same settings on both ranks. Startup prints the admitted verify width and
+draft caps. The packed draft receipt counts candidate readback fences and
+pair exchanges.
+
 READY entries describe integration candidates. Inspect effective configuration and
 `GET /v1/capabilities` where exposed before relying on a route.
 [Session KV and precision](../../architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
+
+### One decode loop for a lone request
+
+When exactly one greedy text request is live and no prompt rides the step, the shared decoder asks the backend for
+its own single-request cycle (`CohortBackend::native_cycle`) instead of a cohort pass of one lane. The Qwen HIP
+backend runs `mtp_native_cycle` on the lane's greedy runtime: the same function the single-request command runs, on a
+runtime that slot start configures as that command does (window verifier and its controller, wide copy, context
+draft, history copy). A lever bound to that cycle therefore reaches the command and the served lone lane together.
+Sampled, selected, image and packed lanes, and every step with two or more live lanes, keep the cohort pass.
+Tokens are those of the single-request command. `STRIX_SERVE_NATIVE_CYCLE=0` (and the baseline mode) keeps the cohort
+pass for the lone lane; startup prints `qwen serve native cycle on|off`.
 
 ### Selecting speculation by live concurrency
 
@@ -41,6 +75,33 @@ arms bound by the backend and target-only decode. Qwen dense CUDA can batch MTP
 catch-up and each draft depth across lanes with the shared round proposal hook.
 Bindings without the batched hook can still propose per lane.
 
+With automatic cohort scheduling, the shared HIP MTP binding verifies an eligible greedy
+round of two to eight lanes in one pass when their budgets leave unequal window widths
+or only pending rows. A pending-only lane uses the first row of a two-row prefix owner.
+Each lane supplies its own real prefix, and only its accepted rows are committed. The
+shared planner requires serial-equivalent prefix owners for the whole round within its
+physical row budget. The route applies to HTTP and the tiled CLI's shared cohort scheduler.
+`STRIX_COHORT_AUTO=0` disables this automatic tail plan. Device parity and timing checks
+are pending. With `STRIX_COHORT_AB=1`, `STRIX_COHORT_AB_OFF=budget_tail` restores the
+incumbent tail plan on odd cohort rounds for attribution.
+
+GLM G2 uses its packed catch-up to seed the first draft of each continuing lane.
+The pair planner compares anchors alone with deeper windows, prices each physical
+verify pass and charges proposal work for depth beyond the seed. The target still
+uses the admitted pair graph for each pass geometry, with eager fallback when
+capture or replay is unavailable. The startup receipt lists the draft cap by live
+lane count. `STRIX_GLM_SERVE_G2_PRICE_SEED=1` opts into the seeded pricing for packed G2
+with immediate catch-up and uses the existing lane-speculation admission; the default
+keeps the previous pricing until a matched pair receipt qualifies the change. Rejection sampling keeps the
+previous pricing because changing the window can change the random draws.
+
+`STRIX_GLM_MTP_PINNED_REPLY=1` opts MTP in `strix-glm5-rank` and `strix-glm5-serve`
+into the pinned reply (default off until a matched pair receipt qualifies it). A joint catch-up or proposal writes its
+confidence pairs into separate entries and copies the entries after the pass.
+The shared readback waits for the pinned reply before the same rank-ordered
+merge. A single MTP call uses the same reply mechanism. Unset or `0` keeps the
+previous readback. A failed pinned allocation selects that path at load.
+
 On the HIP MTP cohort route (Qwen Flash-family targets), a draft round of two or more lanes
 runs draft step k of every open lane as one multi-row launch by default. This uses the
 multi-session draft batch, whose rows are bitwise equal to each lane's own chain. Before this,
@@ -49,8 +110,10 @@ A lane the batch cannot run (sampled drafts, another kernel branch) drafts alone
 shared-execution witness records why (`draft_declines`). The batch admits compact draft heads
 of one form: Q4_0 copies, or Q8_0 rows gathered from a Q8_0 head (Qwen4's static prefix
 vocabulary). It needs the persistent draft attention branch (`STRIX_QPERSIST_*`, on by default).
-`STRIX_COHORT_DRAFT_BATCH=0` keeps one chain per lane. `STRIX_MTP_DRAFT_BATCH=0|1` still decides
-every route.
+The private batch route uses the same rule: the CLI lockstep cohort, `--serve-route private`,
+and the lockstep and joint cycles of `hip_mtp_greedy_cohort_cycle`.
+`STRIX_COHORT_DRAFT_BATCH=0` keeps one chain per lane on both routes. `STRIX_MTP_DRAFT_BATCH=0|1`
+still decides every route.
 
 Qwen4-35B-A3B HIP's tiled CLI and shared HTTP scheduler resolve speculation at
 the live greedy cohort width. With the synthesized bundle, `--http-serve` loads the
@@ -61,9 +124,26 @@ selects one owner and the server then runs one request at a time.
 
 | Live lanes | Target work |
 | --- | --- |
-| 1–8 | The batched drafter offers 3–7 proposals where the owners and request budget fit. C8 with three proposals per lane uses one 32-row verification pass. |
+| 1–4 | The batched drafter offers 3–7 proposals where the owners and request budget fit. |
+| 5–8 | Compare proposal depths starting at one, within the admitted owner and request budget. A C8 round uses 16 physical rows with one proposal per lane and 32 with two or three. |
 | 9–24 | Compare zero, one and two proposals by observed cost per committed token. The physical owner budget is 48 rows. |
 | 25–64 | Offer one proposal per lane when rolling first-proposal acceptance reaches 0.45. Below that, run one target row per lane and periodically probe to detect recovery. At C64 a complete speculative round submits 128 physical rows. The target-only fallback runs 64 physical rows through the native one-row steps. |
+
+One wide verifier pass is not one weight sweep: each family streams its weights once per
+launch of its own tile. At 128 physical rows:
+
+| Family | Rows per launch | Weight sweeps at R128 |
+|---|---|---|
+| GDN dense A8 projections (parts 1 and 4) | 64 (`STRIX_COHORT_AB_OFF=gdn64` restores 32) | 2 |
+| GDN F32 / BF16 beta-alpha gates | 32 | 4 |
+| QSA attention, HC mix, shared expert | at most 32 | 4 or more |
+| LM head (common route) | at most 16 | 8 or more |
+| Routed experts (exact grouped union) | the touched experts' union, once per window | 1 per touched expert |
+
+A tiled pass also falls back per chunk or lane when an operator declines the shape. Receipts
+count verifier passes and physical rows; they do not establish a single weight sweep. The
+padding rows of a padded GDN launch own private workspace and output slices
+(`cohort_pad_layout`), so no two CTAs share a padding address.
 
 The default selects a regime after a tier and width have passed their identity
 or quality gate and the paired candidate cost is strictly lower. Populate
@@ -78,7 +158,41 @@ incumbent. Explicit `auto` also accepts legacy width-only costs for a trial.
 Baseline, sampled or constrained cohorts, and the explicit HIP packed-slot
 path use the incumbent route. The separate `STRIX_SERVE_WIDE_VERIFY` control
 selects the incumbent's wide verifier. Slot and context limits come from
-memory admission.
+memory admission. Tiled CLI lockstep and HTTP read these controls through the same
+binding. For a CLI arm that uses the shared decoder with incumbent pricing,
+set `STRIX_SERVE_COHORT_REGIMES=off`.
+
+The following explicit schedules require production identity and timing checks
+before promotion.
+
+- `STRIX_SERVE_COHORT_PLAIN_SHARED=1` lets an eligible greedy lane with one
+  pending token join a multi-lane pass using an existing R2 prefix owner.
+  The verifier commits only the pending row for that lane.
+- `STRIX_COHORT_QSA_IRREGULAR=1` lets the planner use the configured step
+  width when the other row families also admit it. A promoted MoE combine can
+  share the pass with a lone tail. The irregular 9–32-row exact Q8 QSA tile
+  itself is on by default (`STRIX_COHORT_QSA_IRREGULAR_TILE`, see
+  [joint serving windows](joint-serving-windows.md)).
+- `STRIX_MOE_WINDOW_WMMA=1` uses integer WMMA on admitted A8 gate/up
+  windows with at least 16 active rows, whole tiles and Q4_K or Q5_K weights.
+  The Qwen4 Q4_K FAST capability route can use this form with its ordered
+  Q5_1 down. The separately admitted A8 down uses the integer WMMA down
+  body for Q5_1 or Q8_0. The switch leaves the weight and activation policy
+  selection to the existing loader and profile resolver.
+- `STRIX_MTP_DRAFT_BATCH_SPLIT` (default on) partitions a served draft round
+  above eight members into balanced physical batches when the shared draft
+  batch is enabled. Every member keeps its own draft state and order, and
+  every row equals its own chain bit for bit. `0` restores the earlier
+  behavior: outside full rounds, a round above eight members drafts each
+  lane alone.
+- `STRIX_SERVE_CYCLE_PACK=1` gathers completion records for target windows,
+  predictor chains and reconciliations. A batched predictor transfers its
+  stream dependency to each owner before the pack reads the status words.
+  `STRIX_MTP_DEVICE_CUT=1` separately enables a device-side depth decision
+  for admissible greedy chains, with no intermediate wait at default lookahead.
+- `STRIX_MOE_SHARED_R2_ROUTER_GATE=1` lets R2 shared experts consume both
+  router gate records if their input, step and stream match. The existing
+  scalar gate supplies the result when either record is unavailable.
 
 `STRIX_COHORT_TRACE_STEPS=1` reports the regime, offered depth, proposed and
 accepted tokens, physical rows and pass count. `STRIX_COHORT_WIDE_LOG=2`
@@ -182,6 +296,13 @@ the window owners of all requests use one stream.
 4. Each request then accepts its longest prefix, commits its deferred GDN rows and PLE snapshot, rewinds
    its frontier and publishes its rows through its own target capture, as after its own window.
 
+Exact MoE plan. The exact routed-rows union
+plans in one 512-thread block (`exact_rows_plan_kernel`) instead of a clear and four dispatches (count,
+scan, fill, single-thread summary). It writes the same plan words; the pair lists are in ascending
+order, one order of the former atomic fill, and the pair order selects threads only. The block
+admits up to 1280 pairs (128 rows x top-10) and narrow windows of at most 8 rows; prompt steps keep the
+dispatch sequence. `STRIX_MOE_EXACT_PLAN_FUSED=0` restores it. This is an EXACT schedule change.
+
 `sequential` runs the requests one after another, each exactly as alone; it is the in-process reference
 for the aggregate rate.
 
@@ -217,7 +338,11 @@ from the MALL by the second chunk.
 
 Inside the cohort GDN and QSA launches the per-session parts are fused across sessions too: the GDN
 prepare and recurrence of every session run as one launch each (`blockIdx.y` = session, each running the
-per-session body for its 2, 4 or 8 rows; `STRIX_COHORT_GDN_SEGMENTS=0` keeps one pair per session). With
+per-session body for its 2, 4 or 8 rows; `STRIX_COHORT_GDN_SEGMENTS=0` keeps one pair per session). When every session has the
+same size and the single-window GDN tail admits it (`STRIX_QPERSIST_GDN_TAIL`, 2 rows by default), the recurrence
+launch is that tail: one 512-lane block per value head and session runs the recurrence and then the gated RMS norm of
+the session's rows, so the norm launch over the cohort rows is skipped (same body, same bits; 8-column recurrence,
+not under dense A8). `STRIX_GDN_COHORT_TAIL=0` or the A/B name `gdntail` keeps the separate launches. With
 `STRIX_COHORT_QSA_SEGMENTS=1` the state-free QSA sub-parts (norms and rope, block selection, softmax) also run
 once for every row while the KV append, block scores, attention scores and value/gate output stay per session
 (measured neutral, so off by default). The shared expert activation and scalar gate, formerly one launch
@@ -274,13 +399,15 @@ tokens are compared with its own single-request run.
 | `STRIX_COHORT_ROWS=16\|32` | Global row budget per cycle: chunks of up to 8 rows in one stream of steps. |
 | `STRIX_COHORT_WIDE=gdn,qsa,head,moe,combine,inject\|all` | With a budget: the listed steps once for all chunks' rows (9..32). |
 | `STRIX_COHORT_GDN_SEGMENTS=0`, `STRIX_COHORT_DRAFT_INTERLEAVE=0` | Per-session GDN prepare/recurrence; one draft chain after another. |
-| `STRIX_COHORT_DRAFT_BATCH=0` | Served cohort route: draft each lane alone instead of one multi-row MTP draft launch per draft step (default on for two or more lanes). |
+| `STRIX_COHORT_DRAFT_BATCH=0` | Served cohort route and private batch route: draft each lane alone instead of one multi-row MTP draft launch per draft step (default on for two or more lanes). |
 | `STRIX_COHORT_SHARED_ACT_MERGED=0` | Shared-expert activation and scalar gate as one launch per session instead of one launch for the rows of every session (default; bitwise equal per row, measured 5.4 ms per cycle at 8 sessions, 1 ms at 2). A/B name `sharedact`. |
 | `STRIX_COHORT_QSA_SEGMENTS=1` | State-free QSA sub-parts once for all rows (neutral). |
-| `STRIX_COHORT_AB=1`, `STRIX_COHORT_AB_OFF=gdnseg,qsaseg,combine,draft,gdn,...` | Measurement: odd cohort cycles run without the listed features (wide families by name); mean cycle ms, tokens and tok/s per parity at exit. |
+| `STRIX_COHORT_AB=1`, `STRIX_COHORT_AB_OFF=gdnseg,qsaseg,combine,draft,gdn,...` | Measurement: odd cohort cycles run without the listed features (wide families by name, e.g. `gdn64` for the 64-row GDN tile); mean cycle ms, tokens and tok/s per parity at exit. |
+| `STRIX_COHORT_EXACT_WEIGHT_REUSE=0` | Restore per-tile HC and per-pair expert weight loads in shared HIP verification. By default an eligible R16 exact HC step joins two full R8 tiles, and R16–R32 exact MoE unions stage packed Q4_K gate/up and Q5_1 or Q4_K down tiles for experts with multiple pairs. Both schedules use the original per-row sums. Measurement names `hyperweights` and `moeweights` allow separate in-process A/B. |
 | `STRIX_DENSE_A8_WMMA_SMALL=1` | Opt-in: dense A8 Q8_0 projections of 2..8 rows (shared expert, GDN, QSA and PLE producers) run a WMMA tile sized for the real rows instead of the dot4 form; bitwise equal per row. A/B name `densesmall`. |
 | `STRIX_DENSE_A8_ROW_TILE=0\|N` | Dense A8 Q8_0 projections of 2..8 rows run the 16-row tile kernel with a partial tile (unused tile rows repeat the last real row and are never stored): one quantizer launch plus one pass over the weights; bitwise equal per row to the dot4 form. Default: on per site and row count where the tile won the warm fixture (gfx1151, us per call, dot4 vs tile): GDN and QSA output projection at 4, 5 and 8 rows (43, 46, 37 vs 36-37), QSA input at 7 and 8 (121, 128 vs 108-111), shared-expert gate+up at 5..8 (17-22 vs 18-19), shared-expert down at 6..8 (13-14 vs 12); never on the GDN input projection (231-245 vs 259-262). The table is the `a8_row_tile_rows` mask of each site type. `0` turns it off, `N` (>= 2) forces the tile for windows of N..8 rows on every site. A/B name `densetile`. |
 | `STRIX_COHORT_QSA2_MERGED=0\|1` | QSA part 2 of every cohort segment in merged launches (any segment sizes; bitwise equal). Default: automatic, merged with three or more sessions (paired, per cycle: -0.7 ms at three, -2.2 at four, -4.0 at six, -8.0 at eight) and per session with two (merged costs 1.6 ms more there). `1` forces it, `0` turns it off. Off while a QSA pool check switch is set. A/B name `qsa2`. |
+| `STRIX_COHORT_QSA2_VERIFY=0` | Exact QSA cohort tiles (more than 8 rows, no dense A8) run block scores, selection, scores, softmax and value/gate once per stage for every session (merged verify form; each session keeps its own verify window's kernels and bytes) instead of once per session after the merged prelude. Default on; `0` restores the per-session stages. A/B name `qsa2v`. See [joint serving windows](joint-serving-windows.md). |
 | `STRIX_COHORT_GDN_ANYSEG=1` | Opt-in: GDN part 2 (prepare and recurrence) fused for segments of 1..8 rows, not only 2, 4 or 8; bitwise equal. A/B name `anyseg`. |
 | `STRIX_COHORT_AUTO=0` | Turns the automatic per-cycle policy off: one 8-row cohort per cycle unless the switches above are set. |
 | `STRIX_COHORT_WIDE_LOG=1` | Per cohort call (first 4, then every 256th): chunks, rows and steps run wide, per chunk and per request; at exit, calls and mean wall ms per row total, chunk count and wide or not. |
@@ -298,3 +425,24 @@ acceptance, window histogram, finish time, rate and generated tokens.
   prompt route serves through the same slots (`--http-batch`, [serving.md](../serving/serving.md)).
 - PLE and the elementwise steps run per request (PLE weights are small; elementwise steps read no weights).
 - Drafting is sequential per request.
+
+## Wide greedy output
+
+The resident CUDA INT8 head can emit one greedy partial per 64 vocabulary
+columns when all rows in a pass use greedy selection. The row-band projection
+applies the same scale, softcap and BF16 rounding used by the scored path. The
+final reducer uses the same lowest-index tie break and nonfinite check. Score
+readers retain the scored route. Set `STRIX_RESIDENT_HEAD_BAND_PICK=0` to restore
+the scored implementation for all passes.
+
+`STRIX_RESIDENT_HEAD_RECEIPT=1` reports the launched head form and projection
+batch count. With `STRIX_SERVE_STEP_TRACE=1`, the shared DFlash drafter reports
+the successor's lane and block widths. The chained round receipt reports the
+foreground and successor device times when `STRIX_SERVE_SPEC_ROUND_RECEIPT=1`.
+
+The DeepSeek V4.1 pair's cohort route stages RoPE and input tokens together
+for its rank-local DSpark lanes, then transfers their replies together.
+Each lane keeps its own rings and vocabulary. The `/stats` response includes
+`dspark.draft_calls`, `dspark.draft_batches` and `dspark.draft_seconds` for the
+leader. Set `STRIX_DS41_DSPARK_BATCH_REPLY=0` on both ranks to restore
+per-lane transfers.

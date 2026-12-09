@@ -1,5 +1,6 @@
 #include "core/gemv_rows.hpp"
 #include "core/q8_0_transpose.hpp"
+#include "core/q8_c1_geometry.hpp"
 #include "strix/numeric/bf16_bits.hpp"
 
 #include <array>
@@ -7,12 +8,14 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
 namespace {
 using strix::core::gemv_rows::ShortQ8;
 namespace q8 = strix::core::q8_0;
+namespace c1 = strix::core::q8_c1;
 namespace bf16 = strix::numeric::bf16_bits;
 
 using Row = std::array<float, 512>;
@@ -26,7 +29,7 @@ float reduce(Leaves leaves) {
     return leaves[0];
 }
 
-float per_row(const std::uint8_t* weights, unsigned out, const Row& input, bool reverse = false) {
+float per_row(const std::uint8_t* weights, unsigned out, std::span<const float> input, bool reverse = false) {
     Leaves leaves{};
     for (unsigned k = 0; k < input.size(); ++k) {
         const unsigned feature = reverse ? (k + 256U) % 512U : k;
@@ -34,6 +37,109 @@ float per_row(const std::uint8_t* weights, unsigned out, const Row& input, bool 
         acc = std::fma(input[feature], q8::value(weights, input.size(), out, feature), acc);
     }
     return reduce(leaves);
+}
+
+template <unsigned Codes>
+c1::PackedCodes host_load(const std::uint8_t* group, unsigned start) {
+    const auto window = c1::code_window<Codes>(start);
+    if (window.offset % 4U != 0U || window.offset + 2U * Codes > c1::group_bytes)
+        throw std::runtime_error("wide Q8 load escapes its group");
+    std::array<std::uint32_t, Codes / 2U> words{};
+    for (unsigned word = 0; word < words.size(); ++word)
+        for (unsigned byte = 0; byte < 4U; ++byte)
+            words[word] |= static_cast<std::uint32_t>(group[window.offset + word * 4U + byte]) << (8U * byte);
+    return c1::unpack_codes<Codes>(window, words);
+}
+
+void verify_c1_geometry() {
+    static_assert(c1::wide_rows(2048U, 0x1000U) && c1::wide_rows(512U, 0x1000U));
+    static_assert(!c1::wide_rows(0U, 0x1000U) && !c1::wide_rows(544U, 0x1000U));
+    static_assert(!c1::wide_rows(512U, 0x1002U) && !c1::wide_rows(512U, 0U));
+    static_assert(c1::blocks_for(248320U, 8U * c1::rows_per_wave) == 15520U);
+    static_assert(c1::blocks_for(256U, c1::hc_split_rows) + c1::blocks_for(4U, c1::hc_split_rows) == 130U);
+    static_assert(c1::blocks_for(256U, c1::hc_ordered_rows) + c1::blocks_for(4U, c1::hc_ordered_rows) == 65U);
+
+    using Stage = c1::HcUpStage;
+    std::array<unsigned, Stage::words * c1::lanes> visits{};
+    for (unsigned lane = 0; lane < c1::lanes; ++lane)
+        for (unsigned word = 0; word < Stage::words; ++word)
+            ++visits.at(Stage::offset(lane, word) / Stage::load_bytes);
+    for (const auto count : visits)
+        if (count != 1U) throw std::runtime_error("HC up stage must copy every vector exactly once");
+}
+
+void verify_c1_virtual(unsigned width, unsigned outputs) {
+    std::vector<std::uint8_t> weights(outputs * q8::row_bytes(width));
+    std::uint32_t seed = 127U;
+    const auto random = [&] { seed = seed * 1664525U + 1013904223U; return seed; };
+    for (std::size_t offset = 0; offset < weights.size(); offset += c1::block_bytes) {
+        weights[offset] = static_cast<std::uint8_t>(random() >> 24U);
+        weights[offset + 1U] = static_cast<std::uint8_t>(0x2cU | (random() >> 31U));
+        for (unsigned j = 2U; j < c1::block_bytes; ++j)
+            weights[offset + j] = static_cast<std::uint8_t>(random() >> 24U);
+    }
+    std::vector<float> input(width);
+    for (auto& x : input) {
+        const auto v = random();
+        x = std::bit_cast<float>((v & 0x80000000U) | (0x34000000U + (v & 0x07ffffffU)));
+    }
+    const auto require_bits = [&](unsigned out, const Leaves& leaves) {
+        if (std::bit_cast<std::uint32_t>(reduce(leaves)) !=
+            std::bit_cast<std::uint32_t>(per_row(weights.data(), out, input)))
+            throw std::runtime_error("C1 GEMV changed the virtual-256 result");
+    };
+
+    if (outputs == 1U) {
+        Leaves partial{};
+        std::array<unsigned, c1::group_features> writes{};
+        for (unsigned wave = 0; wave < c1::split_waves; ++wave)
+            for (unsigned lane = 0; lane < c1::lanes; ++lane)
+                for (unsigned local = 0; local < c1::split_leaves; ++local) {
+                    const unsigned leaf = lane * c1::leaves + c1::split_leaf(wave, local);
+                    ++writes.at(leaf);
+                    for (unsigned k = leaf; k < width; k += c1::group_features)
+                        partial[leaf] = std::fma(input[k], q8::value(weights.data(), width, 0U, k), partial[leaf]);
+                }
+        for (const auto count : writes)
+            if (count != 1U) throw std::runtime_error("split K changed leaf ownership");
+        require_bits(0U, partial);
+        return;
+    }
+
+    constexpr unsigned waves = 4U;
+    std::vector<unsigned> writes(outputs);
+    for (unsigned block = 0; block < c1::blocks_for(outputs, waves * c1::rows_per_wave); ++block)
+        for (unsigned wave = 0; wave < waves; ++wave) {
+            const auto first = c1::output_row(block, waves, wave);
+            for (unsigned r = 0; r < c1::rows_per_wave && first + r < outputs; ++r) {
+                const auto out = static_cast<unsigned>(first + r);
+                ++writes.at(out);
+                Leaves partial{};
+                for (unsigned k = 0; k < width; k += c1::leaves) {
+                    const auto* row = weights.data() + out * q8::row_bytes(width);
+                    const auto* group = row + k / c1::group_features * c1::group_bytes;
+                    const auto feature = k % c1::group_features;
+                    const auto packed = host_load<8U>(group, feature);
+                    const auto lo = host_load<4U>(group, feature);
+                    const auto hi = host_load<4U>(group, feature + 4U);
+                    const auto* scale_bytes = group + feature / c1::block_features * c1::block_bytes;
+                    const float scale = strix::core::onfly::f16_bits_to_f32(
+                        static_cast<std::uint16_t>(scale_bytes[0] | (scale_bytes[1] << 8U)));
+                    for (unsigned leaf = 0; leaf < c1::leaves; ++leaf) {
+                        const float coefficient = scale * static_cast<float>(packed.code(leaf));
+                        if (std::bit_cast<std::uint32_t>(coefficient) !=
+                                std::bit_cast<std::uint32_t>(q8::value(weights.data(), width, out, k + leaf)) ||
+                            packed.code(leaf) != (leaf < 4U ? lo.code(leaf) : hi.code(leaf - 4U)))
+                            throw std::runtime_error("wide Q8 window decoded a different coefficient");
+                        auto& sum = partial[feature + leaf];
+                        sum = std::fma(input[k + leaf], coefficient, sum);
+                    }
+                }
+                require_bits(out, partial);
+            }
+        }
+    for (const auto count : writes)
+        if (count != 1U) throw std::runtime_error("paired GEMV must write each output exactly once");
 }
 
 template <unsigned Rows>
@@ -105,8 +211,13 @@ int main() try {
         wrong_order += verify<8>(outputs, 137U);
     }
     if (!wrong_order) throw std::runtime_error("reversed K chunks did not change any FP32 bits");
+    verify_c1_geometry();
+    for (const auto width : {512U, 2048U})
+        for (const auto outputs : {1U, 3U, 8U, 33U})
+            verify_c1_virtual(width, outputs);
     std::cout << "Short Q8 R1/R2/R4/R8: FP32 and gated BF16 match bitwise; reversed chunks change "
               << wrong_order << " FP32 outputs\n";
+    std::cout << "C1 Q8: code windows, HC stage coverage, paired rows and split leaves pass\n";
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

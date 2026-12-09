@@ -11,6 +11,7 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <vector>
 
 namespace strix::serve {
 struct ServicePreparation { virtual ~ServicePreparation() = default; };
@@ -102,6 +103,8 @@ struct ServeShell {
         std::string all_on_band;
         std::string loop;                          // --loop off|N|auto (strix/profile/loop.hpp, same as the launcher)
         std::string loop_exit;                     // --loop-exit off|on (strix/profile/loop.hpp, same as the launcher)
+        bool pair = false;
+        std::vector<std::string> pair_replicas{};
         profile::multi_device::Query placement;   // --device-count N / --placement FORM (tier set by the resolver)
         std::optional<std::uint64_t> prefix_intermediate_limit = {};
     };

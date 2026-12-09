@@ -20,7 +20,10 @@ if(NOT TARGET strix_model_preset)
     endif()
     target_link_libraries(strix_model_preset PUBLIC strix_model_description strix_serve_json
         PRIVATE strix_device strix_weight_archive)
-    strix_target_warnings(strix_model_preset)
+    # Standalone consumers (tests/gemma4_session) configure without the top-level warning helper.
+    if(COMMAND strix_target_warnings)
+        strix_target_warnings(strix_model_preset)
+    endif()
     if(MSVC)
         target_compile_definitions(strix_model_preset PRIVATE _CRT_SECURE_NO_WARNINGS)
     endif()

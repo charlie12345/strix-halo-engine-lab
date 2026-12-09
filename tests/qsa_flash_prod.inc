@@ -42,6 +42,7 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
 #pragma clang diagnostic ignored "-Wunneeded-internal-declaration"
+#include "strix/spec/mtp/hip_mtp_stage_gate.hpp"  // strix::mtp_stage_halted (hip_qsa_pooled_score.inc)
 namespace strix {
 namespace {
 constexpr std::uint32_t kThreads = 256;
@@ -176,11 +177,7 @@ __device__ void select_blocks_parallel_body(float* block_scores, std::uint32_t n
     for (auto token = complete_tokens + tid; token < visible_tokens; token += kSelectThreads)
         selected[selected_complete + token - complete_tokens] = token;
 }
-template <unsigned Rows> struct QsaRowsScoreViews {
-    const float* index_query[Rows];
-    float* block_scores[Rows];
-    std::uint32_t blocks[Rows];
-};
+#include "../src/hip_qsa_score_views.inc"  // the shared views (with the MTP stage gate word)
 template <unsigned Rows> struct QsaRowsSelectViews {
     float* block_scores[Rows];
     std::uint32_t* selected[Rows];
@@ -205,7 +202,7 @@ __global__ __launch_bounds__(kSelectThreads) void select_rows_kernel(QsaRowsSele
 #include "../src/hip_qsa_pooled_score.inc"
 // ---- end verbatim ----
 #include "../src/hip_qsa_fast_prefill.inc"
-#include "../src/hip_qsa_fast_prefill_kv_pair.inc"
+#include "../src/attn_core/selected_flash_prefill_kv_pair.hpp"
 #include "../src/hip_qsa_fast_prefill_pipe.inc"
 #include "../src/hip_qsa_fast_prefill_share.inc"
 #include "../src/hip_qsa_fast_prefill_shadow.inc"

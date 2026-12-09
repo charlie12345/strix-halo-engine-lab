@@ -13,6 +13,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 // Speculative decode over a tensor-parallel pair: one drafter, one decision per round, the verify on both ranks.
@@ -60,12 +61,62 @@ void draft_from_slot_owners(std::uint32_t rank, std::span<const SlotDraft> lanes
         throw std::invalid_argument("slot drafter requires a two-rank pair and a matching packet capacity");
     if (lanes.empty()) return;
     std::array<std::array<std::uint32_t, N>, Capacity> local{}, peer{};
-    for (std::size_t i = 0; i < lanes.size(); ++i)
-        if (slot_drafter_rank(lanes[i].slot, 2U) == rank) local[i] = draft(lanes[i]);
+    using Wire = std::array<std::uint32_t, N>;
+    if constexpr (std::is_invocable_v<Draft&, std::span<const SlotDraft>, std::span<Wire>>) {
+        std::array<SlotDraft, Capacity> owned{};
+        std::array<Wire, Capacity> replies{};
+        std::array<std::size_t, Capacity> order{};
+        std::size_t size = 0;
+        for (std::size_t i = 0; i < lanes.size(); ++i) {
+            if (slot_drafter_rank(lanes[i].slot, 2U) != rank) continue;
+            order[size] = i;
+            owned[size++] = lanes[i];
+        }
+        if (size != 0U) draft(std::span(owned).first(size), std::span(replies).first(size));
+        for (std::size_t i = 0; i < size; ++i) local[order[i]] = replies[i];
+    } else {
+        for (std::size_t i = 0; i < lanes.size(); ++i)
+            if (slot_drafter_rank(lanes[i].slot, 2U) == rank) local[i] = draft(lanes[i]);
+    }
     swap(std::as_bytes(std::span(local).first(lanes.size())),
          std::as_writable_bytes(std::span(peer).first(lanes.size())));
     for (std::size_t i = 0; i < lanes.size(); ++i)
         results[i] = slot_drafter_rank(lanes[i].slot, 2U) == rank ? local[i] : peer[i];
+}
+
+// Build the same dense-in-block packet on both ranks at each depth. Short
+// lanes stop advancing. Slot order and the physical reply shape stay stable.
+template<std::size_t Depth, std::size_t Capacity, class Candidate, class Pick, class Swap, class Combine>
+void draft_packed_chain(std::span<const SlotDraft> lanes,
+                        std::span<std::array<std::uint32_t, Depth>> results,
+                        Pick&& pick, Swap&& swap, Combine&& combine) {
+    static_assert(Depth > 0U && Capacity > 0U && std::is_trivially_copyable_v<Candidate>);
+    if (lanes.size() > Capacity) throw std::invalid_argument("packed drafter: too many lanes");
+    std::array<std::uint32_t, Capacity> prev{};
+    std::uint32_t max_depth = 0U;
+    for (std::size_t i = 0; i < lanes.size(); ++i) {
+        const auto& lane = lanes[i];
+        if (lane.slot >= results.size() || lane.room == 0U || lane.room > Depth)
+            throw std::invalid_argument("packed drafter: invalid slot or depth");
+        prev[i] = lane.anchor;
+        max_depth = std::max(max_depth, lane.room);
+    }
+    std::array<Candidate, Capacity> local{}, peer{};
+    auto local_packet = std::span(local).first(lanes.size());
+    auto peer_packet = std::span(peer).first(lanes.size());
+    std::array<std::size_t, Capacity> active{};
+    for (std::uint32_t depth = 0; depth < max_depth; ++depth) {
+        std::size_t count = 0U;
+        for (std::size_t i = 0; i < lanes.size(); ++i)
+            if (depth < lanes[i].room) active[count++] = i;
+        const auto members = std::span<const std::size_t>(active).first(count);
+        pick(depth, members, std::span<const std::uint32_t>(prev).first(lanes.size()), local_packet);
+        swap(std::as_bytes(local_packet), std::as_writable_bytes(peer_packet));
+        for (const auto i : members) {
+            prev[i] = combine(local[i], peer[i]);
+            results[lanes[i].slot][depth] = prev[i];
+        }
+    }
 }
 
 inline constexpr std::uint32_t kNoCommit = ~std::uint32_t{0};

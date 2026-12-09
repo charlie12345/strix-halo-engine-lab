@@ -1,4 +1,5 @@
 #include "attn_core/decode_plan.hpp"
+#include "strix/attn/decode_plan.hpp"
 
 #include <algorithm>
 #include <array>
@@ -83,10 +84,44 @@ void check_fp8_tail() {
         }
     }
 }
+// The deeper row-split layout is taken only while its grid is still item-bound: it never launches fewer CTAs
+// per KV head than the shallow layout. Device facts are parameters (188 SMs, 1 vs 3 resident, 8 KV heads).
+void check_row_split_layout_fill() {
+    using Work = strix::attn::RowSplitWork;
+    constexpr unsigned sms = 188U, deep = 1U, shallow = 3U, kv_heads = 8U;
+    for (const unsigned bound : {1U, 4U, 8U, 16U})
+        for (unsigned rows = 1U; rows <= 512U; ++rows) {
+            const bool deeper = Work::deeper_fills(rows, bound, deep, shallow, sms, kv_heads);
+            const auto d = Work::grid(rows, bound, deep, sms, kv_heads);
+            const auto s = Work::grid(rows, bound, shallow, sms, kv_heads);
+            check(deeper == (d == s), "deeper layout iff it keeps the shallow layout's CTA count");
+            check(deeper == (std::uint64_t{rows} * bound <= (sms * deep + kv_heads - 1U) / kv_heads),
+                  "deeper layout iff the row items fit its own residency");
+        }
+    check(Work::deeper_fills(3U, 8U, deep, shallow, sms, kv_heads), "C1 verify (3 rows, 8 shards) keeps the overlap");
+    check(!Work::deeper_fills(256U, 8U, deep, shallow, sms, kv_heads), "C64 wide verify keeps 3x the CTAs");
+    check(!Work::deeper_fills(64U, 4U, deep, shallow, sms, kv_heads), "64 rows at 4 shards keep the shallow grid");
+    check(Work::deeper_fills(512U, 8U, 2U, 2U, sms, kv_heads), "equal residency always takes the deeper layout");
+}
 }  // namespace
 
 int main() {
     check_fp8_tail();
+    check_row_split_layout_fill();
+    using Split = strix::attn::DecodeRowSplit;
+    for (const auto visible : {256U, 600U}) {
+        const auto plan = Split::at(visible - 1U, 0U);
+        const auto first = Split::at(visible - Split::packed_rows, 0U);
+        check(plan.shares_key_scan(first), "C64 fixture packs eight rows with identical key scans");
+        check(plan.splits == (visible == 256U ? 1U : 4U), "C64 fixture straddles the canonical split threshold");
+        unsigned visited = 0U;
+        for (unsigned shard = 0U; shard < plan.splits; ++shard) {
+            const auto tiles = plan.keys.for_split(plan.block_offset(shard), plan.splits);
+            check(tiles >= 2U, "each fixture shard exercises next-tile buffering");
+            visited += tiles;
+        }
+        check(visited == plan.keys.blocks, "the fixture shards visit all canonical key blocks");
+    }
     attn::DecodeSpec prepared{128, 24, 8, 1, 8191, 1024, 1024, 1024, 0.08838834764831844F,
         attn::DecodeOrder::online_bf16, attn::KvLayout::ring, attn::OutputGate::sigmoid_bf16, true};
     auto plan = attn::make_decode_plan(prepared, kNativeSplitHeadDim);

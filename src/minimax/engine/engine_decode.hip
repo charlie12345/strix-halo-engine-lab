@@ -1,5 +1,6 @@
 #include "engine_impl.hpp"
 #include "strix/pair/tp_binding.hpp"
+#include "strix/serve/cohort_passes.hpp"
 
 namespace strix::minimax::engine {
 
@@ -800,16 +801,21 @@ void Engine::Impl::sp4_one(const strix::weight::ResidentMatrixView& m, unsigned 
     sp4_launch(x, static_cast<unsigned>(m.columns), rows, pr, stream);
 }
 
-// The head of a decode call (rows <= 8): SP4 rows when bound, else the trellis library's gemv as always.
+// The same head tiles write the target's scratch or the drafter's block-major logits.
+void Engine::Impl::enqueue_head_tiles(const float* rows_in, std::size_t n, float* out,
+                                      std::size_t tile_rows, hipStream_t stream) {
+    strix::serve::for_each_row_tile(static_cast<unsigned>(n), static_cast<unsigned>(tile_rows),
+                                    [&](unsigned first, unsigned count) {
+        const auto* x = rows_in + std::size_t{first} * kHidden;
+        auto* y = out + std::size_t{first} * vn;
+        if (sp4_head_on) sp4_one(sp4_head, static_cast<unsigned>(vn), x, count, y, stream);
+        else lib.mm(head, x, y, count, true, stream);
+    });
+}
+
 void Engine::Impl::head_decode(const float* rows_in, std::size_t n) {
     const auto enqueue = [&](hipStream_t stream) {
-        for (std::size_t first = 0; first < n; first += kMaxStepRows) {
-            const auto count = std::min<std::size_t>(kMaxStepRows, n - first);
-            const auto* x = rows_in + first * kHidden;
-            auto* y = logits + first * vn;
-            if (sp4_head_on) sp4_one(sp4_head, static_cast<unsigned>(vn), x, static_cast<unsigned>(count), y, stream);
-            else lib.mm(head, x, y, count, true, stream);
-        }
+        enqueue_head_tiles(rows_in, n, logits, kMaxStepRows, stream);
     };
     // One graph per head call of at most one step of rows; a wider call runs its slices eagerly.
     if (gemv && !profiling && !tracing() && !mom_on && n <= kMaxStepRows && ::strix::serve::forward_graphs_enabled()) {

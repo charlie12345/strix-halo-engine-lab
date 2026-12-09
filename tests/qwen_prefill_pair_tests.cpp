@@ -2,6 +2,7 @@
 #include "strix/qwen_prefill_pair.hpp"
 #include "strix/qwen_prefill_balance.hpp"
 #include "strix/qwen_prefill_stages.hpp"
+#include "strix/pair/layer_pipeline.hpp"
 #include "xport/crc32c_fold.hpp"
 #include <atomic>
 #include <algorithm>
@@ -748,6 +749,114 @@ void timeline_checks() {
         require(lines.find(needle) != std::string::npos);
 }
 // PR-3: stage ranges, the one-node interleaved order and the per-stage lineage fold.
+// Two-rank v > 1 driver pieces (k-pf2xd): the wire-4 seam validator and the shared step loop.
+void stage_driver_checks() {
+    using namespace strix::qwen_pp;
+    const auto map = strix::pair::StageMap::parse("0,6,12,19,26,33,40", 40U);
+    const auto seam = SeamGeometry::of(2048U, 4U);
+    const auto validate = stage_seam_validator(map, seam);
+    strix::pair::PipeHeader header{};
+    header[0] = Seam::magic; header[1] = 5U; header[3] = 2048U; header[7] = 3U; header[43] = 2U;
+    header[4] = map.cuts[3].wire(); header[seam_row_bytes_slot] = seam.row_bytes();
+    require(validate(header, 5U) == 2048U * seam.row_bytes());
+    const auto refused = [&](strix::pair::PipeHeader bad, std::uint64_t sequence) {
+        try { (void)validate(bad, sequence); } catch (const std::runtime_error&) { return true; }
+        return false;
+    };
+    auto bad = header; bad[4] = map.cuts[2].wire();      // cut of another boundary
+    require(refused(bad, 5U));
+    bad = header; bad[43] = 5U;                          // no boundary 5 in a six-stage map
+    require(refused(bad, 5U));
+    bad = header; bad[seam_row_bytes_slot] += 8U;        // other model geometry
+    require(refused(bad, 5U));
+    require(refused(header, 6U));                        // out of the link order
+    bad = header; bad[0] ^= 1U;
+    require(refused(bad, 5U));
+
+    // stage_ops (the Qwen StageOps::step of the shared executor): rank 1 of the map above runs stages 1, 3, 5 with
+    // slots 0, 1, 2; every step sees its own stage's frontier, view, stage range and seam port, loads before it saves,
+    // pipe_step / the port are cleared after each step, the session is left untouched.
+    struct Session { std::uint64_t next_position = 100, committed_tokens = 100; strix::ArithmeticLineage arithmetic_lineage; };
+    struct Cursor {
+        int view = -1;
+        std::vector<std::string> log;
+        Session* session = nullptr;
+        void swap_stage(int& other) { std::swap(view, other); }
+        bool advance() {
+            require(pipe_context.seams != nullptr && pipe_context.stage_map != nullptr);
+            std::string seams;
+            const auto mark = [&seams](strix::pair::PipeFrame&) { seams += "+"; };
+            if (pipe_step.stage != 0U) pipe_context.seams->load(mark);
+            if (pipe_step.stage + 1U < pipe_step.stages) pipe_context.seams->save(mark);
+            log.push_back(std::to_string(pipe_step.stage) + "/" + std::to_string(pipe_step.chunk) + ":" +
+                std::to_string(pipe_step.range.begin) + "-" + std::to_string(pipe_step.range.end) + "@" +
+                std::to_string(view) + "p" + std::to_string(session->next_position) + seams);
+            session->next_position += 10U; session->committed_tokens += 10U;
+            return true;
+        }
+    };
+    Session session;
+    Cursor cursor; cursor.session = &session;
+    std::vector<int> views{0, 1, 2};
+    std::vector<StageFrontier> frontiers(3U, StageFrontier{100U, 100U, {}});
+    const std::vector<strix::pair::StageStep> order{{1U, 0U}, {1U, 1U}, {3U, 0U}, {3U, 1U}, {5U, 0U}, {5U, 1U}};
+    std::vector<std::uint32_t> done;
+    const auto ops = stage_ops(cursor, session, views, frontiers, map, [](std::uint32_t stage) { return stage / 2U; },
+        [&](const strix::pair::StageStep& step) {
+            require(!pipe_step.active && !pipe_context.seams && !pipe_context.stage_map);
+            done.push_back(step.stage * 10U + static_cast<std::uint32_t>(step.chunk));
+        });
+    std::string port_log;
+    const strix::pair::layers::StageSeamPort port{
+        [&port_log](const strix::pair::layers::StageSeamPort::Copy& copy) { strix::pair::PipeFrame f; copy(f); port_log += "L"; },
+        [&port_log](const strix::pair::layers::StageSeamPort::Copy& copy) { strix::pair::PipeFrame f; copy(f); port_log += "S"; }};
+    for (const auto& step : order) ops.step(step, strix::pair::layers::Window{}, false, port);
+    require(cursor.log == std::vector<std::string>{"1/0:6-12@0p100++", "1/1:6-12@0p110++", "3/0:19-26@1p100++",
+        "3/1:19-26@1p110++", "5/0:33-40@2p100+", "5/1:33-40@2p110+"});
+    require(port_log == "LSLSLSLSLL");
+    require(done == std::vector<std::uint32_t>{10U, 11U, 30U, 31U, 50U, 51U});
+    require(session.next_position == 100U && session.committed_tokens == 100U && cursor.view == -1);
+    require(frontiers[0].next_position == 120U && frontiers[2].next_position == 120U && views == std::vector<int>{0, 1, 2});
+    // A cursor that throws inside advance() (a seam copy that fails): the stage's view and frontier are swapped back,
+    // so the session keeps its own state and the stage keeps what the failed step wrote; nothing stays published.
+    {
+        struct Throwing : Cursor {
+            bool advance() { session->next_position += 10U; throw std::runtime_error("seam copy failed"); }
+        };
+        Throwing throwing; throwing.session = &session;
+        const auto bad_ops = stage_ops(throwing, session, views, frontiers, map, [](std::uint32_t stage) { return stage / 2U; });
+        bool threw = false;
+        try { bad_ops.step({1U, 0U}, strix::pair::layers::Window{}, false, port); } catch (const std::runtime_error&) { threw = true; }
+        require(threw && throwing.view == -1 && views == std::vector<int>{0, 1, 2} && session.next_position == 100U &&
+                frontiers[0].next_position == 130U && !pipe_step.active && !pipe_context.seams && !pipe_context.stage_map);
+    }
+    // The shared one-node executor over the same map: every stage, merged order, seams through host frames.
+    {
+        Session local_session;
+        Cursor local; local.session = &local_session;
+        std::vector<int> local_views{0, 1, 2, 3, 4, 5};
+        std::vector<StageFrontier> local_frontiers(6U, StageFrontier{100U, 100U, {}});
+        const std::vector<std::uint32_t> prompt(32U, 7U);
+        const std::vector<strix::pair::layers::Window> ws{{0U, 16U}, {16U, 16U}};
+        const auto stats = strix::pair::layers::prefill_local(map, ws, prompt, 0U,
+            stage_ops(local, local_session, local_views, local_frontiers, map, [](std::uint32_t stage) { return stage; }));
+        require(stats.window_ms.size() == 2U && local.log.size() == 12U);
+        require(local.log.front() == "0/0:0-6@0p100+" && local.log[2] == "1/0:6-12@1p100++" && local.log.back() == "5/1:33-40@5p110+");
+        require(local_session.next_position == 100U && local_frontiers[5].next_position == 120U);
+    }
+    // A single stage over the model runs the whole model (no seam).
+    strix::pair::StageMap whole;
+    whole.cuts = {strix::pair::StageCut(0U), strix::pair::StageCut(40U)};
+    std::vector<int> one_view{7};
+    std::vector<StageFrontier> one_frontier(1U, StageFrontier{100U, 100U, {}});
+    cursor.log.clear();
+    const std::vector<std::uint32_t> one_prompt(16U, 7U);
+    const std::vector<strix::pair::layers::Window> one_window{{0U, 16U}};
+    (void)strix::pair::layers::prefill_local(whole, one_window, one_prompt, 0U,
+        stage_ops(cursor, session, one_view, one_frontier, whole, [](std::uint32_t) { return 0U; }));
+    require(cursor.log == std::vector<std::string>{"0/0:0-40@7p100"});
+}
+
 void stage_checks() {
     const auto map = strix::pair::uniform_stage_map(48U, 3U);
     require(map.text() == "0,8,16,24,32,40,48");
@@ -778,7 +887,8 @@ void stage_checks() {
     strix::qwen_pp::require_stage_seams(6U, 0U);
     // Every (s, c) once; (s-1, c) and (s, c-1) before (s, c).
     for (const std::uint64_t chunks : {1ULL, 3ULL, 4ULL, 9ULL}) {
-        const auto order = strix::qwen_pp::local_order(6U, chunks);
+        const strix::pair::layers::LocalStageFrames frames(strix::pair::uniform_stage_map(48U, 3U), chunks);
+        const auto order = frames.order();
         require(order.size() == 6U * chunks);
         std::vector<std::vector<int>> at(6U, std::vector<int>(chunks, -1));
         for (std::size_t i = 0; i < order.size(); ++i) {
@@ -878,6 +988,62 @@ void geometry_checks() {
     expect_throw([] { (void)SeamGeometry::of(2048U, 0U); });
     expect_throw([] { (void)SeamGeometry::of(2048U, 2U); });
     expect_throw([] { (void)SeamGeometry::of(2048U, 8U); });
+    // The measured stage-cost map is the default only inside its calibration scope (cx-pairrev3 HIGH 7): Qwen4 seam,
+    // attention every fourth layer, USB4, 2048-row windows, the exact and turbo tiers; anything else keeps v = 1.
+    {
+        using strix::qwen_pp::stage_cost_model_scope_refusal;
+        require(stage_cost_model_scope_refusal(q4, 4U, "usb4auto", 2048U, "turbo").empty());
+        require(stage_cost_model_scope_refusal(q4, 4U, "usb4gpu", 2048U, "exact").empty());
+        require(stage_cost_model_scope_refusal(q4, 4U, "usb4auto", 2048U, "fast").find("tier fast") != std::string::npos);
+        require(stage_cost_model_scope_refusal(q4, 4U, "usb4auto", 1024U, "turbo").find("1024 rows") != std::string::npos);
+        require(!stage_cost_model_scope_refusal(q4, 4U, "tcp", 2048U, "turbo").empty());
+        require(!stage_cost_model_scope_refusal(flash, 4U, "usb4auto", 2048U, "turbo").empty());
+        require(!stage_cost_model_scope_refusal(q4, 3U, "usb4auto", 2048U, "turbo").empty());
+    }
+    // A measured cost bucket prices the interleaved map (AT-237): per-layer rows from the bucket, the head over one
+    // window, the measured hop; half-layer cuts only with the attention sub-block and only where legal.
+    {
+        std::string json = "{\"buckets\":[{\"context\":8192,\"lm_head\":0.01,\"transfer_ms_per_row\":0.004,\"fixed_ms\":1.5,\"layers\":{";
+        std::string attention = "\"attention\":{";
+        for (std::uint32_t layer = 0; layer < 40U; ++layer) {
+            const char* cost = layer >= 36U ? "0.0064" : "0.0087";
+            json += (layer ? ",\"" : "\"") + std::to_string(layer) + "\":" + cost;
+            attention += (layer ? ",\"" : "\"") + std::to_string(layer) + "\":" + ((layer + 1U) % 4U == 0U ? "0.004" : "0.0026");
+        }
+        const auto plain = parse_costs(json + "}}]}", 8192U, q4.layers);
+        const auto split = parse_costs(json + "}," + attention + "}}]}", 8192U, q4.layers);
+        const auto model = strix::qwen_pp::stage_cost_model(plain, q4, 4U, 2048U);
+        require(model.layers.size() == 40U && model.layers[0].ms_per_row == 0.0087 && model.layers[39].ms_per_row == 0.0064);
+        require(model.tail_ms == 0.01 * 2048.0 && model.hop_latency_ms == 1.5 && model.hop_ms_per_row == 0.004 &&
+                model.step_fixed_ms == 0.0 && model.layers[3].first_half_row_share == 0.5);
+        LegalCuts half{};
+        for (std::uint32_t layer = 1; layer < 40U; ++layer) half[layer] = layer % 2U == 1U;
+        require(!strix::qwen_pp::stage_map_half_cuts(&plain, half));        // no measured split: whole cuts only
+        require(!strix::qwen_pp::stage_map_half_cuts(nullptr, half));
+        // The shared stage executor runs whole-layer stages (an explicit 0,6,12,19.5,.. map is refused at its first
+        // stage step), so the adapter offers no half cut and the default map stays whole-layer until it does.
+        const auto halves = strix::qwen_pp::stage_map_half_cuts(&split, half);
+        require(static_cast<bool>(halves) == strix::pair::stage_maps_run_half_cuts);
+        if (halves) require(halves(3U) && !halves(4U) && !halves(40U) && !halves(1000U));
+        const auto offered = [&half](std::uint32_t layer) { return layer < half.size() && half[layer]; };
+        const auto split_model = strix::qwen_pp::stage_cost_model(split, q4, 4U, 2048U);
+        require(std::fabs(split_model.layers[3].first_half_row_share - 0.004 / 0.0087) < 1e-12);
+        const auto whole_map = strix::pair::default_stage_map(model, 8192U, 2048U, 3U, 4U, 2U, 4U);
+        const auto split_whole = strix::pair::default_stage_map(split_model, 8192U, 2048U, 3U, 4U, 2U, 4U);
+        const auto half_map = strix::pair::default_stage_map(split_model, 8192U, 2048U, 3U, 4U, 2U, 4U, offered);
+        require(whole_map.virtual_stages() == 3U && half_map.virtual_stages() == 3U);
+        for (const auto& cut : half_map.cuts) require(!cut.half || (strix::pair::stage_maps_run_half_cuts && half[cut.layer]));
+        if (!strix::pair::stage_maps_run_half_cuts) require(half_map.cuts == split_whole.cuts && half_map.world == split_whole.world);
+        // The half-cut search itself (for the executor that runs half cuts): legal cuts only, never slower.
+        const auto searched = strix::pair::balance_map_wall_halves(split_model, 8192U, 2048U, 3U,
+            [](std::uint32_t) { return true; }, offered, 4U, 2U);
+        for (const auto& cut : searched.cuts) require(!cut.half || half[cut.layer]);
+        require(strix::pair::stage_map_wall_ms(searched, split_model, 8192U, 2048U) <=
+                strix::pair::stage_map_wall_ms(split_whole, split_model, 8192U, 2048U));
+        expect_throw([&] { (void)strix::qwen_pp::stage_cost_model(plain, PairGeometry::flash_next(), 4U, 2048U); });
+        std::cout << "calibrated stage map: whole " << whole_map.text() << " default " << half_map.text() << " half search "
+                  << searched.text() << std::endl;
+    }
     // Legal cuts stop at the model depth.
     struct Step { std::uint32_t layer; int op; };
     std::vector<Step> steps;
@@ -959,7 +1125,7 @@ int main(int argc, char** argv) {
             device_checked_piece_checks(); return 0;
         }
         route_mode_checks(); policy_inspection_checks();
-        balance_checks(); fixed_tile_route_checks(); geometry_checks(); half_cut_checks(); route_checks(); chunk_checks(); blocked_send_overlap_checks(); crc_checks(); fault_checks(); routed_piece_checks(); stage_checks(); crc_fold_checks(); device_checked_piece_checks(); timeline_checks(); copy_rows_checks();
+        stage_driver_checks(); balance_checks(); fixed_tile_route_checks(); geometry_checks(); half_cut_checks(); route_checks(); chunk_checks(); blocked_send_overlap_checks(); crc_checks(); fault_checks(); routed_piece_checks(); stage_checks(); crc_fold_checks(); device_checked_piece_checks(); timeline_checks(); copy_rows_checks();
         Wire forward, backward;
         std::mutex received_mutex; std::condition_variable received_cv; std::uint64_t received_chunks = 0;
         const auto abort = [&] { forward.stop(); backward.stop(); };

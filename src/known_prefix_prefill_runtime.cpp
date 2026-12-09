@@ -254,8 +254,10 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
     // same per-row arithmetic). The MTP tap (last MLP injection) is observed on every row, so the default cones the
     // final mix only (the one step the product route can cone).
     const bool final_cone=strix::qpf2k::long_context_item_enabled("STRIX_PREFILL_FINAL_CONE");
-    // "2" (opt-in): every trailing stateless unobserved step, not only the final mix.
-    static const bool cone_tail=[]{const char* v=::strix::levers::raw("STRIX_PREFILL_FINAL_CONE");return v&&v[0]=='2'&&!v[1];}();
+    // Default (unset) and "2": every trailing stateless unobserved step (8K TURBO: steps [357,365) instead of [364,365),
+    // logits identical, measured faster); "1": the final mix only. An MTP tap or a detaching prefill step hook still
+    // stops the cone at the final mix (loop below).
+    static const bool cone_tail=[]{const char* v=::strix::levers::raw("STRIX_PREFILL_FINAL_CONE");return !v||!v[0]||(v[0]=='2'&&!v[1]);}();
     std::size_t cone_from=steps;std::uint32_t cone_first=0;
     if(final_cone&&!headless&&!result.logit_row_indices.empty()&&steps>=2U&&!hooks.preflight_only&&!current_execution_telemetry()) {
         // The coned steps keep their full-T entry (its arithmetic can differ from the 8-row tile's) on the last
@@ -284,12 +286,12 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
         }
     }
     result.execution.completion_order.reserve(rows*steps);
-    for(const auto row:result.logit_row_indices) {
-        const auto c=context(steps-1U,row);require(c.writes.size()==1U,"known prefill head needs one output");
+    for(std::size_t index=0;index<result.logit_row_indices.size();++index) {
+        const auto c=context(steps-1U,result.logit_row_indices[index]);
+        require(c.writes.size()==1U,"known prefill head needs one output");
         const auto output=resolve_dispatch_write(c,0);
         require(serial.vocab_size<=UINT64_MAX/sizeof(float)&&output.bytes>=serial.vocab_size*sizeof(float),"known prefill logit row is undersized");
-        const auto found=std::find(result.logit_row_indices.begin(),result.logit_row_indices.end(),row);
-        if(found!=result.logit_row_indices.end()) result.logits[static_cast<std::size_t>(found-result.logit_row_indices.begin())]=output;
+        result.logits[index]=output;
     }
     const auto position=resolve_dispatch_state(context(0,0),SessionStateComponent::position_history);
     require(position.storage==SessionStateStorage::host&&position.address&&position.bytes>=8U&&position.bytes<=UINTPTR_MAX-position.address,
@@ -304,6 +306,12 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
     lap("admit");
     hooks.preflight_scope();
     lap("scope");
+    std::vector<ExecutionDispatchContext> row_contexts;
+    const auto fill_contexts=[&](std::size_t step,std::uint32_t first,std::uint32_t count) {
+        row_contexts.resize(count);
+        for(std::uint32_t r=0;r<count;++r) row_contexts[r]=context(step,first+r);
+        return std::span<const ExecutionDispatchContext>(row_contexts);
+    };
     std::array<double,32> mode_ms{};
     for(std::size_t step=0;step<steps;++step) {
         for(std::size_t f=0;f<flags.size();++f) if(
@@ -338,7 +346,6 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
                 std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-step_begin).count();
         };
         if(rows_entry&&full_by_id[id]&&rows%8U==0U) {
-            std::vector<ExecutionDispatchContext> all(rows);for(std::uint32_t r=0;r<rows;++r) all[r]=context(step,r);
             // Position-independent full-T entries: the compiled T arena (validated above for every row) makes tile t's
             // views tile 0's plus t row strides, so the plan preflight admits the first and last two tiles; each
             // launch still admits all of its tiles before enqueueing that step. QSA and PLE depend on positions, and the
@@ -346,10 +353,9 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
             const bool edges=mode!=KnownWindowStepMode::qsa_rows&&mode!=KnownWindowStepMode::ple_rows&&
                 mode!=KnownWindowStepMode::routed_expert_union&&rows>32U;
             if(edges) {
-                const std::span<const ExecutionDispatchContext> view(all);
-                full_by_id[id]->preflight(view.first(16U),full_by_id[id]->config);
-                full_by_id[id]->preflight(view.last(16U),full_by_id[id]->config);
-            } else full_by_id[id]->preflight(all,full_by_id[id]->config);
+                full_by_id[id]->preflight(fill_contexts(step,0U,16U),full_by_id[id]->config);
+                full_by_id[id]->preflight(fill_contexts(step,rows-16U,16U),full_by_id[id]->config);
+            } else full_by_id[id]->preflight(fill_contexts(step,0U,rows),full_by_id[id]->config);
             step_done();
             continue;
         }
@@ -492,9 +498,13 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
             if(rows_entry&&full_by_id[id]&&rows%8U==0U) {
                 // A coned step runs the same entry on rows [cone_first,rows).
                 const std::uint32_t run_first=coned?cone_first:0U,run_rows=rows-run_first;
-                std::vector<ExecutionDispatchContext> all(run_rows);for(std::uint32_t r=0;r<run_rows;++r) all[r]=context(step,run_first+r);
+                std::span<const ExecutionDispatchContext> all;
+                const auto current_rows=[&] {
+                    if(all.empty()) all=fill_contexts(step,run_first,run_rows);
+                    return all;
+                };
                 auto correlation=current_execution_correlation();correlation.execution_identity=plan.prefill_execution_identity;
-                correlation.position=all[0].position;correlation.step_id=source.id;correlation.op=source.op;correlation.layer=source.layer.value_or(UINT32_MAX);
+                correlation.position=session.next_position+run_first;correlation.step_id=source.id;correlation.op=source.op;correlation.layer=source.layer.value_or(UINT32_MAX);
                 correlation.rows=run_rows;correlation.row=UINT32_MAX;correlation.phase=ExecutionPhase::operator_step;
                 ExecutionCorrelationScope observed(correlation);
                 // The HC owner may enqueue this step folded with the full-row steps after it.
@@ -511,9 +521,9 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
                 const strix::qsa_cache_only::Scope cache_only(step==cache_only_step);
                 // STRIX_QPF2K_SCHED first: its hook enqueues only the detached shared expert itself and records the
                 // side-stream join before every other step, so a step that the HC fold enqueues (below) is ordered after it.
-                if(!(hooks.prefill_step&&hooks.prefill_step(step,all))
-                    &&!(hooks.prefill_before_step&&!step_observed(step)&&hooks.prefill_before_step(step,all,full_entry,contexts_of)))
-                    full_by_id[id]->launch(all,full_by_id[id]->config);
+                if(!(hooks.prefill_step&&hooks.prefill_step(step,current_rows()))
+                    &&!(hooks.prefill_before_step&&!step_observed(step)&&hooks.prefill_before_step(step,current_rows,full_entry,contexts_of)))
+                    full_by_id[id]->launch(current_rows(),full_by_id[id]->config);
                 // Counted per 8-row tile, like the tile path, so receipts compare across both.
                 const auto tiles=run_rows/8U;
                 if(mode==KnownWindowStepMode::shared_rows) result.shared_rows_dispatches+=tiles;
@@ -523,7 +533,8 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
                 result.r2_variant_dispatches[id]+=tiles;
                 if(launch.steps[step].runtime_step) ++result.execution.runtime_steps;else ++result.execution.kernel_steps;
                 ++result.execution.completed_steps;result.execution.completion_order.push_back(source.id);
-                for(std::uint32_t r=0;r<run_rows;++r) result.execution.state.publish_write(source.writes_state);
+                if(source.writes_state!=PersistentState::none)
+                    for(std::uint32_t r=0;r<run_rows;++r) result.execution.state.publish_write(source.writes_state);
                 observe(step);
                 continue;
             }
@@ -536,10 +547,11 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
             if(rows_loops&&!coned&&!strix::qpf2k::suppressed(strix::qpf2k::Item::pipe)&&mode==KnownWindowStepMode::r1_row_loop&&rows>1U&&step+1U!=steps&&!launch.steps[step].runtime_step&&
                 !reads_position(source.reads_state)&&source.op!=SerialOp::ple&&!current_execution_telemetry())
                 if(const auto batched=rows_launch_for(launch.steps[step].function)) {
-                    std::vector<ExecutionDispatchContext> all(rows);for(std::uint32_t r=0;r<rows;++r) all[r]=context(step,r);
-                    if(batched(all,launch.steps[step].user_data)) {
+                    if(batched(fill_contexts(step,0U,rows),launch.steps[step].user_data)) {
                         result.row_loop_dispatches+=rows;result.execution.kernel_steps+=rows;result.execution.completed_steps+=rows;
-                        for(std::uint32_t r=0;r<rows;++r){result.execution.completion_order.push_back(source.id);result.execution.state.publish_write(source.writes_state);}
+                        result.execution.completion_order.insert(result.execution.completion_order.end(),rows,source.id);
+                        if(source.writes_state!=PersistentState::none)
+                            for(std::uint32_t r=0;r<rows;++r) result.execution.state.publish_write(source.writes_state);
                         observe(step);
                         continue;
                     }

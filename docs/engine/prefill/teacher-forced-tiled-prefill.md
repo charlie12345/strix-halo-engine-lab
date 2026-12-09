@@ -47,6 +47,16 @@ experts stay an explicit opt-in; with the switch on, their prefill union
 admits the type 201 triplet and runs the FP16 H32 grouped form, and any
 row set the envelope declines takes the per-token wave rows.
 
+Where FAST or TURBO runs the A8 routed decode set (Q4_K gate/up with the
+grouped Q5_1 down), the prompt MoE takes the same envelope at every prompt
+length (`moe_union=a8-envelope moe_wmma_regime=a8-all-lengths`); a step the
+envelope declines runs the per-row A8 launcher. This union is the FAST and
+TURBO default only on a model contract that holds its gate v2 receipt
+(`[gates] fast_v2_a8_envelope`, receipt word `a8_envelope_gate=`). Without
+the receipt it runs only under `--allow-pending`, and the A8 column keeps its
+per-row prompt route (`moe_union=a8-envelope-gate-v2-pending`).
+`STRIX_QWEN_PROMPT_MOE_WMMA=0` restores the per-row prompt route.
+
 The `moe_route_bf16` request (`--prefill-moe-route-bf16`,
 `STRIX_QPF2K_MOE_ROUTE_BF16`, on by default in the FAST profile row) also
 covers this envelope: its down stores the slot dots as BF16 (2 bytes per
@@ -218,6 +228,26 @@ admitted BF16-KV batches with one split. The batch requires `STRIX_QSA_ATTEND_BA
 and bit 6 of `STRIX_QPF2K_QSA_MASK`. A union cap keeps the four-row attend.
 The individual disables are `--prefill-disable index_score_wmma,qsa_attend_tr8`.
 Both candidates still need native checks, long-context fidelity and timing.
+
+<a id="qwen-qsa-prefill-layout"></a>
+For the BF16-KV eight-head batch, mask bit 14 extends bit 6 to order
+the existing four-row tiles group-major. With the usual mask, use
+`STRIX_QPF2K_QSA_MASK=0x6257` for the order-only comparison.
+`STRIX_QSA_FAST_KV_PAIR=1` with bit 6 schedules two adjacent four-row
+tiles together when the paired loader fits without spills or a loss of
+resident blocks. Each tile keeps its own union, mask, causal tail and
+online-softmax order. Eight-head pairs reuse the K and V loads when the
+same block occurs in the same slot of both tiles' current chunks. The
+explicit `qsa_attend_tr8` numerical option still selects a single eight-row
+union where it is eligible.
+
+`STRIX_QSA_POOL_PACKED=2` stores only the BF16 image of the prefill
+indexer pool. Ranges, norms and VALU fallbacks widen each word to its
+original FP32 container bits. The index WMMA scorer stages the packed
+words in 16-byte spans. Use `=1` for both pool images or `=0` for the
+default FP32 containers. These startup controls apply to both the CLI
+and HTTP prefill launcher. The eight-head schedules and BF16-only pool
+remain explicit pending native identity and timing checks.
 
 An explicit TURBO BF16-code MoE schedule request can select its parent
 `STRIX_PREFILL_MOE_BF16_CODE` when unset. The compact BF16 raw-dot spelling and its alias can

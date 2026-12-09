@@ -10,6 +10,11 @@
 //   - the preset binds its tier when no tier was requested; an explicit different tier is refused, because the
 //     members are admitted only under the preset tier;
 //   - a backend other than the preset's is refused (no member is silently dropped);
+//   - a preset marked tier_default is its tier's default execution on its backend: with STRIX_SERVE_PRESET unset, an
+//     explicit request of that tier on that backend with the preset's drafter admitted binds it (receipt
+//     "(tier-default)"); plain decode keeps the tier's own column (the plain set is a separate measured regime, bound
+//     only by name), any other tier or backend is untouched, and STRIX_SERVE_PRESET=off opts out;
+//     a named switch set follows the same rule through switch_set::Set::tier_default (its own switch =0 opts out);
 //   - a preset may state a KV-cache precision word (Preset::kv); an explicit --kv wins (receipt source "explicit"),
 //     and the launcher feeds the bound word into its own --kv request so the one KV resolver reads it;
 //   - every resolved member is printed on ONE startup receipt line, plus the named switches this build does not
@@ -46,6 +51,8 @@ struct Preset {
     // replaces the member with the same switch (or adds its switch). A format that wins on speculative rounds can
     // lose on plain decode (acceptance moves with the weights), so the one binder picks the set from the request.
     std::span<const Member> plain{};
+    // The tier's default execution on `backend` (see the rules above): measured wins of a tier are active by default.
+    bool tier_default = false;
 };
 
 enum class Source { preset, explicit_env };
@@ -70,6 +77,7 @@ struct Binding {
     Name tier = Name::standard;
     bool tier_explicit = false;
     bool drafter = false;            // the preset's block drafter stays admitted (not turned off explicitly)
+    bool by_tier_default = false;    // bound as the tier's default (STRIX_SERVE_PRESET unset), not by name
     std::vector<Bound> levers;
     std::string kv;                  // bound KV word (empty: the preset states none)
     Source kv_source = Source::preset;
@@ -79,7 +87,8 @@ struct Binding {
     [[nodiscard]] std::string receipt() const {
         if (!preset) return {};
         std::string out(kReceiptTag);
-        out += " preset=" + std::string(preset->name) + " backend=" + std::string(preset->backend) +
+        out += " preset=" + std::string(preset->name) + (by_tier_default ? "(tier-default)" : "") +
+               " backend=" + std::string(preset->backend) +
                " tier=" + name(tier) + (tier_explicit ? "(explicit)" : "(preset)") +
                " drafter=" + (drafter ? "block(preset)" : "off(explicit)");
         for (const auto& bound : levers)
@@ -106,9 +115,21 @@ struct Binding {
 [[nodiscard]] inline Binding resolve(std::span<const Preset> presets, const Request& request, const Lookup& env = {}) {
     Binding out;
     const auto wanted = requested(env);
-    if (wanted.empty() || wanted == "off" || wanted == "0") return out;
+    if (wanted == "off" || wanted == "0") return out;
+    if (wanted.empty()) {
+        // Unset: the tier's default preset, only under an explicit request of its tier, on its backend, with its
+        // drafter admitted. Nothing else binds and nothing is refused here.
+        if (!request.tier || request.drafter_off || request.speculation_off) return out;
+        for (const auto& preset : presets)
+            if (preset.tier_default && preset.tier == *request.tier && preset.backend == request.backend) {
+                out.preset = &preset;
+                out.by_tier_default = true;
+                break;
+            }
+        if (!out.preset) return out;
+    }
     for (const auto& preset : presets)
-        if (preset.name == wanted) out.preset = &preset;
+        if (!out.by_tier_default && preset.name == wanted) out.preset = &preset;
     if (!out.preset)
         throw std::invalid_argument(std::string(kEnv) + "=" + std::string(wanted) +
                                     " is not a preset of this model");

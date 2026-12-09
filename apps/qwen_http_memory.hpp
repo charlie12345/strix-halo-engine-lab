@@ -2,6 +2,7 @@
 #include "strix/qpf2k_defaults.hpp"
 #include "http_slot_capacity.hpp"
 #include <cstdlib>
+#include <string>
 #include "qwen_prompt_organization.hpp"
 #include "strix/indexed_attention_workspace.hpp"
 #include "strix/indexed_attention_state.hpp"
@@ -27,10 +28,16 @@ inline bool http_mtp_prompt_tap_double(bool gsq) {
 inline HttpServingMemory http_mtp_memory(const Options& o, const ModelContract& model,
     const CompiledSerialExecution& compiled, const ModelManifest& manifest,
     const ExecutionTensorAccessPlan& access, std::uint64_t sidecar_host,
-    std::uint64_t sidecar_device, std::uint64_t golden_bytes) {
+    std::uint64_t sidecar_device, std::uint64_t golden_bytes, std::string* terms = nullptr) {
     if (!o.mtp.enabled) return {};
     const auto add = prefill_checked_add;
     const auto mul = prefill_checked_mul;
+    // Census only (terms != nullptr): the named terms of the per-slot charge, in order, summing to slot_host.
+    std::uint64_t slot = 0;
+    const auto charge = [&](const std::string& name, std::uint64_t bytes) {
+        slot = add(slot, bytes);
+        if (terms) *terms += std::string(terms->empty() ? "" : " ") + name + "=" + std::to_string(bytes);
+    };
     const auto width = mul(mul(model.hidden_size,model.hc_count),2U);
     const auto selector = add(mul((model.vocab_size+255U)/256U,16U),64U);
     const auto pool = mtp_payload::runtime(model,o.context_tokens).retained;
@@ -46,17 +53,18 @@ inline HttpServingMemory http_mtp_memory(const Options& o, const ModelContract& 
     auto capture=add(add(mul(rows,add(width,255U)),selector),
         add(263U,add(state.host_total_bytes,state.host_alignment-1U)));
     if (capture > o.mtp.target_capture_bytes) throw std::runtime_error("one-slot:target capture exceeds budget");
-    auto slot=add(pool,capture);
-    slot=add(slot,qsa_mtp_pool_bytes(o,model,qpf2k::has_gsq_gate(manifest)));
+    charge("mtp_pool",pool);
+    charge("target_capture",capture);
+    charge("qsa_mtp_pool",qsa_mtp_pool_bytes(o,model,qpf2k::has_gsq_gate(manifest)));
     // Prompt tap may be double buffered. Charge both independently of the
     // environment so inspection and startup have the same safe bound.
     // STRIX_SERVE_SLOT_EXACT=1: charge the tap buffers the prompt really allocates.
-    slot=add(slot,http_mtp_prompt_tap_bytes(o.known_prefix_prefill_rows,width,strix::serve::slot_exact(),
+    charge("prompt_tap",http_mtp_prompt_tap_bytes(o.known_prefix_prefill_rows,width,strix::serve::slot_exact(),
         http_mtp_prompt_tap_double(qpf2k::has_gsq_gate(manifest))));
     const bool subset=!o.mtp.draft_vocab.empty() || o.mtp.draft_context_vocab;
     const auto subset_row=subset ? mul(model.hidden_size/32U,o.mtp.draft_q4?18U:34U) : 0U;
-    slot=add(slot,mul(model.vocab_size,add(subset_row,77U)));
-    slot=add(slot,add(selector,4U*(11U*640U+1U)+2U*4U*10240U*4U));
+    charge("draft_vocab_rows",mul(model.vocab_size,add(subset_row,77U)));
+    charge("selector_fixed",add(selector,4U*(11U*640U+1U)+2U*4U*10240U*4U));
     if (o.mtp.window_rows) {
         const auto sizes=o.mtp.window_rows_set.empty()?std::vector<std::uint32_t>{o.mtp.window_rows}:o.mtp.window_rows_set;
         for (const auto n : sizes) {
@@ -65,8 +73,10 @@ inline HttpServingMemory http_mtp_memory(const Options& o, const ModelContract& 
                  o.mtp.window_hyper_mix,o.mtp.window_qsa_rows,o.mtp.window_prefix,o.mtp.window_prefix,
                  o.mtp.window_prefix,o.mtp.window_prefix || o.known_window_router_rows,
                  o.mtp.window_prefix || o.known_window_router_rows});
-            slot=add(slot,add(plan.arena.physical.total_bytes,8U));
-            if (o.mtp.window_expert_union) slot=add(slot,q51_known_rows::required_scratch_bytes(n,
+            const auto w = std::to_string(n);
+            const auto named = [&](const char* role) { return "w" + w + "_" + role; };
+            charge(named("arena"),add(plan.arena.physical.total_bytes,8U));
+            if (o.mtp.window_expert_union) charge(named("union"),q51_known_rows::required_scratch_bytes(n,
                 static_cast<std::uint32_t>(model.num_experts),static_cast<std::uint32_t>(model.num_experts_per_token)));
             // Four capture pools: hidden rows, selectors, two lineage histories,
             // binding snapshots and bounded per-row/lease metadata (rounded up).
@@ -74,21 +84,21 @@ inline HttpServingMemory http_mtp_memory(const Options& o, const ModelContract& 
             payload=add(payload,mul(o.mtp.window_history_intervals,2U*sizeof(ArithmeticRowInterval)));
             payload=add(payload,add(mul(n,256U),add(4096U,mul(manifest.tensors.size(),sizeof(RuntimeTensorBinding)))));
             if (payload>o.mtp.window_capture_bytes) throw std::runtime_error("one-slot:window capture exceeds budget");
-            slot=add(slot,mul(4U,payload));
-            slot=add(slot,mul(n,add(selector,64U))); // greedy rows
+            charge(named("capture_pools"),mul(4U,payload));
+            charge(named("greedy_rows"),mul(n,add(selector,64U)));
             // Each owner creates its banks before sharing the primary's banks.
             const auto align = [&](std::uint64_t bytes) { return mul(add(bytes,255U)/256U,256U); };
             const auto keys=mul(model.gdn_key_heads,model.gdn_key_head_dim);
             const auto values=mul(model.gdn_value_heads,model.gdn_key_head_dim);
             const auto saved=align(add(align(mul(add(mul(2U,keys),values),2U)),
                 add(mul(add(keys,values),4U),mul(model.gdn_value_heads,8U))));
-            if (o.mtp.window_prefix) slot=add(slot,add(mul(mul(16U,saved),model.gdn_layers),8U));
+            if (o.mtp.window_prefix) charge(named("gdn_banks"),add(mul(mul(16U,saved),model.gdn_layers),8U));
             const auto conv=mul(mul(width,model.ple_conv_kernel_size-1U),model.ngram_size);
-            slot=add(slot,add(mul(n,add(conv,mul(mul(model.hidden_size,model.hc_count+1U),4U))),
+            charge(named("conv_ple"),add(mul(n,add(conv,mul(mul(model.hidden_size,model.hc_count+1U),4U))),
                 mul(mul(2U,n),ple_window_staging_stride(model,o.ple_paged))));
-            slot=add(slot,8U<<20U); // known-window shared-expert workspace
+            charge(named("shared_expert"),8U<<20U); // known-window shared-expert workspace
             if (!o.mtp.window_prefix) // full checkpoint bounds include alignment
-                slot=add(slot,add(add(state.device_total_bytes,state.host_total_bytes),65536U));
+                charge(named("checkpoint"),add(add(state.device_total_bytes,state.host_total_bytes),65536U));
         }
     }
     // Reader holds encoded + decoded calibration data; replay retains its own

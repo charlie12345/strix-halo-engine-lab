@@ -367,13 +367,77 @@ fails fails the window lanes only; the running lanes retry once. Window lanes
 neither read nor publish the paged prefix cache. EXACT declines the route
 (`reason=exact-route`).
 
+## Prompt pieces beside decoding lanes
+
+A prompt that joins a cohort while other lanes decode is read in pieces with
+one decode round between pieces (shared `serve::bind_mixed_service`,
+`CohortConfig::prompt_slice_decoding`), so the decoding lanes wait about one
+piece instead of the whole prompt. A prompt that arrives while no lane decodes
+keeps one whole call. The decoder hands every piece together with the whole
+prompt (`CohortPrefillScope::prompt`), so a backend that plans on the whole
+prompt starts on the first piece. On the Qwen HIP MTP cohort route a piece is
+one prompt tile T, and the lane runs only whole prompt units (tiled blocks,
+tail blocks, serial rows) of its own solo sequence, so its tokens and logits
+equal the whole-prompt call. The joiner's first token comes about one decode
+round per extra piece later. Startup prints `qwen prompt pieces: on|off
+rows=T share=S [reason=...]`. A co-forward phase program keeps whole prompts.
+`STRIX_SERVE_PROMPT_PIECES=0` binds no pieces for every engine that uses the
+shared binder.
+
+A decoder whose prefill is one resumable task planned on the whole prompt
+(`prefill_slot_begin`, `prefill_slot_advance`, `prefill_slot_cancel` beside
+`prefill_slot_first`) is bound through `strix/serve/stepped_prompt.hpp`: the
+first piece opens the task of the whole prompt and every piece advances it by
+whole units of its own plan, so the units, their order, the slot state and the
+first token equal the whole call. One task is open per engine: another lane's
+prompt call first runs the open task to its end. A burst-prefix checkpoint
+piece and a continuation after a restored prefix keep the whole call of the
+unbounded schedule. On a two-rank pair the replica sends the whole prompt to
+the follower once per pieced prompt with each piece's scope; whole prompts keep
+their incumbent message.
+
+Measure a joiner with `scripts/bench/common/joiner_gap.py --port P --incumbents N`
+against a running server: N streaming chats decode, then one long prompt joins.
+It prints the joiner's time to first token, the decoding chats' largest gap and
+their streamed events during the admission, and text hashes for identity checks.
+
+## Graph cache counters
+
+`strix-route-counters/v1` (stderr line and `route_counters` in the status JSON) reports, per graph route,
+`captures`, `launches`, `replays`, `evictions` (a key dropped from a width-keyed executable cache to admit another)
+and `recaptures` (a miss on a key that cache evicted for room earlier). A cold key or a key invalidated by a
+binding change is not a recapture. Only a nonzero `recaptures` count shows that a larger cache limit would avoid
+captures. The counters observe the cache and never change which executables it keeps.
+
 ## Replica routing
 
-Qwen3.8-Flash-Next, Hy4-flash, Inkling 2 Mini and Nemotron 3.5 Bolt E4B declare the
-whole-model replica form. A single worker uses the one-node form. A router deployment can
-use two eligible whole-model workers for independent requests. Match model assets, backend and
-effective tier across workers. A request stays on one worker and keeps that node's execution
-identity. See [replica launch and checks](../../models/inkling2-mini/README.md#two-nodes-replicas).
+Qwen4-35B-A3B, Qwen3.8-Flash-Next, Hy4-flash, Inkling 2 Mini and Nemotron 3.5
+Bolt E4B declare the whole-model replica form. A single worker uses the one-node
+form. Start a whole-model worker on each node with matching model assets, backend,
+effective tier and generation levers. Then start the router:
+
+```sh
+strix serve qwen4-35b-a3b --pair --profile exact \
+  --replica http://node-a:8080 --replica http://node-b:8080
+```
+
+`strix-serve --model qwen4-35b-a3b` accepts the same pair options. Both commands
+use the model's replica rule via `strix-router`. Add `--print-effective-config`
+to inspect the selected form before contacting the workers. The router places
+requests by active lanes and queue depth, including its own outstanding
+submissions. It uses reported free KV and usable slots to break load ties.
+It honors named sessions and favors matching prompt prefixes within one slot of
+the least-loaded worker. Actual prefix reuse depends on the worker's cache
+admission. Inspect `/router/status` for the worker counters and
+`X-Strix-Replica` for the worker selected per response.
+
+The target-only Qwen pair-prefill CLI uses the shared cost-model stage map by
+default. `STRIX_PAIR_STAGE_MAP` pins an explicit map of more than two stages.
+A two-stage map must name the resolved cut, and `STRIX_QWEN_PF_PIPE_CUT` sets
+that cut. The replica router serves
+long prompts on its whole-model workers. Pair prefill into a live replica
+slot needs a qualified handoff and a measured end-to-end crossover.
+See [replica launch and checks](../../models/inkling2-mini/README.md#two-nodes-replicas).
 
 ## Default prompt prefill
 
@@ -508,6 +572,7 @@ term. Two opt-in switches, both off by default (slot counts and outputs are unch
 | Switch | Effect |
 |---|---|
 | `STRIX_SERVE_CENSUS=1` | With `--http-serve`, prints `serve-census point=before_load\|after_load\|probe` lines to stderr: host total/available, device-visible limit/used/free, kernel counters (`MemFree`, `Cached`, `Shmem`, `AnonPages`, `Mapped`, `Unevictable`, `Mlocked`, slab), the process (`self_VmRSS`, `self_RssAnon`, `self_RssFile`, `self_RssShmem`, `self_VmLck`, `self_VmPin`), registered model bytes and what the slot fit charged. `serve-census-delta` lines give the signed change between points, and one `serve-capacity` line gives the slot count each pool allows and the limiting term. All values are bytes. Use it to see where host memory goes between startup and the slot probe. |
+| `STRIX_MTP_SERIAL_SCRATCH_POOL=0` | Restores one serial arena per slot for native-rotary EXACT tiled MTP cohorts and HTTP batching. The default runs synchronous R1 forwards on the primary serial stream and arena. Each slot retains its own persistent state and window storage. The census reports the pooled serial arena and its byte size. |
 | `STRIX_SERVE_SLOT_EXACT=1` | Charges the prompt tap buffers a slot really allocates (one, or two with `STRIX_PREFILL_PIPE` bit 1) instead of always two. The measured probe and the headroom rule still bound the slot count. Not yet qualified on device. |
 
 For a configured prefix cache, omitted `--prefix-cache-block-rows` selects 1024 when it divides T.
@@ -777,6 +842,16 @@ selects the one-at-a-time route. AUTO keeps the numerical profile and MTP assets
 selected from the arguments before measuring capacity: AUTO without `--http-batch` resolves `reject` at every
 slot count and keeps its measured single/cohort choice. A fixed cohort (`--http-batch N` or `--deploy`) samples;
 if its launch would fall back to the single runner, startup refuses it. A cap of 1 selects the one-slot cohort.
+
+On Qwen4 with native Q8_0 and the native MTP bundle, `STRIX_QWEN_DECODE_IU4=1` explicitly
+selects the same load-time dense decode copies on the CLI and the shared text HTTP cohort.
+GDN, indexed attention and shared-expert projections use their per-member IU4 forms in
+cohorts. Automatic batched serving selects native weights for this lever. Check the
+admission in `--print-effective-config` and the copy census at load. Native cohort
+qualification is pending.
+
+With the explicit TURBO setting `STRIX_QWEN_HEAD_Q4=1`, decode head batches read the
+loaded Q4 copy in pieces of up to eight rows, including greedy batches.
 
 - Sizing: every automatic T candidate reserves the compiled primary/tail arenas once, plus each native
   owner's separate PLE staging, projections, gates, convolution snapshot, hashes, deferred GDN banks

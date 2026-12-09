@@ -29,6 +29,8 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <exception>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -439,6 +441,102 @@ void test_native_injection(dist::Usb4IntegrityFault fault) {
     require(state.find("REPAIRED") != std::string::npos, "native injection: the repair is counted: " + state);
 }
 
+// The eager loop's poll ownership (Link::claim_poll / end_poll, used by Usb4HostTransport::eager_links): while one
+// thread owns the poll of a descriptor, another thread's progress pass (a writer, need_rx = false) must not take
+// the input that thread waits for; without the claim it does, and the poller would then sleep a whole poll slice
+// on an empty descriptor (the lost wake-up). Deterministic: two links on one socket pair, no relay.
+void test_eager_poll_ownership() {
+    int sv[2];
+    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) throw std::runtime_error("socketpair");
+    for (const int fd : sv) {
+        const int flags = ::fcntl(fd, F_GETFL);
+        if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) throw std::runtime_error("non-blocking socketpair");
+    }
+    {
+        dist::link::Options options;
+        options.timeout = std::chrono::milliseconds(4000);
+        dist::link::Link a(sv[0], "a", options), b(sv[1], "b", options);
+        const auto readable = [&] { pollfd p{sv[1], POLLIN, 0}; return ::poll(&p, 1, 0) == 1; };
+        const auto message = pattern(16, 41U);
+        // Without a claim a writer's pass takes the input (this is what left an eager poller asleep).
+        std::vector<std::byte> first(message.size());
+        b.begin_receive(first);
+        a.send(message);
+        require(readable(), "poll ownership: the message waits on the descriptor");
+        for (int pass = 0; pass < 100 && !b.received(); ++pass) (void)b.progress(false);
+        require(b.received() && first == message, "poll ownership: an unclaimed descriptor is pumped by any thread");
+        // With the claim held, the writer's pass leaves the input for the poller.
+        std::vector<std::byte> second(message.size());
+        b.begin_receive(second);
+        const auto seen = b.news();
+        require(b.claim_poll(seen) == dist::link::Link::PollClaim::claimed, "poll ownership: the first claim owns the poll");
+        require(b.claim_poll(b.news()) == dist::link::Link::PollClaim::other, "poll ownership: a second claim is refused");
+        a.send(message);
+        for (int pass = 0; pass < 5; ++pass) (void)b.progress(false);
+        require(!b.received() && readable(), "poll ownership: a writer's pass does not take the poller's input");
+        b.end_poll();
+        require(b.news() != seen, "poll ownership: releasing the poll is news for the waiters");
+        require(b.claim_poll(seen) == dist::link::Link::PollClaim::changed, "poll ownership: a stale view must not sleep");
+        for (int pass = 0; pass < 100 && !b.received(); ++pass)
+            if (!b.progress(true)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        require(b.received() && second == message, "poll ownership: the poller takes its input after the release");
+    }
+    ::close(sv[0]);
+    ::close(sv[1]);
+}
+
+// Concurrent eager traffic on one stream per rank (a mux reader and its senders): one thread receives small pings
+// while another thread of the same rank sends small messages. Every byte arrives, nothing stalls; the worst ping
+// latency is printed (a lost wake-up costs a whole 20 ms poll slice).
+void test_concurrent_eager() {
+    constexpr int pings = 300, chatter = 600;
+    std::atomic<long long> worst_us{0};
+    std::array<bool, 2> bad{};
+    const auto errors = run_pair(1, {}, [&](dist::Transport& t, int r) {
+        std::exception_ptr failed;
+        std::thread side([&] {
+            try {
+                if (r == 0) {  // rank 0 writer: chatter to rank 1 while its reader waits for pings
+                    for (int i = 0; i < chatter; ++i) {
+                        t.send(pattern(64, static_cast<unsigned>(i)));
+                        std::this_thread::sleep_for(std::chrono::microseconds(200));
+                    }
+                } else {  // rank 1 pinger: a timestamp per ping
+                    for (int i = 0; i < pings; ++i) {
+                        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+                        std::array<long long, 2> ping{static_cast<long long>(i), static_cast<long long>(stamp)};
+                        t.send(std::as_bytes(std::span(ping)));
+                        std::this_thread::sleep_for(std::chrono::microseconds(700));
+                    }
+                }
+            } catch (...) { failed = std::current_exception(); }
+        });
+        if (r == 0) {  // rank 0 reader
+            for (int i = 0; i < pings; ++i) {
+                std::array<long long, 2> ping{};
+                t.receive(std::as_writable_bytes(std::span(ping)));
+                const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+                if (ping[0] != i) bad[0] = true;
+                const auto us = static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::duration(now - ping[1])).count());
+                if (us > worst_us.load()) worst_us.store(us);
+            }
+        } else {  // rank 1 drain of the chatter
+            std::vector<std::byte> in(64);
+            for (int i = 0; i < chatter; ++i) {
+                t.receive(in);
+                if (in != pattern(64, static_cast<unsigned>(i))) bad[1] = true;
+            }
+        }
+        side.join();
+        if (failed) std::rethrow_exception(failed);
+    });
+    require(errors[0].empty() && errors[1].empty(), "concurrent eager: " + errors[0] + " / " + errors[1]);
+    require(!bad[0] && !bad[1], "concurrent eager: every message in order and intact");
+    std::printf("  concurrent eager: %d pings beside %d sends, worst ping latency %.3f ms\n", pings, chatter,
+        static_cast<double>(worst_us.load()) / 1000.0);
+}
+
 // Both ranks send before either receives (each part larger than the eager limit, within what the streams buffer, as
 // the raw transport needs too): no deadlock, the acknowledgement wait lingers and keeps a copy.
 void test_symmetric_sends() {
@@ -584,6 +682,8 @@ int main() {
     test_repaired("drop late (tail region)", {Fault::drop, 6600000, 0, 0});
     test_native_injection(dist::Usb4IntegrityFault::bad_crc);
     test_native_injection(dist::Usb4IntegrityFault::lost_piece);
+    test_eager_poll_ownership();
+    test_concurrent_eager();
     test_symmetric_sends();
     test_dead_direction();
     test_small_damage();

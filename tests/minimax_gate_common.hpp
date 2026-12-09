@@ -4,7 +4,7 @@
 // translation unit per gate program.
 #include "strix/hip_minimax_msa.hpp"
 
-#include <strix_trellis.h>
+#include "strix/core/trellis_sdk.hpp"
 
 #include <fcntl.h>
 #include <sys/mman.h>

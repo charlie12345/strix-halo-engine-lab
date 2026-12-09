@@ -17,6 +17,7 @@ struct HipDenseTrellisPack {
     struct Impl;
     std::shared_ptr<Impl> impl;
     std::string mix, sha256;
+    ModelContentIdentity content;  // SHA-256 of the pack bytes actually mapped (for the cache key)
     std::uint64_t tensors = 0, packed_bytes = 0, replaced_bytes = 0, workspace_bytes = 0;
     ~HipDenseTrellisPack();
 };

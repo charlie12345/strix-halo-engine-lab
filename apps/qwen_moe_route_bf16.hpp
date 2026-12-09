@@ -125,6 +125,10 @@ inline bool resolve_moe_kquant_route16(Options& o, const Environment& env, const
     if (o.baseline || value("STRIX_BASELINE") == "1" || value("STRIX_QPF2K_DEFAULTS").starts_with('0')) return false;
     if (!(o.prompt_moe_components & kFastPrefillMoeKQuant)) return false;
     if (value("STRIX_PREFILL_MOE_ROUTE_I8") == "1" || !moe_kquant_route_writer_supported(manifest)) return false;
+    if (o.prompt_moe_w4a4) {   // the resolved W4A4 body owns the prompt MoE and writes FP32 slot dots (resolve_prompt_moe_w4a4)
+        o.prefill_moe_route_bf16_reason = "W4A4 body owns the prompt MoE";
+        return false;
+    }
     o.prompt_moe_components |= kFastPrefillMoeKQuantRoute16;
     o.prefill_moe_route_bf16_reason =
         "candidate; needs qualification; K-quant prompt envelope BF16 slot image and ordered scalar merge";

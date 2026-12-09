@@ -149,8 +149,9 @@ Today only Inkling binds the switch; the bound state is process-wide (one tier p
 with resident drafts. Short tails go through the ordinary depth planner. The graph can pad vacant lanes within the
 live head's row band. The head defaults to `STRIX_INK_TENSOR_HEAD=1` with the INT8 band on the wide programs:
 FAST binds `STRIX_CUDA_TENSOR_HEAD_ALL_ROWS=wide` (W8A8 above 16 rows; narrow passes of 16 rows or fewer keep the
-BF16 head and its screen, so a one-lane request does the work of the unset control), TURBO keeps its all-rows default
-(W8A16 through 16 rows and W8A8 above). A named fixed depth band that covers every configured lane
+BF16 head and its screen, so a one-lane request does the work of the unset control). TURBO on CUDA defaults to the
+same `wide` form; `STRIX_CUDA_TENSOR_HEAD_ALL_ROWS=1` restores the INT8 head on every row (W8A16 through 16 rows and
+W8A8 above). A named fixed depth band that covers every configured lane
 (`STRIX_SERVE_FIXED_DEPTH=512`, bound by the CUDA TURBO `STRIX_SERVE_PRESET=wide` program) already runs every lane at
 depth 7 on the mixed cohort program; the shape arm then stays off (`reason=named-depth-band`). The resident decode
 step is controlled separately. CUDA requires admitted

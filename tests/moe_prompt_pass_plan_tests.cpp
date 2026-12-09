@@ -95,6 +95,11 @@ int main() {
     const auto l4c = pp::envelope_layout(4096U, 2048U, 512U, 256U, 8U, true);
     expect(l4.rawdots < l4.csr && l4.csr < l4.bytes && l4.bytes % 256U == 0U, "layout regions in order, 256-byte aligned");
     expect(l4.bytes - l4c.bytes == 4096ULL * 8U * 2048U * 2U, "BF16 slots save rows x top_k x hidden x 2 bytes");
+    const auto compact_activation = pp::envelope_layout(4096U, 2048U, 512U, 256U, 8U, false, true);
+    constexpr auto activation_values = 4096ULL * 8U * 512U;
+    expect(compact_activation.output == l4.output && compact_activation.clear - compact_activation.output == 2U * activation_values &&
+        l4.bytes - compact_activation.bytes == 6U * activation_values,
+        "compact BF16 activation reserves one packed word per slot and feature");
     const auto s16 = pp::envelope_scratch_bytes(16384U, 16384U, 2048U, 512U, 256U, 8U, false);
     const auto s4 = pp::envelope_scratch_bytes(16384U, 4096U, 2048U, 512U, 256U, 8U, false);
     expect(s16 > 3U * s4 && s16 < 5U * s4 && s16 < (2ULL << 30U), "16K pass scratch ~4x the 4K pass, under 2 GiB at H 2048");

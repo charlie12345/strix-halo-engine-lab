@@ -17,25 +17,26 @@ namespace strix::serve {
 
 enum class CohortRegime { incumbent, speculative, batched, wide };
 
-// Small cohorts keep at least three proposals when their verify owners and
-// request budgets fit. Reprice the deeper arms at the same live width.
+// Reprice proposal depths at the same live width and commit boundary.
+// Beyond four lanes, one proposal per lane is still a distinct verify shape:
+// two proposals require an R4 owner, while one fits R2.
 struct SmallCohortProposalPrice {
-    [[nodiscard]] unsigned depth(unsigned cap) noexcept {
-        if (cap <= 3U) return cap;
-        auto best = 3U;
-        for (auto candidate = 3U; candidate <= cap; ++candidate) {
+    [[nodiscard]] unsigned depth(unsigned cap, unsigned first = 3U) noexcept {
+        if (cap <= first) return cap;
+        auto best = first;
+        for (auto candidate = first; candidate <= cap; ++candidate) {
             if (!quotes[candidate].priced_steady()) return candidate;
             if (quotes[candidate].steady_ms < quotes[best].steady_ms) best = candidate;
         }
         if (++rounds % WideLivePrice::default_refresh_period == 0U) {
             const auto cycle = rounds / WideLivePrice::default_refresh_period - 1U;
-            return 3U + cycle % (cap - 2U);
+            return first + cycle % (cap - first + 1U);
         }
         return best;
     }
 
     void observe(unsigned depth, double ms_per_token) noexcept {
-        if (depth >= 3U && depth < quotes.size()) quotes[depth].observe(true, ms_per_token);
+        if (depth != 0U && depth < quotes.size()) quotes[depth].observe(true, ms_per_token);
     }
 
 private:
@@ -225,7 +226,7 @@ class CohortRegimePlanner {
 public:
     [[nodiscard]] unsigned depth(CohortRegime regime, unsigned width, unsigned cap, double acceptance) noexcept {
         switch (regime) {
-        case CohortRegime::speculative: return small_[width].depth(cap);
+        case CohortRegime::speculative: return small_[width].depth(cap, width <= 4U ? 3U : 1U);
         case CohortRegime::batched: return medium_[width].depth(cap);
         case CohortRegime::wide: return cap == 0U ? 0U : wide_[width].depth(acceptance);
         case CohortRegime::incumbent: return cap;

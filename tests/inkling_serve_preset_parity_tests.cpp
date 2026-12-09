@@ -209,6 +209,19 @@ int main() {
                     }
                 }
             }
+    // Unset preset: the TURBO default on HIP is turbo-wide (Preset::tier_default), identically in both launchers;
+    // every other cell binds nothing and refuses nothing.
+    for (const char* backend : {"cuda", "hip"})
+        for (const auto tier : std::array<std::optional<profile::Name>, 3>{std::nullopt, profile::Name::fast,
+                                                                           profile::Name::turbo}) {
+            const Env unset{};
+            const auto c = dispatch(unset, backend, tier), s = dispatch(unset, backend, tier);
+            const bool turbo_hip = std::string_view(backend) == "hip" && tier == profile::Name::turbo;
+            check(c == s && !c.refused && !c.wide, "unset dispatch CLI = server, no refusal");
+            check((c.receipt.find("strix-serve-preset/v1 preset=turbo-wide(tier-default)") != std::string::npos) ==
+                      turbo_hip,
+                  "unset preset binds turbo-wide only as the HIP TURBO default");
+        }
     const Env base_off{};
     const Env base_on{{"STRIX_SERVE_PRESET", "wide"}};
     // TURBO on HIP adds the W6 register-B member (with the tiled W6 attention it requires); FAST does not, CUDA skips
@@ -244,12 +257,18 @@ int main() {
             const char* group_rows = profile::environment(cuda_lookup, "STRIX_SERVE_DECODING_GROUP_ROWS");
             check(cuda_turbo ? (group_rows && std::string_view(group_rows) == "8192") : group_rows == nullptr,
                   "CUDA TURBO program binds the 8192-row decoding prompt groups");
-            // The pipeline requires an explicit request in the CUDA TURBO wide preset.
+            // The round pipeline is the CUDA TURBO wide default (switch_set::Set::tier_default); FAST never binds it.
             for (const char* pipeline : kTurboPipelineSwitches) {
-                check(profile::environment(cuda_lookup, pipeline) == nullptr,
-                      std::string("CUDA TURBO wide keeps the default for ") + pipeline);
+                const char* bound = profile::environment(cuda_lookup, pipeline);
+                check(cuda_turbo ? (bound && std::string_view(bound) == "1") : bound == nullptr,
+                      std::string("CUDA TURBO wide binds by default (FAST never) ") + pipeline);
                 check(profile::environment(lookup, pipeline) == nullptr, std::string("HIP skips ") + pipeline);
             }
+            check((cuda_receipt.str().find("[serve-turbo-wide-pipeline] 1(tier-default) members:") !=
+                   std::string::npos) == cuda_turbo,
+                  "CUDA TURBO wide receipt lists the pipeline members as the tier default");
+            check(receipt.str().find("serve-turbo-wide-pipeline") == std::string::npos,
+                  "HIP receipt carries no pipeline line");
             const char* hip_w8 = profile::environment(lookup, "STRIX_INK_TENSOR_W8A8");
             check(!hip_w8 || std::string_view(hip_w8) != "band", "HIP skips the CUDA W8A8 row band member");
         }
@@ -267,6 +286,36 @@ int main() {
             const char* bound = profile::environment(lookup, pipeline);
             check(bound && std::string_view(bound) == (pipeline == kTurboPipelineSwitches[0] ? "0" : "1"),
                   std::string("explicit CUDA pipeline member ") + pipeline);
+        }
+    }
+    // OFF controls: STRIX_SERVE_TURBO_WIDE_PIPELINE=0 drops the whole pipeline, a member's own =0 drops that member
+    // only; unset preset (no wide) binds none of it; CLI = server in each.
+    {
+        Env set_off = base_on;
+        set_off["STRIX_SERVE_TURBO_WIDE_PIPELINE"] = "0";
+        Env member_off = base_on;
+        member_off[kTurboPipelineSwitches[1]] = "0";
+        for (const Env* env : std::array<const Env*, 3>{&set_off, &member_off, &base_off}) {
+            const auto s = server(*env, std::nullopt, "cuda", profile::Name::turbo);
+            const auto c = cli(*env, std::nullopt, "cuda", profile::Name::turbo);
+            check(s == c && !s.refused, "CUDA TURBO pipeline OFF control: CLI = server");
+            auto lookup = lookup_of(*env);
+            std::ostringstream receipt;
+            static_cast<void>(bind_mini_serve_preset(profile::Name::turbo, "cuda", lookup, &receipt));
+            for (const char* pipeline : kTurboPipelineSwitches) {
+                const char* bound = profile::environment(lookup, pipeline);
+                const bool want_on = env == &member_off && pipeline != kTurboPipelineSwitches[1];
+                const bool want_zero = env == &member_off && pipeline == kTurboPipelineSwitches[1];
+                check(want_on    ? (bound && std::string_view(bound) == "1")
+                      : want_zero ? (bound && std::string_view(bound) == "0")
+                                  : bound == nullptr,
+                      std::string("CUDA TURBO pipeline OFF control ") + pipeline);
+            }
+            check((receipt.str().find("serve-turbo-wide-pipeline") != std::string::npos) == (env == &member_off),
+                  "pipeline receipt only when the set is on");
+            if (env == &member_off)
+                check(receipt.str().find(std::string(kTurboPipelineSwitches[1]) + "=0(explicit)") != std::string::npos,
+                      "pipeline receipt names the explicit member OFF");
         }
     }
     // C1 depth 7 on the CUDA TURBO program is an explicit rehearsal, never a preset member: the 512-row band
@@ -449,8 +498,12 @@ int main() {
         check(!cw.preset_gate && !cw.kv.has_value() && cw.receipt.empty(), "wide is untouched by the option stage");
         for (const char* rel : {"apps/inkling2_mini_cli.hpp", "src/inkling2/inkling2_mini_serve.cpp"}) {
             const auto text = source(rel);
-            check(text.find("&kv_request).preset_gate") != std::string::npos,
-                  std::string("option stage passes --kv and keeps preset_gate in ") + rel);
+            // The option stage passes --kv and the parsed weight arm (the tier default yields to it) and keeps
+            // preset_gate.
+            check(text.find("&kv_request,") != std::string::npos &&
+                      text.find("mini_explicit_weight_arm(") != std::string::npos &&
+                      text.find(")).preset_gate;") != std::string::npos,
+                  std::string("option stage passes --kv and the weight arm and keeps preset_gate in ") + rel);
         }
         const auto weights = source("src/inkling2/inkling2_mini_weight_options.hpp");
         const auto served = source("src/inkling2/inkling2_mini_serve_options.hpp");

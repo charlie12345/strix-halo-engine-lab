@@ -414,8 +414,8 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
         const bool survival=cost_model && i.window && i.window->survival_controller() && !full_chain;
         // Without a min-p cut (and without the survival controller) the chain runs sync-free: no keep test.
         const std::function<bool(std::span<const float>)> keep=((worth && i.min_probability>0.0F) || survival) && cost_model && i.window && !full_chain?
-            std::function<bool(std::span<const float>)>([&](std::span<const float> p){
-                return i.window->worth_drafting(p,i.mtp->draft_runner_up_probabilities());}):
+            std::function<bool(std::span<const float>)>([&i,depth](std::span<const float> p){
+                return i.window->worth_drafting(p,i.mtp->draft_runner_up_probabilities(),depth);}):
             std::function<bool(std::span<const float>)>{};
         require(!sampler || !depth || i.mtp->draft_head(),"MTP speculative sampling requires the draft chain");
         i.ds=Impl::DraftState{};
@@ -452,7 +452,7 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
         } else if(i.mtp->draft_head()) {
             const bool confidence=confidence_depth.enabled() && !full_chain;
             const auto schedule=keep && !sampler && !confidence && i.candidates.empty()
-                ? i.window->draft_schedule() : spec::MtpDraftSchedule{};
+                ? i.window->draft_schedule(depth) : spec::MtpDraftSchedule{};
             i.ds.open=i.mtp->propose_chain_begin(i.plan,i.activation,*i.session,i.draft,depth,
                 full_chain || survival || confidence?0.0F:i.min_probability,
                 confidence || !i.candidates.empty()?decltype(keep){}:keep,
@@ -486,7 +486,11 @@ void HipMtpGreedyRuntime::draft_end() {
     try {
         if(i.ds.open) {i.candidates=i.mtp->propose_chain_finish();i.ds.open=false;}
         else if(i.mtp->draft_head() && !i.ds.copy_first) i.candidates.clear();
-        if(survival || (i.window && i.window->depth_controller())) {
+        if(i.window && i.window->prices_draft_steps()) {
+            const auto steps=i.mtp->execution_stats().full_forward_rows-i.ds.forward_start;
+            i.window->note_draft(static_cast<std::uint32_t>(steps),
+                std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-i.ds.start).count());
+        } else if(survival || (i.window && i.window->depth_controller())) {
             const auto steps=i.context_first || i.confidence_depth.enabled()
                 ? i.mtp->execution_stats().full_forward_rows-i.ds.forward_start
                 : i.ds.copy_first?0U:i.candidates.size();
@@ -920,6 +924,10 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::cycle(const HipMtpTargetHiddenTicke
     auto is_eos=[&](std::uint32_t t){return std::find(eos.begin(),eos.end(),t)!=eos.end();};
     require(!transaction || (!i.target->token_sampler() && (!i.window || i.window->policy_selection_admitted())),
         "MTP transaction requires serial-equivalent greedy target execution");
+    using Clock = std::chrono::steady_clock;
+    static const bool log_timing = envcfg::lookup_unrecorded("STRIX_CYCLE_LOG") != nullptr;
+    const auto draft_start = log_timing ? Clock::now() : Clock::time_point{};
+    const auto draft_rows_start = log_timing ? i.mtp->execution_stats().full_forward_rows : 0U;
     std::optional<HipMtpResidentDraft> resident;
     std::uint32_t depth=0;
     if(spec::mtp_resident_window_enabled() && !transaction && i.window && i.cycle_depth_policy().fixed() &&
@@ -939,9 +947,8 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::cycle(const HipMtpTargetHiddenTicke
         } else spec::run_resident_draft_chain(*this);
     } else depth=begin_cycle_draft(initial,max_candidates,budget,eos,true,!transaction);
     if(!i.busy){HipMtpGreedyCycleResult out;out.final_target=initial;out.eos=true;return out;}
-    using Clock = std::chrono::steady_clock;
     const bool measure_verify = strix::serve::cycle_receipt_enabled();
-    const auto verify_start = measure_verify ? Clock::now() : Clock::time_point{};
+    const auto verify_start = measure_verify || log_timing ? Clock::now() : Clock::time_point{};
     if(i.window) {
         const auto verify = [&] {
             return i.window->verify(*i.session,*i.dispatcher,initial,i.candidates,budget,eos,
@@ -952,8 +959,19 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::cycle(const HipMtpTargetHiddenTicke
         };
         const auto commit = [&](HipMtpVerifiedTargetRows verified) {
             std::optional<double> verify_ms;
-            if(measure_verify) verify_ms = std::chrono::duration<double, std::milli>(Clock::now()-verify_start).count();
+            const auto verify_end = measure_verify || log_timing ? Clock::now() : Clock::time_point{};
+            if(measure_verify) verify_ms = std::chrono::duration<double, std::milli>(verify_end-verify_start).count();
+            const auto physical_rows=verified.physical_rows;
+            const auto draft_steps=log_timing?i.mtp->execution_stats().full_forward_rows-draft_rows_start:0U;
             auto out = finish_cycle(initial,std::move(verified),budget,eos);
+            if(log_timing) {
+                const auto ms=[](Clock::duration elapsed) {return std::chrono::duration<double,std::milli>(elapsed).count();};
+                std::fprintf(stderr,
+                    "mtp-cycle-timing rows=%u active=%u steps=%llu accepted=%u emitted=%zu draft_ms=%.6f verify_ms=%.6f reconcile_ms=%.6f joined=%u requested=%u\n",
+                    physical_rows,out.target_window_rows,static_cast<unsigned long long>(draft_steps),out.accepted_candidates,
+                    out.emitted_tokens.size(),ms(verify_start-draft_start),ms(verify_end-verify_start),
+                    ms(Clock::now()-verify_end),resident?1U:0U,depth);
+            }
             out.verify_wall_ms = verify_ms;
             return out;
         };
@@ -1398,6 +1416,11 @@ std::vector<MtpSharedExecutionCycle> cohort_drafts(std::span<const HipMtpGreedyC
         // STRIX_MTP_DRAFT_BATCH_VERIFY=2: stop at the first difference.
         if(differing && draft_batch_verify_strict()) throw std::runtime_error("MTP draft batch differs from the one-token chains");
     }
+    // Before gathering status from the owners, order those streams after the
+    // shared draft stream. The ordinary chain finish then consumes the same
+    // status and draft replies. Diagnostic snapshots above still see the batch.
+    if(cohort_cycle_pack(members.size()))
+        for(auto* runtime:runtimes) runtime->draft_batch_leave();
     if(stats) for(const auto& w:witness) stats->shared.decline(w.draft_decline);
     return witness;
 }
@@ -1405,6 +1428,8 @@ std::vector<HipMtpGreedyCycleResult> joint_cycle(std::span<const HipMtpGreedyCoh
     HipMtpGreedyCohortStats* stats,MtpBatchWindowController& controller) {
     using clock=std::chrono::steady_clock;
     const auto start=clock::now();
+    // The served round's multi-session draft batch (STRIX_COHORT_DRAFT_BATCH, bitwise each session's chain).
+    const bool batch_prefer=spec::cohort_cycle_prefers_draft_batch(spec::cohort_round_draft_batch(),members.size());
     std::vector<MtpBatchWindowController::Request> requests;
     for(const auto& c:members) {
         require(c.runtime && c.initial && c.runtime->window_verifier(),"joint MTP cycle requires a window verifier");
@@ -1431,13 +1456,13 @@ std::vector<HipMtpGreedyCycleResult> joint_cycle(std::span<const HipMtpGreedyCoh
             open[k]=c.runtime->drafting();
             if(!open[k]) {out[k].final_target=*c.initial;out[k].eos=true;}
         }
-        const auto drafts=cohort_drafts(members,open,stats,&executed);
+        const auto drafts=cohort_drafts(members,open,stats,&executed,batch_prefer);
         const auto chained=clock::now();
         std::uint32_t draft_steps=0;
         std::vector<std::size_t> retained(members.size(),0U);
         // The controller's acceptance history learns from predictor drafts only (context rows have their own).
         std::vector<std::size_t> predictor_rows(members.size(),0U);
-        if(cohort_cycle_pack(members.size()) && !draft_batch_enabled(members)) {
+        if(cohort_cycle_pack(members.size())) {
             std::vector<bool> chains(members.size(),false);
             for(std::size_t k=0;k<members.size();++k) chains[k]=open[k] && members[k].runtime->draft_chain_open();
             pack_predictor_owners(members,chains);
@@ -1471,7 +1496,7 @@ std::vector<HipMtpGreedyCycleResult> joint_cycle(std::span<const HipMtpGreedyCoh
         // The complete candidates (context rows included, marked by external_first) as choose() priced them: the yield
         // calibration compares like with like; observe() updates predictor histories below external_first only.
         controller.observe(requests,rows,accepted,draft_ms,target_ms,draft_steps);
-        if(draft_batch_enabled(members) && draft_batch_ab()) draft_batch_ab_timing().add(members.size(),draft_ms,draft_ms+target_ms,emitted);
+        if(draft_batch_enabled(members,batch_prefer) && draft_batch_ab()) draft_batch_ab_timing().add(members.size(),draft_ms,draft_ms+target_ms,emitted);
         // STRIX_MTP_BATCH_LOG=2 adds the plan's estimate (of the executed plan, probes included) and per member
         // slot:position:limit:remaining budget:planned rows/predictor steps launched/predictor drafts retained
         // before extension/predictor drafts kept after it/all candidates/verified rows/accepted/emitted, the
@@ -1512,15 +1537,6 @@ std::vector<HipMtpGreedyCycleResult> joint_cycle(std::span<const HipMtpGreedyCoh
 // STRIX_COHORT_AB=1 (measurement): per cycle parity, the mean wall time of a cohort cycle (drafts, windows,
 // acceptance and reconciliation) and the tokens it emitted, printed at exit; odd cycles run without the
 // features of STRIX_COHORT_AB_OFF.
-struct CohortAbTiming {
-    double ms[2]{}; std::uint64_t cycles[2]{}, tokens[2]{};
-    ~CohortAbTiming() {
-        for (unsigned p = 0; p < 2U; ++p) if (cycles[p])
-            std::fprintf(stderr, "cohort ab %s: %llu cycles x %.3f ms, %.3f tokens/cycle, %.2f tok/s\n", p ? "odd (features off)" : "even",
-                static_cast<unsigned long long>(cycles[p]), ms[p] / static_cast<double>(cycles[p]),
-                static_cast<double>(tokens[p]) / static_cast<double>(cycles[p]), 1000.0 * static_cast<double>(tokens[p]) / ms[p]);
-    }
-};
 }
 std::vector<HipMtpGreedyCycleResult> hip_mtp_greedy_cohort_cycle(std::span<const HipMtpGreedyCohortMember> members,
     HipMtpGreedyCohortStats* stats,MtpBatchWindowController* joint,MtpBatchWindowController* policy_joint) {
@@ -1586,13 +1602,13 @@ std::vector<HipMtpGreedyCycleResult> hip_mtp_greedy_cohort_cycle(std::span<const
         return out;
     }
     if (!known_window_cohort_ab()) return cohort_cycle(members, stats);
-    static CohortAbTiming timing;
     const auto parity = known_window_cohort_cycle() & 1U;
     const auto start = std::chrono::steady_clock::now();
     auto out = cohort_cycle(members, stats);
-    timing.ms[parity] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-    ++timing.cycles[parity];
-    for (const auto& r : out) timing.tokens[parity] += r.emitted_tokens.size();
+    std::uint64_t emitted = 0;
+    for (const auto& r : out) emitted += r.emitted_tokens.size();
+    known_window_cohort_ab_timing().record(parity,
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), emitted);
     return out;
 }
 namespace {
@@ -1622,7 +1638,7 @@ std::vector<MtpSharedExecutionCycle> cohort_draft_phase(std::span<const HipMtpGr
     std::vector<MtpSharedExecutionCycle> drafts;
     if(interleaved) {
         drafts=cohort_drafts(members,open,stats,nullptr,prefer_batch);
-        if(cohort_cycle_pack(members.size()) && !draft_batch_enabled(members,prefer_batch)) {
+        if(cohort_cycle_pack(members.size())) {
             std::vector<bool> chains(members.size(),false);
             for(std::size_t m=0;m<members.size();++m) chains[m]=open[m] && members[m].runtime->draft_chain_open();
             pack_predictor_owners(members,chains);
@@ -1652,7 +1668,9 @@ std::vector<HipMtpGreedyCycleResult> cohort_cycle(std::span<const HipMtpGreedyCo
     const std::uint32_t budget_rows=cohort_budget_rows();
     const std::uint32_t cap=max_rows_override?max_rows_override:members.size()>=3U?2U:members.size()==2U?4U:8U;
     try {
-        auto drafts=cohort_draft_phase(members,cap,open,stats);
+        // The lockstep cycle drafts its sessions through the served round's multi-session batch too (same lever).
+        auto drafts=cohort_draft_phase(members,cap,open,stats,
+            spec::cohort_cycle_prefers_draft_batch(spec::cohort_round_draft_batch(),members.size()));
         for(std::size_t m=0;m<members.size();++m) {
             const auto& c=members[m];
             if(!open[m]){out[m].final_target=*c.initial;out[m].eos=true;continue;}
@@ -1679,8 +1697,10 @@ std::vector<HipMtpGreedyCycleResult> cohort_cycle(std::span<const HipMtpGreedyCo
 std::vector<bool> hip_mtp_greedy_cohort_draft(std::span<const HipMtpGreedyCohortMember> members,std::uint32_t cap,
     HipMtpGreedyCohortStats* stats,bool full_batches) {
     require(cap>=1U,"MTP cohort draft needs at least the pending row");
-    const bool split = full_batches && draft_batch_enabled(members, true) &&
-                       members.size() > hip_mtp_draft_batch_rows;
+    const bool round_batch = spec::cohort_round_draft_batch();
+    const bool prefer = spec::cohort_round_prefers_draft_batch(round_batch, full_batches, members.size());
+    const bool split = cap > 1U && spec::cohort_split_draft_batches(full_batches, spec::mtp_draft_batch_split(),
+        draft_batch_enabled(members, prefer), members.size(), hip_mtp_draft_batch_rows);
     if (split) {
         for (std::size_t m = 0; m < members.size(); ++m)
             for (std::size_t other = 0; other < m; ++other)
@@ -1690,11 +1710,10 @@ std::vector<bool> hip_mtp_greedy_cohort_draft(std::span<const HipMtpGreedyCohort
     const auto capacity = split ? hip_mtp_draft_batch_rows : std::numeric_limits<unsigned>::max();
     // The served round drafts step k of all its open lanes as one multi-row launch (STRIX_COHORT_DRAFT_BATCH, bitwise
     // each lane's own chain); a member the batch cannot run declines and drafts alone on its own stream.
-    const bool round_batch = spec::cohort_round_draft_batch();
     return spec::open_resident_draft_round(members, capacity, spec::DraftPassPacking::balanced,
         [&](auto part, auto& open) {
-            const bool prefer = spec::cohort_round_prefers_draft_batch(round_batch, full_batches, part.size());
-            static_cast<void>(cohort_draft_phase(part, cap, open, stats, prefer));
+            const bool prefer_part = spec::cohort_round_prefers_draft_batch(round_batch, full_batches, part.size());
+            static_cast<void>(cohort_draft_phase(part, cap, open, stats, prefer_part));
         }, [](const auto& member) { member.runtime->fail_cycle(); });
 }
 std::vector<HipMtpGreedyCycleResult> hip_mtp_greedy_cohort_finish(std::span<const HipMtpGreedyCohortMember> members,
@@ -1740,6 +1759,8 @@ std::vector<HipMtpServeLever> hip_mtp_serve_levers() {
         {"draft_interleave","STRIX_COHORT_DRAFT_INTERLEAVE",interleave,interleave?"1":"0"},
         {"draft_batch","STRIX_MTP_DRAFT_BATCH",draft_batch_enabled(),draft_batch_enabled()?"1":"0"},
         {"cohort_draft_batch","STRIX_COHORT_DRAFT_BATCH",round_batch,round_batch?"1":"0"},
+        {"cohort_draft_batch_split","STRIX_MTP_DRAFT_BATCH_SPLIT",spec::mtp_draft_batch_split(),
+            spec::mtp_draft_batch_split()?"1":"0"},
         {"joint_window","STRIX_MTP_BATCH_JOINT",joint || mtp_serve_row_budget_enabled(),joint || mtp_serve_row_budget_enabled()?"1":"0"},
         {"row_budget","STRIX_SERVE_ROW_BUDGET",mtp_serve_row_budget_enabled(),mtp_serve_row_budget_enabled()?"1":"0"},
         {"row_measured","STRIX_SERVE_ROW_MEASURED",mtp_serve_row_budget_enabled() && mtp_serve_row_measured_lanes()!=0U,

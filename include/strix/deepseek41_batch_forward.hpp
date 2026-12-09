@@ -112,6 +112,7 @@ struct BatchStepStats {
 
 class BatchForward {
 public:
+    static constexpr std::uint32_t max_slots = 64U;
     // The model's step data ([speculation] in models/deepseek-v4.1-flash.toml): max_rows is the longest segment of one
     // request (a verify window included), extended_max_rows the physical rows of one step over every request.
     static constexpr std::uint32_t max_rows = static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::drafter::policy::window_rows);

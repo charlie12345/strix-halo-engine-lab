@@ -49,9 +49,9 @@ inline constexpr Family ds41{"deepseek-v4.1", "N", ds41_pieces, 2, 256, false, t
     return frame.total;
 }
 
-// Qwen3.8-Flash-Next: 48 layers, QSA at (layer + 1) % 4 == 0 (apps/hip_qwen_prefill_mtp_handoff.inc:165), GDN on the
+// Qwen3.8-Flash-Next: 48 layers, QSA at (layer + 1) % 4 == 0 (src/session_state_memory.cpp resolve_layer_states), GDN on the
 // other 36. On a pair each layer's state belongs to the stage that runs it (src/distributed_stage_state.cpp:76-104);
-// PLE, n-gram ids and the MTP layer belong to stage A (input stage, apps/hip_qwen_prefill_mtp_handoff.inc:167-176);
+// PLE, n-gram ids and the MTP layer belong to stage A (input stage, apps/hip_qwen_prefill_mtp_handoff.inc run_pair_tiled_mtp_prompt);
 // the position is replicated (8 B). rows = N; MTP rows stop one short.
 namespace qwen_data = ::strix::model_data::qwen3_8_flash_next::pair;
 inline constexpr auto qwen_pieces = pieces_of(qwen_data::state::name, qwen_data::state::kind, qwen_data::state::owner,

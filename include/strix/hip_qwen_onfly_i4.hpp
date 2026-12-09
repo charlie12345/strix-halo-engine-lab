@@ -35,6 +35,7 @@ public:
     std::uint64_t head_q4 = 0, head_q4_bytes = 0, head_q4_source_bytes = 0;  // TURBO head_q4 load-time copy
     double head_q4_seconds = 0.0;
     std::uint64_t kept_q8 = 0;                         // converted: candidates the pack does not hold (stay Q8_0)
+    std::uint64_t rotated_h256 = 0;                    // copies coded in the rotated basis (iu4r-h256-v1)
     std::array<std::uint8_t, 32> pack_identity{};      // converted: the pack's identity (SHA-256 of header and payloads)
     std::array<std::uint64_t, 4> group_tensors{}, group_copy_bytes{};  // indexed by log2(Group)
     double convert_seconds = 0.0;

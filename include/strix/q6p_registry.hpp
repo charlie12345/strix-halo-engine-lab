@@ -90,6 +90,9 @@ bool decode_window_copies(const void* const* original_addresses, unsigned count)
 // STRIX_Q6P=0 keeps every launcher on its original kernel (A/B on one checkpoint).
 bool kernels_enabled() noexcept;
 std::uint64_t registered_count() noexcept;
+// Registered copies of Q8_0 tensors (Q6P32 kinds), the ones a Q8 row form reads instead of its original. BF16 copies
+// replace F32 originals (the router) and are never looked up by a Q8 form.
+std::uint64_t q8_copy_count() noexcept;
 // Successful find() calls since start (diagnostics and fixtures).
 std::uint64_t hits() noexcept;
 
@@ -148,7 +151,11 @@ RequantStats requantize_q8_0_q6p32(const unsigned char* q8, std::uint64_t rows, 
 // hold both (a Q6P32 copy still serves the sites that are not INT4-eligible). base = packed nibbles
 // (packed_bytes(padded rows, cols)), FP16 scales follow at base + packed_bytes; rows = real outputs.
 namespace iu4 {
-enum class Layout : std::uint8_t { tiled, q4_g64 };
+// tiled_h256: the tiled layout of W R^T (contract iu4r-h256-v1, core/iu4r.hpp): only a rows launch that rotates its input
+// reads it (find_rows); every other consumer asks for tiled / q4_g64 and never sees a rotated copy.
+enum class Layout : std::uint8_t { tiled, q4_g64, tiled_h256 };
+// Layouts the W4A16 rows kernel reads (tiled_count counts both).
+constexpr bool rows_layout(Layout layout) noexcept { return layout == Layout::tiled || layout == Layout::tiled_h256; }
 struct Tensor {
     const unsigned char* base = nullptr;
     std::uint32_t rows = 0, cols = 0;
@@ -165,8 +172,14 @@ void unregister_tensor(const void* original_address, const unsigned char* copy_a
 std::shared_ptr<const Tensor> find(const void* original_address, Layout layout = Layout::tiled) noexcept;
 // Row-major copies serve the compatible decode reductions. Suspended and calibration runs read their reference.
 std::shared_ptr<const Tensor> find_q4_g64(const void* original_address, std::uint32_t rows, std::uint32_t cols) noexcept;
+// The copy the rows kernel reads (tiled or tiled_h256); the caller rotates its input when the layout is tiled_h256.
+std::shared_ptr<const Tensor> find_rows(const void* original_address) noexcept;
+// A captured rows copy (tiled or tiled_h256) is still the one registered for its original: graph replays that baked a
+// rows launch (GDN islands) check this before each replay, so a rotated copy replays like a plain one.
+bool rows_copy_current(const void* original_address, const unsigned char* copy_base) noexcept;
 // Registered copies (lock-free; launchers skip the lookup when zero) and successful find() calls.
 std::uint64_t count() noexcept;
+std::uint64_t tiled_count() noexcept;
 std::uint64_t hits() noexcept;
 // Calibration tap (diagnostic; the loader opens it from STRIX_IU4_TAP_DIR before any launch): every registered copy
 // gets a name and an id; while the tap is open the IU4 row sites do not dispatch INT4 (the run computes with the
@@ -179,6 +192,12 @@ void tap_open(const std::string& dir);
 std::uint32_t tap_name(const void* original_address, std::string_view name, std::uint32_t outputs, std::uint32_t inputs);
 [[nodiscard]] std::uint32_t tap_id(const void* original_address) noexcept;
 void tap_append(std::span<const std::uint32_t> segment_ids, std::uint32_t width, const float* rows, std::uint32_t count);
+// Tap ids of one launch of `count` segments, in segment order: only segments with a named copy and Q8_0 rows
+// (types[m] == 0). A Q8_0 segment without a copy that shares the launch input (the GDN beta / alpha rows beside the
+// copied qkv / z rows) is left out, so the copied tensors still receive their input rows. Returns how many ids were
+// written (0 = nothing to record).
+unsigned tap_site_ids(const unsigned char* const* weights, const std::uint32_t* types, unsigned count,
+                      std::uint32_t* ids) noexcept;
 // The independent MTP golden replay validates the EXACT arithmetic: onfly INT4 dispatch is suspended on the calling thread
 // while it runs (the INT4 copies are lossy by design and are never compared with the exact golden).
 inline std::atomic<std::uint64_t> launches{0};  // INT4 kernel launches issued (printed at exit by the owner)
@@ -199,5 +218,8 @@ struct SuspendScope {
 // shape and K / 64 plan the W4A16 row launch takes (not suspended, no calibration tap). With the canonical reduction
 // the one-row bits equal the window bits. Without such a copy the incumbent kernel runs unchanged.
 bool single_row_copy(const void* original_address, std::uint32_t width, std::uint32_t outputs) noexcept;
+// The IU4 half of single_row_copy: a registered single-row IU4 copy only (never a Q6P32 copy). Graph emitters that name
+// every captured kernel (GDN islands) take only this detour, through the q8_rows INT4 launch observer.
+bool iu4_single_row_copy(const void* original_address, std::uint32_t width, std::uint32_t outputs) noexcept;
 
 }  // namespace strix::q6p

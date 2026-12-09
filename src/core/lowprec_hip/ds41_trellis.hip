@@ -26,7 +26,7 @@
 #include "strix/lever_cache.hpp"
 
 #if defined(STRIX_DS41_TRELLIS_LIB)
-#include <strix_trellis.h>
+#include "strix/core/trellis_sdk.hpp"
 #if defined(STRIX_DS41_TRELLIS_PREPARED) && (!defined(STRIX_TRELLIS_VERSION_MINOR) || STRIX_TRELLIS_VERSION_MINOR < 3)
 #error "Prepared TP adapter requires the 0.3 trellis header and runtime"
 #endif

@@ -52,6 +52,40 @@ per token do not change; only the codes and scales do.
   (`hip.sp4t.f16-group32-scale-chain@1`). Inkling 2 Mini binds it as the head arm `weights.head.sp4t@1`
   (`--qualify-decode-weights`, or the pending lever `STRIX_INK_LOWBIT_HEAD=sp4t`, command line only).
 
+## Rotated basis (`iu4r-h256-v1`)
+
+`src/core/iu4r.hpp` defines a second basis for the IU4 g64 rows: `y = W x = (W R^T)(R x)` with `R = H256 D / 16`,
+block diagonal over 256 inputs (fixed signs `D`, Sylvester Hadamard applied as the ascending-stride butterfly, exact
+1/16). The copy holds IU4 g64 codes of `W R^T`; the HIP rows kernel (`project_rows_iu4_kernel`, trait `Rot`,
+`src/core/lowprec_hip/iu4r_rotate.hpp`) rotates each staged 256-block of its input before the unchanged W4A16 dot.
+The bytes read per token are those of the plain IU4 copy. A rotation spreads an outlier weight or input over its
+block, so the group maximum that sets the 4-bit step moves towards the RMS.
+
+- `strix-lowbit-calib-pack --rotate h256 --checked-role ROLE`: codes `q4` rows in that basis. Moments are taken to
+  `R H R^T` (`iu4r::rotate_moments`), so importance and error feedback (LDLQ in the rotated basis) need no new rows;
+  the output-error table is basis-free. Coder labels carry the prefix `h256-`; `--dequant-out` is written back in the
+  original basis.
+- Loaders serve such an entry only as `q6p::iu4::Layout::tiled_h256` (`lowbit_iu4::copy_layout`), which only the rows
+  launcher reads (`q6p::iu4::find_rows`); a consumer that does not rotate (the `q4_g64` head and HC rows) is refused.
+  A site whose segments mix bases keeps its Q8_0 launch. Qwen reads it through `--turbo-weights converted
+  --turbo-weights-pack PACK`; the load receipt counts `rotated_h256` copies.
+- The Qwen `decode_iu4` row (FAST and TURBO, `STRIX_QWEN_DECODE_IU4=1`) takes a calibrated pack with
+  `STRIX_QWEN_DECODE_IU4_PACK=PACK` instead of rounding at load: same copies, registry and rows kernel as the converted
+  weights, under the row's own tiers and gate. The pack content identity enters the profile fingerprint and the
+  effective configuration (`decode_iu4.pack_identity`); a missing pack, or a pack without the row, is refused.
+- Moments for these packs come from the IU4 calibration tap (`STRIX_IU4_TAP_DIR=DIR` with `--turbo-weights onfly`):
+  every launch of 2 to 8 rows that reaches the shared rows launcher records its FP32 input rows for the segments that
+  have a copy (a partly copied site, such as the GDN input beside its beta / alpha rows, records for its copied rows)
+  and computes with Q8_0. The plain one-row step is not tapped, so a capture decodes with the drafter (its verify
+  windows are tapped). `strix-calib-moments-from-rows --layout full` turns the rows into the moment files.
+- `strix-iu4-gptq --rotate h256` reports, per tensor and per class, the RTN error of both bases (data-free without
+  `--calib`: the relative weight error, which is the output error for isotropic inputs) and can write a quality
+  `--proxy` GGUF (Q8_0 of the copy taken back to the original basis; pessimistic, because it also changes the prompt).
+- Host tests (`strix-iu4-gptq-tests`): orthogonality, the wave schedule equals the reference bit for bit, the product
+  is kept, an identity Hessian gives RTN of `W R^T`, LDLQ lowers the rotated RTN error, `rotate_moments` equals the
+  Hessian of the rotated rows. Device fixture: `STRIX_Q8_ROWS_ONFLY_ROTATION=1 strix-hip-q8-rows-projection-tests`
+  (FP32-input sites bitwise against the plain kernel on host `R x`).
+
 ## Host Strix packs for grouped experts
 
 `--model` accepts a single safetensors file, an indexed checkpoint directory, or its safetensors index JSON.

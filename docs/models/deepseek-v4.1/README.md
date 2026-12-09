@@ -7,7 +7,8 @@ DeepSeek V4.1 Flash (1017 checkpoint) runs in three Production configurations: t
 the same pair with an RTX PRO 6000 running layers 0-21 over 1 GbE, and the whole model on one RTX PRO 6000 under
 Windows. This page keeps every published measurement with its build and conditions, the launch commands and the
 profiles. How the tables are read and what "exact" covers: [methodology](../../methodology.md). Build instructions:
-[getting started](../../getting-started/README.md); the pair itself: [two nodes over USB4](../../pair.md).
+[getting started](../../getting-started/README.md), [two nodes over USB4](../../pair.md)
+and [two-node memory admission](../../engine/serve/two-node.md#deepseek-v41-flash).
 
 <a id="deepseek-pair"></a>
 

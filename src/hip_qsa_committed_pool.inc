@@ -93,10 +93,10 @@ std::unique_ptr<HipQsaCommittedAccess> HipQsaCommittedPool::before_rewrite(bool 
     a->stream=static_cast<hipStream_t>(raw_stream);a->exceptions=std::uncaught_exceptions();
     {
         const std::lock_guard registry(p.registration);
-        unsigned role=predictor?12U:0U;
+        unsigned role=predictor?kMtpQsaTargetRoles:0U;
         if (!predictor) {
-            for (;role<12U;++role) if (!p.entries[role].raw || p.entries[role].raw==raw) break;
-            if (role==12U) throw std::invalid_argument("MTP QSA has more than twelve target roles");
+            for (;role<kMtpQsaTargetRoles;++role) if (!p.entries[role].raw || p.entries[role].raw==raw) break;
+            if (role==kMtpQsaTargetRoles) throw std::invalid_argument("MTP QSA has more than twelve target roles");
         }
         a->role=role;a->entry=&p.entries[role];a->lock=std::unique_lock<std::mutex>(a->entry->mutex);
         if(p.stopped.load() || p.epoch.load()!=epoch) throw std::invalid_argument("MTP QSA lease crossed cancel/epoch boundary");

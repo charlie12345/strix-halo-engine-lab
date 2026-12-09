@@ -29,6 +29,7 @@ struct Runner {
     strix::dist::Communicator& comm;
     void quiesce() { comm.release_transport(nullptr); }
     ds::DeviceDrafter* dd = nullptr;  // DSpark drafter (both ranks), nullptr = none
+    bool grouped_draft = true;
 
     bool prefix_reuse = false;
     bool conversation = false;  // both ranks voted: resident prefills may restart mid-chunk at a reply-end frontier
@@ -212,34 +213,45 @@ struct Runner {
         constexpr auto kBatch = ds::DeviceDrafter::kBatchBlocks;
         for (std::size_t first = 0; first < lanes.size(); first += kBatch) {
             const auto part = lanes.subspan(first, std::min(kBatch, lanes.size() - first));
+            namespace pair = strix::spec::pair_round;
             std::array<ds::DeviceDrafter::BlockInput, kBatch> block{};
-            std::array<std::uint32_t, kBatch> prev{};
-            std::uint32_t depth_max = 0;
+            std::array<pair::SlotDraft, kBatch> chain{};
             for (std::size_t i = 0; i < part.size(); ++i) {
                 const auto& lane = part[i];
                 block[i] = {lane.lane, eng.embed_row(lane.pending), lane.position};
-                prev[i] = lane.pending;
-                depth_max = std::max(depth_max, lane.room);
+                chain[i] = {lane.lane, lane.pending, lane.position, lane.room};
             }
             dd->forward_blocks(std::span(block).first(part.size()), eng.embed_row(ds::noise_token), nullptr);
             const auto [base, width] = eng.vocab_range();
-            for (std::size_t i = 0; i < part.size(); ++i) {
-                const float* logits = eng.head_logits(dd->y() + i * ds::block * ds::hidden, ds::block);
-                dd->save_block_logits(i, logits, width, nullptr);
+            if (grouped_draft) {
+                eng.head_logits_blocks(dd->y(), part.size() * ds::block, ds::block, dd->packed_logits());
+            } else {
+                for (std::size_t i = 0; i < part.size(); ++i) {
+                    const float* logits = eng.head_logits(dd->y() + i * ds::block * ds::hidden, ds::block);
+                    dd->save_block_logits(i, logits, width, nullptr);
+                }
             }
             static_assert(sizeof(ds::Candidate) == 2U * sizeof(std::uint32_t));
-            std::array<ds::Candidate, kBatch> local{}, peer{};
-            for (std::uint32_t depth = 0; depth < depth_max; ++depth) {
-                for (std::size_t i = 0; i < part.size(); ++i)
-                    if (depth < part[i].room)
-                        local[i] = dd->apply_transition_bias_host(prev[i], dd->block_logits_row(i, depth, width), base, base + width, nullptr);
-                eng.exchange_bytes(local.data(), peer.data(), part.size() * sizeof(ds::Candidate));
-                for (std::size_t i = 0; i < part.size(); ++i)
-                    if (depth < part[i].room) {
-                        prev[i] = ds::combine(local[i], peer[i]).id;
-                        results[part[i].lane][depth] = prev[i];
+            pair::draft_packed_chain<ds::block, kBatch, ds::Candidate>(std::span(chain).first(part.size()), results,
+                [&](std::uint32_t depth, std::span<const std::size_t> active,
+                    std::span<const std::uint32_t> prev, std::span<ds::Candidate> out) {
+                    if (grouped_draft) {
+                        std::uint32_t mask = 0U;
+                        for (const auto i : active) mask |= 1U << i;
+                        dd->apply_packed_transition_bias(depth, mask, prev, out, base, base + width, nullptr);
+                        ++packed_pick_fences;
+                    } else {
+                        for (const auto i : active)
+                            out[i] = dd->apply_transition_bias_host(prev[i], dd->block_logits_row(i, depth, width),
+                                                                    base, base + width, nullptr);
+                        packed_pick_fences += active.size();
                     }
-            }
+                },
+                [&](auto local, auto peer) {
+                    eng.exchange_bytes(local.data(), peer.data(), local.size());
+                    ++packed_depth_exchanges;
+                },
+                [](auto local, auto peer) { return ds::combine(local, peer).id; });
             ++packed_draft_passes;
             packed_draft_lanes += part.size();
             packed_draft_max = std::max(packed_draft_max, part.size());
@@ -247,11 +259,15 @@ struct Runner {
         packed_round_max = std::max(packed_round_max, lanes.size());
     }
     void report_packed_drafts() const {
-        std::printf("rank %u: MiniMax packed-dspark passes=%llu lanes=%llu max-blocks=%zu max-round-lanes=%zu\n",
+        std::printf("rank %u: MiniMax packed-dspark passes=%llu lanes=%llu max-blocks=%zu max-round-lanes=%zu "
+                    "grouped=%u pick-fences=%llu depth-exchanges=%llu\n",
                     eng.rank(), static_cast<unsigned long long>(packed_draft_passes),
-                    static_cast<unsigned long long>(packed_draft_lanes), packed_draft_max, packed_round_max);
+                    static_cast<unsigned long long>(packed_draft_lanes), packed_draft_max, packed_round_max,
+                    grouped_draft ? 1U : 0U, static_cast<unsigned long long>(packed_pick_fences),
+                    static_cast<unsigned long long>(packed_depth_exchanges));
     }
     std::uint64_t packed_draft_passes = 0, packed_draft_lanes = 0;
+    std::uint64_t packed_pick_fences = 0, packed_depth_exchanges = 0;
     std::size_t packed_draft_max = 0, packed_round_max = 0;
     // One step; then each slot of `append` gets its committed rows appended (its anchor + the drafts the target accepted:
     // the window's contiguous tap rows, before the next call overwrites them). The rows are staged and appended in one

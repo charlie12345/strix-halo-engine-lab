@@ -2197,7 +2197,7 @@ flash_row_split_decode_tiles(AttentionDims d, PreparedBf16Flash shape, PreparedB
 // not launched.
 constexpr unsigned row_split_work_threads = 128U;
 
-template <class Lanes>
+template <class LY, class Lanes>
 __global__ void __launch_bounds__(row_split_work_threads, 1)
 flash_row_split_decode_work(AttentionDims d, PreparedBf16Flash shape, PreparedBf16LaneImages images,
                             Lanes lanes, unsigned first, unsigned width, unsigned bound, bool pack, float* records,
@@ -2207,7 +2207,6 @@ flash_row_split_decode_work(AttentionDims d, PreparedBf16Flash shape, PreparedBf
         if (*lanes.failure != 0U) return;
     using Row = attn::DecodeRowSplit;
     using Work = attn::RowSplitWork;
-    using LY = PlannedDecodeLayout<Row::key_block>;
     constexpr unsigned warps = row_split_work_threads / 32U;
     constexpr unsigned all = 0xffffffffU;
     __shared__ unsigned words[Work::max_rows];
@@ -2657,6 +2656,55 @@ unsigned lanes_detail::row_split_slice_rows(const AttentionDims& d, std::span<fl
     return static_cast<unsigned>(std::min<std::size_t>(workspace.size() / per_row, exec::kCohortTableMaxRows));
 }
 
+// {SMs, resident CTAs per SM} of one row-split layout, from the device only. Call after the layout's
+// shared-memory opt-in (flash_smem::reserve), or the occupancy query sees the 48 KiB default.
+template <class LY, class Lanes>
+std::pair<unsigned, unsigned> row_split_residency() {
+    constexpr auto kernel = flash_row_split_decode_work<LY, Lanes>;
+    constexpr auto bytes = smem_bytes<LY>();
+    static const auto resident = [] {
+        int device = 0, sms = 0, per_sm = 0;
+        if (cudaGetDevice(&device) != cudaSuccess ||
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel,
+                static_cast<int>(row_split_work_threads), bytes) != cudaSuccess) {
+            static_cast<void>(cudaGetLastError());
+            return std::pair<unsigned, unsigned>{1U, 1U};
+        }
+        if (decode_plan_receipt_enabled()) {
+            std::fprintf(stderr, "cuda_row_split_pipeline stages=%d dynamic_smem=%d resident_ctas=%d sm=%d\n",
+                         LY::STAGES, bytes, per_sm, sms);
+        }
+        return std::pair<unsigned, unsigned>{static_cast<unsigned>(std::max(sms, 1)),
+                                             static_cast<unsigned>(std::max(per_sm, 1))};
+    }();
+    return resident;
+}
+
+template <class LY, class Lanes>
+cudaError_t launch_compact_row_split(const AttentionDims& d, const PreparedBf16Flash& shape,
+    const PreparedBf16LaneImages& images, Lanes lanes, unsigned count, unsigned slice, float* records,
+    unsigned split_bound, bool pack, cudaStream_t stream) {
+    constexpr auto kernel = flash_row_split_decode_work<LY, Lanes>;
+    constexpr auto bytes = smem_bytes<LY>();
+    // CTAs per KV head from the device only (SMs x resident CTAs): never from live rows' arithmetic.
+    const auto resident = row_split_residency<LY, Lanes>();
+    const unsigned compact_slice = std::min(slice, attn::RowSplitWork::max_rows);
+    for (unsigned first = 0U; first < count;) {
+        const unsigned width = std::min(compact_slice, count - first);
+        const unsigned ctas = attn::RowSplitWork::grid(width, split_bound, resident.second, resident.first,
+                                                       d.kv_heads);
+        if (const auto status = resident_tail::launch_step(kernel, dim3(d.kv_heads, ctas),
+                row_split_work_threads, bytes, stream, d, shape, images, lanes, first, width, split_bound, pack,
+                records); status != cudaSuccess) return status;
+        if (const auto status = resident_tail::launch_step(merge_row_split_decode_tiles<Lanes>, dim3(d.heads, width),
+                d.head_dim, 0, stream, d, shape.window, images, lanes, first, width, records);
+            status != cudaSuccess) return status;
+        first += width;
+    }
+    return cudaSuccess;
+}
+
 template <class Lanes>
 cudaError_t launch_canonical_row_split(const AttentionDims& d, const PreparedBf16Flash& shape,
     const PreparedBf16LaneImages& images, Lanes lanes, unsigned count, std::span<float> workspace,
@@ -2664,38 +2712,52 @@ cudaError_t launch_canonical_row_split(const AttentionDims& d, const PreparedBf1
     const unsigned slice = lanes_detail::row_split_slice_rows(d, workspace, split_bound);
     if (slice == 0U) return cudaErrorInvalidValue;
     pack = pack && packed_decode_lanes();
-    constexpr auto bytes = planned_decode_smem<attn::DecodeRowSplit::key_block, 2U>();
+    using Row = attn::DecodeRowSplit;
+    using Baseline = PlannedDecodeLayout<Row::key_block>;
+    constexpr auto bytes = smem_bytes<Baseline>();
     if (row_split_compact_grid(pack)) {
         if (split_bound > attn::RowSplitWork::max_shards) return cudaErrorInvalidValue;  // 8-bit shard field
-        if (const auto status = flash_smem::reserve<bytes>(flash_row_split_decode_work<Lanes>); status != cudaSuccess)
-            return status;
-        // CTAs per KV head from the device only (SMs x resident CTAs): never from live rows' arithmetic.
-        static const auto resident = [] {
-            int device = 0, sms = 0, per_sm = 0;
-            if (cudaGetDevice(&device) != cudaSuccess ||
-                cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
-                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, flash_row_split_decode_work<Lanes>,
-                    static_cast<int>(row_split_work_threads), bytes) != cudaSuccess) {
+        if constexpr (requires { requires (Lanes::format == kv::Form::bf16); }) {
+            // Paged BF16 uses cp.async. The alternate layout overlaps the next tile with the current
+            // tile's math without changing its keys, shard order, partials or the merge.
+            static const bool pipeline = envcfg::flag("STRIX_CUDA_ROW_SPLIT_PIPELINE", true, EnvFlagMatch::exact);
+            if (pipeline && pack) {
+                using Pipelined = SwzLayoutShape<kPreparedDim, 2, Row::key_block>;
+                constexpr auto kernel = flash_row_split_decode_work<Pipelined, Lanes>;
+                const auto status = flash_smem::reserve<smem_bytes<Pipelined>()>(kernel);
+                if (status == cudaSuccess) {
+                    if (const auto shallow = flash_smem::reserve<bytes>(flash_row_split_decode_work<Baseline, Lanes>);
+                        shallow != cudaSuccess) return shallow;
+                    // Either layout gives the same bits; pick the one that keeps the grid's CTAs (first slice).
+                    const auto deep = row_split_residency<Pipelined, Lanes>();
+                    const auto base = row_split_residency<Baseline, Lanes>();
+                    const unsigned rows = std::min({count, slice, attn::RowSplitWork::max_rows});
+                    const bool deeper = attn::RowSplitWork::deeper_fills(rows, split_bound, deep.second,
+                                                                         base.second, deep.first, d.kv_heads);
+                    if (decode_plan_receipt_enabled()) {
+                        static bool seen[2]{};
+                        if (!seen[deeper ? 1 : 0]) {
+                            seen[deeper ? 1 : 0] = true;
+                            std::fprintf(stderr, "cuda_row_split_layout stages=%d rows=%u bound=%u resident=%u/%u\n",
+                                         deeper ? Pipelined::STAGES : Baseline::STAGES, rows, split_bound,
+                                         deep.second, base.second);
+                        }
+                    }
+                    if (deeper)
+                        return launch_compact_row_split<Pipelined>(d, shape, images, lanes, count, slice,
+                            workspace.data(), split_bound, pack, stream);
+                    return launch_compact_row_split<Baseline>(d, shape, images, lanes, count, slice,
+                        workspace.data(), split_bound, pack, stream);
+                }
+                if (status != cudaErrorInvalidValue) return status;
+                // The device cannot opt in to this much shared memory. No work has been enqueued.
                 static_cast<void>(cudaGetLastError());
-                return std::pair<unsigned, unsigned>{1U, 1U};
             }
-            return std::pair<unsigned, unsigned>{static_cast<unsigned>(std::max(sms, 1)),
-                                                 static_cast<unsigned>(std::max(per_sm, 1))};
-        }();
-        const unsigned compact_slice = std::min(slice, attn::RowSplitWork::max_rows);
-        for (unsigned first = 0U; first < count;) {
-            const unsigned width = std::min(compact_slice, count - first);
-            const unsigned ctas = attn::RowSplitWork::grid(width, split_bound, resident.second, resident.first,
-                                                           d.kv_heads);
-            if (const auto status = resident_tail::launch_step(flash_row_split_decode_work<Lanes>, dim3(d.kv_heads, ctas),
-                    row_split_work_threads, bytes, stream, d, shape, images, lanes, first, width, split_bound, pack,
-                    workspace.data()); status != cudaSuccess) return status;
-            if (const auto status = resident_tail::launch_step(merge_row_split_decode_tiles<Lanes>, dim3(d.heads, width),
-                    d.head_dim, 0, stream, d, shape.window, images, lanes, first, width, workspace.data());
-                status != cudaSuccess) return status;
-            first += width;
         }
-        return cudaSuccess;
+        if (const auto status = flash_smem::reserve<bytes>(flash_row_split_decode_work<Baseline, Lanes>);
+            status != cudaSuccess) return status;
+        return launch_compact_row_split<Baseline>(d, shape, images, lanes, count, slice,
+            workspace.data(), split_bound, pack, stream);
     }
     if (const auto status = flash_smem::reserve<bytes>(flash_row_split_decode_tiles<Lanes>); status != cudaSuccess)
         return status;

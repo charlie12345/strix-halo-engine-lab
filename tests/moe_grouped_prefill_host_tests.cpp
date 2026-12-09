@@ -2,6 +2,7 @@
 #include "moe_core/kquant_code_operand.hpp"
 #include "core/wmma_tiled_panel_plan.hpp"
 #include "strix/moe_q4k_a8_contract.hpp"
+#include "strix/moe/wave_rows.hpp"
 #include "strix/numeric/bf16_bits.hpp"
 
 #include <array>
@@ -15,6 +16,14 @@ using Q4 = GroupedWeightDecode<GroupedWeightFormat::q4_k, HostDecodeOps>;
 using Q2 = GroupedWeightDecode<GroupedWeightFormat::q2_k, HostDecodeOps>;
 using IQX = GroupedWeightDecode<GroupedWeightFormat::iq2_xxs, HostDecodeOps>;
 using IQS = GroupedWeightDecode<GroupedWeightFormat::iq2_s, HostDecodeOps>;
+// Native Q4_K gate/up at H=3072 and native Q5_1 down at I=512, with a top-8 R16 dot image.
+static_assert(moe_exact_cohort_weight_tile_bytes(16U, 512U, 12U * 144U) == 13824U);
+static_assert(moe_exact_cohort_weight_tile_bytes(16U, 3072U, 16U * 24U, 4096U) == 3072U);
+static_assert(moe_exact_cohort_weight_tile_bytes(8U, 512U, 144U) == 0U);
+static_assert(moe_exact_cohort_weight_tile_bytes(33U, 512U, 144U) == 0U);
+static_assert(moe_exact_cohort_weight_tile_bytes(16U, 511U, 144U) == 0U);
+static_assert(moe_exact_cohort_weight_tile_bytes(16U, 512U, 143U) == 0U);
+static_assert(moe_exact_cohort_weight_tile_bytes(16U, 512U, 144U, 24U * 1024U) == 0U);
 static_assert(!GroupedPrefillCore<Q4>::xor64);
 static_assert(GroupedPrefillCore<Q4>::WeightDecode::marker == 7U);
 static_assert(Q2::format != Q4::format && IQX::format != IQS::format);
@@ -170,7 +179,40 @@ int main() {
         strix::moe_q4k_a8::kquant_f16_weights_supported(13U, 13U, 13U) &&
         !strix::moe_q4k_a8::kquant_f16_weights_supported(12U, 13U, 14U) &&
         !strix::moe_q4k_a8::kquant_f16_weights_supported(12U, 12U, 8U);
-    const bool ok = formats && mapping_matches() && code_chain() && linear.reads == 1U && xor_slots.reads >= linear.reads;
+    // Prompt envelope admission: every K-quant triplet keeps exactly its former answer (weights and geometry), and the
+    // only added triplet is Q4_K gate/up + Q5_1 down inside the multi-row geometry (the f16x Q5_1 down body's gate).
+    namespace a8 = strix::moe_q4k_a8;
+    const a8::Geometry qwen4{2048U, 512U, 256U, 8U}, wide{2048U, 1024U, 256U, 8U}, odd{2048U, 384U, 256U, 8U},
+        k12{2048U, 512U, 256U, 12U}, tall{4096U, 512U, 256U, 8U};
+    bool envelope = true;
+    unsigned added = 0U;
+    for (unsigned g = 0U; g < 32U; ++g)
+        for (unsigned u = 0U; u < 32U; ++u)
+            for (unsigned d = 0U; d < 32U; ++d)
+                for (const auto& geo : {qwen4, wide, odd, k12, tall}) {
+                    const bool old = a8::kquant_f16_weights_supported(g, u, d) && a8::kquant_f16_geometry_supported(geo);
+                    const bool now = a8::prompt_envelope_supported(g, u, d, geo);
+                    if (now == old) continue;
+                    // Only additions, only the Q5_1 triplet, only geometries the Q5_1 body admits.
+                    const bool allowed = now && !old && g == 12U && u == 12U && d == 7U &&
+                        geo.intermediate <= a8::max_rows && geo.intermediate % 128U == 0U && geo.hidden <= a8::max_hidden;
+                    envelope = envelope && allowed;
+                    added += allowed ? 1U : 0U;
+                }
+    // qwen4 and odd (I 384: %128, not %256) are the two admitted geometries; wide (I > 640), K 12 and H 4096 stay out.
+    envelope = envelope && added == 2U && a8::prompt_envelope_supported(12U, 12U, 7U, qwen4) &&
+        a8::prompt_envelope_supported(12U, 12U, 7U, odd) && !a8::prompt_envelope_supported(12U, 12U, 7U, wide) &&
+        !a8::prompt_envelope_supported(12U, 12U, 7U, k12) && !a8::prompt_envelope_supported(12U, 12U, 7U, tall) &&
+        !a8::prompt_envelope_supported(13U, 13U, 7U, qwen4) && !a8::prompt_envelope_supported(12U, 12U, 6U, qwen4);
+    // Negative control: a predicate that also admitted Q5_K gate/up with Q5_1 down must be caught by the same scan.
+    const auto wrong = [&](unsigned g, unsigned u, unsigned d, const a8::Geometry& geo) {
+        return a8::prompt_envelope_supported(g, u, d, geo) || (g == 13U && u == 13U && d == 7U);
+    };
+    const bool control_caught = wrong(13U, 13U, 7U, qwen4) && !a8::prompt_envelope_supported(13U, 13U, 7U, qwen4);
+    std::printf("MoE prompt envelope admission (K-quant unchanged, Q4_K+Q5_1 added in %u geometries, control %s): %s\n",
+        added, control_caught ? "caught" : "MISSED", envelope && control_caught ? "PASS" : "FAIL");
+    const bool ok = formats && envelope && control_caught && mapping_matches() && code_chain() && linear.reads == 1U &&
+        xor_slots.reads >= linear.reads;
     std::printf("MoE code/F32 fixture (Q4_K, Q5_K, Q6_K, Q8_0 shared, tail, dropped bias/scale control): %s\n",
         ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

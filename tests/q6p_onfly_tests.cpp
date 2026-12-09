@@ -149,6 +149,35 @@ void requantised_blocks() {
     (void)co::requantize_q8_0_rows_q6(q8.data(), cols, 0, 17, split.data());
     (void)co::requantize_q8_0_rows_q6(q8.data(), cols, 17, rows, split.data());
     check(split == out, "row-range split gives the same bytes");
+
+    // q6p32-mse-v2 (uniform weight, wider clip grid): codes in range, the same verbatim rule, the same row-split
+    // independence, and a lower plain (isotropic-input) squared error than the w^2 rule and plain RTN.
+    std::vector<std::uint8_t> uni(q8.size()), uni_split(q8.size());
+    const auto uni_verbatim = co::requantize_q8_0_rows_q6(q8.data(), cols, 0, rows, uni.data(), co::Q6Weight::uniform);
+    check(uni_verbatim == verbatim, "uniform rule copies the same 6-bit blocks verbatim");
+    double err_uni = 0.0;
+    bool uni_range = true;
+    for (std::uint64_t b = 0; b < blocks; ++b) {
+        const auto* in = q8.data() + b * 34U;
+        const auto* o = uni.data() + b * 34U;
+        const float d = block_d(o);
+        for (unsigned e = 0; e < 32U; ++e) {
+            const int q = static_cast<std::int8_t>(o[2U + e]);
+            uni_range = uni_range && q >= co::kQ6Min && q <= co::kQ6Max;
+            const float r = block_w(in, e) - d * static_cast<float>(q);
+            err_uni += static_cast<double>(r) * r;
+        }
+    }
+    std::printf("plain squared error ratio uniform / w^2: %.4f, uniform / RTN: %.4f\n", err_uni / err, err_uni / err_rtn);
+    check(uni_range, "uniform rule: every code lies in [-32, 31]");
+    check(err_uni < err, "uniform rule: lower plain squared error than the w^2 rule");
+    check(err_uni < err_rtn, "uniform rule: lower plain squared error than plain RTN (amax / 31)");
+    check(co::q6_method(co::Q6Weight::uniform) == "q6p32-mse-v2" && co::q6_method(co::Q6Weight::magnitude2) == co::kQ6Method,
+        "rule identities");
+    (void)co::requantize_q8_0_rows_q6(q8.data(), cols, 0, 29, uni_split.data(), co::Q6Weight::uniform);
+    (void)co::requantize_q8_0_rows_q6(q8.data(), cols, 29, rows, uni_split.data(), co::Q6Weight::uniform);
+    check(uni_split == uni, "uniform rule: row-range split gives the same bytes");
+    check(strix::q6p::to_q6p32(uni.data(), rows, cols, q6.data()), "uniform-rule tensor lays out as Q6P32");
 }
 
 strix::ManifestTensor tensor(const char* name, std::uint32_t type, std::uint64_t k, std::uint64_t n) {
@@ -196,6 +225,23 @@ void lossy_copies_hidden_from_exact_golden() {
     q6p::unregister_tensor(lossy_original, copy);
     q6p::unregister_tensor(exact_original, copy);
 }
+// The cohort planner's lossy-registration term counts only copies a Q8 row form reads (Q6P32 kinds): a BF16 router copy
+// (of an F32 original) leaves the exact wide rows admitted.
+void q8_copy_count_ignores_bf16_router_copies() {
+    namespace q6p = strix::q6p;
+    static const unsigned char router_original[64] = {}, q8_original[64] = {}, tiled_original[64] = {}, copy[64] = {};
+    const auto base = q6p::q8_copy_count();
+    q6p::register_tensor(router_original, {copy, 2U, 32U, q6p::Kind::bf16});
+    check(q6p::q8_copy_count() == base, "a BF16 router copy is not a Q8 copy");
+    check(q6p::registered_count() >= 1U, "the BF16 copy is registered");
+    q6p::register_tensor(q8_original, {copy, 2U, 32U, q6p::Kind::q6p32, true});
+    q6p::register_tensor(tiled_original, {copy, 2U, 32U, q6p::Kind::q6p32_tiled});
+    check(q6p::q8_copy_count() == base + 2U, "Q6P32 and tiled Q6P32 copies count");
+    q6p::unregister_tensor(q8_original, copy);
+    q6p::unregister_tensor(tiled_original, copy);
+    q6p::unregister_tensor(router_original, copy);
+    check(q6p::q8_copy_count() == base, "unregistered copies leave the count");
+}
 
 // The lossy copies run only in a lossy tier; an explicit request under EXACT / quality refuses (never silently changes
 // EXACT ids: t2 11-30 showed the unguarded switch converting under --profile exact).
@@ -216,6 +262,7 @@ void tier_admission() {
 int main() {
     tier_admission();
     lossy_copies_hidden_from_exact_golden();
+    q8_copy_count_ignores_bf16_router_copies();
     verbatim_blocks_are_identical();
     exhaustive_pack_layout();
     requantised_blocks();

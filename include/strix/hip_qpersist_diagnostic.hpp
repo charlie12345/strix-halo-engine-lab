@@ -67,6 +67,7 @@ void enqueue_draft_tail(const DraftAttention&, const char* variant, hipStream_t)
 // it: attention_score_kernel, or with v2 (STRIX_QSA_WINDOW_ATTN_V2) four query heads per K row in its operand order
 // (head_dim 256); tail = also the engine's unfused softmax and value/gate launches. No dynamic position.
 void enqueue_draft_one_block(const DraftAttention&, bool v2, bool tail, hipStream_t);
+void enqueue_graph_decode_scores(const DraftAttention&, bool grouped, hipStream_t);
 void enqueue_decode_split_k(const DraftAttention&, hipStream_t);
 // Head-grouped split-K (qsa-decode-split-k-v2) over 1/2/4/8 rows with the dense A8 epilogue when codes is set;
 // false when the plan does not admit the shape (nothing launched).

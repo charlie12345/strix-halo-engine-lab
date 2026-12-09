@@ -3,6 +3,7 @@
 // DeviceDrafter. Build with -ffp-contract=off: every product and sum below is one FP32 operation, as in the host code.
 #include "hip_minimax_dspark.hpp"
 #include "core/pointwise.hpp"
+#include "strix/hip_stream_readback.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -567,14 +568,26 @@ __global__ __launch_bounds__(256) void attn_pv2_kernel(const float* scores, cons
 
 // One wave per vocabulary row v in [v0, v1): bias = W2[v] . W1[prev] (lane l: 8l..8l + 7), value = base + bias; the block's
 // best (value desc, id asc) into cand[blockIdx.x].
+struct PackedPrevious {
+    std::uint32_t ids[kPackedBlocks]{};
+};
+
+template<bool Packed>
 __global__ void markov_kernel(const std::uint16_t* w1, const std::uint16_t* w2, const std::uint32_t* prev, const float* base,
-                              std::uint32_t v0, std::uint32_t v1, Candidate* cand) {
+                              std::uint32_t v0, std::uint32_t v1, Candidate* cand, std::uint32_t active,
+                              PackedPrevious packed_prev) {
+    if constexpr (Packed) {
+        if ((active & (1U << blockIdx.y)) == 0U) return;
+        base += std::size_t{blockIdx.y} * block * (v1 - v0);
+        cand += std::size_t{blockIdx.y} * gridDim.x;
+    }
     __shared__ float best_v[8];
     __shared__ std::uint32_t best_i[8];
     const std::uint32_t lane = threadIdx.x & 31U, wave = threadIdx.x >> 5U, v = v0 + blockIdx.x * 8U + wave;
     Candidate c{-__builtin_huge_valf(), 0xffffffffU};
     if (v < v1) {
-        const uint4 mw = *reinterpret_cast<const uint4*>(w1 + static_cast<std::size_t>(*prev) * markov_rank + 8U * lane);
+        const auto previous = Packed ? packed_prev.ids[blockIdx.y] : *prev;
+        const uint4 mw = *reinterpret_cast<const uint4*>(w1 + static_cast<std::size_t>(previous) * markov_rank + 8U * lane);
         const uint4 ww = *reinterpret_cast<const uint4*>(w2 + static_cast<std::size_t>(v) * markov_rank + 8U * lane);
         const std::uint32_t ma[4] = {mw.x, mw.y, mw.z, mw.w}, wa[4] = {ww.x, ww.y, ww.z, ww.w};
         float acc = 0.0F;
@@ -598,7 +611,17 @@ __global__ void markov_kernel(const std::uint16_t* w1, const std::uint16_t* w2, 
         cand[blockIdx.x] = b;
     }
 }
-__global__ void pick_kernel(const Candidate* cand, std::uint32_t n, Candidate* out, std::uint32_t* prev_out) {
+template<bool Packed>
+__global__ void pick_kernel(const Candidate* cand, std::uint32_t n, Candidate* out, std::uint32_t* prev_out,
+                            std::uint32_t active = 0U) {
+    if constexpr (Packed) {
+        out += blockIdx.x;
+        if ((active & (1U << blockIdx.x)) == 0U) {
+            if (threadIdx.x == 0U) *out = Candidate{};
+            return;
+        }
+        cand += std::size_t{blockIdx.x} * n;
+    }
     __shared__ float rv[256];
     __shared__ std::uint32_t ri[256];
     Candidate b{-__builtin_huge_valf(), 0xffffffffU};
@@ -649,6 +672,10 @@ T* DeviceDrafter::alloc(std::size_t count) {
     allocations_.push_back(p);
     return static_cast<T*>(p);
 }
+
+struct DeviceDrafter::PackedReply {
+    strix::device::HipStreamReadback<std::array<Candidate, kBatchBlocks>> readback;
+};
 
 DeviceDrafter::DeviceDrafter(const Weights& host, Options options) : opt_(options) {
     int dev = 0, warp = 0;
@@ -739,8 +766,9 @@ DeviceDrafter::DeviceDrafter(const Weights& host, Options options) : opt_(option
     att_s_ = alloc<float>(static_cast<std::size_t>(block) * heads * kKeysMax);
     att_po_ = alloc<float>(max_chunks * block * heads * head_dim);
     att_ps_ = alloc<float>(max_chunks * block * heads);
-    cand_ = alloc<Candidate>(blocks_of(vocab, 8));
-    pick_ = alloc<Candidate>(1);
+    const auto markov_blocks = opt_.packed_blocks ? kBatchBlocks : 1U;
+    cand_ = alloc<Candidate>(markov_blocks * blocks_of(vocab, 8));
+    pick_ = alloc<Candidate>(markov_blocks);
     conf_ = alloc<float>(block);
     prev_dev_ = alloc<std::uint32_t>(block + 1);
 }
@@ -1079,10 +1107,33 @@ void DeviceDrafter::apply_transition_bias(std::uint32_t prev, const float* base,
     if (v1 <= v0 || v1 > vocab) throw std::invalid_argument("dspark: markov range");
     hip_ok(hipMemcpyAsync(prev_dev_, &prev, 4, hipMemcpyHostToDevice, st), "prev");
     const unsigned nb = blocks_of(v1 - v0, 8);
-    hipLaunchKernelGGL(markov_kernel, dim3(nb), dim3(256), 0, st, dev_.markov_w1, dev_.markov_w2, prev_dev_, base, v0, v1, cand_);
-    hipLaunchKernelGGL(pick_kernel, dim3(1), dim3(256), 0, st, cand_, nb, out, nullptr);
+    hipLaunchKernelGGL(markov_kernel<false>, dim3(nb), dim3(256), 0, st,
+                       dev_.markov_w1, dev_.markov_w2, prev_dev_, base, v0, v1, cand_, 0U, PackedPrevious{});
+    hipLaunchKernelGGL(pick_kernel<false>, dim3(1), dim3(256), 0, st, cand_, nb, out, nullptr, 0U);
     hip_ok(hipGetLastError(), "markov");
     hip_ok(hipStreamSynchronize(st), "markov sync");  // `prev` is a host value read by the copy above
+}
+
+void DeviceDrafter::apply_packed_transition_bias(std::uint32_t depth, std::uint32_t active,
+                                                  std::span<const std::uint32_t> prev, std::span<Candidate> out,
+                                                  std::uint32_t v0, std::uint32_t v1, hipStream_t st) {
+    if (!batch_logits_ || depth >= block || prev.empty() || prev.size() > kBatchBlocks ||
+        prev.size() != out.size() || active == 0U || (active >> prev.size()) != 0U || v1 <= v0 || v1 > vocab)
+        throw std::invalid_argument("dspark: invalid packed Markov geometry");
+    if (!packed_reply_) packed_reply_ = std::make_unique<PackedReply>();
+    PackedPrevious previous{};
+    std::ranges::copy(prev, previous.ids);
+    const auto lanes = static_cast<unsigned>(prev.size());
+    const auto nb = blocks_of(v1 - v0, 8);
+    const auto reply = packed_reply_->readback.receive(st, [&](auto& storage, const auto& copy) {
+        hipLaunchKernelGGL(markov_kernel<true>, dim3(nb, lanes), dim3(256), 0, st, dev_.markov_w1, dev_.markov_w2,
+                           nullptr, block_logits_row(0U, depth, v1 - v0), v0, v1, cand_, active, previous);
+        hipLaunchKernelGGL(pick_kernel<true>, dim3(lanes), dim3(256), 0, st, cand_, nb, pick_, nullptr, active);
+        hip_ok(hipGetLastError(), "packed Markov");
+        copy(std::span(storage).first(out.size()), pick_, "packed pick");
+    }, "packed Markov sync");
+    for (std::size_t i = 0; i < out.size(); ++i)
+        if ((active & (1U << i)) != 0U) out[i] = reply[i];
 }
 
 void DeviceDrafter::confidence(const std::array<std::uint32_t, block>& prev, float* out, hipStream_t st) {

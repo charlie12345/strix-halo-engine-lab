@@ -95,8 +95,8 @@ __device__ __forceinline__ unsigned wave_max_u(unsigned v) {
 #if !defined(STRIX_QSA_SCORER_ONLY)
 // Per pooled block (first .. first + count - 1): its magnitude range (lo, hi) for score_kernel's guard. Launched
 // after every block_pool_kernel launch over the same blocks.
-template <bool Batch = false>
-__global__ __launch_bounds__(256) void key_range_kernel(const float* pooled_keys, std::uint32_t first, std::uint32_t count, uint2* ranges,
+template <bool Batch = false, class Key = float>
+__global__ __launch_bounds__(256) void key_range_kernel(const Key* pooled_keys, std::uint32_t first, std::uint32_t count, uint2* ranges,
     const uint2* bounds = nullptr, std::uint32_t groups = 0U, float* key_norm = nullptr) {
     auto i = static_cast<std::uint32_t>(blockIdx.x) * 256U + threadIdx.x;
     if (i >= count) return;
@@ -110,13 +110,19 @@ __global__ __launch_bounds__(256) void key_range_kernel(const float* pooled_keys
         first = range.x; count = range.y;
     }
     if (i >= count) return;
-    const auto* key = reinterpret_cast<const float4*>(pooled_keys + static_cast<std::uint64_t>(first + i) * kDim);
+    const auto* key = pooled_keys + static_cast<std::uint64_t>(first + i) * kDim;
     unsigned lo = 0xffffffffU, hi = 0U;
     float norm2 = 0.0F;
     bool safe = true;
 #pragma unroll 8
     for (unsigned j = 0; j < kDim / 4U; ++j) {
-        const float4 x = key[j];
+        const float4 x = [&] {
+            if constexpr (std::is_same_v<Key, std::uint16_t>) {
+                const uint2 b = reinterpret_cast<const uint2*>(key)[j];
+                return make_float4(__uint_as_float(b.x << 16U), __uint_as_float(b.x & 0xffff0000U),
+                    __uint_as_float(b.y << 16U), __uint_as_float(b.y & 0xffff0000U));
+            } else return reinterpret_cast<const float4*>(key)[j];
+        }();
         magnitude_range(x.x, lo, hi); magnitude_range(x.y, lo, hi); magnitude_range(x.z, lo, hi); magnitude_range(x.w, lo, hi);
         if (key_norm) {
             safe = safe && fabsf(x.x) < strix::attn_core::idx::kF16Safe && fabsf(x.y) < strix::attn_core::idx::kF16Safe &&
@@ -203,7 +209,7 @@ __device__ __forceinline__ bool fused_exact(int row_lo, int row_hi, int key_lo, 
     if (row_lo > row_hi || key_lo > key_hi) return true;      // one side all zero (and both finite): zero products
     return row_hi + key_hi <= 125 && row_lo + key_lo >= -120; // every product normal and finite
 }
-enum Stat : unsigned { kFused, kSeparate, kSelectCandidates, kSelectFewMaxima, kSelectCapacity, kSelectDense, kCandidateGroups, kCandidateMax, kBandSize, kBandOverflow, kStats };
+enum Stat : unsigned { kFused, kSeparate, kSelectCandidates, kSelectFewMaxima, kSelectCapacity, kSelectDense, kCandidateGroups, kCandidateMax, kBandSize, kBandOverflow, kBandCut, kStats };
 // QueryLds: the CTA stages its rows' queries in LDS (32 KB for 16 rows) and the waves read them as wave-uniform
 // LDS broadcasts instead of scalar loads (the same values, so the same arithmetic).
 template <unsigned Rows> struct ScoreGroup {
@@ -325,7 +331,12 @@ __global__ __launch_bounds__(W * 32U) void score_kernel(QsaRowsScoreViews<Rows> 
 // more candidate groups than fit, run select_blocks_parallel_body itself.
 constexpr unsigned kCandidates = 6144U;
 template <bool Band> struct SelectBandStorage {};
-template <> struct SelectBandStorage<true> { BandState state; float slots[kSelectWaves]; };
+// hit / take: one bit per candidate (rescored band member / band member taken); list: the band members (candidate
+// indices, arrival order; the rank below is order-free) while they fit idx::kBandRankCapacity.
+template <> struct SelectBandStorage<true> {
+    BandState state; float slots[kSelectWaves];
+    std::uint32_t hit[kCandidates / 32U], take[kCandidates / 32U], list[idx::kBandRankCapacity], count, taken;
+};
 template <bool Stats, bool Band = false>
 __device__ __forceinline__ void select_row_body(float* const scores, std::uint32_t* const selected, const std::uint32_t visible,
     const float* const row_max, std::uint32_t compress_ratio, std::uint32_t block_topk, std::uint32_t* stats, bool preserve_scores = false, BandRow band = {}) {
@@ -418,6 +429,9 @@ __device__ __forceinline__ void select_row_body(float* const scores, std::uint32
         for (unsigned i = tid; i < n; i += kSelectThreads)
             if (cand[i] > -INFINITY && (select_key(cand[i]) & mask) == prefix) t = fminf(t, cand[i]);
         t = idx::group_reduce(t, band_storage.slots, [](float x, float y) { return fminf(x, y); });
+        for (unsigned w = tid; w < kCandidates / 32U; w += kSelectThreads) { band_storage.hit[w] = 0U; band_storage.take[w] = 0U; }
+        if (tid == 0U) { band_storage.count = 0U; band_storage.taken = 0U; }
+        __syncthreads();
         // Wave w tests candidates [32 c, + 32) for c = w, w + 32, ...; every band hit is rescored by the whole wave.
         for (unsigned c0 = (tid / 32U) * 32U; c0 < n; c0 += kSelectThreads) {
             const unsigned i = c0 + tid % 32U;
@@ -426,11 +440,77 @@ __device__ __forceinline__ void select_row_body(float* const scores, std::uint32
             for (unsigned long long m = __ballot(hit); m; m &= m - 1ULL) {
                 const unsigned l = static_cast<unsigned>(__builtin_ctzll(m)), bi = __shfl(b, static_cast<int>(l), 32);
                 const float v = band_exact_score_wave(band, band_storage.state, bi);
-                if (tid % 32U == l) { cand[i] = v; scores[b] = v; }
+                if (tid % 32U == l) {
+                    cand[i] = v; scores[b] = v;
+                    atomicOr(&band_storage.hit[i / 32U], 1U << (i % 32U));
+                    const unsigned at = atomicAdd(&band_storage.count, 1U);
+                    if (at < idx::kBandRankCapacity) band_storage.list[at] = i;
+                }
                 if constexpr (Stats) if (tid % 32U == 0U) atomicAdd(&stats[kBandSize], 1U);
             }
         }
         __syncthreads();
+        // Band cut (idx::band_take_valid): the G candidates above the band are taken, the band ranks itself for the
+        // other k - G slots; then one ordered compaction. Larger bands keep the full radix pass below.
+        std::uint32_t above = 0U;
+        for (std::uint32_t base = 0; base < n; base += kSelectThreads) {
+            const auto i = base + tid;
+            const bool up = i < n && !((band_storage.hit[i / 32U] >> (i % 32U)) & 1U) && idx::band_above(cand[i], t, band_storage.state.delta);
+            std::uint32_t tile = 0;
+            (void)select_scan(up ? 1U : 0U, rs.waves, tile);
+            above += tile;
+        }
+        const unsigned nb = band_storage.count;
+        if (idx::band_take_valid(above, block_topk, nb)) {
+            const unsigned slots = block_topk - above;
+            if (tid < nb) {
+                const unsigned j = band_storage.list[tid];
+                const float vj = cand[j];
+                const unsigned kj = select_key(vj);
+                unsigned rank = 0U;
+                for (unsigned e = 0; e < nb; ++e) {
+                    const unsigned l = band_storage.list[e];
+                    const float vl = cand[l];
+                    rank += (vl > -INFINITY && idx::band_ranks_before(select_key(vl), l, kj, j)) ? 1U : 0U;
+                }
+                if (vj > -INFINITY && rank < slots) {
+                    atomicOr(&band_storage.take[j / 32U], 1U << (j % 32U));
+                    atomicAdd(&band_storage.taken, 1U);
+                }
+            }
+            __syncthreads();
+            if (band_storage.taken == slots) {  // uniform; fewer counting band values than slots -> full pass
+                if constexpr (Stats) if (tid == 0U) atomicAdd(&stats[kBandCut], 1U);
+                std::uint32_t before = 0U;
+                for (std::uint32_t base = 0; base < n; base += kSelectThreads) {
+                    const auto i = base + tid;
+                    bool take = false;
+                    if (i < n) take = ((band_storage.hit[i / 32U] >> (i % 32U)) & 1U) ? ((band_storage.take[i / 32U] >> (i % 32U)) & 1U) != 0U
+                                                                                        : idx::band_above(cand[i], t, band_storage.state.delta);
+                    std::uint32_t tile = 0;
+                    const auto slot = before + select_scan(take ? 1U : 0U, rs.waves, tile) - (take ? 1U : 0U);
+                    if (take) {
+                        const auto block = cand_group[i / kGroup] * kGroup + i % kGroup;
+                        for (std::uint32_t offset = 0; offset < compress_ratio; ++offset)
+                            selected[slot * compress_ratio + offset] = block * compress_ratio + offset;
+                        if (!preserve_scores) scores[block] = -INFINITY;
+                    }
+                    before += tile;
+                }
+                if (preserve_scores) {
+                    __syncthreads();
+                    for (unsigned s = tid / 32U; s < block_topk; s += kSelectWaves) {
+                        const unsigned block = selected[s * compress_ratio] / compress_ratio;
+                        const float v = band_exact_score_wave(band, band_storage.state, block);
+                        if (tid % 32U == 0U) scores[block] = v;
+                    }
+                }
+                const auto complete_tokens = complete * compress_ratio, selected_complete = block_topk * compress_ratio;
+                for (auto token = complete_tokens + tid; token < visible; token += kSelectThreads)
+                    selected[selected_complete + token - complete_tokens] = token;
+                return;
+            }
+        }
     }
     need = block_topk;
     radix([&](std::uint32_t i) { return cand[i]; }, n, prefix, mask, need); // >= block_topk counted: one per group

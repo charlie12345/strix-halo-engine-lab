@@ -81,6 +81,7 @@ struct CohortDecoderConfig {
     ::strix::serve::PairLaneSpec lane_spec = ::strix::serve::PairLaneSpec::legacy;
     std::uint32_t step_rows = kMaxRows;  // physical target capacity agreed by the pair
     std::uint32_t mtp_rows = kMaxRows;   // native packed drafter workspace
+    bool price_seeded_drafts = false;  // G2 catch-up already produced the first draft
     bool lane_spec_regime = false;  // speculate by the shared regime default (serve::apply_lane_spec_regime)
     bool sampled_windows = false;
     ::strix::serve::DraftContextPolicy draft_context{};
@@ -735,7 +736,8 @@ private:
     if (c.lane_spec != ::strix::serve::PairLaneSpec::legacy) {
         config.burst_admission = true;
         if (c.lane_spec == ::strix::serve::PairLaneSpec::speculate) {
-            ::strix::serve::configure_pair_lane_spec(config, c.slots, c.step_rows, c.mtp_rows, 0.0, config.prior.row_ms);
+            ::strix::serve::configure_pair_lane_spec(config, c.slots, c.step_rows, c.mtp_rows, 0.0,
+                                                      config.prior.row_ms, c.price_seeded_drafts && c.batch_mtp);
             if (c.lane_spec_regime) ::strix::serve::apply_lane_spec_regime(config);
         }
         return config;

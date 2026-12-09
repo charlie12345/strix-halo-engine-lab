@@ -51,6 +51,35 @@ inline constexpr std::uint32_t nonfinite_status = 8U;
 [[nodiscard]] STRIX_SLOT_MERGE_HD constexpr bool fails_commit(std::uint32_t bits, bool bf16_commit) noexcept {
     return (bits & 0x7fffffffU) >= (bf16_commit ? 0x7f7f8000U : 0x7f800000U);
 }
+// Serial (one-row) glue plan of a routed-expert step. The fused glue (one prologue CTA for the clears and route
+// checks, one tail CTA for this merge, the finite test, the commit and the record) serves every down producer that
+// writes slot-major raw dots: the A8 integer down and the float slot-parallel Q5_1 down. The in-launch fold of the
+// tail (tickets above) exists only in the A8 down launch, so it is admitted only for that producer.
+struct SerialGlueInputs {
+    bool integer_down = false;          // A8 down producer (its launch can fold the tail)
+    bool float_slot_rawdots = false;    // float slot-parallel down producer (separate raw-dot launch)
+    bool deferred_status = false;       // deferred first-error record (the tail publishes it)
+    bool graph_capture = false;         // a graph aggregate is bound (eager only)
+    bool status_follows_accumulation = false;
+    bool accumulation_words = false;    // accumulation bytes a multiple of 4
+    bool glue_enabled = true;           // STRIX_MOE_R1_GLUE_FUSE
+    bool tickets_follow_status = false;
+    bool ticket_bytes_match = false;
+    std::uint32_t top_k = 0U;
+    bool fold_enabled = true;           // STRIX_MOE_R1_TAIL_FOLD
+};
+struct SerialGluePlan {
+    bool glue_fuse = false;
+    bool tail_fold = false;
+};
+[[nodiscard]] STRIX_SLOT_MERGE_HD constexpr SerialGluePlan serial_glue_plan(const SerialGlueInputs& in) noexcept {
+    SerialGluePlan plan;
+    plan.glue_fuse = (in.integer_down || in.float_slot_rawdots) && in.deferred_status && !in.graph_capture &&
+        in.status_follows_accumulation && in.accumulation_words && in.glue_enabled;
+    plan.tail_fold = plan.glue_fuse && in.integer_down && in.tickets_follow_status && in.ticket_bytes_match &&
+        in.top_k <= max_slots && in.fold_enabled;
+    return plan;
+}
 // bf16 round-to-nearest-even of the f32 bits, without NaN canonicalisation (the incumbent activation store).
 [[nodiscard]] STRIX_SLOT_MERGE_HD constexpr std::uint16_t bf16_rne(std::uint32_t bits) noexcept {
     return ::strix::numeric::bf16_bits::rne(bits);

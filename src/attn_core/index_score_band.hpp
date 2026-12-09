@@ -33,6 +33,24 @@ STRIX_INDEX_BAND_HD constexpr bool in_band(float score, float threshold, float d
     return score >= threshold - 2.0F * delta && score <= threshold + 2.0F * delta;
 }
 
+// Band cut without a second selection pass over every candidate. After the band is rescored, the exact top-k is
+// { b : not in the band and a[b] > t + 2 delta } (G blocks, all certain, G < k) plus the first k - G band blocks in
+// the order (exact key descending, block ascending): the blocks above the band rank inside the top-k whatever the
+// band values are (fewer than k - 1 values can precede them, see above), the blocks below it never enter, so the band
+// competes only with itself. A selector ranks the band directly when it is small (kBandRankCapacity) and keeps its
+// full pass otherwise. Keys are the selector's order keys; values that do not count (-inf, NaN) are never taken.
+inline constexpr unsigned kBandRankCapacity = 256U;
+STRIX_INDEX_BAND_HD constexpr bool band_above(float score, float threshold, float delta) {
+    return score > threshold + 2.0F * delta;  // the complement of in_band's upper bound, same expression
+}
+STRIX_INDEX_BAND_HD constexpr bool band_ranks_before(unsigned key_a, unsigned index_a, unsigned key_b, unsigned index_b) {
+    return key_a > key_b || (key_a == key_b && index_a < index_b);
+}
+// The band takes topk - above slots; usable only when that is at least one slot and no more than the band holds.
+STRIX_INDEX_BAND_HD constexpr bool band_take_valid(unsigned above, unsigned topk, unsigned band) {
+    return above < topk && topk - above <= band && band <= kBandRankCapacity;
+}
+
 // delta for the FP16 WMMA dot with both FP32 operands rounded to FP16 (GLM), vectors of at most 256 elements, every
 // |x| < kF16Safe (above it the conversion can overflow: the engine then rescores everything):
 //   operand error   |fl16(x) - x| <= 2^-11 |x| + 2^-25 (the second term covers FP16 subnormals), so per vector

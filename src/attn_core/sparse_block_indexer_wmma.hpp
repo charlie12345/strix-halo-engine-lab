@@ -7,19 +7,35 @@ namespace qsa_flash {
 template <bool Packed>
 __device__ __forceinline__ void load_score_wmma_keys(std::uint16_t (&keys)[64][136],
     const void* pooled_keys, unsigned base, unsigned scored_blocks, unsigned tid) {
-    for (unsigned z = tid; z < 64U * kDim; z += 128U) {
-        const unsigned b = base + z / kDim, f = z % kDim;
-        std::uint16_t value = 0U;
-        if (b < scored_blocks) {
-            const auto at = static_cast<std::uint64_t>(b) * kDim + f;
-            if constexpr (Packed) value = static_cast<const std::uint16_t*>(pooled_keys)[at];
-            else value = static_cast<std::uint16_t>(__float_as_uint(static_cast<const float*>(pooled_keys)[at]) >> 16U);
+    if constexpr (Packed) {
+        // The 128-component pool rows and 136-component LDS rows have 16-byte aligned spans.
+        // Move eight BF16 words per lane load/store, including zeros for the last strip's tail.
+        constexpr unsigned span = sizeof(uint4) / sizeof(std::uint16_t);
+        static_assert(kDim % span == 0U && 136U % span == 0U);
+        const auto* source = static_cast<const std::uint16_t*>(pooled_keys);
+        for (unsigned z = tid * span; z < 64U * kDim; z += 128U * span) {
+            const unsigned b = base + z / kDim, f = z % kDim;
+            uint4 values{};
+            if (b < scored_blocks)
+                values = *reinterpret_cast<const uint4*>(source + static_cast<std::uint64_t>(b) * kDim + f);
+            *reinterpret_cast<uint4*>(&keys[z / kDim][f]) = values;
         }
-        keys[z / kDim][f] = value;
+    } else {
+        for (unsigned z = tid; z < 64U * kDim; z += 128U) {
+            const unsigned b = base + z / kDim, f = z % kDim;
+            std::uint16_t value = 0U;
+            if (b < scored_blocks) {
+                const auto at = static_cast<std::uint64_t>(b) * kDim + f;
+                value = static_cast<std::uint16_t>(__float_as_uint(static_cast<const float*>(pooled_keys)[at]) >> 16U);
+            }
+            keys[z / kDim][f] = value;
+        }
     }
 }
 
-template <unsigned Rows>
+// KUnroll bounds the live K16 fragments (the tall kernel's loop state needs the headroom);
+// the K16 panels are summed in the same ascending order for every KUnroll.
+template <unsigned Rows, unsigned KUnroll = kDim / 16U>
 __device__ __forceinline__ void score_wmma_panel(const QsaRowsScoreViews<Rows>& views,
     const std::uint16_t (&keys)[64][136], std::uint16_t (&query)[16][136],
     unsigned base, unsigned r0, float* maxima, unsigned maxima_stride, unsigned tid) {
@@ -44,7 +60,7 @@ __device__ __forceinline__ void score_wmma_panel(const QsaRowsScoreViews<Rows>& 
         }
         __syncthreads();
         f32x8 dot{};
-#pragma unroll
+#pragma unroll KUnroll
         for (unsigned k = 0U; k < kDim; k += 16U) {
             const auto a = fragment(&query[lane % 16U][k]);
             const auto b = fragment(&keys[wave * 16U + lane % 16U][k]);
@@ -134,7 +150,8 @@ __global__ __launch_bounds__(128) void index_score_wmma_tall_kernel(
             const auto& group = groups[first + g];
             if (base >= group.blocks) continue;
             for (unsigned r = 0U; r < Tile::group_rows; r += 16U)
-                score_wmma_panel(group.views, keys, query, base, r, group.maxima, group.maxima_stride, threadIdx.x);
+                score_wmma_panel<Tile::group_rows, Tile::k_unroll>(group.views, keys, query, base, r, group.maxima,
+                    group.maxima_stride, threadIdx.x);
         }
         __syncthreads(); // every wave has finished reading this key strip
     }

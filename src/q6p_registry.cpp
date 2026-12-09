@@ -113,6 +113,14 @@ std::uint64_t registered_count() noexcept {
     return r.tensors.size();
 }
 
+std::uint64_t q8_copy_count() noexcept {
+    auto& r = registry();
+    const std::shared_lock lock(r.mutex);
+    std::uint64_t n = 0;
+    for (const auto& entry : r.tensors) n += entry.second.kind != Kind::bf16 ? 1U : 0U;
+    return n;
+}
+
 namespace {
 std::atomic<bool> derived_admitted{false};
 unsigned char derived_identity[32]{};
@@ -403,7 +411,7 @@ namespace {
 struct Registry {
     std::shared_mutex mutex;
     std::unordered_map<const void*, std::shared_ptr<const Tensor>> tensors;
-    std::atomic<std::uint64_t> count{0}, hits{0};
+    std::atomic<std::uint64_t> count{0}, tiled_count{0}, hits{0};
 };
 Registry& registry() {
     static Registry instance;
@@ -417,6 +425,10 @@ void register_tensor(const void* original_address, const Tensor& tensor) {
     {
         const std::unique_lock lock(r.mutex);
         r.tensors[original_address].swap(snapshot);
+        const bool old_tiled = snapshot && rows_layout(snapshot->layout);
+        const bool new_tiled = rows_layout(tensor.layout);
+        if (new_tiled && !old_tiled) r.tiled_count.fetch_add(1U, std::memory_order_release);
+        if (old_tiled && !new_tiled) r.tiled_count.fetch_sub(1U, std::memory_order_release);
         r.count.store(r.tensors.size(), std::memory_order_release);
     } // Release retired backing outside the registry lock.
 }
@@ -427,6 +439,7 @@ void unregister_tensor(const void* original_address, const unsigned char* copy_a
     const auto it = r.tensors.find(original_address);
     if (it != r.tensors.end() && it->second->base == copy_address) {
         retired = std::move(it->second);
+        if (rows_layout(retired->layout)) r.tiled_count.fetch_sub(1U, std::memory_order_release);
         r.tensors.erase(it);
     }
     r.count.store(r.tensors.size(), std::memory_order_release);
@@ -446,7 +459,21 @@ std::shared_ptr<const Tensor> find_q4_g64(const void* original_address, std::uin
     if (tensor && tensor->rows == rows && tensor->cols == cols) return tensor;
     return nullptr;
 }
+std::shared_ptr<const Tensor> find_rows(const void* original_address) noexcept {
+    auto& r = registry();
+    if (!r.count.load(std::memory_order_acquire)) return nullptr;
+    const std::shared_lock lock(r.mutex);
+    const auto it = r.tensors.find(original_address);
+    if (it == r.tensors.end() || !rows_layout(it->second->layout)) return nullptr;
+    r.hits.fetch_add(1U, std::memory_order_relaxed);
+    return it->second;
+}
+bool rows_copy_current(const void* original_address, const unsigned char* copy_base) noexcept {
+    const auto t = find_rows(original_address);
+    return t && t->base == copy_base;
+}
 std::uint64_t count() noexcept { return registry().count.load(std::memory_order_acquire); }
+std::uint64_t tiled_count() noexcept { return registry().tiled_count.load(std::memory_order_acquire); }
 std::uint64_t hits() noexcept { return registry().hits.load(std::memory_order_relaxed); }
 
 namespace {
@@ -498,6 +525,17 @@ std::uint32_t tap_id(const void* original_address) noexcept {
     const auto it = t.ids.find(original_address);
     return it == t.ids.end() ? kNoTap : it->second;
 }
+unsigned tap_site_ids(const unsigned char* const* weights, const std::uint32_t* types, unsigned count,
+                      std::uint32_t* ids) noexcept {
+    auto& t = tap();
+    const std::lock_guard lock(t.mutex);
+    unsigned named = 0;
+    for (unsigned m = 0; m < count; ++m) {
+        const auto it = t.ids.find(weights[m]);
+        if (it != t.ids.end() && types[m] == 0U) ids[named++] = it->second;
+    }
+    return named;
+}
 void tap_append(std::span<const std::uint32_t> segment_ids, std::uint32_t width, const float* rows, std::uint32_t count) {
     auto& t = tap();
     const std::lock_guard lock(t.mutex);
@@ -518,9 +556,12 @@ void tap_append(std::span<const std::uint32_t> segment_ids, std::uint32_t width,
 bool single_row_copy(const void* original_address, std::uint32_t width, std::uint32_t outputs) noexcept {
     if (const auto* q6 = find(original_address); q6 && q6->kind == Kind::q6p32 && q6->rows == outputs && q6->cols == width)
         return true;
+    return iu4_single_row_copy(original_address, width, outputs);
+}
+bool iu4_single_row_copy(const void* original_address, std::uint32_t width, std::uint32_t outputs) noexcept {
     if (!iu4::count() || iu4::suspended() || iu4::tap_active()) return false;
     if (width % 64U != 0U || !core::iu4_rows::supports_groups(width / 64U)) return false;
-    const auto t = iu4::find(original_address);
+    const auto t = iu4::find_rows(original_address);
     return t && t->single_row && t->rows == outputs && t->cols == width;
 }
 

@@ -18,6 +18,8 @@ deployment's environment (pack paths), listed below.
 | serve `--dspark-max-inflight` | the requests that can hold their row plus a draft in one step (`serve::drafting_lanes`: 8 at 16 rows, 4 at 8) | `N`, or `0`: always draft | at 8 rows the incumbent cap of 4 (C1..C4 +19..+76 %) |
 | batch app `--draft-ranks` | 2 | `--draft-ranks 1` | |
 | `STRIX_DIST_USB4_EAGER` | 65536 (P17.3) | `=0` | R1 decode +2.8 %, R6 / batch equal |
+| `STRIX_XPORT_DECODE_EAGER` | on: the decode Channel's frames up to its capacity (cap 1 MiB) take the eager loop (agreed by both ranks; printed as `eager=on` in the `ds41 decode xport` line) | `=0` | batch tool, Q2 file without the dense overlay, strict ABAB 2 pairs, ids equal: N1 38.26 -> 37.96, N4 57.20 -> 56.84, N8 78.23 -> 77.69 ms/step |
+| `STRIX_DISPATCH_KEEPALIVE_US` | 40: a doorbell every 40 us on a private stream while a decode / verify step is in flight (printed as `ds41 dispatch keepalive: period=40us (default)` at load); the dispatch after a long kernel no longer waits 4.5-9 us | `=0` | batch tool, Q2 file without the dense overlay, ids equal on both ranks in every arm: off / 25 / 40 / 60 us, 2 rounds: N1 37.67 / 36.68 / 36.66 / 36.80, N8 76.81 / 76.22 / 75.86 / 76.27 ms/step |
 | `STRIX_DS41_LATE_HC_LAYERS` | `all` (P17.5): the attention site's hc mixes run during the o_b exchange (not with `STRIX_DS41_BATCH_PREFETCH`) | `=none` | R1 -0.2 ms, R6 -0.35 ms, batch (no prefetch) N=2/4/8 -1.5/-0.7/-0.6 ms/step; bitwise |
 | `STRIX_DS41_PREFILL_FINAL_KV` | `all` (P17.5): row-split prefill owners send the final ring / compressed entries (+ ratio-2 carry) instead of FP32 K/V and compressor inputs | `=none` | 8K prefill +1.8 % (714.9 -> 729.4 tok/s); prefill --reference bitwise, decode continuation identical |
 | `STRIX_DIST_STAGING` | `fused` (P17.4): the TP o_b product writes the pinned send buffer, the add reads the pinned receive buffer (host-path routes) | `=copy` | R1 -0.2..-0.4 ms/token, batch N=1..2 -0.25 ms/step, R6 / N=8 equal; bitwise in layouts 1 and 2bq |
@@ -174,9 +176,20 @@ prompts in one device prefill pass and verify up to 16 target rows in one
 forward. Each request still has an eight-row window limit. When the discovered
 DSpark asset is present, the scheduler budgets its proposals against those
 same target rows. Use `--no-dspark` to compare plain decode at the same width.
+The shared text route accepts up to 64 logical slots. When there are more slots
+than physical rows, the scheduler rotates through the ready lanes in bounded
+passes. The batch CLI uses the same physical limit when splitting a wide cohort.
+In that regime the position pool defaults to physical rows times context.
+The server reserves space for each prompt and generation budget. A request
+waits when its reservation fits the pool but no current free range can hold it.
+Use `--pool-positions 0` on the server or `--pool 0` on the batch CLI for dedicated
+slot storage. The server reports the resolved pool and row counts in
+`/v1/capabilities`.
+
 The native route is available through `--serve-route native` and is selected
-automatically for explicit native-only startup features such as vision, a KV
-pool or frame imports. Use the native route for HTTP state imports.
+automatically for explicit native-only startup features such as vision or frame
+imports. An explicit pool without a route selection keeps the native route at
+the incumbent slot widths. Use the native route for HTTP state imports.
 
 Serve also reports `session cache: off (OFF_REASON)` on stderr when sessions are
 not admitted, including a plain invocation. With the current empty qualification

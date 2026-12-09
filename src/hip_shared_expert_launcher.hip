@@ -11,7 +11,9 @@
 #include "strix/shared_expert_fused_policy.hpp"
 #include "core/row_layout.hpp"
 #include "core/ordered_reduce.hpp"
+#include "core/strided_ahead.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
+#include "core/hip_q8_c1_gemv.hpp"
 #include "strix/moe_q4k_a8_contract.hpp"
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
 #include "strix/moe/shared_down_narrow.hpp"
@@ -395,6 +397,29 @@ __global__ void scalar_projection_kernel(
     }
 }
 
+// The same sequential feature chain for a physical or virtual leaf. One CTA per row is latency bound, so each chunk
+// issues its loads before the first FMA and accumulates them in feature order (core/strided_ahead.hpp: the plain
+// loop's terms and order; hidden 2048 = one chunk of eight per leaf).
+using SharedGateChunks = core::ahead::StridedChunks<8U, kThreads>;
+__device__ __forceinline__ float shared_gate_leaf(const std::uint16_t* input, const void* scalar_weights,
+    std::uint32_t input_width, std::uint32_t leaf) {
+    float sum = 0.0F;
+    for (std::uint32_t first = leaf; first < input_width; first += SharedGateChunks::step) {
+        float activation[SharedGateChunks::count];
+        float weight[SharedGateChunks::count];
+#pragma unroll
+        for (std::uint32_t k = 0; k < SharedGateChunks::count; ++k) {
+            const auto feature = SharedGateChunks::loaded(first, k, input_width);
+            activation[k] = load_activation(&input[feature]);
+            weight[k] = load_weight<WeightKind::f32>(scalar_weights, input_width, 0, feature);
+        }
+#pragma unroll
+        for (std::uint32_t k = 0; k < SharedGateChunks::count; ++k)
+            if (SharedGateChunks::valid(first, k, input_width)) sum += activation[k] * weight[k];
+    }
+    return sum;
+}
+
 // The activation of window row blockIdx.y (gate[i] := silu(gate[i]) * up[i]).
 __device__ __forceinline__ float* rows_shared_activation_row(
     std::uint64_t workspace_base, std::uint64_t workspace_stride, std::uint32_t intermediate_size) {
@@ -419,9 +444,8 @@ __global__ void __launch_bounds__(kThreads) rows_shared_activation_scalar_kernel
     auto* workspace = rows_shared_activation_row(workspace_base, workspace_stride, intermediate_size);
     if (blockIdx.x != 0) return;
     const auto* input = reinterpret_cast<const std::uint16_t*>(input_base + blockIdx.y * input_stride);
-    float sum = 0.0F;
-    for (std::uint32_t feature = static_cast<std::uint32_t>(threadIdx.x); feature < input_width; feature += kThreads)
-        sum += load_activation(&input[feature]) * load_weight<WeightKind::f32>(scalar_weights, input_width, 0, feature);
+    // The leaf's sequential feature chain with its loads in flight (one CTA per row is latency bound).
+    const float sum = shared_gate_leaf(input, scalar_weights, input_width, static_cast<std::uint32_t>(threadIdx.x));
     // The scratch halving tree, levels 16..1 in wave 0 registers (same pairing and bits, 3 barriers instead of 9).
     const float dot = shared_gate_tree(scratch, sum, serial_order);
     if (threadIdx.x == 0) workspace[intermediate_size] = 1.0F / (1.0F + expf(-dot));
@@ -453,24 +477,16 @@ __global__ void __launch_bounds__(kThreads) rows_shared_activation_scalar_site_k
     }
     if (blockIdx.x != 0) return;
     const auto* input = reinterpret_cast<const std::uint16_t*>(site.input[blockIdx.y]);
-    float sum = 0.0F;
-    for (std::uint32_t feature = static_cast<std::uint32_t>(threadIdx.x); feature < input_width; feature += kThreads)
-        sum += load_activation(&input[feature]) * load_weight<WeightKind::f32>(scalar_weights, input_width, 0, feature);
+    // The leaf's sequential feature chain with its loads in flight (one CTA per row is latency bound).
+    const float sum = shared_gate_leaf(input, scalar_weights, input_width, static_cast<std::uint32_t>(threadIdx.x));
     // The scratch halving tree, levels 16..1 in wave 0 registers (same pairing and bits, 3 barriers instead of 9).
     const float dot = shared_gate_tree(scratch, sum, serial_order);
     if (threadIdx.x == 0) workspace[intermediate_size] = 1.0F / (1.0F + expf(-dot));
 }
 
-// The shared gate of one row: the scalar dot (thread-strided sums, the 256-leaf tree) and its sigmoid at
-// workspace[intermediate_size]. One body for the activation/scalar pre-kernel and the dot-only kernel of the paired route.
 __device__ __forceinline__ void shared_gate_dot(float* workspace, const std::uint16_t* input, const void* scalar_weights,
     std::uint32_t intermediate_size, std::uint32_t input_width, float* scratch, bool serial_order) {
-    float sum = 0.0F;
-    // Unrolled for loads in flight (one CTA per row is latency bound); the sum keeps its sequential feature order.
-#pragma unroll 10
-    for (std::uint32_t feature = static_cast<std::uint32_t>(threadIdx.x); feature < input_width; feature += kThreads)
-        sum += load_activation(&input[feature]) * load_weight<WeightKind::f32>(scalar_weights, input_width, 0, feature);
-    // The scratch halving tree, levels 16..1 in wave 0 registers (same pairing and bits, 3 barriers instead of 9).
+    const float sum = shared_gate_leaf(input, scalar_weights, input_width, threadIdx.x);
     const float dot = shared_gate_tree(scratch, sum, serial_order);
     if (threadIdx.x == 0) workspace[intermediate_size] = 1.0F / (1.0F + expf(-dot));
 }
@@ -482,6 +498,36 @@ __global__ void __launch_bounds__(kThreads) rows_shared_gate_dot_kernel(std::uin
     shared_gate_dot(reinterpret_cast<float*>(workspace_base + blockIdx.y * workspace_stride),
         reinterpret_cast<const std::uint16_t*>(input_base + blockIdx.y * input_stride), scalar_weights, intermediate_size,
         input_width, scratch, serial_order);
+}
+
+// One wave owns one row. Registers pair the virtual leaves at distances
+// 128, 64 and 32. The shared ordered reduction then runs levels 16..1.
+constexpr unsigned kSharedGateRowsPerBlock = 4U;
+__global__ void __launch_bounds__(32U * kSharedGateRowsPerBlock) rows_shared_gate_wave_kernel(
+    std::uint64_t workspace_base, std::uint64_t workspace_stride, std::uint64_t input_base,
+    std::uint64_t input_stride, const void* scalar_weights, std::uint32_t intermediate_size,
+    std::uint32_t input_width, std::uint32_t rows) {
+    using namespace core::ordered_reduce;
+    static_assert(kThreads == 256U);
+    const unsigned row = blockIdx.x * kSharedGateRowsPerBlock + threadIdx.x / 32U;
+    if (row >= rows) return;
+    const unsigned lane = threadIdx.x % 32U;
+    const auto* input = reinterpret_cast<const std::uint16_t*>(input_base + row * input_stride);
+    float partial[kThreads / 32U];
+#pragma unroll
+    for (unsigned group = 0; group < kThreads / 32U; ++group)
+        partial[group] = shared_gate_leaf(input, scalar_weights, input_width, lane + group * 32U);
+#pragma unroll
+    for (unsigned distance = kThreads / 64U; distance; distance /= 2U) {
+#pragma unroll
+        for (unsigned group = 0; group < distance; ++group)
+            partial[group] = add<AddOrder::upper_src0>(partial[group], partial[group + distance]);
+    }
+    const float dot = wave0_levels<AddOrder::upper_src0>(partial[0]);
+    if (lane == 0U) {
+        auto* workspace = reinterpret_cast<float*>(workspace_base + row * workspace_stride);
+        workspace[intermediate_size] = 1.0F / (1.0F + expf(-dot));
+    }
 }
 
 // Opt-in producer for the tiled prefix (every row it covers feeds the kPre down from FP16): FP16 activation plus the
@@ -559,10 +605,26 @@ __device__ __forceinline__ float shared_q8_legacy_tree_add(float lower, float up
     return result;
 }
 
-template<typename Input,bool Prefetch>
+// HoistChunks=N (N>0, Prefetch only, caller guarantees width==256*N): all N chunks'
+// activation/code/scale loads are issued before the first FMA, so one DRAM round trip
+// covers the row instead of one per chunk. Per-partial FMA order (chunk 0..N-1, same
+// expression load*(scale*code)) and the reduction tree are unchanged: bitwise identical.
+template<typename Input,bool Prefetch,unsigned HoistChunks=0U>
 __device__ __forceinline__ float shared_q8_virtual256_dot(const Input* input,const void* weights,std::uint32_t width,std::uint32_t row){
     const unsigned lane=threadIdx.x&31U;float partial[8]{};
     const auto* blocks=static_cast<const Q8Block*>(weights)+static_cast<std::uint64_t>(row)*(width/32U);
+    if constexpr(Prefetch&&HoistChunks>0U){
+        Input values[HoistChunks][8];std::int8_t codes[HoistChunks][8];float scale[HoistChunks];
+#pragma unroll
+        for(unsigned c=0;c<HoistChunks;++c){const auto feature=static_cast<std::uint32_t>(c*256U+8U*lane);const auto& block=blocks[feature/32U];
+#pragma unroll
+            for(unsigned local=0;local<8;++local){values[c][local]=input[feature+local];codes[c][local]=block.values[feature%32U+local];}
+            scale[c]=__half2float(block.scale);}
+#pragma unroll
+        for(unsigned c=0;c<HoistChunks;++c)
+#pragma unroll
+            for(unsigned local=0;local<8;++local)partial[local]+=load_activation(&values[c][local])*(scale[c]*static_cast<float>(codes[c][local]));
+    }else{
     for(std::uint64_t chunk=0;chunk<width;chunk+=256U){
         if constexpr(Prefetch){const auto base=chunk+8U*lane;if(base<width){const auto feature=static_cast<std::uint32_t>(base);const auto& block=blocks[feature/32U];Input values[8];std::int8_t codes[8];
 #pragma unroll
@@ -574,6 +636,7 @@ __device__ __forceinline__ float shared_q8_virtual256_dot(const Input* input,con
 #pragma unroll
             for(unsigned local=0;local<8;++local){const auto feature=chunk+8U*lane+local;if(feature<width)partial[local]+=load_activation(&input[feature])*load_weight<WeightKind::q8_0>(weights,width,row,static_cast<std::uint32_t>(feature));}
         }
+    }
     }
 #pragma unroll
     for(unsigned distance=16;distance>0;distance/=2){
@@ -594,22 +657,36 @@ __device__ __forceinline__ float shared_q8_virtual256_dot(const Input* input,con
 // the two separate launches (output=gate, output=gate+split=up) would write.
 // The branch is wave-uniform (one row per wave). Probe:
 // hip_shared_fused_gateup_identity_probe (old two-launch R8 vs fused/policy).
-template<typename Input,bool Prefetch,unsigned RowsPerBlock,bool SplitRows=false>
+template<typename Input,bool Prefetch,unsigned RowsPerBlock,bool SplitRows=false,unsigned HoistChunks=0U>
 __global__ void shared_q8_virtual_projection_kernel(const Input* input,const void* weights,std::uint32_t width,std::uint32_t outputs,float* output,const void* weights_hi=nullptr,std::uint32_t split=0U){
     const auto row=static_cast<std::uint32_t>(blockIdx.x)*RowsPerBlock+threadIdx.x/32U;if(row>=outputs)return;
     const void* row_weights=weights;std::uint32_t weight_row=row;
     if constexpr(SplitRows){if(row>=split){row_weights=weights_hi;weight_row=row-split;}}else{(void)weights_hi;(void)split;}
-    const float sum=shared_q8_virtual256_dot<Input,Prefetch>(input,row_weights,width,weight_row);if((threadIdx.x&31U)==0)output[row]=sum;
+    const float sum=shared_q8_virtual256_dot<Input,Prefetch,HoistChunks>(input,row_weights,width,weight_row);if((threadIdx.x&31U)==0)output[row]=sum;
 }
-template<typename Output,bool Prefetch,unsigned RowsPerBlock>
+template<typename Output,bool Prefetch,unsigned RowsPerBlock,bool Paired=false,bool SplitOne=false,unsigned HoistChunks=0U>
 __global__ void shared_q8_virtual_down_kernel(const float* input,const float* shared_gate,const void* weights,std::uint32_t width,std::uint32_t outputs,Output* output){
-    const auto row=static_cast<std::uint32_t>(blockIdx.x)*RowsPerBlock+threadIdx.x/32U;if(row>=outputs)return;
-    const float sum=shared_q8_virtual256_dot<float,Prefetch>(input,weights,width,row);if((threadIdx.x&31U)==0){
+    const auto store = [=](unsigned row, float sum) {
         // Match the legacy emitted multiply: gate src0, reduction src1.
         // Both operands may be NaNs, so commuting them can change payload bits.
         float gated;
         asm volatile("v_mul_f32 %0, %1, %2" : "=v"(gated) : "v"(*shared_gate), "v"(sum));
         store_activation(&output[row],gated);
+    };
+    if constexpr (Paired || SplitOne) {
+        namespace c1 = core::q8_c1;
+        const auto decode = [](const float* value) { return load_activation(value); };
+        const auto add = [](float lower, float upper) { return shared_q8_legacy_tree_add(lower, upper); };
+        if constexpr (SplitOne) {
+            static_assert(Prefetch && RowsPerBlock == c1::split_waves && !Paired);
+            c1::split_one(input, weights, width, decode, add, store);
+        } else {
+            c1::paired_rows<RowsPerBlock>(input, weights, width, outputs, decode, add, store);
+        }
+    } else {
+        const auto row=static_cast<std::uint32_t>(blockIdx.x)*RowsPerBlock+threadIdx.x/32U;if(row>=outputs)return;
+        const float sum=shared_q8_virtual256_dot<float,Prefetch,HoistChunks>(input,weights,width,row);
+        if((threadIdx.x&31U)==0) store(row, sum);
     }
 }
 
@@ -796,27 +873,60 @@ bool shared_q6_r1_down(const float* input, const float* gate, const void* weight
 // STRIX_SHARED_FUSED_GATEUP=0 restores the two R=8 gate/up launches and R=8 down.
 bool shared_fused_gate_up_enabled(){static const bool on=env_flag_default_on("STRIX_SHARED_FUSED_GATEUP");return on;}
 
-template<typename Input,bool SplitRows>
-void launch_virtual_projection_rows(std::uint32_t rows,const Input* input,const void* weights,std::uint32_t width,std::uint32_t outputs,float* output,const void* weights_hi,std::uint32_t split,hipStream_t stream){
+// STRIX_SHARED_Q8_HOIST=0 restores the per-chunk loop (loads inside the chunk loop).
+// Default ON: K=512/2048 rows issue all chunk loads before the first FMA (bitwise identical).
+bool shared_q8_hoist_enabled(){static const bool on=strix::envcfg::flag("STRIX_SHARED_Q8_HOIST",true);return on;}
+template<typename Input,bool SplitRows,unsigned H>
+void launch_virtual_projection_rows_h(std::uint32_t rows,const Input* input,const void* weights,std::uint32_t width,std::uint32_t outputs,float* output,const void* weights_hi,std::uint32_t split,hipStream_t stream){
     const dim3 grid(shared_expert_fused::blocks_for(outputs,rows));
     switch(rows){
-    case 8U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_projection_kernel<Input,true,8,SplitRows>),grid,dim3(256),0,stream,input,weights,width,outputs,output,weights_hi,split); break;
-    case 4U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_projection_kernel<Input,true,4,SplitRows>),grid,dim3(128),0,stream,input,weights,width,outputs,output,weights_hi,split); break;
-    case 2U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_projection_kernel<Input,true,2,SplitRows>),grid,dim3(64),0,stream,input,weights,width,outputs,output,weights_hi,split); break;
+    case 8U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_projection_kernel<Input,true,8,SplitRows,H>),grid,dim3(256),0,stream,input,weights,width,outputs,output,weights_hi,split); break;
+    case 4U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_projection_kernel<Input,true,4,SplitRows,H>),grid,dim3(128),0,stream,input,weights,width,outputs,output,weights_hi,split); break;
+    case 2U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_projection_kernel<Input,true,2,SplitRows,H>),grid,dim3(64),0,stream,input,weights,width,outputs,output,weights_hi,split); break;
     default: throw std::logic_error("shared fused projection rows invalid");
     }
     check_hip(hipGetLastError(),"HIP shared fused gate/up launch");
 }
-template<typename Output>
-void launch_virtual_down_rows(std::uint32_t rows,const float* input,const float* gate,const void* weights,std::uint32_t width,std::uint32_t outputs,Output* output,hipStream_t stream){
+template<typename Output,unsigned H>
+void launch_virtual_down_rows_h(std::uint32_t rows,const float* input,const float* gate,const void* weights,std::uint32_t width,std::uint32_t outputs,Output* output,hipStream_t stream){
     const dim3 grid(shared_expert_fused::blocks_for(outputs,rows));
     switch(rows){
-    case 8U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Output,true,8>),grid,dim3(256),0,stream,input,gate,weights,width,outputs,output); break;
-    case 4U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Output,true,4>),grid,dim3(128),0,stream,input,gate,weights,width,outputs,output); break;
-    case 2U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Output,true,2>),grid,dim3(64),0,stream,input,gate,weights,width,outputs,output); break;
+    case 8U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Output,true,8,false,false,H>),grid,dim3(256),0,stream,input,gate,weights,width,outputs,output); break;
+    case 4U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Output,true,4,false,false,H>),grid,dim3(128),0,stream,input,gate,weights,width,outputs,output); break;
+    case 2U: STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Output,true,2,false,false,H>),grid,dim3(64),0,stream,input,gate,weights,width,outputs,output); break;
     default: throw std::logic_error("shared down rows invalid");
     }
     check_hip(hipGetLastError(),"HIP shared prefetch down launch");
+}
+template<typename Input,bool SplitRows>
+void launch_virtual_projection_rows(std::uint32_t rows,const Input* input,const void* weights,std::uint32_t width,std::uint32_t outputs,float* output,const void* weights_hi,std::uint32_t split,hipStream_t stream){
+    if(shared_q8_hoist_enabled()){
+        if(width==2048U){launch_virtual_projection_rows_h<Input,SplitRows,8U>(rows,input,weights,width,outputs,output,weights_hi,split,stream);return;}
+        if(width==512U){launch_virtual_projection_rows_h<Input,SplitRows,2U>(rows,input,weights,width,outputs,output,weights_hi,split,stream);return;}
+    }
+    launch_virtual_projection_rows_h<Input,SplitRows,0U>(rows,input,weights,width,outputs,output,weights_hi,split,stream);
+}
+template<typename Output>
+void launch_virtual_down_rows(std::uint32_t rows,const float* input,const float* gate,const void* weights,std::uint32_t width,std::uint32_t outputs,Output* output,hipStream_t stream,bool allow_candidate=true){
+    namespace c1 = core::q8_c1;
+    if (allow_candidate && c1::shared_down_enabled() && c1::wide_rows(width, reinterpret_cast<std::uintptr_t>(weights)) &&
+        reinterpret_cast<std::uintptr_t>(input) % 16U == 0U) {
+        constexpr unsigned waves = 4U;
+        if (outputs == 1U) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Output,true,c1::split_waves,false,true>),
+                dim3(1U),dim3(c1::lanes*c1::split_waves),0,stream,input,gate,weights,width,outputs,output);
+        } else {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Output,true,waves,true>),
+                dim3(c1::blocks_for(outputs,waves*c1::rows_per_wave)),dim3(c1::lanes*waves),0,stream,input,gate,weights,width,outputs,output);
+        }
+        check_hip(hipGetLastError(),"HIP shared C1 Q8 down launch");
+        return;
+    }
+    if(shared_q8_hoist_enabled()){
+        if(width==512U){launch_virtual_down_rows_h<Output,2U>(rows,input,gate,weights,width,outputs,output,stream);return;}
+        if(width==2048U){launch_virtual_down_rows_h<Output,8U>(rows,input,gate,weights,width,outputs,output,stream);return;}
+    }
+    launch_virtual_down_rows_h<Output,0U>(rows,input,gate,weights,width,outputs,output,stream);
 }
 
 template <typename Input>
@@ -1242,7 +1352,7 @@ void shared_projection_probe_typed(HipSharedQ8WeightProjectionRole role,HipShare
     }else{const auto* in=reinterpret_cast<const float*>(input.address);auto* out=reinterpret_cast<Storage*>(output.address);
         if(mode==HipSharedQ8WeightProjectionMode::legacy256)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_projection_kernel<Storage,WeightKind::q8_0>),dim3(outputs),dim3(256),0,stream,in,g,w,width,outputs,out,nullptr);
         else if(mode==HipSharedQ8WeightProjectionMode::virtual256)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Storage,false,1>),dim3(outputs),dim3(32),0,stream,in,g,w,width,outputs,out);
-        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(shared_q8_virtual_down_kernel<Storage,true,8>),dim3(outputs/8U+(outputs%8U!=0U)),dim3(256),0,stream,in,g,w,width,outputs,out);
+        else launch_virtual_down_rows<Storage>(8U,in,g,w,width,outputs,out,stream);
     }
 }
 }
@@ -1997,28 +2107,6 @@ void shared_expert_known_window_r2_preflight(std::span<const ExecutionDispatchCo
     (void)known_shared_r2_views(rows, config);
     require_known_shared_a8(2U, config);
 }
-void shared_expert_known_window_r2_launch(std::span<const ExecutionDispatchContext, 2> rows,
-    const HipSharedExpertLauncherConfig& config) {
-    const auto views = known_shared_r2_views(rows, config);
-    const auto* scope = current_hip_launch_context();
-    if (!scope || scope->graph_capture || !scope->stream || scope->stream == hipStreamLegacy ||
-        scope->stream == hipStreamPerThread)
-        throw std::invalid_argument("known-window shared R2 requires explicit eager owned stream");
-    hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
-    check_hip(hipStreamIsCapturing(scope->stream, &capture), "known-window shared R2 capture query");
-    if (capture != hipStreamCaptureStatusNone)
-        throw std::invalid_argument("known-window shared R2 cannot run during capture");
-    check_hip(hipPeekAtLastError(), "known-window shared R2 stale launch error");
-    require_known_shared_a8(2U, config);
-    known_shared_engine_projection<2U>(false, views, scope->stream, config);
-    // Both rows' activation and F32 scalar gate in one launch, the per-row kernels' arithmetic.
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, rows_shared_activation_scalar_kernel, dim3((config.intermediate_size + kThreads - 1U) / kThreads, 2U),
-        dim3(kThreads), 0, scope->stream, views.workspace.address, views.shape.workspace_stride_bytes, views.input.address,
-        views.shape.input_stride_bytes, reinterpret_cast<const void*>(views.weights.shared_gate_f32.address),
-        config.intermediate_size, config.hidden_size, shared_gate_serial_order());
-    check_hip(hipGetLastError(), "known-window shared R2 activation/scalar launch");
-    known_shared_engine_projection<2U>(true, views, scope->stream, config);
-}
 
 namespace {
 KnownSharedR2Views known_shared_rows_views(std::span<const ExecutionDispatchContext> rows,
@@ -2120,6 +2208,10 @@ hipStream_t known_shared_rows_stream() {
 // STRIX_ROUTER_SHARED_GATE: every row's gate record written by the router rows step right before this
 // step, on this row's input and behind route_stream (the shared rows' own stream, or the owner stream
 // their detach fork follows). All rows or none: the activation launch serves the whole window.
+bool known_shared_r2_router_gate_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_MOE_SHARED_R2_ROUTER_GATE", false);
+    return enabled;
+}
 bool known_shared_routed_gates(std::span<const ExecutionDispatchContext> rows, const KnownSharedR2Views& views,
     const void* route_stream, std::array<const float*, 8>& gates) {
     if (!route_stream || rows.size() > gates.size()) return false;
@@ -2153,11 +2245,69 @@ namespace {
 // the tiles must continue the tile's own row strides, so the T rows are one strided view. The
 // Q8 projections run 64 (then 32/16/8) rows per launch with the R1-exact wide q8_rows sites and
 // the activation/scalar kernel covers all T rows.
+// A compiled prefill step has one tensor owner and one row pitch. The first
+// tile admits the kernel and tensor binding. Check each remaining physical
+// row without re-resolving and validating those same immutable weights.
+bool shared_prefill_uniform_owner(std::span<const ExecutionDispatchContext> rows,
+    const HipSharedExpertLauncherConfig& config, const KnownSharedR2Views& views) {
+    const auto& first = rows.front();
+    const auto& shape = views.shape;
+    const auto pitch = shape.input_stride_bytes;
+    if (!pitch || pitch != shape.output_stride_bytes || pitch != shape.workspace_stride_bytes ||
+        first.position > UINT64_MAX - (rows.size() - 1U)) return false;
+    const auto addresses = [](const ExecutionDispatchContext& row) {
+        return std::array{resolve_dispatch_read(row, 0), resolve_dispatch_write(row, 0),
+            resolve_dispatch_temporary(row, 0)};
+    };
+    const auto bases = addresses(first);
+    // At a common pitch, these periodic ranges must be disjoint even across
+    // tile boundaries. The shorter tile checker remains available otherwise.
+    for (std::size_t i = 0; i < bases.size(); ++i) {
+        if (bases[i].bytes > pitch) return false;
+        for (std::size_t j = 0; j < i; ++j) {
+            const auto left = bases[i].address % pitch, right = bases[j].address % pitch;
+            const auto distance = left >= right ? left - right : pitch - (right - left);
+            if (distance < bases[j].bytes || bases[i].bytes > pitch - distance) return false;
+        }
+    }
+    const auto& memory = *first.resources->scratch;
+    const KnownSharedSpan scratch{memory.arena_base, memory.arena_bytes};
+    const auto tensors = identify_tensors(first, resolve_dispatch_tensor_access(first, 0), config);
+    for (const auto* weight : {tensors.gate.runtime, tensors.up.runtime, tensors.down.runtime, tensors.shared_gate.runtime})
+        if (known_shared_overlap(scratch, {weight->address, weight->bytes})) return false;
+    if (rows.size() - 1U > memory.arena_bytes / pitch) return false;
+    const auto matches_io = [](std::span<const ExecutionBufferUse> first_io, std::span<const ExecutionBufferUse> io) {
+        return io.size() == 1U && io.front() == first_io.front();
+    };
+    // Include the first tile to establish equal row extents throughout the
+    // whole run before applying the periodic disjointness argument.
+    for (std::size_t r = 1U; r < rows.size(); ++r) {
+        const auto& row = rows[r];
+        if (row.resources != first.resources || row.memory != first.memory ||
+            row.session_state_layout != first.session_state_layout || row.session_state_memory != first.session_state_memory ||
+            row.execution_identity != first.execution_identity || row.step_id != first.step_id || row.op != first.op ||
+            row.layer != first.layer || row.kernel_id != first.kernel_id || row.position != first.position + r ||
+            row.reads_state != first.reads_state || row.writes_state != first.writes_state ||
+            row.prepared_tensor_views || row.prepared_arena_views || row.logical_rows != 1U || row.request_concurrency != 1U ||
+            !matches_io(first.reads, row.reads) || !matches_io(first.writes, row.writes) ||
+            !matches_io(first.temporaries, row.temporaries)) return false;
+        const auto actual = addresses(row);
+        const auto offset = r * pitch;
+        for (std::size_t i = 0; i < bases.size(); ++i) {
+            if (actual[i].address < bases[i].address || actual[i].address - bases[i].address != offset ||
+                actual[i].bytes != bases[i].bytes || actual[i].allocation_generation != memory.allocation_generation)
+                return false;
+        }
+    }
+    return true;
+}
+
 KnownSharedR2Views known_shared_prefill_views(std::span<const ExecutionDispatchContext> rows,
     const HipSharedExpertLauncherConfig& config) {
     if (rows.size() < 16U || rows.size() % 8U || rows.size() > 65535U)
         throw std::invalid_argument("known shared prefill rows require 8-row tiles");
     auto views = known_shared_rows_views(rows.first(8U), config);
+    if (shared_prefill_uniform_owner(rows, config, views)) return views;
     const auto& s = views.shape;
     for (std::size_t t = 1; t < rows.size() / 8U; ++t) {
         const auto tile = known_shared_rows_views(rows.subspan(t * 8U, 8U), config);
@@ -2254,7 +2404,7 @@ bool known_shared_prefill_enqueue(std::span<const ExecutionDispatchContext> rows
     // Paired gate|up (core/glu_pair.hpp): with the FP16 preimage admitted and the tiled gate|up admitted for the same rows,
     // the gate|up epilogue writes the preimage itself (same SiLU, RNE cast and overflow count as the pre-kernel) and the
     // activation pass shrinks to the scalar gate's dot. STRIX_QPF2K_GLU_PAIR: 0 = pre-kernel, 1 = paired (default form
-    // rule), 2 = paired on form 0. Any failed check keeps the pre-kernel route.
+    // rule), 2 = paired on form 0, 3 = paired with one wave per scalar gate. Failed checks keep the pre-kernel route.
     static const int glu_pair_env = strix::envcfg::integer("STRIX_QPF2K_GLU_PAIR", 1);
     const int glu_pair = glu_pair_override < 0 ? glu_pair_env : glu_pair_override;
     const auto fill_pair = [&](auto& site) {
@@ -2264,8 +2414,9 @@ bool known_shared_prefill_enqueue(std::span<const ExecutionDispatchContext> rows
         site.input0 = reinterpret_cast<const unsigned char*>(views.input.address); site.input_stride = s.input_stride_bytes;
         site.a16 = pre_image; site.overflow = pre_overflow; site.injected = injected_gate_up;
     };
+    const bool paired_requested = glu_pair >= 1 && glu_pair <= 3;
     bool paired = false;
-    if (pre_image && (glu_pair == 1 || glu_pair == 2) && q8_rows::tiled::site_enabled(16U) && tiled_rows >= q8_rows::tiled::min_rows(16U)) {
+    if (pre_image && paired_requested && q8_rows::tiled::site_enabled(16U) && tiled_rows >= q8_rows::tiled::min_rows(16U)) {
         SharedGluPairTiledSite<> site{};
         fill_pair(site);
         paired = q8_rows::tiled::supported(site, pre_rows);
@@ -2275,7 +2426,7 @@ bool known_shared_prefill_enqueue(std::span<const ExecutionDispatchContext> rows
             : SharedPreProducer::complete_activation;
         if (paired) route->fallback = SharedPreFallback::none;
         else if (pre_image) {
-            if (glu_pair != 1 && glu_pair != 2) route->fallback = SharedPreFallback::pair_disabled;
+            if (!paired_requested) route->fallback = SharedPreFallback::pair_disabled;
             else if (!q8_rows::tiled::site_enabled(16U)) route->fallback = SharedPreFallback::pair_site_disabled;
             else if (tiled_rows < q8_rows::tiled::min_rows(16U)) route->fallback = SharedPreFallback::pair_short_rows;
             else route->fallback = SharedPreFallback::pair_unsupported;
@@ -2351,9 +2502,20 @@ bool known_shared_prefill_enqueue(std::span<const ExecutionDispatchContext> rows
     if (paired) {
         // The shared gate's dot first (it reads only the input): the paired gate|up then writes the FP16 preimage just
         // before its down reads it, still MALL-resident (a dot between them evicts it: down +6 % measured).
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, rows_shared_gate_dot_kernel, dim3(1U, pre_rows), dim3(kThreads), 0, stream, views.workspace.address,
-            s.workspace_stride_bytes, views.input.address, s.input_stride_bytes,
-            reinterpret_cast<const void*>(views.weights.shared_gate_f32.address), config.intermediate_size, config.hidden_size, shared_gate_serial_order());
+        const auto* weights = reinterpret_cast<const void*>(views.weights.shared_gate_f32.address);
+        const bool serial_order = shared_gate_serial_order();
+        const bool wave_gate = glu_pair == 3 && serial_order;
+        if (route) route->wave_gate = wave_gate;
+        if (wave_gate) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, rows_shared_gate_wave_kernel,
+                dim3((pre_rows + kSharedGateRowsPerBlock - 1U) / kSharedGateRowsPerBlock),
+                dim3(32U * kSharedGateRowsPerBlock), 0, stream, views.workspace.address, s.workspace_stride_bytes,
+                views.input.address, s.input_stride_bytes, weights, config.intermediate_size, config.hidden_size, pre_rows);
+        } else {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, rows_shared_gate_dot_kernel, dim3(1U, pre_rows), dim3(kThreads), 0, stream,
+                views.workspace.address, s.workspace_stride_bytes, views.input.address, s.input_stride_bytes,
+                weights, config.intermediate_size, config.hidden_size, serial_order);
+        }
         check_hip(hipGetLastError(), "known shared prefill shared gate dot launch");
     }
     each_width(false);
@@ -2512,23 +2674,36 @@ void shared_expert_known_window_rows_launch_detached(std::span<const ExecutionDi
     views.workspace.address = workspace;
     check_hip(hipPeekAtLastError(), "detached known-window shared rows stale launch error");
     // The first kernel follows a cross-stream wait, so it keeps its barrier.
-    if (rows.size() == 2U) {
-        known_shared_engine_projection<2U>(false, views, stream, config, false);
-        const auto blocks = (config.intermediate_size + kThreads - 1U) / kThreads;
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, rows_shared_activation_scalar_kernel, dim3(blocks, 2U), dim3(kThreads), 0, stream,
-            views.workspace.address, views.shape.workspace_stride_bytes, views.input.address, views.shape.input_stride_bytes,
-            reinterpret_cast<const void*>(views.weights.shared_gate_f32.address), config.intermediate_size, config.hidden_size, shared_gate_serial_order());
-        check_hip(hipGetLastError(), "detached known-window shared R2 activation/scalar launch");
-        known_shared_engine_projection<2U>(true, views, stream, config);
-    } else {
-        // The router ran on the owner's stream before the detach fork event this stream waits on. The slots
-        // follow the route weights, rewritten only by the next layer's router, which runs after the join.
-        const auto* scope = current_hip_launch_context();
-        std::array<const float*, 8> gates{};
-        const auto* routed = scope && known_shared_routed_gates(rows, views, scope->stream, gates) ? gates.data() : nullptr;
-        if (rows.size() == 4U) known_shared_rows_enqueue<4U>(views, stream, config, false, routed);
-        else known_shared_rows_enqueue<8U>(views, stream, config, false, routed);
-    }
+    // The router ran on the owner's stream before the detach fork event this stream waits on. The slots
+    // follow the route weights, rewritten only by the next layer's router, which runs after the join.
+    // R2 takes the R4 / R8 form (routed gates, else the activation/scalar launch).
+    const auto* scope = current_hip_launch_context();
+    std::array<const float*, 8> gates{};
+    const bool may_consume = rows.size() != 2U || known_shared_r2_router_gate_enabled();
+    const auto* routed = scope && may_consume && known_shared_routed_gates(rows, views, scope->stream, gates) ? gates.data() : nullptr;
+    if (rows.size() == 2U) known_shared_rows_enqueue<2U>(views, stream, config, false, routed);
+    else if (rows.size() == 4U) known_shared_rows_enqueue<4U>(views, stream, config, false, routed);
+    else known_shared_rows_enqueue<8U>(views, stream, config, false, routed);
+}
+void shared_expert_known_window_r2_launch(std::span<const ExecutionDispatchContext, 2> rows,
+    const HipSharedExpertLauncherConfig& config) {
+    const auto views = known_shared_r2_views(rows, config);
+    const auto* scope = current_hip_launch_context();
+    if (!scope || scope->graph_capture || !scope->stream || scope->stream == hipStreamLegacy ||
+        scope->stream == hipStreamPerThread)
+        throw std::invalid_argument("known-window shared R2 requires explicit eager owned stream");
+    hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+    check_hip(hipStreamIsCapturing(scope->stream, &capture), "known-window shared R2 capture query");
+    if (capture != hipStreamCaptureStatusNone)
+        throw std::invalid_argument("known-window shared R2 cannot run during capture");
+    check_hip(hipPeekAtLastError(), "known-window shared R2 stale launch error");
+    require_known_shared_a8(2U, config);
+    // The R4 / R8 form: the router's gate records when every row has one (STRIX_ROUTER_SHARED_GATE), else the
+    // activation and F32 scalar gate in one launch, the per-row kernels' arithmetic.
+    std::array<const float*, 8> gates{};
+    const auto* routed = known_shared_r2_router_gate_enabled() &&
+        known_shared_routed_gates(rows, views, scope->stream, gates) ? gates.data() : nullptr;
+    known_shared_rows_enqueue<2U>(views, scope->stream, config, true, routed);
 }
 namespace {
 // Cohort: the projections of all segments' rows through per-row pointers (each row exactly as in its
@@ -2688,7 +2863,7 @@ void shared_expert_known_window_cohort_launch(std::span<const std::span<const Ex
     // More than 8 rows: dense A8, or the exact FP32 Q8 wide forms (every row bitwise its R1 = 1..8-row arithmetic,
     // tests/hip_q8_rows_projection_tests.hip) while no lossy copy read only by the 1..8-row forms is registered.
     if(total>8U && !config.dense_a8_projections && (config.dense_f16_prefill ||
-        !known_window_exact_wide_rows(q6p::registered_count() != 0U || q6p::iu4::count() != 0U || q6p::iu4::tap_active())))
+        !known_window_exact_wide_rows(q6p::q8_copy_count() != 0U || q6p::iu4::count() != 0U || q6p::iu4::tap_active())))
         throw std::invalid_argument("wide shared cohort requires dense A8 or exact Q8 wide rows");
     require_known_shared_a8(total, config);
     if (workspace) {
@@ -2998,7 +3173,7 @@ std::uint64_t shared_fused_gateup_identity_probe_typed(std::uint32_t hidden, std
     auto* new_dn = static_cast<Input*>(alloc(hidden * sizeof(Input)));
     launch_virtual_projection_rows<Input, false>(8U, dx, dg, hidden, intermediate, old_gu, nullptr, 0U, stream);
     launch_virtual_projection_rows<Input, false>(8U, dx, du, hidden, intermediate, old_gu + intermediate, nullptr, 0U, stream);
-    launch_virtual_down_rows<Input>(8U, da, dsg, dd, intermediate, hidden, old_dn, stream);
+    launch_virtual_down_rows<Input>(8U, da, dsg, dd, intermediate, hidden, old_dn, stream,false);
     const auto rows = 2U * intermediate;
     launch_virtual_projection_rows<Input, true>(shared_expert_fused::rows_per_block(rows), dx, dg, hidden, rows, new_gu, du, intermediate, stream);
     launch_virtual_down_rows<Input>(shared_expert_fused::rows_per_block(hidden), da, dsg, dd, intermediate, hidden, new_dn, stream);

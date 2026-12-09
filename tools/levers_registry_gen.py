@@ -40,8 +40,23 @@ NUMERICAL_TIERS = {"exact", "fast", "turbo"}
 
 # Site policies with explicit evidence in prose. A class describes the controlled route; it grants no admission.
 SITE_TIERS = {
+    # docs/engine/serving/serving.md: native EXACT R1 scratch is reused after completion.
+    "STRIX_MTP_SERIAL_SCRATCH_POOL": "exact",
+    # tests/hip_q8_rows_projection_tests.hip shared_down_short_k_fixture: the K=512 rows schedule equals the generic one.
+    "STRIX_Q8_ROWS_SHORT_K": "exact",
+    # C1 schedule candidates preserve the bound projection's reduction order.
+    "STRIX_Q8_C1_HEAD": "exact",
+    "STRIX_Q8_C1_HC": "exact",
+    "STRIX_Q8_C1_HC_ORDERED": "exact",
+    "STRIX_Q8_C1_HC_UP": "exact",
+    "STRIX_Q8_C1_SHARED_DOWN": "exact",
     # docs/engine/scheduling/multi-request-cohort.md: merged QSA part 2 is bitwise equal.
     "STRIX_COHORT_QSA2_MERGED": "exact",
+    # docs/engine/scheduling/joint-serving-windows.md: merged verify form keeps each session's window bytes.
+    "STRIX_COHORT_QSA2_VERIFY": "exact",
+    # docs/engine/scheduling/joint-serving-windows.md: the irregular QSA tile keeps each session's window bytes.
+    "STRIX_COHORT_QSA_IRREGULAR_TILE": "exact",
+    "STRIX_COHORT_EXACT_WEIGHT_REUSE": "exact",
     # docs/getting-started/engine-reference.md: GDN window columns retain identical outputs and state.
     "STRIX_GDN_ROW_SPAN_COLUMNS": "exact",
     # docs/decisions/decision-register.md X-007: bit-exact split-K normalized rows.
@@ -68,8 +83,13 @@ SITE_TIERS = {
     "STRIX_HCW_NORM16": "fast",
     "STRIX_QWEN_PAIR_NATIVE_TAIL": "fast",
     "STRIX_SERVE_KV_LOOKAHEAD_ROWS": "operational",
-    # docs/optimizations.md: explicit schedule on native HIP TURBO H32 packs.
+    # GLM pair schedule and MTP transfers apply to every admitted numerical profile.
+    "STRIX_GLM_MTP_PINNED_REPLY": "operational",
+    "STRIX_GLM_SERVE_G2_PRICE_SEED": "operational",
+    # docs/optimizations.md: default-on schedule on native HIP TURBO H32 packs (=0 off).
     "STRIX_MOE_H32_DECODE_STAGE": "turbo",
+    # docs/optimizations.md: the CUDA GQA batch requires the TURBO W8A8 row-band image.
+    "STRIX_CUDA_GQA_WIDE_PROJECTION_BATCH": "turbo",
     "STRIX_HC_LOADS_AHEAD": "exact",
     "STRIX_MOE_WAVE_AHEAD": "exact",
 }
@@ -134,8 +154,11 @@ def documented_where(root: Path) -> dict[str, str]:
     where: dict[str, str] = {}
     for entry in census.DOC_PATHS:
         path = root / entry
+        # Order by the case-sensitive path parts (the PurePosixPath order of the CI) on every host: a Windows Path
+        # compares case-insensitively and would name another first document for some switches.
         files = [path] if path.is_file() else sorted(
-            p for p in path.rglob("*") if p.suffix in census.DOC_EXT) if path.is_dir() else []
+            (p for p in path.rglob("*") if p.suffix in census.DOC_EXT),
+            key=lambda p: p.relative_to(root).parts) if path.is_dir() else []
         for file in files:
             rel = file.relative_to(root).as_posix()
             if rel.startswith("docs/levers/"):

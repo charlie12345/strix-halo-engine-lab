@@ -16,9 +16,11 @@
 #include "strix/cohort_step_plan.hpp"
 #include "strix/spec/mtp/hip_mtp_greedy_runtime.hpp"
 #include "strix/spec/mtp/hip_mtp_window_verifier.hpp"
+#include "strix/serve/cohort_budget_tail.hpp"
 #include "strix/serve/cohort_regimes.hpp"
 #include "strix/known_window_cohort.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
+#include "strix/profiles/qwen.hpp"
 #include "strix/spec/draft/adaptive_draft.hpp"
 #include "strix/serve/packed_slot_cohort.hpp"
 
@@ -75,22 +77,33 @@ public:
         return rows;
     }
 
-    [[nodiscard]] static std::string_view regime_mode(const Options& options, std::string_view model_name) {
-        if (options.baseline || model_name != model_data::qwen4_35b_a3b::name ||
-            options.product_profile.profile == profile::Name::quality) return "off";
-        const char* value = strix::envcfg::text("STRIX_SERVE_COHORT_REGIMES");
-        return value ? value : "auto";
+    struct VerifyPolicy {
+        bool wide_verify = false;
+        bool incumbent_trial = false;
+        bool speculation_floor = false;  // serve::CohortConfig::speculation_floor (qwen::profile::served_speculation_floor)
+        std::string_view mode = "off";
+        serve::CohortRegimes regimes;
+    };
+
+    [[nodiscard]] static VerifyPolicy resolve_verify_policy(const Options& options, std::string_view model_name) {
+        const bool qwen4 = model_name == model_data::qwen4_35b_a3b::name;
+        const auto tier = options.product_profile.profile;
+        const char* setting = strix::envcfg::text("STRIX_SERVE_COHORT_REGIMES");
+        VerifyPolicy out;
+        out.wide_verify = !options.baseline && strix::envcfg::flag("STRIX_SERVE_WIDE_VERIFY", false);
+        out.speculation_floor = ::strix::qwen::profile::served_speculation_floor(
+            qwen4 && model_data::qwen4_35b_a3b::drafter::policy::served_speculation_floor, options.baseline, tier);
+        out.incumbent_trial = qwen4 && setting && std::string_view(setting) == "off";
+        if (options.baseline || !qwen4 || tier == profile::Name::quality) return out;
+        out.mode = setting ? setting : "auto";
+        const char* costs = out.mode == "auto" ? strix::envcfg::text("STRIX_SERVE_COHORT_REGIME_COSTS") : nullptr;
+        out.regimes = serve::CohortRegimes::resolve(setting ? std::string_view(setting) : std::string_view{},
+                                                  costs ? costs : "", tier);
+        return out;
     }
 
-    [[nodiscard]] static serve::CohortRegimes resolve_regimes(const Options& options, std::string_view model_name) {
-        const auto mode = regime_mode(options, model_name);
-        const char* costs = mode == "auto" ? strix::envcfg::text("STRIX_SERVE_COHORT_REGIME_COSTS") : nullptr;
-        const auto input = strix::envcfg::text("STRIX_SERVE_COHORT_REGIMES") ? mode
-            : mode == "auto" ? std::string_view{} : mode;
-        return serve::CohortRegimes::resolve(input, costs ? costs : "", options.product_profile.profile);
-    }
-
-    [[nodiscard]] serve::CohortConfig cohort_config(bool drafts, bool lane_spec) const {
+    // Binds the lane-prompt pieces (bind_prompt_pieces) too: call it after set_phase_program.
+    [[nodiscard]] serve::CohortConfig cohort_config(bool drafts, bool lane_spec) {
         serve::CohortConfig config;
         config.context_draft = false;
         config.max_draft = drafts ? kOwnerRows - 1U : 0U;
@@ -100,7 +113,29 @@ public:
         config.prompt_slice = max_positions_;
         config.prompt_share = 0;
         config.trace_steps = trace();
+        bind_prompt_pieces(config);
         return config;
+    }
+    // Shared chunked prefill (serve::bind_mixed_service): beside decoding lanes a prompt is handed in pieces of one
+    // prompt tile T (prompt share 0: one decode round per piece) and the lane's prompt advances unit by unit as they
+    // arrive (prefill_request). Whole prompts when no lane decodes. Off: STRIX_SERVE_PROMPT_PIECES=0, a co-forward
+    // phase program (its prompt rides the verify step as one lone tiled run), no tiled prompt, or a context <= T.
+    void bind_prompt_pieces(serve::CohortConfig& config) {
+        const auto tile = runner_.tile_rows();
+        const char* reason = phase_.enabled ? "co-forward" : tile == 0U ? "no-tiled-prompt" : nullptr;
+        pieces_ = false;
+        if (reason == nullptr) {
+            serve::bind_mixed_service(config, {tile, 0.0}, kPieceRule, max_positions_);
+            pieces_ = config.prompt_slice_decoding != 0U;
+            if (!pieces_) reason = tile >= max_positions_ ? "context-within-one-tile" : "off-switch";
+        }
+        std::fprintf(stderr, "qwen prompt pieces: %s rows=%u share=%g%s%s\n", pieces_ ? "on" : "off",
+                     config.prompt_slice_decoding, config.prompt_share, reason ? " reason=" : "", reason ? reason : "");
+    }
+    // Any cut keeps the bits: the lane runs only whole units of its own prompt (lane_prompt_advance), so a piece end
+    // inside a unit only moves that unit to the call that reaches past it.
+    [[nodiscard]] serve::PromptPieceRule prompt_piece_rule() const override {
+        return pieces_ ? kPieceRule : serve::PromptPieceRule{};
     }
 
     // The request's constraint (the HTTP layer's per-request MtpConstraintRow over the same ConstraintSelection as the
@@ -147,12 +182,52 @@ public:
         st.image = image_of_ ? image_of_(request_id) : nullptr;
         if (!st.image) throw std::invalid_argument("cohort backend: an image request without its image prompt");
     }
+    void bind_cache_conversation(std::uint32_t lane, std::string_view id, bool retain) override {
+        state_.at(lane).conversation = {std::string(id), retain ? serve::CacheRetention::server_policy : serve::CacheRetention::no_store};
+    }
 
     [[nodiscard]] bool prefill_emits_first() const override { return true; }
     // Phase-program co-forward (serve::PhaseProgram): a prompt runs as its lone tiled run (prefill_scoped) and the
     // decode rows as verify, in one scheduler step; the first id stays in the lane's pending state (prefill_top).
     void set_phase_program(serve::PhaseProgram program) { phase_ = program; }
     [[nodiscard]] serve::PhaseProgram phase_program() const override { return phase_; }
+    // The decoder's own prompt calls carry the whole prompt (CohortPrefillScope::prompt): a prompt handed in pieces
+    // starts on its first piece and runs the units the handed rows reach (lane_prompt_advance); its last piece ends it.
+    // A whole prompt, an image prompt and a call without the whole prompt keep prefill_scoped.
+    void prefill_request(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first,
+                         const serve::CohortPrefillScope& scope) override {
+        auto& st = state_.at(lane);
+        if (first) st.stepped = pieces_ && !scope.final && !st.image && scope.prompt.size() == scope.prompt_rows &&
+                                tokens.size() < scope.prompt.size() && std::equal(tokens.begin(), tokens.end(), scope.prompt.begin());
+        if (!st.stepped) return prefill_scoped(lane, tokens, first, scope.prompt_rows);
+        try {
+            if (first) {
+                st.prompt.assign(scope.prompt.begin(), scope.prompt.end());
+                st.open = false;
+                st.handed = 0;
+                st.ended = false;
+                runner_.lane_prompt_begin(lane, st.prompt, st.sampler, st.constraint, {}, st.conversation);
+            }
+            if (st.handed + tokens.size() > st.prompt.size() || (scope.final && st.handed + tokens.size() != st.prompt.size()) ||
+                !std::equal(tokens.begin(), tokens.end(), st.prompt.begin() + static_cast<std::ptrdiff_t>(st.handed)))
+                throw std::logic_error("cohort backend: a prompt piece out of step with the lane's prompt");
+            st.handed += tokens.size();
+            if (trace()) std::fprintf(stderr, "cohort backend: lane %u prompt piece %zu rows to %llu of %zu\n", lane,
+                                      tokens.size(), static_cast<unsigned long long>(st.handed), st.prompt.size());
+            // A last unit reaching past a piece end may end the prompt before its last piece: the piece then only counts.
+            if (!st.ended) st.ended = runner_.lane_prompt_advance(lane, scope.final ? UINT64_MAX : st.handed);
+            if (scope.final && !st.ended) throw std::logic_error("cohort backend: the lane's prompt did not end on its last piece");
+        } catch (...) {
+            st.stepped = false;
+            st.ended = false;
+            report("prefill");
+            throw;
+        }
+        if (!scope.final) return;
+        st.stepped = false;
+        st.ended = false;
+        lane_ready(lane);
+    }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
         const auto held = first ? 0U : state_.at(lane).prompt.size();
         prefill_scoped(lane, tokens, first, held + tokens.size());
@@ -170,7 +245,7 @@ public:
         if (st.prompt.size() != prompt_tokens) throw std::logic_error("cohort backend: prompt slices exceed the prompt");
         if (trace()) std::fprintf(stderr, "cohort backend: lane %u prompt %zu rows\n", lane, st.prompt.size());
         try {
-            runner_.lane_prompt(lane, st.prompt, st.sampler, st.constraint, st.image);
+            runner_.lane_prompt(lane, st.prompt, st.sampler, st.constraint, st.image, st.conversation);
         } catch (...) {
             report("prefill");
             throw;
@@ -185,6 +260,9 @@ public:
             capacity.reason = "qwen-prompt-group-and-window-off";
             return capacity;
         }
+        // The runner's prompt group sweeps every prefilling slot into its pass: none while a lane's prompt is in pieces.
+        if (std::any_of(state_.begin(), state_.end(), [](const Lane& st) { return st.stepped; }))
+            return serve::PrefillGroupCapacity::refused("qwen-prompt-piece-open");
         serve::PrefillGroupCapacity c;
         c.members = lanes_;
         c.reason = "hip-mtp-runner-groups";
@@ -203,22 +281,32 @@ public:
         std::vector<std::shared_ptr<TokenSampler>> samplers;
         std::vector<std::shared_ptr<MtpConstraintRow>> constraints;
         std::vector<std::shared_ptr<HipImagePrompt>> images;
+        std::vector<MtpCacheConversation> conversations;
+        // Each request's cancel signal reaches its lane (restore poll and prompt units of lane_prompt_group).
+        std::vector<std::function<bool()>> cancels;
+        for (const auto& m : members) cancels.push_back(m.cancelled ? *m.cancelled : std::function<bool()>{});
         bool any_image = false;
         for (const auto i : indices) {
             prompts.emplace_back(state_[i].prompt);
             samplers.push_back(state_[i].sampler);
             constraints.push_back(state_[i].constraint);
             images.push_back(state_[i].image);
+            conversations.push_back(state_[i].conversation);
             any_image = any_image || static_cast<bool>(state_[i].image);
         }
         if (trace()) std::fprintf(stderr, "cohort backend: prompt group of %zu lanes\n", indices.size());
         guarded("prefill_group", [&] {
             runner_.lane_prompt_group(indices, prompts, samplers, constraints,
                                       any_image ? std::span<const std::shared_ptr<HipImagePrompt>>(images)
-                                                : std::span<const std::shared_ptr<HipImagePrompt>>{});
+                                                : std::span<const std::shared_ptr<HipImagePrompt>>{},
+                                      conversations, cancels);
         });
-        for (const auto i : indices) lane_ready(static_cast<std::uint32_t>(i));
+        // A member cancelled inside the group holds no pending row; the scheduler ends it as cancelled.
+        for (const auto i : indices)
+            if (!runner_.lane_cancelled(i)) lane_ready(static_cast<std::uint32_t>(i));
     }
+    // A lane whose native owner the runner retired (indeterminate restore fence): admission never selects it.
+    [[nodiscard]] bool lane_retired(std::uint32_t lane) const override { return runner_.lane_retired(lane); }
     [[nodiscard]] std::uint32_t prefill_top(std::uint32_t lane) override {
         return runner_.lane(lane).pending.predicted_token();
     }
@@ -277,7 +365,12 @@ public:
 
     [[nodiscard]] std::uint32_t bind_decode_round(std::span<const std::uint32_t> lanes, std::uint32_t offered,
                                                   std::uint32_t spare) override {
-        if (known_window_cohort_ab() && lanes.size() > 1U) ++known_window_cohort_cycle();
+        // One decode round is one A/B cohort cycle (STRIX_COHORT_AB): the parity it begins on holds for its drafts,
+        // windows and commit, then the cycle advances (end_ab_round); a round that never committed advances it here.
+        if (known_window_cohort_ab() && lanes.size() > 1U) {
+            ab_round_.abandon();
+            ab_round_.begin();
+        }
         regime_ = select_regime(lanes);
         regime_lanes_.clear();
         if (regime_ == serve::CohortRegime::incumbent) return offered;
@@ -314,6 +407,39 @@ public:
 
     [[nodiscard]] bool uses_bound_decode_depth() const override {
         return regime_ != serve::CohortRegime::incumbent;
+    }
+
+    // A lone live text greedy lane runs the single-request cycle (MtpBatchRunner::solo_cycle = mtp_native_cycle, the
+    // command's own loop body) on the lane's greedy runtime, which slot start configures as that command does (window
+    // verifier and its controller, wide copy, context draft, history copy). Sampled, selected, image and packed lanes
+    // keep the cohort pass. STRIX_SERVE_NATIVE_CYCLE=0 (set_native_cycle(false)) keeps the cohort pass for every lane.
+    void set_native_cycle(bool on) noexcept { native_cycle_ = on; }
+    [[nodiscard]] bool native_cycle_available(std::uint32_t lane) const override {
+        if (!native_cycle_ || packed_ || lane >= state_.size()) return false;
+        const auto& st = state_[lane];
+        if (st.open || st.sampler || st.constraint || st.selection || st.image || runner_.lane_image_bound(lane)) return false;
+        const auto& slot = runner_.lane(lane);
+        return slot.greedy && slot.pending.valid() && !slot.request.sampler && !slot.request.constraint;
+    }
+    NativeCycle native_cycle(std::uint32_t lane, std::uint32_t anchor, std::uint64_t /*position*/, std::uint32_t room,
+                             std::span<const std::uint32_t> stops, std::vector<std::uint32_t>& out) override {
+        if (!native_cycle_available(lane) || room == 0U) throw std::logic_error("cohort backend: native cycle unavailable");
+        auto& slot = runner_.lane(lane);
+        if (slot.pending.predicted_token() != anchor)
+            throw std::logic_error("cohort backend: the decoder's anchor differs from the lane's pending row");
+        const auto start = std::chrono::steady_clock::now();
+        auto cycle = runner_.solo_cycle(slot, room, stops);
+        auto& result = cycle.result;
+        if (result.emitted_tokens.empty() || result.emitted_tokens.size() > room || result.selection_failure)
+            throw std::runtime_error("cohort backend: the native cycle made no admissible progress");
+        NativeCycle record;
+        record.proposed = result.proposed_candidates;
+        record.accepted = std::min(result.accepted_candidates, result.proposed_candidates);
+        record.rows = record.proposed + 1U;
+        record.verify_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        out.assign(result.emitted_tokens.begin(), result.emitted_tokens.end());
+        publish(lane, std::move(result), out.back());
+        return record;
     }
 
     [[nodiscard]] bool device_drafts() const override { return true; }
@@ -356,11 +482,13 @@ public:
     void commit(std::span<const std::uint32_t> accept) override {
         if (!packed_pending_) {
             commit_round(accept, false);
+            end_ab_round(accept);
             return;
         }
         try {
             packed_->commit(accept);
             packed_pending_ = false;
+            end_ab_round(accept);
         } catch (...) {
             packed_pending_ = false;
             packed_.reset();
@@ -422,14 +550,33 @@ private:
         }
     }
 
-    void commit_slots(std::span<const std::uint32_t> keep) { commit_round(keep, true); }
+    void commit_slots(std::span<const std::uint32_t> keep) {
+        commit_round(keep, true);
+        end_ab_round(keep);
+    }
+    void end_ab_round(std::span<const std::uint32_t> accept) {
+        std::uint64_t emitted = 0;
+        for (const auto a : accept) emitted += a;
+        ab_round_.end(emitted);
+    }
 
     void forward_round(std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top, bool packed) {
         const auto same_lanes = std::ranges::equal(groups_, regime_lanes_, {}, &serve::CohortGroup::lane);
-        const auto regime = same_lanes ? regime_ : serve::CohortRegime::incumbent;
-        pass_regime_ = regime;
+        pass_regime_ = same_lanes ? regime_ : serve::CohortRegime::incumbent;
+        const bool budget_tail = !packed && pass_regime_ == serve::CohortRegime::incumbent &&
+            groups_.size() <= serve::CohortRegimes::max_speculative && cohort_auto() &&
+            !known_window_cohort_feature_off("budget_tail") &&
+            serve::cohort_budget_tail_fits(groups_, kOwnerRows, kWideRows,
+                [&](const serve::CohortGroup& group, std::uint32_t owner) {
+                    const auto& state = state_.at(group.lane);
+                    return !state.sampler && !state.selection && !runner_.lane_image_bound(group.lane) &&
+                        fits_prefix(group.lane, owner, group.rows);
+                });
+        // Use the batched target plan without changing the round's draft offer or price samples.
+        const auto regime = budget_tail ? serve::CohortRegime::batched : pass_regime_;
         const bool tiled_wide = regime != serve::CohortRegime::incumbent;
         const bool wide = tiled_wide || (wide_verify_ && groups_.size() >= kWideMinLanes);
+        static const bool plain_shared = strix::envcfg::flag("STRIX_SERVE_COHORT_PLAIN_SHARED", false);
         regime_lanes_.clear();
         regime_ = serve::CohortRegime::incumbent;
         try {
@@ -481,14 +628,19 @@ private:
                 // Its second input is padding and the scheduler can only keep row zero.
                 std::uint32_t owner = 0;
                 if (regime != serve::CohortRegime::incumbent) {
-                    // A plain wide row is a real one-row target step. In
-                    // particular, C64 plain never submits 64 padded R2 owners.
-                    if (g.rows == 1U && (regime == serve::CohortRegime::wide || groups_.size() == 1U)) continue;
+                    // The explicit trial lends a plain row an R2 prefix owner when another lane can share the pass.
+                    if (g.rows == 1U) {
+                        if (plain_shared) {
+                            if (!strix::cohort_plain_lane_shares_pass(groups_.size(), fits_pending(g.lane), false)) continue;
+                        } else if (regime == serve::CohortRegime::wide || groups_.size() == 1U) continue;
+                    }
                     owner = cohort_owner_rows(g.rows, [&](std::uint32_t rows) {
                         return fits_prefix(g.lane, rows, g.rows);
                     });
                 } else if (!packed && st.candidates.empty()) {
-                    if (image_bound || !wide || st.sampler || st.selection || !fits_pending(g.lane)) continue;
+                    if ((!wide && !plain_shared) ||
+                        !strix::cohort_plain_lane_shares_pass(groups_.size(), fits_pending(g.lane),
+                                                              image_bound || st.sampler || st.selection)) continue;
                     owner = 2U;
                 } else {
                     owner = cohort_owner_rows(g.rows, [&](std::uint32_t rows) { return fits(g.lane, rows, packed); });
@@ -541,10 +693,10 @@ private:
             if (trace()) {
                 const auto name = serve::cohort_regime_name(regime);
                 std::fprintf(stderr, "cohort backend: pass lanes %zu forwards %u chunks %zu solo %zu "
-                             "rows=%zu physical=%u peak=%u regime=%.*s\n",
+                             "rows=%zu physical=%u peak=%u regime=%.*s budget_tail=%u\n",
                              requests_.size(), verify_work_.passes, chunks_.size(), groups_.size() - shared.size(),
                              tokens.size(), verify_work_.physical_rows, verify_work_.max_pass_rows,
-                             static_cast<int>(name.size()), name.data());
+                             static_cast<int>(name.size()), name.data(), static_cast<unsigned>(budget_tail));
             }
             if (shared.empty()) return;
             pass_ = HipMtpWindowVerifier::forward_cohort(requests_, primaries_, chunks_, pass_chunks_, tiled_wide);
@@ -627,7 +779,11 @@ private:
 public:
     void release(std::uint32_t lane) override {
         auto& st = state_.at(lane);
+        st.conversation = {};
         st.open = false;  // an open draft cycle ends with the request's greedy runtime
+        st.stepped = false;  // a prompt released between its pieces: the runner cancels it at the unit boundary
+        st.ended = false;
+        st.handed = 0;
         st.prompt.clear();
         st.sampler.reset();
         st.decided.clear();
@@ -647,7 +803,10 @@ private:
         std::uint32_t lane = 0, room = 0;
     };
     struct Lane {
-        std::vector<std::uint32_t> prompt;          // slices collected until the whole prompt
+        std::vector<std::uint32_t> prompt;          // slices collected until the whole prompt (stepped: the whole prompt)
+        bool stepped = false;                       // the prompt advances as its pieces arrive (prefill_request)
+        std::uint64_t handed = 0;                   // stepped: prompt rows handed so far
+        bool ended = false;                         // stepped: the runner ended the prompt (its units all ran)
         bool open = false;                          // a draft cycle is open (drafted, not yet verified)
         spec::DraftAcceptance first_draft;
         std::vector<std::uint32_t> drafts;          // the cycle's drafted candidates
@@ -662,6 +821,7 @@ private:
         std::uint32_t selected = 0;                 // rows the last verify's selection decided
         std::string refusal;                        // its refusal (no row decided)
         std::shared_ptr<HipImagePrompt> image;      // the request's image prompt (bind_lane; null = text)
+        MtpCacheConversation conversation;
     };
 
     // The pass plan of the shared lanes (group index, prefix-owner rows), as the engine's budget cohorts plan one
@@ -922,6 +1082,7 @@ private:
     std::uint32_t max_positions_;
     bool wide_verify_;
     bool full_draft_round_;
+    bool native_cycle_ = false;  // set_native_cycle (serve_http_cohort: STRIX_SERVE_NATIVE_CYCLE, default on)
     serve::CohortRegimes regimes_;
     serve::CohortRegime regime_ = serve::CohortRegime::incumbent;
     std::vector<std::uint32_t> regime_lanes_;
@@ -942,12 +1103,15 @@ private:
     PackedSlots packed_slots_{*this};
     std::optional<serve::PackedSlotCohort<PackedSlots>> packed_;
     serve::PhaseProgram phase_{};
+    static constexpr serve::PromptPieceRule kPieceRule{1U, 0U};
+    bool pieces_ = false;  // bind_prompt_pieces bound pieces beside decoding lanes
     bool packed_pending_ = false;
     bool packed_receipt_ = false;
     std::optional<bool> wide_rows_complete_;  // the lanes' windows run every chunk-shared family wide (plan_pass)
     serve::CohortRegime pass_regime_ = serve::CohortRegime::incumbent;
     serve::CohortRegimePlanner regime_prices_;
     std::chrono::steady_clock::time_point round_begin_{};
+    strix::KnownWindowCohortAbRound ab_round_;  // the A/B cycle of the open round (end_ab_round)
     double round_acceptance_ = 0.0;
     std::uint32_t offered_depth_ = 0U;
     bool price_shape_ = false;

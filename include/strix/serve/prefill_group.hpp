@@ -645,4 +645,33 @@ void limit_prefill_overtakes(std::vector<std::uint64_t>& ids, Container& waiting
     }
 }
 
+// One member of a grouped whole-prompt call (CohortBackend::prefill_group) that did not end with its pending row and
+// decode runtime. A member's own exception is kept only in its retired result (an engine retires the member and goes
+// on with the others), so the call's error must carry it: otherwise the request error says only that some member failed.
+struct GroupMemberFailure {
+    std::size_t lane = 0;
+    bool retired = false;          // the engine retired the member (its prompt raised)
+    bool runtime = false;          // the member has its decode runtime
+    bool pending = false;          // the member holds its pending row
+    std::string_view finish;       // the member's recorded finish (empty: none)
+    std::string_view error;        // the member's recorded error text (empty: none)
+};
+// "cohort lane group: a member's prompt failed" (the incumbent text, kept as the prefix) followed by the failed count
+// and, for the first failed member, its lane, state and own finish/error.
+[[nodiscard]] inline std::string group_member_failure_message(std::span<const GroupMemberFailure> failed,
+                                                              std::size_t members) {
+    std::string out = "cohort lane group: a member's prompt failed";
+    if (failed.empty()) return out;
+    const auto& f = failed.front();
+    out += " (" + std::to_string(failed.size()) + " of " + std::to_string(members) + "; lane " + std::to_string(f.lane) + ":";
+    if (f.retired) out += " retired";
+    if (!f.runtime) out += " no-runtime";
+    if (!f.pending) out += " no-pending-row";
+    if (!f.finish.empty()) out += " finish=" + std::string(f.finish);
+    out += " error=";
+    out += f.error.empty() ? std::string_view("none-recorded") : f.error;
+    out += ")";
+    return out;
+}
+
 }  // namespace strix::serve

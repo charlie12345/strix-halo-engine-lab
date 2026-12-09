@@ -95,6 +95,7 @@ def main(argv=None):
                    round=rnd, workload=cls, host=meta.get("host"), bin_sha=meta.get("bin_sha"),
                    device_bindings=meta.get("device_bindings", []),
                    rc=meta.get("rc"), client_rc=args.client_rc, intentional_shutdown=meta.get("intentional_shutdown", False),
+                   teardown=receipt.teardown_class(meta),
                    wall_ms=meta.get("wall_ms"), mem_start=meta.get("mem"), prefills=0, prefill_ms_cold=0.0,
                    prefill_ms_warm=0.0, tokens=0, tok_s_cold=0.0, tok_s_warm=0.0, sclk_mhz=round(sclk), busy_pct=round(busy, 1),
                    gpu_clocks_per_token=None, logits_sha="-", gen_sha="-", identity=None, metrics=metrics,

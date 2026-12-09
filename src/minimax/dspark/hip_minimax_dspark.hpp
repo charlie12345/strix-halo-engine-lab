@@ -25,6 +25,7 @@ typedef struct ihipStream_t* hipStream_t;
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -101,6 +102,7 @@ public:
     void forward_blocks(std::span<const BlockInput> lanes, const std::uint16_t* noise_row, hipStream_t stream);
     [[nodiscard]] const float* y() const noexcept { return y_; }
     [[nodiscard]] bool packed_blocks() const noexcept { return opt_.packed_blocks; }
+    [[nodiscard]] float* packed_logits() const noexcept { return batch_logits_; }
     void save_block_logits(std::size_t index, const float* logits, std::size_t width, hipStream_t stream);
     [[nodiscard]] const float* block_logits_row(std::size_t index, std::size_t row, std::size_t width) const;
     // argmax over [v0, v1) of base[v - v0] + W2[v] . W1[prev] into `out` (device, 8 bytes: value, id).
@@ -109,6 +111,10 @@ public:
     void confidence(const std::array<std::uint32_t, block>& prev, float* out, hipStream_t stream);
     // apply_transition_bias into the drafter's own buffer, read back to the host (synchronizes).
     Candidate apply_transition_bias_host(std::uint32_t prev, const float* base, std::uint32_t v0, std::uint32_t v1, hipStream_t stream);
+    // One Markov reduction and vocabulary-shard reply per active block at this depth, with a single readback fence.
+    void apply_packed_transition_bias(std::uint32_t depth, std::uint32_t active,
+                                     std::span<const std::uint32_t> prev, std::span<Candidate> out,
+                                     std::uint32_t v0, std::uint32_t v1, hipStream_t stream);
     // confidence() read back to the host (synchronizes).
     std::array<float, block> confidence_host(const std::array<std::uint32_t, block>& prev, hipStream_t stream);
     // One-rank chain over the full vocabulary: base [7][vocab] (device). Synchronizes.
@@ -171,6 +177,8 @@ private:
     float *att_s_ = nullptr, *att_po_ = nullptr, *att_ps_ = nullptr;  // chunked attention: scores, partial o, partial sums
     Candidate* cand_ = nullptr;                     // per-block Markov candidates
     Candidate* pick_ = nullptr;                     // sample()'s step result
+    struct PackedReply;
+    std::unique_ptr<PackedReply> packed_reply_;
     float* conf_ = nullptr;
     std::uint32_t* prev_dev_ = nullptr;
     template <class T>

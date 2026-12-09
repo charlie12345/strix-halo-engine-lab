@@ -156,6 +156,8 @@ endfunction()
 
 # Explicit optional archive reference without a runtime/family dependency cycle.
 function(strix_session_link_services)
+    # Called from other directory scopes (the standalone session projects): resolve the root from this file.
+    get_filename_component(_strix_session_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/.." ABSOLUTE)
     if(TARGET strix_minimax_session)
         set(checkpoint_minimax strix_minimax_session)
     elseif(TARGET minimax_owner_cache)

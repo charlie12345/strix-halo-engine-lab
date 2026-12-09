@@ -17,4 +17,16 @@ namespace strix::moe_core {
     return gate < 32U && up < 32U && down < 32U && moe_wave_rows_kinds(1U << gate, 1U << up, 1U << down);
 }
 
+// Eight output waves stage one native packed weight row each. Reserve at most 24 KiB of LDS
+// for the staged union, including any down-projection dot scratch already allocated by the block.
+[[nodiscard]] constexpr unsigned moe_exact_cohort_weight_tile_bytes(unsigned active_rows, unsigned output_width,
+    unsigned packed_row_bytes, unsigned dot_bytes = 0U) noexcept {
+    constexpr unsigned max_lds = 24U * 1024U;
+    constexpr unsigned output_tile = 8U;
+    if (active_rows < 16U || active_rows > 32U || !output_width || output_width % output_tile ||
+        !packed_row_bytes || packed_row_bytes % 4U || dot_bytes > max_lds ||
+        packed_row_bytes > (max_lds - dot_bytes) / output_tile) return 0U;
+    return output_tile * packed_row_bytes;
+}
+
 } // namespace strix::moe_core

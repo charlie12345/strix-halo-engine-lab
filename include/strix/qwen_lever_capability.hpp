@@ -16,6 +16,7 @@
 #include "strix/model_data/qwen3_8_flash_next.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/model_manifest.hpp"
+#include "strix/moe_q4k_a8_contract.hpp"
 #include "strix/moe_q4k_a8_runtime.hpp"
 #include "strix/q8_weight_projection_manifest.hpp"
 #include "strix/qsa_input_prefetch.hpp"
@@ -117,6 +118,28 @@ enum class Tier : std::uint8_t { exact, quality, fast, turbo };
 [[nodiscard]] constexpr bool prompt_grouped_moe_kind(bool h32, bool tier_admits_wmma, bool moe_wave_rows) noexcept {
     return h32 ? tier_admits_wmma && moe_wave_rows : true;
 }
+// An A8 decode set (FAST column / TURBO) vetoes the grouped prompt MoE unless the K-quant FP16 WMMA envelope owns the
+// prompt step: the envelope reads the BF16 rows, routes and K-quant / Q5_1 weights only (no A8 operand), and a step it
+// declines runs the serial A8 launcher per row (the row loop's bits). It needs the A8 union configuration (A8 gate/up
+// with the grouped Q5_1 slot-parallel down), the envelope weight set and a tier that admits WMMA; H32 has no A8 set.
+// The envelope arithmetic under the A8 column changes FAST/TURBO prompt bits: the union runs by default only on a
+// contract that holds its gate v2 receipt (prompt_a8_envelope_gated); elsewhere it is an unqualified candidate and runs
+// only under the shared pending admission (--allow-pending / STRIX_QWEN_PROFILE_ALLOW_PENDING=1); without either the
+// A8 column keeps its per-row prompt route (the incumbent bits). `pending_admitted` is that admission or the receipt.
+[[nodiscard]] constexpr bool prompt_grouped_moe_a8_envelope_eligible(bool a8_q51_down, bool tier_admits_wmma,
+    bool kquant_envelope, bool h32) noexcept {
+    return a8_q51_down && tier_admits_wmma && kquant_envelope && !h32;
+}
+[[nodiscard]] constexpr bool prompt_grouped_moe_a8_admitted(bool a8, bool a8_q51_down, bool tier_admits_wmma,
+    bool kquant_envelope, bool h32, bool pending_admitted) noexcept {
+    return !a8 || (pending_admitted && prompt_grouped_moe_a8_envelope_eligible(a8_q51_down, tier_admits_wmma,
+        kquant_envelope, h32));
+}
+// The contract's gate v2 receipt of the A8 envelope union ([gates] fast_v2_a8_envelope, model data) admits the union by
+// default in FAST and in TURBO (TURBO keeps every FAST lever). EXACT and quality never run the A8 set.
+[[nodiscard]] constexpr bool prompt_a8_envelope_gated(Tier tier, bool fast_receipt) noexcept {
+    return fast_receipt && (tier == Tier::fast || tier == Tier::turbo);
+}
 // STRIX_QWEN_PROMPT_MOE_WMMA: 1 = on, 0 = off, unset/empty = the regime auto-select below. Any other value is refused.
 [[nodiscard]] inline std::optional<bool> parse_prompt_moe_wmma_switch(const char* value) {
     if (!value || !*value) return std::nullopt;
@@ -130,7 +153,7 @@ enum class Tier : std::uint8_t { exact, quality, fast, turbo };
 // of kquant_prompt_pass_rows() rows; shorter prompts have no receipt and keep the exact grouped chain.
 inline constexpr std::uint64_t kPromptMoeWmmaAutoMinTokens = 8192U;
 // kquant_experts: every routed expert layer is a K-quant triplet the envelope admits (gate == up in Q4_K|Q5_K, down
-// Q4_K|Q5_K|Q6_K). Native H32 uses the explicit WMMA switch.
+// Q4_K|Q5_K|Q6_K). Native H32 has a separate default in prompt_moe_wmma_requested.
 [[nodiscard]] constexpr bool prompt_moe_wmma_auto(Tier tier, std::uint64_t max_prompt_tokens, bool kquant_experts) noexcept {
     return (tier == Tier::fast || tier == Tier::turbo) && kquant_experts && max_prompt_tokens >= kPromptMoeWmmaAutoMinTokens;
 }
@@ -140,6 +163,13 @@ inline constexpr std::uint64_t kPromptMoeWmmaAutoMinTokens = 8192U;
 // alike. An explicit switch or an operand request is never withdrawn.
 [[nodiscard]] constexpr bool prompt_moe_wmma_request_withdrawn(bool auto_selected, std::uint64_t request_prompt_tokens) noexcept {
     return auto_selected && request_prompt_tokens < kPromptMoeWmmaAutoMinTokens;
+}
+// Prompt length the auto-select judges. On the A8 envelope union (prompt_grouped_moe_a8_admitted) a declined step runs
+// the per-token A8 row loop, which re-reads each row's top-k experts per token (2K Qwen4: ~1.3 TB of weight reads vs
+// <= 20 GB for the envelope), so the envelope is selected at every length: the CLI and the serving bound both resolve
+// it, and the served form never withdraws it (the caller leaves auto_selected off for that union).
+[[nodiscard]] constexpr std::uint64_t prompt_moe_wmma_auto_tokens(std::uint64_t prompt_tokens, bool a8_union_envelope) noexcept {
+    return a8_union_envelope && prompt_tokens < kPromptMoeWmmaAutoMinTokens ? kPromptMoeWmmaAutoMinTokens : prompt_tokens;
 }
 static_assert(!prompt_moe_wmma_request_withdrawn(false, 1U) && prompt_moe_wmma_request_withdrawn(true, 8191U) &&
                   !prompt_moe_wmma_request_withdrawn(true, 8192U),
@@ -165,10 +195,16 @@ static_assert(!prompt_moe_wmma_request_withdrawn(false, 1U) && prompt_moe_wmma_r
 
 // A request for an operand on a compatible pack can select its grouped
 // envelope. The explicit envelope-off and prefill master switches win.
+// Native H32 (a TURBO-only pack): TURBO selects the envelope at any prompt length, because the only other H32 prompt
+// route is the per-token wave-rows step (receipt k-h32fix t1, same entry on its own build, C1 TURBO prefill:
+// 891-961 ms per-token vs 271-435 ms envelope). FAST and the other tiers keep it an explicit request until gate v2.
+[[nodiscard]] constexpr bool prompt_moe_wmma_h32_auto(Tier tier, bool native_h32) noexcept {
+    return native_h32 && tier == Tier::turbo;
+}
 [[nodiscard]] constexpr bool prompt_moe_wmma_requested(std::optional<bool> requested, Tier tier,
-    std::uint64_t prompt_tokens, bool kquant_experts, bool operand_requested) noexcept {
-    return requested.value_or(kquant_experts && (operand_requested ||
-        prompt_moe_wmma_auto(tier, prompt_tokens, kquant_experts)));
+    std::uint64_t prompt_tokens, bool kquant_experts, bool operand_requested, bool native_h32 = false) noexcept {
+    return requested.value_or(prompt_moe_wmma_h32_auto(tier, native_h32) ||
+        (kquant_experts && (operand_requested || prompt_moe_wmma_auto(tier, prompt_tokens, kquant_experts))));
 }
 
 [[nodiscard]] constexpr bool prompt_moe_bf16_code_requested(std::optional<bool> requested,
@@ -186,12 +222,24 @@ struct PromptHcRequests {
     bool inject_norm;
 };
 
+// fast_f16_selected: the FAST tier already runs the gated FP16 prompt program (prompt_f16 with its gate v2 receipt), so
+// the HC family is on the FP16 route the fold reads.
 [[nodiscard]] constexpr PromptHcRequests prompt_hc_requests(std::optional<bool> down_i8,
-    std::optional<bool> inject_norm, Tier tier, bool next_inject_requested) noexcept {
+    std::optional<bool> inject_norm, Tier tier, bool next_inject_requested, bool fast_f16_selected = false) noexcept {
+    // inject_norm keeps the incumbent HC arithmetic (one schedule): the TURBO default on its own, and the FAST default
+    // where FAST already selected the FP16 HC route (never a reason to select that route: the fold rides it). The Q8 down
+    // fold stays implied only by the next-injection request with neither member explicitly off.
     const bool imply_fold = tier == Tier::turbo && next_inject_requested &&
         down_i8 != false && inject_norm != false;
-    return {down_i8.value_or(imply_fold), inject_norm.value_or(imply_fold)};
+    return {down_i8.value_or(imply_fold),
+            inject_norm.value_or(tier == Tier::turbo || (tier == Tier::fast && fast_f16_selected))};
 }
+static_assert(prompt_hc_requests({}, {}, Tier::fast, false, true).inject_norm &&
+                  !prompt_hc_requests({}, {}, Tier::fast, false, false).inject_norm &&
+                  !prompt_hc_requests({}, false, Tier::fast, false, true).inject_norm &&
+                  !prompt_hc_requests({}, {}, Tier::fast, true, true).down_i8 &&
+                  !prompt_hc_requests({}, {}, Tier::exact, false, true).inject_norm,
+              "HC inject+norm: FAST default only on its selected FP16 HC route; no Q8 down fold outside TURBO");
 
 [[nodiscard]] constexpr std::uint32_t prompt_moe_components(bool envelope, bool code, Tier tier) noexcept {
     if (!prompt_moe_wmma(envelope, true, tier)) return 0U;
@@ -223,6 +271,34 @@ struct PromptHcRequests {
     }
     return Mode::exact;
 }
+// FAST prompt column (contract receipt [gates] fast_v2_prompt, ModelContract::fast_gate_v2_prompt): the capability FP16
+// prompt program, the FP16 eight-head prefill attention and split-K HC decode WITHOUT the A8 routed set. The FAST tier
+// takes it by default on a file the whole gate v2 column does not admit (no A8 Q5_1 down, e.g. UD-Q4_K_XL), so the routed
+// MoE keeps its exact prompt routes (grouped union / K-quant envelope) while the dense, HC and attention families take the
+// gated FP16 forms. A file admitted whole takes the whole column; an explicit STRIX_QWEN_LEVER_CAPABILITY set wins.
+[[nodiscard]] constexpr bool fast_prompt_column(Tier tier, bool explicit_set, bool column_admitted_whole,
+                                                bool prompt_receipt) noexcept {
+    return tier == Tier::fast && !explicit_set && !column_admitted_whole && prompt_receipt;
+}
+// Split-K HC decode (16 tile chains + an ordered tile sum instead of one ascending chain: a FAST identity). Default on in
+// Mode::fast and in the FAST prompt column (its qualified receipts); STRIX_HC_SPLITK_DECODE=1 outside those is an
+// unqualified candidate and runs only under the shared pending admission (--allow-pending /
+// STRIX_QWEN_PROFILE_ALLOW_PENDING=1); =0 is the off switch everywhere; EXACT and quality never take it.
+[[nodiscard]] constexpr bool hc_splitk(std::optional<bool> requested, Tier tier, Mode mode, bool prompt_column,
+                                       bool pending_admitted) noexcept {
+    if (tier == Tier::exact || tier == Tier::quality || requested == false) return false;
+    return (requested == true && pending_admitted) || mode == Mode::fast || prompt_column;
+}
+static_assert(fast_prompt_column(Tier::fast, false, false, true) && !fast_prompt_column(Tier::fast, false, true, true) &&
+                  !fast_prompt_column(Tier::fast, true, false, true) && !fast_prompt_column(Tier::exact, false, false, true) &&
+                  !fast_prompt_column(Tier::turbo, false, false, true) && !fast_prompt_column(Tier::fast, false, false, false),
+              "the FAST prompt column is a FAST-tier default only, on a file the whole column does not admit, with its receipt");
+static_assert(!hc_splitk(true, Tier::exact, Mode::exact, false, true) && !hc_splitk(std::nullopt, Tier::quality, Mode::fast, true, true) &&
+                  hc_splitk(std::nullopt, Tier::fast, Mode::exact, true, false) && !hc_splitk(std::nullopt, Tier::fast, Mode::exact, false, true) &&
+                  hc_splitk(true, Tier::fast, Mode::exact, false, true) && !hc_splitk(true, Tier::fast, Mode::exact, false, false) &&
+                  !hc_splitk(true, Tier::turbo, Mode::exact, false, false) && !hc_splitk(false, Tier::turbo, Mode::fast, true, true) &&
+                  hc_splitk(std::nullopt, Tier::turbo, Mode::fast, false, false),
+              "split-K HC: never EXACT/quality, =0 always off, default with Mode::fast or the prompt column, =1 elsewhere only pending-admitted");
 // EXACT and quality stay exact by construction: an explicit A8 routed set (switch = fast, lossy) under those tiers is one
 // startup refusal, never a silent override of the tier. off/exact are admitted under every tier.
 inline void check_switch_tier(std::optional<Mode> explicit_mode, Tier tier) {
@@ -495,6 +571,28 @@ inline bool q8_weight_grid(const ManifestTensor* t, std::uint64_t width, std::ui
 }
 inline void require(bool ok, const std::string& what) { if (!ok) throw std::invalid_argument(what); }
 } // namespace detail
+
+[[nodiscard]] inline bool kquant_prompt_triplets(const ModelContract& model, const ModelManifest& manifest) {
+    const auto g = KnownWindowGeometry::of(model);
+    if (g.hidden > moe_q4k_a8::max_hidden || model.moe_intermediate_size > moe_q4k_a8::c1_max_rows ||
+        model.num_experts > moe_q4k_a8::max_experts || model.num_experts_per_token > moe_q4k_a8::c1_max_top_k ||
+        !moe_q4k_a8::kquant_f16_geometry_supported({static_cast<unsigned>(g.hidden),
+            static_cast<unsigned>(model.moe_intermediate_size), static_cast<unsigned>(model.num_experts),
+            static_cast<unsigned>(model.num_experts_per_token)})) return false;
+    const detail::ManifestIndex index(manifest);
+    const std::vector<std::uint64_t> gate_shape{g.hidden, model.moe_intermediate_size, model.num_experts};
+    const std::vector<std::uint64_t> down_shape{model.moe_intermediate_size, g.hidden, model.num_experts};
+    for (std::uint64_t layer = 0; layer < model.hidden_layers; ++layer) {
+        const auto prefix = "blk." + std::to_string(layer) + ".ffn_";
+        const auto* gate = index.find(prefix + "gate_exps.weight");
+        const auto* up = index.find(prefix + "up_exps.weight");
+        const auto* down = index.find(prefix + "down_exps.weight");
+        if (!gate || !up || !down || gate->dimensions != gate_shape || up->dimensions != gate_shape ||
+            down->dimensions != down_shape || !moe_q4k_a8::kquant_f16_weights_supported(gate->ggml_type, up->ggml_type, down->ggml_type))
+            return false;
+    }
+    return model.hidden_layers != 0U;
+}
 
 [[nodiscard]] inline PromptCapability prompt_capability(const ModelContract& model, const ModelManifest& manifest,
     const Capability& decode) {

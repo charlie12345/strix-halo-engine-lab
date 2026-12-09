@@ -9,7 +9,7 @@
 //   * timing (informational, only after every shape passed): pinned vs default strix_gemm at M = 1024 / 2048 / 4096, TOPS,
 //     interleaved A B A B A B, median of 3.
 // usage: hip_glm_pf_tierb_tests TRELLIS_REAL_DIR [--no-timing]
-#include "strix_trellis.h"
+#include "strix/core/trellis_sdk.hpp"
 
 #include <hip/hip_runtime.h>
 

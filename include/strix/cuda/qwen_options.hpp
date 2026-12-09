@@ -382,15 +382,24 @@ inline Resolved resolve(const Request& r, Entry entry, std::string_view default_
     }
     // Served MTP by default: a registry draft trained for this target (its declared architecture and shape) beside the
     // model; never with the incumbent arithmetic replaced, a route policy or narrowed experts; --mtp-depth 0 skips it.
-    if (entry == Entry::serve && r.auto_mtp && !mtp_off && c.mtp_sidecar_gguf.empty() &&
+    const bool discover_mtp = entry == Entry::serve && r.auto_mtp && !mtp_off && c.mtp_sidecar_gguf.empty() &&
         !c.model_gguf.empty() && !c.route_policy->enabled && !c.expert_narrow &&
-        c.expert_arithmetic == qwen_packs::ExpertArithmetic::incumbent) {
+        c.expert_arithmetic == qwen_packs::ExpertArithmetic::incumbent;
+    if (discover_mtp || !c.mtp_sidecar_gguf.empty()) {
         const std::filesystem::path model(c.model_gguf);
-        const auto candidates = session::mtp_drafter_candidates(model, session::mtp_target_shape(model));
-        if (const auto draft = session::discover_drafter_sidecar(model, candidates, mtp_recommended_draft_profile)) {
-            c.mtp_sidecar_gguf = draft->path.string();
-            name("mtp_sidecar_gguf", c.mtp_sidecar_gguf, draft->how);
+        const auto shape = session::mtp_target_shape(model);
+        const bool qwen4 = session::mtp_draft_matches_shape(mtp_qwen4_draft_profile, shape);
+        if (discover_mtp) {
+            const auto candidates = session::mtp_drafter_candidates(model, shape);
+            if (const auto draft = session::discover_drafter_sidecar(model, candidates, mtp_recommended_draft_profile)) {
+                c.mtp_sidecar_gguf = draft->path.string();
+                name("mtp_sidecar_gguf", c.mtp_sidecar_gguf, draft->how);
+            } else if (qwen4) {
+                throw session::Qwen4DrafterRefusal(session::required_qwen4_drafter() +
+                    "; supply the sidecar or pass --no-mtp");
+            }
         }
+        if (qwen4) session::verify_qwen4_drafter(c.mtp_sidecar_gguf);
     }
     if (c.model_gguf.empty() || c.tables_dir.empty() || c.rope_table.empty())
         throw std::invalid_argument("--model, --tables and --rope-table are required");

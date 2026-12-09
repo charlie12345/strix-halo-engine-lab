@@ -5,6 +5,7 @@
 #include "strix/pair/prefill_frame_plan.hpp"
 #include "strix/levers.hpp"
 #include "../src/xport/pair_device_link.hpp"
+#include "qwen_pair_control.hpp"
 #include <cstdlib>
 #include "strix/levers.hpp"
 
@@ -13,6 +14,7 @@ namespace strix::qwen_pp {
 // route with device CRC) opened from this engine's transport setting.
 class PairTransport final : public pair::DeviceLink {
 public:
+    static std::unique_ptr<dist::Transport> open_control(unsigned rank) { return open(rank, nullptr, true).host; }
     explicit PairTransport(unsigned rank, const char* transport = nullptr) : pair::DeviceLink(rank, 0x51575050ULL /* "QWPP" */, open(rank, transport), "qwen-pair") {}
     // A link the deployment handshake already opened (it exchanged measured
     // facts and plan IDs on it): keep using it, host path only.
@@ -34,12 +36,13 @@ public:
         (void)pair::exchange_hello(hello, [&](auto out, auto in) { exchange_control(out, in); }, fields);
     }
 private:
-    static dist::OpenedTransport open(unsigned rank, const char* transport) {
+    static dist::OpenedTransport open(unsigned rank, const char* transport, bool host_only = false) {
         dist::OpenTransportOptions options;
         options.usb.rank = rank;
         options.spellings = {"usb4auto", "usb4gpu", "usb4-auto", false, false, false};
         const char* value = transport ? transport : ::strix::levers::raw("STRIX_QWEN_PF_PIPE_TRANSPORT");
         std::string spec = value ? value : "usb4gpu";
+        if (host_only && spec == "usb4gpu") spec = "usb4auto";
         if (spec == "tcp") {
             const char* peer = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_PEER");
             if (rank == 1U && !peer) throw std::invalid_argument("pair prefill TCP rank 1 requires --peer HOST (port 29872)");
@@ -50,4 +53,5 @@ private:
         return dist::open_transport(spec, options);
     }
 };
+inline std::unique_ptr<dist::Transport> open_pair_control(unsigned rank) { return PairTransport::open_control(rank); }
 } // namespace strix::qwen_pp

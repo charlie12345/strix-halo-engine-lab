@@ -278,6 +278,8 @@ public:
         std::vector<std::uint32_t> tokens;
     };
     unsigned paged_kv_block_rows() const override { return cache_budget == 0U ? 0U : 16U; }
+    bool decode_rows_reusable() const override { return decode_rows; }
+    std::uint64_t lane_restore_alignment() const override { return restore_rows; }
     std::uint64_t paged_prefix_budget() const override { return cache_budget; }
     std::uint64_t lane_prefix_bytes(std::uint32_t lane, std::uint64_t rows) override {
         return ctx_.at(lane).size() == rows ? rows * sizeof(std::uint32_t) : 0U;
@@ -314,6 +316,8 @@ public:
     }
 
     std::uint64_t cache_budget = 0U;
+    bool decode_rows = false;  // decode-written rows certified equal to prefill-written rows
+    std::uint64_t restore_rows = 1U;
     unsigned prefix_captures = 0U;
     bool reject_prefix_restore = false;
     bool live_weights = false, stable_prompt_kv = false;
@@ -942,6 +946,60 @@ void test_chain_plain_floor_recheck_serving() {
     else ::unsetenv("STRIX_SERVE_CHAIN_PLAIN_FLOOR");
 }
 
+// A finished reply (prompt ++ reply) is kept by the paged home only under the shared contract: certified decode rows
+// and a frontier on a page and on the backend's restore alignment. The follow-up restores past its own prompt
+// checkpoint and its IDs equal the cold run.
+void test_paged_decode_end(bool decode_rows, std::uint64_t restore_rows) {
+    if (!strix::envcfg::flag("STRIX_SERVE_PAGED_PREFIX", true, strix::EnvFlagMatch::exact)) return;
+    HookBackend backend(4, 64);
+    backend.cache_budget = 4096U;
+    backend.decode_rows = decode_rows;
+    backend.restore_rows = restore_rows;
+    CohortConfig config;
+    config.prompt_slice = 32U;
+    config.context_draft = false;
+    CohortDecoder decoder(backend, config);
+    // 20 prompt rows + 29 ids: the lane retires holding 48 committed rows (the last id is not a row).
+    auto producer = request(501U, 20U, 29U, 3U);
+    decoder.submit(producer);
+    auto result = run_all(decoder);
+    const auto reply = result.at(producer.id).ids;
+    check(reply == solo(producer) && reply.size() == 29U, "decode end: producer runs to length");
+    const auto captures = backend.prefix_captures;
+    const bool kept = decode_rows && 48U % restore_rows == 0U;
+    check(captures == (kept ? 1U : 0U), "decode end: kept only under certified rows and alignment, got " +
+                                            std::to_string(captures));
+
+    auto follow = producer;
+    follow.id = 502U;
+    follow.prompt.insert(follow.prompt.end(), reply.begin(), reply.end());
+    for (std::uint32_t k = 0U; k < 5U; ++k) follow.prompt.push_back((k * 11U + 2U) % kVocab);
+    follow.max_tokens = 6U;
+    decoder.submit(follow);
+    result = run_all(decoder);
+    // 54 prompt tokens: the prompt checkpoint is 32 rows, the kept decode end is 48.
+    check(result.at(follow.id).restored == (kept ? 48U : 0U) && result.at(follow.id).ids == solo(follow),
+          "decode end: follow-up restores the reply end and keeps the cold IDs, restored " +
+              std::to_string(result.at(follow.id).restored));
+
+    auto changed = follow;
+    changed.id = 503U;
+    changed.prompt[40] = (changed.prompt[40] + 1U) % kVocab;
+    decoder.submit(changed);
+    result = run_all(decoder);
+    check(result.at(changed.id).restored < 41U && result.at(changed.id).ids == solo(changed),
+          "decode end: a changed reply token misses the kept end");
+
+    auto opted_out = producer;
+    opted_out.id = 504U;
+    opted_out.prompt[0] = (opted_out.prompt[0] + 1U) % kVocab;
+    opted_out.retain_resident_reply = false;
+    const auto before = backend.prefix_captures;
+    decoder.submit(opted_out);
+    (void)run_all(decoder);
+    check(backend.prefix_captures == before, "decode end: a job that opts out of reply retention is not kept");
+}
+
 void test_paged_prefix(bool live_weights, bool stable_prompt_kv) {
     const bool enabled = (!live_weights || stable_prompt_kv) &&
         strix::envcfg::flag("STRIX_SERVE_PAGED_PREFIX", true, strix::EnvFlagMatch::exact);
@@ -1397,6 +1455,9 @@ int main() {
     test_uniform_verify_windows(39, 4);
     test_retained_prefix();
     test_paged_prefix(false, false);
+    test_paged_decode_end(false, 1U);
+    test_paged_decode_end(true, 1U);
+    test_paged_decode_end(true, 32U);
     test_paged_prefix(true, false);
     test_paged_prefix(true, true);
     test_request_weight_routes();

@@ -4,6 +4,7 @@
 #include "moe_core/wave_raw_decode.hpp"
 #include "strix/moe/h32_image.hpp"
 #include "strix/weight/decoder_format.hpp"
+#include "strix/iq4_nl.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/qpf2k_defaults.hpp"
@@ -11,6 +12,7 @@
 #include "core/gemv_tree.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
+#include "strix/lever.hpp"
 #include "core/row_layout.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "strix/moe_route_bf16.hpp"
@@ -25,6 +27,7 @@
 #include "strix/hip_moe_experts_launcher.hpp"
 #include "moe_core/route_validation.hpp"
 #include "strix/moe/exact_grouped_workspace.hpp"
+#include "strix/moe/exact_rows_plan.hpp"
 #include "strix/moe/wave_rows.hpp"
 #include "strix/hip_qwen_moe_prepared.hpp"
 #include "strix/deferred_moe_status.hpp"
@@ -33,6 +36,7 @@
 
 #include "strix/dispatch_resources.hpp"
 #include "strix/known_window_cohort.hpp"
+#include "strix/serve/cohort_weight_reuse.hpp"
 #include "strix/cohort_step_plan.hpp"
 #include "moe_core/decode_schedule.hpp"
 #include "moe_core/expert_gemm_select.hpp"
@@ -577,12 +581,16 @@ struct ExactAddr {
     __host__ __device__ T* at(std::uint32_t r, std::uint32_t s) const { return base + r * row + s * slot; }
 };
 
+__device__ __forceinline__ float routed_activation_value(float gate, float up) {
+    return (gate / (1.0F + expf(-gate))) * up;
+}
+
 // The routed_activation_kernel expression on one [gate | up] slot (batched slots and the exact grouped trait).
 template <bool StageH32 = false>
 __device__ __forceinline__ void routed_activation_element(float* workspace, std::uint32_t index, std::uint32_t intermediate_size) {
     const float gate = workspace[index];
     const float up = workspace[intermediate_size + index];
-    const float value = (gate / (1.0F + expf(-gate))) * up;
+    const float value = routed_activation_value(gate, up);
     if constexpr (StageH32) {
         // Keep the FP32 store boundary of the separate SiLU-times-up stage.
         workspace[index] = moe_core::h32::lane_value(core::materialize_fp32(value), index);
@@ -978,29 +986,46 @@ void launch_wave_rows_stage_h32_input(InputView input, OutputView output, std::u
 }
 
 // moe-wave-rows loads-ahead trait: chunks issued per group (8 = a whole 2048-feature Q4_K row, 4 Q5_1 down slots of 512).
-// STRIX_MOE_WAVE_AHEAD=1 selects this trait. Unset keeps the one-chunk loop (leave-one-out switch; exact either way).
+// STRIX_MOE_WAVE_AHEAD (default on; exact either way): this trait for the wave rows, the exact rows and the Q5_1
+// slot-parallel raw dots. =0, the baseline or STRIX_QPF2K_DEFAULTS=0 keep the one-chunk loops.
 constexpr unsigned kWaveRowsAhead = 8U;
 bool wave_rows_ahead_enabled() {
-    static const bool enabled = strix::envcfg::flag("STRIX_MOE_WAVE_AHEAD", false);
-    return enabled;
+    static const bool enabled = qpf2k::long_context_item_enabled("STRIX_MOE_WAVE_AHEAD", false);
+    return enabled && !qpf2k::baseline;
+}
+
+// Fused gate/up + activation (WaveLeaf::fused_activation, hip_moe_wave_rows.inc): Q4_K gate, one row per wave, whole
+// 256-feature chunks, no Dot2 / H32 staging; the opt-in loads-ahead trait keeps its own gate/up launch in front of it.
+// Same bits as gate/up followed by batched_routed_activation_kernel; the down kernel reads the same slot layout.
+bool wave_rows_fused_activation(WeightKind gate_kind, std::uint32_t input_width, bool pair, bool dot2) {
+    return gate_kind == WeightKind::q4_k && input_width % 256U == 0U && !pair && !dot2 && !wave_rows_ahead_enabled();
 }
 
 template <bool StageH32 = false, typename Input>
 void launch_wave_rows_gate_up(WeightKind kind, const Input* input, const std::uint32_t* routes, std::uint32_t top_k,
     const RuntimeTensorBinding& gate, const RuntimeTensorBinding& up, std::uint32_t input_width,
-    std::uint32_t output_width, std::uint32_t experts, float* slots, const std::uint32_t* status, bool pair, bool dot2 = false) {
+    std::uint32_t output_width, std::uint32_t experts, float* slots, const std::uint32_t* status, bool pair,
+    bool dot2 = false, bool fused_activation = false) {
     const std::uint32_t rows_per_block = pair && !dot2 ? 16U : 8U;  // eight waves per block, one or two rows per wave
+    if (fused_activation) {  // wave_rows_fused_activation admitted it; the slots then hold the activation already
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_gate_up_kernel<1U, Input, WeightKind::q4_k, false, kWaveLeafFusedActivation>),
+            dim3((output_width + 7U) / 8U, top_k), dim3(kThreads), 0, hip_execution_stream(), input, routes,
+            reinterpret_cast<const void*>(gate.address), reinterpret_cast<const void*>(up.address),
+            input_width, output_width, experts, slots, status);
+        check_hip(hipGetLastError(), "HIP fused wave-row routed-expert gate/up activation launch");
+        return;
+    }
     const dim3 grid((output_width + rows_per_block - 1U) / rows_per_block, 2U * top_k);
     // Loads-ahead trait (hip_moe_wave_rows.inc, same bits): one-row Q4_K rows of whole 256-feature chunks.
     if (!StageH32 && wave_rows_ahead_enabled() && !pair && !dot2 && kind == WeightKind::q4_k && input_width % 256U == 0U) {
-        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_gate_up_kernel<1U, Input, WeightKind::q4_k, false, false, kWaveRowsAhead>),
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_gate_up_kernel<1U, Input, WeightKind::q4_k, false, WaveLeaf{false, kWaveRowsAhead}>),
             grid, dim3(kThreads), 0, hip_execution_stream(), input, routes, reinterpret_cast<const void*>(gate.address),
             reinterpret_cast<const void*>(up.address), input_width, output_width, experts, slots, status);
         check_hip(hipGetLastError(), "HIP wave-row routed-expert gate/up launch");
         return;
     }
 #define STRIX_WAVE_GATE_UP_LAUNCH(rows, kind_name, dot2_value) STRIX_HIP_LAUNCH_GGL(Wave32, \
-        HIP_KERNEL_NAME(wave_rows_gate_up_kernel<rows, Input, WeightKind::kind_name, dot2_value, StageH32>), grid, dim3(kThreads), 0, \
+        HIP_KERNEL_NAME(wave_rows_gate_up_kernel<rows, Input, WeightKind::kind_name, dot2_value, WaveLeaf{StageH32, 0U}>), grid, dim3(kThreads), 0, \
         hip_execution_stream(), input, routes, reinterpret_cast<const void*>(gate.address), \
         reinterpret_cast<const void*>(up.address), input_width, output_width, experts, slots, status)
 #define STRIX_WAVE_GATE_UP_CASE(kind_name) \
@@ -1041,18 +1066,18 @@ void launch_wave_rows_down(WeightKind kind, const float* slots, const std::uint3
     if (!stage_h32 && wave_rows_ahead_enabled() && !pair && !dot2 && intermediate_size % 256U == 0U &&
         (kind == WeightKind::q5_1 || kind == WeightKind::q4_k)) {
         if (kind == WeightKind::q5_1)
-            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<1U, WeightKind::q5_1, false, false, kWaveRowsAhead>),
+            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<1U, WeightKind::q5_1, false, WaveLeaf{false, kWaveRowsAhead}>),
                 grid, dim3(kThreads), 0, hip_execution_stream(), slots, routes, route_weights, top_k,
                 reinterpret_cast<const void*>(weights.address), intermediate_size, hidden_size, experts, output, status);
         else
-            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<1U, WeightKind::q4_k, false, false, kWaveRowsAhead>),
+            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<1U, WeightKind::q4_k, false, WaveLeaf{false, kWaveRowsAhead}>),
                 grid, dim3(kThreads), 0, hip_execution_stream(), slots, routes, route_weights, top_k,
                 reinterpret_cast<const void*>(weights.address), intermediate_size, hidden_size, experts, output, status);
         check_hip(hipGetLastError(), "HIP wave-row routed-expert down launch");
         return;
     }
 #define STRIX_WAVE_DOWN_LAUNCH(rows, kind_name, dot2_value, stage_value) STRIX_HIP_LAUNCH_GGL(Wave32, \
-        HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<rows, WeightKind::kind_name, dot2_value, stage_value>), grid, dim3(kThreads), 0, \
+        HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<rows, WeightKind::kind_name, dot2_value, WaveLeaf{stage_value, 0U}>), grid, dim3(kThreads), 0, \
         hip_execution_stream(), slots, routes, route_weights, top_k, reinterpret_cast<const void*>(weights.address), \
         intermediate_size, hidden_size, experts, output, status)
 #define STRIX_WAVE_DOWN_CASE(kind_name) \
@@ -1159,10 +1184,12 @@ void launch_typed(
             STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_grouped_activation_kernel<ExactAddr, true>),
                 activation_grid, dim3(kThreads), 0, hip_execution_stream(), slot_view, K, I, status);
         } else {
+            const bool fused = wave_rows_fused_activation(gate, H, config.wave_pair, dot2);
             launch_wave_rows_gate_up(gate, input, routes, K, *tensors.gate.runtime, *tensors.up.runtime,
-                H, I, E, slots, status, config.wave_pair, dot2);
-            STRIX_HIP_LAUNCH_GGL(Wave32, batched_routed_activation_kernel, activation_grid, dim3(kThreads), 0,
-                hip_execution_stream(), slots, I, status);
+                H, I, E, slots, status, config.wave_pair, dot2, fused);
+            if (!fused)
+                STRIX_HIP_LAUNCH_GGL(Wave32, batched_routed_activation_kernel, activation_grid, dim3(kThreads), 0,
+                    hip_execution_stream(), slots, I, status);
         }
         check_hip(hipGetLastError(), "HIP wave-row routed-expert activation launch");
         launch_wave_rows_down(down, slots, routes, weights, K, *tensors.down.runtime, I, H, E,
@@ -1280,7 +1307,7 @@ void launch_typed(
 // Known-window exact rows: layers on the moe-wave-rows chain use exact_grouped_lists, exact_grouped_activation_kernel,
 // exact_rows_gate_up_kernel and the serial wave_rows_down_accumulate_kernel<1>; layers on this serial chain (every
 // kind of weight_kind) run enqueue_exact_grouped_moe over the window or, on the prompt route, over the full-T step.
-constexpr std::uint32_t kExactOut = 4U, kExactPairs = 4U, kExactWaves = 4U;
+constexpr std::uint32_t kExactOut = 4U, kExactPairs = 4U;
 
 // Cohort windows retain independent arenas. Pass their row bases by value
 // so the CSR and all consumers share a row index without uploading metadata.
@@ -1318,21 +1345,29 @@ void exact_grouped_lists(std::uint32_t count, std::uint32_t K, std::uint32_t E, 
     check_hip(hipGetLastError(), "exact grouped CSR");
 }
 // Weight kinds are the serial launcher's (weight_kind of the manifest type).
+// w_hi / split: the paired gate|up launch (exact_batched_expert_projection_kernel); a single tensor passes w, outs.
 template <typename In>
 void exact_grouped_project(WeightKind kind, ExactAddr<const In> input, std::uint32_t K, std::uint32_t E, const void* w,
     std::uint32_t width, std::uint32_t outs, const std::uint32_t* offsets, const std::uint32_t* pairs, ExactAddr<float> out,
-    std::uint32_t out_offset, const std::uint32_t* status, hipStream_t stream) {
+    std::uint32_t out_offset, const std::uint32_t* status, hipStream_t stream, const void* w_hi = nullptr,
+    std::uint32_t split = 0U) {
+    if (!w_hi) { w_hi = w; split = outs; }
+    if (split % kExactOut || split > outs) throw std::invalid_argument("exact grouped projection: paired split");
     // Strip in LDS when it fits the plan budget (moe_core::exact_grouped_strip_lds_bytes), else the per-tile decode.
     const auto strip = static_cast<unsigned>(moe_core::exact_grouped_strip_lds_bytes(width, kExactOut));
+    // Waves per block from the same plan (a wide strip bounds the blocks per WGP, so the block carries more waves).
+    const auto waves = moe_core::exact_grouped_block_waves(strip);
+#define STRIX_EXACT_LAUNCH(kind_name, staged, w_count, lds) \
+    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_batched_expert_projection_kernel<In, WeightKind::kind_name, staged, w_count>), \
+        dim3(outs / kExactOut, E), dim3(32U * (w_count)), lds, stream, input, K, w, w_hi, split, width, outs, offsets, pairs, out, \
+        out_offset, status)
 #define STRIX_EXACT_CASE(kind_name) \
-    if (strip != 0U) { \
-        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_batched_expert_projection_kernel<In, WeightKind::kind_name, true>), \
-            dim3(outs / kExactOut, E), dim3(32U * kExactWaves), strip, stream, input, K, w, width, outs, offsets, pairs, out, \
-            out_offset, status); \
+    if (strip != 0U && waves == moe_core::exact_grouped_waves_wide) { \
+        STRIX_EXACT_LAUNCH(kind_name, true, moe_core::exact_grouped_waves_wide, strip); \
+    } else if (strip != 0U) { \
+        STRIX_EXACT_LAUNCH(kind_name, true, moe_core::exact_grouped_waves_narrow, strip); \
     } else { \
-        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_batched_expert_projection_kernel<In, WeightKind::kind_name, false>), \
-            dim3(outs / kExactOut, E), dim3(32U * kExactWaves), 0, stream, input, K, w, width, outs, offsets, pairs, out, \
-            out_offset, status); \
+        STRIX_EXACT_LAUNCH(kind_name, false, moe_core::exact_grouped_waves_narrow, 0U); \
     }
     switch (kind) {
     case WeightKind::f32: STRIX_EXACT_CASE(f32); break;
@@ -1351,7 +1386,73 @@ void exact_grouped_project(WeightKind kind, ExactAddr<const In> input, std::uint
         default: break;
     }
 #undef STRIX_EXACT_CASE
+#undef STRIX_EXACT_LAUNCH
     check_hip(hipGetLastError(), "exact grouped projection");
+}
+
+// Tile trait of the projection above (exact_tiled_expert_projection_kernel): the same dots, one thread per
+// (pair, output) walking the fixed tree depth-first over operands stored in tile order. Bitwise to the wave form by
+// construction (tests/moe_exact_grouped_order_tests.cpp tile_dot; device: moe_exact_grouped_selftest grouped == serial).
+// STRIX_MOE_EXACT_TILE=0 restores the wave form.
+inline constexpr strix::lever::Decl exact_grouped_tile_lever{
+    .name = "moe_exact_grouped_tile", .env = "STRIX_MOE_EXACT_TILE", .exactness = strix::lever::Exactness::bitwise,
+    .default_on = true, .source = "moe_exact_grouped_selftest 8192 rows: grouped == serial bytes, 105-121 vs 261-275 ms per layer; Qwen4 UD "
+        "EXACT 8K prefill 21.3/22.3 -> 16.6/16.8 s, logits equal on/off"};
+bool exact_grouped_tile_enabled() {
+    static const bool on = strix::lever::select(exact_grouped_tile_lever, {}).on;
+    return on;
+}
+constexpr bool exact_tile_kind(WeightKind kind) { return kind != WeightKind::h32_iq4_nl; }
+// Slab plan of the tile trait (moe_core::exact_tile_slab_leaves): 64 positions per staged slab for every M
+// (64 / M leaves), so the M = 2 down projection stages 4x fewer slabs (16 instead of 64 barriers per tile) and every
+// quarter of the block decodes weights. Schedule only (any split of the depth-first walk is the same sequence of adds:
+// tests/moe_exact_grouped_order_tests.cpp tile_dot over every slab size). STRIX_MOE_EXACT_TILE_SLAB64=0 restores the
+// 8-leaf slabs; M = 8 (gate/up of a 2048 hidden) is the same kernel either way.
+inline constexpr strix::lever::Decl exact_grouped_tile_slab_lever{
+    .name = "moe_exact_grouped_tile_slab64", .env = "STRIX_MOE_EXACT_TILE_SLAB64", .exactness = strix::lever::Exactness::bitwise,
+    .default_on = true, .source = "moe_exact_grouped_selftest grouped == serial bytes with both slab plans"};
+bool exact_grouped_tile_wide_slab() {
+    static const bool on = strix::lever::select(exact_grouped_tile_slab_lever, {}).on;
+    return on;
+}
+
+template <typename In>
+void exact_grouped_project_tile(WeightKind kind, ExactAddr<const In> input, std::uint32_t K, std::uint32_t E, const void* w,
+    std::uint32_t width, std::uint32_t outs, const std::uint32_t* offsets, const std::uint32_t* pairs, ExactAddr<float> out,
+    std::uint32_t out_offset, std::uint32_t out_group, const std::uint32_t* status, hipStream_t stream) {
+    if (!moe_core::exact_tile_width(width) || outs % moe_core::exact_tile_outputs || !exact_tile_kind(kind))
+        throw std::invalid_argument("exact grouped tile projection: geometry or weight kind");
+    const bool wide = exact_grouped_tile_wide_slab();
+    const auto lds = static_cast<unsigned>(moe_core::exact_tile_lds_bytes(width, wide));
+    const dim3 grid(outs / moe_core::exact_tile_outputs, E), block(moe_core::exact_tile_threads);
+    const auto terms = width / moe_core::exact_tile_leaves;
+#define STRIX_EXACT_TILE_TERMS(kind_name, n, leaves) \
+    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_tiled_expert_projection_kernel<In, WeightKind::kind_name, n, leaves>), grid, \
+        block, lds, stream, input, K, w, outs, offsets, pairs, out, out_offset, out_group, status)
+#define STRIX_EXACT_TILE_CASE(kind_name) \
+    if (terms == 8U) STRIX_EXACT_TILE_TERMS(kind_name, 8U, 8U); \
+    else if (terms == 4U && wide) STRIX_EXACT_TILE_TERMS(kind_name, 4U, 16U); \
+    else if (terms == 4U) STRIX_EXACT_TILE_TERMS(kind_name, 4U, 8U); \
+    else if (wide) STRIX_EXACT_TILE_TERMS(kind_name, 2U, 32U); \
+    else STRIX_EXACT_TILE_TERMS(kind_name, 2U, 8U)
+    switch (kind) {
+    case WeightKind::f32: STRIX_EXACT_TILE_CASE(f32); break;
+    case WeightKind::f16: STRIX_EXACT_TILE_CASE(f16); break;
+    case WeightKind::bf16: STRIX_EXACT_TILE_CASE(bf16); break;
+    case WeightKind::q8_0: STRIX_EXACT_TILE_CASE(q8_0); break;
+    case WeightKind::iq4_nl: STRIX_EXACT_TILE_CASE(iq4_nl); break;
+    case WeightKind::iq4_xs: STRIX_EXACT_TILE_CASE(iq4_xs); break;
+    case WeightKind::q5_1: STRIX_EXACT_TILE_CASE(q5_1); break;
+    case WeightKind::q4_k: STRIX_EXACT_TILE_CASE(q4_k); break;
+    case WeightKind::q5_k: STRIX_EXACT_TILE_CASE(q5_k); break;
+#define STRIX_GGML_KIND_CASE(k, type) case WeightKind::k: STRIX_EXACT_TILE_CASE(k); break;
+    STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE)
+#undef STRIX_GGML_KIND_CASE
+        default: break;
+    }
+#undef STRIX_EXACT_TILE_CASE
+#undef STRIX_EXACT_TILE_TERMS
+    check_hip(hipGetLastError(), "exact grouped tile projection");
 }
 
 // Whole grouped chain of `count` rows (gate/up, activation, down and merge all grouped): the serial chain's values
@@ -1362,9 +1463,11 @@ void enqueue_exact_grouped_moe(const HipMoeExpertsLauncherConfig& c, std::uint32
     ExactAddr<const Storage> inputs, ExactAddr<const std::uint32_t> routes, ExactAddr<const float> route_weights,
     ExactAddr<Storage> outputs, WeightKind gate_kind, const void* gate, WeightKind up_kind, const void* up, bool fused,
     WeightKind down_kind, const void* down, void* workspace, std::uint64_t workspace_bytes, hipStream_t stream,
-    bool clear_status = true) {
+    bool clear_status = true, int tile_mode = -1) {
+    static_assert(sizeof(Storage) <= sizeof(float), "the tiled input copy lives in the down dots' region");
     const std::uint32_t H = c.hidden_size, I = c.intermediate_size, E = c.expert_count, K = c.top_k;
-    if (H % kExactOut || I % kExactOut || (2U * I) % kExactOut || count == 0U || workspace_bytes < exact_grouped_workspace_bytes(count, c))
+    if (H % kExactOut || I % kExactOut || (2U * I) % kExactOut || count == 0U ||
+        static_cast<std::uint64_t>(count) * K > moe_core::exact_grouped_max_pairs || workspace_bytes < exact_grouped_workspace_bytes(count, c))
         throw std::invalid_argument("exact grouped routed experts: geometry or workspace");
     const std::uint32_t P = count * K;
     auto* status = static_cast<std::uint32_t*>(workspace);
@@ -1378,7 +1481,36 @@ void enqueue_exact_grouped_moe(const HipMoeExpertsLauncherConfig& c, std::uint32
         hipMemsetAsync(counts, 0, E * sizeof(std::uint32_t), stream), "exact grouped clear");
     exact_grouped_lists(count, K, E, routes, route_weights, status, counts, cursor, offsets, pairs, stream);
     const ExactAddr<float> slot_addr{slots, 2ULL * I * K, 2ULL * I};
+    const bool tile = (tile_mode < 0 ? exact_grouped_tile_enabled() : tile_mode != 0) && moe_core::exact_tile_chain(H, I) &&
+        (tile_mode > 0 || moe_core::exact_tile_step(P, E)) && inputs.slot == 0U && exact_tile_kind(gate_kind) && exact_tile_kind(up_kind) && exact_tile_kind(down_kind);
+    if (tile) {
+        // Tile trait: the routed rows copied into tile order in the dots region (count x H <= P x H floats; dead until
+        // the down projection writes it), gate/up slots stored in the intermediate's tile order (the activation is
+        // elementwise), down reads them as they are and stores dots in natural order for the unchanged merge.
+        auto* tiled = reinterpret_cast<Storage*>(dots);
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_tile_permute_rows_kernel<Storage>), dim3((H + kThreads - 1U) / kThreads, count),
+            dim3(kThreads), 0, stream, inputs, tiled, H, status);
+        check_hip(hipGetLastError(), "exact grouped tile rows");
+        const ExactAddr<const Storage> rows{tiled, H, 0U};
+        if (fused) exact_grouped_project_tile<Storage>(gate_kind, rows, K, E, gate, H, 2U * I, offsets, pairs, slot_addr, 0U, I, status, stream);
+        else {
+            exact_grouped_project_tile<Storage>(gate_kind, rows, K, E, gate, H, I, offsets, pairs, slot_addr, 0U, I, status, stream);
+            exact_grouped_project_tile<Storage>(up_kind, rows, K, E, up, H, I, offsets, pairs, slot_addr, I, I, status, stream);
+        }
+        STRIX_HIP_LAUNCH_GGL(Wave32, exact_grouped_activation_kernel<ExactAddr>, dim3((I + kThreads - 1U) / kThreads, P), dim3(kThreads), 0, stream,
+            slot_addr, K, I, status);
+        check_hip(hipGetLastError(), "exact grouped activation");
+        exact_grouped_project_tile<float>(down_kind, {slots, slot_addr.row, slot_addr.slot}, K, E, down, I, H, offsets, pairs,
+            {dots, static_cast<std::uint64_t>(K) * H, H}, 0U, 0U, status, stream);
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_grouped_merge_kernel<Storage>), dim3((H + kThreads - 1U) / kThreads, count), dim3(kThreads), 0, stream,
+            ExactAddr<const float>{dots, static_cast<std::uint64_t>(K) * H, H}, route_weights, outputs, K, H, status);
+        check_hip(hipGetLastError(), "exact grouped merge");
+        return;
+    }
     if (fused) exact_grouped_project<Storage>(gate_kind, inputs, K, E, gate, H, 2U * I, offsets, pairs, slot_addr, 0U, status, stream);
+    else if (gate_kind == up_kind)   // one paired launch: gate strips write slot [0, I), up strips [I, 2I)
+        exact_grouped_project<Storage>(gate_kind, inputs, K, E, gate, H, 2U * I, offsets, pairs, slot_addr, 0U, status, stream,
+            up, I);
     else {
         exact_grouped_project<Storage>(gate_kind, inputs, K, E, gate, H, I, offsets, pairs, slot_addr, 0U, status, stream);
         exact_grouped_project<Storage>(up_kind, inputs, K, E, up, H, I, offsets, pairs, slot_addr, I, status, stream);
@@ -1451,6 +1583,12 @@ __global__ void q51_grouped_virtual256_down_probe_kernel(const float* intermedia
 
 // Each complete wave owns exactly the incumbent's eight virtual leaves for
 // one (slot, output). Store the unweighted dot without arithmetic conversion.
+// Ahead > 0 (STRIX_MOE_WAVE_AHEAD, launch admits intermediate_size % 256 == 0): the shared loads-ahead trait of the
+// wave rows (hip_moe_wave_rows.inc wave_raw_load / wave_raw_apply). The wave issues the packed qs / qh words, d / m and
+// activations of Ahead whole chunks, then applies them chunk by chunk: the same leaf -> feature map, the same
+// `a * (d * code + m)` per leaf in ascending chunk order and the same tree, so the same bits. Ahead = 0 keeps the
+// per-feature load_weight<q5_1> loop (one load group and one wait per leaf).
+template <unsigned Ahead>
 __global__ void q51_slot_parallel_dot_kernel(const float* intermediates,
     const std::uint32_t* routes,const void* weights,
     std::uint32_t intermediate_size,std::uint32_t hidden_size,std::uint32_t experts,
@@ -1466,6 +1604,22 @@ __global__ void q51_slot_parallel_dot_kernel(const float* intermediates,
     const auto row=static_cast<std::uint64_t>(expert)*hidden_size+out;
     const auto input_base=static_cast<std::uint64_t>(slot)*2U*intermediate_size;
     float partial[8]={};
+    if constexpr (Ahead > 0U) {
+        const auto chunks=intermediate_size/256U;
+        for(std::uint32_t base=0;base<chunks;base+=Ahead) {
+            WaveRawChunk<WeightKind::q5_1,float> raw[Ahead];
+#pragma unroll
+            for(unsigned i=0;i<Ahead;++i)
+                wave_raw_load<WeightKind::q5_1>(intermediates+input_base,weights,intermediate_size,row,
+                    256U*min(base+i,chunks-1U),lane,raw[i]);
+            __builtin_amdgcn_sched_barrier(0);  // every load of the group before the first FMA
+#pragma unroll
+            for(unsigned i=0;i<Ahead;++i) {
+                if(base+i>=chunks) break;
+                wave_raw_apply<WeightKind::q5_1>(raw[i],lane,partial);
+            }
+        }
+    } else {
     for(std::uint32_t chunk=0;chunk<intermediate_size;chunk+=256U) {
 #pragma unroll
         for(unsigned j=0;j<8;++j) {
@@ -1475,8 +1629,24 @@ __global__ void q51_slot_parallel_dot_kernel(const float* intermediates,
                     load_weight<WeightKind::q5_1>(weights,intermediate_size,row,feature);
         }
     }
+    }
     virtual256_tree(partial,lane);
     if(lane==0U) rawdots[static_cast<std::uint64_t>(slot)*hidden_size+out]=partial[0];
+}
+
+// Q5_1 slot-parallel raw dots: Ahead 2 issues one 512-feature row (the Qwen4 down width) in one group; wider rows run
+// several groups. Admitted only for whole 256-feature chunks, the loads-ahead trait's precondition.
+constexpr unsigned kQ51SlotAhead = 2U;
+void launch_q51_slot_parallel_dot(const float* intermediates,const std::uint32_t* routes,const void* weights,
+    std::uint32_t intermediate_size,std::uint32_t hidden_size,std::uint32_t experts,std::uint32_t top_k,
+    float* rawdots,const std::uint32_t* status,hipStream_t stream) {
+    const dim3 grid((hidden_size+7U)/8U,top_k);
+    if(wave_rows_ahead_enabled() && intermediate_size%256U==0U)
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(q51_slot_parallel_dot_kernel<kQ51SlotAhead>),grid,dim3(kThreads),0,stream,
+            intermediates,routes,weights,intermediate_size,hidden_size,experts,rawdots,status);
+    else
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(q51_slot_parallel_dot_kernel<0U>),grid,dim3(kThreads),0,stream,
+            intermediates,routes,weights,intermediate_size,hidden_size,experts,rawdots,status);
 }
 
 __global__ void q51_slot_parallel_merge_kernel(const float* rawdots,
@@ -1603,7 +1773,7 @@ struct PreparedQ4kA8 {
     moe_q4k_a8::RuntimeWorkspace layout;
     moe_q4k_a8::Request request;
     moe_q4k_a8::Bindings bindings;
-    bool grouped_q51, slot_parallel_q51, glue_fuse;
+    bool grouped_q51, slot_parallel_q51, glue_fuse, tail_fold;
     std::optional<moe_q4k_a8::DownRequest> a8_down_request;
     moe_q4k_a8::DownBindings a8_down_bindings;
 };
@@ -1647,11 +1817,28 @@ PreparedQ4kA8 prepare_q4k_a8(const HipMoeExpertsLauncherConfig& config,
     const auto down_type = tensors.down.manifest->ggml_type;
     const bool integer_down = weight::hip::gsq_integer_down(down_type, config.a8_down_q51, config.a8_down_q80,
         moe_q4k_a8::q20_a8_enabled());
+    const bool grouped_q51=config.grouped_exact_q51_down && down_type==7U && !integer_down;
+    const bool slot_parallel_q51=grouped_q51 && config.q51_slot_parallel_down;
     // The q4_prof prologue already folds validation into the quantizer and owns
-    // adjacent ticket storage. Preserve that plan when it is admitted.
-    const bool glue_fuse = integer_down && config.deferred_moe_status && hip_graph_status() == nullptr &&
-        layout.status_offset == layout.accumulation_offset + layout.accumulation_bytes &&
-        layout.accumulation_bytes % 4U == 0U && moe_r1_glue_fuse_enabled();
+    // adjacent ticket storage. Preserve that plan when it is admitted. The float
+    // slot-parallel Q5_1 down writes the same slot-major raw dots as the A8 down, so
+    // the same prologue and serial tail serve it (the tail is its merge kernel's
+    // ordered v_fmac, finite scan, commit and record: same bits, same status).
+    moe_slot_merge::SerialGlueInputs glue_inputs;
+    glue_inputs.integer_down = integer_down;
+    glue_inputs.float_slot_rawdots = slot_parallel_q51;
+    glue_inputs.deferred_status = config.deferred_moe_status;
+    glue_inputs.graph_capture = hip_graph_status() != nullptr;
+    glue_inputs.status_follows_accumulation = layout.status_offset == layout.accumulation_offset + layout.accumulation_bytes;
+    glue_inputs.accumulation_words = layout.accumulation_bytes % 4U == 0U;
+    glue_inputs.glue_enabled = moe_r1_glue_fuse_enabled();
+    // The slot-merge tickets directly follow the status word, so the same prologue clear zeroes them.
+    glue_inputs.tickets_follow_status = layout.ticket_offset == layout.status_offset + 4U;
+    glue_inputs.ticket_bytes_match = layout.ticket_bytes == 4ULL * moe_slot_merge::ticket_words(config.hidden_size);
+    glue_inputs.top_k = config.top_k;
+    glue_inputs.fold_enabled = moe_r1_tail_fold_enabled();
+    const auto glue_plan = moe_slot_merge::serial_glue_plan(glue_inputs);
+    const bool glue_fuse = glue_plan.glue_fuse;
     const auto status = producer_status && !glue_fuse
         ? moe_q4k_a8::DeviceBytes{reinterpret_cast<std::uintptr_t>(producer_status), sizeof(std::uint32_t)}
         : slice(layout.status_offset, sizeof(std::uint32_t));
@@ -1666,8 +1853,6 @@ PreparedQ4kA8 prepare_q4k_a8(const HipMoeExpertsLauncherConfig& config,
     moe_q4k_a8::validate(request,bindings);
     if (const auto gsq_plan = weight::hip::gsq_gate_needs_integer_down(gate_type, integer_down); !gsq_plan)
         throw std::invalid_argument(gsq_plan.reason);
-    const bool grouped_q51=config.grouped_exact_q51_down && down_type==7U && !integer_down;
-    const bool slot_parallel_q51=grouped_q51 && config.q51_slot_parallel_down;
     if(grouped_q51) {
         const q51_grouped_down::Request q51_request{true,q51_grouped_down::numerical_identity,
             {config.hidden_size,config.intermediate_size,config.expert_count,config.top_k}};
@@ -1685,7 +1870,8 @@ PreparedQ4kA8 prepare_q4k_a8(const HipMoeExpertsLauncherConfig& config,
                 {temporary.address+layout.rawdots_offset,layout.rawdots_bytes}});
         }
     }
-    PreparedQ4kA8 result{layout, request, bindings, grouped_q51, slot_parallel_q51, glue_fuse, std::nullopt, {}};
+    PreparedQ4kA8 result{layout, request, bindings, grouped_q51, slot_parallel_q51, glue_fuse, glue_plan.tail_fold,
+        std::nullopt, {}};
     if (integer_down) {
         const moe_q4k_a8::DownRequest down_request{true,moe_q4k_a8::down_numerical_identity(down_type),
             {config.hidden_size,config.intermediate_size,config.expert_count,config.top_k},down_type};
@@ -1726,10 +1912,7 @@ void launch_q4k_a8_typed(const HipMoeExpertsLauncherConfig& config,
     // accumulation clear plus its status write cover the bytes of the clear below.
     const bool producer_status = bindings.status.address != temporary.address + layout.status_offset;
     const bool glue_fuse = prepared.glue_fuse;
-    // The slot-merge tickets directly follow the status word, so the same prologue clear zeroes them.
-    const bool tail_fold = glue_fuse && layout.ticket_offset == layout.status_offset + 4U &&
-        layout.ticket_bytes == 4ULL * moe_slot_merge::ticket_words(config.hidden_size) &&
-        config.top_k <= moe_slot_merge::max_slots && moe_r1_tail_fold_enabled();
+    const bool tail_fold = prepared.tail_fold;  // moe_slot_merge::serial_glue_plan (A8 down producer only)
     if (glue_fuse) {
         moe_q4k_a8::enqueue_serial_prologue_probe(request,bindings,accumulation,
             static_cast<unsigned>((layout.accumulation_bytes + (tail_fold ? 4U + layout.ticket_bytes : 0U)) / 4U),
@@ -1796,15 +1979,29 @@ void launch_q4k_a8_typed(const HipMoeExpertsLauncherConfig& config,
             counter.fetch_add(1,std::memory_order_relaxed);
         }
     } else if (glue_fuse) {
-        moe_q4k_a8::enqueue_down_rawdots(*prepared.a8_down_request,
-            prepared.a8_down_bindings,hip_execution_stream());
+        const float* tail_rawdots = nullptr;
+        if (prepared.a8_down_request) {
+            moe_q4k_a8::enqueue_down_rawdots(*prepared.a8_down_request,
+                prepared.a8_down_bindings,hip_execution_stream());
+            tail_rawdots = reinterpret_cast<const float*>(prepared.a8_down_bindings.rawdots.address);
+        } else {
+            // Float slot-parallel Q5_1 down (admitted only with slot_parallel_q51): its raw dots, then the same tail.
+            auto* rawdots=reinterpret_cast<float*>(temporary.address+layout.rawdots_offset);
+            launch_q51_slot_parallel_dot(workspace,routes,reinterpret_cast<const void*>(tensors.down.runtime->address),
+                config.intermediate_size,config.hidden_size,config.expert_count,config.top_k,rawdots,status,
+                hip_execution_stream());
+            check_hip(hipGetLastError(),"native slot-parallel Q5_1 raw dots (fused tail)");
+            tail_rawdots = rawdots;
+        }
         STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(q4k_a8_serial_tail_kernel<Storage>),dim3(1),dim3(1024),0,hip_execution_stream(),
-            reinterpret_cast<const float*>(prepared.a8_down_bindings.rawdots.address),routes,weights,config.hidden_size,
+            tail_rawdots,routes,weights,config.hidden_size,
             config.expert_count,config.top_k,accumulation,reinterpret_cast<Storage*>(output.address),status,
             config.activation == HipActivationStorage::bf16,reinterpret_cast<DeferredMoeFirstError*>(hip_deferred_moe_status()),
             static_cast<std::uint32_t>(DeferredMoeDomain::q4k_a8));
         check_hip(hipGetLastError(),"Q4K A8 serial fused merge/commit");
-        if (config.q4k_a8_stats) {
+        if (config.q4k_a8_stats && !prepared.a8_down_request) {
+            config.q4k_a8_stats->slot_parallel_q51_submissions.fetch_add(1,std::memory_order_relaxed);
+        } else if (config.q4k_a8_stats) {
             auto& counter = prepared.a8_down_request->weight_type == 7U ?
                 config.q4k_a8_stats->a8_down_q51_submissions : config.q4k_a8_stats->a8_down_q80_submissions;
             counter.fetch_add(1,std::memory_order_relaxed);
@@ -1826,10 +2023,9 @@ void launch_q4k_a8_typed(const HipMoeExpertsLauncherConfig& config,
         }
     } else if(slot_parallel_q51) {
         auto* rawdots=reinterpret_cast<float*>(temporary.address+layout.rawdots_offset);
-        STRIX_HIP_LAUNCH_GGL(Wave32, q51_slot_parallel_dot_kernel,
-            dim3((config.hidden_size+7U)/8U,config.top_k),dim3(kThreads),0,hip_execution_stream(),
-            workspace,routes,reinterpret_cast<const void*>(tensors.down.runtime->address),
-            config.intermediate_size,config.hidden_size,config.expert_count,rawdots,status);
+        launch_q51_slot_parallel_dot(workspace,routes,reinterpret_cast<const void*>(tensors.down.runtime->address),
+            config.intermediate_size,config.hidden_size,config.expert_count,config.top_k,rawdots,status,
+            hip_execution_stream());
         check_hip(hipGetLastError(),"native slot-parallel Q5_1 raw dots");
         STRIX_HIP_LAUNCH_GGL(Wave32, q51_slot_parallel_merge_kernel,
             dim3((config.hidden_size+kThreads-1U)/kThreads),dim3(kThreads),0,hip_execution_stream(),
@@ -2519,12 +2715,10 @@ void enqueue_slot_parallel_probe(const Request& request,const Bindings& b,hipStr
     const q51_grouped_down::Request original_request{true,q51_grouped_down::numerical_identity,request.shape};
     const q51_grouped_down::Bindings original{b.intermediates,b.weights,b.routes,b.route_weights,b.status,b.accumulation};
     q51_grouped_down::enqueue_preflight(original_request,original,stream);
-    STRIX_HIP_LAUNCH_GGL(Wave32, q51_slot_parallel_dot_kernel,
-        dim3((request.shape.hidden+7U)/8U,request.shape.top_k),dim3(kThreads),0,stream,
-        reinterpret_cast<const float*>(b.intermediates.address),
+    launch_q51_slot_parallel_dot(reinterpret_cast<const float*>(b.intermediates.address),
         reinterpret_cast<const std::uint32_t*>(b.routes.address),reinterpret_cast<const void*>(b.weights.address),
-        request.shape.intermediate,request.shape.hidden,request.shape.experts,
-        reinterpret_cast<float*>(b.rawdots.address),reinterpret_cast<const std::uint32_t*>(b.status.address));
+        request.shape.intermediate,request.shape.hidden,request.shape.experts,request.shape.top_k,
+        reinterpret_cast<float*>(b.rawdots.address),reinterpret_cast<const std::uint32_t*>(b.status.address),stream);
     check_hip(hipGetLastError(),"Q5_1 slot-parallel raw dots probe");
     STRIX_HIP_LAUNCH_GGL(Wave32, q51_slot_parallel_merge_kernel,
         dim3((request.shape.hidden+kThreads-1U)/kThreads),dim3(kThreads),0,stream,
@@ -2660,7 +2854,8 @@ __device__ __forceinline__ float known_moe_reduce_leaves(float (&leaf)[8]) {
 // scalar and the staged rows are requested ahead of the weights.
 template <unsigned G, unsigned Outs>
 __global__ __launch_bounds__(256) void known_moe_q51_union_down_kernel(KnownMoeRowsDevice view, KnownMoeCsrDevice csr,
-    std::uint32_t row_count, const void* weights, std::uint32_t intermediate_size, std::uint32_t hidden_size) {
+    std::uint32_t row_count, std::uint32_t groups, const void* weights,
+    std::uint32_t intermediate_size, std::uint32_t hidden_size) {
     std::uint32_t failure = csr.header[0];
     for (std::uint32_t r = 0; r < row_count; ++r) failure |= *view.status[r];
     if (failure) {
@@ -2669,7 +2864,7 @@ __global__ __launch_bounds__(256) void known_moe_q51_union_down_kernel(KnownMoeR
     }
     if (blockIdx.y >= csr.header[2]) return;
     const auto expert = csr.batch_experts[blockIdx.y];
-    const auto groups = (row_count + G - 1U) / G, tile = static_cast<std::uint32_t>(blockIdx.x) / groups;
+    const auto tile = static_cast<std::uint32_t>(blockIdx.x) / groups;
     const auto group = static_cast<std::uint32_t>(blockIdx.x) % groups * G;
     const auto begin = csr.batch_begins[blockIdx.y] + group, end = csr.batch_begins[blockIdx.y + 1U];
     if (begin >= end) return;
@@ -2862,10 +3057,10 @@ hipStream_t known_moe_rows_stream() {
 // striped_weights: the caller checks the row stripes against every weight tensor once.
 KnownMoeRowsPrepared prepare_known_moe_rows(std::span<const ExecutionDispatchContext> rows,
     const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& extra, bool striped_weights = false) {
-    // Other row counts are A8 cohort unions across several windows.
+    // Other row counts are cohort unions across several windows.
     if (rows.size() != 2U && rows.size() != 4U && rows.size() != 8U &&
         !(moe_core::decode_cohort_union_rows(rows.size(), kKnownMoeWideRows) && known_window_cohort_active() &&
-          (config.a8_down_q51 || config.a8_down_q80)))
+          (config.a8_down_q51 || config.a8_down_q80 || moe_experts_known_window_wmma_q51_cohort(config, rows.size()))))
         throw std::invalid_argument("known-window routed rows require R2/R4/R8 or an A8 cohort union (4..128 rows)");
     const auto layout = q51_known_rows::scratch_layout(static_cast<std::uint32_t>(rows.size()),
         config.expert_count, config.top_k);
@@ -3078,9 +3273,12 @@ void known_moe_rows_enqueue(std::span<const ExecutionDispatchContext> rows,
     // Float profile: windows only (a cohort union, so every wide one, is A8).
     if (wide) throw std::invalid_argument("known-window routed rows float profile takes at most 32 rows");
     constexpr unsigned down_group = 2U, down_outputs = 4U;
+    // The prologue caps float CSR batches at active, including repeated slots.
+    // Keep checking status for every physical row, including padding.
+    const auto groups = (active + down_group - 1U) / down_group;
     STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(known_moe_q51_union_down_kernel<down_group, down_outputs>),
-        dim3(config.hidden_size / (8U * down_outputs) * (count / down_group), count * config.top_k), dim3(256), 0, stream,
-        p.narrow(count), p.csr, count, weights, config.intermediate_size, config.hidden_size);
+        dim3(config.hidden_size / (8U * down_outputs) * groups, active * config.top_k), dim3(256), 0, stream,
+        p.narrow(count), p.csr, count, groups, weights, config.intermediate_size, config.hidden_size);
     check_hip(hipGetLastError(), "known-window routed rows shared-decode Q5_1 down");
     }
     const auto finish = [&]<class View, class CombineView>(const View& view, const CombineView* combined) {
@@ -3752,6 +3950,8 @@ struct ExactKnownRows {
     std::uintptr_t arena = 0;
     // Chain of the layer: moe-wave-rows (wave) or block GEMV (q4pf-P1 grouped in `serial`, else `rows` one by one).
     bool wave = true;
+    // A8 envelope union step: declined rows run the serial A8 launcher (a8_serial_rows_enqueue), never the exact chain.
+    bool a8_rows = false;
     MoeExactSerialScratch serial{};
     std::vector<PreparedMoeExperts> rows;
 };
@@ -3769,8 +3969,22 @@ ExactKnownRows<Addr> prepare_exact_known_rows(std::span<const ExecutionDispatchC
         (rows.size() != 2U && rows.size() != 4U && rows.size() != 8U) || known_window_cohort_active())
         throw std::invalid_argument("known-window exact routed rows require one R2/R4/R8 window (no cohort union) or a full-T step");
     validate_config(config);
-    if (!moe_exact_window_rows_profile(config) || config.hidden_size % kExactOut || config.intermediate_size % kExactOut)
-        throw std::invalid_argument("known-window exact routed rows require the BF16 D1 configuration without A8");
+    // A8 envelope union (full-T prompt step only): the rows' views come from an A8-stripped copy (the same bindings,
+    // without the per-row A8 setup the envelope never reads); the kernel id check below still binds the serial A8
+    // selection, and declined rows run launch_moe_experts with `config` itself.
+    const bool a8_envelope = !Cohort && prefill && moe_a8_envelope_prefill_profile(config);
+    if ((!moe_exact_window_rows_profile(config) && !a8_envelope) || config.hidden_size % kExactOut ||
+        config.intermediate_size % kExactOut)
+        throw std::invalid_argument("known-window exact routed rows require the BF16 D1 configuration without A8 "
+                                    "(or a full-T A8 envelope step)");
+    HipMoeExpertsLauncherConfig views = config;
+    if (a8_envelope) {
+        views.q4k_a8g32_gate_up = false;
+        views.batched_slot_activation = false;
+        views.grouped_exact_q51_down = false;
+        views.q51_slot_parallel_down = false;
+        views.wave_rows = false;
+    }
     const auto count = static_cast<std::uint32_t>(rows.size());
     const auto* scope = current_hip_launch_context();
     if (!scope || scope->graph_capture || !scope->stream || scope->stream == hipStreamLegacy ||
@@ -3802,7 +4016,8 @@ ExactKnownRows<Addr> prepare_exact_known_rows(std::span<const ExecutionDispatchC
             !row.arena || !known_window_row_position_follows(rows, r))
             throw std::invalid_argument("known-window exact routed rows source/position/owner differs");
         validate_execution_memory_binding(row.execution_identity, *row.arena, *row.resources->scratch);
-        p[r] = prepare_moe_experts(row, const_cast<HipMoeExpertsLauncherConfig*>(&config));
+        p[r] = prepare_moe_experts(row, a8_envelope ? &views : const_cast<HipMoeExpertsLauncherConfig*>(&config));
+        p[r].config = &config;  // never the local view copy
         const auto& t = p[r].tensors;
         // The layer's chain is launch_typed's: moe-wave-rows when configured and its kinds admit the layer. A full-T H32
         // union (admitted for the WMMA prompt envelope, no exact grouped scratch) falls back to launch_typed per row:
@@ -3810,7 +4025,7 @@ ExactKnownRows<Addr> prepare_exact_known_rows(std::span<const ExecutionDispatchC
         if (r == 0U) {
             h32_prefill = prefill && moe_core::h32::paired(t.gate.manifest->ggml_type, t.up.manifest->ggml_type,
                 t.down.manifest->ggml_type);
-            out.wave = config.wave_rows && !t.fused_gate_up && !h32_prefill &&
+            out.wave = !a8_envelope && config.wave_rows && !t.fused_gate_up && !h32_prefill &&
                 moe_core::moe_wave_rows_triplet(t.gate.manifest->ggml_type, t.up.manifest->ggml_type, t.down.manifest->ggml_type);
         }
         if (t.fused_gate_up || t.gate.runtime->address != p[0].tensors.gate.runtime->address ||
@@ -3843,7 +4058,8 @@ ExactKnownRows<Addr> prepare_exact_known_rows(std::span<const ExecutionDispatchC
     };
 
     // The full-T block-GEMV chain needs scratch for one chunk. Native H32 uses its per-row fallback workspace.
-    if (!out.wave && !h32_prefill && (serial.base || prefill)) {
+    out.a8_rows = a8_envelope;
+    if (!out.wave && !h32_prefill && !a8_envelope && (serial.base || prefill)) {
         if (!serial.base || serial.base % moe_core::exact_grouped_workspace_alignment || !serial.chunk_rows ||
             serial.chunk_rows > moe_core::exact_grouped_max_chunk_rows ||
             serial.bytes < exact_grouped_workspace_bytes(std::min(count, serial.chunk_rows), config) ||
@@ -3899,6 +4115,31 @@ ExactKnownRows<Addr> prepare_exact_known_rows(std::span<const ExecutionDispatchC
     return out;
 }
 #include "moe_core/hip_moe_exact_rows.inc"
+// The window union plan (Summary, status, counts / touched list, offsets, pair lists of q51_known_rows::ExactUnionLayout):
+// one exact_rows_plan_kernel block, or the clear + count + scan + fill + summary dispatches (STRIX_MOE_EXACT_PLAN_FUSED=0,
+// and every step past the block's pair budget or a narrow step over 8 rows). Same plan words either way.
+template <bool Wide, template <class> class Addr>
+void exact_rows_plan(std::uint32_t list_rows, Addr<const std::uint32_t> routes, Addr<const float> weights, std::uint32_t K,
+    std::uint32_t E, std::uint32_t summary_rows, std::uint32_t active, std::uintptr_t arena,
+    const q51_known_rows::ExactUnionLayout& layout, hipStream_t stream, const char* clear_what, const char* summary_what) {
+    const auto at = [&](std::uint64_t offset) { return reinterpret_cast<std::uint32_t*>(arena + offset); };
+    auto* status = at(layout.status);
+    auto* counts = at(layout.counts);
+    auto* summary = reinterpret_cast<q51_known_rows::Summary*>(arena);
+    static const bool fused = strix::envcfg::flag("STRIX_MOE_EXACT_PLAN_FUSED", true);
+    if (fused && moe_core::exact_plan_admitted(list_rows, K, E) && (Wide || (list_rows <= 8U && summary_rows <= 8U))) {
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_plan_kernel<Addr, Wide>), dim3(1), dim3(moe_core::exact_plan_threads),
+            0, stream, routes, weights, list_rows, K, E, summary_rows, active, summary, status, counts, at(layout.offsets),
+            at(layout.pairs));
+        check_hip(hipGetLastError(), summary_what);
+        return;
+    }
+    check_hip(hipMemsetAsync(at(0), 0, layout.offsets, stream), clear_what);
+    exact_grouped_lists(list_rows, K, E, routes, weights, status, counts, counts, at(layout.offsets), at(layout.pairs), stream);
+    STRIX_HIP_LAUNCH_GGL(Wave32, exact_rows_summary_kernel<Wide>, dim3(1), dim3(32), 0, stream, at(layout.offsets), at(layout.pairs),
+        E, K, summary_rows, active, status, summary, counts);
+    check_hip(hipGetLastError(), summary_what);
+}
 // Block-GEMV chain (q4pf-moe): the completion Summary of the last min(count, 8) rows (the 8-row tile's record) in the
 // union workspace, then the rows' serial values: the q4pf-P1 grouped chain chunk by chunk in the serial scratch, or
 // launch_typed row by row (the serial launcher's own function) without one. Inactive rows get a zero routed output.
@@ -3909,15 +4150,11 @@ void exact_serial_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const 
     const std::uint32_t E = config.expert_count, K = config.top_k, H = config.hidden_size;
     const auto at = [&](std::uint64_t offset) { return reinterpret_cast<std::uint32_t*>(x.arena + offset); };
     auto* status = at(x.layout.status);
-    auto* counts = at(x.layout.counts);
     const std::uint32_t summary_first = count > 8U ? count - 8U : 0U;
     const std::uint32_t summary_active = count > 8U ? 8U : active;
-    check_hip(hipMemsetAsync(at(0), 0, x.layout.offsets, stream), "known-window exact routed rows clear");
-    exact_grouped_lists(summary_active, K, E, exact_rows_from(x.routes, summary_first), exact_rows_from(x.weights, summary_first),
-        status, counts, counts, at(x.layout.offsets), at(x.layout.pairs), stream);
-    STRIX_HIP_LAUNCH_GGL(Wave32, exact_rows_summary_kernel<false>, dim3(1), dim3(32), 0, stream, at(x.layout.offsets), at(x.layout.pairs),
-        E, K, count - summary_first, summary_active, status, reinterpret_cast<q51_known_rows::Summary*>(x.arena), counts);
-    check_hip(hipGetLastError(), "known-window exact routed rows summary");
+    exact_rows_plan<false>(summary_active, exact_rows_from(x.routes, summary_first), exact_rows_from(x.weights, summary_first), K, E,
+        count - summary_first, summary_active, x.arena, x.layout, stream, "known-window exact routed rows clear",
+        "known-window exact routed rows summary");
     const auto& t0 = x.rows.front().tensors;
     const bool h32 = moe_core::h32::paired(t0.gate.manifest->ggml_type, t0.up.manifest->ggml_type, t0.down.manifest->ggml_type);
     if (x.serial.base && !h32) {
@@ -3943,6 +4180,28 @@ void exact_serial_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const 
     }
     enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);
 }
+// A8 envelope union step the envelope declines: the union Summary of the last min(count, 8) rows (the 8-row tile's
+// record), then every row through the serial A8 launcher (launch_moe_experts with the serial configuration: the row
+// loop's function, kernel id and bits).
+void a8_serial_rows_enqueue(std::span<const ExecutionDispatchContext> rows, const HipMoeExpertsLauncherConfig& config,
+    const ExactKnownRows<>& x, std::uint32_t count) {
+    if (!x.a8_rows || rows.size() != count) throw std::logic_error("A8 envelope rows fallback outside its step");
+    const auto stream = hip_execution_stream();
+    check_hip(hipPeekAtLastError(), "A8 envelope rows stale error");
+    const std::uint32_t E = config.expert_count, K = config.top_k;
+    const auto at = [&](std::uint64_t offset) { return reinterpret_cast<std::uint32_t*>(x.arena + offset); };
+    auto* status = at(x.layout.status);
+    auto* counts = at(x.layout.counts);
+    const std::uint32_t summary_first = count > 8U ? count - 8U : 0U, summary_rows = count - summary_first;
+    check_hip(hipMemsetAsync(at(0), 0, x.layout.offsets, stream), "A8 envelope rows union clear");
+    exact_grouped_lists(summary_rows, K, E, exact_rows_from(x.routes, summary_first), exact_rows_from(x.weights, summary_first),
+        status, counts, counts, at(x.layout.offsets), at(x.layout.pairs), stream);
+    STRIX_HIP_LAUNCH_GGL(Wave32, exact_rows_summary_kernel<false>, dim3(1), dim3(32), 0, stream, at(x.layout.offsets), at(x.layout.pairs),
+        E, K, summary_rows, summary_rows, status, reinterpret_cast<q51_known_rows::Summary*>(x.arena), counts);
+    check_hip(hipGetLastError(), "A8 envelope rows summary");
+    for (const auto& row : rows) launch_moe_experts(row, const_cast<HipMoeExpertsLauncherConfig*>(&config));
+    enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);
+}
 template <template <class> class Addr>
 void exact_known_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const ExactKnownRows<Addr>& x, std::uint32_t count,
     std::uint32_t active) {
@@ -3959,26 +4218,41 @@ void exact_known_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const E
     auto* counts = at(x.layout.counts);  // the fill cursor after the scan
     auto* offsets = at(x.layout.offsets);
     auto* pairs = at(x.layout.pairs);
-    check_hip(hipMemsetAsync(at(0), 0, x.layout.offsets, stream), "known-window exact routed rows clear");
-    exact_grouped_lists(active, K, E, x.routes, x.weights, status, counts, counts, offsets, pairs, stream);
     auto* summary = reinterpret_cast<q51_known_rows::Summary*>(x.arena);
     constexpr bool wide = std::is_same_v<Addr<float>, ExactCohortAddr<float>>;
-    STRIX_HIP_LAUNCH_GGL(Wave32, exact_rows_summary_kernel<wide>, dim3(1), dim3(32), 0, stream, offsets, pairs, E, K, count, active,
-        status, summary, counts);
-    check_hip(hipGetLastError(), "known-window exact routed rows summary");
+    exact_rows_plan<wide>(active, x.routes, x.weights, K, E, count, active, x.arena, x.layout, stream,
+        "known-window exact routed rows clear", "known-window exact routed rows summary");
     const bool stage_h32 = wave_rows_stage_h32(config, x.gate_kind, x.up_kind, x.down_kind);
     const dim3 gate_up_grid((I + 7U) / 8U, std::min(E, active * K), 2U);
+    const bool stage_weights = wide && serve::cohort_exact_weight_reuse("moeweights");
+    const auto aligned_weights = [](const void* p) { return reinterpret_cast<std::uintptr_t>(p) % 4U == 0U; };
+    const auto gate_up_q4 = [&]<unsigned Ahead>() {
+        if constexpr (wide) {
+            const auto bytes = moe_core::moe_exact_cohort_weight_tile_bytes(active, I,
+                exact_packed_weight_row_bytes<WeightKind::q4_k>(H));
+            if (stage_weights && bytes && aligned_weights(x.gate) && aligned_weights(x.up)) {
+                STRIX_HIP_LAUNCH_GGL(Wave32,
+                    HIP_KERNEL_NAME(exact_rows_gate_up_kernel<WeightKind::q4_k, Addr, WaveLeaf{false, Ahead}, true>),
+                    gate_up_grid, dim3(kThreads), bytes, stream, x.hidden, K, x.gate, x.up, H, I,
+                    counts, summary, offsets, pairs, x.slots, status);
+                return;
+            }
+        }
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_gate_up_kernel<WeightKind::q4_k, Addr, WaveLeaf{false, Ahead}>),
+            gate_up_grid, dim3(kThreads), 0, stream, x.hidden, K, x.gate, x.up, H, I,
+            counts, summary, offsets, pairs, x.slots, status);
+    };
 #define STRIX_EXACT_GATE_UP(kind_name, input_view, stage_value) \
-    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_gate_up_kernel<WeightKind::kind_name, Addr, stage_value>), \
+    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_gate_up_kernel<WeightKind::kind_name, Addr, WaveLeaf{stage_value, 0U}>), \
         gate_up_grid, dim3(kThreads), 0, stream, input_view, K, x.gate, x.up, H, I, counts, summary, offsets, pairs, \
         x.slots, status)
     // Loads-ahead trait (same bits): Q4_K gate/up of whole 256-feature chunks.
     const bool ahead_gate_up = wave_rows_ahead_enabled() && x.gate_kind == WeightKind::q4_k && H % 256U == 0U;
-    if (ahead_gate_up)
-        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_gate_up_kernel<WeightKind::q4_k, Addr, false, kWaveRowsAhead>),
-            gate_up_grid, dim3(kThreads), 0, stream, x.hidden, K, x.gate, x.up, H, I, counts, summary, offsets, pairs, x.slots, status);
-    else switch (x.gate_kind) {
-    case WeightKind::q4_k: STRIX_EXACT_GATE_UP(q4_k, x.hidden, false); break;
+    switch (x.gate_kind) {
+    case WeightKind::q4_k:
+        if (ahead_gate_up) gate_up_q4.template operator()<kWaveRowsAhead>();
+        else gate_up_q4.template operator()<0U>();
+        break;
     case WeightKind::q5_k: STRIX_EXACT_GATE_UP(q5_k, x.hidden, false); break;
     case WeightKind::q8_0: STRIX_EXACT_GATE_UP(q8_0, x.hidden, false); break;
     case WeightKind::iq4_nl: STRIX_EXACT_GATE_UP(iq4_nl, x.hidden, false); break;
@@ -4006,26 +4280,39 @@ void exact_known_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const E
     const auto band = exact_down_band_rows(active, K);
     const dim3 down_grid((H + 7U) / 8U, (active + band - 1U) / band);
     const auto dot_bytes = 8U * band * K * static_cast<unsigned>(sizeof(float));
+    const auto down_native = [&]<WeightKind Kind, unsigned Ahead>() {
+        if constexpr (wide) {
+            const auto bytes = moe_core::moe_exact_cohort_weight_tile_bytes(active, H,
+                exact_packed_weight_row_bytes<Kind>(I), dot_bytes);
+            if (stage_weights && band == active && bytes && aligned_weights(x.down)) {
+                STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_down_kernel<Kind, Addr, WaveLeaf{false, Ahead}, true>),
+                    down_grid, dim3(kThreads), dot_bytes + bytes, stream, exact_read_view(x.slots), x.weights, K,
+                    x.down, I, H, counts, summary, offsets, pairs, active, band, x.accumulation, status);
+                return;
+            }
+        }
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_down_kernel<Kind, Addr, WaveLeaf{false, Ahead}>),
+            down_grid, dim3(kThreads), dot_bytes, stream, exact_read_view(x.slots), x.weights, K, x.down, I, H,
+            counts, summary, offsets, pairs, active, band, x.accumulation, status);
+    };
 #define STRIX_EXACT_GROUPED_DOWN(kind_name, stage_value) \
-    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_down_kernel<WeightKind::kind_name, Addr, stage_value>), \
+    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_down_kernel<WeightKind::kind_name, Addr, WaveLeaf{stage_value, 0U}>), \
         down_grid, dim3(kThreads), dot_bytes, stream, exact_read_view(x.slots), x.weights, K, x.down, I, H, \
         counts, summary, offsets, pairs, active, band, x.accumulation, status)
     // Loads-ahead trait (same bits): Q5_1 / Q4_K down of whole 256-feature chunks, two chunks per group (I = 512).
     constexpr unsigned kExactDownAhead = 2U;
     const bool ahead_down = wave_rows_ahead_enabled() && I % 256U == 0U &&
         (x.down_kind == WeightKind::q5_1 || x.down_kind == WeightKind::q4_k);
-    if (ahead_down && x.down_kind == WeightKind::q5_1)
-        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_down_kernel<WeightKind::q5_1, Addr, false, kExactDownAhead>),
-            down_grid, dim3(kThreads), dot_bytes, stream, exact_read_view(x.slots), x.weights, K, x.down, I, H,
-            counts, summary, offsets, pairs, active, band, x.accumulation, status);
-    else if (ahead_down)
-        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_down_kernel<WeightKind::q4_k, Addr, false, kExactDownAhead>),
-            down_grid, dim3(kThreads), dot_bytes, stream, exact_read_view(x.slots), x.weights, K, x.down, I, H,
-            counts, summary, offsets, pairs, active, band, x.accumulation, status);
-    else switch (x.down_kind) {
-    case WeightKind::q5_1: STRIX_EXACT_GROUPED_DOWN(q5_1, false); break;
+    switch (x.down_kind) {
+    case WeightKind::q5_1:
+        if (ahead_down) down_native.template operator()<WeightKind::q5_1, kExactDownAhead>();
+        else down_native.template operator()<WeightKind::q5_1, 0U>();
+        break;
     case WeightKind::q8_0: STRIX_EXACT_GROUPED_DOWN(q8_0, false); break;
-    case WeightKind::q4_k: STRIX_EXACT_GROUPED_DOWN(q4_k, false); break;
+    case WeightKind::q4_k:
+        if (ahead_down) down_native.template operator()<WeightKind::q4_k, kExactDownAhead>();
+        else down_native.template operator()<WeightKind::q4_k, 0U>();
+        break;
     case WeightKind::q5_k: STRIX_EXACT_GROUPED_DOWN(q5_k, false); break;
     case WeightKind::q6_k: STRIX_EXACT_GROUPED_DOWN(q6_k, false); break;
     case WeightKind::iq4_nl: STRIX_EXACT_GROUPED_DOWN(iq4_nl, false); break;
@@ -4053,6 +4340,15 @@ void exact_known_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const E
 // explicit override) plus the layer's resident image; anything missing keeps the K-quant envelope (decline recorded).
 static const moe_core::grouped_iu4_g64::LayerImage* prompt_w4a4_image(const HipMoeExpertsLauncherConfig& config,
     const ModelRuntimeBinding* model, const moe_q4k_a8::known_rows::KQuantPromptRows& p) {
+    // The W4A4 body writes FP32 raw slot dots (known_rows enqueue_prefill_w4a4 refuses the compact BF16 slot image): with
+    // the envelope's BF16 slot dots resolved on, the layer keeps the envelope (as the fast-prefill site does), by name.
+    // (Route prune already keeps the whole step off the envelope: kquant_prompt_selected.)
+    if (config.prompt_moe_w4a4 && config.prompt_kquant_wmma_bf16) {
+        profile::record_decline({std::string(moe_core::expert_gemm::kOverrideEnv), "w4a4", "K-quant FP16 envelope",
+                                 profile::DeclineOrigin::backend, "", "phase=prefill BF16 slot image resolved on"},
+                                std::cerr);
+        return nullptr;
+    }
     return routed_w4a4_image(config, model, p.gate, p.up, p.down, p.experts, p.hidden, p.intermediate, p.rows, "K-quant FP16 envelope");
 }
 // The load-time H32 IQ4_NL image of a prompt step's layer (kFastPrefillMoeH32Image, TURBO): the envelope reads the image
@@ -4090,6 +4386,10 @@ static moe_q4k_a8::known_rows::KQuantPromptRows kquant_prompt_rows(const HipMoeE
     p.route_weights = {x.weights.base, x.weights.row * sizeof(float)};
     p.output = {x.output.base, x.output.row * sizeof(std::uint16_t)};
     p.compact_rawdots = config.prompt_kquant_wmma_bf16;
+    if (config.prompt_kquant_bf16_code)
+        p.operand = moe_q4k_a8::known_rows::KQuantPromptOperand::Bf16CodeScale;
+    else if (config.prompt_kquant_bf16_activation)
+        p.operand = moe_q4k_a8::known_rows::KQuantPromptOperand::Bf16Activation;
     return p;
 }
 // One decision for preflight and launch: the envelope runs only when its contract, the reservation made at window setup
@@ -4115,36 +4415,62 @@ void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispat
     const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& window, MoeExactSerialScratch serial) {
     const auto count = static_cast<std::uint32_t>(rows.size());
     const auto x = prepare_exact_known_rows(rows, config, window, serial, true);
+    // A step the envelope does not run keeps its serial arithmetic: the exact chain, or the A8 row launcher for an A8
+    // envelope union step.
+    const auto declined = [&] {
+        if (x.a8_rows) a8_serial_rows_enqueue(rows, config, x, count);
+        else exact_known_rows_enqueue(config, x, count, 0U);
+    };
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
     auto p = kquant_prompt_rows(config, x, count);
     const bool native_h32 = moe_core::h32::paired(p.gate_type, p.up_type, p.down_type);
     if (!config.prompt_kquant_wmma || !kquant_prompt_runtime_admitted(native_h32, strix::q4k_a8_runtime_enabled())) {
-        exact_known_rows_enqueue(config, x, count, 0U);
+        declined();
         return;
     }
     p.w4a4 = prompt_w4a4_image(config, rows.front().resources->model_weights, p);
     prompt_h32_image(config, rows.front().resources->model_weights, p);
-    if (!kquant_prompt_selected(config, p)) { exact_known_rows_enqueue(config, x, count, 0U); return; }
+    // The operand is part of the admission (the Q5_1 down triplet has no BF16 code operand): set it before selecting.
+    if (config.prompt_kquant_bf16_code)
+        p.operand = moe_q4k_a8::known_rows::KQuantPromptOperand::Bf16CodeScale;
+    if (!kquant_prompt_selected(config, p)) { declined(); return; }
     const auto stream = hip_execution_stream();
     check_hip(hipPeekAtLastError(), "prompt MoE WMMA stale error");
     const std::uint32_t E = config.expert_count, K = config.top_k;
     const auto at = [&](std::uint64_t offset) { return reinterpret_cast<std::uint32_t*>(x.arena + offset); };
     auto* status = at(x.layout.status);
-    auto* counts = at(x.layout.counts);
     const std::uint32_t summary_first = count > 8U ? count - 8U : 0U, summary_rows = count - summary_first;
-    check_hip(hipMemsetAsync(at(0), 0, x.layout.offsets, stream), "prompt MoE WMMA union clear");
-    exact_grouped_lists(summary_rows, K, E, exact_rows_from(x.routes, summary_first), exact_rows_from(x.weights, summary_first),
-        status, counts, counts, at(x.layout.offsets), at(x.layout.pairs), stream);
-    STRIX_HIP_LAUNCH_GGL(Wave32, exact_rows_summary_kernel<false>, dim3(1), dim3(32), 0, stream, at(x.layout.offsets), at(x.layout.pairs),
-        E, K, summary_rows, summary_rows, status, reinterpret_cast<q51_known_rows::Summary*>(x.arena), counts);
-    check_hip(hipGetLastError(), "prompt MoE WMMA summary");
+    exact_rows_plan<false>(summary_rows, exact_rows_from(x.routes, summary_first), exact_rows_from(x.weights, summary_first), K, E,
+        summary_rows, summary_rows, x.arena, x.layout, stream, "prompt MoE WMMA union clear", "prompt MoE WMMA summary");
     p.status_or = status;
-    if (config.prompt_kquant_bf16_code)
-        p.operand = moe_q4k_a8::known_rows::KQuantPromptOperand::Bf16CodeScale;
     moe_q4k_a8::known_rows::enqueue_kquant_prompt(p, stream);
     enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);
 #else
-    exact_known_rows_enqueue(config, x, count, 0U);
+    declined();
+#endif
+}
+bool moe_experts_known_window_wmma_q51_cohort(const HipMoeExpertsLauncherConfig& config, std::size_t rows) {
+#ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
+    return config.q4k_a8g32_gate_up && config.grouped_exact_q51_down && config.q51_slot_parallel_down &&
+        config.deferred_moe_status && config.activation==HipActivationStorage::bf16 &&
+        !config.a8_down_q51 && !config.a8_down_q80 && rows<=moe_q4k_a8::known_rows::max_union_rows &&
+        rows%2U==0U && moe_q4k_a8::wmma_window_shape(config.hidden_size,config.intermediate_size,
+            static_cast<unsigned>(rows)) && moe_q4k_a8::wmma_window_enabled();
+#else
+    (void)config; (void)rows;
+    return false;
+#endif
+}
+bool moe_experts_known_window_wmma_q51_layer(const ExecutionDispatchContext& row,
+    const HipMoeExpertsLauncherConfig& config) {
+#ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
+    const auto p=prepare_moe_experts(row,const_cast<HipMoeExpertsLauncherConfig*>(&config));
+    const auto& t=p.tensors;
+    return p.quantized && p.quantized->slot_parallel_q51 && !t.fused_gate_up &&
+        t.gate.manifest->ggml_type==12U && t.up.manifest->ggml_type==12U && t.down.manifest->ggml_type==7U;
+#else
+    (void)row; (void)config;
+    return false;
 #endif
 }
 bool moe_experts_known_window_exact_cohort_layer(const ExecutionDispatchContext& row,
@@ -4354,13 +4680,17 @@ std::array<double, 2> known_moe_commit_combine_selftest(std::uint32_t rows, std:
     throw std::invalid_argument("commit + combine self-test requires built A8 runtime");
 #endif
 }
-std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32_t down_ggml_type, std::uint32_t seed) {
-    // Qwen4-35B-A3B routed geometry; BF16 streams; separate Q4_K gate/up; Q4_K or Q5_K down.
+std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32_t down_ggml_type, std::uint32_t seed,
+    std::uint32_t chunk_rows, int tile_mode) {
+    // Qwen4-35B-A3B routed geometry; BF16 streams; separate Q4_K gate/up; Q4_K, Q5_K, Q6_K or Q5_1 down (the Q4_K file).
     HipMoeExpertsLauncherConfig c{};
     c.hidden_size = 2048U; c.intermediate_size = 512U; c.expert_count = 256U; c.top_k = 8U;
     const std::uint32_t H = c.hidden_size, I = c.intermediate_size, E = c.expert_count, K = c.top_k;
-    if (rows == 0U || rows > 8192U || (down_ggml_type != 12U && down_ggml_type != 13U && down_ggml_type != 14U))
-        throw std::invalid_argument("exact grouped self-test: rows 1..8192, down type 12, 13 or 14");
+    if (rows == 0U || rows > 8192U ||
+        (down_ggml_type != 12U && down_ggml_type != 13U && down_ggml_type != 14U && down_ggml_type != 7U))
+        throw std::invalid_argument("exact grouped self-test: rows 1..8192, down type 7, 12, 13 or 14");
+    if (chunk_rows > 8192U) throw std::invalid_argument("exact grouped self-test: chunk rows 0..8192");
+    const std::uint32_t chunk = chunk_rows ? chunk_rows : moe_core::exact_grouped_max_chunk_rows;
     std::uint64_t state = 0x2545f4914f6cdd1dULL ^ (static_cast<std::uint64_t>(seed) << 21U) ^ rows;
     const auto next = [&] { state ^= state << 13U; state ^= state >> 7U; state ^= state << 17U; return state; };
     const auto kblocks = [&](std::uint64_t blocks, std::uint32_t block_bytes) {
@@ -4375,8 +4705,10 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
     const auto gate = kblocks(static_cast<std::uint64_t>(E) * I * (H / 256U), sizeof(Q4KBlock));
     const auto up = kblocks(static_cast<std::uint64_t>(E) * I * (H / 256U), sizeof(Q4KBlock));
     constexpr std::uint32_t q6k_block = 210U;  // ql[128] qh[64] scales[16] d (FP16 at byte 208)
-    auto down = kblocks(static_cast<std::uint64_t>(E) * H * (I / 256U),
-        down_ggml_type == 12U ? sizeof(Q4KBlock) : down_ggml_type == 13U ? sizeof(Q5KBlock) : q6k_block);
+    // Q5_1: 32-element blocks with FP16 d and m in the first four bytes (kblocks writes both).
+    auto down = down_ggml_type == 7U ? kblocks(static_cast<std::uint64_t>(E) * H * (I / 32U), sizeof(Q51Block)) :
+        kblocks(static_cast<std::uint64_t>(E) * H * (I / 256U),
+            down_ggml_type == 12U ? sizeof(Q4KBlock) : down_ggml_type == 13U ? sizeof(Q5KBlock) : q6k_block);
     if (down_ggml_type == 14U)
         for (std::size_t i = 0; i < down.size(); i += q6k_block) {
             const auto d = static_cast<std::uint16_t>(0x1400U + next() % 0xc00U);
@@ -4409,13 +4741,14 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
     auto* grouped_out = static_cast<std::uint16_t*>(upload(nullptr, out_bytes));
     check_hip(hipMemset(serial_out, 0x5a, out_bytes), "self-test poison"); check_hip(hipMemset(grouped_out, 0xa5, out_bytes), "self-test poison");
     auto* serial_ws = static_cast<float*>(upload(nullptr, (2U * I + H) * 4U + 4U));
-    const auto ws_bytes = exact_grouped_workspace_bytes(std::min(rows, moe_core::exact_grouped_max_chunk_rows), c);  // one chunk, as the full-T prompt step
+    const auto ws_bytes = exact_grouped_workspace_bytes(std::min(rows, chunk), c);  // one chunk, as the full-T prompt step
     void* grouped_ws = upload(nullptr, ws_bytes);
     hipEvent_t ev[3];
     for (auto& e : ev) check_hip(hipEventCreate(&e), "self-test event");
     // Serial: launch_typed's sequence per row (separate gate/up), the kernels and grids of the row loop.
     check_hip(hipEventRecord(ev[0], nullptr), "self-test event");
-    const auto down_kind = down_ggml_type == 12U ? WeightKind::q4_k : down_ggml_type == 13U ? WeightKind::q5_k : WeightKind::q6_k;
+    const auto down_kind = down_ggml_type == 12U ? WeightKind::q4_k : down_ggml_type == 13U ? WeightKind::q5_k :
+        down_ggml_type == 7U ? WeightKind::q5_1 : WeightKind::q6_k;
     for (std::uint32_t r = 0; r < rows; ++r) {
         auto* acc = serial_ws + 2U * I; auto* status = reinterpret_cast<std::uint32_t*>(acc + H);
         check_hip(hipMemsetAsync(acc, 0, H * 4U + 4U, nullptr), "self-test clear");
@@ -4433,6 +4766,9 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
             else if (down_kind == WeightKind::q6_k)
                 STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_down_accumulate_kernel<float, WeightKind::q6_k>), dim3(H), dim3(kThreads), 0, nullptr,
                     serial_ws, droute + r * K, dweight + r * K, s, dd, I, H, E, acc, status, nullptr);
+            else if (down_kind == WeightKind::q5_1)
+                STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_down_accumulate_kernel<float, WeightKind::q5_1>), dim3(H), dim3(kThreads), 0, nullptr,
+                    serial_ws, droute + r * K, dweight + r * K, s, dd, I, H, E, acc, status, nullptr);
             else
                 STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_down_accumulate_kernel<float, WeightKind::q5_k>), dim3(H), dim3(kThreads), 0, nullptr,
                     serial_ws, droute + r * K, dweight + r * K, s, dd, I, H, E, acc, status, nullptr);
@@ -4442,12 +4778,13 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
     }
     check_hip(hipGetLastError(), "self-test serial");
     check_hip(hipEventRecord(ev[1], nullptr), "self-test event");
-    // Grouped: chunk after chunk of moe_core::exact_grouped_max_chunk_rows rows in one chunk's scratch (exact_serial_rows_enqueue).
-    for (std::uint32_t first = 0; first < rows; first += moe_core::exact_grouped_max_chunk_rows)
-        enqueue_exact_grouped_moe<std::uint16_t>(c, std::min(moe_core::exact_grouped_max_chunk_rows, rows - first),
+    // Grouped: chunk after chunk of `chunk` rows in one chunk's scratch (exact_serial_rows_enqueue).
+    for (std::uint32_t first = 0; first < rows; first += chunk)
+        enqueue_exact_grouped_moe<std::uint16_t>(c, std::min(chunk, rows - first),
             {din + static_cast<std::size_t>(first) * H, H, 0}, {droute + static_cast<std::size_t>(first) * K, K, 1},
             {dweight + static_cast<std::size_t>(first) * K, K, 1}, {grouped_out + static_cast<std::size_t>(first) * H, H, 0},
-            WeightKind::q4_k, dg, WeightKind::q4_k, du, false, down_kind, dd, grouped_ws, ws_bytes, nullptr, first == 0U);
+            WeightKind::q4_k, dg, WeightKind::q4_k, du, false, down_kind, dd, grouped_ws, ws_bytes, nullptr, first == 0U,
+            tile_mode);
     check_hip(hipEventRecord(ev[2], nullptr), "self-test event");
     check_hip(hipDeviceSynchronize(), "self-test sync");
     float serial_ms = 0.0F, grouped_ms = 0.0F;
@@ -4696,14 +5033,33 @@ Result run_typed(const Case& c, Rng& rng) {
         launch_projection_by_kind(gk, in, r, slot, bu, c.hidden, c.intermediate, c.experts,
             rs + 2ULL * slot * c.intermediate + c.intermediate, st);
     }
-    launch_wave_rows_gate_up(gk, in, r, c.top_k, bg, bu, c.hidden, c.intermediate, c.experts,
-        static_cast<float*>(wave_slots.p), st, c.pair);
     const auto* inter = static_cast<const float*>(d_inter.p);
+    // stage_h32 arm: the production staging sequence (launch_typed wave chain): the token input and each slot's
+    // activation are rotated into the H32 basis once, and the staged leaves must give the reference bits.
+    const bool stage = c.stage_h32 && gk == WeightKind::h32_iq4_nl && dk == gk &&
+        c.hidden % moe_core::h32::width == 0U && c.intermediate % moe_core::h32::width == 0U;
+    if (c.stage_h32 && !stage) throw std::invalid_argument("moe-wave-rows probe stage_h32 needs an H32 triplet on K32 widths");
+    DeviceBytes staged_in(stage ? out_bytes : 4U), staged_inter(stage ? slot_bytes : 4U);
+    if (stage) {
+        auto* sin = static_cast<float*>(staged_in.p);
+        auto* sinter = static_cast<float*>(staged_inter.p);
+        check_hip(hipMemcpy(sinter, inter, slot_bytes, hipMemcpyDeviceToDevice), "probe staged slots");
+        launch_wave_rows_stage_h32_input(ExactAddr<const Input>{in, 0U, 0U}, ExactAddr<float>{sin, 0U, 0U}, c.hidden, 1U, st);
+        launch_wave_rows_gate_up<true>(gk, static_cast<const float*>(sin), r, c.top_k, bg, bu, c.hidden, c.intermediate,
+            c.experts, static_cast<float*>(wave_slots.p), st, c.pair);
+        launch_wave_rows_stage_h32_input(ExactAddr<const float>{inter, 2ULL * c.intermediate, 0U},
+            ExactAddr<float>{sinter, 2ULL * c.intermediate, 0U}, c.intermediate, c.top_k, st);
+        launch_wave_rows_down(dk, sinter, r, rw, c.top_k, bd, c.intermediate, c.hidden, c.experts,
+            static_cast<float*>(wave_out.p), st, c.pair, false, true);
+    } else {
+        launch_wave_rows_gate_up(gk, in, r, c.top_k, bg, bu, c.hidden, c.intermediate, c.experts,
+            static_cast<float*>(wave_slots.p), st, c.pair);
+        launch_wave_rows_down(dk, inter, r, rw, c.top_k, bd, c.intermediate, c.hidden, c.experts,
+            static_cast<float*>(wave_out.p), st, c.pair);
+    }
     for (std::uint32_t slot = 0; slot < c.top_k; ++slot)
         launch_down_by_kind<float>(dk, inter + 2ULL * slot * c.intermediate, r, rw, slot, bd, c.intermediate,
             c.hidden, c.experts, static_cast<float*>(ref_out.p), st);
-    launch_wave_rows_down(dk, inter, r, rw, c.top_k, bd, c.intermediate, c.hidden, c.experts,
-        static_cast<float*>(wave_out.p), st, c.pair);
     // Q4_K C8 verifies sixteen rows with top-8. Also exercise the
     // narrower envelope for packs with a larger fan-out.
     const std::uint32_t window = c.window_rows ? c.window_rows : (c.top_k <= 8U ? 16U : 8U);
@@ -4800,6 +5156,25 @@ Result run_typed(const Case& c, Rng& rng) {
         differing(expected, download(segmented_out, window_out_bytes));
     result.gate_up_bytes = slot_bytes;
     result.gate_up_differing_bytes = differing(download(ref_slots, slot_bytes), download(wave_slots, slot_bytes));
+    if (gk == WeightKind::q4_k && c.hidden % 256U == 0U && !c.pair) {
+        STRIX_HIP_LAUNCH_GGL(Wave32, batched_routed_activation_kernel,
+            dim3((c.intermediate + kThreads - 1U) / kThreads, c.top_k), dim3(kThreads), 0, stream,
+            static_cast<float*>(wave_slots.p), c.intermediate, st);
+        check_hip(hipGetLastError(), "wave-rows probe separate activation");
+        check_hip(hipMemsetAsync(ref_slots.p, 0xFF, slot_bytes, stream), "wave-rows probe poison fused slots");
+        launch_wave_rows_gate_up(gk, in, r, c.top_k, bg, bu, c.hidden, c.intermediate, c.experts,
+            static_cast<float*>(ref_slots.p), st, false, false, true);
+        check_hip(hipStreamSynchronize(stream), "wave-rows probe fused activation drain");
+        const auto separate = download(wave_slots, slot_bytes);
+        const auto fused = download(ref_slots, slot_bytes);
+        const auto active_bytes = static_cast<std::size_t>(c.intermediate) * sizeof(float);
+        for (std::uint32_t slot = 0; slot < c.top_k; ++slot) {
+            const auto offset = 2U * slot * active_bytes;
+            result.fused_activation_bytes += active_bytes;
+            for (std::size_t i = offset; i < offset + active_bytes; ++i)
+                result.fused_activation_differing_bytes += separate[i] != fused[i];
+        }
+    }
     result.down_bytes = out_bytes;
     result.down_differing_bytes = differing(download(ref_out, out_bytes), download(wave_out, out_bytes));
     return result;

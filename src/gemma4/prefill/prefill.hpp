@@ -35,7 +35,8 @@ struct Chunk {
                                       std::uint32_t admitted_context = max_positions);
 // Host/runtime levers of the prefill chunk. A set bit in ChunkResult::levers
 // says the lever ran for that chunk. For exact levers, STRIX_G4_PREFILL_<NAME>=0
-// turns them off. CHUNK1024 is opt-in (STRIX_G4_PREFILL_CHUNK1024=1), preserving 512-row default.
+// turns them off. CHUNK1024 is default on as well: bitwise within WMMA (attention runs in the same 512-row
+// pieces) and its buffers are sized for max_chunk_rows on WMMA whether or not it runs.
 // The switches are read per chunk so one process can A/B them.
 enum Lever : std::uint32_t {
     lever_pinned_taps = 1U << 0U, // PINNED_TAPS: taps/hidden through pinned asynchronous copies, only when consumed
@@ -92,7 +93,6 @@ template <class F> void for_each_attention_piece(std::uint64_t start, unsigned r
     for (const auto& l : lever_names)
         if (l.bit == bit) {
             const auto* p = levers::raw(l.toggle);
-            if (bit == lever_chunk_1024) return p && *p && std::string_view(p) != "0";
             return !p || std::string_view(p) != "0";
         }
     return false;

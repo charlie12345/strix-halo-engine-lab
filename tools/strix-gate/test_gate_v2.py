@@ -699,6 +699,29 @@ class ClassRule(unittest.TestCase):
         self.assertEqual(p["state"], "FAIL")
         self.assertFalse(p["checks"]["flip_ratio"])
 
+    def test_route_sites_report_worst_layer_without_changing_the_verdict(self):
+        def side(ids3, slots=100):
+            per = {1: [slots, 10], 2: [slots, 10], 3: [slots, ids3]}
+            return {"slots": 3 * slots, "ids": sum(v[1] for v in per.values()), "per_layer": per}
+        flips = [{"cand": side(40), "null": side(10)}]
+        p = v2.verdict(pack(self.rng), flips)
+        rs = p["flips"]["route_sites"]
+        self.assertEqual(rs["worst"], {"layer": 3, "ratio": 4.0, "cand_flips": 40, "null_flips": 10})
+        self.assertEqual((rs["over_limit"], rs["count"]), (1, 3))
+        self.assertEqual(p["flips"]["ratio"], 60 / 30)  # pooled ratio unchanged, still the gate
+        self.assertEqual(p["state"], "FAIL")
+        self.assertFalse(p["checks"]["flip_ratio"])
+        self.assertNotIn("route_sites", p["checks"])
+        self.assertIn("ROUTE-SITES worst L3 ratio 4.00 (cand 40 / null 10); sites over 1.5: 1/3", v2.pooled_line(p))
+
+    def test_route_sites_null_zero_never_divides(self):
+        flips = [{"cand": {"slots": 10, "ids": 3, "per_layer": {0: [10, 3], 1: [10, 0]}},
+                  "null": {"slots": 10, "ids": 0, "per_layer": {0: [10, 0], 1: [10, 0]}}}]
+        rs = v2.route_sites(flips, 1.5)
+        self.assertEqual(rs["worst"]["ratio"], float("inf"))
+        self.assertEqual([x["ratio"] for x in rs["sites"]], [float("inf"), 1.0])
+        self.assertIsNone(v2.route_sites([{"cand": {"slots": 1, "ids": 0}, "null": {"slots": 1, "ids": 0}}], 1.5))
+
     def test_turbo_keeps_the_window_rule(self):
         w = kwin("t", "chat", self.rng, kl=0.2, null_kls=(0.01, 0.01, 0.01), limits=v2.TURBO_LIMITS)
         self.assertNotIn("advisory", w)

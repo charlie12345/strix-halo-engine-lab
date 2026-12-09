@@ -10,6 +10,7 @@
 #include "strix/model_content_hash.hpp"
 #include "strix/pair/failure.hpp"
 #include "strix/pair/lockstep.hpp"
+#include "strix/pair/mode.hpp"
 #if __has_include("strix/deepseek41_serve_control.hpp")
 #include "strix/deepseek41_serve_control.hpp"
 #endif
@@ -25,6 +26,7 @@
 #include "strix/serve/deepseek_chat.hpp"
 #include "strix/serve/prefill_admission.hpp"
 #include "strix/serve/prefill_group.hpp"
+#include "strix/serve/step_gap.hpp"
 #include "strix/ds41_dense_plan.hpp"
 #include "strix/serve/session_api.hpp"
 #include "strix/serve/session_reservation.hpp"

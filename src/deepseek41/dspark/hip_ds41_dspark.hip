@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -602,6 +603,9 @@ struct DeviceDrafter::Impl {
         std::array<float, block_size> confidence;
     };
     std::optional<device::HipStreamReadback<DraftReply>> draft_reply;
+    Buffer<DraftReply> batch_reply;
+    Buffer<std::uint32_t> batch_tokens;
+    Buffer<float> batch_rope;
     // Candidate-form Markov chain (STRIX_DS41_DSPARK_MARKOV=cand; kernels in dspark_common/markov_cand_kernels.hpp). The
     // domain (core ids, then extras) splits in two halves by position as in local_rows(); every chain step of row k scores
     // each half's top-C of row k's head logits (value desc, position asc) and H, the |H| domain ids of largest Markov-head
@@ -762,16 +766,18 @@ struct DeviceDrafter::Impl {
     unsigned wide_rows = 1;
     bool gpu_routes = true;     // STRIX_DS41_DSPARK_GPU_ROUTES=0 builds the MoE routes on the host
     std::vector<float> rope_host;
-    void upload_rope(std::uint64_t first, std::uint32_t rows) {
-        check(hipStreamSynchronize(stream), "rope table reuse");
-        auto& t = rope_host;
-        t.assign(static_cast<std::size_t>(rows) * rope_dim, 0.0F);
+    static void fill_rope(std::uint64_t first, std::uint32_t rows, std::span<float> t) {
         for (std::uint32_t r = 0; r < rows; ++r) {
             const auto row = rope_row(first + r);
             std::copy(row.c.begin(), row.c.end(), t.begin() + static_cast<std::ptrdiff_t>(r) * rope_dim);
             std::copy(row.s.begin(), row.s.end(), t.begin() + static_cast<std::ptrdiff_t>(r) * rope_dim + rope_dim / 2U);
         }
-        rope_table.upload(t.data(), t.size(), stream);
+    }
+    void upload_rope(std::uint64_t first, std::uint32_t rows) {
+        check(hipStreamSynchronize(stream), "rope table reuse");
+        rope_host.resize(static_cast<std::size_t>(rows) * rope_dim);
+        fill_rope(first, rows, rope_host);
+        rope_table.upload(rope_host.data(), rope_host.size(), stream);
     }
     // kv entries of `rows` rows of xin (stage input) at positions first..: into the ring or `linear`.
     void kv_entries(const DeviceStage& s, const float* xin, std::uint32_t rows, std::uint64_t first, std::uint8_t* linear) {
@@ -1259,6 +1265,64 @@ void DeviceTapStaging::flush(std::uint32_t slot) {
 }
 
 Draft DeviceDrafter::draft(std::uint32_t token, bool keep_logits, DraftTimes* times, std::uint32_t depth) {
+    return draft_impl(token, keep_logits, times, depth, nullptr, nullptr, nullptr);
+}
+
+std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requests) {
+    if (requests.empty()) return {};
+    auto& m = *impl_;
+    if (m.world != 1U || requests.size() > sequences())
+        throw std::invalid_argument("ds41 dspark independent draft batch geometry");
+    const auto selected_before = selected();
+    const auto count = requests.size();
+    constexpr auto token_words = block_size + 1U;
+    constexpr auto rope_words = std::size_t{block_size} * rope_dim;
+    std::vector<std::uint32_t> tokens(count * token_words, noise_token);
+    std::vector<float> rope(count * rope_words);
+    std::vector<Draft> drafts(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& request = requests[i];
+        if (request.sequence >= sequences() || request.token >= vocab || request.depth == 0U || request.depth > block_size)
+            throw std::invalid_argument("ds41 dspark independent draft batch member");
+    }
+    if (m.batch_reply.count < count) {
+        m.batch_tokens = Buffer<std::uint32_t>(count * token_words);
+        m.batch_rope = Buffer<float>(count * rope_words);
+        m.batch_reply = Buffer<Impl::DraftReply>(count);
+        check(hipMemsetAsync(m.batch_reply.data, 0, count * sizeof(Impl::DraftReply), m.stream),
+              "initialize batch draft replies");
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        select(requests[i].sequence);
+        tokens[i * token_words] = requests[i].token;
+        tokens[(i + 1U) * token_words - 1U] = 0U;
+        Impl::fill_rope(m.next, block_size, std::span(rope).subspan(i * rope_words, rope_words));
+    }
+    try {
+        m.batch_tokens.upload(tokens.data(), tokens.size(), m.stream);
+        m.batch_rope.upload(rope.data(), rope.size(), m.stream);
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& request = requests[i];
+            select(request.sequence);
+            drafts[i] = draft_impl(request.token, false, nullptr, request.depth, m.batch_tokens.data + i * token_words,
+                                   m.batch_rope.data + i * rope_words, m.batch_reply.data + i);
+        }
+        const auto replies = m.batch_reply.download(m.stream, count);
+        for (std::size_t i = 0; i < count; ++i) {
+            std::copy_n(replies[i].tokens.begin(), requests[i].depth + 1U, drafts[i].tokens.begin());
+            std::copy_n(replies[i].confidence.begin(), requests[i].depth, drafts[i].confidence.begin());
+        }
+    } catch (...) {
+        (void)hipStreamSynchronize(m.stream);
+        select(selected_before);
+        throw;
+    }
+    select(selected_before);
+    return drafts;
+}
+
+Draft DeviceDrafter::draft_impl(std::uint32_t token, bool keep_logits, DraftTimes* times, std::uint32_t depth,
+                                const std::uint32_t* batch_tokens, const float* batch_rope, void* batch_reply) {
     using clock = std::chrono::steady_clock;
     auto& m = *impl_;
     constexpr std::uint32_t rows = block_size;
@@ -1269,8 +1333,15 @@ Draft DeviceDrafter::draft(std::uint32_t token, bool keep_logits, DraftTimes* ti
     const std::uint64_t first = m.next, oldest = std::max(first > window ? first - window : std::uint64_t{0}, m.start);
     const auto ring_keys = static_cast<std::uint32_t>(first - oldest);
     std::uint32_t block_tokens[block_size + 1U] = {token, noise_token, noise_token, noise_token, noise_token, 0U};
-    m.tokens.upload(block_tokens, block_size + 1U, m.stream);
-    m.upload_rope(first, rows);
+    if (batch_reply) {
+        check(hipMemcpyAsync(m.tokens.data, batch_tokens, sizeof(block_tokens), hipMemcpyDeviceToDevice, m.stream),
+              "batch draft token staging");
+        check(hipMemcpyAsync(m.rope_table.data, batch_rope, std::size_t{rows} * rope_dim * sizeof(float),
+                             hipMemcpyDeviceToDevice, m.stream), "batch draft rope staging");
+    } else {
+        m.tokens.upload(block_tokens, block_size + 1U, m.stream);
+        m.upload_rope(first, rows);
+    }
     enqueue_embed_block(m.token_embd.data, m.tokens.data, rows, m.streams.data, m.stream);
     const float* pre = m.identity.data;
     Draft out;
@@ -1313,13 +1384,20 @@ Draft DeviceDrafter::draft(std::uint32_t token, bool keep_logits, DraftTimes* ti
     enqueue_hc_pre(m.streams.data, depth, pre, mix_count, m.x.data, m.stream);
     enqueue_rms_norm(m.x.data, depth, hidden, m.final_norm.data, m.xn.data, m.stream);
     m.head(depth);
-    if (m.draft_reply) {
-        const auto reply = m.draft_reply->receive(m.stream, [&](auto& frame, auto copy) {
+    if (auto* reply = static_cast<Impl::DraftReply*>(batch_reply)) {
+        auto* storage = reinterpret_cast<std::byte*>(reply);
+        check(hipMemcpyAsync(storage + offsetof(Impl::DraftReply, tokens), m.tokens.data,
+                             (depth + 1U) * sizeof(std::uint32_t), hipMemcpyDeviceToDevice, m.stream),
+              "batch draft token reply");
+        check(hipMemcpyAsync(storage + offsetof(Impl::DraftReply, confidence), m.confidence_out.data,
+                             depth * sizeof(float), hipMemcpyDeviceToDevice, m.stream), "batch draft confidence reply");
+    } else if (m.draft_reply) {
+        const auto received = m.draft_reply->receive(m.stream, [&](auto& frame, auto copy) {
             copy(std::span(frame.tokens).first(depth + 1U), m.tokens.data, "draft tokens readback");
             copy(std::span(frame.confidence).first(depth), m.confidence_out.data, "draft confidence readback");
         }, "draft reply completion");
-        std::copy_n(reply.tokens.begin(), depth + 1U, out.tokens.begin());
-        std::copy_n(reply.confidence.begin(), depth, out.confidence.begin());
+        std::copy_n(received.tokens.begin(), depth + 1U, out.tokens.begin());
+        std::copy_n(received.confidence.begin(), depth, out.confidence.begin());
     } else {
         const auto tokens = m.tokens.download(m.stream, depth + 1U);
         const auto conf = m.confidence_out.download(m.stream, depth);

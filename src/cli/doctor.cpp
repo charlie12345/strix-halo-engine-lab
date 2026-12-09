@@ -275,7 +275,8 @@ int launch_native(const Request& req, const model_registry::Entry& entry,
                   const model_description::ModelDescription& description, const fs::path& data, std::ostream& out) {
     const auto bin = executable_directory();
     const auto support_data = fs::exists(data / "support/matrix.toml") ? data : data_directory(bin);
-    return launch(req, {entry}, &description, bin, support_data, NativeProbes(support_data), executable_exists, out);
+    return launch(req, {entry}, &description, bin, req.pair ? data : support_data,
+        NativeProbes(support_data), executable_exists, out);
 }
 
 int main(const std::vector<std::string>& args) {

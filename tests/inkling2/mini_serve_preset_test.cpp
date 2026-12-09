@@ -94,6 +94,97 @@ int main() {
         check(!out.active && out.exported.empty() && out.receipt.empty() && !out.tier, "unset preset is inert");
         env.values[sp::kEnv] = "off";
         check(!cli_shape(env, "hip", std::nullopt, false, false).active, "preset=off is inert");
+        check(!cli_shape(env, "hip", prof::Name::turbo, false, false).active, "preset=off opts --profile turbo out");
+    }
+
+    // TURBO default on HIP (Preset::tier_default): unset preset + explicit --profile turbo + drafter admitted binds
+    // the speculative member set; any other tier, backend, or drafter/speculation off leaves the tier column alone.
+    {
+        FakeEnv env;
+        for (const bool server : {false, true}) {
+            const auto out = server ? server_shape(env, "hip", prof::Name::turbo, false, false, std::nullopt)
+                                    : cli_shape(env, "hip", prof::Name::turbo, false, false);
+            check(out.active && out.tier == prof::Name::turbo, "unset preset: --profile turbo on HIP binds turbo-wide");
+            check(out.exported.size() == members.size(), "tier default exports every speculative member");
+            for (const auto& member : members)
+                check(out.exported.contains(std::string(member.env)) &&
+                          out.exported.at(std::string(member.env)) == member.value,
+                      "tier default member: " + std::string(member.env));
+            check(out.receipt.rfind("strix-serve-preset/v1 preset=turbo-wide(tier-default) backend=hip tier=turbo(explicit) ",
+                                    0) == 0,
+                  "tier default receipt names its source");
+        }
+        const auto by_name = [&] {
+            FakeEnv named;
+            named.values[sp::kEnv] = "turbo-wide";
+            return cli_shape(named, "hip", prof::Name::turbo, false, false);
+        }();
+        check(by_name.exported == cli_shape(env, "hip", prof::Name::turbo, false, false).exported,
+              "tier default = turbo-wide by name (same switches)");
+        check(!cli_shape(env, "hip", prof::Name::fast, false, false).active, "FAST is untouched");
+        check(!cli_shape(env, "hip", prof::Name::standard, false, false).active, "EXACT is untouched");
+        check(!cli_shape(env, "hip", std::nullopt, false, false).active, "no --profile: untouched (FAST default)");
+        check(!cli_shape(env, "cuda", prof::Name::turbo, false, false).active, "CUDA TURBO is untouched (no refusal)");
+        check(!cli_shape(env, "", prof::Name::turbo, false, false).active, "host is untouched (no refusal)");
+        check(!cli_shape(env, "hip", prof::Name::turbo, true, false).active, "--dflash off keeps the TURBO column");
+        check(!cli_shape(env, "hip", prof::Name::turbo, false, true).active, "--speculation off keeps the TURBO column");
+        check(!server_shape(env, "hip", prof::Name::turbo, false, true, std::nullopt).active, "--no-mtp keeps the column");
+        {
+            std::optional<prof::Name> tier = prof::Name::turbo;
+            auto lookup = env.lookup();
+            const auto o = mini::bind_mini_serve_preset_options("hip", tier, false, false, nullptr, lookup, env.put());
+            check(o.kind == mini::MiniServePreset::turbo_wide && !o.preset_gate,
+                  "option stage: tier default binds turbo-wide, never the plain gate arm");
+            const char* head = prof::environment(lookup, "STRIX_INK_LOWBIT_HEAD");
+            check(head != nullptr && std::string_view(head) == mini::mini_serve_preset::kTurboWideLowBitHead,
+                  "the bound lookup carries the preset values");
+        }
+        FakeEnv explicit_member;
+        explicit_member.values["STRIX_SPEC_FIXED_DEPTH"] = "5";
+        const auto kept = cli_shape(explicit_member, "hip", prof::Name::turbo, false, false);
+        check(kept.active && !kept.exported.contains("STRIX_SPEC_FIXED_DEPTH") &&
+                  kept.receipt.find("STRIX_SPEC_FIXED_DEPTH=5(explicit)") != std::string::npos,
+              "an explicit member still wins under the tier default");
+        // The tier default refuses nothing: an explicit weight qualification arm, or an explicit SP4 arm with attention
+        // roles (turbo-wide's attention roles are its W6 images), leaves it unbound and the TURBO column runs; an
+        // explicit 0 / sp4t agrees with the preset member and keeps it. The named preset is not affected.
+        {
+            const auto option_stage = [](FakeEnv& from, bool weight_arm) {
+                std::optional<prof::Name> tier = prof::Name::turbo;
+                auto lookup = from.lookup();
+                std::ostringstream log;
+                const auto o = mini::bind_mini_serve_preset_options("hip", tier, false, false, &log, lookup,
+                                                                    from.put(), nullptr, weight_arm);
+                return std::pair{o.kind, log.str()};
+            };
+            FakeEnv plain;
+            const auto [q8_kind, q8_log] = option_stage(plain, true);
+            check(q8_kind == mini::MiniServePreset::none && plain.exported.empty() &&
+                      q8_log.find("strix-decline/v1 lever=STRIX_SERVE_PRESET requested=turbo-wide(tier-default) "
+                                  "effective=off origin=conflict") != std::string::npos,
+                  "an explicit weight arm leaves the tier default unbound, with a decline line");
+            for (const char* head : {"sp4t-attn", "sp4t-attn-gate", "sp4t-attn-vo", "sp4t-attn-local"}) {
+                FakeEnv roles;
+                roles.values["STRIX_INK_LOWBIT_HEAD"] = head;
+                const auto [kind, log] = option_stage(roles, false);
+                check(kind == mini::MiniServePreset::none && roles.exported.empty() &&
+                          log.find("takes the attention roles") != std::string::npos,
+                      std::string("explicit STRIX_INK_LOWBIT_HEAD=") + head + " leaves the tier default unbound");
+            }
+            for (const char* head : {"0", "sp4t"}) {
+                FakeEnv agrees;
+                agrees.values["STRIX_INK_LOWBIT_HEAD"] = head;
+                const auto [kind, log] = option_stage(agrees, false);
+                check(kind == mini::MiniServePreset::turbo_wide && log.find("strix-decline") == std::string::npos,
+                      std::string("explicit STRIX_INK_LOWBIT_HEAD=") + head + " keeps the tier default");
+            }
+            FakeEnv named;
+            named.values[sp::kEnv] = "turbo-wide";
+            check(option_stage(named, false).first == mini::MiniServePreset::turbo_wide,
+                  "the named preset is bound by its name");
+            check(cli_shape(plain, "hip", prof::Name::turbo, false, false).active,
+                  "without a weight arm the tier default still binds");
+        }
     }
 
     // Active on HIP: every member exported with its preset value, TURBO bound, one receipt line naming all of them.

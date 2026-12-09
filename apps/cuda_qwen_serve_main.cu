@@ -62,6 +62,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -149,11 +150,14 @@ struct Options {
     px::Settings prefix;
     std::string bind = "127.0.0.1", api_key_file, model_id = "qwen3.8-flash-next";
     std::string vision;  // --vision MMPROJ.gguf: image_url content parts (Qwen4 projector, shared media bridge)
+    std::vector<std::string> prompt_files;
+    std::optional<std::uint32_t> generate;
     int port = 8090;
     std::uint32_t mtp_depth = 7, max_queue = 64;
     float min_p = 0.7F;                         // resolved draft min-p (strix/mtp_draft_profiles.hpp, CUDA)
     std::optional<float> min_p_explicit;        // --min-p: always wins (0 is a real value)
-    std::string_view min_p_source;              // explicit | unprofiled
+    std::string_view min_p_source;              // explicit | profile | unprofiled
+    std::string_view min_p_profile = "none";    // registry draft profile keyed on the sidecar SHA-256
     std::uint32_t http_slots = 16, admit_grace_ms = 2;
     // --prefix-cache-inflight on|off: a prompt sharing a prefix with a prompt still prefilling waits for the producer's
     // checkpoint at the shared block boundary and restores it (shared strix::serve prefix join; needs the prefix cache).
@@ -246,6 +250,8 @@ Options parse(int argc, char** argv) {
         else if (a == "--port") o.port = std::stoi(next());
         else if (a == "--api-key-file") o.api_key_file = next();
         else if (a == "--model-id") o.model_id = next();
+        else if (a == "--prompt-ids") o.prompt_files.push_back(next());
+        else if (a == "--generate") o.generate = cache_count();
         else if (a == "--mtp-depth") o.mtp_depth = static_cast<std::uint32_t>(std::stoul(next()));
         else if (a == "--min-p") {
             const auto value = next();
@@ -276,17 +282,21 @@ Options parse(int argc, char** argv) {
         else if (a == "--vision") o.vision = next();
         else throw std::invalid_argument("unknown option " + a);
     }
-    {
-        // No CUDA draft identity is resolved from the loaded sidecar yet, so the draft is unprofiled here (every CUDA
-        // column is the legacy 0.7 until an RTX receipt qualifies another value keyed on the sidecar SHA-256).
-        const auto r = strix::resolve_mtp_draft_min_probability(o.min_p_explicit, nullptr, strix::MtpDraftBackend::cuda);
-        o.min_p = r.value;
-        o.min_p_source = r.source;
-    }
     if (o.mtp_depth == 0 && request.engine.mtp_sidecar_gguf.empty()) request.no_mtp = true;
     request.auto_mtp = o.mtp_depth != 0U;
+    if (const char* v = ::strix::levers::raw("STRIX_QRTX_COHORT"); v && v[0] == '0') o.http_slots = 1;
+    if (o.http_slots == 0) throw std::invalid_argument("--http-slots must be >= 1");
     const auto resolved = qo::resolve(request, qo::Entry::serve);
     o.engine = resolved.config;
+    {
+        // The draft min-p is keyed on the resolved sidecar's SHA-256 (the same registry profile as HIP), read through
+        // the profile's CUDA column (the legacy 0.7 until an RTX receipt qualifies another value).
+        const auto* profile = strix::session::mtp_drafter_profile_of(o.engine.mtp_sidecar_gguf);
+        const auto r = strix::resolve_mtp_draft_min_probability(o.min_p_explicit, profile, strix::MtpDraftBackend::cuda);
+        o.min_p = r.value;
+        o.min_p_source = r.source;
+        o.min_p_profile = profile != nullptr ? profile->name : std::string_view("none");
+    }
     if (!request.print_effective_config) {
         for (const auto& n : resolved.resolution.notices()) std::cerr << n << std::endl;
         std::cerr << "strix-cuda-qwen-serve: arithmetic " << resolved.contract << std::endl;
@@ -311,8 +321,10 @@ Options parse(int argc, char** argv) {
     }
     o.engine.residency = strix::residency::finish_cli(residency_cli);  // flags win over STRIX_EXPERT_RESIDENCY / STRIX_VRAM_BUDGET_GIB
     o.print_effective_config = request.print_effective_config;
-    if (const char* v = ::strix::levers::raw("STRIX_QRTX_COHORT"); v && v[0] == '0') o.http_slots = 1;
-    if (o.http_slots == 0) throw std::invalid_argument("--http-slots must be >= 1");
+    if (o.generate && (o.prompt_files.empty() || *o.generate == 0U))
+        throw std::invalid_argument("--generate requires --prompt-ids and a positive token count");
+    if (o.prompt_files.size() > o.max_queue)
+        throw std::invalid_argument("--prompt-ids count exceeds --max-queue");
     if (const char* v = strix::envcfg::text("STRIX_QRTX_SESSION_RESERVE")) o.session.per_request = std::string(v) != "max";
     if (const int g = strix::envcfg::integer("STRIX_QRTX_SESSION_GRANULE", 0); g > 0) o.session.granule = static_cast<std::uint64_t>(g);
     if (o.session.granule == 0) throw std::invalid_argument("--session-granule must be >= 1");
@@ -736,11 +748,12 @@ public:
                       << " rows (--prefill-overlap-rows) for overlapped chunks" << std::endl;
     }
 
-    void run() {
+    void run(bool until_drained = false) {
         using strix::levers::RequestScope;
         const RequestScope scope(*queue_.request_levers(), RequestScope::Layer::startup);
         for (;;) {
-            admit();
+            admit(!until_drained);
+            if (until_drained && queue_.drained()) return;
             if (queue_.stopping()) {
                 if (inflight_) {  // the chunk in flight completes before its request is finished
                     try { (void)e_.prefill_wait(); } catch (...) {}
@@ -1000,7 +1013,7 @@ private:
     }
 
     // A request taken but not placed yet (no memory for its session) heads the line: nothing is taken before it (FIFO).
-    void admit() {
+    void admit(bool wait) {
         bool woke = false;
         for (;;) {
             bool free_slot = false, busy = false;
@@ -1010,8 +1023,8 @@ private:
             }
             if (!free_slot) return;
             if (!held_) {
-                auto taken = queue_.take(!busy);  // block only when nothing runs
-                if (!taken && woke && o_.admit_grace_ms > 0) {
+                auto taken = queue_.take(wait && !busy);
+                if (!taken && wait && woke && o_.admit_grace_ms > 0) {
                     // requests that arrive together (a client burst) join the same first step instead of waiting behind
                     // the first one's whole-prompt prefill. A deadline, not sleep_for: with the default Windows timer a
                     // 2 ms sleep lasts a whole tick (~15.6 ms), all of it inside the first request's TTFT.
@@ -1566,6 +1579,61 @@ private:
     double step_ms_ = 0, fit_[5] = {0, 0, 0, 0, 0}, fit_a_ = 0, fit_b_ = 0;
 };
 
+int run_prompt_files(const Options& options, std::size_t vocab, const std::vector<std::uint32_t>& stop,
+                     serve::GenerationQueue& queue, CudaQwenEngine& adapter, CohortServer* cohort) {
+    std::vector<std::shared_ptr<serve::GenerationTicket>> tickets;
+    tickets.reserve(options.prompt_files.size());
+    for (const auto& path : options.prompt_files) {
+        std::ifstream input(path);
+        if (!input) throw std::invalid_argument("cannot read --prompt-ids file " + path);
+        serve::GenerationJob job;
+        job.max_tokens = options.generate.value_or(256U);
+        job.stop_tokens = stop;
+        for (std::string word; input >> word;) {
+            std::uint32_t id = 0;
+            const auto* end = word.data() + word.size();
+            const auto parsed = std::from_chars(word.data(), end, id);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || id >= vocab)
+                throw std::invalid_argument("invalid token ID in --prompt-ids file " + path);
+            if (job.prompt.size() + 1U >= options.engine.max_positions)
+                throw std::invalid_argument("--prompt-ids file exceeds the context: " + path);
+            job.prompt.push_back(id);
+        }
+        if (input.bad() || job.prompt.size() < 2U)
+            throw std::invalid_argument("--prompt-ids file requires at least two readable token IDs: " + path);
+        auto ticket = queue.submit(std::move(job));
+        if (!ticket) throw std::runtime_error("could not queue --prompt-ids request");
+        tickets.push_back(std::move(ticket));
+    }
+
+    queue.begin_drain();
+    if (cohort) cohort->run(true);
+    else queue.run(adapter, [&](const serve::GenerationStats&) {
+        if (queue.drained()) queue.shutdown();
+    });
+
+    int status = 0;
+    for (const auto& ticket : tickets) {
+        bool done = false;
+        const auto tokens = ticket->wait(std::chrono::milliseconds(0), done);
+        if (!done) throw std::logic_error("generation queue drained with an unfinished request");
+        auto ids = serve::Json::array();
+        for (const auto id : tokens) ids.push(static_cast<std::uint64_t>(id));
+        const auto stats = ticket->stats();
+        auto result = serve::Json::object();
+        result.set("token_ids", std::move(ids));
+        result.set("finish", stats.finish);
+        result.set("prefill_ms", stats.prefill_ms);
+        result.set("decode_ms", stats.decode_ms);
+        if (const auto error = ticket->error(); !error.empty()) {
+            result.set("error", error);
+            status = 1;
+        }
+        std::cout << result.dump() << '\n';
+    }
+    return status;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1575,7 +1643,9 @@ int main(int argc, char** argv) {
             std::cout << "usage: strix-cuda-qwen-serve --model FIRST_PART.gguf --tables DIR --rope-table FILE\n"
                          "         [--mtp-sidecar FILE | --no-mtp] [--draft-vocab FILE] [--bind ADDR] [--port N]\n"
                          "         [--api-key-file FILE] [--prefix-cache on|off] [--devices FILE | --device-id ID]\n"
+                         "         [--prompt-ids FILE ... [--generate N]]\n"
                          "Serves Qwen3.8-Flash-Next from one CUDA GPU (OpenAI and Anthropic APIs, /health).\n"
+                         "With --prompt-ids, generates once for each token file and prints one JSON result per file.\n"
                          "Every option and default: docs/models/qwen3.8/rtx-serve.md\n";
             return 0;
         }
@@ -1612,7 +1682,7 @@ int main(int argc, char** argv) {
             o.engine.draft_vocab.clear();
         }
         if (!o.engine.mtp_sidecar_gguf.empty() && o.mtp_depth > 0) std::cerr << "strix-cuda-qwen-serve: " << strix::mtp_depth_state_line(o.min_p) << ", mtp_depth=" << o.mtp_depth
-            << ", min_p_source=" << o.min_p_source
+            << ", min_p_source=" << o.min_p_source << ", draft_profile=" << o.min_p_profile
             << ", context_draft=" << qc::context_mode_name(qc::context_mode_default())
             << ", copy_rows=" << qc::copy_rows_default() << ", copy_wide=" << (qc::copy_wide_switch() < 0 ? "auto" : qc::copy_wide_switch() ? "on" : "off")
             << " (effective " << ((qc::copy_wide_switch() < 0 ? qc::copy_wide_pays(qc::copy_rows_default(), qc::copy_wide_model()) : qc::copy_wide_switch() == 1) ? "on" : "off")
@@ -1695,6 +1765,9 @@ int main(int argc, char** argv) {
                       << o.cohort_depth << ", lane speculation "
                       << (mtp_windows && qc::round_cost_enabled() ? "on" : "off") << std::endl;
         }
+        if (!o.prompt_files.empty())
+            return run_prompt_files(o, tokenizer->vocab_size(), config.stop_tokens, queue, adapter,
+                                    cohort ? &*cohort : nullptr);
         config.sampling_policy = "reject";
         if (adapter.supports_sampling()) {
             config.prepare_job = [cohort_enabled = cohort.has_value()](const serve::HttpRequest&, const serve::Json&,

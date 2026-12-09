@@ -19,6 +19,9 @@
 namespace strix {
 
 using OnflyQ6pSelect = bool (*)(const ManifestTensor&) noexcept;
+// Rounding rule of the copies (core/q6p_onfly.hpp Q6Weight): wsq_v1 = w^2-weighted search (row value 1),
+// mse_v2 = uniform-weight search over the wider clip grid (row value 2, dense roles only, head stays Q8_0).
+enum class OnflyQ6pRule : unsigned { wsq_v1, mse_v2 };
 
 // Tier admission of the decode Q6P32 copies (lossy, bit-changing). Only a lossy tier (FAST, TURBO) runs them; a request
 // under EXACT or quality refuses the run (identity rule of engine_profile.hpp: nothing declines silently). Off when the
@@ -76,6 +79,7 @@ public:
     std::vector<Copy> copies;
     std::uint64_t source_bytes = 0, copy_bytes = 0, blocks = 0, verbatim_blocks = 0, skipped = 0;
     double convert_seconds = 0.0;
+    OnflyQ6pRule rule = OnflyQ6pRule::wsq_v1;
     HipOnflyQ6p() = default;
     HipOnflyQ6p(const HipOnflyQ6p&) = delete;
     HipOnflyQ6p& operator=(const HipOnflyQ6p&) = delete;
@@ -86,6 +90,7 @@ public:
 };
 // select == nullptr: nothing is converted (the lever is off). A tensor that already has a Q6P32 copy is skipped.
 [[nodiscard]] std::shared_ptr<const HipOnflyQ6p> load_hip_onfly_q6p(
-    const MappedModelFile&, const ModelManifest&, const ModelRuntimeBinding&, OnflyQ6pSelect select);
+    const MappedModelFile&, const ModelManifest&, const ModelRuntimeBinding&, OnflyQ6pSelect select,
+    OnflyQ6pRule rule = OnflyQ6pRule::wsq_v1);
 
 }  // namespace strix

@@ -328,8 +328,10 @@ __global__ void inject_pitched_rows_kernel(const Storage* hyper_input, std::uint
 // Multi-session draft batch: row blockIdx.y is one session's one-row inject (same element function).
 struct MtpInjectRows {
     const std::uint16_t* hyper[8]; const std::uint16_t* hidden[8]; const float* weights[8]; std::uint16_t* output[8];
+    std::uint16_t* current[8];
     const std::uint32_t* halt[8]; // per-row stage gate
 };
+template<bool Publish>
 __global__ void mtp_inject_rows_kernel(MtpInjectRows rows, std::uint32_t hidden_size, std::uint32_t hc_count) {
     const auto r = blockIdx.y;
     if (mtp_stage_halted(rows.halt[r])) return;
@@ -338,7 +340,14 @@ __global__ void mtp_inject_rows_kernel(MtpInjectRows rows, std::uint32_t hidden_
     if (index >= expanded_width) return;
     const auto stream = index / static_cast<std::uint64_t>(hidden_size);
     const auto feature = index % static_cast<std::uint64_t>(hidden_size);
-    inject_element(&rows.hyper[r][index], &rows.hidden[r][feature], rows.weights[r][stream], &rows.output[r][index]);
+    if constexpr(Publish) {
+        std::uint16_t next;
+        inject_element(&rows.hyper[r][index], &rows.hidden[r][feature], rows.weights[r][stream], &next);
+        rows.output[r][index]=next;
+        rows.current[r][index]=next;
+    } else {
+        inject_element(&rows.hyper[r][index], &rows.hidden[r][feature], rows.weights[r][stream], &rows.output[r][index]);
+    }
 }
 // Multi-session draft batch: the publish_next_state copy (wide_next -> wide_current) of every row, 16 bytes per lane.
 struct MtpCopyRows { const uint4* source[8]; uint4* destination[8]; const std::uint32_t* halt[8]; };
@@ -1332,9 +1341,10 @@ void launch_hip_mtp_inject(const MtpNativeContext& c,MtpInjectRole role,void* st
         static_cast<std::uint32_t>(c.model->hidden_size),static_cast<std::uint32_t>(c.model->hc_count),1U,c.halt);
     check_hip(hipGetLastError(),"MTP native injection launch");
 }
-void launch_hip_mtp_inject_rows(std::span<const MtpNativeContext> contexts,MtpInjectRole role,void* stream) {
+void launch_hip_mtp_inject_rows(std::span<const MtpNativeContext> contexts,MtpInjectRole role,void* stream,bool publish) {
     if(contexts.empty() || contexts.size()>8U || !stream) throw std::invalid_argument("MTP injection batch size or stream is invalid");
     const auto attn=role==MtpInjectRole::attention;
+    if(publish && role!=MtpInjectRole::mlp) throw std::invalid_argument("MTP state publish requires MLP injection");
     MtpInjectRows rows{};
     const auto h=static_cast<std::uint32_t>(contexts.front().model->hidden_size);
     const auto hc=static_cast<std::uint32_t>(contexts.front().model->hc_count);
@@ -1346,12 +1356,23 @@ void launch_hip_mtp_inject_rows(std::span<const MtpNativeContext> contexts,MtpIn
         rows.hidden[t]=reinterpret_cast<const std::uint16_t*>(c.resources->view(attn?HipMtpBuffer::hidden1:HipMtpBuffer::hidden0).address);
         rows.weights[t]=reinterpret_cast<const float*>(c.resources->view(HipMtpBuffer::injection).address);
         rows.output[t]=reinterpret_cast<std::uint16_t*>(c.resources->view(attn?HipMtpBuffer::wide_work:HipMtpBuffer::wide_next).address);
+        if(publish) {
+            const auto wide=mtp_native::product(mtp_native::product(h,hc),sizeof(std::uint16_t));
+            const auto current=mtp_native::buffer(c,HipMtpBuffer::wide_current,wide);
+            mtp_native::disjoint({current,mtp_native::buffer(c,HipMtpBuffer::wide_next,wide),
+                mtp_native::buffer(c,HipMtpBuffer::wide_work,wide),
+                mtp_native::buffer(c,HipMtpBuffer::hidden0,mtp_native::product(h,2)),
+                mtp_native::buffer(c,HipMtpBuffer::injection,mtp_native::product(hc,4))});
+            rows.current[t]=reinterpret_cast<std::uint16_t*>(current.address);
+        }
         rows.halt[t]=c.halt;
     }
     check_hip(hipGetLastError(),"MTP injection batch pending HIP error");
     const auto wide=mtp_native::product(h,hc);
-    hipLaunchKernelGGL(mtp_inject_rows_kernel,dim3(prepare_1d_blocks(wide),static_cast<unsigned>(contexts.size())),dim3(256),0,
-        reinterpret_cast<hipStream_t>(stream),rows,h,hc);
+    const dim3 grid(prepare_1d_blocks(wide),static_cast<unsigned>(contexts.size()));
+    const auto s=reinterpret_cast<hipStream_t>(stream);
+    if(publish) hipLaunchKernelGGL(mtp_inject_rows_kernel<true>,grid,dim3(256),0,s,rows,h,hc);
+    else hipLaunchKernelGGL(mtp_inject_rows_kernel<false>,grid,dim3(256),0,s,rows,h,hc);
     check_hip(hipGetLastError(),"MTP injection batch launch");
 }
 void launch_hip_mtp_publish_next_rows(std::span<const MtpNativeContext> contexts,void* stream) {

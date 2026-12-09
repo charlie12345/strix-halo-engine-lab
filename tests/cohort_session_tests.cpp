@@ -3,6 +3,7 @@
 #include "strix/serve/cohort_session_cli.hpp"
 #include "strix/serve/cohort_passes.hpp"
 #include "strix/serve/cohort_host_timing.hpp"
+#include "strix/serve/group_member_outcomes.hpp"
 #include "strix/serve/step_budget.hpp"
 #include "strix/session/checkpoint_io.hpp"
 #include "strix/spec/lane/lane_speculation.hpp"
@@ -15,6 +16,7 @@
 #include <future>
 #include <iostream>
 #include <memory>
+#include <new>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -22,6 +24,33 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+// Test-only allocation fault injection: when cohort_test_fail_after >= 0, the allocation it counts down to throws
+// std::bad_alloc once (0 = the next allocation on this thread).
+thread_local int cohort_test_fail_after = -1;
+thread_local bool cohort_test_fired = false;  // set when the countdown threw
+thread_local bool cohort_test_fail_rest = false;  // once fired, every later allocation fails too (until disarmed)
+void* operator new(std::size_t bytes) {
+    if (cohort_test_fail_rest && cohort_test_fired) throw std::bad_alloc();
+    if (cohort_test_fail_after >= 0 && cohort_test_fail_after-- == 0) {
+        cohort_test_fired = true;
+        throw std::bad_alloc();
+    }
+    if (auto* p = std::malloc(bytes ? bytes : 1)) return p;
+    throw std::bad_alloc();
+}
+// Out of line, so the compiler does not pair an inlined free() with a visible operator new (mismatched-new-delete).
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+void cohort_test_free(void* p) noexcept { std::free(p); }
+void* operator new[](std::size_t bytes) { return ::operator new(bytes); }
+void operator delete(void* p) noexcept { cohort_test_free(p); }
+void operator delete(void* p, std::size_t) noexcept { ::operator delete(p); }
+void operator delete[](void* p) noexcept { ::operator delete(p); }
+void operator delete[](void* p, std::size_t) noexcept { ::operator delete(p); }
 
 namespace sv = strix::serve;
 namespace ex = strix::exec;
@@ -42,7 +71,7 @@ void backend_contract(bool ok, const char* message) {
 class Backend final : public sv::CohortBackend {
 public:
     explicit Backend(std::uint32_t slots = 2U, std::uint32_t pass_rows = 2U)
-        : contexts(slots), retained(slots), pass_rows_(pass_rows) {}
+        : contexts(slots), retained(slots), lane_receipt(slots, 0U), pass_rows_(pass_rows) {}
     [[nodiscard]] ex::RouteCounters startup_route_counters() const noexcept override {
         ex::RouteCounters counts;
         if (record_routes) counts.graphs[static_cast<std::size_t>(ex::GraphRoute::window)].captures = 2U;
@@ -60,23 +89,26 @@ public:
                              : CohortBackend::prompt_group_capacity();
     }
     void prefill_group(std::span<const sv::CohortPrompt> members) override {
+        if (disarm) cohort_test_fail_after = -1;
         backend_contract(group_prefill && members.size() <= lanes(), "unavailable group pass ran");
         ++group_calls;
         for (const auto& member : members) prefill(member.lane, member.tokens, member.first);
     }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> ids, bool first) override {
+        if (disarm) cohort_test_fail_after = -1;
         backend_contract(pending.empty(), "prefill overlaps an uncommitted batch");
         if (reject_startup && ids.size() > 32U) {
             ++startup_attempts;
             throw std::invalid_argument("startup rehearsal rejected by fixture");
         }
         auto& context = contexts.at(lane);
-        if (first) { context.clear(); ++starts; }
+        if (first) { context.clear(); ++starts; if (!ids.empty()) lane_receipt.at(lane) = ids.front(); }
         context.insert(context.end(), ids.begin(), ids.end());
         prefill_rows += ids.size();
     }
     void verify(std::span<const sv::CohortGroup> groups, std::span<const std::uint32_t> ids,
                 std::span<std::uint32_t> top) override {
+        if (disarm) cohort_test_fail_after = -1;
         backend_contract(pending.empty(), "verify overlaps an uncommitted batch");
         if (record_routes) {
             if (!graph_installed_) {
@@ -122,7 +154,15 @@ public:
         ++logit_reads;
         return logits;
     }
-    void release(std::uint32_t lane) override { contexts.at(lane).clear(); ++releases; }
+    void release(std::uint32_t lane) override {
+        contexts.at(lane).clear();
+        ++releases;
+        if (arm_release >= 0) {  // the lane is free from here: the countdown covers retirement, drain and delivery
+            cohort_test_fired = false;
+            cohort_test_fail_after = arm_release;
+            arm_release = -1;
+        }
+    }
     std::uint64_t resident_prefix_rows(std::uint32_t lane, std::span<const std::uint32_t> prompt,
                                        std::span<const std::uint32_t>) const noexcept override {
         if (!retain || prompt.empty()) return 0;
@@ -150,10 +190,14 @@ public:
         return value;
     }
     std::vector<std::vector<std::uint32_t>> contexts, retained;
+    // A per-lane receipt the next request on the lane replaces (the HIP runner's per-lane result): its first prompt id.
+    std::vector<std::uint32_t> lane_receipt;
+    int arm_release = -1;  // >= 0: the next release() arms the allocation countdown with this N
     std::vector<std::pair<std::uint32_t, std::uint32_t>> pending;
     std::size_t max_groups = 0, starts = 0, releases = 0, prefill_rows = 0, logit_reads = 0;
     bool sampled = false, retain = false, group_prefill = false, record_routes = false;
     bool reject_startup = false;
+    bool disarm = false;  // the first execution call ends an armed allocation fault window (admission tests)
     std::uint32_t group_calls = 0, startup_attempts = 0;
     unsigned max_passes = 0;
     std::array<float, 3> logits{-4.0F, 3.0F, 2.0F};
@@ -391,6 +435,37 @@ void exercise_receipt_split() {
     check(stats.prefill_ms + stats.decode_ms == done - submit, "controlled clock: split does not sum to done - submit");
 }
 
+// live_requests (the request-lifecycle device policy hook, e.g. the dispatch keepalive lease): a lone request is
+// reported live (1) before its steps and never more, and the session reports 0 once the last request finished. The
+// hook never changes the ids.
+void exercise_live_requests() {
+    for (const unsigned n : {1U, 2U}) {
+        Backend backend;
+        sv::GenerationQueue queue;
+        sv::CohortConfig config;
+        config.prompt_share = 0.0;
+        config.context_draft = false;
+        config.prompt_slice = 1;
+        std::vector<std::size_t> reported;
+        sv::CohortSessionHooks hooks;
+        hooks.live_requests = [&](std::size_t live) { reported.push_back(live); };
+        sv::CohortSession session(queue, backend, config, std::move(hooks));
+        auto& runtime = session.runtime();
+        session.set_fake_clock(1.0);
+        std::vector<sv::GenerationJob> works;
+        std::vector<std::shared_ptr<sv::GenerationTicket>> tickets;
+        for (unsigned i = 0; i < n; ++i) works.push_back(job({41U + i, 42, 43, 44}, 3));
+        for (const auto& w : works) tickets.push_back(queue.submit(w));
+        drain_owner(runtime, queue);
+        for (unsigned i = 0; i < n; ++i) check(drain(tickets[i]) == solo(works[i]), "live_requests hook changed ids");
+        check(!reported.empty() && reported.back() == 0U, "live_requests reports 0 after the last request finished");
+        check(std::find(reported.begin(), reported.end(), std::size_t{1}) != reported.end(),
+              "live_requests reports a live request while it runs");
+        if (n == 1U)
+            check(std::all_of(reported.begin(), reported.end(), [](std::size_t v) { return v <= 1U; }),
+                  "a lone request is the C1 regime throughout");
+    }
+}
 void exercise_sampling() {
     Backend backend;
     backend.sampled = true;
@@ -585,6 +660,252 @@ void exercise_idle_and_annotate() {
         drain_owner(session.runtime(), queue);
         drain(ticket);
         check(called && saw, "annotate did not see the sampling receipt alongside populated stats");
+    }
+}
+
+// Every allocation from a finished request's finished hook on fails in turn (N = 0, 1, ...; one-shot): its stats, the
+// owner's annotate, the shared completion and the ticket. The request ends exactly once, with its full completion or
+// with the failure reserved at admission (HTTP 500, fixed nonempty error), never as a success without its receipt and
+// never lost. An injected failure may escape the step only after the request has ended (later step bookkeeping).
+void exercise_completion_allocation_failures() {
+    for (int n = 0;; ++n) {
+        Backend backend;
+        sv::GenerationQueue queue;
+        sv::CohortConfig config;
+        config.prompt_share = 0.0;
+        config.context_draft = false;
+        sv::CohortSessionHooks hooks;
+        unsigned finished_hooks = 0;
+        hooks.finished = [&](const sv::GenerationJob&, const sv::CohortResult&) {
+            if (finished_hooks++ == 0) cohort_test_fail_after = n;
+        };
+        hooks.annotate = [](const sv::GenerationJob&, const sv::CohortResult&, sv::GenerationStats& stats) {
+            stats.engine_extra.emplace_back("owner_receipt", std::string(48, 'r'));  // an owner receipt that allocates
+        };
+        sv::CohortSession session(queue, backend, config, hooks);
+        const auto ticket = queue.submit(job({3, 4}, 5));
+        bool escaped = false;
+        try { drain_owner(session.runtime(), queue); } catch (const std::bad_alloc&) { escaped = true; }
+        const bool injected = cohort_test_fail_after == -1 && finished_hooks != 0;
+        cohort_test_fail_after = -1;
+        check(finished_hooks == 1U, "completion allocation failure: the request finished once");
+        bool done = false;
+        (void)ticket->wait(std::chrono::milliseconds(0), done, false);
+        check(done, escaped ? "completion allocation failure: an allocation failure escaped before the request ended"
+                            : "completion allocation failure: a finished request's ticket was lost");
+        const auto stats = ticket->stats();
+        const auto error = ticket->error();
+        const bool receipt = std::ranges::any_of(stats.engine_extra, [](const auto& e) { return e.first == "owner_receipt"; });
+        check(error.empty() ? receipt && stats.generated_tokens != 0U
+                            : error == sv::unavailable_completion_receipt && stats.error_status == 500 &&
+                                  stats.finish == "execution_failure",
+              "completion allocation failure: a request ended without its receipt or not as the reserved failure");
+        if (!injected) break;
+        check(n < 10000, "completion allocation failure: the loop did not terminate");
+    }
+}
+
+// cx-revcache11 #1: every allocation of a request's admission fails in turn (N = 0, 1, ...; one-shot), from the end of
+// its reservation (the countdown is armed by its prompt tail) to the decoder's first execution call, while another
+// request is live: the request's copy, the owner's prepare, the lane, its reserved completion, its callbacks, the
+// admission event and the decoder's queue. The failing request ends exactly once (its full result, or a failure with a
+// nonempty error), the owner's per-request state is withdrawn, no exception leaves the owner's step, the live peer
+// finishes with its solo ids and a later request is admitted and finishes with its solo ids.
+void exercise_admission_allocation_failures() {
+    struct ArmingTail final : sv::PromptTail {
+        int n;
+        explicit ArmingTail(int fail) : n(fail) {}
+        bool take(std::vector<std::uint32_t>&, bool) override {
+            cohort_test_fired = false;
+            cohort_test_fail_after = n;
+            return true;
+        }
+    };
+    for (int n = -1;; ++n) {  // n = -1: the reference run, without a fault
+        check(n < 10000, "admission allocation failure: the loop did not terminate");
+        Backend backend;
+        sv::GenerationQueue queue;
+        sv::CohortConfig config;
+        config.prompt_share = 0.0;
+        config.context_draft = false;
+        sv::CohortSessionHooks hooks;
+        std::vector<std::uint64_t> prepared, withdrawn, annotated;
+        prepared.reserve(16);
+        withdrawn.reserve(16);
+        annotated.reserve(16);
+        hooks.prepare = [&](const sv::GenerationJob&, sv::CohortRequest& request) {
+            const std::string record(40, 'p');  // an owner's per-request record that allocates
+            prepared.push_back(request.id);
+        };
+        hooks.withdraw = [&](std::uint64_t id) { withdrawn.push_back(id); };
+        hooks.annotate = [&](const sv::GenerationJob&, const sv::CohortResult& result, sv::GenerationStats&) {
+            annotated.push_back(result.id);
+        };
+        sv::CohortSession session(queue, backend, config, hooks);
+        auto& runtime = session.runtime();
+        {   // steady state: the decoder's per-step scratch has served two lanes (execution, not this request's admission)
+            const auto w1 = queue.submit(job({1, 2}, 3)), w2 = queue.submit(job({2, 1}, 3));
+            drain_owner(runtime, queue);
+            check(!drain(w1).empty() && !drain(w2).empty(), "admission allocation failure: warm-up");
+        }
+        const auto a_job = job({3, 4}, 8);
+        const auto a = queue.submit(a_job);
+        runtime.step(false);
+        runtime.step(false);  // the peer is decoding: its first id is out, the next step starts with a backend call
+        check(runtime.live() == 1U, "admission allocation failure: the peer is live");  // (wait() would consume its ids)
+        auto b_job = job({5, 6, 9}, 4);
+        b_job.on_admitted = [] { const std::string event(40, 'a'); };  // an admission event that allocates
+        const auto b_solo = solo(b_job);
+        b_job.prompt_tail = std::make_shared<ArmingTail>(n);
+        const auto b = queue.submit(b_job);
+        backend.disarm = true;
+        bool escaped = false;
+        try { drain_owner(runtime, queue); } catch (const std::bad_alloc&) { escaped = true; }
+        const bool fired = cohort_test_fired;
+        cohort_test_fail_after = -1;
+        cohort_test_fired = false;
+        backend.disarm = false;
+        if (escaped) std::cerr << "admission allocation failure at N=" << n << std::endl;
+        check(!escaped, "admission allocation failure: an allocation failure left the owner's step");
+        bool a_end = false, b_done = false;
+        const auto a_ids = a->wait(std::chrono::milliseconds(0), a_end, false);
+        const auto b_ids = b->wait(std::chrono::milliseconds(0), b_done, false);
+        if (!a_end || !a->error().empty() || a_ids != solo(a_job))
+            std::cerr << "admission allocation failure at N=" << n << ": peer done " << a_end << " error '" << a->error()
+                      << "' ids " << a_ids.size() << "/" << solo(a_job).size() << " request done " << b_done << " error '"
+                      << b->error() << "' finish " << a->stats().finish << std::endl;
+        check(a_end && a->error().empty() && a_ids == solo(a_job), "admission allocation failure: the live peer changed or stopped");
+        check(b_done, "admission allocation failure: the request was lost");
+        const auto b_error = b->error();
+        if (b_error.empty()) {
+            if (b_ids != b_solo)
+                std::cerr << "admission allocation failure at N=" << n << ": ids " << b_ids.size() << "/" << b_solo.size()
+                          << " finish " << b->stats().finish << std::endl;
+            check(b_ids == b_solo, "admission allocation failure: a request ended as a success without its ids");
+        } else {
+            check(b_ids.empty(), "admission allocation failure: a failed admission published ids");
+        }
+        // What the owner's prepare stored is released once the request has ended: withdrawn, or consumed by annotate.
+        constexpr std::uint64_t b_id = 4U;  // the warm-up requests are 1 and 2, A is 3, B is 4
+        const auto released = [&](std::uint64_t id) {
+            return std::ranges::find(withdrawn, id) != withdrawn.end() || std::ranges::find(annotated, id) != annotated.end();
+        };
+        if (std::ranges::find(prepared, b_id) != prepared.end() && !released(b_id)) {
+            std::cerr << "admission allocation failure at N=" << n << ": error '" << b_error << "'\n";
+            check(false, "admission allocation failure: the owner's per-request state was not released");
+        }
+        const auto c_job = job({7, 8}, 3);
+        const auto c = queue.submit(c_job);
+        drain_owner(runtime, queue);
+        check(drain(c) == solo(c_job) && runtime.live() == 0U,
+              "admission allocation failure: a later request was not admitted or did not finish");
+        if (n >= 0 && !fired) {
+            std::cout << "cohort admission allocation loop: " << n << " allocations failed in turn" << std::endl;
+            break;
+        }
+    }
+}
+
+// cx-revcache12: every allocation from an arming point fails in turn (N = 0, 1, ...), one-shot and persistent (every
+// later allocation of that turn fails too). Two arming points: the release of a finished request's lane (the rest of the
+// retirement, the completion drain and the delivery), and the publication of its final id (the publication itself, the
+// whole retirement from its start: receipts, committed ids, capture, then release, drain and delivery). The owner's
+// annotate reads the lane's receipt by lane index, as the HIP hook does. The request is delivered in the turn that
+// released its lane (before any admission can reuse the lane), exactly once, with its own receipt (and its own ids) or a
+// named failure; a later request reuses the lane with its own receipt and ids, and no logical lease is left.
+void exercise_retirement_drain_allocation_failures() {
+    for (const bool at_publish : {false, true})
+    for (const bool persistent : {false, true}) {
+        for (int n = -1;; ++n) {  // n = -1: the reference run, without a fault
+            check(n < 10000, "retirement drain allocation failure: the loop did not terminate");
+            Backend backend;
+            sv::GenerationQueue queue;
+            sv::CohortConfig config;
+            config.prompt_share = 0.0;
+            config.context_draft = false;
+            sv::CohortSessionHooks hooks;
+            std::array<unsigned, 8> finished_calls{};
+            hooks.finished = [&](const sv::GenerationJob&, const sv::CohortResult& result) {
+                if (result.id < finished_calls.size()) ++finished_calls[result.id];
+            };
+            hooks.annotate = [&](const sv::GenerationJob&, const sv::CohortResult& result, sv::GenerationStats& stats) {
+                if (result.lane != UINT32_MAX)
+                    stats.engine_extra.emplace_back("lane_receipt", std::to_string(backend.lane_receipt.at(result.lane)));
+            };
+            sv::CohortSession session(queue, backend, config, hooks);
+            auto& runtime = session.runtime();
+            {   // steady state: the decoder's per-step scratch has served two lanes
+                const auto w1 = queue.submit(job({1, 2}, 3)), w2 = queue.submit(job({2, 1}, 3));
+                drain_owner(runtime, queue);
+                check(!drain(w1).empty() && !drain(w2).empty(), "retirement drain allocation failure: warm-up");
+            }
+            const auto receipt_of = [](const std::shared_ptr<sv::GenerationTicket>& ticket) {
+                for (const auto& [key, value] : ticket->stats().engine_extra)
+                    if (key == "lane_receipt") return value;
+                return std::string();
+            };
+            auto a_job = job({31, 4}, 3);
+            std::size_t a_published = 0;
+            if (at_publish) {  // arms when the final id reaches the owner's output, before the ticket and the retirement
+                a_job.output = std::make_shared<sv::GenerationOutput>();
+                a_job.output->consume_tokens = [&a_published, n, max = a_job.max_tokens](std::span<const std::uint32_t> ids) {
+                    a_published += ids.size();
+                    if (a_published >= max && n >= 0) {
+                        cohort_test_fired = false;
+                        cohort_test_fail_after = n;
+                    }
+                    return true;
+                };
+            }
+            const auto a = queue.submit(a_job);
+            if (!at_publish) backend.arm_release = n;
+            cohort_test_fail_rest = persistent;
+            bool escaped = false, released = false;
+            for (unsigned turn = 0; turn < 100 && !released; ++turn) {
+                const auto before = backend.releases;
+                try { runtime.step(false); } catch (const std::bad_alloc&) { escaped = true; }
+                released = backend.releases != before;
+                if (escaped) break;
+            }
+            const bool fired = cohort_test_fired;
+            cohort_test_fail_after = -1;
+            cohort_test_fired = false;
+            cohort_test_fail_rest = false;
+            backend.arm_release = -1;
+            if (escaped)
+                std::cerr << "retirement drain allocation failure at N=" << n << " persistent=" << persistent
+                          << " at_publish=" << at_publish << std::endl;
+            check(!escaped, "retirement drain allocation failure: an allocation failure left the owner's step");
+            check(released, "retirement drain allocation failure: the request's lane was not released");
+            bool a_done = false;
+            const auto a_ids = a->wait(std::chrono::milliseconds(0), a_done, false);
+            if (!a_done) std::cerr << "retirement drain allocation failure at N=" << n << " persistent=" << persistent << std::endl;
+            check(a_done, "retirement drain allocation failure: a request was not delivered in the turn that released its lane");
+            constexpr std::uint64_t a_id = 3U, b_id = 4U;  // the warm-up requests are 1 and 2
+            const auto b_job = job({57, 6, 9}, 3);
+            const auto b = queue.submit(b_job);
+            drain_owner(runtime, queue);
+            check(finished_calls[a_id] == 1U && finished_calls[b_id] == 1U,
+                  "retirement drain allocation failure: a request did not finish exactly once");
+            if (a->error().empty()) {
+                if (receipt_of(a) != "31")
+                    std::cerr << "retirement drain allocation failure at N=" << n << ": receipt '" << receipt_of(a) << "'" << std::endl;
+                check(receipt_of(a) == "31" && a_ids == solo(a_job),
+                      "retirement drain allocation failure: a request ended with another request's receipt or ids");
+            } else if (!at_publish) {
+                check(a->error() == sv::unavailable_completion_receipt && a->stats().error_status == 500,
+                      "retirement drain allocation failure: a failed completion was not the reserved failure");
+            }  // from the publication on, a failure may also be the publication's own recorded (nonempty) failure
+            check(drain(b) == solo(b_job) && receipt_of(b) == "57",
+                  "retirement drain allocation failure: the lane's next request lost its own receipt or ids");
+            check(runtime.live() == 0U, "retirement drain allocation failure: a logical lease was left");
+            if (n >= 0 && !fired) {
+                std::cout << "cohort retirement drain allocation loop (" << (at_publish ? "from the final publication" : "from the release")
+                          << ", " << (persistent ? "persistent" : "one-shot") << "): " << n << " allocations failed in turn"
+                          << std::endl;
+                break;
+            }
+        }
     }
 }
 
@@ -1161,6 +1482,15 @@ void exercise_step_budget() {
     exercise_graph_stage_charge();
 }
 
+// rf_pfcuda2: a forming one-pass burst widens its quiet window with the admitted count; a lone request keeps the base.
+static_assert(strix::serve::burst_gather_quiet(std::chrono::microseconds{15000}, 0U, std::chrono::microseconds{300000}).count() == 15000);
+static_assert(strix::serve::burst_gather_quiet(std::chrono::microseconds{15000}, 1U, std::chrono::microseconds{300000}).count() == 15000);
+static_assert(strix::serve::burst_gather_quiet(std::chrono::microseconds{15000}, 2U, std::chrono::microseconds{300000}).count() == 30000);
+static_assert(strix::serve::burst_gather_quiet(std::chrono::microseconds{15000}, 8U, std::chrono::microseconds{300000}).count() == 120000);
+static_assert(strix::serve::burst_gather_quiet(std::chrono::microseconds{15000}, 64U, std::chrono::microseconds{300000}).count() == 300000);
+static_assert(strix::serve::burst_gather_quiet(std::chrono::microseconds{15000}, 4U, std::chrono::microseconds{10000}).count() == 15000);
+static_assert(strix::serve::burst_gather_quiet(std::chrono::microseconds{0}, 4U, std::chrono::microseconds{300000}).count() == 0);
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--bench-host-step") {
@@ -1174,9 +1504,13 @@ int main(int argc, char** argv) {
         exercise_wide_session();
         exercise_token_cli();
         exercise_receipt_split();
+    exercise_live_requests();
         exercise_sampling();
         exercise_hooks();
         exercise_idle_and_annotate();
+        exercise_completion_allocation_failures();
+        exercise_admission_allocation_failures();
+        exercise_retirement_drain_allocation_failures();
         exercise_graph_route_accounting();
         exercise_scheduler();
         exercise_group_capabilities();

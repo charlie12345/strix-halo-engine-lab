@@ -33,7 +33,7 @@ inline constexpr std::uint32_t kCohortTraitsTag = 0x47344331U;  // "G4C1"
 class Gemma4CohortDecoder {
 public:
     // The backend and the drafter assets outlive the decoder.
-    explicit Gemma4CohortDecoder(Backend& backend, DraftFactory drafts = {});
+    explicit Gemma4CohortDecoder(Backend& backend, DraftFactory drafts = {}, std::uint32_t draft_k = 7U);
     ~Gemma4CohortDecoder();
     Gemma4CohortDecoder(const Gemma4CohortDecoder&) = delete;
     Gemma4CohortDecoder& operator=(const Gemma4CohortDecoder&) = delete;
@@ -70,10 +70,13 @@ public:
     void commit_slot_rows(std::span<const strix::serve::SlotRows> lanes, std::span<const std::uint32_t> tokens,
                           std::span<const std::uint32_t> keep);
     [[nodiscard]] std::uint32_t max_mixed_rows() const { return kPassRows; }
-    [[nodiscard]] std::uint32_t max_slot_window() const { return drafts_ ? kPassRows : 1U; }
+    [[nodiscard]] std::uint32_t max_slot_window() const { return draft_limit() + 1U; }
 
     // The engine drafter (DraftFactory: DFlash, EAGLE, MTP, prompt lookup) of a greedy slot.
-    [[nodiscard]] bool device_drafts() const { return bool(drafts_); }
+    [[nodiscard]] bool device_drafts() const { return bool(drafts_) && draft_k_ != 0U; }
+    [[nodiscard]] std::uint32_t draft_limit() const { return device_drafts() ? draft_k_ : 0U; }
+    void propose_slots(std::span<const strix::serve::CohortProposal> lanes);
+    [[nodiscard]] bool proposes_in_round() const { return device_drafts() && multi_stream_drafts(); }
     void propose_slot(std::uint32_t slot, std::uint32_t room, std::vector<std::uint32_t>& tokens,
                       std::vector<double>& probability);
     // true when the factory's sessions draft at more than one live stream (MTP); DFlash drafts at C1 only.
@@ -88,6 +91,7 @@ public:
 private:
     struct Slot;
     Slot& slot(std::uint32_t index);
+    [[nodiscard]] std::uint32_t proposal_room(const Slot& slot, std::uint32_t room) const;
     void start(Slot& s);
     void prompt_rows(Slot& s, std::size_t count);
     void finish_chunk(Slot& s, KvTxn& tx, const PrefillRows& rows, std::uint64_t position, std::size_t n);
@@ -99,6 +103,7 @@ private:
 
     Backend& backend_;
     DraftFactory drafts_;
+    std::uint32_t draft_k_ = 0;
     bool multi_stream_ = false;
     std::size_t chunk_ = 0;
     std::vector<std::unique_ptr<Slot>> slots_;

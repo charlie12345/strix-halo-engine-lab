@@ -4,6 +4,7 @@
 #include "session_replay/legacy_reference.hpp"
 #include "strix/serve/api.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
+#include "strix/serve/request_fields.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -72,6 +73,36 @@ void check_http_capabilities() {
             CHECK(queue.snapshot().queued == 0);
         }
     }
+    sv::GenerationQueue queue;
+    sv::ApiConfig config;
+    config.sampling_policy="sample";
+    config.prepare_chat=[](const sv::Json&) { sv::ApiChatPrompt prompt; prompt.tokens={0}; return prompt; };
+    qwen::bind_http_session_support(config, false, true);
+    unsigned ordinary_turns=0;
+    config.prepare_job=[&](const sv::HttpRequest&,const sv::Json&,sv::GenerationJob& job) {
+        CHECK(job.session.empty() && job.session_id.empty() && job.cache_conversation=="parked");
+        CHECK(!job.prompt.empty() && job.sampling.temperature>0.0);
+        ++ordinary_turns;
+        throw sv::RequestFieldError("fixture", "ordinary turn observed");
+    };
+    sv::ApiService api(config,tokenizer,queue,128,true);
+    sv::HttpRequest caps;
+    caps.method="GET"; caps.path="/v1/capabilities";
+    Writer advertised;
+    api.handle(caps,advertised);
+    const auto document=sv::parse_json(advertised.body);
+    CHECK(document.find("session_resume")->as_bool());
+    CHECK(document.find("session_resume_mode")->as_string()=="full-history-prefix");
+    sv::HttpRequest chat;
+    chat.method="POST"; chat.path="/v1/chat/completions";
+    chat.body=R"({"messages":[{"role":"user","content":"A"}],"max_tokens":1,"session":"parked","temperature":0.7})";
+    Writer valid;
+    api.handle(chat,valid);
+    CHECK(ordinary_turns==1 && valid.body.find("ordinary turn observed")!=std::string::npos);
+    chat.body=R"({"messages":[{"role":"user","content":"A"}],"max_tokens":1,"session":"bad/id"})";
+    Writer invalid;
+    api.handle(chat,invalid);
+    CHECK(ordinary_turns==1 && invalid.status==400 && invalid.body.find("invalid session id")!=std::string::npos);
 }
 
 class NativeFixture final : public sv::SessionService {
@@ -265,8 +296,15 @@ void check_quick_start(const std::string& root) {
         CHECK(options.http_serve && options.mtp.enabled && options.mtp_native_bundle && options.mtp.golden.empty() &&
               !options.known_prefix_window);
         CHECK(!options.http_batch_explicit && options.http_batch_cap == 0U);
+        // The head is the loaded model's capability (bound at load, before admission): the documented model's Q8 head
+        // with wave8 row prefetch attaches greedy rows, so the automatic capacity is the cohort.
+        auto kquant = options;
+        options.virtual_q8_lm_head = options.prefetch_q8_lm_head = true;
         CHECK(strix::decode_cli::admit_http_batch_slots(options, 16U, false) == 16U);
         CHECK(strix::decode_cli::serve_route_cohort(options));
+        // A K-quant head is a cohort as well: its members select per row from their own logits (pi-servud).
+        CHECK(strix::decode_cli::admit_http_batch_slots(kquant, 16U, false) == 16U);
+        CHECK(kquant.http_slot_reason != strix::spec::mtp_cohort_verify_decline);
     }
     // The bare command (no calibration prompt) is refused: the requirement is inherent.
     bool refused = false;

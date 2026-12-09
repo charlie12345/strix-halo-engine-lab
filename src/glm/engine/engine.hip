@@ -582,8 +582,8 @@ void Engine::Impl::enqueue_mtp_concat(unsigned rows) {
     STRIX_HIP_LAUNCH(Rdna3Layout, cat2_kernel<<<dim3(kHidden / 256, rows), 256, 0, stream>>>(m_en, m_hn, m_cat));
 }
 
-void Engine::Impl::enqueue_mtp_confidence(const float* row_logits) {
-    STRIX_HIP_LAUNCH(Rdna3Layout, lse_kernel<<<1, 256, 0, stream>>>(row_logits, vocab_n, m_mz));
+void Engine::Impl::enqueue_mtp_confidence(const float* row_logits, unsigned window) {
+    STRIX_HIP_LAUNCH(Rdna3Layout, lse_kernel<<<1, 256, 0, stream>>>(row_logits, vocab_n, m_mz + 2U * window));
 }
 
 void Engine::Impl::bind_shard_exchange() {
@@ -619,25 +619,25 @@ void Engine::Impl::bind_hc_bank() {
             if (h->fn != nullptr) sources.push_back({h->fn, elements});
     }
     const auto t0 = Clock::now();
-    const cb::Plan plan = cb::plan(sources);
+    const cb::Plan bank_plan = cb::plan(sources);
     std::size_t free_bytes = 0, total_bytes = 0;
     if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess) {
         (void)hipGetLastError();
         free_bytes = 0;
     }
-    cb::Outcome outcome = cb::admit(true, opt.prefill_hc_wmma, plan, free_bytes);
-    if (outcome == cb::Outcome::on && hipMalloc(&hc_bank_arena.ptr, plan.bytes) != hipSuccess) {
+    cb::Outcome outcome = cb::admit(true, opt.prefill_hc_wmma, bank_plan, free_bytes);
+    if (outcome == cb::Outcome::on && hipMalloc(&hc_bank_arena.ptr, bank_plan.bytes) != hipSuccess) {
         (void)hipGetLastError();
         hc_bank_arena.ptr = nullptr;
         outcome = cb::Outcome::allocation;
     }
     if (outcome != cb::Outcome::on) {
         std::printf("rank %u: prefill mHC bank %s (sites %zu, %llu bytes; %s)\n", opt.rank, cb::outcome_text(outcome).data(),
-                    sources.size(), static_cast<unsigned long long>(plan.bytes), plan.ok() ? "fp32 narrowing kept" : plan.error.c_str());
+                    sources.size(), static_cast<unsigned long long>(bank_plan.bytes), bank_plan.ok() ? "fp32 narrowing kept" : bank_plan.error.c_str());
         std::fflush(stdout);
         return;
     }
-    hc_bank.prepare(plan, hc_bank_arena.ptr, [&](const void* f32, void* f16, std::uint64_t n) {
+    hc_bank.prepare(bank_plan, hc_bank_arena.ptr, [&](const void* f32, void* f16, std::uint64_t n) {
         core::hc::prompt_wmma::narrow_bank(static_cast<const float*>(f32), static_cast<std::uint16_t*>(f16), n, stream);
         hip_ok(hipGetLastError(), "glm hc bank narrow");
     });
@@ -653,7 +653,7 @@ void Engine::Impl::bind_hc_bank() {
     }
     std::printf("rank %u: prefill mHC bank on (%s; sites %zu, slots %zu, %llu bytes resident, fp32 %llu bytes kept, setup %.2f ms)\n",
                 opt.rank, cb::kResidencyIdentity.data(), bound, hc_bank.slots(), static_cast<unsigned long long>(hc_bank.bytes()),
-                static_cast<unsigned long long>(plan.source_bytes),
+                static_cast<unsigned long long>(bank_plan.source_bytes),
                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     std::fflush(stdout);
 }
@@ -1530,7 +1530,12 @@ void Engine::Impl::alloc() {
         m_y = lib.buffer<float>(RC * kHidden);
         m_h = lib.buffer<float>(RC * kHidden);
         m_hs = lib.buffer<float>(static_cast<std::size_t>(opt.slots) * 8 * kHidden);
-        m_mz = lib.buffer<float>(2);
+        const bool pinned_reply = ::strix::envcfg::flag("STRIX_GLM_MTP_PINNED_REPLY", false,
+                                                       ::strix::EnvFlagMatch::exact);
+        mtp_pinned_reply = pinned_reply && mtp_readback.reserve(5U * Engine::kMtpRows);
+        m_mz = lib.buffer<float>(mtp_pinned_reply ? 2U * Engine::kMtpRows : 2U);
+        std::printf("rank %u: MTP pinned reply requested=%s effective=%s\n", opt.rank,
+                    pinned_reply ? "on" : "off", mtp_pinned_reply ? "on" : "off");
     }
     dg = lib.buffer<float>(R * dense_i);
     du = lib.buffer<float>(R * dense_i);

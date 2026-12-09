@@ -64,6 +64,7 @@ struct StepLimits {
     std::uint32_t members_per_forward = 0;         // co_forward: combined member cap (0 = unlimited)
     std::uint32_t terminal_prompts = std::numeric_limits<std::uint32_t>::max();  // compact scores left after verify
     bool adaptive_prefill = false;                 // co_forward: pace prompt grants against reserved target rows
+    std::uint32_t decode_lane_limit = 0;            // 0 = no separate physical decode lane limit
 };
 
 // Remaining decode deadline before choosing whole prefill or a layer unit.

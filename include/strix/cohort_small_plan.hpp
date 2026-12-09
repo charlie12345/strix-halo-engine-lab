@@ -7,6 +7,15 @@
 
 namespace strix {
 inline bool cohort_default_small_group(std::uint32_t rows, bool enabled) { return enabled && rows <= 8U; }
+// A plain lane (its pending row only, no drafts) of a verify round: true = it rides a padded R2 prefix owner (serial
+// equivalent, HipMtpWindowVerifier::cohort_prefix_fits) inside the round's shared verify pass; false = the serial
+// verifier, one more target forward for that lane alone. A lone lane keeps its own step; `excluded` carries the
+// route's own lane exclusions (image boundary, request sampler, constrained selection). Every regime uses this one
+// rule: budget-tail rounds (every lane one row) were one forward per lane (served Qwen4 TURBO: C4 4 x 25 ms, C8
+// 8 x 25 ms) while the same padded shape in one shared pass is one R8 / R16 verify.
+[[nodiscard]] constexpr bool cohort_plain_lane_shares_pass(std::size_t lanes, bool prefix_owner_fits, bool excluded) noexcept {
+    return lanes >= 2U && prefix_owner_fits && !excluded;
+}
 // Shared by the default route and every budget group of at most eight rows.
 // Fits preserves the live verifier admission check, including padding repair.
 template<class Item, class Decline, class Fits, class Execute>

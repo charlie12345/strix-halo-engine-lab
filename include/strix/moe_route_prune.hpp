@@ -98,6 +98,15 @@ STRIX_ROUTE_PRUNE_INLINE bool route_prune_pack_cap(const unsigned* ids, const fl
 #undef STRIX_ROUTE_PRUNE_HD
 #undef STRIX_ROUTE_PRUNE_INLINE
 
+// Effective policy for a model with top_k routed slots. The best slot of a row is always kept, so a cap at or
+// above top_k (cap9 on a top-8 model) or any spec on a top-1 model keeps every slot: such a request is inert and
+// resolves off, so it neither declines other routes nor changes the plan. top_k == 0 (unknown) keeps the request.
+inline constexpr RoutePrune route_prune_for_top_k(RoutePrune p, unsigned top_k) {
+    if (!p.active() || top_k == 0U) return p;
+    if (top_k == 1U || (p.mode == RoutePrune::cap && p.value >= static_cast<float>(top_k))) return {};
+    return p;
+}
+
 inline RoutePrune parse_route_prune(std::string_view text) {
     if (text.empty() || text == "off" || text == "0") return {};
     RoutePrune p{};

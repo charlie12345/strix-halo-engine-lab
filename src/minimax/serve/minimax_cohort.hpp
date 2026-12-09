@@ -50,7 +50,7 @@
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/pair_sampling.hpp"
-#include "strix/serve/pair_lane_spec.hpp"
+#include "strix/serve/pair_round_pricing.hpp"
 #include "strix/serve/replicated_cohort.hpp"
 #include "strix/spec/verify/pair_round.hpp"
 
@@ -154,10 +154,51 @@ public:
         wants_[slot] = !traits.empty() && traits[0] != 0U;
     }
 
-    // The whole prompt in one engine prefill (the route's prompt slice covers the context); a continuation slice
-    // would cut the engine's prefill chunks elsewhere than the private path does, so it is refused.
+    // The whole prompt in one engine prefill call. Bounded pieces beside decoding lanes step the same engine task
+    // (prefill_slot_begin / _advance, strix/serve/stepped_prompt.hpp): a continuation slice of another cut is never
+    // run, a piece only advances the whole prompt's task by its own chunk units.
     std::uint32_t prefill_slot_first(std::uint32_t slot, std::span<const std::uint32_t> tokens, bool first) {
         check_slot(slot);
+        const auto admitted = admit_prefill(slot, tokens, first);
+        const std::uint32_t next = native_.prefill(slot, tokens, admitted.pos0, admitted.context);
+        return complete_prefill(slot, admitted, tokens.size(), next);
+    }
+    // Stepped prompts: the engine's prefill task of the whole prompt (the same begin and chunk units as prefill()).
+    void prefill_slot_begin(std::uint32_t slot, std::span<const std::uint32_t> prompt)
+        requires requires(Native& n, std::span<const std::uint32_t> p) { n.prefill_begin(std::uint32_t{}, p, std::uint64_t{}, bool{}); }
+    {
+        check_slot(slot);
+        stepped_ = admit_prefill(slot, prompt, true);
+        stepped_rows_ = prompt.size();
+        stepped_open_ = true;
+        native_.prefill_begin(slot, prompt, stepped_.pos0, stepped_.context);
+    }
+    bool prefill_slot_advance(std::uint32_t slot, std::uint64_t rows, std::uint32_t& next)
+        requires requires(Native& n, std::uint32_t& id) { { n.prefill_advance(std::uint64_t{}, id) } -> std::convertible_to<bool>; }
+    {
+        check_slot(slot);
+        if (!native_.prefill_advance(rows, next)) return false;
+        stepped_open_ = false;
+        (void)complete_prefill(slot, stepped_, stepped_rows_, next);
+        return true;
+    }
+    void prefill_slot_cancel(std::uint32_t slot)
+        requires requires(Native& n) { n.prefill_cancel(); }
+    {
+        check_slot(slot);
+        native_.prefill_cancel();
+        stepped_open_ = false;
+        frontier_[slot] = written_[slot] = prefilled_[slot] = 0U;
+        sync_taps(false);
+    }
+
+private:
+    struct PrefillAdmission {
+        std::uint64_t pos0 = 0;
+        bool context = false;
+    };
+    // The admission of one prompt (restored rows, drafter contexts, taps), shared by the whole and the stepped calls.
+    PrefillAdmission admit_prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, bool first) {
         const std::uint64_t pos0 = first ? 0U : restored_[slot];
         restored_[slot] = 0U;
         if (!first && pos0 == 0U) throw std::logic_error("minimax cohort: a prompt is read by ONE prefill call");
@@ -180,8 +221,12 @@ public:
         wants_[slot] = false;
         sync_taps(context);
         frontier_[slot] = pos0;
-        const std::uint32_t next = native_.prefill(slot, tokens, pos0, context);
-        frontier_[slot] = pos0 + tokens.size();
+        return {pos0, context};
+    }
+    std::uint32_t complete_prefill(std::uint32_t slot, PrefillAdmission admitted, std::uint64_t rows, std::uint32_t next) {
+        const std::uint64_t pos0 = admitted.pos0;
+        const bool context = admitted.context;
+        frontier_[slot] = pos0 + rows;
         written_[slot] = frontier_[slot];
         prefilled_[slot] = options_.reuse_rows == 0U ? 0U : frontier_[slot] - frontier_[slot] % options_.reuse_rows;
         pending_[slot] = next;
@@ -190,6 +235,11 @@ public:
         last_rows_ = 1U;  // the prefill's last row is the readable score row 0
         return next;
     }
+    PrefillAdmission stepped_{};
+    std::uint64_t stepped_rows_ = 0;
+    bool stepped_open_ = false;
+
+public:
 
     // Grouped whole prompts (FixedKvCohort's emits-first group route): the engine's multi-slot prefill. Each member's
     // state and first id are those of prefill_slot_first(slot, prompt, true): cold prompts only (a restored prefix
@@ -612,7 +662,9 @@ private:
     // The draft taps follow the contexts (taps cost capture work in every call), between calls on both ranks.
     void sync_taps(bool opening) {
         const bool any = std::find(context_.begin(), context_.end(), true) != context_.end();
-        const bool want = options_.taps_always || (drafter_enabled() && (opening || any));
+        // an open stepped prompt that opens a drafter context keeps the taps on until its task ends
+        const bool stepping = stepped_open_ && stepped_.context;
+        const bool want = options_.taps_always || (drafter_enabled() && (opening || any || stepping));
         if (want == taps_) return;
         native_.set_taps(want);
         taps_ = want;
@@ -687,7 +739,8 @@ std::unique_ptr<Backend<Native>> make_backend(Native& native, std::uint32_t lane
 [[nodiscard]] inline strix::serve::CohortConfig config(
     std::uint64_t capacity, bool windows = true, std::uint32_t slots = kStepRows,
     strix::serve::PairLaneSpec lane_spec = strix::serve::PairLaneSpec::legacy, std::uint32_t step_rows = kStepRows,
-    std::optional<std::uint32_t> lane_spec_cap = std::nullopt) {
+    std::optional<std::uint32_t> lane_spec_cap = std::nullopt,
+    const strix::serve::PairRoundPrices* prices = nullptr) {
     strix::serve::CohortConfig c;
     c.prompt_slice = context_positions(capacity);
     c.prompt_share = 0.0;
@@ -703,11 +756,12 @@ std::unique_ptr<Backend<Native>> make_backend(Native& native, std::uint32_t lane
                                                                 kGroupShortRows);
     if (env("STRIX_SERVE_PREFILL_GROUP_ROWS").empty()) c.prompt_group.max_rows = kStepRows * (kGroupShortRows - 1U);
     if (lane_spec == strix::serve::PairLaneSpec::speculate) {
-        strix::serve::configure_pair_lane_spec(c, slots, step_rows, dspark::kPackedBlocks, c.prior.row_ms, 0.0);
         if (lane_spec_cap) {
-            c.exact_schedule = true;
-            strix::serve::apply_lane_spec_regime(c, *lane_spec_cap);
-        }
+            if (prices) c.prior.measured_verify_ms = prices->verify_ms;
+            strix::serve::configure_pair_mixed_rounds(c, slots, step_rows, dspark::kPackedBlocks,
+                prices ? prices->draft_block_ms : c.prior.row_ms, prices ? prices->draft_depth_ms : 0.0, *lane_spec_cap);
+        } else
+            strix::serve::configure_pair_lane_spec(c, slots, step_rows, dspark::kPackedBlocks, c.prior.row_ms, 0.0);
     } else if (lane_spec == strix::serve::PairLaneSpec::legacy)
         c.max_draft_by_live = {c.max_draft, c.max_draft, 0U};
     if (!windows || lane_spec == strix::serve::PairLaneSpec::plain) {

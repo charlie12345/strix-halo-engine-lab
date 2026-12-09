@@ -70,3 +70,28 @@ K/V, normalized block rows, all seven head-logit rows and proposal IDs with the
 host draft recipe. Timings distinguish GPU block/head/append work from target
 verify and publication wall time; model loading, diagnostic host work and
 prefill are outside decode timings. Keep model-specific receipts outside Git.
+
+
+## Multi-request serving
+
+Coordinator, the plain completion cohort and the CUDA packed cohort use the shared
+greedy row selector. It preserves checked device picks and chooses the lowest token
+ID among equal host scores. Seeded sampling uses the shared position-coupled sampler.
+
+On HIP, the existing Coordinator is the default HTTP route. The shared Gemma cohort
+in `strix-serve --model gemma4` (`STRIX_G4_SERVE_COHORT=1`) can use one mixed verify
+pass for the admitted MTP lanes. It submits independent assistant work before collecting
+lane replies, including the model arm of a hybrid session. The physical pass has eight
+rows, so eight anchor rows can fill it by themselves. DFlash keeps its single-lane
+policy. `STRIX_G4_DRAFT_MULTI=0` keeps drafts at single-lane width, and `--draft-k N`
+caps each window.
+
+CUDA EXACT serves plain `packed-slot` by default. Pass `--backend cuda --profile exact
+--draft-mtp DIR` to the decode CLI or HTTP server to load the assistant. The HTTP
+route reports `fixed-kv-mtp` in capabilities and phase receipts. CUDA projects the
+target's linear layers while the assistant and KV use the host reference. Use
+`--slots N` to choose up to eight HTTP slots. The draft candidate keeps sampled
+requests on plain target selection and supports per-request `dflash=off`. Use
+`--draft off` to select the original CUDA packed route. Turn-cache and two-phase
+thinking remain unavailable in the CUDA cohort. Device parity and throughput of
+the CUDA draft route are pending qualification.

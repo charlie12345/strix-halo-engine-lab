@@ -6,8 +6,11 @@
 // are the solo run's, the drafter sees every committed row once in order, and the shared decoder issues the same rows.
 #include "gemma4/engine/cohort_decoder.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/greedy_row_selection.hpp"
 
 #include <algorithm>
+#include <array>
+#include <optional>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -208,10 +211,28 @@ private:
 // every committed row exactly once, in position order, published before the next proposal.
 struct DraftLog {
     std::uint64_t errors = 0, proposals = 0, rows = 0;
+    std::uint32_t queued = 0, peak = 0;
+    bool fail_finish = false;
 };
 class FakeDraft final : public engine::DraftSession {
 public:
-    explicit FakeDraft(DraftLog& log, HiddenDemand hidden = HiddenDemand::none) : log_(log), hidden_(hidden) {}
+    explicit FakeDraft(DraftLog& log, HiddenDemand hidden = HiddenDemand::none, bool async = false)
+        : log_(log), hidden_(hidden), async_(async) {}
+    bool multi_stream_candidate() const override { return async_; }
+    bool enqueue_proposal(const strix::serve::CohortProposal& lane) override {
+        if (!async_) return false;
+        if (queued_) throw std::logic_error("fake draft already queued");
+        queued_ = lane;
+        log_.peak = std::max(log_.peak, ++log_.queued);
+        return true;
+    }
+    RoundProposal finish_proposal() override {
+        if (std::exchange(log_.fail_finish, false)) throw std::runtime_error("injected draft readback failure");
+        const auto lane = queued_.value();
+        queued_.reset();
+        --log_.queued;
+        return {{propose_window(lane.pending, lane.position, lane.room), lane.room, lane.room, false}, 1.0};
+    }
     HiddenDemand hidden_demand() const override { return hidden_; }
     std::array<std::uint32_t, 7> propose(std::uint32_t anchor, std::uint64_t position) override {
         return propose_window(anchor, position, 7U);
@@ -241,12 +262,20 @@ public:
         log_.rows += staged_.size();
         staged_.clear();
     }
-    void discard() noexcept override { staged_.clear(); }
+    void discard() noexcept override {
+        staged_.clear();
+        if (queued_) {
+            --log_.queued;
+            queued_.reset();
+        }
+    }
     void append(std::span<const float>, std::span<const std::uint64_t>) override {}
 
 private:
     DraftLog& log_;
     HiddenDemand hidden_;
+    bool async_ = false;
+    std::optional<strix::serve::CohortProposal> queued_;
     std::vector<std::uint64_t> staged_;
     std::uint64_t published_ = 0;
     std::uint32_t k_ = 0;
@@ -496,7 +525,45 @@ void test_opt_in_prefill() {
     check(set(saved.empty() ? nullptr : saved.c_str()) == 0, "restore Gemma4 group mode");
 }
 
+void test_round_proposals() {
+    using strix::serve::CohortProposal;
+    FakeBackend backend(16U, false, false);
+    DraftLog log;
+    const engine::DraftFactory drafts = [&] { return std::make_unique<FakeDraft>(log, HiddenDemand::none, true); };
+    engine::Gemma4CohortDecoder decoder(backend, drafts, 2U);
+    decoder.allocate_slots(2U);
+    const std::array prompt{3U, 4U, 5U};
+    const auto traits = engine::cohort_traits(prompt, 8U, false, engine::DraftMode::automatic);
+    for (std::uint32_t lane = 0; lane < 2U; ++lane) {
+        decoder.bind_slot(lane, lane + 1U, traits);
+        decoder.prefill_slot(lane, std::span(prompt).first(2), true);
+    }
+    const std::array offers{CohortProposal{0U, 5U, 1U, 2U, prompt.back()}, CohortProposal{1U, 3U, 2U, 2U, prompt.back()}};
+    try {
+        log.fail_finish = true;
+        decoder.propose_slots(offers);
+        check(false, "queued draft readback reports its failure");
+    } catch (const std::runtime_error&) {
+        check(log.queued == 0U, "failed draft readback drains every lane before retry");
+    }
+    decoder.propose_slots(offers);
+    check(log.peak == 2U && log.queued == 0U, "two drafts are submitted before collection");
+    std::vector<std::uint32_t> tokens;
+    std::vector<double> probabilities;
+    for (const auto& offer : offers) {
+        decoder.propose_slot(offer.lane, offer.room, tokens, probabilities);
+        check(tokens.size() == 2U, "cached proposal honors the configured draft cap");
+    }
+    check(log.proposals == 2U && log.errors == 0U, "cached offers do not redraft the same committed frontier");
+
+    for (const auto live : {2U, 4U, 8U})
+        compare("queued-draft identity N=" + std::to_string(live), backend, drafts, cases(live, false), {5U, 9U});
+}
+
 void test_traits() {
+    const std::array scores{-0.0F, 0.0F, -1.0F};
+    check(strix::serve::select_greedy_row(3U, scores) == 0U &&
+          strix::serve::select_greedy_row(3U, {}, 2U) == 2U, "shared target selection preserves ties and device winners");
     const std::uint32_t prompt[] = {3U, 4U, 5U};
     const auto words = engine::cohort_traits(prompt, 9U, true, engine::DraftMode::off);
     check(words.size() == 6U && words[0] == engine::kCohortTraitsTag && words[1] == 9U && words[2] == 1U && words[5] == 5U,
@@ -520,6 +587,7 @@ int main() {
     test_greedy_and_sampled();
     test_pieces();
     test_drafted();
+    test_round_proposals();
     test_solo_regime();
     test_work();
     test_opt_in_prefill();

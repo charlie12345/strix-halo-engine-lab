@@ -1,5 +1,7 @@
 #include "strix/hip_gdn_launcher.hpp"
 #include "strix/hip_setup_quiescence.hpp"
+#include "strix/known_window_cohort.hpp"
+#include "strix/q6p_registry.hpp"
 #include "attn_core/recurrent_state.hpp"
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -163,6 +165,9 @@ struct Fixture {
             upload(dt, uniform<float>(heads, -1.0F, 1.0F, rng)); upload(a, uniform<float>(heads, -2.0F, -0.3F, rng));
             upload(norm, uniform<float>(dim, 0.5F, 1.5F, rng));
         }
+        // New weights, possibly at a freed fixture's addresses: the q8_rows lane form (32+ row cohorts) must not
+        // reuse an image repacked from the previous fixture's weights.
+        strix::testing::invalidate_gdn_projection_weights();
         control = owner.allocate(sizeof(GdnRowSpanControl));
         state0 = uniform<float>(state_floats, -0.2F, 0.2F, rng);
         state_image0 = state_image(state0, type);
@@ -330,13 +335,20 @@ void cohort_scenarios(Fixture& f, unsigned& cases) {
     for (const auto& shape : shapes) {
         unsigned total = 0;
         for (const auto size : shape.sizes) total += size;
-        if (total > gdn_row_span_max_rows && !dense) {
-            // Wider cohorts require dense A8: the Q8 FP32 forms are rejected before any launch.
+        // Wider cohorts without dense A8 run the exact FP32 Q8 wide forms while the exact batch lever admits them (no
+        // lossy weight copy registered): they then take the cohort-versus-alone bitwise check below. Otherwise they
+        // are rejected before any launch.
+        const bool exact_wide = known_window_exact_wide_rows(q6p::q8_copy_count() != 0U || q6p::iu4::count() != 0U ||
+            q6p::iu4::tap_active());
+        if (total > gdn_row_span_max_rows && !dense && !exact_wide) {
             f.config.dense_a8_projections = false;
+            // The segments hold spans: their row vectors must outlive the enqueue.
+            std::vector<std::vector<GdnRowSpanRow>> kept(shape.sizes.size());
             std::vector<GdnRowSpanCohortSegment> segments;
-            for (std::size_t k = 0; k < shape.sizes.size(); ++k)
-                segments.push_back({f.layer(sessions[k].together), f.rows(sessions[k].together, 8U, shape.sizes[k]),
-                    device(sessions[k].control_together)});
+            for (std::size_t k = 0; k < shape.sizes.size(); ++k) {
+                kept[k] = f.rows(sessions[k].together, 8U, shape.sizes[k]);
+                segments.push_back({f.layer(sessions[k].together), kept[k], device(sessions[k].control_together)});
+            }
             bool thrown = false;
             try { gdn_row_span_cohort_enqueue(segments, f.config, f.owner.stream); } catch (const std::invalid_argument&) { thrown = true; }
             require(thrown, "GDN cohort of 16 or 32 rows without dense A8 was not rejected");

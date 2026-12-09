@@ -78,6 +78,27 @@ void Engine::Impl::mtp_cache_rows(const float* h, std::span<const std::uint32_t>
     D::GlmNorm::run(m_y, w.head_norm, D::WType::BF16, kHidden, kEps, m_h, R, stream);  // h' = shared_head.norm(y)
 }
 
+// Read all proposal/keep results after the packed pass. Each confidence
+// kernel retains its original reduction and stores to its own two words.
+void Engine::Impl::read_mtp_reply(std::span<float> value, std::span<std::uint32_t> id,
+                                std::span<unsigned> flags, std::span<std::array<float, 2>> confidence) {
+    const auto rows = value.size(), controls = confidence.size();
+    mtp_readback.submit(stream, 2U * rows + flags.size() + 2U * controls,
+        [&](auto reply, auto copy) {
+            copy(reply.first(rows), amv);
+            copy(reply.subspan(rows, rows), ami);
+            copy(reply.subspan(2U * rows, flags.size()), mtp_flag);
+            copy(reply.last(2U * controls), m_mz);
+        }, ::strix::serve::DeviceDecodeReadback::NoMainWork{});
+    const auto reply = mtp_readback.receive();
+    for (std::size_t row = 0; row < rows; ++row) value[row] = std::bit_cast<float>(reply[row]);
+    std::ranges::copy(reply.subspan(rows, rows), id.begin());
+    std::ranges::copy(reply.subspan(2U * rows, flags.size()), flags.begin());
+    const auto moments = reply.last(2U * controls);
+    for (std::size_t i = 0; i < controls; ++i)
+        confidence[i] = {std::bit_cast<float>(moments[2U * i]), std::bit_cast<float>(moments[2U * i + 1U])};
+}
+
 // ---- MTP drafter (MTP arithmetic consensus; design notes section 3)
 Engine::MtpOut Engine::Impl::mtp(std::uint32_t slot, const float* h, std::span<const std::uint32_t> tokens, std::uint64_t pos0,
                    Exchange::MergeCtl& ctl, bool bootstrap, unsigned inherited_flag) {
@@ -93,14 +114,19 @@ Engine::MtpOut Engine::Impl::mtp(std::uint32_t slot, const float* h, std::span<c
     enqueue_head(R, mtp_flag, 0U, true);
     enqueue_mtp_confidence(logits + static_cast<std::size_t>(R - 1) * vocab_n);
     hip_ok(hipGetLastError(), "mtp kernels");
-    std::vector<float> v(R), mz(2);
+    std::vector<float> v(R);
     std::vector<std::uint32_t> id(R);
+    std::array<float, 2> mz{};
     unsigned f = 0;
-    hip_ok(hipMemcpyAsync(v.data(), amv, R * 4, hipMemcpyDeviceToHost, stream), "mtp v");
-    hip_ok(hipMemcpyAsync(id.data(), ami, R * 4, hipMemcpyDeviceToHost, stream), "mtp id");
-    hip_ok(hipMemcpyAsync(mz.data(), m_mz, 8, hipMemcpyDeviceToHost, stream), "mtp mz");
-    hip_ok(hipMemcpyAsync(&f, mtp_flag, 4, hipMemcpyDeviceToHost, stream), "mtp flag");
-    hip_ok(hipStreamSynchronize(stream), "mtp sync");
+    if (mtp_pinned_reply) {
+        read_mtp_reply(v, id, {&f, 1U}, {&mz, 1U});
+    } else {
+        hip_ok(hipMemcpyAsync(v.data(), amv, R * 4, hipMemcpyDeviceToHost, stream), "mtp v");
+        hip_ok(hipMemcpyAsync(id.data(), ami, R * 4, hipMemcpyDeviceToHost, stream), "mtp id");
+        hip_ok(hipMemcpyAsync(mz.data(), m_mz, sizeof(mz), hipMemcpyDeviceToHost, stream), "mtp mz");
+        hip_ok(hipMemcpyAsync(&f, mtp_flag, 4, hipMemcpyDeviceToHost, stream), "mtp flag");
+        hip_ok(hipStreamSynchronize(stream), "mtp sync");
+    }
     std::vector<Exchange::MergeRow> m(R);
     for (unsigned j = 0; j < R; ++j) m[j] = Exchange::MergeRow{v[j], id[j], f | inherited_flag};
     ctl.replay_flag = 0;
@@ -169,16 +195,23 @@ std::vector<Engine::MtpOut> Engine::Impl::mtp_batch(std::span<const Engine::MtpW
         hip_ok(hipMemcpyAsync(m_hs + std::size_t{windows[i].slot} * max_rows * kHidden,
                               m_h + std::size_t{begin} * kHidden, std::size_t{n} * kHidden * sizeof(float),
                               hipMemcpyDeviceToDevice, stream), "mtp scatter hidden");
-        enqueue_mtp_confidence(logits + std::size_t{ends[i] - 1} * vocab_n);
+        enqueue_mtp_confidence(logits + std::size_t{ends[i] - 1} * vocab_n,
+                               mtp_pinned_reply ? static_cast<unsigned>(i) : 0U);
         hip_ok(hipGetLastError(), "mtp batch lse");
-        hip_ok(hipMemcpyAsync(mz[i].data(), m_mz, sizeof(mz[i]), hipMemcpyDeviceToHost, stream), "mtp batch mz");
+        if (!mtp_pinned_reply)
+            hip_ok(hipMemcpyAsync(mz[i].data(), m_mz, sizeof(mz[i]), hipMemcpyDeviceToHost, stream), "mtp batch mz");
         begin = ends[i];
     }
     std::array<unsigned, max_rows> flags{};
-    hip_ok(hipMemcpyAsync(v.data(), amv, R * 4, hipMemcpyDeviceToHost, stream), "mtp batch v");
-    hip_ok(hipMemcpyAsync(id.data(), ami, R * 4, hipMemcpyDeviceToHost, stream), "mtp batch id");
-    hip_ok(hipMemcpyAsync(flags.data(), mtp_flag, R * sizeof(unsigned), hipMemcpyDeviceToHost, stream), "mtp batch flags");
-    hip_ok(hipStreamSynchronize(stream), "mtp batch sync");
+    if (mtp_pinned_reply) {
+        read_mtp_reply(std::span(v).first(R), std::span(id).first(R), std::span(flags).first(R),
+                       std::span(mz).first(windows.size()));
+    } else {
+        hip_ok(hipMemcpyAsync(v.data(), amv, R * 4, hipMemcpyDeviceToHost, stream), "mtp batch v");
+        hip_ok(hipMemcpyAsync(id.data(), ami, R * 4, hipMemcpyDeviceToHost, stream), "mtp batch id");
+        hip_ok(hipMemcpyAsync(flags.data(), mtp_flag, R * sizeof(unsigned), hipMemcpyDeviceToHost, stream), "mtp batch flags");
+        hip_ok(hipStreamSynchronize(stream), "mtp batch sync");
+    }
     std::array<Exchange::MergeRow, max_rows> merged{};
     for (unsigned r = 0; r < R; ++r) merged[r] = {v[r], id[r], flags[r]};
     for (std::size_t i = 0; i < controls.size(); ++i) {

@@ -63,6 +63,9 @@ struct CacheQualification {
     // digests), cost (warm restore beats cold prefill) and resources (UMA/GTT peak fits, no slot/context cut).
     bool receipt_required=false;
     std::string_view receipt{};
+    // The automatic budget may rise to one full-context chain (serve::automatic_cache_budget chain floor) only on a
+    // row whose receipt measured that regime; every other row keeps the incumbent budget (no unproven increase).
+    bool chain_floor=false;
     bool matches(CacheRunner r, std::uint32_t n, std::uint64_t context, std::uint32_t t,
                  const CacheFamilyIdentity& actual) const {
         return runner==r && n>=n_min && n<=n_max && context>=context_min && context<=context_max &&
@@ -129,6 +132,15 @@ inline const CacheQualification automatic_prefix_auto_route_qualifications[] = {
         false,false,false,1,{},true,{}}, // identity filled with the receipt (32K layout/signature)
     {"strict-l0-n8","http-mtp-batch-l0","QPC-B8-v1",CacheUse::prefix,CacheRunner::batch_mtp,8,8,1,32768,2048,
         false,false,false,1,{},true,{}},
+    // The families the plain single tiled-MTP server resolves: the ladder's T8192, and automatic T16384 once the
+    // context reaches 32,768 prompt rows (apps/qwen_effective_config.hpp t16k_prompt_threshold). Pending node receipts
+    // at 64K/128K/256K (cold vs warm follow-up, ids + digests == cache-off, chain fits); the identity is the one the
+    // receipt prints (layout is capacity-canonical, so one row spans the context range). Unqualified data rows: they
+    // only name the candidate family and its evidence id in the decline.
+    {"single-t8192","http-mtp-fixed","QPC-SINGLE-T8K-v1",CacheUse::prefix,CacheRunner::single_mtp,1,1,1,262144,8192,
+        false,false,false,1,{},true,{},true},
+    {"single-t16384","http-mtp-fixed","QPC-SINGLE-T16K-v1",CacheUse::prefix,CacheRunner::single_mtp,1,1,32768,262144,16384,
+        false,false,false,1,{},true,{},true},
     {"strict-l0-n16","http-mtp-batch-l0","QPC-B16-v1",CacheUse::prefix,CacheRunner::batch_mtp,16,16,1,32768,2048,
         false,false,false,1,{},true,{}},
     {"target","http-target","QPC-TARGET-v1",CacheUse::prefix,CacheRunner::target},
@@ -157,11 +169,15 @@ struct CachePolicyActivation {
     unsigned cert_requested=1, cert_effective=0;
     bool cert_policy_parsed=false;
     bool prefix=false, session=false, automatic_qualified=false, finalized=false;
+    bool contract_admitted=false; // live owner proof, separate from release qualification
+    std::optional<std::uint64_t> contract_limit;
     std::string decision_phase; // Automatic-only; legacy serialization is unchanged.
     std::function<void(bool)> certification_transition;
     CacheRunner runner=CacheRunner::pending;
     std::string suppression;
     std::string source="off", reason="pending-post-residency", family, evidence_id;
+    bool chain_floor=false; // the resolved (candidate or matched) row's CacheQualification::chain_floor, or the opt-in contract
+    std::string chain_reason; // receipt: "chain-retained" / "chain-exceeds-memory-fit" / "chain-explicit-budget"; empty = no floor
     std::string cert_reason="pending-post-residency", session_reason="pending-post-residency";
     std::optional<std::uint64_t> U,L,A,reserve,observation_age_ns;
     double pool_setup_ms=0;
@@ -169,12 +185,52 @@ struct CachePolicyActivation {
     std::optional<serve::CacheBudgetPolicy> budget_policy; // populated when the automatic fit resolves it
     std::optional<std::uint64_t> B,S,H,F,E, context_off, slots_off, context_admitted, slots_admitted;
 };
+// Row-class grid binding (shared, backend-neutral). The opt-in contract mode binds the 128-row class grid for every
+// MTP runner (batch included): a sub-T class point (P=128, P=1920, floor(P/128)*128) is then a multiple of the cache
+// unit and can be captured and restored; the T unit would refuse it with "cache-unit". The producer and suffix proofs
+// (qwen_row_class_batch_producer/suffix) still gate each point, so a grouped batch recomputes with its named receipt.
+// Returns 0 when no grid is bound (explicit rows, no MTP, or T not a multiple of the grid): the caller keeps its unit.
+[[nodiscard]] constexpr std::uint32_t contract_class_grid_rows(bool mtp_enabled, bool rows_explicit,
+    std::uint64_t known_rows, std::uint64_t grid) {
+    if (!mtp_enabled || rows_explicit || !grid || !known_rows || known_rows % grid) return 0;
+    return static_cast<std::uint32_t>(grid);
+}
+// Legacy-budget (explicit bytes) server path: 1024 unit unless the route can use the class grid. Contract mode keeps
+// the class grid on batch too; the non-contract batch route stays at 1024 (its class points refuse "cache-unit").
+[[nodiscard]] constexpr std::uint32_t legacy_budget_block_rows(bool http_batch, bool contract, bool mtp_enabled,
+    bool row_class_disabled, std::uint64_t grid) {
+    const bool row_class = mtp_enabled && !row_class_disabled && (!http_batch || contract);
+    return row_class ? static_cast<std::uint32_t>(grid) : 1024U;
+}
+// Receipt for the long-chain floor: only meaningful when the floor was requested (chain != 0).
+[[nodiscard]] constexpr const char* cache_chain_reason(std::uint64_t chain, std::uint64_t budget, bool explicit_budget) {
+    if (!chain) return "";
+    if (explicit_budget) return "chain-explicit-budget";
+    return budget >= chain ? "chain-retained" : "chain-exceeds-memory-fit";
+}
 // One process-wide decline also reaches runtime Options copies. Numerical
 // protocol flags and the protected OFF plan are deliberately outside this object.
 inline void decline_cache_activation(CachePolicyActivation& a, std::string_view reason) {
     if(a.certification_transition) a.certification_transition(false);
     a.prefix=false; a.session=false; a.cert_effective=0; a.B=0; a.reason=reason;
     if(a.cert_requested && a.suppression.empty()) a.cert_reason=reason;
+}
+// Physical check at a ledger-authorized cache allocation: the bytes must leave MemAvailable (and unused GTT,
+// when known) at least `headroom` (never below 4 GiB) free. Unknown MemAvailable refuses; the capture is optional.
+inline bool cache_allocation_keeps_headroom(std::uint64_t bytes, std::optional<std::uint64_t> available,
+    std::optional<std::uint64_t> gtt_free, std::uint64_t headroom) {
+    const auto floor = std::max<std::uint64_t>(headroom, UINT64_C(4) << 30);
+    if (!available) return false;
+    const auto fits = [&](std::uint64_t free) { return free >= floor && free - floor >= bytes; };
+    return fits(*available) && (!gtt_free || fits(*gtt_free));
+}
+// Hot guard with the startup fit's rule: the cgroup hierarchy must be proven (limits_proven), otherwise the
+// partial margin is not evidence and the allocation is refused. Returns nullptr when admitted, else the named reason.
+inline const char* cache_allocation_refusal(std::uint64_t bytes, std::optional<std::uint64_t> available,
+    std::optional<std::uint64_t> gtt_free, std::uint64_t headroom, bool limits_proven) {
+    if (!limits_proven) return "memory-bound-unverified";
+    if (!cache_allocation_keeps_headroom(bytes, available, gtt_free, headroom)) return "host-headroom";
+    return nullptr;
 }
 // OFF's full lazy growth is a commitment even when its slot has no owners yet.
 inline std::uint64_t cache_future_slot_bytes(std::uint64_t retained, std::uint64_t native,
@@ -199,6 +255,7 @@ struct CacheLateFit {
     std::uint64_t context_off=0, slots_off=0, context=0, slots=0;
     std::optional<std::uint64_t> explicit_budget;
     std::uint64_t resident_payload=0, resident_staging=0; // live ledger backing, not reserved credits
+    std::uint64_t chain=0; // one full-context chain (serve::automatic_cache_budget floor); 0 = unknown
     bool limits_consistent=false, aliasing_known=false;
     bool cgroup_ancestry_unproven=false;
     serve::CacheBudgetPolicy budget_policy{}; // automatic budget rule; default = the incumbent legacy rule
@@ -300,7 +357,7 @@ inline CacheFitResult fit_cache_late(const CacheLateFit& x) {
         return {0,"memory-arithmetic-overflow"};
     if (*x.A>*x.U || *x.L>*x.U) return {0,"post-residency-memory-unavailable"};
     if (*x.A<reserve) return {0,"insufficient-host-headroom"};
-    auto budget=x.explicit_budget.value_or(serve::automatic_cache_budget(x.budget_policy,*x.A,reserve));
+    auto budget=x.explicit_budget.value_or(serve::automatic_cache_budget(x.budget_policy,*x.A,reserve,x.chain));
     if (!x.explicit_budget) budget-=budget%4096;
     auto total=*x.L;
     if (!add(total,reserve) || !add(total,budget-x.resident_payload)) return {0,"memory-arithmetic-overflow"};

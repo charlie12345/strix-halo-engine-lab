@@ -34,8 +34,33 @@ static_assert(qwen_geometry.intermediate <= max_rows && qwen_geometry.top_k <= m
     return fits_c1(g) && g.hidden > 0U && g.hidden % 256U == 0U && g.intermediate > 0U && g.intermediate % 256U == 0U &&
            g.experts > 0U && g.top_k > 0U && g.top_k <= g.experts;
 }
+// The prompt envelope (known_rows::enqueue_kquant_prompt) also takes Q4_K gate/up with a Q5_1 down: enqueue_prefill form 3
+// runs that triplet on the f16x Q5_1 down body (the C1 FP16 WMMA prefill form, PrefillKernelForm::f16_wmma), whose own
+// geometry gate is the multi-row envelope (H <= max_hidden, H % 256, I <= max_rows, I % 128, K <= max_top_k). That body
+// has no BF16 code operand, BF16 slot image (without the certificate), W4A4 gate/up-only image or SwiGLU clamp; the
+// caller declines those for this triplet.
+[[nodiscard]] constexpr bool prompt_q51_down_weights(unsigned gate, unsigned up, unsigned down) noexcept {
+    return gate == 12U && up == 12U && down == 7U;
+}
+[[nodiscard]] constexpr bool prompt_q51_down_geometry(const Geometry& g) noexcept {
+    return g.hidden > 0U && g.hidden <= max_hidden && g.hidden % 256U == 0U && g.intermediate > 0U &&
+           g.intermediate <= max_rows && g.intermediate % 128U == 0U && g.experts > 0U && g.experts <= max_experts &&
+           g.top_k > 0U && g.top_k <= max_top_k && g.top_k <= g.experts;
+}
+// Weights and geometry the prompt envelope admits: the K-quant set, or the Q5_1 down triplet in its own geometry.
+[[nodiscard]] constexpr bool prompt_envelope_supported(unsigned gate, unsigned up, unsigned down, const Geometry& g) noexcept {
+    return kquant_f16_weights_supported(gate, up, down) ? kquant_f16_geometry_supported(g) :
+           prompt_q51_down_weights(gate, up, down) && prompt_q51_down_geometry(g);
+}
+static_assert(prompt_envelope_supported(12U, 12U, 7U, {2048U, 512U, 256U, 8U}) &&
+                  prompt_envelope_supported(12U, 12U, 14U, {2048U, 512U, 256U, 8U}) &&
+                  !prompt_envelope_supported(13U, 13U, 7U, {2048U, 512U, 256U, 8U}) &&
+                  !prompt_envelope_supported(12U, 12U, 7U, {2048U, 1024U, 256U, 8U}) &&
+                  !prompt_envelope_supported(12U, 12U, 7U, {2048U, 512U, 256U, 12U}),
+              "Q5_1 down joins the prompt envelope only with Q4_K gate/up inside the multi-row geometry");
 inline constexpr int kquant_gate_a8_form = 67;
 inline constexpr int kquant_bf16_code_form = 68;
+inline constexpr int kquant_bf16_activation_form = 69;
 inline constexpr std::string_view kquant_gate_a8_identity = "moe-q4k-a8g32-iu8-kquant-prefill-v1";
 [[nodiscard]] constexpr bool kquant_down_uses_a8(unsigned down) noexcept { return down == 12U; }
 [[nodiscard]] constexpr bool kquant_gate_a8_supported(unsigned hidden, unsigned intermediate, unsigned experts,
@@ -46,6 +71,27 @@ inline constexpr std::string_view kquant_gate_a8_identity = "moe-q4k-a8g32-iu8-k
            intermediate > 0U && intermediate <= c1_max_rows && intermediate % 256U == 0U &&
            experts > 0U && experts <= max_experts && top_k > 0U && top_k <= c1_max_top_k && top_k <= experts &&
            rows >= 16U && rows <= known_prefill_max_rows && rows % 8U == 0U;
+}
+
+// Integer WMMA windows use whole gate/up and down tiles and the same A8
+// groups and accumulators as the independent-row window. The existing
+// statically unrolled down chains support widths 512 and 640.
+inline constexpr unsigned wmma_window_hidden_tile = 256U;
+inline constexpr unsigned wmma_window_intermediate_tile = 128U;
+inline constexpr unsigned wmma_window_min_rows = 16U;
+[[nodiscard]] constexpr bool wmma_window_shape(unsigned hidden, unsigned intermediate, unsigned active) noexcept {
+    return active >= wmma_window_min_rows && hidden > 0U && hidden <= max_hidden &&
+        hidden % wmma_window_hidden_tile == 0U &&
+        (intermediate == 512U || intermediate == max_rows);
+}
+[[nodiscard]] constexpr bool wmma_window_supported(unsigned hidden, unsigned intermediate, unsigned active,
+                                                   unsigned gate, unsigned up, unsigned down) noexcept {
+    return wmma_window_shape(hidden, intermediate, active) && up == gate &&
+        ((down == 0U && gate == 12U) || ((down == 7U || down == 8U) && (gate == 12U || gate == 13U)));
+}
+[[nodiscard]] inline bool wmma_window_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_MOE_WINDOW_WMMA", false);
+    return enabled;
 }
 
 inline constexpr std::string_view numerical_identity =

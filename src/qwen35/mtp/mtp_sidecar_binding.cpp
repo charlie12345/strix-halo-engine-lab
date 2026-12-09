@@ -115,7 +115,11 @@ std::uint32_t target_index(const ModelManifest& manifest,std::string_view name,T
     for(std::size_t i=0;i<manifest.tensors.size();++i) if(manifest.tensors[i].name==name) {
         require(!result && i<=UINT32_MAX,"MTP shared target tensor name is ambiguous");
         const auto& tensor=manifest.tensors[i];
-        require(tensor.role==role && tensor.dimensions==std::vector<std::uint64_t>{m.hidden_size,m.vocab_size} && tensor.ggml_type==8,
+        // Q8_0 (the incumbent binding) or a K-quant / IQ4_NL target (UD packs: IQ4_NL embedding, Q6_K head): the MTP
+        // embedding kernels decode these kinds and the draft chain gathers its compact head copy from them
+        // (HipMtpDraftHeadSource::ggml); the target keeps its own tensors for verification.
+        require(tensor.role==role && tensor.dimensions==std::vector<std::uint64_t>{m.hidden_size,m.vocab_size} &&
+            mtp_shared_target_type_supported(tensor.ggml_type),
             "MTP shared target tensor has unsupported role/shape/type");result=static_cast<std::uint32_t>(i);
     }
     require(result.has_value(),"explicit MTP sharing requires the actual target embedding and output projection");return *result;
@@ -125,6 +129,12 @@ std::uint64_t shared_id(const MtpSharedTargetBinding& b,bool physical) {
     hash.word(b.sidecar_manifest_layout_identity);hash.word(b.target_manifest_layout_identity);
     hash.bytes(b.sidecar_model_content_identity);hash.bytes(b.target_model_content_identity);
     hash.word(b.target_embedding_tensor_index);hash.word(b.target_output_tensor_index);
+    // Non-Q8_0 shared targets add their GGUF types; a Q8_0 pair keeps the incumbent identity bytes.
+    if(b.target_manifest) {
+        const auto type=[&](std::uint32_t index){return index<b.target_manifest->tensors.size()?b.target_manifest->tensors[index].ggml_type:0U;};
+        const auto embedding=type(b.target_embedding_tensor_index),output=type(b.target_output_tensor_index);
+        if(embedding!=8U || output!=8U) {hash.text("mtp-shared-target-types-v1");hash.word(embedding);hash.word(output);}
+    }
     if(physical) for(const auto& tensor:b.sidecar_runtime->tensors) {
         hash.word(tensor.tensor_index);hash.word(static_cast<std::uint32_t>(tensor.storage));
         hash.word(tensor.address);hash.word(tensor.bytes);hash.word(tensor.allocation_generation);hash.word(tensor.owner_node);

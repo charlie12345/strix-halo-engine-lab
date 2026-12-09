@@ -133,6 +133,7 @@ public:
     }
     [[nodiscard]] std::string name() const override { return "memory"; }
     [[nodiscard]] bool verifies_delivery() const noexcept override { return true; }  // the bytes never leave the process
+    [[nodiscard]] bool in_process() const noexcept override { return true; }
     [[nodiscard]] bool supports_peer_abort() const noexcept override { return true; }
     void abort(const std::string&) override {
         {
@@ -218,7 +219,11 @@ public:
         }
         error_ = nullptr;
         {
+            // Publication and retirement take the same lock: a job is either published before stop_and_join() sets
+            // stop_ (then retirement completes it as cancelled if it never ran) or refused here, never published to
+            // a worker that already joined.
             std::lock_guard lock(mutex_);
+            if (stop_.load(std::memory_order_relaxed)) throw std::logic_error("dist: worker is retired");
             posted_.fetch_add(1U, std::memory_order_release);
         }
         wake_.notify_one();
@@ -232,6 +237,16 @@ public:
     void retire_after_abort() {
         stop_and_join();
         rethrow_completed_error();
+    }
+    // Cancellation (Communicator::cancel_pending, after the transport was aborted): join the thread. A job that never
+    // ran completes as cancelled, so a caller still waiting on this worker wakes with that error; the object stays
+    // valid for such callers (it is released with the communicator), and a later post() refuses.
+    void retire_cancelled() {
+        stop_and_join();
+        if (!idle()) {
+            error_ = std::make_exception_ptr(std::runtime_error("dist exchange: cancelled"));
+            finished_.store(posted_.load(std::memory_order_relaxed), std::memory_order_release);
+        }
     }
     // The same with a deadline: false if the job has not finished by then (it keeps running).
     bool wait_until(std::chrono::steady_clock::time_point deadline) {
@@ -486,6 +501,13 @@ public:
     void exchange_overlapped(std::span<const std::byte> out, std::span<std::byte> in, void (*on_wire)(void*), void* context) override {
         if (out.size() != in.size()) fail("usb4 exchange: both directions carry the same size");
         run(&out, &in, on_wire, context, small_spin_ && xport::SmallProgress::eligible(out.size()));
+    }
+    // Latency-bound caller (xport::Channel with eager_bytes, e.g. a decode Channel): messages up to eager_bytes (at most
+    // the env cap, 1 MiB) take the eager poll loop instead of the per-stream threads. STRIX_DIST_USB4_EAGER=0 keeps
+    // every message on the threads (the transport's off switch wins).
+    void exchange_eager(std::span<const std::byte> out, std::span<std::byte> in, std::size_t eager_bytes) override {
+        if (out.size() != in.size()) fail("usb4 exchange: both directions carry the same size");
+        run(&out, &in, nullptr, nullptr, small_spin_ && xport::SmallProgress::eligible(out.size()), eager_bytes);
     }
     // Both ranks the same table (the pairing carries rank 0's in its plan).
     void set_stream_table(const std::array<std::pair<std::size_t, std::size_t>, 4>& table) { table_ = table; }
@@ -843,10 +865,12 @@ private:
                                                 : std::chrono::steady_clock::time_point{};
         std::array<pollfd, 8> fds{};
         std::array<std::size_t, 8> stream{};
+        std::array<std::uint64_t, 8> seen{};
         while (open) {
             bool moved = false;
             for (std::size_t k = 0; k < used; ++k) {
                 if (!wbusy[k] && !rbusy[k]) continue;
+                seen[k] = links_[k]->news();  // before the pass: a change after it must not be slept through
                 on_link(k, [&] { moved |= links_[k]->progress_eager(rbusy[k]); });
                 if (wbusy[k] && links_[k]->send_written()) {
                     wbusy[k] = false;
@@ -879,12 +903,50 @@ private:
             }
             if (spin_) { cpu_relax(); continue; }
             if (small_ordered && now < spin_deadline) { cpu_relax(); continue; }
-            std::size_t n = 0;
-            for (std::size_t k = 0; k < used; ++k)
-                if (wbusy[k] || rbusy[k]) { fds[n] = pollfd{fds_[k], links_[k]->events(), 0}; stream[n++] = k; }
+            // Sleep only on what this thread may poll: the Link poll ownership (wait_round's rule). A link that
+            // another thread polls is not read here (that thread pumps its input and wakes us through news());
+            // only its write room is polled, and then for 1 ms at most.
             const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-            const int ready = ::poll(fds.data(), static_cast<nfds_t>(n), static_cast<int>(std::clamp<long long>(left, 0, 20)));
-            if (ready < 0 && errno != EINTR) fail_stream(stream[0], "poll: " + errno_text(errno));
+            auto slice = static_cast<int>(std::clamp<long long>(left, 0, 20));
+            std::size_t n = 0, foreign = used;
+            bool changed = false;
+            struct PollOwnership {
+                std::array<link::Link*, 8> links{};
+                std::size_t count = 0;
+                ~PollOwnership() { for (std::size_t i = 0; i < count; ++i) links[i]->end_poll(); }
+            } ownership;
+            for (std::size_t k = 0; k < used && !changed; ++k) {
+                if (!wbusy[k] && !rbusy[k]) continue;
+                switch (links_[k]->claim_poll(seen[k])) {
+                case link::Link::PollClaim::changed: changed = true; break;
+                case link::Link::PollClaim::claimed:
+                    ownership.links[ownership.count++] = links_[k].get();
+                    fds[n] = pollfd{fds_[k], links_[k]->events(), 0};
+                    stream[n++] = k;
+                    break;
+                case link::Link::PollClaim::other:
+                    if (foreign == used) foreign = k;
+                    if (links_[k]->events() & POLLOUT) {
+                        fds[n] = pollfd{fds_[k], POLLOUT, 0};
+                        stream[n++] = k;
+                    }
+                    break;
+                }
+            }
+            if (changed) continue;  // the ownership guard releases what was claimed
+            if (foreign != used) {
+                if (n == 0) {
+                    links_[foreign]->wait_news(seen[foreign], std::chrono::milliseconds(slice));
+                    continue;
+                }
+                slice = std::min(slice, 1);
+            }
+            // A unit written or input pumped between the claim and here (no rx lock on the write side): no sleep.
+            for (std::size_t i = 0; i < n && slice > 0; ++i)
+                if (links_[stream[i]]->news() != seen[stream[i]]) slice = 0;
+            const int ready = ::poll(fds.data(), static_cast<nfds_t>(n), slice);
+            const int poll_errno = errno;
+            if (ready < 0 && poll_errno != EINTR) fail_stream(stream[0], "poll: " + errno_text(poll_errno));
             for (std::size_t i = 0; ready > 0 && i < n; ++i) {
                 if (!fds[i].revents) continue;
                 stats_[stream[i]].revents.store(fds[i].revents, std::memory_order_relaxed);
@@ -933,7 +995,7 @@ private:
         fail_text(k, "usb4 stream " + names_[k] + ": " + what);
     }
     void run(const std::span<const std::byte>* out, const std::span<std::byte>* in, void (*on_wire)(void*) = nullptr,
-             void* context = nullptr, bool small_ordered = false) {
+             void* context = nullptr, bool small_ordered = false, std::size_t eager_hint = 0) {
         if (poisoned_.load(std::memory_order_acquire)) {
             std::lock_guard lock(root_mutex_);
             fail("usb4 host transport: unusable after an earlier stream failure (" + (poison_.empty() ? root_ : poison_) + ")");
@@ -942,10 +1004,11 @@ private:
         const std::size_t used = streams_for(size);
         // An explicit eager=0 still disables eager dispatch. Only the ordered
         // opt-in admits the slightly larger single-token attention frames here.
-        if (size <= eager_ || (small_ordered && eager_ != 0)) {
+        const std::size_t eager_limit = eager_ != 0 ? std::max(eager_, std::min(eager_hint, std::size_t{1} << 20U)) : 0;
+        if (size <= eager_limit || (small_ordered && eager_ != 0)) {
             if (traffic_) {
-                ++eager_messages_;
-                eager_bytes_ += size;
+                eager_messages_.fetch_add(1, std::memory_order_relaxed);
+                eager_bytes_.fetch_add(size, std::memory_order_relaxed);
             }
             try {
                 eager(out, in, used, on_wire, context, small_ordered);
@@ -1017,11 +1080,11 @@ private:
                         last = k;
                     }
                 }
-                (write ? skew_w_ns_ : skew_r_ns_) += hi - lo;
-                ++(write ? stats_[last].last_w_count : stats_[last].last_r_count);
+                (write ? skew_w_ns_ : skew_r_ns_).fetch_add(hi - lo, std::memory_order_relaxed);
+                (write ? stats_[last].last_w_count : stats_[last].last_r_count).fetch_add(1, std::memory_order_relaxed);
             };
-            ++striped_messages_;
-            striped_bytes_ += size;
+            striped_messages_.fetch_add(1, std::memory_order_relaxed);
+            striped_bytes_.fetch_add(size, std::memory_order_relaxed);
             if (out) skew(true);
             if (in) skew(false);
         }
@@ -1056,24 +1119,25 @@ private:
         std::atomic<int> revents{0};
         // STRIX_DIST_USB4_TRAFFIC=1: striped parts only (eager messages are counted per transport)
         std::atomic<std::uint64_t> bytes_w{0}, bytes_r{0}, busy_w{0}, busy_r{0}, fin_w{0}, fin_r{0};
-        std::uint64_t last_w_count = 0, last_r_count = 0;  // calling thread only
+        // Written by every calling thread (a mux reader and its senders call concurrently): atomic.
+        std::atomic<std::uint64_t> last_w_count{0}, last_r_count{0};
     };
     // STRIX_DIST_USB4_TRAFFIC=1: per-stream bytes, busy time and completion skew, printed when the transport closes
     const bool traffic_ = strix::envcfg::flag("STRIX_DIST_USB4_TRAFFIC", false);
-    std::uint64_t eager_messages_ = 0, eager_bytes_ = 0, striped_messages_ = 0, striped_bytes_ = 0, skew_w_ns_ = 0, skew_r_ns_ = 0;
+    std::atomic<std::uint64_t> eager_messages_{0}, eager_bytes_{0}, striped_messages_{0}, striped_bytes_{0}, skew_w_ns_{0}, skew_r_ns_{0};
     [[nodiscard]] std::string traffic() const {
         std::ostringstream out;
         const auto d = [](std::uint64_t v) { return static_cast<double>(v); };
         const auto rate = [&](std::uint64_t b, std::uint64_t ns) { return ns ? d(b) * 8.0 / d(ns) : 0.0; };  // Gb/s while busy
-        out << "usb4 traffic: eager " << eager_messages_ << " msgs " << d(eager_bytes_) / 1e6 << " MB; striped " << striped_messages_
-            << " msgs " << d(striped_bytes_) / 1e6 << " MB, completion skew write " << d(skew_w_ns_) / 1e6 << " ms read " << d(skew_r_ns_) / 1e6
+        out << "usb4 traffic: eager " << eager_messages_.load() << " msgs " << d(eager_bytes_.load()) / 1e6 << " MB; striped " << striped_messages_.load()
+            << " msgs " << d(striped_bytes_.load()) / 1e6 << " MB, completion skew write " << d(skew_w_ns_.load()) / 1e6 << " ms read " << d(skew_r_ns_.load()) / 1e6
             << " ms";
         for (std::size_t k = 0; k < names_.size(); ++k) {
             const auto& st = stats_[k];
             const std::uint64_t bw = st.bytes_w.load(), tw = st.busy_w.load(), br = st.bytes_r.load(), tr = st.busy_r.load();
             out << "\n  " << names_[k] << " w " << d(bw) / 1e6 << " MB busy " << d(tw) / 1e6 << " ms (" << rate(bw, tw) << " Gb/s) last "
-                << st.last_w_count << "x; r " << d(br) / 1e6 << " MB busy " << d(tr) / 1e6 << " ms (" << rate(br, tr) << " Gb/s) last "
-                << st.last_r_count << "x";
+                << st.last_w_count.load() << "x; r " << d(br) / 1e6 << " MB busy " << d(tr) / 1e6 << " ms (" << rate(br, tr) << " Gb/s) last "
+                << st.last_r_count.load() << "x";
         }
         return out.str();
     }
@@ -2597,19 +2661,40 @@ std::string Communicator::transport_name() const {
     return direct_ ? direct_->name() + " + control " + transport_->name() + "; routes " + route_text() : transport_->name();
 }
 
-void Communicator::cancel_pending(const std::string& reason) noexcept {
-    if (terminal_.empty()) terminal_ = reason;
+void Communicator::signal_cancel(const std::string& reason) noexcept {
+    const std::lock_guard<std::mutex> cancel_lock(cancel_mutex_);  // concurrent callers signal once each in turn
+    {
+        const std::lock_guard<std::mutex> terminal_lock(terminal_mutex_);
+        if (terminal_.empty()) terminal_ = reason;
+    }
     cancel_.store(true, std::memory_order_release);
     if (pipeline_) pipeline_->fail();
+    // Phase 1 only wakes: no progress_ / CRC-worker reset and no write of started_, because a thread that is inside
+    // start_host() / finish() on this communicator still dereferences them. retire_cancelled() frees them after it joined.
     try { transport_->abort_pair({group_.link_rank(), pair::FailureReason::worker}, reason); } catch (...) {}
-    // Worker destruction joins even after a timeout/error. No host job may submit
-    // another HIP operation against caller-owned events after this returns.
-    progress_.reset();
+}
+
+void Communicator::retire_cancelled() noexcept {
+    const std::lock_guard<std::mutex> cancel_lock(cancel_mutex_);
+    if (!cancel_.load(std::memory_order_acquire)) return;  // nothing was signalled: nothing to retire
+    // The worker joins even after a timeout/error: no host job may submit another HIP operation against caller-owned
+    // events after this returns. The progress object itself stays alive: an exchange caller on another thread may be
+    // reading it (wait(): delivered / idle), for example after a one-phase cancel_pending() from another thread, and
+    // wakes with the cancellation; a later post() refuses. The communicator releases it.
+    if (progress_) progress_->worker.retire_cancelled();
+    // The CRC workers retire in place as well: a caller still inside an exchange dereferences them (join, post) and
+    // then sees the cancellation; they are released with the pipeline.
     if (pipeline_) {
-        pipeline_->crc_send.reset();
-        pipeline_->crc_receive.reset();
+        if (pipeline_->crc_send) pipeline_->crc_send->retire_cancelled();
+        if (pipeline_->crc_receive) pipeline_->crc_receive->retire_cancelled();
     }
     started_ = pipeline_started_ = false;
+    retired_.store(true, std::memory_order_release);
+}
+
+void Communicator::cancel_pending(const std::string& reason) noexcept {
+    signal_cancel(reason);
+    retire_cancelled();
 }
 
 Communicator::~Communicator() {
@@ -2635,7 +2720,7 @@ Communicator::~Communicator() {
         pipeline_->fail();
     }
     progress_.reset(); // no progress job may read the CRC-worker pointers after this
-    if (rx_pending_sequence_ && terminal_.empty())  // a collective sequence should end with an ordinary exchange
+    if (rx_pending_sequence_ && terminal().empty())  // a collective sequence should end with an ordinary exchange
         std::fprintf(stderr, "dist exchange: destroyed before the deferred CRC of exchange %llu was checked\n",
                      static_cast<unsigned long long>(rx_pending_sequence_ - 1U));
     if (pipeline_) {
@@ -2709,7 +2794,7 @@ void Communicator::wait_staged_flag(StagedReady* flag, std::uint64_t token, std:
 ProducerStage Communicator::prepare_staged_ready(hipStream_t stream, std::size_t bytes) {
     if (!staged_ready_bytes_ || !bytes || bytes > max_bytes_ || bytes > staged_ready_bytes_ || trace_ ||
         (direct_ && route(bytes).direct)) return {};
-    if (!terminal_.empty()) throw std::runtime_error("staged readiness: communicator stopped: " + terminal_);
+    if (const auto stopped = terminal(); !stopped.empty()) throw std::runtime_error("staged readiness: communicator stopped: " + stopped);
     if (started_ || direct_started_ || staged_ || staged_prepared_ || staged_receive_held_)
         throw std::logic_error("staged readiness: previous view or exchange not released");
     if (staged_exposed_ && stream != staged_stream_) throw std::logic_error("staged readiness: one stream per communicator");
@@ -2723,7 +2808,7 @@ ProducerStage Communicator::prepare_staged_ready(hipStream_t stream, std::size_t
 }
 
 void Communicator::start_staged_ready(hipStream_t stream, std::size_t bytes, const Tag& tag) {
-    if (!terminal_.empty()) throw std::runtime_error("staged readiness: communicator stopped: " + terminal_);
+    if (const auto stopped = terminal(); !stopped.empty()) throw std::runtime_error("staged readiness: communicator stopped: " + stopped);
     if (!staged_prepared_ || started_ || direct_started_ || bytes != staged_prepared_bytes_ || stream != staged_stream_)
         throw std::logic_error("staged readiness: start without the matching prepared producer");
     tag_ = tag;
@@ -2760,14 +2845,14 @@ void Communicator::release_staged_ready(hipStream_t stream) {
 }
 
 void* Communicator::send_staging(std::size_t bytes) const {
-    if (!fused_ || !terminal_.empty() || started_ || direct_started_ || staged_ || staged_prepared_ || staged_receive_held_ || bytes == 0U || bytes > max_bytes_) return nullptr;
+    if (!fused_ || !terminal().empty() || started_ || direct_started_ || staged_ || staged_prepared_ || staged_receive_held_ || bytes == 0U || bytes > max_bytes_) return nullptr;
     if (direct_ && route(bytes).direct) return nullptr;
     void* device = nullptr;
     if (hipHostGetDevicePointer(&device, send_host_, 0) != hipSuccess) return nullptr;
     return device;
 }
 void Communicator::start_staged(hipStream_t stream, std::size_t bytes, const Tag& tag) {
-    if (!terminal_.empty()) throw std::runtime_error("dist exchange: the communicator stopped earlier: " + terminal_);
+    if (const auto stopped = terminal(); !stopped.empty()) throw std::runtime_error("dist exchange: the communicator stopped earlier: " + stopped);
     if (send_staging(bytes) == nullptr) throw std::logic_error("dist exchange: start_staged() without a host-path staging buffer");
     if (trace_pending_) flush_trace();
     tag_ = tag;
@@ -2843,7 +2928,8 @@ bool Communicator::transfer(hipStream_t stream, bool sending, void* device, std:
 }
 
 void Communicator::start(hipStream_t stream, const void* local, std::size_t bytes, const Tag& tag) {
-    if (!terminal_.empty()) throw std::runtime_error("dist exchange: the communicator stopped earlier: " + terminal_);
+    if (cancel_.load(std::memory_order_acquire)) throw std::runtime_error("dist exchange: the link was cancelled");
+    if (const auto stopped = terminal(); !stopped.empty()) throw std::runtime_error("dist exchange: the communicator stopped earlier: " + stopped);
     if (started_ || direct_started_ || staged_ || staged_prepared_ || staged_receive_held_)
         throw std::logic_error("dist exchange: start() while a staged view or exchange is in flight");
     if (trace_pending_) flush_trace();
@@ -2890,7 +2976,7 @@ bool Communicator::start_async(hipStream_t stream, const void* local, void* remo
         start(stream, local, bytes, tag);
         return false;
     }
-    if (!terminal_.empty()) throw std::runtime_error("dist exchange: the communicator stopped earlier: " + terminal_);
+    if (const auto stopped = terminal(); !stopped.empty()) throw std::runtime_error("dist exchange: the communicator stopped earlier: " + stopped);
     if (started_ || direct_started_ || staged_ || staged_prepared_ || staged_receive_held_)
         throw std::logic_error("dist exchange: start() while a staged view or exchange is in flight");
     if (!bytes || bytes > max_bytes_ || !local || !remote || !destination_last_use || !source_free)
@@ -3142,6 +3228,7 @@ void Communicator::wait_receive_reuse(std::chrono::steady_clock::time_point dead
 }
 
 void Communicator::start_host(hipStream_t stream, const void* local, std::size_t bytes) {
+    if (cancel_.load(std::memory_order_acquire)) throw std::runtime_error("dist exchange: the link was cancelled");
     drain_tail();
     // Views (ready: staged_started_, fused: staged_) hand the receive buffer itself to the consumer, so their CRCs are
     // deferred: the TX CRC runs while the bytes are on the wire and travels in the next trailer, the RX CRC runs after
@@ -3373,13 +3460,17 @@ void Communicator::stop(const std::string& why, pair::FailureReason reason) {
                               std::to_string(current_.tag) + ", layer " + std::to_string(current_.layer) + ", request " +
                               std::to_string(current_.request) + "]";
     const std::string state = diagnose();
-    if (terminal_.empty()) {
-        terminal_ = why + tuple;
+    bool first = false;
+    {
+        const std::lock_guard<std::mutex> terminal_lock(terminal_mutex_);
+        if (terminal_.empty()) { terminal_ = why + tuple; first = true; }
+    }
+    if (first) {
         cancel_.store(true, std::memory_order_release);
         if (pipeline_started_) pipeline_->fail();
-        std::fprintf(stderr, "%s\n%s\n", terminal_.c_str(), state.c_str());
+        std::fprintf(stderr, "%s\n%s\n", (why + tuple).c_str(), state.c_str());
         std::fflush(stderr);
-        transport_->abort_pair({group_.link_rank(), reason}, terminal_);
+        transport_->abort_pair({group_.link_rank(), reason}, why + tuple);
     }
     throw std::runtime_error(why + tuple);
 }
@@ -3513,7 +3604,7 @@ void Communicator::flush_trace() {
 }
 
 void Communicator::exchange_host(std::span<const std::byte> local, std::span<std::byte> remote, const Tag& tag) {
-    if (!terminal_.empty()) throw std::runtime_error("dist exchange: the communicator stopped earlier: " + terminal_);
+    if (const auto stopped = terminal(); !stopped.empty()) throw std::runtime_error("dist exchange: the communicator stopped earlier: " + stopped);
     if (started_ || direct_started_) throw std::logic_error("dist exchange: exchange_host() while an exchange is in flight");
     const std::size_t bytes = local.size();
     if (bytes == 0U || bytes > max_bytes_ || (!remote.empty() && remote.size() != bytes))

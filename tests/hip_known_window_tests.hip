@@ -11,6 +11,7 @@
 #include "strix/hip_hyper_mix_launcher.hpp"
 #include "strix/hip_moe_experts_launcher.hpp"
 #include "strix/hip_indexed_attention_launcher.hpp"
+#include "strix/known_window_cohort.hpp"
 #include "strix/indexed_attention_state.hpp"
 #include "strix/indexed_attention_workspace.hpp"
 #include "strix/hip_launch_context.hpp"
@@ -1304,8 +1305,10 @@ void qsa_cohort_family(bool dense, bool bf16_indexer, bool exact_wide = false) {
             std::memcpy(session.initial.data() + (view.address - session.state.address), values.data(), values.size() * 2U);
         }
     }
+    // reuse: a second window over the same positions on the state the first left (every row rejected, the slots
+    // reused): the pool frontier clamp and the KV rewrite of each session must match its own second window.
     const auto run = [&](const std::vector<std::uint32_t>& sizes, const std::vector<std::uint64_t>& positions, bool cohort,
-        bool mixed_epsilon = false) {
+        bool mixed_epsilon = false, bool reuse = false) {
         std::vector<HipQsaCohortSegment> segments;
         for (std::size_t k = 0; k < sizes.size(); ++k) {
             auto& session = sessions[k];
@@ -1314,12 +1317,15 @@ void qsa_cohort_family(bool dense, bool bf16_indexer, bool exact_wide = false) {
             session.config.model.rms_norm_epsilon = mixed_epsilon && k == 1U ? 1.0F : f.model.rms_norm_epsilon;
             segments.push_back({std::span<const ExecutionDispatchContext>(session.rows.data(), sizes[k]), &session.config});
         }
-        {
-            const HipLaunchScope active(f.scope());
-            if (cohort) { indexed_attention_known_window_cohort_preflight(segments); indexed_attention_known_window_cohort_launch(segments); }
-            else for (const auto& segment : segments) indexed_attention_known_window_rows_launch(segment.rows, *segment.config);
+        for (unsigned pass = 0; pass < (reuse ? 2U : 1U); ++pass) {
+            if (pass != 0U) for (std::size_t k = 0; k < sizes.size(); ++k) write(sessions[k].scratch, f.seed);
+            {
+                const HipLaunchScope active(f.scope());
+                if (cohort) { indexed_attention_known_window_cohort_preflight(segments); indexed_attention_known_window_cohort_launch(segments); }
+                else for (const auto& segment : segments) indexed_attention_known_window_rows_launch(segment.rows, *segment.config);
+            }
+            f.owner.finish();
         }
-        f.owner.finish();
         std::vector<std::vector<unsigned char>> out;
         for (std::size_t k = 0; k < sizes.size(); ++k) { out.push_back(read(sessions[k].scratch)); out.push_back(read(sessions[k].state)); }
         return out;
@@ -1327,7 +1333,12 @@ void qsa_cohort_family(bool dense, bool bf16_indexer, bool exact_wide = false) {
     unsigned compared = 0;
     // Cover both exact tile widths separately from the incumbent dense A8 cases.
     std::vector<std::vector<std::uint32_t>> shapes{{2U, 2U}, {4U, 4U}, {2U, 2U, 4U}, {4U, 2U, 2U}};
-    if (exact_wide) shapes = {std::vector<std::uint32_t>(8U, 2U), std::vector<std::uint32_t>(8U, 4U)};
+    const bool irregular = known_window_qsa_irregular_tile_enabled();
+    if (exact_wide) {
+        // C8 d=1 / d=3 and C16 d=1 (one 32-row tile of 16 sessions: the merged verify tables' capacity).
+        shapes = {std::vector<std::uint32_t>(8U, 2U), std::vector<std::uint32_t>(8U, 4U), std::vector<std::uint32_t>(16U, 2U)};
+        if (irregular) shapes.insert(shapes.end(), {{4U, 2U, 2U, 2U}, {4U, 4U, 2U, 2U}, {8U, 8U, 4U, 2U, 2U}});
+    }
     if (dense)
         for (const auto& wide : std::vector<std::vector<std::uint32_t>>{{8U, 8U}, {4U, 4U, 4U, 4U}, {8U, 4U, 2U, 2U},
                  {2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U}, {8U, 8U, 8U, 8U}, {8U, 4U, 4U, 8U, 2U, 2U, 2U, 2U},
@@ -1341,13 +1352,15 @@ void qsa_cohort_family(bool dense, bool bf16_indexer, bool exact_wide = false) {
         positions.insert(positions.end(), repeat.begin(), repeat.end());
     }
     for (const auto& sizes : shapes)
-        for (const auto& positions : placements) {
-            const auto reference_bytes = run(sizes, positions, false, exact_wide);
+        for (const auto& positions : placements) for (const bool reuse : {false, true}) {
+            // Slot reject / reuse on the exact tiles, first placement (short and unequal long frontiers).
+            if (reuse && (!exact_wide || &positions != &placements.front())) continue;
+            const auto reference_bytes = run(sizes, positions, false, exact_wide, reuse);
             if (exact_wide) {
                 const auto lead_epsilon_bytes = run(sizes, positions, false);
                 require(reference_bytes[3] != lead_epsilon_bytes[3], "QSA cohort fixture must expose lead epsilon in session 1 KV");
             }
-            const auto candidate_bytes = run(sizes, positions, true, exact_wide);
+            const auto candidate_bytes = run(sizes, positions, true, exact_wide, reuse);
             // STRIX_QSA_SKIP_INDEX_Q (default ON): a rows launch skips the index-query projection only when every
             // one of its rows takes every visible token. The cohort projects the union of its segments, so a
             // session whose own window skips can get its index-query slots written by the cohort. Those rows
@@ -1398,7 +1411,7 @@ void qsa_cohort_family(bool dense, bool bf16_indexer, bool exact_wide = false) {
         require(thrown, message);
     };
     rejected({2U, 4U}, false, "QSA cohort admits only 4, 8 or 9..32 rows in total");
-    if (!dense) rejected({8U, 4U}, false, "QSA cohort of more than 8 rows requires dense A8");
+    if (!dense && !irregular) rejected({8U, 4U}, false, "irregular Q8 QSA requires its explicit schedule");
     rejected({2U, 2U}, true, "QSA cohort rejects two segments of one session state");
     std::cout << "QSA cohort dense=" << dense << " bf16_indexer=" << bf16_indexer << ": " << compared
               << " cohort windows bit-exact against per-session windows\n";
@@ -2745,6 +2758,46 @@ void router_rows_family() {
 // Dedicated Q-09 fixture: exercise the model-load owner, exactness fallback,
 // reuse/retirement and the actual serial/window launchers. Compare the WHOLE
 // arena, including every logit, selected ID/weight and untouched byte.
+// Cohort router: moe_route_known_window_cohort_launch (narrow up to 32 rows, wide 32-row tiles above) against the
+// serial router, bytes. Segments repeat one window's rows, so repeated rows write the same bytes; 4-row windows leave dead
+// lanes in every tile. F32 weights and a registered BF16 copy of BF16-exact weights (the wave form reads the F32 rows).
+void router_cohort_family() {
+    for (const auto rows : {4U, 8U}) for (const bool copy_arm : {false, true}) {
+        RowsStepFixture f(rows, 0U);
+        const auto& s = f.step(SerialOp::moe_route, 0U);
+        auto config = router_config(f, false, false, true);
+        const auto launcher = make_hip_moe_route_launcher("hip.moe_route.test.parallel", &config);
+        const auto contexts = f.contexts(s, launcher.key);
+        const auto original = read(f.router);
+        Span copy{};
+        if (copy_arm) {
+            std::vector<float> exact(original.size() / 4U);
+            std::vector<std::uint16_t> half(exact.size());
+            for (std::size_t i = 0; i < exact.size(); ++i) {
+                float value; std::memcpy(&value, original.data() + 4U * i, 4U);
+                half[i] = bf16(value);
+                exact[i] = std::bit_cast<float>(static_cast<std::uint32_t>(half[i]) << 16U);
+            }
+            write(f.router, bytes_of(exact));
+            copy = f.owner.allocate(half.size() * 2U);
+            write(copy, bytes_of(half));
+            q6p::register_tensor(reinterpret_cast<const void*>(f.router.address),
+                {reinterpret_cast<const unsigned char*>(copy.address), 512U, 2560U, q6p::Kind::bf16});
+        }
+        for (const std::size_t sessions : {2U, 3U, 5U}) {
+            const std::vector<std::span<const ExecutionDispatchContext>> segments(sessions, std::span<const ExecutionDispatchContext>(contexts));
+            const auto serial = f.run([&] { for (const auto& c : contexts) launcher.function(c, launcher.user_data); }, f.seed);
+            const auto cohort = f.run([&] { moe_route_known_window_cohort_launch(segments, config); }, f.seed);
+            if (cohort != serial)
+                throw std::runtime_error("cohort router differs from the serial router: rows " + std::to_string(rows) +
+                    " sessions " + std::to_string(sessions) + (copy_arm ? " bf16 copy" : " f32"));
+            require(f.run([&] { moe_route_known_window_cohort_launch(segments, config); }, f.seed) == cohort,
+                "cohort router is not deterministic");
+        }
+        if (copy_arm) { q6p::clear(); write(f.router, original); }
+    }
+    std::cout << "router cohort 8..40 rows (narrow and wide tiles) x F32/BF16 copy equal the serial router\n";
+}
 void router_bf16_family() {
     struct SourceFile {
         std::filesystem::path path = std::filesystem::temp_directory_path() /
@@ -3058,32 +3111,33 @@ void mtp_resident_graph_fixture() {
                 reinterpret_cast<const std::uint32_t*>(ids.address)+row,
                 reinterpret_cast<float*>(output.address)+2U*row,owner.stream);
     };
-    const spec::MtpWindowGraphKey key{2U,4U,16U,64U,1U,2U,1U,
-        {weights.address,ids.address,output.address}};
+    const spec::MtpWindowGraphKey key{2U,4U,64U,1U,2U,1U,
+        {weights.address,ids.address,output.address},spec::MtpWindowFrontierSource::host_scalars,0U,0U};
+    const spec::MtpWindowFrontier frontier{16U,0U,0U};
     using Action=spec::MtpWindowGraphAction;
     HipMtpWindowGraph graph;
-    require(graph.action(key)==Action::capture && graph.record(key,owner.stream,work),
+    require(graph.action(key,frontier)==Action::capture && graph.record(key,frontier,owner.stream,work),
         "resident target embedding capture failed");
     graph.launch(owner.stream);
     owner.finish();
     require(read(output)==bytes_of(std::vector<float>{7,8,3,4}),"resident target captured the wrong rows");
 
     write(ids,bytes_of(std::vector<std::uint32_t>{2U,0U}));
-    require(graph.action(key)==Action::replay,"resident target lost an identical binding");
+    require(graph.action(key,frontier)==Action::replay,"resident target lost an identical binding");
     graph.launch(owner.stream);
     owner.finish();
     require(read(output)==bytes_of(std::vector<float>{5,6,1,2}),"resident replay did not reread proposal slots");
 
-    auto other=key;++other.position;
-    require(graph.action(other)==Action::eager,"resident target replay accepted a different position");
+    auto other=frontier;++other.position;
+    require(graph.action(key,other)==Action::eager,"resident target replay accepted a different position");
     write(ids,bytes_of(std::vector<std::uint32_t>{0U,3U}));
     work();
     owner.finish();
     require(read(output)==bytes_of(std::vector<float>{1,2,7,8}),"resident eager fallback returned stale rows");
 
     HipMtpWindowGraph declined;
-    require(!declined.record(key,owner.stream,[]{throw std::runtime_error("fixture capture decline");}) &&
-        declined.action(key)==Action::eager,"failed resident graph did not return to eager admission");
+    require(!declined.record(key,frontier,owner.stream,[]{throw std::runtime_error("fixture capture decline");}) &&
+        declined.action(key,frontier)==Action::eager,"failed resident graph did not return to eager admission");
     work();
     owner.finish();
     guards(output);
@@ -3118,6 +3172,7 @@ int main(int argc, char** argv) try {
         return 0;
     }
     if (argc > 1 && std::string_view(argv[1]) == "--router-bf16") { router_bf16_family(); return 0; }
+    if (argc > 1 && std::string_view(argv[1]) == "--router-cohort") { router_cohort_family(); return 0; }
     if (argc > 1 && std::string_view(argv[1]) == "--qsa-pool-lifecycle") { qsa_pool_idle_owner(); return 0; }
     if (argc > 1 && std::string_view(argv[1]) == "--qsa-pool-tests") {
         for (bool prefetch : {false, true}) for (bool bf16_indexer : {false, true})
@@ -3136,13 +3191,21 @@ int main(int argc, char** argv) try {
     }
     if (argc > 1 && std::string_view(argv[1]) == "--rows-bench") { rows_bench(); return 0; }
     if (argc > 1 && std::string_view(argv[1]) == "--exact-moe-grouped") {
-        // q4pf-P1: grouped exact routed experts == serial row loop, every output byte (argv[2] rows, default 512).
+        // q4pf-P1: grouped exact routed experts == serial row loop, every output byte (argv[2] rows, default 512;
+        // argv[3] grouped chunk rows, default 0 = the prompt step's cap; argv[4] grouped form: 0 wave, 1 tile trait,
+        // default both).
         const auto rows = argc > 2 ? static_cast<std::uint32_t>(std::atoi(argv[2])) : 512U;
-        for (const std::uint32_t down : {12U, 13U, 14U}) {  // Q4_K, Q5_K, Q6_K down (the UD pack's kinds)
-            const auto r = moe_exact_grouped_selftest(rows, down, 11U + down);
-            std::cout << "exact grouped moe rows " << rows << " down " << down << ": " << r[1] << " of " << r[0]
-                      << " differ, serial " << r[2] << " ms, grouped " << r[3] << " ms\n";
-            require(r[1] == 0.0, "exact grouped routed experts differ from the serial row loop");
+        const auto chunk = argc > 3 ? static_cast<std::uint32_t>(std::atoi(argv[3])) : 0U;
+        const int only = argc > 4 ? std::atoi(argv[4]) : -1;
+        for (const int tile : {0, 1}) {
+            if (only >= 0 && tile != only) continue;
+            for (const std::uint32_t down : {12U, 13U, 14U, 7U}) {  // Q4_K, Q5_K, Q6_K down (UD pack), Q5_1 down (Q4_K file)
+                const auto r = moe_exact_grouped_selftest(rows, down, 11U + down, chunk, tile);
+                std::cout << "exact grouped moe rows " << rows << " chunk " << chunk << " down " << down << " form "
+                          << (tile ? "tile" : "wave") << ": " << r[1] << " of " << r[0] << " differ, serial " << r[2]
+                          << " ms, grouped " << r[3] << " ms\n";
+                require(r[1] == 0.0, "exact grouped routed experts differ from the serial row loop");
+            }
         }
         return 0;
     }
@@ -3286,6 +3349,7 @@ int main(int argc, char** argv) try {
         return 0;
     }
     router_rows_family();
+    router_cohort_family();
     elementwise_rows_family();
     family(false, false);
     family(false, true);

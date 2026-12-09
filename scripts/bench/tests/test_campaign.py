@@ -106,10 +106,13 @@ class DefaultCampaignTest(unittest.TestCase):
         payload = {'choices': [{'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 42, 'completion_tokens': 2},
                    'strix': {'token_ids': [12, 13], 'logits_fnv': '1' * 16}}
         prompts = dict.fromkeys(campaign.PROMPTS, 'prompt')
-        with patch.object(campaign, 'http', return_value=payload):
+        # A clock that advances 1 ms per read: mocked replies return within one tick of a coarse host clock (Windows),
+        # which would make the measured wall zero.
+        start, ticks = campaign.time.monotonic(), iter(range(1, 1 << 30))
+        with patch.object(campaign, 'http', return_value=payload),                 patch.object(campaign.time, 'monotonic', side_effect=lambda: start + next(ticks) * 1e-3):
             row = {}
             changes = iter([[{'a': 0}], [{'a': 1}]])
-            campaign.measure_cell(row, 'c4', prompts, [], 8080, campaign.time.monotonic() + 5,
+            campaign.measure_cell(row, 'c4', prompts, [], 8080, start + 5,
                                   kit.id_hash, lambda: next(changes))
         self.assertAlmostEqual(row['value'], 8 / row['wall_s'])
         self.assertEqual(len(row['requests']), 4)

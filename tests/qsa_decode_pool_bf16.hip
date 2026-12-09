@@ -7,6 +7,7 @@
 #include "../src/attn_core/index_score_decode_hip.hpp"
 #include "../src/core/hip_tile_resources.hpp"  // strix::core::hip_tile_resources (hip_qsa_pooled_score.inc)
 #include "strix/env_flags.hpp"                 // strix::envcfg::flag (hip_qsa_pooled_score.inc)
+#include "strix/spec/mtp/hip_mtp_stage_gate.hpp"  // strix::mtp_stage_halted (hip_qsa_pooled_score.inc)
 #include "strix/qsa_shape.hpp"                 // strix::qsa_shape (hip_qsa_pooled_score.inc)
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -19,11 +20,8 @@
 #include <vector>
 
 namespace {
-template <unsigned Rows> struct QsaRowsScoreViews {
-    const float* index_query[Rows];
-    float* block_scores[Rows];
-    std::uint32_t blocks[Rows];
-};
+#include "../src/hip_qsa_score_views.inc"  // the shared views (with the MTP stage gate word)
+using strix::mtp_stage_halted;
 __device__ float bf16_to_float(std::uint16_t u) {
     return __uint_as_float(static_cast<std::uint32_t>(u) << 16U);
 }

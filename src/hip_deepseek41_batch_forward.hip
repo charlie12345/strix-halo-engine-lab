@@ -382,6 +382,8 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     namespace attn = ds41::attn;
     const auto R = static_cast<std::uint32_t>(rows.size());
     if (R == 0U || R > m.row_capacity) throw std::invalid_argument("deepseek41 batch forward: rows exceed the configured step limit");
+    // Doorbells on a private stream while this step is in flight (strix/device/dispatch_keepalive.hpp).
+    const auto keepalive = m.keepalive ? std::optional<::strix::device::HipDispatchKeepalive::Scope>(m.keepalive->scope()) : std::nullopt;
     static_assert(extended_max_rows < 32U);
     const auto all_rows = wire_row_bit(R) - 1U;
     if (sampled_rows != 0U && (!m.options.sampling || (sampled_rows & ~all_rows) != 0U || first_layer != 0U || front_cut != 0U))
@@ -461,6 +463,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
         opt.stream = st;
         opt.capacity = std::size_t{1} << 20U;  // >= 16 rows x hidden x 4 and every Engram piece; larger messages are chunked
         opt.depth = 4;                         // two layers of o_b + half-sum exchanges in flight
+        opt.eager_bytes = m.decode_eager ? opt.capacity : 0U;  // xport-decode-eager: latency-bound frames, same bits
         if (m.run_ahead) {
             const auto frames = [&](std::size_t bytes) { return bytes / opt.capacity + (bytes % opt.capacity != 0U); };
             const auto hidden = std::size_t{W} * H * sizeof(float);

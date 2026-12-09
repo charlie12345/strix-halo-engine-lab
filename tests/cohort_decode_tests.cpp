@@ -2,6 +2,7 @@
 // Host-only tests for the shared multi-request decoder (strix/serve/cohort_decode.hpp) over a fake engine.
 // Invariant: every request's ids equal its solo greedy run, whatever joins, leaves, drafts or row plans happen.
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/group_member_outcomes.hpp"
 #include "strix/serve/async_decode.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/prefill_chunk_fallback.hpp"
@@ -25,6 +26,7 @@
 #include <limits>
 #include <iostream>
 #include <map>
+#include <new>
 #include <numeric>
 #include <set>
 #include <sstream>
@@ -580,6 +582,106 @@ void test_resident_round_inputs() {
                   "resident fixture exercises verified and unavailable offers");
         else check(backend.reserves == 0U, "unbound or disabled resident inputs use foreground proposals");
         check(backend.foreground_rounds != 0U, "declined resident reservations still run foreground proposals");
+    }
+}
+
+// A backend that owns a single-request cycle (CohortBackend::native_cycle): the decoder runs a lone greedy lane
+// through it on the default (cohort) route, with the anchor and frontier it holds, and never with two live lanes or
+// for a sampled lane. Ids equal the serial reference on every arm; off = the cohort pass.
+class NativeCycleFixture final : public FakeBackend {
+public:
+    explicit NativeCycleFixture(bool on) : FakeBackend(2U, 8U, 23U), on_(on) {}
+    [[nodiscard]] std::uint32_t max_window(std::uint32_t) const override { return 4U; }
+    [[nodiscard]] bool native_cycle_available(std::uint32_t lane) const override {
+        return on_ && lane < lanes_ && !ctx_[lane].empty();
+    }
+    NativeCycle native_cycle(std::uint32_t lane, std::uint32_t anchor, std::uint64_t position, std::uint32_t room,
+                             std::span<const std::uint32_t> stops, std::vector<std::uint32_t>& out) override {
+        check(on_ && room >= 1U, "native cycle only when offered, with room");
+        std::uint32_t live = 0U;
+        for (const auto& c : ctx_) live += c.empty() ? 0U : 1U;
+        check(live == 1U, "native cycle only for a lone live lane");
+        auto& ctx = ctx_.at(lane);
+        check(ctx.size() == position, "native cycle consumes the committed frontier");
+        // A cycle wider than the cohort owner (wide copy): up to 6 rows, bounded only by the room.
+        const auto width = std::min(room, 6U);
+        max_width = std::max(max_width, width);
+        out.clear();
+        auto pending = anchor;
+        for (std::uint32_t i = 0; i < width; ++i) {
+            ctx.push_back(pending);
+            pending = next_id(ctx, vocab_);
+            out.push_back(pending);
+            if (std::ranges::find(stops, pending) != stops.end()) break;
+        }
+        ++cycles;
+        NativeCycle record;
+        record.proposed = width - 1U;
+        record.accepted = static_cast<std::uint32_t>(out.size()) - 1U;
+        record.rows = width;
+        return record;
+    }
+    std::uint32_t cycles = 0U, max_width = 0U;
+
+private:
+    bool on_;
+};
+
+void test_native_cycle_lone_lane() {
+    CohortConfig cfg;  // decode_route = cohort: the own cycle does not depend on the native route
+    cfg.context_draft = false;
+    CohortRequest request;
+    request.id = 1U;
+    request.prompt = {1U, 3U, 4U, 5U};
+    request.max_tokens = 29U;
+    const auto reference = solo(request, 23U);
+    {
+        NativeCycleFixture backend(true);
+        CohortDecoder decoder(backend, cfg);
+        decoder.submit(request);
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == 1U && results.front().error.empty() && results.front().ids == reference,
+              "native cycle: a lone greedy lane keeps the serial ids");
+        check(backend.cycles > 0U && results.front().native_steps == backend.cycles && backend.max_width > 4U,
+              "native cycle: the lone lane runs the backend's own cycle, wider than its cohort window");
+    }
+    {
+        NativeCycleFixture backend(true);
+        CohortDecoder decoder(backend, cfg);
+        auto second = request;
+        second.id = 2U;
+        second.prompt = {2U, 7U, 9U};
+        second.max_tokens = 17U;
+        decoder.submit(request);
+        decoder.submit(second);
+        decoder.run();
+        auto results = decoder.take_finished();
+        std::ranges::sort(results, {}, &CohortResult::id);
+        check(results.size() == 2U && results[0].error.empty() && results[1].error.empty() &&
+              results[0].ids == reference && results[1].ids == solo(second, 23U),
+              "native cycle: two live lanes keep the serial ids");
+        check(backend.forwards > 0U, "native cycle: two live lanes run the cohort pass");
+    }
+    {
+        NativeCycleFixture backend(true);
+        CohortDecoder decoder(backend, cfg);
+        auto sampled = request;
+        sampled.sampling.temperature = 0.6F;
+        decoder.submit(sampled);
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == 1U && backend.cycles == 0U, "native cycle: a sampled lane keeps the cohort pass");
+    }
+    {
+        NativeCycleFixture backend(false);
+        CohortDecoder decoder(backend, cfg);
+        decoder.submit(request);
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == 1U && results.front().error.empty() && results.front().ids == reference &&
+              backend.cycles == 0U && results.front().native_steps == 0U && backend.forwards > 0U,
+              "native cycle off: the cohort pass, same ids");
     }
 }
 
@@ -1336,6 +1438,166 @@ private:
     std::uint32_t top_ = 0;
 };
 
+// Stepped units (CohortPrefillScope::prompt): a backend whose prefill plans on the whole prompt and runs it in
+// indivisible units (a tiled prompt: kUnit-row blocks from position 0, the rest one tail unit) declares that any cut
+// keeps its bits ({1, 0}) because it runs only the units the handed rows reach. Beside a decoding lane the decoder hands
+// pieces of kUnit rows: the backend starts on the first piece from the whole prompt the call carries, runs ONE unit
+// per piece with a decode round of the other lane between, and the unit sequence and ids equal the one-call (solo)
+// prompt. STRIX_SERVE_PROMPT_PIECES=0 binds no pieces: whole prompt calls.
+class UnitBackend final : public CohortBackend {
+public:
+    static constexpr std::uint32_t kUnit = 48, kVocab = 29, kMarker = 100;
+    std::uint32_t lanes() const override { return 2; }
+    std::uint32_t rows_per_forward() const override { return 2; }
+    std::uint32_t max_positions() const override { return 4096; }
+    bool prefill_emits_first() const override { return true; }
+    PromptPieceRule prompt_piece_rule() const override { return {1U, 0U}; }
+    static std::vector<std::uint64_t> units(std::uint64_t rows) {
+        std::vector<std::uint64_t> out;
+        for (std::uint64_t at = 0; at < rows; at += kUnit) out.push_back(at);
+        return out;
+    }
+    void prefill(std::uint32_t, std::span<const std::uint32_t>, bool) override {
+        check(false, "unit backend: every prompt call carries its scope");
+    }
+    void prefill_request(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first,
+                         const CohortPrefillScope& scope) override {
+        auto& l = lane_.at(lane);
+        check(scope.prompt.size() == scope.prompt_rows && scope.prompt.size() >= tokens.size(),
+              "unit backend: the call carries the whole prompt");
+        if (first) {
+            l = {};
+            live_.at(lane) = true;
+            l.watched = scope.prompt.front() != kMarker;
+            l.prompt.assign(scope.prompt.begin(), scope.prompt.end());
+        }
+        check(std::equal(tokens.begin(), tokens.end(), l.prompt.begin() + static_cast<std::ptrdiff_t>(l.handed)),
+              "unit backend: the piece is the next rows of the whole prompt");
+        l.handed += tokens.size();
+        const std::uint64_t until = scope.final ? l.prompt.size() : l.handed;
+        std::uint64_t ran = 0;
+        while (l.pos < until) {
+            if (l.watched) ran_units.push_back(l.pos);
+            const std::uint64_t end = std::min<std::uint64_t>(l.pos + kUnit, l.prompt.size());
+            l.ctx.insert(l.ctx.end(), l.prompt.begin() + static_cast<std::ptrdiff_t>(l.pos),
+                         l.prompt.begin() + static_cast<std::ptrdiff_t>(end));
+            l.pos = end;
+            ++ran;
+        }
+        if (l.watched) {
+            ++calls;
+            trace += 'P';
+            if (live_.at(1U - lane)) max_busy_units = std::max(max_busy_units, ran);
+        }
+        if (scope.final) check(l.pos == l.prompt.size(), "unit backend: the last piece ends the prompt");
+        top_ = next_id(l.ctx, kVocab);
+    }
+    std::uint32_t prefill_top(std::uint32_t) override { return top_; }
+    void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                std::span<std::uint32_t> top) override {
+        window_.clear();
+        for (std::size_t g = 0; g < groups.size(); ++g) {
+            if (!lane_.at(groups[g].lane).watched) trace += 'D';
+            auto c = lane_.at(groups[g].lane).ctx;
+            c.push_back(tokens[g]);
+            top[g] = next_id(c, kVocab);
+            window_.emplace_back(groups[g].lane, tokens[g]);
+        }
+    }
+    void commit(std::span<const std::uint32_t>) override {
+        for (const auto& [lane, token] : window_) lane_.at(lane).ctx.push_back(token);
+        window_.clear();
+    }
+    void release(std::uint32_t lane) override { live_.at(lane) = false; }
+
+    std::vector<std::uint64_t> ran_units;  // start row of every unit the watched prompt ran, in order
+    std::uint64_t calls = 0, max_busy_units = 0;
+    std::string trace;
+
+private:
+    struct Lane {
+        std::vector<std::uint32_t> prompt, ctx;
+        std::uint64_t handed = 0, pos = 0;
+        bool watched = false;
+    };
+    std::vector<Lane> lane_ = std::vector<Lane>(2);
+    std::vector<bool> live_ = std::vector<bool>(2, false);
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> window_;
+    std::uint32_t top_ = 0;
+};
+
+class PromptPiecesTestOverride {
+public:
+    explicit PromptPiecesTestOverride(const char* setting) {
+        if (const char* prior = ::strix::levers::raw("STRIX_SERVE_PROMPT_PIECES")) previous_ = prior;
+        set(setting);
+    }
+    ~PromptPiecesTestOverride() { set(previous_ ? previous_->c_str() : nullptr); }
+
+private:
+    static void set(const char* value) {
+#ifdef _WIN32
+        _putenv_s("STRIX_SERVE_PROMPT_PIECES", value ? value : "");
+#else
+        if (value) setenv("STRIX_SERVE_PROMPT_PIECES", value, 1);
+        else unsetenv("STRIX_SERVE_PROMPT_PIECES");
+#endif
+    }
+    std::optional<std::string> previous_;
+};
+
+void test_stepped_units_keep_bits() {
+    using B = UnitBackend;
+    for (const char* pieces : {static_cast<const char*>(nullptr), "0"})
+    for (std::uint32_t prompt = 1; prompt <= 300; prompt += 7) {
+        // pattern 0: A decodes throughout; 1: A finishes while B reads; 2: A arrives after B's first call; 3: B alone
+        for (int pattern = 0; pattern < 4; ++pattern) {
+            const PromptPiecesTestOverride env(pieces);
+            B be;
+            CohortConfig cfg;
+            cfg.context_draft = false;
+            cfg.max_draft = 0;
+            cfg.prompt_slice = be.max_positions();
+            cfg.prompt_share = 0.0;
+            bind_mixed_service(cfg, {B::kUnit, 0.0}, be.prompt_piece_rule(), be.max_positions());
+            check(cfg.prompt_slice_decoding == (pieces ? 0U : B::kUnit), "stepped units: the binder's pieces and off switch");
+            CohortDecoder dec(be, cfg);
+            CohortRequest a, b;
+            a.id = 1;
+            a.prompt = {B::kMarker, 4};
+            a.max_tokens = pattern == 1 ? 3U : 400U;
+            b.id = 2;
+            b.prompt.resize(prompt);
+            for (std::uint32_t k = 0; k < prompt; ++k) b.prompt[k] = (k * 5U + 3U) % B::kVocab;
+            b.max_tokens = 2;
+            if (pattern == 0 || pattern == 1) {
+                dec.submit(a);
+                dec.step();
+            }
+            dec.submit(b);
+            if (pattern == 2) {
+                dec.step();
+                dec.submit(a);
+            }
+            dec.run();
+            const std::string at = " P=" + std::to_string(prompt) + " pattern " + std::to_string(pattern) +
+                                   (pieces ? " pieces off" : "");
+            check(be.ran_units == B::units(prompt), "stepped units: the solo unit sequence" + at);
+            for (const auto& r : dec.take_finished())
+                check(r.error.empty() && r.ids == solo(r.id == 1 ? a : b, B::kVocab), "stepped units: ids == solo" + at);
+            if (pieces || pattern == 3) {
+                check(be.calls == 1U, "stepped units: off or alone, one whole prompt call" + at);
+                continue;
+            }
+            check(be.max_busy_units <= 1U, "stepped units: beside a decoding lane one unit per call" + at);
+            if (pattern == 0 && prompt > B::kUnit) {
+                check(be.calls == B::units(prompt).size(), "stepped units: one call per unit beside a decoding lane" + at);
+                check(be.trace.find("PDP") != std::string::npos, "stepped units: a decode round between two pieces" + at);
+            }
+        }
+    }
+}
+
 void test_prompt_piece_rows() {
     const PromptPieceRule rule{16, 16};
     check(prompt_piece_rows(8192, 1024, 8192, rule) == 1024, "piece: a whole aligned step");
@@ -1671,17 +1933,28 @@ public:
         if (first) ctx_.at(lane).clear();
         ctx_.at(lane).insert(ctx_.at(lane).end(), tokens.begin(), tokens.end());
         ++solo_prefills;
+        used_lanes.insert(lane);
     }
     std::uint32_t prefill_top(std::uint32_t lane) override { return next_id(ctx_.at(lane), kVocab); }
     void prefill_group(std::span<const CohortPrompt> members) override {
+        if (on_group) on_group();
+        if (fence_fails) return fail_fence(members);
+        if (native_units) return native_group(members);
         std::uint64_t rows = 0;
         for (const auto& m : members) {
+            used_lanes.insert(m.lane);
+            signalled += m.cancelled != nullptr && static_cast<bool>(*m.cancelled) ? 1U : 0U;
+            if (m.cancelled && *m.cancelled && (*m.cancelled)()) {  // the lane is abandoned inside the pass
+                abandoned.push_back(m.lane);
+                continue;
+            }
             ctx_.at(m.lane).assign(m.tokens.begin(), m.tokens.end());
             rows += m.tokens.size();
         }
         group_members.push_back(members.size());
         group_rows.push_back(rows);
     }
+    bool lane_retired(std::uint32_t lane) const override { return lane < retired_lanes.size() && retired_lanes[lane] != 0; }
     void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                 std::span<std::uint32_t> top) override {
         check(!compact_ || groups.size() == 1U, "only one lane may decode on the compact route");
@@ -1706,8 +1979,75 @@ public:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> weight_extents;
     std::vector<std::size_t> group_members;
     std::vector<std::uint64_t> group_rows;
+    std::function<void()> on_group;        // runs at the start of every grouped pass (a cancel arriving mid-pass)
+    std::vector<std::uint32_t> abandoned;  // members whose request was cancelled inside the pass
+    unsigned signalled = 0;                // members that carried a cancel signal into the pass
+    std::vector<char> retired_lanes;       // lane_retired
+    std::set<std::uint32_t> used_lanes;
+    // The HIP runner's grouped loop in miniature (native_units): each member runs its own native unit through the
+    // shared serve::run_group_prompts; the HTTP cancel of the member with a signal (native_cancel) arrives while its unit runs alone and the
+    // unit's cancel point throws KnownPrefillCancelled, as the runner's default cancel point does.
+    bool native_units = false;
+    bool native_cancel = false;            // the member with a cancel signal meets its cancel point
+    std::function<void()> on_native_unit;  // the HTTP cancel arriving inside the unit
+    unsigned boundary_cancels = 0;         // members ended at a native cancel point
+    // An indeterminate fence (fence_fails): every member is retired through the shared serve::retire_failed_slots and
+    // the report of the first member fails with std::bad_alloc (the runner formatting the error with no memory).
+    bool fence_fails = false;
+    std::vector<std::uint32_t> reported;  // lanes whose request the failure report reached
 
 private:
+    void native_group(std::span<const CohortPrompt> members) {
+        struct Unit {
+            const CohortPrompt* prompt;
+            bool prefilling;
+        };
+        std::vector<Unit> units;
+        for (const auto& m : members) units.push_back({&m, true});
+        const auto requested = [](const Unit& u) {
+            return u.prompt->cancelled != nullptr && *u.prompt->cancelled && (*u.prompt->cancelled)();
+        };
+        strix::serve::run_group_prompts(
+            [&]() -> Unit* {
+                for (auto& u : units)
+                    if (u.prefilling) return &u;
+                return nullptr;
+            },
+            [&](Unit& u) {
+                used_lanes.insert(u.prompt->lane);
+                if (native_cancel && u.prompt->cancelled != nullptr && *u.prompt->cancelled) {
+                    if (on_native_unit) on_native_unit();
+                    if (requested(u)) throw strix::KnownPrefillCancelled{};  // the native unit's cancel point
+                }
+                ctx_.at(u.prompt->lane).assign(u.prompt->tokens.begin(), u.prompt->tokens.end());
+                u.prefilling = false;
+            },
+            requested,
+            [&](Unit& u, bool boundary) {
+                u.prefilling = false;
+                boundary_cancels += boundary ? 1U : 0U;
+                abandoned.push_back(u.prompt->lane);
+            });
+        group_members.push_back(members.size());
+    }
+    void fail_fence(std::span<const CohortPrompt> members) {
+        fence_fails = false;
+        if (retired_lanes.size() < ctx_.size()) retired_lanes.resize(ctx_.size(), 0);
+        std::vector<std::uint32_t> lanes;
+        for (const auto& m : members) {
+            lanes.push_back(m.lane);
+            used_lanes.insert(m.lane);
+        }
+        const std::uint32_t oom = lanes.front();
+        strix::serve::retire_failed_slots(
+            lanes, [](std::uint32_t) noexcept { return true; },
+            [this](std::uint32_t lane) noexcept { retired_lanes[lane] = 1; },
+            [this, oom](std::uint32_t lane) {
+                if (lane == oom) throw std::bad_alloc();
+                reported.push_back(lane);
+            });
+        throw std::runtime_error("fence indeterminate");
+    }
     std::uint32_t passes_;
     bool compact_ = false;
     std::vector<std::vector<std::uint32_t>> ctx_ = std::vector<std::vector<std::uint32_t>>(9);
@@ -1759,6 +2099,163 @@ void test_burst_one_pass() {
                   "burst one pass off: the policy's 8-member group");
     }
     std::cout << "burst one pass: nine members in one pass, ids == solo\n";
+}
+
+// A request cancelled inside a grouped prompt pass reaches the backend through CohortPrompt::cancelled; the decoder ends
+// that lane alone as cancelled (no first id, no error) and the other members keep their solo ids. A lane the backend
+// retired is never selected by admission; with every lane retired the waiting requests end with an error (no hang).
+void test_group_cancel_and_retired_lanes() {
+    const auto make = [](std::uint64_t id, std::uint32_t rows) {
+        CohortRequest r;
+        r.id = id;
+        r.max_tokens = 3;
+        for (std::uint32_t k = 0; k < rows; ++k) r.prompt.push_back((k * 7U + static_cast<std::uint32_t>(id)) % GroupPassesBackend::kVocab);
+        return r;
+    };
+    {
+        GroupPassesBackend be(3U);
+        CohortDecoder dec(be, passes_config());
+        bool cancel = false;
+        be.on_group = [&cancel] { cancel = true; };
+        std::vector<CohortRequest> burst;
+        for (std::uint64_t i = 0; i < 3; ++i) burst.push_back(make(i + 1U, 200U));
+        burst[1].cancelled = [&cancel] { return cancel; };
+        for (const auto& r : burst) dec.submit(r);
+        dec.run();
+        const auto done = dec.take_finished();
+        check(done.size() == 3U && be.group_members == std::vector<std::size_t>{3U} && be.solo_prefills == 0U,
+              "group cancel: one grouped pass of three, every request finishes");
+        check(be.signalled == 1U && be.abandoned.size() == 1U, "group cancel: the signal reaches the pass for its member only");
+        for (const auto& r : done) {
+            if (r.id == 2U)
+                check(r.cancelled && r.finish == "cancelled" && r.error.empty() && r.ids.empty(),
+                      "group cancel: the cancelled member ends cancelled, with no first id");
+            else
+                check(!r.cancelled && r.error.empty() && r.ids == solo(burst.at(r.id - 1U), GroupPassesBackend::kVocab),
+                      "group cancel: the other members keep their solo ids");
+        }
+    }
+    {
+        GroupPassesBackend be(3U);
+        be.retired_lanes.assign(9U, 0);
+        be.retired_lanes[0] = 1;
+        CohortDecoder dec(be, passes_config());
+        std::vector<CohortRequest> burst;
+        for (std::uint64_t i = 0; i < 3; ++i) burst.push_back(make(i + 1U, 100U));
+        for (const auto& r : burst) dec.submit(r);
+        dec.run();
+        const auto done = dec.take_finished();
+        check(done.size() == 3U && !be.used_lanes.empty() && !be.used_lanes.contains(0U),
+              "retired lane: admission never selects it");
+        for (const auto& r : done)
+            check(r.error.empty() && r.ids == solo(burst.at(r.id - 1U), GroupPassesBackend::kVocab), "retired lane: ids == solo");
+    }
+    {
+        GroupPassesBackend be(3U);
+        be.retired_lanes.assign(9U, 1);
+        CohortDecoder dec(be, passes_config());
+        dec.submit(make(1U, 100U));
+        dec.submit(make(2U, 100U));
+        dec.run();
+        const auto done = dec.take_finished();
+        check(done.size() == 2U && be.used_lanes.empty(), "all lanes retired: nothing runs, nothing hangs");
+        for (const auto& r : done)
+            check(r.finish == "error" && r.error.find("no usable lane") != std::string::npos && r.ids.empty(),
+                  "all lanes retired: each waiting request ends with the named error");
+    }
+    std::cout << "group cancel and retired lanes: cancel ends one member, retired lanes never admitted\n";
+}
+
+// cx-revcache6 HIGH 1: an HTTP cancel that reaches a member while its native unit runs alone inside a grouped pass
+// (the unit's cancel point throws KnownPrefillCancelled) ends that member alone: zero ids, peers keep their solo ids,
+// the pass and the decoder continue, and the next requests (on the same lanes) are admitted and complete.
+// cx-revcache6 HIGH 2: an indeterminate fence whose failure report runs out of memory for one member still retires
+// every member before any report; the next admission never selects a retired lane.
+void test_native_cancel_and_fence_oom() {
+    const auto make = [](std::uint64_t id, std::uint32_t rows) {
+        CohortRequest r;
+        r.id = id;
+        r.max_tokens = 3;
+        for (std::uint32_t k = 0; k < rows; ++k)
+            r.prompt.push_back((k * 11U + static_cast<std::uint32_t>(id) * 5U) % GroupPassesBackend::kVocab);
+        return r;
+    };
+    {
+        GroupPassesBackend be(3U);
+        be.native_units = true;
+        CohortDecoder dec(be, passes_config());
+        bool cancel = false;
+        std::vector<CohortRequest> burst;
+        for (std::uint64_t i = 0; i < 3; ++i) burst.push_back(make(i + 1U, 200U));
+        burst[1].cancelled = [&cancel] { return cancel; };
+        for (const auto& r : burst) dec.submit(r);
+        // The cancelled request's unit is the one whose cancel point fires.
+        be.native_cancel = true;
+        be.on_native_unit = [&cancel] { cancel = true; };
+        bool escaped = false;
+        try {
+            dec.run();
+        } catch (const strix::KnownPrefillCancelled&) {
+            escaped = true;
+        }
+        check(!escaped, "native cancel: the cancel point never escapes the grouped pass");
+        const auto done = dec.take_finished();
+        check(done.size() == 3U && be.group_members == std::vector<std::size_t>{3U},
+              "native cancel: one grouped pass of three, every request finishes");
+        check(be.boundary_cancels == 1U && be.abandoned.size() == 1U,
+              "native cancel: only the cancelled member ends at its native boundary");
+        for (const auto& r : done) {
+            if (r.id == 2U)
+                check(r.cancelled && r.finish == "cancelled" && r.error.empty() && r.ids.empty(),
+                      "native cancel: the cancelled member ends cancelled with zero ids");
+            else
+                check(!r.cancelled && r.error.empty() && r.ids == solo(burst.at(r.id - 1U), GroupPassesBackend::kVocab),
+                      "native cancel: the peers keep their solo ids");
+        }
+        be.native_cancel = false;
+        const std::uint32_t cancelled_lane = be.abandoned.front();
+        be.used_lanes.clear();
+        std::vector<CohortRequest> next;
+        for (std::uint64_t i = 0; i < 3; ++i) next.push_back(make(i + 10U, 150U));
+        for (const auto& r : next) dec.submit(r);
+        dec.run();
+        const auto again = dec.take_finished();
+        check(again.size() == 3U && be.used_lanes.contains(cancelled_lane), "native cancel: the cancelled lane is admitted again");
+        for (const auto& r : again)
+            check(!r.cancelled && r.error.empty() && r.ids == solo(next.at(r.id - 10U), GroupPassesBackend::kVocab),
+                  "native cancel: the next admission completes with solo ids");
+    }
+    {
+        GroupPassesBackend be(3U);
+        be.fence_fails = true;  // the first member's report fails before any later member is reported
+        CohortDecoder dec(be, passes_config());
+        std::vector<CohortRequest> burst;
+        for (std::uint64_t i = 0; i < 3; ++i) burst.push_back(make(i + 1U, 100U));
+        for (const auto& r : burst) dec.submit(r);
+        dec.run();
+        const auto done = dec.take_finished();
+        check(done.size() == 3U, "fence oom: every member of the failed pass ends");
+        for (const auto& r : done) check(!r.error.empty() && r.ids.empty(), "fence oom: the failed members end with an error");
+        const std::set<std::uint32_t> poisoned = be.used_lanes;
+        check(poisoned.size() == 3U, "fence oom: the failed pass held three lanes");
+        for (const auto lane : poisoned)
+            check(lane < be.retired_lanes.size() && be.retired_lanes[lane] != 0,
+                  "fence oom: every poisoned lane is retired although a report ran out of memory");
+        check(be.reported.size() == 2U, "fence oom: the reports after the failing one still run");
+        be.used_lanes.clear();
+        std::vector<CohortRequest> next;
+        for (std::uint64_t i = 0; i < 3; ++i) next.push_back(make(i + 10U, 100U));
+        for (const auto& r : next) dec.submit(r);
+        dec.run();
+        const auto again = dec.take_finished();
+        check(again.size() == 3U, "fence oom: the next requests finish");
+        for (const auto lane : be.used_lanes)
+            check(!poisoned.contains(lane), "fence oom: the next admission never selects a poisoned lane");
+        for (const auto& r : again)
+            check(r.error.empty() && r.ids == solo(next.at(r.id - 10U), GroupPassesBackend::kVocab),
+                  "fence oom: the next requests complete with solo ids");
+    }
+    std::cout << "native cancel and fence oom: one member cancelled at its native boundary, poisoned lanes retired\n";
 }
 
 void test_group_passes() {
@@ -3276,10 +3773,12 @@ public:
     std::uint64_t drafted_rounds = 0;
 };
 
-void test_draft_premium_gate(bool price_mixed) {
+void test_draft_premium_gate(bool price_mixed, bool gate = true) {
     const std::uint32_t vocab = 23, lanes = 4;
     SlowDraftBackend be(lanes, 32, vocab);
     CohortConfig cfg;
+    check(cfg.draft_premium, "premium: the incumbent gate is on by default");
+    cfg.draft_premium = gate;
     cfg.context_draft = true;
     cfg.prior = {13.3, 0.113, 0.13, 0.0};
     cfg.price_mixed_rows = price_mixed;
@@ -3305,6 +3804,13 @@ void test_draft_premium_gate(bool price_mixed) {
     check(results.size() == reqs.size(), "premium: every request finished");
     for (const auto& r : results)
         check(r.error.empty() && r.ids == solo(reqs.at(r.id - 300), vocab), "premium: ids == solo " + std::to_string(r.id));
+    if (!gate) {
+        // Default: no all-lane strip; every decoding lane keeps its drafts and the ids stay solo (scheduling only).
+        check(dec.premium_stripped_rounds() == 0U, "premium off: no round is stripped");
+        check(be.drafted_rounds != 0U, "premium off: lanes draft");
+        std::cout << "draft premium off: forwards " << be.forwards << " drafted " << be.drafted_rounds << '\n';
+        return;
+    }
     if (price_mixed)
         check(be.drafted_rounds != 0U, "mixed price: a drafted round was measured");
     else
@@ -3998,6 +4504,7 @@ int main(int argc, char** argv) {
         return failures == 0 ? 0 : 1;
     }
     test_spec_round_receipt();
+    test_native_cycle_lone_lane();
     test_decode_overlap();
     test_window_overlap();
     test_lane_spec_regime();
@@ -4014,6 +4521,7 @@ int main(int argc, char** argv) {
     test_sampled_resident_round();
     test_draft_premium_gate(false);
     test_draft_premium_gate(true);
+    test_draft_premium_gate(false, false);
     test_cold_lookup();
     test_long_queue_and_credits();
     test_verify_cancellation();
@@ -4037,10 +4545,13 @@ int main(int argc, char** argv) {
     test_group_gap_room(false);
     test_group_gap_room(true);
     test_group_passes();
+    test_group_cancel_and_retired_lanes();
+    test_native_cancel_and_fence_oom();
     test_burst_one_pass();
     test_group_gap_cold();
     test_gap_forward_price();
     test_bounded_slices_keep_forms();
+    test_stepped_units_keep_bits();
     test_step_trace_changes_nothing();
     test_burst_admission();
     test_grouped_burst_before_decode();

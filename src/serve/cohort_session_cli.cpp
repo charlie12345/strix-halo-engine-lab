@@ -38,18 +38,44 @@ void write_ids(const std::string& output, std::span<const std::uint32_t> ids) {
     session::checkpoint_io::atomic_write(output + ".fnv64", std::as_bytes(std::span(hex, 16)));
 }
 
-auto run_job(SessionRuntime& runtime, GenerationQueue& queue, GenerationJob job) {
-    auto ticket = queue.submit(std::move(job));
+void drain_jobs(SessionRuntime& runtime, GenerationQueue& queue) {
     for (;;) {
         const auto snap = queue.snapshot();
         if (snap.running == 0 && snap.queued == 0) break;
         runtime.step(false);
     }
+}
+
+auto job_result(const std::shared_ptr<GenerationTicket>& ticket) {
     bool done = false;
     auto ids = ticket->wait(std::chrono::milliseconds(0), done, false);
     if (!done || !ticket->error().empty())
         throw std::runtime_error("session cli: the request failed: " + (done ? ticket->error() : std::string("not finished")));
     return std::pair(std::move(ids), ticket->stats());
+}
+
+auto run_job(SessionRuntime& runtime, GenerationQueue& queue, GenerationJob job) {
+    auto ticket = queue.submit(std::move(job));
+    if (!ticket) throw std::runtime_error("session cli: generation queue declined the job");
+    drain_jobs(runtime, queue);
+    return job_result(ticket);
+}
+
+GenerationJob token_job(const std::string& prompt, std::uint32_t generate, std::span<const std::uint32_t> stops) {
+    if (generate == 0U) throw std::invalid_argument("token CLI needs a positive generation limit");
+    GenerationJob job;
+    job.prompt = read_token_file(prompt);
+    job.max_tokens = generate;
+    job.stop_tokens.assign(stops.begin(), stops.end());
+    job.cache_retention = CacheRetention::no_store;
+    return job;
+}
+
+Json token_receipt(std::vector<std::uint32_t> ids, const GenerationStats& stats) {
+    auto tokens = Json::array();
+    for (const auto id : ids) tokens.push(Json(std::uint64_t{id}));
+    return Json(Json::Object{{"token_ids", std::move(tokens)}, {"finish_reason", stats.finish},
+        {"prefill_ms", stats.prefill_ms}, {"decode_ms", stats.decode_ms}});
 }
 
 std::vector<std::uint32_t> run_session_job(CohortSession& session, GenerationQueue& queue,
@@ -74,17 +100,29 @@ std::vector<std::uint32_t> read_token_file(const std::string& path) {
 
 Json run_token_cli(SessionRuntime& runtime, GenerationQueue& queue, const std::string& prompt,
                    std::uint32_t generate, std::span<const std::uint32_t> stops) {
-    if (generate == 0U) throw std::invalid_argument("token CLI needs a positive generation limit");
-    GenerationJob job;
-    job.prompt = read_token_file(prompt);
-    job.max_tokens = generate;
-    job.stop_tokens.assign(stops.begin(), stops.end());
-    job.cache_retention = CacheRetention::no_store;
-    const auto [ids, stats] = run_job(runtime, queue, std::move(job));
-    auto tokens = Json::array();
-    for (const auto id : ids) tokens.push(Json(std::uint64_t{id}));
-    return Json(Json::Object{{"token_ids", std::move(tokens)}, {"finish_reason", stats.finish},
-        {"prefill_ms", stats.prefill_ms}, {"decode_ms", stats.decode_ms}});
+    auto [ids, stats] = run_job(runtime, queue, token_job(prompt, generate, stops));
+    return token_receipt(std::move(ids), stats);
+}
+
+Json run_token_cli_batch(SessionRuntime& runtime, GenerationQueue& queue, std::span<const std::string> prompts,
+                        std::uint32_t generate, std::span<const std::uint32_t> stops) {
+    std::vector<GenerationJob> jobs;
+    jobs.reserve(prompts.size());
+    for (const auto& prompt : prompts) jobs.push_back(token_job(prompt, generate, stops));
+    std::vector<std::shared_ptr<GenerationTicket>> tickets;
+    tickets.reserve(jobs.size());
+    for (auto& job : jobs) {
+        auto ticket = queue.submit(std::move(job));
+        if (!ticket) throw std::runtime_error("token CLI: generation queue declined the batch");
+        tickets.push_back(std::move(ticket));
+    }
+    drain_jobs(runtime, queue);
+    auto receipts = Json::array();
+    for (const auto& ticket : tickets) {
+        auto [ids, stats] = job_result(ticket);
+        receipts.push(token_receipt(std::move(ids), stats));
+    }
+    return receipts;
 }
 
 CohortCliResult run_cohort_cli(CohortSession& session, GenerationQueue& queue, const CohortCliOptions& o,

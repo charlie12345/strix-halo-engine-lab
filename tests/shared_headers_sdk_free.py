@@ -12,10 +12,13 @@ NATIVE_PREFIXES = ("include/strix/cuda/", "include/strix/hip_", "src/core/lowpre
 NATIVE_HEADERS = {
     "include/strix/attn/rounded_stage_image.hpp",  # __HIPCC__-guarded HIP runtime include for __forceinline__.
     "include/strix/device/hip_completion_wait.hpp",  # HIP event and stream completion wait.
+    "include/strix/device/hip_dispatch_keepalive.hpp",  # HIP tick (empty dispatch) of the dispatch keepalive.
     "include/strix/spec/mtp/hip_mtp_target_window.hpp",  # HIP event of the native MTP target window.
     "src/moe_core/hip_h32.hpp",  # HIP body of the H32 IQ4_NL expert operand.
     "src/attn_core/sparse_block_indexer_wmma.hpp",  # HIP WMMA body of the sparse-block indexer score (QSA prefill).
     "src/core/bf16_rows_f16.hpp",  # HIP launch of the BF16 rows on the shared FP16 dense tall body (PLE prefill).
+    "src/core/hip_q8_c1_gemv.hpp",  # HIP body of the shared C1 Q8 GEMV load and row-schedule traits.
+    "src/core/hip_rows_pair.hpp",  # HIP body of the shared two-matrix rows launch (row trait per caller).
     "src/moe_core/grouped_iu4a4_csr.hpp",  # HIP CSR binding of the rotated integer W4A4 expert class.
     "src/moe_core/hip_grouped_iu4_g64.hpp",  # HIP body of the grouped integer W4A4 g64 expert GEMM.
     "src/moe_core/exl3_rot_source.hpp",  # HIP rotated W4A4 code source streamed from the stored EXL3 experts.
@@ -100,6 +103,7 @@ NATIVE_HEADERS = {
     "src/attn_core/prepared_gqa_glue_hip.hpp",  # HIP body and launch of the grouped prepared-GQA decode glue.
     "src/attn_core/prepared_gqa_residual_hip.hpp",  # HIP launch of the lane post convolution with the residual add.
     "src/attn_core/hip_decode_wmma.hpp",  # HIP WMMA decode / verify attention body and its launch.
+    "src/attn_core/cohort_form_kernel_hip.hpp",  # HIP entry point of the shared cohort attention forms.
     "src/core/row_weight_activations.hpp",  # CUDA/HIP body of the W8A8 per-row activation quantizer.
     "src/moe_core/hip_microscaled_wmma.hpp",  # HIP register-fed wave32 WMMA body of grouped microscaled MoE.
     "src/attn_core/select.hpp",

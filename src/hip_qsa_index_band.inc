@@ -62,13 +62,17 @@ __device__ __forceinline__ void band_load_key(const void* keys, bool packed, uns
 // One bound per score call: Kmax = max |k_b|_2 over the call's scored prefix, read from THIS pool's keys (the
 // key-range / norm arenas are process-wide and filled incrementally, so their entries below pool->valid may belong
 // to another layer's pool during chunked prefill: never a bound). Infinity when any element is non-finite or
-// >= kF16Safe (the f16 operand could overflow): the selection then rescores every block exactly. One work-group,
-// <= 8 MB read at 128K (~50 us). Deferred per-group selections of the same call read it before the next call's
-// reduction (stream order; the select flush precedes the next layer's scoring); prefixes only grow within a call.
-__global__ __launch_bounds__(1024) void key_norm_max_kernel(const void* keys, bool packed, unsigned blocks, float* bound) {
+// >= kF16Safe (the f16 operand could overflow): the selection then rescores every block exactly. Deferred per-group
+// selections of the same call read it before the next call's reduction (stream order; the select flush precedes the
+// next layer's scoring); prefixes only grow within a call.
+// Grid form over blocks [first, blocks): each work-group folds its maximum into *bound with an unsigned atomicMax (the
+// values are +0 .. +inf, whose bit patterns order like the floats), so the caller zeroes *bound before a fresh prefix
+// and folds appended blocks of the same pool into the previous bound (qpf2k_band_reduce: one full pass per prefill
+// part, then only the new blocks; the old form re-read the whole prefix with one work-group on every score call).
+__global__ __launch_bounds__(1024) void key_norm_max_kernel(const void* keys, bool packed, unsigned first, unsigned blocks, float* bound) {
     __shared__ float slots[32];
     float m = 0.0F;
-    for (unsigned b = threadIdx.x; b < blocks; b += blockDim.x) {
+    for (unsigned b = first + blockIdx.x * blockDim.x + threadIdx.x; b < blocks; b += gridDim.x * blockDim.x) {
         float k[kDim];
         band_load_key(keys, packed, b, k);
         float n2 = 0.0F;
@@ -78,7 +82,7 @@ __global__ __launch_bounds__(1024) void key_norm_max_kernel(const void* keys, bo
         m = safe ? fmaxf(m, sqrtf(n2)) : INFINITY;  // fmaxf keeps an earlier INFINITY
     }
     m = idx::group_reduce(m, slots, [](float x, float y) { return fmaxf(x, y); });
-    if (threadIdx.x == 0U) *bound = m;
+    if (threadIdx.x == 0U) atomicMax(reinterpret_cast<unsigned*>(bound), __float_as_uint(m));
 }
 // Exact score of block b by one whole wave (every lane calls it with the same b; every lane returns the value),
 // bitwise equal to score_kernel's block_score<Fused>(q, k, head_dim) for that block:

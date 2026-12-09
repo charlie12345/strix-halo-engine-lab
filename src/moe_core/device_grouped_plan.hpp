@@ -29,10 +29,20 @@ struct CsrTables {
 
 enum class Publication { separate, scatter };
 
-inline Publication prefill_publication(bool prefill) {
-    if (!prefill) return Publication::separate;
+inline bool scatter_publication_enabled() {
     static const bool enabled = envcfg::flag("STRIX_MOE_PREFILL_CSR_PUBLISH", false);
-    return enabled ? Publication::scatter : Publication::separate;
+    return enabled;
+}
+
+inline Publication prefill_publication(bool prefill) {
+    return prefill && scatter_publication_enabled() ? Publication::scatter : Publication::separate;
+}
+
+// Keep the narrow plan eligible. Wide chunks already need the packed CSR;
+// publish from its scatter instead of revisiting the completed permutation.
+constexpr Publication wide_publication(Publication incumbent, unsigned rows, unsigned descriptor_rows,
+                                       bool enabled) {
+    return enabled && descriptor_rows != 0U && rows > descriptor_rows ? Publication::scatter : incumbent;
 }
 
 struct Output {

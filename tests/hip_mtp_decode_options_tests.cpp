@@ -261,7 +261,7 @@ void campaign_defaults_contract(){
     auto disagree=args;disagree.insert(disagree.end(),{"--mtp-sidecar-sha256",std::string(64,'1')});
     reject_as(disagree,"MTP draft profile disagrees with an explicit sidecar pin","a disagreeing pin is rejected");
     auto unknown=request();unknown.insert(unknown.end(),{"--mtp-draft-profile","other"});
-    reject_as(unknown,"unknown MTP draft profile (base, distill-d, distill-g)","an unknown profile is rejected");
+    reject_as(unknown,"unknown MTP draft profile (base, distill-d, distill-g, qwen4-1207)","an unknown profile is rejected");
 
     // --mtp-ngram-draft[=on|off|auto]: auto (the default) runs where admissible.
     MtpCliOptions n;
@@ -591,7 +591,39 @@ void campaign_defaults_contract(){
     }
 }
 
+// Predictor proposal head per request (cx-revcache4 H4): CLI single, CLI then-prompt, HTTP and batch build it with
+// mtp_request_draft_head from the request's own sampler, so the same configuration and sampler give the same head on
+// every route; only a greedy request binds the ranked proposal policy.
+void request_draft_head_contract(){
+    using namespace strix::decode_cli;
+    MtpCliOptions m;m.draft_context_vocab=64;m.draft_q4=false;
+    m.decode_policy.proposal_vocabulary_rows=512;m.decode_policy.proposal_q4_0=true;
+    std::vector<std::uint32_t> prompt;
+    for(std::uint32_t i=0;i<300;++i) prompt.push_back((i*37U)%4096U);
+    const auto same=[](const strix::HipMtpDraftHeadConfig& a,const strix::HipMtpDraftHeadConfig& b){
+        return a.full==b.full && a.base_tokens==b.base_tokens && a.context_capacity==b.context_capacity && a.q4==b.q4 &&
+            a.runner_up==b.runner_up && a.source==b.source;
+    };
+    const auto sampled=mtp_request_draft_head(m,prompt,4096,{},true);
+    require(!sampled.full && sampled.base_tokens.empty() && sampled.context_capacity==64 && !sampled.q4,
+        "a sampled request keeps the configured head (no proposal policy)");
+    const auto greedy=mtp_request_draft_head(m,prompt,4096,{},false);
+    require(!greedy.full && !greedy.base_tokens.empty() && greedy.base_tokens.size()<=512U-greedy.context_capacity &&
+        greedy.context_capacity==64 && greedy.q4,"a greedy request binds the ranked proposal policy");
+    // The route is not an input: two routes with the same configuration and the same request sampler agree.
+    require(same(mtp_request_draft_head(m,prompt,4096,{},true),sampled) && same(mtp_request_draft_head(m,prompt,4096,{},false),greedy),
+        "the proposal head depends only on configuration, prompt and the request's own sampler");
+    MtpCliOptions full;
+    const auto plain=mtp_request_draft_head(full,prompt,4096,{},false);
+    require(plain.full && plain.base_tokens.empty() && !plain.context_capacity,"no proposal rows: the full head is unchanged");
+    const std::vector<std::uint32_t> listed{5,9,11};
+    full.draft_vocab="file";
+    const auto file=mtp_request_draft_head(full,prompt,4096,listed,true);
+    require(!file.full && file.base_tokens==listed,"a resolved draft vocabulary is kept as the head's base rows");
+}
+
 int main(){try{
+    request_draft_head_contract();
     {
         // Window-cost table key: drafting sources and front-end settings do not split the persisted window costs;
         // settings that change a window's work still do.
@@ -778,12 +810,21 @@ int main(){try{
     selected.deferred_moe_status=selected.virtual_q8_gdn_input=selected.prefetch_q8_gdn_input=selected.virtual_q8_gdn_output=
         selected.wave8_q8_gdn_input=selected.wave8_q8_gdn_output=true;
     // Issue 758: the greedy window rows run only on the virtual Q8 LM head, which the resolved decode profile (or
-    // --virtual-q8-lm-head) supplies; a resolved route without it is refused before any model load.
-    bool head_rejected=false;
-    try{strix::decode_cli::validate_resolved_mtp_cli(selected);}catch(const std::invalid_argument& e){
-        head_rejected=std::string(e.what()).starts_with("MTP target windows require resolved --virtual-q8-lm-head");
+    // --virtual-q8-lm-head) supplies. Unset STRIX_MTP_GREEDY_ROWS is automatic: a route without that head (a K-quant
+    // head) keeps the per-row selectors, same tokens, and is admitted; an explicit greedy-rows request is refused
+    // before any model load, naming the flag.
+    {
+        Env automatic("STRIX_MTP_GREEDY_ROWS",nullptr);
+        strix::decode_cli::validate_resolved_mtp_cli(selected);
     }
-    require(head_rejected,"MTP target windows without the virtual Q8 LM head are refused, naming the flag");
+    bool head_rejected=false;
+    {
+        Env requested("STRIX_MTP_GREEDY_ROWS","1");
+        try{strix::decode_cli::validate_resolved_mtp_cli(selected);}catch(const std::invalid_argument& e){
+            head_rejected=std::string(e.what()).starts_with("MTP target windows require resolved --virtual-q8-lm-head");
+        }
+    }
+    require(head_rejected,"explicit greedy window rows without the virtual Q8 LM head are refused, naming the flag");
     // A golden dump and a fixed single-request session build no window (hip_mtp_decode_bridge.hpp allocate_window):
     // the two window-only refusals (greedy head rows, window hyper-mix) must not reach them; the server still builds.
     {

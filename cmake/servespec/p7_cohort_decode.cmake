@@ -28,6 +28,10 @@ endif()
 strix_servespec_host_test(NAME strix-cohort-decode-tests
     SOURCES tests/cohort_decode_tests.cpp
     LIBS strix_serve)
+# Stepped prompts: bounded pieces over a whole-prompt prefill task run the whole call's units in order.
+strix_servespec_host_test(NAME strix-stepped-prompt-tests
+    SOURCES tests/stepped_prompt_tests.cpp
+    LIBS strix_serve)
 # Prompt windows (one token budget per step: running rows first, waiting prompts fill the same verify forward as
 # kept windows): pure policy plus a fake engine, ids == solo, running lanes advance on every step.
 strix_servespec_host_test(NAME strix-mixed-prompt-windows-tests

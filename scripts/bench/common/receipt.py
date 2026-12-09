@@ -22,8 +22,10 @@ Each has evicted_ms and valid_<window>; --scope (default request) picks `valid`.
 duration must use request scope. Power/clock telemetry is labelled as an estimated prefill envelope.
 
 Validity (a receipt with valid=false is excluded by abab.py and its reasons are printed):
-  rc != 0; kfd evicted_ms grew inside the timed window (memory pressure moved our buffers while timing; growth
-  during model load is a warning, --evict-whole-run makes it fatal); MemAvailable fell below --min-avail-gb;
+  rc != 0 (a kit stop after the client finished, --intentional-shutdown with rc 143 = TERM or 137 = KILL after
+  the stop grace, is a teardown: valid, recorded in "teardown", 137 warns); kfd evicted_ms grew inside the timed
+  window (memory pressure moved our buffers while timing; growth during model load is a warning, --evict-whole-run
+  makes it fatal); MemAvailable fell below --min-avail-gb;
   kernel log events (amdgpu / kfd / thunderbolt / oom / reset) in the run are a warning (--strict-klog: fatal);
   --require REGEX lines missing from both streams; --reject REGEX lines present.
 """
@@ -36,24 +38,42 @@ import sys
 
 KIT_EVICT_PAD_S = 0.25  # retain the sample preceding the window, including boundary uncertainty
 DEFAULT_PREFILL = [r"prefill-handoff-seconds=([\d.]+)@s", r"prefill-wall-ms=([\d.]+)"]
-DEFAULT_REJECT = [r"what\(\)", r"\btimed out\b", r"^(?!.*cache policy).*\bdeclined\b"]
+# A decline line fails the run, except the profile resolver's own records (the "profile {...}" JSON line with its
+# "declined" list and strix-decline/v1 lines): a lever the tier does not admit is reported there by design.
+DEFAULT_REJECT = [r"what\(\)", r"\btimed out\b", r"^(?!.*cache policy)(?!profile \{)(?!strix-decline/v1 ).*\bdeclined\b"]
 # Producer formats; timing, row counts and agreement evidence share the same matched rows.
 FAMILY_PREFILL = {
     "ds41": r"^ttft run (?P<key>\d+): (?P<tokens>\d+) rows, wall (?P<ms>[\d.]+) ms .*logits_fnv (?P<logits>[0-9a-f]{16})$",
     "glm": r"^rank (?P<rank>[01]) pf (?P<key>\S+-ttft): (?P<tokens>\d+) tokens (?P<seconds>[\d.]+) s .*logits fnv (?P<logits>[0-9a-f]{16}), state fnv (?P<state>[0-9a-f]{16})$",
     "minimax": r"^rank (?P<rank>[01]) (?P<key>\S+): prompt (?P<tokens>\d+) tokens, TTFT (?P<seconds>[\d.]+) s, prefill .*$",
+    # GLM --prompt A,B,.. --decode N: one line per prompt after its greedy decode; the prompt's prefill is the timing row,
+    # the decoded tokens fnv is the rank evidence (both ranks emit the merged greedy tokens) and ms/token a metric.
+    "glm-decode": r"^rank (?P<rank>[01]) decode: prompt (?P<tokens>\d+) tokens prefill (?P<seconds>[\d.]+) s, "
+                  r"(?P<decoded>\d+) tokens, (?P<ms_token>[\d.]+) ms/token \([\d.]+ tok/s\), tokens fnv (?P<fnv>[0-9a-f]{16})$",
 }
+# Families whose rows are decode lines: their timing window is the whole run (see cmd_summarize).
+DECODE_FAMILIES = ("glm-decode",)
 
 
 def family_rows(text, family):
     return [m.groupdict() for m in re.finditer(FAMILY_PREFILL[family], text, re.M)]
 
 
-def process_reasons(meta):
+def teardown_class(meta):
+    """How the run ended: 'exit' (rc 0), 'term' / 'kill' (stopped by the kit after its client finished: TERM, or KILL
+    after the KIT_STOP_GRACE_S grace) or 'failed' (any other rc, or a signal the kit did not send)."""
     rc = meta.get("rc")
-    if rc == 0 or (meta.get("intentional_shutdown") and rc == 143):
+    if rc == 0:
+        return "exit"
+    if meta.get("intentional_shutdown") and rc in (143, 137):
+        return "term" if rc == 143 else "kill"
+    return "failed"
+
+
+def process_reasons(meta):
+    if teardown_class(meta) != "failed":
         return []
-    return ["rc=%s" % rc]
+    return ["rc=%s" % meta.get("rc")]
 
 
 def telemetry_reasons(rows, min_avail_gb, evictions, klog=(), sampler_error=""):
@@ -92,6 +112,14 @@ def pair_receipts(paths, expected=0, failure=None):
         with open(p, "w") as stream:
             json.dump(rec, stream, indent=1)
     return reasons
+
+
+def evidence_line(path):
+    """valid=BOOL then KEY/TOKENS/... per rank-evidence row (the producer's identity values, in order)."""
+    rec = json.loads(read_text(path) or "{}")
+    rows = ["/".join(str(e[k]) for k in ("key", "tokens", "decoded", "logits", "state", "fnv") if k in e)
+            for e in rec.get("rank_evidence", [])]
+    return "valid=%s %s" % (bool(rec.get("valid")), " ".join(rows) or "no-evidence")
 
 
 def pair_verdict_line(paths):
@@ -267,6 +295,9 @@ def cmd_meta(args):
 
 def cmd_summarize(args):
     d = args.dir
+    if args.family in DECODE_FAMILIES:
+        # The matched line ends a decode, so a prefill-anchored window would cover decode samples: judge the whole run.
+        args.evict_whole_run = True
     meta = json.loads(read_text(os.path.join(d, "meta.json")) or "{}")
     err = read_text(os.path.join(d, "stderr"))
     out = read_text(os.path.join(d, "stdout"))
@@ -332,6 +363,9 @@ def cmd_summarize(args):
         if found:
             last = found[-1]
             metrics[name] = float(last[0] if isinstance(last, tuple) else last)
+    for i, v in enumerate(fr):
+        if "ms_token" in v:
+            metrics["decode_ms_p%d" % i] = float(v["ms_token"])
     gen = out_json.get("generated_tokens")
     counts = [int(v["tokens"]) for v in fr] or [args.tokens] * len(pf)
     tokens = counts[-1] if counts else args.tokens
@@ -341,7 +375,7 @@ def cmd_summarize(args):
         rc=meta.get("rc"), wall_ms=meta.get("wall_ms"), mem_start=meta.get("mem"),
         device_bindings=meta.get("device_bindings", []),
         workload=args.workload, prefills=len(pf), prefill_ms_cold=cold, prefill_ms_warm=warm, tokens=tokens,
-        prefill_tokens=counts, rank_evidence=[{k: v[k] for k in ("key", "tokens", "logits", "state") if k in v} for v in fr],
+        prefill_tokens=counts, rank_evidence=[{k: v[k] for k in ("key", "tokens", "logits", "state", "decoded", "fnv") if k in v} for v in fr],
         tok_s_cold=(cold_tokens / (cold / 1e3) if cold_tokens and cold else 0.0),
         tok_s_warm=(tokens / (warm / 1e3) if tokens and warm else 0.0),
         window_s=round(span, 3), joules=round(joules, 1), watts=round(joules / sp, 1),
@@ -358,6 +392,9 @@ def cmd_summarize(args):
     sampler_error = read_text(os.path.join(d, "sampler.error"))
     warnings = []
     common = process_reasons(meta)
+    rec["teardown"] = teardown_class(meta)
+    if rec["teardown"] == "kill":
+        warnings.append("teardown needed KILL after the stop grace (rc=137, after the client finished)")
     if "host_preflight" in meta:
         rec["host_preflight"] = meta["host_preflight"]
         common.extend(meta["host_preflight"]["failures"])
@@ -444,6 +481,8 @@ def main(argv=None):
     pair.add_argument("paths", nargs=2)
     pair.add_argument("--expected", type=int, default=0)
     pair.add_argument("--failure", help="pair failure independent of either rank's receipt")
+    show = sub.add_parser("show-evidence", help="one line: valid flag and every rank-evidence row of a receipt")
+    show.add_argument("path")
     s = sub.add_parser("summarize")
     s.add_argument("dir")
     s.add_argument("--tag", required=True)
@@ -472,6 +511,9 @@ def main(argv=None):
         # The per-rank '== tag VALID' lines are printed before this fold; this line is the pair arm's verdict.
         print(pair_verdict_line(args.paths))
         return bool(reasons)
+    if args.cmd == "show-evidence":
+        print(evidence_line(args.path))
+        return 0
     {"meta": cmd_meta, "summarize": cmd_summarize}[args.cmd](args)
 
 

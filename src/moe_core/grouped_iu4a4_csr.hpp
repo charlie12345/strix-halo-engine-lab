@@ -34,8 +34,9 @@ inline constexpr unsigned kTileRows = 128U;  // rows per plan tile = one CTA of 
 [[nodiscard]] constexpr rot::WeightRule weight_rule(lowprec::a4::WeightRule rule) noexcept {
     return rule == lowprec::a4::WeightRule::mse_clip ? rot::WeightRule::mse_clip : rot::WeightRule::amax;
 }
-// Widest activation row of a pass: the row quantiser the binding runs (enqueue_quantise_rows, incumbent schedule) keeps a
-// row in one CTA up to core::iu4a4_dense kCtaInputs = 24,576 inputs (checked by a static_assert in the HIP section).
+// Widest activation row of a pass: the row quantiser the binding runs (enqueue_quantise_rows, row_schedule: one wave per
+// row up to 512 inputs, one CTA per row above) keeps a row in one CTA up to core::iu4a4_dense
+// kCtaInputs = 24,576 inputs (checked by a static_assert in the HIP section).
 inline constexpr unsigned kMaxWidth = grouped_iu4_g64::kRotMaxWidth;
 [[nodiscard]] constexpr bool supported(unsigned hidden, unsigned intermediate) noexcept {
     return rot::dense_shape(hidden, 2U * intermediate) && (2U * intermediate) % 32U == 0U && rot::dense_shape(intermediate, hidden) &&
@@ -368,20 +369,30 @@ inline Status launch(const View& view, const Image& image, unsigned rows, unsign
 // Src::column(e, col, b) -> a functor f(i) = input b * kBlock + i of the source column that becomes rotated column col of
 // expert e (folds applied).
 static_assert(kMaxWidth <= dense::detail::kCtaInputs, "the binding's row quantiser holds a row of kMaxWidth inputs in one CTA");
+// The 8 inputs i0 .. i0 + 7 of a lane: a column with run8 (the stored GGUF sources: one scale decode per run) fills them at
+// once, any other column value by value; both give the same bits.
+template <class Column>
+__device__ __forceinline__ auto column_run8(const Column& c, unsigned i0, float (&v)[8], int) -> decltype(c.run8(i0, v), void()) {
+    c.run8(i0, v);
+}
+template <class Column>
+__device__ __forceinline__ void column_run8(const Column& c, unsigned i0, float (&v)[8], long) {
+#pragma unroll
+    for (unsigned j = 0; j < 8U; ++j) v[j] = c(i0 + j);
+}
 template <class Src>
 __global__ __launch_bounds__(256) void stream_codes_kernel(Src src, unsigned in, unsigned n, std::uint8_t* __restrict__ codes,
                                                            const float* __restrict__ steps, std::size_t code_stride,
                                                            std::size_t step_stride) {
 #pragma clang fp contract(off)
-    const std::size_t item = std::size_t(blockIdx.x) * 16U + threadIdx.x / 16U;
+    // 32-bit item index: the launch holds n * (in / 128) items in a 32-bit grid (enqueue_stream_matrix).
+    const unsigned item = blockIdx.x * 16U + threadIdx.x / 16U;
     const unsigned sub = threadIdx.x % 16U, blocks = in / rot::kBlock, e = blockIdx.y;
-    const bool live = item < std::size_t(n) * blocks;  // every lane runs the shuffles; a dead half stores nothing
-    const unsigned col = live ? static_cast<unsigned>(item % n) : 0U, b = live ? static_cast<unsigned>(item / n) : 0U;
+    const bool live = item < n * blocks;  // every lane runs the shuffles; a dead half stores nothing
+    const unsigned col = live ? item % n : 0U, b = live ? item / n : 0U;
     float v[8];
     if (live) {
-        const auto column = src.column(e, col, b);
-#pragma unroll
-        for (unsigned j = 0; j < 8U; ++j) v[j] = column(sub * 8U + j);
+        column_run8(src.column(e, col, b), sub * 8U, v, 0);
     } else {
 #pragma unroll
         for (unsigned j = 0; j < 8U; ++j) v[j] = 0.0F;
@@ -403,6 +414,7 @@ inline hipError_t enqueue_stream_matrix(const Src& src, unsigned experts, unsign
         reinterpret_cast<std::uintptr_t>(codes) % 4U != 0U)
         return hipErrorInvalidValue;
     const std::size_t items = std::size_t(n) * (in / rot::kBlock);
+    if (items > 0xFFFFFFFFULL - 15U) return hipErrorInvalidValue;  // the kernel's 32-bit item index
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (stream_codes_kernel<Src>), dim3(static_cast<unsigned>((items + 15U) / 16U), experts), dim3(256), 0, s,
                          src, in, n, codes, steps, grouped_iu4_g64::code_bytes(in, n), grouped_iu4_g64::rot_step_count(in, n));
     return hipGetLastError();
@@ -440,6 +452,15 @@ struct GgufPairedSource {  // rotated column c of the paired image reads source 
             if (gs) v *= gs[k];
             return v * inv;  // times 1 is exact: the host fold order (gate / up fold, then the down fold)
         }
+        __device__ __forceinline__ void run8(unsigned i0, float (&v)[8]) const {  // == operator()(i0 + j), bit for bit
+            const unsigned k = k0 + i0;
+            strix::hip_ggml::run8<Type>(p, hidden, 0U, k, v);
+#pragma unroll
+            for (unsigned j = 0; j < 8U; ++j) {
+                if (gs) v[j] *= gs[k + j];
+                v[j] = v[j] * inv;
+            }
+        }
     };
     __device__ __forceinline__ Column column(unsigned e, unsigned col, unsigned b) const {
         const unsigned r = rot::paired_column(col, inter);
@@ -462,6 +483,14 @@ struct GgufDownSource {
             const unsigned k = k0 + i;
             const float v = strix::hip_ggml::element<Type>(p, inter, 0U, k);
             return s ? v * s[k] : v;
+        }
+        __device__ __forceinline__ void run8(unsigned i0, float (&v)[8]) const {  // == operator()(i0 + j), bit for bit
+            const unsigned k = k0 + i0;
+            strix::hip_ggml::run8<Type>(p, inter, 0U, k, v);
+            if (s) {
+#pragma unroll
+                for (unsigned j = 0; j < 8U; ++j) v[j] = v[j] * s[k + j];
+            }
         }
     };
     __device__ __forceinline__ Column column(unsigned e, unsigned col, unsigned b) const {

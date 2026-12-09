@@ -321,6 +321,8 @@ struct Engine::Impl {
     bool native_step_paths = true;
     std::optional<device::HipStreamReadback<IdReply>> id_reply;
     ::strix::serve::DeviceDecodeReadback decode_readback;
+    ::strix::serve::DeviceDecodeReadback mtp_readback;
+    bool mtp_pinned_reply = false;
     ::strix::serve::DecodeOverlap* decode_overlap = nullptr;
     Profile prof;
     bool profiling = false;
@@ -684,7 +686,9 @@ struct Engine::Impl {
     void splice_embed_rows(const strix::session::EmbedSplice& chunk, float* dst, unsigned copies, unsigned R, bool seqpar);
 
     void enqueue_mtp_concat(unsigned rows);
-    void enqueue_mtp_confidence(const float* row_logits);
+    void enqueue_mtp_confidence(const float* row_logits, unsigned window = 0U);
+    void read_mtp_reply(std::span<float> value, std::span<std::uint32_t> id, std::span<unsigned> flags,
+                        std::span<std::array<float, 2>> confidence);
 
     void enqueue_pair_verify(xfer::XferExchange& exchange, unsigned rows, const SpecRows& spec);
 

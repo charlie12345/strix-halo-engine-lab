@@ -4,6 +4,7 @@
 #include "strix/serve/co_forward_policy.hpp"
 #include "strix/serve/cohort_session_cli.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
+#include "strix/serve/greedy_row_selection.hpp"
 #include "strix/serve/request_fields.hpp"
 
 #include <algorithm>
@@ -129,11 +130,8 @@ public:
         reply_ = backend_.forward_rows(std::span(plan).first(lanes.size()));
         const bool device_picks = reply_.selected.size() == lanes.size();
         for (std::size_t row = 0; row < lanes.size(); ++row) {
-            if (device_picks) top[row] = reply_.selected[row];
-            else {
-                const auto values = logits(row);
-                top[row] = static_cast<std::uint32_t>(std::ranges::max_element(values) - values.begin());
-            }
+            top[row] = device_picks ? sv::select_greedy_row(logit_width(), {}, reply_.selected[row])
+                                    : sv::select_greedy_row(logit_width(), logits(row));
         }
         for (std::size_t row = 0; row < lanes.size(); ++row) transactions[row]->commit(1U);
     }

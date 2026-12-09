@@ -221,6 +221,8 @@ public:
     [[nodiscard]] std::pair<std::uint32_t, std::uint32_t> vocab_range() const;
     // This rank's head on n <= 8 device rows -> device logits [n][count] (valid until the next call).
     const float* head_logits(const float* rows, std::size_t n);
+    // Contiguous draft blocks with the same per-block head arithmetic, writing directly into the caller's device buffer.
+    void head_logits_blocks(const float* rows, std::size_t n, std::size_t block_rows, float* out);
     // Exchange two words with the other rank (control channel); returns the peer's.
     std::array<std::uint32_t, 2> peer2(std::uint32_t a, std::uint32_t b);
     // Run the drafter's 35 linears through this engine's strix-trellis path on an EXL3 requant of the draft (dir with

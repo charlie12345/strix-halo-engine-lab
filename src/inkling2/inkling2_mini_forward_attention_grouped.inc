@@ -94,8 +94,9 @@
         // One live request per visit group: the sequence-route split planner binds only for a single request.
         // Prompt chunks: the planner's sequence route admits at most kKeySplitMaxRows (16) rows, the same bound below
         // which a chunk takes the decode policy (mini_hip_prefill_rows); a prompt chunk of 1..16 rows of one request
-        // (a remainder) therefore takes the fill in FAST/TURBO, longer chunks keep the prefill policy and never see
-        // it. A change of kKeySplitMaxRows moves both bounds together.
+        // (a remainder) therefore takes the fill in FAST, longer chunks keep the prefill policy and never see it.
+        // Under the TURBO prefill route every prompt row takes that route instead (turbo_prompt below). A change of
+        // kKeySplitMaxRows moves both bounds together.
         const auto attention_wmma = (fixed_chunk != 0U
             ? decltype(hip_attention_wmma_.for_decode(false, false)){}
             : hip_attention_wmma_.for_decode(chunk_kind_ != MiniAppendKind::prefill, cohort && cohort->independent_queries))
@@ -161,13 +162,18 @@
                 return dense::append_prepared_bf16_cohort<detail::MiniHipAttentionPolicy, true>(
                     kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, image_of(group, base), cache,
                     failure, stream_, attention_partials_.span(), {}, attention_wmma);
+            // Prompt rows take the TURBO prefill route (when bound) at every window height, generated rows never.
+            const auto turbo_rows = chunk_kind_ == MiniAppendKind::prefill ? detail::MiniTurboPrefillRows::prompt
+                                                                         : detail::MiniTurboPrefillRows::generated;
             const auto launch = [&](const auto& window) {
                 const auto window_splits = key_splits(window);
                 if (group.state.kv.pages)
                     return enqueue_mini_hip_paged_attention(visit, window, cache, group.state.kv,
-                        failure, stream_, workspace(window_splits), window_splits, device_position, kv_write.written, attention_wmma);
+                        failure, stream_, workspace(window_splits), window_splits, device_position, kv_write.written,
+                        attention_wmma, turbo_rows);
                 return enqueue_mini_hip_attention<true>(visit, window, cache, failure, stream_,
-                    workspace(window_splits), window_splits, device_position, kv_write.written, attention_wmma);
+                    workspace(window_splits), window_splits, device_position, kv_write.written, attention_wmma,
+                    turbo_rows);
             };
             // A window changes the key tile limits and, on HIP, the Split-K
             // partition. Use each query's decode geometry in verification.
@@ -176,7 +182,10 @@
         };
         // Keep the decode attention geometry for every query in a mixed
         // window. The shared lane launcher validates the ring for each slot.
-        const bool decode_lanes = !single && !step && std::ranges::all_of(groups, [](const auto& group) {
+        // Prompt rows under the TURBO prefill route take it per group at every height (launch_group), never a lanes
+        // kernel: the lanes forms follow the pass composition, which the scheduler picks.
+        const bool turbo_prompt = chunk_kind_ == MiniAppendKind::prefill && attn_core::turbo_prefill::enabled();
+        const bool decode_lanes = !single && !step && !turbo_prompt && std::ranges::all_of(groups, [](const auto& group) {
             return group.chunk.rows == 1U && !group.kv_pages && !group.state.kv.pages;
         });
         const bool verify_lanes = !step && route_.attention_rows == 1U &&
@@ -207,6 +216,17 @@
             kv_write.prologue_lanes = attn_core::bind_prepared_gqa_hip_cache_lanes(front_kv, *cohort, rows,
                 mini_prepared_gqa_window(visit), failure, true);
         const auto launch_visits = [&](std::span<const MiniResidentAttentionGroup> lanes) {
+            const auto per_group = [&] {
+                std::size_t base = 0;
+                for (const auto& group : lanes) {
+                    check(launch_group(group, base));
+                    base += group.chunk.rows;
+                }
+            };
+            if (turbo_prompt && !step && !device_position) {
+                per_group();
+                return;
+            }
             const auto paged = bind_paged_lanes(lanes, !indirect);
             // Single write: only the contiguous step-lane branch below consumes the prologue's published store.
             const bool stored = kv_write.prologue_lanes.slots != 0U && kv_write.written;
@@ -253,11 +273,7 @@
                 check(launch_lanes());
                 return;
             }
-            std::size_t base = 0;
-            for (const auto& group : lanes) {
-                check(launch_group(group, base));
-                base += group.chunk.rows;
-            }
+            per_group();
         };
 #else
         const auto admit = [](const MiniResidentAttentionGroup& group, std::size_t) {

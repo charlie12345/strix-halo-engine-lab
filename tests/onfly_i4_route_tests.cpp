@@ -77,19 +77,24 @@ void registry_lifetime() {
     const auto* base = static_cast<const unsigned char*>(backing.get());
     iu4::register_tensor(&original, {base, 70, 4096, backing});
     auto snapshot = iu4::find(&original);
+    check(iu4::tiled_count() == 1, "tiled IU4 copy was not counted");
     static_assert(std::is_const_v<std::remove_reference_t<decltype(*snapshot)>>);
     backing.reset();
     // Replacement runs on another thread; the old metadata and allocation stay live.
     auto replacement = std::make_shared<unsigned char>(static_cast<unsigned char>(0));
     auto replace = std::async(std::launch::async, [&] {
-        iu4::register_tensor(&original, {replacement.get(), 128, 2048, replacement});
+        iu4::register_tensor(&original, {replacement.get(), 128, 2048, replacement, iu4::Layout::q4_g64});
     });
     replace.get();
     check(snapshot->rows == 70 && snapshot->cols == 4096 && !freed.load(), "replacement invalidated snapshot");
+    check(iu4::count() == 1 && iu4::tiled_count() == 0, "Q4 head must not count as a tiled projection");
     iu4::unregister_tensor(&original, base);
-    check(iu4::find(&original)->rows == 128, "stale owner retired replacement");
+    check(iu4::find(&original, iu4::Layout::q4_g64)->rows == 128, "stale owner retired replacement");
+    iu4::register_tensor(&original, {replacement.get(), 128, 2048, replacement});
+    check(iu4::tiled_count() == 1, "tiled replacement was not counted");
     iu4::unregister_tensor(&original, replacement.get());
-    check(!iu4::find(&original) && iu4::count() == 0 && !freed.load(), "retirement lost backing lease");
+    check(!iu4::find(&original) && iu4::count() == 0 && iu4::tiled_count() == 0 && !freed.load(),
+        "retirement lost backing lease or retained a tiled count");
     snapshot.reset();
     check(freed.load(), "snapshot release leaked backing");
     refused([&] { iu4::register_tensor(&original, {nullptr, 1, 2048, {}}); }, "unowned backing accepted");

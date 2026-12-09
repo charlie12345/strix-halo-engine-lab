@@ -27,7 +27,7 @@
 
 namespace strix::serve { struct SamplingParameters; }
 
-namespace strix::serve { struct CohortProposal; }
+#include "strix/serve/cohort_decode.hpp"
 
 namespace strix::gemma4::engine {
 
@@ -211,6 +211,8 @@ public:
         double draft_ms = 0.0;
     };
     virtual bool enqueue_proposal(const strix::serve::CohortProposal&) { return false; }
+    // A caller which already chose the model arm may enqueue through a hybrid too.
+    virtual bool enqueue_model_proposal(const strix::serve::CohortProposal& lane) { return enqueue_proposal(lane); }
     virtual RoundProposal finish_proposal() { throw std::logic_error("Gemma4: no pending draft offer"); }
     [[nodiscard]] virtual bool confidence_capable() const { return false; }
     // The window configuration this session runs with: an env-explicit config as is, a per-drafter (default ON) one
@@ -250,6 +252,17 @@ private:
     std::vector<float> pending_taps_;
     std::vector<std::uint64_t> pending_positions_;
 };
+struct DraftRoundOffer {
+    DraftSession* session = nullptr;
+    strix::serve::CohortProposal lane;
+    bool model_only = false;
+    bool pending = false;
+
+    bool enqueue() const {
+        return model_only ? session->enqueue_model_proposal(lane) : session->enqueue_proposal(lane);
+    }
+};
+
 using DraftFactory = std::function<std::unique_ptr<DraftSession>()>;
 
 enum class DraftMode { off, on, automatic };

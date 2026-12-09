@@ -216,7 +216,8 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
         result.external_device=external.device;
         result.http_slot_state = add(state.device_total_bytes, state.host_total_bytes);
         result.http_slot_retained = http_slot_retained_bytes(state.device_total_bytes, state.host_total_bytes,
-            decode_scratch, slot_metadata, std::max(external.host, external.device));
+            mtp_serial_scratch_pool(options) ? 0U : decode_scratch,
+            slot_metadata, std::max(external.host, external.device));
     }
     result.organization.merge(std::map<std::string,std::uint64_t>{{"serial_execution_identity",compiled.execution_identity},
         {"serial_kernel_plan_identity",compiled.kernel_plan_identity},
@@ -233,6 +234,7 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
     }
     if(plan.compact_qsa_output_savings) result.organization.emplace("compact_qsa_output_savings_per_row",plan.compact_qsa_output_savings);
     if(plan.compact_qsa_input_savings) result.organization.emplace("compact_qsa_input_savings_per_row",plan.compact_qsa_input_savings);
+    if(plan.qsa_split_partials_trim) result.organization.emplace("qsa_split_partials_trim_per_row",plan.qsa_split_partials_trim);
     if(plan.terminal_logits_arena) result.organization.emplace("terminal_logits_arena",1U);
     if(plan.qsa_score_ring_workspace_bytes) {
         result.organization.emplace("qsa_score_ring_workspace_bytes",plan.qsa_score_ring_workspace_bytes);

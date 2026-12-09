@@ -278,7 +278,7 @@ inline std::vector<StreamStep> step(Engine& p, std::vector<Stream>& streams, con
     const auto n = static_cast<std::uint32_t>(streams.size());
     // Sampled streams use a different physical pass (it returns logits).
     auto* const round_cost = o.mtp && n > 1U && !o.sample_row ? o.round_cost : nullptr;
-    PricedWindows priced;
+    PricedWindows priced{kWindowRows, kMaxWindowSessions, {}};
     // above 8 rows only when the marginal rule says the wider windows pay (packing only: every session's tokens are
     // the same either way)
     if (!round_cost && o.budget > kWindowRows && (o.wide_rule < 0 ? wide_rule_default() : o.wide_rule != 0)) {

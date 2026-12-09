@@ -277,14 +277,20 @@ Options parse_options(int argc, char** argv) {
 #ifndef STRIX_GEMMA4_CUDA_BACKEND
         throw std::invalid_argument("Gemma4 CUDA projection is not built");
 #else
-        if (!o.draft.empty() || !o.draft_eagle.empty() || !o.draft_mtp.empty() || o.request.dflash == DraftMode::on)
-            throw std::invalid_argument("Gemma4 CUDA projection runs without a drafter");
+        if (!o.draft.empty() || !o.draft_eagle.empty())
+            throw std::invalid_argument("Gemma4 CUDA projection accepts --draft-mtp DIR");
+        if (o.draft_mtp.empty() && o.request.dflash == DraftMode::on && !draft_off && !no_mtp)
+            throw std::invalid_argument("Gemma4 CUDA --dflash on requires --draft-mtp DIR");
         if (!o.deploy.empty() || o.deploy_check)
             throw std::invalid_argument("Gemma4 CUDA projection uses direct slot and context settings");
         if (selected != profile::Name::standard)
             throw std::invalid_argument("Gemma4 CUDA projection requires --profile exact");
-        o.request.dflash = DraftMode::off;
-        draft_off = true;
+        // Preserve the qualified plain route unless the CLI explicitly supplies the assistant.
+        if (draft_off || o.draft_mtp.empty()) {
+            o.request.dflash = DraftMode::off;
+            o.draft_mtp.clear();
+            draft_off = true;
+        }
 #endif
     }
     const auto* explicit_profile_draft = strix::envcfg::lookup_unrecorded("STRIX_G4_DRAFT");
@@ -311,7 +317,8 @@ Options parse_options(int argc, char** argv) {
     const auto drafter = root / draft_data::assistant;
     if (std::filesystem::is_regular_file(drafter / "model.safetensors", error))
         inputs.assets.emplace_back("draft",drafter.generic_string());
-    const bool discover_block = !draft_off && o.request.dflash != DraftMode::off && dflash::enabled_from_environment() &&
+    const bool discover_block = o.backend != "cuda" && !draft_off && o.request.dflash != DraftMode::off &&
+        dflash::enabled_from_environment() &&
         o.draft.empty() && o.draft_eagle.empty() && o.draft_mtp.empty() && !explicit_profile_draft;
     if (discover_block) {
         const spec::DrafterRequest automatic{.speculating = true};
@@ -441,7 +448,8 @@ Runtime::Runtime(const Options& o) {
         mtp_draft = std::make_unique<eagle::mtp::Weights>(eagle::mtp::Weights::load(path, q8_on ? WeightFormat::q8_0 : WeightFormat::bf16));
         const auto weights = bind_host_weights(manifest);
         const eagle::mtp::Tables tables{rope.view.sliding, rope.view.global, rope.view.positions};
-        if (o.backend == "host") drafts = eagle::mtp::host_drafts(*mtp_draft,tables,weights.embedding,manifest.config);
+        if (o.backend == "host" || o.backend == "cuda")
+            drafts = eagle::mtp::host_drafts(*mtp_draft,tables,weights.embedding,manifest.config);
 #ifdef STRIX_GEMMA4_DEVICE_BACKEND
         else drafts = eagle::mtp::device_drafts(*mtp_draft,tables,weights.embedding,backend.get(),
             !o.inspect && dflash::enabled_from_environment());
@@ -524,7 +532,8 @@ Runtime::Runtime(const Options& o) {
     // The same request-owned copy arm is available to the CLI, server and pair decode.
     const bool drafting_off = intel_selected || o.request.dflash == DraftMode::off || !dflash::enabled_from_environment();
     auto lookup = lookup::LookupConfig::from_environment();
-    lookup.enabled = lookup::wraps(lookup, drafting_off);
+    lookup.enabled = o.backend != "cuda" && lookup::wraps(lookup, drafting_off);
+    if (o.backend == "cuda" && drafts) metadata.set("serve_scheduler", "fixed-kv-mtp");
     if (lookup.enabled || block) {
         std::vector<lookup::DraftArm> arms;
         const auto* kind_name = metadata.find("draft_kind");
@@ -579,6 +588,7 @@ ServePreparation prepare_serve(int argc,char** argv) {
             report << "strix-gemma4-serve MODEL --rope-tables TABLE_DIR --tokenizer tokenizer.json [--backend host|device|intel|cuda] [--bind 127.0.0.1 --port 8080] [--dflash on|off|auto] [--draft-mtp DIR | --draft DRAFT.gguf --draft-rope TABLE.g4dr | --draft-eagle FILE] [--threads 1..16]\n"
                 "drafters: --draft-mtp DIR (Gemma-4-E4B-it MTP assistant: a drafter-mtp/ package or a model dir containing one; recommended),\n"
                 "  --draft DRAFT.gguf --draft-rope TABLE.g4dr (DFlash), --draft-eagle EAGLE.gguf (e4b-eagle fallback)\n"
+                "  CUDA EXACT: --draft-mtp DIR enables the host MTP assistant with CUDA target projection\n"
                 "env: STRIX_G4_DRAFT_KIND=dflash|mtp|eagle (how --draft is read), STRIX_G4_MTP_TOPK=1..64 (clusters, default 64),\n"
                 "  STRIX_G4_MTP_Q8=1 (Q8_0 assistant matrices), STRIX_G4_MTP_GRAPHS=0 (no HIP graph replay), STRIX_G4_DFLASH=0 (no drafting)\n"
                 "  STRIX_G4_PREFILL_PACKED_PLE=1 (FAST/TURBO, device backend: packed Q4_K/Q6_K PLE in v1 WMMA prefill, as the CLI)\n"

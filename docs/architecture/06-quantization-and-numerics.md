@@ -133,6 +133,20 @@ This changed the EXACT reference once (12-05), for NaN payload bits only. Every 
 identical to the earlier reference. Row identity under batching now holds for non-finite rows too
 (`tests/moe_core/microscaled_r1_hip.hip`, variant 3 and `--check-tail-rows`).
 
+### One-row HIP Q8_0 GEMV schedules
+
+These schedules apply to one-row (C1) raw Q8_0 projections with 256-feature-aligned widths and
+16-byte-aligned weights. Every arm keeps the bound projection's bits: the same virtual-256
+leaves, ascending K in each leaf and the same final tree. Each arm has its own `=0`/`=1` switch.
+
+| Switch | Default | Schedule |
+|---|---|---|
+| `STRIX_Q8_C1_SHARED_DOWN` | on | Shared-expert Q8_0 down: two weight rows share one activation load per wave. A single row uses four waves, each finishing two original leaves before the same final tree. |
+| `STRIX_Q8_C1_HC` | on | HC down/inject on the admitted FP32 split-K path: two output rows per CTA with dword-aligned code windows, the same 16 tiles and tile sums. Tier admission is unchanged. |
+| `STRIX_Q8_C1_HEAD` | off | Q8_0 LM head and draft head rows: the paired-row schedule above. The incumbent wave8 head already streams at the measured board rate, so pairing does not help. |
+| `STRIX_Q8_C1_HC_ORDERED` | off | Ordered HC down: four ascending chains per wave. This arm measured slower than the incumbent. |
+| `STRIX_Q8_C1_HC_UP` | off | Rank-256 HC up: 8+8+1 tile copy without clamped rereads. It measured neutral. |
+
 ## Deterministic ties
 
 Routing, top-k selection and any discrete choice with equal scores MUST have a deterministic tie rule.

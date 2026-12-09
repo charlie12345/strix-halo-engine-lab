@@ -7,13 +7,14 @@ then launch one process per rank with `--rank 0|1`. The transport default is
 the measurements below used the previous host path. See the
 [transport decision](../../coord/transport-routing.md).
 Use identical binaries, model assets, prompt IDs, numerical options and capacity.
+Qwen4 MTP handoff uses the [qwen4-1207 sidecar](../speculative/mtp-native-cli.md) on every tier.
 The default pair chunk is 4,096 rows where admitted. Session save after a
 two-node prefill requires a prompt length that is a multiple of the chunk size.
 Measured on two nodes over USB4 (release check of the merged code, one fresh pair per run): tokens, full
 logits and final state equal the single-node run at 32K, 128K and an odd 32,771-token prompt. Prefill
 32K **12.1-12.3 s (~2,660-2,710 tok/s)** vs 19.2 s on one node; 128K **46.5-46.9 s (~2,800 tok/s)** vs 79.8 s.
 
-The resolver runs short requests entirely on rank 0, without a connection or
+The resolver runs short requests entirely on rank 0, without a seam or
 handoff. Otherwise it pipelines a legal prefix, restores full-model execution
 on rank 0, and consumes the suffix before generation. Plain prefixes require
 full tiles or a >=16-row multiple-of-eight tail. MTP also respects its actual
@@ -29,6 +30,18 @@ independent streams. Diagnostic files use an owned copy of authenticated staging
 bytes. Final-state wire v2 uses two pinned 16 MiB slots, a separate copy stream,
 CRC32C per piece and one completion ACK after all H2D installs. Both ranks must
 use this wire version. Memory overhead is 32 MiB pinned host per active handoff.
+
+## Pair startup boundary
+
+Every pair rank, with or without `STRIX_QWEN_PF_PIPE_DECODE`, resolves its route and
+checks the tile rule first. Then both ranks open the link and exchange one admission
+record (`pair_rank_startup` in `include/strix/pair/wire_mode.hpp`). The record holds the
+post-prefill protocol, the pipelined prefix (0 means solo), the prompt rows and a
+status. The status is ok or a refusal: route validation failure, unaligned prompt
+suffix, tiling refusal or startup error. A refusal or difference on either rank stops
+both ranks at this exchange with a named error. Only an agreed solo route lets rank 1
+exit. A missing peer fails at the transport connect deadline. The wire-mode exchange
+before the first pipe worker is unchanged.
 
 ## Fixed native tiles for pair qualification
 
@@ -150,6 +163,20 @@ measured-default-half`). Measured exact / FAST ms, 23 vs 23.5: 8K 3,320 / 3,051 
 of the attention sub-block, same units); only then does the cost model also offer half-layer
 cuts. The cut type and the half-layer balance are shared code (`strix/pair/pipe.hpp`,
 `strix/pair/balance.hpp`) for any engine whose layers have two residual sub-blocks.
+
+A costs file also prices the interleaved (v > 1) default map: the per-layer rows of the bucket,
+the head over one window and the measured frame hop (`fixed_ms`, `transfer_ms_per_row`) feed the
+shared `pair::stage_cost_from_layers`. The interleaved stage executor runs whole-layer stages and
+refuses a half cut (`stage maps run whole-layer cuts`, also for an explicit `STRIX_PAIR_STAGE_MAP`
+such as `0,6,12,19.5,26,33,40`), so the default map offers no half cut
+(`pair::stage_maps_run_half_cuts` is false and the line prints `half-cuts=off`). The half-layer
+search `pair::balance_map_wall_halves` is host-tested for the executor that will run them; with no
+legal half cut it returns exactly the whole-layer map. Before this, a costs file turned
+interleaving off. The `qwen-pair stage-map-balance=` line names `costs=measured-bucket|compiled`
+and `half-cuts=on|off`. Calibrate a model of another depth with
+`tools/qualification/qwen_pair_costs.py --layers N` (40 for Qwen4 35B-A3B). The map only
+reschedules windows, so every bit stays the same. The speed effect is a prediction until a pair receipt
+with the calibrated file exists.
 
 The seam pack (rank 0) and scatter (rank 1) moved each chunk's rows with 3 x 4,096 small
 device copies (~27 ms per chunk on each rank). They now use one strided copy per component

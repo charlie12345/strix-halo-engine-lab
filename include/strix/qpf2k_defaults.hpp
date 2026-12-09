@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/engine_profile.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/gsq_a8_groups.hpp"
 #include "strix/model_manifest.hpp"
 #include "strix/levers.hpp"
@@ -92,7 +93,7 @@ inline const char* long_context_item_suppression(const char* name, bool gsq = gs
     if (baseline) return "baseline";
     if (gsq) return "gsq";
     if (const char* d = ::strix::levers::raw("STRIX_QPF2K_DEFAULTS"); d && d[0] == '0') return "STRIX_QPF2K_DEFAULTS=0";
-    if (const char* v = std::getenv(name); v && v[0] == '0') return "explicit-off";
+    if (const char* v = strix::envcfg::lookup_unrecorded(name); v && v[0] == '0') return "explicit-off";
     return nullptr;
 }
 inline bool long_context_item_enabled(const char* name, bool gsq = gsq_model) noexcept {
@@ -111,11 +112,37 @@ inline const char* decode_fuse_suppression(Get get, bool base, bool gsq) noexcep
     return nullptr;
 }
 inline bool decode_fuse_enabled() noexcept {
-    const char* why = decode_fuse_suppression([](const char* name) { return std::getenv(name); }, baseline, gsq_model);
+    const char* why = decode_fuse_suppression([](const char* name) { return strix::envcfg::lookup_unrecorded(name); }, baseline, gsq_model);
     // All-on record: the first suppression of the process is reported once.
     if (why != nullptr) {
         static const bool noted = [why] {
             strix::profile::all_on::engaged("STRIX_QWEN_DECODE_FUSE", false, why, std::cerr);
+            return true;
+        }();
+        (void)noted;
+    }
+    return why == nullptr;
+}
+// GDN one-row decode step, F9 trait `wave` (src/ops/recur/gated_delta_lane_tree.hpp): the two key trees in registers
+// and a residue butterfly instead of the LDS halving tree and its 17 barriers; same pairs, grouping and rounding, so the
+// same state and core bits (EXACT schedule change). Code default ON: the same-build no-model device check
+// (scripts/bench/gdn/gdn_step_bench.hip, gfx1151, 32 value / 16 key heads) gave bitwise equal state and core over 8
+// chained steps and 30.94 -> 29.24 us per call over 30 DRAM-resident states (8 interleaved rounds, no overlap),
+// 12.49 -> 11.07 us cache-resident. STRIX_GDN_STEP_WAVE=0 keeps the block form; baseline and STRIX_QPF2K_DEFAULTS=0 too.
+inline constexpr bool kGdnStepWaveDefault = true;
+template<class Get>
+inline const char* gdn_step_wave_suppression(Get get, bool base, bool code_default = kGdnStepWaveDefault) noexcept {
+    if (base || (get("STRIX_BASELINE") && std::string_view(get("STRIX_BASELINE")) == "1")) return "baseline";
+    if (const char* v = get("STRIX_QPF2K_DEFAULTS"); v && v[0] == '0') return "STRIX_QPF2K_DEFAULTS=0";
+    if (const char* v = get("STRIX_GDN_STEP_WAVE"); v && !v[1] && (v[0] == '0' || v[0] == '1'))
+        return v[0] == '0' ? "explicit-off" : nullptr;
+    return code_default ? nullptr : "code-default-off";
+}
+inline bool gdn_step_wave_enabled() noexcept {
+    const char* why = gdn_step_wave_suppression([](const char* name) { return strix::envcfg::lookup_unrecorded(name); }, baseline);
+    if (why != nullptr && std::string_view(why) != "code-default-off") {
+        static const bool noted = [why] {
+            strix::profile::all_on::engaged("STRIX_GDN_STEP_WAVE", false, why, std::cerr);
             return true;
         }();
         (void)noted;

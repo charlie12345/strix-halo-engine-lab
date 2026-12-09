@@ -15,13 +15,16 @@
 #include "core/lowprec_hip/q8_wmma_operand.hpp"
 #include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/cohort_step_plan.hpp"
+#include "strix/serve/cohort_weight_reuse.hpp"
 #include "strix/spec/mtp/hip_mtp_prime_rows.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/lever.hpp"
 #include "strix/levers.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/profile/decline.hpp"
 #include <iostream>
 #include "strix/hip_qwen_dpp_reduce.hpp"
+#include "core/hip_q8_c1_gemv.hpp"
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
 #include "strix/prefill_identity.hpp"
 #include "hip_prefill_pool.hpp"
@@ -39,6 +42,7 @@
 #include "strix/lane_chain_hyper_output.hpp"
 #include "core/hc_geometry.hpp"
 #include "core/hc_prefill_down.hpp"
+#include "core/hc_recompute.hpp"
 #include "core/lowprec_hip/iu8_wmma.hpp"
 #include "core/hc_prefill_fold.hpp"
 #include "hip_hc_geometries.hpp"
@@ -1075,7 +1079,8 @@ __device__ __forceinline__ auto hc_q4_fragment(const void* weights, unsigned row
 // Diagnostic parallel projection: independent fixed reduction identity. Each
 // wave owns a disjoint HcSplit<G>::tile feature tile, and registers reuse its input across R
 // output rows. Existing ordered kernels and their production dispatch stay intact.
-template <unsigned R, typename Acc, bool Injection, bool Q6 = false, bool Q4 = false, class G = HcwGeometry>
+template <unsigned R, typename Acc, bool Injection, bool Q6 = false, bool Q4 = false, class G = HcwGeometry,
+          bool WideQ8 = false>
 __device__ __forceinline__ void splitk_hyper_lane_dots(
     const float* normalized, const void* weights, unsigned first, unsigned valid,
     unsigned tile, unsigned lane, Acc (&sums)[R]) {
@@ -1150,6 +1155,23 @@ __device__ __forceinline__ void splitk_hyper_lane_dots(
                     const auto fragment = hc_q4_fragment<G>(weights, first + r, tile, s, lane);
                     packed[r][s] = fragment.codes;
                     scales[r][s] = __half2float(__ushort_as_half(fragment.scale));
+                }
+            }
+        } else if constexpr (WideQ8) {
+            namespace c1 = core::q8_c1;
+            static_assert(G::width % c1::group_features == 0U);
+#pragma unroll
+            for (unsigned r = 0; r < R; ++r) if (r < valid) {
+                const auto* row = static_cast<const unsigned char*>(weights) +
+                    static_cast<std::uint64_t>(first + r) * G::width_blocks * c1::block_bytes;
+#pragma unroll
+                for (unsigned s = 0; s < Split::parts; ++s) {
+                    const unsigned feature = tile * Split::tile + s * Split::part + lane * Split::vector;
+                    const auto q = c1::load_codes<4U>(
+                        row + static_cast<std::uint64_t>(feature / c1::group_features) * c1::group_bytes,
+                        feature % c1::group_features);
+                    packed[r][s] = q.codes.lo;
+                    scales[r][s] = q.multiplier();
                 }
             }
         } else
@@ -1351,7 +1373,8 @@ __global__ __launch_bounds__(512) void deferred_hyper_projection_kernel(
 
 // InjectKind (trait): 0 = F32 injection, 8 = Q8_0 injection through the down role's Q8_0 lane form; the rows form
 // (rows_splitk_hyper_projection_kernel<.., G, InjectKind>) replays the same chains per row.
-template <unsigned R, typename Acc, bool Q6 = false, bool Q4 = false, class G = HcwGeometry, std::uint32_t InjectKind = 0U>
+template <unsigned R, typename Acc, bool Q6 = false, bool Q4 = false, class G = HcwGeometry,
+          std::uint32_t InjectKind = 0U, bool WideQ8 = false>
 __global__ __launch_bounds__(512) void splitk_hyper_projection_kernel(
     const float* __restrict__ normalized,const void* __restrict__ down,unsigned width,unsigned streams,
     unsigned rank,float* __restrict__ low,const void* __restrict__ inject,float* __restrict__ injection,unsigned low_blocks,
@@ -1367,8 +1390,8 @@ __global__ __launch_bounds__(512) void splitk_hyper_projection_kernel(
     const auto* input=normalized+static_cast<std::uint64_t>(blockIdx.y)*width;
     Acc sums[R];
     static_assert(InjectKind == 0U || InjectKind == 8U, "F32 or Q8_0 injection");
-    if(is_inject)splitk_hyper_lane_dots<R,Acc,InjectKind==0U,false,false,G>(input,inject,first,valid,tile,lane,sums);
-    else splitk_hyper_lane_dots<R,Acc,false,Q6,Q4,G>(input,down,first,valid,tile,lane,sums);
+    if(is_inject)splitk_hyper_lane_dots<R,Acc,InjectKind==0U,false,false,G,WideQ8>(input,inject,first,valid,tile,lane,sums);
+    else splitk_hyper_lane_dots<R,Acc,false,Q6,Q4,G,WideQ8>(input,down,first,valid,tile,lane,sums);
     if(lane==0U) {
 #pragma unroll
         for(unsigned r=0;r<R;++r)if(r<valid)red[tile][r]=sums[r];
@@ -1742,7 +1765,7 @@ __device__ __forceinline__ void lane_chain_q8_lane_ring(const float* normalized,
 template <unsigned OutputsPerWave,unsigned Prefetch,bool Q8Inject=false,bool LaneX=false,unsigned Ring=0U>
 __global__ __launch_bounds__(32) void lane_chain_hyper_projection_kernel(const float* normalized,const void* down,const void* inject_weights,
     unsigned width,unsigned streams,unsigned rank,float* low,float* injection,unsigned low_blocks){
-    static_assert(OutputsPerWave==8 || OutputsPerWave==16 || OutputsPerWave==32);
+    static_assert(OutputsPerWave==4 || OutputsPerWave==8 || OutputsPerWave==16 || OutputsPerWave==32);
     static_assert(Prefetch==1 || Prefetch==2); // P4 needs 272 packed dwords alone.
     static_assert(!LaneX || Q8Inject, "the lane-x form is the all-Q8_0 binding");
     const unsigned lane=threadIdx.x,row=blockIdx.y;
@@ -1907,17 +1930,25 @@ __global__ void q8_batched_hyper_output_kernel(
 // before their stores, all unconditionally: an offset past the tile is clamped to its last 16 bytes, so it
 // re-reads and re-writes the same data (a guarded store would let the compiler sink its load behind the branch).
 // Same bytes, same LDS image.
-template<unsigned Depth=8U>
+template<unsigned Depth=8U, bool TightQ8=false>
 __device__ __forceinline__ void stage_tile16(unsigned char* __restrict__ stage,const unsigned char* __restrict__ source,std::uint64_t bytes,unsigned lane){
-    for(std::uint64_t base=static_cast<std::uint64_t>(lane)*16U;base<bytes;base+=512ULL*Depth){
+    using Tight = core::q8_c1::HcUpStage;
+    static_assert(!TightQ8 || Depth == Tight::depth);
+    const auto full_bytes = TightQ8 ? Tight::offset(0U, Tight::words - 1U) : bytes;
+    for(std::uint64_t base=static_cast<std::uint64_t>(lane)*16U;base<full_bytes;base+=512ULL*Depth){
         uint4 v[Depth];
 #pragma unroll
         for(unsigned d=0;d<Depth;++d)
-            v[d]=*reinterpret_cast<const uint4*>(source+std::min<std::uint64_t>(base+512ULL*d,bytes-16U));
+            v[d]=*reinterpret_cast<const uint4*>(source+(TightQ8 ? base+512ULL*d : std::min<std::uint64_t>(base+512ULL*d,bytes-16U)));
         // Keep the scheduler from interleaving each store right behind its load (it reuses one register quad).
         __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
-        for(unsigned d=0;d<Depth;++d) *reinterpret_cast<uint4*>(stage+std::min<std::uint64_t>(base+512ULL*d,bytes-16U))=v[d];
+        for(unsigned d=0;d<Depth;++d)
+            *reinterpret_cast<uint4*>(stage+(TightQ8 ? base+512ULL*d : std::min<std::uint64_t>(base+512ULL*d,bytes-16U)))=v[d];
+    }
+    if constexpr (TightQ8) {
+        const auto tail = Tight::offset(lane, Tight::words - 1U);
+        *reinterpret_cast<uint4*>(stage + tail) = *reinterpret_cast<const uint4*>(source + tail);
     }
 }
 
@@ -1928,16 +1959,19 @@ template <bool Q6>
 __device__ __forceinline__ float lane_chain_scale(const unsigned char* row, std::uint32_t rank, std::uint32_t block);
 template <bool Q6>
 __device__ __forceinline__ std::uint64_t lane_chain_codes(const unsigned char* row, std::uint32_t rank, std::uint32_t block, std::uint32_t g);
-template <typename Storage, bool Q6 = false>
+// Features (core::hc::LaneChainOutputCta): output features per stream per CTA; 32 = one stream per wave (incumbent),
+// 16 = two streams per wave and half the LDS per CTA. Lane L keeps row L of its wave's tile, so the chain is unchanged.
+template <typename Storage, bool Q6 = false, bool TightQ8 = false, std::uint32_t Features = 32U>
 __global__ void lane_chain_hyper_output_kernel(const float* normalized,const float* low,const void* up,
     std::uint32_t hidden,std::uint32_t streams,std::uint32_t rank,Storage* output,float* router_copy,const std::uint32_t* halt, bool loads_ahead){
     if(mtp_stage_halted(halt))return;
     extern __shared__ __align__(16) unsigned char staging[];
-    const auto lane=threadIdx.x&31U,stream=threadIdx.x/32U;
-    const std::uint64_t row=blockIdx.y,first=static_cast<std::uint64_t>(blockIdx.x)*32U;
+    using Cta=::strix::core::hc::LaneChainOutputCta<Features>;
+    const auto lane=threadIdx.x&31U,wave=threadIdx.x/32U;
+    const auto stream=Cta::stream(wave,lane),own_feature=Cta::feature(lane);
+    const std::uint64_t row=blockIdx.y,first=static_cast<std::uint64_t>(blockIdx.x)*Features;
     const std::uint64_t tile_bytes=::strix::core::hc::LaneChainTile<Q6>::tile_bytes(rank),row_bytes=::strix::core::hc::LaneChainTile<Q6>::row_bytes(rank);
-    auto* stage=staging+stream*tile_bytes;
-    const auto* source=static_cast<const unsigned char*>(up)+(static_cast<std::uint64_t>(stream)*hidden+first)*row_bytes;
+    auto* stage=staging+wave*tile_bytes;
     // Inputs ahead (rank <= 32 * kLaneOutputLowRegs, block-uniform; Qwen4 rank 256): the chain read low[] per 32-code
     // block through scalar loads waited one at a time (two s_load_b512 + lgkmcnt(0) per block) and stream 0 read the
     // four streams' normalized values after the last barrier, one global load per stream. Here each lane loads
@@ -1953,9 +1987,23 @@ __global__ void lane_chain_hyper_output_kernel(const float* normalized,const flo
 #pragma unroll
         for(std::uint32_t b=0;b<kLaneOutputLowRegs;++b)
             low_reg[b]=32U*b<rank?low[row*rank+LowRegs::loaded(lane,b)]:0.0F;
-        own_normalized=normalized[row*static_cast<std::uint64_t>(hidden)*streams+static_cast<std::uint64_t>(stream)*hidden+first+lane];
+        own_normalized=normalized[row*static_cast<std::uint64_t>(hidden)*streams+static_cast<std::uint64_t>(stream)*hidden+first+own_feature];
     }
-    stage_tile16(stage,source,tile_bytes,lane);
+    if constexpr (Features == 32U) {
+        const auto* source=static_cast<const unsigned char*>(up)+(static_cast<std::uint64_t>(stream)*hidden+first)*row_bytes;
+        stage_tile16<8U, TightQ8>(stage,source,tile_bytes,lane);
+    } else {
+        // The wave's streams' Features-row slices, back to back: row L of the tile is lane L's row. Depth 9 covers a
+        // Qwen4 rank-256 Q8_0 slice (4,352 bytes) in one load round.
+        const std::uint64_t slice=Cta::template stream_bytes<Q6>(rank);
+#pragma unroll
+        for(std::uint32_t j=0;j<Cta::streams_per_wave;++j){
+            const auto* source=static_cast<const unsigned char*>(up)+
+                (static_cast<std::uint64_t>(wave*Cta::streams_per_wave+j)*hidden+first)*row_bytes;
+            stage_tile16<9U>(stage+j*slice,source,slice,lane);
+        }
+    }
+    static_assert((!Q6 || !TightQ8) && (Features == 32U || !TightQ8));
     __syncthreads();
     float gate=0.0F;
     if(ahead){
@@ -1989,19 +2037,20 @@ __global__ void lane_chain_hyper_output_kernel(const float* normalized,const flo
         ::strix::core::hc::lane_chain_q8_block<false,1U>(weight,[&](std::uint32_t,std::uint32_t k) STRIX_HC_LANE_ACCESSOR {return low[row*rank+static_cast<std::uint64_t>(block)*32U+k];},
             [&](std::uint32_t) STRIX_HC_LANE_ACCESSOR ->float&{return gate;});
     }
-    auto* sig=reinterpret_cast<float*>(staging+static_cast<std::uint64_t>(streams)*tile_bytes);
-    sig[stream*32U+lane]=sigmoid(gate);
+    auto* sig=reinterpret_cast<float*>(staging+static_cast<std::uint64_t>(Cta::waves(streams))*tile_bytes);
+    sig[stream*Features+own_feature]=sigmoid(gate);
     if (ahead) {
         __syncthreads();  // Finish all weight reads before reusing the staged tile.
         reinterpret_cast<float*>(stage)[lane] = own_normalized;
     }
     __syncthreads();
-    if(stream==0U){
-        float mixed=0.0F;const auto feature=first+lane;
+    if(wave==0U && lane<Features){
+        float mixed=0.0F;const auto feature=first+own_feature;
         for(std::uint32_t t=0;t<streams;++t){
-            const float value=ahead?reinterpret_cast<const float*>(staging+static_cast<std::uint64_t>(t)*tile_bytes)[lane]:
+            const float value=ahead?reinterpret_cast<const float*>(staging+static_cast<std::uint64_t>(t/Cta::streams_per_wave)*tile_bytes)[
+                    (t%Cta::streams_per_wave)*Features+own_feature]:
                 normalized[row*static_cast<std::uint64_t>(hidden)*streams+static_cast<std::uint64_t>(t)*hidden+feature];
-            mixed+=value*sig[t*32U+lane];
+            mixed+=value*sig[t*Features+own_feature];
         }
         store_activation(&output[row*hidden+feature],mixed/static_cast<float>(streams));
         if(router_copy)router_copy[row*hidden+feature]=mixed/static_cast<float>(streams);
@@ -2265,9 +2314,15 @@ __global__ __launch_bounds__(kThreads * kInjectNormStreams) void rows_inject_hyp
     }
 }
 
-// Wave w lanes 0..7 own row w and lanes 8..15 row w+4 (output lane%8): each row's
-// ascending v8 chain runs on its own SIMD, reading one broadcast value row.
+template <class Rows> constexpr unsigned hyper_staged_rows =
+    std::is_same_v<Rows, HyperCohortRows> ? kStagedThreads / kStagedOutputs : kWindowRows;
+
+// Wave w lanes 0..7 own row w and lanes 8..15 row w+4 (output lane%8). The
+// 16-row launch also uses lanes 16..31 for w+8 and w+12, with the same per-row chain.
+template <class Rows>
 __device__ __forceinline__ std::uint32_t rows_chain_row(std::uint32_t lane) {
+    if constexpr (std::is_same_v<Rows, HyperCohortRows>)
+        return lane / 32U + ((lane % 32U) / kStagedOutputs) * (kStagedThreads / 32U);
     return lane / 32U + ((lane % 32U) < kStagedOutputs ? 0U : (lane % 32U) < 2U * kStagedOutputs ? 4U : kWindowRows);
 }
 template <std::uint32_t Kind, bool Injection, bool Full, class Rows>
@@ -2278,7 +2333,7 @@ __device__ void rows_typed_batched_projection_role(const Rows& rows, std::uint32
     const auto first_output = role_block * kStagedOutputs;
     const auto rows_left = outputs - first_output;
     const auto valid = rows_left < kStagedOutputs ? rows_left : kStagedOutputs;
-    const auto row = rows_chain_row(lane), local_output = lane % kStagedOutputs;
+    const auto row = rows_chain_row<Rows>(lane), local_output = lane % kStagedOutputs;
     const auto chain = first_output + local_output;
     const bool active = row < count && chain < outputs;
     float sum = 0.0F;
@@ -2292,11 +2347,12 @@ __device__ void rows_typed_batched_projection_role(const Rows& rows, std::uint32
                 const auto source = (Full || local < valid) ? local : valid - 1U;
                 prefetched[local] = typed_projection_weight<Kind>(weights, width, first_output + source, tile + lane);
             }
-            float staged[kWindowRows];
+            float staged[hyper_staged_rows<Rows>];
 #pragma unroll
-            for (std::uint32_t r = 0; r < kWindowRows; ++r) if (r < count) staged[r] = tiled(rows.normalized[r], rows.tile_normalized, rows)[tile + lane];
+            for (std::uint32_t r = 0; r < hyper_staged_rows<Rows>; ++r)
+                if (r < count) staged[r] = tiled(rows.normalized[r], rows.tile_normalized, rows)[tile + lane];
 #pragma unroll
-            for (std::uint32_t r = 0; r < kWindowRows; ++r) if (r < count) values[r][lane] = staged[r];
+            for (std::uint32_t r = 0; r < hyper_staged_rows<Rows>; ++r) if (r < count) values[r][lane] = staged[r];
 #pragma unroll
             for (std::uint32_t local = 0; local < kStagedOutputs; ++local)
                 coefficients[(Full || local < valid) ? local : valid - 1U][lane] = prefetched[local];
@@ -2323,16 +2379,108 @@ __device__ void rows_typed_batched_projection_role(const Rows& rows, std::uint32
 template <unsigned R>
 __device__ __forceinline__ void rows_lane_chain_projection_body(const HyperRows& rows, const void* down,
     const void* inject, unsigned width, unsigned streams, unsigned rank, unsigned low_blocks);
+
+// Tile trait (LaneRows == kHcRowsTile): the down role of the staged tile form above for prompt rows whose
+// views are uniform (row R of the launch at rows.normalized[0] + R * row_stride, low likewise; count = all rows).
+// Every chain is the staged form's chain: sum = 0, then sum += value * coefficient over features in ascending order
+// (coefficient = the typed_projection_weight<8> Q8_0 value), then the same scale and sigmoid tail; only the thread that
+// carries a chain changes. A block owns 64 rows x 128 outputs, each thread 8 rows x 8 outputs (64 chains), staging a
+// 32-feature slab (one Q8_0 block per output) of activations and decoded coefficients in LDS, so each LDS operand
+// feeds 8 FMAs (the staged form: 1) and each staged value 64 or 128 chains (the staged form: 8). The injection role
+// keeps the staged form (a separate launch with lowrank_blocks = 0).
+constexpr unsigned kHcRowsTile = 0xFFFFU;
+constexpr std::uint32_t kHcTileRows = 64U, kHcTileOutputs = 128U, kHcTileSlab = 32U, kHcTileThreads = 128U;
+__device__ __forceinline__ void rows_tiled_typed_projection_role(const HyperTileRows& rows, std::uint32_t row_count,
+    const void* down, std::uint32_t width, std::uint32_t streams, std::uint32_t lowrank) {
+    static_assert(kHcTileThreads == (kHcTileRows / 8U) * (kHcTileOutputs / 8U) && kHcTileOutputs == kHcTileThreads &&
+        kHcTileSlab == 32U, "one Q8_0 block per output and slab; 8 x 8 chains per thread");
+    __shared__ float4 tile_lds[kHcTileSlab * (kHcTileRows + kHcTileOutputs) / 4U];
+    auto* as = reinterpret_cast<float*>(tile_lds);                   // [feature][row]
+    auto* ws = as + kHcTileSlab * kHcTileRows;                        // [feature][output]
+    const auto tid = static_cast<std::uint32_t>(threadIdx.x);
+    const auto tx = tid % (kHcTileOutputs / 8U), ty = tid / (kHcTileOutputs / 8U);
+    const auto first_output = static_cast<std::uint32_t>(blockIdx.x) * kHcTileOutputs;
+    const auto first_row = static_cast<std::uint32_t>(blockIdx.y) * kHcTileRows;
+    const std::uint64_t pitch = rows.tile_normalized / (kWindowRows * sizeof(float));   // floats between rows
+    // Staging: activation row first_row + tid % 64 (clamped to the last row), features [16 (tid / 64), +16) of the slab;
+    // coefficients of output first_output + tid (its Q8_0 block of the slab).
+    const auto stage_row = first_row + tid % kHcTileRows;
+    const float* arow = rows.normalized[0] + (stage_row < row_count ? stage_row : row_count - 1U) * pitch +
+        (tid / kHcTileRows) * 16U;
+    const auto* wrow = static_cast<const Q8Block*>(down) + static_cast<std::uint64_t>(first_output + tid) * (width / 32U);
+    float sum[8][8];
+#pragma unroll
+    for (std::uint32_t i = 0; i < 8U; ++i)
+#pragma unroll
+        for (std::uint32_t k = 0; k < 8U; ++k) sum[i][k] = 0.0F;
+    for (std::uint32_t tile = 0; tile < width; tile += kHcTileSlab) {
+        __syncthreads();   // the previous slab's reads are done
+#pragma unroll
+        for (std::uint32_t q = 0; q < 4U; ++q) {
+            const float4 v = *reinterpret_cast<const float4*>(arow + tile + 4U * q);
+            const auto f = (tid / kHcTileRows) * 16U + 4U * q, r = tid % kHcTileRows;
+            as[(f + 0U) * kHcTileRows + r] = v.x;
+            as[(f + 1U) * kHcTileRows + r] = v.y;
+            as[(f + 2U) * kHcTileRows + r] = v.z;
+            as[(f + 3U) * kHcTileRows + r] = v.w;
+        }
+        {
+            const Q8Block& block = wrow[tile / 32U];
+            const float scale = __half2float(block.scale);
+#pragma unroll
+            for (std::uint32_t j = 0; j < 16U; ++j) {
+                std::uint16_t pair;   // codes 2 j, 2 j + 1 (little endian; the block is 2-byte aligned)
+                __builtin_memcpy(&pair, block.values + 2U * j, sizeof(pair));
+                ws[(2U * j) * kHcTileOutputs + tid] = scale * static_cast<float>(static_cast<std::int8_t>(pair & 0xFFU));
+                ws[(2U * j + 1U) * kHcTileOutputs + tid] = scale * static_cast<float>(static_cast<std::int8_t>(pair >> 8U));
+            }
+        }
+        __syncthreads();
+#pragma unroll 4
+        for (std::uint32_t f = 0; f < kHcTileSlab; ++f) {
+            const float4 a0 = *reinterpret_cast<const float4*>(as + f * kHcTileRows + 8U * ty);
+            const float4 a1 = *reinterpret_cast<const float4*>(as + f * kHcTileRows + 8U * ty + 4U);
+            const float4 w0 = *reinterpret_cast<const float4*>(ws + f * kHcTileOutputs + 8U * tx);
+            const float4 w1 = *reinterpret_cast<const float4*>(ws + f * kHcTileOutputs + 8U * tx + 4U);
+            const float a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+            const float w[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+#pragma unroll
+            for (std::uint32_t i = 0; i < 8U; ++i)
+#pragma unroll
+                for (std::uint32_t k = 0; k < 8U; ++k) sum[i][k] += a[i] * w[k];
+        }
+    }
+#pragma unroll
+    for (std::uint32_t i = 0; i < 8U; ++i) {
+        const auto row = first_row + 8U * ty + i;
+        if (row >= row_count) break;
+        float* low = rows.low[0] + row * pitch;
+#pragma unroll
+        for (std::uint32_t k = 0; k < 8U; ++k) {
+            const auto chain = first_output + 8U * tx + k;
+            if (chain < lowrank) {
+                const float scaled = sum[i][k] / static_cast<float>(streams);
+                low[chain] = scaled * sigmoid(scaled);
+            }
+        }
+    }
+}
+
 template <class Rows = HyperRows, std::uint32_t InjectKind = 0U, unsigned LaneRows = 0U>
-__global__ __launch_bounds__(LaneRows == 0U ? 1024 : 32) void rows_batched_typed_hyper_projection_kernel(Rows rows,
+__global__ __launch_bounds__(LaneRows == 0U ? 1024 : LaneRows == kHcRowsTile ? kHcTileThreads : 32) void
+    rows_batched_typed_hyper_projection_kernel(Rows rows,
     std::uint32_t count, const void* down, std::uint32_t width, std::uint32_t streams, std::uint32_t lowrank,
     const void* inject, std::uint32_t lowrank_blocks) {
-    if constexpr (LaneRows != 0U) {
+    if constexpr (LaneRows == kHcRowsTile) {
+        static_assert(std::is_same_v<Rows, HyperTileRows>);
+        (void)inject; (void)lowrank_blocks;
+        rows_tiled_typed_projection_role(rows, count, down, width, streams, lowrank);
+    } else if constexpr (LaneRows != 0U) {
         static_assert(std::is_same_v<Rows, HyperRows> && InjectKind == 8U);
         (void)count;
         rows_lane_chain_projection_body<LaneRows>(rows, down, inject, width, streams, lowrank, lowrank_blocks);
     } else {
-    __shared__ float values[kWindowRows][kStagedPitch];
+    __shared__ float values[hyper_staged_rows<Rows>][kStagedPitch];
     __shared__ float coefficients[kStagedOutputs][kStagedPitch];
     if (blockIdx.x < lowrank_blocks) {
         if (lowrank - blockIdx.x * kStagedOutputs >= kStagedOutputs)
@@ -2658,7 +2806,7 @@ __device__ void rows_q8_batched_hyper_output_role(const Rows& rows, std::uint32_
     float (*values)[kStagedPitch], float (*coefficients)[kStagedPitch]) {
     const auto lane = threadIdx.x;
     const auto first_feature = blockIdx.x * kStagedOutputs;
-    const auto row = rows_chain_row(lane), local_feature = lane % kStagedOutputs;
+    const auto row = rows_chain_row<Rows>(lane), local_feature = lane % kStagedOutputs;
     const auto feature = first_feature + local_feature;
     const bool active = row < count && feature < hidden;
     const auto rows_left = hidden - first_feature;
@@ -2677,11 +2825,12 @@ __device__ void rows_q8_batched_hyper_output_role(const Rows& rows, std::uint32_
                     prefetched[local] = typed_projection_weight<8U>(up, lowrank,
                         stream * hidden + first_feature + source, tile + lane);
                 }
-                float staged[kWindowRows];
+                float staged[hyper_staged_rows<Rows>];
 #pragma unroll
-                for (std::uint32_t r = 0; r < kWindowRows; ++r) if (r < count) staged[r] = tiled(rows.low[r], rows.tile_normalized, rows)[tile + lane];
+                for (std::uint32_t r = 0; r < hyper_staged_rows<Rows>; ++r)
+                    if (r < count) staged[r] = tiled(rows.low[r], rows.tile_normalized, rows)[tile + lane];
 #pragma unroll
-                for (std::uint32_t r = 0; r < kWindowRows; ++r) if (r < count) values[r][lane] = staged[r];
+                for (std::uint32_t r = 0; r < hyper_staged_rows<Rows>; ++r) if (r < count) values[r][lane] = staged[r];
 #pragma unroll
                 for (std::uint32_t local = 0; local < kStagedOutputs; ++local)
                     coefficients[(Full || local < valid) ? local : valid - 1U][lane] = prefetched[local];
@@ -2703,7 +2852,7 @@ __device__ void rows_q8_batched_hyper_output_role(const Rows& rows, std::uint32_
 template <typename Storage, class Rows = HyperRows>
 __global__ void rows_q8_batched_hyper_output_kernel(Rows rows, std::uint32_t count, const void* up,
     std::uint32_t hidden, std::uint32_t streams, std::uint32_t lowrank) {
-    __shared__ float values[kWindowRows][kStagedPitch];
+    __shared__ float values[hyper_staged_rows<Rows>][kStagedPitch];
     __shared__ float coefficients[kStagedOutputs][kStagedPitch];
     if (hidden - blockIdx.x * kStagedOutputs >= kStagedOutputs)
         rows_q8_batched_hyper_output_role<Storage, true>(rows, count, up, hidden, streams, lowrank, values, coefficients);
@@ -4447,6 +4596,27 @@ void launch_typed(
                                     return;
                                 }
                             }
+                            if constexpr (std::is_same_v<Acc, float>) {
+                                namespace c1 = core::q8_c1;
+                                // Keep the admitted FP32 split-K identity: only the load and
+                                // number of independent output chains per CTA change.
+                                if (context.logical_rows == 1U && !q4 && !q6 && c1::hc_splitk_enabled() &&
+                                    c1::wide_rows(width, down_runtime.address) &&
+                                    (!q8_injection || c1::wide_rows(width, inject_runtime->address))) {
+                                    constexpr auto r = c1::hc_split_rows;
+                                    const auto low_groups = c1::blocks_for(config.lowrank, r);
+                                    const auto groups = low_groups + (injection_output ? c1::blocks_for(config.hc_count, r) : 0U);
+                                    const auto enqueue = [&]<unsigned InjectKind>() {
+                                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(splitk_hyper_projection_kernel<r,float,false,false,G,InjectKind,true>),
+                                            dim3(groups), dim3(512U), 0, hip_execution_stream(), normalized, original,
+                                            static_cast<unsigned>(width), config.hc_count, config.lowrank, low,
+                                            inject_weights, injection_rows, low_groups, nullptr);
+                                    };
+                                    if (q8_injection) enqueue.template operator()<8U>();
+                                    else enqueue.template operator()<0U>();
+                                    return;
+                                }
+                            }
                             if (q8_injection) {
                                 if constexpr (std::is_same_v<Acc, float>)
                                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(splitk_hyper_projection_kernel<outputs,float,false,false,G,8U>),
@@ -4506,17 +4676,38 @@ void launch_typed(
                         const dim3 grid(low_waves + inject_waves, context.logical_rows);
                         const auto* inject_weights = inject_runtime ? reinterpret_cast<const void*>(inject_runtime->address) : nullptr;
                         auto* injection = injection_output ? reinterpret_cast<float*>(injection_output->address) : nullptr;
-                        // STRIX_HC_LANE_RING ("1" = on; unset = the LaneX form): the same chain with the wave's
+                        // STRIX_HC_LANE_RING (default on; "0" = the LaneX form): the same chain with the wave's
                         // weight rows loaded RingGeo::depth groups ahead through LDS (lane_chain_q8_lane_ring; whole
-                        // ring turns). Default off until the depth-2 form is measured (the depth-4 form's 34 KB loop
-                        // overflowed the instruction cache: plain EXACT decode +3.5 %, allin56 g29 ticket).
+                        // ring turns). The depth-2 form is bitwise the LaneX chain and measured faster in plain EXACT
+                        // decode (strict ABBA x2, logits identical); the depth-4 form had overflowed the instruction
+                        // cache (+3.5 %), so depth stays at 2 (hc_geometry.hpp).
                         using RingGeo = ::strix::core::hc::LaneChainRing<chains, 32U>;
-                        static const bool ring = strix::envcfg::flag("STRIX_HC_LANE_RING", false);
+                        static const bool ring = strix::envcfg::flag("STRIX_HC_LANE_RING", true);
+                        namespace c1 = core::q8_c1;
+                        const auto* down = reinterpret_cast<const void*>(down_runtime.address);
                         if (ring && q8_injection && reinterpret_cast<std::uintptr_t>(normalized) % 16U == 0U && RingGeo::admits(width))
                             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_projection_kernel<chains, 2U, true, true, RingGeo::depth>),
                                 grid, dim3(32U), 0, hip_execution_stream(), normalized,
                                 reinterpret_cast<const void*>(down_runtime.address), inject_weights,
                                 static_cast<unsigned>(width), config.hc_count, config.lowrank, low, injection, low_waves);
+                        else if (context.logical_rows == 1U && c1::hc_ordered_enabled() &&
+                                 c1::wide_rows(width, down_runtime.address) &&
+                                 (!q8_injection || c1::wide_rows(width, inject_runtime->address))) {
+                            constexpr unsigned r = c1::hc_ordered_rows;
+                            const auto low_groups = c1::blocks_for(config.lowrank, r);
+                            const auto groups = low_groups + (injection ? c1::blocks_for(config.hc_count, r) : 0U);
+                            const auto enqueue = [&]<bool Q8Inject, bool LaneX>() {
+                                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_projection_kernel<r,2U,Q8Inject,LaneX>),
+                                    dim3(groups), dim3(32U), 0, hip_execution_stream(), normalized, down, inject_weights,
+                                    static_cast<unsigned>(width), config.hc_count, config.lowrank, low, injection, low_groups);
+                            };
+                            if (q8_injection && reinterpret_cast<std::uintptr_t>(normalized) % 16U == 0U)
+                                enqueue.template operator()<true, true>();
+                            else if (q8_injection)
+                                enqueue.template operator()<true, false>();
+                            else
+                                enqueue.template operator()<false, false>();
+                        }
                         else if (q8_injection && reinterpret_cast<std::uintptr_t>(normalized) % 16U == 0U)
                             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_projection_kernel<chains, 2U, true, true>),
                                 grid, dim3(32U), 0, hip_execution_stream(), normalized,
@@ -4584,17 +4775,42 @@ void launch_typed(
                 }else if(config.lane_chain_output){
                     // The registered Q6P32 copy of the up tensor replaces it (same bits).
                     const auto* q6_up=q6p::find(reinterpret_cast<const void*>(up_runtime.address));
-                    if(q6_up && q6_up->kind==q6p::Kind::q6p32 && q6_up->cols==config.lowrank &&
-                       q6_up->rows==config.hidden_size*config.hc_count)
+                    const bool q6_copy=q6_up && q6_up->kind==q6p::Kind::q6p32 && q6_up->cols==config.lowrank &&
+                       q6_up->rows==config.hidden_size*config.hc_count;
+                    // STRIX_HC_OUTPUT_CTA16 ("0" = the 32-feature CTA): 16 features per stream per CTA, two streams per
+                    // wave (core::hc::LaneChainOutputCta<16>): half the LDS per CTA, twice the CTAs, the same chain,
+                    // gate and mix order per output (same bits).
+                    using Cta16=::strix::core::hc::LaneChainOutputCta<16U>;
+                    static const bool cta16_enabled=strix::envcfg::flag("STRIX_HC_OUTPUT_CTA16", true);
+                    const bool cta16=cta16_enabled && Cta16::admits(config.hidden_size,config.hc_count);
+                    const void* up_bytes=q6_copy?reinterpret_cast<const void*>(q6_up->base):reinterpret_cast<const void*>(up_runtime.address);
+                    if(cta16){
+                    const auto lds16=static_cast<std::size_t>(Cta16::lds_bytes(config.hc_count,config.lowrank));
+                    if(q6_copy)
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<Storage,true,false,16U>),
+                        dim3(config.hidden_size/16U,context.logical_rows),dim3(32U*Cta16::waves(config.hc_count)),lds16,hip_execution_stream(),
+                        normalized,low,up_bytes,config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output.address),router_copy, nullptr, hc_loads_ahead_enabled());
+                    else
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<Storage,false,false,16U>),
+                        dim3(config.hidden_size/16U,context.logical_rows),dim3(32U*Cta16::waves(config.hc_count)),lds16,hip_execution_stream(),
+                        normalized,low,up_bytes,config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output.address),router_copy, nullptr, hc_loads_ahead_enabled());
+                    }else if(q6_copy)
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<Storage,true>),
                         dim3(config.hidden_size/32U,context.logical_rows),dim3(32U*config.hc_count),
                         static_cast<std::size_t>(lane_chain_hyper_output_lds(config.hc_count,config.lowrank)),hip_execution_stream(),
-                        normalized,low,reinterpret_cast<const void*>(q6_up->base),config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output.address),router_copy, nullptr, hc_loads_ahead_enabled());
+                        normalized,low,up_bytes,config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output.address),router_copy, nullptr, hc_loads_ahead_enabled());
+                    else if (context.logical_rows == 1U && core::q8_c1::hc_up_enabled() &&
+                             config.lowrank == core::q8_c1::HcUpStage::rank &&
+                             core::q8_c1::wide_rows(config.lowrank, up_runtime.address))
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<Storage,false,true,32U>),
+                        dim3(config.hidden_size/32U),dim3(32U*config.hc_count),
+                        static_cast<std::size_t>(lane_chain_hyper_output_lds(config.hc_count,config.lowrank)),hip_execution_stream(),
+                        normalized,low,reinterpret_cast<const void*>(up_runtime.address),config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output.address),router_copy, nullptr, hc_loads_ahead_enabled());
                     else
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<Storage>),
                         dim3(config.hidden_size/32U,context.logical_rows),dim3(32U*config.hc_count),
                         static_cast<std::size_t>(lane_chain_hyper_output_lds(config.hc_count,config.lowrank)),hip_execution_stream(),
-                        normalized,low,reinterpret_cast<const void*>(up_runtime.address),config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output.address),router_copy, nullptr, hc_loads_ahead_enabled());
+                        normalized,low,up_bytes,config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output.address),router_copy, nullptr, hc_loads_ahead_enabled());
                 }else if (config.prefetch_q8_output) {
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_batched_hyper_output_kernel<Storage>),
                         dim3((config.hidden_size + kStagedOutputs - 1U) / kStagedOutputs, context.logical_rows),
@@ -5501,6 +5717,33 @@ bool persistent_hyper_rows_eligible(const PreparedHyperRows& prepared, const Hip
 // Q8_0 down tensor of a 256-multiple width, up to 6 rows (gfx1151 ISA: R <= 6 VGPR <= 235, scratch 0; R = 7, 8 spill).
 // Anything else keeps the staged tile form.
 constexpr std::uint32_t kLaneChainWindowRows = 6U;
+// Tile trait of the staged projection's down role (rows_tiled_typed_projection_role): prompt tiles
+// (HyperTileRows, full 8-row tiles) whose normalized and low views are one uniform row pitch (row R of tile z at
+// view[0] + (8 z + R) * pitch, 16-byte aligned), rank a multiple of 128 and width of 32. Same chains, same bits.
+// STRIX_HC_ROWS_TILE=0 keeps the staged form for both roles.
+inline constexpr strix::lever::Decl hc_rows_tile_lever{
+    .name = "hc_rows_tile", .env = "STRIX_HC_ROWS_TILE", .exactness = strix::lever::Exactness::bitwise,
+    .default_on = true, .source = "HC typed projection down role, 8 x 8 chains per thread, staged-form chains"};
+template <class Rows>
+bool rows_tiled_projection_eligible(const Rows& rows, std::uint32_t count, std::uint32_t tiles,
+    const HipHyperMixLauncherConfig& config, std::uint32_t width) {
+    if constexpr (!std::is_same_v<Rows, HyperTileRows>) {
+        (void)rows; (void)count; (void)tiles; (void)config; (void)width;
+        return false;
+    } else {
+        static const bool on = strix::lever::select(hc_rows_tile_lever, {}).on;
+        if (!on || count != kWindowRows || tiles == 0U || config.lowrank == 0U || config.lowrank % kHcTileOutputs != 0U ||
+            width == 0U || width % kHcTileSlab != 0U || rows.tile_normalized % (kWindowRows * 16U) != 0U)
+            return false;
+        const auto at = [](const void* pointer) { return reinterpret_cast<std::uintptr_t>(pointer); };
+        const auto pitch = rows.tile_normalized / kWindowRows;
+        if (!rows.normalized[0] || !rows.low[0] || at(rows.normalized[0]) % 16U != 0U) return false;
+        for (std::uint32_t r = 0; r < kWindowRows; ++r)
+            if (at(rows.normalized[r]) != at(rows.normalized[0]) + r * pitch || at(rows.low[r]) != at(rows.low[0]) + r * pitch)
+                return false;
+        return true;
+    }
+}
 template <class Rows>
 bool rows_lane_chain_projection_eligible(const Rows& rows, std::uint32_t count, std::uint32_t tiles,
     const HipHyperMixLauncherConfig& config, const PreparedHyperMix& p, std::uint32_t width) {
@@ -5579,12 +5822,13 @@ void launch_hyper_rows(const PreparedHyperRows& prepared, const Rows& rows, cons
             if (fused_per_block == 2U) launch.template operator()<2U>(); else launch.template operator()<4U>();
         } else if (config.splitk_projection) {
             // Outputs per block only regroups independent output chains (bit-identical);
-            // STRIX_HC_ROWS_SPLITK_OUTPUTS=1|2|4|8 trades blocks in flight against input re-reads (2 measured best).
-            static const unsigned per_block = [] {
-                const char* v = ::strix::levers::raw("STRIX_HC_ROWS_SPLITK_OUTPUTS");
-                const unsigned n = v ? static_cast<unsigned>(std::atoi(v)) : 2U;
-                return n == 1U || n == 4U || n == 8U ? n : 2U;
-            }();
+            // STRIX_HC_ROWS_SPLITK_OUTPUTS=1|2|4|8 trades blocks in flight against input re-reads. Default
+            // (core::hc::splitk_outputs_per_block): 4 from 16 rows, else 2 (measured best up to 8 rows);
+            // STRIX_HC_ROWS_SPLITK_OUTPUTS=2 restores 2 everywhere, in-process A/B STRIX_COHORT_AB_OFF=hcsplitk4.
+            static const char* const per_block_env = ::strix::levers::raw("STRIX_HC_ROWS_SPLITK_OUTPUTS");
+            static const long per_block_value = per_block_env ? std::atol(per_block_env) : 0L;
+            const unsigned per_block = ::strix::core::hc::splitk_outputs_per_block(count, per_block_env != nullptr,
+                per_block_value, !known_window_cohort_feature_off("hcsplitk4"));
             // The registered Q6P32 copy of the down tensor replaces it (same bits); it is bound for the pinned
             // geometry only. The Q4G64 copy runs for every HcFastGeometries trait (beside a Q8_0 injection off the
             // pinned geometry). Every HcSplitGeometries width (validate_config) otherwise runs the Q8_0 form, a Q8_0
@@ -5660,7 +5904,18 @@ void launch_hyper_rows(const PreparedHyperRows& prepared, const Rows& rows, cons
             default: launch.template operator()<6U>(); break;
             }
         } else {
-            const auto blocks = (config.lowrank + kStagedOutputs - 1U) / kStagedOutputs;
+            // Tile trait of the down role (rows_tiled_typed_projection_role, same chains): prompt tiles with uniform views.
+            const bool tiled_down = rows_tiled_projection_eligible(rows, count, tiles, config, width);
+            const auto blocks = tiled_down ? 0U : (config.lowrank + kStagedOutputs - 1U) / kStagedOutputs;
+            if constexpr (std::is_same_v<Rows, HyperTileRows>) if (tiled_down) {
+                const auto all = count * tiles;
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
+                    HIP_KERNEL_NAME(rows_batched_typed_hyper_projection_kernel<HyperTileRows, 0U, kHcRowsTile>),
+                    dim3(config.lowrank / kHcTileOutputs, (all + kHcTileRows - 1U) / kHcTileRows), dim3(kHcTileThreads), 0,
+                    hip_execution_stream(), rows, all, reinterpret_cast<const void*>(p.down_runtime->address), width,
+                    config.hc_count, config.lowrank, nullptr, 0U);
+            }
+            // The staged form: both roles, or the injection role alone beside the tile trait (lowrank_blocks = 0).
             const dim3 grid(blocks + (inject ? (config.hc_count + kStagedOutputs - 1U) / kStagedOutputs : 0U), 1U, tiles);
             // prepare_hyper_mix admits a Q8_0 injection only with config.q8_injection and without split-K/next-tile.
             const auto launch = [&]<std::uint32_t InjectKind>() {
@@ -5669,8 +5924,32 @@ void launch_hyper_rows(const PreparedHyperRows& prepared, const Rows& rows, cons
                     grid, dim3(kStagedThreads), 0, hip_execution_stream(), rows, count,
                     reinterpret_cast<const void*>(p.down_runtime->address), width, config.hc_count, config.lowrank, inject, blocks);
             };
-            if (inject && p.inject_manifest->ggml_type == 8U) launch.template operator()<8U>();
+            if (grid.x == 0U) {
+            } else if (inject && p.inject_manifest->ggml_type == 8U) launch.template operator()<8U>();
             else launch.template operator()<0U>();
+            // STRIX_HC_ROWS_TILE_CHECK=1: rerun the staged down role over the tile trait's output and compare every low
+            // value bitwise (diagnostic; throws on a difference).
+            static const bool tile_check = strix::envcfg::flag("STRIX_HC_ROWS_TILE_CHECK", false);
+            if (tiled_down && tile_check) {
+                const auto all = static_cast<std::uint64_t>(count) * tiles;
+                const auto pitch = rows.tile_normalized / kWindowRows;
+                const auto bytes = std::uint64_t{config.lowrank} * sizeof(float);
+                std::vector<unsigned char> tiled_low(all * bytes), staged_low(all * bytes);
+                check_hip(hipStreamSynchronize(hip_execution_stream()), "HC tile check synchronize");
+                check_hip(hipMemcpy2D(tiled_low.data(), bytes, rows.low[0], pitch, bytes, all, hipMemcpyDeviceToHost), "HC tile check copy");
+                const auto staged_blocks = (config.lowrank + kStagedOutputs - 1U) / kStagedOutputs;
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_batched_typed_hyper_projection_kernel<Rows, 0U>),
+                    dim3(staged_blocks, 1U, tiles), dim3(kStagedThreads), 0, hip_execution_stream(), rows, count,
+                    reinterpret_cast<const void*>(p.down_runtime->address), width, config.hc_count, config.lowrank, nullptr,
+                    staged_blocks);
+                check_hip(hipStreamSynchronize(hip_execution_stream()), "HC tile check staged run");
+                check_hip(hipMemcpy2D(staged_low.data(), bytes, rows.low[0], pitch, bytes, all, hipMemcpyDeviceToHost), "HC tile check copy");
+                std::uint64_t differ = 0;
+                for (std::uint64_t i = 0; i < tiled_low.size(); ++i) differ += tiled_low[i] != staged_low[i];
+                std::fprintf(stderr, "HC rows tile check: rows %llu bytes %llu differ %llu\n", static_cast<unsigned long long>(all),
+                    static_cast<unsigned long long>(tiled_low.size()), static_cast<unsigned long long>(differ));
+                if (differ) throw std::runtime_error("HC rows tile trait differs from the staged form");
+            }
         }
         check_hip(hipGetLastError(), "known-window HC rows projection launch");
         if (config.lane_chain_output) {
@@ -5688,8 +5967,9 @@ void launch_hyper_rows(const PreparedHyperRows& prepared, const Rows& rows, cons
             // STRIX_HC_LANE_SPLIT=0 keeps the LDS form; =2|4|8 forces that many groups (also for 4-row windows).
             static const int split_env = strix::envcfg::integer("STRIX_HC_LANE_SPLIT", -1);
             const auto output = [&]<std::uint32_t Count, bool Q6>() {
-                const unsigned split = split_env >= 0 ? static_cast<unsigned>(split_env) : (Count == 8U ? 2U : 0U);
-                if constexpr (!Q6 && (Count == 4U || Count == 8U)) if (split >= 2U && split <= Count && config.hc_count * 32U * split <= 1024U) {
+                const unsigned split = split_env >= 0 ? static_cast<unsigned>(split_env) :
+                    (Count == 16U ? 4U : Count == 8U ? 2U : 0U);
+                if constexpr (!Q6 && (Count == 4U || Count == 8U || Count == 16U)) if (split >= 2U && split <= Count && config.hc_count * 32U * split <= 1024U) {
                     const auto launch_split = [&]<std::uint32_t G>() {
                         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_lane_chain_split_hyper_output_kernel<Storage, Count, G, Rows>),
                             dim3(config.hidden_size / 32U, 1U, tiles / looped(rows)), dim3(32U * config.hc_count * G),
@@ -5698,7 +5978,7 @@ void launch_hyper_rows(const PreparedHyperRows& prepared, const Rows& rows, cons
                     };
                     if (split == 2U) launch_split.template operator()<2U>();
                     else if (split == 4U) launch_split.template operator()<4U>();
-                    else if constexpr (Count == 8U) launch_split.template operator()<8U>();
+                    else if constexpr (Count >= 8U) launch_split.template operator()<8U>();
                     else launch_split.template operator()<4U>();
                     return;
                 }
@@ -5710,12 +5990,24 @@ void launch_hyper_rows(const PreparedHyperRows& prepared, const Rows& rows, cons
                         rows, up, config.hidden_size, config.hc_count);
                     return;
                 }
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_lane_chain_hyper_output_kernel<Storage, Count, Rows, Q6>),
+                // The unsplit R16 fallback keeps one accumulator per lane, as in the variable-width form.
+                constexpr unsigned lds_count = Count == 16U ? 0U : Count;
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_lane_chain_hyper_output_kernel<Storage, lds_count, Rows, Q6>),
                     dim3(config.hidden_size / 32U, 1U, tiles / looped(rows)),
                     dim3(32U * config.hc_count), static_cast<std::size_t>(lds), hip_execution_stream(), rows, count,
                     up, config.hidden_size, config.hc_count, config.lowrank, HyperRowsHalt<Rows>{});
             };
             const auto by_count = [&]<bool Q6>() {
+                if constexpr (!Q6 && std::is_same_v<Rows, HyperCohortRows>) {
+                    // Split-K pieces too (same low table, same chains): STRIX_HC_SPLITK_ROW_SPLIT=0 keeps their
+                    // one-accumulator form; in-process A/B STRIX_COHORT_AB_OFF=hcrowsplit.
+                    static const bool row_split_env = strix::envcfg::flag("STRIX_HC_SPLITK_ROW_SPLIT", true);
+                    const bool row_split = row_split_env && !known_window_cohort_feature_off("hcrowsplit");
+                    if (::strix::core::hc::cohort_row_split_output(count, config.splitk_projection, row_split)) {
+                        output.template operator()<16U, false>();
+                        return;
+                    }
+                }
                 if (count == 2U) output.template operator()<2U, Q6>();
                 else if (count == 4U) output.template operator()<4U, Q6>();
                 else if (count == 8U) output.template operator()<8U, Q6>();
@@ -5828,32 +6120,30 @@ void hyper_mix_known_window_cohort_launch(std::span<const std::span<const Execut
     const HipHyperMixLauncherConfig& config) {
     if(segments.size()<2U || segments.size()>kCohortOperatorMaxSessions || (config.splitk_projection && !config.lane_chain_output))
         throw std::invalid_argument("wide HC cohort requires two or more sessions and lane-chain output with split-K");
-    auto lead=prepare_hyper_rows(segments[0],config);
-    // Every session is admitted before any launch.
+    // Every session is admitted before any launch; the lead is session 0's admission (prepared once).
     std::vector<PreparedHyperRows> prepared;
     prepared.reserve(segments.size());
     std::uint32_t total=0;
     for(const auto segment:segments) {
         const auto& p=prepared.emplace_back(prepare_hyper_rows(segment,config));
+        const auto& session0=prepared.front().first;
         total+=p.count;
-        if(total>kCohortOperatorMaxRows || p.first.down_runtime->address!=lead.first.down_runtime->address ||
-            p.first.up_runtime->address!=lead.first.up_runtime->address ||
-            p.first.norm_runtime->address!=lead.first.norm_runtime->address ||
+        if(total>kCohortOperatorMaxRows || p.first.down_runtime->address!=session0.down_runtime->address ||
+            p.first.up_runtime->address!=session0.up_runtime->address ||
+            p.first.norm_runtime->address!=session0.norm_runtime->address ||
             (p.first.inject_runtime?p.first.inject_runtime->address:0U)!=
-                (lead.first.inject_runtime?lead.first.inject_runtime->address:0U))
+                (session0.inject_runtime?session0.inject_runtime->address:0U))
             throw std::invalid_argument("wide HC cohort rows or weights differ");
     }
+    auto lead=prepared.front();
     std::vector<std::uint32_t> session_rows;
     session_rows.reserve(prepared.size());
     for(const auto& p:prepared) session_rows.push_back(p.count);
-    // Whole sessions, in order, in consecutive launches (cohort_session_tiles). Split-K: the row table is a by-value
-    // kernel argument of hyper_row_capacity<HyperCohortRows> (32) rows. Without split-K (EXACT): the known-window
-    // HyperRows launch of at most kWindowRows rows, whose rows each repeat the exact R1 expression order at any row
-    // count, so every row keeps the bits of its own session's launch while the weights stream once per tile.
-    const auto pack=[&]<class Rows>() {
-        constexpr std::uint32_t capacity=hyper_row_capacity<Rows>;
+    // Pack whole sessions in order. The exact R16 path joins two full R8 launches, which both already
+    // take the staged projection, keeping every row's chain while loading its coefficients once.
+    const auto pack=[&]<class Rows>(std::span<const std::size_t> ends) {
         std::size_t first=0;
-        for(const auto end:cohort_session_tiles(session_rows,capacity)) {
+        for(const auto end:ends) {
             Rows rows{};
             std::uint32_t count=0;
             for(std::size_t s=first;s<end;++s) {
@@ -5869,8 +6159,21 @@ void hyper_mix_known_window_cohort_launch(std::span<const std::span<const Execut
             first=end;
         }
     };
-    if(config.splitk_projection) pack.template operator()<HyperCohortRows>();
-    else pack.template operator()<HyperRows>();
+    if (config.splitk_projection) {
+        pack.template operator()<HyperCohortRows>(cohort_session_tiles(session_rows, hyper_row_capacity<HyperCohortRows>));
+        return;
+    }
+    const auto ends = cohort_session_tiles(session_rows, kWindowRows);
+    constexpr auto wide_rows = hyper_staged_rows<HyperCohortRows>;
+    const auto output_lds = lane_chain_hyper_output_lds(config.hc_count, config.lowrank) +
+        static_cast<std::uint64_t>(wide_rows - 1U) * config.hc_count * 32U * sizeof(float);
+    if (total == wide_rows && ends.size() == 2U && (!config.lane_chain_output || output_lds <= 64U * 1024U) &&
+        serve::cohort_exact_weight_reuse("hyperweights")) {
+        const std::array<std::size_t, 1> wide_end{prepared.size()};
+        pack.template operator()<HyperCohortRows>(wide_end);
+    } else {
+        pack.template operator()<HyperRows>(ends);
+    }
 }
 
 namespace {
@@ -6095,7 +6398,7 @@ bool wide_hyper_rows(const PreparedHyperRows& prepared, const HipHyperMixLaunche
 
 #include "hip_hc_fast_wmma.inc"
 #include "hip_qpf2k_hc.inc"
-#include "hip_qpf2k_hc_out16.inc"
+#include "core/lowprec_hip/hc_out16.inc"
 #include "hip_qpf2k_hc_inverse_reuse.inc"
 
 constexpr unsigned kSkipKernel = 255U;  // test seam: launch only the other kernel
@@ -6153,7 +6456,6 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
     const std::int8_t* codes, const float* deltas) {
     using H = HcwShape<G>;
     constexpr bool kFastPath = std::is_same_v<G, HcwGeometry>;
-    static_assert(kFastPath || !Recompute, "the recompute route is compiled for the fast-path geometry only");
     // The wide2 output kernel reads the transposed low values the wide2 projection writes (rows padded
     // to whole 32-row groups).
     HyperWideRows wide = wide_in;
@@ -6173,12 +6475,13 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
     const bool out16 = output_kernel == 15U || output_kernel == 14U || (output_kernel == 1U && qpf2k_hc_out16() &&
         config.fast_prefill_wmma && config.hidden_size == H::hidden && config.hc_count == H::streams &&
         projection_kernel == 2U && !wide.normalized16 && !wide.inverse);
-    const bool inverse_reuse = hc_inverse_reuse::admitted(Recompute, out16, reuse_explicit, reuse_auto);
+    const bool inverse_reuse = kFastPath && hc_inverse_reuse::admitted(Recompute, out16, reuse_explicit, reuse_auto);
     if (!inverse_reuse && !reuse_explicit && qpf2k_hc_inverse_reuse_requested()) {
         // All-on record (the first declined call of the process).
         static const bool noted = [&] {
             strix::profile::all_on::engaged("STRIX_QPF2K_HC_OUT16_INVERSE_REUSE", false,
-                !Recompute ? "needs the HC recompute route" : "output form is not the WMMA out16", std::cerr);
+                !kFastPath ? "needs the fixed-layout HC geometry" :
+                    !Recompute ? "needs the HC recompute route" : "output form is not the WMMA out16", std::cerr);
             return true;
         }();
         (void)noted;
@@ -6300,13 +6603,17 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
                 // STRIX_QPF2K_HC bit 3 (test seam: projection kernels 3 / 4): the prefetching form, same bytes.
                 const auto qpf2k = [&] {
                     if (Recompute && qpf2k_hc_proj_tile() != 0U) {
-                        if constexpr (Recompute) {  // the recompute route is fast-path only (static_assert above)
+                        if constexpr (Recompute) {
                             const unsigned tile = std::max(qpf2k_hc_proj_tile(), 16U);
                             // Full-width recompute projection: one block per row tile, same bytes (see hip_qpf2k_hc.inc).
                             const dim3 tiles((wide.count + tile - 1U) / tile);
                             const auto launch = [&]<unsigned RT, unsigned LowMode>() {
-                                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_hc_projection_tile_kernel<RT, LowMode>), tiles, dim3(RT == 1U ? 128U : 256U),
-                                    0, stream, wide, scratch.down, static_cast<const float*>(inject), config.hc_count, scratch.low16);
+                                if constexpr (kFastPath || LowMode == 0U || LowMode == 4U) {
+                                    using Tile = ::strix::core::hc::RecomputeProjectionTile<G, RT>;
+                                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_hc_projection_tile_kernel<RT, LowMode, G>),
+                                        tiles, dim3(Tile::threads), 0, stream, wide, scratch.down,
+                                        static_cast<const float*>(inject), config.hc_count, scratch.low16);
+                                } else throw std::logic_error("HC recompute: low mode not compiled for this geometry");
                             };
                             const auto shaped = [&]<unsigned LowMode>() {
                                 if (tile == 16U) launch.template operator()<1U, LowMode>();
@@ -6638,18 +6945,24 @@ void launch_wide_hyper_kernels(const HyperWideRows& wide, const void* down, cons
         low_state.invalidate();
     }
     try {
-        if (wide.recompute_inverse) {
-            // Recompute route: fast-path geometry only (qpf2k_hc_recompute_view admits hc_pinned_geometry).
-            if (!hc_pinned_geometry(config.hidden_size, config.hc_count, config.lowrank))
-                throw std::invalid_argument("HC recompute rows require the fast-path HC geometry");
-            qpf2k_hc_recompute_witness();
-            launch_wide_hyper_kernels_impl<true>(wide, down, inject, up, config, projection, output, stream,
+        const auto launch = [&]<class G>() {
+            if (!wide.recompute_inverse) {
+                launch_wide_hyper_kernels_impl<false, G>(wide, down, inject, up, config, projection, output, stream,
+                    low_state, low_generation, band, zero_stride, low_band, down_i8, bank, codes, deltas);
+                return;
+            }
+            if constexpr (std::is_same_v<G, HcwGeometry>) qpf2k_hc_recompute_witness();
+            else {
+                static std::once_flag once;
+                std::call_once(once, [&] {
+                    std::fprintf(stderr, "HC prompt recompute: ON (hidden %u, streams %u, rank %u, rows %u)\n",
+                        G::hidden, G::streams, G::rank, wide.count);
+                });
+            }
+            launch_wide_hyper_kernels_impl<true, G>(wide, down, inject, up, config, projection, output, stream,
                 low_state, low_generation, band, zero_stride, low_band, {}, nullptr, nullptr, nullptr);
-        } else if (!::strix::core::hc::with_geometry(HcPromptGeometries{}, config.hidden_size, config.hc_count, config.lowrank,
-                       [&]<class G>() {
-                           launch_wide_hyper_kernels_impl<false, G>(wide, down, inject, up, config, projection, output, stream,
-                               low_state, low_generation, band, zero_stride, low_band, down_i8, bank, codes, deltas);
-                       }))
+        };
+        if (!::strix::core::hc::with_geometry(HcPromptGeometries{}, config.hidden_size, config.hc_count, config.lowrank, launch))
             throw std::invalid_argument("HC wide rows: the HC geometry has no compiled WMMA trait");
     } catch (...) {
         low_state.images = 0;
@@ -6717,18 +7030,27 @@ bool qpf2k_hc_recompute_view(const PreparedHyperRows& prepared, HyperWideRows& w
         (void)noted;
         return false;
     };
-    if (!qpf2k_hc_recompute_norm(qpf2k_hc_out16())) return declined("output form is not the WMMA out16");
+    const bool fixed = hc_pinned_geometry(config.hidden_size, config.hc_count, config.lowrank);
+    const bool out16 = qpf2k_hc_out16();
+    const unsigned mode = qpf2k_hc_recompute_norm_mode();
+    using Measured = hc_geometries::Qwen4;
+    const bool qualified_default = config.prefill_hc_recompute_default && config.hidden_size == Measured::hidden &&
+        config.hc_count == Measured::streams && config.lowrank == Measured::rank;
+    const bool enabled = fixed ? qpf2k::hc_recompute_norm_enabled(mode, out16) :
+        core::hc::prompt_recompute_enabled(mode, out16, !config.prefill_q8_bf16 && !config.prefill_down_i8,
+                                          qualified_default);
+    if (!enabled) return declined("HC recompute policy or operands not admitted");
     const auto& p = prepared.first;
     const auto on = [](const char* name) { const char* v = ::strix::levers::raw(name); return v && v[0] != '0'; };
     const char* output_rows = ::strix::levers::raw("STRIX_HC_WIDE2_OUTPUT_ROWS");
     const char* output_order = ::strix::levers::raw("STRIX_HC_WIDE2_OUTPUT_ORDER");
     if (!config.fast_prefill_wmma || config.activation != HipActivationStorage::bf16 ||
-        !hc_pinned_geometry(config.hidden_size, config.hc_count, config.lowrank) ||
+        !hc_prompt_wmma_geometry(config.hidden_size, config.hc_count, config.lowrank) ||
         wide.count > kHcwLowRows || p.norm_manifest->ggml_type != 0U || fast_output_kernel() != 1U ||
         !(qpf2k_hc_mask() & 8U) || qpf2k_hc_check() || on("STRIX_HC_WIDE_CHECK") ||
         on("STRIX_HCW_NORM16") || on("STRIX_HCW_NORMFREE") || on("STRIX_HCW_NORMFREE_CHECK"))
         return declined("HC shape, activation, output route or diagnostic switch not admitted");
-    if (!qpf2k_hc_out16() && (!qpf2k_hc_output3() || (output_rows && std::atoi(output_rows) == 16) ||
+    if (!out16 && (!qpf2k_hc_output3() || (output_rows && std::atoi(output_rows) == 16) ||
         (output_order && output_order[0] == 'f')))
         return declined("HC output form not admitted");
     const auto& r = prepared.rows;
@@ -6736,21 +7058,27 @@ bool qpf2k_hc_recompute_view(const PreparedHyperRows& prepared, HyperWideRows& w
     const std::uint64_t stride = r.tile_input / kWindowRows;
     const auto base = reinterpret_cast<std::uintptr_t>(r.input[0]);
     if (base % 8U || stride % 8U) return declined("stream rows are not 8-byte aligned");
-    // Aliasing stream pitch: only the folded inject + norm writes the copy the consumers read; other sites keep the image.
-    if (!fold && qpf2k_hc_recompute_mirror(stride)) return false;
+    if (!fixed && p.norm_runtime->address % 16U) return declined("HC FP32 norm weights are not 16-byte aligned");
+    const std::uint64_t stream_bytes = std::uint64_t{config.hidden_size} * config.hc_count * sizeof(std::uint16_t);
+    if (!fixed && stride < stream_bytes) return declined("HC BF16 stream pitch is shorter than a row");
+    const bool mirror = core::hc::recompute_page_pitch(stride);
+    if (mirror && fixed && !fold) return false;  // Preserve the fixed-layout norm-only schedule.
+    if (mirror && !fixed && !core::hc::recompute_mirror_pitch(wide.normalized_stride, stream_bytes))
+        return declined("HC BF16 mirror pitch not admitted");
     for (unsigned k = 0; k < kWindowRows; ++k)
         if (reinterpret_cast<std::uintptr_t>(r.input[k]) != base + k * stride) return declined("stream rows are not uniform");
     // prepare_hyper_prefill_rows checked every output/workspace/injection extent
     // against all input rows. Same-stream consumers finish before the next site.
-    wide.recompute_input = static_cast<const std::uint16_t*>(r.input[0]);
-    wide.recompute_stride = stride;
+    wide.recompute_input = mirror ? reinterpret_cast<const std::uint16_t*>(wide.normalized) :
+        static_cast<const std::uint16_t*>(r.input[0]);
+    wide.recompute_stride = mirror ? wide.normalized_stride : stride;
     wide.recompute_inverse = hcw_inverse_scratch(wide.count);
     wide.recompute_norm = reinterpret_cast<const float*>(p.norm_runtime->address);
     if (::strix::levers::raw("STRIX_QPF2K_HC_VERBOSE")) {
         static std::atomic<unsigned> shown{0U};
         if (shown.fetch_add(1U) < 3U)
             std::fprintf(stderr, "qpf2k HC recompute view rows %u stream %p stride %llu normalized %p stride %llu inverse %p norm %p\n",
-                wide.count, static_cast<const void*>(wide.recompute_input), static_cast<unsigned long long>(stride),
+                wide.count, static_cast<const void*>(wide.recompute_input), static_cast<unsigned long long>(wide.recompute_stride),
                 static_cast<const void*>(wide.normalized), static_cast<unsigned long long>(wide.normalized_stride),
                 static_cast<const void*>(wide.recompute_inverse), static_cast<const void*>(wide.recompute_norm));
     }
@@ -6862,6 +7190,13 @@ void launch_wide_hyper_rows(const PreparedHyperRows& prepared, const HyperTileRo
             };
             if (rows.recompute_inverse) launch.template operator()<true>(); else launch.template operator()<false>();
             check_hip(hipGetLastError(), "prefill HC wide rows normalization launch");
+            // A standalone norm has no inject producer to publish a BF16 mirror. Copy the original
+            // row bits on the same stream before the projection and out16 read them.
+            if (rows.recompute_input == reinterpret_cast<const std::uint16_t*>(rows.normalized))
+                check_hip(hipMemcpy2DAsync(rows.normalized, rows.normalized_stride, prepared.rows.input[0],
+                    prepared.rows.tile_input / kWindowRows,
+                    std::uint64_t{config.hidden_size} * config.hc_count * sizeof(std::uint16_t),
+                    rows.count, hipMemcpyDeviceToDevice, hip_execution_stream()), "prefill HC BF16 stream mirror");
         }
     };
     switch (config.activation) {
@@ -7219,9 +7554,9 @@ bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatc
     a.count = count; a.hidden_size = config.hidden_size; a.epsilon = config.rms_epsilon;
     if (qpf2k_hc_recompute_view(prepared, wide, config, true)) {
         a.recompute_inverse = const_cast<float*>(wide.recompute_inverse);
-        if (qpf2k_hc_recompute_mirror(wide.recompute_stride)) {
-            a.mirror = reinterpret_cast<std::uint16_t*>(wide.normalized); a.mirror_stride = wide.normalized_stride;
-            wide.recompute_input = a.mirror; wide.recompute_stride = a.mirror_stride;
+        if (wide.recompute_input == reinterpret_cast<const std::uint16_t*>(wide.normalized)) {
+            a.mirror = reinterpret_cast<std::uint16_t*>(wide.normalized);
+            a.mirror_stride = wide.normalized_stride;
         }
     }
     HyperTileRows tile_rows;
@@ -7309,7 +7644,7 @@ void testing::enqueue_wide_hyper_rows_test(const HipHyperMixLauncherConfig& conf
     const bool prompt_only = !fast_path && hc_prompt_wmma_geometry(config.hidden_size, config.hc_count, config.lowrank) &&
         (projection_kernel == 2U || projection_kernel == 4U || projection_kernel == kSkipKernel) &&
         (output_kernel == 2U || output_kernel == 14U || output_kernel == kSkipKernel) && !views.normalized16 &&
-        !views.recompute_inverse && views.output3_band == UINT32_MAX && views.low_band == UINT32_MAX;
+        (!views.recompute_inverse || output_kernel == 14U) && views.output3_band == UINT32_MAX && views.low_band == UINT32_MAX;
     if (!(fast_path || prompt_only) || (views.inject_type != 0U && (views.inject_type != 8U || !prompt_only)) ||
         config.hc_count != kWideStreams ||
         config.hidden_size % (32U * kWideOutputWaves) || !views.rows || !views.normalized || !views.output || !views.down ||
@@ -7329,7 +7664,10 @@ void testing::enqueue_wide_hyper_rows_test(const HipHyperMixLauncherConfig& conf
     wide.normalized16_pitch = views.normalized16_pitch ? views.normalized16_pitch : kHcWidth;
     wide.normalized16_only = views.normalized16 && views.normalized16_only;
     if (views.recompute_inverse) {
-        if (!views.recompute_input || !views.recompute_norm || views.recompute_stride < kHcWidth*2U ||
+        const std::uint64_t width = std::uint64_t{config.hidden_size} * config.hc_count;
+        const std::uint64_t raw_bytes = width * sizeof(std::uint16_t);
+        const std::uint64_t workspace_bytes = (width + config.lowrank) * sizeof(float);
+        if (!views.recompute_input || !views.recompute_norm || views.recompute_stride < raw_bytes ||
             reinterpret_cast<std::uintptr_t>(views.recompute_input) % 8U || views.recompute_stride % 8U ||
             projection_kernel != 4U || (output_kernel != 7U && output_kernel != 14U && output_kernel != 15U) || views.normalized16)
             throw std::invalid_argument("HC recompute test needs prefetched projection and output3/out16");
@@ -7337,12 +7675,12 @@ void testing::enqueue_wide_hyper_rows_test(const HipHyperMixLauncherConfig& conf
             if (!dst) return false;
             const auto raw = reinterpret_cast<std::uintptr_t>(views.recompute_input);
             const auto at = reinterpret_cast<std::uintptr_t>(dst);
-            return at < raw + (views.rows - 1ULL) * views.recompute_stride + kHcWidth*2U &&
+            return at < raw + (views.rows - 1ULL) * views.recompute_stride + raw_bytes &&
                 raw < at + (views.rows - 1ULL) * stride + bytes;
         };
         if (overlap(views.output, views.output_stride, config.hidden_size * (config.activation == HipActivationStorage::bf16 ? 2U : 4U)) ||
             (!(views.recompute_input == views.normalized && views.recompute_stride == views.normalized_stride) &&
-                overlap(views.normalized, views.normalized_stride, 42240U)) ||
+                overlap(views.normalized, views.normalized_stride, workspace_bytes)) ||
             overlap(views.injection, views.injection_stride, 16U))
             throw std::invalid_argument("HC recompute test stream rows alias a destination");
         wide.recompute_input = static_cast<const std::uint16_t*>(views.recompute_input);
@@ -7401,8 +7739,7 @@ void testing::enqueue_qpf2k_inject_norm_test(const HipHyperMixLauncherConfig& co
     if (!hc_prompt_wmma_geometry(config.hidden_size, config.hc_count, config.lowrank) || !v.rows ||
         !v.hyper || !v.streams || !v.hidden || !v.gates || !v.normalized || !v.norm || (v.routed && !v.combined) ||
         ((v.down_codes == nullptr) != (v.down_deltas == nullptr)) ||
-        (v.down_codes && (v.recompute_inverse || v.rows % kWindowRows)) ||
-        (v.recompute_inverse && !hc_pinned_geometry(config.hidden_size, config.hc_count, config.lowrank)))
+        (v.down_codes && (v.recompute_inverse || v.rows % kWindowRows)))
         throw std::invalid_argument("qpf2k inject norm test views invalid");
     const bool combine = v.routed != nullptr;
     const auto row = [](const void* base, std::uint64_t stride, std::uint32_t r) {
@@ -7420,7 +7757,7 @@ void testing::enqueue_qpf2k_inject_norm_test(const HipHyperMixLauncherConfig& co
         a.recompute_inverse = v.recompute_inverse;
         a.down_codes = v.down_codes;
         a.down_deltas = v.down_deltas;
-        if (a.recompute_inverse && qpf2k_hc_recompute_mirror(a.streams_stride)) {
+        if (a.recompute_inverse && core::hc::recompute_page_pitch(a.streams_stride)) {
             a.mirror = reinterpret_cast<std::uint16_t*>(a.normalized); a.mirror_stride = a.normalized_stride;
         }
         a.norm = v.norm; a.count = v.rows; a.hidden_size = config.hidden_size; a.epsilon = config.rms_epsilon;
@@ -7498,7 +7835,11 @@ void testing::enqueue_lane_chain_hyper_output_test(const HipHyperMixLauncherConf
     auto selected=config;selected.lane_chain_output=lane_chain;validate_config(selected);
     if(!rows || rows>65535 || !normalized || !low || !up || !output || (lane_chain && reinterpret_cast<std::uintptr_t>(up)%16U))throw std::invalid_argument("lane-chain HC output test owner/rows invalid");
     const auto launch=[&]<typename Storage>(){
-        if(lane_chain){STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<Storage>),dim3(config.hidden_size/32U,rows),dim3(32U*config.hc_count),static_cast<std::size_t>(lane_chain_hyper_output_lds(config.hc_count,config.lowrank)),stream,normalized,low,up,config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output),nullptr,nullptr, hc_loads_ahead_enabled());}
+        // The decode launch's CTA selection (STRIX_HC_OUTPUT_CTA16), so the fixture covers the form decode runs.
+        using Cta16=::strix::core::hc::LaneChainOutputCta<16U>;
+        const bool cta16=strix::envcfg::flag("STRIX_HC_OUTPUT_CTA16", true) && Cta16::admits(config.hidden_size,config.hc_count);
+        if(lane_chain && cta16){STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<Storage,false,false,16U>),dim3(config.hidden_size/16U,rows),dim3(32U*Cta16::waves(config.hc_count)),static_cast<std::size_t>(Cta16::lds_bytes(config.hc_count,config.lowrank)),stream,normalized,low,up,config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output),nullptr,nullptr, hc_loads_ahead_enabled());}
+        else if(lane_chain){STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<Storage>),dim3(config.hidden_size/32U,rows),dim3(32U*config.hc_count),static_cast<std::size_t>(lane_chain_hyper_output_lds(config.hc_count,config.lowrank)),stream,normalized,low,up,config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output),nullptr,nullptr, hc_loads_ahead_enabled());}
         else{STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(q8_batched_hyper_output_kernel<Storage>),dim3((config.hidden_size+kStagedOutputs-1U)/kStagedOutputs,rows),dim3(kStagedThreads),0,stream,normalized,low,up,config.hidden_size,config.hc_count,config.lowrank,reinterpret_cast<Storage*>(output),nullptr);}
     };
     if(config.activation==HipActivationStorage::bf16)launch.template operator()<std::uint16_t>();else launch.template operator()<float>();

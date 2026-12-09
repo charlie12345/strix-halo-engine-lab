@@ -118,6 +118,37 @@ struct LaneChainTile {
     static constexpr std::uint64_t tile_bytes(std::uint32_t rank) noexcept { return block_bytes * rank; }
 };
 
+// CTA organisation of the one-row lane-chain HC output: Features output features per stream per CTA and
+// 32 / Features streams per wave, one lane per (stream, feature) output. Lane L of wave W owns stream
+// W * (32 / Features) + L / Features and feature L % Features; its weight row is row L of the wave's 32-row tile
+// (the streams' Features-row slices are staged back to back), so every output keeps its own chain, gate and mix order.
+// Features 32 is the incumbent form (one stream per wave, 34 * rank + 128 LDS bytes per stream at Q8_0); Features 16
+// halves the LDS per CTA and doubles the CTA count (Qwen4 rank 256, 4 streams: 17,664 instead of 35,328 bytes, so
+// all 128 CTAs of a row are resident in one round on a 128 KiB-per-WGP part instead of 64 CTAs in two rounds).
+template <std::uint32_t Features>
+struct LaneChainOutputCta {
+    static_assert(Features == 32U || Features == 16U || Features == 8U);
+    static constexpr std::uint32_t features = Features;
+    static constexpr std::uint32_t streams_per_wave = 32U / Features;
+    static constexpr bool admits(std::uint64_t hidden, std::uint64_t streams) noexcept {
+        return streams != 0U && streams % streams_per_wave == 0U && hidden % Features == 0U;
+    }
+    static constexpr std::uint32_t waves(std::uint32_t streams) noexcept { return streams / streams_per_wave; }
+    static constexpr std::uint32_t stream(std::uint32_t wave, std::uint32_t lane) noexcept {
+        return wave * streams_per_wave + lane / Features;
+    }
+    static constexpr std::uint32_t feature(std::uint32_t lane) noexcept { return lane % Features; }
+    // Bytes of one stream's staged slice (Features rows); a multiple of 16 when rank % 32 == 0.
+    template <bool Q6P32>
+    static constexpr std::uint64_t stream_bytes(std::uint32_t rank) noexcept {
+        return LaneChainTile<Q6P32>::row_bytes(rank) * Features;
+    }
+    // LDS of one CTA (Q8_0 sizing also covers the smaller Q6P32 tiles): the staged rows plus one FP32 gate per output.
+    static constexpr std::uint64_t lds_bytes(std::uint64_t streams, std::uint32_t rank) noexcept {
+        return streams * (stream_bytes<false>(rank) + 4U * Features);
+    }
+};
+
 // Cooperative staging of the one-row Q8_0 lane chain (LaneX form): a wave of Lanes lanes owns Chains weight rows and
 // walks them one 256-feature group at a time (8 Q8_0 blocks = 272 bytes = 17 words of 16 bytes per row). The group
 // of all Chains rows is Chains * 17 words; lane L loads words w = L + Lanes * j (j < words_per_lane), word w being
@@ -170,5 +201,30 @@ struct OutputLowRegs {
     static constexpr bool admits(std::uint32_t rank) noexcept { return rank <= 32U * Regs && rank % 32U == 0U; }
     static constexpr std::uint32_t loaded(std::uint32_t lane, std::uint32_t b) noexcept { return 32U * b + lane; }
 };
+
+// Work grouping of the multi-row HC launch (launch_hyper_rows). Both choices regroup independent chains only, so
+// neither changes a bit; they set how many waves share one staged weight image and how often activations are reread.
+//
+// Row-split output: a cohort piece of kRowSplitRows rows runs the row-split lane-chain output (G groups of `streams`
+// waves share one staged up tile, Count / G row chains per lane, every chain in its block / code order) instead of
+// the one-accumulator form whose lane walks all rows serially. It is admitted with and without the split-K
+// projection: both projections leave the same FP32 low table that the output chains read. row_split = false keeps
+// the one-accumulator form for a split-K piece (rollback / A/B).
+inline constexpr std::uint32_t kRowSplitRows = 16U;
+constexpr bool cohort_row_split_output(std::uint32_t count, bool splitk_projection, bool row_split) noexcept {
+    return count == kRowSplitRows && (!splitk_projection || row_split);
+}
+
+// Split-K projection outputs per block. Every block reads its outputs' weight rows once and the whole normalized
+// row of every input row, so the activation rereads scale with blocks x rows; output chains (lane tree, ordered
+// tile sum) do not depend on how many outputs share a block. From kWideSplitkRows rows on, 4 outputs per block halve
+// the rereads and the activation loads at equal FMA work (the 2-output grid also needs a second residency round
+// there); below it 2 stay the default (measured best at up to 8 rows). forced: an explicit value was given; value 1,
+// 2, 4 or 8 is used as is, any other explicit value selects 2, as before. wide = false keeps 2 at every row count.
+inline constexpr std::uint32_t kWideSplitkRows = 16U;
+constexpr std::uint32_t splitk_outputs_per_block(std::uint32_t count, bool forced, long value, bool wide) noexcept {
+    if (forced) return value == 1 || value == 2 || value == 4 || value == 8 ? static_cast<std::uint32_t>(value) : 2U;
+    return wide && count >= kWideSplitkRows ? 4U : 2U;
+}
 
 }  // namespace strix::core::hc

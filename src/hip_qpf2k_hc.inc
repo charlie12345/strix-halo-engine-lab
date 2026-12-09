@@ -10,6 +10,7 @@
 //         writes the streams and the normalized rows (no second read of the streams).
 //  bit 2  MoE combine + inject + HC norm: the same with the combine before the inject (combined row also written).
 //  bit 3  low projection (WMMA): the same kernel with the next-but-one stage's global loads in a second register set.
+//  bit 8  in the combine + inject + recompute fold, wave 0 shares the combined BF16 row through LDS.
 // STRIX_QPF2K_HC_OUTPUT3=1 (with STRIX_QPF2K_HC=1, any mask; wins over bit 0): lane-chain output v3, the base kernel's
 //         arithmetic with the low values prefetched by vector loads, a 16-step rank loop and a pipelined epilogue.
 // STRIX_QPF2K_HC_CHECK=1: every replaced launch also runs the original kernels and compares every written byte.
@@ -42,11 +43,6 @@ unsigned qpf2k_hc_recompute_norm_mode() {
 // recompute consumers do): measured 6.1 -> 10.5 ms per 8,192-row HC step at pitch 20480 / 24576 / 32768 against 20608.
 // For such rows the folded inject + norm also stores the stream row it forms into the first 20480 bytes of the row in
 // the normalized workspace (pitch 42240, unused by this route below the low values) and the consumers read that copy.
-bool qpf2k_hc_recompute_mirror(std::uint64_t stream_stride) { return stream_stride % 4096U == 0U; }
-bool qpf2k_hc_recompute_norm(bool out16) {
-    const unsigned mode = qpf2k_hc_recompute_norm_mode();
-    return qpf2k::hc_recompute_norm_enabled(mode, out16);
-}
 
 void qpf2k_hc_recompute_witness() {
     static std::once_flag once;
@@ -668,145 +664,7 @@ unsigned qpf2k_hc_proj_tile() {
     }();
     return rows;
 }
-template <unsigned RT, unsigned LowMode = 0U>
-__global__ __launch_bounds__(256) void qpf2k_hc_projection_tile_kernel(HyperWideRows rows, const _Float16* __restrict__ pack,
-    const float* __restrict__ inject, unsigned streams, _Float16* __restrict__ low16) {
-    static_assert(RT == 1U || RT == 2U || RT == 4U);
-    constexpr unsigned T = RT == 1U ? 128U : 256U, W = T / 32U, R = 16U * RT, WR = W / RT, CT = (kHcwRank / 16U) / WR,
-        Q = R / (W * 4U), NB = kHcwRank * 4U / T;
-    static_assert(WR * CT * 16U == kHcwRank && Q * W * 4U == R && NB * T == kHcwRank * 4U && kHcwProjCols * 4U == 256U);
-    __shared__ __align__(16) _Float16 bs[2][kHcwRank * kHcwPitch];
-    __shared__ __align__(16) _Float16 as[2][R * kHcwPitch];
-    // Per-row stream RMS inverses: stage / stream_stages is the stream of a staged K step.
-    static_assert(R * HcwGeometry::streams <= T, "one thread loads each row-stream inverse");
-    __shared__ float inv[R * HcwGeometry::streams];
-    const unsigned tid = threadIdx.x, lane = tid % 32U, wave = tid / 32U, sub = lane % 8U, rq = lane / 8U;
-    const unsigned base = blockIdx.x * R, slot = (wave * 4U + rq) * Q, rt = wave / WR, cw = wave % WR;
-    if (tid < R * HcwGeometry::streams)
-        inv[tid] = rows.recompute_inverse[std::uint64_t{HcwGeometry::streams} * min(base + tid / HcwGeometry::streams, rows.count - 1U) +
-            tid % HcwGeometry::streams];
-    __syncthreads();
-    const std::uint16_t* raw[Q];
-#pragma unroll
-    for (unsigned i = 0; i < Q; ++i)
-        raw[i] = wide_row(rows.recompute_input, rows.recompute_stride, min(base + slot + i, rows.count - 1U)) + 4U * sub;
-    const bool injecting = inject != nullptr;
-    const float* w = injecting ? inject + 4U * sub : nullptr;
-    const auto* bsrc = reinterpret_cast<const uint4*>(pack);
-    struct Stage { uint2 xa[Q]; uint4 bw[NB]; float4 c[4]; float4 nw; };
-    typedef float qf4 __attribute__((ext_vector_type(4)));
-    typedef unsigned qu4 __attribute__((ext_vector_type(4)));
-    typedef unsigned qu2 __attribute__((ext_vector_type(2)));
-    const auto gf4 = [](const void* p) {
-        const qf4 v = *reinterpret_cast<const __attribute__((address_space(1))) qf4*>(reinterpret_cast<std::uintptr_t>(p));
-        return make_float4(v.x, v.y, v.z, v.w);
-    };
-    const auto load = [&](Stage& d, unsigned stage) {
-#pragma unroll
-        for (unsigned n = 0; n < NB; ++n) {
-            const unsigned g = n * T + tid;
-            const qu4 b = *reinterpret_cast<const __attribute__((address_space(1))) qu4*>(reinterpret_cast<std::uintptr_t>(
-                bsrc + (static_cast<std::uint64_t>(g / 256U) * kHcwStages + stage) * 256U + g % 256U));
-            d.bw[n] = make_uint4(b.x, b.y, b.z, b.w);
-        }
-        d.nw = gf4(rows.recompute_norm + stage * 32U + 4U * sub);
-#pragma unroll
-        for (unsigned i = 0; i < Q; ++i) {
-            const qu2 v = *reinterpret_cast<const __attribute__((address_space(1))) qu2*>(
-                reinterpret_cast<std::uintptr_t>(raw[i] + stage * 32U));
-            d.xa[i] = make_uint2(v.x, v.y);
-        }
-        if (injecting) {
-#pragma unroll
-            for (unsigned cb = 0; cb < 4U; ++cb) d.c[cb] = gf4(w + static_cast<std::uint64_t>(cb) * kHcwWidth + stage * 32U);
-        }
-    };
-    hcw_v8f acc[CT];
-#pragma unroll
-    for (unsigned c = 0; c < CT; ++c) acc[c] = hcw_v8f{};
-    float injection[Q][4];
-#pragma unroll
-    for (unsigned i = 0; i < Q; ++i)
-#pragma unroll
-        for (unsigned cb = 0; cb < 4U; ++cb) injection[i][cb] = 0.0F;
-    Stage cur;
-    load(cur, 0U);
-    for (unsigned stage = 0; stage < kHcwStages; ++stage) {
-        const unsigned buffer = stage & 1U;
-        const float weights[4] = {cur.nw.x, cur.nw.y, cur.nw.z, cur.nw.w};
-        float n[Q][4];
-#pragma unroll
-        for (unsigned i = 0; i < Q; ++i) {
-            const unsigned words[2] = {cur.xa[i].x, cur.xa[i].y};
-            const float inverse = inv[(slot + i) * HcwGeometry::streams + stage / HcwGeometry::stream_stages];
-#pragma unroll
-            for (unsigned j = 0; j < 4U; ++j) {
-                const unsigned b = j % 2U ? words[j / 2U] & 0xffff0000U : words[j / 2U] << 16U;
-                n[i][j] = qpf2k_mul(qpf2k_mul(inverse, __uint_as_float(b)), weights[j]);
-            }
-            _Float16 h[4] = {static_cast<_Float16>(n[i][0]), static_cast<_Float16>(n[i][1]), static_cast<_Float16>(n[i][2]),
-                static_cast<_Float16>(n[i][3])};
-            uint2 word;
-            __builtin_memcpy(&word, h, 8U);
-            *reinterpret_cast<uint2*>(as[buffer] + (slot + i) * kHcwPitch + 4U * sub) = word;
-        }
-#pragma unroll
-        for (unsigned b = 0; b < NB; ++b) {
-            const unsigned g = b * T + tid;
-            *reinterpret_cast<uint4*>(&bs[buffer][(g / 4U) * kHcwPitch + (g % 4U) * 8U]) = cur.bw[b];
-        }
-        if (injecting) {
-#pragma unroll
-            for (unsigned i = 0; i < Q; ++i)
-#pragma unroll
-                for (unsigned cb = 0; cb < 4U; ++cb) {
-                    injection[i][cb] = fmaf(n[i][0], cur.c[cb].x, injection[i][cb]);
-                    injection[i][cb] = fmaf(n[i][1], cur.c[cb].y, injection[i][cb]);
-                    injection[i][cb] = fmaf(n[i][2], cur.c[cb].z, injection[i][cb]);
-                    injection[i][cb] = fmaf(n[i][3], cur.c[cb].w, injection[i][cb]);
-                }
-        }
-        // LDS-scoped barrier, as the base kernel: the prefetched stage's global loads stay in flight.
-        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-        __builtin_amdgcn_s_barrier();
-        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-        load(cur, stage + 1U < kHcwStages ? stage + 1U : kHcwStages - 1U);
-#pragma unroll
-        for (unsigned h = 0; h < 2U; ++h) {
-            const hcw_v16h a = hcw_lds_fragment(as[buffer] + (16U * rt + lane % 16U) * kHcwPitch + 16U * h);
-#pragma unroll
-            for (unsigned c = 0; c < CT; ++c) {
-                const hcw_v16h b = hcw_lds_fragment(&bs[buffer][(16U * (cw * CT + c) + lane % 16U) * kHcwPitch + 16U * h]);
-                acc[c] = hcw_wmma(a, b, acc[c]);
-            }
-        }
-    }
-    const float divisor = static_cast<float>(streams);
-#pragma unroll
-    for (unsigned c = 0; c < CT; ++c)
-#pragma unroll
-        for (unsigned e = 0; e < 8U; ++e) {
-            const unsigned r = base + 16U * rt + 2U * e + lane / 16U, col = 16U * (cw * CT + c) + lane % 16U;
-            if (r >= rows.count) continue;
-            const float scaled = acc[c][e] / divisor, low = scaled * sigmoid(scaled);
-            if constexpr (!(LowMode & 4U)) wide_row(rows.normalized, rows.normalized_stride, r)[kHcwWidth + col] = low;
-            if constexpr (!(LowMode & 2U)) low16[static_cast<std::uint64_t>(r) * kHcwRank + col] = static_cast<_Float16>(low);
-            if constexpr ((LowMode & 1U) != 0U) rows.low_t[qpf2k_low_band_index(col, r)] = low;
-            else if (rows.low_t) rows.low_t[static_cast<std::uint64_t>(col) * rows.low_t_pitch + r] = low;
-        }
-    if (!injecting) return;
-#pragma unroll
-    for (unsigned i = 0; i < Q; ++i)
-#pragma unroll
-        for (unsigned cb = 0; cb < 4U; ++cb) {
-            float v = injection[i][cb];
-            v = v + wide2_partner<1U>(v);
-            v = v + wide2_partner<2U>(v);
-            v = v + wide2_partner<4U>(v);
-            if (sub == 0U && base + slot + i < rows.count)
-                wide_row(rows.injection, rows.injection_stride, base + slot + i)[cb] = 2.0F * sigmoid(v / divisor);
-        }
-}
+#include "core/lowprec_hip/hc_recompute_projection.inc"
 
 // ---- bits 1, 2: inject (+ MoE combine) + HC norm over uniformly strided prefill rows ----
 // Row r of every view at base + r * stride. Block = one row, wave s = stream s. Lane t owns the norm leaves (chains)
@@ -850,135 +708,26 @@ __device__ __forceinline__ std::uint32_t qpf2k_round_bf16(float value) {
 template <unsigned D> __device__ __forceinline__ float qpf2k_from_lane(float value) {
     return __shfl_down(value, D, 32);
 }
-template <bool Combine, bool Recompute, class Geometry, bool DownI8 = false, bool NextInject = false>
-__global__ __launch_bounds__(32U * Geometry::streams) void qpf2k_inject_norm_kernel(Qpf2kInjectNormRows a) {
-    constexpr unsigned H = Geometry::hidden, C = H / 256U;
-    static_assert(H % 256U == 0U && Geometry::streams == kInjectNormStreams);
-    static_assert(!NextInject || (DownI8 && !Recompute));
-    __shared__ __align__(16) float normalized_tile[NextInject ? Geometry::streams * H : 1U];
-    const unsigned row = blockIdx.x, s = threadIdx.x / 32U, t = threadIdx.x % 32U;
-    const auto* hyper = qpf2k_row(a.hyper, a.hyper_stride, row) + s * H + 8U * t;
-    const auto* hidden = qpf2k_row(a.hidden, a.hidden_stride, row) + 8U * t;
-    auto* streams = qpf2k_row(a.streams, a.streams_stride, row) + s * H + 8U * t;
-    auto* normalized = qpf2k_row(a.normalized, a.normalized_stride, row) + s * H + 8U * t;
-    const float gate = qpf2k_row(a.gates, a.gates_stride, row)[s];
-    uint4 h[C];
-    if constexpr (Combine) {
-        // Every wave forms the combined row from the shared and routed inputs (the combine kernel's FP32 sum, rounded
-        // once); wave 0 stores it after the barrier, since the combined row may replace its own row's shared or
-        // routed input in place.
-        const auto* routed = qpf2k_row(a.routed, a.routed_stride, row) + 8U * t;
-#pragma unroll
-        for (unsigned c = 0; c < C; ++c) {
-            const uint4 x = *reinterpret_cast<const uint4*>(hidden + 256U * c), q = *reinterpret_cast<const uint4*>(routed + 256U * c);
-            const std::uint32_t xw[4] = {x.x, x.y, x.z, x.w}, qw[4] = {q.x, q.y, q.z, q.w};
-            std::uint32_t o[4];
-#pragma unroll
-            for (unsigned w = 0; w < 4U; ++w)
-                o[w] = qpf2k_round_bf16(qpf2k_add(qpf2k_bf16(xw[w], 0U), qpf2k_bf16(qw[w], 0U))) |
-                    (qpf2k_round_bf16(qpf2k_add(qpf2k_bf16(xw[w], 1U), qpf2k_bf16(qw[w], 1U))) << 16U);
-            h[c] = make_uint4(o[0], o[1], o[2], o[3]);
-        }
-        __syncthreads();
-        if (s == 0U) {
-            auto* combined = qpf2k_row(a.combined, a.combined_stride, row) + 8U * t;
-#pragma unroll
-            for (unsigned c = 0; c < C; ++c) *reinterpret_cast<uint4*>(combined + 256U * c) = h[c];
-        }
-    } else {
-#pragma unroll
-        for (unsigned c = 0; c < C; ++c) h[c] = *reinterpret_cast<const uint4*>(hidden + 256U * c);
-    }
-    uint4 stored[C];
-    float sum[8];
-#pragma unroll
-    for (unsigned j = 0; j < 8U; ++j) sum[j] = 0.0F;
-#pragma unroll
-    for (unsigned c = 0; c < C; ++c) {
-        const uint4 x = *reinterpret_cast<const uint4*>(hyper + 256U * c);
-        const std::uint32_t xw[4] = {x.x, x.y, x.z, x.w}, hw[4] = {h[c].x, h[c].y, h[c].z, h[c].w};
-        std::uint32_t o[4];
-#pragma unroll
-        for (unsigned w = 0; w < 4U; ++w) {
-            const std::uint32_t lo = qpf2k_round_bf16(qpf2k_fmac(qpf2k_bf16(xw[w], 0U), gate, qpf2k_bf16(hw[w], 0U)));
-            const std::uint32_t hi = qpf2k_round_bf16(qpf2k_fmac(qpf2k_bf16(xw[w], 1U), gate, qpf2k_bf16(hw[w], 1U)));
-            o[w] = lo | (hi << 16U);
-            const float vlo = qpf2k_bf16(o[w], 0U), vhi = qpf2k_bf16(o[w], 1U);
-            sum[2U * w] = qpf2k_fmac(sum[2U * w], vlo, vlo);
-            sum[2U * w + 1U] = qpf2k_fmac(sum[2U * w + 1U], vhi, vhi);
-        }
-        stored[c] = make_uint4(o[0], o[1], o[2], o[3]);
-        *reinterpret_cast<uint4*>(streams + 256U * c) = stored[c];
-        if constexpr (Recompute) {
-            if (a.mirror) *reinterpret_cast<uint4*>(qpf2k_row(a.mirror, a.mirror_stride, row) + s * H + 8U * t + 256U * c) = stored[c];
-        }
-    }
-    // r[v] = r[v + stride] + r[v] (the norm kernel's operand order), v = 8 t + j.
-#pragma unroll
-    for (unsigned j = 0; j < 8U; ++j) {
-        float v = sum[j];
-        v = qpf2k_add(qpf2k_from_lane<16U>(v), v);
-        v = qpf2k_add(qpf2k_from_lane<8U>(v), v);
-        v = qpf2k_add(qpf2k_from_lane<4U>(v), v);
-        v = qpf2k_add(qpf2k_from_lane<2U>(v), v);
-        v = qpf2k_add(qpf2k_from_lane<1U>(v), v);
-        sum[j] = v;
-    }
-#pragma unroll
-    for (unsigned j = 0; j < 4U; ++j) sum[j] = qpf2k_add(sum[j + 4U], sum[j]);
-#pragma unroll
-    for (unsigned j = 0; j < 2U; ++j) sum[j] = qpf2k_add(sum[j + 2U], sum[j]);
-    const float total = __shfl(qpf2k_add(sum[1], sum[0]), 0, 32);
-    const float inverse = rsqrtf(total / static_cast<float>(a.hidden_size) + a.epsilon);
-    if constexpr (Recompute) {
-        if (t == 0U) a.recompute_inverse[std::uint64_t{Geometry::streams} * row + s] = inverse;
-        return;
-    }
-    const float* weight = a.norm + s * H + 8U * t;
-#pragma unroll
-    for (unsigned c = 0; c < C; ++c) {
-        const std::uint32_t w[4] = {stored[c].x, stored[c].y, stored[c].z, stored[c].w};
-        const float4 w0 = *reinterpret_cast<const float4*>(weight + 256U * c), w1 = *reinterpret_cast<const float4*>(weight + 256U * c + 4U);
-        const float nw[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
-        float n[8];
-#pragma unroll
-        for (unsigned j = 0; j < 8U; ++j) n[j] = qpf2k_mul(qpf2k_mul(inverse, qpf2k_bf16(w[j / 2U], j % 2U)), nw[j]);
-        *reinterpret_cast<float4*>(normalized + 256U * c) = make_float4(n[0], n[1], n[2], n[3]);
-        *reinterpret_cast<float4*>(normalized + 256U * c + 4U) = make_float4(n[4], n[5], n[6], n[7]);
-        if constexpr (NextInject) {
-            auto* next = normalized_tile + s * H + 8U * t + 256U * c;
-            reinterpret_cast<float4*>(next)[0] = make_float4(n[0], n[1], n[2], n[3]);
-            reinterpret_cast<float4*>(next)[1] = make_float4(n[4], n[5], n[6], n[7]);
-        }
-        if constexpr (DownI8) {
-            const auto offset = (std::uint64_t{row} * Geometry::streams + s) * H + 256U * c + 8U * t;
-            store_hc_down_i8_packet(n, a.down_codes + offset, a.down_deltas + offset / 32U, t);
-        }
-    }
-    if constexpr (NextInject) {
-        __syncthreads();
-        const auto* weights = a.next_inject + s * Geometry::streams * H;
-        const auto value = hcw_injection_chain<Geometry>(normalized_tile, weights, t & 7U);
-        if (t == 0U) qpf2k_row(a.next_gates, a.next_gates_stride, row)[s] = value;
-    }
-}
+#include "core/lowprec_hip/hc_inject_norm.inc"
 
 void qpf2k_launch_inject_norm(const Qpf2kInjectNormRows& a, bool combine,
     const HipHyperMixLauncherConfig& config, hipStream_t stream) {
+    constexpr unsigned shared_combine_bit = 1U << 8U;
+    const bool shared_combine = combine && a.recompute_inverse && (qpf2k_hc_mask() & shared_combine_bit);
     const auto launch = [&]<class G>() {
+        if (shared_combine) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_inject_norm_kernel<true, true, G, false, false, true>),
+                dim3(a.count), dim3(32U * G::streams), 0, stream, a);
+            return;
+        }
         const auto form = [&]<bool Recompute, bool DownI8 = false, bool NextInject = false>() {
             if (combine) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_inject_norm_kernel<true, Recompute, G, DownI8, NextInject>),
                 dim3(a.count), dim3(32U * G::streams), 0, stream, a);
             else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_inject_norm_kernel<false, Recompute, G, DownI8, NextInject>),
                 dim3(a.count), dim3(32U * G::streams), 0, stream, a);
         };
-        if constexpr (std::is_same_v<G, HcwGeometry>) {
-            if (a.recompute_inverse) {
-                form.template operator()<true>();
-                return;
-            }
-        }
-        if (a.next_inject) form.template operator()<false, true, true>();
+        if (a.recompute_inverse) form.template operator()<true>();
+        else if (a.next_inject) form.template operator()<false, true, true>();
         else if (a.down_codes) form.template operator()<false, true>();
         else form.template operator()<false>();
     };

@@ -30,6 +30,14 @@ public:
         exchange(out, in);
         on_wire(context);
     }
+    // The same exchange for a latency-bound caller (a decode step waits on it on the device): a backend that hands
+    // large messages to per-stream threads may move a message of at most `eager_bytes` on the calling thread instead
+    // (USB4 host: its eager poll loop). Same bytes, same order, same integrity; only who moves them changes. Both
+    // ranks pass the same value for the same message. Default: exchange().
+    virtual void exchange_eager(std::span<const std::byte> out, std::span<std::byte> in, std::size_t eager_bytes) {
+        (void)eager_bytes;
+        exchange(out, in);
+    }
     [[nodiscard]] virtual std::string name() const = 0;
     // Whether abort (including with an empty reason) ends pending peer I/O without destroying the transport.
     [[nodiscard]] virtual bool supports_peer_abort() const noexcept { return false; }
@@ -64,6 +72,11 @@ public:
     // checksum per unit, lost or damaged units resent), so a consumer may use it before any later check of its own.
     // False unless the backend proves it: a layer above must then verify a payload before it publishes it.
     [[nodiscard]] virtual bool verifies_delivery() const noexcept { return false; }
+    // Whether both ends of the link live in this process (dist::memory_pair: both ranks of a pair program on one node
+    // and one device). A device-waited exchange (xport::Channel: a stream wait packet per received frame) is not
+    // admitted on such a link: the two ranks' waits and producers share one device's queues, and the exchange is a
+    // host copy, so the communicator route carries it (device_waits_admitted).
+    [[nodiscard]] virtual bool in_process() const noexcept { return false; }
 
 protected:
     bool record_failure(pair::Failure failure) noexcept {

@@ -131,6 +131,8 @@ public:
     // successful execute, replies[r] (host-mapped coherent, logical_rows entries)
     // holds row r's first-max finite token/status with no extra copy or sync.
     // partials is retained device scratch of hip_greedy_rows_scratch_bytes(T, vocab).
+    // Whether the window has the multi-row head that greedy rows run after (attach_greedy_rows' admission).
+    [[nodiscard]] bool greedy_rows_available() const noexcept;
     void attach_greedy_rows(ExecutionBufferAddress partials, HipGreedyRowsReply* replies);
     // Tiled prefill owners only: observer called after each step of every later block is enqueued
     // (see KnownWindowExecutionHooks::after_step). Set while idle; an empty function removes it.

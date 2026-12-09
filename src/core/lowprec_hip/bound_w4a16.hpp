@@ -42,7 +42,9 @@ inline bool iu4_single_decode_device_qualified() {
 }
 
 // Grid: one block per (segment, 64 output columns); G = K / 64 groups in G / GC passes, S waves split each pass.
-template <class Site, unsigned S, unsigned G, unsigned GC, bool FromSlot, bool SingleDecode = false>
+// Rot (contract iu4r-h256-v1, a tiled_h256 copy): each wave rotates the 256 inputs it stages (core/iu4r.hpp, R x) before
+// the FP16 conversion; the dot, the reduction and the store are unchanged. Rot = false is the incumbent kernel.
+template <class Site, unsigned S, unsigned G, unsigned GC, bool FromSlot, bool SingleDecode = false, bool Rot = false>
 __global__ __launch_bounds__(32 * S) void project_rows_iu4_kernel(Site site, Iu4Weights weights, const std::int8_t* codes,
                                                                   const float* deltas) {
     constexpr unsigned R = Site::rows, K = G * 64U, Kc = GC * 64U, MaxG = GC / S, Threads = 32U * S;
@@ -50,6 +52,7 @@ __global__ __launch_bounds__(32 * S) void project_rows_iu4_kernel(Site site, Iu4
     static_assert(G % GC == 0U && GC % S == 0U && MaxG % 2U == 0U && R >= 1U && R <= 8U && R * Kc * 2U <= kIu4StageBytes);
     static_assert(!SingleDecode || !StoreDots || R * Kc * 2U + R * 32U * S * sizeof(core::w4a16::Float2) <= 64U * 1024U);
     static_assert(Kc * 2U >= S * 256U, "partial sums alias the staged activations");
+    static_assert(!Rot || Kc % core::iu4r::kBlock == 0U, "a rotated pass stages whole 256-input blocks, one per wave");
     __shared__ __attribute__((aligned(16))) _Float16 xs[R * Kc];
     __shared__ core::w4a16::Float2 staged_dot[SingleDecode && StoreDots && R >= 7U ? R * 32U * S : 1U];
     const unsigned tid = threadIdx.x, lane = tid & 31U, wave = tid / 32U;
@@ -77,6 +80,8 @@ __global__ __launch_bounds__(32 * S) void project_rows_iu4_kernel(Site site, Iu4
 #pragma unroll
                     for (unsigned j = 0; j < 8U; ++j) x[j] = static_cast<float>(c[j]) * delta;
                 } else load8(row_input(site, r) + c0 + i, x);
+                // The wave's 32 lanes hold inputs [c0 + i - 8 lane, +256): one whole block (Kc % 256 == 0, i wave-uniform).
+                if constexpr (Rot) core::iu4r::rotate256_lane8(x, lane);
                 _Float16 h[8];
 #pragma unroll
                 for (unsigned j = 0; j < 8U; ++j) h[j] = static_cast<_Float16>(x[j] != x[j] ? x[j] : fminf(65504.0F, fmaxf(-65504.0F, x[j])));
@@ -122,13 +127,14 @@ template <class Site> __global__ void tap_rows_kernel(Site site, float* out, uns
         for (unsigned j = 0; j < 8U; ++j) out[r * width + i + j] = x[j];
     }
 }
-// Appends the input rows of a launch whose segments all have INT4 copies (the launch itself stays on Q8_0).
+// Appends the input rows of a launch to its segments that have INT4 copies (q6p::iu4::tap_site_ids: a partly copied
+// site such as the GDN input, whose beta / alpha rows have no copy, records for its qkv / z copies); the launch itself
+// stays on Q8_0.
 template <class Site> void tap_rows(const Site& site, hipStream_t stream) {
     std::uint32_t ids[kMaxSegments];
-    for (unsigned m = 0; m < site.segments.count; ++m)
-        if ((ids[m] = q6p::iu4::tap_id(site.segments.weights[m])) == q6p::iu4::kNoTap || site.segments.types[m]) return;
+    const unsigned named = q6p::iu4::tap_site_ids(site.segments.weights, site.segments.types, site.segments.count, ids);
     const unsigned width = site.width;
-    if (site.segments.count == 0U || width % 8U) return;
+    if (named == 0U || width % 8U) return;
     static thread_local float* device = nullptr;
     static thread_local std::size_t capacity = 0;
     const std::size_t floats = std::size_t{Site::rows} * width;
@@ -147,8 +153,31 @@ template <class Site> void tap_rows(const Site& site, hipStream_t stream) {
     if (hipMemcpyAsync(host.data(), device, floats * sizeof(float), hipMemcpyDeviceToHost, stream) != hipSuccess ||
         hipStreamSynchronize(stream) != hipSuccess)
         throw std::runtime_error("IU4 calibration tap: copy");
-    q6p::iu4::tap_append(std::span<const std::uint32_t>(ids, site.segments.count), width, host.data(), Site::rows);
+    q6p::iu4::tap_append(std::span<const std::uint32_t>(ids, named), width, host.data(), Site::rows);
 }
+
+// Launch observer trait for graph emitters that name every captured kernel (GDN islands: src/hip_gdn_launcher.hip). While
+// an Iu4LaunchObserverScope is bound on the calling thread, each INT4 launch below appends its kernel symbol, grid, block
+// and the copies it reads; the emitter records the node in its ledger and holds the leases for as long as its graph
+// replays. Unbound (every eager caller), nothing is recorded and the launch is unchanged.
+struct Iu4LaunchRecord {
+    const void* function = nullptr;
+    dim3 grid{}, block{};
+    std::vector<std::pair<const void*, std::shared_ptr<const q6p::iu4::Tensor>>> copies;  // (original Q8_0 address, copy)
+};
+struct Iu4LaunchObserver { std::vector<Iu4LaunchRecord> launches; };
+inline Iu4LaunchObserver*& iu4_launch_observer() noexcept { static thread_local Iu4LaunchObserver* bound = nullptr; return bound; }
+class Iu4LaunchObserverScope {
+public:
+    explicit Iu4LaunchObserverScope(Iu4LaunchObserver& observer) noexcept : previous_(iu4_launch_observer()) {
+        iu4_launch_observer() = &observer;
+    }
+    ~Iu4LaunchObserverScope() { iu4_launch_observer() = previous_; }
+    Iu4LaunchObserverScope(const Iu4LaunchObserverScope&) = delete;
+    Iu4LaunchObserverScope& operator=(const Iu4LaunchObserverScope&) = delete;
+private:
+    Iu4LaunchObserver* previous_;
+};
 
 // True when INT4 launched. A8 slots remain exclusively for the Q8 fallback.
 // Even with a slot, use the original site rows and the serial FP16 conversion.
@@ -167,10 +196,15 @@ template <class Site> bool launch_iu4_rows(const Site& site, hipStream_t stream,
         std::shared_ptr<const q6p::iu4::Tensor> leases[kMaxSegments];
         unsigned blocks = 0;
         bool count_dispatch = false;
+        // Every segment in one basis: plain (tiled) or rotated (tiled_h256); a mixed site keeps its Q8_0 launch.
+        bool rot = false;
         for (unsigned m = 0; m < site.segments.count; ++m) {
-            const auto t = q6p::iu4::find(site.segments.weights[m]);
+            const auto t = q6p::iu4::find_rows(site.segments.weights[m]);
             const unsigned n = site.segments.first[m + 1U] - site.segments.first[m];
             if (!t || t->cols != width || t->rows != n || site.segments.types[m]) return false;
+            const bool rotated = t->layout == q6p::iu4::Layout::tiled_h256;
+            if (m && rotated != rot) return false;
+            rot = rotated;
             w.base[m] = t->base;
             leases[m] = t;
             count_dispatch |= t->count_decode_dispatch;
@@ -179,14 +213,36 @@ template <class Site> bool launch_iu4_rows(const Site& site, hipStream_t stream,
         onfly_i4::require_serial_projection(Site::rows, false);
         const auto& execution = core::iu4_rows::execution_policy();
         const auto reduction = execution.reduction;
+        bool launched = false;
         const auto run = [&]<unsigned G, core::iu4_rows::RowReduction Reduction>() {
             constexpr auto plan = iu4_plan(Site::rows, G, Reduction);
             constexpr unsigned S = plan.S, GC = plan.GC;
-            const auto go = [&](auto kernel, const std::int8_t* codes, const float* deltas) {
+            constexpr bool rot_plan = GC * 64U % core::iu4r::kBlock == 0U;  // whole 256-blocks per pass
+            if (rot && !rot_plan) return;  // no rotating form of this plan: the site keeps its Q8_0 launch
+            const auto launch = [&](auto kernel, const std::int8_t* codes, const float* deltas) {
+                if (auto* observer = iu4_launch_observer()) {
+                    Iu4LaunchRecord record;
+                    record.function = reinterpret_cast<const void*>(kernel);
+                    record.grid = dim3(blocks); record.block = dim3(32U * S);
+                    for (unsigned m = 0; m < site.segments.count; ++m)
+                        record.copies.emplace_back(site.segments.weights[m], leases[m]);
+                    observer->launches.push_back(std::move(record));
+                }
                 if (any_order && !slot)
                     hipExtLaunchKernelGGL(kernel, dim3(blocks), dim3(32U * S), 0, stream, nullptr, nullptr, hipExtAnyOrderLaunch, site, w,
                         codes, deltas);
                 else hipLaunchKernelGGL(kernel, dim3(blocks), dim3(32U * S), 0, stream, site, w, codes, deltas);
+                launched = true;
+            };
+            // The plain kernel, or its rotating twin (the same template with Rot) for a tiled_h256 copy.
+            const auto go = [&]<bool FS, bool SD>(const std::int8_t* codes, const float* deltas) {
+                if constexpr (rot_plan) {
+                    if (rot) {
+                        launch(project_rows_iu4_kernel<Site, S, G, GC, FS, SD, true>, codes, deltas);
+                        return;
+                    }
+                }
+                launch(project_rows_iu4_kernel<Site, S, G, GC, FS, SD>, codes, deltas);
             };
             if constexpr (Site::rows * GC * 128U <= kIu4StageBytes) {  // staged FP16 rows must fit the LDS budget
                 if constexpr (Site::rows >= 7U) {
@@ -196,15 +252,15 @@ template <class Site> bool launch_iu4_rows(const Site& site, hipStream_t stream,
                         core::iu4_rows::measured_single_decode_admitted(Site::rows, G, outputs) && iu4_single_decode_device_qualified();
                     if (core::iu4_rows::single_decode_applies(Site::rows, G, policy, outputs, device_qualified)) {
                         core::iu4_rows::single_decode_launches.fetch_add(1, std::memory_order_relaxed);
-                        if (slot) go(project_rows_iu4_kernel<Site, S, G, GC, true, true>, slot->codes, slot->deltas);
-                        else go(project_rows_iu4_kernel<Site, S, G, GC, false, true>, nullptr, nullptr);
+                        if (slot) go.template operator()<true, true>(slot->codes, slot->deltas);
+                        else go.template operator()<false, true>(nullptr, nullptr);
                     } else {
-                        if (slot) go(project_rows_iu4_kernel<Site, S, G, GC, true>, slot->codes, slot->deltas);
-                        else go(project_rows_iu4_kernel<Site, S, G, GC, false>, nullptr, nullptr);
+                        if (slot) go.template operator()<true, false>(slot->codes, slot->deltas);
+                        else go.template operator()<false, false>(nullptr, nullptr);
                     }
                 } else {
-                    if (slot) go(project_rows_iu4_kernel<Site, S, G, GC, true>, slot->codes, slot->deltas);
-                    else go(project_rows_iu4_kernel<Site, S, G, GC, false>, nullptr, nullptr);
+                    if (slot) go.template operator()<true, false>(slot->codes, slot->deltas);
+                    else go.template operator()<false, false>(nullptr, nullptr);
                 }
             }
         };
@@ -224,6 +280,7 @@ template <class Site> bool launch_iu4_rows(const Site& site, hipStream_t stream,
         case 96U: dispatch.template operator()<96U>(); break;
         default: return false;
         }
+        if (!launched) return false;
         iu4_dispatches().fetch_add(1U, std::memory_order_relaxed);
         q6p::iu4::launches.fetch_add(1U, std::memory_order_relaxed);
         if (count_dispatch) q6p::iu4::decode_dense_launches.fetch_add(1U, std::memory_order_relaxed);
@@ -261,7 +318,7 @@ bool launch_iu4_partial(const Site& site, hipStream_t stream, bool any_order, co
         if (!q6p::iu4::count() || q6p::iu4::suspended() || q6p::iu4::tap_active() || site.segments.count < 2U) return false;
         unsigned copied = 0U;
         for (unsigned m = 0; m < site.segments.count; ++m) {
-            const auto t = q6p::iu4::find(site.segments.weights[m]);
+            const auto t = q6p::iu4::find_rows(site.segments.weights[m]);
             if (t && t->cols == site.width && t->rows == site.segments.first[m + 1U] - site.segments.first[m] &&
                 !site.segments.types[m])
                 copied |= 1U << m;

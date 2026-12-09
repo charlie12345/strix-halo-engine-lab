@@ -36,7 +36,7 @@
 // A Site supplies Input (uint16_t BF16 or float), rows, input[] (or
 // row_input(r)), segments, width, outputs, the coefficient/fma/add arithmetic of
 // its R1 kernel and store(out, row, value); it may override outs, sub, prefetch,
-// short_k_q8 (the opt-in direct K=512 schedule), dense_a8_outs,
+// short_k_q8 (the direct K=512 schedule, default on), dense_a8_outs,
 // dense_a8_width (an exact fixed-width contract), and a8_family
 // (the dense A8 scratch family). The including
 // translation unit owns the arithmetic flags (the dense A8 kernels disable contraction
@@ -48,6 +48,8 @@
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/decode_projection_group.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/core/pack_residency.hpp"
+#include "strix/core/q8_lane_policy.hpp"
 #include "strix/projection_role_policy.hpp"
 #include "strix/prompt_tail_plan.hpp"
 #include "core/gemv_rows.hpp"
@@ -77,6 +79,7 @@
 #include "strix/known_window_cohort.hpp"
 #include "core/iu4_onfly.hpp"
 #include "core/iu4_plan.hpp"
+#include "core/lowprec_hip/iu4r_rotate.hpp"
 #include "core/w4a16.hpp"
 #include "strix/onfly_i4.hpp"
 
@@ -412,8 +415,11 @@ template <class Site> constexpr bool short_k_q8_of() {
     if constexpr (requires { Site::short_k_q8; }) return Site::short_k_q8 && ShortQ8::row_count(Site::rows);
     else return false;
 }
+// The direct K=512 schedule keeps every lane's ascending-K partials and the R1 reduction tree, so its outputs equal
+// the generic rows kernel's bit for bit at rows 1/2/4/8 (tests/hip_q8_rows_projection_tests.hip
+// shared_down_short_k_fixture: digest equal with the switch on and off). STRIX_Q8_ROWS_SHORT_K=0 keeps the generic form.
 inline bool short_k_q8_enabled() {
-    static const bool enabled = strix::envcfg::flag("STRIX_Q8_ROWS_SHORT_K", false);
+    static const bool enabled = strix::envcfg::flag("STRIX_Q8_ROWS_SHORT_K", true);
     return enabled;
 }
 
@@ -1927,21 +1933,27 @@ template <class Site> void launch_dense_a8_quantized(const Site& site, const Den
 }
 
 // Lane-output prompt kernel (project_wide_rows_lane_kernel): STRIX_Q8_ROWS_LANE=0 keeps the VOPD
-// kernels above. Its repacked weights are cached per site type in two slots keyed by the weight
-// pointers and shape: an engine's weights never change, and a prefill block runs a site's launches of
-// one layer back to back, so each matrix is repacked once per (layer, block). Code that rewrites weight
-// bytes in place (the projection probes) calls invalidate_lane_weights() first.
+// kernels above. Its repacked weights are keyed by the weight pointers and shape (the image depends on
+// nothing else): an engine's weights never change. Images stay resident under one process budget
+// (strix/core/pack_residency.hpp: free device memory / 16 at first use, STRIX_Q8_ROWS_LANE_RESIDENT_MIB
+// overrides, 0 = off), so a decode round, which visits every layer once, repacks nothing after its first
+// use; images past the budget use two scratch slots per site type, where a prefill block runs a site's
+// launches of one layer back to back (one repack per (layer, block)). Code that rewrites weight bytes in
+// place (the projection probes) calls invalidate_lane_weights() first.
 inline bool lane_enabled() { static const bool on = strix::env_number<unsigned>("STRIX_Q8_ROWS_LANE", 1U) != 0U; return on; }
 inline std::atomic<unsigned>& lane_epoch() { static std::atomic<unsigned> epoch{0U}; return epoch; }
 inline void invalidate_lane_weights() { lane_epoch().fetch_add(1U, std::memory_order_relaxed); }
 template <class Site> constexpr bool lane_site() {
     return Site::rows >= 16U && Site::rows % 16U == 0U && fused_fma_of<Site>();
 }
-// Even chunk counts (two steps per asm block) and at least 32 output groups (one block per group: the
-// 1280-output shared gate/up launch, 20 blocks, is slower than the VOPD kernel; STRIX_Q8_ROWS_LANE_MIN_OUTPUTS).
+// Even chunk counts (two steps per asm block), at least 32 output groups and at least 32 rows: the shared rule and
+// its measured regimes are in strix/core/q8_lane_policy.hpp (STRIX_Q8_ROWS_LANE_MIN_OUTPUTS, STRIX_Q8_ROWS_LANE_MIN_ROWS;
+// 16-row decode windows take the VOPD kernels, same bits).
 template <class Site> bool lane_admits(const Site& site) {
-    static const unsigned min_outputs = strix::env_number<unsigned>("STRIX_Q8_ROWS_LANE_MIN_OUTPUTS", 2048U);
-    return lane_enabled() && site.width % 512U == 0U && site.outputs >= min_outputs;
+    namespace lane = strix::core::q8_lane;
+    static const unsigned min_outputs = strix::env_number<unsigned>("STRIX_Q8_ROWS_LANE_MIN_OUTPUTS", lane::kMinOutputs);
+    static const unsigned min_rows = strix::env_number<unsigned>("STRIX_Q8_ROWS_LANE_MIN_ROWS", lane::kMinRows);
+    return lane::admits(lane_enabled(), Site::rows, site.width, site.outputs, min_rows, min_outputs);
 }
 struct LaneBuffer {
     void* base = nullptr;
@@ -1956,34 +1968,74 @@ struct LaneBuffer {
     }
 };
 struct LaneWeights { const unsigned char* codes; const std::uint16_t* scales; };
+// What a repacked image depends on (lane_pack_weights_kernel reads only these and the weight bytes).
+struct LaneKey {
+    const unsigned char* weights[kMaxSegments]{};
+    std::uint32_t first[kMaxSegments + 1U]{}, width = 0, outputs = 0;
+    unsigned count = 0;
+    bool operator==(const LaneKey& o) const {
+        bool same = width == o.width && outputs == o.outputs && count == o.count;
+        for (unsigned m = 0; same && m < count; ++m) same = weights[m] == o.weights[m] && first[m + 1U] == o.first[m + 1U];
+        return same;
+    }
+};
+inline strix::core::PackResidencyBudget& lane_residency() { static strix::core::PackResidencyBudget budget; return budget; }
+inline std::uint64_t lane_resident_override_mib() {
+    static const std::uint64_t mib =
+        strix::env_number<std::uint64_t>("STRIX_Q8_ROWS_LANE_RESIDENT_MIB", strix::core::PackResidencyBudget::kAuto);
+    return mib;
+}
 template <class Site> LaneWeights lane_weights(const Site& site, hipStream_t stream) {
     struct Slot {
         LaneBuffer buffer;
-        const unsigned char* weights[kMaxSegments]{};
-        std::uint32_t first[kMaxSegments + 1U]{}, width = 0, outputs = 0;
-        unsigned count = 0, epoch = ~0U;
+        LaneKey key;
+        unsigned epoch = ~0U;
         std::uint64_t used = 0;
     };
     static Slot slots[2];
+    static strix::core::ResidentPackTable<LaneKey> resident;
     static std::uint64_t clock = 0;
     const std::uint32_t groups = (site.outputs + kLaneOutputs - 1U) / kLaneOutputs, chunks = site.width / 256U;
     const std::uint64_t code_bytes = static_cast<std::uint64_t>(groups) * kLaneOutputs * site.width;
-    const auto split = [&](Slot& s) {
-        return LaneWeights{static_cast<const unsigned char*>(s.buffer.base),
-            reinterpret_cast<const std::uint16_t*>(static_cast<const unsigned char*>(s.buffer.base) + code_bytes)};
+    const std::uint64_t image_bytes = code_bytes + static_cast<std::uint64_t>(groups) * chunks * kLaneOutputs * 8U * 2U;
+    const auto split = [&](void* base) {
+        return LaneWeights{static_cast<const unsigned char*>(base),
+            reinterpret_cast<const std::uint16_t*>(static_cast<const unsigned char*>(base) + code_bytes)};
     };
+    LaneKey key;
+    key.width = site.width; key.outputs = site.outputs; key.count = site.segments.count;
+    for (unsigned m = 0; m < key.count; ++m) { key.weights[m] = site.segments.weights[m]; key.first[m + 1U] = site.segments.first[m + 1U]; }
     const unsigned epoch = lane_epoch().load(std::memory_order_relaxed);
-    for (auto& s : slots) {
-        bool same = s.buffer.base && s.epoch == epoch && s.width == site.width && s.outputs == site.outputs && s.count == site.segments.count;
-        for (unsigned m = 0; same && m < s.count; ++m)
-            same = s.weights[m] == site.segments.weights[m] && s.first[m + 1U] == site.segments.first[m + 1U];
-        if (same) { s.used = ++clock; return split(s); }
+    auto& budget = lane_residency();
+    if (resident.has_stale(epoch)) {
+        if (hipDeviceSynchronize() != hipSuccess) throw std::runtime_error("q8_rows: lane resident release");
+        for (const auto& e : resident.take_stale(epoch, budget))
+            if (hipFree(e.base) != hipSuccess) throw std::runtime_error("q8_rows: lane resident release");
     }
-    Slot& s = slots[0].used <= slots[1].used ? slots[0] : slots[1];
-    s.buffer.reserve(code_bytes + static_cast<std::uint64_t>(groups) * chunks * kLaneOutputs * 8U * 2U);
-    s.width = site.width; s.outputs = site.outputs; s.count = site.segments.count; s.epoch = epoch; s.used = ++clock;
-    for (unsigned m = 0; m < s.count; ++m) { s.weights[m] = site.segments.weights[m]; s.first[m + 1U] = site.segments.first[m + 1U]; }
-    const auto result = split(s);
+    if (void* hit = resident.find(key, epoch)) return split(hit);
+    for (auto& s : slots)
+        if (s.buffer.base && s.epoch == epoch && s.key == key) { s.used = ++clock; return split(s.buffer.base); }
+    if (!budget.resolved()) {
+        std::size_t free_bytes = 0, total_bytes = 0;
+        if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess) { (void)hipGetLastError(); free_bytes = 0; }
+        budget.resolve(free_bytes, lane_resident_override_mib());
+    }
+    // No allocation while the stream is being captured: such an image uses the scratch slots as before.
+    hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing(stream, &capture) != hipSuccess) { (void)hipGetLastError(); capture = hipStreamCaptureStatusActive; }
+    void* base = nullptr;
+    if (capture == hipStreamCaptureStatusNone && budget.admit(image_bytes)) {
+        // An allocation failure leaves this image to the scratch slots (same bytes, repacked per use).
+        if (hipMalloc(&base, image_bytes) == hipSuccess) resident.add(key, base, image_bytes, epoch);
+        else { (void)hipGetLastError(); budget.release(image_bytes); base = nullptr; }
+    }
+    if (!base) {
+        Slot& s = slots[0].used <= slots[1].used ? slots[0] : slots[1];
+        s.buffer.reserve(image_bytes);
+        s.key = key; s.epoch = epoch; s.used = ++clock;
+        base = s.buffer.base;
+    }
+    const auto result = split(base);
     const std::uint64_t threads = static_cast<std::uint64_t>(groups) * chunks * kLaneOutputs * 16U;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, lane_pack_weights_kernel<Site>, dim3(static_cast<unsigned>((threads + 255U) / 256U)), dim3(256U), 0, stream, site,
         const_cast<unsigned char*>(result.codes), const_cast<std::uint16_t*>(result.scales), groups);

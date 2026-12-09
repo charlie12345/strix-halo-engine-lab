@@ -64,6 +64,10 @@ struct HipMtpResources::Impl {
     HipRuntimeAllocationDescription pool_lease;
     hipStream_t stream=nullptr;
     bool pending=false,failed=false,deferred=false;
+    // complete()'s status words: pinned, so the readback is one in-stream copy before the one stream wait
+    // (a pageable destination is a host-blocking staged copy). Freed after ~Impl has destroyed the stream.
+    struct PinnedFree {void operator()(std::uint32_t* host) const noexcept {(void)hipHostFree(host);}};
+    std::unique_ptr<std::uint32_t,PinnedFree> status_host;
     session::CyclePackProof packed; // STRIX_SERVE_CYCLE_PACK: fenced by complete_packed
     std::array<std::uint64_t,3> deferred_counts{};
     mutable bool validation_entry=false;
@@ -278,8 +282,15 @@ void HipMtpResources::complete() {
         std::array<std::uint32_t,2> status{};
         if(!p.packed.consume(status)) {
             const auto source=view(HipMtpBuffer::status);
-            hip_check_message(hipMemcpyAsync(status.data(),reinterpret_cast<const void*>(source.address),8U,hipMemcpyDeviceToHost,p.stream),"MTP status transfer failed");
+            if(!p.status_host) {
+                void* host=nullptr;
+                hip_check_message(hipHostMalloc(&host,sizeof(status),hipHostMallocDefault),"MTP status pinned allocation failed");
+                p.status_host.reset(static_cast<std::uint32_t*>(host));
+            }
+            hip_check_message(hipMemcpyAsync(p.status_host.get(),reinterpret_cast<const void*>(source.address),sizeof(status),
+                hipMemcpyDeviceToHost,p.stream),"MTP status transfer failed");
             hip_check_message(device::hip_wait_stream(p.stream),"MTP native completion failed");
+            status={p.status_host.get()[0],p.status_host.get()[1]};
         }
         p.guard->require_original();
         require(!status[0] && !status[1],"MTP native first-error status is nonzero");p.pending=false;p.deferred=false;

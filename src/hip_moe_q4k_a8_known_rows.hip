@@ -690,6 +690,14 @@ __global__ __launch_bounds__(256) void down_window_q20(const unsigned char* weig
         if(owner==0U)view.rawdots[csr.rows[begin+a]][csr.slots[begin+a]*hidden+row]=acc[a];
     }
 }
+template<class View> struct WmmaWindowView : View {
+    CsrRows csr;
+    unsigned window_rows;
+    bool quantize_down;
+};
+template<class T> __device__ __forceinline__ T* at(T* const* v,unsigned r) {
+    return v[r];
+}
 template<class T> __device__ __forceinline__ T* at(StridedRows<T> v,unsigned r) {
     return reinterpret_cast<T*>(reinterpret_cast<std::uintptr_t>(v.base)+static_cast<unsigned long long>(r)*v.stride);
 }
@@ -1228,7 +1236,7 @@ __device__ __forceinline__ uint2 f16_scaled_s8(unsigned w,float a) {
 // halves project_quantized_prefill_f16g<201> stages without the image: the same K32 butterfly (moe_core::h32::butterfly
 // over the same 8-value fragments and lane pairs), the same scale 2^(e - 1) and the same f16_pair rounding, once per row
 // instead of once per (slot, output tile). hidden % 256 == 0: every group of four lanes is active together.
-template<bool H32=false>
+template<bool H32=false,bool ClearDownMax=true>
 __global__ __launch_bounds__(256) void f16_prefill_prologue(PrefillRows v,unsigned hidden,unsigned top_k,unsigned experts,
     unsigned clear_words,uint4* a16) {
     const unsigned r=blockIdx.x,t=threadIdx.x;
@@ -1240,7 +1248,7 @@ __global__ __launch_bounds__(256) void f16_prefill_prologue(PrefillRows v,unsign
     for(unsigned i=t;i<clear_words;i+=256U)clear[i]=0.0F;
     __syncthreads();
     if(t<top_k&&(at(v.routes,r)[t]>=experts||!isfinite(at(v.route_weights,r)[t])))atomicOr(&route_bits,invalid_route);
-    if(t<top_k)at(v.down_sums,r)[t]=0;
+    if constexpr(ClearDownMax) if(t<top_k)at(v.down_sums,r)[t]=0;
     const auto* x=reinterpret_cast<const unsigned short*>(at(v.input,r));
     float m=0.0F;
     for(unsigned k=t;k<hidden;k+=256U)m=fmaxf(m,fabsf(__uint_as_float(static_cast<unsigned>(x[k])<<16U)));
@@ -1304,11 +1312,12 @@ __device__ __forceinline__ void f16_pipeline(unsigned steps,const Fetch& fetch,c
 // so it keeps the HIP default bound (one 16-wave CTA per WGP at its register count).
 constexpr unsigned prefill_core2_project_min_waves(unsigned tune,unsigned core){return core==97U?1U:prefill_core2_min_waves(tune,core);}
 template<bool Q5K,unsigned Tune,unsigned Core=0U,bool HdrReuse=false,class Tile=F16TileX<Tune,Core>,
-         bool Persistent=false,bool CodeImage=false>
+         bool Persistent=false,bool CodeImage=false,bool CompactActivation=false>
 __global__ __launch_bounds__((Tile::Threads),prefill_core2_project_min_waves(Tune,Core)) void project_quantized_prefill_f16x(const unsigned char* gate,const unsigned char* up,PrefillRows view,
     unsigned hidden,unsigned outputs,std::conditional_t<CodeImage,uint4*,const uint4*> a16) {
     static_assert(!Persistent || (Core == 0U && f16_code_operand<Tile>));
     static_assert(!CodeImage || (Tune == 64U && Core == 0U && f16_code_operand<Tile>));
+    static_assert(!CompactActivation || (Core == 0U && !CodeImage && !f16_code_operand<Tile>));
     unsigned worker_batch = blockIdx.y;
     do {
 #define STRIX_F16X_BATCH_TILE const unsigned batch=worker_batch,tile=blockIdx.x;
@@ -1316,7 +1325,9 @@ __global__ __launch_bounds__((Tile::Threads),prefill_core2_project_min_waves(Tun
 #define STRIX_F16X_HDR_REUSE HdrReuse
 #define STRIX_F16X_TILE Tile
 #define STRIX_F16X_PROJECT_CODE_IMAGE CodeImage
+#define STRIX_F16X_PROJECT_COMPACT_ACTIVATION CompactActivation
 #include "moe_core/hip_moe_f16x_project_body.inc"
+#undef STRIX_F16X_PROJECT_COMPACT_ACTIVATION
 #undef STRIX_F16X_PROJECT_CODE_IMAGE
 #undef STRIX_F16X_TILE
 #undef STRIX_F16X_HDR_REUSE
@@ -1414,10 +1425,11 @@ __global__ __launch_bounds__(F16Tile<Tune>::Threads,prefill_core2_min_waves(Tune
 // A16 (DA16 image trait): copy the batch's 16-bit A image into LDS. The producer uses the same FP16 or BF16
 // conversion the plain down would perform, based on the panel's operand.
 template<unsigned Type,unsigned Tune,bool RoundDots,bool A16=false,class Tile=F16Tile<Tune>,
-         bool CompactDots=false,bool Persistent=false>
+         bool CompactDots=false,bool Persistent=false,bool CompactActivation=false>
 __global__ __launch_bounds__(Tile::Threads,prefill_core2_min_waves(Tune,0U)) void down_prefill_f16x_kq(const unsigned char* weights,
     PrefillRows view,unsigned hidden,unsigned width,const uint4* image=nullptr) {
     static_assert(!Persistent || f16_code_operand<Tile>);
+    static_assert(!CompactActivation || (f16_code_operand<Tile> && !A16 && (Tune&512U)==0U));
     constexpr unsigned Core=0U;
     using KQ=F16xKQuantDown<Type>;
     const FuseArgT<0U> fuse{};
@@ -1431,7 +1443,9 @@ __global__ __launch_bounds__(Tile::Threads,prefill_core2_min_waves(Tune,0U)) voi
 #define STRIX_F16X_DOWN_COMPACT CompactDots
 #define STRIX_F16X_DOWN_A16 A16
 #define STRIX_F16X_TILE Tile
+#define STRIX_F16X_DOWN_COMPACT_ACTIVATION CompactActivation
 #include "moe_core/hip_moe_f16x_down_body.inc"
+#undef STRIX_F16X_DOWN_COMPACT_ACTIVATION
 #undef STRIX_F16X_TILE
 #undef STRIX_F16X_DOWN_A16
 #undef STRIX_F16X_DOWN_COMPACT
@@ -1688,6 +1702,7 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
     if((a8&&window.down_type!=7U&&window.down_type!=8U&&!gsq_a8::down_type(window.down_type))||((q5k||q20||iq)&&!a8))
         throw std::invalid_argument("A8 window down/gate format combination is invalid");
     const auto count=static_cast<unsigned>(rows.size()),groups=request.shape.rows/32U;
+    const auto live_rows=active?active:count;
     const bool wide=count>max_union_rows;
     // Views of every row (the cleared regions and the down views must not alias any of them).
     std::vector<DeviceBytes> clears,row_views,down_views,down_disjoint;
@@ -1735,6 +1750,10 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
     }
     const CsrRows csr_rows{p.csr.summary,p.csr.offsets,p.csr.touched,p.csr.rows,p.csr.slots,p.csr.experts,p.csr.begins};
     const bool step16 = count==16U && cohort_step_rows()==16U;
+    const auto active_rows = active ? active : count;
+    const bool wmma = wmma_window_enabled() && (a8 || !wide) && wmma_window_supported(request.shape.hidden, request.shape.rows,
+        active_rows, request.gate_type, request.up_type, window.down_type);
+    if(wmma) hip::arch::require_current_device(hip::arch::LaunchRequirement::Rdna3Layout);
     static const unsigned r16_project_g=[] {
         const char* value=::strix::levers::raw("STRIX_MOE_R16_PROJECT_G");
         if(!value)return strix::cohort_auto()?4U:16U;
@@ -1753,7 +1772,10 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
             v.sums[r]=const_cast<int*>(p.rows.sums[r]);v.status[r]=p.rows.status[r];v.clear[r]=clear_rows[r];
         }
         v.csr=csr_rows;
-        enqueue_prologue(request,v,count,clear_words,stream,active,step16?16U:8U);
+        // Float Q5_1 down stages a bounded number of assignments per CTA.
+        // Repeated expert slots can outnumber live rows in an uncapped batch.
+        const auto batch_cap=step16?16U:8U;
+        enqueue_prologue(request,v,count,clear_words,stream,active,wmma?wmma_batch:a8?batch_cap:std::min(batch_cap,live_rows));
     } else {
         // Wide cohort union: every row column into the workspace table region (q51_known_rows::ScratchLayout::tables),
         // then the narrow launches' kernels over the device columns.
@@ -1782,20 +1804,49 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
             column.template operator()<unsigned>(column_status),column.template operator()<float>(column_output),
             column.template operator()<signed char>(column_down_codes),column.template operator()<float>(column_down_deltas),
             column.template operator()<int>(column_down_sums),column.template operator()<float>(column_rawdots)};
-        enqueue_prologue(request,v,count,clear_words,stream,active,8U);
+        enqueue_prologue(request,v,count,clear_words,stream,active,wmma?wmma_batch:8U);
     }
     const auto* gate=reinterpret_cast<const unsigned char*>(rows.front().gate.address);
     const auto* up=reinterpret_cast<const unsigned char*>(rows.front().up.address);
-    const dim3 project_grid(request.shape.rows/32U,count*request.shape.top_k);
+    const dim3 project_grid(request.shape.rows/32U,live_rows*request.shape.top_k);
     // STRIX_MOE_GATEUP_CHUNK=5: half the Q4_K blocks in registers at a time (same sums).
     static const bool half_chunk=[]{const char* v=::strix::levers::raw("STRIX_MOE_GATEUP_CHUNK");return v && v[0]=='5';}();
     const auto launch=[&]<class View>(const View& view) {
+        if(wmma) {
+            using WmmaView=WmmaWindowView<View>;
+            const WmmaView rows_view{view,csr_rows,count,a8};
+            const unsigned assignments=active_rows*request.shape.top_k;
+            const unsigned batches=std::min(assignments,request.shape.experts+(assignments+wmma_batch-1U)/wmma_batch);
+            constexpr unsigned waves=16U;
+            static_assert(wmma_window_intermediate_tile==8U*waves && wmma_window_hidden_tile==16U*waves);
+            const dim3 project_tiles(batches,request.shape.rows/wmma_window_intermediate_tile);
+            if(q5k) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_wmma<true,waves,false,false,WmmaView>),
+                project_tiles,dim3(32U*waves),0,stream,gate,up,rows_view,request.shape.hidden,request.shape.rows,0.0F);
+            else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_wmma<false,waves,false,false,WmmaView>),
+                project_tiles,dim3(32U*waves),0,stream,gate,up,rows_view,request.shape.hidden,request.shape.rows,0.0F);
+            hip_check(hipGetLastError(),"A8 window WMMA gate/up");
+            if(!a8) return;
+
+            const auto* down=reinterpret_cast<const unsigned char*>(window.down_weights.address);
+            const dim3 down_tiles(batches,request.shape.hidden/wmma_window_hidden_tile);
+            const auto project_down=[&]<unsigned Width>() {
+                if(window.down_type==7U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_wmma<true,waves,false,false,false,WmmaView,Width>),
+                    down_tiles,dim3(32U*waves),0,stream,down,rows_view,request.shape.hidden,request.shape.rows);
+                else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_wmma<false,waves,false,false,false,WmmaView,Width>),
+                    down_tiles,dim3(32U*waves),0,stream,down,rows_view,request.shape.hidden,request.shape.rows);
+            };
+            if(request.shape.rows==max_rows) project_down.template operator()<max_rows>();
+            else project_down.template operator()<512U>();
+            hip_check(hipGetLastError(),"A8 window WMMA down");
+            return;
+        }
         constexpr bool table_rows=std::is_same_v<View,DeviceRowsTable>;
-        // Gate/up row groups: 16 at the opt-in R16 step, 2 for R2, otherwise 4 (wide cohort unions too).
+        // Keep the full-owner group sizes. Padded float R4/R8 with at most
+        // two live rows can reuse the R2 form after the prologue caps batches.
         const auto by_width=[&](auto&& body) {
             if constexpr(table_rows) body.template operator()<4U>();
             else if(step16) body.template operator()<16U>();
-            else if(count==2U) body.template operator()<2U>();
+            else if(count==2U || (!a8 && count<=8U && live_rows<=2U)) body.template operator()<2U>();
             else body.template operator()<4U>();
         };
         // Down batches: 16 at R16, whole R2 / R4, otherwise the 8-assignment CSR batch (wide cohort unions too).
@@ -2174,9 +2225,15 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
     if(request.input!=InputKind::bf16)throw std::invalid_argument("A8 prefill K-quant envelope requires BF16 input rows");
     const bool gate_a8=form==kquant_gate_a8_form;
     const bool code_operand=form==kquant_bf16_code_form;
+    const bool compact_activation=form==kquant_bf16_activation_form;
+    if(compact_activation&&(clamp||w4a4_gate||rows.rawdots_bf16||!rows.code_activation_bf16||
+        rows.output.stride<static_cast<std::uint64_t>(shape.top_k)*shape.rows*2U||
+        rows.output.stride%16U!=0U||reinterpret_cast<std::uintptr_t>(rows.output.base)%16U!=0U||
+        !rows.output.base))
+        throw std::invalid_argument("Compact BF16 SwiGLU requires the plain FP16 gate/up and BF16 code-scale down");
     if(code_operand&&(clamp||rows.rawdots_bf16))
         throw std::invalid_argument("BF16 code prefill requires unclamped gate/up and FP32 or compact BF16 slot dots");
-    if(form!=3&&!gate_a8&&!code_operand)throw std::invalid_argument("A8 prefill K-quant envelope: unsupported form");
+    if(form!=3&&!gate_a8&&!code_operand&&!compact_activation)throw std::invalid_argument("A8 prefill K-quant envelope: unsupported form");
     // The Q5_K gate/up trait is bound on the unclamped f16x entries (plain and DA16); the clamped entries are Q4_K only.
     if(gate_q5k&&(gate_a8||clamp))
         throw std::invalid_argument("A8 prefill K-quant envelope: Q5_K gate/up runs the unclamped FP16 form only");
@@ -2199,7 +2256,7 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
     const bool down_a8=gate_a8&&kquant_down_uses_a8(down_type);
     // tap: the calibration capture reads the FP32 h rows of the plain schedule (no DA16 image, no panels).
     const bool tap=prefill_tap_plain();
-    const bool want_da16=!gate_a8&&!w4a4_gate&&!tap&&prefill_da16_kquant();
+    const bool want_da16=!gate_a8&&!w4a4_gate&&!tap&&!compact_activation&&prefill_da16_kquant();
     const bool da16=want_da16&&da16_image_width()>=shape.rows&&
         image_halves*2U<=da16_image_bytes()&&shape.rows%64U==0U;
     if(want_da16&&!da16) {
@@ -2319,7 +2376,13 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
                     "A8 prefill K-quant down maxima clear");
         } else {
             if(!code_operand)a16=f16_prefill_a16();
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, f16_prefill_prologue,dim3(count),dim3(256),0,stream,rows,shape.hidden,shape.top_k,shape.experts,clear_words,a16);
+            if(compact_activation) {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(f16_prefill_prologue<false,false>),dim3(count),dim3(256),0,stream,
+                    rows,shape.hidden,shape.top_k,shape.experts,clear_words,a16);
+            } else {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, f16_prefill_prologue,dim3(count),dim3(256),0,stream,
+                    rows,shape.hidden,shape.top_k,shape.experts,clear_words,a16);
+            }
             hip_check(hipGetLastError(),"FP16 prefill prologue (K-quant envelope)");
         }
         const unsigned blocks=PrefillCsrPlan::blocks_for(count,shape.top_k);
@@ -2362,7 +2425,21 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
                 if(gate_q5k)launch.template operator()<true>();else launch.template operator()<false>();
             }
         };
-        if(w4a4_gate&&w4a4_rot(*w4a4_gate)) {
+        if(compact_activation) {
+            const auto gate_compact=[&]<class Panel,unsigned GateTune>() {
+                const auto launch=[&]<bool Q5K>() {
+                    constexpr auto kernel=project_quantized_prefill_f16x<Q5K,GateTune,0U,true,Panel,false,false,true>;
+                    prefill_resources<kernel,Panel::Threads>("gate_up_bf16_activation",GateTune);
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel,dim3(shape.rows/(Panel::Columns/2U),batches),dim3(Panel::Threads),0,stream,
+                        gate,up,rows,shape.hidden,shape.rows,a16);
+                };
+                if(gate_q5k)launch.template operator()<true>();else launch.template operator()<false>();
+            };
+            if(gate_panel==wide)gate_compact.template operator()<Gate128,PanelTune>();
+            else if(gate_panel==small)gate_compact.template operator()<Gate64,PanelTune>();
+            else gate_compact.template operator()<F16TileX<Tune,0U>,Tune>();
+        }
+        else if(w4a4_gate&&w4a4_rot(*w4a4_gate)) {
             // Rot form: a CSR batch (64 or 128 assignments) is a tile of the grouped GEMM; h goes straight to the FP32 rows
             // the down of this envelope reads, then one launch leaves the max |h| word of each slot.
             namespace r4=::strix::moe_core::grouped_iu4a4_csr;
@@ -2485,6 +2562,23 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
                         grid,dim3(Panel::Threads),0,stream,down_weights,rows,shape.hidden,shape.rows,static_cast<const uint4*>(nullptr));
                 }
             };
+            if constexpr(!Round) if(compact_activation) {
+                // Use the incumbent output width so compact h also halves the input bytes
+                // issued by the down grid, including repeated reads across its column tiles.
+                const auto launch=[&]<unsigned Routes,unsigned Columns>() {
+                    using Panel=Bf16CodeGroupedPanel<weight,small,Routes,Columns>;
+                    constexpr auto kernel=down_prefill_f16x_kq<Type,CodeTune,false,false,Panel,Compact,false,true>;
+                    prefill_resources<kernel,Panel::Threads>("down_bf16_activation",Routes);
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout,kernel,dim3(shape.hidden/Columns,batches),dim3(Panel::Threads),0,stream,
+                        down_weights,rows,shape.hidden,shape.rows,static_cast<const uint4*>(nullptr));
+                };
+                if(cap==128U)launch.template operator()<128U,Tile::Columns>();
+                else if(cap==64U)launch.template operator()<64U,Tile::Columns>();
+                else if(down_panel==wide)launch.template operator()<CodeGate::Batch,128U>();
+                else if(down_panel==small)launch.template operator()<CodeGate::Batch,64U>();
+                else launch.template operator()<CodeGate::Batch,Tile::Columns>();
+                return;
+            }
             if constexpr(!Round) if(code_operand) {
                 const auto code=[&]<unsigned Routes>() {
                     using Panel=Bf16CodeGroupedPanel<weight,small,Routes>;
@@ -2552,7 +2646,7 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
     // The caller selected the integer W4A4 body for this layer (expert_gemm_select) and bound its image.
     if(w4a4&&w4a4->down_a4){enqueue_prefill_w4a4(request,rows,count,clear_words,*w4a4,stream);return;}
     // K-quant down, top_k > 10, expert rows > 640 or a SwiGLU clamp: the K-quant envelope (plain f16x schedule).
-    if(form==kquant_gate_a8_form||form==kquant_bf16_code_form||down_type==12U||down_type==13U||down_type==14U||request.shape.top_k>10U||request.shape.rows>max_rows||std::isfinite(request.swiglu_limit)) {
+    if(form==kquant_gate_a8_form||form==kquant_bf16_code_form||form==kquant_bf16_activation_form||down_type==12U||down_type==13U||down_type==14U||request.shape.top_k>10U||request.shape.rows>max_rows||std::isfinite(request.swiglu_limit)) {
         enqueue_prefill_kquant(request,rows,count,clear_words,gate,up,down_type,down_weights,stream,form,w4a4);
         return;
     }
@@ -3490,8 +3584,8 @@ struct KQuantPromptScratch {
 KQuantPromptScratch& kquant_prompt_scratch(){static KQuantPromptScratch s;return s;}
 // The pass scratch layout is the shared plan's (the effective config charges the same bytes).
 moe_prompt_pass::EnvelopeLayout kquant_prompt_layout(unsigned rows,unsigned hidden,unsigned inter,unsigned experts,
-    unsigned top_k,bool compact_rawdots=false) {
-    return moe_prompt_pass::envelope_layout(rows,hidden,inter,experts,top_k,compact_rawdots);
+    unsigned top_k,bool compact_rawdots,bool compact_activation) {
+    return moe_prompt_pass::envelope_layout(rows,hidden,inter,experts,top_k,compact_rawdots,compact_activation);
 }
 // BF16 round to nearest even of an FP32 value (NaN stays NaN).
 __device__ __forceinline__ unsigned kquant_prompt_bf16(float x) {
@@ -3574,10 +3668,15 @@ static void kquant_prompt_tap(const KQuantPromptRows& p,const PrefillRows& v,uns
 }
 bool kquant_prompt_supported(const KQuantPromptRows& p) noexcept {
     const bool h32=moe_core::h32::paired(p.gate_type,p.up_type,p.down_type);
-    const bool weights=h32 ? p.intermediate<=max_rows && p.top_k<=max_top_k :
-        kquant_f16_weights_supported(p.gate_type,p.up_type,p.down_type);
-    return weights&&!(h32&&p.compact_rawdots)&&
-        kquant_f16_geometry_supported({p.hidden,p.intermediate,p.experts,p.top_k})&&p.intermediate%64U==0U&&
+    const Geometry g{p.hidden,p.intermediate,p.experts,p.top_k};
+    // Q4_K gate/up + Q5_1 down runs the f16x Q5_1 down body (enqueue_prefill form 3): FP16 products and FP32 slot dots
+    // only, and a W4A4 image only when it owns the down too (moe_q4k_a8_contract.hpp prompt_q51_down_weights).
+    const bool q51=!h32&&prompt_q51_down_weights(p.gate_type,p.up_type,p.down_type);
+    const bool weights=h32 ? p.intermediate<=max_rows && p.top_k<=max_top_k && kquant_f16_geometry_supported(g) :
+        q51 ? prompt_envelope_supported(p.gate_type,p.up_type,p.down_type,g)&&!p.compact_rawdots&&
+              p.operand==KQuantPromptOperand::F16Product&&(!p.w4a4||p.w4a4->down_a4) :
+        prompt_envelope_supported(p.gate_type,p.up_type,p.down_type,g);
+    return weights&&!(h32&&p.compact_rawdots)&&p.intermediate%64U==0U&&
         p.top_k<=q51_known_rows::prefill_max_top_k&&p.rows>=16U&&p.rows%8U==0U&&p.gate&&p.up&&p.down&&
         p.input.base&&p.routes.base&&p.route_weights.base&&p.output.base&&p.input.stride>=2ULL*p.hidden&&
         p.output.stride>=2ULL*p.hidden&&p.routes.stride>=4ULL*p.top_k&&p.route_weights.stride>=4ULL*p.top_k&&
@@ -3594,12 +3693,17 @@ static bool kquant_prompt_w4a4_ready(const KQuantPromptRows& p) noexcept {
     return w.base&&std::max(i4::workspace(chunk,assignments,w4a4_max_tiles(assignments,p.experts,i4::tile_rows(1)),p.hidden,
         p.intermediate).bytes,::strix::moe_core::grouped_iu4a4_csr::workspace(chunk,assignments,p.hidden,p.intermediate).bytes)<=w.bytes;
 }
+static bool kquant_prompt_compact_activation(const KQuantPromptRows& p) noexcept {
+    return p.operand==KQuantPromptOperand::Bf16Activation&&!p.w4a4&&
+        !moe_core::h32::paired(p.gate_type,p.up_type,p.down_type)&&!q6p::iu4::tap_active();
+}
 bool kquant_prompt_ready(const KQuantPromptRows& p) noexcept {
     const auto& s=kquant_prompt_scratch();
     const unsigned chunk=moe_prompt_pass::reserved_rows(p.rows,s.pass_rows);
     return kquant_prompt_w4a4_ready(p)&&kquant_prompt_supported(p)&&s.base&&s.hidden==p.hidden&&s.intermediate==p.intermediate&&s.experts==p.experts&&
         s.top_k==p.top_k&&s.pass_rows!=0U&&chunk<=s.rows&&
-        kquant_prompt_layout(chunk,p.hidden,p.intermediate,p.experts,p.top_k,p.compact_rawdots).bytes<=s.bytes;
+        kquant_prompt_layout(chunk,p.hidden,p.intermediate,p.experts,p.top_k,p.compact_rawdots,
+            kquant_prompt_compact_activation(p)).bytes<=s.bytes;
 }
 unsigned kquant_prompt_pass_rows() {
     static const unsigned rows=moe_prompt_pass::rows_for_choice(static_cast<unsigned>(
@@ -3607,13 +3711,14 @@ unsigned kquant_prompt_pass_rows() {
     return rows;
 }
 void reserve_kquant_prompt(unsigned rows,unsigned hidden,unsigned intermediate,unsigned experts,unsigned top_k,
-    bool compact_bf16) {
+    bool compact_bf16,bool compact_activation) {
     if(!kquant_f16_geometry_supported({hidden,intermediate,experts,top_k})||rows<16U)
         throw std::invalid_argument("K-quant prompt rows: geometry outside the envelope contract");
     // One pass: at most kquant_prompt_pass_rows() rows plus 16 rows of slack for a joined tail.
     const unsigned pass=kquant_prompt_pass_rows();
     const unsigned chunk=moe_prompt_pass::reserved_rows(rows,pass);
-    const auto layout=kquant_prompt_layout(chunk,hidden,intermediate,experts,top_k,compact_bf16);
+    const auto layout=kquant_prompt_layout(chunk,hidden,intermediate,experts,top_k,compact_bf16,
+        compact_activation&&!q6p::iu4::tap_active());
     auto& s=kquant_prompt_scratch();
     const bool same_geometry=s.hidden==hidden&&s.intermediate==intermediate&&s.experts==experts&&s.top_k==top_k;
     if(layout.bytes>s.bytes) {
@@ -3634,7 +3739,15 @@ void enqueue_kquant_prompt(const KQuantPromptRows& p,hipStream_t stream) {
     auto& s=kquant_prompt_scratch();
     const bool h32=moe_core::h32::paired(p.gate_type,p.up_type,p.down_type);
     const bool code_operand=!h32&&!p.w4a4&&p.operand==KQuantPromptOperand::Bf16CodeScale;   // H32 and the W4A4 body keep their own arithmetic
-    if(h32) {
+    const bool tap=kquant_prompt_tapped(p);
+    const bool compact_activation=kquant_prompt_compact_activation(p);
+    if(compact_activation) {
+        static const bool witness=[] {
+            std::fprintf(stderr,"MoE prompt rows: moe-kquant-bf16-activation-v1 (TURBO, unqualified)\n");
+            return true;
+        }();
+        (void)witness;
+    } else if(h32) {
         static const bool witness=[]{
             std::fprintf(stderr,"MoE prompt rows: grouped FP16 WMMA H32 IQ4_NL (unqualified)\n");return true;}();
         (void)witness;
@@ -3664,10 +3777,9 @@ void enqueue_kquant_prompt(const KQuantPromptRows& p,hipStream_t stream) {
     rq.up_type=p.up_type;
     for(unsigned r0=0;r0<p.rows;) {
         // Passes of kquant_prompt_pass_rows() rows; a remainder under 16 rows joins this pass (16 rows of slack).
-        const bool tap=kquant_prompt_tapped(p);
         const unsigned n=moe_prompt_pass::next_pass(p.rows-r0,s.pass_rows);
         if(n>s.rows)throw std::invalid_argument("K-quant prompt rows: chunk exceeds the reserved rows");
-        const auto l=kquant_prompt_layout(n,p.hidden,p.intermediate,p.experts,p.top_k,p.compact_rawdots);
+        const auto l=kquant_prompt_layout(n,p.hidden,p.intermediate,p.experts,p.top_k,p.compact_rawdots,compact_activation);
         if(l.bytes>s.bytes)throw std::invalid_argument("K-quant prompt rows: chunk exceeds the reserved scratch");
         const std::uint64_t H=p.hidden,I=p.intermediate,K=p.top_k;
         const auto at=[&](std::size_t off){return s.base+off;};
@@ -3682,7 +3794,7 @@ void enqueue_kquant_prompt(const KQuantPromptRows& p,hipStream_t stream) {
         v.status={reinterpret_cast<unsigned*>(at(l.status)),256U};
         static const bool store_code_bf16 = strix::envcfg::flag("STRIX_PREFILL_MOE_BF16_CODE_ACTIVATION", false,
                                                                    strix::EnvFlagMatch::exact);
-        v.code_activation_bf16 = code_operand && store_code_bf16;
+        v.code_activation_bf16 = compact_activation || (code_operand && store_code_bf16);
         v.output={reinterpret_cast<float*>(at(l.output)),K*I*(v.code_activation_bf16 ? 2U : 8U)};
         v.clear={reinterpret_cast<float*>(at(l.clear)),H*4U};
         v.down_codes={reinterpret_cast<signed char*>(at(l.down_codes)),K*I};
@@ -3696,7 +3808,10 @@ void enqueue_kquant_prompt(const KQuantPromptRows& p,hipStream_t stream) {
             csr(lay.batch_begins)};
         // p.w4a4: kquant_prompt_ready checked the class and its workspace; otherwise the K-quant FP16 envelope.
         prefill_tap_plain()=tap;
-        try { enqueue_prefill(rq,v,n,p.hidden,p.gate,p.up,p.down_type,p.down,stream,code_operand?kquant_bf16_code_form:3,{},tap?nullptr:p.w4a4); }
+        try {
+            const int form=compact_activation?kquant_bf16_activation_form:code_operand?kquant_bf16_code_form:3;
+            enqueue_prefill(rq,v,n,p.hidden,p.gate,p.up,p.down_type,p.down,stream,form,{},tap?nullptr:p.w4a4);
+        }
         catch(...) { prefill_tap_plain()=false; throw; }
         prefill_tap_plain()=false;
         if(tap)kquant_prompt_tap(p,v,n,stream);

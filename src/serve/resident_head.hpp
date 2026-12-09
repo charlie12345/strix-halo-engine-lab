@@ -71,9 +71,16 @@ inline core::screened_head_candidates::View packed_candidate_rows(const weight::
     return {};
 }
 
-enum class ResidentHeadPath { screened, bf16, wide_bf16, compact, tensor, per_row, narrow_bf16 };
+enum class ResidentHeadPath { screened, bf16, wide_bf16, compact, tensor, per_row, narrow_bf16, row_weight_band,
+                              row_weight_band_pick, tensor_mixed_band };
 inline constexpr std::array kResidentHeadPaths{"screened", "bf16", "wide-bf16-mma3", "compact", "tensor", "per-row",
-                                               "narrow-bf16-mma3-padded"};
+                                               "narrow-bf16-mma3-padded", "row-weight-band", "row-weight-band-pick",
+                                               "tensor-mixed-band"};
+
+inline bool resident_head_band_pick_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_RESIDENT_HEAD_BAND_PICK", true, EnvFlagMatch::exact);
+    return enabled;
+}
 
 inline bool resident_head_receipt_enabled() {
     static const bool enabled = envcfg::flag("STRIX_RESIDENT_HEAD_RECEIPT", false, EnvFlagMatch::exact);

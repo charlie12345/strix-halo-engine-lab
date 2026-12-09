@@ -35,7 +35,7 @@ else()
     set(_strix_pkg_required strix-serve strix-skeleton-serve strix-inspect-gguf)
 endif()
 
-set(STRIX_PACKAGE_CORE_TARGETS strix-serve strix-skeleton-serve strix-memory-plan strix-model-describe
+set(STRIX_PACKAGE_CORE_TARGETS strix-serve strix-router strix-skeleton-serve strix-memory-plan strix-model-describe
     strix-qwen-chain-plan strix-deepseek41-expert-server)
 set(STRIX_PACKAGE_TOOLS_TARGETS strix strix-inspect-gguf strix-tokenize strix-model-manifest strix-deepseek41-inspect
     strix-deepseek41-model-describe strix-ds41-prepare-load strix-gemma4-tokenize strix-pack strix-lowbit-pack-plan strix-lowbit-calib-pack)

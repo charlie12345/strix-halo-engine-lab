@@ -6,6 +6,7 @@
 // anchor. Bits = the one-node prime at the same rows (each window runs the one-node kernels on the one-node inputs).
 // Only the Forward calls live here; the pipeline, ring, relayout and their win rule are the shared ones.
 #include "hy4/hip/hy4_hip_forward.hpp"
+#include "strix/pair/wire_mode.hpp"
 #include "hy4/hip/hy4_hip_rows.hpp"
 #include "strix/pair/layer_pipeline.hpp"
 #include "strix/pair/link_mux.hpp"
@@ -184,6 +185,7 @@ inline Prime prime_stages(Forward& f, const std::vector<std::uint32_t>& prompt, 
         strix::pair::PipeOptions po;
         po.validate = layers::stage_validator(identity, map, W, row_bytes);
         po.profile_label = "hy4-stage-prime";
+        po.delivery_verified = strix::pair::agreed_delivery_verified(t);  // negotiated, both ranks the same
         auto pipes = std::make_unique<strix::pair::StagePipes>(
             rank, map, chunks.size(), channel(0U), channel(1U), std::move(po), [stream, W, row_bytes] {
                 return strix::pair::make_hip_pipe_staging(std::size_t{W} * row_bytes, [stream] { return stream; });

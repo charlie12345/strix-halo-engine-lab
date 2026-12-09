@@ -68,6 +68,10 @@ struct PrefixStateCacheIdentityInputs {
     std::uint32_t block_rows = 0;
     std::vector<std::uint32_t> tail_rows;
     std::uint64_t context_tokens = 0;
+    // Content digests the loaders returned for every loaded owner that changes capturable state beyond the GGUF
+    // (converted overlay, decode Q4 pack), in a fixed role order; an absent role is the zero digest. Never a path or
+    // a base name: replacing the bytes at one path must change the key. Empty: no such owner (legacy key unchanged).
+    std::vector<ModelContentIdentity> owner_content;
 };
 
 inline ModelContentIdentity prefix_state_cache_identity(const PrefixStateCacheIdentityInputs& in) {
@@ -92,6 +96,11 @@ inline ModelContentIdentity prefix_state_cache_identity(const PrefixStateCacheId
              static_cast<std::uint64_t>(in.tail_rows.size()), in.context_tokens})
         u64(value);
     for (const auto rows : in.tail_rows) u64(rows);
+    if (!in.owner_content.empty()) {
+        u64(0x4f574e4552434e54ULL);  // "OWNERCNT": loaded-owner content digests follow
+        u64(in.owner_content.size());
+        for (const auto& owner : in.owner_content) digest(owner);
+    }
     return sha256_bytes(frame);
 }
 

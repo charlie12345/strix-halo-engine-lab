@@ -24,6 +24,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <memory>
 #include <limits>
 #include <optional>
@@ -72,9 +73,34 @@ struct Device {
     }
 };
 
+#if !defined(__HIPCC__)
+inline constexpr unsigned kWideProjectionInputs = 3U;  // Q, K, V may read distinct activation rows.
+
+[[nodiscard]] inline bool wide_attention_batch_requested() {
+    static const bool enabled = env_flag_default_off("STRIX_CUDA_GQA_WIDE_PROJECTION_BATCH");
+    return enabled;
+}
+
+inline void trace_wide_projection(unsigned rows, const char* decision, unsigned projections = 0U,
+                                  unsigned inputs = 0U, unsigned batches = 0U) {
+    static const bool trace = env_flag_default_off("STRIX_CUDA_GQA_PROJECTION_TRACE");
+    if (trace)
+        std::fprintf(stderr, "strix-gqa-projection/v1 rows=%u decision=%s projections=%u inputs=%u batches=%u\n",
+                     rows, decision, projections, inputs, batches);
+}
+#endif
+
 struct Workspace {
-    explicit Workspace(WorkspaceShape shape)
+    explicit Workspace(WorkspaceShape shape
+#if !defined(__HIPCC__)
+                       , bool wide_projection = false
+#endif
+                       )
         : activations(shape.activations), partials(shape.partials), a8_codes(shape.a8_codes), a8_scales(shape.a8_scales),
+#if !defined(__HIPCC__)
+          extra_codes(wide_projection ? (kWideProjectionInputs - 1U) * shape.a8_codes : 0U),
+          extra_scales(wide_projection ? (kWideProjectionInputs - 1U) * shape.a8_scales : 0U),
+#endif
           shape_(shape) {}
 
     [[nodiscard]] row_weight_activations::Rows narrow() noexcept { return {a8_codes.data(), a8_scales.data()}; }
@@ -84,13 +110,22 @@ struct Workspace {
     gpu::Buffer<float> partials;
     gpu::Buffer<std::uint8_t> a8_codes;
     gpu::Buffer<float> a8_scales;
+#if !defined(__HIPCC__)
+    gpu::Buffer<std::uint8_t> extra_codes;
+    gpu::Buffer<float> extra_scales;
+#endif
 
 private:
     const WorkspaceShape shape_;
 };
 
 struct TargetWorkspaces {
+#if defined(__HIPCC__)
     explicit TargetWorkspaces(const TargetWorkspaceShapes& shapes) : head(shapes.head), attention(shapes.attention) {}
+#else
+    explicit TargetWorkspaces(const TargetWorkspaceShapes& shapes, bool wide_projection = false)
+        : head(shapes.head), attention(shapes.attention, wide_projection) {}
+#endif
 
     Workspace head;
     Workspace attention;
@@ -209,7 +244,9 @@ public:
             schedule, candidate, native_fp8_attention));
         const auto plan = row_weight_plan(1, outputs, inputs, image->splits(1U));
         const auto reuse = reuse_row_weights() ? (candidate ? 1U : 2U) * device.units : 0U;
-        image->group_attention_rows_ = group_attention_rows && cuda_fp8_attention;
+        static const bool wide_fp8_group = envcfg::flag("STRIX_CUDA_GQA_WIDE_PROJECTION_BATCH", false);
+        image->group_attention_rows_ = cuda_fp8_attention && (group_attention_rows ||
+                                                            (native_fp8_attention && wide_fp8_group));
         const auto local_min_blocks = candidate || image->group_attention_rows_ ? device.units : 0U;
         if (short_w8a8_rows != 0U)
             gpu::check(body::prepare_row_weight_a8(operand, inputs, cap->pdl, image->short_launch_),
@@ -452,9 +489,40 @@ public:
 #endif
     }
 
+    struct Dispatch {
+        unsigned batches{};
+        unsigned row_weight_band_batches{};
+    };
+
+#if !defined(__HIPCC__)
+    [[nodiscard]] bool admit_band_pick(unsigned rows, std::size_t scratch_bytes, const Workspace& work) const {
+        const auto band = activation(rows);
+        const auto chunks = tensor_w8a8_band_pick_chunks(outputs_);
+        return activation_policy_ == TensorActivationPolicy::fixed_int8 && band == TensorActivation::int8_row &&
+            band_launch_.pick_kernels[0] && rows > kTensorW8A16MaxRows &&
+            rows <= chunk_rows(band, work, single_chunk_limit(band)) &&
+            chunks != 0U && rows <= scratch_bytes / sizeof(::strix::head_argmax::Pick) / chunks;
+    }
+
+    [[nodiscard]] gpu::Status project_band_pick(const float* input, unsigned rows, std::span<float> scratch,
+        Workspace& work, gpu::Stream stream, float softcap) const {
+        if (!input || !admit_band_pick(rows, scratch.size_bytes(), work)) return core::row_transforms::invalid;
+        const auto narrowed = work.narrow();
+        GemmQArgs args{{.data = narrowed.codes, .scales = narrowed.scales}, packed_,
+            {.data = scratch.data(), .row_stride_bytes = std::size_t{outputs_} * sizeof(float)}, rows, outputs_, inputs_};
+        if (!body::bind_row_weight_band_args(band_launch_, args)) return core::row_transforms::invalid;
+        if (const auto status = prepare_activations(TensorActivation::int8_row, input, rows, inputs_, work, stream);
+            status != success) return status;
+        return body::enqueue_row_weight_band(band_launch_, args, stream, RowWeightEpilogue::pick, softcap);
+    }
+#endif
+
     [[nodiscard]] gpu::Status project_prepared(TensorActivation activation_format, unsigned rows, float* output,
         unsigned output_pitch, TensorEpilogue epilogue, Workspace& work, gpu::Stream stream, float softcap = 0.0F,
-        bool short_w8a8 = false) const {
+        bool short_w8a8 = false, Dispatch* dispatch = nullptr) const {
+#if defined(__HIPCC__)
+        (void)dispatch;
+#endif
         if (!output || rows == 0U || rows > single_chunk_limit(activation_format) || output_pitch < outputs_ ||
             (epilogue == TensorEpilogue::bf16_softcap && (!(softcap > 0.0F) || !std::isfinite(softcap))))
             return core::row_transforms::invalid;
@@ -483,8 +551,10 @@ public:
             const auto narrowed = work.narrow();
             args.a = {.data = narrowed.codes, .scales = narrowed.scales};
             if (auto band = args; band_launch_ && rows > kTensorW8A16MaxRows &&
-                body::bind_row_weight_band_args(band_launch_, band))
+                body::bind_row_weight_band_args(band_launch_, band)) {
+                if (dispatch) ++dispatch->row_weight_band_batches;
                 return body::enqueue_row_weight_band(band_launch_, band, stream, tail, softcap);
+            }
             if (native_fp8_attention_) {
                 auto launch = launch_;
                 launch.plan = row_weight_plan(rows, outputs_, inputs_, splits(rows));
@@ -571,18 +641,21 @@ public:
             return success;
         }
         constexpr bool mixed = false;
+        constexpr bool grouped_fp8 = false;
         if (wide && (!first_image.tiled_w6_ || rows > w6::kMaxRows)) return std::nullopt;
 #else
         const auto activation = first_image.activation(logical_rows);
+        const bool grouped_fp8 = wide && fp8 && first_image.group_attention_rows_ &&
+                                 activation == TensorActivation::e4m3_row;
         if (first_image.local_group_launch_.local_producer && activation == TensorActivation::bf16)
             if (auto status = project_local_group(input, first, rows, images, projections, epilogue, work, stream,
                                                   logical_rows)) return status;
-        if (wide && first_image.group_attention_rows_ && activation == TensorActivation::e4m3_row &&
+        if (wide && !fp8 && first_image.group_attention_rows_ && activation == TensorActivation::e4m3_row &&
             first_image.wide_launch_.tiled_batch) {
             return project_a8_group(input, first, rows, images, projections, epilogue, work, stream, logical_rows);
         }
         const bool grouped_mixed = first_image.group_attention_rows_ && activation == TensorActivation::bf16;
-        if (wide && !grouped_mixed) return std::nullopt;
+        if (wide && !grouped_mixed && !grouped_fp8) return std::nullopt;
         const bool mixed = (tensor_cuda_row_weight_route(CudaRowWeightRole::dense, logical_rows) ==
                                 CudaRowWeightRoute::w8a16 || grouped_mixed) &&
             first_image.launch_.tight_mixed && first_image.launch_.local_producer;
@@ -602,7 +675,7 @@ public:
                 || image.grouped_tiled_w6()
 #endif
                 ;
-            if ((!mixed && !grouped) || image.format_ != format || image.native_fp8_attention_ != fp8 ||
+            if ((!mixed && !grouped && !grouped_fp8) || image.format_ != format || image.native_fp8_attention_ != fp8 ||
                 (!wide && !mixed && !fp8 && !image.fuse_activation(input, destination(i), image.outputs_, rows)))
                 return std::nullopt;
         }
@@ -628,6 +701,9 @@ public:
             const auto& image = *images[i];
             const auto& launch = fp8 || staged_mixed ? image.launch_ : image.fused_launch_;
             const auto splits = image.splits(rows);
+            if (grouped_fp8 && (!image.group_attention_rows_ || image.activation(logical_rows) != activation ||
+                launch.contract != first_launch.contract ||
+                !tensor_fp8_split_group_admits(rows, image.band_bound(), splits))) return std::nullopt;
             if (launch.local_producer != first_launch.local_producer || launch.pdl != first_launch.pdl ||
                 splits > kTensorAttentionMaxSplits) return std::nullopt;
             const auto columns = body::detail::ceil_div(image.outputs_, body::detail::kTileN);
@@ -655,24 +731,128 @@ public:
             if (status != success) return status;
         }
         const auto tail = epilogue == TensorEpilogue::bf16 ? RowWeightEpilogue::bf16 : RowWeightEpilogue::raw;
-        return body::enqueue_local_row_weight_batch(first_launch, batch, tiles, max_splits, stream, tail, m_tiles);
+        const auto status = body::enqueue_local_row_weight_batch(first_launch, batch, tiles, max_splits, stream, tail, m_tiles);
+        if (grouped_fp8 && status == success) {
+            static const bool trace = envcfg::flag("STRIX_CUDA_GQA_PROJECTION_TRACE", false);
+            if (trace) std::fprintf(stderr,
+                "strix-gqa-projection/v1 rows=%u chunk=%u decision=fp8-split-batch projections=%zu max_splits=%u\n",
+                logical_rows, rows, images.size(), max_splits);
+        }
+        return status;
 #endif
     }
 
+#if !defined(__HIPCC__)
+    using InputProjection = core::InputRowProjection<core::ResidentRowProjection>;
+
+    // The CUDA row-band route uses a full K chain and a raw FP32 destination for each member. Combine
+    // those independent blocks without changing any member's tile geometry or activation quantizer.
+    [[nodiscard]] static std::optional<gpu::Status> project_attention_bands(unsigned width, unsigned rows,
+        std::span<const Image* const> images, std::span<const InputProjection> members, Workspace& work,
+        gpu::Stream stream) {
+        if (!wide_attention_batch_requested()) {
+            trace_wide_projection(rows, "disabled");
+            return std::nullopt;
+        }
+        if (images.size() < 2U || images.size() > members.size() || members.size() > kTensorAttentionGroupMax ||
+            width == 0U || rows <= kTensorW6SmallRows || rows > kTensorW8A8MaxRows)
+            return std::nullopt;
+        const auto cells = std::size_t{rows} * width;
+        if (cells > work.a8_codes.span().size() || rows > work.a8_scales.span().size()) {
+            trace_wide_projection(rows, "chunk-capacity");
+            return std::nullopt;
+        }
+        for (std::size_t i = 0U; i < members.size(); ++i) {
+            const auto& to = members[i].projection;
+            if (!to.output || to.outputs == 0U) return std::nullopt;
+            const auto size = std::size_t{rows} * to.outputs;
+            for (const auto& member : members) {
+                if (!member.input || !core::disjoint_float_ranges(member.input, cells, to.output, size))
+                    return std::nullopt;
+            }
+            for (const auto& earlier : members.first(i))
+                if (!core::disjoint_float_ranges(earlier.projection.output,
+                        std::size_t{rows} * earlier.projection.outputs, to.output, size)) return std::nullopt;
+        }
+        std::array<const float*, kWideProjectionInputs> inputs{};
+        std::array<row_weight_activations::Rows, kWideProjectionInputs> operands{work.narrow()};
+        unsigned inputs_used = 0U;
+        std::array<body::detail::RowBandBatch, 3> batches{};
+        std::array<unsigned, 3> blocks{}, counts{};
+        bool pdl = true;
+        constexpr std::array band_rows{32U, 64U, 128U};
+        for (std::size_t i = 0U; i < images.size(); ++i) {
+            const auto* image = images[i];
+            const auto& [from, to] = members[i];
+            if (!image || !from || !to.output || image->inputs_ != width || image->outputs_ != to.outputs ||
+                image->group_attention_rows_ || image->activation(rows) != TensorActivation::e4m3_row ||
+                !image->band_launch_ || image->chunk_rows(TensorActivation::e4m3_row, work) < rows) {
+                trace_wide_projection(rows, "projection-route");
+                return std::nullopt;
+            }
+            unsigned source = 0U;
+            while (source < inputs_used && inputs[source] != from) ++source;
+            if (source == inputs_used) {
+                if (inputs_used == inputs.size() || cells * source > work.extra_codes.span().size() ||
+                    std::size_t{rows} * source > work.extra_scales.span().size()) {
+                    trace_wide_projection(rows, "input-capacity");
+                    return std::nullopt;
+                }
+                inputs[inputs_used++] = from;
+                if (source != 0U)
+                    operands[source] = {work.extra_codes.data() + cells * (source - 1U),
+                                        work.extra_scales.data() + std::size_t{rows} * (source - 1U)};
+            }
+            const auto& launch = image->band_launch_;
+            GemmQArgs args{{.data = operands[source].codes, .scales = operands[source].scales}, image->packed_,
+                {.data = to.output}, rows, to.outputs, width};
+            if (!body::bind_row_weight_band_args(launch, args)) {
+                trace_wide_projection(rows, "band-geometry");
+                return std::nullopt;
+            }
+            const unsigned band = tensor_w8a8_band_rows(rows, to.outputs, launch.units);
+            const std::size_t bucket = band == 32U ? 0U : band == 64U ? 1U : 2U;
+            const auto m_tiles = (rows + band - 1U) / band;
+            const auto n_tiles = (std::size_t{to.outputs} + kTensorW8A8BandCols - 1U) / kTensorW8A8BandCols;
+            constexpr unsigned max_grid = 0x7fffffffU;
+            if (n_tiles > (max_grid - blocks[bucket]) / m_tiles) return std::nullopt;
+            blocks[bucket] += static_cast<unsigned>(n_tiles) * m_tiles;
+            batches[bucket].members[counts[bucket]++] = {args, blocks[bucket], m_tiles};
+            pdl = pdl && launch.pdl;
+        }
+        for (unsigned i = 0U; i < inputs_used; ++i)
+            if (const auto status = row_weight_activations::enqueue(TensorActivation::e4m3_row, inputs[i], rows,
+                    width, operands[i], stream); status != success) return status;
+        unsigned launched = 0U;
+        for (std::size_t i = 0U; i < batches.size(); ++i) {
+            if (blocks[i] == 0U) continue;
+            if (const auto status = body::enqueue_fp8_row_band_batch(batches[i], blocks[i], band_rows[i], pdl, stream);
+                status != success) return status;
+            ++launched;
+        }
+        trace_wide_projection(rows, "band-batch", static_cast<unsigned>(images.size()), inputs_used, launched);
+        return success;
+    }
+#endif
+
     [[nodiscard]] gpu::Status project(const float* input, unsigned rows, float* output, unsigned output_pitch,
         TensorEpilogue epilogue, Workspace& work, gpu::Stream stream, float softcap = 0.0F,
-        bool short_w8a8 = false) const {
+        bool short_w8a8 = false, Dispatch* dispatch = nullptr) const {
+        if (dispatch) *dispatch = {};
         if (!input || !output || rows == 0U || output_pitch < outputs_ || (short_w8a8 && rows > short_w8a8_rows_))
             return core::row_transforms::invalid;
 #if defined(__HIPCC__)
-        if (const auto register_b = project_register_b(input, rows, output, output_pitch, epilogue, work, stream, softcap))
+        if (const auto register_b = project_register_b(input, rows, output, output_pitch, epilogue, work, stream, softcap)) {
+            if (dispatch) dispatch->batches = 1U;
             return *register_b;
+        }
 #endif
         const auto format = short_w8a8 ? TensorActivation::int8_row : activation(rows);
         const auto limit = chunk_rows(format, work, single_chunk_limit(format));
         if (limit == 0U) return core::row_transforms::invalid;
         for (unsigned first = 0; first < rows;) {
             const unsigned live = std::min(limit, rows - first);
+            if (dispatch) ++dispatch->batches;
             const auto* x = input + std::size_t{first} * inputs_;
             auto* y = output + std::size_t{first} * output_pitch;
             if (format == TensorActivation::bf16 && fuse_activation(x, y, output_pitch, live)) {
@@ -682,7 +862,7 @@ public:
                 if (const auto result = prepare_activations(format, x, live, inputs_, work, stream); result != success)
                     return result;
                 if (const auto result = project_prepared(format, live, y, output_pitch, epilogue, work, stream, softcap,
-                                                         short_w8a8); result != success) return result;
+                                                         short_w8a8, dispatch); result != success) return result;
             }
             first += live;
         }

@@ -53,8 +53,10 @@ std::string_view route_reason_name(RouteReason reason) noexcept {
     }
 }
 
-ReplicaRouter::ReplicaRouter(std::size_t replicas, std::size_t affinity_entries, std::size_t block_bytes, bool work_aware)
-    : block_bytes_(block_bytes), inflight_(replicas, 0), inflight_tokens_(work_aware ? replicas : 0U, 0),
+ReplicaRouter::ReplicaRouter(std::size_t replicas, std::size_t affinity_entries, std::size_t block_bytes,
+    bool work_aware, bool prefer_capacity)
+    : block_bytes_(block_bytes), prefer_capacity_(prefer_capacity), inflight_(replicas, 0),
+      inflight_tokens_(work_aware ? replicas : 0U, 0),
       reserved_kv_bytes_(replicas, 0), sessions_(affinity_entries), chains_(affinity_entries) {
     if (replicas == 0 || replicas > kMaxReplicas) throw std::invalid_argument("replica router: 1..64 replicas");
     if (affinity_entries == 0) throw std::invalid_argument("replica router: affinity_entries must be positive");
@@ -86,7 +88,15 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
         const auto free = states[r].capacity.kv_bytes_free.value_or(0U);
         return request.kv_bytes_required <= free - std::min(free, reserved_kv_bytes_[r]);
     };
-    const auto load = [&](std::size_t r) { return std::max(reported_load(states[r]), inflight_[r]); };
+    const auto load = [&](std::size_t r) -> std::uint64_t {
+        const std::uint64_t reported = reported_load(states[r]);
+        if (!states[r].routed_at_probe) return std::max(reported, inflight_[r]);
+        if (reported == ~0ULL) return reported;
+        // Untracked work (placed outside this router) as of the probe, plus the router's live count.
+        const std::uint64_t untracked = reported - std::min(reported, *states[r].routed_at_probe);
+        const std::uint64_t own = inflight_[r];
+        return untracked > ~std::uint64_t{0} - own ? ~std::uint64_t{0} : own + untracked;
+    };
     const bool work_aware = !inflight_tokens_.empty();
     const auto incoming = estimated_work(request);
     const auto work = [&](std::size_t r) {
@@ -108,10 +118,27 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
     for (std::size_t r = 0; r < n; ++r) {
         if (!usable(r)) continue;
         if (least == kNoReplica) { least = r; continue; }
-        const auto a = load(r), b = load(least);
+        if (less_loaded(r, least)) { least = r; continue; }
+        if (less_loaded(least, r)) continue;
+        if (prefer_capacity_) {
+            // Compare KV only when both workers publish a credit. A legacy/unknown value is not a zero.
+            const auto free_kv = [&](std::size_t i) -> std::optional<std::uint64_t> {
+                const auto kv = states[i].capacity.kv_bytes_free;
+                if (!kv) return {};
+                return *kv - std::min(*kv, reserved_kv_bytes_[i]);
+            };
+            const auto a = free_kv(r), b = free_kv(least);
+            if (a && b && *a != *b) {
+                if (*a > *b) least = r;
+                continue;
+            }
+            if (states[r].capacity.slots_total != states[least].capacity.slots_total) {
+                if (states[r].capacity.slots_total > states[least].capacity.slots_total) least = r;
+                continue;
+            }
+        }
         const double ea = states[r].ewma_ms_per_token, eb = states[least].ewma_ms_per_token;
-        if (less_loaded(r, least) || ((!work_aware || work(r) == work(least)) &&
-                                      a == b && ea > 0 && eb > 0 && ea < eb)) least = r;
+        if (ea > 0 && eb > 0 && ea < eb) least = r;
     }
     if (least == kNoReplica) { last_reason_ = RouteReason::none; return kNoReplica; }
 
@@ -222,6 +249,8 @@ std::optional<ReplicaState> replica_state_from_status(std::string_view status_js
     ReplicaState out;
     const Json* instance = status.find("worker_instance_id");
     if (instance && instance->is_string()) out.worker_instance_id = instance->as_string();
+    const Json* execution = status.find("execution_identity");
+    if (execution && execution->is_string()) out.execution_identity = execution->as_string();
     const Json* capacity = status.find("capacity");
     if (capacity && capacity->is_object()) {
         out.capacity.slots_total = json_u64(capacity->find("slots_total"));

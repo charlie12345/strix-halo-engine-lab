@@ -127,6 +127,48 @@ struct KvProbe : Probe {
     }
 };
 
+struct WideProjectionProbe : Probe {
+    std::optional<bool> result;
+    mutable unsigned grouped_calls{};
+    mutable std::vector<std::size_t> split_calls;
+
+    std::optional<bool> try_wide_grouped_linear(unsigned width, unsigned rows,
+        std::span<const strix::core::InputRowProjection<strix::core::Bf16RowProjection>> members,
+        unsigned projected) const {
+        check(width == Shape::kHiddenWidth && rows == 2U && projected == 6U && members.size() == 8U,
+              "wide projection receives Q/K/V and the two separate tap destinations");
+        check(members[0].input != members[4].input && members[4].input != members[5].input &&
+              members[4].input == members[6].input && members[5].input == members[7].input,
+              "wide projection keeps the member input bindings");
+        ++grouped_calls;
+        return result;
+    }
+
+    bool linear(const float*, unsigned, unsigned, std::span<const strix::core::Bf16RowProjection> projections) const {
+        split_calls.push_back(projections.size());
+        return true;
+    }
+};
+
+void wide_projection_admission() {
+    Buffers b;
+    b.in = {b.a[0], b.a[1], b.a[2]};
+    WideProjectionProbe probe;
+    const auto enqueue = [&] {
+        return ac::enqueue_prepared_gqa<Shape>(probe, true, 0U, 2U, b.in, b.weights, b.work, b.out);
+    };
+    check(enqueue() && probe.grouped_calls == 1U && probe.split_calls == std::vector<std::size_t>{4, 2, 2},
+          "declined batch keeps all incumbent projection calls");
+    probe.result = true;
+    probe.split_calls.clear();
+    check(enqueue() && probe.grouped_calls == 2U && probe.split_calls == std::vector<std::size_t>{1, 1},
+          "admitted batch leaves the two independent tap calls");
+    probe.result = false;
+    probe.split_calls.clear();
+    check(!enqueue() && probe.grouped_calls == 3U && probe.split_calls.empty(),
+          "a failed batch cannot retry after writing projections");
+}
+
 void standalone_kv() {
     Buffers b;
     KvProbe probe;
@@ -256,6 +298,7 @@ void plan_covers_every_block_once() {
 int main() {
     try {
         plan_covers_every_block_once();
+        wide_projection_admission();
         standalone_kv();
         cache_window_geometry();
         prologue_switch();

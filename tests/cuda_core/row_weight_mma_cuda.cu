@@ -6,7 +6,9 @@
 #include "core/row_weight_activations.hpp"
 #include "cuda/core/lowprec/row_weight.cuh"
 #include "cuda/core/lowprec/row_weight_mma.cuh"
+#include "cuda/core/head_argmax.cuh"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -85,11 +87,16 @@ void host_quantize(lp::TensorActivation format, std::span<const float> input, st
     }
 }
 
+struct EmitPick {
+    strix::head_argmax::Pick* out;
+    __device__ void operator()(std::uint32_t row, const strix::head_argmax::Pick& pick) const { out[row] = pick; }
+};
+
 double decode(bool int8, std::uint8_t code) {
     return int8 ? static_cast<double>(static_cast<std::int8_t>(code)) : static_cast<double>(scalar::e4m3(code));
 }
 
-void exercise(lp::Operand weights, unsigned k, cudaStream_t stream) {
+void exercise(lp::Operand weights, unsigned k, lp::DeviceCaps caps, cudaStream_t stream) {
     constexpr std::size_t max_rows = lp::kTensorW8A8MaxRows, n = 200U, pitch = n + 5U;
     constexpr float canary = -999.0F, softcap = 30.0F;
     const bool int8 = weights == lp::int8_row_weight;
@@ -135,6 +142,46 @@ void exercise(lp::Operand weights, unsigned k, cudaStream_t stream) {
         return out;
     };
 
+    if (!int8 && k == 2304U) {
+        constexpr unsigned rows = 512U, second_outputs = 123U;
+        const auto first_plan = lp::row_weight_plan(rows, n, k, 4U);
+        const auto second_plan = lp::row_weight_plan(rows, second_outputs, k, 3U);
+        gpu::RowWeightLaunch launch;
+        check(gpu::prepare_fp8_attention(first_plan, caps, false, launch, 0U, 1U));
+        auto second_launch = launch;
+        second_launch.plan = second_plan;
+        Device<float> scratch(std::max(first_plan.scratch_bytes, second_plan.scratch_bytes) / sizeof(float));
+        auto first = args_for(rows), second = args_for(rows);
+        second.n = second_outputs;
+        constexpr auto epilogue = lp::RowWeightEpilogue::bf16;
+        const std::span<float> work{scratch.data, std::max(first_plan.scratch_bytes, second_plan.scratch_bytes) /
+                                                   sizeof(float)};
+        const auto reference_first = run([&] {
+            return gpu::enqueue_fp8_attention(launch, first, work, stream, epilogue, 0.0F);
+        });
+        const auto reference_second = run([&] {
+            return gpu::enqueue_fp8_attention(second_launch, second, work, stream, epilogue, 0.0F);
+        });
+        Device<float> other(max_rows * pitch);
+        std::vector<float> actual_second(max_rows * pitch, canary);
+        other.put(actual_second);
+        second.output.data = other.data;
+        require(gpu::bind_fp8_attention_args(launch, first_plan, first) &&
+                gpu::bind_fp8_attention_args(launch, second_plan, second), "wide FP8 split batch descriptors");
+        constexpr unsigned second_tile = (n + gpu::detail::kTileN - 1U) / gpu::detail::kTileN;
+        constexpr unsigned tiles = second_tile + (second_outputs + gpu::detail::kTileN - 1U) / gpu::detail::kTileN;
+        constexpr unsigned row_tiles = (rows + gpu::detail::kTileM - 1U) / gpu::detail::kTileM;
+        const gpu::LocalRowWeightBatch batch{{{first, 0U, 4U}, {second, second_tile, 3U}}, 2U};
+        const auto actual_first = run([&] {
+            return gpu::enqueue_local_row_weight_batch(launch, batch, tiles, 4U, stream, epilogue, row_tiles);
+        });
+        other.get(actual_second);
+        require(std::memcmp(reference_first.data(), actual_first.data(), actual_first.size() * sizeof(float)) == 0 &&
+                std::memcmp(reference_second.data(), actual_second.data(), actual_second.size() * sizeof(float)) == 0,
+                "wide FP8 split batch matches staged output and padding bitwise");
+        std::cout << "FP8_SPLIT_BATCH rows=512 members=2 splits=4,3 bitwise=PASS\n";
+    }
+
     double worst = 0.0;
     // units 0: the widest band of the row count; 1 << 30: always the 32-row band; 188: a full RTX PRO 6000 grid.
     for (const unsigned rows : {17U, 33U, 64U, 65U, 129U, 300U, 512U}) {
@@ -150,6 +197,31 @@ void exercise(lp::Operand weights, unsigned k, cudaStream_t stream) {
                     const auto actual = run([&] { return gpu::enqueue_row_weight_band(band, args, stream, epilogue, softcap); });
                     const auto where = name + " rows " + std::to_string(rows) + " band " +
                         std::to_string(lp::tensor_w8a8_band_rows(rows, n, units)) + (pdl ? " pdl" : "");
+                    if (int8 && epilogue == lp::RowWeightEpilogue::bf16_softcap) {
+                        namespace ha = strix::head_argmax;
+                        namespace pick = strix::cuda::core::head_argmax;
+                        constexpr auto tiles = static_cast<unsigned>(lp::tensor_w8a8_band_pick_chunks(n));
+                        Device<ha::Pick> out(rows);
+                        std::vector<ha::Pick> replies(rows);
+                        std::vector<float> guard(max_rows * pitch, canary);
+                        dy.put(guard);
+                        check(gpu::enqueue_row_weight_band(band, args, stream, lp::RowWeightEpilogue::pick, softcap));
+                        check(pick::pick_tile_partials(reinterpret_cast<ha::Pick*>(dy.data), rows, tiles,
+                                                      EmitPick{out.data}, stream));
+                        check(cudaStreamSynchronize(stream));
+                        out.get(replies);
+                        dy.get(guard);
+                        for (std::size_t r = 0; r < rows; ++r) {
+                            const auto reference = ha::reference(std::span(actual).subspan(r * pitch, n));
+                            const auto& got = replies[r];
+                            require(reference.index == got.index && reference.nonfinite == got.nonfinite &&
+                                    std::bit_cast<std::uint32_t>(reference.value) == std::bit_cast<std::uint32_t>(got.value),
+                                    where + ": fused pick differs from materialized BF16-softcap scores");
+                        }
+                        const auto live = std::size_t{rows} * tiles * sizeof(ha::Pick) / sizeof(float);
+                        require(std::ranges::all_of(std::span(guard).subspan(live), [](float value) { return value == canary; }),
+                                where + ": fused picks wrote outside their scratch");
+                    }
                     for (std::size_t r = 0U; r < max_rows; ++r)
                         for (std::size_t c = 0U; c < pitch; ++c) {
                             const auto cell = r * pitch + c;
@@ -202,6 +274,46 @@ void exercise(lp::Operand weights, unsigned k, cudaStream_t stream) {
                 cudaErrorInvalidValue, name + ": refuses an unaligned activation image");
     require(gpu::enqueue_row_weight_band(band, args_for(33U), stream, lp::RowWeightEpilogue::bf16_softcap, 0.0F) ==
             cudaErrorInvalidValue, name + ": refuses a softcap epilogue without a cap");
+
+    if (!int8) {
+        for (const bool pdl : {false, true}) {
+            check(gpu::prepare_row_weight_band(weights, k, 0U, pdl, band));
+            for (const unsigned rows : {33U, 65U, 511U}) {
+                auto first = args_for(rows);
+                auto second = first;
+                second.a.data = da.data + k;
+                second.a.scales = da_scales.data + 1U;
+                second.n -= 11U;
+                const auto expected_first = run([&] {
+                    return gpu::enqueue_row_weight_band(band, first, stream, lp::RowWeightEpilogue::raw, 0.0F);
+                });
+                const auto expected_second = run([&] {
+                    return gpu::enqueue_row_weight_band(band, second, stream, lp::RowWeightEpilogue::raw, 0.0F);
+                });
+                require(expected_first != expected_second, name + ": batch negative control");
+                Device<float> second_output(max_rows * pitch);
+                std::vector<float> actual_second(max_rows * pitch, canary);
+                second_output.put(actual_second);
+                second.output.data = second_output.data;
+                require(gpu::bind_row_weight_band_args(band, first) && gpu::bind_row_weight_band_args(band, second),
+                        name + ": bind e4m3 batch members");
+                const auto bm = lp::tensor_w8a8_band_rows(rows, n, 0U);
+                const auto m_tiles = (rows + bm - 1U) / bm;
+                const auto blocks = [m_tiles](std::size_t cols) {
+                    return m_tiles * static_cast<unsigned>((cols + lp::kTensorW8A8BandCols - 1U) /
+                                                           lp::kTensorW8A8BandCols);
+                };
+                const auto first_end = blocks(first.n), total = first_end + blocks(second.n);
+                const gpu::detail::RowBandBatch batch{{{first, first_end, m_tiles}, {second, total, m_tiles}}};
+                const auto actual_first = run([&] { return gpu::enqueue_fp8_row_band_batch(batch, total, bm, band.pdl, stream); });
+                second_output.get(actual_second);
+                require(std::memcmp(actual_first.data(), expected_first.data(), actual_first.size() * sizeof(float)) == 0 &&
+                        std::memcmp(actual_second.data(), expected_second.data(), actual_second.size() * sizeof(float)) == 0,
+                        name + ": grouped E4M3 projections preserve both input routes and all output bits and canaries");
+            }
+        }
+        std::cout << name << ": ROW_WEIGHT_BAND_BATCH PASS\n";
+    }
 }
 
 } // namespace
@@ -219,8 +331,8 @@ int main() try {
     cudaStream_t stream{};
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     for (const unsigned k : {96U, 2304U}) {
-        exercise(lp::e4m3_row_weight, k, stream);
-        exercise(lp::int8_row_weight, k, stream);
+        exercise(lp::e4m3_row_weight, k, caps, stream);
+        exercise(lp::int8_row_weight, k, caps, stream);
     }
     (void)cudaStreamDestroy(stream);
     std::cout << "ROW_WEIGHT_BAND W8A8 CUDA PASS (" << lp::kTensorW8A8BandIdentity << ", e4m3 + int8, rows 17..512)\n";

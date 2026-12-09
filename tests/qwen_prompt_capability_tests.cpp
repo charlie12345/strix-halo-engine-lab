@@ -266,6 +266,7 @@ int main() try {
     const auto q4 = [&q4_gated] {
         auto m = q4_gated;
         m.fast_gate_v2 = {};
+        m.fast_gate_v2_prompt = {};
         return m;
     }();
     expect(qsa_shape::prefill_eight_heads(q4.attention_heads, q4.kv_heads, q4.head_dim) &&
@@ -817,13 +818,15 @@ int main() try {
                 ((pair.fast_components & kFastPrefillQsaEightHeads) != 0U) == turbo &&
                 numerical_profile_pair(served.options) == pair, "8K BF16 QSA provisional TURBO default has CLI/server parity: " +
                 std::string(tier) + " CLI=" + cli.reason + " " + cli.error + " server=" + served.reason + " " + served.error);
-            // 6b. The shipped Qwen4 receipt keeps the incumbent defaults and qualifies the explicit FAST column.
+            // 6b. The shipped Qwen4 receipts: this file does not admit the whole A8 column, so FAST keeps the exact set
+            // unless the contract holds the prompt-column receipt ([gates] fast_v2_prompt), which selects the FP16
+            // prompt program and the eight-head attention without A8; the explicit FAST column stays qualified.
             const auto gated = [&](const Options& options) {
                 return resolve_effective_config({options, {}, false}, q4_gated, info, file, "other-content", caps, memory);
             };
             const auto gcli = gated(prompt);
             const auto gsrv = gated(server);
-            const bool lossy_default = turbo;
+            const bool lossy_default = turbo || (tier == "fast" && !q4_gated.fast_gate_v2_prompt.empty());
             expect(gcli.admitted && gcli.options.prompt_qsa_eight_heads == lossy_default &&
                 gsrv.options.prompt_qsa_eight_heads == lossy_default &&
                 (gcli.options.capability_prompt_f16 != 0U) == lossy_default &&
@@ -876,9 +879,14 @@ int main() try {
         const auto no_down = qwen_lever::prompt_hc_requests(false, {}, Tier::turbo, true);
         const auto no_norm = qwen_lever::prompt_hc_requests({}, false, Tier::turbo, true);
         const auto fast = qwen_lever::prompt_hc_requests({}, {}, Tier::fast, true);
-        expect(next.down_i8 && next.inject_norm && !no_down.down_i8 && !no_down.inject_norm &&
+        const auto plain = qwen_lever::prompt_hc_requests({}, {}, Tier::turbo, false);
+        const auto plain_off = qwen_lever::prompt_hc_requests({}, false, Tier::turbo, false);
+        const auto exact = qwen_lever::prompt_hc_requests({}, {}, Tier::exact, false);
+        expect(next.down_i8 && next.inject_norm && !no_down.down_i8 && no_down.inject_norm &&
             !no_norm.down_i8 && !no_norm.inject_norm && !fast.down_i8 && !fast.inject_norm,
             "TURBO HC next injection selects both prerequisites and preserves explicit parent off");
+        expect(plain.inject_norm && !plain.down_i8 && !plain_off.inject_norm && !exact.inject_norm && !exact.down_i8,
+            "HC inject+norm is the TURBO default on its own (=0 off); the Q8 down fold stays with the next injection");
     }
 
     // 5b. The decode lever moe-wave-rows (STRIX_QWEN_LEVER_EXT unset = all, the shipped default) keeps the grouped
@@ -889,6 +897,36 @@ int main() try {
             qwen_lever::prompt_grouped_moe_kind(false, false, false) && qwen_lever::prompt_grouped_moe_kind(true, true, true) &&
             !qwen_lever::prompt_grouped_moe_kind(true, false, true) && !qwen_lever::prompt_grouped_moe_kind(true, true, false),
             "grouped prompt MoE kind: wave rows never declines K-quant; H32 needs WMMA and wave rows");
+        // k-a8env: A8 decode vetoes the grouped prompt unless the FP16 envelope owns it (A8 union config with the
+        // grouped Q5_1 down, envelope weight set, WMMA tier, not H32); without A8 nothing changes.
+        for (const bool q51 : {false, true}) for (const bool wmma : {false, true})
+            for (const bool envelope : {false, true}) for (const bool h32 : {false, true}) {
+                for (const bool pending : {false, true}) {
+                    expect(qwen_lever::prompt_grouped_moe_a8_admitted(false, q51, wmma, envelope, h32, pending),
+                        "no A8 set: the grouped prompt admission is unchanged");
+                    expect(qwen_lever::prompt_grouped_moe_a8_admitted(true, q51, wmma, envelope, h32, pending) ==
+                        (pending && q51 && wmma && envelope && !h32),
+                        "A8 set: only the envelope-owned union admits the grouped prompt, and only under the pending "
+                        "admission (gate v2 not run): the default keeps the incumbent per-row route");
+                }
+            }
+        // The contract's gate v2 receipt admits the union in FAST and TURBO only (EXACT / quality have no A8 set).
+        for (const bool receipt : {false, true})
+            expect(qwen_lever::prompt_a8_envelope_gated(qwen_lever::Tier::fast, receipt) == receipt &&
+                qwen_lever::prompt_a8_envelope_gated(qwen_lever::Tier::turbo, receipt) == receipt &&
+                !qwen_lever::prompt_a8_envelope_gated(qwen_lever::Tier::exact, receipt) &&
+                !qwen_lever::prompt_a8_envelope_gated(qwen_lever::Tier::quality, receipt),
+                "A8 envelope gate receipt: FAST and TURBO, never EXACT or quality");
+        // The A8 envelope union auto-selects the envelope at every prompt length; other files keep the 8K regime.
+        for (const std::uint64_t n : {1ULL, 2048ULL, 8191ULL, 8192ULL, 32768ULL}) {
+            const auto judged = qwen_lever::prompt_moe_wmma_auto_tokens(n, true);
+            expect(qwen_lever::prompt_moe_wmma_auto(qwen_lever::Tier::turbo, judged, true) &&
+                qwen_lever::prompt_moe_wmma_auto(qwen_lever::Tier::fast, judged, true) &&
+                !qwen_lever::prompt_moe_wmma_auto(qwen_lever::Tier::exact, judged, true) &&
+                (n < qwen_lever::kPromptMoeWmmaAutoMinTokens || judged == n),
+                "A8 envelope union: FAST/TURBO auto-select at every length, EXACT never");
+            expect(qwen_lever::prompt_moe_wmma_auto_tokens(n, false) == n, "other files keep their prompt length");
+        }
         constexpr std::uint64_t gib = 1ULL << 30U;
         PrefillMemory memory;
         memory.total = memory.available = memory.gtt_limit = 120U * gib;
@@ -948,6 +986,126 @@ int main() try {
                 "8K FAST/TURBO default takes the K-quant WMMA envelope, EXACT the grouped exact chain, for " +
                 std::string(tier) + ": '" + receipt + "'");
         }
+        // The A8 envelope union (Q4_K gate/up + Q5_1 down: the A8 routed set in FAST and TURBO) follows the contract's
+        // gate v2 receipt ([gates] fast_v2_a8_envelope) in FAST and TURBO; without the receipt only the shared pending
+        // admission runs it; EXACT has no A8 set. Off, the A8 column keeps its per-row prompt route and names the
+        // pending union. The command line and the server resolve the same union (one resolver).
+        {
+            // The q4_k pack: typed Q8 HC chain (the FAST column's split-K HC), Q4_K gate/up, Q5_1 down per layer.
+            Builder b;
+            b.m = prompt_manifest(q4, 0, true);
+            for (const auto& t : b.m.tensors) b.offset = std::max(b.offset, (t.absolute_offset + t.byte_size + 255U) / 256U * 256U);
+            const std::uint64_t H = q4.hidden_size, I = q4.moe_intermediate_size, E = q4.num_experts;
+            for (std::uint32_t l = 0; l < q4.hidden_layers; ++l) {
+                const auto p = "blk." + std::to_string(l) + ".";
+                const auto first = b.m.tensors.size();
+                b.add(p + "ffn_gate_inp.weight", {H, E}, 0U, 4U * H * E);
+                b.add(p + "ffn_gate_exps.weight", {H, I, E}, 12U, H / 256U * 144U * I * E);
+                b.add(p + "ffn_up_exps.weight", {H, I, E}, 12U, H / 256U * 144U * I * E);
+                b.add(p + "ffn_down_exps.weight", {I, H, E}, 7U, I / 32U * 24U * H * E);
+                for (auto i = first; i < b.m.tensors.size(); ++i) {
+                    b.m.tensors[i].layer = l;
+                    b.m.tensors[i].role = i == first ? TensorRole::moe_router : TensorRole::moe_expert;
+                }
+            }
+            b.m.layout_identity = model_manifest_layout_identity(b.m);
+            const auto a8_file = b.m;
+            const Environment pending_env{{"STRIX_QWEN_PROFILE_ALLOW_PENDING", "1"}};
+            for (const std::string_view tier : {"exact", "fast", "turbo"})
+            for (const bool gate_receipt : {false, true})
+            for (const bool pending : {false, true}) {
+                // The shipped FAST column receipt (q4_gated); the A8 envelope receipt is judged on both values.
+                auto contract = q4_gated;
+                contract.fast_gate_v2_a8_envelope = gate_receipt ? std::string_view("test-a8-envelope-receipt") :
+                    std::string_view{};
+                Options cli;
+                cli.tokens.resize(8192, 1U);
+                cli.generate_tokens = 1;
+                cli.context_tokens = 16384;
+                cli.context_explicit = true;
+                cli.prompt_capability = true;
+                cli.product_profile_inputs.max_prompt_tokens = cli.tokens.size();
+                cli.product_profile_inputs.allow_pending = pending;
+                cli.product_profile_requested = qwen::profile::parse(tier);
+                cli.product_profile = resolve_request_product_profile(cli, cli.tokens.size());
+                auto server = cli;
+                server.tokens.clear();
+                server.http_serve = true;
+                const Environment env = pending ? pending_env : Environment{};
+                const auto command = resolve_effective_config({cli, env, false}, contract, info, a8_file, "qwen4-content",
+                    caps, memory);
+                const auto served = resolve_effective_config({server, env, false}, contract, info, a8_file,
+                    "qwen4-content", caps, memory);
+                const bool a8_set = tier != "exact";
+                const bool on = a8_set && (gate_receipt || pending);
+                const auto words = command.organization.prompt_capability_receipt + " ";
+                const auto what = std::string(tier) + (gate_receipt ? " receipt" : "") + (pending ? " pending" : "") +
+                    ": " + command.reason + " " + command.error + " '" + words + "'";
+                expect(command.options.q4k_a8g32_gate_up == a8_set && served.options.q4k_a8g32_gate_up == a8_set,
+                    "A8 routed set in FAST and TURBO only: " + what);
+                if (!a8_set) continue;
+                expect(command.options.prompt_grouped_moe == on && served.options.prompt_grouped_moe == on &&
+                    (words.find(" moe_union=a8-envelope ") != std::string::npos) == on,
+                    "A8 envelope union: gate receipt or pending admission, same on CLI and server: " + what);
+                expect((words.find(" a8_envelope_gate=test-a8-envelope-receipt ") !=
+                        std::string::npos) == gate_receipt &&
+                    (words.find(" moe_union=a8-envelope-gate-v2-pending ") != std::string::npos) == !on,
+                    "A8 envelope receipt names the gate, or the pending union when off: " + what);
+                if (!gate_receipt || pending) continue;
+                // Off switch (STRIX_QWEN_PROMPT_MOE_WMMA=0): the A8 column restores its per-row prompt route.
+                cli.prompt_moe_wmma_request = false;
+                const auto off = resolve_effective_config({cli, env, false}, contract, info, a8_file, "qwen4-content",
+                    caps, memory);
+                expect(off.options.q4k_a8g32_gate_up && !off.options.prompt_grouped_moe && !off.options.prompt_moe_wmma &&
+                    (off.organization.prompt_capability_receipt + " ").find(" moe_union=a8-envelope ") == std::string::npos,
+                    "STRIX_QWEN_PROMPT_MOE_WMMA=0 restores the per-row A8 prompt route: " + what);
+            }
+        }
+
+        auto mismatched_gate_up = file;
+        mismatched_gate_up.tensors[mismatched_gate_up.tensors.size() - 2U].ggml_type = 13U;
+        expect(qwen_lever::kquant_prompt_triplets(q4, file) && !qwen_lever::kquant_prompt_triplets(q4, mismatched_gate_up),
+            "compact activation requires a complete matching K-quant triplet at each layer");
+        for (const std::string_view tier : {"exact", "fast", "turbo"}) {
+            Options cli;
+            cli.tokens.resize(1024, 1U);
+            cli.generate_tokens = 1;
+            cli.context_tokens = 4096;
+            cli.context_explicit = true;
+            cli.prompt_capability = true;
+            cli.product_profile_requested = qwen::profile::parse(tier);
+            cli.product_profile = resolve_request_product_profile(cli, cli.tokens.size());
+            const auto without = resolve_effective_config({cli, {}, false}, q4, info, file, "other-content", caps, memory);
+            cli.product_profile_inputs.cli.emplace_back("moe_kquant_bf16_activation", "1");
+            // gate v2 pending: the shared explicit admission refuses the candidate without --allow-pending (and under
+            // EXACT at all) before the route reads it.
+            bool refused = false;
+            try { (void)resolve_request_product_profile(cli, cli.tokens.size()); }
+            catch (const std::invalid_argument&) { refused = true; }
+            expect(refused, "compact activation is refused without --allow-pending while its gate is pending");
+            if (tier == "exact") continue;
+            cli.product_profile_inputs.allow_pending = true;
+            cli.product_profile = resolve_request_product_profile(cli, cli.tokens.size());
+            auto server = cli;
+            server.tokens.clear();
+            server.http_serve = true;
+            const Environment pending{{"STRIX_QWEN_PROFILE_ALLOW_PENDING", "1"}};
+            const auto command = resolve_effective_config({cli, pending, false}, q4, info, file, "other-content", caps, memory);
+            const auto served = resolve_effective_config({server, pending, false}, q4, info, file, "other-content", caps, memory);
+            const auto base = numerical_profile_pair(without.options);
+            const auto pair = numerical_profile_pair(command.options);
+            constexpr auto activation = kFastPrefillMoeKQuantBf16Activation;
+            const bool enabled = tier == "turbo";
+            expect(!(base.fast_components & activation) && ((pair.fast_components & activation) != 0U) == enabled &&
+                numerical_profile_pair_admitted(pair) && pair == numerical_profile_pair(served.options) &&
+                (numerical_profile_pair_identity(pair) != numerical_profile_pair_identity(base)) == enabled &&
+                !qwen_lever::prompt_moe_wmma_request_withdrawn(served.options.prompt_moe_wmma_auto_selected, cli.tokens.size()),
+                "compact activation is explicit TURBO with a common CLI/server prompt identity");
+            cli.prompt_moe_wmma_request = false;
+            const auto disabled = resolve_effective_config({cli, pending, false}, q4, info, file, "other-content", caps, memory);
+            expect(!(numerical_profile_pair(disabled.options).fast_components & activation),
+                "an explicit envelope off suppresses compact activation");
+        }
 
         gguf::FileInfo h32_info;
         auto h32_file = file;
@@ -985,26 +1143,46 @@ int main() try {
             const auto resolve = [&](const Options& options) {
                 return resolve_effective_config({options, {}, false}, q4, h32_info, h32_file, "other-content", caps, memory);
             };
-            expect(dispatch(resolve(prompt).options) == KnownPrefillMoeRows::tiled &&
-                dispatch(resolve(server).options) == KnownPrefillMoeRows::tiled,
-                "native H32 retains the serial rows with the WMMA switch unset");
-            prompt.prompt_moe_wmma_request = true;
-            server.prompt_moe_wmma_request = true;
             const auto cli = resolve(prompt);
             const auto served = resolve(server);
-            const auto expected = tier == "exact" ? KnownPrefillMoeRows::tiled : KnownPrefillMoeRows::grouped;
+            // Default: TURBO only (H32 WMMA is ungated in FAST); FAST takes the envelope on the explicit request.
+            const auto expected = tier == "turbo" ? KnownPrefillMoeRows::grouped : KnownPrefillMoeRows::tiled;
             expect(dispatch(cli.options) == expected && dispatch(served.options) == expected &&
-                cli.options.known_prefix_expert_union == (tier != "exact") &&
-                served.options.known_prefix_expert_union == (tier != "exact"),
-                "native H32 CLI/HTTP selects the full prefill entry without block-GEMV scratch for " + std::string(tier));
-            auto no_a8 = caps;
-            no_a8.a8_runtime = false;
-            const auto without_a8 = [&](const Options& options) {
-                return resolve_effective_config({options, {}, false}, q4, h32_info, h32_file, "other-content", no_a8, memory);
-            };
-            if (tier != "exact")
-                expect(dispatch(without_a8(prompt).options) == expected && dispatch(without_a8(server).options) == expected,
-                    "native H32 selects the same CLI/HTTP prefill entry when the A8 runtime is off");
+                cli.options.known_prefix_expert_union == (tier == "turbo") &&
+                served.options.known_prefix_expert_union == (tier == "turbo"),
+                "native H32 CLI/HTTP selects the full prefill entry without block-GEMV scratch by default only in " +
+                std::string(tier) + " == turbo");
+            if (tier == "fast") {
+                auto asked = prompt;
+                asked.prompt_moe_wmma_request = true;
+                auto asked_served = server;
+                asked_served.prompt_moe_wmma_request = true;
+                const auto asked_cli = resolve(asked), asked_http = resolve(asked_served);
+                expect(dispatch(asked_cli.options) == KnownPrefillMoeRows::grouped &&
+                    dispatch(asked_http.options) == KnownPrefillMoeRows::grouped &&
+                    asked_cli.options.known_prefix_expert_union && asked_http.options.known_prefix_expert_union,
+                    "FAST native H32 takes the WMMA envelope on the explicit request");
+            }
+            {
+                // Explicit request: EXACT keeps the serial rows; FAST/TURBO take the same entry with the A8 runtime off.
+                auto asked = prompt;
+                asked.prompt_moe_wmma_request = true;
+                auto asked_served = server;
+                asked_served.prompt_moe_wmma_request = true;
+                const auto explicit_expected = tier == "exact" ? KnownPrefillMoeRows::tiled : KnownPrefillMoeRows::grouped;
+                expect(dispatch(resolve(asked).options) == explicit_expected &&
+                    dispatch(resolve(asked_served).options) == explicit_expected,
+                    "native H32 explicit WMMA request follows the tier admission for " + std::string(tier));
+                auto no_a8 = caps;
+                no_a8.a8_runtime = false;
+                const auto without_a8 = [&](const Options& options) {
+                    return resolve_effective_config({options, {}, false}, q4, h32_info, h32_file, "other-content", no_a8, memory);
+                };
+                if (tier != "exact")
+                    expect(dispatch(without_a8(asked).options) == explicit_expected &&
+                        dispatch(without_a8(asked_served).options) == explicit_expected,
+                        "native H32 selects the same CLI/HTTP prefill entry when the A8 runtime is off");
+            }
 
             prompt.prompt_moe_wmma_request = false;
             server.prefill_exact_fp16 = true;
@@ -1022,6 +1200,20 @@ int main() try {
         expect(known_prefill_moe_rows(plan, true, false, false, false) == KnownPrefillMoeRows::grouped &&
             known_prefill_moe_rows(plan, true, true, false, false) == KnownPrefillMoeRows::a8_csr,
             "incumbent block-GEMV and A8 CSR retain their full entries");
+        // k-a8env: the A8 envelope union takes the full-T grouped entry without the block-GEMV scratch, whatever the
+        // step's WMMA admission (declined rows run the A8 row launcher there); the explicit 8-row switch and the A8
+        // CSR profile keep their routes, and a plan without routed-union steps stays tiled.
+        plan.exact_grouped_moe.chunk_rows = 0U;
+        plan.a8_envelope_union = true;
+        expect(known_prefill_moe_rows(plan, true, false, false, true) == KnownPrefillMoeRows::grouped &&
+            known_prefill_moe_rows(plan, true, false, false, false) == KnownPrefillMoeRows::grouped,
+            "A8 envelope union takes the full-T grouped entry");
+        expect(known_prefill_moe_rows(plan, false, false, false, true) == KnownPrefillMoeRows::tiled &&
+            known_prefill_moe_rows(plan, true, true, false, true) == KnownPrefillMoeRows::a8_csr,
+            "STRIX_PREFILL_FULL_MOE=0 and the A8 CSR profile keep their routes");
+        plan.tile8.routed_expert_union_steps = 0U;
+        expect(known_prefill_moe_rows(plan, true, false, false, true) == KnownPrefillMoeRows::tiled,
+            "no routed-union step, no grouped entry");
     }
 
     // 6. CLI, server and scorer admit FP16 by default in TURBO and on the explicit switch in FAST; the HC fold only on its switch.
@@ -1055,6 +1247,15 @@ int main() try {
                 prompt.capability_prompt_hc_inject_norm_request = fold;
                 prompt.product_profile_requested = qwen::profile::parse(tier);
                 prompt.product_profile = resolve_request_product_profile(prompt, prompt.tokens.size());
+                // This file has no FAST gate v2 prompt receipt: an explicit FP16 prompt on FAST is an unqualified
+                // candidate, refused without the shared pending admission and run under it (k-mrbuild7 class b).
+                if (tier == "fast" && request == true) {
+                    bool refused = false;
+                    try { (void)resolve_effective_config({prompt, {}, false}, q4, info, file, "other-content", caps, memory); }
+                    catch (const std::invalid_argument&) { refused = true; }
+                    expect(refused, "explicit FP16 prompt on FAST without its gate receipt needs pending admission");
+                }
+                prompt.product_profile_inputs.allow_pending = true;
                 Options server = prompt;
                 server.tokens.clear();
                 server.http_serve = true;
@@ -1151,9 +1352,12 @@ int main() try {
         }
         // 7. STRIX_PREFILL_TAIL_MASK32 (tail-mask32-v1): TURBO only, the same on the CLI, server and scorer routes, its
         // own identity; FAST / EXACT decline by tier, the FP16 master declines it, and without the request nothing moves.
+        // Its qualification is pending: it needs the shared pending admission (--allow-pending) as well.
         for (const std::string_view tier : {"exact", "fast", "turbo"})
-            for (const bool master : {false, true}) {
+            for (const bool master : {false, true})
+            for (const bool pending : {true, false}) {
                 Options prompt;
+                prompt.product_profile_inputs.allow_pending = pending;
                 prompt.tokens.resize(1024, 1U);
                 prompt.generate_tokens = 1;
                 prompt.context_tokens = 4096;
@@ -1173,8 +1377,8 @@ int main() try {
                 const auto cli = resolve_effective_config({requested, {}, false}, q4, info, file, "other-content", caps, memory);
                 const auto served = resolve_effective_config({server, {}, false}, q4, info, file, "other-content", caps, memory);
                 const auto scored = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
-                const bool on = tier == "turbo" && !master && (base.options.capability_prompt_f16 & dense) != 0U;
-                const auto what = std::string(tier) + (master ? " master" : "");
+                const bool on = tier == "turbo" && !master && pending && (base.options.capability_prompt_f16 & dense) != 0U;
+                const auto what = std::string(tier) + (master ? " master" : "") + (pending ? "" : " no-pending");
                 expect(((cli.options.capability_prompt_f16 & kFastPrefillCapTailMask32) != 0U) == on &&
                         served.options.capability_prompt_f16 == cli.options.capability_prompt_f16 &&
                         scored.options.capability_prompt_f16 == cli.options.capability_prompt_f16,

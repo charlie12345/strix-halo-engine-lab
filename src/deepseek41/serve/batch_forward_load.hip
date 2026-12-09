@@ -1,4 +1,7 @@
 #include "batch_forward_impl.hpp"
+#include "xport/decode_eager.hpp"
+#include "strix/profile/decline.hpp"
+#include <iostream>
 
 namespace strix::deepseek41 {
 namespace {
@@ -238,7 +241,7 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     if (options.world != 1U && options.world != 2U) throw std::invalid_argument("deepseek41 batch forward: world must be 1 or 2");
     if (options.world == 2U && (options.communicator == nullptr || options.rank > 1U))
         throw std::invalid_argument("deepseek41 batch forward: world 2 needs a communicator and rank 0 or 1");
-    if (options.slots == 0U || options.slots > 64U) throw std::invalid_argument("deepseek41 batch forward: 1..64 slots");
+    if (options.slots == 0U || options.slots > BatchForward::max_slots) throw std::invalid_argument("deepseek41 batch forward: 1..64 slots");
     if (options.gather_logits && options.world != 2U) throw std::invalid_argument("deepseek41 batch forward: gather_logits is a world-2 option");
     m.model = validate_target(read_file(gguf));
     m.plan = build_decode_plan(m.model, 0, options.layers);
@@ -777,19 +780,44 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             requested && m.engram_async && m.engram_reader != nullptr,
             W * m.model.engram.rows_per_token() * 264U, m.half_other.bytes(),
             dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x6567726dU, 0U});
-        const bool channel = ds41::decode_xport_choice(::strix::envcfg::lookup_unrecorded(ds41::decode_xport_lever.env.data())).on;
+        const bool requested_channel =
+            ds41::decode_xport_choice(::strix::envcfg::lookup_unrecorded(ds41::decode_xport_lever.env.data())).on;
+        // Both ranks in this process (the replica executor's in-process pair): no device-waited Channel, the
+        // communicator carries the exchange (dist::Transport::in_process). Same arithmetic and canonical order.
+        const bool in_process = options.communicator->transport().in_process();
+        const bool channel = requested_channel && !in_process;
+        if (requested_channel && in_process)
+            profile::record_decline({std::string(ds41::decode_xport_lever.name), "channel", "communicator",
+                profile::DeclineOrigin::load, "",
+                "both ranks in this process share one device (device-waited frames need a device per rank)"},
+                std::cerr);
         m.decode_xport = options.communicator->agree_exchange(channel, 1U, 1U,
             dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x64787074U, 0U});
         ds41::check_decode_xport_step(channel, m.decode_xport, options.slice_logits || options.gather_logits);
-        if (channel || m.decode_xport)
-            std::fprintf(stderr, "ds41 decode xport: requested=%s effective=%s\n", ds41::decode_xport_name(channel),
-                         ds41::decode_xport_name(m.decode_xport));
+        // xport-decode-eager (src/xport/decode_eager.hpp): the decode Channel's frames on the transport's eager loop;
+        // agreed by both ranks (the same move for the same frame), Channel route only.
+        if (m.decode_xport) {
+            const bool eager = xport::decode_eager_bytes(1U) != 0U;
+            m.decode_eager = options.communicator->agree_exchange(eager, 1U, 1U,
+                dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x65616772U, 0U});
+        }
+        if (requested_channel || m.decode_xport)
+            std::fprintf(stderr, "ds41 decode xport: requested=%s effective=%s eager=%s\n", ds41::decode_xport_name(requested_channel),
+                         ds41::decode_xport_name(m.decode_xport), m.decode_eager ? "on" : "off");
         if (m.decode_xport && dist::hip_run_ahead_enabled()) {
             m.run_ahead.emplace();
             if (m.engram_async && m.engram_reader && (!m.engram_from_lead || options.rank == 0U))
                 m.run_ahead_engram.emplace();
             if (!m.logits_host.empty()) m.run_ahead_logits = Pinned<float>(m.logits_host.size());
         }
+    }
+    // Dispatch keepalive (strix/device/dispatch_keepalive.hpp): the host enqueues a step far ahead of the device, so the
+    // dependent dispatch after a long kernel would lose the doorbell state; run_step arms it while a step is in flight.
+    // Scheduling only (an empty dispatch on a private stream): no kernel, byte or order of the step changes.
+    {
+        const auto keepalive = ::strix::device::HipDispatchKeepalive::policy();
+        m.keepalive = ::strix::device::HipDispatchKeepalive::make(keepalive);
+        std::fprintf(stderr, "ds41 %s\n", ::strix::device::keepalive_receipt(keepalive).c_str());
     }
     load_seconds_ = seconds_since(t_load);
 }

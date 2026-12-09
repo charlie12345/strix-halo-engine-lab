@@ -25,7 +25,7 @@ struct MtpServeRequest {
  std::shared_ptr<MtpConstraintRow> constraint;
  std::shared_ptr<TokenSampler> sampler;
  std::function<void()> on_admitted;
- std::string session_id,session_operation,session_durability;
+ std::string session_id,session_operation,session_durability,cache_conversation;
  serve::CacheRetention cache_retention=serve::CacheRetention::server_policy;
  std::vector<std::uint32_t> prompt,stop_tokens;
  std::uint32_t stable_prefix=0;
@@ -41,7 +41,7 @@ struct MtpServeResult {
  std::uint64_t restored_tokens=1,generated_tokens=2,cycles=3,proposed=4,accepted=2,ngram_rows=6,ngram_accepted=1,final_state_position=9;
  double prompt_ms=2,decode_ms=4;
  std::optional<serve::ConstraintVerdict> constraint;
- std::string finish="length",final_state_digest="final-state",final_target_state_digest,final_state_components="{\"all\":[1,2,3]}",prompt_state_digest="prompt-state",cache_refusal="native",session_json="{\"owner\":\"native\"}",rtx_import_json="{\"import\":true}",error;
+ std::string finish="length",final_state_digest="final-state",final_target_state_digest,final_state_components="{\"all\":[1,2,3]}",prompt_state_digest="prompt-state",cache_refusal="native",session_json="{\"owner\":\"native\"}",rtx_import_json="{\"import\":true}",error,capture_refusal;
 };
 using MtpServeRunner=std::function<MtpServeResult(const MtpServeRequest&)>;
 static void append_mtp_pool_receipt(serve::GenerationStats& s,const MtpServeResult&) {s.engine_extra.emplace_back("pool","7");}
@@ -130,6 +130,7 @@ static serve::Json bridge(unsigned mode) {
  using namespace decode_cli;serve::GenerationQueue queue;HttpConstraintRequests constraints;std::vector<std::string> events;
  MtpServeRunner native=[&](const MtpServeRequest& r) {
   events.push_back("native:"+r.session_id);CHECK(r.cache_retention==serve::CacheRetention::no_store && r.ngram_draft==false);
+  CHECK(r.cache_conversation=="history");
 #ifndef SERIAL_ENTRY
   CHECK(r.prefix_intermediate_limit==32U);
   CHECK(r.message_starts==std::vector<std::uint32_t>{0U});
@@ -138,7 +139,7 @@ static serve::Json bridge(unsigned mode) {
   if(r.on_admitted)r.on_admitted();if(r.on_progress)r.on_progress({serve::GenerationPhase::prefill,1,0,1});
   std::uint32_t ids[]={65,66};r.on_tokens(ids);return MtpServeResult{};
  };
- MtpBridgeEngine engine(native,64,constraints,true,true,true);serve::GenerationJob j;j.prompt={10};j.session_id="named";j.cache_retention=serve::CacheRetention::no_store;j.ngram_draft=false;
+ MtpBridgeEngine engine(native,64,constraints,true,true,true);serve::GenerationJob j;j.prompt={10};j.session_id="named";j.cache_conversation="history";j.cache_retention=serve::CacheRetention::no_store;j.ngram_draft=false;
 #ifndef SERIAL_ENTRY
  j.prefix_intermediate_limit=32U;
  j.message_starts={0U};

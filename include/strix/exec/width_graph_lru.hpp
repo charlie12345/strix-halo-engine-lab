@@ -8,6 +8,8 @@
 #include <type_traits>
 #include <utility>
 
+#include "strix/exec/route_counters.hpp"
+
 namespace strix::exec {
 
 inline constexpr std::size_t kWidthGraphCacheEntries = 8U;
@@ -28,9 +30,17 @@ struct WidthGraphShape {
     bool operator==(const WidthGraphShape&) const = default;
 };
 
+// Lookup counts of one cache. A recapture is a miss on a key this cache evicted
+// for room earlier (capacity-driven); a miss on a never-seen or invalidated key is
+// cold. Only recaptures say that a larger limit would avoid a capture.
+struct WidthGraphLruStats {
+    std::uint64_t hits = 0U, misses = 0U, evictions = 0U, recaptures = 0U;
+};
+
 // Fixed storage and stable indices. Only the order moves on a hit. The owner
 // retires work before reuse; evicting a key destroys its programs before recording
-// a replacement. All widths reference the owner's shared scratch.
+// a replacement. All widths reference the owner's shared scratch. Telemetry only
+// observes: it never changes which key is kept or evicted.
 template <class Key, class Programs, std::size_t Capacity>
 class WidthGraphLru {
     static_assert(Capacity > 0U);
@@ -52,10 +62,13 @@ public:
         for (; rank < size_; ++rank) {
             auto& entry = *entries_[order_[rank]];
             if (entry.key == key) {
+                ++stats_.hits;
                 promote(rank);
                 return entry.programs;
             }
         }
+        ++stats_.misses;
+        forget_evicted(key);
         if (size_ < limit_) {
             // First free index: erase_if may leave holes below size_.
             std::size_t index = 0U;
@@ -64,6 +77,7 @@ public:
             ++size_;
         } else {
             --rank;
+            remember_evicted(entries_[order_[rank]]->key);
         }
         auto& slot = entries_[order_[rank]];
         auto& entry = slot.emplace(key);
@@ -80,8 +94,10 @@ public:
         return nullptr;
     }
 
+    // Invalidation, not pressure: a later miss on a cleared key is cold.
     void clear() noexcept {
         for (auto& entry : entries_) entry.reset();
+        for (auto& key : evicted_) key.reset();
         size_ = 0U;
     }
 
@@ -96,11 +112,15 @@ public:
             if (matches(std::as_const(entry->key))) entry.reset();
             else order_[kept++] = order_[rank];
         }
+        for (auto& key : evicted_)
+            if (key && matches(std::as_const(*key))) key.reset();
         size_ = kept;
         return size - kept;
     }
 
     [[nodiscard]] std::size_t size() const noexcept { return size_; }
+    [[nodiscard]] std::size_t limit() const noexcept { return limit_; }
+    [[nodiscard]] const WidthGraphLruStats& stats() const noexcept { return stats_; }
 
 private:
     struct Entry {
@@ -108,6 +128,24 @@ private:
         Key key;
         Programs programs{};
     };
+
+    void remember_evicted(const Key& key) noexcept {
+        ++stats_.evictions;
+        record_graph_eviction();
+        evicted_[next_evicted_].emplace(key);
+        next_evicted_ = (next_evicted_ + 1U) % Capacity;
+    }
+
+    void forget_evicted(const Key& key) noexcept {
+        for (auto& evicted : evicted_) {
+            if (evicted && *evicted == key) {
+                evicted.reset();
+                ++stats_.recaptures;
+                record_graph_recapture();
+                return;
+            }
+        }
+    }
 
     void promote(std::size_t rank) noexcept {
         const auto at = static_cast<std::ptrdiff_t>(rank);
@@ -118,6 +156,10 @@ private:
     std::array<std::size_t, Capacity> order_{};
     std::size_t limit_;
     std::size_t size_ = 0U;
+    // The most recent Capacity evicted keys (a ring), to classify the next miss.
+    std::array<std::optional<Key>, Capacity> evicted_{};
+    std::size_t next_evicted_ = 0U;
+    WidthGraphLruStats stats_{};
 };
 
 }  // namespace strix::exec

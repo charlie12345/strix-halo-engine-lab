@@ -4,9 +4,11 @@
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/json.hpp"
 
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace strix::serve {
 
@@ -17,12 +19,25 @@ struct ServeCapacity {
     std::uint64_t queue_depth = 0;
 };
 
+// Reports only the KV allocations of usable, materialized slots. Lazy growth is not a KV credit.
+[[nodiscard]] inline ServeCapacity fixed_slot_capacity(std::uint64_t slots, std::uint64_t running,
+    std::uint64_t queued, std::optional<std::uint64_t> kv_bytes_per_slot) {
+    ServeCapacity capacity{slots, running, std::nullopt, queued};
+    const auto idle = slots > running ? slots - running : 0U;
+    if (kv_bytes_per_slot && (idle == 0U || *kv_bytes_per_slot <= UINT64_MAX / idle))
+        capacity.kv_bytes_free = idle * *kv_bytes_per_slot;
+    return capacity;
+}
+
 // Bind Plan::to_json() and Plan::hash() without depending on deployment resolver types.
 // Install before serving; callbacks must be safe on concurrent HTTP threads.
 struct DeploymentCallbacks {
     std::function<std::string()> deployment_json;
     std::function<std::string()> deployment_id;
     std::function<ServeCapacity()> capacity_provider;
+    // Identity of what a request executes (pack, tier, numerical profile, levers). A replica router admits only
+    // workers with equal values, so a request returns the same tokens whichever replica serves it.
+    std::function<std::string()> execution_identity;
 };
 
 // Keep direct backend requests in the same drain accounting without changing generation counters.
@@ -36,6 +51,27 @@ public:
 private:
     GenerationQueue* queue_;
 };
+
+// Dispatch-time admission (replica router). The router names the worker instance and the execution it admitted on
+// the request that carries the work; a worker that is not that instance, or no longer executes that identity (a
+// restart or replacement at the same socket between status sweeps), refuses with 409 and kRefusalHeader before any
+// work starts, so the router can quarantine it and place the request elsewhere.
+inline constexpr std::string_view kExpectWorkerHeader = "x-strix-expect-worker";
+inline constexpr std::string_view kExpectExecutionHeader = "x-strix-expect-execution";
+inline constexpr std::string_view kRefusalHeader = "x-strix-refusal";
+inline constexpr std::string_view kRefusalWorkerIdentity = "worker-identity";
+// A worker that checked the expectations above and accepted the placement names its instance on the response head, so
+// the router relays only work an admitted worker verified (a legacy worker at the same socket ignores the expectation
+// headers and never sends this one).
+inline constexpr std::string_view kAdmittedWorkerHeader = "x-strix-admitted-worker";
+// This process's worker instance (random per process, published as worker_instance_id on the status).
+[[nodiscard]] const std::string& worker_instance_id();
+// Empty when the request may run on the worker `instance` executing `execution`; otherwise the reason for the 409.
+[[nodiscard]] std::string dispatch_identity_refusal(const HttpRequest& request, std::string_view instance,
+    std::string_view execution);
+void send_dispatch_refusal(HttpResponseWriter& response, std::string_view why);
+// Sends the 409 and returns true on a mismatch. Call after authorization, before any route that starts work.
+bool refuse_unexpected_worker(const HttpRequest& request, HttpResponseWriter& response, const DeploymentCallbacks& callbacks);
 
 void deployment_health(Json& health, const DeploymentCallbacks& callbacks);
 void deployment_status(Json& status, const DeploymentCallbacks& callbacks,

@@ -1,16 +1,15 @@
-// Adjacent TR=4 tiles, the original twelve-head group per tile. Included after hip_qsa_fast_prefill.inc.
-// Twelve compute + four loader waves (512 threads); one image per tile, 45 KiB LDS. Each compute wave
+#pragma once
+// Adjacent TR=4 tiles with independent unions. Included after hip_qsa_fast_prefill.inc.
+// Each tile has 2 * G compute waves for its 4 * G heads. Four loader waves serve both tiles. Each compute wave
 // owns only one query/feature half: no doubled per-thread Q/acc. One image per tile and a one-step
 // register queue bound the footprint; the launcher rejects residency loss or spills. No global scratch is added.
 // Only coincident chunks share loads: union order/chunk boundaries never change to chase reuse.
 namespace qsa_fast {
-template <bool Compact, unsigned Rows, bool Capture = false>
+template <bool Compact, unsigned Rows, bool Capture, unsigned G>
 __device__ __forceinline__ void attend_kv_pair_body(const Views<Rows>& v, const std::uint16_t* kv,
     std::uint32_t kv_heads, std::uint32_t heads, std::uint32_t union_at, unsigned tile, unsigned yb) {
-    constexpr unsigned TR = 4U, HPW = 4U, G = 3U, HG = G * HPW, Compute = 4U * G, Loaders = 128U, Tasks = 2U * kChunk * 32U / Loaders;
-    static_assert(Rows % (2U * TR) == 0U);
-    static_assert(2U * kChunk * kPitch * sizeof(_Float16) + 2U * kDim * kChunk * sizeof(_Float16) +
-        2U * G * 2U * 32U * 8U * sizeof(float) + 8U * sizeof(uint2) == 45632U);
+    constexpr unsigned TR = 4U, HPW = 4U, HG = G * HPW, Compute = 4U * G, Loaders = 128U, Tasks = 2U * kChunk * 32U / Loaders;
+    static_assert(Rows % (2U * TR) == 0U && (G == 2U || G == 3U));
     __shared__ __align__(16) _Float16 k_lds[2][kChunk][kPitch];
     __shared__ __align__(16) _Float16 v_lds[2][kDim][kChunk];
     __shared__ __align__(16) float xch[2][G][2][32][8];
@@ -28,7 +27,7 @@ __device__ __forceinline__ void attend_kv_pair_body(const Views<Rows>& v, const 
         pairs[side] = reinterpret_cast<const uint2*>(headers[side] + 4U + TR);
         chunks[side] = headers[side][0] / 4U;
 #pragma unroll
-        for (unsigned r = 0U; r < TR; ++r) tile_visible[side] = max(tile_visible[side], v.visible[first + r]);
+        for (unsigned r = 0U; r < TR; ++r) tile_visible[side] = tile_visible[side] < v.visible[first + r] ? v.visible[first + r] : tile_visible[side];
     }
     const unsigned steps = max(chunks[0], chunks[1]);
     if (w >= Compute) {
@@ -37,8 +36,7 @@ __device__ __forceinline__ void attend_kv_pair_body(const Views<Rows>& v, const 
         const auto* k_base = kv + static_cast<std::uint64_t>(kvh) * kDim;
         const auto* v_base = kv + static_cast<std::uint64_t>(kv_heads + kvh) * kDim;
         struct Regs { u32x4 k[Tasks], value[Tasks]; unsigned dest[Tasks]; };
-        // An owner is the first occurrence among BOTH chunks, including repeated padding block zero.
-        // A mask-zero block is still fetched: NaN * zero in value WMMA is observable.
+        // Padding block zero is still fetched: NaN * zero in value WMMA is observable.
         const auto meta_at = [&](unsigned c, unsigned b) {
             return c < chunks[b / 4U] ? pairs[b / 4U][4U * c + b % 4U] : make_uint2(0U, 0U);
         };
@@ -49,11 +47,21 @@ __device__ __forceinline__ void attend_kv_pair_body(const Views<Rows>& v, const 
                 const unsigned token = m.x * 4U + lt / 32U;
                 bool owner = c < chunks[i / 4U];
                 unsigned dest = 0U, visible = 0U;
+                if constexpr (G == 2U) {
+                    // The eight-head form reuses aligned blocks only. One comparison per task
+                    // avoids the all-to-all metadata loads even when the two unions diverge.
+                    const unsigned partner = i ^ 4U;
+                    const bool same = c < chunks[partner / 4U] && meta_at(c, partner).x == m.x;
+                    owner = owner && (i < 4U || !same);
+                    dest = (1U << i) | (same ? 1U << partner : 0U);
+                    visible = !same ? tile_visible[i / 4U] : tile_visible[0] < tile_visible[1] ? tile_visible[1] : tile_visible[0];
+                } else {
 #pragma unroll
-                for (unsigned b = 0U; b < 8U; ++b) {
-                    const bool same = c < chunks[b / 4U] && meta_at(c, b).x == m.x;
-                    if (b < i && same) owner = false;
-                    if (same) { dest |= 1U << b; visible = visible < tile_visible[b / 4U] ? tile_visible[b / 4U] : visible; }
+                    for (unsigned b = 0U; b < 8U; ++b) {
+                        const bool same = c < chunks[b / 4U] && meta_at(c, b).x == m.x;
+                        if (b < i && same) owner = false;
+                        if (same) { dest |= 1U << b; visible = visible < tile_visible[b / 4U] ? tile_visible[b / 4U] : visible; }
+                    }
                 }
                 reg.dest[i] = owner ? dest : 0U;
                 // Each task is one token's eight features, with no cross-token/vector aliasing.
@@ -69,8 +77,7 @@ __device__ __forceinline__ void attend_kv_pair_body(const Views<Rows>& v, const 
 #pragma unroll
             for (unsigned i = 0U; i < Tasks; ++i) {
                 const unsigned token = meta_at(c, i).x * 4U + lt / 32U;
-#pragma unroll
-                for (unsigned b = 0U; b < 8U; ++b) if (reg.dest[i] & (1U << b)) {
+                const auto write = [&](unsigned b) {
                     const unsigned side = b / 4U, slot = 4U * (b % 4U) + lt / 32U;
                     const u32x4 k = token < tile_visible[side] ? reg.k[i] : u32x4{};
                     const u32x4 value = token < tile_visible[side] ? reg.value[i] : u32x4{};
@@ -85,6 +92,13 @@ __device__ __forceinline__ void attend_kv_pair_body(const Views<Rows>& v, const 
                         v_lds[side][v_row(8U * (lt % 32U) + 2U * j + 1U)][slot] =
                             __builtin_bit_cast(_Float16, static_cast<unsigned short>(f[j] >> 16U));
                     }
+                };
+                if constexpr (G == 2U) {
+                    if (reg.dest[i] & (1U << i)) write(i);
+                    if (reg.dest[i] & (1U << (i ^ 4U))) write(i ^ 4U);
+                } else {
+#pragma unroll
+                    for (unsigned b = 0U; b < 8U; ++b) if (reg.dest[i] & (1U << b)) write(b);
                 }
             }
             if (lt < 8U) meta_lds[lt / 4U][lt % 4U] = meta_at(c, lt);
@@ -172,26 +186,26 @@ __device__ __forceinline__ void attend_kv_pair_body(const Views<Rows>& v, const 
             out[d] = round_bf16(attn * gate);
         }
 }
-template <bool Compact, unsigned Rows, bool Capture>
+template <bool Compact, unsigned Rows, bool Capture, unsigned G>
 __device__ __forceinline__ void attend_order_kv_pair_form(
     const Views<Rows>* groups, const std::uint16_t* kv, std::uint32_t kv_heads, std::uint32_t heads,
     std::uint32_t union_at, std::uint32_t ys) {
     constexpr unsigned pairs = Rows / 8U;
     const unsigned bx = blockIdx.x, tile = 2U * (bx % pairs), y = (bx / pairs) % ys, g = bx / (pairs * ys);
-    attend_kv_pair_body<Compact, Rows, Capture>(groups[g], kv, kv_heads, heads, union_at, tile, y);
+    attend_kv_pair_body<Compact, Rows, Capture, G>(groups[g], kv, kv_heads, heads, union_at, tile, y);
 }
 
-template <unsigned Rows, bool Capture = false>
-__global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void attend_order_kv_pair_kernel(
+template <unsigned Rows, bool Capture = false, unsigned G = 3U>
+__global__ __launch_bounds__((4U * G + 4U) * 32U) __attribute__((amdgpu_waves_per_eu(8))) void attend_order_kv_pair_kernel(
     const Views<Rows>* groups, const std::uint16_t* kv, std::uint32_t kv_heads, std::uint32_t heads,
     std::uint32_t union_at, std::uint32_t ys) {
-    attend_order_kv_pair_form<false, Rows, Capture>(groups, kv, kv_heads, heads, union_at, ys);
+    attend_order_kv_pair_form<false, Rows, Capture, G>(groups, kv, kv_heads, heads, union_at, ys);
 }
 
-template <unsigned Rows, bool Capture = false>
-__global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void attend_order_kv_pair_kernel_compact(
+template <unsigned Rows, bool Capture = false, unsigned G = 3U>
+__global__ __launch_bounds__((4U * G + 4U) * 32U) __attribute__((amdgpu_waves_per_eu(8))) void attend_order_kv_pair_kernel_compact(
     const Views<Rows>* groups, const std::uint16_t* kv, std::uint32_t kv_heads, std::uint32_t heads,
     std::uint32_t union_at, std::uint32_t ys) {
-    attend_order_kv_pair_form<true, Rows, Capture>(groups, kv, kv_heads, heads, union_at, ys);
+    attend_order_kv_pair_form<true, Rows, Capture, G>(groups, kv, kv_heads, heads, union_at, ys);
 }
 } // namespace qsa_fast

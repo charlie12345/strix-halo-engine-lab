@@ -6,6 +6,7 @@
 // (hip_spec_defaults.hpp: --mtp auto|off|FILE, --draft-rows on|off), else one row per step. --dump-logits keeps one row per step.
 // Home: specific = app glue; engine in include/strix/qwen35/hip_engine.hpp, kernels shared.
 #include "strix/weight/prefill_allocation.hpp"
+#include "strix/pair/wire_mode.hpp"
 #include "strix/qwen35/decode_attn_core.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
@@ -467,6 +468,7 @@ int main(int argc, char** argv) try {
             strix::pair::PipeOptions po;
             po.validate = layers::validator(identity, wins.size(), at, width, row_bytes);
             po.profile_label = "q35-tp-prefill-split";
+            po.delivery_verified = strix::pair::agreed_delivery_verified(*host);  // negotiated, both ranks the same
             return std::make_unique<strix::pair::Pipe>(role, wins.size(),
                 [host](std::span<const std::byte> d) { host->send(d); }, [host](std::span<std::byte> d) { host->receive(d); },
                 [host] { host->abort("qwen35 tp prefill split stopped"); }, std::move(po),

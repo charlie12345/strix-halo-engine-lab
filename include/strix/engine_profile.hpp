@@ -90,6 +90,10 @@ struct Lever {
     // An additive opt-in whose builtin is identical to the execution before the row existed.
     bool omit_builtin_ladder = false;
     const DecodeWidthBand* decode_width = nullptr;  // optional resident image admission
+    // Comma list of explicit values, besides the EXACT cell (the builtin when empty) and `off`, that are the EXACT
+    // reference arithmetic of a supported route; the route admission that owns each value refuses it elsewhere
+    // (explicit_admission()). Not part of the fingerprint.
+    std::string_view exact_reference{};
 };
 
 // True when `value` is one whole item of the comma list `list`.
@@ -1853,7 +1857,92 @@ struct SwitchPolicy {
     bool keep_cli_provenance = false;
     bool refuse_unrunnable_explicit = false;
     bool admit_builtin_column = false;
+    // Pass every explicit value through explicit_admission() (refuse_explicit_admission()).
+    bool admit_explicit = false;
+    std::string_view pending_hint = "--allow-pending";
 };
+
+// The one admission of an explicit (CLI option or environment) value of a governed row, shared by the resolver
+// (SwitchPolicy::admit_explicit) and by the later readers of a final value (the Qwen numerical recipe and the prefill
+// candidate mask). Only bit-changing rows are judged; exact schedules and packs keep their own admission.
+//   EXACT class (default/exact and quality, a requested tier): the value must be the reference of the tier: the tier
+//     cell (the builtin when the cell is empty), the declared `off`, or a member of `exact_reference`. Anything else
+//     changes bits and is refused with or without pending admission.
+//   FAST / TURBO: the builtin, `off`, and the tier cell when its column admits it (ready, regime-qualified or
+//     provisional) are admitted; any other value is an unqualified candidate that runs only under pending admission.
+//     A native option row (`native_option`) keeps its adapter's own FAST / TURBO admission.
+enum class ExplicitAdmission { admitted, exact_refused, needs_pending };
+[[nodiscard]] constexpr bool exact_class(Name tier) noexcept { return tier == Name::standard || tier == Name::quality; }
+template <class Row>
+[[nodiscard]] inline ExplicitAdmission explicit_admission(const Row& lever, Name tier, std::string_view value,
+                                                          bool column_admitted) {
+    if (lever.kind != Kind::bit_changing || value.empty() || (!lever.off.empty() && value == lever.off))
+        return ExplicitAdmission::admitted;
+    const auto cell = lever.value[value_column(lever, tier)];
+    if (exact_class(tier))
+        return value == (cell.empty() ? lever.builtin : cell) || bit_class_member(lever.exact_reference, value)
+            ? ExplicitAdmission::admitted : ExplicitAdmission::exact_refused;
+    if (lever.native_option || value == lever.builtin || (value == cell && column_admitted))
+        return ExplicitAdmission::admitted;
+    return ExplicitAdmission::needs_pending;
+}
+// Whether the tier column of `lever` admits its own cell without pending admission (`status`: the adapter's column
+// admission; a provisional column is selected ahead of qualification and admits an explicit spelling of its cell).
+template <class Row>
+[[nodiscard]] inline bool column_admits_cell(const Row& lever, unsigned column, Status status) {
+    return status == Status::set || status == Status::provisional || lever.provisional[column];
+}
+// Throws std::invalid_argument naming the switch, the value and the admission it lacks.
+template <class Row>
+inline void refuse_explicit_admission(const Row& lever, Name tier, std::string_view value, bool column_admitted,
+                                      bool allow_pending, std::string_view pending_hint) {
+    const auto verdict = explicit_admission(lever, tier, value, column_admitted);
+    if (verdict == ExplicitAdmission::admitted || (verdict == ExplicitAdmission::needs_pending && allow_pending)) return;
+    const std::string spelled = std::string(lever.env.empty() ? lever.option : lever.env) + "=" + std::string(value);
+    if (verdict == ExplicitAdmission::exact_refused)
+        throw std::invalid_argument(spelled + " (" + std::string(lever.name) + ") changes bits versus the EXACT "
+            "reference; --profile " + (tier == Name::quality ? "quality" : "exact") + " keeps the reference arithmetic "
+            "(it requires --profile fast|turbo)");
+    throw std::invalid_argument(spelled + " (" + std::string(lever.name) + ") is a candidate whose qualification is "
+        "pending under --profile " + (tier == Name::turbo ? "turbo" : "fast") + "; it runs only with " +
+        std::string(pending_hint));
+}
+
+// TURBO nests FAST: the one rule of every engine and entry point (CLI, server, pair ranks: every adapter resolves its
+// table through resolve_switches()). A lever that the FAST resolution of the same table, regime and settings runs at a
+// live value runs under TURBO at that value, unless TURBO resolved a live value of its own (an admitted replacement,
+// judged by the ladder for a lossy cell), a TURBO timing row of this regime selected the builtin over the TURBO
+// execution (measured_turbo_builtin: the measured faster cell, named by its ladder route) or an explicit setting chose
+// the lever's value (an explicit off included). A TURBO cell that is pending, not runnable, refused by its route
+// admission or spelled builtin / off without such a timing row never drops a FAST member. The kept entry records the
+// TURBO request, so the receipt names the decline.
+[[nodiscard]] inline bool live_entry(const Entry& entry) {
+    const auto& lever = *entry.lever;
+    return applied(entry.status) && entry.value != lever.builtin && entry.value != "off" &&
+           (lever.off.empty() || entry.value != lever.off);
+}
+[[nodiscard]] inline bool explicit_entry(const Entry& entry) {
+    return entry.status == Status::explicit_cli || entry.status == Status::explicit_env || entry.status == Status::off;
+}
+// The TURBO ladder decided the builtin at its own tier from a timing row (apply_ladder: route kept, not lowered).
+[[nodiscard]] inline bool measured_turbo_builtin(const Entry& entry) {
+    return entry.status == Status::builtin && !entry.ladder.empty() && !entry.ladder_lowered;
+}
+inline void nest_turbo_over_fast(std::vector<Entry>& turbo, const std::vector<Entry>& fast) {
+    for (auto& entry : turbo) {
+        if (explicit_entry(entry) || live_entry(entry) || measured_turbo_builtin(entry)) continue;
+        const auto kept = std::find_if(fast.begin(), fast.end(), [&](const Entry& f) { return f.lever == entry.lever; });
+        if (kept == fast.end() || !live_entry(*kept)) continue;
+        Entry nested = *kept;
+        const std::string asked = entry.requested.empty() ? std::string(entry.lever->builtin) : entry.requested;
+        nested.requested = asked == nested.value ? nested.value : entry.requested;
+        nested.ladder_lowered = true;
+        nested.reason = "TURBO nests FAST: turbo=" + asked + " (" + status_name(entry.status) +
+                        ") does not run; the FAST value " + nested.value + " runs" +
+                        (entry.reason.empty() ? std::string() : "; " + entry.reason);
+        entry = std::move(nested);
+    }
+}
 
 template <class RegimeOf = DefaultLeverRegime>
 inline std::vector<Entry> resolve_switches(std::span<const Lever> table, Name tier, const Regime& regime,
@@ -1879,6 +1968,9 @@ inline std::vector<Entry> resolve_switches(std::span<const Lever> table, Name ti
                     std::none_of(lever.runnable.begin(), lever.runnable.end(), [](bool available) { return available; }))
                     throw std::invalid_argument(std::string(lever.env.empty() ? lever.option : lever.env) + "=" +
                         entry.value + " is not in this build (" + std::string(lever.source) + ")");
+                if (policy.admit_explicit && entry.status != Status::off)
+                    refuse_explicit_admission(lever, tier, entry.value,
+                        column_admits_cell(lever, column, admit_column(column)), allow_pending, policy.pending_hint);
             } else {
                 if (wanted.empty() && policy.omit_unselected) return;
                 if (!wanted.empty() && (policy.admit_builtin_column || wanted != lever.builtin)) {
@@ -1894,6 +1986,15 @@ inline std::vector<Entry> resolve_switches(std::span<const Lever> table, Name ti
             }
             entries.push_back(std::move(entry));
         }, true, regime_of);
+    if (tier == Name::turbo) {
+        // The FAST resolution of the same request: explicit values are recorded, not re-admitted (TURBO admitted them).
+        auto fast_policy = policy;
+        fast_policy.admit_explicit = false;
+        fast_policy.refuse_unrunnable_explicit = false;
+        fast_policy.omit_unselected = false;
+        nest_turbo_over_fast(entries, resolve_switches(table, Name::fast, regime, allow_pending, registered, additional,
+                                                       admit, setting, fast_policy, regime_of));
+    }
     return entries;
 }
 
@@ -2238,6 +2339,28 @@ inline std::string fast_gate_defect(const Engine& engine, std::span<const FastGa
         for (const auto name : covered) receipted = receipted || name == row.name;
         if (!receipted)
             return tag + "/" + std::string(row.name) + ": bit-changing fast cell marked qualified without a FAST gate receipt";
+    }
+    return {};
+}
+
+// TURBO nests FAST, table form: over a FAST cell that selects a value (not empty, not the builtin, not off) the TURBO cell
+// is empty (it reads the FAST cell), the FAST value, a replacement that is neither the builtin nor off, or a builtin /
+// off cell that a TURBO timing row of the engine's ladder measures (the regimes where it beats the FAST value). The
+// resolver form is nest_turbo_over_fast(); this check names a table that spells the drop.
+[[nodiscard]] inline std::string turbo_superset_table_defect(const Engine& engine) {
+    constexpr auto fast = static_cast<unsigned>(Name::fast);
+    constexpr auto turbo = static_cast<unsigned>(Name::turbo);
+    for (const auto& row : engine.table) {
+        const auto f = row.value[fast];
+        const auto t = row.value[turbo];
+        const auto drops = [&](std::string_view v) { return v == row.builtin || v == "off" || (!row.off.empty() && v == row.off); };
+        if (f.empty() || drops(f) || t.empty() || t == f) continue;
+        const bool measured = std::any_of(engine.ladder.begin(), engine.ladder.end(), [&](const LadderRow& l) {
+            return l.lever == row.name && l.value == t && l.tier == Name::turbo;
+        });
+        if (drops(t) && !measured)
+            return std::string(engine.tag) + "/" + std::string(row.name) + ": the TURBO cell '" + std::string(t) +
+                   "' drops the FAST value '" + std::string(f) + "' (TURBO nests FAST)";
     }
     return {};
 }

@@ -43,10 +43,15 @@ void qwen_rows() {
     const auto turbo = q::resolve(p::Name::turbo, in);
     const auto def = q::resolve(p::Name::standard, in);
     const auto fast = q::resolve(p::Name::fast, in);
-    for (const char* lever : {"index_proj_wmma", "index_score_wmma", "ple_rows_f16", "gdn_gates_f16"}) {
+    for (const char* lever : {"index_proj_wmma", "ple_rows_f16", "gdn_gates_f16"}) {
         const auto* e = find(turbo, lever);
         require(e != nullptr && e->value == "1" && e->status == p::Status::provisional, lever);
         require(find(def, lever) == nullptr && find(fast, lever) == nullptr, "turbo-only row is absent outside turbo");
+    }
+    // The WMMA index scorer is held at the exact-scorer record in every tier until its kernel repair is measured.
+    for (const auto* r : {&turbo, &def, &fast}) {
+        const auto* e = find(*r, "index_score_wmma");
+        require(e == nullptr || (e->value == "0" && e->status == p::Status::builtin), "index_score_wmma keeps the exact scorer");
     }
     for (const char* lever : {"qsa_budget", "moe_route_bf16", "gdn_fp16_chunk"}) {
         require(find(turbo, lever) != nullptr && find(turbo, lever)->value == find(fast, lever)->value, "turbo inherits the FAST cell");
@@ -174,8 +179,17 @@ void families() {
             "MiniMax actual adapter receipt matches engine layer set");
     const auto off = same_policy({{"STRIX_MM_FAST_PREFILL", "0"}}, "MiniMax TURBO bundle switch 0 equals FAST");
     require(off.msa_flash == 0 && !off.router_wmma, "MiniMax STRIX_MM_FAST_PREFILL=0 turns both members off in TURBO");
-    const auto i4 = same_policy({{"STRIX_MMX_MODEL_FORMAT", "fast_i4"}}, "MiniMax TURBO on FAST_I4 equals FAST");
-    require(i4.msa_flash == 0 && !i4.router_wmma, "MiniMax FAST_I4 admits no bundle member in TURBO");
+    // TURBO nests FAST on the IU4 base too (fp::nest_admit): FAST declines both members on FAST_I4 (their FAST gate
+    // fails there); TURBO keeps the whole bundle (dropping it measured +6..10 % prefill time, pi-iu4glm 12-08).
+    const auto fast_i4 = md::prefill_policy(env_of({{md::kProductProfileEnv, "fast"}, {"STRIX_MMX_MODEL_FORMAT", "fast_i4"}}));
+    const auto turbo_i4 = md::prefill_policy(env_of({{md::kProductProfileEnv, "turbo"}, {"STRIX_MMX_MODEL_FORMAT", "fast_i4"}}));
+    require(fast_i4.fast_i4 && fast_i4.msa_flash == 0 && !fast_i4.router_wmma, "MiniMax FAST_I4 admits no bundle member in FAST");
+    require(turbo_i4.fast_i4 && turbo_i4.msa_flash == 1 && turbo_i4.router_wmma &&
+                turbo_i4.msa_flash_layers == md::kMsaFlashLayers && turbo_i4.policies == execution.policies,
+            "MiniMax TURBO on FAST_I4 keeps the whole FAST bundle (TURBO nests FAST)");
+    const auto turbo_i4_off = md::prefill_policy(env_of({{md::kProductProfileEnv, "turbo"}, {"STRIX_MMX_MODEL_FORMAT", "fast_i4"},
+                                                        {"STRIX_MM_FAST_PREFILL", "0"}}));
+    require(turbo_i4_off.msa_flash == 0 && !turbo_i4_off.router_wmma, "MiniMax explicit bundle off still wins in TURBO on FAST_I4");
     bool refused = false;
     try {
         (void)md::prefill_policy(env_of({{md::kProductProfileEnv, "turbo"}, {md::kBaselineEnv, "1"}}));

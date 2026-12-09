@@ -30,7 +30,8 @@ struct MtpDepthPolicy {
 inline constexpr char mtp_depth_policy_env[] = "STRIX_MTP_DEPTH_POLICY";
 
 // The draft depth the production bundle passes for a target with a default depth cap (0: keep the bundle's
-// depth and window set). An explicit STRIX_MTP_PROFILE_DRAFT_DEPTH=1..7 wins and =adaptive drops the cap; otherwise
+// depth and window set). An explicit STRIX_MTP_PROFILE_DRAFT_DEPTH=1..7 wins on every target (an uncapped one too: it
+// is the off switch of an uncapped default) and =adaptive drops the cap; otherwise
 // a fixed depth policy replaces the target default, so fixed:N alone drafts N tokens instead of being clipped to the
 // target's capped default by MtpDepthPolicy::cap. The window holds depth+1 rows, so depth stops at 7 (8 rows).
 // served_cohorts (the HTTP server): the capped default is a single-request choice; a served command keeps the bundle's
@@ -40,11 +41,22 @@ inline constexpr char mtp_depth_policy_env[] = "STRIX_MTP_DEPTH_POLICY";
 [[nodiscard]] constexpr std::uint32_t bundle_draft_depth(std::uint32_t target_default, bool profile_adaptive,
                                                          std::uint32_t profile_depth, MtpDepthPolicy policy,
                                                          bool served_cohorts = false) noexcept {
-    if (!target_default || profile_adaptive) return 0;
     if (profile_depth) return profile_depth;
+    if (!target_default || profile_adaptive) return 0;
     if (policy.fixed()) return std::min<std::uint32_t>(policy.fixed_depth, 7U);
     if (served_cohorts) return 0;
     return target_default;
+}
+
+// A bundle depth d verifies in one window of the shared 2/4/8-row set: the smallest window holding d+1 rows. The
+// verifier admits a window only when the draft fills it (candidate depth >= rows - 1, the MTP option parser), so the
+// depth the bundle passes is that window's capacity: 1, 3 or 7. Depths 2, 4..6 round up to it; passing them as they
+// are left the window unfilled and the whole request fell back to serial decode.
+[[nodiscard]] constexpr std::uint32_t fixed_depth_window_rows(std::uint32_t depth) noexcept {
+    return depth + 1U <= 2U ? 2U : depth + 1U <= 4U ? 4U : 8U;
+}
+[[nodiscard]] constexpr std::uint32_t fixed_depth_admitted(std::uint32_t depth) noexcept {
+    return depth ? fixed_depth_window_rows(depth) - 1U : 0U;
 }
 
 // Default of STRIX_MTP_DEVICE_HANDOFF: ON (measured, g32f Q4_K EXACT C1 MTP 256 tokens, adaptive depth, ids identical),

@@ -9,6 +9,12 @@
 #endif
     [[maybe_unused]] constexpr bool Panel=requires { T::RowTiles; };
     constexpr bool Code=f16_code_operand<T>;
+#ifdef STRIX_F16X_DOWN_COMPACT_ACTIVATION
+    constexpr bool CompactInput=STRIX_F16X_DOWN_COMPACT_ACTIVATION;
+#else
+    constexpr bool CompactInput=false;
+#endif
+    const bool compact_input=CompactInput||(Code&&view.code_activation_bf16);
     constexpr unsigned RowTiles=F16StageOf<T>::row_tiles;
     constexpr unsigned Batch=T::Batch,Columns=T::Columns,TPC=T::TPC,AParts=(Batch*4U+(Panel?T::Threads-1U:0U))/T::Threads;
     STRIX_F16X_BATCH_TILE
@@ -29,7 +35,7 @@
         const bool live=t<count;const unsigned r=live?csr.rows[begin+t]:0U,slot=live?csr.slots[begin+t]:0U;
         rows.row[t]=r;rows.slot[t]=slot;
         if constexpr(!(Code&&AImage)) {
-            if (Code && view.code_activation_bf16) rows.exponent[t]=0;
+            if (compact_input) rows.exponent[t]=0;
             else rows.exponent[t]=live?f16_exponent(__uint_as_float(static_cast<unsigned>(at(view.down_sums,r)[slot]))):0;
         }
     }
@@ -46,7 +52,7 @@
     const unsigned groups=width/32U,steps=width/64U;
 #endif
     // A: part c = t + Threads*j is row c/4, K values 16*(c%4).. of the step (FP32 h, scaled and rounded here).
-    [[maybe_unused]] constexpr unsigned AWords=AImage?2U:4U;
+    [[maybe_unused]] constexpr unsigned AWords=(AImage||CompactInput)?2U:4U;
     const unsigned char* a_src[AParts];float a_scale[AParts];bool a_live[AParts];unsigned a_row[AParts],a_part[AParts];
 #pragma unroll
     for(unsigned j=0;j<AParts;++j) {
@@ -64,7 +70,7 @@
             const unsigned ar=(Tune&8192U)?0U:safe;
             const unsigned slot = slot_of(ar);
             const auto* row = at(view.output,row_of(ar));
-            if (Code && view.code_activation_bf16)
+            if (compact_input)
                 a_src[j]=reinterpret_cast<const unsigned char*>(row)+2ULL*(slot*width+16U*a_part[j]);
             else a_src[j]=reinterpret_cast<const unsigned char*>(row+2ULL*slot*width+16U*a_part[j]);
         }
@@ -108,11 +114,10 @@
                 // BF16 code activations: words 0-1 of a 128-byte step; FP16: words 0-3 of a 256-byte step. Words 0-1
                 // load in one place: two branches ending in stores to words 1 and 3 were merged into one store through
                 // a branch-selected pointer, which kept the register stage in scratch (144 B per lane, code panel).
-                const bool bf16=Code && view.code_activation_bf16;
-                const unsigned char* const p=a_src[j]+(bf16?128U:256U)*step;
+                const unsigned char* const p=a_src[j]+(compact_input?128U:256U)*step;
                 r.a[j][0]=f16_load(p);
                 r.a[j][1]=f16_load(p+16U);
-                if(!bf16) {
+                if constexpr(!CompactInput) if(!compact_input) {
                     r.a[j][2]=f16_load(p+32U);
                     r.a[j][3]=f16_load(p+48U);
                 }
@@ -141,7 +146,10 @@
             else
 #endif
             {
-            if constexpr(Code) {
+            if constexpr(CompactInput) {
+                cv.a[j][0]=r.a[j][0];
+                cv.a[j][1]=r.a[j][1];
+            } else if constexpr(Code) {
                 if (view.code_activation_bf16) {
                     cv.a[j][0]=r.a[j][0];
                     cv.a[j][1]=r.a[j][1];

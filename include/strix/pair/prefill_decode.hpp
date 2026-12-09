@@ -231,6 +231,7 @@ inline PipeHeader header(const Plan& plan, std::uint64_t sequence) {
 inline Pipe open_pipe(dist::Transport& link, const Plan& plan, unsigned role, Pipe::Checksum checksum) {
     PipeOptions opts;
     opts.wire_version = version;
+    opts.delivery_verified = link.verifies_delivery();  // no second host CRC over a verifying link
     opts.validate = [&](const PipeHeader& h, std::uint64_t seq) {
         if (h != header(plan, seq)) throw std::runtime_error("prefill/decode: unexpected state frame header");
         return plan.frames()[static_cast<std::size_t>(seq)].bytes;

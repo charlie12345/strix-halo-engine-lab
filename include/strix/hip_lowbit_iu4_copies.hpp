@@ -23,7 +23,12 @@ struct ConvertedPack {
 };
 // Throws std::invalid_argument (naming the pack or the model) when the pack is not bound to this exact file.
 [[nodiscard]] std::unique_ptr<ConvertedPack> open_converted_pack(const std::string& pack, const std::string& model_path);
+// Resident layout of `name` for a consumer that asks for `requested`: a pack entry whose coder declares the rotated basis
+// (core::iu4r::kCoderPrefix, contract iu4r-h256-v1) is served only as Layout::tiled_h256 (the rows kernel rotates its
+// input); asking for it in a layout whose consumer does not rotate (q4_g64) throws. Unknown or plain entries: `requested`.
+[[nodiscard]] q6p::iu4::Layout copy_layout(const ConvertedPack& converted, const std::string& name, q6p::iu4::Layout requested);
 // Copies the pack's strix.q4_g64 rows in the selected resident layout. Returns false if the pack has no such tensor.
+// The layout must be the entry's copy_layout (a rotated entry in another layout throws).
 // Throws std::invalid_argument when the pack holds `name` with another shape, storage or source.
 [[nodiscard]] bool converted_copy(const ConvertedPack& converted, const std::string& name, std::uint32_t n, std::uint32_t k,
                                   std::vector<std::uint8_t>& copy,

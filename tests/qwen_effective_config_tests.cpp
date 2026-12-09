@@ -43,6 +43,9 @@
 #include <optional>
 #include <tuple>
 #include "strix/levers.hpp"
+#include "strix/device/process_topology.hpp"
+#include "strix/pair/link_flags.hpp"
+#include "../apps/qwen_pair_control.hpp"
 
 // Host inspection exercises the app binding. Opening a live link here is a failure.
 namespace strix::dist {
@@ -54,6 +57,11 @@ std::unique_ptr<Transport> tcp_connect(const std::string&, std::uint16_t, std::c
 }
 std::unique_ptr<Transport> tcp_listen(std::uint16_t, std::chrono::milliseconds) {
     throw std::logic_error("host deployment inspection opened TCP");
+}
+}
+namespace strix::qwen_pp {
+inline std::unique_ptr<dist::Transport> open_pair_control(unsigned) {
+    throw std::logic_error("host deployment inspection opened the pair control link");
 }
 }
 #include "../apps/qwen_deploy.inc"
@@ -622,6 +630,13 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         const auto kept=resolve({parse(l0),kept_env},memory).options;
         expect(!kept.batch_cache_solo && kept.prefix_batch_cert==1 && kept.batch_cache_solo_reason=="STRIX_BATCH_CACHE_SOLO=0",
             "qcq: STRIX_BATCH_CACHE_SOLO=0 keeps the incumbent scheduler");
+        auto l1=budget; l1.insert(l1.end(),{"--prefix-batch-cert","l1"});
+        const auto l1o=resolve({parse(l1),base},memory).options;
+        expect(!l1o.batch_cache_solo && l1o.batch_cache_l1_nest_off && l1o.prefix_batch_cert==3 &&
+            l1o.batch_cache_solo_reason=="l1-restore-nest-off","explicit budget + L1 keeps groups and windows, nesting off");
+        const auto l1kept=resolve({parse(l1),kept_env},memory).options;
+        expect(!l1kept.batch_cache_l1_nest_off && l1kept.batch_cache_solo_reason=="STRIX_BATCH_CACHE_SOLO=0",
+            "STRIX_BATCH_CACHE_SOLO=0 keeps nesting under L1");
         auto capture=budget; capture.insert(capture.end(),{"--prefix-batch-cert","capture"});
         const auto cap=resolve({parse(capture),base},memory).options;
         expect(!cap.batch_cache_solo && cap.prefix_batch_cert==2 && cap.batch_cache_solo_reason=="no-l0-restore",
@@ -714,6 +729,21 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             std::erase(cli_words, std::string("--http-serve"));
             if (const auto batch = std::find(cli_words.begin(), cli_words.end(), "--http-batch"); batch != cli_words.end())
                 cli_words.erase(batch, batch + 2);
+            if (std::string_view(tier) == "exact") {
+                // The explicit lossy recipe override is refused by the same startup parser on both arms (CLI and
+                // HTTP server): EXACT keeps the reference recipe of the route.
+                for (auto words : {cli_words, request_words}) {
+                    if (const auto it = std::find(words.begin(), words.end(), "--numerical-profile"); it != words.end())
+                        *(it + 1) = "q51-a8-down-v1";
+                    else words.insert(words.end(), {"--numerical-profile", "q51-a8-down-v1"});
+                    std::string what;
+                    try { (void)parsed_options(std::move(words)); }
+                    catch (const std::invalid_argument& error) { what = error.what(); }
+                    if (what.find("EXACT reference") == std::string::npos) std::cerr << what << '\n';
+                    expect(what.find("EXACT reference") != std::string::npos,
+                        "Qwen HIP: --numerical-profile q51-a8-down-v1 --profile exact is refused at startup");
+                }
+            }
             auto cli_options = parsed_options(std::move(cli_words));
             auto serve_options = parsed_options(std::move(request_words));
             const auto& cli = cli_options.product_profile;
@@ -821,18 +851,62 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             if (key == "STRIX_QPF2K_GDN_FP16_CHUNK") return "3";
             return nullptr;
         };
+        pinned.product_profile_inputs.allow_pending = true;  // GDN rev 3 is a candidate outside the FAST cell
         pinned.product_profile = resolve_request_product_profile(pinned, 8192U);
         pinned.resolved_qsa_prefill_budget = 0U;
         pinned.resolved_prefill_option_mask = kPrefillOptionsReady | gdn | kPrefillGdnChunkRev3;
         pinned.prefill_moe_route_bf16 = true;
         expect(resolve_http_prefill_policy(pinned, 8193U) == admitted_prefill_policy(pinned),
             "HTTP keeps the explicit QSA, GDN revision and MoE settings above the default band");
+        auto c64_args = server_words;
+        c64_args.insert(c64_args.end(), {"--profile", "turbo", "--gdn-fp16-chunk", "4"});
+        {
+            // The shared explicit admission refuses the candidate at startup parsing without pending admission.
+            bool refused = false;
+            try { (void)parsed_options(c64_args); } catch (const std::invalid_argument&) { refused = true; }
+            expect(refused, "C64 stays outside public resolution while its gates are pending (no --allow-pending)");
+        }
+        c64_args.push_back("--allow-pending");
+        const auto c64_server = parsed_options(std::move(c64_args));
+        Environment c64_env;
+        qwen::profile::propose_exports(c64_server.product_profile, [&](const char* key, const char* value) {
+            c64_env[key] = value;
+            return true;
+        });
+        c64_env["STRIX_QWEN_PROFILE_ALLOW_PENDING"] = "1";
+        const auto c64_effective = initialize_prefill_config({c64_server, c64_env});
+        for (const auto length : {8192U, 32768U}) {
+            const auto policy = resolve_http_prefill_policy(c64_effective.options, length);
+            const RequestPrefillScope request_scope{&policy};
+            expect(policy.option_mask == c64_effective.prefill_option_mask && gdn_chunk_revision(prefill_options_active()) == 4U,
+                "explicit C64 survives HTTP prompt resolution and dispatches the same revision as CLI");
+        }
         server_words.insert(server_words.end(), {"--profile", "exact"});
         const auto exact = parsed_options(std::move(server_words));
         expect(!request_prefill_default(exact.product_profile, "qsa_budget") &&
             !request_prefill_default(exact.product_profile, "gdn_fp16_chunk") &&
             !request_prefill_default(exact.product_profile, "moe_route_bf16"),
             "EXACT keeps the three FAST defaults off in the HTTP startup plan");
+        for (const char* revision : {"1", "3", "4"}) {
+            bool refused = false;
+            try {
+                (void)initialize_prefill_config({exact, {{"STRIX_QPF2K_GDN_FP16_CHUNK", revision}}});
+            } catch (const std::invalid_argument&) { refused = true; }
+            expect(refused, "EXACT refuses every explicit chunked GDN revision (bit-changing C32 rev 2 / rev 3, C64)");
+        }
+        const auto exact_off = initialize_prefill_config({exact, {{"STRIX_QPF2K_GDN_FP16_CHUNK", "0"}}});
+        expect(!(exact_off.prefill_option_mask & gdn), "EXACT with the GDN switch at 0 keeps the exact recurrence");
+        expect(!(exact_off.prefill_option_mask & ~kPrefillOptionsReady), "EXACT binds no bit-changing prefill candidate");
+        // Every explicit bit-changing prefill option (PLE FP16 rows first: TURBO-runnable, review 1426b HIGH 1) is
+        // refused under EXACT before CLI or HTTP can bind its mask bit.
+        for (const char* name : {"STRIX_PREFILL_PLE_ROWS_F16", "STRIX_PREFILL_INDEX_SCORE_WMMA",
+                                 "STRIX_PREFILL_INDEX_PROJ_WMMA", "STRIX_PREFILL_QSA_ATTEND_TR8"}) {
+            bool refused = false;
+            try {
+                (void)initialize_prefill_config({exact, {{name, "1"}}});
+            } catch (const std::invalid_argument&) { refused = true; }
+            expect(refused, (std::string("EXACT refuses explicit ") + name + "=1").c_str());
+        }
     }
     {
         // Native joining gate shape: pinned MTP server args (C24576, T8192 serving prefill),
@@ -1008,6 +1082,38 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
                     pressure.options.context_tokens==33280 &&
                     pressure.serve_prefill_notice.find("T8192:memory:host-available")!=std::string::npos,
                     "one byte below the host boundary retries a smaller chunk at the same context");
+                // Base owner admission is a decision with a receipt: the cache never changes the owner or the slots,
+                // a pinned route that cannot fit is refused (not started) with per-term numbers, and the load peak is a term.
+                // Both arms at the exact OFF boundary (T8192 admitted with nothing to spare): a 20 GiB cache would have
+                // degraded the owner when it was charged to the base fit.
+                auto cached=launch;
+                cached.options.prefix_cache_host_bytes=20*gib_bytes;
+                tight.available=committed;
+                const auto with_cache=resolve(cached,tight);
+                const auto without_cache=resolve(launch,tight);
+                expect(with_cache.options.known_prefix_prefill_rows==without_cache.options.known_prefix_prefill_rows &&
+                    with_cache.options.known_prefill_workspace_budget==without_cache.options.known_prefill_workspace_budget &&
+                    with_cache.host_compilation.at("serve_committed_host_peak_bytes")==
+                        without_cache.host_compilation.at("serve_committed_host_peak_bytes"),
+                    "cache ON and OFF admit the same base owner and the same committed peak");
+                auto squeezed=node;
+                squeezed.available=committed/4;
+                auto pinned_ctx=launch;
+                pinned_ctx.options.context_explicit=true;
+                const auto refused=resolve(pinned_ctx,squeezed);
+                expect(!refused.options.known_prefix_prefill_rows && !refused.serve_prefill_refusal.empty() &&
+                    refused.serve_prefill_refusal.find("is pinned (not degraded)")!=std::string::npos &&
+                    refused.serve_prefill_refusal.find("[owner-fit weights=")!=std::string::npos &&
+                    refused.serve_prefill_refusal.find(" load_peak=")!=std::string::npos &&
+                    refused.serve_prefill_refusal.find(" available="+std::to_string(committed/4))!=std::string::npos,
+                    "a pinned_ctx route that does not fit is refused with the per-term receipt (weights, kv, workspace, staging, load peak)");
+                bool refusal_thrown=false;
+                try { validate_effective_startup(refused); }
+                catch (const std::invalid_argument& e) {
+                    refusal_thrown=std::string(e.what()).find("refused at startup")!=std::string::npos &&
+                        std::string(e.what()).find("tiled MTP route")==std::string::npos;
+                }
+                expect(refusal_thrown,"startup refusal is the receipt, not the generic route requirement");
             }
             auto workspace_pin=launch;
             workspace_pin.options.known_prefill_workspace_explicit=true;
@@ -1257,6 +1363,7 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             auto fast = request;
             fast.environment[name] = "1";
             fast.environment["STRIX_QPF2K_GDN_FP16_CHUNK"] = "3";
+            fast.environment["STRIX_QWEN_PROFILE_ALLOW_PENDING"] = "1";  // FAST candidates run only under pending admission
             const auto excluded = resolve(fast, memory);
             validate_effective_startup(excluded);
             const auto candidates = prefill_option_bit(PrefillOption::ple_rows_f16) |
@@ -1310,6 +1417,42 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
     expect(resolve(request,rejected).serve_prefill_notice.find("host-available needs")!=std::string::npos,
         "serve_prefill_rejection_details: name failed memory bound and byte counts");
     {
+        auto eight_k=request;
+        eight_k.options.context_tokens=8192U;
+        eight_k.options.context_explicit=true;
+        auto pressured=memory;
+        pressured.available=pressured.gtt_limit=160*gib_bytes;
+        pressured.estimate=[estimate=memory.estimate](const Options& probe) {
+            if (probe.known_prefix_prefill_rows!=8192U) throw std::invalid_argument("fixture requires T8192");
+            return estimate(probe);
+        };
+        const auto regular=resolve(eight_k,pressured);
+        validate_effective_startup(regular);
+        const auto peak=regular.host_compilation.at("serve_committed_host_peak_bytes");
+        pressured.available=peak-gib_bytes;
+        const auto retry=resolve(eight_k,pressured);
+        validate_effective_startup(retry);
+        expect(!regular.options.serve_prefill_host_pressure && retry.options.serve_prefill_host_pressure &&
+            retry.options.context_tokens==8192U && retry.options.known_prefix_prefill_rows==8192U &&
+            retry.options.known_prefill_host_headroom==serve_prefill_pressure_headroom &&
+            retry.host_compilation.at("serve_committed_host_peak_bytes")<=*pressured.available &&
+            numerical_profile_pair(retry.options)==numerical_profile_pair(regular.options) &&
+            retry.serve_prefill_notice.find("host-available pressure retry")!=std::string::npos,
+            "8K starts with bounded host headroom and the same arithmetic under host pressure");
+        auto explicit_margin=eight_k;
+        explicit_margin.options.known_prefill_headroom_explicit=true;
+        explicit_margin.options.known_prefill_host_headroom=4*gib_bytes;
+        expect(!resolve(explicit_margin,pressured).options.known_prefix_prefill_rows,
+            "8K pressure never borrows explicitly reserved headroom");
+        auto gtt_tight=pressured;
+        gtt_tight.gtt_limit=1U; gtt_tight.gtt_used=0U;
+        expect(!resolve(eight_k,gtt_tight).options.known_prefix_prefill_rows,
+            "8K pressure retry cannot bypass GTT capacity");
+        pressured.available=peak-3*gib_bytes-1U;
+        expect(!resolve(eight_k,pressured).options.known_prefix_prefill_rows,
+            "8K pressure retry refuses before allocation when the bounded owner cannot fit");
+    }
+    {
         auto low_args=args; low_args.emplace_back("--deploy-check");
         const auto low=resolve({parse(low_args),request.environment},rejected);
         expect(low.options.deploy_check && low.options.print_effective_config && low.options.deployment_spec &&
@@ -1349,10 +1492,48 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             "elastic session sizing preserves margin, UMA limit, slot policy and cache provenance");
         auto cached=request; cached.options.prefix_cache_host_bytes=gib_bytes;
         const auto with_cache=resolve(cached,observed);
-        expect(with_cache.options.session_ram_bytes==*observed.available-
-            with_cache.host_compilation.at("serve_committed_host_peak_bytes") &&
+        // The owner is admitted on OFF terms (same committed peak); the payload is charged beside the session RAM.
+        expect(with_cache.host_compilation.at("serve_committed_host_peak_bytes")==committed &&
+            with_cache.host_compilation.at("serve_prefix_cache_host_bytes")==gib_bytes &&
+            with_cache.options.session_ram_bytes==*observed.available-committed-gib_bytes &&
             plain.options.session_ram_bytes-with_cache.options.session_ram_bytes==gib_bytes,
             "explicit prefix payload is charged exactly once before elastic session RAM");
+        {   // One ledger (cx-revcache4 H1): resolve_http_session_ram charges qwen_cache_committed_charge, the same terms
+            // as the runtime first-slot cache headroom (hip_decode_token_main.cpp), each once; staging the committed
+            // peak already holds (legacy) is not charged again, contract staging (outside the peak) is charged here.
+            const std::uint64_t reserve=3*gib_bytes,base=50*gib_bytes,budget=100*gib_bytes;
+            const auto ledger=[&](bool contract,bool automatic) {
+                EffectiveConfig e;auto& o=e.options;
+                o.http_serve=true;o.known_prefix_prefill_rows=4096;o.prefix_cache_host_bytes=gib_bytes;
+                o.session_ram_bytes=budget;o.known_prefill_uma_budget=budget;o.prefix_cache_contract=contract;
+                o.cache_activation=std::make_shared<CachePolicyActivation>();o.cache_activation->automatic_path=automatic;
+                const auto in_peak=contract||automatic?UINT64_C(0):reserve;
+                e.host_compilation["serve_committed_host_peak_bytes"]=base+in_peak;
+                e.host_compilation["serve_batch_staging_bytes"]=in_peak;
+                e.host_compilation["serve_prefix_cache_staging_reserve_bytes"]=automatic?UINT64_C(0):reserve;
+                PrefillMemory m;m.available=budget;
+                resolve_http_session_ram(e,m);
+                return e;
+            };
+            for(bool contract:{false,true}) {
+                const auto e=ledger(contract,false);
+                const auto runtime=qwen_cache_committed_charge(e.options,reserve);
+                expect(e.error.empty() && runtime.payload==gib_bytes && runtime.staging==reserve &&
+                    e.host_compilation.at("serve_prefix_cache_host_bytes")==runtime.payload &&
+                    e.host_compilation.at("serve_prefix_cache_staging_bytes")==runtime.staging &&
+                    e.options.session_ram_bytes==budget-base-runtime.total(),
+                    "inspection session RAM and the runtime first-slot headroom charge the cache payload and staging once");
+            }
+            const auto a=ledger(false,true);
+            const auto none=qwen_cache_committed_charge(a.options,reserve);
+            expect(a.error.empty() && !none.payload && !none.staging && !none.total() &&
+                a.host_compilation.at("serve_prefix_cache_host_bytes")==0 && a.options.session_ram_bytes==budget-base,
+                "an automatic cache charges nothing at the first slot: B and S are fitted after residency");
+            QwenCacheCommittedCharge huge{UINT64_MAX,1};
+            bool overflow=false;
+            try {(void)huge.total();} catch(const std::overflow_error&) {overflow=true;}
+            expect(overflow,"cache committed charge overflow is refused");
+        }
         auto exact=observed; exact.available=committed;
         const auto zero=resolve(request,exact);
         validate_effective_startup(zero);
@@ -1576,6 +1757,17 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
     const auto copied_sidecar=http_mtp_memory(geometric,model,{},manifest,{},2*gib_bytes,gib_bytes,4096);
     expect(copied_sidecar.shared_host==mapped.shared_host+gib_bytes && copied_sidecar.slot_host==mapped.slot_host,
         "sidecar residency setup peak is shared once, independent of per-slot geometry");
+    {
+        // Census terms are a pure readout: same charge, and the named terms sum to it.
+        std::string terms;
+        const auto named=http_mtp_memory(geometric,model,{},manifest,{},gib_bytes,gib_bytes,4096,&terms);
+        expect(named.slot_host==mapped.slot_host && named.slot_device==mapped.slot_device &&
+               named.shared_host==mapped.shared_host, "census terms leave the per-slot charge unchanged");
+        std::uint64_t sum=0;
+        for (std::size_t at=terms.find('='); at!=std::string::npos; at=terms.find('=',at+1))
+            sum+=std::stoull(terms.substr(at+1));
+        expect(!terms.empty() && sum==mapped.slot_host, "census terms sum to the per-slot charge");
+    }
     const auto calibration=http_mtp_memory(geometric,model,{},manifest,{},gib_bytes,gib_bytes,8192);
     expect(calibration.shared_host==mapped.shared_host+4U*4096U && calibration.shared_device==mapped.shared_device,
         "verified calibration size changes host peak, not GTT sidecar backing");
@@ -1686,8 +1878,9 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             o.prefix_cache_host_bytes=r.options.prefix_cache_host_bytes;
             o.prefix_cache_staging_bytes=r.options.prefix_cache_staging_bytes;
             const auto e=qwen_prefill_external_memory(o,model);
+            // The cache payload is not a base-owner term (cache ON == OFF owner); its certified staging is.
             return (device?7*gib_bytes:8*gib_bytes+8192U)+(device?e.device:e.host)+
-                o.prefix_cache_host_bytes+qwen_http_batch_staging_reserve(o,model,layout);
+                qwen_http_batch_staging_reserve(o,model,layout);
         };
         const auto boundary=need(4096,gtt)+(need(8192,gtt)-need(4096,gtt))/2U;
         real_memory.available=gtt?128*gib_bytes:boundary;
@@ -1697,6 +1890,9 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         validate_effective_startup(fit);
         expect(fit.host_compilation.at("serve_batch_staging_bytes")==
             qwen_http_batch_staging_reserve(fit.options,model,layout),"inspection records the runtime shared staging reserve");
+        expect(fit.host_compilation.at("serve_prefix_cache_staging_reserve_bytes")==
+            qwen_cache_committed_charge(fit.options,qwen_http_batch_staging_reserve(fit.options,model,layout)).staging,
+            "inspection records the staging term of the runtime first-slot cache charge");
         real_memory.available=1;
         const auto fail=resolve(r,real_memory);
         bool refused_all=false;
@@ -2887,7 +3083,8 @@ void yarn_admission_tests(const gguf::FileInfo& info, const ModelManifest& manif
         expect(resolve(unknown,memory).error.find("YaRN execution environment not supported") != std::string::npos,
             "YaRN unbounded alternate launcher controls refuse");
         for (const char* name : {"STRIX_QPF2K_T16K", "STRIX_QSA_DECODE_POOL", "STRIX_QSA_DECODE_POOL_CHECK", "STRIX_QSA_DECODE_POOL_BF16", "STRIX_QSA_DECODE_SELECT",
-                "STRIX_QSA_DECODE_FUSED_MAXIMA", "STRIX_QSA_DECODE_ATTN_V2", "STRIX_QSA_DECODE_VALUE_V2", "STRIX_MOE_R1_GLUE_FUSE"})
+                "STRIX_QSA_DECODE_FUSED_MAXIMA", "STRIX_QSA_DECODE_ATTN_V2", "STRIX_QSA_DECODE_VALUE_V2", "STRIX_MOE_R1_GLUE_FUSE",
+                "STRIX_MOE_WAVE_AHEAD"})
             expect(yarn_environment_refusal({{name, "0"}}, 2).empty(), "YaRN accepts the audited serial decode pool controls");
         for (const char* name : {"STRIX_QPF2K_COMPACT_IMAGES", "STRIX_QPF2K_COMPACT_INPUTS", "STRIX_CTX_EXACT_MEMORY", "STRIX_QSA_SCORE_RING", "STRIX_QSA_SCORE_RING_ROWS", "STRIX_TERMINAL_LOGITS_ARENA"})
             expect(yarn_environment_refusal({{name, "0"}}, 2).empty(), "YaRN accepts the compact-memory controls");
@@ -4129,7 +4326,8 @@ void prefill_identity_plumbing_tests() {
     for (const char* name : {"STRIX_PREFILL_PLE_ROWS_F16", "STRIX_PREFILL_GDN_GATES_F16"}) {
         for (const bool chunk_off : {false, true}) {
             auto requested = plain_options;
-            Environment env{{name, "1"}, {"STRIX_QPF2K_GDN_FP16_CHUNK", chunk_off ? "3" : "0"}};
+            Environment env{{name, "1"}, {"STRIX_QPF2K_GDN_FP16_CHUNK", chunk_off ? "3" : "0"},
+                {"STRIX_QWEN_PROFILE_ALLOW_PENDING", "1"}};
             if (chunk_off) requested.prefill_disabled = prefill_option_bit(PrefillOption::gdn_fp16_chunk);
             const auto inspected = resolved(requested, env);
             expect(!(inspected.prefill_option_mask & (prefill_option_bit(PrefillOption::gdn_fp16_chunk) |
@@ -4144,7 +4342,7 @@ void prefill_identity_plumbing_tests() {
                 requested.rotary = RotaryDescriptor::yarn(2U);
             }
             const auto inspected = initialize_prefill_config({requested,
-                {{name, "1"}, {"STRIX_QPF2K_GDN_FP16_CHUNK", "3"}}});
+                {{name, "1"}, {"STRIX_QPF2K_GDN_FP16_CHUNK", "3"}, {"STRIX_QWEN_PROFILE_ALLOW_PENDING", "1"}}});
             const auto candidates = prefill_option_bit(PrefillOption::ple_rows_f16) |
                 prefill_option_bit(PrefillOption::gdn_gates_f16);
             expect(inspected.prefill_option_mask == 0U &&
@@ -4208,13 +4406,33 @@ void prefill_identity_equivalence_tests() {
 
 void pair_deploy_context_tests(const ModelContract& model, const gguf::FileInfo& info,
     const ModelManifest& manifest) {
+    auto memory = ample_memory();
+    auto handoff = parse({"decoder", "MODEL", "1", "--generate", "32"});
+    handoff.tokens.resize(16384U, 1U);
+    // Simulate the native bundle expansion on the ticket's ordinary CLI arguments.
+    handoff.mtp = parse(documented_mtp_argv()).mtp;
+    handoff.mtp_native_bundle = true;
+    handoff.mtp_bundle_path = "fixture.bundle";
+    handoff.product_profile = resolve_request_product_profile(handoff, handoff.tokens.size());
+    expect(!mtp_tiled_prompt(handoff), "automatic pair MTP has no tile at CLI entry");
+    validate_mtp_pair_handoff_request(handoff);
+    const auto resolved_handoff = resolve_effective_config({handoff, {}, true, true}, model, info, manifest,
+        validated_model_content_identity, {true, true, true}, memory);
+    expect(resolved_handoff.admitted && mtp_tiled_prompt(resolved_handoff.options),
+        "automatic pair MTP has a tiled prompt after resolution");
+    auto sampled_handoff = handoff;
+    sampled_handoff.mtp.sample_temperature = 1.0;
+    bool sampled_refused = false;
+    try { validate_mtp_pair_handoff_request(sampled_handoff); }
+    catch (const std::invalid_argument&) { sampled_refused = true; }
+    expect(sampled_refused, "automatic pair MTP still refuses sampling before resolution");
+
     const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const auto path = std::filesystem::temp_directory_path() / ("strix-qwen-pair-deploy-" + suffix + ".toml");
     struct Cleanup {
         const std::filesystem::path& path;
         ~Cleanup() { std::error_code error; std::filesystem::remove(path, error); }
     } cleanup{path};
-    auto memory = ample_memory();
     setenv("STRIX_QWEN_PF_PIPE", "1", 1);
     setenv("STRIX_QWEN_PF_PIPE_TRANSPORT", "usb4auto", 1);
     setenv("STRIX_DEPLOY_FAKE_MEM_GIB", "117.2", 1);
@@ -4603,6 +4821,14 @@ int main(int argc, char** arguments) {
                 inputs.env = [=](const char* name) -> const char* {
                     return std::string_view(name) == dot2_key ? (on ? "1" : "0") : nullptr;
                 };
+                // An explicit =1 is a candidate: EXACT refuses it, FAST / TURBO run it under pending admission.
+                if (on) {
+                    bool refused = false;
+                    try { (void)qwen::profile::resolve(tier, inputs); } catch (const std::invalid_argument&) { refused = true; }
+                    expect(refused, "decode DOT2 =1 is refused under EXACT and without pending admission");
+                    if (tier == profile::Name::standard) continue;
+                    inputs.allow_pending = true;
+                }
                 auto cli = request.options;
                 cli.product_profile = qwen::profile::resolve(tier, inputs);
                 cli.moe_wave_rows = true;
@@ -4650,7 +4876,7 @@ int main(int argc, char** arguments) {
                 expect(moe_prefill_storage_name(got.options.prefill_moe_route_bf16) ==
                     std::string_view(enabled ? "fp16-v1+moeroute16" : "fp16-v1") &&
                     got.options.product_profile.qualification() == (enabled ?
-                        "qualification in progress: qsa_budget,moe_route_bf16,cohort_exact_batch,gdn_fp16_chunk"
+                        "qualification in progress: qsa_budget,moe_route_bf16,gdn_fp16_chunk"
                         : "qualified"),
                     "product receipt and actual storage identity agree");
                 const auto pair = numerical_profile_pair(got.options);
@@ -4869,8 +5095,8 @@ int main(int argc, char** arguments) {
             expect(row && row->status == qwen::profile::Status::pending && row->value == "0" &&
                 row->reason == reason && !reason.empty() && reason != "off" &&
                 // Short prompt / default serving context: inside the qualified regime (qwen_profile_table.hpp fast_regimes).
-                // The served cohort union row stays provisional until its served FAST gate.
-                got.options.product_profile.qualification() == "qualification in progress: cohort_exact_batch" &&
+                // The served cohort union is the builtin exact schedule in every tier, so nothing is provisional.
+                got.options.product_profile.qualification() == "qualified" &&
                 got.options.product_profile.find("qsa_budget")->status == qwen::profile::Status::set &&
                 got.options.product_profile.find("gdn_fp16_chunk")->status == qwen::profile::Status::set,
                 "declined row reports builtin, pending and the storage decline reason");
@@ -5264,10 +5490,21 @@ int main(int argc, char** arguments) {
                 "window hyper-mix without the HC organization is refused at resolution, naming the flags");
             organized.insert(organized.end(),{"--parallel-hyper-mix","--staged-hyper-projections","--fused-staged-hyper-mix",
                 "--typed-fused-hyper-projections","--prefetch-typed-hyper-rows","--prefetch-q8-hyper-output"});
+            // Unset STRIX_MTP_GREEDY_ROWS is automatic: without the virtual Q8 LM head (a K-quant head) the windows keep the
+            // per-row selectors (same tokens) and the route is admitted; an explicit greedy-rows request is refused at
+            // resolution, naming the flags.
+            const auto greedy_rows=[](const char* value) {
+                if(value) ::setenv("STRIX_MTP_GREEDY_ROWS",value,1); else ::unsetenv("STRIX_MTP_GREEDY_ROWS");
+            };
+            greedy_rows(nullptr);
+            const auto served_selectors=resolve(RequestedOptions{parse(organized),{}},memory);
+            expect(served_selectors.serve_prefill_notice.find("MTP target windows require resolved --virtual-q8-lm-head")==std::string::npos,
+                "a route without the virtual Q8 LM head keeps the per-row selectors under the automatic greedy-rows policy");
+            greedy_rows("1");
             const auto served_without_head=resolve(RequestedOptions{parse(organized),{}},memory);
             expect(!served_without_head.options.known_prefix_prefill_rows &&
                 served_without_head.serve_prefill_notice.find("MTP target windows require resolved --virtual-q8-lm-head")!=std::string::npos,
-                "greedy window rows without the virtual Q8 LM head are refused at resolution, naming the flags");
+                "explicit greedy window rows without the virtual Q8 LM head are refused at resolution, naming the flags");
             // With the virtual Q8 LM head the shared route adds its prefetch/wave8 pair; the explicit organization keeps
             // the QSA input, shared-expert and lane-chain organizations off.
             organized.emplace_back("--virtual-q8-lm-head");
@@ -5295,6 +5532,7 @@ int main(int argc, char** arguments) {
                 const auto missing=outcome(explicit_t);
                 expect(missing.first.find("MTP target windows require resolved --virtual-q8-lm-head --prefetch-q8-lm-head")!=
                     std::string::npos, "explicit-T server without LM-head prefetch is refused at resolution, naming the flag");
+                greedy_rows(nullptr);
                 explicit_t.emplace_back("--prefetch-q8-lm-head");
                 const auto admitted=outcome(explicit_t);
                 expect(admitted.first.empty() && admitted.second==8192U,
@@ -6278,6 +6516,15 @@ int main(int argc, char** arguments) {
         mtp_pool.context_tokens=262144;
         expect(qsa_mtp_pool_route(mtp_pool),"MTP shared pool defaults ON on converted route");
         expect(qsa_mtp_pool_bytes(mtp_pool,ModelContract::qwen38_flash_next())==218644480,"one thirteen-role pool plus shared K1 scratch");
+        // Qwen4 (10 QSA layers, same indexer geometry) takes the same service: it was refused by a fixed '== 12' layer count.
+        expect(ModelContract::qwen4_35b_a3b().full_attention_layers==10U &&
+            qsa_mtp_pool_bytes(mtp_pool,ModelContract::qwen4_35b_a3b())==218644480,"Qwen4 MTP builds the committed QSA pool");
+        {
+            auto thirteen=ModelContract::qwen38_flash_next();thirteen.full_attention_layers=13;
+            auto none=thirteen;none.full_attention_layers=0;
+            expect(qsa_mtp_pool_bytes(mtp_pool,thirteen)==0 && qsa_mtp_pool_bytes(mtp_pool,none)==0,
+                "more QSA layers than target roles, or none, keep the historical key path");
+        }
         expect(!qsa_mtp_pool_route(mtp_pool,true),"GSQ suppresses MTP shared pool");
         for(const char* name:{"STRIX_QSA_MTP_POOL","STRIX_QSA_DECODE_POOL_BF16","STRIX_QPF2K_DEFAULTS"}) {
             ::setenv(name,"0",1);expect(!qsa_mtp_pool_route(mtp_pool),"off switches keep historical MTP route");::unsetenv(name);
@@ -7330,12 +7577,261 @@ int main(int argc, char** arguments) {
             expect(!apply_automatic_cache_fit(o,fit),"no other runner admits even the exact single identity");
         }
         {
+            const auto parsed=parse({"decoder","MODEL","1","--prefix-cache","contract"});
+            expect(parsed.prefix_cache_contract && parsed.prefix_cache && !parsed.route_owned,
+                "contract mode is operational, not a numerical route selector");
+            for (const auto runner : {CacheRunner::single_mtp, CacheRunner::batch_mtp, CacheRunner::cli}) {
+                for (const auto context : {1024U,2048U,4096U,8192U,16384U,32768U,65536U,131072U,262144U,524288U}) {
+                    auto o=candidate();
+                    o.context_tokens=context;
+                    o.prefix_cache_contract=true;
+                    o.known_prefix_window=o.known_prefix_full_rows=true;
+                    o.known_prefix_output_policy=strix::KnownWindowOutputPolicy::terminal_row;
+                    o.generate_tokens=1;
+                    o.supplied_options.insert("--prefix-cache");
+                    if (runner==CacheRunner::cli) {o.http_serve=false; o.prefix_cache_dir="fixture";}
+                    const auto slots=runner==CacheRunner::batch_mtp?4U:1U;
+                    resolve_session_defaults(o,model,{},128*gib_bytes);
+                    resolve_prefix_defaults(o,model,{},128*gib_bytes);
+                    finalize_cache_family(o,runner,slots);
+                    expect(o.cache_activation->contract_admitted && !o.cache_activation->automatic_qualified &&
+                        !o.cache_activation->prefix && o.cache_activation->context_off==context &&
+                        o.cache_activation->slots_off==slots,"route admission is independent of context and release rows");
+                    expect(o.cache_activation->chain_floor && o.prefix_cache_block_rows==qwen_row_class_grid,
+                        "contract fits one full chain and resolves the sub-T grid on every tiled MTP runner");
+                    auto observed=fit;
+                    observed.context_off=observed.context=context;
+                    observed.slots_off=observed.slots=slots;
+                    expect(apply_automatic_cache_fit(o,observed) &&
+                        o.cache_activation->cert_effective==(runner==CacheRunner::batch_mtp?1U:0U),
+                        "contract mode uses the post-residency fit and only enables the L0 proof");
+                }
+            }
+            // Explicit L1 under the contract: admitted on the batch runner, kept through the post-residency fit and
+            // executed as L1 (grouped / cohort suffix restore) with the prompt-group scheduler kept; capture-only stays a
+            // cold diagnostic route.
+            for (const unsigned cert : {3U, 2U}) {
+                auto o=candidate();
+                o.context_tokens=8192;
+                o.prefix_cache_contract=true;
+                o.known_prefix_window=o.known_prefix_full_rows=true;
+                o.known_prefix_output_policy=strix::KnownWindowOutputPolicy::terminal_row;
+                o.generate_tokens=1;
+                o.supplied_options.insert("--prefix-cache");
+                o.supplied_options.insert("--prefix-batch-cert");
+                o.prefix_batch_cert=cert;
+                resolve_session_defaults(o,model,{},128*gib_bytes);
+                resolve_prefix_defaults(o,model,{},128*gib_bytes);
+                finalize_cache_family(o,CacheRunner::batch_mtp,4);
+                if (cert==2U) {
+                    expect(!o.cache_activation->contract_admitted && o.cache_activation->reason=="cache-batch-mode-unavailable",
+                        "contract capture-only remains a cold path");
+                    continue;
+                }
+                expect(o.cache_activation->contract_admitted && o.cache_activation->cert_requested==3U && !o.batch_cache_solo,
+                    "contract admits explicit L1 and keeps the prompt-group scheduler");
+                auto observed=fit;
+                observed.context_off=observed.context=8192;
+                observed.slots_off=observed.slots=4;
+                auto refused=o;
+                refused.cache_activation=std::make_shared<CachePolicyActivation>(*o.cache_activation);
+                auto pressure=observed;pressure.A=0;
+                expect(!apply_automatic_cache_fit(refused,pressure) && !refused.cache_activation->cert_effective &&
+                    !prefix_batch_cert_execution_mode(refused),"a budget refusal leaves no L1 execution");
+                expect(apply_automatic_cache_fit(o,observed) && o.cache_activation->cert_effective==3U &&
+                    prefix_batch_cert_execution_mode(o)==3U && std::string(prefix_batch_cert_mode_name(o))=="l1",
+                    "contract + l1 executes L1 after the shared fit");
+            }
+            for (const auto tier : {qwen::profile::Name::standard, qwen::profile::Name::fast, qwen::profile::Name::turbo}) {
+                auto adaptive=candidate();
+                adaptive.product_profile.profile=tier;
+                adaptive.prefix_cache_contract=true;
+                adaptive.known_prefix_window=adaptive.known_prefix_full_rows=true;
+                adaptive.known_prefix_output_policy=strix::KnownWindowOutputPolicy::terminal_row;
+                adaptive.generate_tokens=1;
+                adaptive.mtp.draft_vocab="distill-g-subset";
+                adaptive.mtp.draft_context_vocab=0;
+                adaptive.mtp.draft_q4=false;
+                adaptive.session_cache=true;
+                adaptive.supplied_options.insert("--prefix-cache");
+                resolve_session_defaults(adaptive,model,{},128*gib_bytes);
+                resolve_prefix_defaults(adaptive,model,{},128*gib_bytes);
+                finalize_cache_family(adaptive,CacheRunner::single_mtp,1);
+                auto pressure=fit;pressure.A=0;
+                expect(full_history_cache_sessions(adaptive) && !adaptive.session_management_requested &&
+                    !adaptive.session_mtp_fixed && adaptive.mtp.candidate_depth==7 && adaptive.cache_activation->contract_admitted,
+                    "named full-history turns use the ordinary reduced-vocabulary MTP owner in every tier");
+                expect(!apply_automatic_cache_fit(adaptive,pressure) && full_history_cache_sessions(adaptive) &&
+                    cache_contract_miss_reason(adaptive)=="insufficient-host-headroom",
+                    "a named turn still runs cold after a budget refusal");
+                resolve_session_defaults(adaptive,model,{{"STRIX_SESSION_CACHE","0"}},128*gib_bytes);
+                expect(!full_history_cache_sessions(adaptive),"the session OFF control wins in contract mode");
+            }
+        }
+        {
+            // One resolver: the CLI MTP contract owner resolves exactly the activation HTTP single MTP does.
+            const auto contract=[&](CacheRunner runner) {
+                auto o=candidate();
+                o.prefix_cache_contract=true;
+                o.known_prefix_window=o.known_prefix_full_rows=true;
+                o.known_prefix_output_policy=strix::KnownWindowOutputPolicy::terminal_row;
+                o.generate_tokens=1;
+                o.supplied_options.insert("--prefix-cache");
+                if(runner==CacheRunner::cli) {o.http_serve=false; o.prefix_cache_dir="fixture";}
+                resolve_session_defaults(o,model,{},128*gib_bytes);
+                resolve_prefix_defaults(o,model,{},128*gib_bytes);
+                finalize_cache_family(o,runner,1);
+                return o;
+            };
+            const auto http=contract(CacheRunner::single_mtp), cli=contract(CacheRunner::cli);
+            expect(http.cache_activation->contract_admitted && cli.cache_activation->contract_admitted &&
+                http.cache_activation->source==cli.cache_activation->source &&
+                http.cache_activation->family==cli.cache_activation->family &&
+                http.cache_activation->reason==cli.cache_activation->reason &&
+                http.prefix_cache_block_rows==cli.prefix_cache_block_rows,
+                "CLI MTP contract resolves the same activation as HTTP single MTP");
+            // T=2048: the sub-T row class gives a boundary strictly before the end of a 2048-row prompt.
+            expect(http.known_prefix_prefill_rows==2048U && http.prefix_cache_block_rows==qwen_row_class_grid &&
+                http.prefix_cache_block_rows<http.known_prefix_prefill_rows,
+                "contract T2048 uses the 128-row class so a boundary exists strictly before the end");
+            {   // Batch runner: contract binds the same 128-row class grid and the long-chain floor (opt-in only).
+                const auto batch=contract(CacheRunner::batch_mtp);
+                expect(batch.cache_activation->contract_admitted && batch.known_prefix_prefill_rows==2048U &&
+                    batch.prefix_cache_block_rows==qwen_row_class_grid && batch.cache_activation->chain_floor,
+                    "contract+batch at T2048 resolves block_rows 128 and the chain floor without explicit grid/bytes");
+                expect(http.cache_activation->chain_floor && cli.cache_activation->chain_floor,
+                    "every contract runner requests the long-chain floor");
+                // Explicit negatives stay explicit: an explicit grid is never overridden.
+                auto keep=candidate();
+                keep.prefix_cache_contract=true; keep.prefix_cache_block_rows=1024; keep.prefix_cache_block_rows_explicit=true;
+                keep.known_prefix_window=keep.known_prefix_full_rows=true;
+                keep.known_prefix_output_policy=strix::KnownWindowOutputPolicy::terminal_row;
+                keep.generate_tokens=1; keep.supplied_options.insert("--prefix-cache");
+                resolve_session_defaults(keep,model,{},128*gib_bytes);
+                resolve_prefix_defaults(keep,model,{},128*gib_bytes);
+                finalize_cache_family(keep,CacheRunner::batch_mtp,1);
+                expect(keep.prefix_cache_block_rows==1024,"explicit block rows win over the contract class grid");
+                // Pure rules: a T that is not a grid multiple, or no MTP, binds nothing.
+                expect(contract_class_grid_rows(true,false,2048,128)==128 && contract_class_grid_rows(true,false,2000,128)==0 &&
+                    contract_class_grid_rows(false,false,2048,128)==0 && contract_class_grid_rows(true,true,2048,128)==0,
+                    "contract grid binds only for MTP, non-explicit rows and a T on the grid");
+                // Legacy byte budget (1024 unit) keeps the class grid whenever the route can use it; plain batch refuses by unit.
+                expect(legacy_budget_block_rows(true,true,true,false,128)==128 && legacy_budget_block_rows(false,false,true,false,128)==128 &&
+                    legacy_budget_block_rows(true,false,true,false,128)==1024 && legacy_budget_block_rows(false,true,true,true,128)==1024,
+                    "legacy-budget unit keeps intermediate class points for contract/solo routes");
+                // Long chain receipt: retained when memory allows, named otherwise, explicit bytes never raised.
+                constexpr std::uint64_t chain=UINT64_C(8161)<<20; // ~7.97 GiB (256K chain)
+                expect(std::string(cache_chain_reason(chain,chain,false))=="chain-retained" &&
+                    std::string(cache_chain_reason(chain,UINT64_C(4)<<30,false))=="chain-exceeds-memory-fit" &&
+                    std::string(cache_chain_reason(chain,UINT64_C(1)<<30,true))=="chain-explicit-budget" &&
+                    std::string(cache_chain_reason(0,0,false)).empty(),"chain-floor receipt names its outcome");
+                expect(serve::automatic_cache_budget({},UINT64_C(64)<<30,UINT64_C(8)<<30,chain)==chain &&
+                    serve::automatic_cache_budget({},UINT64_C(64)<<30,UINT64_C(8)<<30,0)==(UINT64_C(4)<<30),
+                    "contract default budget retains the whole chain when memory fits; legacy 4 GiB without it");
+                // Session adaptive with an ID has no production owner: no row is qualified, the contract names its refusal.
+                for(const auto& qrow:automatic_session_route_qualifications)
+                    if(qrow.evidence_id=="QSC-ADAPTIVE-v1") expect(!qrow.qualified(),"QSC-ADAPTIVE-v1 stays an unqualified data row");
+                expect(!http.cache_activation->session && http.cache_activation->session_reason=="session-owner-unavailable",
+                    "contract session stays refused with a named reason (needs QSC receipts)");
+            }
+            // CLI MTP with the serial follow-up prompt list has no executor: it recomputes with a printed reason.
+            auto then=candidate();
+            then.http_serve=false; then.prefix_cache_contract=true; then.prefix_cache_then_prompts={"a.txt"};
+            then.known_prefix_window=then.known_prefix_full_rows=true;
+            then.known_prefix_output_policy=strix::KnownWindowOutputPolicy::terminal_row;
+            then.generate_tokens=1; then.supplied_options.insert("--prefix-cache");
+            resolve_session_defaults(then,model,{},128*gib_bytes);
+            resolve_prefix_defaults(then,model,{},128*gib_bytes);
+            finalize_cache_family(then,CacheRunner::cli,1);
+            // CLI MTP follow-ups run through the HTTP single runner's per-request path: same activation as HTTP.
+            expect(then.cache_activation->contract_admitted &&
+                then.cache_activation->source==http.cache_activation->source &&
+                then.cache_activation->family==http.cache_activation->family &&
+                then.cache_activation->reason==http.cache_activation->reason &&
+                then.prefix_cache_block_rows==http.prefix_cache_block_rows,
+                "CLI MTP then-prompt resolves the same activation as HTTP single MTP");
+            auto cold=then;
+            cold.prefix_cache_contract=false;
+            cold.prefix_cache=false;
+            apply_prefix_cache_environment(cold,[](const char*) { return std::optional<std::string_view>{}; });
+            validate_prefix_state_cache(cold);
+            expect(mtp_cli_cache_followups(cold) && !cold.prefix_cache_host_bytes && !cold.prefix_cache_inflight,
+                "CLI MTP cache OFF keeps the same follow-up loop without capture or restore");
+            {
+                auto then_http=then; then_http.http_serve=true;
+                bool refused=false;
+                try { validate_prefix_state_cache(then_http); } catch(const std::invalid_argument&) { refused=true; }
+                expect(refused,"MTP then-prompt stays a CLI single-request route (HTTP refuses it)");
+                auto then_cli=then; bool ok=true;
+                try { validate_prefix_state_cache(then_cli); } catch(const std::invalid_argument&) { ok=false; }
+                expect(ok,"CLI MTP then-prompt validates");
+            }
+            // Named but unqualified long-context rows decline with their evidence id and the kit command.
+            for(const auto& [tile,id]:{std::pair{8192U,"QPC-SINGLE-T8K-v1"},std::pair{16384U,"QPC-SINGLE-T16K-v1"}}) {
+                auto o=candidate();
+                o.context_tokens=65536; o.known_prefix_prefill_rows=tile;
+                resolve_session_defaults(o,model,{},128*gib_bytes);
+                resolve_prefix_defaults(o,model,{},128*gib_bytes);
+                finalize_cache_family(o,CacheRunner::single_mtp,1,row.identity);
+                const auto report=cache_activation_json(o);
+                expect(!o.cache_activation->automatic_qualified && o.cache_activation->evidence_id==id &&
+                    report.find("qualification_kit")!=nullptr &&
+                    report.find("qualification_kit")->as_string().find(id)!=std::string::npos &&
+                    report.find("qualification_kit")->as_string().find("long-cache-qual.sh")!=std::string::npos,
+                    "unqualified T8K/T16K rows decline naming evidence id and kit");
+            }
+        }
+        {
             auto o=candidate();o.tokens={1};
             auto batch=candidate(8);batch.tokens={1};
             expect(qsa_mtp_pool_decline(o)==nullptr && qsa_mtp_pool_decline(batch)==nullptr &&
                 ple_reclaim_inactive_reason(o,HipModelResidencyPolicy{},false)=="http-serving" &&
                 !mtp_prompt_phase_separation(o),
                 "QSA pool defaults on for single and batch HTTP; rolling PLE and phase retirement exclude default HTTP");
+        }
+        {
+            // CLI then-prompt turn loop == HTTP single MTP request: one QSA pool resolution, one sampler construction.
+            auto http_o=candidate();http_o.tokens={1};
+            auto cli_o=http_o;cli_o.http_serve=false;cli_o.http_batch_explicit=false;cli_o.prefix_cache_then_prompts={"a.txt"};
+            const char* http_pool=qsa_mtp_pool_decline(http_o);
+            const char* cli_pool=qsa_mtp_pool_decline(cli_o);
+            expect((http_pool==nullptr)==(cli_pool==nullptr) &&
+                (!http_pool || std::string_view(http_pool)==std::string_view(cli_pool)),
+                "CLI then-prompt loop resolves the same QSA MTP pool as HTTP single");
+            auto disk_o=cli_o;disk_o.prefix_cache_dir="cache";
+            expect(qsa_mtp_pool_decline(disk_o)!=nullptr,"disk prefix restore keeps the explicit pool opt-in");
+            auto sampled=cli_o;
+            sampled.mtp.sample_temperature=0.7;sampled.mtp.sample_top_p=0.9;sampled.mtp.sample_top_k=40;
+            sampled.mtp.sample_min_p=0.05;sampled.mtp.sample_seed=1234;
+            std::string cli_error,http_error;
+            const auto turn_a=make_cli_turn_sampler(sampled,cli_error);
+            const auto turn_b=make_cli_turn_sampler(sampled,cli_error);
+            serve::SamplingParameters wire;
+            wire.temperature=0.7;wire.top_p=0.9;wire.top_k=40;wire.min_p=0.05;wire.seed=1234;wire.seeded=true;
+            const auto served=make_http_mtp_sampler(wire,http_error,http_o);
+            expect(turn_a && turn_b && served && cli_error.empty() && http_error.empty() && turn_a!=turn_b,
+                "each CLI turn builds its own sampler object");
+            const auto same_policy=[](const TokenSampler& x,const TokenSampler& y) {
+                return x.policy().temperature==y.policy().temperature && x.policy().top_p==y.policy().top_p &&
+                    x.policy().top_k==y.policy().top_k && x.policy().min_p==y.policy().min_p &&
+                    x.policy().seed==y.policy().seed && x.policy().identity==y.policy().identity &&
+                    x.coupled()==y.coupled() && x.options().request_identity==y.options().request_identity;
+            };
+            expect(same_policy(*turn_a,*served) && same_policy(*turn_b,*served) && turn_a->policy().seed==1234U &&
+                turn_a->policy().top_k==40U,"CLI turn and HTTP single request build the identical sampler config");
+            auto greedy=cli_o;
+            expect(!make_cli_turn_sampler(greedy,cli_error) && cli_error.empty(),"temperature 0 builds no sampler");
+            // OFF control: an MTP run keeps its turns without a store; other routes drop them as before.
+            for(const bool mtp:{true,false}) {
+                auto off=cli_o;off.mtp.enabled=mtp;off.prefix_cache_then_prompts={"a.txt","b.txt"};
+                off.supplied_options.insert("--prefix-cache");
+                apply_prefix_cache_environment(off,[](const char*)->std::optional<std::string_view>{return std::nullopt;});
+                off.prefix_cache=false;off.prefix_cache_host_bytes=1U<<20U;
+                apply_prefix_cache_environment(off,[](const char*)->std::optional<std::string_view>{return std::nullopt;});
+                expect((off.prefix_cache_then_prompts.size()==(mtp?2U:0U)) && !prefix_state_cache_requested(off) &&
+                    off.prefix_cache_source=="off" && !off.prefix_cache_host_bytes,
+                    "OFF keeps the MTP turn count and requests no store");
+            }
         }
         for(const bool bundle_selected:{false,true}) {
             auto o=candidate();o.rotary=validate_qwen_rotary_request(2,true,524288,false);

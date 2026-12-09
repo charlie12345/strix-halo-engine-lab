@@ -272,9 +272,13 @@ void test_wide_slot_owner() {
     std::array<std::array<std::uint32_t, 1>, lanes.size()> results{};
     for (std::uint32_t i = 0U; i < lanes.size(); ++i) lanes[i] = {i, i + 1U, i, 1U};
     unsigned drafts = 0U, swaps = 0U;
-    pr::draft_from_slot_owners<1U, lanes.size()>(0U, lanes, results, [&](const auto& lane) {
+    pr::draft_from_slot_owners<1U, lanes.size()>(0U, lanes, results, [&](auto owned, auto replies) {
         ++drafts;
-        return std::array{lane.anchor};
+        expect(owned.size() == 8U && replies.size() == owned.size(), "one batch of the rank's eight lanes");
+        for (std::size_t i = 0; i < owned.size(); ++i) {
+            expect(owned[i].slot == 2U * i, "rank-local batch preserves slot order and ownership");
+            replies[i] = {owned[i].anchor};
+        }
     }, [&](auto sent, auto received) {
         ++swaps;
         expect(sent.size() == sizeof(results) && received.size() == sent.size(), "wide proposals use one packet");
@@ -284,7 +288,29 @@ void test_wide_slot_owner() {
         std::ranges::copy(std::as_bytes(std::span(other)), received.begin());
     });
     for (const auto& lane : lanes) expect(results[lane.slot][0] == lane.anchor, "wide proposals preserve target order");
-    expect(drafts == 8U && swaps == 1U, "sixteen slots require one proposal exchange");
+    expect(drafts == 1U && swaps == 1U, "sixteen slots require one local draft batch and one exchange per rank");
+}
+
+void test_packed_chain() {
+    constexpr std::array<pr::SlotDraft, 3> lanes{{{3U, 10U, 5U, 3U}, {0U, 20U, 8U, 1U}, {2U, 30U, 9U, 2U}}};
+    std::array<std::array<std::uint32_t, 3>, 4> results{};
+    std::size_t swaps = 0U;
+    const std::array<std::vector<std::size_t>, 3> members{{{0U, 1U, 2U}, {0U, 2U}, {0U}}};
+    pr::draft_packed_chain<3U, 3U, std::uint32_t>(lanes, results,
+        [&](std::uint32_t depth, auto active, auto prev, auto out) {
+            expect(std::ranges::equal(active, members[depth]), "only lanes with remaining room are picked");
+            for (const auto i : active) out[i] = prev[i] + 1U;
+        },
+        [&](auto local, auto peer) {
+            expect(local.size() == lanes.size() * sizeof(std::uint32_t), "one fixed packet at each depth");
+            std::ranges::copy(local, peer.begin());
+            ++swaps;
+        },
+        [](auto local, auto remote) { return std::max(local, remote) + 1U; });
+    expect(swaps == 3U && results[3] == std::array{12U, 14U, 16U} &&
+           results[0] == std::array{22U, 0U, 0U} && results[2] == std::array{32U, 34U, 0U} &&
+           results[1] == std::array{0U, 0U, 0U},
+           "the combined candidate feeds the next depth in the same slot");
 }
 
 void test_wire_and_lockstep() {
@@ -333,6 +359,7 @@ int main() {
     test_wire_and_lockstep();
     test_slot_owner();
     test_wide_slot_owner();
+    test_packed_chain();
     test_replay();
     test_chain_replay();
     test_position_mismatch();

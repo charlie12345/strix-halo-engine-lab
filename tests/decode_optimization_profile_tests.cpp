@@ -737,6 +737,40 @@ int main() {
     rejects([&] { validate_resolved_prompt_lookup(missing_lookup_status); }, "prompt lookup requires resolved D1 and paired wave8 GDN input/output");
     auto missing_lookup_wave = lookup; missing_lookup_wave.wave8_q8_gdn_input = false;
     rejects([&] { validate_resolved_prompt_lookup(missing_lookup_wave); }, "prompt lookup requires resolved D1 and paired wave8 GDN input/output");
+    // Explicit full rows on the manual organization (the k-cacheci CLI cell: window + full rows + D1/wave8 only) named
+    // the missing HC rows flags instead of running every row through the single-workgroup reference
+    // mixer (> 20 min for a 2K prompt); with them, or set by the route itself (automatic, YaRN), it is admitted.
+    {
+        const std::vector<std::string> cell{"decoder", "m", "1", "2", "--generate", "2", "--known-prefix-window",
+            "--known-prefix-full-rows", "--known-prefix-prefill-rows", "2048", "--known-prefix-workspace-budget-bytes", "8589934592",
+            "--known-prefix-host-metadata-budget-bytes", "2147483648", "--known-prefix-uma-budget-bytes", "103079215104",
+            "--known-prefix-host-headroom-bytes", "4294967296", "--deferred-moe-status", "--virtual-q8-gdn-input",
+            "--prefetch-q8-gdn-input", "--virtual-q8-gdn-output", "--wave8-q8-gdn-input", "--wave8-q8-gdn-output"};
+        const auto parse_cell = [&](std::initializer_list<const char*> extra) {
+            auto args = cell;
+            args.insert(args.end(), extra.begin(), extra.end());
+            std::vector<char*> argv;
+            for (auto& arg : args) argv.push_back(arg.data());
+            return parse_options(static_cast<int>(argv.size()), argv.data());
+        };
+        const auto old_cell = parse_cell({});
+        expect(old_cell.known_prefix_full_rows && old_cell.known_prefix_full_rows_explicit && !old_cell.parallel_hyper_mix,
+            "the explicit full-rows cell parses on the manual organization");
+        rejects([&] { validate_resolved_known_prefix_window(old_cell); },
+            "known-prefix full rows require resolved HC rows; missing --parallel-hyper-mix --staged-hyper-projections "
+            "--fused-staged-hyper-mix --typed-fused-hyper-projections --prefetch-typed-hyper-rows --prefetch-q8-hyper-output");
+        const auto fixed_cell = parse_cell({"--parallel-hyper-mix", "--staged-hyper-projections", "--fused-staged-hyper-mix",
+            "--typed-fused-hyper-projections", "--prefetch-typed-hyper-rows", "--prefetch-q8-hyper-output"});
+        validate_resolved_known_prefix_window(fixed_cell);
+        auto no_output_prefetch = fixed_cell; no_output_prefetch.prefetch_q8_hyper_output = false;
+        rejects([&] { validate_resolved_known_prefix_window(no_output_prefetch); },
+            "known-prefix full rows require resolved HC rows; missing --prefetch-q8-hyper-output");
+        auto route_set = old_cell; route_set.known_prefix_full_rows_explicit = false;  // automatic / YaRN routes set the rows
+        validate_resolved_known_prefix_window(route_set);
+        auto rows_off = parse_cell({"--known-prefix-full-rows=0"});
+        expect(!rows_off.known_prefix_full_rows, "--known-prefix-full-rows=0 clears the request");
+        validate_resolved_known_prefix_window(rows_off);
+    }
     paired_prompt.wave8_q8_gdn_output = false;
     rejects([&] { validate_resolved_known_prefix_window(paired_prompt); },
         "known-prefix window requires resolved D1 and explicit paired wave8 GDN input/output");
@@ -1274,7 +1308,7 @@ int main() {
         "--graph-workspace-bytes","1","--graph-executable-bytes","1",
         "--graph-capture-peak-bytes","1","--graph-budget-bytes","3"});
     fallback(graph, "execution-mode-not-qualified");
-    auto integer = parse({"decoder","m","1","--residency","copy","--integer-lm-head","a8-iu8",
+    auto integer = parse({"decoder","m","1","--residency","copy","--integer-lm-head","a8-iu8","--allow-pending",
         "--integer-internal-bytes","1","--integer-retained-bytes","1"});
     fallback(integer, "integer-head-explicit");
     auto ranked = parse({"decoder","m","1","--parallel-moe-router","--ranked-moe-router-topk"});

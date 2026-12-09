@@ -85,4 +85,19 @@ inline std::uint64_t qwen_http_batch_staging_reserve(const Options& o,const Mode
     const auto held=mul(mul(model.hidden_size,model.hc_count),2U);
     return qwen_batch_staging_cap(o.prefix_cache_staging_bytes,row,fixed,predictor,held,o.known_prefix_prefill_rows);
 }
+// The prefix cache's one committed charge beside the OFF-terms owner, shared by inspection (resolve_http_session_ram)
+// and execution (first-slot cache headroom and native session RAM): an explicit payload and its batch staging, each
+// once. An automatic cache charges nothing here: its payload B and staging S are both fitted after residency from what
+// is left (fit_cache_late), so charging S at this boundary as well would count it twice.
+struct QwenCacheCommittedCharge {
+    std::uint64_t payload=0, staging=0;
+    [[nodiscard]] std::uint64_t total() const {
+        if(staging>UINT64_MAX-payload) throw std::overflow_error("prefix cache committed charge overflow");
+        return payload+staging;
+    }
+};
+inline QwenCacheCommittedCharge qwen_cache_committed_charge(const Options& o, std::uint64_t staging_reserve) {
+    if(o.cache_activation && o.cache_activation->automatic_path) return {};
+    return {o.prefix_cache_host_bytes, staging_reserve};
+}
 } // namespace strix::decode_cli

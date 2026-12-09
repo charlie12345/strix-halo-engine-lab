@@ -195,6 +195,7 @@ public:
         if (tensor_formats.attention() && (integer.active() || dense_a4w4 != 0U))
             throw std::invalid_argument("choose one attention projection format");
         decoder_.set_integer_projection(integer, tier);
+        decoder_.bind_history_repair(tier);  // one lane: the served C1 resolver and commit route
         decoder_.set_request_expert_weights(expert_width_route);
         // The fixed CUDA FAST image binds strix-serve's arithmetic policy (a width-dependent dense band declines).
         decoder_.bind_dense_profile(tier, kMiniCudaDenseBands, cost_device,

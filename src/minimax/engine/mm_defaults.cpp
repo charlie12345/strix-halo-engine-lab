@@ -170,8 +170,12 @@ PrefillPolicy prefill_policy(const Lookup& env) {
                 throw std::invalid_argument("MiniMax IU4 expert prefill requires --profile fast or --profile turbo");
         }
     }
-    // The MSA flash member runs on the exact EXL3 MoE base only (its gate fails on FAST_I4); an explicit value still wins.
+    // Under FAST the MSA flash member runs on the exact EXL3 MoE base only (its FAST gate fails on FAST_I4); an explicit
+    // value still wins. Under TURBO the bundle stays on the IU4 base (TURBO nests FAST, fp::nest_admit): the quality of
+    // the combination is the pending iu4_layers TURBO gate (mm_profile_table.hpp turbo_gates).
     const bool i4 = p.fast_i4;
+    const char* tier_word = env(kProductProfileEnv);
+    const bool turbo_tier = tier_word != nullptr && profile::is_name(tier_word) && profile::parse(tier_word) == profile::Name::turbo;
     // The bundle switch as the product profile selects it (fp::profile_switch): '--profile fast' expands the same
     // members, admission and canonical values as STRIX_MM_FAST_PREFILL=1; a set switch ("0" included) wins.
     p.bundle_column = profile_column_selects_bundle(env);
@@ -180,7 +184,7 @@ PrefillPolicy prefill_policy(const Lookup& env) {
         throw std::invalid_argument(std::string("--profile ") + env(kProductProfileEnv) + " selects the FAST bundle " + kFastBundle.profile + "; " +
                                     kBaselineEnv + "=1 (--baseline) is the exact baseline: drop one of the two");
     const fp::Getenv bundle_env = fp::profile_switch(kFastBundle, p.bundle_from_profile ? "1" : "", env);
-    p.canonical = fp::expand(kFastBundle, bundle_env, [&](const fp::Member&) { return !i4; });
+    p.canonical = fp::expand(kFastBundle, bundle_env, fp::nest_admit(turbo_tier, [i4](const fp::Member&) { return !i4; }));
     if (p.bundle_from_profile) p.canonical.erase(kFastBundle.env);  // requested by the word, not by the switch
     const auto it = p.canonical.find(flash.env);
     const std::string mode = it != p.canonical.end() ? it->second : "0";
@@ -212,7 +216,7 @@ PrefillPolicy prefill_policy(const Lookup& env) {
         p.policies = p.msa_flash == 1 && msa_flash_policy(p.msa_flash_layers) != nullptr
                          ? std::string(msa_flash_policy(p.msa_flash_layers))
                          : std::string("msa-flash-bf16") + (p.msa_flash == 2 ? "-2term" : p.msa_flash == 3 ? "-rg4" : "") + "-l" + p.msa_flash_layers;
-    const bool incompatible_bundle = i4 && fp::switch_on(bundle_env(kFastBundle.env));
+    const bool incompatible_bundle = i4 && !turbo_tier && fp::switch_on(bundle_env(kFastBundle.env));
     if (incompatible_bundle && !fp::set(raw)) {
         p.note = std::string(flash.policy) + " not selected by " + (p.bundle_from_profile ? std::string("--profile ") + env(kProductProfileEnv) : std::string(kFastBundle.env)) +
                  " on STRIX_MMX_MODEL_FORMAT=fast_i4";
@@ -838,6 +842,8 @@ std::string effective_config(const Cli& cli, const Lookup& env) {
           << "serve.dspark_prior=" << dspark::prior_name(prior) << "\n";
         if (!legacy_lane_spec) o << "serve.lane_spec=" << sv::pair_lane_spec_name(lane_spec) << "\n";
         if (draft.lanes.regime) o << "serve.lane_spec_policy=regime\n";
+        if (lane_spec == sv::PairLaneSpec::speculate)
+            o << "serve.dspark_grouped=" << envcfg::parse_flag(env("STRIX_MM_SERVE_DSPARK_GROUPED"), false, EnvFlagMatch::exact) << "\n";
         if (draft.lanes.refusal) o << "serve.lane_spec_reason=" << draft.lanes.refusal << "\n";
         if (draft.cap != 0U)
             o << "serve.drafter_inflight_cap=" << draft.cap << "\n"

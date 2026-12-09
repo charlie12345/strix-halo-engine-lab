@@ -1,5 +1,6 @@
 #include "strix/cli/cli.hpp"
 #include "strix/cli/registry_root.hpp"
+#include "strix/pair/mode.hpp"
 #include "strix/deploy/route.hpp"
 #include "strix/serve/json.hpp"
 #include "../src/cli/detail.hpp"
@@ -73,6 +74,12 @@ void parsing() {
                                 "model path.gguf", "--json"});
     require(request.host == "::1" && request.port == "9000" && !request.json &&
             request.args == std::vector<std::string>{"model path.gguf", "--json"}, "passthrough boundary");
+    const auto pair = parse({"serve", "fixture-qwen", "--pair", "--replica", "first:8080",
+                             "--replica", "second:8080", "--profile", "exact", "--print-effective-config"});
+    require(pair.pair && pair.pair_replicas == std::vector<std::string>{"first:8080", "second:8080"} &&
+            pair.profile == strix::profile::Name::standard && pair.print_effective_config, "pair serving arguments");
+    refuses([] { (void)parse({"run", "fixture-qwen", "--pair"}); }, "unexpected");
+    refuses([] { (void)parse({"serve", "fixture-qwen", "--pair", "--pair"}); }, "unexpected");
     require(parse({"plan", "fixture-qwen", "--context", "2048", "--json"}).context == 2048, "context");
     refuses([] { (void)parse({"plan", "fixture-qwen", "--context", "2048"}); }, "--json");
     refuses([] { (void)parse({"plan", "fixture-qwen", "--context", "4096extra", "--json"}); }, "integer");
@@ -185,6 +192,11 @@ void launch(const fs::path& data, const ExecutableExists& exists) {
     const auto qwen = resolve_args({"run", "assets/fixture-qwen.gguf", "--dry-run", "--", "1", "--generate", "256"});
     require(qwen.executable.parent_path() == bin && qwen.executable.stem() == "strix-hip-decode-token", "Qwen run route");
     require(qwen.args == std::vector<std::string>{"assets/fixture-qwen.gguf", "1", "--generate", "256"}, "run passthrough");
+    // strix and strix-serve forward the startup selection through one spelling (pair::mode_argument), which the family
+    // parser and its server config read into the same resolver input.
+    const auto paired = resolve_args({"run", "assets/fixture-qwen.gguf", "--pair-mode", "auto", "--dry-run", "--", "1"});
+    require(std::count(paired.args.begin(), paired.args.end(), strix::pair::mode_argument(strix::pair::StartupMode::automatic)) == 1,
+            "pair mode forwarded in the shared spelling");
     // A row for a different GPU must not authorize launch even when it is packaged.
     auto cross_arch = matrix;
     for (auto& row : cross_arch.rows) {

@@ -46,7 +46,10 @@ enum Op : std::uint32_t {
     // verify_with_prompts(members, groups, tokens): arg groups, flag members; body = lane, rows per group, then lane,
     // first/final flags, rows per member, then the members' tokens, then the verify tokens
     kOpVerifyPrompts = 14,
-    kOpLast = kOpVerifyPrompts,
+    // prefill_request(arg, tokens, scope) of a stepping backend (CohortBackend::prompt_steps): flag = kReq* bits; body =
+    // prompt_rows lo, hi, positions lo, hi, live_lanes, the piece's tokens, then (kReqAttached) the lane's whole prompt
+    kOpPrefillRequest = 15,
+    kOpLast = kOpPrefillRequest,
 };
 // Variable records: [kind, n, n words]. Commit: accept[]. Capture: lane, committed[]. Restore: lane, rows, prompt[0, rows]
 // (prompt[0, rows) when the whole prompt was restored).
@@ -59,6 +62,8 @@ enum Record : std::uint32_t {
     // lane state files: handle lo, handle hi, path bytes, path packed 4 bytes per word (little-endian)
     kRecLaneSave = 10, kRecLaneLoad = 11, kRecDiscardVerify = 12, kRecSelectedCommit = 13
 };
+constexpr std::uint32_t kReqFirst = 1U, kReqFinal = 2U, kReqAttached = 4U, kReqPrompt = 8U, kReqCheckpoint = 16U;
+constexpr std::size_t kReqHeadWords = 5U;
 constexpr std::uint32_t kLaneCaptureWords = 6U, kLaneRestoreWords = 5U, kLaneDropWords = 2U;
 
 using Block = std::array<std::uint32_t, kReplicaBlockWords>;
@@ -650,7 +655,33 @@ void ReplicatedCohort::prefill_group(std::span<const CohortPrompt> members) {
     local_.prefill_group(members);
 }
 
+// A stepping backend plans its prefill on the whole prompt (CohortPrefillScope::prompt): the follower gets the same
+// scope, the whole prompt once per pieced prompt (it keeps a copy per lane). Whole calls (first and final) and other
+// backends keep prefill_scoped, so their calls and wire bytes are those of the incumbent.
+void ReplicatedCohort::prefill_request(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first,
+                                       const CohortPrefillScope& scope) {
+    if (!local_.prompt_steps() || (first && scope.final && !scope.checkpoint)) {
+        prefill_scoped(lane, tokens, first, scope.prompt_rows);
+        return;
+    }
+    if (lane >= prompt_sent_.size()) prompt_sent_.resize(std::size_t{lane} + 1U, 0U);
+    if (first) prompt_sent_[lane] = 0U;
+    const bool with_prompt = !scope.prompt.empty();
+    const bool attach = with_prompt && prompt_sent_[lane] == 0U;
+    std::uint32_t flag = (first ? kReqFirst : 0U) | (scope.final ? kReqFinal : 0U) | (with_prompt ? kReqPrompt : 0U) |
+                         (attach ? kReqAttached : 0U) | (scope.checkpoint ? kReqCheckpoint : 0U);
+    body_.assign({lo(scope.prompt_rows), hi(scope.prompt_rows), lo(scope.positions), hi(scope.positions), scope.live_lanes});
+    body_.insert(body_.end(), tokens.begin(), tokens.end());
+    if (attach) body_.insert(body_.end(), scope.prompt.begin(), scope.prompt.end());
+    send(kOpPrefillRequest, lane, flag, body_);
+    prompt_sent_[lane] = scope.final || !with_prompt ? 0U : 1U;
+    CohortPrefillScope local = scope;
+    local.min_decode_positions = local.max_decode_positions = 0U;  // not on the wire: both ranks see the same scope
+    local_.prefill_request(lane, tokens, first, local);
+}
+
 void ReplicatedCohort::release(std::uint32_t lane) {
+    if (lane < prompt_sent_.size()) prompt_sent_[lane] = 0U;
     if (aborted_) {  // nothing to tell a dead peer; rank 0's lane is still freed
         local_.release(lane);
         return;
@@ -687,6 +718,7 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
     std::vector<CohortSample> samples;
     std::vector<TokenSampler> samplers;
     std::map<std::uint64_t, session::RankState> lane_states;  // rank 1's shares of rank 0's captured lane states
+    std::vector<std::vector<std::uint32_t>> lane_prompts;     // kOpPrefillRequest: the lanes' whole prompts
     try {
         for (;;) {
             const auto mine = header_for(round, 1U);
@@ -808,6 +840,9 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                     throw pair::ProtocolError("cohort replica: bad sample call");
             } else if (op == kOpPrefillScoped) {
                 if (body.size() < 2U) throw pair::ProtocolError("cohort replica: truncated scoped prefill");
+            } else if (op == kOpPrefillRequest) {
+                if (body.size() < kReqHeadWords || in[kWFlag] > 31U)
+                    throw pair::ProtocolError("cohort replica: bad prefill request");
             } else if (op == kOpPropose && !body.empty()) {
                 const auto p = proposal_of(body);
                 if (p.lane != in[kWArg] || p.room != in[kWFlag] || p.output != CohortOutput::sampled)
@@ -909,6 +944,29 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
             case kOpPrefillScoped:
                 local.prefill_scoped(in[kWArg], body.subspan(2U), in[kWFlag] != 0U, join(body[0], body[1]));
                 break;
+            case kOpPrefillRequest: {
+                const std::uint32_t lane = in[kWArg], flag = in[kWFlag];
+                if (body.size() < kReqHeadWords) throw pair::ProtocolError("cohort replica: short prefill request");
+                const std::uint64_t prompt_rows = join(body[0], body[1]);
+                const std::size_t attached = (flag & kReqAttached) != 0U ? static_cast<std::size_t>(prompt_rows) : 0U;
+                if (body.size() < kReqHeadWords + attached + 1U)
+                    throw pair::ProtocolError("cohort replica: prefill request without its rows");
+                if (lane >= lane_prompts.size()) lane_prompts.resize(std::size_t{lane} + 1U);
+                auto& whole = lane_prompts[lane];
+                const auto piece = body.subspan(kReqHeadWords, body.size() - kReqHeadWords - attached);
+                if (attached != 0U) whole.assign(body.end() - static_cast<std::ptrdiff_t>(attached), body.end());
+                if ((flag & kReqPrompt) != 0U && whole.size() != prompt_rows)
+                    throw pair::ProtocolError("cohort replica: prefill request names a prompt the follower lacks");
+                CohortPrefillScope scope{.prompt_rows = prompt_rows,
+                                         .positions = join(body[2], body[3]),
+                                         .final = (flag & kReqFinal) != 0U,
+                                         .live_lanes = body[4]};
+                if ((flag & kReqPrompt) != 0U) scope.prompt = whole;
+                scope.checkpoint = (flag & kReqCheckpoint) != 0U;
+                local.prefill_request(lane, piece, (flag & kReqFirst) != 0U, scope);
+                if (scope.final) whole.clear();
+                break;
+            }
             case kOpPrefillGroup: {
                 const std::size_t n = in[kWArg];
                 members.clear();

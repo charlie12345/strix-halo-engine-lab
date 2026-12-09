@@ -8,6 +8,7 @@
 #include "strix/device/hip_gate.hpp"
 #include "strix/deploy/minimax_layercut.hpp"
 #include "serve_runner.hpp"
+#include "strix/model_data/minimax_m3_1_flash.hpp"
 #include "minimax/serve/minimax_cohort.hpp"
 #include "minimax/serve/minimax_tokenizer.hpp"
 #include "strix/dist/open_transport.hpp"
@@ -67,6 +68,24 @@ struct CohortNative {
         while (!run.prefill_unit(~0U, &next)) {}
         return next;
     }
+    // Stepped prompts (the decoder's bounded pieces): the same task as prefill(), run one chunk (all layers of the open
+    // chunk or group, the engine's resumable unit) at a time until the rows the scheduler handed are read; the other
+    // slots decode between two calls, as the private lead's prefill units allow.
+    void prefill_begin(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0, bool context) {
+        ++task;
+        stepped_rows = tokens.size();
+        run.prefill_begin(slot, tokens, context, task, 0, task, pos0);
+    }
+    bool prefill_advance(std::uint64_t rows, std::uint32_t& next) {
+        constexpr unsigned chunk_layers = static_cast<unsigned>(strix::model_data::minimax_m3_1_flash::dims::layers);
+        for (;;) {
+            const std::uint64_t left = run.eng.prefill_rows_left();
+            if (left != 0U && stepped_rows - left >= rows) return false;
+            if (run.prefill_unit(chunk_layers, &next)) return true;
+        }
+    }
+    void prefill_cancel() { run.prefill_cancel(task); }
+    std::uint64_t stepped_rows = 0;
     // Grouped prompts (the decoder's prefill_group_first): the runner's multi-slot prefill; one task id per member, as
     // the members' solo prefill calls would count them.
     unsigned group_width() const { return run.eng.prefill_slots_width(); }
@@ -291,7 +310,8 @@ public:
         const std::uint32_t dspark_config = wide_cohort ?
             0x4d4d4000U | dspark_inflight | (static_cast<std::uint32_t>(dspark_mode) << 6U) |
                 (static_cast<std::uint32_t>(dspark_prior) << 8U) | (dspark_dir.empty() ? 0U : 0x400U) |
-                (static_cast<std::uint32_t>(lane_spec) << 11U) : legacy_dspark_config;
+                (static_cast<std::uint32_t>(lane_spec) << 11U) |
+                (lane_spec == sv::PairLaneSpec::speculate && !p.grouped_draft ? 0x2000U : 0U) : legacy_dspark_config;
         eng.agree_pair(pair_model_identity, true, dspark_config);
         std::printf("rank %u: load %.1f s, device used %.1f GiB\n", opt.rank, lr.seconds, lr.device_gib);
         std::fflush(stdout);
@@ -299,6 +319,7 @@ public:
         // DSpark drafter on both ranks (both run every draft command; the target's residual taps are replicated)
         runner_owner = std::make_unique<Runner>(eng, comm);
         auto& run = *runner_owner;
+        run.grouped_draft = p.grouped_draft;
         if (!dspark_dir.empty()) {
             const auto t0 = Clock::now();
             draft_file = draft_read.get();
@@ -592,10 +613,27 @@ public:
             }
             const auto regime_cap = p.lane_spec_regime ? std::optional{sv::kLaneSpecRegimeMaxLive} : std::nullopt;
             auto cohort_config = cohort::config(eng.capacity(), true, eng.slots(), lane_spec, cohort_options.step_rows,
-                                                regime_cap);
-            if (regime_cap)
-                std::fprintf(stderr, "strix-pair-lane-spec/v1 mode=regime max_live=%zu verify_pass_rows=%u\n",
-                             cohort_config.max_draft_by_live.size() - 1U, cohort_options.step_rows);
+                                                regime_cap, settings.round_prices ? &*settings.round_prices : nullptr);
+            if (regime_cap) {
+                std::string caps;
+                for (const auto cap : cohort_config.max_draft_by_live)
+                    caps += (caps.empty() ? "" : ",") + std::to_string(cap);
+                std::fprintf(stderr, "strix-pair-lane-spec/v1 mode=regime verify_pass_rows=%u prices=%s draft_caps=%s\n",
+                             cohort_options.step_rows, settings.round_prices ? "frozen-table" : "prior", caps.c_str());
+            }
+            {  // Bounded prompt pieces beside decoding lanes (stepped engine prefill tasks): one prefill chunk per piece,
+               // one decode round each (share 0). A co-forward phase program keeps whole prompts.
+               // STRIX_SERVE_PROMPT_PIECES=0 = whole prompts (the shared binder's off switch).
+                const bool co_forward = cohort_lead.backend->phase_program().enabled;
+                const std::uint32_t piece = co_forward ? 0U : settings.opt.max_rows;
+                if (piece != 0U && piece < cohort_config.prompt_slice)
+                    sv::bind_mixed_service(cohort_config, {piece, 0.0}, sv::PromptPieceRule{1U, 0U}, cohort_config.prompt_slice);
+                std::fprintf(stderr, "minimax prompt pieces: %s rows=%u share=%.1f%s\n",
+                             cohort_config.prompt_slice_decoding != 0U ? "on" : "off", cohort_config.prompt_slice_decoding,
+                             cohort_config.prompt_share,
+                             cohort_config.prompt_slice_decoding != 0U ? "" : co_forward ? " reason=co-forward"
+                             : piece == 0U || piece >= cohort_config.prompt_slice ? " reason=one-piece" : " reason=off-switch");
+            }
             const char* lookup_windows = lookup("STRIX_MM_LOOKUP");  // =0 drops the lookup windows, as on the Lead
             cohort_config.context_draft = lane_spec != sv::PairLaneSpec::plain &&
                 (lookup_windows == nullptr || std::strcmp(lookup_windows, "0") != 0);
@@ -662,6 +700,12 @@ public:
         } else {
             lead_owner=make_lead<mm::Engine,Runner>(eng,run,opt.max_rows,dspark_on,g_stop,
                 session_runtime ? &sessions : nullptr);
+        }
+        if (!p.token_prompts.empty()) {
+            const std::array stops{tok->eos_id()};
+            std::cout << sv::run_token_cli_batch(runtime(), queue, p.token_prompts, p.max_tokens, stops).dump() << '\n';
+            exit_code = 0;
+            return;
         }
         phases.mark("tokenizer+lead");
         std::printf("%s\n", phases.line("rank 0").c_str());

@@ -47,8 +47,9 @@ void launch_hip_mtp_input_fusion_draft_rows(std::span<const HipMtpInputFusionReq
 // Includes geometry, norm encoding, reduction and all declared cast boundaries.
 // An identity is not readiness, checkpoint equivalence or native qualification.
 [[nodiscard]] std::uint64_t hip_mtp_input_fusion_profile_identity(const HipMtpInputFusionRequest&);
-// Three kernels: two whole-vector RMS reductions; H embedding +HC*H hidden
-// projection jobs with separate ascending FP32 chains; broadcast-add/output.
+// Whole-vector RMS reductions; H embedding + HC*H hidden projection jobs
+// with separate ascending FP32 chains; broadcast-add/output. An armed draft
+// performs the broadcast in the projection kernel after the same casts.
 // Normalized and projection casts occur BEFORE the next stage, not implicitly.
 // Input weights are original tight Q8_0[2H,H]; each column half uses the FULL
 // original row stride. No packed single-chain substitution is admitted here.

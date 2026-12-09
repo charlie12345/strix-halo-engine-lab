@@ -400,6 +400,7 @@ struct SpeculativeForwardBinding {
     unsigned cohort_width;
     unsigned tape_rows;
     std::uint64_t attention_shape = 0U;
+    bool band_pick = false;
     bool operator==(const SpeculativeForwardBinding&) const = default;
 };
 
@@ -426,6 +427,7 @@ struct SpeculativeWideStepBinding {
     unsigned width;
     std::uint64_t arithmetic;
     unsigned tape_rows;
+    bool band_pick = false;
     bool operator==(const SpeculativeWideStepBinding&) const = default;
 };
 
@@ -808,7 +810,7 @@ public:
         const auto repair = elapsed(Phase::accept_begin, Phase::successor_begin);
         const auto successor = elapsed(Phase::successor_begin, Phase::successor_end);
         if (!foreground || !verify || !repair || !successor) return std::nullopt;
-        return spec::RoundDeviceTimes{*foreground + *successor, *verify, *repair};
+        return spec::RoundDeviceTimes{*foreground + *successor, *verify, *repair, foreground, successor};
     }
 
     void read_chained_prefixes(std::span<const session::SlotRows> groups, std::span<const unsigned> top,

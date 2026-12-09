@@ -2,6 +2,7 @@
 
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/cohort_lane_store.hpp"
+#include "strix/serve/group_member_outcomes.hpp"
 #include "strix/serve/session_runtime.hpp"
 
 #include <chrono>
@@ -37,6 +38,8 @@ struct CohortSessionHooks {
     // prepare (stats.constraint), or engine receipts (stats.engine_extra). Unset: the shared stats are published.
     std::function<void(const GenerationJob&, const CohortResult&, GenerationStats&)> annotate;
     // A request refused after prepare ran (it never reaches annotate): the owner drops what prepare stored for it.
+    // Also called once for a request that ended with its reserved failure completion, whether or not annotate ran
+    // (idempotent: dropping a record annotate already consumed does nothing).
     std::function<void(std::uint64_t)> withdraw;
     // Shared KV home (serve/cohort_lane_store.hpp): retained prompt prefixes, progress checkpoints and complete-turn
     // snapshots in the session layer's store, through the backend's lane state. identity unknown (the default) = off:
@@ -71,7 +74,24 @@ struct CohortSessionHooks {
     // Image jobs (GenerationJob::embeds): the owner resolves the job's table itself in prepare (its request fields and
     // engine state); the session advertises Capabilities::embed_rows and admits the table. Default false: refused.
     bool embed_rows = false;
+    // The number of live requests, reported on the owner thread before each cohort step and at the end of every turn
+    // (after finished requests left). A request-lifecycle device policy binds here, e.g. the dispatch keepalive lease
+    // held while exactly one request is live (strix/device/dispatch_keepalive_lifecycle.hpp), never armed per step.
+    // Unset: nothing is reported (scheduling and bits unchanged either way).
+    std::function<void(std::size_t)> live_requests;
 };
+
+// The quiet window of a one-pass burst gather after `admitted` requests (the reference V1 scheduler takes every
+// arrival of a step; a client burst reaches the server spread over HTTP accept and tokenization): one base window
+// per admitted request, so a burst that is clearly forming (2+ admitted) waits longer for its tail, bounded by the
+// gather cap. A lone request (admitted <= 1) keeps the base window: C1 latency is unchanged.
+[[nodiscard]] constexpr std::chrono::microseconds burst_gather_quiet(std::chrono::microseconds base, std::size_t admitted,
+                                                                     std::chrono::microseconds cap) noexcept {
+    if (admitted <= 1U || base.count() <= 0) return base;
+    const auto room = cap.count() / base.count();
+    const auto scale = static_cast<long long>(admitted) < room ? static_cast<long long>(admitted) : room;
+    return scale > 1 ? std::chrono::microseconds(base.count() * scale) : base;
+}
 
 [[nodiscard]] Json cohort_timeline_json(const CohortTimelineEvent&);
 
@@ -136,7 +156,13 @@ private:
     SessionRuntime runtime_;
     struct HostTiming;
     std::unique_ptr<HostTiming> host_timing_;
-    std::map<std::uint64_t, session::KvHandle> requests_;
+    // Each admitted request: its owner handle and the failure completion reserved at admission, which ends it once
+    // without allocating when its completion cannot be built (serve::deliver_completion).
+    struct Admitted {
+        session::KvHandle handle;
+        ReservedCompletion<GenerationStats> reserve;
+    };
+    std::map<std::uint64_t, Admitted> requests_;
     std::uint64_t next_request_ = 0;
     std::chrono::steady_clock::time_point last_idle_{};
     struct SchedulerCounters {

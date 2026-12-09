@@ -3,6 +3,7 @@
 #include <array>
 
 #include "strix/engine_profile.hpp"
+#include "strix/lowprec/iu4_route.hpp"
 
 // Product-profile rows of the two-node DeepSeek-V4.1 apps (rank / batch / prefill / serve), one per lever:
 // value per profile {default, fast, quality, turbo}, ready = qualified (qualification receipt id in `source`), runnable = the
@@ -133,5 +134,13 @@ inline constexpr strix::profile::LadderRow ladder_rows[] = {
      .band_evidence = {.timed = {8128, 8192}, .gated = {8128}, .gate_scope = kFastGateD1R512,
                        .lower_edge_unproven = true, .narrow_to_floor = true}},
 };
+
+// The IU4 contract of moe_iu4 (strix/lowprec/iu4_route.hpp): prefill only, the stored IQ2_XXS / Q2_K codes are decoded
+// inside the product (no image). A decode IU4 image would read 2.06x (IQ2_XXS) / 1.62x (Q2_K) the stored bytes.
+inline constexpr strix::lowprec::iu4::Row kIu4MoeIu4{
+    .lever = "moe_iu4", .on_value = "1", .prefill = strix::lowprec::iu4::Kernel::grouped_iu4_direct,
+    .residency = strix::lowprec::iu4::Residency::direct, .source = {strix::weight::DecoderFormat::iq2_xxs, 0U, 0.0},
+    .evidence = "measured slower: pair prefill 8,192 tokens 18,116 ms (all) / 15,110 ms (gu) vs FAST 4,975 ms"};
+static_assert(strix::lowprec::iu4::audit(kIu4MoeIu4, profile_table).empty());
 
 }  // namespace strix::deepseek41::pair_defaults

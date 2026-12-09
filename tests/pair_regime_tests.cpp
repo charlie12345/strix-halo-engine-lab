@@ -155,9 +155,13 @@ int main() try {
             rejected_line.find(" candidate_pipeline_ms=") != std::string::npos &&
             rejected_line.find(" alt_ms=9810 ") != std::string::npos &&
             rejected_line.find(" predicted_ms=") == std::string::npos, "rejected candidate cost is labelled");
-        tp2.node_free_bytes = 150.0e9;  // layout passed: the best pipeline is still inside run noise of TP2
+        tp2.node_free_bytes = 150.0e9;  // layout passed: no gain bar, the ~2 % faster pipeline is chosen
         const auto mm8b = strix::pair::choose_pipeline(8192U, mm, mm_chunks, any, mm_v, fits60, tp2);
-        require(mm8b.mode == Mode::tensor && mm8b.reason.rfind("min_gain:", 0) == 0, "MiniMax 8K under min_gain stays tensor");
+        require(mm8b.mode == Mode::pipeline && mm8b.pipeline_ms < mm8b.alt_ms, "MiniMax 8K: any predicted win pipelines");
+        auto mm_margin = mm;
+        mm_margin.min_gain = 0.03;  // a declared measured margin is honoured
+        const auto mm8c = strix::pair::choose_pipeline(8192U, mm_margin, mm_chunks, any, mm_v, fits60, tp2);
+        require(mm8c.mode == Mode::tensor && mm8c.reason.rfind("min_gain:", 0) == 0, "MiniMax 8K under a declared margin stays tensor");
         // (4) 32K with the layout passed: interleaved pipeline with v >= 5
         mm.tp_ms_per_row = 40360.0 / 32768.0;
         const std::array<std::uint32_t, 4> mm32_chunks{2048U, 4096U, 8192U, 16384U};

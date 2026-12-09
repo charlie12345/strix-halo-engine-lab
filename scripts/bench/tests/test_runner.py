@@ -151,6 +151,16 @@ class Receipts(unittest.TestCase):
         self.assertTrue(any("not sampled" in w for w in r["warnings"]))
 
 
+class Teardown(unittest.TestCase):
+    def test_kit_stop_after_client_is_teardown_not_failure(self):
+        cases = [(0, False, "exit"), (143, True, "term"), (137, True, "kill"),
+                 (137, False, "failed"), (143, False, "failed"), (1, True, "failed"), (124, True, "failed")]
+        for rc, intentional, cls in cases:
+            meta = dict(rc=rc, intentional_shutdown=intentional)
+            self.assertEqual(receipt.teardown_class(meta), cls, meta)
+            self.assertEqual(receipt.process_reasons(meta), [] if cls != "failed" else ["rc=%d" % rc], meta)
+
+
 class HostPreflight(unittest.TestCase):
     def test_collects_labelled_temperature_and_link_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:

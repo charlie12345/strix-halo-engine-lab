@@ -10,6 +10,10 @@
 //    over the candidate search of tools/q6p_quantize.py quantize_q6 (plain weighting, no imatrix): for each target t
 //    of the signed max-abs element m, q = clip(rint(w t / m)), least-squares d, then twice: d <- f16(d),
 //    q <- clip(rint(w / d)), keep the best error, d <- least-squares d of the new q.
+//  - Q6Weight::uniform (q6p32-mse-v2, the FAST trait) runs the same refinement with weight 1 (plain squared error, the
+//    expected output error of a matrix whose inputs have equal power) over the wider target grid |t| in [24, 33.5]
+//    (step 0.5), which also tries clipping the block maximum. On the Qwen4 decode dense tensors (row sample, host) it
+//    gives 0.93 x the squared error of the w^2 rule on every role (GDN in/out, QSA, shared expert, head).
 // Host code, FP32 sums, rounding to nearest even by the 1.5 * 2^23 shift (needs IEEE semantics: no -ffast-math), codes
 // from a reciprocal multiply. Blocks are independent: callers split rows across threads.
 #include "core/iu4_onfly.hpp"
@@ -22,6 +26,10 @@
 namespace strix::core::onfly {
 
 inline constexpr std::string_view kQ6Method = "q6p32-wsq-v1";  // identity of the 6-bit rounding (enters receipts)
+inline constexpr std::string_view kQ6MethodUniform = "q6p32-mse-v2";
+// Error weight of the block search: magnitude2 = w^2 (q6p32-wsq-v1, tools/q6p_quantize.py), uniform = 1 (q6p32-mse-v2).
+enum class Q6Weight : unsigned { magnitude2, uniform };
+constexpr std::string_view q6_method(Q6Weight rule) { return rule == Q6Weight::uniform ? kQ6MethodUniform : kQ6Method; }
 inline constexpr int kQ6Min = -32, kQ6Max = 31;
 inline constexpr std::size_t kQ8Block = 34U;  // f16 d + 32 int8
 
@@ -66,7 +74,7 @@ inline Q6Sums q6_codes(const float (&w)[32], const float (&wt)[32], float d, flo
 }
 
 // One Q8_0 block in, one Q8_0 block of 6-bit codes out (in != out). Returns true when copied verbatim.
-inline bool requantize_q8_0_block_q6(const std::uint8_t* in, std::uint8_t* out) {
+inline bool requantize_q8_0_block_q6(const std::uint8_t* in, std::uint8_t* out, Q6Weight rule = Q6Weight::magnitude2) {
     if (q6_representable(in)) {
         std::memcpy(out, in, kQ8Block);
         return true;
@@ -78,15 +86,20 @@ inline bool requantize_q8_0_block_q6(const std::uint8_t* in, std::uint8_t* out) 
     unsigned arg = 0;
     for (unsigned e = 0; e < 32U; ++e) {
         w[e] = d8 * static_cast<float>(static_cast<std::int8_t>(in[2U + e]));
-        wt[e] = w[e] * w[e] + 1e-12F;
+        wt[e] = rule == Q6Weight::uniform ? 1.0F : w[e] * w[e] + 1e-12F;
         if (std::fabs(w[e]) > std::fabs(w[arg])) arg = e;
     }
     const float m = w[arg];
     float best_err = INFINITY;
     std::uint16_t best_d = 0;
     if (m != 0.0F) {
-        for (int s = 0; s < 20; ++s) {  // t = -32 + 0.25 s (s = -6..6), then 31 + 0.25 s (s = -4..2)
-            const float t = s < 13 ? -32.0F + 0.25F * static_cast<float>(s - 6) : 31.0F + 0.25F * static_cast<float>(s - 17);
+        // magnitude2: t = -32 + 0.25 s (s = -6..6), then 31 + 0.25 s (s = -4..2).
+        // uniform: t = -(24 + 0.5 s) (s = 0..19), then 24 + 0.5 s (s = 0..15).
+        const int steps = rule == Q6Weight::uniform ? 36 : 20;
+        for (int s = 0; s < steps; ++s) {
+            const float t = rule == Q6Weight::uniform
+                ? (s < 20 ? -(24.0F + 0.5F * static_cast<float>(s)) : 24.0F + 0.5F * static_cast<float>(s - 20))
+                : (s < 13 ? -32.0F + 0.25F * static_cast<float>(s - 6) : 31.0F + 0.25F * static_cast<float>(s - 17));
             auto sums = q6_codes(w, wt, m / t, t / m, q);
             float d = sums.sqq > 0.0F ? sums.sxq / sums.sqq : 0.0F;
             for (int pass = 0; pass < 2; ++pass) {
@@ -110,13 +123,13 @@ inline bool requantize_q8_0_block_q6(const std::uint8_t* in, std::uint8_t* out) 
 
 // Rows [first, last) of a Q8_0 tensor with `cols` inputs (cols % 32 == 0). Returns the verbatim block count.
 inline std::uint64_t requantize_q8_0_rows_q6(const std::uint8_t* q8, std::uint64_t cols, std::uint64_t first, std::uint64_t last,
-                                             std::uint8_t* out) {
+                                             std::uint8_t* out, Q6Weight rule = Q6Weight::magnitude2) {
     const std::uint64_t row_bytes = cols / 32U * kQ8Block;
     std::uint64_t verbatim = 0;
     for (std::uint64_t r = first; r < last; ++r)
         for (std::uint64_t b = 0; b < cols / 32U; ++b) {
             const auto offset = r * row_bytes + b * kQ8Block;
-            verbatim += requantize_q8_0_block_q6(q8 + offset, out + offset) ? 1U : 0U;
+            verbatim += requantize_q8_0_block_q6(q8 + offset, out + offset, rule) ? 1U : 0U;
         }
     return verbatim;
 }

@@ -148,7 +148,12 @@ public:
                 attention_w8a8_rows = lowprec::tensor_w8a8_workspace_rows(true, max_rows);
             }
         }
+#if defined(__HIPCC__)
         workspaces = std::make_unique<tensor_projection::TargetWorkspaces>(scratch);
+#else
+        const bool wide_batch = attention_w8a8_rows != 0U && tensor_projection::wide_attention_batch_requested();
+        workspaces = std::make_unique<tensor_projection::TargetWorkspaces>(scratch, wide_batch);
+#endif
         std::cerr << "strix-tensor-formats/v1 head " << tensor_projection::storage_id(formats.head).name
                   << " qkvr " << tensor_projection::storage_id(formats.qkvr).name
                   << " wo " << tensor_projection::storage_id(formats.wo).name << " packed_bytes " << packed_bytes
@@ -181,6 +186,10 @@ public:
                               : head->fused_w8a16() ? "w8a16-fused@1" : "w8a16-staged@1");
         }
         std::cerr << " attention_fused_w8a16_images " << fused_attention_images;
+        if (wide_batch)
+            std::cerr << " attention_wide_batch_extra_bytes " <<
+                (tensor_projection::kWideProjectionInputs - 1U) *
+                (scratch.attention.a8_codes + scratch.attention.a8_scales * sizeof(float));
         if (formats.attention_policy().retain_bf16())
             std::cerr << " attention_prefill bf16 attention_decode " << lowprec::kTensorCudaW8AttentionIdentity
                       << " attention_decode_activation " << (native_fp8_attention ? "e4m3" : "bf16");

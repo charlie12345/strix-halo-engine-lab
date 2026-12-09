@@ -239,8 +239,20 @@ struct MtpProfileBundleInputs {
     std::filesystem::path sidecar;
     std::string target_sha256, target_content;
     std::filesystem::path vocabulary_dir;
-    bool served = false;  // --http-serve: keep the 2/4/8-row window set of the batched route (bundle_draft_depth)
+    // Batched HTTP serving (--http-serve not known to be the single runner, http_route_known_single): keep the 2/4/8-row
+    // window set of the batched route (bundle_draft_depth). The single-request route takes the CLI's depth.
+    bool served = false;
 };
+// STRIX_MTP_PROFILE_DRAFT_DEPTH=1..7 replaces the target's default draft depth, =adaptive keeps the production depth
+// and the shared 2/4/8-row window set (HTTP cohorts); a fixed STRIX_MTP_DEPTH_POLICY=fixed:N also replaces it.
+inline std::uint32_t profile_mtp_bundle_draft_depth(const MtpDraftProfile& profile, bool served) {
+    constexpr auto control = "STRIX_MTP_PROFILE_DRAFT_DEPTH";
+    const char* requested = strix::envcfg::text(control);
+    const bool adaptive = requested && std::string_view(requested) == "adaptive";
+    const auto depth_override = adaptive ? 0U : strix::envcfg::number<std::uint32_t>(control, 0U, 1U, 7U);
+    return spec::bundle_draft_depth(profile.target.default_draft_depth, adaptive, depth_override,
+                                    spec::configured_mtp_depth_policy(), served);
+}
 inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& profile, const MtpProfileBundleInputs& in) {
     MtpBundleArguments result{in.sidecar.string(), {"--mtp"}};
     const auto put=[&](std::string_view key,std::string value){
@@ -248,7 +260,12 @@ inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& pr
         if (value!="true") result.argv.push_back(std::move(value));
     };
     char min_p[32];
-    std::snprintf(min_p,sizeof min_p,"%.6g",static_cast<double>(mtp_draft_backend_min_probability(&profile,MtpDraftBackend::hip)));
+    // STRIX_MTP_PROFILE_MIN_P=P in [0, 1] replaces the profile's HIP min-p (A/B switch of the threshold; 0 = no
+    // confidence cut: every drafted row is verified, a fixed depth drafts all its rows). Drafts are verified by the
+    // target: it changes acceptance and draft cost, never the emitted tokens. The value enters the bundle identity.
+    const float profile_min_p=strix::envcfg::number<float>("STRIX_MTP_PROFILE_MIN_P",
+        mtp_draft_backend_min_probability(&profile,MtpDraftBackend::hip),0.0F,1.0F);
+    std::snprintf(min_p,sizeof min_p,"%.6g",static_cast<double>(profile_min_p));
     put("--mtp-sidecar",in.sidecar.string());
     put("--mtp-sidecar-logical-name",std::string(profile.logical_name));
     put("--mtp-sidecar-sha256",std::string(profile.sidecar_sha256));
@@ -267,28 +284,26 @@ inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& pr
     const auto prefix_vocabulary=in.vocabulary_dir.empty() &&
         strix::envcfg::flag("STRIX_MTP_PROFILE_DRAFT_VOCAB",true) && strix::envcfg::flag("STRIX_MTP_PROFILE_PREFIX_VOCAB",true)
         ?mtp_draft_prefix_vocabulary_spec(profile.target):std::string{};
-    // STRIX_MTP_PROFILE_DRAFT_DEPTH=1..7 replaces the target's default draft depth, =adaptive keeps the production depth
-    // and the shared 2/4/8-row window set (HTTP cohorts); a fixed STRIX_MTP_DEPTH_POLICY=fixed:N also replaces it.
-    std::uint32_t depth = 0U;
-    if (profile.target.default_draft_depth != 0U) {
-        constexpr auto control = "STRIX_MTP_PROFILE_DRAFT_DEPTH";
-        const char* requested = strix::envcfg::text(control);
-        const bool adaptive = requested && std::string_view(requested) == "adaptive";
-        const auto depth_override = adaptive ? 0U : strix::envcfg::number<std::uint32_t>(control, 0U, 1U, 7U);
-        depth = spec::bundle_draft_depth(profile.target.default_draft_depth, adaptive, depth_override,
-                                         spec::configured_mtp_depth_policy(), in.served);
-    }
+    // STRIX_MTP_PROFILE_DRAFT_Q4: the static prefix subset is gathered once as Q4_0 rows (draft_gather_rows_q4) instead
+    // of reading the target's Q8_0 head rows every draft step (Qwen4: 98337 rows, 214 MB -> 113 MB per step). Drafts
+    // are verified by the target: acceptance may change, emitted ids do not. Default ON on every route (one rule for the
+    // CLI, the single HTTP runner and the served cohort): measured on the single request (Qwen4 Q4_K FAST C1, ABBA, ids
+    // equal: code -3.2 %, prose -5.0 % generation time); the cohort draft batch reads the shared prefix rows once for
+    // every member in both forms (draft_q4_head_shared / launch_hip_q8_head_rows_shared), so the per-step byte saving is
+    // the same and each slot's compact copy shrinks 34 -> 18 bytes per 32 weights. =0 restores the Q8_0 rows.
+    const bool prefix_q4 = !prefix_vocabulary.empty() && strix::envcfg::flag("STRIX_MTP_PROFILE_DRAFT_Q4", true);
+    const std::uint32_t depth = profile_mtp_bundle_draft_depth(profile, in.served);
     for (const auto& [key,value]:mtp_production_bundle_options) {
         // A target without the batched verify window verifies row by row: no window options.
         if (!profile.target.batched_verify && (key.starts_with("--mtp-target-window") || key.starts_with("--mtp-window")))
             continue;
         if (!profile.target.window_expert_union && key.starts_with("--mtp-window-expert-union")) continue;
         if (!profile.target.context_draft_vocab && in.vocabulary_dir.empty() &&
-            ((key=="--mtp-draft-context-vocab" && prefix_vocabulary.empty()) || key=="--mtp-draft-q4")) continue;
+            ((key=="--mtp-draft-context-vocab" && prefix_vocabulary.empty()) || (key=="--mtp-draft-q4" && !prefix_q4))) continue;
         if (depth != 0U) {
-            // depth d verifies d+1 rows: one window of d+1 rows (2, 4 or 8)
-            const auto rows = depth + 1U <= 2U ? 2U : depth + 1U <= 4U ? 4U : 8U;
-            if (key=="--mtp-candidate-depth") {put(key,std::to_string(depth));continue;}
+            // depth d verifies in the smallest 2/4/8-row window holding d+1 rows, drafted full (1, 3 or 7)
+            const auto rows = spec::fixed_depth_window_rows(depth);
+            if (key=="--mtp-candidate-depth") {put(key,std::to_string(spec::fixed_depth_admitted(depth)));continue;}
             if (key=="--mtp-target-window-rows" || key=="--mtp-target-window-rows-set") {put(key,std::to_string(rows));continue;}
         }
         if (key=="--mtp-draft-vocab") {

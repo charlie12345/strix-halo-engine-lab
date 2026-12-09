@@ -1,6 +1,7 @@
 #pragma once
 #include "strix/qwen_prefill_pipeline.hpp"
 #include "strix/pair/pipe.hpp"
+#include "strix/pair/stage_map.hpp"
 #include "strix/dist/pipeline_timeline.hpp"
 #include "strix/env_flags.hpp"
 #include <array>
@@ -16,6 +17,8 @@
 #include <chrono>
 #include <cstdio>
 #include "strix/levers.hpp"
+
+namespace strix::pair::layers { struct StageSeamPort; }  // strix/pair/layer_pipeline.hpp
 
 namespace strix::qwen_pp {
 inline bool pipe_enabled() {
@@ -49,19 +52,32 @@ public:
     Pipe(unsigned rank, std::uint64_t count, Send send, Receive receive, std::function<void()> abort,
         pair::StageCut cut = 24U, std::function<std::shared_ptr<PipeStaging>()> staging = {}, Checksum checksum = {},
         TransferPiece transfer_piece = {}, dist::PipelineTimeline* timeline = nullptr,
-        PairGeometry geometry = PairGeometry::flash_next())
+        PairGeometry geometry = PairGeometry::flash_next(), bool delivery_verified = false)
         : pair::Pipe(rank, count, std::move(send), std::move(receive), std::move(abort),
-              options(checked_cut(cut, geometry), count, timeline, geometry.seam), std::move(staging), std::move(checksum),
-              std::move(transfer_piece)) {}
+              options(checked_cut(cut, geometry), count, timeline, geometry.seam, delivery_verified), std::move(staging),
+              std::move(checksum), std::move(transfer_piece)) {}
+    // The pipe's options at v > 1 (StagePipes): the same timing columns, profile and recheck switches as the
+    // two-stage pipe; the caller adds its validator.
+    static pair::PipeOptions stage_options(dist::PipelineTimeline* timeline, bool delivery_verified) {
+        pair::PipeOptions value;
+        value.timeline = timeline;
+        value.timing = {pt_d2h_wait, pt_crc, pt_wire, pt_ack_wait, pt_header_wait, pt_h2d_wait};
+        value.profile_label = "qwen-stage-profile";
+        value.profile = pipe_profile_enabled();
+        value.recheck_sent = envcfg::flag("STRIX_PAIR_SEAM_RECHECK", false);
+        value.delivery_verified = delivery_verified;
+        return value;
+    }
 private:
     static std::uint64_t checked_cut(pair::StageCut cut, const PairGeometry& geometry) {
         if (cut.layer == 0U || cut.layer >= geometry.layers) throw std::invalid_argument("pair prefill invalid cut");
         return cut.wire();
     }
     static pair::PipeOptions options(std::uint64_t cut, std::uint64_t count, dist::PipelineTimeline* timeline,
-                                     SeamGeometry seam) {
+                                     SeamGeometry seam, bool delivery_verified) {
         pair::PipeOptions value;
         value.timeline = timeline;
+        value.delivery_verified = delivery_verified;
         value.timing = {pt_d2h_wait, pt_crc, pt_wire, pt_ack_wait, pt_header_wait, pt_h2d_wait};
         value.profile_label = "qwen-pair-profile";
         value.profile = pipe_profile_enabled();
@@ -79,6 +95,19 @@ private:
         return value;
     }
 };
+// Engine validator of an interleaved (v > 1, wire 4) Qwen seam: StagePipes has already checked [42]-[44], so [43] is
+// the boundary whose cut [4] must carry; the Qwen words are the two-stage contract's ([0], [3], [7], row size).
+inline std::function<std::size_t(const pair::PipeHeader&, std::uint64_t)> stage_seam_validator(
+    const pair::StageMap& map, SeamGeometry seam) {
+    return [cuts = map.cuts, seam](const pair::PipeHeader& header, std::uint64_t sequence) {
+        if (header[0] != Seam::magic || header[1] != sequence || header[3] == 0U || header[3] > 16384U ||
+            header[7] > 32U || header[43] + 2U > cuts.size() || header[4] != cuts[header[43] + 1U].wire())
+            throw std::runtime_error("pair prefill invalid stage seam header or cut mismatch");
+        if (header[seam_row_bytes_slot] != seam.row_bytes())
+            throw std::runtime_error("pair prefill seam row size mismatch (the ranks run different model geometries)");
+        return static_cast<std::size_t>(header[3]) * seam.row_bytes();
+    };
+}
 // One pipeline per process; all native tile owners share its ordered chunk sequence.
 struct PipeContext {
     Pipe* pipe = nullptr;
@@ -88,6 +117,11 @@ struct PipeContext {
     std::uint32_t cut = 24;
     dist::PipelineTimeline* timeline = nullptr; // STRIX_PAIR_TIMING=1 only
     bool half = false; // half-layer cut: stage A also runs the attention sub-block of layer `cut`
+    // Interleaved virtual stages (v > 1 pair and the one-node emulation): the shared executor's seam port of the
+    // running step (pair::layers::prefill / prefill_local, StageOps::step) instead of `pipe`, and the step's map; the
+    // executor owns the frames and their acquire / release order. Set by stage_ops around each cursor advance.
+    const pair::layers::StageSeamPort* seams = nullptr;
+    const pair::StageMap* stage_map = nullptr;
 };
 inline PipeContext pipe_context;
 inline std::uint64_t token_hash(std::span<const std::uint32_t> tokens) {

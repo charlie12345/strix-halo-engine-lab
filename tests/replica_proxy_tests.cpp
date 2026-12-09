@@ -127,10 +127,14 @@ struct FakeReplica {
     std::string name;
     std::atomic<int> generations{0};
     std::atomic<int> busy{0};
+    std::atomic<int> refusals{0};
     std::atomic<bool> release_second{false};  // set by the test once the first event reached the client
     std::atomic<bool> saw_client_gone{false};
     std::atomic<bool> draining{false};
+    std::atomic<bool> legacy{false};  // an older worker build: ignores the expectation headers, never names itself
     std::atomic<const char*> worker_id{nullptr};
+    std::atomic<const char*> execution{nullptr};
+    std::atomic<const char*> api_key{nullptr};  // set: requests without "Bearer <key>" get 401 before the worker guard
     std::string last_auth;
     Served served;
 
@@ -141,11 +145,29 @@ struct FakeReplica {
             const auto* id = worker_id.load();
             r.send(200, "application/json", std::string("{\"state\":\"") + (draining ? "draining" : "ready")
                 + (id ? std::string("\",\"worker_instance_id\":\"") + id : "")
+                + (execution.load() ? std::string("\",\"execution_identity\":\"") + execution.load() : "")
                 + "\",\"capacity\":{\"slots_total\":4,\"slots_busy\":" + std::to_string(busy.load())
                 + ",\"kv_bytes_free\":null,\"queue_depth\":0}}");
             return;
         }
         if (q.method == "GET" && q.path == "/v1/models") { r.send(200, "application/json", "{\"data\":[\"" + name + "\"]}"); return; }
+        // Authentication first, as api.cpp checks the key before the worker guard (no admission header on a 401).
+        if (const auto* key = api_key.load(); key && q.header("authorization") != std::string("Bearer ") + key) {
+            r.send(401, "application/json", "{\"error\":\"unauthorized\"}");
+            return;
+        }
+        // The shared worker guard, as api.cpp runs it before any work route.
+        const auto* id = worker_id.load();
+        const auto* exec = execution.load();
+        if (!legacy) {
+            if (const auto why = strix::serve::dispatch_identity_refusal(q, id ? id : "", exec ? exec : ""); !why.empty()) {
+                ++refusals;
+                strix::serve::send_dispatch_refusal(r, why);
+                return;
+            }
+            if (!q.header(strix::serve::kExpectWorkerHeader).empty())
+                r.add_response_header(std::string(strix::serve::kAdmittedWorkerHeader), id ? id : "");
+        }
         ++generations;
         last_auth = q.header("authorization");
         if (q.path == "/v1/chat/completions") {
@@ -365,6 +387,175 @@ void client_basics(FakeReplica& a) {
     require(!r.ok && r.cancelled && r.request_sent && r.stage == HttpClientStage::body, "client: sink abort");
 }
 
+template<class Action>
+void refuses_admission(Action action, std::string_view expected, const char* message) {
+    try { action(); }
+    catch (const std::invalid_argument& e) {
+        if (std::string_view(e.what()).find(expected) != std::string_view::npos) return;
+        throw std::runtime_error(std::string(message) + ": " + e.what());
+    }
+    throw std::runtime_error(std::string(message) + ": admitted");
+}
+
+// Two workers with different packs, tiers, numerics or levers can return different tokens for one request: the
+// admission requires one execution identity, and a replaced worker with another identity is not routable.
+void execution_admission() {
+    FakeReplica a("A"), b("B");
+    a.worker_id = "first";
+    b.worker_id = "second";
+    ReplicaProxyConfig config;
+    config.replicas = {{"127.0.0.1", a.served.port}, {"127.0.0.1", b.served.port}};
+    config.pair = true;
+    refuses_admission([&] { ReplicaProxy(config).admit_distinct_workers(); }, "did not report execution_identity",
+        "a pair launch needs the execution identity");
+    config.pair = false;
+    ReplicaProxy legacy(config);
+    legacy.admit_distinct_workers();
+    require(legacy.states()[0].healthy && legacy.states()[1].healthy, "workers without identities keep legacy admission");
+    a.execution = "pack1|fast|n1|0";
+    refuses_admission([&] { ReplicaProxy(config).admit_distinct_workers(); }, "did not report execution_identity",
+        "one published identity binds every worker");
+    b.execution = "pack1|exact|n1|0";
+    refuses_admission([&] { ReplicaProxy(config).admit_distinct_workers(); }, "execution_identity differs",
+        "different tiers refused");
+    b.execution = a.execution.load();
+    config.pair = true;
+    ReplicaProxy proxy(config);
+    proxy.admit_distinct_workers();
+    require(proxy.states()[0].healthy && proxy.states()[1].healthy, "equal identities admitted");
+    require(proxy.status().find("execution_identity")->as_string() == "pack1|fast|n1|0", "status names the identity");
+    b.worker_id = "replacement";
+    b.execution = "pack2|fast|n1|0";
+    proxy.refresh();
+    require(proxy.states()[0].healthy && !proxy.states()[1].healthy, "a replacement with another pack is not routable");
+    b.execution = a.execution.load();
+    proxy.refresh();
+    require(proxy.states()[1].healthy, "a replacement with the admitted identity is routable");
+}
+
+// Dispatch-time admission (cx-pairrev2 HIGH 3): a worker replaced at the admitted socket after the last status sweep
+// (other instance, other execution) refuses the placed request before any work; the router quarantines it and the
+// request runs on the admitted worker, without waiting for refresh().
+void dispatch_admission() {
+    FakeReplica a("A"), b("B");
+    a.worker_id = "first";
+    b.worker_id = "second";
+    a.execution = "pack1|exact|n1|0|req1";
+    b.execution = "pack1|exact|n1|0|req1";
+    ReplicaProxyConfig config;
+    config.replicas = {{"127.0.0.1", a.served.port}, {"127.0.0.1", b.served.port}};
+    config.pair = true;
+    ReplicaProxy proxy(config);
+    proxy.admit_distinct_workers();
+    Served front([&](const HttpRequest& q, HttpResponseWriter& r) { proxy.handle(q, r); });
+    const auto post = [&] {
+        HttpClientRequest q;
+        q.host = "127.0.0.1"; q.port = front.port; q.method = "POST"; q.target = "/v1/chat/completions";
+        q.body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        q.headers.emplace_back("x-strix-expect-worker", "forged");  // a client cannot pin or bypass the check
+        std::string body;
+        const auto r = http_fetch(q, body);
+        return std::make_pair(r, body);
+    };
+    // Restart between selection and dispatch: B is the least loaded worker, but another process now answers there.
+    a.busy = 2;
+    proxy.refresh();  // the last sweep before the restart: B admitted and least loaded
+    require(proxy.states()[1].healthy && proxy.states()[0].capacity.slots_busy == 2, "sweep sees A busy");
+    b.worker_id = "restarted";
+    auto [r1, body1] = post();
+    require(r1.ok && r1.head.status == 200 && body1.find("\"replica\":\"A\"") != std::string::npos,
+        "a replaced worker refuses the placement and the request runs on the admitted worker");
+    require(b.refusals == 1 && b.generations == 0, "the replaced worker ran nothing");
+    require(!proxy.states()[1].healthy, "the refusing worker is quarantined before the next status sweep");
+    require(proxy.status().find("replicas")->as_array()[1].find("refused_at_dispatch")->as_int() == 1,
+        "status counts the dispatch refusal");
+    // Initial policy mismatch: same instance, but the execution (request contract) changed after admission.
+    b.worker_id = "second";
+    proxy.refresh();
+    require(proxy.states()[1].healthy, "the admitted instance is routable again");
+    b.execution = "pack1|exact|n1|0|req2";
+    auto [r2, body2] = post();
+    require(r2.ok && r2.head.status == 200 && body2.find("\"replica\":\"A\"") != std::string::npos,
+        "a worker whose execution changed refuses before work");
+    require(b.refusals == 2 && b.generations == 0, "no work on a worker with another request contract");
+    // Both refuse: the client gets 503, never a response from a different execution.
+    a.execution = "pack9|exact|n1|0|req1";
+    a.busy = 0;
+    proxy.refresh();
+    auto [r3, body3] = post();
+    require(r3.ok && r3.head.status == 503 && a.generations == 2, "no admitted worker left: 503, nothing executed");
+}
+
+// cx-pairrev3 HIGH 3: an older worker build at the admitted socket (same published instance and execution) ignores the
+// expectation headers. Its answer is never relayed: the router quarantines it and places the request on a worker
+// that verified the dispatch.
+void legacy_worker_not_relayed() {
+    FakeReplica a("A"), b("B");
+    a.worker_id = "first";
+    b.worker_id = "second";
+    a.execution = "pack1|exact|n1|0|req1";
+    b.execution = "pack1|exact|n1|0|req1";
+    ReplicaProxyConfig config;
+    config.replicas = {{"127.0.0.1", a.served.port}, {"127.0.0.1", b.served.port}};
+    config.pair = true;
+    ReplicaProxy proxy(config);
+    proxy.admit_distinct_workers();
+    Served front([&](const HttpRequest& q, HttpResponseWriter& r) { proxy.handle(q, r); });
+    const auto post = [&] {
+        HttpClientRequest q;
+        q.host = "127.0.0.1"; q.port = front.port; q.method = "POST"; q.target = "/v1/chat/completions";
+        q.body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+        std::string body;
+        const auto r = http_fetch(q, body);
+        return std::make_pair(r, body);
+    };
+    auto [r0, body0] = post();
+    require(r0.ok && r0.head.status == 200 && r0.head.header(strix::serve::kAdmittedWorkerHeader).empty() == false,
+        "a verifying worker names itself on the head");
+    a.busy = 2;
+    proxy.refresh();
+    b.legacy = true;
+    const int before = b.generations.load();
+    auto [r1, body1] = post();
+    require(r1.ok && r1.head.status == 200 && body1.find("\"replica\":\"A\"") != std::string::npos,
+        "an unverified answer is not relayed; the request runs on the verifying worker");
+    require(b.generations.load() == before + 1 && b.refusals == 0, "the legacy worker ignored the expectations");
+    require(!proxy.states()[1].healthy, "the unverified worker is quarantined");
+    require(proxy.status().find("replicas")->as_array()[1].find("unverified_at_dispatch")->as_int() == 1,
+        "status counts the unverified dispatch");
+}
+
+// An admitted worker that rejects the client's key answers 401 before its dispatch check (no admission header): the
+// proxy relays that status and keeps the worker healthy (no quarantine, no retry to exhaustion).
+void auth_error_relayed() {
+    FakeReplica a("A"), b("B");
+    a.worker_id = "first";
+    b.worker_id = "second";
+    a.execution = b.execution = "pack1|exact|n1|0|req1";
+    a.api_key = b.api_key = "k1";
+    ReplicaProxyConfig config;
+    config.replicas = {{"127.0.0.1", a.served.port}, {"127.0.0.1", b.served.port}};
+    config.pair = true;
+    ReplicaProxy proxy(config);
+    proxy.admit_distinct_workers();
+    Served front([&](const HttpRequest& q, HttpResponseWriter& r) { proxy.handle(q, r); });
+    HttpClientRequest q;
+    q.host = "127.0.0.1"; q.port = front.port; q.method = "POST"; q.target = "/v1/chat/completions";
+    q.body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    q.headers = {{"Authorization", "Bearer wrong"}};
+    std::string body;
+    const auto r = http_fetch(q, body);
+    require(r.ok && r.head.status == 401, "an authentication failure keeps its status through the proxy");
+    require(proxy.states()[0].healthy && proxy.states()[1].healthy, "an auth failure does not quarantine an admitted worker");
+    const auto rows = proxy.status().find("replicas")->as_array();
+    require(rows[0].find("unverified_at_dispatch")->as_int() == 0 && rows[1].find("unverified_at_dispatch")->as_int() == 0,
+        "an auth failure is not an unverified dispatch");
+    q.headers = {{"Authorization", "Bearer k1"}};
+    const auto ok = http_fetch(q, body);
+    require(ok.ok && ok.head.status == 200 && !ok.head.header(strix::serve::kAdmittedWorkerHeader).empty(),
+        "the right key is served by a verifying worker");
+}
+
 void run() {
     FakeReplica a("A"), b("B");
     client_basics(a);
@@ -510,7 +701,8 @@ int main(int argc, char** argv) {
         if (argc > 2 || (argc == 2 && selected != "scoped-alias" && selected != "scoped-uri" &&
             selected != "named-alias" && selected != "numeric-scopes" && selected != "quarantine-placement" &&
             selected != "late-connect-failure" && selected != "unpinned-recovery" && selected != "unpinned-replacement" &&
-            selected != "unpinned-response"))
+            selected != "unpinned-response" && selected != "execution-admission" && selected != "dispatch-admission" &&
+            selected != "legacy-worker" && selected != "auth-error"))
             throw std::invalid_argument("unknown replica proxy test selector");
         if (selected.empty() || selected == "scoped-alias") scoped_alias();
         if (selected.empty() || selected == "scoped-uri") scoped_uri();
@@ -521,6 +713,10 @@ int main(int argc, char** argv) {
         if (selected.empty() || selected == "unpinned-recovery") unpinned_affinity_invalidation(AffinityFailure::connect);
         if (selected.empty() || selected == "unpinned-replacement") unpinned_affinity_invalidation(AffinityFailure::replacement);
         if (selected.empty() || selected == "unpinned-response") unpinned_affinity_invalidation(AffinityFailure::response);
+        if (selected.empty() || selected == "execution-admission") execution_admission();
+        if (selected.empty() || selected == "dispatch-admission") dispatch_admission();
+        if (selected.empty() || selected == "legacy-worker") legacy_worker_not_relayed();
+        if (selected.empty() || selected == "auth-error") auth_error_relayed();
         if (selected.empty()) run();
     } catch (const std::exception& e) {
         std::cerr << "replica_proxy_tests: " << e.what() << "\n";

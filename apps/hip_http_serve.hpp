@@ -7,6 +7,7 @@
 #endif
 #include "strix/qwen_resident_decode.hpp"
 #include "hip_decode_options.hpp"
+#include "strix/device/dispatch_keepalive_lifecycle.hpp"
 #include "http_session_completion.hpp"
 #include "qwen_effective_config.hpp"
 #include "hip_mtp_decode_bridge.hpp"
@@ -26,6 +27,7 @@
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/engine.hpp"
+#include "strix/serve/group_member_outcomes.hpp"
 #include "strix/serve/job_sampling.hpp"
 #include "strix/serve/request_fields.hpp"
 #include "strix/serve/serial_session_owner.hpp"
@@ -52,6 +54,7 @@
 namespace strix::decode_cli {
 
 inline void append_mtp_pool_receipt(serve::GenerationStats& stats, const MtpServeResult& result) {
+    stats.declined.insert(stats.declined.end(), result.declined.begin(), result.declined.end());
     if (result.history_copy) {
         stats.engine_extra.emplace_back("mtp_history_copy",mtp_history_copy_receipt(&*result.history_copy));
     }
@@ -174,6 +177,7 @@ public:
         if (samples_) request.sampler = serve::make_job_sampler(job.sampling, sampler_options_);
         request.on_admitted = job.on_admitted;
         request.session_id = job.session_id;
+        request.cache_conversation = job.cache_conversation;
         request.cache_retention = job.cache_retention;
         request.prompt = job.prompt;
         request.stable_prefix = job.stable_prefix;
@@ -237,6 +241,8 @@ public:
         if (!result.prompt_state_digest.empty())
             stats.engine_extra.push_back({"prompt_state_digest", "\"" + result.prompt_state_digest + "\""});
         if (!result.cache_refusal.empty()) stats.engine_extra.emplace_back("state_cache_refusal", serve::Json(result.cache_refusal).dump());
+        if (!result.capture_refusal.empty())
+            stats.engine_extra.emplace_back("state_cache_capture_refusal", serve::Json(result.capture_refusal).dump());
         if (!result.session_json.empty()) stats.engine_extra.emplace_back("session", result.session_json);
         if (!result.rtx_import_json.empty()) stats.engine_extra.emplace_back("rtx_import", result.rtx_import_json);
         if(!result.error.empty()) throw serve::GenerationRequestError(std::move(stats),result.error);
@@ -470,6 +476,24 @@ inline MtpServeResult run_resident_http_request(qwen_resident::DecodePair& pair,
 }
 
 // rtx_import (--rtx-state-import): the /admin/rtx-import/* routes over these imports; null: no route.
+// Dispatch keepalive of the single-request route: one request is live while `run` executes it (C1), so the shared
+// request-lifecycle lease (strix/device/dispatch_keepalive_lifecycle.hpp, also the plain CLI's binding) is held for the
+// request and released when it ends or throws. Session operations are control and take no lease.
+inline MtpServeRunner keepalive_leased_runner(const MtpServeRunner& run, strix::device::DispatchKeepaliveLifecycle& keepalive) {
+    return [&run, &keepalive](const MtpServeRequest& request) {
+        if (!request.session_operation.empty()) return run(request);
+        keepalive.live(1);
+        try {
+            auto result = run(request);
+            keepalive.live(0);
+            return result;
+        } catch (...) {
+            keepalive.live(0);
+            throw;
+        }
+    };
+}
+
 inline MtpDecodeServe make_http_serve(const Options& options, std::string engine_description,
     std::shared_ptr<RtxStateImportRegistry> rtx_import = {},
     std::optional<StartupPreflight> startup = {}, serve::Json assets = {}, std::function<void()> before_listen = {},
@@ -508,7 +532,7 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
         config.sse_progress_seconds = options.http_sse_progress_interval;
         config.engine_progress = true;
         config.engine_description = engine_description;
-        qwen::bind_http_session_support(config, options.session_management_requested);
+        qwen::bind_http_session_support(config, options.session_management_requested, full_history_cache_sessions(options));
         bind_http_q8_decode_layout(config, options);
         if (options.session_management_requested || options.prefix_cache_host_bytes) {
             if (options.session_management_requested) {
@@ -538,9 +562,9 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
         if (serve::serve_health_record_enabled())
             config.health_record = http_health_record(options, 1, startup, assets);
         serve::GenerationQueue queue(options.http_max_queue);
-        if (!config.deployment.capacity_provider) config.deployment.capacity_provider = [&queue] {
+        if (!config.deployment.capacity_provider) config.deployment.capacity_provider = [&queue, kv = options.http_slot_kv_bytes] {
             const auto q = queue.snapshot();
-            return serve::ServeCapacity{1, q.running, std::nullopt, q.queued};
+            return serve::fixed_slot_capacity(1U, q.running, q.queued, kv);
         };
         serve::BackendProbeSlot probe([&] { queue.wake_control(); });
         const bool probing = config.health_record && config.health_record->backend_probe_enabled;
@@ -548,7 +572,10 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
             queue.set_idle_control([&] { probe.boundary(serve::BackendProof::control_only); });
             config.health_provider = [&] { return probe.snapshot(); };
         }
-        MtpBridgeEngine bridge(run, options.context_tokens, constraints, config.engine_constraints, config.engine_thinking_budget,
+        const auto keepalive = strix::device::open_hip_dispatch_keepalive();
+        std::fprintf(stderr, "qwen http single: %s\n", keepalive->receipt().c_str());
+        const MtpServeRunner leased_run = keepalive_leased_runner(run, *keepalive);
+        MtpBridgeEngine bridge(leased_run, options.context_tokens, constraints, config.engine_constraints, config.engine_thinking_budget,
             selection_mtp_available, probing ? &probe : nullptr, options.product_profile,
             options.http_sampling_policy == "sample", options.mtp.sampler_options, mtp_tool_frame_config(*tokenizer));
         ImagePromptEngine engine(bridge, {});
@@ -595,7 +622,15 @@ inline void warm_up_batch_runner(MtpBatchRunner& runner, const Options& options)
                 request.tool_draft = false;
                 request.ngram_peers = false;
                 request.on_tokens = [](std::span<const std::uint32_t>) { return true; };
-                request.on_finish = [finish](const MtpServeResult& result) { finish(result.error); };
+                // The fixed failure text is reserved at admission: a warm-up request ends once, as a failure, even when
+                // its own error text cannot be copied (allocation failure).
+                request.on_finish = [finish, reserve=std::make_shared<std::string>(serve::unavailable_completion_receipt)](
+                                        const MtpServeResult& result) {
+                    std::string error;
+                    try { error = serve::completion_error(result.execution_failed, result.error); }
+                    catch (...) { error = std::move(*reserve); }
+                    finish(std::move(error));
+                };
                 (void)runner.admit(std::move(request));
             },
             [&] { while (runner.prefilling()) runner.step_startup_prefill(); },
@@ -659,24 +694,32 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
         }
     };
     auto images = std::make_shared<ImageTable>();
-    const bool wide_verify = !options.baseline && strix::envcfg::flag("STRIX_SERVE_WIDE_VERIFY", false);
+    const auto verify = HipMtpCohortBackend::resolve_verify_policy(options, runner.model_name());
+    const bool wide_verify = verify.wide_verify;
     // Keep the sidecar loaded in the plain A/B arm: the HIP HTTP route
     // requires it at startup even when no speculative row is requested.
     const bool drafts = !strix::envcfg::flag("STRIX_QWEN_FLASH_SPEC_OFF", false);
     const bool lane_spec = serve::bind_lane_spec_opt_in("STRIX_QWEN_LANE_SPEC",
         !drafts ? "drafts-disabled" : options.baseline ? "baseline-route" : nullptr);
     const auto tier = options.product_profile.profile;
-    const auto regime_mode = std::string(HipMtpCohortBackend::regime_mode(options, runner.model_name()));
-    const auto regimes = HipMtpCohortBackend::resolve_regimes(options, runner.model_name());
+    const std::string regime_mode(verify.mode);
+    const auto& regimes = verify.regimes;
     HipMtpCohortBackend backend(runner, static_cast<std::uint32_t>(options.context_tokens), wide_verify,
                                 [table](std::uint64_t id) { return table->find(id); }, lane_spec, regimes,
                                 [images](std::uint64_t id) { return images->find(id); });
     backend.keep_configured_step(tier != profile::Name::fast && tier != profile::Name::turbo);
-    auto cohort = backend.cohort_config(drafts, lane_spec);
+    // One decode loop: a lone live greedy lane runs the single-request command's cycle (mtp_native_cycle) on its
+    // slot. STRIX_SERVE_NATIVE_CYCLE=0 or the baseline mode keeps the cohort pass for it.
+    const bool native_cycle = drafts && !options.baseline && strix::envcfg::flag("STRIX_SERVE_NATIVE_CYCLE", true);
+    backend.set_native_cycle(native_cycle);
+    std::fprintf(stderr, "qwen serve native cycle %s (lone greedy lane = single-request cycle)\n", native_cycle ? "on" : "off");
     // Co-forward (STRIX_SERVE_CO_FORWARD=1, FAST / TURBO): a later prompt runs its tiled run in the step where the
-    // other lanes verify, instead of a pass of its own. Off: prompts never ride (the incumbent schedule).
+    // other lanes verify, instead of a pass of its own. Off: prompts never ride (the incumbent schedule). Set before
+    // cohort_config: a co-forward prompt keeps its whole tiled run (no pieces beside decoding lanes).
     const auto phase = serve::co_forward_phase_program(options.product_profile.profile, {});
     backend.set_phase_program(phase);
+    auto cohort = backend.cohort_config(drafts, lane_spec);
+    cohort.speculation_floor = drafts && verify.speculation_floor;  // the model's served floor (FAST/TURBO)
     cohort.forward_prompts = phase.enabled;
     serve::print_co_forward_receipt(stderr, "qwen-hip-mtp", phase, backend.forward_prompt_rows().phase_programs);
     // Whole prompts ready together run as the runner's prompt groups (prefill_group): the family's short limit is
@@ -734,14 +777,32 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
         std::lock_guard<std::mutex> lock(table->mutex);
         table->rows.erase(id);
     };
-    hooks.annotate = [table, images, &runner, state_import = bool(rtx_import)](const serve::GenerationJob&, const serve::CohortResult& result, serve::GenerationStats& stats) {
+    // Dispatch keepalive: the shared request-lifecycle lease (dispatch_keepalive_lifecycle.hpp, the plain CLI's and the
+    // other served routes' binding) follows the session's live request count: held while exactly one request is live
+    // (C1), released when the cohort grows or empties; never armed per step. STRIX_DISPATCH_KEEPALIVE_US=0 disables it.
+    const auto keepalive = strix::device::open_hip_dispatch_keepalive();
+    std::fprintf(stderr, "qwen http cohort route: %s\n", keepalive->receipt().c_str());
+    hooks.live_requests = [lifecycle = keepalive.get()](std::size_t live) { lifecycle->live(live); };
+    hooks.annotate = [table, images, &runner, state_import = bool(rtx_import), lifecycle = keepalive.get()](
+                         const serve::GenerationJob&, const serve::CohortResult& result, serve::GenerationStats& stats) {
         // CohortSession collects the finished step before it can admit another request into this lane.
         images->drop(result.id);  // the lane holds it until its release
+        // The keepalive lease as this request saw it (the session thread runs live_requests and annotate).
+        stats.engine_extra.emplace_back("dispatch_keepalive", std::string("{\"enabled\":") +
+            (lifecycle->enabled() ? "true" : "false") + ",\"armed\":" + (lifecycle->armed() ? "true" : "false") +
+            ",\"leases\":" + std::to_string(lifecycle->leases_taken()) + "}");
+        // The MTP request receipts of the lane (MtpBatchRunner::record_request_receipts at its release): the same
+        // fields as the single route (QSA committed pool owner, paid drafts, chosen window rows, declines).
+        if (result.lane != UINT32_MAX && result.error.empty()) append_mtp_pool_receipt(stats, runner.lane(result.lane).result);
         if (result.lane != UINT32_MAX && result.first_from_prefill && result.error.empty()) {
             const auto& receipt = runner.lane(result.lane).result;
             add_prefill_stats(stats, receipt);
+            if (state_import || receipt.restored_tokens) stats.cached_tokens = receipt.restored_tokens;
+            if (!receipt.cache_refusal.empty())
+                stats.engine_extra.emplace_back("state_cache_refusal", serve::Json(receipt.cache_refusal).dump());
+            if (!receipt.capture_refusal.empty())
+                stats.engine_extra.emplace_back("state_cache_capture_refusal", serve::Json(receipt.capture_refusal).dump());
             if (state_import) {
-                stats.cached_tokens = receipt.restored_tokens;
                 if (!receipt.rtx_import_json.empty()) stats.engine_extra.emplace_back("rtx_import", receipt.rtx_import_json);
             }
             if (!receipt.final_target_state_digest.empty()) {
@@ -842,7 +903,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
         config.sse_progress_seconds = options.http_sse_progress_interval;
         config.engine_progress = true;
         config.engine_description = engine_description;
-        qwen::bind_http_session_support(config, options.session_management_requested);
+        qwen::bind_http_session_support(config, options.session_management_requested, full_history_cache_sessions(options));
         bind_http_q8_decode_layout(config, options);
         if (options.session_management_requested || options.prefix_cache_host_bytes) {
             if (options.session_management_requested) {
@@ -884,9 +945,9 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
             config.health_provider = [&] { return probe.snapshot(); };
         }
         config.deployment = deployment;
-        if (!config.deployment.capacity_provider) config.deployment.capacity_provider = [&queue, &runner] {
+        if (!config.deployment.capacity_provider) config.deployment.capacity_provider = [&queue, &runner, kv = options.http_slot_kv_bytes] {
             const auto q = queue.snapshot();
-            return serve::ServeCapacity{runner.slots(), q.running, std::nullopt, q.queued};
+            return serve::fixed_slot_capacity(runner.usable_slots(), q.running, q.queued, kv);
         };
         std::atomic<bool> failed{false};
         // --vision: image_url content parts on the batch route (per-slot image scopes, MtpBatchRunner) and on the
@@ -934,6 +995,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
                 return;
             }
             request.cache_retention = job.cache_retention;
+            request.cache_conversation = job.cache_conversation;
             request.prepared_prefix = std::static_pointer_cast<const PrefixLookupTicket>(std::move(callbacks.prepared_prefix));
             if (!job.embeds) request.prompt = job.prompt;
             else if (!bind_batch_image_request(options, job, request, callbacks)) return;
@@ -966,48 +1028,55 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
                 sampling = "sampling-v1";
             }
             const auto prompt_tokens = job.prompt.size();
+            // Reserved now: a completion whose receipt cannot be built (allocation failure) still ends its ticket once,
+            // as a failure, without allocating (serve::deliver_completion).
+            auto reserve = std::make_shared<serve::ReservedCompletion<serve::GenerationStats>>();
             request.on_finish = [finish=callbacks.finish, prompt_tokens, sampling, sampler=request.sampler,
-                                 profile=options.product_profile](const MtpServeResult& result) {
-                serve::GenerationStats stats;
-                stats.engine_extra.emplace_back("profile", profile.json());
-                add_prefill_stats(stats, result);
-                stats.prompt_tokens = prompt_tokens;
-                stats.cached_tokens = result.restored_tokens;
-                stats.generated_tokens = result.generated_tokens;
-                stats.cycles = result.cycles;
-                stats.proposed = result.proposed;
-                stats.accepted = result.accepted;
-                append_mtp_pool_receipt(stats,result);
-                stats.prefill_ms = result.prompt_ms;
-                stats.decode_ms = result.decode_ms;
-                stats.ngram_rows = result.ngram_rows;
-                stats.ngram_accepted = result.ngram_accepted;
-                stats.tool_rows = result.tool_rows;
-                stats.tool_accepted = result.tool_accepted;
-                stats.source_shadow = result.source_shadow;
-                stats.source_scored = result.source_scored;
-                stats.source_right = result.source_right;
-                stats.frame_cycles = result.frame_cycles;
-                stats.frame_shadow = result.frame_shadow;
-                stats.constraint = result.constraint;
-                if (!result.cache_refusal.empty()) stats.engine_extra.emplace_back("state_cache_refusal", serve::Json(result.cache_refusal).dump());
-                if (!result.rtx_import_json.empty()) stats.engine_extra.emplace_back("rtx_import", result.rtx_import_json);
-                stats.engine_extra.push_back({"batch_service","{"+batch_service_receipt(result.service)+"}"});
-                stats.engine_extra.push_back({"shared_execution",result.shared_execution.json()});
-                if(!result.final_state_digest.empty()) {
-                    stats.engine_extra.push_back({"final_state_digest","\""+result.final_state_digest+"\""});
-                    if(!result.final_target_state_digest.empty())
-                        stats.engine_extra.push_back({"final_target_state_digest","\""+result.final_target_state_digest+"\""});
-                    if(!result.final_state_components.empty()) stats.engine_extra.push_back({"final_state_components",result.final_state_components});
-                    stats.engine_extra.push_back({"final_state_position",std::to_string(result.final_state_position)});
-                }
-                if(!result.prompt_state_digest.empty()) stats.engine_extra.push_back({"prompt_state_digest","\""+result.prompt_state_digest+"\""});
-                stats.finish = result.finish;
-                stats.sampling = sampling;
-                if (sampler && sampler->rng_digest())
-                    stats.engine_extra.emplace_back("sampling_receipt", serve::job_sampling_receipt(*sampler));
-                if (result.finish == "execution_failure") stats.error_status = 500;
-                finish(std::move(stats), result.error);
+                                 profile=options.product_profile, reserve](const MtpServeResult& result) {
+                serve::deliver_completion(*reserve, [&](serve::GenerationStats& stats, std::string& error) {
+                    stats.engine_extra.emplace_back("profile", profile.json());
+                    add_prefill_stats(stats, result);
+                    stats.prompt_tokens = prompt_tokens;
+                    stats.cached_tokens = result.restored_tokens;
+                    stats.generated_tokens = result.generated_tokens;
+                    stats.cycles = result.cycles;
+                    stats.proposed = result.proposed;
+                    stats.accepted = result.accepted;
+                    append_mtp_pool_receipt(stats,result);
+                    stats.prefill_ms = result.prompt_ms;
+                    stats.decode_ms = result.decode_ms;
+                    stats.ngram_rows = result.ngram_rows;
+                    stats.ngram_accepted = result.ngram_accepted;
+                    stats.tool_rows = result.tool_rows;
+                    stats.tool_accepted = result.tool_accepted;
+                    stats.source_shadow = result.source_shadow;
+                    stats.source_scored = result.source_scored;
+                    stats.source_right = result.source_right;
+                    stats.frame_cycles = result.frame_cycles;
+                    stats.frame_shadow = result.frame_shadow;
+                    stats.constraint = result.constraint;
+                    if (!result.cache_refusal.empty()) stats.engine_extra.emplace_back("state_cache_refusal", serve::Json(result.cache_refusal).dump());
+                    if (!result.capture_refusal.empty())
+                        stats.engine_extra.emplace_back("state_cache_capture_refusal", serve::Json(result.capture_refusal).dump());
+                    if (!result.rtx_import_json.empty()) stats.engine_extra.emplace_back("rtx_import", result.rtx_import_json);
+                    stats.engine_extra.push_back({"batch_service","{"+batch_service_receipt(result.service)+"}"});
+                    stats.engine_extra.push_back({"shared_execution",result.shared_execution.json()});
+                    if(!result.final_state_digest.empty()) {
+                        stats.engine_extra.push_back({"final_state_digest","\""+result.final_state_digest+"\""});
+                        if(!result.final_target_state_digest.empty())
+                            stats.engine_extra.push_back({"final_target_state_digest","\""+result.final_target_state_digest+"\""});
+                        if(!result.final_state_components.empty()) stats.engine_extra.push_back({"final_state_components",result.final_state_components});
+                        stats.engine_extra.push_back({"final_state_position",std::to_string(result.final_state_position)});
+                    }
+                    if(!result.prompt_state_digest.empty()) stats.engine_extra.push_back({"prompt_state_digest","\""+result.prompt_state_digest+"\""});
+                    stats.finish = result.finish;
+                    stats.sampling = sampling;
+                    if (sampler && sampler->rng_digest())
+                        stats.engine_extra.emplace_back("sampling_receipt", serve::job_sampling_receipt(*sampler));
+                    if (result.finish == "execution_failure") stats.error_status = 500;
+                    // A runner-marked failure is never a success, even when its message could not be formatted.
+                    error = serve::completion_error(stats, result.execution_failed, result.error);
+                }, finish);
             };
             callbacks.before_submit();
             submit(std::move(request));
@@ -1032,15 +1101,21 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
                 }, can_prepare);
             });
         };
+        // Dispatch keepalive: the shared request-lifecycle lease is HELD while exactly one request is live (C1) and
+        // dropped when the cohort grows or empties; it is never armed per step (per-step arming measured -8 % at C1).
+        const auto keepalive = strix::device::open_hip_dispatch_keepalive();
+        std::fprintf(stderr, "qwen http cohort: %s\n", keepalive->receipt().c_str());
         native.step = [&] {
             const auto generation = probing ? probe.pending_generation() : 0;
             bool completed = false;
+            keepalive->live(runner.active());
             try {
                 if (generation) completed = runner.step<true>();
                 else runner.step();
             } catch (...) {
                 runner.recover_http_step(std::current_exception());
             }
+            keepalive->live(runner.active());
             if (completed) probe.complete(generation, serve::BackendProof::work_completion);
         };
         bool named_engine_failed = false;

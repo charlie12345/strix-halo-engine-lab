@@ -273,10 +273,89 @@ int run_timing(unsigned rows) {
                 pass_ms[0], pass_ms[1]);
     return 0;
 }
+
+// --schedule-timing ROWS: the activation quantiser alone, incumbent (8-wave CTA per row) vs wave_rows (one wave per row),
+// at the Qwen4 35B-A3B prefill row shapes of ROWS prompt rows: MoE token image (row-major, 2,048 inputs), MoE expert h
+// image (row-major, 8 x ROWS assignments of 512 inputs) and the dense projection input (column image, 2,048 inputs).
+// Each line also compares the two images byte for byte (codes, group scales, row bases): "same" is required.
+int run_schedule_timing(unsigned rows) {
+    struct Row {
+        const char* name;
+        unsigned rows, in, calls;
+        bool row_major;
+    };
+    const Row shapes[] = {{"moe token rows", rows, 2048U, 38U, true}, {"moe h rows", 8U * rows, 512U, 38U, true},
+                          {"dense in 2048", rows, 2048U, 80U, false}};
+    std::mt19937 g(91U);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    int fails = 0;
+    double pass_ms[2] = {0.0, 0.0};
+    for (const auto& sh : shapes) {
+        std::vector<float> x(std::size_t(sh.rows) * sh.in);
+        for (auto& e : x) e = nd(g);
+        const std::size_t cb = ad::act_code_bytes(sh.rows, sh.in), ub = ad::act_u_bytes(sh.rows, sh.in), bb = ad::act_base_bytes(sh.rows);
+        float* dx = nullptr;
+        std::uint8_t* dcodes[2] = {nullptr, nullptr};
+        std::uint32_t* du[2] = {nullptr, nullptr};
+        float* dbase[2] = {nullptr, nullptr};
+        CHECK(hipMalloc(&dx, x.size() * 4U));
+        CHECK(hipMemcpy(dx, x.data(), x.size() * 4U, hipMemcpyHostToDevice));
+        float ms[2] = {0.0f, 0.0f};
+        std::vector<std::uint8_t> img[2];
+        constexpr int kIters = 20;
+        const ad::QuantiseSchedule sched[2] = {ad::QuantiseSchedule::incumbent, ad::QuantiseSchedule::wave_rows};
+        for (int k = 0; k < 2; ++k) {
+            CHECK(hipMalloc(&dcodes[k], cb));
+            CHECK(hipMalloc(&du[k], ub));
+            CHECK(hipMalloc(&dbase[k], bb));
+            CHECK(hipMemset(dcodes[k], 0, cb));
+            CHECK(hipMemset(du[k], 0, ub));
+            CHECK(hipMemset(dbase[k], 0, bb));
+            const ad::Act act{dcodes[k], du[k], dbase[k], sh.rows, sh.in};
+            hipEvent_t e0, e1;
+            CHECK(hipEventCreate(&e0));
+            CHECK(hipEventCreate(&e1));
+            for (int it = -2; it < kIters; ++it) {  // two warm-up calls
+                if (it == 0) CHECK(hipEventRecord(e0, nullptr));
+                if (sh.row_major) ad::enqueue_quantise_rows(dx, sh.in, act, nullptr, sched[k]);
+                else ad::enqueue_quantise(dx, sh.in, act, nullptr, sched[k]);
+            }
+            CHECK(hipEventRecord(e1, nullptr));
+            CHECK(hipGetLastError());
+            CHECK(hipEventSynchronize(e1));
+            CHECK(hipEventElapsedTime(&ms[k], e0, e1));
+            ms[k] /= float(kIters);
+            CHECK(hipEventDestroy(e0));
+            CHECK(hipEventDestroy(e1));
+            img[k].resize(cb + ub + bb);
+            CHECK(hipMemcpy(img[k].data(), dcodes[k], cb, hipMemcpyDeviceToHost));
+            CHECK(hipMemcpy(img[k].data() + cb, du[k], ub, hipMemcpyDeviceToHost));
+            CHECK(hipMemcpy(img[k].data() + cb + ub, dbase[k], bb, hipMemcpyDeviceToHost));
+        }
+        const bool same_image = img[0] == img[1];
+        fails += same_image ? 0 : 1;
+        const double gbs = double(x.size()) * 4.0 / 1e6;  // FP32 input MB read once per call
+        std::printf("schedule timing %-14s rows %u in %u: incumbent %.3f ms %.0f GB/s, wave_rows %.3f ms %.0f GB/s, images %s\n", sh.name,
+                    sh.rows, sh.in, ms[0], gbs / ms[0], ms[1], gbs / ms[1], same_image ? "same" : "DIFFER");
+        pass_ms[0] += ms[0] * sh.calls, pass_ms[1] += ms[1] * sh.calls;
+        CHECK(hipFree(dx));
+        for (int k = 0; k < 2; ++k) {
+            CHECK(hipFree(dcodes[k]));
+            CHECK(hipFree(du[k]));
+            CHECK(hipFree(dbase[k]));
+        }
+    }
+    std::printf("schedule timing qwen4 pass rows %u (38 W4A4 MoE layers, 80 dense 2048-input calls): incumbent %.1f ms, wave_rows %.1f ms\n",
+                rows, pass_ms[0], pass_ms[1]);
+    std::printf("%s\n", fails ? "schedule timing images DIFFER" : "schedule timing images same");
+    return fails ? 1 : 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--timing") == 0) return run_timing(static_cast<unsigned>(std::strtoul(argv[2], nullptr, 10)));
+    if (argc == 3 && std::strcmp(argv[1], "--schedule-timing") == 0)
+        return run_schedule_timing(static_cast<unsigned>(std::strtoul(argv[2], nullptr, 10)));
     int fails = 0;
     fails += run_rule_case(1280, 272, 11U);  // weight rule v2: device image == host rule
     fails += run_rule_case(384, 16, 12U);

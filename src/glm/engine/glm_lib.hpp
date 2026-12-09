@@ -13,7 +13,7 @@
 
 #include <hip/hip_runtime.h>
 #include "strix/levers.hpp"
-#include <strix_trellis.h>
+#include "strix/core/trellis_sdk.hpp"
 
 #include <algorithm>
 #include <cstdio>

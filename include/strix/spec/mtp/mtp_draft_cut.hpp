@@ -14,7 +14,7 @@ namespace strix::spec {
 // Fixed-size snapshot of the verifier's cost model, uploaded once per draft
 // chain. The selector consumes it before publishing the next step's halt word.
 struct MtpDraftSchedule {
-    enum class Kind : std::uint8_t { off, min_p, survival };
+    enum class Kind : std::uint8_t { off, min_p, survival, priced_min_p };
     struct Owner {
         double cost = 0.0;
         std::uint32_t rows = 0;
@@ -90,6 +90,34 @@ struct MtpDraftSchedule {
                 if (survival_value(expected, i + 1U) > now) return true;
             }
             return depth == 1U && survival(bias, 0U, p[0], p2[0]) < explore;
+        }
+        if (kind == Kind::priced_min_p) {
+            const double paid = draft * depth;
+            double best = serial > 0.0 ? expected[depth] / (serial * expected[depth] + paid) : 0.0;
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const auto& owner = owners[i];
+                const auto admitted = owner.rows - 1U;
+                if (owner.cost > 0.0 && admitted <= depth) {
+                    const auto rate = expected[admitted] / (owner.cost + paid);
+                    if (rate > best) best = rate;
+                }
+            }
+            const auto future_acceptance = min_p_acceptance(p[depth - 1U]);
+            auto known_depth = depth;
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const auto& owner = owners[i];
+                const auto admitted = owner.rows - 1U;
+                if (admitted <= depth) continue;
+                if (admitted > horizon) break;
+                if (owner.cost <= 0.0 || owner.provisional) return true;
+                while (known_depth < admitted) {
+                    run *= future_acceptance;
+                    expected[known_depth + 1U] = expected[known_depth] + run;
+                    ++known_depth;
+                }
+                if (expected[admitted] / (owner.cost + draft * admitted) > best) return true;
+            }
+            return false;
         }
         double best = serial > 0.0 ? 1.0 / serial : 0.0;
         for (std::uint32_t i = 0; i < count; ++i) {

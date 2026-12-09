@@ -3,6 +3,7 @@
 the engine's order (tiled GDN value heads, split HC down/inject, gate|up experts, q|k indexer, [embedding | hidden]
 MTP fusion, +1 norm gains, numeric PLE shard order), the packs agree, the tokenizer merge rule, and the refusals."""
 import base64
+import hashlib
 import json
 import os
 import struct
@@ -566,6 +567,39 @@ def test_h32_iq4_nl(tmp):
         check(gt == 201 and raw == gq_quant.quant_h32_iq4_nl(f32_of(original[n])), "H32 pack expert " + n)
     check(all(gt != 201 for n, (gt, _, _) in candidate.items() if n not in experts), "H32 is routed only")
     check(all(gt != 201 for gt, _, _ in draft.values()), "draft keeps the Q8_0 pack")
+    # --repack-h32: a q4_k / q8_0 template + the bf16 file give the converter's h32 bytes for the template's PLE type
+    for tpack, ple in (("q4_k", "bf16"), ("q8_0", "iq4_nl")):
+        tmpl, want, got = (os.path.join(tmp, "rh-%s-%s.gguf" % (tpack, s)) for s in ("tmpl", "want", "got"))
+        cv.convert(hf, tmpl, tpack, ple_type=ple)
+        cv.convert(hf, want, "h32_iq4_nl", ple_type=ple)
+        rr = cv.repack_h32(bf16, tmpl, got)
+        wb = open(want, "rb").read()
+        check(open(got, "rb").read() == wb and rr["sha256"] == hashlib.sha256(wb).hexdigest(),
+              "--repack-h32 gives the converter's h32 bytes (%s template, ple %s)" % (tpack, ple))
+        check(rr["h32_experts"] == len(experts) and len(rr["manifest"]) == rr["tensors"] and
+              sum(rr["dense_verified"].values()) == rr["tensors"] - len(experts), "repack-h32 receipt counts")
+    for src, bad, why in ((bf16, packed, "H32 template"), (tmpl, tmpl, "non-BF16 expert source")):
+        try:
+            cv.repack_h32(src, bad, os.path.join(tmp, "rh-bad.gguf"))
+        except cv.Refused:
+            pass
+        else:
+            raise AssertionError("--repack-h32 must refuse a " + why)
+    # a template whose dense tensor is not the source's checkpoint is refused
+    _, tens_t = read_gguf(tmpl)
+    dense = next(n for n, (gt, _, _) in tens_t.items() if gt == 8)
+    data = bytearray(open(tmpl, "rb").read())
+    at = data.find(tens_t[dense][2])
+    data[at + 2] ^= 1
+    bent = os.path.join(tmp, "rh-bent.gguf")
+    with open(bent, "wb") as f:
+        f.write(bytes(data))
+    try:
+        cv.repack_h32(bf16, bent, os.path.join(tmp, "rh-bad.gguf"))
+    except cv.Refused:
+        pass
+    else:
+        raise AssertionError("--repack-h32 must refuse a template of another checkpoint")
     try:
         gq_quant.h32_transform(np.zeros((2, 33), dtype=np.float32))
     except ValueError:

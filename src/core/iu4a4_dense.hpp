@@ -798,30 +798,48 @@ __global__ __launch_bounds__(256) void grouped_gemm_kernel(Src src, Act a, unsig
 // Host side (stream-ordered; callers check supported() and hipGetLastError()).
 // x: rows of a.in values at x_stride floats. quantise_map2: the quantised value is F::apply(a[k], b[k]) (same stride);
 // with a second input it needs map2_supported(in).
-// The wave-row schedule is an explicit candidate for short activation rows.
-enum class QuantiseSchedule { incumbent, wave_rows };
+// Row schedule of the activation quantiser (same operations, same bits; only the waves per row differ):
+// incumbent = one 8-wave CTA per row (rows up to kCtaInputs), wave_rows = one wave per row, eight rows per CTA (rows up to
+// kWaveInputs; longer rows take the CTA form). by_width (the default of every enqueue) resolves to row_schedule(in).
+enum class QuantiseSchedule { incumbent, wave_rows, by_width };
+// Rows of at most two steps (<= 512 inputs, e.g. MoE expert h rows) run one wave per row: the CTA form leaves 6 of its 8
+// waves idle on such a row and pays an LDS barrier per row, the wave form keeps every wave busy. Wider rows keep the CTA
+// form: one wave streaming 8 steps of a 2,048-input row in series is slower than 8 waves of one step each. Measured on
+// gfx1151 (tests/hip_iu4a4_dense_tests.hip --schedule-timing 8192, images byte-identical): 65,536 x 512 incumbent
+// 1.989 ms / wave_rows 0.671 ms; 8,192 x 2,048 incumbent 0.377 ms / wave_rows 0.912 ms.
+inline constexpr unsigned kWaveRowsByWidth = 2U * 2U * rot::kBlock;  // 512 inputs = two steps
+static_assert(kWaveRowsByWidth <= detail::kWaveInputs, "by_width picks wave_rows only where the wave-row form takes the row");
+[[nodiscard]] inline QuantiseSchedule row_schedule(unsigned in) {
+    return in <= kWaveRowsByWidth ? QuantiseSchedule::wave_rows : QuantiseSchedule::incumbent;
+}
+[[nodiscard]] inline QuantiseSchedule resolve_schedule(QuantiseSchedule schedule, unsigned in) {
+    return schedule == QuantiseSchedule::by_width ? row_schedule(in) : schedule;
+}
 
 inline bool map2_supported(unsigned in) { return in <= detail::kCtaInputs; }
 template <class F = detail::Ident, bool Rows = false>
 inline void enqueue_quantise_map2(const float* x0, const float* x1, unsigned x_stride, const Act& a, hipStream_t s,
-                                  QuantiseSchedule schedule = QuantiseSchedule::incumbent) {
+                                  QuantiseSchedule schedule = QuantiseSchedule::by_width) {
+    schedule = resolve_schedule(schedule, a.in);
     if (schedule == QuantiseSchedule::wave_rows && a.in <= detail::kWaveInputs)
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::quantise_cta_kernel<F, Rows, 1U>), dim3(padded_rows(a.rows) / 8U), dim3(256), 0, s, x0, x1, x_stride, a);
     else if (a.in <= detail::kCtaInputs) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::quantise_cta_kernel<F, Rows>), dim3(padded_rows(a.rows)), dim3(256), 0, s, x0, x1, x_stride, a);
     else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, detail::quantise_kernel<Rows>, dim3((padded_rows(a.rows) + 7U) / 8U), dim3(256), 0, s, x0, x_stride, a);
 }
 inline void enqueue_quantise(const float* x, unsigned x_stride, const Act& a, hipStream_t s,
-                             QuantiseSchedule schedule = QuantiseSchedule::incumbent) {
+                             QuantiseSchedule schedule = QuantiseSchedule::by_width) {
     enqueue_quantise_map2<detail::Ident>(x, nullptr, x_stride, a, s, schedule);
 }
 // The row-major image of the grouped launch (same values as enqueue_quantise; byte sizes act_*_bytes).
-inline void enqueue_quantise_rows(const float* x, unsigned x_stride, const Act& a, hipStream_t s) {
-    enqueue_quantise_map2<detail::Ident, true>(x, nullptr, x_stride, a, s);
+inline void enqueue_quantise_rows(const float* x, unsigned x_stride, const Act& a, hipStream_t s,
+                                  QuantiseSchedule schedule = QuantiseSchedule::by_width) {
+    enqueue_quantise_map2<detail::Ident, true>(x, nullptr, x_stride, a, s, schedule);
 }
 // Same image, verdict-gated (nothing stored when *verdict != 0; the word must not change during the launch). Needs
 // map2_supported(a.in).
 inline void enqueue_quantise_rows_gated(const unsigned* verdict, const float* x, unsigned x_stride, const Act& a, hipStream_t s,
-                                  QuantiseSchedule schedule = QuantiseSchedule::incumbent) {
+                                  QuantiseSchedule schedule = QuantiseSchedule::by_width) {
+    schedule = resolve_schedule(schedule, a.in);
     if (schedule == QuantiseSchedule::wave_rows && a.in <= detail::kWaveInputs)
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (detail::quantise_cta_gated_kernel<detail::Ident, true, 1U>), dim3(padded_rows(a.rows) / 8U), dim3(256), 0,
                              s, verdict, x, nullptr, x_stride, a);

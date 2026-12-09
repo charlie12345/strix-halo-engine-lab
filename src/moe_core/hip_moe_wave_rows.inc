@@ -10,6 +10,27 @@
 // per leaf and every row's leaf keeps its own `partial[r][j] += a * w` chain, so each row's bits are the Rows = 1 bits.
 // Q4_K and Q5_K share the block layout up to the fifth bit plane: Q5_K adds bit `group` of qh[(8 * lane + j) % 32]
 // (load_k_weight's code), eight adjacent bytes per lane, packed beside the low codes.
+// Leaf schedule trait of the shared wave-rows and exact-rows kernels: ONE template parameter for every schedule knob
+// of the leaf loop, so traits compose instead of stacking positional parameters. Every field defaults to the
+// incumbent loop. stage_h32: the H32 leaves read an FP32 activation already rotated into the H32 basis by
+// wave_rows_stage_h32_input_kernel (decode input) or the slot producer (down), instead of rotating each K32 per row.
+// ahead > 0: the loads-ahead schedule (STRIX_MOE_WAVE_AHEAD): `ahead` whole 256-feature chunks issued, then applied in
+// order (same bits); admitted only for wave_ahead_kind formats with Rows == 1, no Dot2 and no stage_h32.
+// fused_activation (gate/up kernel, Q4_K, Rows == 1, no Dot2): one wave owns one output of one slot and reads the gate
+// and up tensors together (paired_weights in kquant_wave_chunk: row 1 of the pair reads the up tensor), reduces both
+// with the incumbent trees and stores routed_activation_value(gate, up) at slot offset 2 * slot * width, which the
+// down kernel reads: the same bits as the separate gate/up launch plus batched_routed_activation_kernel.
+struct WaveLeaf {
+    bool stage_h32 = false;
+    unsigned ahead = 0U;
+    bool fused_activation = false;
+    bool paired_weights = false;  // kquant_wave_chunk only: the second of two rows reads up_weights
+};
+inline constexpr WaveLeaf kWaveLeafIncumbent{};
+inline constexpr WaveLeaf kWaveLeafStageH32{true, 0U};
+inline constexpr WaveLeaf kWaveLeafFusedActivation{false, 0U, true, false};
+inline constexpr WaveLeaf kWaveLeafPairedWeights{false, 0U, false, true};
+
 // One wave per input K32 block. The same transform serves serial, striped and cohort rows.
 template <class InputView, class OutputView>
 __global__ void wave_rows_stage_h32_input_kernel(InputView input, OutputView output, std::uint32_t width,
@@ -39,9 +60,11 @@ __device__ __forceinline__ Word wave_load_packed(const std::uint8_t* source) {
     return word;
 }
 
-template <unsigned Rows, typename Block, typename Input>
+template <unsigned Rows, typename Block, WaveLeaf Leaf = kWaveLeafIncumbent, typename Input>
 __device__ __forceinline__ void kquant_wave_chunk(const Input* input, const void* weights, std::uint32_t width,
-    const std::uint64_t (&rows)[Rows], std::uint32_t chunk, std::uint32_t lane, float (&partial)[Rows][8]) {
+    const std::uint64_t (&rows)[Rows], std::uint32_t chunk, std::uint32_t lane, float (&partial)[Rows][8],
+    const void* up_weights = nullptr) {
+    static_assert(!Leaf.paired_weights || Rows == 2U);
     constexpr bool five_bit = std::is_same_v<Block, Q5KBlock>;
     const auto group = lane / 4U;  // ((8 * lane + j) % 256) / 32 for every j < 8
     float a[8];
@@ -53,7 +76,8 @@ __device__ __forceinline__ void kquant_wave_chunk(const Input* input, const void
     [[maybe_unused]] std::uint64_t high[Rows];
 #pragma unroll
     for (unsigned r = 0; r < Rows; ++r) {  // every row's factors and codes issued before the first FMA
-        const auto& block = static_cast<const Block*>(weights)[rows[r] * (width / 256U) + chunk / 256U];
+        const auto* tensor = static_cast<const Block*>(Leaf.paired_weights && r == 1U ? up_weights : weights);
+        const auto& block = tensor[rows[r] * (width / 256U) + chunk / 256U];
         scale[r] = 0; minimum[r] = 0;
         k_group_factors(block.scales, group, scale[r], minimum[r]);
         d[r] = __half2float(block.d); dmin[r] = __half2float(block.dmin);
@@ -127,8 +151,18 @@ __device__ __forceinline__ void q6k_wave_chunk(const Input* input, const void* w
     }
 }
 
+// One leaf of the wave chains: partial + a * w with ONE rounding. Written as an explicit fma because leaving the
+// contraction to the backend is per basic block: when a rotated or peeled loop puts the product and the add in
+// different blocks the leaf rounds twice (seen: IQ4_NL rows = 2, BF16 input, per-feature tail). Every contracted
+// leaf already executes this fma, so the bits are the incumbent's.
+__device__ __forceinline__ void wave_leaf_fma(float& partial, float a, float w) { partial = __builtin_fmaf(a, w, partial); }
+
 // For the rotated basis a wave consumes one complete IQ4_NL block at a time.
 // With the staged H32 trait, the FP32 operands already hold the same lane transform.
+// A whole 256-feature chunk (eight K32 blocks) issues every activation, code word and scale of all rows before the
+// first FMA and looks the code up in the register codebook (strix::iq4_nl::codebook_value, the same int8 as the
+// memory table), so the chunk waits on memory once instead of twice per block; a tail chunk keeps the per-block
+// loop. Each leaf is the same `partial[r][j] += a * (d * value)` with the same operands, so the bits do not change.
 // The unrotated form keeps the virtual-256 leaf mapping and decodes four bytes
 // from its lane's half of a 32-feature block.
 template <bool Rotated, bool StageH32, unsigned Rows, typename Input>
@@ -137,6 +171,36 @@ __device__ __forceinline__ void iq4nl_wave_chunk(const Input* input, const void*
     static_assert(!StageH32 || (Rotated && std::is_same_v<Input, float>));
     const auto* blocks = static_cast<const IQ4NLBlock*>(weights);
     if constexpr (Rotated) {
+        const auto within = lane % 16U;
+        const auto shift = 8U * (within % 4U) + (lane >= 16U ? 4U : 0U);
+        if (chunk + 256U <= width) {
+            float a[8];
+#pragma unroll
+            for (unsigned j = 0; j < 8U; ++j) {
+                a[j] = load_activation(&input[chunk + 32U * j + lane]);
+                if constexpr (!StageH32) a[j] = moe_core::h32::lane_value(a[j], lane);
+            }
+            std::uint32_t packed[Rows][8];
+            __half scale[Rows][8];
+#pragma unroll
+            for (unsigned r = 0; r < Rows; ++r) {
+                const auto* row = blocks + rows[r] * (width / 32U) + chunk / 32U;
+#pragma unroll
+                for (unsigned j = 0; j < 8U; ++j) {
+                    packed[r][j] = wave_load_packed<std::uint32_t, 2U>(row[j].qs + (within & ~3U));
+                    scale[r][j] = row[j].d;
+                }
+            }
+#pragma unroll
+            for (unsigned r = 0; r < Rows; ++r) {
+#pragma unroll
+                for (unsigned j = 0; j < 8U; ++j) {
+                    const auto value = strix::iq4_nl::codebook_value((packed[r][j] >> shift) & 15U);
+                    wave_leaf_fma(partial[r][j], a[j], __half2float(scale[r][j]) * static_cast<float>(value));
+                }
+            }
+            return;
+        }
 #pragma unroll
         for (unsigned j = 0; j < 8U; ++j) {
             const auto first = chunk + 32U * j;
@@ -146,10 +210,9 @@ __device__ __forceinline__ void iq4nl_wave_chunk(const Input* input, const void*
 #pragma unroll
             for (unsigned r = 0; r < Rows; ++r) {
                 const auto& block = blocks[rows[r] * (width / 32U) + first / 32U];
-                const auto within = lane % 16U;
                 const auto packed = wave_load_packed<std::uint32_t, 2U>(block.qs + (within & ~3U));
-                const auto code = (packed >> (8U * (within % 4U) + (lane >= 16U ? 4U : 0U))) & 15U;
-                partial[r][j] += a * (__half2float(block.d) * static_cast<float>(hip_ggml::kvalues_iq4nl[code]));
+                const auto value = strix::iq4_nl::codebook_value((packed >> shift) & 15U);
+                wave_leaf_fma(partial[r][j], a, __half2float(block.d) * static_cast<float>(value));
             }
         }
     } else {
@@ -165,8 +228,8 @@ __device__ __forceinline__ void iq4nl_wave_chunk(const Input* input, const void*
             for (unsigned j = 0; j < 8U; ++j) {
                 const auto packed = j < 4U ? low : high;
                 const auto code = (packed >> (8U * (j % 4U) + (within >= 16U ? 4U : 0U))) & 15U;
-                partial[r][j] += load_activation(&input[first + j]) *
-                    (scale * static_cast<float>(hip_ggml::kvalues_iq4nl[code]));
+                wave_leaf_fma(partial[r][j], load_activation(&input[first + j]),
+                    scale * static_cast<float>(strix::iq4_nl::codebook_value(code)));
             }
         }
     }
@@ -316,7 +379,7 @@ __device__ __forceinline__ float wave_bf16_dot(const Input* input, const void* w
     return partial;
 }
 
-// Loads-ahead trait of the wave-rows kernels (Ahead > 0; STRIX_MOE_WAVE_AHEAD=1; unset keeps the chunk loop).
+// Loads-ahead trait of the wave-rows kernels (WaveLeaf::ahead > 0; STRIX_MOE_WAVE_AHEAD=1; unset keeps the chunk loop).
 // The chunk loop keeps one 256-feature chunk of a row in flight per wave and waits one DRAM round trip per chunk (a
 // Q4_K gate/up row of 2048 features: 8 round trips; a Q5_1 down row: 2 per slot x top_k slots), which held the Qwen4
 // decode experts at 119-147 GB/s of 228. Here a wave first issues the raw words of Ahead chunks (codes, scale bytes,
@@ -419,7 +482,7 @@ __device__ __forceinline__ void wave_reduce_expert(float (&partial)[8], unsigned
     } else virtual256_tree(partial, lane);
 }
 
-template <unsigned Rows, typename Input, WeightKind Kind, bool Dot2 = false, bool StageH32 = false, unsigned Ahead = 0U>
+template <unsigned Rows, typename Input, WeightKind Kind, bool Dot2 = false, WaveLeaf Leaf = kWaveLeafIncumbent>
 __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
     const Input* input, const std::uint32_t* route_indices,
     const void* gate, const void* up, std::uint32_t input_width, std::uint32_t output_width,
@@ -428,9 +491,25 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
     const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U;
     const auto out = (static_cast<std::uint32_t>(blockIdx.x) * 8U + static_cast<std::uint32_t>(threadIdx.x) / 32U) * Rows;
     if (out >= output_width) return;  // wave-uniform: complete waves leave together
-    const auto slot = static_cast<std::uint32_t>(blockIdx.y) / 2U, role = static_cast<std::uint32_t>(blockIdx.y) % 2U;
+    const auto y = static_cast<std::uint32_t>(blockIdx.y);
+    const auto slot = Leaf.fused_activation ? y : y / 2U, role = y % 2U;
     const auto expert = route_indices[slot];
     if (expert >= expert_count) return;
+    if constexpr (Leaf.fused_activation) {
+        static_assert(Rows == 1U && Kind == WeightKind::q4_k && !Dot2 && !Leaf.stage_h32 && Leaf.ahead == 0U);
+        // One wave, one output, two tensors. Both operands use the original leaf and reduction order.
+        // Down reads only the first half of each slot, so the up projection stays in registers.
+        const std::uint64_t row = static_cast<std::uint64_t>(expert) * output_width + out;
+        const std::uint64_t pair[2] = {row, row};
+        float partial[2][8] = {};
+        for (std::uint32_t chunk = 0; chunk < input_width; chunk += 256U)
+            kquant_wave_chunk<2U, Q4KBlock, kWaveLeafPairedWeights>(input, gate, input_width, pair, chunk, lane, partial, up);
+        wave_reduce_expert<Kind>(partial[0], lane);
+        wave_reduce_expert<Kind>(partial[1], lane);
+        if (lane == 0U)
+            slots[2ULL * slot * output_width + out] = routed_activation_value(partial[0][0], partial[1][0]);
+        return;
+    }
     const void* weights = role == 0U ? gate : up;
     std::uint64_t rows[Rows];
 #pragma unroll
@@ -442,19 +521,19 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
         if (lane == 0U) slots[static_cast<std::uint64_t>(blockIdx.y) * output_width + out] = dot;
         return;
     }
-    if constexpr (Ahead > 0U) {
-        // Loads-ahead trait (launch admits input_width % 256 == 0): Ahead chunks issued, then applied in order.
-        static_assert(Rows == 1U && !Dot2 && !StageH32 && wave_ahead_kind<Kind>);
+    if constexpr (Leaf.ahead > 0U) {
+        // Loads-ahead trait (launch admits input_width % 256 == 0): Leaf.ahead chunks issued, then applied in order.
+        static_assert(Rows == 1U && !Dot2 && !Leaf.stage_h32 && wave_ahead_kind<Kind>);
         const auto chunks = input_width / 256U;
         float partial[8] = {};
-        for (std::uint32_t base = 0; base < chunks; base += Ahead) {
-            WaveRawChunk<Kind, Input> raw[Ahead];
+        for (std::uint32_t base = 0; base < chunks; base += Leaf.ahead) {
+            WaveRawChunk<Kind, Input> raw[Leaf.ahead];
 #pragma unroll
-            for (unsigned i = 0; i < Ahead; ++i)
+            for (unsigned i = 0; i < Leaf.ahead; ++i)
                 wave_raw_load<Kind>(input, weights, input_width, rows[0], 256U * min(base + i, chunks - 1U), lane, raw[i]);
             __builtin_amdgcn_sched_barrier(0);  // every load of the group before the first FMA
 #pragma unroll
-            for (unsigned i = 0; i < Ahead; ++i)
+            for (unsigned i = 0; i < Leaf.ahead; ++i)
                 if (base + i < chunks) wave_raw_apply<Kind>(raw[i], lane, partial);
         }
         wave_reduce_expert<Kind>(partial, lane);
@@ -463,7 +542,7 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
     }
     float partial[Rows][8] = {};
     for (std::uint32_t chunk = 0; chunk < input_width; chunk += 256U) {
-        if (wave_block_chunk<Kind, StageH32>(input, weights, input_width, rows, chunk, lane, partial)) continue;
+        if (wave_block_chunk<Kind, Leaf.stage_h32>(input, weights, input_width, rows, chunk, lane, partial)) continue;
 #pragma unroll
         for (unsigned j = 0; j < 8U; ++j) {
             const auto feature = wave_feature<Kind>(chunk, lane, j);
@@ -471,7 +550,7 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
                 const float a = load_expert_activation<Kind>(input, feature);
 #pragma unroll
                 for (unsigned r = 0; r < Rows; ++r)
-                    partial[r][j] += a * load_weight<Kind>(weights, input_width, rows[r], feature);
+                    wave_leaf_fma(partial[r][j], a, load_weight<Kind>(weights, input_width, rows[r], feature));
             }
         }
     }
@@ -487,7 +566,7 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
 // launch order. The incumbent chain o = o + dot_s * w_s from the cleared (+0) FP32 accumulation is kept in a register
 // (current starts at +0.0F) with the same leaves, tree and epilogue expression; one store at the end.
 // Rows = 2 (STRIX_QWEN_MOE_WAVE_PAIR): two output rows per wave, one chain each, slots in the same order.
-template <unsigned Rows, WeightKind Kind, bool Dot2 = false, bool StageH32 = false, unsigned Ahead = 0U>
+template <unsigned Rows, WeightKind Kind, bool Dot2 = false, WaveLeaf Leaf = kWaveLeafIncumbent>
 __global__ __launch_bounds__(256) void wave_rows_down_accumulate_kernel(
     const float* slots, const std::uint32_t* route_indices, const float* route_weights,
     std::uint32_t top_k, const void* weights, std::uint32_t intermediate_size, std::uint32_t hidden_size,
@@ -496,20 +575,20 @@ __global__ __launch_bounds__(256) void wave_rows_down_accumulate_kernel(
     const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U;
     const auto out = (static_cast<std::uint32_t>(blockIdx.x) * 8U + static_cast<std::uint32_t>(threadIdx.x) / 32U) * Rows;
     if (out >= hidden_size) return;
-    if constexpr (Ahead > 0U) {
+    if constexpr (Leaf.ahead > 0U) {
         // Loads-ahead trait (launch admits intermediate_size % 256 == 0): the (slot, chunk) payloads in launch order,
-        // Ahead at a time; per slot the incumbent's cleared partial, leaves, tree and `current + dot * weight`.
-        static_assert(Rows == 1U && !Dot2 && !StageH32 && wave_ahead_kind<Kind>);
+        // Leaf.ahead at a time; per slot the incumbent's cleared partial, leaves, tree and `current + dot * weight`.
+        static_assert(Rows == 1U && !Dot2 && !Leaf.stage_h32 && wave_ahead_kind<Kind>);
         for (std::uint32_t slot = 0; slot < top_k; ++slot)
             if (route_indices[slot] >= expert_count) return;  // the incumbent stops at the first invalid slot, unstored
         const auto chunks = intermediate_size / 256U, total = top_k * chunks;
         float current = 0.0F;
         float partial[8] = {};
-        for (std::uint32_t base = 0; base < total; base += Ahead) {
-            WaveRawChunk<Kind, float> raw[Ahead];
-            float weight[Ahead];
+        for (std::uint32_t base = 0; base < total; base += Leaf.ahead) {
+            WaveRawChunk<Kind, float> raw[Leaf.ahead];
+            float weight[Leaf.ahead];
 #pragma unroll
-            for (unsigned i = 0; i < Ahead; ++i) {
+            for (unsigned i = 0; i < Leaf.ahead; ++i) {
                 const auto t = min(base + i, total - 1U), slot = t / chunks;
                 weight[i] = route_weights[slot];
                 const auto row = static_cast<std::uint64_t>(route_indices[slot]) * hidden_size + out;
@@ -518,7 +597,7 @@ __global__ __launch_bounds__(256) void wave_rows_down_accumulate_kernel(
             }
             __builtin_amdgcn_sched_barrier(0);  // every load of the group before the first FMA
 #pragma unroll
-            for (unsigned i = 0; i < Ahead; ++i) {
+            for (unsigned i = 0; i < Leaf.ahead; ++i) {
                 const auto t = base + i;
                 if (t >= total) break;
                 const auto chunk = t % chunks;
@@ -555,7 +634,7 @@ __global__ __launch_bounds__(256) void wave_rows_down_accumulate_kernel(
         }
         float partial[Rows][8] = {};
         for (std::uint32_t chunk = 0; chunk < intermediate_size; chunk += 256U) {
-            if (wave_block_chunk<Kind, StageH32>(intermediate, weights, intermediate_size, rows, chunk, lane, partial)) continue;
+            if (wave_block_chunk<Kind, Leaf.stage_h32>(intermediate, weights, intermediate_size, rows, chunk, lane, partial)) continue;
 #pragma unroll
             for (unsigned j = 0; j < 8U; ++j) {
                 const auto feature = wave_feature<Kind>(chunk, lane, j);
@@ -563,7 +642,7 @@ __global__ __launch_bounds__(256) void wave_rows_down_accumulate_kernel(
                     const float a = load_expert_activation<Kind>(intermediate, feature);
 #pragma unroll
                     for (unsigned r = 0; r < Rows; ++r)
-                        partial[r][j] += a * load_weight<Kind>(weights, intermediate_size, rows[r], feature);
+                        wave_leaf_fma(partial[r][j], a, load_weight<Kind>(weights, intermediate_size, rows[r], feature));
                 }
             }
         }

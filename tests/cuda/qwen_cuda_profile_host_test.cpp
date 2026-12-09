@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -766,6 +767,44 @@ void drafter_opt_out() {
     }
 }
 
+void qwen4_drafter_required() {
+    const auto dir = fs::temp_directory_path() /
+        ("strix-cuda-qwen4-draft-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(dir);
+    struct Cleanup { fs::path path; ~Cleanup() { std::error_code ec; fs::remove_all(path, ec); } } cleanup{dir};
+    const auto model = dir / "model.gguf";
+    {
+        std::ofstream out(model, std::ios::binary);
+        const auto number = [&](std::uint64_t value, unsigned bytes) {
+            for (unsigned i = 0; i < bytes; ++i) out.put(static_cast<char>((value >> (8U * i)) & 0xffU));
+        };
+        const auto str = [&](std::string_view value) { number(value.size(), 8); out << value; };
+        out << "GGUF"; number(3, 4); number(0, 8); number(3, 8);
+        str("general.architecture"); number(8, 4); str("qwen4exp");
+        str("qwen4exp.block_count"); number(4, 4); number(40, 4);
+        str("qwen4exp.embedding_length"); number(4, 4); number(2048, 4);
+        while (static_cast<std::streamoff>(out.tellp()) % 32 != 0) out.put('\0');
+    }
+    const auto refuses_draft = [&](const qo::Request& r, qo::Entry entry) {
+        try { (void)qo::resolve(r, entry); }
+        catch (const strix::session::Qwen4DrafterRefusal& error) {
+            return std::string_view(error.what()).find("drafter=qwen4-1207") != std::string_view::npos;
+        }
+        return false;
+    };
+    for (const auto* tier : {"exact", "fast", "turbo"}) {
+        // Use the incumbent expert arithmetic that admits automatic CUDA MTP.
+        const Env env{{"STRIX_QRTX_EXPERT_FAST", "0"}, {"STRIX_QRTX_EXPERT_TURBO", "0"},
+                      {"STRIX_QPF2K_MOE_ROUTE_BF16", "0"}};
+        auto r = parse({"--model", model.string(), "--tables", "t", "--rope-table", "r.bin", "--profile", tier}, env);
+        check(refuses_draft(r, qo::Entry::serve), "CUDA Qwen4 names the missing 1207 sidecar");
+        r.engine.mtp_sidecar_gguf = (dir / "other.gguf").string();
+        check(refuses_draft(r, qo::Entry::cli), "a typed CUDA Qwen4 sidecar must match the 1207 pin");
+        r.no_mtp = true;
+        check(qo::resolve(r, qo::Entry::serve).config.mtp_sidecar_gguf.empty(), "CUDA Qwen4 target-only opt-out");
+    }
+}
+
 void fp32_residual_binding() {
     const Env on{{"STRIX_QWEN_DECODE_F32_RESIDUAL", "1"}};
     const Env off{{"STRIX_QWEN_DECODE_F32_RESIDUAL", "0"}};
@@ -833,6 +872,7 @@ int main(int argc, char** argv) {
     }
     fp32_residual_binding();
     drafter_opt_out();
+    qwen4_drafter_required();
     try {
         const Args expert={"--expert-arithmetic","gsq-iq3s-a8-dot4-cuda-v1"};
         same_request("explicit GSQ arithmetic",expert);

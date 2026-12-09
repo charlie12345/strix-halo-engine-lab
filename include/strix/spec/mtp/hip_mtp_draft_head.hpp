@@ -1,5 +1,6 @@
 #pragma once
 #include "strix/spec/mtp/mtp_draft_cut.hpp"
+#include "strix/spec/mtp/mtp_draft_projections.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -17,8 +18,15 @@ namespace strix {
 // the full selector's finite first-max order (ties pick the lowest token id).
 // Full mode keeps the original head and identity ids (acceptance A/B baseline).
 // Source formats: the model's head as Q8_0 rows (gathered as stored), or as BF16 rows (gathered through the ggml
-// Q8_0 rule, strix/q8_0_rule.hpp: a draft-only Q8_0 copy of a BF16 head; base_tokens = every id gives the whole head).
-enum class HipMtpDraftHeadSource : std::uint8_t {q8_0,bf16};
+// Q8_0 rule, strix/q8_0_rule.hpp: a draft-only Q8_0 copy of a BF16 head; base_tokens = every id gives the whole head),
+// or as GGUF K-quant / IQ4_NL rows (ggml: each element decoded by the shared hip_ggml::element decoder, then the same
+// Q8_0 rule; a draft-only copy of a K-quant target head, so the target's tokens never depend on it).
+enum class HipMtpDraftHeadSource : std::uint8_t {q8_0,bf16,ggml};
+// GGUF types the ggml source gathers (Q4_K, Q5_K, Q6_K, IQ4_NL).
+[[nodiscard]] constexpr bool hip_mtp_draft_head_ggml_type(std::uint32_t type) noexcept {
+    return type==12U || type==13U || type==14U || type==20U;
+}
+enum class HipMtpDraftHeadIu4 : std::uint8_t {off,split,fused};
 struct HipMtpDraftHeadConfig {
     std::uint32_t hidden_size=0,vocab_size=0,max_depth=0;
     bool full=true;
@@ -30,14 +38,20 @@ struct HipMtpDraftHeadConfig {
     // Also reduce the runner-up logit and publish its softmax probability (window controller
     // features and diagnostics); the selected token and its probability are unchanged.
     bool runner_up=false;
-    // Last member: aggregate initialisers that stop before it keep the Q8_0 source.
     HipMtpDraftHeadSource source=HipMtpDraftHeadSource::q8_0; // full mode needs q8_0 (it reads the head itself)
+    std::uint32_t source_type=0; // ggml source only: the head's GGUF type (hip_mtp_draft_head_ggml_type)
+    // Gather the target's already-loaded Q4G64 rows using the same token IDs.
+    HipMtpDraftHeadIu4 iu4=HipMtpDraftHeadIu4::off;
+    // Storage of the drafter's 11 projections (strix/spec/mtp/mtp_draft_projections.hpp), resolved by the binding
+    // from the drafter's target data and STRIX_MTP_DRAFT_Q4_ALL; proposals only.
+    spec::MtpDraftProjections projections=spec::mtp_draft_projections_incumbent;
 };
 // Draft batch admission of two heads' forms (HipMtpDraftHead::shared_rows): compact heads only, both Q4 copies or
 // both Q8_0 rows gathered from a Q8_0 head (a static prefix vocabulary keeps Q8_0 rows: Qwen4), same source, width
 // and runner-up mode. The batch then runs that form's one-token arithmetic per member (same bits).
 [[nodiscard]] inline bool hip_mtp_draft_head_batch_forms(const HipMtpDraftHeadConfig& a,const HipMtpDraftHeadConfig& b) noexcept {
-    return !a.full && !b.full && a.q4==b.q4 && a.source==b.source && (a.q4 || a.source==HipMtpDraftHeadSource::q8_0) &&
+    return !a.full && !b.full && a.iu4==HipMtpDraftHeadIu4::off && b.iu4==HipMtpDraftHeadIu4::off &&
+        a.q4==b.q4 && a.source==b.source && a.source_type==b.source_type && (a.q4 || a.source==HipMtpDraftHeadSource::q8_0) &&
         a.hidden_size==b.hidden_size && a.runner_up==b.runner_up;
 }
 struct HipMtpDraftHeadStats {

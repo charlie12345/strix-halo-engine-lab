@@ -815,11 +815,11 @@ void run_rows_case(std::uint32_t rows, std::uint32_t width, std::uint32_t vocab,
                 "multi-row LM head preserves each row's destination tail");
         }
     }
-    if (width % 256U == 0U && rows * width * 2U <= 48U * 1024U) run_lean_rows(f, reference);
+    if (rows <= 8U && width % 256U == 0U && rows * width * 2U <= 48U * 1024U) run_lean_rows(f, reference);  // lean greedy: windows only
 }
 
 void rows_q4_identity() {
-    constexpr std::uint32_t width = 2560U, vocab = 521U, rows = 8U;
+    constexpr std::uint32_t width = 2560U, vocab = 521U, rows = 17U;
     RowsHead f(rows, width, vocab);
     auto q8 = make_weights(vocab, width);
     constexpr std::size_t row_bytes = (width / 128U) * 68U;
@@ -858,9 +858,41 @@ void rows_q4_identity() {
     const auto before = decode_head_launches.load();
     f.poison(); f.serial(launcher);
     expect(f.read() == reference, "Q4 head matches the Q8 serial reduction for the same weight values");
+    const auto before_cohort = decode_head_launches.load();
+    expect(before_cohort > before, "Q4 head serial fixture exercised the compact operand");
     f.poison(); f.window(f.contexts);
     expect(f.read() == reference, "Q4 head verify matches every serial row and preserves output canaries");
-    expect(decode_head_launches.load() > before, "Q4 head fixture exercised the compact operand");
+    expect(decode_head_launches.load() == before_cohort + 3U, "all three cohort pieces must use Q4");
+
+    auto contexts = std::span(f.contexts);
+    constexpr std::uint32_t window = 8U;
+    const auto partial_bytes = strix::hip_greedy_rows_scratch_bytes(window, vocab);
+    void* partials = nullptr;
+    check(hipMalloc(&partials, 2U * partial_bytes), "allocate Q4 cohort partials");
+    strix::HipGreedyRowsReply* replies = nullptr;
+    check(hipHostMalloc(reinterpret_cast<void**>(&replies), 2U * window * sizeof(*replies),
+        hipHostMallocMapped | hipHostMallocCoherent), "allocate Q4 cohort replies");
+    const std::array segments{
+        strix::HipLmHeadGreedyRows{contexts.first(window), buffer_view(
+            reinterpret_cast<std::uintptr_t>(partials), partial_bytes), replies},
+        strix::HipLmHeadGreedyRows{contexts.subspan(window, window), buffer_view(
+            reinterpret_cast<std::uintptr_t>(partials) + partial_bytes, partial_bytes), replies + window}
+    };
+    f.poison();
+    const auto before_greedy = decode_head_launches.load();
+    f.scoped([&] { strix::lm_head_rows_with_greedy(contexts.first(2U * window), f.config, segments); });
+    const auto greedy_rows = f.read();
+    expect(decode_head_launches.load() == before_greedy + 2U, "both greedy cohort pieces must use Q4");
+    for (std::size_t r = 0; r < 2U * window; ++r) {
+        expect(greedy_rows[r] == reference[r], "Q4 greedy cohort logits preserve serial bits and canaries");
+        std::vector<float> logits(vocab);
+        std::memcpy(logits.data(), reference[r].data(), vocab * sizeof(float));
+        const auto expected = greedy_oracle(logits);
+        expect(replies[r].token == expected.token && replies[r].status == expected.status,
+            "Q4 cohort greedy reply matches the serial oracle");
+    }
+    check(hipHostFree(replies), "free Q4 cohort replies");
+    check(hipFree(partials), "free Q4 cohort partials");
     unregister_tensor(f.weights, base);
 }
 
@@ -1036,6 +1068,30 @@ void bench_rows() {
     check(hipFree(partials), "free bench partials");
 }
 
+// Qwen4 C8 cohort head piece: 16 rows of a real-shape 248320 x 2048 Q8_0 head (synthetic values), bit-exact check
+// against R1 plus timing. The form follows the process levers (STRIX_LM_HEAD_COHORT_WINDOW_PIECES=0 = incumbent
+// unstaged body, STRIX_LM_HEAD_COHORT_LEAN=1 = two 8-row lean pieces).
+void bench_cohort_rows() {
+    constexpr std::uint32_t width = 2048U, vocab = 248320U, rows = 16U;
+    RowsHead f(rows, width, vocab);
+    f.upload_weights(make_weights(vocab, width));
+    for (std::uint32_t r = 0; r < rows; ++r) f.upload_input(r, rows_input(r, width, 0U));
+    const auto launcher = strix::make_hip_lm_head_launcher(f.id, &f.config);
+    f.poison(); f.serial(launcher);
+    const auto reference = f.read();
+    f.poison(); f.window(f.contexts);
+    const auto candidate = f.read();
+    bool same = true;
+    for (std::uint32_t r = 0; r < rows; ++r)
+        same = same && std::equal(reference[r].begin(), reference[r].begin() + vocab, candidate[r].begin());
+    expect(same, "real-shape cohort LM head piece equals every R1 logit word");
+    const auto one = median_ms(f.stream, [&] { f.scoped([&] { launcher.function(f.contexts[0], launcher.user_data); }); });
+    const auto multi = median_ms(f.stream, [&] { f.window(f.contexts); });
+    std::cout << "LM_HEAD_COHORT_BENCH shape=" << vocab << "x" << width << " T=" << rows << " r1_one_ms=" << one
+              << " rows_ms=" << multi << " rows_over_one=" << multi / one << " r1_identity=" << (same ? "PASS" : "FAIL")
+              << '\n';
+}
+
 void test_reordering_negative_control() {
     std::array<float, 256> leaves{};
     leaves[0] = 1e20F; leaves[4] = -1e20F; leaves[128] = 3.14F;
@@ -1098,6 +1154,12 @@ int main() try {
             run_rows_case(rows, 288U, 7U, pattern, rows % 2U == 0U);
         }
     for (const auto width : {32U, 256U, 640U, 10240U}) run_rows_case(8U, width, 19U, 1U);
+    // Cohort pieces (9..16 rows, and two pieces): staged where the copy fits, staged lean window pieces where it does not
+    // (strix/lm_head_rows_form.hpp), unstaged for widths the lean body does not take; every logit equals R1.
+    for (const auto rows : {9U, 10U, 13U, 16U, 24U})
+        for (const auto pattern : {0U, 1U}) run_rows_case(rows, 2560U, 4099U, pattern);
+    for (const auto rows : {12U, 13U, 16U}) run_rows_case(rows, 2048U, 523U, 1U);
+    run_rows_case(16U, 288U, 7U, 0U);
     run_rows_case(3U, 2560U, 1U, 0U);
     rows_q4_identity();
     rows_rejections();
@@ -1107,6 +1169,7 @@ int main() try {
     }
     greedy_rows_case(8U, 1U);
     if (const auto* bench = ::strix::levers::raw("STRIX_LM_HEAD_ROWS_BENCH"); bench && *bench == '1') bench_rows();
+    if (const auto* bench = ::strix::levers::raw("STRIX_LM_HEAD_COHORT_BENCH"); bench && *bench == '1') bench_cohort_rows();
     if (failures == 0) {
         std::cout
             << "HIP LM-head launcher tests passed\n";

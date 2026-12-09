@@ -1,4 +1,5 @@
 #include "engine_impl.hpp"
+#include "minimax/engine/mm_profile_table.hpp"
 #include "strix/levers.hpp"
 
 namespace strix::minimax::engine {
@@ -503,6 +504,7 @@ void Engine::Impl::setup_fast_i4() {
                 i4_scope == fast_i4::Scope::all ? "all" : "gate_up", jit_prefetch ? 1U : 0U,
                 kLayers - kFirstMoe - iu4_layers.count(), i4_min_rows,
                 static_cast<std::size_t>(opt.capacity), static_cast<std::size_t>(opt.slots));
+    std::printf("mm rank %u: %s\n", opt.rank, strix::lowprec::iu4::describe(defaults::kIu4ModelFormat).c_str());
     std::fflush(stdout);
 }
 
@@ -1059,6 +1061,9 @@ std::pair<std::uint32_t, std::uint32_t> Engine::vocab_range() const {
     return {impl_->opt.rank == 0 ? 0U : static_cast<std::uint32_t>(kVocabPad), static_cast<std::uint32_t>(impl_->vn)};
 }
 const float* Engine::head_logits(const float* rows, std::size_t n) { return impl_->head_logits(rows, n); }
+void Engine::head_logits_blocks(const float* rows, std::size_t n, std::size_t block_rows, float* out) {
+    impl_->head_logits_blocks(rows, n, block_rows, out);
+}
 std::array<std::uint32_t, 2> Engine::peer2(std::uint32_t a, std::uint32_t b) { return impl_->peer2(a, b); }
 void Engine::attach_draft_exl3(const std::string& dir, dspark::DeviceDrafter& drafter) { impl_->attach_draft_exl3(dir, drafter); }
 void Engine::attach_draft_head(const std::string& dir) { impl_->attach_draft_head(dir); }

@@ -7,71 +7,103 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
     const QualifiedMtpDraftPlan& qualified,const ActivatedMtpDraftPlan& activated,
     const ExecutionRuntimeResources& resources,DirectLaunchDispatcher& dispatcher,std::byte* held,std::string& receipt) {
     const auto geometry=qwen_pp::PairGeometry::of(model.hidden_layers,model.hidden_size,model.hc_count);
-    if(!qwen_pp::decode_enabled() || !tiled.rows || tokens.empty() ||
-       session.next_position || runtime.next_source_position() ||
-       tiled.cache || tiled.rtx_import || !resources.session_state_layout || !resources.session_state_memory ||
-       !resources.model_weights || !tiled.block_owner ||
-       tiled.block_owner->output_policy()==KnownWindowOutputPolicy::state_only)
-        throw std::invalid_argument("pair handoff MTP requires fresh tiled prefill without prefix/session restore");
-    const char* tiled_start=::strix::levers::raw("STRIX_MTP_TILED_START");
-    if(tiled_start && tiled_start[0]=='0') throw std::invalid_argument("pair handoff MTP requires tiled start");
     const unsigned rank=::strix::levers::raw("STRIX_QWEN_PF_PIPE_RANK")[0]=='0'?0U:1U;
+    const auto all_tokens=tokens;
+    const auto cut_text=cut.text();
     // A half-layer cut leaves the attention state of the cut layer with stage A.
     const auto state_begin=cut.state_begin();
-    // Respect the ordinary MTP owner's tail ladder, rather than inventing a
-    // partial-T numerical route for rows that single-node MTP runs serially.
-    auto route_plan=tiled.numerical_plan;
-    route_plan.rows=tiled.rows;
-    route_plan.schedule=qwen_bridge_plan_schedule(::strix::qpf2k::raw("STRIX_QPF2K_SCHED"));
-    route_plan.suppressed=qpf2k::suppressed(qpf2k::Item::sched,tiled.blocks->gsq_model());
-    route_plan.tiled_start=true;
-    route_plan.ladder=tiled.ladder_tail_rows;
-    const auto route_policy=[](KnownWindowOutputPolicy policy) {
-        return policy==KnownWindowOutputPolicy::state_only?QwenPlanOutput::state_only:
-            policy==KnownWindowOutputPolicy::all_rows?QwenPlanOutput::all_rows:QwenPlanOutput::terminal;
-    };
-    route_plan.block.rows=tiled.rows;
-    route_plan.block.policy=route_policy(tiled.blocks->output_policy());
-    for(std::size_t index=0;index<tiled.tails.size();++index) {
-        route_plan.tails.at(index).rows=tiled.tails[index].rows;
-        route_plan.tails.at(index).policy=route_policy(tiled.tails[index].backend->output_policy());
-    }
-    QwenPlanCursor route_cursor;
-    std::uint64_t legal_rows=0U;
-    bool serial_suffix = false;
-    while(const auto unit=qwen_prompt_next(route_plan,route_cursor,legal_rows,tokens.size())) {
-        if(unit->kind==QwenPlanKind::serial || unit->kind==QwenPlanKind::window) {
-            serial_suffix = unit->kind == QwenPlanKind::serial;
-            break;
+    pair::PrefillFramePlan frames;
+    // This rank's final pipelined prefix (0: solo) or its refusal. Every check that can refuse runs here, before the
+    // final bilateral vote below, so no rank exits, throws or goes solo while its peer waits on the link.
+    const auto resolve=[&]()->std::uint64_t {
+        if(!qwen_pp::decode_enabled() || !tiled.rows || tokens.empty() ||
+           session.next_position || runtime.next_source_position() ||
+           tiled.cache || tiled.rtx_import || !resources.session_state_layout || !resources.session_state_memory ||
+           !resources.model_weights || !tiled.block_owner ||
+           tiled.block_owner->output_policy()==KnownWindowOutputPolicy::state_only)
+            throw std::invalid_argument("pair handoff MTP requires fresh tiled prefill without prefix/session restore");
+        const char* tiled_start=::strix::levers::raw("STRIX_MTP_TILED_START");
+        if(tiled_start && tiled_start[0]=='0') throw std::invalid_argument("pair handoff MTP requires tiled start");
+        // Respect the ordinary MTP owner's tail ladder, rather than inventing a
+        // partial-T numerical route for rows that single-node MTP runs serially.
+        auto route_plan=tiled.numerical_plan;
+        route_plan.rows=tiled.rows;
+        route_plan.schedule=qwen_bridge_plan_schedule(::strix::qpf2k::raw("STRIX_QPF2K_SCHED"));
+        route_plan.suppressed=qpf2k::suppressed(qpf2k::Item::sched,tiled.blocks->gsq_model());
+        route_plan.tiled_start=true;
+        route_plan.ladder=tiled.ladder_tail_rows;
+        const auto route_policy=[](KnownWindowOutputPolicy policy) {
+            return policy==KnownWindowOutputPolicy::state_only?QwenPlanOutput::state_only:
+                policy==KnownWindowOutputPolicy::all_rows?QwenPlanOutput::all_rows:QwenPlanOutput::terminal;
+        };
+        route_plan.block.rows=tiled.rows;
+        route_plan.block.policy=route_policy(tiled.blocks->output_policy());
+        for(std::size_t index=0;index<tiled.tails.size();++index) {
+            route_plan.tails.at(index).rows=tiled.tails[index].rows;
+            route_plan.tails.at(index).policy=route_policy(tiled.tails[index].backend->output_policy());
         }
-        legal_rows=unit->end;
-    }
-    // The CLI pair block resolved the route once (resolve_pair_route: length policy, cost file, single tiles);
-    // the hand-off runs that route, cut back to the rows the tiled plan carries.
-    const auto route=qwen_pp::handoff_route(resolved,legal_rows,tiled.rows);
-    const auto all_tokens=tokens;
-    if(native_tail && resolved.prefix != 0U &&
-       (route.prefix != resolved.prefix || (resolved.prefix != tokens.size() && !serial_suffix)))
-        throw std::invalid_argument("native pair tail does not match the solo tiled-to-serial boundary");
-    if(fixed_tiles && route.prefix!=tokens.size() && !native_tail)
-        throw std::invalid_argument("forced pair MTP prefill requires the whole prompt on native tiles");
-    if(!route.prefix) {
+        QwenPlanCursor route_cursor;
+        std::uint64_t legal_rows=0U;
+        bool serial_suffix = false;
+        while(const auto unit=qwen_prompt_next(route_plan,route_cursor,legal_rows,tokens.size())) {
+            if(unit->kind==QwenPlanKind::serial || unit->kind==QwenPlanKind::window) {
+                serial_suffix = unit->kind == QwenPlanKind::serial;
+                break;
+            }
+            legal_rows=unit->end;
+        }
+        // The CLI pair block resolved the route once (resolve_pair_route: length policy, cost file, single tiles);
+        // the hand-off runs that route, cut back to the rows the tiled plan carries.
+        const auto route=qwen_pp::handoff_route(resolved,legal_rows,tiled.rows);
+        if(native_tail && resolved.prefix != 0U &&
+           (route.prefix != resolved.prefix || (resolved.prefix != tokens.size() && !serial_suffix)))
+            throw std::invalid_argument("native pair tail does not match the solo tiled-to-serial boundary");
+        if(fixed_tiles && route.prefix!=tokens.size() && !native_tail)
+            throw std::invalid_argument("forced pair MTP prefill requires the whole prompt on native tiles");
+        if(!route.prefix) return 0U;
+        const auto prefix=all_tokens.first(static_cast<std::size_t>(route.prefix));
+        QwenPlanCursor frame_cursor;
+        while(const auto unit=qwen_prompt_next(route_plan,frame_cursor,frames.rows,prefix.size())) {
+            if(unit->kind==QwenPlanKind::serial || unit->kind==QwenPlanKind::window)
+                throw std::invalid_argument("pair handoff MTP prefix has a non-tiled unit");
+            frames.append(unit->begin,unit->end,unit->owner_rows,unit->merged);
+        }
+        if(!frames.units || frames.rows!=prefix.size())
+            throw std::invalid_argument("pair handoff MTP prefix is missing tiled units");
+        if(fixed_tiles) frames.check_fixed_tiles(prefix.size(),tiled.rows);
+        // The target-only path's map rule: an explicit two-stage map must be this cut; MTP has no interleaved form.
+        if(const char* map_text=strix::envcfg::text("STRIX_PAIR_STAGE_MAP"); map_text && *map_text) {
+            const auto map=pair::StageMap::parse(map_text,geometry.layers);
+            if(map.stages()!=2U || map.cuts.at(1U).text()!=cut_text)
+                throw std::invalid_argument("STRIX_PAIR_STAGE_MAP "+map.text()+" is not the resolved two-stage cut "+cut_text+
+                    " of the MTP handoff (MTP runs v = 1 only); clear it or set STRIX_QWEN_PF_PIPE_CUT");
+        }
+        return route.prefix;
+    };
+    // The final bilateral vote (pair::pair_handoff_vote) on the link the pair startup boundary admitted: both ranks take
+    // the same prefix (an agreed 0 = both solo) or both fail with the refusing rank's reason. Without an admitted link
+    // the boundary already agreed a solo route on both ranks (rank 1 left there): only local checks remain.
+    std::unique_ptr<qwen_pp::PairTransport> link;
+    std::uint64_t pipelined=0U;
+    if(resolved.prefix!=0U || (tiled.pair_link && *tiled.pair_link)) {
+        auto voted=pair::pair_handoff_vote(all_tokens.size(),resolve,[&]{
+            if(tiled.pair_link && *tiled.pair_link) return std::move(*tiled.pair_link);
+            return std::make_unique<qwen_pp::PairTransport>(rank);
+        });
+        link=std::move(voted.link);
+        pipelined=voted.admission.prefix;
+    } else pipelined=resolve();
+    // Abort scope from link ownership through handoff completion: the wire agreement, fixed-tile hello, pipe, its
+    // finish, link->finish() (HIP fence, pending exchanges) and the state transfer below.
+    pair::LinkAbortScope link_abort(link,"pair handoff MTP failed on the peer rank");
+    if(!pipelined) {
+        link.reset();  // agreed solo on both ranks: rank 0 runs the whole prompt, rank 1 leaves
         if(rank==1U) return {};
         return run_tiled_mtp_prompt(tokens,model,compiled,tiled,session,target,runtime,
             qualified,activated,resources,dispatcher,held,receipt);
     }
-    tokens=tokens.first(static_cast<std::size_t>(route.prefix));
-    pair::PrefillFramePlan frames;
-    QwenPlanCursor frame_cursor;
-    while(const auto unit=qwen_prompt_next(route_plan,frame_cursor,frames.rows,tokens.size())) {
-        if(unit->kind==QwenPlanKind::serial || unit->kind==QwenPlanKind::window)
-            throw std::invalid_argument("pair handoff MTP prefix has a non-tiled unit");
-        frames.append(unit->begin,unit->end,unit->owner_rows,unit->merged);
-    }
-    if(!frames.units || frames.rows!=tokens.size())
-        throw std::invalid_argument("pair handoff MTP prefix is missing tiled units");
-    if(fixed_tiles) frames.check_fixed_tiles(tokens.size(),tiled.rows);
-    const auto cut_text=cut.text();
+    if(!link) throw std::logic_error("pair handoff MTP: a pipelined prefix without the admitted link");
+    tokens=all_tokens.first(static_cast<std::size_t>(pipelined));
     const auto range=rank==0U?"0:"+cut_text:cut_text+":"+std::to_string(geometry.layers);
     // Window verification after handoff must never inherit the stage-only range.
     struct RestoreRange {
@@ -96,7 +128,22 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
     if(::setenv("STRIX_QWEN_PF_LAYER_RANGE",range.c_str(),1)!=0)
 #endif
         throw std::runtime_error("pair handoff MTP layer range update failed");
-    auto link=std::make_unique<qwen_pp::PairTransport>(rank);
+    // The same pre-worker agreement as the target-only path: form, cut, frames, fixed-tile hello, MTP handoff, the
+    // device transfer mode and the CRC elision capability (elided only when both links verify delivery).
+    pair::WireMode wire;
+    wire.form=pair::WireForm::two_stage;
+    wire.map_fnv=pair::two_stage_fnv(cut_text,geometry.layers);
+    wire.frames=frames.units;
+    wire.fixed_tiles=fixed_tiles;
+    wire.handoff=true;
+    wire.mtp=true;
+    wire.transfer=link->requested_transfer();
+    wire.crc_elided=link->verifies_delivery();
+    wire.device_crc=link->requested_device_crc();
+    const auto agreement=pair::agree_wire_mode(wire,
+        [&](std::span<const std::byte> out,std::span<std::byte> in){link->exchange_control(out,in);});
+    link->use_agreement(agreement);  // the agreed transfer mode and routed-piece CRC, never this rank's switches alone
+    const bool crc_elided=agreement.crc_elided;
     if(fixed_tiles)
         link->agree_prefill(rank,geometry,cut,frames,native_tail ? all_tokens : tokens,resources.model_weights->model_content_identity,
             session.state_layout_identity,tiled.numerical_plan.block.execution,tiled.numerical_plan.block.kernel,
@@ -113,7 +160,7 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
         [](std::span<const std::byte> data){return dist::crc32c(data);},
         [&](bool sending, qwen_pp::PipeStaging& staging, std::size_t offset, std::size_t bytes) {
             return link->piece(sending, staging, offset, bytes);
-        },nullptr,geometry);
+        },nullptr,geometry,crc_elided);
     auto& context=qwen_pp::pipe_context;
     context={&pipe,rank,0U,compiled.execution_identity^tiled.numerical_plan.block.execution^
         tiled.numerical_plan.block.kernel,cut.layer,nullptr,cut.half};
@@ -137,6 +184,7 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
     }
     pipe.finish(context.sequence); // join the seam worker before one-shot state transfer
     link->finish();
+    // The state transfer below stays inside link_abort (missing logits, predictor frontier, views, staging).
     HipMtpTargetHiddenTicket pending;
     if(rank==1U) pending=prompt.finish(receipt); // drains all tap/predictor work
     const auto check_copy=[](hipError_t status) {
@@ -170,17 +218,9 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
     const auto append=[&](qwen_pp::StatePart part,std::uintptr_t address) {
         parts.push_back(part);addresses.push_back(address);
     };
-    for(std::uint32_t layer=state_begin;layer<geometry.layers;++layer) {
-        const bool attention=(layer+1U)%model.full_attention_interval==0U;
-        for(const auto component:{SessionStateComponent::attention_kv,SessionStateComponent::recurrent_matrix,
-            SessionStateComponent::gdn_convolution,SessionStateComponent::sparse_index}) {
-            const bool indexed=component==SessionStateComponent::attention_kv || component==SessionStateComponent::sparse_index;
-            if(indexed!=attention) continue;
-            const auto address=indexed?resolve_indexed_attention_layer_state(layout,memory,model,layer,component):
-                resolve_gdn_layer_state(layout,memory,model,layer,component);
-            append({layer,static_cast<std::uint32_t>(component),address.bytes},address.address);
-        }
-    }
+    // Shared per-layer resolver; KV and raw-index slices clipped to the occupied rows [0, position).
+    for(const auto& view:resolve_layer_states(layout,memory,model,state_begin,geometry.layers,session.next_position))
+        append({view.layer,static_cast<std::uint32_t>(view.state.component),view.state.bytes},view.state.address);
     // Stage A owns the input PLE history; stage B skips that prelude. Keep
     // rank 0's history instead of installing stage B's unwritten allocation.
     const auto logits_index=parts.size();

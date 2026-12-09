@@ -1,5 +1,6 @@
 #include "strix/serve/replica_router.hpp"
 
+#include <array>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -60,6 +61,59 @@ void least_load() {
     states[0].ewma_ms_per_token = 20; states[1].ewma_ms_per_token = 12;
     require(router.place(request("d"), states) == 1, "equal load: the faster replica");
     router.finished(1, request("d"));
+}
+
+// A front end that probes through the router records its own in-flight count at the probe (routed_at_probe): the
+// reported load then counts only work placed elsewhere, and the router's own requests are counted live.
+void probe_snapshot() {
+    ReplicaRouter router(2, 256, 64);
+    std::vector<ReplicaState> states{replica(0), replica(0)};
+    states[0].routed_at_probe = 0; states[1].routed_at_probe = 0;
+    std::size_t placed[2] = {0, 0};
+    for (int i = 0; i < 16; ++i) ++placed[router.place(request("burst"), states)];
+    require(placed[0] == 8 && placed[1] == 8, "a burst of 16 on idle replicas splits 8 / 8");
+    // The probe saw 8 busy on each, all placed by this router; then replica 0 finished all of its requests.
+    states = {replica(8), replica(8)};
+    states[0].routed_at_probe = 8; states[1].routed_at_probe = 8;
+    for (int i = 0; i < 8; ++i) router.finished(0, request("burst"));
+    placed[0] = placed[1] = 0;
+    for (int i = 0; i < 8; ++i) ++placed[router.place(request("next"), states)];
+    require(placed[0] == 8 && placed[1] == 0, "a stale report of the router's own finished requests does not hold a replica back");
+    for (int i = 0; i < 8; ++i) { router.finished(0, request("next")); router.finished(1, request("burst")); }
+    // Work placed outside the router (a direct client) still counts until the next probe.
+    states = {replica(6), replica(0)};
+    states[0].routed_at_probe = 0; states[1].routed_at_probe = 0;
+    placed[0] = placed[1] = 0;
+    for (int i = 0; i < 6; ++i) ++placed[router.place(request("ext"), states)];
+    require(placed[0] == 0 && placed[1] == 6, "untracked work at the probe is counted");
+    for (int i = 0; i < 6; ++i) router.finished(1, request("ext"));
+    // Without a snapshot the previous rule (maximum of reported and own) applies.
+    states = {replica(8), replica(8)};
+    require(router.place(request("old"), states) == 0 && router.place(request("old"), states) == 0,
+        "unset snapshot keeps the maximum rule (own placements hidden under the report until the next probe)");
+    router.finished(0, request("old")); router.finished(0, request("old"));
+    // The overflow sentinel of a report stays the largest load.
+    states = {replica(~0ULL, 1), replica(3)};
+    states[0].routed_at_probe = 0; states[1].routed_at_probe = 0;
+    require(router.place(request("ovf"), states) == 1, "an overflowing report is never preferred");
+    router.finished(1, request("ovf"));
+}
+
+void test_pair_capacity() {
+    ReplicaRouter router(2, 256, 64, false, true);
+    std::array<ReplicaState, 2> states{};
+    states[0].healthy = states[1].healthy = true;
+    states[0].capacity = fixed_slot_capacity(4, 1, 0, 100);
+    states[1].capacity = fixed_slot_capacity(4, 1, 0, 200);
+    require(router.place(request("more KV"), states) == 1, "equal load favors greater free KV");
+    router.finished(1, request("more KV"));
+    states[1].capacity.queue_depth = 1;
+    require(router.place(request("less queued"), states) == 0, "queued requests outweigh free KV");
+    router.finished(0, request("less queued"));
+    states[1].capacity = fixed_slot_capacity(5, 1, 0, {});
+    require(router.place(request("more slots"), states) == 1, "unknown KV uses materialized lane capacity");
+    require(fixed_slot_capacity(2, 3, 0, 500).kv_bytes_free == 0, "overbooked lanes have no free credit");
+    require(!fixed_slot_capacity(2, 0, 0, UINT64_MAX).kv_bytes_free, "overflow does not advertise credit");
 }
 
 void work_aware_placement() {
@@ -245,7 +299,9 @@ int main() {
 #endif
     try {
         least_load();
+        probe_snapshot();
         work_aware_placement();
+        test_pair_capacity();
         session_stickiness();
         prefix_affinity();
         unhealthy_and_excluded();

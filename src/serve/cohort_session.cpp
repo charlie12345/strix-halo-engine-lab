@@ -11,6 +11,8 @@
 #include <cmath>
 #include <cstdio>
 #include <locale>
+#include <new>
+#include <span>
 #include <sstream>
 
 namespace strix::serve {
@@ -67,7 +69,8 @@ Json route_counters_json(const exec::RouteCounters& counts, std::uint64_t finish
     for (std::size_t i = 0U; i < graph_names.size(); ++i) {
         const auto& graph = counts.graphs[i];
         graphs.emplace_back(graph_names[i], Json(Json::Object{{"captures", Json(graph.captures)},
-            {"launches", Json(graph.launches)}, {"replays", Json(graph.replays)}}));
+            {"launches", Json(graph.launches)}, {"replays", Json(graph.replays)},
+            {"evictions", Json(graph.evictions)}, {"recaptures", Json(graph.recaptures)}}));
     }
     return Json(Json::Object{
         {"schema", Json(route_counter_schema)}, {"finished_requests", Json(finished_requests)},
@@ -414,16 +417,44 @@ void CohortSession::turn(SessionRuntime& owner) {
     // With an idle hook the owner never blocks in the queue: it waits at most idle_interval below.
     const bool from_idle = cohort_.idle();
     // Lazy lanes held idle: never block past the next idle-release instant (the wait below is bounded by it).
-    bool wait = from_idle && !owner_.idle && !cohort_.idle_release_due();
+    bool wait = from_idle && !owner_.idle && !cohort_.idle_release_due() && !cohort_.has_finished();
+    // Ends an admitted request that never reached the decoder with its reserved failure completion (no allocation).
+    const auto end_reserved = [&owner](ReservedCompletion<GenerationStats>& reserve, session::KvHandle handle,
+                                       const auto& withdraw) {
+        withdraw();
+        reserve.used = true;
+        owner.complete_native(handle, std::move(reserve.stats), std::move(reserve.error));
+    };
     const auto admit = [&] {
         while (owner.live() < slots_ && owner.reserve_ordered(wait, queue_selection_, queue_max_wait_ms_)) {
             wait = false;
             const auto& job = owner.reservation()->job;
-            CohortRequest request{++next_request_, job.prompt, job.max_tokens, job.stop_tokens};
-            request.sampling = job_sampling_policy(job.sampling);
-            request.retain = job.cache_retention != CacheRetention::no_store;  // reuse stays the backend's (no_store keeps reads)
+            const auto id = ++next_request_;
+            // An owner's prepare may have stored per-request state: dropped on every refusal and admission failure.
+            // Cleanup never escapes (a throwing withdraw leaves only the owner's own record behind).
+            const auto withdraw = [this, id]() noexcept {
+                if (owner_.withdraw) try { owner_.withdraw(id); } catch (...) {}
+            };
+            // Everything the request needs is allocated before it holds a lane: the request, and its map node with
+            // the failure completion reserved for it (inserted once the request is submitted, without allocating).
+            // An allocation failure here refuses only this request, without allocating (the runtime's admission
+            // reserve); the owner and its live requests continue.
+            decltype(requests_)::node_type entry;
+            CohortRequest request;
             session::KvHandle handle;
             try {
+                {
+                    decltype(requests_) staged;
+                    staged.try_emplace(id);
+                    entry = staged.extract(staged.begin());
+                }
+                request.id = id;
+                request.prompt = job.prompt;
+                request.max_tokens = job.max_tokens;
+                request.stop = job.stop_tokens;
+                request.sampling = job_sampling_policy(job.sampling);
+                request.retain = job.cache_retention != CacheRetention::no_store;  // reuse stays the backend's (no_store keeps reads)
+                request.cache_conversation = job.cache_conversation;
                 if (job.sampling.temperature > 0.0 && !token_sampling_enabled(request.sampling))
                     throw std::invalid_argument("temperature is too small to sample with");
                 if (home_ && owner_.turn) request.turn = owner_.turn(job);
@@ -431,36 +462,57 @@ void CohortSession::turn(SessionRuntime& owner) {
                 handle = owner.activate(0, true).state;
             } catch (const std::invalid_argument& error) {
                 // a request error (sampling, an owner prepare refusal): HTTP 400, not the execution-failure default
-                if (owner_.withdraw) owner_.withdraw(request.id);
-                GenerationStats refused;
-                refused.error_status = 400;
-                refused.error_code = "invalid_request";
-                owner.refuse(std::move(refused), error.what());
+                withdraw();
+                try {
+                    GenerationStats refused;
+                    refused.error_status = 400;
+                    refused.error_code = "invalid_request";
+                    owner.refuse(std::move(refused), error.what());
+                } catch (const std::bad_alloc&) {
+                    owner.refuse_unavailable();  // the refusal text cannot be built: still a failure, never lost
+                }
+                continue;
+            } catch (const std::bad_alloc&) {
+                withdraw();
+                owner.refuse_unavailable();
                 continue;
             } catch (...) {
-                if (owner_.withdraw) owner_.withdraw(request.id);
+                withdraw();
                 throw;
             }
-            requests_.emplace(request.id, handle);
-            const auto prompt_size = static_cast<std::uint64_t>(request.prompt.size());
-            request.prefilled = [&owner, handle, prompt_size](std::uint64_t rows) {
-                owner.publish_progress(handle, {GenerationPhase::prefill, rows, 0U, prompt_size});
-            };
-            const auto raw = host_pipeline_enabled() ? std::optional(owner.bind_raw_output(handle)) : std::nullopt;
-            if (raw && *raw) {
-                request.cancelled = [output = *raw] { return output.cancelled(); };
-                request.publish = [output = *raw, prompt_size](std::span<const std::uint32_t> ids) {
-                    return output.publish(prompt_size, ids);
+            entry.mapped().handle = handle;
+            // The lane is live. A failure from here to submission (the request's callbacks, its raw output, the
+            // admission event, the decoder's queue) ends this request alone with the completion reserved above,
+            // which needs no allocation; the decoder never saw it (submit is all-or-nothing) and the node is never
+            // inserted. A failure other than an allocation is rethrown after the request has ended (owner defect).
+            try {
+                const auto prompt_size = static_cast<std::uint64_t>(request.prompt.size());
+                request.prefilled = [&owner, handle, prompt_size](std::uint64_t rows) {
+                    owner.publish_progress(handle, {GenerationPhase::prefill, rows, 0U, prompt_size});
                 };
-            } else {
-                request.cancelled = [&owner, handle] { return owner.ticket_cancelled(handle); };
-                request.publish = [&owner, handle, prompt_size](std::span<const std::uint32_t> ids) {
-                    owner.publish_progress(handle, {GenerationPhase::decode, prompt_size, 0U, prompt_size});
-                    return owner.publish(handle, ids);
-                };
+                const auto raw = host_pipeline_enabled() ? std::optional(owner.bind_raw_output(handle)) : std::nullopt;
+                if (raw && *raw) {
+                    request.cancelled = [output = *raw] { return output.cancelled(); };
+                    request.publish = [output = *raw, prompt_size](std::span<const std::uint32_t> ids) {
+                        return output.publish(prompt_size, ids);
+                    };
+                } else {
+                    request.cancelled = [&owner, handle] { return owner.ticket_cancelled(handle); };
+                    request.publish = [&owner, handle, prompt_size](std::span<const std::uint32_t> ids) {
+                        owner.publish_progress(handle, {GenerationPhase::decode, prompt_size, 0U, prompt_size});
+                        return owner.publish(handle, ids);
+                    };
+                }
+                owner.notify_admitted(handle);
+                cohort_.submit(std::move(request));
+            } catch (const std::bad_alloc&) {
+                end_reserved(entry.mapped().reserve, handle, withdraw);
+                continue;
+            } catch (...) {
+                end_reserved(entry.mapped().reserve, handle, withdraw);
+                throw;
             }
-            owner.notify_admitted(handle);
-            cohort_.submit(std::move(request));
+            requests_.insert(std::move(entry));
             if (timing) ++timing->admitted;
         }
     };
@@ -472,15 +524,24 @@ void CohortSession::turn(SessionRuntime& owner) {
         const auto start = std::chrono::steady_clock::now();
         const bool grows = cohort_.burst_one_pass() && owner_.arrival_gather_max > owner_.arrival_gather;
         const auto cap = start + (grows ? owner_.arrival_gather_max : owner_.arrival_gather);
-        auto deadline = start + owner_.arrival_gather;
+        // A forming burst (2+ admitted) widens its quiet window with the admitted count (burst_gather_quiet).
+        const auto quiet = [&] {
+            return grows ? burst_gather_quiet(owner_.arrival_gather, owner.live(), owner_.arrival_gather_max)
+                         : owner_.arrival_gather;
+        };
+        auto deadline = std::min(cap, start + quiet());
         while (owner.live() < slots_ && !owner.stopping() && std::chrono::steady_clock::now() < deadline) {
             const auto before = owner.live();
             queue_.wait_for_work_until(deadline);
             admit();
-            if (grows && owner.live() > before)
-                deadline = std::min(cap, std::chrono::steady_clock::now() + owner_.arrival_gather);
+            if (grows && owner.live() > before) deadline = std::min(cap, std::chrono::steady_clock::now() + quiet());
         }
+        if (grows && cycle_receipt_enabled())
+            std::fprintf(stderr, "strix-burst-gather/v1 gathered=%zu waited_us=%lld\n", owner.live(),
+                         static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::steady_clock::now() - start).count()));
     }
+    if (owner_.live_requests) owner_.live_requests(owner.live());
     const bool ran_step = !cohort_.idle();
     if (ran_step) {
         if (owner_.scheduler_admin) apply_scheduler();
@@ -512,15 +573,17 @@ void CohortSession::turn(SessionRuntime& owner) {
             else if (!owner_.idle && owner.blocking_turn()) queue_.wait_for_work_until(*due);
         }
     }
-    auto finished = cohort_.take_finished();
+    // The finished results are drained in the turn whose step released their lanes, before the next admission can give
+    // such a lane to another request: an owner's annotate reads the lane's own receipt (the HIP runner's per-lane
+    // result). The drain allocates nothing (storage reserved at submit) and cannot fail.
+    const std::span<CohortResult> finished = cohort_.drain_finished();
     // Publish before completing the tickets, so a client can immediately poll /stats.
-    if (count_routes && !finished.empty()) publish_route_counters(finished.size());
-    for (auto& result : finished) {
-        const auto handle = requests_.at(result.id);
-        const auto& taken = owner.inspect(handle);
-        const auto& job = taken.job;
-        if (owner_.finished) owner_.finished(job, result);
-        GenerationStats stats;
+    // (Optional diagnostics: without host memory for them the drained results are still delivered below.)
+    if (count_routes && !finished.empty()) try { publish_route_counters(finished.size()); } catch (const std::bad_alloc&) {}
+    const auto build_completion = [&](const GenerationJob& job, const auto& taken, const CohortResult& result,
+                                      GenerationStats& stats) {
+        // A receipt the decoder could not build: the request ends with its reserved failure (deliver_completion).
+        if (result.receipt_incomplete) throw std::bad_alloc();
         stats.prompt_tokens = job.prompt.size();
         stats.generated_tokens = result.ids.size();
         stats.cycles = result.steps;
@@ -555,12 +618,49 @@ void CohortSession::turn(SessionRuntime& owner) {
             stats.engine_extra.emplace_back("cohort_scheduler", metrics.dump());
         }
         if (owner_.annotate) owner_.annotate(job, result, stats);
-        owner.complete_native(handle, std::move(stats), std::move(result.error));
-        requests_.erase(result.id);
+    };
+    // Every finished request ends exactly once. Its completion is built in isolation: an allocation failure while
+    // building it (stats, metrics, the owner's annotate) ends it with the failure reserved at admission, and a failure of
+    // one request's hooks or completion never skips the later ones; the first such failure is rethrown after the last.
+    std::exception_ptr first_failure;
+    for (auto& result : finished) {
+        const auto admitted = requests_.find(result.id);
+        if (admitted == requests_.end()) {  // a broken contract: recorded, the later results are still delivered
+            if (!first_failure) {
+                try { throw std::logic_error("cohort result for an unknown request"); }
+                catch (...) { first_failure = std::current_exception(); }
+            }
+            continue;
+        }
+        const auto handle = admitted->second.handle;
+        const auto& taken = owner.inspect(handle);
+        const auto& job = taken.job;
+        try {
+            if (owner_.finished) owner_.finished(job, result);
+        } catch (...) {
+            if (!first_failure) first_failure = std::current_exception();
+        }
+        try {
+            const bool built = deliver_completion(admitted->second.reserve, [&](GenerationStats& stats, std::string& error) {
+                build_completion(job, taken, result, stats);
+                error = std::move(result.error);
+            }, [&](GenerationStats stats, std::string error) {
+                owner.complete_native(handle, std::move(stats), std::move(error));
+            });
+            // Ended with its reserved failure: the owner's annotate may not have run, so what its prepare stored is
+            // dropped like any other refused request's (withdraw is a no-op for a record annotate already consumed).
+            if (!built && owner_.withdraw) try { owner_.withdraw(result.id); } catch (...) {}
+        } catch (...) {
+            if (!first_failure) first_failure = std::current_exception();
+        }
+        requests_.erase(admitted);
     }
+    const auto delivered = finished.size();
+    cohort_.release_drained();  // the delivered results' ids and receipts (the span is not used past this point)
+    if (first_failure) std::rethrow_exception(first_failure);
     if (host_timing_) {
         if (timing && timing->step_start != 0) {
-            timing->finished = static_cast<unsigned>(finished.size());
+            timing->finished = static_cast<unsigned>(delivered);
             timing->turn_end = CohortHostStep::now();
             if (budget) budget->add(*timing);
             if (timing != &host_timing_->budget_row) ++host_timing_->used;
@@ -571,6 +671,7 @@ void CohortSession::turn(SessionRuntime& owner) {
         }
         if (cohort_.idle()) host_timing_->flush();
     }
+    if (owner_.live_requests) owner_.live_requests(owner.live());
 }
 
 } // namespace strix::serve

@@ -105,7 +105,12 @@ Under `--profile turbo`, qualified TURBO levers turn on automatically in
 regimes where they beat FAST. Qwen, DS41 pair, GLM pair and MiniMax pair use
 the [shared resolver](../../include/strix/turbo.hpp) with versioned names
 `qwen-turbo-v1`, `ds41-turbo-v1`, `glm-turbo-v1`,
-`minimax-turbo-v1`; an empty turbo cell takes the lever's fast cell; every lever
+`minimax-turbo-v1`; an empty turbo cell takes the lever's fast cell. TURBO nests
+FAST in every engine and entry point: a lever FAST runs keeps its FAST value under
+TURBO unless TURBO admits a replacement, a TURBO timing row of that regime selects
+the builtin, or an explicit setting chooses its value; a pending, unrunnable or
+refused TURBO cell keeps the FAST value and the receipt names the decline. MiniMax
+keeps its FAST prefill bundle under TURBO on the IU4 expert base. Every lever
 keeps its own on/off switch (CLI > environment > profile > builtin). The weight
 toggle `--turbo-weights native|onfly|converted` (`--turbo-weight-bits`,
 `--turbo-weights-pack`, or `STRIX_TURBO_WEIGHTS*`) is printed requested/effective
@@ -510,11 +515,12 @@ protocols. Compare completed captures with `tools/bitcalc_cmp.py`.
 | `STRIX_MTP_DRAFT_VOCAB=2` | Draft vocabulary policy 2 with `--mtp-draft-vocab auto:DIR` (opt-in, D-043): the chosen language pack comes from `pack2-<lang>.bin` (no rows repeated from the core; 32k rows for Chinese) and a prompt without a pack gets `core64k.bin`. Tokens are unchanged. |
 | `STRIX_MTP_DRAFT_CORE=<N>k` | With `auto:DIR`: use `core<N>k.bin` (32k, 48k, 64k ship) as the core. |
 | `STRIX_MTP_DRAFT_WORTH=0` | Draft up to `--mtp-spec-min-p` only, without asking the window cost model before each extra step. |
-| `STRIX_MTP_DRAFT_Q4_ALL=0` | Disable Q4_0 copies of the MTP draft projections. |
+| `STRIX_MTP_DRAFT_Q4_ALL=0\|1` | Storage the one-token MTP draft chain reads: `0` the loaded Q8_0, `1` Q4_0 copies (the batched prompt-priming and served draft-batch launchers always read the copies). Unset: the drafter target's measured choice (Qwen4-35B-A3B: loaded Q8_0; other drafters: Q4_0 copies). Proposals only. |
+| `STRIX_MTP_PROFILE_MIN_P=P` | Registry-synthesized bundle: replace the profile's HIP min-p with `P` in `[0, 1]` (A/B of the threshold; `0` = no confidence cut). Proposals only; the value enters the bundle identity. |
 | `STRIX_ANYORDER=0` | Disable any-order launches of independent kernels. |
 | `STRIX_PLE_WARM=0` | Skip prefetching the file-backed PLE table after registration. |
 | `STRIX_PLE_WARM_PARALLEL=0` | Skip the parallel prefault of the PLE table that runs before the random-access warm (default: up to 16 threads read it in 64 MiB chunks; best effort, not with `STRIX_PLE_WARM=0`, `STRIX_MODEL_COPY_ALL` or an admitted PLE reclaim). Measured on a cold page cache: 137.8 s to listening without it, 87.5 s with it. |
-| `STRIX_MTP_GREEDY_ROWS=0` | Use per-row selectors instead of on-stream argmax of all window rows. |
+| `STRIX_MTP_GREEDY_ROWS=0` | Use per-row selectors instead of on-stream argmax of all window rows. Unset is automatic: windows with the multi-row virtual Q8 head take the on-stream argmax, and the others (a K-quant head such as Q6_K) keep the per-row selectors, which produce the same tokens. Any other value requires the on-stream argmax and refuses a head that cannot serve it. |
 | `STRIX_CYCLE_TIMING=1` | Print host phase timings per MTP cycle. |
 | `STRIX_CYCLE_LOG=1` | Print each MTP cycle's window rows and wall time (with the survival controller also the draft chain's wall time and steps). |
 | `STRIX_MTP_TILED_START=0` | Tiled MTP prompt: run the last prompt row serially instead of starting decode from the last row of a prefill block that ends there. |
@@ -535,6 +541,8 @@ protocols. Compare completed captures with `tools/bitcalc_cmp.py`.
 | `STRIX_QSA_WINDOW_GROUPED=1` | Verify windows of 2/4/8 rows score attention with the prefill groups' KV-head-grouped kernel: each key row is read once per group of query heads. Same products and reduction order per (row, head, slot); bitwise the same scores. `STRIX_QSA_WINDOW_SLOTS=4\|8\|16` slots per wave (default 8). Off by default. |
 | `STRIX_QSA_WINDOW_ATTN_V2=0` | Turns off the grouped QSA attention score of single-session MTP verify windows and the MTP draft step (on by default; `off` / `false` also accepted; off under `--baseline` and `STRIX_QPF2K_DEFAULTS=0`). When on, BF16 windows of 2/4/8 rows (head_dim 256, a multiple of 12 query heads per KV head) score with one wave per KV-head group, each key row read once per group; the draft step uses four heads per wave where it runs the one-block score kernel. Prefill, multi-session cohort windows, softmax and value/gate are unchanged; an explicit `STRIX_QSA_WINDOW_GROUPED=1` or `STRIX_QSA_SCORE_SLOTS` other than 4 keeps the selected kernel. Operand order pinned to the replaced kernels: byte-identical scores, probabilities and outputs, NaN results included (`strix-hip-qsa-window-attn-v2-tests`). |
 | `STRIX_HC_LANE_SPLIT=0` | 8-row verify windows keep the LDS form of the lane-chain HC output instead of the row-split form (D-049); `=2`, `4` or `8` forces that many wave groups (also at 4 rows). Same bits. |
+| `STRIX_HC_SPLITK_ROW_SPLIT=0` | 16-row split-K cohort pieces (C8 verify) keep the one-accumulator lane-chain HC output instead of the row-split form with 4 wave groups that the 16-row exact pieces already run (same low table, same chains; same bits). In-process A/B: `STRIX_COHORT_AB=1 STRIX_COHORT_AB_OFF=hcrowsplit`. |
+| `STRIX_HC_ROWS_SPLITK_OUTPUTS=1\|2\|4\|8` | Outputs per block of the multi-row split-K HC projection. Default 4 from 16 rows (half the normalized-row rereads at equal FMA work), 2 below; `=2` restores 2 at every row count. Only regroups independent output chains; same bits. In-process A/B: `STRIX_COHORT_AB_OFF=hcsplitk4`. |
 | `STRIX_Q6P=0` | With `--dense-q6p-pack`, every launcher keeps its Q8_0 kernel on the emulated checkpoint (A/B on one file, D-048). |
 | `STRIX_SAMPLE_PATH=host\|device\|auto` | Sampled decisions on the host or the device (default auto = device, D-050); `STRIX_SAMPLE_DRAFT_HOST=1` keeps only the draft chain on the host. Same tokens. |
 | `STRIX_WINDOW_TIMING=1` | Print host-side phase totals of every known window at exit. |
@@ -542,6 +550,9 @@ protocols. Compare completed captures with `tools/bitcalc_cmp.py`.
 
 Opt-in experiments that were measured and not adopted: `STRIX_WEIGHTS_COARSE_GRAINED=1`,
 `STRIX_HC_ROWS_FUSED_NORM=1`, `STRIX_LM_HEAD_ROWS_WIDE=w16|direct`, `STRIX_MOE_GATEUP_CHUNK=5`.
+Cohort LM head pieces whose staged input copy exceeds the 48 KiB shared-memory budget (13..16 rows at hidden 2048)
+run as staged lean pieces of one window (8 rows), bit-identical to R1 (`include/strix/lm_head_rows_form.hpp`);
+rollback `STRIX_LM_HEAD_COHORT_WINDOW_PIECES=0` (incumbent unstaged body), in-process A/B `STRIX_COHORT_AB_OFF=headpieces`.
 Kernel-level fallbacks for the newest prefill kernels (`STRIX_HC_WIDE_PROJECTION_KERNEL=0`,
 `STRIX_HC_WIDE_OUTPUT_KERNEL=0`, `STRIX_DENSE_A8_LDS=0|2`, `STRIX_GDN_FUSED_A8=0`, `STRIX_PREFILL_PLE_WIDE=0`)
 select the previous bit-identical kernels; they exist for A/B checks.

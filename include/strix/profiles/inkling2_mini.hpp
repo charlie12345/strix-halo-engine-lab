@@ -4,6 +4,7 @@
 #include "strix/lowprec/tensor_projection.hpp"
 #include "strix/attn/hip_decode_wmma.hpp"
 #include "strix/engine_profile.hpp"
+#include "strix/lowprec/iu4_route.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
 #include "strix/moe/expert_gemm_override.hpp"
@@ -718,6 +719,10 @@ inline constexpr std::array<profile::switch_set::Member, 6> kMiniServePresetTurb
 inline constexpr profile::switch_set::Set kMiniServePresetTurbo{"STRIX_SERVE_PRESET", "wide", "serve-preset-turbo",
                                                                 kMiniServePresetTurboMembers};
 
+// The round pipeline of the CUDA TURBO wide program: the TURBO default there (switch_set::Set::tier_default; bound
+// only under --profile turbo + STRIX_SERVE_PRESET=wide on CUDA, so FAST, EXACT and HIP never bind it). RTX PRO ABBA,
+// Inkling CUDA TURBO wide (with the 8192-row decoding groups above): C64 +3.9 %, C1 and C8 tie.
+// STRIX_SERVE_TURBO_WIDE_PIPELINE=0 restores the wide schedule without it; each member's own =0 turns that member off.
 inline constexpr std::array<profile::switch_set::Member, 4> kMiniServeTurboPipelineMembers{{
     {"STRIX_SERVE_ROUND_CHAIN", "1", "cuda"},              // successor draft inside the settled verify program
     {"STRIX_SPEC_LAGGED_COMMIT", "1", "cuda"},             // reply read after the next round is enqueued
@@ -726,7 +731,7 @@ inline constexpr std::array<profile::switch_set::Member, 4> kMiniServeTurboPipel
 }};
 inline constexpr profile::switch_set::Set kMiniServeTurboPipeline{
     .env = "STRIX_SERVE_TURBO_WIDE_PIPELINE", .value = "1",
-    .name = "serve-turbo-wide-pipeline", .members = kMiniServeTurboPipelineMembers};
+    .name = "serve-turbo-wide-pipeline", .members = kMiniServeTurboPipelineMembers, .tier_default = true};
 // TURBO members bound only on the HIP backend: the block drafter's split-KV window attention (shared drafter lever,
 // strix/profile/drafter.hpp; it refuses on any other drafter, so the CUDA preset never binds it).
 inline constexpr std::array<profile::switch_set::Member, 1> kMiniServePresetTurboHipMembers{{
@@ -811,14 +816,16 @@ inline constexpr profile::switch_set::Set kMiniServePresetCudaTurbo{"STRIX_SERVE
 inline constexpr std::string_view kMiniServePresetQualifiedKv = "bf16";
 [[nodiscard]] inline std::string_view mini_serve_preset_kv_word(std::string_view backend, profile::Name tier) {
     namespace forms = session::kv_forms;
-    const std::string_view word = backend == "cuda" ? kMiniServePresetKv : std::string_view("nvfp4");
-    if (backend != "cuda" &&
-        !forms::gate_admits(forms::row(forms::Engine::inkling, forms::Backend::hip).cell(
+    const bool cuda = backend == "cuda";
+    const std::string_view word = cuda ? kMiniServePresetKv : std::string_view("nvfp4");
+    // Both backends take the word only under the gate v2 verdict of their own NVFP4 cell for the tier (FP8 / NVFP4 K/V
+    // is a TURBO default, never a silent FAST one). The CUDA cell has no verdict yet, so CUDA keeps the qualified BF16
+    // word in every tier even when the startup probe admits paged quantised K/V.
+    if (!forms::gate_admits(forms::row(forms::Engine::inkling, cuda ? forms::Backend::cuda : forms::Backend::hip).cell(
                                 session::kv_precision::Precision::nvfp4).gate, tier))
-        return {};
+        return cuda ? kMiniServePresetQualifiedKv : std::string_view{};
     session::kv_precision::Request candidate;
     session::kv_precision::set(candidate, word, "STRIX_SERVE_PRESET");
-    const bool cuda = backend == "cuda";
     const auto form = mini_kv_form(resolve_mini_kv(tier, candidate, backend, true));
     const bool probe = cuda && serve::cuda_paged_quantized_kv_probe();
     return serve::resident_kv_backend_decline(form, true, cuda, probe) == serve::ResidentKvDecline::none
@@ -1196,5 +1203,13 @@ inline bool mini_vision_axial(const profile::Resolution& tier) {
                                     "under --profile " + std::string(tier.word()) + " (admitted: fast, turbo)");
     return true;
 }
+
+// The IU4 contract of the HIP iu4 value of kMiniMoeW4a4 (strix/lowprec/iu4_route.hpp): prefill only, rotated integer
+// images kept after the first selection; NVFP4 experts store 4.50 bpw (codes + E4M3 group scales).
+inline constexpr lowprec::iu4::Row kIu4MiniMoe{
+    .lever = kMiniMoeW4a4, .on_value = "iu4", .prefill = lowprec::iu4::Kernel::grouped_iu4a4,
+    .residency = lowprec::iu4::Residency::copy, .source = {weight::DecoderFormat::nvfp4, 0U, 0.5},
+    .evidence = "TURBO gate v2 FAIL on held-out decode windows (dNLL +0.144); explicit only"};
+static_assert(lowprec::iu4::audit(kIu4MiniMoe, kMiniLevers).empty());
 
 }  // namespace strix::inkling2

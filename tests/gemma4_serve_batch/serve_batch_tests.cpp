@@ -8,6 +8,7 @@
 #endif
 #include "gemma4/serve/tokenizer.hpp"
 
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -73,7 +74,7 @@ struct Backend final : e::Backend {
     std::uint32_t stop = 1;
     // A prefill whose rows differ from decode rows (as an FP32 prefill beside an int8-activation decode): prompt rows
     // it writes carry a salt into every later hash, so any change of which rows it writes changes the outputs.
-    bool same = true, grouped_prefill = false;
+    bool same = true, grouped_prefill = false, packed = false;
     std::uint32_t salt = 0;
     std::atomic<std::uint64_t> passes{0}, max_rows{0}, max_streams{0};
     std::uint64_t packed_prompt_bodies = 0, grouped_prompt_tiles = 0;
@@ -132,6 +133,7 @@ struct Backend final : e::Backend {
         for (const auto& item : items) results.push_back(prefill_rows(*item.transaction, item.tokens, hidden, taps));
         return results;
     }
+    bool uses_packed_serve() const override { return packed; }
     const g::ModelConfig& config() const override { return c; }
     Json identity() const override { return Json::object(); }
 };
@@ -181,6 +183,57 @@ public:
 };
 
 #ifdef STRIX_G4_TEST_COHORT
+class PackedDraft final : public e::DraftSession {
+public:
+    bool multi_stream_candidate() const override { return true; }
+    std::array<std::uint32_t, 7> propose(std::uint32_t anchor, std::uint64_t) override {
+        std::array<std::uint32_t, 7> ids{};
+        ids.fill(anchor);
+        return ids;
+    }
+    void append(std::span<const float>, std::span<const std::uint64_t>) override {}
+};
+
+void packed_draft_cohort(Backend& backend, const std::shared_ptr<const g::serve::Tokenizer>& tokenizer) {
+    namespace sv = strix::serve;
+    backend.packed = true;
+    backend.chunk_rows = 0U;
+    const e::DraftFactory drafts = [] { return std::make_unique<PackedDraft>(); };
+    e::Request defaults;
+    defaults.draft_k = 2U;
+    e::Api plain(backend, tokenizer, {}, e::DraftMode::off, "nemotron-bolt-e4b", defaults);
+    e::Api drafted(backend, tokenizer, drafts, e::DraftMode::automatic, "nemotron-bolt-e4b", defaults);
+    sv::HttpRequest req;
+    req.method = "GET";
+    req.path = "/v1/capabilities";
+    Writer capability;
+    drafted.handle(req, capability);
+    CHECK(capability.status == 200);
+    const auto capabilities = sv::parse_json(capability.body);
+    const auto* scheduler = capabilities.find("serve_scheduler");
+    CHECK(scheduler && scheduler->as_string() == "fixed-kv-mtp");
+
+    req.method = "POST";
+    req.path = "/v1/completions";
+    for (const auto temperature : {0.0, 0.75}) {
+        auto prompt = Json::array();
+        for (const auto id : std::span(backend.words).first(6U)) prompt.push(std::uint64_t{id});
+        req.body = Json(Json::Object{{"prompt", std::move(prompt)}, {"max_tokens", std::uint64_t{12U}},
+            {"temperature", temperature}, {"seed", std::uint64_t{41U}}, {"return_token_ids", true}}).dump();
+        Writer control, candidate;
+        plain.handle(req, control);
+        drafted.handle(req, candidate);
+        CHECK(control.status == 200 && candidate.status == 200);
+        const auto a = sv::parse_json(control.body), b = sv::parse_json(candidate.body);
+        const auto* left = a.find("strix");
+        const auto* right = b.find("strix");
+        CHECK(left && right && left->find("token_ids") && right->find("token_ids"));
+        CHECK(left->find("token_ids")->dump() == right->find("token_ids")->dump());
+    }
+    backend.chunk_rows = 16U;
+    backend.packed = false;
+}
+
 void shared_cohort(Backend& backend, const std::shared_ptr<const g::serve::Tokenizer>& tokenizer,
                    std::string_view tier, bool tiled) {
     namespace sv = strix::serve;
@@ -350,6 +403,7 @@ int main(int argc, char** argv) {
         backend.words = tokenizer->encode(" the quick brown fox jumps over a lazy dog while seven small birds sing");
         CHECK(backend.words.size() > 8);
 #ifdef STRIX_G4_TEST_COHORT
+        packed_draft_cohort(backend, tokenizer);
         for (const auto* tier : {"exact", "fast", "turbo"}) {
             shared_cohort(backend, tokenizer, tier, false);
             shared_cohort(backend, tokenizer, tier, true);

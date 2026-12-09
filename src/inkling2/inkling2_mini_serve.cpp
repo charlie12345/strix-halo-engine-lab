@@ -144,7 +144,8 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         out.dflash_off,
         no_mtp || explicit_speculation == std::optional<bool>(false) || session::speculation_environment_requested_off(),
         &std::cerr,
-        out.weight_options.tier.env, mini_serve_preset::export_preset_switch, &kv_request).preset_gate;
+        out.weight_options.tier.env, mini_serve_preset::export_preset_switch, &kv_request,
+        mini_explicit_weight_arm(out.weight_options)).preset_gate;
     if (!out.weight_options.tier.profile)
         out.weight_options.tier.profile = profile::parse(model_data::inkling2_mini::presets::default_);
     // The configured lanes (--slots, else the lane rows): a startup fact, the ceiling the cohort may reach.

@@ -2,12 +2,17 @@
 
 #include "gemma4/prefill/prefill.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/serve/greedy_row_selection.hpp"
+#include "strix/serve/host_draft_round.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace strix::gemma4::engine {
 namespace {
@@ -63,6 +68,9 @@ struct Gemma4CohortDecoder::Slot {
     std::size_t processed = 0;  // prompt rows committed
     std::uint32_t pending = 0;  // the greedy token after the last committed row (the drafter's anchor)
     bool has_pending = false;
+    std::optional<DraftSession::RoundProposal> proposal;
+    std::uint32_t proposal_room = 0;
+    std::uint64_t proposal_position = 0;
     // The staged window: its first row in the staged pass and its first position.
     std::size_t staged_row = 0;
     std::uint64_t staged_position = 0;
@@ -74,17 +82,19 @@ struct Gemma4CohortDecoder::Slot {
         state.reset();
         processed = 0;
         has_pending = false;
+        proposal.reset();
         staged_rows = 0;
     }
 };
 
-Gemma4CohortDecoder::Gemma4CohortDecoder(Backend& backend, DraftFactory drafts)
-    : backend_(backend), drafts_(std::move(drafts)), chunk_(backend.prefill_chunk_rows()) {
-    if (drafts_) {
+Gemma4CohortDecoder::Gemma4CohortDecoder(Backend& backend, DraftFactory drafts, std::uint32_t draft_k)
+    : backend_(backend), drafts_(std::move(drafts)), draft_k_(std::min(draft_k, kPassRows - 1U)),
+      chunk_(backend.prefill_chunk_rows()) {
+    if (device_drafts()) {
         // The factory's sessions are of one kind: one probe answers for all of them.
         auto probe = drafts_();
         if (!probe) drafts_ = {};
-        else multi_stream_ = probe->multi_stream_candidate();
+        else multi_stream_ = probe->multi_stream_candidate() && strix::env_flag_default_on("STRIX_G4_DRAFT_MULTI");
     }
 }
 Gemma4CohortDecoder::~Gemma4CohortDecoder() = default;
@@ -136,7 +146,7 @@ void Gemma4CohortDecoder::start(Slot& s) {
     s.state = backend_.create_stream(prompt + s.max_tokens);
     require(s.state && s.state->frontier() == 0U, "backend must provide a fresh stream");
     s.state->bind_request(prompt, 1U);
-    if (drafts_ && !s.sampled && s.mode != DraftMode::off && dflash::enabled_from_environment()) s.draft = drafts_();
+    if (device_drafts() && !s.sampled && s.mode != DraftMode::off && dflash::enabled_from_environment()) s.draft = drafts_();
     if (s.draft) s.draft->attach(*s.state);
 }
 
@@ -272,12 +282,8 @@ ForwardResult Gemma4CohortDecoder::forward(std::span<const RowPlan> plans) {
 
 // The greedy winner of a row: the backend's device winner, else the shared tie rule over the capped logits.
 std::uint32_t Gemma4CohortDecoder::pick(const ForwardResult& out, std::size_t row) const {
-    if (out.device_checked) {
-        require(out.selected[row] < out.vocab, "device winner outside vocabulary");
-        return out.selected[row];
-    }
-    std::uint64_t draws = 0;
-    return select_token(std::span<const float>(out.logits.data() + row * out.vocab, out.vocab), Sampling{}, draws);
+    if (out.device_checked) return strix::serve::select_greedy_row(out.vocab, {}, out.selected[row]);
+    return strix::serve::select_greedy_row(out.vocab, std::span(out.logits).subspan(row * out.vocab, out.vocab));
 }
 
 void Gemma4CohortDecoder::stage_context(Slot& s, const ForwardResult& out, std::size_t first_row, std::size_t rows,
@@ -383,6 +389,7 @@ void Gemma4CohortDecoder::commit_slot_rows(std::span<const strix::serve::SlotRow
         const auto kept = keep[i];
         contract(kept <= s.staged_rows, "Gemma4 cohort: kept rows beyond the staged window");
         if (kept == 0U) {
+            if (s.draft) s.draft->discard();
             s.tx.reset();  // the overlay is discarded unpublished
             s.staged_rows = 0;
             continue;
@@ -400,21 +407,52 @@ void Gemma4CohortDecoder::commit_slot_rows(std::span<const strix::serve::SlotRow
     }
 }
 
+std::uint32_t Gemma4CohortDecoder::proposal_room(const Slot& s, std::uint32_t room) const {
+    // Match the Coordinator's context reservation.
+    if (!s.draft || !s.state || !s.has_pending || s.state->frontier() + 7U >= backend_.config().max_positions)
+        return 0U;
+    return std::min(room, draft_k_);
+}
+
+void Gemma4CohortDecoder::propose_slots(std::span<const strix::serve::CohortProposal> lanes) {
+    for (auto& s : slots_) s->proposal.reset();
+    if (lanes.size() < 2U) return;
+    contract(lanes.size() <= slots_.size(), "Gemma4 cohort: too many proposal lanes");
+    std::array<DraftRoundOffer, kPassRows> offers{};
+    std::array<std::optional<DraftSession::RoundProposal>, kPassRows> replies{};
+    std::size_t count = 0;
+    for (auto lane : lanes) {
+        auto& s = slot(lane.lane);
+        lane.room = proposal_room(s, lane.room);
+        if (!lane.room || lane.output != strix::serve::CohortOutput::greedy ||
+            lane.position != s.state->frontier() || lane.pending != s.pending) continue;
+        offers[count++] = {s.draft.get(), lane, true};
+    }
+    strix::serve::collect_host_draft_round(std::span(offers).first(count), std::span(replies).first(count));
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& lane = offers[i].lane;
+        auto& s = slot(lane.lane);
+        s.proposal = std::move(replies[i]);
+        s.proposal_room = lane.room;
+        s.proposal_position = lane.position;
+    }
+}
+
 void Gemma4CohortDecoder::propose_slot(std::uint32_t index, std::uint32_t room, std::vector<std::uint32_t>& tokens,
                                        std::vector<double>& probability) {
     tokens.clear();
     probability.clear();
     auto& s = slot(index);
-    if (!s.draft || !s.state || !s.has_pending || room == 0U) return;
-    const std::uint64_t position = s.state->frontier();
-    // The Coordinator's position reservation: no window within 7 rows of the context end.
-    if (position + 7U >= backend_.config().max_positions) return;
-    const auto k = std::min<std::uint32_t>(room, 7U);
-    const auto proposal = s.draft->propose_window(s.pending, position, k);
-    for (std::uint32_t d = 0; d < k; ++d) {
-        require(proposal[d] < backend_.config().vocab, "draft token outside vocabulary");
-        tokens.push_back(proposal[d]);
-    }
+    auto queued = std::exchange(s.proposal, std::nullopt);
+    const auto k = proposal_room(s, room);
+    if (!k) return;
+    const auto position = s.state->frontier();
+    const auto draft = queued && s.proposal_position == position && s.proposal_room == k
+        ? queued->draft : s.draft->propose_admitted(s.pending, position, k, true);
+    require(draft.window <= draft.drafted && draft.drafted <= k, "invalid cohort proposal window");
+    for (const auto token : std::span(draft.tokens).first(draft.window))
+        require(token < backend_.config().vocab, "draft token outside vocabulary");
+    tokens.assign(draft.tokens.begin(), draft.tokens.begin() + draft.window);
 }
 
 strix::serve::PrefillGroupCapacity Gemma4CohortDecoder::prefill_group_capacity() const {
@@ -511,8 +549,21 @@ strix::serve::PromptPieceRule Gemma4CohortDecoder::prefill_piece_rule() const {
 strix::serve::CohortConfig cohort_config(const Backend& backend, const Gemma4CohortDecoder& decoder, std::uint32_t decoding_rows) {
     strix::serve::CohortConfig config;
     config.context_draft = false;  // the Coordinator drafts from the engine drafter only
-    config.max_draft = decoder.device_drafts() ? 7U : 0U;
-    if (decoder.device_drafts() && !decoder.multi_stream_drafts()) config.max_draft_by_live = {7U, 0U};
+    config.max_draft = decoder.draft_limit();
+    config.sampled_drafts = false;  // position-coupled plain sampling uses only the target's scores
+    if (decoder.proposes_in_round()) {
+        auto& lanes = config.lane_speculation;
+        lanes.enabled = true;
+        lanes.model_only = true;
+        lanes.batch_verify = true;
+        // The attached draft session owns model offers at every width, including C1.
+        config.exact_schedule = true;
+        lanes.max_live = Gemma4CohortDecoder::kPassRows;
+        lanes.max_rows = config.max_draft + 1U;
+        lanes.verify_pass = strix::serve::MixedVerifyPass::single;
+    } else if (config.max_draft) {
+        config.max_draft_by_live = {config.max_draft, 0U};
+    }
     const auto chunk = backend.prefill_chunk_rows();
     config.prompt_slice = chunk != 0U ? static_cast<std::uint32_t>(chunk) : 64U;
     const auto rule = decoder.prefill_piece_rule();

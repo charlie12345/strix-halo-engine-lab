@@ -1267,7 +1267,7 @@ struct PleTailRows {
     float epsilon;
 };
 bool ple_fused_decode_tail() {
-    static const bool enabled = strix::envcfg::flag("STRIX_DECODE_PLE_FUSED", false);
+    static const bool enabled = strix::envcfg::flag("STRIX_DECODE_PLE_FUSED", true);
     return enabled;
 }
 

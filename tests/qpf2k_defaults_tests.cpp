@@ -386,7 +386,7 @@ void record_launch_switches() {
     for (const auto* key : {"STRIX_PREFILL_MOE_MERGE_VEC", "STRIX_PREFILL_FINAL_CONE",
                             "STRIX_QSA_DECODE_ATTN_V2", "STRIX_QSA_DECODE_VALUE_V2",
                             "STRIX_QSA_DECODE_FUSED_MAXIMA", "STRIX_MOE_R1_GLUE_FUSE",
-                            "STRIX_MOE_R1_TAIL_FOLD"}) {
+                            "STRIX_MOE_R1_TAIL_FOLD", "STRIX_MOE_WAVE_AHEAD"}) {
         const EnvSetting control(key);
         control.set(nullptr);
         expect(qpf2k::long_context_item_enabled(key, false), key);

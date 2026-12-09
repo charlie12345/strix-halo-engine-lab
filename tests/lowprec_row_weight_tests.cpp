@@ -395,6 +395,14 @@ void cuda_head_width_bands() {
 }
 
 void cuda_attention_projection_phases() {
+    require(lp::tensor_fp8_split_group_admits(512U, false, 4U) &&
+            lp::tensor_fp8_split_group_admits(512U, false, 1U) &&
+            !lp::tensor_fp8_split_group_admits(512U, true, 4U) &&
+            lp::tensor_fp8_split_group_admits(lp::kTensorW8A16MaxRows, true, 4U) &&
+            !lp::tensor_fp8_split_group_admits(0U, false, 4U) &&
+            !lp::tensor_fp8_split_group_admits(512U, false, 0U) &&
+            !lp::tensor_fp8_split_group_admits(512U, false, lp::kTensorAttentionMaxSplits + 1U),
+            "native FP8 grouping preserves admitted member split plans and declines row bands");
     using enum lp::TensorWeight;
     namespace profile = strix::profile;
     constexpr profile::TensorWeights formats{.qkvr = e4m3_row, .wo = e4m3_row};
@@ -561,7 +569,26 @@ void cuda_head_all_rows_switch() {
     const auto turbo = resolve(profile::Name::turbo, false);
     require(turbo.head_activation == lp::TensorActivationPolicy::by_rows && turbo.cuda_head_all_rows,
             "TURBO CUDA default binds the all-rows head");
+    // TURBO default form "wide": the BF16 head (and its screen) on rows <= 16, the INT8 band above.
+    require(turbo.cuda_head_narrow_bf16 && !fast.cuda_head_narrow_bf16, "TURBO CUDA default is the wide-rows head");
+    const auto turbo_policy = turbo.head_policy();
+    require(turbo_policy.retain_bf16(), "TURBO default keeps the BF16 head image for the narrow rows");
+    for (unsigned rows = 1U; rows <= 512U; ++rows)
+        require(turbo_policy.choose(rows) == (rows > lp::kTensorW8A16MaxRows ? Choice::w8a8 : Choice::incumbent),
+                "TURBO default head: BF16 up to 16 rows, per-row W8A8 above");
+    const auto turbo_hip = resolve(profile::Name::turbo, true);
+    require(!turbo_hip.cuda_head_all_rows && !turbo_hip.cuda_head_narrow_bf16, "the TURBO default is CUDA only");
+    set_head_all_rows("wide");
+    require(resolve(profile::Name::turbo, false).cuda_head_narrow_bf16 &&
+            resolve(profile::Name::fast, false).cuda_head_narrow_bf16, "explicit wide on FAST and TURBO");
     set_head_all_rows("1");
+    const auto turbo_all = resolve(profile::Name::turbo, false);
+    require(turbo_all.cuda_head_all_rows && !turbo_all.cuda_head_narrow_bf16 && !turbo_all.head_policy().retain_bf16(),
+            "TURBO =1 keeps the INT8 head on every row (previous default)");
+    for (unsigned rows = 1U; rows <= 512U; ++rows)
+        require(turbo_all.head_policy().choose(rows) ==
+                    (rows > lp::kTensorW8A16MaxRows ? Choice::w8a8 : Choice::w8a16),
+                "TURBO =1: W8A16 up to 16 rows, per-row W8A8 above");
     const auto fast_on = resolve(profile::Name::fast, false);
     require(fast_on.head_activation == lp::TensorActivationPolicy::by_rows && fast_on.cuda_head_activation8 &&
             fast_on.cuda_head_all_rows, "FAST CUDA takes the all-rows switch");

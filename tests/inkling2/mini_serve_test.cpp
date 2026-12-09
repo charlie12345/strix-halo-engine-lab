@@ -14,6 +14,7 @@
 #include "strix/serve/replica_router.hpp"
 #include "strix/serve/resident_dense_policy.hpp"
 #include "strix/serve/speculation_grant.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 
 #include <algorithm>
@@ -36,6 +37,42 @@
 namespace {
 namespace sv = strix::serve;
 namespace mini = strix::inkling2;
+
+// A TURBO resolution on HIP (CLI parse or served run) binds turbo-wide as its tier default (Preset::tier_default) and
+// exports its members to the process once, as a real process does. This test resolves many tiers and backends in one
+// process, so each such call restores the members' previous values when it returns.
+class PresetEnvRestore {
+public:
+    PresetEnvRestore() {
+        for (const auto& member : mini::mini_serve_preset::kTurboWideMembers) keep(member.env);
+        for (const auto& member : mini::mini_serve_preset::kTurboWidePlainMembers) keep(member.env);
+    }
+    PresetEnvRestore(const PresetEnvRestore&) = delete;
+    PresetEnvRestore& operator=(const PresetEnvRestore&) = delete;
+    ~PresetEnvRestore() {
+        for (const auto& [name, value] : saved_) {
+#ifdef _WIN32
+            (void)_putenv_s(name.c_str(), value ? value->c_str() : "");
+#else
+            (void)(value ? setenv(name.c_str(), value->c_str(), 1) : unsetenv(name.c_str()));
+#endif
+        }
+    }
+
+private:
+    void keep(std::string_view env) {
+        const std::string name(env);
+        const char* value = strix::envcfg::lookup_unrecorded(name.c_str());
+        saved_.emplace_back(name, value ? std::optional<std::string>(value) : std::nullopt);
+    }
+    std::vector<std::pair<std::string, std::optional<std::string>>> saved_;
+};
+
+template <class... Args>
+int isolated_run(Args&&... args) {
+    const PresetEnvRestore restore;
+    return sv::run(std::forward<Args>(args)...);
+}
 
 // Served decode form: HIP packs only with the admitted lever; CUDA runs the command line's packed form at every width.
 static_assert(strix::inkling2::mini_packed_decode_for_slots(true, strix::inkling2::kMiniExpertBatchDecodeMinSlots - 1U));
@@ -449,7 +486,7 @@ void conversations(const char* root) {
         std::vector<char*> argv;
         for (auto& arg : args) argv.push_back(arg.data());
         std::ostringstream out, error;
-        if (sv::run(static_cast<int>(argv.size()), argv.data(), factories, out, error, shell) != 0)
+        if (isolated_run(static_cast<int>(argv.size()), argv.data(), factories, out, error, shell) != 0)
             throw std::runtime_error(error.str());
         return replies;
     };
@@ -941,6 +978,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
         if (tier) args.insert(args.end(), {"--profile", tier});
         std::vector<char*> argv;
         for (auto& arg : args) argv.push_back(arg.data());
+        const PresetEnvRestore restore;
         return mini::cli::parse(static_cast<int>(argv.size()), argv.data(), family, backend);
     };
     const auto refuses = [](const auto& action, std::string_view diagnostic) {
@@ -998,6 +1036,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                     return sv::BpeTokenizer::from_parts({"a", "b", "c", "d"}, {1, 1, 1, 1}, {}, "o200k");
                 }, {});
             for (const auto* tier : {"fast", "turbo"}) {
+                const PresetEnvRestore restore_tier;  // a TURBO case's tier-default exports end with it
                 sv::ServeShell shell;
                 shell.registry_root = root.string();
                 bool listening = false;
@@ -1007,7 +1046,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                 for (auto& argument : arguments) argv.push_back(argument.data());
                 std::ostringstream out, error;
                 loaded.reset();
-                const auto status = sv::run(static_cast<int>(argv.size()), argv.data(), native_factories, out, error, shell);
+                const auto status = isolated_run(static_cast<int>(argv.size()), argv.data(), native_factories, out, error, shell);
                 if (status != 0) throw std::runtime_error(error.str());
                 require(listening && loaded && loaded->checkpoint == checkpoint.string() &&
                         loaded->tokenizer == (directory / "tokenizer.json").string() && loaded->speculation,
@@ -1045,6 +1084,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
     for (const auto* backend : {"hip", "cuda"}) {
         selection.arguments[3] = backend;
         for (const auto* tier : {"fast", "turbo", "exact"}) {
+            const PresetEnvRestore restore_tier;  // a TURBO case's tier-default exports end with it
             const bool exact = std::string_view(tier) == "exact";
             set_w4a4_env(exact || std::string_view(backend) == "hip" ? nullptr : "mse");
             selection.arguments.back() = tier;
@@ -1071,8 +1111,13 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                             mini::mini_experts_nvfp4(server_startup) == (value ? narrow : hip && !exact),
                         "the bound architecture decides the same coda default for CLI and server");
                 const auto expected_draft = exact ? strix::lowprec::TensorWeight::bf16 : strix::lowprec::TensorWeight::int8_row;
-                require(mini::mini_tensor_weights(cli_startup, hip).drafter == expected_draft &&
-                            mini::mini_tensor_weights(server_startup, hip).drafter == expected_draft,
+                // HIP TURBO binds turbo-wide by default (Preset::tier_default): its W6 drafter member decides the
+                // image there; CLI and server still select the same one.
+                const bool tier_preset = hip && std::string_view(tier) == "turbo";
+                const auto cli_draft = mini::mini_tensor_weights(cli_startup, hip).drafter;
+                const auto server_draft = mini::mini_tensor_weights(server_startup, hip).drafter;
+                require(cli_draft == server_draft && (tier_preset ? cli_draft != strix::lowprec::TensorWeight::bf16
+                                                                  : cli_draft == expected_draft),
                         "CLI and server select the same startup draft image");
                 using strix::session::kv_precision::Precision;
                 require(cli.kv.precision == Precision::bf16 && loaded->kv.precision == Precision::bf16 &&
@@ -1089,7 +1134,9 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                 }
                 require(loaded->checkpoint == "MODEL.safetensors" &&
                         loaded->tier == cli.tier.profile &&
-                        loaded->experts_nvfp4 == narrow && loaded->experts_nvfp4 == mini::mini_experts_nvfp4(cli.tier) &&
+                        // unset on HIP TURBO: the turbo-wide tier default binds the narrow experts (CLI == server)
+                        (loaded->experts_nvfp4 == narrow || (tier_preset && !value)) &&
+                        loaded->experts_nvfp4 == mini::mini_experts_nvfp4(cli.tier) &&
                         loaded->moe_w4a4 == cli.moe_w4a4 &&
                         loaded->combine_image == mini::mini_combine_image(cli.tier) &&
                         loaded->prepared_round_fold == mini::mini_prepared_round_fold(cli.tier) &&
@@ -1115,6 +1162,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
     for (const auto* backend : {"hip", "cuda"}) {
         const bool hip = std::string_view(backend) == "hip";
         for (const auto* tier : {"exact", "fast", "turbo"}) {
+            const PresetEnvRestore restore_tier;  // a TURBO case's tier-default exports end with it
             selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", backend, "--profile", tier,
                                    "--speculation", "off"};
             loaded.reset();
@@ -1149,6 +1197,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
         set_env("STRIX_SERVE_MIXED_ROUNDS", nullptr);
         set_env("STRIX_SERVE_LANE_SPEC_MAX_LIVE", nullptr);
         for (const auto* tier : {"exact", "fast", "turbo"}) {
+            const PresetEnvRestore restore_tier;  // a TURBO case's tier-default exports end with it
             for (const unsigned slots : {1U, 8U, 64U, 0U}) {
                 selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", tier,
                                        "--context", slots == 0U ? "8192" : "4096"};
@@ -1178,6 +1227,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
         }
     }
     for (const auto* tier : {"exact", "fast", "turbo"}) {
+        const PresetEnvRestore restore_tier;  // a TURBO case's tier-default exports end with it
         selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", tier,
                                "--context", "8192", "--speculation", "off"};
         const auto service = factory->create(selection);
@@ -1244,6 +1294,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
     // Use the startup default and a larger server reservation than the actual request. The actual shared scheduler
     // and FixedKvCohort must issue the same passes and one final head as the full serial prefill.
     for (const auto* tier : {"exact", "fast", "turbo"}) {
+        const PresetEnvRestore restore_tier;  // a TURBO case's tier-default exports end with it
         selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", tier,
                                "--context", "65536", "--slots", "1", "--speculation", "off"};
         loaded.reset();
@@ -1367,19 +1418,45 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
     for (const auto* tier : {"exact", "fast", "turbo"}) {
         selection.arguments.back() = tier;
         for (const auto* value : {static_cast<const char*>(nullptr), "0", "sp4t", "sp4t-attn", "sp4t-attn-gate"}) {
+            const PresetEnvRestore restore_value;  // one process per setting: a TURBO case's exports end with it
             set_env("STRIX_INK_LOWBIT_HEAD", value);
             loaded.reset();
             const auto cli = parse_cli(tier, "hip");
             const auto service = factory->create(selection);
-            // Unset: the FAST column (TURBO inherits it) targets the SP4 arm but stays pending until its decode ladder row.
-            const bool expected = std::string_view(tier) != "exact" && value && std::string_view(value) != "0";
+            // Unset: the FAST column targets the SP4 arm but stays pending until its decode ladder row. TURBO on HIP binds
+            // turbo-wide as its tier default (0ec01855bb, measured C8 163.5 -> 196.1 tok/s), whose members include
+            // STRIX_INK_LOWBIT_HEAD=sp4t: unset there takes the SP4 head arm (kMiniSp4HeadPolicy); an explicit value wins.
+            const bool tier_default = !value && std::string_view(tier) == "turbo";
+            const bool expected =
+                tier_default || (std::string_view(tier) != "exact" && value && std::string_view(value) != "0");
             require(service && loaded && cli.weights.qualify_decode_only == expected &&
                         loaded->weight_options.qualify_decode_only == expected &&
                         loaded->weight_options.qualify == cli.weights.qualify &&
-                        (!expected || (value && std::string_view(value) != "sp4t-attn") ||
+                        (!tier_default || loaded->weight_options.qualify == &mini::kMiniSp4HeadPolicy) &&
+                        (!expected || tier_default || std::string_view(value) != "sp4t-attn" ||
                          loaded->weight_options.qualify == &strix::weight::kAttentionHeadSP4TPolicy),
                     "CLI and server take the same SP4 attention + head decode arm");
         }
+    }
+    // The tier default refuses nothing: an explicit weight arm (--qualify-q8) leaves it unbound (strix-decline line) and
+    // the TURBO column runs, CLI and server alike; an explicit STRIX_INK_LOWBIT_HEAD next to it is still refused.
+    {
+        const PresetEnvRestore restore_tier;  // the TURBO case's tier-default exports end with it
+        selection.arguments.back() = "turbo";
+        selection.arguments.emplace_back("--qualify-q8");
+        loaded.reset();
+        const auto cli = parse_cli("turbo", "hip", {"1", "--generate", "2", "--qualify-q8"});
+        const auto service = factory->create(selection);
+        require(service && loaded && cli.weights.qualify_q8 && loaded->weight_options.qualify_q8 &&
+                    !cli.weights.qualify_decode_only && !loaded->weight_options.qualify_decode_only &&
+                    loaded->weight_options.qualify == cli.weights.qualify,
+                "TURBO tier default: --qualify-q8 runs on the TURBO column, no SP4 head arm (CLI == server)");
+        set_env("STRIX_INK_LOWBIT_HEAD", "sp4t");
+        loaded.reset();
+        require(refuses([&] { (void)factory->create(selection); }, "combines with no other weight arm"),
+                "an explicit STRIX_INK_LOWBIT_HEAD next to --qualify-q8 is still refused");
+        set_env("STRIX_INK_LOWBIT_HEAD", nullptr);
+        selection.arguments.pop_back();
     }
     selection.arguments[3] = "cuda";
     selection.arguments.back() = "fast";
@@ -1390,6 +1467,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
     set_env("STRIX_INK_LOWBIT_HEAD", nullptr);
     // The column value selects nothing on CUDA (its receipts are gfx1151): CLI and server keep the incumbent weights.
     for (const auto* tier : {"fast", "turbo"}) {
+        const PresetEnvRestore restore_tier;  // a TURBO case's tier-default exports end with it
         selection.arguments.back() = tier;
         loaded.reset();
         const auto cli = parse_cli(tier, "cuda");
@@ -1403,6 +1481,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
     // HIP declines, EXACT never runs it, an explicit 0 wins.
     set_env(strix::profile::kPresetEnv, "1");
     for (const auto* tier : {"fast", "turbo", "exact"}) {
+        const PresetEnvRestore restore_tier;  // a TURBO case's tier-default exports end with it
         selection.arguments.back() = tier;
         loaded.reset();
         const auto service = factory->create(selection);
@@ -1426,10 +1505,13 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
     loaded.reset();
     require(factory->create(selection) && loaded && !loaded->co_forward_requested,
             "the HIP preset server declines the CUDA-only provisional co-forward column");
-    selection.arguments.back() = "turbo";
-    loaded.reset();
-    require(factory->create(selection) && loaded && !loaded->block_scaled_moe_decode && !loaded->expert_gemm_turbo,
-            "the HIP preset server keeps the block-scaled TURBO column and the expert body TURBO tier off");
+    {
+        const PresetEnvRestore restore_turbo;  // the TURBO case's tier-default exports end with it
+        selection.arguments.back() = "turbo";
+        loaded.reset();
+        require(factory->create(selection) && loaded && !loaded->block_scaled_moe_decode && !loaded->expert_gemm_turbo,
+                "the HIP preset server keeps the block-scaled TURBO column and the expert body TURBO tier off");
+    }
     selection.arguments.back() = "fast";
     selection.arguments[3] = "cuda";
     set_env(strix::profile::kPresetEnv, nullptr);
@@ -1455,7 +1537,11 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
             {{1500U, 1U}, "sm_120", true, false},  {{1500U, 1U}, "", true, false},
             {{1500U, 1U}, "gfx1151", false, true},
         };
+        // The TURBO column itself: on HIP, --profile turbo binds turbo-wide as its tier default (0ec01855bb; its sp4t
+        // head arm is checked above), and STRIX_SERVE_PRESET=off is the switch that restores the column.
+        set_env(strix::profile::serve_preset::kEnv, "off");
         for (const auto* tier : {"exact", "fast", "turbo"}) {
+            const PresetEnvRestore restore_tier;  // a TURBO case's tier-default exports end with it
             selection.arguments.back() = tier;
             const auto cli = parse_cli(tier, "hip");
             require(cli.weights.qualify == nullptr, "no decode regime at parsing: the SP4 column waits for the load");
@@ -1523,9 +1609,11 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
         require(off.qualify == nullptr, "STRIX_INK_LOWBIT_HEAD=0 is the off switch in the band too");
         set_env("STRIX_INK_LOWBIT_HEAD", nullptr);
     }
-    // The one-lane SP4 attention + head row governs the server on its one-lane compact leg at every slot count.
+    // The one-lane SP4 attention + head row governs the server on its one-lane compact leg at every slot count (the
+    // TURBO column: STRIX_SERVE_PRESET=off, still set from the block above, keeps the HIP tier default out).
     for (const char* tier : {"exact", "fast", "turbo"}) {
         for (const auto* setting : {static_cast<const char*>(nullptr), "0", "sp4t-attn"}) {
+            const PresetEnvRestore restore_setting;  // one process per setting: a TURBO case's exports end with it
             set_env("STRIX_INK_LOWBIT_HEAD", setting);
             for (const auto* capacity : {"4096", "65536"}) {
                 for (const auto slots : {0U, 1U, 8U, 64U}) {
@@ -1577,6 +1665,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
             }
         }
     }
+    set_env(strix::profile::serve_preset::kEnv, nullptr);
     // Compare the entry-point resolvers after startup, with a 64-slot server
     // and a one-lane CLI using different extents inside the same pack band.
     for (const char* setting : {"0", "sp4t-attn"}) {
@@ -1638,6 +1727,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
             {{lo, 1U}, "gfx1151", false},     {{lo, 1U}, "", false},
         };
         for (const auto* tier : {"exact", "fast", "turbo"}) {
+            const PresetEnvRestore restore_tier;  // a TURBO case's tier-default exports end with it
             selection.arguments.back() = tier;
             const auto cli = parse_cli(tier, "cuda");
             for (const auto& c : cases) {
@@ -1745,6 +1835,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
     for (const char* backend : {"hip", "cuda"}) {
         selection.arguments[3] = backend;
         for (const char* tier : {"exact", "turbo"}) {
+            const PresetEnvRestore restore_tier;  // a TURBO case's tier-default exports end with it
             selection.arguments.back() = tier;
             for (const auto mode : {lp::HipGroupedFp16::off, lp::HipGroupedFp16::preweighted,
                                     lp::HipGroupedFp16::postweighted}) {
@@ -1982,7 +2073,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
     const auto run = [&](sv::ServeShell shell, std::ostream& out, std::ostream& error) {
         std::vector<char*> argv;
         for (auto& arg : strings) argv.push_back(arg.data());
-        return sv::run(static_cast<int>(argv.size()), argv.data(), factories, out, error, shell);
+        return isolated_run(static_cast<int>(argv.size()), argv.data(), factories, out, error, shell);
     };
     const auto inspect = [&] {
         std::ostringstream out, error;
@@ -2045,6 +2136,8 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         strings.insert(strings.end(), {"--speculation", "auto", "--family-inspect"});
         const auto rc = run({}, out, error);
         strings.resize(strings.size() - 3U);
+        if (rc != 0 || out.str().find(" speculation auto") == std::string::npos)
+            std::fprintf(stderr, "%s%s%s", out.str().c_str(), error.str().c_str(), "\n");
         require(rc == 0 && !created &&
                     out.str().find(" speculation auto") != std::string::npos,
                 "served speculation: auto admitted on HIP and CUDA, before any device work");
@@ -2137,7 +2230,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         std::vector<char*> argv;
         for (auto& arg : inspection) argv.push_back(arg.data());
         std::ostringstream inspected, inspect_error;
-        require(sv::run(static_cast<int>(argv.size()), argv.data(), factories, inspected, inspect_error, {}) == 0 &&
+        require(isolated_run(static_cast<int>(argv.size()), argv.data(), factories, inspected, inspect_error, sv::ServeShell{}) == 0 &&
                 inspected.str().find("\"form\":\"replica\"") != std::string::npos &&
                 inspected.str().find("\"executed_by\":\"router\"") != std::string::npos && !created,
                 "two-device Inkling inspection did not report the replica placement");
@@ -2273,7 +2366,7 @@ void hip_refuses(const char* root, W4a4 selected) {
     std::vector<char*> argv;
     for (auto& arg : strings) argv.push_back(arg.data());
     std::ostringstream out, error;
-    const auto rc = sv::run(static_cast<int>(argv.size()), argv.data(), factories, out, error, {});
+    const auto rc = isolated_run(static_cast<int>(argv.size()), argv.data(), factories, out, error, sv::ServeShell{});
     require(rc != 0 && !created, "HIP served a selected W4A4 class");
     require(error.str().find(strix::moe_core::grouped_w4a4::identity(selected)) != std::string::npos &&
                 error.str().find("CUDA only") != std::string::npos,
@@ -2319,7 +2412,7 @@ void served_zero_flag_grouped_moe(const char* root) {
         std::vector<char*> argv;
         for (auto& arg : strings) argv.push_back(arg.data());
         std::ostringstream out, error;
-        (void)sv::run(static_cast<int>(argv.size()), argv.data(), factories, out, error, {});
+        (void)isolated_run(static_cast<int>(argv.size()), argv.data(), factories, out, error, sv::ServeShell{});
         require(served.has_value(), (std::string("zero-flag HIP serve did not reach the cohort factory: ") + error.str()).c_str());
         require(!served->wide_grouped_moe, "the front-end resolution cannot bind a startup row before the device");
         const bool lossy = std::string_view(tier) != "exact";
@@ -2636,7 +2729,7 @@ void small_specification_does_not_bind_mini(const std::string& root) {
     const auto run = [&](std::vector<std::string> args, std::ostream& out, std::ostream& err) {
         std::vector<char*> argv;
         for (auto& arg : args) argv.push_back(arg.data());
-        return sv::run(static_cast<int>(argv.size()), argv.data(), factories, out, err);
+        return isolated_run(static_cast<int>(argv.size()), argv.data(), factories, out, err);
     };
     std::ostringstream alias, alias_error;
     require(run({"strix-serve", "--registry-root", root, "--model", "inkling2", "--inspect"}, alias, alias_error) == 0 &&
@@ -2794,6 +2887,7 @@ int main(int argc, char** argv) try {
     // flash, an explicit 0 keeps the image route;
     // tests/inkling2/mini_gate_cli_test.cpp pins the same table through the CLI.
     for (const auto* tier : {"exact", "fast", "turbo"}) {
+        const PresetEnvRestore restore_tier;  // a TURBO case's tier-default exports end with it
         for (const auto& [value, expected] : {std::pair<const char*, bool>{nullptr, true}, {"0", false}, {"1", true}}) {
             set_env("STRIX_INK_ATTN_PROJECTED_BIAS", value);
             wiring(argv[1], "cuda", false, false, W4a4::bf16, tier, false, false, false, {}, false, expected);
@@ -2805,6 +2899,7 @@ int main(int argc, char** argv) try {
     // tests/inkling2/mini_gate_cli_test.cpp pins the same table through the CLI.
     for (const auto* backend : {"cuda", "hip"}) {
         for (const auto* tier : {"exact", "fast", "turbo"}) {
+            const PresetEnvRestore restore_tier;  // a TURBO case's tier-default exports end with it
             for (const auto& [value, expected] :
                  {std::pair<const char*, bool>{nullptr, true}, {"0", false}, {"1", true}}) {
                 set_env("STRIX_INK_SCREENED_HEAD", value);

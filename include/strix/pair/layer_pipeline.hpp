@@ -19,10 +19,12 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "strix/lever.hpp"
@@ -121,6 +123,18 @@ inline std::function<std::size_t(const PipeHeader&, std::uint64_t)> validator(
     };
 }
 
+// Seam points of one interleaved (stage, chunk) step for an engine whose seam copies run inside its own step
+// (StageOps::step). The executor owns acquire / fence / release and their order: the step's input frame goes back
+// before its output frame is acquired (StagePipes refuses hold-and-wait), so no engine can hold a slot across a wait.
+// load(copy): every stage but the first, once, before save. copy(frame) checks the engine's header words and moves
+// the payload into the engine; it returns with the rows in the engine (then ops.fence, if bound, and release_in).
+// save(copy): every stage but the last, once. copy(frame) sizes the frame, writes the payload and the engine's header
+// words (StagePipes owns [1], [41], [43], [44]) and seals its staging, if any; then release_out.
+struct StageSeamPort {
+    using Copy = std::function<void(PipeFrame&)>;
+    std::function<void(const Copy&)> load, save;
+};
+
 // What a model binds for prefill. All engine work is stream-ordered; `fence` waits for it.
 struct StageOps {
     // Run this rank's layers for one window. tokens: the window's ids (only the first stage embeds them; others find
@@ -134,6 +148,10 @@ struct StageOps {
     // `tokens`, a later range finds its rows loaded by `seam`. Not used by the Placement form.
     std::function<void(std::span<const std::uint32_t> tokens, const Window& window, std::uint32_t first, std::uint32_t last,
                        bool head)> range;
+    // Interleaved stages, inline seams (instead of range + seam): the engine meets the stage boundary inside its own
+    // step (a chunk cursor whose seam rows are resolved by the step's dispatch). Runs stage step.stage for chunk
+    // step.chunk (layers map.cuts[stage] .. map.cuts[stage + 1]) and calls `port` at its seams (StageSeamPort).
+    std::function<void(const StageStep& step, const Window& window, bool head, const StageSeamPort& port)> step;
 };
 inline constexpr lever::Decl stage_warmup_lever{
     .name = "pair-prefill-warmup", .env = "STRIX_PAIR_PREFILL_WARMUP", .exactness = lever::Exactness::bitwise,
@@ -441,6 +459,9 @@ PrefillStats prefill_two_stage(const Placement& p, std::span<const std::uint32_t
     if (p.stages() != 2U) throw std::invalid_argument("layer pipeline: prefill_two_stage needs two stages");
     const auto count = windows(prompt.size(), width, tail_rows).size();
     options.validate = validator(identity, count, p.cuts.at(1), width + tail_rows, ops.row_bytes);
+    // A link that checks every delivered byte itself (usb4 integrity, in-process): no second host piece CRC.
+    if constexpr (requires { link.verifies_delivery(); })
+        options.delivery_verified = options.delivery_verified || link.verifies_delivery();
     const auto pipe = std::make_unique<Pipe>(
         p.stage, count, [&link](std::span<const std::byte> d) { link.send(d); },
         [&link](std::span<std::byte> d) { link.receive(d); },
@@ -759,7 +780,8 @@ inline void check_stage_map(const StageMap& map, unsigned rank, bool range_bound
     if (rank >= map.world) throw std::invalid_argument("layer pipeline: rank is outside the stage map");
     if (!range_bound) throw std::invalid_argument("layer pipeline: a stage map needs the engine's range hook");
     for (const auto& cut : map.cuts)
-        if (cut.half) throw std::invalid_argument("layer pipeline: stage maps run whole-layer cuts (a half cut is not a layer range)");
+        if (cut.half && !stage_maps_run_half_cuts)
+            throw std::invalid_argument("layer pipeline: stage maps run whole-layer cuts (a half cut is not a layer range)");
 }
 
 // Consumer-side header check of a StageMap seam (StagePipes checks [42]-[44] first): the cut word names the boundary's cut.
@@ -775,55 +797,198 @@ inline std::function<std::size_t(const PipeHeader&, std::uint64_t)> stage_valida
     };
 }
 
-// One prefill on this rank over `pipes` (built for the same map with chunks == windows(prompt, width).size() and
-// options.validate = stage_validator). Engine hooks: ops.range (layers of one stage), ops.seam, ops.fence.
-inline PrefillStats prefill(const StageMap& map, unsigned rank, std::span<const std::uint32_t> prompt, std::uint32_t width,
-                            std::uint64_t identity, StagePipes& pipes, const StageOps& ops) {
+// One-node frames of an interleaved map (the identity emulation): every stage runs on this process, a seam frame is
+// kept per (chunk, boundary) from its producer step to its consumer step. Same acquire / release surface as
+// StagePipes, host payloads (no staging); [1] carries the chunk and [43] the boundary, as on the pair wire.
+class LocalStageFrames {
+public:
+    LocalStageFrames(StageMap map, std::uint64_t chunks) : map_(std::move(map)), chunks_(chunks) {
+        for (std::uint64_t base = 0; base < chunks_; base += stage_group_chunks)
+            for (std::uint32_t s = 0; s < map_.stages(); ++s)
+                for (std::uint64_t c = base; c < std::min<std::uint64_t>(chunks_, base + stage_group_chunks); ++c)
+                    order_.push_back({s, c});
+    }
+    [[nodiscard]] unsigned rank() const { return 0U; }
+    [[nodiscard]] const StageMap& map() const { return map_; }
+    [[nodiscard]] std::uint64_t chunks() const { return chunks_; }
+    // Groups of stage_group_chunks chunks, stage-major inside a group: the merge of every rank's StagePipes order; it
+    // respects (s - 1, c) -> (s, c) and (s, c - 1) -> (s, c).
+    [[nodiscard]] std::span<const StageStep> order() const { return order_; }
+    // The one-node twin of StagePipes::InFrame: the only way to read a saved seam; released after the load fence.
+    class InFrame {
+    public:
+        InFrame(InFrame&& other) noexcept
+            : frames_(std::exchange(other.frames_, nullptr)), frame_(other.frame_), chunk_(other.chunk_),
+              boundary_(other.boundary_) {}
+        InFrame(const InFrame&) = delete;
+        InFrame& operator=(const InFrame&) = delete;
+        InFrame& operator=(InFrame&&) = delete;
+        ~InFrame() {
+            if (frames_) frames_->held_in_ = false;  // not consumed (an exception): the seam stays saved
+        }
+        PipeFrame& frame() const {
+            if (!frames_) throw std::logic_error("local stage frames: input frame used after its release");
+            return *frame_;
+        }
+        void release() {
+            if (!frames_) throw std::logic_error("local stage frames: input frame released twice");
+            std::exchange(frames_, nullptr)->release_in(chunk_, boundary_);
+        }
+
+    private:
+        friend class LocalStageFrames;
+        InFrame(LocalStageFrames& owner, PipeFrame& slot, std::uint64_t chunk, std::uint32_t boundary) noexcept
+            : frames_(&owner), frame_(&slot), chunk_(chunk), boundary_(boundary) {}
+        LocalStageFrames* frames_;
+        PipeFrame* frame_;
+        std::uint64_t chunk_;
+        std::uint32_t boundary_;
+    };
+    [[nodiscard]] InFrame load_in(std::uint64_t chunk, std::uint32_t boundary) {
+        if (held_in_) throw std::logic_error("local stage frames: one input frame at a time");
+        const auto found = frames_.find(Key{chunk, boundary});
+        if (found == frames_.end()) throw std::logic_error("local stage frames: no saved seam for this (stage, chunk) step");
+        held_in_ = true;
+        return InFrame(*this, found->second, chunk, boundary);
+    }
+    PipeFrame& acquire_out(std::uint64_t chunk, std::uint32_t boundary) {
+        if (held_in_) throw std::logic_error("local stage frames: release the step's input frame before acquiring its output");
+        if (chunk >= chunks_ || boundary + 1U >= map_.stages()) throw std::logic_error("local stage frames: no such seam");
+        const auto [slot, fresh] = frames_.try_emplace(Key{chunk, boundary});
+        if (!fresh) throw std::logic_error("local stage frames: seam saved twice");
+        slot->second.header[1] = chunk;
+        slot->second.header[43] = boundary;
+        return slot->second;
+    }
+    void release_out(std::uint64_t, std::uint32_t) {}
+    void finish() {
+        if (held_in_ || !frames_.empty()) throw std::logic_error("local stage frames: a seam was never consumed");
+    }
+
+private:
+    using Key = std::pair<std::uint64_t, std::uint32_t>;  // (chunk, boundary)
+    void release_in(std::uint64_t chunk, std::uint32_t boundary) {
+        if (!held_in_ || !frames_.erase(Key{chunk, boundary})) throw std::logic_error("local stage frames: release of a frame not held");
+        held_in_ = false;
+    }
+    StageMap map_;
+    std::uint64_t chunks_ = 0;
+    std::vector<StageStep> order_;
+    std::map<Key, PipeFrame> frames_;
+    bool held_in_ = false;
+};
+
+namespace detail {
+// The one step loop of an interleaved prefill, over StagePipes (a pair rank) or LocalStageFrames (one node).
+// range form: load + check + seam + fence + release_in, layers, acquire_out + stamp + seam + seal + release_out.
+// step form: the engine runs its step and calls the port; the port runs the same acquire / release order.
+template <class Frames>
+PrefillStats run_stage_steps(const StageMap& map, unsigned rank, std::span<const Window> ws, std::span<const std::uint32_t> prompt,
+                             std::uint64_t identity, Frames& frames, const StageOps& ops) {
     using Clock = std::chrono::steady_clock;
     const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
-    check_stage_map(map, rank, static_cast<bool>(ops.range));
-    const auto ws = windows(prompt.size(), width);
-    if (pipes.rank() != rank || pipes.chunks() != ws.size() || pipes.map().world != map.world || pipes.map().cuts != map.cuts)
+    if (static_cast<bool>(ops.range) == static_cast<bool>(ops.step))
+        throw std::invalid_argument("layer pipeline: a stage map binds exactly one of ops.range and ops.step");
+    if (ws.empty()) throw std::invalid_argument("layer pipeline: a stage prefill needs a window");
+    for (const auto& w : ws)
+        if (w.rows == 0U || std::size_t(w.start) + w.rows > prompt.size())
+            throw std::invalid_argument("layer pipeline: a stage window is empty or outside the prompt");
+    if (frames.rank() != rank || frames.chunks() != ws.size() || frames.map().world != map.world || frames.map().cuts != map.cuts)
         throw std::invalid_argument("layer pipeline: stage pipes were built for another rank, map or window count");
     const std::uint32_t last_stage = map.stages() - 1U;
     PrefillStats stats;
     stats.window_ms.assign(ws.size(), 0.0);
     const auto begin = Clock::now();
-    for (const auto step : pipes.order()) {
+    for (const auto step : frames.order()) {
         const auto& win = ws[static_cast<std::size_t>(step.chunk)];
         const auto tokens = prompt.subspan(win.start, win.rows);
         const auto bytes = std::size_t(win.rows) * ops.row_bytes;
+        const bool head = step.stage == last_stage && step.chunk + 1U == ws.size();
         const auto t0 = Clock::now();
-        if (step.stage > 0U) {
+        // The step's input: acquire, engine copy, fence (the slot is reused only after its rows are in the engine),
+        // release, all before the step may acquire its output.
+        const auto load = [&](const StageSeamPort::Copy& copy) {
             const std::uint32_t boundary = step.stage - 1U;
-            auto& frame = pipes.acquire_in(step.chunk, boundary);
-            stats.wait_ms += ms(Clock::now() - t0);
-            const auto& h = frame.header;
-            if (h[w_start] != win.start || h[w_rows] != win.rows || h[w_tokens] != fnv(14695981039346656037ULL, tokens))
-                throw std::runtime_error("layer pipeline stage seam window does not match this stage's window (position, rows, tokens)");
-            ops.seam(frame, false, bytes);
-            ops.fence();            // the slot is reused only after its rows are in the engine
-            pipes.release_in(step.chunk, boundary);
-        }
-        ops.range(tokens, win, map.cuts[step.stage].layer, map.cuts[step.stage + 1U].layer,
-                  step.stage == last_stage && step.chunk + 1U == ws.size());
-        if (step.stage < last_stage) {
+            const auto w0 = Clock::now();
+            auto in = frames.load_in(step.chunk, boundary);
+            stats.wait_ms += ms(Clock::now() - w0);
+            copy(in.frame());
+            if (ops.fence) ops.fence();
+            in.release();   // before this step's compute and output acquire (the frames refuse hold-and-wait)
+        };
+        const auto save = [&](const StageSeamPort::Copy& copy) {
             const auto s0 = Clock::now();
-            auto& frame = pipes.acquire_out(step.chunk, step.stage);   // StagePipes owns [1], [41], [43], [44]
-            auto& h = frame.header;
-            h[w_magic] = seam_magic; h[w_start] = win.start; h[w_rows] = win.rows; h[w_bytes] = bytes; h[w_identity] = identity;
-            h[w_tokens] = fnv(14695981039346656037ULL, tokens); h[w_cut] = map.cuts[step.stage + 1U].wire();
-            frame.resize(bytes);
-            ops.seam(frame, true, bytes);
-            if (frame.staging) frame.staging->seal(bytes);
-            pipes.release_out(step.chunk, step.stage);
+            auto& frame = frames.acquire_out(step.chunk, step.stage);   // the frames own [1], [41], [43], [44]
+            copy(frame);
+            frames.release_out(step.chunk, step.stage);
             stats.seal_ms += ms(Clock::now() - s0);
+        };
+        if (ops.step) {
+            bool loaded = false, saved = false;
+            const StageSeamPort port{
+                [&](const StageSeamPort::Copy& copy) {
+                    if (step.stage == 0U || loaded || saved)
+                        throw std::logic_error("layer pipeline step: a stage loads its input seam once, before its save (none on stage 0)");
+                    loaded = true;
+                    load(copy);
+                },
+                [&](const StageSeamPort::Copy& copy) {
+                    if (step.stage == last_stage || saved || (step.stage != 0U && !loaded))
+                        throw std::logic_error("layer pipeline step: a stage saves its output seam once, after its load (none on the last stage)");
+                    saved = true;
+                    save(copy);
+                }};
+            ops.step(step, win, head, port);
+            if ((step.stage != 0U && !loaded) || (step.stage != last_stage && !saved))
+                throw std::logic_error("layer pipeline step: the engine skipped a seam of its stage step");
+        } else {
+            if (step.stage > 0U) load([&](PipeFrame& frame) {
+                const auto& h = frame.header;
+                if (h[w_start] != win.start || h[w_rows] != win.rows || h[w_tokens] != fnv(14695981039346656037ULL, tokens))
+                    throw std::runtime_error("layer pipeline stage seam window does not match this stage's window (position, rows, tokens)");
+                ops.seam(frame, false, bytes);
+            });
+            ops.range(tokens, win, map.cuts[step.stage].layer, map.cuts[step.stage + 1U].layer, head);
+            if (step.stage < last_stage) save([&](PipeFrame& frame) {
+                auto& h = frame.header;
+                h[w_magic] = seam_magic; h[w_start] = win.start; h[w_rows] = win.rows; h[w_bytes] = bytes; h[w_identity] = identity;
+                h[w_tokens] = fnv(14695981039346656037ULL, tokens); h[w_cut] = map.cuts[step.stage + 1U].wire();
+                frame.resize(bytes);
+                ops.seam(frame, true, bytes);
+                if (frame.staging) frame.staging->seal(bytes);
+            });
         }
         stats.window_ms[static_cast<std::size_t>(step.chunk)] += ms(Clock::now() - t0);
     }
-    pipes.finish();
+    frames.finish();
     stats.total_ms = ms(Clock::now() - begin);
     return stats;
+}
+} // namespace detail
+
+// One prefill on this rank over `pipes` (built for the same map with chunks == ws.size() and options.validate =
+// stage_validator for the range form, the engine's validator for the step form). Engine hooks: ops.range (layers of
+// one stage) + ops.seam, or ops.step (inline seams); ops.fence. `ws`: the engine's windows in prompt order (the same
+// windows on every stage and on the single-rank path: the bits depend on them).
+inline PrefillStats prefill(const StageMap& map, unsigned rank, std::span<const Window> ws, std::span<const std::uint32_t> prompt,
+                            std::uint64_t identity, StagePipes& pipes, const StageOps& ops) {
+    check_stage_map(map, rank, true);
+    return detail::run_stage_steps(map, rank, ws, prompt, identity, pipes, ops);
+}
+inline PrefillStats prefill(const StageMap& map, unsigned rank, std::span<const std::uint32_t> prompt, std::uint32_t width,
+                            std::uint64_t identity, StagePipes& pipes, const StageOps& ops) {
+    const auto ws = windows(prompt.size(), width);
+    return prefill(map, rank, std::span<const Window>(ws), prompt, identity, pipes, ops);
+}
+// The same steps on one node (identity emulation of the pair): every stage of `map` in LocalStageFrames order. A
+// one-stage map (cuts 0, layers) runs the step loop unsplit (no seam), the reference of the emulation itself.
+inline PrefillStats prefill_local(const StageMap& map, std::span<const Window> ws, std::span<const std::uint32_t> prompt,
+                                  std::uint64_t identity, const StageOps& ops) {
+    if (map.stages() > 1U) check_stage_map(map, 0U, true);
+    else if (map.cuts.size() != 2U || map.cuts.front() != StageCut(0U) || map.cuts.back().half || map.cuts.back().layer == 0U)
+        throw std::invalid_argument("layer pipeline: a one-stage local map spans 0..layers with whole-layer cuts");
+    LocalStageFrames frames(map, ws.size());
+    return detail::run_stage_steps(map, 0U, ws, prompt, identity, frames, ops);
 }
 
 // Greedy decode over the same map. Seams move to the next rank, wrapping from the last rank to rank 0

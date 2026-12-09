@@ -82,6 +82,7 @@ struct HipHyperMixLauncherConfig {
     // it had before the `activation` rounding, into the op's router-input write (third write). Requires bf16 activation.
     bool fp32_router_copy = false;
     std::shared_ptr<HipHyperMixArithmeticStats> arithmetic_stats;
+    bool prefill_hc_recompute_default = false;
 };
 
 // Called on the eager prefill owner's setup stream. Tail owners share the model's bank.

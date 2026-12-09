@@ -24,6 +24,8 @@ class Handler(BaseHTTPRequestHandler):
         status = {"state": "ready", "capacity": {"slots_total": 1}}
         if self.server.worker_id is not None:
             status["worker_instance_id"] = self.server.worker_id
+        if self.server.execution is not None:
+            status["execution_identity"] = self.server.execution
         body = json.dumps(status).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
@@ -38,6 +40,7 @@ class Handler(BaseHTTPRequestHandler):
 def worker(worker_id):
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.worker_id = worker_id
+        server.execution = None
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
@@ -47,13 +50,17 @@ def worker(worker_id):
             thread.join()
 
 
-def run(router, description, a, b, refusal=None):
+def run(router, description, a, b, refusal=None, pair=False):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
     cmd = [router, "--description", str(description), "--listen", f"127.0.0.1:{port}",
            "--replica", f"http://127.0.0.1:{a.server_port}",
            "--replica", f"http://127.0.0.1:{b.server_port}", "--poll-ms", "20"]
+    if pair:
+        cmd.append("--pair")
+        inspected = subprocess.run(cmd + ["--print-effective-config"], check=True, capture_output=True, text=True)
+        assert json.loads(inspected.stdout)["pair_decode"] == "replica", inspected.stdout
     with (tempfile.TemporaryFile(mode="w+", encoding="utf-8", dir=description.parent) as log,
           subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT) as proc):
         def output():
@@ -107,4 +114,9 @@ if __name__ == "__main__":
         run(sys.argv[1], description, a, b, "worker_instance_id")
         b.worker_id = "second"
         run(sys.argv[1], description, a, b)
-    print("replica router admission: duplicate and missing IDs refused, distinct IDs served and rechecked")
+        run(sys.argv[1], description, a, b, "execution_identity", pair=True)
+        a.execution, b.execution = "pack|fast", "pack|exact"
+        run(sys.argv[1], description, a, b, "execution_identity differs", pair=True)
+        b.execution = a.execution
+        run(sys.argv[1], description, a, b, pair=True)
+    print("replica router admission: duplicate and missing IDs and executions refused, equal executions served and rechecked")

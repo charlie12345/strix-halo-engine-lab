@@ -86,6 +86,14 @@ void launch_hip_mtp_fast_moe_rows(std::span<const HipMtpFastMoeViews> views,void
 void register_hip_mtp_draft_q4(const void* q8,std::uint64_t elements,void* stream,
     std::shared_ptr<const void> source_owner={},std::uint64_t generation=0,ModelContentIdentity content={});
 const void* hip_mtp_draft_q4(const void* q8) noexcept;
+// Which launchers read the registered copies. The batched draft launchers (prompt priming rows, the multi-session
+// draft batch: launch_hip_mtp_input_fusion_{draft,prime}_rows, launch_hip_mtp_fast_moe_rows,
+// launch_hip_mtp_draft_q8_gemv_rows) implement only the copy branch and always read them (hip_mtp_draft_q4). The
+// one-token draft chain (launch_hip_mtp_draft_q8_gemv, the fast MoE, launch_hip_mtp_input_fusion_draft) reads them
+// unless the drafter's projection storage is the loaded Q8_0 (spec::MtpDraftProjections::loaded), set by the runtime
+// for the process (one drafter per process). Proposals only.
+void set_hip_mtp_draft_q4_one_token(bool reads_copies) noexcept;
+const void* hip_mtp_draft_q4_one_token(const void* q8) noexcept;
 // Raw MTP HC mix (hidden 2560, 4 streams, rank 320, Q8 down/up, F32 norm): exact
 // staged path (inject Q8 [4][10240]) or draft split-K/lane-chain path (inject F32
 // [4][10240], 16-aligned). Null inject/injection for the head role. Workspace

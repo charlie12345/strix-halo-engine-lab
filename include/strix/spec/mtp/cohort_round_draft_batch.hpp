@@ -6,7 +6,8 @@
 // on its own stream: every draft step of every lane read the draft layer and the draft head again. The multi-session
 // draft batch (HipMtpRuntime::draft_batch_*) already runs step k of several open chains as one forward with
 // per-row positions, caches, workspaces and head replies, and every row's results equal its own chain bit for bit.
-// This lever lets the served round ask for that batch whenever two or more lanes draft.
+// This lever lets the served round ask for that batch whenever two or more lanes draft, and the private batch route's
+// cohort cycles (CLI lockstep cohort, HTTP --serve-route private, joint cycles) ask through the same rule.
 //
 // The batch's row contract preserves the per-lane proposals and proposal state. A member the batch cannot run (sampled
 // drafts, another kernel branch, an owner with other weights) declines and drafts alone, as before.
@@ -42,6 +43,31 @@ inline constexpr lever::Decl cohort_round_draft_batch_lever{
 // the lever or the binding's own full-round request (the lane-speculation opt-in) is on.
 [[nodiscard]] constexpr bool cohort_round_prefers_draft_batch(bool lever_on, bool full_round, std::size_t drafting) noexcept {
     return drafting >= 2U && (lever_on || full_round);
+}
+
+// Split only when the chosen route requested a batch. Keep the existing
+// full-round policy and all explicit batch-off overrides.
+[[nodiscard]] constexpr bool cohort_split_draft_batches(bool full_round, bool split_on, bool batch_on,
+                                                         std::size_t drafting, unsigned capacity) noexcept {
+    return (full_round || split_on) && batch_on && drafting > capacity;
+}
+
+// STRIX_MTP_DRAFT_BATCH_SPLIT: a requested batch above the head's row capacity runs as balanced physical batches.
+// Default ON. Without it, a served round in the incumbent regime (no measured regime costs, the shipped default)
+// asked for one batch of every drafting lane; above 8 lanes the batch declined on capacity and each lane drafted
+// alone (16 lanes: 16 chains, each reading the draft layer and head). Split: ceil(n / 8) batches, 16 lanes -> 2.
+// Each row equals its own chain bit for bit (the batch's row contract), so tokens are unchanged. 0 keeps the
+// incumbent: per-lane chains above capacity outside full rounds.
+[[nodiscard]] inline bool mtp_draft_batch_split() {
+    static const bool enabled = envcfg::flag("STRIX_MTP_DRAFT_BATCH_SPLIT", true);
+    return enabled;
+}
+
+// The private batch route's cohort cycles (hip_mtp_greedy_cohort_cycle: the CLI lockstep cohort, and the lockstep and
+// joint cycles of the HTTP private route) draft their sessions through the same multi-session batch under the same
+// lever. They carry no full-round request of their own, so the lever alone decides (two or more sessions).
+[[nodiscard]] constexpr bool cohort_cycle_prefers_draft_batch(bool lever_on, std::size_t drafting) noexcept {
+    return cohort_round_prefers_draft_batch(lever_on, false, drafting);
 }
 
 // Q8_0 draft head batch: the shared rows launch reads rows [0, shared) once for every joined member but has no

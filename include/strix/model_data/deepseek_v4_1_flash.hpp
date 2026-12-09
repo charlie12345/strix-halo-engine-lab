@@ -120,6 +120,10 @@ inline constexpr std::string_view expert_schedule = "route-balanced";
 inline constexpr std::int64_t ranks = 2;
 inline constexpr std::string_view wire = "reference";
 } // namespace hybrid_ep_tp
+namespace replica {
+inline constexpr std::string_view objective = "throughput";
+inline constexpr std::int64_t ranks = 2;
+} // namespace replica
 } // namespace forms
 namespace legacy_env {
 inline constexpr std::string_view STRIX_DS41_EXPERT_SLOTS = "forms.tensor.expert_partition";

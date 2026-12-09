@@ -6,6 +6,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/cohort_step_plan.hpp"
 #include "strix/serve/cohort_passes.hpp"
+#include "strix/pair/layer_pipeline.hpp"
 #include "strix/qwen_prefill_pair.hpp"
 #include "strix/qwen_prefill_pipe_dump.hpp"
 #include "strix/dist/communicator.hpp"
@@ -64,6 +65,7 @@
 
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -864,6 +866,9 @@ struct HipKnownPrefixWindow::Impl {
     std::vector<std::size_t> prefill_folded;
     std::unique_ptr<void, HipFree> hc_fold_workspace;
     std::uint64_t hc_fold_workspace_bytes = 0U, hc_fold_declined_bytes = UINT64_MAX;
+    // A capability fold of a layer-range run (pair stage, stage emulation) keeps every folded step before this layer:
+    // its workspace does not cross a seam. UINT32_MAX: the run ends with the model.
+    std::uint32_t pp_fold_end = UINT32_MAX;
 
     float* reserve_hc_fold_workspace(std::uint64_t bytes) {
         if (hc_fold_workspace_bytes >= bytes) return static_cast<float*>(hc_fold_workspace.get());
@@ -888,17 +893,6 @@ struct HipKnownPrefixWindow::Impl {
     bool pp_seam_valid = false;
     std::optional<std::uint32_t> pp_seam_layer;
     bool pp_seam_half = false;
-    // PR-3 one-node stage emulation (pipe_step active, no pair pipe): seams of the interleaved order kept by
-    // (chunk, boundary) until their consumer step, with the folded markers the pair header would carry.
-    struct PpLocalSeam {
-        std::vector<std::byte> bytes;
-        std::vector<std::uint32_t> tokens;
-        std::uint64_t position = 0;
-        std::optional<std::uint32_t> layer;
-        bool half = false;
-        std::vector<std::size_t> folded;
-    };
-    std::map<std::pair<std::uint64_t, std::uint32_t>, PpLocalSeam> pp_local_seams;
     void pp_seam(bool save, std::uint32_t seam_rows,
         const std::function<ExecutionDispatchContext(std::uint32_t)>& hc_context,
         const std::function<ExecutionDispatchContext(std::uint32_t)>& inject_context,
@@ -919,167 +913,179 @@ struct HipKnownPrefixWindow::Impl {
         const auto seam_size = static_cast<std::size_t>(seam_rows) * seam_geometry.row_bytes();
         auto& pair_context = qwen_pp::pipe_context;
         qwen_pp::PipeFrame* pair_frame = nullptr;
-        if (pair_context.pipe) {
-            if (save != (pair_context.rank == 0U)) throw std::logic_error("pair prefill seam direction mismatch");
+        // Interleaved stages (v > 1 pair and the one-node emulation): the shared executor's seam port of the running
+        // step (pair::layers::prefill / prefill_local) owns the frames, their acquire / release and their order; a stage
+        // after the first loads boundary `stage - 1`, a stage before the last saves boundary `stage`.
+        const auto* const pair_seams = pair_context.seams;
+        if (pair_seams && (!qwen_pp::pipe_step.active || !pair_context.stage_map))
+            throw std::logic_error("pair stage seam outside an interleaved step");
+        if (!pair_seams && pair_context.pipe && save != (pair_context.rank == 0U))
+            throw std::logic_error("pair prefill seam direction mismatch");
+        const auto pair_drain_start = std::chrono::steady_clock::now();
+        auto pair_wait_start = pair_drain_start;
+        if (pair_context.pipe || pair_seams) {
             // Stage B: the host returns from a chunk ahead of the device. Drain the previous chunk before waiting
             // for the next frame, so the wait is true idle time and the drain is charged to this stage's work
             // (same total: both must finish before the rows are scattered). Otherwise the device tail of every
             // chunk hides inside the frame wait and stage B looks cheaper than it is.
-            const auto pair_drain_start = std::chrono::steady_clock::now();
-            if (!save) {
-                hip_check(hipDeviceSynchronize(), "pair prefill stage drain before the frame wait");
-                if (pair_context.timeline)
-                    pair_context.timeline->add_since(pair_context.sequence, qwen_pp::pt_seam_fence, pair_drain_start);
-            }
-            const auto pair_wait_start = std::chrono::steady_clock::now();
-            pair_frame = &pair_context.pipe->acquire(pair_context.sequence);
-            if (pair_context.timeline) pair_context.timeline->add_since(pair_context.sequence, qwen_pp::pt_seam_wait, pair_wait_start);
-            std::fprintf(stderr, "qwen-pair rank=%u chunk=%llu exposed-seam-wait-ms=%.3f gpu-drain-ms=%.3f\n", pair_context.rank,
-                static_cast<unsigned long long>(pair_context.sequence),
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pair_wait_start).count(),
-                std::chrono::duration<double, std::milli>(pair_wait_start - pair_drain_start).count());
-            if (save) pair_frame->resize(seam_size);
-            if (!save) {
-                const auto& header = pair_frame->header;
-                if (header[2] != seam_position || header[3] != seam_rows || header[5] != pair_context.identity ||
-                    header[6] != qwen_pp::token_hash(seam_tokens))
-                    throw std::runtime_error("pair prefill seam identity, tokens, position or CRC mismatch");
-                prefill_folded.clear();
-                for (std::size_t marker = 0; marker < static_cast<std::size_t>(header[7]); ++marker) {
-                    const auto index = static_cast<std::size_t>(header[8U + marker]);
-                    if (!prefill || index >= prefill->tile8.mode.size()) throw std::runtime_error("pair prefill folded marker outside plan");
-                    prefill_folded.push_back(index);
+            // The drain is charged to this frame's seam-fence span below (its timeline row is known with the frame).
+            if (!save) hip_check(hipDeviceSynchronize(), "pair prefill stage drain before the frame wait");
+            pair_wait_start = std::chrono::steady_clock::now();
+            if (!pair_seams) pair_frame = &pair_context.pipe->acquire(pair_context.sequence);
+        }
+        // The seam on one frame: the two-stage pipe's, the port's (called back with it), or none (layer-split bytes).
+        const auto seam_on_frame = [&] {
+            // Timeline row of this frame: the chunk sequence of the two-stage pipe; at v > 1 the frame's own row in the
+            // stage pipes (2q outgoing, 2q + 1 incoming, pair::Pipe::timeline_row), so the engine's seam spans and the
+            // pipe's transfer spans of one frame share a row (pair_context.sequence stays 0 during a v > 1 prefill).
+            const auto pair_row = pair_frame && pair_seams ? 2U * pair_frame->header[1] + (save ? 0U : 1U) : pair_context.sequence;
+            if (pair_frame) {
+                if (pair_context.timeline) {
+                    if (!save) pair_context.timeline->add(pair_row, qwen_pp::pt_seam_fence, pair_drain_start, pair_wait_start);
+                    pair_context.timeline->add_since(pair_row, qwen_pp::pt_seam_wait, pair_wait_start);
                 }
-                pp_seam_valid = true;
+                std::fprintf(stderr, "qwen-pair rank=%u chunk=%llu exposed-seam-wait-ms=%.3f gpu-drain-ms=%.3f\n", pair_context.rank,
+                    static_cast<unsigned long long>(pair_seams ? qwen_pp::pipe_step.chunk : pair_context.sequence),
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pair_wait_start).count(),
+                    std::chrono::duration<double, std::milli>(pair_wait_start - pair_drain_start).count());
+                if (save) pair_frame->resize(seam_size);
+                if (!save) {
+                    const auto& header = pair_frame->header;
+                    if (header[2] != seam_position || header[3] != seam_rows || header[5] != pair_context.identity ||
+                        header[6] != qwen_pp::token_hash(seam_tokens) ||
+                        (pair_seams && header[4] != pair_context.stage_map->cuts.at(qwen_pp::pipe_step.stage).wire()))
+                        throw std::runtime_error("pair prefill seam identity, tokens, position, cut or CRC mismatch");
+                    prefill_folded.clear();
+                    for (std::size_t marker = 0; marker < static_cast<std::size_t>(header[7]); ++marker) {
+                        const auto index = static_cast<std::size_t>(header[8U + marker]);
+                        if (!prefill || index >= prefill->tile8.mode.size()) throw std::runtime_error("pair prefill folded marker outside plan");
+                        prefill_folded.push_back(index);
+                    }
+                    pp_seam_valid = true;
+                    pp_seam_position = seam_position;
+                    pp_seam_layer = hc_context(0).layer;
+                    pp_seam_half = seam_half;
+                    pp_seam_tokens.assign(seam_tokens.begin(), seam_tokens.end());
+                }
+            }
+            if (save) {
+                pp_seam_valid = false;
+                if (!pair_frame) pp_seam_bytes.resize(seam_size);
+                pp_seam_tokens.assign(seam_tokens.begin(), seam_tokens.end());
                 pp_seam_position = seam_position;
                 pp_seam_layer = hc_context(0).layer;
                 pp_seam_half = seam_half;
-                pp_seam_tokens.assign(seam_tokens.begin(), seam_tokens.end());
+            } else if (!pp_seam_valid || pp_seam_layer != hc_context(0).layer || pp_seam_half != seam_half || (pair_frame ? pair_frame->payload.size() : pp_seam_bytes.size()) != seam_size || pp_seam_position != seam_position ||
+                pp_seam_tokens.size() != seam_tokens.size() || !std::equal(pp_seam_tokens.begin(), pp_seam_tokens.end(), seam_tokens.begin())) {
+                throw std::invalid_argument("layer-split resume requires the same owner's saved tile, tokens and position");
             }
-        }
-        const bool pp_local = !pair_frame && qwen_pp::pipe_step.active;
-        if (pp_local && !save) {
-            const auto found = qwen_pp::pipe_step.stage == 0U ? pp_local_seams.end() :
-                pp_local_seams.find({qwen_pp::pipe_step.chunk, qwen_pp::pipe_step.stage - 1U});
-            if (found == pp_local_seams.end()) throw std::logic_error("stage emulation: no saved seam for this (stage, chunk) step");
-            pp_seam_bytes = std::move(found->second.bytes);
-            pp_seam_tokens = std::move(found->second.tokens);
-            pp_seam_position = found->second.position;
-            pp_seam_layer = found->second.layer;
-            pp_seam_half = found->second.half;
-            prefill_folded = std::move(found->second.folded);
-            pp_seam_valid = true;
-            pp_local_seams.erase(found);
-        }
-        if (save) {
-            pp_seam_valid = false;
-            if (!pair_frame) pp_seam_bytes.resize(seam_size);
-            pp_seam_tokens.assign(seam_tokens.begin(), seam_tokens.end());
-            pp_seam_position = seam_position;
-            pp_seam_layer = hc_context(0).layer;
-            pp_seam_half = seam_half;
-        } else if (!pp_seam_valid || pp_seam_layer != hc_context(0).layer || pp_seam_half != seam_half || (pair_frame ? pair_frame->payload.size() : pp_seam_bytes.size()) != seam_size || pp_seam_position != seam_position ||
-            pp_seam_tokens.size() != seam_tokens.size() || !std::equal(pp_seam_tokens.begin(), pp_seam_tokens.end(), seam_tokens.begin())) {
-            throw std::invalid_argument("layer-split resume requires the same owner's saved tile, tokens and position");
-        }
-        // Fence detached producers before packing a slot. layer-split remains synchronous;
-        // pair prefill copies its immutable snapshot on the separate per-slot stream.
-        auto* const pair_timeline = pair_frame ? pair_context.timeline : nullptr;
-        const auto pair_fence_start = pair_timeline ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        hip_check(hipDeviceSynchronize(), "layer-split seam producer fence");
-        if (pair_timeline) pair_timeline->add_since(pair_context.sequence, qwen_pp::pt_seam_fence, pair_fence_start);
-        const auto pair_pack_start = pair_timeline ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        const auto seam_stream = hip_execution_stream();
-        // Pair seam: resolve every row first; a component whose rows sit at one constant device stride is moved
-        // with one strided copy (same bytes, same order on the stream) instead of seam_rows small copies.
-        std::array<std::vector<std::uintptr_t>, 3> seam_rows_at;
-        const bool seam_batched = pair_frame && seam_rows > 1U;
-        if (seam_batched) for (auto& addresses : seam_rows_at) addresses.reserve(seam_rows);
-        for (std::uint32_t seam_row = 0; seam_row < seam_rows; ++seam_row) {
-            const auto hc_dispatch = hc_context(seam_row);
-            const auto inject_dispatch = inject_context(seam_row);
-            if (hc_dispatch.op != seam_op)
-                throw std::invalid_argument("PP seam requires one hyperconnection mix boundary for every row");
-            const std::array<ExecutionBufferAddress, 3> seam_sources{
-                resolve_dispatch_read(hc_dispatch, 0), resolve_dispatch_write(hc_dispatch, 0),
-                resolve_dispatch_read(inject_dispatch, 2)};
-            const std::array<std::size_t, 3> seam_lengths{
-                seam_geometry.hc_bytes(), seam_geometry.attention_bytes(), seam_geometry.coefficient_bytes()};
-            std::size_t seam_offset = static_cast<std::size_t>(seam_row) * seam_geometry.row_bytes();
-            for (std::size_t seam_part = 0; seam_part < seam_sources.size(); ++seam_part) {
-                const auto& seam_source = seam_sources[seam_part];
-                if (!seam_source.address || seam_source.bytes < seam_lengths[seam_part])
-                    throw std::invalid_argument("layer-split seam buffer is smaller than its wire component");
-                auto* seam_host = (pair_frame ? pair_frame->payload.data() : pp_seam_bytes.data()) + seam_offset;
-                auto* seam_device = reinterpret_cast<void*>(seam_source.address);
-                if (seam_batched) seam_rows_at[seam_part].push_back(seam_source.address);
-                else if (pair_frame) pair_frame->staging->copy(save, seam_offset, seam_device, seam_lengths[seam_part]);
-                else if (save) hip_check(hipMemcpyAsync(seam_host, seam_device, seam_lengths[seam_part], hipMemcpyDeviceToHost, seam_stream), "layer-split save seam");
-                else hip_check(hipMemcpyAsync(seam_device, seam_host, seam_lengths[seam_part], hipMemcpyHostToDevice, seam_stream), "layer-split load seam");
-                seam_offset += seam_lengths[seam_part];
+            // Fence detached producers before packing a slot. layer-split remains synchronous;
+            // pair prefill copies its immutable snapshot on the separate per-slot stream.
+            auto* const pair_timeline = pair_frame ? pair_context.timeline : nullptr;
+            const auto pair_fence_start = pair_timeline ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            // A pair load already drained the device before its frame wait and has queued nothing since (the incoming
+            // staging stream completed in finish_receive): a second device drain here is a no-op call, skipped.
+            if (save || !(pair_context.pipe || pair_seams))
+                hip_check(hipDeviceSynchronize(), "layer-split seam producer fence");
+            if (pair_timeline) pair_timeline->add_since(pair_row, qwen_pp::pt_seam_fence, pair_fence_start);
+            const auto pair_pack_start = pair_timeline ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const auto seam_stream = hip_execution_stream();
+            // Pair seam: resolve every row first; a component whose rows sit at one constant device stride is moved
+            // with one strided copy (same bytes, same order on the stream) instead of seam_rows small copies.
+            std::array<std::vector<std::uintptr_t>, 3> seam_rows_at;
+            const bool seam_batched = pair_frame && pair_frame->staging && seam_rows > 1U;
+            if (seam_batched) for (auto& addresses : seam_rows_at) addresses.reserve(seam_rows);
+            for (std::uint32_t seam_row = 0; seam_row < seam_rows; ++seam_row) {
+                const auto hc_dispatch = hc_context(seam_row);
+                const auto inject_dispatch = inject_context(seam_row);
+                if (hc_dispatch.op != seam_op)
+                    throw std::invalid_argument("PP seam requires one hyperconnection mix boundary for every row");
+                const std::array<ExecutionBufferAddress, 3> seam_sources{
+                    resolve_dispatch_read(hc_dispatch, 0), resolve_dispatch_write(hc_dispatch, 0),
+                    resolve_dispatch_read(inject_dispatch, 2)};
+                const std::array<std::size_t, 3> seam_lengths{
+                    seam_geometry.hc_bytes(), seam_geometry.attention_bytes(), seam_geometry.coefficient_bytes()};
+                std::size_t seam_offset = static_cast<std::size_t>(seam_row) * seam_geometry.row_bytes();
+                for (std::size_t seam_part = 0; seam_part < seam_sources.size(); ++seam_part) {
+                    const auto& seam_source = seam_sources[seam_part];
+                    if (!seam_source.address || seam_source.bytes < seam_lengths[seam_part])
+                        throw std::invalid_argument("layer-split seam buffer is smaller than its wire component");
+                    auto* seam_host = (pair_frame ? pair_frame->payload.data() : pp_seam_bytes.data()) + seam_offset;
+                    auto* seam_device = reinterpret_cast<void*>(seam_source.address);
+                    if (seam_batched) seam_rows_at[seam_part].push_back(seam_source.address);
+                    else if (pair_frame && pair_frame->staging) pair_frame->staging->copy(save, seam_offset, seam_device, seam_lengths[seam_part]);
+                    else if (save) hip_check(hipMemcpyAsync(seam_host, seam_device, seam_lengths[seam_part], hipMemcpyDeviceToHost, seam_stream), "layer-split save seam");
+                    else hip_check(hipMemcpyAsync(seam_device, seam_host, seam_lengths[seam_part], hipMemcpyHostToDevice, seam_stream), "layer-split load seam");
+                    seam_offset += seam_lengths[seam_part];
+                }
             }
-        }
-        if (seam_batched) {
-            const std::array<std::size_t, 3> seam_lengths{
-                seam_geometry.hc_bytes(), seam_geometry.attention_bytes(), seam_geometry.coefficient_bytes()};
-            std::size_t seam_part_offset = 0;
-            for (std::size_t seam_part = 0; seam_part < seam_rows_at.size(); ++seam_part) {
-                const auto& addresses = seam_rows_at[seam_part];
-                const auto length = seam_lengths[seam_part];
-                const auto stride = addresses[1] > addresses[0] ? addresses[1] - addresses[0] : std::uintptr_t{0};
-                bool uniform = stride >= length;
-                for (std::size_t row = 1; uniform && row < addresses.size(); ++row)
-                    uniform = addresses[row] > addresses[row - 1U] && addresses[row] - addresses[row - 1U] == stride;
-                if (uniform) pair_frame->staging->copy_rows(save, seam_part_offset, seam_geometry.row_bytes(),
-                    reinterpret_cast<void*>(addresses[0]), static_cast<std::size_t>(stride), length, addresses.size());
-                else for (std::size_t row = 0; row < addresses.size(); ++row)
-                    pair_frame->staging->copy(save, row * seam_geometry.row_bytes() + seam_part_offset,
-                        reinterpret_cast<void*>(addresses[row]), length);
-                seam_part_offset += length;
+            if (seam_batched) {
+                const std::array<std::size_t, 3> seam_lengths{
+                    seam_geometry.hc_bytes(), seam_geometry.attention_bytes(), seam_geometry.coefficient_bytes()};
+                std::size_t seam_part_offset = 0;
+                for (std::size_t seam_part = 0; seam_part < seam_rows_at.size(); ++seam_part) {
+                    const auto& addresses = seam_rows_at[seam_part];
+                    const auto length = seam_lengths[seam_part];
+                    const auto stride = addresses[1] > addresses[0] ? addresses[1] - addresses[0] : std::uintptr_t{0};
+                    bool uniform = stride >= length;
+                    for (std::size_t row = 1; uniform && row < addresses.size(); ++row)
+                        uniform = addresses[row] > addresses[row - 1U] && addresses[row] - addresses[row - 1U] == stride;
+                    if (uniform) pair_frame->staging->copy_rows(save, seam_part_offset, seam_geometry.row_bytes(),
+                        reinterpret_cast<void*>(addresses[0]), static_cast<std::size_t>(stride), length, addresses.size());
+                    else for (std::size_t row = 0; row < addresses.size(); ++row)
+                        pair_frame->staging->copy(save, row * seam_geometry.row_bytes() + seam_part_offset,
+                            reinterpret_cast<void*>(addresses[row]), length);
+                    seam_part_offset += length;
+                }
             }
-        }
-        if (pair_frame && save) pair_frame->staging->seal(seam_size);
-        else hip_check(hipStreamSynchronize(seam_stream), "layer-split seam transfer fence");
-        if (pair_timeline) pair_timeline->add_since(pair_context.sequence, qwen_pp::pt_seam_pack, pair_pack_start);
-        const auto seam_payload = pair_frame ? std::span<const std::byte>(pair_frame->payload) : std::span<const std::byte>(pp_seam_bytes);
-        if (qwen_pp::dump_enabled()) {
-            const auto pp_owner = pair_context.pipe ? (pair_context.rank == 0U ? "pair-r0" : "pair-r1") : "split";
-            const auto pp_name = qwen_pp::dump_stem(pp_owner, seam_position, seam_rows) + (save ? "-save" : "-load");
-            if (pair_frame && save) for (std::size_t offset = 0; offset < seam_size; offset += qwen_pp::seam_piece_bytes)
-                pair_frame->staging->await_piece(offset);
-            // Diagnostics own their bytes; never retain a transport staging view.
-            const std::vector<std::byte> pp_dump_bytes(seam_payload.begin(), seam_payload.end());
-            qwen_pp::dump_write(pp_name + ".seam.bin", pp_dump_bytes);
-            std::string pp_metadata = "wire=2 bytes=" + std::to_string(seam_payload.size()) +
-                " fnv1a64=" + std::to_string(qwen_pp::dump_hash(pp_dump_bytes)) + " folded=";
-            for (const auto pp_marker : prefill_folded) pp_metadata += std::to_string(pp_marker) + ",";
-            qwen_pp::dump_text(pp_name + ".txt", pp_metadata + "\n");
-        }
-        if (pair_frame) {
-            if (save) {
-                if (prefill_folded.size() > 32U) throw std::runtime_error("pair prefill folded marker capacity exceeded");
-                auto& header = pair_frame->header;
-                header.fill(0);
-                header[0] = qwen_pp::Seam::magic; header[1] = pair_context.sequence;
-                header[2] = seam_position; header[3] = seam_rows;
-                header[4] = pair::StageCut(pair_context.cut, pair_context.half).wire();
-                header[5] = pair_context.identity; header[6] = qwen_pp::token_hash(seam_tokens);
-                header[7] = prefill_folded.size();
-                for (std::size_t marker = 0; marker < prefill_folded.size(); ++marker)
-                    header[8U + marker] = prefill_folded[marker];
-                header[41] = pair_context.pipe->count();
-                header[qwen_pp::seam_row_bytes_slot] = seam_geometry.row_bytes();
+            if (pair_frame && pair_frame->staging && save) pair_frame->staging->seal(seam_size);
+            else hip_check(hipStreamSynchronize(seam_stream), "layer-split seam transfer fence");
+            if (pair_timeline) pair_timeline->add_since(pair_row, qwen_pp::pt_seam_pack, pair_pack_start);
+            const auto seam_payload = pair_frame ? std::span<const std::byte>(pair_frame->payload) : std::span<const std::byte>(pp_seam_bytes);
+            if (qwen_pp::dump_enabled()) {
+                const auto pp_owner = pair_context.pipe ? (pair_context.rank == 0U ? "pair-r0" : "pair-r1") : "split";
+                const auto pp_name = qwen_pp::dump_stem(pp_owner, seam_position, seam_rows) + (save ? "-save" : "-load");
+                if (pair_frame && pair_frame->staging && save) for (std::size_t offset = 0; offset < seam_size; offset += qwen_pp::seam_piece_bytes)
+                    pair_frame->staging->await_piece(offset);
+                // Diagnostics own their bytes; never retain a transport staging view.
+                const std::vector<std::byte> pp_dump_bytes(seam_payload.begin(), seam_payload.end());
+                qwen_pp::dump_write(pp_name + ".seam.bin", pp_dump_bytes);
+                std::string pp_metadata = "wire=2 bytes=" + std::to_string(seam_payload.size()) +
+                    " fnv1a64=" + std::to_string(qwen_pp::dump_hash(pp_dump_bytes)) + " folded=";
+                for (const auto pp_marker : prefill_folded) pp_metadata += std::to_string(pp_marker) + ",";
+                qwen_pp::dump_text(pp_name + ".txt", pp_metadata + "\n");
             }
-            if (save) pair_context.pipe->release(pair_context.sequence);
-        }
-        pp_seam_valid = save;
-        if (pp_local && save) {
-            hip_check(hipDeviceSynchronize(), "stage emulation seam save fence");
-            pp_local_seams[{qwen_pp::pipe_step.chunk, qwen_pp::pipe_step.stage}] =
-                PpLocalSeam{std::move(pp_seam_bytes), pp_seam_tokens, pp_seam_position, pp_seam_layer, pp_seam_half, prefill_folded};
-            pp_seam_bytes.clear();
-            pp_seam_valid = false;
-        }
+            if (pair_frame) {
+                if (save) {
+                    if (prefill_folded.size() > 32U) throw std::runtime_error("pair prefill folded marker capacity exceeded");
+                    auto& header = pair_frame->header;
+                    // The stage frames own [1], [41], [43], [44] (set by acquire_out); the two-stage pipe leaves them to Qwen.
+                    const auto pipe_words = std::array{header[1], header[41], header[43], header[44]};
+                    header.fill(0);
+                    header[0] = qwen_pp::Seam::magic; header[1] = pair_context.sequence;
+                    header[2] = seam_position; header[3] = seam_rows;
+                    header[4] = pair_seams ? pair_context.stage_map->cuts.at(qwen_pp::pipe_step.stage + 1U).wire() :
+                        pair::StageCut(pair_context.cut, pair_context.half).wire();
+                    header[5] = pair_context.identity; header[6] = qwen_pp::token_hash(seam_tokens);
+                    header[7] = prefill_folded.size();
+                    for (std::size_t marker = 0; marker < prefill_folded.size(); ++marker)
+                        header[8U + marker] = prefill_folded[marker];
+                    if (pair_seams) {
+                        header[1] = pipe_words[0]; header[41] = pipe_words[1]; header[43] = pipe_words[2]; header[44] = pipe_words[3];
+                    } else header[41] = pair_context.pipe->count();
+                    header[qwen_pp::seam_row_bytes_slot] = seam_geometry.row_bytes();
+                }
+                // A port frame goes back through the executor when this returns: a load after its rows are in the engine
+                // (seam_stream fence above), before the step saves (no hold-and-wait).
+                if (save && !pair_seams) pair_context.pipe->release(pair_context.sequence);
+            }
+            pp_seam_valid = save && !pair_seams;
+        };
+        if (pair_seams) {
+            const pair::layers::StageSeamPort::Copy on_frame = [&](qwen_pp::PipeFrame& frame) { pair_frame = &frame; seam_on_frame(); };
+            if (save) pair_seams->save(on_frame);
+            else pair_seams->load(on_frame);
+        } else seam_on_frame();
         std::fprintf(stderr, "qwen-split seam=%s rows=%u bytes-per-row=%llu position=%llu\n",
             save ? "save" : "load", seam_rows, static_cast<unsigned long long>(seam_geometry.row_bytes()),
             static_cast<unsigned long long>(seam_position));
@@ -1115,14 +1121,24 @@ struct HipKnownPrefixWindow::Impl {
         qwen_pp::dump_text(pp_name, pp_record + "\n");
     }
 
-    bool prefill_fold(std::size_t i, std::span<const ExecutionDispatchContext> rows, const std::function<bool(std::size_t)>& full,
+    bool prefill_fold(std::size_t i, const std::function<std::span<const ExecutionDispatchContext>()>& current_rows,
+        const std::function<bool(std::size_t)>& full,
         const std::function<std::vector<ExecutionDispatchContext>(std::size_t)>& contexts_of, bool capability) {
         if (!prefill_folded.empty() && prefill_folded.front() == i) { prefill_folded.erase(prefill_folded.begin()); return true; }
         if (!prefill_folded.empty()) throw std::logic_error("known prefill folded step was not reached in order");
-        if (!core::hc::prefill_fold_rows(rows.size())) return false;
-        const auto following = core::hc::prefill_fold_steps(serial.execution.steps, i,
+        auto following = core::hc::prefill_fold_steps(serial.execution.steps, i,
             capability || hyper_mix_prefill_fold_enabled(true), capability || hyper_mix_prefill_fold_enabled(false), full);
+        if (following && capability && pp_fold_end != UINT32_MAX) {
+            const auto& folded_last = serial.execution.steps[i + following];
+            if (!folded_last.layer || *folded_last.layer >= pp_fold_end) {   // would end in the next stage
+                capability = false;   // only the marker-carrying env folds may cross the seam
+                following = core::hc::prefill_fold_steps(serial.execution.steps, i,
+                    hyper_mix_prefill_fold_enabled(true), hyper_mix_prefill_fold_enabled(false), full);
+            }
+        }
         if (!following) return false;
+        const auto rows = current_rows();
+        if (!core::hc::prefill_fold_rows(rows.size())) return false;
         const auto hc = contexts_of(i + following);
         const auto inject = following == 2U ? contexts_of(i + 1U) : std::vector<ExecutionDispatchContext>{};
         const auto combine_rows = following == 2U ? rows : std::span<const ExecutionDispatchContext>{};
@@ -1551,6 +1567,7 @@ struct HipKnownPrefixWindow::Impl {
         routed_config.prefill_moe_route_bf16=(config.fast_prefill_components & kFastPrefillMoeRouteBF16) != 0U;
         routed_config.prompt_kquant_wmma=(config.fast_prefill_components & kFastPrefillMoeKQuant) != 0U;
         routed_config.prompt_kquant_bf16_code=(config.fast_prefill_components & kFastPrefillMoeBf16Code) != 0U;
+        routed_config.prompt_kquant_bf16_activation=(config.fast_prefill_components & kFastPrefillMoeKQuantBf16Activation) != 0U;
         routed_config.prompt_kquant_wmma_bf16=(config.fast_prefill_components & kFastPrefillMoeKQuantBF16) != 0U;
         routed_config.prompt_moe_h32=routed_config.prompt_kquant_wmma &&
             (config.fast_prefill_components & kFastPrefillMoeH32Image) != 0U;
@@ -1562,7 +1579,8 @@ struct HipKnownPrefixWindow::Impl {
                routed_config.expert_count,routed_config.top_k}))
             guard.run([&] { moe_q4k_a8::known_rows::reserve_kquant_prompt(prefill->logical_rows,routed_config.hidden_size,
                 routed_config.intermediate_size,routed_config.expert_count,routed_config.top_k,
-                routed_config.prompt_kquant_wmma_bf16 && !config.request_scoped_moe_route_bf16); });
+                routed_config.prompt_kquant_wmma_bf16 && !config.request_scoped_moe_route_bf16,
+                routed_config.prompt_kquant_bf16_activation); });
         // The integer W4A4 body of that step (shared expert GEMM table): its workspace for one pass of prompt rows.
         // The same body rides the fast-prefill MoE (prefill_f16wmma), whose calls carry up to the whole block of rows.
         routed_config.prompt_moe_w4a4=(routed_config.prompt_kquant_wmma||routed_config.prefill_f16wmma)&&
@@ -1575,7 +1593,8 @@ struct HipKnownPrefixWindow::Impl {
                     (prefill->logical_rows+7U)/8U*8U),
                 routed_config.hidden_size,routed_config.intermediate_size,routed_config.expert_count,routed_config.top_k); });
 #endif
-        routed_config.prefill_moe_route_prune=prefill_route_prune_active();
+        // An inert spec (cap >= top_k) resolves off: it must not decline the K-quant envelope or re-route WMMA.
+        routed_config.prefill_moe_route_prune=moe_core::route_prune_for_top_k(prefill_route_prune_active(),routed_config.top_k);
         routed_config.q4k_a8_stats=config.q4k_a8_stats;
         routed_config.q4k_a8_quiescence=std::make_shared<HipSetupQuiescenceGuard>();
         for(std::size_t i=0;i<window.mode.size();++i)
@@ -1624,6 +1643,7 @@ struct HipKnownPrefixWindow::Impl {
         hyper_config.fast_prefill_wmma=(config.fast_prefill_components & kFastPrefillHc) != 0U ||
             capability_f16(kFastPrefillCapHc);
         hyper_config.prefill_q8_bf16 = capability_f16(kFastPrefillCapHc) && capability_f16(kFastPrefillCapQ8Bf16);
+        hyper_config.prefill_hc_recompute_default = prefill.has_value() && config.prefill_hc_recompute_default;
         if (capability_f16(kFastPrefillCapHcDownI8) && hyper_config.fast_prefill_wmma) {
             HipLaunchScope launch_scope(scope);
             hyper_config.prefill_down_i8 = prepare_hyper_mix_down_i8(resources, hyper_config, prefill->logical_rows);
@@ -1945,7 +1965,7 @@ struct HipKnownPrefixWindow::Impl {
             std::uint64_t experts=0,batches=0;
             for(std::uint32_t i=0;i<8U;++i){experts+=s.rows_per_expert_histogram[i];batches+=s.batch_size_histogram[i];}
             // RoutePrune plans the kept assignments only: at least the best one of every row, at most all of them.
-            const bool pruned=prefill_route_prune_active().active();
+            const bool pruned=moe_core::route_prune_for_top_k(prefill_route_prune_active(),u32(model.num_experts_per_token)).active();
             const bool planned=pruned ? s.assignments>=prefill_rows_done && s.assignments<=assignments : s.assignments==assignments;
             if(s.status || s.version!=1U || s.logical_rows!=prefill_rows_done || !planned ||
                 !s.touched || s.touched>assignments || s.touched>model.num_experts ||
@@ -2158,7 +2178,7 @@ struct HipKnownPrefixWindow::Impl {
     // GDN / shared-expert rows above 8 without dense A8: the exact FP32 Q8 wide forms (known_window_exact_wide_rows).
     // The registry counts are read per call (copies are registered at load).
     static bool cohort_exact_wide_rows() {
-        return known_window_exact_wide_rows(::strix::q6p::registered_count() != 0U || ::strix::q6p::iu4::count() != 0U ||
+        return known_window_exact_wide_rows(::strix::q6p::q8_copy_count() != 0U || ::strix::q6p::iu4::count() != 0U ||
             ::strix::q6p::iu4::tap_active());
     }
     static bool gdn_wide_rows(const HipGdnLauncherConfig& gdn) {
@@ -2167,6 +2187,12 @@ struct HipKnownPrefixWindow::Impl {
     }
     static bool shared_wide_rows(const HipSharedExpertLauncherConfig& shared) {
         return shared.dense_a8_projections || (!shared.dense_f16_prefill && cohort_exact_wide_rows());
+    }
+    // QSA over one cohort step of `total` rows: dense A8, or the exact Q8 wide form (known_window_qsa_exact_wide).
+    static bool qsa_wide_rows(const HipIndexedAttentionLauncherConfig& qsa, std::size_t total) {
+        return qsa.dense_a8_projections ||
+            known_window_qsa_exact_wide(known_window_exact_batch_enabled(), qsa.dense_f16_prefill,
+                qsa.dense_trellis_projections, total, known_window_qsa_irregular_tile_enabled() && cohort_exact_wide_rows());
     }
     // The OFF arm runs the routed experts for each slot on the same round stream.
     static bool cohort_grouped_moe_enabled() {
@@ -2272,57 +2298,96 @@ struct HipKnownPrefixWindow::Impl {
         case KnownWindowStepMode::lm_head_rows: return cohort_wide_enabled("head");
         case KnownWindowStepMode::inject_rows: return cohort_wide_enabled("inject");
         case KnownWindowStepMode::moe_combine_rows:
-            return all_chunked && cohort_wide_enabled("combine");
+            // Every member above admitted the independent elementwise step.
+            // Count a lone tail in that same launch once all shared producers joined.
+            return (all_chunked || known_window_qsa_irregular_enabled()) && cohort_wide_enabled("combine");
         case KnownWindowStepMode::qsa_rows:
             if (!cohort_wide_enabled("qsa")) return false;
             for (const auto& m : members) {
                 if (m.run->rows() != 2U && m.run->rows() != 4U && m.run->rows() != 8U) return false;
-                const auto& config = m.impl->qsa_for(m.run->step_rows(i));
-                if (!config.dense_a8_projections && (!known_window_exact_batch_enabled() ||
-                    (total != 16U && total != 32U) || config.dense_f16_prefill ||
-                    config.dense_trellis_projections)) return false;
+                if (!qsa_wide_rows(m.impl->qsa_for(m.run->step_rows(i)), total)) return false;
             }
             return true;
         default: return false;
         }
     }
     // Whether this window's dense row families that a chunk primary runs once per chunk (cohort_step_shared) also
-    // have a wide launcher (cohort_wide_step) over a cohort step wider than one owner: QSA needs the dense A8
-    // projections, GDN and the shared expert dense A8 or the exact Q8 wide forms (gdn_wide_rows / shared_wide_rows),
-    // hyper mixing the split-K projection with lane-chain output. When one
-    // lacks it, a step wider than the owners runs that family once per member (cohort_plan_step_rows).
+    // have a wide launcher (cohort_wide_step) over a cohort step wider than one owner. QSA, GDN and the shared
+    // expert admit their dense A8 or exact Q8 forms. Hyper mixing has its own projection and lane-chain checks.
+    // A wide step would dispatch a family with no wide form once per member (cohort_plan_step_rows).
     [[nodiscard]] bool cohort_wide_rows_complete() const {
+        const char* gap = cohort_wide_rows_gap();
+        // STRIX_COHORT_WIDE_LOG: the first family term that keeps the planner at the owner width (once per process).
+        static std::atomic<bool> logged{false};
+        if (gap && ::strix::levers::raw("STRIX_COHORT_WIDE_LOG") && !logged.exchange(true))
+            std::fprintf(stderr, "cohort wide rows incomplete: %s (step plan keeps the owner width)\n", gap);
+        return gap == nullptr;
+    }
+    // The first family term without a wide launcher over a step wider than one owner, or null when every one has it.
+    [[nodiscard]] const char* cohort_wide_rows_gap() const {
+        const bool exact_wide = cohort_exact_wide_rows();
         for (const auto mode : window.mode) {
             switch (mode) {
             case KnownWindowStepMode::gdn_deferred_rows:
-                if (!gdn_wide_rows(gdn_row_span_config.gdn) || !cohort_wide_enabled("gdn")) return false;
+                if (!cohort_wide_enabled("gdn")) return "gdn: not listed wide";
+                if (!gdn_wide_rows(gdn_row_span_config.gdn)) {
+                    if (exact_wide) return "gdn: dense F16 / trellis form";
+                    if (!known_window_exact_batch_enabled()) return "gdn: exact batch off";
+                    return ::strix::q6p::q8_copy_count() != 0U ? "gdn: Q6P copy of a Q8_0 tensor registered" : "gdn: IU4 copy registered or IU4 tap";
+                }
                 break;
-            case KnownWindowStepMode::qsa_rows:
-                if (!qsa_config.dense_a8_projections || !qsa_fallback.dense_a8_projections || !cohort_wide_enabled("qsa"))
-                    return false;
+            case KnownWindowStepMode::qsa_rows: {
+                if (!cohort_wide_enabled("qsa")) return "qsa: not listed wide";
+                const auto complete = [](const HipIndexedAttentionLauncherConfig& qsa) {
+                    return qsa.dense_a8_projections || (known_window_qsa_irregular_enabled() &&
+                        cohort_exact_wide_rows() && qsa_wide_rows(qsa, cohort_step_rows()));
+                };
+                if (!complete(qsa_config) || !complete(qsa_fallback))
+                    return exact_wide ? "qsa: dense F16 / trellis form, irregular QSA off or step <= 8" : "qsa: no exact wide rows (exact batch off or lossy copy registered)";
                 break;
+            }
             case KnownWindowStepMode::shared_rows:
             case KnownWindowStepMode::r2_shared_q8:
-                if (!shared_wide_rows(shared_config) || !shared_wide_rows(shared_fallback) ||
-                    !cohort_shared_expert_enabled() || !cohort_wide_enabled("shared")) return false;
+                if (!cohort_shared_expert_enabled() || !cohort_wide_enabled("shared")) return "shared: cohort shared expert off";
+                if (!shared_wide_rows(shared_config) || !shared_wide_rows(shared_fallback))
+                    return exact_wide ? "shared: dense F16 form" : "shared: no exact wide rows (exact batch off or lossy copy registered)";
+                break;
+            case KnownWindowStepMode::routed_expert_union:
+                // a chunk of one owner's width runs the experts on its primary; a wider step only through the round union
+                if (!cohort_grouped_moe_enabled() || !cohort_wide_enabled("moe")) return "moe: grouped cohort MoE off or not listed wide";
+                if (const char* moe = moe_union_gap(routed_config, routed_config)) return moe;
                 break;
             case KnownWindowStepMode::hyper_mix_rows:
                 // the lane-chain configuration (the one hyper_for selects for lane-chain rows): split-K needs the
                 // lane-chain output; the exact rows without split-K run wide as 8-row window launches
-                if ((hyper_config.splitk_projection && !hyper_config.lane_chain_output) || !cohort_wide_enabled("hyper"))
-                    return false;
+                if (!cohort_wide_enabled("hyper")) return "hyper: not listed wide";
+                if (hyper_config.splitk_projection && !hyper_config.lane_chain_output) return "hyper: split-K without lane-chain output";
                 break;
             default: break;
             }
         }
-        return true;
+        return nullptr;
     }
     // Expert rows from all chunks share one CSR, including small rounds split
     // by window shape or by the availability of an idle primary.
+    // Whether a window's routed experts can join a cohort round union (cohort_round_union): null when they can, else the
+    // first condition that keeps them per chunk owner (a step wider than one owner then runs them once per member).
+    // The wide-step planner adds the grouped / listed-wide gate; the union of owner-width chunks does not need it.
+    static const char* moe_union_gap(const HipMoeExpertsLauncherConfig& lead, const HipMoeExpertsLauncherConfig& c) {
+        const bool exact = known_window_exact_batch_enabled() && moe_exact_window_rows_profile(lead);
+        if (exact) {
+            if (!c.wave_rows || !moe_exact_window_rows_profile(c)) return "moe: exact union needs the wave rows profile";
+        } else if (lead.a8_down_q51 || lead.a8_down_q80) {
+            if (!(c.a8_down_q51 || c.a8_down_q80)) return "moe: union needs the A8 down (Q5_1 / Q8_0)";
+        } else if (c.a8_down_q51 || c.a8_down_q80 || !c.q4k_a8g32_gate_up || !c.grouped_exact_q51_down ||
+                   !c.q51_slot_parallel_down) {
+            return "moe: union needs the A8 down or the grouped WMMA Q5_1 down";
+        }
+        return nullptr;
+    }
     static std::optional<serve::CohortRowOrder> cohort_round_union(std::span<CohortMember> members, std::size_t chunks,
                                                                  std::uint32_t row_limit) {
-        if (!cohort_grouped_moe_enabled() || !cohort_wide_enabled("moe") || members.size() > kCohortOperatorMaxSessions) return {};
-        if (members.size() < 2U) return {};
+        if (members.size() < 2U || members.size() > kCohortOperatorMaxSessions) return {};
         const auto& lead = members.front().impl->routed_config;
         const bool exact = known_window_exact_batch_enabled() && moe_exact_window_rows_profile(lead);
         std::array<serve::CohortRowPrefix, kCohortOperatorMaxSessions> windows{};
@@ -2331,14 +2396,15 @@ struct HipKnownPrefixWindow::Impl {
             const auto& m = members[k];
             const auto& c = m.impl->routed_config;
             if (!m.impl->window.routed_expert_union_steps || m.impl->active_rows) return {};
-            if (exact ? !c.wave_rows || !moe_exact_window_rows_profile(c) :
-                       !(c.a8_down_q51 || c.a8_down_q80)) return {};
+            if (moe_union_gap(lead, c)) return {};
             const auto rows = m.impl->logical_rows();
             windows[k] = {rows, m.active_rows ? m.active_rows : rows};
             total += rows;
         }
         if (!moe_core::decode_cohort_union_rows(total, row_limit) ||
             (!exact && total <= 8U && chunks <= 1U)) return {};
+        if (!exact && !lead.a8_down_q51 && !lead.a8_down_q80 &&
+            !moe_experts_known_window_wmma_q51_cohort(lead, total)) return {};
         return serve::plan_cohort_row_order(std::span(windows).first(members.size()));
     }
     // Only these segment launches are identical for wide and shared cohorts. The
@@ -2365,10 +2431,12 @@ struct HipKnownPrefixWindow::Impl {
                 for (const auto& m : members) { const auto own = m.run->step_rows(i); all.insert(all.end(), own.begin(), own.end()); }
                 rows = std::span<const ExecutionDispatchContext>(all);
             }
-            // Each session's argmax rows land in its own owner's replies, read by its own capture.
+            // Each session's argmax rows land in its own owner's replies, read by its own capture; a session
+            // without replies selects per row from its own logits (known_window_cohort_greedy_members).
             std::vector<HipLmHeadGreedyRows> greedy;
-            for (const auto& m : members)
-                greedy.push_back({m.run->step_rows(i), m.impl->greedy_partials, m.impl->greedy_replies});
+            for (const auto a : known_window_cohort_greedy_members(members,
+                     [](const CohortMember& m) { return m.impl->greedy_replies != nullptr; }))
+                greedy.push_back({members[a].run->step_rows(i), members[a].impl->greedy_partials, members[a].impl->greedy_replies});
             lm_head_rows_with_greedy(rows, head_config, greedy);
             break;
         }
@@ -2401,11 +2469,14 @@ struct HipKnownPrefixWindow::Impl {
         }
         case KnownWindowStepMode::routed_expert_union: {
             auto& lead = *members[0].impl;
-            if (moe_exact_window_rows_profile(lead.routed_config) &&
-                !moe_experts_known_window_exact_cohort_layer(members[0].run->step_rows(i).front(), lead.routed_config))
-                return false;
-            std::vector<ExecutionDispatchContext> all;
+            const auto& config = lead.routed_config;
+            const auto& first = members[0].run->step_rows(i).front();
             const auto& order = union_order.value();
+            if (moe_exact_window_rows_profile(config) &&
+                !moe_experts_known_window_exact_cohort_layer(first, config)) return false;
+            if (moe_experts_known_window_wmma_q51_cohort(config, order.rows.size()) &&
+                !moe_experts_known_window_wmma_q51_layer(first, config)) return false;
+            std::vector<ExecutionDispatchContext> all;
             all.reserve(order.rows.size());
             for (const auto& row : order.rows) all.push_back(members[row.member].run->step_rows(i)[row.row]);
             moe_experts_known_window_rows_launch(all, lead.routed_config, lead.cohort_union(static_cast<std::uint32_t>(all.size())),
@@ -2527,13 +2598,21 @@ struct HipKnownPrefixWindow::Impl {
         for (std::size_t a = 0; a < members.size(); ++a) {
             const auto& m = members[a];
             const auto& model = *members[0].impl;
-            if (!m.impl || !m.session || !m.capture || m.impl->failed || m.impl->prefill ||
-                m.impl->executing || m.tokens.size() != m.impl->logical_rows() || m.active_rows > m.tokens.size() ||
-                !m.impl->greedy_replies ||
-                m.impl->scope.stream != stream || m.impl->serial.execution_identity != model.serial.execution_identity ||
-                m.impl->window.mode.size() != model.window.mode.size() ||
-                m.impl->resources.model_manifest != model.resources.model_manifest ||
-                m.impl->resources.model_weights != model.resources.model_weights)
+            KnownWindowCohortMember facts;
+            facts.complete = m.impl && m.session && m.capture;
+            if (facts.complete) {
+                facts.idle = !m.impl->failed && !m.impl->prefill && !m.impl->executing;
+                facts.tokens = m.tokens.size();
+                facts.logical_rows = m.impl->logical_rows();
+                facts.active_rows = m.active_rows;
+                facts.same_model = m.impl->scope.stream == stream &&
+                    m.impl->serial.execution_identity == model.serial.execution_identity &&
+                    m.impl->window.mode.size() == model.window.mode.size() &&
+                    m.impl->resources.model_manifest == model.resources.model_manifest &&
+                    m.impl->resources.model_weights == model.resources.model_weights;
+                facts.greedy_replies = m.impl->greedy_replies != nullptr;
+            }
+            if (!known_window_cohort_member_admitted(facts))
                 throw std::invalid_argument("known-window cohort members must be idle closed owners of one model on the primary's stream");
             for (std::size_t b = 0; b < a; ++b)
                 if (members[b].impl == m.impl || members[b].session == m.session ||
@@ -2660,6 +2739,28 @@ struct HipKnownPrefixWindow::Impl {
             static std::atomic<std::uint64_t> wide_calls{0};
             const auto call = wide_log ? wide_calls.fetch_add(1U) : 0U;
             const bool log_call = wide_log && (::strix::levers::raw("STRIX_COHORT_WIDE_LOG")[0]=='2' || call < 4U || call % 256U == 0U);
+            if (log_call) {
+                std::map<std::uint32_t, std::size_t> live_by_rows;
+                std::uint64_t arena_bytes = 0, union_bytes = 0;
+                const auto count = [&](const Impl& owner) {
+                    ++live_by_rows[owner.window.logical_rows];
+                    arena_bytes += owner.scratch.arena_bytes;
+                    union_bytes += owner.routed_workspace.memory.arena_bytes;
+                };
+                for (const auto& member : members) count(*member.impl);
+                std::size_t primary_count = 0;
+                for (const auto& chunk : chunks) {
+                    if (!chunk.primary) continue;
+                    count(*chunk.primary);
+                    ++primary_count;
+                }
+                std::fprintf(stderr, "cohort-scratch-pass members=%zu primaries=%zu leases=%zu arena_bytes=%llu union_bytes=%llu",
+                    members.size(), primary_count, members.size() + primary_count,
+                    static_cast<unsigned long long>(arena_bytes), static_cast<unsigned long long>(union_bytes));
+                for (const auto& [row_count, lease_count] : live_by_rows)
+                    std::fprintf(stderr, " r%u=%zu", row_count, lease_count);
+                std::fputc('\n', stderr);
+            }
             const auto observe=[](CohortMember& m,std::size_t step) {
                 if(m.impl->window_observer) m.impl->window_observer(step,[&](std::uint32_t row) {
                     const auto rows=m.run->step_rows(step);
@@ -2676,6 +2777,14 @@ struct HipKnownPrefixWindow::Impl {
             std::array<double, 32> issue_ms{};  // by step mode (KnownWindowStepMode values < 32)
             const auto issue_begin = IssueClock::now();
             auto stamped = serve::StepFamily::count;
+            const bool tiled_iu4 = q6p::iu4::tiled_count() != 0U && !q6p::iu4::suspended() && !q6p::iu4::tap_active();
+            // Whole-cohort forms can use a Q8/A8 projection above the IU4 width limit.
+            // Keep each member's admitted operand form for these families.
+            const auto member_projection = [tiled_iu4](KnownWindowStepMode mode) {
+                return tiled_iu4 &&
+                    (mode == KnownWindowStepMode::gdn_deferred_rows || mode == KnownWindowStepMode::qsa_rows ||
+                     mode == KnownWindowStepMode::shared_rows || mode == KnownWindowStepMode::r2_shared_q8);
+            };
             for (std::size_t i = 0; i < steps; ++i) {
                 const auto& step = lead.serial.execution.steps[i];
                 if (const auto family = serve::known_window_step_family(lead.window.mode[i]); family != stamped) {
@@ -2700,7 +2809,8 @@ struct HipKnownPrefixWindow::Impl {
                     const bool wide_launched = [&] {
                         const auto row_limit = tiled_wide ? kCohortOperatorMaxRows :
                             cohort_width_limits(tile.members.size()).joint_rows;
-                        if ((tile.end_chunk - tile.first_chunk <= 1U && cohort_step_rows() != 16U) ||
+                        if (member_projection(tile.lead().window.mode[i]) ||
+                            (tile.end_chunk - tile.first_chunk <= 1U && cohort_step_rows() != 16U) ||
                             !cohort_wide_step(i, tile.members, tile.all_chunked, tile.union_order.has_value(), row_limit))
                             return false;
                         const HipLaunchScope active(tile.lead().scope);
@@ -2728,7 +2838,8 @@ struct HipKnownPrefixWindow::Impl {
                         // member rows; never bind 16 rows into the primary's R8 arena.
                         std::uint32_t chunk_rows = 0;
                         for (const auto& member : chunk.members) chunk_rows += member.run->rows();
-                        if (primary && chunk_rows==primary->logical_rows() && primary->cohort_step_shared(i, chunk.members)) {
+                        if (primary && chunk_rows==primary->logical_rows() && !member_projection(primary->window.mode[i]) &&
+                            primary->cohort_step_shared(i, chunk.members)) {
                             {
                                 const HipLaunchScope active(primary->scope);
                                 primary_launched[c] = 1;
@@ -2770,7 +2881,11 @@ struct HipKnownPrefixWindow::Impl {
                     std::chrono::duration<double, std::milli>(IssueClock::now() - issue_begin).count());
                 for (std::size_t mode = 0; mode < issue_ms.size(); ++mode)
                     if (issue_ms[mode] > 0.0) std::fprintf(stderr, " %zu:%.3f", mode, issue_ms[mode]);
-                std::fprintf(stderr, ")\n");
+                // QSA tiles of this call by part 2 route and sessions by pool (known_window_qsa_tile_route).
+                const auto qsa_census = known_window_qsa_tile_census_take();
+                std::fprintf(stderr, "), qsa-routes merged-verify %u prelude-per-session %u per-session %u merged %u segments %u, "
+                    "qsa-pools committed %u window %u none %u\n", qsa_census[0], qsa_census[1], qsa_census[2], qsa_census[3],
+                    qsa_census[4], qsa_census[5], qsa_census[6], qsa_census[7]);
             }
             // STRIX_SERVE_CYCLE_PACK: every owner of the cycle runs on the lead stream (checked at launch), so the
             // records each owner's complete() reads with its own copy and fence are gathered by one kernel and
@@ -3025,11 +3140,17 @@ struct HipKnownPrefixWindow::Impl {
                         pp_dump_layer_input(pp_step, pp_rows, pp_context);
                     };
             }
-            // Rank-split seams have their own folded-marker protocol. Keep their existing policy.
-            const bool capability_hc_fold = !pp_native_range.enabled && capability_f16(kFastPrefillCapHcInjectNorm);
+            // Rank-split seams carry folded markers for the env folds; the capability fold (bit-identical, TURBO default)
+            // runs in layer-range runs too, with its folded steps kept inside the range (prefill_fold, pp_fold_end).
+            pp_fold_end = pp_native_range.enabled && pp_native_range.end < model.hidden_layers ? pp_native_range.end : UINT32_MAX;
+            // STRIX_QWEN_PF_PAIR_FOLD=0: the capability fold stays off inside a pair layer-range run (governed rollback of
+            // the seam-boundary fold handling; single-node runs keep their capability set). Default on, same bits.
+            const bool capability_hc_fold = capability_f16(kFastPrefillCapHcInjectNorm) &&
+                !(pp_native_range.enabled && !strix::envcfg::flag("STRIX_QWEN_PF_PAIR_FOLD", true));
             hc_fold_declined_bytes = UINT64_MAX;
             if (prefill && (capability_hc_fold || hyper_mix_prefill_fold_enabled(false) || hyper_mix_prefill_fold_enabled(true)))
-                hooks.prefill_before_step = [this, capability_hc_fold](std::size_t i, std::span<const ExecutionDispatchContext> rows,
+                hooks.prefill_before_step = [this, capability_hc_fold](std::size_t i,
+                    const std::function<std::span<const ExecutionDispatchContext>()>& rows,
                     const std::function<bool(std::size_t)>& full, const std::function<std::vector<ExecutionDispatchContext>(std::size_t)>& contexts_of) {
                     return prefill_fold(i, rows, full, contexts_of, capability_hc_fold);
                 };
@@ -3047,7 +3168,11 @@ struct HipKnownPrefixWindow::Impl {
                     const auto detached_before=prefill_detached_shared;
                     const auto late_before=prefill_late_launched,fallback_before=prefill_late_fallback;
                     const auto deferred_before=deferred_blocks,checked_before=deferred_checked;
-                    hooks.prefill_step=[this](std::size_t i,std::span<const ExecutionDispatchContext> rows){return prefill_schedule_step(i,rows);};
+                    // The step hook only when a bit can detach a step (1, 64): without them prefill_schedule_step takes no
+                    // step and its joins have nothing pending, and an installed hook keeps the final-block cone to the
+                    // final mix (known_prefix_prefill_runtime.cpp, STRIX_PREFILL_FINAL_CONE=2).
+                    if(prefill_schedule()&65U)
+                        hooks.prefill_step=[this](std::size_t i,std::span<const ExecutionDispatchContext> rows){return prefill_schedule_step(i,rows);};
                     if(prefill_observed)
                         hooks.after_step=[this,inner=hooks.after_step](std::size_t i,const std::function<ExecutionDispatchContext(std::uint32_t)>& row){
                             prefill_observe(i,row,inner);};
@@ -3076,22 +3201,24 @@ struct HipKnownPrefixWindow::Impl {
                     observed->pointers,observed->recorded_r2,observed->recorded_rows,hooks);
                 const auto work=[&] {for(std::size_t step=0;step<run.steps();++step)run.launch_step(step);};
                 try {
-                    const spec::MtpWindowGraphKey key{block_rows,0U,first_position,
+                    // Window launchers bake the frontier (QSA rows positions, row-0 embedding token): host scalars.
+                    const spec::MtpWindowGraphKey key{block_rows,0U,
                         resources.session_state_layout->context_tokens,window.window_execution_identity,
                         window.window_kernel_plan_identity,scratch.allocation_generation,
                         {scratch.arena_base,reinterpret_cast<std::uintptr_t>(resident->tokens),
                             reinterpret_cast<std::uintptr_t>(capture.get()),
                             resources.session_state_memory->device_base,
                             current_execution_telemetry()?1U:0U},
-                        tokens.front()};
-                    const auto action=resident_graph.action(key);
+                        spec::MtpWindowFrontierSource::host_scalars,0U,0U};
+                    const spec::MtpWindowFrontier frontier{first_position,tokens.front(),0U};
+                    const auto action=resident_graph.action(key,frontier);
                     if(action==spec::MtpWindowGraphAction::replay && resident_graph_capture.lock()==capture) {
                         run.replay_launch_receipt(resident_graph_receipt);
                         resident_graph.launch(scope.stream);
                         capture->mark_graph_rows(true);
                     } else if(action==spec::MtpWindowGraphAction::capture) {
                         auto initial_receipt=run.launch_receipt();
-                        if(resident_graph.record(key,scope.stream,work)) {
+                        if(resident_graph.record(key,frontier,scope.stream,work)) {
                             resident_graph_receipt=run.launch_receipt();
                             resident_graph_capture=capture;
                             resident_graph.launch(scope.stream);
@@ -3178,6 +3305,7 @@ struct HipKnownPrefixWindow::Impl {
             member.config.fast_prefill_components == config.fast_prefill_components && member.config.dense_a8 == config.dense_a8 &&
             member.config.qsa_fast_int8 == config.qsa_fast_int8 &&
             member.config.capability_prefill_f16 == config.capability_prefill_f16 &&
+            member.config.prefill_hc_recompute_default == config.prefill_hc_recompute_default &&
             config.prefill_projections.empty() && member.config.prefill_projections.empty();
     }
     std::vector<KnownWindowResult> execute_segments(std::span<const PrefillSegment> requests, bool stage_ple) {
@@ -3484,6 +3612,9 @@ std::vector<KnownWindowResult> HipKnownPrefixWindow::execute_prefill_segments(st
         owned[s].observer = members[s].observer;
     }
     return impl_->execute_segments(owned,stage_ple);
+}
+bool HipKnownPrefixWindow::greedy_rows_available() const noexcept {
+    return !impl_->prefill && impl_->window.lm_head_rows_steps!=0U;
 }
 void HipKnownPrefixWindow::attach_greedy_rows(ExecutionBufferAddress partials,HipGreedyRowsReply* replies) {
     impl_->attach_greedy_rows(partials,replies);

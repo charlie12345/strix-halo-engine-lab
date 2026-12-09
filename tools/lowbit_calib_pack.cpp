@@ -1,6 +1,7 @@
 // Calibrated low-bit packs and per-matrix numerical diagnostics. See docs/engine/lowbit-calibration.md.
 #include "strix/serve/json.hpp"
 #include "core/sha256.hpp"
+#include "core/iu4r.hpp"
 #include <bit>
 #include "strix/weight/admission.hpp"
 #include <functional>
@@ -129,6 +130,7 @@ struct Args {
     unsigned threads = 0, proxy_stride = 1;
     bool compare = false, table_auto = false;
     bool inkling2_mini = false;
+    bool rotate = false;  // --rotate h256: q4 rows coded in the basis W R^T (core/iu4r.hpp, contract iu4r-h256-v1)
 };
 
 std::uint64_t integer(std::string_view text) {
@@ -207,6 +209,10 @@ Args parse(int argc, char** argv) {
         else if (arg == "--compare") a.compare = true;
         else if (arg == "--proxy-stride") a.proxy_stride = std::max(1U, static_cast<unsigned>(std::stoul(value())));
         else if (arg == "--dequant-out") a.dequant_out = value();
+        else if (arg == "--rotate") {
+            if (value() != "h256") throw std::invalid_argument("--rotate: only h256 (contract iu4r-h256-v1)");
+            a.rotate = true;
+        }
         else if (arg == "--table") {
             const auto t = value();
             if (t != "fixed" && t != "auto") throw std::invalid_argument("--table must be fixed or auto");
@@ -244,6 +250,11 @@ Args parse(int argc, char** argv) {
         return a;
     }
     if (!a.checked_role.empty() && a.out.empty()) throw std::invalid_argument("--checked-role requires --out");
+    // A rotated matrix must say so in its coder label (the loader serves it only to a rotating consumer).
+    if (a.rotate && !a.out.empty() && a.checked_role.empty())
+        throw std::invalid_argument("--rotate h256 writes coder labels: it needs --checked-role");
+    if (a.rotate && (!a.experts.empty() || a.sp_error_limit || a.compare))
+        throw std::invalid_argument("--rotate h256 codes q4 rows only (no Strix pack experts, sensitivity or --compare)");
     if (!a.experts.empty() && !a.inkling2_mini) throw std::invalid_argument("--inkling-experts needs --inkling2-mini");
     if (!a.experts.empty() && a.sp_error_limit && a.sp_max_bits > 3U)
         throw std::invalid_argument("Inkling expert sensitivity needs --sp-max-bits 2 or 3");
@@ -607,6 +618,8 @@ constexpr std::string_view kUsage =
     "  --sp-layer-map FILE --sp-error-limit X --sp-plan-out FILE [--sp-max-bits 2|3|4]\n"
     "                           score calibrated SP widths with separate --eval moments and write a layer plan\n"
     "  --dequant-out FILE       dequantised copy for diagnostics\n"
+    "  --rotate h256            q4 rows coded as W R^T (iu4r-h256-v1; moments rotated to R H R^T, LDLQ in that basis;\n"
+    "                           coder labels carry the h256- prefix, needs --checked-role; --dequant-out is unrotated)\n"
     "  --allocate-map FILE --allocate-report FILE [...] --budget-bytes N [--table fixed|auto]\n"
     "                           write a mixed-width plan to stdout from the evaluation scores\n"
     "  --probe-source FILE      read-only standalone probe\n"
@@ -714,6 +727,11 @@ int main(int argc, char** argv) {
             std::vector<float> w;
             if (const auto status = source.decode(w, writer ? &digest : nullptr); !status)
                 throw std::runtime_error(name + ": " + status.detail);
+            if (args.rotate) {  // code W R^T; the statistics passed in are already those of R x (rotate_moments)
+                if (format != Format::q4) throw std::runtime_error(name + ": --rotate h256 codes q4 rows only");
+                if (!strix::core::iu4r::admits(k)) throw std::runtime_error(name + ": --rotate h256 needs K % 256 == 0");
+                strix::core::iu4r::rotate_rows(w.data(), n, k);
+            }
             struct Arm {
                 Format format;
                 bool fit;
@@ -775,6 +793,7 @@ int main(int argc, char** argv) {
                     report << '\n';
                 }
                 if (chosen && !args.dequant_out.empty()) {
+                    if (args.rotate) strix::core::iu4r::unrotate_rows(coded.dequant.data(), n, k);  // original basis
                     std::vector<std::uint16_t> bf(coded.dequant.size());
                     for (std::size_t i = 0; i < bf.size(); ++i) bf[i] = exact_bf16(coded.dequant[i]);
                     dequant_out[name] = {{n, k}, std::move(bf)};
@@ -782,7 +801,7 @@ int main(int argc, char** argv) {
                 if (chosen && writer) {
                     wei::PackCoding coding;
                     if (!args.checked_role.empty())
-                        coding = {args.checked_role, std::string("clip-") + technique_name(tech) +
+                        coding = {args.checked_role, std::string(args.rotate ? strix::core::iu4r::kCoderPrefix : "") + "clip-" + technique_name(tech) +
                                   (a.fit ? "-fitted@1" : "-fixed@1"), tech == Technique::rtn ? wei::Digest256{} : calibration};
                     writer->add(name, storage_id(a.format, a.fit), n, k, digest, std::move(coded.bytes), coded.header,
                                 std::move(coding));
@@ -900,6 +919,24 @@ int main(int argc, char** argv) {
                     }
                     wei::calib::require_rows(input, "calibration");
                     wei::calib::require_rows(*held, eval ? "evaluation" : "calibration");
+                    // --rotate h256: the second moments of R x (R H R^T) feed the importance, the factor (LDLQ in the
+                    // rotated basis) and the output-error proxy, which is basis-free for W R^T and its copy.
+                    std::optional<wei::calib::InputMoments> rotated, rotated_held;
+                    const wei::calib::InputMoments* active = &input;
+                    const wei::calib::InputMoments* active_held = held;
+                    if (args.rotate) {
+                        if (input.layout == wei::calib::MomentLayout::diagonal || held->layout == wei::calib::MomentLayout::diagonal)
+                            throw std::runtime_error(input.name + ": --rotate h256 needs full second moments");
+                        rotated.emplace(input);
+                        strix::core::iu4r::rotate_moments(rotated->h, rotated->width);
+                        active = &*rotated;
+                        if (held == &input) active_held = active;
+                        else {
+                            rotated_held.emplace(*held);
+                            strix::core::iu4r::rotate_moments(rotated_held->h, rotated_held->width);
+                            active_held = &*rotated_held;
+                        }
+                    }
                     const bool needs_factor = std::ranges::any_of(inputs, [&](const Selection* item) {
                         return feedback(item->technique) || (args.compare && !is_sp(item->format));
                     });
@@ -908,16 +945,16 @@ int main(int argc, char** argv) {
                     if (needs_factor) {
                         if (input.layout == wei::calib::MomentLayout::diagonal)
                             throw std::runtime_error(input.name + ": feedback requires full second moments");
-                        factor = gq::inverse_factor(input.h, input.width, args.damp, dead, args.threads);
+                        factor = gq::inverse_factor(active->h, active->width, args.damp, dead, args.threads);
                     }
-                    std::vector<float> importance(input.width);
-                    for (std::size_t i = 0; i < input.width; ++i) {
-                        const double energy = input.diagonal(i);
+                    std::vector<float> importance(active->width);
+                    for (std::size_t i = 0; i < active->width; ++i) {
+                        const double energy = active->diagonal(i);
                         if (energy > std::numeric_limits<float>::max())
                             throw std::runtime_error("calibration importance does not fit FP32 for " + input.name);
                         importance[i] = static_cast<float>(energy);
                     }
-                    for (auto* item : inputs) process(*item, &input, held, importance, factor, dead);
+                    for (auto* item : inputs) process(*item, active, active_held, importance, factor, dead);
                 }
             }
         }

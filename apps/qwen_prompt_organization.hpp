@@ -39,6 +39,17 @@ struct PromptCompilerRequests {
     ExecutionBufferRequest buffers;
     HipLauncherCatalogConfig catalog;
 };
+
+inline void bind_prompt_capability(HipLauncherCatalogConfig& catalog, const Options& options) {
+    catalog.fast_prefill_components |= capability_prompt_components(options);
+    if (options.prompt_moe_wmma) catalog.fast_prefill_components |= prompt_moe_w4a4_components(options);
+    catalog.qsa_fast_int8 = options.qsa_fast_int8;
+    catalog.capability_prefill_f16 = options.capability_prompt_f16 & kFastPrefillCapWmma;
+    catalog.prefill_hc_recompute_default = !options.baseline &&
+        options.product_profile.profile == profile::Name::turbo &&
+        (catalog.capability_prefill_f16 & kFastPrefillCapHcInjectNorm) != 0U;
+}
+
 // Host plan construction only: no launcher objects, registration or HIP calls.
 inline PromptCompilerRequests prompt_compiler_requests(const Options& options,
     const ModelContract& model, const ModelManifest& manifest) {
@@ -82,11 +93,7 @@ inline PromptCompilerRequests prompt_compiler_requests(const Options& options,
     catalog_config.prefetch_typed_hyper_rows = options.prefetch_typed_hyper_rows;
     catalog_config.prefetch_hc_projection_next_tile = options.prefetch_hc_projection_next_tile;
     catalog_config.numerical_profile = options.numerical_profile;
-    // The capability prompt route's WMMA MoE rides the unsplit decode profile: its component reaches the window here.
-    catalog_config.fast_prefill_components |= capability_prompt_components(options);
-    if (options.prompt_moe_wmma) catalog_config.fast_prefill_components |= strix::decode_cli::prompt_moe_w4a4_components(options);
-    catalog_config.qsa_fast_int8 = options.qsa_fast_int8;
-    catalog_config.capability_prefill_f16 = options.capability_prompt_f16 & strix::kFastPrefillCapWmma;
+    bind_prompt_capability(catalog_config, options);
     // The HC split-K numerical profiles, or the FAST capability lever (eager only: the split-K launcher is not graph safe).
     const bool hc_splitk_projection = hc_splitk_f32 || (options.hc_splitk_capability && !graph_mode);
     catalog_config.splitk_hyper_projection = hc_splitk_projection;

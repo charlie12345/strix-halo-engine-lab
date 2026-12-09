@@ -1,10 +1,13 @@
 #include "strix/cohort_step_plan.hpp"
 #include "strix/known_window_cohort.hpp"
 #include "strix/serve/cohort_regimes.hpp"
+#include "strix/serve/cohort_budget_tail.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <random>
@@ -23,6 +26,97 @@ void require(bool pass, std::source_location at = std::source_location::current(
 static_assert(strix::cohort_row_split(24U)[1].offset == 16U);
 static_assert(strix::cohort_row_split(15U)[0].rows == 16U);
 static_assert(strix::cohort_row_split(31U)[0].rows == 32U);
+// The exact QSA cohort form takes every one-tile round above 8 rows (irregular 9..15 / 17..31 included), never a
+// round an owner runs (<= 8), never past one tile, never dense F16 / trellis or without the exact batch.
+static_assert(!strix::known_window_qsa_exact_wide(true, false, false, 8U, true));
+static_assert(strix::known_window_qsa_exact_wide(true, false, false, 9U, true));
+static_assert(strix::known_window_qsa_exact_wide(true, false, false, 10U, true));
+static_assert(strix::known_window_qsa_exact_wide(true, false, false, 12U, true));
+static_assert(strix::known_window_qsa_exact_wide(true, false, false, 16U, true));
+static_assert(strix::known_window_qsa_exact_wide(true, false, false, 24U, true));
+static_assert(strix::known_window_qsa_exact_wide(true, false, false, 32U, true));
+static_assert(!strix::known_window_qsa_exact_wide(true, false, false, 33U, true));
+static_assert(!strix::known_window_qsa_exact_wide(false, false, false, 12U, true));
+static_assert(!strix::known_window_qsa_exact_wide(true, true, false, 12U, true));
+static_assert(!strix::known_window_qsa_exact_wide(true, false, true, 16U, true));
+static_assert(!strix::known_window_qsa_exact_wide(true, false, false, 12U, false));
+static_assert(strix::known_window_qsa_exact_wide(true, false, false, 16U, false));
+// A served C4 / C8 TURBO window (no dense A8) now plans the 16-row step: with the QSA term complete the planner keeps
+// cohort_step_rows() instead of the owner width.
+static_assert(strix::cohort_plan_step_rows(16U, false, strix::known_window_qsa_exact_wide(true, false, false, 16U, true), 8U) == 16U);
+// Merged verify form of the exact QSA tile: served C8 d=1 (8 x 2 rows) and C16 (16 x 2 rows, one 32-row tile) take
+// it; it needs the merged prelude, its switch and no split-K, and fits the merged tables (<= 32 rows, <= 16 sessions).
+static_assert(strix::known_window_qsa_merged_verify({true, true, false, 16U, 8U}));
+static_assert(strix::known_window_qsa_merged_verify({true, true, false, 32U, 16U}));
+static_assert(strix::known_window_qsa_merged_verify({true, true, false, 32U, 4U}));   // 4 x 8 rows
+static_assert(strix::known_window_qsa_merged_verify({true, true, false, 12U, 3U}));   // irregular 8 + 2 + 2
+static_assert(!strix::known_window_qsa_merged_verify({false, true, false, 16U, 8U})); // prelude off: per-session
+static_assert(!strix::known_window_qsa_merged_verify({true, false, false, 16U, 8U})); // STRIX_COHORT_QSA2_VERIFY=0
+static_assert(!strix::known_window_qsa_merged_verify({true, true, true, 16U, 8U}));   // FAST split-K verify form
+static_assert(!strix::known_window_qsa_merged_verify({true, true, false, 8U, 4U}));   // <= 8 rows: not the exact tile
+static_assert(!strix::known_window_qsa_merged_verify({true, true, false, 34U, 17U})); // beyond the merged tables
+static_assert(!strix::known_window_qsa_merged_verify({true, true, false, 16U, 1U}));
+static_assert(strix::kQsaMergedVerifyRows == 32U && strix::kQsaMergedVerifySessions == 16U);
+// Route of one QSA cohort tile under the default switches (merged prelude automatic from 3 sessions, merged verify on,
+// no split-K, irregular tile on): which part 2 branch a served round of these window sizes takes, or chunked when the
+// wide QSA step is not admitted (each owner-width chunk then runs its own tile).
+enum class StepRoute { merged_verify, prelude_per_session, per_session, chunked };
+constexpr StepRoute qsa_step_route(std::initializer_list<std::size_t> windows, bool irregular_tile) {
+    std::size_t total = 0;
+    for (const auto rows : windows) {
+        if (rows != 2U && rows != 4U && rows != 8U) return StepRoute::chunked;  // cohort_wide_step member rule
+        total += rows;
+    }
+    if (!strix::known_window_qsa_exact_wide(true, false, false, total, irregular_tile)) return StepRoute::chunked;
+    const bool prelude = strix::known_window_qsa_merge_part2(-1, windows.size());
+    const bool verify = strix::known_window_qsa_merged_verify({prelude, true, false, total, windows.size()});
+    switch (strix::known_window_qsa_tile_route({true, prelude, verify, false, false})) {
+    case strix::QsaTileRoute::merged_verify: return StepRoute::merged_verify;
+    case strix::QsaTileRoute::prelude_per_session: return StepRoute::prelude_per_session;
+    default: return StepRoute::per_session;
+    }
+}
+// C8 R16 (8 x R2) and R32 (8 x R4), and mixed windows that sum to 16 / 32: every lane in the merged verify form.
+static_assert(qsa_step_route({2, 2, 2, 2, 2, 2, 2, 2}, true) == StepRoute::merged_verify);
+static_assert(qsa_step_route({4, 4, 4, 4, 4, 4, 4, 4}, true) == StepRoute::merged_verify);
+static_assert(qsa_step_route({4, 4, 2, 2, 2, 2}, true) == StepRoute::merged_verify);
+static_assert(qsa_step_route({8, 4, 4, 4, 4, 2, 2, 2, 2}, true) == StepRoute::merged_verify);
+static_assert(qsa_step_route(std::initializer_list<std::size_t>{2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2}, true) ==
+    StepRoute::merged_verify);  // C16 R2: one 32-row tile
+// Irregular totals (a lane clipped or gone: 6 x R2 = 12, 7 x R2 = 14, 8 + 8 + 4 + 2 + 2 = 24): merged verify with the
+// irregular tile (default), owner-width chunks without it (STRIX_COHORT_QSA_IRREGULAR_TILE=0, the former default).
+static_assert(qsa_step_route({2, 2, 2, 2, 2, 2}, true) == StepRoute::merged_verify);
+static_assert(qsa_step_route({2, 2, 2, 2, 2, 2, 2}, true) == StepRoute::merged_verify);
+static_assert(qsa_step_route({8, 8, 4, 2, 2}, true) == StepRoute::merged_verify);
+static_assert(qsa_step_route({2, 2, 2, 2, 2, 2}, false) == StepRoute::chunked);
+static_assert(qsa_step_route({8, 8, 4, 2, 2}, false) == StepRoute::chunked);
+// Two sessions keep the per-session part 2 (the automatic merged prelude starts at three); a 1- or 3-row window and
+// a step of <= 8 rows never take the wide QSA step.
+static_assert(qsa_step_route({8, 8}, true) == StepRoute::per_session);
+static_assert(qsa_step_route({8, 4}, true) == StepRoute::per_session);
+static_assert(qsa_step_route({2, 2, 2, 2, 1}, true) == StepRoute::chunked);
+static_assert(qsa_step_route({2, 2, 2, 2}, true) == StepRoute::chunked);
+static_assert(qsa_step_route({4, 4, 4, 4, 4, 4, 4, 4, 2}, true) == StepRoute::chunked);  // 34 rows: past one tile
+// The non-exact (dense A8 / <= 8-row) tile: merged part 2, the segment schedule, else per session.
+static_assert(strix::known_window_qsa_tile_route({false, false, false, true, true}) == strix::QsaTileRoute::merged_part2);
+static_assert(strix::known_window_qsa_tile_route({false, false, false, false, true}) == strix::QsaTileRoute::segments);
+static_assert(strix::known_window_qsa_tile_route({false, false, false, false, false}) == strix::QsaTileRoute::per_session);
+static_assert(strix::known_window_qsa_tile_route({true, false, true, true, true}) == strix::QsaTileRoute::per_session);
+static_assert(strix::known_window_qsa_merge_part2(1, 2U) && !strix::known_window_qsa_merge_part2(0, 8U) &&
+              strix::known_window_qsa_merge_part2(-1, 3U) && !strix::known_window_qsa_merge_part2(-1, 2U));
+// The census reads and resets: routes then pools, in enum order.
+void check_qsa_tile_census() {
+    static_cast<void>(strix::known_window_qsa_tile_census_take());
+    strix::known_window_qsa_tile_census_add(strix::QsaTileRoute::merged_verify);
+    strix::known_window_qsa_tile_census_add(strix::QsaTileRoute::merged_verify);
+    strix::known_window_qsa_tile_census_add(strix::QsaTileRoute::segments);
+    strix::known_window_qsa_tile_census_add(strix::QsaTilePool::window);
+    strix::known_window_qsa_tile_census_add(strix::QsaTilePool::none);
+    const auto first = strix::known_window_qsa_tile_census_take();
+    require(first == std::array<std::uint32_t, 8>{2U, 0U, 0U, 0U, 1U, 0U, 1U, 1U});
+    const auto second = strix::known_window_qsa_tile_census_take();
+    require(second == std::array<std::uint32_t, 8>{});
+}
 // Wide row launchers pack whole sessions, in order, into launches of at most `capacity` rows (C8 x 2 rows on the
 // exact 8-row HC launch: 8 + 8 rows; a session never straddles two launches; every row is covered once).
 void check_session_tiles() {
@@ -104,6 +198,43 @@ void check_row_splits() {
     require(strix::cohort_row_split(33U)[1].offset == 32U && strix::cohort_row_split(33U)[1].rows == 1U);
     bool rejected = false;
     try { static_cast<void>(strix::cohort_row_split(129U)); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected);
+}
+// Wide tile: the 32-row tile reproduces the GDN cohort's former unsplit rule; the 64-row tile covers the same rows in
+// order with ceil(rows / 64) weight sweeps, pads only inside 128 rows, and leaves 1..32-row steps unchanged.
+void check_tile_plan() {
+    static_assert(strix::cohort_tile_plan(64U, 64U)[0].rows == 64U && strix::cohort_tile_plan(64U, 64U)[1].rows == 0U);
+    static_assert(strix::cohort_tile_plan(128U, 64U)[1].offset == 64U && strix::cohort_tile_plan(128U, 64U)[2].rows == 0U);
+    static_assert(strix::cohort_tile_plan(70U, 64U)[1].rows == 6U && strix::cohort_tile_plan(81U, 64U)[1].rows == 32U);
+    for (std::size_t count = 0; count <= 128U; ++count) {
+        std::array<strix::CohortRowLaunch, strix::kCohortRowSplitMax> legacy{};
+        if (count) {
+            std::size_t offset = 0, launch = 0;
+            for (; count - offset > 32U; offset += 32U) legacy[launch++] = {offset, 32U};
+            const auto tail = count - offset;
+            legacy[launch] = {offset, tail <= 8U ? tail : tail <= 16U ? 16U : 32U};
+        }
+        const auto narrow = strix::cohort_tile_plan(count, 32U);
+        for (std::size_t i = 0; i < legacy.size(); ++i)
+            require(narrow[i].offset == legacy[i].offset && narrow[i].rows == legacy[i].rows);
+        const auto wide = strix::cohort_tile_plan(count, 64U);
+        std::size_t sweeps = 0, next = 0, end = 0;
+        for (const auto& launch : wide) {
+            if (launch.rows == 0U) continue;
+            require(launch.offset == next && launch.rows <= 64U &&
+                (launch.rows <= 8U || launch.rows == 16U || launch.rows == 32U || launch.rows == 64U));
+            next += launch.rows;
+            end = launch.offset + launch.rows;
+            ++sweeps;
+        }
+        require(end >= count && end <= 128U && sweeps == (count + 63U) / 64U);
+        if (count <= 32U)
+            for (std::size_t i = 0; i < wide.size(); ++i)
+                require(wide[i].offset == narrow[i].offset && wide[i].rows == narrow[i].rows);
+    }
+    bool rejected = false;
+    try { static_cast<void>(strix::cohort_tile_plan(16U, 48U)); }
     catch (const std::invalid_argument&) { rejected = true; }
     require(rejected);
 }
@@ -454,14 +585,160 @@ static void check_exact_step_policy() {
     require(strix::known_window_exact_wide_rows(false) == strix::known_window_exact_batch_enabled());
     if (!std::getenv("STRIX_COHORT_EXACT_BATCH")) require(strix::known_window_exact_wide_rows(false));
 }
+static void check_budget_tail() {
+    using strix::serve::CohortGroup;
+    using strix::serve::CohortOutput;
+    using strix::serve::cohort_budget_tail_fits;
+
+    std::array<CohortGroup, 8> groups{};
+    for (std::size_t k = 0; k < groups.size(); ++k) {
+        groups[k].lane = static_cast<std::uint32_t>(k);
+        groups[k].reads_scores = false;
+        groups[k].output = CohortOutput::greedy;
+    }
+    const auto any_owner = [](const CohortGroup&, std::uint32_t) { return true; };
+    const auto c4 = std::span(groups).first(4U);
+    require(cohort_budget_tail_fits(c4, 8U, 8U, any_owner));
+    require(cohort_budget_tail_fits(groups, 8U, 16U, any_owner));
+    require(!cohort_budget_tail_fits(groups, 8U, 15U, any_owner));
+    require(!cohort_budget_tail_fits(c4.first(1U), 8U, 32U, any_owner));
+
+    groups[1].rows = 3U;
+    groups[3].rows = 2U;
+    groups[6].rows = 5U;
+    const std::array<std::uint32_t, 8> expected_owners{2U, 4U, 2U, 2U, 2U, 2U, 8U, 2U};
+    const auto exact_owner = [&](const CohortGroup& group, std::uint32_t rows) {
+        return rows == expected_owners[group.lane];
+    };
+    require(cohort_budget_tail_fits(c4, 8U, 10U, exact_owner));
+    require(cohort_budget_tail_fits(groups, 8U, 24U, exact_owner));
+    require(!cohort_budget_tail_fits(groups, 8U, 23U, exact_owner));
+    require(!cohort_budget_tail_fits(groups, 4U, 32U, any_owner));
+    require(!cohort_budget_tail_fits(groups, 8U, 32U,
+        [](const CohortGroup& group, std::uint32_t) { return group.lane != 0U; }));
+    groups[3].reads_scores = true;
+    require(!cohort_budget_tail_fits(groups, 8U, 32U, any_owner));
+    groups[3].reads_scores = false;
+    groups[3].prompt_window = true;
+    require(!cohort_budget_tail_fits(groups, 8U, 32U, any_owner));
+    groups[3].prompt_window = false;
+    groups[3].output = CohortOutput::sampled;
+    require(!cohort_budget_tail_fits(groups, 8U, 32U, any_owner));
+    groups[3].output = CohortOutput::greedy;
+    groups[3].rows = 0U;
+    require(!cohort_budget_tail_fits(groups, 8U, 32U, any_owner));
+
+    for (auto& group : groups) group.rows = 2U;
+    require(!cohort_budget_tail_fits(groups, 8U, 32U, any_owner));
+}
+
+// k-agyserve3 finding 1: the padding rows of a padded cohort launch (34 rows -> one 64-row launch: 30 padding rows)
+// each own a workspace and an output slice; no two padding rows share an address (the norm dispatch writes one row
+// per CTA), for every padded plan of 1..128 rows at both tiles and the narrow split.
+void check_pad_layout() {
+    constexpr std::uint64_t workspace = (2048U + 2U * 4096U + 2U * 32U) * 4U, output = 2048U * 2U;
+    const auto disjoint = [](std::size_t pad, const strix::CohortPadLayout& layout) {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+        for (std::size_t r = 0; r < pad; ++r) {
+            spans.push_back({layout.workspace(r), layout.workspace(r) + layout.workspace_bytes});
+            spans.push_back({layout.output(r), layout.output(r) + layout.output_bytes});
+        }
+        std::sort(spans.begin(), spans.end());
+        for (std::size_t i = 0; i < spans.size(); ++i) {
+            require(spans[i].second <= layout.bytes && spans[i].first % 256U == 0U);
+            if (i) require(spans[i - 1U].second <= spans[i].first);
+        }
+    };
+    {
+        const auto plan = strix::cohort_tile_plan(34U, strix::kCohortWideTileRows);
+        require(plan[0].rows == 64U && plan[1].rows == 0U && strix::cohort_plan_padded_rows(plan, 34U) == 64U);
+        const auto layout = strix::cohort_pad_layout(30U, workspace, output);
+        require(layout.bytes == 30U * layout.stride && layout.workspace(1U) != layout.workspace(0U) &&
+                layout.output(29U) + layout.output_bytes == layout.bytes);
+        disjoint(30U, layout);
+    }
+    std::size_t padded_plans = 0;
+    for (std::size_t count = 1; count <= strix::kCohortOperatorMaxRows; ++count)
+        for (const std::size_t tile : {std::size_t{strix::kCohortNarrowRows}, std::size_t{strix::kCohortWideTileRows}}) {
+            const auto plan = strix::cohort_tile_plan(count, tile);
+            const auto padded = strix::cohort_plan_padded_rows(plan, count);
+            require(padded >= count && padded <= strix::kCohortOperatorMaxRows);
+            if (padded == count) continue;
+            ++padded_plans;
+            disjoint(padded - count, strix::cohort_pad_layout(padded - count, workspace, output));
+        }
+    for (const std::size_t count : {std::size_t{15U}, std::size_t{31U}})
+        require(strix::cohort_plan_padded_rows(strix::cohort_row_split(count), count) == count + 1U);
+    require(padded_plans > 0U);
+}
+
+// k-agyserve3 finding 8: the split draft / verify / commit route advances the A/B cycle once per round, so a listed
+// feature (gdn64) is off on every odd round, as on the legacy whole-cycle route.
+void check_ab_rounds() {
+    auto& cycle = strix::known_window_cohort_cycle();
+    cycle = 0;
+    strix::KnownWindowCohortAbRound round;
+    std::vector<bool> off;
+    for (unsigned r = 0; r < 6U; ++r) {
+        round.begin();  // the round's first draft
+        round.begin();  // its verify (idempotent)
+        off.push_back(strix::known_window_cohort_feature_off_at(true, strix::known_window_cohort_cycle(), "gdnseg,gdn64", "gdn64"));
+        require(round.parity() == (r & 1U));
+        round.end(1U);  // its commit
+    }
+    require(off == std::vector<bool>({false, true, false, true, false, true}) && cycle == 6U);
+    round.begin();
+    round.abandon();  // a discarded round still advances the cycle
+    require(cycle == 7U && !round.open());
+    require(!strix::known_window_cohort_feature_off_at(false, 1U, "gdn64", "gdn64") &&
+            !strix::known_window_cohort_feature_off_at(true, 1U, "gdn640,gdn6", "gdn64") &&
+            strix::known_window_cohort_feature_off_at(true, 3U, "gdn64", "gdn64"));
+    cycle = 0;
+}
+// Served UD (a K-quant head with no multi-row form) keeps per-row selectors: its owners carry no greedy replies.
+// The cohort gate refused every such member at every width (the first request aborted the server); token selection
+// is not an admission fact, and the LM-head step attaches greedy segments only to members that carry replies.
+static void check_member_selection_forms() {
+    strix::KnownWindowCohortMember ud{true, true, 4U, 4U, 0U, true, false};
+    strix::KnownWindowCohortMember q4k = ud;
+    q4k.greedy_replies = true;
+    require(strix::known_window_cohort_member_admitted(ud));
+    require(strix::known_window_cohort_member_admitted(q4k));
+    ud.active_rows = 3U;
+    require(strix::known_window_cohort_member_admitted(ud));
+    // Every other clause still refuses.
+    for (int clause = 0; clause < 5; ++clause) {
+        auto m = q4k;
+        if (clause == 0) m.complete = false;
+        if (clause == 1) m.idle = false;
+        if (clause == 2) m.tokens = 2U;
+        if (clause == 3) m.active_rows = 5U;
+        if (clause == 4) m.same_model = false;
+        require(!strix::known_window_cohort_member_admitted(m));
+    }
+    const auto has = [](const strix::KnownWindowCohortMember& m) { return m.greedy_replies; };
+    const std::array<strix::KnownWindowCohortMember, 3> all{q4k, q4k, q4k};
+    require(strix::known_window_cohort_greedy_members(all, has) == std::vector<std::size_t>{0U, 1U, 2U});
+    const std::array<strix::KnownWindowCohortMember, 3> none{ud, ud, ud};
+    require(strix::known_window_cohort_greedy_members(none, has).empty());
+    const std::array<strix::KnownWindowCohortMember, 3> mixed{ud, q4k, ud};
+    require(strix::known_window_cohort_greedy_members(mixed, has) == std::vector<std::size_t>{1U});
+}
+
 int main(int argc, char* argv[]) {
+    check_member_selection_forms();
+    check_budget_tail();
+    check_pad_layout();
+    check_ab_rounds();
     check_priced_budget();
     check_planned_step();
     check_joint_plan();
     check_wide_width_plan();
     check_row_splits();
     check_session_tiles();
+    check_tile_plan();
     check_combine_joins();
+    check_qsa_tile_census();
     if (argc > 1) require(strix::cohort_step_rows() == (std::string_view(argv[1]) == "16" ? 16U : 8U));
     check(std::array<std::uint32_t, 8>{2,2,2,2,2,2,2,2}, 2, 1);
     check(std::array<std::uint32_t, 6>{4,4,2,2,2,2}, 2, 1);

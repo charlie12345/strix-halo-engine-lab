@@ -76,7 +76,9 @@ void StepPlanner::plan(std::span<const StepLane> lanes, const StepLimits& limits
     fixed_ms_ = limits.prompt_pass_fixed_ms > 0.0 ? limits.prompt_pass_fixed_ms : 0.0;
     planned_rows_ = 0;
 
-    const std::size_t decode_cap = limits.co_forward ? limits.rows_per_forward : lanes.size();
+    const std::size_t base_cap = limits.co_forward ? limits.rows_per_forward : lanes.size();
+    const std::size_t decode_cap = limits.decode_lane_limit == 0U ? base_cap
+        : std::min<std::size_t>(base_cap, limits.decode_lane_limit);
     for (const auto& lane : lanes)
         if (!lane.prompt && out.decode_lanes.size() < decode_cap) out.decode_lanes.push_back(lane.lane);
     const bool decoding = !out.decode_lanes.empty();

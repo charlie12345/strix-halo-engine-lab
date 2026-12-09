@@ -34,6 +34,7 @@ static_assert(strix::gdn_row_span_cohort_max_segments >= strix::kCohortOperatorM
 #include "attn_core/recurrent_round.hpp"
 #include "ops/recur/gated_delta_prologue.hpp"
 #include "ops/recur/gated_delta_projection_tile.hpp"
+#include "ops/recur/gated_delta_chunk_plan.hpp"
 #include "ops/recur/gated_delta_rows.hpp"
 #include "ops/recur/gated_delta_step.hpp"
 #include "ops/recur/gated_delta_window.hpp"
@@ -43,6 +44,7 @@ static_assert(strix::gdn_row_span_cohort_max_segments >= strix::kCohortOperatorM
 #include "strix/known_window_cohort.hpp"
 #include "strix/known_window_rows_binding.hpp"
 #include "hip_q8_rows_gemv.hpp"
+#include "strix/gdn_cohort_tail.hpp"
 #include "strix/gdn_r1_input_rows.hpp"
 #include "hip_dense_f16_tiled.hpp"
 #include "core/wave_uniform.hpp"
@@ -60,6 +62,7 @@ static_assert(strix::gdn_row_span_cohort_max_segments >= strix::kCohortOperatorM
 #include "strix/hip_launch_context.hpp"
 #include "strix/graph_operator_control.hpp"
 
+#include <map>
 #include <mutex>
 #include <cstdio>
 #include <cstdlib>
@@ -1181,6 +1184,27 @@ void recurrent_step_kernel(
 #include "ops/recur/gated_delta_step_body.inc"
 }
 
+// Trait `wave` of the same F9 step: the shared recurrence owner's kernel (ops/recur/gated_delta_step.hpp,
+// gated_delta_lane_tree.hpp), FP32 state with the scalar gate: same launch and operands as the block form, both key
+// trees in registers plus a residue butterfly instead of the LDS tree and its barriers; bitwise the block form.
+
+// One-row decode step kernel: the wave trait when it applies (FP32 state, head_dim == kRecurrentThreads) and is not
+// selected (qpf2k::gdn_step_wave_enabled: STRIX_GDN_STEP_WAVE, code default, baseline masters), else the block form.
+template <RecurrentStateType S>
+bool gdn_step_wave(std::uint32_t head_dim) {
+    if constexpr (S != RecurrentStateType::f32) {
+        (void)head_dim;
+        return false;
+    } else {
+        return head_dim == kRecurrentThreads && qpf2k::gdn_step_wave_enabled();
+    }
+}
+template <RecurrentStateType S>
+const void* gdn_step_symbol(std::uint32_t head_dim) {
+    return gdn_step_wave<S>(head_dim) ? reinterpret_cast<const void*>(&ops::recur::gated_delta_step_wave_kernel<RecurrentStateType::f32, ops::recur::ScalarGate>)
+                                      : reinterpret_cast<const void*>(recurrent_step_kernel<S>);
+}
+
 // Rows of one window in one launch: the retained state tile stays in registers from row to row (the per-row kernel above
 // reads and writes it through memory every row). Row r runs exactly the operations of recurrent_step_kernel on the
 // qkv / beta / gate / core of row r (strides below), in the same order, so the bits equal `rows` separate launches;
@@ -1663,30 +1687,23 @@ void gdn_row_span_norm_dense_a8_kernel(GdnRowSpanRows<Rows> rows, const void* no
 // They keep the incumbent tile/leaf arithmetic and physical stores. A local
 // barrier then replaces the launch boundary before the same 128-leaf norm.
 // The norm's surplus lanes write only unused LDS entries and join every barrier.
+// The body is the shared window tail (gwin::recurrent_norm_rows); dense A8 quantizes each output in its epilogue.
 template <unsigned Rows, GdnRecurrentStorage Storage, bool Dense, RecurrentStateType S = RecurrentStateType::f32>
-__global__ __launch_bounds__(512)
+__global__ __launch_bounds__(gwin::kTailThreads)
 void gdn_row_span_recurrent_norm_kernel(GdnRowSpanRows<Rows> rows, float* state, GdnRowSpanSaved saved,
     const GdnRowSpanControl* control, std::uint32_t key_heads, const void* norm_weights, SmallWeightKind norm_kind,
     float epsilon, std::int8_t* a8_codes, float* a8_deltas, std::uint32_t a8_width) {
-    constexpr std::uint32_t head_dim = 128U;
-    gwin::recurrence<GdnRowSpanBinder, Rows, Storage, 8U, false, true, S>(rows, state, saved, control, key_heads, head_dim);
-    __syncthreads();
-    __shared__ float scratch[512];
-    const auto lane = static_cast<std::uint32_t>(threadIdx.x);
-    const auto index = static_cast<std::uint64_t>(blockIdx.x) * head_dim + lane;
-    for (unsigned row = 0; row < Rows; ++row) {
-        const float value = lane < head_dim ? rows.core[row][index] : 0.0F;
-        const float inv = rsqrtf(gwin::sum128(scratch, lane, value * value) / static_cast<float>(head_dim) + epsilon);
-        if (lane < head_dim) {
-            const float gate_value = 1.0F / (1.0F + expf(-rows.z[row][index]));
-            const float result = value * inv * load_small(norm_weights, norm_kind, lane) * gate_value;
-            rows.core[row][index] = result;
+    gwin::recurrent_norm_rows<GdnRowSpanBinder, Rows, Storage, S>(rows, state, saved, control, key_heads, norm_weights,
+        norm_kind, epsilon, [&](float result, unsigned row, std::uint64_t index) {
             if constexpr (Dense)
                 q8_rows::dense_a8_quantize_lane(result, a8_codes + static_cast<std::uint64_t>(row) * a8_width + index,
                     a8_deltas + (index / 32U) * q8_rows::kDenseA8Rows + row);
-        }
-    }
+        });
 }
+// Cohort tail (include/strix/gdn_cohort_tail.hpp): the window tail of every session in one launch.
+template <unsigned Rows, GdnRecurrentStorage Storage, RecurrentStateType S = RecurrentStateType::f32>
+constexpr auto gdn_row_span_recurrent_norm_segments_kernel =
+    &gwin::recurrent_norm_segments_kernel<GdnRowSpanBinder, Rows, Storage, S>;
 // Batched F32 beta/alpha projections: per row the legacy 256-leaf chain and tree.
 __device__ __forceinline__ float gdn_decay_input_weight(const float* w, std::uint64_t i) { return w[i]; }
 __device__ __forceinline__ float gdn_decay_input_weight(const std::uint16_t* w, std::uint64_t i) { return bf16_to_float(w[i]); }
@@ -2106,7 +2123,7 @@ struct GdnInputConvTileSite : GdnInputTiled16Site {
         const unsigned head = col0 / kD;
         const bool is_q = head < key_heads, is_v = head >= 2U * key_heads;
         const unsigned head_index = is_q ? head : is_v ? head - 2U * key_heads : head - key_heads;
-        const auto rows_p = (static_cast<std::uint64_t>(count) + kC - 1U) / kC * kC;
+        const auto rows_p = chunk_plan::padded_rows(count, scratch.chunk_rows);
         const auto row_base = (head_index * rows_p + first) * kD;
         float w4[4][kGdnRowSpanKernel], x[3][4];
 #pragma unroll
@@ -2208,8 +2225,28 @@ struct GdnKernelNode {
     const void* function;
     dim3 grid, block;
     std::size_t shared_bytes;
+    bool iu4 = false;  // an INT4 node recorded through the q8_rows launch observer (IU4 island variant)
 };
 using GdnKernelLedger = std::vector<GdnKernelNode>;
+// The IU4 island variant (HipGdnIslands::Impl::build) binds a q8_rows INT4 launch observer while it captures. Only then does
+// an island emitter take a single-row IU4 detour; without a ledger (eager) the incumbent single_row_copy rule applies.
+bool gdn_single_row_detour(const void* weights, std::uint32_t width, std::uint32_t outputs, const void* ledger) noexcept {
+    if (!ledger) return q6p::single_row_copy(weights, width, outputs);
+    return q8_rows::iu4_launch_observer() != nullptr && q6p::iu4_single_row_copy(weights, width, outputs);
+}
+std::size_t gdn_iu4_observed_launches() noexcept {
+    const auto* observer = q8_rows::iu4_launch_observer();
+    return observer ? observer->launches.size() : 0U;
+}
+// An island detour must have launched exactly one INT4 kernel; it becomes the ledger node of this projection.
+void record_gdn_iu4_launch(std::vector<GdnKernelNode>* ledger, std::size_t before) {
+    if (!ledger) return;
+    const auto* observer = q8_rows::iu4_launch_observer();
+    if (!observer || observer->launches.size() != before + 1U)
+        throw std::runtime_error("GDN island IU4 detour did not launch exactly one INT4 kernel");
+    const auto& launch = observer->launches.back();
+    ledger->push_back({launch.function, launch.grid, launch.block, 0, true});
+}
 struct GdnEmitTarget {
     hipStream_t stream;
     std::uint32_t* graph_status;
@@ -2218,7 +2255,7 @@ struct GdnEmitTarget {
     GdnKernelLedger* ledger;
 };
 void record_gdn_kernel(GdnKernelLedger* ledger, const void* function, dim3 grid, dim3 block) {
-    if (ledger) ledger->push_back({function, grid, block, 0});
+    if (ledger) ledger->push_back({function, grid, block, 0, false});
 }
 // Returns whether Q/K normalization also ran. Guarded graphs deliberately keep
 // its status-publishing grid separate; beta/gate remains unconditional as before.
@@ -2293,14 +2330,18 @@ void launch_projection_by_kind(
             input, weights, input_width, output_width, output, stream, ledger);
         return;
     case WeightKind::q8_0:
-        if (mode == ProjectionMode::prefetch8_wave8 && !ledger && q6p::single_row_copy(reinterpret_cast<const void*>(weights.address), input_width, output_width)) {
+        if (mode == ProjectionMode::prefetch8_wave8 &&
+            gdn_single_row_detour(reinterpret_cast<const void*>(weights.address), input_width, output_width, ledger)) {
             // Registered Q6P32 copy (bitwise the prefetch8 wave8 kernel) or single-row IU4 copy: the one-row q8_rows site.
-            // Island emitters (ledger) keep the recorded Q8_0 kernel; their numerics are the same.
+            // Island emitters (ledger) keep the recorded Q8_0 kernel for Q6P32 (same numerics); their IU4 capture records
+            // the INT4 node through the launch observer (gdn_single_row_detour).
             GdnInputRowsSite<1> site{};
             site.segments = q8_rows::segments({{reinterpret_cast<const void*>(weights.address), output_width}});
             site.width = input_width; site.outputs = output_width; site.input[0] = input; site.output[0][0] = output;
+            const auto before = gdn_iu4_observed_launches();
             q8_rows::launch(site, false, stream);
             check_hip(hipGetLastError(), "HIP GDN Q6P32 input projection launch");
+            record_gdn_iu4_launch(ledger, before);
             return;
         }
         if (mode == ProjectionMode::prefetch8_wave8 && !ledger && weights.q8_planes4_address) {
@@ -2409,13 +2450,15 @@ void launch_output_by_kind(
             {reinterpret_cast<std::uintptr_t>(input), static_cast<std::uint64_t>(input_width) * sizeof(float)},
             {weights.address, weights.bytes},
             {reinterpret_cast<std::uintptr_t>(output), static_cast<std::uint64_t>(output_width) * sizeof(std::uint16_t)});
-        if (!ledger && q6p::single_row_copy(reinterpret_cast<const void*>(weights.address), input_width, output_width)) {
+        if (gdn_single_row_detour(reinterpret_cast<const void*>(weights.address), input_width, output_width, ledger)) {
             // Registered Q6P32 copy (bitwise the prefetch8 wave8 kernel) or single-row IU4 copy: the one-row q8_rows site.
             GdnOutputRowsSite<1> site{};
             site.segments = q8_rows::segments({{reinterpret_cast<const void*>(weights.address), output_width}});
             site.width = input_width; site.outputs = output_width; site.input[0] = input; site.output[0] = output;
+            const auto before = gdn_iu4_observed_launches();
             q8_rows::launch(site, false, stream);
             check_hip(hipGetLastError(), "HIP GDN Q6P32 output projection launch");
+            record_gdn_iu4_launch(ledger, before);
             return;
         }
         if (!ledger && weights.q8_planes4_address) {
@@ -3406,8 +3449,13 @@ void emit_gdn_sequence(const PreparedGdnLaunch& prepared, const HipGdnLauncherCo
         config.recurrent_storage == GdnRecurrentStorage::key_value) {
         with_state_type(config.model.recurrent_state, [&]([[maybe_unused]] auto state_type) {
         constexpr RecurrentStateType S = decltype(state_type)::value;
-        record_gdn_kernel(target.ledger, reinterpret_cast<const void*>(recurrent_step_kernel<S>),
+        record_gdn_kernel(target.ledger, gdn_step_symbol<S>(head_dim),
             dim3(value_heads * tiles), dim3(kRecurrentThreads));
+        if (gdn_step_wave<S>(head_dim))
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(ops::recur::gated_delta_step_wave_kernel<RecurrentStateType::f32, ops::recur::ScalarGate>), dim3(value_heads * tiles), dim3(kRecurrentThreads), 0,
+                target.stream, workspace.qkv, workspace.beta, workspace.gate, reinterpret_cast<float*>(matrix_state.address),
+                workspace.core, key_heads, value_heads, head_dim, target.graph_status, ops::recur::ScalarGate{});
+        else
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
             recurrent_step_kernel<S>,
             dim3(value_heads * tiles),
@@ -4138,8 +4186,8 @@ unsigned qpf2k_gdn_parts() {
     }();
     return qpf2k::suppressed(qpf2k::Item::gdn) ? 0U : parts;
 }
-// STRIX_QPF2K_GDN_FP16_CHUNK=1 (rev 2), =3 (rev 3), default OFF; FAST, option gdn_fp16_chunk.
-// numerical revisions qwen-gdn-fp16-chunk rev 2/3 (hip_gdn_fp16_chunk.inc) replaces conv + recurrence + gated norm of the
+// STRIX_QPF2K_GDN_FP16_CHUNK=1 (rev 2), =3 (rev 3), =4 (C64 TURBO opt-in), 0 (off).
+// The chunked GDN kernel (hip_gdn_fp16_chunk.inc) replaces conv + recurrence + gated norm of the
 // prefill row route with the chunked WMMA route. STRIX_PREFILL_EXACT_FP16=1 / --prefill-disable gdn_fp16_chunk turn it
 // off; ignored under the baseline, for GSQ checkpoints and in the GDN check modes (they compare exact routes); shapes it
 // cannot take keep the exact route.
@@ -4169,8 +4217,9 @@ bool gdn_fp16_chunk_enabled(const GdnKnownWindowRow& first, const GdnPrefillRows
     static std::once_flag once;
     std::call_once(once, [&] {
         strix::profile::all_on::engaged("STRIX_QPF2K_GDN_FP16_CHUNK", fits, "shape not supported", std::cerr);
-        std::fprintf(stderr, fits ? "GDN FAST lever %s: ON (bit-changing; STRIX_QPF2K_GDN_FP16_CHUNK=0 is exact)\n"
-                                  : "GDN FAST lever %s: requested, shape not supported -> exact recurrence\n", gdn_fp16_chunk::identity());
+        const char* tier = gdn_fp16_chunk::revision() == 4U ? "TURBO" : "FAST";
+        std::fprintf(stderr, fits ? "GDN %s lever %s: ON (bit-changing; STRIX_QPF2K_GDN_FP16_CHUNK=0 is exact)\n"
+                                  : "GDN %s lever %s: requested, shape not supported -> exact recurrence\n", tier, gdn_fp16_chunk::identity());
     });
     return fits;
 }
@@ -4694,8 +4743,7 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
             return;
         }
     }
-    // FAST lever qwen-gdn-fp16-chunk rev 2: conv fused into the chunk prep (q/k) and the scan (v), the gated norm
-    // (+ A8 / CORE16) into the scan.
+    // The chunk route fuses convolution into preparation and gated norm (+ A8 / CORE16) into the scan.
     if (fp16_chunk) {
         auto* matrix = reinterpret_cast<float*>(first.matrix_state.address);
         auto* conv_state = reinterpret_cast<std::uint16_t*>(first.conv_state.address);
@@ -4721,7 +4769,11 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
                 strided, count, matrix, conv_state, conv_w, conv_kind, first.key_heads, first.value_heads,
                 config.model.gdn_qk_l2_epsilon, stream, epilogue, x16, x16_width, z_offset, projection_edges);
         });
-        if (gdn_fp16_chunk::revision() == 3U)
+        const unsigned revision = gdn_fp16_chunk::revision();
+        if (revision == 4U)
+            qpf2k_gdn_witness(epilogue.core16 ? "recurrence qwen-gdn-fp16-chunk rev 4 (C64, norm/CORE16)"
+                                              : "recurrence qwen-gdn-fp16-chunk rev 4 (C64, norm)", count);
+        else if (revision == 3U)
             qpf2k_gdn_witness(x16 ? (epilogue.core16 ? "recurrence qwen-gdn-fp16-chunk rev 3 (BF16 rows, factored prep + staged scan + norm/CORE16)"
                                                    : "recurrence qwen-gdn-fp16-chunk rev 3 (BF16 rows, factored prep + staged scan + norm)")
                                 : (epilogue.core16 ? "recurrence qwen-gdn-fp16-chunk rev 3 (factored prep + staged scan + norm/CORE16)"
@@ -5063,8 +5115,9 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
                     site.output = static_cast<std::uint16_t*>(persistent_scratch(stream, 2U * (z_elements + edge_elements), 1U));
                     site.output_stride = first.value_width;
                     site.edges = site.output + z_elements;
-                    site.scratch = scratch_view(persistent_scratch(stream, scratch_bytes(count, first.key_heads, first.value_heads)),
-                        count, first.key_heads, first.value_heads);
+                    const unsigned geometry = chunk_rows();
+                    site.scratch = scratch_view(persistent_scratch(stream, scratch_bytes(count, first.key_heads, first.value_heads, geometry)),
+                        count, first.key_heads, first.value_heads, geometry);
                     site.weights = reinterpret_cast<const void*>(first.tensors.conv.runtime->address);
                     site.kind = small_weight_kind(first.tensors.conv.manifest->ggml_type);
                     site.key_heads = first.key_heads;
@@ -5345,10 +5398,20 @@ void validate_gdn_row_span(const GdnRowSpanLayer& layer, std::span<const GdnRowS
         for (const auto width : {static_cast<std::uint64_t>(config.model.hidden_size), static_cast<std::uint64_t>(gdn_row_span_shape(config.model).value_width)})
             if (!q8_rows::dense_a8_width(width)) throw std::invalid_argument("GDN window dense A8 width is not admitted");
 }
+// STRIX_GDN_ROW_SPAN_COLUMNS=4|2: fewer value columns per wave (more waves, shorter serial chains; same sums).
+std::uint32_t gdn_row_span_window_columns() {
+    static const std::uint32_t columns = [] {
+        const char* v = ::strix::levers::raw("STRIX_GDN_ROW_SPAN_COLUMNS");
+        const int n = v ? std::atoi(v) : 8;
+        return static_cast<std::uint32_t>(n == 4 || n == 2 ? n : 8);
+    }();
+    return columns;
+}
 // parts: 1 input projections and gates, 2 prepare and recurrence (the only parts that read or write
 // the layer's recurrent/conv state, retained rows and control), 4 gated norm and output projection.
 // Parts 1 and 4 are per-row arithmetic over weights only, so a cohort runs them once for the rows of
-// several sessions and part 2 per session.
+// several sessions and part 2 per session. 8 (with 4): the cohort tail already ran every row's gated norm
+// (gdn_row_span_recurrent_norm_segments_kernel), so part 4 is the output projection alone.
 template <unsigned Rows>
 void enqueue_gdn_row_span(const GdnRowSpanLayer& layer, std::span<const GdnRowSpanRow> input,
     const GdnRowSpanControl* control, const HipGdnLauncherConfig& config, hipStream_t stream, unsigned parts = 7U) {
@@ -5382,14 +5445,25 @@ void enqueue_gdn_row_span(const GdnRowSpanLayer& layer, std::span<const GdnRowSp
             return v && (v[0] == '0' || v[0] == '1') ? v[0] == '1' : strix_any_order_enabled();
         }();
         const auto gates = [&]<class Weight>() {
-            if (any_order)
-                STRIX_HIP_EXT_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_row_span_f32_gates_kernel<Rows, Weight>), dim3(shape.value_heads * 2U),
-                    dim3(kProjectionThreads), 0, stream, nullptr, nullptr, hipExtAnyOrderLaunch, x,
-                    static_cast<const Weight*>(layer.beta), static_cast<const Weight*>(layer.alpha), rows, shape.hidden,
-                    shape.value_heads);
-            else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_row_span_f32_gates_kernel<Rows, Weight>), dim3(shape.value_heads * 2U),
-                dim3(kProjectionThreads), 0, stream, x, static_cast<const Weight*>(layer.beta),
-                static_cast<const Weight*>(layer.alpha), rows, shape.hidden, shape.value_heads);
+            const auto launch = [&]<unsigned Part>(const GdnWidePointers<Part>& px, const GdnRowSpanRows<Part>& pr) {
+                if (any_order)
+                    STRIX_HIP_EXT_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_row_span_f32_gates_kernel<Part, Weight>), dim3(shape.value_heads * 2U),
+                        dim3(kProjectionThreads), 0, stream, nullptr, nullptr, hipExtAnyOrderLaunch, px,
+                        static_cast<const Weight*>(layer.beta), static_cast<const Weight*>(layer.alpha), pr, shape.hidden,
+                        shape.value_heads);
+                else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_row_span_f32_gates_kernel<Part, Weight>), dim3(shape.value_heads * 2U),
+                    dim3(kProjectionThreads), 0, stream, px, static_cast<const Weight*>(layer.beta),
+                    static_cast<const Weight*>(layer.alpha), pr, shape.hidden, shape.value_heads);
+            };
+            // The 64-row wide tile runs the gates as 32-row halves: the kernel's scratch[Rows][256] floats would be
+            // 64 KB of LDS at 64 rows; the gate weights are 0.5 MB and every row is independent (same bits).
+            if constexpr (Rows > 32U) {
+                for (unsigned half = 0; half < Rows / 32U; ++half) {
+                    GdnWidePointers<32U> hx{};
+                    for (unsigned r = 0; r < 32U; ++r) hx.input[r] = x.input[32U * half + r];
+                    launch.template operator()<32U>(hx, gdn_row_span_rows<32U>(input.subspan(32U * half, 32U), shape));
+                }
+            } else launch.template operator()<Rows>(x, rows);
         };
         if (layer.gate_type == 30U) gates.template operator()<std::uint16_t>(); else gates.template operator()<float>();
         check_hip(hipGetLastError(), "GDN window F32 gate projection launch");
@@ -5406,12 +5480,7 @@ void enqueue_gdn_row_span(const GdnRowSpanLayer& layer, std::span<const GdnRowSp
         small_weight_kind(layer.dt_type), layer.a, small_weight_kind(layer.a_type), saved, control, shape.key_heads,
         shape.value_heads, shape.head_dim, config.model.gdn_qk_l2_epsilon);
     check_hip(hipGetLastError(), "GDN window prepare launch");
-    // STRIX_GDN_ROW_SPAN_COLUMNS=4|2: fewer value columns per wave (more waves, shorter serial chains; same sums).
-    static const std::uint32_t window_columns = [] {
-        const char* v = ::strix::levers::raw("STRIX_GDN_ROW_SPAN_COLUMNS");
-        const int n = v ? std::atoi(v) : 8;
-        return static_cast<std::uint32_t>(n == 4 || n == 2 ? n : 8);
-    }();
+    const std::uint32_t window_columns = gdn_row_span_window_columns();
     if constexpr (Rows == 2U || Rows == 4U || Rows == 8U) {
         if (qpersist_gdn_row_span_tail_admitted(Rows) && (parts & 4U) && shape.head_dim == GdnHeadDims::value_head_dim && window_columns == 8U) {
             // Alternate recurrence organizations retain their own mapping.
@@ -5487,6 +5556,10 @@ void enqueue_gdn_row_span(const GdnRowSpanLayer& layer, std::span<const GdnRowSp
     // Dense A8: the gated norm (one wave per 32 features) also quantizes the out projection's
     // rows into a scratch slot, so the projection needs no quantizer launch.
     const bool dense = config.dense_a8_projections;
+    if (parts & 8U) {
+        if (dense) throw std::logic_error("GDN cohort tail ran the norm without the dense A8 quantizer");
+        fused_norm = true;
+    }
     if (dense && (shape.head_dim != GdnHeadDims::value_head_dim || shape.head_dim % 32U))
         throw std::invalid_argument("GDN window dense A8 norm quantizer requires one 128-feature head per block");
     const auto slot = fused_norm ? fused_slot : dense ? q8_rows::dense_a8_slot(0U) : q8_rows::DenseA8Slot{};
@@ -5673,41 +5746,52 @@ GdnCohortBinding bind_gdn_row_span_cohort(std::span<const HipGdnRowSpanCohortSeg
 }
 } // namespace
 
-// Shared sink of the padding rows of cohort projections (allocated on first use, grown on demand; the
-// stream is drained before a larger one replaces it).
-static std::byte* gdn_cohort_pad_sink(std::uint64_t bytes) {
-    static void* memory = nullptr;
-    static std::uint64_t held = 0;
+// Private sinks of the padding rows of cohort projections, one buffer per stream (allocated zeroed on first use,
+// grown on demand; that stream is drained before a larger one replaces it). One stream's launches are ordered, so
+// a per-stream buffer is never written by two streams at once; inside a launch every padding row owns its slice
+// (cohort_pad_layout), so no two CTAs share a padding address.
+static std::byte* gdn_cohort_pad_sink(hipStream_t stream, std::uint64_t bytes) {
+    struct Sink { void* memory = nullptr; std::uint64_t held = 0; };
+    static std::map<hipStream_t, Sink> sinks;
     static std::mutex mutex;
     const std::lock_guard lock(mutex);
-    if (held < bytes) {
-        if (memory) { check_hip(hipDeviceSynchronize(), "drain GDN cohort pad sink"); check_hip(hipFree(memory), "free GDN cohort pad sink"); }
-        check_hip(hipMalloc(&memory, bytes), "allocate GDN cohort pad sink");
-        held = bytes;
+    auto& sink = sinks[stream];
+    if (sink.held < bytes) {
+        if (sink.memory) {
+            check_hip(hipStreamSynchronize(stream), "drain GDN cohort pad sink");
+            check_hip(hipFree(sink.memory), "free GDN cohort pad sink");
+            sink = {};
+        }
+        check_hip(hipMalloc(&sink.memory, bytes), "allocate GDN cohort pad sink");
+        check_hip(hipMemsetAsync(sink.memory, 0, bytes, stream), "zero GDN cohort pad sink");
+        sink.held = bytes;
     }
-    return static_cast<std::byte*>(memory);
+    return static_cast<std::byte*>(sink.memory);
 }
 // Parts 1 and 4 of one cohort launch: 1..8 rows, or 16 / 32 rows (cohorts of several 8-row chunks; the 16-row-tile
-// projection forms, per-row arithmetic of the 1..8-row forms). Wider cohorts run several such launches.
+// projection forms, per-row arithmetic of the 1..8-row forms), or 64 rows (the wide tile: one WMMA row tile of the
+// same dense A8 family, slot pitch 64). Wider cohorts run several such launches (cohort_tile_plan).
 template <class Body> void gdn_cohort_rows_dispatch(std::size_t rows, Body&& body) {
     switch (rows) {
     case 16: body(std::integral_constant<unsigned, 16U>{}); break;
     case 32: body(std::integral_constant<unsigned, 32U>{}); break;
+    case 64: body(std::integral_constant<unsigned, 64U>{}); break;
     default:
-        if (rows > gdn_row_span_max_rows) throw std::invalid_argument("GDN cohort window requires 1..8, 16 or 32 rows");
+        if (rows > gdn_row_span_max_rows) throw std::invalid_argument("GDN cohort window requires 1..8, 16, 32 or 64 rows");
         gdn_row_span_rows_dispatch(rows, std::forward<Body>(body));
     }
 }
 // Part 2 (prepare and recurrence) of every cohort segment in one launch each:
 // legacy 2/4/8 rows, or 1..8 through the separate ANYSEG entry points.
+// tail (gdn::cohort_tail): the recurrence launch is the cohort tail, which also runs every row's gated norm.
 static void enqueue_gdn_row_span_segments(std::span<const GdnRowSpanCohortSegment> segments, const HipGdnLauncherConfig& config,
-    hipStream_t stream, bool anyseg = false) {
+    hipStream_t stream, bool anyseg = false, bool tail = false) {
     if (segments.size() > gdn_row_span_cohort_max_segments) throw std::invalid_argument("GDN cohort segments exceed 64 sessions");
     // The kernel table holds eight segments: more sessions run as consecutive launches of at most eight. Every block
     // reads and writes only its own segment's state, so the split changes no value.
     if (segments.size() > gdn_row_span_max_rows) {
-        enqueue_gdn_row_span_segments(segments.first(gdn_row_span_max_rows), config, stream, anyseg);
-        enqueue_gdn_row_span_segments(segments.subspan(gdn_row_span_max_rows), config, stream, anyseg);
+        enqueue_gdn_row_span_segments(segments.first(gdn_row_span_max_rows), config, stream, anyseg, tail);
+        enqueue_gdn_row_span_segments(segments.subspan(gdn_row_span_max_rows), config, stream, anyseg, tail);
         return;
     }
     const auto shape = gdn_row_span_shape(config.model);
@@ -5734,11 +5818,28 @@ static void enqueue_gdn_row_span_segments(std::span<const GdnRowSpanCohortSegmen
         layer.conv, small_weight_kind(layer.conv_type), layer.dt, small_weight_kind(layer.dt_type), layer.a,
         small_weight_kind(layer.a_type), shape.key_heads, shape.value_heads, shape.head_dim, config.model.gdn_qk_l2_epsilon);
     check_hip(hipGetLastError(), "GDN cohort segments prepare launch");
-    static const std::uint32_t window_columns = [] {
-        const char* v = ::strix::levers::raw("STRIX_GDN_ROW_SPAN_COLUMNS");
-        const int n = v ? std::atoi(v) : 8;
-        return static_cast<std::uint32_t>(n == 4 || n == 2 ? n : 8);
-    }();
+    if (tail) {
+        const auto launch = [&]<unsigned Rows>() {
+            with_state_type(config.model.recurrent_state, [&]([[maybe_unused]] auto state_type) {
+                constexpr RecurrentStateType S = decltype(state_type)::value;
+                const auto kernel = config.recurrent_storage == GdnRecurrentStorage::value_key
+                    ? gdn_row_span_recurrent_norm_segments_kernel<Rows, GdnRecurrentStorage::value_key, S>
+                    : gdn_row_span_recurrent_norm_segments_kernel<Rows, GdnRecurrentStorage::key_value, S>;
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(shape.value_heads, count), dim3(512), 0, stream, all,
+                    shape.key_heads, layer.norm, small_weight_kind(layer.norm_type), config.model.rms_norm_epsilon);
+            });
+        };
+        // gdn::cohort_tail admits one size for every session (2, 4 or 8 rows).
+        switch (all.segment[0].count) {
+        case 2: launch.template operator()<2U>(); break;
+        case 4: launch.template operator()<4U>(); break;
+        case 8: launch.template operator()<8U>(); break;
+        default: throw std::logic_error("GDN cohort tail admitted a session size without a whole-head form");
+        }
+        check_hip(hipGetLastError(), "GDN cohort segments tail launch");
+        return;
+    }
+    const std::uint32_t window_columns = gdn_row_span_window_columns();
     const auto recurrence = [&]<std::uint32_t Columns>() {
         const auto tiles = dim3(shape.value_heads * (shape.head_dim / Columns), count);
         const auto launch = [&]<GdnRecurrentStorage Storage>() {
@@ -5763,7 +5864,6 @@ void gdn_row_span_cohort_enqueue(std::span<const GdnRowSpanCohortSegment> segmen
 #endif
     if (segments.empty() || segments.size() > gdn_row_span_cohort_max_segments)
         throw std::invalid_argument("GDN cohort window requires 1..64 session segments");
-    static constexpr std::size_t gdn_row_span_cohort_tile_rows = 32U; // widest part 1 / 4 launch
     std::array<GdnRowSpanRow, gdn_row_span_cohort_max_rows> rows{};
     std::size_t count = 0;
     const auto& a = segments[0].layer;
@@ -5789,7 +5889,7 @@ void gdn_row_span_cohort_enqueue(std::span<const GdnRowSpanCohortSegment> segmen
     // row forms; only 15 / 31 retain a sink row reading row 0, since splitting would save just one row.
     if (count > gdn_row_span_max_rows && !config.dense_a8_projections &&
         (config.dense_f16_prefill || config.dense_trellis_projections ||
-         !known_window_exact_wide_rows(q6p::registered_count() != 0U || q6p::iu4::count() != 0U || q6p::iu4::tap_active())))
+         !known_window_exact_wide_rows(q6p::q8_copy_count() != 0U || q6p::iu4::count() != 0U || q6p::iu4::tap_active())))
         throw std::invalid_argument("GDN cohort window of more than 8 rows requires dense A8 or exact Q8 wide rows");
     const auto native = static_cast<hipStream_t>(stream);
     auto plan = cohort_row_split(count);
@@ -5797,26 +5897,25 @@ void gdn_row_span_cohort_enqueue(std::span<const GdnRowSpanCohortSegment> segmen
     // cohort of 9..15 / 17..31 rows has passed the bitwise gate (the lockstep CLI cohorts never exceed 8 rows per
     // call). In-process A/B: STRIX_COHORT_AB_OFF=gdnsplit.
     static const bool split = [] { const char* v = ::strix::levers::raw("STRIX_COHORT_GDN_SPLIT"); return v && v[0] == '1'; }();
-    // Unsplit above 32 rows: full 32-row launches, then the tail as one launch padded to 16 / 32 rows (a tail of
-    // 1..8 rows keeps its own form). Up to 32 rows this is the one padded 16 / 32-row launch.
-    if (count > gdn_row_span_max_rows && (!split || known_window_cohort_feature_off("gdnsplit"))) {
-        plan = {};
-        std::size_t offset = 0, launch = 0;
-        for (; count - offset > gdn_row_span_cohort_tile_rows; offset += gdn_row_span_cohort_tile_rows)
-            plan[launch++] = {offset, gdn_row_span_cohort_tile_rows};
-        const auto tail = count - offset;
-        plan[launch] = {offset, tail <= gdn_row_span_max_rows ? tail : tail <= 16U ? 16U : gdn_row_span_cohort_tile_rows};
-    }
-    std::size_t padded = count;
-    for (const auto& launch : plan) padded = std::max(padded, launch.offset + launch.rows);
+    // Unsplit above 32 rows: full 64-row launches (the wide tile: parts 1 and 4 stream their weights once per
+    // launch, so 33..64 rows take one sweep instead of two and 97..128 rows two instead of four), then the tail as
+    // one launch padded to 16 / 32 / 64 rows (a tail of 1..8 rows keeps its own form). Up to 32 rows this is the one
+    // padded 16 / 32-row launch, unchanged. Every row keeps its per-row arithmetic (same dense A8 WMMA family, rows
+    // independent). In-process A/B: STRIX_COHORT_AB_OFF=gdn64 restores the 32-row tile.
+    if (count > gdn_row_span_max_rows && (!split || known_window_cohort_feature_off("gdnsplit")))
+        plan = cohort_tile_plan(count, known_window_cohort_feature_off("gdn64") ? kCohortNarrowRows : kCohortWideTileRows);
+    const auto padded = cohort_plan_padded_rows(plan, count);
     if (padded > rows.size()) throw std::logic_error("GDN cohort padded rows exceed the row table");
     if (padded > count) {
+        // Padding rows read row 0's input (read-only) and write only their own workspace / output slice.
         const auto shape = gdn_row_span_shape(config.model);
-        const auto workspace_bytes = ((static_cast<std::uint64_t>(shape.conv_width) + 2U * shape.value_width + 2U * shape.value_heads) *
-            sizeof(float) + 255U) / 256U * 256U;
-        const auto sink = gdn_cohort_pad_sink(workspace_bytes + static_cast<std::uint64_t>(config.model.hidden_size) * 2U);
+        const auto layout = cohort_pad_layout(padded - count,
+            (static_cast<std::uint64_t>(shape.conv_width) + 2U * shape.value_width + 2U * shape.value_heads) * sizeof(float),
+            static_cast<std::uint64_t>(config.model.hidden_size) * 2U);
+        const auto sink = gdn_cohort_pad_sink(native, layout.bytes);
         for (auto r = count; r < padded; ++r)
-            rows[r] = {rows[0].input, reinterpret_cast<std::uint16_t*>(sink + workspace_bytes), reinterpret_cast<float*>(sink)};
+            rows[r] = {rows[0].input, reinterpret_cast<std::uint16_t*>(sink + layout.output(r - count)),
+                reinterpret_cast<float*>(sink + layout.workspace(r - count))};
     }
     const std::span<const GdnRowSpanRow> all(rows.data(), padded);
     for (const auto& launch : plan) {
@@ -5842,7 +5941,20 @@ void gdn_row_span_cohort_enqueue(std::span<const GdnRowSpanCohortSegment> segmen
         }();
         static_cast<void>(noted);
     }
-    if (fused) enqueue_gdn_row_span_segments(segments, config, native, anyseg);
+    // Cohort tail (include/strix/gdn_cohort_tail.hpp, STRIX_GDN_COHORT_TAIL=0 or STRIX_COHORT_AB_OFF=gdntail restores the
+    // separate launches): the segments recurrence also runs the gated norm of its rows, so part 4 skips the norm launch.
+    static const bool tail_set = strix::envcfg::flag("STRIX_GDN_COHORT_TAIL", true);
+    std::array<std::uint32_t, gdn_row_span_cohort_max_segments> session_rows{};
+    std::uint32_t admitted_sizes = 0U;
+    for (std::size_t s = 0; s < segments.size(); ++s) {
+        session_rows[s] = static_cast<std::uint32_t>(segments[s].rows.size());
+        if (qpersist_gdn_row_span_tail_admitted(session_rows[s])) admitted_sizes |= gdn::cohort_tail_size_bit(session_rows[s]);
+    }
+    const bool tail = gdn::cohort_tail({.enabled = tail_set && !known_window_cohort_feature_off("gdntail"),
+        .segments_launch = fused, .dense_a8 = config.dense_a8_projections, .columns = gdn_row_span_window_columns(),
+        .head_dim = gdn_row_span_shape(config.model).head_dim,
+        .admitted_sizes = admitted_sizes, .session_rows = {session_rows.data(), segments.size()}});
+    if (fused) enqueue_gdn_row_span_segments(segments, config, native, anyseg, tail);
     else for (const auto& segment : segments)
         gdn_row_span_rows_dispatch(segment.rows.size(), [&](auto width) {
             enqueue_gdn_row_span<decltype(width)::value>(segment.layer, segment.rows, segment.control, config, native, 2U);
@@ -5851,7 +5963,7 @@ void gdn_row_span_cohort_enqueue(std::span<const GdnRowSpanCohortSegment> segmen
         if (launch.rows == 0U) break;
         gdn_cohort_rows_dispatch(launch.rows, [&](auto width) {
             enqueue_gdn_row_span<decltype(width)::value>(a, all.subspan(launch.offset, launch.rows),
-                segments[0].control, config, native, 4U);
+                segments[0].control, config, native, tail ? 12U : 4U);
         });
     }
 }
@@ -6108,6 +6220,7 @@ void enqueue_gdn_wide_projection_probe(bool bf16, GdnKnownWindowRowsProbeMode mo
     }
     check_hip(hipGetLastError(), "GDN wide-window diagnostic projection launch");
 }
+void testing::invalidate_gdn_projection_weights() { q8_rows::invalidate_lane_weights(); }
 void gdn_known_window_rows_projection_probe(GdnKnownWindowProjectionDirection direction,
     std::span<const GdnKnownWindowProjectionView> input, GdnKnownWindowProjectionView weights,
     std::span<const GdnKnownWindowProjectionView> output, std::uint32_t width, std::uint32_t outputs, void* stream,
@@ -6562,8 +6675,13 @@ unsigned gdn_island_node_count(const HipGdnLauncherConfig& config) {
     if (!qpf2k::decode_fuse_enabled()) return 10U;
     return config.model.gdn_key_head_dim == kRecurrentThreads ? 8U : 9U;
 }
+// STRIX_GDN_ISLAND_IU4=0: islands capture only the reference organization (IU4 copies are not read inside islands).
+bool gdn_island_iu4_enabled() {
+    static const bool enabled = env_flag_default_on("STRIX_GDN_ISLAND_IU4");
+    return enabled;
+}
 void validate_island_graph(hipGraph_t graph, const GdnKernelLedger& ledger,
-    const PreparedGdnLaunch& prepared, const HipGdnLauncherConfig& config) {
+    const PreparedGdnLaunch& prepared, const HipGdnLauncherConfig& config, bool iu4_variant) {
     const unsigned expected_nodes = gdn_island_node_count(config);
     if (ledger.size() != expected_nodes) throw std::runtime_error("GDN island emitter node count differs from resolved organization");
     std::size_t count = 0;
@@ -6585,12 +6703,24 @@ void validate_island_graph(hipGraph_t graph, const GdnKernelLedger& ledger,
             wave8_island_input_symbol(prepared.tensors.alpha.manifest->ggml_type),
             reinterpret_cast<const void*>(project_prefetch8_wave8_q8_fp32_to_bf16_kernel)};
     }
+    // Which projections the IU4 organization reads from a single-row INT4 copy, derived from the registry and the
+    // prepared geometry (qkv, z, beta, alpha, out), independently of the emitter's ledger. The reference has none.
+    std::array<bool, 5> iu4_projection{};
+    if (iu4_variant && config.wave8_q8_input_projections && config.wave8_q8_output_projection) {
+        const auto& t = prepared.tensors;
+        const auto copy = [](const TensorPair& tensor, std::uint32_t width, std::uint32_t outputs) {
+            return q6p::iu4_single_row_copy(reinterpret_cast<const void*>(tensor.runtime->address), width, outputs);
+        };
+        iu4_projection = {copy(t.qkv, prepared.hidden, prepared.conv_width), copy(t.z, prepared.hidden, prepared.value_width),
+            copy(t.beta, prepared.hidden, prepared.value_heads), copy(t.alpha, prepared.hidden, prepared.value_heads),
+            copy(t.out, prepared.value_width, prepared.hidden)};
+    }
     if (!gdn_island_recurrent_layout_admitted(config.recurrent_layout) ||
         config.recurrent_storage != GdnRecurrentStorage::key_value)
         throw std::runtime_error("GDN island recurrent configuration is not admitted");
     const void* step_symbol = nullptr;
     with_state_type(config.model.recurrent_state, [&]([[maybe_unused]] auto state_type) {
-        step_symbol = reinterpret_cast<const void*>(recurrent_step_kernel<decltype(state_type)::value>);
+        step_symbol = gdn_step_symbol<decltype(state_type)::value>(prepared.head_dim);
     });
     const auto recurrent_symbol = config.recurrent_layout == HipGdnRecurrentLayout::baseline
         ? step_symbol
@@ -6621,9 +6751,12 @@ void validate_island_graph(hipGraph_t graph, const GdnKernelLedger& ledger,
             parameters.blockDim.x != expected.block.x || parameters.blockDim.y != expected.block.y ||
             parameters.blockDim.z != expected.block.z || parameters.sharedMemBytes != expected.shared_bytes)
             throw std::runtime_error("GDN island kernel node differs from the emitter ledger");
-        if (config.wave8_q8_input_projections && config.wave8_q8_output_projection &&
-            ((ordinal < 4U && parameters.func != projection_symbols[ordinal]) ||
-             (ordinal == expected_nodes - 1U && parameters.func != projection_symbols[4])))
+        const unsigned projection = ordinal < 4U ? static_cast<unsigned>(ordinal) : ordinal == expected_nodes - 1U ? 4U : 5U;
+        const bool iu4_node = projection < 5U && iu4_projection[projection];
+        if (expected.iu4 != iu4_node)
+            throw std::runtime_error("GDN island INT4 node differs from the admitted single-row IU4 copies");
+        if (config.wave8_q8_input_projections && config.wave8_q8_output_projection && projection < 5U &&
+            (iu4_node ? parameters.func == projection_symbols[projection] : parameters.func != projection_symbols[projection]))
             throw std::runtime_error("GDN island captured projection symbol differs from its admitted wave8 organization");
         if (ordinal == 4U && expected_nodes != 10U && parameters.func !=
             (expected_nodes == 8U ? reinterpret_cast<const void*>(decode_prepare_kernel) :
@@ -6642,6 +6775,18 @@ struct HipGdnIslands::Impl {
         GdnIslandDescriptor descriptor;
         hipGraph_t graph = nullptr;
         hipGraphExec_t executable = nullptr;
+        // IU4 organization (decode_iu4 single-row copies on this layer): replayed while INT4 dispatch is live and every
+        // captured copy is still the registered one. The leases keep the copies alive for every replay.
+        hipGraph_t iu4_graph = nullptr;
+        hipGraphExec_t iu4_executable = nullptr;
+        std::vector<std::pair<const void*, std::shared_ptr<const q6p::iu4::Tensor>>> iu4_copies;
+        std::uint32_t iu4_nodes = 0;
+        [[nodiscard]] bool iu4_live() const noexcept {
+            if (!iu4_executable || !q6p::iu4::count() || q6p::iu4::suspended() || q6p::iu4::tap_active()) return false;
+            for (const auto& [original, copy] : iu4_copies)
+                if (!q6p::iu4::rows_copy_current(original, copy->base)) return false;  // tiled or rotated tiled_h256
+            return true;
+        }
     };
     // Retain actual owners until every graph is destroyed after quiescence.
     std::shared_ptr<const void> resources_owner;
@@ -6680,6 +6825,14 @@ struct HipGdnIslands::Impl {
         if (capturing) return false;
         bool okay = true;
         for (auto& island : steps) if (island) {
+            if (island->iu4_executable) {
+                if (hipGraphExecDestroy(island->iu4_executable) == hipSuccess) island->iu4_executable = nullptr;
+                else okay = false;
+            }
+            if (island->iu4_graph) {
+                if (hipGraphDestroy(island->iu4_graph) == hipSuccess) island->iu4_graph = nullptr;
+                else okay = false;
+            }
             if (island->executable) {
                 if (hipGraphExecDestroy(island->executable) == hipSuccess) island->executable = nullptr;
                 else okay = false;
@@ -6821,22 +6974,51 @@ struct HipGdnIslands::Impl {
                         throw std::invalid_argument("GDN island tensor is outside its actual retained residency");
                 }
                 steps[i] = std::move(island);
+                const auto capture_into = [&](hipGraph_t& graph, GdnKernelLedger& ledger) {
+                    if (current_hip_launch_context())
+                        throw std::runtime_error("GDN island capture requires no active launch scope before capture");
+                    check_hip(hipStreamBeginCapture(setup_stream, hipStreamCaptureModeThreadLocal), "GDN island capture begin");
+                    capturing = true;
+                    hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+                    check_hip(hipStreamIsCapturing(setup_stream, &capture), "GDN island capture state");
+                    if (capture != hipStreamCaptureStatusActive || current_hip_launch_context())
+                        throw std::runtime_error("GDN island capture requires the explicit setup target without a launch scope");
+                    emit_gdn_sequence(prepared, config, {setup_stream, nullptr, nullptr, 0, &ledger});
+                    const auto ended = hipStreamEndCapture(setup_stream, &graph);
+                    if (ended == hipSuccess || ended == hipErrorStreamCaptureInvalidated) capturing = false;
+                    check_hip(ended, "GDN island capture end");
+                };
+                // Reference organization: the recorded Q8_0 projections (prompt rows under q6p::iu4::SuspendScope, IU4 off).
                 GdnKernelLedger ledger; ledger.reserve(10);
-                if (current_hip_launch_context())
-                    throw std::runtime_error("GDN island capture requires no active launch scope before capture");
-                check_hip(hipStreamBeginCapture(setup_stream, hipStreamCaptureModeThreadLocal), "GDN island capture begin");
-                capturing = true;
-                hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
-                check_hip(hipStreamIsCapturing(setup_stream, &capture), "GDN island capture state");
-                if (capture != hipStreamCaptureStatusActive || current_hip_launch_context())
-                    throw std::runtime_error("GDN island capture requires the explicit setup target without a launch scope");
-                emit_gdn_sequence(prepared, config, {setup_stream, nullptr, nullptr, 0, &ledger});
-                const auto ended = hipStreamEndCapture(setup_stream, &steps[i]->graph);
-                if (ended == hipSuccess || ended == hipErrorStreamCaptureInvalidated) capturing = false;
-                check_hip(ended, "GDN island capture end");
-                validate_island_graph(steps[i]->graph, ledger, prepared, config);
+                capture_into(steps[i]->graph, ledger);
+                validate_island_graph(steps[i]->graph, ledger, prepared, config, false);
                 check_hip(hipGraphInstantiate(&steps[i]->executable, steps[i]->graph, nullptr, nullptr, 0), "GDN island instantiate");
+                // IU4 organization: the same emitter with the INT4 launch observer bound, so the single-row IU4 copies the
+                // eager step reads (q6p::single_row_copy) are captured as named INT4 nodes. Only when a copy applies.
+                if (gdn_island_iu4_enabled() && q6p::iu4::count() && !q6p::iu4::suspended() && !q6p::iu4::tap_active()) {
+                    q8_rows::Iu4LaunchObserver observer;
+                    GdnKernelLedger iu4_ledger; iu4_ledger.reserve(10);
+                    hipGraph_t iu4_graph = nullptr;
+                    {
+                        const q8_rows::Iu4LaunchObserverScope observe(observer);
+                        capture_into(iu4_graph, iu4_ledger);
+                    }
+                    steps[i]->iu4_graph = iu4_graph;
+                    if (!observer.launches.empty()) {
+                        validate_island_graph(iu4_graph, iu4_ledger, prepared, config, true);
+                        check_hip(hipGraphInstantiate(&steps[i]->iu4_executable, iu4_graph, nullptr, nullptr, 0),
+                            "GDN IU4 island instantiate");
+                        for (auto& launch : observer.launches)
+                            for (auto& copy : launch.copies) steps[i]->iu4_copies.push_back(std::move(copy));
+                        steps[i]->iu4_nodes = static_cast<std::uint32_t>(observer.launches.size());
+                        ++observed.iu4_islands; observed.iu4_kernel_nodes += static_cast<std::uint32_t>(iu4_ledger.size());
+                    } else {
+                        check_hip(hipGraphDestroy(iu4_graph), "GDN IU4 island discard");
+                        steps[i]->iu4_graph = nullptr;
+                    }
+                }
             }
+            if (observed.iu4_islands) hash_u64(observed.organization_identity, 0x47444e4955343031ULL);  // GDNIU401
         } catch (...) { finish_capture(); throw; }
         check_hip(hipStreamDestroy(setup_stream), "GDN island setup stream destroy"); setup_stream = nullptr;
         const bool after_observed = hipMemGetInfo(&after, &total) == hipSuccess;
@@ -6935,7 +7117,11 @@ void HipGdnIslands::launch_gdn_island(const ExecutionDispatchContext& context, v
         auto& island = owner.impl_->admit(context, prepared);
         if (owner.impl_->observed.replays == std::numeric_limits<std::uint64_t>::max())
             throw std::overflow_error("GDN island replay counter overflow");
-        check_hip(hipGraphLaunch(island.executable, owner.impl_->scope.stream), "GDN island replay");
+        if (island.iu4_live()) {
+            check_hip(hipGraphLaunch(island.iu4_executable, owner.impl_->scope.stream), "GDN IU4 island replay");
+            ++owner.impl_->observed.iu4_replays;
+            q6p::iu4::launches.fetch_add(island.iu4_nodes, std::memory_order_relaxed);
+        } else check_hip(hipGraphLaunch(island.executable, owner.impl_->scope.stream), "GDN island replay");
         ++owner.impl_->observed.replays;
     } catch (...) { owner.impl_->failed = true; throw; }
 }

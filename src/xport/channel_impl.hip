@@ -42,8 +42,16 @@ bool wait_host_flag(const std::uint64_t* flags, std::size_t index, std::uint64_t
                             stop, [] { _mm_pause(); });
 }
 constexpr std::size_t kAbortWord = 24;  // u64 index: sticky device wait abort (RxView::abort), 0 = none
-constexpr std::size_t kReplayBase = 32;  // u64 index in mapped flags, on its own coherent line
-constexpr std::size_t kDeviceReplayBase = 1;  // second word in the device-only gate allocation
+// u64 index in mapped flags of the first word of the replay ring (strix/dist/replay_ring.hpp): the sequence bases of
+// kReplayRingEpochs epochs at 32, 40, 48 and 56, each on its own coherent line, below the first free word (64).
+constexpr std::size_t kReplayBase = 32;
+static_assert(dist::replay_ring_word(kReplayBase, dist::kReplayRingEpochs - 1U) < 64);
+constexpr std::size_t kDeviceReplayBase = 1;   // second word in the device-only gate allocation
+constexpr std::size_t kDeviceReplayEpoch = 2;  // third word: rounds launched on the stream (the ring word to load)
+
+std::uint64_t clock_ns(std::chrono::steady_clock::time_point moment) {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(moment.time_since_epoch()).count());
+}
 constexpr std::size_t kHeadCounter = 8;  // unsigned index in counter_dev_ (64 bytes): the head producer's own counter
 
 __global__ void publish_kernel(ProducerTarget target) {
@@ -54,8 +62,14 @@ __global__ void publish_kernel(ProducerTarget target) {
     }
 }
 
-__global__ void load_replay_base(std::uint64_t* device_base, const std::uint64_t* mapped_base) {
-    *device_base = __hip_atomic_load(mapped_base, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+// First node of every recorded round, one thread: this launch's base comes from the ring word of the device's own
+// epoch count, so the recorded node is the same for every epoch and the host may already have published the bases
+// of later epochs in the other words.
+__global__ void load_replay_base(std::uint64_t* device_base, std::uint64_t* device_epoch, const std::uint64_t* mapped_ring) {
+    const std::uint64_t epoch = *device_epoch;
+    *device_epoch = epoch + 1U;
+    *device_base = __hip_atomic_load(mapped_ring + (epoch % dist::kReplayRingEpochs) * dist::kReplayRingStride,
+                                     __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 
 __global__ void wait_replay_payload(RxView view) { wait_view(view); }
@@ -185,12 +199,15 @@ void ChannelOptions<Traits>::from_env() {
     // Half-sum decode schedules drain at the result boundary. Allow two
     // schedules for side exchanges and one additional job for a CRC seal.
     if constexpr (requires { Traits::Schedule::kPerStep; }) {
+        // Room for every epoch of the replay ring (two may be in flight) with its seal.
         if (dist::hip_run_ahead_enabled())
-            run_ahead_jobs = std::max(kChannelHostJobs, 2U * std::size_t{Traits::Schedule::kPerStep} + 1U);
+            run_ahead_jobs = std::max({kChannelHostJobs, 2U * std::size_t{Traits::Schedule::kPerStep} + 1U,
+                                       dist::replay_job_capacity(std::size_t{Traits::Schedule::kPerStep})});
     }
-    if (const char* v = envcfg::lookup_unrecorded("STRIX_XPORT_SMALL_SPIN"); v != nullptr && *v != '\0') {
-        small_spin = SmallProgress::parse(v);
-    }
+    // Unset keeps the binding's value ("auto" once its Traits declare it); resolved below, after eager_bytes.
+    auto small_default = small_spin ? SmallProgressPolicy::Mode::on : SmallProgressPolicy::Mode::off;
+    if constexpr (requires { Traits::kSmallProgress; }) small_default = Traits::kSmallProgress;
+    const auto small_policy = SmallProgressPolicy::resolve(envcfg::lookup_unrecorded("STRIX_XPORT_SMALL_SPIN"), small_default);
     depth = static_cast<unsigned>(env_u64((std::string(Traits::kEnvironment) + "DEPTH").c_str(), depth, std::numeric_limits<unsigned>::max()));
     {   // Exchange row fold: messages of at most <ENV>FOLD rows may be folded by the progress thread (0 = off). The
         // default is the engine's measured crossover (Traits::kFoldRows), absent = off.
@@ -229,6 +246,8 @@ void ChannelOptions<Traits>::from_env() {
     test_corrupt_sequence = env_u64((std::string(Traits::kEnvironment) + "TEST_CORRUPT").c_str(), test_corrupt_sequence);
     eager_bytes = static_cast<std::size_t>(env_u64((std::string(Traits::kEnvironment) + "EAGER").c_str(), eager_bytes,
                                                    std::uint64_t{1} << 20U));
+    small_spin = small_policy.on(eager_bytes);
+    busy_telemetry = env_u64((std::string(Traits::kEnvironment) + "BUSY").c_str(), busy_telemetry ? 1U : 0U, 1U) != 0;
     idle_spin_us = static_cast<unsigned>(env_u64((std::string(Traits::kEnvironment) + "IDLE_SPIN_US").c_str(), idle_spin_us,
                                                  std::numeric_limits<unsigned>::max()));
     timeout = std::chrono::milliseconds(env_u64((std::string(Traits::kEnvironment) + "TIMEOUT_MS").c_str(), static_cast<std::uint64_t>(timeout.count())));
@@ -250,6 +269,7 @@ void Channel<Traits>::init() {
     if (options_.replicated_state_check) options_.run_ahead_jobs = 0;
     run_ahead_jobs_.resize(options_.run_ahead_jobs);
     if (options_.rank > 1) throw std::invalid_argument("glmxfer: rank must be 0 or 1");
+    busy_link_ = BusyLink(options_.busy_telemetry);
     // A deferred CRC releases the RX flag before the payload is checked: allowed only when the transport verified the
     // bytes already (USB4 integrity links, in-process). Over a raw stream every payload is checked before publication.
     // Both ranks agree: the transport's integrity mode is part of the pairing plan.
@@ -375,17 +395,20 @@ std::byte* Channel<Traits>::rx_slot(std::uint64_t sequence) const { return rx_ho
 template<class Traits>
 void Channel<Traits>::begin_replay(Replay& replay, std::size_t messages) {
     if (!supports_replay() || recording_ || prepared_ || !tickets_.empty() || next_ != received_ ||
-        head_next_ != 0 || fold_next_ != RowFold::none || messages == 0 || messages >= kQueue || next_ >= kTerminalRx - messages)
+        messages == 0 || messages >= job_capacity() || next_ >= kTerminalRx - messages)
         throw std::logic_error("xport: channel cannot record a round at this boundary");
     replay.jobs.clear();
     replay.jobs.reserve(messages);
     replay.received = 0;
     replay.owner = this;
     replay.phase = replay_phase();
+    // A split head / fold requested before the boundary belongs to the round's first message: send() records it,
+    // and a later replay must find the same request pending (prepare_replay).
+    replay.carry = ReplayCarry{head_next_, fold_next_, fold_elems_next_, jobs_posted_};
     // The following graph nodes need only a device-memory load for their
     // sequence. Acquire the host's epoch once at the start of the graph.
     hipLaunchKernelGGL(load_replay_base, dim3(1), dim3(1), 0, options_.stream,
-                       gate_dev_ + kDeviceReplayBase, flags_dev_ + kReplayBase);
+                       gate_dev_ + kDeviceReplayBase, gate_dev_ + kDeviceReplayEpoch, flags_dev_ + kReplayBase);
     hip_check(hipGetLastError(), "load replay epoch");
     recording_ = &replay;
 }
@@ -395,20 +418,32 @@ void Channel<Traits>::end_replay() noexcept {
     recording_ = nullptr;
     head_next_ = 0;
     fold_next_ = RowFold::none;
+    fold_elems_next_ = 0;
 }
 
 template<class Traits>
 bool Channel<Traits>::prepare_replay(const Replay& replay, std::size_t messages) {
     check();
-    if (recording_ || prepared_ || next_ != received_ || head_next_ != 0 || fold_next_ != RowFold::none ||
+    // The pending split head / fold is the one the round was recorded with, or the recording itself consumed it
+    // (nothing was posted since): either way the round's first message is the recorded one.
+    const bool carried = replay.carry.admits(head_next_, fold_next_, fold_elems_next_, jobs_posted_);
+    if (recording_ || prepared_ || next_ != received_ || !carried ||
         replay.owner != this || replay.phase != replay_phase() || replay.jobs.size() != messages ||
         replay.received != messages || messages == 0 || next_ >= kTerminalRx - messages)
         return false;
-    const auto queue = run_ahead_jobs_.empty() ? kQueue : run_ahead_jobs_.size();
-    const auto outstanding = jobs_posted_ - done_.load(std::memory_order_acquire);
+    const auto queue = job_capacity();
+    const auto done = done_.load(std::memory_order_acquire);
+    const auto outstanding = jobs_posted_ - done;
     // Leave room for the eventual CRC seal.
     if (messages >= queue || outstanding >= queue - messages) return false;
-    __atomic_store_n(&flags_host_[kReplayBase], next_, __ATOMIC_RELEASE);
+    // At most dist::kReplayRunAhead rounds in flight: the ring word of this epoch is then no longer awaited by the
+    // device (its previous owner, four epochs back, has completed).
+    if (!replay_ring_.can_prepare(done)) return false;
+    const auto epoch = replay_ring_.prepare(next_, messages, done);
+    __atomic_store_n(&flags_host_[dist::replay_ring_word(kReplayBase, epoch.id)], next_, __ATOMIC_RELEASE);
+    head_next_ = 0;
+    fold_next_ = RowFold::none;
+    fold_elems_next_ = 0;
     prepared_ = &replay;
     return true;
 }
@@ -432,12 +467,14 @@ void Channel<Traits>::submit_replay(const Replay& replay, std::uint64_t step) {
     tail_deferred_ = false;
     last_local_ = tx_dev_ + (tx_slot(next_) - tx_host_);
     last_folded_ = replay.jobs.back().fold != RowFold::none ? fx_dev_ + ((next_ - 1) % options_.depth) * fx_stride_ : nullptr;
+    replay_ring_.launch(jobs_posted_);
     publish_jobs();
 }
 
 template<class Traits>
 void Channel<Traits>::fail_replay() {
     prepared_ = nullptr;
+    replay_ring_.abandon();
     fail("xport: paired graph launch failed", pair::FailureReason::worker);
 }
 
@@ -485,19 +522,28 @@ void Channel<Traits>::send(std::size_t bytes, const Tag& tag, Publish how) {
     if (bytes == 0 || bytes > options_.capacity) throw std::invalid_argument("glmxfer: message size outside 1..capacity");
     const std::uint64_t s = sent() + 1;
     if (s - last_received() > options_.depth) throw std::logic_error("glmxfer: send() of a sequence whose slot is still in use");
-    if (recording_ && recording_->jobs.size() + 1 >= kQueue)
+    if (recording_ && recording_->jobs.size() + 1 >= job_capacity())
         throw std::logic_error("xport: recorded round exceeds the progress queue");
     // Validate the pending split / fold before anything is published: a rejected send changes no sequence or flag
     // (and drops the pending request, so the next send starts clean).
     if (head_next_ != 0 && head_next_ >= bytes) {
         head_next_ = 0;
         fold_next_ = RowFold::none;
+        fold_elems_next_ = 0;
         throw std::invalid_argument("glmxfer: split head not below the message size");
     }
-    if (fold_next_ != RowFold::none && !can_fold(bytes)) {
-        head_next_ = 0;
-        fold_next_ = RowFold::none;
-        throw std::invalid_argument("glmxfer: fold of a message outside the fold capacity");
+    // FP32 words requested without a count fold as before (any head: the words are one run). A fold with a count
+    // names a wire format: the message, and its head when split, must be exactly that format's segments.
+    std::size_t fold_elems = 0;
+    if (fold_next_ != RowFold::none) {
+        fold_elems = fx_host_ == nullptr ? 0
+            : row_fold_request_elems(fold_next_, fold_elems_next_, bytes, head_next_, options_.fold_capacity);
+        if (fold_elems == 0) {
+            head_next_ = 0;
+            fold_next_ = RowFold::none;
+            fold_elems_next_ = 0;
+            throw std::invalid_argument("glmxfer: fold of a message outside the fold capacity or its format");
+        }
     }
     const auto publication = producer_target();
     if (how == Publish::kernel || (recording_ && how == Publish::write_value)) {
@@ -513,7 +559,9 @@ void Channel<Traits>::send(std::size_t bytes, const Tag& tag, Publish how) {
     }
     if (fold_next_ != RowFold::none) {
         job.fold = fold_next_;
+        job.fold_elems = fold_elems;
         fold_next_ = RowFold::none;
+        fold_elems_next_ = 0;
     }
     if (recording_) {
         recording_->jobs.push_back(job);
@@ -710,6 +758,11 @@ template<class Traits>
 Stats Channel<Traits>::stats() const { return stats_; }
 
 template<class Traits>
+BusyTelemetry Channel<Traits>::busy() const {
+    return busy_link_.telemetry();
+}
+
+template<class Traits>
 void Channel<Traits>::exchange_device_state_digest(const void* device_state, std::size_t bytes, const Tag& control_tag) {
     bool equal = false;
     try {
@@ -815,6 +868,9 @@ void Channel<Traits>::process(const Job& job, const Job& previous_job) {
     }
     if (!job.seal) wait_flag(kTxFlag, "producer");
     const auto t1 = Clock::now();
+    // Busy telemetry (busy_telemetry.hpp): device-produced messages only, on timestamps this thread takes anyway.
+    const bool metered = options_.busy_telemetry && !job.seal && !job.direct_tx;
+    if (metered) busy_link_.producer_seen(job.tag.step, clock_ns(t1));
     if (job.head != 0) stats_.tail_wait += seconds(h1, t1);
     const std::byte* tx = job.direct_tx ? job.direct_tx : (job.seal ? seal_tx_ : tx_slot(job.sequence));
     std::byte* rx = job.direct_rx ? job.direct_rx : (job.seal ? seal_rx_ : rx_slot(job.sequence));
@@ -836,6 +892,8 @@ void Channel<Traits>::process(const Job& job, const Job& previous_job) {
         !deferred && options_.crc ? dist::crc32c(std::span<const std::byte>(tx, job.bytes)) : 0U,
         prev_deferred_, prev_tx_crc_);
     if (job.head != 0) t.flags |= kTrailerSplit;
+    // A frame without an inline payload CRC carries this rank's busy time of the last step in the unused word.
+    if (metered) (void)busy_link_.stamp(t, options_.crc, deferred);
     Trailer p;
     try {
         const auto kind = static_cast<std::uint32_t>(job.tag.kind);
@@ -871,16 +929,21 @@ void Channel<Traits>::process(const Job& job, const Job& previous_job) {
     if (deferred) prev_tx_crc_ = finish_crc(tx_ticket);  // TX slot fully read before the stream may reuse it
     prev_deferred_ = deferred;
     if (job.seal) return;
+    if (metered) busy_link_.received(t, p, options_.rank, job.tag.step);  // after the identity check: equal flags
     if (job.fold != RowFold::none) {  // rank 0's partial first on both ranks; the consumer reads it only after the flag
         ++folds_;
-        fold_rows(job.fold, fx_host_ + ((job.sequence - 1) % options_.depth) * fx_stride_, options_.rank == 0 ? tx : rx,
-                  options_.rank == 0 ? rx : tx, job.bytes);
+        std::byte* const folded = fx_host_ + ((job.sequence - 1) % options_.depth) * fx_stride_;
+        const std::byte* const rank0 = options_.rank == 0 ? tx : rx;
+        const std::byte* const rank1 = options_.rank == 0 ? rx : tx;
+        if (job.fold == RowFold::sum_f32) fold_rows(job.fold, folded, rank0, rank1, job.bytes);
+        else fold_rows(job.fold, folded, rank0, rank1, RowFoldShape{job.fold_elems, row_fold_head_elems(job.fold, job.head)});
     }
     if (stopped()) fail("glmxfer: cancelled before RX publication", pair::FailureReason::worker);
     auto previous = __atomic_load_n(&flags_host_[kRxFlag], __ATOMIC_RELAXED);
     // A caller-side deadline can release the waiting stream at the same time as this worker finishes.
     if (previous == ~std::uint64_t{0} ||
         !__atomic_compare_exchange_n(&flags_host_[kRxFlag], &previous, job.sequence, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return;
+    if (metered) busy_link_.consumer_released(clock_ns(Clock::now()));
     if (deferred) {
         prev_rx_ticket_ = submit_crc(rx);  // after the release: off the critical path
         prev_sequence_ = job.sequence;
@@ -892,10 +955,8 @@ void Channel<Traits>::process(const Job& job, const Job& previous_job) {
     stats_.wire += seconds(t1, t2);
     stats_.check += seconds(t2, t3);
     if (!rx_trace_path_.empty() && rx_trace_.size() < rx_trace_.capacity()) {
-        auto ns = [](Clock::time_point moment) {
-            return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(moment.time_since_epoch()).count());
-        };
-        rx_trace_.push_back(RxTrace{job.sequence, static_cast<std::uint64_t>(job.tag.kind), job.bytes, ns(t1), ns(t2), ns(t3)});
+        rx_trace_.push_back(RxTrace{job.sequence, static_cast<std::uint64_t>(job.tag.kind), job.bytes, clock_ns(t1), clock_ns(t2),
+                                    clock_ns(t3)});
     }
 }
 

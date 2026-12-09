@@ -4,8 +4,10 @@
 #include "channel.hpp"
 #include "staging.hpp"
 #include "row_fold.hpp"
+#include "busy_telemetry.hpp"
 // Shared TP2 staging/progress engine; engine-specific wire ABI lives in Traits.
 #include "strix/dist/communicator.hpp"
+#include "strix/dist/replay_ring.hpp"
 #include "strix/dist/run_ahead.hpp"
 #include "strix/pair/argmax_status.hpp"
 
@@ -57,6 +59,9 @@ struct ChannelOptions {
     // USB4 host transport moves on the progress thread's eager loop instead of its per-stream threads (strix/xport
     // decode_eager.hpp). 0 = the transport's own limit. <ENV>EAGER overrides (cap 1 MiB).
     std::size_t eager_bytes = 0;
+    // In-band producer-busy telemetry (busy_telemetry.hpp): frames without an inline payload CRC carry this rank's
+    // busy time of the last step. Both ranks set it alike (<ENV>BUSY=1); off leaves every trailer byte as it was.
+    bool busy_telemetry = false;
     // Reads the STRIX_GLMX_* variables over these values.
     void from_env();
 };
@@ -158,6 +163,20 @@ public:
     void fold_next(RowFold op) {
         if (op != RowFold::none && fx_host_ == nullptr) throw std::logic_error("xport: fold_next() without fold slots");
         fold_next_ = op;
+        fold_elems_next_ = 0;
+    }
+    // The same for a message in a wire format (xport/exchange_format.hpp): `wire_bytes` on the link, `elems` values.
+    // The fold slot holds the FP32 sum, elems * 4 bytes, in the element order of the wire; a split_head() of the same
+    // message must fall on whole scale groups (split_frame.hpp block_aligned_head). send() checks the exact shape.
+    [[nodiscard]] bool can_fold(std::size_t wire_bytes, std::size_t elems, RowFold op) const noexcept {
+        return fx_host_ != nullptr && op != RowFold::none && elems != 0 && wire_bytes != 0 &&
+               elems <= options_.fold_capacity / sizeof(float) && wire_bytes <= options_.capacity;
+    }
+    void fold_next(RowFold op, std::size_t elems) {
+        if (op != RowFold::none && (fx_host_ == nullptr || elems == 0 || elems > options_.fold_capacity / sizeof(float)))
+            throw std::logic_error("xport: fold_next() outside the fold slots");
+        fold_next_ = op;
+        fold_elems_next_ = op == RowFold::none ? 0 : elems;
     }
     [[nodiscard]] const void* last_folded() const noexcept;
     // Split-producer chunk frame (opt-in; multi-row decode). The next send()'s message is produced in two parts: the
@@ -172,22 +191,29 @@ public:
     [[nodiscard]] ProducerTarget head_target();
     void split_head(std::size_t head, Publish how);
     static constexpr std::uint16_t kTrailerSplit = 0x8000;
-    static_assert(((Traits::kDeferred | Traits::kPrevious) & kTrailerSplit) == 0);
+    static_assert(((Traits::kDeferred | Traits::kPrevious) & (kTrailerSplit | kTrailerBusy)) == 0);
+    static_assert((kTrailerSplit & kTrailerBusy) == 0);
     // CPU: waits until every posted exchange is complete, then check(). Between steps / requests only.
     void drain();
     // Throws with the cause if an exchange failed (the stream was released with garbage).
     void check() const;
     // Counters of the progress thread: read only after drain() (its acquire of the completion count orders them).
     [[nodiscard]] Stats stats() const;
+    // The busy telemetry of the progress thread (busy_telemetry.hpp): read only after drain(), like stats().
+    [[nodiscard]] BusyTelemetry busy() const;
     // A round records stream work and a list of wire jobs without posting them.
     // Submit on the same stream and channel, with the same starting ring slot.
-    // The caller retires the previous graph before publishing a new epoch.
+    // Up to dist::kReplayRunAhead submitted rounds may be in flight: each round's sequence base has its own word
+    // of the replay ring (strix/dist/replay_ring.hpp), so the next round is prepared while the previous ones run.
+    // A split_head() / fold_next() pending when the recording starts belongs to its first message; a replay of
+    // that round needs the same pending request (the head producer and its publication stay outside the graph).
     class Replay {
         friend class Channel;
         std::vector<Job> jobs;
         std::size_t received = 0;
         const Channel* owner = nullptr;
         unsigned phase = 0;
+        ReplayCarry carry;
     };
     [[nodiscard]] bool supports_replay() const noexcept {
         return !options_.replicated_state_check && wait_budget_ != 0 &&
@@ -204,6 +230,12 @@ public:
         work();
     }
     [[nodiscard]] bool prepare_replay(const Replay& replay, std::size_t messages);
+    // Submitted rounds whose jobs the progress thread has not completed (at most dist::kReplayRunAhead), and the
+    // number of rounds submitted so far. A caller that retires rounds late reads its result when this count drops.
+    [[nodiscard]] unsigned replay_outstanding() const noexcept {
+        return replay_ring_.outstanding(done_.load(std::memory_order_acquire));
+    }
+    [[nodiscard]] std::uint64_t replay_epochs() const noexcept { return replay_ring_.launched(); }
     void submit_replay(const Replay& replay, std::uint64_t step);
     [[noreturn]] void fail_replay();
     [[nodiscard]] std::uint64_t sent() const noexcept { return next_ + (recording_ ? recording_->jobs.size() : 0U); }
@@ -220,6 +252,7 @@ private:
         std::byte* direct_rx = nullptr;
         RowFold fold = RowFold::none;
         std::size_t head = 0;  // split-producer frame: bytes moved on the head flag before the tail (0 = one frame)
+        std::size_t fold_elems = 0;  // values of the folded message (FP32 words of the fold slot)
     };
     struct RxTrace { std::uint64_t sequence, kind, bytes, tx_seen_ns, wire_done_ns, rx_published_ns; };
     class CrcWorker;
@@ -238,6 +271,9 @@ private:
     [[nodiscard]] ProducerTarget target(std::size_t flag, unsigned* counter) const noexcept;
     void require_run_ahead_slot();
     void exchange_device_state_digest(const void* device_state, std::size_t bytes, const Tag& control_tag);
+    [[nodiscard]] std::size_t job_capacity() const noexcept {
+        return run_ahead_jobs_.empty() ? kQueue : run_ahead_jobs_.size();
+    }
     Job& job_at(std::uint64_t sequence) noexcept {
         return run_ahead_jobs_.empty() ? jobs_[sequence % kQueue]
                                       : run_ahead_jobs_[sequence % run_ahead_jobs_.size()];
@@ -281,6 +317,7 @@ private:
     std::byte* fx_dev_ = nullptr;
     std::size_t fx_stride_ = 0;
     RowFold fold_next_ = RowFold::none;
+    std::size_t fold_elems_next_ = 0;  // caller side: values of the next send's fold (0: FP32 words, from its bytes)
     std::size_t head_next_ = 0;  // caller side: split_head() of the next send
     std::vector<std::uint8_t> folded_;  // per slot: the exchange in it was folded (caller only)
     const void* last_folded_ = nullptr;
@@ -289,6 +326,8 @@ private:
     std::string rx_trace_path_;
     std::vector<RxTrace> rx_trace_;
     std::uint64_t folds_ = 0;  // progress thread only
+    dist::ReplayRing replay_ring_;  // caller side
+    BusyLink busy_link_;  // progress thread only (read by busy() after drain()); enabled in init()
     Replay* recording_ = nullptr;
     const Replay* prepared_ = nullptr;
     Job jobs_[kQueue];

@@ -740,8 +740,9 @@ std::unique_ptr<Backend<Native>> make_backend(Native& native, std::uint32_t lane
     std::uint64_t capacity, bool windows = true, std::uint32_t slots = kStepRows,
     strix::serve::PairLaneSpec lane_spec = strix::serve::PairLaneSpec::legacy, std::uint32_t step_rows = kStepRows,
     std::optional<std::uint32_t> lane_spec_cap = std::nullopt,
-    const strix::serve::PairRoundPrices* prices = nullptr) {
+    const strix::serve::PairRoundPrices* prices = nullptr, bool short_first = true) {
     strix::serve::CohortConfig c;
+    c.admission = short_first ? strix::serve::QueueSelection::short_first : strix::serve::QueueSelection::fifo;
     c.prompt_slice = context_positions(capacity);
     c.prompt_share = 0.0;
     c.sampled_drafts = windows && lane_spec != strix::serve::PairLaneSpec::plain;

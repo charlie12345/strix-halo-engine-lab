@@ -1899,7 +1899,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
                     if (gpu_direct) ops.quiesce_idle();
                 };
             }
-            auto scheduling = gs::glm_cohort_scheduling(cc);
+            auto scheduling = gs::glm_cohort_scheduling(cc, short_first);
             if (cc.lane_spec == sv::PairLaneSpec::speculate) {
                 std::string caps;
                 for (const auto depth : scheduling.max_draft_by_live) {

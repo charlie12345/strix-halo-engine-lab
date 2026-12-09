@@ -636,7 +636,8 @@ public:
             }
             const auto regime_cap = p.lane_spec_regime ? std::optional{sv::kLaneSpecRegimeMaxLive} : std::nullopt;
             auto cohort_config = cohort::config(eng.capacity(), true, eng.slots(), lane_spec, cohort_options.step_rows,
-                                                regime_cap, settings.round_prices ? &*settings.round_prices : nullptr);
+                                                regime_cap, settings.round_prices ? &*settings.round_prices : nullptr,
+                                                shared.policy.short_first);
             if (regime_cap) {
                 std::string caps;
                 for (const auto cap : cohort_config.max_draft_by_live)

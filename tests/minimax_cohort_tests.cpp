@@ -887,6 +887,13 @@ void admission_hooks() {
     const auto drafts = mc::config(4096);
     check(drafts.prompt_slice == 4096U && drafts.context_draft && drafts.max_draft != 0U,
           "config: the route's default keeps the lookup drafts");
+    for (const auto lane_spec : {sv::PairLaneSpec::legacy, sv::PairLaneSpec::plain, sv::PairLaneSpec::speculate}) {
+        check(mc::config(4096, true, 4U, lane_spec).admission == sv::QueueSelection::short_first,
+              "config: MiniMax cohort defaults to short-first admission");
+        check(mc::config(4096, true, 4U, lane_spec, mc::kStepRows, std::nullopt, nullptr, false).admission ==
+                  sv::QueueSelection::fifo,
+              "config: MiniMax cohort honors the short-first opt-out");
+    }
     check(config.prompt_share == 0.0 && drafts.prompt_share == 0.0,
           "config: a waiting prompt owes no decode time (the lead admits whole prompts back to back)");
     check(config.burst_admission && drafts.burst_admission,

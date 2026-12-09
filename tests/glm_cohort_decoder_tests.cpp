@@ -881,6 +881,14 @@ void run_pacing() {
     std::cerr << name << '\n';
     const auto cfg = gs::glm_cohort_scheduling(config(3U, 512U));
     check(cfg.prompt_share == 0.0, name + ": GLM scheduling owes no decode time per prompt ms (one round per chunk)");
+    for (const auto lane_spec : {sv::PairLaneSpec::legacy, sv::PairLaneSpec::plain, sv::PairLaneSpec::speculate}) {
+        auto admission = config(3U, 512U);
+        admission.lane_spec = lane_spec;
+        check(gs::glm_cohort_scheduling(admission).admission == sv::QueueSelection::short_first,
+              name + ": GLM cohort defaults to short-first admission");
+        check(gs::glm_cohort_scheduling(admission, false).admission == sv::QueueSelection::fifo,
+              name + ": GLM cohort honors the short-first opt-out");
+    }
     check(cfg.max_draft_by_live == std::vector<std::uint32_t>{3U, 3U, 2U, 1U, 0U, 0U, 0U, 0U},
           name + ": draft depth = the lane's share of the 8-row step's spare rows (kmax 3), none past the G2 rule");
     check(gs::glm_cohort_scheduling(config(1U, 512U)).max_draft_by_live[1] == 1U, name + ": depth never exceeds kmax");

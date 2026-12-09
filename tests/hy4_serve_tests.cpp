@@ -19,6 +19,7 @@
 #include <sstream>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace sv = strix::serve;
@@ -224,7 +225,10 @@ void shell_tests(const std::filesystem::path& root) {
     for (const auto* form : {"fp8", "int4", "nvfp4"}) {
         const auto refused = invoke({"serve", "--registry-root", r, "--model", "hy4_flash", "--",
                                      "--profile", "turbo", "--kv", form, "--print-effective-config"}, factories);
-        check(refused.code == 2 && refused.error.find("contract") != std::string::npos &&
+        // Table forms (int4, nvfp4) name their matrix state; fp8 is not a table form, so the shared refusal names the
+        // missing path instead (kv_form_matrix.hpp kForms / refusal_note).
+        const std::string_view reason = std::string_view(form) == "fp8" ? "no fp8 KV path" : "contract";
+        check(refused.code == 2 && refused.error.find(reason) != std::string::npos &&
                   refused.error.find("\"precision\":\"bf16\"") != std::string::npos,
               std::string("serve refuses unsupported KV form ") + form + ": " + refused.error);
     }

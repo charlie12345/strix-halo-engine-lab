@@ -225,7 +225,10 @@ struct PreparedBf16StepEpiloguePolicy : Policy {
         unsigned* tickets;
     };
 
-    __device__ static unsigned bind_device_step(Args& args) {
+    // Always inlined: the kernel passes its own Args here by reference, so an outlined call keeps the whole Args in
+    // private memory and its fields in VGPRs (the glued prologue flash, past the inliner's size bound, spilled its
+    // query operands inside the key loop).
+    __device__ __forceinline__ static unsigned bind_device_step(Args& args) {
         args.first_position = *args.device_position;
         return small_row_key_splits(args.first_position, args.rows, args.window);
     }

@@ -37,7 +37,9 @@ struct Outcome {
     std::optional<std::vector<std::string>> seen;   // the family arguments, when the launch reached the family
 };
 
-Outcome serve(const fs::path& root, const std::string& family, std::vector<std::string> extra) {
+// built = false: the family has no adapter in this build and the shell hands the launch to its backend launcher
+// (ServeShell::launch), which writes "launched" and records the arguments it was given.
+Outcome serve(const fs::path& root, const std::string& family, std::vector<std::string> extra, bool built = true) {
     Outcome result;
     sv::ServiceFactories factories;
     sv::ServiceFactory fixture;
@@ -45,13 +47,20 @@ Outcome serve(const fs::path& root, const std::string& family, std::vector<std::
     fixture.inspect = [](const sv::ServiceSelection&, std::ostream&) {};
     // A service that starts and stops at once: the shell's start path runs, nothing listens.
     fixture.create_scoped = [](const sv::ServiceSelection&, const sv::ServiceFactory::ServeScoped&) { return 0; };
-    factories.install(family, std::move(fixture));
+    if (built) factories.install(family, std::move(fixture));
+    sv::ServeShell shell;
+    if (!built)
+        shell.launch = [&](const sv::ServiceSelection& selection, const sv::ServeShell::NativeRequest&, std::ostream& out) {
+            result.seen = selection.arguments;
+            out << "launched\n";
+            return 0;
+        };
     std::vector<std::string> args{"serve", "--registry-root", root.string()};
     args.insert(args.end(), std::make_move_iterator(extra.begin()), std::make_move_iterator(extra.end()));
     std::vector<char*> pointers;
     for (auto& a : args) pointers.push_back(a.data());
     std::ostringstream out, error;
-    result.code = sv::run(static_cast<int>(pointers.size()), pointers.data(), factories, out, error);
+    result.code = sv::run(static_cast<int>(pointers.size()), pointers.data(), factories, out, error, shell);
     result.out = out.str();
     result.error = error.str();
     return result;
@@ -107,9 +116,37 @@ void every_family(const fs::path& root, bool report) {
                             contains(o.error, "declares no replica form"), label + ": refused by name, before the family");
                     shell_refused.insert(entry.family);
                 }
-                // Inspection never prints a receipt into the configuration stream.
+                // E1 of the review: a mode the shell resolved leaves a trace on every path.
+                // Inspection: the resolved mode is part of the effective configuration the shell prints (or, for a
+                // family whose engine prints its own configuration, the receipt line in front of it).
                 const auto print = with({"--pair-mode", mode, "--print-effective-config"});
-                require(!contains(print.out, "pair-mode {"), label + ": no receipt under inspection");
+                if (replica) {
+                    const bool member = contains(print.out, "\"pair_mode\":{\"schema\":\"strix-pair-mode/v1\"");
+                    const bool line = contains(print.out, "pair-mode {\"schema\":\"strix-pair-mode/v1\"");
+                    require(print.code == 0 && member != line, label + ": inspection reports the resolved mode once");
+                    require(contains(print.out, "\"requested\":\"" + mode + "\"") && contains(print.out, "\"effective\":\"replica\""),
+                            label + ": inspection names the requested and the effective mode");
+                    // Hand-off: the family has no adapter here and a backend launcher starts the worker. It gets
+                    // the plain launch; the receipt is written before it runs.
+                    auto args = base;
+                    args.insert(args.end(), {"--pair-mode", mode});
+                    const auto handed = serve(root, entry.family, args, false);
+                    const auto receipt = handed.out.find("pair-mode {\"schema\":\"strix-pair-mode/v1\"");
+                    const auto launched = handed.out.find("launched");
+                    require(handed.code == 0 && handed.seen && !carries_mode(handed), label + ": the launcher starts the plain worker");
+                    require(receipt != std::string::npos && launched != std::string::npos && receipt < launched &&
+                            contains(handed.out, "\"requested\":\"" + mode + "\"") && contains(handed.out, "\"effective\":\"replica\""),
+                            label + ": the hand-off writes the receipt before the launcher runs");
+                    const auto handed_plain = serve(root, entry.family, base, false);
+                    require(handed_plain.code == 0 && !contains(handed_plain.out, "pair-mode {") && handed.seen == handed_plain.seen,
+                            label + ": nothing but the receipt distinguishes the hand-off");
+                    args.emplace_back("--print-effective-config");
+                    const auto handed_print = serve(root, entry.family, args, false);
+                    require(handed_print.code == 0 && contains(handed_print.out, "strix-pair-mode/v1") &&
+                            contains(handed_print.out, "\"effective\":\"replica\""), label + ": inspection through the hand-off");
+                } else {
+                    require(print.code == 2 && !contains(print.out, "strix-pair-mode/v1"), label + ": a refused mode prints no receipt");
+                }
             } else {
                 // No engine outside the two above executes a split or the hand-off today: the planner says so, or
                 // the model declares no such form. Either way the family is never started.

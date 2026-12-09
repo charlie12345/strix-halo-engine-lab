@@ -95,8 +95,11 @@ std::optional<Json> shell_pair_mode(pair::StartupMode requested, const ServiceSe
         constexpr md::Form split_forms[] = {md::Form::hybrid_ep_tp, md::Form::tensor, md::Form::layers,
                                             md::Form::rotated, md::Form::grouped, md::Form::rows};
         const auto is_split = [&](md::Form form) { return std::ranges::find(split_forms, form) != std::end(split_forms); };
-        // The planner's own choice for two devices when it is a split form, else the first declared one.
-        md::Query two;
+        // The planner's own choice for two devices when it is a split form, else the first declared one. The
+        // question is asked with the launch's own inputs (asset, ready requests, prompt rows, execution), so the
+        // form chosen here is the one the final query selects for the same pair.
+        md::Query two = placement;
+        two.placement.reset();
         two.devices = 2;
         if (tier) two.tier = *tier;
         std::optional<md::Form> form;
@@ -345,7 +348,10 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                 selection.arguments.emplace_back(pair::mode_argument(*pair_mode));
             else if (std::ranges::any_of(selection.arguments, pair::is_mode_option))
                 throw std::invalid_argument("duplicate --pair-mode");
-            else pair_receipt = shell_pair_mode(*pair_mode, selection, request.tier, request.placement);
+            else {
+                request.placement.asset = request.asset;
+                pair_receipt = shell_pair_mode(*pair_mode, selection, request.tier, request.placement);
+            }
         }
         profile::multi_device::configure_topology(request.placement, request.topology, device_count, request.rank, selection.arguments);
         request.placement.asset = request.asset;
@@ -386,9 +392,16 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             if (request.native_profile) throw std::invalid_argument("--native-profile inspection requires an engine asset");
             auto effective = profile::resolve_model_preset(selection.description, request.tier, backend, request.placement).config;
             if (loop.reported()) effective.set("loop", loop.json());
+            if (pair_receipt) effective.set("pair_mode", *pair_receipt);
             out << effective.dump() << '\n';
             return 0;
         }
+        // A pair mode the shell resolved leaves its receipt on every path that goes on from here: as a member of
+        // the effective configuration the shell prints, and as a `pair-mode {...}` line wherever another component
+        // (a backend launcher, an engine's own inspection) writes the rest.
+        const auto pair_receipt_line = [&] {
+            if (pair_receipt) out << "pair-mode " << pair_receipt->dump() << '\n' << std::flush;
+        };
         // --all-on / STRIX_ALL_ON=1: the resolver shared with the strix launcher; one line per lever, then the exports.
         std::optional<profile::all_on::Scope> all_on;
         if (request.all_on || profile::all_on::env_requested())
@@ -400,6 +413,8 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             // resolves it again; refuse here first so no launch starts for a form one engine does not execute.
             if (!request.print) profile::multi_device::admit(placement_for(backend), profile::multi_device::Executor::engine);
             startup_stage = {};
+            // The launcher starts the plain worker (no --pair-mode reaches it): the receipt is written first.
+            pair_receipt_line();
             return shell.launch(selection, request, out);
         }
         if (!factory) {
@@ -421,7 +436,10 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             if (native) {
                 if (!request.print) profile::multi_device::admit(placement_for(backend), profile::multi_device::Executor::engine);
                 profile::append_native_profile(selection.arguments, request.tier);
-                if (request.print) selection.arguments.emplace_back("--print-effective-config");
+                if (request.print) {
+                    pair_receipt_line();   // the engine prints its own configuration
+                    selection.arguments.emplace_back("--print-effective-config");
+                }
                 scope.emplace(false);
             } else {
                 const auto preset = profile::resolve_model_preset(selection.description, request.tier, backend, request.placement);
@@ -429,7 +447,9 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                 if (!request.print) profile::multi_device::admit(preset.placement, profile::multi_device::Executor::engine);
                 preset.append_options(selection.arguments);
                 if (request.print) {
-                    out << preset.config.dump() << '\n' << std::flush;
+                    auto effective = preset.config;
+                    if (pair_receipt) effective.set("pair_mode", *pair_receipt);
+                    out << effective.dump() << '\n' << std::flush;
                     selection.arguments.emplace_back("--print-effective-config");
                 }
                 scope.emplace();
@@ -440,7 +460,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
         factory->validate(selection);
         if(factory->early_exit) if(auto result=factory->early_exit(selection,out)) return *result;
         if (family_inspect) { factory->inspect(selection, out); return 0; }
-        if (start_service && pair_receipt) out << "pair-mode " << pair_receipt->dump() << '\n' << std::flush;
+        if (start_service) pair_receipt_line();
         if (start_service) startup_stage = "load";
         const auto serve_leader = [&](SessionService& service, bool owner_on_caller) {
             service.configure_listener(config);

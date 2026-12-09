@@ -212,7 +212,8 @@ struct MtpCliOptions {
     // default (=auto) runs it wherever it is admissible: its learned per-request gate stays closed unless
     // the output copies the context.
     bool ngram_draft=false,ngram_off=false;
-    lookup::HistoryCopyMode history_copy=lookup::HistoryCopyMode::off;
+    // Greedy lookup draft (history copy): opt-in, STRIX_MTP_HISTORY_COPY=gpu (FAST / TURBO greedy native windows).
+    lookup::HistoryCopyMode history_copy=lookup::history_copy_default;
     bool history_copy_ordinary_controller=true;
     // =ctx / =copy (experimental, never by default): the context drafter (strix/mtp_context_draft.hpp) replaces
     // the extension, required like =on; copy also lets long context spans replace confident drafts.
@@ -1405,6 +1406,12 @@ inline strix::NumericalProfilePair numerical_profile_pair(const Options& options
 // blocks run the prefill profile, its calibration rows, serial suffix and decode the decode
 // profile), with a decode profile whose dense-A8 sibling is the prefill profile. Everything
 // else keeps one profile for both phases.
+// The resolved prefill option mask, or the environment/CLI resolution when the effective config has not set it yet.
+inline unsigned effective_prefill_option_mask(const Options& options) {
+    return options.resolved_prefill_option_mask.value_or(strix::resolve_prefill_options(
+        [](const char* name) { return std::getenv(name); }, options.prefill_exact_fp16, options.prefill_disabled));
+}
+
 inline void validate_prefill_numerical_profile_cli(const Options& options) {
     const auto pair = numerical_profile_pair(options);
     if (strix::numerical_profile_fast_prefill(options.numerical_profile))
@@ -1416,8 +1423,7 @@ inline void validate_prefill_numerical_profile_cli(const Options& options) {
         throw std::invalid_argument("prefill numerical profile may differ from an explicit --numerical-profile only in "
             "the dense A8 projections (q5k-a8-gateup profiles with and without +dense-a8), or be "
             "fast-prefill-f16wmma-v1 paired with hc-splitk-f32+q51-q80-a8-down+q5k-a8-gateup+dense-a8-v1");
-    const auto option_mask = options.resolved_prefill_option_mask.value_or(resolve_prefill_options(
-        [](const char* name) { return std::getenv(name); }, options.prefill_exact_fp16, options.prefill_disabled));
+    const auto option_mask = effective_prefill_option_mask(options);
     // The default drafter bundle keeps the automatic prompt route's own prefill options: MTP replaces only the
     // decode rows, which are verified against the target from the state those blocks produce.
     const bool governed_mtp = options.mtp.enabled && !(options.mtp_native_bundle && options.automatic_prefill);
@@ -2031,12 +2037,18 @@ inline void apply_default_known_prefill_tail_rows(Options& options, const char* 
         // Balanced: the ladder's units off the 128-row grid run the last m mod 128 rows; otherwise the ladder after the T
         // blocks, without the units bit 4 merges into the T owner.
         const std::uint64_t left = balanced ? options.tokens.size() % strix::known_prefill_balanced_granule : options.tokens.size() % t;
-        const bool merged = !balanced && (bits & 4UL) != 0UL && terminal;
+        // Bit 256 (prompt packet): every unit the ladder uses after the T blocks runs in the T owner's one partial block.
+        // Only when the drivers will run it (the admitted READY option): an explicit bit with the option off must not
+        // prune tail owners the ladder still needs. The default-on packet keeps these owners (memory only).
+        const bool packet = !balanced && (bits & strix::known_prefill_sched_packet_bit) != 0UL && terminal &&
+            strix::prompt_packet_admitted(numerical_profile_pair(options).fast_components,
+                effective_prefill_option_mask(options));
+        const bool merged = !balanced && ((bits & 4UL) != 0UL || packet) && terminal;
         std::vector<std::uint32_t> used;
         std::uint64_t m = left;
         for (const auto rows : options.known_prefix_tail_rows)
             if (m >= rows) {
-                if (!merged || !strix::known_prefill_tail_merged(left, t, options.known_prefix_tail_rows, rows)) used.push_back(rows);
+                if (!merged || !strix::known_prefill_tail_absorbed(left, t, options.known_prefix_tail_rows, rows, packet)) used.push_back(rows);
                 m %= rows;
             }
         options.known_prefix_tail_rows = used;
@@ -2102,6 +2114,11 @@ inline void validate_known_prefill_options(const Options& options) {
     if (const char* v = ::strix::qpf2k::raw("STRIX_QPF2K_SCHED"); !strix::qpf2k::suppressed(strix::qpf2k::Item::sched) && v && (std::strtoul(v, nullptr, 0) & 20UL) != 0UL &&
         (numerical_profile_pair(options).fast_components & strix::kFastPrefillDense8) != 0U)
         throw std::invalid_argument("STRIX_QPF2K_SCHED bits 4/16 (merged / balanced prefill blocks) exclude the dense8 prefill component");
+    // Bit 256 (prompt packet) moves the ladder's off-grid tail rows into the T block's forms: never on the exact prompt
+    // arithmetic (the EXACT reference is the ladder), fail closed instead of silently changing its bits.
+    if (const char* v = ::strix::qpf2k::raw("STRIX_QPF2K_SCHED"); !strix::qpf2k::suppressed(strix::qpf2k::Item::sched) && v &&
+        (std::strtoul(v, nullptr, 0) & strix::known_prefill_sched_packet_bit) != 0UL && numerical_profile_pair(options).fast_components == 0U)
+        throw std::invalid_argument("STRIX_QPF2K_SCHED bit 256 (prompt packet) changes prompt bits; it is refused on the exact prompt arithmetic (--profile fast or turbo)");
     if (!options.known_prefix_tail_rows.empty() && (options.known_prefix_tail_rows.front() >= options.known_prefix_prefill_rows ||
         !options.known_prefix_full_rows || (options.teacher_forced_score && !options.teacher_prompt_route) ||
         options.known_prefix_output_policy == strix::KnownWindowOutputPolicy::state_only))

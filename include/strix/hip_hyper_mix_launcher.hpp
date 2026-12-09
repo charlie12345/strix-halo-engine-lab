@@ -150,15 +150,16 @@ void hyper_mix_known_prefill_rows_launch(std::span<const ExecutionDispatchContex
     const HipHyperMixLauncherConfig& config);
 // Prefill, STRIX_QPF2K_HC bits 1 / 2 (fast prefill profile): the full-T inject rows step that writes this HC step's input
 // streams (and, with combine_rows non-empty, the MoE-combine rows step whose output that inject reads) folded into the
-// HC normalisation (one kernel), then the HC projection and output kernels. Streams, combined rows and every HC output
-// are the bytes of the separate launches (STRIX_QPF2K_HC_CHECK=1 compares them). Returns false, with nothing enqueued,
+// HC normalisation (one kernel), then the HC projection and output kernels. Streams and HC outputs match the separate
+// launches. The owner may keep the combined rows private to the epilogue after proving their only consumer is the folded
+// injection. The diagnostic (STRIX_QPF2K_HC_CHECK=1) materializes and compares every output. Returns false, with nothing enqueued,
 // when the views are not uniformly strided, do not chain or conflict. A capability owner supplies private scratch
 // when the arena's normalized workspace overlaps an input. An unavailable workspace declines the fold.
 bool hyper_mix_prefill_fold_enabled(bool combine);
 bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatchContext> combine_rows,
     std::span<const ExecutionDispatchContext> inject_rows, std::span<const ExecutionDispatchContext> rows,
     const HipHyperMixLauncherConfig& config, const HipElementwiseLauncherConfig& elementwise,
-    const std::function<float*(std::uint64_t)>& reserve_workspace = {});
+    const std::function<float*(std::uint64_t)>& reserve_workspace = {}, bool private_combined_row = false);
 std::uint64_t hip_hyper_mix_testing_prefill_folds();
 
 class HipHyperMixLauncherBundle {

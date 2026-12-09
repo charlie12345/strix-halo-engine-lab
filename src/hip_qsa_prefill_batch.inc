@@ -6,6 +6,8 @@ struct Qpf2kStageSlot {
     qsa_index::NormGroupViews<64U>* norms = nullptr;
     QsaRowsStoreViews<64U>* stores = nullptr;
     qsa_flash::ScoreGroup<64U>* scores = nullptr;
+    qsa_flash::ThresholdScoreOutput* threshold_outputs = nullptr;
+    qsa_flash::ThresholdScoreState* threshold_states = nullptr;
     uint2* bounds = nullptr;
     float2* tables = nullptr;
     float* maxima = nullptr;
@@ -75,6 +77,22 @@ void qpf2k_stage_setup(std::uint32_t rows, std::uint64_t context_tokens, std::ui
         }
         return; // Allocation pressure declines batching before any reader is submitted.
     }
+    if (context_tokens / ratio > qsa_flash::threshold_plan::minimum_blocks) {
+        const auto count = static_cast<std::size_t>(groups) * 64U;
+        for (auto& slot : reserved) {
+            qsa_flash::ThresholdScoreOutput* outputs = nullptr;
+            qsa_flash::ThresholdScoreState* states = nullptr;
+            if (hipHostMalloc(reinterpret_cast<void**>(&outputs), count * sizeof(*outputs), hipHostMallocDefault) == hipSuccess) {
+                if (hipMalloc(reinterpret_cast<void**>(&states), count * sizeof(*states)) == hipSuccess) {
+                    slot.threshold_outputs = outputs;
+                    slot.threshold_states = states;
+                    continue;
+                }
+                (void)hipGetLastError();
+                (void)hipHostFree(outputs);
+            } else (void)hipGetLastError();
+        }
+    }
     pool.ring = reserved;
     commit();
 }
@@ -84,10 +102,11 @@ void release_qpf2k_stage_slots() {
     for(auto& slot:pool.ring) {
         if(slot.pending) check_hip(hipEventSynchronize(slot.done),"QSA stage retirement consumer wait");
         for(auto* p:{static_cast<void*>(slot.norms),static_cast<void*>(slot.stores),
-                    static_cast<void*>(slot.scores),static_cast<void*>(slot.bounds)})
+                    static_cast<void*>(slot.scores),static_cast<void*>(slot.bounds),static_cast<void*>(slot.threshold_outputs)})
             if(p) check_hip(hipHostFree(p),"QSA stage retirement descriptor free");
         if(slot.tables) check_hip(hipFree(slot.tables),"QSA stage retirement table free");
         if(slot.maxima) check_hip(hipFree(slot.maxima),"QSA stage retirement maxima free");
+        if(slot.threshold_states) check_hip(hipFree(slot.threshold_states),"QSA stage retirement threshold state free");
         if(slot.done) check_hip(hipEventDestroy(slot.done),"QSA stage retirement event free");
         slot={};
     }
@@ -97,6 +116,8 @@ struct Qpf2kStageBatch {
     std::unique_lock<std::mutex> submission_lock;
     Qpf2kStageSlot* slot = nullptr;
     std::uint32_t max_blocks = 0, groups = 0;
+    std::uint32_t ratio = 0, topk = 0;
+    bool threshold_selected = false;
     Qpf2kStageBatch() = default;
     Qpf2kStageBatch(const Qpf2kStageBatch&) = delete;
     Qpf2kStageBatch& operator=(const Qpf2kStageBatch&) = delete;
@@ -122,13 +143,33 @@ qsa_index::NormGroupViews<64U> prepare_qpf2k_norm_rows(
 }
 // Only descriptor addresses and grid.z differ between embedded and compact calls.
 // Dispatch and grid.x always use the original call's maximum, never a slice maximum.
-void qpf2k_stage_score_slice(const Qpf2kStageBatch& batch, QsaPrefillPool* pool,
+bool qpf2k_stage_score_slice(const Qpf2kStageBatch& batch, QsaPrefillPool* pool,
     std::uint32_t index_dim, std::uint32_t first, std::uint32_t count) {
     if (!batch.slot || !count || first >= batch.groups || count > batch.groups - first)
         throw std::invalid_argument("QSA stage score slice outside prepared descriptors");
     auto& slot = *batch.slot;
     const auto max_blocks = batch.max_blocks;
     const auto stream = hip_execution_stream();
+    if (slot.threshold_states && qpf2k_index_score_wmma_active && prefill_option_enabled(PrefillOption::qsa_threshold) &&
+        !qsa_flash::index_band() && !qsa_union_cap_active() && !qsa_union_stats_enabled() && !qpf2k_trace_enabled() &&
+        qsa_flash::threshold_plan::admitted(max_blocks, batch.topk) &&
+        std::all_of(slot.scores + first, slot.scores + first + count, [&](const auto& descriptor) {
+            return std::all_of(descriptor.views.blocks, descriptor.views.blocks + 64U, [&](unsigned blocks) {
+                return qsa_flash::threshold_plan::admitted(blocks, batch.topk);
+            });
+        })) {
+        qsa_flash::launch_index_score_threshold(slot.scores + first,
+            pool->packed ? static_cast<const void*>(pool->packed) : pool->keys, pool->packed != nullptr,
+            count, max_blocks, slot.threshold_states + first * 64U, slot.threshold_outputs + first * 64U,
+            batch.ratio, batch.topk, stream);
+        check_hip(hipGetLastError(), "QSA stage threshold score and select launch");
+        static const bool witness = [] {
+            std::fprintf(stderr, "qpf2k qsa threshold active qsa-threshold-v1\n");
+            return true;
+        }();
+        (void)witness;
+        return true;
+    }
     if (max_blocks) {
         if (qsa_flash::score_rows(max_blocks) != 16U) {
             static const bool witness = [] { std::fprintf(stderr, "qpf2k qsa score rows > 16 active\n"); return true; }();
@@ -157,6 +198,7 @@ void qpf2k_stage_score_slice(const Qpf2kStageBatch& batch, QsaPrefillPool* pool,
         check_hip(hipGetLastError(), "QSA stage batch score launch");
         qpf2k_launch_score.fetch_add(1U, std::memory_order_relaxed);
     }
+    return false;
 }
 bool qpf2k_stage_batch_launch(const std::vector<QsaKnownRows<8U>>& tiles,
     const HipIndexedAttentionLauncherConfig& config, QsaPrefillPool* pool, Qpf2kStageBatch& batch, const QsaScoreRingGeometry* compact = nullptr) {
@@ -276,6 +318,13 @@ bool qpf2k_stage_batch_launch(const std::vector<QsaKnownRows<8U>>& tiles,
     if ((max_new || max_blocks) && !qpf2k_key_ranges(pool->capacity, true)) return decline();
     if (qsa_flash::index_band() && (max_new || max_blocks) && !qpf2k_key_norms(pool->capacity, true)) return decline();
     std::uint64_t offset = 0;
+    if (slot.threshold_states && prefill_option_enabled(PrefillOption::qsa_threshold)) {
+        for (std::size_t t = 0; t < tiles.size(); ++t) {
+            const auto& tile = tiles[t];
+            for (unsigned r = 0U; r < 8U; ++r)
+                slot.threshold_outputs[t * 8U + r] = {tile.row[r].workspace.selected_indices, tile.selection[r].visible};
+        }
+    }
     for (std::uint32_t g = 0; g < groups; ++g) {
         norms[g].table = slot.tables + static_cast<std::uint64_t>(g) * 64U * 64U;
         scores[g].maxima = scores[g].blocks && !compact ? slot.maxima + offset : nullptr;
@@ -283,6 +332,7 @@ bool qpf2k_stage_batch_launch(const std::vector<QsaKnownRows<8U>>& tiles,
         slot.norms[g] = norms[g]; slot.stores[g] = stores[g]; slot.scores[g] = scores[g]; slot.bounds[g] = bounds[g];
     }
     batch.max_blocks = max_blocks; batch.groups = groups;
+    batch.ratio = ratio; batch.topk = topk;
     batch.slot = &slot; // arm lifetime protection before submitting any descriptor reader
     next = (next + 1U) % ring.size();
     with_qwen_rotary(model, stream, [&](auto... rotary_source) { // the fused append reads the same tables
@@ -333,7 +383,7 @@ bool qpf2k_stage_batch_launch(const std::vector<QsaKnownRows<8U>>& tiles,
         check_hip(hipGetLastError(), "QSA stage batch pool launch");
         launch_qsa_prefill_key_ranges<true>(*pool, total_new, stream, slot.bounds, groups);
     }
-    if (!compact) qpf2k_stage_score_slice(batch, pool, a.index_dim, 0U, groups);
+    if (!compact) batch.threshold_selected = qpf2k_stage_score_slice(batch, pool, a.index_dim, 0U, groups);
     if (wave_norm) qpf2k_launch_norm_wave.fetch_add(1U, std::memory_order_relaxed);
     pool->valid = valid;
     if (!compact && qpf2k_trace_enabled())

@@ -43,15 +43,10 @@ void qwen_rows() {
     const auto turbo = q::resolve(p::Name::turbo, in);
     const auto def = q::resolve(p::Name::standard, in);
     const auto fast = q::resolve(p::Name::fast, in);
-    for (const char* lever : {"index_proj_wmma", "ple_rows_f16", "gdn_gates_f16"}) {
+    for (const char* lever : {"index_proj_wmma", "index_score_wmma", "ple_rows_f16", "gdn_gates_f16"}) {
         const auto* e = find(turbo, lever);
         require(e != nullptr && e->value == "1" && e->status == p::Status::provisional, lever);
         require(find(def, lever) == nullptr && find(fast, lever) == nullptr, "turbo-only row is absent outside turbo");
-    }
-    // The WMMA index scorer is held at the exact-scorer record in every tier until its kernel repair is measured.
-    for (const auto* r : {&turbo, &def, &fast}) {
-        const auto* e = find(*r, "index_score_wmma");
-        require(e == nullptr || (e->value == "0" && e->status == p::Status::builtin), "index_score_wmma keeps the exact scorer");
     }
     for (const char* lever : {"qsa_budget", "moe_route_bf16", "gdn_fp16_chunk"}) {
         require(find(turbo, lever) != nullptr && find(turbo, lever)->value == find(fast, lever)->value, "turbo inherits the FAST cell");

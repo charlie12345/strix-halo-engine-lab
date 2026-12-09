@@ -95,6 +95,10 @@ class Promote(unittest.TestCase):
         promote.witness(band)
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(promote.gate(band), (0, "PASS"))
+        # The spool binds the full prompt, so the gate records its length (the manifest checker's band edges).
+        gate = json.loads(band.gate_path.read_text(encoding="utf-8"))
+        self.assertEqual(gate["promotion"]["prompt_lengths"],
+                         sorted({len(band.manifest[c]) for c in self.cases}))
         case = self.cases[0]
         changed = band.manifest[case].copy()
         changed[0] = (changed[0] + 1) % V  # historical prefix differs, scored labels are identical

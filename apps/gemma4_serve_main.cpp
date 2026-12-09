@@ -30,7 +30,7 @@ int main(int argc, char** argv) {
         auto& deployment=prepared.deployment;
         e::Runtime runtime(options);
         if (options.inspect) {
-            const auto slots = e::serve_slots(prepared.deployment_slots, runtime.backend->uses_packed_serve() || !runtime.drafts);
+            const auto slots = e::serve_slots(prepared.deployment_slots, *runtime.backend, bool(runtime.drafts));
             std::cout << e::effective_config(*runtime.backend, options.request, bool(runtime.drafts), slots).dump() << '\n';
             return 0;
         }
@@ -47,7 +47,9 @@ int main(int argc, char** argv) {
 #endif
         if (!runtime.tokenizer) throw std::invalid_argument("serve requires --tokenizer");
         // Explicit --streams and deployment placement reach the API's slot count.
-        e::Api api(*runtime.backend,runtime.tokenizer,runtime.drafts,options.request.dflash,"nemotron-bolt-e4b",options.request,deployment,
+        e::Api api(*runtime.backend,runtime.tokenizer,runtime.drafts,options.request.dflash,"nemotron-bolt-e4b",options.request,
+                   e::router_deployment(deployment,*runtime.backend,options.request,bool(runtime.drafts),
+                                        strix::profile::name(options.profile.name)),
                    e::Api::Owner::standalone,{},prepared.deployment_slots);
         strix::serve::HttpServerConfig config; config.bind_address = options.bind; config.port = options.port;
         strix::serve::HttpServer server(config,[&](const auto& request, auto& writer) { api.handle(request,writer); });

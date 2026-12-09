@@ -28,7 +28,7 @@ foreach(source engine/coordinator engine/auto_policy engine/chat_runner engine/a
         target_sources(gemma4_session_family PRIVATE "${REPO_ROOT}/src/gemma4/${source}.cpp")
     endif()
 endforeach()
-# EXL3 host sources live in src/gemma4/exl3.
+# EXL3 host sources live in src/weight/exl3.
 target_sources(gemma4_session_family PRIVATE "${REPO_ROOT}/src/gguf_reader.cpp"
     "${REPO_ROOT}/src/gemma4/exl3/host.cpp" "${REPO_ROOT}/src/spec/dflash/f32_host.cpp"
     "${REPO_ROOT}/src/token_sampling.cpp")

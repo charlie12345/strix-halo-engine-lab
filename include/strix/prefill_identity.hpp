@@ -59,6 +59,8 @@ enum class PrefillOption : unsigned {
     ple_rows_f16,       // Candidate FAST PLE key/value rows on the shared FP16 dense core (q8_rows::tiled); explicit opt-in until qualified
     gdn_gates_f16,      // Candidate FAST GDN beta/alpha gates on the shared FP16 dense core (f16_dense_tall); needs gdn_fp16_chunk
     qsa_attend_tr8,     // Candidate eight-head QSA with eight prompt rows per tile
+    prompt_packet,      // FAST off-grid prompt remainder as one partial T-owner block (gate v2 FAST/TURBO PASS); the profile applies it
+    qsa_threshold,      // Sampled threshold selection for staged BF16 panel index scores
     count
 };
 
@@ -76,6 +78,8 @@ inline constexpr std::array<PrefillOptionInfo, static_cast<unsigned>(PrefillOpti
     {"ple_rows_f16", "STRIX_PREFILL_PLE_ROWS_F16", "plef16"},
     {"gdn_gates_f16", "STRIX_PREFILL_GDN_GATES_F16", "gatef16"},
     {"qsa_attend_tr8", "STRIX_PREFILL_QSA_ATTEND_TR8", "qsa-tr8-v1"},
+    {"prompt_packet", "STRIX_PREFILL_PROMPT_PACKET", "pkt-v1"},
+    {"qsa_threshold", "STRIX_PREFILL_QSA_THRESHOLD", "qsa-threshold-v1"},
 }};
 
 // Bit 6 is part of the existing GDN rev 3 identity and must stay reserved.
@@ -93,6 +97,7 @@ inline constexpr unsigned prefill_option_bit(PrefillOption option) {
     return prefill_option_bit(static_cast<unsigned>(option));
 }
 static_assert(prefill_option_bit(PrefillOption::qsa_attend_tr8) == (1U << 7U));
+static_assert(prefill_option_bit(PrefillOption::prompt_packet) == (1U << 8U));
 static_assert(static_cast<unsigned>(PrefillOption::count) < 30U);
 // Only qualified options join the default mask. Candidates require an explicit opt-in.
 inline constexpr unsigned kPrefillOptionsReady = prefill_option_bit(PrefillOption::hc_output_wmma);
@@ -101,7 +106,9 @@ inline constexpr unsigned kPrefillOptionsCandidates = prefill_option_bit(Prefill
     prefill_option_bit(PrefillOption::index_score_wmma) |
     prefill_option_bit(PrefillOption::ple_rows_f16) |
     prefill_option_bit(PrefillOption::gdn_gates_f16) |
-    prefill_option_bit(PrefillOption::qsa_attend_tr8);
+    prefill_option_bit(PrefillOption::qsa_attend_tr8) |
+    prefill_option_bit(PrefillOption::prompt_packet) |
+    prefill_option_bit(PrefillOption::qsa_threshold);
 
 // Candidate index arithmetic is not qualified for MTP or nested scheduling.
 inline constexpr bool index_wmma_unqualified_route(unsigned mask, unsigned fast_components) {
@@ -137,7 +144,9 @@ inline PrefillIdentityOverride& prefill_identity_override() {
 inline unsigned normalize_prefill_options(unsigned mask) {
     if (!(mask & prefill_option_bit(PrefillOption::gdn_fp16_chunk)))
         mask &= ~(kPrefillGdnChunkRev3 | kPrefillGdnChunkRev4 | prefill_option_bit(PrefillOption::gdn_gates_f16));
-    if (!(mask & prefill_option_bit(PrefillOption::index_score_wmma))) mask &= ~kPrefillIndexScoreTall;
+    if (!(mask & prefill_option_bit(PrefillOption::index_score_wmma)))
+        mask &= ~(kPrefillIndexScoreTall | prefill_option_bit(PrefillOption::qsa_threshold));
+    if (mask & kPrefillIndexScoreTall) mask &= ~prefill_option_bit(PrefillOption::qsa_threshold);
     return mask & (kPrefillOptionsReady | kPrefillOptionsCandidates | kPrefillGdnChunkRev3 | kPrefillGdnChunkRev4 | kPrefillIndexScoreTall);
 }
 
@@ -172,6 +181,11 @@ inline unsigned resolve_prefill_options(Get get, bool exact = false, unsigned di
     const char* master = get("STRIX_PREFILL_EXACT_FP16");
     if (exact || envcfg::parse_flag(master, false, EnvFlagMatch::exact)) return 0U;
     unsigned mask = kPrefillOptionsReady & ~disabled;
+    // STRIX_QPF2K_SCHED bit 256 is the historical spelling of the prompt packet: it requests the candidate (the same
+    // admission, identity and OFF controls apply; STRIX_PREFILL_PROMPT_PACKET=0 or the master still win).
+    if (const char* sched = get("STRIX_QPF2K_SCHED"); sched && (std::strtoul(sched, nullptr, 0) & 256UL) != 0UL &&
+        !(disabled & prefill_option_bit(PrefillOption::prompt_packet)))
+        mask |= prefill_option_bit(PrefillOption::prompt_packet);
     for (unsigned i = 0; i < kPrefillOptions.size(); ++i) {
         const char* value = get(kPrefillOptions[i].env.data());
         const auto bit = prefill_option_bit(i);
@@ -199,6 +213,16 @@ inline unsigned prefill_options_active() {
     return normalize_prefill_options(mask);
 }
 inline bool prefill_option_enabled(PrefillOption option) { return (prefill_options_active() & prefill_option_bit(option)) != 0U; }
+// The prompt packet (a bit-changing option the FAST and TURBO profile columns apply where its timing row covers the
+// regime) is also route-gated: it runs only on a FAST prompt arithmetic (some fast prefill component), never on the
+// exact prompt arithmetic, whose reference is the tail ladder. The drivers read this admission (resolved where the
+// numerical pair is final), never the raw STRIX_QPF2K_SCHED bit 256, which stays an alias.
+[[nodiscard]] constexpr bool prompt_packet_admitted(unsigned fast_components, unsigned mask) noexcept {
+    return fast_components != 0U && (mask & prefill_option_bit(PrefillOption::prompt_packet)) != 0U;
+}
+inline bool prompt_packet_admitted(unsigned fast_components) {
+    return prompt_packet_admitted(fast_components, prefill_options_active());
+}
 
 // Explicit draft outside READY; restart to change it. Zero keeps the old identity bytes.
 inline std::uint32_t parse_qsa_union_cap(std::string_view text) {

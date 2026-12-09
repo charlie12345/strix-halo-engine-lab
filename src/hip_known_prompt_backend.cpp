@@ -3,6 +3,7 @@
 #include "strix/qpf2k_defaults.hpp"
 #include "strix/hip_known_prompt_backend.hpp"
 #include "strix/known_prefill_limits.hpp"
+#include "strix/known_window_output_policy.hpp"
 #include "strix/levers.hpp"
 
 #include "strix/hip_known_prefix_window.hpp"
@@ -84,7 +85,8 @@ struct HipKnownPromptBackend::Impl {
     void deliver_all_rows(const KnownWindowResult& result, std::span<const std::uint32_t> tokens,
         std::uint64_t position, std::vector<float>& terminal) {
         const auto rows = static_cast<std::uint64_t>(tokens.size());
-        if (result.logits.size() != rows || result.logit_row_indices.size() != rows || rows * vocab_size != staging_values)
+        if (result.logits.size() != rows || result.logit_row_indices.size() != rows ||
+            !known_window_all_rows_block_fits(rows, vocab_size, staging_values))
             throw std::logic_error("known prompt all-rows block did not produce every row's logits");
         for (std::uint64_t r = 0; r < rows; ++r) {
             if (result.logit_row_indices[r] != r) throw std::logic_error("known prompt all-rows output order differs");
@@ -113,7 +115,8 @@ struct HipKnownPromptBackend::Impl {
         if (timing)
             std::fprintf(stderr, "teacher block %llu rows: download %.1f ms\n", static_cast<unsigned long long>(rows),
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - copy_start).count());
-        const std::span<const float> all(staging, static_cast<std::size_t>(staging_values));
+        // The block's rows only (a partial owner block fills the head of the staging buffer).
+        const std::span<const float> all(staging, static_cast<std::size_t>(rows * vocab_size));
         all_rows_sink(tokens, position, all);
         const auto last = all.subspan(static_cast<std::size_t>((rows - 1U) * vocab_size), static_cast<std::size_t>(vocab_size));
         std::copy(last.begin(), last.end(), terminal.begin());

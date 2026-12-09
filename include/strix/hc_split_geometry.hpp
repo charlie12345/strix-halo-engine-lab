@@ -43,4 +43,12 @@ inline constexpr Geometry kGeometries[] = {
     return false;
 }
 
+// Rows per launch for which the Q4G64 HC-down copy replaces the Q8_0 form. The split-K kernel replays one chain per row
+// whatever the row count, so a row's bits do not depend on how many rows share the launch; the copy is therefore admitted up
+// to the row capacity of the launch's row-view trait (8 for a window, 32 for a cohort tile) instead of a fixed 8, so a
+// joined cohort launch of two windows computes each row exactly as the window launch does. `wide` = false restores 8.
+[[nodiscard]] constexpr bool q4_down_admits_rows(std::uint32_t count, std::uint32_t row_capacity, bool wide = true) noexcept {
+    return count != 0U && count <= (wide ? row_capacity : (row_capacity < 8U ? row_capacity : 8U));
+}
+
 } // namespace strix::hc_split

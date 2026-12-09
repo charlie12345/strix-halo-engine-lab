@@ -1,5 +1,8 @@
 #include "../apps/qwen_tiled_prompt_plan.hpp"
 #include "strix/known_window_output_policy.hpp"
+#include "strix/prefill_identity.hpp"
+#include <map>
+#include <string>
 #include <iostream>
 #include <memory>
 #include <set>
@@ -88,9 +91,81 @@ void compare(const QwenTiledPlanConfig& c,std::uint64_t n,bool small=false) {
     }
     ++shapes;
 }
+// SCHED bit 256 (prompt packet): the remainder after the T blocks runs as one partial T-owner block covering every
+// ladder unit; plans without a remainder off the 128 grid (8K, 32K) are unchanged.
+std::vector<std::uint64_t> plan_units(std::uint32_t t,std::uint32_t sched,std::uint64_t n,bool suppressed=false) {
+    QwenTiledPlanConfig c;c.rows=t;c.block={t,QwenPlanOutput::terminal};c.schedule=sched;c.tiled_start=true;c.suppressed=suppressed;
+    for(const auto r:{1024U,256U,64U,16U}) {c.tails.push_back({r,QwenPlanOutput::terminal});c.ladder.push_back(r);}
+    QwenPlanCursor cursor;std::uint64_t pos=0;std::vector<std::uint64_t> out;
+    while(pos<n) {
+        const auto u=qwen_tiled_next(c,cursor,pos,n,false);
+        if(!u) {out.push_back(n-pos);break;}  // the serial suffix
+        require(u->begin==pos && u->end>pos,"packet plan: unit does not continue the cursor");
+        out.push_back(u->end-u->begin);pos=u->end;
+    }
+    return out;
+}
+void prompt_packet_plan() {
+    const std::vector<std::uint32_t> ladder{1024U,256U,64U,16U};
+    require(known_prefill_packet_rows(3472,8192,ladder)==3472 && known_prefill_merged_tail_rows(3472,8192,ladder)==3328,
+        "packet absorbs every ladder unit, bit 4 only the 128-grid ones");
+    require(known_prefill_packet_rows(3473,8192,ladder)==3472 && known_prefill_packet_rows(1040,8192,ladder)==1040 &&
+        known_prefill_packet_rows(1024,8192,ladder)==0 && known_prefill_packet_rows(15,8192,ladder)==0 &&
+        known_prefill_packet_rows(8192,8192,ladder)==0 && known_prefill_packet_rows(11664,16384,ladder)==11664,
+        "packet rows: serial suffix kept, single units and full T blocks untouched");
+    require(known_prefill_tail_block_rows(3472,8192,ladder,true,false)==3328 && known_prefill_tail_block_rows(3472,8192,ladder,false,false)==0 &&
+        known_prefill_tail_block_rows(3472,8192,ladder,false,true)==3472 && known_prefill_tail_block_rows(1024,8192,ladder,true,true)==0,
+        "tail block selector");
+    require(known_prefill_tail_absorbed(3472,8192,ladder,64,true) && !known_prefill_tail_absorbed(3472,8192,ladder,64,false) &&
+        known_prefill_tail_absorbed(3472,8192,ladder,1024,false) && known_prefill_tail_absorbed(3472,8192,ladder,16,true) &&
+        !known_prefill_tail_absorbed(1024,8192,ladder,1024,true),
+        "owner pruning follows the packet");
+    using U=std::vector<std::uint64_t>;
+    require(plan_units(8192,12,11664)==U{8192,3328,64,64,16},"incumbent 11,664 ladder");
+    require(plan_units(8192,12U|256U,11664)==U{8192,3472} && plan_units(8192,256U,11664)==U{8192,3472},"11,664 packet");
+    require(plan_units(8192,12U|256U,11664,true)==plan_units(8192,0,11664),"defaults off restores the plain ladder");
+    require(plan_units(8192,12U|256U,11667)==U{8192,3472,3},"serial suffix kept");
+    for(const std::uint64_t n:{8192ULL,16384ULL,11520ULL}) require(plan_units(8192,12U|256U,n)==plan_units(8192,12,n),"no off-grid remainder: plan unchanged");
+    require(plan_units(16384,12U|256U,32768)==plan_units(16384,12,32768),"32K plan unchanged");
+    require(plan_units(16384,12U|256U,11664)==U{11664},"T16384 owner: one epoch for 11,664 rows");
+    // All-rows capture (teacher-forced scoring): the packet's partial T-owner block fits the owner's staging.
+    const std::uint64_t vocab=248320U, staging=8192ULL*vocab;
+    require(known_window_all_rows_block_fits(8192,vocab,staging) && known_window_all_rows_block_fits(3472,vocab,staging) &&
+        known_window_all_rows_block_fits(1,vocab,staging),"all-rows staging admits a full or partial owner block");
+    require(!known_window_all_rows_block_fits(8193,vocab,staging) && !known_window_all_rows_block_fits(0,vocab,staging) &&
+        !known_window_all_rows_block_fits(16,0,staging) && !known_window_all_rows_block_fits(16,vocab,15ULL*vocab),
+        "all-rows staging refuses an oversized or empty block");
+}
+// The prompt packet: a registry candidate the FAST profile applies (STRIX_PREFILL_PROMPT_PACKET=1), route-gated to a
+// FAST prompt arithmetic, with the individual and master OFF controls; the plan schedule binds the admitted packet as
+// bit 256, never the raw alias bit.
+void prompt_packet_ready_option() {
+    const unsigned pkt=prefill_option_bit(PrefillOption::prompt_packet);
+    require(!(kPrefillOptionsReady & pkt) && (kPrefillOptionsCandidates & pkt)!=0U,"prompt_packet is a profile-applied candidate");
+    const auto env=[](std::map<std::string,std::string> m) {
+        return [m](const char* name) -> const char* { const auto it=m.find(name); return it==m.end()?nullptr:it->second.c_str(); };
+    };
+    const std::map<std::string,std::string> on{{"STRIX_PREFILL_PROMPT_PACKET","1"}};
+    require(resolve_prefill_options(env({}))==kPrefillOptionsReady,"no profile value: the ladder (EXACT bytes unchanged)");
+    require(resolve_prefill_options(env(on))==(kPrefillOptionsReady|pkt),"the profile value applies the packet");
+    require(!(resolve_prefill_options(env({{"STRIX_PREFILL_PROMPT_PACKET","0"}})) & pkt),"individual env OFF");
+    require(!(resolve_prefill_options(env(on),false,parse_prefill_option_list("prompt_packet")) & pkt),"--prefill-disable prompt_packet");
+    require(resolve_prefill_options(env(on),true)==0U &&
+        resolve_prefill_options(env({{"STRIX_PREFILL_PROMPT_PACKET","1"},{"STRIX_PREFILL_EXACT_FP16","1"}}))==0U,"master OFF");
+    require(prompt_packet_admitted(kFastPrefillQsa,kPrefillOptionsReady|pkt) && !prompt_packet_admitted(0U,kPrefillOptionsReady|pkt) &&
+        !prompt_packet_admitted(kFastPrefillQsa,kPrefillOptionsReady),"route gate: FAST arithmetic and the option");
+    require(prefill_identity_name(kPrefillOptionsReady|pkt,0U,0U)=="fp16-v1+hcout16+pkt-v1" &&
+        prefill_identity_hash(kPrefillOptionsReady|pkt,0U,0U)!=prefill_identity_hash(1U,0U,0U) &&
+        prefill_identity_name(1U,0U,0U)=="fp16-v1+hcout16","identity names the packet; OFF keeps the old bytes");
+    require(qwen_bridge_plan_schedule("14",true)==(12U|256U) && qwen_bridge_plan_schedule("270",false)==12U &&
+        qwen_bridge_plan_schedule("14")==12U && qwen_bridge_plan_schedule(nullptr,true)==256U,
+        "plan schedule binds the admitted packet, not the raw bit");
+}
 }
 int main() {
 try {
+    prompt_packet_plan();
+    prompt_packet_ready_option();
     prompt_group_output_admission();
     for(const std::uint32_t t:{1024U,2048U,4096U,8192U})
     for(unsigned mask=0;mask<16;++mask)

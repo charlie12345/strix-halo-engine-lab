@@ -37,11 +37,16 @@ std::size_t env_count(const char* name, std::size_t fallback, std::size_t maximu
 }
 bool serve_batched() { return strix::env_flag_default_on("STRIX_G4_SERVE_BATCH"); }
 }
-std::size_t serve_slots(std::size_t requested, bool packed) {
+std::size_t serve_slots(std::size_t requested, bool single_pass) {
     if (!serve_batched()) return 1;
-    const auto maximum = packed ? kDecodePassRows : coordinator_slots();
+    const auto maximum = single_pass ? kDecodePassRows : coordinator_slots();
     return std::clamp<std::size_t>(
         requested != 0 ? requested : env_count("STRIX_G4_SERVE_SLOTS", kDecodePassRows, maximum), 1U, maximum);
+}
+std::size_t serve_slots(std::size_t requested, const Backend& backend, bool has_drafts) {
+    // Packed serving and input continuation are limited to one physical pass.
+    const bool single_pass = backend.uses_packed_serve() || (!has_drafts && backend.input_continuation_supported());
+    return serve_slots(requested, single_pass);
 }
 ChatRequest parse_chat_request(const Json& j, DraftMode default_mode, const Request& defaults) {
     if (!j.is_object()) throw std::invalid_argument("chat request must be an object");
@@ -358,7 +363,7 @@ struct Api::Impl {
     Impl(Backend& b, std::shared_ptr<const gemma4::serve::Tokenizer> t, DraftFactory d, DraftMode m, std::string name, Request settings,
         strix::serve::DeploymentCallbacks callbacks, Api::Owner owner, TurnCacheConfig cache, std::size_t requested_slots)
         : backend(b), adapter(t), drafts(std::move(d)), mode(m), defaults(std::move(settings)), turn_config(std::move(cache)), model(std::move(name)),
-          deployment(std::move(callbacks)), slots(serve_slots(requested_slots, backend.uses_packed_serve() || !drafts)) {
+          deployment(std::move(callbacks)), slots(serve_slots(requested_slots, backend, bool(drafts))) {
         const auto shared_tokenizer=gemma4::serve::api_tokenizer(t);
         if (!deployment.capacity_provider) deployment.capacity_provider = [this] {
             const auto q = queue.snapshot();return strix::serve::ServeCapacity{slots,q.running,std::nullopt,q.queued};};
@@ -391,6 +396,9 @@ struct Api::Impl {
         using namespace strix::serve;
         ApiConfig c;
         if (packed) packed->configure_api(c);
+        // The serial session runtime runs one request at a time; the status capacity says so (a replica router
+        // treats a worker without slots as unhealthy). Metadata only: no slot response headers.
+        else c.status_slots = 1U;
         c.deployment=deployment;c.model_id=model;c.default_thinking=false;
         c.chat_extension_fields={"dflash","thinking_budget","chat_template_kwargs","enable_thinking","preserve_thinking","conversational_mode"};
         c.default_max_tokens=std::uint32_t(defaults.max_tokens);

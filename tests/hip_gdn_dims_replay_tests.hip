@@ -184,6 +184,61 @@ int main() {
             }
         }
     }
+    // Packed slot round (src/qwen35/hip engine commit_deferred_slot): a slot's window sits at row0 of the shared round
+    // banks after another slot's rows; verify projects into the bank, defers its convolution to the backup bank and
+    // tapes the coded samples at the same row offset; the commit reads the bank at row0. Every prefix must equal the
+    // lone window of that many rows (reference[keep]), with the committed matrix and history left intact by verify.
+    {
+        constexpr std::uint32_t row0 = 5, rows = 8;
+        const auto failures_before = failures;
+        const auto shifted = [&](const std::vector<float>& lone, std::size_t width) {
+            auto bank = random(width * kMaxRows, -1.0F, 1.0F, rng);  // the earlier slot's rows
+            std::memcpy(bank.data() + width * row0, lone.data(), width * rows * sizeof(float));
+            return bank;
+        };
+        const auto qkv_bank0 = shifted(qkv0, kChannels), beta_bank0 = shifted(beta0, kValues);
+        const auto gate_bank0 = shifted(gate0, kValues), z_bank0 = shifted(z, std::size_t(kValues) * kDim);
+        float *qkv_bank = upload(qkv_bank0), *beta_bank = upload(beta_bank0), *gate_bank = upload(gate_bank0);
+        float* z_bank = upload(z_bank0);
+        auto* tape_bank = upload(std::vector<std::uint16_t>(kMaxRows * kChannels));
+        reset(mat, state0); reset(out, state0); reset(conv, conv0); reset(conv_out, conv0);
+        auto g = step(rows, false);
+        g.qkv = qkv_bank + kChannels * row0; g.beta = beta_bank + std::size_t(kValues) * row0;
+        g.gate = gate_bank + std::size_t(kValues) * row0; g.z = z_bank + std::size_t(kValues) * kDim * row0;
+        g.conv_out = conv_out; g.conv_tape = tape_bank + kChannels * row0;
+        strix::hip_gdn_decode_step_dims(g, s);
+        hip_ok(hipStreamSynchronize(s), "packed verify round");
+        if (!same_bits(download(mat, kState), state0) || !same_bits(download(conv, conv0.size()), conv0) ||
+            !same_bits(download(core, reference[rows].core.size()), reference[rows].core)) {
+            std::fprintf(stderr, "gdn dims packed commit: verify mismatch (row0=%u rows=%u)\n", row0, rows);
+            ++failures;
+        }
+        for (auto keep = rows; ; --keep) {
+            const auto plan = strix::session::plan_recurrent_commit(strix::session::RollbackMode::replay, rows, keep);
+            if (plan.source == Source::operands) {
+                strix::hip_gdn_commit_partial_dims({
+                    .qkv = qkv_bank + kChannels * row0, .beta = beta_bank + std::size_t(kValues) * row0,
+                    .gate = gate_bank + std::size_t(kValues) * row0, .matrix = mat, .checkpoint = nullptr,
+                    .matrix_out = out, .conv = conv, .samples = tape_bank + kChannels * row0, .conv_out = conv_out,
+                    .qkv_layer_stride = kChannels * kMaxRows, .scalar_layer_stride = std::size_t{kValues} * kMaxRows,
+                    .matrix_layer_stride = kState, .checkpoint_layer_stride = 0,
+                    .conv_layer_stride = conv0.size(), .sample_layer_stride = kChannels * kMaxRows,
+                    .layers = 1, .key_heads = kKeys, .value_heads = kValues, .head_dim = kDim, .taps = kKernel, .keep = keep,
+                }, s);
+                hip_ok(hipStreamSynchronize(s), "packed commit");
+            }
+            if (!same_bits(download(keep ? out : mat, kState), reference[keep].state) ||
+                !same_bits(download(keep ? conv_out : conv, conv0.size()), reference[keep].conv)) {
+                std::fprintf(stderr, "gdn dims packed commit: state mismatch (row0=%u rows=%u keep=%u)\n", row0, rows, keep);
+                ++failures;
+            }
+            if (keep == 0) break;
+        }
+        for (void* p : {static_cast<void*>(qkv_bank), static_cast<void*>(beta_bank), static_cast<void*>(gate_bank),
+                        static_cast<void*>(z_bank), static_cast<void*>(tape_bank)})
+            (void)hipFree(p);
+        if (failures == failures_before) std::puts("gdn dims packed commit: PASS row0=5 rows=8 keep=0..8");
+    }
     for (void* p : {static_cast<void*>(qkv), static_cast<void*>(beta), static_cast<void*>(gate), static_cast<void*>(zd),
                     static_cast<void*>(mat), static_cast<void*>(out), static_cast<void*>(core), static_cast<void*>(cw),
                     static_cast<void*>(dtd), static_cast<void*>(ad), static_cast<void*>(nd), static_cast<void*>(conv),

@@ -54,6 +54,7 @@ CohortRowPlan plan_cohort_rows(CohortRowGeometry geometry, CohortStepLimits step
         verify_override = envcfg::number<std::uint32_t>(name, fallback, 0U, verify_limit);
     }
     const bool extend_mixed = geometry.wide_rows && verify_override == 0U;
+    const bool one_pass = geometry.one_pass_verify && split_backend && geometry.packed && geometry.wide_rows;
     return {
         .decode_pass = split_backend && geometry.packed && !geometry.wide_rows
             ? std::min(geometry.decode_rows, geometry.split_decode_rows) : geometry.decode_rows,
@@ -63,12 +64,18 @@ CohortRowPlan plan_cohort_rows(CohortRowGeometry geometry, CohortStepLimits step
         .round_limit = wide ? step.rows(exec::kCohortTableMaxRows) : UINT32_MAX,
         .extend_mixed_to_chunk = extend_mixed,
         .wide_cohort = wide,
+        .one_pass_rows = one_pass ? step.rows(kVerifyOnePassMaxRows) : 0U,
     };
+}
+
+bool hip_verify_one_pass_requested(bool fast_or_turbo) {
+    return fast_or_turbo && envcfg::flag(kVerifyOnePassControl, false, EnvFlagMatch::exact);
 }
 
 std::uint32_t CohortRowPlan::mixed_rows(std::uint32_t chunk, std::uint32_t speculative_lanes,
                                       std::uint32_t window) const noexcept {
-    const auto capacity = extend_mixed_to_chunk ? std::max(mixed_capacity, chunk) : mixed_capacity;
+    const auto chunk_capacity = extend_mixed_to_chunk ? std::max(mixed_capacity, chunk) : mixed_capacity;
+    const auto capacity = std::max(chunk_capacity, one_pass_rows);
     return speculative_lanes > 1U ? cohort_window_rows(speculative_lanes, window, capacity) : 0U;
 }
 

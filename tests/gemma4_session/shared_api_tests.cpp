@@ -334,10 +334,28 @@ void live_stream(const g::ModelManifest& m,g::RopeTables rope,std::shared_ptr<co
     client.join();if(failure)std::rethrow_exception(failure);
     CHECK(generated(terminal(writer.final)).size()==3 && api.runtime().live()==0);
 }
-void grouped(const g::ModelManifest& m,g::RopeTables rope,std::shared_ptr<const g::serve::Tokenizer> tok) {
-    environment("STRIX_G4_SERVE_SLOTS","2");RealBackend backend(m,rope);
-    e::Api api(backend,tok,{},e::DraftMode::off,"model",{}, {},e::Api::Owner::external);
-    std::array<Writer,3> writers;std::array<std::exception_ptr,3> failures;
+void grouped(const g::ModelManifest& m,g::RopeTables rope,std::shared_ptr<const g::serve::Tokenizer> tok,
+             std::size_t slots = 2) {
+    const bool wide = slots > 8;
+    const std::size_t count = wide ? slots : slots + 1U;
+    environment("STRIX_G4_SERVE_SLOTS",wide ? "1" : "2");
+    environment("STRIX_G4_LANE_SPEC",wide ? "1" : "0");
+    RealBackend backend(m,rope);
+    std::vector<std::uint32_t> solo;
+    if (wide) {
+        CHECK(e::serve_slots(slots,backend,false)==8);
+        backend.supported=false;
+        CHECK(e::serve_slots(slots,backend,false)==slots);
+        CHECK(e::serve_slots(slots,true)==8);
+        RealBackend solo_backend(m,rope);
+        solo_backend.supported=false;
+        e::Api solo_api(solo_backend,tok,{},e::DraftMode::off,"model");
+        solo=generated(response(http(solo_api,body())));
+        CHECK(solo.size()==3);
+    }
+    e::Api api(backend,tok,{},e::DraftMode::off,"model",{}, {},e::Api::Owner::external,{},wide ? slots : 0U);
+    std::vector<Writer> writers(count);
+    std::vector<std::exception_ptr> failures(count);
     std::vector<std::thread> clients;std::atomic<int> completed=0;
     for(std::size_t i=0;i<writers.size();++i)clients.emplace_back([&,i]{
         try{writers[i]=http(api,body(i==1));}catch(...){failures[i]=std::current_exception();}++completed;
@@ -346,20 +364,24 @@ void grouped(const g::ModelManifest& m,g::RopeTables rope,std::shared_ptr<const 
         const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(15);
         for(;;) {
             const auto j=srv::parse_json_unique(route(api,"/api/status",{},"GET").bytes);
-            if(j.find("queue")->find("queued")->as_int()==3)break;
+            if(j.find("queue")->find("queued")->as_int()==static_cast<std::int64_t>(count))break;
             CHECK(std::chrono::steady_clock::now()<deadline);std::this_thread::yield();
         }
         CHECK(backend.log.calls==0);
-        while(completed!=3){api.runtime().step(false);CHECK(std::chrono::steady_clock::now()<deadline);std::this_thread::yield();}
+        api.runtime().step(false);
+        if (wide) CHECK(api.runtime().live()==slots);
+        while(static_cast<std::size_t>(completed.load())!=count){api.runtime().step(false);CHECK(std::chrono::steady_clock::now()<deadline);std::this_thread::yield();}
     }catch(...){api.runtime().shutdown();while(api.runtime().live())api.runtime().step(false);for(auto& c:clients)c.join();throw;}
     for(auto& c:clients)c.join();for(auto f:failures)if(f)std::rethrow_exception(f);
     bool grouped=false;
     for(const auto& w:writers) {
         const auto j=response(w);CHECK(generated(j).size()==3);
-        grouped|=phase(j).find("serve_batch")->find("max_batch")->as_int()==2;
+        if (wide) CHECK(generated(j)==solo);
+        grouped|=phase(j).find("serve_batch")->find("max_batch")->as_int()==static_cast<std::int64_t>(slots);
     }
-    CHECK(grouped && api.runtime().live()==0);
+    CHECK((wide || grouped) && api.runtime().live()==0);
     environment("STRIX_G4_SERVE_SLOTS","1");
+    environment("STRIX_G4_LANE_SPEC","0");
 }
 }
 // The common serving options take the names every server takes: --slots (the stream count, as --streams) and --context.
@@ -436,7 +458,7 @@ int main(int argc,char** argv) {
         packed_ple_serve_parity();  // options only: no model, before any served request
         auto tok=tokenizer(std::filesystem::absolute(argv[1]));auto m=http_model();identify(m);Tables tables;auto rope=tables.view();
         ratio_request(m,rope,tok);
-        legacy_hook_contract();live_stream(m,rope,tok);routes(m,rope,tok);invalid(m,rope,tok);serve_options();grouped(m,rope,tok);wire_no_store(m,rope,tok);features_with_live_work(m,rope,tok);tool_stream_protocol(tok);sse_disconnects(m,rope,tok);
+        legacy_hook_contract();live_stream(m,rope,tok);routes(m,rope,tok);invalid(m,rope,tok);serve_options();grouped(m,rope,tok);grouped(m,rope,tok,32);wire_no_store(m,rope,tok);features_with_live_work(m,rope,tok);tool_stream_protocol(tok);sse_disconnects(m,rope,tok);
         // Existing independent model/cursor/cache proofs now execute through the
         // same production frontend, including failed restoration and accounting.
         two_turns(m,rope,tok);refusals(m,rope,tok);mismatches(m,rope,tok);retention(m,rope,tok);

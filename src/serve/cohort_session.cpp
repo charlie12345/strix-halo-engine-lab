@@ -158,6 +158,7 @@ CohortSession::CohortSession(GenerationQueue& queue, CohortBackend& backend, Coh
         throw std::invalid_argument("cohort session arrival gather must not be negative");
     if (const long ms = env_number<long>("STRIX_SERVE_ARRIVAL_GATHER_MAX_MS", -1L, 0L, 1000L); ms >= 0L)
         owner_.arrival_gather_max = std::chrono::milliseconds(ms);
+    if (!envcfg::flag("STRIX_SERVE_ARRIVAL_GATHER_LONE", true)) owner_.arrival_gather_lone_skip = false;
     if (cohort_.burst_one_pass())
         std::fprintf(stderr, "strix-burst-gather/v1 gather_us=%lld max_us=%lld grows=%u\n",
                      static_cast<long long>(owner_.arrival_gather.count()),
@@ -211,11 +212,13 @@ void CohortSession::configure_api(ApiConfig& config) const {
     prefill.set("reason", !prompt_group_.groups() ? "policy-off" : slots_ < 2U ? "one-slot" : capacity.reason);
     config.capabilities_extra = [sampling, slots = slots_, physical = backend_.rows_per_forward(),
                                  round = backend_.rows_per_round(), selection = queue_selection_,
-                                 gather = owner_.arrival_gather, prefill = std::move(prefill)](Json& value) {
+                                 gather = owner_.arrival_gather, lone_skip = owner_.arrival_gather_lone_skip,
+                                 prefill = std::move(prefill)](Json& value) {
         if (sampling) sampling(value);
         value.set("scheduler", "cohort");
         value.set("host_pipeline", Json(host_pipeline_enabled()));
         value.set("arrival_gather_us", static_cast<std::uint64_t>(slots > 1U ? gather.count() : 0));
+        value.set("arrival_gather_lone_skip", Json(slots > 1U && gather.count() > 0 && lone_skip));
         value.set("prefill_group", prefill);
         value.set("batch_decode", Json(slots > 1U));
         value.set("decode_slots", Json(static_cast<std::uint64_t>(slots)));
@@ -520,7 +523,18 @@ void CohortSession::turn(SessionRuntime& owner) {
     // A control wakeup or a refused request can leave every free slot
     // unchanged. Keep collecting until the deadline or capacity. A one-pass
     // burst restarts the window on each admitted arrival, up to its cap.
-    if (from_idle && !cohort_.idle() && owner_.arrival_gather.count() > 0) {
+    bool gather = from_idle && !cohort_.idle() && owner_.arrival_gather.count() > 0 && owner.live() < slots_;
+    if (gather && owner_.arrival_gather_lone_skip) {
+        // No open client connection beyond the live and queued requests: nobody can submit inside the window.
+        if (const auto open = owner.open_connections();
+            open && *open <= static_cast<std::uint64_t>(owner.live()) + queue_.snapshot().queued) {
+            gather = false;
+            if (++lone_gather_skips_ == 1U || lone_gather_skips_ % 256U == 0U)
+                std::fprintf(stderr, "strix-arrival-gather/v1 lone_skip=%llu open=%u live=%zu\n",
+                             static_cast<unsigned long long>(lone_gather_skips_), *open, owner.live());
+        }
+    }
+    if (gather) {
         const auto start = std::chrono::steady_clock::now();
         const bool grows = cohort_.burst_one_pass() && owner_.arrival_gather_max > owner_.arrival_gather;
         const auto cap = start + (grows ? owner_.arrival_gather_max : owner_.arrival_gather);

@@ -6,6 +6,9 @@
 #include "strix/session/kv.hpp"
 #include "strix/session/prefix_cache.hpp"
 
+#include <functional>
+#include <optional>
+
 namespace strix::serve {
 
 // Borrowed only during a hook. The owner retains tickets, handles and accounting.
@@ -277,6 +280,11 @@ public:
     void purge_nonfinite(session::KvHandle);
     void wait_for(std::chrono::milliseconds, bool generation_ready = false);
     bool stopping() const;
+    // Open client connections of the front end serving this runtime: serve_session binds its HttpServer's count while
+    // it listens and clears it before the server goes away. nullopt = no front end reports connections (library use,
+    // the token CLI, an external shell), so a scheduler keeps its incumbent behaviour.
+    void bind_open_connections(std::function<unsigned()> count);
+    [[nodiscard]] std::optional<unsigned> open_connections() const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

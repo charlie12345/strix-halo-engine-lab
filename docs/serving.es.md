@@ -150,6 +150,10 @@ un programa de servicio fija su limite de ancho con un solo valor, p. ej. `STRIX
 borradores a cada carril de toda ronda por lotes de hasta 64 carriles vivos (64 x 8 filas) y conserva el precio por
 encima; `strix-fixed-depth-band/v1` muestra `band_rows=512 max_width=64 source=env-band`. Las rondas fijas nunca
 consultan la guarda del suelo de especulacion.
+Bandas de modelo: Qwen4 35B-A3B fija `[drafter.policy.fixed_depth_rows] hip = 512` en la ruta cohorte HTTP HIP en FAST
+y TURBO (EXACT, quality y la ruta baseline conservan el precio): su ventana de verificacion incumbente calcula todo
+borrador ofrecido y rellena un carril sin borrador hasta un propietario de dos filas, asi que un borrador descartado por
+precio se calcula y se tira. `STRIX_SERVE_FIXED_DEPTH=0` restaura el precio.
 
 Rondas de cola (`STRIX_SERVE_TAIL_DEPTH`, activado por defecto con la profundidad fija, `0` conserva 7 siempre):
 cuando los carriles vivos ya no llenan la ronda fisica (vivos x 8 < filas fisicas), la ronda propone una sola

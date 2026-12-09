@@ -722,8 +722,10 @@ private:
 // (PrefillDecodeDebt), so every step runs one prompt slice and one decode pass. That is prompt_share 0 (no time
 // debt); the default share 1 holds the next admission until the decoders got as many ms as the prompt pass took,
 // i.e. ~prompt_ms / step_ms rounds (a 33-row GLM pair prompt ~360-460 ms vs a 1-lane step ~80 ms: ~5 rounds).
-[[nodiscard]] inline ::strix::serve::CohortConfig glm_cohort_scheduling(const CohortDecoderConfig& c) {
+[[nodiscard]] inline ::strix::serve::CohortConfig glm_cohort_scheduling(const CohortDecoderConfig& c,
+                                                                      bool short_first = true) {
     ::strix::serve::CohortConfig config;
+    config.admission = short_first ? ::strix::serve::QueueSelection::short_first : ::strix::serve::QueueSelection::fifo;
     config.context_draft = false;
     config.group_sampled_prompts = !c.sampled_windows;
     config.bind_verify_live_lanes = c.draft_context.rows_per_slot != 0U;

@@ -337,9 +337,10 @@ void HipEngine::Impl::release_slot(unsigned index) {
 }
 
 // A staged group back to its committed state: conv history from the backup, KV pages past the length released.
+// A deferred window never wrote the committed history, so it has nothing to restore.
 void HipEngine::Impl::restore_staged(const SlotGroup& work) {
     auto& slot = slots[work.slot];
-    if (n_gdn != 0U)
+    if (n_gdn != 0U && !packed_deferred)
         HK(hipMemcpyAsync(slot.conv, slot.conv_backup, cb * n_gdn, hipMemcpyDeviceToDevice, stream));
     trim_slot(slot, book.committed(work.slot));
 }
@@ -379,9 +380,11 @@ void HipEngine::Impl::reset_slot(unsigned index) {
     if (conv_bytes != 0U) HK(hipMemsetAsync(slot.conv, 0, conv_bytes, stream));
 }
 
-void HipEngine::Impl::gdn_slots(const Layer& y, std::size_t gi, std::span<const SlotGroup> packed, unsigned eager) {
+void HipEngine::Impl::gdn_slots(const Layer& y, std::size_t gi, GdnProjections operands, std::span<const SlotGroup> packed,
+                                unsigned eager) {
     static const bool grouped = strix::envcfg::flag("STRIX_QWEN_PACKED_GDN_GROUPED", false);
-    if (grouped && packed.size() > 1U && packed.size() <= kHipGdnSlotGroups) {
+    // The grouped step has no staged-convolution views (hip_gdn_decode_step_slots), so a deferred window runs per slot.
+    if (grouped && !packed_deferred && packed.size() > 1U && packed.size() <= kHipGdnSlotGroups) {
         static_assert(kMaxRows <= kHipGdnSlotGroups);
         HipGdnSlotGroups groups{};
         groups.count = static_cast<unsigned>(packed.size());
@@ -397,7 +400,9 @@ void HipEngine::Impl::gdn_slots(const Layer& y, std::size_t gi, std::span<const 
             };
             rows += item.rows;
         }
-        hip_gdn_decode_step_slots(gdn_step(y, rows), groups, stream);
+        auto g = gdn_step(y, rows);
+        g.qkv = operands.qkv; g.beta = operands.beta; g.gate = operands.gate;
+        hip_gdn_decode_step_slots(g, groups, stream);
         return;
     }
     for (std::size_t i = 0; i < packed.size(); ++i) {
@@ -405,14 +410,20 @@ void HipEngine::Impl::gdn_slots(const Layer& y, std::size_t gi, std::span<const 
         const auto& slot = slots[item.slot];
         const std::size_t row = item.row0;
         auto g = gdn_step(y, item.rows);
-        g.qkv += row * GC;
-        g.beta += row * GH;
-        g.gate += row * GH;
+        g.qkv = operands.qkv + row * GC;
+        g.beta = operands.beta + row * GH;
+        g.gate = operands.gate + row * GH;
         g.z += row * GV;
         g.core += row * GV;
         g.matrix = slot.matrix + gi * sb / sizeof(float);
         g.conv_state = slot.conv + gi * cb / sizeof(std::uint16_t);
-        if (i >= eager) g.matrix_out = slot.spare + gi * sb / sizeof(float);
+        if (i >= eager) {
+            g.matrix_out = slot.spare + gi * sb / sizeof(float);
+            if (packed_deferred) {  // the window's history goes to the backup bank; its coded samples to the round bank
+                g.conv_out = slot.conv_backup + gi * conv_stride();
+                if (item.rows > 1U) g.conv_tape = conv_samples + gi * qkv_round_stride() + row * GC;
+            }
+        }
         hip_gdn_decode_step_dims(g, stream);
     }
 }
@@ -747,7 +758,13 @@ HipRowsOut HipEngine::Impl::run_range(unsigned first, unsigned last, const std::
         carry = nullptr;
         if (gdn_index[l] != ~0U) {
             const std::size_t gi = gdn_index[l];
-            const auto operands = gdn_projections(gi, defer);
+            // A deferred packed window projects straight into the round banks (n <= packed_rows), as the single-stream
+            // replay window does: the step prepares them in place for commit_deferred_slot.
+            const bool bank = packed_deferred && !packed.empty();
+            const auto operands = bank
+                ? GdnProjections{raw_qkv + gi * qkv_round_stride(), raw_beta + gi * scalar_round_stride(),
+                                 raw_gate + gi * scalar_round_stride()}
+                : gdn_projections(gi, defer);
             group_ready({{&y.qkv, operands.qkv}, {&y.z, z}}, xn, pre, n, stream, wide, iu4);
             linear(y.beta, xn, operands.beta, n, stream, wide, iu4);
             linear(y.alpha, xn, operands.gate, n, stream, wide, iu4);
@@ -757,9 +774,9 @@ HipRowsOut HipEngine::Impl::run_range(unsigned first, unsigned last, const std::
                 if (defer) bind_gdn_row_span(g, gi);
                 hip_gdn_decode_step_dims(g, stream);
             } else {
-                if (eager < packed.size())
+                if (!bank && eager < packed.size())
                     save_gdn_projections(operands, gi, n * GC, n * GH);
-                gdn_slots(y, gi, packed, grouped ? 0U : eager);
+                gdn_slots(y, gi, operands, packed, grouped ? 0U : eager);
             }
             linear(y.out, core, proj, n, stream, wide, iu4);
         } else {

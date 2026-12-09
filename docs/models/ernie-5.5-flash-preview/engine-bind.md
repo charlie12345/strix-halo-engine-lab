@@ -117,6 +117,17 @@ site `Spec`) and the shared families do the arithmetic.
 The numbers follow BASE identity (the same values from a different summation
 order); the device EXACT contract is the device's own bits, batch invariant.
 
+Routed experts on two ranks: prompt chunks wider than 16 rows run the shared
+expert-major tiles (`moe_core/expert_rows_plan.hpp`), planned only over the
+rank's own experts. Decode and verify widths run the per-slot path by default,
+which also runs the peer's slots on the zero stand-in.
+`STRIX_ERNIE_TP_DECODE_TILES=1` gives those widths the one-rank tile choice
+(verify tiles of 4 or 8 at 2 to 8 rows, 4-row tiles at 13 to 16 rows, the slot
+path at 1 and at 9 to 12 rows). It is EXACT: owned slots keep their bits
+(host test `strix-ernie-expert-rows-plan-tests`), the peer's slots are never
+read by the owner join. It stays opt-in until a same-build two-rank check
+shows equal token IDs and a decode timing receipt.
+
 ## Tier defaults
 
 The model data selects EXACT. The profile registry is empty. The routed expert

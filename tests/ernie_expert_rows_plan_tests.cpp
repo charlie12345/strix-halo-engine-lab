@@ -30,15 +30,19 @@ struct Plan {
     std::vector<unsigned> offsets, tile_expert, tile_begin, rows, slots;
 };
 
-Plan plan(const std::vector<std::uint32_t>& ids, unsigned rows, unsigned cap) {
+// owner = [first, end): the two-rank plan keeps only this rank's experts (moe_core::expert_rows OwnedPolicy::kept).
+Plan plan(const std::vector<std::uint32_t>& ids, unsigned rows, unsigned cap, unsigned first = 0U, unsigned end = kExperts) {
     Plan p;
+    const auto kept = [&](std::uint32_t e) { return e >= first && e < end; };
     p.offsets.assign(kExperts + 1U, 0U);
-    for (const auto e : ids) ++p.offsets[e + 1U];
+    for (const auto e : ids)
+        if (kept(e)) ++p.offsets[e + 1U];
     for (unsigned e = 0; e < kExperts; ++e) p.offsets[e + 1U] += p.offsets[e];
-    p.rows.resize(ids.size());
-    p.slots.resize(ids.size());
+    p.rows.resize(p.offsets[kExperts]);
+    p.slots.resize(p.offsets[kExperts]);
     std::vector<unsigned> at(p.offsets.begin(), p.offsets.end() - 1);
     for (unsigned a = 0; a < rows * kTopK; ++a) {
+        if (!kept(ids[a])) continue;
         const unsigned i = at[ids[a]]++;
         p.rows[i] = a / kTopK;
         p.slots[i] = a % kTopK;
@@ -148,6 +152,59 @@ int main() {
                     }
                 }
             }
+        }
+    }
+    // Two-rank decode / verify widths (FfnLayer::chunk_tp): the one-rank pick (verify tiles, then the tile policy), the
+    // plan pruned to each rank's half of the experts. Every owned slot is stored once with its slot-path bits, no peer
+    // slot is stored, and the two ranks' plans together store every slot exactly once (the owner join is complete).
+    const auto pick = [](unsigned rows) {
+        const unsigned verify = er::verify_tile_rows(rows, kTopK);
+        return verify != 0U ? verify : er::tile_rows(std::uint64_t{rows} * kTopK, kExperts);
+    };
+    for (unsigned rows = 1U; rows <= 16U; ++rows) {
+        const unsigned tile = pick(rows);
+        const unsigned want_tile = rows == 1U ? 0U : rows <= 4U ? 4U : rows <= 8U ? 8U : rows <= 12U ? 0U : 4U;
+        ER_CHECK(tile == want_tile, "two-rank decode tile for %u rows: %u, want %u", rows, tile, want_tile);
+        if (tile == 0U) continue;  // slot path, unchanged
+        for (int mode = 0; mode < 3; ++mode) {
+            const auto ids = route(rng, rows, mode);
+            std::vector<float> x(std::size_t{rows} * kIn);
+            for (auto& v : x) v = bf16(dist(rng));
+            const auto value = [&](unsigned expert, unsigned row, unsigned o) {
+                return dor::row_sweep_dot(weights.data() + (std::size_t{expert} * kOut + o) * kIn, x.data() + std::size_t{row} * kIn, kIn);
+            };
+            std::vector<unsigned> both(std::size_t{rows} * kTopK, 0U);
+            for (const unsigned first : {0U, kExperts / 2U}) {
+                const unsigned end = first + kExperts / 2U;
+                const Plan p = plan(ids, rows, tile, first, end);
+                ER_CHECK(p.tile_expert.size() <= er::tile_capacity(rows, kTopK, kExperts, tile),
+                         "owned tiles %zu > bound (rows %u mode %d)", p.tile_expert.size(), rows, mode);
+                std::vector<float> got(std::size_t{rows} * kTopK * kOut, 0.0F);  // holes stay +0 (the hipMemsetAsync)
+                std::vector<unsigned> stored(std::size_t{rows} * kTopK, 0U);
+                for (std::size_t t = 0; t < p.tile_expert.size(); ++t) {
+                    const unsigned e = p.tile_expert[t], begin = p.tile_begin[t];
+                    ER_CHECK(e >= first && e < end, "tile of peer expert %u planned on rank [%u, %u)", e, first, end);
+                    const unsigned count = std::min(tile, p.offsets[e + 1U] - begin);
+                    for (unsigned r = 0; r < count; ++r) {
+                        const unsigned a = begin + r, flat = p.rows[a] * kTopK + p.slots[a];
+                        for (unsigned o = 0; o < kOut; ++o) got[std::size_t{flat} * kOut + o] = value(e, flat / kTopK, o);
+                        ++stored[flat];
+                    }
+                }
+                for (unsigned f = 0; f < rows * kTopK; ++f) {
+                    const bool owned = ids[f] >= first && ids[f] < end;
+                    ER_CHECK(stored[f] == (owned ? 1U : 0U), "two-rank slot %u stored %u times (owned %d, rows %u mode %d)", f,
+                             stored[f], owned ? 1 : 0, rows, mode);
+                    both[f] += stored[f];
+                    for (unsigned o = 0; o < kOut; ++o) {
+                        const float want = owned ? value(ids[f], f / kTopK, o) : 0.0F;
+                        ER_CHECK(std::memcmp(&want, &got[std::size_t{f} * kOut + o], 4) == 0,
+                                 "two-rank slot %u output %u differs (rows %u mode %d)", f, o, rows, mode);
+                    }
+                }
+            }
+            for (unsigned f = 0; f < rows * kTopK; ++f)
+                ER_CHECK(both[f] == 1U, "two-rank join: slot %u stored %u times over both ranks (rows %u)", f, both[f], rows);
         }
     }
     ER_CHECK(er::verify_tile_rows(1U, kTopK) == 0U && er::verify_tile_rows(9U, kTopK) == 0U &&

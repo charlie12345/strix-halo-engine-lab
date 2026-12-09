@@ -11,6 +11,7 @@
 #include "strix/profiles/hy4.hpp"
 #include "strix/model_family_registry.hpp"
 #include "strix/serve/engine.hpp"
+#include "strix/session/kv_form_matrix.hpp"
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -18,6 +19,7 @@
 #include <sstream>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace sv = strix::serve;
@@ -190,6 +192,46 @@ void shell_tests(const std::filesystem::path& root) {
     check(nopack.code == 2 && nopack.error.find("requires --gguf") != std::string::npos, "serve without pack: " + nopack.error);
     const auto missing = invoke({"serve", "--registry-root", r, "--model", "hy4_flash", "--", "--gguf", (root / "absent.gguf").string()}, factories);
     check(missing.code == 2, "absent pack refused before device work");
+
+    namespace kvf = strix::session::kv_forms;
+    namespace kvp = strix::session::kv_precision;
+    for (auto args : std::vector<std::vector<std::string>>{
+             {}, {"--profile", "fast", "--kv=native"}, {"--kv", "bf16", "--profile=turbo"}}) {
+        std::vector<std::string> argv{"serve", "--registry-root", r, "--model", "hy4_flash", "--",
+                                      "--print-effective-config"};
+        argv.insert(argv.end(), args.begin(), args.end());
+        const auto served = invoke(argv, factories);
+        check(served.code == 0, "native KV accepted by serve: " + served.error);
+        const auto config = sv::parse_json(served.out);
+        const auto* kv = config.find("kv");
+
+        const auto options = h::parse_options(args);
+        sv::ApiConfig api;
+        h::bind_api(api, options, h::read_pack_facts(options));
+        auto capabilities = sv::Json::object();
+        api.capabilities_extra(capabilities);
+        const auto* advertised = capabilities.find("kv");
+
+        args.insert(args.begin(), "strix-hy4-rank");
+        std::vector<char*> rank_argv;
+        for (auto& arg : args) rank_argv.push_back(arg.data());
+        int argc = static_cast<int>(rank_argv.size());
+        const auto request = kvp::extract(argc, rank_argv.data());
+        const auto rank = kvf::resolve(kvf::Engine::hy4, kvf::Backend::hip, kvp::scan_tier(argc, rank_argv.data()), request);
+        const auto expected = sv::parse_json(rank.json()).dump();
+        check(kv && kv->dump() == expected && advertised && advertised->dump() == expected,
+              "KV effective config and capabilities agree with the rank resolver");
+    }
+    for (const auto* form : {"fp8", "int4", "nvfp4"}) {
+        const auto refused = invoke({"serve", "--registry-root", r, "--model", "hy4_flash", "--",
+                                     "--profile", "turbo", "--kv", form, "--print-effective-config"}, factories);
+        // Table forms (int4, nvfp4) name their matrix state; fp8 is not a table form, so the shared refusal names the
+        // missing path instead (kv_form_matrix.hpp kForms / refusal_note).
+        const std::string_view reason = std::string_view(form) == "fp8" ? "no fp8 KV path" : "contract";
+        check(refused.code == 2 && refused.error.find(reason) != std::string::npos &&
+                  refused.error.find("\"precision\":\"bf16\"") != std::string::npos,
+              std::string("serve refuses unsupported KV form ") + form + ": " + refused.error);
+    }
 
     // ONE RESOLVER: the CLI's parse of the argv and the serve shell's family arguments end with the same bytes.
     for (const auto& args : std::vector<std::vector<std::string>>{

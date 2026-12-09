@@ -85,6 +85,23 @@ physical row budget. The route applies to HTTP and the tiled CLI's shared cohort
 are pending. With `STRIX_COHORT_AB=1`, `STRIX_COHORT_AB_OFF=budget_tail` restores the
 incumbent tail plan on odd cohort rounds for attribution.
 
+### Pricing the draft depth before drafting
+
+A greedy decode round whose verify rows are bought after drafting (no batch-verify pricer owns its depth: the shared
+HIP MTP binding's served cohort) prices its depth class before the drafter runs
+([round_class_price.hpp](../../../include/strix/serve/round_class_price.hpp)). The classes are the depths whose
+window fills a power-of-two prefix owner (1, 3, 7) and the lane room. Each class gets the lanes' expected committed
+ids from their own accepted prefixes (an unobserved deeper row uses the lane's own first-draft rate) and the measured
+wall of whole rounds of that class at this live width and context band. The round drafts `min(room, class)` per lane
+and verifies every drafted row. The shallowest class measures itself. A deeper class is measured once per width and
+band, only when the lanes' estimate still wins at 1.75 times the quoted class's wall and every lane has two
+first-draft samples; another band's quote transfers by the ratio of a class quoted in both bands. There are no
+periodic re-probes, so prose-like lanes keep one draft per lane and code-like lanes take the deeper class.
+With this pricing the HIP MTP binding's FAST and TURBO draft budget is the joint 32 rows (three drafts per lane up to
+eight lanes, one at 16); EXACT keeps the 16-row step budget. Greedy verify keeps the target's ids at every depth.
+`STRIX_SERVE_ROUND_CLASS_PRICE=0` restores structural-room drafting with post-draft row buying and the step budget;
+`STRIX_COHORT_ROWS=16|32` still fixes the budget.
+
 GLM G2 uses its packed catch-up to seed the first draft of each continuing lane.
 The pair planner compares anchors alone with deeper windows, prices each physical
 verify pass and charges proposal work for depth beyond the seed. The target still
@@ -302,6 +319,10 @@ scan, fill, single-thread summary). It writes the same plan words; the pair list
 order, one order of the former atomic fill, and the pair order selects threads only. The block
 admits up to 1280 pairs (128 rows x top-10) and narrow windows of at most 8 rows; prompt steps keep the
 dispatch sequence. `STRIX_MOE_EXACT_PLAN_FUSED=0` restores it. This is an EXACT schedule change.
+Wide cohort unions (the served cohort's verify windows) keep the dispatch sequence by default: with the fused
+block the served EXACT C8 cohort accepted almost no drafts (same ids, more verify steps), and no receipt shows a
+gain of the block on any route. `STRIX_MOE_EXACT_PLAN_FUSED_WIDE=1` admits it there for the device byte fixture
+that must pass before it can return as a default.
 
 `sequential` runs the requests one after another, each exactly as alone; it is the in-process reference
 for the aggregate rate.

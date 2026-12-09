@@ -8,6 +8,7 @@
 #include "strix/model_family_registry.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/serial_session_service.hpp"
+#include "strix/session/kv_form_matrix.hpp"
 #include "strix/weight/tensor_map.hpp"
 #include <algorithm>
 #include <charconv>
@@ -63,11 +64,12 @@ const Prepared& prepared(const sv::ServiceSelection& selection) {
     return *p;
 }
 
-sv::ApiConfig api_config(const Prepared& p) {
+sv::ApiConfig api_config(const Prepared& p, const std::string& execution_identity) {
     sv::ApiConfig config;
     bind_api(config, p.options, p.pack);
     config.status_slots = p.options.slots;
     config.strict_context_limit = true;
+    if (!execution_identity.empty()) config.deployment.execution_identity = [execution_identity] { return execution_identity; };
     return config;
 }
 
@@ -79,7 +81,7 @@ class CohortService final : public sv::SessionService {
     std::optional<int> startup_;
 
     sv::ApiConfig configure(const Prepared& p) {
-        auto config = api_config(p);
+        auto config = api_config(p, assets_.execution_identity);
         cohort_.configure_api(config);
         return config;
     }
@@ -117,6 +119,7 @@ public:
 
 Options parse_options(std::span<const std::string> arguments) {
     Options o;
+    session::kv_precision::Request kv_request;
     o.mixed_rounds = sv::resolve_served_mixed_rounds("STRIX_HY4_LANE_SPEC", "STRIX_HY4_ROUND_PROPOSER");
     o.lane_speculation = o.mixed_rounds.enabled;
     std::vector<std::string> args(arguments.begin(), arguments.end());
@@ -129,6 +132,7 @@ Options parse_options(std::span<const std::string> arguments) {
             if (i + 1 >= args.size()) throw std::invalid_argument(a + " needs a value");
             return args[++i];
         };
+        if (session::kv_precision::take(a, value, kv_request)) continue;
         if (a == "--gguf") o.gguf = value();
         else if (a == "--ctx") { o.ctx = number<std::uint64_t>(a, value()); o.ctx_given = true; }
         else if (a == "--max-tokens") {
@@ -173,6 +177,9 @@ Options parse_options(std::span<const std::string> arguments) {
         else if (a == "--help" || a == "-h") o.help = true;
         else throw std::invalid_argument("unknown hy4_flash option: " + a + " (see --help)");
     }
+    namespace kvf = session::kv_forms;
+    o.kv = kvf::resolve(kvf::Engine::hy4, kvf::Backend::hip,
+                        o.profile.profile.value_or(::strix::profile::Name::standard), kv_request);
     if (o.slots > 1U && !o.dfly.empty() && o.dfly != "off")
         throw std::invalid_argument("--dfly FILE or beside requires --slots 1");
     if (o.tensor_pair) {
@@ -298,6 +305,7 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     regime.tensor_split = options.tensor_pair;
     const auto resolved = profile::resolve(regime, options.profile);
     out.set("profile", sv::parse_json(resolved->resolution.json()));
+    out.set("kv", sv::parse_json(options.kv.json()));
     // The decode route the native rank resolves for a whole-model request (one node): the same shared decision.
     ::strix::hy4::SpeculationRun run;
     run.block_in_pack = pack.next_token_block;
@@ -343,6 +351,9 @@ sv::CohortConfig layer_pair_schedule(sv::PrefillGroupPolicy grouping, bool burst
 }
 
 void bind_api(sv::ApiConfig& config, const Options& options, const PackFacts& pack) {
+    config.capabilities_extra = [kv = sv::parse_json(options.kv.json())](sv::Json& out) {
+        out.set("kv", kv);
+    };
     config.model_id = options.model_id;
     config.default_max_tokens = options.max_tokens;
     config.default_thinking = true;  // the generation prompt opens the reasoning block (effort high)
@@ -364,6 +375,7 @@ const char* usage() {
            "  --max-tokens N            default reply cap (default 4096)\n"
            "  --model-id NAME           model id reported by the API (default hy4-flash)\n"
            "  --profile exact|fast|turbo  execution tier\n"
+           "  --kv native|bf16          use the native BF16 latent KV cache\n"
            "  --prompt-rows N --head-q8 0|1  explicit profile overrides\n"
            "  --no-mtp                  plain decode instead of the exact speculative default (also STRIX_MTP=0)\n"
            "  --dfly FILE|beside|off    override automatic DFly2 discovery beside the pack\n"
@@ -425,12 +437,13 @@ void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader
         } else {
             md::admit(resolve_pair_placement(s.description, q), md::Executor::engine);
         }
+        session::kv_precision::emit_receipt(p.options.kv);
         auto assets = loader(p.options, p.pack);
         if (assets.pair) return std::move(assets.pair);
         if ((!assets.engine && !assets.cohort) || !assets.tokenizer)
             throw std::logic_error("incomplete Hy4 serve assets");
         if (assets.cohort) return std::make_unique<CohortService>(p, std::move(assets));
-        auto service = std::make_unique<sv::SerialSessionService>(api_config(p), std::move(assets.tokenizer),
+        auto service = std::make_unique<sv::SerialSessionService>(api_config(p, assets.execution_identity), std::move(assets.tokenizer),
                                                                   std::move(assets.engine));
         if (!p.options.prompt_u32.empty())
             std::cout << service->generate_tokens(p.options.prompt_u32, p.options.max_tokens,

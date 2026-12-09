@@ -147,6 +147,7 @@
 #include "strix/deploy/binding.hpp"
 #include "strix/deepseek41_serve_observe.hpp"
 #include "strix/deepseek41_serve_sched.hpp"
+#include "strix/core/pack_residency.hpp"
 #include "strix/ds41_engram.hpp"
 #include "strix/ds41_expert_tp.hpp"
 #include "strix/ds41_trellis.hpp"
@@ -486,6 +487,9 @@ std::string dspark_markov_identity(const Args& a) {
 // the model content, the resolved profile and lever fingerprint, the route / prefix namespace and drafter, the layer
 // count and the token-relevant serve flags, and the request contract (sampled acceptance, default max tokens, default
 // thinking, the served model id). Both ranks' hello already compares the same model, profile and route.
+// Defined in deepseek41_deploy.inc (host fixture: tests/deepseek41_deploy_host_tests.cpp); both serve routes call it.
+void bind_worker_status(serve::DeploymentCallbacks& d, const Args& a, std::string identity,
+                        std::function<serve::ServeCapacity()> capacity);
 std::string execution_identity(const Args& a) {
     const auto ns = strix::deepseek41::prefix_namespace_from_env(strix::ds41::expert_tp::enabled_from_env()).text;
     const auto route = fnv(strix::deepseek41::sched::serve_identity_text(
@@ -1532,6 +1536,20 @@ void warm_up(const Args& a, BatchForward& fwd, SlotPrefill* prefill, const strix
                      (static_cast<double>(free_before) - static_cast<double>(fwd.device_memory().first)) / 1048576.0, rss_mib() - rss_before);
     }
     plans_at_ready = strix::ds41::trellis_plan_stats();
+    // The target (including the full KV arena), drafter, and prefill now own their memory.
+    // The two in-process ranks share one allocator and have no joint capacity grant.
+    if (a.transport != "emulate") {
+        auto& packs = strix::core::q8_lane_residency_budget();
+        const auto device_free = fwd.device_memory().first;
+        const auto host_available = mem_available_mb() << 20U;
+        const auto headroom = strix::deepseek41::sched::AutoPrefillRoom{}.margin;
+        const auto request = strix::env_number<std::uint64_t>("STRIX_Q8_ROWS_LANE_RESIDENT_MIB", strix::core::PackResidencyBudget::kAuto);
+        packs.resolve_capacity(device_free, host_available, headroom, request);
+        const auto grant = packs.budget() - packs.used();
+        const char* reason = grant != 0U ? "capacity" : request == 0U ? "off-switch" : "no-room";
+        std::fprintf(stderr, "rank %u: q8 lane residency: %s bytes=%llu reason=%s\n", rank,
+                     grant != 0U ? "on" : "off", static_cast<unsigned long long>(grant), reason);
+    }
 }
 
 // Diagnostic token-stream checksum for this rank (FNV-1a over token ids in step order).
@@ -2474,18 +2492,13 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         state.kv_bytes_free = fwd.pool_free_bytes();
     }
     serve::GenerationQueue queue(a.max_queue);
-    if (a.deployment_plan) {  // --deploy: the agreed plan, immutable for the life of the process
-        config.deployment.deployment_json = [plan = a.deployment_plan] { return plan->to_json(); };
-        config.deployment.deployment_id = [plan = a.deployment_plan] { return plan->hash(); };
-    }
     // The execution this worker serves (replica router admission, dispatch check): equal on equal launches.
-    config.deployment.execution_identity = [id = execution_identity(a)] { return id; };
-    config.deployment.capacity_provider = [&] {
+    bind_worker_status(config.deployment, a, execution_identity(a), [&] {
         const auto q = queue.snapshot();
         const std::lock_guard lock(state.mutex);
         return serve::ServeCapacity{a.slots, state.busy,
             a.pool ? std::optional<std::uint64_t>{state.kv_bytes_free} : std::nullopt, q.queued};
-    };
+    });
     config.on_drain = [&] {
         state.draining.store(true);
         queue.shutdown();  // queued requests end, new ones are refused; running ones finish
@@ -4818,6 +4831,13 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
         config.api_key = key;
     }
     cohort.configure_api(config);
+    // The cohort route is the default worker: it publishes the same identity as the legacy route, and its capacity from
+    // the shared queue (running lanes and queued requests). KV credit is unknown here (null, never invented).
+    bind_worker_status(config.deployment, a, execution_identity(a), [&queue, slots = a.slots] {
+        const auto q = queue.snapshot();
+        return serve::fixed_slot_capacity(slots, q.running, q.queued, std::nullopt);
+    });
+    config.on_drain = [&queue] { queue.shutdown(); };  // queued requests end, new ones are refused; running ones finish
     config.route_data = [existing = std::move(config.route_data), &ops](const serve::HttpRequest& request)
         -> std::optional<serve::Json> {
         auto out = existing ? existing(request) : std::nullopt;
@@ -4967,6 +4987,7 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
     std::fprintf(stderr, "rank %u: dist %s\n", rank, comm.transport_name().c_str());
     Watchdog dog(rank, a.peer_timeout);
     dog.pause(true);  // loading the weights is not a round
+    if (a.transport != "emulate") strix::core::q8_lane_residency_budget().defer_until_capacity();
     BatchForward fwd(a.model, forward_options(a, &comm, rank));
     std::fprintf(stderr, "rank %u: weights %.2f GiB loaded in %.1f s, %u slots of %u positions (%.1f MiB state each), workspace %.1f MiB\n", rank,
                  static_cast<double>(fwd.weight_bytes()) / 1073741824.0, fwd.load_seconds(), a.slots, a.context,
@@ -5457,6 +5478,7 @@ namespace {
 // Both ranks of the split program in this process over the in-memory pair: `--transport emulate` (one-node tests) and
 // the --pair-mode replica executor. Rank 0 serves HTTP.
 void run_in_process_pair(const Args& a, const serve::ServiceFactory::ServeScoped* scoped) {
+    strix::core::q8_lane_residency_budget().defer_until_capacity();
     auto [t0, t1] = strix::dist::memory_pair();
     std::exception_ptr failure;
     std::thread peer([&, t = std::move(t1)]() mutable {

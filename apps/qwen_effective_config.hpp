@@ -13,6 +13,7 @@
 #include "strix/compact_stage_images.hpp"
 #include "strix/qwen_router_bf16.hpp"
 #include "strix/qwen_onfly_i4.hpp"
+#include "strix/decode_iu4_pack.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/hip_onfly_q6p.hpp"
 #include "strix/qwen_allon.hpp"
@@ -792,20 +793,37 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
                         : o.http_serve ? "admitted: served single route (http_batch 0, process-wide at load)"
                                        : "admitted: CLI route";
     }
+    // The calibrated pack of the decode_iu4 row: STRIX_QWEN_DECODE_IU4_PACK, else under TURBO the pack beside the model
+    // file (strix/decode_iu4_pack.hpp; the model description pins its identity, qwen_decode_iu4_turbo_pack_decline).
+    const auto scope = [&](const char* name) {
+        const auto it = result.environment.find(name);
+        return it == result.environment.end() ? std::string() : it->second;
+    };
+    const auto iu4_pack = [&] {
+        auto pack = scope("STRIX_QWEN_DECODE_IU4_PACK");
+        if (pack.empty() && o.product_profile.is_turbo()) {
+            auto sidecar = strix::lowbit::decode_iu4_pack_path(o.model_path);
+            if (std::error_code ec; std::filesystem::is_regular_file(sidecar, ec)) pack = std::move(sidecar);
+        }
+        return pack;
+    };
+    // The TURBO column never falls back to the load-time RTN copies (they fail the TURBO gate); an explicit =1 without
+    // a pack keeps them as before.
+    if (const auto* row = o.product_profile.find("decode_iu4");
+        row && row->value == "1" && !qwen_entry_explicit(*row) && iu4_pack().empty())
+        decline_qwen_decode_iu4(o, result.environment, "the TURBO column runs decode_iu4 only with its calibrated pack "
+            "beside the model (" + strix::lowbit::decode_iu4_pack_path(o.model_path) + "); load-time RTN copies are not "
+            "TURBO-qualified");
     if (const auto* row = o.product_profile.find("decode_iu4"); row && row->value == "1") {
         o.qwen_decode_iu4 = true;
         // Fixed scale and reduction contract for the qualification arm. The incumbent onfly controls
         // apply to --turbo-weights onfly, which is independently qualified. The governed group and keep-layer
         // selections (STRIX_TURBO_ONFLY_GROUPS / _KEEP_LAYERS) scope the copies of a qualification arm; unset = every
         // dense group of every layer (the TURBO default). A scoped run carries the scope in its onfly identity.
-        const auto scope = [&](const char* name) {
-            const auto it = result.environment.find(name);
-            return it == result.environment.end() ? std::string() : it->second;
-        };
-        // A calibrated pack (STRIX_QWEN_DECODE_IU4_PACK, strix-lowbit-calib-pack, plain or iu4r-h256 coded) replaces the
-        // load-time rounding: same copies, registry and rows kernel as --turbo-weights converted, in the row's own tiers.
-        // Its content identity enters the profile fingerprint, so caches never mix two packs or a pack and the RTN copies.
-        const auto pack = scope("STRIX_QWEN_DECODE_IU4_PACK");
+        // A calibrated pack (strix-lowbit-calib-pack, plain or iu4r-h256 coded) replaces the load-time rounding: same
+        // copies, registry and rows kernel as --turbo-weights converted, in the row's own tiers. Its content identity
+        // enters the profile fingerprint, so caches never mix two packs or a pack and the RTN copies.
+        const auto pack = iu4_pack();
         if (!pack.empty() && !std::filesystem::is_regular_file(pack))
             throw std::invalid_argument("decode IU4 pack is missing: " + pack);
         o.turbo = onfly_i4::resolve({scope("STRIX_TURBO_ONFLY_GROUPS"), "mse", scope("STRIX_TURBO_ONFLY_KEEP_LAYERS")},
@@ -930,6 +948,7 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
             prefill_option_bit(PrefillOption::index_proj_wmma) | prefill_option_bit(PrefillOption::gdn_fp16_chunk) |
             prefill_option_bit(PrefillOption::index_score_wmma) | prefill_option_bit(PrefillOption::qsa_attend_tr8) |
             prefill_option_bit(PrefillOption::ple_rows_f16) | prefill_option_bit(PrefillOption::gdn_gates_f16) |
+            prefill_option_bit(PrefillOption::prompt_packet) | prefill_option_bit(PrefillOption::qsa_threshold) |
             (result.prefill_option_mask & kPrefillGdnChunkRev3);
         result.options.prefill_disabled |= excluded;
         result.prefill_option_mask = normalize_prefill_options(result.prefill_option_mask & ~excluded);
@@ -1221,6 +1240,15 @@ inline PagedPleAdmission resolve_paged_ple(const RequestedOptions& request) {
     return {enabled,resident_reclaim,enabled ? ple_paged_max_readers : 0U};
 }
 
+// The TURBO column keeps the pack beside the model only when the model description pins its content identity
+// ([gates] turbo_decode_iu4_packs); an explicit request keeps its own pack.
+inline bool qwen_decode_iu4_unpinned(const Options& o, const ModelContract& model) {
+    const auto* row = o.product_profile.find("decode_iu4");
+    if (!o.qwen_decode_iu4 || row == nullptr || qwen_entry_explicit(*row) || model.name != model_data::qwen4_35b_a3b::name)
+        return false;
+    return std::find(model.turbo_decode_iu4_packs.begin(), model.turbo_decode_iu4_packs.end(),
+                     std::string_view(o.product_profile.decode_iu4_pack_identity)) == model.turbo_decode_iu4_packs.end();
+}
 inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& request,
     const ModelContract& model, const gguf::FileInfo& info, const ModelManifest& manifest,
     std::string_view verified_content, const PrefillCapabilities& capabilities, const PrefillMemory& memory) {
@@ -1230,6 +1258,15 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
         !env_is(request.environment, "STRIX_BASELINE", "1"))
         return resolve_yarn_config(request, model, info, manifest, verified_content, capabilities, memory);
     auto result = initialize_prefill_config(request, model.hidden_size);
+    if (qwen_decode_iu4_unpinned(result.options, model)) {
+        decline_qwen_decode_iu4(result.options, result.environment, "the pack beside the model (identity " +
+            result.options.product_profile.decode_iu4_pack_identity + ") is not a qualified decode_iu4 pack of " +
+            std::string(model.name) + " ([gates] turbo_decode_iu4_packs)");
+        result.options.turbo = qwen_request_turbo_weights(request, result);
+        result.options.product_profile.onfly = result.options.turbo;
+        result.options.product_profile.decode_iu4_pack_identity.clear();
+        validate_onfly_i4_routes(result.options);
+    }
     if (result.options.qwen_decode_iu4 &&
         (model.name != model_data::qwen4_35b_a3b::name ||
          qwen::profile::q8_layout(result.options.product_profile) != q8_decode::Layout::native ||
@@ -1385,6 +1422,16 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
         capabilities.a8_runtime, false);
     if (!organization.automatic_applied) return decline(organization.reason);
     if (capability_prompt && !capability_prompt_resolved(candidate)) return decline("capability-prompt-not-applied");
+    // SCHED bit 256 (prompt packet) changes prompt bits: on the exact prompt arithmetic the run is refused here, never
+    // declined to the serial prefill (the option check inside the candidate loop would only decline it).
+    if (const auto sched = request.environment.find("STRIX_QPF2K_SCHED"); sched != request.environment.end() &&
+        (std::strtoul(sched->second.c_str(), nullptr, 0) & known_prefill_sched_packet_bit) != 0UL &&
+        numerical_profile_pair(candidate).fast_components == 0U) {
+        auto refused = decline("prompt-packet-on-exact-arithmetic");
+        refused.error = "STRIX_QPF2K_SCHED bit 256 (prompt packet) changes prompt bits; it is refused on the exact prompt "
+            "arithmetic (use --profile fast or turbo, or drop bit 256)";
+        return refused;
+    }
     try {
         // An explicit scoring context sizes the owner as in serving. With no context override, use the
         // single-request owner; either way use the same tiled arithmetic and retain the actual tile in the receipt.
@@ -3237,8 +3284,8 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
         }
         out << "},";
     }
-    if (o.mtp.history_copy!=lookup::HistoryCopyMode::off)
-        out << "\"mtp_history_copy\":" << mtp_history_copy_policy(o).dump() << ',';
+    // Default on: the record states the requested mode, admission and reason, including an explicit off.
+    out << "\"mtp_history_copy\":" << mtp_history_copy_policy(o).dump() << ',';
     out << "\"measurement\":{\"logits_capture\":"
         << (config.environment.contains("STRIX_BITCALC_LOGITS_OUT") ? "true" : "false")
         << ",\"forced_tokens\":"

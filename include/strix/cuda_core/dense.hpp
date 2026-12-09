@@ -47,7 +47,7 @@ inline constexpr std::uint32_t kMaxWideBf16Rows = 64U;
 enum class Bf16WideRowsReuse { standard, rows64 };
 cudaError_t dense_bf16_mma3_rows_wide(const DenseWeight* ws, float* const* ys, int n, const float* x,
                                      std::uint32_t rows, bool round_bf16, cudaStream_t stream,
-                                     Bf16WideRowsReuse reuse = Bf16WideRowsReuse::standard);
+                                     Bf16WideRowsReuse reuse = Bf16WideRowsReuse::standard, int terms = 3);
 
 // Grouped MMA3 row tiles (1..32, up to 64 for verify). Empty epilogue (0) stores FP32.
 // The residual chain adds aux[0] as FP32 [rows][out], and the round chain is

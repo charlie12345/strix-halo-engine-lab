@@ -23,6 +23,8 @@ struct QwenPlanOwner {
 struct QwenTiledPlanConfig {
     std::uint32_t rows=0, schedule=0, priming=0;
     bool tiled_start=true, suppressed=false, force_sync_priming=false;
+    // The READY prompt packet admitted on this route (prompt_packet_admitted); qwen_bridge_plan_schedule binds it as bit 256.
+    bool prompt_packet=false;
     // The existing numerical identity still binds the detailed execution/profile pair.
     // These explicit generation receipts additionally reject inconsistent metadata.
     std::array<std::uint64_t,6> initial_generations{},generations_per_row{};
@@ -36,8 +38,11 @@ struct QwenTiledPlanConfig {
 // The schedule the tiled MTP bridge (CLI --mtp, HTTP serving, cohorts) executes for a STRIX_QPF2K_SCHED value:
 // the bridge never defers a block, so bit 2 is inert there and its plan, batch certification and plan identity
 // see the schedule-12 equivalent (the default 14 and an explicit 14 alike).
-inline std::uint32_t qwen_bridge_plan_schedule(const char* sched) {
-    return static_cast<std::uint32_t>(qpf2k::effective_sched(sched?std::strtoul(sched,nullptr,0):0UL,false));
+// Bit 256 is the admitted prompt packet, never the raw environment bit (an alias that adds nothing to the default).
+inline std::uint32_t qwen_bridge_plan_schedule(const char* sched, bool prompt_packet=false) {
+    const auto bits=static_cast<std::uint32_t>(qpf2k::effective_sched(sched?std::strtoul(sched,nullptr,0):0UL,false));
+    constexpr auto packet=static_cast<std::uint32_t>(known_prefill_sched_packet_bit);
+    return prompt_packet ? bits|packet : bits&~packet;
 }
 struct QwenPlanCursor {
     QwenPlanPhase phase=QwenPlanPhase::blocks;
@@ -100,8 +105,10 @@ inline std::optional<QwenPlanUnit> qwen_tiled_next(const QwenTiledPlanConfig& co
         const bool merged_raw=(config.schedule&4U)!=0;
         const bool defaults_off=config.suppressed;
         const bool balanced_env=balanced_raw&&!defaults_off,merged_env=merged_raw&&!defaults_off;
+        // Bit 256 (prompt packet): every remaining ladder unit in that one partial block (bit-changing; see the header).
+        const bool packet_env=(config.schedule&known_prefill_sched_packet_bit)!=0U&&!defaults_off;
         // Per prompt, decided at its first unit: only where the balanced plan is bitwise equal to the ladder.
-        if(blocks && (balanced_env || merged_env) && balanced_<0) {
+        if(blocks && (balanced_env || merged_env || packet_env) && balanced_<0) {
             std::vector<std::uint32_t> ladder=config.ladder;
             if(ladder.empty()) for(const auto& t:config.tails) ladder.push_back(t.rows);
             // the tiled start: the ladder may end exactly at n (heads); without it the last row is a suffix row
@@ -118,11 +125,11 @@ inline std::optional<QwenPlanUnit> qwen_tiled_next(const QwenTiledPlanConfig& co
             }
         }
         // Bit 4 (not balanced): the ladder's leading multiple-of-128 tail units merged into one partial block of the T owner.
-        if(blocks && merged_env && balanced_==0 && !adopted_ && !small_ &&
+        if(blocks && (merged_env || packet_env) && balanced_==0 && !adopted_ && !small_ &&
            backend.policy!=QwenPlanOutput::all_rows && heads) {
             std::vector<std::uint32_t> ladder=config.ladder;
             if(ladder.empty()) for(const auto& t:config.tails) ladder.push_back(t.rows);
-            if(const auto merged=known_prefill_merged_tail_rows(n_-pos_,rows,ladder)) {
+            if(const auto merged=known_prefill_tail_block_rows(n_-pos_,rows,ladder,merged_env,packet_env)) {
                 const auto r=static_cast<std::uint32_t>(merged);
                 return unit(r,blocks,tail_,false,pos_+r==n_,false,true,heads);
             }

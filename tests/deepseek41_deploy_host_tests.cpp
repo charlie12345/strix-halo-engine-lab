@@ -5,6 +5,7 @@
 #include "strix/dist/transport.hpp"
 #include "strix/engine_profile.hpp"
 #include "strix/pair/mode.hpp"
+#include "strix/serve/deployment.hpp"
 
 #include <algorithm>
 #include <array>
@@ -128,6 +129,31 @@ int main() try {
     decision = deepseek_pair_mode(m, node(192), &refused_plan);
     require(!decision.effective && decision.reason.find("deployment plan refused: fixture") != std::string::npos,
             "a refused plan refuses every mode");
+    {   // One worker-status binding for the legacy and the cohort route: equal launches publish equal identities
+        // (a strict --pair router admits either), the capacity is the route's own, the plan only with --deploy.
+        Args w;
+        strix::serve::DeploymentCallbacks legacy, cohort;
+        bind_worker_status(legacy, w, "id-1", [] { return strix::serve::ServeCapacity{4, 1, 4096, 2}; });
+        bind_worker_status(cohort, w, "id-1", [] { return strix::serve::fixed_slot_capacity(4, 3, 5, std::nullopt); });
+        require(legacy.execution_identity && cohort.execution_identity &&
+                legacy.execution_identity() == cohort.execution_identity(), "both routes publish the same identity");
+        const auto c = cohort.capacity_provider();
+        require(c.slots_total == 4 && c.slots_busy == 3 && c.queue_depth == 5 && !c.kv_bytes_free,
+                "cohort capacity: running lanes, queued requests, unknown KV is null");
+        require(legacy.capacity_provider().kv_bytes_free == 4096U, "legacy capacity keeps its pool credit");
+        require(!cohort.deployment_json && !cohort.deployment_id, "no --deploy: no plan published");
+        bool threw = false;
+        try { bind_worker_status(cohort, w, "", [] { return strix::serve::ServeCapacity{}; }); } catch (const std::invalid_argument&) { threw = true; }
+        require(threw, "an empty identity is refused (the router would refuse the worker)");
+        threw = false;
+        try { bind_worker_status(cohort, w, "id-1", {}); } catch (const std::invalid_argument&) { threw = true; }
+        require(threw, "a worker without capacity is refused");
+        w.deployment_plan = std::make_shared<const strix::deploy::Plan>();
+        strix::serve::DeploymentCallbacks planned;
+        bind_worker_status(planned, w, "id-1", [] { return strix::serve::ServeCapacity{}; });
+        require(planned.deployment_json && planned.deployment_id &&
+                planned.deployment_id() == w.deployment_plan->hash(), "--deploy publishes the agreed plan id");
+    }
     std::cout << "DS41 deployment host binding tests passed\n";
     return 0;
 } catch (const std::exception& e) { fake_memory(""); std::cerr << e.what() << '\n'; return 1; }

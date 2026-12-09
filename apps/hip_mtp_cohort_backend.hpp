@@ -18,6 +18,7 @@
 #include "strix/spec/mtp/hip_mtp_window_verifier.hpp"
 #include "strix/serve/cohort_budget_tail.hpp"
 #include "strix/serve/cohort_regimes.hpp"
+#include "strix/serve/round_class_price.hpp"
 #include "strix/known_window_cohort.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/profiles/qwen.hpp"
@@ -67,12 +68,15 @@ public:
     // max(cohort_priced_rows(), 2 * lanes) rows (one 16-row cohort step by default; STRIX_COHORT_ROWS=32 = the joint
     // cycle's budget) on owners of at most 8 rows (strix::cohort_draft_rows_by_live), planned in cohort steps like the
     // joint cycle (plan_pass). The decoder buys rows by price inside it.
-    [[nodiscard]] static std::vector<std::uint32_t> draft_rows_by_live(std::uint32_t lanes, bool wide_verify) {
-        auto rows = cohort_draft_rows_by_live(cohort_priced_budget(lanes), kOwnerRows, lanes);
+    // class_priced: the decoder prices each round's depth class before drafting (FAST / TURBO with
+    // serve::round_class_price_enabled): the budget is the joint rows (strix::cohort_priced_rows(bool)).
+    [[nodiscard]] static std::vector<std::uint32_t> draft_rows_by_live(std::uint32_t lanes, bool wide_verify,
+                                                                       bool class_priced = false) {
+        auto rows = cohort_draft_rows_by_live(cohort_round_budget(lanes, class_priced), kOwnerRows, lanes);
         if (!wide_verify) return rows;
         for (std::uint32_t live = kWideMinLanes; live <= lanes; ++live) {
             const auto width = std::min(live, kCohortOperatorMaxSessions);
-            rows[live - 1U] = cohort_draft_rows_for_width(cohort_priced_budget(width), kOwnerRows, width);
+            rows[live - 1U] = cohort_draft_rows_for_width(cohort_round_budget(width, class_priced), kOwnerRows, width);
         }
         return rows;
     }
@@ -81,6 +85,7 @@ public:
         bool wide_verify = false;
         bool incumbent_trial = false;
         bool speculation_floor = false;  // serve::CohortConfig::speculation_floor (qwen::profile::served_speculation_floor)
+        std::uint32_t fixed_depth_rows = 0U;  // serve::CohortConfig::fixed_depth_rows (qwen::profile::served_fixed_depth_rows)
         std::string_view mode = "off";
         serve::CohortRegimes regimes;
     };
@@ -93,6 +98,8 @@ public:
         out.wide_verify = !options.baseline && strix::envcfg::flag("STRIX_SERVE_WIDE_VERIFY", false);
         out.speculation_floor = ::strix::qwen::profile::served_speculation_floor(
             qwen4 && model_data::qwen4_35b_a3b::drafter::policy::served_speculation_floor, options.baseline, tier);
+        out.fixed_depth_rows = ::strix::qwen::profile::served_fixed_depth_rows(
+            qwen4 ? model_data::qwen4_35b_a3b::drafter::policy::fixed_depth_rows::hip : 0, options.baseline, tier);
         out.incumbent_trial = qwen4 && setting && std::string_view(setting) == "off";
         if (options.baseline || !qwen4 || tier == profile::Name::quality) return out;
         out.mode = setting ? setting : "auto";
@@ -108,7 +115,11 @@ public:
         config.context_draft = false;
         config.max_draft = drafts ? kOwnerRows - 1U : 0U;
         if (drafts)
-            config.max_draft_by_live = draft_rows_by_live(static_cast<std::uint32_t>(runner_.slots_capacity), wide_verify_);
+            config.max_draft_by_live = draft_rows_by_live(static_cast<std::uint32_t>(runner_.slots_capacity), wide_verify_,
+                                                          class_priced_ && serve::round_class_price_enabled());
+        // The round class price is a FAST / TURBO schedule: EXACT keeps the configured step budget and the drafted
+        // depth independent of measured round walls.
+        config.round_class_price = class_priced_;
         config.price_mixed_rows = lane_spec;
         config.prompt_slice = max_positions_;
         config.prompt_share = 0;
@@ -314,8 +325,11 @@ public:
     // keep: the route is not FAST / TURBO. Every tier now takes the owner-width step plan (cohort_plan_step_rows);
     // EXACT routes keep the configured cohort step (the former 16-row / per-member order) only with
     // STRIX_COHORT_EXACT_CONFIGURED_STEP=1 (strix::cohort_keep_configured_step).
+    // FAST / TURBO (keep false) also take the joint priced budget under the decoder's round class price; EXACT keeps
+    // the step budget. Call before cohort_config.
     void keep_configured_step(bool keep) noexcept {
         if (strix::cohort_keep_configured_step(!keep, strix::cohort_exact_configured_step_requested())) wide_rows_complete_ = true;
+        class_priced_ = !keep;
     }
 
     // Sampled requests (serve::CohortBackend::bind_sampler): the decoder's sampler becomes the slot's request sampler,
@@ -1082,6 +1096,7 @@ private:
     std::uint32_t max_positions_;
     bool wide_verify_;
     bool full_draft_round_;
+    bool class_priced_ = false;  // keep_configured_step(false): FAST / TURBO priced budget (draft_rows_by_live)
     bool native_cycle_ = false;  // set_native_cycle (serve_http_cohort: STRIX_SERVE_NATIVE_CYCLE, default on)
     serve::CohortRegimes regimes_;
     serve::CohortRegime regime_ = serve::CohortRegime::incumbent;

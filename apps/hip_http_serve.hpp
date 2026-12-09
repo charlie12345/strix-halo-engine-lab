@@ -517,8 +517,7 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
         config.capabilities = options.http_capabilities;
         config.capabilities_extra = [modes=session_modes_json(options), policy=cache_activation_json(options), &options](serve::Json& out) {
             out.set("profile", serve::parse_json(options.product_profile.json()));
-            if (options.mtp.history_copy!=lookup::HistoryCopyMode::off)
-                out.set("mtp_history_copy",mtp_history_copy_policy(options));
+            out.set("mtp_history_copy",mtp_history_copy_policy(options));
             out.set("kv", serve::parse_json(options.kv.json()));
             qwen_rotary_capabilities(out);
             out.set("cache_policy",policy);
@@ -720,6 +719,7 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     backend.set_phase_program(phase);
     auto cohort = backend.cohort_config(drafts, lane_spec);
     cohort.speculation_floor = drafts && verify.speculation_floor;  // the model's served floor (FAST/TURBO)
+    cohort.fixed_depth_rows = drafts ? verify.fixed_depth_rows : 0U;  // the model's fixed depth band (FAST/TURBO)
     cohort.forward_prompts = phase.enabled;
     serve::print_co_forward_receipt(stderr, "qwen-hip-mtp", phase, backend.forward_prompt_rows().phase_programs);
     // Whole prompts ready together run as the runner's prompt groups (prefill_group): the family's short limit is
@@ -889,8 +889,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
         prefix_batch_cert_capabilities(cert,options);
         cert.set("cache_policy",cache_activation_json(options));
         prefix_cache_capabilities(cert,options);
-        if (options.mtp.history_copy!=lookup::HistoryCopyMode::off)
-            cert.set("mtp_history_copy",mtp_history_copy_policy(options));
+        cert.set("mtp_history_copy",mtp_history_copy_policy(options));
         config.capabilities_extra = [modes=session_modes_json(options), cert=std::move(cert), profile=options.product_profile](serve::Json& out) {
             out.set("profile", serve::parse_json(profile.json()));
             qwen_rotary_capabilities(out);

@@ -144,6 +144,16 @@ require_width_identity = true
 [drafter.policy]
 served_speculation_floor = true
 
+# Fixed served depth band (serve::FixedServeDepth, CohortConfig::fixed_depth_rows), HIP FAST/TURBO: a batched round
+# whose fixed shape fits these rows offers every live lane its structural depth, with no price or floor (the engine
+# band keeps the acceptance trim). The HIP incumbent verify window computes every offered draft and pads a plain lane
+# to its R2 owner, so a priced-away draft is computed and discarded. Served a61 FAST prose 64 tok (cluster2, ids equal
+# at every C): C16 = 32 physical rows per round, 19.9 useful, 3.9 of 16 lanes keep a draft, 123.8 tok/s; C32 = 64
+# rows, 36.8 useful, 4.8 of 32, 116.4 tok/s (C8 161.8). Gain of the band: not yet measured (a62 leave-one-out).
+# STRIX_SERVE_FIXED_DEPTH=0 is the off switch (1 = every width). EXACT never.
+[drafter.policy.fixed_depth_rows]
+hip = 512
+
 # FAST gate v2 receipt for the explicit STRIX_QWEN_LEVER_CAPABILITY=fast column. Column: A8 routed gate/up +
 # grouped Q5_1 down and split-K HC decode (Mode::fast), FP16 eight-head prefill
 # attention, capability prompt FP16 program. Gate (tools/strix-gate/README.md "FAST gate v2", class rule): HIP gfx1151,
@@ -166,6 +176,15 @@ fast_v2_prompt = "gatev2-ud-q4kxl-l2048-r120-v1"
 # 32 cases / 3,840 rows, every class final), one free null seed: replay KL 0.00018, top-1 0.9951, dNLL -0.00030;
 # free KL 0.0113, top-1 0.960, dNLL +0.0017; route flips 1.11 x null.
 fast_v2_a8_envelope = "gatev2-q4k-a8env-l2048-r120-v1"
+# TURBO decode_iu4 (rotated IU4 decode copies, iu4r-h256-v1: H256 rotation + LDLQ on 7,678 calibration rows per site,
+# strix-lowbit-calib-pack). Gate v2 TURBO PASS on qwen4-35b-a3b-q4_k.gguf, HIP gfx1151, frozen k-gatev2 kit (heldout/v1,
+# L2048 + 120 forced rows, 32 cases / 3,840 rows, FAST column base): replay KL 0.0137, top-1 0.956, dNLL +0.0048; free
+# KL 0.0373, top-1 0.932; route flips 1.21 x null. FAST fails (free KL > 0.02 in every class). The TURBO column runs
+# decode_iu4 only with the pack beside the model file (MODEL.gguf.decode-iu4.lowbit-pack) whose content identity is
+# listed: the Q4_K pack, and the same coded entries bound to the TURBO preset file G5 (its 250 IU4 site tensors are
+# bitwise the Q4_K ones). Without a listed pack the column declines (load-time RTN copies fail the TURBO gate).
+turbo_decode_iu4 = "gatev2-iu4r-h256-ldlq-q4k-l2048-r120-v1"
+turbo_decode_iu4_packs = ["3672d19de0680ceefed2a73a78960e4732c31ca57f6de948f6bae2bf53faa8ad", "a224c459e13b831a3113cda3fb1efa6cd12645103e91de12c63a19a7b1b7c4d3"]
 
 # Presets: the native column remains the default. The explicit capability switch selects the gated column.
 [presets]

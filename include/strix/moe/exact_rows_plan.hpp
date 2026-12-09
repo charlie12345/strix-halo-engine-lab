@@ -16,6 +16,16 @@ inline constexpr std::uint32_t exact_plan_max_pairs = 1280U;  // 128 cohort rows
     return rows != 0U && top_k != 0U && experts != 0U && experts <= exact_plan_max_experts &&
         static_cast<std::uint64_t>(rows) * top_k <= exact_plan_max_pairs;
 }
+// Launch admission of the fused block (src/hip_moe_experts_launcher.hip exact_rows_plan). Narrow windows (at most 8 listed
+// and 8 summary rows): `fused` (STRIX_MOE_EXACT_PLAN_FUSED, default on). Wide cohort unions additionally need `fused_wide`
+// (STRIX_MOE_EXACT_PLAN_FUSED_WIDE, default off): with the fused block the served EXACT C8 cohort (16-row verify windows)
+// accepted almost no drafts (63 vs 38 verify steps for the same ids, -23.5 % tok/s) and no receipt shows a gain of the
+// fused block on any route, so the cohort keeps the dispatch sequence until a device byte fixture of the wide plan passes.
+[[nodiscard]] constexpr bool exact_plan_fused_admitted(std::uint32_t rows, std::uint32_t top_k, std::uint32_t experts,
+    std::uint32_t summary_rows, bool wide, bool fused, bool fused_wide) noexcept {
+    if (!fused || !exact_plan_admitted(rows, top_k, experts)) return false;
+    return wide ? fused_wide : rows <= 8U && summary_rows <= 8U;
+}
 
 // One touched expert's contribution to the union Summary (exact_rows_summary_kernel's loop body): n assignments of
 // `unique` distinct rows, batches of at most cap = min(rows, 8) assignments. Wide unions (more than 8 rows) count

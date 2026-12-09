@@ -217,6 +217,10 @@ eight-query-head group and the prefill master switch clear. The effective
 configuration names the selected operator and its numerical identity.
 `STRIX_PREFILL_QSA_EIGHT_HEADS=0` restores the ordinary attention kernel.
 FAST keeps explicit opt-in with `=1` pending held-out qualification.
+`STRIX_QSA_EIGHT_HEADS_INT8=1` (default off) also admits Int8 KV rows
+(`kv-int8-tok-v1`) to the same eight-head attend body through its Int8
+loaders; without it an eight-head batch over Int8 KV keeps the ordinary
+attention kernel. It is an unqualified candidate pending gate v2.
 
 Two QSA schedules are available as explicit FAST and TURBO candidates on HIP.
 `STRIX_PREFILL_INDEX_SCORE_WMMA=2` with `STRIX_QSA_POOL_PACKED=1` can score

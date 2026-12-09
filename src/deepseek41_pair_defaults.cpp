@@ -583,6 +583,42 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_
         if (two_ranks && !has(user, "--no-tp-attention")) def.emplace_back("--tp-attention");
         if (!has(user, "--engram-mapped")) def.emplace_back("--engram-direct");
     }
+    // One DSpark asset discovery for every entry point that drafts (the server; the batch tool's --mode spec): the first
+    // *DRAFTER_SUFFIX next to the model, else in the first pack root, and the pruned vocabulary from the packs.
+    const auto drafter_suffix = std::string(strix::model_data::deepseek_v4_1_flash::drafter::file_suffix);
+    const auto find_draft = [&] {
+        std::string draft;
+        for (const auto& root : std::vector<std::string>{parent_dir(model), roots.empty() ? std::string() : roots.front()}) {
+            if (root.empty() || !draft.empty()) continue;
+            auto names = probe.list(root);
+            std::sort(names.begin(), names.end());
+            for (const auto& n : names)
+                if (n.ends_with(drafter_suffix)) {
+                    draft = root + "/" + n;
+                    break;
+                }
+        }
+        return draft;
+    };
+    const auto find_draft_vocab = [&] {
+        const auto vocab = find("vocab", true);
+        return !vocab.empty() && probe.file(vocab + "/core48k.bin") && probe.file(vocab + "/core32k.bin") ? vocab : std::string();
+    };
+    if (app == App::batch && last_value(user, "--mode") == "spec" && !has(user, "--draft") && !model.empty()) {
+        if (::strix::envcfg::parse_flag(env("STRIX_DS41_SPEC_ARBITER"), false)) {  // the batch tool's own reading
+            // copy windows only (the arbiter's own mode): no drafter is added
+        } else if (strix::session::speculation_environment_off(env(strix::session::speculation_environment))) {
+            notice("batch DSpark off (STRIX_MTP=0)");
+        } else if (const auto draft = find_draft(); draft.empty()) {
+            notice("batch DSpark off (no *" + drafter_suffix + " next to the model)");
+        } else {
+            def.insert(def.end(), {"--draft", draft});
+            if (!has(user, "--vocab")) {
+                if (const auto vocab = find_draft_vocab(); !vocab.empty()) def.insert(def.end(), {"--vocab", "auto:" + vocab});
+                else notice("batch DSpark vocabulary full (no vocab/core48k.bin + core32k.bin in the packs)");
+            }
+        }
+    }
     if (app == App::serve) {
         def.insert(def.end(), {"--peer-timeout", "120", "--prefill-path", "device", "--slots", "8", "--prefill-rows", "auto"});
         if (automatic_cohort)
@@ -606,26 +642,13 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_
         }()) {
             notice("serve DSpark off (--prefix-session-snapshots is not exact with --dspark)");
         } else {
-            std::string draft;
-            for (const auto& root : std::vector<std::string>{parent_dir(model), roots.empty() ? std::string() : roots.front()}) {
-                if (root.empty() || !draft.empty()) continue;
-                auto names = probe.list(root);
-                std::sort(names.begin(), names.end());
-                for (const auto& n : names)
-                    if (n.ends_with(strix::model_data::deepseek_v4_1_flash::drafter::file_suffix)) {
-                        draft = root + "/" + n;
-                        break;
-                    }
-            }
+            const auto draft = find_draft();
             if (draft.empty()) {
-                notice("serve DSpark off (no *" + std::string(strix::model_data::deepseek_v4_1_flash::drafter::file_suffix) +
-                       " next to the model)");
+                notice("serve DSpark off (no *" + drafter_suffix + " next to the model)");
             } else {
                 def.insert(def.end(), {"--dspark", draft});
-                const auto vocab = find("vocab", true);
                 if (!has(user, "--dspark-vocab")) {
-                    if (!vocab.empty() && probe.file(vocab + "/core48k.bin") && probe.file(vocab + "/core32k.bin"))
-                        def.insert(def.end(), {"--dspark-vocab", "auto:" + vocab});
+                    if (const auto vocab = find_draft_vocab(); !vocab.empty()) def.insert(def.end(), {"--dspark-vocab", "auto:" + vocab});
                     else notice("serve DSpark vocabulary full (no vocab/core48k.bin + core32k.bin in the packs)");
                 }
             }

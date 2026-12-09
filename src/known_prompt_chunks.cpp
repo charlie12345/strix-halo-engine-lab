@@ -95,6 +95,9 @@ bool KnownPromptChunkCursor::advance() {
     static const bool merged_raw=[]{const char* v=::strix::qpf2k::raw("STRIX_QPF2K_SCHED");return v&&(std::strtoul(v,nullptr,0)&4UL)!=0UL;}();
     const bool defaults_off=qpf2k::suppressed(qpf2k::Item::sched,windows_.gsq_model());
     const bool balanced_env=balanced_raw&&!defaults_off,merged_env=merged_raw&&!defaults_off;
+    // Prompt packet (READY prefill option, admitted per request): every remaining ladder unit in that one partial block
+    // (bit-changing; see known_prefill_limits.hpp).
+    const bool packet_env=request_.prompt_packet&&!defaults_off;
     // Per prompt (decided at its first unit): only where the balanced plan is bitwise equal to the ladder.
     if(balanced_<0) {
         std::vector<std::uint32_t> ladder=request_.ladder_tail_rows;
@@ -113,10 +116,12 @@ bool KnownPromptChunkCursor::advance() {
         window=true;tail=false;backend=&windows_;block=static_cast<std::uint32_t>(size);partial=block!=request_.logical_rows;
     }
     // Bit 4 (not balanced): merge the ladder's leading multiple-of-128 tail units into one partial block of the T owner.
-    if(!window&&merged_env&&balanced_==0&&partial_blocks) {
+    if(!window&&(merged_env||packet_env)&&balanced_==0&&partial_blocks) {
         std::vector<std::uint32_t> ladder=request_.ladder_tail_rows;
         if(ladder.empty()) for(auto* t:tails_) ladder.push_back(t->logical_rows());
-        if(const auto merged=known_prefill_merged_tail_rows(remaining,request_.logical_rows,ladder)) {
+        if(const auto merged=known_prefill_tail_block_rows(remaining,request_.logical_rows,ladder,merged_env,packet_env)) {
+            if(packet_env && !planning_only_ && merged!=known_prefill_merged_tail_rows(remaining,request_.logical_rows,ladder))
+                std::fprintf(stderr,"qpf2k sched packet %llu of %zu remaining rows on the T%u owner\n",static_cast<unsigned long long>(merged),remaining,static_cast<unsigned>(request_.logical_rows));
             window=true;tail=false;backend=&windows_;block=static_cast<std::uint32_t>(merged);partial=true;merged_unit=true;
         }
     }

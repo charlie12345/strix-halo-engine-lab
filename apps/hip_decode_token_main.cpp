@@ -1200,7 +1200,11 @@ static strix::decode_cli::CacheFamilyIdentity resolved_cache_family(
         const char* value=strix::qpf2k::raw(name); return value?static_cast<std::uint64_t>(std::strtoull(value,nullptr,0)):fallback;
     };
     auto& c=cache_family.scheduler;
-    c.schedule=strix::qpf2k::effective_sched(number("STRIX_QPF2K_SCHED",0),sched_defers); c.pipe=number("STRIX_PREFILL_PIPE",0);
+    c.schedule=strix::qpf2k::effective_sched(number("STRIX_QPF2K_SCHED",0),sched_defers);
+    // Bit 256 in the cache scheduler identity is the admitted prompt packet (the raw bit is an alias).
+    c.schedule=strix::prompt_packet_admitted(strix::decode_cli::numerical_profile_pair(options).fast_components)?
+        c.schedule|strix::known_prefill_sched_packet_bit:c.schedule&~strix::known_prefill_sched_packet_bit;
+    c.pipe=number("STRIX_PREFILL_PIPE",0);
     c.groups=strix::decode_cli::MtpBatchRunner::prompt_batching(); c.group_rows=strix::decode_cli::MtpBatchRunner::prompt_group_rows(); c.group_owner=(number("STRIX_PROMPT_BATCH_ROWS",0)>options.known_prefix_prefill_rows);
     c.cohort=strix::decode_cli::MtpBatchRunner::prompt_window_cohort(); c.small=number("STRIX_BATCH_PROMPT_SMALL",0)!=0;
     c.windows=number("STRIX_PROMPT_WINDOW",1)!=0;
@@ -4828,6 +4832,7 @@ static int run_decode_entry(
             tiled.numerical_plan.prefill_profile=strix::numerical_profile_identity(plan_profiles.prefill);
             tiled.numerical_plan.decode_profile=strix::numerical_profile_identity(plan_profiles.decode);
             tiled.numerical_plan.profile_pair=strix::numerical_profile_pair_identity(plan_profiles);
+            tiled.numerical_plan.prompt_packet=strix::prompt_packet_admitted(plan_profiles.fast_components);
             // Split prefill profile: the block backends above hand the session to the prefill execution.
             tiled.prefill_execution_identity = compiled_prefill ? compiled_prefill->execution_identity : 0U;
             tiled.cache = prefix_state ? prefix_state.get() : rtx_state_session.get();
@@ -5164,6 +5169,7 @@ static int run_decode_entry(
             tiled.numerical_plan.prefill_profile=strix::numerical_profile_identity(plan_profiles.prefill);
             tiled.numerical_plan.decode_profile=strix::numerical_profile_identity(plan_profiles.decode);
             tiled.numerical_plan.profile_pair=strix::numerical_profile_pair_identity(plan_profiles);
+            tiled.numerical_plan.prompt_packet=strix::prompt_packet_admitted(plan_profiles.fast_components);
             tiled.prefill_execution_identity = compiled_prefill ? compiled_prefill->execution_identity : 0U;
             tiled.cache = stack.cache.get();
             tiled.cache_tails = prefix_store && prefix_cache_unit(options) < options.known_prefix_prefill_rows;
@@ -6385,9 +6391,11 @@ static int run_decode_entry(
             std::cerr << "sampling-v1: serial target rows\n";
         }
 
-        std::unique_ptr<RequestedLogprobBackend> requested_logprobs;
+        // Shared so the all-rows sinks of the known-prompt backends (outer scope, destroyed later) hold it
+        // weakly: a backend destructor must not drain a spool owner that is already gone (its future joined).
+        std::shared_ptr<RequestedLogprobBackend> requested_logprobs;
         if (!options.logprob_token_ids.empty() || options.teacher_forced_score)
-            requested_logprobs = std::make_unique<RequestedLogprobBackend>(backend, options.logprob_token_ids,
+            requested_logprobs = std::make_shared<RequestedLogprobBackend>(backend, options.logprob_token_ids,
                 model.vocab_size, options.context_tokens, session, original_work_device,
                 options.teacher_forced_score ? std::span<const std::uint32_t>{options.tokens} : std::span<const std::uint32_t>{},
                 options.teacher_logits_path, model.effective_max_positions(), options.teacher_logits_rows);
@@ -6429,10 +6437,15 @@ static int run_decode_entry(
                 if (!known_prefill_plan || !known_prefix_backend || !requested_logprobs ||
                     known_prefill_plan->output_policy != strix::KnownWindowOutputPolicy::all_rows)
                     throw std::logic_error("teacher-forced score reached a known-prefix route other than the tiled all-rows prefill");
-                const auto attach_sink = [target = requested_logprobs.get()](strix::HipKnownPromptBackend& owner) {
-                    owner.set_all_rows_sink([target](std::span<const std::uint32_t> tokens, std::uint64_t position,
-                        std::span<const float> logits) { target->record_block(tokens, position, logits); },
-                        [target] { target->drain_block_spool(); });
+                const auto attach_sink = [weak = std::weak_ptr<RequestedLogprobBackend>(requested_logprobs)](
+                    strix::HipKnownPromptBackend& owner) {
+                    owner.set_all_rows_sink([weak](std::span<const std::uint32_t> tokens, std::uint64_t position,
+                        std::span<const float> logits) {
+                            const auto target = weak.lock();
+                            if (!target) throw std::logic_error("teacher-forced block after its score owner ended");
+                            target->record_block(tokens, position, logits);
+                        },
+                        [weak] { if (const auto target = weak.lock()) target->drain_block_spool(); });
                 };
                 attach_sink(*known_prefix_backend);
                 if (options.teacher_prompt_route)
@@ -6664,6 +6677,7 @@ static int run_decode_entry(
             emulate_req.schedule_extensions = true;
             emulate_req.schedule_defer = false;  // a deferred block would complete across a stage switch
             emulate_req.ladder_tail_rows = options.known_prefix_ladder_tail_rows;
+            emulate_req.prompt_packet = strix::prompt_packet_admitted(strix::decode_cli::numerical_profile_pair(options).fast_components);
             strix::KnownPromptChunkCursor emulate_chunks(emulate_req, *known_prefix_backend, backend);
             for (auto& tail : known_tail_backends)  // only owners smaller than the emulated tile
                 if (tail->logical_rows() < emulate_req.logical_rows) emulate_chunks.set_tail_backend(*tail);
@@ -6815,6 +6829,7 @@ static int run_decode_entry(
                 r.schedule_extensions = true;
                 r.schedule_defer = strix::qpf2k::cli_sched_defers(false);
                 r.ladder_tail_rows = options.known_prefix_ladder_tail_rows;
+                r.prompt_packet = strix::prompt_packet_admitted(strix::decode_cli::numerical_profile_pair(options).fast_components);
                 return r;
             }();
             const auto pair_plan = [&] {
@@ -7093,6 +7108,7 @@ static int run_decode_entry(
             // A prefix-state cache with a defaulted schedule drops bit 2 (deferred blocks are no save/resume points).
             paired.schedule_defer = strix::qpf2k::cli_sched_defers(static_cast<bool>(prefix_state));
             paired.ladder_tail_rows = options.known_prefix_ladder_tail_rows;
+            paired.prompt_packet = strix::prompt_packet_admitted(strix::decode_cli::numerical_profile_pair(options).fast_components);
             paired.emission_hook = request.emission_hook;
             strix::KnownPromptChunkCursor chunks(paired, *known_prefix_backend,
                 options.teacher_forced_score ? *generation_backend : static_cast<strix::SerialGreedyStepBackend&>(backend));
@@ -7113,6 +7129,10 @@ static int run_decode_entry(
                 const char* sched=::strix::qpf2k::raw("STRIX_QPF2K_SCHED");
                 plan.schedule=static_cast<std::uint32_t>(strix::qpf2k::effective_sched(
                     sched?std::strtoul(sched,nullptr,0):0UL,paired.schedule_defer));
+                // Bit 256 is the cursor's admitted prompt packet, never the raw alias bit.
+                plan.prompt_packet=paired.prompt_packet;
+                plan.schedule=paired.prompt_packet?plan.schedule|static_cast<std::uint32_t>(strix::known_prefill_sched_packet_bit):
+                    plan.schedule&~static_cast<std::uint32_t>(strix::known_prefill_sched_packet_bit);
                 plan.suppressed=strix::qpf2k::suppressed(strix::qpf2k::Item::sched,known_prefix_backend->gsq_model());
                 const auto policy=[](strix::KnownWindowOutputPolicy p) {
                     return p==strix::KnownWindowOutputPolicy::state_only?strix::decode_cli::QwenPlanOutput::state_only:

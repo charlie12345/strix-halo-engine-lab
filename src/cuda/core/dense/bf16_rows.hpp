@@ -240,6 +240,9 @@ inline cudaError_t enqueue_bf16_dense_rows(const float* input, unsigned input_wi
         }
     }
     cudaError_t status = cudaSuccess;
+    // The short and wide MMA rows kernels split the operand into the arithmetic's planes; a finite BF16-exact operand has one
+    // (its lower planes are zero, so the skipped MMAs only add zero: bitwise in tests/inkling2/mini_dense_cuda.cu).
+    const DenseArith short_arithmetic = arithmetic == DenseArith::mma3 && terms == 1 ? DenseArith::mma1 : arithmetic;
     if (wide && !context && rows > kMaxShortRows && rows <= kMaxDecodeRows &&
         arithmetic == DenseArith::mma3 && short_count == projections.size()) {
         std::array<DenseWeight, kMaxBf16RowProjections> tile_weights{}, rest_weights{};
@@ -256,14 +259,14 @@ inline cudaError_t enqueue_bf16_dense_rows(const float* input, unsigned input_wi
         }
         if (rest == 0)
             return dense_bf16_mma3_rows_wide(short_weights.data(), short_outputs.data(), static_cast<int>(short_count),
-                                             input, rows, round_bf16, stream);
+                                             input, rows, round_bf16, stream, Bf16WideRowsReuse::standard, terms);
         // A member that is not a whole tile (an attention sink of 24 outputs) keeps the call the short chunks give
         // it: dense_rows_multi splits a mixed group into its tile and non-tile members (order kept) with the same
         // arguments, and the wide kernel is bitwise the short tile chunks. A rounded group is all tiles
         // (valid_bf16_dense_row_group), so it never reaches here.
         if (tile_count != 0) {
             status = dense_bf16_mma3_rows_wide(tile_weights.data(), tile_outputs.data(), static_cast<int>(tile_count),
-                                               input, rows, false, stream);
+                                               input, rows, false, stream, Bf16WideRowsReuse::standard, terms);
             if (status != cudaSuccess) return status;
             short_weights = rest_weights;
             short_outputs = rest_outputs;
@@ -272,7 +275,7 @@ inline cudaError_t enqueue_bf16_dense_rows(const float* input, unsigned input_wi
     }
     // One row of one rounded narrow projection: the output split of the incumbent rounded MMA3 rows kernel (bitwise
     // against it: tests/cuda_core/mixlat_cuda_fixture.cu). Its 16-byte weight and input loads keep the incumbent on
-    // any other alignment. The operand class does not reach this path: the rows kernel always splits three terms.
+    // any other alignment. The operand class does not reach this path: the rounded r1 kernel splits three terms.
     if (short_count != 0 && bf16_narrow_selected(rows, short_count, round_bf16, input_width, short_weights[0].out) &&
         aligned(short_weights[0].data) && aligned(input)) {
         status = dense_bf16_mma3_r1_output_split(short_weights[0], short_outputs[0], input, stream);
@@ -287,7 +290,7 @@ inline cudaError_t enqueue_bf16_dense_rows(const float* input, unsigned input_wi
             return dense_bf16_mma3_rows_round(short_weights.data(), outputs.data(), static_cast<int>(short_count),
                                               input + std::size_t{first} * input_width, count, stream);
         return dense_rows_multi(short_weights.data(), outputs.data(), static_cast<int>(short_count),
-                                input + std::size_t{first} * input_width, count, nullptr, stream, arithmetic);
+                                input + std::size_t{first} * input_width, count, nullptr, stream, short_arithmetic);
     });
     if (status == cudaSuccess && planes_report) *planes_report = split_planes;
     return status;

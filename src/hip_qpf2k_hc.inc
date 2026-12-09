@@ -673,13 +673,13 @@ unsigned qpf2k_hc_proj_tile() {
 // original feature order. The leaf tree (r[l] += r[l + stride], stride 128 .. 1) pairs lanes t, t + 16 / 8 / 4 / 2 / 1
 // at the same slot, then slots j, j + 4 / 2 / 1 inside lane 0. Inverse and normalized values as the norm kernel.
 // Inject: stored = bf16(fma(hidden, gate, hyper)) (the inject kernel's v_fmac); the norm reads the stored value.
-// Combine: hidden = bf16(shared + routed) (the combine kernel's value), stored to the combined row by wave 0.
+// Combine: hidden = bf16(shared + routed) (the combine kernel's value). Wave 0 stores it when the row is published.
 struct Qpf2kInjectNormRows {
     const std::uint16_t* hyper; std::uint64_t hyper_stride;
     const std::uint16_t* hidden; std::uint64_t hidden_stride;   // inject hidden row, or the combine's shared input
     const std::uint16_t* routed; std::uint64_t routed_stride;   // combine only
     const float* gates; std::uint64_t gates_stride;
-    std::uint16_t* combined; std::uint64_t combined_stride;     // combine only
+    std::uint16_t* combined; std::uint64_t combined_stride;     // null when the combined row stays in the epilogue
     std::uint16_t* streams; std::uint64_t streams_stride;       // inject output = HC input
     float* normalized; std::uint64_t normalized_stride;
     float* recompute_inverse = nullptr; // [row][4], written by the existing norm reduction

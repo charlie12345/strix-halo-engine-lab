@@ -20,6 +20,12 @@ inline bool qsa_fast_int8_enabled() noexcept {
     static const bool on = strix::envcfg::flag("STRIX_QSA_FAST_INT8", false);
     return on;
 }
+// STRIX_QSA_EIGHT_HEADS_INT8=1 (opt-in, FAST lever pending gate v2): the eight-head fused prefill attend (TR 4, G 2) also
+// reads kv-int8-tok-v1; off, an eight-head model with Int8 KV declines the fused route as before.
+inline bool qsa_eight_heads_int8_enabled() noexcept {
+    static const bool on = strix::envcfg::flag("STRIX_QSA_EIGHT_HEADS_INT8", false);
+    return on;
+}
 // STRIX_QSA_TAIL_INT8=1 (opt-in): the fused QSA window tail also with kv-int8-tok-v1.
 inline bool qsa_tail_int8_enabled() noexcept {
     static const bool on = strix::envcfg::flag("STRIX_QSA_TAIL_INT8", false);

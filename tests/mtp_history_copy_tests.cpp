@@ -19,17 +19,49 @@ void require(bool condition, const char* message) {
 
 HistoryCopyProposal host_proposal(const HistoryCopyRing& history, std::uint32_t pending, std::uint32_t room,
     std::span<const std::uint32_t> stops = {}) {
-    const HistoryCopyQuery query{history, pending};
-    auto newest = query.sources();
-    while (newest && !query.matches(newest - 1U)) --newest;
-    HistoryCopyProposal proposal;
-    if (!newest) return proposal;
-    room = std::min(max_draft, room);
-    for (std::uint32_t source = 0; source < newest && room; ++source)
-        if (query.matches(source)) room = query.agrees(source, newest - 1U, room);
-    query.copy(newest - 1U, room, proposal);
+    auto proposal = propose_history_copy(history, pending, room);
     proposal.stop_at(stops);
     return proposal;
+}
+
+// The probe rule in the form of the former one-block device pass: newest = the largest matching source over every
+// source, rows = the minimum over every matching source of its agreement with the newest (at most room, max_draft).
+HistoryCopyProposal reduction_proposal(const HistoryCopyRing& history, std::uint32_t pending, std::uint32_t room) {
+    const HistoryCopyQuery query{history, pending};
+    HistoryCopyProposal proposal;
+    std::uint32_t newest = 0;
+    for (std::uint32_t source = 0; source < query.sources(); ++source)
+        if (query.matches(source)) newest = std::max(newest, source + 1U);
+    if (!newest) return proposal;
+    auto rows = std::min(room, max_draft);
+    for (std::uint32_t source = 0; source < query.sources(); ++source)
+        if (query.matches(source)) rows = std::min(rows, query.agrees(source, newest - 1U, std::min(room, max_draft)));
+    query.copy(newest - 1U, rows, proposal);
+    return proposal;
+}
+
+// The shared host probe equals the reduction over small-alphabet histories (many anchors, partial consensus) and
+// wrapped rings, for every room 0..9.
+void check_host_equals_reduction() {
+    std::mt19937 random(7U);
+    std::uint64_t hits = 0, partial = 0;
+    for (std::uint32_t trial = 0; trial < 400U; ++trial) {
+        HistoryCopyRing history;
+        const auto length = 16U + static_cast<std::uint32_t>(random() % (trial % 4U == 0U ? 2600U : 300U));
+        const auto alphabet = 2U + trial % 3U;
+        for (std::uint32_t i = 0; i < length; ++i) history.append(static_cast<std::uint32_t>(random() % alphabet));
+        const auto pending = static_cast<std::uint32_t>(random() % alphabet);
+        for (std::uint32_t room = 0; room < 10U; ++room) {
+            const auto host = propose_history_copy(history, pending, room);
+            const auto reduced = reduction_proposal(history, pending, room);
+            require(host.count == reduced.count &&
+                std::ranges::equal(std::span(host.tokens).first(host.count), std::span(reduced.tokens).first(reduced.count)),
+                "host probe equals the reduction rule");
+            hits += host.count != 0U;
+            partial += host.count != 0U && host.count < std::min(room, max_draft);
+        }
+    }
+    require(hits && partial, "the corpus exercises hits and partial consensus");
 }
 
 void check(std::span<const std::uint32_t> prompt, std::uint32_t pending, std::uint32_t room,
@@ -149,9 +181,12 @@ void check_seed(std::uint32_t seed) {
 void check_admission_and_cancel() {
     using Mode = HistoryCopyMode;
     using Admission = HistoryCopyAdmission;
-    require(parse_history_copy_mode("") == Mode::off && parse_history_copy_mode("gpu") == Mode::gpu, "mode parser");
-    require(resolve_history_copy(Mode::off, true, true) == Admission::off, "default off");
-    require(resolve_history_copy(Mode::gpu, false, true) == Admission::tier, "EXACT excluded");
+    require(parse_history_copy_mode("") == Mode::off && parse_history_copy_mode("off") == Mode::off &&
+        parse_history_copy_mode("gpu") == Mode::gpu, "mode parser");
+    require(history_copy_default == Mode::off, "greedy lookup draft defaults off (opt-in STRIX_MTP_HISTORY_COPY=gpu)");
+    require(resolve_history_copy(Mode::off, true, true) == Admission::off, "explicit off");
+    require(resolve_history_copy(Mode::gpu, true, true) == Admission::gpu, "explicit gpu admitted on an eligible route");
+    require(resolve_history_copy(Mode::gpu, false, true) == Admission::tier, "a declining tier (EXACT, QUALITY)");
     require(resolve_history_copy(Mode::gpu, true, false) == Admission::route, "prefix window required");
     require(resolve_history_copy(Mode::gpu, true, true, false) == Admission::selection, "greedy only");
     require(resolve_history_copy(Mode::gpu, true, true, true, false) == Admission::controller, "ordinary controller only");
@@ -177,6 +212,7 @@ void check_admission_and_cancel() {
 
 int main() try {
     check_lookup();
+    check_host_equals_reduction();
     check_admission_and_cancel();
     for (const auto seed : {1U, 17U, 42U, 99U}) check_seed(seed);
     return 0;

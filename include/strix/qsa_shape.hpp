@@ -80,6 +80,13 @@ inline constexpr std::uint32_t kPoolEntryBytes = kIndexKvHeads * kIndexHeadDim *
     return head_dim == kHeadDim && kv_heads && heads % kv_heads == 0U && heads / kv_heads == 8U;
 }
 
+// The eight-head tile (TR 4, G 2) over kv-int8-tok-v1 rows is the same attend_kernel body with its Int8 loaders (it is
+// not a second kernel). It is a FAST lever of its own (STRIX_QSA_EIGHT_HEADS_INT8, default off) until gate v2 passes
+// for the combination: FP16 KV is admitted as before, Int8 KV only with the lever.
+[[nodiscard]] constexpr bool prefill_eight_heads_kv_admitted(bool int8_kv, bool int8_lever) noexcept {
+    return !int8_kv || int8_lever;
+}
+
 // Specialised decode / prefill forms (grouped heads, hierarchy, ratio-four scratch): the budget and ratio they fix.
 [[nodiscard]] constexpr bool selection_compiled(std::uint64_t budget, std::uint64_t compress_ratio) {
     return budget == kBudget && compress_ratio == kCompressRatio;

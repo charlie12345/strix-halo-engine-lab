@@ -3,12 +3,16 @@
 #include "strix/serve/serial_session_owner.hpp"
 #include "strix/ernie/inventory.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/model_content_hash.hpp"
+#include "strix/serve/deployment.hpp"
 #include "strix/session/kv_form_matrix.hpp"
 
 #include <algorithm>
 #include <charconv>
+#include <filesystem>
 #include <iostream>
 #include <cstdio>
+#include <span>
 #include <stdexcept>
 #include <utility>
 
@@ -32,6 +36,24 @@ const Prepared& prepared(const sv::ServiceSelection& selection) {
     return *p;
 }
 
+// Replica router admission (serve::bind_worker_execution_identity): the checkpoint content (persistent digest cache, a
+// warm start reads metadata only), the resolved profile and every value of this route that changes tokens.
+void bind_router_identity(sv::ApiConfig& config, const Options& options) {
+    if (std::error_code missing; options.pair.model.empty() || !std::filesystem::exists(options.pair.model, missing)) return;
+    auto values = sv::Json::object();
+    values.set("product_profile", sv::parse_json(pair::profile_json(options.pair)));
+    values.set("kv", sv::parse_json(options.kv.json()));
+    values.set("world", sv::Json(std::uint64_t{options.world}));
+    values.set("pair_decode_batch", sv::Json(options.pair_decode_batch));
+    values.set("pair_decode_shape", sv::Json(options.pair_decode_shape));
+    values.set("lane_speculation", sv::Json(options.lane_speculation));
+    const auto text = values.dump();
+    sv::bind_worker_execution_identity(config.deployment, "ernie",
+        model_content_identity_hex(pack_content_identity(options.pair.model)),
+        profile::name(options.pair.product.profile),
+        "cfg=" + model_content_identity_hex(sha256_bytes_fast(std::as_bytes(std::span(text)))));
+}
+
 // A follower never generates: its queue owner exists only because the shell's runtime needs one.
 class FollowerEngine final : public sv::GenerationEngine {
 public:
@@ -50,6 +72,7 @@ class LeaderService final : public sv::SessionService {
         bind_api(config, options, assets.tokenizer);
         session.configure_api(config);
         config.sessions_enabled = static_cast<bool>(assets.turn);
+        bind_router_identity(config, options);
         return config;
     }
 public:

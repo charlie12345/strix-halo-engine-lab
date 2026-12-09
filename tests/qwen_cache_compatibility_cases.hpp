@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <vector>
 #include <string>
+#include <string_view>
 
 inline std::string without_cache_policy(std::string text) {
         if(const auto start=text.find("\"cache_policy\":");start!=std::string::npos) {
@@ -108,6 +109,20 @@ inline std::string without_added_long_context_items(std::string text) {
     return text;
 }
 
+// The greedy lookup draft record ("mtp_history_copy", default on) is an additive report; strip it so every incumbent
+// field is still compared.
+inline std::string without_mtp_history_copy(std::string text) {
+    const std::string_view key="\"mtp_history_copy\":{";
+    if(const auto start=text.find(key);start!=std::string::npos) {
+        auto end=text.find('}',start+key.size());
+        if(end==std::string::npos) return text;
+        ++end;
+        if(end<text.size() && text[end]==',') ++end;
+        text.erase(start,end-start);
+    }
+    return text;
+}
+
 // Public-main resolver output fingerprints. Generation uses the same fixture
 // against the preserved source; expected values are in the adjacent table.
 inline std::vector<std::pair<std::string,std::string>> cache_compatibility_records(const strix::ModelContract& model) {
@@ -122,7 +137,8 @@ inline std::vector<std::pair<std::string,std::string>> cache_compatibility_recor
         auto text=effective_config_json(config);
         // New report is additive; compare every incumbent field, including its
         // original representation/reason, rather than a handpicked subset.
-        text=without_added_long_context_items(without_added_prefill_reports(without_prefix_reuse_policy(without_cache_policy(std::move(text)))));
+        text=without_mtp_history_copy(without_added_long_context_items(without_added_prefill_reports(
+            without_prefix_reuse_policy(without_cache_policy(std::move(text))))));
         text+=';'+std::to_string(o.prefix_batch_cert)+';'+std::to_string(o.session_management_requested);
         text+=';'+std::to_string(ordinary_http_batch_slots(o))+';'+std::to_string(o.prefix_cache_every);
         text+=';'+std::to_string(o.prefix_cache_disk_bytes)+';'+o.prefix_cache_dir;

@@ -426,12 +426,14 @@ int main() {
                 };
                 bool refused = false;
                 try { (void)p::resolve(tier, unpended); } catch (const std::invalid_argument&) { refused = true; }
-                expect(refused, "explicit IU4 is refused without pending admission");
+                // TURBO is qualified with the calibrated pack (gate v2 TURBO PASS); FAST stays a candidate.
+                expect(refused == (tier == p::Name::fast), "explicit IU4 needs pending admission in FAST only");
             }
             const auto off = run(tier, nullptr);
             const auto explicit_off = run(tier, "0");
             const auto on = run(tier, "1");
-            // Opt-in in every tier (gate v2 FAIL in FAST and in TURBO windows): unset == =0, the incumbent.
+            // Unset == =0 in both tiers here: FAST is opt-in, and the TURBO cell runs only with a ladder timing receipt
+            // (none is registered) and its pack beside the model.
             constexpr bool tier_default = false;
             expect(!explicit_off.options.turbo.active() && off.options.qwen_decode_iu4 == tier_default &&
                    off.options.turbo.active() == tier_default &&

@@ -20,7 +20,12 @@ inline constexpr std::string_view history_copy_identity = "mtp-history-copy-gpu-
 inline constexpr std::uint32_t history_copy_capacity = 2048U;
 inline constexpr std::uint32_t history_copy_anchor = 8U;
 
+// `gpu` names the history-copy drafter (the switch value predates its host evaluation, see propose_history_copy).
 enum class HistoryCopyMode { off, gpu };
+
+// Greedy lookup draft is opt-in (STRIX_MTP_HISTORY_COPY=gpu): it only proposes candidates and the target decides every
+// emitted token, but no receipt yet shows it winning on a model; a measured win makes it that model's default.
+inline constexpr HistoryCopyMode history_copy_default = HistoryCopyMode::off;
 
 inline HistoryCopyMode parse_history_copy_mode(std::string_view value) {
     if (value.empty() || value == "off") return HistoryCopyMode::off;
@@ -30,10 +35,12 @@ inline HistoryCopyMode parse_history_copy_mode(std::string_view value) {
 
 enum class HistoryCopyAdmission { off, tier, route, selection, controller, gpu };
 
-inline constexpr HistoryCopyAdmission resolve_history_copy(HistoryCopyMode mode, bool fast_or_turbo,
+// tier_admitted: FAST and TURBO admit the drafter. EXACT declines it until an identity receipt covers its verify
+// windows; a tier that reschedules the forward itself (QUALITY loops) declines it.
+inline constexpr HistoryCopyAdmission resolve_history_copy(HistoryCopyMode mode, bool tier_admitted,
     bool native_prefix_window, bool greedy = true, bool ordinary_controller = true) noexcept {
     if (mode == HistoryCopyMode::off) return HistoryCopyAdmission::off;
-    if (!fast_or_turbo) return HistoryCopyAdmission::tier;
+    if (!tier_admitted) return HistoryCopyAdmission::tier;
     if (!native_prefix_window) return HistoryCopyAdmission::route;
     if (!greedy) return HistoryCopyAdmission::selection;
     if (!ordinary_controller) return HistoryCopyAdmission::controller;
@@ -102,6 +109,23 @@ struct HistoryCopyQuery {
         out.count = rows;
     }
 };
+
+// One probe: the newest source whose 8-token anchor ends at `pending`, copied for as many rows (at most room and
+// max_draft) as every matching source agrees with it. Evaluated on the host: the ring is host memory and the caller
+// branches on the result (copy-first skips the predictor), so a device pass would only add a launch and a stream wait.
+[[nodiscard]] inline HistoryCopyProposal propose_history_copy(const HistoryCopyRing& history, std::uint32_t pending,
+    std::uint32_t room) noexcept {
+    const HistoryCopyQuery query{history, pending};
+    HistoryCopyProposal proposal;
+    auto newest = query.sources();
+    while (newest && !query.matches(newest - 1U)) --newest;
+    if (!newest) return proposal;
+    room = std::min(room, max_draft);
+    for (std::uint32_t source = 0; source < newest && room; ++source)
+        if (query.matches(source)) room = query.agrees(source, newest - 1U, room);
+    query.copy(newest - 1U, room, proposal);
+    return proposal;
+}
 
 struct HistoryCopyStats {
     std::uint64_t probes = 0, hits = 0, short_history = 0, no_room = 0, priority = 0;

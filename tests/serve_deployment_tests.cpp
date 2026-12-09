@@ -1,5 +1,7 @@
 // Host-only deployment tests using the serving harness's recording writer and real ApiService.
 #include "strix/serve/api.hpp"
+#include "strix/serve/replica_router.hpp"
+#include <stdexcept>
 #include "strix/deepseek41_batch_forward.hpp"
 #include <map>
 #include <array>
@@ -121,9 +123,37 @@ void deployment_tests() {
     queue.shutdown(); plain_queue.shutdown();
 }
 
+// A worker that declares status_slots and binds the shared execution identity is admitted by the replica router.
+void worker_identity_tests() {
+    const auto text = worker_execution_identity("glm", "abc123", "fast", "kv=bf16|mtp=1");
+    check(text == "strix-worker-v1|glm|abc123|fast|kv=bf16|mtp=1", "worker identity text is the documented v1 form");
+    for (const auto bad : {std::array<const char*, 3>{"", "w", "t"}, {"f", "", "t"}, {"f", "w", ""}, {"f|x", "w", "t"},
+                           {"f", "w|x", "t"}, {"f", "w", "t|x"}}) {
+        bool threw = false;
+        try { (void)worker_execution_identity(bad[0], bad[1], bad[2], ""); } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, "empty or '|' in a fixed part is refused");
+    }
+    DeploymentCallbacks own;
+    own.execution_identity = [] { return std::string("engine-own"); };
+    bind_worker_execution_identity(own, "glm", "abc123", "fast", "");
+    check(own.execution_identity() == "engine-own", "an engine's own identity is kept");
+
+    GenerationQueue queue;
+    ApiConfig config;
+    config.status_slots = 2;  // http_slots stays 0: no slot headers, capacity still published
+    bind_worker_execution_identity(config.deployment, "hy4", "abc123", "exact", "slots=2");
+    ApiService api(config, {}, queue, 8192, false);
+    const auto body = get(api, "/api/status").body;
+    const auto state = replica_state_from_status(body);
+    check(state && state->healthy && state->capacity.slots_total == 2, "status_slots reaches the default status route");
+    check(state && state->execution_identity == "strix-worker-v1|hy4|abc123|exact|slots=2",
+          "bound identity reaches the router's status view");
+    queue.shutdown();
+}
+
 } // namespace
 int main() try {
-    kv_pool_tests(); deployment_tests();
+    kv_pool_tests(); deployment_tests(); worker_identity_tests();
     std::cout << "deployment failures: " << failures << '\n';
     return failures ? 1 : 0;
 } catch (const std::exception& error) {

@@ -4535,13 +4535,27 @@ int main(int argc, char** arguments) {
         http.http_serve = true;
         using strix::lookup::HistoryCopyAdmission;
         using strix::lookup::HistoryCopyMode;
-        expect(mtp_history_copy_admission(cli)==HistoryCopyAdmission::off, "MTP history copy defaults off");
+        expect(cli.mtp.history_copy==HistoryCopyMode::off && mtp_history_copy_admission(cli)==HistoryCopyAdmission::off &&
+            mtp_history_copy_policy(cli).dump()==mtp_history_copy_policy(http).dump(),
+            "MTP history copy defaults off and states the same record in CLI and HTTP");
         cli.mtp.history_copy = http.mtp.history_copy = HistoryCopyMode::gpu;
         expect(mtp_history_copy_admission(cli)==HistoryCopyAdmission::gpu &&
             mtp_history_copy_policy(cli).dump()==mtp_history_copy_policy(http).dump(),
-            "MTP history copy resolves the same model, profile and lever in CLI and HTTP");
+            "explicit MTP history copy resolves the same model, profile and lever in CLI and HTTP");
+        const auto tier = cli.product_profile.profile;
         cli.product_profile.profile = strix::qwen::profile::Name::standard;
         expect(mtp_history_copy_admission(cli)==HistoryCopyAdmission::tier, "MTP history copy declines EXACT");
+        cli.product_profile.profile = strix::qwen::profile::Name::quality;
+        expect(mtp_history_copy_admission(cli)==HistoryCopyAdmission::tier, "MTP history copy declines QUALITY loops");
+        cli.product_profile.profile = tier;
+        cli.baseline = true;
+        expect(mtp_history_copy_admission(cli)==HistoryCopyAdmission::route, "baseline restores the incumbent drafter");
+        cli.baseline = false;
+        cli.mtp.history_copy = http.mtp.history_copy = HistoryCopyMode::off;
+        expect(mtp_history_copy_admission(cli)==HistoryCopyAdmission::off &&
+            mtp_history_copy_policy(cli).dump()==mtp_history_copy_policy(http).dump(),
+            "STRIX_MTP_HISTORY_COPY=off is the off switch in CLI and HTTP");
+        cli.mtp.history_copy = http.mtp.history_copy = HistoryCopyMode::gpu;
         http.mtp.sample_temperature = 0.8;
         expect(mtp_history_copy_admission(http)==HistoryCopyAdmission::selection, "MTP history copy declines sampling");
     }
@@ -4861,8 +4875,11 @@ int main(int argc, char** arguments) {
                 inputs.env = [](const char*) -> const char* { return nullptr; };
                 inputs.allow_pending = allow;
                 selected.options.product_profile = qwen::profile::resolve(profile, measured_profile(inputs));
+                selected.options.product_profile_inputs.allow_pending = allow;
                 const auto got = resolve(selected, memory);
                 const bool enabled = profile == qwen::profile::Name::fast;
+                // The prompt packet's FAST cell is pending its promotion entry: --allow-pending runs it as unqualified.
+                const unsigned pkt = enabled && allow ? prefill_option_bit(PrefillOption::prompt_packet) : 0U;
                 Environment exported;
                 qwen::profile::apply(got.options.product_profile, [&](const char* key, const char* value) {
                     exported[key] = value; return true;
@@ -4876,15 +4893,15 @@ int main(int argc, char** arguments) {
                 expect(moe_prefill_storage_name(got.options.prefill_moe_route_bf16) ==
                     std::string_view(enabled ? "fp16-v1+moeroute16" : "fp16-v1") &&
                     got.options.product_profile.qualification() == (enabled ?
-                        "qualification in progress: qsa_budget,moe_route_bf16,gdn_fp16_chunk"
-                        : "qualified"),
+                        std::string("qualification in progress: qsa_budget,moe_route_bf16,gdn_fp16_chunk") +
+                            (pkt ? "; unqualified: prompt_packet" : "") : std::string("qualified")),
                     "product receipt and actual storage identity agree");
                 const auto pair = numerical_profile_pair(got.options);
                 // fast also runs the provisional GDN chunk candidate.
                 const unsigned gdn = enabled ? prefill_option_bit(PrefillOption::gdn_fp16_chunk) : 0U;
                 // EXACT and quality switch the HC output WMMA off (the reference prefill); FAST keeps the governed default.
                 const unsigned hc_bit = enabled ? 0U : prefill_option_bit(PrefillOption::hc_output_wmma);
-                expect(got.prefill_option_mask == ((kPrefillOptionsReady | gdn) & ~hc_bit),
+                expect(got.prefill_option_mask == ((kPrefillOptionsReady | gdn | pkt) & ~hc_bit),
                     "every product profile retains the governed HC default");
                 const auto composed = prefill_arithmetic_identity(pair, got.prefill_option_mask, false);
                 for (const bool master : {false, true}) {
@@ -4893,7 +4910,7 @@ int main(int argc, char** arguments) {
                     if (master) restricted.options.prefill_exact_fp16 = true;
                     else restricted.options.prefill_disabled = prefill_option_bit(PrefillOption::hc_output_wmma);
                     const auto off = resolve(restricted, memory);
-                    expect(off.error.empty() && off.prefill_option_mask == (master ? 0U : gdn) &&
+                    expect(off.error.empty() && off.prefill_option_mask == (master ? 0U : gdn | pkt) &&
                         off.options.product_profile.json() == got.options.product_profile.json() &&
                         numerical_profile_pair(off.options) == pair,
                         "HC restriction preserves product profile and BF16 route admission");
@@ -4901,7 +4918,8 @@ int main(int argc, char** arguments) {
                         "HC restriction changes composed arithmetic identity independently of BF16 storage");
                     const auto report = serve::parse_json(effective_config_json(off));
                     expect(report.find("prefill_identity")->as_string() == (master ? "fp16-v1" :
-                        std::string(gdn ? "fp16-v1+gdnchunk16" : "fp16-v1") + (enabled ? "+qsab1536" : "")) &&
+                        std::string(gdn ? "fp16-v1+gdnchunk16" : "fp16-v1") + (pkt ? "+pkt-v1" : "") +
+                        (enabled ? "+qsab1536" : "")) &&
                         report.find("prefill_moe_route_bf16")->as_bool() == enabled,
                         "inspection reports independent HC and BF16 controls");
                 }

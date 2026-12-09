@@ -87,13 +87,12 @@ struct MiniWeightOptions {
     bool preset_gate{};
 };
 
-// The bindings a qualification key may name: the model's Q8_0 binding (legacy id included), the shared low-bit mixes and
-// the shared head-only low-bit rows (attention BF16), plus attention-only Q8_0 and the Strix pack SP4 attention + head
-// row (from a calibrated pack, STRIX_LOWBIT_PACK).
-inline constexpr std::array<weight::WeightLoadPolicy, 10> kMiniQualifiablePolicies{
+// The shared weight policies this model binds for qualification, including the SP4T roles from STRIX_LOWBIT_PACK.
+inline constexpr std::array<weight::WeightLoadPolicy, 13> kMiniQualifiablePolicies{
     kMiniWeightLoadPolicy, weight::kAttentionQ8Policy, weight::kAttentionHeadQ6Policy, weight::kAttentionQ4HeadQ6Policy,
     weight::kAttentionHeadQ4Policy, weight::kHeadQ6Policy, weight::kHeadQ4Policy, kMiniSp4HeadPolicy,
-    weight::kAttentionHeadSP4TPolicy, weight::kAttentionGateHeadSP4TPolicy};
+    weight::kAttentionHeadSP4TPolicy, weight::kAttentionGateHeadSP4TPolicy, weight::kAttentionSP4TPolicy,
+    weight::kAttentionLocalHeadSP4TPolicy, weight::kAttentionValueHeadSP4TPolicy};
 
 inline const weight::WeightLoadPolicy& mini_weight_load_policy(const MiniWeightOptions& options) {
     if (options.qualify == nullptr || weight::same_id(options.qualify->id, kMiniWeightLoadPolicy.id))
@@ -116,9 +115,10 @@ inline bool mini_lowbit_storage(weight::FormatId f) {
     return f == weight::kQ4G64WeightStorage || f == weight::kQ6G64WeightStorage || f == weight::kSP4TWeightStorage;
 }
 
-// Consumer identity of a low-bit load: the SP4 head runs its own arithmetic (core::kResidentSp4ArithmeticHip).
-inline std::span<const weight::ArithmeticId> mini_lowbit_consumers(weight::FormatId head) {
-    if (head == weight::kSP4TWeightStorage) return core::kResidentSp4ArithmeticHip;
+// The shared SP4T consumer runs projections and the head.
+inline std::span<const weight::ArithmeticId> mini_lowbit_consumers(weight::FormatId attention, weight::FormatId head) {
+    if (attention == weight::kSP4TWeightStorage || head == weight::kSP4TWeightStorage)
+        return core::kResidentSp4ArithmeticHip;
     return kMiniLowBitConsumers;
 }
 
@@ -333,8 +333,9 @@ bool parse_mini_weight_option(MiniWeightOptions& options, std::string_view argum
             bound = bound || (options.qualify != nullptr && weight::same_id(binding.id, options.qualify->id));
         if (!bound) throw std::invalid_argument("--qualify-weights: unknown or unbound weight policy " + std::string(key));
         options.qualify_q8 = weight::same_id(options.qualify->id, kMiniWeightLoadPolicy.id);
-        if (options.qualify_decode_only && !strixpack && !mini_lowbit_storage(options.qualify->head_target()))
-            throw std::invalid_argument("--qualify-decode-weights requires a low-bit head");
+        if (options.qualify_decode_only && !strixpack && !mini_lowbit_storage(options.qualify->target) &&
+            !mini_lowbit_storage(options.qualify->head_target()))
+            throw std::invalid_argument("--qualify-decode-weights requires low-bit attention or a low-bit head");
     } else if (native && argument == "--no-weight-q8") {
         options.disable_q8 = true;
     } else {

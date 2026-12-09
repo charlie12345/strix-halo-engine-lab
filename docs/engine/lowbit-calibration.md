@@ -73,6 +73,12 @@ block, so the group maximum that sets the 4-bit step moves towards the RMS.
   `STRIX_QWEN_DECODE_IU4_PACK=PACK` instead of rounding at load: same copies, registry and rows kernel as the converted
   weights, under the row's own tiers and gate. The pack content identity enters the profile fingerprint and the
   effective configuration (`decode_iu4.pack_identity`); a missing pack, or a pack without the row, is refused.
+- Every engine finds the calibrated `decode_iu4` pack of a model part at `PART.decode-iu4.lowbit-pack`, next to the
+  part (`strix/decode_iu4_pack.hpp`). The Qwen TURBO column runs `decode_iu4` by default only with that pack, and
+  only when the model description lists the pack's content identity under `[gates] turbo_decode_iu4_packs`. Otherwise
+  the row is declined and the reason is printed; it never falls back to load-time rounding. For Qwen4 the listed
+  packs are the rotated LDLQ pack of the Q4_K file and the same coded entries bound to the TURBO preset file. Gate v2
+  passes TURBO and fails FAST: free-running KL is above 0.02. `STRIX_QWEN_DECODE_IU4=0` switches the row off.
 - Moments for these packs come from the IU4 calibration tap (`STRIX_IU4_TAP_DIR=DIR` with `--turbo-weights onfly`):
   every launch of 2 to 8 rows that reaches the shared rows launcher records its FP32 input rows for the segments that
   have a copy (a partly copied site, such as the GDN input beside its beta / alpha rows, records for its copied rows)
@@ -86,11 +92,20 @@ block, so the group maximum that sets the 4-bit step moves towards the RMS.
   Hessian of the rotated rows. Device fixture: `STRIX_Q8_ROWS_ONFLY_ROTATION=1 strix-hip-q8-rows-projection-tests`
   (FP32-input sites bitwise against the plain kernel on host `R x`).
 
+## Mixed Q4 decode pack
+
+`STRIX_QWEN_DECODE_Q4=1` selects `decode-q4-g64-mixed-v1` on native eager
+C1 CLI decode under TURBO. The route requires the converted GDN copies and
+the Q6P32 path for sensitive tensors. It reads the calibrated dense, head and
+hyper down copies from `MODEL.decode-q4-g64-v1.lowbit-pack`, replacing the
+model file's extension. The profile receipt and cache namespace distinguish
+the pack by content identity. `STRIX_QWEN_DECODE_Q4=0` disables the route.
+
 ## Host Strix packs for grouped experts
 
 `--model` accepts a single safetensors file, an indexed checkpoint directory, or its safetensors index JSON.
 The shared source binds rank-2 BF16 matrices, packed MXFP4 (`I8`, low nibble first, plus `F8_E8M0` per 32
-columns), and E4M3 FP8 with an F32 scale per 128×128 block. Paired scales use the matrix name plus
+columns), and E4M3 FP8 with an F32 scale per 128ï¿½128 block. Paired scales use the matrix name plus
 `_scale_inv` and may be in another shard. Decoding produces FP32 using the shared weight codecs.
 
 - The checkpoint fingerprint is SHA-256 of the sole file, or SHA-256 of the literal
@@ -195,10 +210,10 @@ uses those entries for clipping and the printed output proxy uses a diagonal cov
 `both` require full fit moments. An evaluation file may independently use a diagonal proxy.
 
 Let `K_i` be the width of input `i` in the active layer, and `S_i = K_i` for diagonal storage or
-`K_i²` for full storage. Capturing bounds the FP64 moment arrays, including update scratch, by
-`8 × (sum S_i + max S_i)` bytes. Pass a byte limit to the `MomentSet` constructor to enforce that component.
-A fit/evaluation pair uses `8 × sum S_i` bytes across both files, enforced by `--moments-bytes N`.
-Serialization uses up to one additional `4 × max K_i` byte row. These bounds cover the moment values.
+`K_iï¿½` for full storage. Capturing bounds the FP64 moment arrays, including update scratch, by
+`8 ï¿½ (sum S_i + max S_i)` bytes. Pass a byte limit to the `MomentSet` constructor to enforce that component.
+A fit/evaluation pair uses `8 ï¿½ sum S_i` bytes across both files, enforced by `--moments-bytes N`.
+Serialization uses up to one additional `4 ï¿½ max K_i` byte row. These bounds cover the moment values.
 Token ids, attribution, provenance, coder factors, worker scratch and one matrix's weights have separate
 storage. For 512 experts with two K=2048 inputs each, one diagonal fit layer uses 16 MiB of moment arrays
 with 16 KiB update scratch. Its on-disk diagonal payload is 8 MiB. Checkpoint headers and file handles are
@@ -221,7 +236,7 @@ projection of that expert and must fit under the remaining budget. Feed the TSV 
 `--plan FILE` for exact tensor selection.
 
 The [ERNIE sizing description](../../examples/ernie-pack-description.json) uses 42 routed layers, 512
-experts per layer, three 2048×2048 matrices per expert, and an estimated 22.19 GB of retained weights.
+experts per layer, three 2048ï¿½2048 matrices per expert, and an estimated 22.19 GB of retained weights.
 At 108 GiB, all SP2 uses 91.5 GiB and SP2 with 3,225 experts promoted to SP3 uses 96.3 GiB. The mixed
 footprint can be reproduced with synthetic positive route counts for any 3,225 experts. Actual selection
 requires a route capture. These are model weight estimates.

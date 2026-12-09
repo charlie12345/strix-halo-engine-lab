@@ -4008,12 +4008,10 @@ ExactKnownRows<Addr> prepare_exact_known_rows(std::span<const ExecutionDispatchC
     bool h32_prefill = false;
     for (std::uint32_t r = 0; r < count; ++r) {
         const auto& row = rows[r];
-        const auto& lane = rows[known_window_segment_start(rows, r) ? r : r - 1U];
         if (row.op != SerialOp::moe_experts || row.layer != first.layer || row.kernel_id != first.kernel_id ||
-            row.step_id != first.step_id || row.execution_identity != first.execution_identity || !row.resources ||
-            !row.resources->scratch || row.resources->scratch != lane.resources->scratch ||
+            row.step_id != first.step_id || !known_window_row_source_follows(rows, r) ||
             row.resources->model_manifest != first.resources->model_manifest || row.resources->model_weights != first.resources->model_weights ||
-            !row.arena || !known_window_row_position_follows(rows, r))
+            !row.arena)
             throw std::invalid_argument("known-window exact routed rows source/position/owner differs");
         validate_execution_memory_binding(row.execution_identity, *row.arena, *row.resources->scratch);
         p[r] = prepare_moe_experts(row, a8_envelope ? &views : const_cast<HipMoeExpertsLauncherConfig*>(&config));
@@ -4127,7 +4125,8 @@ void exact_rows_plan(std::uint32_t list_rows, Addr<const std::uint32_t> routes, 
     auto* counts = at(layout.counts);
     auto* summary = reinterpret_cast<q51_known_rows::Summary*>(arena);
     static const bool fused = strix::envcfg::flag("STRIX_MOE_EXACT_PLAN_FUSED", true);
-    if (fused && moe_core::exact_plan_admitted(list_rows, K, E) && (Wide || (list_rows <= 8U && summary_rows <= 8U))) {
+    static const bool fused_wide = strix::envcfg::flag("STRIX_MOE_EXACT_PLAN_FUSED_WIDE", false);
+    if (moe_core::exact_plan_fused_admitted(list_rows, K, E, summary_rows, Wide, fused, fused_wide)) {
         STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_rows_plan_kernel<Addr, Wide>), dim3(1), dim3(moe_core::exact_plan_threads),
             0, stream, routes, weights, list_rows, K, E, summary_rows, active, summary, status, counts, at(layout.offsets),
             at(layout.pairs));

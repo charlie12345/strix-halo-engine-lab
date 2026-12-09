@@ -8,6 +8,7 @@
 #include "strix/hip_model_residency_diagnostic.hpp"
 #endif
 #include "strix/lever.hpp"
+#include "strix/core/pack_residency.hpp"
 #include "strix/residency/copy_source.hpp"
 
 #include <hip/hip_runtime.h>
@@ -1256,6 +1257,13 @@ HipModelResidency HipModelResidency::create_impl(const MappedModelFile& mapped,
 }
 
 void HipModelResidency::release() noexcept {
+    // The device aliases and arena addresses can be recycled as soon as the runtime releases them.
+    for (const auto& range : registered_ranges_)
+        core::PackWeightRetirement::retire({range.device_base, range.bytes});
+    for (const auto& range : copied_ranges_)
+        core::PackWeightRetirement::retire({range.device_base, range.bytes});
+    core::PackWeightRetirement::retire({copy_arena_base_, copy_arena_bytes_});
+
     const auto drain = [&] {
         if (selective_guard_) {
             try { selective_guard_->run([] {}); }

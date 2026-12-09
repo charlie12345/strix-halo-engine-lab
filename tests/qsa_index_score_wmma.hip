@@ -1,6 +1,7 @@
 // Standalone index scorer/selector diagnostic; no model or full engine linkage.
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
+#include "strix/qsa_threshold_plan.hpp"
 #include "qsa_flash_prod.inc"
 #include "qsa_index_score_fixture.hpp"
 #include <array>
@@ -10,6 +11,7 @@
 #include "row_fixture_stride.hpp"
 namespace strix { namespace {
 #include "../src/attn_core/sparse_block_indexer_wmma.hpp"
+#include "../src/attn_core/qsa_threshold_select.hpp"
 #include "../src/hip_qsa_stage_score.inc"
 } }
 
@@ -264,20 +266,121 @@ void run(unsigned position, bool timing, bool packed) {
     }
     check(hipEventDestroy(begin)); check(hipEventDestroy(end));
 }
+void run_threshold(unsigned position, bool packed) {
+    constexpr unsigned rows = 256U, group_rows = 64U, groups = rows / group_rows;
+    const unsigned blocks = (position + rows) / ratio, max_stride = (blocks + 3U) / 4U;
+    const unsigned selected_stride = budget + 3U + Guard;
+    require(qsa_flash::threshold_plan::admitted((position + 1U) / ratio, topk) &&
+        qsa_flash::threshold_plan::admitted(blocks, topk), "threshold position outside probe regime");
+    Device<float> keys(static_cast<std::size_t>(blocks) * dim), query(rows * heads * dim);
+    Device<std::uint16_t> packed_keys(keys.n);
+    std::vector<float> hk(keys.n), hq(query.n);
+    std::vector<std::uint16_t> hp(keys.n);
+    for (unsigned i = 0U; i < hk.size(); ++i) {
+        hk[i] = sample(i + 889U);
+        hp[i] = static_cast<std::uint16_t>(std::bit_cast<unsigned>(hk[i]) >> 16U);
+    }
+    for (unsigned i = 0U; i < hq.size(); ++i) hq[i] = sample(i + 1234567U + position);
+    keys.put(hk); packed_keys.put(hp);
+    const void* operand = packed ? static_cast<const void*>(packed_keys.p) : keys.p;
+    Device<float> scores(static_cast<std::size_t>(rows) * blocks), maxima(static_cast<std::size_t>(rows) * max_stride);
+    Device<unsigned> output(static_cast<std::size_t>(rows) * selected_stride);
+    using Group = qsa_flash::ScoreGroup<group_rows>;
+    Device<Group> descriptors(groups);
+    Device<qsa_flash::SelectRow> selections(rows);
+    Device<qsa_flash::ThresholdScoreOutput> outputs(rows);
+    Device<qsa_flash::ThresholdScoreState> states(rows);
+    std::vector<Group> desc(groups);
+    std::vector<qsa_flash::SelectRow> select_rows(rows);
+    std::vector<qsa_flash::ThresholdScoreOutput> output_rows(rows);
+    for (unsigned r = 0U; r < rows; ++r) {
+        auto& g = desc[r / group_rows];
+        const unsigned i = r % group_rows, visible = position + r + 1U;
+        g.views.index_query[i] = query.p + r * heads * dim;
+        g.views.block_scores[i] = scores.p + static_cast<std::size_t>(r) * blocks;
+        g.views.blocks[i] = visible / ratio;
+        g.blocks = std::max(g.blocks, g.views.blocks[i]);
+        g.maxima = maxima.p + static_cast<std::size_t>(r / group_rows * group_rows) * max_stride;
+        g.maxima_stride = max_stride;
+        auto* const selected = output.p + static_cast<std::size_t>(r) * selected_stride;
+        select_rows[r] = {g.views.block_scores[i], selected, g.maxima + i * max_stride, visible, 0U};
+        output_rows[r] = {selected, visible};
+    }
+    descriptors.put(desc); selections.put(select_rows); outputs.put(output_rows);
+    const auto run_arm = [&](bool threshold) {
+        if (threshold) {
+            qsa_flash::launch_index_score_threshold(descriptors.p, operand, packed, groups, blocks, states.p, outputs.p,
+                ratio, topk, nullptr);
+        } else {
+            qsa_flash::launch_index_score_wmma<group_rows, true>({}, operand, packed, blocks, nullptr, 0U,
+                descriptors.p, groups, nullptr);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, qsa_flash::select_batch_kernel, dim3(rows), dim3(kSelectThreads), 0, nullptr,
+                selections.p, ratio, topk);
+        }
+        check(hipGetLastError());
+    };
+    const auto check_identity = [&] {
+        check(hipMemset(output.p, 0xa5, output.n * sizeof(unsigned)));
+        run_arm(false); const auto want = output.get();
+        check(hipMemset(output.p, 0xa5, output.n * sizeof(unsigned)));
+        run_arm(true); const auto got = output.get();
+        require(want == got, "threshold selected IDs or canary changed");
+        const auto all_states = states.get();
+        return static_cast<unsigned>(std::count_if(all_states.begin(), all_states.end(), [](const auto& state) {
+            return qsa_flash::threshold_plan::accepted(state.count, topk);
+        }));
+    };
+    std::vector<float> edge = hq;
+    std::fill_n(edge.data(), heads * dim, 0.0F); // zero ties overflow the bounded list
+    query.put(edge);
+    const unsigned edge_accepted = check_identity();
+    require(edge_accepted < rows && states.get().front().count > qsa_flash::threshold_plan::capacity,
+        "overflow replay missing");
+    query.put(hq);
+    const unsigned accepted = check_identity();
+    require(accepted > 0U, "no successful threshold row");
+    std::cout << "QSA_THRESHOLD_IDENTITY PASS P=" << position << " packed=" << packed << " rows=" << rows
+              << " accepted=" << accepted << " fallback=" << rows - accepted << " forced_overflow=1\n";
+    hipEvent_t begin{}, end{};
+    check(hipEventCreate(&begin)); check(hipEventCreate(&end));
+    std::array<std::vector<float>, 2> ms;
+    for (unsigned pair = 0U; pair < 8U; ++pair) {
+        for (unsigned j = 0U; j < 2U; ++j) {
+            const unsigned arm = (pair + j) % 2U;
+            check(hipEventRecord(begin)); run_arm(arm != 0U); check(hipEventRecord(end)); check(hipEventSynchronize(end));
+            float value = 0.0F;
+            check(hipEventElapsedTime(&value, begin, end)); ms[arm].push_back(value);
+        }
+    }
+    check(hipEventDestroy(begin)); check(hipEventDestroy(end));
+    std::cout << "QSA_THRESHOLD_TIME P=" << position << " packed=" << packed << " pairs=8 panel_ms=" << median(ms[0])
+              << " threshold_ms=" << median(ms[1]) << '\n';
+}
 } // namespace
 int main(int argc, char** argv) try {
-    bool timing = false, packed = false;
+    bool timing = false, packed = false, threshold = false;
+    long position = -1; // --position P: one long-context call (P prior tokens) instead of the two default calls
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--time") timing = true;
+        else if (arg == "--threshold") threshold = true;
         else if (arg == "--packed") packed = true;
-        else throw std::invalid_argument("usage: qsa-index-score-wmma [--time] [--packed]");
+        else if (arg == "--position" && i + 1 < argc) position = std::stol(argv[++i]);
+        else throw std::invalid_argument("usage: qsa-index-score-wmma [--time|--threshold] [--packed] [--position P]");
     }
+    if (position > 0 && (position % 64 != 0 || position > (1L << 20)))
+        throw std::invalid_argument("--position must be a positive multiple of 64 up to 1048576");
     hipDeviceProp_t p{}; check(hipGetDeviceProperties(&p, 0));
     const std::string arch(p.gcnArchName);
     require((arch == "gfx1151" || arch.starts_with("gfx1151:")) && p.warpSize == 32, "requires gfx1151 wave32");
+    if (threshold) {
+        require(position > 0, "--threshold requires --position");
+        run_threshold(static_cast<unsigned>(position), packed);
+        return 0;
+    }
     std::cout << std::setprecision(9) << "synthetic score-only arithmetic screen; model qualification pending\n";
     tails<16U>(); tails<32U>();
-    run(0U, timing, packed); run(16384U, timing, packed);
+    if (position > 0) run(static_cast<unsigned>(position), timing, packed);
+    else { run(0U, timing, packed); run(16384U, timing, packed); }
     return 0;
 } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

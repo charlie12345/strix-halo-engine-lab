@@ -51,7 +51,18 @@ struct CohortRowGeometry {
     bool wide_rows;
     bool wide_cohort_enabled;
     bool bind_split_verify_override = false;  // Explicit verify budget for split decode.
+    // STRIX_HIP_VERIFY_ONE_PASS (hip_verify_one_pass_requested): a split backend with packed wide rows verifies a
+    // whole speculative round (up to kVerifyOnePassMaxRows rows) in ONE packed pass instead of chunk-sized passes.
+    bool one_pass_verify = false;
 };
+
+// Row ceiling of one armed verify pass: the widest packed tile MoE (pretile_wide 9..64), attention and head accept.
+inline constexpr std::uint32_t kVerifyOnePassMaxRows = 64U;
+inline constexpr auto kVerifyOnePassControl = "STRIX_HIP_VERIFY_ONE_PASS";
+
+// Default OFF; FAST/TURBO only (EXACT keeps its placement). Lanes stay whole inside the pass and every row keeps its
+// own arithmetic order, so arming it changes only how many weight sweeps one round costs.
+[[nodiscard]] bool hip_verify_one_pass_requested(bool fast_or_turbo);
 
 struct CohortRowPlan {
     std::uint32_t decode_pass;
@@ -60,6 +71,7 @@ struct CohortRowPlan {
     std::uint32_t round_limit;
     bool extend_mixed_to_chunk;
     bool wide_cohort;
+    std::uint32_t one_pass_rows = 0U;  // armed one-pass verify floor of mixed_rows (0 = chunk-bound placement)
 
     [[nodiscard]] std::uint32_t mixed_rows(std::uint32_t chunk, std::uint32_t speculative_lanes,
                                            std::uint32_t window) const noexcept;

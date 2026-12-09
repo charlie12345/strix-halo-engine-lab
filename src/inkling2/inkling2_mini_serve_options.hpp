@@ -265,12 +265,19 @@ inline serve::PrefillGroupPolicy mini_serve_prompt_group(unsigned chunk, unsigne
 // CUDA held-back route, whose pieces are the shared long pieces); a decoder without a rule runs whole chunks.
 inline serve::CohortConfig mini_serve_scheduling(unsigned chunk, serve::PromptPieceRule rule,
                                                  serve::MixedServicePieces pieces = serve::kMixedServiceShortPieces,
-                                                 unsigned sliced_members = 0U) {
+                                                 unsigned sliced_members = 0U, unsigned explicit_piece_rows = 0U) {
     serve::CohortConfig config;
     config.context_draft = false;
     config.max_draft = 0;
     config.prompt_slice = chunk;
     config.prompt_group = mini_serve_prompt_group(chunk, sliced_members);
+    if (explicit_piece_rows != 0U) {
+        config.prompt_slice_decoding = explicit_piece_rows;
+        serve::validate_prompt_pieces(config, rule, chunk);
+        if (serve::mixed_service_piece_rows(pieces, rule, chunk) == 0U)
+            pieces.prompt_share = config.prompt_share;
+        pieces.piece_rows = explicit_piece_rows;
+    }
     serve::bind_mixed_service(config, pieces, rule, chunk);
     return config;
 }

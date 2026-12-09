@@ -11,6 +11,7 @@
 #include "strix/serve/hy4_chat.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/serve/run.hpp"
+#include "strix/session/kv_precision.hpp"
 #include <cstdint>
 #include <optional>
 #include <ostream>
@@ -26,6 +27,7 @@ inline constexpr const char* kArchitecture = "hy_v4_flash";  // GGUF general.arc
 
 struct Options {
     ::strix::profile::Inputs profile;         // same profile and explicit lever inputs as the native rank
+    ::strix::session::kv_precision::Resolution kv;
     std::string gguf;                       // --gguf PATH: first part of the pack (tokenizer, chat template, weights)
     std::string prompt_u32;                 // one greedy request through the selected serving backend
     std::uint64_t ctx = 0;                  // --ctx N: context cap; 0 = the pack's context_length
@@ -92,6 +94,8 @@ struct SessionAssets {
     sv::CohortConfig cohort_config{};
     std::uint64_t context_tokens = 0;
     std::uint32_t vocab = 0;  // prompt ids below it (the cohort validates jobs before they reach a slot)
+    // Replica router admission (serve::worker_execution_identity text); empty = the loader publishes none.
+    std::string execution_identity;
 };
 using SessionAssetLoader = std::function<SessionAssets(const Options&, const PackFacts&)>;
 [[nodiscard]] sv::Json placement_config(const model_description::ModelDescription&, const md::Query&);

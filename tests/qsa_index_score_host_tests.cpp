@@ -1,6 +1,7 @@
 #include "qsa_index_score_fixture.hpp"
 #include "strix/prefill_identity.hpp"
 #include "strix/qsa_prefill_stage_plan.hpp"
+#include "strix/qsa_threshold_plan.hpp"
 #include "../src/attn_core/index_score_band.hpp"
 #include "../src/attn_core/select_radix3_rule.hpp"
 #include <cstdint>
@@ -8,6 +9,57 @@
 #include <limits>
 
 namespace {
+void threshold_matches_exact_topk() {
+    using namespace strix::attn_core::qsa_threshold;
+    using namespace strix::attn_core::select::radix3::rule;
+    constexpr unsigned topk = 512U, ratio = 4U;
+    for (const unsigned n : {16385U, 17471U, 32768U, 65472U, 65536U}) {
+        index_fixture::require(admitted(n, topk), "long selection admission");
+        std::vector<unsigned> visit(n);
+        for (unsigned i = 0U; i < sample_count(n); ++i) ++visit[sample_block(i)];
+        const unsigned bulk_strips = strips(n) - strips(sample_count(n));
+        for (unsigned s = 0U; s < bulk_strips; ++s) {
+            const unsigned b = bulk_block(s);
+            index_fixture::require(!sampled_strip(b) && b < n, "bulk strip map");
+            for (unsigned i = b; i < std::min(n, b + strip_blocks); ++i) ++visit[i];
+        }
+        index_fixture::require(std::all_of(visit.begin(), visit.end(), [](unsigned v) { return v == 1U; }),
+            "tiles must partition the causal row");
+        for (unsigned mode = 0U; mode < 4U; ++mode) {
+            std::vector<float> scores(n), sample(sample_count(n));
+            for (unsigned i = 0U; i < n; ++i) {
+                const unsigned hash = ((i + 19U) * 2654435761U) ^ (((i + 19U) * 2654435761U) >> 15U);
+                scores[i] = static_cast<float>(hash % 256U);
+                if (mode == 1U) scores[i] = sampled_strip(i) && i < 2U * period ? 2.0F : 1.0F;
+                if (mode == 2U) scores[i] = i % 2U ? 0.0F : -0.0F;
+                if (mode == 3U) scores[i] = i % 97U ? -std::numeric_limits<float>::infinity() :
+                    std::numeric_limits<float>::quiet_NaN();
+            }
+            for (unsigned i = 0U; i < sample.size(); ++i) sample[i] = scores[sample_block(i)];
+            const auto cut = radix_prefix(sample.data(), static_cast<unsigned>(sample.size()), sample_rank(n, topk));
+            std::vector<float> candidates(n, -std::numeric_limits<float>::infinity());
+            unsigned count = 0U;
+            for (unsigned i = n; i-- > 0U;) {
+                if (keep(scores[i], order_key(scores[i]), cut.prefix)) {
+                    ++count;
+                    candidates[i] = scores[i];
+                }
+            }
+            if (mode == 0U) index_fixture::require(accepted(count, topk), "representative row unexpectedly replayed");
+            if (mode == 1U) index_fixture::require(count < topk, "skewed sample must replay");
+            if (mode == 2U || mode == 3U) index_fixture::require(!accepted(count, topk), "full ties or empty row must replay");
+            for (unsigned tail = 0U; tail < ratio; ++tail) {
+                const unsigned visible = n * ratio + tail;
+                const auto expected = select_tokens(scores, topk, ratio, visible);
+                const auto got = select_tokens(accepted(count, topk) ? candidates : scores, topk, ratio, visible);
+                index_fixture::require(got == expected, "threshold changed exact top-k ties or tail");
+            }
+        }
+    }
+    index_fixture::require(!admitted(16384U, topk) && !admitted(65537U, topk) && !admitted(65536U, 513U),
+        "threshold regime limits");
+}
+
 // Band cut (idx::band_above / band_ranks_before / band_take_valid, used by the QSA band selector instead of a second
 // radix pass): for approximate scores within delta of the exact ones, the blocks above the band plus the first
 // k - G band blocks in (exact order key descending, block ascending) are the exact top-k in that order, as a set.
@@ -86,6 +138,19 @@ int main() try {
     bool empty_rejected = false;
     try { (void)median({}); } catch (const std::runtime_error&) { empty_rejected = true; }
     require(empty_rejected, "empty median accepted");
+    // Panel WMMA scorer grid: chunks x strips x 64 covers every block once; strips is monotone in [1, 4].
+    {
+        using P = QsaPanelScoreTile;
+        unsigned previous = 1U;
+        for (unsigned blocks = 1U; blocks <= (1U << 18U); blocks += blocks < 4096U ? 1U : 61U) {
+            const unsigned s = P::strips(blocks), c = P::chunks(blocks), span = s * P::strip_blocks;
+            require(s >= 1U && s <= P::max_strips && s >= previous, "panel strips range/monotone");
+            require(static_cast<std::uint64_t>(c) * span >= blocks && (c - 1U) * span < blocks, "panel chunks cover blocks once");
+            previous = s;
+        }
+        require(P::strips(4096U) == 1U && P::chunks(4096U) == 64U, "short calls keep the per-strip grid");
+        require(P::strips(65536U) == 4U && P::chunks(65536U) == 256U, "256K calls stage four strips per CTA");
+    }
     const auto score = prefill_option_bit(PrefillOption::index_score_wmma);
     const auto empty = [](const char*) -> const char* { return nullptr; };
     const auto optin = [](const char* key) -> const char* {
@@ -147,6 +212,8 @@ int main() try {
     SelectionChanges m; m.add(a, a); m.add(a, b);
     require(m.rows == 2U && m.changed == 1U && m.maximum == 2U && m.mean() == 1.0, "selection statistic");
     band_cut_matches_exact_topk();
+    threshold_matches_exact_topk();
+    std::cout << "QSA_THRESHOLD_HOST PASS exact selection, ties, rejected shortcuts, causal tails and tile coverage\n";
     std::cout << "PASS host controls/default identity, headwise ReLU, FP32/panel oracle, 1536 budget/ties/selection metrics, band cut\n";
     return 0;
 } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

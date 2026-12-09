@@ -780,10 +780,12 @@ void prefill_candidate_pending_admission() {
             for (const auto& id : row->identity) {
                 if (id.value.empty() || id.value == row->off || id.value == row->builtin) continue;
                 if (info.name == "gdn_fp16_chunk" && id.value == "4" && name != pr::Name::turbo) continue;  // TURBO-only
+                if (info.name == "qsa_threshold" && name != pr::Name::turbo) continue;  // TURBO-only
                 const bool pending = strix::profile::explicit_admission(*row, name, id.value,
                     pr::cell_admitted(*row, name, cli.product_profile_inputs)) == strix::profile::ExplicitAdmission::needs_pending;
                 Env env{{std::string(info.env), std::string(id.value)}};
                 if (info.name == "gdn_gates_f16") env["STRIX_QPF2K_GDN_FP16_CHUNK"] = "1";  // the gates need the chunk
+                if (info.name == "qsa_threshold") env["STRIX_PREFILL_INDEX_SCORE_WMMA"] = "1";  // needs the panel scorer
                 for (const auto* entry : {&cli, &server}) {
                     bool refused = false;
                     try { (void)dc::initialize_prefill_config({*entry, env}); }
@@ -928,10 +930,23 @@ void served_speculation_floor_binding() {
     check(!pr::served_speculation_floor(declared, true, Name::fast), "the baseline route keeps its schedule");
     check(!pr::served_speculation_floor(false, false, Name::turbo), "an undeclared model keeps its price");
 }
+// The fixed depth band is model data bound in FAST/TURBO only, like the floor.
+void served_fixed_depth_binding() {
+    using strix::profile::Name;
+    constexpr auto rows = strix::model_data::qwen4_35b_a3b::drafter::policy::fixed_depth_rows::hip;
+    static_assert(rows >= 16, "qwen4 declares a HIP fixed depth band of at least one two-lane fixed round");
+    check(pr::served_fixed_depth_rows(rows, false, Name::fast) == rows, "FAST binds the fixed depth band");
+    check(pr::served_fixed_depth_rows(rows, false, Name::turbo) == rows, "TURBO binds the fixed depth band");
+    check(pr::served_fixed_depth_rows(rows, false, Name::standard) == 0U, "EXACT keeps the priced schedule");
+    check(pr::served_fixed_depth_rows(rows, false, Name::quality) == 0U, "quality keeps the priced schedule");
+    check(pr::served_fixed_depth_rows(rows, true, Name::fast) == 0U, "the baseline route keeps the priced schedule");
+    check(pr::served_fixed_depth_rows(0, false, Name::turbo) == 0U, "an undeclared model keeps its price");
+}
 }
 int main(int argc,char** argv) try {
     emit=argc==2 && std::string_view(argv[1])=="--fixtures";
     served_speculation_floor_binding();
+    served_fixed_depth_binding();
     pending_weights_inspection();
     route_prune_startup_binding();
     prefill_startup_binding();

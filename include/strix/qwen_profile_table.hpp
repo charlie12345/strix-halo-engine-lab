@@ -80,16 +80,19 @@ inline constexpr Lever table[] = {
      .source = "opt-in FP32 HC streams and FP32 router input in serial decode; FAST gate pending; changes logits",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "fp32-residual-router-v1"}}},
      .omit_builtin_ladder = true},
-    // Opt-in (explicit =1): the TURBO default it had is withdrawn because gate v2 FAILs it in FAST and in TURBO windows
-    // and no promotion band can be sealed without a PASS (tools/strix-gate/promote.py). The loader admits it only on
-    // the route it runs (Qwen4 native Q8_0, eager HIP C1 text decode: the CLI and the single HTTP route http_batch 0);
-    // an explicit =1 additionally admits the shared HTTP cohort, where dense projections retain the per-member operand
-    // form. Measured speed when on: plain decode -11 %, MTP -2.2 % decode time.
-    {.name = "decode_iu4", .env = "STRIX_QWEN_DECODE_IU4", .option = "", .value = {},
-     .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, false},
+    // TURBO default with its calibrated pack only: the column runs the rotated IU4 pack (iu4r-h256-v1, H256 + LDLQ) found
+    // beside the model file (strix/decode_iu4_pack.hpp) when the model description pins its content identity
+    // ([gates] turbo_decode_iu4_packs); without such a pack the column declines (load-time RTN copies fail gate v2 in
+    // FAST and TURBO: replay KL 0.0435, top-1 0.924, dNLL +0.036). FAST stays opt-in (the pack fails FAST: free KL
+    // 0.0373 > 0.02). The loader admits it only on the route it runs (Qwen4 native Q8_0, eager HIP C1 text decode: the
+    // CLI and the single HTTP route http_batch 0); an explicit =1 additionally admits the shared HTTP cohort, where
+    // dense projections retain the per-member operand form. Measured speed of the RTN copies (same bytes and rows
+    // family): plain decode -11 %, MTP -2.2 % decode time.
+    {.name = "decode_iu4", .env = "STRIX_QWEN_DECODE_IU4", .option = "", .value = {"", "", "", "1"},
+     .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, true},
      .runnable = {false, true, false, true}, .target = "load-time IU4 g64 dense decode projections, plain step and windows",
-     .off = "0", .source = "opt-in Qwen4 HIP C1 decode; gate v2 FAIL in FAST and TURBO (k-gatev2-q4k-l2048-r120: "
-                           "replay KL 0.0435, top-1 0.924, dNLL +0.036 over 3,360 held-out rows, every class fails)",
+     .off = "0", .source = "TURBO: the rotated LDLQ pack beside the model (gate v2 TURBO PASS, k-gatev2-q4k-l2048-r120: "
+                           "replay KL 0.0137, top-1 0.956, dNLL +0.0048; free KL 0.0373); FAST opt-in (free KL > 0.02)",
      // Scoped arm (pi-quality, STRIX_TURBO_ONFLY_GROUPS=gdn_out,shared_expert, all 40 layers, 0.357 GB of copies):
      // FAIL FAST (replay dNLL +0.0188, free KL 0.041) and FAIL TURBO windows (code32-b dNLL +0.124): RTN g64 needs
      // calibration (decode_q4 pack) or rotation, not a narrower scope.
@@ -155,18 +158,23 @@ inline constexpr Lever table[] = {
      .kind = Kind::bit_changing, .ready = {true, false, true, false}, .runnable = {false, false, false, true},
      .target = "idxproj16", .off = "0", .source = "turbo ahead of qualification; changes logits",
      .provisional = {false, false, false, true}, .identity = {{{"0", "v1"}, {"1", "v1"}}}},
-    // TURBO default is the record value 0 (exact scorer; 256K TURBO record) until the repaired WMMA scorer is measured.
     {.name = "index_score_wmma", .env = "STRIX_PREFILL_INDEX_SCORE_WMMA", .option = "",
-     .value = {}, .builtin = "0",
+     .value = {"", "", "", "1"}, .builtin = "0",
      .kind = Kind::bit_changing, .ready = {true, false, true, false}, .runnable = {false, true, false, true},
      .target = "idxscore16 (=1), tall BF16 pooled idxscore16 (=2)", .off = "0",
-     .source = "explicit FAST/TURBO candidate; TURBO default held at the exact-scorer record until the kernel repair",
+     .source = "TURBO incumbent ahead of qualification; tall score is an explicit FAST/TURBO candidate",
      .provisional = {false, false, false, true}, .identity = {{{"0", "v1"}, {"1", "v1"}, {"2", "idxscore16-tall-v1"}}}},
     {.name = "qsa_attend_tr8", .env = "STRIX_PREFILL_QSA_ATTEND_TR8", .option = "",
      .value = {}, .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, false},
      .runnable = {false, true, false, true}, .target = "eight-row group-major BF16-KV attend", .off = "0",
      .source = "explicit FAST/TURBO candidate on the batched eight-head route; identity and timing pending",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "qsa-tr8-v1"}}},
+     .env_flag_match = EnvFlagMatch::exact, .omit_builtin_ladder = true},
+    {.name = "qsa_threshold", .env = "STRIX_PREFILL_QSA_THRESHOLD", .option = "",
+     .value = {}, .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, false},
+     .runnable = {false, false, false, true}, .target = "sampled threshold on staged BF16 panel index scoring", .off = "0",
+     .source = "explicit TURBO candidate for wide long-context QSA; identity and timing pending",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "qsa-threshold-v1"}}},
      .env_flag_match = EnvFlagMatch::exact, .omit_builtin_ladder = true},
     // Explicit draft outside READY (strix/prefill_identity.hpp qsa_union_cap_active): N > 0 caps the selected union of the
     // FAST QSA prefill route and changes attention; 0 keeps the exact selection. Every N shares one implementation
@@ -257,6 +265,16 @@ inline constexpr Lever table[] = {
      // Route-gated: the bit is live only on the FP16 WMMA prefill route, which EXACT never resolves, so an explicit
      // =1 under EXACT keeps the reference bits (unchanged READY behaviour).
      .exact_reference = "1"},
+    // Prompt packet (gate v2 FAST PASS and TURBO PASS): the off-grid prompt remainder as one partial T-owner block.
+    // The builtin is the tail ladder. FAST (TURBO contains it) runs it where its sealed promotion
+    // qwen-hip-prompt-packet-fast decides the regime (gfx1151, prompts 9,456..12,528, one lane; ladder_rows below);
+    // outside that band no row decides and the tier below runs. EXACT and quality leave it alone (identity bytes
+    // unchanged); the drivers also gate it on a fast prefill component (prompt_packet_admitted). Off: "0".
+    {.name = "prompt_packet", .env = "STRIX_PREFILL_PROMPT_PACKET", .option = "",
+     .value = {"", "1", "", ""}, .builtin = "0", .kind = Kind::bit_changing,
+     .ready = {true, true, true, true}, .runnable = {false, true, false, true},
+     .target = "one partial T-owner block for the off-grid prompt remainder", .off = "0",
+     .source = "native prefill identity registry candidate and its route/master admission", .identity = {{{"0", "v1"}, {"1", "pkt-v1"}}}},
     {.name = "moe_small", .env = "STRIX_QPF2K_MOE_SMALL", .option = "",
      .value = {"", "", "", ""}, .builtin = "0", .kind = Kind::exact,
      .ready = {true, false, true, false}, .runnable = {true, false, true, true},
@@ -396,6 +414,7 @@ inline constexpr ::strix::profile::LadderRow ladder_rows[] = {
     ::strix::profile::incumbent_cell("gdn_fp16_chunk", "1", Name::turbo, ::strix::profile::kProvisionalBeforeLadder, "v1"),
     ::strix::profile::incumbent_cell("gdn_gates_f16", "1", Name::turbo, ::strix::profile::kProvisionalBeforeLadder, "v1"),
     ::strix::profile::incumbent_cell("index_proj_wmma", "1", Name::turbo, ::strix::profile::kProvisionalBeforeLadder, "v1"),
+    ::strix::profile::incumbent_cell("index_score_wmma", "1", Name::turbo, ::strix::profile::kProvisionalBeforeLadder, "v1"),
     ::strix::profile::incumbent_cell("ple_rows_f16", "1", Name::turbo, ::strix::profile::kProvisionalBeforeLadder, "v1"),
     // TURBO cap9 timing receipts (band receipts: bound per run to its own FAST reference by bind_band_receipts, so the
     // row decides only on a known execution, the declared lever chain, gfx1151 prefill and the band). Update the
@@ -409,4 +428,6 @@ inline constexpr ::strix::profile::LadderRow ladder_rows[] = {
      .speedup = kCap9Speedup32k, .noise = kCap9Noise, .receipt = kCap9Receipt32k, .identity = "route-prune-v1", .band_bound = true,
      .band_evidence = {{8193, 32768}, {8192}, "Composite gate at 8K; no 32K gate length cited.", false}},
     // Sealed mixed Q4 decode rows are bound here by promotion ID.
+    // Sealed prompt packet (FAST prefill, gfx1151, prompts 9,456..12,528, one lane).
+    promotion_band("qwen-hip-prompt-packet-fast"),
 };

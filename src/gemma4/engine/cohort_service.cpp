@@ -250,8 +250,9 @@ private:
         sv::ApiConfig config;
         config.model_id = "nemotron-bolt-e4b";
         config.engine_description = "Gemma4 plain completion cohort";
-        config.deployment = settings_.deployment;
         const auto& request = settings_.options.request;
+        config.deployment = router_deployment(settings_.deployment, *assets_.backend, request, bool(assets_.drafts),
+                                              strix::profile::name(settings_.options.profile.name));
         config.default_temperature = request.sampling.temperature;
         config.default_top_p = request.sampling.top_p;
         config.default_top_k = request.sampling.top_k;

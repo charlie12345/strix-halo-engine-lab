@@ -1899,7 +1899,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
                     if (gpu_direct) ops.quiesce_idle();
                 };
             }
-            auto scheduling = gs::glm_cohort_scheduling(cc);
+            auto scheduling = gs::glm_cohort_scheduling(cc, short_first);
             if (cc.lane_spec == sv::PairLaneSpec::speculate) {
                 std::string caps;
                 for (const auto depth : scheduling.max_draft_by_live) {
@@ -2433,6 +2433,15 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             const auto q = queue.snapshot();
             return sv::ServeCapacity{slots, lead.stats().active, std::nullopt, q.queued};
         };
+        {
+            // Replica router admission: the pair hello's own identity (model pack metadata hash and the hash of the
+            // resolved configuration both ranks agree on), so two workers admit each other only on equal routes.
+            char weights[17], levers[24];
+            std::snprintf(weights, sizeof weights, "%016llx", static_cast<unsigned long long>(hello.model_hash));
+            std::snprintf(levers, sizeof levers, "cfg=%016llx", static_cast<unsigned long long>(hello.identity_hash));
+            sv::bind_worker_execution_identity(config.deployment, "glm", weights,
+                eff.product ? strix::profile::name(eff.product->profile) : "default", levers);
+        }
         config.default_thinking = true;  // the GLM generation prompt ends inside <think>
         config.sampling_policy = lead.supports_sampling() ? "sampling-v1" : "reject";
         config.prepare_job = [](const sv::HttpRequest&, const sv::Json& body, sv::GenerationJob& job) {

@@ -1912,9 +1912,10 @@ def qual(a):
             if promotion:
                 baseline = records[a.ref]
                 candidate = verify_promotion_pair(records, case, a.cand, ra_info, baseline, labels_sha)
-                # Head dumps bind the full prompt through the frozen IDs. A step capture
-                # starts with the last prompt position and binds it through the logit bytes.
-                if head:
+                # Head dumps and selected-tail spools bind the full prompt through the frozen IDs
+                # (prompt_bound). A step capture starts with the last prompt position and binds it
+                # through the logit bytes.
+                if prompt_bound:
                     promotion_lengths.add(len(manifest[case]))
                 elif a.format == "steps":
                     promotion_lengths.add(ra_info["first_position"] + 1)

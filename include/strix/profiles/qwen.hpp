@@ -9,6 +9,7 @@
 #include "strix/session/kv_precision.hpp"
 #include <deque>
 #include <array>
+#include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <optional>
@@ -29,6 +30,7 @@ using ::strix::profile::Entry;
 using ::strix::profile::name;
 using ::strix::profile::kind_name;
 using ::strix::profile::status_name;
+using ::strix::profile::promotion_band;  // sealed promotion rows of ladder_rows[]
 #include "strix/qwen_profile_table.hpp"
 inline std::span<const Lever> levers() { return table; }
 // The IU4 contract of decode_iu4 (strix/lowprec/iu4_route.hpp): resident copies of the Q8_0 dense projections, 0.50x
@@ -52,6 +54,13 @@ inline constexpr std::string_view kTurboVersion = "qwen-turbo-v1";
 // owner already pays the draft row. STRIX_SERVE_SPEC_FLOOR=0/1 overrides the binding.
 [[nodiscard]] constexpr bool served_speculation_floor(bool model_declares, bool baseline, Name tier) noexcept {
     return model_declares && !baseline && (tier == Name::fast || tier == Name::turbo);
+}
+// Served fixed depth band (serve::CohortConfig::fixed_depth_rows, serve::FixedServeDepth): the model data's
+// [drafter.policy.fixed_depth_rows] rows in FAST and TURBO, 0 on the baseline route, in EXACT and quality (the incumbent
+// priced schedule). Scheduling only: the served ids do not depend on the draft depth. STRIX_SERVE_FIXED_DEPTH overrides.
+[[nodiscard]] constexpr std::uint32_t served_fixed_depth_rows(std::int64_t model_rows, bool baseline, Name tier) noexcept {
+    return model_rows > 0 && !baseline && (tier == Name::fast || tier == Name::turbo)
+        ? static_cast<std::uint32_t>(model_rows) : 0U;
 }
 // KV precision (--kv, strix/session/kv_precision.hpp): native BF16; the HIP 8-bit form is int8 (kv-int8-tok-v1, admitted
 // routes in validate_resolved_attention_kv_storage). gfx1151 has no FP8, so --kv fp8 is refused. The TURBO default is

@@ -337,6 +337,17 @@ reason, gap target and elapsed time since the oldest token delivery.
 The window closes when the slots fill or the deadline elapses. Queue control
 wakeups leave the deadline in effect.
 
+The HTTP server reports its open client connections to the session. A request
+that reaches the idle cohort while no connection is open beyond the live and
+queued requests starts at once: no other client can submit inside the window,
+so a lone request no longer waits the gather (15 ms on Qwen). A burst client
+opens its connections before it sends, and an idle kept-alive connection also
+counts, so both keep the gather. Without a reported count (library use, an
+external shell) the gather is unchanged. `STRIX_SERVE_ARRIVAL_GATHER_LONE=0`
+restores the fixed wait. Capabilities report `arrival_gather_lone_skip`, and
+the server log prints `strix-arrival-gather/v1` on the first skip and every
+256th. This is scheduling only: every request's ids equal its lone run.
+
 `STRIX_SERVE_BURST_ONE_PASS=1` (default off) lets an idle cohort's prompt group
 fill the executor's certified single physical pass (up to 64 members), and
 `STRIX_SERVE_ARRIVAL_GATHER_MAX_MS` (default 300) caps an idle gather that
@@ -394,7 +405,11 @@ prompt call first runs the open task to its end. A burst-prefix checkpoint
 piece and a continuation after a restored prefix keep the whole call of the
 unbounded schedule. On a two-rank pair the replica sends the whole prompt to
 the follower once per pieced prompt with each piece's scope; whole prompts keep
-their incumbent message.
+their incumbent message. The DeepSeek V4.1 cohort route steps its device
+prefill pieces (`rank R: cohort prompt pieces: ...`; it declines with
+`reason=one-piece` when one device piece holds the whole context). The MiniMax
+cohort route reads its engine unit (a chunk or a chunk group) in layer slices,
+pieces of a quarter of `--max-rows` (`minimax prompt pieces: ...`).
 
 Measure a joiner with `scripts/bench/common/joiner_gap.py --port P --incumbents N`
 against a running server: N streaming chats decode, then one long prompt joins.

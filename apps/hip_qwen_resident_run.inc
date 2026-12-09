@@ -73,6 +73,7 @@
             request.tiled_prefill = request.schedule_extensions = true;
             request.schedule_defer = false;
             request.ladder_tail_rows = options.known_prefix_ladder_tail_rows;
+            request.prompt_packet = strix::prompt_packet_admitted(strix::decode_cli::numerical_profile_pair(options).fast_components);
             strix::KnownPromptChunkCursor cursor(request, *known_prefix_backend, tiled_only);
             for (auto& tail : known_tail_backends) cursor.set_tail_backend(*tail);
             strix::pair::PrefillFramePlan frames;

@@ -31,6 +31,12 @@ inline void validate_known_window_output_policy(KnownWindowOutputPolicy policy) 
         case KnownWindowOutputPolicy::state_only:return "state-only";}
     throw std::invalid_argument("unknown known-window output policy");
 }
+// An all-rows owner stages logical_rows full-vocabulary rows; one block delivers 1..logical_rows of them (a
+// prompt packet runs the m < T remainder as one partial block on the T owner).
+[[nodiscard]] constexpr bool known_window_all_rows_block_fits(std::uint64_t rows, std::uint64_t vocabulary,
+    std::uint64_t staging_values) noexcept {
+    return rows && vocabulary && rows <= staging_values / vocabulary;
+}
 [[nodiscard]] inline bool known_window_produces_logits(KnownWindowOutputPolicy policy,
     std::uint32_t row,std::uint32_t rows) {
     validate_known_window_output_policy(policy);

@@ -594,8 +594,8 @@ ServePreparation prepare_serve(int argc,char** argv) {
                 "  STRIX_G4_PREFILL_PACKED_PLE=1 (FAST/TURBO, device backend: packed Q4_K/Q6_K PLE in v1 WMMA prefill, as the CLI)\n"
                 "profiles: --profile exact|fast|turbo|quality (default: exact; explicit options and env win); the MTP drafter is found at\n"
                 "  <model dir>/drafter-mtp unless --draft-mtp DIR is given; --draft off or STRIX_G4_DRAFT=0 disables it\n"
-                "common: --slots N (alias of --streams, 1..8), --context N (context capacity in positions, default the native limit)\n"
-                "  STRIX_G4_LANE_SPEC=1 admits up to 64 MTP serving slots through bounded passes\n"
+                "common: --slots N (alias of --streams), --context N (context capacity in positions, default the native limit)\n"
+                "  up to 8 serving slots; STRIX_G4_LANE_SPEC=1 allows up to 64 for non-packed requests without input continuation\n"
                 "deployment: --deploy FILE|auto [--deploy-check] [--deploy-node INDEX for replica inventory]\n"
                 "  a spec pinning topology pipeline|disaggregated runs the two-node prompt pipeline: --rank 0|1 --peer HOST\n"
                 "  [--transport usb4auto|usb4gpu|tcp]; rank 1 serves (one slot), rank 0 runs the prompt stage\n";

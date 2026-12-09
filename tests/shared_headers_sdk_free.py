@@ -16,6 +16,7 @@ NATIVE_HEADERS = {
     "include/strix/spec/mtp/hip_mtp_target_window.hpp",  # HIP event of the native MTP target window.
     "src/moe_core/hip_h32.hpp",  # HIP body of the H32 IQ4_NL expert operand.
     "src/attn_core/sparse_block_indexer_wmma.hpp",  # HIP WMMA body of the sparse-block indexer score (QSA prefill).
+    "src/attn_core/qsa_threshold_select.hpp",  # HIP threshold cut, candidate select and launch of the QSA panel score.
     "src/core/bf16_rows_f16.hpp",  # HIP launch of the BF16 rows on the shared FP16 dense tall body (PLE prefill).
     "src/core/hip_q8_c1_gemv.hpp",  # HIP body of the shared C1 Q8 GEMV load and row-schedule traits.
     "src/core/hip_rows_pair.hpp",  # HIP body of the shared two-matrix rows launch (row trait per caller).

@@ -28,6 +28,11 @@ endif()
 strix_servespec_host_test(NAME strix-cohort-decode-tests
     SOURCES tests/cohort_decode_tests.cpp
     LIBS strix_serve)
+# Round class price (post-draft priced rounds): the depth class is priced before drafting, every drafted row is
+# verified, prose keeps one draft per lane without probes, code takes the joint class, ids == solo.
+strix_servespec_host_test(NAME strix-cohort-round-class-tests
+    SOURCES tests/cohort_round_class_tests.cpp
+    LIBS strix_serve)
 # Stepped prompts: bounded pieces over a whole-prompt prefill task run the whole call's units in order.
 strix_servespec_host_test(NAME strix-stepped-prompt-tests
     SOURCES tests/stepped_prompt_tests.cpp

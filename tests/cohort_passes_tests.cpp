@@ -1,5 +1,6 @@
 #include "strix/cohort_step_plan.hpp"
 #include "strix/exec/graph_submission.hpp"
+#include "strix/known_window_cohort.hpp"
 #include "strix/serve/cohort_passes.hpp"
 #include "strix/serve/cohort_regimes.hpp"
 #include "strix/serve/pair_forward_graph.hpp"
@@ -7,6 +8,7 @@
 #include <array>
 #include <cstdio>
 #include <optional>
+#include <vector>
 
 namespace {
 
@@ -462,6 +464,46 @@ void active_row_coverage() {
     check(rejected, "reject invalid prefix", 16, 16);
 }
 
+void test_exact_routed_union_row_sources() {
+    constexpr unsigned lanes = 8U;
+    std::array<strix::serve::CohortRowPrefix, lanes> windows{};
+    std::array<strix::ExecutionMemoryBinding, lanes> scratch{};
+    std::array<strix::ExecutionRuntimeResources, lanes> resources{};
+    std::array<strix::SessionStateMemoryBinding, lanes> states{};
+    for (std::size_t lane = 0; lane < lanes; ++lane) {
+        const auto width = lane % 2U == 0U ? 2U : 4U;
+        windows[lane] = {width, width - 1U};
+        scratch[lane].execution_identity = width;
+        resources[lane].scratch = &scratch[lane];
+    }
+    const auto order = strix::serve::plan_cohort_row_order(windows);
+    std::vector<strix::ExecutionDispatchContext> rows;
+    for (const auto [lane, index] : order.rows) {
+        auto& row = rows.emplace_back();
+        row.execution_identity = scratch[lane].execution_identity;
+        row.position = 10U * lane + index;
+        row.resources = &resources[lane];
+        row.session_state_memory = &states[lane];
+    }
+    check(order.active == 16U && rows.size() == 24U, "mixed C8 physical and active rows", lanes, 24U);
+    check(!strix::known_window_row_source_follows(rows, 1U), "single windows reject foreign sources", lanes, 24U);
+
+    const strix::KnownWindowCohortScope cohort;
+    for (std::size_t row = 0; row < rows.size(); ++row)
+        check(strix::known_window_row_source_follows(rows, row), "EXACT union admits distinct window sources", lanes, 24U);
+
+    // Packed rows 1 and 2 are consecutive active rows of the R4 lane.
+    const auto valid = rows[2];
+    rows[2].execution_identity = rows.front().execution_identity;
+    check(!strix::known_window_row_source_follows(rows, 2U), "reject a foreign identity within a lane", lanes, 24U);
+    rows[2] = valid;
+    rows[2].resources = rows.front().resources;
+    check(!strix::known_window_row_source_follows(rows, 2U), "reject foreign scratch within a lane", lanes, 24U);
+    rows[2] = valid;
+    ++rows[2].position;
+    check(!strix::known_window_row_source_follows(rows, 2U), "reject a position gap within a lane", lanes, 24U);
+}
+
 }  // namespace
 
 int main() {
@@ -471,6 +513,7 @@ int main() {
     pair_forward_capture();
     chunk_coverage();
     active_row_coverage();
+    test_exact_routed_union_row_sources();
     served_regimes();
     wide_operator_tiles();
     wide_band_tiles();

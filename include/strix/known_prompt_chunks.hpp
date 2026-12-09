@@ -61,6 +61,9 @@ struct KnownPromptChunkRequest {
     bool schedule_extensions = false;
     // STRIX_QPF2K_SCHED bit 2 (deferred block completion) for this request; false drops it (qpf2k::cli_sched_defers).
     bool schedule_defer = true;
+    // The READY prompt packet admitted for this request (prompt_packet_admitted: FAST prompt arithmetic, option on):
+    // the off-grid remainder after the T blocks runs as one partial T-owner block. False keeps the ladder.
+    bool prompt_packet = false;
     // The configured tail ladder (descending) for the S3 eligibility check; empty: the set tail backends' sizes.
     std::vector<std::uint32_t> ladder_tail_rows{};
     GreedyEmissionHook emission_hook{};

@@ -215,6 +215,15 @@ inline std::uint32_t cohort_priced_rows() {
     }();
     return rows;
 }
+// A decoder that prices each round's depth class before drafting (serve::round_class_price_enabled, FAST/TURBO) never
+// drafts rows it will not verify and never pays a partial owner, so its budget is the joint cycle's (32 rows: up to 4 rows
+// per lane at 5..8 lanes); the class price then picks one step (16 rows) or the joint rows per round from the lanes'
+// acceptance and the measured round walls. STRIX_COHORT_ROWS set keeps its value either way.
+inline std::uint32_t cohort_priced_rows(bool class_priced_rounds) {
+    char buffer[8]{};
+    if (class_priced_rounds && !detail::cohort_setting("STRIX_COHORT_ROWS", buffer)) return cohort_joint_rows();
+    return cohort_priced_rows();
+}
 // The priced cycle's row budget at `lanes` lanes, at least two rows per lane: every pricer of the decoder's draft rows
 // (the by-live table and a regime's per-round cap) uses it, so a narrower step (STRIX_COHORT_STEP_ROWS=8) splits the
 // round into more chunks instead of leaving every lane without a draft (8 rows / 8 lanes = the certain row only).
@@ -222,6 +231,9 @@ inline std::uint32_t cohort_priced_rows() {
     return priced_rows > 2U * lanes ? priced_rows : 2U * lanes;
 }
 inline std::uint32_t cohort_priced_budget(std::uint32_t lanes) { return cohort_priced_budget(cohort_priced_rows(), lanes); }
+inline std::uint32_t cohort_round_budget(std::uint32_t lanes, bool class_priced_rounds) {
+    return cohort_priced_budget(cohort_priced_rows(class_priced_rounds), lanes);
+}
 // A budget group of at most 8 rows runs the default small plan (STRIX_COHORT_SMALL_DEFAULT=1|0, default cohort_auto()).
 inline bool cohort_small_default() {
     static const bool enabled = [] {

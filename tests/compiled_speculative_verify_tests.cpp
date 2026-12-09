@@ -673,6 +673,17 @@ void prefill_hc_fold_host_test(const strix::ModelContract& model) {
     expect(prefill_fold_steps(steps, first, true, true, all) == 2U &&
         prefill_fold_steps(steps, first, true, true, [first](auto i) { return i != first + 2U; }) == 0U,
         "an eligible layer boundary folds only when the next HC uses the same full rows");
+    expect(core::hc::prefill_combined_row_is_private(steps, first),
+        "the folded MLP injection is the sole consumer of the combined row");
+    auto other_consumer = steps;
+    other_consumer.back().dependencies.push_back(steps[first].id);
+    expect(!core::hc::prefill_combined_row_is_private(other_consumer, first),
+        "a later consumer requires the combined row to be materialized");
+    other_consumer.back().dependencies.pop_back();
+    other_consumer[first + 1U].dependencies.clear();
+    expect(!core::hc::prefill_combined_row_is_private(other_consumer, first) &&
+        !core::hc::prefill_combined_row_is_private(steps, steps.size()),
+        "private rows require a valid combine and inject dependency");
     stateful[first + 2U].writes_state = PersistentState::attention_kv;
     expect(prefill_fold_steps(stateful, first, true, true, all) == 0U,
         "a persistent-state writer cannot move ahead of its logical step");

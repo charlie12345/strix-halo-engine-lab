@@ -240,9 +240,9 @@ void test_phase_programs() {
                 std::size_t packed = 0U;
                 if (path == Path::packed) {
                     if (first) {
-                        auto incompatible = std::array{work[0], work[1]};
-                        incompatible[1].positions = 101U;
-                        check(cohort.packable_prompt_prefix(incompatible) == 1U,
+                        auto mismatched = std::array{work[0], work[1]};
+                        mismatched[1].positions = 101U;
+                        check(cohort.packable_prompt_prefix(mismatched) == 1U,
                               "members of a packed pass must use the same scoped prompt route");
                     }
                     packed = cohort.packable_prompt_prefix(work);

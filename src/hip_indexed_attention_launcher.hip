@@ -4982,7 +4982,10 @@ __device__ __forceinline__ void attention_output_rows_window_group_form(const Vi
     float sum[G];
 #pragma unroll
     for (unsigned h = 0; h < G; ++h) sum[h] = 0.0F;
-    constexpr unsigned B = 8U;
+    // Slots per prefetched batch. Every head's chain is the same in any batch size (ascending slots, one expression
+    // in the batches and the tail); twelve heads take four-slot batches so the batch's scalars and the values
+    // live across the loop fit the SGPR file (eight-slot batches spilled 7-10 SGPRs).
+    constexpr unsigned B = G > 6U ? 4U : 8U;
     const auto full = count / B * B;
     using Raw = std::conditional_t<Int8, float, std::uint16_t>;
     const auto raw_at = [&](std::uint32_t token) -> Raw {

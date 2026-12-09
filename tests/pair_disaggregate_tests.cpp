@@ -213,6 +213,63 @@ void budget_overlap() {
     // Overlap never costs time on the same plan.
     require(pd::budget(by_piece, link, timings, false, true).extra_us <= stop_and_send.extra_us + 1e-9,
         "overlap on the piece order is no slower than stop-and-send");
+    // D1 of the review: in piece order ready_layer is not monotone across the frames of a window (the frames of the
+    // second piece's first layers follow the frame that closed the first piece at the last layer). Two pieces on
+    // every layer, one frame per (piece, layer): a0 .. a4, b0 .. b4, continuation.
+    static constexpr std::array<state::Piece, 2> two_pieces{{
+        {"a", 0, state::Owner::per_rank, state::Extent::fixed, kFrameBytes, 5, 0, 1, 1, 0, ""},
+        {"b", 1, state::Owner::per_rank, state::Extent::fixed, kFrameBytes, 5, 0, 1, 1, 0, ""},
+    }};
+    static constexpr state::Family two_family{"synthetic-two-pieces", "N", two_pieces, 1};
+    constexpr std::array<std::uint64_t, 1> one_window{4};
+    constexpr std::array one_time{20'000.0};
+    const auto two = [&](pd::Order order) {
+        return pd::Plan(two_family, one_window, std::span<const std::size_t>{}, logits.size(), kFrameBytes, order);
+    };
+    const auto two_piece = two(pd::Order::pieces), two_layer = two(pd::Order::layers);
+    require(two_piece.frames().size() == 11U && two_piece.layers() == 5U && two_piece.frames()[4].ready_layer == 4U &&
+            two_piece.frames()[5].ready_layer == 0U, "piece order: the second piece restarts at layer 0");
+    // A link fast enough that the wire idles between layers: when a frame is ready decides the price.
+    const strix::dist::LinkCost fast{40.0, 1.0, 0.0};
+    const auto frame_us = [&](const pd::Frame& frame) {
+        return fast.exchange_us(frame.bytes + sizeof(strix::pair::PipeHeader) + 24U) + 4.0 * fast.latency_us;
+    };
+    // Independent price of the same schedule: a frame is ready when its window has run through the highest layer
+    // of any frame up to it (compute already spent is not returned), the producer stages frame i only once frame
+    // i - 1 left the wire (two slots), and the wire sends in order.
+    const auto reference_extra = [&](const pd::Plan& plan) {
+        double producer = fast.exchange_us(sizeof(pd::detail::Hello)), wire = producer;
+        double through = 0.0;
+        for (std::size_t i = 0; i < plan.frames().size(); ++i) {
+            const double reached = std::max(through, (static_cast<double>(plan.frames()[i].ready_layer) + 1.0) /
+                                                         static_cast<double>(plan.layers()));
+            producer += one_time[0] * (reached - through);
+            through = reached;
+            if (i >= 2U) producer = std::max(producer, wire);
+            wire = std::max(wire, producer) + frame_us(plan.frames()[i]);
+        }
+        return wire - one_time[0];
+    };
+    const auto two_stop = pd::budget(two_piece, fast, one_time);
+    const auto two_piece_overlap = pd::budget(two_piece, fast, one_time, false, true);
+    const auto two_layer_overlap = pd::budget(two_layer, fast, one_time, false, true);
+    // The frames from b0 on (six of them) all wait for the whole window: that is the least the piece order exposes.
+    double behind = 0.0;
+    for (std::size_t i = 5; i < two_piece.frames().size(); ++i) behind += frame_us(two_piece.frames()[i]);
+    const auto report = [&](const char* what) {
+        return std::string(what) + ": piece order with overlap " + std::to_string(two_piece_overlap.extra_us) +
+               " us, reference " + std::to_string(reference_extra(two_piece)) + " us, exposed tail " + std::to_string(behind) +
+               " us, stop-and-send " + std::to_string(two_stop.extra_us) + " us, layer order " +
+               std::to_string(two_layer_overlap.extra_us) + " us";
+    };
+    if (std::abs(two_piece_overlap.extra_us - reference_extra(two_piece)) > 1e-6 * reference_extra(two_piece))
+        throw std::runtime_error(report("layer overlap misprices a piece-ordered plan"));
+    if (two_piece_overlap.extra_us < behind - 1e-6) throw std::runtime_error(report("priced below the exposed tail"));
+    if (two_piece_overlap.extra_us > two_stop.extra_us + 1e-6) throw std::runtime_error(report("overlap slower than stop-and-send"));
+    if (two_piece_overlap.extra_us < two_layer_overlap.extra_us - 1e-6)
+        throw std::runtime_error(report("the piece order hides more than the layer order"));
+    require(std::abs(two_layer_overlap.extra_us - reference_extra(two_layer)) <= 1e-6 * reference_extra(two_layer),
+        "the layer order is priced by the same rule");
     if (std::getenv("STRIX_PAIR_TEST_VERBOSE"))
         std::cout << "synthetic exposed tail: window-granular " << stop_and_send.extra_us << " us, layer-overlapped "
                   << overlapped.extra_us << " us" << std::endl;
@@ -391,6 +448,7 @@ void cancel_decoder(bool at_continuation) {
     consumer.join();
     require(decoder.is(pd::TransferResult::cancelled) && received.stage == pd::Stage::cancelled,
         "a cancelled decoder reports cancelled");
+    require(received.absorbed_error().empty(), "a stop at a polling point absorbed no error");
     require(publications == 0 && lease.released(), "a cancelled import is never published and frees its slot");
     require(producer.threw(), "the producer learns that the hand-off did not commit");
     if (at_continuation) require(restores == state_ranges, "every state byte had landed: only publication was withheld");
@@ -433,7 +491,38 @@ void cancel_blocked_wait() {
     release = true;
     source_thread.join();
     require(decoder.is(pd::TransferResult::cancelled) && lease.released(), "an interrupted wait is a cancellation");
+    require(!received.absorbed_error().empty(), "the error that ended the interrupted wait is kept in the progress");
     require(producer.threw(), "the producer's transfer fails");
+}
+
+// D3 of the review: a real fault that happens while the cancel flag is set is still reported as cancelled (nothing
+// is published either way), and its text is not lost.
+void cancel_keeps_fault_text() {
+    const auto plan = plan_in(pd::Order::layers);
+    Mailboxes boxes;
+    End source(boxes, 0), dest(boxes, 1);
+    Lease lease;
+    pd::Progress received;
+    std::atomic<bool> cancel{false};
+    unsigned publications = 0;
+    Outcome decoder;
+    std::thread consumer([&] {
+        decoder = capture([&] {
+            return pd::receive(dest, plan, leased_request(), [&](const pd::Range&, std::span<const std::byte>) {
+                cancel = true;
+                throw std::runtime_error("restore failed: device lost");
+            }, [&](std::span<const std::byte>, std::shared_ptr<void>) { ++publications; }, {}, lease.hook(),
+                pd::Control{[&] { return cancel.load(); }, &received});
+        });
+    });
+    const auto producer = capture([&] {
+        return pd::send(source, plan, leased_request(), [](std::uint64_t) {}, fill, write_logits);
+    });
+    consumer.join();
+    require(decoder.is(pd::TransferResult::cancelled) && received.stage == pd::Stage::cancelled && publications == 0 &&
+            lease.released(), "a fault under a set cancel flag is a cancellation: nothing published, the lease released");
+    require(received.absorbed_error() == "restore failed: device lost", "the fault's own text is kept");
+    require(producer.threw(), "the producer learns that the hand-off did not commit");
 }
 
 // The decoder publishes, then the link dies under its final acknowledgement. The request is visible exactly once on
@@ -548,6 +637,7 @@ int main() {
         cancel_decoder(false);
         cancel_decoder(true);
         cancel_blocked_wait();
+        cancel_keeps_fault_text();
         cancel_before_streaming();
         ack_lost_after_publish();
         reservation_refused();

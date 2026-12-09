@@ -16,10 +16,13 @@
 #include <cstring>
 #include <limits>
 #include <functional>
+#include <exception>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -194,8 +197,10 @@ struct Budget {
         double run = 0.0;   // share of this window already computed (layer overlap)
         for (std::size_t i = plan.first_frame(win); i < plan.first_frame(win + 1U); ++i) {
             if (layer_overlap) {
-                const double through = static_cast<double>(std::uint64_t{plan.frames()[i].ready_layer} + 1U) /
-                                       static_cast<double>(plan.layers());
+                // Monotone within a window: in piece order a frame of a later piece carries an earlier layer than
+                // the frame before it, and compute already spent is not returned (send() keeps the same bound).
+                const double through = std::max(run, static_cast<double>(std::uint64_t{plan.frames()[i].ready_layer} + 1U) /
+                                                         static_cast<double>(plan.layers()));
                 producer += elapsed * (through - run);
                 run = through;
             }
@@ -242,6 +247,21 @@ struct Progress {
     // Decoder: the request was published and the final acknowledgement did not complete. The request is visible
     // here; the producer cannot know and must deduplicate by Request::id.
     std::atomic<bool> ack_uncertain{false};
+    // Text of an exception that a cancellation absorbed. A side whose cancel flag is set reports `cancelled` for
+    // any exception (a wait interrupted by aborting the link ends in one by design), so a real fault raised at the
+    // same moment would otherwise leave no trace. Empty when the side stopped at a polling point.
+    [[nodiscard]] std::string absorbed_error() const {
+        const std::lock_guard lock(absorbed_mutex_);
+        return absorbed_;
+    }
+    void note_absorbed(std::string text) {
+        const std::lock_guard lock(absorbed_mutex_);
+        absorbed_ = std::move(text);
+    }
+
+private:
+    mutable std::mutex absorbed_mutex_;
+    std::string absorbed_;
 };
 
 // Cancellation and observation of one side. `cancelled` is polled before every window and frame up to the
@@ -304,6 +324,15 @@ inline void count_frame(const Control& control, std::size_t bytes) noexcept {
     if (!control.progress) return;
     control.progress->frames.fetch_add(1U, std::memory_order_relaxed);
     control.progress->bytes.fetch_add(bytes, std::memory_order_relaxed);
+}
+// Inside a handler: records the text of the exception being handled before a cancellation replaces it.
+inline void note_absorbed(const Control& control) noexcept {
+    if (!control.progress) return;
+    try {
+        try { throw; }
+        catch (const std::exception& e) { control.progress->note_absorbed(e.what()); }
+        catch (...) { control.progress->note_absorbed("unknown exception"); }
+    } catch (...) {}
 }
 inline TransferResult cancel(dist::Transport& link, const Control& control, const char* why) noexcept {
     try { link.abort(why); } catch (...) {}
@@ -394,7 +423,10 @@ TransferResult send(dist::Transport& link, const Plan& plan, const Request& requ
         // A wait that the canceller interrupted by aborting the link is the cancellation, not a fault.
         bool cancelled = false;
         if (!handed_over) { try { cancelled = detail::stop_requested(control); } catch (...) {} }
-        if (cancelled) return detail::cancel(link, control, "prefill/decode: producer cancelled");
+        if (cancelled) {
+            detail::note_absorbed(control);
+            return detail::cancel(link, control, "prefill/decode: producer cancelled");
+        }
         link.abort("prefill/decode: producer failed");
         detail::enter(control, Stage::failed);
         throw;
@@ -469,7 +501,10 @@ TransferResult receive(dist::Transport& link, const Plan& plan, const Request& r
         }
         bool cancelled = false;
         try { cancelled = detail::stop_requested(control); } catch (...) {}
-        if (cancelled) return detail::cancel(link, control, "prefill/decode: decoder cancelled");
+        if (cancelled) {
+            detail::note_absorbed(control);
+            return detail::cancel(link, control, "prefill/decode: decoder cancelled");
+        }
         link.abort("prefill/decode: decoder failed");
         detail::enter(control, Stage::failed);
         throw;

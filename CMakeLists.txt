@@ -5461,6 +5461,25 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         strix_target_warnings(strix-hip-select-radix3-tests)
         add_test(NAME strix-hip-select-radix3-tests COMMAND strix-hip-select-radix3-tests)
         set_tests_properties(strix-hip-select-radix3-tests PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;attn;exactness")
+        # Device fixtures of the block-tiled paged KV kernels (src/attn_core/paged_kv_block_tiled.hpp) and of the paged
+        # trigram lookup kernels (src/spec/lookup/device_paged_lookup_hip.hpp) against their host references, byte for
+        # byte. Off until their first device build is recorded (-DSTRIX_BUILD_PAGED_KV_LOOKUP_FIXTURES=ON); exit 77 = no device.
+        option(STRIX_BUILD_PAGED_KV_LOOKUP_FIXTURES "Build the paged KV / paged lookup HIP device fixtures" OFF)
+        if(STRIX_BUILD_PAGED_KV_LOOKUP_FIXTURES)
+            foreach(fixture hip-paged-kv-block-tiled hip-device-paged-lookup)
+                string(REPLACE "-" "_" fixture_source "${fixture}")
+                add_executable(strix-${fixture}-tests tests/${fixture_source}_tests.hip)
+                set_target_properties(strix-${fixture}-tests PROPERTIES
+                    HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+                target_include_directories(strix-${fixture}-tests PRIVATE include src "${STRIX_HIP_INCLUDE_DIR}")
+                target_compile_options(strix-${fixture}-tests PRIVATE
+                    -O3 ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
+                target_link_libraries(strix-${fixture}-tests PRIVATE "${STRIX_HIP_RUNTIME_LIBRARY}")
+                strix_target_warnings(strix-${fixture}-tests)
+                add_test(NAME strix-${fixture}-tests COMMAND strix-${fixture}-tests)
+                set_tests_properties(strix-${fixture}-tests PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;exactness")
+            endforeach()
+        endif()
         # Shared EXACT chunk-partial combine device entry point (src/attn_core/chunk_exact_combine.hpp) vs the host rule, output
         # bits, plus the empty-row canary. Needs a gfx1151 device (exit 77 = no device).
         add_executable(strix-hip-chunk-exact-combine-tests tests/hip_chunk_exact_combine_tests.hip)

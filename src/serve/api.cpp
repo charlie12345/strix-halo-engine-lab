@@ -2907,7 +2907,8 @@ struct ApiService::Impl {
             out.set("observed", std::move(o));
         }
         if (config.status_extra) config.status_extra(out);
-        deployment_status(out, config.deployment, queue, config.http_slots);
+        // Same slot source as the status_data route below: status_slots is capacity metadata without slot headers.
+        deployment_status(out, config.deployment, queue, config.status_slots.value_or(config.http_slots));
         return out;
     }
     std::string metrics() {

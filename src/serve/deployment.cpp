@@ -2,8 +2,28 @@
 
 #include <cstdio>
 #include <random>
+#include <stdexcept>
 
 namespace strix::serve {
+
+std::string worker_execution_identity(std::string_view family, std::string_view weights, std::string_view tier,
+    std::string_view levers) {
+    const auto part = [](std::string_view value, const char* name) {
+        if (value.empty() || value.find('|') != std::string_view::npos)
+            throw std::invalid_argument(std::string("worker execution identity: ") + name + " must be non-empty without '|'");
+        return value;
+    };
+    std::string out = "strix-worker-v1|";
+    out.append(part(family, "family")).append("|").append(part(weights, "weights")).append("|");
+    out.append(part(tier, "tier")).append("|").append(levers);
+    return out;
+}
+
+void bind_worker_execution_identity(DeploymentCallbacks& callbacks, std::string_view family, std::string_view weights,
+    std::string_view tier, std::string_view levers) {
+    if (callbacks.execution_identity) return;
+    callbacks.execution_identity = [text = worker_execution_identity(family, weights, tier, levers)] { return text; };
+}
 
 const std::string& worker_instance_id() {
     // Shared by every listener in this process, including custom API status providers.

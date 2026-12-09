@@ -40,6 +40,19 @@ struct DeploymentCallbacks {
     std::function<std::string()> execution_identity;
 };
 
+// The execution identity of a worker for families that do not compose their own (DeploymentCallbacks above):
+// "strix-worker-v1|family|weights|tier|levers". `family` is the registry family key, `weights` a stable digest of the
+// loaded weights that the family already computes (its manifest or pack content identity), `tier` the resolved profile
+// name and `levers` the family's text of every other value that changes tokens (KV storage, drafter, route, rank
+// layout, sampling defaults). Equal text on two workers of one build means equal tokens for the same request.
+// family, weights and tier must be non-empty and free of '|'; levers is the free tail. std::invalid_argument otherwise.
+[[nodiscard]] std::string worker_execution_identity(std::string_view family, std::string_view weights,
+    std::string_view tier, std::string_view levers);
+// Installs worker_execution_identity() as callbacks.execution_identity unless the engine already set one. The text is
+// composed once, here, so a malformed part fails at startup and never on a status probe.
+void bind_worker_execution_identity(DeploymentCallbacks& callbacks, std::string_view family, std::string_view weights,
+    std::string_view tier, std::string_view levers);
+
 // Keep direct backend requests in the same drain accounting without changing generation counters.
 class QueueExternalWork {
 public:

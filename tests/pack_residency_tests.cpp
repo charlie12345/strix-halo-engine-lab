@@ -185,6 +185,97 @@ void test_lane_admission() {
     check(!lane::admits(false, 64U, 2048U, 12288U, lane::kMinRows, lane::kMinOutputs), "STRIX_Q8_ROWS_LANE=0 disables the form");
 }
 
+// The lane cache's placement (src/hip_q8_rows_gemv.hpp lane_weights): take, else open a slab within the budget, else
+// scratch. A fake allocator counts the device allocations one long prompt makes when it first meets every image.
+struct Placement {
+    PackResidencyBudget budget;
+    strix::core::PackSlabArena arena;
+    std::uintptr_t next = 1ULL << 40U;  // fake device addresses
+    unsigned allocations = 0, scratch = 0;
+    std::uintptr_t place(std::uint64_t bytes) {
+        if (!budget.can_admit(bytes)) { ++scratch; return 0U; }
+        std::uintptr_t at = arena.take(bytes);
+        if (at == 0U) {
+            if (const auto slab = arena.slab_for(bytes, budget.budget()); slab != 0U) {
+                arena.add(next, slab);
+                next += slab + 4096U;
+                ++allocations;
+                at = arena.take(bytes);
+            }
+        }
+        if (at == 0U) { ++scratch; return 0U; }
+        if (!budget.admit(bytes)) { arena.release(at, bytes); ++scratch; return 0U; }
+        return at;
+    }
+};
+
+void test_slab_arena() {
+    using strix::core::PackSlabArena;
+    constexpr std::uint64_t mib = 1ULL << 20U;
+    // r0 of the DeepSeek pair: 433 MiB granted, ~1.2 MiB images: one allocation per slab instead of one per image.
+    Placement p;
+    p.budget.resolve_capacity(433U * mib * 16U, 433U * mib * 16U, 0U, PackResidencyBudget::kAuto);
+    check(p.budget.budget() == 433U * mib, "grant = free / 16");
+    const std::uint64_t image = 1200U * 1024U + 40U;  // not a multiple of the alignment
+    std::vector<std::uintptr_t> at;
+    for (int i = 0; i < 400; ++i) at.push_back(p.place(image));
+    const auto admitted = static_cast<std::uint64_t>(std::count_if(at.begin(), at.end(), [](std::uintptr_t a) { return a != 0U; }));
+    check(p.allocations == (433U + 63U) / 64U, "ceil(budget / 64 MiB) allocations, not one per image");
+    check(p.arena.held() <= p.budget.budget(), "slabs never hold more than the budget");
+    check(admitted + p.scratch == 400U && admitted >= 350U, "the budget's images are resident, the rest take scratch");
+    check(p.budget.used() == admitted * image, "the budget counts image bytes as before");
+    bool aligned = true, disjoint = true;
+    for (std::size_t i = 0; i < at.size(); ++i) {
+        if (at[i] == 0U) continue;
+        aligned = aligned && at[i] % PackSlabArena::kAlign == 0U;
+        if (i + 1U < at.size() && at[i + 1U] != 0U && at[i + 1U] > at[i])
+            disjoint = disjoint && at[i + 1U] - at[i] >= image;
+    }
+    check(aligned && disjoint, "images are aligned and do not overlap");
+    // An image larger than a slab gets a slab of its own size; past the unheld budget no slab opens.
+    PackSlabArena big;
+    check(big.slab_for(100U * mib, 433U * mib) == 100U * mib, "a large image opens a slab of its size");
+    check(big.slab_for(10U * mib, 20U * mib) == 20U * mib, "a slab is capped by the unheld budget");
+    big.add(1U << 20U, 20U * mib);
+    check(big.slab_for(1U, 20U * mib) == 0U && big.take(21U * mib) == 0U, "no room and no budget: scratch path");
+    // Release: a released range is reused at once (first fit), neighbours merge, a range at the top lowers the top,
+    // and every slab rewinds once nothing is live.
+    PackSlabArena r;
+    r.add(4096U, 64U * mib);
+    const auto a = r.take(mib), b = r.take(mib), c = r.take(mib);
+    r.release(a, mib);
+    check(r.take(mib) == a && r.live() == 3U * mib, "a partly released arena reuses the released range");
+    r.release(a, mib);
+    r.release(b, mib);
+    check(r.take(2U * mib) == a, "adjacent released ranges merge");
+    r.release(a, 2U * mib);
+    r.release(c, mib);
+    check(r.live() == 0U && r.take(mib) == a && r.held() == 64U * mib && r.slabs() == 1U, "all released: rewind, slab kept");
+    const auto d = r.take(mib);
+    r.release(d, mib);
+    check(r.take(mib) == d, "a release at the top lowers the top");
+    check(r.owns(a) && !r.owns(4096U + 64U * mib), "ownership covers the slab only");
+    // Partial retire with a full budget (one 64 MiB slab, budget == held): retiring image A while B stays live returns
+    // A's bytes with its budget, so the next image of A's size is resident again instead of taking scratch.
+    Placement full;
+    full.budget.resolve_capacity(64U * mib * 16U, 64U * mib * 16U, 0U, PackResidencyBudget::kAuto);
+    check(full.budget.budget() == 64U * mib, "grant = one slab");
+    const std::uint64_t half = 32U * mib;
+    const auto ia = full.place(half), ib = full.place(half);
+    check(ia != 0U && ib != 0U && full.allocations == 1U && full.arena.held() == full.budget.budget(), "slab full");
+    check(full.place(half) == 0U && full.scratch == 1U, "a full budget takes scratch");
+    full.budget.release(half);
+    full.arena.release(ia, half);
+    check(full.budget.can_admit(half) && full.arena.slab_for(half, full.budget.budget()) == 0U, "no new slab may open");
+    check(full.place(half) == ia && full.allocations == 1U && full.scratch == 1U, "the retired range is resident again");
+    // A take whose budget admit fails gives its range back: the top rewinds.
+    PackSlabArena failed;
+    failed.add(4096U, 64U * mib);
+    const auto keep = failed.take(mib), lost = failed.take(mib);
+    failed.release(lost, mib);
+    check(failed.take(mib) == lost && keep == 4096U, "a failed admit returns its range");
+}
+
 } // namespace
 
 // No capacity owner: the first image resolves the incumbent free-memory share (or the explicit request); an owner that
@@ -222,6 +313,7 @@ int main() {
     test_weight_address_reuse();
     test_lane_admission();
     test_first_use();
+    test_slab_arena();
     if (failures != 0) return EXIT_FAILURE;
     std::puts("pack_residency_tests: PASS");
     return EXIT_SUCCESS;

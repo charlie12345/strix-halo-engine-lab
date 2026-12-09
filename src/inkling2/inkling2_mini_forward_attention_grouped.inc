@@ -152,6 +152,21 @@
             tensor_layer, tensor_workspace, sp4_split_k};
         const auto prepare_with = [&](const auto& body) { return body(adapter); };
         auto* operand_failure = failure;
+        // The one-row step's epilogue (STRIX_HIP_STEP_EPILOGUE=1, default off): the output gate as the attention output
+        // store's epilogue and the split merge inside the flash (no gate and no combine launch); the output stage then
+        // skips its gate launch (pregated). Same bits as the separate launches.
+        std::optional<attn_core::dense::PreparedBf16StepEpilogue> step_epilogue;
+        if (step_epilogue_switch_ && single && rows == 1U && device_position && !tensor_layer)
+            step_epilogue = attn_core::dense::PreparedBf16StepEpilogue{prep.gate_logits, gated,
+                                                                       step_merge_tickets_.data()};
+        // The one-row glue as the attention step's prologue (STRIX_HIP_STEP_PROLOGUE=1, default off, with the epilogue):
+        // the preparation defers the grouped glue launch (attn_core::PreparedGqaGlueDeferral); the step clips into
+        // step_query_ / step_relative_ (the raw projections stay) and owns the K/V chain and store. Same bits.
+        attn_core::PreparedGqaGlueDeferral glue_deferral{step_query_.data(), step_relative_.data()};
+        bool glue_consumed = false;
+        if (step_epilogue && step_prologue_switch_ && !single->kv_pages && !single->state.kv.pages &&
+            !adapter.null_applications)
+            kv_write.glue_deferral = &glue_deferral;
         const auto launch_group = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
             const auto cache = cache_of(group);
             if (group.kv_pages)
@@ -171,9 +186,18 @@
                     return enqueue_mini_hip_paged_attention(visit, window, cache, group.state.kv,
                         failure, stream_, workspace(window_splits), window_splits, device_position, kv_write.written,
                         attention_wmma, turbo_rows);
-                return enqueue_mini_hip_attention<true>(visit, window, cache, failure, stream_,
+                auto* const epilogue = step_epilogue && window.count == 1U ? &*step_epilogue : nullptr;
+                auto attention_rows = window;
+                if (epilogue && glue_deferral.deferred && !glue_consumed) {
+                    attention_rows.queries = glue_deferral.glue.query_out;
+                    epilogue->glue = &glue_deferral.glue;
+                    epilogue->glue_wide = glue_deferral.glue.relative_image &&
+                                          attn_core::prepared_gqa_glue_wide<MiniPreparedGqaShape>(glue_deferral.glue);
+                    glue_consumed = true;
+                }
+                return enqueue_mini_hip_attention<true>(visit, attention_rows, cache, failure, stream_,
                     workspace(window_splits), window_splits, device_position, kv_write.written, attention_wmma,
-                    turbo_rows);
+                    turbo_rows, epilogue);
             };
             // A window changes the key tile limits and, on HIP, the Split-K
             // partition. Use each query's decode geometry in verification.
@@ -323,7 +347,8 @@
         unsigned* operand_failure = nullptr;  // CUDA validates with the append.
         auto* attended_bf16 = reinterpret_cast<std::uint16_t*>(attended);
         bool direct_bf16 = false;
-        const auto paged_split = step_attention_split_.paged_launch(row_split, cuda_decode_lanes_);
+        bool gate_fused = false;  // the attention producer stored the gated rows (STRIX_CUDA_ATTN_FUSED_GATE)
+        const auto paged_split = step_attention_split_.paged_launch(row_split);
         const ResidentCohortLanes* cohort = programs_.active_cohort_lanes() ? &*programs_.active_cohort_lanes() : nullptr;
         if (cohort && device_position) throw std::logic_error("Inkling 2 Mini: lane mode inside a one-row step capture");
         const auto cache_for_prologue = [&](const MiniResidentAttentionGroup& group) {
@@ -399,10 +424,29 @@
                 const cuda_core::PreparedBf16StepLanes step_lanes{replay->lanes, replay->plane(kResidentLaneKeys, kv.keys),
                     replay->plane(kResidentLaneValues, kv.values), kv.slots, kv.wrapped ? 1U : 0U,
                     step_attention_split_.launch()};
-                const auto planning = step_attention_split_.planning(
+                auto planning = step_attention_split_.planning(
                     replay->attention_requests, replay->attention_full_window, attended_bf16, row_split);
+                // STRIX_CUDA_ATTN_FUSED_GATE (default 0): the split merge (planned or row split) also stores the output gate, element
+                // for element the separate gate kernel (EXACT); the output stage then skips that launch.
+                static const bool fused_gate = strix::envcfg::flag("STRIX_CUDA_ATTN_FUSED_GATE", false);
+                if (fused_gate) {
+                    planning.gate_logits = prep.gate_logits;
+                    planning.gated_output = gated;
+                }
                 check(enqueue_mini_cuda_attention_step_lanes(
-                    visit, packed, step_lanes, stream_, failure, cuda_decode_lanes_, planning, &direct_bf16, kv_write.written));
+                    visit, packed, step_lanes, stream_, failure, cuda_decode_lanes_, planning, &direct_bf16, kv_write.written,
+                    fused_gate ? &gate_fused : nullptr));
+                if (fused_gate) {
+                    // Once for the first step and once more for the first fused step, so a first unsplit step is not
+                    // read as a no-op.
+                    static bool reported = false, reported_fused = false;
+                    if (!reported || (gate_fused && !reported_fused)) {
+                        reported = true;
+                        reported_fused = reported_fused || gate_fused;
+                        std::fprintf(stderr, "inkling2 attention output gate: STRIX_CUDA_ATTN_FUSED_GATE=1 fused=%d (%s merge)\n",
+                                     gate_fused ? 1 : 0, row_split ? "row-split" : "planned split");
+                    }
+                }
                 return;
             }
             if (const auto paged = bind_paged_lanes(lanes); !paged.host.empty()) {
@@ -570,6 +614,10 @@
                 check(prepare_with(prepare));
                 serve::step_family(serve::StepFamily::attn_core, stream_);
                 launch_visits(visits);
+#if defined(__HIPCC__)
+                // A deferred glue must have gone to the step launch (or its routes ran it first).
+                if (glue_deferral.deferred && !glue_consumed) check(hipErrorInvalidValue);
+#endif
             }
             serve::step_family(serve::StepFamily::attn_out, stream_);
             if (single && !kv_write.prologue_prepared) {
@@ -596,14 +644,15 @@
             // where enqueue_prepared_gqa_output_tail admits the call; otherwise the incumbent stage below.
             std::optional<hipError_t> tailed;
             // With a readout request admitted, the same launch also runs the next residual readout (ReadoutTail).
+            const bool pregated = step_epilogue && step_epilogue->gated_written;
             if (attention_readout_tail_ && single && rows == 1U && !tensor_layer)
                 tailed = attn_core::enqueue_prepared_gqa_output_tail<MiniPreparedGqaShape>(
                     adapter, rows, weights.projection(MiniAttentionProjection::output), attended, prep.gate_logits,
-                    gated, output.data(), weights.output_row_bytes, *attention_readout_tail_);
+                    gated, output.data(), weights.output_row_bytes, *attention_readout_tail_, pregated);
             else if (attention_tail_ && single && rows == 1U && !tensor_layer)
                 tailed = attn_core::enqueue_prepared_gqa_output_tail<MiniPreparedGqaShape>(
                     adapter, rows, weights.projection(MiniAttentionProjection::output), attended, prep.gate_logits,
-                    gated, output.data(), weights.output_row_bytes, *attention_tail_);
+                    gated, output.data(), weights.output_row_bytes, *attention_tail_, pregated);
             if (tailed) {
                 check(*tailed);
                 attention_tail_ran_ = true;
@@ -614,7 +663,7 @@
             // (the attended rows or their BF16 image, a contiguous BF16 output matrix, no integer / tensor / null-order
             // route).
             bool tailed = false;
-            if (window_tail_ && single && !integer_dense && !tensor_layer && !adapter.null_applications &&
+            if (window_tail_ && !gate_fused && single && !integer_dense && !tensor_layer && !adapter.null_applications &&
                 native.arithmetic == cuda_core::DenseArith::mma3 && weights.output_row_bytes == 0U) {
                 const auto* matrix =
                     attn_core::detail::bf16_projection(weights.projection(MiniAttentionProjection::output));
@@ -664,6 +713,10 @@
                 }
             }
             if (tailed) {
+            } else if (gate_fused) {
+                check(attn_core::enqueue_prepared_gqa_output_gated<MiniPreparedGqaShape>(
+                    adapter, rows, weights.projection(MiniAttentionProjection::output), gated, output.data(),
+                    weights.output_row_bytes));
             } else if (direct_bf16) {
                 check(attn_core::enqueue_prepared_gqa_output<MiniPreparedGqaShape>(
                     adapter, rows, weights.projection(MiniAttentionProjection::output), attended_bf16, prep.gate_logits,
@@ -672,7 +725,11 @@
 #endif
             check(attn_core::enqueue_prepared_gqa_output<MiniPreparedGqaShape>(
                 adapter, rows, weights.projection(MiniAttentionProjection::output), attended, prep.gate_logits,
-                gated, output.data(), weights.output_row_bytes));
+                gated, output.data(), weights.output_row_bytes
+#if defined(__HIPCC__)
+                , pregated
+#endif
+                ));
             if (auto* moments = calibration_moments(); moments && single) {
                 weight::calib::InputMoments* const target =
                     &mini_calibration_input(*moments, MiniCalibrationInput::output, visit.physical_layer);

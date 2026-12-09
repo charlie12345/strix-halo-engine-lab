@@ -34,6 +34,7 @@ namespace strix {
 namespace {
 void require(bool ok,const char* msg){if(!ok)throw std::invalid_argument(msg);}
 bool draft_batch_verify();
+double cohort_context_gate();
 // STRIX_SERVE_RECEIPT=1: wall time this thread spent proposing drafts since the last hip_mtp_take_serve_draft_ms().
 // The outermost scope counts; with the switch unset no clock is read.
 double& serve_draft_ms(){thread_local double ms=0.0;return ms;}
@@ -170,7 +171,7 @@ struct HipMtpGreedyRuntime::Impl {
     // A draft chain between draft_begin and draft_end (begin_cycle_draft runs all phases in order).
     struct DraftState {
         std::uint32_t depth=0,pending=0;bool cost_model=false,survival=false,full_chain=false,open=false,copy_first=false;
-        bool history_first=false;
+        bool history_first=false,cohort_lookup_hit=false;
         // Candidate rows this cycle could hold whatever the drafted depth (window, budget, context and retained
         // rows): the room of a cohort cycle's context extension (extend_cohort_drafts).
         std::uint32_t room=0;
@@ -183,6 +184,7 @@ struct HipMtpGreedyRuntime::Impl {
     std::unique_ptr<HipMtpHistoryCopy> history_copy;
     bool context_observe=false; // the context drafter only learns and proposes wide cycles
     bool context_first=false;
+    bool cohort_lookup_first=false;
     double mtp_accepted_ema=-1.0; // accepted candidates per drafted (not copy-first) cycle, for copy-first
     // Wide copy verify: the open proposal's frontier and pre-proposal state (abandon_wide_cycle restores it), and
     // the cooldown after an abandoned cycle (no proposal while the committed frontier is at or before wide_resume).
@@ -254,12 +256,14 @@ void HipMtpGreedyRuntime::enable_ngram_draft(std::span<const std::uint32_t> prom
     i.ngram->reset(prompt);
 }
 void HipMtpGreedyRuntime::enable_context_draft(std::span<const std::uint32_t> prompt,MtpContextDraftConfig config,bool observe_only,
-    bool lookup_first) {
+    bool lookup_first,bool cohort_lookup_first) {
     auto& i=*impl_;
     require(!i.busy && !i.cycled && i.window && (!i.target->token_sampler() || !i.target->token_sampler()->coupled()) &&
-        (observe_only || !i.ngram) && (!lookup_first || !observe_only),
+        (observe_only || !i.ngram) && (!lookup_first || !observe_only) &&
+        !(lookup_first && cohort_lookup_first),
         "MTP context draft needs the window verifier with greedy or rejection sampling, no n-gram extension and no cycle yet");
     i.context=std::make_unique<MtpContextDraft>(config);i.context_observe=observe_only;i.context_first=lookup_first;
+    i.cohort_lookup_first=cohort_lookup_first;
     i.context->reset(prompt);
 }
 void HipMtpGreedyRuntime::enable_frame_draft(std::span<const std::uint32_t> prompt,MtpFrameDraftConfig config) {
@@ -343,14 +347,16 @@ HipMtpTargetHiddenTicket HipMtpGreedyRuntime::prefill_prompt(std::span<const std
     } catch(...) {i.mtp->cancel();i.failed=true;i.busy=false;poison_draft_proposal_state(i.draft);throw;}
 }
 std::uint32_t HipMtpGreedyRuntime::begin_cycle_draft(const HipMtpTargetHiddenTicket& initial,
-    std::uint32_t max_candidates,std::uint32_t budget,std::span<const std::uint32_t> eos,bool cost_model,bool allow_history_copy) {
+    std::uint32_t max_candidates,std::uint32_t budget,std::span<const std::uint32_t> eos,bool cost_model,
+    bool allow_history_copy,bool multi_lane) {
     ServeDraftScope serve_draft;
-    const auto depth=draft_begin(initial,max_candidates,budget,eos,cost_model,allow_history_copy);
+    const auto depth=draft_begin(initial,max_candidates,budget,eos,cost_model,allow_history_copy,multi_lane);
     spec::run_resident_draft_chain(*this);
     return depth;
 }
 std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& initial,
-    std::uint32_t max_candidates,std::uint32_t budget,std::span<const std::uint32_t> eos,bool cost_model,bool allow_history_copy) {
+    std::uint32_t max_candidates,std::uint32_t budget,std::span<const std::uint32_t> eos,bool cost_model,
+    bool allow_history_copy,bool multi_lane) {
     auto& i=*impl_;require(!i.busy && !failed() && budget,"MTP greedy cycle requires idle healthy owner and nonzero budget");
     require(initial.valid() && session_matches(initial.committed_session(),*i.session),
         "MTP greedy cycle requires exact current committed target ticket");
@@ -422,7 +428,10 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
         i.ds.depth=depth;i.ds.room=room;i.ds.pending=pending;i.ds.cost_model=cost_model;i.ds.survival=survival;i.ds.full_chain=full_chain;
         i.ds.forward_start=i.mtp->execution_stats().full_forward_rows;
         i.ds.start=std::chrono::steady_clock::now();
-        if((sampler || i.context_first || survival) && !full_chain && i.mtp->draft_head()) {
+        if(i.cohort_lookup_first && multi_lane && depth && !sampler && !full_chain && i.mtp->draft_head()) {
+            i.candidates=i.context->begin_cohort_lookup_first(pending,depth,i.ngram_acceptance,cohort_context_gate());
+            i.ds.cohort_lookup_hit=i.ds.copy_first=!i.candidates.empty();
+        } else if((sampler || i.context_first || survival) && !full_chain && i.mtp->draft_head()) {
             const bool found=i.draft_from_history(pending,depth,sampler.get());
             i.ds.copy_first=found && i.candidates.size()==depth;
         } else if(!sampler && i.context && !i.context_observe && cost_model && !survival && !full_chain && i.window && i.mtp->draft_head()) {
@@ -435,7 +444,7 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
             i.candidates=i.context->chain_first(pending,depth,i.ngram_acceptance);
             i.ds.copy_first=!i.candidates.empty();
         }
-        if (i.history_copy && allow_history_copy) {
+        if (i.history_copy && allow_history_copy && !i.ds.cohort_lookup_hit) {
             const auto copy=i.history_copy->propose(pending,depth,eos,
                 i.ds.copy_first || (i.frame && i.frame->may_preempt_history_copy(pending)));
             if (copy.count) {
@@ -516,7 +525,14 @@ void HipMtpGreedyRuntime::draft_end() {
             host_phase_mark("3 finish proposal");
             return;
         }
-        if(i.target->token_sampler() || i.context_first || survival) {
+        if(i.ds.cohort_lookup_hit) {
+            std::vector<double> unused;
+            if(i.frame) (void)i.frame->begin_cycle(pending,{},0,0,unused);
+            if(i.ngram) (void)i.ngram->begin_cycle(pending,{},0,0,unused);
+            if(serve::cycle_receipt_enabled())
+                std::fprintf(stderr,"mtp-cohort-lookup/v1 rows=%zu predictor_rows=0\n",i.candidates.size());
+        }
+        if(i.target->token_sampler() || i.context_first || i.ds.cohort_lookup_hit || survival) {
             if(!i.lookup_drafts.empty() && !i.ds.copy_first) {
                 const auto neural=i.mtp->sampled_drafts();
                 i.lookup_drafts.insert(i.lookup_drafts.end(),neural.begin(),neural.end());
@@ -659,7 +675,8 @@ std::span<const TokenDraft> HipMtpGreedyRuntime::drafted_distributions() const n
 std::span<const float> HipMtpGreedyRuntime::drafted_probabilities() const noexcept {return impl_->probabilities;}
 std::size_t HipMtpGreedyRuntime::drafted_external_first() const noexcept {return impl_->external_first;}
 std::size_t HipMtpGreedyRuntime::drafted_external_count() const noexcept {
-    return impl_->context_first || impl_->ds.survival || !impl_->lookup_drafts.empty()?impl_->ngram_acceptance.size():SIZE_MAX;
+    return impl_->context_first || impl_->ds.cohort_lookup_hit || impl_->ds.survival || !impl_->lookup_drafts.empty()
+        ?impl_->ngram_acceptance.size():SIZE_MAX;
 }
 std::size_t HipMtpGreedyRuntime::extend_cohort_drafts(std::uint32_t rows,double gate) {
     auto& i=*impl_;
@@ -1452,7 +1469,7 @@ std::vector<HipMtpGreedyCycleResult> joint_cycle(std::span<const HipMtpGreedyCoh
     try {
         for(std::size_t k=0;k<members.size();++k) {
             const auto& c=members[k];
-            static_cast<void>(c.runtime->draft_begin(*c.initial,plan[k]?plan[k]-1U:0U,c.budget,c.eos,false));
+            static_cast<void>(c.runtime->draft_begin(*c.initial,plan[k]?plan[k]-1U:0U,c.budget,c.eos,false,true,members.size()>1U));
             open[k]=c.runtime->drafting();
             if(!open[k]) {out[k].final_target=*c.initial;out[k].eos=true;}
         }
@@ -1628,10 +1645,12 @@ std::vector<MtpSharedExecutionCycle> cohort_draft_phase(std::span<const HipMtpGr
         require(c.runtime && c.initial && c.runtime->window_verifier(),"MTP cohort cycle requires window-verified greedy runtimes");
         for(std::size_t o=0;o<m;++o)require(members[o].runtime!=c.runtime,"MTP cohort cycle requires distinct sessions");
         if(interleaved) {
-            static_cast<void>(c.runtime->draft_begin(*c.initial,std::min(c.maximum_candidates,cap-1U),c.budget,c.eos,false));
+            static_cast<void>(c.runtime->draft_begin(*c.initial,std::min(c.maximum_candidates,cap-1U),
+                c.budget,c.eos,false,true,members.size()>1U));
             if(c.runtime->drafting()) open[m]=true;
         } else {
-            static_cast<void>(c.runtime->begin_cycle_draft(*c.initial,std::min(c.maximum_candidates,cap-1U),c.budget,c.eos,false));
+            static_cast<void>(c.runtime->begin_cycle_draft(*c.initial,std::min(c.maximum_candidates,cap-1U),
+                c.budget,c.eos,false,true,members.size()>1U));
             if(c.runtime->drafting()) open[m]=true;
         }
     }

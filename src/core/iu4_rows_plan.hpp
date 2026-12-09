@@ -66,6 +66,7 @@ inline SingleDecodeResolution resolve_single_decode_policy(bool active, std::str
 struct ExecutionPolicy {
     SingleDecodePolicy single_decode = SingleDecodePolicy::automatic;
     RowReduction reduction = RowReduction::canonical;
+    bool rotated_a8 = false;
 };
 inline std::atomic<std::uint64_t> single_decode_launches{0};
 namespace detail {
@@ -112,8 +113,11 @@ constexpr bool staged_single_decode_admitted(unsigned rows, unsigned groups) {
 constexpr bool measured_single_decode_admitted(unsigned rows, unsigned groups, unsigned outputs) {
     return (rows == 7U || rows == 8U) && groups == 96U && outputs == 2560U;
 }
-constexpr bool measured_single_decode_device(std::string_view arch, unsigned wave_size) {
+constexpr bool gfx1151_wave32(std::string_view arch, unsigned wave_size) {
     return wave_size == 32U && (arch == "gfx1151" || arch.starts_with("gfx1151:"));
+}
+constexpr bool measured_single_decode_device(std::string_view arch, unsigned wave_size) {
+    return gfx1151_wave32(arch, wave_size);
 }
 // force is diagnostic: measure every legal group before qualifying a crossover.
 constexpr bool single_decode_applies(unsigned rows, unsigned groups, SingleDecodePolicy policy, unsigned outputs,

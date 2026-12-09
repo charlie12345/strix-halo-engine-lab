@@ -3234,6 +3234,15 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
                 !reads_scores && (!lanes_screened || wide_bucket != 0U) &&
                 admit_banded_head_pick(wide_bucket != 0U ? wide_bucket : rows, score_storage.size_bytes());
 #endif
+            // STRIX_SPEC_LAGGED_COMMIT lagged prepare: the ring-seeded round's table rows also come from the device
+            // ring (the same tokens and starts as the host's reconciled view), after the table upload.
+            auto* const ring_rows = lag_ring && draft ? lag_ring_stage() : nullptr;
+            const auto device_ring = ring_rows ? draft->device_draft_ring() : std::nullopt;
+            if (device_ring) speculative_round_graph_->arm_draft_ring_rows(*ring_rows, *device_ring);
+            struct Disarm {
+                SpeculativeRoundGraph* graph;
+                ~Disarm() { graph->disarm_draft_ring_rows(); }
+            } disarm{&*speculative_round_graph_};
             speculative = submit_speculative_round(lanes, ids, bucket, kind, cohort_width, lanes_screened,
                 wide_bucket != 0U, band_pick, draft_key, repair_tapes, resident, sampled_inputs, logits.data(), [&](const exec::CohortTableRow* table) {
                     run_mixed_program(forward, bucket, kind, cohort_width, table, wide_bucket != 0U);

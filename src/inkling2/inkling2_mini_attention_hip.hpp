@@ -19,6 +19,7 @@ struct MiniHipAttentionPolicy
     static_assert(kQueryHeads % kKvHeads == 0U);
     static constexpr bool kHipDecodeWmma = true;
     static constexpr float kScaleLog2 = MiniPreparedGqaShape::kScoreScale * 1.4426950408889634F;
+    using PrologueShape = MiniPreparedGqaShape;  // the step's deferred glue (dense::PreparedBf16StepProloguePolicy)
 };
 
 // Prefill chunks (more rows than the key-split bound, one split): 64 positions per work-group, so each staged key and
@@ -97,8 +98,16 @@ inline hipError_t enqueue_mini_hip_attention(
     LayerVisit visit, const MiniHipAttentionRows& rows, const MiniHipAttentionCache& cache, unsigned* failure,
     hipStream_t stream, std::span<float> workspace = {}, unsigned splits = 1,
     const std::uint32_t* device_position = nullptr, bool kv_written = false, attn::HipDecodeWmma wmma = {},
-    detail::MiniTurboPrefillRows turbo = detail::MiniTurboPrefillRows::by_count) {
+    detail::MiniTurboPrefillRows turbo = detail::MiniTurboPrefillRows::by_count,
+    attn_core::dense::PreparedBf16StepEpilogue* epilogue = nullptr) {
+    if (epilogue) epilogue->gated_written = false;
     if (!valid_mini_hip_attention_rows(visit, rows)) return hipErrorInvalidValue;
+    // A deferred glue (epilogue->glue) runs in append_prepared_bf16 on the one-row policy; the prefill routes run it first.
+    if (epilogue && epilogue->glue && (detail::mini_hip_turbo_prefill(rows.count, splits, device_position, turbo) ||
+                                       detail::mini_hip_prefill_rows(rows.count, splits))) {
+        if (const auto status = attn_core::enqueue_prepared_gqa_glue<MiniPreparedGqaShape>(*epilogue->glue, stream);
+            status != hipSuccess) return status;
+    }
     if (detail::mini_hip_turbo_prefill(rows.count, splits, device_position, turbo))
         return attn_core::turbo_prefill::append_turbo_prefill<detail::MiniHipAttentionPrefillPolicy,
                                                               ProducersCheckBiasAndSinks>(
@@ -109,14 +118,16 @@ inline hipError_t enqueue_mini_hip_attention(
             device_position);
     return attn_core::dense::append_prepared_bf16<detail::MiniHipAttentionPolicy, ProducersCheckBiasAndSinks>(
         kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, rows, cache, failure, stream, workspace, splits,
-        device_position, kv_written, wmma);
+        device_position, kv_written, wmma, epilogue);
 }
 
 inline hipError_t enqueue_mini_hip_paged_attention(
     LayerVisit visit, const MiniHipAttentionRows& rows, const MiniHipAttentionCache& cache,
     MiniVisitKvCache kv, unsigned* failure, hipStream_t stream, std::span<float> workspace, unsigned splits,
     const std::uint32_t* device_position = nullptr, bool kv_written = false, attn::HipDecodeWmma wmma = {},
-    detail::MiniTurboPrefillRows turbo = detail::MiniTurboPrefillRows::by_count) {
+    detail::MiniTurboPrefillRows turbo = detail::MiniTurboPrefillRows::by_count,
+    attn_core::dense::PreparedBf16StepEpilogue* epilogue = nullptr) {
+    if (epilogue) epilogue->gated_written = false;
     if (!valid_mini_hip_attention_rows(visit, rows)) return hipErrorInvalidValue;
     if (kv.form == kv::Form::bf16 && detail::mini_hip_turbo_prefill(rows.count, splits, device_position, turbo))
         return attn_core::turbo_prefill::append_turbo_prefill<detail::MiniHipAttentionPrefillPolicy, true>(

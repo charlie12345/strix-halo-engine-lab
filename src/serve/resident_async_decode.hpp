@@ -6,6 +6,7 @@
 #include "strix/exec/step_lanes.hpp"
 #include "strix/serve/async_decode.hpp"
 #include "strix/serve/device_decode_mailbox.hpp"
+#include "strix/session/slot_rows.hpp"
 #include "strix/session/step_replay.hpp"
 #include "strix/spec/draft_input_ring.hpp"
 
@@ -74,19 +75,18 @@ struct DraftWindowPicks {
 };
 
 // Lagged round N+1 from the drafter's input ring (STRIX_SPEC_LAGGED_COMMIT, EXACT): pointwise over the lanes of the
-// planned N+1 window, each lane's table rows [starts[lane], starts[lane + 1]) take the ring's newest entry of
-// `slots[lane]` (bonus, then chained drafts) at positions spec::draft_ring_window_start(entry) + i, when the entry is
-// ready, its lease matches expected[lane] (spec::matches_round_draft) and its chain covers the window. A lane whose
-// starts are not monotone or leave the table (`capacity` rows), or that does not qualify, keeps its rows and sets
-// fallback[lane] = 1: the host runs it synchronously. fallback[] is written only for such lanes: the caller clears it
-// before the launch. Integration (other owner): the table-side call goes in the speculative graph's lagged prepare,
-// on the stream after spec::AdvanceDraftRingHead and before the target pass; the decoder's
-// lagged_round_inputs_from_ring is the host form of the same mapping.
+// planned N+1 window (spec::apply_draft_ring_lane), each lane's table rows [starts[lane], starts[lane + 1]) take the
+// ring's newest entry of `slots[lane]` (bonus, then chained drafts) at positions spec::draft_ring_window_start(entry)
+// + i, when the entry is ready, its lease matches grants[lane] (lease, planned start, depth; the anchor is the
+// entry's own) and its chain covers the window. A lane whose starts are not monotone or leave the table (`capacity`
+// rows), or that does not qualify, keeps its planned rows and sets fallback[lane] = 1. fallback[] is written only for
+// such lanes: ClearDraftRingFallback runs first on the same stream. Launched on the decoder stream after round N's
+// spec::AdvanceDraftRingHead (stream order) and before round N+1's target pass (DraftRingRowsStage::enqueue).
 struct ApplyDraftRingRows {
     exec::CohortTableRow* table;
     const std::uint32_t* starts;  // lanes + 1
     const std::uint32_t* slots;
-    const spec::RoundFrontier* expected;
+    const spec::DraftRingGrant* grants;
     spec::DraftRingView ring;
     std::uint32_t* fallback;
     unsigned lanes;
@@ -95,25 +95,58 @@ struct ApplyDraftRingRows {
     __device__ void operator()(std::size_t index) const {
         if (index >= lanes) return;
         const auto lane = static_cast<unsigned>(index);
-        const auto start = starts[lane];
-        const auto end = starts[lane + 1U];
-        bool taken = false;
-        if (start <= end && end <= capacity) {
-            auto* window = table + start;
-            taken = spec::apply_draft_ring_window(ring, slots[lane], expected[lane], end - start,
-                [window](unsigned i, std::uint32_t token, std::uint32_t position) {
-                    window[i].token = token;
-                    window[i].position = position;
-                });
-        }
-        if (!taken) fallback[lane] = 1U;
+        if (!spec::apply_draft_ring_lane(table, starts, slots, grants, ring, lane, capacity)) fallback[lane] = 1U;
     }
 };
 
-// Launch of ApplyDraftRingRows over `lanes` lanes on `stream` (the integrator's call site, see above).
+struct ClearDraftRingFallback {
+    std::uint32_t* fallback;
+    unsigned lanes;
+    __device__ void operator()(std::size_t index) const {
+        if (index < lanes) fallback[index] = 0U;
+    }
+};
+
+// Clears fallback[] and launches ApplyDraftRingRows over `lanes` lanes on `stream` (eager or under capture).
 inline void enqueue_draft_ring_rows(const ApplyDraftRingRows& apply, device::native::Stream stream) {
     if (apply.lanes == 0U) return;
+    device::native::check(core::pointwise::elements(apply.lanes, ClearDraftRingFallback{apply.fallback, apply.lanes},
+                                                    stream), "clear draft ring fallback");
     device::native::check(core::pointwise::elements(apply.lanes, apply, stream), "apply draft ring rows");
+}
+
+// Backend contract (STRIX_SPEC_LAGGED_COMMIT, EXACT): submit_resident_greedy_ahead.
+//
+// The cohort calls `bool submit_resident_greedy_ahead(lanes, tokens, top, stops, keep, usable, collect)` with round N
+// submitted and its reply deferred, and round N+1 planned over N's staged head (`tokens` may hold placeholders: the
+// device fills the rows from the drafter's ring). On return round N is always collected (`collect()` ran exactly once):
+//  - true: round N+1 was built and submitted BEFORE `collect()`: its rows came from the device ring
+//    (ApplyDraftRingRows), so the host never read N's reply to build N+1. top / keep / usable hold N+1's reply; a lane
+//    the device could not build (fallback: no ready entry, a lease or start that does not match, a partial keep of N,
+//    an eager pass) reports keep = usable = 0 and its lagged window holds nothing to commit: the cohort re-runs it
+//    synchronously after N commits.
+//  - false: nothing of N+1 ran; `collect()` ran first and the cohort runs N+1 the synchronous way after committing N.
+// submit_resident_greedy_ahead_or_sync is the default form for a backend without the entry point.
+template <class Backend>
+concept SubmitsResidentGreedyAhead = requires(Backend& backend, std::span<const session::SlotRows> lanes,
+                                              std::span<std::uint32_t> words,
+                                              std::span<const std::span<const std::uint32_t>> stops) {
+    { backend.submit_resident_greedy_ahead(lanes, words, words, stops, words, words, [] {}) } -> std::convertible_to<bool>;
+};
+
+template <class Backend, class Collect>
+bool submit_resident_greedy_ahead_or_sync(Backend& backend, std::span<const session::SlotRows> lanes,
+                                          std::span<std::uint32_t> tokens, std::span<std::uint32_t> top,
+                                          std::span<const std::span<const std::uint32_t>> stops,
+                                          std::span<std::uint32_t> keep, std::span<std::uint32_t> usable,
+                                          Collect&& collect) {
+    if constexpr (SubmitsResidentGreedyAhead<Backend>) {
+        return backend.submit_resident_greedy_ahead(lanes, tokens, top, stops, keep, usable,
+                                                    std::forward<Collect>(collect));
+    } else {
+        collect();
+        return false;
+    }
 }
 
 // The source is from the current target's picks. An invalid pick will

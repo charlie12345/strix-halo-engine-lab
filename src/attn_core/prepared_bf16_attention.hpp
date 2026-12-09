@@ -7,8 +7,11 @@
 #include "strix/attn/paged_step_lanes.hpp"
 #include "masks.hpp"
 #include "prepared_bf16_lanes_plan.hpp"
+#include "core/row_transforms.hpp"
+#include "step_epilogue.hpp"
 #include "hip_decode_wmma.hpp"
 #include "prepared_gqa_attention.hpp"
+#include "prepared_gqa_glue_hip.hpp"
 #include "relative_bias.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/state/lane_view.hpp"
@@ -207,6 +210,51 @@ inline unsigned prepared_step_max_splits(unsigned bound, unsigned window, unsign
     return step_splits != 0U ? step_splits : small_row_key_splits(bound - 1U, 1U, window);
 }
 
+// The one-row step with its epilogue (PreparedBf16StepEpilogue): the step policy's binding plus gated, the output
+// gate's product core::row_transforms::Bf16SigmoidProduct of each stored output element (gate_logits laid out as the
+// output), and tickets (nullable), the in-flash split merge (dense::DenseFlashMerge; one zeroed counter per KV head)
+// in place of the combine launch. Both keep the output's bits; gated equals the separate gate launch's row. A
+// separate instantiation: the incumbent step kernels are unchanged.
+template <class Policy>
+struct PreparedBf16StepEpiloguePolicy : Policy {
+    static_assert(!DensePagedPieces<Policy>, "linear BF16 caches only");
+    struct Args : Policy::Args {
+        const std::uint32_t* device_position;
+        const float* gate_logits;
+        float* gated;
+        unsigned* tickets;
+    };
+
+    __device__ static unsigned bind_device_step(Args& args) {
+        args.first_position = *args.device_position;
+        return small_row_key_splits(args.first_position, args.rows, args.window);
+    }
+    __host__ __device__ static unsigned* merge_tickets(const Args& args) { return args.tickets; }
+    __device__ static void output_epilogue(const Args& args, unsigned row, unsigned head, unsigned channel,
+                                           float value) {
+        const auto at = static_cast<std::size_t>(Policy::out(args, row, head) - args.output) + channel;
+        args.gated[at] = core::row_transforms::Bf16SigmoidProduct::of(value, args.gate_logits[at]);
+    }
+};
+
+// The step epilogue policy with the one-row glue (prepared_gqa_glue_hip.hpp prepared_gqa_step_prologue) as its
+// prologue: every work-group clips its KV head's query and relative heads (query_out / relative_out, equal bits),
+// rounds their sinks and writes their relative logits; the split work-group owning the newest key runs the K / V
+// chain and the cache store before it stages that key. GlueShape: the prepared GQA shape of the glue.
+template <class Policy, class GlueShape>
+struct PreparedBf16StepProloguePolicy : PreparedBf16StepEpiloguePolicy<Policy> {
+    using Base = PreparedBf16StepEpiloguePolicy<Policy>;
+    static_assert(GlueShape::kHeadWidth == Policy::Shape::dim && Policy::Shape::positions == 16U);
+    struct Args : Base::Args {
+        PreparedGqaGlueRedirectArgs glue;
+        unsigned glue_wide;
+    };
+    __device__ static void step_prologue(const Args& a, unsigned kv_head, bool owner) {
+        glue_detail::prepared_gqa_step_prologue<GlueShape, Policy::Shape::group, Policy::Shape::threads>(a.glue, kv_head, owner,
+                                                                                              a.glue_wide != 0U);
+    }
+};
+
 // Position-indirect binding for bidirectional blocks. Enable Split only
 // for a qualified numerical route. Both kernels derive the same live splits.
 template <class Policy, bool RowWindow, bool Split>
@@ -304,7 +352,8 @@ struct PreparedSequenceLaneTable {
 
 template <class Policy>
 std::optional<hipError_t> try_launch_prepared_sequence_wmma(const typename Policy::Args& args, unsigned splits,
-    const std::uint32_t* device_position, hipStream_t stream, std::span<float> workspace, attn::HipDecodeWmma wmma) {
+    const std::uint32_t* device_position, hipStream_t stream, std::span<float> workspace, attn::HipDecodeWmma wmma,
+    bool probe = false) {
     if constexpr (packed_decode::wmma_supported<Policy>) {
         using Shape = typename Policy::Shape;
         if (!wmma.admits(packed_decode::wmma_kv_form<Policy>) || !packed_hip_decode_attention_enabled())
@@ -330,6 +379,7 @@ std::optional<hipError_t> try_launch_prepared_sequence_wmma(const typename Polic
         // takes the incumbent flash and a cohort row the packed lane flash (TURBO/FAST only).
         const bool filter_short = wmma.enabled && (device_position ||
             (wmma.row_schedule && hip_decode_wmma_short(args.first_position, args.window, wmma.short_keys())));
+        if (probe) return hipSuccess;
         return launch_prepared_lane_attention<Policy>(args, table, args.rows, lane_splits, stream,
                                                       workspace.data(), lane_ws, wmma, filter_short);
     }
@@ -344,7 +394,8 @@ std::optional<hipError_t> try_launch_prepared_sequence_wmma(const typename Polic
 // a WMMA route, packed decode off, a low-bit paged KV form, more than kKeySplitMaxRows rows, or a workspace that cannot hold every row's plan.
 template <class Policy>
 std::optional<hipError_t> try_launch_prepared_sequence_fill(const typename Policy::Args& args,
-    const std::uint32_t* device_position, hipStream_t stream, std::span<float> workspace, attn::HipDecodeWmma wmma) {
+    const std::uint32_t* device_position, hipStream_t stream, std::span<float> workspace, attn::HipDecodeWmma wmma,
+    bool probe = false) {
     // The KV forms the sequence WMMA route already instantiates (BF16, token-scaled INT8): no new lane kernels, so the
     // low-bit paged fallback flash_lanes (spilling when packed decode is off) is not added for this table.
     if constexpr (packed_decode::wmma_supported<Policy>) {
@@ -361,6 +412,7 @@ std::optional<hipError_t> try_launch_prepared_sequence_fill(const typename Polic
                                                      : sequence_lane_key_splits(args.first_position, args.rows, args.window, fill);
         const auto lane_ws = lane_workspace_floats(args.kv_heads * Shape::group, Shape::dim);
         if (lane_splits > 1U && workspace.size() / args.rows < lane_ws) return std::nullopt;
+        if (probe) return hipSuccess;
         auto filled = args;
         filled.split_fill = fill;
         PreparedSequenceLaneTable table{device_position, {}};
@@ -381,7 +433,7 @@ std::optional<hipError_t> try_launch_prepared_sequence_fill(const typename Polic
 // An opted-in call whose splits or workspace cannot hold every row's own plan fails (no silent block-form fallback).
 template <class Policy>
 std::optional<hipError_t> try_launch_prepared_fixed_rows(const typename Policy::Args& args, unsigned splits,
-    const std::uint32_t* device_position, hipStream_t stream, std::span<float> workspace) {
+    const std::uint32_t* device_position, hipStream_t stream, std::span<float> workspace, bool probe = false) {
     if constexpr (packed_decode::supported<Policy>) {
         using Shape = typename Policy::Shape;
         if (args.fixed_chunk_keys == 0U || args.rows == 0U || args.rows > kKeySplitMaxRows ||
@@ -392,6 +444,7 @@ std::optional<hipError_t> try_launch_prepared_fixed_rows(const typename Policy::
         const auto lane_ws = lane_workspace_floats(args.kv_heads * Shape::group, Shape::dim);
         if (lane_splits > 1U && (splits < lane_splits || workspace.size() / args.rows < lane_ws))
             return hipErrorInvalidValue;
+        if (probe) return hipSuccess;
         PreparedSequenceLaneTable table{device_position, {}};
         if constexpr (DensePagedPieces<Policy>) table.pages = args.pages;
         return launch_prepared_lane_attention<Policy>(args, table, args.rows, lane_splits, stream,
@@ -433,7 +486,8 @@ hipError_t append_prepared_bf16(unsigned kv_heads, unsigned window, unsigned rel
                                  const PreparedGqaAttentionRows& rows, const PreparedBf16Cache& cache,
                                  unsigned* failure, hipStream_t stream, std::span<float> workspace,
                                  unsigned splits, const std::uint32_t* device_position = nullptr, bool kv_written = false,
-                                 attn::HipDecodeWmma wmma = {}) {
+                                 attn::HipDecodeWmma wmma = {}, PreparedBf16StepEpilogue* epilogue = nullptr) {
+    if (epilogue) epilogue->gated_written = false;
     const auto attention = bind_prepared_bf16<Policy>(kv_heads, window, relative_extent, rows, cache, failure);
     if (!can_launch_prepared_bf16<Policy>(attention, workspace.size(), splits)) return hipErrorInvalidValue;
 
@@ -452,6 +506,30 @@ hipError_t append_prepared_bf16(unsigned kv_heads, unsigned window, unsigned rel
             {rows.values, width, device_position, rows.first_position, rows.count, layout, cache.values, failure}, stream);
         if (status != hipSuccess) return status;
     }
+    // The deferred one-row glue: the prologue of the epilogue step route when every earlier route declines (probes
+    // enqueue nothing), else the grouped glue launch before the attention.
+    const PreparedGqaGlueRedirectArgs* const glue = epilogue ? epilogue->glue : nullptr;
+    bool prologue = false;
+    if (glue) {
+        if constexpr (requires { typename Policy::PrologueShape; }) {
+            if constexpr (!DensePagedPieces<Policy>) {
+                prologue = device_position && epilogue->admits() && glue->failure &&
+                    glue->query_out && glue->relative_out &&
+                    !try_launch_prepared_fixed_rows<Policy>(attention, max_splits, device_position, stream, workspace,
+                                                            true) &&
+                    !try_launch_prepared_sequence_wmma<Policy>(attention, max_splits, device_position, stream,
+                                                               workspace, wmma, true) &&
+                    !try_launch_prepared_sequence_fill<Policy>(attention, device_position, stream, workspace, wmma,
+                                                               true);
+            }
+            if (!prologue) {
+                if (const auto status = enqueue_prepared_gqa_glue<typename Policy::PrologueShape>(*glue, stream);
+                    status != hipSuccess) return status;
+            }
+        } else {
+            return hipErrorInvalidValue;
+        }
+    }
     const auto launched = [&] {
         if (const auto fixed_status = try_launch_prepared_fixed_rows<Policy>(
                 attention, max_splits, device_position, stream, workspace)) return *fixed_status;
@@ -459,9 +537,28 @@ hipError_t append_prepared_bf16(unsigned kv_heads, unsigned window, unsigned rel
                 attention, max_splits, device_position, stream, workspace, wmma)) return *wmma_status;
         if (const auto fill_status = try_launch_prepared_sequence_fill<Policy>(
                 attention, device_position, stream, workspace, wmma)) return *fill_status;
-        if (device_position) return launch_prepared_step<Policy>(attention, device_position, bound, window, heads,
-                                                                 stream, workspace, max_splits, wmma);
-        return launch_prepared_bf16<Policy>(attention, stream, workspace, splits);
+        if (!device_position) return launch_prepared_bf16<Policy>(attention, stream, workspace, splits);
+        if constexpr (!DensePagedPieces<Policy>) {
+            if constexpr (requires { typename Policy::PrologueShape; }) {
+                if (prologue) {
+                    using Glued = PreparedBf16StepProloguePolicy<Policy, typename Policy::PrologueShape>;
+                    const auto status = launch<Glued, true>({{attention, device_position, epilogue->gate_logits,
+                        epilogue->gated, epilogue->tickets}, *glue, epilogue->glue_wide ? 1U : 0U}, heads, stream,
+                        workspace.data(), max_splits);
+                    epilogue->gated_written = status == hipSuccess;
+                    return status;
+                }
+            }
+            if (epilogue && epilogue->admits()) {
+                using Gated = PreparedBf16StepEpiloguePolicy<Policy>;
+                const auto status = launch<Gated, true>({attention, device_position, epilogue->gate_logits,
+                    epilogue->gated, epilogue->tickets}, heads, stream, workspace.data(), max_splits);
+                epilogue->gated_written = status == hipSuccess;
+                return status;
+            }
+        }
+        return launch_prepared_step<Policy>(attention, device_position, bound, window, heads, stream, workspace,
+                                            max_splits, wmma);
     }();
     if (launched != hipSuccess) return launched;
     // Cache stores check K/V. Flash checks Q and output. Unchecked external

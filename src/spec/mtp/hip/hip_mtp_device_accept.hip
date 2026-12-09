@@ -1,12 +1,15 @@
 #include <hip/hip_runtime.h>
 
 #include "strix/spec/mtp/hip_mtp_device_accept.hpp"
+#include "hip_mtp_window_graph.hpp"
+#include "strix/cohort_step_plan.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/hip_generation_output.hpp"
 #include "strix/host_phase_timing.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <stdexcept>
 
 namespace strix {
@@ -35,12 +38,31 @@ struct AcceptRows {
     }
 };
 
+__device__ __forceinline__ spec::MtpContinuationPacket accept_lane(
+    const AcceptArgs& args, const HipGreedyRowsReply* replies,
+    const GdnRowSpanControl* gdn) {
+    return spec::plan_device_window_packet(args.position, args.epoch, args.pending, args.draft_count,
+        args.rows, args.budget, gdn ? *gdn : GdnRowSpanControl{}, AcceptRows{args, replies},
+        spec::DeviceWindowStops{args.stops, args.stop_count});
+}
+
 __global__ void mtp_accept_greedy_window(const AcceptArgs* args, const HipGreedyRowsReply* replies,
     const GdnRowSpanControl* gdn, spec::MtpContinuationPacket* result) {
-    const spec::DeviceWindowStops stop{args->stops, args->stop_count};
-    const auto plan = spec::plan_device_window_accept(args->position, args->draft_count, args->rows, args->budget,
-        stop(args->pending), gdn ? *gdn : GdnRowSpanControl{}, AcceptRows{*args, replies}, stop);
-    *result = {plan, args->epoch, plan.next_position - static_cast<std::uint64_t>(plan.next_position != 0U)};
+    *result = accept_lane(*args, replies, gdn);
+}
+
+struct CohortAcceptLane {
+    AcceptArgs args;
+    const HipGreedyRowsReply* replies;
+    const GdnRowSpanControl* gdn;
+};
+
+__global__ void mtp_accept_greedy_cohort(const CohortAcceptLane* lanes, std::uint32_t count,
+    spec::DeviceWindowAcceptPlan* results) {
+    const auto lane = threadIdx.x + blockIdx.x * blockDim.x;
+    if (lane >= count) return;
+    const auto& input = lanes[lane];
+    results[lane] = accept_lane(input.args, input.replies, input.gdn).plan;
 }
 
 } // namespace
@@ -70,6 +92,153 @@ bool hip_mtp_device_accept_enabled() {
     static const bool enabled = envcfg::flag("STRIX_MTP_DEVICE_ACCEPT",
         spec::mtp_deferred_default_on(spec::MtpRotaryInput::yarn()), EnvFlagMatch::exact);
     return enabled;
+}
+
+bool hip_mtp_cohort_accept_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_MTP_COHORT_ACCEPT", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
+struct HipMtpCohortAccept::Impl {
+    CohortAcceptLane* mapped = nullptr;
+    const CohortAcceptLane* device_lanes = nullptr;
+    spec::DeviceWindowAcceptPlan* device_results = nullptr;
+    spec::DeviceWindowAcceptPlan* host_results = nullptr;
+    hipStream_t stream = nullptr;
+    std::uint32_t count = 0, staged = 0, previous_width = 0;
+    bool submitted = false;
+    HipMtpWindowGraph graph;
+
+    ~Impl() {
+        if (host_results) (void)hipHostFree(host_results);
+        if (device_results) (void)hipFree(device_results);
+        if (mapped) (void)hipHostFree(mapped);
+    }
+
+    void submit() {
+        static const bool replay = envcfg::flag("STRIX_MTP_COHORT_ACCEPT_GRAPH", false, EnvFlagMatch::exact);
+        static const bool trace = envcfg::flag("STRIX_COHORT_TRACE_STEPS", false, EnvFlagMatch::exact);
+        const auto work = [&] {
+            constexpr std::uint32_t block = 64U;
+            hipLaunchKernelGGL(mtp_accept_greedy_cohort, dim3((count + block - 1U) / block),
+                dim3(block), 0, stream, device_lanes, count, device_results);
+            hip_check(hipGetLastError(), "MTP cohort acceptance kernel");
+            hip_check(hipMemcpyAsync(host_results, device_results, count * sizeof(*device_results),
+                hipMemcpyDeviceToHost, stream), "MTP cohort acceptance readback");
+        };
+        // The graph takes no per-lane scalar inputs. Each invocation refreshes
+        // the mapped descriptor array before launching the fixed two-node slice.
+        spec::MtpWindowGraphKey key{};
+        key.rows = count;
+        key.bindings = {reinterpret_cast<std::uintptr_t>(device_lanes),
+            reinterpret_cast<std::uintptr_t>(device_results), reinterpret_cast<std::uintptr_t>(host_results),
+            reinterpret_cast<std::uintptr_t>(stream)};
+        const spec::MtpWindowFrontier frontier{};
+        const auto action = replay && previous_width == count ? graph.action(key, frontier)
+            : spec::MtpWindowGraphAction::eager;
+        previous_width = count;
+        submitted = true; // also fence partial submission on failure
+        const char* mode = "eager";
+        if (action == spec::MtpWindowGraphAction::replay) {
+            graph.launch(stream);
+            mode = "replay";
+        } else if (action == spec::MtpWindowGraphAction::capture && graph.record(key, frontier, stream, work)) {
+            graph.launch(stream);
+            mode = "capture";
+        } else {
+            work();
+            if (action == spec::MtpWindowGraphAction::capture) mode = "capture-decline";
+        }
+        if (trace) std::fprintf(stderr, "mtp cohort accept: lanes=%u slice=%s\n", count, mode);
+    }
+};
+
+bool HipMtpCohortAccept::fits(std::size_t lanes) noexcept {
+    return lanes >= 2U && lanes <= kCohortOperatorMaxRows;
+}
+
+HipMtpCohortAccept::HipMtpCohortAccept() : impl_(std::make_unique<Impl>()) {
+    auto& p = *impl_;
+    void* mapped = nullptr;
+    hip_check(hipHostMalloc(&mapped, kCohortOperatorMaxRows * sizeof(*p.mapped),
+        hipHostMallocMapped | hipHostMallocCoherent), "MTP cohort acceptance descriptors");
+    p.mapped = static_cast<CohortAcceptLane*>(mapped);
+    void* device_lanes = nullptr;
+    hip_check(hipHostGetDevicePointer(&device_lanes, p.mapped, 0), "MTP cohort acceptance descriptor view");
+    p.device_lanes = static_cast<const CohortAcceptLane*>(device_lanes);
+    const auto bytes = kCohortOperatorMaxRows * sizeof(*p.device_results);
+    void* device_results = nullptr;
+    hip_check(hipMalloc(&device_results, bytes), "MTP cohort acceptance device plans");
+    p.device_results = static_cast<spec::DeviceWindowAcceptPlan*>(device_results);
+    void* host_results = nullptr;
+    hip_check(hipHostMalloc(&host_results, bytes, hipHostMallocDefault), "MTP cohort acceptance host plans");
+    p.host_results = static_cast<spec::DeviceWindowAcceptPlan*>(host_results);
+}
+
+HipMtpCohortAccept::~HipMtpCohortAccept() { cancel(); }
+
+void HipMtpCohortAccept::begin(std::size_t lanes, void* stream) {
+    auto& p = *impl_;
+    if (p.stream || !stream || !fits(lanes))
+        throw std::invalid_argument("MTP cohort acceptance needs a fresh bounded pass");
+    p.stream = static_cast<hipStream_t>(stream);
+    p.count = static_cast<std::uint32_t>(lanes);
+}
+
+void HipMtpCohortAccept::enqueue_lane(std::size_t index, const HipGreedyRowsReply* replies, const GdnRowSpanControl* gdn,
+    void* stream, std::uint64_t position, std::uint32_t pending, std::span<const std::uint32_t> drafts,
+    std::uint32_t rows, std::uint32_t budget, std::span<const std::uint32_t> stops) {
+    auto& p = *impl_;
+    if (!p.stream || p.stream != stream || index != p.staged || p.staged >= p.count ||
+        !replies || rows == 0U || rows > hip_greedy_rows_max ||
+        budget == 0U || !HipMtpDeviceAccept::fits(drafts.size(), stops.size()))
+        throw std::invalid_argument("MTP cohort acceptance lane is outside its verification pass");
+    void* device_replies = nullptr;
+    hip_check(hipHostGetDevicePointer(&device_replies, const_cast<HipGreedyRowsReply*>(replies), 0),
+        "MTP cohort acceptance mapped greedy replies");
+    auto& lane = p.mapped[p.staged];
+    lane = {};
+    lane.replies = static_cast<const HipGreedyRowsReply*>(device_replies);
+    lane.gdn = gdn;
+    lane.args.position = position;
+    lane.args.pending = pending;
+    lane.args.rows = rows;
+    lane.args.budget = budget;
+    lane.args.draft_count = static_cast<std::uint32_t>(drafts.size());
+    lane.args.stop_count = static_cast<std::uint32_t>(stops.size());
+    std::copy(drafts.begin(), drafts.end(), lane.args.drafts);
+    std::copy(stops.begin(), stops.end(), lane.args.stops);
+    if (++p.staged == p.count) p.submit();
+}
+
+std::span<const spec::DeviceWindowAcceptPlan> HipMtpCohortAccept::completed() const {
+    const auto& p = *impl_;
+    if (!p.submitted) throw std::logic_error("MTP cohort acceptance did not submit every lane");
+    return {p.host_results, p.count};
+}
+
+HipMtpDeviceSeed HipMtpCohortAccept::seed(std::size_t lane, std::uint32_t keep) {
+    const auto plans = completed();
+    if (lane >= plans.size()) throw std::invalid_argument("MTP cohort acceptance seed is outside its pass");
+    const auto& plan = plans[lane];
+    if (!spec::can_use_device_window_seed(plan, keep)) return {};
+    HipMtpDeviceSeed result;
+    result.input = {shared_from_this(), &impl_->device_results[lane].next_input};
+    result.position = plan.next_position;
+    result.token = plan.next_input;
+    return result;
+}
+
+void HipMtpCohortAccept::release() noexcept {
+    auto& p = *impl_;
+    p.stream = nullptr;
+    p.count = p.staged = 0U;
+    p.submitted = false;
+}
+
+void HipMtpCohortAccept::cancel() noexcept {
+    if (impl_->submitted) (void)hipStreamSynchronize(impl_->stream);
+    release();
 }
 
 HipMtpDeviceAccept::HipMtpDeviceAccept() : impl_(std::make_unique<Impl>()) {

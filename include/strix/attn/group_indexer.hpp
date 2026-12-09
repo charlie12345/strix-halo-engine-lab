@@ -182,4 +182,21 @@ std::vector<std::uint32_t> select_groups(const Shape& s, const float* scores, un
 // Token slots query t attends: the selected groups expanded, then tail_begin(t) .. t. Strictly ascending, all <= t.
 std::vector<std::uint32_t> expand_tokens(const Shape& s, const std::vector<std::uint32_t>& groups, std::uint32_t t);
 
+// Rows of one verify window that each select their own token list share one sparse flash launch when their list slots
+// sit at one stride. The list flash form reads launch row i at list + i * stride words and its count word at count + i,
+// and a work-group reads only its own row, so a launch over a run gives each row the bits of its own launch.
+// ListSlot holds the byte addresses of one row's list and count; list_run_end returns the end of the run that starts at
+// `begin` (a run breaks where the next slot is not one list stride and one count word further, e.g. at a ring's wrap).
+struct ListSlot {
+    std::uintptr_t list = 0, count = 0;
+};
+[[nodiscard]] constexpr std::uint32_t list_run_end(const ListSlot* slots, std::uint32_t begin, std::uint32_t end,
+                                                   std::size_t stride_words) {
+    std::uint32_t e = begin + 1U;
+    while (e < end && slots[e].list == slots[e - 1U].list + stride_words * sizeof(std::uint32_t) &&
+           slots[e].count == slots[e - 1U].count + sizeof(std::uint32_t))
+        ++e;
+    return e;
+}
+
 }  // namespace strix::attn::group_indexer

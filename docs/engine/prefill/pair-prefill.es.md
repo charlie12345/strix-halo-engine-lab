@@ -17,7 +17,10 @@ logits completos y estado final iguales a la ejecución en un nodo a 32K, 128K y
 El resolvedor ejecuta las peticiones cortas íntegramente en el rango 0, sin costura
 ni traspaso. Antes, ambos rangos abren el enlace e intercambian un registro de admisión
 con el prefijo, el protocolo y un estado (`pair_rank_startup`); un rechazo en
-cualquiera de los dos detiene ambos rangos con el motivo. En otro caso, canaliza un prefijo legal, restaura la ejecución del
+cualquiera de los dos detiene ambos rangos con el motivo. El traspaso MTP del prompt recorta esa
+ruta a su plan en mosaicos y vota una vez más en el mismo enlace admitido (`pair_handoff_vote`): ambos
+rangos toman el mismo prefijo final (un 0 acordado significa ambos en solitario) o ambos fallan con el
+motivo del rango que rechaza, antes de cualquier hilo de canal o saludo de mosaico fijo. En otro caso, canaliza un prefijo legal, restaura la ejecución del
 modelo completo en el rango 0 y consume el sufijo antes de la generación. Los
 prefijos simples requieren mosaicos completos o una cola de al menos 16 filas que
 sea múltiplo de ocho. MTP respeta además su escalera real de propietarios; su
@@ -67,7 +70,9 @@ parte mixta se prepara en host); hay que consultar la tabla de rutas y los conta
 de transferencias en un sentido y de bytes.
 
 `STRIX_PAIR_LINK_ONE_WAY=0` recupera el intercambio simétrico (una carga de relleno de tamaño
-completo en el sentido no usado); ambos rangos deben fijarlo igual. `STRIX_PAIR_LINK_DEVICE_CRC=0`
+completo en el sentido no usado). Los rangos acuerdan el modo antes de cualquier pieza
+(`agree_wire_mode`, o `agree_link` en una sesión sin descriptor de protocolo): unidireccional
+solo cuando ambos lo permiten, así que un `=0` en un solo rango hace simétricos a los dos. `STRIX_PAIR_LINK_DEVICE_CRC=0`
 recupera el CRC de host con sus copias en el rango que lo fija (el protocolo no cambia, así
 que los rangos pueden diferir). La ejecución imprime una línea
 `qwen-pair link:` con las piezas y los bytes de dispositivo enviados y recibidos por el rango.

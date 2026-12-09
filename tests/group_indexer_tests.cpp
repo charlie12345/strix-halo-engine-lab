@@ -228,6 +228,46 @@ void test_ties(std::mt19937& rng) {
     for (const std::uint32_t g : tied) all[g] = 1e6F;
     CHECK(ours(all, t) == reference_tokens(all, n, t));
 }
+
+// list_run_end: every row of a run is read at the run's list + i * stride and count + i, which must be the row's own
+// slot. Consecutive slots form one run from any start; a ring of slots wraps into two runs; a slot off the list stride
+// or the count stride ends a run.
+void test_list_runs() {
+    namespace gi = strix::attn::group_indexer;
+    constexpr std::size_t kStride = 40U;
+    constexpr std::uint32_t kRows = 8U, kRing = 5U;
+    std::vector<std::uint32_t> lists(kRows * kStride), counts(kRows), ring(kRing * kStride), rcounts(kRing);
+    const auto slot = [](std::uint32_t* list, std::uint32_t* count) {
+        return gi::ListSlot{reinterpret_cast<std::uintptr_t>(list), reinterpret_cast<std::uintptr_t>(count)};
+    };
+    const auto runs = [&](const std::vector<gi::ListSlot>& s, std::uint32_t begin) {
+        std::uint32_t n = 0;
+        for (std::uint32_t r = begin; r < s.size();) {
+            const std::uint32_t e = gi::list_run_end(s.data(), r, static_cast<std::uint32_t>(s.size()), kStride);
+            CHECK(e > r && e <= s.size());
+            for (std::uint32_t i = 0; r + i < e; ++i) {
+                CHECK(s[r].list + std::uintptr_t{i} * kStride * sizeof(std::uint32_t) == s[r + i].list);
+                CHECK(s[r].count + std::uintptr_t{i} * sizeof(std::uint32_t) == s[r + i].count);
+            }
+            ++n;
+            r = e;
+        }
+        return n;
+    };
+    std::vector<gi::ListSlot> s(kRows);
+    for (std::uint32_t r = 0; r < kRows; ++r) s[r] = slot(lists.data() + r * kStride, counts.data() + r);
+    for (std::uint32_t begin = 0; begin < kRows; ++begin) CHECK(runs(s, begin) == 1U);
+    for (std::uint32_t p0 = 0; p0 < kRing; ++p0) {
+        std::vector<gi::ListSlot> w(4U);
+        for (std::uint32_t r = 0; r < 4U; ++r) w[r] = slot(ring.data() + ((p0 + r) % kRing) * kStride, rcounts.data() + (p0 + r) % kRing);
+        CHECK(runs(w, 0U) == (p0 + 4U > kRing ? 2U : 1U));
+    }
+    s.resize(4U);
+    s[2] = slot(ring.data(), rcounts.data());
+    CHECK(runs(s, 0U) == 3U);
+    s[2] = slot(lists.data() + 2U * kStride, counts.data() + 3U);
+    CHECK(runs(s, 0U) == 3U);
+}
 }  // namespace
 
 int main() {
@@ -247,6 +287,7 @@ int main() {
     test_score(rng);
     test_selection_vs_reference(rng);
     test_ties(rng);
+    test_list_runs();
     if (g_failures != 0) {
         std::fprintf(stderr, "group_indexer_tests: %d failure(s)\n", g_failures);
         return 1;

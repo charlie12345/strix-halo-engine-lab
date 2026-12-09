@@ -432,7 +432,7 @@ public:
         if (resident_sidecar_ || !dflash_) return std::nullopt;
         return dflash_->reconciled_draft_ring();
     }
-    [[nodiscard]] std::optional<spec::DraftRingView> device_draft_ring() const {
+    [[nodiscard]] std::optional<spec::DraftRingView> device_draft_ring() const override {
         if (resident_sidecar_ || !dflash_) return std::nullopt;
         return dflash_->device_draft_ring();
     }

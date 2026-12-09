@@ -142,6 +142,19 @@ __device__ __forceinline__ void index_score_wmma_panel(
     if constexpr (Output == PanelScoreOutput::candidates) {
         if (tid < Tile::panel_rows) cutoff[tid] = states[r0 + tid].prefix;
     }
+    // Threshold outputs: the panel's row descriptors (visible blocks, score row) are read once per CTA into LDS
+    // instead of two dependent global loads per output row in every strip epilogue. Same values, same bits.
+    // Measured on gfx1151 (no model, P=65792 / 245760): threshold path -4 % / -1 %; the dense output measured
+    // +4 % / +0.6 % slower with it and keeps its global reads (unchanged machine code).
+    constexpr bool staged_rows = Output != PanelScoreOutput::dense;
+    [[maybe_unused]] __shared__ std::uint32_t row_blocks[Tile::panel_rows];
+    [[maybe_unused]] __shared__ float* row_scores[Tile::panel_rows];
+    if constexpr (staged_rows) {
+        if (tid < Tile::panel_rows) {
+            row_blocks[tid] = views.blocks[r0 + tid];
+            row_scores[tid] = views.block_scores[r0 + tid];
+        }
+    }
     // Eight FP32 values -> eight truncated BF16 values, in order (x holds values 0-3, y 4-7).
     const auto pack = [](uint4 x, uint4 y) {
         return uint4{(x.x >> 16U) | (x.y & 0xffff0000U), (x.z >> 16U) | (x.w & 0xffff0000U),
@@ -224,14 +237,15 @@ __device__ __forceinline__ void index_score_wmma_panel(
         }
 #pragma unroll
         for (unsigned e = 0U; e < 8U; ++e) {
-            const unsigned r = r0 + 2U * e + lane / 16U;
+            const unsigned i = 2U * e + lane / 16U, r = r0 + i;
             const float score = total[e] / sqrtf(static_cast<float>(kDim));
+            const bool visible = staged_rows && b < row_blocks[i];
+            float* const row = staged_rows ? row_scores[i] : nullptr;
             if constexpr (Output == PanelScoreOutput::sample) {
-                if (b < views.blocks[r]) views.block_scores[r][2U * threshold_plan::capacity + logical + b - base] = score;
+                if (visible) row[2U * threshold_plan::capacity + logical + b - base] = score;
             } else if constexpr (Output == PanelScoreOutput::candidates) {
                 auto& state = states[r];
-                const bool keep = b < views.blocks[r] &&
-                    threshold_plan::keep(score, radix3::order_key(score), cutoff[r - r0]);
+                const bool keep = visible && threshold_plan::keep(score, radix3::order_key(score), cutoff[i]);
                 const unsigned lane_half = lane & 16U;
                 const unsigned votes = static_cast<unsigned>(__ballot(keep)) & (0xffffU << lane_half);
                 if (votes) {
@@ -241,14 +255,15 @@ __device__ __forceinline__ void index_score_wmma_panel(
                     start = __shfl(start, static_cast<int>(leader), 32);
                     const unsigned slot = start + static_cast<unsigned>(__popc(votes & ((1U << lane) - 1U)));
                     if (keep && slot < threshold_plan::capacity) {
-                        views.block_scores[r][slot] = score;
-                        views.block_scores[r][threshold_plan::capacity + slot] = static_cast<float>(b);
+                        row[slot] = score;
+                        row[threshold_plan::capacity + slot] = static_cast<float>(b);
                     }
                 }
+            } else if constexpr (Output == PanelScoreOutput::fallback) {
+                if ((failed & (1U << i)) && visible) row[b] = score;
             } else {
-                const bool publish = Output == PanelScoreOutput::dense || (failed & (1U << (r - r0)));
-                if (publish && b < views.blocks[r]) views.block_scores[r][b] = score;
-                if (Output == PanelScoreOutput::dense && maxima) {
+                if (b < views.blocks[r]) views.block_scores[r][b] = score;
+                if (maxima) {
                     float m = b < views.blocks[r] ? score : -INFINITY;
                     m = fmaxf(m, __shfl_xor(m, 1, 32));
                     m = fmaxf(m, __shfl_xor(m, 2, 32));

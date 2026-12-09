@@ -22,6 +22,11 @@
 
 namespace strix::serve {
 
+// Input id of a lagged round's row whose value the device resolves from the unread round before it (the anchor at
+// committed + keep_N and the draft rows of the device ring). The host never commits it: the round's resolved inputs
+// replace it when the round is read (CohortBackend::resident_round_inputs).
+inline constexpr std::uint32_t kLagPlaceholderId = 0xFFFFFFFFU;
+
 inline bool spec_lagged_commit_enabled() {
     static const bool enabled = envcfg::flag("STRIX_SPEC_LAGGED_COMMIT", false, EnvFlagMatch::exact);
     return enabled;

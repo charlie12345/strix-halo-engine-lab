@@ -46,10 +46,13 @@ block_wins_ties = true
 block_confidence = false
 block_device_chain = true
 # From this prompt length the DFly2 block arm starts as the selector's incumbent (arm 0) and MTP is the challenger;
-# below it MTP starts. One node k15 prose, ids equal: 8192 DFly2 25.44 vs MTP 23.4-24.1 tok/s (the probe from MTP
-# loses its two cold first passes and never switches); 2048 DFly2 23.1-23.4 vs MTP 25.1. 0 = never. Off switch:
-# STRIX_HY4_DFLY_FIRST=0.
-block_first_min_context = 8192
+# below it MTP starts. 0 = never. Off switch: STRIX_HY4_DFLY_FIRST=0. Earlier evidence (one node k15 prose, DFly2
+# forced, not through this order): 8192 DFly2 25.44 vs MTP 23.4-24.1 tok/s; 2048 DFly2 23.1-23.4 vs MTP 25.1. The
+# order first ran on one node in k-hy4-t1 (FAST CLI, gen 128, ids equal): DFly2 first 23.08 vs MTP first 23.50 tok/s at
+# 8192 (DFly2 led 45 of 51 passes but paid 3.98 rows/pass vs 3.58: more rejected rows), and 26.92 vs 27.92 at 32500
+# (DFly2 first lost its early passes to the MTP probe and never led again; MTP first probed DFly2, which then led 31 of
+# 41 passes at E 3.10). DFly2 first lost at both lengths, so MTP starts.
+block_first_min_context = 0
 block_sparse = true
 block_step_ms = 0.5
 block_flush_ms = 8.0

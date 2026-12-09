@@ -3731,8 +3731,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         };
         // --mtp-ngram-draft=ctx|copy: the context drafter instead of the extension (same admission).
         const auto enable_ngram=[&](HipMtpGreedyRuntime& greedy,std::span<const std::uint32_t> prompt,
-                                    bool active_wide_context = false){
-            if(!m.ngram_context) {greedy.enable_ngram_draft(prompt,ngram_config());return;}
+                                    bool active_wide_context = false,bool cohort_first = false){
+            if(!m.ngram_context && !cohort_first) {greedy.enable_ngram_draft(prompt,ngram_config());return;}
             MtpContextDraftConfig context;context.copy_edit=m.ngram_copy_edit;
             // =wide proposes only from a 16-token unanimous anchor (ABA t28: json +1.7 % -> +0.2 %, rewrite -36.8 % ->
             // -40.6 %, agent unchanged). Diagnostic override: minimum wide anchor (drafts only, never target output).
@@ -3748,7 +3748,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             const bool observe_only = m.ngram_wide_only && !active_wide_context;
             if (observe_only) greedy.enable_ngram_draft(prompt, ngram_config());
             greedy.enable_context_draft(prompt, observe_only ? mtp_context_observe_config(context) : context, observe_only,
-                m.ngram_lookup_first);
+                m.ngram_lookup_first && !cohort_first, cohort_first);
         };
         const auto enable_draft_on=[&](HipMtpRuntime& draft_runtime,std::span<const std::uint32_t> prompt,
             const std::shared_ptr<TokenSampler>& draft_sampler) {
@@ -4155,19 +4155,21 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                                 throw std::invalid_argument(split_profile ? "--mtp-copy-wide-rows: no decode-profile wide owner of a listed size on the server"
                                                                   : "--mtp-copy-wide-rows requires an all-rows tiled tail block of each listed size on the server");
                         }
-                        runner.enable_wide = [&enable_ngram, active = lookup.default_context && m.copy_wide_default](
+                        runner.enable_wide = [&enable_ngram, active = lookup.default_context && m.copy_wide_default,
+                                              cohort_first = lookup.cohort_first](
                             HipMtpGreedyRuntime& greedy, std::span<const std::uint32_t> prompt) {
-                            enable_ngram(greedy, prompt, active);
+                            enable_ngram(greedy, prompt, active, cohort_first);
                         };
                     }
                     runner.enable_context=[lookup,&enable_ngram,&m](HipMtpGreedyRuntime& greedy,std::span<const std::uint32_t> prompt,
                         const std::shared_ptr<TokenSampler>& request_sampler,std::optional<bool> request) {
                         const bool wanted=request.value_or(lookup.on);
                         if(!wanted || (request_sampler && request_sampler->coupled()) || !greedy.window_verifier() ||
-                           (greedy.window_verifier()->survival_controller() && !request && !m.ngram_draft) ||
+                           (greedy.window_verifier()->survival_controller() && !request && !m.ngram_draft && !lookup.cohort_first) ||
                            !m.draft_chain) return;
                         if(!lookup.default_context) {enable_ngram(greedy,prompt);return;}
-                        greedy.enable_context_draft(prompt,MtpContextDraftConfig{},false, m.ngram_lookup_first);
+                        greedy.enable_context_draft(prompt,MtpContextDraftConfig{},false,
+                            m.ngram_lookup_first && !lookup.cohort_first, lookup.cohort_first);
                     };
                 }
                 runner.calibration={calibration_rows,calibration_ms,replay.observation.maximum_hidden_abs_error,

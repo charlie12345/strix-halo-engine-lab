@@ -285,6 +285,104 @@ __global__ __launch_bounds__(PreparedGqaGluePlan<Shape>::kThreads) void prepared
         core::causal_conv::detail::commit_channel<true>(conv_plan, conv, channel);
 }
 
+// clip_head_lanes<L> of one head (L = the glue's head clip tree) from a block of Threads < L threads: thread t holds
+// the virtual lanes t and t + Threads; the squares go to LDS and the L-lane halving tree of lds_halving_sum_lanes<L>
+// adds them in its order (same bits). Every thread calls it (it holds barriers). In-place safe (inputs read first).
+template <unsigned L, unsigned Threads>
+__device__ __forceinline__ void clip_head_spread(const ops::norm::Bf16HeadClipArgs& args, unsigned group,
+                                                 float* reductions) {
+    static_assert(Threads * 2U >= L && Threads >= L / 2U && Threads < L);
+    const unsigned t = threadIdx.x, u = t + Threads;
+    const auto base = std::size_t{group} * args.width;
+    const float v0 = ops::norm::clip_head_input(args, group, t, base);
+    const float v1 = u < L ? ops::norm::clip_head_input(args, group, u, base) : 0.0F;
+    reductions[t] = __fmul_rn(v0, v0);
+    if (u < L) reductions[u] = __fmul_rn(v1, v1);
+    __syncthreads();
+    for (unsigned h = L / 2U; h > 0U; h >>= 1U) {
+        if (t < h) reductions[t] = reductions[t] + reductions[t + h];
+        __syncthreads();
+    }
+    const float scale = ops::norm::clip_head_factor(args, reductions[0]);
+    __syncthreads();
+    if (t < args.width) args.output[base + t] = ops::norm::clip_head_result(args, v0, scale, args.position.first);
+    if (u < L && u < args.width) args.output[base + u] = ops::norm::clip_head_result(args, v1, scale, args.position.first);
+}
+
+template <unsigned L, unsigned Threads>
+__device__ __forceinline__ void clip_head_block(const ops::norm::Bf16HeadClipArgs& args, unsigned group,
+                                                float* reductions) {
+    if constexpr (Threads >= L) ops::norm::clip_head_lanes<L>(args, group, 0U, reductions, threadIdx.x);
+    else clip_head_spread<L, Threads>(args, group, reductions);
+}
+
+// The glue of one KV head (its Group query heads, and the K / V chain when `owner`) inside a work-group of Threads
+// threads: the per-element functions of prepared_gqa_glue_kernel's roles in the same order per head, stored to the
+// same places (query_out / relative_out, relative_logits, sinks, key / value, histories, cache row). Work-groups of
+// one KV head may run it concurrently: the query / relative clips read the raw projections and store equal bits to
+// separate outputs, the sinks round is idempotent, and only the owner (one work-group) touches the K / V state. Ends
+// with the stores visible to the work-group (device fence + barrier: the flash then stages the appended row).
+template <class Shape, unsigned Group, unsigned Threads>
+__device__ __forceinline__ void prepared_gqa_step_prologue(const PreparedGqaGlueRedirectArgs& args, unsigned kv_head,
+                                                           bool owner, bool wide) {
+    static_assert(Shape::kQueryHeads == Shape::kKvHeads * Group && Threads >= 32U);
+    static_assert(kClipLanes<Shape::kHeadWidth> == 128U && kClipLanes<Shape::kRelativeWidth> == 32U);
+    __shared__ float reductions[128];
+    const unsigned t = threadIdx.x;
+    const unsigned position = args.device_position ? *args.device_position : args.position;
+    const auto body = [&]<bool Full> {
+        const auto scale = Full ? ops::norm::LogPositionScale{position, Shape::kPositionFloor, Shape::kPositionAlpha}
+                                : ops::norm::LogPositionScale{};
+        for (unsigned g = 0; g < Group; ++g) {
+            const unsigned head = kv_head * Group + g;
+            const ops::norm::Bf16HeadClipArgs query{args.query, args.query_gain, args.query_out, 1U,
+                Shape::kQueryHeads, Shape::kHeadWidth, Shape::kAttentionEpsilon, Shape::kQkClip, scale};
+            clip_head_block<128U, Threads>(query, head, reductions);
+            if (t == 0U) round_sink<Shape, true>(args, head);
+            const ops::norm::Bf16HeadClipArgs relative{args.relative_features, args.relative_gain, args.relative_out,
+                1U, Shape::kQueryHeads, Shape::kRelativeWidth, Shape::kAttentionEpsilon, Shape::kRelativeClip, scale};
+            ops::norm::clip_head_lanes<32U>(relative, head, 0U, reductions, t);
+            if (args.relative_image) {
+                __syncthreads();  // the logits of this head read all its clipped features
+                project_relative_head<Shape, true>(args, head, wide);
+            }
+        }
+        if (!owner) return;
+        const core::ShortConvolution conv_plan{Shape::kKvWidth, Shape::kConvTaps, Full ? Shape::kKvHeads : 0U, 1.0F,
+                                               Full ? Shape::kFullConvDivisor : Shape::kLocalConvDivisor};
+        const auto channel = [&](unsigned lane) { return std::size_t{kv_head} * Shape::kHeadWidth + lane; };
+        const core::causal_conv::Args key_conv{1U, args.raw_keys, args.key_convolution,
+                                               Full ? args.dynamic_keys : nullptr, args.key_history, args.key};
+        for (unsigned lane = t; lane < Shape::kHeadWidth; lane += Threads)
+            core::causal_conv::detail::convolve_channel<Full, true, false, true, core::causal_conv::OrderedOps>(
+                conv_plan, key_conv, Shape::kHeadWidth, channel(lane), 0U, 1U);
+        __syncthreads();  // the clip reads the whole head
+        const ops::norm::Bf16HeadClipArgs key_clip{args.key, nullptr, args.key, 1U, Shape::kKvHeads,
+            Shape::kHeadWidth, Shape::kAttentionEpsilon, Shape::kQkClip, {}};
+        clip_head_block<128U, Threads>(key_clip, kv_head, reductions);
+        __syncthreads();
+        for (unsigned lane = t; lane < Shape::kHeadWidth; lane += Threads)
+            store_prepared_head<Shape>(args, kv_head, lane, true);
+        const core::causal_conv::Args value_conv{1U, args.raw_values, args.value_convolution,
+                                                 Full ? args.dynamic_values : nullptr, args.value_history, args.value};
+        for (unsigned lane = t; lane < Shape::kHeadWidth; lane += Threads)
+            core::causal_conv::detail::convolve_channel<Full, true, true, true, core::causal_conv::OrderedOps>(
+                conv_plan, value_conv, Shape::kHeadWidth, channel(lane), 0U, 1U);
+        __syncthreads();  // the wave below reads the whole head, written by the other lanes
+        if (t < 32U)
+            ops::norm::rmsnorm_wave_row<ops::norm::Bf16OrderedOperandsTraits, rms_waves(Shape::kHeadWidth)>(
+                args.value, Shape::kHeadWidth, nullptr, typename ops::norm::Bf16OrderedOperandsTraits::ScaleFormat{},
+                Shape::kHeadWidth, args.value_rms_epsilon, args.value, Shape::kHeadWidth, kv_head, t);
+        __syncthreads();  // the norm wrote the head from its first wave
+        for (unsigned lane = t; lane < Shape::kHeadWidth; lane += Threads)
+            store_prepared_head<Shape>(args, kv_head, lane, false);
+    };
+    if (args.full) body.template operator()<true>();
+    else body.template operator()<false>();
+    __threadfence();  // device scope: the appended row and the clipped operands, before the flash reads them
+    __syncthreads();
+}
+
 }  // namespace glue_detail
 
 template <class Shape>
@@ -328,6 +426,32 @@ hipError_t enqueue_prepared_gqa_glue(const PreparedGqaGlueArgs& args, hipStream_
     }
     const auto launch = [&]<bool Full, bool Check> {
         glue_detail::prepared_gqa_glue_kernel<Shape, Full, Check>
+            <<<Plan::kBlocks, Plan::kThreads, 0, stream>>>(args, wide);
+    };
+    if (args.full) {
+        if (args.failure) launch.template operator()<true, true>();
+        else launch.template operator()<true, false>();
+    } else {
+        if (args.failure) launch.template operator()<false, true>();
+        else launch.template operator()<false, false>();
+    }
+    return hipGetLastError();
+}
+
+// The deferred glue's grouped launch (its step route declined the prologue): the same kernel on the redirect arguments,
+// the clipped query and relative features going to query_out / relative_out. Linear caches only (no paged store).
+template <class Shape>
+hipError_t enqueue_prepared_gqa_glue(const PreparedGqaGlueRedirectArgs& args, hipStream_t stream) {
+    using Plan = PreparedGqaGluePlan<Shape>;
+    if (!args.query_out || !args.relative_out || !args.query || !args.key || !args.value || !args.raw_keys ||
+        !args.raw_values || !args.key_convolution || !args.value_convolution || !args.key_history ||
+        !args.value_history || !args.relative_features || !args.sinks || !args.query_gain || !args.relative_gain ||
+        !(args.value_rms_epsilon > 0.0F) || (args.full && (!args.dynamic_keys || !args.dynamic_values)) ||
+        (args.relative_image && (!args.relative_logits || !args.relative_bias)))
+        return hipErrorInvalidValue;
+    const bool wide = args.relative_image && prepared_gqa_glue_wide<Shape>(args);
+    const auto launch = [&]<bool Full, bool Check> {
+        glue_detail::prepared_gqa_glue_kernel<Shape, Full, Check, PreparedGqaGlueRedirectArgs>
             <<<Plan::kBlocks, Plan::kThreads, 0, stream>>>(args, wide);
     };
     if (args.full) {

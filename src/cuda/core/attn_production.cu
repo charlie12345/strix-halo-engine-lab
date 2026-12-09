@@ -1302,7 +1302,7 @@ cudaError_t append_attention_prepared_bf16_lanes(const AttentionDims& d, const P
         if (status != cudaSuccess) return status;
         status = stable_split ? lanes_detail::launch_prepared_bf16_row_split(d, shape, images,
                 {.eager = block, .device_position = row_split.position}, row_split.workspace, split_bound,
-                layout == PreparedDecodeLanes::packed_queries, stream)
+                true, stream)
             : lanes_detail::launch_prepared_bf16_lanes_flash(d, shape, images, block, stream, pipe, layout, plan);
         if (status != cudaSuccess) return status;
     }
@@ -1341,8 +1341,9 @@ cudaError_t append_attention_prepared_bf16_step_lanes(const AttentionDims& d, co
                                                       const PreparedBf16StepLanes& lanes, cudaStream_t stream,
                                                       FlashPipe pipe, unsigned* failure,
                                                       PreparedDecodeLanes layout, PreparedBf16DecodePlanning planning,
-                                                      bool* used_bf16_output, bool kv_written) {
+                                                      bool* used_bf16_output, bool kv_written, bool* used_gate) {
     if (used_bf16_output) *used_bf16_output = false;
+    if (used_gate) *used_gate = false;
     if (!can_launch_prepared_bf16_step_lanes(d, shape, images, lanes, pipe)) return cudaErrorInvalidValue;
     const unsigned split_bound = lanes_detail::row_split_capacity(lanes.cache_slots, shape.window);
     if (planning.row_split && lanes_detail::row_split_slice_rows(d, lanes.split.workspace, split_bound) == 0U)
@@ -1352,6 +1353,13 @@ cudaError_t append_attention_prepared_bf16_step_lanes(const AttentionDims& d, co
     if (!used_bf16_output || plan.matrix_rows == 0U || plan.splits != 1U ||
         reinterpret_cast<std::uintptr_t>(planning.direct_bf16_output) % alignof(std::uint32_t) != 0U)
         planning.direct_bf16_output = nullptr;
+    // The output gate rides on a split merge that stores every row: the row-split merge (always runs) or the planned
+    // split merge (splits > 1).
+    if (!used_gate || (!planning.row_split && (plan.matrix_rows == 0U || plan.splits <= 1U)) || !planning.gate_logits ||
+        !planning.gated_output || planning.gated_output == images.out) {
+        planning.gate_logits = nullptr;
+        planning.gated_output = nullptr;
+    }
 
     const auto threads = d.head_dim < 256U ? d.head_dim : 256U;
     const dim3 grid(d.kv_heads, lanes.lanes.lanes);
@@ -1362,11 +1370,13 @@ cudaError_t append_attention_prepared_bf16_step_lanes(const AttentionDims& d, co
         kv_written ? cudaSuccess : resident_tail::launch_step(kv_store_prepared_step_lanes_kernel, grid, threads, 0, stream, d, shape, images, lanes);
     if (status == cudaSuccess) {
         status = planning.row_split ? lanes_detail::launch_prepared_bf16_row_split(d, shape, images,
-                {.step = lanes}, lanes.split.workspace, split_bound, layout == PreparedDecodeLanes::packed_queries, stream)
+                {.step = lanes}, lanes.split.workspace, split_bound, true, stream,
+                planning.gate_logits, planning.gated_output)
             : lanes_detail::launch_prepared_bf16_step_lanes_flash(d, shape, images, lanes, stream, pipe, layout, plan, planning);
     }
     if (status != cudaSuccess) return status;
     if (used_bf16_output) *used_bf16_output = planning.direct_bf16_output != nullptr;
+    if (used_gate) *used_gate = planning.gate_logits != nullptr;
     if (!failure) return cudaSuccess;
     // The usual operand check also accepts a packed BF16 result.
     const attn_core::PreparedGqaAttentionRows operands{images.q, images.k, images.v, images.relative_bias, images.sinks,

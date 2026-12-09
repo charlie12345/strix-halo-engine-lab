@@ -19,7 +19,7 @@ namespace policy {
 inline constexpr bool block = true;
 inline constexpr bool block_confidence = false;
 inline constexpr bool block_device_chain = true;
-inline constexpr std::int64_t block_first_min_context = 8192;
+inline constexpr std::int64_t block_first_min_context = 0;
 inline constexpr double block_flush_ms = 0x1p+3 /* 8 */;
 inline constexpr double block_probe_min_tokens = 0x1.4p+1 /* 2.5 */;
 inline constexpr double block_probe_min_tokens_pair = 0x1p+2 /* 4 */;

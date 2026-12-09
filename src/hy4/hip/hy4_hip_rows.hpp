@@ -650,6 +650,7 @@ struct SpecResult final : spec::RoundSink {
     std::uint64_t switches = 0, fallbacks = 0, dfly_calls = 0;
     double probe_ledger_ms = 0.0, dfly_ms = 0.0;
     bool selector = false;
+    bool block_first = false;  // the selector started with the DFly2 arm (ordered_arms), else with the next-token block
 };
 
 // The launchers supply the same target prices and arm settings to the shared
@@ -672,16 +673,23 @@ inline void seed_drafter(spec::BlockDrafter& d, const SpecOptions& o, std::span<
 
 // Arm order of the MTP + DFly2 selector: from drafter.policy.block_first_min_context prompt tokens the DFly2 arm starts
 // (arm 0: the incumbent and the fast-exit base) and MTP is its challenger; below it MTP starts. A probe from MTP into
-// DFly2 measures its two cold first passes (one token each, fast exit) and never switches, though DFly2 leads that
-// regime (one node 8K prose: 25.44 vs 23.4-24.1 tok/s). Scheduling only: ids are the verify's. STRIX_HY4_DFLY_FIRST=0 off.
-[[nodiscard]] inline bool dfly_first(std::uint64_t prompt_tokens, bool pair) {
+// DFly2 pays its cold first passes. The model data sets the threshold from a measured order A/B (models/hy4-flash.toml;
+// k-hy4-t1: MTP first won at 8K and 32.5K, so 0 = never). Scheduling only: ids are the verify's. STRIX_HY4_DFLY_FIRST=0 off.
+// min_context: the policy threshold (model data; 0 = never).
+[[nodiscard]] inline bool dfly_first(std::uint64_t prompt_tokens, bool pair,
+                                     std::int64_t min_context = draft_data::block_first_min_context) {
     static const bool on = strix::envcfg::flag("STRIX_HY4_DFLY_FIRST", true);
-    return on && !pair && draft_data::block_first_min_context > 0 &&
-           prompt_tokens >= static_cast<std::uint64_t>(draft_data::block_first_min_context);
+    return on && !pair && min_context > 0 && prompt_tokens >= static_cast<std::uint64_t>(min_context);
 }
+// The narrowest window a block arm drafts: the anchor plus one draft. The shared selector never asks an arm for fewer
+// rows (ArmSelector skips room < 2) and the DFly2 room predicate (Forward::dfly_room) refuses R < 2, so availability is
+// asked at this width: asked at one row it was always false and the DFly2-first order never took effect.
+inline constexpr std::uint32_t kBlockMinRows = 2U;
 // The two-arm list in that order; the challenger keeps its own gate (DFly2: probe_min_tokens; MTP: none).
-inline std::array<spec::ChainArm, 2> ordered_arms(spec::ChainArm mtp, spec::ChainArm block, std::uint64_t prompt_tokens, bool pair) {
-    if (!dfly_first(prompt_tokens, pair) || (block.available && !block.available(prompt_tokens, 1U))) return {std::move(mtp), std::move(block)};
+inline std::array<spec::ChainArm, 2> ordered_arms(spec::ChainArm mtp, spec::ChainArm block, std::uint64_t prompt_tokens, bool pair,
+                                                  std::int64_t min_context = draft_data::block_first_min_context) {
+    if (!dfly_first(prompt_tokens, pair, min_context) || (block.available && !block.available(prompt_tokens, kBlockMinRows)))
+        return {std::move(mtp), std::move(block)};
     block.probe_min_tokens = 0.0;
     return {std::move(block), std::move(mtp)};
 }
@@ -754,6 +762,7 @@ inline SpecResult spec_run(std::uint64_t position, std::span<const std::uint32_t
     // Receipt slots by name (mtp first) whatever the start order (ordered_arms).
     result.selector = arms.size() == 2U && (arms[0].name == "mtp" || arms[1].name == "mtp");
     const bool swapped = result.selector && arms[0].name != "mtp";
+    result.block_first = swapped;
     for (std::size_t i = 0; i < arms.size(); ++i) {
         const auto& st = selector.stats(i);
         result.arms.at(swapped ? 1U - i : i) = {st.passes, st.tokens, st.probes, st.probe_passes, st.wins, st.ms};

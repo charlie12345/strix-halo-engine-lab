@@ -120,6 +120,13 @@ std::shared_ptr<const HipQwenOnflyI4> load_hip_qwen_onfly_i4(const ModelManifest
     }
     int allocation_device = 0;
     hip_check(hipGetDevice(&allocation_device), "onfly INT4 allocation device");
+    if (resolved.rotated_a8) {
+        hipDeviceProp_t properties{};
+        hip_check(hipGetDeviceProperties(&properties, allocation_device), "rotated IU4 A8 device");
+        if (!core::iu4_rows::gfx1151_wave32(properties.gcnArchName, static_cast<unsigned>(properties.warpSize)))
+            throw std::invalid_argument("STRIX_IU4R_A8 requires gfx1151 wave32");
+    }
+    bool rotated_bound = false;
     for (std::size_t i = 0; i < manifest.tensors.size(); ++i) {
         const auto& t = manifest.tensors[i];
         const bool extra = decode_q4 && decode_q4->pack.entry(t.name);
@@ -163,6 +170,7 @@ std::shared_ptr<const HipQwenOnflyI4> load_hip_qwen_onfly_i4(const ModelManifest
         const auto layout = pack ? lowbit_iu4::copy_layout(*pack, t.name, requested) : requested;
         if (q6p::iu4::find(original, layout)) {
             if (extra) throw std::invalid_argument("decode Q4 tensor is already registered: " + t.name);
+            rotated_bound |= layout == q6p::iu4::Layout::tiled_h256;
             ++owner->skipped;
             continue;
         }
@@ -183,7 +191,10 @@ std::shared_ptr<const HipQwenOnflyI4> load_hip_qwen_onfly_i4(const ModelManifest
             hip_check(hipStreamSynchronize(nullptr), "onfly INT4 convert sync");
         }
         q6p::iu4::register_tensor(original, {base, n, k, backing, layout, extra, !extra && resolved.single_row});
-        if (layout == q6p::iu4::Layout::tiled_h256) ++owner->rotated_h256;
+        if (layout == q6p::iu4::Layout::tiled_h256) {
+            ++owner->rotated_h256;
+            rotated_bound |= !extra;
+        }
         if (q6p::iu4::tap_active()) static_cast<void>(q6p::iu4::tap_name(original, t.name, n, k));
         owner->copy_bytes += bytes;
         owner->source_bytes += t.byte_size;
@@ -199,6 +210,8 @@ std::shared_ptr<const HipQwenOnflyI4> load_hip_qwen_onfly_i4(const ModelManifest
         ++owner->group_tensors[g];
         owner->group_copy_bytes[g] += bytes;
     }
+    if (resolved.rotated_a8 && !rotated_bound)
+        throw std::invalid_argument("STRIX_IU4R_A8 requires an admitted rotated IU4 matrix in the calibrated pack");
     owner->convert_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
     return owner;
 }

@@ -63,7 +63,7 @@ public:
     // observe_only (after enable_ngram_draft): ordinary cycles keep the extension above unchanged; the context
     // drafter only learns from host shadows of each cycle and supplies propose_wide.
     void enable_context_draft(std::span<const std::uint32_t> prompt,MtpContextDraftConfig config={},bool observe_only=false,
-        bool lookup_first=false);
+        bool lookup_first=false,bool cohort_lookup_first=false);
     [[nodiscard]] const MtpContextDraftStats* context_stats() const noexcept;
     // Opt-in strict tool-call frame proposals (strix/mtp_frame_draft.hpp): inside a tool call, the common
     // continuation of the request's earlier frames extends the confident chain like the n-gram extension (and
@@ -101,14 +101,14 @@ public:
     // the phases must be followed by fail_cycle().
     std::uint32_t begin_cycle_draft(const HipMtpTargetHiddenTicket& initial_target,
         std::uint32_t maximum_candidates,std::uint32_t token_budget,
-        std::span<const std::uint32_t> eos_tokens,bool cost_model,bool allow_history_copy=true);
+        std::span<const std::uint32_t> eos_tokens,bool cost_model,bool allow_history_copy=true,bool multi_lane=false);
     // begin_cycle_draft in phases (HipMtpRuntime::propose_chain_begin and the rest), so that a cohort
     // enqueues draft step k of every session before waiting for any: draft_begin (same arguments and
     // result; drafting() false: nothing to draft), then while draft_launch_step() and draft_after_step(),
     // then draft_end(). Each session's launches, waits and drafts are those of begin_cycle_draft.
     std::uint32_t draft_begin(const HipMtpTargetHiddenTicket& initial_target,
         std::uint32_t maximum_candidates,std::uint32_t token_budget,
-        std::span<const std::uint32_t> eos_tokens,bool cost_model,bool allow_history_copy=true);
+        std::span<const std::uint32_t> eos_tokens,bool cost_model,bool allow_history_copy=true,bool multi_lane=false);
     [[nodiscard]] bool draft_launch_step();
     [[nodiscard]] bool draft_after_step();
     void draft_end();

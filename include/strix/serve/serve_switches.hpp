@@ -24,7 +24,9 @@ namespace strix::serve {
 // STRIX_SPEC_LAGGED_COMMIT (strix/serve/spec_lagged_commit.hpp): round N+1 is enqueued before round N's reply is read.
 // STRIX_SERVE_PREPARED_GQA_WINDOW_APPEND and STRIX_SERVE_PREPARED_GQA_PROLOGUE_PDL (serve/prepared_kv_write.hpp): the
 // replayed verify window's K/V store in the fused prologue, and the prologue's programmatic launch edge.
-inline constexpr std::array<std::string_view, 8> kServeSwitches{
+// STRIX_SERVE_PREFILL_DRAIN (CohortConfig::prefill_drain_tokens, serve/cohort_decode.cpp) is the prompt-row budget
+// that separate prompt passes may spend before the next decode round.
+inline constexpr std::array<std::string_view, 9> kServeSwitches{
     "STRIX_SERVE_FIXED_DEPTH",
     "STRIX_SERVE_WIDE_MIXED_GRAPHS",
     "STRIX_MOE_EXPERT_GEMM",
@@ -33,6 +35,7 @@ inline constexpr std::array<std::string_view, 8> kServeSwitches{
     "STRIX_SPEC_LAGGED_COMMIT",
     "STRIX_SERVE_PREPARED_GQA_WINDOW_APPEND",
     "STRIX_SERVE_PREPARED_GQA_PROLOGUE_PDL",
+    "STRIX_SERVE_PREFILL_DRAIN",
 };
 
 [[nodiscard]] constexpr bool serve_switch_defined(std::string_view env) noexcept {

@@ -116,6 +116,31 @@ void run(bool full, Variant variant, bool projected_bias = false) {
     check(probe.stage_launches == 0U, "the stages are not launched separately");
 }
 
+// The one-row step prologue's deferral (PreparedGqaGlueDeferral): with both output buffers the preparation binds the
+// glue (outputs redirected, raw projections kept) and enqueues nothing; with either missing it is the grouped glue.
+void deferred_glue(bool both_buffers) {
+    Buffers b;
+    Probe probe;
+    unsigned failure{};
+    ac::PreparedGqaGroup group{5U, 1U, b.a[21], b.a[22], nullptr, nullptr};
+    ac::PreparedGqaGlueDeferral deferral{b.a[16], both_buffers ? b.a[17] : nullptr};
+    ac::PreparedKvWrite write{{b.w, b.w + 4U, 8U, true, &failure}};
+    write.glue_deferral = &deferral;
+    const std::uint32_t position = 7U;
+    check(ac::enqueue_prepared_gqa<Shape>(probe, false, 5U, 1U, b.in, b.weights, b.work, b.out, &failure, &position,
+              std::span<const ac::PreparedGqaGroup>(&group, 1U), nullptr, &write), "enqueue failed");
+    if (!both_buffers) {
+        check(!deferral.deferred && probe.glue.size() == 1U && write.written, "no relative buffer: the grouped glue runs");
+        return;
+    }
+    check(deferral.deferred && write.written && probe.glue.empty() && probe.stage_launches == 0U,
+          "deferred: the preparation enqueued nothing");
+    check(deferral.glue.query_out == b.a[16] && deferral.glue.relative_out == b.a[17], "clipped outputs are redirected");
+    check(deferral.glue.query == b.out.query && deferral.glue.raw_keys == b.work.raw_keys &&
+          deferral.glue.device_position == &position && deferral.glue.failure == &failure,
+          "the same arguments the grouped launch would carry");
+}
+
 struct KvProbe : Probe {
     mutable unsigned writes{};
     bool permit_write{true};
@@ -303,6 +328,8 @@ int main() {
         cache_window_geometry();
         prologue_switch();
         grouped_prologue();
+        deferred_glue(true);
+        deferred_glue(false);
         for (const bool projected : {false, true}) incumbent_count(projected);
         for (const bool full : {false, true}) {
             run(full, Variant::glue);

@@ -92,7 +92,8 @@ struct RowSplitLanes {
 cudaError_t launch_prepared_bf16_row_split(const AttentionDims& d, const PreparedBf16Flash& shape,
                                           const PreparedBf16LaneImages& images, RowSplitLanes lanes,
                                           std::span<float> workspace, unsigned split_bound, bool pack,
-                                          cudaStream_t stream);
+                                          cudaStream_t stream, const float* gate_logits = nullptr,
+                                          float* gated_output = nullptr);
 
 [[nodiscard]] attn::DecodePlan plan_prepared_bf16_step_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
                                                              const PreparedBf16StepLanes& lanes,

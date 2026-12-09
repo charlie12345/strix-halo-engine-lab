@@ -23,6 +23,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // q8_rows engine sites against their R1 kernels, T = 1..8 and 16/32/64: bitwise payloads
@@ -190,12 +191,52 @@ struct Fixture {
     }
 };
 
+void rotated_a8_fixture(hipStream_t stream) {
+    const auto incumbent = core::iu4_rows::execution_policy();
+    auto candidate = incumbent;
+    candidate.reduction = core::iu4_rows::RowReduction::canonical;
+    candidate.rotated_a8 = true;
+    for (const unsigned width : {2560U, 6144U}) {
+        constexpr unsigned kOutputs = 256U;
+        Fixture f(Site::gdn_input, 4U, width, kOutputs);
+        f.prepare(0);
+        Buffer packed(core::onfly::copy_bytes(kOutputs, width));
+        auto* base = reinterpret_cast<std::uint8_t*>(packed.address);
+        auto* scales = reinterpret_cast<std::uint16_t*>(base + core::onfly::packed_bytes(kOutputs, width));
+        check(core::convert_q8_0_iu4(reinterpret_cast<const std::uint8_t*>(f.weights.address),
+            static_cast<int>(width), static_cast<int>(kOutputs), base, scales, stream, core::iu4_scale_rule_mse),
+            "rotated A8 fixture conversion");
+        const auto* original = reinterpret_cast<const void*>(f.weights.address);
+        q6p::iu4::register_tensor(original, {base, kOutputs, width, non_owning_lease(base), q6p::iu4::Layout::tiled_h256});
+        const auto a16 = f.run(Mode::rows, stream);
+        core::iu4_rows::configure_execution_policy(candidate);
+        const auto a8 = f.run(Mode::rows, stream);
+        const auto single = f.run(Mode::rows, stream, 1U);
+        core::iu4_rows::configure_execution_policy(incumbent);
+        q6p::iu4::unregister_tensor(original, base);
+        require(a8.front() == single.front(), "rotated A8 changed row zero across row buckets");
+        require(a8 != a16, "rotated A8 fixture did not exercise the int8 activation path");
+        double error = 0.0, energy = 0.0;
+        for (unsigned r = 0; r < f.rows; ++r) {
+            for (unsigned c = 0; c < kOutputs; ++c) {
+                const double ref = f.value(a16[r], c), actual = f.value(a8[r], c);
+                error += (actual - ref) * (actual - ref);
+                energy += ref * ref;
+            }
+        }
+        require(energy > 0.0 && error <= 0.0009 * energy, "rotated A8 fixture relative RMS error exceeds 3%");
+    }
+    std::cout << "PASS rotated IU4 A8 device fixture widths=2560,6144 rows=1,4\n";
+}
+
 void exact_case(hipStream_t stream, Site site, unsigned rows, std::uint32_t width, std::uint32_t outputs, unsigned flavors,
     std::uint32_t& cases, unsigned panel_rows = 0U) {
     Fixture f(site, panel_rows ? panel_rows : rows, width, outputs);
     for (unsigned flavor = 0; flavor < flavors; ++flavor) {
         f.prepare(flavor);
-        const auto expected = f.run(Mode::row_loop, stream, rows);
+        // The row-loop reference runs every panel row (the QSA/shared diagnostics admit 1/2/4/8/... views); each
+        // row is computed alone, so the live rows' reference bytes do not depend on the panel height.
+        const auto expected = f.run(Mode::row_loop, stream);
         for (unsigned repeat = 0; repeat < 2U; ++repeat) {
             const auto actual = f.run(Mode::rows, stream);
             for (unsigned r = 0; r < rows; ++r)
@@ -721,9 +762,14 @@ void wide_bench(hipStream_t stream) {
         }
 }
 
-int main() try {
+int main(int argc, char** argv) try {
     hipStream_t stream = nullptr;
     check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create stream");
+    if (argc == 2 && std::string_view(argv[1]) == "--rotated-a8") {
+        rotated_a8_fixture(stream);
+        check(hipStreamDestroy(stream), "destroy stream");
+        return 0;
+    }
     if (strix::envcfg::flag("STRIX_Q8_ROWS_VERIFY_FIXTURE", false)) {
         verify_window_cases(stream);
         check(hipStreamDestroy(stream), "destroy stream");

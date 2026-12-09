@@ -136,6 +136,22 @@ std::vector<std::uint32_t> MtpContextDraft::begin_lookup_first(std::uint32_t pen
     return copy;
 }
 
+std::vector<std::uint32_t> MtpContextDraft::begin_cohort_lookup_first(std::uint32_t pending,
+    std::size_t room, std::vector<double>& acceptance, double gate) {
+    const auto copy = begin_cycle_view(pending, {}, 0, room, acceptance, gate);
+    if (room && copy.size() == room) {
+        ++stats_.copy_first_cycles;
+        return {copy.begin(), copy.end()};
+    }
+    if (!copy.empty()) {
+        --stats_.selected_cycles;
+        stats_.selected_rows -= copy.size();
+    }
+    discard_selection();
+    acceptance.clear();
+    return {};
+}
+
 std::span<const std::uint32_t> MtpContextDraft::begin_cycle_view(std::uint32_t pending,
     std::span<const std::uint32_t> drafts, std::size_t confident, std::size_t room,
     std::vector<double>& acceptance_out, double min_probability, double kept_expected) {

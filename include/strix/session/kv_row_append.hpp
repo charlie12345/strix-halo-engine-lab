@@ -652,13 +652,13 @@ public:
     // The caller has restored the mutable planes of this physical slot.
     // Append-only rows before the new frontier are already resident.
     void rewind_checkpoint(unsigned rows) {
-        if (poisoned_ || staged() || rows > committed_)
+        if (poisoned_ || staged() || unresolved_count_ != 0U || rows > committed_)
             throw std::logic_error("invalid resident checkpoint frontier");
         committed_ = rows;
     }
     // A cross-lane checkpoint supplies the prefix planes of a fresh state.
     void adopt_checkpoint(unsigned rows) {
-        if (poisoned_ || staged() || committed_ != 0U || !plan_.admits_sequence(0U, rows))
+        if (poisoned_ || staged() || unresolved_count_ != 0U || committed_ != 0U || !plan_.admits_sequence(0U, rows))
             throw std::logic_error("invalid shared resident checkpoint frontier");
         committed_ = rows;
     }
@@ -712,7 +712,8 @@ public:
     const float* convolution_tape_data() const noexcept { return tape_.data(); }
 
     void require_append(KvAppendChunk chunk) const {
-        if (poisoned_ || staged() || chunk.first_position != committed_ || !plan_.admits(chunk.first_position, chunk.rows))
+        if (poisoned_ || staged() || unresolved_count_ != 0U || chunk.first_position != committed_ ||
+            !plan_.admits(chunk.first_position, chunk.rows))
             throw std::invalid_argument("invalid resident append frontier");
     }
 
@@ -720,7 +721,7 @@ public:
     // identity run): after a stage that does not end the walk, the frontier steps back over its `rows` so the next stage
     // appends the same positions. Each stage writes only its own layers' rows and histories, so nothing is restored.
     void reopen_last(unsigned rows) {
-        if (poisoned_ || staged() || rows == 0U || rows > committed_)
+        if (poisoned_ || staged() || unresolved_count_ != 0U || rows == 0U || rows > committed_)
             throw std::invalid_argument("invalid resident append reopen");
         committed_ -= rows;
     }
@@ -761,6 +762,7 @@ public:
                 std::span<std::uint16_t> kv_checkpoint, Work work, Validate validate, AfterSubmit after_submit = nullptr,
                 bool stage = false, bool lag = false) {
         if (lag) require_lagged_append(chunk, history_checkpoint, kv_checkpoint);
+        else if (unresolved_count_ != 0U) require_device_positioned_append(chunk, history_checkpoint, kv_checkpoint, stage);
         else require_append(chunk);
         stage = stage || lag;
         if (history_checkpoint.size() < history_.size())
@@ -1103,6 +1105,65 @@ public:
         }
     }
 
+    // Device commit by accepted length (no host keep, no extra verify pass). Round N's keep lives only in device
+    // memory. commit_staged_device() hands the taped head window to `enqueue(window_rows, checkpoint)`, which must
+    // enqueue, on the work's stream, the device selection of every convolution history by keep (the regions are
+    // visit_resident_history(checkpoint, ...); src/cuda/core/spec_kv_rollback.hpp enqueue_spec_kv_commit stores
+    // resident_history_value(checkpoint, tape, keep) for keep < window_rows and advances the lane's device committed
+    // length by keep). KV rows past keep are not restored: a taped window evicted no committed ring row, so they lie
+    // past the device frontier and the next window overwrites them. After the call the head is no longer staged; its
+    // keep is unresolved until reconcile_device_commit(keep) applies the lagged reply to the host mirror (committed()
+    // lags the device by the unresolved keeps). Round N+1 may be staged before that through append(..., stage = true)
+    // at chunk.first_position == device_frontier_bound() (committed() plus the unresolved windows' rows, the frontier
+    // of full acceptance): the host validates pages and ring eviction over the union of the unresolved windows and
+    // the new one, and the work writes at the device committed length, which is <= the bound. The new window must be
+    // taped (its own checkpoint is copied after the selection on the same stream). The resulting state with keep k is
+    // bitwise the state of commit_staged_batch with keep k. At most kDeviceCommitDepth keeps are unresolved; a host
+    // commit (commit_staged / commit_staged_batch), a plain append, a lagged append or a rewind waits for the
+    // reconcile. A throwing enqueue poisons the state (the selection may be partly submitted).
+    static constexpr unsigned kDeviceCommitDepth = 2U;
+
+    [[nodiscard]] bool admits_device_commit() const noexcept {
+        return !poisoned_ && pending_ && pending_->taped && !pending_->external && !pending_->overrun && !lagged_ &&
+               unresolved_count_ < kDeviceCommitDepth;
+    }
+
+    template <class Enqueue>
+    void commit_staged_device(Enqueue enqueue) {
+        if (!admits_device_commit()) throw std::invalid_argument("invalid resident device commit");
+        const auto rows = pending_->rows;
+        try {
+            enqueue(rows, pending_->history);
+        } catch (...) {
+            poison();
+            throw;
+        }
+        unresolved_[(unresolved_first_ + unresolved_count_) % kDeviceCommitDepth] = rows;
+        ++unresolved_count_;
+        pending_.reset();
+    }
+
+    [[nodiscard]] unsigned unresolved_device_commits() const noexcept { return unresolved_count_; }
+    [[nodiscard]] unsigned device_frontier_bound() const noexcept {
+        unsigned bound = committed_;
+        for (unsigned i = 0; i < unresolved_count_; ++i) bound += unresolved_[(unresolved_first_ + i) % kDeviceCommitDepth];
+        return bound;
+    }
+
+    // Apply the oldest unresolved device keep (oldest first, from the lagged reply) to the host mirror.
+    void reconcile_device_commit(unsigned keep) {
+        if (poisoned_ || unresolved_count_ == 0U) throw std::invalid_argument("no resident device commit to reconcile");
+        const auto rows = unresolved_[unresolved_first_];
+        if (keep > rows) {
+            poison();
+            throw std::invalid_argument("resident device keep exceeds its window");
+        }
+        staged_commit_counters().count(keep, rows, true);
+        committed_ += keep;
+        unresolved_first_ = (unresolved_first_ + 1U) % kDeviceCommitDepth;
+        --unresolved_count_;
+    }
+
     template <class Backend>
     void abort_lagged(Backend& backend) {
         if (poisoned_ || !lagged_ || lagged_->overrun) throw std::invalid_argument("no resident lagged window");
@@ -1150,6 +1211,23 @@ private:
         if (shared) throw std::invalid_argument("lagged checkpoint shares the head window's checkpoint");
     }
 
+    // A window staged over unresolved device commits: positioned at the full-acceptance bound, checked over the union
+    // of the unresolved windows and itself (pages, no committed ring row evicted), and taped.
+    void require_device_positioned_append(KvAppendChunk chunk, std::span<const float> history_checkpoint,
+                                          std::span<const std::uint16_t> kv_checkpoint, bool stage) const {
+        const auto bound = device_frontier_bound();
+        if (poisoned_ || staged() || !stage || chunk.first_position != bound || chunk.rows == 0U ||
+            chunk.rows > tape_rows_ || !plan_.admits(chunk.first_position, chunk.rows) ||
+            spans_overlap(tape_, history_checkpoint) || spans_overlap(tape_, kv_checkpoint) ||
+            spans_overlap(history_, history_checkpoint))
+            throw std::invalid_argument("invalid resident device-positioned append");
+        const KvAppendChunk both{committed_, bound - committed_ + chunk.rows};
+        for (const auto visit : Plan::visits())
+            if (overwrites_committed_row(plan_.visit(visit), both))
+                throw std::invalid_argument("resident device-positioned window would evict a committed row");
+        ensure_pages(both);
+    }
+
     // Before the head commits keep rows: a lagged window that the keep overruns is restored (enqueued) and becomes
     // an overrun stub. Returns whether copies were enqueued.
     template <class Backend>
@@ -1163,7 +1241,8 @@ private:
     }
 
     void validate_staged_prefix(unsigned keep) const {
-        if (poisoned_ || !pending_ || pending_->external || keep > pending_->rows || (pending_->overrun && keep != 0U))
+        if (poisoned_ || !pending_ || pending_->external || keep > pending_->rows || (pending_->overrun && keep != 0U) ||
+            unresolved_count_ != 0U)
             throw std::invalid_argument("invalid resident staged prefix");
     }
 
@@ -1270,6 +1349,9 @@ private:
     unsigned committed_ = 0;
     unsigned tape_rows_ = 0;
     unsigned taping_ = 0;  // rows of the staged chunk whose work records the tape, else 0
+    std::array<unsigned, kDeviceCommitDepth> unresolved_{};  // rows of device-committed windows awaiting their keep
+    unsigned unresolved_first_ = 0;
+    unsigned unresolved_count_ = 0;
     bool poisoned_ = false;
 };
 

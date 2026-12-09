@@ -1,5 +1,6 @@
 #include "strix/spec/device_accept.hpp"
 #include "strix/spec/verify/greedy_prefix.hpp"
+#include "strix/spec/verify/device_window_accept.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -28,9 +29,62 @@ void check(std::span<const std::uint32_t> drafts, std::span<const std::uint32_t>
     }
 }
 
+void check_cohort_packets() {
+    using namespace strix::spec;
+    constexpr std::array<std::uint32_t, 3> drafts{4U, 5U, 6U};
+    constexpr std::array<std::uint32_t, 1> stops{9U};
+    struct Lane {
+        std::uint64_t position;
+        std::array<std::uint32_t, 4> picks;
+        std::uint32_t rows, budget, bank, keep, next;
+        bool terminal;
+    };
+    // The lanes share a dispatch, but their widths, stops and recurrent banks differ.
+    constexpr std::array<Lane, 4> lanes{{
+        {100U, {3U, 5U, 6U, 7U}, 4U, 6U, 0U, 1U, 3U, false},
+        {200U, {4U, 5U, 6U, 7U}, 4U, 6U, 1U, 4U, 7U, false},
+        {300U, {4U, 9U, 6U, 7U}, 3U, 6U, 0U, 2U, 9U, true},
+        {400U, {4U, 5U, 6U, 7U}, 4U, 2U, 1U, 2U, 5U, true},
+    }};
+    const auto fail=[](const char* reason) {
+        std::fprintf(stderr, "cohort device acceptance: %s\n", reason);
+        ++failures;
+    };
+    std::array<MtpContinuationPacket, lanes.size()> first{};
+    for (std::size_t round = 0; round < 2; ++round) {
+        for (std::size_t lane_index = 0; lane_index < lanes.size(); ++lane_index) {
+            const auto& lane = lanes[lane_index];
+            const auto position = lane.position + (round == 0 ? 0U : first[lane_index].plan.commit.pending_rows);
+            const auto bank = round == 0 ? lane.bank : first[lane_index].plan.commit.pending_slot;
+            const auto issued = plan_device_window_packet(position, round + 1U, 1U, lane.rows - 1U,
+                lane.rows, lane.budget, strix::GdnRowSpanControl{0U, bank},
+                [&](std::size_t row) {
+                    if (row >= lane.rows) {
+                        fail("read past lane width");
+                        return std::pair{0U, 0U};
+                    }
+                    return std::pair{row + 1U < lane.rows ? drafts[row] : 0U, lane.picks[row]};
+                }, DeviceWindowStops{stops.data(), stops.size()});
+            const auto& plan = issued.plan;
+            if (plan.commit.pending_rows != lane.keep || plan.commit.pending_slot != (bank ^ 1U) ||
+                plan.next_position != position + lane.keep || plan.next_input != lane.next ||
+                plan.accepted + 1U != lane.keep || plan.terminal != lane.terminal ||
+                issued.epoch != round + 1U || issued.predictor_position != plan.next_position - 1U)
+                fail("wrong owner frontier");
+            if (can_use_device_window_seed(plan, 0U) || can_use_device_window_seed(plan, lane.keep - 1U) ||
+                can_use_device_window_seed(plan, lane.keep) == lane.terminal)
+                fail("scheduler override retained a stale seed");
+            if (round == 0) first[lane_index] = issued;
+            else if (mtp_continuation_agrees(issued, first[lane_index], true))
+                fail("accepted stale result at advanced frontier");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
+    check_cohort_packets();
     const std::vector<std::uint32_t> none;
     const std::vector<std::uint32_t> eos{2U};
     // Edge cases: no drafts, zero accepted, all accepted, EOS inside / at the end of the match.

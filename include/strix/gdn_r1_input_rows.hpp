@@ -20,6 +20,7 @@ struct R1InputRowsQuery {
     bool lossy_registration = false;  // Q6P32 / IU4 copies or an IU4 tap are registered (lossy per-tensor admission)
     std::uint32_t hidden = 0;         // input width of all four matrices
     std::array<bool, 4> q8_0{};       // qkv, z, beta, alpha stored as Q8_0
+    bool allow_qkv_z = false;         // "qkvz": fold Q8_0 QKV and Z even with mixed gate projection formats
 };
 
 // q8_rows chunk: 32 lanes x 8 leaves.
@@ -29,9 +30,8 @@ inline constexpr std::uint32_t kR1InputRowsWidthQuantum = 256U;
     if (!query.enabled || query.island_ledger || query.dense_trellis || !query.row_form || query.lossy_registration)
         return false;
     if (query.hidden == 0U || query.hidden % kR1InputRowsWidthQuantum != 0U) return false;
-    for (const bool q8 : query.q8_0)
-        if (!q8) return false;
-    return true;
+    return query.q8_0[0] && query.q8_0[1] &&
+        (query.allow_qkv_z || (query.q8_0[2] && query.q8_0[3]));
 }
 
 }  // namespace strix::gdn

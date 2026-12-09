@@ -75,6 +75,27 @@ struct PreparedGqaGlueArgs {
     PreparedKvDestination kv{};
 };
 
+// The glue with separate clip outputs: the clipped query / relative features go to query_out / relative_out and
+// `query` / `relative_features` stay the raw projections (the relative logits read relative_out). A distinct type
+// (not fields of the incumbent arguments), so the in-place glue kernels keep their argument layout and machine code.
+struct PreparedGqaGlueRedirectArgs : PreparedGqaGlueArgs {
+    float* query_out{};                   // [QueryHeads][HeadWidth]
+    float* relative_out{};                // [QueryHeads][RelativeWidth]
+};
+
+// The one-row step's glue run as the attention step's prologue (attn_core::dense::PreparedBf16StepProloguePolicy):
+// the caller requests it with query_out / relative_out (separate buffers, so every split work-group of a KV head
+// clips its group's query and relative heads from the unchanged raw projections and stores the same bits); the shared
+// preparation (enqueue_prepared_gqa) then binds `glue`, sets deferred and enqueues nothing, and marks the K/V store
+// written: the attention launch owns the whole glue (prologue, or the grouped glue launch first when its route
+// declines the prologue).
+struct PreparedGqaGlueDeferral {
+    float* query_out{};
+    float* relative_out{};
+    PreparedGqaGlueRedirectArgs glue{};
+    bool deferred{};
+};
+
 // One block per (role, head); blocks of a role are consecutive in this order.
 enum class PreparedGqaGlueRole : unsigned { query_clip, key_chain, value_chain, relative_chain };
 

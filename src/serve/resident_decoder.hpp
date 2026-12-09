@@ -822,10 +822,12 @@ public:
         } catch (...) {
             stage_lag_ = false;
             lag_ring_round_ = false;
+            lag_ring_device_ = false;
             throw;
         }
         stage_lag_ = false;
         lag_ring_round_ = false;
+        if (std::exchange(lag_ring_device_, false)) resolve_lagged_ring_fallback(lanes.size(), keep, usable);
     }
 
     // Lagged round N+1 from the drafter's input ring (STRIX_SPEC_LAGGED_COMMIT, EXACT; host form of
@@ -883,10 +885,11 @@ public:
     [[nodiscard]] bool lagged_ring_inputs(std::span<const ::strix::session::SlotRows> lanes,
                                           std::span<std::uint32_t> tokens, bool& at_head_frontier) {
         lag_ring_round_ = false;
+        lag_ring_device_ = false;
         at_head_frontier = false;
         if (!speculative_round_draft_) return false;
         const auto ring = speculative_round_draft_->reconciled_draft_ring();
-        if (!ring) return false;
+        if (!ring) return lagged_device_ring_inputs(lanes, at_head_frontier);
         lag_ring_expected_.clear();
         lag_ring_starts_.assign(lanes.size(), 0U);
         for (const auto& lane : lanes) {
@@ -908,6 +911,72 @@ public:
             at_head_frontier = at_head_frontier && lag_ring_starts_[i] == state.committed() + state.staged_rows();
         }
         lag_ring_round_ = at_head_frontier;
+        // The ring-seeded round goes through the speculative graph with up to two rounds in flight (two reply
+        // slots): its stages alternate, so a stage is rewritten only after the round two submissions back was read.
+        if (lag_ring_round_) {
+            lag_ring_parity_ ^= 1U;
+            lag_ring_stage_ = 1U + lag_ring_parity_;
+            if (!stage_lagged_ring_grants(lanes)) lag_ring_stage_ = kNoLagRingStage;
+        }
+        return true;
+    }
+
+    // Device-planned lagged round N+1 (no host reconcile of round N): the windows are planned at each head's
+    // full-acceptance frontier (committed + staged rows) and verified as given; the device rewrites their rows from the
+    // drafter's ring before the target pass (serve::ApplyDraftRingRows inside the mixed program, start = committed +
+    // device keep_N through spec::draft_ring_window_start). `tokens` stay the caller's placeholders on the host. A lane
+    // the device cannot build is resolved after the pass (resolve_lagged_ring_fallback), never before it.
+    [[nodiscard]] bool lagged_device_ring_inputs(std::span<const ::strix::session::SlotRows> lanes,
+                                                 bool& at_head_frontier) {
+#if defined(__HIPCC__)
+        (void)lanes;
+        (void)at_head_frontier;
+        return false;
+#else
+        if (!lags_resident_rounds() || lanes.empty() || !speculative_round_draft_->device_draft_ring()) return false;
+        lag_ring_starts_.assign(lanes.size(), 0U);
+        for (std::size_t i = 0; i < lanes.size(); ++i) {
+            const auto& state = slots_.at(lanes[i].slot)->state();
+            if (!state.staged() || state.lagged() || state.overrun()) return false;
+            const auto start = std::uint64_t{state.committed()} + state.staged_rows();
+            if (start > UINT32_MAX || !layout_.admits_sequence(static_cast<std::uint32_t>(start), lanes[i].rows))
+                return false;
+            lag_ring_starts_[i] = static_cast<std::uint32_t>(start);
+        }
+        lag_ring_stage_ = 0U;  // the device-planned round reads its reply inside the pass: one stage suffices
+        if (!stage_lagged_ring_grants(lanes)) return false;
+        lag_ring_device_ = true;
+        at_head_frontier = true;
+        return true;
+#endif
+    }
+
+    // Per-lane fallback of the last device-planned lagged round (1 = the lane kept its placeholder rows; its keep and
+    // usable were reported as 0). Empty when the last lagged round was not device-planned.
+    [[nodiscard]] std::span<const std::uint32_t> lagged_ring_fallback() const noexcept { return lag_ring_fallback_; }
+
+    // Backend contract (serve::SubmitsResidentGreedyAhead, strix/serve/resident_async_decode.hpp): with round N
+    // submitted and its reply deferred, builds and submits round N+1 over N's staged heads from the device ring, then
+    // collects N (`collect()`). Without device lag (switch off, HIP, no drafter ring, a lane without a staged head)
+    // collect() runs first and false returns: the caller commits N and runs N+1 synchronously.
+    template <class Collect>
+    bool submit_resident_greedy_ahead(std::span<const ::strix::session::SlotRows> lanes,
+                                      std::span<std::uint32_t> tokens, std::span<std::uint32_t> top,
+                                      std::span<const std::span<const std::uint32_t>> stops,
+                                      std::span<std::uint32_t> keep, std::span<std::uint32_t> usable,
+                                      Collect&& collect) {
+        bool at_head_frontier = false;
+        if (!lagged_device_ring_inputs(lanes, at_head_frontier)) {
+            collect();
+            return false;
+        }
+        try {
+            stage_resident_slot_rows(lanes, tokens, top, stops, keep, usable, true);
+        } catch (...) {
+            collect();
+            throw;
+        }
+        collect();
         return true;
     }
 
@@ -3318,13 +3387,21 @@ private:
             static_cast<std::uint32_t>(slots_.size()), cohort_context_);
         backend_.prepare_route(width, kind, 0U, static_cast<unsigned>(pass_ids_.size()));
         const auto attention_requests = backend_.programs().attention_request_shape(mixed_windows_);
+        // STRIX_SPEC_LAGGED_COMMIT device-planned lagged round: the program first rewrites its rows from the drafter's
+        // ring (serve::ApplyDraftRingRows over the uploaded table). Off: the key and the program are the incumbent's.
+        const auto ring = stage_lag_ && lag_ring_device_ && speculative_round_draft_
+            ? speculative_round_draft_->device_draft_ring() : std::nullopt;
         const exec::CohortProgramKey key{.width = width, .step = exec::CohortStepClass::mixed,
             .epilogue = exec::CohortEpilogue::scores,
             .layout = (static_cast<std::uint64_t>(kind) * 2U + unsigned{taped < lanes.size()}) |
-                      (static_cast<std::uint64_t>(!store_taps) << 32U),
+                      (static_cast<std::uint64_t>(!store_taps) << 32U) |
+                      (static_cast<std::uint64_t>(ring.has_value()) << 33U),
             .format = static_cast<std::uint64_t>(backend_.compact_weight_format()),
             .attention_shape = attention_requests.graph_key()};
-        const auto program = [&] { run_mixed_program(forward, width, kind, 0U, graphs.block()); };
+        const auto program = [&] {
+            if (ring) lag_ring_rows_[0]->enqueue(graphs.block(), width, *ring, stream_.get());
+            run_mixed_program(forward, width, kind, 0U, graphs.block());
+        };
         const auto bind = [&] {
             auto view = cohort_lanes(lanes.front().slot, width, graphs.block());
             view.attention_requests = attention_requests;
@@ -3334,7 +3411,9 @@ private:
             }
             return view;
         };
-        return backend_.programs().try_bound_cohort_graph(graphs, true, table, bind, program, key);
+        const bool launched = backend_.programs().try_bound_cohort_graph(graphs, true, table, bind, program, key);
+        lag_ring_applied_ = launched && ring.has_value();
+        return launched;
     }
 
     std::uint64_t mixed_graphed_ = 0;
@@ -3811,6 +3890,44 @@ private:
     bool defer_reply_ = false;
     std::vector<spec::RoundFrontier> lag_ring_expected_;
     std::vector<std::uint32_t> lag_ring_starts_;
+    // Device-planned lagged round (lagged_device_ring_inputs): grants, the apply's inputs and its fallback per lane.
+    bool lag_ring_device_ = false;
+    bool lag_ring_applied_ = false;
+    std::vector<spec::DraftRingGrant> lag_ring_grants_;
+    // [0] device-planned mixed round, [1 + reply slot] ring-seeded speculative round.
+    static constexpr unsigned kNoLagRingStage = 3U;
+    std::array<std::optional<serve::DraftRingRowsStage>, 3U> lag_ring_rows_;
+    unsigned lag_ring_stage_ = kNoLagRingStage;
+    unsigned lag_ring_parity_ = 0U;
+    [[nodiscard]] serve::DraftRingRowsStage* lag_ring_stage() noexcept {
+        return lag_ring_stage_ < lag_ring_rows_.size() && lag_ring_rows_[lag_ring_stage_] ? &*lag_ring_rows_[lag_ring_stage_]
+                                                                                          : nullptr;
+    }
+    std::vector<std::uint32_t> lag_ring_fallback_;
+
+    bool stage_lagged_ring_grants(std::span<const ::strix::session::SlotRows> lanes) {
+        lag_ring_grants_.clear();
+        for (std::size_t i = 0; i < lanes.size(); ++i)
+            lag_ring_grants_.push_back(spec::make_draft_ring_grant(cohort_tap_sequence(lanes[i].slot),
+                                                                   lag_ring_starts_[i], lanes[i].rows));
+        auto& stage = lag_ring_rows_.at(lag_ring_stage_);
+        if (!stage) stage.emplace(exec::kCohortTableMaxRows);
+        return stage->stage(lanes, lag_ring_grants_);
+    }
+
+    // After the device-planned lagged pass read its reply: a lane whose rows the device did not build verified
+    // placeholders, so it reports keep = usable = 0 (nothing of its lagged window is committed).
+    void resolve_lagged_ring_fallback(std::size_t lanes, std::span<std::uint32_t> keep, std::span<std::uint32_t> usable) {
+        auto& stage = *lag_ring_rows_[0];
+        if (!std::exchange(lag_ring_applied_, false)) stage.mark_all_fallback();
+        const auto fallback = stage.fallback();
+        lag_ring_fallback_.assign(fallback.begin(), fallback.end());
+        for (std::size_t i = 0; i < lanes && i < lag_ring_fallback_.size(); ++i) {
+            if (lag_ring_fallback_[i] == 0U) continue;
+            if (i < keep.size()) keep[i] = 0U;
+            if (i < usable.size()) usable[i] = 0U;
+        }
+    }
     struct DeferredReply {
         unsigned slot = 0U;
         std::vector<::strix::session::SlotRows> lanes;

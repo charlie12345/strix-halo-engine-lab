@@ -139,10 +139,11 @@ inline constexpr std::uint32_t kPairVirtualStages[] = {1U, 2U, 3U, 4U, 5U};
     return n;
 }
 // Flash launches of one layer for a verify window [p0, p0 + rows): the first `batched` rows in ONE launch (a window
-// layer: every row; an indexed layer: its causal-prefix rows), then the rest (indexed rows that select) one launch per
-// row after their own index_select (the selection list is one shared buffer). Row r of the batched launch attends the
-// keys its own launch would: a window row min(p0 + r + 1, window) by its position, an indexed row iota[p0 + 1 + r] =
-// p0 + r + 1 = index_list_tokens(p0 + r).
+// layer: every row; an indexed layer: its causal-prefix rows), then the rest (indexed rows that select). Each selecting
+// row runs its own index_select into its own list slot, then the selecting rows share flash launches (shared
+// group_indexer::list_run_end over their slots: the verify window's, or the DFly2 capture ring's, which wraps).
+// Row r of the batched launch attends the keys its own launch would: a window row min(p0 + r + 1, window) by its
+// position, an indexed row iota[p0 + 1 + r] = p0 + r + 1 = index_list_tokens(p0 + r).
 struct VrowsFlashSplit {
     std::uint32_t batched = 0, per_row = 0;
 };

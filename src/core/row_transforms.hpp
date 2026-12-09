@@ -160,6 +160,13 @@ struct Bf16SigmoidProduct {
         return bf16_round(__fmul_rn(rounded, sigmoid));
     }
     __device__ void operator()(std::size_t i) const { output[i] = value(input, gate_logits, i); }
+    // The same product of an FP32 input already in a register (a producer's epilogue, e.g. the attention output
+    // store): value() of a row holding `input` at i, the same chain and rounds, so the same bits.
+    __device__ static float of(float input, float gate_logit) {
+        const float gate = bf16_round(gate_logit);
+        const float sigmoid = __fdiv_rn(1.0F, __fadd_rn(1.0F, expf(-gate)));
+        return bf16_round(__fmul_rn(bf16_round(input), sigmoid));
+    }
 };
 
 struct Bf16SigmoidProductFromImage {

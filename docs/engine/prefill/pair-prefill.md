@@ -41,7 +41,10 @@ status. The status is ok or a refusal: route validation failure, unaligned promp
 suffix, tiling refusal or startup error. A refusal or difference on either rank stops
 both ranks at this exchange with a named error. Only an agreed solo route lets rank 1
 exit. A missing peer fails at the transport connect deadline. The wire-mode exchange
-before the first pipe worker is unchanged.
+before the first pipe worker is unchanged. The MTP prompt handoff re-cuts that route to its
+tiled plan and votes once more on the same admitted link (`pair_handoff_vote`): both ranks
+take the same final prefix (an agreed 0 means both solo) or both fail with the refusing
+rank's reason, before any pipe worker or fixed-tile hello.
 
 ## Fixed native tiles for pair qualification
 
@@ -95,7 +98,9 @@ transfer (the mixed share is staged on the host); inspect the route table and ac
 one-way/byte counters.
 
 `STRIX_PAIR_LINK_ONE_WAY=0` restores the symmetric exchange (a full-size scratch payload in
-the unused direction); both ranks must set it the same way. `STRIX_PAIR_LINK_DEVICE_CRC=0`
+the unused direction). The ranks agree the mode before any piece (`agree_wire_mode`, or
+`agree_link` for a session without a wire descriptor): one-way only when both allow it, so a
+one-sided `=0` makes both ranks exchange symmetrically. `STRIX_PAIR_LINK_DEVICE_CRC=0`
 restores the host CRC with its copies on the rank that sets it (the wire does not change, so
 the ranks may differ). The run prints one `qwen-pair link:` line with the pieces and
 the device bytes sent and received by the rank.

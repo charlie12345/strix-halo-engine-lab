@@ -99,6 +99,30 @@ int main() {
             "the target may reject the very first candidate of a full lookup");
     }
     {
+        MtpContextDraftConfig config;
+        config.prior = 0.95;
+        MtpContextDraft d(config);
+        std::vector<double> acceptance;
+        d.reset(V{1,1});
+        check(d.begin_cohort_lookup_first(1,2,acceptance,0.9).empty() && acceptance.empty(),
+            "a short cohort lookup leaves all predictor rows available");
+        d.finish_cycle(V{7},2U,1U);
+        check(d.stats().copy_first_cycles==0U && d.stats().selected_rows==0U && d.stats().accepted_rows==0U,
+            "a discarded short lookup cannot claim a predictor acceptance");
+        d.reset(V{1,2,3,4,1});
+        const auto full=d.begin_cohort_lookup_first(2,2,acceptance,0.9);
+        check(full==V({3,4}) && acceptance.size()==2U && d.stats().copy_first_cycles==1U,
+            "a gated full cohort lookup covers the predictor budget");
+        const V truth{3,8};
+        const auto accepted=strix::spec::greedy_matching_prefix(full,truth);
+        d.finish_cycle(truth,full.size(),accepted);
+        check(accepted==1U && d.stats().accepted_rows==1U,
+            "only the target-verified prefix contributes to lookup acceptance");
+        d.reset(V{1,2,3,4,1});
+        check(d.begin_cohort_lookup_first(2,2,acceptance,1.0).empty() && acceptance.empty(),
+            "a full but insufficiently confident cohort lookup leaves all predictor rows available");
+    }
+    {
         MtpContextDraftConfig c; c.max_suffix = 2;
         MtpContextDraft d(c);
         // The most recent occurrence disagrees with two older ones; vote must win.

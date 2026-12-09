@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1966. Undocumented: 946. Unreferenced candidates: 201.
+Switches: 1973. Undocumented: 953. Unreferenced candidates: 203.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -135,6 +135,8 @@ Removal candidates, not proven dead.
 - `STRIX_MOE_R1_DOWN_PAIR`
 - `STRIX_MOE_R1_WIDE_ROWS`
 - `STRIX_MOE_ROUTE_INLINE`
+- `STRIX_MTP_COHORT_ACCEPT`
+- `STRIX_MTP_COHORT_ACCEPT_GRAPH`
 - `STRIX_MTP_DIAG_ROWS`
 - `STRIX_MTP_FLASH_CONFIDENCE`
 - `STRIX_MTP_FLASH_VOCAB`
@@ -292,6 +294,7 @@ Removal candidates, not proven dead.
 | `STRIX_CPU_EXPERT_L3` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_CPU_EXPERT_READ_AHEAD` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_CTX_EXACT_MEMORY` | text | site | unclassified | `docs/engine/prefill/tiled-prefill.md` |
+| `STRIX_CUDA_ATTN_FUSED_GATE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_COHORT_HEAD_ROWS` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_COHORT_ROWS` | number | site | unclassified | `docs/models/inkling2-mini/README.md` |
 | `STRIX_CUDA_DECODE_KEY_BLOCK` | choice | site | unclassified | **UNDOCUMENTED** |
@@ -790,6 +793,7 @@ Removal candidates, not proven dead.
 | `STRIX_G4_QUAD_TILE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_ROWS_GATE_SPLIT` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_G4_ROWS_TILE` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_G4_ROWS_VOPD` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_ROW_PREFETCH` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_SEEDED_RSQRT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_SERVE_BATCH` | flag | on | profile | `docs/measured-gains.es.md` |
@@ -1067,6 +1071,7 @@ Removal candidates, not proven dead.
 | `STRIX_HIP_MOE_IMAGE_COMBINE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HIP_MOE_NVFP4_WIDTH_TILE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HIP_MOE_PRETILE_M128` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_HIP_MOE_PRETILE_PROMPT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HIP_MOE_PRETILE_WIDE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HIP_MOE_REGISTER_MIN_ROWS` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HIP_MOE_REGISTER_WMMA` | flag | off | unclassified | **UNDOCUMENTED** |
@@ -1109,6 +1114,8 @@ Removal candidates, not proven dead.
 | `STRIX_HIP_SP4_REFILL_AFTER` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_HIP_SP4_ROW_TAIL` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_HIP_SP4_SINGLE_WAVE` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_HIP_STEP_EPILOGUE` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_HIP_STEP_PROLOGUE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_HIP_TAIL_READOUT` | flag | on | unclassified | `docs/optimizations.md` |
 | `STRIX_HIP_WEIGHT_DUAL_COPY_QUEUE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_HOST_DRIVER_PAGES` | text | site | unclassified | **UNDOCUMENTED** |
@@ -1444,6 +1451,8 @@ Removal candidates, not proven dead.
 | `STRIX_MTP_CACHE_AUDIT` | flag | off | unclassified | `docs/engine/speculative/mtp-depth-controller.md` |
 | `STRIX_MTP_CHAIN_COPY` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MTP_CHAIN_SHADOW` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_MTP_COHORT_ACCEPT` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_MTP_COHORT_ACCEPT_GRAPH` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_MTP_CONTROLLER` | text | site | unclassified | `docs/README.md` |
 | `STRIX_MTP_DECODE_CONFIDENCE` | flag | on | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
 | `STRIX_MTP_DECODE_POLICY` | flag | off | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
@@ -1853,7 +1862,7 @@ Removal candidates, not proven dead.
 | `STRIX_QSA_KV_PAIR` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_MTP_POOL` | text | site | unclassified | `docs/engine/qsa-committed-pool.md` |
 | `STRIX_QSA_MTP_POOL_CHECK` | flag | off | diagnostic | `docs/engine/qsa-committed-pool.md` |
-| `STRIX_QSA_NORM_APPEND` | flag | off | profile | `docs/optimizations.json` |
+| `STRIX_QSA_NORM_APPEND` | flag | on | profile | `docs/optimizations.json` |
 | `STRIX_QSA_NORM_GROUP` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QSA_OUTPUT_PREFETCH` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_POOLED_CHECK` | flag | off | diagnostic | `docs/getting-started/engine-reference.md` |

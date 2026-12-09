@@ -259,4 +259,51 @@ STRIX_DRAFT_RING_HD constexpr bool apply_draft_ring_window(const DraftRingView& 
     return true;
 }
 
+// --- Device-planned round N+1 (no host read of round N) ---
+//
+// The host plans round N+1 before it reads round N. Per lane it knows the lease (the target's tap sequence of the
+// slot), the planned window start (the head's full-acceptance frontier: committed rows + staged head rows) and the
+// drafts it grants, but not N's bonus. The expected frontier then takes the entry's own anchor (make_draft_ring_entry
+// publishes an entry only when its anchor is the bonus at the last kept row) and the shared start rule:
+// draft_ring_window_start(entry) = committed + device keep_N must equal the planned start, so a partial keep of N
+// falls back exactly as on the host path.
+struct DraftRingGrant {
+    std::uint64_t lease = 0U;
+    std::uint32_t start = 0U;  // planned position of the window's first row
+    std::uint32_t depth = 0U;  // drafts granted (>= 1)
+};
+
+// The grant of a planned window of `rows` rows (a one-row window still grants one draft: matches_round_draft needs
+// a nonzero depth; the window rule caps the take at `rows`).
+[[nodiscard]] constexpr DraftRingGrant make_draft_ring_grant(std::uint64_t lease, std::uint32_t start,
+                                                             unsigned rows) noexcept {
+    return {lease, start, rows > 1U ? rows - 1U : 1U};
+}
+
+[[nodiscard]] STRIX_DRAFT_RING_HD constexpr RoundFrontier draft_ring_grant_frontier(const DraftRingEntry& entry,
+                                                                                   const DraftRingGrant& grant) noexcept {
+    return {grant.lease, grant.start, entry.next.frontier.anchor, grant.depth, true};
+}
+
+// One lane of serve::ApplyDraftRingRows (the device body and its host reference): rows [starts[lane],
+// starts[lane + 1]) of `table` (`capacity` rows; Row has token / position) take the newest entry of slots[lane] under
+// grants[lane]. False: the rows are left as planned and the lane falls back.
+template <class Row>
+STRIX_DRAFT_RING_HD constexpr bool apply_draft_ring_lane(Row* table, const std::uint32_t* starts,
+                                                         const std::uint32_t* slots, const DraftRingGrant* grants,
+                                                         const DraftRingView& ring, unsigned lane,
+                                                         unsigned capacity) {
+    const auto start = starts[lane];
+    const auto end = starts[lane + 1U];
+    if (start > end || end > capacity) return false;
+    const auto* entry = newest_draft_ring_entry(ring, slots[lane]);
+    if (entry == nullptr) return false;
+    Row* window = table + start;
+    return apply_draft_ring_window(ring, slots[lane], draft_ring_grant_frontier(*entry, grants[lane]), end - start,
+        [window](unsigned i, std::uint32_t token, std::uint32_t position) {
+            window[i].token = token;
+            window[i].position = position;
+        });
+}
+
 }  // namespace strix::spec

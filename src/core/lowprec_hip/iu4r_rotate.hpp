@@ -5,6 +5,7 @@
 // subtract of the same operands as the host reference: bitwise equal. Every lane of the wave must call it together.
 // Home: shared (HIP backend core); any W4A16 rows consumer of a tiled_h256 copy binds it.
 #include "core/iu4r.hpp"
+#include "core/iu4r_a8.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -43,6 +44,33 @@ __device__ __forceinline__ void rotate256_lane8(float (&x)[8], unsigned lane) {
     }
 #pragma unroll
     for (unsigned j = 0; j < 8U; ++j) x[j] *= kScale;
+}
+
+// Each lane owns eight consecutive inputs of one already-rotated H256 block.
+// The even/odd packing matches the nibbles of an unchanged IU4 weight word.
+__device__ __forceinline__ iu4r_a8::ActivationWords quantize_lane8(const float (&x)[8], float& scale) {
+    float peak = 0.0F;
+#pragma unroll
+    for (unsigned j = 0; j < 8U; ++j)
+        peak = fmaxf(peak, __builtin_isfinite(x[j]) ? fabsf(x[j]) : __builtin_inff());
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1)
+        peak = fmaxf(peak, __shfl_xor(peak, mask, 32));
+    if (!__builtin_isfinite(peak)) {
+        scale = __builtin_nanf("");
+        return {};
+    }
+    scale = peak / iu4r_a8::kCodeMax;
+    if (peak == 0.0F) return {};
+    const bool reciprocal_safe = peak >= 0x1p-119F;
+    const float inv = reciprocal_safe ? iu4r_a8::kCodeMax / peak : 0.0F;
+    std::int8_t q[8];
+#pragma unroll
+    for (unsigned j = 0; j < 8U; ++j) {
+        const float code = reciprocal_safe ? x[j] * inv : (x[j] / peak) * iu4r_a8::kCodeMax;
+        q[j] = static_cast<std::int8_t>(__float2int_rn(fminf(127.0F, fmaxf(-127.0F, code))));
+    }
+    return iu4r_a8::pack_activation(q);
 }
 
 }  // namespace strix::core::iu4r

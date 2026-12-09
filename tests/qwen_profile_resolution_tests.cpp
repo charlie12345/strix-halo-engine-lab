@@ -437,10 +437,15 @@ void prefill_storage_and_append_switches() {
             cli.product_profile_requested = server.product_profile_requested = tier;
             const auto baseline = dc::resolve_request_product_profile(cli, 8192);
             const auto* row = baseline.find(key);
-            check(row && row->value == "0" && row->status == pr::Status::builtin,
-                  "unverified prefill switches keep the incumbent in every tier");
+            const bool engine_default = std::string_view(key) != "gdn_prefill_bf16_workspace";
+            if (engine_default)
+                check(row == nullptr, "bit-identical QSA prefill switches keep the engine default (on) without a profile row");
+            else
+                check(row && row->value == "0" && row->status == pr::Status::builtin,
+                      "unverified prefill switches keep the incumbent in every tier");
             for (const auto* value : {"0", "1"}) {
-                env[std::string(row->lever->env)] = value;
+                env[std::string_view(key) == "qsa_compact_inputs" ? "STRIX_QPF2K_COMPACT_INPUTS" :
+                    std::string_view(key) == "qsa_norm_append" ? "STRIX_QSA_NORM_APPEND" : "STRIX_GDN_PREFILL_BF16_WORKSPACE"] = value;
                 const auto resolved_cli = dc::resolve_request_product_profile(cli, 8192);
                 const auto resolved_server = dc::resolve_request_product_profile(server, 8192);
                 const auto* a = resolved_cli.find(key);

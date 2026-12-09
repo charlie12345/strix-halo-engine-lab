@@ -78,6 +78,124 @@ inline PackResidencyBudget& q8_lane_residency_budget() {
     return budget;
 }
 
+// Placement of resident images inside a few large backend allocations (slabs) instead of one allocation per image.
+// A budget grant admits hundreds of images of 1-2 MiB, all first met by one prompt; a device allocation per image put
+// one allocator call per image into that prompt. Slabs of kSlabBytes cut that to ceil(held / kSlabBytes) calls.
+//   * the slabs never hold more than the budget: a slab is opened only within the budget no slab holds yet, so an image
+//     that fits neither the open slabs nor that remainder takes the scratch path (the pack count stays the incumbent's);
+//   * the image bytes and keys are unchanged (only their addresses move), so a hit returns the same bytes;
+//   * a released image's range is free for the next take at once (first fit, adjacent free ranges merge, a free range
+//     at a slab's top lowers the top); when nothing is live every slab rewinds (slabs are never freed). A partial
+//     release (a retired weight range, an image whose budget admit failed) therefore returns its bytes as well as its
+//     budget, as the incumbent's per-image free did. Callers release after the device no longer reads the image.
+// Addresses are integers: the backend allocates a slab and records it with add().
+class PackSlabArena {
+public:
+    static constexpr std::uint64_t kSlabBytes = 64ULL << 20U;
+    static constexpr std::uint64_t kAlign = 256U;
+    static constexpr std::uint64_t align_up(std::uint64_t bytes) noexcept { return (bytes + kAlign - 1U) & ~(kAlign - 1U); }
+
+    // Address of `bytes` in a recorded slab (a released range first fit, else a slab's unused top), or 0 when none
+    // has room.
+    std::uintptr_t take(std::uint64_t bytes) {
+        const auto need = align_up(bytes);
+        if (need == 0U) return 0U;
+        for (auto& s : slabs_) {
+            for (auto it = s.free.begin(); it != s.free.end(); ++it) {
+                if (it->bytes < need) continue;
+                const auto at = s.base + static_cast<std::uintptr_t>(it->offset);
+                it->offset += need;
+                it->bytes -= need;
+                if (it->bytes == 0U) s.free.erase(it);
+                live_ += need;
+                return at;
+            }
+        }
+        for (auto& s : slabs_) {
+            if (need <= s.bytes - s.top) {
+                const auto at = s.base + static_cast<std::uintptr_t>(s.top);
+                s.top += need;
+                live_ += need;
+                return at;
+            }
+        }
+        return 0U;
+    }
+    // Bytes of the slab to open when take(bytes) found no room: kSlabBytes, at least the image, at most the part of
+    // `budget` that no slab holds yet. 0: no slab may be opened (the image takes the scratch path).
+    std::uint64_t slab_for(std::uint64_t bytes, std::uint64_t budget) const noexcept {
+        const auto need = align_up(bytes);
+        const auto unheld = budget > held_ ? budget - held_ : 0U;
+        if (need == 0U || need > unheld) return 0U;
+        return std::min(std::max(kSlabBytes, need), unheld);
+    }
+    // Records a slab the backend allocated (`bytes` as slab_for returned); it becomes the open slab.
+    void add(std::uintptr_t base, std::uint64_t bytes) {
+        slabs_.push_back(Slab{base, bytes, 0U, {}});
+        held_ += bytes;
+    }
+    bool owns(std::uintptr_t address) const noexcept {
+        return std::any_of(slabs_.begin(), slabs_.end(),
+                           [&](const Slab& s) { return address >= s.base && address - s.base < s.bytes; });
+    }
+    // The image at `address` taken with take(bytes) is no longer read: its range is free. When nothing is live, every
+    // slab rewinds.
+    void release(std::uintptr_t address, std::uint64_t bytes) {
+        const auto n = align_up(bytes);
+        live_ = n > live_ ? 0U : live_ - n;
+        if (live_ == 0U) {
+            for (auto& s : slabs_) {
+                s.top = 0U;
+                s.free.clear();
+            }
+            return;
+        }
+        const auto slab = std::find_if(slabs_.begin(), slabs_.end(),
+                                       [&](const Slab& s) { return address >= s.base && address - s.base < s.top; });
+        if (slab == slabs_.end() || n == 0U) return;
+        auto& s = *slab;
+        const auto offset = static_cast<std::uint64_t>(address - s.base);
+        auto next = std::find_if(s.free.begin(), s.free.end(), [&](const Range& r) { return r.offset > offset; });
+        next = s.free.insert(next, Range{offset, n});
+        if (const auto after = next + 1; after != s.free.end() && next->offset + next->bytes == after->offset) {
+            next->bytes += after->bytes;
+            s.free.erase(after);
+        }
+        if (next != s.free.begin()) {
+            const auto before = next - 1;
+            if (before->offset + before->bytes == next->offset) {
+                before->bytes += next->bytes;
+                next = s.free.erase(next) - 1;
+            }
+        }
+        if (next->offset + next->bytes == s.top) {
+            s.top = next->offset;
+            s.free.erase(next);
+        }
+    }
+    std::uint64_t held() const noexcept { return held_; }
+    std::uint64_t live() const noexcept { return live_; }
+    std::size_t slabs() const noexcept { return slabs_.size(); }
+
+private:
+    struct Range {
+        std::uint64_t offset = 0, bytes = 0;
+    };
+    struct Slab {
+        std::uintptr_t base = 0;
+        std::uint64_t bytes = 0, top = 0;
+        std::vector<Range> free;  // released ranges below top, ascending offset, never adjacent
+    };
+    std::vector<Slab> slabs_;
+    std::uint64_t held_ = 0, live_ = 0;
+};
+
+// The slabs of the Q8 lane images (every pack table shares them, under the same cache lock).
+inline PackSlabArena& q8_lane_residency_arena() {
+    static PackSlabArena arena;
+    return arena;
+}
+
 struct PackWeightRange {
     std::uintptr_t base;
     std::uint64_t bytes;

@@ -1267,6 +1267,59 @@ void test_mixed_drain() {
     check(copy_on.forwards * 3 < copy_off.forwards, "copy drain: drafts keep their gain (36 of 124 steps before)");
 }
 
+// Prefill drain (CohortConfig::prefill_drain_tokens): a burst of prompts arriving beside a decoding lane is served
+// before the next decode round instead of one prompt per round. Scheduling only: ids are unchanged.
+struct PrefillDrainRun {
+    std::uint64_t forwards_at_burst_end = 0;
+    std::vector<CohortResult> results;
+};
+PrefillDrainRun run_prefill_drain(std::uint32_t drain_tokens) {
+    const std::uint32_t vocab = 29;
+    FakeBackend be(4, 16, vocab);
+    CohortConfig cfg;
+    cfg.context_draft = false;
+    cfg.prompt_slice = 4;
+    cfg.prefill_drain_tokens = drain_tokens;
+    CohortDecoder dec(be, cfg);
+    dec.set_fake_clock(1.0);
+    CohortRequest lead;
+    lead.id = 1;
+    lead.prompt = {3, 4, 5, 6};
+    lead.max_tokens = 24;
+    dec.submit(lead);
+    while (be.forwards < 2U && !dec.idle()) dec.step();
+    for (std::uint64_t id = 2; id <= 4; ++id) {
+        CohortRequest r;
+        r.id = id;
+        for (std::uint32_t k = 0; k < 4U; ++k) r.prompt.push_back(static_cast<std::uint32_t>(id * 7U + k) % vocab);
+        r.max_tokens = 6;
+        dec.submit(r);
+    }
+    const auto before = be.prefills;
+    PrefillDrainRun out;
+    while (!dec.idle() && be.prefills < before + 3U) dec.step();
+    out.forwards_at_burst_end = be.forwards;
+    dec.run();
+    out.results = dec.take_finished();
+    std::sort(out.results.begin(), out.results.end(),
+              [](const CohortResult& a, const CohortResult& b) { return a.id < b.id; });
+    return out;
+}
+
+void test_prefill_drain() {
+    const auto off = run_prefill_drain(0U), on = run_prefill_drain(64U);
+    std::cout << "prefill drain: decode forwards before the burst is in: off " << off.forwards_at_burst_end << " on "
+              << on.forwards_at_burst_end << std::endl;
+    check(on.forwards_at_burst_end < off.forwards_at_burst_end,
+          "prefill drain: the burst's prompts prefill before the next decode round");
+    check(on.results.size() == 4U && off.results.size() == 4U, "prefill drain: every request finishes");
+    for (std::size_t i = 0; i < on.results.size() && i < off.results.size(); ++i)
+        check(on.results[i].ids == off.results[i].ids, "prefill drain: scheduling only, ids unchanged");
+    const auto tight = run_prefill_drain(4U);
+    check(tight.forwards_at_burst_end <= off.forwards_at_burst_end,
+          "prefill drain: a one-slice budget never holds the decode round beyond the default");
+}
+
 void test_owner_callbacks_and_boundary() {
     FakeBackend be(2, 2, 13, 32);
     CohortConfig cfg;
@@ -4103,6 +4156,15 @@ public:
         : ProposalDepthFixture(lanes, 0U), lags_(lags), device_(lanes) {}
 
     [[nodiscard]] bool lags_resident_greedy() const override { return lags_; }
+    // Device-resolved start (CohortBackend::resolves_lag_start): a lagged round starts at committed + device keep of
+    // the round before it; the host rows are placeholders, the device resolves them and reports them after collect.
+    [[nodiscard]] bool resolves_lag_start() const override { return lags_ && resolves; }
+    [[nodiscard]] std::span<const std::uint32_t> resident_round_inputs(const ResidentTicket& ticket) const override {
+        if (!resolves) return {};
+        return rounds_.at(ticket.slot - first_slot_).inputs;
+    }
+    bool resolves = false;
+    std::uint64_t placeholder_rows = 0U;
     [[nodiscard]] bool plans_by_context_band() const override { return by_band; }
     [[nodiscard]] bool aborts_verify_lanes() const override { return true; }
     [[nodiscard]] std::uint32_t max_window(std::uint32_t) const override { return 4U; }
@@ -4206,6 +4268,11 @@ public:
                     }
                 if (stopped) continue;
             }
+            if (resolves) {
+                // Resolved start: the device already advanced by its keep; the next round needs no repair.
+                check(accept[g] == round.keep[g], "lagged commit: a resolved round commits its device keep");
+                continue;
+            }
             if (accept[g] != round.rows[g]) {
                 // Partial keep: the device frontier moves to committed + keep, and a queued round is repaired there.
                 auto& device = device_.at(lane);
@@ -4238,7 +4305,7 @@ private:
         bool valid = false;
     };
     struct Round {
-        std::vector<std::uint32_t> lanes, top, keep, usable;
+        std::vector<std::uint32_t> lanes, top, keep, usable, inputs;
         mutable std::vector<std::uint32_t> anchors;
         std::vector<std::vector<std::uint32_t>> windows;
         std::vector<std::vector<std::uint32_t>> stops;
@@ -4312,6 +4379,14 @@ private:
         for (std::size_t g = 0; g < groups.size(); ++g) {
             const auto& group = groups[g];
             auto& device = device_.at(group.lane);
+            if (resolves && device.valid && lagged && !rounds_.empty()) {
+                // Behind an unread round: every host row is a placeholder, resolved here from the device state.
+                for (std::uint32_t row = 0U; row < group.rows; ++row) {
+                    check(tokens[offset + row] == strix::serve::kLagPlaceholderId,
+                          "lagged commit: a resolved round carries placeholders");
+                    ++placeholder_rows;
+                }
+            }
             if (!device.valid || !lagged) {
                 // A synchronous (or first) round: the host view is current.
                 check(group.position == ctx_.at(group.lane).size(), "resident round starts at the committed frontier");
@@ -4333,6 +4408,12 @@ private:
             device.ctx.insert(device.ctx.end(), p.window.begin(), p.window.end());
             device.pending = p.picks.back();
             device.valid = true;
+            if (resolves) {
+                // Resolved start: the device advances by its accepted length (rejected rows rolled back on device).
+                device.ctx.resize(device.ctx.size() - group.rows + p.keep);
+                device.pending = p.picks[p.keep - 1U];
+            }
+            round.inputs.insert(round.inputs.end(), p.window.begin(), p.window.end());
             round.windows.push_back(std::move(p.window));
             offset += group.rows;
         }
@@ -4351,13 +4432,15 @@ void test_lagged_commit() {
         std::vector<std::vector<std::uint32_t>> ids;
         std::array<std::uint64_t, 2> reads{};
         std::uint64_t lagged = 0U, aborted = 0U, rounds = 0U, steady_reads = 0U, steady_waits = 0U, repairs = 0U;
+        std::uint64_t placeholders = 0U;
     };
     // lanes, requests, max tokens base: requests > lanes admit while others decode (membership flushes); short and
     // stopped requests end inside lagged windows (max-tokens bound, lagged stops); long ones reach the lag bound.
     const auto run = [](bool lagged, std::uint32_t lanes, std::uint32_t count, std::uint32_t max_base, bool stops,
-                        bool spread, bool by_band = false) {
+                        bool spread, bool by_band = false, bool resolves = false) {
         LaggedResidentFixture backend(lanes, lagged);
         backend.by_band = by_band;
+        backend.resolves = resolves;
         CohortConfig cfg;
         cfg.context_draft = false;
         cfg.device_greedy_prefix = true;
@@ -4390,6 +4473,7 @@ void test_lagged_commit() {
         out.steady_reads = backend.steady_reads;
         out.steady_waits = backend.steady_waits;
         out.repairs = backend.repairs;
+        out.placeholders = backend.placeholder_rows;
         return out;
     };
     if (!resident_round_inputs_enabled() || !dynamic_draft_depth_enabled()) return;
@@ -4400,7 +4484,8 @@ void test_lagged_commit() {
     };
     for (const auto c : {Case{8U, 8U, 300U, false, false, "steady C8"},
                          Case{8U, 20U, 20U, true, true, "admit/evict + EOS C8"},
-                         Case{2U, 5U, 9U, true, true, "short max-tokens C2"}, Case{4U, 4U, 140U, true, true, "EOS C4"}}) {
+                         Case{2U, 5U, 9U, true, true, "short max-tokens C2"}, Case{4U, 4U, 140U, true, true, "EOS C4"},
+                         Case{2U, 6U, 120U, true, true, "admit/evict + EOS C2"}}) {
         const auto sync = run(false, c.lanes, c.count, c.max_base, c.stops, c.spread);
         const auto lag = run(true, c.lanes, c.count, c.max_base, c.stops, c.spread);
         const std::string name = c.name;
@@ -4424,6 +4509,19 @@ void test_lagged_commit() {
                   "lagged commit steady C8: fence waits ~0 per round");
         }
         if (name == "EOS C4") check(lag.aborted != 0U, "lagged commit " + name + ": a lagged stop cancels its next window");
+        // Device-resolved start: N+1 is planned with placeholders before N is read; the device starts it at committed
+        // + keep_N, so partial keeps need no repair pass and no sync read; ids stay bitwise those of the sync run.
+        const auto res = run(true, c.lanes, c.count, c.max_base, c.stops, c.spread, false, true);
+        check(sync.ids == res.ids, "lagged commit resolved " + name + ": ids bitwise equal to the synchronous run");
+        check(res.lagged != 0U && res.placeholders != 0U && res.repairs == 0U,
+              "lagged commit resolved " + name + ": placeholder rounds lag with no repair pass");
+        std::cout << "lagged commit resolved " << name << ": rounds " << res.rounds << " lagged " << res.lagged
+                  << " placeholder rows " << res.placeholders << " fence waits " << res.reads[1] << "/" << res.reads[0]
+                  << "; steady fence waits " << res.steady_waits << "/" << res.steady_reads << " repaired windows "
+                  << res.repairs << '\n';
+        if (name == "steady C8")
+            check(res.steady_reads >= 64U && res.steady_waits * 16U <= res.steady_reads,
+                  "lagged commit resolved steady C8: spec_fence_waits_per_round ~0 with partial keeps");
     }
     // A band-planned backend (plans_by_context_band): the gate reads the committed attention end, so a run that
     // crosses the 512-key and 2,048-key bands reads synchronously at each edge and lags away from it; ids unchanged.
@@ -4538,6 +4636,7 @@ int main(int argc, char** argv) {
     test_admission_bytes();
     test_zero_output_refusal();
     test_short_first();
+    test_prefill_drain();
     test_prompt_piece_rows();
     test_priced_piece_property();
     test_priced_grant_geometries();

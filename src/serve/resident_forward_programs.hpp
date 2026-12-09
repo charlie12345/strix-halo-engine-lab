@@ -478,10 +478,8 @@ public:
             return false;
         }
         model_.prepare_route(chunk.rows, ResidentAppendKind::decode);
-        const auto enqueue = [&] {
-            model_.clear_flags();
-            work();
-        };
+        // The scalar append body starts the chunk and clears status before
+        // embedding. Replay that prologue once per token.
 #if defined(__HIPCC__)
         // A host-driven step publishes its descriptor in the graph. A
         // device-side successor publishes directly to the live descriptor.
@@ -498,7 +496,7 @@ public:
 #endif
         const exec::GraphRouteScope route(full_step ? exec::GraphRoute::decode_full_step : exec::GraphRoute::plain);
         if (graph_.try_launch(stream_, step_graphs_, chunk.rows, true, model_.host_taps_off(),
-                              {chunk.first_position, *step_token_}, enqueue, capture_upload)) {
+                              {chunk.first_position, *step_token_}, work, capture_upload)) {
 #if defined(__HIPCC__)
             if (full_step && graph_.instantiations() != captures)
                 HipFullStepReceipt::capture("decode", chunk.rows, chunk.rows, graph_.submissions().nodes - nodes);

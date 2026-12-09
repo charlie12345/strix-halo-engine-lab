@@ -24,9 +24,10 @@ inline bool compact_stage_images_enabled() {
     return enabled && !qpf2k::baseline;
 }
 
-// The input storage policy stays opt-in until the native QSA gates pass.
-constexpr bool compact_qsa_inputs_requested(const char* value) noexcept {
-    return value && std::string_view(value) == "1";
+// The input storage policy is on unless set to 0 (Qwen4 EXACT native identity, logits and tokens). Unset follows
+// the build: a binary without the BF16 storage form keeps the incumbent route instead of refusing a default.
+constexpr bool compact_qsa_inputs_requested(const char* value, bool built = kCompactPrefillStorage) noexcept {
+    return value ? value[0] != '0' : built;
 }
 inline bool compact_qsa_inputs_enabled() {
     static const bool enabled = [] {

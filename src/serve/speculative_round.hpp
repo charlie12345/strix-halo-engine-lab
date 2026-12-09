@@ -23,6 +23,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace strix::serve {
@@ -75,6 +76,54 @@ private:
     std::size_t size_;
     T* host_{};
     T* device_{};
+};
+
+// STRIX_SPEC_LAGGED_COMMIT: the inputs of serve::ApplyDraftRingRows for one table in mapped pinned memory with fixed
+// addresses (a captured graph may read them): lane row starts, slots, grants and the per-lane fallback flags. The
+// host stages a plan before the round's submission; the device writes fallback[], which the host reads once the
+// round's reply was read (the apply precedes the round's target pass and its reply event on the same stream).
+class DraftRingRowsStage {
+public:
+    explicit DraftRingRowsStage(std::size_t lanes)
+        : starts_(lanes + 1U), slots_(lanes), grants_(lanes), fallback_(lanes), capacity_(lanes) {}
+
+    // Plans `lanes` (rows in table order from row 0) under `grants`. False: the plan does not fit.
+    [[nodiscard]] bool stage(std::span<const session::SlotRows> lanes, std::span<const spec::DraftRingGrant> grants) {
+        lanes_ = 0U;
+        if (lanes.size() != grants.size() || lanes.size() > capacity_) return false;
+        std::uint32_t row = 0U;
+        for (std::size_t i = 0; i < lanes.size(); ++i) {
+            starts_.host()[i] = row;
+            slots_.host()[i] = lanes[i].slot;
+            grants_.host()[i] = grants[i];
+            fallback_.host()[i] = 1U;
+            row += lanes[i].rows;
+        }
+        starts_.host()[lanes.size()] = row;
+        lanes_ = static_cast<unsigned>(lanes.size());
+        return true;
+    }
+
+    // ClearDraftRingFallback + ApplyDraftRingRows over the staged lanes on `stream` (eager or under capture).
+    void enqueue(exec::CohortTableRow* table, unsigned capacity, const spec::DraftRingView& ring,
+                 device::native::Stream stream) const {
+        enqueue_draft_ring_rows(ApplyDraftRingRows{table, starts_.device(), slots_.device(), grants_.device(), ring,
+                                                   fallback_.device(), lanes_, capacity}, stream);
+    }
+
+    [[nodiscard]] unsigned lanes() const noexcept { return lanes_; }
+    // Valid after the round's reply was read: 1 = the lane kept its planned rows.
+    [[nodiscard]] std::span<const std::uint32_t> fallback() const noexcept { return fallback_.host().first(lanes_); }
+    // A pass that did not run the apply (eager): every lane falls back.
+    void mark_all_fallback() noexcept { std::ranges::fill(fallback_.host().first(lanes_), 1U); }
+
+private:
+    SpeculativeRoundHostBuffer<std::uint32_t> starts_;
+    SpeculativeRoundHostBuffer<std::uint32_t> slots_;
+    SpeculativeRoundHostBuffer<spec::DraftRingGrant> grants_;
+    SpeculativeRoundHostBuffer<std::uint32_t> fallback_;
+    std::size_t capacity_;
+    unsigned lanes_ = 0U;
 };
 
 template <class Picks>
@@ -319,6 +368,8 @@ public:
     // STRIX_SPEC_LAGGED_COMMIT: the drafter's input ring once its newest round was reconciled (host view), and the
     // round lookahead seeded from it (strix/spec/draft_input_ring.hpp). Drafters without a ring: nullopt / 0.
     [[nodiscard]] virtual std::optional<spec::DraftRingView> reconciled_draft_ring() const { return std::nullopt; }
+    // The device view of the same ring (serve::ApplyDraftRingRows): no reconcile needed. Drafters without a ring: nullopt.
+    [[nodiscard]] virtual std::optional<spec::DraftRingView> device_draft_ring() const { return std::nullopt; }
     [[nodiscard]] virtual std::uint64_t prepare_from_draft_ring(std::span<const session::SlotRows>,
                                                                 std::span<const std::uint32_t>, bool, unsigned = 0U) {
         return 0U;
@@ -531,6 +582,15 @@ public:
     [[nodiscard]] unsigned reply_slots() const noexcept { return slots_.count(); }
     [[nodiscard]] unsigned last_reply_slot() const noexcept { return slots_.last_submitted(); }
     [[nodiscard]] const ReplySlotRing& reply_ring() const noexcept { return slots_; }
+
+    // STRIX_SPEC_LAGGED_COMMIT, lagged prepare: the next submission's table rows are rewritten on the device from the
+    // drafter's ring (DraftRingRowsStage::enqueue) right after the table upload and before the target pass. One
+    // submission only; the stage must outlive it.
+    void arm_draft_ring_rows(const DraftRingRowsStage& stage, const spec::DraftRingView& ring) noexcept {
+        ring_rows_ = &stage;
+        ring_view_ = ring;
+    }
+    void disarm_draft_ring_rows() noexcept { ring_rows_ = nullptr; }
 
     template <class Work>
     Submission submit(std::span<const exec::CohortTableRow> rows, const exec::CohortProgramKey& key,
@@ -935,6 +995,8 @@ private:
         std::ranges::copy(rows, staging.host().begin());
         device::native::copy(table_.data(), staging.host().data(), rows.size_bytes(),
                              device::native::host_to_device, stream_);
+        if (const auto* ring_rows = std::exchange(ring_rows_, nullptr))
+            ring_rows->enqueue(table_.data(), static_cast<unsigned>(rows.size()), ring_view_, stream_);
     }
 
     // One reply slot: pinned host reply + its copy stream and event.
@@ -1039,6 +1101,8 @@ private:
     std::unique_ptr<SpeculativeRoundHostBuffer<exec::CohortTableRow>> staging_alt_;
     ReplySlotRing slots_{1U};
     std::vector<std::unique_ptr<Bucket>> buckets_;
+    const DraftRingRowsStage* ring_rows_ = nullptr;
+    spec::DraftRingView ring_view_{};
 };
 
 }  // namespace strix::serve

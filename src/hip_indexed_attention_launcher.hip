@@ -6310,9 +6310,9 @@ bool qsa_norm_group_enabled() {
     return !qpf2k::suppressed(qpf2k::Item::norm_group) && enabled;
 }
 // Scheduling-only prefill candidate. Both launchers use the same startup setting
-// and retain the existing schedule until the device identity and timing gates pass.
+// and default ON (Qwen4 EXACT native identity); 0 restores the incumbent schedule.
 bool qsa_norm_append_enabled(const ModelContract& model) {
-    static const bool enabled = strix::envcfg::flag("STRIX_QSA_NORM_APPEND", false);
+    static const bool enabled = strix::envcfg::flag("STRIX_QSA_NORM_APPEND", true);
     return enabled && !qpf2k::baseline && model.attention_kv_storage == AttentionKvStorage::bf16 &&
         !model.qwen_rotary_table && model.rotary_identity().descriptor().mode() == RotaryMode::native;
 }

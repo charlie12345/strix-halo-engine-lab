@@ -295,6 +295,10 @@ void campaign_defaults_contract(){
     require(mtp_batch_lookup(n, nullptr, true).on && mtp_batch_lookup(n, nullptr, true).default_context,
         "native bundle defaults to the context drafter in a batch");
     require(!mtp_batch_lookup(n, "0", true).on, "batch lookup environment opt-out overrides the bundle");
+    const auto cohort_first=mtp_batch_lookup(n,"first",true);
+    require(cohort_first.on && cohort_first.default_context && cohort_first.cohort_first &&
+        !mtp_batch_lookup(n,nullptr,true).cohort_first && !mtp_batch_lookup(n,"ctx",true).cohort_first,
+        "only the explicit cohort first arm replaces the ordinary batched context policy");
     n.ngram_mode_explicit = true;
     require(!mtp_batch_lookup(n, nullptr, true).on, "explicit auto keeps its previous batch behavior");
     n.ngram_mode_explicit = false;
@@ -351,7 +355,7 @@ void campaign_defaults_contract(){
     const auto first=parse(mode).mtp;
     const auto batch_first=mtp_batch_lookup(first,nullptr,true);
     require(first.ngram_lookup_first && first.ngram_context && !first.ngram_copy_edit && !first.ngram_wide_only &&
-        batch_first.on && !batch_first.default_context && !first.confidence_depth.enabled(),
+        batch_first.on && !batch_first.default_context && !batch_first.cohort_first && !first.confidence_depth.enabled(),
         "lookup-first is the explicit CLI and HTTP context source, independent of confidence depth");
     auto depth=mode;
     depth.push_back("--mtp-confidence-cut=0.9");

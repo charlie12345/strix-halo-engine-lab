@@ -55,6 +55,18 @@ struct MtpContinuationPacket {
     std::uint64_t predictor_position = 0;
 };
 
+// Each lane owns its reply span, recurrent bank and advancing frontier.
+// The same operation serves a standalone window and one lane of a cohort.
+template<class Select>
+STRIX_WINDOW_ACCEPT_HD constexpr MtpContinuationPacket plan_device_window_packet(
+    std::uint64_t position, std::uint64_t epoch, std::uint32_t pending,
+    std::size_t drafts, std::uint32_t rows, std::uint32_t budget,
+    GdnRowSpanControl previous, Select select, DeviceWindowStops stop) {
+    const auto plan = plan_device_window_accept(position, drafts, rows, budget,
+        stop(pending), previous, select, stop);
+    return {plan, epoch, plan.next_position - static_cast<std::uint64_t>(plan.next_position != 0U)};
+}
+
 struct MtpContinuationRead {
     const MtpContinuationPacket* packet = nullptr;
     std::uint64_t epoch = 0;

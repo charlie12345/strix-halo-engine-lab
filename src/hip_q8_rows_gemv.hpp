@@ -2023,6 +2023,7 @@ template <class Site> LaneWeights lane_weights(const Site& site, hipStream_t str
     for (unsigned m = 0; m < key.count; ++m) { key.weights[m] = site.segments.weights[m]; key.first[m + 1U] = site.segments.first[m + 1U]; }
     const unsigned epoch = lane_epoch().load(std::memory_order_relaxed);
     auto& budget = strix::core::q8_lane_residency_budget();
+    auto& arena = strix::core::q8_lane_residency_arena();
     const auto eager = [&] {
         hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
         if (hipStreamIsCapturing(stream, &capture) != hipSuccess) { (void)hipGetLastError(); return false; }
@@ -2030,8 +2031,11 @@ template <class Site> LaneWeights lane_weights(const Site& site, hipStream_t str
     };
     if (resident.has_stale(epoch) && eager()) {
         if (hipDeviceSynchronize() != hipSuccess) throw std::runtime_error("q8_rows: lane resident release");
-        for (const auto& e : resident.take_stale(epoch, budget))
-            if (hipFree(e.base) != hipSuccess) throw std::runtime_error("q8_rows: lane resident release");
+        for (const auto& e : resident.take_stale(epoch, budget)) {
+            const auto address = reinterpret_cast<std::uintptr_t>(e.base);
+            if (arena.owns(address)) arena.release(address, e.bytes);
+            else if (hipFree(e.base) != hipSuccess) throw std::runtime_error("q8_rows: lane resident release");
+        }
     }
     if (void* hit = resident.find(key, epoch)) return split(hit);
     for (auto& s : slots)
@@ -2046,10 +2050,27 @@ template <class Site> LaneWeights lane_weights(const Site& site, hipStream_t str
         budget.resolve_first_use(free_bytes, request);
     }
     if (budget.can_admit(image_bytes) && eager()) {
-        // Capture and allocation failure use the same scratch path as a capacity decline.
-        if (budget.admit(image_bytes)) {
-            if (hipMalloc(&base, image_bytes) == hipSuccess) resident.add(key, base, image_bytes, epoch);
-            else { (void)hipGetLastError(); budget.release(image_bytes); base = nullptr; }
+        // Capture and allocation failure use the same scratch path as a capacity decline. Images go into shared slabs
+        // (strix/core/pack_residency.hpp PackSlabArena): one allocation per slab, not one per image.
+        std::uintptr_t at = arena.take(image_bytes);
+        if (at == 0U) {
+            if (const auto slab = arena.slab_for(image_bytes, budget.budget()); slab != 0U) {
+                void* p = nullptr;
+                if (hipMalloc(&p, slab) == hipSuccess) {
+                    arena.add(reinterpret_cast<std::uintptr_t>(p), slab);
+                    at = arena.take(image_bytes);
+                } else {
+                    (void)hipGetLastError();
+                }
+            }
+        }
+        if (at != 0U) {
+            if (budget.admit(image_bytes)) {
+                base = reinterpret_cast<void*>(at);
+                resident.add(key, base, image_bytes, epoch);
+            } else {
+                arena.release(at, image_bytes);
+            }
         }
     }
     if (!base) {

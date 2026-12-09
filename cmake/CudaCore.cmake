@@ -66,7 +66,8 @@ add_library(strix_cuda_core_kernels STATIC
     ${_cc_root}/src/cuda/core/step_inputs.cu  # X3 step-input scatter (plain / tree / fed rows / slots)
     ${_cc_root}/src/cuda/core/lookup_cuda.cu  # K10c token lookup family
     ${_cc_root}/src/cuda/core/spec_accept.cu  # STRIX_SPEC_DEVICE_ACCEPT greedy accept + token ring
-    ${_cc_root}/src/cuda/core/embed_splice.cu)  # provided embedding rows (session/embed_splice_device.hpp)
+    ${_cc_root}/src/cuda/core/embed_splice.cu  # provided embedding rows (session/embed_splice_device.hpp)
+    ${_cc_root}/src/cuda/core/spec_kv_rollback.cu)  # device commit by accepted length (session/kv_row_append.hpp)
 option(STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH "Prefetch dense MMA weights before the PDL wait" OFF)
 if(STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH)
     target_compile_definitions(strix_cuda_core_kernels PRIVATE STRIX_CUDA_EXPERIMENTAL_MMA_PDL_PREFETCH=1)
@@ -124,6 +125,11 @@ target_compile_options(cuda_core_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=
 if(MSVC)
     target_compile_options(cuda_core_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
 endif()
+
+add_executable(spec_kv_rollback_test ${_cc_root}/tests/cuda_core/spec_kv_rollback_test.cu)
+target_link_libraries(spec_kv_rollback_test PRIVATE strix_cuda_core_kernels)
+target_include_directories(spec_kv_rollback_test PRIVATE ${_cc_root}/src)
+target_compile_options(spec_kv_rollback_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false>)
 
 add_executable(qwen35_cuda_engine_test ${_cc_root}/tests/qwen35/cuda_engine_test.cu)
 target_link_libraries(qwen35_cuda_engine_test PRIVATE strix_qwen35_cuda strix_spec)  # strix_spec: token-tree walk (accept_tree)

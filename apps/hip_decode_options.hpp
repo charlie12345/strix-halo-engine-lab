@@ -359,14 +359,17 @@ inline bool mtp_ngram_draft_requested(const MtpCliOptions& m) noexcept {
 // Prompt lookup on the batched HTTP route. A native bundle admits the default context drafter;
 // explicit --mtp-ngram-draft modes and the environment still take precedence.
 // STRIX_BATCH_NGRAM overrides it when set: 0 / off none, 1 / on the engine's source, ctx the context drafter with its
-// default configuration when the engine mode is not a context mode. A request's "ngram_draft" field still forces it.
+// default configuration when the engine mode is not a context mode, first the default context drafter with a
+// full-depth lookup before predictor work in a greedy cohort. A request's "ngram_draft" field still forces it.
 struct MtpBatchLookup {
     bool on = false;
     bool default_context = false; // build the default context drafter instead of the engine mode's source
+    bool cohort_first = false;
 };
 inline MtpBatchLookup mtp_batch_lookup(const MtpCliOptions& m, const char* env, bool native_bundle = false) noexcept {
     if(env && *env) {
         const std::string_view v(env);
+        if (v == "first") return {true, true, true};
         const bool context = v == "ctx";
         return {v == "1" || v == "on" || context, context && !m.ngram_context};
     }

@@ -99,6 +99,7 @@ struct Resolution {
         h = ::strix::host_fnv::field(h, weights.identity());
         if (!decode_q4_pack_identity.empty()) h = ::strix::host_fnv::field(h, decode_q4_pack_identity);
         if (!decode_iu4_pack_identity.empty()) h = ::strix::host_fnv::field(h, "decode_iu4_pack:" + decode_iu4_pack_identity);
+        if (onfly.rotated_a8) h = ::strix::host_fnv::field(h, ::strix::core::iu4r_a8::kIdentity);
         for (const auto& entry : entries) {
             if (entry.lever->omit_builtin_ladder && entry.value == entry.lever->builtin) continue;
             h = ::strix::host_fnv::field(h, entry.lever->name);

@@ -210,6 +210,16 @@ at most `<rows>`) and up to 64 members, as the cold burst does. Without it, such
 `strix-decoding-group/v1 rows=<n> reason=<bound|exact|rolling-prefill>`. Scheduling only: every member runs its solo
 route class, as in any prompt group.
 
+## Prefill drain
+
+`STRIX_SERVE_PREFILL_DRAIN=<tokens>` (default 0 = off; opt-in until its CUDA TURBO receipt is retaken beside the prompt groups; EXACT never runs it)
+lets separate prompt passes spend up to that many prompt rows before the next decode round. Without it, a prompt
+that neither rides the decode forward nor joins a prompt group gets one prompt pass per decode round, so a burst of
+64 requests needs about 64 rounds to fill the cohort. With it, the decode round waits while another admitted prompt
+fits the remaining budget, and the burst enters in one iteration. Startup prints
+`strix-prefill-drain/v1 tokens=<n> reason=<bound|exact|rolling-prefill>`. Scheduling only: each prompt runs the same
+pass it would run alone; only the step boundary moves.
+
 ## Further reading
 
 - [Serving over HTTP](engine/serving/serving.md): request contracts, batched decoding, default prompt prefill,

@@ -378,7 +378,7 @@ std::optional<hipError_t> try_launch_prepared_sequence_wmma(const typename Polic
         // Above the route's crossover a singleton and a cohort row both run the WMMA kernel; below it a singleton
         // takes the incumbent flash and a cohort row the packed lane flash (TURBO/FAST only).
         const bool filter_short = wmma.enabled && (device_position ||
-            (wmma.row_schedule && hip_decode_wmma_short(args.first_position, args.window)));
+            (wmma.row_schedule && hip_decode_wmma_short(args.first_position, args.window, wmma.short_keys())));
         if (probe) return hipSuccess;
         return launch_prepared_lane_attention<Policy>(args, table, args.rows, lane_splits, stream,
                                                       workspace.data(), lane_ws, wmma, filter_short);

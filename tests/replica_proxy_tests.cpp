@@ -5,12 +5,14 @@
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/replica_proxy.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <barrier>
 #include <chrono>
 #include <future>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -97,8 +99,9 @@ void distinct_numeric_scopes() {
     require_distinct_replicas({*bare, *uri});
 }
 
-const std::string kEventA = "data: {\"t\":\"a\"}\n\n";
-const std::string kEventB = "data: {\"t\":\"b\"}\n\n";
+// Completion chunks that carry output, as a worker streams them: each one is a token event.
+const std::string kEventA = "data: {\"choices\":[{\"index\":0,\"text\":\"a\",\"finish_reason\":null}]}\n\n";
+const std::string kEventB = "data: {\"choices\":[{\"index\":0,\"text\":\"b\",\"finish_reason\":null}]}\n\n";
 const std::string kDone = "data: [DONE]\n\n";
 
 // A running HttpServer on a free loopback port.
@@ -142,10 +145,20 @@ struct FakeReplica {
     std::atomic<int> paced_events{6}, pace_ms{4};
     std::atomic<bool> hold{false};
     std::atomic<int> active{0}, peak{0};
+    // POST /v1/responses, /v1/messages and (with `preamble`) /v1/completions and /v1/chat/completions answer as
+    // api.cpp does: the first event right after the headers, then `: progress` and `: keepalive` comments while the
+    // prompt prefills (at least `prefill_ms`, and while `hold_prefill` is set), then `paced_events` token events.
+    std::atomic<bool> preamble{false}, hold_prefill{false};
+    std::atomic<int> prefill_ms{0};
+    std::atomic<int> models_served{0};
+    std::mutex order_mutex;
+    std::vector<std::string> order;   // X-Tag of every /v1/completions request, in the order the worker took them
     std::string last_auth;
     Served served;
 
     explicit FakeReplica(std::string id) : name(std::move(id)), served([this](const HttpRequest& q, HttpResponseWriter& r) { handle(q, r); }) {}
+
+    void worker_stream(const HttpRequest& q, HttpResponseWriter& r);
 
     void handle(const HttpRequest& q, HttpResponseWriter& r) {
         if (q.method == "GET" && q.path == "/api/status") {
@@ -160,7 +173,8 @@ struct FakeReplica {
                 + ",\"queue_depth\":0}}");
             return;
         }
-        if (q.method == "GET" && q.path == "/v1/models") { r.send(200, "application/json", "{\"data\":[\"" + name + "\"]}"); return; }
+        if (q.method == "GET" && q.path == "/v1/models") { ++models_served; r.send(200, "application/json", "{\"data\":[\"" + name + "\"]}"); return; }
+        if (q.method == "DELETE" && q.path.starts_with("/v1/sessions/")) { r.send(200, "application/json", "{\"deleted\":\"" + name + "\"}"); return; }
         // Authentication first, as api.cpp checks the key before the worker guard (no admission header on a 401).
         if (const auto* key = api_key.load(); key && q.header("authorization") != std::string("Bearer ") + key) {
             r.send(401, "application/json", "{\"error\":\"unauthorized\"}");
@@ -180,6 +194,11 @@ struct FakeReplica {
         }
         ++generations;
         last_auth = q.header("authorization");
+        if (q.path == "/v1/responses" || q.path == "/v1/messages" ||
+            (preamble && (q.path == "/v1/completions" || q.path == "/v1/chat/completions"))) {
+            worker_stream(q, r);
+            return;
+        }
         if (q.path == "/v1/chat/completions") {
             if (q.body.find("\"stream\":true") == std::string::npos) {
                 r.send(200, "application/json", "{\"replica\":\"" + name + "\",\"echo\":" + std::to_string(q.body.size()) + "}",
@@ -196,6 +215,10 @@ struct FakeReplica {
             return;
         }
         if (q.path == "/v1/completions") {
+            if (const auto tag = q.header("x-tag"); !tag.empty()) {
+                const std::lock_guard lock(order_mutex);
+                order.emplace_back(tag);
+            }
             const int now = ++active;
             for (int seen = peak.load(); now > seen && !peak.compare_exchange_weak(seen, now);) {}
             struct Leave { std::atomic<int>& count; ~Leave() { --count; } } leave{active};
@@ -231,6 +254,54 @@ struct FakeReplica {
     }
 };
 
+// The stream shapes of src/serve/api.cpp: what is on the wire before the first token is not output.
+void FakeReplica::worker_stream(const HttpRequest& q, HttpResponseWriter& r) {
+    const int now = ++active;
+    for (int seen = peak.load(); now > seen && !peak.compare_exchange_weak(seen, now);) {}
+    struct Leave { std::atomic<int>& count; ~Leave() { --count; } } leave{active};
+    if (!r.begin_stream(200, "text/event-stream")) return;
+    std::string first, token, last;
+    if (q.path == "/v1/responses") {
+        first = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"status\":\"in_progress\"}}\n\n"
+                "event: response.in_progress\ndata: {\"type\":\"response.in_progress\"}\n\n";
+        token = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n";
+        last = "event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n";
+    } else if (q.path == "/v1/messages") {
+        first = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"content\":[]}}\n\n";
+        token = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"x\"}}\n\n";
+        last = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n"
+               "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    } else if (q.path == "/v1/completions") {
+        first = "data: {\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":null}],\"strix\":{\"policy\":\"p\"}}\n\n";
+        token = kEventA;
+        last = "data: {\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"stop\"}],\"usage\":{}}\n\n" + kDone;
+    } else {
+        first = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n";
+        token = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"},\"finish_reason\":null}]}\n\n";
+        last = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" + kDone;
+    }
+    if (!r.write(first)) return;
+    const auto began = std::chrono::steady_clock::now();
+    const auto limit = began + 20s;
+    for (int tick = 0;; ++tick) {
+        const auto at = std::chrono::steady_clock::now();
+        if (at >= limit || (!hold_prefill.load() && at - began >= std::chrono::milliseconds(prefill_ms.load()))) break;
+        if (!r.write(tick % 2 == 0 ? ": progress {\"phase\":\"prefill\",\"prefilled_tokens\":" + std::to_string(64 * tick) +
+                                       ",\"cached_tokens\":0,\"total_tokens\":1000}\n\n"
+                                   : std::string(": keepalive\n\n"))) return;
+        std::this_thread::sleep_for(5ms);
+    }
+    for (int i = 0; i < paced_events.load(); ++i) {
+        if (i != 0) std::this_thread::sleep_for(std::chrono::milliseconds(pace_ms.load()));
+        if (!r.write(token)) return;
+        // A decode-phase comment between two tokens is not a token either.
+        if (i == 0 && !r.write(": progress {\"phase\":\"decode\",\"prefilled_tokens\":1000,\"cached_tokens\":0,\"total_tokens\":1000}\n\n")) return;
+    }
+    while (hold.load() && std::chrono::steady_clock::now() < limit) std::this_thread::sleep_for(2ms);
+    (void)r.write(last);
+    r.end_stream();
+}
+
 HttpClientRequest to(std::uint16_t port, std::string method, std::string target, std::string_view body = {}) {
     HttpClientRequest q;
     q.port = port;
@@ -263,7 +334,6 @@ void quarantine_during_placement() {
     ReplicaProxyConfig config;
     config.replicas = {{"127.0.0.1", a.served.port}, {"127.0.0.1", b.served.port}};
     config.block_bytes = 64;
-    config.work_aware = false;   // this case pins the counting policy's lower-index tie
     ReplicaProxy proxy(config);
     proxy.admit_distinct_workers();
     Served front([&](const HttpRequest& q, HttpResponseWriter& r) { proxy.handle(q, r); });
@@ -304,7 +374,6 @@ void late_connect_failure() {
     b.worker_id = "second";
     ReplicaProxyConfig config;
     config.replicas = {{"127.0.0.1", a.served.port}, {"127.0.0.1", b.served.port}};
-    config.work_aware = false;   // the first attempt must go to A (lower index)
     ReplicaProxy proxy(config);
     proxy.admit_distinct_workers();
     std::unique_ptr<Served> recovered;
@@ -340,7 +409,6 @@ void unpinned_affinity_invalidation(AffinityFailure failure) {
     ReplicaProxyConfig config;
     config.replicas = {{"127.0.0.1", a.served.port}, {"127.0.0.1", b.served.port}};
     config.block_bytes = 64;
-    config.work_aware = false;   // this case pins the counting policy's lower-index tie
     ReplicaProxy proxy(config);
     proxy.refresh();
     std::unique_ptr<Served> recovered;
@@ -609,17 +677,73 @@ bool eventually(Condition&& condition, std::chrono::milliseconds limit = 10s) {
     return condition();
 }
 
-// The estimators that placement reads were never written: every completed stream now feeds them.
-void live_estimators() {
+// The three policies that have no device qualification yet, switched on together; every sample is taken (no
+// estimator warm-up) so one stream is enough to see an estimate.
+ReplicaProxyConfig opted_in(const FakeReplica& a, const FakeReplica& b) {
+    ReplicaProxyConfig config;
+    config.replicas = {{"127.0.0.1", a.served.port}, {"127.0.0.1", b.served.port}};
+    config.work = WorkPolicy::priced;
+    config.idle_peer_guard = true;
+    config.slot_cap = true;
+    config.estimator_warmup_samples = 0;
+    return config;
+}
+
+// Pre-receipt discipline: a router started without policy switches runs the incumbent placement.
+void incumbent_defaults() {
     FakeReplica a("A"), b("B");
     ReplicaProxyConfig config;
+    require(config.work == WorkPolicy::count && !config.idle_peer_guard && !config.slot_cap &&
+            config.cohort_dilation == 0.0, "the unqualified policies are opt-in and carry no device constant");
+    const ReplicaRouterOptions options;
+    require(options.work == WorkPolicy::count && !options.idle_peer_guard && !options.slot_cap &&
+            options.cohort_dilation == 0.0, "the router's own defaults are the incumbent policy");
     config.replicas = {{"127.0.0.1", a.served.port}, {"127.0.0.1", b.served.port}};
     ReplicaProxy proxy(config);
     proxy.refresh();
     Served front([&](const HttpRequest& q, HttpResponseWriter& r) { proxy.handle(q, r); });
     auto status = router_status(front.port);
-    require(status.find("work_aware")->as_bool() && status.find("slot_cap")->as_bool() &&
-            status.find("idle_peer_guard")->as_bool(), "work-aware placement, slot cap and guard are the defaults");
+    require(status.find("work_policy")->as_string() == "count" && !status.find("work_aware") &&
+            !status.find("slot_cap")->as_bool() && !status.find("idle_peer_guard")->as_bool() &&
+            number(status, "cohort_dilation") == 0.0 && status.find("estimator_source")->as_string() == "off",
+        "status reports the incumbent policy");
+    // No slot cap: a third concurrent generation is forwarded past two one-slot workers, as before.
+    a.slots_total = b.slots_total = 1;
+    a.hold = b.hold = true;
+    proxy.refresh();
+    const std::string prompt = "{\"prompt\":\"" + std::string(256, 'd') + "\",\"max_tokens\":16,\"stream\":true}";
+    std::vector<std::future<HttpClientResult>> streams;
+    for (int i = 0; i < 3; ++i)
+        streams.push_back(std::async(std::launch::async, [&] {
+            std::string ignored;
+            return http_fetch(to(front.port, "POST", "/v1/completions", prompt), ignored);
+        }));
+    require(eventually([&] { return a.active + b.active == 3; }), "default: no slot cap, no admission queue");
+    status = router_status(front.port);
+    require(number(status, "queued") == 0.0 && number(status, "queued_total") == 0.0, "nothing waits by default");
+    // And no estimator runs: the stream is passed through without being read.
+    a.hold = b.hold = false;
+    for (auto& s : streams) require(s.get().ok, "default streams complete");
+    status = router_status(front.port);
+    for (const auto& row : status.find("replicas")->as_array())
+        require(number(row, "ewma_ms_per_token") == 0.0 && number(row, "ewma_prefill_ms_per_ktok") == 0.0,
+            "the default policy measures nothing");
+    config.work = WorkPolicy::tokens;
+    require(ReplicaProxy(config).status().find("work_policy")->as_string() == "tokens" &&
+            ReplicaProxy(config).status().find("work_aware")->as_bool(), "--work-aware keeps its token-sum meaning");
+}
+
+// The estimators that placement reads were never written: every completed stream now feeds them.
+void live_estimators() {
+    FakeReplica a("A"), b("B");
+    const auto config = opted_in(a, b);
+    ReplicaProxy proxy(config);
+    proxy.refresh();
+    Served front([&](const HttpRequest& q, HttpResponseWriter& r) { proxy.handle(q, r); });
+    auto status = router_status(front.port);
+    require(status.find("work_aware")->as_bool() && status.find("work_policy")->as_string() == "priced" &&
+            status.find("slot_cap")->as_bool() && status.find("idle_peer_guard")->as_bool() &&
+            status.find("estimator_source")->as_string() == "sse-token-events", "status reports the opted-in policies");
     for (const auto& row : status.find("replicas")->as_array())
         require(number(row, "ewma_ms_per_token") == 0.0 && number(row, "ewma_prefill_ms_per_ktok") == 0.0,
             "unmeasured before the first completion");
@@ -631,8 +755,9 @@ void live_estimators() {
     const auto replica = static_cast<std::size_t>(std::stoul(first.head.header("x-strix-replica")));
     status = router_status(front.port);
     const auto& row = status.find("replicas")->as_array()[replica];
-    // Six events four milliseconds apart plus the terminator: at least 3 ms per event whatever the scheduler does.
-    require(number(row, "ewma_ms_per_token") >= 2.0 && number(row, "ewma_ms_per_token") < 2000.0,
+    // Six token events four milliseconds apart (the terminator is not one): at least 3 ms per event whatever the
+    // scheduler does.
+    require(number(row, "ewma_ms_per_token") >= 3.0 && number(row, "ewma_ms_per_token") < 2000.0,
         "per-token estimator updated on completion");
     require(number(row, "ewma_prefill_ms_per_ktok") > 0.0, "time-to-first-token estimator updated at the first event");
     require(number(row, "prefill_tokens_inflight") == 0.0 && number(row, "decode_slots_inflight") == 0.0 &&
@@ -640,7 +765,7 @@ void live_estimators() {
     const auto& idle = status.find("replicas")->as_array()[1U - replica];
     require(number(idle, "ewma_ms_per_token") == 0.0, "the replica that served nothing stays unmeasured");
     proxy.refresh();
-    require(proxy.states()[replica].ewma_ms_per_token >= 2.0 && proxy.states()[replica].ewma_prefill_ms_per_ktok > 0.0,
+    require(proxy.states()[replica].ewma_ms_per_token >= 3.0 && proxy.states()[replica].ewma_prefill_ms_per_ktok > 0.0,
         "a status sweep carries the live estimators into the replica state");
 
     // While a stream is open its prompt has left prefill and it holds one decode slot.
@@ -666,6 +791,146 @@ void live_estimators() {
     (void)http_fetch(to(front.port, "GET", "/v1/models"), body);
     require(number(router_status(front.port).find("replicas")->as_array()[replica], "ewma_ms_per_token") == before,
         "only generation streams are measured");
+    // A generation that is not an SSE stream has no token boundaries: no sample, counted as unmeasured.
+    require(number(router_status(front.port), "unmeasured_generations") == 0.0, "every SSE stream was measured");
+    const auto plain = http_fetch(to(front.port, "POST", "/v1/chat/completions", "{\"messages\":[]}"), body);
+    status = router_status(front.port);
+    require(plain.ok && plain.head.status == 200 && number(status, "unmeasured_generations") == 1.0,
+        "a non-streaming generation is counted as unmeasured");
+    double samples = 0.0;
+    for (const auto& r : status.find("replicas")->as_array()) samples += number(r, "ewma_ms_per_token");
+    require(samples == before, "a body delivered in pieces is not a per-token sample");
+}
+
+// The classifier that decides what a token event is, on the frames src/serve/api.cpp writes.
+void sse_token_events() {
+    const auto count = [](std::string_view body, std::size_t piece = std::string_view::npos) {
+        SseTokenEvents events;
+        std::uint64_t fed = 0;
+        for (std::size_t at = 0; at < body.size(); at += std::min(piece, body.size() - at))
+            fed += events.feed(body.substr(at, piece));
+        require(fed == events.tokens(), "feed() returns what tokens() accumulates");
+        return events.tokens();
+    };
+    const std::string progress = ": progress {\"phase\":\"prefill\",\"prefilled_tokens\":512,\"cached_tokens\":0,\"total_tokens\":4096}\n\n";
+    const std::string keepalive = ": keepalive\n\n";
+    require(count(progress + keepalive + progress) == 0, "comment frames are not events");
+    require(count(": progress {\"phase\":\"decode\"}\n\n") == 0, "a decode-phase comment is not a token");
+    // /v1/completions with receipts: empty first chunk, text chunks, terminal chunk, [DONE].
+    const std::string empty_first = "data: {\"choices\":[{\"index\":0,\"text\":\"\",\"logprobs\":null,\"finish_reason\":null}],\"strix\":{\"x\":1}}\n\n";
+    const std::string terminal = "data: {\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":2}}\n\n";
+    require(count(empty_first) == 0 && count(terminal + kDone) == 0, "empty chunks and [DONE] are not tokens");
+    const std::string completion = empty_first + progress + keepalive + kEventA + progress + kEventB + terminal + kDone;
+    require(count(completion) == 2, "/v1/completions: two text chunks");
+    for (const std::size_t piece : {std::size_t{1}, std::size_t{2}, std::size_t{7}, std::size_t{64}})
+        require(count(completion, piece) == 2, "the count does not depend on how the body is cut into pieces");
+    // /v1/chat/completions: role chunk, content, reasoning, a tool call, finish.
+    const auto chat = [](const std::string& delta, const char* finish = "null") {
+        return "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":" + delta +
+               ",\"logprobs\":null,\"finish_reason\":" + finish + "}]}\n\n";
+    };
+    require(count(chat("{\"role\":\"assistant\",\"content\":\"\"}")) == 0, "the role chunk is not a token");
+    require(count(chat("{\"content\":\"hi\"}")) == 1 && count(chat("{\"reasoning_content\":\"hm\"}")) == 1 &&
+            count(chat("{\"tool_calls\":[{\"index\":0}]}")) == 1 && count(chat("{\"tool_calls\":[]}")) == 0 &&
+            count(chat("{\"role\":\"assistant\",\"content\":\"hi\"}")) == 1, "chat chunks with output");
+    require(count(chat("{}", "\"stop\"")) == 0, "the finish chunk is not a token");
+    // /v1/responses and /v1/messages: named events.
+    const auto named = [](const char* name) { return std::string("event: ") + name + "\ndata: {\"type\":\"x\",\"delta\":\"t\"}\n\n"; };
+    for (const char* name : {"response.created", "response.in_progress", "response.output_item.added",
+             "response.content_part.added", "response.output_text.done", "response.completed", "message_start",
+             "content_block_start", "content_block_stop", "message_delta", "message_stop", "ping"})
+        require(count(named(name)) == 0, name);
+    for (const char* name : {"response.output_text.delta", "response.reasoning_text.delta",
+             "response.function_call_arguments.delta", "content_block_delta"})
+        require(count(named(name)) == 1, name);
+    // Framing: CRLF lines, a data field split over lines, no space after the colon, a frame without data.
+    require(count("data:{\"choices\":[{\"text\":\"a\"}]}\r\n\r\n") == 1, "CRLF and no space after the colon");
+    require(count("data: {\"choices\":\ndata: [{\"text\":\"a\"}]}\n\n") == 1, "a data field over two lines");
+    require(count("event: response.output_text.delta\n\n") == 0, "a frame without data is not an event");
+    require(count("data: not json\n\n") == 0 && count("data: {\"choices\":7}\n\n") == 0 &&
+            count("data: [\"choices\"]\n\n") == 0, "anything else is not a token");
+    require(count(kEventA.substr(0, kEventA.size() - 1)) == 0, "an unterminated frame is not counted");
+    // An oversized frame is skipped and the next one is classified again.
+    const std::string huge = "data: {\"choices\":[{\"text\":\"" + std::string(SseTokenEvents::kMaxFrameBytes + 16U, 'h') + "\"}]}\n\n";
+    require(count(huge) == 0 && count(huge + kEventA, 4096) == 1, "an oversized frame is passed over");
+}
+
+// P1 of the review: a real worker writes its first event right after the headers and `: progress` / `: keepalive`
+// comments while it prefills. None of that is the first token: the prompt stays in the prefill ledger, the
+// time-to-first-token sample spans the prefill, and the per-token sample counts token events only.
+void prefill_comments_are_not_tokens() {
+    for (const char* path : {"/v1/responses", "/v1/messages", "/v1/completions", "/v1/chat/completions"}) {
+        FakeReplica a("A"), b("B");
+        a.preamble = b.preamble = true;
+        a.hold_prefill = b.hold_prefill = true;
+        a.paced_events = b.paced_events = 5;
+        a.pace_ms = b.pace_ms = 20;
+        ReplicaProxy proxy(opted_in(a, b));
+        proxy.refresh();
+        Served front([&](const HttpRequest& q, HttpResponseWriter& r) { proxy.handle(q, r); });
+        // 4000 prompt bytes: about 1000 prompt tokens.
+        const std::string field = std::string_view(path) == "/v1/completions" ? "prompt" : "input";
+        const std::string request = "{\"" + field + "\":\"" + std::string(4000, 'w') + "\",\"max_tokens\":64,\"stream\":true}";
+        std::mutex seen_mutex;
+        std::string seen;
+        const auto began = std::chrono::steady_clock::now();
+        auto stream = std::async(std::launch::async, [&] {
+            HttpClientSink sink;
+            sink.on_data = [&](std::string_view data) {
+                const std::lock_guard lock(seen_mutex);
+                seen.append(data);
+                return true;
+            };
+            return http_exchange(to(front.port, "POST", path, request), sink);
+        });
+        // The client already holds the worker's first event, three progress comments and a keepalive.
+        require(eventually([&] {
+            const std::lock_guard lock(seen_mutex);
+            std::size_t comments = 0;
+            for (auto at = seen.find(": progress"); at != std::string::npos; at = seen.find(": progress", at + 1)) ++comments;
+            return comments >= 3 && seen.find(": keepalive") != std::string::npos &&
+                   (seen.starts_with("event: ") || seen.starts_with("data: "));
+        }), "the worker's preamble and prefill comments reach the client");
+        std::this_thread::sleep_for(150ms);
+        auto status = router_status(front.port);
+        std::uint64_t prefilling = 0, slots = 0;
+        double estimates = 0.0;
+        for (const auto& row : status.find("replicas")->as_array()) {
+            prefilling += static_cast<std::uint64_t>(number(row, "prefill_tokens_inflight"));
+            slots += static_cast<std::uint64_t>(number(row, "decode_slots_inflight"));
+            estimates += number(row, "ewma_prefill_ms_per_ktok") + number(row, "ewma_ms_per_token");
+        }
+        if (prefilling < 900 || slots != 1 || estimates != 0.0)
+            throw std::runtime_error(std::string(path) + ": bytes before the first token moved the request out of prefill"
+                " (prefill_tokens_inflight=" + std::to_string(prefilling) + ", samples=" + std::to_string(estimates) + ")");
+        const double held_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+        a.hold_prefill = b.hold_prefill = false;
+        const auto result = stream.get();
+        require(result.ok && result.head.status == 200, "the stream completes");
+        const auto replica = static_cast<std::size_t>(std::stoul(result.head.header("x-strix-replica")));
+        status = router_status(front.port);
+        const auto& row = status.find("replicas")->as_array()[replica];
+        const double ttft = number(row, "ewma_prefill_ms_per_ktok"), per_token = number(row, "ewma_ms_per_token");
+        // About one kilotoken of prompt: the sample is the time to the first token event, which the test held back
+        // for held_ms. (Dispatch came after `began`, so allow the request's own start-up.)
+        if (!(ttft >= 0.6 * held_ms && ttft < 60000.0))
+            throw std::runtime_error(std::string(path) + ": time to first token " + std::to_string(ttft) +
+                                     " ms/ktok does not span the prefill of " + std::to_string(held_ms) + " ms");
+        // Five token events 20 ms apart: four intervals of at least 20 ms. A count that included the preamble and
+        // the comments, or a span that started at the first byte, would be far outside this.
+        if (!(per_token >= 19.0 && per_token < 0.25 * held_ms + 60.0))
+            throw std::runtime_error(std::string(path) + ": per-token estimate " + std::to_string(per_token) +
+                                     " ms is not the pace of the token events");
+        require(number(row, "prefill_tokens_inflight") == 0.0 && number(row, "inflight") == 0.0 &&
+                number(status, "unmeasured_generations") == 0.0, "ledgers are empty and the stream was measured");
+        std::string body;
+        {
+            const std::lock_guard lock(seen_mutex);
+            body = seen;
+        }
+        require(body.find(": progress {\"phase\":\"decode\"") != std::string::npos && body.find(": keepalive\n\n") != std::string::npos,
+            "comment frames pass through unchanged");
+    }
 }
 
 // Two one-slot workers: the third concurrent request waits for a completion instead of overbooking a worker.
@@ -682,8 +947,7 @@ void slot_cap_queue() {
         });
     };
     {
-        ReplicaProxyConfig config;
-        config.replicas = {{"127.0.0.1", a.served.port}, {"127.0.0.1", b.served.port}};
+        auto config = opted_in(a, b);
         config.block_bytes = 64;
         ReplicaProxy proxy(config);
         proxy.refresh();
@@ -696,6 +960,27 @@ void slot_cap_queue() {
             "the third request waits in the admission queue");
         require(a.peak == 1 && b.peak == 1 && a.generations + b.generations == 2,
             "no worker ever holds more requests than its slots");
+        // Control requests hold no slot: with every slot taken and a request waiting they are forwarded at once,
+        // and they do not take the slot the waiter is waiting for.
+        {
+            std::string answer;
+            const auto began = std::chrono::steady_clock::now();
+            const auto models = http_fetch(to(front.port, "GET", "/v1/models"), answer);
+            require(models.ok && models.head.status == 200 && answer.find("\"data\"") != std::string::npos,
+                "GET /v1/models is answered while every generation slot is busy");
+            auto forget = to(front.port, "DELETE", "/v1/sessions/conv-1");
+            const auto deleted = http_fetch(forget, answer);
+            require(deleted.ok && deleted.head.status == 200 && answer.find("\"deleted\"") != std::string::npos,
+                "a session delete is answered while every generation slot is busy");
+            require(std::chrono::steady_clock::now() - began < 5s, "control requests do not wait for a slot");
+            const auto during = router_status(front.port);
+            double inflight = 0.0;
+            for (const auto& row : during.find("replicas")->as_array()) inflight += number(row, "inflight");
+            require(a.models_served + b.models_served == 1 && number(during, "queued") == 1.0 &&
+                    number(during, "queued_total") == 0.0 && number(during, "queue_rejected") == 0.0 &&
+                    number(during, "unplaced") == 0.0 && inflight == 2.0,
+                "control requests are outside the slot cap and the admission queue");
+        }
         // The status poll must not admit it either: both workers still report every slot taken by this router.
         proxy.refresh();
         std::this_thread::sleep_for(50ms);
@@ -715,8 +1000,7 @@ void slot_cap_queue() {
     a.hold = b.hold = true;
     a.peak = b.peak = 0;
     {
-        ReplicaProxyConfig config;
-        config.replicas = {{"127.0.0.1", a.served.port}, {"127.0.0.1", b.served.port}};
+        auto config = opted_in(a, b);
         config.queue_timeout_ms = 150;
         ReplicaProxy proxy(config);
         proxy.refresh();
@@ -738,8 +1022,7 @@ void slot_cap_queue() {
     a.hold = b.hold = true;
     a.peak = b.peak = 0;
     {
-        ReplicaProxyConfig config;
-        config.replicas = {{"127.0.0.1", a.served.port}, {"127.0.0.1", b.served.port}};
+        auto config = opted_in(a, b);
         config.max_queued = 0;
         ReplicaProxy proxy(config);
         proxy.refresh();
@@ -747,8 +1030,13 @@ void slot_cap_queue() {
         auto one = stream(front.port), two = stream(front.port);
         require(eventually([&] { return a.active == 1 && b.active == 1; }), "both slots taken");
         const auto refused = stream(front.port).get();
+        std::string models;
+        require(http_fetch(to(front.port, "GET", "/v1/models"), models).head.status == 200,
+            "no queue and no free slot: a control request is still forwarded");
         require(refused.first.head.status == 503 && refused.second.find("queue is full") != std::string::npos &&
-                number(router_status(front.port), "queue_rejected") == 1.0, "queue disabled: 503 at once");
+                number(router_status(front.port), "queue_rejected") == 1.0 &&
+                number(router_status(front.port), "queued_total") == 0.0,
+            "queue disabled: 503 at once, and a refused request never counted as queued");
 
         ReplicaProxyConfig open_config = config;
         open_config.slot_cap = false;
@@ -760,6 +1048,58 @@ void slot_cap_queue() {
         a.hold = b.hold = false;
         require(one.get().first.ok && two.get().first.ok && extra.get().first.ok, "held streams complete");
     }
+}
+
+// P4 of the review: requests of equal length are served in arrival order. A request that arrives while others wait
+// joins the queue behind them; it is not placed directly.
+void queue_keeps_arrival_order() {
+    FakeReplica a("A"), b("B");
+    a.slots_total = b.slots_total = 1;
+    a.hold = b.hold = true;
+    a.paced_events = b.paced_events = 1;
+    auto config = opted_in(a, b);
+    ReplicaProxy proxy(config);
+    proxy.refresh();
+    Served front([&](const HttpRequest& q, HttpResponseWriter& r) { proxy.handle(q, r); });
+    const std::string prompt = "{\"prompt\":\"" + std::string(256, 'o') + "\",\"max_tokens\":16,\"stream\":true}";
+    const auto stream = [&](std::string tag) {
+        return std::async(std::launch::async, [&, tag] {
+            auto q = to(front.port, "POST", "/v1/completions", prompt);
+            q.headers = {{"X-Tag", tag}};
+            std::string body;
+            return http_fetch(q, body);
+        });
+    };
+    std::vector<std::future<HttpClientResult>> running;
+    running.push_back(stream("h0"));
+    running.push_back(stream("h1"));
+    require(eventually([&] { return a.active == 1 && b.active == 1; }), "both slots taken");
+    const std::vector<std::string> waiters{"w0", "w1", "w2", "w3", "w4", "w5"};
+    for (std::size_t i = 0; i < waiters.size(); ++i) {
+        running.push_back(stream(waiters[i]));
+        require(eventually([&] { return number(router_status(front.port), "queued") == static_cast<double>(i + 1U); }),
+            "each arrival joins the queue");
+        std::this_thread::sleep_for(3ms);   // distinct arrival times
+    }
+    // Slots now turn over quickly: each completion admits exactly the request that waited longest.
+    a.hold = b.hold = false;
+    for (auto& r : running) require(r.get().ok, "queued stream completes");
+    std::vector<std::string> served;
+    for (auto* worker : {&a, &b}) {
+        const std::lock_guard lock(worker->order_mutex);
+        // Per worker the order is the admission order of the requests that landed there.
+        std::vector<std::string> mine;
+        for (const auto& tag : worker->order) if (tag.starts_with("w")) mine.push_back(tag);
+        if (!std::is_sorted(mine.begin(), mine.end())) {
+            std::string seen;
+            for (const auto& tag : worker->order) seen += tag + " ";
+            throw std::runtime_error("worker " + worker->name + " served a later arrival before an earlier one: " + seen);
+        }
+        served.insert(served.end(), mine.begin(), mine.end());
+    }
+    const auto status = router_status(front.port);
+    require(served.size() == waiters.size() && number(status, "queued_total") == 6.0 && number(status, "queued") == 0.0 &&
+            a.peak == 1 && b.peak == 1, "every waiter was admitted once, inside the cap");
 }
 
 // The KV credit per token comes from the workers' status; --kv-bytes-per-token stays as the explicit override.
@@ -944,7 +1284,8 @@ int main(int argc, char** argv) {
             selected != "late-connect-failure" && selected != "unpinned-recovery" && selected != "unpinned-replacement" &&
             selected != "unpinned-response" && selected != "execution-admission" && selected != "dispatch-admission" &&
             selected != "legacy-worker" && selected != "auth-error" && selected != "live-estimators" &&
-            selected != "slot-cap-queue" && selected != "published-kv"))
+            selected != "slot-cap-queue" && selected != "published-kv" && selected != "incumbent-defaults" &&
+            selected != "sse-token-events" && selected != "prefill-comments" && selected != "queue-order"))
             throw std::invalid_argument("unknown replica proxy test selector");
         if (selected.empty() || selected == "scoped-alias") scoped_alias();
         if (selected.empty() || selected == "scoped-uri") scoped_uri();
@@ -959,7 +1300,11 @@ int main(int argc, char** argv) {
         if (selected.empty() || selected == "dispatch-admission") dispatch_admission();
         if (selected.empty() || selected == "legacy-worker") legacy_worker_not_relayed();
         if (selected.empty() || selected == "auth-error") auth_error_relayed();
+        if (selected.empty() || selected == "incumbent-defaults") incumbent_defaults();
+        if (selected.empty() || selected == "sse-token-events") sse_token_events();
+        if (selected.empty() || selected == "prefill-comments") prefill_comments_are_not_tokens();
         if (selected.empty() || selected == "live-estimators") live_estimators();
+        if (selected.empty() || selected == "queue-order") queue_keeps_arrival_order();
         if (selected.empty() || selected == "slot-cap-queue") slot_cap_queue();
         if (selected.empty() || selected == "published-kv") worker_published_kv();
         if (selected.empty()) run();

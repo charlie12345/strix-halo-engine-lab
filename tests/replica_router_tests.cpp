@@ -296,10 +296,18 @@ void kv_reservation() {
 
 // ---- Work-aware policy (ReplicaRouterOptions): dual-phase ledgers, live estimators, guard, slot cap, queue ----
 
+// Every opt-in policy on, with a declared cohort term, and the estimators taken verbatim (no warm-up, no aging) so
+// the arithmetic cases below see every sample. estimator_recovery() covers the two estimator defaults.
 ReplicaRouterOptions smart(std::size_t block_bytes = 64) {
     ReplicaRouterOptions options;
     options.affinity_entries = 1024;
     options.block_bytes = block_bytes;
+    options.work = WorkPolicy::priced;
+    options.idle_peer_guard = true;
+    options.slot_cap = true;
+    options.cohort_dilation = 0.045;
+    options.estimator_warmup_samples = 0;
+    options.estimator_stale_placements = 0;
     return options;
 }
 
@@ -450,7 +458,7 @@ void idle_peer_guard() {
         "the guard has its own switch");
 
     // The counting policy takes the guard as an option too (prefix minimum only: it prices nothing).
-    options.work_aware = false;
+    options.work = WorkPolicy::count;
     options.idle_peer_guard = true;
     ReplicaRouter counted(2, options);
     require(counted.place(job(small_a), states) == 0 && counted.place(job(small_b), states) == 1,
@@ -592,6 +600,341 @@ void speed_asymmetry() {
         std::cout << "speed asymmetry: fast share " << fast_share << " after warm-up" << std::endl;
 }
 
+// R1 of the review: one bad sample must not keep a replica out of rotation.
+void estimator_recovery() {
+    const std::vector<ReplicaState> states{worker(16), worker(16)};
+    const auto request = job(std::string(40, 'e'), 64);   // 10 prompt tokens, no full prefix block
+    // One request at a time on two equal replicas (true speed: 100 ms to the first token, 10 ms per token).
+    const auto serve = [&](ReplicaRouter& router, std::size_t count, std::array<std::size_t, 2>& on) {
+        std::size_t first_on_0 = kNoReplica;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto r = router.place(request, states);
+            require(r < 2, "closed loop placement");
+            if (r == 0 && first_on_0 == kNoReplica) first_on_0 = i;
+            ++on[r];
+            router.first_token(r, request, 100.0);
+            router.finished(r, request, {true, 630.0, 64});
+        }
+        return first_on_0;
+    };
+    const auto poison = [&](ReplicaRouter& router) {
+        // Replica 0 answers one request ten times slower than it really is (a cold start, a page-cache miss).
+        require(router.place(request, states, 2U) == 0, "the outlier request runs on replica 0");
+        router.first_token(0, request, 1000.0);
+        router.finished(0, request, {true, 6300.0, 64});
+        require(router.place(request, states, 1U) == 1, "replica 1 is measured at its real speed");
+        router.first_token(1, request, 100.0);
+        router.finished(1, request, {true, 630.0, 64});
+        require(near(router.ewma_ms_per_token(0), 100.0) && near(router.ewma_ms_per_token(1), 10.0), "a 10x outlier");
+    };
+
+    // The default aging (estimator_stale_placements = 32): replica 0 is retried within 32 placements, its next
+    // sample replaces the outlier, and the traffic is even again.
+    auto options = smart();
+    options.estimator_stale_placements = ReplicaRouterOptions{}.estimator_stale_placements;
+    require(options.estimator_stale_placements == 32U, "the documented default");
+    {
+        ReplicaRouter router(2, options);
+        poison(router);
+        std::array<std::size_t, 2> early{}, late{};
+        const auto first_on_0 = serve(router, 40, early);
+        if (first_on_0 == kNoReplica || first_on_0 > 32)
+            throw std::runtime_error("a replica with one bad sample was not retried within 32 placements (first at " +
+                                     std::to_string(first_on_0) + ")");
+        require(near(router.ewma_ms_per_token(0), 10.0) && near(router.ewma_prefill_ms_per_ktok(0), 400.0),
+            "the sample of the retry replaces the stale estimate");
+        (void)serve(router, 40, late);
+        if (late[0] < 16 || late[0] > 24)
+            throw std::runtime_error("after the retry the traffic should be even again, replica 0 took " +
+                                     std::to_string(late[0]) + " of 40");
+    }
+    // A replica that really is slower is still avoided: it is retried once per window, not preferred.
+    {
+        ReplicaRouter router(2, options);
+        poison(router);
+        std::array<std::size_t, 2> on{};
+        for (std::size_t i = 0; i < 200; ++i) {
+            const auto r = router.place(request, states);
+            ++on[r];
+            router.first_token(r, request, r == 0 ? 1000.0 : 100.0);
+            router.finished(r, request, {true, r == 0 ? 6300.0 : 630.0, 64});
+        }
+        if (on[0] < 4 || on[0] > 8)
+            throw std::runtime_error("a truly slow replica should be retried about once in 33 placements, took " +
+                                     std::to_string(on[0]) + " of 200");
+    }
+    // Aging off (0): the estimate is kept as measured; this is the behaviour the default removes.
+    {
+        options.estimator_stale_placements = 0;
+        ReplicaRouter router(2, options);
+        poison(router);
+        std::array<std::size_t, 2> on{};
+        require(serve(router, 80, on) == kNoReplica && on[1] == 80, "without aging one bad sample pins the replica out");
+    }
+    // An estimate does not age while its replica is working: only a replica that is passed over while idle does.
+    {
+        options.estimator_stale_placements = 4;
+        ReplicaRouter router(2, options);
+        poison(router);
+        require(router.place(request, states, 2U) == 0, "replica 0 holds a request");
+        for (int i = 0; i < 16; ++i) {
+            require(router.place(request, states) == 1, "a busy replica's estimate stands");
+            router.finished(1, request);
+        }
+        router.finished(0, request);
+    }
+    // Warm-up: the first sample of each estimator after construction and after forget() is discarded.
+    {
+        auto warm = smart();
+        warm.estimator_warmup_samples = ReplicaRouterOptions{}.estimator_warmup_samples;
+        require(warm.estimator_warmup_samples == 1U, "the documented default");
+        ReplicaRouter router(2, warm);
+        const auto once = [&](double ttft, double decode) {
+            require(router.place(request, states, 2U) == 0, "warm-up placement");
+            router.first_token(0, request, ttft);
+            router.finished(0, request, {true, decode, 64});
+        };
+        once(5000.0, 63000.0);
+        require(router.ewma_ms_per_token(0) == 0.0 && router.ewma_prefill_ms_per_ktok(0) == 0.0,
+            "the first request after a load is not a speed");
+        once(100.0, 630.0);
+        require(near(router.ewma_ms_per_token(0), 10.0) && near(router.ewma_prefill_ms_per_ktok(0), 400.0),
+            "the second sample is the first estimate");
+        router.forget(0);
+        once(5000.0, 63000.0);
+        require(router.ewma_ms_per_token(0) == 0.0, "a replaced worker warms up again");
+        once(100.0, 630.0);
+        require(near(router.ewma_ms_per_token(0), 10.0), "and is measured from its second request");
+    }
+}
+
+// R3 of the review: no device constant is compiled in. With the neutral cohort term (0) decoding requests are still
+// spread: equal cost goes to the replica with fewer requests in flight.
+void neutral_cohort_term() {
+    const ReplicaRouterOptions defaults;
+    require(defaults.cohort_dilation == 0.0 && defaults.work == WorkPolicy::count && !defaults.idle_peer_guard &&
+            !defaults.slot_cap, "defaults: the incumbent policy, no device constant");
+    require(work_policy_name(WorkPolicy::count) == "count" && work_policy_name(WorkPolicy::tokens) == "tokens" &&
+            work_policy_name(WorkPolicy::priced) == "priced", "policy names");
+    auto options = smart();
+    options.cohort_dilation = 0.0;
+    ReplicaRouter router(2, options);
+    const std::vector<ReplicaState> states{worker(16), worker(16)};
+    const auto request = job(std::string(40, 'n'), 64);
+    std::array<std::size_t, 2> on{};
+    for (int i = 0; i < 8; ++i) {
+        const auto r = router.place(request, states);
+        router.first_token(r, request, 0.0);   // decoding: its prompt left the prefill ledger
+        ++on[r];
+        const auto gap = on[0] > on[1] ? on[0] - on[1] : on[1] - on[0];
+        require(gap <= 1, "without a cohort term decoding requests still alternate");
+    }
+    // Three more decoders finish on replica 1: the next three requests go there.
+    for (int i = 0; i < 3; ++i) router.finished(1, request, {true, 0.0, 0});
+    for (int i = 0; i < 3; ++i) {
+        require(router.place(request, states) == 1, "equal cost: the replica with fewer requests in flight");
+        router.first_token(1, request, 0.0);
+    }
+    // A declared cohort term prices the same choice.
+    options.cohort_dilation = 0.2;
+    ReplicaRouter declared(2, options);
+    require(declared.place(request, states) == 0, "declared term: first");
+    declared.first_token(0, request, 0.0);
+    require(declared.place(request, states) == 1, "declared term: the emptier cohort is cheaper");
+    auto bad = smart();
+    bad.cohort_dilation = -0.1;
+    bool refused = false;
+    try { ReplicaRouter invalid(2, bad); } catch (const std::invalid_argument&) { refused = true; }
+    require(refused, "a negative cohort term is refused");
+}
+
+// P2 of the review: a request that holds no slot is outside the cap, the KV credit and every ledger.
+void control_requests() {
+    ReplicaRouter router(2, smart());
+    std::vector<ReplicaState> states{worker(1), worker(1)};
+    const auto generation = job("g", 64, "conversation");
+    const auto other = job("h", 64);
+    require(router.place(generation, states) == 0 && router.place(other, states) == 1, "both slots taken");
+    require(router.place(other, states) == kNoReplica && router.last_reason() == RouteReason::saturated,
+        "a generation waits");
+    auto control = job("", 0);
+    control.holds_slot = false;
+    const std::array<std::uint64_t, 2> prefilling{router.prefill_tokens_inflight(0), router.prefill_tokens_inflight(1)};
+    const auto placed = router.place(control, states);
+    require(placed < 2 && router.last_reason() == RouteReason::load, "a control request is placed on a full replica");
+    require(router.inflight(0) == 1 && router.inflight(1) == 1 && router.prefill_tokens_inflight(0) == prefilling[0] &&
+            router.prefill_tokens_inflight(1) == prefilling[1], "it enters no ledger");
+    router.first_token(placed, control, 5.0);
+    router.finished(placed, control, {true, 100.0, 50});
+    require(router.inflight(0) == 1 && router.inflight(1) == 1 && router.ewma_ms_per_token(placed) == 0.0 &&
+            router.ewma_prefill_ms_per_ktok(placed) == 0.0, "its completion releases nothing and is not a sample");
+    // A session command follows its session to the holder, full or not.
+    auto command = job("", 0, "conversation");
+    command.holds_slot = false;
+    require(router.place(command, states) == 0 && router.last_reason() == RouteReason::session,
+        "a session command reaches the replica that holds the session");
+    router.finished(0, command);
+    // It reserves no KV either.
+    std::vector<ReplicaState> one{worker(4)};
+    one[0].capacity.kv_bytes_free = 100;
+    ReplicaRouter kv(1, smart());
+    control.kv_bytes_required = 500;
+    require(kv.place(control, one) == 0, "a control request is not refused for KV");
+    auto landing = other;
+    landing.kv_bytes_required = 80;
+    require(kv.place(landing, one) == 0, "and it reserved none");
+    // Unhealthy replicas are still never chosen.
+    states[0].healthy = states[1].healthy = false;
+    require(router.place(control, states) == kNoReplica && router.last_reason() == RouteReason::none,
+        "no healthy replica: a control request is not placed");
+}
+
+// R2 of the review: a very long prompt is overtaken only for a bounded part of its timeout.
+void queue_bounds_overtaking() {
+    using Try = AdmissionQueue::Try;
+    using Result = AdmissionQueue::Result;
+    using namespace std::chrono_literals;
+    const auto never = [] { return false; };
+    for (const bool bounded : {true, false}) {
+        // 8 tokens per ms. Bounded: the long prompt waits with a 1.2 s timeout, so short prompts overtake it for at
+        // most 0.6 s. The other arm shows the starvation the bound removes: with a timeout of 80 s the head start
+        // of a short prompt covers 300000 tokens / 8 = 37.5 s, far longer than this run.
+        AdmissionQueue queue(8.0);
+        std::atomic<int> slots{0};
+        std::atomic<bool> stop{false}, long_admitted{false};
+        std::atomic<int> shorts_admitted{0};
+        const auto take = [&] {
+            int have = slots.load();
+            while (have > 0 && !slots.compare_exchange_weak(have, have - 1)) {}
+            return have > 0 ? Try::placed : Try::saturated;
+        };
+        std::vector<std::thread> shorts;
+        for (int i = 0; i < 3; ++i)
+            shorts.emplace_back([&] {
+                while (!stop.load())
+                    if (queue.wait(10, 64, 30s, take, [&] { return stop.load(); }, 2ms) == Result::admitted) ++shorts_admitted;
+            });
+        while (queue.queued() != 3) std::this_thread::sleep_for(1ms);
+        // One slot every 5 ms: never enough for the three short clients, which come straight back.
+        std::thread server([&] {
+            while (!stop.load()) {
+                std::this_thread::sleep_for(5ms);
+                slots = 1;
+                queue.wake();
+            }
+        });
+        const auto began = std::chrono::steady_clock::now();
+        Result long_result{};
+        std::thread long_prompt([&] {
+            long_result = queue.wait(300000, 64, bounded ? 1200ms : 80000ms,
+                [&] { const auto got = take(); if (got == Try::placed) long_admitted = true; return got; },
+                [&] { return stop.load(); }, 2ms);
+        });
+        if (bounded) {
+            long_prompt.join();
+            const auto waited = std::chrono::steady_clock::now() - began;
+            stop = true;
+            if (long_result != Result::admitted)
+                throw std::runtime_error("a 300000-token prompt starved behind short prompts until its timeout");
+            require(waited < 1200ms && shorts_admitted > 0, "admitted inside its timeout while short prompts kept arriving");
+        } else {
+            std::this_thread::sleep_for(900ms);
+            const bool starved = !long_admitted.load();
+            stop = true;
+            long_prompt.join();
+            require(starved && long_result == Result::cancelled && shorts_admitted > 50,
+                "without the bound the long prompt is overtaken for tokens / aging milliseconds");
+        }
+        server.join();
+        for (auto& t : shorts) t.join();
+        require(queue.queued() == 0, "every waiter left");
+    }
+    // Aging 0 is plain shortest-first (no bound: a stated choice); a zero timeout never waits.
+    AdmissionQueue plain(0.0);
+    require(plain.wait(10, 4, 0ms, [] { return Try::saturated; }, never) == Result::timeout, "zero timeout");
+}
+
+// P4 of the review, at the queue: a slot that frees while a later waiter is in the middle of its try belongs to the
+// first waiter in order. The caller's lock orders capacity changes (with wake()) against placements.
+void queue_turn_order() {
+    using Try = AdmissionQueue::Try;
+    using Result = AdmissionQueue::Result;
+    using namespace std::chrono_literals;
+    const auto never = [] { return false; };
+    AdmissionQueue queue;
+    std::mutex capacity;   // the caller's lock
+    int slots = 0;
+    std::vector<char> order;
+    std::atomic<bool> late_trying{false}, gate{false};
+    std::atomic<int> stale_turns{0};
+    const auto take = [&](char name, std::uint64_t turn) {
+        const std::lock_guard lock(capacity);
+        if (!queue.current(turn)) { ++stale_turns; return Try::stale; }
+        if (slots == 0) return Try::saturated;
+        --slots;
+        order.push_back(name);
+        return Try::placed;
+    };
+    const auto free_slot = [&] {
+        const std::lock_guard lock(capacity);
+        ++slots;
+        queue.wake();
+    };
+    Result early_result{}, late_result{};
+    std::thread early([&] {
+        early_result = queue.wait(100, 8, 20s, [&](std::uint64_t turn) { return take('E', turn); }, never, 2ms);
+    });
+    while (queue.queued() != 1) std::this_thread::sleep_for(1ms);
+    std::this_thread::sleep_for(20ms);   // E has tried and waits for a completion
+    std::thread late([&] {
+        bool first = true;
+        late_result = queue.wait(100, 8, 20s, [&](std::uint64_t turn) {
+            if (first) {
+                // L is in the middle of its try (it has not reached the caller's lock) when a slot frees.
+                first = false;
+                late_trying = true;
+                while (!gate.load()) std::this_thread::sleep_for(1ms);
+            }
+            return take('L', turn);
+        }, never, 2ms);
+    });
+    while (!late_trying.load()) std::this_thread::sleep_for(1ms);
+    free_slot();
+    gate = true;
+    early.join();
+    require(early_result == Result::admitted && stale_turns == 1, "the try that straddled the wake gave its turn back");
+    {
+        const std::lock_guard lock(capacity);
+        require(order == std::vector<char>{'E'} && slots == 0, "the freed slot went to the first waiter in order");
+    }
+    require(queue.queued() == 1, "the later waiter still waits");
+    free_slot();
+    late.join();
+    const std::lock_guard lock(capacity);
+    require(late_result == Result::admitted && order == (std::vector<char>{'E', 'L'}), "and is admitted by the next slot");
+}
+
+// R4 of the review: an exception out of cancelled() or attempt() leaves no waiter behind.
+void queue_exception_safety() {
+    using Try = AdmissionQueue::Try;
+    using Result = AdmissionQueue::Result;
+    using namespace std::chrono_literals;
+    AdmissionQueue queue;
+    const auto throws = [&](auto&& attempt, auto&& cancelled) {
+        try { (void)queue.wait(10, 4, 10s, attempt, cancelled, 2ms); } catch (const std::runtime_error&) { return true; }
+        return false;
+    };
+    require(throws([] { return Try::saturated; }, []() -> bool { throw std::runtime_error("client probe failed"); }),
+        "an exception of cancelled() propagates");
+    require(queue.queued() == 0, "and its waiter is gone");
+    require(throws([]() -> Try { throw std::runtime_error("placement failed"); }, [] { return false; }),
+        "an exception of attempt() propagates");
+    require(queue.queued() == 0, "and its waiter is gone");
+    // The queue still works: nothing was left marked as attempting.
+    require(queue.wait(10, 4, 1s, [] { return Try::placed; }, [] { return false; }) == Result::admitted,
+        "the queue admits after both exceptions");
+}
+
 void admission_queue() {
     using Try = AdmissionQueue::Try;
     using Result = AdmissionQueue::Result;
@@ -731,7 +1074,13 @@ int main() {
         slot_cap();
         kv_bucket_tie();
         speed_asymmetry();
+        estimator_recovery();
+        neutral_cohort_term();
+        control_requests();
         admission_queue();
+        queue_bounds_overtaking();
+        queue_turn_order();
+        queue_exception_safety();
         published_capacity();
         option_validation();
     } catch (const std::exception& e) {

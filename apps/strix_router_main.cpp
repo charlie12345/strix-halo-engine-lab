@@ -30,12 +30,25 @@ void usage() {
         "  --listen HOST:PORT        address to serve on (default 127.0.0.1:8090)\n"
         "  --pair                    route a model across exactly two running replicas\n"
         "  --print-effective-config  resolve the pair without connecting to its workers\n"
-        "  --no-work-aware           count requests instead of pricing prefill and decode work (default: work-aware;\n"
-        "                            --work-aware is accepted and is the default)\n"
-        "  --no-idle-peer-guard      let a busy replica keep a shared-prefix request while another is idle\n"
-        "  --no-slot-cap             forward past a worker's slots_total (no admission queue)\n"
+        "  --work-aware[=tokens]     place by outstanding token estimates (opt-in)\n"
+        "  --work-aware=priced       place by expected milliseconds: prefill and decode ledgers priced with live\n"
+        "                            time-to-first-token and per-event estimates from SSE streams (opt-in)\n"
+        "  --no-work-aware           count requests (default)\n"
+        "  --idle-peer-guard         an idle replica takes a shared-prefix request from a busy one (opt-in;\n"
+        "                            --no-idle-peer-guard = default)\n"
+        "  --guard-min-prefix-tokens N  matched prefix a busy replica keeps despite an idle peer (default 4096)\n"
+        "  --guard-cost-ratio X      ... while its priced cost is below X times the idle peer's (default 0.85)\n"
+        "  --slot-cap                never place more generations on a worker than its slots_total; the rest wait\n"
+        "                            in the admission queue (opt-in; --no-slot-cap = default)\n"
         "  --max-queued N            requests that may wait for a slot, 0 = none (default: 4 x healthy slots)\n"
         "  --queue-timeout-ms N      longest wait for a slot before 503 + Retry-After (default 30000)\n"
+        "  --queue-aging-tokens-per-ms X  queue order: prompt tokens minus X per waited ms (default 8); a short\n"
+        "                            prompt's head start is bounded by half the queue timeout\n"
+        "  --cohort-dilation X       priced policy: decode slowdown per request already decoding on a replica,\n"
+        "                            as measured for this deployment (default 0 = no cohort term)\n"
+        "  --estimator-warmup-samples N  samples discarded after a start, replacement or recovery (default 1)\n"
+        "  --estimator-stale-placements N  placements after which an unsampled estimate is retried, 0 = never\n"
+        "                            (default 32)\n"
         "  --kv-bytes-per-token N    KV reserved per estimated token; 0 = the value the workers publish in\n"
         "                            their status capacity, none when they publish none (default 0)\n"
         "  --poll-ms N               status poll period per replica set (default 250)\n"
@@ -50,14 +63,23 @@ void usage() {
         "  --placement replica      select the declared replica form explicitly\n"
         "  --profile exact|fast|turbo  tier of that admission (default: the model's presets.default)\n"
         "Placement: named session, then longest shared prompt prefix (unless that replica is more than one\n"
-        "request busier or another replica is idle), then least expected time from the live prefill and\n"
-        "per-token estimates. Router routes: GET /router/status, GET /health.\n";
+        "request busier), then least busy. The opt-in policies above change the last two steps.\n"
+        "Router routes: GET /router/status, GET /health.\n";
 }
 
 long long number(std::string_view name, std::string_view text, long long low, long long high) {
     long long value = 0;
     const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
     if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || value < low || value > high)
+        throw std::invalid_argument(std::string(name) + ": expected a number in [" + std::to_string(low) + ", "
+            + std::to_string(high) + "]");
+    return value;
+}
+
+double real(std::string_view name, std::string_view text, double low, double high) {
+    double value = 0.0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || !(value >= low && value <= high))
         throw std::invalid_argument(std::string(name) + ": expected a number in [" + std::to_string(low) + ", "
             + std::to_string(high) + "]");
     return value;
@@ -85,9 +107,14 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (arg == "--print-effective-config") { print = true; continue; }
-            if (arg == "--work-aware") { proxy_config.work_aware = true; continue; }
-            if (arg == "--no-work-aware") { proxy_config.work_aware = false; continue; }
+            using strix::serve::WorkPolicy;
+            if (arg == "--work-aware" || arg == "--work-aware=tokens") { proxy_config.work = WorkPolicy::tokens; continue; }
+            if (arg == "--work-aware=priced") { proxy_config.work = WorkPolicy::priced; continue; }
+            if (arg == "--no-work-aware") { proxy_config.work = WorkPolicy::count; continue; }
+            if (arg.starts_with("--work-aware=")) throw std::invalid_argument("--work-aware: expected tokens or priced");
+            if (arg == "--idle-peer-guard") { proxy_config.idle_peer_guard = true; continue; }
             if (arg == "--no-idle-peer-guard") { proxy_config.idle_peer_guard = false; continue; }
+            if (arg == "--slot-cap") { proxy_config.slot_cap = true; continue; }
             if (arg == "--no-slot-cap") { proxy_config.slot_cap = false; continue; }
             if (i + 1 >= argc) throw std::invalid_argument(std::string(arg) + ": missing value");
             const std::string_view value = argv[++i];
@@ -108,6 +135,15 @@ int main(int argc, char** argv) {
                 static_cast<std::uint64_t>(number(arg, value, 0, std::numeric_limits<long long>::max()));
             else if (arg == "--max-queued") proxy_config.max_queued = static_cast<std::size_t>(number(arg, value, 0, 1 << 24));
             else if (arg == "--queue-timeout-ms") proxy_config.queue_timeout_ms = static_cast<int>(number(arg, value, 0, 3600000));
+            else if (arg == "--queue-aging-tokens-per-ms") proxy_config.queue_aging_tokens_per_ms = real(arg, value, 0.0, 1e9);
+            else if (arg == "--cohort-dilation") proxy_config.cohort_dilation = real(arg, value, 0.0, 1e3);
+            else if (arg == "--guard-min-prefix-tokens") proxy_config.guard_min_prefix_tokens =
+                static_cast<std::uint64_t>(number(arg, value, 0, std::numeric_limits<long long>::max()));
+            else if (arg == "--guard-cost-ratio") proxy_config.guard_cost_ratio = real(arg, value, 1e-6, 1e6);
+            else if (arg == "--estimator-warmup-samples") proxy_config.estimator_warmup_samples =
+                static_cast<std::uint32_t>(number(arg, value, 0, 1 << 20));
+            else if (arg == "--estimator-stale-placements") proxy_config.estimator_stale_placements =
+                static_cast<std::uint32_t>(number(arg, value, 0, 1 << 20));
             else if (arg == "--affinity-entries") proxy_config.affinity_entries = static_cast<std::size_t>(number(arg, value, 1, 1 << 24));
             else if (arg == "--max-connections") server_config.max_connections = static_cast<unsigned>(number(arg, value, 1, 65535));
             else if (arg == "--status-target") proxy_config.status_target = std::string(value);

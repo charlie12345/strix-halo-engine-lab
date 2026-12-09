@@ -119,25 +119,113 @@ ReplicaRouterOptions router_options(const ReplicaProxyConfig& config) {
     ReplicaRouterOptions options;
     options.affinity_entries = config.affinity_entries;
     options.block_bytes = config.block_bytes;
-    options.work_aware = config.work_aware;
+    options.work = config.work;
     options.prefer_capacity = config.pair;
     options.idle_peer_guard = config.idle_peer_guard;
     options.slot_cap = config.slot_cap;
+    options.guard_min_prefix_tokens = config.guard_min_prefix_tokens;
+    options.guard_cost_ratio = config.guard_cost_ratio;
+    options.cohort_dilation = config.cohort_dilation;
+    options.estimator_warmup_samples = config.estimator_warmup_samples;
+    options.estimator_stale_placements = config.estimator_stale_placements;
     return options;
 }
 
-// Completed SSE events in a body delivered in arbitrary pieces: one per blank line.
-struct EventCounter {
-    std::uint64_t events = 0;
-    bool line_ended = false;
-    void feed(std::string_view data) noexcept {
-        for (const char c : data) {
-            if (c == '\r') continue;
-            if (c != '\n') { line_ended = false; continue; }
-            if (line_ended) ++events;
-            line_ended = !line_ended;
+// Requests that run a generation on the worker and so occupy one of its slots. Everything else the proxy forwards
+// (model list, capabilities, cache statistics, tokenize, session commands and deletes) is a control request.
+bool generation_route(const HttpRequest& request) {
+    if (request.method != "POST") return false;
+    const std::string_view path = request.path;
+    return path == "/v1/chat/completions" || path == "/v1/completions" || path == "/v1/responses" ||
+           path == "/v1/messages" || path == "/api/chat" || path == "/api/generate" ||
+           (path.starts_with("/v1/sessions/") && path.ends_with("/generate"));
+}
+
+// True for the payload of an unnamed SSE event that carries generated output: a chat or text completion chunk with
+// a non-empty `choices[].delta.content` / `reasoning_content` / `reasoning` / `tool_calls` or `choices[].text`.
+// The chunk a worker sends before prefill ends (role only, empty text, receipt only), the terminal chunk (finish
+// reason, usage) and `[DONE]` are not output.
+bool completion_chunk_has_output(std::string_view data) {
+    if (data.find("\"choices\"") == std::string_view::npos) return false;
+    Json chunk;
+    try { chunk = parse_json(data); } catch (const std::exception&) { return false; }
+    if (!chunk.is_object()) return false;
+    const Json* choices = chunk.find("choices");
+    if (!choices || !choices->is_array()) return false;
+    const auto text = [](const Json& object, const char* key) {
+        const Json* value = object.find(key);
+        return value && value->is_string() && !value->as_string().empty();
+    };
+    for (const auto& choice : choices->as_array()) {
+        if (!choice.is_object()) continue;
+        if (text(choice, "text")) return true;
+        const Json* delta = choice.find("delta");
+        if (!delta || !delta->is_object()) continue;
+        if (text(*delta, "content") || text(*delta, "reasoning_content") || text(*delta, "reasoning")) return true;
+        const Json* calls = delta->find("tool_calls");
+        if (calls && calls->is_array() && !calls->as_array().empty()) return true;
+    }
+    return false;
+}
+
+// Token events of an SSE body delivered in arbitrary pieces. A token event is an event that carries generated
+// output: an event named `*.delta` or `content_block_delta` (the Responses and Messages streams), or an unnamed
+// event whose data is a completion chunk with output (above). Not token events: comment frames (`: progress {...}`,
+// `: keepalive`), which a worker writes during prefill; the events it sends right after the headers
+// (`response.created`, `response.in_progress`, `message_start`, an empty first chunk); block and item framing;
+// `[DONE]`. A frame larger than kMaxFrameBytes is passed through like every other byte and not classified.
+class SseTokenEvents {
+public:
+    static constexpr std::size_t kMaxFrameBytes = std::size_t{1} << 20U;
+    // Feeds one piece of the body; returns the token events it completed.
+    std::uint64_t feed(std::string_view piece) {
+        std::uint64_t completed = 0;
+        for (const char c : piece) {
+            if (c != '\n') {
+                if (line_.size() < kMaxFrameBytes) line_ += c; else oversized_ = true;
+                continue;
+            }
+            if (!line_.empty() && line_.back() == '\r') line_.pop_back();
+            if (line_.empty()) completed += dispatch() ? 1U : 0U;
+            else field(line_);
+            line_.clear();
+        }
+        tokens_ += completed;
+        return completed;
+    }
+    [[nodiscard]] std::uint64_t tokens() const noexcept { return tokens_; }
+
+private:
+    void field(std::string_view line) {
+        if (line.front() == ':') return;   // comment
+        const auto colon = line.find(':');
+        const auto name = line.substr(0, colon);
+        auto value = colon == std::string_view::npos ? std::string_view{} : line.substr(colon + 1U);
+        if (value.starts_with(' ')) value.remove_prefix(1);
+        if (name == "event") event_.assign(value);
+        else if (name == "data") {
+            if (data_.size() + value.size() + 1U > kMaxFrameBytes) { oversized_ = true; return; }
+            if (has_data_) data_ += '\n';
+            data_ += value;
+            has_data_ = true;
         }
     }
+    // End of one frame. A frame without a data field (comments only, a bare event name) is not an event.
+    bool dispatch() {
+        const bool classified = has_data_ && !oversized_;
+        bool token = false;
+        if (classified && data_ != "[DONE]")
+            token = event_.empty() ? completion_chunk_has_output(data_)
+                                   : std::string_view(event_).ends_with(".delta") || event_ == "content_block_delta";
+        event_.clear();
+        data_.clear();
+        has_data_ = oversized_ = false;
+        return token;
+    }
+
+    std::string line_, event_, data_;
+    bool has_data_ = false, oversized_ = false;
+    std::uint64_t tokens_ = 0;
 };
 
 } // namespace
@@ -146,6 +234,10 @@ ReplicaProxy::ReplicaProxy(ReplicaProxyConfig config)
     : config_(std::move(config)), router_(config_.replicas.size(), router_options(config_)),
       states_(config_.replicas.size()), generations_(config_.replicas.size()), counters_(config_.replicas.size()),
       queue_(config_.queue_aging_tokens_per_ms) {}
+
+void ReplicaProxy::capacity_changed() {
+    queue_.wake();
+}
 
 ReplicaState ReplicaProxy::probe(std::size_t replica, const std::string& connect_host) const {
     HttpClientRequest request;
@@ -216,8 +308,9 @@ void ReplicaProxy::refresh() {
             next.ewma_ms_per_token = router_.ewma_ms_per_token(r);
             next.ewma_prefill_ms_per_ktok = router_.ewma_prefill_ms_per_ktok(r);
             states_[r] = std::move(next);
+            // Published and announced under one lock: no arrival places on the new state before the queue's turn.
+            capacity_changed();
         }
-        queue_.wake();
         return;
     }
 
@@ -246,7 +339,7 @@ void ReplicaProxy::refresh() {
         state.ewma_prefill_ms_per_ktok = router_.ewma_prefill_ms_per_ktok(r);
     }
     states_ = std::move(next);
-    queue_.wake();
+    capacity_changed();
 }
 
 std::uint64_t ReplicaProxy::kv_bytes_per_token() const {
@@ -299,13 +392,18 @@ Json ReplicaProxy::status() const {
     if (config_.pair) out.set("pair_decode", Json("replica"));
     if (!admitted_execution_.empty()) out.set("execution_identity", Json(admitted_execution_));
     out.set("retried_before_send", Json(retried_.load()));
-    if (config_.work_aware) out.set("work_aware", Json(true));
+    if (config_.work != WorkPolicy::count) out.set("work_aware", Json(true));
+    out.set("work_policy", Json(std::string(work_policy_name(config_.work))));
     if (const auto kv = kv_bytes_per_token()) {
         out.set("kv_bytes_per_token", Json(kv));
         out.set("kv_bytes_per_token_source", Json(config_.kv_bytes_per_token ? "config" : "worker"));
     }
     out.set("idle_peer_guard", Json(config_.idle_peer_guard));
     out.set("slot_cap", Json(config_.slot_cap));
+    out.set("cohort_dilation", Json(config_.cohort_dilation));
+    // Speeds are measured on SSE generation streams only (token events); other generations give no sample.
+    out.set("estimator_source", Json(config_.work == WorkPolicy::priced ? "sse-token-events" : "off"));
+    out.set("unmeasured_generations", Json(unmeasured_.load()));
     out.set("queued", Json(static_cast<std::uint64_t>(queue_.queued())));
     out.set("queued_total", Json(queued_total_.load()));
     out.set("queue_timeouts", Json(queue_timeouts_.load()));
@@ -332,10 +430,17 @@ void ReplicaProxy::handle(const HttpRequest& request, HttpResponseWriter& respon
     forward(request, response);
 }
 
-ReplicaProxy::Placed ReplicaProxy::place(const RouteRequest& route, std::uint64_t excluded) {
+ReplicaProxy::Placed ReplicaProxy::place(const RouteRequest& route, std::uint64_t excluded,
+    std::optional<std::uint64_t> turn) {
     // Selection also publishes affinity. Order both with refresh's health and affinity updates.
     const std::lock_guard lock(mutex_);
     Placed placed;
+    // Capacity changes are announced to the queue under this lock (capacity_changed()). A waiter whose turn was
+    // granted before the last change must not take what that change freed: the queue orders the new turn.
+    if (turn && !queue_.current(*turn)) {
+        placed.stale = true;
+        return placed;
+    }
     placed.replica = router_.place(route, states_, excluded);
     placed.reason = router_.last_reason();
     if (placed.replica != kNoReplica) {
@@ -348,9 +453,11 @@ ReplicaProxy::Placed ReplicaProxy::place(const RouteRequest& route, std::uint64_
 void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& response) {
     RouteKeyStorage storage;
     auto route = route_request_from_http(request.path, request.header("x-session-id"), request.body, storage);
-    const bool generates_tokens = request.method == "POST" && (request.path == "/v1/chat/completions" ||
-        request.path == "/v1/completions" || request.path == "/v1/responses" ||
-        (request.path.starts_with("/v1/sessions/") && request.path.ends_with("/generate")));
+    const bool generates_tokens = generation_route(request);
+    // Only a generation occupies a worker slot: control requests are outside the cap and the admission queue.
+    route.holds_slot = generates_tokens;
+    // The priced policy reads the SSE framing of generation streams to time token events; nothing else does.
+    const bool measured = generates_tokens && config_.work == WorkPolicy::priced;
     std::uint64_t kv_per_token = 0;
     std::size_t max_queued = config_.max_queued;
     {
@@ -372,18 +479,24 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
 #ifdef STRIX_REPLICA_PROXY_TEST_PAUSE
         STRIX_REPLICA_PROXY_TEST_PAUSE(before_placement);
 #endif
-        auto placed = place(route, excluded);
+        // A slot-holding request joins the queue behind the requests already waiting; it never takes a freed slot
+        // ahead of them. With nobody waiting it is placed directly.
+        const bool behind_waiters = config_.slot_cap && route.holds_slot && queue_.queued() != 0U;
+        Placed placed;
+        if (behind_waiters) placed.reason = RouteReason::saturated;
+        else placed = place(route, excluded);
         const char* refusal = nullptr;
         if (placed.replica == kNoReplica && placed.reason == RouteReason::saturated) {
             // Every worker is at its cap: wait for a completion instead of pushing past slots_total.
-            ++queued_total_;
             const auto waited = queue_.wait(route.prompt_tokens, max_queued,
-                std::chrono::milliseconds(std::max(config_.queue_timeout_ms, 0)), [&] {
-                    placed = place(route, excluded);
+                std::chrono::milliseconds(std::max(config_.queue_timeout_ms, 0)), [&](std::uint64_t turn) {
+                    placed = place(route, excluded, turn);
+                    if (placed.stale) return AdmissionQueue::Try::stale;
                     if (placed.replica != kNoReplica) return AdmissionQueue::Try::placed;
                     return placed.reason == RouteReason::saturated ? AdmissionQueue::Try::saturated
                                                                  : AdmissionQueue::Try::unplaceable;
                 }, [&] { return response.client_gone(); });
+            if (waited != AdmissionQueue::Result::full) ++queued_total_;   // it entered the queue
             if (waited == AdmissionQueue::Result::cancelled) return;
             if (waited == AdmissionQueue::Result::full) { ++queue_rejected_; refusal = "every replica slot is busy and the admission queue is full"; }
             if (waited == AdmissionQueue::Result::timeout) { ++queue_timeouts_; refusal = "every replica slot stayed busy for the admission timeout"; }
@@ -399,8 +512,7 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
         const RouteReason reason = placed.reason;
         const std::string& expect_worker = placed.expect_worker;
         struct Placement {
-            ReplicaRouter& router;
-            AdmissionQueue& queue;
+            ReplicaProxy& proxy;
             std::size_t replica;
             const RouteRequest& request;
             ReplicaRouter::Completion completion{};
@@ -408,11 +520,14 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
             void release() noexcept {
                 if (!active) return;
                 active = false;
-                router.finished(replica, request, completion);
-                queue.wake();
+                // The slot is returned and the queue told under the lock that orders placements, so no arrival
+                // can place between the two and take the slot ahead of a waiter.
+                const std::lock_guard lock(proxy.mutex_);
+                proxy.router_.finished(replica, request, completion);
+                if (request.holds_slot) proxy.capacity_changed();
             }
             ~Placement() { release(); }
-        } placement{router_, queue_, replica, route};
+        } placement{*this, replica, route};
         HttpClientRequest out;
         out.host = config_.replicas[replica].host;
         out.port = config_.replicas[replica].port;
@@ -437,7 +552,7 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
         int status = 0;
         std::string content_type, buffered;
         std::vector<std::pair<std::string, std::string>> headers;
-        // Phase clock of this attempt: dispatch, first streamed bytes (the prompt left prefill), last bytes.
+        // Phase clock of this attempt: dispatch, first token event (the prompt left prefill), last token event.
         using Clock = std::chrono::steady_clock;
         const auto elapsed_ms = [](Clock::time_point from, Clock::time_point to) {
             return std::chrono::duration<double, std::milli>(to - from).count();
@@ -445,8 +560,7 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
         const auto dispatched = Clock::now();
         Clock::time_point first_output{}, last_output{};
         bool event_stream = false;
-        EventCounter events;
-        std::uint64_t pieces = 0;
+        SseTokenEvents events;
         HttpClientSink sink;
         sink.cancelled = [&] { return response.client_gone(); };
         sink.on_head = [&](const HttpClientHead& head) {
@@ -487,27 +601,29 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
         sink.on_data = [&](std::string_view data) {
             if (refused || unverified) return true;
             if (!streaming) { buffered.append(data); return true; }
-            if (!data.empty() && status >= 200 && status < 300) {
+            // Bytes alone say nothing about the phase: a worker writes its first event and progress comments while
+            // it still prefills. Only a token event moves the request from the prefill ledger to decode.
+            if (measured && event_stream && status >= 200 && status < 300 && events.feed(data) != 0U) {
                 last_output = Clock::now();
                 if (!placement.completion.first_token_seen) {
-                    // First streamed bytes: the request moves from the prefill ledger to decode.
                     first_output = last_output;
                     placement.completion.first_token_seen = true;
-                    router_.first_token(replica, route, generates_tokens ? elapsed_ms(dispatched, first_output) : 0.0);
+                    router_.first_token(replica, route, elapsed_ms(dispatched, first_output));
                 }
-                ++pieces;
-                if (event_stream) events.feed(data);
             }
             if (!response.write(data)) { client_lost = true; return false; }
             return true;
         };
         const auto result = http_exchange(out, sink);
-        // A complete generation stream gives one per-token sample: SSE events when the worker streams them (one
-        // event per output step, counted without reading it), delivered pieces otherwise.
-        if (result.ok && !client_lost && generates_tokens && placement.completion.first_token_seen) {
-            placement.completion.tokens = event_stream ? events.events : pieces;
+        // A complete SSE generation stream gives one per-event sample: first to last token event over the events
+        // in between. A body that is not an SSE stream has no token boundaries and gives none.
+        if (result.ok && !client_lost && placement.completion.first_token_seen) {
+            placement.completion.tokens = events.tokens();
             placement.completion.decode_ms = elapsed_ms(first_output, last_output);
         }
+        if (measured && result.ok && !refused && !unverified && status >= 200 && status < 300 &&
+            !placement.completion.first_token_seen)
+            ++unmeasured_;
         placement.release();
 
         if (refused || unverified) {

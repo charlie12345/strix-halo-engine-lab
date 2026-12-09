@@ -67,31 +67,37 @@ std::string_view route_reason_name(RouteReason reason) noexcept {
     }
 }
 
+std::string_view work_policy_name(WorkPolicy policy) noexcept {
+    return policy == WorkPolicy::priced ? "priced" : policy == WorkPolicy::tokens ? "tokens" : "count";
+}
+
 ReplicaRouter::ReplicaRouter(std::size_t replicas, std::size_t affinity_entries, std::size_t block_bytes,
     bool work_aware, bool prefer_capacity)
     : ReplicaRouter(replicas, [&] {
           ReplicaRouterOptions options;
           options.affinity_entries = affinity_entries;
           options.block_bytes = block_bytes;
-          options.work_aware = work_aware;
+          options.work = work_aware ? WorkPolicy::tokens : WorkPolicy::count;
           options.prefer_capacity = prefer_capacity;
           options.idle_peer_guard = false;
           options.slot_cap = false;
           return options;
-      }()) {
-    priced_ = false;
-}
+      }()) {}
 
 ReplicaRouter::ReplicaRouter(std::size_t replicas, const ReplicaRouterOptions& options)
-    : options_(options), priced_(options.work_aware), inflight_(replicas, 0),
-      inflight_tokens_(options.work_aware ? replicas : 0U, 0), reserved_kv_bytes_(replicas, 0),
-      ewma_decode_(replicas, 0.0), ewma_prefill_(replicas, 0.0),
+    : options_(options), priced_(options.work == WorkPolicy::priced), inflight_(replicas, 0),
+      inflight_tokens_(options.work != WorkPolicy::count ? replicas : 0U, 0), reserved_kv_bytes_(replicas, 0),
+      ewma_decode_(replicas), ewma_prefill_(replicas),
       sessions_(options.affinity_entries), chains_(options.affinity_entries) {
     if (replicas == 0 || replicas > kMaxReplicas) throw std::invalid_argument("replica router: 1..64 replicas");
     if (options.affinity_entries == 0) throw std::invalid_argument("replica router: affinity_entries must be positive");
     if (options.block_bytes == 0) throw std::invalid_argument("replica router: block_bytes must be positive");
+    if (options.work != WorkPolicy::count && options.work != WorkPolicy::tokens && options.work != WorkPolicy::priced)
+        throw std::invalid_argument("replica router: unknown work policy");
     if (!(options.ewma_alpha > 0.0 && options.ewma_alpha <= 1.0) || !(options.speed_tie >= 0.0) ||
-        !(options.cohort_dilation >= 0.0) || !(options.guard_cost_ratio > 0.0) || options.default_generation_tokens == 0)
+        !std::isfinite(options.speed_tie) || !(options.cohort_dilation >= 0.0) || !std::isfinite(options.cohort_dilation) ||
+        !(options.guard_cost_ratio > 0.0) || !std::isfinite(options.guard_cost_ratio) ||
+        options.default_generation_tokens == 0)
         throw std::invalid_argument("replica router: invalid policy constants");
 }
 
@@ -124,11 +130,13 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
         return untracked > ~std::uint64_t{0} - own ? ~std::uint64_t{0} : own + untracked;
     };
     const auto candidate = [&](std::size_t r) { return states[r].healthy && !((excluded >> r) & 1U); };
+    // A request that holds no slot (a control request) is outside the cap, the KV credit and every ledger.
+    const bool holds = request.holds_slot;
     const auto slot_free = [&](std::size_t r) {
-        return !options_.slot_cap || load(r) < states[r].capacity.slots_total;
+        return !options_.slot_cap || !holds || load(r) < states[r].capacity.slots_total;
     };
     const auto kv_fits = [&](std::size_t r, bool without_own_reservations) {
-        if (request.kv_bytes_required == 0U) return true;
+        if (request.kv_bytes_required == 0U || !holds) return true;
         const auto free = states[r].capacity.kv_bytes_free.value_or(0U);
         const auto held = without_own_reservations ? 0U : std::min(free, reserved_kv_bytes_[r]);
         return request.kv_bytes_required <= free - held;
@@ -136,7 +144,7 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
     const auto usable = [&](std::size_t r) { return candidate(r) && slot_free(r) && kv_fits(r, false); };
     // Healthy, and only work already admitted stands in the way: a completion can make it usable.
     const auto waits_for_capacity = [&](std::size_t r) {
-        return options_.slot_cap && candidate(r) && !usable(r) && kv_fits(r, true);
+        return options_.slot_cap && holds && candidate(r) && !usable(r) && kv_fits(r, true);
     };
     const auto refused = [&](bool saturated) {
         last_reason_ = saturated ? RouteReason::saturated : RouteReason::none;
@@ -151,24 +159,32 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
         return static_cast<double>(inflight_tokens_[r]) + static_cast<double>(untracked) * static_cast<double>(incoming);
     };
 
-    // Millisecond objective of the work-aware policy. Unknown speeds take the mean of the known ones (so an unmeasured
-    // replica is neither favoured nor avoided); with none known both phases weigh one unit per token, which is the
-    // token-sum rule. Speeds within speed_tie of the fastest count as the fastest, so two like nodes tie exactly and
-    // the tie-break (KV bucket, round robin) decides instead of estimator noise.
+    // Millisecond objective of the priced policy. An estimate that has gone without a sample while its replica was
+    // passed over moves toward the fastest known one (confidence()), so a single bad sample cannot keep a replica
+    // out of rotation. Unknown speeds take the mean of the known ones (so an unmeasured replica is neither favoured
+    // nor avoided); with none known both phases weigh one unit per token, which is the token-sum rule. Speeds within
+    // speed_tie of the fastest count as the fastest, so two like nodes tie exactly and the tie-break (requests in
+    // flight, KV bucket, round robin) decides instead of estimator noise.
     const double prompt = static_cast<double>(prefill_work(request));
     const double output = static_cast<double>(generation_work(request, options_.default_generation_tokens));
     std::array<double, kMaxReplicas> prefill_cost{}, decode_cost{};
     if (priced_) {
-        const auto resolve = [&](std::array<double, kMaxReplicas>& cost, const std::vector<double>& own,
+        const auto resolve = [&](std::array<double, kMaxReplicas>& cost, const std::vector<Estimate>& own,
                                  double ReplicaState::* supplied, double prior) {
-            double sum = 0.0, fastest = 0.0;
+            double fastest = 0.0;
+            for (std::size_t r = 0; r < n; ++r) {
+                cost[r] = own[r].value > 0.0 ? own[r].value : states[r].*supplied > 0.0 ? states[r].*supplied : 0.0;
+                if (candidate(r) && cost[r] > 0.0) fastest = fastest > 0.0 ? std::min(fastest, cost[r]) : cost[r];
+            }
+            double sum = 0.0;
             std::size_t known = 0;
             for (std::size_t r = 0; r < n; ++r) {
-                cost[r] = own[r] > 0.0 ? own[r] : states[r].*supplied > 0.0 ? states[r].*supplied : 0.0;
-                if (!candidate(r) || !(cost[r] > 0.0)) continue;
+                if (!(cost[r] > 0.0)) continue;
+                if (fastest > 0.0 && cost[r] > fastest && own[r].value > 0.0)
+                    cost[r] = fastest + confidence(own[r]) * (cost[r] - fastest);
+                if (!candidate(r)) continue;
                 sum += cost[r];
                 ++known;
-                fastest = fastest > 0.0 ? std::min(fastest, cost[r]) : cost[r];
             }
             const double neutral = known ? sum / static_cast<double>(known) : prior;
             if (!known) fastest = prior;
@@ -219,6 +235,18 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
             const double j = cost(r, 0.0);
             if (!tied || j < lowest) { lowest = j; tied = 1ULL << r; }
             else if (j == lowest) tied |= 1ULL << r;
+        }
+        if (tied & (tied - 1U)) {
+            // Equal cost: the replica with fewer requests in flight. With cohort_dilation = 0 this is what keeps
+            // decoding requests spread without a price for the cohort.
+            std::uint64_t fewest = ~std::uint64_t{0}, kept = 0;
+            for (std::size_t r = 0; r < n; ++r) {
+                if (!((tied >> r) & 1U)) continue;
+                const auto slots = load(r);
+                if (slots < fewest) { fewest = slots; kept = 1ULL << r; }
+                else if (slots == fewest) kept |= 1ULL << r;
+            }
+            tied = kept;
         }
         if (options_.prefer_capacity && (tied & (tied - 1U))) {
             // 5 % buckets of free KV against the largest published total (or free amount) of the tied replicas: a
@@ -343,9 +371,18 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
         if (priced_) cursor_ = (chosen + 1U) % n;
     }
 
-    ++inflight_[chosen];
-    reserved_kv_bytes_[chosen] += request.kv_bytes_required;
-    if (work_aware) inflight_tokens_[chosen] += priced_ ? prefill_work(request) : incoming;
+    if (holds) {
+        ++inflight_[chosen];
+        reserved_kv_bytes_[chosen] += request.kv_bytes_required;
+        if (work_aware) inflight_tokens_[chosen] += priced_ ? prefill_work(request) : incoming;
+        // The estimates of an idle replica that this placement passed over grow one step older.
+        if (priced_ && options_.estimator_stale_placements != 0U)
+            for (std::size_t r = 0; r < n; ++r) {
+                if (r == chosen || !candidate(r) || inflight_[r] != 0U) continue;
+                for (auto* estimate : {&ewma_decode_[r], &ewma_prefill_[r]})
+                    if (estimate->passed_over < options_.estimator_stale_placements) ++estimate->passed_over;
+            }
+    }
     if (session) *session = Session{session_key, static_cast<std::uint32_t>(chosen + 1U)};
     for_each_block(request.prompt_bytes, [&](std::uint64_t key) {
         Chain& c = chains_[key % chains_.size()];
@@ -357,14 +394,24 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
     return chosen;
 }
 
-void ReplicaRouter::sample(double& estimate, double value) const noexcept {
+double ReplicaRouter::confidence(const Estimate& estimate) const noexcept {
+    if (options_.estimator_stale_placements == 0U) return 1.0;
+    return 1.0 - std::min(1.0, static_cast<double>(estimate.passed_over) /
+                                   static_cast<double>(options_.estimator_stale_placements));
+}
+
+void ReplicaRouter::sample(Estimate& estimate, double value) const noexcept {
     if (!std::isfinite(value) || !(value > 0.0)) return;
-    estimate = estimate > 0.0 ? estimate + options_.ewma_alpha * (value - estimate) : value;
+    if (estimate.offered < options_.estimator_warmup_samples) { ++estimate.offered; return; }
+    // An aged estimate weighs less against its next sample by the fraction it aged: a fully stale one is replaced.
+    const double alpha = std::max(options_.ewma_alpha, 1.0 - confidence(estimate));
+    estimate.value = estimate.value > 0.0 ? estimate.value + alpha * (value - estimate.value) : value;
+    estimate.passed_over = 0;
 }
 
 void ReplicaRouter::first_token(std::size_t replica, const RouteRequest& request, double ttft_ms) noexcept {
     const std::lock_guard lock(mutex_);
-    if (replica >= inflight_.size() || inflight_[replica] == 0) return;
+    if (!request.holds_slot || replica >= inflight_.size() || inflight_[replica] == 0) return;
     const auto prompt = prefill_work(request);
     if (priced_) {
         auto& tokens = inflight_tokens_[replica];
@@ -379,7 +426,7 @@ void ReplicaRouter::finished(std::size_t replica, const RouteRequest& request) n
 
 void ReplicaRouter::finished(std::size_t replica, const RouteRequest& request, const Completion& completion) noexcept {
     const std::lock_guard lock(mutex_);
-    if (replica >= inflight_.size() || inflight_[replica] == 0) return;
+    if (!request.holds_slot || replica >= inflight_.size() || inflight_[replica] == 0) return;
     --inflight_[replica];
     auto& kv = reserved_kv_bytes_[replica];
     kv -= std::min(kv, request.kv_bytes_required);
@@ -399,7 +446,7 @@ void ReplicaRouter::forget(std::size_t replica) noexcept {
         c.mask &= ~(1ULL << replica);
         if (!c.mask) c = Chain{};
     }
-    ewma_decode_[replica] = ewma_prefill_[replica] = 0.0;
+    ewma_decode_[replica] = ewma_prefill_[replica] = Estimate{};   // unmeasured, and warming up again
 }
 
 std::uint64_t ReplicaRouter::prefill_tokens_inflight(std::size_t replica) const noexcept {
@@ -409,12 +456,12 @@ std::uint64_t ReplicaRouter::prefill_tokens_inflight(std::size_t replica) const 
 
 double ReplicaRouter::ewma_ms_per_token(std::size_t replica) const noexcept {
     const std::lock_guard lock(mutex_);
-    return replica < ewma_decode_.size() ? ewma_decode_[replica] : 0.0;
+    return replica < ewma_decode_.size() ? ewma_decode_[replica].value : 0.0;
 }
 
 double ReplicaRouter::ewma_prefill_ms_per_ktok(std::size_t replica) const noexcept {
     const std::lock_guard lock(mutex_);
-    return replica < ewma_prefill_.size() ? ewma_prefill_[replica] : 0.0;
+    return replica < ewma_prefill_.size() ? ewma_prefill_[replica].value : 0.0;
 }
 
 std::uint64_t ReplicaRouter::inflight(std::size_t replica) const noexcept {

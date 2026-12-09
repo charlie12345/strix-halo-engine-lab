@@ -108,6 +108,8 @@ struct ModelContract {
     std::uint64_t bytes_bf16 = 2;
     std::uint64_t bytes_fp32 = 4;
     RecurrentStateType recurrent_state = RecurrentStateType::f32;  // GDN matrix storage; qwen38_flash_next() takes the policy
+    // Rounding cadence of a 16-bit GDN state across a known window (STRIX_RECURRENT_STATE_ACCUM; row = incumbent).
+    RecurrentStateCadence recurrent_state_cadence = RecurrentStateCadence::row;
     AttentionKvStorage attention_kv_storage = AttentionKvStorage::bf16;
 
     [[nodiscard]] static ModelContract qwen38_flash_next();

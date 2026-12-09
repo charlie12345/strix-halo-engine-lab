@@ -41,6 +41,7 @@ namespace strix::ops::recur::window {
 
 namespace rstate = ::strix::attn_core::rstate;
 using ::strix::GdnRecurrentStorage;
+using ::strix::RecurrentStateCadence;
 using ::strix::RecurrentStateType;
 
 inline constexpr std::uint32_t kWindowThreads = kStepThreads;  // prepare / norm block: one 128-channel head
@@ -317,10 +318,23 @@ __device__ __forceinline__ void round_state(float (&retained)[4][Columns]) {
                 retained[part][column] = rstate::round_in_register<S>(retained[part][column]);
     }
 }
+// Cadence (strix/recurrent_state_type.hpp): row narrows after every row (above); window keeps the rows of a window in
+// FP32 registers and narrows only where the state is stored, so the per-row narrowing is compiled out.
+template <RecurrentStateType S, RecurrentStateCadence C, std::uint32_t Columns>
+__device__ __forceinline__ void round_row(float (&retained)[4][Columns]) {
+    if constexpr (C == RecurrentStateCadence::row) round_state<S, Columns>(retained);
+}
+// Window cadence, after the pending rows were stored: the registers continue from the stored (narrowed) elements, the
+// same values a later load of that state widens. Compiled out for the row cadence (its registers already hold them).
+template <RecurrentStateType S, RecurrentStateCadence C, std::uint32_t Columns>
+__device__ __forceinline__ void round_stored(float (&retained)[4][Columns]) {
+    if constexpr (C == RecurrentStateCadence::window) round_state<S, Columns>(retained);
+}
 // Read the tile once, apply the pending rows and write it once (if any), then run the window rows in registers. Row
 // inputs are loaded ahead of their step. WholeHead: the block's waves own consecutive tiles of one head.
 template <class B, unsigned Rows, GdnRecurrentStorage Storage, std::uint32_t Columns = kWindowColumns, bool Scatter = false,
-    bool WholeHead = false, RecurrentStateType S = RecurrentStateType::f32, bool Lookahead = false>
+    bool WholeHead = false, RecurrentStateType S = RecurrentStateType::f32, bool Lookahead = false,
+    RecurrentStateCadence C = RecurrentStateCadence::row>
 __device__ __forceinline__ void recurrence(const RowSet<Rows ? Rows : 1U>& rows, float* state_raw,
     const SavedRows& saved, const typename B::Control* control, std::uint32_t key_heads, std::uint32_t head_dim) {
     constexpr std::uint32_t max_rows = B::max_rows;
@@ -392,7 +406,7 @@ __device__ __forceinline__ void recurrence(const RowSet<Rows ? Rows : 1U>& rows,
             const auto in = next;
             if (row + 1U < pending) next = pending_inputs(slot, row + 1U);
             step<false, Columns, Scatter>(retained, in, nullptr);
-            round_state<S, Columns>(retained);
+            round_row<S, C, Columns>(retained);
         }
         if constexpr (packed) {
 #pragma unroll
@@ -407,6 +421,7 @@ __device__ __forceinline__ void recurrence(const RowSet<Rows ? Rows : 1U>& rows,
                 state[state_index<Storage>(value_head, part * 32U + lane, value_base + column, head_dim)] =
                     rstate::Codec<S>::store(retained[part][column]);
         }
+        if constexpr (Rows != 0U) round_stored<S, C, Columns>(retained);
     }
     if constexpr (Rows != 0U) {
         if constexpr (Scatter) {
@@ -415,7 +430,7 @@ __device__ __forceinline__ void recurrence(const RowSet<Rows ? Rows : 1U>& rows,
 #pragma unroll 1
             for (unsigned row = 0; row < Rows; ++row) {
                 step<true, Columns, true>(retained, window_inputs(row), rows.core[row] + value_offset);
-                round_state<S, Columns>(retained);
+                round_row<S, C, Columns>(retained);
             }
         } else {
 #pragma unroll
@@ -424,7 +439,7 @@ __device__ __forceinline__ void recurrence(const RowSet<Rows ? Rows : 1U>& rows,
                 if (row + 1U < Rows) window[row + 1U] = window_inputs(row + 1U);
             }
             step<true, Columns, Scatter>(retained, window[row], rows.core[row] + value_offset);
-            round_state<S, Columns>(retained);
+            round_row<S, C, Columns>(retained);
         }
         }
     }
@@ -613,13 +628,14 @@ void recurrent_replay_kernel(ReplaySegments<B> segments, std::uint32_t key_heads
 // the launch boundary before norm_kernel's 128-leaf gated RMS norm of each row. Lanes >= head_dim feed zeros to the
 // tree, write only unused LDS entries and join every barrier. epilogue(result, row, index) runs after each stored output.
 inline constexpr std::uint32_t kTailThreads = 512;
-template <class B, unsigned Rows, GdnRecurrentStorage Storage, RecurrentStateType S, bool Lookahead = false, class Epilogue>
+template <class B, unsigned Rows, GdnRecurrentStorage Storage, RecurrentStateType S, bool Lookahead = false,
+    RecurrentStateCadence C = RecurrentStateCadence::row, class Epilogue>
 __device__ __forceinline__ void recurrent_norm_rows(const RowSet<Rows>& rows, float* state, const SavedRows& saved,
     const typename B::Control* control, std::uint32_t key_heads, const void* norm_weights,
     typename B::Load::Kind norm_kind, float epsilon, Epilogue epilogue) {
     constexpr std::uint32_t head_dim = 128U;
     static_assert(kTailThreads == 32U * (head_dim / kWindowColumns), "one 32-lane wave per 8-column tile of the head");
-    recurrence<B, Rows, Storage, kWindowColumns, false, true, S, Lookahead>(rows, state, saved, control, key_heads, head_dim);
+    recurrence<B, Rows, Storage, kWindowColumns, false, true, S, Lookahead, C>(rows, state, saved, control, key_heads, head_dim);
     __syncthreads();
     __shared__ float scratch[kTailThreads];
     const auto lane = static_cast<std::uint32_t>(threadIdx.x);

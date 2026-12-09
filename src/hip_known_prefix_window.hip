@@ -1744,7 +1744,8 @@ struct HipKnownPrefixWindow::Impl {
             throw std::logic_error("deferred GDN flush has not observed every GDN layer");
         {
             const HipLaunchScope active(scope);
-            for(const auto& row:gdn_commit_rows) gdn_row_span_commit_launch(row,gdn_row_span_config);
+            // One launch per layer, or the multi-layer persistent commit (STRIX_GDN_COMMIT_SPANS=1), same state bytes.
+            gdn_row_span_commit_layers_launch({gdn_commit_rows.data(),gdn_commit_rows.size()},gdn_row_span_config);
         }
         hip_check(hipStreamSynchronize(scope.stream),"complete deferred GDN commit");
         gdn_control()->pending_rows=0; gdn_deferred->pending=false;

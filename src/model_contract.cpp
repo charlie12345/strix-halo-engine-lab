@@ -11,6 +11,7 @@ namespace strix {
 ModelContract ModelContract::qwen38_flash_next() {
     ModelContract model;
     model.recurrent_state = recurrent_state_policy().type;  // STRIX_RECURRENT_STATE: the one resolver, read at plan time
+    model.recurrent_state_cadence = recurrent_state_policy().cadence;  // STRIX_RECURRENT_STATE_ACCUM, same resolver
     return model;
 }
 

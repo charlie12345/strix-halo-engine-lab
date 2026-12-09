@@ -1188,7 +1188,7 @@ static strix::decode_cli::CacheFamilyIdentity resolved_cache_family(
     cache_family.kv_precision=std::to_string(static_cast<unsigned>(options.attention_kv_storage));
     cache_family.recurrent_precision=std::to_string(static_cast<unsigned>(options.gdn_recurrent_storage));
     if(model.recurrent_state!=strix::RecurrentStateType::f32)
-        cache_family.recurrent_precision += std::string(":") + strix::recurrent_state_contract(model.recurrent_state);
+        cache_family.recurrent_precision += std::string(":") + strix::recurrent_state_contract(model.recurrent_state,model.recurrent_state_cadence);
     const auto profiles=numerical_profile_pair(options);
     cache_family.prefill_profile=numerical_profile_name(profiles.prefill);
     cache_family.decode_profile=numerical_profile_name(profiles.decode);

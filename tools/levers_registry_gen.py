@@ -59,6 +59,14 @@ SITE_TIERS = {
     "STRIX_COHORT_EXACT_WEIGHT_REUSE": "exact",
     # docs/getting-started/engine-reference.md: GDN window columns retain identical outputs and state.
     "STRIX_GDN_ROW_SPAN_COLUMNS": "exact",
+    # tests/recur_gdn_commit_span_tests.cpp: every unit runs once and each head's update is the per-layer commit's;
+    # device comparison: STRIX_GDN_COMMIT_SPANS_CHECK.
+    "STRIX_GDN_COMMIT_SPANS": "exact",
+    "STRIX_GDN_COMMIT_SPANS_LAYERS": "exact",
+    "STRIX_GDN_COMMIT_SPANS_GROUPS": "exact",
+    # tests/recur_gdn_out_prologue_tests.cpp: the 4-lane norm is the serial halving tree; device comparison:
+    # STRIX_QPF2K_GDN_OUT_PROLOGUE_CHECK.
+    "STRIX_QPF2K_GDN_OUT_PROLOGUE": "exact",
     # docs/decisions/decision-register.md X-007: bit-exact split-K normalized rows.
     "STRIX_HC_ROWS_FUSED_NORM": "exact",
     # docs/optimizations.md#qwen-qsa: exact stages and batch scheduling.

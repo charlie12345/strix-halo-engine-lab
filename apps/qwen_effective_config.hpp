@@ -2775,7 +2775,7 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
         entry.reason = h32_requested ? "H32 expert image requested" : tap_requested ? "FP32 activation calibration requested"
                                                                                     : "gate v2 pending (--allow-pending runs it)";
     }
-    require_recurrent_state_tier(model.recurrent_state,proposed.options.product_profile.profile,
+    require_recurrent_state_tier(model.recurrent_state,model.recurrent_state_cadence,proposed.options.product_profile.profile,
         proposed.options.baseline || env_is(proposed.environment,"STRIX_BASELINE","1"));
     if (const auto* prune = proposed.options.product_profile.find("moe_route_prune");
         prune && prune->status == qwen::profile::Status::pending)

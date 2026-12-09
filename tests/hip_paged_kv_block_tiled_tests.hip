@@ -1,8 +1,9 @@
 // Device fixture of the block-tiled paged KV kernels (src/attn_core/paged_kv_block_tiled.hpp): append_kernel,
 // gather_kernel and seal_index_kernel against the host reference of the same header, for the three forms
 // (kv-bf16-block64-v1, kv-f16v-block64-v1, kv-int8-block64-v1), through interleaved (non-contiguous) page tables of two
-// slots at the Qwen4 sparse-attention shape. The device arena must equal the host arena byte for byte, the gathered
-// reader values bit for bit, and the status words must agree. No model, no timing.
+// slots at the Qwen4 sparse-attention shape, with rows from 1e-6 to 1e7 in amplitude (the range where the int8 scale
+// statement is compared). The device arena must equal the host arena byte for byte, the gathered reader values bit for
+// bit, and the status words must agree. No model, no timing.
 // Prints one PASS / FAIL line; exit 0 only on PASS (exit 77: no device (ctest skip); exit 2: runtime error).
 #include "attn_core/paged_kv_block_tiled.hpp"
 
@@ -79,8 +80,12 @@ void run(const char* form, std::uint32_t seed) {
         const auto sealable = pool.seal_pending(slot);
         for (std::uint32_t layer = 0; layer < geometry.layers; layer += 3U) {
             std::vector<std::uint16_t> k(rows * row_elements), v(rows * row_elements);
-            for (auto& x : k) x = strix::numeric::bf16_bits::float_to_bf16(normal(random));
-            for (auto& x : v) x = strix::numeric::bf16_bits::float_to_bf16(normal(random) * (step % 5U == 4U ? 1.0e-6F : 1.0F));
+            // Row amplitudes by step: 1, and the small (1e-6, 2e-5) and large (1e7) ends where the int8 FP32 scale
+            // (amax / 127) is far outside the binary16 range. K and V take different amplitudes in a step.
+            constexpr float kAmplitude[5] = {1.0F, 2.0e-5F, 1.0e7F, 1.0F, 1.0e-6F};
+            const float k_amplitude = kAmplitude[(step + 2U) % 5U], v_amplitude = kAmplitude[step % 5U];
+            for (auto& x : k) x = strix::numeric::bf16_bits::float_to_bf16(normal(random) * k_amplitude);
+            for (auto& x : v) x = strix::numeric::bf16_bits::float_to_bf16(normal(random) * v_amplitude);
             if (step == 9U && layer == 0U) v[3] = strix::numeric::bf16_bits::float_to_bf16(std::numeric_limits<float>::infinity());
             const bt::LayerView host_view{host_arena.data(), table.data(), layout, layer};
             const bt::LayerView device_view{device_arena.data, device_table.data, layout, layer};

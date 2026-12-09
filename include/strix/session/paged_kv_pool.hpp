@@ -7,12 +7,13 @@
 //   K      [16 pblk][kv_heads][head_dim / 16][4 tok][16]   block-tiled: the 4 tokens of a block are adjacent per
 //                                                          16-feature tile (element index: attn_core/paged_kv_block_tiled.hpp)
 //   V      [16 pblk][kv_heads][head_dim][4 tok]            transposed: the 4 tokens of a block are adjacent per feature
-//   scales [2 planes][kv_heads][64 tok] FP16               int8 form only, padded to the 1 KiB trailer quantum
+//   scales [2 planes][kv_heads][64 tok] FP32               int8 form only, padded to the 1 KiB trailer quantum
 //   index  [16 pblk][index_elements] BF16                  persistent pooled index key of each sealed 4-token block
 // Forms (LayoutKind, each a versioned identity):
 //   exact_bf16  kv-bf16-block64-v1   BF16 K, BF16 V. A permutation of the canonical BF16 rows: no bit changes.
 //   fast_f16v   kv-f16v-block64-v1   BF16 K, FP16 V (the BF16 value converted once at the store).
-//   turbo_int8  kv-int8-block64-v1   int8 K and V codes with one FP16 scale per (plane, kv head, token).
+//   turbo_int8  kv-int8-block64-v1   int8 K and V codes with one FP32 scale per (plane, kv head, token): the
+//                                    kv-int8-tok-v1 row statements (strix/attn/kv_int8_token.hpp) on the BF16 row.
 // The index trailer is BF16 in every form. The pool stores pooled keys; it does not form them: the pooled, normalised and
 // rotated key of a block comes from the shared block pool of the indexer, once, when the block seals. Positions past the
 // last sealed block (0 .. 3 tail tokens) have no trailer entry and are pooled by the scorer of the step.
@@ -53,6 +54,7 @@ inline constexpr std::uint32_t kTileTokens = 16U;                     // matrix 
 inline constexpr std::uint32_t kPageTiles = kPageTokens / kTileTokens;    // 4
 inline constexpr std::uint32_t kFeatureTile = 16U;                    // K features of one tile column group
 inline constexpr std::uint32_t kTrailerQuantum = 1024U;
+inline constexpr std::uint32_t kScaleBytes = 4U;                      // one FP32 scale per (plane, kv head, token)
 inline constexpr std::uint32_t kNoPage = 0xffffffffU;
 static_assert(kPageBlocks == 16U && kPageTiles == 4U);
 
@@ -109,8 +111,8 @@ struct Layout {
     const std::uint64_t elements = std::uint64_t{kPageTokens} * g.kv_heads * g.head_dim;
     const bool int8 = kind == LayoutKind::turbo_int8;
     const std::uint64_t element_bytes = int8 ? 1U : 2U;
-    const std::uint64_t scales = int8 ? std::uint64_t{2U} * g.kv_heads * kPageTokens * 2U : 0U;
-    const std::uint64_t scale_bytes = (scales + kTrailerQuantum - 1U) / kTrailerQuantum * kTrailerQuantum;
+    const auto quantum = [](std::uint64_t bytes) { return (bytes + kTrailerQuantum - 1U) / kTrailerQuantum * kTrailerQuantum; };
+    const std::uint64_t scale_bytes = quantum(int8 ? std::uint64_t{2U} * g.kv_heads * kPageTokens * kScaleBytes : 0U);
     const std::uint64_t index_bytes = std::uint64_t{kPageBlocks} * g.index_elements * 2U;
     const std::uint64_t layer_bytes = 2U * elements * element_bytes + scale_bytes + index_bytes;
     if (layer_bytes > 0xffffffffULL) throw std::invalid_argument("paged KV layout: layer image exceeds 4 GiB");

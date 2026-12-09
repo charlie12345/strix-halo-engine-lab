@@ -6,7 +6,7 @@
 // Addressing of one layer image, token t = 4 pblk + tok of the page, kv head h, feature f = 16 tile + d:
 //   K element  (((pblk * kv_heads + h) * (head_dim / 16) + tile) * 4 + tok) * 16 + d
 //   V element  ((pblk * kv_heads + h) * head_dim + f) * 4 + tok
-//   scale      (plane * kv_heads + h) * 64 + t            plane 0 = K, 1 = V (int8 form)
+//   scale      (plane * kv_heads + h) * 64 + t            plane 0 = K, 1 = V (int8 form; 4-byte FP32 elements)
 //   index      pblk * index_elements + e
 // K keeps the 4 tokens of a compression block adjacent for each 16-feature tile (one 128-byte BF16 read is a 4 x 16
 // operand tile); V keeps them adjacent per feature (one 8-byte BF16 read is the 4 values a block contributes to one
@@ -16,9 +16,11 @@
 //   exact_bf16  stores the bits. Readers widen them (shift): the values and every later statement are the incumbent's.
 //   fast_f16v   K as exact; V = binary16 round-to-nearest-even of the BF16 value (numeric::f16_bits), equal to the BF16
 //               value whenever it is a binary16 normal, changed below 2^-14 and above 65504.
-//   turbo_int8  the kv-int8-tok-v1 statements (strix/attn/kv_int8_token.hpp: magnitude, max_step, scale, code) with
-//               the scale rounded to binary16 before the codes are formed, so a reader's code * scale uses the stored
-//               scale. A row whose scale is not finite reports kv_int8_token::status_nonfinite.
+//   turbo_int8  the kv-int8-tok-v1 statements (strix/attn/kv_int8_token.hpp: magnitude, max_step, scale, code) on the
+//               BF16 row, with the FP32 scale stored as its 4 bytes: codes and scale equal encode_row_ref of the row, and
+//               a reader's code * scale uses that scale. Every finite row has a finite, non-zero scale (the largest BF16
+//               magnitude / 127 is a normal FP32 number, the smallest is a non-zero subnormal); a row holding a NaN or
+//               an infinity gets scale NaN and reports kv_int8_token::status_nonfinite.
 // A bit-changing form is a FAST / TURBO lever under its identity and needs its gate; nothing here enables one.
 //
 // Sealed index keys are copied as bits; forming them is the indexer block pool's statement, not this file's.
@@ -91,6 +93,22 @@ STRIX_PKBT_HD inline void store16(std::uint8_t* p, std::uint16_t bits) noexcept 
     p[0] = static_cast<std::uint8_t>(bits & 0xffU);
     p[1] = static_cast<std::uint8_t>(bits >> 8U);
 }
+[[nodiscard]] STRIX_PKBT_HD inline std::uint32_t load32(const std::uint8_t* p) noexcept {
+    return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8U) |
+           (static_cast<std::uint32_t>(p[2]) << 16U) | (static_cast<std::uint32_t>(p[3]) << 24U);
+}
+STRIX_PKBT_HD inline void store32(std::uint8_t* p, std::uint32_t bits) noexcept {
+    p[0] = static_cast<std::uint8_t>(bits & 0xffU);
+    p[1] = static_cast<std::uint8_t>((bits >> 8U) & 0xffU);
+    p[2] = static_cast<std::uint8_t>((bits >> 16U) & 0xffU);
+    p[3] = static_cast<std::uint8_t>(bits >> 24U);
+}
+// FP32 scale of (plane, kv head, token) of the int8 form, as stored.
+[[nodiscard]] STRIX_PKBT_HD inline float load_scale(const std::uint8_t* layer_page, const Layout& l, std::uint32_t plane,
+    std::uint32_t kv_head, std::uint32_t token) noexcept {
+    return __builtin_bit_cast(float,
+        load32(layer_page + l.scale_offset + pkv::kScaleBytes * scale_element(l.geometry, plane, kv_head, token)));
+}
 [[nodiscard]] STRIX_PKBT_HD inline float widen(std::uint16_t bf16) noexcept {
     return numeric::bf16_bits::bf16_to_float(bf16);
 }
@@ -113,9 +131,9 @@ STRIX_PKBT_HD inline unsigned store_head_row(std::uint8_t* layer_page, const Lay
                 const float x = detail::widen(source[f]);
                 amax = q8::max_step(amax, q8::magnitude(x, x));
             }
-            const std::uint16_t scale_bits = numeric::f16_bits::f32_to_f16_bits(q8::scale(amax));
-            const float s = numeric::f16_bits::f16_bits_to_f32(scale_bits);
-            detail::store16(layer_page + l.scale_offset + 2U * scale_element(g, plane, kv_head, token), scale_bits);
+            const float s = q8::scale(amax);
+            detail::store32(layer_page + l.scale_offset + pkv::kScaleBytes * scale_element(g, plane, kv_head, token),
+                __builtin_bit_cast(std::uint32_t, s));
             for (std::uint32_t f = 0; f < g.head_dim; ++f) {
                 const auto code = static_cast<std::int8_t>(q8::code(detail::widen(source[f]), s));
                 if (plane == kPlaneK) kp[k_element(g, token, kv_head, f)] = static_cast<std::uint8_t>(code);
@@ -142,8 +160,7 @@ template <LayoutKind Kind>
     const Geometry& g = l.geometry;
     const std::uint8_t* kp = layer_page + l.k_offset;
     if constexpr (Kind == LayoutKind::turbo_int8) {
-        const float s = numeric::f16_bits::f16_bits_to_f32(
-            detail::load16(layer_page + l.scale_offset + 2U * scale_element(g, kPlaneK, kv_head, token)));
+        const float s = detail::load_scale(layer_page, l, kPlaneK, kv_head, token);
         return attn::kv_int8_token::decode(static_cast<std::int8_t>(kp[k_element(g, token, kv_head, feature)]), s);
     } else {
         return detail::widen(detail::load16(kp + 2U * k_element(g, token, kv_head, feature)));
@@ -155,8 +172,7 @@ template <LayoutKind Kind>
     const Geometry& g = l.geometry;
     const std::uint8_t* vp = layer_page + l.v_offset;
     if constexpr (Kind == LayoutKind::turbo_int8) {
-        const float s = numeric::f16_bits::f16_bits_to_f32(
-            detail::load16(layer_page + l.scale_offset + 2U * scale_element(g, kPlaneV, kv_head, token)));
+        const float s = detail::load_scale(layer_page, l, kPlaneV, kv_head, token);
         return attn::kv_int8_token::decode(static_cast<std::int8_t>(vp[v_element(g, token, kv_head, feature)]), s);
     } else if constexpr (Kind == LayoutKind::fast_f16v) {
         return numeric::f16_bits::f16_bits_to_f32(detail::load16(vp + 2U * v_element(g, token, kv_head, feature)));

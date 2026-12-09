@@ -55,6 +55,8 @@ static_assert(kExact.scale_bytes == 0U && kExact.layer_bytes == 132U * KiB && kE
 static_assert(kFast.layer_bytes == 132U * KiB && kFast.bytes_per_token() == 21120U);
 static_assert(kTurbo.k_bytes == 32U * KiB && kTurbo.v_bytes == 32U * KiB && kTurbo.scale_bytes == 1U * KiB);
 static_assert(kTurbo.index_bytes == 4U * KiB && kTurbo.layer_bytes == 69U * KiB && kTurbo.bytes_per_token() == 11040U);
+// The FP32 scales of 2 kv heads fill the 1 KiB scale region exactly: 2 planes x 2 heads x 64 tokens x 4 bytes.
+static_assert(std::uint64_t{2U} * kQwen4.kv_heads * pkv::kPageTokens * pkv::kScaleBytes == kTurbo.scale_bytes);
 
 void check_layout() {
     require(pkv::kPageTokens == 64U && pkv::kPageBlocks == 16U && pkv::kPageTiles == 4U, "page quantum");
@@ -220,9 +222,44 @@ void check_fast_round_trip() {
         "values outside the binary16 range change");
 }
 
+// One int8 row against the independent statement of the form: kv-int8-tok-v1 (encode_row_ref) on the BF16 values, the
+// FP32 scale stored as its 4 bytes. Returns the largest |code| of the row.
+int check_int8_row(const pkv::Layout& l, const std::uint8_t* page, std::uint32_t token, std::uint32_t head,
+    std::uint32_t plane, const std::uint16_t* source, const float* got) {
+    const auto& g = l.geometry;
+    std::vector<float> x(g.head_dim);
+    float amax = 0.0F;
+    for (std::uint32_t f = 0; f < g.head_dim; ++f) {
+        x[f] = bf16_to_float(source[f]);
+        amax = std::max(amax, std::fabs(x[f]));
+    }
+    std::vector<std::int8_t> codes(g.head_dim);
+    float s = 0.0F;
+    require(q8::encode_row_ref(x.data(), g.head_dim, codes.data(), s) == 0U, "a finite row has no status");
+    require(bits_of(s) == bits_of(amax / 127.0F) && std::isfinite(s), "int8 scale is FP32 amax / 127");
+    require((amax == 0.0F) == (s == 0.0F), "a non-zero finite row has a non-zero scale");
+    std::uint32_t stored = 0;
+    std::memcpy(&stored, page + l.scale_offset + 4U * bt::scale_element(g, plane, head, token), 4U);
+    require(stored == bits_of(s), "the stored scale is the 4 bytes of the FP32 scale");
+    int largest = 0;
+    for (std::uint32_t f = 0; f < g.head_dim; ++f) {
+        const std::uint32_t element = plane == 0U ? bt::k_element(g, token, head, f) : bt::v_element(g, token, head, f);
+        const auto byte = static_cast<std::int8_t>(page[(plane == 0U ? l.k_offset : l.v_offset) + element]);
+        require(byte == codes[f], "int8 code at the block-tiled address is the kv-int8-tok-v1 code");
+        require(static_cast<float>(byte) == std::clamp(std::rint(x[f] / s), -127.0F, 127.0F) || s == 0.0F, "int8 code statement");
+        require(bits_of(got[f]) == bits_of(static_cast<float>(byte) * s), "int8 reader value");
+        // half a step, plus the rounding of the quotient and of the product
+        require(std::isfinite(got[f]) && std::fabs(got[f] - x[f]) <= 0.5F * s + amax * 0x1p-21F, "int8 error bound");
+        largest = std::max(largest, std::abs(static_cast<int>(byte)));
+    }
+    return largest;
+}
+
 void check_int8_round_trip() {
     const auto& g = kSmall;
-    for (const float sigma : {1.0F, 0.01F, 300.0F}) {
+    // Amplitudes across the whole finite range. The scale of a row at 1e-6 is below the smallest binary16 (5.96e-8) and
+    // the scale of a row at 1e7 is above the largest (65504): both are ordinary FP32 scales here.
+    for (const float sigma : {1.0F, 0.01F, 300.0F, 2.0e-5F, 1.0e-6F, 1.0e7F, 1.0e-30F, 1.0e30F}) {
         Filled<LayoutKind::turbo_int8> filled(13U, sigma);
         const auto& l = filled.fx.layout;
         for (std::uint32_t slot = 0; slot < 3U; ++slot)
@@ -235,31 +272,47 @@ void check_int8_round_trip() {
                 for (std::uint32_t r = 0; r < filled.rows[slot]; ++r)
                     for (std::uint32_t h = 0; h < g.kv_heads; ++h)
                         for (std::uint32_t plane = 0; plane < 2U; ++plane) {
-                            const auto* source = (plane == 0U ? sk : sv).data() + (std::size_t{r} * g.kv_heads + h) * g.head_dim;
-                            const auto* got = (plane == 0U ? gk : gv).data() + (std::size_t{r} * g.kv_heads + h) * g.head_dim;
-                            float amax = 0.0F;
-                            for (std::uint32_t f = 0; f < g.head_dim; ++f)
-                                amax = std::max(amax, std::fabs(bf16_to_float(source[f])));
-                            // Independent statement of the form: FP16 scale of amax / 127, codes against that scale.
-                            const std::uint16_t scale_bits = f32_to_f16_bits(amax / 127.0F);
-                            const float s = f16_bits_to_f32(scale_bits);
+                            const std::size_t at = (std::size_t{r} * g.kv_heads + h) * g.head_dim;
                             const std::uint8_t* page = filled.fx.arena.data() +
                                 l.layer_page_offset(filled.fx.pool.page_of(slot, r), layer);
-                            std::uint16_t stored = 0;
-                            std::memcpy(&stored, page + l.scale_offset + 2U * bt::scale_element(g, plane, h, r % 64U), 2U);
-                            require(stored == scale_bits, "int8 scale is the binary16 rounding of amax / 127");
-                            for (std::uint32_t f = 0; f < g.head_dim; ++f) {
-                                const float x = bf16_to_float(source[f]);
-                                const float code = std::clamp(std::rint(x / s), -127.0F, 127.0F);
-                                const std::uint32_t element = plane == 0U ? bt::k_element(g, r % 64U, h, f)
-                                                                           : bt::v_element(g, r % 64U, h, f);
-                                const auto byte = static_cast<std::int8_t>(page[(plane == 0U ? l.k_offset : l.v_offset) + element]);
-                                require(static_cast<float>(byte) == code, "int8 code at the block-tiled address");
-                                require(bits_of(got[f]) == bits_of(static_cast<float>(byte) * s), "int8 reader value");
-                                // half a step, plus the clamp when the rounded scale is below amax / 127
-                                require(std::fabs(got[f] - x) <= 0.5F * s + amax * 0x1p-10F, "int8 error bound");
-                            }
+                            const int largest = check_int8_row(l, page, r % 64U, h, plane,
+                                (plane == 0U ? sk : sv).data() + at, (plane == 0U ? gk : gv).data() + at);
+                            require(largest == 127, "the row maximum takes the full code range at every amplitude");
                         }
+            }
+    }
+    // Rows at the edges of the finite BF16 range, where a narrower scale would be zero or infinite: the smallest
+    // subnormal, small normals (row maxima below 3.8e-6), large values (row maxima from 8.32e6) and the largest finite.
+    {
+        const float maxima[] = {bf16_to_float(0x0001U), 0x1p-126F, 1.0e-20F, 2.2e-6F, 3.7e-6F, 8.32e6F, 1.0e7F, 3.0e20F,
+            bf16_to_float(0x7f7fU)};
+        const auto rows = static_cast<std::uint32_t>(std::size(maxima));
+        Fixture fx(LayoutKind::turbo_int8, kSmall, 1U, 1U);
+        fx.pool.open(0U);
+        require(fx.pool.append(0U, rows), "append");
+        const std::size_t row = std::size_t{g.kv_heads} * g.head_dim;
+        std::vector<std::uint16_t> k(rows * row), v(rows * row);
+        for (std::uint32_t r = 0; r < rows; ++r)
+            for (std::size_t i = 0; i < row; ++i) {
+                const float ramp = static_cast<float>(static_cast<int>(i % g.head_dim) - 9) / static_cast<float>(g.head_dim);
+                k[r * row + i] = float_to_bf16(i % g.head_dim == 5U ? maxima[r] : maxima[r] * ramp);
+                v[r * row + i] = float_to_bf16(i % g.head_dim == 7U ? -maxima[r] : maxima[r] * ramp * 0.5F);
+            }
+        require(bt::append_rows_reference<LayoutKind::turbo_int8>(fx.view(0U, 0U), 0U, rows, k.data(), v.data()) == 0U,
+            "finite rows at the range edges store without a status");
+        std::vector<float> gk(k.size()), gv(v.size());
+        bt::gather_rows_reference<LayoutKind::turbo_int8>(fx.view(0U, 0U), 0U, rows, gk.data(), gv.data());
+        const std::uint8_t* page = fx.arena.data() + fx.layout.layer_page_offset(fx.pool.page_of(0U, 0U), 0U);
+        for (std::uint32_t r = 0; r < rows; ++r)
+            for (std::uint32_t h = 0; h < g.kv_heads; ++h) {
+                const std::size_t at = (std::size_t{r} * g.kv_heads + h) * g.head_dim;
+                require(check_int8_row(fx.layout, page, r, h, 0U, k.data() + at, gk.data() + at) == 127 &&
+                        check_int8_row(fx.layout, page, r, h, 1U, v.data() + at, gv.data() + at) == 127,
+                    "range-edge rows keep the full code range");
+                // The row maximum itself comes back within one rounding of the product, never zero, never NaN.
+                require(std::fabs(gk[at + 5U] - maxima[r]) <= maxima[r] * 0x1p-7F && gk[at + 5U] > 0.0F &&
+                        std::fabs(gv[at + 7U] + maxima[r]) <= maxima[r] * 0x1p-7F && gv[at + 7U] < 0.0F,
+                    "a small or large finite row decodes to its values");
             }
     }
     // Zero rows and non-finite rows.
@@ -276,8 +329,13 @@ void check_int8_round_trip() {
     bt::gather_rows_reference<LayoutKind::turbo_int8>(fx.view(0U, 0U), 0U, 2U, gk.data(), gv.data());
     for (std::size_t i = 0; i < row; ++i) require(bits_of(gk[i]) == 0U && bits_of(gv[i]) == 0U, "zero row decodes to zero");
     for (std::uint32_t f = 0; f < g.head_dim; ++f) require(std::isnan(gv[row + f]), "non-finite row decodes non-finite");
-    require(gk[row + 5U] == 127.0F * f16_bits_to_f32(f32_to_f16_bits(1.0F / 127.0F)) && gk[row + 4U] == 0.0F,
-        "the finite plane of that token is unaffected");
+    require(gk[row + 5U] == 127.0F * (1.0F / 127.0F) && gk[row + 4U] == 0.0F, "the finite plane of that token is unaffected");
+    // An infinite value: scale NaN (never +Inf), status raised, the row decodes to NaN.
+    v[3U] = float_to_bf16(std::numeric_limits<float>::infinity());
+    require(bt::append_rows_reference<LayoutKind::turbo_int8>(fx.view(0U, 0U), 0U, 1U, k.data(), v.data()) ==
+            q8::status_nonfinite, "an infinite row raises the status");
+    bt::gather_rows_reference<LayoutKind::turbo_int8>(fx.view(0U, 0U), 0U, 1U, gk.data(), gv.data());
+    for (std::uint32_t f = 0; f < g.head_dim; ++f) require(std::isnan(gv[f]) && bits_of(gk[f]) == 0U, "infinite row decodes to NaN");
 }
 
 // A stand-in for the indexer block pool: any deterministic function of the 4 token rows of a block. The trailer only

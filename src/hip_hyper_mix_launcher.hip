@@ -6369,8 +6369,7 @@ bool launch_inject_hyper_mix_c1(const ExecutionDispatchContext& inject_context, 
     else if (config.activation == HipActivationStorage::fp32) launch.template operator()<float>();
     else return folded_decline("one-row pair: activation storage");
     if (c1_pair_launches.fetch_add(1U, std::memory_order_relaxed) == 0U && ::strix::levers::raw("STRIX_WINDOW_FOLD_VERBOSE"))
-        std::fprintf(stderr, "one-row inject + HC pair taken (first)
-");
+        std::fprintf(stderr, "one-row inject + HC pair taken (first)\n");
     return true;
 }
 [[maybe_unused]] const bool c1_inject_mix_pair_registered =

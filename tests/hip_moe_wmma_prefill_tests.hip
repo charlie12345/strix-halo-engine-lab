@@ -291,6 +291,91 @@ struct Fixture {
     }
 };
 #include "hip_moe_direct_b_fixture.inc"
+
+void decoded_scale_reuse_fixture() {
+    constexpr unsigned rows = 8192U, tune = 82U, pairs = 8U;
+    kr::set_prefill_core2(0);
+    kr::set_prefill_small(0);
+    kr::set_prefill_route(14);
+    kr::set_prefill_hdr(1);
+    kr::set_prefill_xor64(0);
+    kr::set_prefill_da16(1);
+    kr::set_prefill_direct_b(0);
+
+    for (const bool full128 : {false, true}) {
+        Case c{"decoded-scale-reuse", 512U, rows, 12U, 7U, 4U, false, true, false, 0U, 1.5};
+        c.crafted = true; // Exercise the fixed 1/15/16/17/... tails, then only full batches.
+        c.full128 = full128;
+        Fixture f(c);
+        f.enqueue(53); // Explicit tune 82 (form = tune - 29).
+        check(hipStreamSynchronize(f.stream), "scale reuse prepare");
+        if (!kr::prefill_da16_ran() || kr::prefill_last_tune() != tune)
+            throw std::runtime_error("scale reuse fixture requires the 128-row DA16 route");
+        unsigned summary[3]{};
+        check(hipMemcpy(summary, f.view.csr.summary, sizeof(summary), hipMemcpyDeviceToHost), "scale reuse CSR summary");
+        const unsigned batches = summary[2];
+        if (summary[0] != 0U || batches == 0U)
+            throw std::runtime_error("scale reuse fixture has an invalid or empty CSR plan");
+        Buffer arrive(1, static_cast<std::uint64_t>(batches) * sizeof(unsigned));
+        Buffer image(1, static_cast<std::uint64_t>(rows) * Fixture::K * Fixture::I * 2U);
+        const auto reset = [&] {
+            check(hipMemsetAsync(arrive.base, 0, arrive.bytes, f.stream), "scale reuse arrival reset");
+            check(hipMemsetAsync(f.dsums.base, 0, f.dsums.bytes, f.stream), "scale reuse maxima reset");
+        };
+        const auto project = [&](bool reuse) {
+            kr::prefill_project_test(f.view, Fixture::H, Fixture::I, static_cast<const unsigned char*>(f.gate.base),
+                static_cast<const unsigned char*>(f.up.base), batches, tune, false, f.stream, {},
+                static_cast<unsigned*>(arrive.base), static_cast<uint4*>(image.base), reuse);
+        };
+        const auto snapshot = [&](bool reuse) {
+            reset();
+            f.output.poison(f.stream);
+            check(hipMemsetAsync(f.status.base, 0, f.status.bytes, f.stream), "scale reuse status reset");
+            image.poison(f.stream);
+            project(reuse);
+            check(hipStreamSynchronize(f.stream), "scale reuse output ready");
+            const auto arrivals = arrive.read();
+            for (std::size_t offset = 0; offset < arrivals.size(); offset += sizeof(unsigned)) {
+                unsigned tiles = 0;
+                std::memcpy(&tiles, arrivals.data() + offset, sizeof(tiles));
+                if (tiles != Fixture::I / 128U)
+                    throw std::runtime_error("scale reuse projection missed a DA16 tile");
+            }
+            return std::array{f.output.read(), f.status.read(), f.dsums.read(), image.read(), f.csr.read()};
+        };
+        {
+            const auto reference = snapshot(false);
+            if (reference != snapshot(true)) throw std::runtime_error("scale reuse DA16 output byte mismatch");
+        }
+        const char* const shape = full128 ? "full128" : "skew";
+        std::printf("SCALE_REUSE_BYTES shape=%s rows=%u batches=%u tune=%u PASS\n", shape, rows, batches, tune);
+
+        hipEvent_t start{}, stop{};
+        check(hipEventCreate(&start), "scale reuse start");
+        check(hipEventCreate(&stop), "scale reuse stop");
+        const auto timed = [&](bool reuse) {
+            reset();
+            check(hipEventRecord(start, f.stream), "scale reuse record start");
+            project(reuse);
+            check(hipEventRecord(stop, f.stream), "scale reuse record stop");
+            check(hipEventSynchronize(stop), "scale reuse timing");
+            float ms = 0.0F;
+            check(hipEventElapsedTime(&ms, start, stop), "scale reuse elapsed");
+            return static_cast<double>(ms);
+        };
+        const double base_smoke = timed(false), reuse_smoke = timed(true);
+        if (!(base_smoke > 0.0 && reuse_smoke > 0.0 && reuse_smoke <= 1.25 * base_smoke))
+            throw std::runtime_error("scale reuse smoke exceeded the 25% slowdown limit");
+        std::printf("SCALE_REUSE_SMOKE shape=%s base_ms=%.6f reuse_ms=%.6f PASS\n", shape, base_smoke, reuse_smoke);
+        for (unsigned pair = 0; pair < pairs; ++pair) {
+            const double a = timed(false), b = timed(true), c_ms = timed(true), d = timed(false);
+            std::printf("SCALE_REUSE_ABBA shape=%s pair=%u base_a_ms=%.6f reuse_b_ms=%.6f reuse_c_ms=%.6f base_d_ms=%.6f\n",
+                shape, pair, a, b, c_ms, d);
+        }
+        check(hipEventDestroy(start), "scale reuse destroy start");
+        check(hipEventDestroy(stop), "scale reuse destroy stop");
+    }
+}
 // qpf2k/moe: order-free 64-bit digest of a device buffer (sum over words of mix(index, word)); equal digests of
 // two runs = the same bytes (up to a 2^-64 collision). Reads nothing back but 8 bytes.
 __global__ void digest_kernel(const unsigned* words, std::uint64_t n, unsigned long long* out) {
@@ -977,6 +1062,7 @@ bool kquant_route16_fixture() {
 int main(int argc, char** argv) {
     try {
         const std::string mode = argc > 1 ? argv[1] : "test";
+        if (mode == "decoded-scale-reuse") { decoded_scale_reuse_fixture(); return 0; }
         if(mode=="direct-b"||mode=="direct-b-timing") {
             direct_b_fixture(mode=="direct-b-timing",argc>2?std::stoi(argv[2]):15);return 0;
         }

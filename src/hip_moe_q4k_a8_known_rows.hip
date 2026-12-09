@@ -13,6 +13,7 @@
 #include "moe_core/route_prune.hpp"
 #include "moe_core/kquant_block_reads.hpp"
 #include "moe_core/kquant_code_operand.hpp"
+#include "moe_core/kquant_header_scales.hpp"
 #include "core/lowprec_hip/q8_wmma_operand.hpp"
 #include "strix/moe_route_bf16.hpp"
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
@@ -3561,10 +3562,17 @@ void enqueue(const Request& request,std::span<const Bindings> rows,const q51_kno
 void set_prefill_direct_b(int on){direct_b_override()=on;}
 bool prefill_direct_b_ran(){return direct_b_ran();}
 const char* prefill_direct_b_reason(){return direct_b_reason();}
+namespace {
+struct ReuseDecodedScalesTile : F16TileX<82U,0U> {
+    static constexpr bool ReuseDecodedScales=true;
+};
+} // namespace
+
 void prefill_project_test(const PrefillRows& rows,unsigned hidden,unsigned outputs,const unsigned char* gate,
     const unsigned char* up,unsigned batches,unsigned tune,bool direct,hipStream_t stream,DirectBOperands direct_assets,
-    unsigned* arrive,uint4* image) {
+    unsigned* arrive,uint4* image,bool reuse_decoded_scales) {
     if(batches>da16_counter_words()||!arrive||!image)throw std::invalid_argument("direct B timing completion assets");
+    if(reuse_decoded_scales&&(tune!=82U||direct))throw std::invalid_argument("decoded scale reuse requires the tune 82 DA16 reference");
     const auto run=[&]<unsigned Tune>() {
         const uint4* a16=(Tune&16U)?f16_prefill_a16():nullptr;
         if(direct) {
@@ -3577,19 +3585,27 @@ void prefill_project_test(const PrefillRows& rows,unsigned hidden,unsigned outpu
             launch_prefill_direct_b<Tune,true>(dim3(outputs/DT::Outputs,batches),stream,
                 direct_assets.gate,direct_assets.up,rows,hidden,outputs,a16,arrive,image);
         } else {
-            using T=F16Tile<Tune>;
-            static bool reported=false;
-            if(!reported) {
-                prefill_resources_at(reinterpret_cast<const void*>(project_quantized_prefill_f16x_da16_mg<false,Tune>),"gate_up_q4k_da16_mg",Tune,T::Threads);
-                reported=true;
+            const auto launch=[&]<class T>(const char* description) {
+                static bool reported=false;
+                if(!reported) {
+                    prefill_resources_at(reinterpret_cast<const void*>(project_quantized_prefill_f16x_da16_mg<false,Tune,T>),description,Tune,T::Threads);
+                    reported=true;
+                }
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_da16_mg<false,Tune,T>),dim3(outputs/(T::Columns/2U),batches),dim3(T::Threads),0,stream,
+                    gate,up,rows,hidden,outputs,a16,arrive,image);
+            };
+            if constexpr(Tune==82U) {
+                if(reuse_decoded_scales) {
+                    launch.template operator()<ReuseDecodedScalesTile>("gate_up_q4k_da16_scale_reuse");
+                    return;
+                }
             }
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_da16_mg<false,Tune>),dim3(outputs/(T::Columns/2U),batches),dim3(T::Threads),0,stream,
-                gate,up,rows,hidden,outputs,a16,arrive,image);
+            launch.template operator()<F16TileX<Tune,0U>>("gate_up_q4k_da16_mg");
         }
-        hip_check(hipGetLastError(),"gate/up fixture projection");
     };
     switch(tune){case 80:run.template operator()<80>();break;case 82:run.template operator()<82>();break;
         case 88:run.template operator()<88>();break;default:throw std::invalid_argument("direct B fixture tune");}
+    hip_check(hipGetLastError(),"gate/up fixture projection");
 }
 DirectBFragmentResult direct_b_fragment_test(const unsigned char* raw,const unsigned char* packed,unsigned pairs,bool paired_planes) {
     // Keep the flattened coordinate within 32 bits above the two FP16 values.

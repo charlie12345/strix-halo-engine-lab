@@ -83,6 +83,12 @@
     // Attribution probes 512 / 4096 keep the stage registers.
     // The same bytes reach the same arithmetic; only when they are loaded changes.
     constexpr bool late_hdr=Core!=0U&&(Core&2U)==0U&&(Tune&(512U|4096U))==0U&&(Q5K||prefill_core2_depth(Core)+(T::Wide?1U:0U)>=4U);
+#ifdef STRIX_F16X_HDR_REUSE
+    // Two alternating register stages keep the same K256 header for their second use.
+    constexpr bool hdr_reuse=STRIX_F16X_HDR_REUSE&&!Panel&&Core==0U&&(Tune&1U)==0U;
+#else
+    constexpr bool hdr_reuse=false;
+#endif
     const auto fetch=[&](unsigned step,Regs& r) {
         if constexpr((Tune&1024U)!=0U)return;
         if constexpr((Tune&2048U)==0U)
@@ -97,14 +103,6 @@
         }
         if constexpr((Tune&4096U)!=0U)return;
         const unsigned char* blk=b_src+(step/4U)*block_bytes;
-#ifdef STRIX_F16X_HDR_REUSE
-        // MoE header reuse (STRIX_QPF2K_MOE_HDR): two register stages alternate even/odd steps (f16_pipeline, Tune bit 0
-        // clear, Core 0), so the stage of step s last held step s-2: the same superblock (same header and Q5_K qh words,
-        // whose addresses do not depend on s%4) whenever s%4 >= 2. Those loads are skipped; the register holds the bytes.
-        constexpr bool hdr_reuse=STRIX_F16X_HDR_REUSE&&!Panel&&Core==0U&&(Tune&1U)==0U;
-#else
-        constexpr bool hdr_reuse=false;
-#endif
         const bool hdr_load=!late_hdr&&(!hdr_reuse||step%4U<2U);
         if(hdr_load)r.h=f16_load(blk);
         if constexpr(BWords>=4U) {
@@ -119,6 +117,12 @@
         }
     };
     bool fast_block=false;
+    constexpr bool reuse_scales=[] {
+        if constexpr(requires { T::ReuseDecodedScales; })
+            return T::ReuseDecodedScales&&hdr_reuse&&Tune==82U&&!Code&&!Q5K;
+        return false;
+    }();
+    [[maybe_unused]] strix::moe_core::KQuantHeaderScales header_scales;
     // direct (core2 only): each converted value is stored to that stage as soon as it is formed, so only one K pair of
     // B (and one A chunk) is live at a time instead of the whole Cvt (same values, same stage bytes before the barrier).
     const auto convert=[&](unsigned step,const Regs& r,Cvt& cv,Stage* direct=nullptr) {
@@ -131,8 +135,15 @@
         const unsigned char* const late_blk=late_hdr?b_src+(step/4U)*block_bytes:nullptr;
         const uint4 rh=late_hdr?f16_load(late_blk):r.h;
         const unsigned p=step%4U,g0=2U*p,g1=g0+1U;
-        const float d=__half2float(__ushort_as_half(static_cast<unsigned short>(rh.x&65535U)));
-        const float dm=__half2float(__ushort_as_half(static_cast<unsigned short>(rh.x>>16U)));
+        float d,dm;
+        if constexpr(reuse_scales) {
+            header_scales.refresh(p,rh.x,[](std::uint16_t bits){return __half2float(__ushort_as_half(bits));});
+            d=header_scales.d;
+            dm=header_scales.dm;
+        } else {
+            d=__half2float(__ushort_as_half(static_cast<unsigned short>(rh.x&65535U)));
+            dm=__half2float(__ushort_as_half(static_cast<unsigned short>(rh.x>>16U)));
+        }
         const float a0=d*static_cast<float>(factor(rh,g0,false)),b0=-(dm*static_cast<float>(factor(rh,g0,true)));
         const float a1=d*static_cast<float>(factor(rh,g1,false)),b1=-(dm*static_cast<float>(factor(rh,g1,true)));
         // a = d*sc, b = -dmin*m with sc, m <= 63 and q <= 15 (Q4_K) or 31 (Q5_K): checked once per superblock (the

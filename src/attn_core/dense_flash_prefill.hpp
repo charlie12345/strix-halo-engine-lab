@@ -859,9 +859,9 @@ __global__ __launch_bounds__(P::Shape::threads)
 // Split-K merge of one (row, head): D / 4 threads x 4 components, splits ascending. InFlash: `lane` is the thread's index in
 // its D / 4 group (the in-flash merge runs several heads per work-group); otherwise the combine launch's threadIdx.x.
 template <class P, bool InFlash = false>
-__device__ __forceinline__ void combine_lanes_body(const typename P::Args& a, const float* ws, unsigned splits,
-                                                   unsigned row, unsigned head, unsigned heads,
-                                                   unsigned nonempty_splits, unsigned lane) {
+__device__ __forceinline__ void combine_body(const typename P::Args& a, const float* ws, unsigned splits, unsigned row,
+                                             unsigned head, unsigned heads, unsigned nonempty_splits = 0U,
+                                             unsigned lane = 0U) {
     if constexpr (DensePagedPieces<P>) {
         if constexpr (P::kKvStoreCanSkip) {
             if (*P::failure(a) != 0U) return;
@@ -908,14 +908,9 @@ __device__ __forceinline__ void combine_lanes_body(const typename P::Args& a, co
     }
     if (bad) atomicOr(P::failure(a), 1U);
 }
-template <class P>
-__device__ __forceinline__ void combine_body(const typename P::Args& a, const float* ws, unsigned splits, unsigned row,
-                                             unsigned head, unsigned heads, unsigned nonempty_splits = 0U) {
-    combine_lanes_body<P, false>(a, ws, splits, row, head, heads, nonempty_splits, 0U);
-}
 
 // The in-flash merge (DenseFlashMerge): every live split work-group of a column releases its partials and counts in;
-// the last one acquires the others' partials and merges each of the column's rows and heads with combine_lanes_body
+// the last one acquires the others' partials and merges each of the column's rows and heads with combine_body
 // (the separate combine's function and order). Called by every thread of the work-group after flash_body.
 // One-split flash with an output epilogue: every thread of the work-group, after flash_body, runs the epilogue of the
 // work-group's stored output rows (rows x Group heads x D) from the stored values.
@@ -953,7 +948,7 @@ __device__ __forceinline__ void flash_merge_epilogue(const typename P::Args& a, 
     const unsigned first_row = block_x * positions;
     const unsigned block_rows = rows - first_row < positions ? rows - first_row : positions;
     for (unsigned item = threadIdx.x / lanes; item < block_rows * S::group; item += S::threads / lanes)
-        combine_lanes_body<P, true>(a, ws, splits, first_row + item / S::group, blockIdx.y * S::group + item % S::group,
+        combine_body<P, true>(a, ws, splits, first_row + item / S::group, blockIdx.y * S::group + item % S::group,
                               heads, 0U, threadIdx.x % lanes);
 }
 

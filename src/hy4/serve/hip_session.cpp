@@ -393,7 +393,9 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
     }
     api.request_timings = true;
     api.strict_context_limit = true;
-    api.capabilities_extra = [cut = options.pair_cut, groups = grouping.groups() && !windows, prompt_rows](sv::Json& out) {
+    api.capabilities_extra = [common = std::move(api.capabilities_extra), cut = options.pair_cut,
+                              groups = grouping.groups() && !windows, prompt_rows](sv::Json& out) {
+        common(out);
         out.set("layer_cut", sv::Json(std::uint64_t{cut}));
         out.set("prompt_window_rows", sv::Json(std::uint64_t{prompt_rows}));
         out.set("prefill_group_rows", sv::Json(std::uint64_t{groups ? rows::kMaxVerifyRows : 0U}));
@@ -486,7 +488,8 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
     }
     api.request_timings = true;
     api.strict_context_limit = true;
-    api.capabilities_extra = [](sv::Json& out) {
+    api.capabilities_extra = [common = std::move(api.capabilities_extra)](sv::Json& out) {
+        common(out);
         out.set("placement", sv::Json("tensor"));
         out.set("gather_route", sv::Json("staged"));
     };

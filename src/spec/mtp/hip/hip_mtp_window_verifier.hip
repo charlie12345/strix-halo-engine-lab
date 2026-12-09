@@ -167,6 +167,7 @@ struct HipMtpWindowVerifier::Impl {
     };
     spec::MtpContinuationEpochs continuation_epochs;
     std::array<std::shared_ptr<HipMtpDeviceAccept>, 2> continuation_slots;
+    std::array<std::shared_ptr<HipMtpCohortAccept>, 2> cohort_accept_banks;
     DeviceAccept arm_device_accept(Owner& owner,HipMtpTargetWindowCapture& capture,
         std::uint64_t position,std::uint32_t pending,std::span<const std::uint32_t> candidates,std::uint32_t rows,
         std::uint32_t budget,std::span<const std::uint32_t> eos,const HipMtpResidentDraft* resident=nullptr) {
@@ -802,11 +803,14 @@ public:
         std::shared_ptr<HipMtpTargetWindowCapture> capture;
         Impl::DeviceAccept accept;
         const spec::DeviceWindowAcceptPlan* plan=nullptr;
+        std::uint32_t pending=0;
+        bool greedy=false;
     };
     explicit CohortPass(std::span<const HipMtpCohortVerifyRequest> q):requests(q),prepared(q.size()) {}
     CohortPass(const CohortPass&)=delete;
     CohortPass& operator=(const CohortPass&)=delete;
     ~CohortPass() {
+        if(cohort_accept) cohort_accept->cancel();
         if(pending) try {fail();} catch(...) {} // released before its commit
         // The selections borrow the requests' spans: never leave them attached past the pass.
         for(auto& x:prepared) if(x.capture) {
@@ -828,6 +832,7 @@ public:
         }
     }
     std::span<const HipMtpCohortVerifyRequest> requests;
+    std::shared_ptr<HipMtpCohortAccept> cohort_accept;
     std::vector<Prepared> prepared;
     std::vector<HipMtpTargetWindowExecution> natives;
     std::vector<std::shared_ptr<const HipMtpTargetWindowBatch>> provisional;
@@ -866,6 +871,12 @@ std::shared_ptr<HipMtpWindowVerifier::CohortPass> HipMtpWindowVerifier::forward_
         :serve::plan_cohort_chunk_passes(chunks,chunks_per_pass,requests.size());
     auto pass=std::make_shared<CohortPass>(requests);
     auto& prepared=pass->prepared;
+    const auto active_rows=[](const auto& q) {
+        return q.active_rows?q.active_rows:(q.slot_rows?q.slot_rows:q.rows);
+    };
+    // A partitioned pass finishes each subset before later heads run.
+    const bool batch_candidate=hip_mtp_cohort_accept_enabled() && hip_mtp_continuation_enabled() &&
+        passes.size()<=1U && HipMtpCohortAccept::fits(requests.size());
     std::vector<HipKnownPrefixCohortMember> members(requests.size());
     if(std::any_of(requests.begin(),requests.end(),[](const auto& q){return q.transaction!=nullptr;}))
         for(const auto* primary:primaries)require(!primary || primary->policy_selection_admitted(),"MTP cohort primary arithmetic is not serial equivalent");
@@ -919,9 +930,46 @@ std::shared_ptr<HipMtpWindowVerifier::CohortPass> HipMtpWindowVerifier::forward_
         }
         if(sampler) p.capture->set_row_selection(i.sampled_selection(sampler,session.next_position+1U,p.capture->source_stream(),
             q.rows,std::min(q.rows,q.budget),q.drafts,q.eos));
-        if(!sampler && !q.transaction) {
-            const auto rows=q.active_rows?q.active_rows:(q.slot_rows?q.slot_rows:q.rows);
-            p.accept=i.arm_device_accept(*owner,*p.capture,session.next_position,pending,q.candidates,rows,q.budget,q.eos);
+        p.greedy=!sampler && !q.transaction;
+        p.pending=pending;
+        if(p.greedy && !batch_candidate)
+            p.accept=i.arm_device_accept(*owner,*p.capture,session.next_position,pending,q.candidates,
+                active_rows(q),q.budget,q.eos);
+    }
+    bool batch_accept=batch_candidate;
+    if(batch_accept) {
+        for(std::size_t a=0;a<requests.size();++a) {
+            const auto& q=requests[a];const auto& p=prepared[a];
+            batch_accept &= p.greedy && p.owner->greedy_replies && active_rows(q)<=hip_greedy_rows_max &&
+                HipMtpDeviceAccept::fits(q.candidates.size(),q.eos.size()) &&
+                p.capture->source_stream()==prepared.front().capture->source_stream();
+        }
+    }
+    if(batch_accept) {
+        auto& banks=prepared.front().impl->cohort_accept_banks;
+        const auto free=std::find_if(banks.begin(),banks.end(),[](const auto& bank) {
+            return bank.use_count()<=1;
+        });
+        batch_accept=free!=banks.end();
+        if(batch_accept) {
+            if(!*free) *free=std::make_shared<HipMtpCohortAccept>();
+            (*free)->begin(requests.size(),prepared.front().capture->source_stream());
+            pass->cohort_accept=*free;
+        }
+    }
+    for(std::size_t a=0;batch_candidate && a<requests.size();++a) {
+        auto& p=prepared[a];const auto& q=requests[a];
+        if(!p.greedy) continue;
+        const auto position=q.session->next_position;
+        const auto pending=p.pending;
+        const auto rows=active_rows(q);
+        if(batch_accept) {
+            p.capture->set_device_acceptance([batch=pass->cohort_accept.get(),a,position,pending,rows,
+                drafts=q.candidates,budget=q.budget,stops=q.eos](const auto* replies,const auto* control,void* stream) {
+                batch->enqueue_lane(a,replies,control,stream,position,pending,drafts,rows,budget,stops);
+            });
+        } else {
+            p.accept=p.impl->arm_device_accept(*p.owner,*p.capture,position,pending,q.candidates,rows,q.budget,q.eos);
         }
     }
     for(const auto& p:prepared) p.impl->fence_previous_owner(p.owner);
@@ -943,6 +991,10 @@ std::shared_ptr<HipMtpWindowVerifier::CohortPass> HipMtpWindowVerifier::forward_
             }
         }
         host_phase_mark("7 cohort window launch+wait");
+        if(pass->cohort_accept) {
+            const auto plans=pass->cohort_accept->completed();
+            for(std::size_t a=0;a<requests.size();++a) prepared[a].plan=&plans[a];
+        }
         pass->provisional.resize(requests.size());pass->selected.resize(requests.size());
         for(std::size_t a=0;a<requests.size();++a) {
             auto& i=*prepared[a].impl;
@@ -955,6 +1007,8 @@ std::shared_ptr<HipMtpWindowVerifier::CohortPass> HipMtpWindowVerifier::forward_
             auto& p=prepared[a];
             if(p.accept.owner && !p.accept.epoch) {
                 p.plan=&p.accept.owner->collect();
+            }
+            if(p.plan) {
                 Impl::validate_device_accept(*p.plan,p.previous.next_position,selected,q.budget,q.eos);
             }
             pass->provisional[a]=std::move(provisional);
@@ -1006,7 +1060,8 @@ std::vector<HipMtpVerifiedTargetRows> HipMtpWindowVerifier::commit_cohort(std::s
             if(n_keep)result.committed_rows=i.target->accept_verified_prefix(provisional,*q.initial,session,n_keep);
             result.emitted_tokens.assign(selected.begin(),selected.begin()+n_keep);
             result.accepted_candidates=k;result.accepted_window=n_keep==rows;
-            if(plan) result.device_seed=p.accept.owner->seed(n_keep);
+            if(plan && p.accept.owner) result.device_seed=p.accept.owner->seed(n_keep);
+            if(plan && pass->cohort_accept) result.device_seed=pass->cohort_accept->seed(a,n_keep);
             if(q.transaction) {result.selection_receipt=q.transaction->seal();
                 require(result.selection_receipt->size()==n_keep && result.committed_rows.size()==n_keep,"MTP cohort receipt lengths differ");}
             if(!q.transaction && !result.discarded_slot && q.probabilities.size()==q.candidates.size())
@@ -1021,6 +1076,7 @@ std::vector<HipMtpVerifiedTargetRows> HipMtpWindowVerifier::commit_cohort(std::s
             i.busy=false;
         }
         host_phase_mark("7e cohort accept");
+        if(pass->cohort_accept) pass->cohort_accept->release();
         pass->pending=false;
         return out;
     } catch(...) {

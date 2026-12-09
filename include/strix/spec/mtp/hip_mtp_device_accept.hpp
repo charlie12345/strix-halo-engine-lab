@@ -32,6 +32,7 @@ inline constexpr lever::Decl hip_mtp_continuation_lever{
     "HIP greedy prefix windows with deferred acceptance feedback, device identity and timing pending"};
 
 [[nodiscard]] bool hip_mtp_device_accept_enabled();
+[[nodiscard]] bool hip_mtp_cohort_accept_enabled();
 [[nodiscard]] inline bool hip_mtp_continuation_enabled() {
     // Default ON, OFF under YaRN (the row's default_on is the non-YaRN default); explicit 0/1 wins.
     static const auto choice = [] {
@@ -71,6 +72,30 @@ private:
     void enqueue_impl(const HipGreedyRowsReply*,const GdnRowSpanControl*,void*,std::uint64_t,
         std::uint32_t,std::span<const std::uint32_t>,const std::uint32_t*,std::uint32_t,
         std::uint32_t,std::uint32_t,std::span<const std::uint32_t>,std::uint64_t epoch);
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// One post-head acceptance slice on the cohort's verification stream.
+// A caller collects only after the existing target completion fence.
+class HipMtpCohortAccept final : public std::enable_shared_from_this<HipMtpCohortAccept> {
+public:
+    [[nodiscard]] static bool fits(std::size_t lanes) noexcept;
+    HipMtpCohortAccept();
+    ~HipMtpCohortAccept();
+    HipMtpCohortAccept(const HipMtpCohortAccept&) = delete;
+    HipMtpCohortAccept& operator=(const HipMtpCohortAccept&) = delete;
+
+    void begin(std::size_t lanes, void* stream);
+    void enqueue_lane(std::size_t lane, const HipGreedyRowsReply*, const GdnRowSpanControl*, void* stream,
+        std::uint64_t position, std::uint32_t pending, std::span<const std::uint32_t> drafts,
+        std::uint32_t rows, std::uint32_t budget, std::span<const std::uint32_t> stops);
+    [[nodiscard]] std::span<const spec::DeviceWindowAcceptPlan> completed() const;
+    [[nodiscard]] HipMtpDeviceSeed seed(std::size_t lane, std::uint32_t keep);
+    void release() noexcept;
+    void cancel() noexcept;
+
+private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

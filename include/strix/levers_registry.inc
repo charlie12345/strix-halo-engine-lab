@@ -1223,6 +1223,8 @@
 {"STRIX_MTP_DECODE_VOCAB", "flag", "on", "unclassified", "docs/engine/speculative/mtp-native-cli.md"},
 {"STRIX_MTP_DEFER_PRIME", "flag", "on", "unclassified", "docs/toggles.es.md"},
 {"STRIX_MTP_DEVICE_ACCEPT", "flag", "site", "unclassified", "docs/engine/optimization-table.md"},
+{"STRIX_MTP_COHORT_ACCEPT", "flag", "site", "unclassified", "docs/engine/optimization-table.md"},
+{"STRIX_MTP_COHORT_ACCEPT_GRAPH", "flag", "site", "unclassified", "docs/engine/optimization-table.md"},
 {"STRIX_MTP_DEVICE_CUT", "flag", "on", "unclassified", "docs/engine/scheduling/multi-request-cohort.md"},
 {"STRIX_MTP_DEVICE_CUT_AHEAD", "integer", "site", "unclassified", "docs/engine/speculative/mtp-native-cli.md"},
 {"STRIX_MTP_DEVICE_HANDOFF", "flag", "site", "exact", "docs/engine/optimization-table.md"},

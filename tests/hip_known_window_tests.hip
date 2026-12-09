@@ -7,6 +7,7 @@
 #include "strix/hip_embedding_launcher.hpp"
 #include "../src/spec/mtp/hip/hip_mtp_window_graph.hpp"
 #include "strix/hip_generation_output.hpp"
+#include "strix/spec/mtp/hip_mtp_device_accept.hpp"
 #include "strix/hip_lm_head_launcher.hpp"
 #include "strix/hip_hyper_mix_launcher.hpp"
 #include "strix/hip_moe_experts_launcher.hpp"
@@ -3144,9 +3145,97 @@ void mtp_resident_graph_fixture() {
     std::cout << "MTP resident embedding: capture, replay, shape fallback and capture rollback passed\n";
 }
 
+void mtp_cohort_accept_fixture(bool batch) {
+    constexpr std::size_t lanes = 8U, width = 4U, rounds = 128U;
+    constexpr std::array<std::uint32_t, width - 1U> drafts{4U, 5U, 6U};
+    constexpr std::array<std::uint32_t, 1U> stops{9U};
+    Owner owner;
+    HipGreedyRowsReply* mapped = nullptr;
+    check(hipHostMalloc(reinterpret_cast<void**>(&mapped), lanes * width * sizeof(*mapped),
+        hipHostMallocMapped | hipHostMallocCoherent), "allocate cohort fixture head replies");
+    const auto release = [](HipGreedyRowsReply* replies) { (void)hipHostFree(replies); };
+    const std::unique_ptr<HipGreedyRowsReply, decltype(release)> replies(mapped, release);
+    const auto controls = owner.allocate(lanes * sizeof(GdnRowSpanControl));
+    const auto* device_controls = reinterpret_cast<const GdnRowSpanControl*>(controls.address);
+    std::array<GdnRowSpanControl, lanes> host_controls{};
+    for (std::size_t i = 0; i < lanes; ++i)
+        host_controls[i].pending_slot = static_cast<std::uint32_t>(i % 2U);
+    check(hipMemcpy(reinterpret_cast<void*>(controls.address), host_controls.data(),
+        sizeof(host_controls), hipMemcpyHostToDevice), "upload cohort fixture GDN bank controls");
+    std::array<std::shared_ptr<HipMtpDeviceAccept>, lanes> single;
+    std::shared_ptr<HipMtpCohortAccept> cohort;
+    if (batch) cohort = std::make_shared<HipMtpCohortAccept>();
+    else for (auto& accept : single) accept = std::make_shared<HipMtpDeviceAccept>();
+    double microseconds = 0.0;
+    for (std::size_t round = 0; round < rounds; ++round) {
+        std::array<spec::DeviceWindowAcceptPlan, lanes> expected{};
+        std::array<std::uint32_t, lanes> budgets{};
+        for (std::size_t i = 0; i < lanes; ++i) {
+            auto* row = replies.get() + i * width;
+            const auto outcome = (round + i) % width;
+            constexpr std::array<std::uint32_t, width> counts{1U, 4U, 2U, 3U};
+            constexpr std::array<std::uint32_t, width> next{8U, 7U, 9U, 6U};
+            const auto keep = counts[outcome];
+            row[0] = {outcome == 0U ? 8U : 4U, 0U};
+            row[1] = {outcome == 2U ? 9U : 5U, 0U};
+            row[2] = {6U, 0U};
+            row[3] = {7U, 0U};
+            budgets[i] = outcome == 3U ? 3U : 8U;
+            expected[i] = {100U * (i + 1U) + round + keep, next[outcome], keep - 1U,
+                {keep, host_controls[i].pending_slot ^ 1U}, outcome >= 2U};
+        }
+        const auto start = std::chrono::steady_clock::now();
+        if (cohort) cohort->begin(lanes, owner.stream);
+        for (std::size_t i = 0; i < lanes; ++i) {
+            const auto* row = replies.get() + i * width;
+            const auto position = 100U * (i + 1U) + round;
+            if (cohort) cohort->enqueue_lane(i, row, device_controls + i, owner.stream, position,
+                1U, drafts, static_cast<std::uint32_t>(width), budgets[i], stops);
+            else single[i]->enqueue(row, device_controls + i, owner.stream, position, 1U, drafts,
+                static_cast<std::uint32_t>(width), budgets[i], stops);
+        }
+        owner.finish();
+        const auto plans = cohort ? cohort->completed() : std::span<const spec::DeviceWindowAcceptPlan>{};
+        for (std::size_t i = 0; i < lanes; ++i) {
+            const auto& actual = cohort ? plans[i] : single[i]->collect();
+            const auto& gold = expected[i];
+            require(actual.next_position == gold.next_position && actual.next_input == gold.next_input &&
+                actual.accepted == gold.accepted && actual.terminal == gold.terminal &&
+                actual.commit.pending_rows == gold.commit.pending_rows && actual.commit.pending_slot == gold.commit.pending_slot,
+                "MTP cohort fixture published the wrong lane frontier");
+        }
+        if (round >= width) microseconds += std::chrono::duration<double, std::micro>(
+            std::chrono::steady_clock::now() - start).count();
+        if (round + 1U == rounds && cohort) {
+            for (std::size_t i = 0; i < lanes; ++i) {
+                const auto keep = expected[i].commit.pending_rows;
+                require(!cohort->seed(i, keep - 1U).input, "shortened scheduler keep retained a device seed");
+                const auto seed = cohort->seed(i, keep);
+                require(static_cast<bool>(seed.input) != expected[i].terminal, "terminal lane retained a device seed");
+                if (!seed.input) continue;
+                std::uint32_t token = 0;
+                check(hipMemcpy(&token, seed.input.get(), sizeof(token), hipMemcpyDeviceToHost), "read fixture seed");
+                require(token == expected[i].next_input && seed.position == expected[i].next_position,
+                    "device seed disagrees with the committed lane frontier");
+            }
+        }
+        if (cohort) cohort->release();
+    }
+    guards(controls);
+    std::cout << "MTP_COHORT_ACCEPT PASS lanes=" << lanes << " rounds=" << rounds
+        << " arm=" << (batch ? "batch" : "single")
+        << " us_per_round=" << microseconds / static_cast<double>(rounds - width) << '\n';
+}
+
 } // namespace
 
 int main(int argc, char** argv) try {
+    if (argc > 1 && std::string_view(argv[1]) == "--mtp-cohort-accept") {
+        require(argc == 3 && (std::string_view(argv[2]) == "batch" || std::string_view(argv[2]) == "single"),
+            "expected --mtp-cohort-accept single|batch");
+        mtp_cohort_accept_fixture(std::string_view(argv[2]) == "batch");
+        return 0;
+    }
     if(argc>1 && std::string_view(argv[1])=="--mtp-resident-graph") {
         mtp_resident_graph_fixture();
         return 0;

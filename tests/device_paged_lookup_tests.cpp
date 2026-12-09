@@ -1,12 +1,14 @@
 // Host unit and oracle tests of the paged-history trigram lookup (strix/spec/lookup/device_paged_lookup.hpp): the
 // query against an exhaustive scan (longest suffix >= 6, newest source on a tie) whenever no index set has evicted,
 // against an independent model of the 4-way sets always, soundness of every proposal, the copy bounds by cohort width,
-// lane retirement, the multi-slot token arena, and histories of 1 Mi tokens (a source ~1 Mi tokens back, and measured
-// retention by distance on a high-entropy history). Prints one PASS line; exit 0 only on PASS.
+// lane retirement, the multi-slot token
+// arena, the index sizing by slot capacity, and histories of 1 Mi tokens (a source ~1 Mi tokens back, and measured
+// retention of a high-entropy history at each index size). Prints one PASS line; exit 0 only on PASS.
 #include "strix/spec/lookup/device_paged_lookup.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <deque>
 #include <iostream>
@@ -24,6 +26,14 @@ using paged::Proposal;
 
 void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
+}
+template <class F> bool throws_invalid(F&& f) {
+    try {
+        f();
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
 }
 
 struct Best {
@@ -55,13 +65,14 @@ struct SetModel {
         std::uint32_t hash, position;
     };
     std::unordered_map<std::uint32_t, std::deque<Entry>> sets;
+    std::uint32_t set_mask = 0x3ffU;  // sets - 1 of the slot under test
     bool evicted = false;
 
     void append(const std::vector<std::uint32_t>& h) {  // h.back() was just committed
         const auto p = h.size() - 1U;
         if (p % 4U != 3U) return;
         const auto hash = paged::trigram_hash(h[p - 2U], h[p - 1U], h[p]);
-        auto& set = sets[hash & 0x3fffU];
+        auto& set = sets[hash & set_mask];
         set.push_front({hash, static_cast<std::uint32_t>(p)});
         if (set.size() > 4U) {
             set.pop_back();
@@ -74,7 +85,7 @@ struct SetModel {
             const auto last = h.size() - j;
             const auto hash = paged::trigram_hash(query_token(h, pending, last - 2U), query_token(h, pending, last - 1U),
                 query_token(h, pending, last));
-            const auto found = sets.find(hash & 0x3fffU);
+            const auto found = sets.find(hash & set_mask);
             if (found == sets.end()) continue;
             for (const auto& entry : found->second) {
                 if ((entry.hash >> 21U) != (hash >> 21U)) continue;
@@ -113,7 +124,9 @@ struct Stream {
     std::vector<std::uint32_t> h;
     SetModel model;
 
-    explicit Stream(std::uint32_t pages = 8U) : arena(pages), slot(arena) {}
+    explicit Stream(std::uint32_t pages = 8U) : arena(pages), slot(arena, pages << paged::kHistoryPageShift) {
+        model.set_mask = (1U << slot.sets_log2()) - 1U;
+    }
     void append(std::uint32_t token) {
         require(slot.append(token), "stream append");
         h.push_back(token);
@@ -125,16 +138,52 @@ struct Stream {
 };
 
 void check_constants() {
-    require(paged::kIndexBytes == 256U * 1024U && paged::kWays == 4U && paged::kSets == 16384U, "256 KiB, 4 ways");
+    require(paged::kWays == 4U && paged::kMinSetsLog2 == 10U && paged::kMaxSetsLog2 == 18U, "4 ways, 2^10 .. 2^18 sets");
     require(paged::kMaxHistory == 1048576U && paged::kHistoryMaxPages == 1024U, "1 Mi tokens in 1,024 pages");
     require(paged::kMinSuffix == 6U && paged::kMaxCopy == 15U, "suffix and copy bounds");
     require(paged::copy_cap(1U) == 15U && paged::copy_cap(4U) == 15U && paged::copy_cap(5U) == 7U &&
             paged::copy_cap(8U) == 7U, "copy cap by cohort width");
     require(parse_paged_lookup_mode("") == PagedLookupMode::off && parse_paged_lookup_mode("on") == PagedLookupMode::on &&
             paged_lookup_default == PagedLookupMode::off, "mode");
+}
+
+// The index is sized from the slot's token capacity: 4 bytes of index per token of capacity, a power of two of sets,
+// 16 KiB at the least and 4 MiB at the most.
+void check_index_sizing() {
+    constexpr std::uint32_t KiB = 1024U;
+    struct Case {
+        std::uint32_t capacity, sets_log2, bytes;
+    };
+    const Case cases[] = {
+        {1U, 10U, 16U * KiB}, {1000U, 10U, 16U * KiB}, {4096U, 10U, 16U * KiB}, {4097U, 11U, 32U * KiB},
+        {8192U, 11U, 32U * KiB}, {65536U, 14U, 256U * KiB}, {65537U, 15U, 512U * KiB}, {131072U, 15U, 512U * KiB},
+        {262144U, 16U, 1024U * KiB}, {524288U, 17U, 2048U * KiB}, {1048576U, 18U, 4096U * KiB},
+    };
     paged::TokenArena arena(1U);
-    paged::Slot slot(arena);
-    require(slot.index().size_bytes() == 256U * 1024U, "index image is 256 KiB");
+    for (const auto& c : cases) {
+        require(paged::sets_log2_for(c.capacity) == c.sets_log2 && paged::index_bytes(c.sets_log2) == c.bytes &&
+                paged::index_entries(c.sets_log2) == c.bytes / 4U, "index size of a slot capacity");
+        const paged::Slot slot(arena, c.capacity);
+        require(slot.sets_log2() == c.sets_log2 && slot.index().size_bytes() == c.bytes && slot.capacity() == c.capacity,
+            "a slot's index image has the size of its capacity");
+        if (c.capacity >= 4096U) require(c.bytes == 4U * std::bit_ceil(c.capacity), "4 bytes of index per token of capacity");
+    }
+    require(paged::sets_log2_for(std::uint64_t{1U} << 40U) == 18U, "the set count is bounded at 2^18");
+    require(paged::valid_sets_log2(10U) && paged::valid_sets_log2(18U) && !paged::valid_sets_log2(9U) && !paged::valid_sets_log2(19U),
+        "valid set counts");
+    // Set bits and tag bits of the hash are disjoint at every size; an entry's position field holds every position.
+    for (std::uint32_t log2 = 10U; log2 <= 18U; ++log2)
+        require(paged::set_of(0xffffffffU, log2) == (1U << log2) - 1U && (paged::set_of(0xffffffffU, log2) >> 21U) == 0U &&
+                paged::set_of(0xffe00000U, log2) == 0U, "set bits are below the tag bits");
+    require(paged::tag_of(0xffe00000U) == 0x7ffU && (paged::entry_of(0U, paged::kMaxHistory - 1U) & paged::kPositionMask) == paged::kMaxHistory,
+        "tag and position fields");
+    require(throws_invalid([&] { paged::Slot bad(arena, 0U); }) && throws_invalid([&] { paged::Slot bad(arena, paged::kMaxHistory + 1U); }),
+        "slot capacity is 1 .. 1 Mi");
+    // The capacity bounds the slot.
+    paged::TokenArena two(2U);
+    paged::Slot small(two, 1500U);
+    for (std::uint32_t i = 0; i < 1500U; ++i) require(small.append(i), "append to capacity");
+    require(!small.append(1U) && small.size() == 1500U && small.page_table().size() == 2U, "a full slot refuses a token");
 }
 
 // Random streams with planted repeats. The query equals the set model always and the exhaustive scan whenever no set
@@ -310,8 +359,8 @@ void check_arena_and_rebuild() {
     paged::TokenArena arena(6U);
     std::mt19937 random(9U);
     std::vector<std::uint32_t> ha, hb;
-    auto a = std::make_unique<paged::Slot>(arena);
-    paged::Slot b(arena);
+    auto a = std::make_unique<paged::Slot>(arena, 4096U);
+    paged::Slot b(arena, 4096U);
     for (std::uint32_t i = 0; i < 2500U; ++i) {  // interleaved growth: the page tables interleave
         ha.push_back(static_cast<std::uint32_t>(random() % 6U));
         hb.push_back(static_cast<std::uint32_t>(random() % 6U));
@@ -327,7 +376,7 @@ void check_arena_and_rebuild() {
     b.truncate(1800U);
     require(arena.free_pages() == 1U, "truncate releases whole pages");
     paged::TokenArena other(2U);
-    paged::Slot fresh(other);
+    paged::Slot fresh(other, 4096U);
     for (std::uint32_t i = 0; i < 1800U; ++i) require(fresh.append(hb[i]), "fresh append");
     require(std::ranges::equal(b.index(), fresh.index()), "rebuilt index equals the incremental index");
     for (std::uint32_t pending = 0; pending < 6U; ++pending) {
@@ -350,8 +399,9 @@ void check_arena_and_rebuild() {
 // passage near the start: the passage is found from the very end of the history, about 1 Mi tokens later.
 void check_million_reach() {
     paged::TokenArena arena(paged::kHistoryMaxPages + 8U);
-    paged::Slot other(arena);
-    paged::Slot slot(arena);
+    paged::Slot other(arena, 8U * 1024U);
+    paged::Slot slot(arena, paged::kMaxHistory);
+    require(slot.index().size_bytes() == 4U * 1024U * 1024U, "a 1 Mi slot has a 4 MiB index");
     std::vector<std::uint32_t> h;
     h.reserve(paged::kMaxHistory);
     std::mt19937 random(17U);
@@ -395,44 +445,93 @@ void check_million_reach() {
               << proposal.count << '\n';
 }
 
-// 1 Mi tokens of high-entropy text (every trigram distinct): the index is a cache of the newest entries. Sources at
-// several distances are queried; every proposal is sound and equals the set model, and retention by distance is
-// reported (near sources are found, sources far beyond 262,144 tokens are not).
-void check_million_retention() {
-    Stream s(paged::kHistoryMaxPages);
-    std::mt19937 random(23U);
-    const std::uint32_t base = paged::kMaxHistory - 16U * 1024U;
-    s.h.reserve(paged::kMaxHistory);
-    for (std::uint32_t i = 0; i < base; ++i) s.append(static_cast<std::uint32_t>(random() % 150000U));
-    const std::uint32_t distances[] = {2000U, 16000U, 64000U, 128000U, 262144U, 524288U, 900000U};
-    constexpr std::uint32_t kQueries = 200U;
-    double retention[std::size(distances)]{};
-    for (std::size_t d = 0; d < std::size(distances); ++d) {
+// Share of the indexed positions of `h` whose entry is still in the slot's index image (exact, every position).
+double indexed_share(const paged::Slot& slot, const std::vector<std::uint32_t>& h, std::uint32_t first, std::uint32_t end) {
+    std::uint64_t indexed = 0, present = 0;
+    const auto index = slot.index();
+    for (std::uint32_t p = std::max(first, 3U) | 3U; p < end; p += 4U) {
+        const auto hash = paged::trigram_hash(h[p - 2U], h[p - 1U], h[p]);
+        const auto* set = index.data() + std::size_t{paged::set_of(hash, slot.sets_log2())} * 4U;
+        ++indexed;
+        present += std::count(set, set + 4, paged::entry_of(hash, p)) != 0;
+    }
+    return indexed == 0U ? 1.0 : static_cast<double>(present) / static_cast<double>(indexed);
+}
+
+// High-entropy text (every trigram distinct) that fills the slot: with the index sized from the capacity, at least 99 %
+// of all sources of the history are still indexed, at every capacity from 4,096 tokens to 1 Mi, and the oldest
+// sixteenth of the history is retained almost as well. Queries at several distances then find their sources.
+void check_capacity_retention() {
+    for (const std::uint32_t capacity : {4096U, 65536U, 262144U, 1048576U}) {
+        Stream s(capacity >> paged::kHistoryPageShift);
+        std::mt19937 random(23U + capacity);
+        const std::uint32_t queries = capacity >= 65536U ? 200U : 20U, per_distance = queries / 5U;
+        const std::uint32_t base = capacity - queries * 11U;  // the planted suffixes fill the rest
+        s.h.reserve(capacity);
+        for (std::uint32_t i = 0; i < base; ++i) s.append(static_cast<std::uint32_t>(random()));
+        const double all = indexed_share(s.slot, s.h, 0U, base), oldest = indexed_share(s.slot, s.h, 0U, base / 16U);
+        std::cout << "retention at capacity " << capacity << " (" << s.slot.index().size_bytes() / 1024U << " KiB index): "
+                  << all * 100.0 << " % of all sources, " << oldest * 100.0 << " % of the oldest sixteenth\n";
+        require(all >= 0.99, "a full slot of distinct trigrams keeps at least 99 % of its sources indexed");
+        require(oldest >= 0.96, "the oldest sources of a full slot are retained");
+        // Sources at 5 distances from the newest to the oldest part of the history.
         std::uint32_t found = 0;
-        const auto first = static_cast<std::uint32_t>(s.h.size()) - distances[d];
-        for (std::uint32_t q = 0; q < kQueries; ++q) {
-            const std::uint32_t end = first - q * 24U;  // disjoint source spans, from `distance` to distance + ~7,000 back
-            for (std::uint32_t i = 11U; i != 0U; --i) s.append(s.h[end - i]);  // an 12-token suffix, the last one pending
+        for (std::uint32_t q = 0; q < queries; ++q) {
+            const std::uint32_t band = q / per_distance;  // 0 .. 4
+            const std::uint32_t end = 40U + (base - 80U - queries * 24U) / 4U * (4U - band) + (q % per_distance) * 24U;
+            for (std::uint32_t i = 11U; i != 0U; --i) s.append(s.h[end - i]);  // a 12-token suffix, the last one pending
             const std::uint32_t pending = s.h[end];
             const auto proposal = s.slot.propose(pending, 15U);
             check_sound(s.h, pending, 15U, proposal);
-            check_equals(proposal, s.model.query(s.h, pending), "1 Mi query equals the set model");
+            check_equals(proposal, s.model.query(s.h, pending), "full-slot query equals the set model");
             if (proposal.match_length != 0U) {
                 require(proposal.source_end == end && proposal.match_length >= 12U, "the found source is the planted one");
                 ++found;
             }
-            if (q % 50U == 0U) {  // what a full index would return: the exhaustive scan always has the source
-                const auto all = exhaustive(s.h, pending);
-                require(all.end == end && all.length >= 12U, "exhaustive scan finds the planted source");
+            if (q % 50U == 0U) {  // the exhaustive scan always has the source
+                const auto scan = exhaustive(s.h, pending);
+                require(scan.end == end && scan.length >= 12U, "exhaustive scan finds the planted source");
             }
         }
-        retention[d] = static_cast<double>(found) / kQueries;
-        std::cout << "1 Mi retention: distance " << distances[d] << " tokens: " << found << " / " << kQueries << '\n';
+        std::cout << "retention at capacity " << capacity << ": " << found << " / " << queries << " planted sources found\n";
+        require(s.h.size() == capacity && !s.slot.append(1U), "the slot is full");
+        require(found * 100U >= queries * 95U, "queries across the whole history find their sources");
     }
-    require(s.h.size() <= paged::kMaxHistory && s.h.size() > paged::kMaxHistory - 8192U, "history stays within 1 Mi");
-    require(retention[0] == 1.0 && retention[1] >= 0.97, "near sources are retained");
-    require(retention[2] > retention[4] && retention[4] > retention[6] && retention[6] <= 0.02,
-        "retention falls with distance: the 256 KiB index is a cache of the newest entries");
+}
+
+// The index is still a cache: a history far beyond what its index was sized for loses its oldest sources first, and
+// every proposal stays sound. (A slot sized for 65,536 tokens cannot hold more; the under-sized image is built with the
+// shared statements directly.)
+void check_undersized_index_is_a_cache() {
+    constexpr std::uint32_t log2 = 10U, length = 64U * 1024U;  // a 16 KiB index over 16 times its design capacity
+    paged::TokenArena arena(64U);
+    paged::Slot slot(arena, length);  // owner of the pages; its own index is not used
+    std::vector<std::uint32_t> h, image(paged::index_entries(log2), 0U);
+    std::mt19937 random(31U);
+    for (std::uint32_t i = 0; i < length; ++i) {
+        h.push_back(static_cast<std::uint32_t>(random()));
+        require(slot.append(h.back()), "append");
+        paged::index_position(image.data(), log2, slot.view(), i);
+    }
+    const auto share = [&](std::uint32_t first, std::uint32_t end) {
+        std::uint64_t indexed = 0, present = 0;
+        for (std::uint32_t p = std::max(first, 3U) | 3U; p < end; p += 4U) {
+            const auto hash = paged::trigram_hash(h[p - 2U], h[p - 1U], h[p]);
+            const auto* set = image.data() + std::size_t{paged::set_of(hash, log2)} * 4U;
+            ++indexed;
+            present += std::count(set, set + 4, paged::entry_of(hash, p)) != 0;
+        }
+        return static_cast<double>(present) / static_cast<double>(indexed);
+    };
+    const double newest = share(length - 2048U, length), oldest = share(0U, length / 2U);
+    std::cout << "undersized index: newest 2,048 tokens " << newest * 100.0 << " %, oldest half " << oldest * 100.0 << " %\n";
+    require(newest >= 0.97 && oldest <= 0.01, "an undersized index keeps the newest sources and loses the oldest");
+    for (std::uint32_t q = 0; q < 200U; ++q) {
+        const std::uint32_t pending = h[random() % h.size()];
+        Proposal p;
+        paged::propose(image.data(), log2, slot.view(), pending, 15U, p);
+        check_sound(h, pending, 15U, p);
+    }
 }
 
 }  // namespace
@@ -440,12 +539,14 @@ void check_million_retention() {
 int main() {
     try {
         check_constants();
+        check_index_sizing();
         check_random_streams();
         check_semantics();
         check_retirement();
         check_arena_and_rebuild();
         check_million_reach();
-        check_million_retention();
+        check_capacity_retention();
+        check_undersized_index_is_a_cache();
     } catch (const std::exception& error) {
         std::cerr << "FAIL device_paged_lookup_tests: " << error.what() << '\n';
         return 1;

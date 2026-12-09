@@ -1,14 +1,26 @@
 #pragma once
-// Paged-history trigram lookup drafter: a 256 KiB per-slot 4-way set-associative trigram index over the committed
-// tokens of one stream, held in pages up to 1 Mi tokens. One set of statements for the host and for the device kernels
+// Paged-history trigram lookup drafter: a per-slot 4-way set-associative trigram index over the committed tokens of
+// one stream, held in pages up to 1 Mi tokens. The index is sized from the slot's token capacity (4 bytes of index per
+// token of capacity). One set of statements for the host and for the device kernels
 // (src/spec/lookup/device_paged_lookup_hip.hpp); every statement is integer arithmetic, so the two agree bit for bit.
 //
 // History. Committed tokens only (prompt + verified output), position p at tokens[page_table[p >> 10] * 1024 + p % 1024].
 // The pending token (selected by the target, not yet appended) extends the query only.
 //
-// Index. 16,384 sets of 4 ways of one 32-bit entry (256 KiB). Every position p with p % 4 == 3 inserts the trigram
+// Index. 2^sets_log2 sets of 4 ways of one 32-bit entry. Every position p with p % 4 == 3 inserts the trigram
 // (h[p-2], h[p-1], h[p]) into its set: the ways shift by one, the new entry takes way 0, the oldest of the set leaves.
 // An entry is (11-bit tag << 21) | (p + 1); 0 is empty.
+//
+// Sizing. sets_log2 is a runtime value of the slot arena, chosen once from the token capacity of its slots
+// (sets_log2_for): sets = the power of two at or above capacity / 4, between 2^10 and 2^18. That is one way per indexed
+// position of a full slot:
+//   capacity  4,096 tokens   1,024 sets   16 KiB
+//            65,536         16,384       256 KiB
+//           262,144         65,536         1 MiB
+//         1,048,576        262,144         4 MiB
+// On a history of distinct trigrams that fills the capacity a set receives 1 insertion on average and keeps its 4 newest,
+// so about 99.6 % of all sources are still indexed (about 98 % of the very oldest). Low-entropy text repeats trigrams;
+// a repeated trigram keeps its 4 newest sources.
 //
 // Query, with n committed tokens and q = history + pending (q[n] = pending). A source end e <= n - 2 matches with
 // length L(e) = the number of i >= 0 with h[e - i] == q[n - i] (counted up to max_suffix). The four probes
@@ -18,9 +30,8 @@
 //
 // Coverage. Every e with L(e) >= 6 has exactly one indexed position in e - 3 .. e whose trigram lies inside the matched
 // suffix (min_suffix = 3 + stride - 1 is the reason for 6), so the query finds the longest / newest match of the whole
-// history as long as that entry is still in its set. Each set keeps its 4 newest entries; 65,536 entries are the newest
-// 262,144 positions when sets fill evenly. Older sources are found while their set has seen fewer than 4 later
-// insertions and are otherwise missed: the index is a cache, and a miss only costs a draft.
+// history as long as that entry is still in its set. Older sources are found while their set has seen fewer than 4
+// later insertions and are otherwise missed: the index is a cache, and a miss only costs a draft.
 //
 // Exactness. A proposal is a draft. The target verifies every drafted token (greedy prefix match on its own logits), so
 // emitted ids equal lookup off for any index content. The index reads committed tokens only: rejected drafts need no
@@ -61,9 +72,8 @@ inline constexpr std::uint32_t kHistoryPageShift = 10U;
 inline constexpr std::uint32_t kHistoryPageTokens = 1U << kHistoryPageShift;
 inline constexpr std::uint32_t kHistoryMaxPages = kMaxHistory >> kHistoryPageShift;  // 1,024 table entries
 inline constexpr std::uint32_t kWays = 4U;
-inline constexpr std::uint32_t kSets = 1U << 14U;
-inline constexpr std::uint32_t kIndexEntries = kSets * kWays;
-inline constexpr std::uint32_t kIndexBytes = kIndexEntries * 4U;
+inline constexpr std::uint32_t kMinSetsLog2 = 10U;             // 16 KiB index
+inline constexpr std::uint32_t kMaxSetsLog2 = 18U;             // 4 MiB index
 inline constexpr std::uint32_t kStride = 4U;                   // indexed positions: p % 4 == 3
 inline constexpr std::uint32_t kProbes = kStride;
 inline constexpr std::uint32_t kCandidates = kProbes * kWays;  // 16
@@ -72,7 +82,8 @@ inline constexpr std::uint32_t kMaxSuffix = 64U;               // matched-length
 inline constexpr std::uint32_t kMaxCopy = 15U;
 inline constexpr std::uint32_t kPositionBits = 21U;            // p + 1 <= 2^20
 inline constexpr std::uint32_t kPositionMask = (1U << kPositionBits) - 1U;
-static_assert(kIndexBytes == 256U * 1024U);
+inline constexpr std::uint32_t kTagBits = 32U - kPositionBits;  // top hash bits
+static_assert(kMaxSetsLog2 + kTagBits <= 32U, "the set bits (low) and the tag bits (top) of the hash are disjoint");
 static_assert(kMinSuffix == 3U + kStride - 1U, "every match of the minimum length holds one indexed trigram");
 static_assert(kMaxHistory <= kPositionMask);
 
@@ -91,8 +102,23 @@ static_assert(kMaxHistory <= kPositionMask);
     x ^= x >> 15U;
     return x;
 }
-[[nodiscard]] STRIX_PAGED_LOOKUP_HD constexpr std::uint32_t set_of(std::uint32_t hash) noexcept {
-    return hash & (kSets - 1U);
+// Index size of a slot arena whose slots hold at most `capacity_tokens` tokens: one way per indexed position.
+[[nodiscard]] STRIX_PAGED_LOOKUP_HD constexpr std::uint32_t sets_log2_for(std::uint64_t capacity_tokens) noexcept {
+    std::uint32_t log2 = kMinSetsLog2;
+    while (log2 < kMaxSetsLog2 && (std::uint64_t{kStride} << log2) < capacity_tokens) ++log2;
+    return log2;
+}
+[[nodiscard]] STRIX_PAGED_LOOKUP_HD constexpr bool valid_sets_log2(std::uint32_t sets_log2) noexcept {
+    return sets_log2 >= kMinSetsLog2 && sets_log2 <= kMaxSetsLog2;
+}
+[[nodiscard]] STRIX_PAGED_LOOKUP_HD constexpr std::uint32_t index_entries(std::uint32_t sets_log2) noexcept {
+    return kWays << sets_log2;
+}
+[[nodiscard]] STRIX_PAGED_LOOKUP_HD constexpr std::uint32_t index_bytes(std::uint32_t sets_log2) noexcept {
+    return index_entries(sets_log2) * 4U;
+}
+[[nodiscard]] STRIX_PAGED_LOOKUP_HD constexpr std::uint32_t set_of(std::uint32_t hash, std::uint32_t sets_log2) noexcept {
+    return hash & ((1U << sets_log2) - 1U);
 }
 [[nodiscard]] STRIX_PAGED_LOOKUP_HD constexpr std::uint32_t tag_of(std::uint32_t hash) noexcept { return hash >> kPositionBits; }
 [[nodiscard]] STRIX_PAGED_LOOKUP_HD constexpr std::uint32_t entry_of(std::uint32_t hash, std::uint32_t position) noexcept {
@@ -119,18 +145,18 @@ struct HistoryView {
 };
 
 // Insert the trigram that ends at committed position `position` (indexed(position), position >= 2).
-STRIX_PAGED_LOOKUP_HD inline void insert(std::uint32_t* index, std::uint32_t a, std::uint32_t b, std::uint32_t c,
-    std::uint32_t position) noexcept {
+STRIX_PAGED_LOOKUP_HD inline void insert(std::uint32_t* index, std::uint32_t sets_log2, std::uint32_t a, std::uint32_t b,
+    std::uint32_t c, std::uint32_t position) noexcept {
     const std::uint32_t hash = trigram_hash(a, b, c);
-    std::uint32_t* set = index + std::size_t{set_of(hash)} * kWays;
+    std::uint32_t* set = index + std::size_t{set_of(hash, sets_log2)} * kWays;
     for (std::uint32_t way = kWays - 1U; way != 0U; --way) set[way] = set[way - 1U];
     set[0] = entry_of(hash, position);
 }
 // Position `position` (== the size before it) has just been committed to `history` (size already counts it).
-STRIX_PAGED_LOOKUP_HD inline void index_position(std::uint32_t* index, const HistoryView& history,
+STRIX_PAGED_LOOKUP_HD inline void index_position(std::uint32_t* index, std::uint32_t sets_log2, const HistoryView& history,
     std::uint32_t position) noexcept {
     if (indexed(position) && position >= 2U)
-        insert(index, history.at(position - 2U), history.at(position - 1U), history.at(position), position);
+        insert(index, sets_log2, history.at(position - 2U), history.at(position - 1U), history.at(position), position);
 }
 
 struct Candidate {
@@ -153,14 +179,14 @@ struct Candidate {
 }
 
 // Candidate of (probe, way): probe j reads the set of the query trigram ending at q[size - j].
-[[nodiscard]] STRIX_PAGED_LOOKUP_HD inline Candidate evaluate(const std::uint32_t* index, const HistoryView& history,
-    std::uint32_t pending, std::uint32_t probe, std::uint32_t way) noexcept {
+[[nodiscard]] STRIX_PAGED_LOOKUP_HD inline Candidate evaluate(const std::uint32_t* index, std::uint32_t sets_log2,
+    const HistoryView& history, std::uint32_t pending, std::uint32_t probe, std::uint32_t way) noexcept {
     const std::uint32_t n = history.size;
     if (n < probe + 2U) return {};
     const std::uint32_t last = n - probe;
     const std::uint32_t hash = trigram_hash(history.query(last - 2U, pending), history.query(last - 1U, pending),
         history.query(last, pending));
-    const std::uint32_t entry = index[std::size_t{set_of(hash)} * kWays + way];
+    const std::uint32_t entry = index[std::size_t{set_of(hash, sets_log2)} * kWays + way];
     if (entry == 0U || (entry >> kPositionBits) != tag_of(hash)) return {};
     const std::uint32_t end = (entry & kPositionMask) - 1U + probe;
     if (end + 2U > n) return {};  // needs one committed token after the source
@@ -191,11 +217,11 @@ STRIX_PAGED_LOOKUP_HD inline void copy(const HistoryView& history, const Candida
 }
 
 // One query: the reduction of the 16 candidates in (probe, way) order, then the copy.
-STRIX_PAGED_LOOKUP_HD inline void propose(const std::uint32_t* index, const HistoryView& history, std::uint32_t pending,
-    std::uint32_t room, Proposal& out) noexcept {
+STRIX_PAGED_LOOKUP_HD inline void propose(const std::uint32_t* index, std::uint32_t sets_log2, const HistoryView& history,
+    std::uint32_t pending, std::uint32_t room, Proposal& out) noexcept {
     Candidate best;
     for (std::uint32_t c = 0; c < kCandidates; ++c) {
-        const Candidate candidate = evaluate(index, history, pending, c / kWays, c % kWays);
+        const Candidate candidate = evaluate(index, sets_log2, history, pending, c / kWays, c % kWays);
         if (better(candidate, best)) best = candidate;
     }
     copy(history, best, room, out);
@@ -239,16 +265,22 @@ private:
 };
 
 // One slot: its page table, its index image and its size. The images are what a device slot holds byte for byte.
+// capacity_tokens bounds the slot (at most 1 Mi) and sizes its index (sets_log2_for).
 class Slot {
 public:
-    explicit Slot(TokenArena& arena) : arena_(&arena), index_(kIndexEntries, 0U) {}
+    Slot(TokenArena& arena, std::uint32_t capacity_tokens)
+        : arena_(&arena), capacity_(capacity_tokens), sets_log2_(sets_log2_for(capacity_tokens)),
+          index_(index_entries(sets_log2_), 0U) {
+        if (capacity_tokens == 0U || capacity_tokens > kMaxHistory)
+            throw std::invalid_argument("paged lookup: slot capacity must be 1 .. 1 Mi tokens");
+    }
     Slot(const Slot&) = delete;
     Slot& operator=(const Slot&) = delete;
     ~Slot() { release_pages(); }
 
-    // False (nothing appended) at the 1 Mi bound or when the arena has no page left.
+    // False (nothing appended) at the slot capacity or when the arena has no page left.
     [[nodiscard]] bool append(std::uint32_t token) {
-        if (size_ == kMaxHistory) return false;
+        if (size_ == capacity_) return false;
         if ((size_ & (kHistoryPageTokens - 1U)) == 0U && (size_ >> kHistoryPageShift) == table_.size()) {
             if (arena_->free_pages() == 0U) return false;
             table_.push_back(arena_->acquire());
@@ -256,7 +288,7 @@ public:
         arena_->data()[(std::size_t{table_[size_ >> kHistoryPageShift]} << kHistoryPageShift) +
                        (size_ & (kHistoryPageTokens - 1U))] = token;
         ++size_;
-        index_position(index_.data(), view(), size_ - 1U);
+        index_position(index_.data(), sets_log2_, view(), size_ - 1U);
         return true;
     }
     // Returns the number appended.
@@ -275,17 +307,19 @@ public:
         }
         std::fill(index_.begin(), index_.end(), 0U);
         const auto history = view();
-        for (std::uint32_t p = 0; p < size_; ++p) index_position(index_.data(), history, p);
+        for (std::uint32_t p = 0; p < size_; ++p) index_position(index_.data(), sets_log2_, history, p);
     }
     void clear() { truncate(0U); }
 
     [[nodiscard]] Proposal propose(std::uint32_t pending, std::uint32_t room) const noexcept {
         Proposal out;
-        paged::propose(index_.data(), view(), pending, room, out);
+        paged::propose(index_.data(), sets_log2_, view(), pending, room, out);
         return out;
     }
     [[nodiscard]] HistoryView view() const noexcept { return {arena_->data(), table_.data(), size_}; }
     [[nodiscard]] std::uint32_t size() const noexcept { return size_; }
+    [[nodiscard]] std::uint32_t capacity() const noexcept { return capacity_; }
+    [[nodiscard]] std::uint32_t sets_log2() const noexcept { return sets_log2_; }
     [[nodiscard]] std::span<const std::uint32_t> index() const noexcept { return index_; }
     [[nodiscard]] std::span<const std::uint32_t> page_table() const noexcept { return table_; }
 
@@ -295,6 +329,7 @@ private:
         table_.clear();
     }
     TokenArena* arena_;
+    std::uint32_t capacity_ = 0, sets_log2_ = kMinSetsLog2;
     std::vector<std::uint32_t> index_;
     std::vector<std::uint32_t> table_;
     std::uint32_t size_ = 0;

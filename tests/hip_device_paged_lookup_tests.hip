@@ -2,7 +2,8 @@
 // append_kernel and query_kernel against the host owner (strix/spec/lookup/device_paged_lookup.hpp Slot) over cohorts
 // of 1, 4 and 8 lanes with replayed spans: after every round the device index images, token arena and sizes equal the
 // host's byte for byte, and every device proposal equals the host proposal (count, tokens, match length, source end).
-// A second part uploads the host images of a 1 Mi-token history and compares device queries with the host. No model.
+// A second part uploads the host images of a 1 Mi-token history (4 MiB index) and compares device queries with the
+// host. No model.
 // Prints one PASS / FAIL line; exit 0 only on PASS (exit 77: no device (ctest skip); exit 2: runtime error).
 #include "spec/lookup/device_paged_lookup_hip.hpp"
 
@@ -60,18 +61,20 @@ bool same(const paged::Proposal& a, const paged::Proposal& b) {
 
 // Host slots and their device mirror: the host maps arena pages, the device receives the page tables.
 struct Cohort {
-    std::uint32_t slots, pages;
+    std::uint32_t slots, pages, sets_log2;
     paged::TokenArena arena;
     std::vector<std::unique_ptr<paged::Slot>> host;
     DeviceBuffer<std::uint32_t> tokens, tables, indexes, sizes;
 
-    Cohort(std::uint32_t slot_count, std::uint32_t arena_pages)
-        : slots(slot_count), pages(arena_pages), arena(arena_pages),
+    Cohort(std::uint32_t slot_count, std::uint32_t arena_pages, std::uint32_t slot_capacity)
+        : slots(slot_count), pages(arena_pages), sets_log2(paged::sets_log2_for(slot_capacity)), arena(arena_pages),
           tokens(std::size_t{arena_pages} << paged::kHistoryPageShift), tables(std::size_t{slot_count} * paged::kHistoryMaxPages),
-          indexes(std::size_t{slot_count} * paged::kIndexEntries), sizes(slot_count) {
-        for (std::uint32_t s = 0; s < slot_count; ++s) host.push_back(std::make_unique<paged::Slot>(arena));
+          indexes(std::size_t{slot_count} * paged::index_entries(sets_log2)), sizes(slot_count) {
+        for (std::uint32_t s = 0; s < slot_count; ++s) host.push_back(std::make_unique<paged::Slot>(arena, slot_capacity));
     }
-    paged::hip::DeviceSlots device() const { return {tokens.data, tables.data, indexes.data, sizes.data, paged::kHistoryMaxPages}; }
+    paged::hip::DeviceSlots device() const {
+        return {tokens.data, tables.data, indexes.data, sizes.data, paged::kHistoryMaxPages, sets_log2};
+    }
     void upload_tables() {
         for (std::uint32_t s = 0; s < slots; ++s) {
             const auto table = host[s]->page_table();
@@ -84,8 +87,8 @@ struct Cohort {
         const auto device_tokens = tokens.download();
         for (std::uint32_t s = 0; s < slots; ++s) {
             check(device_sizes[s] == host[s]->size(), what);
-            check(std::memcmp(device_indexes.data() + std::size_t{s} * paged::kIndexEntries, host[s]->index().data(),
-                      paged::kIndexBytes) == 0, what);
+            check(std::memcmp(device_indexes.data() + std::size_t{s} * paged::index_entries(sets_log2), host[s]->index().data(),
+                      paged::index_bytes(sets_log2)) == 0, what);
             const auto view = host[s]->view();
             const auto* table = host[s]->page_table().data();
             for (std::uint32_t p = 0; p < host[s]->size(); ++p)
@@ -100,7 +103,8 @@ struct Cohort {
 
 void run_cohort(std::uint32_t lanes, std::uint32_t seed) {
     constexpr std::uint32_t kStride = 16U;
-    Cohort cohort(lanes, lanes * 8U);
+    // 8 pages and 8,192 tokens of capacity per slot: a 32 KiB index image each.
+    Cohort cohort(lanes, lanes * 8U, 8U * paged::kHistoryPageTokens);
     std::mt19937 random(seed);
     std::vector<std::uint32_t> lane_slot(lanes);
     for (std::uint32_t l = 0; l < lanes; ++l) lane_slot[l] = lanes - 1U - l;  // lanes are not in slot order
@@ -146,6 +150,8 @@ void run_cohort(std::uint32_t lanes, std::uint32_t seed) {
         if (round % 50U == 49U) cohort.compare_images("device images equal the host images");
     }
     cohort.compare_images("final device images equal the host images");
+    // Replayed spans (a third of the rounds) and the 6-token alphabet of the odd rounds: more than a tenth of the queries
+    // match at this index size (the host side of this loop gives 22 .. 24 % at 1, 4 and 8 lanes).
     check(hits * 10U > queries, "the cohort fixture produced lookup hits");
     std::printf("hip_device_paged_lookup_tests: %u lanes, %llu queries, %llu hits\n", lanes,
         static_cast<unsigned long long>(queries), static_cast<unsigned long long>(hits));
@@ -153,7 +159,7 @@ void run_cohort(std::uint32_t lanes, std::uint32_t seed) {
 
 // The host images of a 1 Mi-token history, uploaded: device queries equal the host over sources at several distances.
 void run_million() {
-    Cohort cohort(1U, paged::kHistoryMaxPages);
+    Cohort cohort(1U, paged::kHistoryMaxPages, paged::kMaxHistory);
     std::mt19937 random(41U);
     auto& slot = *cohort.host[0];
     std::vector<std::uint32_t> h;
@@ -178,7 +184,7 @@ void run_million() {
         // Bulk path: the host built the images; upload them whole.
         cohort.upload_tables();
         cohort.tokens.upload(cohort.arena.data(), std::size_t{cohort.pages} << paged::kHistoryPageShift);
-        cohort.indexes.upload(slot.index().data(), paged::kIndexEntries);
+        cohort.indexes.upload(slot.index().data(), paged::index_entries(cohort.sets_log2));
         const std::uint32_t size = slot.size();
         cohort.sizes.upload(&size, 1U);
         d_pending.upload(&pending, 1U);
@@ -190,7 +196,9 @@ void run_million() {
         check(same(d_proposal.download()[0], host), "1 Mi device proposal equals the host proposal");
         hits += host.match_length != 0U;
     }
-    check(hits > 50U, "the 1 Mi fixture produced lookup hits");
+    // The 4 MiB index of a 1 Mi slot keeps about 99 % of the sources of this history (host test: capacity retention;
+    // the host side of this loop finds 199 of the 200).
+    check(hits >= 180U, "the 1 Mi fixture found its sources at every distance");
     std::printf("hip_device_paged_lookup_tests: 1 Mi history, 200 queries, %llu hits\n", static_cast<unsigned long long>(hits));
 }
 

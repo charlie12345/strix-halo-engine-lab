@@ -4,10 +4,10 @@
 // device proposal are the host Slot's byte for byte.
 //
 // Device images, all indexed by slot:
-//   tokens       token arena (pages of 1,024 tokens)
-//   page_tables  [slots][table_stride] arena page of each 1,024 positions; the host maps pages before a launch
-//   indexes      [slots][65,536] index image (256 KiB per slot)
-//   sizes        [slots] committed tokens
+//   tokens        token arena (pages of 1,024 tokens)
+//   page_tables   [slots][table_stride] arena page of each 1,024 positions; the host maps pages before a launch
+//   indexes       [slots][4 << sets_log2] index image (sets_log2 of the arena: sets_log2_for(slot token capacity))
+//   sizes         [slots] committed tokens
 // A launch names its lanes by slot (lane_slot[lanes]; distinct slots). Appends of one slot are sequential in one thread:
 // the set order of the index is the order of the positions.
 #include <hip/hip_runtime.h>
@@ -25,12 +25,13 @@ struct DeviceSlots {
     std::uint32_t* indexes = nullptr;
     std::uint32_t* sizes = nullptr;
     std::uint32_t table_stride = kHistoryMaxPages;
+    std::uint32_t sets_log2 = kMinSetsLog2;
 
     __device__ __forceinline__ HistoryView view(std::uint32_t slot) const {
         return {tokens, page_tables + std::size_t{slot} * table_stride, sizes[slot]};
     }
     __device__ __forceinline__ std::uint32_t* index(std::uint32_t slot) const {
-        return indexes + std::size_t{slot} * kIndexEntries;
+        return indexes + std::size_t{slot} * index_entries(sets_log2);
     }
 };
 
@@ -65,7 +66,7 @@ __global__ __launch_bounds__(Threads) void append_kernel(AppendArgs a) {
         a.slots.tokens[(std::size_t{table[size >> kHistoryPageShift]} << kHistoryPageShift) +
                        (size & (kHistoryPageTokens - 1U))] = a.tokens[std::size_t{lane} * a.stride + i];
         ++size;
-        index_position(index, HistoryView{a.slots.tokens, table, size}, size - 1U);
+        index_position(index, a.slots.sets_log2, HistoryView{a.slots.tokens, table, size}, size - 1U);
     }
     a.slots.sizes[slot] = size;
 }
@@ -80,7 +81,8 @@ __global__ __launch_bounds__(Threads) void query_kernel(QueryArgs a) {
     const HistoryView history = a.slots.view(slot);
     const std::uint32_t pending = a.pending[lane];
     if (threadIdx.x < kCandidates) {
-        const Candidate candidate = evaluate(a.slots.index(slot), history, pending, threadIdx.x / kWays, threadIdx.x % kWays);
+        const Candidate candidate = evaluate(a.slots.index(slot), a.slots.sets_log2, history, pending, threadIdx.x / kWays,
+            threadIdx.x % kWays);
         lengths[threadIdx.x] = candidate.length;
         ends[threadIdx.x] = candidate.end;
     }
@@ -97,12 +99,13 @@ __global__ __launch_bounds__(Threads) void query_kernel(QueryArgs a) {
 
 inline hipError_t enqueue_append(const AppendArgs& a, std::uint32_t lanes, hipStream_t stream) {
     if (lanes == 0U) return hipSuccess;
+    if (!valid_sets_log2(a.slots.sets_log2)) return hipErrorInvalidValue;
     append_kernel<1U><<<lanes, 1, 0, stream>>>(a);
     return hipGetLastError();
 }
 inline hipError_t enqueue_query(const QueryArgs& a, hipStream_t stream) {
     if (a.lanes == 0U) return hipSuccess;
-    if (a.lanes > kMaxLanes) return hipErrorInvalidValue;
+    if (a.lanes > kMaxLanes || !valid_sets_log2(a.slots.sets_log2)) return hipErrorInvalidValue;
     query_kernel<kQueryThreads><<<a.lanes, kQueryThreads, 0, stream>>>(a);
     return hipGetLastError();
 }

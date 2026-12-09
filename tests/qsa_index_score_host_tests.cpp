@@ -104,9 +104,9 @@ int main() try {
     const auto optin = [](const char* key) -> const char* {
         return std::string_view(key) == "STRIX_PREFILL_INDEX_SCORE_WMMA" ? "1" : nullptr;
     };
-    require(resolve_prefill_options(empty) == 1U && !(kPrefillOptionsReady & score), "default mask changed");
+    require(resolve_prefill_options(empty) == kPrefillOptionsReady && !(kPrefillOptionsReady & score), "default mask changed");
     require(resolve_prefill_options(optin) == (1U | score), "opt-in missing");
-    require(resolve_prefill_options(optin, false, score) == 1U && resolve_prefill_options(optin, true) == 0U, "OFF precedence");
+    require(resolve_prefill_options(optin, false, score) == kPrefillOptionsReady && resolve_prefill_options(optin, true) == 0U, "OFF precedence");
     require(parse_prefill_option_list("index_score_wmma") == score, "named OFF switch");
     require(prefill_identity_name(1U | score) == "fp16-v1+hcout16+idxscore16", "score tag");
     require(prefill_identity_hash(0U) == UINT64_C(0xa0094634843e16ee) &&
@@ -128,7 +128,7 @@ int main() try {
     const auto tall_mask = 1U | score | kPrefillIndexScoreTall;
     require(resolve_prefill_options(tall) == tall_mask, "tall arm lost its score variant");
     require(prefill_identity_name(tall_mask, 0U, 0U) == "fp16-v1+hcout16+idxscore16-tall-v1", "tall score tag");
-    require(resolve_prefill_options(tall, false, score) == 1U && resolve_prefill_options(tall, true) == 0U,
+    require(resolve_prefill_options(tall, false, score) == kPrefillOptionsReady && resolve_prefill_options(tall, true) == 0U,
         "tall score restores incumbent with individual and master OFF");
     using Tile = QsaTallScoreTile;
     for (unsigned count : {1U, 4U, 5U, 8U, 9U}) {

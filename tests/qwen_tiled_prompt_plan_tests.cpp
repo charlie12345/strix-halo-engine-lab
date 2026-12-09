@@ -1,5 +1,8 @@
 #include "../apps/qwen_tiled_prompt_plan.hpp"
 #include "strix/known_window_output_policy.hpp"
+#include "strix/prefill_identity.hpp"
+#include <map>
+#include <string>
 #include <iostream>
 #include <memory>
 #include <set>
@@ -133,10 +136,35 @@ void prompt_packet_plan() {
         !known_window_all_rows_block_fits(16,0,staging) && !known_window_all_rows_block_fits(16,vocab,15ULL*vocab),
         "all-rows staging refuses an oversized or empty block");
 }
+// The READY prompt packet: on by default, route-gated to a FAST prompt arithmetic, with the individual and master
+// OFF controls; the plan schedule binds the admitted packet as bit 256, never the raw alias bit.
+void prompt_packet_ready_option() {
+    const unsigned pkt=prefill_option_bit(PrefillOption::prompt_packet);
+    require((kPrefillOptionsReady & pkt)!=0U && !(kPrefillOptionsCandidates & pkt),"prompt_packet is READY");
+    const auto env=[](std::map<std::string,std::string> m) {
+        return [m](const char* name) -> const char* { const auto it=m.find(name); return it==m.end()?nullptr:it->second.c_str(); };
+    };
+    require((resolve_prefill_options(env({})) & pkt)!=0U,"default ON");
+    require(!(resolve_prefill_options(env({{"STRIX_PREFILL_PROMPT_PACKET","0"}})) & pkt) &&
+        (resolve_prefill_options(env({{"STRIX_PREFILL_PROMPT_PACKET","0"}})) & prefill_option_bit(PrefillOption::hc_output_wmma)),
+        "individual env OFF removes only the packet");
+    require(!(resolve_prefill_options(env({}),false,parse_prefill_option_list("prompt_packet")) & pkt),"--prefill-disable prompt_packet");
+    require(resolve_prefill_options(env({}),true)==0U && resolve_prefill_options(env({{"STRIX_PREFILL_EXACT_FP16","1"}}))==0U,
+        "master OFF");
+    require(prompt_packet_admitted(kFastPrefillQsa,kPrefillOptionsReady) && !prompt_packet_admitted(0U,kPrefillOptionsReady) &&
+        !prompt_packet_admitted(kFastPrefillQsa,kPrefillOptionsReady&~pkt),"route gate: FAST arithmetic and the option");
+    require(prefill_identity_name(kPrefillOptionsReady,0U,0U)=="fp16-v1+hcout16+pkt-v1" &&
+        prefill_identity_hash(kPrefillOptionsReady,0U,0U)!=prefill_identity_hash(1U,0U,0U) &&
+        prefill_identity_name(1U,0U,0U)=="fp16-v1+hcout16","identity names the packet; OFF keeps the old bytes");
+    require(qwen_bridge_plan_schedule("14",true)==(12U|256U) && qwen_bridge_plan_schedule("270",false)==12U &&
+        qwen_bridge_plan_schedule("14")==12U && qwen_bridge_plan_schedule(nullptr,true)==256U,
+        "plan schedule binds the admitted packet, not the raw bit");
+}
 }
 int main() {
 try {
     prompt_packet_plan();
+    prompt_packet_ready_option();
     prompt_group_output_admission();
     for(const std::uint32_t t:{1024U,2048U,4096U,8192U})
     for(unsigned mask=0;mask<16;++mask)

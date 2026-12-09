@@ -213,8 +213,8 @@ def main():
                 if args.arm != "public-main" and kind == "state" and "logits" not in commands and \
                         not receipt.get("known_prefix_tiled_prefill"):
                     raise ValueError("state-only run did not exercise tiled prefill")
-                if args.arm == "on" and (receipt.get("prefill_identity") != "fp16-v1+hcout16" or
-                        receipt.get("prefill_options_active") != ["hc_output_wmma"]):
+                if args.arm == "on" and (receipt.get("prefill_identity") != "fp16-v1+hcout16+pkt-v1" or
+                        receipt.get("prefill_options_active") != ["hc_output_wmma", "prompt_packet"]):
                     raise ValueError("ON receipt did not report HC output WMMA")
             actual = {"logits_sha256": digest(logits) if "logits" in commands else None, "state": state_signature(state / ("session.bin" if args.state_format == "session" else "manifest.json"))}
             (directory / "signature.json").write_text(json.dumps(actual, indent=2) + "\n")

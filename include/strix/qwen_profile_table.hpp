@@ -256,6 +256,14 @@ inline constexpr Lever table[] = {
      // Route-gated: the bit is live only on the FP16 WMMA prefill route, which EXACT never resolves, so an explicit
      // =1 under EXACT keeps the reference bits (unchanged READY behaviour).
      .exact_reference = "1"},
+    // Prompt packet (gate v2 FAST PASS and TURBO PASS): the off-grid prompt remainder as one partial T-owner block.
+    // Route-gated on a fast prefill component (prompt_packet_admitted), so an explicit =1 under EXACT keeps the
+    // reference ladder; the EXACT and quality columns resolve it off, which also keeps their identity bytes.
+    {.name = "prompt_packet", .env = "STRIX_PREFILL_PROMPT_PACKET", .option = "",
+     .value = {"0", "1", "0", ""}, .builtin = "1", .kind = Kind::bit_changing,
+     .ready = {true, true, true, true}, .runnable = {true, true, true, true},
+     .target = "pkt", .off = "0", .source = "native prefill identity registry and its route/master admission", .identity = {{{"0", "v1"}, {"1", "pkt-v1"}}},
+     .exact_reference = "1"},
     {.name = "moe_small", .env = "STRIX_QPF2K_MOE_SMALL", .option = "",
      .value = {"", "", "", ""}, .builtin = "0", .kind = Kind::exact,
      .ready = {true, false, true, false}, .runnable = {true, false, true, true},

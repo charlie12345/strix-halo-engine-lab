@@ -1364,6 +1364,7 @@
 {"STRIX_PREFILL_PLE_WIDE", "flag", "on", "unclassified", "docs/getting-started/engine-reference.md"},
 {"STRIX_PREFILL_PLE_WIDE_CHECK", "flag", "off", "diagnostic", ""},
 {"STRIX_PREFILL_POST_CONV_RESIDUAL", "flag", "off", "unclassified", ""},
+{"STRIX_PREFILL_PROMPT_PACKET", "text", "site", "profile", "docs/optimizations.json"},
 {"STRIX_PREFILL_Q8_BF16", "text", "site", "profile", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
 {"STRIX_PREFILL_Q8_BF16_EPOCH", "flag", "off", "unclassified", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
 {"STRIX_PREFILL_QSA_ATTEND_TR8", "text", "site", "profile", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},

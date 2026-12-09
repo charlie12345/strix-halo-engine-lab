@@ -95,9 +95,9 @@ bool KnownPromptChunkCursor::advance() {
     static const bool merged_raw=[]{const char* v=::strix::qpf2k::raw("STRIX_QPF2K_SCHED");return v&&(std::strtoul(v,nullptr,0)&4UL)!=0UL;}();
     const bool defaults_off=qpf2k::suppressed(qpf2k::Item::sched,windows_.gsq_model());
     const bool balanced_env=balanced_raw&&!defaults_off,merged_env=merged_raw&&!defaults_off;
-    // Bit 256 (prompt packet): every remaining ladder unit in that one partial block (bit-changing; see the header).
-    static const bool packet_raw=[]{const char* v=::strix::qpf2k::raw("STRIX_QPF2K_SCHED");return v&&(std::strtoul(v,nullptr,0)&known_prefill_sched_packet_bit)!=0UL;}();
-    const bool packet_env=packet_raw&&!defaults_off;
+    // Prompt packet (READY prefill option, admitted per request): every remaining ladder unit in that one partial block
+    // (bit-changing; see known_prefill_limits.hpp).
+    const bool packet_env=request_.prompt_packet&&!defaults_off;
     // Per prompt (decided at its first unit): only where the balanced plan is bitwise equal to the ladder.
     if(balanced_<0) {
         std::vector<std::uint32_t> ladder=request_.ladder_tail_rows;

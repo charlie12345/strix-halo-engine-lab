@@ -23,6 +23,8 @@ struct QwenPlanOwner {
 struct QwenTiledPlanConfig {
     std::uint32_t rows=0, schedule=0, priming=0;
     bool tiled_start=true, suppressed=false, force_sync_priming=false;
+    // The READY prompt packet admitted on this route (prompt_packet_admitted); qwen_bridge_plan_schedule binds it as bit 256.
+    bool prompt_packet=false;
     // The existing numerical identity still binds the detailed execution/profile pair.
     // These explicit generation receipts additionally reject inconsistent metadata.
     std::array<std::uint64_t,6> initial_generations{},generations_per_row{};
@@ -36,8 +38,11 @@ struct QwenTiledPlanConfig {
 // The schedule the tiled MTP bridge (CLI --mtp, HTTP serving, cohorts) executes for a STRIX_QPF2K_SCHED value:
 // the bridge never defers a block, so bit 2 is inert there and its plan, batch certification and plan identity
 // see the schedule-12 equivalent (the default 14 and an explicit 14 alike).
-inline std::uint32_t qwen_bridge_plan_schedule(const char* sched) {
-    return static_cast<std::uint32_t>(qpf2k::effective_sched(sched?std::strtoul(sched,nullptr,0):0UL,false));
+// Bit 256 is the admitted prompt packet, never the raw environment bit (an alias that adds nothing to the default).
+inline std::uint32_t qwen_bridge_plan_schedule(const char* sched, bool prompt_packet=false) {
+    const auto bits=static_cast<std::uint32_t>(qpf2k::effective_sched(sched?std::strtoul(sched,nullptr,0):0UL,false));
+    constexpr auto packet=static_cast<std::uint32_t>(known_prefill_sched_packet_bit);
+    return prompt_packet ? bits|packet : bits&~packet;
 }
 struct QwenPlanCursor {
     QwenPlanPhase phase=QwenPlanPhase::blocks;

@@ -28,7 +28,7 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
         // partial-T numerical route for rows that single-node MTP runs serially.
         auto route_plan=tiled.numerical_plan;
         route_plan.rows=tiled.rows;
-        route_plan.schedule=qwen_bridge_plan_schedule(::strix::qpf2k::raw("STRIX_QPF2K_SCHED"));
+        route_plan.schedule=qwen_bridge_plan_schedule(::strix::qpf2k::raw("STRIX_QPF2K_SCHED"),route_plan.prompt_packet);
         route_plan.suppressed=qpf2k::suppressed(qpf2k::Item::sched,tiled.blocks->gsq_model());
         route_plan.tiled_start=true;
         route_plan.ladder=tiled.ladder_tail_rows;

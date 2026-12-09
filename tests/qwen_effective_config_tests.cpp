@@ -4231,9 +4231,9 @@ void prefill_identity_plumbing_tests() {
     set_option_env("0");
     const auto plain_options = parse({"decoder", "model.gguf", "1"});
     const auto enabled = resolved(plain_options, {});
-    expect(kPrefillOptionsReady == 1U && enabled.prefill_option_mask == kPrefillOptionsReady &&
+    expect(kPrefillOptionsReady == 257U && enabled.prefill_option_mask == kPrefillOptionsReady &&
         prefill_identity_hash(1U) == UINT64_C(17162327878354112617) &&
-        effective_config_json(enabled).find(prefill_identity_fields(1U)) != std::string::npos,
+        effective_config_json(enabled).find(prefill_identity_fields(kPrefillOptionsReady)) != std::string::npos,
         "clean supplied environment reports real READY default ON name/hash/options");
     for (const auto rows : {4096U, 32768U}) {
         for (unsigned policy = 0; policy < 3U; ++policy) {
@@ -4281,8 +4281,8 @@ void prefill_identity_plumbing_tests() {
     set_prefill_identity_override(true, 8U);
     expect(detail::prefill_identity_override().exact && detail::prefill_identity_override().disabled == 9U &&
         prefill_options_active() == 0U, "startup overrides accumulate and master restores FP16");
-    expect(resolved(plain_options, {}).prefill_option_mask == 1U &&
-        effective_config_json(enabled).find(prefill_identity_fields(1U)) != std::string::npos,
+    expect(resolved(plain_options, {}).prefill_option_mask == kPrefillOptionsReady &&
+        effective_config_json(enabled).find(prefill_identity_fields(kPrefillOptionsReady)) != std::string::npos,
         "global master override and later process state cannot suppress captured READY configuration");
     expect(prefill_identity_name() == "fp16-v1" && prefill_identity_hash() == prefill_identity_hash(0U) && prefill_identity_hash(0U) == UINT64_C(11531825512229770990),
         "plain FP16 name and hash agree with the active set");

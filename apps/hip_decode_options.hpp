@@ -2032,7 +2032,12 @@ inline void apply_default_known_prefill_tail_rows(Options& options, const char* 
         // blocks, without the units bit 4 merges into the T owner.
         const std::uint64_t left = balanced ? options.tokens.size() % strix::known_prefill_balanced_granule : options.tokens.size() % t;
         // Bit 256 (prompt packet): every unit the ladder uses after the T blocks runs in the T owner's one partial block.
-        const bool packet = !balanced && (bits & strix::known_prefill_sched_packet_bit) != 0UL && terminal;
+        // Only when the drivers will run it (the admitted READY option): an explicit bit with the option off must not
+        // prune tail owners the ladder still needs. The default-on packet keeps these owners (memory only).
+        const bool packet = !balanced && (bits & strix::known_prefill_sched_packet_bit) != 0UL && terminal &&
+            strix::prompt_packet_admitted(numerical_profile_pair(options).fast_components,
+                options.resolved_prefill_option_mask.value_or(strix::resolve_prefill_options(
+                    [](const char* name) { return std::getenv(name); }, options.prefill_exact_fp16, options.prefill_disabled)));
         const bool merged = !balanced && ((bits & 4UL) != 0UL || packet) && terminal;
         std::vector<std::uint32_t> used;
         std::uint64_t m = left;

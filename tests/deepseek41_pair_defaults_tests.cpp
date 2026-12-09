@@ -245,6 +245,39 @@ void test_off_switches() {
         check(!has_arg(r, "--tp-attention") && !has_arg(r, "--engram-direct"), name + ": --no-tp-attention / --engram-mapped");
         check(!has_arg(w.run(app, {MODEL, "--transport", "single"}), "--tp-attention"), name + ": one rank: no TP attention");
     }
+    {   // The batch tool's --mode spec resolves the same drafter and vocabulary the server resolves (one discovery).
+        World w;
+        const std::vector<std::string> spec = {MODEL, "--rank", "0", "--transport", "usb4auto", "--mode", "spec"};
+        const auto b = w.run(pd::App::batch, spec);
+        const auto s = w.run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto"});
+        check(flags(b.args).at("--draft") == DRAFT && flags(s.args).at("--dspark") == DRAFT, "batch spec: the server's drafter");
+        check(flags(b.args).at("--vocab") == "auto:" + PACKS + "/vocab" &&
+              flags(b.args).at("--vocab") == flags(s.args).at("--dspark-vocab"), "batch spec: the server's vocabulary");
+        check(!has_arg(w.run(pd::App::batch, {MODEL, "--rank", "0", "--transport", "usb4auto"}), "--draft"),
+              "batch: no drafter outside --mode spec");
+        auto own = spec;
+        own.insert(own.end(), {"--draft", "/x/mine.gguf", "--vocab", "full"});
+        const auto o = w.run(pd::App::batch, own);
+        check(std::count(o.args.begin(), o.args.end(), "--draft") == 1 && flags(o.args).at("--draft") == "/x/mine.gguf" &&
+              std::count(o.args.begin(), o.args.end(), "--vocab") == 1, "batch spec: explicit --draft / --vocab win, never doubled");
+        auto keep_vocab = spec;
+        keep_vocab.insert(keep_vocab.end(), {"--vocab", "full"});
+        const auto kv = w.run(pd::App::batch, keep_vocab);
+        check(flags(kv.args).at("--draft") == DRAFT && flags(kv.args).at("--vocab") == "full", "batch spec: explicit --vocab kept");
+        w.env["STRIX_DS41_SPEC_ARBITER"] = "1";
+        check(!has_arg(w.run(pd::App::batch, spec), "--draft"), "batch spec: the arbiter's copy windows add no drafter");
+        w.env.erase("STRIX_DS41_SPEC_ARBITER");
+        w.env["STRIX_MTP"] = "0";
+        check(!has_arg(w.run(pd::App::batch, spec), "--draft"), "batch spec: STRIX_MTP=0 adds no drafter");
+        w.env.erase("STRIX_MTP");
+        w.files.erase(DRAFT);
+        const auto none = w.run(pd::App::batch, spec);
+        check(!has_arg(none, "--draft") &&
+                  std::find_if(none.notices.begin(), none.notices.end(), [](const std::string& n) {
+                      return n.find("batch DSpark off (no *") != std::string::npos;
+                  }) != none.notices.end(),
+              "batch spec: no drafter asset: one notice, no --draft");
+    }
     {
         const World w;
         const auto r = w.run(pd::App::serve, {MODEL, "--rank", "0", "--transport", "usb4auto", "--no-dspark"});

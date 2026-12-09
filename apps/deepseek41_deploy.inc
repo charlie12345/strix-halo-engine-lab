@@ -1,5 +1,5 @@
 // Included in the serve app's anonymous namespace, after its options and host sizing helpers.
-// Needs strix/deploy/binding.hpp included before this file (outside any namespace).
+// Needs strix/deploy/binding.hpp and strix/serve/deployment.hpp included before this file (outside any namespace).
 // No device allocation or weight loading is permitted in this provider.
 class Ds41FootprintProvider final : public strix::deploy::FootprintProvider {
 public:
@@ -133,4 +133,20 @@ void resolve_live_deployment(Args& a, std::uint32_t rank, strix::dist::Transport
     a.context = plan.chosen.context; a.slots = plan.chosen.slots;
     a.deployment_plan = std::make_shared<const strix::deploy::Plan>(std::move(plan));
     std::fprintf(stderr, "deploy: id=%s topology=tp2 context=%u slots=%u\n", id.c_str(), a.context, a.slots);
+}
+
+// The worker status a replica router admits on, one binding for every serve route (legacy lead/follow and the shared
+// cohort): the agreed --deploy plan, the execution identity and the capacity. Equal launches publish equal identities
+// whichever route serves, so a strict --pair router admits the default (cohort) worker as it admits the legacy one.
+// capacity runs on HTTP threads and must be thread-safe.
+void bind_worker_status(strix::serve::DeploymentCallbacks& d, const Args& a, std::string identity,
+                        std::function<strix::serve::ServeCapacity()> capacity) {
+    if (identity.empty()) throw std::invalid_argument("worker status: empty execution identity");
+    if (!capacity) throw std::invalid_argument("worker status: no capacity provider");
+    if (a.deployment_plan) {  // --deploy: the agreed plan, immutable for the life of the process
+        d.deployment_json = [plan = a.deployment_plan] { return plan->to_json(); };
+        d.deployment_id = [plan = a.deployment_plan] { return plan->hash(); };
+    }
+    d.execution_identity = [id = std::move(identity)] { return id; };
+    d.capacity_provider = std::move(capacity);
 }

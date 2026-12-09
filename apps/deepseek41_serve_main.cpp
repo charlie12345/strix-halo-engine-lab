@@ -487,6 +487,9 @@ std::string dspark_markov_identity(const Args& a) {
 // the model content, the resolved profile and lever fingerprint, the route / prefix namespace and drafter, the layer
 // count and the token-relevant serve flags, and the request contract (sampled acceptance, default max tokens, default
 // thinking, the served model id). Both ranks' hello already compares the same model, profile and route.
+// Defined in deepseek41_deploy.inc (host fixture: tests/deepseek41_deploy_host_tests.cpp); both serve routes call it.
+void bind_worker_status(serve::DeploymentCallbacks& d, const Args& a, std::string identity,
+                        std::function<serve::ServeCapacity()> capacity);
 std::string execution_identity(const Args& a) {
     const auto ns = strix::deepseek41::prefix_namespace_from_env(strix::ds41::expert_tp::enabled_from_env()).text;
     const auto route = fnv(strix::deepseek41::sched::serve_identity_text(
@@ -2489,18 +2492,13 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         state.kv_bytes_free = fwd.pool_free_bytes();
     }
     serve::GenerationQueue queue(a.max_queue);
-    if (a.deployment_plan) {  // --deploy: the agreed plan, immutable for the life of the process
-        config.deployment.deployment_json = [plan = a.deployment_plan] { return plan->to_json(); };
-        config.deployment.deployment_id = [plan = a.deployment_plan] { return plan->hash(); };
-    }
     // The execution this worker serves (replica router admission, dispatch check): equal on equal launches.
-    config.deployment.execution_identity = [id = execution_identity(a)] { return id; };
-    config.deployment.capacity_provider = [&] {
+    bind_worker_status(config.deployment, a, execution_identity(a), [&] {
         const auto q = queue.snapshot();
         const std::lock_guard lock(state.mutex);
         return serve::ServeCapacity{a.slots, state.busy,
             a.pool ? std::optional<std::uint64_t>{state.kv_bytes_free} : std::nullopt, q.queued};
-    };
+    });
     config.on_drain = [&] {
         state.draining.store(true);
         queue.shutdown();  // queued requests end, new ones are refused; running ones finish
@@ -4833,6 +4831,13 @@ void serve_cohort(Args a, BatchForward& fwd, strix::dist::Communicator& comm, Wa
         config.api_key = key;
     }
     cohort.configure_api(config);
+    // The cohort route is the default worker: it publishes the same identity as the legacy route, and its capacity from
+    // the shared queue (running lanes and queued requests). KV credit is unknown here (null, never invented).
+    bind_worker_status(config.deployment, a, execution_identity(a), [&queue, slots = a.slots] {
+        const auto q = queue.snapshot();
+        return serve::fixed_slot_capacity(slots, q.running, q.queued, std::nullopt);
+    });
+    config.on_drain = [&queue] { queue.shutdown(); };  // queued requests end, new ones are refused; running ones finish
     config.route_data = [existing = std::move(config.route_data), &ops](const serve::HttpRequest& request)
         -> std::optional<serve::Json> {
         auto out = existing ? existing(request) : std::nullopt;

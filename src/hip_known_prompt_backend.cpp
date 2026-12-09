@@ -115,7 +115,8 @@ struct HipKnownPromptBackend::Impl {
         if (timing)
             std::fprintf(stderr, "teacher block %llu rows: download %.1f ms\n", static_cast<unsigned long long>(rows),
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - copy_start).count());
-        const std::span<const float> all(staging, static_cast<std::size_t>(staging_values));
+        // The block's rows only (a partial owner block fills the head of the staging buffer).
+        const std::span<const float> all(staging, static_cast<std::size_t>(rows * vocab_size));
         all_rows_sink(tokens, position, all);
         const auto last = all.subspan(static_cast<std::size_t>((rows - 1U) * vocab_size), static_cast<std::size_t>(vocab_size));
         std::copy(last.begin(), last.end(), terminal.begin());

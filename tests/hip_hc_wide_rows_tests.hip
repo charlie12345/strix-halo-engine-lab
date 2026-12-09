@@ -8,6 +8,7 @@
 #include "core/hc_prefill_down.hpp"
 #include "strix/prefill_identity.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/moe_routed_merge.hpp"
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <array>
@@ -475,6 +476,129 @@ void compare_inject_norm(std::uint32_t rows, bool combine, bool in_place, unsign
     std::cout << "inject norm rows " << rows << (combine ? " combine" : "") << (in_place ? " in place" : "") << " flavor " << flavor << ": "
               << expected.size() << " bytes" << (down_i8 ? " including INT8 operands" : "") << ", differ " << differ << '\n';
     if (differ) throw std::runtime_error("qpf2k inject norm differs from the window kernel at byte " + std::to_string(first));
+}
+
+// PF-2 fused routed merge (strix/moe_routed_merge.hpp): qpf2k_launch_inject_merge_norm against the incumbent pair,
+// the K-quant prompt merge (a test-local copy of its arithmetic: fmaf over k ascending from 0, its BF16 rule, its
+// zeroing / status rules) writing the routed row, then the combine inject norm. Every written byte (streams,
+// combined, normalized, INT8 down operands) and the reported status must match.
+// form 0: FP32 slots; 1: FP32 slots, H32 experts (zeroing); 2: BF16 route slots (zeroing).
+void compare_inject_merge_norm(std::uint32_t rows, unsigned form, bool in_place, unsigned flavor, std::uint32_t top_k,
+    hipStream_t stream, const strix::HipHyperMixLauncherConfig& geometry, bool down_i8 = false) {
+    const auto hidden_size = geometry.hidden_size, streams = geometry.hc_count;
+    const auto width = hidden_size * streams;
+    const bool bf16_slots = form == 2U, h32 = form == 1U, zeroing = strix::moe_merge::zeroing_form(h32, bf16_slots);
+    std::mt19937 rng(4242U + rows * 3U + form * 7U + flavor * 11U + top_k);
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    const auto bf16 = [](float v) {
+        return static_cast<std::uint16_t>(strix::moe_merge::merge_bf16_bits(std::bit_cast<std::uint32_t>(v)));
+    };
+    const std::uint64_t hs = (width + 64U) * 2ULL, ds = (hidden_size + 32U) * 2ULL, gs = 32U,
+        ns = (width + geometry.lowrank + 64U) * 4ULL, ws = (top_k + 3U) * 4ULL;
+    std::vector<std::uint16_t> hyper(rows * hs / 2U), hidden(rows * ds / 2U);
+    for (auto& x : hyper) x = bf16(normal(rng));
+    for (auto& x : hidden) x = bf16(normal(rng));
+    // Route slots [row][k][hidden] and weights (padded row stride); flavor 1 plants non-finite slot values, flavor 2
+    // large values whose chain sums cancel, flavor 3 envelope errors on some rows.
+    const std::size_t slots = static_cast<std::size_t>(rows) * top_k * hidden_size;
+    std::vector<float> raw32(slots), weights(rows * ws / 4U, 0.0F);
+    std::vector<std::uint16_t> raw16(bf16_slots ? slots : 0U);
+    for (std::size_t i = 0; i < slots; ++i) {
+        float v = normal(rng);
+        if (flavor == 2U && i % 97U < 2U) v *= 3.0e4F;
+        if (flavor == 1U && i % 5003U == 17U) v = std::bit_cast<float>(i % 2U ? 0x7f800000U : 0x7fc00011U);
+        if (bf16_slots) { raw16[i] = bf16(v); raw32[i] = std::bit_cast<float>(std::uint32_t{raw16[i]} << 16U); }
+        else raw32[i] = v;
+    }
+    for (std::uint32_t r = 0; r < rows; ++r)
+        for (std::uint32_t k = 0; k < top_k; ++k) weights[r * ws / 4U + k] = std::abs(normal(rng)) / static_cast<float>(top_k);
+    std::vector<unsigned> status(static_cast<std::size_t>(rows) * strix::moe_merge::status_words_per_row, 0U);
+    if (flavor == 3U) for (std::uint32_t r = 1; r < rows; r += 7U) status[strix::moe_merge::status_words_per_row * r] = 2U << (r % 3U);
+    const unsigned csr = 0U;
+    // The standalone merge, element by element.
+    std::vector<std::uint16_t> routed(rows * ds / 2U, 0U);
+    unsigned expected_or = 0U;
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        const unsigned error = status[strix::moe_merge::status_words_per_row * r] | (zeroing ? csr : 0U);
+        expected_or |= error;
+        for (std::uint32_t p = 0; 2U * p < hidden_size; ++p) {
+            float a = 0.0F, b = 0.0F;
+            for (std::uint32_t k = 0; k < top_k; ++k) {
+                const float w = weights[r * ws / 4U + k];
+                const std::size_t at = (static_cast<std::size_t>(r) * top_k + k) * hidden_size + 2U * p;
+                a = std::fma(w, raw32[at], a);
+                b = std::fma(w, raw32[at + 1U], b);
+            }
+            const auto rule = [](float x) {
+                const std::uint32_t u = std::bit_cast<std::uint32_t>(x);
+                if ((u & 0x7f800000U) == 0x7f800000U) return (u >> 16U) | ((u & 0xffffU) ? 0x40U : 0U);
+                return (u + 0x7fffU + ((u >> 16U) & 1U)) >> 16U;
+            };
+            std::uint32_t word = rule(a) | (rule(b) << 16U);
+            if (zeroing && error) word = 0U;
+            else if (zeroing && (!std::isfinite(a) || !std::isfinite(b))) { word = 0U; expected_or |= strix::moe_merge::projection_nonfinite; }
+            routed[r * ds / 2U + 2U * p] = static_cast<std::uint16_t>(word);
+            routed[r * ds / 2U + 2U * p + 1U] = static_cast<std::uint16_t>(word >> 16U);
+        }
+    }
+    std::vector<float> gates(rows * gs / 4U), norm(width);
+    for (auto& g : gates) g = 2.0F / (1.0F + std::exp(-normal(rng)));
+    for (auto& w : norm) w = 1.0F + 0.1F * normal(rng);
+    Buffer bh(hyper.size() * 2U), bs(hyper.size() * 2U), bd(hidden.size() * 2U), br(routed.size() * 2U), bg(gates.size() * 4U),
+        bc(hidden.size() * 2U), bn(static_cast<std::size_t>(rows) * ns), bw(norm.size() * 4U),
+        braw(bf16_slots ? raw16.size() * 2U : raw32.size() * 4U), bwt(weights.size() * 4U), bst(status.size() * 4U),
+        bcsr(4U), bor(4U);
+    const auto code_bytes = static_cast<std::size_t>(rows) * width;
+    Buffer codes(down_i8 ? code_bytes : 1U), deltas(down_i8 ? code_bytes / 32U * sizeof(float) : 1U);
+    bg.upload(gates); bw.upload(norm); br.upload(routed); bwt.upload(weights); bst.upload(status);
+    bcsr.upload(std::vector<unsigned>{csr});
+    if (bf16_slots) braw.upload(raw16); else braw.upload(raw32);
+    const auto run = [&](bool fused) {
+        bh.upload(hyper);
+        bd.upload(hidden);
+        for (Buffer* b : {&bs, &bc, &bn}) check(hipMemset(b->p, 0xa5, b->n), "poison");
+        check(hipMemset(bor.p, 0, 4U), "clear status");
+        if (down_i8) {
+            check(hipMemset(codes.p, fused ? 0x5a : 0xa5, codes.n), "poison HC codes");
+            check(hipMemset(deltas.p, fused ? 0x5a : 0xa5, deltas.n), "poison HC scales");
+        }
+        check(hipDeviceSynchronize(), "poison drain");
+        strix::testing::Qpf2kInjectNormTestViews v;
+        v.hyper = bh.p; v.hyper_stride = hs;
+        v.streams = in_place ? bh.p : bs.p; v.streams_stride = hs;
+        v.hidden = bd.p; v.hidden_stride = ds;
+        v.combined = in_place ? bd.p : bc.p; v.combined_stride = ds;
+        if (fused) {
+            v.rawdots = braw.p; v.rawdots_bf16 = bf16_slots; v.merge_h32 = h32;
+            v.route_weights = static_cast<const float*>(bwt.p); v.route_weights_stride = ws;
+            v.merge_status = static_cast<const unsigned*>(bst.p);
+            v.merge_csr_status = zeroing ? static_cast<const unsigned*>(bcsr.p) : nullptr;
+            v.merge_status_or = static_cast<unsigned*>(bor.p);
+            v.top_k = top_k;
+        } else { v.routed = br.p; v.routed_stride = ds; }
+        v.gates = static_cast<const float*>(bg.p); v.gates_stride = gs;
+        v.normalized = static_cast<float*>(bn.p); v.normalized_stride = ns;
+        v.norm = static_cast<const float*>(bw.p);
+        v.rows = rows;
+        if (down_i8) { v.down_codes = static_cast<std::int8_t*>(codes.p); v.down_deltas = static_cast<float*>(deltas.p); }
+        strix::testing::enqueue_qpf2k_inject_norm_test(geometry, v, false, stream);
+        check(hipStreamSynchronize(stream), "inject merge norm");
+        auto out = bh.download();
+        for (const auto& b : {bs.download(), bd.download(), bc.download(), bn.download()}) out.insert(out.end(), b.begin(), b.end());
+        if (down_i8) for (const auto& b : {codes.download(), deltas.download()}) out.insert(out.end(), b.begin(), b.end());
+        return out;
+    };
+    const auto expected = run(false), actual = run(true);
+    unsigned reported = 0U;
+    check(hipMemcpy(&reported, bor.p, 4U, hipMemcpyDeviceToHost), "status");
+    std::size_t differ = 0, first = 0;
+    for (std::size_t i = 0; i < expected.size(); ++i)
+        if (expected[i] != actual[i]) { if (!differ) first = i; ++differ; }
+    std::cout << "inject merge norm rows " << rows << " form " << form << " top_k " << top_k << (in_place ? " in place" : "")
+              << " flavor " << flavor << (down_i8 ? " int8" : "") << ": " << expected.size() << " bytes, differ " << differ
+              << ", status " << reported << "/" << expected_or << '\n';
+    if (differ) throw std::runtime_error("fused routed merge differs from merge + inject norm at byte " + std::to_string(first));
+    if (reported != expected_or) throw std::runtime_error("fused routed merge reported a different status");
 }
 
 constexpr unsigned kOutput3Bands[] = {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 12U, 16U, 24U, 32U, 48U, 64U};
@@ -1428,6 +1552,12 @@ int main(int argc, char** argv) try {
         compare_inject_norm(16U, false, false, 1U, stream, qwen4, true);
         compare_inject_norm(24U, true, true, 3U, stream, qwen4, true);
         compare_inject_norm(264U, true, false, 2U, stream, qwen4, true);
+        for (const std::uint32_t rows : {16U, 264U})
+            for (unsigned form = 0; form < 3U; ++form)
+                for (unsigned flavor = 0; flavor < 4U; ++flavor)
+                    compare_inject_merge_norm(rows, form, flavor % 2U == 1U, flavor, 8U, stream, qwen4);
+        compare_inject_merge_norm(24U, 2U, true, 3U, 1U, stream, qwen4, true);
+        compare_inject_merge_norm(40U, 1U, false, 1U, 8U, stream, qwen4, true);
         check(hipStreamDestroy(stream), "stream");
         return 0;
     }
@@ -1466,6 +1596,9 @@ int main(int argc, char** argv) try {
                     for (unsigned flavor = 0; flavor < 5U; ++flavor) compare_inject_norm(rows, combine, in_place, flavor, stream);
         compare_inject_norm(8192U, true, true, 2U, stream);
         compare_inject_norm(8192U, false, true, 0U, stream);
+        for (unsigned form = 0; form < 3U; ++form)
+            for (unsigned flavor = 0; flavor < 4U; ++flavor)
+                compare_inject_merge_norm(40U, form, flavor % 2U == 0U, flavor, flavor == 2U ? 1U : 8U, stream, config(true));
         // Non-finite scales and inputs: the qpf2k output against the wide2 output it replaces (same chains, so NaN payloads too).
         for (const bool bf16 : {true, false}) for (const std::uint32_t rows : {40U, 264U}) compare(rows, bf16, 3U, 1U, 4U, stream, 1U, 1U);
         for (const unsigned form : {3U, 5U, 6U}) compare(264U, true, 3U, 1U, form, stream, 1U, 1U);

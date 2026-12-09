@@ -27,6 +27,7 @@
 #include "core/hip_q8_c1_gemv.hpp"
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
 #include "strix/prefill_identity.hpp"
+#include "strix/moe_routed_merge.hpp"
 #include "hip_prefill_pool.hpp"
 #include "strix/dispatch_fuse.hpp"
 #include "strix/hip_lane_chain_hyper_output_tests.hpp"
@@ -8003,10 +8004,11 @@ void testing::enqueue_qpf2k_inject_norm_test(const HipHyperMixLauncherConfig& co
     hipStream_t stream) {
     if (!hc_prompt_wmma_geometry(config.hidden_size, config.hc_count, config.lowrank) || !v.rows ||
         !v.hyper || !v.streams || !v.hidden || !v.gates || !v.normalized || !v.norm || (v.routed && !v.combined) ||
+        (v.rawdots && (v.routed || reference || v.norm_only)) ||
         ((v.down_codes == nullptr) != (v.down_deltas == nullptr)) ||
         (v.down_codes && (v.recompute_inverse || v.rows % kWindowRows)))
         throw std::invalid_argument("qpf2k inject norm test views invalid");
-    const bool combine = v.routed != nullptr;
+    const bool combine = v.routed != nullptr || v.rawdots != nullptr;
     const auto row = [](const void* base, std::uint64_t stride, std::uint32_t r) {
         return reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(base) + static_cast<std::uint64_t>(r) * stride);
     };
@@ -8026,7 +8028,13 @@ void testing::enqueue_qpf2k_inject_norm_test(const HipHyperMixLauncherConfig& co
             a.mirror = reinterpret_cast<std::uint16_t*>(a.normalized); a.mirror_stride = a.normalized_stride;
         }
         a.norm = v.norm; a.count = v.rows; a.hidden_size = config.hidden_size; a.epsilon = config.rms_epsilon;
-        qpf2k_launch_inject_norm(a, combine, config, stream);
+        if (v.rawdots) {
+            Qpf2kRoutedMergeRows m{};
+            m.rawdots = v.rawdots; m.weights = v.route_weights; m.weight_stride = v.route_weights_stride;
+            m.status = v.merge_status; m.csr_status = v.merge_csr_status; m.status_or = v.merge_status_or;
+            m.top_k = v.top_k; m.bf16_slots = v.rawdots_bf16; m.h32 = v.merge_h32;
+            qpf2k_launch_inject_merge_norm(a, m, config, stream);
+        } else qpf2k_launch_inject_norm(a, combine, config, stream);
         check_hip(hipGetLastError(), "qpf2k inject norm test launch");
         return;
     }

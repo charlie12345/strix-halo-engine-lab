@@ -693,6 +693,17 @@ struct Qpf2kInjectNormRows {
     float* next_gates = nullptr;
     std::uint64_t next_gates_stride = 0;
 };
+// PF-2 routed operand of the fused prologue (strix/moe_routed_merge.hpp): the route slots and weights of the inject
+// rows, row r at the same r as Qpf2kInjectNormRows (the caller offsets both to one MoE pass's rows).
+struct Qpf2kRoutedMergeRows {
+    const void* rawdots = nullptr;   // [row][top_k][hidden]: FP32, or BF16 route words (bf16_slots)
+    const float* weights = nullptr; std::uint64_t weight_stride = 0; // route weights, row r at weights + r * stride bytes
+    const unsigned* status = nullptr;     // envelope status words, row r at status + 64 r (null: no status)
+    const unsigned* csr_status = nullptr; // CSR summary word, zeroing forms only (null: none)
+    unsigned* status_or = nullptr;        // OR of every row's status and projection_nonfinite (null: not reported)
+    std::uint32_t top_k = 0;
+    bool bf16_slots = false, h32 = false;
+};
 template <typename T> __device__ __forceinline__ T* qpf2k_row(T* base, std::uint64_t stride, std::uint32_t row) {
     return reinterpret_cast<T*>(reinterpret_cast<std::uintptr_t>(base) + static_cast<std::uint64_t>(row) * stride);
 }
@@ -733,4 +744,34 @@ void qpf2k_launch_inject_norm(const Qpf2kInjectNormRows& a, bool combine,
     };
     if (!strix::core::hc::with_geometry(HcPromptGeometries{}, config.hidden_size, config.hc_count, config.lowrank, launch))
         throw std::invalid_argument("HC inject norm geometry not compiled");
+}
+
+// PF-2 integration hook (EXACT): one launch of routed top-k merge + shared add + HC inject + inverse RMS with the
+// normalized / recompute / INT8-down / next-inject epilogue that qpf2k_launch_inject_norm(a, combine = true, ...) would
+// run after the standalone merge wrote a.routed. Same bits as that pair of launches (a.routed is ignored); the MoE
+// prompt route binds it where its pass covers the inject rows (strix::moe_merge::fused_inject_admitted) and then skips
+// its own merge launch. The recompute form uses the per-chunk owner tile instead of SharedCombine's wave-0 form (same
+// packets, same bits).
+void qpf2k_launch_inject_merge_norm(const Qpf2kInjectNormRows& a, const Qpf2kRoutedMergeRows& m,
+    const HipHyperMixLauncherConfig& config, hipStream_t stream) {
+    if (!m.rawdots || !m.weights || !m.top_k || (m.bf16_slots && m.h32))
+        throw std::invalid_argument("HC inject merge operands invalid");
+    const auto launch = [&]<class G>() {
+        const auto form = [&]<class Merge>() {
+            const auto go = [&]<bool Recompute, bool DownI8 = false, bool NextInject = false>() {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
+                    HIP_KERNEL_NAME(qpf2k_inject_norm_kernel<true, Recompute, G, DownI8, NextInject, false, Qpf2kRoutedMerge<Merge>>),
+                    dim3(a.count), dim3(32U * G::streams), 0, stream, a, Qpf2kRoutedMerge<Merge>{m});
+            };
+            if (a.recompute_inverse) go.template operator()<true>();
+            else if (a.next_inject) go.template operator()<false, true, true>();
+            else if (a.down_codes) go.template operator()<false, true>();
+            else go.template operator()<false>();
+        };
+        if (m.bf16_slots) form.template operator()<Qpf2kMergeForm<std::uint16_t, false>>();
+        else if (m.h32) form.template operator()<Qpf2kMergeForm<float, true>>();
+        else form.template operator()<Qpf2kMergeForm<float, false>>();
+    };
+    if (!strix::core::hc::with_geometry(HcPromptGeometries{}, config.hidden_size, config.hc_count, config.lowrank, launch))
+        throw std::invalid_argument("HC inject merge norm geometry not compiled");
 }

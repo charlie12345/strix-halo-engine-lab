@@ -54,6 +54,13 @@ epilogue runs on all 32 lanes instead of lane 0 (same scalar operations, same
 bytes). Exact prefill, Q4_K_M, en_chat, interleaved A/B: 470/448 -> 490/470
 tok/s at 512/2K, 427 -> 444 at 8K (+4-5 %). `STRIX_G4_ROWS_GATE_SPLIT=1` restores two linears
 plus the separate gelu product.
+`STRIX_G4_ROWS_VOPD=1` (opt-in until its device bench) runs the 4x16x2 two-tile shape's multiply-add step as the
+shared generated VOPD block `src/core/hip_exact_rows_vopd.inc` (`tools/gen_exact_rows_vopd.py`): the same products
+and the same ascending additions per accumulator, every `v_mul_f32`/`v_add_f32` pair issued as one dual
+instruction (main block 984 -> 695 VALU issue slots per 512 multiply-adds; the compiler pairs about 45 %).
+`tests/exact_rows_vopd_test.py` executes the generated program in binary32 against the reference order; the
+device gate below memcmps it against the slices. A wave64 build of this file gives the same bytes but runs
+16 % slower (FP32 multiply/add take two passes in wave64 on gfx1151), so the file stays wave32.
 `STRIX_G4_ROWS_TILE=0..7` forces one tile shape (same bytes);
 `STRIX_G4_PREFILL_EXACT_MANYROW=0` uses the eight-row slices. Calls of at most
 eight rows, unaligned widths and mixed gate/up formats always use the slices.

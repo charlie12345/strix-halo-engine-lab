@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <string_view>
 #include "strix/levers.hpp"
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "core/hip_exact_rows_vopd.inc"
 
 namespace strix::gemma4::gpu {
 namespace {
@@ -28,11 +30,14 @@ template <WeightFormat Format, bool M24, class C> __device__ inline float decode
     else
         return c.at(e);
 }
+// Vopd: the 16-row x 4-output step runs as the shared hand-paired VOPD block (src/core/hip_exact_rows_vopd.inc):
+// same products, same ascending per-accumulator additions, same wave_sum; only the issue schedule changes.
 template <WeightFormat Format, bool Gate, unsigned T, unsigned R, unsigned G, unsigned S, bool M24,
-          bool HardwareHalf = false>
+          bool HardwareHalf = false, bool Vopd = false>
 __global__ void __launch_bounds__(256) rows_linear_kernel(LinearView w, LinearView up, const float* x, unsigned rows,
                                                          float* out, unsigned* failure, bool hardware_half) {
     static_assert(4U % G == 0U && (R * 32U * G) % 256U == 0U && (S == 1U || S == 2U));
+    static_assert(!Vopd || ((Gate ? 2U * T : T) == 4U && R == 16U && G == 2U), "VOPD step is 16 rows x 4 outputs");
     __shared__ float4 tiles[S * R * G * 32U];
     const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U;
     const unsigned first = (blockIdx.y * tile_waves + wave) * T, row0 = blockIdx.x * R;
@@ -47,6 +52,8 @@ __global__ void __launch_bounds__(256) rows_linear_kernel(LinearView w, LinearVi
         uptr[t] = Gate ? up.data + std::size_t(o) * up.row_bytes : wp[t];
     }
     float acc[T][R] = {}, uacc[T][R] = {};
+    // Vopd accumulators: accv[4 r + j], j < T the plain (or gate) outputs, j >= T the up outputs of the fused tile.
+    float accv[Vopd ? 64U : 1U] = {};
     for (unsigned b = 0; b < blocks; ++b) {
         const unsigned c = b * 32U + lane;
         const bool active = c < chunks && first < w.outputs;
@@ -86,6 +93,17 @@ __global__ void __launch_bounds__(256) rows_linear_kernel(LinearView w, LinearVi
                             if constexpr (Gate)
                                 uv[t][k] = decoded<Format, M24>(u[t], (h * G + g) * 4U + k);
                         }
+                    if constexpr (Vopd) {
+                        float wv[16];
+#pragma unroll
+                        for (unsigned j = 0; j < 4U; ++j)
+#pragma unroll
+                            for (unsigned k = 0; k < 4; ++k)
+                                wv[4U * j + k] = j < T ? v[j % T][k] : uv[j % T][k];
+                        exact_rows_vopd_16x4(
+                            accv, wv, static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(&tile[g * 32U + lane])));
+                        continue;
+                    }
 #pragma unroll
                     for (unsigned rr = 0; rr < R; ++rr) {
                         const float4 in4 = tile[(rr * G + g) * 32U + lane];
@@ -103,6 +121,16 @@ __global__ void __launch_bounds__(256) rows_linear_kernel(LinearView w, LinearVi
                 }
             }
         }
+    }
+    if constexpr (Vopd) {
+#pragma unroll
+        for (unsigned rr = 0; rr < R; ++rr)
+#pragma unroll
+            for (unsigned t = 0; t < T; ++t) {
+                acc[t][rr] = accv[4U * rr + t];
+                if constexpr (Gate)
+                    uacc[t][rr] = accv[4U * rr + T + t];
+            }
     }
     if constexpr (Gate) {
         // Pair p = t * R + rr is reduced by the whole wave, kept by lane p % 32,
@@ -258,10 +286,22 @@ int default_variant(WeightFormat format, unsigned outputs, unsigned rows) {
         return 3;
     return format == WeightFormat::q4_k && m24 ? 12 : 4;
 }
-template <WeightFormat Format, bool Gate, unsigned T, unsigned R, unsigned G, unsigned S = 1, bool M24 = false>
+// STRIX_G4_ROWS_VOPD (read per call; unset/0 = off, 1 = on): the 4x16x2 two-tile shape (variant 14) runs its
+// multiply-add step as the shared hand-paired VOPD block. Same bytes (rows-linear device gate); issue schedule only.
+bool rows_vopd() {
+    const auto* p = ::strix::levers::raw("STRIX_G4_ROWS_VOPD");
+    return p && std::string_view(p) == "1";
+}
+template <WeightFormat Format, bool Gate, unsigned T, unsigned R, unsigned G, unsigned S = 1, bool M24 = false,
+          bool Vopd = false>
 void launch(LinearView w, LinearView up, const float* x, unsigned rows, float* out, Queue q, unsigned* failure) {
     const dim3 grid((rows + R - 1U) / R, (w.outputs + tile_waves * T - 1U) / (tile_waves * T));
     const bool use_hardware_half = hardware_half();
+    if constexpr (Vopd && Format != WeightFormat::q8_0) {
+        hipLaunchKernelGGL((rows_linear_kernel<Format, Gate, T, R, G, S, M24, false, true>), grid, dim3(256), 0,
+                           static_cast<hipStream_t>(q), w, up, x, rows, out, failure, use_hardware_half);
+        return;
+    }
     if constexpr (Format == WeightFormat::q8_0) {
         if (use_hardware_half) {
             hipLaunchKernelGGL((rows_linear_kernel<Format, Gate, T, R, G, S, M24, true>), grid, dim3(256), 0,
@@ -307,7 +347,12 @@ void launch_variant(int variant, LinearView w, LinearView up, const float* x, un
     // 24-bit integer scale products in the decoder: 4x16x2, 2x32x2, 4x16x2 S2, 4x32x1 S2.
     case 12: launch<Format, Gate, Gate ? 2U : 4U, 16U, 2U, 1U, true>(w, up, x, rows, out, q, failure); break;
     case 13: launch<Format, Gate, Gate ? 1U : 2U, 32U, 2U, 1U, true>(w, up, x, rows, out, q, failure); break;
-    case 14: launch<Format, Gate, Gate ? 2U : 4U, 16U, 2U, 2U, true>(w, up, x, rows, out, q, failure); break;
+    case 14:
+        if (rows_vopd())
+            launch<Format, Gate, Gate ? 2U : 4U, 16U, 2U, 2U, true, true>(w, up, x, rows, out, q, failure);
+        else
+            launch<Format, Gate, Gate ? 2U : 4U, 16U, 2U, 2U, true>(w, up, x, rows, out, q, failure);
+        break;
     case 15: launch<Format, Gate, Gate ? 2U : 4U, 32U, 1U, 2U, true>(w, up, x, rows, out, q, failure); break;
     // Shared decoded weights (outputs x rows per wave): 8x8, 16x4, 32x2. The fused
     // gate/up tile has no shared form; it keeps 4x16x2 with two tiles and 24-bit decode.

@@ -657,6 +657,8 @@ if(BUILD_TESTING)
             $<TARGET_FILE:strix-calib-moments-from-rows>)
         add_test(NAME weight-pack-product COMMAND "${Python3_EXECUTABLE}" -I
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/weight_pack_product_test.py" $<TARGET_FILE:strix-pack>)
+        add_test(NAME strix-exact-rows-vopd-host-test COMMAND "${Python3_EXECUTABLE}" -I
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/exact_rows_vopd_test.py")
         add_test(NAME weight-strixpack-export COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/weight_strixpack_export_test.py" $<TARGET_FILE:strix-lowbit-calib-pack>)
     endif()

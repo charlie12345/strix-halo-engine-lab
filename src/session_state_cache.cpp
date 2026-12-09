@@ -117,13 +117,17 @@ static std::string numerical_config(std::string_view cli, const RotaryIdentity& 
         // Model-description admission is a refusal-only metadata check, never arithmetic.
         if (value.starts_with("STRIX_QWEN_MODEL_DESCRIPTION")) return;
         // Operational, per-process values: the GPU-turn wrapper's ids and the hash-cache directory.
-        if (value.starts_with("STRIX_QPF2K_T16K=") || value.starts_with("STRIX_QPF2K_INDEX_BATCH=") ||
+        if (value.starts_with("STRIX_QPF2K_T16K=") || value.starts_with("STRIX_QPF2K_T16K_SINGLE_PASS=") ||
+            value.starts_with("STRIX_QPF2K_INDEX_BATCH=") ||
             value.starts_with("STRIX_EAGER_CODE_LOAD=") || value.starts_with("HIP_ENABLE_DEFERRED_LOADING=") ||
             value.starts_with("STRIX_QPF2K_EARLY_SETUP=") || value.starts_with("STRIX_QPF2K_HC_LOWBAND=") ||
+            value.starts_with("STRIX_QPF2K_HC_WEIGHT_CACHE=") || value.starts_with("STRIX_QPF2K_HC_OUT16_VEC8=") ||
+            value.starts_with("STRIX_QPF2K_GDN_OUT_TILED_PREFIX=") ||
             value.starts_with("STRIX_QPF2K_COMPACT_IMAGES=") ||
             value.starts_with("STRIX_QPF2K_COMPACT_INPUTS=")) return;
         // The last-layer cache-only QSA step writes the same persistent state as the full step.
-        if (value.starts_with("STRIX_QSA_CACHE_ONLY=")) return;
+        if (value.starts_with("STRIX_QSA_CACHE_ONLY=") || value.starts_with("STRIX_QSA_CACHE_ONLY_SKIP_Q=") ||
+            value.starts_with("STRIX_QSA_FINAL_CONE=")) return;
         // The final-block cone skips rows nothing reads; the host wait policy only changes how the host waits.
         if (value.starts_with("STRIX_PREFILL_FINAL_CONE=") || value.starts_with("STRIX_HOST_WAIT=")) return;
         if (value.starts_with("GPU_TURN_") || value.starts_with("GPU_WINDOW=") || value.starts_with("STRIX_HASH_CACHE=")) return;

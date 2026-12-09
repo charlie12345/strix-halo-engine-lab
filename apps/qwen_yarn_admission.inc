@@ -37,6 +37,7 @@ inline constexpr std::array yarn_environment_rules{
     // Bundle scheduling and projection controls add no rotary work.
     // Route validation separately excludes unqualified MTP arithmetic.
     YarnEnvironmentRule{"STRIX_QPF2K_T16K", YarnEnvironmentClass::nonrotary, ""},
+    YarnEnvironmentRule{"STRIX_QPF2K_T16K_SINGLE_PASS", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_QPF2K_INDEX_BATCH", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_QPF2K_EARLY_SETUP", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_EAGER_CODE_LOAD", YarnEnvironmentClass::nonrotary, ""},
@@ -260,6 +261,13 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_PREFILL_MOE_MERGE_VEC", YarnEnvironmentClass::off_switch, "0|1"},
     YarnEnvironmentRule{"STRIX_QPF2K_WMMA_PIN", YarnEnvironmentClass::off_switch, "0|1"},
     YarnEnvironmentRule{"STRIX_QPF2K_HC_UPCOPY", YarnEnvironmentClass::off_switch, "0|1"},
+    // Residency-cached HC down/up weight packs and coalesced vec8 recompute loads: exact, no rotary work.
+    YarnEnvironmentRule{"STRIX_QPF2K_HC_WEIGHT_CACHE", YarnEnvironmentClass::off_switch, "0|1"},
+    YarnEnvironmentRule{"STRIX_QPF2K_HC_OUT16_VEC8", YarnEnvironmentClass::off_switch, "0|1"},
+    // QSA cache-only query skip, terminal-layer QSA cone, and GDN output/core16 tiled prefix: exact, no rotary work.
+    YarnEnvironmentRule{"STRIX_QSA_CACHE_ONLY_SKIP_Q", YarnEnvironmentClass::off_switch, "0|1"},
+    YarnEnvironmentRule{"STRIX_QSA_FINAL_CONE", YarnEnvironmentClass::off_switch, "0|1"},
+    YarnEnvironmentRule{"STRIX_QPF2K_GDN_OUT_TILED_PREFIX", YarnEnvironmentClass::off_switch, "0|1"},
     // Scratch placement only (setup reservation vs first-use allocation); the copied bytes are the same.
     YarnEnvironmentRule{"STRIX_QPF2K_HC_UPCOPY_SETUP", YarnEnvironmentClass::off_switch, "0|1"},
     // HC_LOW32=1 keeps the FP32 low tail store an out16 projection skips by default (no reader; same bits either way);

@@ -92,6 +92,15 @@ block, so the group maximum that sets the 4-bit step moves towards the RMS.
   Hessian of the rotated rows. Device fixture: `STRIX_Q8_ROWS_ONFLY_ROTATION=1 strix-hip-q8-rows-projection-tests`
   (FP32-input sites bitwise against the plain kernel on host `R x`).
 
+## Mixed Q4 decode pack
+
+`STRIX_QWEN_DECODE_Q4=1` selects `decode-q4-g64-mixed-v1` on native eager
+C1 CLI decode under TURBO. The route requires the converted GDN copies and
+the Q6P32 path for sensitive tensors. It reads the calibrated dense, head and
+hyper down copies from `MODEL.decode-q4-g64-v1.lowbit-pack`, replacing the
+model file's extension. The profile receipt and cache namespace distinguish
+the pack by content identity. `STRIX_QWEN_DECODE_Q4=0` disables the route.
+
 ## Host Strix packs for grouped experts
 
 `--model` accepts a single safetensors file, an indexed checkpoint directory, or its safetensors index JSON.

@@ -1661,7 +1661,7 @@
 {"STRIX_QWEN_CAPABILITY_PROMPT_F16", "text", "site", "unclassified", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
 {"STRIX_QWEN_DECODE_F32_RESIDUAL", "text", "site", "profile", "docs/optimizations.json"},
 {"STRIX_QWEN_DECODE_IU4", "text", "site", "profile", "docs/engine/lowbit-calibration.md"},
-{"STRIX_QWEN_DECODE_Q4", "text", "site", "profile", ""},
+{"STRIX_QWEN_DECODE_Q4", "text", "site", "profile", "docs/engine/lowbit-calibration.md"},
 {"STRIX_QWEN_DECODE_Q6P", "text", "site", "profile", ""},
 {"STRIX_QWEN_DESCRIBED_MODELS", "text", "site", "unclassified", "docs/engine/serve/two-node.md"},
 {"STRIX_QWEN_FLASH_SPEC_OFF", "flag", "off", "unclassified", ""},

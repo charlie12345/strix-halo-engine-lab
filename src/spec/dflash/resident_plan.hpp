@@ -69,6 +69,14 @@ public:
 
     [[nodiscard]] unsigned max_drafts() const { return block - 1U; }
     [[nodiscard]] unsigned ring_slots() const { return window + block; }
+    // Split-half attention (attn_core::split_kv_window half tiles): the block rows are staged outside the ring, so
+    // the ring holds committed context only and `window` slots suffice (no speculative row to roll back).
+    [[nodiscard]] unsigned clean_ring_slots() const { return window; }
+    // Dynamic block rows B the split-half attention admits: 4 and 8 are one 8-query half tile, 16 is two.
+    [[nodiscard]] static constexpr bool half_tile_block(unsigned rows) noexcept {
+        return rows == 4U || rows == 8U || rows == 16U;
+    }
+    [[nodiscard]] static constexpr unsigned half_tiles(unsigned rows) noexcept { return (rows + 7U) / 8U; }
     // The anchored attention API counts preceding keys, while the row window
     // includes the query position. Window 1 must use the row-window API.
     [[nodiscard]] unsigned attention_window() const { return row_window ? window : window - 1U; }

@@ -287,6 +287,79 @@ void lane_case(unsigned rows_n, unsigned kv_heads, unsigned window, unsigned slo
         (void)hipFree(p);
 }
 
+// Split-half over a clean ring (launch_half: 8-query half tiles, the block's K / V staged) == the stored form
+// (launch: the block rows in the ring) bit for bit. The clean ring's block slots hold NaN: they must not be read.
+template <class P, class PStored, bool RowWindow>
+void half_case(const Case& c) {
+    constexpr unsigned G = P::Shape::group;
+    const unsigned heads = c.kv_heads * G, width = c.kv_heads * kDim;
+    std::vector<float> hq(std::size_t{c.rows} * heads * kDim), bk(std::size_t{c.rows} * width), bv(bk.size());
+    std::vector<std::uint16_t> hk(std::size_t{c.slots} * width), hv(hk.size());
+    for (auto& x : hq) x = 3.0F * uniform();
+    for (auto& x : hk) x = rows::encode(uniform());
+    for (auto& x : hv) x = rows::encode(uniform());
+    auto ck = hk, cv = hv;
+    for (unsigned r = 0; r < c.rows; ++r)
+        for (unsigned i = 0; i < width; ++i) {
+            const auto at = std::size_t{(c.anchor + r) % c.slots} * width + i;
+            bk[std::size_t{r} * width + i] = rows::decode(hk[at]);
+            bv[std::size_t{r} * width + i] = rows::decode(hv[at]);
+            ck[at] = cv[at] = std::uint16_t{0x7fc0U};
+        }
+    const auto records = skw::workspace_floats(c.rows, heads, kDim);
+    auto* q = upload(hq);
+    auto* k = upload(hk);
+    auto* v = upload(hv);
+    auto* clean_k = upload(ck);
+    auto* clean_v = upload(cv);
+    auto* staged_k = upload(bk);
+    auto* staged_v = upload(bv);
+    auto* zero = upload(std::vector<std::uint16_t>(kDim, 0U));
+    auto* failure = upload(std::vector<unsigned>(1U, 0U));
+    auto* out_stored = upload(std::vector<float>(hq.size(), std::nanf("")));
+    auto* out_half = upload(std::vector<float>(hq.size(), std::nanf("")));
+    auto* ws = upload(std::vector<float>(records, std::nanf("")));
+    namespace dense = strix::attn_core::dense;
+    const strix::attn_core::PreparedGqaAttentionRows stored_rows{q, nullptr, nullptr, nullptr, nullptr, out_stored,
+                                                                c.anchor, c.rows};
+    const strix::attn_core::PreparedGqaAttentionRows half_rows{q, nullptr, nullptr, nullptr, nullptr, out_half,
+                                                              c.anchor, c.rows};
+    const auto stored = dense::bind_prepared_bf16<PStored>(c.kv_heads, c.window, 0U, stored_rows,
+        dense::PreparedBf16Cache{k, v, zero, c.slots, true}, failure);
+    const auto half = dense::bind_prepared_bf16<P>(c.kv_heads, c.window, 0U, half_rows,
+        dense::PreparedBf16Cache{clean_k, clean_v, zero, c.slots, true}, failure);
+    expect(skw::launch<PStored, RowWindow>(stored, nullptr, std::span<float>(ws, records), nullptr) == hipSuccess,
+           "stored launch", c.rows, c.anchor, G);
+    (void)hipDeviceSynchronize();
+    expect(skw::launch_half<P, RowWindow>(half, nullptr, skw::StagedBlock{staged_k, staged_v},
+                                          std::span<float>(ws, records), nullptr) == hipSuccess,
+           "split-half launch", c.rows, c.anchor, G);
+    (void)hipDeviceSynchronize();
+    std::vector<float> a(hq.size()), b(hq.size());
+    std::vector<std::uint16_t> ring_after(ck.size());
+    (void)hipMemcpy(a.data(), out_stored, a.size() * sizeof(float), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(b.data(), out_half, b.size() * sizeof(float), hipMemcpyDeviceToHost);
+    (void)hipMemcpy(ring_after.data(), clean_k, ring_after.size() * sizeof(std::uint16_t), hipMemcpyDeviceToHost);
+    const bool same = std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    expect(same, "split-half over the clean ring == stored form, bitwise", c.rows, c.anchor, G);
+    expect(ring_after == ck, "split-half leaves the ring untouched", c.rows, c.anchor, G);
+    std::printf("split-half device case rows=%u group=%u anchor=%u window=%u row_window=%u bitwise=%u\n", c.rows, G,
+                c.anchor, c.window, RowWindow ? 1U : 0U, same ? 1U : 0U);
+    for (void* p : {static_cast<void*>(q), static_cast<void*>(k), static_cast<void*>(v), static_cast<void*>(clean_k),
+                    static_cast<void*>(clean_v), static_cast<void*>(staged_k), static_cast<void*>(staged_v),
+                    static_cast<void*>(zero), static_cast<void*>(failure), static_cast<void*>(out_stored),
+                    static_cast<void*>(out_half), static_cast<void*>(ws)})
+        (void)hipFree(p);
+}
+
+// Group 8 (16 query heads over 2 KV heads): the half tile holds four 16-row WMMA tiles.
+struct Policy8 : strix::attn_core::dense::PreparedBf16Policy<kDim, 8U, false, false, 1U, 16U, true, false, true> {
+    static constexpr float kScaleLog2 = ::kScaleLog2;
+};
+struct PolicyBlock8 : strix::attn_core::dense::PreparedBf16Policy<kDim, 8U, false, false, 1U, 16U, true, false, false> {
+    static constexpr float kScaleLog2 = ::kScaleLog2;
+};
+
 void device_cases() {
     int count = 0;
     if (hipGetDeviceCount(&count) != hipSuccess || count == 0) {
@@ -324,6 +397,18 @@ void device_cases() {
     const unsigned c3[] = {777U, 778U, 4095U};
     lane_case<Policy, true>(5U, 2U, 512U, 528U, c3, false);
     lane_case<Policy, true>(16U, 2U, 1024U, 1040U, c3, true);
+    // Split-half (dynamic B in {4, 8, 16} and ragged rows), groups 4 and 8, both mask forms.
+    for (const auto& c : kCases) {
+        if (c.row_window) half_case<Policy, Policy, true>(c);
+        else half_case<PolicyBlock, PolicyBlock, false>(c);
+    }
+    const Case g8[] = {{16U, 2U, 7777U, 2047U, 2064U, false}, {16U, 2U, 3119U, 2048U, 2064U, true},
+                       {8U, 2U, 1500U, 2047U, 2064U, false},  {4U, 2U, 3333U, 2047U, 2064U, false},
+                       {16U, 1U, 5U, 1024U, 1040U, true},     {13U, 2U, 0U, 1024U, 1040U, false}};
+    for (const auto& c : g8) {
+        if (c.row_window) half_case<Policy8, Policy8, true>(c);
+        else half_case<PolicyBlock8, PolicyBlock8, false>(c);
+    }
 }
 #endif
 

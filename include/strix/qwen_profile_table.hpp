@@ -396,7 +396,6 @@ inline constexpr ::strix::profile::LadderRow ladder_rows[] = {
     ::strix::profile::incumbent_cell("gdn_fp16_chunk", "1", Name::turbo, ::strix::profile::kProvisionalBeforeLadder, "v1"),
     ::strix::profile::incumbent_cell("gdn_gates_f16", "1", Name::turbo, ::strix::profile::kProvisionalBeforeLadder, "v1"),
     ::strix::profile::incumbent_cell("index_proj_wmma", "1", Name::turbo, ::strix::profile::kProvisionalBeforeLadder, "v1"),
-    ::strix::profile::incumbent_cell("index_score_wmma", "1", Name::turbo, ::strix::profile::kProvisionalBeforeLadder, "v1"),
     ::strix::profile::incumbent_cell("ple_rows_f16", "1", Name::turbo, ::strix::profile::kProvisionalBeforeLadder, "v1"),
     // TURBO cap9 timing receipts (band receipts: bound per run to its own FAST reference by bind_band_receipts, so the
     // row decides only on a known execution, the declared lever chain, gfx1151 prefill and the band). Update the

@@ -1517,6 +1517,7 @@
 {"STRIX_QPF2K_HC_UPCOPY_SETUP", "flag", "on", "unclassified", "docs/optimizations.md"},
 {"STRIX_QPF2K_HC_VERBOSE", "text", "site", "diagnostic", "docs/reference/qwen-yarn-host-table.md"},
 {"STRIX_QPF2K_HC_WEIGHT_CACHE", "flag", "on", "unclassified", ""},
+{"STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES", "bytes", "site", "unclassified", ""},
 {"STRIX_QPF2K_MOE", "text", "site", "unclassified", ""},
 {"STRIX_QPF2K_MOE_DA16", "mixed", "off", "unclassified", "docs/engine/optimization-table.md"},
 {"STRIX_QPF2K_MOE_DA16_ISSUE", "integer", "site", "unclassified", "docs/optimizations.json"},

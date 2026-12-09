@@ -12,12 +12,12 @@ bool qpf2k_hc_out16() {
     return strix::prefill_option_enabled(strix::PrefillOption::hc_output_wmma) && qpf2k_hc_mask() != 0U;
 }
 
-// STRIX_QPF2K_HC_OUT16_VEC8 (default on; =0 restores scalar 2-byte recompute stream loads):
-// coalesced 16-byte (8 x BF16) uint4 loads staged through the dead bs[0] LDS buffer.
+// STRIX_QPF2K_HC_OUT16_VEC8 (default on; =0, the baseline, STRIX_QPF2K_DEFAULTS=0 or a GSQ owner restore scalar
+// 2-byte recompute stream loads): coalesced 16-byte (8 x BF16) uint4 loads staged through the dead bs[0] LDS buffer.
 // Bit-identical to the scalar loads (same uint16_t bits, same pinned FP32 multiply order).
 bool qpf2k_hc_out16_vec8() {
     static const bool on = strix::envcfg::flag("STRIX_QPF2K_HC_OUT16_VEC8", true);
-    return on;
+    return on && strix::qpf2k::long_context_item_enabled("STRIX_QPF2K_HC_OUT16_VEC8");
 }
 
 template <typename Storage, bool Recompute = false, class G = HcwGeometry>

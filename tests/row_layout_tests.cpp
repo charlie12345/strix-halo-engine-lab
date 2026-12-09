@@ -95,14 +95,12 @@ int main() try {
         const auto q4_arena = strix::build_known_prefill_arena(q4_serial, 256, 64);
         if (policy.dealias_bytes) {
             expect(q4_arena.row_stride[0] == 16640 &&
-                   !strix::core::hc::recompute_page_pitch(q4_arena.row_stride[0]) &&
-                   !strix::core::hc::recompute_uses_mirror(q4_arena.row_stride[0]),
+                   !strix::core::hc::recompute_page_pitch(q4_arena.row_stride[0]),
                    "Qwen4 16384B HC stream arena avoids 4K page pitch so mirror=false");
         }
         const auto stride128 = physical_row_stride(RowLayoutPolicy{4096, 128, 2, 16}, 16384, 64, 128);
         expect(stride128 == 16512 && stride128 == strix::core::hc::recompute_non_page_pitch(16384, 128) &&
-               !strix::core::hc::recompute_page_pitch(stride128) &&
-               !strix::core::hc::recompute_uses_mirror(stride128),
+               !strix::core::hc::recompute_page_pitch(stride128),
                "128B-padded 16384B HC stream stride avoids 4K page pitch so mirror=false");
     }
 

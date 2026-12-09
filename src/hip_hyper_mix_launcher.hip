@@ -7182,7 +7182,7 @@ bool qpf2k_hc_recompute_view(const PreparedHyperRows& prepared, HyperWideRows& w
     if (!fixed && p.norm_runtime->address % 16U) return declined("HC FP32 norm weights are not 16-byte aligned");
     const std::uint64_t stream_bytes = std::uint64_t{config.hidden_size} * config.hc_count * sizeof(std::uint16_t);
     if (!fixed && stride < stream_bytes) return declined("HC BF16 stream pitch is shorter than a row");
-    const bool mirror = core::hc::recompute_uses_mirror(stride);
+    const bool mirror = core::hc::recompute_page_pitch(stride);
     if (mirror && fixed && !fold) return false;  // Preserve the fixed-layout norm-only schedule.
     if (mirror && !fixed && !core::hc::recompute_mirror_pitch(wide.normalized_stride, stream_bytes))
         return declined("HC BF16 mirror pitch not admitted");
@@ -7463,8 +7463,20 @@ std::shared_ptr<const HipHcPrefillWeightBank> prepare_hyper_mix_prefill_weights(
     const ExecutionRuntimeResources& resources,
     const HipHyperMixLauncherConfig& config, std::uint32_t rows) {
     namespace hc = ::strix::core::hc;
-    static const bool cache_enabled = strix::envcfg::flag("STRIX_QPF2K_HC_WEIGHT_CACHE", true);
-    if (!cache_enabled || qpf2k::suppressed(qpf2k::Item::hc) || !config.fast_prefill_wmma || rows < 16U ||
+    // STRIX_QPF2K_HC_WEIGHT_CACHE is the individual switch; the baseline, STRIX_QPF2K_DEFAULTS=0 and a GSQ
+    // owner turn the cache off like every other exact organisation item (long_context_item_enabled).
+    // STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES declares the byte budget (suffix K/M/G/T); unset or 0 grants none and
+    // the cache is not built. No budget is compiled in: the bank is an allocation beside the capacity plan,
+    // so the operator states what it may take.
+    static const bool cache_switch = strix::envcfg::flag("STRIX_QPF2K_HC_WEIGHT_CACHE", true);
+    static const std::uint64_t budget_bytes = [] {
+        const auto bytes = strix::env_bytes("STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES", 0U);
+        strix::envcfg::record("STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES",
+            strix::envcfg::lookup_unrecorded("STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES"), std::to_string(bytes));
+        return bytes;
+    }();
+    if (!cache_switch || budget_bytes == 0U || !qpf2k::long_context_item_enabled("STRIX_QPF2K_HC_WEIGHT_CACHE") ||
+        qpf2k::suppressed(qpf2k::Item::hc) || !config.fast_prefill_wmma || rows < 16U ||
         !resources.model_weights || !resources.tensor_access || !resources.model_manifest ||
         !hc_prompt_wmma_geometry(config.hidden_size, config.hc_count, config.lowrank))
         return {};
@@ -7521,13 +7533,18 @@ std::shared_ptr<const HipHcPrefillWeightBank> prepare_hyper_mix_prefill_weights(
         }
         if (down_sources.empty() && up_sources.empty()) return;
         const std::uint64_t payload_bytes = Layout::slab_bytes(down_sources.size(), up_sources.size());
-        if (!hc::weight_cache_fits(payload_bytes)) {
+        const std::uint64_t total_bytes = payload_bytes + 256U;
+        std::size_t device_free = 0, device_total = 0;
+        check_hip(hipMemGetInfo(&device_free, &device_total), "HC prefill weight cache: device memory");
+        const auto admission = hc::weight_cache_admission(total_bytes, budget_bytes, device_free);
+        if (admission != hc::WeightCacheAdmission::admitted) {
             strix::profile::record_decline({"STRIX_QPF2K_HC_WEIGHT_CACHE", "1", "0", strix::profile::DeclineOrigin::memory, {},
-                                            "HC prefill weight cache of " + std::to_string(payload_bytes) + " bytes exceeds cap"},
+                                            "HC prefill weight cache of " + std::to_string(total_bytes) + " bytes " +
+                                                hc::weight_cache_admission_reason(admission) + " (budget " +
+                                                std::to_string(budget_bytes) + ", device free " + std::to_string(device_free) + ")"},
                                            std::cerr);
             return;
         }
-        const std::uint64_t total_bytes = payload_bytes + 256U;
         const auto start = std::chrono::steady_clock::now();
         void* allocation = nullptr;
         const auto status = hipMalloc(&allocation, total_bytes);

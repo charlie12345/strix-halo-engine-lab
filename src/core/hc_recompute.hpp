@@ -37,20 +37,18 @@ constexpr bool recompute_page_pitch(std::uint64_t stride) noexcept {
     return stride % 4096U == 0U;
 }
 
-constexpr bool recompute_uses_mirror(std::uint64_t stride) noexcept {
-    return recompute_page_pitch(stride);
-}
-
-// Minimum non-4K-page-aliasing row stride (>= stream_bytes, aligned to `alignment`,
-// adding +128B when alignment <= 128 or `alignment` otherwise) so recompute reads
-// the stream buffer directly with mirror=false.
+// Smallest row stride >= stream_bytes that is a multiple of `alignment` (0 and 1 mean none)
+// and not a multiple of the 4 KiB page, so recompute reads the stream buffer directly (no
+// mirror). The result is always a multiple of the requested alignment; a page-multiple
+// alignment cannot be satisfied and returns 0. Planning and test helper: the row arena's
+// own dealias policy lives in row_layout.hpp.
 constexpr std::uint64_t recompute_non_page_pitch(std::uint64_t stream_bytes,
                                                  std::uint64_t alignment = 128U) noexcept {
-    if (!alignment) return recompute_page_pitch(stream_bytes) ? stream_bytes + 128U : stream_bytes;
-    const std::uint64_t aligned = (stream_bytes + alignment - 1U) / alignment * alignment;
-    if (!recompute_page_pitch(aligned)) return aligned;
-    const std::uint64_t pad = alignment < 128U ? 128U : alignment;
-    return aligned + (recompute_page_pitch(pad) ? 128U : pad);
+    const std::uint64_t step = alignment ? alignment : 1U;
+    if (recompute_page_pitch(step)) return 0U;
+    std::uint64_t pitch = (stream_bytes + step - 1U) / step * step;
+    while (recompute_page_pitch(pitch)) pitch += step;
+    return pitch;
 }
 
 constexpr bool recompute_mirror_pitch(std::uint64_t stride, std::uint64_t stream_bytes) noexcept {

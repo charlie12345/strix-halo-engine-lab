@@ -66,15 +66,21 @@ constexpr bool recompute_pack_matches() {
 
 using Prompt = strix::hc_geometries::Qwen4;
 static_assert(hc::recompute_page_pitch(Prompt::width * 2U));
-static_assert(hc::recompute_uses_mirror(Prompt::width * 2U));
 static_assert(hc::recompute_non_page_pitch(Prompt::width * 2U, 128U) == 16512U);
-static_assert(!hc::recompute_page_pitch(hc::recompute_non_page_pitch(Prompt::width * 2U, 128U)) &&
-              !hc::recompute_uses_mirror(hc::recompute_non_page_pitch(Prompt::width * 2U, 128U)));
+static_assert(!hc::recompute_page_pitch(hc::recompute_non_page_pitch(Prompt::width * 2U, 128U)));
 static_assert(hc::recompute_non_page_pitch(Prompt::width * 2U, 256U) == 16640U &&
-              !hc::recompute_uses_mirror(hc::recompute_non_page_pitch(Prompt::width * 2U, 256U)));
+              !hc::recompute_page_pitch(hc::recompute_non_page_pitch(Prompt::width * 2U, 256U)));
 static_assert(hc::recompute_non_page_pitch(Geometry::width * 2U, 128U) == 20608U &&
-              !hc::recompute_uses_mirror(20608U));
+              !hc::recompute_page_pitch(20608U));
 static_assert(hc::recompute_non_page_pitch(16512U, 128U) == 16512U);
+// The result is a multiple of the requested alignment whatever it is; an alignment that is
+// itself a page multiple has no non-page pitch.
+static_assert(hc::recompute_non_page_pitch(16384U, 4096U) == 0U && hc::recompute_non_page_pitch(16384U, 8192U) == 0U);
+static_assert(hc::recompute_non_page_pitch(16384U, 2048U) == 18432U && 18432U % 2048U == 0U &&
+              !hc::recompute_page_pitch(18432U));
+static_assert(hc::recompute_non_page_pitch(16384U, 0U) == 16385U && hc::recompute_non_page_pitch(16385U, 0U) == 16385U);
+static_assert(hc::recompute_non_page_pitch(16384U, 192U) % 192U == 0U &&
+              !hc::recompute_page_pitch(hc::recompute_non_page_pitch(16384U, 192U)));
 static_assert(hc::recompute_mirror_pitch((Prompt::width + Prompt::rank) * 4U, Prompt::width * 2U));
 static_assert(!hc::recompute_mirror_pitch(32768U, Prompt::width * 2U) &&
               !hc::recompute_mirror_pitch(16392U, Prompt::width * 2U) &&
@@ -82,7 +88,15 @@ static_assert(!hc::recompute_mirror_pitch(32768U, Prompt::width * 2U) &&
 static_assert(hc::PrefillWeightPackLayout<Prompt>::down_raw_bytes == 256ULL * 256ULL * 34ULL &&
               hc::PrefillWeightPackLayout<Prompt>::down_pack_bytes == 256ULL * 8192ULL * 2ULL &&
               hc::PrefillWeightPackLayout<Prompt>::up_raw_bytes == 4ULL * 2048ULL * 8ULL * 34ULL &&
-              hc::weight_cache_fits(hc::PrefillWeightPackLayout<Prompt>::slab_bytes(81U, 80U)));
+              hc::PrefillWeightPackLayout<Prompt>::slab_bytes(81U, 80U) ==
+                  81U * hc::PrefillWeightPackLayout<Prompt>::down_slot_bytes +
+                  80U * hc::PrefillWeightPackLayout<Prompt>::up_slot_bytes);
+// Weight cache admission: the budget and the free figure are both runtime inputs.
+static_assert(hc::weight_cache_admission(0U, 1U, 1U) == hc::WeightCacheAdmission::empty &&
+              hc::weight_cache_admission(4096U, 0U, ~0ULL) == hc::WeightCacheAdmission::no_budget &&
+              hc::weight_cache_admission(4097U, 4096U, ~0ULL) == hc::WeightCacheAdmission::over_budget &&
+              hc::weight_cache_admission(4096U, 4096U, 4095U) == hc::WeightCacheAdmission::over_free &&
+              hc::weight_cache_admission(4096U, 4096U, 4096U) == hc::WeightCacheAdmission::admitted);
 static_assert(hc::Out16Vec8Stage::bytes == 9216U && hc::Out16Vec8Stage::bytes <= 128U * Prompt::stage_pitch * 2U &&
               hc::Out16Vec8Stage::aligned_for_vec8(0x1000U, 16512U, Prompt::hidden) &&
               hc::Out16Vec8Stage::aligned_for_vec8(0x1000U, 16640U, Prompt::hidden) &&
@@ -281,8 +295,17 @@ int main() {
         expect(hc::find_weight_entry(entries, 0x10000U, 8U) == nullptr, "weight cache rejects stale generation on reused address");
         expect(hc::find_weight_entry(entries, 0x10000U, 0U) == nullptr, "weight cache rejects generation 0 (synthetic test seam)");
         expect(hc::find_weight_entry(entries, 0x30000U, 7U) == nullptr, "weight cache misses unknown address");
-        expect(!hc::weight_cache_fits(0U) && !hc::weight_cache_fits(hc::kDefaultWeightCacheCapBytes + 1U),
-               "weight cache enforces positive bounded capacity");
+        const auto slab = hc::PrefillWeightPackLayout<Prompt>::slab_bytes(81U, 80U);
+        expect(hc::weight_cache_admission(slab, 0U, ~0ULL) == hc::WeightCacheAdmission::no_budget,
+               "weight cache is not built without a declared byte budget");
+        expect(hc::weight_cache_admission(slab, slab - 1U, ~0ULL) == hc::WeightCacheAdmission::over_budget &&
+                   hc::weight_cache_admission(slab, slab, slab - 1U) == hc::WeightCacheAdmission::over_free &&
+                   hc::weight_cache_admission(slab, slab, slab) == hc::WeightCacheAdmission::admitted,
+               "weight cache admits only within the declared budget and the device's free memory");
+        for (const auto a : {hc::WeightCacheAdmission::admitted, hc::WeightCacheAdmission::empty,
+                 hc::WeightCacheAdmission::no_budget, hc::WeightCacheAdmission::over_budget,
+                 hc::WeightCacheAdmission::over_free})
+            expect(hc::weight_cache_admission_reason(a)[0] != '\0', "every weight cache admission has a reason");
     }
     // Coalesced vec8 LDS staging equivalence for qpf2k_hc_out16_kernel (src/core/hc_recompute.hpp).
     {

@@ -92,7 +92,9 @@ std::shared_ptr<const HipHcDownBank> prepare_hyper_mix_down_i8(const ExecutionRu
     const HipHyperMixLauncherConfig& config, std::uint32_t rows);
 
 // Packs HC down weights and caches HC up weights once per model residency on the eager
-// prefill setup stream (STRIX_QPF2K_HC_WEIGHT_CACHE=0 restores per-call pack/copy).
+// prefill setup stream, within the byte budget STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES declares (unset
+// or 0: no cache, the per-call pack/copy runs). STRIX_QPF2K_HC_WEIGHT_CACHE=0, the baseline and
+// STRIX_QPF2K_DEFAULTS=0 also restore the per-call pack/copy.
 std::shared_ptr<const HipHcPrefillWeightBank> prepare_hyper_mix_prefill_weights(
     const ExecutionRuntimeResources& resources,
     const HipHyperMixLauncherConfig& config, std::uint32_t rows);

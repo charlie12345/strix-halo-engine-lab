@@ -44,12 +44,32 @@ struct PrefillWeightPackLayout {
     return nullptr;
 }
 
-// Default cap: 1 GiB (covers Qwen4 ~494 MiB and Qwen3.8 ~929 MiB cleanly).
-inline constexpr std::uint64_t kDefaultWeightCacheCapBytes = 1024ULL * 1024ULL * 1024ULL;
+// Admission of the residency weight cache. No byte figure is compiled in: the budget is a
+// runtime declaration (STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES, read by the launcher through the
+// governed environment helpers) and the free figure is the device's own report at build time.
+// Without a declared budget the cache is not built and the per-call pack/copy runs as before,
+// so context, slots and lazy growth are never reduced for it unless the operator grants bytes.
+enum class WeightCacheAdmission : unsigned { admitted, empty, no_budget, over_budget, over_free };
 
-[[nodiscard]] constexpr bool weight_cache_fits(std::uint64_t bytes,
-                                               std::uint64_t cap_bytes = kDefaultWeightCacheCapBytes) noexcept {
-    return bytes > 0U && bytes <= cap_bytes;
+[[nodiscard]] constexpr WeightCacheAdmission weight_cache_admission(std::uint64_t bytes,
+                                                                    std::uint64_t budget_bytes,
+                                                                    std::uint64_t device_free_bytes) noexcept {
+    if (bytes == 0U) return WeightCacheAdmission::empty;
+    if (budget_bytes == 0U) return WeightCacheAdmission::no_budget;
+    if (bytes > budget_bytes) return WeightCacheAdmission::over_budget;
+    if (bytes > device_free_bytes) return WeightCacheAdmission::over_free;
+    return WeightCacheAdmission::admitted;
+}
+
+[[nodiscard]] constexpr const char* weight_cache_admission_reason(WeightCacheAdmission admission) noexcept {
+    switch (admission) {
+    case WeightCacheAdmission::admitted: return "admitted";
+    case WeightCacheAdmission::empty: return "no cacheable weights";
+    case WeightCacheAdmission::no_budget: return "no byte budget declared";
+    case WeightCacheAdmission::over_budget: return "exceeds the declared byte budget";
+    case WeightCacheAdmission::over_free: return "exceeds the device's free memory";
+    }
+    return "unknown";
 }
 
 }  // namespace strix::core::hc

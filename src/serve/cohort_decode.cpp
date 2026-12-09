@@ -2849,6 +2849,20 @@ void CohortDecoder::finish_lagged_round() {
         const auto anchors = backend_.resident_round_anchors(r.ticket);
         if (!anchors.empty() && anchors.size() != 2U * n)
             throw std::logic_error("cohort backend: one anchor pair per lagged group");
+        // Device-resolved start: the placeholders of the round's rows are replaced by the inputs the device used.
+        if (const auto inputs = backend_.resident_round_inputs(r.ticket); !inputs.empty()) {
+            if (inputs.size() != r.tokens.size())
+                throw std::logic_error("cohort backend: one resolved input per lagged row");
+            std::size_t at = 0U;
+            for (std::size_t k = 0; k < n; ++k) {
+                const auto rows = inputs.subspan(at, r.groups[k].rows);
+                if (members[k] != nullptr &&
+                    (std::ranges::find(rows, kLagPlaceholderId) != rows.end() || rows[0] != members[k]->pending))
+                    throw std::logic_error("lagged commit: a resolved input is a placeholder or misses the anchor");
+                at += r.groups[k].rows;
+            }
+            std::ranges::copy(inputs, r.tokens.begin());
+        }
         r.commit.assign(n, 0U);
         for (std::size_t k = 0; k < n; ++k) {
             if (r.usable[k] == 0U || r.usable[k] > r.groups[k].rows || r.keep[k] > r.usable[k])
@@ -5820,7 +5834,11 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             const auto slot = lag_gate_.enqueued();
             auto& next = lag_rounds_[slot];
             next.groups.assign(groups.begin(), groups.end());
-            next.tokens.assign(tokens.begin(), tokens.end());
+            // Device-resolved start: behind an unread round the host view of every row is stale; the rows carry
+            // placeholders (rows fixed by the plan) and the device resolves them from the unread round's keep.
+            if (lag_queued_ != 0U && backend_.resolves_lag_start())
+                next.tokens.assign(tokens.size(), kLagPlaceholderId);
+            else next.tokens.assign(tokens.begin(), tokens.end());
             next.top.assign(tokens.size(), 0U);
             next.keep.assign(n, 0U);
             next.usable.assign(n, 1U);

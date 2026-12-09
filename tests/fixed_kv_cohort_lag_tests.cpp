@@ -646,6 +646,365 @@ void device_lag(unsigned seed, unsigned miss) {
                 static_cast<unsigned long long>(c.lagged), static_cast<unsigned long long>(c.sync_blocks));
 }
 
+// Device-resolved lag start (FixedKvCohort kResolvedLag): the decoder takes round N+1 while N's reply is unread, at
+// any device keep in N. The fake models the device contract: N+1's window starts at committed + keep_N (the head's
+// device keep), its anchor is N's pick at keep_N - 1 and its drafts come from an imperfect device drafter there (so
+// keeps are often partial); the host rows are placeholders, written back with the reply. Committing N with its
+// device keep keeps the window as staged (no repair pass); a host cut below it rolls N back to the cut and drops the
+// window. Replies land in two slots, oldest first.
+struct ResolvedLagDecoder : RingDecoder {
+    bool defer = false;
+    std::uint32_t lanes_cap = 8U;
+    std::uint64_t stages = 0U, lagged_stages = 0U, drops_cut = 0U;
+    struct Pending {
+        std::span<std::uint32_t> ids, top, keep, usable;
+        std::vector<std::uint32_t> ids_v, top_v, keep_v, usable_v;
+        bool landed = false;
+    };
+    std::vector<Pending> pending;  // oldest first
+    std::vector<std::uint32_t> head_from;  // per slot: the head's device keep when the lagged window was resolved
+
+    [[nodiscard]] std::uint32_t max_mixed_rows() const { return 4U * lanes_cap; }
+    [[nodiscard]] bool lags_resident_rounds() const noexcept { return true; }
+    [[nodiscard]] bool resolves_lag_start() const noexcept { return true; }
+    void defer_resident_reply(bool on) noexcept { defer = on; }
+    [[nodiscard]] bool deferred_reply_pending() const noexcept { return !pending.empty(); }
+    bool collect_deferred_reply() {
+        if (pending.empty()) return false;
+        auto p = std::move(pending.front());
+        pending.erase(pending.begin());
+        std::ranges::copy(p.ids_v, p.ids.begin());
+        std::ranges::copy(p.top_v, p.top.begin());
+        std::ranges::copy(p.keep_v, p.keep.begin());
+        std::ranges::copy(p.usable_v, p.usable.begin());
+        return !p.landed;
+    }
+    void discard_deferred_reply() noexcept { pending.clear(); }
+    [[nodiscard]] bool lagged_ring_inputs(std::span<const SlotRows>, std::span<std::uint32_t>, bool& at_head) {
+        at_head = false;
+        return false;  // never needed: every lagged round is resolved on the device
+    }
+    static std::uint32_t draft(const std::vector<std::uint32_t>& h, std::uint32_t slot) {
+        const auto id = model(h);
+        return (h.size() * 7U + slot) % 5U == 3U ? (id + 1U) % 3U : id;  // the device drafter misses now and then
+    }
+    void stage_resolved(std::span<const SlotRows> lanes, std::span<std::uint32_t> ids, std::span<std::uint32_t> top,
+                        std::span<std::uint32_t> keep, std::span<std::uint32_t> usable, bool lag) {
+        if (head_from.size() < slots.size()) head_from.assign(slots.size(), 0U);
+        if (!pending.empty() && !lag) throw std::logic_error("a synchronous round over an unread reply");
+        if (pending.size() >= 2U) throw std::logic_error("more than two reply slots");
+        ++stages;
+        std::vector<std::uint32_t> ids_v(ids.begin(), ids.end());
+        std::size_t at = 0;
+        for (const auto& lane : lanes) {
+            auto& s = slots.at(lane.slot);
+            if (lag ? (!s.head || s.lag) : s.head.has_value()) throw std::logic_error("bad resolved stage");
+            if (lag) {
+                // Start at committed + keep_N, read on the device: no host input is used.
+                for (std::uint32_t r = 0; r < lane.rows; ++r)
+                    if (ids_v[at + r] != strix::serve::kLagPlaceholderId)
+                        throw std::logic_error("a resolved lagged row carries a host id");
+                auto h = s.history;
+                h.insert(h.end(), s.head->begin(), s.head->begin() + s.head_keep);
+                ids_v[at] = s.head_top[s.head_keep - 1U];
+                for (std::uint32_t r = 1; r < lane.rows; ++r) {
+                    h.push_back(ids_v[at + r - 1U]);
+                    ids_v[at + r] = draft(h, lane.slot);
+                }
+                head_from[lane.slot] = s.head_keep;
+            }
+            for (std::uint32_t r = 0; r < lane.rows; ++r)
+                if (ids_v[at + r] == strix::serve::kLagPlaceholderId) throw std::logic_error("placeholder on device");
+            at += lane.rows;
+        }
+        std::vector<std::uint32_t> top_v(top.size()), keep_v(keep.size()), usable_v(usable.size());
+        // The verify pass at the resolved frontier (RingDecoder::stage reads the head's kept prefix for a lag window).
+        at = 0;
+        for (std::size_t i = 0; i < lanes.size(); ++i) {
+            auto& s = slots.at(lanes[i].slot);
+            auto h = s.history;
+            if (lag) h.insert(h.end(), s.head->begin(), s.head->begin() + s.head_keep);
+            std::uint32_t accepted = 1U;
+            bool hit = true;
+            for (std::uint32_t r = 0; r < lanes[i].rows; ++r) {
+                h.push_back(ids_v[at + r]);
+                top_v[at + r] = model(h);
+                if (r + 1U < lanes[i].rows) {
+                    hit = hit && ids_v[at + r + 1U] == top_v[at + r];
+                    if (hit) ++accepted;
+                }
+            }
+            keep_v[i] = accepted;
+            usable_v[i] = lanes[i].rows;
+            const auto tops = std::span<const std::uint32_t>(top_v).subspan(at, lanes[i].rows);
+            (lag ? s.lag_top : s.head_top).assign(tops.begin(), tops.end());
+            (lag ? s.lag_keep : s.head_keep) = accepted;
+            (lag ? s.lag : s.head).emplace(ids_v.begin() + static_cast<std::ptrdiff_t>(at),
+                                          ids_v.begin() + static_cast<std::ptrdiff_t>(at + lanes[i].rows));
+            at += lanes[i].rows;
+        }
+        if (lag) ++lagged_stages;
+        if (!defer) {
+            std::ranges::copy(ids_v, ids.begin());
+            std::ranges::copy(top_v, top.begin());
+            std::ranges::copy(keep_v, keep.begin());
+            std::ranges::copy(usable_v, usable.begin());
+            return;
+        }
+        pending.push_back(Pending{ids, top, keep, usable, std::move(ids_v), std::move(top_v), std::move(keep_v),
+                                  std::move(usable_v), false});
+        std::ranges::fill(top, 0xFFFFFFFFU);  // unread until collect
+        std::ranges::fill(keep, 0U);
+    }
+    void stage_resident_slot_rows(std::span<const SlotRows> lanes, std::span<std::uint32_t> ids,
+                                  std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>>,
+                                  std::span<std::uint32_t> keep, std::span<std::uint32_t> usable) {
+        stage_resolved(lanes, ids, top, keep, usable, false);
+    }
+    void stage_resident_slot_rows(std::span<const SlotRows> lanes, std::span<std::uint32_t> ids,
+                                  std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>>,
+                                  std::span<std::uint32_t> keep, std::span<std::uint32_t> usable, bool lag) {
+        stage_resolved(lanes, ids, top, keep, usable, lag);
+    }
+    void commit_slot_rows(std::span<const SlotRows> lanes, std::span<const std::uint32_t> tokens,
+                          std::span<const std::uint32_t> keep) {
+        for (auto& p : pending) p.landed = true;
+        std::size_t at = 0;
+        for (std::size_t i = 0; i < lanes.size(); ++i) {
+            auto& s = slots.at(lanes[i].slot);
+            if (!s.head || s.head->size() != lanes[i].rows || keep[i] > lanes[i].rows ||
+                !std::equal(s.head->begin(), s.head->end(), tokens.begin() + static_cast<std::ptrdiff_t>(at)))
+                throw std::logic_error("bad resolved commit");
+            // Accepted-length rollback: only the kept prefix stays.
+            s.history.insert(s.history.end(), s.head->begin(), s.head->begin() + keep[i]);
+            s.head.reset();
+            if (s.lag) {
+                if (keep[i] != 0U && keep[i] == head_from.at(lanes[i].slot)) {
+                    s.head = std::move(s.lag);  // staged at this very frontier: kept as is
+                    s.head_top = s.lag_top;
+                    s.head_keep = s.lag_keep;
+                    ++promotions;
+                } else {
+                    ++drops_cut;  // a host cut: the window is dropped (keep 0)
+                }
+                s.lag.reset();
+            }
+            at += lanes[i].rows;
+        }
+    }
+    void abort_lagged_slot_rows(std::span<const SlotRows> lanes) {
+        for (const auto& lane : lanes) {
+            auto& s = slots.at(lane.slot);
+            if (!s.head || !s.lag) throw std::logic_error("bad lagged abort");
+            s.lag.reset();
+            ++aborts;
+        }
+    }
+};
+
+using ResolvedCohort = FixedKvCohort<ResolvedLagDecoder>;
+
+// One request on a lane: prompt, its solo continuation and its end (a stop id or max tokens).
+struct ResolvedRequest {
+    std::vector<std::uint32_t> prompt, ids;
+    std::uint32_t pending = 0U, stop = ~0U, max_tokens = 0U;
+    bool ended = false;
+};
+
+ResolvedRequest make_request(std::uint32_t lane, std::uint32_t k, Rng& rng) {
+    ResolvedRequest q;
+    q.prompt = {lane % 3U, k % 3U, (lane + k) % 3U, 1U};
+    q.max_tokens = 4U + rng() % 60U;
+    if (rng() % 4U == 0U) q.stop = rng() % 3U;
+    q.pending = RingDecoder::model(q.prompt);
+    return q;
+}
+
+std::vector<std::uint32_t> solo_ids(const ResolvedRequest& q) {
+    std::vector<std::uint32_t> out, h = q.prompt;
+    std::uint32_t next = q.pending;
+    while (out.size() < q.max_tokens) {
+        h.push_back(next);
+        next = RingDecoder::model(h);
+        out.push_back(next);
+        if (next == q.stop) break;
+    }
+    return out;
+}
+
+// Emits a round's kept picks of one lane with the host cut (stop, max tokens); returns the committed keep.
+std::uint32_t emit_cut(ResolvedRequest& q, std::span<const std::uint32_t> top, std::uint32_t keep) {
+    if (q.ended) return 0U;
+    std::uint32_t kept = 0U;
+    while (kept < keep) {
+        const auto id = top[kept++];
+        q.ids.push_back(id);
+        if (id == q.stop || q.ids.size() >= q.max_tokens) {
+            q.ended = true;
+            break;
+        }
+    }
+    q.pending = top[kept - 1U];
+    return kept;
+}
+
+struct ResolvedRun {
+    std::vector<std::vector<std::uint32_t>> done;  // finished requests' ids by (lane, k), in order per lane
+    std::uint64_t reads = 0U, waits = 0U, steady = 0U, steady_waits = 0U, partial = 0U, cuts = 0U, admits = 0U;
+    std::uint64_t stages = 0U, lagged_stages = 0U, repairs = 0U, drops = 0U, resolved = 0U, sync_blocks = 0U;
+};
+
+// lagged: N+1 is submitted with placeholders before N is read. Every round covers every lane; a lane that ended is
+// re-admitted (a new request) after the rounds in flight are drained (membership changes read synchronously).
+ResolvedRun resolved_run(unsigned seed, std::uint32_t lanes, bool lagged, int rounds_total) {
+    Rng rng(seed);
+    auto decoder = std::make_unique<ResolvedLagDecoder>();
+    decoder->lanes_cap = lanes;
+    const ResolvedLagDecoder* raw = decoder.get();
+    ResolvedCohort cohort(std::move(decoder), 4096U, 4U * lanes, lanes);
+    std::vector<std::uint32_t> next_k(lanes, 0U);
+    ResolvedRun out;
+    out.done.resize(static_cast<std::size_t>(lanes) * 64U);
+    Rng req_rng(seed * 7919U + lanes);
+    std::vector<std::vector<ResolvedRequest>> plan_reqs(lanes);
+    for (std::uint32_t l = 0; l < lanes; ++l)
+        for (std::uint32_t k = 0; k < 64U; ++k) plan_reqs[l].push_back(make_request(l, k, req_rng));
+    std::vector<ResolvedRequest> live(lanes);
+    const auto admit = [&](std::uint32_t l) {
+        live[l] = plan_reqs[l][next_k[l]++];
+        cohort.prefill(l, live[l].prompt, true);
+        ++out.admits;
+    };
+    for (std::uint32_t l = 0; l < lanes; ++l) admit(l);
+    const auto finish = [&](std::uint32_t l) { out.done[l * 64U + next_k[l] - 1U] = live[l].ids; };
+    const auto make = [&](HostRound& r, bool placeholders) {
+        r.groups.clear();
+        r.tokens.clear();
+        for (std::uint32_t l = 0; l < lanes; ++l) {
+            CohortGroup g;
+            g.lane = l;
+            g.rows = 1U + (rng() % 4U);
+            g.reads_scores = false;
+            g.offset = static_cast<std::uint32_t>(r.tokens.size());
+            for (std::uint32_t k = 0; k < g.rows; ++k)
+                r.tokens.push_back(placeholders ? strix::serve::kLagPlaceholderId
+                                                : (k == 0U ? live[l].pending : rng() % 3U));
+            r.groups.push_back(g);
+        }
+        r.top.assign(r.tokens.size(), 0U);
+        r.keep.assign(lanes, 0U);
+        r.usable.assign(lanes, 1U);
+        r.stops.assign(lanes, {});
+    };
+    const auto commit = [&](HostRound& r) {
+        std::vector<std::uint32_t> keep(lanes, 0U);
+        // Placeholders resolved: the inputs the device used, anchored at each live lane's pending id.
+        const auto inputs = cohort.resident_round_inputs(r.ticket);
+        if (!inputs.empty()) {
+            check(inputs.size() == r.tokens.size(), "resolved inputs: one per row");
+            for (std::uint32_t l = 0; l < lanes; ++l)
+                if (!live[l].ended)
+                    check(inputs[r.groups[l].offset] == live[l].pending, "resolved anchor == committed pending id");
+            check(std::ranges::find(inputs, strix::serve::kLagPlaceholderId) == inputs.end(),
+                  "no placeholder survives the read");
+        }
+        std::size_t at = 0;
+        for (std::uint32_t l = 0; l < lanes; ++l) {
+            const auto top = std::span<const std::uint32_t>(r.top).subspan(at, r.groups[l].rows);
+            if (r.keep[l] != 0U && r.keep[l] < r.groups[l].rows) ++out.partial;
+            const bool was_live = !live[l].ended;
+            keep[l] = was_live ? emit_cut(live[l], top, r.keep[l]) : 0U;
+            if (was_live && live[l].ended && keep[l] < r.keep[l]) ++out.cuts;
+            at += r.groups[l].rows;
+        }
+        cohort.commit_or_abort(keep);
+    };
+    std::array<HostRound, 2> rounds;
+    int submitted = 0;
+    unsigned in_flight = 0U, head = 0U;
+    bool fresh = true;  // the next round follows a drain: no steady read
+    while (submitted < rounds_total || in_flight != 0U) {
+        const bool any_ended = std::ranges::any_of(live, [](const ResolvedRequest& q) { return q.ended; });
+        if (submitted < rounds_total && !any_ended && (lagged || in_flight == 0U)) {
+            auto& r = rounds[(head + in_flight) % 2U];
+            make(r, in_flight != 0U);
+            r.ticket = cohort.submit_resident_greedy(r.groups, r.tokens, r.top, r.stops, r.keep, r.usable);
+            ++submitted;
+            ++in_flight;
+            if (in_flight < 2U && lagged && submitted < rounds_total) continue;  // keep one round queued
+        }
+        if (in_flight == 0U) {
+            // Drained with an ended lane: membership changes (finish, admit) before the next round.
+            for (std::uint32_t l = 0; l < lanes; ++l)
+                if (live[l].ended) {
+                    finish(l);
+                    admit(l);
+                }
+            fresh = true;
+            continue;
+        }
+        auto& n = rounds[head];
+        cohort.collect_resident_greedy(n.ticket);
+        ++out.reads;
+        if (n.ticket.waited) ++out.waits;
+        if (!fresh) {
+            ++out.steady;
+            if (n.ticket.waited) ++out.steady_waits;
+        }
+        fresh = false;
+        commit(n);
+        head = (head + 1U) % 2U;
+        --in_flight;
+    }
+    for (std::uint32_t l = 0; l < lanes; ++l)
+        if (live[l].ended) finish(l);
+    out.stages = raw->stages;
+    out.lagged_stages = raw->lagged_stages;
+    out.repairs = raw->repairs;
+    out.drops = raw->drops_cut;
+    out.resolved = cohort.device_lag_counters().resolved;
+    out.sync_blocks = cohort.device_lag_counters().sync_blocks;
+    return out;
+}
+
+void resolved_lag(unsigned seed, std::uint32_t lanes) {
+    const std::string tag = "resolved lag seed " + std::to_string(seed) + " C" + std::to_string(lanes) + ": ";
+    const auto sync = resolved_run(seed, lanes, false, 160);
+    const auto lag = resolved_run(seed, lanes, true, 160);
+    // Solo: each finished request's ids are its plain greedy continuation up to its stop / max tokens.
+    Rng req_rng(seed * 7919U + lanes);
+    std::size_t compared = 0U;
+    for (std::uint32_t l = 0; l < lanes; ++l)
+        for (std::uint32_t k = 0; k < 64U; ++k) {
+            const auto q = make_request(l, k, req_rng);
+            const auto& a = sync.done[l * 64U + k];
+            const auto& b = lag.done[l * 64U + k];
+            const auto expect = solo_ids(q);
+            if (!a.empty()) check(a == expect, tag + "ids sync == solo");
+            if (!b.empty()) check(b == expect, tag + "ids lag == solo");
+            if (!a.empty() && !b.empty()) {
+                check(a == b, tag + "ids lag == sync");
+                ++compared;
+            }
+        }
+    check(compared != 0U, tag + "requests compared");
+    check(lag.partial != 0U, tag + "partial keeps happen");
+    check(lag.lagged_stages != 0U && lag.resolved == lag.lagged_stages, tag + "rounds resolved on the device");
+    check(lag.sync_blocks == 0U, tag + "partial keeps are no sync block");
+    check(lag.repairs == 0U, tag + "no repair pass (no second verify)");
+    check(lag.stages == 160U && sync.stages == 160U, tag + "one verify pass per submitted round");
+    check(lag.steady != 0U && lag.steady_waits == 0U, tag + "fence waits ~0 per round in steady state");
+    check(sync.steady_waits == sync.steady, tag + "the synchronous run waits on every read");
+    std::printf("%sspec_fence_waits_per_round=%.3f steady=%.3f (sync %.3f) partial_keeps=%llu host_cuts=%llu "
+                "admits=%llu resolved=%llu dropped=%llu\n",
+                tag.c_str(), lag.reads ? static_cast<double>(lag.waits) / static_cast<double>(lag.reads) : 0.0,
+                lag.steady ? static_cast<double>(lag.steady_waits) / static_cast<double>(lag.steady) : 0.0,
+                sync.steady ? static_cast<double>(sync.steady_waits) / static_cast<double>(sync.steady) : 0.0,
+                static_cast<unsigned long long>(lag.partial), static_cast<unsigned long long>(lag.cuts),
+                static_cast<unsigned long long>(lag.admits), static_cast<unsigned long long>(lag.lagged_stages),
+                static_cast<unsigned long long>(lag.drops));
+}
+
 } // namespace
 
 int main() {
@@ -659,6 +1018,8 @@ int main() {
     if (failures == 0) refused_lagged_rounds();
     for (unsigned seed = 1; seed <= 8U && failures == 0; ++seed) device_lag(seed, 0U);
     for (unsigned seed = 1; seed <= 8U && failures == 0; ++seed) device_lag(seed, 3U);
+    for (unsigned seed = 1; seed <= 8U && failures == 0; ++seed) resolved_lag(seed, 2U);  // C1: cohort tests
+    for (unsigned seed = 1; seed <= 8U && failures == 0; ++seed) resolved_lag(seed, 8U);
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

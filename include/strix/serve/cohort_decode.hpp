@@ -480,6 +480,20 @@ public:
     // group (position, anchor token) name what the device used; the cohort checks them against its committed lane at
     // commit time. Empty = not reported.
     [[nodiscard]] virtual std::span<const std::uint32_t> resident_round_anchors(const ResidentTicket&) const { return {}; }
+    // Device-resolved lag start (STRIX_SPEC_LAGGED_COMMIT, EXACT). Backend contract, all-or-nothing:
+    // - resolves_lag_start() true: round N+1 may be submitted while round N is unread, with any device keep in N
+    //   (partial keeps included). Each lane's N+1 window starts at committed + keep_N, read on the device from N's
+    //   accepted count; its anchor is N's pick at keep_N - 1 and its draft rows come from the device draft ring at that
+    //   frontier. The host passes kLagPlaceholderId in every row (its view is stale) and the rows fixed by the plan;
+    //   the device rolls N's rejected rows back by accepted length and runs no second verify pass for N+1. A host cut
+    //   below keep_N (stop, max tokens, an ended lane) cancels the lane's N+1 window (commit keep 0).
+    // - resident_round_inputs(ticket), after collect: the resolved input ids of the round (one per row, in the order
+    //   of the submitted tokens), none a placeholder; empty = not reported.
+    // The defaults (false / empty) keep the synchronous contract: a partial keep in N reads N before N+1 is staged.
+    [[nodiscard]] virtual bool resolves_lag_start() const { return false; }
+    [[nodiscard]] virtual std::span<const std::uint32_t> resident_round_inputs(const ResidentTicket&) const {
+        return {};
+    }
     [[nodiscard]] virtual bool supports_resident_sampled() const { return false; }
     // A scored resident round writes its actual proposal IDs back in place.
     // Only the leading usable rows of each physical group may be sampled or committed.

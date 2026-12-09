@@ -41,6 +41,36 @@ void check(bool ok, const std::string& what) {
     if (!ok) ++failures;
 }
 
+void head_argmax_adapter() {
+    const std::array first{-2.0F, -0.0F, 0.0F};
+    const std::array second{0.0F, -1.0F};
+    const auto a = host::argmax_local(first, 77'440U);
+    const auto b = host::argmax_local(second, 77'443U);
+    const auto ab = host::argmax_merge(a, b);
+    const auto ba = host::argmax_merge(b, a);
+    check(a.id == 77'441U && b.id == 77'443U && ab.id == a.id && ba.id == a.id &&
+              std::bit_cast<std::uint32_t>(ab.value) == 0x80000000U &&
+              std::bit_cast<std::uint32_t>(ba.value) == 0x80000000U,
+          "host head argmax preserves shard offsets, first max and signed zero");
+
+    const std::array invalid{5.0F, std::numeric_limits<float>::quiet_NaN(),
+                             std::numeric_limits<float>::infinity()};
+    try {
+        (void)host::argmax_local(invalid, 77'440U);
+        check(false, "host head argmax rejects the first non-finite logit");
+    } catch (const host::NonFinite& e) {
+        check(std::string(e.what()) == "non-finite at C5 logits index 1",
+              "host head argmax rejects the first non-finite logit");
+    }
+
+    try {
+        (void)host::argmax_local({}, 0U);
+        check(false, "host head argmax rejects an empty vocabulary slice");
+    } catch (const std::invalid_argument&) {
+        check(true, "host head argmax rejects an empty vocabulary slice");
+    }
+}
+
 std::uint16_t to_f16(float f) {  // round-to-nearest F16 of a small finite value (test weights only)
     std::uint32_t u;
     std::memcpy(&u, &f, 4);
@@ -966,6 +996,7 @@ int main(int argc, char** argv) {
     const std::uint64_t seed = argc > 2 ? std::stoull(argv[2]) : 7;
     g_mutant = argc > 3 ? std::stoi(argv[3]) : 0;
     try {
+        head_argmax_adapter();
         test_merge_rank_order();
         test_verify_reply();
         test_adaptive();

@@ -1405,6 +1405,12 @@ inline strix::NumericalProfilePair numerical_profile_pair(const Options& options
 // blocks run the prefill profile, its calibration rows, serial suffix and decode the decode
 // profile), with a decode profile whose dense-A8 sibling is the prefill profile. Everything
 // else keeps one profile for both phases.
+// The resolved prefill option mask, or the environment/CLI resolution when the effective config has not set it yet.
+inline unsigned effective_prefill_option_mask(const Options& options) {
+    return options.resolved_prefill_option_mask.value_or(strix::resolve_prefill_options(
+        [](const char* name) { return std::getenv(name); }, options.prefill_exact_fp16, options.prefill_disabled));
+}
+
 inline void validate_prefill_numerical_profile_cli(const Options& options) {
     const auto pair = numerical_profile_pair(options);
     if (strix::numerical_profile_fast_prefill(options.numerical_profile))
@@ -1416,8 +1422,7 @@ inline void validate_prefill_numerical_profile_cli(const Options& options) {
         throw std::invalid_argument("prefill numerical profile may differ from an explicit --numerical-profile only in "
             "the dense A8 projections (q5k-a8-gateup profiles with and without +dense-a8), or be "
             "fast-prefill-f16wmma-v1 paired with hc-splitk-f32+q51-q80-a8-down+q5k-a8-gateup+dense-a8-v1");
-    const auto option_mask = options.resolved_prefill_option_mask.value_or(resolve_prefill_options(
-        [](const char* name) { return std::getenv(name); }, options.prefill_exact_fp16, options.prefill_disabled));
+    const auto option_mask = effective_prefill_option_mask(options);
     // The default drafter bundle keeps the automatic prompt route's own prefill options: MTP replaces only the
     // decode rows, which are verified against the target from the state those blocks produce.
     const bool governed_mtp = options.mtp.enabled && !(options.mtp_native_bundle && options.automatic_prefill);
@@ -2036,8 +2041,7 @@ inline void apply_default_known_prefill_tail_rows(Options& options, const char* 
         // prune tail owners the ladder still needs. The default-on packet keeps these owners (memory only).
         const bool packet = !balanced && (bits & strix::known_prefill_sched_packet_bit) != 0UL && terminal &&
             strix::prompt_packet_admitted(numerical_profile_pair(options).fast_components,
-                options.resolved_prefill_option_mask.value_or(strix::resolve_prefill_options(
-                    [](const char* name) { return std::getenv(name); }, options.prefill_exact_fp16, options.prefill_disabled)));
+                effective_prefill_option_mask(options));
         const bool merged = !balanced && ((bits & 4UL) != 0UL || packet) && terminal;
         std::vector<std::uint32_t> used;
         std::uint64_t m = left;

@@ -798,6 +798,19 @@ void test_startup_agreement() {
     rd::select_max_rows(fallen, [] { return false; });
     rd::select_max_rows(fallen, [] { return true; });
     CHECK(fallen.max_rows.value == "4096");  // no promotion during the final admission recheck
+    // Ladder: the record when it fits, else the largest rung the measured memory admits, the smallest when none does.
+    for (const unsigned limit : {8192U, 4096U, 2048U, 1024U, 512U, 100U}) {
+        auto e = resolve({}, {});
+        std::vector<unsigned> probed;
+        rd::select_max_rows(e, [&](unsigned rows) { probed.push_back(rows); return rows <= limit; });
+        const unsigned want = limit >= 512U ? limit : 512U;
+        CHECK(e.max_rows.value == std::to_string(want));
+        CHECK(e.max_rows.source == (want == 8192U ? std::string("auto-8192") : "auto-" + std::to_string(want) + "-memory"));
+        CHECK(rd::max_rows_auto(e));
+        CHECK(probed.front() == 8192U && probed.size() == (limit >= 512U ? std::size_t(1) + (limit == 8192U ? 0 : limit == 4096U ? 1 : limit == 2048U ? 2 : limit == 1024U ? 3 : 4) : std::size_t(5)));
+        rd::agree_max_rows(e, 1500U);  // the peer admitted less: the largest rung at or below it
+        CHECK(e.max_rows.value == std::to_string(want < 1024U ? want : 1024U));
+    }
     unsigned exchanges = 0;
     CHECK(rd::recheck_rows(4096, false, [&](auto*, unsigned, auto&) { ++exchanges; }) == 4096);
     CHECK(exchanges == 0);

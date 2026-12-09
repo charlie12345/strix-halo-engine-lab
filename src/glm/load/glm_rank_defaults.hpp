@@ -20,6 +20,9 @@
 #include "strix/env_flags.hpp"
 #include "strix/hc/hc_coeff_bank.hpp"
 #include "strix/session/kv_precision.hpp"
+#include <concepts>
+#include <iterator>
+#include <string>
 #include "strix/glm_pair_profile_table.hpp"
 #include "strix/glm/pair_collectives.hpp"
 #include "strix/spec/draft/speculation_default.hpp"
@@ -667,8 +670,16 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
 
 inline constexpr unsigned kAutoMaxRows = 8192, kFallbackMaxRows = 4096;
 inline constexpr std::uint64_t kMaxRowsSafetyBytes = std::uint64_t{8} << 30;
+// Automatic rows: the record (8192) when it fits, else the largest rung of the ladder the measured memory admits.
+inline constexpr unsigned kAutoRowsLadder[] = {8192, 4096, 2048, 1024, 512};
 inline bool max_rows_auto(const Effective& e) {
-    return e.max_rows.source == "auto-8192" || e.max_rows.source == "auto-4096-memory";
+    return e.max_rows.source == "auto-8192" ||
+           (e.max_rows.source.rfind("auto-", 0) == 0 && e.max_rows.source.size() > 7 &&
+            e.max_rows.source.compare(e.max_rows.source.size() - 7, 7, "-memory") == 0);
+}
+inline Value auto_rows_value(unsigned rows) {
+    const auto n = std::to_string(rows);
+    return rows == kAutoMaxRows ? Value{n, "auto-8192"} : Value{n, "auto-" + n + "-memory"};
 }
 
 // The serve entry point (strix-glm5-serve) resolves the SAME request as the CLI through scan / resolve above. This
@@ -695,8 +706,29 @@ inline void select_max_rows(Effective& e, Fits&& fits) {
     e.max_rows = fits() ? Value{"8192", "auto-8192"} : Value{"4096", "auto-4096-memory"};
 }
 
+// Ladder form: fits(rows) probes one rung (both ranks probe the same rungs in the same order: the predicate's answer
+// must be the pair's); the first rung that fits is taken, the smallest when none does.
+template<class Fits>
+    requires std::invocable<Fits&, unsigned>
+inline void select_max_rows(Effective& e, Fits&& fits) {
+    if (!max_rows_auto(e) || e.max_rows.source != "auto-8192") return;
+    for (const unsigned rows : kAutoRowsLadder) {
+        if (fits(rows)) {
+            e.max_rows = auto_rows_value(rows);
+            return;
+        }
+    }
+    e.max_rows = auto_rows_value(std::end(kAutoRowsLadder)[-1]);
+}
+
 inline void agree_max_rows(Effective& e, unsigned rank_min) {
-    if (max_rows_auto(e) && rank_min < kAutoMaxRows) e.max_rows = {"4096", "auto-4096-memory"};
+    if (!max_rows_auto(e)) return;
+    const unsigned now = static_cast<unsigned>(std::stoul(e.max_rows.value));
+    if (rank_min >= now) return;
+    unsigned rung = std::end(kAutoRowsLadder)[-1];
+    for (const unsigned rows : kAutoRowsLadder)
+        if (rows <= rank_min) { rung = rows; break; }
+    e.max_rows = auto_rows_value(rung);
 }
 
 // Process environment for the resolved items (setenv if unset: an explicit value always wins). Default: the app-set

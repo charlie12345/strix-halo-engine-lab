@@ -81,8 +81,10 @@ unsigned admit_auto_rows(Effective& e, const strix::glm::engine::mem::LoadAdmiss
     namespace mem = strix::glm::engine::mem;
     const unsigned heads = 64 / p.world;
     auto b = pf::prefill_budget(heads, heads, p.capacity, kAutoMaxRows, p.mtp, p.tier, admission.kv_shard, p.prefill_iu4);
-    const auto comm_bytes = p.world > 1 && !admission.recheck ? std::uint64_t{kAutoMaxRows} * (3 * 4096 * 4 + 16) + 16384 : 0;
-    select_max_rows(e, [&] {
+    // One probe per ladder rung (8192 = the record, then 4096, 2048, ... while the measured memory refuses), the same
+    // rungs on both ranks: a rung is taken only when BOTH ranks admit it.
+    select_max_rows(e, [&](unsigned rows) {
+        const auto comm_bytes = p.world > 1 && !admission.recheck ? std::uint64_t{rows} * (3 * 4096 * 4 + 16) + 16384 : 0;
         if (p.reference) {
             auto terms = admission.terms;
             terms.push_back({"communication growth and chunk staging", 3 * comm_bytes, 0});
@@ -97,7 +99,7 @@ unsigned admit_auto_rows(Effective& e, const strix::glm::engine::mem::LoadAdmiss
             for (const auto layout : pf::capacity_candidates(pf::capacity_policy(), admission.kv_shard)) {
                 try {
                     pf::capacity_layout() = layout;
-                    b = pf::prefill_budget(heads, heads, p.capacity, kAutoMaxRows, p.mtp, p.tier, admission.kv_shard, p.prefill_iu4);
+                    b = pf::prefill_budget(heads, heads, p.capacity, rows, p.mtp, p.tier, admission.kv_shard, p.prefill_iu4);
                     pf::capacity_layout() = saved;
                     pf::admit_prefill_load(admission, b.path, b.workspace, prefill_margin, 3 * comm_bytes);
                     fits = 1;
@@ -116,12 +118,14 @@ unsigned admit_auto_rows(Effective& e, const strix::glm::engine::mem::LoadAdmiss
         if (peer_fits > 2U) throw std::runtime_error("glm capacity: invalid row probe vote");
         if (install_error) std::rethrow_exception(install_error);
         if (peer_fits == 2U) throw std::runtime_error("peer install failed");
-        return fits == 1U;
+        return fits == 1U && peer_fits == 1U;
     });
     std::fprintf(stderr, "rank %u max-rows admission: %s; candidate %s, path %.2f GiB, workspace %.2f GiB, install %.2f GiB\n",
                  p.rank, mem::describe(admission.snapshot).c_str(), e.max_rows.value.c_str(),
                  mem::gib(b.path), mem::gib(b.workspace), mem::gib(admission.prefill_install));
     agree_max_rows(e, agree(static_cast<unsigned>(std::stoul(e.max_rows.value))));
+    std::fprintf(stderr, "rank %u max-rows: %s (%s; record %u, sized from the measured free memory)\n", p.rank,
+                 e.max_rows.value.c_str(), e.max_rows.source.c_str(), kAutoMaxRows);
     return static_cast<unsigned>(std::stoul(e.max_rows.value));
 }
 

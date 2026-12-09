@@ -6385,9 +6385,11 @@ static int run_decode_entry(
             std::cerr << "sampling-v1: serial target rows\n";
         }
 
-        std::unique_ptr<RequestedLogprobBackend> requested_logprobs;
+        // Shared so the all-rows sinks of the known-prompt backends (outer scope, destroyed later) hold it
+        // weakly: a backend destructor must not drain a spool owner that is already gone (its future joined).
+        std::shared_ptr<RequestedLogprobBackend> requested_logprobs;
         if (!options.logprob_token_ids.empty() || options.teacher_forced_score)
-            requested_logprobs = std::make_unique<RequestedLogprobBackend>(backend, options.logprob_token_ids,
+            requested_logprobs = std::make_shared<RequestedLogprobBackend>(backend, options.logprob_token_ids,
                 model.vocab_size, options.context_tokens, session, original_work_device,
                 options.teacher_forced_score ? std::span<const std::uint32_t>{options.tokens} : std::span<const std::uint32_t>{},
                 options.teacher_logits_path, model.effective_max_positions(), options.teacher_logits_rows);
@@ -6429,10 +6431,15 @@ static int run_decode_entry(
                 if (!known_prefill_plan || !known_prefix_backend || !requested_logprobs ||
                     known_prefill_plan->output_policy != strix::KnownWindowOutputPolicy::all_rows)
                     throw std::logic_error("teacher-forced score reached a known-prefix route other than the tiled all-rows prefill");
-                const auto attach_sink = [target = requested_logprobs.get()](strix::HipKnownPromptBackend& owner) {
-                    owner.set_all_rows_sink([target](std::span<const std::uint32_t> tokens, std::uint64_t position,
-                        std::span<const float> logits) { target->record_block(tokens, position, logits); },
-                        [target] { target->drain_block_spool(); });
+                const auto attach_sink = [weak = std::weak_ptr<RequestedLogprobBackend>(requested_logprobs)](
+                    strix::HipKnownPromptBackend& owner) {
+                    owner.set_all_rows_sink([weak](std::span<const std::uint32_t> tokens, std::uint64_t position,
+                        std::span<const float> logits) {
+                            const auto target = weak.lock();
+                            if (!target) throw std::logic_error("teacher-forced block after its score owner ended");
+                            target->record_block(tokens, position, logits);
+                        },
+                        [weak] { if (const auto target = weak.lock()) target->drain_block_spool(); });
                 };
                 attach_sink(*known_prefix_backend);
                 if (options.teacher_prompt_route)

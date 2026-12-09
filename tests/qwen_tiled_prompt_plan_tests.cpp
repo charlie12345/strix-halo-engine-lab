@@ -125,6 +125,13 @@ void prompt_packet_plan() {
     for(const std::uint64_t n:{8192ULL,16384ULL,11520ULL}) require(plan_units(8192,12U|256U,n)==plan_units(8192,12,n),"no off-grid remainder: plan unchanged");
     require(plan_units(16384,12U|256U,32768)==plan_units(16384,12,32768),"32K plan unchanged");
     require(plan_units(16384,12U|256U,11664)==U{11664},"T16384 owner: one epoch for 11,664 rows");
+    // All-rows capture (teacher-forced scoring): the packet's partial T-owner block fits the owner's staging.
+    const std::uint64_t vocab=248320U, staging=8192ULL*vocab;
+    require(known_window_all_rows_block_fits(8192,vocab,staging) && known_window_all_rows_block_fits(3472,vocab,staging) &&
+        known_window_all_rows_block_fits(1,vocab,staging),"all-rows staging admits a full or partial owner block");
+    require(!known_window_all_rows_block_fits(8193,vocab,staging) && !known_window_all_rows_block_fits(0,vocab,staging) &&
+        !known_window_all_rows_block_fits(16,0,staging) && !known_window_all_rows_block_fits(16,vocab,15ULL*vocab),
+        "all-rows staging refuses an oversized or empty block");
 }
 }
 int main() {

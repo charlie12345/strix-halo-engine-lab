@@ -254,7 +254,7 @@ template <class Site> bool launch_iu4_rows(const Site& site, hipStream_t stream,
             const auto go = [&]<bool FS, bool SD>(const std::int8_t* codes, const float* deltas) {
                 if constexpr (rot_plan) {
                     if (rot) {
-                        if constexpr (!SD && Reduction == core::iu4_rows::RowReduction::canonical && GC >= 4U * S) {
+                        if constexpr (!SD && core::iu4_rows::rotated_a8_runs(Site::rows, G, Reduction)) {
                             if (a8) {
                                 launch(project_rows_iu4_kernel<Site, S, G, GC, FS, false, true, true>, codes, deltas);
                                 return;

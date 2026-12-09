@@ -522,9 +522,9 @@ bool windows_gate(BatchForward& fwd, const Args& a, const std::vector<std::vecto
 }
 
 // One step's control packet from the planner (rank 0) to rank 1: the commits of the previous step, then the rows. Sized
-// for the widest step (extended_max_rows): a step of 9..16 rows carries all its rows.
+// for the widest qualified step (qualified_max_rows): a step of 9..16 rows carries all its rows.
 struct SpecPacket {
-    static constexpr std::uint32_t capacity = BatchForward::extended_max_rows;
+    static constexpr std::uint32_t capacity = BatchForward::qualified_max_rows;
     std::uint32_t magic = 0x53504b32U, done = 0, rows = 0, commits = 0, sampled_rows = 0;
     std::uint32_t row[capacity][2]{};     // slot, token
     std::uint32_t commit[capacity][2]{};  // slot, kept

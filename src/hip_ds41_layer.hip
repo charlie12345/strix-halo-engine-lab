@@ -2305,7 +2305,29 @@ static Q8A8View checked_q8_0_a8(const Q8A8View& v) {
     return view;
 }
 
+// Rows of one launch of the row-capped sites (the sixteen-row Q8_0 x A8 product, the F8 rows). A wider step launches
+// its rows in parts of at most this many, each part the launch a step of only those rows makes: the same bits per row.
+inline constexpr std::uint32_t site_part_rows = 16U;
+
 void enqueue_q8_0_a8(const Q8A8View& v, void* stream) {
+    if (v.packed != packed_native_fp8 && v.rows > site_part_rows) {
+        for (std::uint32_t first = 0; first < v.rows; first += site_part_rows) {
+            Q8A8View part = v;
+            part.rows = std::min(site_part_rows, v.rows - first);
+            part.codes = v.codes + std::size_t{first} * v.x_stride;
+            part.deltas = v.deltas + std::size_t{first} * (v.x_stride / 32U);
+            part.out = v.out + std::size_t{first} * v.out_stride;
+            part.a8_codes = nullptr;
+            part.a8_deltas = nullptr;
+            part.a8_sums = nullptr;
+            enqueue_q8_0_a8(part, stream);
+        }
+        if (v.a8_codes) {
+            require(v.a8_deltas && v.a8_sums && !v.accumulate && v.count % 32U == 0 && v.out_stride == v.count, "Q8_0 x A8 site view: output A8");
+            enqueue_quantize_a8(v.out, v.count, v.rows, v.a8_codes, v.a8_deltas, v.a8_sums, stream);
+        }
+        return;
+    }
     if (v.packed == packed_native_fp8) {
         Q8A8View view = v;
         if (!view.per_group) view.per_group = view.count;
@@ -2471,6 +2493,16 @@ void enqueue_f16_rows(const F16RowsView& v, void* stream) {
     require((v.weight || v.weight_f8) && v.x && v.out && v.count && v.width && v.rows >= 1, "F16 rows view");
     if (v.rows > max_rows && v.rows <= 16U && f16_rows_lanes_supported(v)) {
         enqueue_f16_rows_lanes(v, stream);
+        return;
+    }
+    if (v.weight_f8 && v.rows > site_part_rows) {  // a wide step: the F8 rows in parts, each a narrower step's launch
+        for (std::uint32_t first = 0; first < v.rows; first += site_part_rows) {
+            F16RowsView part = v;
+            part.rows = std::min(site_part_rows, v.rows - first);
+            part.x = v.x + std::size_t{first} * v.x_stride;
+            part.out = v.out + std::size_t{first} * v.out_stride;
+            enqueue_f16_rows(part, stream);
+        }
         return;
     }
     if (v.weight_f8) {  // F8 rows: only the lanes kernel reads them

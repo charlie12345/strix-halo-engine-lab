@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/deepseek41_attention_state.hpp"
+#include "strix/deepseek41_batch_rows.hpp"
 #include "strix/deepseek41_model.hpp"
 #include "strix/ds41_pipeline_wire.hpp"
 #include "strix/logprob_partials.hpp"
@@ -87,6 +88,9 @@ struct BatchForwardOptions {
     // loaded in its stored Q8_0 form: the overlay's bits, the base kernels. Empty: STRIX_DS41_OVERLAY, else none.
     std::filesystem::path weights_overlay;
     bool sampling = false;            // reserve sampled head workspace (ordinary HTTP serve)
+    // Device bytes the caller holds on this rank beside the forward (drafter, channels): added to the residency a step
+    // limit above BatchForward::qualified_max_rows is admitted against. Unused at or below it.
+    std::uint64_t resident_beside = 0;
 };
 
 // One row of a step: a token of request `slot` (rows of the same slot are consecutive in the step and at
@@ -113,21 +117,40 @@ struct BatchStepStats {
 class BatchForward {
 public:
     static constexpr std::uint32_t max_slots = 64U;
-    // The model's step data ([speculation] in models/deepseek-v4.1-flash.toml): max_rows is the longest segment of one
-    // request (a verify window included), extended_max_rows the physical rows of one step over every request.
+    // The model's step data ([drafter.policy] in models/deepseek-v4.1-flash.toml, strix/deepseek41_batch_rows.hpp):
+    // max_rows is the longest segment of one request (a verify window included), qualified_max_rows the widest step with
+    // a device qualification, extended_max_rows the physical rows of one step over every request (what the forward, the
+    // rank packets and the control frame carry).
     static constexpr std::uint32_t max_rows = static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::drafter::policy::window_rows);
-    static constexpr std::uint32_t extended_max_rows = static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::drafter::policy::forward_rows);
-    static_assert(max_rows == 8U && extended_max_rows >= max_rows && extended_max_rows <= 16U);
+    static constexpr std::uint32_t qualified_max_rows = static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::drafter::policy::forward_rows);
+    static constexpr std::uint32_t extended_max_rows = static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::drafter::policy::physical_rows);
+    static_assert(max_rows == batch_rows::segment_rows && qualified_max_rows == batch_rows::qualified_rows &&
+                  extended_max_rows == batch_rows::physical_rows);
     // Total independent rows, not the length of one request's verify window. The latter stays <= max_rows so existing
     // rings, snapshots and rollback semantics keep their layout. The model data's default_rows by default;
-    // STRIX_DS41_BATCH_ROWS16=1 = extended_max_rows, =0 = max_rows; both ranks must agree (the serve hello checks it).
+    // STRIX_DS41_BATCH_ROWS16=1 = qualified_max_rows, =0 = max_rows; STRIX_DS41_BATCH_ROWS=N (a multiple of max_rows up
+    // to extended_max_rows) names the limit and wins. Both ranks must agree (the serve hello checks it). A limit above
+    // qualified_max_rows is admitted at load against rank_budget_bytes() (the constructor refuses it otherwise); such a
+    // step is one pass over the weights and one exchange per join, with at most batch_rows::sampled_rows_per_step
+    // sampled rows, all below row batch_rows::sampled_mask_rows.
     static constexpr std::uint32_t default_row_limit =
         static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::drafter::policy::default_rows);
-    static_assert(default_row_limit == max_rows || default_row_limit == extended_max_rows);
-    [[nodiscard]] static std::uint32_t configured_row_limit() noexcept {
-        const char* v = ::strix::levers::raw("STRIX_DS41_BATCH_ROWS16");
-        if (v && (v[0] == '0' || v[0] == '1') && v[1] == '\0') return v[0] == '0' ? max_rows : extended_max_rows;
-        return default_row_limit;
+    static_assert(default_row_limit == max_rows || default_row_limit == qualified_max_rows);
+    [[nodiscard]] static batch_rows::RowLimit resolved_row_limit() noexcept {
+        return batch_rows::resolve_row_limit(::strix::levers::raw("STRIX_DS41_BATCH_ROWS"), ::strix::levers::raw("STRIX_DS41_BATCH_ROWS16"),
+                                             default_row_limit);
+    }
+    [[nodiscard]] static std::uint32_t configured_row_limit() noexcept { return resolved_row_limit().rows; }
+    // Per-rank residency a step above qualified_max_rows is admitted against: the model data's rank_budget_mib, or
+    // STRIX_DS41_RANK_BUDGET_MIB (a deployment's own figure; 0 = no budget).
+    [[nodiscard]] static std::uint64_t rank_budget_bytes() noexcept {
+        std::uint64_t mib = static_cast<std::uint64_t>(model_data::deepseek_v4_1_flash::drafter::policy::rank_budget_mib);
+        if (const char* v = ::strix::levers::raw("STRIX_DS41_RANK_BUDGET_MIB"); v != nullptr && *v != '\0') {
+            char* end = nullptr;
+            const auto n = std::strtoull(v, &end, 10);
+            if (end != v && *end == '\0' && n <= (std::uint64_t{1} << 30U)) mib = n;
+        }
+        return mib << 20U;
     }
     [[nodiscard]] std::uint32_t row_limit() const noexcept;
 

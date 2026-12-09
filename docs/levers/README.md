@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1982. Undocumented: 954. Unreferenced candidates: 203.
+Switches: 1984. Undocumented: 954. Unreferenced candidates: 203.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -436,6 +436,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_BATCH_PACKED` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_BATCH_PREFETCH` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_BATCH_QA_KV` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_DS41_BATCH_ROWS` | text | site | unclassified | `docs/models/deepseek-v4.1/batch-rows16.md` |
 | `STRIX_DS41_BATCH_ROWS16` | text | site | unclassified | `docs/README.md` |
 | `STRIX_DS41_BATCH_SEGMENTS` | flag | on | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_DS41_BATCH_SHARED` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
@@ -596,6 +597,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_QA_KV` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_R1FUSE_QNORM_A8` | flag | off | unclassified | `docs/deepseek41-r1-residual-fusions.md` |
 | `STRIX_DS41_RAM_TOTAL_GIB` | text | site | unclassified | `docs/models/deepseek-v4.1/rtx-standalone.md` |
+| `STRIX_DS41_RANK_BUDGET_MIB` | text | site | unclassified | `docs/models/deepseek-v4.1/batch-rows16.md` |
 | `STRIX_DS41_REPLICA_MAPPED_HIDDEN` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_REPLICA_WINDOW_ENGRAM_PREFETCH` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_RESIDENCY` | text | site | unclassified | `docs/models/deepseek-v4.1/rtx-standalone.md` |

@@ -6,12 +6,12 @@
 namespace strix::deepseek41 {
 namespace {
 
-// The pair control frame carries sampled rows as one 32-bit wire mask (serve::sampling_row_wire_mask).
+// The pair control frame carries sampled rows as one 32-bit wire mask (serve::sampling_row_wire_mask). A step wider
+// than the mask (strix/deepseek41_batch_rows.hpp) has no bit for its rows past it: they are greedy rows.
 template <class Row>
 [[nodiscard]] constexpr std::uint32_t wire_row_bit(Row row) {
     static_assert(std::is_unsigned_v<Row>);
-    if (row >= Row{32}) throw std::invalid_argument("deepseek41 batch forward: sampled row exceeds the wire mask");
-    return std::uint32_t{1} << row;
+    return batch_rows::wire_row_bit(static_cast<std::uint32_t>(row));
 }
 
 // STRIX_DS41_OB_SPLIT=K: the tensor-parallel o_b half in K column chunks, each one's exchange overlapping the next one's
@@ -384,8 +384,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     if (R == 0U || R > m.row_capacity) throw std::invalid_argument("deepseek41 batch forward: rows exceed the configured step limit");
     // Doorbells on a private stream while this step is in flight (strix/device/dispatch_keepalive.hpp).
     const auto keepalive = m.keepalive ? std::optional<::strix::device::HipDispatchKeepalive::Scope>(m.keepalive->scope()) : std::nullopt;
-    static_assert(extended_max_rows < 32U);
-    const auto all_rows = wire_row_bit(R) - 1U;
+    const auto all_rows = batch_rows::wire_all_rows(R);
     if (sampled_rows != 0U && (!m.options.sampling || (sampled_rows & ~all_rows) != 0U || first_layer != 0U || front_cut != 0U))
         throw std::invalid_argument("deepseek41 batch forward: invalid sampled row mask");
     std::array<std::uint32_t, extended_max_rows> sample_indices{};
@@ -404,6 +403,8 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 throw std::invalid_argument("deepseek41 batch forward: sampled row has no request sampler");
             if (slot < 64U && ((score_slots_ >> slot) & 1U) != 0U)
                 throw std::invalid_argument("deepseek41 batch forward: sampled rows do not support greedy scores");
+            if (sample_count == batch_rows::sampled_rows_per_step)
+                throw std::invalid_argument("deepseek41 batch forward: more sampled rows than one step carries");
             sample_indices[sample_count++] = r;
         }
         if (!segments.empty() && segments.back().slot == rows[r].slot) {
@@ -2035,7 +2036,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     }
                 }
                 if (!m.options.gather_logits) m.gather_sampled_logits(wire, indices);
-                if (sampled_rows == all_rows) break;
+                if (sample_count == R) break;
                 if (m.distributed())
                     check(hipMemsetAsync(m.cand_own.p, 0, std::size_t{R} * sizeof(ds41::ArgmaxCandidate), st), "sample candidate holes");
             }

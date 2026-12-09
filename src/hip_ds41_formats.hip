@@ -2082,6 +2082,10 @@ void enqueue_product(WeightFormat format, const ProductView& view, void* stream)
     routes_product(format, routes, 0, view.rows, view.expert_count, view.rows, view.expert_count, static_cast<hipStream_t>(stream));
     check(hipGetLastError(), "product launch");
 }
+// The most rows one route entry (one expert of a step) holds: the product kernels take an entry in parts of their row
+// class (the same per-row arithmetic at every count), so the bound is the step's physical row count.
+inline constexpr unsigned route_entry_max_rows = 64U;
+
 void enqueue_routes_product(WeightFormat format, const RoutesProductView& view, void* stream) {
 #if !defined(STRIX_DS41_FORMATS_VARIANT)
     if (mall_q2_nt_selected(format)) return mall_q2_nt::enqueue_routes_product(format, view, stream);
@@ -2089,7 +2093,7 @@ void enqueue_routes_product(WeightFormat format, const RoutesProductView& view, 
     const auto elements = block_elements(format);
     if (!view.weights || !view.routes.experts || !view.routes.begins || !view.routes.inputs || !view.routes.outputs ||
         !view.codes || !view.deltas || !view.out || view.routes.expert_count == 0U || view.routes.max_rows == 0U ||
-        view.routes.max_rows > 16U || view.width == 0U || view.width % elements != 0U || view.outputs == 0U ||
+        view.routes.max_rows > route_entry_max_rows || view.width == 0U || view.width % elements != 0U || view.outputs == 0U ||
         view.row_bytes != view.width / elements * block_bytes(format) || reinterpret_cast<std::uintptr_t>(view.codes) % 16U != 0U)
         throw std::invalid_argument("ds41 routes product view is inconsistent");
     if (down_rows(format, view, static_cast<hipStream_t>(stream))) {
@@ -2111,7 +2115,7 @@ void enqueue_routes_product_groups(WeightFormat format, const RoutesProductView&
     const std::uint64_t need = half_tail ? view.width / 256U * q2_k_block_bytes + 44U : (view.width + 255U) / 256U * q2_k_block_bytes;
     if (format != WeightFormat::q2_k || (half_tail && view.width % 256U != 128U) || view.row_bytes < need || !view.weights ||
         !view.routes.experts || !view.routes.begins || !view.routes.inputs || !view.routes.outputs || !view.codes || !view.deltas || !view.out || view.routes.expert_count == 0U || view.routes.max_rows == 0U ||
-        view.routes.max_rows > 16U || view.width == 0U || view.width % 32U != 0U || view.outputs == 0U ||
+        view.routes.max_rows > route_entry_max_rows || view.width == 0U || view.width % 32U != 0U || view.outputs == 0U ||
         reinterpret_cast<std::uintptr_t>(view.codes) % 16U != 0U)
         throw std::invalid_argument("ds41 routes product (groups) view is inconsistent");
     int form = moe_kernel_tuning().routed;
@@ -2130,7 +2134,7 @@ void enqueue_gate_up(WeightFormat format, const GateUpView& view, void* stream) 
     if (format == WeightFormat::q2_k || !view.gate || !view.up || !view.routes.experts || !view.routes.begins ||
         !view.routes.inputs || !view.routes.outputs || !view.codes || !view.deltas || !view.act_codes || !view.act_deltas ||
         !view.act_sums || (!view.gate_out) != (!view.up_out) || view.routes.expert_count == 0U || view.routes.max_rows == 0U ||
-        view.routes.max_rows > 16U || view.hidden % elements != 0U || view.inter == 0U || view.inter % 32U != 0U ||
+        view.routes.max_rows > route_entry_max_rows || view.hidden % elements != 0U || view.inter == 0U || view.inter % 32U != 0U ||
         view.row_bytes != view.hidden / elements * block_bytes(format) || reinterpret_cast<std::uintptr_t>(view.codes) % 16U != 0U)
         throw std::invalid_argument("ds41 gate/up view is inconsistent");
     const auto queue = static_cast<hipStream_t>(stream);
@@ -2161,7 +2165,7 @@ void enqueue_combine(const CombineView& view, void* stream) {
 }
 
 static void enqueue_router_impl(const RouterView& view, void* stream, const BuildRoutesView* routes) {
-    if (view.rows > product_max_rows && view.rows <= 16U && view.x && view.scores && view.ids && view.weights) {
+    if (view.rows > product_max_rows && view.rows <= route_entry_max_rows && view.x && view.scores && view.ids && view.weights) {
         for (unsigned first = 0; first < view.rows; first += product_max_rows) {
             RouterView part = view;
             part.rows = std::min(product_max_rows, view.rows - first);
@@ -2285,12 +2289,17 @@ void enqueue_assemble_a8_halves(const std::int8_t* first_codes, const float* fir
 
 void enqueue_build_routes(const BuildRoutesView& view, void* stream) {
     if (!view.ids || !view.experts || !view.begins || !view.rows_out || !view.slots || !view.order || !view.low_counts ||
-        !view.counts || view.rows == 0U || view.top_k == 0U || view.rows > 16U || view.top_k > 128U / view.rows || view.first >= view.end ||
+        !view.counts || view.rows == 0U || view.top_k == 0U || view.rows > route_entry_max_rows || view.first >= view.end ||
         view.base > view.first)
+        throw std::invalid_argument("ds41 build routes view is inconsistent");
+    // More than 16 rows: only the compact split builder (any assignment count, the same CSR and order); the other
+    // builders keep their bound.
+    const bool compact = routes_fast_enabled() && view.rows > 1U && view.end - view.first <= 512U && grouped::selected();
+    if (view.rows > 16U ? !compact || view.top_k > 16U : view.top_k > 128U / view.rows)
         throw std::invalid_argument("ds41 build routes view is inconsistent");
     if (routes_fast_enabled()) {
         const unsigned range = view.end - view.first;
-        if (view.rows > 1U && range <= 512U && grouped::selected()) {
+        if (compact) {
             strix::hip::arch::require_current_device(strix::hip::arch::LaunchRequirement::Rdna3Layout);
             const auto queue = static_cast<hipStream_t>(stream);
             const auto plan = compact_split_plan(view);

@@ -225,6 +225,20 @@ TrellisBytes trellis_bytes_for(const TargetModel& model, const Plan& plan, const
     return out;
 }
 
+// The footprint's terms as the residency ledger of this rank at the configured step limit.
+batch_rows::Residency residency(const TargetModel& model, const Plan& plan, const BatchForwardOptions& options) {
+    batch_rows::ForwardBytes f;
+    f.weights = resident_weight_bytes(model, plan, options);
+    f.trellis = trellis_bytes_for(model, plan, options).total();
+    f.state_per_slot = slot_state_bytes(options);
+    f.pool = pool_bytes_for(options);
+    f.slots = options.slots;
+    auto ledger = batch_rows::forward_residency(f, BatchForward::configured_row_limit(),
+                                                [&](std::uint32_t) { return workspace_bytes_for(model, options); });
+    if (options.resident_beside != 0U) ledger.add("beside", options.resident_beside);
+    return ledger;
+}
+
 }  // namespace
 
 BatchForward::Footprint BatchForward::footprint(const std::filesystem::path& gguf, const BatchForwardOptions& options) {
@@ -245,6 +259,18 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     if (options.gather_logits && options.world != 2U) throw std::invalid_argument("deepseek41 batch forward: gather_logits is a world-2 option");
     m.model = validate_target(read_file(gguf));
     m.plan = build_decode_plan(m.model, 0, options.layers);
+    // A step limit above the qualified one is admitted against the rank's residency budget before anything is
+    // allocated (strix/deepseek41_batch_rows.hpp): the forward's own bytes, by owner, plus what the caller holds beside it.
+    if (m.row_capacity > qualified_max_rows) {
+        const auto ledger = residency(m.model, m.plan, options);
+        const auto verdict = batch_rows::check_budget(ledger, rank_budget_bytes());
+        if (!verdict.fits)
+            throw std::runtime_error("deepseek41 batch forward: a step limit of " + std::to_string(m.row_capacity) +
+                                     " rows exceeds the rank residency budget (" + batch_rows::describe(ledger, verdict) +
+                                     "); lower STRIX_DS41_BATCH_ROWS");
+        std::fprintf(stderr, "deepseek41 batch forward rows=%u source=%s %s\n", m.row_capacity, resolved_row_limit().source,
+                     batch_rows::describe(ledger, verdict).c_str());
+    }
     m.file = std::make_unique<Mapped>(gguf);
     for (const auto& t : m.model.manifest.tensors) m.tensors.emplace(t.name, &t);
     {

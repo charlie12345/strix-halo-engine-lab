@@ -59,6 +59,8 @@ inline constexpr std::int64_t lookup_tokens = 65536;
 namespace policy {
 inline constexpr std::int64_t default_rows = 8;
 inline constexpr std::int64_t forward_rows = 16;
+inline constexpr std::int64_t physical_rows = 64;
+inline constexpr std::int64_t rank_budget_mib = 75776;
 inline constexpr std::int64_t window_rows = 8;
 } // namespace policy
 } // namespace drafter

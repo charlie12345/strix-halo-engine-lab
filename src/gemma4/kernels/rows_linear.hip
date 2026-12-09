@@ -309,10 +309,15 @@ int default_variant(WeightFormat format, unsigned outputs, unsigned rows) {
 // 16-output x 4-row shared decoded-weight tile (variant 17, see launch_shared) run their multiply-add step as the
 // shared hand-paired VOPD block; issue schedule only. Same bytes on the 16-row tiles (rows-linear device gate,
 // 22,247 cases, and the full-model exact-ab); the shared tile has the host proof (tests/exact_rows_vopd_test.py)
-// and takes the same device gate.
+// and takes the same device gate. STRIX_G4_ROWS_VOPD=rows keeps the 16-row tiles' step and restores the compiler
+// schedule of the shared tile (its individual off switch).
 bool rows_vopd() {
     const auto* p = ::strix::levers::raw("STRIX_G4_ROWS_VOPD");
     return !p || std::string_view(p) != "0";
+}
+bool rows_vopd_shared() {
+    const auto* p = ::strix::levers::raw("STRIX_G4_ROWS_VOPD");
+    return !p || (std::string_view(p) != "0" && std::string_view(p) != "rows");
 }
 template <WeightFormat Format, bool Gate, unsigned T, unsigned R, unsigned G, unsigned S = 1, bool M24 = false,
           bool Vopd = false>
@@ -363,7 +368,7 @@ void launch_shared(LinearView w, const float* x, unsigned rows, float* out, Queu
     // The 16-output x 4-row tile (variant 17, the wide Q6_K default) runs its step as the shared VOPD block with the
     // decoded weights in the LDS role (2048-byte output stride): same chain per accumulator, issue schedule only.
     if constexpr (O == 16U && RW == 4U && Format != WeightFormat::q8_0) {
-        if (rows_vopd()) {
+        if (rows_vopd_shared()) {
             hipLaunchKernelGGL((shared_rows_kernel<Format, O, RW, false, true>), grid, dim3(256), 0,
                                static_cast<hipStream_t>(q), w, x, rows, out, failure, use_hardware_half);
             return;

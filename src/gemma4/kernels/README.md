@@ -70,7 +70,7 @@ bf16 PLE projection (10752x2560) 512 rows variant 9 5.82/5.90 -> 4.94/5.08 ms, 6
 The same switch covers the shared decoded-weight tile of 16 outputs x 4 rows (variant 17, the wide Q6_K default):
 its step is the generated block at a 2048-byte stride (`exact_rows_vopd_16x4_s2048`) with the decoded weights in the
 LDS role and the four rows in registers, the same chain per accumulator (host test above, both strides and the
-swapped roles). Its device gate and timing are pending.
+swapped roles). `STRIX_G4_ROWS_VOPD=rows` keeps the 16-row tiles' step and turns the shared tile's step off.
 `STRIX_G4_ROWS_TILE=0..7` forces one tile shape (same bytes);
 `STRIX_G4_PREFILL_EXACT_MANYROW=0` uses the eight-row slices. Calls of at most
 eight rows, unaligned widths and mixed gate/up formats always use the slices.

@@ -30,8 +30,14 @@ void usage() {
         "  --listen HOST:PORT        address to serve on (default 127.0.0.1:8090)\n"
         "  --pair                    route a model across exactly two running replicas\n"
         "  --print-effective-config  resolve the pair without connecting to its workers\n"
-        "  --work-aware              place by outstanding token estimates (opt-in)\n"
-        "  --kv-bytes-per-token N    reserve estimated KV on placement, 0 = off (default 0)\n"
+        "  --no-work-aware           count requests instead of pricing prefill and decode work (default: work-aware;\n"
+        "                            --work-aware is accepted and is the default)\n"
+        "  --no-idle-peer-guard      let a busy replica keep a shared-prefix request while another is idle\n"
+        "  --no-slot-cap             forward past a worker's slots_total (no admission queue)\n"
+        "  --max-queued N            requests that may wait for a slot, 0 = none (default: 4 x healthy slots)\n"
+        "  --queue-timeout-ms N      longest wait for a slot before 503 + Retry-After (default 30000)\n"
+        "  --kv-bytes-per-token N    KV reserved per estimated token; 0 = the value the workers publish in\n"
+        "                            their status capacity, none when they publish none (default 0)\n"
         "  --poll-ms N               status poll period per replica set (default 250)\n"
         "  --connect-timeout-ms N    connect timeout to a replica (default 2000)\n"
         "  --idle-timeout-s N        longest silence accepted from a replica, 0 = none (default 0)\n"
@@ -44,7 +50,8 @@ void usage() {
         "  --placement replica      select the declared replica form explicitly\n"
         "  --profile exact|fast|turbo  tier of that admission (default: the model's presets.default)\n"
         "Placement: named session, then longest shared prompt prefix (unless that replica is more than one\n"
-        "slot busier), then least busy. Router routes: GET /router/status, GET /health.\n";
+        "request busier or another replica is idle), then least expected time from the live prefill and\n"
+        "per-token estimates. Router routes: GET /router/status, GET /health.\n";
 }
 
 long long number(std::string_view name, std::string_view text, long long low, long long high) {
@@ -79,6 +86,9 @@ int main(int argc, char** argv) {
             }
             if (arg == "--print-effective-config") { print = true; continue; }
             if (arg == "--work-aware") { proxy_config.work_aware = true; continue; }
+            if (arg == "--no-work-aware") { proxy_config.work_aware = false; continue; }
+            if (arg == "--no-idle-peer-guard") { proxy_config.idle_peer_guard = false; continue; }
+            if (arg == "--no-slot-cap") { proxy_config.slot_cap = false; continue; }
             if (i + 1 >= argc) throw std::invalid_argument(std::string(arg) + ": missing value");
             const std::string_view value = argv[++i];
             if (arg == "--replica") {
@@ -96,6 +106,8 @@ int main(int argc, char** argv) {
             else if (arg == "--block-bytes") proxy_config.block_bytes = static_cast<std::size_t>(number(arg, value, 16, 1 << 20));
             else if (arg == "--kv-bytes-per-token") proxy_config.kv_bytes_per_token =
                 static_cast<std::uint64_t>(number(arg, value, 0, std::numeric_limits<long long>::max()));
+            else if (arg == "--max-queued") proxy_config.max_queued = static_cast<std::size_t>(number(arg, value, 0, 1 << 24));
+            else if (arg == "--queue-timeout-ms") proxy_config.queue_timeout_ms = static_cast<int>(number(arg, value, 0, 3600000));
             else if (arg == "--affinity-entries") proxy_config.affinity_entries = static_cast<std::size_t>(number(arg, value, 1, 1 << 24));
             else if (arg == "--max-connections") server_config.max_connections = static_cast<unsigned>(number(arg, value, 1, 65535));
             else if (arg == "--status-target") proxy_config.status_target = std::string(value);

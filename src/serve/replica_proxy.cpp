@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <set>
 #include <stdexcept>
@@ -112,10 +113,39 @@ void require_distinct_replicas(const std::vector<ReplicaEndpoint>& replicas) {
     (void)distinct_replica_hosts(replicas);
 }
 
+namespace {
+
+ReplicaRouterOptions router_options(const ReplicaProxyConfig& config) {
+    ReplicaRouterOptions options;
+    options.affinity_entries = config.affinity_entries;
+    options.block_bytes = config.block_bytes;
+    options.work_aware = config.work_aware;
+    options.prefer_capacity = config.pair;
+    options.idle_peer_guard = config.idle_peer_guard;
+    options.slot_cap = config.slot_cap;
+    return options;
+}
+
+// Completed SSE events in a body delivered in arbitrary pieces: one per blank line.
+struct EventCounter {
+    std::uint64_t events = 0;
+    bool line_ended = false;
+    void feed(std::string_view data) noexcept {
+        for (const char c : data) {
+            if (c == '\r') continue;
+            if (c != '\n') { line_ended = false; continue; }
+            if (line_ended) ++events;
+            line_ended = !line_ended;
+        }
+    }
+};
+
+} // namespace
+
 ReplicaProxy::ReplicaProxy(ReplicaProxyConfig config)
-    : config_(std::move(config)),
-      router_(config_.replicas.size(), config_.affinity_entries, config_.block_bytes, config_.work_aware, config_.pair),
-      states_(config_.replicas.size()), generations_(config_.replicas.size()), counters_(config_.replicas.size()) {}
+    : config_(std::move(config)), router_(config_.replicas.size(), router_options(config_)),
+      states_(config_.replicas.size()), generations_(config_.replicas.size()), counters_(config_.replicas.size()),
+      queue_(config_.queue_aging_tokens_per_ms) {}
 
 ReplicaState ReplicaProxy::probe(std::size_t replica, const std::string& connect_host) const {
     HttpClientRequest request;
@@ -183,9 +213,11 @@ void ReplicaProxy::refresh() {
             if ((states_[r].healthy && !next.healthy) || replaced) router_.forget(r);
             if (states_[r].healthy != next.healthy || replaced)
                 ++generations_[r];
-            next.ewma_ms_per_token = states_[r].ewma_ms_per_token;
+            next.ewma_ms_per_token = router_.ewma_ms_per_token(r);
+            next.ewma_prefill_ms_per_ktok = router_.ewma_prefill_ms_per_ktok(r);
             states_[r] = std::move(next);
         }
+        queue_.wake();
         return;
     }
 
@@ -210,9 +242,19 @@ void ReplicaProxy::refresh() {
         const bool replaced = states_[r].worker_instance_id != id;
         if ((states_[r].healthy && !state.healthy) || replaced) router_.forget(r);
         if (states_[r].healthy != state.healthy || replaced) ++generations_[r];
-        state.ewma_ms_per_token = states_[r].ewma_ms_per_token;
+        state.ewma_ms_per_token = router_.ewma_ms_per_token(r);
+        state.ewma_prefill_ms_per_ktok = router_.ewma_prefill_ms_per_ktok(r);
     }
     states_ = std::move(next);
+    queue_.wake();
+}
+
+std::uint64_t ReplicaProxy::kv_bytes_per_token() const {
+    if (config_.kv_bytes_per_token != 0U) return config_.kv_bytes_per_token;
+    // Workers of one admitted execution publish one layout; the largest value is the safe credit otherwise.
+    std::uint64_t published = 0;
+    for (const auto& state : states_) if (state.healthy) published = std::max(published, state.kv_bytes_per_token);
+    return published;
 }
 
 std::vector<ReplicaState> ReplicaProxy::states() const {
@@ -239,6 +281,10 @@ Json ReplicaProxy::status() const {
             row.set("refusal", Json("execution_identity differs from the admitted workers"));
         row.set("capacity", std::move(capacity));
         row.set("inflight", Json(router_.inflight(r)));
+        row.set("decode_slots_inflight", Json(router_.decode_slots_inflight(r)));
+        row.set("prefill_tokens_inflight", Json(router_.prefill_tokens_inflight(r)));
+        row.set("ewma_ms_per_token", Json(router_.ewma_ms_per_token(r)));
+        row.set("ewma_prefill_ms_per_ktok", Json(router_.ewma_prefill_ms_per_ktok(r)));
         row.set("forwarded", Json(counters_[r].forwarded));
         row.set("failed", Json(counters_[r].failed));
         row.set("refused_at_dispatch", Json(counters_[r].refused));
@@ -254,7 +300,16 @@ Json ReplicaProxy::status() const {
     if (!admitted_execution_.empty()) out.set("execution_identity", Json(admitted_execution_));
     out.set("retried_before_send", Json(retried_.load()));
     if (config_.work_aware) out.set("work_aware", Json(true));
-    if (config_.kv_bytes_per_token) out.set("kv_bytes_per_token", Json(config_.kv_bytes_per_token));
+    if (const auto kv = kv_bytes_per_token()) {
+        out.set("kv_bytes_per_token", Json(kv));
+        out.set("kv_bytes_per_token_source", Json(config_.kv_bytes_per_token ? "config" : "worker"));
+    }
+    out.set("idle_peer_guard", Json(config_.idle_peer_guard));
+    out.set("slot_cap", Json(config_.slot_cap));
+    out.set("queued", Json(static_cast<std::uint64_t>(queue_.queued())));
+    out.set("queued_total", Json(queued_total_.load()));
+    out.set("queue_timeouts", Json(queue_timeouts_.load()));
+    out.set("queue_rejected", Json(queue_rejected_.load()));
     out.set("unplaced", Json(unplaced_.load()));
     return out;
 }
@@ -277,54 +332,87 @@ void ReplicaProxy::handle(const HttpRequest& request, HttpResponseWriter& respon
     forward(request, response);
 }
 
+ReplicaProxy::Placed ReplicaProxy::place(const RouteRequest& route, std::uint64_t excluded) {
+    // Selection also publishes affinity. Order both with refresh's health and affinity updates.
+    const std::lock_guard lock(mutex_);
+    Placed placed;
+    placed.replica = router_.place(route, states_, excluded);
+    placed.reason = router_.last_reason();
+    if (placed.replica != kNoReplica) {
+        placed.generation = generations_[placed.replica];
+        placed.expect_worker = states_[placed.replica].worker_instance_id;
+    }
+    return placed;
+}
+
 void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& response) {
     RouteKeyStorage storage;
     auto route = route_request_from_http(request.path, request.header("x-session-id"), request.body, storage);
     const bool generates_tokens = request.method == "POST" && (request.path == "/v1/chat/completions" ||
         request.path == "/v1/completions" || request.path == "/v1/responses" ||
         (request.path.starts_with("/v1/sessions/") && request.path.ends_with("/generate")));
-    if (generates_tokens && config_.kv_bytes_per_token != 0U) {
+    std::uint64_t kv_per_token = 0;
+    std::size_t max_queued = config_.max_queued;
+    {
+        const std::lock_guard lock(mutex_);
+        kv_per_token = kv_bytes_per_token();
+        if (max_queued == ReplicaProxyConfig::kAutoMaxQueued) {
+            std::uint64_t slots = 0;
+            for (const auto& state : states_)
+                if (state.healthy) slots += std::min<std::uint64_t>(state.capacity.slots_total, 1U << 20U);
+            max_queued = static_cast<std::size_t>(4U * slots);
+        }
+    }
+    if (generates_tokens && kv_per_token != 0U) {
         const auto rows = std::max<std::uint64_t>(1U, route.estimated_tokens);
-        route.kv_bytes_required = rows > UINT64_MAX / config_.kv_bytes_per_token ?
-            UINT64_MAX : rows * config_.kv_bytes_per_token;
+        route.kv_bytes_required = rows > UINT64_MAX / kv_per_token ? UINT64_MAX : rows * kv_per_token;
     }
     std::uint64_t excluded = 0;
     for (;;) {
 #ifdef STRIX_REPLICA_PROXY_TEST_PAUSE
         STRIX_REPLICA_PROXY_TEST_PAUSE(before_placement);
 #endif
-        std::size_t replica;
-        std::uint64_t generation = 0;
-        RouteReason reason = RouteReason::none;
-        std::string expect_worker;
-        {
-            // Selection also publishes affinity. Order both with refresh's health and affinity updates.
-            const std::lock_guard lock(mutex_);
-            replica = router_.place(route, states_, excluded);
-            if (replica != kNoReplica) {
-                generation = generations_[replica];
-                reason = router_.last_reason();
-                expect_worker = states_[replica].worker_instance_id;
-            }
+        auto placed = place(route, excluded);
+        const char* refusal = nullptr;
+        if (placed.replica == kNoReplica && placed.reason == RouteReason::saturated) {
+            // Every worker is at its cap: wait for a completion instead of pushing past slots_total.
+            ++queued_total_;
+            const auto waited = queue_.wait(route.prompt_tokens, max_queued,
+                std::chrono::milliseconds(std::max(config_.queue_timeout_ms, 0)), [&] {
+                    placed = place(route, excluded);
+                    if (placed.replica != kNoReplica) return AdmissionQueue::Try::placed;
+                    return placed.reason == RouteReason::saturated ? AdmissionQueue::Try::saturated
+                                                                 : AdmissionQueue::Try::unplaceable;
+                }, [&] { return response.client_gone(); });
+            if (waited == AdmissionQueue::Result::cancelled) return;
+            if (waited == AdmissionQueue::Result::full) { ++queue_rejected_; refusal = "every replica slot is busy and the admission queue is full"; }
+            if (waited == AdmissionQueue::Result::timeout) { ++queue_timeouts_; refusal = "every replica slot stayed busy for the admission timeout"; }
         }
+        const std::size_t replica = placed.replica;
         if (replica == kNoReplica) {
             ++unplaced_;
-            response.send(503, "application/json", error_body("overloaded_error",
-                route.kv_bytes_required ? "no replica with sufficient KV capacity" : "no healthy replica"),
-                {{"Retry-After", "1"}});
+            if (!refusal) refusal = route.kv_bytes_required ? "no replica with sufficient KV capacity" : "no healthy replica";
+            response.send(503, "application/json", error_body("overloaded_error", refusal), {{"Retry-After", "1"}});
             return;
         }
+        const std::uint64_t generation = placed.generation;
+        const RouteReason reason = placed.reason;
+        const std::string& expect_worker = placed.expect_worker;
         struct Placement {
             ReplicaRouter& router;
+            AdmissionQueue& queue;
             std::size_t replica;
             const RouteRequest& request;
+            ReplicaRouter::Completion completion{};
             bool active = true;
             void release() noexcept {
-                if (active) router.finished(replica, request);
+                if (!active) return;
                 active = false;
+                router.finished(replica, request, completion);
+                queue.wake();
             }
             ~Placement() { release(); }
-        } placement{router_, replica, route};
+        } placement{router_, queue_, replica, route};
         HttpClientRequest out;
         out.host = config_.replicas[replica].host;
         out.port = config_.replicas[replica].port;
@@ -349,6 +437,16 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
         int status = 0;
         std::string content_type, buffered;
         std::vector<std::pair<std::string, std::string>> headers;
+        // Phase clock of this attempt: dispatch, first streamed bytes (the prompt left prefill), last bytes.
+        using Clock = std::chrono::steady_clock;
+        const auto elapsed_ms = [](Clock::time_point from, Clock::time_point to) {
+            return std::chrono::duration<double, std::milli>(to - from).count();
+        };
+        const auto dispatched = Clock::now();
+        Clock::time_point first_output{}, last_output{};
+        bool event_stream = false;
+        EventCounter events;
+        std::uint64_t pieces = 0;
         HttpClientSink sink;
         sink.cancelled = [&] { return response.client_gone(); };
         sink.on_head = [&](const HttpClientHead& head) {
@@ -382,16 +480,34 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
                 return true;
             }
             started = true;
+            event_stream = std::string_view(content_type).starts_with("text/event-stream");
             if (!response.begin_stream(status, content_type, headers)) { client_lost = true; return false; }
             return true;
         };
         sink.on_data = [&](std::string_view data) {
             if (refused || unverified) return true;
             if (!streaming) { buffered.append(data); return true; }
+            if (!data.empty() && status >= 200 && status < 300) {
+                last_output = Clock::now();
+                if (!placement.completion.first_token_seen) {
+                    // First streamed bytes: the request moves from the prefill ledger to decode.
+                    first_output = last_output;
+                    placement.completion.first_token_seen = true;
+                    router_.first_token(replica, route, generates_tokens ? elapsed_ms(dispatched, first_output) : 0.0);
+                }
+                ++pieces;
+                if (event_stream) events.feed(data);
+            }
             if (!response.write(data)) { client_lost = true; return false; }
             return true;
         };
         const auto result = http_exchange(out, sink);
+        // A complete generation stream gives one per-token sample: SSE events when the worker streams them (one
+        // event per output step, counted without reading it), delivered pieces otherwise.
+        if (result.ok && !client_lost && generates_tokens && placement.completion.first_token_seen) {
+            placement.completion.tokens = event_stream ? events.events : pieces;
+            placement.completion.decode_ms = elapsed_ms(first_output, last_output);
+        }
         placement.release();
 
         if (refused || unverified) {

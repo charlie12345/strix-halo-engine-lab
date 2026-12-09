@@ -35,6 +35,34 @@ void draft_prompt_chunks() {
     expect(off.full_layers == 24 && off.cache_only_last && off.tail, "off keeps the tolerant drafter tail");
     expect(flash_plan(HiddenDemand::last_committed, 1, true).tail, "anchor-only boundary preserves last hidden");
     expect(!flash_plan(HiddenDemand::all_rows, 1536, true).narrows(), "all-row draft consumer preserves the stack");
+
+    // A final chunk (only the anchor remains) inside a call of several prompts: the pass reads a member's last row
+    // only through every row (src/gemma4/prefill/target.hip: hidden_last with parts > 1), so the member defers it.
+    const auto grouped = [](HiddenDemand demand, std::size_t members, bool defer) {
+        const auto hidden = lv::grouped_prompt_chunk_hidden_demand(demand, 1, defer, members);
+        return lv::plan(e4b_layers, e4b_owns, {.taps = {}, .every_row = hidden != HiddenDemand::none && members > 1,
+                                              .head_row = hidden == HiddenDemand::last_committed,
+                                              .tail_row_invariant = false,
+                                              .head_row_tolerant = hidden == HiddenDemand::last_committed});
+    };
+    expect(lv::grouped_prompt_chunk_hidden_demand(HiddenDemand::last_committed, 1, true, 3) == HiddenDemand::none,
+           "grouped final chunk defers the drafter's last-committed row");
+    expect(lv::grouped_prompt_chunk_hidden_demand(HiddenDemand::last_committed, 1, true, 1) ==
+               HiddenDemand::last_committed, "a lone final chunk keeps its anchor boundary");
+    expect(lv::grouped_prompt_chunk_hidden_demand(HiddenDemand::last_committed, 1, false, 3) ==
+               HiddenDemand::last_committed, "defer off keeps the grouped final row");
+    expect(lv::grouped_prompt_chunk_hidden_demand(HiddenDemand::all_rows, 1, true, 3) == HiddenDemand::all_rows,
+           "an all-row consumer is never deferred");
+    expect(lv::grouped_prompt_chunk_hidden_demand(HiddenDemand::last_committed, 1536, true, 1) == HiddenDemand::none,
+           "a lone intermediate chunk keeps the incumbent deferral");
+    expect(lv::grouped_prompt_chunk_hidden_demand(HiddenDemand::none, 1, true, 3) == HiddenDemand::none,
+           "no drafter reads nothing");
+    const auto narrowed = grouped(HiddenDemand::last_committed, 3, true);
+    expect(narrowed.full_layers == 24 && narrowed.cache_only_last && narrowed.ends_at_state() &&
+               lv::skipped_row_layers(narrowed, 885) == 885ULL * 18,
+           "grouped members with a deferred row stop at layer 23 caches (18 layers of every row skipped)");
+    expect(!grouped(HiddenDemand::last_committed, 3, false).narrows(),
+           "the incumbent grouped read member runs the full stack");
 }
 
 void gemma_e4b() {

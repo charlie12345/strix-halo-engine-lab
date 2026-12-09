@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1978. Undocumented: 953. Unreferenced candidates: 203.
+Switches: 1979. Undocumented: 954. Unreferenced candidates: 203.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -772,6 +772,7 @@ Removal candidates, not proven dead.
 | `STRIX_G4_PREFILL_CHUNK` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_PREFILL_DECODE24` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_G4_PREFILL_DEFER_DRAFT_HIDDEN` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_G4_PREFILL_DEFER_GROUPED_HIDDEN` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_PREFILL_DEFER_HEAD` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_PREFILL_DIRECT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_PREFILL_DRAFT_TAIL` | flag | on | unclassified | **UNDOCUMENTED** |

@@ -38,6 +38,18 @@ enum class HiddenDemand : unsigned char { none, last_committed, all_rows };
     return demand;
 }
 
+// The same rule for a chunk that shares its prefill call with other prompts. A pass of several prompts cannot
+// narrow its layers while one member's last row is read (one tolerant tail row per pass), so every row then runs
+// the whole stack. A grouped member therefore defers its final last-committed row as well: the anchor's decode
+// row exports the drafter's first hidden, so that lane's first decode step has no proposal. Proposals never change
+// ids (exact verification) and the K/V writes are those of the narrowed pass, so ids and state stay the same.
+[[nodiscard]] constexpr HiddenDemand grouped_prompt_chunk_hidden_demand(
+    HiddenDemand demand, std::size_t remaining_prompt_rows, bool defer_last_committed, std::size_t call_members) {
+    if (defer_last_committed && call_members > 1 && demand == HiddenDemand::last_committed)
+        return HiddenDemand::none;
+    return prompt_chunk_hidden_demand(demand, remaining_prompt_rows, defer_last_committed);
+}
+
 // Who reads the rows of the pass once the layers have run.
 struct Readers {
     std::span<const std::uint32_t> taps{}; // layers whose output a consumer reads for every row (draft taps); >= layers: none

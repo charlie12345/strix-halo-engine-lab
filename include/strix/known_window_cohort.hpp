@@ -187,6 +187,15 @@ private:
     return rows[r - 1U].position != UINT64_MAX && rows[r].position == rows[r - 1U].position + 1U;
 }
 
+// Execution identities describe individual compiled windows, including their width and arena.
+[[nodiscard]] inline bool known_window_row_source_follows(std::span<const ExecutionDispatchContext> rows, std::size_t r) noexcept {
+    const auto& row = rows[r];
+    const auto& source = rows[known_window_segment_start(rows, r) ? r : r - 1U];
+    return row.execution_identity == source.execution_identity && row.resources && row.resources->scratch &&
+        source.resources && row.resources->scratch == source.resources->scratch &&
+        known_window_row_position_follows(rows, r);
+}
+
 // In-process A/B of cohort features (measurement only): with STRIX_COHORT_AB=1 every odd cohort cycle
 // (known_window_cohort_cycle(), advanced once per cycle by the cohort scheduler) runs without the features
 // listed in STRIX_COHORT_AB_OFF (comma list, e.g. "gdnseg,combine,draft"); timings are kept per parity.

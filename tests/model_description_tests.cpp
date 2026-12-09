@@ -1,4 +1,5 @@
 #include "strix/qwen_model_description.hpp"
+#include "strix/pair/stage_map_policy.hpp"
 #include "../apps/qwen_model_description_hook.hpp"
 
 #include <algorithm>
@@ -356,6 +357,44 @@ void hook_tests(const std::string& source) {
     check.set("0");
     expect(hook_refusal(baked, mismatching).empty(), "CHECK=0 avoids even loading missing TOML");
 }
+void pair_stage_policy_tests() {
+    using strix::pair::read_stage_map_policy;
+    expect(!read_stage_map_policy(md::parse("[multi_device]\nversion = 1\n"), 4U),
+        "pair stage policy is opt-in");
+    constexpr auto table = "[multi_device.prefill_stage_map]\nvirtual_stages = 3\nmin_layers = 4\nmax_windows = 4\n";
+    const auto policy = read_stage_map_policy(md::parse(std::string(table) + "layer_ms_per_row = [1, 0.25, 0.5, 2]\n"), 4U);
+    expect(policy && policy->virtual_stages == 3U && policy->min_layers == 4U && policy->max_windows == 4U,
+        "the three stage-map limits are read from TOML");
+    if (policy) {
+        const auto plan = [&](std::uint64_t windows) {
+            return strix::pair::default_stage_map(40U, windows, policy->virtual_stages, policy->min_layers,
+                2U, policy->max_windows).virtual_stages();
+        };
+        expect(plan(1U) == 1U && plan(2U) == 3U && plan(4U) == 3U && plan(5U) == 1U,
+            "the TOML cap preserves the admitted interleave band, including both boundaries");
+    }
+    strix::pair::StageCostModel costs;
+    costs.layers.resize(4U);
+    costs.layers[1].ms_per_pair = 0.125;
+    costs.hop_latency_ms = 2.0;
+    if (policy) policy->apply_layer_costs(costs);
+    expect(costs.layers[0].ms_per_row == 1.0 && costs.layers[1].ms_per_row == 0.25 &&
+        costs.layers[2].ms_per_row == 0.5 && costs.layers[3].ms_per_row == 2.0 &&
+        costs.layers[1].ms_per_pair == 0.125 && costs.hop_latency_ms == 2.0,
+        "per-layer row costs preserve causal and transfer costs");
+    expect(!refuses([&] { (void)read_stage_map_policy(md::parse(table), 4U); }).empty(),
+        "a present policy requires the complete cost vector");
+    expect(!refuses([&] {
+        (void)read_stage_map_policy(md::parse(std::string(table) + "layer_ms_per_row = [0.25, 0.5]\n"), 4U);
+    }).empty(), "a truncated cost vector is refused");
+    expect(!refuses([&] {
+        (void)read_stage_map_policy(md::parse(std::string(table) + "layer_ms_per_row = [1, 0.5, 0, 2]\n"), 4U);
+    }).empty(), "a zero row cost is refused");
+    expect(!refuses([&] {
+        (void)read_stage_map_policy(md::parse(replace(std::string(table), "max_windows = 4", "max_windows = 0") +
+            "layer_ms_per_row = [1, 0.25, 0.5, 2]\n"), 4U);
+    }).empty(), "a policy cannot accidentally request unbounded interleaving with zero max windows");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -364,7 +403,7 @@ int main(int argc, char** argv) {
         std::ifstream input(argv[1], std::ios::binary);
         if (!input) throw std::runtime_error("cannot open test fixture");
         const std::string source{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-        parser_tests(); contract_tests(source); gguf_tests(); hook_tests(source);
+        parser_tests(); contract_tests(source); gguf_tests(); hook_tests(source); pair_stage_policy_tests();
         expect(qd::contract_from_file(argv[1]).hidden_layers == 48, "load/contract_from_file round trip");
         bool io_refused = false;
         try { (void)md::load(std::string(argv[1]) + ".missing"); } catch (const std::runtime_error&) { io_refused = true; }

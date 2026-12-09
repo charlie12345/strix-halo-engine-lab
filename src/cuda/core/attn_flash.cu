@@ -2742,6 +2742,7 @@ cudaError_t launch_compact_row_split(const AttentionDims& d, const PreparedBf16F
                 records); status != cudaSuccess) return status;
         if (const auto status = launch_row_split_merge(d, shape.window, images, lanes, first, width, records, gate, stream);
             status != cudaSuccess) return status;
+        first += width;
     }
     return cudaSuccess;
 }

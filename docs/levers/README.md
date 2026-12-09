@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1965. Undocumented: 946. Unreferenced candidates: 201.
+Switches: 1966. Undocumented: 946. Unreferenced candidates: 201.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1601,6 +1601,7 @@ Removal candidates, not proven dead.
 | `STRIX_PREFILL_Q8_BF16_EPOCH` | flag | off | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_PREFILL_QSA_ATTEND_TR8` | text | site | profile | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_PREFILL_QSA_EIGHT_HEADS` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
+| `STRIX_PREFILL_QSA_THRESHOLD` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_PREFILL_ROUTER_CHECK` | flag | off | diagnostic | `docs/optimizations.md` |
 | `STRIX_PREFILL_ROUTER_FUSE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_ROUTER_SELECT` | flag | on | unclassified | `docs/optimizations.json` |
@@ -1891,7 +1892,7 @@ Removal candidates, not proven dead.
 | `STRIX_QWEN_CAPABILITY_PROMPT_F16` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_QWEN_DECODE_F32_RESIDUAL` | text | site | profile | `docs/optimizations.json` |
 | `STRIX_QWEN_DECODE_IU4` | text | site | profile | `docs/engine/lowbit-calibration.md` |
-| `STRIX_QWEN_DECODE_Q4` | text | site | profile | **UNDOCUMENTED** |
+| `STRIX_QWEN_DECODE_Q4` | text | site | profile | `docs/engine/lowbit-calibration.md` |
 | `STRIX_QWEN_DECODE_Q6P` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_QWEN_DESCRIBED_MODELS` | text | site | unclassified | `docs/engine/serve/two-node.md` |
 | `STRIX_QWEN_FLASH_SPEC_OFF` | flag | off | unclassified | **UNDOCUMENTED** |

@@ -1372,6 +1372,7 @@
 {"STRIX_PREFILL_Q8_BF16_EPOCH", "flag", "off", "unclassified", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
 {"STRIX_PREFILL_QSA_ATTEND_TR8", "text", "site", "profile", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
 {"STRIX_PREFILL_QSA_EIGHT_HEADS", "text", "site", "unclassified", "docs/engine/prefill/teacher-forced-tiled-prefill.md"},
+{"STRIX_PREFILL_QSA_THRESHOLD", "text", "site", "profile", ""},
 {"STRIX_PREFILL_ROUTER_CHECK", "flag", "off", "diagnostic", "docs/optimizations.md"},
 {"STRIX_PREFILL_ROUTER_FUSE", "flag", "off", "unclassified", ""},
 {"STRIX_PREFILL_ROUTER_SELECT", "flag", "on", "unclassified", "docs/optimizations.json"},

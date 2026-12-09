@@ -341,8 +341,12 @@ void adapter_state_tests() {
 void service_factory_tests(const std::shared_ptr<const g::serve::Tokenizer>& tokenizer,const std::string& tokenizer_path) {
     using namespace strix::serve;
     ServiceFactories factories;std::weak_ptr<Backend> loaded;unsigned loads=0,inspection_loads=0;
+    bool attach_draft = false;
     e::install_session_service(factories,[&](const e::Options& options){auto b=std::make_shared<Backend>();
-        ++loads;inspection_loads+=options.inspect?1:0;loaded=b;return e::SessionAssets{b,b.get(),tokenizer,{}};});
+        ++loads;inspection_loads+=options.inspect?1:0;loaded=b;
+        e::DraftFactory draft;
+        if (attach_draft) draft = [target = b.get()] { return std::make_unique<Draft>(*target); };
+        return e::SessionAssets{b,b.get(),tokenizer,std::move(draft)};});
     const auto invoke=[&](std::vector<std::string> args,const ServeShell& shell=ServeShell{}) {
         std::vector<char*> argv;for(auto& a:args)argv.push_back(a.data());std::ostringstream out,error;
         const auto code=run(int(argv.size()),argv.data(),factories,out,error,shell);
@@ -384,6 +388,49 @@ void service_factory_tests(const std::shared_ptr<const g::serve::Tokenizer>& tok
     const auto plan=strix::serve::parse_json_unique(invoke(args));env("STRIX_DEPLOY_FAKE_MEM_GIB",nullptr);
     check(loads==before_check && plan.find("schema")->as_string()=="strix-deployment-v1",
         "deploy-check sizes headers and exits before loading service assets");
+
+    attach_draft = true;
+    auto nemotron = base;
+    nemotron.back() = "nemotron-3.5-bolt-e4b";
+    nemotron.insert(nemotron.end(), {"--", "synthetic.gguf", "--rope-tables", "tables", "--tokenizer", tokenizer_path});
+    Json capabilities;
+    ServeShell cohort_shell;
+    cohort_shell.serve = [&](const HttpServerConfig&, HttpHandler handler, SessionRuntime&) {
+        Writer writer;
+        HttpRequest request;
+        request.method = "GET";
+        request.path = "/v1/capabilities";
+        handler(request, writer);
+        check(writer.status == 200, "Nemotron cohort capabilities request succeeds");
+        capabilities = parse_json_unique(writer.body);
+    };
+    auto cohort = nemotron;
+    cohort.insert(cohort.end(), {"--serve-route", "cohort"});
+    args = cohort;
+    args.insert(args.end(), {"--dflash", "auto"});
+    (void)invoke(args, cohort_shell);
+    const auto* draft_window = capabilities.find("draft_window_max");
+    check(draft_window && draft_window->as_int() == 7, "explicit Nemotron cohort reaches the attached drafter");
+
+    args = cohort;
+    args.insert(args.end(), {"--dflash", "off"});
+    (void)invoke(args, cohort_shell);
+    check(!capabilities.find("draft_window_max"), "draft-off cohort keeps the plain route");
+
+    const auto refuses = [&](std::vector<std::string> rejected, std::string_view reason) {
+        const auto before = loads;
+        try { (void)invoke(std::move(rejected), cohort_shell); }
+        catch (const std::runtime_error& error) {
+            return loads == before && std::string_view(error.what()).find(reason) != std::string_view::npos;
+        }
+        return false;
+    };
+    args = cohort;
+    args.insert(args.end(), {"--dflash", "on"});
+    check(refuses(args, "requires --dflash auto or off"), "cohort refuses forced drafting before load");
+    args = cohort;
+    args.insert(args.end(), {"--dflash", "auto", "--prompt-u32", "prompt.u32"});
+    check(refuses(args, "requires --serve-route cohort --dflash off"), "token-ID input stays draft-off");
 }
 #endif
 }
@@ -393,6 +440,13 @@ int gemma4_session_replay(int argc,char** argv) {
     env("STRIX_G4_SERVE_PREFIX_MB","0");
     const auto root=std::filesystem::path(G4_SESSION_FIXTURES);
     const auto tokenizer=g::serve::Tokenizer::load(argv[1]);
+#ifndef G4_CAPTURE_BASELINE
+    if (argc == 3 && std::string_view(argv[2]) == "--service-factory") {
+        service_factory_tests(tokenizer, argv[1]);
+        std::cout << "PASS Gemma4/Nemotron service factory\n";
+        return 0;
+    }
+#endif
     Json api_trace,coordinator_trace,concurrent_trace;auto requests=read(root/"requests.json");
     auto actual=api_replay(tokenizer,requests,api_trace);
     auto concurrent=concurrent_api(tokenizer,requests,concurrent_trace);
@@ -424,7 +478,7 @@ int gemma4_session_replay(int argc,char** argv) {
     Json adopted_trace;const auto adopted=adopted_coordinator_replay(adopted_trace);
     check(adopted.dump()==coordinator.dump(),"adopted mixed runtime receipts differ from standalone Coordinator");
     check(adopted_trace.dump()==coordinator_trace.dump(),"adopted mixed runtime row trace differs from standalone Coordinator");
-    adapter_state_tests();service_factory_tests(tokenizer,argv[1]);
+    adapter_state_tests();
 #endif
     std::cout<<"PASS frozen Gemma4 Api/Coordinator replay\n";return 0;
 }

@@ -58,6 +58,10 @@ if(STRIX_FAMILY_GEMMA4 AND BUILD_TESTING)
         set_tests_properties(gemma4-session-tokenizer PROPERTIES FIXTURES_SETUP gemma4_session LABELS "cpu;gemma4;session")
         add_test(NAME gemma4-session COMMAND strix-gemma4-session-tests ${CMAKE_CURRENT_BINARY_DIR}/gemma4-session-tokenizer.json)
         set_tests_properties(gemma4-session PROPERTIES FIXTURES_REQUIRED gemma4_session LABELS "cpu;gemma4;session" TIMEOUT 120)
+        add_test(NAME gemma4-session-service-factory COMMAND strix-gemma4-session-tests
+            ${CMAKE_CURRENT_BINARY_DIR}/gemma4-session-tokenizer.json --service-factory)
+        set_tests_properties(gemma4-session-service-factory PROPERTIES
+            FIXTURES_REQUIRED gemma4_session LABELS "cpu;gemma4;session" TIMEOUT 60)
     endif()
     add_executable(strix-gemma4-features-tests tests/gemma4_features/features_tests.cpp)
     target_link_libraries(strix-gemma4-features-tests PRIVATE strix_gemma4_engine)

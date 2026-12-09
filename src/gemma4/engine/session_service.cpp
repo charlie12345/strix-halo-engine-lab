@@ -44,7 +44,7 @@ public:
     }
     void handle(const strix::serve::HttpRequest& r,strix::serve::HttpResponseWriter& w) override {api_.handle(r,w);}
 };
-// Opt-in route (STRIX_G4_SERVE_COHORT=1): the same backend and drafter served by the shared multi-request decoder
+// Opt-in route: the same backend and drafter served by the shared multi-request decoder
 // (serve::CohortDecoder) through serve::FixedKvCohort and serve::CohortSession. Each lane runs its solo rows
 // (cohort_decoder.hpp). Served here: chat / completions, greedy and sampled requests, the engine drafter, stop ids,
 // cancellation. Not served on this route (refused or absent; the default route keeps them): the thinking_budget
@@ -160,7 +160,7 @@ public:
          cohort_(queue_,*parts_.backend,parts_.config,hooks()),
          api_(api_config(),strix::serve::ApiTokenizerBinding(gemma4::serve::api_tokenizer(assets_.tokenizer)),queue_,
               parts_.backend->max_positions(),parts_.backend->supports_final_logits()) {
-        std::cerr<<"strix-gemma4-serve: cohort route (STRIX_G4_SERVE_COHORT=1), "<<parts_.backend->lanes()<<" lanes\n";
+        std::cerr<<"strix-gemma4-serve: cohort route, "<<parts_.backend->lanes()<<" lanes\n";
     }
     strix::serve::SessionRuntime& runtime() override {return cohort_.runtime();}
     void configure_listener(strix::serve::HttpServerConfig& config) const override {
@@ -203,12 +203,13 @@ void install_session_service(strix::serve::ServiceFactories& factories,SessionAs
 #ifdef STRIX_G4_COHORT_SERVICE
         if (p->value.options.help)
             p->value.output += "strix-serve: --serve-route coordinator|cohort (default coordinator)\n"
-                "  cohort accepts plain completions with --dflash off; --prompt-u32 FILE runs one greedy request\n";
+                "  cohort accepts --dflash auto with fixed decode attention, or --dflash off for plain completions\n"
+                "  --prompt-u32 FILE runs one greedy request with --serve-route cohort --dflash off\n";
         if (p->cohort && !p->value.options.help &&
-            (p->value.options.request.dflash != DraftMode::off || p->value.options.decode_bands))
-            throw std::invalid_argument("Gemma4 cohort requires --dflash off and fixed decode attention");
-        if (!p->cohort && !p->prompt_u32.empty())
-            throw std::invalid_argument("--prompt-u32 requires --serve-route cohort");
+            (p->value.options.request.dflash == DraftMode::on || p->value.options.decode_bands))
+            throw std::invalid_argument("Gemma4 cohort requires --dflash auto or off and fixed decode attention");
+        if (!p->prompt_u32.empty() && (!p->cohort || p->value.options.request.dflash != DraftMode::off))
+            throw std::invalid_argument("--prompt-u32 requires --serve-route cohort --dflash off");
 #endif
         if(!p->value.options.help && !p->value.exit_code && !p->value.options.inspect && p->value.options.tokenizer.empty())
             throw std::invalid_argument("serve requires --tokenizer");
@@ -231,7 +232,11 @@ void install_session_service(strix::serve::ServiceFactories& factories,SessionAs
         auto assets=loader(p.options);
         if(!assets.owner || !assets.backend || !assets.tokenizer)throw std::invalid_argument("incomplete Gemma4 service assets");
 #ifdef STRIX_G4_COHORT_SERVICE
-        if (family.cohort) return make_cohort_service(p, std::move(assets), family.prompt_u32);
+        if (family.cohort) {
+            if (p.options.request.dflash == DraftMode::off)
+                return make_cohort_service(p, std::move(assets), family.prompt_u32);
+            return std::make_unique<CohortService>(p, std::move(assets));
+        }
 #endif
         if (!family.explicit_route && !(assets.backend->uses_packed_serve() && assets.drafts) &&
             strix::env_flag_default_off("STRIX_G4_SERVE_COHORT"))

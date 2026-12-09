@@ -1390,6 +1390,16 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
         capabilities.a8_runtime, false);
     if (!organization.automatic_applied) return decline(organization.reason);
     if (capability_prompt && !capability_prompt_resolved(candidate)) return decline("capability-prompt-not-applied");
+    // SCHED bit 256 (prompt packet) changes prompt bits: on the exact prompt arithmetic the run is refused here, never
+    // declined to the serial prefill (the option check inside the candidate loop would only decline it).
+    if (const auto sched = request.environment.find("STRIX_QPF2K_SCHED"); sched != request.environment.end() &&
+        (std::strtoul(sched->second.c_str(), nullptr, 0) & known_prefill_sched_packet_bit) != 0UL &&
+        numerical_profile_pair(candidate).fast_components == 0U) {
+        auto refused = decline("prompt-packet-on-exact-arithmetic");
+        refused.error = "STRIX_QPF2K_SCHED bit 256 (prompt packet) changes prompt bits; it is refused on the exact prompt "
+            "arithmetic (use --profile fast or turbo, or drop bit 256)";
+        return refused;
+    }
     try {
         // An explicit scoring context sizes the owner as in serving. With no context override, use the
         // single-request owner; either way use the same tiled arithmetic and retain the actual tile in the receipt.

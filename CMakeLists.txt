@@ -551,6 +551,11 @@ add_executable(strix-calib-moments-from-rows tools/calib_moments_from_rows.cpp)
 target_link_libraries(strix-calib-moments-from-rows PRIVATE strix-weight)
 target_include_directories(strix-calib-moments-from-rows PRIVATE src include)
 strix_target_warnings(strix-calib-moments-from-rows)
+# One BF16 safetensors matrix (+ optional input moments) -> rot-lut4-g32-v1 / rot-lut6-g32-v1 image.
+add_executable(strix-bf16-rot-lut-pack tools/bf16_rot_lut_pack.cpp)
+target_link_libraries(strix-bf16-rot-lut-pack PRIVATE strix-weight Threads::Threads)
+target_include_directories(strix-bf16-rot-lut-pack PRIVATE src include)
+strix_target_warnings(strix-bf16-rot-lut-pack)
 # STRIX_HIP_BF16_FIXED_TRACE files (one per run) -> race / nondet / width findings with the exact call shapes.
 add_executable(strix-bf16-fixed-trace-check tools/bf16_fixed_trace_check.cpp)
 target_include_directories(strix-bf16-fixed-trace-check PRIVATE src)
@@ -2923,6 +2928,14 @@ if(BUILD_TESTING)
     target_compile_features(strix-core-iu4r-a8-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-core-iu4r-a8-tests)
     add_test(NAME strix-core-iu4r-a8-tests COMMAND strix-core-iu4r-a8-tests)
+    # rot-lut4-g32-v1 / rot-lut6-g32-v1: storage, reference evaluations (lane == tensor schedule) and the calibrated coder.
+    add_executable(strix-rot-lut-g32-host-tests tests/rot_lut_g32_host_tests.cpp)
+    target_include_directories(strix-rot-lut-g32-host-tests PRIVATE src include)
+    target_compile_features(strix-rot-lut-g32-host-tests PRIVATE cxx_std_20)
+    target_link_libraries(strix-rot-lut-g32-host-tests PRIVATE Threads::Threads)
+    strix_target_warnings(strix-rot-lut-g32-host-tests)
+    add_test(NAME strix-rot-lut-g32-host-tests COMMAND strix-rot-lut-g32-host-tests)
+    set_tests_properties(strix-rot-lut-g32-host-tests PROPERTIES LABELS "cpu")
     add_executable(strix-iu4r-projection-pack-tests tests/iu4r_projection_pack_tests.cpp)
     target_include_directories(strix-iu4r-projection-pack-tests PRIVATE src include)
     target_compile_features(strix-iu4r-projection-pack-tests PRIVATE cxx_std_20)
@@ -5398,6 +5411,15 @@ if(STRIX_ENABLE_HIP_RUNTIME)
             ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
         target_link_libraries(strix-hip-iu4r-projection-pack-tests PRIVATE "${STRIX_HIP_RUNTIME_LIBRARY}")
         strix_target_warnings(strix-hip-iu4r-projection-pack-tests)
+        # rot-lut4-g32-v1 device parity: input packs, lane (M = 1..4) == tensor (M = 5..64) == host bits, FP16 bound (GPU).
+        add_executable(strix-hip-rot-lut-g32-parity-tests tests/hip_rot_lut_g32_parity_tests.hip)
+        set_target_properties(strix-hip-rot-lut-g32-parity-tests PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_include_directories(strix-hip-rot-lut-g32-parity-tests PRIVATE include src "${STRIX_HIP_INCLUDE_DIR}")
+        target_compile_options(strix-hip-rot-lut-g32-parity-tests PRIVATE
+            -O3 ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
+        target_link_libraries(strix-hip-rot-lut-g32-parity-tests PRIVATE "${STRIX_HIP_RUNTIME_LIBRARY}")
+        strix_target_warnings(strix-hip-rot-lut-g32-parity-tests)
         # Lossless banded BF16 rows (bf16_band128) against plain BF16 through the same tight-row sweep: bits + GB/s (GPU).
         add_executable(strix-hip-bf16-band-rows-fixture tests/hip_bf16_band_rows_fixture.hip)
         set_target_properties(strix-hip-bf16-band-rows-fixture PROPERTIES

@@ -1,0 +1,518 @@
+// Host tests: strix/weight/formats/rot_lut_g32.hpp (rot-lut4-g32-v1 / rot-lut6-g32-v1 storage, header, image and the
+// reference evaluations) and strix/weight/host_rot_lut_calib.hpp (table fit, verified factor, row coder, routed-cone
+// moments, output-variance correction).
+#include "core/iu4_gptq.hpp"
+#include "core/iu4r.hpp"
+#include "strix/weight/formats/rot_lut_g32.hpp"
+#include "strix/weight/host_rot_lut_calib.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+
+namespace rl = strix::weight::rot_lut;
+namespace calib = strix::weight::rot_lut::calib;
+namespace iu4r = strix::core::iu4r;
+
+int failures = 0;
+void check(bool ok, const char* what) {
+    if (!ok) {
+        std::printf("FAIL %s\n", what);
+        ++failures;
+    }
+}
+template <class F> bool throws(const F& f) {
+    try {
+        f();
+    } catch (const std::exception&) {
+        return true;
+    }
+    return false;
+}
+
+// n x k weights with a per-row and a per-32-group spread and a few outliers, in the rotated basis.
+std::vector<float> rotated_weights(std::size_t n, std::size_t k, std::mt19937& rng, bool heavy) {
+    std::normal_distribution<float> nd(0.0F, 0.02F);
+    std::uniform_real_distribution<float> ud(0.0F, 1.0F);
+    std::vector<float> w(n * k);
+    for (std::size_t r = 0; r < n; ++r) {
+        const float row = 0.5F + 1.5F * ud(rng);
+        for (std::size_t j = 0; j < k; ++j) {
+            float v = nd(rng) * row;
+            if (heavy && ud(rng) < 0.01F) v *= 6.0F;  // outliers the rotation spreads over their 256-block
+            w[r * k + j] = v;
+        }
+    }
+    iu4r::rotate_rows(w.data(), n, k);
+    return w;
+}
+
+// rows x k inputs with correlated columns (a low-rank mix plus noise), rotated; and their moments.
+std::vector<float> rotated_inputs(std::size_t rows, std::size_t k, std::mt19937& rng) {
+    constexpr std::size_t kRank = 24;
+    std::normal_distribution<float> nd(0.0F, 1.0F);
+    std::vector<float> mix(kRank * k), x(rows * k);
+    for (auto& v : mix) v = nd(rng);
+    for (std::size_t r = 0; r < rows; ++r) {
+        float z[kRank];
+        for (auto& v : z) v = nd(rng);
+        for (std::size_t j = 0; j < k; ++j) {
+            float v = 0.3F * nd(rng);
+            for (std::size_t c = 0; c < kRank; ++c) v += z[c] * mix[c * k + j] * (c < 4U ? 2.0F : 0.5F);
+            x[r * k + j] = v;
+        }
+    }
+    iu4r::rotate_rows(x.data(), rows, k);
+    return x;
+}
+std::vector<double> moments(const std::vector<float>& x, std::size_t rows, std::size_t k) {
+    std::vector<double> h;
+    strix::core::gptq::accumulate_hessian(x.data(), rows, k, h);
+    return h;
+}
+
+template <unsigned Bits> std::vector<float> dequantise(const rl::Image<Bits>& image) {
+    std::vector<float> q(std::size_t{image.rows} * image.columns);
+    for (std::size_t r = 0; r < image.rows; ++r) image.dequantise_row(r, q.data() + r * image.columns);
+    return q;
+}
+double squared_error(const std::vector<float>& a, const std::vector<float>& b) {
+    double sum = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+        sum += d * d;
+    }
+    return sum;
+}
+
+void format_constants() {
+    check(std::fabs(rl::Lut4Storage::bits_per_weight(2048U) - 4.140625) < 1e-12, "lut4 4.141 bit/weight at K = 2048");
+    check(std::fabs(rl::Lut4Storage::bits_per_weight(512U) - 4.1875) < 1e-12, "lut4 4.188 bit/weight at K = 512");
+    check(std::fabs(rl::Lut6Storage::bits_per_weight(2048U) - 6.140625) < 1e-12, "lut6 6.141 bit/weight at K = 2048");
+    check(rl::Lut4Storage::header_bytes == 16U && rl::Lut6Storage::header_bytes == 40U, "header sizes");
+    for (unsigned t = 0; t < rl::kTiers; ++t)
+        check(rl::tier_value(t) == static_cast<float>(std::pow(2.0, -static_cast<double>(t) / 4.0)), "tier = fl32(2^(-t/4))");
+    check(rl::admits(256U) && rl::admits(2048U) && !rl::admits(0U) && !rl::admits(384U), "K admission");
+}
+
+template <unsigned Bits> rl::Header<Bits> ramp_header() {
+    rl::Header<Bits> h;
+    for (unsigned i = 0; i < rl::Storage<Bits>::levels; ++i)
+        h.table[i] = static_cast<std::int8_t>(Bits == 4U ? rl::kDefaultLut4Table[i % 8U] : 3 + 4 * static_cast<int>(i));
+    return h;
+}
+
+template <unsigned Bits> void storage_round_trip(std::mt19937& rng) {
+    using S = rl::Storage<Bits>;
+    const auto header = ramp_header<Bits>();
+    check(*header.invalid() == '\0', "header valid");
+    std::uint8_t bytes[S::header_bytes];
+    header.write(bytes);
+    rl::Header<Bits> back;
+    check(*rl::Header<Bits>::read(bytes, back) == '\0' && back.table == header.table, "header round trip");
+    auto bad = header;
+    bad.table[1] = bad.table[0];
+    check(*bad.invalid() != '\0', "non-increasing table refused");
+    bad = header;
+    bad.table[0] = 0;
+    check(*bad.invalid() != '\0', "zero level refused");
+    bytes[1] = static_cast<std::uint8_t>(Bits == 4U ? 6U : 4U);
+    check(*rl::Header<Bits>::read(bytes, back) != '\0', "bit-width mismatch refused");
+
+    constexpr std::size_t n = 5, k = 768;
+    rl::Image<Bits> image(header, n, k);
+    std::vector<unsigned> codes(n * k), tiers(n * k / rl::kGroup);
+    for (std::size_t r = 0; r < n; ++r) {
+        image.row_scale[r] = 0.001F * static_cast<float>(r + 1U);
+        for (std::size_t j = 0; j < k; ++j) {
+            codes[r * k + j] = static_cast<unsigned>(rng() % (2U * S::levels));
+            S::set_code(image.tile(r, j / rl::kTile), static_cast<unsigned>(j % rl::kTile), codes[r * k + j]);
+        }
+        for (std::size_t g = 0; g < k / rl::kGroup; ++g) {
+            tiers[r * (k / rl::kGroup) + g] = static_cast<unsigned>(rng() % rl::kTiers);
+            S::set_tier(image.tile(r, g / rl::kGroups), static_cast<unsigned>(g % rl::kGroups), tiers[r * (k / rl::kGroup) + g]);
+        }
+    }
+    const auto file = image.serialise();
+    check(file.size() == 8U + S::header_bytes + 8U + n * 4U + n * (k / rl::kTile) * S::tile_bytes, "image size");
+    rl::Image<Bits> parsed;
+    check(*rl::Image<Bits>::parse(file, parsed) == '\0', "image parses");
+    bool same = parsed.rows == n && parsed.columns == k && parsed.tiles == image.tiles && parsed.header.table == header.table;
+    for (std::size_t r = 0; same && r < n; ++r) {
+        same = std::memcmp(&parsed.row_scale[r], &image.row_scale[r], sizeof(float)) == 0;
+        for (std::size_t j = 0; same && j < k; ++j) {
+            const unsigned tier = tiers[r * (k / rl::kGroup) + j / rl::kGroup];
+            const int level = (codes[r * k + j] & S::sign_bit ? -1 : 1) * header.table[codes[r * k + j] & S::index_mask];
+            same = parsed.code(r, j) == codes[r * k + j] && parsed.tier(r, j) == tier &&
+                   parsed.value(r, j) == image.row_scale[r] * rl::tier_value(tier) * static_cast<float>(level);
+        }
+    }
+    check(same, "codes, tiers, scales and values survive serialise / parse");
+    auto truncated = file;
+    truncated.pop_back();
+    check(*rl::Image<Bits>::parse(truncated, parsed) != '\0', "truncated image refused");
+    auto wrong = file;
+    wrong[0] = 'X';
+    check(*rl::Image<Bits>::parse(wrong, parsed) != '\0', "wrong magic refused");
+    check(throws([&] { rl::Image<Bits> x(header, 1U, 300U); }), "K not a multiple of 256 refused");
+}
+
+// decode8 against the level table for every nibble pattern of a word half and random words, several tables.
+void decode_words(std::mt19937& rng) {
+    for (unsigned variant = 0; variant < 3U; ++variant) {
+        rl::Lut4Header header;
+        for (unsigned i = 0; i < 8U; ++i)
+            header.table[i] = static_cast<std::int8_t>(variant == 0U ? rl::kDefaultLut4Table[i] : variant == 1U ? 1 + static_cast<int>(i) : 120 + static_cast<int>(i));
+        const auto table = rl::lut4_table(header);
+        bool ok = true;
+        for (std::uint64_t n = 0; ok && n < 0x30000U; ++n) {
+            const std::uint32_t w = n < 0x10000U   ? static_cast<std::uint32_t>(n)
+                                    : n < 0x20000U ? static_cast<std::uint32_t>(n << 16U) | static_cast<std::uint32_t>(rng() & 0xffffU)
+                                                   : static_cast<std::uint32_t>(rng());
+            const auto levels = rl::decode8(w, table);
+            for (unsigned j = 0; ok && j < 8U; ++j) {
+                const std::uint32_t plane = j % 2U == 0U ? levels.even : levels.odd;
+                ok = static_cast<int>(static_cast<std::int8_t>(plane >> (8U * (j / 2U)))) == header.level((w >> (4U * j)) & 15U);
+            }
+        }
+        check(ok, "decode8 = signed table level of every nibble");
+    }
+}
+
+void activation_pack(std::mt19937& rng) {
+    std::normal_distribution<float> nd(0.0F, 3.0F);
+    std::vector<float> x(512);
+    for (auto& v : x) v = nd(rng);
+    for (unsigned j = 256; j < 512U; ++j) x[j] = 0.0F;
+    const auto pack = rl::pack_activations(x.data(), 1U, 512U);
+    float peak = 0.0F;
+    for (unsigned j = 0; j < 256U; ++j) peak = std::max(peak, std::fabs(x[j]));
+    bool ok = pack.scales[0] == peak / 127.0F && pack.scales[1] == 0.0F;
+    bool top = false;
+    for (unsigned j = 0; j < 512U; ++j) {
+        ok = ok && std::fabs(static_cast<float>(pack.codes[j]) * pack.scales[j / 256U] - x[j]) <= pack.scales[j / 256U] * 0.501F;
+        top = top || pack.codes[j] == 127 || pack.codes[j] == -127;
+    }
+    check(ok && top, "A8 codes within half a step, the peak at 127");
+    x[5] = std::nanf("");
+    std::int8_t codes[256];
+    check(std::isnan(rl::pack_activation_block(x.data(), codes)) && codes[0] == 0, "non-finite block gives a NaN scale");
+    check(throws([&] { (void)rl::pack_activations(x.data(), 1U, 100U); }), "activation width refused");
+}
+
+// The lane schedule (M = 1 .. 4) and the tensor schedule (M = 5 .. 64) are the same bits.
+void schedule_identity(std::mt19937& rng) {
+    for (const std::size_t k : {std::size_t{512}, std::size_t{2048}}) {
+        constexpr std::size_t n = 37, m = 16;
+        const auto w = rotated_weights(n, k, rng, true);
+        const auto header = calib::fit_table<4>(w.data(), n, k);
+        const auto image = calib::quantise<4>(w.data(), n, k, header);
+        std::normal_distribution<float> nd(0.0F, 1.5F);
+        std::vector<float> x(m * k);
+        for (auto& v : x) v = nd(rng);
+        for (std::size_t j = 0; j < 256U; ++j) x[3U * k + j] = 0.0F;  // one all-zero block
+        iu4r::rotate_rows(x.data(), m, k);
+        const auto pack = rl::pack_activations(x.data(), m, k);
+        const auto q = dequantise(image);
+        bool identical = true, close = true;
+        for (std::size_t n0 = 0; n0 < n; n0 += 16U) {
+            float tile[256];
+            for (auto& v : tile) v = -1.0F;
+            rl::reference_tile16(image, n0, pack, 0U, tile);
+            for (std::size_t r = 0; r < m; ++r)
+                for (std::size_t c = n0; c < std::min(n, n0 + 16U); ++c) {
+                    const float lanes = rl::reference_dot_lanes(image, c, pack, r);
+                    identical = identical && std::memcmp(&lanes, &tile[r * 16U + (c - n0)], sizeof(float)) == 0;
+                    double exact = 0.0, magnitude = 0.0;
+                    for (std::size_t j = 0; j < k; ++j) {
+                        const double term = static_cast<double>(q[c * k + j]) * static_cast<double>(pack.codes[r * k + j]) *
+                                            static_cast<double>(pack.scales[r * (k / 256U) + j / 256U]);
+                        exact += term;
+                        magnitude += std::fabs(term);
+                    }
+                    close = close && std::fabs(static_cast<double>(lanes) - exact) <= 1e-5 * magnitude + 1e-12;
+                }
+            for (std::size_t c = std::min(n, n0 + 16U); c < n0 + 16U; ++c) identical = identical && tile[c - n0] == -1.0F;
+        }
+        check(identical, "M = 1 lane schedule == M = 16 tensor schedule, bit for bit");
+        check(close, "integer evaluation = the coded weights times the A8 input");
+        // FP16 evaluation: its own identity, close to the same product with the unrounded operands.
+        const auto a16 = rl::pack_activations_fp16(x.data(), m, k);
+        bool fp16 = true;
+        for (std::size_t c = 0; c < n; ++c) {
+            double exact = 0.0, magnitude = 0.0;
+            for (std::size_t j = 0; j < k; ++j) {
+                const double term = static_cast<double>(q[c * k + j]) * static_cast<double>(x[j]);
+                exact += term;
+                magnitude += std::fabs(term);
+            }
+            fp16 = fp16 && std::fabs(rl::reference_dot_fp16(image, c, a16.data()) - exact) <= 2e-3 * magnitude + 1e-12;
+        }
+        check(fp16, "FP16 table evaluation tracks the coded weights");
+    }
+    const auto lut = rl::fp16_lut(ramp_header<4>());
+    bool ok = true;
+    for (unsigned t = 0; t < 16U; ++t)
+        for (unsigned code = 0; code < 16U; ++code) {
+            const float exact = static_cast<float>(ramp_header<4>().level(code)) * rl::tier_value(t);
+            ok = ok && std::fabs(strix::weight::ieee_half::decode(lut[(t << 4U) | code]) - exact) <= std::fabs(exact) * 0x1p-11F;
+        }
+    check(ok, "FP16 table entries are the rounded level x tier");
+}
+
+// Weight error against uniform IU4 g64 (one FP16 scale per 64, 4.25 bit / weight) in the same rotated basis.
+void error_against_uniform(std::mt19937& rng) {
+    namespace gptq = strix::core::gptq;
+    for (const bool heavy : {false, true}) {
+        constexpr std::size_t n = 96, k = 2048;
+        const auto w = rotated_weights(n, k, rng, heavy);
+        double energy = 0.0;
+        for (const float v : w) energy += static_cast<double>(v) * static_cast<double>(v);
+        const auto header = calib::fit_table<4>(w.data(), n, k);
+        const auto image = calib::quantise<4>(w.data(), n, k, header, nullptr, nullptr, {}, 4U);
+        const double ours = squared_error(w, dequantise(image));
+        const auto fixed = calib::quantise<4>(w.data(), n, k, rl::Lut4Header{rl::kVersion, 0, rl::kDefaultLut4Table}, nullptr, nullptr, {}, 4U);
+        const double fixed_error = squared_error(w, dequantise(fixed));
+        std::printf("rot-lut4 %s: fitted table {", heavy ? "outliers" : "gaussian");
+        for (const auto level : header.table) std::printf(" %d", static_cast<int>(level));
+        std::printf(" } relative error %.5f (default table %.5f)\n", ours / energy, fixed_error / energy);
+        for (const int rule : {strix::core::iu4_scale_rule_legacy, strix::core::iu4_scale_rule_fast_full, strix::core::iu4_scale_rule_mse}) {
+            std::vector<float> dq;
+            (void)gptq::quantise(w.data(), n, k, {}, {}, rule, &dq, 4U);
+            const double base = squared_error(w, dq);
+            std::printf("  uniform IU4 g64 rule %d: relative error %.5f, rot-lut4 drop %.1f %%\n", rule, base / energy,
+                        100.0 * (1.0 - ours / base));
+            check(ours <= 0.85 * base, "rot-lut4 weight error >= 15 % below uniform IU4 g64");
+        }
+        const auto header6 = calib::fit_table<6>(w.data(), n, k);
+        const auto image6 = calib::quantise<6>(w.data(), n, k, header6, nullptr, nullptr, {}, 4U);
+        const double six = squared_error(w, dequantise(image6));
+        std::printf("  rot-lut6: relative error %.6f\n", six / energy);
+        check(six < ours / 8.0, "rot-lut6 error far below rot-lut4");
+    }
+}
+
+void inverse_identity(std::mt19937& rng) {
+    constexpr std::size_t k = 256, rows = 700;
+    const auto x = rotated_inputs(rows, k, rng);
+    const auto h = moments(x, rows, k);
+    const auto factor = calib::verified_inverse_factor(h, k, calib::kDefaultDamp, 3U);
+    check(factor.identity_error < calib::kIdentityBound, "|U^T U H - I| < 1e-5");
+    bool upper = true;
+    for (std::size_t i = 0; i < k; ++i)
+        for (std::size_t j = 0; j < i; ++j) upper = upper && factor.u[i * k + j] == 0.0;
+    check(upper, "U is upper triangular");
+    // Independent product: (U^T U H)[i][j], plain triple loop.
+    double worst = 0.0;
+    std::vector<double> p(k * k, 0.0);
+    for (std::size_t i = 0; i < k; ++i)
+        for (std::size_t j = 0; j < k; ++j) {
+            double acc = 0.0;
+            for (std::size_t q = 0; q <= std::min(i, j); ++q) acc += factor.u[q * k + i] * factor.u[q * k + j];
+            p[i * k + j] = acc;
+        }
+    for (std::size_t i = 0; i < k; ++i)
+        for (std::size_t j = 0; j < k; ++j) {
+            double acc = 0.0;
+            for (std::size_t q = 0; q < k; ++q) acc += p[i * k + q] * factor.h[q * k + j];
+            worst = std::max(worst, std::fabs(acc - (i == j ? 1.0 : 0.0)));
+        }
+    check(worst < calib::kIdentityBound, "independent product confirms the identity");
+    std::printf("inverse factor: reported identity error %.3g, independent %.3g\n", factor.identity_error, worst);
+    // The transposed factor is not an inverse factor of H: the check that guards the orientation.
+    double transposed = 0.0;
+    for (std::size_t i = 0; i < k; ++i)
+        for (std::size_t j = 0; j < k; ++j) {
+            double acc = 0.0;
+            for (std::size_t q = 0; q < k; ++q) {
+                double uut = 0.0;
+                for (std::size_t r = std::max(i, q); r < k; ++r) uut += factor.u[i * k + r] * factor.u[q * k + r];
+                acc += uut * factor.h[q * k + j];
+            }
+            transposed = std::max(transposed, std::fabs(acc - (i == j ? 1.0 : 0.0)));
+        }
+    check(transposed > 1e-3, "U U^T H is far from I (orientation is observable)");
+    const auto same = calib::verified_inverse_factor(h, k, calib::kDefaultDamp, 1U);
+    check(same.u == factor.u && same.identity_error == factor.identity_error, "factor independent of the thread count");
+    check(throws([&] { (void)calib::verified_inverse_factor(h, k, calib::kDefaultDamp, 1U, 1e-30); }), "a missed bound throws");
+    std::vector<double> singular(k * k, 0.0);
+    for (std::size_t i = 0; i < k; ++i)
+        for (std::size_t j = 0; j <= i; ++j) singular[i * k + j] = 1.0;  // rank one
+    check(throws([&] { (void)calib::verified_inverse_factor(singular, k, 0.0); }), "a singular matrix without damp throws");
+}
+
+void coder_monotone(std::mt19937& rng) {
+    constexpr std::size_t k = 512, n = 24, rows = 1500;
+    const auto x = rotated_inputs(rows, k, rng);
+    const auto factor = calib::verified_inverse_factor(moments(x, rows, k), k);
+    const auto w = rotated_weights(n, k, rng, true);
+    for (const unsigned bits : {4U, 6U}) {
+        std::vector<calib::RowTrace> traces;
+        std::vector<float> q, q_rtn, q_ldlq;
+        calib::Options rtn, ldlq;
+        rtn.feedback = rtn.refit = ldlq.refit = false;
+        rtn.cd_sweeps = ldlq.cd_sweeps = 0U;
+        if (bits == 4U) {
+            const auto header = calib::fit_table<4>(w.data(), n, k);
+            q = dequantise(calib::quantise<4>(w.data(), n, k, header, &factor, nullptr, {}, 3U, &traces));
+            q_rtn = dequantise(calib::quantise<4>(w.data(), n, k, header, &factor, nullptr, rtn));
+            q_ldlq = dequantise(calib::quantise<4>(w.data(), n, k, header, &factor, nullptr, ldlq));
+            const auto one = calib::quantise<4>(w.data(), n, k, header, &factor, nullptr, {}, 1U);
+            check(dequantise(one) == q, "coder independent of the thread count");
+        } else {
+            const auto header = calib::fit_table<6>(w.data(), n, k);
+            q = dequantise(calib::quantise<6>(w.data(), n, k, header, &factor, nullptr, {}, 3U, &traces));
+            q_rtn = dequantise(calib::quantise<6>(w.data(), n, k, header, &factor, nullptr, rtn));
+            q_ldlq = dequantise(calib::quantise<6>(w.data(), n, k, header, &factor, nullptr, ldlq));
+        }
+        bool monotone = true, consistent = true, strict = true;
+        double e_rtn = 0.0, e_ldlq = 0.0, e_final = 0.0, signal = 0.0;
+        const std::vector<float> zero(k, 0.0F);
+        for (std::size_t r = 0; r < n; ++r) {
+            const auto& e = traces[r].error;
+            monotone = monotone && e.size() == 7U;  // coding pass, then (refit, sweep) x 3
+            for (std::size_t i = 1; monotone && i < e.size(); ++i) monotone = e[i] <= e[i - 1U] * (1.0 + 1e-12) + 1e-300;
+            // The trace is carried in double; the image stores FP32 products (a relative 2^-24 on values whose error is
+            // 1e-2 .. 1e-3 of them), hence the 1e-3 agreement.
+            const double independent = calib::output_error(w.data() + r * k, q.data() + r * k, k, factor.h.data());
+            consistent = consistent && !e.empty() && std::fabs(e.back() - independent) <= 1e-3 * independent + 1e-30;
+            strict = strict && !e.empty() && e.back() < e.front();
+            e_final += independent;
+            e_rtn += calib::output_error(w.data() + r * k, q_rtn.data() + r * k, k, factor.h.data());
+            e_ldlq += calib::output_error(w.data() + r * k, q_ldlq.data() + r * k, k, factor.h.data());
+            signal += calib::output_error(zero.data(), w.data() + r * k, k, factor.h.data());
+        }
+        std::printf("rot-lut%u output error / signal: nearest %.3e, + feedback %.3e, + refit and 3 sweeps %.3e (%.1f %% below feedback)\n",
+                    bits, e_rtn / signal, e_ldlq / signal, e_final / signal, 100.0 * (1.0 - e_final / e_ldlq));
+        check(monotone, "output error never rises across coding, refits and descent sweeps");
+        check(consistent, "traced error = independently computed output error");
+        check(strict, "refit and descent lower every row's error");
+        check(e_ldlq < e_rtn && e_final < e_ldlq, "feedback beats nearest; refit and descent beat feedback");
+    }
+    // Without moments the coder minimises the plain squared error and still never rises.
+    std::vector<calib::RowTrace> traces;
+    const auto plain = calib::quantise<4>(w.data(), n, k, rl::Lut4Header{rl::kVersion, 0, rl::kDefaultLut4Table}, nullptr, nullptr, {}, 2U, &traces);
+    bool ok = true;
+    const auto q = dequantise(plain);
+    for (std::size_t r = 0; r < n; ++r) {
+        for (std::size_t i = 1; i < traces[r].error.size(); ++i) ok = ok && traces[r].error[i] <= traces[r].error[i - 1U] * (1.0 + 1e-12);
+        const double independent = calib::output_error(w.data() + r * k, q.data() + r * k, k, nullptr);
+        ok = ok && std::fabs(traces[r].error.back() - independent) <= 1e-3 * independent;
+    }
+    check(ok, "identity moments: monotone and consistent");
+    std::vector<float> zeros(2U * k, 0.0F);
+    const auto empty = calib::quantise<4>(zeros.data(), 2U, k, rl::Lut4Header{rl::kVersion, 0, rl::kDefaultLut4Table});
+    check(empty.row_scale[0] == 0.0F && empty.value(1U, 17U) == 0.0F, "an all-zero row codes as zero");
+    zeros[3] = std::nanf("");
+    check(throws([&] { (void)calib::quantise<4>(zeros.data(), 2U, k, rl::Lut4Header{rl::kVersion, 0, rl::kDefaultLut4Table}); }),
+          "a non-finite weight is refused");
+}
+
+void routed_cone(std::mt19937& rng) {
+    constexpr std::size_t k = 256, experts = 4, rows = 900;
+    const auto x = rotated_inputs(rows, k, rng);
+    calib::RoutedConeMoments bank(experts, k);
+    std::uniform_real_distribution<double> gate(0.05, 0.6);
+    // Expert 0 sees most rows, expert 1 a handful (a cone: only rows with a positive first coordinate), expert 2 none.
+    for (std::size_t r = 0; r < rows; ++r) {
+        const float* row = x.data() + r * k;
+        bank.add_pooled(row);
+        if (r % 10U != 0U) bank.add_routed(0U, gate(rng), row);
+        if (row[0] > 0.0F && bank.rows(1U) < 12U) bank.add_routed(1U, gate(rng), row);
+    }
+    const double tau = calib::cone_tau(k);
+    check(calib::cone_tau(2048U) == 512.0 && tau == 128.0, "tau 512 / 128 by width");
+    const auto mean_diagonal = [&](const std::vector<double>& h) {
+        double sum = 0.0;
+        for (std::size_t i = 0; i < k; ++i) sum += h[i * k + i];
+        return sum / static_cast<double>(k);
+    };
+    const auto hot = bank.shrunk(0U, tau), rare = bank.shrunk(1U, tau), unseen = bank.shrunk(2U, tau), pool = bank.shrunk(3U, 0.0, 0.0);
+    bool ok = true;
+    for (const auto* h : {&hot, &rare, &unseen}) {
+        ok = ok && std::fabs(mean_diagonal(*h) - (1.0 + calib::kDefaultDamp)) < 1e-9;
+        for (std::size_t i = 0; i < k; ++i)
+            for (std::size_t j = 0; j < i; ++j) ok = ok && (*h)[i * k + j] == (*h)[j * k + i];
+    }
+    check(ok, "shrunk moments: symmetric, unit mean diagonal plus damp");
+    // Distance to the pooled moments grows with the expert's own rows.
+    const auto distance = [&](const std::vector<double>& h) {
+        double sum = 0.0;
+        for (std::size_t i = 0; i < k; ++i)
+            for (std::size_t j = 0; j < k; ++j) {
+                const double d = h[i * k + j] - (i == j ? calib::kDefaultDamp : 0.0) - pool[i * k + j];
+                sum += d * d;
+            }
+        return std::sqrt(sum);
+    };
+    check(distance(unseen) < 1e-9, "an expert without rows takes the pooled moments");
+    check(distance(rare) > 0.0 && distance(rare) < distance(hot) * 12.0 / (12.0 + tau) * 40.0, "a rare expert stays near the pool");
+    check(bank.rows(0U) == 810U && bank.rows(1U) == 12U && bank.pooled_rows() == rows, "row counts");
+    // Every shrunk matrix factors and passes the identity check, the unseen and the 12-row expert included.
+    for (const auto* h : {&hot, &rare, &unseen}) {
+        const auto factor = calib::verified_inverse_factor(*h, k, 0.0);
+        check(factor.identity_error < calib::kIdentityBound, "shrunk moments pass the factor identity");
+    }
+    calib::RoutedConeMoments none(2U, k);
+    check(throws([&] { (void)none.shrunk(0U, tau); }), "a bank without pooled rows is refused");
+    // The squared gate weights the rows: one row at gate g gives g^2 x x^T before normalisation.
+    calib::RoutedConeMoments one(1U, k);
+    one.add_pooled(x.data());
+    one.add_routed(0U, 0.5, x.data());
+    const auto own = one.shrunk(0U, 0.0, 0.0);
+    check(std::fabs(own[0] - pool[0] * 0.0 - static_cast<double>(x[0]) * static_cast<double>(x[0]) /
+                                 (std::inner_product(x.begin(), x.begin() + static_cast<std::ptrdiff_t>(k), x.begin(), 0.0) / static_cast<double>(k))) < 1e-6,
+          "tau = 0 keeps the expert's own normalised moments");
+}
+
+void iso_var(std::mt19937& rng) {
+    constexpr std::size_t k = 256, n = 12, rows = 600;
+    const auto x = rotated_inputs(rows, k, rng);
+    const auto factor = calib::verified_inverse_factor(moments(x, rows, k), k);
+    const auto w = rotated_weights(n, k, rng, false);
+    const auto header = calib::fit_table<4>(w.data(), n, k);
+    const std::vector<float> zero(k, 0.0F);
+    const auto energy = [&](const float* v) { return calib::output_error(zero.data(), v, k, factor.h.data()); };
+    for (const double alpha : {1.0, calib::kIsoVarAlpha}) {
+        auto image = calib::quantise<4>(w.data(), n, k, header, &factor);
+        const auto before = dequantise(image);
+        const double mean = calib::iso_var_head(image, w.data(), factor.h.data(), alpha, 2U);
+        const auto after = dequantise(image);
+        bool ok = std::isfinite(mean) && mean > 0.5 && mean < 2.0;
+        for (std::size_t r = 0; r < n; ++r) {
+            const double target = energy(w.data() + r * k), was = energy(before.data() + r * k), now = energy(after.data() + r * k);
+            // log variance moves the fraction alpha of the way to the source row's
+            ok = ok && std::fabs(std::log(now / was) - alpha * std::log(target / was)) < 1e-4;
+        }
+        check(ok, alpha == 1.0 ? "alpha = 1 restores the output variance" : "alpha = 0.75 restores three quarters (log scale)");
+    }
+    check(calib::iso_var_factor(zero.data(), zero.data(), k, nullptr) == 1.0, "zero rows leave the scale alone");
+    const float p[4] = {0.5F, 0.25F, 0.25F, 0.0F};
+    check(std::fabs(calib::softmax_uncertainty(p, 4U) - 0.625) < 1e-12, "head row weight 1 - sum p^2");
+}
+
+}  // namespace
+
+int main() {
+    std::mt19937 rng(20261209U);
+    format_constants();
+    storage_round_trip<4>(rng);
+    storage_round_trip<6>(rng);
+    decode_words(rng);
+    activation_pack(rng);
+    schedule_identity(rng);
+    error_against_uniform(rng);
+    inverse_identity(rng);
+    coder_monotone(rng);
+    routed_cone(rng);
+    iso_var(rng);
+    if (failures == 0) std::printf("rot_lut_g32_host_tests: all passed\n");
+    return failures == 0 ? 0 : 1;
+}

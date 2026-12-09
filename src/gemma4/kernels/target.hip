@@ -5,7 +5,7 @@
 #include "a8_ops.hpp"
 #include "weight_policy.hpp"
 #include "capture_guard.hpp"
-#include "weight/exl3/device.hpp"
+#include "gemma4/exl3/device.hpp"
 #include "attention_fast_decode.hpp"
 #include "core/null_perturb.hpp"
 #include "strix/env_flags.hpp"

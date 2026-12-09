@@ -1,4 +1,4 @@
-#include "weight/exl3/format.hpp"
+#include "gemma4/exl3/format.hpp"
 #include "gemma4/kernels/device.hpp"
 #include "gemma4/prefill/device.hpp"
 #include "gemma4/prefill/reference.hpp"

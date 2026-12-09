@@ -1,4 +1,4 @@
-#include "weight/exl3/format.hpp"
+#include "gemma4/exl3/format.hpp"
 #include "gemma4/model/model.hpp"
 #include "gemma4/dflash/dflash.hpp"
 #include <cstring>

@@ -1,8 +1,8 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/env_flags.hpp"
-// Adapted mathematical codec and transforms; see src/weight/exl3/notices/ for retained attribution.
-#include "weight/exl3/device.hpp"
+// Adapted mathematical codec and transforms; see src/gemma4/exl3/notices/ for retained attribution.
+#include "gemma4/exl3/device.hpp"
 #include "core/hadamard.hpp"
 #include "core/trellis_codec.hpp"
 #include <hip/hip_runtime.h>

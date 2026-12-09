@@ -30,7 +30,7 @@ foreach(source engine/coordinator engine/auto_policy engine/chat_runner engine/a
 endforeach()
 # EXL3 host sources live in src/weight/exl3.
 target_sources(gemma4_session_family PRIVATE "${REPO_ROOT}/src/gguf_reader.cpp"
-    "${REPO_ROOT}/src/weight/exl3/host.cpp" "${REPO_ROOT}/src/spec/dflash/f32_host.cpp"
+    "${REPO_ROOT}/src/gemma4/exl3/host.cpp" "${REPO_ROOT}/src/spec/dflash/f32_host.cpp"
     "${REPO_ROOT}/src/token_sampling.cpp")
 target_include_directories(gemma4_session_family PUBLIC "${REPO_ROOT}/src" "${REPO_ROOT}/include")
 if(GEMMA4_SESSION_BASELINE)
@@ -52,7 +52,7 @@ if(NOT GEMMA4_SESSION_BASELINE)
         target_sources(gemma4_session_family PRIVATE "${REPO_ROOT}/src/gemma4/${source}.cpp")
     endforeach()
     # The shared speculative hosts live under src/spec (the model keeps only its asset loaders).
-    target_sources(gemma4_session_family PRIVATE "${REPO_ROOT}/src/weight/exl3/pack.cpp"
+    target_sources(gemma4_session_family PRIVATE "${REPO_ROOT}/src/gemma4/exl3/pack.cpp"
         "${REPO_ROOT}/src/spec/eagle/host.cpp" "${REPO_ROOT}/src/spec/mtp/assistant/host.cpp")
     target_sources(gemma4_session_family PRIVATE "${REPO_ROOT}/src/spec/lookup/index.cpp"
         "${REPO_ROOT}/src/spec/selector/drafting.cpp" "${REPO_ROOT}/src/spec/lookup/context_proposer.cpp" "${REPO_ROOT}/src/gemma4/engine/deployment.cpp"

@@ -1,7 +1,7 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "device.hpp"
-#include "weight/exl3/device.hpp"
+#include "gemma4/exl3/device.hpp"
 #include "../../core/f16_dense_tall_hilo.hpp"
 #include "../../core/packed_f16_prefill.hpp"
 #include <hip/hip_runtime.h>

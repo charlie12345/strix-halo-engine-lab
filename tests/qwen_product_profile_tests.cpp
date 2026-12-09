@@ -113,7 +113,9 @@ void product() {
             const bool provisional = profile == pr::Name::fast;
             // Fast applies the runnable GDN chunk row as provisional, with or without permission.
             const bool gdn = provisional;
-            // The prompt packet's FAST cell is pending its promotion entry: with permission it runs as unqualified.
+            // The prompt packet's FAST cell runs where its sealed promotion row decides (qwen-hip-prompt-packet-fast).
+            // These inputs carry no regime, so it stays pending with one ladder notice ("unmeasured regime"); with
+            // permission it runs as unqualified.
             const bool packet_runs = provisional && allow;
             check(exported.size() == (provisional ? (gdn ? (packet_runs ? 8U : 6U) : 4U) : 2U),
                 "provisional runnable rows and provenance export without permission (EXACT and quality export the HC output WMMA off value)");
@@ -131,7 +133,7 @@ void product() {
                   "every profile leaves the builtin cohort union in place (CLI and HTTP share the builtin)");
             check(r.qualification() == (provisional ? std::string("qualification in progress: qsa_budget,moe_route_bf16,gdn_fp16_chunk") +
                 (packet_runs ? "; unqualified: prompt_packet" : "") : std::string("qualified")), "qualification names applied provisional rows");
-            // FAST also lists the prompt packet, pending its promotion entry.
+            // FAST also lists the prompt packet (outside its sealed band here).
             check(r.entries.size() == (profile == pr::Name::fast ? 7U : 2U) + kHeldRows,
                 "fast carries the product rows; EXACT and quality only the FP16 prefill off rows (plus the incumbent-held rows)");
             const auto json = strix::serve::parse_json_unique(r.json());
@@ -167,7 +169,7 @@ void product() {
                     check(!entry.target.empty(), "pending records declared target");
                 }
             }
-            check(r.notices().size() == (profile == pr::Name::quality ? 1U : provisional ? r.entries.size() - 2U - (packet_runs ? 1U : 0U) - kHeldRows : 0U),
+            check(r.notices().size() == (profile == pr::Name::quality ? 1U : provisional ? r.entries.size() - (packet_runs ? 3U : 1U) - kHeldRows : 0U),
                 "one notice per provisional or pending row");
             unsigned provisional_notices = 0;
             for (const auto& notice : r.notices()) if (notice.find("moe_route_bf16") != std::string::npos) {
@@ -196,7 +198,9 @@ void product() {
         const bool exact_off = lever.name == "prefill_f16wmma" || lever.name == "hc_output_wmma";
         check(exact_off ? lever.value[0] == lever.off && lever.value[2] == lever.off : lever.value[0].empty() && lever.value[2].empty(),
             "default and quality leave every lever alone except the FP16 WMMA prefill rows, which they switch off");
-        check((exact_off ? lever.ready[1] && lever.value[1] == lever.builtin : !lever.ready[1]) && lever.runnable[1] == (lever.name == "qsa_budget" || lever.name == "moe_route_bf16" || lever.name == "gdn_fp16_chunk" ||
+        // FAST ready only where a sealed promotion row decides the regime (qwen-hip-prompt-packet-fast).
+        const bool sealed = lever.name == "prompt_packet";
+        check((exact_off ? lever.ready[1] && lever.value[1] == lever.builtin : lever.ready[1] == sealed) && lever.runnable[1] == (lever.name == "qsa_budget" || lever.name == "moe_route_bf16" || lever.name == "gdn_fp16_chunk" ||
                 lever.name == "moe_route_prune" || lever.name == "decode_q6p" || lever.name == "moe_decode_dot2" ||
                 lever.name == "decode_f32_residual" || lever.name == "qsa_decode_split_k" ||
                 lever.name == "q8_bf16" || lever.name == "moe_bf16_code" || lever.name == "hc_inject_norm" ||

@@ -1033,7 +1033,14 @@ int main() {
         // own execution key); the CLI spells that key, and an HTTP request resolves through the same function.
         constexpr const char* product = "gfx1151|AMD Radeon Graphics|cu40|mem137438953472|clk2900000|hip70253211|drv70253211";
         const auto parse_on = [&](std::string tier, std::string_view device, std::string_view fixture_product) {
-            std::vector<std::string> storage{"decoder", "m", "1", "--profile", std::move(tier)};
+            // A known device product spells the promotion scope (Qwen has a sealed FAST promotion row), which hashes
+            // the model file: the fixture model is a real (tiny) file.
+            static const std::string fixture_model = [] {
+                const auto path = std::filesystem::temp_directory_path() / "strix-decode-optimization-profile-model.gguf";
+                std::ofstream(path, std::ios::binary) << "strix fixture model";
+                return path.string();
+            }();
+            std::vector<std::string> storage{"decoder", fixture_model, "1", "--profile", std::move(tier)};
             std::vector<char*> argv;
             for (auto& arg : storage) argv.push_back(arg.data());
             return parse_options(static_cast<int>(argv.size()), argv.data(), false, {}, DecodeAssets::verify, device, fixture_product);
@@ -1058,6 +1065,11 @@ int main() {
             const std::string sha(64, 'a');
             auto scoped = turbo;
             const std::string ordinary = qwen_ladder_execution(scoped, 8192U);
+            // The sealed FAST prompt-packet row makes the parse spell the scope (the fixture model's own content).
+            expect(turbo.promotion.known() && fast.promotion.known() &&
+                       qwen_promotion_execution(turbo, 8192U).find("route=cli|ranks=1") != std::string::npos,
+                   "a sealed Qwen promotion row: a known device product spells the promotion scope");
+            scoped.promotion = {};
             expect(qwen_promotion_execution(scoped, 8192U).empty(), "no promotion scope: the promotion execution is empty");
             scoped.promotion = strix::profile::PromotionScope{product, sha, "cli", 1U};
             const std::string promoted = qwen_promotion_execution(scoped, 8192U);

@@ -82,6 +82,21 @@ bool fast_cell_live(const p::Lever& l) {
     return !v.empty() && v != l.builtin && (l.ready[kFast] || (l.provisional[kFast] && l.runnable[kFast]));
 }
 
+// Levers whose FAST cell a sealed promotion row decides (LadderRow::promotion, strix/profile/promotion_receipts.inc): the
+// cell runs only inside the sealed band (the regime check is the ladder's own, tests/profile_ladder_tests.cpp), and the
+// sealed entry carries its gate v2 FAST verdict (tools/strix-gate/promote.py binds gate and timing to one binary).
+std::vector<std::string_view> fast_promotion_rows(std::span<const p::LadderRow> ladder) {
+    std::vector<std::string_view> out;
+    for (const auto& row : ladder)
+        if (!row.promotion.empty() && row.tier == p::Name::fast) out.push_back(row.lever);
+    return out;
+}
+bool named(std::span<const std::string_view> names, std::string_view name) {
+    for (const auto n : names)
+        if (n == name) return true;
+    return false;
+}
+
 // extra_fast: the engine's fast profile also selects a FAST bundle outside these rows (checked by the caller).
 // `ladder`: the engine's ladder rows (incumbent grants keep the cells that ran before the ladder rule).
 void check_table(std::string_view tag, std::span<const p::Lever> rows, bool extra_fast = false,
@@ -90,6 +105,7 @@ void check_table(std::string_view tag, std::span<const p::Lever> rows, bool extr
     const auto exact = run(engine, p::Name::standard);
     const auto fast = run(engine, p::Name::fast, regime);
     bool any = extra_fast;
+    const auto sealed = fast_promotion_rows(ladder);
     for (const auto& l : rows) {
         const std::string where = std::string(tag) + "/" + std::string(l.name);
         if (l.kind != p::Kind::exact)
@@ -100,6 +116,7 @@ void check_table(std::string_view tag, std::span<const p::Lever> rows, bool extr
                     where + ": marked qualified for fast but the fast cell is empty (the lever never runs under fast)");
         if (!fast_cell_live(l)) continue;
         any = true;
+        if (named(sealed, l.name)) continue;  // runs inside its sealed band only
         const auto* entry = fast.find(l.name);
         require(entry != nullptr && p::applied(entry->status) && entry->value == l.value[kFast],
                 where + ": qualified/selected FAST cell is not in the resolved fast set");
@@ -508,7 +525,8 @@ int main() {
         check_gates("glm-pair", strix::glm::rank_defaults::product_profile_table, strix::glm::rank_defaults::fast_gates);
         check_gates("deepseek41-rtx", strix::ds41::rtx::profile::shared_rows(), {});
         check_gates("minimax-pair", md::profile_table, {}, mm_rows);
-        check_gates("qwen-hip", strix::qwen::profile::table, {});
+        const auto qwen_sealed = fast_promotion_rows(strix::qwen::profile::ladder_rows);
+        check_gates("qwen-hip", strix::qwen::profile::table, {}, qwen_sealed);
         check_gates("qwen-cuda", strix::qwen::cuda_profile::table, {});
         check_gates("qwen35-hip-dense", strix::qwen35::hip_profile::table, {});
     }

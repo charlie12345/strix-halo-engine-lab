@@ -4,6 +4,7 @@
 #include "strix/attn/prepared_lanes.hpp"
 #include "strix/spec/dflash/dflash_drafter.hpp"
 #include "strix/spec/lane/block_batch.hpp"
+#include "strix/spec/target_tap.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -57,6 +58,13 @@ public:
         kv_width = c.kv_heads * head_dim;
         delta_width = static_cast<unsigned>(2U * groups * c.conv_taps);
         top_k = c.selector_rank ? c.selector_top_k : 1U;
+    }
+
+    // The drafter's side of the target tap contract (strix/spec/target_tap.hpp): its tap layers in concatenation
+    // order and its row width. The tap point is the adapter's own plane unless the binding declares another.
+    [[nodiscard]] static TargetTapContract tap_contract(const Config& c,
+                                                        TargetTapPoint point = TargetTapPoint::adapter_plane) {
+        return {point, c.hidden, 1U, c.target_layers};
     }
 
     [[nodiscard]] unsigned max_drafts() const { return block - 1U; }

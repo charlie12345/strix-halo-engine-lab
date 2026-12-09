@@ -151,6 +151,72 @@ int main() {
         check(throws([&] { tap.on_call(0, 4, 2, i.data(), w.data()); }), "more rows than the reference refuses");
         std::remove(chunked.c_str());
     }
+    // A trimmed layer (the last one routes only the prompt tail the logits read): the reference tail is aligned on the
+    // END of the arm's first call of that layer; then decode rows replay one by one.
+    {
+        const auto ref_path = temp_file("trim.rte");
+        using Call = std::array<std::uint32_t, 3>;  // layer, first position, rows; ids of position p at layer l: {100l+p, 7}
+        const auto ids_at = [](std::uint32_t l, std::uint32_t first, std::uint32_t rows) {
+            std::vector<std::uint32_t> v;
+            for (std::uint32_t p = first; p < first + rows; ++p) { v.push_back(100U * l + p); v.push_back(7U); }
+            return v;
+        };
+        const auto write_ref = [&](std::initializer_list<Call> calls) {
+            RouteTapConfig c;
+            c.out_path = ref_path;
+            RouteTap tap(c);
+            for (const auto& [l, first, rows] : calls) {
+                auto i = ids_at(l, first, rows);
+                std::vector<float> w(i.size(), 0.5F);
+                static_cast<void>(tap.on_call(l, rows, 2, i.data(), w.data()));
+            }
+        };
+        // Prompt positions 0-3, decode position 4. Layer 1 is trimmed in the reference to the last prompt row.
+        write_ref({{0, 0, 2}, {0, 2, 2}, {1, 3, 1}, {0, 4, 1}, {1, 4, 1}});
+        RouteTapConfig c;
+        c.in_path = ref_path;
+        {   // the arm routes 4 prompt rows of layer 0 in one call and a 3-row tail of layer 1 (positions 1-3)
+            RouteTap tap(c);
+            std::vector<std::uint32_t> a = ids_at(0, 0, 4), t(6U, 55U), d0 = ids_at(0, 4, 1), d1 = ids_at(1, 4, 1);
+            std::vector<float> wa(a.size(), 0.25F), wt(t.size(), 0.25F), wd0(2U, 0.25F), wd1(2U, 0.25F);
+            static_cast<void>(tap.on_call(0, 4, 2, a.data(), wa.data()));
+            static_cast<void>(tap.on_call(1, 3, 2, t.data(), wt.data()));
+            check(t == std::vector<std::uint32_t>({55, 55, 55, 55, 103, 7}) && wt[4] == 0.5F && wt[0] == 0.25F,
+                  "the reference tail replays onto the last row; the arm's dead leading rows keep their routes");
+            static_cast<void>(tap.on_call(0, 1, 2, d0.data(), wd0.data()));
+            static_cast<void>(tap.on_call(1, 1, 2, d1.data(), wd1.data()));
+            check(d1 == ids_at(1, 4, 1), "the trimmed layer's decode row follows its tail");
+            const auto r = tap.receipt();
+            check(r.find("\"complete\":true") != std::string::npos && r.find("\"rows\":7") != std::string::npos &&
+                      r.find("\"tail_unreferenced_rows\":2") != std::string::npos &&
+                      r.find("\"tail_dropped_rows\":0") != std::string::npos,
+                  "a longer arm tail: complete, every reference row replayed, the dead rows counted");
+        }
+        write_ref({{0, 0, 2}, {0, 2, 2}, {1, 2, 2}, {0, 4, 1}, {1, 4, 1}});
+        {   // the reference tail is 2 rows (positions 2-3), the arm's tail is the last row only
+            RouteTap tap(c);
+            std::vector<std::uint32_t> a = ids_at(0, 0, 4), t(2U, 55U), d0(2U), d1(2U);
+            std::vector<float> wa(a.size()), wt(2U), wd0(2U), wd1(2U);
+            static_cast<void>(tap.on_call(0, 4, 2, a.data(), wa.data()));
+            static_cast<void>(tap.on_call(1, 1, 2, t.data(), wt.data()));
+            check(t == ids_at(1, 3, 1), "a shorter arm tail replays the reference's last tail row");
+            static_cast<void>(tap.on_call(0, 1, 2, d0.data(), wd0.data()));
+            static_cast<void>(tap.on_call(1, 1, 2, d1.data(), wd1.data()));
+            const auto r = tap.receipt();
+            check(d1 == ids_at(1, 4, 1) && r.find("\"complete\":true") != std::string::npos &&
+                      r.find("\"tail_dropped_rows\":1") != std::string::npos && r.find("\"rows\":8") != std::string::npos,
+                  "a shorter arm tail: the skipped reference row is counted and the replay completes");
+        }
+        {   // an arm that does not trim routes the whole prompt of layer 1: it runs out of reference rows (loud)
+            RouteTap tap(c);
+            std::vector<std::uint32_t> a = ids_at(0, 0, 4), b(8U);
+            std::vector<float> wa(a.size()), wb(8U);
+            static_cast<void>(tap.on_call(0, 4, 2, a.data(), wa.data()));
+            static_cast<void>(tap.on_call(1, 2, 2, b.data(), wb.data()));
+            check(throws([&] { tap.on_call(1, 2, 2, b.data(), wb.data()); }), "an untrimmed arm on a trimmed reference refuses");
+        }
+        std::remove(ref_path.c_str());
+    }
     // The exact path stays per call: its receipt has no row-sequence field.
     {
         RouteTapConfig c;

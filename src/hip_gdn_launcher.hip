@@ -1693,7 +1693,7 @@ __global__ __launch_bounds__(gwin::kTailThreads)
 void gdn_row_span_recurrent_norm_kernel(GdnRowSpanRows<Rows> rows, float* state, GdnRowSpanSaved saved,
     const GdnRowSpanControl* control, std::uint32_t key_heads, const void* norm_weights, SmallWeightKind norm_kind,
     float epsilon, std::int8_t* a8_codes, float* a8_deltas, std::uint32_t a8_width) {
-    gwin::recurrent_norm_rows<GdnRowSpanBinder, Rows, Storage, S>(rows, state, saved, *control, key_heads, norm_weights,
+    gwin::recurrent_norm_rows<GdnRowSpanBinder, Rows, Storage, S>(rows, state, saved, control, key_heads, norm_weights,
         norm_kind, epsilon, [&](float result, unsigned row, std::uint64_t index) {
             if constexpr (Dense)
                 q8_rows::dense_a8_quantize_lane(result, a8_codes + static_cast<std::uint64_t>(row) * a8_width + index,
@@ -5812,9 +5812,7 @@ static void enqueue_gdn_row_span_segments(std::span<const GdnRowSpanCohortSegmen
             g.rows.core[r] = g.rows.gate[r] + shape.value_heads;
         }
         g.conv_state = segment.layer.conv_state; g.matrix = segment.layer.matrix;
-        g.saved = gdn_row_span_saved(config.model, segment.layer.retained);
-        const auto control = recur::bind_gdn_segment_control(segment.control, segment.replay);
-        g.control = control.mapped; g.replay = control.value;
+        g.saved = gdn_row_span_saved(config.model, segment.layer.retained); g.control = segment.control;
     }
     const auto& layer = segments[0].layer;
     const auto count = static_cast<std::uint32_t>(segments.size());
@@ -5983,8 +5981,7 @@ void gdn_row_span_cohort_rows_launch(std::span<const HipGdnRowSpanCohortSegment>
     const auto bound = bind_gdn_row_span_cohort(segments);
     std::array<GdnRowSpanCohortSegment, gdn_row_span_cohort_max_segments> layers{};
     for (std::size_t s = 0; s < bound.count; ++s)
-        layers[s] = {bound.segments[s].layer, {bound.segments[s].rows.data(), bound.segments[s].count},
-            segments[s].config->control, segments[s].replay};
+        layers[s] = {bound.segments[s].layer, {bound.segments[s].rows.data(), bound.segments[s].count}, segments[s].config->control};
     gdn_row_span_cohort_enqueue({layers.data(), bound.count}, segments[0].config->gdn, hip_execution_stream());
 }
 

@@ -31,7 +31,6 @@
 {"STRIX_COHORT_EXACT_CONFIGURED_STEP", "flag", "off", "unclassified", "docs/engine/scheduling/joint-serving-windows.md"},
 {"STRIX_COHORT_EXACT_WEIGHT_REUSE", "flag", "on", "exact", "docs/engine/scheduling/multi-request-cohort.md"},
 {"STRIX_COHORT_GDN_ANYSEG", "flag", "off", "unclassified", "docs/engine/scheduling/multi-request-cohort.md"},
-{"STRIX_COHORT_GDN_REPLAY_PLAN", "flag", "off", "unclassified", "docs/engine/scheduling/multi-request-cohort.md"},
 {"STRIX_COHORT_GDN_SEGMENTS", "flag", "on", "unclassified", "docs/engine/scheduling/multi-request-cohort.md"},
 {"STRIX_COHORT_GDN_SPLIT", "text", "site", "unclassified", ""},
 {"STRIX_COHORT_GRAPHS", "flag", "on", "unclassified", ""},

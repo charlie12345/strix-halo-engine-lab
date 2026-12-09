@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1974. Undocumented: 953. Unreferenced candidates: 203.
+Switches: 1973. Undocumented: 953. Unreferenced candidates: 203.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -262,7 +262,6 @@ Removal candidates, not proven dead.
 | `STRIX_COHORT_EXACT_CONFIGURED_STEP` | flag | off | unclassified | `docs/engine/scheduling/joint-serving-windows.md` |
 | `STRIX_COHORT_EXACT_WEIGHT_REUSE` | flag | on | exact | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_GDN_ANYSEG` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
-| `STRIX_COHORT_GDN_REPLAY_PLAN` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_GDN_SEGMENTS` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_GDN_SPLIT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_COHORT_GRAPHS` | flag | on | unclassified | **UNDOCUMENTED** |

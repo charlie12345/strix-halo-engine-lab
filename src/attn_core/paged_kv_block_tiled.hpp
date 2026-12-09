@@ -22,6 +22,10 @@
 // A bit-changing form is a FAST / TURBO lever under its identity and needs its gate; nothing here enables one.
 //
 // Sealed index keys are copied as bits; forming them is the indexer block pool's statement, not this file's.
+#if defined(__HIPCC__)
+#include <hip/hip_runtime.h>
+#endif
+
 #include "strix/attn/kv_int8_token.hpp"
 #include "strix/numeric/bf16_bits.hpp"
 #include "strix/numeric/f16_bits.hpp"
@@ -29,10 +33,6 @@
 
 #include <cstddef>
 #include <cstdint>
-
-#if defined(__HIPCC__)
-#include <hip/hip_runtime.h>
-#endif
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRIX_PKBT_HD __host__ __device__

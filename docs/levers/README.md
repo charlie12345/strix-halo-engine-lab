@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1964. Undocumented: 946. Unreferenced candidates: 201.
+Switches: 1965. Undocumented: 946. Unreferenced candidates: 201.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -635,6 +635,7 @@ Removal candidates, not proven dead.
 | `STRIX_ERNIE_PAIR_PROFILE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_ERNIE_PREFILL_IU4_LAYER` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_ERNIE_PROMPT_E4M3_F16` | text | site | profile | **UNDOCUMENTED** |
+| `STRIX_ERNIE_TP_DECODE_TILES` | flag | off | unclassified | `docs/models/ernie-5.5-flash-preview/engine-bind.md` |
 | `STRIX_ERNIE_TP_HEAD_SPLIT` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_ERNIE_TP_PREFILL_WIDE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_ERNIE_TP_PREFILL_WITNESS` | flag | off | unclassified | **UNDOCUMENTED** |

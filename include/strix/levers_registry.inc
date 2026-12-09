@@ -406,6 +406,7 @@
 {"STRIX_ERNIE_PAIR_PROFILE", "flag", "off", "unclassified", ""},
 {"STRIX_ERNIE_PREFILL_IU4_LAYER", "text", "site", "unclassified", ""},
 {"STRIX_ERNIE_PROMPT_E4M3_F16", "text", "site", "profile", ""},
+{"STRIX_ERNIE_TP_DECODE_TILES", "flag", "off", "unclassified", "docs/models/ernie-5.5-flash-preview/engine-bind.md"},
 {"STRIX_ERNIE_TP_HEAD_SPLIT", "flag", "on", "unclassified", ""},
 {"STRIX_ERNIE_TP_PREFILL_WIDE", "flag", "on", "unclassified", ""},
 {"STRIX_ERNIE_TP_PREFILL_WITNESS", "flag", "off", "unclassified", ""},

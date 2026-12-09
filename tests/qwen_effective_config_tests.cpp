@@ -198,14 +198,13 @@ qwen::profile::Inputs measured_profile(qwen::profile::Inputs inputs = {}) {
     using strix::profile::LadderRow;
     using strix::profile::Name;
     using strix::profile::Phase;
-    static std::array<LadderRow, 4> rows{{
+    static std::array<LadderRow, 3> rows{{
         {"qsa_budget", "1536", Name::fast, Phase::prefill, "fixture", 1, 1, 1, 1, 1.1, 0.01, "fixture"},
         {"moe_route_bf16", "1", Name::fast, Phase::prefill, "fixture", 1, 1, 1, 1, 1.1, 0.01, "fixture"},
         {"gdn_fp16_chunk", "1", Name::fast, Phase::prefill, "fixture", 1, 1, 1, 1, 1.1, 0.01, "fixture"},
-        {"prompt_packet", "1", Name::fast, Phase::prefill, "fixture", 1, 1, 1, 1, 1.1, 0.01, "fixture"},
     }};
     // Each row names the execution it was measured over (LadderArms::over) under these inputs.
-    static std::array<std::string, 4> references{};
+    static std::array<std::string, 3> references{};
     inputs.regime = {Phase::prefill, 1, 1, "fixture", "fixture-exec"};
     inputs.ladder = {};
     const auto unmeasured = qwen::profile::resolve(Name::fast, inputs);
@@ -4232,9 +4231,9 @@ void prefill_identity_plumbing_tests() {
     set_option_env("0");
     const auto plain_options = parse({"decoder", "model.gguf", "1"});
     const auto enabled = resolved(plain_options, {});
-    expect(kPrefillOptionsReady == 257U && enabled.prefill_option_mask == kPrefillOptionsReady &&
+    expect(kPrefillOptionsReady == 1U && enabled.prefill_option_mask == kPrefillOptionsReady &&
         prefill_identity_hash(1U) == UINT64_C(17162327878354112617) &&
-        effective_config_json(enabled).find(prefill_identity_fields(kPrefillOptionsReady)) != std::string::npos,
+        effective_config_json(enabled).find(prefill_identity_fields(1U)) != std::string::npos,
         "clean supplied environment reports real READY default ON name/hash/options");
     for (const auto rows : {4096U, 32768U}) {
         for (unsigned policy = 0; policy < 3U; ++policy) {
@@ -4261,17 +4260,17 @@ void prefill_identity_plumbing_tests() {
         }
     }
     set_option_env("1");
-    for (const auto& env : {Environment{{"STRIX_PREFILL_HC_OUTPUT_WMMA", "0"}, {"STRIX_PREFILL_PROMPT_PACKET", "0"}},
+    for (const auto& env : {Environment{{"STRIX_PREFILL_HC_OUTPUT_WMMA", "0"}},
              Environment{{"STRIX_PREFILL_EXACT_FP16", "1"}}}) {
         const auto off = resolved(plain_options, env);
         expect(off.prefill_option_mask == 0U &&
             effective_config_json(off).find(prefill_identity_fields(0U)) != std::string::npos,
             "captured individual/master OFF determines serialized identity");
     }
-    for (const char* flag : {"--prefill-exact-fp16", "--prefill-disable=hc_output_wmma,prompt_packet"})
+    for (const char* flag : {"--prefill-exact-fp16", "--prefill-disable=hc_output_wmma"})
         expect(resolved(parse({"decoder", "model.gguf", "1", flag}), {}).prefill_option_mask == 0U,
             "public CLI controls resolve OFF with real READY mask");
-    for (const char* body : {"prefill_disable = [\"hc_output_wmma\", \"prompt_packet\"]\n", "prefill_exact_fp16 = true\n"}) {
+    for (const char* body : {"prefill_disable = [\"hc_output_wmma\"]\n", "prefill_exact_fp16 = true\n"}) {
         { std::ofstream file(config_path); file << body; }
         expect(resolved(parse({"decoder", "model.gguf", "1", "--config", config_path.string()}), {}).prefill_option_mask == 0U,
             "config-file individual/master controls resolve OFF");
@@ -4282,8 +4281,8 @@ void prefill_identity_plumbing_tests() {
     set_prefill_identity_override(true, 8U);
     expect(detail::prefill_identity_override().exact && detail::prefill_identity_override().disabled == 9U &&
         prefill_options_active() == 0U, "startup overrides accumulate and master restores FP16");
-    expect(resolved(plain_options, {}).prefill_option_mask == kPrefillOptionsReady &&
-        effective_config_json(enabled).find(prefill_identity_fields(kPrefillOptionsReady)) != std::string::npos,
+    expect(resolved(plain_options, {}).prefill_option_mask == 1U &&
+        effective_config_json(enabled).find(prefill_identity_fields(1U)) != std::string::npos,
         "global master override and later process state cannot suppress captured READY configuration");
     expect(prefill_identity_name() == "fp16-v1" && prefill_identity_hash() == prefill_identity_hash(0U) && prefill_identity_hash(0U) == UINT64_C(11531825512229770990),
         "plain FP16 name and hash agree with the active set");
@@ -4306,10 +4305,10 @@ void prefill_identity_plumbing_tests() {
     const auto replay = effective_prefill_argv(options);
     expect(std::find(replay.begin(), replay.end(), "--prefill-exact-fp16") != replay.end(),
         "effective argv preserves the master switch");
-    for (unsigned mask : {0U, kPrefillOptionsReady}) {
+    for (unsigned mask : {0U, 1U}) {
         auto requested = plain_options;
         requested.rotary = RotaryDescriptor::yarn(2U);
-        requested.prefill_disabled = mask ? 0U : kPrefillOptionsReady;
+        requested.prefill_disabled = mask ? 0U : 1U;
         const RequestedOptions request{requested, {}};
         const auto direct = resolve_yarn_config(request, ModelContract::qwen38_flash_next(), {}, {}, "", {}, {});
         expect(direct.prefill_option_mask == mask && direct.options.resolved_prefill_option_mask == mask,
@@ -4881,8 +4880,7 @@ int main(int argc, char** arguments) {
                 });
                 expect(enabled ? exported.at(candidate_key) == "1" &&
                     exported.at("STRIX_QWEN_PROFILE_OWNED_moe_route_bf16") == "fast:provisional:1" :
-                    exported.size() == 4U && exported.at("STRIX_PREFILL_HC_OUTPUT_WMMA") == "0" &&
-                    exported.at("STRIX_PREFILL_PROMPT_PACKET") == "0",
+                    exported.size() == 2U && exported.at("STRIX_PREFILL_HC_OUTPUT_WMMA") == "0",
                     "native CLI exports storage only after route admission");
                 expect(got.error.empty() && got.options.prefill_moe_route_bf16 == enabled,
                     "fast profile applies provisional storage through native resolver without permission");
@@ -4896,10 +4894,7 @@ int main(int argc, char** arguments) {
                 // fast also runs the provisional GDN chunk candidate.
                 const unsigned gdn = enabled ? prefill_option_bit(PrefillOption::gdn_fp16_chunk) : 0U;
                 // EXACT and quality switch the HC output WMMA off (the reference prefill); FAST keeps the governed default.
-                // The prompt packet follows the same columns (EXACT and quality resolve it off).
-                const unsigned hc_bit = enabled ? 0U : prefill_option_bit(PrefillOption::hc_output_wmma) |
-                    prefill_option_bit(PrefillOption::prompt_packet);
-                const unsigned pkt = prefill_option_bit(PrefillOption::prompt_packet);
+                const unsigned hc_bit = enabled ? 0U : prefill_option_bit(PrefillOption::hc_output_wmma);
                 expect(got.prefill_option_mask == ((kPrefillOptionsReady | gdn) & ~hc_bit),
                     "every product profile retains the governed HC default");
                 const auto composed = prefill_arithmetic_identity(pair, got.prefill_option_mask, false);
@@ -4909,7 +4904,7 @@ int main(int argc, char** arguments) {
                     if (master) restricted.options.prefill_exact_fp16 = true;
                     else restricted.options.prefill_disabled = prefill_option_bit(PrefillOption::hc_output_wmma);
                     const auto off = resolve(restricted, memory);
-                    expect(off.error.empty() && off.prefill_option_mask == (master ? 0U : gdn | pkt) &&
+                    expect(off.error.empty() && off.prefill_option_mask == (master ? 0U : gdn) &&
                         off.options.product_profile.json() == got.options.product_profile.json() &&
                         numerical_profile_pair(off.options) == pair,
                         "HC restriction preserves product profile and BF16 route admission");
@@ -4917,7 +4912,7 @@ int main(int argc, char** arguments) {
                         "HC restriction changes composed arithmetic identity independently of BF16 storage");
                     const auto report = serve::parse_json(effective_config_json(off));
                     expect(report.find("prefill_identity")->as_string() == (master ? "fp16-v1" :
-                        std::string(gdn ? "fp16-v1+gdnchunk16" : "fp16-v1") + "+pkt-v1" + (enabled ? "+qsab1536" : "")) &&
+                        std::string(gdn ? "fp16-v1+gdnchunk16" : "fp16-v1") + (enabled ? "+qsab1536" : "")) &&
                         report.find("prefill_moe_route_bf16")->as_bool() == enabled,
                         "inspection reports independent HC and BF16 controls");
                 }

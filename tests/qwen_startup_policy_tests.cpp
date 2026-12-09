@@ -215,23 +215,23 @@ int main() try {
             return false; }(), "FAST index candidates need pending admission");
     const Environment optin{{"STRIX_PREFILL_INDEX_PROJ_WMMA","1"},{"STRIX_QWEN_PROFILE_ALLOW_PENDING","1"}};
     const auto index_on = resolve(plain,optin);
-    check(index_on.prefill_option_mask == (::strix::kPrefillOptionsReady | idx), "index WMMA explicit opt-in");
-    check(prefill_identity_name(index_on.prefill_option_mask) == "fp16-v1+hcout16+idxproj16+pkt-v1", "index identity tag");
+    check(index_on.prefill_option_mask == (1U | idx), "index WMMA explicit opt-in");
+    check(prefill_identity_name(index_on.prefill_option_mask) == "fp16-v1+hcout16+idxproj16", "index identity tag");
     for (const auto* flag : {"--prefill-disable=index_proj_wmma", "--prefill-exact-fp16"}) {
         const auto off = resolve(parse({"decoder", "model.gguf", "1",flag}),optin);
         check(!(off.prefill_option_mask & idx), "index off and master dominate opt-in");
     }
-    check(resolve(plain, {{"STRIX_PREFILL_INDEX_PROJ_WMMA","0"}}).prefill_option_mask == ::strix::kPrefillOptionsReady, "index env off preserves base");
+    check(resolve(plain, {{"STRIX_PREFILL_INDEX_PROJ_WMMA","0"}}).prefill_option_mask == 1U, "index env off preserves base");
     const auto score = prefill_option_bit(PrefillOption::index_score_wmma);
     const Environment score_optin{{"STRIX_PREFILL_INDEX_SCORE_WMMA","1"},{"STRIX_QWEN_PROFILE_ALLOW_PENDING","1"}};
-    check(resolve(plain, score_optin).prefill_option_mask == (::strix::kPrefillOptionsReady | score) && !(kPrefillOptionsReady & score),
+    check(resolve(plain, score_optin).prefill_option_mask == (1U | score) && !(kPrefillOptionsReady & score),
         "score WMMA explicit candidate opt-in");
     check(prefill_identity_fields(1U | score).find("index_score_wmma") != std::string::npos,
         "effective identity reports score candidate");
     for (const auto* flag : {"--prefill-disable=index_score_wmma", "--prefill-exact-fp16"})
         check(!(resolve(parse({"decoder", "model.gguf", "1",flag}),score_optin).prefill_option_mask & score),
             "score off and master dominate opt-in");
-    check(resolve(plain, {{"STRIX_PREFILL_INDEX_SCORE_WMMA","0"}}).prefill_option_mask == ::strix::kPrefillOptionsReady,
+    check(resolve(plain, {{"STRIX_PREFILL_INDEX_SCORE_WMMA","0"}}).prefill_option_mask == 1U,
         "score env off preserves base");
     check(resolve(plain, {{"STRIX_PREFILL_INDEX_SCORE_WMMA","1"},{"STRIX_PREFILL_EXACT_FP16","1"}}).prefill_option_mask == 0U,
         "score environment master dominates opt-in");
@@ -241,7 +241,7 @@ int main() try {
         "GDN chunk option recognized as candidate, not READY");
     const Environment gdn_optin{{"STRIX_QPF2K_GDN_FP16_CHUNK","1"}};
     const auto gdn_on = resolve(plain,gdn_optin);
-    check(gdn_on.prefill_option_mask == (::strix::kPrefillOptionsReady | gdn) && prefill_identity_name(gdn_on.prefill_option_mask) == "fp16-v1+hcout16+gdnchunk16+pkt-v1",
+    check(gdn_on.prefill_option_mask == (1U | gdn) && prefill_identity_name(gdn_on.prefill_option_mask) == "fp16-v1+hcout16+gdnchunk16",
         "GDN chunk explicit opt-in names its identity");
     for (const auto* flag : {"--prefill-disable=gdn_fp16_chunk", "--prefill-exact-fp16"})
         check(!(resolve(parse({"decoder", "model.gguf", "1",flag}),gdn_optin).prefill_option_mask & gdn), "GDN chunk off and master dominate opt-in");
@@ -250,9 +250,9 @@ int main() try {
         return true; } return false; }(), "GDN rev 3 is refused without pending admission");
     const Environment gdn_v3{{"STRIX_QPF2K_GDN_FP16_CHUNK","3"},{"STRIX_QWEN_PROFILE_ALLOW_PENDING","1"}};
     const auto v3 = resolve(plain,gdn_v3);
-    check(v3.prefill_option_mask == (::strix::kPrefillOptionsReady | gdn | kPrefillGdnChunkRev3) &&
-        prefill_identity_name(v3.prefill_option_mask) == "fp16-v1+hcout16+gdnchunk16r3+pkt-v1" &&
-        prefill_identity_hash(v3.prefill_option_mask) == UINT64_C(0xb1b8781c84462e08) &&
+    check(v3.prefill_option_mask == (1U | gdn | kPrefillGdnChunkRev3) &&
+        prefill_identity_name(v3.prefill_option_mask) == "fp16-v1+hcout16+gdnchunk16r3" &&
+        prefill_identity_hash(v3.prefill_option_mask) == UINT64_C(0x7df952f79f083ab6) &&
         prefill_identity_hash(v3.prefill_option_mask) != prefill_identity_hash(gdn_on.prefill_option_mask),
         "GDN rev 3 has a distinct arithmetic/cache identity with the same resource owner");
     for (const auto* flag : {"--prefill-disable=gdn_fp16_chunk", "--prefill-exact-fp16"}) {
@@ -292,7 +292,7 @@ int main() try {
         check(rejected, "C64 requires TURBO");
     }
     for (const auto* value : {"0", "2", "30", "invalid"})
-        check(resolve(plain, {{"STRIX_QPF2K_GDN_FP16_CHUNK",value}}).prefill_option_mask == ::strix::kPrefillOptionsReady,
+        check(resolve(plain, {{"STRIX_QPF2K_GDN_FP16_CHUNK",value}}).prefill_option_mask == 1U,
             "GDN unsupported values stay off");
     check(resolve(plain, {{"STRIX_PREFILL_INDEX_PROJ_WMMA","1"},{"STRIX_PREFILL_EXACT_FP16","1"}}).prefill_option_mask == 0U, "env master dominates opt-in");
     check(prefill_identity_fields(index_on.prefill_option_mask).find("index_proj_wmma") != std::string::npos, "effective identity reports candidate");
@@ -302,10 +302,10 @@ int main() try {
         prefill_identity_hash(2U) == UINT64_C(0x3569d521db7757d6), "governed identity hashes remain pinned");
     const auto config_path = std::filesystem::temp_directory_path() / "qwen-index-off-config-test.toml";
     { std::ofstream file(config_path); file << "prefill_disable = [\"index_proj_wmma\"]\n"; }
-    check(resolve(parse({"decoder", "model.gguf", "1", "--config", config_path.string()}),optin).prefill_option_mask == ::strix::kPrefillOptionsReady,
+    check(resolve(parse({"decoder", "model.gguf", "1", "--config", config_path.string()}),optin).prefill_option_mask == 1U,
         "index config off dominates environment opt-in");
     { std::ofstream file(config_path); file << "prefill_disable = [\"index_score_wmma\"]\n"; }
-    check(resolve(parse({"decoder", "model.gguf", "1", "--config", config_path.string()}),score_optin).prefill_option_mask == ::strix::kPrefillOptionsReady,
+    check(resolve(parse({"decoder", "model.gguf", "1", "--config", config_path.string()}),score_optin).prefill_option_mask == 1U,
         "score config off dominates environment opt-in");
     std::filesystem::remove(config_path);
     check(t16k_prompt_threshold == 32768U, "automatic T16384 threshold");

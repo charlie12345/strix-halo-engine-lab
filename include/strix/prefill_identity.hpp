@@ -59,7 +59,7 @@ enum class PrefillOption : unsigned {
     ple_rows_f16,       // Candidate FAST PLE key/value rows on the shared FP16 dense core (q8_rows::tiled); explicit opt-in until qualified
     gdn_gates_f16,      // Candidate FAST GDN beta/alpha gates on the shared FP16 dense core (f16_dense_tall); needs gdn_fp16_chunk
     qsa_attend_tr8,     // Candidate eight-head QSA with eight prompt rows per tile
-    prompt_packet,      // The off-grid prompt remainder as one partial T-owner block (gate v2 FAST/TURBO PASS); FAST route only
+    prompt_packet,      // FAST off-grid prompt remainder as one partial T-owner block (gate v2 FAST/TURBO PASS); the profile applies it
     count
 };
 
@@ -98,14 +98,14 @@ static_assert(prefill_option_bit(PrefillOption::qsa_attend_tr8) == (1U << 7U));
 static_assert(prefill_option_bit(PrefillOption::prompt_packet) == (1U << 8U));
 static_assert(static_cast<unsigned>(PrefillOption::count) < 30U);
 // Only qualified options join the default mask. Candidates require an explicit opt-in.
-inline constexpr unsigned kPrefillOptionsReady = prefill_option_bit(PrefillOption::hc_output_wmma) |
-    prefill_option_bit(PrefillOption::prompt_packet);
+inline constexpr unsigned kPrefillOptionsReady = prefill_option_bit(PrefillOption::hc_output_wmma);
 inline constexpr unsigned kPrefillOptionsCandidates = prefill_option_bit(PrefillOption::index_proj_wmma) |
     prefill_option_bit(PrefillOption::gdn_fp16_chunk) |
     prefill_option_bit(PrefillOption::index_score_wmma) |
     prefill_option_bit(PrefillOption::ple_rows_f16) |
     prefill_option_bit(PrefillOption::gdn_gates_f16) |
-    prefill_option_bit(PrefillOption::qsa_attend_tr8);
+    prefill_option_bit(PrefillOption::qsa_attend_tr8) |
+    prefill_option_bit(PrefillOption::prompt_packet);
 
 // Candidate index arithmetic is not qualified for MTP or nested scheduling.
 inline constexpr bool index_wmma_unqualified_route(unsigned mask, unsigned fast_components) {
@@ -203,9 +203,10 @@ inline unsigned prefill_options_active() {
     return normalize_prefill_options(mask);
 }
 inline bool prefill_option_enabled(PrefillOption option) { return (prefill_options_active() & prefill_option_bit(option)) != 0U; }
-// The READY prompt packet is route-gated like hc_output_wmma: it runs only on a FAST prompt arithmetic (some fast
-// prefill component), never on the exact prompt arithmetic, whose reference is the tail ladder. The drivers read this
-// admission (resolved where the numerical pair is final), never the raw STRIX_QPF2K_SCHED bit 256, which stays an alias.
+// The prompt packet (a bit-changing option the FAST and TURBO profile columns apply where its timing row covers the
+// regime) is also route-gated: it runs only on a FAST prompt arithmetic (some fast prefill component), never on the
+// exact prompt arithmetic, whose reference is the tail ladder. The drivers read this admission (resolved where the
+// numerical pair is final), never the raw STRIX_QPF2K_SCHED bit 256, which stays an alias.
 [[nodiscard]] constexpr bool prompt_packet_admitted(unsigned fast_components, unsigned mask) noexcept {
     return fast_components != 0U && (mask & prefill_option_bit(PrefillOption::prompt_packet)) != 0U;
 }

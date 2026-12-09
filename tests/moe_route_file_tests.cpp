@@ -4,8 +4,10 @@
 #include "strix/moe/route_file.hpp"
 #include "strix/weight/formats/microscaled.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -89,6 +91,76 @@ int main() {
         std::vector<std::uint32_t> a = {1, 2, 3, 4};
         std::vector<float> v = {1, 1, 1, 1};
         check(throws([&] { tap.on_call(5, 2, 2, a.data(), v.data()); }), "replay at another layer refuses");
+    }
+    // Row-sequence replay: the arm splits the same token rows of each layer into other calls (another prompt tile).
+    {
+        const auto chunked = temp_file("chunked.rte");
+        // Reference: rows 0-1 then row 2 of layers 0 and 1 (two prompt chunks), top-2; row r of layer l has ids {10l+r, 50}.
+        const auto row_ids = [](std::uint32_t l, std::uint32_t first, std::uint32_t rows) {
+            std::vector<std::uint32_t> v;
+            for (std::uint32_t r = first; r < first + rows; ++r) { v.push_back(10U * l + r); v.push_back(50U); }
+            return v;
+        };
+        const auto row_w = [](std::uint32_t l, std::uint32_t first, std::uint32_t rows) {
+            std::vector<float> v;
+            for (std::uint32_t r = first; r < first + rows; ++r) {
+                v.push_back(0.5F + 0.0625F * static_cast<float>(r + l));
+                v.push_back(0.25F);
+            }
+            return v;
+        };
+        {
+            RouteTapConfig c;
+            c.out_path = chunked;
+            RouteTap tap(c);
+            const std::array<std::array<std::uint32_t, 3>, 4> calls{{{0, 0, 2}, {1, 0, 2}, {0, 2, 1}, {1, 2, 1}}};
+            for (const auto& [l, first, rows] : calls) {
+                auto i = row_ids(l, first, rows);
+                auto w = row_w(l, first, rows);
+                check(!tap.on_call(l, rows, 2, i.data(), w.data()), "chunked reference records");
+            }
+        }
+        const auto replay = [&](std::initializer_list<std::array<std::uint32_t, 3>> calls, const char* what) {
+            RouteTapConfig c;
+            c.in_path = chunked;
+            RouteTap tap(c);
+            bool same = true;
+            for (const auto& [l, first, rows] : calls) {
+                std::vector<std::uint32_t> i(std::size_t{rows} * 2U, 7U);
+                std::vector<float> w(i.size(), 0.0F);
+                check(tap.on_call(l, rows, 2, i.data(), w.data()), what);
+                same = same && i == row_ids(l, first, rows) && w == row_w(l, first, rows);
+            }
+            check(same, what);
+            return tap.receipt();
+        };
+        const auto whole = replay({{0, 0, 3}, {1, 0, 3}}, "one call per layer replays both reference chunks in row order");
+        check(whole.find("\"consumed\":4") != std::string::npos && whole.find("\"complete\":true") != std::string::npos &&
+                  whole.find("\"rows\":6") != std::string::npos && whole.find("\"rechunked_calls\":2") != std::string::npos,
+              "coarser split: every record consumed, every row replayed, receipt names the row-sequence calls");
+        const auto fine = replay({{0, 0, 1}, {1, 0, 1}, {0, 1, 2}, {1, 1, 2}}, "a finer split replays the same rows");
+        check(fine.find("\"complete\":true") != std::string::npos && fine.find("\"rows\":6") != std::string::npos,
+              "finer split: complete");
+        const auto partial = replay({{0, 0, 3}}, "a partial arm replays what it asked for");
+        check(partial.find("\"complete\":false") != std::string::npos, "rows left in a layer stream keep the replay incomplete");
+        RouteTapConfig c;
+        c.in_path = chunked;
+        RouteTap tap(c);
+        std::vector<std::uint32_t> i(8U);
+        std::vector<float> w(8U);
+        check(throws([&] { tap.on_call(0, 4, 2, i.data(), w.data()); }), "more rows than the reference refuses");
+        std::remove(chunked.c_str());
+    }
+    // The exact path stays per call: its receipt has no row-sequence field.
+    {
+        RouteTapConfig c;
+        c.in_path = path;
+        RouteTap tap(c);
+        std::vector<std::uint32_t> a0(4U), a1(2U);
+        std::vector<float> v0(4U), v1(2U);
+        static_cast<void>(tap.on_call(0, 2, 2, a0.data(), v0.data()));
+        static_cast<void>(tap.on_call(1, 1, 2, a1.data(), v1.data()));
+        check(tap.receipt().find("rechunked") == std::string::npos, "matching calls never engage row-sequence replay");
     }
     // One-ulp null: only the named layer moves, every weight by exactly one ulp, deterministic per seed.
     {

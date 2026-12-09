@@ -253,6 +253,9 @@ public:
         in_ = std::ifstream();
         out_records_ = out_rows_ = in_total_ = in_consumed_ = in_rows_ = nudged_ = null_index_ = 0;
         flips_.clear();
+        rechunk_ = false;
+        rechunked_calls_ = 0;
+        pending_.clear();
         stats_ = RouteStats{};
         seq_ = seq;
         open_segment(seq);
@@ -271,20 +274,33 @@ public:
         if (out_.is_open() && in_.is_open()) record_call(h, n, ids, weights);
         bool changed = false;
         if (in_.is_open()) {
-            RouteRecordHeader r{};
-            in_.read(reinterpret_cast<char*>(&r), sizeof(r));
-            if (!in_)
-                throw std::runtime_error("route replay: " + config_.in_path + " exhausted at call " + std::to_string(in_consumed_) +
-                                         " (layer " + std::to_string(layer) + "): the arm runs more router calls than the reference");
-            if (r.layer != layer || r.rows != rows || r.top_k != top_k)
-                throw std::runtime_error("route replay: call " + std::to_string(in_consumed_) + " is layer " + std::to_string(layer) +
-                                         " rows " + std::to_string(rows) + " top-k " + std::to_string(top_k) + ", the record has layer " +
-                                         std::to_string(r.layer) + " rows " + std::to_string(r.rows) + " top-k " + std::to_string(r.top_k));
-            replay_ids_.resize(n);
-            replay_weights_.resize(n);
-            in_.read(reinterpret_cast<char*>(replay_ids_.data()), static_cast<std::streamsize>(n * sizeof(std::uint32_t)));
-            in_.read(reinterpret_cast<char*>(replay_weights_.data()), static_cast<std::streamsize>(n * sizeof(float)));
-            if (!in_) throw std::runtime_error("route replay: truncated record " + std::to_string(in_consumed_));
+            if (rechunk_) {
+                take_rows(layer, rows, top_k);
+            } else {
+                RouteRecordHeader r{};
+                in_.read(reinterpret_cast<char*>(&r), sizeof(r));
+                if (!in_)
+                    throw std::runtime_error("route replay: " + config_.in_path + " exhausted at call " + std::to_string(in_consumed_) +
+                                             " (layer " + std::to_string(layer) + "): the arm runs more router calls than the reference");
+                if (r.layer == layer && r.rows == rows && r.top_k == top_k) {
+                    replay_ids_.resize(n);
+                    replay_weights_.resize(n);
+                    in_.read(reinterpret_cast<char*>(replay_ids_.data()), static_cast<std::streamsize>(n * sizeof(std::uint32_t)));
+                    in_.read(reinterpret_cast<char*>(replay_weights_.data()), static_cast<std::streamsize>(n * sizeof(float)));
+                    if (!in_) throw std::runtime_error("route replay: truncated record " + std::to_string(in_consumed_));
+                    ++in_consumed_;
+                } else if (r.top_k == top_k) {
+                    // The arm splits the same token rows into other calls (another prompt tile or packet): from here on
+                    // every layer replays its own row stream in order.
+                    rechunk_ = true;
+                    buffer_record(r);
+                    take_rows(layer, rows, top_k);
+                } else {
+                    throw std::runtime_error("route replay: call " + std::to_string(in_consumed_) + " is layer " + std::to_string(layer) +
+                                             " rows " + std::to_string(rows) + " top-k " + std::to_string(top_k) + ", the record has layer " +
+                                             std::to_string(r.layer) + " rows " + std::to_string(r.rows) + " top-k " + std::to_string(r.top_k));
+                }
+            }
             auto& f = flips_[layer];
             for (std::uint32_t row = 0; row < rows; ++row) {
                 const auto d = route_set_diff(replay_ids_.data() + std::size_t{row} * top_k, ids + std::size_t{row} * top_k, top_k);
@@ -294,7 +310,6 @@ public:
             }
             std::memcpy(ids, replay_ids_.data(), n * sizeof(std::uint32_t));
             std::memcpy(weights, replay_weights_.data(), n * sizeof(float));
-            ++in_consumed_;
             in_rows_ += rows;
             changed = true;
         }
@@ -361,7 +376,8 @@ public:
             }
             s += ",\"in\":{\"path\":" + quote(config_.in_path) + ",\"records\":" + std::to_string(in_total_) +
                  ",\"consumed\":" + std::to_string(in_consumed_) + ",\"rows\":" + std::to_string(in_rows_) +
-                 ",\"complete\":" + (in_consumed_ == in_total_ ? "true" : "false") + "}";
+                 ",\"complete\":" + (in_consumed_ == in_total_ && pending_empty() ? "true" : "false") +
+                 (rechunk_ ? ",\"rechunked_calls\":" + std::to_string(rechunked_calls_) : std::string()) + "}";
             s += ",\"local_flips\":{\"slots\":" + std::to_string(slots) + ",\"ids\":" + std::to_string(ids) +
                  ",\"rows_changed\":" + std::to_string(rows_changed) + ",\"per_layer\":[" + per + "]}";
         }
@@ -462,6 +478,54 @@ private:
 
     struct Flips { std::uint64_t slots = 0, ids = 0, rows_changed = 0; };
 
+    // Appends the payload of record `r` (header already read) to its layer's row stream.
+    void buffer_record(const RouteRecordHeader& r) {
+        if (r.rows == 0 || r.top_k == 0 || r.top_k > kRouteMaxTopK)
+            throw std::runtime_error("route replay: record " + std::to_string(in_consumed_) + " has zero rows or an unsupported top-k");
+        auto& q = pending_[r.layer];
+        if (q.top_k != 0 && q.top_k != r.top_k)
+            throw std::runtime_error("route replay: layer " + std::to_string(r.layer) + " changes top-k inside the record");
+        q.top_k = r.top_k;
+        const std::size_t n = static_cast<std::size_t>(r.rows) * r.top_k, at = q.ids.size();
+        q.ids.resize(at + n);
+        q.weights.resize(at + n);
+        in_.read(reinterpret_cast<char*>(q.ids.data() + at), static_cast<std::streamsize>(n * sizeof(std::uint32_t)));
+        in_.read(reinterpret_cast<char*>(q.weights.data() + at), static_cast<std::streamsize>(n * sizeof(float)));
+        if (!in_) throw std::runtime_error("route replay: truncated record " + std::to_string(in_consumed_));
+        ++in_consumed_;
+    }
+    // The next `rows` rows of `layer`'s stream into replay_ids_ / replay_weights_, reading records ahead as needed. The
+    // reference and the arm must see the same token rows per layer in the same order; only their call split differs.
+    void take_rows(std::uint32_t layer, std::uint32_t rows, std::uint32_t top_k) {
+        const std::size_t n = static_cast<std::size_t>(rows) * top_k;
+        for (;;) {
+            const auto it = pending_.find(layer);
+            if (it != pending_.end() && it->second.ids.size() - it->second.head * it->second.top_k >= n) break;
+            RouteRecordHeader r{};
+            in_.read(reinterpret_cast<char*>(&r), sizeof(r));
+            if (!in_)
+                throw std::runtime_error("route replay: " + config_.in_path + " exhausted at layer " + std::to_string(layer) +
+                                         ": the arm routes more rows than the reference");
+            buffer_record(r);
+        }
+        auto& q = pending_[layer];
+        if (q.top_k != top_k)
+            throw std::runtime_error("route replay: layer " + std::to_string(layer) + " top-k " + std::to_string(top_k) +
+                                     ", the record has top-k " + std::to_string(q.top_k));
+        const std::size_t from = q.head * top_k;
+        replay_ids_.assign(q.ids.begin() + static_cast<std::ptrdiff_t>(from), q.ids.begin() + static_cast<std::ptrdiff_t>(from + n));
+        replay_weights_.assign(q.weights.begin() + static_cast<std::ptrdiff_t>(from),
+                               q.weights.begin() + static_cast<std::ptrdiff_t>(from + n));
+        q.head += rows;
+        if (q.head * top_k == q.ids.size()) { q.ids.clear(); q.weights.clear(); q.head = 0; }
+        ++rechunked_calls_;
+    }
+    bool pending_empty() const {
+        for (const auto& entry : pending_)
+            if (entry.second.ids.size() != entry.second.head * entry.second.top_k) return false;
+        return true;
+    }
+
     static std::string quote(const std::string& v) {
         std::string q = "\"";
         for (const char ch : v) {
@@ -527,6 +591,12 @@ private:
     std::map<std::uint32_t, Flips> flips_;
     std::vector<std::uint32_t> replay_ids_;
     std::vector<float> replay_weights_;
+    // Row-sequence replay (engaged at the first record whose row count differs from the call): the records read
+    // ahead, per layer, as one row stream; `head` rows of it are already replayed.
+    struct LayerRows { std::uint32_t top_k = 0; std::size_t head = 0; std::vector<std::uint32_t> ids; std::vector<float> weights; };
+    bool rechunk_ = false;
+    std::uint64_t rechunked_calls_ = 0;
+    std::map<std::uint32_t, LayerRows> pending_;
     RouteStats stats_;
     std::vector<std::uint32_t> stats_scratch_;
 };

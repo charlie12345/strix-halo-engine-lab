@@ -450,6 +450,9 @@ def check_replay(ref_receipt, arm_receipt, ref_file, what, null=False):
         raise GateError(f"{what}: replayed {rin['path']}, not the reference file {ref_file}")
     if not rin["complete"] or rin["consumed"] != out["records"] or rin["records"] != out["records"]:
         raise GateError(f"{what}: replay consumed {rin['consumed']} of {rin['records']} records, the reference wrote {out['records']}")
+    # A replay may split the reference's token rows into other calls (row-sequence replay); every row is still replayed.
+    if rin.get("rows") != out.get("rows"):
+        raise GateError(f"{what}: replay applied {rin.get('rows')} rows, the reference recorded {out.get('rows')}")
     if null and not null_control_applied(arm_receipt):
         raise GateError(f"{what}: no applied null control in the route receipt")
     return {"records": rin["consumed"], "rows": rin["rows"], "local_flips": arm_receipt.get("local_flips"),

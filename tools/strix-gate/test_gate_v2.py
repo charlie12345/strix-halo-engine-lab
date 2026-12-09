@@ -556,6 +556,10 @@ class Statistics(unittest.TestCase):
                "local_flips": {"slots": 90000, "ids": 120, "rows_changed": 110, "per_layer": []}}
         got = v2.check_replay(ref, arm, "c.REF.rte", "c.FAST")
         self.assertEqual((got["records"], got["local_flips"]["ids"]), (96, 120))
+        # Row-sequence replay (another prompt split) passes with every row; a short row count refuses.
+        v2.check_replay(ref, dict(arm, **{"in": dict(arm["in"], rechunked_calls=80)}), "c.REF.rte", "c.FAST")
+        with self.assertRaises(v2.GateError):
+            v2.check_replay(ref, dict(arm, **{"in": dict(arm["in"], rows=8999)}), "c.REF.rte", "c.FAST")
         with self.assertRaises(v2.GateError):   # a null that never moved a weight is not a null
             v2.check_replay(ref, arm, "c.REF.rte", "c.NULL", null=True)
         self.assertEqual(v2.check_replay(ref, dict(arm, null={"layer": 0, "seed": 1, "nudged": 5}), "c.REF.rte", "c.NULL",

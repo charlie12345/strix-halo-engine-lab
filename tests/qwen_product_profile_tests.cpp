@@ -108,7 +108,9 @@ void product() {
             const bool provisional = profile == pr::Name::fast;
             // Fast applies the runnable GDN chunk row as provisional, with or without permission.
             const bool gdn = provisional;
-            check(exported.size() == (provisional ? (gdn ? 6U : 4U) : 2U),
+            // The prompt packet's FAST cell is pending its promotion entry: with permission it runs as unqualified.
+            const bool packet_runs = provisional && allow;
+            check(exported.size() == (provisional ? (gdn ? (packet_runs ? 8U : 6U) : 4U) : 2U),
                 "provisional runnable rows and provenance export without permission (EXACT and quality export the HC output WMMA off value)");
             check(provisional || exported.at("STRIX_PREFILL_HC_OUTPUT_WMMA") == "0", "EXACT switches the HC output WMMA off");
             if (gdn) check(exported.at("STRIX_QPF2K_GDN_FP16_CHUNK") == "1" &&
@@ -122,16 +124,17 @@ void product() {
             check(!exported.contains("STRIX_COHORT_EXACT_BATCH") &&
                       !exported.contains("STRIX_QWEN_PROFILE_OWNED_cohort_exact_batch"),
                   "every profile leaves the builtin cohort union in place (CLI and HTTP share the builtin)");
-            check(r.qualification() == (provisional ? "qualification in progress: qsa_budget,moe_route_bf16,gdn_fp16_chunk" : "qualified"), "qualification names applied provisional rows");
+            check(r.qualification() == (provisional ? std::string("qualification in progress: qsa_budget,moe_route_bf16,gdn_fp16_chunk") +
+                (packet_runs ? "; unqualified: prompt_packet" : "") : std::string("qualified")), "qualification names applied provisional rows");
             // FAST also lists the prompt packet, pending its promotion entry.
             check(r.entries.size() == (profile == pr::Name::fast ? 7U : 2U) + kHeldRows,
                 "fast carries the product rows; EXACT and quality only the FP16 prefill off rows (plus the incumbent-held rows)");
             const auto json = strix::serve::parse_json_unique(r.json());
             check(json.find("profile")->as_string() == pr::name(profile), "JSON profile name");
-            check(json.find("unqualified")->size() == 0U, "provisional is distinct from unqualified rows");
+            check(json.find("unqualified")->size() == (packet_runs ? 1U : 0U), "provisional is distinct from unqualified rows");
             check(json.find("provisional")->size() == (provisional ? 3U : 0U) &&
                 (!provisional || json.find("provisional")->as_array()[0].as_string() == "qsa_budget"), "JSON provisional list");
-            check(json.find("pending")->size() == r.entries.size() - (provisional ? 4U : 2U) - (gdn ? 1U : 0U) - kHeldRows, "JSON pending rows");
+            check(json.find("pending")->size() == r.entries.size() - (provisional ? 4U : 2U) - (gdn ? 1U : 0U) - (packet_runs ? 1U : 0U) - kHeldRows, "JSON pending rows");
             for (const auto& entry : r.entries) {
                 if (held_at_incumbent(entry.lever->name)) {
                     check(entry.status == pr::Status::builtin && entry.value == entry.lever->builtin, "held rows keep the incumbent");
@@ -152,12 +155,14 @@ void product() {
                     check(provisional ? entry.value == "1" && entry.status == pr::Status::builtin
                                       : entry.value == "0" && entry.status == pr::Status::set,
                           "FP16 WMMA prefill rows: FAST keeps the incumbent route, EXACT and quality run the reference");
+                } else if (packet_runs && entry.lever->name == "prompt_packet") {
+                    check(entry.status == pr::Status::unqualified && entry.value == "1", "pending prompt packet runs as unqualified with permission");
                 } else {
                     check(entry.status == pr::Status::pending && entry.value == entry.lever->builtin, "pending keeps builtin");
                     check(!entry.target.empty(), "pending records declared target");
                 }
             }
-            check(r.notices().size() == (profile == pr::Name::quality ? 1U : provisional ? r.entries.size() - 2U - kHeldRows : 0U),
+            check(r.notices().size() == (profile == pr::Name::quality ? 1U : provisional ? r.entries.size() - 2U - (packet_runs ? 1U : 0U) - kHeldRows : 0U),
                 "one notice per provisional or pending row");
             unsigned provisional_notices = 0;
             for (const auto& notice : r.notices()) if (notice.find("moe_route_bf16") != std::string::npos) {
@@ -234,7 +239,7 @@ void resolver() {
     const auto explicit_index = pr::resolve(pr::Name::fast, pr::Inputs{{}, lookup(env), true});
     check(explicit_index.find("index_score_wmma")->status == pr::Status::explicit_env &&
           explicit_index.qualification().find("unqualified: index_score_wmma") != std::string::npos &&
-          explicit_index.json().find("\"unqualified\":[\"index_score_wmma\"]") != std::string::npos,
+          explicit_index.json().find("\"unqualified\":[\"index_score_wmma\",\"prompt_packet\"]") != std::string::npos,
           "explicit unqualified index arithmetic is stamped in its receipt");
     env.clear();
     // TURBO q4_g64 head: pending (tier below) until a ladder row admits it; the explicit switch runs it in TURBO.
@@ -531,18 +536,23 @@ void native_switch_and_yarn() {
         unsigned writes = 0;
         pr::apply(o.product_profile, [&](const char*, const char*) { ++writes; return true; });
         // Fast also exports the provisional GDN chunk row (switch + provenance).
-        check(writes == 4U, "native CLI retains optional field while other profile rows export");
+        // With --allow-pending the pending prompt packet also exports (switch + provenance) as an unqualified row.
+        check(writes == (allow ? 6U : 4U), "native CLI retains optional field while other profile rows export");
+        const std::string unqualified = std::string(on ? "moe_route_bf16" : "") + (on && allow ? "," : "") +
+            (allow ? "prompt_packet" : "");
         const std::string expected = std::string("qualification in progress: qsa_budget,gdn_fp16_chunk") +
-            (on ? "; unqualified: moe_route_bf16" : "");
+            (unqualified.empty() ? "" : "; unqualified: " + unqualified);
         check(o.product_profile.qualification() == expected,
             "the native override retains its source and stamps explicitly enabled unqualified arithmetic");
-        check(o.product_profile.json().find(on ? "\"unqualified\":[\"moe_route_bf16\"]" : "\"unqualified\":[]") != std::string::npos,
+        check(o.product_profile.json().find(std::string("\"unqualified\":[") + (on ? "\"moe_route_bf16\"" : "") +
+                (on && allow ? "," : "") + (allow ? "\"prompt_packet\"" : "") + "]") != std::string::npos,
             "receipt lists the explicitly enabled unqualified row");
         // The 8K ledger qualifies the automatic bundle. The explicit row still uses the table's explicit-value rule.
         std::vector<std::string> in_regime{"decoder","model.gguf","1","--profile","fast","--prefill-moe-route-bf16",value};
         if (allow) in_regime.push_back("--allow-pending");
         check(parse(std::move(in_regime)).product_profile.qualification() ==
-                (on ? "unqualified: moe_route_bf16" : "qualified"),
+                (on ? (allow ? "unqualified: moe_route_bf16,prompt_packet" : "unqualified: moe_route_bf16") :
+                      (allow ? "unqualified: prompt_packet" : "qualified")),
             "only the explicit opt-in is unqualified inside the automatic bundle's band");
     }
     // In band the ledger qualifies the automatic prefill bundle; the served cohort union is the builtin (exact).
@@ -566,11 +576,13 @@ void native_switch_and_yarn() {
         check(dc::yarn_environment_refusal(execution, 2).empty(), "profile cannot introduce YaRN refusal");
         const bool fast = std::string_view(profile) == "fast";
         // YaRN admits BF16 route storage and the GDN chunk route (no rotary sites), so fast applies them there as on native.
-        const Env fast_env{{"STRIX_QPF2K_MOE_ROUTE_BF16", "1"}, {"STRIX_QPF2K_GDN_FP16_CHUNK", "1"}};
+        auto fast_env = Env{{"STRIX_QPF2K_MOE_ROUTE_BF16", "1"}, {"STRIX_QPF2K_GDN_FP16_CHUNK", "1"}};
+        if (allow) fast_env["STRIX_PREFILL_PROMPT_PACKET"] = "1";  // the pending (nonrotary) packet, unqualified
         check(fast ? execution == fast_env : execution == Env{{"STRIX_PREFILL_HC_OUTPUT_WMMA", "0"}}, "YaRN exports only admitted profile switches");
         check(!fast || exported.at("STRIX_QWEN_PROFILE_OWNED_moe_route_bf16") == "fast:provisional:1",
             "YaRN exports provisional provenance");
-        check(o.product_profile.qualification() == (fast ? "qualification in progress: moe_route_bf16,gdn_fp16_chunk" : "qualified"), "YaRN stamps the applied provisional row");
+        check(o.product_profile.qualification() == (fast ? std::string("qualification in progress: moe_route_bf16,gdn_fp16_chunk") +
+            (allow ? "; unqualified: prompt_packet" : "") : std::string("qualified")), "YaRN stamps the applied provisional row");
         if (!fast) continue;
         const auto* row = o.product_profile.find("moe_route_bf16");
         check(row && row->status == pr::Status::provisional && row->value == "1" && row->reason.empty(),
@@ -583,13 +595,15 @@ void native_switch_and_yarn() {
     pr::Inputs inputs{{}, lookup(env), false};
     env["STRIX_QWEN_PROFILE_ALLOW_PENDING"] = "1";
     auto r = pr::resolve(pr::Name::fast, inputs);
-    check(r.qualification() == "qualification in progress: qsa_budget,moe_route_bf16,gdn_fp16_chunk",
+    check(r.qualification() == "qualification in progress: qsa_budget,moe_route_bf16,gdn_fp16_chunk; unqualified: prompt_packet",
         "allow-pending alias preserves provisional status");
     pr::apply(r, [&](const char* key, const char* value) { env[key] = value; return true; });
     check(env.at("STRIX_QPF2K_GDN_FP16_CHUNK") == "1", "fast applies the GDN chunk row");
     // Drop the exported GDN chunk switch so the re-resolution below starts from the table again.
     env.erase("STRIX_QPF2K_GDN_FP16_CHUNK");
     env.erase("STRIX_QWEN_PROFILE_OWNED_gdn_fp16_chunk");
+    env.erase("STRIX_PREFILL_PROMPT_PACKET");
+    env.erase("STRIX_QWEN_PROFILE_OWNED_prompt_packet");
     check(env.at("STRIX_QPF2K_MOE_ROUTE_BF16") == "1", "MoE route BF16 environment exported");
     check(env.at("STRIX_QWEN_PROFILE_OWNED_moe_route_bf16") == "fast:provisional:1", "provisional provenance exported");
     env.erase("STRIX_QWEN_PROFILE_ALLOW_PENDING");

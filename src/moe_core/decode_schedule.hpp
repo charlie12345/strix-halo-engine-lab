@@ -13,6 +13,19 @@ namespace strix::moe_core {
     return rows >= 4U && rows <= capacity;
 }
 
+// The routed-expert body a decode cohort union of the float-down profile binds. The WMMA
+// window form when the backend admits it for these rows; otherwise the expert-grouped CSR
+// body that each chunk owner runs today, whose row tables hold at most csr_capacity rows
+// (one read of every touched expert per round instead of one per chunk). none: the union
+// is refused and every chunk owner runs its own rows.
+enum class DecodeCohortUnionBody : unsigned char { none, wmma_window, csr };
+[[nodiscard]] constexpr DecodeCohortUnionBody decode_cohort_float_union_body(
+    std::size_t rows, std::size_t csr_capacity, bool wmma_window, bool csr_enabled) {
+    if (!decode_cohort_union_rows(rows, csr_capacity)) return DecodeCohortUnionBody::none;
+    if (wmma_window) return DecodeCohortUnionBody::wmma_window;
+    return csr_enabled ? DecodeCohortUnionBody::csr : DecodeCohortUnionBody::none;
+}
+
 inline constexpr unsigned kDecodeDownVectorHalves = 8U;
 
 #if defined(__HIPCC__)

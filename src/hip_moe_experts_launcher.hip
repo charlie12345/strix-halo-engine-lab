@@ -3111,7 +3111,7 @@ KnownMoeRowsPrepared prepare_known_moe_rows(std::span<const ExecutionDispatchCon
     // Other row counts are cohort unions across several windows.
     if (rows.size() != 2U && rows.size() != 4U && rows.size() != 8U &&
         !(moe_core::decode_cohort_union_rows(rows.size(), kKnownMoeWideRows) && known_window_cohort_active() &&
-          (config.a8_down_q51 || config.a8_down_q80 || moe_experts_known_window_wmma_q51_cohort(config, rows.size()))))
+          (config.a8_down_q51 || config.a8_down_q80 || moe_experts_known_window_q51_cohort(config, rows.size()))))
         throw std::invalid_argument("known-window routed rows require R2/R4/R8 or an A8 cohort union (4..128 rows)");
     const auto layout = q51_known_rows::scratch_layout(static_cast<std::uint32_t>(rows.size()),
         config.expert_count, config.top_k);
@@ -4506,6 +4506,20 @@ bool moe_experts_known_window_wmma_q51_cohort(const HipMoeExpertsLauncherConfig&
         !config.a8_down_q51 && !config.a8_down_q80 && rows<=moe_q4k_a8::known_rows::max_union_rows &&
         rows%2U==0U && moe_q4k_a8::wmma_window_shape(config.hidden_size,config.intermediate_size,
             static_cast<unsigned>(rows)) && moe_q4k_a8::wmma_window_enabled();
+#else
+    (void)config; (void)rows;
+    return false;
+#endif
+}
+bool moe_experts_known_window_q51_cohort(const HipMoeExpertsLauncherConfig& config, std::size_t rows) {
+#ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
+    // Off switch: STRIX_MOE_COHORT_UNION_CSR=0 restores per-chunk routed experts unless the WMMA form is on.
+    static const bool csr = strix::envcfg::flag("STRIX_MOE_COHORT_UNION_CSR", true, strix::EnvFlagMatch::exact);
+    const bool profile = config.q4k_a8g32_gate_up && config.grouped_exact_q51_down && config.q51_slot_parallel_down &&
+        config.deferred_moe_status && config.activation==HipActivationStorage::bf16 &&
+        !config.a8_down_q51 && !config.a8_down_q80;
+    return profile && moe_core::decode_cohort_float_union_body(rows, moe_q4k_a8::known_rows::max_union_rows,
+        moe_experts_known_window_wmma_q51_cohort(config, rows), csr) != moe_core::DecodeCohortUnionBody::none;
 #else
     (void)config; (void)rows;
     return false;

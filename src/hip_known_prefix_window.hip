@@ -2407,7 +2407,7 @@ struct HipKnownPrefixWindow::Impl {
         if (!moe_core::decode_cohort_union_rows(total, row_limit) ||
             (!exact && total <= 8U && chunks <= 1U)) return {};
         if (!exact && !lead.a8_down_q51 && !lead.a8_down_q80 &&
-            !moe_experts_known_window_wmma_q51_cohort(lead, total)) return {};
+            !moe_experts_known_window_q51_cohort(lead, total)) return {};
         return serve::plan_cohort_row_order(std::span(windows).first(members.size()));
     }
     // Only these segment launches are identical for wide and shared cohorts. The

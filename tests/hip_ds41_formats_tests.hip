@@ -798,7 +798,9 @@ struct DeviceBuiltRoutes {
 void test_device_routes() {
     using namespace strix::ds41;
     std::size_t bad = 0, cases = 0;
-    for (const std::uint32_t rows : {1U, 2U, 3U, 6U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U})
+    // Above build_routes_base_rows rows (a wide step: up to 64 rows x top-6 = 384 assignments) only the compact split
+    // builder builds the routes; without it the call must refuse, never build something else.
+    for (const std::uint32_t rows : {1U, 2U, 3U, 6U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U, 17U, 24U, 32U, 40U, 56U, 64U})
         for (const std::uint32_t common : {0U, 3U, 6U})
             for (const std::uint32_t half : {0U, 1U, 2U}) {
                 const auto c = window_case(rows, 6U, 384U, 512U, common, 500U + rows * 7U + common);
@@ -808,6 +810,17 @@ void test_device_routes() {
                 Device<std::uint32_t> ids(c.ids.size());
                 ids.upload(c.ids.data(), c.ids.size());
                 DeviceBuiltRoutes routes(rows, 6U);
+                if (rows > build_routes_base_rows && !build_routes_wide_available(6U, half == 2U ? 384U : end - first)) {
+                    bool refused = false;
+                    try {
+                        routes.build(ids.data, rows, 6U, 192U, half == 2U ? 0U : first, half == 2U ? 384U : end, nullptr);
+                    } catch (const std::invalid_argument&) {
+                        refused = true;
+                    }
+                    bad += refused ? 0U : 1U;
+                    ++cases;
+                    continue;
+                }
                 routes.build(ids.data, rows, 6U, 192U, half == 2U ? 0U : first, half == 2U ? 384U : end, nullptr);
                 check(hipDeviceSynchronize(), "build routes");
                 const auto counts = routes.counts.download();

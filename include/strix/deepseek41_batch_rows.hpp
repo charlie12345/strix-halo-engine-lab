@@ -9,17 +9,21 @@
 //                   and rollback are laid out for it. Never changes with the step width.
 //   qualified_rows  the widest step with a device qualification (STRIX_DS41_BATCH_ROWS16=1).
 //   physical_rows   the widest step the forward, the rank packets and the control frame carry. A step above
-//                   qualified_rows is explicit (STRIX_DS41_BATCH_ROWS) and admitted against the residency budget.
+//                   qualified_rows is explicit (STRIX_DS41_BATCH_ROWS), greedy only, and admitted against the
+//                   rank's residency budget.
 //
 // A step of R rows is one pass over the weights and one exchange per join for every row. Inside it, the kernel sites
-// with a row cap (the Q8_0 x A8 products, the F8 rows, the router) launch in parts of at most their cap, each part the
-// kernel a narrower step uses for those rows; every other site takes R on its launch grid. So a row's arithmetic is
-// that of a step holding only its part, which is the arithmetic of the request alone (the verify-window contract).
+// with a row cap (the Q8_0 x A8 and native FP8 x A8 products, the F16 and F8 rows, the router) launch in parts of at
+// most their cap, each part the launch a narrower step makes for those rows; every other site takes R on its launch
+// grid. So a row's arithmetic is that of a step holding only its part, which is the arithmetic of the request alone
+// (the verify-window contract). The route builder is one launch of the compact split builder, the only builder that
+// takes more than qualified_rows rows: the forward checks for it at load.
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -31,7 +35,8 @@ namespace strix::deepseek41::batch_rows {
 inline constexpr std::uint32_t segment_rows = 8;
 inline constexpr std::uint32_t qualified_rows = 16;
 inline constexpr std::uint32_t physical_rows = 64;
-// Rows of one launch of a capped kernel site (hip_ds41_layer.hpp enqueue_q8_0_a8 / enqueue_f16_rows, the router).
+// Rows of one launch of a capped kernel site (ds41::site_part_rows of hip_ds41_layer.hpp: enqueue_q8_0_a8,
+// enqueue_f16_step_rows) and of the router (ds41::product_max_rows); the forward's translation unit asserts both.
 inline constexpr std::uint32_t site_part_rows = 16;
 inline constexpr std::uint32_t router_part_rows = 8;
 // Sampled rows of one step: their indices travel in a 32-bit mask of the control frame and their logits in one
@@ -44,10 +49,12 @@ static_assert(segment_rows <= qualified_rows && qualified_rows <= physical_rows 
 
 // STRIX_DS41_BATCH_ROWS=N (a multiple of segment_rows in [segment_rows, physical_rows]) names the limit; without it
 // STRIX_DS41_BATCH_ROWS16=1 is qualified_rows, =0 segment_rows, and anything else the model's default. Both ranks
-// resolve the same value (the serve hello carries it).
+// resolve the same value (the serve hello carries it). Any other STRIX_DS41_BATCH_ROWS text is refused
+// (std::invalid_argument), never replaced by another limit: an arm of a comparison must not run at a width it did not
+// name.
 struct RowLimit {
     std::uint32_t rows = segment_rows;
-    const char* source = "default";  // "rows" | "rows16" | "default" | "rows-invalid" (an unusable value was ignored)
+    const char* source = "default";  // "rows" | "rows16" | "default"
     [[nodiscard]] constexpr bool wide() const noexcept { return rows > qualified_rows; }
 };
 
@@ -61,15 +68,14 @@ struct RowLimit {
     return n >= segment_rows && n <= physical_rows && n % segment_rows == 0U ? n : 0U;
 }
 
-[[nodiscard]] constexpr RowLimit resolve_row_limit(const char* rows, const char* rows16, std::uint32_t default_rows) noexcept {
-    const char* source = "default";
+[[nodiscard]] constexpr RowLimit resolve_row_limit(const char* rows, const char* rows16, std::uint32_t default_rows) {
     if (rows != nullptr && rows[0] != '\0') {
         if (const auto n = parse_rows(rows); n != 0U) return {n, "rows"};
-        source = "rows-invalid";
+        throw std::invalid_argument("STRIX_DS41_BATCH_ROWS must be a multiple of 8 from 8 to 64");
     }
     if (rows16 != nullptr && (rows16[0] == '0' || rows16[0] == '1') && rows16[1] == '\0')
-        return {rows16[0] == '0' ? segment_rows : qualified_rows, source[0] == 'd' ? "rows16" : source};
-    return {default_rows, source};
+        return {rows16[0] == '0' ? segment_rows : qualified_rows, "rows16"};
+    return {default_rows, "default"};
 }
 
 // ---- a cohort's rows in steps ----
@@ -133,6 +139,13 @@ struct RowParts {
     return out;
 }
 
+// A forward that reserves the sampled head (BatchForwardOptions::sampling) keeps its step limit at qualified_rows: a
+// wider step has no mask bit for its rows past sampled_mask_rows and one exchange of sampled_rows_per_step rows of
+// logits, and the step planners do not place sampled rows. The forward refuses the combination at load, so a wide step
+// carries greedy rows only and no cohort fails inside a step.
+[[nodiscard]] constexpr bool sampling_admitted(std::uint32_t row_limit, bool sampling) noexcept {
+    return !sampling || row_limit <= qualified_rows;
+}
 // The sampled rows of a step the forward takes: every index below the wire mask, at most sampled_rows_per_step of them.
 [[nodiscard]] constexpr bool sampled_rows_admitted(std::uint64_t sampled_mask, std::uint32_t rows) noexcept {
     if (rows > physical_rows) return false;
@@ -152,8 +165,8 @@ struct RowParts {
 
 // ---- residency ----
 
-// What one rank holds resident, by owner. The forward fills its own entries from BatchForward::footprint; a
-// deployment adds the owners beside it (drafter, channels) before admitting a wide step.
+// What one rank holds resident, by owner: the forward's own entries (BatchForward::footprint's terms), the device
+// bytes already held when the forward loads, and the owners its caller declares it still allocates afterwards.
 struct Residency {
     struct Entry {
         std::string owner;
@@ -167,53 +180,72 @@ struct Residency {
         return sum;
     }
 };
+
+// The budget a wide step is admitted against. No memory size is compiled in: it is the device's total bytes as the
+// device reports them at load ("device"), or the deployment's explicit figure STRIX_DS41_RANK_BUDGET_MIB ("override";
+// 0 there = no budget, "none").
+struct RankBudget {
+    std::uint64_t bytes = 0;  // 0: no budget, nothing is admitted against it
+    const char* source = "none";
+};
+inline constexpr std::uint64_t max_budget_mib = std::uint64_t{1} << 30U;
+// STRIX_DS41_RANK_BUDGET_MIB: whole MiB in decimal, at most max_budget_mib. Unset or empty: nullopt. Any other text is
+// refused (std::invalid_argument), never replaced by another budget.
+[[nodiscard]] inline std::optional<std::uint64_t> parse_budget_mib(const char* text) {
+    if (text == nullptr || text[0] == '\0') return std::nullopt;
+    std::uint64_t mib = 0;
+    for (const char* p = text; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') throw std::invalid_argument("STRIX_DS41_RANK_BUDGET_MIB must be a whole number of MiB (0 = no budget)");
+        mib = mib * 10U + static_cast<std::uint64_t>(*p - '0');
+        if (mib > max_budget_mib) throw std::invalid_argument("STRIX_DS41_RANK_BUDGET_MIB is above 2^30 MiB");
+    }
+    return mib;
+}
+[[nodiscard]] inline RankBudget resolve_budget(const char* override_mib, std::uint64_t device_total_bytes) {
+    if (const auto mib = parse_budget_mib(override_mib)) return *mib == 0U ? RankBudget{0U, "none"} : RankBudget{*mib << 20U, "override"};
+    return device_total_bytes == 0U ? RankBudget{0U, "none"} : RankBudget{device_total_bytes, "device"};
+}
+
 struct BudgetVerdict {
     bool fits = false;
-    std::uint64_t total = 0, budget = 0;
-    [[nodiscard]] std::uint64_t headroom() const noexcept { return fits ? budget - total : 0U; }
-    [[nodiscard]] std::uint64_t excess() const noexcept { return fits ? 0U : total - budget; }
+    std::uint64_t total = 0;
+    RankBudget budget;
+    [[nodiscard]] std::uint64_t headroom() const noexcept { return fits && budget.bytes != 0U ? budget.bytes - total : 0U; }
+    [[nodiscard]] std::uint64_t excess() const noexcept { return fits ? 0U : total - budget.bytes; }
 };
-// budget_bytes == 0: no budget declared, nothing is admitted against it (fits).
-[[nodiscard]] inline BudgetVerdict check_budget(const Residency& residency, std::uint64_t budget_bytes) noexcept {
+[[nodiscard]] inline BudgetVerdict check_budget(const Residency& residency, const RankBudget& budget) noexcept {
     const auto total = residency.total();
-    return {budget_bytes == 0U || total <= budget_bytes, total, budget_bytes};
+    return {budget.bytes == 0U || total <= budget.bytes, total, budget};
 }
+// One line: the total against the budget and its source, then every owner. The ledger says itself what it covers.
 [[nodiscard]] inline std::string describe(const Residency& residency, const BudgetVerdict& verdict) {
     const auto mib = [](std::uint64_t bytes) { return std::to_string((bytes + (std::uint64_t{1} << 19U)) >> 20U) + " MiB"; };
-    std::string out = "resident " + mib(verdict.total) + (verdict.budget != 0U ? " of budget " + mib(verdict.budget) : std::string(" (no budget)")) + ":";
+    std::string out = "resident " + mib(verdict.total) +
+                      (verdict.budget.bytes != 0U ? " of budget " + mib(verdict.budget.bytes) + " (" + verdict.budget.source + ")" : std::string(" (no budget)")) + ":";
     for (const auto& e : residency.entries) out += " " + e.owner + " " + mib(e.bytes) + ";";
     return out;
 }
 
-// The forward's own entries for a step limit of `rows`: `workspace_at(rows)` is the step arena at that limit (it is
-// the only owner that grows with the step width).
+// The forward's own entries at a step limit of `rows` (workspace and trellis are sized for that limit).
 struct ForwardBytes {
-    std::uint64_t weights = 0, trellis = 0, state_per_slot = 0, pool = 0;
+    std::uint64_t weights = 0, trellis = 0, state_per_slot = 0, pool = 0, workspace = 0;
     std::uint32_t slots = 0;
 };
-template <class WorkspaceAt>
-[[nodiscard]] Residency forward_residency(const ForwardBytes& f, std::uint32_t rows, WorkspaceAt&& workspace_at) {
+// The rank's ledger when the forward loads: its own entries, `held_at_load` (the device's total minus free bytes at
+// that moment: every owner already on the device, of this process or another), and `pending` (the owners the caller
+// allocates on this rank after the forward, by name). Without pending owners the ledger says so: it then covers the
+// forward and what is already held, not the rank's final residency.
+[[nodiscard]] inline Residency rank_residency(const ForwardBytes& f, std::uint32_t rows, std::uint64_t held_at_load, const Residency& pending) {
     Residency r;
     r.add("weights", f.weights);
     r.add("trellis", f.trellis);
     r.add("slot-state", f.state_per_slot * f.slots);
     r.add("kv-pool", f.pool);
-    r.add("step-arena-" + std::to_string(rows) + "r", workspace_at(rows));
+    r.add("step-arena-" + std::to_string(rows) + "r", f.workspace);
+    r.add("held-at-load", held_at_load);
+    if (pending.entries.empty()) r.add("pending-owners-not-declared", 0U);
+    for (const auto& e : pending.entries) r.add("pending:" + e.owner, e.bytes);
     return r;
-}
-// The widest step limit <= requested (stepping down by segment_rows, never below qualified_rows) whose residency
-// fits the budget with `beside` (the other owners of the rank) added; 0 when not even qualified_rows fits. A
-// requested limit <= qualified_rows is returned as is: the budget governs only the wide step.
-template <class WorkspaceAt>
-[[nodiscard]] std::uint32_t admitted_rows(std::uint32_t requested, const ForwardBytes& f, std::uint64_t beside, std::uint64_t budget_bytes,
-                                          WorkspaceAt&& workspace_at) {
-    if (requested <= qualified_rows) return requested;
-    for (std::uint32_t rows = std::min(requested, physical_rows); rows >= qualified_rows; rows -= segment_rows) {
-        auto residency = forward_residency(f, rows, workspace_at);
-        residency.add("beside", beside);
-        if (check_budget(residency, budget_bytes).fits) return rows;
-    }
-    return 0U;
 }
 
 }  // namespace strix::deepseek41::batch_rows

@@ -456,6 +456,19 @@ std::uint64_t dspark_footprint_bytes(const strix::ds41::dspark::Weights& w, cons
     }
     return f.total() + staging;
 }
+// What this rank allocates on the device after the forward loads, by owner: the residency a step limit above the
+// qualified one is admitted against (BatchForward's constructor adds its own bytes and the device bytes already held).
+// The drafter on a drafting rank (its file is read here for the sizes only) and the row scratch of a device prefill of
+// a declared size; --prefill-rows auto sizes itself from the memory then free, so it is not an owner here, and the
+// prefill's own weights are known only once it loads.
+strix::deepseek41::batch_rows::Residency pending_residency(const Args& a, std::uint32_t rank) {
+    strix::deepseek41::batch_rows::Residency pending;
+    if (!a.dspark.empty() && (rank == 0U || a.dspark_ranks == 2U))
+        pending.add("drafter", dspark_footprint_bytes(strix::ds41::dspark::load_weights(a.model, a.dspark)->weights, a));
+    if (a.device_prefill && !a.prefill_rows_auto)
+        pending.add("device-prefill-scratch", strix::deepseek41::sched::prefill_piece_bytes(a.prefill_rows, a.context));
+    return pending;
+}
 // The same drop once the host copy of the drafter's weights is freed (just before READY): what the drafter keeps.
 void log_dspark_resident(std::uint32_t rank, std::uint64_t free_before, std::uint64_t free_now) {
     const auto fell = free_before > free_now ? free_before - free_now : std::uint64_t{0};
@@ -5008,7 +5021,9 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
     Watchdog dog(rank, a.peer_timeout);
     dog.pause(true);  // loading the weights is not a round
     if (a.transport != "emulate") strix::core::q8_lane_residency_budget().defer_until_capacity();
-    BatchForward fwd(a.model, forward_options(a, &comm, rank));
+    auto fwd_options = forward_options(a, &comm, rank);
+    if (BatchForward::resolved_row_limit().wide()) fwd_options.resident_pending = pending_residency(a, rank);
+    BatchForward fwd(a.model, fwd_options);
     std::fprintf(stderr, "rank %u: weights %.2f GiB loaded in %.1f s, %u slots of %u positions (%.1f MiB state each), workspace %.1f MiB\n", rank,
                  static_cast<double>(fwd.weight_bytes()) / 1073741824.0, fwd.load_seconds(), a.slots, a.context,
                  static_cast<double>(fwd.state_bytes_per_slot()) / 1048576.0, static_cast<double>(fwd.workspace_bytes()) / 1048576.0);

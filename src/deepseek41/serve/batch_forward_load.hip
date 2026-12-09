@@ -225,18 +225,18 @@ TrellisBytes trellis_bytes_for(const TargetModel& model, const Plan& plan, const
     return out;
 }
 
-// The footprint's terms as the residency ledger of this rank at the configured step limit.
-batch_rows::Residency residency(const TargetModel& model, const Plan& plan, const BatchForwardOptions& options) {
+// This rank's residency ledger at the configured step limit: the footprint's terms (the step arena and the trellis
+// head rows are sized for that limit), the device bytes already held when the forward loads, and the owners the caller
+// declares it allocates afterwards.
+batch_rows::Residency residency(const TargetModel& model, const Plan& plan, const BatchForwardOptions& options, std::uint64_t held_at_load) {
     batch_rows::ForwardBytes f;
     f.weights = resident_weight_bytes(model, plan, options);
     f.trellis = trellis_bytes_for(model, plan, options).total();
     f.state_per_slot = slot_state_bytes(options);
     f.pool = pool_bytes_for(options);
+    f.workspace = workspace_bytes_for(model, options);
     f.slots = options.slots;
-    auto ledger = batch_rows::forward_residency(f, BatchForward::configured_row_limit(),
-                                                [&](std::uint32_t) { return workspace_bytes_for(model, options); });
-    if (options.resident_beside != 0U) ledger.add("beside", options.resident_beside);
-    return ledger;
+    return batch_rows::rank_residency(f, BatchForward::configured_row_limit(), held_at_load, options.resident_pending);
 }
 
 }  // namespace
@@ -259,14 +259,33 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
     if (options.gather_logits && options.world != 2U) throw std::invalid_argument("deepseek41 batch forward: gather_logits is a world-2 option");
     m.model = validate_target(read_file(gguf));
     m.plan = build_decode_plan(m.model, 0, options.layers);
-    // A step limit above the qualified one is admitted against the rank's residency budget before anything is
-    // allocated (strix/deepseek41_batch_rows.hpp): the forward's own bytes, by owner, plus what the caller holds beside it.
+    // An unusable STRIX_DS41_RANK_BUDGET_MIB is refused at load, whatever the step limit (STRIX_DS41_BATCH_ROWS was
+    // refused when the limit was resolved).
+    (void)batch_rows::parse_budget_mib(::strix::levers::raw("STRIX_DS41_RANK_BUDGET_MIB"));
+    // A step limit above the qualified one is admitted before anything is allocated (strix/deepseek41_batch_rows.hpp):
+    // greedy rows only, a route builder that takes the step's rows, and the rank's residency inside its budget.
     if (m.row_capacity > qualified_max_rows) {
-        const auto ledger = residency(m.model, m.plan, options);
-        const auto verdict = batch_rows::check_budget(ledger, rank_budget_bytes());
+        const std::string wide = "deepseek41 batch forward: a step limit of " + std::to_string(m.row_capacity) + " rows ";
+        if (!batch_rows::sampling_admitted(m.row_capacity, options.sampling))
+            throw std::invalid_argument(wide + "carries greedy rows only (sampled rows travel in a 32-bit row mask and one 16-row exchange); "
+                                               "load without sampling or keep STRIX_DS41_BATCH_ROWS at 16 or below");
+        {
+            const auto& cfg = m.model.config;
+            const auto resident = plan::uniform_rank_range(cfg.n_routed_experts, options.world, options.rank);
+            const bool every_expert = ds41::expert_tp::decode_enabled(options.world, cfg.moe_intermediate_size, false);
+            const auto range = every_expert ? static_cast<std::uint32_t>(cfg.n_routed_experts) : static_cast<std::uint32_t>(resident.end - resident.begin);
+            if (!ds41::build_routes_wide_available(static_cast<std::uint32_t>(cfg.num_experts_per_tok), range))
+                throw std::invalid_argument(wide + "needs the compact split route builder (more than 16 rows in one launch): it is switched off "
+                                                   "(STRIX_DS41_ROUTES_FAST / STRIX_MOE_BATCH_DECODE) or does not take this rank's " +
+                                            std::to_string(range) + " experts at top-" + std::to_string(cfg.num_experts_per_tok));
+        }
+        std::size_t free_bytes = 0, total_bytes = 0;
+        check(hipMemGetInfo(&free_bytes, &total_bytes), "memory info");
+        const std::uint64_t held = total_bytes > free_bytes ? std::uint64_t{total_bytes} - free_bytes : 0U;
+        const auto ledger = residency(m.model, m.plan, options, held);
+        const auto verdict = batch_rows::check_budget(ledger, rank_budget(total_bytes));
         if (!verdict.fits)
-            throw std::runtime_error("deepseek41 batch forward: a step limit of " + std::to_string(m.row_capacity) +
-                                     " rows exceeds the rank residency budget (" + batch_rows::describe(ledger, verdict) +
+            throw std::runtime_error(wide + "exceeds the rank residency budget (" + batch_rows::describe(ledger, verdict) +
                                      "); lower STRIX_DS41_BATCH_ROWS");
         std::fprintf(stderr, "deepseek41 batch forward rows=%u source=%s %s\n", m.row_capacity, resolved_row_limit().source,
                      batch_rows::describe(ledger, verdict).c_str());

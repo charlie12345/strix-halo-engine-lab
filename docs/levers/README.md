@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1985. Undocumented: 954. Unreferenced candidates: 203.
+Switches: 1985. Undocumented: 953. Unreferenced candidates: 203.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -607,7 +607,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_ROUTER_BF16` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_ROUTER_FAST` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_ROUTER_ROWS` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_DS41_ROUTES_FAST` | flag | on | unclassified | `docs/optimizations.json` |
+| `STRIX_DS41_ROUTES_FAST` | flag | on | unclassified | `docs/models/deepseek-v4.1/batch-rows16.md` |
 | `STRIX_DS41_RTX_BASELINE` | text | site | unclassified | `docs/methodology.es.md` |
 | `STRIX_DS41_SELECT_V1` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_SERVE_PREFILL_LOG` | text | site | diagnostic | `docs/engine/serving/ds41-prefix-cache-qualification.md` |
@@ -1404,7 +1404,7 @@ Removal candidates, not proven dead.
 | `STRIX_MODEL_PREFAULT` | text | site | profile | `docs/optimizations.json` |
 | `STRIX_MODEL_REGISTER_CHUNK_BYTES` | text | site | unclassified | `docs/optimizations.md` |
 | `STRIX_MODEL_REGISTER_MLOCK` | text | site | unclassified | `docs/models/qwen3.8/README.es.md` |
-| `STRIX_MOE_BATCH_DECODE` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_MOE_BATCH_DECODE` | flag | on | unclassified | `docs/models/deepseek-v4.1/batch-rows16.md` |
 | `STRIX_MOE_COHORT_GROUPED` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_MOE_COHORT_UNION_CSR` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_MOE_CUDA_NARROW` | choice | site | unclassified | `docs/models/inkling2-mini/README.md` |

@@ -2082,10 +2082,6 @@ void enqueue_product(WeightFormat format, const ProductView& view, void* stream)
     routes_product(format, routes, 0, view.rows, view.expert_count, view.rows, view.expert_count, static_cast<hipStream_t>(stream));
     check(hipGetLastError(), "product launch");
 }
-// The most rows one route entry (one expert of a step) holds: the product kernels take an entry in parts of their row
-// class (the same per-row arithmetic at every count), so the bound is the step's physical row count.
-inline constexpr unsigned route_entry_max_rows = 64U;
-
 void enqueue_routes_product(WeightFormat format, const RoutesProductView& view, void* stream) {
 #if !defined(STRIX_DS41_FORMATS_VARIANT)
     if (mall_q2_nt_selected(format)) return mall_q2_nt::enqueue_routes_product(format, view, stream);
@@ -2287,16 +2283,22 @@ void enqueue_assemble_a8_halves(const std::int8_t* first_codes, const float* fir
     check(hipGetLastError(), "A8 halves launch");
 }
 
+bool build_routes_wide_available(std::uint32_t top_k, std::uint32_t expert_range) {
+    return routes_fast_enabled() && grouped::selected() && expert_range != 0U && expert_range <= 512U && top_k != 0U && top_k <= 16U;
+}
+
 void enqueue_build_routes(const BuildRoutesView& view, void* stream) {
     if (!view.ids || !view.experts || !view.begins || !view.rows_out || !view.slots || !view.order || !view.low_counts ||
         !view.counts || view.rows == 0U || view.top_k == 0U || view.rows > route_entry_max_rows || view.first >= view.end ||
         view.base > view.first)
         throw std::invalid_argument("ds41 build routes view is inconsistent");
-    // More than 16 rows: only the compact split builder (any assignment count, the same CSR and order); the other
-    // builders keep their bound.
+    // More than build_routes_base_rows rows: only the compact split builder (any assignment count, the same CSR and
+    // order); the other builders keep their bound.
     const bool compact = routes_fast_enabled() && view.rows > 1U && view.end - view.first <= 512U && grouped::selected();
-    if (view.rows > 16U ? !compact || view.top_k > 16U : view.top_k > 128U / view.rows)
-        throw std::invalid_argument("ds41 build routes view is inconsistent");
+    if (view.rows > build_routes_base_rows ? !build_routes_wide_available(view.top_k, view.end - view.first) : view.top_k > 128U / view.rows)
+        throw std::invalid_argument(view.rows > build_routes_base_rows
+                                        ? "ds41 build routes: more than 16 rows need the compact split builder (build_routes_wide_available)"
+                                        : "ds41 build routes view is inconsistent");
     if (routes_fast_enabled()) {
         const unsigned range = view.end - view.first;
         if (compact) {

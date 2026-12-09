@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -49,20 +50,22 @@ void test_row_limit() {
     // The explicit limit: multiples of the segment up to the physical rows, and it wins.
     for (std::uint32_t n = 1; n <= 99U; ++n) {
         const auto text = std::to_string(n);
-        const auto limit = rows::resolve_row_limit(text.c_str(), "1", 8U);
         const bool valid = n % rows::segment_rows == 0U && n <= rows::physical_rows;
-        EXPECT(limit.rows == (valid ? n : rows::qualified_rows));
-        EXPECT(same(limit.source, valid ? "rows" : "rows-invalid"));
-        EXPECT(limit.wide() == (valid && n > rows::qualified_rows));
         EXPECT(rows::parse_rows(text) == (valid ? n : 0U));
+        if (!valid) {  // refused, never another limit (not the incumbent switch's, not the default)
+            EXPECT(throws([&] { (void)rows::resolve_row_limit(text.c_str(), "1", 8U); }));
+            EXPECT(throws([&] { (void)rows::resolve_row_limit(text.c_str(), nullptr, 16U); }));
+            continue;
+        }
+        const auto limit = rows::resolve_row_limit(text.c_str(), "1", 8U);
+        EXPECT(limit.rows == n);
+        EXPECT(same(limit.source, "rows"));
+        EXPECT(limit.wide() == (n > rows::qualified_rows));
     }
     EXPECT(rows::resolve_row_limit("64", "0", 8U).rows == 64U);
-    // An unusable value never widens: the default stays, and the source says why.
-    for (const char* bad : {"0", "7", "65", "72", "128", "-8", "8x", " 8", "1e2", "064"}) {
-        const auto limit = rows::resolve_row_limit(bad, nullptr, 8U);
-        EXPECT(limit.rows == 8U);
-        EXPECT(same(limit.source, "rows-invalid"));
-    }
+    // An unusable value is an error at the read site: an arm of a comparison never runs at a width it did not name.
+    for (const char* bad : {"0", "7", "20", "65", "72", "128", "-8", "8x", " 8", "1e2", "064", "sixteen"})
+        EXPECT(throws([&] { (void)rows::resolve_row_limit(bad, nullptr, 8U); }));
     static_assert(rows::resolve_row_limit("32", nullptr, 8U).rows == 32U);
     static_assert(rows::resolve_row_limit(nullptr, nullptr, 8U).rows == 8U);
 }
@@ -199,6 +202,14 @@ void test_sampled_rows() {
     EXPECT(!rows::sampled_rows_admitted(std::uint64_t{1} << 40U, 40U));
     EXPECT(!rows::sampled_rows_admitted(1U, 65U));
     EXPECT(rows::sampled_rows_admitted(0U, 64U));
+    // A forward with the sampled head keeps its limit at the qualified rows; a greedy one takes every limit.
+    for (std::uint32_t limit = rows::segment_rows; limit <= rows::physical_rows; limit += rows::segment_rows) {
+        EXPECT(rows::sampling_admitted(limit, false));
+        EXPECT(rows::sampling_admitted(limit, true) == (limit <= rows::qualified_rows));
+        // what that buys: every step such a forward plans has an admitted mask, whichever rows are sampled
+        if (rows::sampling_admitted(limit, true)) EXPECT(rows::sampled_rows_admitted(rows::wire_all_rows(limit), limit));
+    }
+    static_assert(rows::sampling_admitted(16U, true) && !rows::sampling_admitted(24U, true) && rows::sampling_admitted(64U, false));
 }
 
 constexpr std::uint64_t mib = std::uint64_t{1} << 20U;
@@ -211,71 +222,97 @@ void test_residency() {
     r.add("slot-state", 3U * gib);
     r.add("step-arena", 2U * gib);
     EXPECT(r.total() == 65U * gib);
-    // Inside, at and over a budget; no budget declared admits.
-    auto v = rows::check_budget(r, 74U * gib);
-    EXPECT(v.fits && v.headroom() == 9U * gib && v.excess() == 0U && v.total == 65U * gib && v.budget == 74U * gib);
-    v = rows::check_budget(r, 65U * gib);
+    // Inside, at and over a budget; no budget admits.
+    auto v = rows::check_budget(r, rows::RankBudget{74U * gib, "device"});
+    EXPECT(v.fits && v.headroom() == 9U * gib && v.excess() == 0U && v.total == 65U * gib && v.budget.bytes == 74U * gib);
+    v = rows::check_budget(r, rows::RankBudget{65U * gib, "device"});
     EXPECT(v.fits && v.headroom() == 0U);
-    v = rows::check_budget(r, 65U * gib - 1U);
+    v = rows::check_budget(r, rows::RankBudget{65U * gib - 1U, "override"});
     EXPECT(!v.fits && v.excess() == 1U && v.headroom() == 0U);
-    EXPECT(rows::check_budget(r, 0U).fits);
+    v = rows::check_budget(r, rows::RankBudget{});
+    EXPECT(v.fits && v.headroom() == 0U && v.excess() == 0U);
     // The ledger saturates: an absurd owner can never wrap under a budget.
     r.add("absurd", UINT64_MAX - gib);
     EXPECT(r.total() == UINT64_MAX);
-    EXPECT(!rows::check_budget(r, 74U * gib).fits);
-    // The refusal names every owner and both figures.
+    EXPECT(!rows::check_budget(r, rows::RankBudget{74U * gib, "device"}).fits);
+    // The refusal names every owner, both figures and where the budget came from.
     rows::Residency small;
     small.add("weights", 10U * mib);
-    small.add("beside", 5U * mib);
-    const auto text = rows::describe(small, rows::check_budget(small, 12U * mib));
-    EXPECT(text.find("resident 15 MiB") != std::string::npos && text.find("budget 12 MiB") != std::string::npos);
-    EXPECT(text.find("weights 10 MiB") != std::string::npos && text.find("beside 5 MiB") != std::string::npos);
-    EXPECT(rows::describe(small, rows::check_budget(small, 0U)).find("no budget") != std::string::npos);
+    small.add("held-at-load", 5U * mib);
+    const auto text = rows::describe(small, rows::check_budget(small, rows::RankBudget{12U * mib, "override"}));
+    EXPECT(text.find("resident 15 MiB") != std::string::npos && text.find("budget 12 MiB (override)") != std::string::npos);
+    EXPECT(text.find("weights 10 MiB") != std::string::npos && text.find("held-at-load 5 MiB") != std::string::npos);
+    EXPECT(rows::describe(small, rows::check_budget(small, rows::RankBudget{12U * mib, "device"})).find("(device)") != std::string::npos);
+    EXPECT(rows::describe(small, rows::check_budget(small, rows::RankBudget{})).find("no budget") != std::string::npos);
 }
 
-void test_forward_admission() {
-    // A forward whose step arena grows by a fixed number of bytes per row: only that owner moves with the limit.
+// The budget is never a compiled figure: the device's own total, or the deployment's explicit one.
+void test_budget() {
+    EXPECT(!rows::parse_budget_mib(nullptr).has_value());
+    EXPECT(!rows::parse_budget_mib("").has_value());
+    EXPECT(rows::parse_budget_mib("0") == std::optional<std::uint64_t>{0U});
+    EXPECT(rows::parse_budget_mib("75776") == std::optional<std::uint64_t>{75776U});
+    EXPECT(rows::parse_budget_mib("1073741824") == std::optional<std::uint64_t>{rows::max_budget_mib});
+    for (const char* bad : {"74G", "-1", " 8", "8 ", "1e3", "0x10", "1073741825", "99999999999999999999999", "auto"})
+        EXPECT(throws([&] { (void)rows::parse_budget_mib(bad); }));
+    // Unset: what the device reports, whatever it is (two devices, two budgets; nothing in between).
+    for (const std::uint64_t total : {24U * gib, 96U * gib, 128U * gib}) {
+        const auto b = rows::resolve_budget(nullptr, total);
+        EXPECT(b.bytes == total && same(b.source, "device"));
+        EXPECT(rows::resolve_budget("", total).bytes == total);
+    }
+    // A device that reports nothing gives no budget, and says so.
+    EXPECT(rows::resolve_budget(nullptr, 0U).bytes == 0U && same(rows::resolve_budget(nullptr, 0U).source, "none"));
+    // The explicit figure wins over the device, in either direction; 0 switches the budget off.
+    auto b = rows::resolve_budget("4096", 96U * gib);
+    EXPECT(b.bytes == 4096U * mib && same(b.source, "override"));
+    b = rows::resolve_budget("200000", 96U * gib);
+    EXPECT(b.bytes == 200000U * mib && same(b.source, "override"));
+    b = rows::resolve_budget("0", 96U * gib);
+    EXPECT(b.bytes == 0U && same(b.source, "none"));
+    EXPECT(throws([&] { (void)rows::resolve_budget("74GiB", 96U * gib); }));  // never the device's figure instead
+}
+
+void test_rank_residency() {
     rows::ForwardBytes f;
     f.weights = 62U * gib;
     f.trellis = 1U * gib;
     f.state_per_slot = 48U * mib;
     f.pool = 2U * gib;
+    f.workspace = 3U * gib;
     f.slots = 64U;
-    const auto arena = [](std::uint32_t r) { return std::uint64_t{r} * 96U * mib; };
-    const auto fixed = f.weights + f.trellis + f.state_per_slot * f.slots + f.pool;
-    for (std::uint32_t r = rows::segment_rows; r <= rows::physical_rows; r += rows::segment_rows) {
-        const auto ledger = rows::forward_residency(f, r, arena);
-        EXPECT(ledger.entries.size() == 5U);
-        EXPECT(ledger.total() == fixed + arena(r));
-        EXPECT(ledger.entries.back().owner == "step-arena-" + std::to_string(r) + "r");
-    }
-    const std::uint64_t budget = 74U * gib;
-    // The whole 64-row step fits with nothing beside it (68 GiB + 6 GiB arena = 74 GiB: at the budget, not over).
-    EXPECT(fixed + arena(64U) == budget);
-    EXPECT(rows::admitted_rows(64U, f, 0U, budget, arena) == 64U);
-    // One more byte beside it and the widest step no longer fits: the next one down that does.
-    EXPECT(rows::admitted_rows(64U, f, 1U, budget, arena) == 56U);
-    // Each owner beside the forward costs step width, monotonically, down to the qualified rows and then nothing.
-    std::uint32_t last = 64U;
-    for (std::uint64_t beside = 0; beside <= 6U * gib; beside += 256U * mib) {
-        const auto got = rows::admitted_rows(64U, f, beside, budget, arena);
-        EXPECT(got <= last && (got == 0U || (got >= rows::qualified_rows && got % rows::segment_rows == 0U)));
-        if (got != 0U) {
-            EXPECT(fixed + arena(got) + beside <= budget);
-            if (got < 64U) EXPECT(fixed + arena(got + rows::segment_rows) + beside > budget);
-        } else {
-            EXPECT(fixed + arena(rows::qualified_rows) + beside > budget);
-        }
-        last = got;
-    }
-    EXPECT(rows::admitted_rows(64U, f, 5U * gib, budget, arena) == 0U);
-    // The budget governs only the wide step: a limit at or below the qualified rows is returned as asked.
-    EXPECT(rows::admitted_rows(16U, f, 100U * gib, budget, arena) == 16U);
-    EXPECT(rows::admitted_rows(8U, f, 100U * gib, budget, arena) == 8U);
-    // No budget declared: the request.
-    EXPECT(rows::admitted_rows(48U, f, 100U * gib, 0U, arena) == 48U);
-    // A request never widens.
-    EXPECT(rows::admitted_rows(32U, f, 0U, budget, arena) == 32U);
+    const auto own = f.weights + f.trellis + f.state_per_slot * f.slots + f.pool + f.workspace;
+    const auto has = [](const rows::Residency& r, const std::string& owner, std::uint64_t bytes) {
+        for (const auto& e : r.entries)
+            if (e.owner == owner) return e.bytes == bytes;
+        return false;
+    };
+    // Nothing declared beside the forward: the ledger covers the forward and what the device already holds, and its
+    // own text says the later owners are missing.
+    const auto alone = rows::rank_residency(f, 64U, 2U * gib, rows::Residency{});
+    EXPECT(alone.total() == own + 2U * gib);
+    EXPECT(has(alone, "weights", f.weights) && has(alone, "trellis", f.trellis) && has(alone, "slot-state", f.state_per_slot * 64U));
+    EXPECT(has(alone, "kv-pool", f.pool) && has(alone, "step-arena-64r", f.workspace) && has(alone, "held-at-load", 2U * gib));
+    EXPECT(has(alone, "pending-owners-not-declared", 0U));
+    const auto alone_text = rows::describe(alone, rows::check_budget(alone, rows::RankBudget{96U * gib, "device"}));
+    EXPECT(alone_text.find("pending-owners-not-declared") != std::string::npos && alone_text.find("held-at-load 2048 MiB") != std::string::npos);
+    // Declared owners are counted by name, and the marker is gone.
+    rows::Residency pending;
+    pending.add("drafter", 5U * gib);
+    pending.add("device-prefill-scratch", 7U * gib);
+    const auto full = rows::rank_residency(f, 32U, 2U * gib, pending);
+    EXPECT(full.total() == own + 2U * gib + 12U * gib);
+    EXPECT(has(full, "pending:drafter", 5U * gib) && has(full, "pending:device-prefill-scratch", 7U * gib) && has(full, "step-arena-32r", f.workspace));
+    EXPECT(!has(full, "pending-owners-not-declared", 0U));
+    // The same forward on two devices: admitted where the device has the room, refused where it has not; each owner
+    // beside it (held or pending) moves the verdict by exactly its bytes.
+    EXPECT(rows::check_budget(full, rows::resolve_budget(nullptr, 96U * gib)).fits);
+    EXPECT(!rows::check_budget(full, rows::resolve_budget(nullptr, 64U * gib)).fits);
+    const auto at = rows::RankBudget{full.total(), "device"};
+    EXPECT(rows::check_budget(full, at).fits);
+    EXPECT(!rows::check_budget(rows::rank_residency(f, 32U, 2U * gib + 1U, pending), at).fits);
+    pending.add("one-more-byte", 1U);
+    EXPECT(!rows::check_budget(rows::rank_residency(f, 32U, 2U * gib, pending), at).fits);
 }
 
 }  // namespace
@@ -286,7 +323,8 @@ int main() {
     test_site_parts();
     test_sampled_rows();
     test_residency();
-    test_forward_admission();
+    test_budget();
+    test_rank_residency();
     if (failures != 0) {
         std::fprintf(stderr, "deepseek41 batch rows tests: %d failure(s)\n", failures);
         return 1;

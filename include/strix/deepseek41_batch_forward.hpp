@@ -88,9 +88,10 @@ struct BatchForwardOptions {
     // loaded in its stored Q8_0 form: the overlay's bits, the base kernels. Empty: STRIX_DS41_OVERLAY, else none.
     std::filesystem::path weights_overlay;
     bool sampling = false;            // reserve sampled head workspace (ordinary HTTP serve)
-    // Device bytes the caller holds on this rank beside the forward (drafter, channels): added to the residency a step
-    // limit above BatchForward::qualified_max_rows is admitted against. Unused at or below it.
-    std::uint64_t resident_beside = 0;
+    // The owners the caller allocates on this rank after the forward loads, by name (the drafter, a device prefill of a
+    // declared size): added to the residency a step limit above BatchForward::qualified_max_rows is admitted against,
+    // beside the forward's own bytes and the device bytes already held at load. Unused at or below that limit.
+    batch_rows::Residency resident_pending;
 };
 
 // One row of a step: a token of request `slot` (rows of the same slot are consecutive in the step and at
@@ -129,28 +130,24 @@ public:
     // Total independent rows, not the length of one request's verify window. The latter stays <= max_rows so existing
     // rings, snapshots and rollback semantics keep their layout. The model data's default_rows by default;
     // STRIX_DS41_BATCH_ROWS16=1 = qualified_max_rows, =0 = max_rows; STRIX_DS41_BATCH_ROWS=N (a multiple of max_rows up
-    // to extended_max_rows) names the limit and wins. Both ranks must agree (the serve hello checks it). A limit above
-    // qualified_max_rows is admitted at load against rank_budget_bytes() (the constructor refuses it otherwise); such a
-    // step is one pass over the weights and one exchange per join, with at most batch_rows::sampled_rows_per_step
-    // sampled rows, all below row batch_rows::sampled_mask_rows.
+    // to extended_max_rows) names the limit and wins; any other text there throws std::invalid_argument. Both ranks must
+    // agree (the serve hello checks it). A limit above qualified_max_rows is opt-in and admitted by the constructor,
+    // which refuses it when: the rank's residency (the forward's bytes, the device bytes held at load, the caller's
+    // resident_pending) exceeds the budget (the device's total bytes as reported at load, or
+    // STRIX_DS41_RANK_BUDGET_MIB, 0 = no budget; other text throws); BatchForwardOptions::sampling is set (a wide step
+    // carries greedy rows only, batch_rows::sampling_admitted); or the route builder that takes more than
+    // qualified_max_rows rows is switched off. Such a step is one pass over the weights and one exchange per join.
     static constexpr std::uint32_t default_row_limit =
         static_cast<std::uint32_t>(model_data::deepseek_v4_1_flash::drafter::policy::default_rows);
     static_assert(default_row_limit == max_rows || default_row_limit == qualified_max_rows);
-    [[nodiscard]] static batch_rows::RowLimit resolved_row_limit() noexcept {
+    [[nodiscard]] static batch_rows::RowLimit resolved_row_limit() {
         return batch_rows::resolve_row_limit(::strix::levers::raw("STRIX_DS41_BATCH_ROWS"), ::strix::levers::raw("STRIX_DS41_BATCH_ROWS16"),
                                              default_row_limit);
     }
-    [[nodiscard]] static std::uint32_t configured_row_limit() noexcept { return resolved_row_limit().rows; }
-    // Per-rank residency a step above qualified_max_rows is admitted against: the model data's rank_budget_mib, or
-    // STRIX_DS41_RANK_BUDGET_MIB (a deployment's own figure; 0 = no budget).
-    [[nodiscard]] static std::uint64_t rank_budget_bytes() noexcept {
-        std::uint64_t mib = static_cast<std::uint64_t>(model_data::deepseek_v4_1_flash::drafter::policy::rank_budget_mib);
-        if (const char* v = ::strix::levers::raw("STRIX_DS41_RANK_BUDGET_MIB"); v != nullptr && *v != '\0') {
-            char* end = nullptr;
-            const auto n = std::strtoull(v, &end, 10);
-            if (end != v && *end == '\0' && n <= (std::uint64_t{1} << 30U)) mib = n;
-        }
-        return mib << 20U;
+    [[nodiscard]] static std::uint32_t configured_row_limit() { return resolved_row_limit().rows; }
+    // The budget a step above qualified_max_rows is admitted against, for a device reporting `device_total_bytes`.
+    [[nodiscard]] static batch_rows::RankBudget rank_budget(std::uint64_t device_total_bytes) {
+        return batch_rows::resolve_budget(::strix::levers::raw("STRIX_DS41_RANK_BUDGET_MIB"), device_total_bytes);
     }
     [[nodiscard]] std::uint32_t row_limit() const noexcept;
 

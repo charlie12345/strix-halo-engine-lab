@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1979. Undocumented: 954. Unreferenced candidates: 203.
+Switches: 1982. Undocumented: 954. Unreferenced candidates: 203.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -464,7 +464,10 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_DRAFTER` | text | site | unclassified | `docs/models/deepseek-v4.1/rtx-standalone.md` |
 | `STRIX_DS41_DRAFT_VOCAB` | text | site | unclassified | `docs/models/deepseek-v4.1/rtx-standalone.md` |
 | `STRIX_DS41_DSPARK` | text | site | unclassified | `docs/models/deepseek-v4.1/dspark-drafter.md` |
+| `STRIX_DS41_DSPARK_BATCH_1PASS` | text | site | unclassified | `docs/models/deepseek-v4.1/dspark-drafter.md` |
+| `STRIX_DS41_DSPARK_BATCH_LANES` | text | site | unclassified | `docs/models/deepseek-v4.1/dspark-drafter.md` |
 | `STRIX_DS41_DSPARK_BATCH_REPLY` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
+| `STRIX_DS41_DSPARK_BATCH_WIDE` | text | site | unclassified | `docs/models/deepseek-v4.1/dspark-drafter.md` |
 | `STRIX_DS41_DSPARK_CALIB` | flag | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_DS41_DSPARK_COOP` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_DSPARK_COSTLOG` | text | site | unclassified | **UNDOCUMENTED** |

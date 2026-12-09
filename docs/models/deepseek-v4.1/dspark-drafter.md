@@ -96,6 +96,20 @@ shared planner's window at R rows. The target decides every committed token.
   width 8,192 with five rows), `q8_rows_kernel` reads the weight once for up to 8 rows and the activations
   from memory; per (row, output) it is the declared Q8_0 product, so the bits do not change
   (`STRIX_DS41_DSPARK_WIDE_ROWS=0|1|2`: off, when needed (default), every multi-row linear).
+- **Batched draft (opt-in, `STRIX_DS41_DSPARK_BATCH_1PASS=1`):** `DeviceDrafter::draft_batch` with two or more
+  contexts runs one forward per pass of up to `STRIX_DS41_DSPARK_BATCH_LANES` contexts (default 16, at most 48)
+  instead of one draft per context. The stateless operations (hyper-connection sites, norms, A8 quantization, the
+  Q8_0 projections, router, experts, combine, head product) run once over every lane's rows; the block embedding,
+  the block attention over the lane's ring and the Markov chain over the lane's vocabulary stay per lane. A
+  projection is read once per product launch of the pass (parts of 5 to 8 rows, the single draft's row class)
+  instead of once per context, and the head once per 8 packed rows of the lanes that share a vocabulary domain.
+  `STRIX_DS41_DSPARK_BATCH_WIDE=16|32` moves the projections and the head to the wide-row kernel at that row
+  count. A single request, a split head (two ranks) and host-built routes keep one draft per context; the default
+  (`0`) is one draft per context. The scratch is allocated by `set_sequences` and counted in
+  `DeviceDrafter::footprint`. Schedule and invariants: `ds41_dspark_batch_plan.hpp`
+  (`strix-ds41-dspark-batch-plan-tests`). Identity gate: `strix-hip-ds41-dspark-tests` compares every lane's
+  tokens and confidence bits against one draft per context for both Markov forms, several passes and the wide
+  rows. Status: implemented, device gate and timing pending; not a default.
 - **Markov chain:** one fused pass per step over the vocabulary rows (one wave per row, a 16-byte load per
   lane: `markov_dot` order, lane l takes elements 8l..8l+7) with a per-block argmax and a pick kernel.
   Certified pruning by norm bounds was measured and dropped: the Markov bias is as large as the logit

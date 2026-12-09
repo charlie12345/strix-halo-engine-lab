@@ -33,7 +33,17 @@ public:
         return override_mib > (kAuto >> 20U) ? kAuto : override_mib << 20U;
     }
     bool resolved() const noexcept { return resolved_; }
-    void defer_until_capacity() noexcept { resolved_ = false; }
+    // An owner that grants capacity after its own allocations (resolve_capacity) claims the budget first; until then
+    // nothing is admitted and first-use resolution stays off.
+    void defer_until_capacity() noexcept { resolved_ = false; owner_managed_ = true; }
+    bool owner_managed() const noexcept { return owner_managed_; }
+    // First use without a capacity owner (the incumbent policy for every engine that does not bind resolve_capacity):
+    // the free-memory share, or the explicit request, of the device memory free at the first image.
+    void resolve_first_use(std::uint64_t device_free, std::uint64_t override_mib) noexcept {
+        if (resolved_ || owner_managed_) return;
+        budget_ = used_ + std::min(budget_for(device_free, override_mib), kAuto - used_);
+        resolved_ = true;
+    }
     // Both availability readings exclude already allocated bytes. A zero reading (including unknown)
     // grants no additional space. An explicit setting can request bytes, but cannot spend headroom.
     void resolve_capacity(std::uint64_t device_free, std::uint64_t host_available,
@@ -59,7 +69,7 @@ public:
 
 private:
     std::uint64_t budget_ = 0, used_ = 0;
-    bool resolved_ = false;
+    bool resolved_ = false, owner_managed_ = false;
 };
 
 // The Q8 lane pack tables across HIP translation units draw from this same process budget.

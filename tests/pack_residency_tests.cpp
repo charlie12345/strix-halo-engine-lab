@@ -187,6 +187,33 @@ void test_lane_admission() {
 
 } // namespace
 
+// No capacity owner: the first image resolves the incumbent free-memory share (or the explicit request); an owner that
+// deferred keeps first use from granting anything until its own resolve_capacity.
+void test_first_use() {
+    constexpr std::uint64_t mib = 1ULL << 20U;
+    PackResidencyBudget unowned;
+    check(!unowned.owner_managed() && !unowned.resolved(), "a fresh budget has no owner and no grant");
+    unowned.resolve_first_use(1024U * mib, PackResidencyBudget::kAuto);
+    check(unowned.resolved() && unowned.budget() == 64U * mib, "first use grants free / 16");
+    check(unowned.admit(64U * mib) && !unowned.admit(1U), "the first-use grant bounds admission");
+    unowned.resolve_first_use(4096U * mib, PackResidencyBudget::kAuto);
+    check(unowned.budget() == 64U * mib, "first use resolves once");
+
+    PackResidencyBudget requested;
+    requested.resolve_first_use(1024U * mib, 8U);
+    check(requested.budget() == 8U * mib, "an explicit request caps the first-use grant");
+    PackResidencyBudget off;
+    off.resolve_first_use(1024U * mib, 0U);
+    check(off.resolved() && !off.admit(1U), "explicit 0 keeps first-use residency off");
+
+    PackResidencyBudget owned;
+    owned.defer_until_capacity();
+    owned.resolve_first_use(1024U * mib, PackResidencyBudget::kAuto);
+    check(owned.owner_managed() && !owned.resolved() && !owned.admit(1U), "a deferring owner blocks first-use grants");
+    owned.resolve_capacity(1024U * mib, 1024U * mib, 0U, PackResidencyBudget::kAuto);
+    check(owned.budget() == 64U * mib && owned.admit(64U * mib), "the owner's grant applies after its allocations");
+}
+
 int main() {
     test_budget_rule();
     test_capacity_plan();
@@ -194,6 +221,7 @@ int main() {
     test_epoch_release();
     test_weight_address_reuse();
     test_lane_admission();
+    test_first_use();
     if (failures != 0) return EXIT_FAILURE;
     std::puts("pack_residency_tests: PASS");
     return EXIT_SUCCESS;

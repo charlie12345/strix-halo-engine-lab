@@ -1936,7 +1936,8 @@ template <class Site> void launch_dense_a8_quantized(const Site& site, const Den
 // Lane-output prompt kernel (project_wide_rows_lane_kernel): STRIX_Q8_ROWS_LANE=0 keeps the VOPD
 // kernels above. Its repacked weights are keyed by the weight pointers and shape (the image depends on
 // nothing else): weights are immutable until their backing is retired. Images stay resident under one process budget
-// (strix/core/pack_residency.hpp: capacity grant; STRIX_Q8_ROWS_LANE_RESIDENT_MIB requests a cap, 0 = off),
+// (strix/core/pack_residency.hpp: the capacity owner's grant, else the free-memory share at first use;
+// STRIX_Q8_ROWS_LANE_RESIDENT_MIB requests a cap, 0 = off),
 // so a decode round, which visits every layer once, repacks nothing after its first
 // use; images past the budget use two scratch slots per site type, where a prefill block runs a site's
 // launches of one layer back to back (one repack per (layer, block)). Code that rewrites weight bytes in
@@ -2036,6 +2037,14 @@ template <class Site> LaneWeights lane_weights(const Site& site, hipStream_t str
     for (auto& s : slots)
         if (s.buffer.base && s.epoch == epoch && s.key && *s.key == key) { s.used = ++clock; return split(s.buffer.base); }
     void* base = nullptr;
+    if (!budget.resolved() && !budget.owner_managed() && eager()) {
+        // No capacity owner bound (every engine except a DeepSeek pair rank): the incumbent first-use share.
+        std::size_t free_bytes = 0, total_bytes = 0;
+        if (hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess) { (void)hipGetLastError(); free_bytes = 0; }
+        static const std::uint64_t request =
+            strix::env_number<std::uint64_t>("STRIX_Q8_ROWS_LANE_RESIDENT_MIB", strix::core::PackResidencyBudget::kAuto);
+        budget.resolve_first_use(free_bytes, request);
+    }
     if (budget.can_admit(image_bytes) && eager()) {
         // Capture and allocation failure use the same scratch path as a capacity decline.
         if (budget.admit(image_bytes)) {

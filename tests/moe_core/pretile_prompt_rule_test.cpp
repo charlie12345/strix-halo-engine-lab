@@ -40,6 +40,8 @@ int main() {
         check(!gm::pretile_prompt_admitted(rows, true, 0), "override 0: no prompt pass");
     }
     check(gm::pretile_prompt_admitted(gm::kPretileDecodeRows, true), "verify-height prompt passes keep pretile");
+    check(gm::pretile_prompt_admitted(2048U, true), "2,048-row prompt pieces keep pretile (measured faster)");
+    check(!gm::pretile_prompt_admitted(4096U, true), "4,096-row prompt pieces take the tile program");
     check(!gm::pretile_prompt_admitted(8192U, true), "8,192-row prompt pieces take the tile program");
     if (failures != 0) return 1;
     std::printf("pretile prompt rule: tile from %u prompt rows, decode/verify unaffected, overrides ok\n", top);

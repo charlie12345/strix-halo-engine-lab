@@ -76,9 +76,10 @@ inline constexpr unsigned kPretileM64MinRows = 256U;
 inline constexpr unsigned kPretileM128MinRows = 1024U;
 // Prompt passes of at least this many rows keep the incumbent tall tile program (hip_target_schedule) instead of the
 // BF16 register-WMMA pretile program. Both run the same ascending K16 chain per output, so the choice is a schedule,
-// never a change of bits (gfx1151 Inkling2-mini FAST, last-row logits byte-identical). Measured on gfx1151, 9,122 /
-// 35,176 prompt tokens in 8,192-row pieces: pretile_m128 4,710 / 21,589 ms, tile 4,473 / 20,432 ms.
-inline constexpr unsigned kPretilePromptMaxRows = 2048U;
+// never a change of bits (gfx1151 Inkling2-mini FAST, last-row logits byte-identical at every piece height). Measured
+// on gfx1151, 9,122-token prompt, pretile vs tile prefill ms by piece rows: 512 6,243 / 7,631, 1,024 5,827 / 6,305,
+// 2,048 5,333 / 5,416, 4,096 5,040 / 4,949, 8,192 4,710 / 4,473 (35,176 tokens at 8,192: 21,589 / 20,432).
+inline constexpr unsigned kPretilePromptMaxRows = 4096U;
 
 // forced: < 0 = the height rule, 1 = every prompt height may take the pretile program (the earlier rule),
 // 0 = no prompt pass takes it. Decode and verify passes (prefill == false) are never affected.

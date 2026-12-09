@@ -4571,6 +4571,14 @@ void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispat
         else exact_known_rows_enqueue(config, x, count, 0U);
     };
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
+    // A8 envelope union step scope (q51_known_rows::a8_envelope_step_in_scope): opt-in STRIX_PROMPT_A8_ENVELOPE_MIN_ROWS
+    // (1 = steps of more than 64 rows keep the envelope); a step below it runs the serial A8 row launcher.
+    static const auto a8_envelope_min = q51_known_rows::a8_envelope_min_rows(
+        strix::envcfg::integer("STRIX_PROMPT_A8_ENVELOPE_MIN_ROWS", 0));
+    if (x.a8_rows && !q51_known_rows::a8_envelope_step_in_scope(count, a8_envelope_min)) {
+        declined();
+        return;
+    }
     auto p = kquant_prompt_rows(config, x, count);
     const bool native_h32 = moe_core::h32::paired(p.gate_type, p.up_type, p.down_type);
     if (!config.prompt_kquant_wmma || !kquant_prompt_runtime_admitted(native_h32, strix::q4k_a8_runtime_enabled())) {

@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1986. Undocumented: 953. Unreferenced candidates: 203.
+Switches: 1989. Undocumented: 956. Unreferenced candidates: 203.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -370,8 +370,11 @@ Removal candidates, not proven dead.
 | `STRIX_DFLASH_EMBEDDED` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DFLASH_GRAPH_TRACE` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_DFLASH_PINNED_REPLY` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_DFLASH_RAGGED_HEAD` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DFLASH_ROW_WEIGHT_GRAPH` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DFLASH_ROW_WINDOW` | flag | off | unclassified | `docs/models/inkling2-mini/README.md` |
+| `STRIX_DFLASH_SHORTLIST_HEAD` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_DFLASH_SPLIT_HALF` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DFLASH_SPLIT_KV` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DFLASH_STAGED_LANE_GRAPH` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DFLASH_TOPK_ONEPASS` | flag | off | unclassified | **UNDOCUMENTED** |

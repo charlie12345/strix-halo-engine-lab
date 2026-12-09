@@ -21,6 +21,7 @@
 #include "spec/dflash/context_graph.hpp"
 #include "spec/dflash/dflash_rows.hpp"
 #include "spec/dflash/resident_plan.hpp"
+#include "spec/dflash/shortlist_head_kernel.hpp"
 #include "spec/lane/resident_block_replies.hpp"
 #include "core/weight_slice_loader.hpp"
 #include "ops/glu/swiglu_rows.hpp"
@@ -50,6 +51,8 @@
 #include "strix/env_flags.hpp"
 #include "strix/lowprec/q6p32.hpp"
 #include "strix/spec/dflash/linears.hpp"
+#include "strix/spec/dflash/width_planner.hpp"
+#include "strix/spec/target_tap.hpp"
 #include "strix/weight/resident_slices.hpp"
 #include "strix/weight/tensor_access.hpp"
 
@@ -331,9 +334,22 @@ template <unsigned Group, bool RowWindow>
 hipError_t attend_hip_block(unsigned kv_heads, unsigned window, const attn_core::PreparedGqaAttentionRows& block,
                             const attn_core::dense::PreparedBf16Cache& view, const KvRing& ring,
                             unsigned* failure, gpu::Stream stream, const std::uint32_t* device_anchor,
-                            std::span<float> split_workspace, std::span<float> window_workspace = {}) {
+                            std::span<float> split_workspace, std::span<float> window_workspace = {},
+                            bool staged_block = false) {
     namespace dense = attn_core::dense;
     using Policy = HipAttentionPolicy<Group, RowWindow>;
+    // STRIX_DFLASH_SPLIT_HALF: 8-query half tiles over the clean ring. The block's K / V are read from the pass's
+    // own rows; nothing is stored, so the ring keeps committed context only (no rollback after a rejected draft).
+    if (staged_block) {
+        namespace skw = attn_core::split_kv_window;
+        if (window_workspace.empty() || !skw::admits_half(block.count, window, Group)) return hipErrorInvalidValue;
+        const auto args = dense::bind_prepared_bf16<Policy>(kv_heads, window, 0U, block, view, failure);
+        if (const auto status = skw::launch_half<Policy, RowWindow>(args, device_anchor,
+                skw::StagedBlock{block.keys, block.values}, window_workspace, stream); status != hipSuccess)
+            return status;
+        return attn_core::enqueue_validate_prepared_finite(block, kv_heads * Group, kv_heads, kHeadDim, 0U,
+                                                           failure, stream);
+    }
     // TURBO STRIX_DRAFT_SPLITKV_WINDOW: split-KV window attention (attn_core/split_kv_window_decode.hpp).
     if (!window_workspace.empty() && attn_core::split_kv_window::admits(block.count, window, Group)) {
         const auto args = dense::bind_prepared_bf16<Policy>(kv_heads, window, 0U, block, view, failure);
@@ -368,15 +384,16 @@ hipError_t dispatch_hip_block(unsigned heads, unsigned kv_heads, unsigned window
                               const attn_core::PreparedGqaAttentionRows& block,
                               const attn_core::dense::PreparedBf16Cache& view, const KvRing& ring,
                               unsigned* failure, gpu::Stream stream, const std::uint32_t* device_anchor,
-                              std::span<float> split_workspace, std::span<float> window_workspace = {}) {
+                              std::span<float> split_workspace, std::span<float> window_workspace = {},
+                              bool staged_block = false) {
     if (kv_heads == 0U || heads % kv_heads != 0U) return hipErrorInvalidValue;
     switch (heads / kv_heads) {
     case 4U:
         return attend_hip_block<4U, RowWindow>(kv_heads, window, block, view, ring, failure, stream, device_anchor,
-                                               split_workspace, window_workspace);
+                                               split_workspace, window_workspace, staged_block);
     case 8U:
         return attend_hip_block<8U, RowWindow>(kv_heads, window, block, view, ring, failure, stream, device_anchor,
-                                               split_workspace, window_workspace);
+                                               split_workspace, window_workspace, staged_block);
     default:
         return hipErrorInvalidValue;
     }
@@ -387,12 +404,29 @@ void attend_hip_blocks(unsigned kv_heads, unsigned window, bool row_window, unsi
                        std::span<const attn::lanes::PreparedBf16Lane> lanes, const float* q, const float* k,
                        const float* v, float* output, const std::uint16_t* zeros, unsigned* failure,
                        gpu::Stream stream, attn::lanes::DeviceLanePositions positions,
-                       attn::lanes::DeviceLaneCaches caches, std::span<float> window_workspace) {
+                       attn::lanes::DeviceLaneCaches caches, std::span<float> window_workspace,
+                       bool staged_block = false) {
     namespace dense = attn_core::dense;
     const dense::PreparedBf16Args image{q, output, nullptr, nullptr, zeros, failure, rows, kv_heads,
         0U, window, 0U, true, {}, {}, 0U};
     // TURBO STRIX_DRAFT_SPLITKV_WINDOW: split-KV window attention per lane (attn_core/split_kv_window_decode.hpp).
     namespace skw = attn_core::split_kv_window;
+    // STRIX_DFLASH_SPLIT_HALF: half tiles per lane; every lane's block rows are read from the packed image (k, v).
+    if (staged_block) {
+        if (window_workspace.empty() || !skw::admits_half(rows, window, Group))
+            check(hipErrorInvalidValue, "attend DFlash split-half block lanes");
+        const skw::StagedBlock staged{k, v};
+        const auto status = row_window
+            ? skw::launch_half_lanes<HipAttentionPolicy<Group, true>, true>(image, lanes, staged, window_workspace,
+                                                                            stream, positions, caches)
+            : skw::launch_half_lanes<HipAttentionPolicy<Group, false>, false>(image, lanes, staged, window_workspace,
+                                                                              stream, positions, caches);
+        check(status, "attend DFlash split-half block lanes");
+        check(attn_core::enqueue_validate_prepared_finite(
+            {q, k, v, nullptr, nullptr, output, 0U, rows * static_cast<unsigned>(lanes.size())},
+            kv_heads * Group, kv_heads, kHeadDim, 0U, failure, stream), "validate DFlash split-half lanes");
+        return;
+    }
     if (!window_workspace.empty() && skw::admits(rows, window, Group)) {
         const auto status = row_window
             ? skw::launch_lanes<HipAttentionPolicy<Group, true>, true>(image, lanes, window_workspace, stream,
@@ -417,19 +451,21 @@ inline void attend(unsigned heads, unsigned kv_heads, unsigned window, bool row_
                    unsigned rows, const KvRing& ring,
                    const float* q, const float* k, const float* v, float* output, const std::uint16_t* zeros,
                    unsigned* failure, gpu::Stream stream, const std::uint32_t* device_anchor = nullptr,
-                   std::span<float> split_workspace = {}, std::span<float> window_workspace = {}) {
+                   std::span<float> split_workspace = {}, std::span<float> window_workspace = {},
+                   bool staged_block = false) {
 #if defined(__HIPCC__)
     const attn_core::PreparedGqaAttentionRows block{q, k, v, nullptr, nullptr, output, anchor, rows};
     const attn_core::dense::PreparedBf16Cache view{ring.keys.data(), ring.values.data(), zeros, ring.slots, true};
     const auto status = row_window
         ? dispatch_hip_block<true>(heads, kv_heads, window, block, view, ring, failure, stream, device_anchor,
-                                   split_workspace, window_workspace)
+                                   split_workspace, window_workspace, staged_block)
         : dispatch_hip_block<false>(heads, kv_heads, window, block, view, ring, failure, stream, device_anchor,
-                                    split_workspace, window_workspace);
+                                    split_workspace, window_workspace, staged_block);
     check(status, "attend DFlash block");
 #else
     (void)zeros;
     (void)window_workspace;
+    (void)staged_block;  // HIP only: the drafter refuses the switch on this backend
     const cuda_core::AttentionDims dims{heads, kv_heads, kHeadDim, 1.0F / std::sqrt(static_cast<float>(kHeadDim)), ring.slots};
     const cuda_core::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, true, true, row_window};
     auto* keys = reinterpret_cast<__nv_bfloat16*>(ring.keys.data());
@@ -475,10 +511,11 @@ inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bo
     std::span<const attn::lanes::PreparedBf16Lane> lanes, const float* q, const float* k, const float* v,
     float* output, const std::uint16_t* zeros, unsigned* failure, gpu::Stream stream,
     attn::lanes::DeviceLanePositions positions = {}, attn::lanes::DeviceLaneCaches caches = {},
-    const LaneInput* inputs = nullptr, std::span<float> window_workspace = {}) {
+    const LaneInput* inputs = nullptr, std::span<float> window_workspace = {}, bool staged_block = false) {
     // One store launch per block lane band, the band of the flash below (attention_prefill_prepared_bf16_blocks).
+    // A staged block (STRIX_DFLASH_SPLIT_HALF, HIP) stores nothing: its rows are read from k / v by the attention.
     constexpr auto band = attn::lanes::kMaxPreparedBf16BlockLanes;
-    const auto launches = attn::lanes::launch_count(lanes.size(), band);
+    const auto launches = staged_block ? 0U : attn::lanes::launch_count(lanes.size(), band);
     const unsigned width = kv_heads * kHeadDim;
 #if defined(__HIPCC__)
     auto* store_failure = failure;
@@ -501,11 +538,11 @@ inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bo
     switch (heads / kv_heads) {
     case 4U:
         attend_hip_blocks<4U>(kv_heads, window, row_window, rows, lanes, q, k, v, output, zeros, failure, stream,
-                              positions, caches, window_workspace);
+                              positions, caches, window_workspace, staged_block);
         break;
     case 8U:
         attend_hip_blocks<8U>(kv_heads, window, row_window, rows, lanes, q, k, v, output, zeros, failure, stream,
-                              positions, caches, window_workspace);
+                              positions, caches, window_workspace, staged_block);
         break;
     default:
         check(hipErrorInvalidValue, "attend DFlash block lanes");
@@ -814,6 +851,12 @@ struct BlockSplitQualification {
 //                                                    A supplied image outlives the drafter and its stream work.
 //   unsigned vocab_out();
 //   std::span<const std::uint16_t> committed_taps();  BF16 [position][tap_width], device
+// Optional tap contract: TargetTapContract tap_contract() declares where the committed taps are taken
+// (strix/spec/target_tap.hpp, e.g. TargetTapPoint::post_mix_stream0 at the model's tap layers); the drafter refuses a
+// contract that does not serve its config's tap layers and row width.
+// Optional shortlist head (HIP, STRIX_DFLASH_SHORTLIST_HEAD): shortlist::Geometry shortlist_geometry() (the static
+// rows and the model's control ranges over vocab_out()) and const std::uint16_t* shortlist_head_table(), BF16
+// [vocab_out()][hidden] head rows with logits = rows . table^T (spec/dflash/shortlist_head_kernel.hpp).
 // Optional graph binding: graph_context_rows() gives the largest width for
 // which padding rounded dense inputs preserves the live rows' arithmetic.
 // graph_identity() identifies any mutable target bindings captured by head().
@@ -896,6 +939,13 @@ private:
         device_ops::gpu::clear(zero_.data(), zero_.span().size_bytes(), stream_);
         device_ops::gpu::synchronize(stream_);
         reserve_solo_reply();
+        tap_contract_ = bind_tap_contract();
+        WidthPlannerConfig widths;
+        widths.block = c_.block;
+        widths.lanes = lane_slots_;
+        width_planner_.emplace(widths);
+        split_half_ = resolve_split_half();
+        if (envcfg::flag("STRIX_DFLASH_SHORTLIST_HEAD", false, EnvFlagMatch::exact)) bind_shortlist_head();
 #if defined(__HIPCC__)
         if (tier == profile::Name::fast || tier == profile::Name::turbo) {
             static const bool fused = envcfg::flag("STRIX_HIP_DFLASH_TOPK_FUSED", true, EnvFlagMatch::exact);
@@ -954,6 +1004,55 @@ public:
     }
     [[nodiscard]] unsigned max_drafts() const noexcept { return plan_.max_drafts(); }
     [[nodiscard]] unsigned projected_tap_frontier() const noexcept { return projected_; }
+
+    // The tap contract the committed taps follow: the adapter's declaration when it makes one, else the drafter's
+    // own side over the adapter's plane.
+    [[nodiscard]] const TargetTapContract& tap_contract() const noexcept { return tap_contract_; }
+
+    // Width planning (strix/spec/dflash/width_planner.hpp): burst gears per lane slot, the solo and joint cohort
+    // verify cuts and the online cost model. Policy only: the caller applies a plan and reports each round back
+    // (observe_round, observe_verify_ms, observe_draft_ms).
+    [[nodiscard]] ResidentWidthPlanner& width_planner() noexcept { return *width_planner_; }
+    [[nodiscard]] const ResidentWidthPlanner& width_planner() const noexcept { return *width_planner_; }
+    // The solo pass's verify width (and micro-tree) from the selector probabilities of the last submitted draft.
+    // The reply carries p1 only, so the plan is p2-bounded.
+    [[nodiscard]] SoloWidthPlan solo_width_plan() const {
+        return width_planner_->plan_solo(0U, std::span(solo_confidence_).first(solo_drafts_), {}, solo_position_);
+    }
+    // Proposal counts of a cohort's next pass from each lane's gear under the verify row budget, for
+    // LaneRequest::count. A pass whose lanes differ in count packs only the live head rows when
+    // STRIX_DFLASH_RAGGED_HEAD is on. Returns the packed head rows.
+    std::uint32_t plan_lane_depths(std::span<const std::uint32_t> slots, std::span<std::uint32_t> depths) const {
+        return width_planner_->head_depths(slots, depths);
+    }
+
+    // Shortlist head (STRIX_DFLASH_SHORTLIST_HEAD, HIP): the prompt and every committed id feed the hot-rare table
+    // and the lane's miss window (strix/spec/dflash/shortlist_head.hpp). No-ops while the head is not bound.
+    [[nodiscard]] bool shortlist_head_bound() const noexcept {
+#if defined(__HIPCC__)
+        return shortlist_.has_value();
+#else
+        return false;
+#endif
+    }
+    void observe_prompt_tokens([[maybe_unused]] unsigned slot, [[maybe_unused]] std::span<const std::uint32_t> ids) {
+#if defined(__HIPCC__)
+        if (shortlist_) shortlist_->head.observe_prompt(slot, ids);
+#endif
+    }
+    // ids: what the target committed for the slot since its last draft pass, in stream order.
+    void observe_committed_tokens([[maybe_unused]] unsigned slot,
+                                  [[maybe_unused]] std::span<const std::uint32_t> ids) {
+#if defined(__HIPCC__)
+        if (shortlist_) shortlist_->head.commit(slot, ids);
+#endif
+    }
+    [[nodiscard]] shortlist::Stats shortlist_stats() const {
+#if defined(__HIPCC__)
+        if (shortlist_) return shortlist_->head.stats();
+#endif
+        return {};
+    }
     [[nodiscard]] unsigned batch_lanes() const noexcept { return batch_lanes_; }
     bool bind_wide_verify(unsigned lanes) {
         if (!round_lookahead_ || !supports_captured_context() || !split_workspace_.span().empty() ||
@@ -2508,7 +2607,8 @@ private:
                 offsetof(device_ops::LaneInput, position)} : attn::lanes::DeviceLanePositions{};
             device_ops::attend_blocks(c_.heads, c_.kv_heads, plan_.attention_window(), plan_.row_window, c_.block,
                 attention_lanes_, q_.data(), k_.data(), v_.data(), att_.data(), zero_.data(), failure_.data(),
-                stream_, positions, replay_caches(l, inputs, indirect), inputs, window_workspace_.span());
+                stream_, positions, replay_caches(l, inputs, indirect), inputs, window_workspace_.span(),
+                split_half_);
         } else {
             for (unsigned block = 0; block < blocks; ++block) {
                 const auto row = std::size_t{block} * c_.block;
@@ -2527,7 +2627,8 @@ private:
                 device_ops::attend(c_.heads, c_.kv_heads, plan_.attention_window(), plan_.row_window,
                                    position, c_.block, ring, q_.data() + q_offset, k_.data() + kv_offset,
                                    v_.data() + kv_offset, att_.data() + q_offset, zero_.data(), failure_.data(),
-                                   stream_, device_position, split_workspace_.span(), window_workspace_.span());
+                                   stream_, device_position, split_workspace_.span(), window_workspace_.span(),
+                                   split_half_);
             }
         }
         device_ops::transform(std::size_t{R} * plan_.query_width, core::row_transforms::Bf16Round{att_.data()}, stream_,
@@ -2654,8 +2755,13 @@ private:
         // STRIX_STEP_FAMILY_TIMER (static loads when off): the head projection, then back to the drafter's top-k and
         // selector (a reused target head opens and closes its own head span inside).
         serve::step_family(serve::StepFamily::drafter_head, stream_);
+        // A shortlist pass (submit_draft decided it) scores and ranks in one launch: no logit plane, no top-k pass.
+        bool ranked = false;
 #if defined(__HIPCC__)
-        if (w6_head_.base) {
+        if (shortlist_pass_) {
+            score_shortlist_rows(rows, k);
+            ranked = true;
+        } else if (w6_head_.base) {
             const std::array head{device_ops::w6::Projection{w6_head_, logits_.data(), true}};
             project_w6(rows, k, c_.hidden, head);
         } else
@@ -2664,7 +2770,7 @@ private:
             target_.head(rows, k, logits_.data());
         }
         serve::step_family(serve::StepFamily::drafter, stream_);
-        top_k(k, fuse_tail);
+        if (!ranked) top_k(k, fuse_tail);
         if (!c_.selector_rank) {
             // With one candidate the unary and edge rows have the same layout.
             if (!serve::resident_tail_overlap_enabled())
@@ -2726,7 +2832,7 @@ private:
     void forward_lane_blocks(std::span<const LaneRequest> lanes, unsigned depth,
                              const device_ops::LaneGraphInput* device_lanes = nullptr, bool embedded = false,
                              const device_ops::LaneInput* inputs = nullptr, bool sampled = false,
-                             bool resident_positions = false, bool indirect = false) {
+                             bool resident_positions = false, bool indirect = false, bool eager_counts = false) {
         const auto blocks = static_cast<unsigned>(lanes.size());
         const auto rows = blocks * c_.block;
         const auto hidden_elements = std::size_t{c_.block} * c_.hidden;
@@ -2738,6 +2844,17 @@ private:
         device_ops::rms(x_.data(), weights_.get("norm.weight"), n_.data(), rows, c_.hidden, c_.eps, stream_);
 
         const auto head_elements = std::size_t{depth} * c_.hidden;
+        // STRIX_DFLASH_RAGGED_HEAD: an eager greedy pass whose lanes differ in count scores only its live rows.
+        device_ops::RaggedHeadLayout ragged{};
+        if (eager_counts && inputs && !sampled && ragged_head_layout(lanes, depth, ragged)) {
+            device_ops::transform(std::size_t{ragged.total()} * c_.hidden,
+                device_ops::PackRaggedHeadRows{n_.data(), t_.data(), ragged, c_.block, c_.hidden}, stream_,
+                "pack ragged DFlash head rows");
+            score_block_rows(t_.data(), ragged.total());
+            scatter_ragged_head(ragged, depth);
+            enqueue_lane_paths(inputs, blocks, depth, sampled);
+            return;
+        }
         if (blocks > 1U && inputs) {
             device_ops::transform(blocks * head_elements,
                 device_ops::PackHeadRows{n_.data(), t_.data(), c_.block, depth, c_.hidden}, stream_, "pack DFlash head rows");
@@ -2756,6 +2873,42 @@ private:
                 score_token_transitions(first, depth, lanes[lane].anchor, device_lanes ? device_lanes + lane : nullptr);
                 enqueue_greedy_path(depth, first);
             }
+        }
+    }
+
+    // The lanes' live proposal rows as a packed layout; false when the switch is off or nothing would be saved.
+    [[nodiscard]] bool ragged_head_layout(std::span<const LaneRequest> lanes, unsigned depth,
+                                          device_ops::RaggedHeadLayout& out) const {
+        if (!ragged_head_ || lanes.size() < 2U || lanes.size() > device_ops::RaggedHeadLayout::capacity) return false;
+        std::array<unsigned, device_ops::RaggedHeadLayout::capacity> counts{};
+        for (std::size_t lane = 0U; lane < lanes.size(); ++lane) counts[lane] = lanes[lane].count;
+        if (!device_ops::make_ragged_head_layout(std::span(counts).first(lanes.size()), depth, out)) return false;
+        return out.total() != 0U && out.total() < lanes.size() * depth;
+    }
+
+    // The packed rows' candidate lists and selector projections back into the uniform [lane][depth] layout the
+    // selector scores and the paths read. Rows past a lane's count take finite scores and a valid id; they are
+    // never returned (LaneRequest::count live picks).
+    void scatter_ragged_head(const device_ops::RaggedHeadLayout& layout, unsigned depth) {
+        const auto K = plan_.top_k;
+        const auto packed = std::size_t{layout.total()}, rows = std::size_t{layout.lanes} * depth;
+        const auto aside = [&](void* to, const void* from, std::size_t bytes) {
+            device_ops::gpu::copy(to, from, bytes, device_ops::gpu::device_to_device, stream_);
+        };
+        // The staged top-k's scratch is free once top_k has run.
+        aside(top_values_.data(), unary_.data(), packed * K * sizeof(float));
+        aside(top_ids_.data(), cand_.data(), packed * K * sizeof(std::uint32_t));
+        device_ops::transform(rows * K, device_ops::ScatterRaggedRows<float>{top_values_.data(), unary_.data(),
+            layout, depth, K, 0.0F}, stream_, "scatter ragged DFlash unary scores");
+        device_ops::transform(rows * K, device_ops::ScatterRaggedRows<std::uint32_t>{top_ids_.data(), cand_.data(),
+            layout, depth, K, 0U}, stream_, "scatter ragged DFlash candidates");
+        if (c_.selector_rank) {
+            aside(mid_values_.data(), hsel_.data(), packed * c_.selector_rank * sizeof(float));
+            device_ops::transform(rows * c_.selector_rank, device_ops::ScatterRaggedRows<float>{mid_values_.data(),
+                hsel_.data(), layout, depth, c_.selector_rank, 0.0F}, stream_, "scatter ragged DFlash selector rows");
+        } else if (!serve::resident_tail_overlap_enabled()) {
+            // One candidate per row: the edge rows are the unary rows (score_block_rows copied the packed ones).
+            aside(edges_.data(), unary_.data(), rows * sizeof(float));
         }
     }
 
@@ -3098,12 +3251,12 @@ private:
             project_lane_context(lanes, inputs != nullptr);
         };
         if (!graphed && context_pending && target_.side_stream().run(stream_, context, embed)) {
-            forward_lane_blocks(lanes, depth, nullptr, true, inputs, sampled);
+            forward_lane_blocks(lanes, depth, nullptr, true, inputs, sampled, false, false, true);
         } else {
             project_lane_context(lanes, inputs != nullptr);
             const bool ran = graphed && (inputs ? try_staged_lane_graph(lanes, depth, inputs, sampled)
                                                 : try_lane_graph(lanes, depth));
-            if (!ran) forward_lane_blocks(lanes, depth, nullptr, false, inputs, sampled);
+            if (!ran) forward_lane_blocks(lanes, depth, nullptr, false, inputs, sampled, false, false, true);
         }
         (replies ? *replies : lane_replies_).enqueue(first_lane, static_cast<unsigned>(lanes.size()), depth,
             picks_.data(), confidence_.data(), failure_.data(), stream_);
@@ -3271,6 +3424,105 @@ private:
         return graphs_;
     }
 
+    [[nodiscard]] TargetTapContract bind_tap_contract() const {
+        if constexpr (requires(const Target& target) {
+                          { target.tap_contract() } -> std::convertible_to<TargetTapContract>;
+                      }) {
+            TargetTapContract target = target_.tap_contract();
+            if (!target.serves(ResidentPlan::tap_contract(c_, target.point)))
+                throw std::invalid_argument("DFlash device drafter: the target's tap contract does not serve the "
+                                            "drafter's tap layers and row width");
+            return target;
+        }
+        return ResidentPlan::tap_contract(c_);
+    }
+
+    // STRIX_DFLASH_SPLIT_HALF (default off): split-half attention over the clean ring. It runs the split-KV window
+    // records (STRIX_DRAFT_SPLITKV_WINDOW must be admitted: its workspace and its tier), for B in {4, 8, 16}.
+    [[nodiscard]] bool resolve_split_half() const {
+        if (!envcfg::flag("STRIX_DFLASH_SPLIT_HALF", false, EnvFlagMatch::exact)) return false;
+#if defined(__HIPCC__)
+        namespace skw = attn_core::split_kv_window;
+        if (window_workspace_.span().empty() || !split_workspace_.span().empty() ||
+            !ResidentPlan::half_tile_block(c_.block) ||
+            !skw::admits_half(c_.block, plan_.attention_window(), plan_.group) ||
+            !skw::clean_ring_holds(plan_.attention_window(), plan_.ring_slots(), true))
+            throw std::invalid_argument("STRIX_DFLASH_SPLIT_HALF=1 needs STRIX_DRAFT_SPLITKV_WINDOW admitted, no "
+                                        "key-split workspace, a windowed drafter of 4, 8 or 16 block rows and GQA "
+                                        "group 4 or 8");
+        return true;
+#else
+        throw std::invalid_argument("STRIX_DFLASH_SPLIT_HALF=1: split-half attention is bound on the HIP drafter only");
+#endif
+    }
+
+    void bind_shortlist_head() {
+#if defined(__HIPCC__)
+        if constexpr (requires(Target& target) {
+                          { target.shortlist_geometry() } -> std::convertible_to<shortlist::Geometry>;
+                          { target.shortlist_head_table() } -> std::convertible_to<const std::uint16_t*>;
+                      }) {
+            const shortlist::Geometry geometry = target_.shortlist_geometry();
+            const std::uint16_t* table = target_.shortlist_head_table();
+            if (table == nullptr || !geometry.valid() || geometry.vocab != vocab_out_)
+                throw std::invalid_argument("STRIX_DFLASH_SHORTLIST_HEAD=1: the target's shortlist geometry does not "
+                                            "cover its head vocabulary");
+            shortlist_.emplace(geometry, lane_slots_, table, c_.hidden, proposal_rows(), plan_.top_k, stream_);
+            return;
+        }
+#endif
+        throw std::invalid_argument("STRIX_DFLASH_SHORTLIST_HEAD=1: the target adapter supplies no shortlist head "
+                                    "(shortlist_geometry, shortlist_head_table; HIP drafter)");
+    }
+
+    // Decide the head of the solo pass anchored at `anchor` (the slot's last committed id). True: the pass runs the
+    // shortlist head, with the device image brought up to the hot-rare table first.
+    [[nodiscard]] bool shortlist_solo_pass([[maybe_unused]] std::uint32_t anchor) {
+#if defined(__HIPCC__)
+        if (!shortlist_) return false;
+        try {
+            sync_shortlist_image();
+        } catch (...) {
+            // The table already counts the drained slots as carried: without the gather the head would be blind
+            // to them. Unbind the shortlist head; every later pass runs the full head.
+            shortlist_.reset();
+            throw;
+        }
+        return shortlist_->head.decide(0U, anchor).head == shortlist::HeadKind::shortlist;
+#else
+        return false;
+#endif
+    }
+
+#if defined(__HIPCC__)
+    void sync_shortlist_image() {
+        auto& state = *shortlist_;
+        state.pending.clear();
+        if (state.head.table().drain_updates(state.pending) == 0U) return;
+        device_ops::gpu::copy(state.updates.data(), state.pending.data(),
+                              state.pending.size() * sizeof(shortlist::SlotUpdate), device_ops::gpu::host_to_device,
+                              stream_);
+        device_ops::transform(state.pending.size() * c_.hidden,
+            shortlist::GatherHotRows{state.updates.data(), state.table, state.hot_rows.data(), state.hot_ids.data(),
+                                     c_.hidden}, stream_, "gather DFlash hot-rare head rows");
+        // The update list is pageable host memory: drain before it is reused. New rare ids are infrequent.
+        device_ops::gpu::synchronize(stream_);
+    }
+
+    // Fused score + top-k of the shortlist candidates into unary_ / cand_ (the layout top_k writes).
+    void score_shortlist_rows(const float* rows, unsigned k) {
+        auto& state = *shortlist_;
+        const auto K = plan_.top_k;
+        const shortlist::Image image{state.head.table().geometry(), state.table, state.hot_rows.data(),
+                                     state.hot_ids.data(), c_.hidden};
+        const shortlist::FusedTop top{image, rows, ShortlistState::segments, state.part_values.data(),
+                                      state.part_ids.data(), failure_.data()};
+        device_ops::check(shortlist::launch_fused_top(K, k, top, stream_), "DFlash shortlist head");
+        device_ops::transform<true>(k, top.merge(K, unary_.data(), cand_.data()), stream_,
+                                    "DFlash shortlist top-k merge");
+    }
+#endif
+
     void reserve_solo_reply() {
         if (!envcfg::flag("STRIX_DFLASH_PINNED_REPLY", true, EnvFlagMatch::exact)) return;
         try {
@@ -3291,8 +3543,15 @@ private:
         if (step.h.rows != c_.block || anchor.token >= c_.vocab || k == 0U || k > max_drafts())
             throw std::invalid_argument("invalid resident DFlash block");
         const bool fuse_tail = fused_top_k_ && device_ops::TopMergeTail::admits(ChainDraftWidthScope::live_lanes(), k);
-        if (!try_graph(anchor.token, anchor.position, k, fuse_tail)) {
+        // A shortlist pass is eager: the captured graphs hold the full head only.
+        const bool shortlist_pass = shortlist_solo_pass(anchor.token);
+        if (shortlist_pass || !try_graph(anchor.token, anchor.position, k, fuse_tail)) {
             prepare_context(anchor.position);
+            struct ShortlistScope {
+                bool& flag;
+                ~ShortlistScope() { flag = false; }
+            } scope{shortlist_pass_};
+            shortlist_pass_ = shortlist_pass;
             forward_block(anchor.token, anchor.position, k, fuse_tail);
             enqueue_greedy_path(k);
         }
@@ -3329,6 +3588,10 @@ private:
             for (std::uint32_t i = 0; i < k; ++i)
                 picks[i + 1U] = {proposals[i], 0.0F, 0.0F, exec::RowStatus::picked};
         }
+        // The pass's selector probabilities, for solo_width_plan().
+        solo_drafts_ = std::min<std::uint32_t>(k, kVerifyOptMaxDepth);
+        solo_position_ = static_cast<std::uint32_t>(anchor.position);
+        std::copy_n(scores.begin(), solo_drafts_, solo_confidence_.begin());
         if (graph_trace_) {
             ++passes_;
             pinned_replies_ += static_cast<std::uint64_t>(solo_reply_.has_value());
@@ -3454,6 +3717,40 @@ private:
     unsigned projected_ = 0U;
     unsigned completed_failure_ = 0U;
     bool failed_ = false;
+    TargetTapContract tap_contract_;
+    std::optional<ResidentWidthPlanner> width_planner_;
+    std::array<float, kVerifyOptMaxDepth> solo_confidence_{};
+    std::uint32_t solo_drafts_ = 0U, solo_position_ = 0U;
+    // Scheduling switches, default off (see resolve_split_half, ragged_head_layout, bind_shortlist_head).
+    bool split_half_ = false;
+    const bool ragged_head_ = envcfg::flag("STRIX_DFLASH_RAGGED_HEAD", false, EnvFlagMatch::exact);
+    bool shortlist_pass_ = false;  // the pass being enqueued runs the shortlist head (HIP)
+#if defined(__HIPCC__)
+    struct ShortlistState {
+        static constexpr unsigned segments = 8U;  // candidate segments per proposal row
+        ShortlistState(const shortlist::Geometry& geometry, unsigned lanes, const std::uint16_t* head_table,
+                       unsigned hidden, std::size_t rows, unsigned top_k, device_ops::gpu::Stream stream)
+            : head(geometry, lanes), table(head_table), hot_rows(std::size_t{geometry.dynamic_rows} * hidden),
+              hot_ids(geometry.dynamic_rows), updates(geometry.dynamic_rows),
+              part_values(rows * segments * top_k), part_ids(part_values.span().size()) {
+            pending.reserve(geometry.dynamic_rows);
+            // Every slot starts empty.
+            const std::vector<std::uint32_t> empty(geometry.dynamic_rows, shortlist::kNoToken);
+            device_ops::gpu::copy(hot_ids.data(), empty.data(), empty.size() * sizeof(std::uint32_t),
+                                  device_ops::gpu::host_to_device, stream);
+            device_ops::gpu::synchronize(stream);
+        }
+        shortlist::Head head;
+        const std::uint16_t* table;  // the target's BF16 head rows
+        device_ops::gpu::Buffer<std::uint16_t> hot_rows;
+        device_ops::gpu::Buffer<std::uint32_t> hot_ids;
+        device_ops::gpu::Buffer<shortlist::SlotUpdate> updates;
+        device_ops::gpu::Buffer<float> part_values;
+        device_ops::gpu::Buffer<std::uint32_t> part_ids;
+        std::vector<shortlist::SlotUpdate> pending;
+    };
+    std::optional<ShortlistState> shortlist_;
+#endif
 };
 
 }  // namespace strix::spec::dflash

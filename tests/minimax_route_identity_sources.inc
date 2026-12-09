@@ -242,7 +242,7 @@
 {"src/minimax/serve/paired_state.hpp", 0xa5891c9412ebeef8ULL},
 {"src/minimax/serve/serve_runner.cpp", 0xe82c2b958c091b90ULL},
 {"src/minimax/serve/serve_runner.hpp", 0xd1c97d847498889fULL},
-{"src/minimax/serve/serve_runtime.cpp", 0x0471d63bfa965792ULL},
+{"src/minimax/serve/serve_runtime.cpp", 0x59e547086d8d0c1cULL},
 {"src/minimax/serve/serve_runtime.hpp", 0xde818f0193612460ULL},
 {"src/minimax/serve/session_engine.cpp", 0xc184480e740115daULL},
 {"src/minimax/serve/session_engine.hpp", 0x39837fd7b40f9de9ULL},

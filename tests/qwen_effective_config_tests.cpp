@@ -5265,6 +5265,33 @@ int main(int argc, char** arguments) {
                     "STRIX_QPF2K_T16K_SINGLE_PASS=1 keeps T8192 when prompt already fits in one 8K pass");
                 expect(r_off.primary_rows == 8192U && r_no_serve.primary_rows == 8192U,
                     "STRIX_QPF2K_T16K=0 and STRIX_SERVE_T16K=0 override STRIX_QPF2K_T16K_SINGLE_PASS=1");
+                expect(r_opt_11k.t16k_single_pass && r_opt_16k.t16k_single_pass && !r_def_11k.t16k_single_pass &&
+                    !r_opt_8k.t16k_single_pass && !r_off.t16k_single_pass && !r_no_serve.t16k_single_pass,
+                    "the route records when the single-pass switch selected T16384");
+                // Above 16384 rows the switch selects nothing: the automatic rule and its source are unchanged, so
+                // serving keeps the file-backed table reservation of the automatic wide owner.
+                Options wide_opt_in = http.options, wide_default = http.options, mid_opt_in = http.options;
+                const auto r_wide_opt = resolve_prompt_route(wide_opt_in, single_pass_env, capabilities, PromptRouteShape{33280U});
+                const auto r_wide_def = resolve_prompt_route(wide_default, Environment{}, capabilities, PromptRouteShape{33280U});
+                const auto r_mid_opt = resolve_prompt_route(mid_opt_in, single_pass_env, capabilities, PromptRouteShape{20000U});
+                expect(!r_wide_opt.t16k_single_pass && r_wide_opt.primary_rows == r_wide_def.primary_rows &&
+                    r_wide_opt.primary_rows == 16384U && r_wide_opt.t16k_policy_source == OptionSource::automatic &&
+                    r_wide_def.t16k_policy_source == OptionSource::automatic,
+                    "STRIX_QPF2K_T16K_SINGLE_PASS=1 leaves the automatic wide owner automatic");
+                expect(!r_mid_opt.t16k_single_pass && r_mid_opt.primary_rows == 8192U,
+                    "STRIX_QPF2K_T16K_SINGLE_PASS=1 selects nothing between 16384 and the automatic threshold");
+                // The baseline and STRIX_QPF2K_DEFAULTS=0 keep the single-pass tile off like every exact organisation item.
+                Options base_env = http.options, base_option = http.options, defaults_off = http.options;
+                base_option.baseline = true;
+                const auto r_base_env = resolve_prompt_route(base_env,
+                    Environment{{"STRIX_QPF2K_T16K_SINGLE_PASS", "1"}, {"STRIX_BASELINE", "1"}}, capabilities, PromptRouteShape{11664U});
+                const auto r_base_option = resolve_prompt_route(base_option, single_pass_env, capabilities, PromptRouteShape{11664U});
+                const auto r_defaults_off = resolve_prompt_route(defaults_off,
+                    Environment{{"STRIX_QPF2K_T16K_SINGLE_PASS", "1"}, {"STRIX_QPF2K_DEFAULTS", "0"}}, capabilities, PromptRouteShape{11664U});
+                expect(r_base_env.primary_rows == 8192U && r_base_option.primary_rows == 8192U &&
+                    r_defaults_off.primary_rows == 8192U && !r_base_env.t16k_single_pass &&
+                    !r_base_option.t16k_single_pass && !r_defaults_off.t16k_single_pass,
+                    "baseline and STRIX_QPF2K_DEFAULTS=0 override STRIX_QPF2K_T16K_SINGLE_PASS=1");
             }
             for (const bool grouped : {false, true}) {
                 Options cli, server;

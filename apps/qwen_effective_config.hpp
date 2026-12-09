@@ -1089,6 +1089,7 @@ struct PromptRoute {
     std::uint32_t primary_rows = 0;
     std::vector<std::uint32_t> faster_calls;
     std::optional<OptionSource> t16k_policy_source;
+    bool t16k_single_pass = false;      // STRIX_QPF2K_T16K_SINGLE_PASS=1 selected the T16384 tile for this shape
     std::string t16k_declined;          // why T16384 is not the primary tile; empty when it is
     std::string arithmetic_fallback;    // why the automatic FP16 prefill arithmetic is not selected
 };
@@ -1147,8 +1148,12 @@ inline PromptRoute resolve_prompt_route(Options& candidate, const Environment& r
     const bool explicit_t16k = env_is(requested, "STRIX_QPF2K_T16K", "1");
     // Opt-in single-pass T=16384 ceiling for 8192 < M <= 16384 (STRIX_QPF2K_T16K_SINGLE_PASS=1):
     // runs an 8K..16K prompt (e.g. 11,664 tokens) in one partial T16384 pass instead of 8192 + remainder,
-    // still honoring STRIX_QPF2K_T16K=0, STRIX_SERVE_T16K=0, and UMA/GTT fallback to T8192.
-    const bool single_pass_t16k = env_is(requested, "STRIX_QPF2K_T16K_SINGLE_PASS", "1") &&
+    // still honoring STRIX_QPF2K_T16K=0, STRIX_SERVE_T16K=0, and UMA/GTT fallback to T8192. Like the other exact
+    // organisation items, the baseline and STRIX_QPF2K_DEFAULTS=0 keep it off. Outside (8192, 16384] rows the
+    // switch selects nothing: a larger shape keeps the automatic rule and its reservations.
+    const bool organization_off = candidate.baseline || env_is(requested, "STRIX_BASELINE", "1") ||
+        [&] { const auto it = requested.find("STRIX_QPF2K_DEFAULTS"); return it != requested.end() && !it->second.empty() && it->second[0] == '0'; }();
+    const bool single_pass_t16k = env_is(requested, "STRIX_QPF2K_T16K_SINGLE_PASS", "1") && !organization_off &&
         !env_is(requested, "STRIX_QPF2K_T16K", "0") &&
         shape.prompt_rows > 8192U && shape.prompt_rows <= 16384U;
     if (shape.prompt_rows < 16384U && !single_pass_t16k) route.t16k_declined = "largest-request-below-16384";
@@ -1156,6 +1161,7 @@ inline PromptRoute resolve_prompt_route(Options& candidate, const Environment& r
     else if (single_pass_t16k || explicit_t16k || (!requested.contains("STRIX_QPF2K_T16K") && shape.prompt_rows >= t16k_prompt_threshold)) {
         candidate.known_prefix_prefill_rows = 16384U;
         route.t16k_policy_source = (single_pass_t16k || explicit_t16k) ? OptionSource::explicit_value : OptionSource::automatic;
+        route.t16k_single_pass = single_pass_t16k;
     } else route.t16k_declined = requested.contains("STRIX_QPF2K_T16K") ? "STRIX_QPF2K_T16K-disabled" :
         "largest-request-below-threshold-" + std::to_string(t16k_prompt_threshold);
     route.primary_rows = candidate.known_prefix_prefill_rows;
@@ -2043,9 +2049,11 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
                     { total=add(total,table->second); table_steady=table->second; table_reserved=true; }
             // A wide automatic owner must leave the file-backed table resident beside every requested slot:
             // without this bound one node at context 33,280 built 3 of 4 slots and re-read part of the table.
-            // STRIX_QPF2K_T16K=1 asks for the owner explicitly and keeps the plain bound.
+            // STRIX_QPF2K_T16K=1 asks for the owner explicitly and keeps the plain bound; so does
+            // STRIX_QPF2K_T16K_SINGLE_PASS=1, but only when it is what selected this owner (route.t16k_single_pass).
+            // With that switch set and a shape the automatic rule widens, the reservation stays.
             if(wide_owner && !candidate.ple_paged && !table_reserved && !env_is(requested,"STRIX_QPF2K_T16K","1") &&
-                !env_is(requested,"STRIX_QPF2K_T16K_SINGLE_PASS","1"))
+                !route.t16k_single_pass)
                 if(const auto table=required.organization.find("target_file_backed_unregistered_bytes");table!=required.organization.end())
                     { total=add(total,table->second); table_steady=table->second; }
             // Load peak: setup staging and the shared sidecar. The warm pass of an unreserved file-backed table only
@@ -2129,7 +2137,7 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
             } else if (!fp16_declined.empty()) arithmetic += "; automatic fp16 declined: " + fp16_declined;
             result.arithmetic_fallback = o.prefill_profile_automatic ? std::string() : fp16_declined;
             if (rows == 16384U && !measured) result.t16k_policy_source =
-                (env_is(requested,"STRIX_QPF2K_T16K","1") || env_is(requested,"STRIX_QPF2K_T16K_SINGLE_PASS","1")) ?
+                (env_is(requested,"STRIX_QPF2K_T16K","1") || route.t16k_single_pass) ?
                 OptionSource::explicit_value : OptionSource::automatic;
             // The admitted owner takes the same prefill organisation value as the single-request route.
             // STRIX_SERVE_PREFILL_ORG=0 (or the earlier rule, STRIX_SERVE_ROUTE=0) keeps the startup items only;

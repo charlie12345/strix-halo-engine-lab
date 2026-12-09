@@ -133,8 +133,7 @@ inline MiniServeCohort make_mini_device_cohort(
     if (kServeHip && serve::hip_verify_one_pass_requested(opt.tier != profile::Name::standard))
         std::cerr << "strix-verify-one-pass/v1 state " << (row_plan.one_pass_rows != 0U ? "on" : "unavailable")
                   << " rows " << row_plan.one_pass_rows << " packed " << packed_decode << " wide_rows " << wide_rows
-                  << " control " << serve::kVerifyOnePassControl << '
-';
+                  << " control " << serve::kVerifyOnePassControl << '\n';
     const serve::ResidentKvBudget slot_budget{budget.device_bytes, opt.kv_bytes, slot_cap};
     // A split round can stage packed windows across physical passes.
     const bool split_spec_default = (packed_decode && mixed_requested) ||

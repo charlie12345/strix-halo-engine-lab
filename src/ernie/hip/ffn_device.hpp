@@ -509,9 +509,12 @@ private:
             st != hipSuccess) return st;
         last_n_ = n;
         const unsigned slots = n * kTopK;
-        // Decode and verify still use the original slot launches. Wide prefill tiles reuse the weights and prune this
-        // rank's non-resident assignments from the shared device CSR while preserving the original output slots.
-        const unsigned tile = n > FfnTp::kRows ? pick_tile(n) : 0U;
+        // The one-rank tile choice (pick_tile: shared verify tiles, then the shared tile policy; one row = slot path).
+        // Tiles reuse the weights and prune this rank's non-resident assignments from the shared device CSR while
+        // preserving the original output slots; the slot path runs every slot, the peer's on the zero stand-in.
+        // Same bits for owned slots on both paths (expert_rows_plan.hpp); peer slots are +0 either way and the join
+        // never reads them.
+        const unsigned tile = pick_tile(n);
         const unsigned tile_bound = moe_core::expert_rows::tile_capacity(n, kTopK, kExperts, tile);
         dl::ExpertTiles tiles{};
         const std::uint32_t* ids = tp_->local_ids;

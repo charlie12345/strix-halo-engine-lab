@@ -406,6 +406,51 @@ void test_burst_prefix_pieces() {
           name + ": three lanes restored the 256-row boundary (" + std::to_string(restored) + ")");
 }
 
+// The same burst while another lane decodes (the bounded pieces are live): the producer's boundary (256 rows) lies
+// beyond its first 64-row piece. The scheduler announces the checkpoint ahead, the stepped layer holds those pieces
+// and makes the unbounded schedule's call to the checkpoint; no contract error, ids == solo, the followers restore.
+void test_burst_prefix_beyond_first_piece() {
+    const std::string name = "burst prefix beyond the first piece";
+    SteppingOps ops(4, 48U);
+    auto cfg = config(4, 7);
+    cfg.prefix_block = 64U;
+    cfg.prompt_piece_rows = 64U;
+    auto backend = ds::make_ds41_cohort(ops, cfg);
+    CohortLaneStore home(*backend, retention());
+    auto sched = ds::ds41_cohort_scheduling(cfg);
+    sched.lane_home = &home;
+    check(sched.prompt_slice_decoding == 64U, name + ": bounded pieces resolved");
+    CohortDecoder dec(*backend, sched);
+    std::vector<CohortRequest> reqs;
+    reqs.push_back(request(80U, prompt_of(12U, 3U), 80U));
+    dec.submit(reqs.front());
+    for (int s = 0; s < 4; ++s) dec.step();
+    const auto doc = prompt_of(300, 6);
+    for (std::uint32_t i = 0; i < 2; ++i) {
+        Rows p = doc;
+        p.push_back(20U + i);
+        reqs.push_back(request(81U + i, p, 10U));
+        dec.submit(reqs.back());
+    }
+    bool threw = false;
+    try {
+        dec.run();
+    } catch (const std::exception& ex) {
+        threw = true;
+        check(false, name + ": run threw (" + ex.what() + ")");
+    }
+    if (threw) return;
+    const auto res = dec.take_finished();
+    check(res.size() == reqs.size(), name + ": every request finished");
+    for (const auto& r : res)
+        for (const auto& q : reqs)
+            if (q.id == r.id)
+                check(r.error.empty() && r.ids == solo(q.prompt, static_cast<std::uint32_t>(q.max_tokens)),
+                      name + ": ids == solo for " + std::to_string(r.id) + (r.error.empty() ? "" : " (" + r.error + ")"));
+    check(dec.burst_prefix_checkpoints() == 1U, name + ": one boundary checkpoint (" +
+                                                std::to_string(dec.burst_prefix_checkpoints()) + ")");
+}
+
 void test_concurrent(std::uint32_t max_draft) {
     const std::string name = "concurrent lanes (max_draft " + std::to_string(max_draft) + ")";
     FakeOps ops(4);
@@ -1077,6 +1122,7 @@ int main() {
     test_stepped_joiner(true);
     test_stepped_joiner(false);
     test_burst_prefix_pieces();
+    test_burst_prefix_beyond_first_piece();
     test_concurrent(7);
     test_home();
     test_burst_prefix(true);

@@ -70,6 +70,16 @@ int main() {
         auto query = admitted();
         query.q8_0[tensor] = false;
         expect(!r1_input_rows(query), "a non-Q8_0 matrix keeps the per-tensor launches");
+        query.allow_qkv_z = true;
+        expect(r1_input_rows(query) == (tensor >= 2U), "partial mode still requires Q8_0 QKV and Z");
+    }
+    {
+        auto query = admitted();
+        query.allow_qkv_z = true;
+        query.q8_0 = {true, true, false, false};
+        expect(r1_input_rows(query), "partial mode admits exactly the two Q8_0 input matrices");
+        query.island_ledger = true;
+        expect(!r1_input_rows(query), "partial mode preserves the island ledger guard");
     }
     if (failures != 0) return EXIT_FAILURE;
     std::cout << "gdn R1 input rows admission: PASS\n";

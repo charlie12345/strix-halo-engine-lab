@@ -286,15 +286,16 @@ int default_variant(WeightFormat format, unsigned outputs, unsigned rows) {
         return 3;
     return format == WeightFormat::q4_k && m24 ? 12 : 4;
 }
-// STRIX_G4_ROWS_VOPD (read per call; unset/0 = off, 1 = on): the 4x16x2 two-tile shape (variant 14) runs its
-// multiply-add step as the shared hand-paired VOPD block. Same bytes (rows-linear device gate); issue schedule only.
+// STRIX_G4_ROWS_VOPD (read per call; unset/1 = on, 0 = off): the 4x16x2 two-tile shape (variant 14) runs its
+// multiply-add step as the shared hand-paired VOPD block. Same bytes (rows-linear device gate, 22,247 cases, and
+// the full-model exact-ab); issue schedule only.
 bool rows_vopd() {
     const auto* p = ::strix::levers::raw("STRIX_G4_ROWS_VOPD");
-    return p && std::string_view(p) == "1";
+    return !p || std::string_view(p) != "0";
 }
 template <WeightFormat Format, bool Gate, unsigned T, unsigned R, unsigned G, unsigned S = 1, bool M24 = false,
           bool Vopd = false>
-void launch(LinearView w, LinearView up, const float* x, unsigned rows, float* out, Queue q, unsigned* failure) {
+void launch_kernel(LinearView w, LinearView up, const float* x, unsigned rows, float* out, Queue q, unsigned* failure) {
     const dim3 grid((rows + R - 1U) / R, (w.outputs + tile_waves * T - 1U) / (tile_waves * T));
     const bool use_hardware_half = hardware_half();
     if constexpr (Vopd && Format != WeightFormat::q8_0) {
@@ -311,6 +312,18 @@ void launch(LinearView w, LinearView up, const float* x, unsigned rows, float* o
     }
     hipLaunchKernelGGL((rows_linear_kernel<Format, Gate, T, R, G, S, M24>), grid, dim3(256), 0, static_cast<hipStream_t>(q), w,
                        up, x, rows, out, failure, use_hardware_half);
+}
+// Every tile whose step is 16 rows x 4 outputs with two groups per barrier (variants 4, 9, 12, 14 and the fused
+// gate/up fallback of 16-18) takes the shared VOPD step when rows_vopd(); other shapes keep the compiler schedule.
+template <WeightFormat Format, bool Gate, unsigned T, unsigned R, unsigned G, unsigned S = 1, bool M24 = false>
+void launch(LinearView w, LinearView up, const float* x, unsigned rows, float* out, Queue q, unsigned* failure) {
+    if constexpr ((Gate ? 2U * T : T) == 4U && R == 16U && G == 2U && Format != WeightFormat::q8_0) {
+        if (rows_vopd()) {
+            launch_kernel<Format, Gate, T, R, G, S, M24, true>(w, up, x, rows, out, q, failure);
+            return;
+        }
+    }
+    launch_kernel<Format, Gate, T, R, G, S, M24>(w, up, x, rows, out, q, failure);
 }
 // Variants (outputs per wave, rows, groups per barrier): 4x16x4, 4x32x2, 8x16x4,
 // 2x32x2, 4x16x2, 4x16x1, 4x8x4, 8x8x2; two-tile stages 4x32x1, 4x16x2, 2x32x1;
@@ -347,12 +360,7 @@ void launch_variant(int variant, LinearView w, LinearView up, const float* x, un
     // 24-bit integer scale products in the decoder: 4x16x2, 2x32x2, 4x16x2 S2, 4x32x1 S2.
     case 12: launch<Format, Gate, Gate ? 2U : 4U, 16U, 2U, 1U, true>(w, up, x, rows, out, q, failure); break;
     case 13: launch<Format, Gate, Gate ? 1U : 2U, 32U, 2U, 1U, true>(w, up, x, rows, out, q, failure); break;
-    case 14:
-        if (rows_vopd())
-            launch<Format, Gate, Gate ? 2U : 4U, 16U, 2U, 2U, true, true>(w, up, x, rows, out, q, failure);
-        else
-            launch<Format, Gate, Gate ? 2U : 4U, 16U, 2U, 2U, true>(w, up, x, rows, out, q, failure);
-        break;
+    case 14: launch<Format, Gate, Gate ? 2U : 4U, 16U, 2U, 2U, true>(w, up, x, rows, out, q, failure); break;
     case 15: launch<Format, Gate, Gate ? 2U : 4U, 32U, 1U, 2U, true>(w, up, x, rows, out, q, failure); break;
     // Shared decoded weights (outputs x rows per wave): 8x8, 16x4, 32x2. The fused
     // gate/up tile has no shared form; it keeps 4x16x2 with two tiles and 24-bit decode.

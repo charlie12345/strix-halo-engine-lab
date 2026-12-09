@@ -415,15 +415,23 @@ void check_dfly_first() {
         void draft(std::span<const std::uint32_t>, std::uint32_t k, std::vector<std::uint32_t>& out) override { out.assign(k, 0U); }
         void accept(std::span<const std::uint32_t>) override {}
     } mtp_chain, block_chain;
-    const auto arms = [&](std::function<bool(std::uint64_t, std::uint32_t)> room, std::uint64_t prompt_tokens, bool pair) {
+    constexpr std::int64_t kMin = 8192;  // a policy threshold that admits DFly2 first (the model data's value is checked below)
+    const auto arms_at = [&](std::function<bool(std::uint64_t, std::uint32_t)> room, std::uint64_t prompt_tokens, bool pair,
+                             std::int64_t min_context) {
         strix::spec::ChainArm mtp{&mtp_chain, "mtp"};
         strix::spec::ChainArm block{&block_chain, "dfly", 2.5, true};
         block.available = std::move(room);
-        return hb::rows::ordered_arms(std::move(mtp), std::move(block), prompt_tokens, pair);
+        return hb::rows::ordered_arms(std::move(mtp), std::move(block), prompt_tokens, pair, min_context);
+    };
+    const auto arms = [&](std::function<bool(std::uint64_t, std::uint32_t)> room, std::uint64_t prompt_tokens, bool pair) {
+        return arms_at(std::move(room), prompt_tokens, pair, kMin);
     };
     const auto room = [](std::uint64_t, std::uint32_t width) { return width >= hb::rows::kBlockMinRows; };
-    constexpr std::uint64_t kLong = std::uint64_t{1} << 20;  // above any block_first_min_context
-    CHECK(hb::rows::dfly_first(kLong, false));                // model data: the policy admits DFly2 first at length
+    constexpr std::uint64_t kLong = std::uint64_t{1} << 20;
+    CHECK(hb::rows::dfly_first(kLong, false, kMin));
+    // Model data: 0 = never (k-hy4-t1: DFly2 first lost to MTP first at 8,192 and 32,500 on one node, ids equal).
+    CHECK(!hb::rows::dfly_first(kLong, false));
+    CHECK(arms_at(room, kLong, false, strix::hy4::draft_data::block_first_min_context)[0].name == "mtp");
     const auto first = arms(room, kLong, false);
     CHECK(first[0].name == "dfly" && first[1].name == "mtp");
     CHECK(first[0].probe_min_tokens == 0.0);  // the incumbent carries no probe gate

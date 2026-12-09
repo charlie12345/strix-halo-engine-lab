@@ -589,6 +589,24 @@ void test_pack_admission() {
         require(cell.value == "sp4t-attn" && outside.qualify == &weight::kAttentionHeadSP4TPolicy,
                 "outside the gate band TURBO runs the FAST cell sp4t-attn");
     }
+    // FAST band refinement (kMiniSp4GateFastBand, LadderRow::refines): inside 4,097..8,230 positions the FAST cell
+    // sp4t-attn is refined to the gate arm; outside it FAST keeps sp4t-attn, and TURBO (which nests FAST) keeps the gate.
+    for (const std::uint32_t positions : {4096U, 4097U, 8230U, 8231U}) {
+        const bool inside = positions >= 4097U && positions <= 8230U;
+        mini::MiniWeightOptions fast;
+        fast.tier.profile = profile::Name::fast;
+        fast.tier.env = automatic.tier.env;
+        const auto cell = mini::mini_request_lowbit_head(fast, "gfx1151", run, positions - 256U, positions, true);
+        require(cell.value == (inside ? "sp4t-attn-gate" : "sp4t-attn") &&
+                    fast.qualify == (inside ? &weight::kAttentionGateHeadSP4TPolicy : &weight::kAttentionHeadSP4TPolicy),
+                "FAST refines sp4t-attn to the gate arm only inside its 8K class band");
+        mini::MiniWeightOptions turbo;
+        turbo.tier.profile = profile::Name::turbo;
+        turbo.tier.env = automatic.tier.env;
+        const auto nested = mini::mini_request_lowbit_head(turbo, "gfx1151", run, positions - 256U, positions, true);
+        require(nested.value == (positions <= 8230U ? "sp4t-attn-gate" : "sp4t-attn"),
+                "TURBO contains the refined FAST cell and keeps its own gate band");
+    }
     const auto gate_adjacent = mini::mini_lowbit_pack_source(model, gate, nullptr);
     const auto gate_named = mini::mini_lowbit_pack_source(model, gate, path.string().c_str());
     require(std::filesystem::path(gate_adjacent.path) == path.parent_path() / mini::kMiniSp4GatePackFile &&

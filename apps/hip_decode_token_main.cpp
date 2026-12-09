@@ -6770,6 +6770,7 @@ static int run_decode_entry(
                 const auto stage_policy = model_metadata
                     ? strix::pair::read_stage_map_policy(*model_metadata, pair_geometry.layers)
                     : std::nullopt;
+                if (stage_policy) stage_policy->require_ranks(2U);   // this map is planned for the pair
                 const auto window_rows = std::max<std::uint32_t>(known_prefill_plan->logical_rows, 1U);
                 const auto attention_interval = static_cast<std::uint32_t>(model.full_attention_interval);
                 // A measured cost bucket (STRIX_QWEN_PF_PIPE_COSTS) prices the map, with half-layer cuts where it carries

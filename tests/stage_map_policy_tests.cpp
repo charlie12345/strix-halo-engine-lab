@@ -7,8 +7,10 @@
 #include <array>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 namespace md = strix::model_description;
@@ -290,6 +292,86 @@ void policy_to_ranked_map() {
 
 } // namespace
 
+// S2 - S5 of the review: inputs a planner cannot order are refused by name, not turned into a map.
+void review_edges() {
+    const auto any = [](std::uint32_t) { return true; };
+    constexpr std::array throttled{1.0, 0.8}, equal{1.0, 1.0};
+    constexpr double nan = std::numeric_limits<double>::quiet_NaN(), inf = std::numeric_limits<double>::infinity();
+    const std::vector<double> flat(8, 1.0);
+    // S2: non-finite or negative costs, with unequal and with equal rank speeds.
+    for (const double bad : {nan, inf, -inf, -1.0}) {
+        auto layers = flat;
+        layers[3] = bad;
+        for (const auto& speeds : {throttled, equal}) {
+            require(refusal([&] { (void)pair::balance_map_ranked(layers, 0.0, 1, any, speeds); }).find("finite and non-negative") !=
+                    std::string::npos, "a layer cost that is not a finite non-negative number is refused by name");
+            require(refusal([&] { (void)pair::balance_map_ranked(flat, bad, 1, any, speeds); }).find("finite and non-negative") !=
+                    std::string::npos, "a tail cost that is not a finite non-negative number is refused by name");
+        }
+        const auto map = pair::balance_map_ranked(flat, 0.0, 1, any, throttled);
+        require(refusal([&] { (void)pair::slowest_stage_ms(map, layers, 0.0, throttled); }).find("finite and non-negative") !=
+                std::string::npos && !refusal([&] { (void)pair::slowest_stage_ms(map, flat, bad, throttled); }).empty(),
+            "pricing a map refuses the same costs");
+    }
+    const auto priced = pair::balance_map_ranked(flat, 0.0, 1, any, throttled);
+    require(!refusal([&] { (void)pair::slowest_stage_ms(priced, flat, 0.0, std::array{1.0, 0.0}); }).empty() &&
+            !refusal([&] { (void)pair::slowest_stage_ms(priced, flat, 0.0, std::array{1.0, nan}); }).empty(),
+        "pricing a map refuses rank speeds it cannot divide by");
+    // Finite costs whose sum (or whose time on a very slow rank) is not finite cannot be ordered either.
+    const std::vector<double> huge(8, std::numeric_limits<double>::max() / 2.0);
+    require(refusal([&] { (void)pair::balance_map_ranked(huge, 0.0, 1, any, throttled); }).find("not finite") != std::string::npos &&
+            refusal([&] { (void)pair::balance_map_ranked(flat, 0.0, 1, any, std::array{1.0, 1e-308}); }).find("not finite") !=
+                std::string::npos, "an overflowing cost table is refused");
+    // Zero costs are legal (a layer without work) and still give a valid map.
+    std::vector<double> sparse(8, 0.0);
+    sparse[7] = 1.0;
+    require(pair::balance_map_ranked(sparse, 0.0, 1, any, throttled).stages() == 2U, "zero-cost layers are planned");
+
+    // S3: speeds so large that their sum overflows still share by their ratio; a subnormal sample is not a speed.
+    constexpr double big = std::numeric_limits<double>::max();
+    const auto shares = pair::rank_speed_shares(std::array{big, big / 2.0});
+    require(near(shares[0], 2.0 / 3.0) && near(shares[1], 1.0 / 3.0) && near(shares[0] + shares[1], 1.0),
+        "shares of very large speeds are their ratio, not zero");
+    const auto three = pair::rank_speed_shares(std::array{big, big, big / 2.0}, 0.1);
+    require(near(three[0], 0.4) && near(three[2], 0.2) && near(three[0] + three[1] + three[2], 1.0), "three large speeds");
+    pair::RankSpeedCalibration ranks(2);
+    ranks.observe(0, std::numeric_limits<double>::denorm_min(), 1.0);   // 1 / sample is infinite
+    require(!ranks.calibrated(), "a sample whose speed is not finite is not a sample");
+    ranks.observe(0, 10.0, 1.0);
+    ranks.observe(1, 20.0, 1.0);
+    const auto speeds = ranks.speeds();
+    require(ranks.calibrated() && speeds[0] == 1.0 && near(speeds[1], 0.5) && std::isfinite(speeds[0] + speeds[1]),
+        "calibrated speeds are finite");
+    require(!refusal([] { pair::RankSpeedCalibration apart(std::vector<double>{1e300, 1e-300}); }).empty(),
+        "prior speeds that cannot be compared are refused");
+
+    // S4: a policy built by hand with short tables is refused instead of indexed past its end.
+    pair::StageMapPolicy manual{2, 1, 4, {1.0, 1.0, 1.0, 1.0}};
+    manual.layer_ms_per_pair = {0.001, 0.001};
+    require(refusal([&] { (void)manual.layer_ms_at(100); }).find("one entry per layer cost") != std::string::npos,
+        "a short pair-cost table is refused");
+    manual.layer_ms_per_pair.clear();
+    manual.layer_cost = {{1.0, 0.0, 0.0}};
+    pair::StageCostModel costs;
+    costs.layers.resize(4);
+    require(refusal([&] { manual.apply_layer_costs(costs); }).find("one entry per layer cost") != std::string::npos,
+        "a short cost-vector table is refused");
+    manual.layer_cost.clear();
+    manual.layer_ms_per_pair = {0.0, 0.0, 0.0, 0.5};
+    require(manual.layer_ms_at(10) == std::vector<double>{1.0, 1.0, 1.0, 6.0}, "complete tables are applied");
+
+    // S5: declared rank speeds name every rank of the world the policy is bound to; a zero share takes no unit.
+    manual.rank_speed = {1.0, 0.8, 0.9};
+    require(refusal([&] { manual.require_ranks(2); }).find("declares 3 ranks, the placement has 2") != std::string::npos,
+        "three declared speeds are not a pair");
+    manual.require_ranks(3);
+    manual.rank_speed.clear();
+    manual.require_ranks(2);   // no declaration: equal ranks, any world
+    require(pair::apportion(8, std::array{1.0, 0.0}) == std::vector<std::uint32_t>{8, 0} &&
+            pair::apportion(8, std::array{0.0, 0.5, 0.5}) == std::vector<std::uint32_t>{0, 4, 4},
+        "a rank with a zero share receives no unit");
+}
+
 int main() {
     try {
         flat_declaration_is_unchanged();
@@ -299,6 +381,7 @@ int main() {
         shares_and_apportionment();
         calibration();
         policy_to_ranked_map();
+        review_edges();
     } catch (const std::exception& e) {
         std::cerr << "stage_map_policy_tests: " << e.what() << '\n';
         return 1;

@@ -5,10 +5,17 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <limits>
 #include <numeric>
 #include <optional>
 #include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <variant>
 #include <vector>
 
 namespace strix::pair {
@@ -34,9 +41,22 @@ struct StageMapPolicy {
     // The flat declaration replaces only the row cost: the causal-pair, seam and tail prices keep their existing
     // sources. A vector declaration also places each layer's half cut at its mixer share, and a declared pair cost
     // replaces the layer's pair price (all of it before the half cut: pairs are attention work).
+    // The parser fills the optional vectors with one entry per layer; a policy built by hand must do the same.
+    void require_layer_tables() const {
+        if ((!layer_cost.empty() && layer_cost.size() != layer_ms_per_row.size()) ||
+            (!layer_ms_per_pair.empty() && layer_ms_per_pair.size() != layer_ms_per_row.size()))
+            throw std::invalid_argument("pair stage policy: layer_cost and layer_ms_per_pair need one entry per layer cost");
+    }
+    // Where the policy is bound to a world: declared rank speeds name every rank of it, no more and no fewer.
+    void require_ranks(std::size_t world) const {
+        if (!rank_speed.empty() && rank_speed.size() != world)
+            throw std::invalid_argument("pair stage policy: rank_speed declares " + std::to_string(rank_speed.size()) +
+                                        " ranks, the placement has " + std::to_string(world));
+    }
     void apply_layer_costs(StageCostModel& costs) const {
         if (layer_ms_per_row.size() != costs.layers.size())
             throw std::invalid_argument("pair stage policy: wrong number of layer costs");
+        require_layer_tables();
         for (std::size_t layer = 0; layer < layer_ms_per_row.size(); ++layer) {
             costs.layers[layer].ms_per_row = layer_ms_per_row[layer];
             if (!layer_cost.empty()) costs.layers[layer].first_half_row_share = layer_cost[layer].first_half_share();
@@ -49,6 +69,7 @@ struct StageMapPolicy {
     // Row cost of every layer for a window that starts after `context_rows` rows: the declared row cost plus the
     // pair cost of one row against that context (balance_map and balance_map_ranked take one number per layer).
     [[nodiscard]] std::vector<double> layer_ms_at(std::uint64_t context_rows) const {
+        require_layer_tables();
         auto out = layer_ms_per_row;
         for (std::size_t layer = 0; layer < layer_ms_per_pair.size(); ++layer)
             out[layer] += layer_ms_per_pair[layer] * static_cast<double>(context_rows);
@@ -148,6 +169,16 @@ struct StageMapPolicy {
     return policy;
 }
 
+namespace detail {
+// Stage costs a planner may price: finite and non-negative. A NaN or an infinity would otherwise end as "no legal
+// cuts" or as a map returned as if it were optimal.
+inline void require_stage_costs(std::span<const double> layer_ms, double tail_ms) {
+    if (!std::isfinite(tail_ms) || tail_ms < 0.0 ||
+        std::ranges::any_of(layer_ms, [](double ms) { return !std::isfinite(ms) || ms < 0.0; }))
+        throw std::invalid_argument("pair stage map: layer and tail costs must be finite and non-negative");
+}
+} // namespace detail
+
 // balance_map for ranks of unequal speed. Stage s runs on rank s % world (world = rank_speed.size()) and takes its
 // layers' time divided by that rank's relative speed; the cuts minimise the slowest stage. Equal speeds give exactly
 // the cuts of balance_map. Scheduling only: every layer sees the same windows in prompt order, so the bits do not
@@ -157,6 +188,7 @@ struct StageMapPolicy {
     const auto world = static_cast<unsigned>(rank_speed.size());
     if (world < 2U || std::ranges::any_of(rank_speed, [](double s) { return !std::isfinite(s) || !(s > 0.0); }))
         throw std::invalid_argument("pair stage map: rank speeds must be finite and positive, one per rank");
+    detail::require_stage_costs(layer_ms, tail_ms);
     if (std::ranges::all_of(rank_speed, [&](double s) { return s == rank_speed.front(); }))
         return balance_map(layer_ms, tail_ms, v, legal, world);
     const auto layers = static_cast<std::uint32_t>(layer_ms.size());
@@ -164,6 +196,10 @@ struct StageMapPolicy {
     const std::uint32_t stages = world * v;
     std::vector<double> prefix(layers + 1U, 0.0);
     for (std::uint32_t l = 0; l < layers; ++l) prefix[l + 1U] = prefix[l] + layer_ms[l];
+    // Finite inputs can still sum, or divide by a small speed, to infinity: such a table cannot be ordered.
+    const double slowest_rank = *std::ranges::min_element(rank_speed);
+    if (!std::isfinite((prefix[layers] + tail_ms) / slowest_rank))
+        throw std::invalid_argument("pair stage map: layer costs over rank speeds are not finite");
     // Stage k (1-based) covers layers [a, b) on rank (k - 1) % world.
     const auto stage_ms = [&](std::uint32_t k, std::uint32_t a, std::uint32_t b) {
         return (prefix[b] - prefix[a] + (b == layers ? tail_ms : 0.0)) / rank_speed[(k - 1U) % world];
@@ -196,6 +232,9 @@ struct StageMapPolicy {
     std::span<const double> rank_speed) {
     if (map.layers() != layer_ms.size() || map.world != rank_speed.size())
         throw std::invalid_argument("pair stage map: the map, the layer costs and the rank speeds differ in size");
+    detail::require_stage_costs(layer_ms, tail_ms);
+    if (std::ranges::any_of(rank_speed, [](double s) { return !std::isfinite(s) || !(s > 0.0); }))
+        throw std::invalid_argument("pair stage map: rank speeds must be finite and positive, one per rank");
     double slowest = 0.0;
     for (std::uint32_t s = 0; s < map.stages(); ++s) {
         if (map.cuts[s].half || map.cuts[s + 1U].half)
@@ -218,18 +257,22 @@ struct StageMapPolicy {
         throw std::invalid_argument("rank speed shares: min_share must lie in [0, 1 / ranks]");
     std::vector<double> shares(ranks, 1.0 / static_cast<double>(ranks));
     if (std::ranges::all_of(rank_speed, [&](double s) { return s == rank_speed.front(); })) return shares;
+    // Relative to the fastest rank, so a sum of large finite speeds cannot overflow.
+    const double fastest = *std::ranges::max_element(rank_speed);
+    std::vector<double> relative(ranks);
+    for (std::size_t r = 0; r < ranks; ++r) relative[r] = rank_speed[r] / fastest;
     // Ranks pinned at the floor keep it; the rest share what remains by speed. At most `ranks` rounds.
     std::vector<bool> pinned(ranks, false);
     for (std::size_t round = 0; round < ranks; ++round) {
         double free_speed = 0.0, remaining = 1.0;
         for (std::size_t r = 0; r < ranks; ++r) {
             if (pinned[r]) remaining -= min_share;
-            else free_speed += rank_speed[r];
+            else free_speed += relative[r];
         }
         bool changed = false;
         for (std::size_t r = 0; r < ranks; ++r) {
             if (pinned[r]) { shares[r] = min_share; continue; }
-            shares[r] = remaining * rank_speed[r] / free_speed;
+            shares[r] = remaining * relative[r] / free_speed;
             if (shares[r] < min_share) { pinned[r] = true; changed = true; }
         }
         if (!changed) break;
@@ -238,7 +281,7 @@ struct StageMapPolicy {
 }
 
 // `count` indivisible units (experts) by `shares`: largest remainder, ties to the lower rank. With count >= ranks
-// every rank keeps at least one unit.
+// every rank with a positive share keeps at least one unit; a rank whose share is exactly 0 receives none.
 [[nodiscard]] inline std::vector<std::uint32_t> apportion(std::uint32_t count, std::span<const double> shares) {
     const auto ranks = shares.size();
     const double sum = std::accumulate(shares.begin(), shares.end(), 0.0);
@@ -260,7 +303,7 @@ struct StageMapPolicy {
     }
     if (count >= ranks)
         for (std::size_t r = 0; r < ranks; ++r) {
-            if (units[r] != 0U) continue;
+            if (units[r] != 0U || !(shares[r] > 0.0)) continue;
             const auto donor = static_cast<std::size_t>(std::ranges::max_element(units) - units.begin());
             --units[donor];
             ++units[r];
@@ -273,6 +316,7 @@ struct StageMapPolicy {
 // rank). speeds() is relative to the fastest rank (1.0); until every rank has a sample it reports the prior. The
 // deadband keeps a map or an expert partition from following noise: rebalance_due() turns true only when some
 // rank's speed moved by more than `deadband` (relative) from the speeds last adopted with rebalance().
+// Not thread-safe: one owner observes and reads it, or the caller serialises every call.
 class RankSpeedCalibration {
 public:
     explicit RankSpeedCalibration(std::size_t ranks, double alpha = 0.15, double deadband = 0.03)
@@ -284,11 +328,14 @@ public:
             std::ranges::any_of(adopted_, [](double s) { return !std::isfinite(s) || !(s > 0.0); }))
             throw std::invalid_argument("rank speed calibration: two or more ranks, alpha in (0, 1], deadband >= 0");
         normalise(adopted_);
+        if (std::ranges::any_of(adopted_, [](double s) { return !(s > 0.0); }))
+            throw std::invalid_argument("rank speed calibration: prior speeds are too far apart to compare");
     }
     void observe(std::size_t rank, double busy_ms, double work) {
         if (rank >= ms_per_unit_.size()) throw std::out_of_range("rank speed calibration: rank outside the world");
         const double sample = busy_ms / work;
-        if (!std::isfinite(sample) || !(sample > 0.0)) return;   // an idle or unmeasured step is not a sample
+        // An idle or unmeasured step is not a sample, nor is one whose speed (1 / sample) is not a finite number.
+        if (!std::isfinite(sample) || !(sample > 0.0) || !std::isfinite(1.0 / sample)) return;
         auto& estimate = ms_per_unit_[rank];
         estimate = estimate > 0.0 ? estimate + alpha_ * (sample - estimate) : sample;
     }

@@ -819,14 +819,17 @@ top_k = 1
 }
 } // namespace
 
-// Shares may follow the ranks' measured speeds, and a fraction list names every rank. The optional prefill stage map
+// A fraction list names every rank; shares that follow measured rank speeds are refused until an engine binds them. The optional prefill stage map
 // is checked against the declared layer count at inspection, vectors included.
 void asymmetric_shares_and_stage_costs() {
     const std::string head = "[multi_device]\nversion = 1\n[multi_device.forms.tensor]\nranks = 2\n";
-    for (const char* mode : {"'auto'", "'rank-speed'", "[0.56, 0.44]"})
+    for (const char* mode : {"'auto'", "[0.56, 0.44]"})
         require(policy(head + "expert_shares = " + mode + "\n").forms.contains(md::Form::tensor),
                 std::string("expert_shares = ") + mode + " parses");
-    refuses([&] { (void)policy(head + "expert_shares = 'fastest'\n"); }, "\"auto\", \"rank-speed\" or an array of fractions");
+    // No engine reads a rank-speed split: accepting the word would silently run the "auto" split.
+    refuses([&] { (void)policy(head + "expert_shares = 'rank-speed'\n"); },
+            "expert_shares = \"rank-speed\" is not executed by any engine yet");
+    refuses([&] { (void)policy(head + "expert_shares = 'fastest'\n"); }, "\"auto\" or an array of fractions");
     refuses([&] { (void)policy(head + "expert_shares = [0.4, 0.3, 0.3]\n"); }, "one fraction per rank (2)");
     refuses([] { (void)policy("[multi_device]\nversion = 1\n[multi_device.forms.tensor]\nranks = 3\n"
                               "expert_shares = [0.5, 0.5]\n"); }, "one fraction per rank (3)");

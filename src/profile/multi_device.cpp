@@ -169,10 +169,13 @@ FormSpec parse_form_spec(Form form, const Value& v, const std::string& path) {
                 }
                 if (list->size() < 2 || sum < 0.999 || sum > 1.001) refuse(at + " fractions must sum to 1");
                 declared_shares = list->size();
-            // "auto": the binding's own split. "rank-speed": proportional to the ranks' measured speeds
-            // (pair::rank_speed_shares over a pair::RankSpeedCalibration), so unequal nodes share by what each does.
-            } else if (text(item, at) != "auto" && text(item, at) != "rank-speed")
-                refuse(at + " must be \"auto\", \"rank-speed\" or an array of fractions");
+            // "auto": the binding's own split. "rank-speed" (shares proportional to the ranks' measured speeds,
+            // pair::rank_speed_shares over a pair::RankSpeedCalibration) is planner data that no engine binds yet:
+            // it is refused by name, so a model that declares it does not silently run the "auto" split.
+            } else if (text(item, at) == "rank-speed")
+                refuse(at + " = \"rank-speed\" is not executed by any engine yet; declare \"auto\" or one fraction per rank");
+            else if (text(item, at) != "auto")
+                refuse(at + " must be \"auto\" or an array of fractions");
         } else if (key == "wire") {
             allowed({Form::layers, Form::tensor, Form::speculation, Form::hybrid_ep_tp, Form::prefill_decode});
             spec.wire = one_of(item, at, kWires);

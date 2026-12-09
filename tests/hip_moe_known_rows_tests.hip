@@ -8,6 +8,7 @@
 #include "strix/execution_plan.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_moe_experts_launcher.hpp"
+#include "strix/moe_q4k_a8_contract.hpp"
 #include "strix/hip_setup_quiescence.hpp"
 #include "strix/deferred_moe_status.hpp"
 #include "strix/moe_plan.hpp"

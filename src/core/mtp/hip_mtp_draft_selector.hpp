@@ -2,17 +2,19 @@
 
 #include "strix/hip_argmax_core.hpp"
 #include "strix/spec/mtp/mtp_draft_cut.hpp"
+#include "strix/spec/mtp/mtp_draft_head_memory.hpp"
 
 #include <cmath>
 #include <cstdint>
 
 namespace strix::mtp_draft_selector {
 
-inline constexpr unsigned threads=256;
-inline constexpr std::uint32_t max_slots=16;
+inline constexpr unsigned threads=spec::mtp_draft_selector_threads;
+inline constexpr std::uint32_t max_slots=spec::mtp_draft_selector_max_slots;
 
 // second: the largest finite logit after the selected row (-inf when none; runner-up kernels only).
 struct Partial {float value;std::uint32_t token,bad,valid;float sum,second;};
+static_assert(sizeof(Partial)==spec::mtp_draft_selector_partial_bytes,"draft head admission charge prices Partial");
 // cut: the armed device cut's chain depth plus one (0: no cut), stored before `completed`.
 struct Reply {std::uint32_t tokens[max_slots];std::uint32_t status;float probabilities[max_slots];std::uint32_t completed;
     float runner_up[max_slots];std::uint32_t cut;};

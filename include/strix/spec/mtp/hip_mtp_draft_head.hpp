@@ -150,6 +150,9 @@ public:
     // chosen pack and core64k.bin when no pack is chosen; STRIX_MTP_DRAFT_CORE=<N>k forces core<N>k.bin.
     [[nodiscard]] static std::string resolve_vocabulary_spec(const std::string& spec,
         std::span<const std::uint32_t> prompt,std::uint32_t vocabulary,std::string& chosen);
+    // Upper bound on the ids of any resolution of `spec` (any prompt) after read_token_file, at most `vocabulary`;
+    // 0 for an empty spec. For admission charges: never throws, and an unreadable entry counts as the vocabulary.
+    [[nodiscard]] static std::uint64_t vocabulary_capacity_bound(const std::string& spec,std::uint32_t vocabulary) noexcept;
 private:
     void wait_published(std::uint32_t step,void* stream,bool or_cut) const;
     struct Impl;

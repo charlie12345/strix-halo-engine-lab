@@ -1,7 +1,10 @@
 #include "../apps/hip_decode_options.hpp"
 #include "../apps/qwen_tiled_prompt_plan.hpp"
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -626,8 +629,63 @@ void request_draft_head_contract(){
     require(!file.full && file.base_tokens==listed,"a resolved draft vocabulary is kept as the head's base rows");
 }
 
+// The per-slot draft charge covers every head mtp_request_draft_head can build, for any prompt and either sampler.
+void request_draft_head_bytes_contract(){
+    using namespace strix::decode_cli;
+    namespace fs=std::filesystem;
+    const auto dir=fs::temp_directory_path()/("strix-draft-vocab-"+std::to_string(std::random_device{}()));
+    fs::create_directories(dir);
+    const auto write_ids=[&](const char* name,std::uint32_t first,std::uint32_t count){
+        std::ofstream out(dir/name,std::ios::binary);
+        for(std::uint32_t i=0;i<count;++i){const auto id=first+i;
+            const char b[4]={static_cast<char>(id&0xFFU),static_cast<char>((id>>8U)&0xFFU),
+                static_cast<char>((id>>16U)&0xFFU),static_cast<char>((id>>24U)&0xFFU)};
+            out.write(b,4);}
+    };
+    constexpr std::uint32_t vocab=8192,hidden=256;
+    write_ids("core32k.bin",0,1000);write_ids("pack-es16k.bin",3000,400);write_ids("pack-de16k.bin",5000,700);
+    const auto spec="auto:"+dir.string();
+    require(strix::HipMtpDraftHead::vocabulary_capacity_bound(spec,vocab)==1700U,"auto: bound = core + largest pack");
+    require(strix::HipMtpDraftHead::vocabulary_capacity_bound(spec+"/core32k.bin,prefix:300",vocab)==vocab,
+        "an unreadable entry counts as the whole vocabulary");
+    require(strix::HipMtpDraftHead::vocabulary_capacity_bound((dir/"core32k.bin").string()+",prefix:300",vocab)==1300U,
+        "a list bound is the sum of its entries");
+    require(strix::HipMtpDraftHead::vocabulary_capacity_bound("",vocab)==0U,"no configured vocabulary: no rows");
+    const auto shape_of=[&](const strix::HipMtpDraftHeadConfig& c){
+        strix::spec::MtpDraftHeadShape s;s.full=c.full;s.vocabulary=vocab;
+        s.capacity=c.base_tokens.size()+c.context_capacity;s.row_bytes=hidden/32U*(c.q4?18U:34U);
+        return strix::spec::mtp_draft_head_bytes(s);
+    };
+    std::vector<std::vector<std::uint32_t>> prompts{{},{1,2,3}};
+    for(std::uint32_t i=0;i<400;++i) prompts.back().push_back(3000U+i%400U);  // selects the es pack
+    for(const auto cap:{0U,512U,vocab+5U}) for(const bool q4:{false,true}) for(const std::uint32_t context:{0U,64U})
+    for(const bool configured:{false,true}) {
+        MtpCliOptions m;m.draft_q4=q4;m.draft_context_vocab=context;m.decode_policy.proposal_vocabulary_rows=cap;
+        if(configured) m.draft_vocab=spec;
+        const auto charge=mtp_request_draft_head_bytes(m,vocab,hidden,false);
+        for(const auto& prompt:prompts) for(const bool sampled:{false,true}) {
+            std::string chosen;std::vector<std::uint32_t> base;
+            if(configured) base=strix::HipMtpDraftHead::read_token_file(
+                strix::HipMtpDraftHead::resolve_vocabulary_spec(m.draft_vocab,prompt,vocab,chosen),vocab);
+            require(charge>=shape_of(mtp_request_draft_head(m,prompt,vocab,base,sampled)),
+                "the draft charge covers the head a request builds");
+        }
+    }
+    // Preset shape (auto: + Q4_0 rows + 4096 context rows + 32768-row proposal cap) at the Qwen4 vocabulary: here the
+    // proposal head prices the slot, far below the full-vocabulary bound vocab*(row+77).
+    MtpCliOptions preset;preset.draft_vocab=spec;preset.draft_q4=true;preset.draft_context_vocab=4096;
+    preset.decode_policy.proposal_vocabulary_rows=32768;
+    const auto exact=mtp_request_draft_head_bytes(preset,248320,2048,false);
+    require(exact==strix::spec::mtp_draft_head_bytes({false,32768,248320,1152,false}),
+        "proposal cap 32768 > 1700 + 4096 configured rows: the proposal head prices the slot");
+    require(exact<248320ULL*(1152U+77U),"the exact charge is below the full-vocabulary bound");
+    require(mtp_request_draft_head_bytes(preset,248320,2048,true)>exact,"the runner-up diagnostic is charged");
+    std::error_code ignored;fs::remove_all(dir,ignored);
+}
+
 int main(){try{
     request_draft_head_contract();
+    request_draft_head_bytes_contract();
     {
         // Window-cost table key: drafting sources and front-end settings do not split the persisted window costs;
         // settings that change a window's work still do.

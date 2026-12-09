@@ -57,6 +57,7 @@
 #include "strix/spec/mtp/mtp_window_schedule.hpp"
 #include "strix/spec/mtp/mtp_confidence_depth.hpp"
 #include "strix/spec/mtp/hip_mtp_draft_head.hpp"
+#include "strix/spec/mtp/mtp_draft_head_memory.hpp"
 #include <cerrno>
 #include <charconv>
 #include <fstream>
@@ -342,6 +343,26 @@ inline HipMtpDraftHeadConfig mtp_request_draft_head(const MtpCliOptions& options
     draft.q4 = options.draft_q4;
     if (!sampled_request) apply_mtp_proposal_policy(draft, options, prompt, vocabulary);
     return draft;
+}
+// Bytes of the largest draft head mtp_request_draft_head can build for one request: the configured head (sampled, or a
+// greedy request whose proposal set is empty) or the proposal head of a greedy request (at most its row cap, base plus
+// context). Compact rows are Q4_0 (hidden/32*18) or Q8_0 (hidden/32*34, which also bounds the smaller IU4 row).
+inline std::uint64_t mtp_request_draft_head_bytes(const MtpCliOptions& options, std::uint32_t vocabulary,
+    std::uint32_t hidden, bool runner_up) {
+    const auto row = [&](bool q4) { return static_cast<std::uint64_t>(hidden / 32U) * (q4 ? 18U : 34U); };
+    spec::MtpDraftHeadShape configured;
+    configured.full = options.draft_vocab.empty() && !options.draft_context_vocab;
+    configured.vocabulary = vocabulary; configured.runner_up = runner_up; configured.row_bytes = row(options.draft_q4);
+    configured.capacity = std::min<std::uint64_t>(vocabulary,
+        HipMtpDraftHead::vocabulary_capacity_bound(options.draft_vocab, vocabulary) + options.draft_context_vocab);
+    auto bytes = spec::mtp_draft_head_bytes(configured);
+    if (const auto cap = std::min(vocabulary, options.decode_policy.proposal_vocabulary_rows)) {
+        spec::MtpDraftHeadShape proposal;
+        proposal.capacity = cap; proposal.vocabulary = vocabulary; proposal.runner_up = runner_up;
+        proposal.row_bytes = row(options.draft_q4 || options.decode_policy.proposal_q4_0);
+        bytes = std::max(bytes, spec::mtp_draft_head_bytes(proposal));
+    }
+    return bytes;
 }
 inline bool mtp_history_sampling_admissible(const MtpCliOptions& m) noexcept {
     return !m.sample_options || (m.sample_speculation && !m.ngram_wide_only &&

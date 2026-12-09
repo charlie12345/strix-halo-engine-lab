@@ -3,7 +3,8 @@
 // of 1, 4 and 8 lanes with replayed spans: after every round the device index images, token arena and sizes equal the
 // host's byte for byte, and every device proposal equals the host proposal (count, tokens, match length, source end).
 // A second part uploads the host images of a 1 Mi-token history (4 MiB index) and compares device queries with the
-// host. No model.
+// host; a third queries index images of arbitrary words (never cleared, and entries with position field 0 under the
+// query's own tags). No model.
 // Prints one PASS / FAIL line; exit 0 only on PASS (exit 77: no device (ctest skip); exit 2: runtime error).
 #include "spec/lookup/device_paged_lookup_hip.hpp"
 
@@ -202,6 +203,69 @@ void run_million() {
     std::printf("hip_device_paged_lookup_tests: 1 Mi history, 200 queries, %llu hits\n", static_cast<unsigned long long>(hits));
 }
 
+// Index images of arbitrary content: a device query equals the host statement on the same image (real matches or none)
+// and reads nothing out of range. Image 0 is random words (memory that was never cleared); the others hold, in every way
+// of the four probed sets, an entry with the query's own tag and a chosen position field (0, the ends of the field, the
+// committed end), then the slot's real entries with random position fields.
+void run_arbitrary_index() {
+    Cohort cohort(1U, 4U, 4U * paged::kHistoryPageTokens);
+    std::mt19937 random(53U);
+    auto& slot = *cohort.host[0];
+    std::vector<std::uint32_t> h;
+    for (std::uint32_t i = 0; i < 3500U; ++i) {
+        h.push_back(static_cast<std::uint32_t>(random() % 2U));
+        static_cast<void>(slot.append(h.back()));
+    }
+    const std::uint32_t zero = 0U, size = slot.size(), room = 15U, log2 = cohort.sets_log2;
+    DeviceBuffer<std::uint32_t> d_lane_slot(1U), d_pending(1U), d_room(1U);
+    DeviceBuffer<paged::Proposal> d_proposal(1U);
+    d_lane_slot.upload(&zero, 1U);
+    d_room.upload(&room, 1U);
+    cohort.upload_tables();
+    cohort.tokens.upload(cohort.arena.data(), std::size_t{cohort.pages} << paged::kHistoryPageShift);
+    cohort.sizes.upload(&size, 1U);
+    const std::uint32_t fields[] = {0U, 1U, 2U, size - 1U, size, size + 1U, size + 2U, 0x100000U, 0x1ffffeU, 0x1fffffU};
+    std::vector<std::uint32_t> image(paged::index_entries(log2));
+    std::uint64_t queries = 0, hits = 0;
+    for (std::uint32_t round = 0; round < 60U; ++round) {
+        const std::uint32_t pending = static_cast<std::uint32_t>(random() % 2U);
+        if (round == 0U) {
+            for (auto& word : image) word = static_cast<std::uint32_t>(random());
+        } else if (round <= std::size(fields) || round % 2U == 0U) {
+            const std::uint32_t field = round <= std::size(fields) ? fields[round - 1U] : 1U + static_cast<std::uint32_t>(random() % size);
+            std::fill(image.begin(), image.end(), 0U);
+            for (std::uint32_t j = 0; j < paged::kProbes; ++j) {
+                const std::uint32_t last = size - j;
+                const auto view = slot.view();
+                const std::uint32_t hash = paged::trigram_hash(view.query(last - 2U, pending), view.query(last - 1U, pending),
+                    view.query(last, pending));
+                for (std::uint32_t way = 0; way < paged::kWays; ++way)
+                    image[std::size_t{paged::set_of(hash, log2)} * paged::kWays + way] = (paged::tag_of(hash) << paged::kPositionBits) | field;
+            }
+        } else {
+            image.assign(slot.index().begin(), slot.index().end());
+            for (auto& word : image)
+                if (word != 0U && random() % 2U == 0U)
+                    word = (word & ~paged::kPositionMask) | (static_cast<std::uint32_t>(random()) % (size + 8U));
+        }
+        cohort.indexes.upload(image.data(), image.size());
+        d_pending.upload(&pending, 1U);
+        paged::hip::QueryArgs query{cohort.device(), d_lane_slot.data, d_pending.data, d_room.data, d_proposal.data, 1U};
+        hok(paged::hip::enqueue_query(query, nullptr), "arbitrary index query launch");
+        hok(hipDeviceSynchronize(), "arbitrary index sync");
+        paged::Proposal host;
+        paged::propose(image.data(), log2, slot.view(), pending, room, host);
+        check(same(d_proposal.download()[0], host), "device proposal on an arbitrary index image equals the host statement");
+        if (round >= 1U && round <= std::size(fields) && fields[round - 1U] == 0U)
+            check(host.match_length == 0U && host.count == 0U, "an entry with position field 0 is not a source");
+        hits += host.match_length != 0U;
+        ++queries;
+    }
+    check(hits >= 5U, "arbitrary index images still produced verified matches");  // host side of this loop: 17 of 60
+    std::printf("hip_device_paged_lookup_tests: arbitrary index images, %llu queries, %llu verified matches\n",
+        static_cast<unsigned long long>(queries), static_cast<unsigned long long>(hits));
+}
+
 }  // namespace
 
 int main() {
@@ -215,6 +279,7 @@ int main() {
     run_cohort(4U, 2U);
     run_cohort(8U, 3U);
     run_million();
+    run_arbitrary_index();
     if (g_failures != 0) {
         std::printf("hip_device_paged_lookup_tests: FAIL (%d)\n", g_failures);
         return 1;

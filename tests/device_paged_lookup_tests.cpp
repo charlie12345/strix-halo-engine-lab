@@ -1,7 +1,7 @@
 // Host unit and oracle tests of the paged-history trigram lookup (strix/spec/lookup/device_paged_lookup.hpp): the
 // query against an exhaustive scan (longest suffix >= 6, newest source on a tie) whenever no index set has evicted,
 // against an independent model of the 4-way sets always, soundness of every proposal, the copy bounds by cohort width,
-// lane retirement, the multi-slot token
+// arbitrary and corrupted index images, lane retirement, the multi-slot token
 // arena, the index sizing by slot capacity, and histories of 1 Mi tokens (a source ~1 Mi tokens back, and measured
 // retention of a high-entropy history at each index size). Prints one PASS line; exit 0 only on PASS.
 #include "strix/spec/lookup/device_paged_lookup.hpp"
@@ -355,6 +355,66 @@ void check_retirement() {
     require(paged::retire_matched_lanes(proposals, 1U).matched == 1U, "a single stream with a match retires");
 }
 
+// Any index content is safe: every proposal from an arbitrary index image is a real match or none. Covers random
+// words, entries whose tag matches the query with position field 0 (the form insert() never writes), positions past the
+// committed end, and positions at both ends of the field.
+void check_arbitrary_index() {
+    std::mt19937 random(77U);
+    std::uint64_t proposals = 0, matches = 0;
+    for (std::uint32_t trial = 0; trial < 60U; ++trial) {
+        Stream s(4U);
+        const std::uint32_t log2 = s.slot.sets_log2(), length = 3U + static_cast<std::uint32_t>(random() % 3000U);
+        for (std::uint32_t i = 0; i < length; ++i) s.append(static_cast<std::uint32_t>(random() % (trial % 2U ? 2U : 3000U)));
+        const auto view = s.slot.view();
+        std::vector<std::uint32_t> image(s.slot.index().begin(), s.slot.index().end());
+        const auto ask = [&](std::uint32_t pending) {
+            Proposal p;
+            paged::propose(image.data(), log2, view, pending, 15U, p);
+            check_sound(s.h, pending, 15U, p);
+            ++proposals;
+            matches += p.match_length != 0U;
+            return p;
+        };
+        const std::uint32_t pending = s.h[random() % s.h.size()];
+        // The four query trigrams and their tags.
+        std::vector<std::uint32_t> hashes;
+        for (std::uint32_t j = 0; j < 4U && s.h.size() >= j + 2U; ++j) {
+            const auto last = s.h.size() - j;
+            hashes.push_back(paged::trigram_hash(query_token(s.h, pending, last - 2U), query_token(s.h, pending, last - 1U),
+                query_token(s.h, pending, last)));
+        }
+        const auto plant = [&](std::uint32_t position_field) {
+            for (const auto hash : hashes)
+                for (std::uint32_t way = 0; way < 4U; ++way)
+                    image[std::size_t{paged::set_of(hash, log2)} * 4U + way] = (paged::tag_of(hash) << 21U) | position_field;
+        };
+        // 1. Position field 0 under a matching tag in every way of every probed set: no source, no read.
+        plant(0U);
+        require(ask(pending).match_length == 0U, "an entry with position field 0 is not a source");
+        // 2. Fields at the ends of the range and around the committed end.
+        for (const std::uint32_t field : {1U, 2U, 3U, length - 1U, length, length + 1U, length + 2U, length + 5U, 0x100000U,
+                 0x100001U, 0x1ffffdU, 0x1ffffeU, 0x1fffffU}) {
+            plant(field);
+            static_cast<void>(ask(pending));
+        }
+        // 3. Every in-range field under a matching tag: each candidate is verified against the history.
+        for (std::uint32_t field = 1U; field <= length + 4U; field += 1U + length / 97U) {
+            plant(field);
+            static_cast<void>(ask(pending));
+        }
+        // 4. Random words everywhere (an image that was never cleared).
+        for (auto& word : image) word = static_cast<std::uint32_t>(random());
+        for (std::uint32_t q = 0; q < 8U; ++q) static_cast<void>(ask(s.h[random() % s.h.size()]));
+        // 5. Random low position fields with the tag of the real entry kept (plausible stale entries).
+        image.assign(s.slot.index().begin(), s.slot.index().end());
+        for (auto& word : image)
+            if (word != 0U && random() % 2U == 0U) word = (word & ~paged::kPositionMask) | (static_cast<std::uint32_t>(random()) % (length + 8U));
+        for (std::uint32_t q = 0; q < 8U; ++q) static_cast<void>(ask(s.h[random() % s.h.size()]));
+    }
+    std::cout << "arbitrary index images: " << proposals << " queries, " << matches << " verified matches\n";
+    require(matches > 100U, "arbitrary images still produce verified matches");
+}
+
 void check_arena_and_rebuild() {
     paged::TokenArena arena(6U);
     std::mt19937 random(9U);
@@ -543,6 +603,7 @@ int main() {
         check_random_streams();
         check_semantics();
         check_retirement();
+        check_arbitrary_index();
         check_arena_and_rebuild();
         check_million_reach();
         check_capacity_retention();

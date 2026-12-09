@@ -9,7 +9,7 @@
 //
 // Index. 2^sets_log2 sets of 4 ways of one 32-bit entry. Every position p with p % 4 == 3 inserts the trigram
 // (h[p-2], h[p-1], h[p]) into its set: the ways shift by one, the new entry takes way 0, the oldest of the set leaves.
-// An entry is (11-bit tag << 21) | (p + 1); 0 is empty.
+// An entry is (11-bit tag << 21) | (p + 1); 0 is empty, and an entry whose position field is 0 is never a source.
 //
 // Sizing. sets_log2 is a runtime value of the slot arena, chosen once from the token capacity of its slots
 // (sets_log2_for): sets = the power of two at or above capacity / 4, between 2^10 and 2^18. That is one way per indexed
@@ -34,8 +34,9 @@
 // later insertions and are otherwise missed: the index is a cache, and a miss only costs a draft.
 //
 // Exactness. A proposal is a draft. The target verifies every drafted token (greedy prefix match on its own logits), so
-// emitted ids equal lookup off for any index content. The index reads committed tokens only: rejected drafts need no
-// rollback.
+// emitted ids equal lookup off for any index content: the query bounds every position it takes from the index before
+// it reads history, so an arbitrary index image (never cleared, or corrupted) yields real matches or none. The index
+// reads committed tokens only: rejected drafts need no rollback.
 #include "strix/session/paged_kv_pool.hpp"
 
 #include <algorithm>
@@ -179,6 +180,7 @@ struct Candidate {
 }
 
 // Candidate of (probe, way): probe j reads the set of the query trigram ending at q[size - j].
+// Safe for any index content: the position an entry names is bounded before history is read.
 [[nodiscard]] STRIX_PAGED_LOOKUP_HD inline Candidate evaluate(const std::uint32_t* index, std::uint32_t sets_log2,
     const HistoryView& history, std::uint32_t pending, std::uint32_t probe, std::uint32_t way) noexcept {
     const std::uint32_t n = history.size;
@@ -187,8 +189,9 @@ struct Candidate {
     const std::uint32_t hash = trigram_hash(history.query(last - 2U, pending), history.query(last - 1U, pending),
         history.query(last, pending));
     const std::uint32_t entry = index[std::size_t{set_of(hash, sets_log2)} * kWays + way];
-    if (entry == 0U || (entry >> kPositionBits) != tag_of(hash)) return {};
-    const std::uint32_t end = (entry & kPositionMask) - 1U + probe;
+    const std::uint32_t stored = entry & kPositionMask;  // position + 1
+    if (stored == 0U || (entry >> kPositionBits) != tag_of(hash)) return {};  // empty, or not an entry insert() writes
+    const std::uint32_t end = stored - 1U + probe;  // < 2^21 + 3: no wrap
     if (end + 2U > n) return {};  // needs one committed token after the source
     const std::uint32_t length = suffix_length(history, pending, end);
     if (length < kMinSuffix) return {};

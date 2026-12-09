@@ -8,6 +8,8 @@
 //   page_tables   [slots][table_stride] arena page of each 1,024 positions; the host maps pages before a launch
 //   indexes       [slots][4 << sets_log2] index image (sets_log2 of the arena: sets_log2_for(slot token capacity))
 //   sizes         [slots] committed tokens
+// A query is safe for any index image (the shared evaluate bounds every position), so the images need no clearing for
+// safety; a slot that is opened or restored still gets a zeroed or uploaded image so that its sources are its own.
 // A launch names its lanes by slot (lane_slot[lanes]; distinct slots). Appends of one slot are sequential in one thread:
 // the set order of the index is the order of the positions.
 #include <hip/hip_runtime.h>

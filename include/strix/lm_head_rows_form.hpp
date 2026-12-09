@@ -18,11 +18,20 @@
 //                  Per row the body is the window piece's body, so the logits are the window pieces' bits.
 //                  Measured on gfx1151 (16 x 248320 x 2048 Q8_0, no-model, every logit equal to R1): two window
 //                  pieces 5.05 ms, window halves 4.25 ms. The backend enables it by default (halves_enabled).
+//   window_quarters  a cohort piece of 17..32 rows (up to four windows) runs as ONE lean launch that reads each
+//                  vocabulary row from memory once. Four windows of BF16 rows do not fit a block's shared memory, so
+//                  the block restages one pair of windows per vocabulary group and runs the window piece's body on
+//                  each window; per row the leaf, lane-tree and local-tree DAG is the window piece's, so the logits
+//                  are the window pieces' bits. A last window with fewer rows stores only its live rows. Opt-in
+//                  (one_pass_enabled) until a device receipt: unmeasured.
+// A8 WMMA cohort head (lm_head_cohort_a8_wmma_admitted): FAST / TURBO only, a different numerical identity. A cohort
+// of 17..128 rows runs on the shared dense Q8_0 x A8 integer tile family in launches of up to 64 rows (one read of the
+// head per launch); every row of the cohort takes it, so a row's bits do not depend on its place in the cohort.
 #include <cstdint>
 
 namespace strix {
 
-enum class LmHeadRowsForm : std::uint8_t { staged, window_pieces, unstaged, window_halves };
+enum class LmHeadRowsForm : std::uint8_t { staged, window_pieces, unstaged, window_halves, window_quarters };
 
 struct LmHeadRowsFormQuery {
     std::uint32_t rows = 0;        // rows of this launch (one piece)
@@ -35,13 +44,28 @@ struct LmHeadRowsFormQuery {
     bool window_pieces_enabled = true;
     std::uint64_t device_lds = 0;  // per-block shared memory of the device (0 = unknown: no window_halves)
     bool halves_enabled = false;   // window_halves admitted (the backend lever, default on)
+    bool one_pass_enabled = false; // window_quarters admitted (the backend lever, default off)
 };
+
+inline constexpr std::uint32_t lm_head_one_pass_windows = 4U;
 
 [[nodiscard]] constexpr std::uint64_t lm_head_rows_staged_bytes(std::uint32_t rows, std::uint32_t hidden) {
     return static_cast<std::uint64_t>(rows) * hidden * 2U;
 }
 
+// window_quarters: only where a cohort piece cannot stage (so no staged piece changes form), a window piece stages
+// within the budget and a pair of windows fits the device's per-block shared memory.
+[[nodiscard]] constexpr bool lm_head_one_pass_admitted(const LmHeadRowsFormQuery& q) {
+    return q.one_pass_enabled && q.window_pieces_enabled && !q.wide_override && q.q8 && q.window_rows != 0U &&
+        q.cohort_piece_rows == 2U * q.window_rows && q.hidden != 0U && q.hidden % 256U == 0U &&
+        q.rows > q.cohort_piece_rows && q.rows <= lm_head_one_pass_windows * q.window_rows &&
+        lm_head_rows_staged_bytes(q.cohort_piece_rows, q.hidden) > q.lds_limit &&
+        lm_head_rows_staged_bytes(q.window_rows, q.hidden) <= q.lds_limit &&
+        lm_head_rows_staged_bytes(2U * q.window_rows, q.hidden) <= q.device_lds;
+}
+
 [[nodiscard]] constexpr LmHeadRowsForm lm_head_rows_form(const LmHeadRowsFormQuery& q) {
+    if (lm_head_one_pass_admitted(q)) return LmHeadRowsForm::window_quarters;
     if (q.rows > 4U && lm_head_rows_staged_bytes(q.rows, q.hidden) <= q.lds_limit) return LmHeadRowsForm::staged;
     if (q.window_pieces_enabled && !q.wide_override && q.q8 && q.rows > q.window_rows && q.rows <= q.cohort_piece_rows &&
         q.hidden != 0U && q.hidden % 256U == 0U && lm_head_rows_staged_bytes(q.window_rows, q.hidden) <= q.lds_limit) {
@@ -58,6 +82,35 @@ struct LmHeadRowsFormQuery {
 [[nodiscard]] constexpr std::uint32_t lm_head_cohort_piece_rows(bool low_bit_head_copy, std::uint32_t window_rows = 8U,
                                                                 std::uint32_t cohort_piece_rows = 16U) {
     return low_bit_head_copy ? window_rows : cohort_piece_rows;
+}
+
+// Rows of the next cohort head piece when `q.rows` rows remain: one window_quarters piece of up to four windows while
+// more than one cohort piece remains and the form admits it, else the incumbent piece.
+[[nodiscard]] constexpr std::uint32_t lm_head_next_piece_rows(LmHeadRowsFormQuery q, bool low_bit_head_copy) {
+    const auto piece = lm_head_cohort_piece_rows(low_bit_head_copy, q.window_rows, q.cohort_piece_rows);
+    const auto remaining = q.rows;
+    if (!low_bit_head_copy && remaining > q.cohort_piece_rows) {
+        const auto wide = lm_head_one_pass_windows * q.window_rows;
+        q.rows = remaining < wide ? remaining : wide;
+        if (lm_head_one_pass_admitted(q)) return q.rows;
+    }
+    return remaining < piece ? remaining : piece;
+}
+
+// A8 WMMA cohort head. `enabled` is the backend lever, `tier_admits` the FAST / TURBO signal of the launcher
+// configuration (EXACT never sets it). A registered low-bit head copy keeps its own route; the dense A8 tile needs
+// whole 64-feature block pairs and dword-aligned Q8_0 rows.
+inline constexpr std::uint32_t lm_head_cohort_a8_min_rows = 17U, lm_head_cohort_a8_launch_rows = 64U;
+[[nodiscard]] constexpr bool lm_head_cohort_a8_wmma_admitted(std::uint32_t rows, std::uint32_t hidden, bool enabled,
+    bool tier_admits, bool low_bit_head_copy, bool weights_dword_aligned, std::uint32_t max_rows = 128U,
+    std::uint32_t max_hidden = 8192U) {
+    return enabled && tier_admits && !low_bit_head_copy && weights_dword_aligned && rows >= lm_head_cohort_a8_min_rows &&
+        rows <= max_rows && hidden != 0U && hidden % 64U == 0U && hidden <= max_hidden;
+}
+// Tile rows of an A8 launch of `rows` live rows (1..64): the next multiple of 16; the rows past the live ones repeat
+// the last live row and are never stored.
+[[nodiscard]] constexpr std::uint32_t lm_head_cohort_a8_tile_rows(std::uint32_t rows) {
+    return (rows + 15U) / 16U * 16U;
 }
 
 }  // namespace strix

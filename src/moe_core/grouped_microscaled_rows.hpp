@@ -74,6 +74,19 @@ inline constexpr unsigned kPretileM64MinRows = 256U;
 // 128-row descriptors from 1,024 pass rows: at top-8 of 128 experts that is >= 64 rows per expert on average,
 // so most experts fill both M64 halves of the shared-decode CTA.
 inline constexpr unsigned kPretileM128MinRows = 1024U;
+// Prompt passes of at least this many rows keep the incumbent tall tile program (hip_target_schedule) instead of the
+// BF16 register-WMMA pretile program. Both run the same ascending K16 chain per output, so the choice is a schedule,
+// never a change of bits (gfx1151 Inkling2-mini FAST, last-row logits byte-identical). Measured on gfx1151, 9,122 /
+// 35,176 prompt tokens in 8,192-row pieces: pretile_m128 4,710 / 21,589 ms, tile 4,473 / 20,432 ms.
+inline constexpr unsigned kPretilePromptMaxRows = 2048U;
+
+// forced: < 0 = the height rule, 1 = every prompt height may take the pretile program (the earlier rule),
+// 0 = no prompt pass takes it. Decode and verify passes (prefill == false) are never affected.
+constexpr bool pretile_prompt_admitted(unsigned rows, bool prefill, int forced = -1) {
+    if (!prefill) return true;
+    if (forced >= 0) return forced == 1;
+    return rows < kPretilePromptMaxRows;
+}
 
 constexpr unsigned pretile_descriptor_rows(Schedule schedule) {
     if (schedule == Schedule::pretile_m32) return 32U;
@@ -187,6 +200,18 @@ inline bool pretile_m128_enabled() {
         return on;
     }();
     return enabled;
+}
+
+// STRIX_HIP_MOE_PRETILE_PROMPT: unset = the prompt height rule (pretile_prompt_admitted); "1" = every prompt height may
+// take the BF16 pretile program (the earlier rule); anything else = no prompt pass takes it. One startup receipt.
+inline int pretile_prompt_forced() {
+    static const int forced = [] {
+        const int value = ::strix::serve::explicit_switch(envcfg::text("STRIX_HIP_MOE_PRETILE_PROMPT"));
+        std::fprintf(stderr, "strix-hip-moe-pretile-prompt/v1 rule=%s tile_from_rows=%u class=exact\n",
+                     value < 0 ? "height" : value == 1 ? "all" : "none", kPretilePromptMaxRows);
+        return value;
+    }();
+    return forced;
 }
 
 }  // namespace register_wmma

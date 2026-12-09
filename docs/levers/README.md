@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1966. Undocumented: 946. Unreferenced candidates: 201.
+Switches: 1967. Undocumented: 947. Unreferenced candidates: 201.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1067,6 +1067,7 @@ Removal candidates, not proven dead.
 | `STRIX_HIP_MOE_IMAGE_COMBINE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HIP_MOE_NVFP4_WIDTH_TILE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HIP_MOE_PRETILE_M128` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_HIP_MOE_PRETILE_PROMPT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HIP_MOE_PRETILE_WIDE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HIP_MOE_REGISTER_MIN_ROWS` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_HIP_MOE_REGISTER_WMMA` | flag | off | unclassified | **UNDOCUMENTED** |

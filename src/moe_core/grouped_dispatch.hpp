@@ -693,8 +693,10 @@ inline grouped_microscaled::Schedule bind_pretile_schedule(grouped_microscaled::
         lowprec::ExpertBatchDecodeCapability caps, bool prefill, bool has_projection_override) {
     using namespace grouped_microscaled;
     using enum weight::microscaled::MatrixFormat;
+    // Tall prompt passes keep the incumbent tile program (pretile_prompt_admitted: same bits, measured faster).
     const bool target = (schedule == Schedule::sparse_decode && rows <= kPretileDecodeRows) ||
-        (prefill && caps.includes_verify && !caps.register_wmma && caps.min_rows != 0U);
+        (prefill && caps.includes_verify && !caps.register_wmma && caps.min_rows != 0U &&
+         pretile_prompt_admitted(rows, prefill, register_wmma::pretile_prompt_forced()));
     // STRIX_HIP_MOE_SHORT_WMMA=0 keeps the <= 8-row passes on the sparse program even when the wide program runs.
     const bool short_off = pretile_schedule(rows, prefill) == Schedule::short_wmma && !register_wmma::short_wmma_enabled();
     if (register_wmma::wide_pretile_enabled() && target && rows != 0U && format == nvfp4 && !short_off) {

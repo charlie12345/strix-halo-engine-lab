@@ -838,6 +838,7 @@
 {"STRIX_HIP_MOE_IMAGE_COMBINE", "flag", "on", "unclassified", ""},
 {"STRIX_HIP_MOE_NVFP4_WIDTH_TILE", "flag", "on", "unclassified", ""},
 {"STRIX_HIP_MOE_PRETILE_M128", "text", "site", "unclassified", ""},
+{"STRIX_HIP_MOE_PRETILE_PROMPT", "text", "site", "unclassified", ""},
 {"STRIX_HIP_MOE_PRETILE_WIDE", "text", "site", "unclassified", ""},
 {"STRIX_HIP_MOE_REGISTER_MIN_ROWS", "number", "site", "unclassified", ""},
 {"STRIX_HIP_MOE_REGISTER_WMMA", "flag", "off", "unclassified", ""},

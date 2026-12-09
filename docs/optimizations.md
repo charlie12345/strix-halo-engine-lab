@@ -45,8 +45,10 @@ attention output store's epilogue and the split merge inside the flash. It remov
 fold applies only to BF16 attention layers. FAST and TURBO bind the low-bit attention pack and therefore keep
 the incumbent step. On gfx1151 with EXACT, a p5k prompt and 256 generated tokens, decode fell from 8,512 to 8,498 ms
 with identical ids. `=0` restores the separate launches. `STRIX_HIP_STEP_PROLOGUE=1` (default off) also folds the
-grouped glue into the step. Its fused kernel uses 256 VGPRs and 480 bytes of scratch on gfx1151, and decode with it
-is 6.8 % slower, so it stays opt-in until its register pressure is fixed.
+grouped glue into the step. Its fused kernel called the step binding out of line, which kept the kernel arguments in
+private memory. On gfx1151 it used 256 VGPRs and 480 bytes of scratch, and decode with it was 6.8 % slower. With the
+binding inlined, the kernel uses 244 VGPRs and no scratch, and every other kernel compiles to the same instructions.
+The prologue stays opt-in until a device A/B measures it.
 
 ### Inkling 2 Mini HIP split residual schedule (turbo-wide plain, same bits)
 

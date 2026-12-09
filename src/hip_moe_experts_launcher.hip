@@ -4513,8 +4513,8 @@ bool moe_experts_known_window_wmma_q51_cohort(const HipMoeExpertsLauncherConfig&
 }
 bool moe_experts_known_window_q51_cohort(const HipMoeExpertsLauncherConfig& config, std::size_t rows) {
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
-    // Off switch: STRIX_MOE_COHORT_UNION_CSR=0 restores per-chunk routed experts unless the WMMA form is on.
-    static const bool csr = strix::envcfg::flag("STRIX_MOE_COHORT_UNION_CSR", true, strix::EnvFlagMatch::exact);
+    // Opt-in (STRIX_MOE_COHORT_UNION_CSR=1): served C8 measured slower with the union (k-c8l15 T1), ids equal.
+    static const bool csr = strix::envcfg::flag("STRIX_MOE_COHORT_UNION_CSR", false, strix::EnvFlagMatch::exact);
     const bool profile = config.q4k_a8g32_gate_up && config.grouped_exact_q51_down && config.q51_slot_parallel_down &&
         config.deferred_moe_status && config.activation==HipActivationStorage::bf16 &&
         !config.a8_down_q51 && !config.a8_down_q80;

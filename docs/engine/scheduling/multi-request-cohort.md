@@ -196,12 +196,13 @@ before promotion.
   Q5_1 down. The separately admitted A8 down uses the integer WMMA down
   body for Q5_1 or Q8_0. The switch leaves the weight and activation policy
   selection to the existing loader and profile resolver.
-- `STRIX_MOE_COHORT_UNION_CSR` (default on) joins the routed experts of a
+- `STRIX_MOE_COHORT_UNION_CSR=1` (default off) joins the routed experts of a
   4–32-row decode cohort round on the A8 gate/up, ordered Q5_1 down profile
   into one round union when the WMMA form above is off. The union runs the
   expert-grouped CSR body each chunk owner already runs, so every touched
   expert is read once per round instead of once per chunk, with the same
-  per-row arithmetic. `0` restores per-chunk routed experts.
+  per-row arithmetic and the same token IDs. It is off because the served C8
+  rounds measured slower with it.
 - `STRIX_MTP_DRAFT_BATCH_SPLIT` (default on) partitions a served draft round
   above eight members into balanced physical batches when the shared draft
   batch is enabled. Every member keeps its own draft state and order, and

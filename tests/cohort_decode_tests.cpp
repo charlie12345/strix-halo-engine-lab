@@ -1309,8 +1309,7 @@ PrefillDrainRun run_prefill_drain(std::uint32_t drain_tokens) {
 void test_prefill_drain() {
     const auto off = run_prefill_drain(0U), on = run_prefill_drain(64U);
     std::cout << "prefill drain: decode forwards before the burst is in: off " << off.forwards_at_burst_end << " on "
-              << on.forwards_at_burst_end << '
-';
+              << on.forwards_at_burst_end << std::endl;
     check(on.forwards_at_burst_end < off.forwards_at_burst_end,
           "prefill drain: the burst's prompts prefill before the next decode round");
     check(on.results.size() == 4U && off.results.size() == 4U, "prefill drain: every request finishes");

@@ -189,11 +189,12 @@ struct CacheModel {
     std::uint32_t width;
     std::vector<std::uint64_t> tags;
     std::vector<std::uint16_t> rows;
+    std::vector<std::uint64_t> words;  // per head: table row id and hit bit (hot_cache_fill_word)
     std::uint64_t hits = 0, misses = 0;
 
-    CacheModel(HotCacheLayout cache, std::uint32_t head_dim)
+    CacheModel(HotCacheLayout cache, std::uint32_t head_dim, std::uint32_t heads)
         : layout(cache), width(head_dim), tags(static_cast<std::size_t>(cache.slots), 0U),
-          rows(static_cast<std::size_t>(cache.slots) * head_dim, 0xdeadU) {}
+          rows(static_cast<std::size_t>(cache.slots) * head_dim, 0xdeadU), words(heads, 0U) {}
 
     void gather(const Table& table, std::span<const std::uint64_t> row_ids, std::span<const std::uint32_t> order,
                 std::span<std::uint16_t> gathered) {
@@ -202,22 +203,30 @@ struct CacheModel {
             const auto row = row_ids[head];
             const auto slot = static_cast<std::size_t>(hot_cache_slot(row, layout.shift));
             const bool hit = tags[slot] == hot_cache_tag(row);
-            if (feature == 0U) ++(hit ? hits : misses);
+            if (feature == 0U) {
+                ++(hit ? hits : misses);
+                words[head] = hot_cache_fill_word(row, hit);  // what the probe leaves for the fill
+            }
             gathered[element] = hit ? rows[slot * width + feature] : table.device_element(row, feature);
         }
     }
 
-    // Returns the number of (slot) writers that stored a tag; one per distinct slot of the gather.
-    std::uint32_t fill(std::span<const std::uint64_t> row_ids, std::span<const std::uint32_t> order,
-                       std::span<const std::uint16_t> gathered) {
+    // Fill from the words the last gather left. The device rule stores an owner only when its probe missed
+    // (hot_cache_fill_stores); every_owner = true stores every slot owner (hot_cache_fill_owner), the
+    // reference the skip must equal. Returns the number of slots that stored a tag.
+    std::uint32_t fill(std::span<const std::uint32_t> order, std::span<const std::uint16_t> gathered,
+                       bool every_owner = false) {
         std::uint32_t writers = 0;
         for (const auto element : order) {
             const auto head = element / width, feature = element % width;
-            if (!hot_cache_fill_owner(row_ids.data(), head, layout.shift)) continue;
-            const auto slot = static_cast<std::size_t>(hot_cache_slot(row_ids[head], layout.shift));
+            const bool stores = every_owner ? hot_cache_fill_owner(words.data(), head, layout.shift)
+                                            : hot_cache_fill_stores(words.data(), head, layout.shift);
+            if (!stores) continue;
+            const auto row = hot_cache_fill_row(words[head]);
+            const auto slot = static_cast<std::size_t>(hot_cache_slot(row, layout.shift));
             rows[slot * width + feature] = gathered[element];
             if (feature == 0U) {
-                tags[slot] = hot_cache_tag(row_ids[head]);
+                tags[slot] = hot_cache_tag(row);
                 ++writers;
             }
         }
@@ -231,7 +240,8 @@ void test_cached_gather(std::uint32_t type, std::uint64_t cache_bytes, std::uint
     const Table table(type, kWidth, kTableRows, seed);
     const auto layout = hot_cache_layout(cache_bytes, kWidth * 2ULL, 2U);
     expect(layout.slots >= 2U, "test cache has slots");
-    CacheModel forward(layout, kWidth), shuffled(layout, kWidth);
+    CacheModel forward(layout, kWidth, kHeads), shuffled(layout, kWidth, kHeads), every(layout, kWidth, kHeads);
+    std::vector<std::uint16_t> cached_every(kHeads * kWidth);
     std::vector<std::uint32_t> identity(kHeads * kWidth), permuted(kHeads * kWidth);
     std::iota(identity.begin(), identity.end(), 0U);
     std::vector<std::uint64_t> row_ids(kHeads);
@@ -252,7 +262,8 @@ void test_cached_gather(std::uint32_t type, std::uint64_t cache_bytes, std::uint
             std::swap(permuted[i - 1U], permuted[static_cast<std::size_t>(mix(seed + step * 31U + i) % i)]);
         forward.gather(table, row_ids, identity, cached);
         shuffled.gather(table, row_ids, permuted, cached_shuffled);
-        if (cached != direct || cached_shuffled != direct) {
+        every.gather(table, row_ids, identity, cached_every);
+        if (cached != direct || cached_shuffled != direct || cached_every != direct) {
             expect(false, "cached gather differs from the host lookup rows");
             return;
         }
@@ -260,14 +271,24 @@ void test_cached_gather(std::uint32_t type, std::uint64_t cache_bytes, std::uint
         for (const auto row : row_ids) slots.push_back(static_cast<std::size_t>(hot_cache_slot(row, layout.shift)));
         std::sort(slots.begin(), slots.end());
         const auto distinct = static_cast<std::uint32_t>(std::unique(slots.begin(), slots.end()) - slots.begin());
-        const auto writers = forward.fill(row_ids, identity, cached);
-        const auto writers_shuffled = shuffled.fill(row_ids, permuted, cached_shuffled);
-        if (writers != distinct || writers_shuffled != distinct) {
-            expect(false, "a cache slot did not get exactly one writer");
+        // Slot owners whose probe hit: their slot already holds their row, so the device fill skips them.
+        std::uint32_t owner_hits = 0;
+        for (std::uint32_t head = 0; head < kHeads; ++head)
+            if (hot_cache_fill_owner(forward.words.data(), head, layout.shift) && (forward.words[head] & kHotCacheHitBit) != 0U)
+                ++owner_hits;
+        const auto writers = forward.fill(identity, cached);
+        const auto writers_shuffled = shuffled.fill(permuted, cached_shuffled);
+        const auto writers_every = every.fill(identity, cached_every, true);
+        if (writers_every != distinct || writers + owner_hits != distinct || writers_shuffled != writers) {
+            expect(false, "a cache slot did not get exactly one owner, or a hit was stored");
             return;
         }
         if (forward.tags != shuffled.tags || forward.rows != shuffled.rows) {
             expect(false, "cache content depends on thread order");
+            return;
+        }
+        if (forward.tags != every.tags || forward.rows != every.rows) {
+            expect(false, "skipping hits changed the cache content");
             return;
         }
         // Every tagged slot holds exactly its row.
@@ -320,6 +341,29 @@ void test_layout() {
     expect(hot_cache_fill_owner(rows.data(), 0U, layout.shift) && hot_cache_fill_owner(rows.data(), 1U, layout.shift) &&
            !hot_cache_fill_owner(rows.data(), 2U, layout.shift) && hot_cache_fill_owner(rows.data(), 3U, layout.shift),
            "a repeated row is written by its lowest head");
+    // Fill words: the hit bit never changes the row or the slot owner; a hit owner stores nothing.
+    static_assert(hot_cache_fill_row(hot_cache_fill_word(12345U, true)) == 12345U &&
+                  hot_cache_fill_row(hot_cache_fill_word(12345U, false)) == 12345U &&
+                  hot_cache_fill_word(7U, false) == 7U && (hot_cache_fill_word(7U, true) & kHotCacheHitBit) != 0U);
+    const std::array<std::uint64_t, 4> words{hot_cache_fill_word(10U, true), hot_cache_fill_word(11U, false),
+                                             hot_cache_fill_word(10U, false), hot_cache_fill_word(12U, true)};
+    expect(hot_cache_fill_owner(words.data(), 0U, layout.shift) && hot_cache_fill_owner(words.data(), 1U, layout.shift) &&
+           !hot_cache_fill_owner(words.data(), 2U, layout.shift) && hot_cache_fill_owner(words.data(), 3U, layout.shift),
+           "the hit bit does not change slot ownership");
+    expect(!hot_cache_fill_stores(words.data(), 0U, layout.shift) && hot_cache_fill_stores(words.data(), 1U, layout.shift) &&
+           !hot_cache_fill_stores(words.data(), 2U, layout.shift) && !hot_cache_fill_stores(words.data(), 3U, layout.shift),
+           "only an owner whose probe missed stores");
+    // The table's row count caps the slots: no more than the smallest power of two that holds the table.
+    static_assert(hot_cache_layout(kDefaultHotCacheBytes, 128U, 32U, 0U).slots == (1ULL << 18U));
+    static_assert(hot_cache_layout(kDefaultHotCacheBytes, 128U, 32U, 1000U).slots == 1024U &&
+                  hot_cache_layout(kDefaultHotCacheBytes, 128U, 32U, 1024U).slots == 1024U &&
+                  hot_cache_layout(kDefaultHotCacheBytes, 128U, 32U, 1025U).slots == 2048U &&
+                  hot_cache_layout(kDefaultHotCacheBytes, 128U, 32U, 1ULL << 30U).slots == (1ULL << 18U));
+    static_assert(hot_cache_layout(kDefaultHotCacheBytes, 128U, 32U, 16U).slots == 0U,
+                  "a table smaller than one gather's heads gets no cache");
+    static_assert(hot_cache_layout(kDefaultHotCacheBytes, 128U, 32U, 1000U).total_bytes == 1024U * 136U);
+    // A BF16 table is gathered without the cache; the block formats use it.
+    static_assert(!hot_cache_serves(30U) && hot_cache_serves(8U) && hot_cache_serves(7U));
 }
 
 void test_history_hash() {

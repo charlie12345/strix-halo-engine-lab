@@ -1658,13 +1658,17 @@ struct DevicePleHotCache {
     std::uint32_t shift;
 };
 // Resident table format of the device gather (a trait of the one kernel body; admission in
-// ple_resident_row_bytes). Q8_0 decodes with the shared Q8_0 element decoder and Q5_1 with the
-// shared exact Q5_1 element decoder, both with the BF16 RNE epilogue of the host lookup; a
-// non-finite block scale or minimum is refused through the graph status (the host lookup throws
-// for it), so both routes give the same gathered bits or no output.
+// ple_resident_row_bytes). Q5_1 decodes with weight::ggml_exact::q5_1_value and Q8_0 with the device
+// Q8_0 element decoder (hip_ggml::q8_0_value). The host lookup decodes rows through ggml_dequant
+// (llama.cpp's expressions kept verbatim), a separate decoder: the two routes are bit-equal by test
+// (ple_device_gather_tests, graph_ple_tests, --device-ple-gather), not by shared code. Both end in
+// the BF16 RNE epilogue of the host lookup; a non-finite block scale or
+// minimum is refused through the graph status (the host lookup throws for it), so both routes give
+// the same gathered bits or no output.
 // HotCache is the second trait: the probe is read only (the fill is device_ple_cache_fill_kernel,
 // after this kernel on the same stream), and a hit reads the BF16 row a previous gather stored for
-// the same table row, the bits the decode below would produce.
+// the same table row, the bits the decode below would produce. The probe leaves each head's fill
+// word (row id and hit bit) for the fill.
 inline constexpr std::uint32_t kGraphPleTableScaleStatus = 64U;
 template <std::uint32_t TableType, bool HotCache>
 __device__ __forceinline__ void device_ple_hash_gather(const DevicePleHistoryHash& h, const void* table,
@@ -1692,7 +1696,7 @@ __device__ __forceinline__ void device_ple_hash_gather(const DevicePleHistoryHas
         const auto slot = ple_device::hot_cache_slot(row, cache->shift);
         const bool hit = cache->tags[slot] == ple_device::hot_cache_tag(row);
         if (feature == 0U) {
-            cache->row_ids[head] = row;
+            cache->row_ids[head] = ple_device::hot_cache_fill_word(row, hit);
             atomicAdd(cache->stats + (hit ? 0 : 1), 1U);
         }
         if (hit) { gathered[element] = cache->rows[slot * h.width + feature]; return; }
@@ -1730,7 +1734,8 @@ __global__ void device_ple_hash_gather_kernel(DevicePleHistoryHash h, const void
         status, &cache);
 }
 // Fill of the hot row cache from the rows the gather just produced. Runs after the gather on the same
-// stream, so no probe is concurrent with it; hot_cache_fill_owner gives every touched slot one writer.
+// stream, so no probe is concurrent with it; hot_cache_fill_stores gives every touched slot at most one
+// writer and skips a head whose probe hit (its slot already holds these bytes), so only misses store.
 // A gather that set the status (invalid input or a refused block) stores nothing.
 __global__ void device_ple_cache_fill_kernel(DevicePleHotCache cache, const std::uint16_t* gathered,
     std::uint32_t heads, std::uint32_t width, std::uint32_t* status) {
@@ -1738,11 +1743,12 @@ __global__ void device_ple_cache_fill_kernel(DevicePleHotCache cache, const std:
     const auto element = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (element >= heads * width) return;
     const auto head = element / width;
-    if (!ple_device::hot_cache_fill_owner(cache.row_ids, head, cache.shift)) return;
+    if (!ple_device::hot_cache_fill_stores(cache.row_ids, head, cache.shift)) return;
     const auto feature = element % width;
-    const auto slot = ple_device::hot_cache_slot(cache.row_ids[head], cache.shift);
+    const auto row = ple_device::hot_cache_fill_row(cache.row_ids[head]);
+    const auto slot = ple_device::hot_cache_slot(row, cache.shift);
     cache.rows[slot * width + feature] = gathered[element];
-    if (feature == 0U) cache.tags[slot] = ple_device::hot_cache_tag(cache.row_ids[head]);
+    if (feature == 0U) cache.tags[slot] = ple_device::hot_cache_tag(row);
 }
 __global__ void graph_ple_history_kernel(const std::uint32_t* token, const std::uint64_t* position,
     const std::uint32_t* previous, std::uint32_t* next, std::uint32_t count,
@@ -2182,7 +2188,18 @@ void enqueue_device_ple_kernels(const DevicePleHistoryHash& h, std::uint32_t tab
     }
 }
 std::atomic<std::uint64_t> next_device_gather_generation{1};
+// Fixture only (testing::set_device_ple_fork_delay): a spin ahead of the forked gather on the auxiliary
+// stream, so a replay whose main stream does not honour the join edge projects before the gather stored.
+std::atomic<std::uint32_t> device_ple_fork_delay_iterations{0};
+__global__ void device_ple_fork_delay_kernel(std::uint32_t iterations) {
+    if (blockIdx.x || threadIdx.x) return;
+    volatile std::uint32_t spin = iterations;
+    for (std::uint32_t i = 0; i < iterations; ++i) spin = spin * 1664525U + 1013904223U;
+}
 }  // namespace
+void testing::set_device_ple_fork_delay(std::uint32_t iterations) {
+    device_ple_fork_delay_iterations.store(iterations, std::memory_order_relaxed);
+}
 
 struct HipPleDeviceGather::Impl {
     PleHistoryHashContract contract;
@@ -2199,6 +2216,10 @@ struct HipPleDeviceGather::Impl {
     std::uint32_t table_type = 0;
     bool forked = false;
     const HipLaunchContext* fork_scope = nullptr;
+    // The one execution stream this owner records on (first fork or inline gather until release_stream).
+    hipStream_t main = nullptr;
+    // A failed capture left the auxiliary stream inside it: nothing may be recorded until it is out.
+    bool quarantined = false;
     HipPleDeviceGatherStats counters;
 
     std::uint64_t ids_offset = 0, stats_offset = 0, tags_offset = 0, rows_offset = 0;
@@ -2208,7 +2229,9 @@ struct HipPleDeviceGather::Impl {
         if (contract.head_count == 0U || contract.head_count > PleHistoryHashContract::maximum_heads ||
             contract.head_dim == 0U || contract.row_bytes != std::uint64_t{contract.head_dim} * 2U)
             throw std::invalid_argument("device PLE gather requires a valid hash contract");
-        layout = ple_device::hot_cache_layout(hot_cache_bytes, contract.row_bytes, contract.head_count);
+        // The budget is a ceiling; the table's own row count bounds the slots.
+        layout = ple_device::hot_cache_layout(hot_cache_bytes, contract.row_bytes, contract.head_count,
+            contract.minimum_table_rows);
         const auto align = [](std::uint64_t bytes) { return (bytes + 255U) & ~std::uint64_t{255U}; };
         staging_bytes = std::uint64_t{contract.head_count} * contract.row_bytes;
         ids_offset = align(staging_bytes);
@@ -2240,13 +2263,34 @@ struct HipPleDeviceGather::Impl {
         cache.rows = reinterpret_cast<std::uint16_t*>(block + rows_offset);
         cache.shift = layout.shift;
     }
+    // Drain the auxiliary stream first: its queued work may still wait on or record these events.
     void release() noexcept {
+        if (aux) (void)hipStreamSynchronize(aux);
         if (join_event) { (void)hipEventDestroy(join_event); join_event = nullptr; }
         if (fork_event) { (void)hipEventDestroy(fork_event); fork_event = nullptr; }
-        if (aux) { (void)hipStreamSynchronize(aux); (void)hipStreamDestroy(aux); aux = nullptr; }
+        if (aux) { (void)hipStreamDestroy(aux); aux = nullptr; }
         if (block) { (void)hipFree(block); block = nullptr; }
     }
     ~Impl() { release(); }
+
+    // True when the auxiliary stream is in no capture (or does not exist yet).
+    [[nodiscard]] bool aux_outside_capture() const noexcept {
+        if (!aux) return true;
+        hipStreamCaptureStatus status{};
+        return hipStreamIsCapturing(aux, &status) == hipSuccess && status == hipStreamCaptureStatusNone;
+    }
+    // Refuse a quarantined owner; the quarantine lifts once the auxiliary stream has left the failed capture.
+    void require_usable() {
+        if (quarantined && aux_outside_capture()) quarantined = false;
+        if (quarantined) throw std::logic_error("device PLE gather auxiliary stream is still inside a failed capture");
+    }
+    // Staging rows, events, the auxiliary stream and the cache are shared by everything recorded through this
+    // owner, and the cache's probe / fill order is a stream order: one execution stream only.
+    void bind(hipStream_t stream) {
+        if (!stream) throw std::invalid_argument("device PLE gather requires an explicit execution stream");
+        if (main && main != stream) throw std::invalid_argument("device PLE gather is bound to another execution stream");
+        main = stream;
+    }
 
     struct Table { const ManifestTensor* manifest; const RuntimeTensorBinding* runtime; };
     // The model's one n-gram table and its runtime binding.
@@ -2280,7 +2324,10 @@ struct HipPleDeviceGather::Impl {
             !r.address || !r.allocation_generation || r.bytes < contract.minimum_table_rows * row_bytes)
             throw std::invalid_argument("device PLE gather requires a resident BF16, Q8_0 or Q5_1 n-gram table");
     }
-    [[nodiscard]] const DevicePleHotCache* hot_cache() const noexcept { return layout.slots ? &cache : nullptr; }
+    // The cache serves the bound table unless its rows already are the gathered bytes (BF16).
+    [[nodiscard]] const DevicePleHotCache* hot_cache() const noexcept {
+        return layout.slots && ple_device::hot_cache_serves(table_type) ? &cache : nullptr;
+    }
 
     // Record hash + gather (+ cache fill) of the scope's token on `stream`, into `gathered`.
     void enqueue(const HipLaunchContext& graph, std::uint16_t* gathered, hipStream_t stream) const {
@@ -2306,7 +2353,8 @@ struct HipPleDeviceGather::Impl {
     }
     // The main stream joins a recorded fork; returns the staged gathered rows.
     [[nodiscard]] std::uint16_t* join(const HipLaunchContext& graph) {
-        if (!forked || fork_scope != &graph) throw std::logic_error("device PLE join has no fork of this capture scope");
+        if (!forked || fork_scope != &graph || graph.stream != main)
+            throw std::logic_error("device PLE join has no fork of this capture scope");
         check_hip(hipStreamWaitEvent(graph.stream, join_event, 0), "main joins the device PLE gather");
         forked = false; fork_scope = nullptr;
         ++counters.joins;
@@ -2317,10 +2365,15 @@ struct HipPleDeviceGather::Impl {
 HipPleDeviceGather::HipPleDeviceGather(const ModelContract& model, std::uint64_t hot_cache_bytes)
     : impl_(std::make_unique<Impl>(model, hot_cache_bytes)) {}
 HipPleDeviceGather::~HipPleDeviceGather() = default;
+// The launcher's access to the owner's state (the class exposes no Impl accessor).
+struct HipPleDeviceGatherAccess {
+    [[nodiscard]] static HipPleDeviceGather::Impl& impl(HipPleDeviceGather& owner) noexcept { return *owner.impl_; }
+};
 
 void HipPleDeviceGather::prepare(const ExecutionRuntimeResources& resources) {
     auto& p = *impl_;
     if (p.forked || current_hip_launch_context()) throw std::logic_error("device PLE gather binds its table outside a launch scope");
+    p.require_usable();
     const auto found = Impl::find_table(resources);
     p.admit(found);
     if (p.same_table(*found.runtime, found.manifest->ggml_type)) return;
@@ -2346,21 +2399,64 @@ void HipPleDeviceGather::fork(const ExecutionRuntimeResources& resources) {
     const auto* graph = current_hip_launch_context();
     if (!graph || !graph->graph_capture || p.forked)
         throw std::logic_error("device PLE fork requires an idle owner inside a capture scope");
+    p.require_usable();
     if (!prepared_for(resources)) throw std::invalid_argument("device PLE fork requires the prepared n-gram table");
     p.validate(*graph, p.staging_view());
-    check_hip(hipEventRecord(p.fork_event, graph->stream), "record device PLE fork");
-    check_hip(hipStreamWaitEvent(p.aux, p.fork_event, 0), "auxiliary stream waits for the device PLE fork");
-    p.enqueue(*graph, p.staging, p.aux);
-    check_hip(hipEventRecord(p.join_event, p.aux), "record device PLE gather done");
+    // The fork is a pair of graph edges only if the main stream is capturing and the auxiliary stream is in
+    // no capture now and inside the main one after its wait. Checked on both sides: nothing is enqueued on
+    // the auxiliary stream unless it joined, so a runtime that keeps it out fails here instead of running
+    // the gather once, eagerly, against inputs no replay uploaded.
+    hipStreamCaptureStatus main_capture{}, aux_capture{};
+    check_hip(hipStreamIsCapturing(graph->stream, &main_capture), "query device PLE main capture");
+    check_hip(hipStreamIsCapturing(p.aux, &aux_capture), "query device PLE auxiliary capture");
+    if (main_capture != hipStreamCaptureStatusActive || aux_capture != hipStreamCaptureStatusNone)
+        throw std::logic_error("device PLE fork requires a capturing main stream and an idle auxiliary stream");
+    p.bind(graph->stream);
+    try {
+        check_hip(hipEventRecord(p.fork_event, graph->stream), "record device PLE fork");
+        check_hip(hipStreamWaitEvent(p.aux, p.fork_event, 0), "auxiliary stream waits for the device PLE fork");
+        aux_capture = hipStreamCaptureStatusNone;
+        check_hip(hipStreamIsCapturing(p.aux, &aux_capture), "query device PLE auxiliary capture after fork");
+        if (aux_capture != hipStreamCaptureStatusActive)
+            throw std::runtime_error("device PLE fork did not join the graph capture");
+        if (const auto delay = device_ple_fork_delay_iterations.load(std::memory_order_relaxed)) {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, device_ple_fork_delay_kernel, dim3(1), dim3(1), 0, p.aux, delay);
+            check_hip(hipGetLastError(), "device PLE fork delay (fixture)");
+        }
+        p.enqueue(*graph, p.staging, p.aux);
+        check_hip(hipEventRecord(p.join_event, p.aux), "record device PLE gather done");
+    } catch (...) {
+        // Not forked. If the auxiliary stream is inside the capture it stays quarantined until the capture's
+        // owner has ended it and called reset(); if it stayed outside, only an event wait was submitted on it.
+        p.forked = false; p.fork_scope = nullptr;
+        p.quarantined = !p.aux_outside_capture();
+        throw;
+    }
     p.forked = true; p.fork_scope = graph;
     ++p.counters.forks;
 }
 
 bool HipPleDeviceGather::forked() const noexcept { return impl_->forked; }
-void HipPleDeviceGather::reset() noexcept { impl_->forked = false; impl_->fork_scope = nullptr; }
+bool HipPleDeviceGather::usable() const noexcept { return !impl_->quarantined; }
+bool HipPleDeviceGather::reset() noexcept {
+    auto& p = *impl_;
+    p.forked = false; p.fork_scope = nullptr;
+    // An unjoined fork leaves the auxiliary stream inside the capture until that capture has ended. If it is
+    // still there (the capture was not ended, or the runtime kept it), the owner refuses prepare() and fork().
+    p.quarantined = !p.aux_outside_capture();
+    return !p.quarantined;
+}
+void HipPleDeviceGather::release_stream(void* stream) noexcept {
+    auto& p = *impl_;
+    if (!p.main || p.main != static_cast<hipStream_t>(stream)) return;
+    // The stream's graphs are gone; let queued auxiliary work finish before another stream binds.
+    if (p.aux && p.aux_outside_capture()) (void)hipStreamSynchronize(p.aux);
+    p.main = nullptr;
+}
 
 HipPleDeviceGatherStats HipPleDeviceGather::stats() const {
     auto result = impl_->counters;
+    result.cache_active = impl_->hot_cache() != nullptr;
     if (!impl_->block) return result;
     std::array<std::uint32_t, 2> device{};
     check_hip(hipStreamSynchronize(impl_->aux), "device PLE auxiliary stream idle before counters");
@@ -2528,13 +2624,15 @@ void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
         validate_graph_ple_bindings(hash_contract, graph->vocabulary_size, graph->context_tokens,
             *tensors.table.runtime, graph->arguments, graph->status, gathered_view,
             graph->ngram_input, graph->ngram_output, tensors.table.manifest->ggml_type, resident_history);
-        auto* const device = config.device_gather ? &config.device_gather->impl() : nullptr;
+        auto* const device = config.device_gather ? &HipPleDeviceGatherAccess::impl(*config.device_gather) : nullptr;
         if (device && device->same_table(*tensors.table.runtime, tensors.table.manifest->ggml_type)) {
             // Device PLE mode. A recorded fork already gathered on the auxiliary stream: join it and
             // project from its staging rows. Otherwise the same kernels run here on the main stream.
+            device->require_usable();
             if (device->forked) {
                 gathered = device->join(*graph);
             } else {
+                device->bind(graph->stream);
                 device->enqueue(*graph, gathered, graph->stream);
                 ++device->counters.inline_gathers;
             }

@@ -23,6 +23,9 @@ struct HipPleDeviceGatherStats {
     std::uint64_t inline_gathers = 0;        // device gathers recorded on the main stream
     std::uint64_t cache_resets = 0;          // table rebinds that emptied the hot row cache
     std::uint64_t cache_slots = 0, cache_bytes = 0;
+    // The bound table is gathered through the cache (false without slots and for a BF16 table, whose rows
+    // already are the gathered bytes): only then do the device counters advance.
+    bool cache_active = false;
     std::uint32_t cache_hits = 0, cache_misses = 0;  // device counters, one per head and replay, modulo 2^32
 };
 
@@ -36,6 +39,19 @@ struct HipPleDeviceGatherStats {
 // dependencies are stream events (hipEventRecord / hipStreamWaitEvent), so they are edges of the captured
 // graph and no host synchronisation is involved. Without a fork the PLE step records the same kernels on
 // the main stream. The gathered bits are those of the incumbent captured gather and of the host lookup.
+// fork() fails closed: unless the auxiliary stream entered the main stream's capture, nothing is recorded on
+// it and the call throws (a gather outside the capture would run once, at capture time, on stale inputs).
+//
+// Ownership. One owner serves ONE execution stream: its staging rows, events, auxiliary stream and cache are
+// shared by every graph captured through it, and the cache's probe-then-fill order is a stream order. The
+// first fork or inline gather binds the stream; another stream is refused until release_stream(), which the
+// graph owner calls when it has drained and destroyed that stream's graphs. Captured graphs hold nodes that
+// refer to this owner's events and buffers, so graph executables are destroyed before the owner (a graph
+// keeps its launcher catalog, which owns the bundle and this owner, alive for that reason).
+//
+// Failed capture. After a capture that failed with a fork recorded, the capture's owner first ends the
+// capture and then calls reset(). If the auxiliary stream is still inside a capture then, the owner is
+// quarantined: prepare(), fork() and the captured PLE step refuse it until the stream is out.
 //
 // The eager (uncaptured) PLE step never uses this owner: it keeps the host lookup and upload.
 class HipPleDeviceGather {
@@ -53,17 +69,22 @@ public:
     // True when prepare() bound exactly this table binding.
     [[nodiscard]] bool prepared_for(const ExecutionRuntimeResources& resources) const;
     // Fork inside the capture scope (current_hip_launch_context()), before the first step of the token.
+    // Throws "device PLE fork did not join the graph capture" when the auxiliary stream stayed outside.
     void fork(const ExecutionRuntimeResources& resources);
     [[nodiscard]] bool forked() const noexcept;
-    // Forget an unjoined fork after a failed capture.
-    void reset() noexcept;
+    // Forget an unjoined fork after a failed capture; call after that capture was ended. Returns usable():
+    // false when the auxiliary stream is still inside a capture (the owner is then quarantined).
+    bool reset() noexcept;
+    [[nodiscard]] bool usable() const noexcept;
+    // The graphs recorded on `stream` (a hipStream_t) are destroyed: another stream may bind. No-op for a
+    // stream this owner is not bound to.
+    void release_stream(void* stream) noexcept;
     // Blocking read of the device counters; call with this owner's streams idle.
     [[nodiscard]] HipPleDeviceGatherStats stats() const;
 
-    struct Impl;
-    [[nodiscard]] Impl& impl() noexcept { return *impl_; }
-
 private:
+    struct Impl;
+    friend struct HipPleDeviceGatherAccess;  // the launcher (src/hip_ple_launcher.hip)
     std::unique_ptr<Impl> impl_;
 };
 
@@ -206,6 +227,10 @@ void enqueue_device_ple_gather(const PleHistoryHashContract& contract, std::uint
     const void* table, const std::uint32_t* token, const std::uint64_t* position, const std::uint32_t* previous,
     std::uint16_t* gathered, std::uint32_t vocabulary, std::uint64_t context, std::uint32_t* status,
     const DevicePleGatherCache* cache, void* stream);
+// Fixture only: every later HipPleDeviceGather::fork records a spin kernel of `iterations` steps on the
+// auxiliary stream ahead of the gather (0 = none, the default). A slow auxiliary branch makes a replay that
+// does not wait for the join read staging rows the gather has not stored yet.
+void set_device_ple_fork_delay(std::uint32_t iterations);
 void invalidate_ple_projection_weights();
 // Projection transaction fixture: mode 0 = original, 1 = request panel reuse,
 // -1 = actual cached environment switch. Returns whether complete groups reused

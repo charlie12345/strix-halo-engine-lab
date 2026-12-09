@@ -10,8 +10,8 @@
 //   - the hot row cache: a direct-mapped device cache of gathered BF16 rows keyed by table row id. A table
 //     row is immutable, so a cached row is bitwise the row the gather would decode; a hit only replaces
 //     where the bytes are read from. Its probe (gather kernel, read only) and its fill (a second kernel on
-//     the same stream, after the gather) never run concurrently, and inside one fill each slot has exactly
-//     one writer (hot_cache_fill_owner), so the cache content does not depend on thread timing.
+//     the same stream, after the gather) never run concurrently, and inside one fill each slot has at most
+//     one writer (hot_cache_fill_stores), so the cache content does not depend on thread timing.
 //   - the admission of the device mode for a captured graph whose owner also carries the host lookup as
 //     its eager fallback.
 //
@@ -54,8 +54,15 @@ template <class Contract>
     return h;
 }
 
-// Default budget of the hot row cache. A launcher configuration may state another; zero disables it.
+// Ceiling of the hot row cache when the launcher configuration states none (STRIX_PLE_DEVICE_CACHE_MB
+// overrides it; zero disables the cache). This is a policy bound on what the cache may take, not a size
+// measured on a machine: the cache an owner allocates is derived from its table (hot_cache_layout never gives
+// more slots than the table has rows) and only clipped by this ceiling.
 inline constexpr std::uint64_t kDefaultHotCacheBytes = 64ULL << 20U;
+
+// A cached row is the gathered BF16 row. For a BF16 table that is the table row itself: a hit would read the
+// same bytes from another address and the fill would be pure cost, so such a table runs without the cache.
+[[nodiscard]] constexpr bool hot_cache_serves(std::uint32_t table_ggml_type) noexcept { return table_ggml_type != 30U; }
 
 // Two device arrays: tags[slots] (table row id + 1; 0 = empty) and rows[slots * row_bytes] (BF16).
 struct HotCacheLayout {
@@ -66,16 +73,19 @@ struct HotCacheLayout {
     std::uint64_t total_bytes = 0; // tags then rows
 };
 
-// The largest power-of-two slot count whose tags and rows fit `budget_bytes`. slots == 0 when not even
-// `minimum_slots` entries fit (the launcher then runs without a cache).
+// The largest power-of-two slot count whose tags and rows fit `budget_bytes`, and no more slots than the
+// smallest power of two that holds `table_rows` (0 = unknown, no such cap): a direct-mapped cache larger than
+// its table only holds empty slots. slots == 0 when not even `minimum_slots` entries fit (the launcher then
+// runs without a cache).
 [[nodiscard]] constexpr HotCacheLayout hot_cache_layout(std::uint64_t budget_bytes, std::uint64_t row_bytes,
-                                                        std::uint64_t minimum_slots = kMaximumHeads) noexcept {
+                                                        std::uint64_t minimum_slots = kMaximumHeads,
+                                                        std::uint64_t table_rows = 0U) noexcept {
     HotCacheLayout layout;
     if (row_bytes == 0U || row_bytes % 2U != 0U || row_bytes > (1ULL << 20U)) return layout;
     const auto entry = row_bytes + 8U;
     std::uint64_t slots = 1;
     std::uint32_t log2 = 0;
-    while (slots <= (budget_bytes / entry) / 2U && log2 < 40U) {
+    while (slots <= (budget_bytes / entry) / 2U && log2 < 40U && (table_rows == 0U || slots < table_rows)) {
         slots *= 2U;
         ++log2;
     }
@@ -95,15 +105,32 @@ struct HotCacheLayout {
 
 [[nodiscard]] STRIX_PLE_DEVICE_HD constexpr std::uint64_t hot_cache_tag(std::uint64_t row) noexcept { return row + 1U; }
 
-// Fill rule of one gather: head `head` writes its slot unless a lower head of the same gather maps to the
-// same slot. `rows` are the table row ids of the gather's heads. Every slot touched by the gather gets
-// exactly one writer, and that writer's row is the lowest head's.
-[[nodiscard]] STRIX_PLE_DEVICE_HD constexpr bool hot_cache_fill_owner(const std::uint64_t* rows, std::uint32_t head,
+// What the gather leaves per head for the fill: the table row id, with kHotCacheHitBit set when the probe hit
+// (the slot already holds this row). Table row ids are far below 2^63.
+inline constexpr std::uint64_t kHotCacheHitBit = 1ULL << 63U;
+[[nodiscard]] STRIX_PLE_DEVICE_HD constexpr std::uint64_t hot_cache_fill_word(std::uint64_t row, bool hit) noexcept {
+    return hit ? row | kHotCacheHitBit : row;
+}
+[[nodiscard]] STRIX_PLE_DEVICE_HD constexpr std::uint64_t hot_cache_fill_row(std::uint64_t word) noexcept {
+    return word & ~kHotCacheHitBit;
+}
+
+// Fill rule of one gather: head `head` owns its slot unless a lower head of the same gather maps to the
+// same slot. `words` are the fill words of the gather's heads. Every slot touched by the gather has exactly
+// one owner, and that owner's row is the lowest head's.
+[[nodiscard]] STRIX_PLE_DEVICE_HD constexpr bool hot_cache_fill_owner(const std::uint64_t* words, std::uint32_t head,
                                                                      std::uint32_t shift) noexcept {
-    const auto slot = hot_cache_slot(rows[head], shift);
+    const auto slot = hot_cache_slot(hot_cache_fill_row(words[head]), shift);
     for (std::uint32_t lower = 0; lower < head; ++lower)
-        if (hot_cache_slot(rows[lower], shift) == slot) return false;
+        if (hot_cache_slot(hot_cache_fill_row(words[lower]), shift) == slot) return false;
     return true;
+}
+
+// The owner stores its row only when its probe missed. An owner that hit would rewrite the bytes the slot
+// already holds, so skipping it leaves the cache content exactly what storing every owner gives.
+[[nodiscard]] STRIX_PLE_DEVICE_HD constexpr bool hot_cache_fill_stores(const std::uint64_t* words, std::uint32_t head,
+                                                                      std::uint32_t shift) noexcept {
+    return (words[head] & kHotCacheHitBit) == 0U && hot_cache_fill_owner(words, head, shift);
 }
 
 // What a captured graph may do about the host PLE members of its owner's resources.

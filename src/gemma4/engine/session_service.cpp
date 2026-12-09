@@ -217,13 +217,13 @@ void install_session_service(strix::serve::ServiceFactories& factories,SessionAs
     f.early_exit=[loader](const strix::serve::ServiceSelection& s,std::ostream& out)->std::optional<int> {
         const auto& p=prepared(s).value;
         if(p.exit_code){out<<p.output;return p.exit_code;}
-        if(p.options.inspect){auto assets=loader(p.options);out<<effective_config(*assets.backend,p.options.request,bool(assets.drafts),serve_slots(p.deployment_slots, assets.backend->uses_packed_serve() || !assets.drafts)).dump()<<'\n';return 0;}
+        if(p.options.inspect){auto assets=loader(p.options);out<<effective_config(*assets.backend,p.options.request,bool(assets.drafts),serve_slots(p.deployment_slots, *assets.backend, bool(assets.drafts))).dump()<<'\n';return 0;}
         return std::nullopt;
     };
     f.inspect=[loader](const strix::serve::ServiceSelection& s,std::ostream& out) {
         const auto& p = prepared(s).value;
         auto options=p.options;options.inspect=true;
-        auto assets=loader(options);out<<effective_config(*assets.backend,options.request,bool(assets.drafts),serve_slots(p.deployment_slots, assets.backend->uses_packed_serve() || !assets.drafts)).dump()<<'\n';
+        auto assets=loader(options);out<<effective_config(*assets.backend,options.request,bool(assets.drafts),serve_slots(p.deployment_slots, *assets.backend, bool(assets.drafts))).dump()<<'\n';
     };
     f.create=[loader](const strix::serve::ServiceSelection& s) -> std::unique_ptr<strix::serve::SessionService> {
         const auto& family = prepared(s);

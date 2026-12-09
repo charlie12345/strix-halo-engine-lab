@@ -102,7 +102,7 @@ struct SessionEngine::Impl {
     Impl(engine::Backend& b,DraftFactory d,std::shared_ptr<CostModel> costs,std::mutex& m,
          std::size_t slots,std::size_t limit,std::size_t budget)
         : backend(b),compute(backend,d,std::move(costs)),mutex(m),lanes(slots),continuation(b.input_continuation_supported() && !d),has_drafts(bool(d)),decode_states(b.prefill_matches_decode()),chunk(b.prefill_chunk_rows()) {
-        require(slots > 0 && slots <= (has_drafts ? coordinator_slots() : kDecodePassRows),
+        require(slots > 0 && slots <= (continuation ? kDecodePassRows : coordinator_slots()),
                 "Gemma4 slot count exceeds grouped planner capacity");
         compute.set_prefill_limit(limit);compute.set_prefill_budget(budget);
         session::Hooks hooks;

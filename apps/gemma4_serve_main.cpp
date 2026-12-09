@@ -30,7 +30,7 @@ int main(int argc, char** argv) {
         auto& deployment=prepared.deployment;
         e::Runtime runtime(options);
         if (options.inspect) {
-            const auto slots = e::serve_slots(prepared.deployment_slots, runtime.backend->uses_packed_serve() || !runtime.drafts);
+            const auto slots = e::serve_slots(prepared.deployment_slots, *runtime.backend, bool(runtime.drafts));
             std::cout << e::effective_config(*runtime.backend, options.request, bool(runtime.drafts), slots).dump() << '\n';
             return 0;
         }

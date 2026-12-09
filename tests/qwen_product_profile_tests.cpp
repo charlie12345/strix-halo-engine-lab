@@ -218,7 +218,7 @@ void product() {
         check(off.find(lever.name)->status == pr::Status::off, "explicit env off wins");
         if (lever.name == "moe_route_bf16") {
             // The provisional GDN chunk row stays applied.
-            check(off.qualification() == "qualification in progress: qsa_budget,gdn_fp16_chunk", "explicit off removes MoE provisional qualification");
+            check(off.qualification() == "qualification in progress: qsa_budget,gdn_fp16_chunk; unqualified: prompt_packet", "explicit off removes MoE provisional qualification");
             unsigned writes = 0;
             pr::apply(off, [&](const char* key, const char*) {
                 writes += std::string_view(key).find("MOE_ROUTE_BF16") != std::string_view::npos ||
@@ -490,10 +490,13 @@ void cli_and_receipts() {
         if (fast) {
             gdn_env["STRIX_QPF2K_GDN_FP16_CHUNK"] = "1";
             gdn_env["STRIX_QPF2K_QSA_BUDGET"] = "1536";
+            // ... and the pending prompt packet as an unqualified row (admitted by the same --allow-pending below).
+            gdn_env["STRIX_PREFILL_PROMPT_PACKET"] = "1";
         }
         // The plain run is the FAST preset: each named tier takes its own rows.
         auto plain_tier = plain;
         plain_tier.product_profile = o.product_profile;
+        plain_tier.product_profile_inputs.allow_pending = o.product_profile_inputs.allow_pending;
         auto expected = strix::serve::parse_json_unique(dc::effective_config_json(dc::resolve_effective_config({plain_tier,gdn_env}, strix::ModelContract::qwen38_flash_next(), {}, {}, "", {}, {})));
         expected.set("profile", *json.find("profile"));
         expected.set("kv", *json.find("kv"));  // the KV receipt names the tier (and turbo's note)

@@ -6,20 +6,25 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
 namespace strix::qwen_description {
 
-inline void refuse_unless_described(const strix::ModelContract& baked, const strix::gguf::FileInfo& info) {
+inline std::optional<model_description::ModelDescription> refuse_unless_described(
+    const strix::ModelContract& baked, const strix::gguf::FileInfo& info) {
     if (const char* check = ::strix::levers::raw("STRIX_QWEN_MODEL_DESCRIPTION_CHECK"); check && std::string_view(check) == "0")
-        return;
+        return std::nullopt;
     try {
         // The returned keys describe coverage; mismatches are reported by exception.
         (void)assert_gguf_matches(baked, info);
-        if (const char* path = ::strix::levers::raw("STRIX_QWEN_MODEL_DESCRIPTION"))
-            assert_matches(baked, model_description::load(path));
+        if (const char* path = ::strix::levers::raw("STRIX_QWEN_MODEL_DESCRIPTION")) {
+            auto description = model_description::load(path);
+            assert_matches(baked, description);
+            return description;
+        }
     } catch (const std::exception& error) {
         std::string mismatches = error.what();
         for (const std::string_view prefix : {"Qwen GGUF metadata refused:", "Qwen model description refused:"}) {
@@ -33,6 +38,7 @@ inline void refuse_unless_described(const strix::ModelContract& baked, const str
             mismatches.replace(pos, 3, "; ");
         throw std::runtime_error("model description mismatch: " + mismatches);
     }
+    return std::nullopt;
 }
 
 // The run's contract from the GGUF header: Flash Next unless the header names another described contract, which

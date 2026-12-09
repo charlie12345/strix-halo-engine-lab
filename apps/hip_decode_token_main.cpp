@@ -38,6 +38,7 @@
 #include "qwen_prefill_plan.hpp"
 #include "qwen_deploy_provider.hpp"
 #include "qwen_model_description_hook.hpp"
+#include "strix/pair/stage_map_policy.hpp"
 #include "strix/build_info.hpp"
 #include "../src/model_graph/qwen_adapter.hpp"
 #include "qwen_yarn_registered_admission.hpp"
@@ -1629,7 +1630,7 @@ static int run_decode_entry(
                                             (weight_pack.pack ? std::string(weight_pack.pack->id) : weight_pack.reason) + ")");
         }
     }
-    strix::qwen_description::refuse_unless_described(model, info);
+    const auto model_metadata = strix::qwen_description::refuse_unless_described(model, info);
     std::shared_ptr<const strix::weight::Source> weight_source;
     auto weight_status = strix::weight::open_source(options.model_path, weight_source);
     strix::weight::TensorIndex weight_index;
@@ -6766,13 +6767,15 @@ static int run_decode_entry(
                 // STRIX_PAIR_STAGE_MAP (or an explicit cut) keeps v = 1; an explicit map picks any v.
                 // The cuts follow the shared event model over Qwen's stage costs (pair::balance_map_wall: short first and
                 // last stages shorten fill and drain); an explicit STRIX_PAIR_STAGE_MAP pins any other map.
-                constexpr std::uint64_t pair_interleave_max_windows = 4U;
+                const auto stage_policy = model_metadata
+                    ? strix::pair::read_stage_map_policy(*model_metadata, pair_geometry.layers)
+                    : std::nullopt;
                 const auto window_rows = std::max<std::uint32_t>(known_prefill_plan->logical_rows, 1U);
                 const auto attention_interval = static_cast<std::uint32_t>(model.full_attention_interval);
                 // A measured cost bucket (STRIX_QWEN_PF_PIPE_COSTS) prices the map, with half-layer cuts where it carries
                 // the attention sub-block; it no longer turns interleaving off. Without one, the compiled model inside its
                 // calibration scope (geometry and link); else the incumbent v = 1.
-                const auto stage_costs = pair_cost_bucket
+                auto stage_costs = pair_cost_bucket
                     ? strix::qwen_pp::stage_cost_model(*pair_cost_bucket, pair_geometry, attention_interval, window_rows)
                     : strix::qwen_pp::stage_cost_model(pair_geometry, attention_interval);
                 const auto stage_half_cuts = strix::qwen_pp::stage_map_half_cuts(pair_cost_bucket ? &*pair_cost_bucket : nullptr,
@@ -6785,14 +6788,18 @@ static int run_decode_entry(
                     window_rows, strix::profile::name(options.product_profile.profile));
                 if (!scope_refusal.empty())
                     std::fprintf(stderr, "qwen-pair stage-map-default=v1 reason=%s\n", scope_refusal.c_str());
+                const bool use_toml_costs = stage_policy && !pair_cost_bucket;
+                if (use_toml_costs && scope_refusal.empty()) stage_policy->apply_layer_costs(stage_costs);
                 auto map = scope_refusal.empty()
-                    ? strix::pair::default_stage_map(stage_costs, pair_prompt_size, window_rows, 3U, 4U, 2U, pair_interleave_max_windows,
-                        stage_half_cuts)
+                    ? strix::pair::default_stage_map(stage_costs, pair_prompt_size, window_rows,
+                        stage_policy ? stage_policy->virtual_stages : 3U, stage_policy ? stage_policy->min_layers : 4U,
+                        2U, stage_policy ? stage_policy->max_windows : 4U, stage_half_cuts)
                     : strix::pair::StageMap{};
                 if (scope_refusal.empty() && map.stages() > 2U) {
                     const auto uniform = strix::pair::uniform_stage_map(pair_geometry.layers, map.virtual_stages());
                     std::fprintf(stderr, "qwen-pair stage-map-balance=%s costs=%s half-cuts=%s predicted-ms=%.1f uniform=%s uniform-ms=%.1f\n",
-                        map.text().c_str(), pair_cost_bucket ? "measured-bucket" : "compiled", stage_half_cuts ? "on" : "off",
+                        map.text().c_str(), pair_cost_bucket ? "measured-bucket" : (use_toml_costs ? "model-toml" : "compiled"),
+                        stage_half_cuts ? "on" : "off",
                         strix::pair::stage_map_wall_ms(map, stage_costs, pair_prompt_size, window_rows),
                         uniform.text().c_str(), strix::pair::stage_map_wall_ms(uniform, stage_costs, pair_prompt_size, window_rows));
                     pair_stage_map = std::move(map);

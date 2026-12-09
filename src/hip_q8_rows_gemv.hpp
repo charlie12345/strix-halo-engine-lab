@@ -64,6 +64,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -1934,12 +1935,12 @@ template <class Site> void launch_dense_a8_quantized(const Site& site, const Den
 
 // Lane-output prompt kernel (project_wide_rows_lane_kernel): STRIX_Q8_ROWS_LANE=0 keeps the VOPD
 // kernels above. Its repacked weights are keyed by the weight pointers and shape (the image depends on
-// nothing else): an engine's weights never change. Images stay resident under one process budget
+// nothing else): weights are immutable until their backing is retired. Images stay resident under one process budget
 // (strix/core/pack_residency.hpp: capacity grant; STRIX_Q8_ROWS_LANE_RESIDENT_MIB requests a cap, 0 = off),
 // so a decode round, which visits every layer once, repacks nothing after its first
 // use; images past the budget use two scratch slots per site type, where a prefill block runs a site's
 // launches of one layer back to back (one repack per (layer, block)). Code that rewrites weight bytes in
-// place (the projection probes) calls invalidate_lane_weights() first.
+// place (the projection probes) calls invalidate_lane_weights() first. Model residency retires the device ranges.
 inline bool lane_enabled() { static const bool on = strix::env_number<unsigned>("STRIX_Q8_ROWS_LANE", 1U) != 0U; return on; }
 inline std::atomic<unsigned>& lane_epoch() { static std::atomic<unsigned> epoch{0U}; return epoch; }
 inline void invalidate_lane_weights() { lane_epoch().fetch_add(1U, std::memory_order_relaxed); }
@@ -1978,17 +1979,37 @@ struct LaneKey {
         for (unsigned m = 0; same && m < count; ++m) same = weights[m] == o.weights[m] && first[m + 1U] == o.first[m + 1U];
         return same;
     }
+    bool uses(strix::core::PackWeightRange range) const noexcept {
+        for (unsigned m = 0; m < count; ++m)
+            if (range.contains(weights[m])) return true;
+        return false;
+    }
 };
 template <class Site> LaneWeights lane_weights(const Site& site, hipStream_t stream) {
     struct Slot {
         LaneBuffer buffer;
-        LaneKey key;
+        std::optional<LaneKey> key;
         unsigned epoch = ~0U;
         std::uint64_t used = 0;
     };
-    static Slot slots[2];
-    static strix::core::ResidentPackTable<LaneKey> resident;
-    static std::uint64_t clock = 0;
+    using Retirement = strix::core::PackWeightRetirement;
+    struct Cache {
+        Slot slots[2];
+        strix::core::ResidentPackTable<LaneKey> resident;
+        std::uint64_t clock = 0;
+        Retirement retirement{this, [](void* opaque, strix::core::PackWeightRange range) noexcept {
+            auto& cache = *static_cast<Cache*>(opaque);
+            const auto uses = [&](const LaneKey& key) noexcept { return key.uses(range); };
+            cache.resident.retire_if(uses);
+            for (auto& slot : cache.slots)
+                if (slot.key && uses(*slot.key)) slot.key.reset();
+        }};
+    };
+    static Cache cache;
+    const auto lock = Retirement::lock_cache();
+    auto& slots = cache.slots;
+    auto& resident = cache.resident;
+    auto& clock = cache.clock;
     const std::uint32_t groups = (site.outputs + kLaneOutputs - 1U) / kLaneOutputs, chunks = site.width / 256U;
     const std::uint64_t code_bytes = static_cast<std::uint64_t>(groups) * kLaneOutputs * site.width;
     const std::uint64_t image_bytes = code_bytes + static_cast<std::uint64_t>(groups) * chunks * kLaneOutputs * 8U * 2U;
@@ -2001,20 +2022,23 @@ template <class Site> LaneWeights lane_weights(const Site& site, hipStream_t str
     for (unsigned m = 0; m < key.count; ++m) { key.weights[m] = site.segments.weights[m]; key.first[m + 1U] = site.segments.first[m + 1U]; }
     const unsigned epoch = lane_epoch().load(std::memory_order_relaxed);
     auto& budget = strix::core::q8_lane_residency_budget();
-    if (resident.has_stale(epoch)) {
+    const auto eager = [&] {
+        hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+        if (hipStreamIsCapturing(stream, &capture) != hipSuccess) { (void)hipGetLastError(); return false; }
+        return capture == hipStreamCaptureStatusNone;
+    };
+    if (resident.has_stale(epoch) && eager()) {
         if (hipDeviceSynchronize() != hipSuccess) throw std::runtime_error("q8_rows: lane resident release");
         for (const auto& e : resident.take_stale(epoch, budget))
             if (hipFree(e.base) != hipSuccess) throw std::runtime_error("q8_rows: lane resident release");
     }
     if (void* hit = resident.find(key, epoch)) return split(hit);
     for (auto& s : slots)
-        if (s.buffer.base && s.epoch == epoch && s.key == key) { s.used = ++clock; return split(s.buffer.base); }
+        if (s.buffer.base && s.epoch == epoch && s.key && *s.key == key) { s.used = ++clock; return split(s.buffer.base); }
     void* base = nullptr;
-    if (budget.can_admit(image_bytes)) {
+    if (budget.can_admit(image_bytes) && eager()) {
         // Capture and allocation failure use the same scratch path as a capacity decline.
-        hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
-        if (hipStreamIsCapturing(stream, &capture) != hipSuccess) { (void)hipGetLastError(); capture = hipStreamCaptureStatusActive; }
-        if (capture == hipStreamCaptureStatusNone && budget.admit(image_bytes)) {
+        if (budget.admit(image_bytes)) {
             if (hipMalloc(&base, image_bytes) == hipSuccess) resident.add(key, base, image_bytes, epoch);
             else { (void)hipGetLastError(); budget.release(image_bytes); base = nullptr; }
         }

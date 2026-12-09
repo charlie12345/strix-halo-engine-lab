@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <vector>
 
 namespace {
@@ -126,6 +127,48 @@ void test_epoch_release() {
     check(!(kc == ka), "shape is part of the key");
 }
 
+void test_weight_address_reuse() {
+    using strix::core::PackWeightRange;
+    using strix::core::PackWeightRetirement;
+    PackResidencyBudget budget;
+    budget.resolve_capacity(1U << 20U, 1U << 20U, 0U, 1U);
+    ResidentPackTable<Key> table;
+    PackWeightRetirement retirement{&table, [](void* cache, PackWeightRange range) noexcept {
+        static_cast<ResidentPackTable<Key>*>(cache)->retire_if([&](const Key& key) noexcept {
+            return range.contains(reinterpret_cast<const void*>(key.weights));
+        });
+    }};
+
+    std::optional<int> weights{7};
+    const Key key{reinterpret_cast<std::uintptr_t>(&*weights), 512U, 2048U};
+    const int live_weight = 13;
+    const Key live_key{reinterpret_cast<std::uintptr_t>(&live_weight), 512U, 2048U};
+    int old_image = *weights, live_image = live_weight, new_image = 0;
+    const auto cache = [&](const Key& weight_key, int& image) {
+        check(budget.admit(sizeof(image)), "admit a packed image");
+        table.add(weight_key, &image, sizeof(image), 0U);
+    };
+    cache(key, old_image);
+    cache(live_key, live_image);
+    check(table.find(key, 0U) == &old_image, "original weights have a cached image");
+
+    PackWeightRetirement::retire({key.weights, sizeof(*weights)});
+    weights.reset();
+    weights.emplace(29);
+    const Key reloaded{reinterpret_cast<std::uintptr_t>(&*weights), key.width, key.outputs};
+    check(reloaded == key, "different weights reused the same address and shape");
+    check(table.find(reloaded, 0U) == nullptr, "the reused address misses the old image before reclaim");
+    const auto stale = table.take_stale(0U, budget);
+    check(stale.size() == 1U && stale.front().base == &old_image && budget.used() == sizeof(live_image),
+        "only the retired weight image is reclaimed");
+
+    new_image = *weights;
+    cache(reloaded, new_image);
+    const auto* hit = static_cast<const int*>(table.find(reloaded, 0U));
+    check(hit && *hit == 29 && *hit != old_image, "reused address returns the freshly packed image");
+    check(table.find(live_key, 0U) == &live_image, "unrelated live weights retain their image");
+}
+
 // The lane form's admission (include/strix/core/q8_lane_policy.hpp): 16-row decode windows take the VOPD form,
 // 32-row and wider launches keep the lane form, the old shape rules stay, and STRIX_Q8_ROWS_LANE_MIN_ROWS=16
 // restores the lane form at 16 rows.
@@ -149,6 +192,7 @@ int main() {
     test_capacity_plan();
     test_cyclic_schedule();
     test_epoch_release();
+    test_weight_address_reuse();
     test_lane_admission();
     if (failures != 0) return EXIT_FAILURE;
     std::puts("pack_residency_tests: PASS");

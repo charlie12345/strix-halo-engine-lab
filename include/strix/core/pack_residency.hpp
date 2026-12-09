@@ -11,11 +11,12 @@
 //   * admitted images are never evicted for another image (a cyclic layer order would make any LRU of
 //     fewer entries than layers miss on every call), so images over the budget use the scratch slots
 //     as before and the pack count never exceeds the incumbent's;
-//   * an epoch change (weights rewritten in place) makes every entry stale; the owner releases them.
+//   * retiring a weight range invalidates its images; an explicit epoch change invalidates all images.
 // The image is a pure function of its key, so a resident hit returns the same bytes a repack would write.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -67,6 +68,55 @@ inline PackResidencyBudget& q8_lane_residency_budget() {
     return budget;
 }
 
+struct PackWeightRange {
+    std::uintptr_t base;
+    std::uint64_t bytes;
+
+    bool contains(const void* pointer) const noexcept {
+        const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+        return base && address >= base && address - base < bytes;
+    }
+};
+
+// A release marks cache metadata before the backing address can be reused. Each cache owns
+// its device allocations and reclaims retired images once queued readers are safe.
+class PackWeightRetirement {
+public:
+    using Invalidate = void (*)(void*, PackWeightRange) noexcept;
+
+    PackWeightRetirement(void* cache, Invalidate invalidate) noexcept : cache_(cache), invalidate_(invalidate) {
+        const auto lock = lock_cache();
+        next_ = head_;
+        head_ = this;
+    }
+
+    ~PackWeightRetirement() {
+        const auto lock = lock_cache();
+        auto** link = &head_;
+        while (*link != this) link = &(*link)->next_;
+        *link = next_;
+    }
+
+    PackWeightRetirement(const PackWeightRetirement&) = delete;
+    PackWeightRetirement& operator=(const PackWeightRetirement&) = delete;
+
+    // Hold while accessing the cache metadata that the callback can invalidate.
+    static std::lock_guard<std::mutex> lock_cache() { return std::lock_guard{mutex_}; }
+
+    static void retire(PackWeightRange range) noexcept {
+        if (!range.base || !range.bytes) return;
+        const auto lock = lock_cache();
+        for (auto* entry = head_; entry; entry = entry->next_) entry->invalidate_(entry->cache_, range);
+    }
+
+private:
+    void* cache_;
+    Invalidate invalidate_;
+    PackWeightRetirement* next_ = nullptr;
+    inline static PackWeightRetirement* head_ = nullptr;
+    inline static constinit std::mutex mutex_{};
+};
+
 // Resident images of one image family. Key needs operator==; base is the backend's allocation.
 template <class Key> class ResidentPackTable {
 public:
@@ -75,24 +125,29 @@ public:
         void* base = nullptr;
         std::uint64_t bytes = 0;
         unsigned epoch = 0;
+        bool retired = false;
     };
 
     // The resident image of `key` in `epoch`, or nullptr.
     void* find(const Key& key, unsigned epoch) const {
         for (const auto& e : entries_)
-            if (e.epoch == epoch && e.key == key) return e.base;
+            if (!e.retired && e.epoch == epoch && e.key == key) return e.base;
         return nullptr;
+    }
+    template <class Predicate> void retire_if(Predicate matches) noexcept {
+        for (auto& e : entries_)
+            if (matches(e.key)) e.retired = true;
     }
     bool has_stale(unsigned epoch) const {
         for (const auto& e : entries_)
-            if (e.epoch != epoch) return true;
+            if (e.retired || e.epoch != epoch) return true;
         return false;
     }
-    // Removes the entries of other epochs, returns their budget to `budget` and hands them to the caller to free
+    // Removes retired and old-epoch entries, returns their budget and hands them to the caller to free
     // (after the device no longer reads them).
     std::vector<Entry> take_stale(unsigned epoch, PackResidencyBudget& budget) {
         std::vector<Entry> stale, kept;
-        for (auto& e : entries_) (e.epoch == epoch ? kept : stale).push_back(e);
+        for (auto& e : entries_) (!e.retired && e.epoch == epoch ? kept : stale).push_back(e);
         for (const auto& e : stale) budget.release(e.bytes);
         entries_ = std::move(kept);
         return stale;

@@ -19,6 +19,7 @@
 #include "strix/known_prefix_prefill.hpp"
 #include "strix/known_window_geometry.hpp"
 #include "strix/q4k_a8_runtime.hpp"
+#include "strix/q51_known_rows.hpp"
 #include "strix/numeric/bf16_bits.hpp"
 #include "strix/numeric/f16_bits.hpp"
 #include "strix/shared_serving_geometry.hpp"
@@ -920,6 +921,18 @@ int main() try {
                 !qwen_lever::prompt_a8_envelope_gated(qwen_lever::Tier::exact, receipt) &&
                 !qwen_lever::prompt_a8_envelope_gated(qwen_lever::Tier::quality, receipt),
                 "A8 envelope gate receipt: FAST and TURBO, never EXACT or quality");
+        // Step scope of the gated union (STRIX_PROMPT_A8_ENVELOPE_MIN_ROWS): off keeps every step, the scoped value keeps
+        // steps of more than 64 rows, and smaller steps run the per-row A8 launcher.
+        for (const std::uint32_t rows : {8U, 16U, 64U, 72U, 2048U}) {
+            expect(q51_known_rows::a8_envelope_step_in_scope(rows, q51_known_rows::a8_envelope_min_rows(0)) &&
+                q51_known_rows::a8_envelope_step_in_scope(rows, q51_known_rows::a8_envelope_min_rows(-3)),
+                "A8 envelope scope off: every prompt step keeps the envelope");
+            expect(q51_known_rows::a8_envelope_step_in_scope(rows, q51_known_rows::a8_envelope_min_rows(1)) == (rows > 64U),
+                "A8 envelope scoped: only steps of more than 64 rows keep the envelope");
+            expect(q51_known_rows::a8_envelope_step_in_scope(rows, q51_known_rows::a8_envelope_min_rows(16)) == (rows >= 16U) &&
+                !q51_known_rows::a8_envelope_step_in_scope(rows, q51_known_rows::a8_envelope_min_rows(1 << 30)),
+                "A8 envelope scope: an explicit row count, bounded by the largest prompt step");
+        }
         // The A8 envelope union auto-selects the envelope at every prompt length; other files keep the 8K regime.
         for (const std::uint64_t n : {1ULL, 2048ULL, 8191ULL, 8192ULL, 32768ULL}) {
             const auto judged = qwen_lever::prompt_moe_wmma_auto_tokens(n, true);

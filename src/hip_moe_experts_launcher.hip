@@ -3168,7 +3168,8 @@ KnownMoeRowsPrepared prepare_known_moe_rows(std::span<const ExecutionDispatchCon
     // A cohort window's rows belong to the windows of several sessions; the union workspace
     // belongs to the owner that enqueues it, so only its extent is bound to these rows.
     const bool cohort = known_window_cohort_active();
-    if (!extra.owner || (!cohort && extra.memory.execution_identity != first.execution_identity) ||
+    if (!extra.owner || !moe::routed_window_workspace_identity_admitted(cohort, extra.memory.execution_identity,
+            first.execution_identity) ||
         !extra.memory.allocation_generation || extra.memory.arena_base % 256U || extra.memory.arena_bytes != layout.bytes)
         throw std::invalid_argument("known-window routed rows CSR owner identity/extent differs");
     known_moe_range({extra.memory.arena_base, extra.memory.arena_bytes});
@@ -4093,7 +4094,9 @@ ExactKnownRows<Addr> prepare_exact_known_rows(std::span<const ExecutionDispatchC
     const auto required = q51_known_rows::required_scratch_bytes(summary_rows, config.expert_count, config.top_k);
     ExactKnownRows<Addr> out;
     out.layout = q51_known_rows::exact_union_layout(summary_rows, config.expert_count, config.top_k);
-    if (!extra.owner || extra.memory.execution_identity != first.execution_identity || !extra.memory.allocation_generation ||
+    // A cohort union's workspace belongs to the owner that enqueues it (prepare_known_moe_rows binds it the same way).
+    if (!extra.owner || !moe::routed_window_workspace_identity_admitted(Cohort, extra.memory.execution_identity,
+            first.execution_identity) || !extra.memory.allocation_generation ||
         !extra.memory.arena_base || extra.memory.arena_base % 256U || extra.memory.arena_bytes != required ||
         out.layout.bytes > required)
         throw std::invalid_argument("known-window exact routed rows workspace owner identity/extent differs");

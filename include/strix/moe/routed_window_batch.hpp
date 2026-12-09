@@ -41,6 +41,15 @@ struct RoutedWindowBatch {
     return float_down && !wmma && (rows == 16U || rows == 32U);
 }
 
+// The union workspace of a routed known-rows step and the rows that use it. One window's rows and its workspace
+// carry one execution identity. The rows of a cohort union belong to the windows of several sessions and the
+// workspace belongs to the owner that enqueues it, which need not be the session of row 0: there only the
+// workspace's generation and extent are bound (each row is still bound to its own memory).
+[[nodiscard]] constexpr bool routed_window_workspace_identity_admitted(bool cohort_union,
+    std::uint64_t workspace_identity, std::uint64_t first_row_identity) noexcept {
+    return cohort_union || workspace_identity == first_row_identity;
+}
+
 #undef STRIX_ROUTED_BATCH_HD
 
 } // namespace strix::moe

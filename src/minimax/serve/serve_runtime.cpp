@@ -76,12 +76,22 @@ struct CohortNative {
         stepped_rows = tokens.size();
         run.prefill_begin(slot, tokens, context, task, 0, task, pos0);
     }
+    // The engine's unit is one chunk or a group of chunks (a 6K prompt can be ONE grouped unit), resumable at every
+    // layer boundary (the same arithmetic: the private lead pauses there too). A piece of `rows` reads the open unit in
+    // layer slices: `at` of L layers counts as at/L of its rows, so pieces finer than the unit still bound the gap.
     bool prefill_advance(std::uint64_t rows, std::uint32_t& next) {
-        constexpr unsigned chunk_layers = static_cast<unsigned>(strix::model_data::minimax_m3_1_flash::dims::layers);
+        constexpr unsigned layers = static_cast<unsigned>(strix::model_data::minimax_m3_1_flash::dims::layers);
         for (;;) {
-            const std::uint64_t left = run.eng.prefill_rows_left();
-            if (left != 0U && stepped_rows - left >= rows) return false;
-            if (run.prefill_unit(chunk_layers, &next)) return true;
+            const std::uint64_t left = run.eng.prefill_rows_left(), unit = run.eng.prefill_unit_rows();
+            const unsigned at = run.eng.prefill_layer();
+            const std::uint64_t base = stepped_rows - left;  // rows of the finished units
+            if (left != 0U && unit != 0U && base + unit * at / layers >= rows) return false;
+            unsigned budget = layers - at;  // the rest of the open unit
+            if (unit != 0U && rows < base + unit) {
+                const std::uint64_t want = ((rows - base) * layers + unit - 1U) / unit;  // the layers that read `rows`
+                budget = static_cast<unsigned>(std::max<std::uint64_t>(want, std::uint64_t{at} + 1U) - at);
+            }
+            if (run.prefill_unit(budget, &next)) return true;
         }
     }
     void prefill_cancel() { run.prefill_cancel(task); }
@@ -621,11 +631,12 @@ public:
                 std::fprintf(stderr, "strix-pair-lane-spec/v1 mode=regime verify_pass_rows=%u prices=%s draft_caps=%s\n",
                              cohort_options.step_rows, settings.round_prices ? "frozen-table" : "prior", caps.c_str());
             }
-            {  // Bounded prompt pieces beside decoding lanes (stepped engine prefill tasks): one prefill chunk per piece,
-               // one decode round each (share 0). A co-forward phase program keeps whole prompts.
+            {  // Bounded prompt pieces beside decoding lanes (stepped engine prefill tasks, read in layer slices): a quarter
+               // of the engine chunk per piece, one decode round each (share 0); the task's units and bits do not depend
+               // on it. A co-forward phase program keeps whole prompts.
                // STRIX_SERVE_PROMPT_PIECES=0 = whole prompts (the shared binder's off switch).
                 const bool co_forward = cohort_lead.backend->phase_program().enabled;
-                const std::uint32_t piece = co_forward ? 0U : settings.opt.max_rows;
+                const std::uint32_t piece = co_forward ? 0U : std::max(1U, settings.opt.max_rows / 4U);
                 if (piece != 0U && piece < cohort_config.prompt_slice)
                     sv::bind_mixed_service(cohort_config, {piece, 0.0}, sv::PromptPieceRule{1U, 0U}, cohort_config.prompt_slice);
                 std::fprintf(stderr, "minimax prompt pieces: %s rows=%u share=%.1f%s\n",

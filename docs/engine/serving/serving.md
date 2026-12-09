@@ -394,7 +394,11 @@ prompt call first runs the open task to its end. A burst-prefix checkpoint
 piece and a continuation after a restored prefix keep the whole call of the
 unbounded schedule. On a two-rank pair the replica sends the whole prompt to
 the follower once per pieced prompt with each piece's scope; whole prompts keep
-their incumbent message.
+their incumbent message. The DeepSeek V4.1 cohort route steps its device
+prefill pieces (`rank R: cohort prompt pieces: ...`; it declines with
+`reason=one-piece` when one device piece holds the whole context). The MiniMax
+cohort route reads its engine unit (a chunk or a chunk group) in layer slices,
+pieces of a quarter of `--max-rows` (`minimax prompt pieces: ...`).
 
 Measure a joiner with `scripts/bench/common/joiner_gap.py --port P --incumbents N`
 against a running server: N streaming chats decode, then one long prompt joins.

@@ -1042,6 +1042,24 @@ struct GdnInputTiled16Site {
             float_to_bf16(value.x), float_to_bf16(value.y), float_to_bf16(value.z), float_to_bf16(value.w));
     }
 };
+// GdnInputTiled16Site's rows (q | k | v, then z at conv_width; conv_width + value_width per row) for the rows
+// first + blockIdx.y that a tiled prefix left to the ladder's launches. Those launches stored round_bf16 values as FP32
+// (gdn_prefill::store_activation), so float_to_bf16 gives the BF16 bits the FP32-row kernels would read.
+__global__ __launch_bounds__(256) void gdn_input16_tail_kernel(const float* qkv, const float* z, std::uint64_t stride,
+    std::uint32_t conv_width, std::uint32_t value_width, std::uint16_t* x16, std::uint32_t first) {
+    const std::uint64_t r = std::uint64_t{first} + blockIdx.y;
+    const std::uint32_t outputs = conv_width + value_width;
+    const std::uint32_t c = blockIdx.x * 256U + threadIdx.x;
+    if (c >= outputs) return;
+    const float value = c < conv_width ? qkv[r * stride + c] : z[r * stride + (c - conv_width)];
+    x16[r * outputs + c] = float_to_bf16(value);
+}
+// STRIX_QPF2K_GDN_TILED_PREFIX=0 restores the incumbent routing of calls off the 32-row grid (every row in its ladder
+// launch). Exact either way: the tiled prefix takes only rows of full FP16 launches, which it computes bit for bit.
+inline bool tiled_prefix_enabled() {
+    static const bool on = strix::envcfg::flag("STRIX_QPF2K_GDN_TILED_PREFIX", true);
+    return on;
+}
 struct GdnOutputTiledSite {
     using Input = float;
     const unsigned char* input0;
@@ -5066,9 +5084,18 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
     // when the count is a multiple of 32 and the widths reach 32) runs in one q8_rows::tiled launch per projection, same
     // bits; anything else keeps the launches below.
     const bool code_epoch = q8_rows::tiled::bf16_code_epoch(config.prefill_q8_bf16);
-    const bool tiled_rows = config.dense_f16_prefill && (!config.prefill_q8_bf16 || code_epoch) &&
-        !config.dense_g64_prefill && wide >= 32U && count % 32U == 0U &&
-        count >= q8_rows::tiled::min_rows();
+    const bool tiled_form = config.dense_f16_prefill && (!config.prefill_q8_bf16 || code_epoch) &&
+        !config.dense_g64_prefill && wide >= 32U;
+    const bool tiled_rows = tiled_form && count % 32U == 0U && count >= q8_rows::tiled::min_rows();
+    // Rows the tiled input projection takes: every row when tiled_rows admits the call, else (a count off the 32-row grid,
+    // e.g. a prompt packet's remainder) the leading rows of the walk's full FP16 launches: the dense-rows launches
+    // (STRIX_INTPREFILL_DENSE_ROWS, each_width below) and then the ladder's (prompt_tail::wmma_prefix_rows). Those rows
+    // are launch_dense_f16's rows, taken by one tiled launch (same bits); the rows after them keep their launches.
+    const bool dense_rows_walk = !qpf2k::suppressed(qpf2k::Item::dense_rows) && dense_rows_env && config.dense_f16_prefill &&
+        dense_wide >= 256U;
+    const std::uint32_t dense_rows_lead = dense_rows_walk ? count / dense_rows_env * dense_rows_env : 0U;
+    const std::uint32_t tiled_in_rows = tiled_rows ? count : ((!tiled_form || !tiled_prefix_enabled()) ? 0U :
+        dense_rows_lead + prompt_tail::wmma_prefix_rows(count - dense_rows_lead, tail_ladder, tail_policy));
     // Causal core. STRIX_GDN_PREFILL_ROWS=0 keeps the per-tile gates and the serial prepare/recurrence/norm
     // kernels; STRIX_GDN_PREFILL_CHECK=1 runs both on the same inputs and compares every written byte.
     static const bool rows_env = strix::envcfg::flag("STRIX_GDN_PREFILL_ROWS", true);
@@ -5089,9 +5116,12 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
         strided.compact = gdn_prefill::compact_activations(strided.qkv, strided.stride,
             std::uint64_t{first.key_heads} * 2U * first.head_dim, first.conv_width, first.value_width);
     const std::uint16_t* x16 = nullptr;
+    std::uint16_t* x16_rows = nullptr;  // x16 when the plain tiled BF16 form wrote it (the tail copy's destination)
     const std::uint16_t* projection_edges = nullptr;
     const auto tiled_in = [&]<class Output>() {
-        if (!tiled_rows || config.prefill_g64_in || !q8_rows::tiled::site_enabled(1U) || count < q8_rows::tiled::min_rows(1U)) return false;
+        const std::uint32_t rows_t = tiled_in_rows;
+        if (!rows_t || config.prefill_g64_in || !q8_rows::tiled::site_enabled(1U) || rows_t < q8_rows::tiled::min_rows(1U) ||
+            rows_t < q8_rows::tiled::min_rows()) return false;
         std::uint64_t si = 0, sq = 0, sz = 0;
         if (!uniform(0U, count, [](const auto& row) { return reinterpret_cast<const void*>(row.input.address); }, si) ||
             !uniform(0U, count, [](const auto& row) { return static_cast<const void*>(row.workspace.qkv); }, sq) ||
@@ -5107,10 +5137,12 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
             in16.width = first.hidden; in16.outputs = first.conv_width + first.value_width;
             in16.input0 = reinterpret_cast<const unsigned char*>(tiles[0][0].input.address); in16.input_stride = si;
             in16.output_stride = in16.outputs; in16.z_offset = first.conv_width;
-            if (q8_rows::tiled::supports_prefill_operand(in16, count, code_epoch)) {
+            // The LDS-convolution form publishes per-tile edges of every row: it keeps whole calls only.
+            if (rows_t != count && gdn_fp16_chunk::projection_conv_requested()) return false;
+            if (q8_rows::tiled::supports_prefill_operand(in16, rows_t, code_epoch)) {
                 using namespace gdn_fp16_chunk;
                 hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
-                if (projection_conv_requested() &&
+                if (rows_t == count && projection_conv_requested() &&
                     first.conv_width == (2U * first.key_heads + first.value_heads) * kD &&
                     first.value_width == first.value_heads * kD &&
                     hipStreamIsCapturing(stream, &capture) == hipSuccess && capture == hipStreamCaptureStatusNone) {
@@ -5139,10 +5171,10 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
                     projection_edges = site.edges;
                     return true;
                 }
-                in16.output = gdn_fp16_chunk_input16(stream, count, in16.outputs);
-                q8_rows::tiled::launch_prefill_operand(in16, count, stream, code_epoch);
+                in16.output = gdn_fp16_chunk_input16(stream, count, in16.outputs); // every row: the tail is copied in below
+                q8_rows::tiled::launch_prefill_operand(in16, rows_t, stream, code_epoch);
                 check_hip(hipGetLastError(), "GDN prefill tiled BF16 input projection launch");
-                x16 = in16.output;
+                x16 = x16_rows = in16.output;
                 return true;
             }
         }
@@ -5159,8 +5191,8 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
             in.output0[1] = reinterpret_cast<unsigned char*>(strided.compact.z);
         }
         in.output_stride = sq;
-        if (!q8_rows::tiled::supports_prefill_operand(in, count, code_epoch)) return false;
-        q8_rows::tiled::launch_prefill_operand(in, count, stream, code_epoch);
+        if (!q8_rows::tiled::supports_prefill_operand(in, rows_t, code_epoch)) return false;
+        q8_rows::tiled::launch_prefill_operand(in, rows_t, stream, code_epoch);
         check_hip(hipGetLastError(), "GDN prefill tiled input projection launch");
         return true;
     };
@@ -5224,8 +5256,8 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
         check_hip(hipGetLastError(), "GDN prefill tiled output projection launch");
         return true;
     };
-    const auto each_width = [&](auto&& project, auto&& strided) {
-        for (std::size_t t = 0; t < tiles.size();) {
+    const auto each_width = [&](auto&& project, auto&& strided, std::size_t start = 0U) {
+        for (std::size_t t = start; t < tiles.size();) {
             const auto left = (tiles.size() - t) * 8U;
             if (!qpf2k::suppressed(qpf2k::Item::dense_rows) && dense_rows_env && config.dense_f16_prefill && dense_wide >= 256U && left >= dense_rows_env) {
                 const bool done = dense_rows_env == 1024U ? strided.template operator()<1024U>(t) : strided.template operator()<512U>(t);
@@ -5250,6 +5282,27 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
         const auto project = [&]<std::uint32_t W>(std::size_t t) { project_in.template operator()<Output, W>(t); };
         const auto project_strided = [&]<std::uint32_t W>(std::size_t t) { return strided_in.template operator()<Output, W>(t); };
         if (!tiled_in.template operator()<Output>()) each_width(project, project_strided);
+        else if (tiled_in_rows < count) {
+            // The rows after the tiled prefix: the ladder walk resumed there (prompt_tail::wmma_prefix_rows).
+            each_width(project, project_strided, tiled_in_rows / 8U);
+            if (x16_rows) {
+                // FAST route: its kernels read x16 for every row, so the tail's FP32 rows are copied in as BF16.
+                if constexpr (!std::is_same_v<Output, float>) throw std::logic_error("GDN tiled prefix: BF16 rows need FP32 tail rows");
+                else {
+                    std::uint64_t sq = 0, sz = 0;
+                    if (!uniform(0U, count, [](const auto& row) { return static_cast<const void*>(row.workspace.qkv); }, sq) ||
+                        !uniform(0U, count, [](const auto& row) { return static_cast<const void*>(row.workspace.z); }, sz) ||
+                        sq != sz || sq % sizeof(float))
+                        throw std::logic_error("GDN tiled prefix: tail rows are not uniformly strided");
+                    const std::uint32_t outputs = first.conv_width + first.value_width;
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gdn_input16_tail_kernel, dim3((outputs + 255U) / 256U, count - tiled_in_rows), dim3(256),
+                        0, stream, static_cast<const float*>(static_cast<const void*>(tiles[0][0].workspace.qkv)),
+                        static_cast<const float*>(static_cast<const void*>(tiles[0][0].workspace.z)), sq / sizeof(float),
+                        first.conv_width, first.value_width, x16_rows, tiled_in_rows);
+                    check_hip(hipGetLastError(), "GDN prefill tiled prefix BF16 tail launch");
+                }
+            }
+        }
     };
     if (strided.compact.qkv) project_activations.template operator()<GdnCompactOutput>();
     else project_activations.template operator()<float>();

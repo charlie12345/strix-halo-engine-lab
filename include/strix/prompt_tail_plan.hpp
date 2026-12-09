@@ -86,6 +86,21 @@ struct Launch {
     return launches;
 }
 
+// Leading rows of the plan of `rows` rows whose launches are full FP16 WMMA launches (wmma and not masked), up to the
+// first launch of another form. A whole-call form with the same per-row arithmetic as those launches may take exactly
+// these rows and leave the rest to the plan: next() depends only on the rows left, so the walk resumed at the prefix
+// gives the same remaining launches. Never more than `rows` (a launch padding a partial last tile ends the prefix).
+[[nodiscard]] constexpr std::uint32_t wmma_prefix_rows(std::uint32_t rows, const Ladder& ladder, Policy policy) noexcept {
+    const std::uint32_t total = tile_rows(rows);
+    std::uint32_t first = 0U;
+    while (first < total) {
+        const auto launch = next(first, total - first, ladder, policy);
+        if (!launch.wmma || launch.masked() || first + launch.valid > rows) break;
+        first += launch.valid;
+    }
+    return first;
+}
+
 // Row r of a launch's nominal layout: the row it reads (the last valid row for r >= valid) and whether it is stored.
 [[nodiscard]] constexpr std::uint32_t source_row(const Launch& launch, std::uint32_t r) noexcept {
     return r < launch.valid ? r : launch.valid - 1U;

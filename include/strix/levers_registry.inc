@@ -1479,6 +1479,7 @@
 {"STRIX_QPF2K_GDN_KR_OPT", "text", "site", "unclassified", ""},
 {"STRIX_QPF2K_GDN_PARTS", "text", "site", "unclassified", "docs/optimizations.json"},
 {"STRIX_QPF2K_GDN_PROJECTION_CONV", "text", "site", "unclassified", "docs/engine/kernels/gdn-fp16-chunk.md"},
+{"STRIX_QPF2K_GDN_TILED_PREFIX", "flag", "on", "unclassified", ""},
 {"STRIX_QPF2K_GDN_VEC_EPILOGUE", "text", "site", "unclassified", "docs/optimizations.md"},
 {"STRIX_QPF2K_GLU_PAIR", "integer", "site", "unclassified", "docs/getting-started/engine-reference.md"},
 {"STRIX_QPF2K_HC", "text", "site", "unclassified", "docs/engine/optimization-table.md"},

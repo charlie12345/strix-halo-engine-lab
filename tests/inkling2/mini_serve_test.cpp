@@ -171,6 +171,8 @@ private:
     PrefillPasses& passes_;
 };
 
+void set_env(const char* name, const char* value);
+
 // The served prompt group policy: on by default for whole prompts of up to one chunk, the group at most eight chunks of
 // rows (one pass per chunk), the shared switch turns it off, the shared limits tighten it.
 void prompt_group_policy() {
@@ -204,6 +206,34 @@ void prompt_group_policy() {
     const auto rule = mini::mini_prefill_piece_rule(true, true);
     require(mini::mini_serve_scheduling(8192U, rule).prompt_group.short_rows == 8193U,
             "prompt group: the served scheduling carries it");
+
+    constexpr const char* control = "STRIX_SERVE_PROMPT_PIECES";
+    const char* previous = strix::envcfg::lookup_unrecorded(control);
+    const auto saved = previous ? std::optional<std::string>(previous) : std::nullopt;
+    set_env(control, "1");
+    const auto automatic = mini::mini_serve_scheduling(8192U, rule);
+    const auto explicit_rows = mini::mini_serve_scheduling(8192U, rule, sv::kMixedServiceShortPieces, 0U, 1024U);
+    const auto no_automatic = mini::mini_serve_scheduling(1024U, rule, sv::kMixedServiceLongPieces);
+    const auto explicit_only = mini::mini_serve_scheduling(1024U, rule, sv::kMixedServiceLongPieces, 0U, 512U);
+    bool invalid = false;
+    try {
+        (void)mini::mini_serve_scheduling(8192U, rule, sv::kMixedServiceShortPieces, 0U, 8192U);
+    } catch (const std::invalid_argument&) {
+        invalid = true;
+    }
+    set_env(control, "0");
+    const auto off = mini::mini_serve_scheduling(8192U, rule);
+    const auto explicit_off = mini::mini_serve_scheduling(8192U, rule, sv::kMixedServiceShortPieces, 0U, 1024U);
+    set_env(control, saved ? saved->c_str() : nullptr);
+    require(automatic.prompt_slice_decoding == 128U && explicit_rows.prompt_slice_decoding == 1024U &&
+                automatic.prompt_share == explicit_rows.prompt_share && invalid,
+            "prompt pieces: an enabled explicit size preserves the shared validation and share");
+    require(no_automatic.prompt_slice_decoding == 0U && explicit_only.prompt_slice_decoding == 512U &&
+                no_automatic.prompt_share == explicit_only.prompt_share,
+            "prompt pieces: an explicit size without an automatic candidate preserves the fallback share");
+    require(off.prompt_slice_decoding == 0U && explicit_off.prompt_slice_decoding == 0U &&
+                explicit_off.prompt_slice == 8192U,
+            "prompt pieces: the shared off switch keeps whole chunks even with an explicit size");
 }
 
 void admission() {

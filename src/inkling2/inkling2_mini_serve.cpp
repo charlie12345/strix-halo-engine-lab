@@ -366,12 +366,9 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     // The chunk the load admitted (the chunk ladder may keep a smaller one), never the requested one.
     const auto sliced_members = opt.sliced_prefill && device.served_route ? backend.lanes() : 0U;
     auto config = mini_serve_scheduling(device.prefill_rows != 0U ? device.prefill_rows : opt.prefill_rows,
-                                        backend.prompt_piece_rule(), device.mixed_service, sliced_members);
+                                        backend.prompt_piece_rule(), device.mixed_service, sliced_members,
+                                        opt.prefill_rows_decoding);
     config.prompt_group_one_pass = opt.weight_options.tier.backend == "hip" && sliced_members < 2U;
-    if (opt.prefill_rows_decoding != 0U) {
-        config.prompt_slice_decoding = opt.prefill_rows_decoding;
-        serve::validate_prompt_pieces(config, backend.prompt_piece_rule(), config.prompt_slice);
-    }
     if (opt.prefill_gap_ms) {
         if (*opt.prefill_gap_ms > 0.0 && config.prompt_slice_decoding == 0U)
             std::cerr << "Inkling --prefill-gap-ms " << *opt.prefill_gap_ms << " cannot be honored at the admitted "

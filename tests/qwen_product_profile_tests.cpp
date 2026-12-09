@@ -3,6 +3,11 @@
 #include "strix/known_window_cohort.hpp"
 #include "strix/profiles/qwen_cuda.hpp"
 #include "strix/residual_precision_route.hpp"
+#include "strix/profiles/hy4.hpp"
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <array>
 #include <iostream>
 #include <map>
@@ -794,8 +799,74 @@ void residual_precision_routes() {
     check(cuda_row && cuda_row->builtin == "0" && !cuda_row->runnable[0] && cuda_row->runnable[1] && !cuda_row->runnable[2] &&
           cuda_row->runnable[3], "the CUDA table lists decode_f32_residual as FAST/TURBO opt-in");
 }
-// decode_iu4: opt-in in every tier (gate v2 FAIL in FAST and in TURBO windows, so no tier column runs it); an
-// explicit request keeps its route rules and the hard refusal off its route.
+// The TURBO column reads MODEL.gguf.decode-iu4.lowbit-pack (one convention with hy4) and keeps it only when the model
+// description pins the pack's content identity; an unpinned pack declines with the identity in the reason.
+void decode_iu4_turbo_pack() {
+    check(strix::lowbit::decode_iu4_pack_path("m.gguf") == "m.gguf.decode-iu4.lowbit-pack" &&
+              strix::lowbit::decode_iu4_pack_path("m.gguf") == strix::hy4::profile::decode_iu4_pack("m.gguf"),
+          "one decode_iu4 pack sidecar convention (Qwen and hy4)");
+    const auto dir = std::filesystem::temp_directory_path() / ("strix-iu4-sidecar-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir);
+    const auto model = (dir / "m.gguf").string();
+    { std::ofstream(model) << "model"; std::ofstream(strix::lowbit::decode_iu4_pack_path(model)) << "pack"; }
+    for (const auto& lever : pr::table)
+        if (lever.name == "decode_iu4")
+            check(lever.value[3] == "1" && lever.ready[3] && lever.value[1].empty() && !lever.ready[1],
+                  "decode_iu4: the TURBO cell spells 1 and is ready, FAST stays opt-in");
+    // The TURBO cell as a ladder timing receipt admits it (status set, value 1, not explicit).
+    const auto admitted = [] {
+        auto column = pr::resolve(pr::Name::turbo, {{}, lookup(Env{})});
+        for (auto& entry : column.entries)
+            if (entry.lever->name == "decode_iu4") { entry.value = "1"; entry.status = pr::Status::set; }
+        return column;
+    };
+    // The admitted CLI route of the row (eager HIP C1 text decode with the native MTP bundle, as decode_iu4_opt_in).
+    const auto cli_route = [&] {
+        auto o = parse({"decoder", "model.gguf", "1"});
+        o.mtp.enabled = o.mtp_native_bundle = o.mtp.draft_chain = o.mtp.window_prefix = true;
+        o.route_owned = true;
+        o.generate_tokens = 32U;
+        o.product_profile = admitted();
+        return o;
+    };
+    auto bare = cli_route();
+    const auto without = dc::initialize_prefill_config({bare, {}});
+    const auto* declined = without.options.product_profile.find("decode_iu4");
+    check(!without.options.qwen_decode_iu4 && !without.options.turbo.active() && declined && declined->value == "0" &&
+              declined->reason.find("calibrated pack beside the model") != std::string::npos,
+          "the admitted TURBO cell declines without its pack beside the model (no RTN fallback)");
+    auto cli = cli_route();
+    cli.model_path = model;
+    const auto got = dc::initialize_prefill_config({cli, {}});
+    const auto identity = strix::model_content_identity_hex(strix::pack_content_identity(strix::lowbit::decode_iu4_pack_path(model)));
+    check(got.options.qwen_decode_iu4 && got.options.turbo.converted() &&
+              got.options.product_profile.decode_iu4_pack_identity == identity,
+          "the TURBO column loads the calibrated pack beside the model");
+    const auto qwen4 = strix::ModelContract::qwen4_35b_a3b();
+    check(std::find(qwen4.turbo_decode_iu4_packs.begin(), qwen4.turbo_decode_iu4_packs.end(), identity) ==
+              qwen4.turbo_decode_iu4_packs.end() && qwen4.turbo_decode_iu4_packs.size() == 2U &&
+              qwen4.turbo_decode_iu4_gate == strix::model_data::qwen4_35b_a3b::gates::turbo_decode_iu4,
+          "the Qwen4 contract pins two qualified pack identities");
+    check(dc::qwen_decode_iu4_unpinned(got.options, qwen4), "a pack whose identity Qwen4 does not pin is unpinned");
+    auto pinned = qwen4;
+    const std::string_view ids[] = {identity};
+    pinned.turbo_decode_iu4_packs = ids;
+    check(!dc::qwen_decode_iu4_unpinned(got.options, pinned), "a pinned pack is kept");
+    check(!dc::qwen_decode_iu4_unpinned(got.options, strix::ModelContract::qwen38_flash_next()),
+          "another model is declined by the Qwen4 rule, not by the pin");
+    bool threw = false;
+    try {
+        (void)dc::resolve_effective_config({cli, {}}, qwen4, {}, {}, "", {}, {});
+    } catch (const std::invalid_argument& error) {
+        threw = std::string_view(error.what()).find("decode_iu4") != std::string_view::npos;
+    }
+    check(!threw, "an unpinned pack never refuses the start over decode_iu4");
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+// decode_iu4: the TURBO column runs it only with the calibrated pack beside the model (gate v2 TURBO PASS); without
+// that pack it declines instead of loading the RTN copies. FAST stays opt-in. An explicit request keeps its route rules
+// and the hard refusal off its route.
 void decode_iu4_opt_in() {
     const Env none;
     auto options = parse({"decoder", "model.gguf", "1"});
@@ -804,12 +875,15 @@ void decode_iu4_opt_in() {
     for (const auto tier : {pr::Name::standard, pr::Name::fast, pr::Name::turbo}) {
         const auto column = pr::resolve(tier, {{}, lookup(none)});
         const auto* row = column.find("decode_iu4");  // an unselected builtin row is omitted
-        check(row == nullptr || row->value == "0", "no tier column runs decode_iu4 (gate v2 FAIL)");
+        // The TURBO cell spells 1 (ready with its pack) and, as a judged cell, runs only where a ladder timing receipt
+        // shows it beats FAST: none is registered, so every column resolves 0 here.
+        check(row == nullptr || row->value == "0", "no column runs decode_iu4 without a ladder timing receipt");
         options.product_profile = column;
         const auto served = dc::initialize_prefill_config({options, {}});
         check(!served.options.qwen_decode_iu4 && !served.options.turbo.active() &&
                   !served.environment.contains("STRIX_QWEN_DECODE_IU4"),
-              "the single HTTP route serves without decode_iu4 unless it is requested");
+              "without the pack beside the model the single HTTP route serves without decode_iu4");
+
     }
     // The --http-* serving options do not own a route of their own for the IU4 arm; any other option still does.
     auto http_mtp = parse({"decoder", "model.gguf", "1"});
@@ -821,7 +895,7 @@ void decode_iu4_opt_in() {
     http_mtp.route_owned_beyond_serve = true;
     check(!dc::qwen_decode_q4_cli(http_mtp, true), "a non-HTTP route-owning option keeps the IU4 arm off");
     const Env on{{"STRIX_QWEN_DECODE_IU4", "1"}};
-    refuses([&] { (void)pr::resolve(pr::Name::turbo, {{}, lookup(on)}); }, "qualification is pending");
+    refuses([&] { (void)pr::resolve(pr::Name::fast, {{}, lookup(on)}); }, "qualification is pending");
     options.product_profile = pr::resolve(pr::Name::turbo, {{}, lookup(on), true});  // the candidate under pending admission
     options.http_batch = 1U;  // batched HTTP serving: an explicit IU4 request is off its route
     refuses([&] { (void)dc::initialize_prefill_config({options, on}); }, "decode_iu4 requires");
@@ -855,6 +929,7 @@ void decode_iu4_opt_in() {
         threw = std::string_view(error.what()).find("decode_iu4") != std::string_view::npos;
     }
     check(!threw, "TURBO on another model never refuses the start over decode_iu4");
+    decode_iu4_turbo_pack();
 }
 int main(int argc, char** argv) try {
 #ifndef _WIN32

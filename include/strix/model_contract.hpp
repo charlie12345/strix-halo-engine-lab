@@ -5,6 +5,7 @@
 #include "strix/recurrent_state_type.hpp"
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -43,6 +44,10 @@ struct ModelContract {
     // Gate v2 PASS receipt of the A8 envelope union prompt under the A8 column ([gates] fast_v2_a8_envelope; empty =
     // none: the union runs only under the shared pending admission): qwen_lever::prompt_a8_envelope_gated.
     std::string_view fast_gate_v2_a8_envelope{};
+    // TURBO gate v2 PASS receipt of the calibrated decode_iu4 pack ([gates] turbo_decode_iu4; empty = none) and the
+    // content identities (pack_content_identity, 64 hex) of the packs beside the model file the TURBO column admits.
+    std::string_view turbo_decode_iu4_gate{};
+    std::span<const std::string_view> turbo_decode_iu4_packs{};
     std::uint64_t vocab_size = 248320;
     std::uint64_t hidden_size = 2560;
     std::uint64_t max_position_embeddings = 262144;

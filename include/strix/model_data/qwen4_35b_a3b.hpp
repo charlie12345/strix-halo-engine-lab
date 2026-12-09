@@ -67,6 +67,10 @@ namespace gates {
 inline constexpr std::string_view fast_v2 = "k-gatev2-q4k-l2048-r120-v1";
 inline constexpr std::string_view fast_v2_a8_envelope = "gatev2-q4k-a8env-l2048-r120-v1";
 inline constexpr std::string_view fast_v2_prompt = "gatev2-ud-q4kxl-l2048-r120-v1";
+inline constexpr std::string_view turbo_decode_iu4 = "gatev2-iu4r-h256-ldlq-q4k-l2048-r120-v1";
+inline constexpr std::string_view turbo_decode_iu4_packs[] = {
+    "3672d19de0680ceefed2a73a78960e4732c31ca57f6de948f6bae2bf53faa8ad",
+    "a224c459e13b831a3113cda3fb1efa6cd12645103e91de12c63a19a7b1b7c4d3"};
 } // namespace gates
 namespace gdn {
 inline constexpr std::int64_t conv_kernel = 4;

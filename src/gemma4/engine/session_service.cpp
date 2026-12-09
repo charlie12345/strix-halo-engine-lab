@@ -34,7 +34,9 @@ class Service final : public strix::serve::SessionService {
 public:
     Service(const ServePreparation& p,SessionAssets assets)
         :assets_(std::move(assets)),settings_(p),api_(*assets_.backend,assets_.tokenizer,assets_.drafts,p.options.request.dflash,
-            "nemotron-bolt-e4b",p.options.request,p.deployment,Api::Owner::external,{},p.deployment_slots) {}
+            "nemotron-bolt-e4b",p.options.request,
+            router_deployment(p.deployment,*assets_.backend,p.options.request,bool(assets_.drafts),strix::profile::name(p.options.profile.name)),
+            Api::Owner::external,{},p.deployment_slots) {}
     strix::serve::SessionRuntime& runtime() override {return api_.runtime();}
     void configure_listener(strix::serve::HttpServerConfig& config) const override {
         if(settings_.bind_given)config.bind_address=settings_.options.bind;
@@ -92,7 +94,9 @@ class CohortService final : public strix::serve::SessionService {
         const auto& defaults=settings_.options.request;
         ApiConfig c;
         cohort_.configure_api(c);
-        c.deployment=settings_.deployment;c.model_id=model_;c.default_thinking=false;
+        c.deployment=router_deployment(settings_.deployment,*assets_.backend,defaults,bool(assets_.drafts),
+                                       strix::profile::name(settings_.options.profile.name));
+        c.model_id=model_;c.default_thinking=false;
         c.chat_extension_fields={"dflash","chat_template_kwargs","enable_thinking","preserve_thinking","conversational_mode"};
         c.default_max_tokens=std::uint32_t(defaults.max_tokens);
         c.maximum_temperature=100.0;c.float_sampling_parameters=true;

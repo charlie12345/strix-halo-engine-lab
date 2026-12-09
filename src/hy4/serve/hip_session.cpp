@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -319,6 +320,17 @@ struct PairAssets {
           backend(layer, slots, rows::kMaxVerifyRows, options.context) {}
 };
 
+// Replica router admission (serve::worker_execution_identity): every GGUF part (the pair hello's model identity), the
+// requested profile, the resolution fingerprint and the route, so two workers admit each other only on equal tokens.
+std::string router_identity(const Options& options, const ModelContentIdentity& model, std::uint64_t profile,
+                            const std::string& route) {
+    char fingerprint[17];
+    std::snprintf(fingerprint, sizeof fingerprint, "%016llx", static_cast<unsigned long long>(profile));
+    return sv::worker_execution_identity("hy4", model_content_identity_hex(model),
+        options.profile.profile ? ::strix::profile::name(*options.profile.profile) : "default",
+        std::string("profile=") + fingerprint + "|route=" + route);
+}
+
 SessionAssets load_pair_service(const Options& options, const PackFacts& pack, hb::ForwardOptions native,
                                 std::uint64_t profile, std::uint32_t prompt_rows) {
     const auto rank = options.pair_rank.value();
@@ -374,6 +386,11 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
     bind_api(api, options, pack);
     api.engine_description = windows ? "HIP Hy4 prompt-window layer pair" : "HIP Hy4 verify-row layer pair";
     api.status_slots = options.slots;
+    {
+        const auto id = router_identity(options, model, profile, "layers:" + std::to_string(options.pair_cut) + ":rows:" +
+                                                                 std::to_string(prompt_rows));
+        api.deployment.execution_identity = [id] { return id; };
+    }
     api.request_timings = true;
     api.strict_context_limit = true;
     api.capabilities_extra = [cut = options.pair_cut, groups = grouping.groups() && !windows, prompt_rows](sv::Json& out) {
@@ -463,6 +480,10 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
     bind_api(api, options, pack);
     api.engine_description = "HIP Hy4 tensor pair";
     api.status_slots = 1U;
+    {
+        const auto id = router_identity(options, model, profile, "tensor");
+        api.deployment.execution_identity = [id] { return id; };
+    }
     api.request_timings = true;
     api.strict_context_limit = true;
     api.capabilities_extra = [](sv::Json& out) {
@@ -543,6 +564,13 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
         throw std::invalid_argument("--dfly needs speculative decode");
     native.dfly = drafter.path;
     ::strix::profile::apply(resolved->resolution);
+    std::string execution_identity;
+    {
+        std::vector<ModelContentFile> files;
+        for (std::size_t i = 0; i < native.parts.size(); ++i) files.push_back({std::to_string(i), native.parts[i]});
+        execution_identity = router_identity(options, build_model_content_identity(files),
+                                             resolved->resolution.fingerprint(), "one-node");
+    }
     auto tokenizer = std::make_shared<sv::BpeApiTokenizer>(sv::BpeTokenizer::load_gguf(options.gguf));
     if (options.slots > 1U) {  // DFly2's rows alias one sequence's caches: the slots draft with the MTP chain per lane
         native.wide_cohort = options.lane_speculation && (!options.mixed_rounds.requested || enabled);
@@ -558,6 +586,7 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
         sv::print_co_forward_receipt(stderr, "hy4", phase, slots->backend.cohort().forward_prompt_rows().phase_programs);
         SessionAssets assets;
         assets.tokenizer = std::move(tokenizer);
+        assets.execution_identity = execution_identity;
         assets.cohort = &slots->backend.cohort();
         assets.cohort_config.context_draft = enabled && draft_data::lookup;
         assets.cohort_config.lane_speculation.enabled = enabled;
@@ -588,6 +617,7 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     (void)sv::bind_served_mixed_rounds(solo_schedule, options.mixed_rounds, options.slots, exact, "one-slot");
     SessionAssets assets;
     assets.tokenizer = std::move(tokenizer);
+    assets.execution_identity = std::move(execution_identity);
     assets.engine = std::make_unique<Engine>(std::move(native), enabled, std::string(spec::drafter_source_name(drafter.source)));
     return assets;
 }

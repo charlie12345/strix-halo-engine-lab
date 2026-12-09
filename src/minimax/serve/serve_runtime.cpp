@@ -1,5 +1,7 @@
 #include "minimax/engine/mm_defaults.hpp"
 #include "strix/route_receipt.hpp"
+#include "strix/model_content_hash.hpp"
+#include "strix/serve/deployment.hpp"
 #include "serve_runtime.hpp"
 #include <stdexcept>
 #include "strix/levers.hpp"
@@ -571,6 +573,17 @@ public:
         if(deployment_plan) {
             deployment.deployment_json=[deployment_plan]{return deployment_plan->to_json();};
             deployment.deployment_id=[deployment_plan]{return deployment_plan->hash();};
+        }
+        {
+            // Replica router admission: the pair hello's values (pack content, profile and route fingerprints) and
+            // the drafter, so two workers admit each other only when they return the same tokens.
+            const auto resolution = strix::minimax::defaults::profile_resolution(strix::envcfg::text);
+            char levers[64];
+            std::snprintf(levers, sizeof levers, "profile=%016llx|route=%016llx|draft=%u",
+                static_cast<unsigned long long>(resolution.fingerprint()),
+                static_cast<unsigned long long>(strix::route::fingerprint()), drafter != nullptr ? 1U : 0U);
+            sv::bind_worker_execution_identity(deployment, "minimax", strix::model_content_identity_hex(pair_model_identity),
+                strix::profile::name(resolution.profile), levers);
         }
         const auto tok=MinimaxTokenizer::load(opt.model_dir + "/tokenizer.json");
         run.sampling_vocab = tok->vocab_size();

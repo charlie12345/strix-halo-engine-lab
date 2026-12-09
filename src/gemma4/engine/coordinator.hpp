@@ -8,6 +8,7 @@
 #include "native_memory.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serial_request.hpp"
+#include "strix/serve/deployment.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/spec/lane/round_depth.hpp"
 #include "strix/token_sampling.hpp"
@@ -297,6 +298,11 @@ struct Request {
 };
 [[nodiscard]] strix::serve::Json effective_config(const Backend& backend, const Request& request,
     bool drafter_available, std::size_t streams = 1);
+// Replica router admission (strix::serve::bind_worker_execution_identity): `deployment` with the execution identity
+// of this worker, from the loaded backend's identity (model, rope tables, arithmetic) and the effective configuration
+// of `request` (the text the session cache keys on) under profile `tier`. Unchanged when the backend reports no model.
+[[nodiscard]] strix::serve::DeploymentCallbacks router_deployment(strix::serve::DeploymentCallbacks deployment,
+    const Backend& backend, const Request& request, bool drafter_available, std::string_view tier);
 // Private cost partition: identical model/assets and prompt. This is stricter
 // than pooling unrelated languages; the key is never published in receipts.
 [[nodiscard]] std::string measurement_key(const Backend& backend, const Request& request);

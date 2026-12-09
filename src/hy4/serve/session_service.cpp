@@ -63,11 +63,12 @@ const Prepared& prepared(const sv::ServiceSelection& selection) {
     return *p;
 }
 
-sv::ApiConfig api_config(const Prepared& p) {
+sv::ApiConfig api_config(const Prepared& p, const std::string& execution_identity) {
     sv::ApiConfig config;
     bind_api(config, p.options, p.pack);
     config.status_slots = p.options.slots;
     config.strict_context_limit = true;
+    if (!execution_identity.empty()) config.deployment.execution_identity = [execution_identity] { return execution_identity; };
     return config;
 }
 
@@ -79,7 +80,7 @@ class CohortService final : public sv::SessionService {
     std::optional<int> startup_;
 
     sv::ApiConfig configure(const Prepared& p) {
-        auto config = api_config(p);
+        auto config = api_config(p, assets_.execution_identity);
         cohort_.configure_api(config);
         return config;
     }
@@ -430,7 +431,7 @@ void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader
         if ((!assets.engine && !assets.cohort) || !assets.tokenizer)
             throw std::logic_error("incomplete Hy4 serve assets");
         if (assets.cohort) return std::make_unique<CohortService>(p, std::move(assets));
-        auto service = std::make_unique<sv::SerialSessionService>(api_config(p), std::move(assets.tokenizer),
+        auto service = std::make_unique<sv::SerialSessionService>(api_config(p, assets.execution_identity), std::move(assets.tokenizer),
                                                                   std::move(assets.engine));
         if (!p.options.prompt_u32.empty())
             std::cout << service->generate_tokens(p.options.prompt_u32, p.options.max_tokens,

@@ -391,6 +391,9 @@ struct Api::Impl {
         using namespace strix::serve;
         ApiConfig c;
         if (packed) packed->configure_api(c);
+        // The serial session runtime runs one request at a time; the status capacity says so (a replica router
+        // treats a worker without slots as unhealthy). Metadata only: no slot response headers.
+        else c.status_slots = 1U;
         c.deployment=deployment;c.model_id=model;c.default_thinking=false;
         c.chat_extension_fields={"dflash","thinking_budget","chat_template_kwargs","enable_thinking","preserve_thinking","conversational_mode"};
         c.default_max_tokens=std::uint32_t(defaults.max_tokens);

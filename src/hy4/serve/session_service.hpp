@@ -92,6 +92,8 @@ struct SessionAssets {
     sv::CohortConfig cohort_config{};
     std::uint64_t context_tokens = 0;
     std::uint32_t vocab = 0;  // prompt ids below it (the cohort validates jobs before they reach a slot)
+    // Replica router admission (serve::worker_execution_identity text); empty = the loader publishes none.
+    std::string execution_identity;
 };
 using SessionAssetLoader = std::function<SessionAssets(const Options&, const PackFacts&)>;
 [[nodiscard]] sv::Json placement_config(const model_description::ModelDescription&, const md::Query&);

@@ -9,7 +9,9 @@
 #include "core/gemv_rows.hpp"
 #include "serve/resident_attention_layout.hpp"
 #include "strix/model_data/inkling2_small.hpp"
+#include "strix/model_content_hash.hpp"
 #include "strix/serve/async_decode.hpp"
+#include "strix/serve/deployment.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/startup_phases.hpp"
@@ -29,6 +31,8 @@
 #include <iostream>
 #include <optional>
 #include <ostream>
+#include <span>
+#include <string>
 #include <string_view>
 
 namespace strix::inkling2 {
@@ -489,6 +493,21 @@ private:
     serve::ApiConfig api_config(const serve::ServiceSelection& selection, const MiniServeOptions& opt, MiniChat chat) {
         serve::ApiConfig config;
         cohort_.configure_api(config);
+        if (std::error_code missing; std::filesystem::exists(opt.checkpoint, missing)) {
+            // Replica router admission (serve::bind_worker_execution_identity): the checkpoint content (persistent
+            // digest cache), the tier and the published values that change tokens. Memory-sized budgets (prefix and
+            // conversation bytes) are left out: equal workers on different nodes must admit each other.
+            auto values = serve::Json::object();
+            values.set("kv", serve::parse_json(device_.kv.value_or(opt.kv).json()));
+            values.set("served_route", serve::Json(opt.served_route_requested && device_.served_route));
+            values.set("speculation", serve::Json(std::string(mini_served_speculation_name(opt))));
+            values.set("weights", serve::Json(std::string(device_.weights.storage.name) + "." +
+                std::to_string(static_cast<std::uint64_t>(device_.weights.storage.revision)) + "/" + std::string(device_.weights.head_storage.name)));
+            const auto text = values.dump();
+            serve::bind_worker_execution_identity(config.deployment, "inkling2",
+                model_content_identity_hex(pack_content_identity(opt.checkpoint)), mini_profile_name(opt.tier),
+                "cfg=" + model_content_identity_hex(sha256_bytes_fast(std::as_bytes(std::span(text)))));
+        }
         config.infer_filter_temperature = true;
         config.capabilities_extra = [cohort = std::move(config.capabilities_extra), tier = opt.tier,
                                      requested = opt.served_route_requested, admitted = device_.served_route,

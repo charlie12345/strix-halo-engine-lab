@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #ifdef __linux__
 #include <fstream>
@@ -130,6 +131,16 @@ const char* status_name(Status s) {
     case Status::failed: return "error";
     }
     return "error";
+}
+strix::serve::DeploymentCallbacks router_deployment(strix::serve::DeploymentCallbacks deployment, const Backend& backend,
+    const Request& request, bool drafter_available, std::string_view tier) {
+    const auto identity = backend.identity();
+    const auto* model = identity.find("model_hash");
+    if (!model || !model->is_string() || model->as_string().empty()) return deployment;
+    const auto text = identity.dump() + '\n' + effective_config(backend, request, drafter_available).dump();
+    const auto levers = "cfg=" + strix::model_content_identity_hex(strix::sha256_bytes_fast(std::as_bytes(std::span(text))));
+    strix::serve::bind_worker_execution_identity(deployment, "gemma4", model->as_string(), tier, levers);
+    return deployment;
 }
 Json effective_config(const Backend& backend, const Request& request, bool drafter_available, std::size_t streams) {
     auto j = backend.identity();

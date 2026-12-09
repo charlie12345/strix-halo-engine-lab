@@ -294,6 +294,8 @@ template <class VisitCache>
 
 // Owned by the caller of prepare and consumed by the corresponding append on
 // the same stream. A declined producer leaves the regular KV store in place.
+struct PreparedGqaGlueDeferral;  // prepared_gqa_glue.hpp
+
 struct PreparedKvWrite {
     PreparedKvDestination destination{};
     bool written{};
@@ -301,6 +303,9 @@ struct PreparedKvWrite {
     PreparedGqaCache prologue_cache{};
     PreparedGqaCacheLanes prologue_lanes{};
     bool prologue_prepared{};
+    // Non-null: the caller's attention step runs the one-row glue (PreparedGqaGlueDeferral); the preparation binds it
+    // there instead of enqueuing it, when it would run the grouped glue with this cache store.
+    PreparedGqaGlueDeferral* glue_deferral{};
 };
 
 // head_width = the cache's per-KV-head width (the model's head dimension); it selects the paged packed store.

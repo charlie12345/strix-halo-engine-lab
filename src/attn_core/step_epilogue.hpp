@@ -1,5 +1,9 @@
 #pragma once
 
+namespace strix::attn_core {
+struct PreparedGqaGlueArgs;
+}
+
 namespace strix::attn_core::dense {
 
 // The one-row step's epilogue request (append_prepared_bf16 with a device position). gate_logits / gated: the output
@@ -10,6 +14,11 @@ struct PreparedBf16StepEpilogue {
     float* gated = nullptr;
     unsigned* tickets = nullptr;
     bool gated_written = false;
+    // Non-null: the one-row glue this step owns (PreparedGqaGlueDeferral: the preparation enqueued nothing). The step
+    // runs it as its prologue (PreparedBf16StepProloguePolicy) on the epilogue route, else the grouped glue launch
+    // first; glue_wide: prepared_gqa_glue_wide of the glue.
+    const PreparedGqaGlueArgs* glue = nullptr;
+    bool glue_wide = false;
 
     // The step route takes the epilogue only with both the gate's operands (the product needs the logits and a
     // destination); tickets stay optional. Anything else is the incumbent step (separate gate and combine launches).

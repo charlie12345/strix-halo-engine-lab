@@ -159,6 +159,14 @@
         if (step_epilogue_switch_ && single && rows == 1U && device_position && !tensor_layer)
             step_epilogue = attn_core::dense::PreparedBf16StepEpilogue{prep.gate_logits, gated,
                                                                        step_merge_tickets_.data()};
+        // The one-row glue as the attention step's prologue (STRIX_HIP_STEP_PROLOGUE=1, default off, with the epilogue):
+        // the preparation defers the grouped glue launch (attn_core::PreparedGqaGlueDeferral); the step clips into
+        // step_query_ / step_relative_ (the raw projections stay) and owns the K/V chain and store. Same bits.
+        attn_core::PreparedGqaGlueDeferral glue_deferral{step_query_.data(), step_relative_.data()};
+        bool glue_consumed = false;
+        if (step_epilogue && step_prologue_switch_ && !single->kv_pages && !single->state.kv.pages &&
+            !adapter.null_applications)
+            kv_write.glue_deferral = &glue_deferral;
         const auto launch_group = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
             const auto cache = cache_of(group);
             if (group.kv_pages)
@@ -178,9 +186,18 @@
                     return enqueue_mini_hip_paged_attention(visit, window, cache, group.state.kv,
                         failure, stream_, workspace(window_splits), window_splits, device_position, kv_write.written,
                         attention_wmma, turbo_rows);
-                return enqueue_mini_hip_attention<true>(visit, window, cache, failure, stream_,
+                auto* const epilogue = step_epilogue && window.count == 1U ? &*step_epilogue : nullptr;
+                auto attention_rows = window;
+                if (epilogue && glue_deferral.deferred && !glue_consumed) {
+                    attention_rows.queries = glue_deferral.glue.query_out;
+                    epilogue->glue = &glue_deferral.glue;
+                    epilogue->glue_wide = glue_deferral.glue.relative_image &&
+                                          attn_core::prepared_gqa_glue_wide<MiniPreparedGqaShape>(glue_deferral.glue);
+                    glue_consumed = true;
+                }
+                return enqueue_mini_hip_attention<true>(visit, attention_rows, cache, failure, stream_,
                     workspace(window_splits), window_splits, device_position, kv_write.written, attention_wmma,
-                    turbo_rows, step_epilogue && window.count == 1U ? &*step_epilogue : nullptr);
+                    turbo_rows, epilogue);
             };
             // A window changes the key tile limits and, on HIP, the Split-K
             // partition. Use each query's decode geometry in verification.
@@ -597,6 +614,10 @@
                 check(prepare_with(prepare));
                 serve::step_family(serve::StepFamily::attn_core, stream_);
                 launch_visits(visits);
+#if defined(__HIPCC__)
+                // A deferred glue must have gone to the step launch (or its routes ran it first).
+                if (glue_deferral.deferred && !glue_consumed) check(hipErrorInvalidValue);
+#endif
             }
             serve::step_family(serve::StepFamily::attn_out, stream_);
             if (single && !kv_write.prologue_prepared) {

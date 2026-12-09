@@ -2475,6 +2475,12 @@ private:
     // flash (attn_core::dense::PreparedBf16StepEpilogue). Default OFF pending its device A/B; STRIX_HIP_STEP_EPILOGUE=1 opts in (the separate gate and combine launches otherwise).
     bool step_epilogue_switch_ = env_flag_default_off("STRIX_HIP_STEP_EPILOGUE");
     mini_gpu::Buffer<unsigned> step_merge_tickets_{kKvHeads};
+    // attention step prologue (one-row step, with the epilogue): the grouped glue inside the step's flash
+    // (attn_core::PreparedGqaGlueDeferral); the clipped query and relative features go to these buffers.
+    // Default OFF pending its device A/B; STRIX_HIP_STEP_PROLOGUE=1 opts in (the grouped glue launch otherwise).
+    bool step_prologue_switch_ = env_flag_default_off("STRIX_HIP_STEP_PROLOGUE");
+    mini_gpu::Buffer<float> step_query_{kQueryWidth};
+    mini_gpu::Buffer<float> step_relative_{kQueryHeads * kRelativeWidth};
 #endif
     // The bank whose message rows the last batch produced (the controller scratch after one controller row).
     std::array<const float*, 2> batched_bank_{};

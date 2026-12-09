@@ -20,8 +20,9 @@ __device__ __forceinline__ void clip_projected_head(const PreparedGqaGlueArgs& a
     const auto scale = a.full ? ops::norm::LogPositionScale{position - row, Shape::kPositionFloor, Shape::kPositionAlpha}
                               : ops::norm::LogPositionScale{};
     auto* const image = Relative ? a.relative_features : a.query;
+    auto* const out = Relative ? (a.relative_out ? a.relative_out : image) : (a.query_out ? a.query_out : image);
     const auto* const gain = Relative ? a.relative_gain : a.query_gain;
-    const ops::norm::Bf16HeadClipArgs clip{image, gain, image, 1U, Shape::kQueryHeads, width,
+    const ops::norm::Bf16HeadClipArgs clip{image, gain, out, 1U, Shape::kQueryHeads, width,
                                            Shape::kAttentionEpsilon, threshold, scale};
     ops::norm::clip_head_lanes<kClipLanes<width>>(clip, head, row, reductions, lane);
 }
@@ -37,7 +38,7 @@ template <class Shape, bool Check, unsigned Columns>
 __device__ __forceinline__ void project_relative_head(const PreparedGqaGlueArgs& a, std::size_t line) {
     constexpr unsigned count = Shape::kRelativeExtent / Columns;
     const core::row_transforms::ShortBf16Projection<Shape::kRelativeWidth, Check, Columns>
-        projection{a.relative_features, a.relative_bias, a.relative_logits, Shape::kRelativeExtent, a.failure};
+        projection{a.relative_out ? a.relative_out : a.relative_features, a.relative_bias, a.relative_logits, Shape::kRelativeExtent, a.failure};
     for (unsigned column = threadIdx.x; column < count; column += blockDim.x)
         projection(line * count + column);
 }
@@ -62,7 +63,7 @@ bool prepared_gqa_glue_wide(const PreparedGqaGlueArgs& a) {
     if constexpr (Shape::kRelativeWidth % 4U != 0U) return false;
     else {
         using Wide = core::row_transforms::ShortBf16Projection<Shape::kRelativeWidth, false, 4U>;
-        return Wide::fits(a.relative_features, a.relative_bias, a.relative_logits, Shape::kRelativeExtent);
+        return Wide::fits(a.relative_out ? a.relative_out : a.relative_features, a.relative_bias, a.relative_logits, Shape::kRelativeExtent);
     }
 }
 

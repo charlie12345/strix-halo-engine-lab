@@ -306,6 +306,10 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
         kt_begin = max(key_begin, lo);
         kt_end = max(kt_begin, min(end, hi));
     }
+    // Optional step_prologue(const Args&, kv_head, owner): the work-group's producer glue before its first query read;
+    // owner = this split holds the newest key (the row it appends before staging that key's tile).
+    if constexpr (requires { P::step_prologue(a, 0U, true); })
+        P::step_prologue(a, kvh, kt_begin <= pos_last && pos_last < kt_end);
     // Cohort waves keep the one-row decode fragment coordinates while sharing LDS.
     const unsigned head = kvh * S::group + tile % S::group;
     const unsigned sub = single_query ? 0U : tile / S::group * (cohort ? 1U : 16U);

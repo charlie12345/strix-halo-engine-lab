@@ -628,7 +628,7 @@ Policy parse_policy(const model_description::ModelDescription& description) {
     bool placement_keys = false;   // a section that only carries the model's legacy inventory declares no placement policy
     for (const auto& [key, item] : table(*section, "multi_device")) {
         const auto at = "multi_device." + key;
-        placement_keys |= key != "legacy_env" && key != "partition";
+        placement_keys |= key != "legacy_env" && key != "partition" && key != "prefill_stage_map";
         if (key == "version") policy.version = integer(item, at, 1, 1);
         else if (key == "default") declared_default = form_word(item, at);
         else if (key == "fallback") declared_fallback = form_word(item, at);
@@ -649,6 +649,9 @@ Policy parse_policy(const model_description::ModelDescription& description) {
                 policy.forms[*form] = parse_form_spec(*form, spec, at + "." + name);
             }
         } else if (key == "partition") (void)pair::partition::declared_spec(description);
+        // Opt-in pair prefill stage map: owned and validated by pair::read_stage_map_policy where the pair prefill
+        // binds it (its cost array is checked against the model's layer count there).
+        else if (key == "prefill_stage_map") continue;
         else if (key == "regimes") regimes = &table(item, at);
         else refuse("unknown key " + at);
     }

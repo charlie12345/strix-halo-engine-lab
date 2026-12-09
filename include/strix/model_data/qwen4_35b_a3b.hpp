@@ -155,6 +155,25 @@ inline constexpr std::int64_t top_k = 8;
 inline constexpr std::int64_t vocab_units = 248320;
 inline constexpr std::int64_t width = 2048;
 } // namespace partition
+namespace prefill_stage_map {
+inline constexpr double layer_ms_per_row[] = {0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */,
+    0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */,
+    0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */,
+    0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */,
+    0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */,
+    0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */,
+    0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */,
+    0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */,
+    0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */,
+    0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */,
+    0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */,
+    0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */,
+    0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */,
+    0x1.1d14e3bcd35a8p-7 /* 0.0087 */, 0x1.1d14e3bcd35a8p-7 /* 0.0087 */};
+inline constexpr std::int64_t max_windows = 4;
+inline constexpr std::int64_t min_layers = 4;
+inline constexpr std::int64_t virtual_stages = 3;
+} // namespace prefill_stage_map
 namespace regimes {
 namespace concurrent {
 inline constexpr std::int64_t min_ready_requests = 2;

@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1997. Undocumented: 957. Unreferenced candidates: 202.
+Switches: 1998. Undocumented: 958. Unreferenced candidates: 202.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1863,7 +1863,7 @@ Removal candidates, not proven dead.
 | `STRIX_QRTX_WINDOW_ROWS` | text | site | unclassified | `docs/models/qwen3.8/rtx-serve.md` |
 | `STRIX_QSA_ATTEND_BATCH` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QSA_ATTEND_SHARED_SOFTMAX` | flag | off | unclassified | **UNDOCUMENTED** |
-| `STRIX_QSA_CACHE_ONLY_SKIP_Q` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_QSA_CACHE_ONLY_SKIP_Q` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_COHORT_POOL` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_COHORT_TAIL` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_D256_WALK` | flag | off | unclassified | **UNDOCUMENTED** |
@@ -1876,6 +1876,7 @@ Removal candidates, not proven dead.
 | `STRIX_QSA_FAST_SPLITS` | text | site | unclassified | `docs/reference/qwen-yarn-host-table.md` |
 | `STRIX_QSA_FAST_STATS` | flag | off | diagnostic | `docs/reference/qwen-yarn-host-table.md` |
 | `STRIX_QSA_FAST_TILE` | text | site | unclassified | `docs/engine/prefill/prefill-numerical-profile.md` |
+| `STRIX_QSA_FINAL_CONE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_INDEX_BAND` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_INDEX_DOUBLE_BUFFER` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_INDEX_PAIR` | flag | on | unclassified | **UNDOCUMENTED** |

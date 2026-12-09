@@ -7978,7 +7978,14 @@ if(BUILD_TESTING)
     target_compile_features(strix-qsa-cache-only-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-qsa-cache-only-tests)
     add_test(NAME strix-qsa-cache-only-tests COMMAND strix-qsa-cache-only-tests)
-    set_tests_properties(strix-qsa-cache-only-tests PROPERTIES LABELS cpu)
+    add_test(NAME strix-qsa-cache-only-opt-in-tests COMMAND strix-qsa-cache-only-tests opt-in)
+    add_test(NAME strix-qsa-cache-only-master-off-tests COMMAND strix-qsa-cache-only-tests master-off)
+    set_tests_properties(strix-qsa-cache-only-tests strix-qsa-cache-only-opt-in-tests
+        strix-qsa-cache-only-master-off-tests PROPERTIES LABELS cpu)
+    set_tests_properties(strix-qsa-cache-only-opt-in-tests PROPERTIES
+        ENVIRONMENT "STRIX_QSA_CACHE_ONLY_SKIP_Q=1;STRIX_QSA_FINAL_CONE=1")
+    set_tests_properties(strix-qsa-cache-only-master-off-tests PROPERTIES
+        ENVIRONMENT "STRIX_QSA_CACHE_ONLY_SKIP_Q=1;STRIX_QSA_FINAL_CONE=1;STRIX_QPF2K_DEFAULTS=0")
     add_executable(strix-strided-ahead-tests tests/strided_ahead_tests.cpp)
     target_include_directories(strix-strided-ahead-tests PRIVATE src)
     target_compile_features(strix-strided-ahead-tests PRIVATE cxx_std_20)

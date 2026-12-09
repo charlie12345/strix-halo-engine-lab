@@ -283,9 +283,10 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
                 result.final_cone_first_row=cone_first;result.final_cone_steps=coned;
                 for(std::size_t c=cone_from;c+1U<steps;++c) if(known_window_rows_mode(plan.tile8.mode[c])) result.final_cone_skipped_tiles+=cone_first/8U;
             }
-            // Terminal-row QSA cone (STRIX_QSA_FINAL_CONE): when the cone stops right after an unobserved
+            // Terminal-row QSA cone (opt-in STRIX_QSA_FINAL_CONE=1): when the cone stops right after an unobserved
             // indexed-attention step, rows [0, split) only need persistent KV/index writes (cache_only=true),
-            // while [split, rows) run full QSA over the complete causal prefix.
+            // while [split, rows) run full QSA over the complete causal prefix. The split is cone_first rounded
+            // down to the QSA launch grid (terminal_cone_split_row), so no row changes kernel form.
             if(coned&&cone_from>=1U&&!hooks.prefill_step&&
                 serial.execution.steps[cone_from-1U].op==SerialOp::indexed_attention&&
                 plan.tile8.mode[cone_from-1U]==KnownWindowStepMode::qsa_rows&&

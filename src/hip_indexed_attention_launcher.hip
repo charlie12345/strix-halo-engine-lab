@@ -13,6 +13,7 @@
 #include "strix/levers.hpp"
 #include "attn_core/index_score_wmma.hpp"
 #include "strix/qsa_threshold_plan.hpp"
+#include "strix/qsa_index_score_form.hpp"
 #include "hip_qsa_score_launch.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include <iostream>
@@ -6156,6 +6157,26 @@ void qpf2k_index_score_wmma_witness() {
     }();
     (void)once;
 }
+// The BF16 WMMA scorer's form for this prefill part. Accumulate: idxscore16c-v1 (native C-chained K16 WMMA, the
+// FAST/TURBO candidate STRIX_PREFILL_INDEX_SCORE_WMMA=3|4, kPrefillIndexScoreChain) or the K16-sum idxscore16.
+// Schedule: STRIX_QSA_INDEX_PAIRED=1 runs two query panels per CTA on one strip's B fragments with ping-pong A
+// fragments (EXACT schedule change: the same bits as the single schedule for either accumulate form); default single
+// until its no-model and prefill receipts land.
+qsa_flash::score_form::Form qpf2k_index_score_form() {
+    static const bool paired = strix::envcfg::flag("STRIX_QSA_INDEX_PAIRED", false);
+    const auto form = strix::attn_core::qsa_index_score::resolve((prefill_options_active() & kPrefillIndexScoreChain) != 0U,
+        paired);
+    if (form.accumulate == qsa_flash::score_form::Accumulate::chained || paired) {
+        static const bool once = [&] {
+            std::fprintf(stderr, "qpf2k index_score_wmma form accumulate=%s schedule=%s\n",
+                form.accumulate == qsa_flash::score_form::Accumulate::chained ? "chained (idxscore16c-v1)" : "k16-sum",
+                paired ? "paired" : "single");
+            return true;
+        }();
+        (void)once;
+    }
+    return form;
+}
 struct Qpf2kIndexBatch {
     bool active = false;
     bool wmma = false; // policy captured for this part-1 scope; false = exact batch
@@ -7358,7 +7379,8 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
                         model.attention_kv_storage == AttentionKvStorage::bf16) {
                         qsa_flash::launch_index_score_wmma<Rows, false>(scores,
                             pool->packed ? static_cast<const void*>(pool->packed) : pool->keys,
-                            pool->packed != nullptr, scored_blocks, maxima, maxima_stride, nullptr, 1U, stream);
+                            pool->packed != nullptr, scored_blocks, maxima, maxima_stride, nullptr, 1U, stream,
+                            qpf2k_index_score_form());
                         qpf2k_index_score_wmma_witness();
                         qpf2k_maxima_row_stride = maxima_stride;
                         return;

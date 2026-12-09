@@ -56,11 +56,32 @@ STRIX_QSA_THRESHOLD_HD constexpr bool keep(float score, unsigned key, unsigned p
     return score > -std::numeric_limits<float>::infinity() && key >= prefix;
 }
 
-#undef STRIX_QSA_THRESHOLD_HD
-
-constexpr bool admitted(unsigned blocks, unsigned topk) {
+STRIX_QSA_THRESHOLD_HD constexpr bool admitted(unsigned blocks, unsigned topk) {
     return blocks > minimum_blocks && blocks <= maximum_blocks && topk != 0U && topk <= capacity / 4U &&
         2U * capacity + sample_count(blocks) <= blocks;
+}
+
+// Mixed band (identity qsa-threshold-mixed-v1): a slice whose rows straddle the admission band. Every admitted row
+// takes the sampled threshold; every other row writes no sample or candidate and is rejected by the cut, so the
+// fallback pass scores it densely (the panel scores, same bits) and the selector runs the exact parallel selection
+// (or the identity list when its complete blocks fit the budget). The slice bound keeps the selector's bitmap and the
+// candidate capacity of the admitted rows.
+STRIX_QSA_THRESHOLD_HD constexpr bool mixed_slice_bounds(unsigned max_blocks, unsigned topk) {
+    return max_blocks <= maximum_blocks && topk != 0U && topk <= capacity / 4U;
+}
+
+#undef STRIX_QSA_THRESHOLD_HD
+
+// Host admission of a mixed slice: in bounds and at least one admitted row (a slice with none keeps the dense route).
+template <class Rows>
+constexpr bool mixed_slice_admitted(unsigned max_blocks, unsigned topk, const Rows& row_blocks) {
+    if (!mixed_slice_bounds(max_blocks, topk)) return false;
+    bool any = false;
+    for (const unsigned blocks : row_blocks) {
+        if (blocks > max_blocks) return false;
+        any = any || admitted(blocks, topk);
+    }
+    return any;
 }
 
 } // namespace strix::attn_core::qsa_threshold

@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2007. Undocumented: 951. Unreferenced candidates: 202.
+Switches: 2008. Undocumented: 950. Unreferenced candidates: 202.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1630,7 +1630,7 @@ Removal candidates, not proven dead.
 | `STRIX_PREFILL_Q8_BF16_EPOCH` | flag | off | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_PREFILL_QSA_ATTEND_TR8` | text | site | profile | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_PREFILL_QSA_EIGHT_HEADS` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
-| `STRIX_PREFILL_QSA_THRESHOLD` | text | site | profile | **UNDOCUMENTED** |
+| `STRIX_PREFILL_QSA_THRESHOLD` | text | site | profile | `docs/engine/prefill/index-score-wmma.md` |
 | `STRIX_PREFILL_ROUTER_CHECK` | flag | off | diagnostic | `docs/optimizations.md` |
 | `STRIX_PREFILL_ROUTER_FUSE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_PREFILL_ROUTER_SELECT` | flag | on | unclassified | `docs/optimizations.json` |
@@ -1887,6 +1887,7 @@ Removal candidates, not proven dead.
 | `STRIX_QSA_INDEX_BAND` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_INDEX_DOUBLE_BUFFER` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_INDEX_PAIR` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_QSA_INDEX_PAIRED` | flag | off | exact | `docs/engine/prefill/index-score-wmma.md` |
 | `STRIX_QSA_INDEX_ROWS` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QSA_INPUT_SLICE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QSA_KV_PAIR` | flag | on | unclassified | **UNDOCUMENTED** |

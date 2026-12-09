@@ -58,6 +58,28 @@ The existing selector and its descending-score/ascending-block tie rule are
 unchanged. Changed FP32 score reductions can change the selected set, including
 ties at the cutoff. Group maxima are produced from the candidate scores.
 
+## Score forms and the mixed threshold band
+
+The scorer's forms are traits (`include/strix/qsa_index_score_form.hpp`); every
+default keeps the `idxscore16` single-panel kernel, byte-identical machine code.
+
+| Control | Form | Class | Identity |
+|---|---|---|---|
+| `STRIX_QSA_INDEX_PAIRED=1` (default 0) | paired schedule: one CTA owns two 16-row panels of a 32/64-row group and reuses one 64-key strip's B fragments for both (half the pooled-key reads); the chained form also reads head h + 1's A fragments while head h issues | EXACT schedule | unchanged (same bits as single for either accumulate form) |
+| `STRIX_PREFILL_INDEX_SCORE_WMMA=3` (`4` = with tall) | chained accumulate: each head's running sum is the C operand of the next K16 WMMA | FAST/TURBO candidate (`--profile fast|turbo`) | `idxscore16c-v1` / `idxscore16c-tall-v1` |
+| `STRIX_PREFILL_QSA_THRESHOLD=2` | mixed band: a batch whose rows span the 16K-64K threshold band runs the threshold scorer on admitted rows only; short rows report an empty state and are scored by the dense fallback pass | EXACT selection (same IDs as dense + `select_batch`) | `qsa-threshold-mixed-v1` |
+
+The paired schedule keeps per-element products, the K16 order, the per-head
+ReLU and the head order; `tests/qsa_index_score_wmma.hip` compares it bitwise
+with the single schedule (scores, guards, maxima, FP32 and packed keys, batch and
+threshold routes). Its CTA uses 35 KB LDS and up to 241 VGPRs without scratch
+(single: 18 KB), so the occupancy trade is measured before any default change.
+The chained form is deterministic and schedule-independent, and stays within
+1e-3 of `idxscore16` on the fixture; it changes score bits and therefore can
+change selected sets, which is why it needs the FAST quality gate.
+`run_mixed` checks the mixed band at position `16384 * 4 - 128` with short and
+below-band rows in every group.
+
 ## Fixture and bounded node ticket
 
 Build this standalone fixture without linking or rebuilding the full engine:

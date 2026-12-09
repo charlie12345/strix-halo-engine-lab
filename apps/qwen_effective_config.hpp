@@ -950,9 +950,10 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
         cap != result.environment.end() && parse_qsa_union_cap(cap->second) != 0U)
         qwen::profile::require_explicit_admission(requested_tier, "qsa_union_cap", cap->second, pending_allowed,
             o.product_profile_inputs);
-    if ((result.prefill_option_mask & (kPrefillIndexScoreTall | prefill_option_bit(PrefillOption::qsa_attend_tr8))) &&
+    if ((result.prefill_option_mask & (kPrefillIndexScoreTall | kPrefillIndexScoreChain |
+            prefill_option_bit(PrefillOption::qsa_attend_tr8))) &&
         !o.product_profile.is_turbo() && o.product_profile.profile != strix::profile::Name::fast)
-        throw std::invalid_argument("tall QSA index scores and TR=8 attend require --profile fast|turbo");
+        throw std::invalid_argument("tall or C-chained QSA index scores and TR=8 attend require --profile fast|turbo");
     // Automatic YaRN MTP profiles and verified bundles retain upstream arithmetic.
     // Governed candidates remain excluded until their MTP gates pass.
     if (result.options.mtp.enabled && ((!result.options.mtp_bundle_path.empty() && !result.options.mtp_native_bundle) ||

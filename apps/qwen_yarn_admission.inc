@@ -44,6 +44,8 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"HIP_ENABLE_DEFERRED_LOADING", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_PREFILL_INDEX_PROJ_WMMA", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_PREFILL_INDEX_SCORE_WMMA", YarnEnvironmentClass::nonrotary, ""},
+    // Paired index-score schedule: same score bits as the single schedule (docs/engine/prefill/index-score-wmma.md).
+    YarnEnvironmentRule{"STRIX_QSA_INDEX_PAIRED", YarnEnvironmentClass::nonrotary, "0|1"},
     // Candidate ON paths have not been audited for YaRN; OFF preserves existing arithmetic.
     YarnEnvironmentRule{"STRIX_PREFILL_PLE_ROWS_F16", YarnEnvironmentClass::off_switch, "0"},
     YarnEnvironmentRule{"STRIX_PREFILL_GDN_GATES_F16", YarnEnvironmentClass::off_switch, "0"},

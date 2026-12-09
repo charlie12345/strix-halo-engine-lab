@@ -15,6 +15,11 @@ __global__ __launch_bounds__(kSelectThreads) void index_threshold_sample_cut(
     const radix3::Lds<kSelectThreads> scratch{histogram, waves, &found_digit, &found_need, &found_count};
     const unsigned row = blockIdx.x, r = row % Rows, tid = threadIdx.x;
     const auto& views = groups[row / Rows].views;
+    // A mixed slice's other rows (qsa-threshold-mixed-v1) wrote no sample: reject them for the fallback pass.
+    if (!threshold_plan::admitted(views.blocks[r], topk)) {
+        if (tid == 0U) states[row] = {~0U, 0U};
+        return; // uniform for the workgroup
+    }
     const unsigned blocks = views.blocks[r], n = threshold_plan::sample_count(blocks);
     auto* const candidates = views.block_scores[r];
     const auto* const sample = candidates + 2U * threshold_plan::capacity;
@@ -49,6 +54,11 @@ __global__ __launch_bounds__(kSelectThreads) void index_threshold_select(
     auto* const scores = group.views.block_scores[r];
     const unsigned count = states[row].count;
     if (!threshold_plan::accepted(count, topk)) {
+        // A mixed slice's short rows keep every visible token (select_rows_kernel's identity list).
+        if (output.visible / ratio <= topk) {
+            for (unsigned index = tid; index < output.visible; index += kSelectThreads) output.selected[index] = index;
+            return;
+        }
         select_blocks_parallel_body(scores, group.views.blocks[r], topk, ratio, output.visible,
             output.selected, GraphSelectionArguments{});
         return;
@@ -99,21 +109,21 @@ __global__ __launch_bounds__(kSelectThreads) void index_threshold_select(
         output.selected[topk * ratio + token - complete * ratio] = token;
 }
 
+// form: the scorer's schedule and accumulate traits (sparse_block_indexer_wmma.hpp); the sampled cut, the candidate
+// list and the selection are the same for every form.
 template <unsigned Rows>
 void launch_index_score_threshold(const ScoreGroup<Rows>* groups, const void* keys, bool packed, unsigned count,
     unsigned max_blocks, ThresholdScoreState* states, const ThresholdScoreOutput* outputs, unsigned ratio,
-    unsigned topk, hipStream_t stream) {
+    unsigned topk, hipStream_t stream, score_form::Form form = {}) {
     using Tile = QsaPanelScoreTile;
     const unsigned sample = threshold_plan::sample_count(max_blocks), strips = Tile::strips(max_blocks);
-    const auto panels = count * Rows / Tile::panel_rows;
     const auto score = [&]<PanelScoreOutput Output>(unsigned count_strips, unsigned strips_per_cta) {
-        const auto launch = [&]<bool Packed>() {
+        with_index_score_form(form, packed, [&]<bool Packed, score_form::Schedule S, score_form::Accumulate A>() {
             const auto chunks = (count_strips + strips_per_cta - 1U) / strips_per_cta;
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(index_score_wmma_threshold_kernel<Rows, Packed, Output>),
-                dim3(panels, chunks), dim3(128), 0, stream, keys, groups, strips_per_cta, states, topk);
-        };
-        if (packed) launch.template operator()<true>();
-        else launch.template operator()<false>();
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(index_score_wmma_threshold_kernel<Rows, Packed, Output, S, A>),
+                dim3(count * score_form::ctas_per_group(Rows, S), chunks), dim3(128), 0, stream, keys, groups,
+                strips_per_cta, states, topk);
+        });
     };
     score.template operator()<PanelScoreOutput::sample>(Tile::strip_count(sample), strips);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(index_threshold_sample_cut<Rows>),

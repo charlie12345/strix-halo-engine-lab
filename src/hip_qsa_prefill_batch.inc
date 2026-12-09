@@ -150,21 +150,37 @@ bool qpf2k_stage_score_slice(const Qpf2kStageBatch& batch, QsaPrefillPool* pool,
     auto& slot = *batch.slot;
     const auto max_blocks = batch.max_blocks;
     const auto stream = hip_execution_stream();
+    // qsa-threshold-v1 takes a slice whose every row is admitted; the mixed band (qsa-threshold-mixed-v1,
+    // STRIX_PREFILL_QSA_THRESHOLD=2) also takes a slice that straddles the admission band (any admitted row): its other
+    // rows are scored densely by the fallback pass and selected exactly (qsa_threshold_plan.hpp mixed_slice_bounds).
+    const auto threshold_slice = [&] {
+        const auto* const begin = slot.scores + first;
+        const auto* const end = slot.scores + first + count;
+        if (prefill_options_active() & kPrefillQsaThresholdMixed) {
+            if (!qsa_flash::threshold_plan::mixed_slice_bounds(max_blocks, batch.topk)) return false;
+            bool any = false;
+            for (const auto* d = begin; d != end; ++d)
+                any = any || qsa_flash::threshold_plan::mixed_slice_admitted(max_blocks, batch.topk, d->views.blocks);
+            return any;
+        }
+        return qsa_flash::threshold_plan::admitted(max_blocks, batch.topk) &&
+            std::all_of(begin, end, [&](const auto& descriptor) {
+                return std::all_of(descriptor.views.blocks, descriptor.views.blocks + 64U, [&](unsigned blocks) {
+                    return qsa_flash::threshold_plan::admitted(blocks, batch.topk);
+                });
+            });
+    };
     if (slot.threshold_states && qpf2k_index_score_wmma_active && prefill_option_enabled(PrefillOption::qsa_threshold) &&
         !qsa_flash::index_band() && !qsa_union_cap_active() && !qsa_union_stats_enabled() && !qpf2k_trace_enabled() &&
-        qsa_flash::threshold_plan::admitted(max_blocks, batch.topk) &&
-        std::all_of(slot.scores + first, slot.scores + first + count, [&](const auto& descriptor) {
-            return std::all_of(descriptor.views.blocks, descriptor.views.blocks + 64U, [&](unsigned blocks) {
-                return qsa_flash::threshold_plan::admitted(blocks, batch.topk);
-            });
-        })) {
+        threshold_slice()) {
         qsa_flash::launch_index_score_threshold(slot.scores + first,
             pool->packed ? static_cast<const void*>(pool->packed) : pool->keys, pool->packed != nullptr,
             count, max_blocks, slot.threshold_states + first * 64U, slot.threshold_outputs + first * 64U,
-            batch.ratio, batch.topk, stream);
+            batch.ratio, batch.topk, stream, qpf2k_index_score_form());
         check_hip(hipGetLastError(), "QSA stage threshold score and select launch");
         static const bool witness = [] {
-            std::fprintf(stderr, "qpf2k qsa threshold active qsa-threshold-v1\n");
+            std::fprintf(stderr, "qpf2k qsa threshold active %s\n",
+                (prefill_options_active() & kPrefillQsaThresholdMixed) ? "qsa-threshold-mixed-v1" : "qsa-threshold-v1");
             return true;
         }();
         (void)witness;
@@ -181,16 +197,17 @@ bool qpf2k_stage_score_slice(const Qpf2kStageBatch& batch, QsaPrefillPool* pool,
         if (!qsa_flash::index_band() && qpf2k_index_score_wmma_active && pool->packed &&
             (prefill_options_active() & kPrefillIndexScoreTall)) {
             qsa_flash::launch_index_score_wmma_tall(slot.scores + first, count,
-                static_cast<const std::uint16_t*>(pool->packed), max_blocks, stream);
+                static_cast<const std::uint16_t*>(pool->packed), max_blocks, stream, qpf2k_index_score_form().accumulate);
             static const bool witness = [] {
-                std::fprintf(stderr, "qpf2k index_score_wmma active identity idxscore16-tall-v1\n");
+                std::fprintf(stderr, "qpf2k index_score_wmma active identity %s\n",
+                    (prefill_options_active() & kPrefillIndexScoreChain) ? "idxscore16c-tall-v1" : "idxscore16-tall-v1");
                 return true;
             }();
             (void)witness;
         } else if (!qsa_flash::index_band() && qpf2k_index_score_wmma_active) {
             qsa_flash::launch_index_score_wmma<64U, true>(QsaRowsScoreViews<64U>{},
                 pool->packed ? static_cast<const void*>(pool->packed) : pool->keys, pool->packed != nullptr,
-                max_blocks, nullptr, 0U, slot.scores + first, count, stream);
+                max_blocks, nullptr, 0U, slot.scores + first, count, stream, qpf2k_index_score_form());
             qpf2k_index_score_wmma_witness();
         } else qpf2k_stage_score_launch(slot.scores, pool->packed ? static_cast<const void*>(pool->packed) : pool->keys,
             pool->packed != nullptr, static_cast<const uint2*>(qpf2k_key_ranges(pool->capacity)), index_dim,

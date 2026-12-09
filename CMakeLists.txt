@@ -4498,12 +4498,6 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-q51-slot-parallel-contract-tests)
     add_test(NAME strix-q51-slot-parallel-contract-tests COMMAND strix-q51-slot-parallel-contract-tests)
 
-    add_executable(strix-moe-routed-window-batch-tests tests/moe_routed_window_batch_tests.cpp)
-    target_compile_features(strix-moe-routed-window-batch-tests PRIVATE cxx_std_20)
-    target_include_directories(strix-moe-routed-window-batch-tests PRIVATE include)
-    strix_target_warnings(strix-moe-routed-window-batch-tests)
-    add_test(NAME strix-moe-routed-window-batch-tests COMMAND strix-moe-routed-window-batch-tests)
-
     add_executable(strix-moe-q4k-a8-runtime-tests tests/moe_q4k_a8_runtime_tests.cpp)
     target_link_libraries(strix-moe-q4k-a8-runtime-tests PRIVATE strix_core)
     strix_target_warnings(strix-moe-q4k-a8-runtime-tests)

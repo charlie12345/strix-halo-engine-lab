@@ -57,7 +57,9 @@ struct HipMoeWorkTicket {
     // hook must still validate its main-only logical record before real commit.
     bool gpu_completed = false, validated = false, committed = false;
     bool completion_queried = false;
-    // The token was captured into its owner's graph; completion belongs to each launch of that graph.
+    // The token was captured into its owner's graph; completion belongs to each launch of that graph. Such a
+    // ticket goes prepared -> validated -> recyclable: it never reads `submitted` (nothing was submitted),
+    // `validated` then means only that every fork has its join in the graph, and gpu_completed stays false.
     bool in_graph = false;
     hipError_t main_completion = hipSuccess, side_completion = hipSuccess;
 };
@@ -84,11 +86,17 @@ public:
     // In-graph fork/join. Default off: a capturing main is rejected before any enqueue. When allowed, a
     // fork_join token begun while main is capturing (side idle) records the same hipEventRecord /
     // hipStreamWaitEvent pairs as graph dependencies: side joins the capture at the fork and is merged back at
-    // the join, and verify_before_commit synchronizes no stream. The owner ends the capture after
-    // mark_captured() and owns completion of each launch. Kernels and their order per stream are unchanged.
+    // the join, and verify_before_commit synchronizes no stream. Order (enforced): mark_captured() releases
+    // the token while main is still capturing, then the owner ends the capture and owns completion of each
+    // launch. Kernels and their order per stream are unchanged.
+    // abort() of an in-graph token drains nothing (nothing was submitted) and breaks this object; side may
+    // then be inside main's capture, unjoined. The owner of the capture ends it on main (the capture then
+    // yields no usable graph) BEFORE it destroys or reuses this object. An object destroyed while main or
+    // side is still inside a capture skips its drain, keeps its stream and event handles allocated and
+    // reports that on stderr; it does not stop the process.
     void allow_graph_capture(bool allow);
     void mark_captured();
-    void abort() noexcept; // Device-wide original-device drain or fail-stop.
+    void abort() noexcept; // Eager token: device-wide original-device drain or fail-stop. In-graph token: see above.
     [[nodiscard]] hipStream_t main_stream() const noexcept;
     [[nodiscard]] hipStream_t side_stream() const noexcept;
     [[nodiscard]] HipMoeOverlapStats stats() const noexcept;

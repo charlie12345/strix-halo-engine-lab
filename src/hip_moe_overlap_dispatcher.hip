@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <vector>
 #include <limits>
@@ -139,8 +140,26 @@ struct HipMoeSiblingStreams::Impl {
             hip_check(hipEventCreateWithFlags(&join, hipEventDisableTiming), "create MoE join event");
         } catch (...) { cleanup(); throw; }
     }
+    // True unless `stream` is known to be outside every capture.
+    [[nodiscard]] static bool inside_capture(hipStream_t stream) noexcept {
+        if (!stream) return false;
+        hipStreamCaptureStatus status{};
+        return hipStreamIsCapturing(stream, &status) != hipSuccess || status != hipStreamCaptureStatusNone;
+    }
     void cleanup() noexcept {
         if (!guard) return;
+        if (inside_capture(main) || inside_capture(side)) {
+            // An in-graph token was aborted (or never released) and this owner is going away before the
+            // owner of the capture ended it on main. Nothing of that token was submitted, a device-wide drain
+            // cannot complete a capture, and destroying a stream or an event a capture still refers to is
+            // undefined, so the drain and the destroys are skipped: the handles stay allocated and the
+            // condition is reported. This is the caller's ordering error, not a reason to stop the process.
+            std::fputs("MoE sibling streams destroyed inside an unfinished graph capture; "
+                       "end the capture on main first (stream and event handles retained)\n", stderr);
+            std::fflush(stderr);
+            join = nullptr; fork = nullptr; side = nullptr;
+            return;
+        }
         guard->recover_or_fail_stop();
         const auto release = [](hipError_t e) { if (e != hipSuccess) std::_Exit(3); };
         if (join) { release(hipEventDestroy(join)); join = nullptr; }
@@ -150,7 +169,9 @@ struct HipMoeSiblingStreams::Impl {
     ~Impl() { cleanup(); }
     void abort() noexcept {
         const bool was_active = active;
-        // A captured token submitted no device work: its owner discards the capture; there is nothing to drain.
+        // A captured token submitted no device work: there is nothing to drain. Side may still be inside
+        // main's capture, unjoined when the abort came between a fork and its join; the owner of the capture
+        // ends it on main (the graph is then invalid and discarded) before it destroys or reuses this object.
         if (active && !captured) guard->recover_or_fail_stop();
         if (active && counters.aborted_tokens != std::numeric_limits<std::uint64_t>::max()) ++counters.aborted_tokens;
         active = false; verified = false; broken = true; captured = false; phase = Phase::idle;
@@ -217,7 +238,8 @@ void HipMoeSiblingStreams::fork_shared(std::uint32_t layer) {
         hip_check(hipEventRecord(s.fork, s.main), "record shared producer-ready");
         trace_dependency(QueueDependencyKind::event_record,s.main,s.fork,layer);
         ++s.counters.fork_records; // Actual successful fork-event recording, even if a later operation fails.
-        s.work.state = HipMoeWorkState::submitted;
+        // An in-graph token records dependencies and submits nothing: its ticket never reads `submitted`.
+        if (!s.captured) s.work.state = HipMoeWorkState::submitted;
         hip_check(hipStreamWaitEvent(s.side, s.fork, 0), "side waits for shared input producer");
         trace_dependency(QueueDependencyKind::event_wait,s.side,s.fork,layer);
         if (s.captured) {
@@ -305,6 +327,10 @@ void HipMoeSiblingStreams::allow_graph_capture(bool allow) {
 void HipMoeSiblingStreams::mark_captured() {
     auto& s = *impl_; s.protected_call([&] {
     require(s.active && s.verified && !s.broken && s.captured, "MoE sibling capture has no verified in-graph token");
+    // One order: the token is released while main is still capturing, then its owner ends the capture.
+    hipStreamCaptureStatus main_capture{};
+    hip_check(hipStreamIsCapturing(s.main, &main_capture), "query MoE main capture before release");
+    require(main_capture == hipStreamCaptureStatusActive, "MoE sibling capture ended before mark_captured released its token");
     ++s.counters.captured_tokens; s.counters.captured_layers += s.expected;
     s.active = false; s.verified = false; s.captured = false;
     // Nothing was submitted or committed: the events and arena are reusable by the next token or capture.

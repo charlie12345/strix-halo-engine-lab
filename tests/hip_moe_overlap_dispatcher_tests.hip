@@ -282,10 +282,17 @@ void graph_fork_join(bool shared_slow) {
             check(hipGetLastError(), "fixture captured combine");
             oracle[layer] = expected(seed,side_iterations,3U) ^ expected(seed,main_iterations,7U);
         }
+        require(streams.ticket().state == strix::HipMoeWorkState::prepared,
+            "an in-graph token recorded forks and must not read as submitted");
         streams.verify_before_commit();
         require(streams.ticket().validated && !streams.ticket().gpu_completed && !streams.ticket().completion_queried,
             "in-graph verification claimed a completion the graph launch owns");
-        reject([&] { streams.mark_committed(1,1); });
+        // The token is released while main is still capturing; the fixture ends the capture afterwards.
+        require(streams.stats().captured_tokens == 0 && !streams.failed(), "in-graph token released early");
+        streams.mark_captured();
+        require(streams.stats().captured_tokens == 1 && streams.stats().captured_layers == 2 &&
+                streams.ticket().state == strix::HipMoeWorkState::recyclable && !streams.ticket().committed,
+                "captured token was not released as captured");
     } catch (...) { failure = std::current_exception(); }
     check(hipStreamEndCapture(resources->main,&graph), "fixture graph end");
     if (failure) { if (graph) check(hipGraphDestroy(graph), "fixture graph destroy"); std::rethrow_exception(failure); }
@@ -314,11 +321,9 @@ void graph_fork_join(bool shared_slow) {
     if (failure) std::rethrow_exception(failure);
     const auto stats = streams.stats();
     require(stats.fork_records == 2 && stats.join_waits == 2 && stats.verified_tokens == 1 && stats.committed_tokens == 0 &&
-            stats.captured_tokens == 0 && !streams.failed(), "in-graph protocol count mismatch before mark_captured");
-    streams.mark_captured();
-    require(streams.stats().captured_tokens == 1 && streams.stats().captured_layers == 2 &&
-            streams.ticket().state == strix::HipMoeWorkState::recyclable && !streams.ticket().committed,
-            "captured token was not released as captured");
+            stats.captured_tokens == 1 && stats.aborted_tokens == 0 && !streams.failed(), "in-graph protocol count mismatch");
+    // The capture has ended: there is no in-graph token left to release.
+    reject([&] { streams.mark_captured(); });
     // The same owner returns to eager tokens: its host completion proof is unchanged.
     streams.allow_graph_capture(false);
     streams.begin_token(0,0,1,strix::MoeTokenSchedule::serial_expanded);
@@ -326,6 +331,84 @@ void graph_fork_join(bool shared_slow) {
     streams.verify_before_commit();
     require(streams.ticket().gpu_completed && streams.ticket().completion_queried, "eager token lost its stream proof");
     streams.mark_committed(1,1);
+}
+// Abort inside an in-graph token. Nothing was submitted, so nothing is drained; side may be inside main's
+// capture, unjoined. `stop` selects where the token dies: 0 = aborted right after the fork, 1 = after the
+// shared branch was recorded, 2 = a commit is attempted on the verified in-graph token (refused, which aborts
+// it), 3 = the capture is ended before the token was released (mark_captured then refuses and aborts).
+// `destroy_inside` destroys the owner while main is still capturing: it must skip its drain, keep its handles
+// and report, not stop the process. In every case the fixture ends the capture, the streams are outside every
+// capture afterwards, and a fresh owner on the same main runs an eager token with its host proof.
+void graph_abort(unsigned stop, bool destroy_inside) {
+    auto resources = std::make_shared<Resources>();
+    hipStream_t retained_side = nullptr;
+    hipError_t ended = hipSuccess;
+    hipGraph_t graph = nullptr;
+    bool capturing = false;
+    std::exception_ptr failure;
+    try {
+        auto streams = std::make_unique<strix::HipMoeSiblingStreams>(resources->main,resources,resources->guard);
+        retained_side = streams->side_stream();
+        streams->allow_graph_capture(true);
+        check(hipStreamBeginCapture(resources->main,hipStreamCaptureModeThreadLocal), "abort fixture graph begin");
+        capturing = true;
+        streams->begin_token(0,0,1);
+        hipLaunchKernelGGL(producer,dim3(1),dim3(1),0,resources->main,resources->memory,51U);
+        check(hipGetLastError(), "abort fixture producer");
+        streams->fork_shared(0);
+        if (stop >= 1U) {
+            hipLaunchKernelGGL(branch,dim3(1),dim3(1),0,streams->side_stream(),resources->memory,1U,17U,3U);
+            check(hipGetLastError(), "abort fixture shared");
+            streams->record_shared_done(0);
+        }
+        if (stop >= 2U) {
+            streams->begin_experts(0);
+            streams->join_before_combine(0);
+            streams->verify_before_commit();
+        }
+        if (stop == 2U) {
+            reject([&] { streams->mark_committed(1,1); });  // an in-graph token has no commit: refused, aborted
+        } else if (stop == 3U) {
+            ended = hipStreamEndCapture(resources->main,&graph);
+            capturing = false;
+            reject([&] { streams->mark_captured(); });
+        } else {
+            streams->abort();
+        }
+        const auto ticket = streams->ticket();
+        require(streams->failed() && ticket.state == strix::HipMoeWorkState::failed_drained && !ticket.validated &&
+                !ticket.committed && !ticket.gpu_completed && streams->stats().aborted_tokens == 1 &&
+                streams->stats().captured_tokens == 0 && streams->stats().committed_tokens == 0,
+                "an aborted in-graph token published something");
+        streams->abort();
+        require(streams->stats().aborted_tokens == 1, "in-graph abort must be idempotent");
+        reject([&] { streams->begin_token(0,0,1); });
+        reject([&] { streams->mark_captured(); });
+        if (destroy_inside && capturing) streams.reset();  // inside main's capture: reports, keeps its handles
+        if (capturing) { ended = hipStreamEndCapture(resources->main,&graph); capturing = false; }
+        // The owner (when still alive) is destroyed here, after the capture ended: the ordinary drain.
+    } catch (...) { failure = std::current_exception(); }
+    if (capturing) ended = hipStreamEndCapture(resources->main,&graph);
+    if (graph) check(hipGraphDestroy(graph), "abort fixture graph destroy");
+    if (failure) std::rethrow_exception(failure);
+    // An unjoined side makes the end of the capture an error; a joined one (stops 2 and 3) may end cleanly.
+    require(stop >= 2U || ended != hipSuccess, "a capture with an unjoined sibling stream ended as a valid graph");
+    hipStreamCaptureStatus main_capture{};
+    check(hipStreamIsCapturing(resources->main,&main_capture), "abort fixture main capture after end");
+    require(main_capture == hipStreamCaptureStatusNone, "main stayed inside the ended capture");
+    if (!destroy_inside || stop == 3U) retained_side = nullptr;  // destroyed with its owner
+    if (retained_side) {
+        hipStreamCaptureStatus side_capture{};
+        check(hipStreamIsCapturing(retained_side,&side_capture), "abort fixture retained side capture after end");
+        require(side_capture == hipStreamCaptureStatusNone, "the retained side stream stayed inside the ended capture");
+    }
+    strix::HipMoeSiblingStreams again(resources->main,resources,resources->guard);
+    again.begin_token(0,0,1,strix::MoeTokenSchedule::serial_expanded);
+    again.verify_before_commit();
+    require(again.ticket().gpu_completed && again.ticket().completion_queried, "eager token after an in-graph abort lost its stream proof");
+    again.mark_committed(1,1);
+    std::cout << "in-graph abort stop " << stop << (destroy_inside ? " (owner destroyed inside the capture)" : "")
+              << ": capture end " << hipGetErrorString(ended) << '\n';
 }
 namespace adapter_fixture {
 strix::PersistentState all_state() {
@@ -670,12 +753,20 @@ void actual_adapter(bool prepared_mode, bool omit_head, unsigned failure, unsign
 int main(int argc, char** argv) try {
     int devices = 0;
     if (hipGetDeviceCount(&devices) != hipSuccess || !devices) return 77;
+    // In-graph fork/join needs a runtime that lets a second stream join a capture. Until that is proven on
+    // the device these cases run only on request, so the incumbent eager fixture below depends on nothing new.
     if (argc == 2 && std::string_view(argv[1]) == "--graph-fork-join") {
         graph_fork_join(false); graph_fork_join(true);
         std::cout << "in-graph sibling fork/join: ok\n";
         return 0;
     }
-    graph_fork_join(false); graph_fork_join(true);
+    if (argc == 2 && std::string_view(argv[1]) == "--graph-abort") {
+        for (unsigned stop = 0; stop < 4U; ++stop) graph_abort(stop,false);
+        for (unsigned stop = 0; stop < 3U; ++stop) graph_abort(stop,true);
+        std::cout << "in-graph sibling abort: ok\n";
+        return 0;
+    }
+    if (argc != 1) throw std::invalid_argument("usage: strix-hip-moe-overlap-dispatcher-tests [--graph-fork-join|--graph-abort]");
     positive(false); positive(true); negative_scope_and_protocol(); graph_rejected();
     graph_rejected(strix::MoeTokenSchedule::serial_expanded); serial_schedule_protocol();
     cancellation_and_owner_lifetime();

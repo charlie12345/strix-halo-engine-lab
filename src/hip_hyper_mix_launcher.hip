@@ -6051,6 +6051,18 @@ void launch_hyper_rows(const PreparedHyperRows& prepared, const Rows& rows, cons
     }
 }
 }  // namespace
+// WMMA cohort step (STRIX_HC_COHORT_WMMA): the launcher TU admits the cohort and names its rows and weights, the
+// prefill TU owns the WMMA route and defines the launch. Plain views only: the prepared row types are per TU.
+// false = not admitted, nothing launched for the step.
+struct HyperCohortWmmaTensor { std::uintptr_t address = 0; std::uint32_t type = 0; std::uint64_t bytes = 0; };
+struct HyperCohortWmmaStep {
+    std::span<const void* const> inputs;   // every cohort row in session order
+    std::span<void* const> outputs;
+    std::span<float* const> injections;
+    HyperCohortWmmaTensor down, up, norm, inject;  // inject.address 0: the step has no injection
+    std::size_t sessions = 0;
+};
+bool hyper_mix_cohort_wmma_launch(const HyperCohortWmmaStep& step, const HipHyperMixLauncherConfig& config);
 #pragma clang diagnostic pop
 #if !defined(STRIX_HYPER_MIX_PREFILL_TU)
 
@@ -6153,6 +6165,28 @@ void hyper_mix_known_window_cohort_launch(std::span<const std::span<const Execut
             (p.first.inject_runtime?p.first.inject_runtime->address:0U)!=
                 (session0.inject_runtime?session0.inject_runtime->address:0U))
             throw std::invalid_argument("wide HC cohort rows or weights differ");
+    }
+    // STRIX_HC_COHORT_WMMA=1 (default off; FAST / TURBO configurations only): the whole round on the WMMA forms.
+    static const bool cohort_wmma=strix::envcfg::flag("STRIX_HC_COHORT_WMMA",false);
+    if(cohort_wmma && config.fast_prefill_wmma && ::strix::core::hc::cohort_wmma_rows(total,kCohortOperatorMaxRows)) {
+        const auto& p=prepared.front().first;
+        if(p.down_manifest && p.up_manifest && p.norm_manifest && (!p.inject_runtime || p.inject_manifest)) {
+            std::vector<const void*> inputs;
+            std::vector<void*> outputs;
+            std::vector<float*> injections;
+            for(const auto& session:prepared)
+                for(std::uint32_t r=0;r<session.count;++r) {
+                    inputs.push_back(session.rows.input[r]);outputs.push_back(session.rows.output[r]);
+                    injections.push_back(session.rows.injection[r]);
+                }
+            HyperCohortWmmaStep step{inputs,outputs,injections,
+                {p.down_runtime->address,p.down_manifest->ggml_type,p.down_manifest->byte_size},
+                {p.up_runtime->address,p.up_manifest->ggml_type,p.up_manifest->byte_size},
+                {p.norm_runtime->address,p.norm_manifest->ggml_type,p.norm_manifest->byte_size},{},prepared.size()};
+            if(p.inject_runtime)
+                step.inject={p.inject_runtime->address,p.inject_manifest->ggml_type,p.inject_manifest->byte_size};
+            if(hyper_mix_cohort_wmma_launch(step,config)) return;
+        }
     }
     auto lead=prepared.front();
     std::vector<std::uint32_t> session_rows;
@@ -7336,6 +7370,149 @@ void launch_wide_hyper_rows(const PreparedHyperRows& prepared, const HyperTileRo
     }
 }
 
+// WMMA cohort step (STRIX_HC_COHORT_WMMA=1, default off; core::hc::cohort_wmma_admitted). The rows of a decode cohort
+// belong to several sessions, so their views are not one stride apart as the WMMA forms need. The step stages them:
+// the rows norm kernel writes every row's normalized values into one uniform-pitch image of the stream, the WMMA
+// projection and the WMMA output run on that image as on a prompt step, and one copy launch per 32 rows stores each
+// row's output and injection values in its session's views. Normalized bits are the incumbent's; low, injection and
+// output values are the WMMA forms' (FAST / TURBO only). The session's normalized / low workspace is not written.
+struct HyperCohortScatter { void* output[32]; float* injection[32]; };
+template <typename Word>
+__global__ __launch_bounds__(256) void hyper_cohort_scatter_kernel(HyperCohortScatter to, const void* output,
+    std::uint64_t output_stride, const float* injection, std::uint64_t injection_stride, std::uint32_t first,
+    std::uint32_t hidden, std::uint32_t streams) {
+    const auto row = static_cast<std::uint32_t>(blockIdx.x);
+    const auto* from = reinterpret_cast<const Word*>(static_cast<const unsigned char*>(output) +
+        static_cast<std::uint64_t>(first + row) * output_stride);
+    auto* out = static_cast<Word*>(to.output[row]);
+    for (std::uint32_t i = threadIdx.x; i < hidden; i += 256U) out[i] = from[i];
+    if (injection && threadIdx.x < streams) {
+        const auto* values = reinterpret_cast<const std::uint32_t*>(reinterpret_cast<const unsigned char*>(injection) +
+            static_cast<std::uint64_t>(first + row) * injection_stride);
+        reinterpret_cast<std::uint32_t*>(to.injection[row])[threadIdx.x] = values[threadIdx.x];
+    }
+}
+
+// Staging image of the WMMA cohort step, owned per stream (launches on a stream are ordered; a larger image replaces
+// the previous one only after the stream drained it).
+unsigned char* hyper_cohort_wmma_stage(hipStream_t stream, std::uint64_t bytes) {
+    struct Buffer { void* memory = nullptr; std::uint64_t bytes = 0; };
+    static std::mutex mutex;
+    static std::map<hipStream_t, Buffer> buffers;
+    const std::lock_guard lock(mutex);
+    auto& b = buffers[stream];
+    if (b.bytes < bytes) {
+        if (b.memory) { check_hip(hipStreamSynchronize(stream), "drain HC cohort WMMA staging"); check_hip(hipFree(b.memory), "free HC cohort WMMA staging"); }
+        b.memory = nullptr; b.bytes = 0;
+        check_hip(hipMalloc(&b.memory, bytes), "HC cohort WMMA staging allocation");
+        b.bytes = bytes;
+    }
+    return static_cast<unsigned char*>(b.memory);
+}
+}  // namespace
+
+bool hyper_mix_cohort_wmma_launch(const HyperCohortWmmaStep& step, const HipHyperMixLauncherConfig& config) {
+    namespace hc = ::strix::core::hc;
+    static const bool requested = strix::envcfg::flag("STRIX_HC_COHORT_WMMA", false);
+    const auto total = static_cast<std::uint32_t>(step.inputs.size());
+    if (step.outputs.size() != total || step.injections.size() != total)
+        throw std::logic_error("HC cohort WMMA row views differ in count");
+    const std::uint64_t width = std::uint64_t{config.hidden_size} * config.hc_count;
+    const auto q8_bytes = [](std::uint64_t rows, std::uint64_t cols) { return rows * (cols / 32U) * 34U; };
+    static const bool other_forms = [] {
+        return strix::envcfg::flag("STRIX_HCW_NORM16", false) || strix::envcfg::flag("STRIX_HCW_NORMFREE", false) ||
+            strix::envcfg::flag("STRIX_HCW_NORMFREE_CHECK", false) || strix::envcfg::flag("STRIX_HC_WIDE_CHECK", false);
+    }();
+    const unsigned output = config.fast_prefill_wmma ? fast_output_kernel() : 0U;
+    const bool fast_path = hc_pinned_geometry(config.hidden_size, config.hc_count, config.lowrank);
+    const bool has_inject = step.inject.address != 0U;
+    hc::CohortWmmaQuery query{};
+    query.rows = total;
+    query.max_rows = std::min<std::uint32_t>(kCohortOperatorMaxRows, kHcwLowRows);
+    query.requested = requested;
+    query.ab_off = known_window_cohort_feature_off("hcwmma");
+    query.fast_wmma = config.fast_prefill_wmma;
+    query.wmma_geometry = hc_prompt_wmma_geometry(config.hidden_size, config.hc_count, config.lowrank) &&
+        config.hc_count == kWideStreams && config.hidden_size % (32U * kWideOutputWaves) == 0U;
+    query.wmma_output = output == 2U || (output == 1U && qpf2k_hc_out16());
+    query.q8_weights = step.down.type == 8U && step.up.type == 8U && step.down.bytes == q8_bytes(config.lowrank, width) &&
+        step.up.bytes == q8_bytes(width, config.lowrank) && step.down.address % 16U == 0U && step.up.address % 4U == 0U &&
+        (!has_inject || (step.inject.type == 0U ?
+            step.inject.bytes == std::uint64_t{config.hc_count} * width * 4U && step.inject.address % 16U == 0U :
+            step.inject.type == 8U && step.inject.bytes == q8_bytes(config.hc_count, width))) &&
+        strix::hc_geometries::wide_injection(fast_path, has_inject, has_inject ? step.inject.type : 0U);
+    query.diagnostic_forms = other_forms || qpf2k_hc_check();
+    query.captured = current_hip_launch_context() && current_hip_launch_context()->graph_capture;
+    query.scratch_ready = true;
+    if (!hc::cohort_wmma_admitted(query)) return false;
+    const auto stream = hip_execution_stream();
+    // Execution never grows the WMMA scratch: a round whose rows (or Q8_0 injection image) were not reserved at setup
+    // keeps the incumbent forms. Nothing has been launched for the step before these lookups.
+    try {
+        (void)hcw_scratch(total);
+        if (has_inject && step.inject.type != 0U) (void)hcw_injection_scratch();
+    } catch (const std::runtime_error&) {
+        static std::atomic<bool> noted{false};
+        if (!noted.exchange(true)) std::fprintf(stderr, "hc-cohort-wmma declined: WMMA scratch not reserved for %u rows\n", total);
+        return false;
+    }
+    const void* inject = has_inject ? hcw_injection_f32(reinterpret_cast<const void*>(step.inject.address), step.inject.type,
+        config.hc_count, width, stream) : nullptr;
+    const std::uint64_t storage = config.activation == HipActivationStorage::bf16 ? 2U : 4U;
+    const auto pitch = [](std::uint64_t bytes) { return (bytes + 63U) / 64U * 64U; };
+    // The output pitch is not a multiple of 4096 (rows one page apart alias in the cache).
+    const std::uint64_t normalized_stride = pitch((width + config.lowrank) * sizeof(float)),
+        output_stride = pitch(config.hidden_size * storage) + 128U, injection_stride = pitch(config.hc_count * sizeof(float));
+    auto* stage = hyper_cohort_wmma_stage(stream, total * (normalized_stride + output_stride + injection_stride));
+    if (reinterpret_cast<std::uintptr_t>(stage) % 64U) throw std::logic_error("HC cohort WMMA staging image is misaligned");
+    HyperWideRows wide{};
+    wide.normalized = reinterpret_cast<float*>(stage);
+    wide.normalized_stride = normalized_stride;
+    wide.output = stage + total * normalized_stride;
+    wide.output_stride = output_stride;
+    wide.injection = inject ? reinterpret_cast<float*>(stage + total * (normalized_stride + output_stride)) : nullptr;
+    wide.injection_stride = inject ? injection_stride : 0U;
+    wide.count = total;
+    constexpr std::uint32_t tile = hyper_row_capacity<HyperCohortRows>;
+    const auto each_tile = [&](auto&& body) {
+        for (std::uint32_t first = 0; first < total; first += tile) body(first, std::min(tile, total - first));
+    };
+    const auto run = [&]<typename Storage, typename Word>() {
+        each_tile([&](std::uint32_t first, std::uint32_t n) {
+            HyperCohortRows rows{};
+            for (std::uint32_t r = 0; r < n; ++r) {
+                rows.input[r] = step.inputs[first + r];
+                rows.normalized[r] = wide_row(wide.normalized, normalized_stride, first + r);
+                rows.low[r] = rows.normalized[r] + width;
+            }
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_prepare_hyper_norm_kernel<Storage, HyperCohortRows>),
+                dim3(config.hc_count, n, 1U), dim3(kThreads), 0, stream, rows,
+                reinterpret_cast<const void*>(step.norm.address), step.norm.type, config.hidden_size,
+                config.rms_epsilon, nullptr, HyperRowsHalt<HyperCohortRows>{}, hc_loads_ahead_enabled());
+        });
+        check_hip(hipGetLastError(), "HC cohort WMMA normalization launch");
+        launch_wide_hyper_kernels(wide, reinterpret_cast<const void*>(step.down.address), inject,
+            reinterpret_cast<const void*>(step.up.address), config, 2U, output, stream);
+        each_tile([&](std::uint32_t first, std::uint32_t n) {
+            HyperCohortScatter to{};
+            for (std::uint32_t r = 0; r < n; ++r) { to.output[r] = step.outputs[first + r]; to.injection[r] = step.injections[first + r]; }
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(hyper_cohort_scatter_kernel<Word>), dim3(n), dim3(256U), 0, stream,
+                to, static_cast<const void*>(wide.output), output_stride, static_cast<const float*>(wide.injection),
+                injection_stride, first, config.hidden_size, config.hc_count);
+        });
+        check_hip(hipGetLastError(), "HC cohort WMMA row store launch");
+    };
+    if (config.activation == HipActivationStorage::bf16) run.template operator()<std::uint16_t, std::uint16_t>();
+    else run.template operator()<float, std::uint32_t>();
+    if (config.arithmetic_stats)
+        config.arithmetic_stats->materialized_norm_submissions.fetch_add((total + tile - 1U) / tile, std::memory_order_relaxed);
+    static std::atomic<bool> witnessed{false};
+    if (!witnessed.exchange(true))
+        std::fprintf(stderr, "hc-cohort-wmma active rows=%u sessions=%zu output=%u\n", total, step.sessions, output);
+    return true;
+}
+
+namespace {
 // Check mode: every value the HC step writes (low, injection, output) of every row, as bytes.
 std::vector<unsigned char> snapshot_wide_hyper_rows(const HyperWideRows& wide, const HipHyperMixLauncherConfig& config) {
     check_hip(hipStreamSynchronize(hip_execution_stream()), "HC wide check synchronize");

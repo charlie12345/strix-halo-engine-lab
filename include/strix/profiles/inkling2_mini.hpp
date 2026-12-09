@@ -535,9 +535,12 @@ inline constexpr std::array<profile::Lever, 50> kMiniLevers{{
     weight::kLowBitRowsSelectLever,
     weight::kCudaW6PostScaleLever,
     {.name = kMiniLowBitHead, .env = "STRIX_INK_LOWBIT_HEAD", .option = "",
-     .value = {"", "sp4t-attn", "", "sp4t-attn"}, .builtin = "0", .kind = profile::Kind::bit_changing,
+     .value = {"", "sp4t-attn", "", "sp4t-attn-gate"}, .builtin = "0", .kind = profile::Kind::bit_changing,
      .ready = {false, true, false, true}, .runnable = {false, true, false, true}, .target = "sp4t-attn", .off = "0",
-     .source = "Tier rule (FAST must pass gate v2; main decision 2026-12-05): FAST = \"sp4t-attn\" (SP4 attention "
+     .source = "TURBO = \"sp4t-attn-gate\" (SP4 output gate on top of sp4t-attn) in the serial decode band of "
+               "kMiniSp4GateDecodeBand (gfx1151, 2,286..8,230 resident positions, one lane; TURBO gate v2 PASS, "
+               "plain decode x1.079..1.094); everywhere else the TURBO cell is the FAST cell (sp4t-attn). "
+               "Tier rule (FAST must pass gate v2; main decision 2026-12-05): FAST = \"sp4t-attn\" (SP4 attention "
                "projections + head; gate v2 FAST PASS with the v2 head rescore, 0 windows FAIL, kMiniSp4AttnGate), TURBO "
                "inherits it; explicit \"sp4t\" (head alone, kMiniSp4HeadGate) stays available. In the decode regimes of "
                "its kMiniLadder row (175..32,832 resident positions, one lane; the served CLI route resolves its one-lane "
@@ -937,9 +940,14 @@ inline constexpr auto kMiniLadderWithoutSerialGate = [] {
     std::ranges::copy(kMiniStartupLadder, tensor);
     return ladder;
 }();
-// FAST's column is sp4t-attn (TURBO inherits): the serial gate band (kMiniSp4GateDecodeBand) is no column default; the
-// gate arm stays an explicit setting (STRIX_INK_LOWBIT_HEAD=sp4t-attn-gate) with its own admission.
-inline constexpr auto kMiniLadder = kMiniLadderWithoutSerialGate;
+// FAST's column is sp4t-attn. TURBO's column is sp4t-attn-gate, judged over the FAST cell: it runs only inside the
+// serial gate band (kMiniSp4GateDecodeBand) and returns sp4t-attn elsewhere. The serve route resolves without the
+// serial band (kMiniProfileWithoutSerialGate), so served decode keeps sp4t-attn in every tier.
+inline constexpr auto kMiniLadder = [] {
+    std::array<profile::LadderRow, kMiniLadderWithoutSerialGate.size() + 1U> ladder{};
+    *std::ranges::copy(kMiniLadderWithoutSerialGate, ladder.begin()).out = kMiniSp4GateDecodeBand;
+    return ladder;
+}();
 
 // The lever table must stay bound here: an unbound row is never resolved, so its switch is silently ignored.
 inline constexpr std::string_view kMiniPackedVariant = "inkling2-mini-moe-packed";

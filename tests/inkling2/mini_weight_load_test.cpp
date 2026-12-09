@@ -574,11 +574,21 @@ void test_pack_admission() {
     gate.tier.env = automatic.tier.env;
     const weight::WeightLoadExtent gate_extent{8230U, 1U};
     const auto selected = mini::mini_request_lowbit_head(gate, "gfx1151", run, 7974U, gate_extent.context, true);
-    // TURBO's column is sp4t-attn (inherited; no gate band default); the governed gate arm is then bound on the same state.
-    require(selected.value == "sp4t-attn" && gate.governed_sp4, "TURBO resolves the governed SP4 attention arm");
-    gate.qualify = &weight::kAttentionGateHeadSP4TPolicy;
+    // TURBO's column is sp4t-attn-gate: inside its serial band (2,286..8,230, one lane) the gate arm runs.
     auto gate_plan = mini::resolve_mini_resident_weight_load(profile::Name::turbo, gate, scope, gate_extent);
-    require(gate_plan.gate_storage == weight::kSP4TWeightStorage, "the gate arm resolves the shared compact gate role");
+    require(selected.value == "sp4t-attn-gate" && gate.governed_sp4 &&
+                gate.qualify == &weight::kAttentionGateHeadSP4TPolicy &&
+                gate_plan.gate_storage == weight::kSP4TWeightStorage,
+            "the TURBO gate arm resolves the shared compact gate role inside its band");
+    // Outside the band (below 2,286 and above 8,230 positions) the TURBO cell is the FAST cell, sp4t-attn.
+    for (const std::uint32_t positions : {2285U, 8231U}) {
+        mini::MiniWeightOptions outside;
+        outside.tier.profile = profile::Name::turbo;
+        outside.tier.env = automatic.tier.env;
+        const auto cell = mini::mini_request_lowbit_head(outside, "gfx1151", run, positions - 256U, positions, true);
+        require(cell.value == "sp4t-attn" && outside.qualify == &weight::kAttentionHeadSP4TPolicy,
+                "outside the gate band TURBO runs the FAST cell sp4t-attn");
+    }
     const auto gate_adjacent = mini::mini_lowbit_pack_source(model, gate, nullptr);
     const auto gate_named = mini::mini_lowbit_pack_source(model, gate, path.string().c_str());
     require(std::filesystem::path(gate_adjacent.path) == path.parent_path() / mini::kMiniSp4GatePackFile &&

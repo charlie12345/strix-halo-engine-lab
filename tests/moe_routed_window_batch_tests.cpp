@@ -91,6 +91,22 @@ bool early_test_matches(std::uint32_t rows, std::uint32_t seed, bool failed, Dea
     return true;
 }
 
+// The union workspace binding of both routed known-rows preparations (float / A8 and exact): one window requires the
+// workspace identity of its first row; a cohort union, whose owner may be any of its sessions, does not.
+bool workspace_identity() {
+    using strix::moe::routed_window_workspace_identity_admitted;
+    static_assert(routed_window_workspace_identity_admitted(false, 7U, 7U));
+    static_assert(!routed_window_workspace_identity_admitted(false, 7U, 9U));
+    static_assert(routed_window_workspace_identity_admitted(true, 7U, 9U));
+    // A cohort of three sessions enqueued by each owner in turn: every owner is admitted, as a window of each is.
+    constexpr std::uint64_t sessions[] = {0x1111U, 0x2222U, 0x3333U};
+    for (const auto owner : sessions) {
+        if (!routed_window_workspace_identity_admitted(true, owner, sessions[0])) return false;
+        if (routed_window_workspace_identity_admitted(false, owner, sessions[0]) != (owner == sessions[0])) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -111,4 +127,9 @@ int main() {
         std::cout << "ROUTED_WINDOW_DEAD_BLOCKS PASS rows=" << rows << " live_per_mille="
                   << (1000U * count.live / count.blocks) << '\n';
     }
+    if (!workspace_identity()) {
+        std::cerr << "Routed-window workspace identity test failed\n";
+        return 1;
+    }
+    std::cout << "ROUTED_WINDOW_WORKSPACE_IDENTITY PASS window=same cohort=any-owner\n";
 }

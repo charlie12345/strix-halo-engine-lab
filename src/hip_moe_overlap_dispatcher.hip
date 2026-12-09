@@ -397,41 +397,45 @@ struct HipMoeOverlapDispatcher::Impl {
             session_owner->arithmetic_lineage.intervals.size() == entry_intervals,
             "MoE overlap session was moved, modified or published before completion");
     }
+    // Every check of a dispatched step against the retained execution, at plan position at.
+    void validate_step(const ExecutionDispatchContext& c, bool runtime_step, std::size_t at) {
+        require(active, "MoE overlap dispatch has no active token");
+        validate_owner_epoch(false); validate_d1(); validate_unpublished_session();
+        require(active && at < compiled.execution.steps.size() && c.step_id == at &&
+                c.execution_identity == compiled.execution_identity && c.position == position &&
+                c.logical_rows == 1 && c.request_concurrency == 1 && c.arena &&
+                c.arena->alignment == compiled.arena.alignment && c.arena->total_bytes == compiled.arena.total_bytes &&
+                c.arena->allocations.size() == compiled.arena.allocations.size() &&
+                c.resources == &resources && c.memory && resources.scratch &&
+                same_memory(*c.memory, scratch) && same_memory(*resources.scratch, scratch) &&
+                c.session_state_layout == resources.session_state_layout && c.session_state_memory == resources.session_state_memory,
+                "MoE overlap live context differs from retained execution/resources");
+        for (const auto index : accessed_allocations[at]) {
+            // Prepared eager owns an equivalent immutable arena copy. Validate
+            // every accessed mapping, without rejecting its distinct address.
+            const auto& actual = c.arena->allocations[index];
+            const auto& expected = compiled.arena.allocations[index];
+            require(actual.use == expected.use && actual.first_step == expected.first_step && actual.last_step == expected.last_step &&
+                    actual.offset == expected.offset && actual.bytes == expected.bytes, "MoE overlap arena mapping changed");
+        }
+        for (const auto slot : accessed_weights[at])
+            require(same_tensor(resources.model_weights->tensors[slot],weights.tensors[slot]),
+                "MoE overlap step weight allocation or generation changed");
+        const auto& step = compiled.execution.steps[at];
+        const auto& io = compiled.io.steps[at];
+        const auto& binding = compiled.bindings.bindings[at];
+        require(c.op == step.op && c.layer == step.layer && c.reads_state == step.reads_state &&
+                c.writes_state == step.writes_state && binding.host_or_runtime_step == runtime_step &&
+                std::equal(c.reads.begin(),c.reads.end(),io.reads.begin(),io.reads.end()) &&
+                std::equal(c.writes.begin(),c.writes.end(),io.writes.begin(),io.writes.end()) &&
+                std::equal(c.temporaries.begin(),c.temporaries.end(),io.temporaries.begin(),io.temporaries.end()) &&
+                (binding.kernel_id ? (c.kernel_id && *c.kernel_id == *binding.kernel_id) : !c.kernel_id),
+                "MoE overlap step/IO/binding changed");
+        require(!runtime_step || !branch_op(c.op), "MoE overlap branches cannot be runtime dispatches");
+    }
     void dispatch(const ExecutionDispatchContext& c, bool runtime_step) {
         try {
-            require(active, "MoE overlap dispatch has no active token");
-            validate_owner_epoch(false); validate_d1(); validate_unpublished_session();
-            require(active && cursor < compiled.execution.steps.size() && c.step_id == cursor &&
-                    c.execution_identity == compiled.execution_identity && c.position == position &&
-                    c.logical_rows == 1 && c.request_concurrency == 1 && c.arena &&
-                    c.arena->alignment == compiled.arena.alignment && c.arena->total_bytes == compiled.arena.total_bytes &&
-                    c.arena->allocations.size() == compiled.arena.allocations.size() &&
-                    c.resources == &resources && c.memory && resources.scratch &&
-                    same_memory(*c.memory, scratch) && same_memory(*resources.scratch, scratch) &&
-                    c.session_state_layout == resources.session_state_layout && c.session_state_memory == resources.session_state_memory,
-                    "MoE overlap live context differs from retained execution/resources");
-            for (const auto index : accessed_allocations[cursor]) {
-                // Prepared eager owns an equivalent immutable arena copy. Validate
-                // every accessed mapping, without rejecting its distinct address.
-                const auto& actual = c.arena->allocations[index];
-                const auto& expected = compiled.arena.allocations[index];
-                require(actual.use == expected.use && actual.first_step == expected.first_step && actual.last_step == expected.last_step &&
-                        actual.offset == expected.offset && actual.bytes == expected.bytes, "MoE overlap arena mapping changed");
-            }
-            for (const auto slot : accessed_weights[cursor])
-                require(same_tensor(resources.model_weights->tensors[slot],weights.tensors[slot]),
-                    "MoE overlap step weight allocation or generation changed");
-            const auto& step = compiled.execution.steps[cursor];
-            const auto& io = compiled.io.steps[cursor];
-            const auto& binding = compiled.bindings.bindings[cursor];
-            require(c.op == step.op && c.layer == step.layer && c.reads_state == step.reads_state &&
-                    c.writes_state == step.writes_state && binding.host_or_runtime_step == runtime_step &&
-                    std::equal(c.reads.begin(),c.reads.end(),io.reads.begin(),io.reads.end()) &&
-                    std::equal(c.writes.begin(),c.writes.end(),io.writes.begin(),io.writes.end()) &&
-                    std::equal(c.temporaries.begin(),c.temporaries.end(),io.temporaries.begin(),io.temporaries.end()) &&
-                    (binding.kernel_id ? (c.kernel_id && *c.kernel_id == *binding.kernel_id) : !c.kernel_id),
-                    "MoE overlap step/IO/binding changed");
-            require(!runtime_step || !branch_op(c.op), "MoE overlap branches cannot be runtime dispatches");
+            validate_step(c, runtime_step, cursor);
             if (c.op == SerialOp::shared_expert || c.op == SerialOp::moe_experts || c.op == SerialOp::moe_combine) {
                 require(layer_cursor < plan.layers().size(), "unexpected MoE overlap layer");
                 const auto& layer = plan.layers()[layer_cursor];
@@ -471,6 +475,17 @@ struct HipMoeOverlapDispatcher::Impl {
                 if (runtime_step) direct.dispatch_runtime_step(c); else direct.dispatch_kernel(c);
             }
             ++cursor;
+        } catch (...) { streams.abort(); allocation_lease.release(); active = false; throw; }
+    }
+    // Two adjacent non-branch kernel steps as one pair (strix/step_fold.hpp), validated like two dispatches.
+    bool dispatch_pair(const ExecutionDispatchContext& a, const ExecutionDispatchContext& b) {
+        if (branch_op(a.op) || branch_op(b.op)) return false;
+        try {
+            validate_step(a, false, cursor);
+            validate_step(b, false, cursor + 1U);
+            if (!direct.dispatch_kernel_pair(a, b)) return false;
+            cursor += 2U;
+            return true;
         } catch (...) { streams.abort(); allocation_lease.release(); active = false; throw; }
     }
 };
@@ -516,6 +531,9 @@ void HipMoeOverlapDispatcher::begin_token(const SerialSessionContext& session, M
     } catch (...) { s.streams.abort(); s.allocation_lease.release(); s.active = false; throw; }
 }
 void HipMoeOverlapDispatcher::dispatch_kernel(const ExecutionDispatchContext& c) { impl_->dispatch(c,false); }
+bool HipMoeOverlapDispatcher::dispatch_kernel_pair(const ExecutionDispatchContext& a, const ExecutionDispatchContext& b) {
+    return impl_->dispatch_pair(a, b);
+}
 void HipMoeOverlapDispatcher::dispatch_runtime_step(const ExecutionDispatchContext& c) { impl_->dispatch(c,true); }
 void HipMoeOverlapDispatcher::verify_before_commit(bool terminal_head_omitted) {
     auto& s = *impl_;

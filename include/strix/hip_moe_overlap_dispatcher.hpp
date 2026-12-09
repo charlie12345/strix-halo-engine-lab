@@ -115,6 +115,7 @@ public:
     void begin_token(const SerialSessionContext&, MoeTokenSchedule = MoeTokenSchedule::fork_join);
     void dispatch_kernel(const ExecutionDispatchContext&) override;
     void dispatch_runtime_step(const ExecutionDispatchContext&) override;
+    bool dispatch_kernel_pair(const ExecutionDispatchContext&, const ExecutionDispatchContext&) override;
     // Explicit composition with state-only prefix output: only the single final
     // stateless kernel LM head may be absent; never counts as GPU submission.
     void verify_before_commit(bool terminal_head_omitted = false);

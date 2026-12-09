@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1977. Undocumented: 956. Unreferenced candidates: 203.
+Switches: 1978. Undocumented: 956. Unreferenced candidates: 203.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1006,6 +1006,7 @@ Removal candidates, not proven dead.
 | `STRIX_HCW_NORMFREE` | flag | off | unclassified | `docs/reference/qwen-yarn-host-table.md` |
 | `STRIX_HCW_NORMFREE_CHECK` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_HCW_OUTPUT` | text | site | unclassified | `docs/engine/prefill/prefill-numerical-profile.md` |
+| `STRIX_HC_C1_INJECT_NORM` | flag | off | exact | `docs/optimizations.md` |
 | `STRIX_HC_LANE_CHAIN_REGS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HC_LANE_RING` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HC_LANE_SPLIT` | integer | site | unclassified | `docs/decisions/decision-register.md` |

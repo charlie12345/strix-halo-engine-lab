@@ -1754,6 +1754,12 @@ Three EXACT levers, each bitwise its incumbent path:
 
 `STRIX_HC_LOADS_AHEAD=1` selects the HIP norm and lane-chain output loads-ahead schedule for admitted widths; it
 defaults to 0.
+`STRIX_HC_C1_INJECT_NORM=1` (default 0, exact schedule; pending its device identity receipt) lets the one-row eager
+loops hand an HC inject step and the HC mix that reads its streams to the backend as one pair
+(`include/strix/step_fold.hpp`). HIP runs the existing inject + normalization kernel of the window fold at one row,
+then the incumbent split-K projection and output with the normalization already stored: one launch fewer per
+admitted site (80 per Qwen4 token), same expressions and order. Captured, persistent (`STRIX_HC_PERSISTENT=1`),
+deferred-norm, distinct-stream-storage and telemetry-observed dispatch keep the separate launches.
 `STRIX_MOE_WAVE_AHEAD` (default on; exact) selects the shared loads-ahead trait for admitted Q4_K and Q5_1 wave rows
 in decode and grouped verification and for the Q5_1 slot-parallel raw dots of the A8 gate/up route (whole 256-feature
 chunks): a wave issues the packed codes, scales and activations of several chunks before the first FMA, then applies

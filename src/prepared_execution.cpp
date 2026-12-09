@@ -1,6 +1,7 @@
 #include "strix/prepared_execution.hpp"
 #include "strix/prepared_tensor_views.hpp"
 #include "strix/prepared_arena_views.hpp"
+#include "strix/step_fold.hpp"
 
 #include <array>
 #include <limits>
@@ -155,8 +156,7 @@ struct PreparedEagerExecution::Impl {
         result.completion_order = order;
         ExecutionSharedGate shared_gate;
         ExecutionRouteValidation route_validation;
-        for (const auto& step : compiled.execution.steps) {
-            const auto& binding = compiled.bindings.bindings[step.id];
+        const auto make_context = [&](const ExecutionStep& step) {
             const auto& io = compiled.io.steps[step.id];
             ExecutionDispatchContext context;
             context.execution_identity = compiled.execution_identity;
@@ -182,6 +182,29 @@ struct PreparedEagerExecution::Impl {
             context.position = request.position;
             context.shared_gate = &shared_gate;
             context.route_validation = &route_validation;
+            return context;
+        };
+        const std::span<const ExecutionStep> steps(compiled.execution.steps);
+        const auto kernel_step = [&](std::size_t i) {
+            const auto& b = compiled.bindings.bindings[steps[i].id];
+            return !b.host_or_runtime_step && b.kernel_id.has_value();
+        };
+        for (std::size_t index = 0; index < steps.size(); ++index) {
+            const auto& step = steps[index];
+            const auto& binding = compiled.bindings.bindings[step.id];
+            auto context = make_context(step);
+            // An admitted one-row pair (strix/step_fold.hpp): both steps are stateless kernel steps.
+            if (step_fold::inject_mix_pair(steps, index, request.logical_rows, kernel_step)) {
+                auto second = make_context(steps[index + 1U]);
+                context.kernel_id = std::string_view(*binding.kernel_id);
+                second.kernel_id = std::string_view(*compiled.bindings.bindings[steps[index + 1U].id].kernel_id);
+                if (dispatcher.dispatch_kernel_pair(context, second)) {
+                    result.kernel_steps += 2U;
+                    result.completed_steps += 2U;
+                    ++index;
+                    continue;
+                }
+            }
             if (binding.host_or_runtime_step) {
                 dispatcher.dispatch_runtime_step(context);
                 ++result.runtime_steps;

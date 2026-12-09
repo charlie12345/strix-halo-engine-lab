@@ -36,6 +36,7 @@
 #include "strix/hip_launch_context.hpp"
 #include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 #include "strix/hip_hyper_mix_launcher.hpp"
+#include "strix/step_fold.hpp"
 #include "strix/spec/mtp/hip_mtp_projection.hpp"
 #include "strix/hc_projection_prefetch.hpp"
 #include "strix/distributed_stage_resources.hpp"
@@ -4515,7 +4516,8 @@ void launch_typed(
     const ManifestTensor* inject_manifest,
     const RuntimeTensorBinding* inject_runtime,
     const ExecutionBufferAddress* prepared_temporary,
-    float* router_copy) {
+    float* router_copy,
+    bool normalized_ready = false) {
     if (config.splitk_projection && (context.logical_rows != 1U || hip_graph_status() ||
         (current_hip_launch_context() && current_hip_launch_context()->graph_capture)))
         throw std::invalid_argument("split-K HC projection rejects captured or multirow execution");
@@ -4526,11 +4528,14 @@ void launch_typed(
         auto* low = normalized + static_cast<std::uint64_t>(context.logical_rows) * width;
         constexpr std::uint32_t projection_threads = 32;
         if (!config.splitk_deferred_norm) {
+        // normalized_ready: the one-row inject + HC pair already stored these values (same bits).
+        if (!normalized_ready) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(prepare_hyper_norm_kernel<StreamStorage>),
             dim3(config.hc_count, context.logical_rows), dim3(kThreads), 0, hip_execution_stream(),
             reinterpret_cast<const StreamStorage*>(input.address), reinterpret_cast<const void*>(norm_runtime.address),
             norm_manifest.ggml_type, config.hidden_size, config.hc_count, config.rms_epsilon, normalized, nullptr, hc_loads_ahead_enabled());
         check_hip(hipGetLastError(), "parallel hyper-mix normalization launch");
+        }
         if (context.logical_rows == 1U)
             lowbit_iu4::tap_input(reinterpret_cast<const void*>(down_runtime.address), normalized,
                 static_cast<std::uint32_t>(width), false, hip_execution_stream());
@@ -6297,6 +6302,79 @@ bool hyper_mix_known_window_rows_launch_folded(const ElementwiseRowsViews* combi
 }
 std::uint64_t hip_hyper_mix_testing_folded_launches() { return folded_launches.load(); }
 const float* hip_hyper_mix_testing_folded_workspace() { return folded_workspace.load(); }
+
+namespace {
+std::atomic<std::uint64_t> c1_pair_launches{0};
+// STRIX_HC_C1_INJECT_NORM (strix/step_fold.hpp): a one-row inject step and the HC mix that reads its streams as
+// the existing inject + normalisation kernel (the window fold's body at one row), then the incumbent eager C1
+// projection and output with the normalisation already stored. Same expressions and order as the inject launch
+// followed by prepare_hyper_norm: the stored (rounded) stream value feeds the lane-strided sum, the same tree,
+// rsqrt and the same scale * weight product. Declines before enqueueing anything on every other route.
+bool launch_inject_hyper_mix_c1(const ExecutionDispatchContext& inject_context, void* inject_user,
+    const ExecutionDispatchContext& mix_context, void* mix_user) {
+    if (inject_context.logical_rows != 1U || mix_context.logical_rows != 1U || hip_graph_status() ||
+        (current_hip_launch_context() && current_hip_launch_context()->graph_capture)) return false;
+    // launch_hyper_mix's persistent one-row form replaces the normalisation launch: keep that route whole.
+    static const bool persistent = strix::envcfg::flag("STRIX_HC_PERSISTENT", false);
+    if (persistent) return false;
+    HipInjectStepView inject{};
+    if (!hip_inject_step_view(inject_context, inject_user, inject)) return false;
+    const auto prepared = prepare_hyper_mix(mix_context, mix_user);
+    const auto& config = *prepared.config;
+    const auto& elementwise = *inject.config;
+    if (!config.parallel || config.splitk_deferred_norm || !prepared.temporary ||
+        hip_stream_storage(config.activation, config.stream_activation) != config.activation ||
+        elementwise.activation != config.activation || elementwise.hidden_size != config.hidden_size ||
+        elementwise.hc_count != config.hc_count || config.hidden_size != kInjectNormHidden ||
+        config.hc_count != kInjectNormStreams || inject.output != reinterpret_cast<const void*>(prepared.input.address))
+        return false;
+    const std::uint64_t value = config.activation == HipActivationStorage::bf16 ? 2U : 4U;
+    const std::uint64_t width = static_cast<std::uint64_t>(config.hidden_size) * config.hc_count;
+    const auto at = [](const void* pointer) { return reinterpret_cast<std::uintptr_t>(pointer); };
+    const auto overlap = [&](const void* a, std::uint64_t a_bytes, const void* b, std::uint64_t b_bytes) {
+        return at(a) < at(b) + b_bytes && at(b) < at(a) + a_bytes;
+    };
+    // Every block reads the whole hidden row and its gates while other blocks store streams and normalized
+    // values: the streams may only be the inject's own hyper input (in place), and an HC workspace placed on a
+    // dead inject input moves to the owner-held buffer, as in the window fold.
+    const auto* streams = inject.output;
+    if (overlap(streams, width * value, inject.hidden, config.hidden_size * value) ||
+        overlap(streams, width * value, inject.weights, config.hc_count * 4ULL) ||
+        (inject.hyper != streams && overlap(streams, width * value, inject.hyper, width * value))) return false;
+    auto temporary = *prepared.temporary;
+    const auto* scratch = reinterpret_cast<const void*>(temporary.address);
+    if (overlap(scratch, temporary.bytes, inject.hidden, config.hidden_size * value) ||
+        overlap(scratch, temporary.bytes, inject.weights, config.hc_count * 4ULL) ||
+        overlap(scratch, temporary.bytes, inject.hyper, width * value))
+        temporary.address = reinterpret_cast<std::uintptr_t>(folded_hc_workspace(hip_execution_stream(), temporary.bytes));
+    HyperRows rows{};
+    rows.input[0] = streams;
+    rows.normalized[0] = reinterpret_cast<float*>(temporary.address);
+    InjectNormRows in{};
+    in.hyper[0] = inject.hyper;
+    in.hidden[0] = inject.hidden;
+    in.gates[0] = inject.weights;
+    const auto launch = [&]<typename Storage>() {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_inject_hyper_norm_kernel<Storage, false>), dim3(kInjectNormStreams, 1U),
+            dim3(kThreads), 0, hip_execution_stream(), rows, in, reinterpret_cast<const void*>(prepared.norm_runtime->address),
+            prepared.norm_manifest->ggml_type, config.hidden_size, config.rms_epsilon);
+        check_hip(hipGetLastError(), "one-row inject + HC normalisation launch");
+        launch_typed<Storage, Storage>(mix_context, config, prepared.input, prepared.output,
+            prepared.injection_output ? &*prepared.injection_output : nullptr,
+            *prepared.norm_manifest, *prepared.norm_runtime, *prepared.down_manifest, *prepared.down_runtime,
+            *prepared.up_manifest, *prepared.up_runtime, prepared.inject_manifest, prepared.inject_runtime, &temporary,
+            prepared.router_copy ? reinterpret_cast<float*>(prepared.router_copy->address) : nullptr, true);
+    };
+    if (config.activation == HipActivationStorage::bf16) launch.template operator()<std::uint16_t>();
+    else if (config.activation == HipActivationStorage::fp32) launch.template operator()<float>();
+    else return false;
+    c1_pair_launches.fetch_add(1U, std::memory_order_relaxed);
+    return true;
+}
+[[maybe_unused]] const bool c1_inject_mix_pair_registered =
+    step_fold::register_pair_launch(hip_inject_launch_function(), &launch_hyper_mix, &launch_inject_hyper_mix_c1);
+} // namespace
+std::uint64_t hip_hyper_mix_testing_c1_pair_launches() { return c1_pair_launches.load(); }
 #else  // STRIX_HYPER_MIX_PREFILL_TU
 
 namespace {

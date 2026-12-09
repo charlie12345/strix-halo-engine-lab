@@ -775,6 +775,7 @@
 {"STRIX_HCW_NORMFREE", "flag", "off", "unclassified", "docs/reference/qwen-yarn-host-table.md"},
 {"STRIX_HCW_NORMFREE_CHECK", "flag", "off", "diagnostic", ""},
 {"STRIX_HCW_OUTPUT", "text", "site", "unclassified", "docs/engine/prefill/prefill-numerical-profile.md"},
+{"STRIX_HC_C1_INJECT_NORM", "flag", "off", "exact", "docs/optimizations.md"},
 {"STRIX_HC_LANE_CHAIN_REGS", "flag", "on", "unclassified", ""},
 {"STRIX_HC_LANE_RING", "flag", "on", "unclassified", ""},
 {"STRIX_HC_LANE_SPLIT", "integer", "site", "unclassified", "docs/decisions/decision-register.md"},

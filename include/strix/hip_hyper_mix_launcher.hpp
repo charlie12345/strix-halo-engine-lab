@@ -138,6 +138,8 @@ bool hyper_mix_known_window_rows_launch_folded(const ElementwiseRowsViews* combi
     const HipElementwiseLauncherConfig& elementwise);
 // Number of folded window HC launches so far, for fixtures.
 std::uint64_t hip_hyper_mix_testing_folded_launches();
+// One-row inject + HC mix pairs taken (STRIX_HC_C1_INJECT_NORM, strix/step_fold.hpp).
+std::uint64_t hip_hyper_mix_testing_c1_pair_launches();
 // The owner-held HC workspace of the last folded launch ([8 rows][normalised row, low values] FP32), or null when it
 // worked in the arena's own workspace, for fixtures.
 const float* hip_hyper_mix_testing_folded_workspace();

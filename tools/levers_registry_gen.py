@@ -91,6 +91,7 @@ SITE_TIERS = {
     # docs/optimizations.md: the CUDA GQA batch requires the TURBO W8A8 row-band image.
     "STRIX_CUDA_GQA_WIDE_PROJECTION_BATCH": "turbo",
     "STRIX_HC_LOADS_AHEAD": "exact",
+    "STRIX_HC_C1_INJECT_NORM": "exact",
     "STRIX_MOE_WAVE_AHEAD": "exact",
 }
 

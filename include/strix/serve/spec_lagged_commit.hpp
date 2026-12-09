@@ -15,9 +15,11 @@
 
 #include "strix/attn/decode_plan.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/exec/device_epoch.hpp"
 
 #include <array>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 
 namespace strix::serve {
@@ -167,6 +169,173 @@ private:
     unsigned bound_;
     unsigned head_ = 0U, unread_ = 0U, streak_ = 0U;
     std::uint64_t rounds_ = 0U, fence_waits_ = 0U;
+};
+
+// ---- Lane speculation over the device epoch packet pair (strix/exec/device_epoch.hpp) ----
+//
+// A lone speculating lane's round is one device epoch: its verify window (the anchor row, then the draft rows,
+// each the child of the row before) is the packet of epoch t in slot t & 1. The two packet slots are the two
+// reply slots of LaggedCommitGate, so the gate's rule "a slot is rewritten only after its round was read" is the
+// packet rule "an epoch's inputs are written only after the completion of the slot's previous epoch was read".
+//
+// Synchronous epoch: the host writes its committed position and token ids. Continuation (lagged) epoch: the host
+// does not know what the unread epoch keeps, so every row carries kLagPlaceholderId under
+// device_epoch_device_inputs and the device resolves it from its own accept; the positions and the ring cursor the
+// host writes are then its bounds (highest reachable position, cursor of the last epoch it read), which is what
+// the range checks and the plan band need. Committed ids are read from the completion and the output ring only,
+// in epoch order, so they are the synchronous ones.
+static_assert(kLagPlaceholderId == exec::kDeviceEpochDeviceInput);
+static_assert(LaggedCommitGate::kSlots == exec::kDeviceEpochSlots);
+
+// One lane's verify window for the next epoch, as the host sees it.
+struct LaneEpochWindow {
+    std::uint32_t lane = 0;
+    std::uint64_t committed_end = 0;            // host-committed position of the anchor row
+    std::uint32_t rows = 0;                     // anchor + drafts
+    std::uint32_t window_rows = 0;              // rows one epoch can commit (LagRoundView::window_rows)
+    std::span<const std::uint32_t> tokens;      // host ids of the rows; unused by a continuation epoch
+};
+
+struct LaneEpochLaunch {
+    std::uint64_t epoch = 0;
+    std::uint32_t slot = 0, width = 0;
+    bool continuation = false;
+    exec::DeviceEpochGraphKey graph;
+};
+
+struct LaneEpochResult {
+    std::uint64_t epoch = 0;
+    std::uint32_t slot = 0;
+    std::uint32_t keep = 0;                     // rows the lane commits (accepted_rows)
+    std::uint64_t ring_begin = 0, ring_end = 0; // output ring range holding the committed ids
+    bool stopped = false;                       // a committed row selected a stop id
+    bool cancelled = false;                     // overrun of an epoch that stopped or prepared nothing: keep is 0
+    bool continues = false;                     // the device prepared the next epoch's inputs
+    const char* error = nullptr;                // completion inconsistency; the caller resyncs
+};
+
+class LaneEpochContinuation {
+public:
+    explicit LaneEpochContinuation(bool enabled, unsigned lag_bound = 64U, std::uint64_t execution_identity = 0U) noexcept
+        : gate_(enabled, lag_bound), identity_(execution_identity) {}
+
+    [[nodiscard]] LagBlock decide(const LagRoundView& view) const noexcept { return gate_.decide(view); }
+    [[nodiscard]] unsigned unread() const noexcept { return gate_.unread(); }
+    [[nodiscard]] std::uint64_t next_epoch() const noexcept { return epoch_; }
+    [[nodiscard]] std::uint64_t ring() const noexcept { return ring_; }
+    [[nodiscard]] const LaggedCommitGate& gate() const noexcept { return gate_; }
+
+    // Write the inputs of the next epoch into its slot. `continuation` is the caller's decide() == none with one
+    // epoch unread; a synchronous epoch requires none unread. `selectors.flags` and `output_ring_seq` are set
+    // here; the bank parity alternates per epoch and is the caller's to state. Returns the packet error (nothing
+    // may be launched) or nullptr.
+    [[nodiscard]] const char* prepare(exec::DeviceEpochPair& pair, const LaneEpochWindow& window,
+                                      exec::DeviceEpochSelectors selectors, const exec::DeviceEpochLimits& limits,
+                                      bool continuation) noexcept {
+        prepared_ = false;
+        if (gate_.unread() >= LaggedCommitGate::kSlots) return "lane epoch slot still holds an unread epoch";
+        if (continuation ? gate_.unread() == 0U : gate_.unread() != 0U)
+            return continuation ? "lane epoch continuation has no epoch in flight"
+                                : "synchronous lane epoch with an epoch in flight";
+        if (window.rows == 0U || window.rows > exec::kDeviceEpochMaxRows) return "lane epoch window rows are invalid";
+        if (!continuation && window.tokens.size() != window.rows) return "lane epoch window ids differ from its rows";
+        std::uint32_t lanes[exec::kDeviceEpochMaxRows]{};
+        std::uint64_t positions[exec::kDeviceEpochMaxRows]{};
+        std::uint32_t tokens[exec::kDeviceEpochMaxRows]{};
+        std::uint8_t parents[exec::kDeviceEpochMaxRows]{};
+        // Highest anchor position the unread epochs can leave: each commits at most window_rows.
+        const auto base = window.committed_end + std::uint64_t{gate_.unread()} * window.window_rows;
+        for (std::uint32_t r = 0; r < window.rows; ++r) {
+            lanes[r] = window.lane;
+            positions[r] = base + r;
+            tokens[r] = continuation ? kLagPlaceholderId : window.tokens[r];
+            parents[r] = r == 0U ? exec::kDeviceEpochNoParent : static_cast<std::uint8_t>(r - 1U);
+        }
+        selectors.flags = continuation ? static_cast<std::uint32_t>(exec::device_epoch_device_inputs) : 0U;
+        selectors.output_ring_seq = ring_;
+        const auto slot = exec::device_epoch_slot(epoch_);
+        const exec::DeviceEpochRows rows{{lanes, window.rows}, {positions, window.rows}, {tokens, window.rows},
+                                         {parents, window.rows}};
+        if (const auto* error = exec::write_device_epoch_packet(pair.slot[slot], epoch_, rows, selectors, limits))
+            return error;
+        prepared_ = true;
+        continuation_ = continuation;
+        return nullptr;
+    }
+
+    // The prepared epoch was enqueued. The graph is the (width, slot) member of the execution's epoch graphs.
+    LaneEpochLaunch launched(const exec::DeviceEpochPair& pair) {
+        if (!prepared_) throw std::logic_error("lane epoch: launch without a prepared packet");
+        const auto slot = exec::device_epoch_slot(epoch_);
+        if (gate_.enqueued() != slot) throw std::logic_error("lane epoch: reply slot differs from the epoch slot");
+        prepared_ = false;
+        const auto& packet = pair.slot[slot];
+        LaneEpochLaunch launch{epoch_, slot, packet.header.width, continuation_,
+                               exec::device_epoch_graph_key(identity_, packet)};
+        ++epoch_;
+        return launch;
+    }
+
+    // Epoch number of the oldest unread epoch (unread() != 0).
+    [[nodiscard]] std::uint64_t oldest() const noexcept { return epoch_ - gate_.unread(); }
+
+    // True when the oldest unread epoch stored its completion (non-blocking probe of the host-visible record).
+    [[nodiscard]] bool ready(const exec::DeviceEpochPair& pair) const noexcept {
+        return gate_.unread() != 0U &&
+               exec::device_epoch_completed(pair.slot[exec::device_epoch_slot(oldest())].completion, oldest());
+    }
+
+    // Read the oldest unread epoch; `blocked` is true when the host waited on its fence. Epochs are read in
+    // order, so the ring cursor before this epoch is the one after the epoch read last.
+    LaneEpochResult consume(const exec::DeviceEpochPair& pair, bool blocked) {
+        if (gate_.unread() == 0U) throw std::logic_error("lane epoch: no epoch in flight");
+        LaneEpochResult result;
+        result.epoch = oldest();
+        result.slot = exec::device_epoch_slot(result.epoch);
+        const auto& packet = pair.slot[result.slot];
+        const auto& record = packet.completion;
+        auto header = packet.header;
+        header.output_ring_seq = ring_;  // a continuation epoch stated the host's bound
+        if (header.epoch != result.epoch) result.error = "lane epoch slot holds another epoch";
+        else result.error = exec::device_epoch_completion_error(header, record);
+        if (gate_.consumed(blocked) != result.slot && result.error == nullptr)
+            result.error = "lane epoch reply slot differs from the epoch slot";
+        if (result.error != nullptr) return result;
+        result.cancelled = cancel_next_;
+        if (result.cancelled && record.accepted_rows != 0U) {
+            result.error = "lane epoch overrun committed rows";
+            return result;
+        }
+        result.keep = record.accepted_rows;
+        result.ring_begin = ring_;
+        result.ring_end = record.output_ring_seq;
+        result.stopped = record.stop_rows != 0U;
+        result.continues = record.next_active_rows != 0U && !result.stopped && !result.cancelled;
+        ring_ = record.output_ring_seq;
+        // An epoch already in flight behind one that did not continue is an overrun: it must keep nothing.
+        cancel_next_ = gate_.unread() != 0U && !result.continues;
+        return result;
+    }
+
+    // The host found a stop the device did not report (stop strings, a client cancel): the epoch in flight, if
+    // any, is an overrun.
+    void cancel_in_flight() noexcept { cancel_next_ = gate_.unread() != 0U; }
+
+    // A failed submission or read: every unread epoch is dropped. The device must be drained before the next
+    // prepare(); epoch numbering continues (the gate keeps its head), so the next epoch still owns slot
+    // epoch & 1. `ring` is the cursor the drained device holds.
+    void resync(std::uint64_t ring) noexcept {
+        gate_.drop_unread();
+        prepared_ = false;
+        cancel_next_ = false;
+        ring_ = ring;
+    }
+
+private:
+    LaggedCommitGate gate_;
+    std::uint64_t identity_;
+    std::uint64_t epoch_ = 0U, ring_ = 0U;
+    bool prepared_ = false, continuation_ = false, cancel_next_ = false;
 };
 
 }  // namespace strix::serve

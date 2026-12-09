@@ -339,10 +339,9 @@ struct DeviceEpochLimits {
     return record.sequence == epoch + 1U;
 }
 
-// nullptr when `record` is a consistent completion of the epoch `packet` describes.
-[[nodiscard]] constexpr const char* device_epoch_completion_error(const DeviceEpochPacket& packet,
+// nullptr when `record` is a consistent completion of the epoch header `h` describes.
+[[nodiscard]] constexpr const char* device_epoch_completion_error(const DeviceEpochHeader& h,
                                                                   const DeviceEpochCompletion& record) noexcept {
-    const auto& h = packet.header;
     if (!device_epoch_completed(record, h.epoch)) return "device epoch completion belongs to another epoch";
     if (record.status != 0U) return "device epoch reported a device status";
     if (record.active_rows != h.active_rows) return "device epoch completion row count differs";
@@ -356,6 +355,11 @@ struct DeviceEpochLimits {
                                       : record.next_width != device_epoch_width(record.next_active_rows))
         return "device epoch continuation width differs from its rows";
     return nullptr;
+}
+
+[[nodiscard]] constexpr const char* device_epoch_completion_error(const DeviceEpochPacket& packet,
+                                                                  const DeviceEpochCompletion& record) noexcept {
+    return device_epoch_completion_error(packet.header, record);
 }
 
 }  // namespace strix::exec

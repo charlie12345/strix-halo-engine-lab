@@ -233,9 +233,208 @@ void check(const Scenario& s, unsigned count) {
     if (!s.rollback) expect(lag.aborts == 0U, "overrun without a rollback contract", s.seed);
 }
 
+// ---- Lane speculation over the device epoch packet pair ----
+//
+// Device model of one speculating lane: it owns the committed end, the last committed id, the recurrent bank
+// parity and the output ring, and executes an epoch when it is launched (the host reads the completion later).
+// Targets and drafts are functions of the position, so the host and the device agree without sharing state.
+constexpr std::uint32_t kEpochVocabulary = 1000U;
+std::uint32_t epoch_target(std::uint32_t seed, std::uint64_t position) {
+    std::uint64_t x = (position + 1U) * 0x9e3779b97f4a7c15ULL ^ (std::uint64_t{seed} << 32U);
+    x ^= x >> 29U;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 32U;
+    return static_cast<std::uint32_t>(x % kEpochVocabulary);
+}
+std::uint32_t epoch_draft(std::uint32_t seed, std::uint64_t position) {
+    const auto target = epoch_target(seed, position);
+    return epoch_target(seed ^ 0x55U, position) % 3U == 0U ? (target + 1U) % kEpochVocabulary : target;
+}
+struct EpochDevice {
+    std::uint32_t seed = 0, stop_id = kEpochVocabulary;
+    std::uint64_t committed_end = 0;
+    std::uint32_t parity = 0;
+    bool halted = false;
+    std::vector<std::uint32_t> ring;
+    std::uint64_t executed = 0;
+
+    void run(strix::exec::DeviceEpochPair& pair, std::uint64_t epoch) {
+        using namespace strix::exec;
+        auto& packet = pair.slot[device_epoch_slot(epoch)];
+        const auto& h = packet.header;
+        expect(h.epoch == epoch && h.gdn_bank_parity == parity, "device epoch reads its own slot and bank", seed);
+        const bool device_inputs = (h.flags & device_epoch_device_inputs) != 0U;
+        DeviceEpochCompletion record{};
+        record.active_rows = h.active_rows;
+        std::uint32_t keep = 0;
+        if (!halted) {
+            for (std::uint32_t r = 0; r < h.active_rows; ++r) {
+                const auto position = committed_end + r;
+                const auto input = r == 0U ? epoch_target(seed, position) : epoch_draft(seed, position);
+                if (device_inputs) {
+                    expect(packet.input_tokens[r] == kDeviceEpochDeviceInput && packet.positions[r] >= position,
+                           "continuation row is a placeholder at the host position bound", seed);
+                } else {
+                    expect(packet.input_tokens[r] == input && packet.positions[r] == position,
+                           "synchronous row is the device's own input", seed);
+                }
+                if (r != 0U && input != epoch_target(seed, position)) break;  // rejected draft
+                const auto out = epoch_target(seed, position + 1U);
+                ring.push_back(out);
+                ++keep;
+                if (out == stop_id) {
+                    record.stop_rows |= std::uint64_t{1} << r;
+                    halted = true;
+                    break;
+                }
+            }
+        }
+        committed_end += keep;
+        parity ^= 1U;
+        record.output_ring_seq = ring.size();
+        record.accepted_rows = keep;
+        record.next_active_rows = halted ? 0U : h.active_rows;
+        record.next_width = halted ? 0U : device_epoch_width(h.active_rows);
+        record.gdn_bank_parity = parity;
+        record.sequence = epoch + 1U;  // stored last
+        packet.completion = record;
+        ++executed;
+    }
+};
+struct EpochRun {
+    std::vector<std::uint32_t> committed;
+    std::uint64_t epochs = 0, continuations = 0, cancelled = 0;
+    bool stopped = false;
+};
+EpochRun run_lane_epochs(std::uint32_t seed, bool lagged, std::uint32_t rows, std::uint32_t max_tokens, bool stops) {
+    using namespace strix::exec;
+    using namespace strix::serve;
+    EpochDevice device;
+    device.seed = seed;
+    if (stops) device.stop_id = epoch_target(seed, 5U + seed % 40U);
+    DeviceEpochPair pair{};
+    const DeviceEpochLimits limits{4U, kEpochVocabulary, 1U << 20U};
+    LaneEpochContinuation lane(lagged, 1U + seed % 7U, 0x1234U);
+    EpochRun run;
+    std::uint64_t host_end = 0;
+    std::uint32_t host_parity = 0;
+    const auto read = [&](bool blocked) {
+        expect(lane.ready(pair), "oldest epoch completed before it is read", seed);
+        const auto result = lane.consume(pair, blocked);
+        expect(result.error == nullptr, result.error ? result.error : "completion", seed);
+        expect(result.slot == device_epoch_slot(result.epoch), "epoch t is read from slot t & 1", seed);
+        if (result.cancelled) {
+            expect(result.keep == 0U && run.stopped, "overrun behind a stop keeps nothing", seed);
+            ++run.cancelled;
+        }
+        for (auto at = result.ring_begin; at < result.ring_end; ++at) run.committed.push_back(device.ring[at]);
+        host_end += result.keep;
+        run.stopped = run.stopped || result.stopped;
+    };
+    while (!run.stopped && run.committed.size() < max_tokens) {
+        LagRoundView view;
+        view.covered = true;
+        view.stop_tokens = stops;
+        view.rollback = true;
+        view.window_rows = rows;
+        view.min_tokens_left = max_tokens - static_cast<std::uint32_t>(run.committed.size());
+        const bool continuation = lane.unread() != 0U && lane.decide(view) == LagBlock::none;
+        if (!continuation) {
+            while (lane.unread() != 0U) read(true);
+            if (run.stopped || run.committed.size() >= max_tokens) break;
+        }
+        std::uint32_t ids[kDeviceEpochMaxRows]{};
+        for (std::uint32_t r = 0; r < rows; ++r)
+            ids[r] = r == 0U ? epoch_target(seed, host_end) : epoch_draft(seed, host_end + r);
+        LaneEpochWindow window{1U, host_end, rows, rows, {ids, rows}};
+        DeviceEpochSelectors selectors;
+        selectors.gdn_bank_parity = host_parity;
+        const auto before = pair.slot[device_epoch_slot(lane.next_epoch())].completion.sequence;
+        const auto* error = lane.prepare(pair, window, selectors, limits, continuation);
+        expect(error == nullptr, error ? error : "prepare", seed);
+        expect(pair.slot[device_epoch_slot(lane.next_epoch())].completion.sequence == before,
+               "writing an epoch's inputs leaves the slot's completion record alone", seed);
+        const auto launch = lane.launched(pair);
+        expect(launch.slot == (launch.epoch & 1U) && launch.width == device_epoch_width(rows) && launch.graph.valid() &&
+                   launch.graph == select_device_epoch_graph(0x1234U, launch.epoch, rows) &&
+                   launch.continuation == continuation,
+               "launch selects the (width, slot) epoch graph", seed);
+        device.run(pair, launch.epoch);
+        host_parity ^= 1U;
+        ++run.epochs;
+        if (continuation) {
+            ++run.continuations;
+            read(false);  // the epoch before the one just enqueued
+        } else if (!lagged || lane.decide(view) != LagBlock::none) {
+            read(true);
+        }
+    }
+    while (lane.unread() != 0U) read(true);
+    expect(host_end == device.committed_end && lane.ring() == device.ring.size() && run.committed == device.ring,
+           "host committed view equals the device state", seed);
+    expect(device.executed == run.epochs, "every launched epoch executed once", seed);
+    return run;
+}
+void lane_epoch_cases() {
+    using namespace strix::exec;
+    using namespace strix::serve;
+    std::uint64_t continuations = 0, cancelled = 0, epochs = 0;
+    for (std::uint32_t seed = 1U; seed <= 240U; ++seed) {
+        const std::uint32_t rows = 1U + seed % 9U;
+        const std::uint32_t budget = 20U + seed % 90U;
+        const bool stops = seed % 3U != 0U;
+        const auto sync = run_lane_epochs(seed, false, rows, budget, stops);
+        const auto lag = run_lane_epochs(seed, true, rows, budget, stops);
+        expect(sync.continuations == 0U && sync.cancelled == 0U, "disabled gate never continues", seed);
+        expect(sync.stopped == lag.stopped, "continuation stops where the synchronous run stops", seed);
+        // An epoch that overruns the budget is impossible (the gate blocks), so the ids agree up to the stop.
+        expect(lag.committed == sync.committed, "continuation commits the synchronous ids", seed);
+        continuations += lag.continuations;
+        cancelled += lag.cancelled;
+        epochs += lag.epochs;
+    }
+    expect(continuations != 0U && cancelled != 0U, "continuation and overrun paths both ran", 0U);
+    // Protocol refusals.
+    {
+        DeviceEpochPair pair{};
+        const DeviceEpochLimits limits{2U, kEpochVocabulary, 4096U};
+        LaneEpochContinuation lane(true);
+        const std::uint32_t ids[2]{3U, 4U};
+        const LaneEpochWindow window{0U, 10U, 2U, 2U, {ids, 2U}};
+        expect(lane.prepare(pair, window, {}, limits, true) != nullptr, "continuation needs an epoch in flight", 0U);
+        bool threw = false;
+        try { (void)lane.launched(pair); } catch (const std::logic_error&) { threw = true; }
+        expect(threw, "launch needs a prepared packet", 0U);
+        expect(lane.prepare(pair, window, {}, limits, false) == nullptr, "synchronous prepare", 0U);
+        (void)lane.launched(pair);
+        expect(!lane.ready(pair), "an epoch without its sequence is not complete", 0U);
+        expect(lane.prepare(pair, window, {}, limits, false) != nullptr, "synchronous epoch behind an unread one", 0U);
+        expect(lane.prepare(pair, window, {}, limits, true) == nullptr, "continuation prepare", 0U);
+        expect(pair.slot[1].header.flags == device_epoch_device_inputs && pair.slot[1].positions[0] == 12U &&
+                   pair.slot[1].input_tokens[1] == kLagPlaceholderId && pair.slot[1].parent_row[1] == 0U,
+               "continuation packet states placeholders at the position bound", 0U);
+        (void)lane.launched(pair);
+        expect(lane.prepare(pair, window, {}, limits, true) != nullptr, "both slots unread: no third epoch", 0U);
+        // A completion of another epoch in the slot is an error, not a result.
+        pair.slot[0].completion.sequence = 7U;
+        expect(lane.consume(pair, true).error != nullptr, "foreign completion is refused", 0U);
+        lane.resync(0U);
+        expect(lane.unread() == 0U && lane.next_epoch() == 2U, "resync keeps the epoch numbering", 0U);
+        expect(lane.prepare(pair, window, {}, limits, false) == nullptr && lane.launched(pair).slot == 0U,
+               "epoch after a resync owns slot epoch & 1", 0U);
+        const LaneEpochWindow far{0U, 4090U, 8U, 8U, {}};
+        LaneEpochContinuation edge(true);
+        expect(edge.prepare(pair, far, {}, limits, false) != nullptr, "window ids must cover the rows", 0U);
+    }
+    std::printf("lane-epoch continuation: epochs=%llu continuations=%llu cancelled=%llu\n",
+                static_cast<unsigned long long>(epochs), static_cast<unsigned long long>(continuations),
+                static_cast<unsigned long long>(cancelled));
+}
+
 }  // namespace
 
 int main() {
+    lane_epoch_cases();
     std::uint64_t total_rounds = 0U, total_aborts = 0U;
     for (unsigned seed = 1U; seed <= 300U; ++seed) {
         Scenario s;

@@ -1722,6 +1722,15 @@ void gdn_row_span_recurrent_norm_kernel(GdnRowSpanRows<Rows> rows, float* state,
 template <unsigned Rows, GdnRecurrentStorage Storage, RecurrentStateType S = RecurrentStateType::f32>
 constexpr auto gdn_row_span_recurrent_norm_segments_kernel =
     &gwin::recurrent_norm_segments_kernel<GdnRowSpanBinder, Rows, Storage, S>;
+// Replay-plan form of the cohort segment launches (gwin::ReplaySegments; STRIX_COHORT_GDN_REPLAY_PLAN).
+using GdnReplaySegments = gwin::ReplaySegments<GdnRowSpanBinder>;
+template <bool ParallelGates>
+constexpr auto gdn_row_span_prepare_replay_kernel = &gwin::prepare_replay_kernel<GdnRowSpanBinder, ParallelGates>;
+template <GdnRecurrentStorage Storage, std::uint32_t Columns, RecurrentStateType S = RecurrentStateType::f32>
+constexpr auto gdn_row_span_recurrent_replay_kernel = &gwin::recurrent_replay_kernel<GdnRowSpanBinder, Storage, Columns, S>;
+template <unsigned Rows, GdnRecurrentStorage Storage, RecurrentStateType S = RecurrentStateType::f32>
+constexpr auto gdn_row_span_recurrent_norm_replay_kernel =
+    &gwin::recurrent_norm_replay_kernel<GdnRowSpanBinder, Rows, Storage, S>;
 // Batched F32 beta/alpha projections: per row the legacy 256-leaf chain and tree.
 __device__ __forceinline__ float gdn_decay_input_weight(const float* w, std::uint64_t i) { return w[i]; }
 __device__ __forceinline__ float gdn_decay_input_weight(const std::uint16_t* w, std::uint64_t i) { return bf16_to_float(w[i]); }
@@ -5843,6 +5852,9 @@ template <class Body> void gdn_cohort_rows_dispatch(std::size_t rows, Body&& bod
 // Part 2 (prepare and recurrence) of every cohort segment in one launch each:
 // legacy 2/4/8 rows, or 1..8 through the separate ANYSEG entry points.
 // tail (gdn::cohort_tail): the recurrence launch is the cohort tail, which also runs every row's gated norm.
+template <bool Replay, class Table>
+static void enqueue_gdn_row_span_segment_table(const Table& all, std::span<const GdnRowSpanCohortSegment> segments,
+    const HipGdnLauncherConfig& config, hipStream_t stream, [[maybe_unused]] bool anyseg, bool tail);
 static void enqueue_gdn_row_span_segments(std::span<const GdnRowSpanCohortSegment> segments, const HipGdnLauncherConfig& config,
     hipStream_t stream, bool anyseg = false, bool tail = false) {
     if (segments.size() > gdn_row_span_cohort_max_segments) throw std::invalid_argument("GDN cohort segments exceed 64 sessions");
@@ -5867,12 +5879,37 @@ static void enqueue_gdn_row_span_segments(std::span<const GdnRowSpanCohortSegmen
         g.conv_state = segment.layer.conv_state; g.matrix = segment.layer.matrix;
         g.saved = gdn_row_span_saved(config.model, segment.layer.retained); g.control = segment.control;
     }
+    // A planned round (any segment with a host snapshot) runs the replay-plan entry points; otherwise the incumbent
+    // segment kernels run with their unchanged table.
+    const bool planned = std::any_of(segments.begin(), segments.end(), [](const auto& s) { return s.replay != nullptr; });
+    if (!planned) {
+        enqueue_gdn_row_span_segment_table<false>(all, segments, config, stream, anyseg, tail);
+        return;
+    }
+    GdnReplaySegments replay{};
+    for (std::size_t s = 0; s < segments.size(); ++s) {
+        const auto control = recur::bind_gdn_segment_control(segments[s].control, segments[s].replay);
+        replay.segment[s].base = all.segment[s];
+        replay.segment[s].base.control = control.mapped;
+        replay.segment[s].replay = control.value;
+    }
+    enqueue_gdn_row_span_segment_table<true>(replay, segments, config, stream, anyseg, tail);
+}
+template <bool Replay, class Table>
+static void enqueue_gdn_row_span_segment_table(const Table& all, std::span<const GdnRowSpanCohortSegment> segments,
+    const HipGdnLauncherConfig& config, hipStream_t stream, [[maybe_unused]] bool anyseg, bool tail) {
+    const auto shape = gdn_row_span_shape(config.model);
     const auto& layer = segments[0].layer;
     const auto count = static_cast<std::uint32_t>(segments.size());
     static const bool parallel_gates = strix::envcfg::flag("STRIX_GDN_ROW_SPAN_PREPARE_GATES", false);
-    const auto prepare = anyseg
-        ? (parallel_gates ? gdn_row_span_prepare_anyseg_kernel<true> : gdn_row_span_prepare_anyseg_kernel<false>)
-        : (parallel_gates ? gdn_row_span_prepare_segments_kernel<true> : gdn_row_span_prepare_segments_kernel<false>);
+    const auto prepare = [&] {
+        if constexpr (Replay)
+            return parallel_gates ? gdn_row_span_prepare_replay_kernel<true> : gdn_row_span_prepare_replay_kernel<false>;
+        else
+            return anyseg
+                ? (parallel_gates ? gdn_row_span_prepare_anyseg_kernel<true> : gdn_row_span_prepare_anyseg_kernel<false>)
+                : (parallel_gates ? gdn_row_span_prepare_segments_kernel<true> : gdn_row_span_prepare_segments_kernel<false>);
+    }();
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, prepare, dim3(shape.key_heads * 2U + shape.value_heads + 1U, count), dim3(kRecurrentThreads), 0, stream, all,
         layer.conv, small_weight_kind(layer.conv_type), layer.dt, small_weight_kind(layer.dt_type), layer.a,
         small_weight_kind(layer.a_type), shape.key_heads, shape.value_heads, shape.head_dim, config.model.gdn_qk_l2_epsilon);
@@ -5881,15 +5918,22 @@ static void enqueue_gdn_row_span_segments(std::span<const GdnRowSpanCohortSegmen
         const auto launch = [&]<unsigned Rows>() {
             with_state_type(config.model.recurrent_state, [&]([[maybe_unused]] auto state_type) {
                 constexpr RecurrentStateType S = decltype(state_type)::value;
-                const auto kernel = config.recurrent_storage == GdnRecurrentStorage::value_key
-                    ? gdn_row_span_recurrent_norm_segments_kernel<Rows, GdnRecurrentStorage::value_key, S>
-                    : gdn_row_span_recurrent_norm_segments_kernel<Rows, GdnRecurrentStorage::key_value, S>;
+                const auto kernel = [&] {
+                    if constexpr (Replay)
+                        return config.recurrent_storage == GdnRecurrentStorage::value_key
+                            ? gdn_row_span_recurrent_norm_replay_kernel<Rows, GdnRecurrentStorage::value_key, S>
+                            : gdn_row_span_recurrent_norm_replay_kernel<Rows, GdnRecurrentStorage::key_value, S>;
+                    else
+                        return config.recurrent_storage == GdnRecurrentStorage::value_key
+                            ? gdn_row_span_recurrent_norm_segments_kernel<Rows, GdnRecurrentStorage::value_key, S>
+                            : gdn_row_span_recurrent_norm_segments_kernel<Rows, GdnRecurrentStorage::key_value, S>;
+                }();
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, dim3(shape.value_heads, count), dim3(512), 0, stream, all,
                     shape.key_heads, layer.norm, small_weight_kind(layer.norm_type), config.model.rms_norm_epsilon);
             });
         };
         // gdn::cohort_tail admits one size for every session (2, 4 or 8 rows).
-        switch (all.segment[0].count) {
+        switch (segments[0].rows.size()) {
         case 2: launch.template operator()<2U>(); break;
         case 4: launch.template operator()<4U>(); break;
         case 8: launch.template operator()<8U>(); break;
@@ -5904,8 +5948,11 @@ static void enqueue_gdn_row_span_segments(std::span<const GdnRowSpanCohortSegmen
         const auto launch = [&]<GdnRecurrentStorage Storage>() {
           with_state_type(config.model.recurrent_state, [&]([[maybe_unused]] auto state_type) {
             constexpr RecurrentStateType S = decltype(state_type)::value;
-            const auto kernel = anyseg ? gdn_row_span_recurrent_anyseg_kernel<Storage, Columns, S>
-                : gdn_row_span_recurrent_segments_kernel<Storage, Columns, S>;
+            const auto kernel = [&] {
+                if constexpr (Replay) return gdn_row_span_recurrent_replay_kernel<Storage, Columns, S>;
+                else return anyseg ? gdn_row_span_recurrent_anyseg_kernel<Storage, Columns, S>
+                    : gdn_row_span_recurrent_segments_kernel<Storage, Columns, S>;
+            }();
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, tiles, dim3(32), 0, stream, all, shape.key_heads, shape.head_dim);
           });
         };
@@ -6034,7 +6081,8 @@ void gdn_row_span_cohort_rows_launch(std::span<const HipGdnRowSpanCohortSegment>
     const auto bound = bind_gdn_row_span_cohort(segments);
     std::array<GdnRowSpanCohortSegment, gdn_row_span_cohort_max_segments> layers{};
     for (std::size_t s = 0; s < bound.count; ++s)
-        layers[s] = {bound.segments[s].layer, {bound.segments[s].rows.data(), bound.segments[s].count}, segments[s].config->control};
+        layers[s] = {bound.segments[s].layer, {bound.segments[s].rows.data(), bound.segments[s].count},
+            segments[s].config->control, segments[s].replay};
     gdn_row_span_cohort_enqueue({layers.data(), bound.count}, segments[0].config->gdn, hip_execution_stream());
 }
 

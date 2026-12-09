@@ -1317,6 +1317,30 @@ void co_forward_switch() {
     check(program.enabled && program.piece_rows == 64U, "switch: the engine's bounds pass through");
 }
 
+// The round plan of the GDN accepted-prefix control: taken once, by value, before the first layer; later changes of the
+// mapped word (the next round's commit) do not reach a planned round; disabled = no plan, the mapped word is read.
+void gdn_round_control_plan() {
+    using strix::GdnRowSpanControl;
+    namespace recur = strix::recur;
+    GdnRowSpanControl mapped{3U, 1U};
+    const auto off = recur::plan_gdn_round_control(false, mapped);
+    check(!off.has_value(), "plan off: no snapshot");
+    const auto none = recur::bind_gdn_segment_control(&mapped, nullptr);
+    check(none.mapped == &mapped, "plan off: segment reads the mapped word");
+    const auto plan = recur::plan_gdn_round_control(true, mapped);
+    check(plan.has_value() && plan->pending_rows == 3U && plan->pending_slot == 1U, "plan on: snapshot equals the mapped word");
+    mapped = recur::commit_gdn_slot_prefix(mapped, 2U);  // the next commit lands after the round
+    check(plan->pending_rows == 3U && plan->pending_slot == 1U, "planned round keeps its control");
+    // Every layer of the round binds the same values as the incumbent per-layer read of the unchanged word.
+    const GdnRowSpanControl before{3U, 1U};
+    for (unsigned layer = 0; layer < 48U; ++layer) {
+        const auto bound = recur::bind_gdn_segment_control(&mapped, &*plan);
+        check(bound.mapped == nullptr && bound.value.pending_rows == before.pending_rows &&
+                  bound.value.pending_slot == before.pending_slot,
+              "plan on: every layer sees the planned control by value");
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--phase-receipt") {
         phase_program_receipt();
@@ -1327,6 +1351,7 @@ int main(int argc, char** argv) {
             for (const bool draft : {true, false})
                 scenario(whole, on, draft, std::string(whole ? "whole" : "decode-row") + (on ? " on" : " off") +
                                                (draft ? " drafts" : " plain"));
+    gdn_round_control_plan();
     lone_request(false);
     lone_request(true);
     tight_forward();

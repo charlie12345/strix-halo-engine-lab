@@ -560,6 +560,54 @@ void recurrent_anyseg_kernel(Segments<B> segments, std::uint32_t key_heads, std:
     }
 #undef STRIX_RECUR_WINDOW_RECURRENT_CASE
 }
+// Replay-plan form (STRIX_COHORT_GDN_REPLAY_PLAN, recur::plan_gdn_round_control): a segment may carry the round's host
+// snapshot of its accepted-prefix control by value (control == nullptr) instead of the mapped word. Separate table and
+// entry points, so the incumbent Segments kernels above keep their kernel arguments and machine code. Every case runs
+// the same single-session Rows specialization as the incumbent forms (same values for the same control word).
+template <class B> struct ReplaySegment {
+    Segment<B> base;
+    typename B::Control replay;
+};
+template <class B> struct ReplaySegments { ReplaySegment<B> segment[B::max_rows]; };
+template <class B> __device__ __forceinline__ typename B::Control replay_control(const ReplaySegment<B>& s) {
+    return s.base.control ? *s.base.control : s.replay;
+}
+template <class B, bool ParallelGates>
+__global__ __launch_bounds__(kWindowThreads)
+void prepare_replay_kernel(ReplaySegments<B> segments, const void* conv_weights, typename B::Load::Kind conv_kind,
+    const void* dt, typename B::Load::Kind dt_kind, const void* a, typename B::Load::Kind a_kind, std::uint32_t key_heads,
+    std::uint32_t value_heads, std::uint32_t head_dim, float epsilon) {
+    static_assert(B::max_rows == 8U);
+    __shared__ float scratch[kWindowThreads];
+    const auto& r = segments.segment[blockIdx.y];
+    const auto& s = r.base;
+    const typename B::Control control = replay_control(r);
+#define STRIX_RECUR_WINDOW_PREPARE_CASE(N) case N: \
+    prepare_rows<B, N, ParallelGates>(rows_prefix<N>(s.rows), s.conv_state, conv_weights, conv_kind, \
+        dt, dt_kind, a, a_kind, s.saved, &control, key_heads, value_heads, head_dim, epsilon, scratch); break
+    switch (s.count) {
+    STRIX_RECUR_WINDOW_PREPARE_CASE(1); STRIX_RECUR_WINDOW_PREPARE_CASE(2); STRIX_RECUR_WINDOW_PREPARE_CASE(3);
+    STRIX_RECUR_WINDOW_PREPARE_CASE(4); STRIX_RECUR_WINDOW_PREPARE_CASE(5); STRIX_RECUR_WINDOW_PREPARE_CASE(6);
+    STRIX_RECUR_WINDOW_PREPARE_CASE(7); STRIX_RECUR_WINDOW_PREPARE_CASE(8);
+    }
+#undef STRIX_RECUR_WINDOW_PREPARE_CASE
+}
+template <class B, GdnRecurrentStorage Storage, std::uint32_t Columns, RecurrentStateType S = RecurrentStateType::f32>
+__global__ __launch_bounds__(32)
+void recurrent_replay_kernel(ReplaySegments<B> segments, std::uint32_t key_heads, std::uint32_t head_dim) {
+    static_assert(B::max_rows == 8U);
+    const auto& r = segments.segment[blockIdx.y];
+    const auto& s = r.base;
+    const typename B::Control control = replay_control(r);
+#define STRIX_RECUR_WINDOW_RECURRENT_CASE(N) case N: \
+    recurrence<B, N, Storage, Columns, false, false, S>(rows_prefix<N>(s.rows), s.matrix, s.saved, &control, key_heads, head_dim); break
+    switch (s.count) {
+    STRIX_RECUR_WINDOW_RECURRENT_CASE(1); STRIX_RECUR_WINDOW_RECURRENT_CASE(2); STRIX_RECUR_WINDOW_RECURRENT_CASE(3);
+    STRIX_RECUR_WINDOW_RECURRENT_CASE(4); STRIX_RECUR_WINDOW_RECURRENT_CASE(5); STRIX_RECUR_WINDOW_RECURRENT_CASE(6);
+    STRIX_RECUR_WINDOW_RECURRENT_CASE(7); STRIX_RECUR_WINDOW_RECURRENT_CASE(8);
+    }
+#undef STRIX_RECUR_WINDOW_RECURRENT_CASE
+}
 // Window tail of one value head (blockIdx.x): sixteen independent 8-column recurrence waves own all 128 value columns
 // of the head and keep the segments recurrence's tile/leaf arithmetic and physical stores; a block barrier then replaces
 // the launch boundary before norm_kernel's 128-leaf gated RMS norm of each row. Lanes >= head_dim feed zeros to the
@@ -603,6 +651,22 @@ void recurrent_norm_segments_kernel(Segments<B> segments, std::uint32_t key_head
             epsilon, none);
     else
         recurrent_norm_rows<B, Rows, Storage, S>(rows_prefix<Rows>(s.rows), s.matrix, s.saved, s.control, key_heads,
+            norm_weights, norm_kind, epsilon, none);
+}
+// Cohort tail of the replay-plan form (see ReplaySegments): the same window tail per Rows.
+template <class B, unsigned Rows, GdnRecurrentStorage Storage, RecurrentStateType S = RecurrentStateType::f32>
+__global__ __launch_bounds__(kTailThreads)
+void recurrent_norm_replay_kernel(ReplaySegments<B> segments, std::uint32_t key_heads, const void* norm_weights,
+    typename B::Load::Kind norm_kind, float epsilon) {
+    const auto& r = segments.segment[blockIdx.y];
+    const auto& s = r.base;
+    const typename B::Control control = replay_control(r);
+    const auto none = [](float, unsigned, std::uint64_t) {};
+    if constexpr (Rows == B::max_rows)
+        recurrent_norm_rows<B, Rows, Storage, S, true>(s.rows, s.matrix, s.saved, &control, key_heads, norm_weights, norm_kind,
+            epsilon, none);
+    else
+        recurrent_norm_rows<B, Rows, Storage, S>(rows_prefix<Rows>(s.rows), s.matrix, s.saved, &control, key_heads,
             norm_weights, norm_kind, epsilon, none);
 }
 // Standalone commit of the pending rows: recurrence tiles, then 32-channel conv groups.

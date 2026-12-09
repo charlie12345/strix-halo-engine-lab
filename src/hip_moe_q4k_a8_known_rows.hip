@@ -398,9 +398,14 @@ __device__ unsigned down_q51_word(const unsigned char* block,unsigned first) {
     return result;
 }
 // Opt-in R16 projection: G-row activation staging, one weight load per expert batch.
-template<unsigned G,bool Q5K,bool A8Down,bool PackedBatches=false>
+// Singleton (packed float batches): a batch of one assignment (moe::routed_window_singleton) stages nothing. Each
+// lane reads its two code words, sums and deltas per block from the row, and the two lane-0 results stay in
+// registers until the SiLU store, so the block has no LDS and no barrier. Operands, pair order and the epilogue
+// expression are the staged form's.
+template<unsigned G,bool Q5K,bool A8Down,bool PackedBatches=false,bool Singleton=false>
 __global__ __launch_bounds__(256) void project_window_split(const unsigned char* gate,const unsigned char* up,DeviceRows view,DeviceCsr csr,
     unsigned rows,unsigned hidden,unsigned outputs) {
+    static_assert(!Singleton||(PackedBatches&&!A8Down),"the singleton form belongs to the single-read float batches");
     // A dead batch block returns before the status scan; it returns in either order (moe::routed_window_block_live).
     if(blockIdx.y>=csr.summary[2])return;
     unsigned failure=csr.summary[0];
@@ -418,6 +423,9 @@ __global__ __launch_bounds__(256) void project_window_split(const unsigned char*
     const unsigned g0=2U*p,g1=g0+1U;
     constexpr unsigned max_blocks=max_hidden/256U;
     static_assert(G==4U || G==8U);
+    bool direct=false;
+    if constexpr(Singleton)direct=moe::routed_window_singleton(count);
+    float direct_acc[2]={};
 #pragma unroll 1
     for(unsigned m=0;m<2U;++m) {
         const unsigned char* w=(m==0U?gate:up)+offset;
@@ -428,6 +436,29 @@ __global__ __launch_bounds__(256) void project_window_split(const unsigned char*
             staged_weights[0][b]=*reinterpret_cast<const uint4*>(packed);
             staged_weights[1][b]=*reinterpret_cast<const uint4*>(packed+(Q5K?48U:16U)+c*16U);
             if constexpr(Q5K)staged_weights[2][b]=*reinterpret_cast<const uint4*>(packed+16U+h*16U);
+        }
+        if constexpr(Singleton) {
+            if(direct) {
+                // One row (count == 1): its codes, sums and deltas straight from the row, the staged loop's pair order.
+                const auto r=csr.rows[begin];
+                const signed char* codes=view.codes[r];const float* deltas=view.deltas[r];const int* sums=view.sums[r];
+                float acc=0.0F;
+#pragma unroll
+                for(unsigned b=0;b<max_blocks;++b)if(b<blocks) {
+                    const int4 a0=*reinterpret_cast<const int4*>(codes+b*256U+p*64U+h*16U);
+                    const int4 a1=*reinterpret_cast<const int4*>(codes+b*256U+p*64U+32U+h*16U);
+                    float pair;
+                    if constexpr(Q5K)pair=paired_q5k(staged_weights[0][b],staged_weights[1][b],staged_weights[2][b],p,a0,a1,
+                        sums[b*8U+g0],sums[b*8U+g1],deltas[b*8U+g0],deltas[b*8U+g1]);
+                    else pair=paired(coefficient(staged_weights[0][b],staged_weights[1][b],p),a0,a1,
+                        sums[b*8U+g0],sums[b*8U+g1],deltas[b*8U+g0],deltas[b*8U+g1]);
+                    acc=acc+pair;
+                }
+                acc=acc+__shfl_xor(acc,2,32);
+                acc=acc+__shfl_xor(acc,4,32);
+                direct_acc[m]=acc;
+                continue;
+            }
         }
         for(unsigned group=0;group<count;group+=G) {
             __syncthreads();
@@ -461,6 +492,17 @@ __global__ __launch_bounds__(256) void project_window_split(const unsigned char*
             if(c==0U)tile[m][group+a][out%32U]=acc[a];
         }
         }
+    }
+    if(direct) {
+        // The staged epilogue of the one (row, slot), from the registers of the lanes that hold the results.
+        if(c==0U) {
+            const auto r=csr.rows[begin],slot=csr.slots[begin];
+            const float g=direct_acc[0],u=direct_acc[1];
+            const float silu=(g/(1.0F+expf(-g)))*u;
+            view.output[r][(slot*2U)*outputs+out]=silu;view.output[r][(slot*2U+1U)*outputs+out]=u;
+            if(nonfinite(g)||nonfinite(u)||nonfinite(silu))atomicOr(view.status[r],projection_nonfinite);
+        }
+        return;
     }
     __syncthreads();
     for(unsigned group=0;group<count;group+=G) {
@@ -1779,6 +1821,8 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
     if(window.single_read && (!moe::routed_window_single_read_supported(count,!a8,wmma) ||
         request.gate_type!=12U || request.up_type!=12U))
         throw std::invalid_argument("single-read window requires narrow Q4_K gate/up and float down");
+    if(window.singleton_direct && !window.single_read)
+        throw std::invalid_argument("the singleton form requires the single-read window");
     if(wmma) hip::arch::require_current_device(hip::arch::LaunchRequirement::Rdna3Layout);
     static const unsigned r16_project_g=[] {
         const char* value=::strix::levers::raw("STRIX_MOE_R16_PROJECT_G");
@@ -1875,6 +1919,9 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
                         project_grid,dim3(256),0,stream,gate,up,view,p.csr,count,request.shape.hidden,request.shape.rows);
                 } else if(step16 && r16_project_g==8U) {
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_window_split<8U,false,false,true>),
+                        project_grid,dim3(256),0,stream,gate,up,view,p.csr,count,request.shape.hidden,request.shape.rows);
+                } else if(window.singleton_direct) {
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_window_split<4U,false,false,true,true>),
                         project_grid,dim3(256),0,stream,gate,up,view,p.csr,count,request.shape.hidden,request.shape.rows);
                 } else {
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_window_split<4U,false,false,true>),

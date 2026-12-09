@@ -2904,10 +2904,14 @@ __device__ __forceinline__ float known_moe_reduce_leaves(float (&leaf)[8]) {
 // projection-stage status into the summary (the incumbent status kernel); the
 // success path stores nothing before its loads, so batch metadata stays
 // scalar and the staged rows are requested ahead of the weights.
-template <unsigned G, unsigned Outs, bool SingleRead = false>
+// Singleton (single-read only): a batch of one assignment (moe::routed_window_singleton) is not staged. Each lane
+// reads its 8 values per chunk of that row's intermediate from the row itself, so the block has no LDS copy and no
+// barrier; the values and every expression after them are the staged form's.
+template <unsigned G, unsigned Outs, bool SingleRead = false, bool Singleton = false>
 __global__ __launch_bounds__(256) void known_moe_q51_union_down_kernel(KnownMoeRowsDevice view, KnownMoeCsrDevice csr,
     std::uint32_t row_count, std::uint32_t groups, const void* weights,
     std::uint32_t intermediate_size, std::uint32_t hidden_size) {
+    static_assert(SingleRead || !Singleton, "the singleton form belongs to the single-read batches");
     const bool publish_failure = blockIdx.x == 0U && blockIdx.y == 0U;
     if constexpr (SingleRead) {
         if (blockIdx.y >= csr.header[2] && !publish_failure) return;
@@ -2963,6 +2967,46 @@ __global__ __launch_bounds__(256) void known_moe_q51_union_down_kernel(KnownMoeR
             }
     };
     if constexpr (SingleRead) load_weights();
+    if constexpr (Singleton) {
+        if (moe::routed_window_singleton(batch.count)) {
+            // One row: no staged copy and no barrier. Per output the lane leaves, the x * coefficient expression, the
+            // chunk order, the +0 seed and the reduction tree are those of the staged loop below. Each output's chain
+            // is independent, so the outputs run one after another (eight live partials instead of 8 * Outs).
+            const float* row = view.intermediates[csr.rows[batch.begin]] +
+                static_cast<std::uint64_t>(csr.slots[batch.begin]) * 2U * intermediate_size;
+            float4 x[chunks][2];
+#pragma unroll
+            for (unsigned k = 0; k < chunks; ++k) if (256U * k + 8U * lane < intermediate_size) {
+                x[k][0] = *reinterpret_cast<const float4*>(row + 256U * k + 8U * lane);
+                x[k][1] = *reinterpret_cast<const float4*>(row + 256U * k + 8U * lane + 4U);
+            }
+            auto* target = view.rawdots[csr.rows[batch.begin]] + static_cast<std::uint64_t>(csr.slots[batch.begin]) * hidden_size + first;
+#pragma unroll
+            for (unsigned o = 0; o < Outs; ++o) {
+                float partial[8] = {};
+#pragma unroll
+                for (unsigned k = 0; k < chunks; ++k) {
+                    if (256U * k + 8U * lane >= intermediate_size) continue;
+                    const float xs[8] = {x[k][0].x, x[k][0].y, x[k][0].z, x[k][0].w, x[k][1].x, x[k][1].y, x[k][1].z, x[k][1].w};
+                    const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(header[o][k].x & 65535U)));
+                    const float m = __half2float(__ushort_as_half(static_cast<unsigned short>(header[o][k].x >> 16U)));
+                    const auto high_bits = (header[o][k].y >> (8U * quarter)) & 255U;
+                    float coefficient[8];
+#pragma unroll
+                    for (unsigned j = 0; j < 8U; ++j) {
+                        const auto byte = ((j < 4U ? packed[o][k].x : packed[o][k].y) >> (8U * (j % 4U))) & 255U;
+                        const auto low = (byte >> shift) & 15U, high = (high_bits >> j) & 1U;
+                        coefficient[j] = d * static_cast<float>(low | (high << 4U)) + m;
+                    }
+#pragma unroll
+                    for (unsigned j = 0; j < 8U; ++j) partial[j] += xs[j] * coefficient[j];
+                }
+                const float sum = known_moe_reduce_leaves(partial);
+                if (lane == 0U) target[o] = sum;
+            }
+            return;
+        }
+    }
 #pragma unroll 1
     for (auto begin = first_group; begin < end; begin += G) {
         const auto count = end - begin;
@@ -3354,6 +3398,10 @@ void known_moe_rows_enqueue(std::span<const ExecutionDispatchContext> rows,
     static const bool single_read = envcfg::flag("STRIX_MOE_WINDOW_SINGLE_READ", true);
     window.single_read = single_read && moe::routed_window_single_read_supported(
         count, !first.a8_down_request, moe_q4k_a8::wmma_window_enabled());
+    // Opt-in (STRIX_MOE_WINDOW_SINGLETON=1) until the device identity and timing receipt: single-read batches of one
+    // assignment read their row directly (no staged copy, no barrier), same bits.
+    static const bool singleton = envcfg::flag("STRIX_MOE_WINDOW_SINGLETON", false);
+    window.singleton_direct = window.single_read && singleton;
 
     moe_q4k_a8::known_rows::enqueue_window(first.request,
         std::span<const moe_q4k_a8::Bindings>(p.quantized_bindings.data(), count), p.workspace, window, stream, active);
@@ -3366,7 +3414,11 @@ void known_moe_rows_enqueue(std::span<const ExecutionDispatchContext> rows,
     // The prologue caps float CSR batches at active, including repeated slots.
     // Keep checking status for every physical row, including padding.
     const auto groups = (active + down_group - 1U) / down_group;
-    if (window.single_read) {
+    if (window.singleton_direct) {
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(known_moe_q51_union_down_kernel<down_group, down_outputs, true, true>),
+            dim3(config.hidden_size / (8U * down_outputs), active * config.top_k), dim3(256), 0, stream,
+            p.narrow(count), p.csr, count, 1U, weights, config.intermediate_size, config.hidden_size);
+    } else if (window.single_read) {
         STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(known_moe_q51_union_down_kernel<down_group, down_outputs, true>),
             dim3(config.hidden_size / (8U * down_outputs), active * config.top_k), dim3(256), 0, stream,
             p.narrow(count), p.csr, count, 1U, weights, config.intermediate_size, config.hidden_size);

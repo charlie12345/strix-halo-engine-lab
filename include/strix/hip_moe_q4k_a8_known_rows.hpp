@@ -86,6 +86,7 @@ struct WindowRows {
     DeviceBytes down_weights{};
     std::array<DeviceBytes, max_cohort_union_rows> down_codes{}, down_deltas{}, down_sums{}, rawdots{};
     bool single_read = false; // Narrow Q4_K gate/up with the float Q5_1 down consumer.
+    bool singleton_direct = false; // single_read only: one-assignment batches read their row directly (same bits).
 };
 // Complete window producer: one prologue launch (rows plus the device CSR
 // build into the workspace: complete stable (row,slot) grouping, so no

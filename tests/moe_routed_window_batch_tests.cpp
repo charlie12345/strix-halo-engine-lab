@@ -107,6 +107,44 @@ bool workspace_identity() {
     return true;
 }
 
+// Singleton batches of the packed CSR: exactly the batches of one assignment, and with the direct form each
+// assignment is still computed once (a singleton block by its direct form, the rest by the staged form).
+bool singletons(std::uint32_t rows, std::uint32_t seed, std::uint64_t& batches, std::uint64_t& single) {
+    constexpr std::uint32_t experts = 256U, top_k = 8U;
+    std::uint32_t state = seed * 2246822519U + rows;
+    const auto next = [&state] { state = state * 1664525U + 1013904223U; return state >> 8U; };
+    std::vector<std::uint32_t> per_expert(experts, 0U);
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        std::vector<bool> used(experts, false);
+        for (std::uint32_t k = 0; k < top_k;) {
+            const auto e = next() % experts;
+            if (used[e]) continue;
+            used[e] = true;
+            ++per_expert[e];
+            ++k;
+        }
+    }
+    const std::uint32_t cap = rows == 16U ? 16U : 8U;
+    std::uint32_t offset = 0;
+    std::vector<std::uint32_t> covered(rows * top_k, 0U);
+    for (std::uint32_t e = 0; e < experts; ++e) {
+        for (std::uint32_t b = 0; b * cap < per_expert[e]; ++b) {
+            const auto count = per_expert[e] - b * cap < cap ? per_expert[e] - b * cap : cap;
+            const auto batch = strix::moe::unpack_routed_window_batch(
+                strix::moe::pack_routed_window_batch({e, offset + b * cap, count}));
+            ++batches;
+            const bool direct = strix::moe::routed_window_singleton(batch.count);
+            if (direct != (count == 1U)) return false;
+            single += direct ? 1U : 0U;
+            // Direct form: the one assignment at batch.begin. Staged form: every assignment of the batch.
+            for (std::uint32_t a = batch.begin; a < batch.begin + (direct ? 1U : batch.count); ++a) ++covered[a];
+        }
+        offset += per_expert[e];
+    }
+    for (const auto c : covered) if (c != 1U) return false;
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -132,4 +170,13 @@ int main() {
         return 1;
     }
     std::cout << "ROUTED_WINDOW_WORKSPACE_IDENTITY PASS window=same cohort=any-owner\n";
+    for (const std::uint32_t rows : {16U, 32U}) {
+        std::uint64_t batches = 0, single = 0;
+        for (std::uint32_t seed = 1; seed <= 64U; ++seed)
+            if (!singletons(rows, seed, batches, single)) {
+                std::cerr << "Routed-window singleton test failed rows=" << rows << " seed=" << seed << '\n';
+                return 1;
+            }
+        std::cout << "ROUTED_WINDOW_SINGLETON PASS rows=" << rows << " singleton_per_mille=" << (1000U * single / batches) << '\n';
+    }
 }

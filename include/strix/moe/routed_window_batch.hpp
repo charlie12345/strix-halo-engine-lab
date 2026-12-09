@@ -41,6 +41,14 @@ struct RoutedWindowBatch {
     return float_down && !wmma && (rows == 16U || rows == 32U);
 }
 
+// A single-read batch of one assignment (an expert routed by one row of the round) needs no staged copy: every
+// thread reads its own operands of that row from the row's storage and keeps its results in registers, so the
+// block has no barrier. The operands, the expressions and their order are the staged form's, so every stored
+// bit is too.
+[[nodiscard]] STRIX_ROUTED_BATCH_HD constexpr bool routed_window_singleton(std::uint32_t batch_count) noexcept {
+    return batch_count == 1U;
+}
+
 // The union workspace of a routed known-rows step and the rows that use it. One window's rows and its workspace
 // carry one execution identity. The rows of a cohort union belong to the windows of several sessions and the
 // workspace belongs to the owner that enqueues it, which need not be the session of row 0: there only the

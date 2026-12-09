@@ -7,6 +7,8 @@
 #include "strix/attn/paged_step_lanes.hpp"
 #include "masks.hpp"
 #include "prepared_bf16_lanes_plan.hpp"
+#include "core/row_transforms.hpp"
+#include "step_epilogue.hpp"
 #include "hip_decode_wmma.hpp"
 #include "prepared_gqa_attention.hpp"
 #include "relative_bias.hpp"
@@ -206,6 +208,33 @@ struct PreparedBf16StepPolicy : Policy {
 inline unsigned prepared_step_max_splits(unsigned bound, unsigned window, unsigned step_splits) {
     return step_splits != 0U ? step_splits : small_row_key_splits(bound - 1U, 1U, window);
 }
+
+// The one-row step with its epilogue (PreparedBf16StepEpilogue): the step policy's binding plus gated, the output
+// gate's product core::row_transforms::Bf16SigmoidProduct of each stored output element (gate_logits laid out as the
+// output), and tickets (nullable), the in-flash split merge (dense::DenseFlashMerge; one zeroed counter per KV head)
+// in place of the combine launch. Both keep the output's bits; gated equals the separate gate launch's row. A
+// separate instantiation: the incumbent step kernels are unchanged.
+template <class Policy>
+struct PreparedBf16StepEpiloguePolicy : Policy {
+    static_assert(!DensePagedPieces<Policy>, "linear BF16 caches only");
+    struct Args : Policy::Args {
+        const std::uint32_t* device_position;
+        const float* gate_logits;
+        float* gated;
+        unsigned* tickets;
+    };
+
+    __device__ static unsigned bind_device_step(Args& args) {
+        args.first_position = *args.device_position;
+        return small_row_key_splits(args.first_position, args.rows, args.window);
+    }
+    __host__ __device__ static unsigned* merge_tickets(const Args& args) { return args.tickets; }
+    __device__ static void output_epilogue(const Args& args, unsigned row, unsigned head, unsigned channel,
+                                           float value) {
+        const auto at = static_cast<std::size_t>(Policy::out(args, row, head) - args.output) + channel;
+        args.gated[at] = core::row_transforms::Bf16SigmoidProduct::of(value, args.gate_logits[at]);
+    }
+};
 
 // Position-indirect binding for bidirectional blocks. Enable Split only
 // for a qualified numerical route. Both kernels derive the same live splits.
@@ -433,7 +462,8 @@ hipError_t append_prepared_bf16(unsigned kv_heads, unsigned window, unsigned rel
                                  const PreparedGqaAttentionRows& rows, const PreparedBf16Cache& cache,
                                  unsigned* failure, hipStream_t stream, std::span<float> workspace,
                                  unsigned splits, const std::uint32_t* device_position = nullptr, bool kv_written = false,
-                                 attn::HipDecodeWmma wmma = {}) {
+                                 attn::HipDecodeWmma wmma = {}, PreparedBf16StepEpilogue* epilogue = nullptr) {
+    if (epilogue) epilogue->gated_written = false;
     const auto attention = bind_prepared_bf16<Policy>(kv_heads, window, relative_extent, rows, cache, failure);
     if (!can_launch_prepared_bf16<Policy>(attention, workspace.size(), splits)) return hipErrorInvalidValue;
 
@@ -459,9 +489,18 @@ hipError_t append_prepared_bf16(unsigned kv_heads, unsigned window, unsigned rel
                 attention, max_splits, device_position, stream, workspace, wmma)) return *wmma_status;
         if (const auto fill_status = try_launch_prepared_sequence_fill<Policy>(
                 attention, device_position, stream, workspace, wmma)) return *fill_status;
-        if (device_position) return launch_prepared_step<Policy>(attention, device_position, bound, window, heads,
-                                                                 stream, workspace, max_splits, wmma);
-        return launch_prepared_bf16<Policy>(attention, stream, workspace, splits);
+        if (!device_position) return launch_prepared_bf16<Policy>(attention, stream, workspace, splits);
+        if constexpr (!DensePagedPieces<Policy>) {
+            if (epilogue && epilogue->admits()) {
+                using Gated = PreparedBf16StepEpiloguePolicy<Policy>;
+                const auto status = launch<Gated, true>({attention, device_position, epilogue->gate_logits,
+                    epilogue->gated, epilogue->tickets}, heads, stream, workspace.data(), max_splits);
+                epilogue->gated_written = status == hipSuccess;
+                return status;
+            }
+        }
+        return launch_prepared_step<Policy>(attention, device_position, bound, window, heads, stream, workspace,
+                                            max_splits, wmma);
     }();
     if (launched != hipSuccess) return launched;
     // Cache stores check K/V. Flash checks Q and output. Unchecked external

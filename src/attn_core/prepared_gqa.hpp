@@ -714,7 +714,7 @@ typename Backend::Status enqueue_prepared_gqa(
 template <class Shape, class Backend, class Matrix, class Attended>
 typename Backend::Status enqueue_prepared_gqa_output(
     const Backend& backend, unsigned rows, const Matrix& output_weight, const Attended* attended,
-    const float* gate_logits, float* gated, float* output, std::size_t output_row_bytes = 0U) {
+    const float* gate_logits, float* gated, float* output, std::size_t output_row_bytes = 0U, bool pregated = false) {
     if (rows == 0 || rows > Shape::kMaxContext || !attended || !gate_logits || !prepared_gqa_aligned(gated) ||
         !detail::projection_aligned(output_weight) || !prepared_gqa_aligned(output) || gated == output)
         return Backend::invalid;
@@ -749,8 +749,11 @@ typename Backend::Status enqueue_prepared_gqa_output(
             return backend.round(output, std::size_t{rows} * Shape::kHiddenWidth);
         }
     }
-    if (auto status = backend.gate(attended, gate_logits, gated, std::size_t{rows} * Shape::kQueryWidth);
-        status != Backend::success) return status;
+    // pregated: `gated` already holds gate(attended, gate_logits) (the attention step's output epilogue).
+    if (!pregated) {
+        if (auto status = backend.gate(attended, gate_logits, gated, std::size_t{rows} * Shape::kQueryWidth);
+            status != Backend::success) return status;
+    }
     if (auto status = backend.linear(gated, Shape::kQueryWidth, rows, projection); status != Backend::success) return status;
     if (rounded) return Backend::success;
     return backend.round(output, std::size_t{rows} * Shape::kHiddenWidth);
@@ -790,11 +793,13 @@ typename Backend::Status enqueue_prepared_gqa_output_gated(
 // would run gate + linear + round (no gated linear, no gate image, no folded store round) and the backend has a
 // linear_tail for this projection, it runs gate + linear_tail: the projection, the separate round's store and the
 // tail in one launch (same output bits). nullopt: not admitted, nothing enqueued (the caller runs the stage above and
-// its own consumers).
+// its own consumers). pregated: `gated` already holds gate(attended, gate_logits) (the attention step's output
+// epilogue, dense::PreparedBf16StepEpilogue), so the gate launch is skipped.
 template <class Shape, class Backend, class Matrix, class Tail>
 std::optional<typename Backend::Status> enqueue_prepared_gqa_output_tail(
     const Backend& backend, unsigned rows, const Matrix& output_weight, const float* attended,
-    const float* gate_logits, float* gated, float* output, std::size_t output_row_bytes, const Tail& tail) {
+    const float* gate_logits, float* gated, float* output, std::size_t output_row_bytes, const Tail& tail,
+    bool pregated = false) {
     if (rows != 1U || !attended || !gate_logits || !prepared_gqa_aligned(gated) ||
         !detail::projection_aligned(output_weight) || !prepared_gqa_aligned(output) || gated == output)
         return std::nullopt;
@@ -817,8 +822,10 @@ std::optional<typename Backend::Status> enqueue_prepared_gqa_output_tail(
                 return std::nullopt;
         }
         if (!backend.linear_tail_admits(gated, Shape::kQueryWidth, rows, call)) return std::nullopt;
-        if (auto status = backend.gate(attended, gate_logits, gated, std::size_t{rows} * Shape::kQueryWidth);
-            status != Backend::success) return status;
+        if (!pregated) {
+            if (auto status = backend.gate(attended, gate_logits, gated, std::size_t{rows} * Shape::kQueryWidth);
+                status != Backend::success) return status;
+        }
         return backend.linear_tail(gated, Shape::kQueryWidth, rows, call, tail);
     }
 }

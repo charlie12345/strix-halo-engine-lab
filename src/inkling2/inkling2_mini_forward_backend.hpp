@@ -207,6 +207,8 @@ public:
         check(hipMemset(tail_readout_counter_.data(), 0, sizeof(unsigned)));
         // The split residual schedule's counter starts at zero; every launch returns it to zero.
         check(hipMemset(residual_split_counter_.data(), 0, sizeof(unsigned)));
+        // The step epilogue's split-merge counters (one per KV head) start at zero; every launch returns them to zero.
+        check(hipMemset(step_merge_tickets_.data(), 0, sizeof(unsigned) * kKvHeads));
 #endif
         try {
             for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
@@ -2469,6 +2471,10 @@ private:
     bool tail_readout_switch_ = env_flag_default_on("STRIX_HIP_TAIL_READOUT");
     mini_gpu::Buffer<unsigned> tail_readout_counter_{1U};
     const core::residual_mix::ReadoutTail<moe_core::r1_tail::ConvResidualTail<kConvTaps>, core::residual_mix::TransitionNormAfter>* attention_readout_tail_{};
+    // attention step epilogue (one-row step): output gate in the attention output store and the split merge in the
+    // flash (attn_core::dense::PreparedBf16StepEpilogue). Default OFF pending its device A/B; STRIX_HIP_STEP_EPILOGUE=1 opts in (the separate gate and combine launches otherwise).
+    bool step_epilogue_switch_ = env_flag_default_off("STRIX_HIP_STEP_EPILOGUE");
+    mini_gpu::Buffer<unsigned> step_merge_tickets_{kKvHeads};
 #endif
     // The bank whose message rows the last batch produced (the controller scratch after one controller row).
     std::array<const float*, 2> batched_bank_{};

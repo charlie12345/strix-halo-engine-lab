@@ -97,7 +97,9 @@ inline hipError_t enqueue_mini_hip_attention(
     LayerVisit visit, const MiniHipAttentionRows& rows, const MiniHipAttentionCache& cache, unsigned* failure,
     hipStream_t stream, std::span<float> workspace = {}, unsigned splits = 1,
     const std::uint32_t* device_position = nullptr, bool kv_written = false, attn::HipDecodeWmma wmma = {},
-    detail::MiniTurboPrefillRows turbo = detail::MiniTurboPrefillRows::by_count) {
+    detail::MiniTurboPrefillRows turbo = detail::MiniTurboPrefillRows::by_count,
+    attn_core::dense::PreparedBf16StepEpilogue* epilogue = nullptr) {
+    if (epilogue) epilogue->gated_written = false;
     if (!valid_mini_hip_attention_rows(visit, rows)) return hipErrorInvalidValue;
     if (detail::mini_hip_turbo_prefill(rows.count, splits, device_position, turbo))
         return attn_core::turbo_prefill::append_turbo_prefill<detail::MiniHipAttentionPrefillPolicy,
@@ -109,14 +111,16 @@ inline hipError_t enqueue_mini_hip_attention(
             device_position);
     return attn_core::dense::append_prepared_bf16<detail::MiniHipAttentionPolicy, ProducersCheckBiasAndSinks>(
         kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, rows, cache, failure, stream, workspace, splits,
-        device_position, kv_written, wmma);
+        device_position, kv_written, wmma, epilogue);
 }
 
 inline hipError_t enqueue_mini_hip_paged_attention(
     LayerVisit visit, const MiniHipAttentionRows& rows, const MiniHipAttentionCache& cache,
     MiniVisitKvCache kv, unsigned* failure, hipStream_t stream, std::span<float> workspace, unsigned splits,
     const std::uint32_t* device_position = nullptr, bool kv_written = false, attn::HipDecodeWmma wmma = {},
-    detail::MiniTurboPrefillRows turbo = detail::MiniTurboPrefillRows::by_count) {
+    detail::MiniTurboPrefillRows turbo = detail::MiniTurboPrefillRows::by_count,
+    attn_core::dense::PreparedBf16StepEpilogue* epilogue = nullptr) {
+    if (epilogue) epilogue->gated_written = false;
     if (!valid_mini_hip_attention_rows(visit, rows)) return hipErrorInvalidValue;
     if (kv.form == kv::Form::bf16 && detail::mini_hip_turbo_prefill(rows.count, splits, device_position, turbo))
         return attn_core::turbo_prefill::append_turbo_prefill<detail::MiniHipAttentionPrefillPolicy, true>(

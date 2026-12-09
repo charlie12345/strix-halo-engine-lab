@@ -149,6 +149,20 @@ template <class P> concept DenseCachedPagedInt8 = requires { requires P::kCacheI
 template <class P> concept DenseRopeKey = requires { P::kRope; };
 template <class P> concept DenseCanonicalDecode = requires { P::kCanonicalDecode; } && P::kCanonicalDecode;
 template <class P> concept DenseFarNear = requires { P::kFarNearPrefill; } && P::kFarNearPrefill;
+// Output epilogue: P::output_epilogue(a, row, head, channel, value) runs after the final FP32 store of an output
+// element (combine_body's merge; after a one-split flash, flash_output_epilogue re-reads the work-group's stored
+// rows once the key loop's registers are dead, so the tuned loop keeps its register budget) with the value, e.g.
+// a per-element consumer of the attention row (the output gate). It must not change the stored output.
+template <class P> concept DenseOutputEpilogue = requires(const typename P::Args& a, float v) {
+    P::output_epilogue(a, 0U, 0U, 0U, v);
+};
+// In-flash split merge: P::merge_tickets(a) (host and device) is either null (the separate combine launch) or one
+// counter per (row block, KV head) work-group column, zero before the launch. The last live split work-group of a
+// column runs combine_body for the column's heads (the same ascending merge, the same bits) and returns its counter to
+// zero; launch() then enqueues no combine.
+template <class P> concept DenseFlashMerge = requires(const typename P::Args& a) {
+    { P::merge_tickets(a) } -> std::convertible_to<unsigned*>;
+};
 
 // Linear BF16 decode with the query heads of one KV head staged together is the measured high-register shape: the
 // compiled single-query members (head_members::SingleQueryAccumulator, from the model descriptors) on one head-dim
@@ -830,19 +844,27 @@ __global__ __launch_bounds__(P::Shape::threads)
         if (blockIdx.z >= splits) return;
     }
     flash_body<P, LongestFirst, FarOnly>(a, ws, splits, seg_tiles, blockIdx.x);
+    if constexpr (DenseFlashMerge<P>) {
+        if (splits > 1U && P::merge_tickets(a)) flash_merge_epilogue<P>(a, ws, splits, blockIdx.x);
+    }
+    if constexpr (DenseOutputEpilogue<P>) {
+        if (splits == 1U || !ws) flash_output_epilogue<P>(a, blockIdx.x);
+    }
 }
 
-// Split-K merge of one (row, head): D / 4 threads x 4 components, splits ascending.
+// Split-K merge of one (row, head): D / 4 threads x 4 components, splits ascending. `lane` is the thread's index in
+// its D / 4 group (threadIdx.x for the combine launch; the in-flash merge runs several heads per work-group).
 template <class P>
-__device__ __forceinline__ void combine_body(const typename P::Args& a, const float* ws, unsigned splits, unsigned row,
-                                             unsigned head, unsigned heads, unsigned nonempty_splits = 0U) {
+__device__ __forceinline__ void combine_lanes_body(const typename P::Args& a, const float* ws, unsigned splits,
+                                                   unsigned row, unsigned head, unsigned heads,
+                                                   unsigned nonempty_splits, unsigned lane) {
     if constexpr (DensePagedPieces<P>) {
         if constexpr (P::kKvStoreCanSkip) {
             if (*P::failure(a) != 0U) return;
         }
     }
     constexpr unsigned D = P::Shape::dim;
-    const unsigned rows = P::rows(a), d = threadIdx.x * 4U;
+    const unsigned rows = P::rows(a), d = lane * 4U;
     const float* st = ws + std::size_t(splits) * rows * heads * D;
     unsigned active_splits = nonempty_splits ? nonempty_splits : splits;
     if constexpr (DenseCanonicalDecode<P>) {
@@ -878,8 +900,57 @@ __device__ __forceinline__ void combine_body(const typename P::Args& a, const fl
         else value = o[i] / l;
         bad |= (__builtin_bit_cast(unsigned, value) & 0x7f800000U) == 0x7f800000U;
         out[i] = value;
+        if constexpr (DenseOutputEpilogue<P>) P::output_epilogue(a, row, head, d + i, value);
     }
     if (bad) atomicOr(P::failure(a), 1U);
+}
+template <class P>
+__device__ __forceinline__ void combine_body(const typename P::Args& a, const float* ws, unsigned splits, unsigned row,
+                                             unsigned head, unsigned heads, unsigned nonempty_splits = 0U) {
+    combine_lanes_body<P>(a, ws, splits, row, head, heads, nonempty_splits, threadIdx.x);
+}
+
+// The in-flash merge (DenseFlashMerge): every live split work-group of a column releases its partials and counts in;
+// the last one acquires the others' partials and merges each of the column's rows and heads with combine_lanes_body
+// (the separate combine's function and order). Called by every thread of the work-group after flash_body.
+// One-split flash with an output epilogue: every thread of the work-group, after flash_body, runs the epilogue of the
+// work-group's stored output rows (rows x Group heads x D) from the stored values.
+template <class P>
+__device__ __forceinline__ void flash_output_epilogue(const typename P::Args& a, unsigned block_x) {
+    using S = typename P::Shape;
+    __threadfence();
+    __syncthreads();
+    constexpr unsigned positions = positions_per_block<P>(), D = S::dim;
+    const unsigned rows = P::rows(a), first_row = block_x * positions;
+    const unsigned block_rows = rows - first_row < positions ? rows - first_row : positions;
+    for (unsigned i = threadIdx.x; i < block_rows * S::group * D; i += S::threads) {
+        const unsigned row = first_row + i / (S::group * D), head = blockIdx.y * S::group + i / D % S::group;
+        P::output_epilogue(a, row, head, i % D, P::out(a, row, head)[i % D]);
+    }
+}
+
+template <class P>
+__device__ __forceinline__ void flash_merge_epilogue(const typename P::Args& a, const float* ws, unsigned splits,
+                                                     unsigned block_x) {
+    using S = typename P::Shape;
+    constexpr unsigned lanes = S::dim / 4U;
+    static_assert(S::threads % lanes == 0U, "whole D / 4 groups per work-group");
+    __shared__ unsigned last;
+    unsigned* counter = P::merge_tickets(a) + std::size_t(block_x) * gridDim.y + blockIdx.y;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0U) last = atomicAdd(counter, 1U) == splits - 1U ? 1U : 0U;
+    __syncthreads();
+    if (last == 0U) return;
+    __threadfence();
+    if (threadIdx.x == 0U) *counter = 0U;
+    constexpr unsigned positions = positions_per_block<P>();
+    const unsigned heads = gridDim.y * S::group, rows = P::rows(a);
+    const unsigned first_row = block_x * positions;
+    const unsigned block_rows = rows - first_row < positions ? rows - first_row : positions;
+    for (unsigned item = threadIdx.x / lanes; item < block_rows * S::group; item += S::threads / lanes)
+        combine_lanes_body<P>(a, ws, splits, first_row + item / S::group, blockIdx.y * S::group + item % S::group,
+                              heads, 0U, threadIdx.x % lanes);
 }
 
 // Split-K merge: one work-group per (row, head).
@@ -937,6 +1008,9 @@ inline std::conditional_t<CheckLaunch, hipError_t, void> launch(
     }
     if constexpr (CheckLaunch) {
         if (const auto status = hipGetLastError(); status != hipSuccess) return status;
+    }
+    if constexpr (DenseFlashMerge<P>) {
+        if (P::merge_tickets(a)) splits = 1U;  // the last split work-group of each column merged in the flash
     }
     if (splits > 1U) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, combine<P>, dim3(rows, heads), dim3(S::dim / 4U), 0, stream, a, ws, splits);

@@ -152,6 +152,13 @@
             tensor_layer, tensor_workspace, sp4_split_k};
         const auto prepare_with = [&](const auto& body) { return body(adapter); };
         auto* operand_failure = failure;
+        // The one-row step's epilogue (STRIX_HIP_STEP_EPILOGUE=1, default off): the output gate as the attention output
+        // store's epilogue and the split merge inside the flash (no gate and no combine launch); the output stage then
+        // skips its gate launch (pregated). Same bits as the separate launches.
+        std::optional<attn_core::dense::PreparedBf16StepEpilogue> step_epilogue;
+        if (step_epilogue_switch_ && single && rows == 1U && device_position && !tensor_layer)
+            step_epilogue = attn_core::dense::PreparedBf16StepEpilogue{prep.gate_logits, gated,
+                                                                       step_merge_tickets_.data()};
         const auto launch_group = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
             const auto cache = cache_of(group);
             if (group.kv_pages)
@@ -173,7 +180,7 @@
                         attention_wmma, turbo_rows);
                 return enqueue_mini_hip_attention<true>(visit, window, cache, failure, stream_,
                     workspace(window_splits), window_splits, device_position, kv_write.written, attention_wmma,
-                    turbo_rows);
+                    turbo_rows, step_epilogue && window.count == 1U ? &*step_epilogue : nullptr);
             };
             // A window changes the key tile limits and, on HIP, the Split-K
             // partition. Use each query's decode geometry in verification.
@@ -616,14 +623,15 @@
             // where enqueue_prepared_gqa_output_tail admits the call; otherwise the incumbent stage below.
             std::optional<hipError_t> tailed;
             // With a readout request admitted, the same launch also runs the next residual readout (ReadoutTail).
+            const bool pregated = step_epilogue && step_epilogue->gated_written;
             if (attention_readout_tail_ && single && rows == 1U && !tensor_layer)
                 tailed = attn_core::enqueue_prepared_gqa_output_tail<MiniPreparedGqaShape>(
                     adapter, rows, weights.projection(MiniAttentionProjection::output), attended, prep.gate_logits,
-                    gated, output.data(), weights.output_row_bytes, *attention_readout_tail_);
+                    gated, output.data(), weights.output_row_bytes, *attention_readout_tail_, pregated);
             else if (attention_tail_ && single && rows == 1U && !tensor_layer)
                 tailed = attn_core::enqueue_prepared_gqa_output_tail<MiniPreparedGqaShape>(
                     adapter, rows, weights.projection(MiniAttentionProjection::output), attended, prep.gate_logits,
-                    gated, output.data(), weights.output_row_bytes, *attention_tail_);
+                    gated, output.data(), weights.output_row_bytes, *attention_tail_, pregated);
             if (tailed) {
                 check(*tailed);
                 attention_tail_ran_ = true;
@@ -696,7 +704,11 @@
 #endif
             check(attn_core::enqueue_prepared_gqa_output<MiniPreparedGqaShape>(
                 adapter, rows, weights.projection(MiniAttentionProjection::output), attended, prep.gate_logits,
-                gated, output.data(), weights.output_row_bytes));
+                gated, output.data(), weights.output_row_bytes
+#if defined(__HIPCC__)
+                , pregated
+#endif
+                ));
             if (auto* moments = calibration_moments(); moments && single) {
                 weight::calib::InputMoments* const target =
                     &mini_calibration_input(*moments, MiniCalibrationInput::output, visit.physical_layer);

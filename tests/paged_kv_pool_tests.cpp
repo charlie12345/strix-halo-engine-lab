@@ -45,7 +45,7 @@ std::uint32_t bits_of(float x) { return __builtin_bit_cast(std::uint32_t, x); }
 // pooled index key. A small shape keeps the data tests fast; the element formulas do not depend on the sizes.
 constexpr pkv::Geometry kQwen4{10U, 2U, 256U, 128U};
 constexpr pkv::Geometry kSmall{3U, 2U, 32U, 8U};
-constexpr std::uint64_t KiB = 1024U, MiB = 1024U * KiB, GiB = 1024U * MiB, MB = 1000U * 1000U;
+constexpr std::uint64_t KiB = 1024U, MiB = 1024U * KiB, GiB = 1024U * MiB;
 
 constexpr auto kExact = pkv::make_layout(LayoutKind::exact_bf16, kQwen4);
 constexpr auto kFast = pkv::make_layout(LayoutKind::fast_f16v, kQwen4);

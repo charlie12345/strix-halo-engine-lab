@@ -116,11 +116,36 @@ __global__ __launch_bounds__(128) void index_score_wmma_kernel(
     using f32x8 = float __attribute__((ext_vector_type(8)));
     __shared__ __align__(32) std::uint16_t query[kHeads][16][136];
     const unsigned tid = threadIdx.x, lane = tid % 32U, wave = tid / 32U;
-    for (unsigned z = tid; z < kHeads * 16U * kDim; z += 128U) {
-        const unsigned h = z / (16U * kDim), r = r0 + z / kDim % 16U, f = z % kDim;
+    // Eight FP32 values -> eight truncated BF16 values, in order (x holds values 0-3, y 4-7).
+    const auto pack = [](uint4 x, uint4 y) {
+        return uint4{(x.x >> 16U) | (x.y & 0xffff0000U), (x.z >> 16U) | (x.w & 0xffff0000U),
+            (y.x >> 16U) | (y.y & 0xffff0000U), (y.z >> 16U) | (y.w & 0xffff0000U)};
+    };
+    // Two lanes per (head, row) half-row segment: one pointer hop, then independent 16-byte loads.
+    constexpr unsigned half = kDim / 2U, words = half / 8U;
+    static_assert(kDim % 16U == 0U && 136U % 8U == 0U);
+    for (unsigned seg = tid; seg < kHeads * 16U * 2U; seg += 128U) {
+        const unsigned h = seg / 32U, r = seg / 2U % 16U, part = seg % 2U;
+        uint4 w[words]{};
         // Dense-prefix rows may have no query projection; do not read it.
-        query[h][r - r0][f] = views.blocks[r] ? static_cast<std::uint16_t>(
-            __float_as_uint(views.index_query[r][h * kDim + f]) >> 16U) : 0U;
+        if (views.blocks[r0 + r]) {
+            const float* src = views.index_query[r0 + r] + h * kDim + part * half;
+            if ((reinterpret_cast<std::uintptr_t>(src) & 15U) == 0U) {
+                const auto* p = reinterpret_cast<const uint4*>(src);
+#pragma unroll
+                for (unsigned j = 0U; j < words; ++j) w[j] = pack(p[2U * j], p[2U * j + 1U]);
+            } else {
+#pragma unroll
+                for (unsigned j = 0U; j < words; ++j) {
+                    const float* s = src + 8U * j;
+                    w[j] = pack(uint4{__float_as_uint(s[0]), __float_as_uint(s[1]), __float_as_uint(s[2]), __float_as_uint(s[3])},
+                        uint4{__float_as_uint(s[4]), __float_as_uint(s[5]), __float_as_uint(s[6]), __float_as_uint(s[7])});
+                }
+            }
+        }
+        auto* dst = reinterpret_cast<uint4*>(&query[h][r][part * half]);
+#pragma unroll
+        for (unsigned j = 0U; j < words; ++j) dst[j] = w[j];
     }
     __syncthreads(); // the only barrier: the staged panel is read-only below
     const auto fragment = [](const std::uint16_t* p) {
@@ -149,10 +174,6 @@ __global__ __launch_bounds__(128) void index_score_wmma_kernel(
                 } else {
                     const auto* p = reinterpret_cast<const uint4*>(static_cast<const float*>(pooled_keys) +
                         static_cast<std::uint64_t>(b) * kDim + k * 16U);
-                    const auto pack = [](uint4 x, uint4 y) {
-                        return uint4{(x.x >> 16U) | (x.y & 0xffff0000U), (x.z >> 16U) | (x.w & 0xffff0000U),
-                            (y.x >> 16U) | (y.y & 0xffff0000U), (y.z >> 16U) | (y.w & 0xffff0000U)};
-                    };
                     lo = pack(p[0], p[1]); hi = pack(p[2], p[3]);
                 }
             }

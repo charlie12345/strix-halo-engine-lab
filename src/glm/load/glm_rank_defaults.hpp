@@ -551,15 +551,26 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
         if (std::string(v) != "0" && std::string(v) != "1") throw std::invalid_argument("STRIX_GLM_MTP_SPEC=0|1");
         requested = std::string(v) == "1";
     }
-    if (r.no_mtp || strix::session::speculation_environment_off(env(strix::session::speculation_environment)))
-        requested = false;
+    // The default decision is the shared one (spec/draft/speculation_default.hpp), as for every engine: --no-mtp and
+    // STRIX_MTP=0 turn it off, an explicit --mtp-spec / STRIX_GLM_MTP_SPEC decides, otherwise the model's drafter
+    // policy row ([drafter.policy.hip] mtp) applies outside the baseline. GLM keeps its precedence of an explicit
+    // request over --baseline (exactness runs pair the R1 reference with MTP), so the baseline reaches the resolver
+    // only when nothing was requested. Eligibility and the layer-45 asset check stay below; they gate explicit
+    // requests too.
+    strix::session::SpeculationRequest speculation_request;
+    speculation_request.cli_opt_out = r.no_mtp;
+    speculation_request.environment = env(strix::session::speculation_environment);
+    speculation_request.baseline = e.baseline && !requested;
+    speculation_request.explicit_speculation = requested.value_or(false);
+    speculation_request.explicit_route = requested.has_value() && !*requested;
+    const auto speculation = strix::session::resolve_speculation_default(
+        {"GLM", true, true, model_data::glm_5_3_flash::drafter::policy::hip::mtp, false}, speculation_request);
+    if (speculation.source == "cli-opt-out" || speculation.source == "env-opt-out") requested = false;
     const bool normal_decode = r.decode && !r.reference_gate && !r.mem_plan && r.idcheck == 0;
     const std::string requested_prefill = r.prefill.value_or(env("STRIX_GLM_PREFILL") ? env("STRIX_GLM_PREFILL") : "auto");
     const bool eligible = !env_is(env, "STRIX_GLM_SMOKE_HEAD", "1") && e.identity.value != "r1b-all" &&
                           r.xch == "comm" && requested_prefill != "wmma" && (r.world == 1 || r.world == 2);
-    e.mtp_spec_candidate = normal_decode &&
-        requested.value_or(!e.baseline && model_data::glm_5_3_flash::drafter::policy::hip::mtp) &&
-        r.mtp.value_or(true) && r.xch == "comm";
+    e.mtp_spec_candidate = normal_decode && speculation.enabled && r.mtp.value_or(true) && r.xch == "comm";
     const bool enabled = e.mtp_spec_candidate && eligible && facts.mtp_complete;
     e.mtp_spec = {enabled ? "1" : "0", requested ? "explicit" : src_b};
     if (r.mtp) e.mtp = {*r.mtp ? "1" : "0", "explicit"};

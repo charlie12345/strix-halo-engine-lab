@@ -207,6 +207,37 @@ void test_glm_product_profiles() {
     }
 }
 
+// The MTP default goes through the shared speculation resolver with GLM's precedence kept: --no-mtp / STRIX_MTP=0
+// win over everything, an explicit request beats --baseline, and the model's policy row is the default.
+void test_glm_speculation_default_table() {
+    rd::ModelFacts facts;
+    facts.mtp_complete = true;
+    const auto resolved = [&facts](std::vector<std::string> args, const Env& env) {
+        args.insert(args.begin(), {"--decode", "64"});
+        return rd::resolve(rd::scan(args), lookup(env), facts);
+    };
+    const Env absent, mtp_off{{"STRIX_MTP", "0"}}, mtp_word_off{{"STRIX_MTP", "off"}},
+        spec_on{{"STRIX_GLM_MTP_SPEC", "1"}}, spec_off{{"STRIX_GLM_MTP_SPEC", "0"}};
+    const auto plain = resolved({}, absent);
+    CHECK(plain.mtp_spec_candidate && plain.mtp_spec.value == "1" && plain.mtp_spec.source == "default");
+    CHECK(!resolved({"--no-mtp"}, absent).mtp_spec_candidate);
+    CHECK(resolved({"--no-mtp"}, absent).mtp_spec.source == "explicit");
+    CHECK(!resolved({}, mtp_off).mtp_spec_candidate);
+    CHECK(!resolved({}, mtp_word_off).mtp_spec_candidate);
+    CHECK(!resolved({"--mtp-spec", "1", "--no-mtp"}, absent).mtp_spec_candidate);
+    CHECK(!resolved({"--mtp-spec", "1"}, mtp_off).mtp_spec_candidate);
+    CHECK(!resolved({"--baseline"}, absent).mtp_spec_candidate);
+    CHECK(resolved({"--baseline", "--mtp-spec", "1"}, absent).mtp_spec_candidate);
+    CHECK(resolved({"--baseline"}, spec_on).mtp_spec_candidate);
+    CHECK(!resolved({"--mtp-spec", "0"}, absent).mtp_spec_candidate);
+    CHECK(!resolved({}, spec_off).mtp_spec_candidate);
+    CHECK(resolved({"--mtp-spec", "0"}, absent).mtp_spec.source == "explicit");
+    // The layer-45 asset check still gates an explicit request.
+    facts.mtp_complete = false;
+    const auto missing = resolved({"--mtp-spec", "1"}, absent);
+    CHECK(missing.mtp_spec_candidate && missing.mtp_spec.value == "0" && missing.mtp.value == "0");
+}
+
 void test_glm_idcheck_turbo_fallback() {
     const auto request = rd::scan({"--world", "2", "--profile", "turbo", "--idcheck", "8"});
     const Env absent;
@@ -619,6 +650,7 @@ int main() {
     test_glm_product_profiles();
     test_glm_inherited_wmma();
     test_glm_idcheck_turbo_fallback();
+    test_glm_speculation_default_table();
     test_glm_turbo_pair_and_scope();
     test_glm_exact_index_score_routes();
     test_partial_receipt();

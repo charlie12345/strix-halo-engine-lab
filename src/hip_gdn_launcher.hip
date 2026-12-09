@@ -37,6 +37,7 @@ static_assert(strix::gdn_row_span_cohort_max_segments >= strix::kCohortOperatorM
 #include "ops/recur/gated_delta_chunk_plan.hpp"
 #include "ops/recur/gated_delta_rows.hpp"
 #include "ops/recur/gated_delta_step.hpp"
+#include "ops/recur/gated_delta_input16_rows.hpp"
 #include "ops/recur/gated_delta_window.hpp"
 #include "hip_gdn_identity.hpp"
 #include "strix/qpersist.hpp"
@@ -1042,18 +1043,9 @@ struct GdnInputTiled16Site {
             float_to_bf16(value.x), float_to_bf16(value.y), float_to_bf16(value.z), float_to_bf16(value.w));
     }
 };
-// GdnInputTiled16Site's rows (q | k | v, then z at conv_width; conv_width + value_width per row) for the rows
-// first + blockIdx.y that a tiled prefix left to the ladder's launches. Those launches stored round_bf16 values as FP32
-// (gdn_prefill::store_activation), so float_to_bf16 gives the BF16 bits the FP32-row kernels would read.
-__global__ __launch_bounds__(256) void gdn_input16_tail_kernel(const float* qkv, const float* z, std::uint64_t stride,
-    std::uint32_t conv_width, std::uint32_t value_width, std::uint16_t* x16, std::uint32_t first) {
-    const std::uint64_t r = std::uint64_t{first} + blockIdx.y;
-    const std::uint32_t outputs = conv_width + value_width;
-    const std::uint32_t c = blockIdx.x * 256U + threadIdx.x;
-    if (c >= outputs) return;
-    const float value = c < conv_width ? qkv[r * stride + c] : z[r * stride + (c - conv_width)];
-    x16[r * outputs + c] = float_to_bf16(value);
-}
+// GdnInputTiled16Site's rows for the rows a tiled prefix left to the ladder's launches: the shared body
+// (src/ops/recur/gated_delta_input16_rows.hpp).
+constexpr auto gdn_input16_tail_kernel = &ops::recur::prefill::input16_tail_kernel<256U>;
 // STRIX_QPF2K_GDN_TILED_PREFIX=0 restores the incumbent routing of calls off the 32-row grid (every row in its ladder
 // launch). Exact either way: the tiled prefix takes only rows of full FP16 launches, which it computes bit for bit.
 inline bool tiled_prefix_enabled() {

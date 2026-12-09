@@ -2265,11 +2265,12 @@ struct InjectNormRows {
     void* combined[kWindowRows];      // combine: output row
 };
 constexpr std::uint32_t kInjectNormHidden = kHcHidden, kInjectNormStreams = kHcStreams;
-// Without the combine, block (stream, row) does one stream (the normalisation kernel's grid).
-template <typename Storage, bool Combine>
+// Without the combine, block (stream, row) does one stream (the normalisation kernel's grid). Hidden: the HC
+// geometry's width (the window folds use the fixed kInjectNormHidden image; the one-row pair any Fast geometry).
+template <typename Storage, bool Combine, std::uint32_t Hidden = kInjectNormHidden>
 __global__ __launch_bounds__(kThreads * kInjectNormStreams) void rows_inject_hyper_norm_kernel(HyperRows rows, InjectNormRows in,
     const void* norm, std::uint32_t norm_type, std::uint32_t hidden_size, float epsilon) {
-    constexpr std::uint32_t hidden = kInjectNormHidden;
+    constexpr std::uint32_t hidden = Hidden;
     const auto row = Combine ? blockIdx.x : blockIdx.y, stream = Combine ? threadIdx.x / kThreads : blockIdx.x;
     const auto lane = threadIdx.x % kThreads, slot = Combine ? stream : 0U;
     auto* streams = static_cast<Storage*>(const_cast<void*>(rows.input[row]));
@@ -6325,8 +6326,8 @@ bool launch_inject_hyper_mix_c1(const ExecutionDispatchContext& inject_context, 
     if (!config.parallel || config.splitk_deferred_norm || !prepared.temporary ||
         hip_stream_storage(config.activation, config.stream_activation) != config.activation ||
         elementwise.activation != config.activation || elementwise.hidden_size != config.hidden_size ||
-        elementwise.hc_count != config.hc_count || config.hidden_size != kInjectNormHidden ||
-        config.hc_count != kInjectNormStreams || inject.output != reinterpret_cast<const void*>(prepared.input.address))
+        elementwise.hc_count != config.hc_count || config.hc_count != kInjectNormStreams ||
+        !::strix::core::hc::with_geometry(HcFastGeometries{}, config.hidden_size, config.hc_count, config.lowrank, []<class>() {}) || inject.output != reinterpret_cast<const void*>(prepared.input.address))
         return folded_decline("one-row pair: route, shape or streams differ");
     const std::uint64_t value = config.activation == HipActivationStorage::bf16 ? 2U : 4U;
     const std::uint64_t width = static_cast<std::uint64_t>(config.hidden_size) * config.hc_count;
@@ -6355,9 +6356,12 @@ bool launch_inject_hyper_mix_c1(const ExecutionDispatchContext& inject_context, 
     in.hidden[0] = inject.hidden;
     in.gates[0] = inject.weights;
     const auto launch = [&]<typename Storage>() {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_inject_hyper_norm_kernel<Storage, false>), dim3(kInjectNormStreams, 1U),
-            dim3(kThreads), 0, hip_execution_stream(), rows, in, reinterpret_cast<const void*>(prepared.norm_runtime->address),
-            prepared.norm_manifest->ggml_type, config.hidden_size, config.rms_epsilon);
+        ::strix::core::hc::with_geometry(HcFastGeometries{}, config.hidden_size, config.hc_count, config.lowrank, [&]<class G>() {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_inject_hyper_norm_kernel<Storage, false, G::hidden>),
+                dim3(kInjectNormStreams, 1U), dim3(kThreads), 0, hip_execution_stream(), rows, in,
+                reinterpret_cast<const void*>(prepared.norm_runtime->address), prepared.norm_manifest->ggml_type,
+                config.hidden_size, config.rms_epsilon);
+        });
         check_hip(hipGetLastError(), "one-row inject + HC normalisation launch");
         launch_typed<Storage, Storage>(mix_context, config, prepared.input, prepared.output,
             prepared.injection_output ? &*prepared.injection_output : nullptr,

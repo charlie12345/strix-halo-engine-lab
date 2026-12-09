@@ -1,17 +1,21 @@
 // Device parity fixture of rot-lut4-g32-v1 and rot-lut6-g32-v1 (core/lowprec_hip/rot_lut4_g32_kernels.hpp), no model:
 //   byte select    the device instruction == the contract's selector rule for every selector 0 .. 15 (the 16-entry
-//                  codebook decode stands on selectors 8 .. 15);
+//                  codebook decode stands on selectors 8 .. 15), on sources that tell every selector from every other;
 //   input pack     device A8 codes / scales and FP16 rows == the host reference, bit for bit;
 //   integer        rows_valu (M = 1 .. 4) == tile_iu8 (M = 5 .. 64) == the host reference, bit for bit, for every
 //                  input row against every output of >= 1000 random tiles per width, both bit widths;
 //   FP16           tile_f16 with 1, 2, 4 and 8 waves == the one-wave reference kernel below, bit for bit, and that
 //                  result within a bound of the double reference of the same FP16 operands.
+// On a device without the RDNA3-layout tensor instructions the tensor schedules are not launched: the fixture checks
+// that their launchers refuse with hipErrorNotSupported, prints a SKIP line, and compares the lane schedule and the
+// input packs with the host reference.
 #include "core/iu4r.hpp"
 #include "core/lowprec_hip/rot_lut4_g32_kernels.hpp"
 
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <random>
 #include <vector>
 
@@ -48,11 +52,58 @@ struct Mirror {
 bool same_bits(float a, float b) { return std::memcmp(&a, &b, sizeof(float)) == 0; }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Byte-select probe: 4 source pairs x 32 selector words. Lanes 0 .. 15 use one selector in all four bytes, lanes
+// Byte-select probe: 10 source pairs x 32 selector words. Lanes 0 .. 15 use one selector in all four bytes, lanes
 // 16 .. 31 four different ones.
+//
+// Sources. Source s < 8 has byte s negative and the other seven positive; source 8 has every byte negative and
+// source 9 none. The eight bytes of a source are all different and none is 0x00 or 0xff. So selectors 0 .. 7 return
+// eight different bytes of every source; a sign-fill selector returns 0xff on exactly the one-hot source of the byte
+// it extends (and on source 8), which is a different source for each of the eight bytes, so a device that extended
+// any byte other than the contract's is seen; selector 12 is 0x00 and 13 .. 15 are 0xff on every source, which no
+// source byte and no sign fill is (a fill is 0x00 on source 9 and 0xff on source 8).
+constexpr unsigned kProbeSources = 10U;
+constexpr std::uint64_t probe_source(unsigned source) {
+    std::uint64_t value = 0;
+    for (unsigned byte = 0; byte < 8U; ++byte) {
+        const bool negative = source == 8U || source == byte;
+        value |= std::uint64_t{(16U * byte + 1U + source) | (negative ? 0x80U : 0U)} << (8U * byte);
+    }
+    return value;
+}
+constexpr std::uint32_t probe_hi(unsigned source) { return static_cast<std::uint32_t>(probe_source(source) >> 32U); }
+constexpr std::uint32_t probe_lo(unsigned source) { return static_cast<std::uint32_t>(probe_source(source)); }
+// Sources (bit s) in which source byte `byte` is negative.
+constexpr unsigned probe_sign_column(unsigned byte) {
+    unsigned column = 0;
+    for (unsigned source = 0; source < kProbeSources; ++source)
+        column |= static_cast<unsigned>((probe_source(source) >> (8U * byte + 7U)) & 1U) << source;
+    return column;
+}
+constexpr bool probe_sign_columns_differ() {
+    for (unsigned a = 0; a < 8U; ++a)
+        for (unsigned b = 0; b < a; ++b)
+            if (probe_sign_column(a) == probe_sign_column(b)) return false;
+    return true;
+}
+// Under the contract rule every two selectors of 0 .. 13 answer differently on at least one source (13, 14 and 15 are
+// the same constant by the rule and cannot differ).
+constexpr bool probe_separates_selectors() {
+    for (unsigned a = 0; a < 14U; ++a)
+        for (unsigned b = 0; b < a; ++b) {
+            bool differ = false;
+            for (unsigned source = 0; source < kProbeSources; ++source)
+                differ = differ || ((rl::byte_select_model(probe_hi(source), probe_lo(source), a) ^
+                                     rl::byte_select_model(probe_hi(source), probe_lo(source), b)) & 255U) != 0U;
+            if (!differ) return false;
+        }
+    return true;
+}
+static_assert(probe_sign_columns_differ(), "the sign columns of the eight source bytes are pairwise different");
+static_assert(probe_separates_selectors(), "the probe sources tell every selector from every other");
+
 struct ProbeArgs {
-    std::uint32_t hi[4], lo[4];
-    std::uint32_t* out;  // 4 x 32
+    std::uint32_t hi[kProbeSources], lo[kProbeSources];
+    std::uint32_t* out;  // kProbeSources x 32
 };
 constexpr std::uint32_t probe_selector(unsigned lane) {
     const unsigned s = lane % 16U;
@@ -62,15 +113,18 @@ __global__ __launch_bounds__(32) void probe_byte_select(ProbeArgs p) {
     p.out[blockIdx.x * 32U + threadIdx.x] = rl::byte_select(p.hi[blockIdx.x], p.lo[blockIdx.x], probe_selector(threadIdx.x));
 }
 bool probe() {
-    // Bytes 1, 3, 5, 7 negative in every one of the patterns 0101, 1010, 0000 and 1111 (byte 1 first).
-    ProbeArgs p{{0x8877e655U, 0x0877e655U, 0x0877665fU, 0x88f7e6d5U}, {0x44b3a211U, 0xc4b32211U, 0x44b32211U, 0xc4b3a291U}, nullptr};
-    Mirror<std::uint32_t> out(128U);
+    ProbeArgs p{};
+    for (unsigned source = 0; source < kProbeSources; ++source) {
+        p.hi[source] = probe_hi(source);
+        p.lo[source] = probe_lo(source);
+    }
+    Mirror<std::uint32_t> out(kProbeSources * 32U);
     if (!out.up()) return false;
     p.out = out.device;
-    STRIX_HIP_LAUNCH_GGL(Wave32, probe_byte_select, dim3(4U), dim3(32U), 0U, nullptr, p);
+    STRIX_HIP_LAUNCH_GGL(Wave32, probe_byte_select, dim3(kProbeSources), dim3(32U), 0U, nullptr, p);
     if (!ok(hipGetLastError(), "probe_byte_select") || !ok(hipDeviceSynchronize(), "sync") || !out.down()) return false;
     bool all = true;
-    for (unsigned source = 0; source < 4U; ++source)
+    for (unsigned source = 0; source < kProbeSources; ++source)
         for (unsigned lane = 0; lane < 32U; ++lane) {
             const std::uint32_t expected = rl::byte_select_model(p.hi[source], p.lo[source], probe_selector(lane));
             if (out.host[source * 32U + lane] == expected) continue;
@@ -78,7 +132,9 @@ bool probe() {
                         p.lo[source], probe_selector(lane), out.host[source * 32U + lane], expected);
             all = false;
         }
-    std::printf("%s byte select == contract rule for selectors 0..15 (4 sources x 32 selector words)\n", all ? "PASS" : "FAIL");
+    std::printf("%s byte select == contract rule for selectors 0..15 (%u sources x 32 selector words: one-hot signs, all "
+                "negative, all positive)\n",
+                all ? "PASS" : "FAIL", kProbeSources);
     return all;
 }
 
@@ -114,8 +170,9 @@ __global__ __launch_bounds__(32) void reference_tile_f16(kr::F16Args p) {
     }
 }
 
+// tensor = the device runs tile_iu8 and tile_f16 (kr::tensor_schedules_available()).
 template <unsigned Bits>
-bool run(unsigned width, unsigned outputs, const rl::Header<Bits>& header, std::mt19937& rng) {
+bool run(unsigned width, unsigned outputs, const rl::Header<Bits>& header, std::mt19937& rng, bool tensor) {
     constexpr unsigned kInputs = 128U, kIntegerInputs = kr::kMaxRowsInteger;
     const unsigned blocks = width / rl::kTile;
     // Random tiles: every code and tier pattern is admissible, so the bytes are drawn directly.
@@ -168,29 +225,41 @@ bool run(unsigned width, unsigned outputs, const rl::Header<Bits>& header, std::
     // Tensor schedule at M = 64 against the level-table reference, and at ragged row counts.
     kr::IntegerArgs<Bits> integer{tiles.device, row_scale.device, rl::device_table(header), codes.device, scales.device,
                                   out_tile.device, outputs, kIntegerInputs, width};
-    if (!ok(kr::launch_integer(integer, nullptr), "tile_iu8 M=64") || !ok(hipDeviceSynchronize(), "sync") || !out_tile.down())
-        return false;
-    bool host_equal = true;
-    for (std::size_t m0 = 0; host_equal && m0 < kIntegerInputs; m0 += 16U)
-        for (std::size_t n0 = 0; host_equal && n0 < outputs; n0 += 16U) {
-            float reference[256];
-            rl::reference_tile16(image, n0, reference_pack, m0, reference);
-            for (std::size_t m = m0; host_equal && m < m0 + 16U; ++m)
-                for (std::size_t n = n0; host_equal && n < std::min<std::size_t>(outputs, n0 + 16U); ++n)
-                    host_equal = same_bits(out_tile.host[m * outputs + n], reference[(m - m0) * 16U + (n - n0)]);
+    bool host_equal = true, ragged = true;
+    if (tensor) {
+        if (!ok(kr::launch_integer(integer, nullptr), "tile_iu8 M=64") || !ok(hipDeviceSynchronize(), "sync") || !out_tile.down())
+            return false;
+        for (std::size_t m0 = 0; host_equal && m0 < kIntegerInputs; m0 += 16U)
+            for (std::size_t n0 = 0; host_equal && n0 < outputs; n0 += 16U) {
+                float reference[256];
+                rl::reference_tile16(image, n0, reference_pack, m0, reference);
+                for (std::size_t m = m0; host_equal && m < m0 + 16U; ++m)
+                    for (std::size_t n = n0; host_equal && n < std::min<std::size_t>(outputs, n0 + 16U); ++n)
+                        host_equal = same_bits(out_tile.host[m * outputs + n], reference[(m - m0) * 16U + (n - n0)]);
+            }
+        if (!host_equal) std::printf("FAIL tile_iu8 M=64 differs from the host reference (lut%u K=%u)\n", Bits, width);
+        for (const unsigned inputs : {5U, 17U, 33U}) {
+            auto p = integer;
+            p.inputs = inputs;
+            p.out = out_rows.device;
+            if (!ok(kr::launch_integer(p, nullptr), "tile_iu8 ragged") || !ok(hipDeviceSynchronize(), "sync") || !out_rows.down())
+                return false;
+            ragged = ragged && std::memcmp(out_rows.host.data(), out_tile.host.data(), std::size_t{inputs} * outputs * sizeof(float)) == 0;
         }
-    if (!host_equal) std::printf("FAIL tile_iu8 M=64 differs from the host reference (lut%u K=%u)\n", Bits, width);
-    bool ragged = true;
-    for (const unsigned inputs : {5U, 17U, 33U}) {
-        auto p = integer;
-        p.inputs = inputs;
-        p.out = out_rows.device;
-        if (!ok(kr::launch_integer(p, nullptr), "tile_iu8 ragged") || !ok(hipDeviceSynchronize(), "sync") || !out_rows.down()) return false;
-        ragged = ragged && std::memcmp(out_rows.host.data(), out_tile.host.data(), std::size_t{inputs} * outputs * sizeof(float)) == 0;
+        if (!ragged) std::printf("FAIL tile_iu8 depends on the row count (lut%u K=%u)\n", Bits, width);
+    } else {
+        // No tensor schedule on this device: both tensor launchers must refuse with an error code and launch nothing,
+        // and the lane schedule below is compared with the host statement of the same identity instead.
+        const kr::F16Args refused{tiles.device, row_scale.device, lut16.device, input16.device, out_f16.device, outputs, kInputs, width};
+        host_equal = kr::launch_integer(integer, nullptr) == hipErrorNotSupported &&
+                     kr::launch_tile_f16<Bits>(refused, nullptr) == hipErrorNotSupported;
+        if (!host_equal) std::printf("FAIL the tensor launchers do not refuse with hipErrorNotSupported (lut%u K=%u)\n", Bits, width);
+        for (std::size_t m = 0; m < kIntegerInputs; ++m)
+            for (std::size_t n = 0; n < outputs; ++n) out_tile.host[m * outputs + n] = rl::reference_dot_lanes(image, n, reference_pack, m);
     }
-    if (!ragged) std::printf("FAIL tile_iu8 depends on the row count (lut%u K=%u)\n", Bits, width);
 
-    // Lane schedule: M = 1 for every input row, then M = 2, 3, 4 on consecutive rows; each against the tensor result.
+    // Lane schedule: M = 1 for every input row, then M = 2, 3, 4 on consecutive rows; each against the tensor result
+    // (the host reference where the device has no tensor schedule).
     bool lanes = true;
     for (unsigned rows = 1U; rows <= kr::kMaxRowsValu; ++rows)
         for (unsigned first = 0; first + rows <= kIntegerInputs; first += rows) {
@@ -204,10 +273,17 @@ bool run(unsigned width, unsigned outputs, const rl::Header<Bits>& header, std::
                 if (!ok(hipDeviceSynchronize(), "sync") || !out_rows.down()) return false;
                 const std::size_t count = std::size_t{first + rows} * outputs;
                 const bool equal = std::memcmp(out_rows.host.data(), out_tile.host.data(), count * sizeof(float)) == 0;
-                if (!equal) std::printf("FAIL rows_valu<%u> != tile_iu8 (lut%u K=%u)\n", rows, Bits, width);
+                if (!equal) std::printf("FAIL rows_valu<%u> != %s (lut%u K=%u)\n", rows, tensor ? "tile_iu8" : "host reference", Bits, width);
                 lanes = lanes && equal;
             }
         }
+    if (!tensor) {
+        const bool all = pack && pack16 && host_equal && lanes;
+        std::printf("%s rot-lut%u-g32 K=%u outputs=%u tiles=%u inputs=%u: pack=bitwise M1..4==host bitwise, tensor launchers "
+                    "refused; tile_iu8 and tile_f16 not run\n",
+                    all ? "PASS" : "FAIL", Bits, width, outputs, outputs * blocks, kInputs);
+        return all;
+    }
 
     // FP16 evaluation: the one-wave reference kernel against the double reference of the same operands ...
     const kr::F16Args f16_args{tiles.device, row_scale.device, lut16.device, input16.device, out_f16.device, outputs, kInputs, width};
@@ -261,20 +337,35 @@ bool run(unsigned width, unsigned outputs, const rl::Header<Bits>& header, std::
 }  // namespace
 
 int main() {
-    std::mt19937 rng(20261209U);
-    rl::Lut4Header fitted;
-    fitted.table = {6, 19, 32, 46, 60, 77, 98, 127};
-    rl::Lut6Header six, dense;
-    for (unsigned i = 0; i < 32U; ++i) {
-        six.table[i] = static_cast<std::int8_t>(3 + 4 * static_cast<int>(i));     // 3 .. 127
-        dense.table[i] = static_cast<std::int8_t>(96 + static_cast<int>(i));      // 96 .. 127
+    // Nothing here may leave main as an exception: a refused launch or a failed device call is a FAIL line and exit 1.
+    try {
+        std::mt19937 rng(20261209U);
+        rl::Lut4Header fitted;
+        fitted.table = {6, 19, 32, 46, 60, 77, 98, 127};
+        rl::Lut6Header six, dense;
+        for (unsigned i = 0; i < 32U; ++i) {
+            six.table[i] = static_cast<std::int8_t>(3 + 4 * static_cast<int>(i));     // 3 .. 127
+            dense.table[i] = static_cast<std::int8_t>(96 + static_cast<int>(i));      // 96 .. 127
+        }
+        const bool tensor = kr::tensor_schedules_available();
+        if (!tensor) {
+            const auto reason = kr::tensor_schedules_refusal();
+            std::printf("SKIP tile_iu8 and tile_f16 on this device (%.*s): byte select, input packs and rows_valu against the host "
+                        "reference only\n",
+                        static_cast<int>(reason.size()), reason.data());
+        }
+        bool all = probe();
+        all = run<4>(2048U, 125U, rl::Lut4Header{rl::kVersion, 0, rl::kDefaultLut4Table}, rng, tensor) && all;  // 1000 tiles
+        all = run<4>(512U, 501U, fitted, rng, tensor) && all;                                                 // 1002 tiles
+        all = run<4>(256U, 19U, fitted, rng, tensor) && all;                                                  // one tile per row, ragged N
+        all = run<6>(2048U, 125U, six, rng, tensor) && all;
+        all = run<6>(512U, 501U, dense, rng, tensor) && all;
+        all = run<6>(256U, 19U, six, rng, tensor) && all;
+        return all ? 0 : 1;
+    } catch (const std::exception& e) {
+        std::printf("FAIL exception: %s\n", e.what());
+    } catch (...) {
+        std::printf("FAIL unknown exception\n");
     }
-    bool all = probe();
-    all = run<4>(2048U, 125U, rl::Lut4Header{rl::kVersion, 0, rl::kDefaultLut4Table}, rng) && all;  // 1000 tiles
-    all = run<4>(512U, 501U, fitted, rng) && all;                                                 // 1002 tiles
-    all = run<4>(256U, 19U, fitted, rng) && all;                                                  // one tile per row, ragged N
-    all = run<6>(2048U, 125U, six, rng) && all;
-    all = run<6>(512U, 501U, dense, rng) && all;
-    all = run<6>(256U, 19U, six, rng) && all;
-    return all ? 0 : 1;
+    return 1;
 }

@@ -41,8 +41,13 @@ constexpr auto kBig = calib::plan_bank_window(256U, 2048U, kGiB);
 static_assert(calib::packed_moment_bytes(2048U) == 16785408ULL, "K(K+1)/2 doubles");
 static_assert(calib::whole_bank_bytes(256U, 2048U) == 257ULL * 33554432ULL, "the previous layout: 257 full matrices");
 static_assert(calib::whole_bank_bytes(256U, 2048U) > 8ULL * kGiB, "previous layout > 8 GiB");
-static_assert(kBig.window == 60U && kBig.passes == 5U, "60 experts per pass, 5 passes");
-static_assert(kBig.peak_bytes == 1057480704ULL && kBig.peak_bytes <= kGiB, "peak within the budget");
+// The inverse factor of the consumer is reserved: three more K x K doubles and a few rows (one thread).
+static_assert(calib::inverse_factor_bytes(2048U) == (3ULL * 2048U * 2048U + 2ULL * 2048U) * 8U, "3 K^2 + 2 K doubles");
+static_assert(calib::inverse_factor_bytes(2048U, 8U) == calib::inverse_factor_bytes(2048U) + 7ULL * 2048U * 8U, "one row per thread");
+static_assert(calib::bank_fixed_bytes(2048U) == 151052288ULL, "pool + shrunk matrix + row + inverse factor");
+static_assert(kBig.window == 54U && kBig.passes == 5U, "54 experts per pass, 5 passes");
+static_assert(kBig.peak_bytes == 1057464320ULL && kBig.peak_bytes <= kGiB, "peak within the budget");
+static_assert(calib::plan_bank_window(256U, 2048U, kGiB, 16U).window == 54U, "16 factor threads still fit 54");
 static_assert(calib::plan_bank_window(256U, 2048U, calib::min_bank_budget(2048U) - 1U).window == 0U, "one byte short");
 static_assert(calib::plan_bank_window(256U, 2048U, calib::min_bank_budget(2048U)).window == 1U, "exact fit: one expert");
 static_assert(calib::plan_bank_window(4U, 256U, 1ULL << 40).window == 4U && calib::plan_bank_window(4U, 256U, 1ULL << 40).passes == 1U,
@@ -119,6 +124,30 @@ void windows_and_streaming() {
     check(next == experts && ascending, "consume called once per expert in ascending order");
     check(identical, "streamed shrunk moments are bit-identical to the all-at-once object, window 2");
     check(stats.passes == 4U && stats.window == 2U && stats.peak_bytes == plan.peak_bytes && replays == 4U, "stats and replay count");
+    check(stats.replay_rows == s.rows + s.routes.size() && stats.replay_checksum != 0U, "every pass pushed the whole stream");
+
+    // A replay that is not the same stream on a later pass is refused before its experts are consumed: one row fewer,
+    // and the same count with one gate changed.
+    for (const int change : {0, 1}) {
+        std::size_t pass = 0, consumed = 0;
+        const bool refused = throws([&] {
+            (void)calib::stream_routed_bank(
+                experts, k, budget,
+                [&](calib::BankRowSink& sink) {
+                    if (pass++ != 2U) return replay(s, sink);
+                    Stream t = s;
+                    if (change == 0) {
+                        t.rows -= 1U;
+                        while (!t.routes.empty() && t.routes.back().row >= t.rows) t.routes.pop_back();
+                    } else {
+                        t.routes[3].gate *= 0.5;
+                    }
+                    replay(t, sink);
+                },
+                [&](std::size_t, std::vector<double>&&) { ++consumed; }, tau);
+        });
+        check(refused && consumed == 4U, change == 0 ? "a shorter replay is refused" : "a replay with a changed gate is refused");
+    }
 
     // The smallest legal budget: one expert per pass, still the same bits; and an oversized budget: one pass.
     identical = true;

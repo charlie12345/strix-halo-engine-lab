@@ -10,8 +10,9 @@
 //   verified_inverse_factor   damped H', its upper factor U (H'^-1 = U^T U) and the checked identity
 //                             max |U^T U H' - I| < 1e-5 (throws otherwise: a transposed or ill-conditioned factor never
 //                             reaches the coder).
-//   quantise                  per row: (A) error-fed coding in ascending K through U (LDLQ), the tier of a group chosen
-//                             when the group is reached; (B) the closed-form H'-weighted refit of the row scale and of
+//   quantise                  per row: (A) error-fed coding in ascending K through U (each input's rounding error is
+//                             fed forward to the inputs not yet coded), the tier of a group chosen when the group is
+//                             reached; (B) the closed-form H'-weighted refit of the row scale and of
 //                             every group tier; (C) coordinate descent sweeps in descending input energy, each step
 //                             accepted only when it lowers the output error. (B) and (C) alternate cd_sweeps times and
 //                             the output error never rises from one stage to the next (RowTrace records it).
@@ -21,11 +22,20 @@
 //   iso_var_factor            the row-scale correction (w^T H w / q^T H q)^(alpha / 2) restoring the output variance
 //                             of a coded row (the vocabulary head).
 //   stream_routed_bank        the same moments for a bank too large to hold at once: expert windows sized from a byte
-//                             budget, the calibration rows replayed once per window, one shrunk matrix alive at a time.
+//                             budget that also reserves the inverse factor's working set, the calibration rows replayed
+//                             once per window (each replay checked against the first by row count and checksum), one
+//                             shrunk matrix alive at a time.
 // Without moments the coder runs with H' = I (nearest level, refit of scales and tiers under the plain squared error).
 // The result never depends on the thread count nor on the instruction set: the element-wise loops (axpy forms) run as
 // separate multiply and add on 2, 4 or 8 doubles at a time, every reduction keeps its sequential order, and no
 // multiply-add is fused. STRIX_ROT_LUT_CALIB_SCALAR selects the plain loops instead of the dispatched ones.
+// Contraction. Every sum below chooses stored bytes, so a fused multiply-add would change the image wherever the target
+// has one (x86-64-v3, -march=native, aarch64). The body of this header turns contraction off itself (Clang:
+// STDC FP_CONTRACT OFF, honoured unless the build passes -ffp-contract=fast; GCC: optimize("fp-contract=off")) and holds
+// no sum inside a standard algorithm, whose body would follow the flags of its own header. core::gptq::cholesky_lower
+// (core/iu4_gptq.hpp) is outside that scope: every target that includes this header builds with -ffp-contract=off
+// (/fp:strict under MSVC), and the strix-rot-lut-calib-fma-hash test compares the image of a build with FMA available
+// against the baseline one.
 #include "core/iu4_gptq.hpp"
 #include "strix/weight/formats/rot_lut_g32.hpp"
 #include "strix/weight/host_lowbit_gptq.hpp"
@@ -35,10 +45,19 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#if defined(__clang__)
+#pragma float_control(push)
+#pragma STDC FP_CONTRACT OFF
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
 
 namespace strix::weight::rot_lut::calib {
 
@@ -147,6 +166,14 @@ struct Factor {
     double identity_error = 0.0;     // max |u^T u h - I|
 };
 
+// Bytes verified_inverse_factor holds at its peak besides the k x k moments it is passed (moved in): three more k x k
+// matrices (the damped copy kept in Factor::h, L^-1 and the inverse while L is alive; later Factor::h, the inverse /
+// Factor::u and the check product), one k row of the check per thread and the k per-row maxima.
+constexpr std::uint64_t inverse_factor_bytes(std::size_t k, unsigned threads = 1U) noexcept {
+    const std::uint64_t kk = static_cast<std::uint64_t>(k);
+    return (3U * kk * kk + (static_cast<std::uint64_t>(threads == 0U ? 1U : threads) + 1U) * kk) * sizeof(double);
+}
+
 // h: k x k with the lower triangle filled. damp is relative to the mean diagonal (0 for moments already damped).
 inline Factor verified_inverse_factor(std::vector<double> h, std::size_t k, double damp = kDefaultDamp, unsigned threads = 1U,
                                       double bound = kIdentityBound) {
@@ -188,12 +215,16 @@ inline Factor verified_inverse_factor(std::vector<double> h, std::size_t k, doub
             hinv[i * k + j] = acc;  // row i is written by slice i only; the upper half is filled below
         }
     });
+    // L and L^-1 are not read again: free them before U and the check allocate (inverse_factor_bytes is this peak).
+    std::vector<double>().swap(li);
+    std::vector<double>().swap(h);
     for (std::size_t i = 0; i < k; ++i)
         for (std::size_t j = 0; j < i; ++j) hinv[j * k + i] = hinv[i * k + j];
     core::gptq::cholesky_lower(hinv, k);  // h^-1 = M M^T, U = M^T
     f.u.assign(k * k, 0.0);
     for (std::size_t i = 0; i < k; ++i)
         for (std::size_t j = i; j < k; ++j) f.u[i * k + j] = hinv[j * k + i];
+    std::vector<double>().swap(hinv);
     // The check: T = U h (row p = sum over q >= p of U[p][q] h[q]), then row i of U^T T = sum over p <= i of U[p][i] T[p].
     std::vector<double> t(k * k, 0.0), worst(k, 0.0);
     parallel_for(k, threads, [&](std::size_t p) {
@@ -323,8 +354,10 @@ private:
 };
 
 // Memory plan of a windowed bank calibration, in bytes of the matrices it holds: the pooled moments, `window` raw
-// matrices (all packed), the full k x k matrix shrunk() returns and one widened input row. The all-at-once layout of the
-// previous version held `experts` full matrices plus a full pooled one: 256 experts at K = 2048 is 8.6 GB.
+// matrices (all packed), the full k x k matrix shrunk() returns, one widened input row, and the working set of the
+// consumer's verified_inverse_factor on that matrix (inverse_factor_bytes with `threads`, the matrix passed on by move).
+// The coder that runs on the factor afterwards is the caller's to budget. The all-at-once layout of the previous
+// version held `experts` full matrices plus a full pooled one: 256 experts at K = 2048 is 8.6 GB.
 struct BankWindowPlan {
     std::size_t window = 0;        // experts per pass; 0 when the budget cannot hold the pool and one expert
     std::size_t passes = 0;        // ceil(experts / window)
@@ -336,63 +369,107 @@ constexpr std::uint64_t packed_moment_bytes(std::size_t k) noexcept {
 constexpr std::uint64_t whole_bank_bytes(std::size_t experts, std::size_t k) noexcept {
     return (static_cast<std::uint64_t>(experts) + 1U) * static_cast<std::uint64_t>(k) * k * sizeof(double);
 }
-// Bytes held besides the window: pooled moments, the full matrix shrunk() returns, one widened row.
-constexpr std::uint64_t bank_fixed_bytes(std::size_t k) noexcept {
-    return packed_moment_bytes(k) + static_cast<std::uint64_t>(k) * k * sizeof(double) + k * sizeof(double);
+// Bytes held besides the window: pooled moments, the full matrix shrunk() returns, one widened row, the inverse factor.
+constexpr std::uint64_t bank_fixed_bytes(std::size_t k, unsigned threads = 1U) noexcept {
+    return packed_moment_bytes(k) + static_cast<std::uint64_t>(k) * k * sizeof(double) + k * sizeof(double) +
+           inverse_factor_bytes(k, threads);
 }
 // Smallest budget that holds the pool and one expert.
-constexpr std::uint64_t min_bank_budget(std::size_t k) noexcept { return bank_fixed_bytes(k) + packed_moment_bytes(k); }
-constexpr BankWindowPlan plan_bank_window(std::size_t experts, std::size_t k, std::uint64_t budget_bytes) noexcept {
-    const std::uint64_t packed = packed_moment_bytes(k), fixed = bank_fixed_bytes(k);
-    if (experts == 0U || k == 0U || budget_bytes < min_bank_budget(k)) return {};
+constexpr std::uint64_t min_bank_budget(std::size_t k, unsigned threads = 1U) noexcept {
+    return bank_fixed_bytes(k, threads) + packed_moment_bytes(k);
+}
+constexpr BankWindowPlan plan_bank_window(std::size_t experts, std::size_t k, std::uint64_t budget_bytes, unsigned threads = 1U) noexcept {
+    const std::uint64_t packed = packed_moment_bytes(k), fixed = bank_fixed_bytes(k, threads);
+    if (experts == 0U || k == 0U || budget_bytes < min_bank_budget(k, threads)) return {};
     const std::uint64_t fit = (budget_bytes - fixed) / packed;
     const std::size_t window = fit >= experts ? experts : static_cast<std::size_t>(fit);
     return {window, (experts + window - 1U) / window, fixed + window * packed};
 }
 
-// What stream_routed_bank did: passes over the row stream, experts per pass, accounted peak bytes (plan_bank_window).
+// What stream_routed_bank did: passes over the row stream, experts per pass, accounted peak bytes (plan_bank_window),
+// and the rows and checksum of the stream every pass replayed (BankRowSink).
 struct BankStreamStats {
     std::size_t passes = 0, window = 0;
     std::uint64_t peak_bytes = 0;
+    std::uint64_t replay_rows = 0, replay_checksum = 0;
 };
 
-// Receives the calibration rows of one pass.
+// Receives the calibration rows of one pass, and keeps their count and a checksum of the whole stream (kind, expert,
+// gate and row bits, in order) so a replay that differs from the first pass is seen instead of mixing two streams.
 class BankRowSink {
 public:
     explicit BankRowSink(RoutedConeMoments& bank) noexcept : bank_(bank) {}
-    void pooled(const float* x) { bank_.add_pooled(x); }
-    void routed(std::size_t expert, double gate, const float* x) { bank_.add_routed(expert, gate, x); }
+    void pooled(const float* x) {
+        mix(0U);
+        mix_row(x);
+        ++rows_;
+        bank_.add_pooled(x);
+    }
+    void routed(std::size_t expert, double gate, const float* x) {
+        mix(1U);
+        mix(static_cast<std::uint64_t>(expert));
+        std::uint64_t g = 0;
+        std::memcpy(&g, &gate, sizeof g);
+        mix(g);
+        mix_row(x);
+        ++rows_;
+        bank_.add_routed(expert, gate, x);
+    }
+    [[nodiscard]] std::uint64_t rows() const noexcept { return rows_; }  // pooled and routed calls of this pass
+    [[nodiscard]] std::uint64_t checksum() const noexcept { return hash_; }
 
 private:
+    void mix(std::uint64_t word) noexcept { hash_ = (hash_ ^ word) * 0x100000001b3ULL; }  // FNV-1a over 64-bit words
+    void mix_row(const float* x) noexcept {
+        for (std::size_t j = 0; j < bank_.width(); ++j) {
+            std::uint32_t bits = 0;
+            std::memcpy(&bits, x + j, sizeof bits);
+            mix(bits);
+        }
+    }
+
     RoutedConeMoments& bank_;
+    std::uint64_t rows_ = 0, hash_ = 0xcbf29ce484222325ULL;
 };
 
 // Calibrates a routed bank in bounded memory. replay(sink) pushes the whole calibration row stream (sink.pooled(x),
 // sink.routed(expert, gate, x)) in the same order every time it is called; it is called once per window, ceil(experts /
 // window) times. consume(expert, std::vector<double>&& shrunk) is called once per expert in ascending order with the
-// matrix RoutedConeMoments::shrunk returns, which is bit-identical to the all-at-once object's. Throws when the budget
-// cannot hold the pool and one expert.
+// matrix RoutedConeMoments::shrunk returns, which is bit-identical to the all-at-once object's; the budget reserves the
+// working set of verified_inverse_factor on it with factor_threads threads. Throws when the budget cannot hold the pool
+// and one expert, and when a replay differs from the first pass in row count or checksum (before consuming any expert
+// of that pass).
 template <class Replay, class Consume>
 inline BankStreamStats stream_routed_bank(std::size_t experts, std::size_t k, std::uint64_t budget_bytes, Replay&& replay,
-                                          Consume&& consume, double tau, double damp = kDefaultDamp) {
+                                          Consume&& consume, double tau, double damp = kDefaultDamp, unsigned factor_threads = 1U) {
     if (experts == 0U || k == 0U) throw std::invalid_argument("rot-lut calib: empty routed bank");
-    const BankWindowPlan plan = plan_bank_window(experts, k, budget_bytes);
+    const BankWindowPlan plan = plan_bank_window(experts, k, budget_bytes, factor_threads);
     if (plan.window == 0U)
         throw std::invalid_argument("rot-lut calib: budget of " + std::to_string(budget_bytes) +
-                                    " bytes cannot hold the pooled moments and one expert (" + std::to_string(min_bank_budget(k)) +
-                                    " needed)");
+                                    " bytes cannot hold the pooled moments, one expert and its inverse factor (" +
+                                    std::to_string(min_bank_budget(k, factor_threads)) + " needed)");
     RoutedConeMoments bank(experts, k, 0U, plan.window);
+    std::uint64_t rows = 0, checksum = 0;
     for (std::size_t first = 0; first < experts; first += plan.window) {
         const std::size_t count = std::min(plan.window, experts - first);
         if (first != 0U) bank.set_window(first, count);
         BankRowSink sink(bank);
         replay(sink);
+        if (first == 0U) {
+            rows = sink.rows();
+            checksum = sink.checksum();
+        } else if (sink.rows() != rows || sink.checksum() != checksum) {
+            throw std::runtime_error("rot-lut calib: the replay for experts from " + std::to_string(first) + " pushed " +
+                                     std::to_string(sink.rows()) + " rows (checksum differs: " +
+                                     (sink.checksum() != checksum ? "yes" : "no") + ") against " + std::to_string(rows) +
+                                     " in the first pass; replay must repeat the same stream");
+        }
         for (std::size_t e = first; e < first + count; ++e) {
             consume(e, bank.shrunk(e, tau, damp));
             bank.release(e);
         }
     }
-    return {plan.passes, plan.window, plan.peak_bytes};
+    return {plan.passes, plan.window, plan.peak_bytes, rows, checksum};
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -616,7 +693,10 @@ private:
         }
         for (std::size_t j = 0; j < k_; ++j)
             if (error_[j] != 0.0) axpy_row(error_[j], j, g_);
-        energy_ = std::inner_product(error_.begin(), error_.end(), g_.begin(), 0.0);
+        // Sequential, as std::inner_product, but under this header's contraction setting.
+        double energy = 0.0;
+        for (std::size_t j = 0; j < k_; ++j) energy += error_[j] * g_[j];
+        energy_ = energy;
     }
     [[nodiscard]] double error() const noexcept { return std::max(0.0, energy_); }
 
@@ -840,3 +920,9 @@ inline double iso_var_head(Image<Bits>& image, const float* w_rot, const double*
 }
 
 }  // namespace strix::weight::rot_lut::calib
+
+#if defined(__clang__)
+#pragma float_control(pop)
+#elif defined(__GNUC__)
+#pragma GCC pop_options
+#endif

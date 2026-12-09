@@ -11,8 +11,10 @@
 //                    no sign step; lut6: two magnitude codebooks, a byte-mask pick and an in-byte sign) and takes two
 //                    signed 4-byte dots per input row; xor shuffles make the eight K32 sums.
 //   tile_iu8         M = 5 .. 64. One wave per 16 x 16 output tile: the same words decoded into the B operand of the
-//                    signed 8-bit 16 x 16 x 16 tensor step, two steps per K32 group. Elements keep the even / odd byte
-//                    order of the A8 image inside a K8 word on both operands (an integer sum has no order).
+//                    signed 8-bit 16 x 16 x 16 tensor step, two steps per K32 group. Every lane works on the same
+//                    group, so the group's storage is read once (one 16-byte load of its four code words; lut6 one
+//                    more 8-byte load of its high plane). Elements keep the even / odd byte order of the A8 image
+//                    inside a K8 word on both operands (an integer sum has no order).
 //   Both end every group and every tile with weight::rot_lut::fold_group / fold_tile, so each output element sees the
 //   same FP32 operations in the same order: rows_valu and tile_iu8 are bitwise equal for the same input row
 //   (tests/hip_rot_lut_g32_parity_tests.hip; the host statement is reference_dot_lanes == reference_tile16).
@@ -28,6 +30,11 @@
 //                    result); the row scale multiplies the FP32 sum once. Its own numerical identity (FP16
 //                    operands), not bit-equal to the integer evaluations.
 //
+// Targets. The packs and rows_valu run on every wave32 target (the 4-byte dot is emulated where the instruction is
+// missing). tile_iu8 and tile_f16 need the RDNA3 / RDNA3.5 tensor instructions and fragment layout: their launchers
+// return hipErrorNotSupported on any other device (tensor_schedules_refusal() gives the reason) and launch nothing,
+// so launch_integer has no route for 5 .. 64 rows there.
+//
 // These are operand bodies and no-model kernels (fixture and bench). A model path binds them as an operand trait of
 // its existing shared family (dense rows, grouped MoE, head), it does not launch these kernels as a second family.
 // Home: shared (HIP backend core).
@@ -41,6 +48,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 namespace strix::core::rot_lut_g32 {
 
@@ -92,6 +100,23 @@ __device__ __forceinline__ std::uint32_t load_word(const std::uint8_t* p) {
 }
 struct LoadWord {
     __device__ __forceinline__ std::uint32_t operator()(const std::uint8_t* p) const { return load_word(p); }
+};
+// The storage of K32 group g of a tile in registers: its four code words from one 16-byte load and, lut6, the two
+// words of its high plane from one 8-byte load. Tiles are 4-byte aligned (IntegerArgs::tiles; every field of a tile
+// is), which is what makes each a single load.
+template <unsigned Bits>
+struct GroupWords {
+    std::uint32_t low[4];
+    std::uint32_t high[2];
+    __device__ __forceinline__ GroupWords(const std::uint8_t* tile, unsigned g) {
+        const auto* aligned = static_cast<const std::uint8_t*>(__builtin_assume_aligned(tile, 4));
+        __builtin_memcpy(low, aligned + 16U * g, sizeof(low));
+        if constexpr (Bits == 6U) {
+            __builtin_memcpy(high, aligned + fmt::Storage<Bits>::low_bytes + 8U * g, sizeof(high));
+        } else {
+            high[0] = high[1] = 0U;
+        }
+    }
 };
 
 __global__ __launch_bounds__(32) void pack_a8(PackA8Args p) {
@@ -162,25 +187,27 @@ __global__ __launch_bounds__(32) void tile_iu8(IntegerArgs<Bits> p) {
     const std::uint8_t* row = p.tiles + static_cast<std::size_t>(has_output ? output : 0U) * S::row_bytes(p.width);
     const auto* codes = p.codes + static_cast<std::size_t>(has_input ? input : 0U) * (p.width / 8U);
     const float row_scale = p.row_scale[has_output ? output : 0U];
-    const std::uint32_t keep_output = has_output ? ~0U : 0U, keep_input = has_input ? ~0U : 0U;
     Float8 acc{};
     for (unsigned block = 0; block < blocks; ++block) {
         const std::uint8_t* tile = row + static_cast<std::size_t>(block) * S::tile_bytes;
         const std::uint32_t tiers = load_word(tile + S::tier_offset);
         Float8 tile_sum{};
         for (unsigned g = 0; g < fmt::kGroups; ++g) {
+            // Rows outside the matrix read row 0 (always present): no branch and no mask in the K loop. An element of
+            // the integer product depends on its own output and input row only and an integer sum cannot fault, so
+            // what those lanes compute reaches no stored element (the stores below skip them).
+            const GroupWords<Bits> words(tile, g);
             iu8_wmma::Accumulator sum{};
 #pragma unroll
             for (unsigned step = 0; step < 2U; ++step) {
-                const unsigned word = 4U * g + 2U * step;  // two K8 words per K16 step
-                // Rows outside the matrix read row 0 (always present) and are masked to zero: no branch in the K loop.
-                const fmt::LevelWords w0 = fmt::decode_tile_word(tile, word, p.table, LoadWord{});
-                const fmt::LevelWords w1 = fmt::decode_tile_word(tile, word + 1U, p.table, LoadWord{});
-                const auto a0 = codes[block * 32U + word], a1 = codes[block * 32U + word + 1U];
-                const iu8_wmma::Fragment b{__builtin_bit_cast(int, w0.even & keep_output), __builtin_bit_cast(int, w0.odd & keep_output),
-                                           __builtin_bit_cast(int, w1.even & keep_output), __builtin_bit_cast(int, w1.odd & keep_output)};
-                const iu8_wmma::Fragment a{__builtin_bit_cast(int, a0.even & keep_input), __builtin_bit_cast(int, a0.odd & keep_input),
-                                           __builtin_bit_cast(int, a1.even & keep_input), __builtin_bit_cast(int, a1.odd & keep_input)};
+                const unsigned word = 2U * step;  // two K8 words per K16 step
+                const fmt::LevelWords w0 = fmt::decode_group_word(words.low, words.high, word, p.table);
+                const fmt::LevelWords w1 = fmt::decode_group_word(words.low, words.high, word + 1U, p.table);
+                const auto a0 = codes[block * 32U + 4U * g + word], a1 = codes[block * 32U + 4U * g + word + 1U];
+                const iu8_wmma::Fragment b{__builtin_bit_cast(int, w0.even), __builtin_bit_cast(int, w0.odd),
+                                           __builtin_bit_cast(int, w1.even), __builtin_bit_cast(int, w1.odd)};
+                const iu8_wmma::Fragment a{__builtin_bit_cast(int, a0.even), __builtin_bit_cast(int, a0.odd),
+                                           __builtin_bit_cast(int, a1.even), __builtin_bit_cast(int, a1.odd)};
                 sum = iu8_wmma::signed_k16(a, b, sum);
             }
             const unsigned tier = (tiers >> (4U * g)) & 15U;
@@ -281,6 +308,12 @@ inline bool shape_admitted(unsigned outputs, unsigned inputs, unsigned width) {
     return outputs != 0U && inputs != 0U && fmt::admits(width) && (outputs + 15U) / 16U <= 65535U && inputs <= 65535U;
 }
 
+// Why the current device cannot run the tensor schedules (tile_iu8, tile_f16), or empty when it can. The answer comes
+// from the device the process runs on, not from the build (one binary carries code for several architectures): the
+// same per-device record the launch macros consult, so a query costs no device call after the first.
+inline std::string_view tensor_schedules_refusal() { return hip::arch::detail::current_device_caps().rdna3_refusal; }
+inline bool tensor_schedules_available() { return tensor_schedules_refusal().empty(); }
+
 inline hipError_t launch_pack_a8(const PackA8Args& p, hipStream_t stream) {
     if (!shape_admitted(1U, p.rows, p.width)) return hipErrorInvalidValue;
     STRIX_HIP_LAUNCH_GGL(Wave32, pack_a8, dim3(p.width / fmt::kTile, p.rows), dim3(32U), 0U, stream, p);
@@ -304,13 +337,16 @@ inline hipError_t launch_rows_valu(const IntegerArgs<Bits>& p, hipStream_t strea
     return hipGetLastError();
 }
 // The tensor schedule for any number of rows (the fixture also runs it at M = 1 .. 4 against the lane schedule).
+// hipErrorNotSupported, and no launch, on a device without the RDNA3-layout tensor instructions.
 template <unsigned Bits>
 inline hipError_t launch_tile_iu8(const IntegerArgs<Bits>& p, hipStream_t stream) {
     if (!shape_admitted(p.outputs, p.inputs, p.width)) return hipErrorInvalidValue;
+    if (!tensor_schedules_available()) return hipErrorNotSupported;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, tile_iu8<Bits>, dim3((p.outputs + 15U) / 16U, (p.inputs + 15U) / 16U), dim3(32U), 0U, stream, p);
     return hipGetLastError();
 }
-// M = 1 .. 4 -> rows_valu, 5 .. 64 -> tile_iu8: one identity, the schedule follows the row count.
+// M = 1 .. 4 -> rows_valu, 5 .. 64 -> tile_iu8: one identity, the schedule follows the row count. Where tile_iu8 is
+// not supported, 5 .. 64 rows return hipErrorNotSupported (the caller splits them into launches of at most 4 rows).
 template <unsigned Bits>
 inline hipError_t launch_integer(const IntegerArgs<Bits>& p, hipStream_t stream) {
     if (p.inputs > kMaxRowsInteger) return hipErrorInvalidValue;
@@ -322,10 +358,12 @@ constexpr unsigned f16_waves(unsigned inputs) noexcept {
     const unsigned tiles = (inputs + 15U) / 16U;
     return tiles <= 1U ? 1U : tiles <= 2U ? 2U : tiles <= 4U ? 4U : kMaxWavesF16;
 }
-// waves = 0 chooses f16_waves(p.inputs); the result does not depend on it.
+// waves = 0 chooses f16_waves(p.inputs); the result does not depend on it. hipErrorNotSupported, and no launch, on a
+// device without the RDNA3-layout tensor instructions.
 template <unsigned Bits>
 inline hipError_t launch_tile_f16(const F16Args& p, hipStream_t stream, unsigned waves = 0U) {
     if (!shape_admitted(p.outputs, p.inputs, p.width)) return hipErrorInvalidValue;
+    if (!tensor_schedules_available()) return hipErrorNotSupported;
     if (waves == 0U) waves = f16_waves(p.inputs);
     const dim3 grid((p.outputs + 15U) / 16U, (p.inputs + 16U * waves - 1U) / (16U * waves));
     switch (waves) {

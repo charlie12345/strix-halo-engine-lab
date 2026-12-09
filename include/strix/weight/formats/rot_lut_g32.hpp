@@ -322,6 +322,16 @@ STRIX_ROT_LUT_HD LevelWords decode_tile_word(const std::uint8_t* tile, unsigned 
     const std::uint32_t pair = load(tile + Lut6Storage::low_bytes + 4U * (lane / 2U));
     return decode8(load(tile + 4U * lane), (pair >> (16U * (lane % 2U))) & 0xffffU, t);
 }
+// The same level words for word 4 g + i of K32 group g, from the storage of the group already read: low = the four
+// code words of the group (the 16 bytes at 16 g) and, lut6, high = the two words of its high plane (the 8 bytes at
+// low_bytes + 8 g). A schedule in which every lane works on the same group reads the group once this way; the result
+// equals decode_tile_word(tile, 4 g + i, ...).
+STRIX_ROT_LUT_HD LevelWords decode_group_word(const std::uint32_t* low, const std::uint32_t*, unsigned i, const Lut4Table& t) noexcept {
+    return decode8(low[i], t);
+}
+STRIX_ROT_LUT_HD LevelWords decode_group_word(const std::uint32_t* low, const std::uint32_t* high, unsigned i, const Lut6Table& t) noexcept {
+    return decode8(low[i], (high[i / 2U] >> (16U * (i % 2U))) & 0xffffU, t);
+}
 
 // The two FP32 steps of the integer identity (see the file comment). Both are explicit fused multiply-adds.
 STRIX_ROT_LUT_HD float fold_group(unsigned tier, int group_dot, float tile_sum) noexcept {

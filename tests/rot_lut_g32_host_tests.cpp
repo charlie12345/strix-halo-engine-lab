@@ -431,25 +431,25 @@ void coder_monotone(std::mt19937& rng) {
     const auto w = rotated_weights(n, k, rng, true);
     for (const unsigned bits : {4U, 6U}) {
         std::vector<calib::RowTrace> traces;
-        std::vector<float> q, q_rtn, q_ldlq;
-        calib::Options rtn, ldlq;
-        rtn.feedback = rtn.refit = ldlq.refit = false;
-        rtn.cd_sweeps = ldlq.cd_sweeps = 0U;
+        std::vector<float> q, q_rtn, q_fed;
+        calib::Options rtn, fed;
+        rtn.feedback = rtn.refit = fed.refit = false;
+        rtn.cd_sweeps = fed.cd_sweeps = 0U;
         if (bits == 4U) {
             const auto header = calib::fit_table<4>(w.data(), n, k);
             q = dequantise(calib::quantise<4>(w.data(), n, k, header, &factor, nullptr, {}, 3U, &traces));
             q_rtn = dequantise(calib::quantise<4>(w.data(), n, k, header, &factor, nullptr, rtn));
-            q_ldlq = dequantise(calib::quantise<4>(w.data(), n, k, header, &factor, nullptr, ldlq));
+            q_fed = dequantise(calib::quantise<4>(w.data(), n, k, header, &factor, nullptr, fed));
             const auto one = calib::quantise<4>(w.data(), n, k, header, &factor, nullptr, {}, 1U);
             check(dequantise(one) == q, "coder independent of the thread count");
         } else {
             const auto header = calib::fit_table<6>(w.data(), n, k);
             q = dequantise(calib::quantise<6>(w.data(), n, k, header, &factor, nullptr, {}, 3U, &traces));
             q_rtn = dequantise(calib::quantise<6>(w.data(), n, k, header, &factor, nullptr, rtn));
-            q_ldlq = dequantise(calib::quantise<6>(w.data(), n, k, header, &factor, nullptr, ldlq));
+            q_fed = dequantise(calib::quantise<6>(w.data(), n, k, header, &factor, nullptr, fed));
         }
         bool monotone = true, consistent = true, strict = true;
-        double e_rtn = 0.0, e_ldlq = 0.0, e_final = 0.0, signal = 0.0;
+        double e_rtn = 0.0, e_fed = 0.0, e_final = 0.0, signal = 0.0;
         const std::vector<float> zero(k, 0.0F);
         for (std::size_t r = 0; r < n; ++r) {
             const auto& e = traces[r].error;
@@ -462,15 +462,15 @@ void coder_monotone(std::mt19937& rng) {
             strict = strict && !e.empty() && e.back() < e.front();
             e_final += independent;
             e_rtn += calib::output_error(w.data() + r * k, q_rtn.data() + r * k, k, factor.h.data());
-            e_ldlq += calib::output_error(w.data() + r * k, q_ldlq.data() + r * k, k, factor.h.data());
+            e_fed += calib::output_error(w.data() + r * k, q_fed.data() + r * k, k, factor.h.data());
             signal += calib::output_error(zero.data(), w.data() + r * k, k, factor.h.data());
         }
         std::printf("rot-lut%u output error / signal: nearest %.3e, + feedback %.3e, + refit and 3 sweeps %.3e (%.1f %% below feedback)\n",
-                    bits, e_rtn / signal, e_ldlq / signal, e_final / signal, 100.0 * (1.0 - e_final / e_ldlq));
+                    bits, e_rtn / signal, e_fed / signal, e_final / signal, 100.0 * (1.0 - e_final / e_fed));
         check(monotone, "output error never rises across coding, refits and descent sweeps");
         check(consistent, "traced error = independently computed output error");
         check(strict, "refit and descent lower every row's error");
-        check(e_ldlq < e_rtn && e_final < e_ldlq, "feedback beats nearest; refit and descent beat feedback");
+        check(e_fed < e_rtn && e_final < e_fed, "feedback beats nearest; refit and descent beat feedback");
     }
     // Without moments the coder minimises the plain squared error and still never rises.
     std::vector<calib::RowTrace> traces;

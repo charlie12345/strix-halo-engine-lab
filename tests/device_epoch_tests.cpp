@@ -1,5 +1,6 @@
 // Host contract of the device epoch descriptor (strix/exec/device_epoch.hpp): fixed layout, slot double
-// buffering, width buckets and graph keys, row forest validation and the completion record rules.
+// buffering, width buckets and graph keys, row forest validation, the completion record rules, and the carry
+// that resolves a continuation epoch's device inputs without a store into the slot the host is writing.
 #include "strix/exec/device_epoch.hpp"
 
 #include <array>
@@ -48,8 +49,22 @@ static_assert(select_device_epoch_graph(7U, 5U, 9U) == DeviceEpochGraphKey{7U, k
 static_assert(select_device_epoch_graph(7U, 5U, 9U).valid() && !select_device_epoch_graph(7U, 5U, 40U).valid() &&
               !select_device_epoch_graph(0U, 5U, 9U).valid());
 static_assert(device_epoch_token_offset(0, 0) == 896 && device_epoch_position_offset(0, 0) == 384 &&
-              device_epoch_token_offset(1, 3) == 1280 + 896 + 12 && device_epoch_position_offset(1, 3) == 1280 + 384 + 24 &&
-              device_epoch_completion_offset(1) == 1280 + 64);
+              device_epoch_token_offset(1, 3) == 2048 + 896 + 12 && device_epoch_position_offset(1, 3) == 2048 + 384 + 24 &&
+              device_epoch_completion_offset(1) == 2048 + 1152 && device_epoch_carry_offset(1) == 2048 + 1216);
+// An invalid key never indexes a program: not the other slot's (slot 0, no bucket used to alias slot 1 width 1)
+// and not one past the table as a valid-looking value.
+static_assert(select_device_epoch_graph(7U, 0U, 0U).index() == kDeviceEpochGraphs &&
+              select_device_epoch_graph(7U, 0U, 33U).index() == kDeviceEpochGraphs &&
+              select_device_epoch_graph(7U, 1U, 65U).index() == kDeviceEpochGraphs &&
+              select_device_epoch_graph(0U, 0U, 4U).index() == kDeviceEpochGraphs &&
+              select_device_epoch_graph(7U, 1U, 1U).index() == kDeviceEpochWidthCount);
+// The host-written input section and the device-written section of a slot share no 128-byte line.
+static_assert(kDeviceEpochDeviceSectionOffset == 1152 && kDeviceEpochDeviceSectionOffset % kDeviceEpochAlignment == 0 &&
+              offsetof(DeviceEpochPacket, header) + sizeof(DeviceEpochHeader) <= kDeviceEpochDeviceSectionOffset &&
+              offsetof(DeviceEpochPacket, input_tokens) + sizeof(DeviceEpochPacket::input_tokens) <= kDeviceEpochDeviceSectionOffset &&
+              offsetof(DeviceEpochPacket, parent_row) + sizeof(DeviceEpochPacket::parent_row) <= kDeviceEpochDeviceSectionOffset &&
+              offsetof(DeviceEpochPacket, completion) >= kDeviceEpochDeviceSectionOffset &&
+              offsetof(DeviceEpochPacket, carry) >= kDeviceEpochDeviceSectionOffset);
 
 void test_layout() {
     // A heap pair keeps the 128-byte alignment and the two slots never share a line.
@@ -89,6 +104,19 @@ void test_graph_keys() {
                "same parity replays the same program");
     }
     expect(select_device_epoch_graph(3U, 0U, 4U) != select_device_epoch_graph(4U, 0U, 4U), "execution identity is keyed");
+    // Rows without a bucket: the key is invalid on either slot and its index is outside every program table.
+    for (const std::uint32_t rows : {0U, 33U, 65U})
+        for (std::uint64_t epoch = 0; epoch < 2U; ++epoch) {
+            const auto key = select_device_epoch_graph(11U, epoch, rows);
+            expect(!key.valid() && key.index() == kDeviceEpochGraphs && !seen.contains(key.index()),
+                   "rows without a bucket index no program");
+        }
+    auto foreign = select_device_epoch_graph(11U, 1U, 4U);
+    foreign.abi ^= 1U;
+    expect(foreign.index() == kDeviceEpochGraphs, "foreign ABI indexes no program");
+    foreign = select_device_epoch_graph(11U, 1U, 4U);
+    foreign.slot = 2U;
+    expect(foreign.index() == kDeviceEpochGraphs, "slot out of range indexes no program");
 }
 
 struct Rows {
@@ -112,10 +140,19 @@ void test_write_and_validate() {
     DeviceEpochPacket packet{};
     const auto rows = tree_rows();
     const DeviceEpochSelectors selectors{1U, 3U, 0U, 900U};
-    // The completion record of the slot's previous epoch survives the input write.
+    // The device section of the slot's previous epoch (completion record and carry) survives the input write,
+    // byte for byte.
     packet.completion.sequence = 41U;
     packet.completion.accepted_rows = 3U;
+    const std::uint64_t carried_positions[2]{77U, 78U};
+    const std::uint32_t carried_tokens[2]{5U, 6U};
+    expect(write_device_epoch_carry(packet.carry, 40U, 33U, carried_positions, carried_tokens) == nullptr, "carry");
+    std::vector<unsigned char> device_section(sizeof(DeviceEpochPacket) - kDeviceEpochDeviceSectionOffset);
+    const auto* const device_bytes = reinterpret_cast<const unsigned char*>(&packet) + kDeviceEpochDeviceSectionOffset;
+    std::memcpy(device_section.data(), device_bytes, device_section.size());
     expect(write_device_epoch_packet(packet, 42U, rows.view(), selectors, kLimits) == nullptr, "tree packet is valid");
+    expect(std::memcmp(device_section.data(), device_bytes, device_section.size()) == 0,
+           "the host input write stores nothing into the device section");
     expect(packet.header.abi == kDeviceEpochAbi && packet.header.active_rows == 7U && packet.header.width == 8U &&
            packet.header.gdn_bank_parity == 1U && packet.header.shortlist_mode == 3U && packet.header.epoch == 42U &&
            packet.header.output_ring_seq == 900U, "header fields");
@@ -132,6 +169,12 @@ void test_write_and_validate() {
     expect(device_epoch_ancestors(packet, 6) == 0b1110000U, "linear lane sees its window");
     expect(device_epoch_ancestors(packet, 7) == 0U, "padding sees nothing");
     expect(device_epoch_depth(packet) == 3U, "deepest path");
+    // A malformed header (more rows than the tables hold) never indexes past them.
+    auto oversized = packet;
+    oversized.header.active_rows = 200U;
+    expect(device_epoch_ancestors(oversized, 64U) == 0U && device_epoch_ancestors(oversized, 199U) == 0U &&
+           device_epoch_ancestors(oversized, 3U) == 0b0001101U && device_epoch_depth(oversized) == 3U,
+           "ancestors stay inside the row tables");
 
     // Without parents every row is a root, so two rows of one lane are refused and distinct lanes pass.
     Rows flat;
@@ -240,7 +283,7 @@ void test_completion() {
     DeviceEpochCompletion done{};
     done.sequence = 43U;
     done.output_ring_seq = 905U;
-    done.stop_rows = 0b1000000U;
+    done.stop_rows = 0b10000U;  // the fifth (last) committed row
     done.active_rows = 7U;
     done.accepted_rows = 5U;
     done.next_active_rows = 9U;
@@ -274,6 +317,15 @@ void test_completion() {
     bad = done;
     bad.stop_rows = std::uint64_t{1} << 7U;
     expect_error(device_epoch_completion_error(packet, bad), "stop row", "inactive stop row");
+    // A stop id predicted by a rejected draft row (active, not committed) does not end a lane.
+    bad = done;
+    bad.stop_rows = std::uint64_t{1} << 5U;
+    expect_error(device_epoch_completion_error(packet, bad), "committed row", "stop on a rejected row");
+    bad = done;
+    bad.accepted_rows = 0U;
+    bad.output_ring_seq = 900U;
+    bad.stop_rows = 1U;
+    expect_error(device_epoch_completion_error(packet, bad), "committed row", "stop without a committed row");
     bad = done;
     bad.gdn_bank_parity = 1U;
     expect_error(device_epoch_completion_error(packet, bad), "other bank", "bank did not flip");
@@ -285,13 +337,144 @@ void test_completion() {
     expect_error(device_epoch_completion_error(packet, bad), "continuation width", "width without rows");
     bad.next_width = 0U;
     expect(device_epoch_completion_error(packet, bad) == nullptr, "no continuation");
+
+    // The carry an epoch leaves agrees with its record: same epoch, rows and ring cursor.
+    DeviceEpochCarry carry{};
+    std::uint64_t positions[9]{};
+    std::uint32_t tokens[9]{};
+    expect(write_device_epoch_carry(carry, 42U, 905U, positions, tokens) == nullptr, "carry of the epoch");
+    expect(device_epoch_carry_completion_error(done, carry) == nullptr, "carry agrees with the completion");
+    auto other = carry;
+    other.sequence = 42U;
+    expect_error(device_epoch_carry_completion_error(done, other), "another epoch", "stale carry");
+    other = carry;
+    other.rows = 8U;
+    expect_error(device_epoch_carry_completion_error(done, other), "rows differ", "carry rows");
+    other = carry;
+    other.output_ring_seq = 904U;
+    expect_error(device_epoch_carry_completion_error(done, other), "ring cursor", "carry ring");
+    std::uint64_t wide_positions[33]{};
+    std::uint32_t wide_tokens[33]{};
+    expect_error(write_device_epoch_carry(carry, 42U, 905U, wide_positions, wide_tokens), "widest program", "33-row carry");
+    expect_error(write_device_epoch_carry(carry, 42U, 905U, {positions, 3U}, {tokens, 2U}), "tables disagree", "ragged carry");
+}
+
+// The host reader of the live slot: nothing is visible in an initialised pair, exactly the slot's current epoch
+// is visible after its sequence is stored, and the copy is the record.
+void test_completion_visibility() {
+    const auto pair = std::make_unique<DeviceEpochPair>();
+    std::memset(static_cast<void*>(pair.get()), 0xa5, sizeof(DeviceEpochPair));  // an allocator's leftovers
+    init_device_epoch_pair(*pair);
+    DeviceEpochCompletion record{};
+    DeviceEpochCarry carry{};
+    for (std::uint64_t epoch = 0; epoch < 4U; ++epoch)
+        expect(!device_epoch_completion_visible(pair->slot[device_epoch_slot(epoch)], epoch) &&
+               !read_device_epoch_completion(pair->slot[device_epoch_slot(epoch)], epoch, record),
+               "an initialised pair shows no completion");
+    expect(pair->slot[0].carry.sequence == 0U && pair->slot[1].carry.sequence == 0U, "an initialised pair holds no carry");
+    auto& slot = pair->slot[1];
+    // The device stores the record fields and the carry first; until the sequence lands nothing is visible.
+    slot.completion.output_ring_seq = 12U;
+    slot.completion.active_rows = 4U;
+    slot.completion.accepted_rows = 2U;
+    slot.completion.next_active_rows = 2U;
+    slot.completion.next_width = 2U;
+    const std::uint64_t positions[2]{50U, 51U};
+    const std::uint32_t tokens[2]{8U, 9U};
+    expect(write_device_epoch_carry(slot.carry, 5U, 12U, positions, tokens) == nullptr, "carry");
+    expect(!device_epoch_completion_visible(slot, 5U) && !read_device_epoch_completion(slot, 5U, record, &carry),
+           "a record without its sequence is not visible");
+    slot.completion.sequence = 6U;
+    expect(device_epoch_completion_visible(slot, 5U) && !device_epoch_completion_visible(slot, 3U) &&
+           !device_epoch_completion_visible(slot, 7U), "the sequence names one epoch");
+    expect(read_device_epoch_completion(slot, 5U, record, &carry), "visible completion is read");
+    expect(std::memcmp(&record, &slot.completion, sizeof(record)) == 0, "the copy is the record");
+    expect(carry.sequence == 6U && carry.rows == 2U && carry.output_ring_seq == 12U &&
+           device_epoch_carry_completion_error(record, carry) == nullptr, "the carry header is read with it");
+    expect(!read_device_epoch_completion(slot, 3U, record), "the slot's previous epoch is no longer readable");
+}
+
+// Continuation inputs. Epoch t stores the rows it resolved for epoch t + 1 into the carry of its own slot; the
+// host writes placeholders into the other slot. The two writes are unordered: whichever lands first, epoch
+// t + 1 resolves the same operands, because neither store touches the other's bytes.
+void test_carry_resolves_device_inputs() {
+    const std::uint32_t lanes[3]{1U, 1U, 1U};
+    const std::uint64_t bounds[3]{208U, 209U, 210U};  // the host's position bound, not the rows' positions
+    const std::uint32_t placeholders[3]{kDeviceEpochDeviceInput, kDeviceEpochDeviceInput, kDeviceEpochDeviceInput};
+    const std::uint8_t parents[3]{kDeviceEpochNoParent, 0U, 1U};
+    const std::uint64_t resolved_positions[3]{203U, 204U, 205U};
+    const std::uint32_t resolved_tokens[3]{611U, 612U, 613U};
+    const DeviceEpochSelectors selectors{1U, 0U, device_epoch_device_inputs, 40U};  // ring bound 40
+    for (const bool device_first : {true, false}) {
+        const auto pair = std::make_unique<DeviceEpochPair>();
+        init_device_epoch_pair(*pair);
+        const std::uint64_t epoch = 6U;  // slot 0 ran epoch 6; epoch 7 goes to slot 1
+        const auto device_accept = [&] {
+            expect(write_device_epoch_carry(pair->slot[device_epoch_slot(epoch)].carry, epoch, 43U, resolved_positions,
+                       resolved_tokens) == nullptr, "accept stores the carry in its own slot");
+        };
+        const auto host_prepare = [&] {
+            expect(write_device_epoch_packet(pair->slot[device_epoch_slot(epoch + 1U)], epoch + 1U,
+                       DeviceEpochRows{lanes, bounds, placeholders, parents}, selectors, kLimits) == nullptr,
+                   "host writes placeholders into the next slot");
+        };
+        if (device_first) { device_accept(); host_prepare(); } else { host_prepare(); device_accept(); }
+        const auto& next = pair->slot[device_epoch_slot(epoch + 1U)];
+        const auto& carry = device_epoch_carry_source(*pair, epoch + 1U);
+        expect(&carry == &pair->slot[device_epoch_slot(epoch)].carry, "the carry source is the other slot");
+        expect(device_epoch_carry_error(next.header, carry) == nullptr, "the carry feeds the next epoch");
+        for (std::uint32_t r = 0; r < 3U; ++r) {
+            const auto row = device_epoch_resolved_row(next, carry, r);
+            expect(row.input_token == resolved_tokens[r] && row.position == resolved_positions[r],
+                   "a placeholder row resolves from the carry in either write order");
+            expect(next.input_tokens[r] == kDeviceEpochDeviceInput && next.positions[r] == bounds[r],
+                   "the device stored nothing into the host's input section");
+        }
+        expect(device_epoch_resolved_ring(next, carry) == 43U && next.header.output_ring_seq == 40U,
+               "the ring cursor is the carry's; the header keeps the host bound");
+        expect(pair->slot[device_epoch_slot(epoch + 1U)].carry.sequence == 0U, "the next slot's carry is untouched");
+    }
+
+    // A host-stated row of a continuation epoch keeps the host's operands; an epoch without the flag ignores a carry.
+    const auto pair = std::make_unique<DeviceEpochPair>();
+    init_device_epoch_pair(*pair);
+    expect(write_device_epoch_carry(pair->slot[0].carry, 6U, 43U, resolved_positions, resolved_tokens) == nullptr, "carry");
+    const std::uint32_t mixed[3]{kDeviceEpochDeviceInput, 17U, kDeviceEpochDeviceInput};
+    auto& next = pair->slot[1];
+    expect(write_device_epoch_packet(next, 7U, DeviceEpochRows{lanes, bounds, mixed, parents}, selectors, kLimits) == nullptr,
+           "mixed rows");
+    expect(device_epoch_resolved_row(next, pair->slot[0].carry, 1U).input_token == 17U &&
+           device_epoch_resolved_row(next, pair->slot[0].carry, 1U).position == 209U &&
+           device_epoch_resolved_row(next, pair->slot[0].carry, 2U).input_token == 613U, "host-stated row keeps its operands");
+    const std::uint32_t host_ids[3]{1U, 2U, 3U};
+    expect(write_device_epoch_packet(next, 7U, DeviceEpochRows{lanes, bounds, host_ids, parents}, {1U, 0U, 0U, 40U}, kLimits) ==
+               nullptr, "synchronous rows");
+    expect(device_epoch_resolved_row(next, pair->slot[0].carry, 0U).input_token == 1U &&
+           device_epoch_resolved_ring(next, pair->slot[0].carry) == 40U, "a synchronous epoch reads no carry");
+    expect_error(device_epoch_carry_error(next.header, pair->slot[0].carry), "no device inputs", "carry without the flag");
+
+    // No carry for the epoch: it must execute nothing.
+    expect(write_device_epoch_packet(next, 7U, DeviceEpochRows{lanes, bounds, placeholders, parents}, selectors, kLimits) ==
+               nullptr, "continuation rows");
+    auto carry = pair->slot[0].carry;
+    carry.sequence = 5U;  // left by epoch 4, two epochs back
+    expect_error(device_epoch_carry_error(next.header, carry), "another epoch", "stale carry");
+    carry = pair->slot[0].carry;
+    carry.rows = 0U;  // epoch 6 stopped
+    expect_error(device_epoch_carry_error(next.header, carry), "no continuation", "stopped predecessor");
+    carry = pair->slot[0].carry;
+    carry.rows = 2U;
+    expect_error(device_epoch_carry_error(next.header, carry), "row count", "carry width differs");
+    auto first = next;
+    first.header.epoch = 0U;
+    expect_error(device_epoch_carry_error(first.header, DeviceEpochCarry{}), "first device epoch", "epoch 0 has no carry");
 }
 
 // Two-slot steady state: the host reads epoch t - 1's record while epoch t runs and before epoch t + 1 is
 // written into the same slot; the record it reads is never the one a later epoch replaces.
 void test_double_buffer_sequence() {
     const auto pair = std::make_unique<DeviceEpochPair>();
-    std::memset(pair.get(), 0, sizeof(DeviceEpochPair));
+    init_device_epoch_pair(*pair);
     std::uint64_t ring = 0;
     std::uint32_t parity = 0;
     std::uint64_t host_read = 0;  // epochs whose record the host has read
@@ -299,7 +482,7 @@ void test_double_buffer_sequence() {
         auto& slot = pair->slot[device_epoch_slot(epoch)];
         // Before reusing the slot the host must have read the record of epoch - 2 that lives in it.
         if (epoch >= 2U) {
-            expect(device_epoch_completed(slot.completion, epoch - 2U), "slot holds epoch - 2 before reuse");
+            expect(device_epoch_completion_visible(slot, epoch - 2U), "slot holds epoch - 2 before reuse");
             expect(host_read >= epoch - 1U, "host read epoch - 2 before the slot is rewritten");
         }
         const std::uint32_t lane = 0U, token = static_cast<std::uint32_t>(epoch % 997U);
@@ -310,7 +493,9 @@ void test_double_buffer_sequence() {
         // While this epoch "runs" the host reads the previous epoch from the other slot.
         if (epoch >= 1U) {
             const auto& previous = pair->slot[device_epoch_slot(epoch - 1U)];
-            expect(device_epoch_completion_error(previous, previous.completion) == nullptr, "previous epoch readable");
+            DeviceEpochCompletion record{};
+            expect(read_device_epoch_completion(previous, epoch - 1U, record) &&
+                   device_epoch_completion_error(previous, record) == nullptr, "previous epoch readable");
             host_read = epoch;
         }
         // Device completion of this epoch: one accepted row, state committed into the other bank.
@@ -331,6 +516,8 @@ int main() {
     test_rejections();
     test_step_block_interop();
     test_completion();
+    test_completion_visibility();
+    test_carry_resolves_device_inputs();
     test_double_buffer_sequence();
     if (failures != 0) {
         std::fprintf(stderr, "device epoch tests: %d failure(s)\n", failures);

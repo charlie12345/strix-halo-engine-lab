@@ -459,6 +459,13 @@ std::shared_ptr<const Tensor> find_q4_g64(const void* original_address, std::uin
     if (tensor && tensor->rows == rows && tensor->cols == cols) return tensor;
     return nullptr;
 }
+std::shared_ptr<const Tensor> find_q4_g64_h256(const void* original_address, std::uint32_t rows, std::uint32_t cols,
+    std::uint32_t experts) noexcept {
+    if (suspended() || tap_active()) return nullptr;
+    auto tensor = find(original_address, Layout::q4_g64_h256);
+    if (tensor && tensor->rows == rows && tensor->cols == cols && tensor->experts == experts) return tensor;
+    return nullptr;
+}
 std::shared_ptr<const Tensor> find_rows(const void* original_address) noexcept {
     auto& r = registry();
     if (!r.count.load(std::memory_order_acquire)) return nullptr;

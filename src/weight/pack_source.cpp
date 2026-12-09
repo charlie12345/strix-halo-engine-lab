@@ -2,6 +2,7 @@
 
 #include "core/iu4_onfly.hpp"
 #include "core/sha256.hpp"
+#include "strix/ggml_dequant.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/weight/confined_file.hpp"
 #include "strix/weight/formats/exl3_dense.hpp"
@@ -9,6 +10,7 @@
 #include "strix/weight/formats/microscaled.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <filesystem>
 #include <iterator>
 #include <limits>
@@ -28,7 +30,7 @@ Digest256 matrix_digest(PackMatrixSource::Encoding encoding, const Digest256& co
     constexpr std::string_view tag = "strix-pack-source/v1";
     core::Sha256 hash;
     hash.update(tag.data(), tag.size());
-    constexpr char kinds[] = "-mfnxeq";
+    constexpr char kinds[] = "-mfnxeqg";
     const char kind = kinds[static_cast<std::size_t>(encoding)];
     hash.update(&kind, 1);
     append(hash, codes);
@@ -299,9 +301,52 @@ std::string packed_expert_name(std::string_view bank, std::size_t expert) {
     return std::string(bank) + "#" + std::to_string(expert);
 }
 
+Status pack_gguf_expert(const RawTensor& bank, std::size_t expert, PackMatrixSource& out) {
+    const auto block = ggml_dequant::geometry(bank.wire_type);
+    constexpr auto limit = std::numeric_limits<std::size_t>::max() / sizeof(float);
+    if (!bank.wire_dtype.empty() || !block || !bank.payload.source || bank.shape.rank != 3U)
+        return {Error::unsupported_shape, bank.name + ": expected a supported rank-3 GGUF bank"};
+    const auto experts = bank.shape.dims[0], rows = bank.shape.dims[1], cols = bank.shape.dims[2];
+    if (expert >= experts || cols == 0U || cols > limit || rows == 0U || rows > limit / cols ||
+        cols % block->block_elements != 0U)
+        return {Error::unsupported_shape, bank.name + ": invalid expert or matrix dimensions"};
+    const auto bytes = rows * (cols / block->block_elements) * block->block_bytes;
+    const auto range = bank.payload.range;
+    if (range.bytes % bytes != 0U || range.bytes / bytes != experts ||
+        range.offset > bank.payload.source->size() || range.bytes > bank.payload.source->size() - range.offset)
+        return {Error::malformed, bank.name + ": GGUF bank payload disagrees with its shape"};
+    out = {PackMatrixSource::Encoding::gguf_expert, static_cast<std::size_t>(rows), static_cast<std::size_t>(cols),
+           {bank.payload.source, {range.offset + expert * bytes, bytes}}, {}};
+    out.ggml_type = bank.wire_type;
+    return ok;
+}
+
+Status resolve_pack_matrix(const PackCheckpoint& checkpoint, std::string_view name, PackMatrixSource& out) {
+    if (const auto* tensor = checkpoint.find(name)) return PackMatrixSource::bind(checkpoint, *tensor, out);
+    const auto hash = name.rfind('#');
+    if (hash != std::string_view::npos && hash + 1U < name.size()) {
+        std::size_t expert = 0;
+        const auto first = name.data() + hash + 1U, last = name.data() + name.size();
+        const auto [end, error] = std::from_chars(first, last, expert);
+        if (error == std::errc{} && end == last && (*first != '0' || last - first == 1))
+            if (const auto* bank = checkpoint.find(name.substr(0, hash))) return pack_gguf_expert(*bank, expert, out);
+    }
+    return {Error::unsupported_shape, "checkpoint lacks " + std::string(name)};
+}
+
+static Digest256 gguf_expert_digest(std::uint32_t type, const Digest256& raw) {
+    const std::array<Byte, 4> dtype{static_cast<Byte>(type), static_cast<Byte>(type >> 8U),
+                                    static_cast<Byte>(type >> 16U), static_cast<Byte>(type >> 24U)};
+    return matrix_digest(PackMatrixSource::Encoding::gguf_expert, raw, digest_bytes({}), dtype);
+}
+
 Status PackMatrixSource::digest(Digest256& out) const {
     Digest256 raw{}, scale{};
     if (const auto s = digest_slice(codes, raw); !s) return s;
+    if (encoding == Encoding::gguf_expert) {
+        out = gguf_expert_digest(ggml_type, raw);
+        return ok;
+    }
     if (encoding == Encoding::q8_0) scale = digest_bytes({});  // the scales live in the blocks: no separate plane
     else if (encoding != Encoding::bf16)
         if (const auto s = digest_slice(scales, scale); !s) return s;
@@ -345,6 +390,23 @@ Status PackMatrixSource::decode(std::vector<float>& out, Digest256* digest_out) 
         (total_rows != rows && total_rows > limit / columns))
         return {Error::unsupported_shape, "invalid pack source row window"};
     const auto stored = total_rows * columns;
+    if (encoding == Encoding::gguf_expert) {
+        const auto block = ggml_dequant::geometry(ggml_type);
+        if (!block || columns % block->block_elements || scales.range.bytes)
+            return {Error::malformed, "invalid GGUF expert format or geometry"};
+        const auto row_bytes = ggml_dequant::row_bytes(ggml_type, columns);
+        if (codes.range.bytes != rows * row_bytes)
+            return {Error::malformed, "GGUF expert payload disagrees with its shape"};
+        std::vector<Byte> raw(rows * row_bytes);
+        if (const auto s = read_slice(codes, raw); !s) return s;
+        std::vector<float> matrix(count);
+        for (std::size_t row = 0; row < rows; ++row)
+            ggml_dequant::dequantize_row(ggml_type, std::span(raw).subspan(row * row_bytes, row_bytes),
+                                         std::span(matrix).subspan(row * columns, columns));
+        if (digest_out) *digest_out = gguf_expert_digest(ggml_type, digest_bytes(raw));
+        out = std::move(matrix);
+        return ok;
+    }
     using Block = BlockScaledE4M3<128, 128, float>;
     if ((encoding == Encoding::bf16 && (codes.range.bytes != 2U * count || scales.range.bytes)) ||
         (encoding == Encoding::q8_0 && (columns % 32U || codes.range.bytes != count / 32U * 34U || scales.range.bytes)) ||

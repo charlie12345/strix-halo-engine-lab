@@ -23,7 +23,7 @@ private:
 struct PackMatrixSource {
     // q8_0: a GGUF Q8_0 matrix (ggml type 8, rows of K/32 blocks of 34 bytes: FP16 d, 32 int8), codes = the whole
     // payload, no separate scale plane; value = float(d) * q (exact in FP32), the engines' Q8_0 dequantisation.
-    enum class Encoding { bf16, mxfp4, fp8_block, nvfp4, mxfp8, exl3, q8_0 };
+    enum class Encoding { bf16, mxfp4, fp8_block, nvfp4, mxfp8, exl3, q8_0, gguf_expert };
     Encoding encoding{};
     std::size_t rows{}, columns{};
     Slice codes, scales;
@@ -38,6 +38,7 @@ struct PackMatrixSource {
     // 128-element blocks. decode() returns the dense FP32 weight the device computes. A tensor "<base>.trellis" binds
     // together with "<base>.suh" and "<base>.svh".
     Slice output_scales{};
+    std::uint32_t ggml_type{};
 
     static Status bind(const PackCheckpoint&, const RawTensor&, PackMatrixSource&);
     static Status bind(const microscaled::MatrixView&, microscaled::RowOrder, std::size_t first,
@@ -51,6 +52,10 @@ struct PackMatrixSource {
 Status bind_pack_bank(const PackCheckpoint&, const RawTensor&, microscaled::RowOrder,
                       microscaled::ExpertSlabView&);
 Status pack_expert(const microscaled::ExpertSlabView&, std::size_t expert, PackMatrixSource&);
+// GGUF banks are indexed in logical [expert, output, input] order.
+Status pack_gguf_expert(const RawTensor&, std::size_t expert, PackMatrixSource&);
+// Exact matrix names take precedence over the canonical bank#expert spelling.
+Status resolve_pack_matrix(const PackCheckpoint&, std::string_view name, PackMatrixSource&);
 std::string packed_expert_name(std::string_view bank, std::size_t expert);
 
 }  // namespace strix::weight

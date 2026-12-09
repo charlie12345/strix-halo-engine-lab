@@ -7,6 +7,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <optional>
 #include <span>
@@ -29,7 +30,13 @@ std::unique_ptr<ConvertedPack> open_converted_pack(const std::string& pack, cons
 
 q6p::iu4::Layout copy_layout(const ConvertedPack& converted, const std::string& name, q6p::iu4::Layout requested) {
     const auto* entry = converted.pack.entry(name);
-    if (!entry || !entry->coding.coder.starts_with(core::iu4r::kCoderPrefix)) return requested;
+    const bool rotated = entry && entry->coding.coder.starts_with(core::iu4r::kCoderPrefix);
+    if (requested == q6p::iu4::Layout::q4_g64_h256 || requested == q6p::iu4::Layout::tiled_h256) {
+        if (entry && !rotated)
+            throw std::invalid_argument("converted low-bit pack: " + name + " lacks its required H256 coding");
+        return requested;
+    }
+    if (!rotated) return requested;
     if (requested != q6p::iu4::Layout::tiled && requested != q6p::iu4::Layout::tiled_h256)
         throw std::invalid_argument("converted low-bit pack: " + name + " is coded in the rotated basis (" +
                                     std::string(core::iu4r::kIdentity) + "); its consumer here does not rotate its input");
@@ -42,12 +49,11 @@ bool converted_copy(const ConvertedPack& converted, const std::string& name, std
     if (!entry) return false;
     if (copy_layout(converted, name, layout) != layout)
         throw std::invalid_argument("converted low-bit pack: " + name + " is coded in the rotated basis; load it as tiled_h256");
-    if (layout == q6p::iu4::Layout::tiled_h256 && !core::iu4r::admits(k))
+    if ((layout == q6p::iu4::Layout::tiled_h256 || layout == q6p::iu4::Layout::q4_g64_h256) && !core::iu4r::admits(k))
         throw std::invalid_argument("converted low-bit pack: " + name + ": a rotated copy needs K % 256 == 0");
-    const auto* raw = converted.checkpoint.find(name);
     weight::PackMatrixSource source;
-    if (!raw || !weight::PackMatrixSource::bind(converted.checkpoint, *raw, source) || source.rows != n || source.columns != k)
-        throw std::invalid_argument("converted low-bit pack: " + name + " has no matching Q8_0 source in the model");
+    if (!weight::resolve_pack_matrix(converted.checkpoint, name, source) || source.rows != n || source.columns != k)
+        throw std::invalid_argument("converted low-bit pack: " + name + " has no matching matrix source in the model");
     std::optional<weight::Slice> slice;
     if (const auto s = converted.pack.find(name, weight::kQ4G64WeightStorage, source, slice); !s || !slice)
         throw std::invalid_argument("converted low-bit pack: " + name + ": " + (s ? std::string("not strix.q4_g64") : s.detail));
@@ -56,11 +62,33 @@ bool converted_copy(const ConvertedPack& converted, const std::string& name, std
         throw std::invalid_argument("converted low-bit pack: " + name + ": payload is not N x K/128 q4_g64 superblocks");
     if (const auto s = weight::read_slice(*slice, std::as_writable_bytes(std::span(q4))); !s)
         throw std::invalid_argument("converted low-bit pack: " + name + ": " + s.detail);
-    if (layout == q6p::iu4::Layout::q4_g64) copy = std::move(q4);
+    if (!q6p::iu4::rows_layout(layout)) copy = std::move(q4);
     else {
         copy.resize(core::onfly::copy_bytes(n, k));
         core::onfly::q4_g64_to_copy(q4.data(), n, k, copy.data());
     }
+    return true;
+}
+
+bool converted_h256_bank(const ConvertedPack& converted, const std::string& name, std::uint32_t experts,
+    std::uint32_t rows, std::uint32_t columns, std::vector<std::uint8_t>& copy) {
+    const auto prefix = name + "#";
+    const auto& entries = converted.pack.entries();
+    const auto count = std::ranges::count_if(entries, [&](const auto& entry) { return entry.tensor.starts_with(prefix); });
+    if (count == 0) return false;
+    if (count != experts) throw std::invalid_argument("incomplete H256 expert bank: " + name);
+    std::vector<std::uint8_t> bank, matrix;
+    const auto row_bytes = weight::Q4G64Storage::row_bytes(columns);
+    if (!row_bytes || !rows || !experts || row_bytes > bank.max_size() / experts / rows)
+        throw std::invalid_argument("invalid H256 expert bank size: " + name);
+    bank.reserve(static_cast<std::size_t>(row_bytes * rows * experts));
+    for (std::uint32_t expert = 0; expert < experts; ++expert) {
+        const auto key = weight::packed_expert_name(name, expert);
+        if (!converted_copy(converted, key, rows, columns, matrix, q6p::iu4::Layout::q4_g64_h256))
+            throw std::invalid_argument("missing H256 expert: " + key);
+        bank.insert(bank.end(), matrix.begin(), matrix.end());
+    }
+    copy = std::move(bank);
     return true;
 }
 

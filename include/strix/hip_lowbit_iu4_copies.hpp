@@ -33,6 +33,9 @@ struct ConvertedPack {
 [[nodiscard]] bool converted_copy(const ConvertedPack& converted, const std::string& name, std::uint32_t n, std::uint32_t k,
                                   std::vector<std::uint8_t>& copy,
                                   q6p::iu4::Layout layout = q6p::iu4::Layout::tiled);
+// A bank is either absent or complete, in increasing checkpoint expert order.
+[[nodiscard]] bool converted_h256_bank(const ConvertedPack&, const std::string& name, std::uint32_t experts,
+    std::uint32_t rows, std::uint32_t columns, std::vector<std::uint8_t>& copy);
 // Capture one projection input in the common FP32 tap format. No work if the tensor has no tap ID.
 void tap_input(const void* original, const void* input, std::uint32_t width, bool bf16, void* stream);
 // Owns `device` (hipMalloc on `allocation_device`); the last release synchronises that device, then frees it (snapshots

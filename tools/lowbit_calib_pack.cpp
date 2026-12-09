@@ -366,7 +366,18 @@ std::map<std::string, Selection, std::less<>> select(const Args& args, const wei
             const auto rule = std::ranges::find_if(args.rules, [&](const Rule& r) {
                 return tensor.name.find(r.substring) != std::string::npos;
             });
-            if (rule != args.rules.end()) selected.emplace(tensor.name, Selection{tensor.name, rule->format, args.technique});
+            if (rule == args.rules.end()) continue;
+            if (args.rotate && rule->format == Format::q4 && tensor.wire_dtype.empty() && tensor.shape.rank == 3U) {
+                wei::PackMatrixSource first;
+                if (const auto status = wei::pack_gguf_expert(tensor, 0, first); !status)
+                    throw std::runtime_error(status.detail);
+                for (std::size_t expert = 0; expert < tensor.shape.dims[0]; ++expert) {
+                    const auto name = wei::packed_expert_name(tensor.name, expert);
+                    selected.emplace(name, Selection{name, rule->format, args.technique});
+                }
+            } else {
+                selected.emplace(tensor.name, Selection{tensor.name, rule->format, args.technique});
+            }
         }
 #if defined(STRIX_PACK_INKLING2_MINI)
         for (const auto& rule : args.experts) {
@@ -662,9 +673,7 @@ int main(int argc, char** argv) {
                 return source;
             }
 #endif
-            const auto* tensor = checkpoint.find(name);
-            if (!tensor) throw std::runtime_error("checkpoint lacks " + std::string(name));
-            if (const auto status = wei::PackMatrixSource::bind(checkpoint, *tensor, source); !status)
+            if (const auto status = wei::resolve_pack_matrix(checkpoint, name, source); !status)
                 throw std::runtime_error(status.detail);
             return source;
         };
@@ -887,6 +896,14 @@ int main(int argc, char** argv) {
                     for (const auto& name : input.consumers) {
                         const auto it = selected.find(name);
                         if (it != selected.end()) inputs.push_back(&it->second);
+                        // The routed tap currently records bank-level moments. The same moments
+                        // calibrate its selected experts, each with a separately bound source.
+                        if (args.rotate && it == selected.end()) {
+                            const auto prefix = name + "#";
+                            for (auto e = selected.lower_bound(prefix);
+                                 e != selected.end() && e->first.starts_with(prefix); ++e)
+                                inputs.push_back(&e->second);
+                        }
 #if defined(STRIX_PACK_INKLING2_MINI)
                         if (!args.inkling2_mini || name != input.name) continue;
                         const auto fused = strix::inkling2::mini_fused_expert_names(name);

@@ -25,11 +25,26 @@ struct WaveLeaf {
     unsigned ahead = 0U;
     bool fused_activation = false;
     bool paired_weights = false;  // kquant_wave_chunk only: the second of two rows reads up_weights
+    bool h256_a8 = false;         // staged H256-A8 activation and calibrated signed Q4 K64 rows
 };
 inline constexpr WaveLeaf kWaveLeafIncumbent{};
 inline constexpr WaveLeaf kWaveLeafStageH32{true, 0U};
 inline constexpr WaveLeaf kWaveLeafFusedActivation{false, 0U, true, false};
 inline constexpr WaveLeaf kWaveLeafPairedWeights{false, 0U, false, true};
+inline constexpr WaveLeaf kWaveLeafH256A8{false, 0U, true, false, true};
+
+// H256 preparation is shared by the token image and the post-activation slot images.
+template <class Input>
+__global__ void wave_rows_stage_h256_a8_kernel(const Input* input, unsigned input_stride, void* output,
+    unsigned output_stride, unsigned width, const std::uint32_t* status) {
+    if (*status != 0U) return;
+    const auto* row = input + std::size_t(blockIdx.y) * input_stride;
+    auto* out = static_cast<std::uint8_t*>(output) + std::size_t(blockIdx.y) * output_stride;
+    auto* codes = reinterpret_cast<core::iu4r_a8::ActivationWords*>(out);
+    auto* scales = reinterpret_cast<float*>(codes + width / 8U);
+    core::iu4r::stage_row_block([&](unsigned k) { return load_activation(row + k); },
+        threadIdx.x, blockIdx.x, codes, scales);
+}
 
 // One wave per input K32 block. The same transform serves serial, striped and cohort rows.
 template <class InputView, class OutputView>
@@ -497,17 +512,24 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
     if (expert >= expert_count) return;
     if constexpr (Leaf.fused_activation) {
         static_assert(Rows == 1U && Kind == WeightKind::q4_k && !Dot2 && !Leaf.stage_h32 && Leaf.ahead == 0U);
-        // One wave, one output, two tensors. Both operands use the original leaf and reduction order.
+        // One wave, one output, two tensors. Down consumes the post-activation slot.
         // Down reads only the first half of each slot, so the up projection stays in registers.
         const std::uint64_t row = static_cast<std::uint64_t>(expert) * output_width + out;
-        const std::uint64_t pair[2] = {row, row};
-        float partial[2][8] = {};
-        for (std::uint32_t chunk = 0; chunk < input_width; chunk += 256U)
-            kquant_wave_chunk<2U, Q4KBlock, kWaveLeafPairedWeights>(input, gate, input_width, pair, chunk, lane, partial, up);
-        wave_reduce_expert<Kind>(partial[0], lane);
-        wave_reduce_expert<Kind>(partial[1], lane);
-        if (lane == 0U)
-            slots[2ULL * slot * output_width + out] = routed_activation_value(partial[0][0], partial[1][0]);
+        if constexpr (Leaf.h256_a8) {
+            const auto offset = row * weight::Q4G64Storage::row_bytes(input_width);
+            const float g = core::iu4r::dot_row(static_cast<const std::uint8_t*>(gate) + offset, input, input_width, lane);
+            const float u = core::iu4r::dot_row(static_cast<const std::uint8_t*>(up) + offset, input, input_width, lane);
+            if (lane == 0U) slots[2ULL * slot * output_width + out] = routed_activation_value(g, u);
+        } else {
+            const std::uint64_t pair[2] = {row, row};
+            float partial[2][8] = {};
+            for (std::uint32_t chunk = 0; chunk < input_width; chunk += 256U)
+                kquant_wave_chunk<2U, Q4KBlock, kWaveLeafPairedWeights>(input, gate, input_width, pair, chunk, lane, partial, up);
+            wave_reduce_expert<Kind>(partial[0], lane);
+            wave_reduce_expert<Kind>(partial[1], lane);
+            if (lane == 0U)
+                slots[2ULL * slot * output_width + out] = routed_activation_value(partial[0][0], partial[1][0]);
+        }
         return;
     }
     const void* weights = role == 0U ? gate : up;
@@ -575,6 +597,22 @@ __global__ __launch_bounds__(256) void wave_rows_down_accumulate_kernel(
     const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U;
     const auto out = (static_cast<std::uint32_t>(blockIdx.x) * 8U + static_cast<std::uint32_t>(threadIdx.x) / 32U) * Rows;
     if (out >= hidden_size) return;
+    if constexpr (Leaf.h256_a8) {
+        static_assert(Rows == 1U && !Dot2);
+        float current = 0.0F;
+        for (std::uint32_t slot = 0U; slot < top_k; ++slot) {
+            const auto expert = route_indices[slot];
+            if (expert >= expert_count) return;
+            const auto row = static_cast<std::uint64_t>(expert) * hidden_size + out;
+            const auto offset = row * weight::Q4G64Storage::row_bytes(intermediate_size);
+            const auto* a8 = slots + (2ULL * slot + 1U) * intermediate_size;
+            const float dot = core::iu4r::dot_row(static_cast<const std::uint8_t*>(weights) + offset, a8,
+                intermediate_size, lane);
+            if (lane == 0U) current = current + dot * route_weights[slot];
+        }
+        if (lane == 0U) output[out] = current;
+        return;
+    }
     if constexpr (Leaf.ahead > 0U) {
         // Loads-ahead trait (launch admits intermediate_size % 256 == 0): the (slot, chunk) payloads in launch order,
         // Leaf.ahead at a time; per slot the incumbent's cleared partial, leaves, tree and `current + dot * weight`.

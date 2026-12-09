@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1957. Undocumented: 947. Unreferenced candidates: 203.
+Switches: 1959. Undocumented: 947. Unreferenced candidates: 202.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -166,7 +166,6 @@ Removal candidates, not proven dead.
 - `STRIX_QRTX_MTP_STASH`
 - `STRIX_QRTX_QSA_SCORE_SCREEN`
 - `STRIX_QSA_D256_WALK`
-- `STRIX_QSA_INDEX_DOUBLE_BUFFER`
 - `STRIX_QSA_PREFILL_SCATTER`
 - `STRIX_QUALITY_TRACE`
 - `STRIX_QWEN35_MTP_KV_CATCHUP`
@@ -270,6 +269,7 @@ Removal candidates, not proven dead.
 | `STRIX_COHORT_QSA2_MERGED` | text | site | exact | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_QSA2_VERIFY` | flag | on | exact | `docs/engine/scheduling/joint-serving-windows.md` |
 | `STRIX_COHORT_QSA_IRREGULAR` | flag | off | unclassified | `docs/engine/scheduling/joint-serving-windows.md` |
+| `STRIX_COHORT_QSA_IRREGULAR_TILE` | flag | on | exact | `docs/engine/scheduling/joint-serving-windows.md` |
 | `STRIX_COHORT_QSA_SEGMENTS` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_COHORT_ROWS` | text | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_COHORT_SHARED` | flag | on | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |

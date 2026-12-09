@@ -3,6 +3,7 @@
 #include "moe_core/hip_h32.hpp"
 #include "moe_core/wave_raw_decode.hpp"
 #include "strix/moe/h32_image.hpp"
+#include "strix/moe/routed_window_batch.hpp"
 #include "strix/weight/decoder_format.hpp"
 #include "strix/iq4_nl.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
@@ -2903,31 +2904,39 @@ __device__ __forceinline__ float known_moe_reduce_leaves(float (&leaf)[8]) {
 // projection-stage status into the summary (the incumbent status kernel); the
 // success path stores nothing before its loads, so batch metadata stays
 // scalar and the staged rows are requested ahead of the weights.
-template <unsigned G, unsigned Outs>
+template <unsigned G, unsigned Outs, bool SingleRead = false>
 __global__ __launch_bounds__(256) void known_moe_q51_union_down_kernel(KnownMoeRowsDevice view, KnownMoeCsrDevice csr,
     std::uint32_t row_count, std::uint32_t groups, const void* weights,
     std::uint32_t intermediate_size, std::uint32_t hidden_size) {
+    const bool publish_failure = blockIdx.x == 0U && blockIdx.y == 0U;
+    if constexpr (SingleRead) {
+        if (blockIdx.y >= csr.header[2] && !publish_failure) return;
+    }
     std::uint32_t failure = csr.header[0];
     for (std::uint32_t r = 0; r < row_count; ++r) failure |= *view.status[r];
     if (failure) {
-        if (blockIdx.x == 0U && blockIdx.y == 0U && threadIdx.x == 0U) csr.header[0] = failure;
+        if (publish_failure && threadIdx.x == 0U) csr.header[0] = failure;
         return;
     }
     if (blockIdx.y >= csr.header[2]) return;
-    const auto expert = csr.batch_experts[blockIdx.y];
-    const auto tile = static_cast<std::uint32_t>(blockIdx.x) / groups;
-    const auto group = static_cast<std::uint32_t>(blockIdx.x) % groups * G;
-    const auto begin = csr.batch_begins[blockIdx.y] + group, end = csr.batch_begins[blockIdx.y + 1U];
-    if (begin >= end) return;
-    const auto count = end - begin;
+    auto tile = static_cast<std::uint32_t>(blockIdx.x);
+    std::uint32_t group = 0;
+    if constexpr (!SingleRead) {
+        group = (tile % groups) * G;
+        tile /= groups;
+    }
+    const auto batch = [&] {
+        if constexpr (SingleRead) return moe::unpack_routed_window_batch(csr.batch_experts[blockIdx.y]);
+        else {
+            const auto begin = csr.batch_begins[blockIdx.y];
+            return moe::RoutedWindowBatch{csr.batch_experts[blockIdx.y], begin, csr.batch_begins[blockIdx.y + 1U] - begin};
+        }
+    }();
+    const auto end = batch.begin + batch.count;
+    const auto first_group = batch.begin + group;
+    if (first_group >= end) return;
     __shared__ __align__(16) float staged[G][768]; // intermediate_size <= 768, admitted by the host
-    // One float4 per thread and staged row, requested before the weights.
     const auto vector = 4U * static_cast<std::uint32_t>(threadIdx.x);
-    float4 row_vector[G];
-#pragma unroll
-    for (unsigned a = 0; a < G; ++a) if (a < count && vector < intermediate_size)
-        row_vector[a] = *reinterpret_cast<const float4*>(view.intermediates[csr.rows[begin + a]] +
-            static_cast<std::uint64_t>(csr.slots[begin + a]) * 2U * intermediate_size + vector);
     const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U;
     // hidden_size % (8*Outs) == 0 is admitted by the host: no wave leaves before the barrier.
     const auto first = (tile * 8U + static_cast<std::uint32_t>(threadIdx.x) / 32U) * Outs;
@@ -2935,57 +2944,73 @@ __global__ __launch_bounds__(256) void known_moe_q51_union_down_kernel(KnownMoeR
     const auto blocks_per_row = intermediate_size / 32U, quarter = lane % 4U, shift = quarter >= 2U ? 4U : 0U;
     const auto* base = static_cast<const unsigned char*>(weights);
     uint2 header[Outs][chunks], packed[Outs][chunks];
+    const auto load_weights = [&] {
 #pragma unroll
-    for (unsigned o = 0; o < Outs; ++o)
+        for (unsigned o = 0; o < Outs; ++o)
 #pragma unroll
-        for (unsigned k = 0; k < chunks; ++k) if (256U * k + 8U * lane < intermediate_size) {
-            const auto* block = base + ((static_cast<std::uint64_t>(expert) * hidden_size + first + o) * blocks_per_row + 8U * k + lane / 4U) * 24U;
-            header[o][k] = *reinterpret_cast<const uint2*>(block);
-            packed[o][k] = *reinterpret_cast<const uint2*>(block + 8U + 8U * (quarter & 1U));
-        }
+            for (unsigned k = 0; k < chunks; ++k) if (256U * k + 8U * lane < intermediate_size) {
+                const auto* block = base + ((static_cast<std::uint64_t>(batch.expert) * hidden_size + first + o) * blocks_per_row + 8U * k + lane / 4U) * 24U;
+                header[o][k] = *reinterpret_cast<const uint2*>(block);
+                packed[o][k] = *reinterpret_cast<const uint2*>(block + 8U + 8U * (quarter & 1U));
+            }
+    };
+    if constexpr (SingleRead) load_weights();
+#pragma unroll 1
+    for (auto begin = first_group; begin < end; begin += G) {
+        const auto count = end - begin;
+        float4 row_vector[G];
 #pragma unroll
-    for (unsigned a = 0; a < G; ++a) if (a < count && vector < intermediate_size)
-        *reinterpret_cast<float4*>(&staged[a][vector]) = row_vector[a];
-    __syncthreads();
-    float partial[G][Outs][8] = {};
+        for (unsigned a = 0; a < G; ++a) if (a < count && vector < intermediate_size)
+            row_vector[a] = *reinterpret_cast<const float4*>(view.intermediates[csr.rows[begin + a]] +
+                static_cast<std::uint64_t>(csr.slots[begin + a]) * 2U * intermediate_size + vector);
+        if constexpr (!SingleRead) load_weights();
 #pragma unroll
-    for (unsigned k = 0; k < chunks; ++k) {
-        const auto feature = 256U * k + 8U * lane;
-        if (feature >= intermediate_size) continue;
-        float xs[G][8];
+        for (unsigned a = 0; a < G; ++a) if (a < count && vector < intermediate_size)
+            *reinterpret_cast<float4*>(&staged[a][vector]) = row_vector[a];
+        __syncthreads();
+        float partial[G][Outs][8] = {};
 #pragma unroll
-        for (unsigned a = 0; a < G; ++a) if (a < count) {
-            const float4 x0 = *reinterpret_cast<const float4*>(&staged[a][feature]);
-            const float4 x1 = *reinterpret_cast<const float4*>(&staged[a][feature + 4U]);
-            xs[a][0] = x0.x; xs[a][1] = x0.y; xs[a][2] = x0.z; xs[a][3] = x0.w;
-            xs[a][4] = x1.x; xs[a][5] = x1.y; xs[a][6] = x1.z; xs[a][7] = x1.w;
-        }
+        for (unsigned k = 0; k < chunks; ++k) {
+            const auto feature = 256U * k + 8U * lane;
+            if (feature >= intermediate_size) continue;
+            float xs[G][8];
 #pragma unroll
-        for (unsigned o = 0; o < Outs; ++o) {
-            const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(header[o][k].x & 65535U)));
-            const float m = __half2float(__ushort_as_half(static_cast<unsigned short>(header[o][k].x >> 16U)));
-            const auto high_bits = (header[o][k].y >> (8U * quarter)) & 255U;
-            float coefficient[8];
-#pragma unroll
-            for (unsigned j = 0; j < 8U; ++j) {
-                const auto byte = ((j < 4U ? packed[o][k].x : packed[o][k].y) >> (8U * (j % 4U))) & 255U;
-                const auto low = (byte >> shift) & 15U, high = (high_bits >> j) & 1U;
-                coefficient[j] = d * static_cast<float>(low | (high << 4U)) + m;
+            for (unsigned a = 0; a < G; ++a) if (a < count) {
+                const float4 x0 = *reinterpret_cast<const float4*>(&staged[a][feature]);
+                const float4 x1 = *reinterpret_cast<const float4*>(&staged[a][feature + 4U]);
+                xs[a][0] = x0.x; xs[a][1] = x0.y; xs[a][2] = x0.z; xs[a][3] = x0.w;
+                xs[a][4] = x1.x; xs[a][5] = x1.y; xs[a][6] = x1.z; xs[a][7] = x1.w;
             }
 #pragma unroll
-            for (unsigned a = 0; a < G; ++a) if (a < count)
+            for (unsigned o = 0; o < Outs; ++o) {
+                const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(header[o][k].x & 65535U)));
+                const float m = __half2float(__ushort_as_half(static_cast<unsigned short>(header[o][k].x >> 16U)));
+                const auto high_bits = (header[o][k].y >> (8U * quarter)) & 255U;
+                float coefficient[8];
 #pragma unroll
-                for (unsigned j = 0; j < 8U; ++j) partial[a][o][j] += xs[a][j] * coefficient[j];
+                for (unsigned j = 0; j < 8U; ++j) {
+                    const auto byte = ((j < 4U ? packed[o][k].x : packed[o][k].y) >> (8U * (j % 4U))) & 255U;
+                    const auto low = (byte >> shift) & 15U, high = (high_bits >> j) & 1U;
+                    coefficient[j] = d * static_cast<float>(low | (high << 4U)) + m;
+                }
+#pragma unroll
+                for (unsigned a = 0; a < G; ++a) if (a < count)
+#pragma unroll
+                    for (unsigned j = 0; j < 8U; ++j) partial[a][o][j] += xs[a][j] * coefficient[j];
+            }
         }
-    }
 #pragma unroll
-    for (unsigned a = 0; a < G; ++a) if (a < count) {
-        auto* target = view.rawdots[csr.rows[begin + a]] + static_cast<std::uint64_t>(csr.slots[begin + a]) * hidden_size + first;
+        for (unsigned a = 0; a < G; ++a) if (a < count) {
+            auto* target = view.rawdots[csr.rows[begin + a]] + static_cast<std::uint64_t>(csr.slots[begin + a]) * hidden_size + first;
 #pragma unroll
-        for (unsigned o = 0; o < Outs; ++o) {
-            const float sum = known_moe_reduce_leaves(partial[a][o]);
-            if (lane == 0U) target[o] = sum;
+            for (unsigned o = 0; o < Outs; ++o) {
+                const float sum = known_moe_reduce_leaves(partial[a][o]);
+                if (lane == 0U) target[o] = sum;
+            }
         }
+        if constexpr (!SingleRead) break;
+        // Every wave must finish reading this activation tile before it is reused.
+        if (count > G) __syncthreads();
     }
 }
 
@@ -3316,6 +3341,10 @@ void known_moe_rows_enqueue(std::span<const ExecutionDispatchContext> rows,
     }
     const auto& first = *p.rows[0].quantized;
     if (first.a8_down_request) { window.down_type = first.a8_down_request->weight_type; window.down_weights = p.a8_down[0].weights; }
+    static const bool single_read = envcfg::flag("STRIX_MOE_WINDOW_SINGLE_READ", false);
+    window.single_read = single_read && moe::routed_window_single_read_supported(
+        count, !first.a8_down_request, moe_q4k_a8::wmma_window_enabled());
+
     moe_q4k_a8::known_rows::enqueue_window(first.request,
         std::span<const moe_q4k_a8::Bindings>(p.quantized_bindings.data(), count), p.workspace, window, stream, active);
     const auto weights = reinterpret_cast<const void*>(p.rows[0].tensors.down.runtime->address);
@@ -3327,9 +3356,15 @@ void known_moe_rows_enqueue(std::span<const ExecutionDispatchContext> rows,
     // The prologue caps float CSR batches at active, including repeated slots.
     // Keep checking status for every physical row, including padding.
     const auto groups = (active + down_group - 1U) / down_group;
-    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(known_moe_q51_union_down_kernel<down_group, down_outputs>),
-        dim3(config.hidden_size / (8U * down_outputs) * groups, active * config.top_k), dim3(256), 0, stream,
-        p.narrow(count), p.csr, count, groups, weights, config.intermediate_size, config.hidden_size);
+    if (window.single_read) {
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(known_moe_q51_union_down_kernel<down_group, down_outputs, true>),
+            dim3(config.hidden_size / (8U * down_outputs), active * config.top_k), dim3(256), 0, stream,
+            p.narrow(count), p.csr, count, 1U, weights, config.intermediate_size, config.hidden_size);
+    } else {
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(known_moe_q51_union_down_kernel<down_group, down_outputs>),
+            dim3(config.hidden_size / (8U * down_outputs) * groups, active * config.top_k), dim3(256), 0, stream,
+            p.narrow(count), p.csr, count, groups, weights, config.intermediate_size, config.hidden_size);
+    }
     check_hip(hipGetLastError(), "known-window routed rows shared-decode Q5_1 down");
     }
     const auto finish = [&]<class View, class CombineView>(const View& view, const CombineView* combined) {

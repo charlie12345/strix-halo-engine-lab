@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1976. Undocumented: 955. Unreferenced candidates: 203.
+Switches: 1977. Undocumented: 956. Unreferenced candidates: 203.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1445,6 +1445,7 @@ Removal candidates, not proven dead.
 | `STRIX_MOE_W4A4_ARM` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_MOE_W4A4_IMAGE` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_MOE_W4A4_SMOOTH` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
+| `STRIX_MOE_WINDOW_SINGLE_READ` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_MOE_WINDOW_WMMA` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_MTP_ACTIVE_ROWS` | number | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_MTP_BATCH_JOINT` | flag | off | unclassified | `docs/README.md` |

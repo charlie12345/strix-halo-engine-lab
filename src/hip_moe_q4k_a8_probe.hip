@@ -6,6 +6,7 @@
 #include "strix/hip_moe_q4k_a8_probe.hpp"
 #include "strix/hip_moe_a8_down.hpp"
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
+#include "strix/moe/routed_window_batch.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/deferred_moe_status.hpp"
 #include "strix/moe_slot_merge.hpp"
@@ -93,7 +94,7 @@ template<unsigned Assignments,class Body> __device__ __forceinline__ void each_a
     if constexpr(Assignments<=1024U){if(threadIdx.x<count)body(static_cast<unsigned>(threadIdx.x));}
     else for(unsigned a=threadIdx.x;a<count;a+=blockDim.x)body(a);
 }
-template<class Rows,unsigned Assignments>
+template<class Rows,unsigned Assignments,bool PackedBatches>
 __device__ void build_csr(const Rows& v, unsigned rows, unsigned active, unsigned experts, unsigned top_k, unsigned batch_cap) {
     const auto& csr=v.csr;
     const unsigned t=threadIdx.x,count=active*top_k;
@@ -128,7 +129,13 @@ __device__ void build_csr(const Rows& v, unsigned rows, unsigned active, unsigne
         if(t==experts-1U)csr.offsets[experts]=off+n;
         if(n) {
             csr.touched[touched]=t;atomicAdd(&hist[min(unique,8U)-1U],1U);atomicAdd(&duplicates,n-unique);atomicMax(&maximum,n);
-            for(unsigned b=0;b<nb;++b){csr.experts[batch+b]=t;csr.begins[batch+b]=off+b*cap;atomicAdd(&hist[8U+min(8U,min(cap,n-b*cap))-1U],1U);}
+            for(unsigned b=0;b<nb;++b) {
+                const unsigned begin=off+b*cap,count_in_batch=min(cap,n-b*cap);
+                if constexpr(PackedBatches)csr.experts[batch+b]=moe::pack_routed_window_batch({t,begin,count_in_batch});
+                else csr.experts[batch+b]=t;
+                csr.begins[batch+b]=begin;
+                atomicAdd(&hist[8U+min(8U,count_in_batch)-1U],1U);
+            }
         }
     }
     __syncthreads();
@@ -144,11 +151,11 @@ __device__ void build_csr(const Rows& v, unsigned rows, unsigned active, unsigne
 // Window prologue, 1024-thread CTA per row: the incumbent clear, both route
 // validators and the quantizer in their original order; status is written
 // once by thread 0. CTA `rows` builds the CSR of the first `active` rows concurrently.
-template<bool Bf16,class Rows=known_rows::PrologueRows,unsigned Assignments=known_rows::max_assignments>
+template<bool Bf16,class Rows=known_rows::PrologueRows,unsigned Assignments=known_rows::max_assignments,bool PackedBatches=false>
 __global__ void window_prologue(Rows v, unsigned rows, unsigned hidden, unsigned top_k, unsigned experts,
     unsigned clear_words, unsigned active, unsigned batch_cap) {
     const unsigned row=blockIdx.x;
-    if(row==rows){build_csr<Rows,Assignments>(v,rows,active,experts,top_k,batch_cap);return;}
+    if(row==rows){build_csr<Rows,Assignments,PackedBatches>(v,rows,active,experts,top_k,batch_cap);return;}
     __shared__ unsigned route_bits;
     if(threadIdx.x==0) route_bits=0;
     for(unsigned i=threadIdx.x;i<clear_words;i+=blockDim.x) v.clear[row][i]=0.0F;
@@ -554,12 +561,21 @@ void enqueue_quantize_only(const Request& request,const Bindings& b,hipStream_t 
 }
 namespace known_rows {
 void enqueue_prologue(const Request& request,const PrologueRows& rows,unsigned count,unsigned clear_words,hipStream_t stream,
-    unsigned active, unsigned batch_cap) {
+    unsigned active, unsigned batch_cap, bool packed_batches) {
     if(!active) active=count;
     if(count==0U||count>known_rows::max_union_rows||count*request.shape.top_k>known_rows::max_assignments||request.shape.experts>512U||active>count)
         throw std::invalid_argument("A8 window prologue geometry is invalid");
     hip_check(hipPeekAtLastError(),"A8 window prologue stale error");
-    if(request.input==InputKind::bf16)STRIX_HIP_LAUNCH(Wave32, window_prologue<true><<<count+1U,1024,0,stream>>>(rows,count,request.shape.hidden,request.shape.top_k,request.shape.experts,clear_words,active,batch_cap));
+    if(packed_batches) {
+        if(!moe::routed_window_single_read_supported(count,true,false) || batch_cap==0U || batch_cap>16U)
+            throw std::invalid_argument("single-read window prologue geometry is invalid");
+        if(request.input==InputKind::bf16) STRIX_HIP_LAUNCH(Wave32,
+            (window_prologue<true,PrologueRows,max_assignments,true><<<count+1U,1024,0,stream>>>(
+                rows,count,request.shape.hidden,request.shape.top_k,request.shape.experts,clear_words,active,batch_cap)));
+        else STRIX_HIP_LAUNCH(Wave32,
+            (window_prologue<false,PrologueRows,max_assignments,true><<<count+1U,1024,0,stream>>>(
+                rows,count,request.shape.hidden,request.shape.top_k,request.shape.experts,clear_words,active,batch_cap)));
+    } else if(request.input==InputKind::bf16)STRIX_HIP_LAUNCH(Wave32, window_prologue<true><<<count+1U,1024,0,stream>>>(rows,count,request.shape.hidden,request.shape.top_k,request.shape.experts,clear_words,active,batch_cap));
     else STRIX_HIP_LAUNCH(Wave32, window_prologue<false><<<count+1U,1024,0,stream>>>(rows,count,request.shape.hidden,request.shape.top_k,request.shape.experts,clear_words,active,batch_cap));
     hip_check(hipGetLastError(),"A8 window prologue enqueue");
 }

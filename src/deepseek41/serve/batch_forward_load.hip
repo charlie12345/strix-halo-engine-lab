@@ -1,5 +1,7 @@
 #include "batch_forward_impl.hpp"
 #include "xport/decode_eager.hpp"
+#include "strix/profile/decline.hpp"
+#include <iostream>
 
 namespace strix::deepseek41 {
 namespace {
@@ -785,8 +787,10 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
         const bool in_process = options.communicator->transport().in_process();
         const bool channel = requested_channel && !in_process;
         if (requested_channel && in_process)
-            std::fprintf(stderr, "ds41 decode xport: channel declined: both ranks in this process share one device "
-                                 "(device-waited frames need a device per rank); communicator route\n");
+            profile::record_decline({std::string(ds41::decode_xport_lever.name), "channel", "communicator",
+                profile::DeclineOrigin::load, "",
+                "both ranks in this process share one device (device-waited frames need a device per rank)"},
+                std::cerr);
         m.decode_xport = options.communicator->agree_exchange(channel, 1U, 1U,
             dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x64787074U, 0U});
         ds41::check_decode_xport_step(channel, m.decode_xport, options.slice_logits || options.gather_logits);

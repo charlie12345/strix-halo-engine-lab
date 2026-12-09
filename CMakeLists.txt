@@ -2488,6 +2488,12 @@ if(BUILD_TESTING)
     strix_target_warnings(skeleton_engine_tests)
     add_test(NAME skeleton_engine COMMAND skeleton_engine_tests "${CMAKE_CURRENT_SOURCE_DIR}/examples/skeleton_engine")
     set_tests_properties(skeleton_engine PROPERTIES LABELS "cpu;session" TIMEOUT 30)
+    # strix-serve --pair-mode over every registered family: engine-resolved, shell-resolved replica, planner refusals.
+    add_executable(strix-serve-pair-mode-tests tests/serve_pair_mode_tests.cpp)
+    target_link_libraries(strix-serve-pair-mode-tests PRIVATE strix_session_shell strix_model_registry)
+    strix_target_warnings(strix-serve-pair-mode-tests)
+    add_test(NAME strix-serve-pair-mode-tests COMMAND strix-serve-pair-mode-tests "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_tests_properties(strix-serve-pair-mode-tests PROPERTIES LABELS "cpu;session" TIMEOUT 60)
 endif()
 
 add_executable(strix-tokenize apps/tokenize_main.cpp)

@@ -176,6 +176,50 @@ void check_prompt_plan() {
         }
     CHECK(hb::vrows_flash_split(true, 2044U, 8U).batched == 4U && hb::vrows_flash_split(true, 2044U, 8U).per_row == 4U);
     static_assert(hb::kKbPadInput % 128U == 0U && hb::kKbPadInput >= 192U);
+    // Selecting rows share flash launches (shared list_run_end over the Hy4 slots): every row of a run is read by the core at the run's
+    // list + i * kIndexListStride and count + i, which must be the row's own slot (its own launch's list and count).
+    // Slots: the window's row slots (consecutive), a DFly2 capture ring (wraps), and the two mixed.
+    namespace gix = strix::attn::group_indexer;
+    constexpr std::uint32_t kSlots = 5U, kRows = 8U;
+    std::vector<std::uint32_t> window(kRows * hb::kIndexListStride), wcount(kRows), ring(kSlots * hb::kIndexListStride), rcount(kSlots);
+    const auto slot = [](std::uint32_t* list, std::uint32_t* count) {
+        return gix::ListSlot{reinterpret_cast<std::uintptr_t>(list), reinterpret_cast<std::uintptr_t>(count)};
+    };
+    const auto runs_ok = [&](const std::vector<gix::ListSlot>& s, std::uint32_t begin, std::uint32_t expect_runs) {
+        std::uint32_t runs = 0;
+        for (std::uint32_t r = begin; r < s.size();) {
+            const std::uint32_t e = gix::list_run_end(s.data(), r, static_cast<std::uint32_t>(s.size()), hb::kIndexListStride);
+            CHECK(e > r && e <= s.size());
+            for (std::uint32_t i = 0; r + i < e; ++i) {
+                CHECK(s[r].list + std::uintptr_t{i} * hb::kIndexListStride * sizeof(std::uint32_t) == s[r + i].list);
+                CHECK(s[r].count + std::uintptr_t{i} * sizeof(std::uint32_t) == s[r + i].count);
+            }
+            ++runs;
+            r = e;
+        }
+        CHECK(runs == expect_runs);
+    };
+    for (std::uint32_t begin = 0; begin < kRows; ++begin) {  // window slots: one launch for all selecting rows
+        std::vector<gix::ListSlot> s(kRows);
+        for (std::uint32_t r = 0; r < kRows; ++r) s[r] = slot(window.data() + std::size_t{r} * hb::kIndexListStride, wcount.data() + r);
+        runs_ok(s, begin, 1U);
+    }
+    for (std::uint32_t p0 = 0; p0 < kSlots; ++p0) {  // capture ring slot = position % slots: two runs when it wraps
+        std::vector<gix::ListSlot> s(4U);
+        for (std::uint32_t r = 0; r < 4U; ++r) {
+            const std::uint32_t q = (p0 + r) % kSlots;
+            s[r] = slot(ring.data() + std::size_t{q} * hb::kIndexListStride, rcount.data() + q);
+        }
+        runs_ok(s, 0U, p0 + 4U > kSlots ? 2U : 1U);
+    }
+    {  // a captured layer row between window rows, and a count slot off its stride, each end a run
+        std::vector<gix::ListSlot> s(4U);
+        for (std::uint32_t r = 0; r < 4U; ++r) s[r] = slot(window.data() + std::size_t{r} * hb::kIndexListStride, wcount.data() + r);
+        s[2] = slot(ring.data(), rcount.data());
+        runs_ok(s, 0U, 3U);
+        s[2] = slot(window.data() + 2U * hb::kIndexListStride, wcount.data() + 3U);
+        runs_ok(s, 0U, 3U);
+    }
 }
 
 // The pair invariant: the shared layer pipeline's windows (the same on every stage), each run as stage_window_plan,

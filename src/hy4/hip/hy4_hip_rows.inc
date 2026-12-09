@@ -50,6 +50,7 @@ struct VerifyRows {
     float *g = nullptr, *up = nullptr, *act = nullptr, *rlog = nullptr, *rw = nullptr, *z = nullptr, *rawdots = nullptr,
           *acc = nullptr, *routed = nullptr, *shared = nullptr, *logits = nullptr;
     std::uint32_t *ids = nullptr, *dpos = nullptr;
+    std::uint32_t *ilists = nullptr, *list_ns = nullptr;  // [max] selection list / count of the selecting rows (one launch)
     // routed experts of the window in the shared A8 union rows form (strix/moe/expert_union.hpp): per-row A8 scratch + plan
     std::uint8_t *ucodes = nullptr, *udeltas = nullptr, *usums = nullptr, *upout = nullptr, *udcodes = nullptr,
                  *uddeltas = nullptr, *udsums = nullptr, *uplan = nullptr;
@@ -99,6 +100,7 @@ void allocate_verify() {
     vr.gate = alloc<float>(R * hmax); vr.qa = alloc<float>(R * c.q_lora); vr.qv = alloc<float>(R * qmax);
     vr.ckv = alloc<float>(R * row); vr.qfull = alloc<float>(R * 64U * row); vr.qt = alloc<std::uint16_t>(R * 64U * row);
     vr.olat = alloc<float>(R * 64U * c.kv_lora); vr.o = alloc<float>(R * hmax);
+    vr.ilists = alloc<std::uint32_t>(R * kIndexListStride); vr.list_ns = alloc<std::uint32_t>(R);
     const std::size_t ff = std::max(c.dense_ff, c.shared_ff);
     vr.g = alloc<float>(R * ff); vr.up = alloc<float>(R * ff); vr.act = alloc<float>(R * ff);
     vr.rlog = alloc<float>(R * c.experts); vr.rw = alloc<float>(R * K); vr.ids = alloc<std::uint32_t>(R * K);
@@ -486,14 +488,21 @@ void attention_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f
             }
             check(hipGetLastError(), "flash verify rows launch");
         }
-        for (std::uint32_t r = fs.batched; r < n; ++r) {  // selecting rows: index_select fills the one shared list per row
-            const auto [list, count] = [&] {
-                const RowBind bind(*this, row0 + r);
-                return index_select(l, true);
-            }();
-            DsaPolicy::Args a{latent[l], list, count, kIndexListStride, 0U, 0U, 0U, g_qt + r * frow, sinks, g_olat + r * lrow};
-            strix::attn_core::sparse::launch_flash_rows<DsaPolicy, 32U>(a, DsaSpec::kGroups, s, index_list_tokens(p0 + r));
-            check(hipGetLastError(), "flash verify row launch");
+        // selecting rows: each row's index_select into its own slot (its DFly2 capture slot, else the window's row slot),
+        // then one flash launch per run of slots at one stride (list_run_end; bitwise one launch per row).
+        std::array<std::pair<std::uint32_t*, std::uint32_t*>, rows::kMaxVerifyRows> sel{};
+        std::array<gi::ListSlot, rows::kMaxVerifyRows> slots{};
+        for (std::uint32_t r = fs.batched; r < n; ++r) {
+            const RowBind bind(*this, row0 + r);
+            sel[r] = index_select(l, true, {vr.ilists + std::size_t{row0 + r} * kIndexListStride, vr.list_ns + row0 + r});
+            slots[r] = {reinterpret_cast<std::uintptr_t>(sel[r].first), reinterpret_cast<std::uintptr_t>(sel[r].second)};
+        }
+        for (std::uint32_t r = fs.batched; r < n;) {
+            const std::uint32_t run_end = gi::list_run_end(slots.data(), r, n, kIndexListStride);
+            DsaPolicy::Args a{latent[l], sel[r].first, sel[r].second, kIndexListStride, 0U, 0U, 0U, g_qt + r * frow, sinks, g_olat + r * lrow};
+            strix::attn_core::sparse::launch_flash_rows<DsaPolicy, 32U>(a, (run_end - r) * DsaSpec::kGroups, s, index_list_tokens(p0 + run_end - 1U));
+            check(hipGetLastError(), "flash verify selecting rows launch");
+            r = run_end;
         }
     });
     const auto& vb = t(blk(l, "attn_v_b.weight"));
@@ -751,14 +760,20 @@ void attention_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, t
         }
         check(hipGetLastError(), "flash verify rows launch (tp)");
     }
-    for (std::uint32_t r = split.batched; r < R; ++r) {  // indexed rows that select: the one shared list per row
-        const auto [list, count] = [&] {
-            const RowBind bind(*this, r);
-            return index_select(l, true);
-        }();
-        DsaHalfPolicy::Args a{latent[l], list, count, kIndexListStride, 0U, 0U, 0U, vr.qt + r * fs, sinks, vr.olat + r * ls};
-        strix::attn_core::sparse::launch_flash_rows<DsaHalfPolicy, 32U>(a, 1U, s, index_list_tokens(vr.p0 + r));
-        check(hipGetLastError(), "flash verify row launch (tp)");
+    // indexed rows that select: own slot per row, then one launch per run of slots (as the one-node rows form)
+    std::array<std::pair<std::uint32_t*, std::uint32_t*>, rows::kMaxVerifyRows> sel{};
+    std::array<gi::ListSlot, rows::kMaxVerifyRows> slots{};
+    for (std::uint32_t r = split.batched; r < R; ++r) {
+        const RowBind bind(*this, r);
+        sel[r] = index_select(l, true, {vr.ilists + std::size_t{r} * kIndexListStride, vr.list_ns + r});
+        slots[r] = {reinterpret_cast<std::uintptr_t>(sel[r].first), reinterpret_cast<std::uintptr_t>(sel[r].second)};
+    }
+    for (std::uint32_t r = split.batched; r < R;) {
+        const std::uint32_t run_end = gi::list_run_end(slots.data(), r, R, kIndexListStride);
+        DsaHalfPolicy::Args a{latent[l], sel[r].first, sel[r].second, kIndexListStride, 0U, 0U, 0U, vr.qt + r * fs, sinks, vr.olat + r * ls};
+        strix::attn_core::sparse::launch_flash_rows<DsaHalfPolicy, 32U>(a, run_end - r, s, index_list_tokens(vr.p0 + run_end - 1U));
+        check(hipGetLastError(), "flash verify selecting rows launch (tp)");
+        r = run_end;
     }
     const auto& vb = t(blk(l, "attn_v_b.weight"));
     const auto vb_head = row_bytes(vb.type, kl) * vd;

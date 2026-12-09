@@ -1353,7 +1353,9 @@ struct Forward::Impl {
 
     // Indexed layer past the dense range: query (q_resid = the normalised q_a), head weights, EXACT score scan of the
     // closed groups, G6 select -> ilist / list_n (511 groups + the own group's slots up to pos, ascending).
-    auto index_select(std::uint32_t l, bool retain_for_draft) -> std::pair<std::uint32_t*, std::uint32_t*> {
+    // `slot`: where the list goes when no DFly2 capture slot takes it (default: the one shared ilist / list_n).
+    auto index_select(std::uint32_t l, bool retain_for_draft, std::pair<std::uint32_t*, std::uint32_t*> slot = {})
+        -> std::pair<std::uint32_t*, std::uint32_t*> {
         namespace rp = strix::ops::rope;
         namespace gs = strix::attn_core::group_scan;
         linear(blk(l, "indexer.attn_q_b.weight"), qa, c.q_lora, kIdxHeads * kIdxDim, iq);
@@ -1365,7 +1367,10 @@ struct Forward::Impl {
                            0, s, ScanRows{gkeys[l], dpos}, static_cast<const float*>(iq), static_cast<const float*>(hwraw), skeys,
                            group_cap, hist0);
         check(hipGetLastError(), "group score launch");
-        const auto [list, count] = retain_for_draft ? dfly_capture_output(l, pos) : std::pair{ilist, list_n};
+        if (slot.first == nullptr) slot = {ilist, list_n};
+        auto out = retain_for_draft ? dfly_capture_output(l, pos) : slot;
+        if (out.first == ilist) out = slot;
+        const auto [list, count] = out;
         strix::attn_core::group_select::enqueue_select<SelectView>(strix::attn_core::group_select::PositionRows{dpos}, 1U, skeys, group_cap,
                                                                   hist0, list, count, s);
         check(hipGetLastError(), "group select launch");

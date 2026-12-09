@@ -125,9 +125,9 @@ int main() try {
     const auto tall = [](const char* key) -> const char* {
         return std::string_view(key) == "STRIX_PREFILL_INDEX_SCORE_WMMA" ? "2" : nullptr;
     };
-    const auto tall_mask = 1U | score | kPrefillIndexScoreTall;
+    const auto tall_mask = kPrefillOptionsReady | score | kPrefillIndexScoreTall;
     require(resolve_prefill_options(tall) == tall_mask, "tall arm lost its score variant");
-    require(prefill_identity_name(tall_mask, 0U, 0U) == "fp16-v1+hcout16+idxscore16-tall-v1", "tall score tag");
+    require(prefill_identity_name(tall_mask, 0U, 0U) == "fp16-v1+hcout16+idxscore16-tall-v1+pkt-v1", "tall score tag");
     require(resolve_prefill_options(tall, false, score) == kPrefillOptionsReady && resolve_prefill_options(tall, true) == 0U,
         "tall score restores incumbent with individual and master OFF");
     using Tile = QsaTallScoreTile;

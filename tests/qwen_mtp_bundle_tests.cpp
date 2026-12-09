@@ -574,7 +574,7 @@ int main(int argc,char** argv) try {
     }
     const MtpBundleSetupRetry identity_test_state;
     detail::prefill_identity_override()={};
-    env("STRIX_PREFILL_EXACT_FP16","");env("STRIX_PREFILL_HC_OUTPUT_WMMA","1");
+    env("STRIX_PREFILL_EXACT_FP16","");env("STRIX_PREFILL_HC_OUTPUT_WMMA","1");env("STRIX_PREFILL_PROMPT_PACKET","1");
     // This block checks the retry's identity bookkeeping (override, runtime mask, receipt), so it names EXACT: no --profile
     // is the FAST preset, whose rows the app exports to the process environment before the runtime mask is read, which
     // this harness does not do.

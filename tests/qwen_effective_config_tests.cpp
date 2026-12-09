@@ -198,13 +198,14 @@ qwen::profile::Inputs measured_profile(qwen::profile::Inputs inputs = {}) {
     using strix::profile::LadderRow;
     using strix::profile::Name;
     using strix::profile::Phase;
-    static std::array<LadderRow, 3> rows{{
+    static std::array<LadderRow, 4> rows{{
         {"qsa_budget", "1536", Name::fast, Phase::prefill, "fixture", 1, 1, 1, 1, 1.1, 0.01, "fixture"},
         {"moe_route_bf16", "1", Name::fast, Phase::prefill, "fixture", 1, 1, 1, 1, 1.1, 0.01, "fixture"},
         {"gdn_fp16_chunk", "1", Name::fast, Phase::prefill, "fixture", 1, 1, 1, 1, 1.1, 0.01, "fixture"},
+        {"prompt_packet", "1", Name::fast, Phase::prefill, "fixture", 1, 1, 1, 1, 1.1, 0.01, "fixture"},
     }};
     // Each row names the execution it was measured over (LadderArms::over) under these inputs.
-    static std::array<std::string, 3> references{};
+    static std::array<std::string, 4> references{};
     inputs.regime = {Phase::prefill, 1, 1, "fixture", "fixture-exec"};
     inputs.ladder = {};
     const auto unmeasured = qwen::profile::resolve(Name::fast, inputs);
@@ -4869,7 +4870,7 @@ int main(int argc, char** arguments) {
                 });
                 expect(enabled ? exported.at(candidate_key) == "1" &&
                     exported.at("STRIX_QWEN_PROFILE_OWNED_moe_route_bf16") == "fast:provisional:1" :
-                    exported.size() == 3U && exported.at("STRIX_PREFILL_HC_OUTPUT_WMMA") == "0" &&
+                    exported.size() == 4U && exported.at("STRIX_PREFILL_HC_OUTPUT_WMMA") == "0" &&
                     exported.at("STRIX_PREFILL_PROMPT_PACKET") == "0",
                     "native CLI exports storage only after route admission");
                 expect(got.error.empty() && got.options.prefill_moe_route_bf16 == enabled,

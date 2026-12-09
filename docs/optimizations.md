@@ -40,6 +40,14 @@
 
 Each fold keeps the reply bits of the separate launches and has a switch to turn it off: `STRIX_HIP_TAIL_READOUT` (the next residual readout as the O-projection tail's last-block epilogue; the epilogue also stores the next layer-input norm), `STRIX_HIP_CONTROLLER_SITE` (the one-row controller site q/k/v + down -> gate as one launch), `STRIX_INK_HIP_RMS_SET` (the norms of one site as one launch; prefill), `STRIX_SCREENED_HEAD_PICK_FOLD` (the screened head pick in pass 2), `STRIX_HEAD_RESCORE_SELECT_FOLD` (the rescore select in its histogram), `STRIX_HEAD_RESCORE_SCATTER_FOLD` (the rescore scatter as the pass-2 epilogue) and `STRIX_HIP_EMBED_NORM_FOLD` (the decode embedding gather as the embed-norm prologue). `=0` restores the separate launch.
 
+`STRIX_HIP_STEP_EPILOGUE` (default on, exact) runs the captured one-row attention step with the output gate as the
+attention output store's epilogue and the split merge inside the flash. It removes the gate and combine launches. The
+fold applies only to BF16 attention layers. FAST and TURBO bind the low-bit attention pack and therefore keep
+the incumbent step. On gfx1151 with EXACT, a p5k prompt and 256 generated tokens, decode fell from 8,512 to 8,498 ms
+with identical ids. `=0` restores the separate launches. `STRIX_HIP_STEP_PROLOGUE=1` (default off) also folds the
+grouped glue into the step. Its fused kernel uses 256 VGPRs and 480 bytes of scratch on gfx1151, and decode with it
+is 6.8 % slower, so it stays opt-in until its register pressure is fixed.
+
 ### Inkling 2 Mini HIP split residual schedule (turbo-wide plain, same bits)
 
 `STRIX_HIP_RESIDUAL_SPLIT=1` runs the one-row decode residual readout and the read+norm transition on eight workgroups

@@ -2472,12 +2472,15 @@ private:
     mini_gpu::Buffer<unsigned> tail_readout_counter_{1U};
     const core::residual_mix::ReadoutTail<moe_core::r1_tail::ConvResidualTail<kConvTaps>, core::residual_mix::TransitionNormAfter>* attention_readout_tail_{};
     // attention step epilogue (one-row step): output gate in the attention output store and the split merge in the
-    // flash (attn_core::dense::PreparedBf16StepEpilogue). Default OFF pending its device A/B; STRIX_HIP_STEP_EPILOGUE=1 opts in (the separate gate and combine launches otherwise).
-    bool step_epilogue_switch_ = env_flag_default_off("STRIX_HIP_STEP_EPILOGUE");
+    // flash (attn_core::dense::PreparedBf16StepEpilogue). Default ON (exact, same ids and logits; gfx1151 EXACT p5k
+    // decode -0.16 %); admitted only on BF16 attention layers. STRIX_HIP_STEP_EPILOGUE=0 restores the separate gate and
+    // combine launches.
+    bool step_epilogue_switch_ = env_flag_default_on("STRIX_HIP_STEP_EPILOGUE");
     mini_gpu::Buffer<unsigned> step_merge_tickets_{kKvHeads};
     // attention step prologue (one-row step, with the epilogue): the grouped glue inside the step's flash
     // (attn_core::PreparedGqaGlueDeferral); the clipped query and relative features go to these buffers.
-    // Default OFF pending its device A/B; STRIX_HIP_STEP_PROLOGUE=1 opts in (the grouped glue launch otherwise).
+    // Default OFF: its fused flash spills on gfx1151 (256 VGPR, 480 B scratch; EXACT p5k decode +6.8 %);
+    // STRIX_HIP_STEP_PROLOGUE=1 opts in (the grouped glue launch otherwise).
     bool step_prologue_switch_ = env_flag_default_off("STRIX_HIP_STEP_PROLOGUE");
     mini_gpu::Buffer<float> step_query_{kQueryWidth};
     mini_gpu::Buffer<float> step_relative_{kQueryHeads * kRelativeWidth};

@@ -234,7 +234,9 @@ void exact_case(hipStream_t stream, Site site, unsigned rows, std::uint32_t widt
     Fixture f(site, panel_rows ? panel_rows : rows, width, outputs);
     for (unsigned flavor = 0; flavor < flavors; ++flavor) {
         f.prepare(flavor);
-        const auto expected = f.run(Mode::row_loop, stream, rows);
+        // The row-loop reference runs every panel row (the QSA/shared diagnostics admit 1/2/4/8/... views); each
+        // row is computed alone, so the live rows' reference bytes do not depend on the panel height.
+        const auto expected = f.run(Mode::row_loop, stream);
         for (unsigned repeat = 0; repeat < 2U; ++repeat) {
             const auto actual = f.run(Mode::rows, stream);
             for (unsigned r = 0; r < rows; ++r)

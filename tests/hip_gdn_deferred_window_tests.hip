@@ -165,6 +165,9 @@ struct Fixture {
             upload(dt, uniform<float>(heads, -1.0F, 1.0F, rng)); upload(a, uniform<float>(heads, -2.0F, -0.3F, rng));
             upload(norm, uniform<float>(dim, 0.5F, 1.5F, rng));
         }
+        // New weights, possibly at a freed fixture's addresses: the q8_rows lane form (32+ row cohorts) must not
+        // reuse an image repacked from the previous fixture's weights.
+        strix::testing::invalidate_gdn_projection_weights();
         control = owner.allocate(sizeof(GdnRowSpanControl));
         state0 = uniform<float>(state_floats, -0.2F, 0.2F, rng);
         state_image0 = state_image(state0, type);

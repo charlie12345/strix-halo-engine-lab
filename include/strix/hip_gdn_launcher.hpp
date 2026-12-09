@@ -223,6 +223,11 @@ void gdn_known_window_rows_projection_probe(GdnKnownWindowProjectionDirection,
     std::span<const GdnKnownWindowProjectionView> output,
     std::uint32_t width, std::uint32_t outputs, void* stream,
     GdnKnownWindowRowsProbeMode mode = GdnKnownWindowRowsProbeMode::rows);
+namespace testing {
+// The q8_rows lane form caches its repacked weight images by weight address. A fixture that frees GDN weights
+// and allocates new ones (the allocator may return the same addresses) calls this after uploading them.
+void invalidate_gdn_projection_weights();
+}  // namespace testing
 // T = 1..8 rows of the dense A8 sites with GSQ-RCO typed segments (ggml types, 8 = Q8_0) through the engine's own
 // site types and q8_rows::launch: bf16_to_fp32 = the input site (1..4 segments, output[m * rows + r]),
 // fp32_to_bf16 = the output site (one segment, output[r]).

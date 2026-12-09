@@ -6220,6 +6220,7 @@ void enqueue_gdn_wide_projection_probe(bool bf16, GdnKnownWindowRowsProbeMode mo
     }
     check_hip(hipGetLastError(), "GDN wide-window diagnostic projection launch");
 }
+void testing::invalidate_gdn_projection_weights() { q8_rows::invalidate_lane_weights(); }
 void gdn_known_window_rows_projection_probe(GdnKnownWindowProjectionDirection direction,
     std::span<const GdnKnownWindowProjectionView> input, GdnKnownWindowProjectionView weights,
     std::span<const GdnKnownWindowProjectionView> output, std::uint32_t width, std::uint32_t outputs, void* stream,

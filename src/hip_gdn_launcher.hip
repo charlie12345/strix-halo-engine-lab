@@ -1052,6 +1052,12 @@ inline bool tiled_prefix_enabled() {
     static const bool on = strix::envcfg::flag("STRIX_QPF2K_GDN_TILED_PREFIX", true);
     return on;
 }
+// STRIX_QPF2K_GDN_OUT_TILED_PREFIX=0 disables the tiled prefix for GDN output projection and core16
+// independently (STRIX_QPF2K_GDN_TILED_PREFIX=0 disables both input and output tiled prefixes).
+inline bool tiled_out_prefix_enabled() {
+    static const bool on = strix::envcfg::flag("STRIX_QPF2K_GDN_OUT_TILED_PREFIX", true);
+    return tiled_prefix_enabled() && on;
+}
 struct GdnOutputTiledSite {
     using Input = float;
     const unsigned char* input0;
@@ -2188,6 +2194,7 @@ struct GdnFp16NormEpilogue {
     float* a8_deltas;
     _Float16* core16;
     std::uint32_t core16_pitch;
+    std::uint32_t core16_rows;
     unsigned* core16_overflow;
     __device__ void weights(unsigned lane, float (&w)[4]) const {
 #pragma unroll
@@ -2206,7 +2213,7 @@ struct GdnFp16NormEpilogue {
             const auto channel = part * 32U + lane;
             const float gate_value = 1.0F / (1.0F + expf(-z[part]));
             const float result = value[part] * inv * w[part] * gate_value;
-            if (core16) {
+            if (core16 && row < core16_rows) {
                 _Float16* const part16 = strix::core::wave_row(core16, row * core16_pitch + head * head_dim + part * 32U);
                 part16[lane] = static_cast<_Float16>(result);
                 const auto bad = __ballot(isfinite(result) && !(fabsf(result) <= 65504.0F));
@@ -4408,6 +4415,7 @@ const void* qpf2k_dispatch_core(bool compact) {
 struct Qpf2kCore16Route {
     GdnOutputTiledSite site{};
     _Float16* a16 = nullptr;                 // non-null only after a supported lean core selects this route
+    std::uint32_t rows = 0U;                 // leading rows handled by core16 (count, or wmma_prefix_rows on off-grid calls)
     unsigned form = 4U, raster = 2U;
 };
 // CORE16 row pitch: the dense value width value_heads x value_head_dim (GdnHeadDims) plus the tiled reader's pad, the
@@ -4595,7 +4603,7 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
                 : (four
                 ? (dispatch ? fits16.template operator()<4U, 1U>() && fits16.template operator()<4U, 2U>() : fits16.template operator()<4U, 3U>())
                 : (dispatch ? fits16.template operator()<2U, 1U>() && fits16.template operator()<2U, 2U>() : fits16.template operator()<2U, 3U>())));
-            if (f16) core16->a16 = qpf2k_core16_scratch(stream, count, qpf2k_core16_pitch(first));
+            if (f16) core16->a16 = qpf2k_core16_scratch(stream, core16->rows, qpf2k_core16_pitch(first));
             // Chunk-16 core: the dispatched 2-column block pairs (Nan 2 / Nan 1) with 16-row chunks and one stage (half the
             // barriers and norm exchanges per row; the same per-row work, bit-identical outputs, so the choice is per call)
             // when the call's rows are a multiple of 16 (both modes: same capacity admission): padded rows (Opt 6) if they fit,
@@ -4662,6 +4670,7 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
             if (f16) {
                 xch.core16 = core16->a16;
                 xch.core16_pitch = qpf2k_core16_pitch(first);
+                xch.core16_rows = core16->rows;
                 xch.core16_overflow = q8_rows::dense_f16_overflow_counter();
             }
             void* args[] = {&rows_arg, &count_arg, &state_arg, &key_heads_arg, &conv_arg, &conv_w_arg, &conv_kind_arg, &norm_w, &norm_kind,
@@ -4779,11 +4788,12 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
         GdnFp16NormEpilogue epilogue{strided, reinterpret_cast<const void*>(first.tensors.norm.runtime->address),
             small_weight_kind(first.tensors.norm.manifest->ggml_type), first.head_dim, first.value_heads,
             config.model.rms_norm_epsilon, fused_a8 ? fused_a8->codes : nullptr, fused_a8 ? fused_a8->deltas : nullptr,
-            nullptr, 0U, nullptr};
+            nullptr, 0U, 0U, nullptr};
         if (core16 && !fused_a8) {
-            core16->a16 = qpf2k_core16_scratch(stream, count, qpf2k_core16_pitch(first));
+            core16->a16 = qpf2k_core16_scratch(stream, core16->rows, qpf2k_core16_pitch(first));
             epilogue.core16 = core16->a16;
             epilogue.core16_pitch = qpf2k_core16_pitch(first);
+            epilogue.core16_rows = core16->rows;
             epilogue.core16_overflow = q8_rows::dense_f16_overflow_counter();
         }
         if (config.recurrent_storage == GdnRecurrentStorage::value_key)
@@ -5097,6 +5107,9 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
     const std::uint32_t dense_rows_lead = dense_rows_walk ? count / dense_rows_env * dense_rows_env : 0U;
     const std::uint32_t tiled_in_rows = tiled_rows ? count : ((!tiled_form || !tiled_prefix_enabled()) ? 0U :
         dense_rows_lead + prompt_tail::wmma_prefix_rows(count - dense_rows_lead, tail_ladder, tail_policy));
+    // Output projection keeps the ladder walk (no dense_rows_lead): its tiled prefix is wmma_prefix_rows(count).
+    const std::uint32_t tiled_out_rows = tiled_rows ? count : ((!tiled_form || !tiled_out_prefix_enabled()) ? 0U :
+        prompt_tail::wmma_prefix_rows(count, tail_ladder, tail_policy));
     // Causal core. STRIX_GDN_PREFILL_ROWS=0 keeps the per-tile gates and the serial prepare/recurrence/norm
     // kernels; STRIX_GDN_PREFILL_CHECK=1 runs both on the same inputs and compares every written byte.
     static const bool rows_env = strix::envcfg::flag("STRIX_GDN_PREFILL_ROWS", true);
@@ -5204,7 +5217,9 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
             const int n = v ? std::atoi(v) : 2048;
             return n >= 0 ? static_cast<std::uint32_t>(n) : 2048U;
         }();
-        if (!tiled_rows || code_epoch || config.prefill_g64_out || !q8_rows::tiled::site_enabled(2U) || count < minimum ||
+        const std::uint32_t core16_rows = tiled_out_rows;
+        if (!core16_rows || code_epoch || config.prefill_g64_out || !q8_rows::tiled::site_enabled(2U) ||
+            core16_rows < minimum || core16_rows < q8_rows::tiled::min_rows(2U) || core16_rows < q8_rows::tiled::min_rows() ||
             first.head_dim != GdnHeadDims::value_head_dim || first.value_width != GdnHeadDims::value_width(first.value_heads))
             return false;  // CORE16 writers stage value_heads x value_head_dim per row (any head count) at qpf2k_core16_pitch
         hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
@@ -5217,7 +5232,8 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
         out.width = first.value_width; out.outputs = first.hidden;
         out.input0 = reinterpret_cast<const unsigned char*>(first.workspace.core); out.input_stride = si;
         out.output0 = reinterpret_cast<unsigned char*>(first.output.address); out.output_stride = so;
-        if (!q8_rows::tiled::supported(out, count, q8_rows::tiled::kPre)) return false;
+        if (!q8_rows::tiled::supported(out, core16_rows, q8_rows::tiled::kPre)) return false;
+        core16.rows = core16_rows;
         core16.form = static_cast<decltype(core16.form)>(strix::env_choice("STRIX_QPF2K_GDN_CORE16_FORM", 4, {"0", "1", "2", "3", "4"}));
         static const auto raster = [] {
             const char* v = ::strix::levers::raw("STRIX_QPF2K_GDN_CORE16_RASTER");
@@ -5227,35 +5243,37 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
         core16.raster = raster;
         return true;                        // the core still must select a resident F16 lean variant
     };
-    const auto tiled_out = [&]() {
+    const auto tiled_out = [&]() -> std::uint32_t {
         if (core16.a16) {
             // Same FP16 bits and K16 order as inline FP32 staging. Forms 3/4 have the same per-output arithmetic;
             // the fixture gates forms 0..4 bitwise in kPre and inline modes. Bypass launch()'s conversion/form policy.
-            q8_rows::tiled::launch_projection<GdnOutputTiledSite, q8_rows::tiled::kPre>(core16.site, count, stream, false,
+            q8_rows::tiled::launch_projection<GdnOutputTiledSite, q8_rows::tiled::kPre>(core16.site, core16.rows, stream, false,
                 core16.form, core16.raster, core16.a16);
             check_hip(hipGetLastError(), "qpf2k GDN core16 output projection launch");
             static std::once_flag once;
             std::call_once(once, [&] {
-                std::fprintf(stderr, "qpf2k GDN core16: fp16 core rows + output projection form %u raster %u rows %u\n",
-                    core16.form, core16.raster, count);
+                std::fprintf(stderr, "qpf2k GDN core16: fp16 core rows + output projection form %u raster %u rows %u/%u\n",
+                    core16.form, core16.raster, core16.rows, count);
             });
-            return true;
+            return core16.rows;
         }
-        if (!tiled_rows || config.prefill_g64_out || !q8_rows::tiled::site_enabled(2U)) return false;
+        const std::uint32_t rows_t = tiled_out_rows;
+        if (!rows_t || config.prefill_g64_out || !q8_rows::tiled::site_enabled(2U) ||
+            rows_t < q8_rows::tiled::min_rows(2U) || rows_t < q8_rows::tiled::min_rows()) return 0U;
         std::uint64_t si = 0, so = 0;
         if (!uniform(0U, count, [](const auto& row) { return static_cast<const void*>(row.workspace.core); }, si) ||
             !uniform(0U, count, [](const auto& row) { return reinterpret_cast<const void*>(row.output.address); }, so))
-            return false;
-        if (code_epoch && first.tensors.out.manifest->ggml_type != 8U) return false;
+            return 0U;
+        if (code_epoch && first.tensors.out.manifest->ggml_type != 8U) return 0U;
         GdnOutputTiledSite out{};
         out.segments = q8_rows::segments({{reinterpret_cast<const void*>(first.tensors.out.runtime->address), first.hidden}});
         out.width = first.value_width; out.outputs = first.hidden;
         out.input0 = reinterpret_cast<const unsigned char*>(tiles[0][0].workspace.core); out.input_stride = si;
         out.output0 = reinterpret_cast<unsigned char*>(tiles[0][0].output.address); out.output_stride = so;
-        if (!q8_rows::tiled::supports_prefill_operand(out, count, code_epoch)) return false;
-        q8_rows::tiled::launch_prefill_operand(out, count, stream, code_epoch);
+        if (!q8_rows::tiled::supports_prefill_operand(out, rows_t, code_epoch)) return 0U;
+        q8_rows::tiled::launch_prefill_operand(out, rows_t, stream, code_epoch);
         check_hip(hipGetLastError(), "GDN prefill tiled output projection launch");
-        return true;
+        return rows_t;
     };
     const auto each_width = [&](auto&& project, auto&& strided, std::size_t start = 0U) {
         for (std::size_t t = start; t < tiles.size();) {
@@ -5335,7 +5353,8 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
             enqueue_gdn_prefill_core_rows(tiles, strided, input_stride, config, fused_a8, qpf2k_gdn_parts(),
                 core16_candidate ? &core16 : nullptr, x16, projection_edges);
         } else enqueue_gdn_prefill_core_tiles(tiles, strided, config);
-        if (!tiled_out()) each_width(project_out, none);
+        const std::uint32_t out_done = tiled_out();
+        if (out_done < count) each_width(project_out, none, out_done / 8U);
         return;
     }
     const GdnPrefillSnapshot inputs(first, strided, count, false);
@@ -5351,7 +5370,8 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
         static_cast<unsigned long long>(reference.bytes.size()), static_cast<unsigned long long>(differ),
         mismatch == UINT64_MAX ? -1LL : static_cast<long long>(mismatch));
     if (differ) throw std::runtime_error("GDN prefill row kernels differ from the tile/serial kernels");
-    if (!tiled_out()) each_width(project_out, none);
+    const std::uint32_t out_done = tiled_out();
+    if (out_done < count) each_width(project_out, none, out_done / 8U);
 }
 }  // namespace
 

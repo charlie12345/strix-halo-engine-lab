@@ -537,6 +537,7 @@ struct NormExchange {
     const unsigned* decay_nan;               // the call's decay-NaN flag (gdn_decay_nan_kernel); read only when Nan is 1 or 2
     _Float16* core16 = nullptr;              // owned compact output rows (F16 lean core only)
     std::uint32_t core16_pitch = 0;          // halves per row, tiled::scratch_pitch(value_width)
+    std::uint32_t core16_rows = 0;           // leading rows written to core16; tail rows >= core16_rows keep FP32 rows.core
     unsigned* core16_overflow = nullptr;     // dense FP16 diagnostic: one count per aligned group of 8
     float* state_out;                        // Nan 4 (witness): final recurrent state written here (live layout)
     std::uint16_t* conv_out;                 // Nan 4: v conv history written here (conv_state layout)
@@ -946,13 +947,15 @@ void gdn_core_kernel(GdnPrefillRows rows, std::uint32_t count, float* state, std
                 const float normed = gated_norm_product(outs[r][part * 32U + lane], inv, pending_nw[part], gate_value);
                 if constexpr (Witness) nan_seen |= is_nan_bits(normed);
                 if constexpr (F16) {
-                    // Same FP32 value and RNE conversion as tiled kF32 staging; no FP32 reader on this route.
-                    xch.core16[static_cast<std::uint64_t>(first + r) * xch.core16_pitch + value_head * 128U + channel] =
-                        static_cast<_Float16>(normed);
-                    // Each aligned 8-lane group is one row's 8 consecutive channels (including across heads).
-                    const auto bad = __ballot(isfinite(normed) && !(fabsf(normed) <= 65504.0F));
-                    if (bad != 0ULL && lane % 8U == 0U && ((bad >> lane) & 0xffULL) != 0ULL)
-                        atomicAdd(xch.core16_overflow, 1U);
+                    if (first + r < xch.core16_rows) {
+                        // Same FP32 value and RNE conversion as tiled kF32 staging; no FP32 reader for prefix rows.
+                        xch.core16[static_cast<std::uint64_t>(first + r) * xch.core16_pitch + value_head * 128U + channel] =
+                            static_cast<_Float16>(normed);
+                        // Each aligned 8-lane group is one row's 8 consecutive channels (including across heads).
+                        const auto bad = __ballot(isfinite(normed) && !(fabsf(normed) <= 65504.0F));
+                        if (bad != 0ULL && lane % 8U == 0U && ((bad >> lane) & 0xffULL) != 0ULL)
+                            atomicAdd(xch.core16_overflow, 1U);
+                    } else rows.core[base + channel] = normed;
                 } else rows.core[base + channel] = normed;
             }
         }
@@ -1251,13 +1254,15 @@ void gdn_core_kernel(GdnPrefillRows rows, std::uint32_t count, float* state, std
                         const float gate_value = 1.0F / (1.0F + expf(-zv[i][part]));
                         const float normed = gated_norm_product(own[i][part], inv, nw[part], gate_value);   // outs[r][part * 32 + lane]
                         if constexpr (F16) {
-                            // Same FP32 value and RNE conversion as tiled kF32 staging; no FP32 reader on this route.
-                            xch.core16[static_cast<std::uint64_t>(first + r) * xch.core16_pitch + value_head * 128U + channel] =
-                                static_cast<_Float16>(normed);
-                            // Each aligned 8-lane group is one row's 8 consecutive channels (including across heads).
-                            const auto bad = __ballot(isfinite(normed) && !(fabsf(normed) <= 65504.0F));
-                            if (bad != 0ULL && lane % 8U == 0U && ((bad >> lane) & 0xffULL) != 0ULL)
-                                atomicAdd(xch.core16_overflow, 1U);
+                            if (first + r < xch.core16_rows) {
+                                // Same FP32 value and RNE conversion as tiled kF32 staging; no FP32 reader for prefix rows.
+                                xch.core16[static_cast<std::uint64_t>(first + r) * xch.core16_pitch + value_head * 128U + channel] =
+                                    static_cast<_Float16>(normed);
+                                // Each aligned 8-lane group is one row's 8 consecutive channels (including across heads).
+                                const auto bad = __ballot(isfinite(normed) && !(fabsf(normed) <= 65504.0F));
+                                if (bad != 0ULL && lane % 8U == 0U && ((bad >> lane) & 0xffULL) != 0ULL)
+                                    atomicAdd(xch.core16_overflow, 1U);
+                            } else rows.core[base + channel] = normed;
                         } else rows.core[base + channel] = normed;
                     }
                 }
@@ -1319,13 +1324,15 @@ void gdn_core_kernel(GdnPrefillRows rows, std::uint32_t count, float* state, std
                         const float normed = gated_norm_product(outs[r][part * 32U + lane], inv, nw[part], gate_value);
                         if constexpr (Witness) nan_seen |= is_nan_bits(normed);
                         if constexpr (F16) {
-                            // Same FP32 value and RNE conversion as tiled kF32 staging; no FP32 reader on this route.
-                            xch.core16[static_cast<std::uint64_t>(first + r) * xch.core16_pitch + value_head * 128U + channel] =
-                                static_cast<_Float16>(normed);
-                            // Each aligned 8-lane group is one row's 8 consecutive channels (including across heads).
-                            const auto bad = __ballot(isfinite(normed) && !(fabsf(normed) <= 65504.0F));
-                            if (bad != 0ULL && lane % 8U == 0U && ((bad >> lane) & 0xffULL) != 0ULL)
-                                atomicAdd(xch.core16_overflow, 1U);
+                            if (first + r < xch.core16_rows) {
+                                // Same FP32 value and RNE conversion as tiled kF32 staging; no FP32 reader for prefix rows.
+                                xch.core16[static_cast<std::uint64_t>(first + r) * xch.core16_pitch + value_head * 128U + channel] =
+                                    static_cast<_Float16>(normed);
+                                // Each aligned 8-lane group is one row's 8 consecutive channels (including across heads).
+                                const auto bad = __ballot(isfinite(normed) && !(fabsf(normed) <= 65504.0F));
+                                if (bad != 0ULL && lane % 8U == 0U && ((bad >> lane) & 0xffULL) != 0ULL)
+                                    atomicAdd(xch.core16_overflow, 1U);
+                            } else rows.core[base + channel] = normed;
                         } else rows.core[base + channel] = normed;
                     }
                 }

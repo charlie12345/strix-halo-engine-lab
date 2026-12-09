@@ -1494,6 +1494,7 @@
 {"STRIX_QPF2K_GDN_GATES_BATCH", "flag", "off", "unclassified", "docs/engine/optimization-table.md"},
 {"STRIX_QPF2K_GDN_KR_G", "text", "site", "unclassified", ""},
 {"STRIX_QPF2K_GDN_KR_OPT", "text", "site", "unclassified", ""},
+{"STRIX_QPF2K_GDN_OUT_TILED_PREFIX", "flag", "on", "unclassified", ""},
 {"STRIX_QPF2K_GDN_PARTS", "text", "site", "unclassified", "docs/optimizations.json"},
 {"STRIX_QPF2K_GDN_PROJECTION_CONV", "text", "site", "unclassified", "docs/engine/kernels/gdn-fp16-chunk.md"},
 {"STRIX_QPF2K_GDN_TILED_PREFIX", "flag", "on", "unclassified", ""},

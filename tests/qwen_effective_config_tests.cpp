@@ -5240,6 +5240,32 @@ int main(int argc, char** arguments) {
                     automatic_owner.t16k_policy_source==automatic_prompt.t16k_policy_source,
                     "automatic T16384 threshold is one rule for both callers");
             }
+            // Opt-in single-pass T=16384 ceiling for 8192 < M <= 16384 (STRIX_QPF2K_T16K_SINGLE_PASS=1).
+            {
+                const Environment single_pass_env{{"STRIX_QPF2K_T16K_SINGLE_PASS", "1"}};
+                Options opt_in_11k = http.options, default_11k = http.options, opt_in_16k = http.options,
+                    opt_in_8k = http.options, blocked_off = http.options, blocked_serve = http.options;
+                const auto r_opt_11k = resolve_prompt_route(opt_in_11k, single_pass_env, capabilities, PromptRouteShape{11664U});
+                const auto r_def_11k = resolve_prompt_route(default_11k, Environment{}, capabilities, PromptRouteShape{11664U});
+                const auto r_opt_16k = resolve_prompt_route(opt_in_16k, single_pass_env, capabilities, PromptRouteShape{16384U});
+                const auto r_opt_8k = resolve_prompt_route(opt_in_8k, single_pass_env, capabilities, PromptRouteShape{8192U});
+                const auto r_off = resolve_prompt_route(blocked_off,
+                    Environment{{"STRIX_QPF2K_T16K_SINGLE_PASS", "1"}, {"STRIX_QPF2K_T16K", "0"}},
+                    capabilities, PromptRouteShape{11664U});
+                PromptRouteShape no_serve_t16k{11664U};
+                no_serve_t16k.t16k_allowed = false;
+                const auto r_no_serve = resolve_prompt_route(blocked_serve, single_pass_env, capabilities, no_serve_t16k);
+                expect(r_opt_11k.primary_rows == 16384U && r_opt_11k.t16k_policy_source == OptionSource::explicit_value,
+                    "STRIX_QPF2K_T16K_SINGLE_PASS=1 admits single-pass T16384 at 11664 rows");
+                expect(r_def_11k.primary_rows == 8192U && !r_def_11k.t16k_policy_source.has_value(),
+                    "default policy keeps T8192 at 11664 rows");
+                expect(r_opt_16k.primary_rows == 16384U && r_opt_16k.t16k_policy_source == OptionSource::explicit_value,
+                    "STRIX_QPF2K_T16K_SINGLE_PASS=1 admits T16384 at 16384 rows");
+                expect(r_opt_8k.primary_rows == 8192U && !r_opt_8k.t16k_policy_source.has_value(),
+                    "STRIX_QPF2K_T16K_SINGLE_PASS=1 keeps T8192 when prompt already fits in one 8K pass");
+                expect(r_off.primary_rows == 8192U && r_no_serve.primary_rows == 8192U,
+                    "STRIX_QPF2K_T16K=0 and STRIX_SERVE_T16K=0 override STRIX_QPF2K_T16K_SINGLE_PASS=1");
+            }
             for (const bool grouped : {false, true}) {
                 Options cli, server;
                 cli.lever_capability_applied = server.lever_capability_applied = true;

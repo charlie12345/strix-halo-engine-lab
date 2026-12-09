@@ -127,7 +127,11 @@ void check_wmma_prefix() {
     const std::vector<Case> cases{
         {3472U, pt::Policy::exact_rows, 3456U},  // 11,664-token packet remainder: 13 x 256 + 128, then a 16-row exact launch
         {3472U, pt::Policy::masked32, 3456U},    // the masked 16-row tail keeps its launch
+        {11664U, pt::Policy::exact_rows, 11648U}, // single-pass 11,664-token block: 11,648 tiled/core16 prefix + 16-row tail
+        {11664U, pt::Policy::masked32, 11648U},
+        {8208U, pt::Policy::exact_rows, 8192U},
         {8192U, pt::Policy::exact_rows, 8192U},
+        {16384U, pt::Policy::exact_rows, 16384U},
         {33U, pt::Policy::exact_rows, 32U},
         {31U, pt::Policy::exact_rows, 0U},       // the 32-row launch would pad the partial tile
         {16U, pt::Policy::masked32, 0U},

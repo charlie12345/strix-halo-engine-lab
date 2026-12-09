@@ -1580,9 +1580,16 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                 const auto entry = mini::mini_decode_lowbit_head(options, c.device, c.extent,
                     mini::MiniPromptExecution{"gfx1151 test product", c.extent.context, 128U}, c.hip);
                 const bool expected = std::string_view(tier) != "exact" && c.band && c.hip;
-                // FAST: SP4 attention + head (gate v2 FAST PASS, main 2026-12-05); TURBO inherits it.
-                const std::string column = "sp4t-attn";
-                const auto* arm = &strix::weight::kAttentionHeadSP4TPolicy;
+                // FAST: SP4 attention + head (gate v2 FAST PASS, main 2026-12-05). TURBO's column is the SP4 gate arm,
+                // judged over the FAST cell: it runs in kMiniSp4GateDecodeBand (gfx1151, 2,286..8,230 positions, one
+                // lane) and the FAST cell runs elsewhere in the FAST band, with the gate arm's decline recorded.
+                const bool turbo = std::string_view(tier) == "turbo";
+                const bool gate = turbo && c.hip && c.device == "gfx1151" && c.extent.lanes == 1U &&
+                    c.extent.context >= 2286U && c.extent.context <= 8230U;
+                const std::string column = turbo ? "sp4t-attn-gate" : "sp4t-attn";
+                const std::string effective = gate ? column : c.band ? std::string("sp4t-attn") : std::string("0");
+                const auto* arm = gate ? &strix::weight::kAttentionGateHeadSP4TPolicy
+                                       : &strix::weight::kAttentionHeadSP4TPolicy;
                 require(options.qualify_decode_only == expected && (options.qualify == arm) == expected &&
                             (options.qualify == nullptr) == !expected,
                         "the tier's SP4 arm loads exactly in the measured decode band");
@@ -1592,7 +1599,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                     continue;
                 }
                 if (std::string_view(tier) != "exact")
-                    require(entry.value == (c.band ? column : std::string("0")),
+                    require(entry.value == effective,
                             ("the decode regime's cell is the one the band row decides: " + std::string(tier) + " ctx " +
                              std::to_string(c.extent.context) + " lanes " + std::to_string(c.extent.lanes) + " dev " +
                              std::string(c.device) + " -> " + entry.value + " |" + entry.ladder).c_str());
@@ -1607,22 +1614,28 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                         "every declined SP4 head cell is a recorded decline");
                 if (std::string_view(tier) != "exact")
                     require(decline.has_value() == (entry.value != column),
-                            "the SP4 head column declines exactly outside its decode band");
+                            ("the SP4 head column declines exactly outside its decode band: " + std::string(tier) +
+                             " ctx " + std::to_string(c.extent.context) + " lanes " +
+                             std::to_string(c.extent.lanes) + " dev " + std::string(c.device) + " -> " + entry.value +
+                             " requested " + entry.requested + " declined " + (decline ? "yes" : "no"))
+                                .c_str());
                 if (decline) {
                     require(decline->origin == strix::profile::DeclineOrigin::load && decline->requested == column &&
-                                decline->effective == "0" && !decline->reason.empty() &&
+                                decline->effective == entry.value && !decline->reason.empty() &&
                                 decline->regime.rfind("phase=decode", 0) == 0U,
                             "the decline names the requested and effective values, its origin and regime");
-                    // FAST sp4t-attn (TURBO inherits) has the decode band 175..32832 (one lane).
-                    const bool resident = c.device == "gfx1151" && c.extent.context >= 175U;
-                    require((decline->reason.find(" resident: requests in 175..32832 x 1..1") != std::string::npos) ==
+                    // FAST sp4t-attn has the decode band 175..32832 (one lane); TURBO's gate arm 2286..8230.
+                    const bool resident = c.device == "gfx1151" && c.extent.context >= (turbo ? 2286U : 175U);
+                    const std::string band_text = turbo ? " resident: requests in 2286..8230 x 1..1"
+                                                        : " resident: requests in 175..32832 x 1..1";
+                    require((decline->reason.find(band_text) != std::string::npos) ==
                                 resident,
                             ("residency is decided over the extent, not by the extent's own regime: ctx " +
                              std::to_string(c.extent.context) + " lanes " + std::to_string(c.extent.lanes) + " dev " +
                              std::string(c.device) + " | " + decline->reason).c_str());
                     require(strix::profile::decline_line(*decline).rfind(
-                                "strix-decline/v1 lever=inkling2-mini-lowbit-head@1 requested=" + column + " effective=0 "
-                                "origin=load regime=\"phase=decode", 0) == 0U,
+                                "strix-decline/v1 lever=inkling2-mini-lowbit-head@1 requested=" + column + " effective=" + entry.value +
+                                " origin=load regime=\"phase=decode", 0) == 0U,
                             "the decline prints its one strix-decline/v1 line");
                 }
                 strix::profile::Resolution receipt = cli.tier;

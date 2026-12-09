@@ -331,6 +331,11 @@ Off switches:
 - `STRIX_PLE_RECLAIMABLE=0`: keep the original warm PLE pages; `auto` has its own route/setup admission.
 - `STRIX_PLE_WINDOW_WARM=0`: stop loading the next MTP verify window's PLE pages during the draft phase
   (default on with rolling residency; never changes bytes, see [PLE verify-window warming](../optimizations.md#qwen-ple-warm)).
+- `STRIX_PLE_DEVICE=1`: run the PLE hash and gather of a captured serial step on the device (resident BF16, Q8_0
+  or Q5_1 table, n-gram history kept in a device buffer); the host lookup stays as the eager fallback. Default
+  off; same bytes as the host lookup. `STRIX_PLE_DEVICE_CACHE_MB` sizes its hot row cache (default 64, `0` = none).
+- `STRIX_PLE_L0_OVERLAP=1`: with `STRIX_PLE_DEVICE=1`, run that lookup on a second stream joined by an event
+  before its first consumer, so it overlaps the first layer's work. Default off; never changes bytes.
 - `--known-prefix-window=0`: disable automatic tiling. The full-rows, expert-union, router-rows and prefill-rows
   route flags also accept `=0`.
 

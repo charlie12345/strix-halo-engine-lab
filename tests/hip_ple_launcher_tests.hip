@@ -9,6 +9,7 @@ catch (const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); 
 #include "strix/execution_plan.hpp"
 #include "strix/execution_resources.hpp"
 #include "strix/execution_tensor_access.hpp"
+#include "strix/ggml_dequant.hpp"
 #include "strix/hip_ple_launcher.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/iq4_nl.hpp"
@@ -25,6 +26,7 @@ catch (const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); 
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <chrono>
 #include <cstddef>
@@ -570,6 +572,153 @@ void ple_bf16_rows_cases() {
 #include "ple_tile_device.inc"
 }  // namespace
 
+// Device PLE hash + gather (testing::enqueue_device_ple_gather) against the host lookup's bits, with no
+// model: for resident BF16, Q8_0 and Q5_1 tables the gathered rows of a token stream equal
+// hash_ple_token + the reference row decode rounded to BF16, with the incumbent gather, through a roomy hot
+// row cache and through a 32-slot cache that collides and evicts constantly. A non-finite block header is
+// refused through the status word and stores nothing in the cache.
+static void device_ple_gather_cases() {
+    strix::PleHistoryHashContract h;
+    h.ngram_size = 3; h.heads_per_ngram = 8; h.head_count = 16; h.head_dim = 160; h.row_bytes = 320; h.eos_token_id = 1;
+    h.multipliers[0] = 0x9e3779b1ULL; h.multipliers[1] = 0x85ebca77ULL; h.multipliers[2] = 0xc2b2ae3dULL;
+    std::uint64_t offset = 0;
+    for (std::uint32_t head = 0; head < h.head_count; ++head) {
+        h.head_offsets[head] = offset; h.head_vocab_sizes[head] = 97U + head * 2U; offset += h.head_vocab_sizes[head];
+    }
+    h.minimum_table_rows = offset;
+    const std::uint32_t vocabulary = 64U, history = h.ngram_size - 1U;
+    const std::size_t elements = static_cast<std::size_t>(h.head_count) * h.head_dim;
+    const auto mix = [](std::uint64_t x) {
+        x ^= x >> 33U; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33U; x *= 0xc4ceb9fe1a85ec53ULL; return x ^ (x >> 33U);
+    };
+    struct Device {
+        void* p = nullptr;
+        explicit Device(std::size_t bytes) { check(hipMalloc(&p, bytes), "device PLE fixture allocation");
+            check(hipMemset(p, 0, bytes), "device PLE fixture reset"); }
+        ~Device() { (void)hipFree(p); }
+        Device(const Device&) = delete;
+        Device& operator=(const Device&) = delete;
+    };
+    hipStream_t stream = nullptr;
+    check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "device PLE fixture stream");
+    for (const std::uint32_t type : {30U, 8U, 7U}) {
+        const auto row_bytes = strix::ple_resident_row_bytes(type, h.head_dim);
+        expect(row_bytes != 0U, "device PLE fixture table format is resident");
+        std::vector<std::byte> table(static_cast<std::size_t>(h.minimum_table_rows * row_bytes));
+        for (std::size_t i = 0; i < table.size(); ++i) table[i] = static_cast<std::byte>(mix(type * 1000003ULL + i) & 255U);
+        if (type != 30U) {  // finite fp16 scale (and Q5_1 minimum), both signs, some subnormal
+            const std::size_t block = type == 7U ? 24U : 34U, headers = type == 7U ? 2U : 1U;
+            for (std::size_t at = 0; at < table.size(); at += block)
+                for (std::size_t k = 0; k < headers; ++k) {
+                    auto bits = static_cast<std::uint16_t>(mix(at * 7U + k) >> 16U);
+                    if ((bits & 0x7c00U) == 0x7c00U) bits = static_cast<std::uint16_t>(bits & 0xbfffU);
+                    table[at + k * 2U] = static_cast<std::byte>(bits & 255U);
+                    table[at + k * 2U + 1U] = static_cast<std::byte>(bits >> 8U);
+                }
+        }
+        // The host lookup's rows: reference row decode, BF16 round to nearest even.
+        const auto host_rows = [&](const strix::PleHistoryHashResult& hash) {
+            std::vector<std::uint16_t> out(elements);
+            std::vector<float> values(h.head_dim);
+            for (std::uint32_t head = 0; head < h.head_count; ++head) {
+                const auto* stored = table.data() + static_cast<std::size_t>(hash.row_ids[head] * row_bytes);
+                if (type == 30U) { std::memcpy(out.data() + head * h.head_dim, stored, h.head_dim * 2U); continue; }
+                strix::ggml_dequant::dequantize_row(type, {stored, static_cast<std::size_t>(row_bytes)}, values);
+                for (std::uint32_t i = 0; i < h.head_dim; ++i) {
+                    const auto bits = std::bit_cast<std::uint32_t>(values[i]);
+                    out[head * h.head_dim + i] = static_cast<std::uint16_t>((bits + 0x7fffU + ((bits >> 16U) & 1U)) >> 16U);
+                }
+            }
+            return out;
+        };
+        Device device_table(table.size()), inputs(64), gathered(elements * 2U);
+        check(hipMemcpy(device_table.p, table.data(), table.size(), hipMemcpyHostToDevice), "device PLE fixture table upload");
+        auto* const token = static_cast<std::uint32_t*>(inputs.p);
+        auto* const position = reinterpret_cast<std::uint64_t*>(static_cast<std::byte*>(inputs.p) + 8);
+        auto* const previous = reinterpret_cast<std::uint32_t*>(static_cast<std::byte*>(inputs.p) + 16);
+        auto* const status = reinterpret_cast<std::uint32_t*>(static_cast<std::byte*>(inputs.p) + 48);
+        for (const std::uint64_t cache_slots : {0ULL, 32ULL, 4096ULL}) {
+            const auto layout = strix::ple_device::hot_cache_layout(cache_slots * (h.row_bytes + 8U), h.row_bytes);
+            expect(layout.slots == cache_slots, "device PLE fixture cache geometry");
+            Device tags(std::max<std::size_t>(8U, static_cast<std::size_t>(layout.tag_bytes))),
+                rows(std::max<std::size_t>(8U, static_cast<std::size_t>(layout.total_bytes - layout.tag_bytes))),
+                row_ids(32U * 8U), stats(8U);
+            const strix::testing::DevicePleGatherCache cache{static_cast<std::uint64_t*>(tags.p),
+                static_cast<std::uint16_t*>(rows.p), static_cast<std::uint64_t*>(row_ids.p),
+                static_cast<std::uint32_t*>(stats.p), layout.shift};
+            std::vector<std::uint32_t> context(history, h.eos_token_id);
+            std::uint64_t launched = 0;
+            for (std::uint64_t step = 0; step < 400U; ++step) {
+                // A small alphabet with repeats so the n-gram rows recur; position 0 forces the EOS history.
+                const auto id = static_cast<std::uint32_t>(2U + mix(step / 3U + type) % 5U);
+                const std::uint64_t at = step == 200U ? 0U : step + 1U;
+                std::array<std::byte, 64> image{};
+                std::memcpy(image.data(), &id, 4); std::memcpy(image.data() + 8, &at, 8);
+                std::memcpy(image.data() + 16, context.data(), history * 4U);
+                check(hipMemcpyAsync(inputs.p, image.data(), image.size(), hipMemcpyHostToDevice, stream), "device PLE fixture inputs");
+                strix::testing::enqueue_device_ple_gather(h, type, device_table.p, token, position, previous,
+                    static_cast<std::uint16_t*>(gathered.p), vocabulary, 1024U, status, cache_slots ? &cache : nullptr, stream);
+                std::vector<std::uint16_t> device_rows(elements);
+                std::uint32_t device_status = 1U;
+                check(hipMemcpyAsync(device_rows.data(), gathered.p, elements * 2U, hipMemcpyDeviceToHost, stream), "device PLE fixture rows");
+                check(hipMemcpyAsync(&device_status, status, 4, hipMemcpyDeviceToHost, stream), "device PLE fixture status");
+                check(hipStreamSynchronize(stream), "device PLE fixture completion");
+                ++launched;
+                auto effective = context;
+                if (at == 0U) std::fill(effective.begin(), effective.end(), h.eos_token_id);
+                const auto hash = strix::hash_ple_token(h, id, effective);
+                expect(device_status == 0U, "device PLE gather keeps a clean status");
+                if (device_rows != host_rows(hash)) {
+                    expect(false, "device PLE gather differs from the host lookup rows");
+                    break;
+                }
+                context.assign(hash.next_context.begin(), hash.next_context.begin() + hash.context_count);
+            }
+            if (cache_slots) {
+                std::array<std::uint32_t, 2> counters{};
+                check(hipMemcpy(counters.data(), stats.p, 8, hipMemcpyDeviceToHost), "device PLE fixture counters");
+                expect(std::uint64_t{counters[0]} + counters[1] == launched * h.head_count, "every head is counted once per gather");
+                expect(counters[0] != 0U && (cache_slots < 4096U || counters[0] > counters[1]), "a recurring stream hits the hot row cache");
+                std::cout << "device PLE gather type " << type << " slots " << cache_slots << ": hits " << counters[0]
+                          << " misses " << counters[1] << '\n';
+            }
+        }
+        if (type != 30U) {
+            // A non-finite header in the first block of one gathered row: the status is set (with the hot
+            // cache and without it) and the cache keeps no tag from that gather.
+            const std::array<std::uint32_t, 2> context{3U, 4U};
+            const auto hash = strix::hash_ple_token(h, 5U, context);
+            const auto poisoned = static_cast<std::size_t>(hash.row_ids[2] * row_bytes) + (type == 7U ? 3U : 1U);
+            const auto poison = static_cast<std::byte>(0x7cU);
+            check(hipMemcpy(static_cast<std::byte*>(device_table.p) + poisoned, &poison, 1, hipMemcpyHostToDevice), "device PLE fixture poison");
+            const auto layout = strix::ple_device::hot_cache_layout(64U * (h.row_bytes + 8U), h.row_bytes);
+            Device tags(static_cast<std::size_t>(layout.tag_bytes)), rows(static_cast<std::size_t>(layout.total_bytes - layout.tag_bytes)),
+                row_ids(32U * 8U), stats(8U);
+            const strix::testing::DevicePleGatherCache cache{static_cast<std::uint64_t*>(tags.p),
+                static_cast<std::uint16_t*>(rows.p), static_cast<std::uint64_t*>(row_ids.p),
+                static_cast<std::uint32_t*>(stats.p), layout.shift};
+            for (const bool cached : {false, true}) {
+                std::array<std::byte, 64> image{};
+                const std::uint32_t id = 5U; const std::uint64_t at = 9U;
+                std::memcpy(image.data(), &id, 4); std::memcpy(image.data() + 8, &at, 8);
+                std::memcpy(image.data() + 16, context.data(), 8);
+                check(hipMemcpy(inputs.p, image.data(), image.size(), hipMemcpyHostToDevice), "device PLE fixture poisoned inputs");
+                strix::testing::enqueue_device_ple_gather(h, type, device_table.p, token, position, previous,
+                    static_cast<std::uint16_t*>(gathered.p), vocabulary, 1024U, status, cached ? &cache : nullptr, stream);
+                check(hipStreamSynchronize(stream), "device PLE fixture poisoned completion");
+                std::uint32_t device_status = 0U;
+                check(hipMemcpy(&device_status, status, 4, hipMemcpyDeviceToHost), "device PLE fixture poisoned status");
+                expect(device_status == 64U, "a non-finite block header sets the table status");
+            }
+            std::vector<std::uint64_t> stored(static_cast<std::size_t>(layout.slots));
+            check(hipMemcpy(stored.data(), tags.p, stored.size() * 8U, hipMemcpyDeviceToHost), "device PLE fixture tags");
+            expect(std::all_of(stored.begin(), stored.end(), [](std::uint64_t tag) { return tag == 0U; }),
+                "a refused gather stores no cache row");
+        }
+    }
+    check(hipStreamDestroy(stream), "device PLE fixture stream release");
+}
+
 int main(int argc, char** argv) try {
     if (argc == 2 && std::string(argv[1]) == "--ple-tail-prefill-history") {
         ple_tail_rows_cases(false, true);
@@ -590,12 +739,17 @@ int main(int argc, char** argv) try {
         ple_tile_case(rows, 2560U, 10240U, 2560U, 8U, 1, true, false, true);
         return 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--device-ple-gather") {
+        device_ple_gather_cases();
+        return failures == 0 ? 0 : 1;
+    }
     if (argc == 2 && std::string(argv[1]) == "--ple-bf16-rows") {
         ple_bf16_rows_cases();
         return failures == 0 ? 0 : 1;
     }
     ple_bf16_rows_cases();
     ple_tail_rows_cases();
+    device_ple_gather_cases();
     const auto model =
         strix::ModelContract::qwen38_flash_next();
     const auto hash_contract =

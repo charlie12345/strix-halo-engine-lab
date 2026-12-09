@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1989. Undocumented: 952. Unreferenced candidates: 202.
+Switches: 1992. Undocumented: 952. Unreferenced candidates: 202.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1550,6 +1550,9 @@ Removal candidates, not proven dead.
 | `STRIX_PF_P1` | text | site | unclassified | `docs/models/minimax-m3.1/README.es.md` |
 | `STRIX_PLACEMENT_RECEIPT` | text | site | unclassified | `docs/optimizations.json` |
 | `STRIX_PLE_BF16_ROWS` | flag | on | unclassified | `docs/optimizations.json` |
+| `STRIX_PLE_DEVICE` | flag | off | unclassified | `docs/getting-started/engine-reference.md` |
+| `STRIX_PLE_DEVICE_CACHE_MB` | number | site | unclassified | `docs/getting-started/engine-reference.md` |
+| `STRIX_PLE_L0_OVERLAP` | flag | off | unclassified | `docs/getting-started/engine-reference.md` |
 | `STRIX_PLE_PREPARED_ROWS_PREFETCH` | text | site | unclassified | `docs/engine/prefill/hc-output-wmma-qualification.md` |
 | `STRIX_PLE_PREPARED_ROWS_SERVE` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_PLE_PRESTART_PROMPT` | flag | on | unclassified | **UNDOCUMENTED** |

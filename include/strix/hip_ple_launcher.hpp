@@ -1,10 +1,12 @@
 #pragma once
 
+#include "strix/env_flags.hpp"
 #include "strix/execution_binding.hpp"
 #include "strix/hip_runtime_launchers.hpp"
 #include "strix/hip_host_upload_backend.hpp"
 #include "strix/launch_dispatch.hpp"
 #include "strix/model_contract.hpp"
+#include "strix/ple_device_gather.hpp"
 #include "strix/ple_embedding_lookup.hpp"
 
 #include <cstdint>
@@ -13,6 +15,77 @@
 #include <string>
 
 namespace strix {
+
+struct ExecutionRuntimeResources;
+
+struct HipPleDeviceGatherStats {
+    std::uint64_t forks = 0, joins = 0;      // Layer-0 overlap pairs recorded (at capture)
+    std::uint64_t inline_gathers = 0;        // device gathers recorded on the main stream
+    std::uint64_t cache_resets = 0;          // table rebinds that emptied the hot row cache
+    std::uint64_t cache_slots = 0, cache_bytes = 0;
+    std::uint32_t cache_hits = 0, cache_misses = 0;  // device counters, one per head and replay, modulo 2^32
+};
+
+// Device PLE lookup of one execution owner (captured path): the n-gram hash and the row gather run in
+// kernels over a resident BF16, Q8_0 or Q5_1 table, through a direct-mapped hot row cache
+// (strix/ple_device_gather.hpp), reading the token, the position and the n-gram history from device memory.
+//
+// Layer-0 overlap: fork() records an event on the main stream at step entry, lets an auxiliary stream wait
+// for it and run hash + gather + cache fill into owner-held staging rows, and records the join event; the
+// PLE step later makes the main stream wait for that event and projects from the staging rows. Both
+// dependencies are stream events (hipEventRecord / hipStreamWaitEvent), so they are edges of the captured
+// graph and no host synchronisation is involved. Without a fork the PLE step records the same kernels on
+// the main stream. The gathered bits are those of the incumbent captured gather and of the host lookup.
+//
+// The eager (uncaptured) PLE step never uses this owner: it keeps the host lookup and upload.
+class HipPleDeviceGather {
+public:
+    // hot_cache_bytes: budget of the hot row cache; zero, or a budget below one gather's rows, runs without it.
+    HipPleDeviceGather(const ModelContract& model, std::uint64_t hot_cache_bytes);
+    ~HipPleDeviceGather();
+    HipPleDeviceGather(const HipPleDeviceGather&) = delete;
+    HipPleDeviceGather& operator=(const HipPleDeviceGather&) = delete;
+
+    // Bind the resident n-gram table of `resources` (admission, and an empty cache when the table changed).
+    // Synchronous device work: call before the capture begins, with this owner's streams idle. A capture
+    // whose table is not the bound one runs the incumbent gather (no cache, no fork).
+    void prepare(const ExecutionRuntimeResources& resources);
+    // True when prepare() bound exactly this table binding.
+    [[nodiscard]] bool prepared_for(const ExecutionRuntimeResources& resources) const;
+    // Fork inside the capture scope (current_hip_launch_context()), before the first step of the token.
+    void fork(const ExecutionRuntimeResources& resources);
+    [[nodiscard]] bool forked() const noexcept;
+    // Forget an unjoined fork after a failed capture.
+    void reset() noexcept;
+    // Blocking read of the device counters; call with this owner's streams idle.
+    [[nodiscard]] HipPleDeviceGatherStats stats() const;
+
+    struct Impl;
+    [[nodiscard]] Impl& impl() noexcept { return *impl_; }
+
+private:
+    std::unique_ptr<Impl> impl_;
+};
+
+// Switches of the device PLE mode (EXACT schedule changes, default off; read once per process).
+// STRIX_PLE_DEVICE=1: a captured serial graph whose owner carries the host lookup runs its PLE step on the
+// device (hot row cache, device-resident n-gram history); the host lookup stays the eager fallback.
+[[nodiscard]] inline bool ple_device_mode_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_PLE_DEVICE", false, EnvFlagMatch::exact);
+    return enabled;
+}
+// STRIX_PLE_L0_OVERLAP=1 (with STRIX_PLE_DEVICE=1): the device gather is forked at graph entry and joined
+// before the PLE step, so it overlaps the layers in between.
+[[nodiscard]] inline bool ple_l0_overlap_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_PLE_L0_OVERLAP", false, EnvFlagMatch::exact);
+    return enabled;
+}
+// STRIX_PLE_DEVICE_CACHE_MB: budget of the hot row cache in MiB (default 64; 0 = no cache).
+[[nodiscard]] inline std::uint64_t ple_device_hot_cache_bytes() {
+    static const auto megabytes = envcfg::number<std::uint32_t>("STRIX_PLE_DEVICE_CACHE_MB",
+        static_cast<std::uint32_t>(ple_device::kDefaultHotCacheBytes >> 20U), 0U, 65536U);
+    return std::uint64_t{megabytes} << 20U;
+}
 
 struct HipPleLauncherConfig {
     ModelContract model =
@@ -33,6 +106,12 @@ struct HipPleLauncherConfig {
     bool enable_resident_graph = false;
     // An injected pool is an explicit alternative and outlives the launcher.
     HostUploadPool* upload_pool = nullptr;
+    // Device PLE mode of the captured path (requires enable_resident_graph): the bundle owns a
+    // HipPleDeviceGather with this hot row cache budget. Off keeps the incumbent captured gather.
+    bool enable_device_gather = false;
+    std::uint64_t device_hot_cache_bytes = ple_device::kDefaultHotCacheBytes;
+    // An injected owner is an explicit alternative and outlives the launcher.
+    HipPleDeviceGather* device_gather = nullptr;
 };
 
 void register_hip_ple_kernel_variant(
@@ -71,9 +150,14 @@ public:
         return uploads_ ? HipPleLauncherConfig::owned_event_upload_maximum_bytes : 0;
     }
 
+    // The device PLE owner this bundle's launcher uses under capture; null in the incumbent mode.
+    [[nodiscard]] HipPleDeviceGather* device_gather() const noexcept { return config_.device_gather; }
+    [[nodiscard]] const HipPleLauncherConfig& config() const noexcept { return config_; }
+
 private:
     struct OwnedUploads;
     std::unique_ptr<OwnedUploads> uploads_;
+    std::unique_ptr<HipPleDeviceGather> device_;
     HipPleLauncherConfig config_;
 };
 
@@ -105,6 +189,23 @@ private:
 };
 
 namespace testing {
+// Device PLE hash + gather of one input row against a resident table of GGML type 30 (BF16), 8 (Q8_0) or
+// 7 (Q5_1): the kernels the captured PLE step records. token, position, previous (ngram - 1 ids), gathered
+// (head_count x head_dim BF16) and status are device addresses. A null cache runs the incumbent captured
+// gather; otherwise the gather probes and then fills the given hot row cache arrays
+// (ple_device::hot_cache_layout: tags[slots] zeroed by the caller, rows[slots * head_dim], row_ids[32],
+// stats[2] = hits, misses). No-model bit-exactness fixture.
+struct DevicePleGatherCache {
+    std::uint64_t* tags;
+    std::uint16_t* rows;
+    std::uint64_t* row_ids;
+    std::uint32_t* stats;
+    std::uint32_t shift;
+};
+void enqueue_device_ple_gather(const PleHistoryHashContract& contract, std::uint32_t table_ggml_type,
+    const void* table, const std::uint32_t* token, const std::uint64_t* position, const std::uint32_t* previous,
+    std::uint16_t* gathered, std::uint32_t vocabulary, std::uint64_t context, std::uint32_t* status,
+    const DevicePleGatherCache* cache, void* stream);
 void invalidate_ple_projection_weights();
 // Projection transaction fixture: mode 0 = original, 1 = request panel reuse,
 // -1 = actual cached environment switch. Returns whether complete groups reused

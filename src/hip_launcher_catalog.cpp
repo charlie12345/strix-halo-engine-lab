@@ -96,6 +96,9 @@ ple_config(
     config.activation =
         activation;
     config.enable_resident_graph = graph;
+    // Device PLE mode (STRIX_PLE_DEVICE, default off): the captured path owns its device gather.
+    config.enable_device_gather = graph && ple_device_mode_enabled();
+    config.device_hot_cache_bytes = ple_device_hot_cache_bytes();
     return config;
 }
 

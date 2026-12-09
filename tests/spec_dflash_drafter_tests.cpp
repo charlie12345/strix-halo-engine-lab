@@ -167,7 +167,7 @@ void resident_plan_matches_host() {
     using namespace strix::spec;
     const auto c = Config::from_json_text(kInklingConfig);
     const ResidentPlan plan(c, 200058U, 128U, row_ops::kMaxTopK, true);
-    check(plan.block == 8U && plan.max_drafts() == 7U && plan.query_width == 4096U &&
+    check(plan.block == 8U && plan.max_drafts() == 7U && plan.group == 4U && plan.query_width == 4096U &&
           plan.kv_width == 1024U && plan.delta_width == 576U && plan.context_chunk == 128U &&
           plan.top_k == 16U && plan.ring_slots() == 2056U, "resident Inkling DFlash plan");
     check(rows_needed(Drafter::policy(c), 0U, 7U) == plan.block &&
@@ -206,6 +206,50 @@ void resident_plan_matches_host() {
     const ResidentPlan block_only(one, 200058U, 128U, row_ops::kMaxTopK, false);
     check(block_only.row_window && block_only.context_append(0U, 64U).begin == 64U,
           "a one-position window sees the block and no prior context");
+
+    // GQA=8 (Qwen4-shape 16Q / 2KV, head_dim=128) is admitted alongside GQA=4 (Inkling2 32Q / 8KV).
+    auto qwen4 = c;
+    qwen4.hidden = 2048U;
+    qwen4.heads = 16U;
+    qwen4.kv_heads = 2U;
+    qwen4.head_dim = 128U;
+    qwen4.intermediate = 6144U;
+    qwen4.vocab = 248320U;
+    qwen4.block = 16U;
+    qwen4.window = 2048U;
+    qwen4.conv_taps = 0U;
+    qwen4.conv_group = 0U;
+    qwen4.selector_rank = 0U;
+    qwen4.target_layers = {19U, 23U, 27U, 31U, 35U};
+    const ResidentPlan plan_gqa8(qwen4, 98304U, 256U, row_ops::kMaxTopK, true);
+    check(plan_gqa8.group == 8U && plan_gqa8.block == 16U && plan_gqa8.max_drafts() == 15U &&
+              plan_gqa8.query_width == 2048U && plan_gqa8.kv_width == 256U && plan_gqa8.delta_width == 0U &&
+              plan_gqa8.top_k == 1U && plan_gqa8.ring_slots() == 2064U,
+          "resident GQA=8 (16Q/2KV) DFlash plan");
+
+    // Non-divisible and unsupported GQA ratios are rejected.
+    auto bad_div = qwen4;
+    bad_div.heads = 15U;
+    bad_div.kv_heads = 2U;
+    try {
+        (void)ResidentPlan(bad_div, 98304U, 256U, row_ops::kMaxTopK, true);
+        check(false, "non-divisible GQA head geometry is rejected");
+    } catch (const std::invalid_argument&) {}
+
+    auto bad_ratio = qwen4;
+    bad_ratio.heads = 12U;
+    bad_ratio.kv_heads = 2U;  // group = 6 (unsupported)
+    try {
+        (void)ResidentPlan(bad_ratio, 98304U, 256U, row_ops::kMaxTopK, true);
+        check(false, "unsupported GQA ratio is rejected");
+    } catch (const std::invalid_argument&) {}
+
+    auto zero_kv = qwen4;
+    zero_kv.kv_heads = 0U;
+    try {
+        (void)ResidentPlan(zero_kv, 98304U, 256U, row_ops::kMaxTopK, true);
+        check(false, "zero kv_heads is rejected");
+    } catch (const std::invalid_argument&) {}
 }
 
 void resident_selector_matches_host() {

@@ -96,7 +96,6 @@ namespace device_ops {
 namespace gpu = strix::device::native;
 
 inline constexpr unsigned kHeadDim = ResidentPlan::head_dim;
-inline constexpr unsigned kGroup = ResidentPlan::group;
 using namespace row_ops;
 
 inline void check(gpu::Status status, const char* what) { gpu::check(status, what); }
@@ -284,13 +283,13 @@ private:
     std::optional<gpu::Buffer<std::uint16_t>> owned_keys, owned_values;
 
 public:
-    KvRing(unsigned capacity, unsigned kv_width)
+    KvRing(unsigned capacity, unsigned kv_width, unsigned gqa_group = 4U)
         : owned_keys(std::in_place, std::size_t{capacity} * kv_width), owned_values(std::in_place, owned_keys->span().size()),
-          keys(owned_keys->span()), values(owned_values->span()), slots(capacity), width(kv_width) {}
+          keys(owned_keys->span()), values(owned_values->span()), slots(capacity), width(kv_width), group(gqa_group) {}
 
-    KvRing(unsigned capacity, unsigned kv_width, std::span<std::uint16_t> storage)
+    KvRing(unsigned capacity, unsigned kv_width, std::span<std::uint16_t> storage, unsigned gqa_group = 4U)
         : keys(storage.first(std::size_t{capacity} * kv_width)), values(storage.subspan(keys.size())),
-          slots(capacity), width(kv_width) {}
+          slots(capacity), width(kv_width), group(gqa_group) {}
 
     void store(const float* k, const float* v, unsigned first, unsigned rows, unsigned heads, unsigned* failure,
                gpu::Stream stream) const {
@@ -303,7 +302,7 @@ public:
               "store DFlash KV");
 #else
         (void)failure;
-        const cuda_core::AttentionDims dims{heads * kGroup, heads, kHeadDim, 1.0F, slots};
+        const cuda_core::AttentionDims dims{heads * group, heads, kHeadDim, 1.0F, slots};
         check(cuda_core::kv_store_prepared_bf16(dims, k, v, reinterpret_cast<__nv_bfloat16*>(keys.data()),
                                                 reinterpret_cast<__nv_bfloat16*>(values.data()), first, rows, true, stream),
               "store DFlash KV");
@@ -318,25 +317,25 @@ public:
     }
 
     std::span<std::uint16_t> keys, values;
-    unsigned slots, width;
+    unsigned slots, width, group;
 };
 
 #if defined(__HIPCC__)
-template <bool RowWindow>
+template <unsigned Group, bool RowWindow>
 struct HipAttentionPolicy
-    : attn_core::dense::PreparedBf16Policy<kHeadDim, kGroup, false, false, 1U, 16U, true, false, RowWindow> {
+    : attn_core::dense::PreparedBf16Policy<kHeadDim, Group, false, false, 1U, 16U, true, false, RowWindow> {
     static constexpr float kScaleLog2 = 0.08838834764831845F * 1.4426950408889634F;
 };
 
-template <bool RowWindow>
+template <unsigned Group, bool RowWindow>
 hipError_t attend_hip_block(unsigned kv_heads, unsigned window, const attn_core::PreparedGqaAttentionRows& block,
                             const attn_core::dense::PreparedBf16Cache& view, const KvRing& ring,
                             unsigned* failure, gpu::Stream stream, const std::uint32_t* device_anchor,
                             std::span<float> split_workspace, std::span<float> window_workspace = {}) {
     namespace dense = attn_core::dense;
-    using Policy = HipAttentionPolicy<RowWindow>;
+    using Policy = HipAttentionPolicy<Group, RowWindow>;
     // TURBO STRIX_DRAFT_SPLITKV_WINDOW: split-KV window attention (attn_core/split_kv_window_decode.hpp).
-    if (!window_workspace.empty() && attn_core::split_kv_window::admits(block.count, window, kGroup)) {
+    if (!window_workspace.empty() && attn_core::split_kv_window::admits(block.count, window, Group)) {
         const auto args = dense::bind_prepared_bf16<Policy>(kv_heads, window, 0U, block, view, failure);
         if (device_anchor)
             ring.store_indirect(block.keys, block.values, block.count, device_anchor, nullptr, failure, stream);
@@ -345,7 +344,7 @@ hipError_t attend_hip_block(unsigned kv_heads, unsigned window, const attn_core:
         if (const auto status = attn_core::split_kv_window::launch<Policy, RowWindow>(args, device_anchor,
                 window_workspace, stream); status != hipSuccess)
             return status;
-        return attn_core::enqueue_validate_prepared_finite(block, kv_heads * kGroup, kv_heads, kHeadDim, 0U,
+        return attn_core::enqueue_validate_prepared_finite(block, kv_heads * Group, kv_heads, kHeadDim, 0U,
                                                            failure, stream);
     }
     if (!device_anchor && (split_workspace.empty() ||
@@ -358,10 +357,58 @@ hipError_t attend_hip_block(unsigned kv_heads, unsigned window, const attn_core:
         return dense::launch_prepared_bf16_block_replay<Policy, RowWindow>(args, device_anchor, stream, split_workspace);
     }
     ring.store(block.keys, block.values, block.first_position, block.count, kv_heads, failure, stream);
-    const unsigned heads = kv_heads * kGroup;
+    const unsigned heads = kv_heads * Group;
     const auto splits = dense::block_key_split_capacity(block.count, window);
     using Replay = dense::PreparedBf16BlockPolicy<Policy, RowWindow, true>;
     return dense::launch<Replay, true>({args, device_anchor}, heads, stream, split_workspace.data(), splits);
+}
+
+template <bool RowWindow>
+hipError_t dispatch_hip_block(unsigned heads, unsigned kv_heads, unsigned window,
+                              const attn_core::PreparedGqaAttentionRows& block,
+                              const attn_core::dense::PreparedBf16Cache& view, const KvRing& ring,
+                              unsigned* failure, gpu::Stream stream, const std::uint32_t* device_anchor,
+                              std::span<float> split_workspace, std::span<float> window_workspace = {}) {
+    if (kv_heads == 0U || heads % kv_heads != 0U) return hipErrorInvalidValue;
+    switch (heads / kv_heads) {
+    case 4U:
+        return attend_hip_block<4U, RowWindow>(kv_heads, window, block, view, ring, failure, stream, device_anchor,
+                                               split_workspace, window_workspace);
+    case 8U:
+        return attend_hip_block<8U, RowWindow>(kv_heads, window, block, view, ring, failure, stream, device_anchor,
+                                               split_workspace, window_workspace);
+    default:
+        return hipErrorInvalidValue;
+    }
+}
+
+template <unsigned Group>
+void attend_hip_blocks(unsigned kv_heads, unsigned window, bool row_window, unsigned rows,
+                       std::span<const attn::lanes::PreparedBf16Lane> lanes, const float* q, const float* k,
+                       const float* v, float* output, const std::uint16_t* zeros, unsigned* failure,
+                       gpu::Stream stream, attn::lanes::DeviceLanePositions positions,
+                       attn::lanes::DeviceLaneCaches caches, std::span<float> window_workspace) {
+    namespace dense = attn_core::dense;
+    const dense::PreparedBf16Args image{q, output, nullptr, nullptr, zeros, failure, rows, kv_heads,
+        0U, window, 0U, true, {}, {}, 0U};
+    // TURBO STRIX_DRAFT_SPLITKV_WINDOW: split-KV window attention per lane (attn_core/split_kv_window_decode.hpp).
+    namespace skw = attn_core::split_kv_window;
+    if (!window_workspace.empty() && skw::admits(rows, window, Group)) {
+        const auto status = row_window
+            ? skw::launch_lanes<HipAttentionPolicy<Group, true>, true>(image, lanes, window_workspace, stream,
+                                                                       positions, caches)
+            : skw::launch_lanes<HipAttentionPolicy<Group, false>, false>(image, lanes, window_workspace, stream,
+                                                                         positions, caches);
+        check(status, "attend DFlash split-KV window block lanes");
+        check(attn_core::enqueue_validate_prepared_finite(
+            {q, k, v, nullptr, nullptr, output, 0U, rows * static_cast<unsigned>(lanes.size())},
+            kv_heads * Group, kv_heads, kHeadDim, 0U, failure, stream), "validate DFlash split-KV window lanes");
+        return;
+    }
+    const auto status = row_window
+        ? dense::launch_prepared_bf16_blocks<HipAttentionPolicy<Group, true>>(image, lanes, stream, positions, caches)
+        : dense::launch_prepared_bf16_blocks<HipAttentionPolicy<Group, false>>(image, lanes, stream, positions, caches);
+    check(status, "attend DFlash block lanes");
 }
 #endif
 
@@ -372,14 +419,13 @@ inline void attend(unsigned heads, unsigned kv_heads, unsigned window, bool row_
                    unsigned* failure, gpu::Stream stream, const std::uint32_t* device_anchor = nullptr,
                    std::span<float> split_workspace = {}, std::span<float> window_workspace = {}) {
 #if defined(__HIPCC__)
-    (void)heads;
     const attn_core::PreparedGqaAttentionRows block{q, k, v, nullptr, nullptr, output, anchor, rows};
     const attn_core::dense::PreparedBf16Cache view{ring.keys.data(), ring.values.data(), zeros, ring.slots, true};
     const auto status = row_window
-        ? attend_hip_block<true>(kv_heads, window, block, view, ring, failure, stream, device_anchor, split_workspace,
-                                 window_workspace)
-        : attend_hip_block<false>(kv_heads, window, block, view, ring, failure, stream, device_anchor, split_workspace,
-                                  window_workspace);
+        ? dispatch_hip_block<true>(heads, kv_heads, window, block, view, ring, failure, stream, device_anchor,
+                                   split_workspace, window_workspace)
+        : dispatch_hip_block<false>(heads, kv_heads, window, block, view, ring, failure, stream, device_anchor,
+                                    split_workspace, window_workspace);
     check(status, "attend DFlash block");
 #else
     (void)zeros;
@@ -451,27 +497,19 @@ inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bo
         }
     }
 #if defined(__HIPCC__)
-    (void)heads;
-    namespace dense = attn_core::dense;
-    const dense::PreparedBf16Args image{q, output, nullptr, nullptr, zeros, failure, rows, kv_heads,
-        0U, window, 0U, true, {}, {}, 0U};
-    // TURBO STRIX_DRAFT_SPLITKV_WINDOW: split-KV window attention per lane (attn_core/split_kv_window_decode.hpp).
-    namespace skw = attn_core::split_kv_window;
-    if (!window_workspace.empty() && skw::admits(rows, window, kGroup)) {
-        const auto status = row_window
-            ? skw::launch_lanes<HipAttentionPolicy<true>, true>(image, lanes, window_workspace, stream, positions, caches)
-            : skw::launch_lanes<HipAttentionPolicy<false>, false>(image, lanes, window_workspace, stream, positions,
-                                                                  caches);
-        check(status, "attend DFlash split-KV window block lanes");
-        check(attn_core::enqueue_validate_prepared_finite(
-            {q, k, v, nullptr, nullptr, output, 0U, rows * static_cast<unsigned>(lanes.size())},
-            kv_heads * kGroup, kv_heads, kHeadDim, 0U, failure, stream), "validate DFlash split-KV window lanes");
-        return;
+    if (kv_heads == 0U || heads % kv_heads != 0U) check(hipErrorInvalidValue, "attend DFlash block lanes");
+    switch (heads / kv_heads) {
+    case 4U:
+        attend_hip_blocks<4U>(kv_heads, window, row_window, rows, lanes, q, k, v, output, zeros, failure, stream,
+                              positions, caches, window_workspace);
+        break;
+    case 8U:
+        attend_hip_blocks<8U>(kv_heads, window, row_window, rows, lanes, q, k, v, output, zeros, failure, stream,
+                              positions, caches, window_workspace);
+        break;
+    default:
+        check(hipErrorInvalidValue, "attend DFlash block lanes");
     }
-    const auto status = row_window
-        ? dense::launch_prepared_bf16_blocks<HipAttentionPolicy<true>>(image, lanes, stream, positions, caches)
-        : dense::launch_prepared_bf16_blocks<HipAttentionPolicy<false>>(image, lanes, stream, positions, caches);
-    check(status, "attend DFlash block lanes");
 #else
     (void)zeros;
     (void)window_workspace;
@@ -965,7 +1003,8 @@ public:
             for (unsigned layer = 0U; layer < c_.layers; ++layer) {
                 const auto offset = slot * slot_elements + layer * layer_elements;
                 rings.push_back(std::make_unique<device_ops::KvRing>(plan_.ring_slots(), plan_.kv_width,
-                                                                    storage.subspan(offset, layer_elements)));
+                                                                    storage.subspan(offset, layer_elements),
+                                                                    plan_.group));
             }
             contexts[slot].rings = std::move(rings);
         }
@@ -2073,7 +2112,7 @@ private:
         Rings rings;
         rings.reserve(c_.layers);
         for (unsigned l = 0; l < c_.layers; ++l)
-            rings.push_back(std::make_unique<device_ops::KvRing>(plan_.ring_slots(), plan_.kv_width));
+            rings.push_back(std::make_unique<device_ops::KvRing>(plan_.ring_slots(), plan_.kv_width, plan_.group));
         return rings;
     }
 
@@ -2091,7 +2130,8 @@ private:
 #if defined(__HIPCC__)
         namespace skw = attn_core::split_kv_window;
         if (!on) return 0U;
-        if (!skw::admits(c.block, c.window, device_ops::kGroup))
+        const unsigned group = c.kv_heads != 0U && c.heads % c.kv_heads == 0U ? c.heads / c.kv_heads : 0U;
+        if (!skw::admits(c.block, c.window, group))
             throw std::invalid_argument("STRIX_DRAFT_SPLITKV_WINDOW=1: the drafter block (" + std::to_string(c.block) +
                                         " rows, window " + std::to_string(c.window) +
                                         ") is outside the split-KV window admission (1..16 rows, windowed)");

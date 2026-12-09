@@ -245,9 +245,9 @@
     "engine": "qwen",
     "name": "Prompt packet",
     "flag_or_env": "STRIX_PREFILL_PROMPT_PACKET; --prefill-disable prompt_packet; config prefill_disable",
-    "default": "FAST and TURBO profile value where its timing row covers the regime (gfx1151, 8,193-16,383 prompt rows, one request); EXACT and quality never apply it; route-gated on a fast prefill component",
+    "default": "FAST and TURBO default where its sealed promotion qwen-hip-prompt-packet-fast decides the regime (gfx1151, 9,456-12,528 prompt tokens, one request; outside the band the tier below runs); EXACT and quality never apply it; route-gated on a fast prefill component",
     "exact": "Bit-changing. Gate v2 FAST PASS and TURBO PASS on 8 frozen plain-text windows (956 scored rows per class): FAST replay KL 0.00056, top-1 0.9937, dNLL -0.00044; free-running KL 0.01694, top-1 0.9587, flip ratio 1.25. EXACT keeps the tail ladder bitwise.",
-    "gain": "Measured explicit-arm receipts at 11,664 prompt tokens: -6.2 % Q4_K and -7.0 % UD TURBO prefill wall, -5.2 % Q4_K FAST; grid-aligned prompts run the same plan (0).",
+    "gain": "Sealed promotion ABBA (FAST, Q4_K): x1.144 at 9,456 and x1.079 at 12,528 prompt tokens (noise 0.02). Earlier explicit-arm receipts at 11,664 prompt tokens: -6.2 % Q4_K and -7.0 % UD TURBO prefill wall, -5.2 % Q4_K FAST; grid-aligned prompts run the same plan (0).",
     "preconditions": "Tiled prefill with schedule extensions, a FAST prompt arithmetic and an off-grid remainder of at least two ladder units in multiples of 16 rows. Excluded on the governed MTP routes that keep upstream prefill arithmetic. Server-level only; restart to change.",
     "off_switch": "STRIX_PREFILL_PROMPT_PACKET=0 / --prefill-disable prompt_packet / prefill_disable = [\"prompt_packet\"]; master STRIX_PREFILL_EXACT_FP16=1 / --prefill-exact-fp16 / prefill_exact_fp16 = true",
     "doc_anchor": "docs/optimizations.md#bit-changing-prefill-options"

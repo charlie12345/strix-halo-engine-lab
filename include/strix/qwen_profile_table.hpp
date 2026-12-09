@@ -266,13 +266,13 @@ inline constexpr Lever table[] = {
      // =1 under EXACT keeps the reference bits (unchanged READY behaviour).
      .exact_reference = "1"},
     // Prompt packet (gate v2 FAST PASS and TURBO PASS): the off-grid prompt remainder as one partial T-owner block.
-    // The builtin is the tail ladder. FAST (TURBO contains it) is the target column, pending its sealed promotion entry
-    // (tools/strix-gate/promote.py band: frozen plan, witness, gate v2 --promotion, ABBA); until then it runs only as
-    // an explicit unqualified row under --allow-pending. EXACT and quality leave it alone (identity bytes unchanged);
-    // the drivers also gate it on a fast prefill component (prompt_packet_admitted).
+    // The builtin is the tail ladder. FAST (TURBO contains it) runs it where its sealed promotion
+    // qwen-hip-prompt-packet-fast decides the regime (gfx1151, prompts 9,456..12,528, one lane; ladder_rows below);
+    // outside that band no row decides and the tier below runs. EXACT and quality leave it alone (identity bytes
+    // unchanged); the drivers also gate it on a fast prefill component (prompt_packet_admitted). Off: "0".
     {.name = "prompt_packet", .env = "STRIX_PREFILL_PROMPT_PACKET", .option = "",
      .value = {"", "1", "", ""}, .builtin = "0", .kind = Kind::bit_changing,
-     .ready = {true, false, true, false}, .runnable = {false, true, false, true},
+     .ready = {true, true, true, true}, .runnable = {false, true, false, true},
      .target = "one partial T-owner block for the off-grid prompt remainder", .off = "0",
      .source = "native prefill identity registry candidate and its route/master admission", .identity = {{{"0", "v1"}, {"1", "pkt-v1"}}}},
     {.name = "moe_small", .env = "STRIX_QPF2K_MOE_SMALL", .option = "",
@@ -428,4 +428,6 @@ inline constexpr ::strix::profile::LadderRow ladder_rows[] = {
      .speedup = kCap9Speedup32k, .noise = kCap9Noise, .receipt = kCap9Receipt32k, .identity = "route-prune-v1", .band_bound = true,
      .band_evidence = {{8193, 32768}, {8192}, "Composite gate at 8K; no 32K gate length cited.", false}},
     // Sealed mixed Q4 decode rows are bound here by promotion ID.
+    // Sealed prompt packet (FAST prefill, gfx1151, prompts 9,456..12,528, one lane).
+    promotion_band("qwen-hip-prompt-packet-fast"),
 };

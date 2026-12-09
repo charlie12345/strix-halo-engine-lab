@@ -30,6 +30,7 @@ using ::strix::profile::Entry;
 using ::strix::profile::name;
 using ::strix::profile::kind_name;
 using ::strix::profile::status_name;
+using ::strix::profile::promotion_band;  // sealed promotion rows of ladder_rows[]
 #include "strix/qwen_profile_table.hpp"
 inline std::span<const Lever> levers() { return table; }
 // The IU4 contract of decode_iu4 (strix/lowprec/iu4_route.hpp): resident copies of the Q8_0 dense projections, 0.50x

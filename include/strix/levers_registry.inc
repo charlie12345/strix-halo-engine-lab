@@ -330,6 +330,7 @@
 {"STRIX_DS41_PREFILL_JOINT_LAYER", "flag", "off", "unclassified", ""},
 {"STRIX_DS41_PREFILL_JOINT_LAYER_ROWS", "number", "site", "unclassified", ""},
 {"STRIX_DS41_PREFILL_JOINT_MAX_ROWS", "text", "site", "unclassified", ""},
+{"STRIX_DS41_PREFILL_LEASE_PERSIST", "text", "site", "unclassified", "docs/toggles.es.md"},
 {"STRIX_DS41_PREFILL_MEM_GUARD_GIB", "text", "site", "unclassified", ""},
 {"STRIX_DS41_PREFILL_MOE_BAND", "text", "site", "unclassified", "docs/models/deepseek-v4.1/production-defaults.md"},
 {"STRIX_DS41_PREFILL_MOE_PASS_WINDOW", "flag", "on", "unclassified", "docs/engine/optimization-table.md"},

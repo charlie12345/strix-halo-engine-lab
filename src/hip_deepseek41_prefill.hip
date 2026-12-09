@@ -20,6 +20,7 @@
 #include "xport/ahead_plan.hpp"
 #include "xport/ds41_adapter.hpp"
 #include "hip_deepseek41_prefill_xport.hpp"
+#include "strix/deepseek41_prefill_lease.hpp"
 #include "core/hip_range_weight_loader.hpp"
 #include "core/tp_join_sum.hpp"
 #include "core/hip_host_ready.hpp"
@@ -425,6 +426,9 @@ struct DevicePrefill::Impl {
     // unit boundaries), and a sequence left invalid by a cancelled task (extend refused until the next run)
     PrefillTask::State* task = nullptr;
     bool broken = false, cancel_broken = false;
+    // STRIX_DS41_PREFILL_LEASE: who progresses the pair transport during a run, and the Channel kept between runs
+    // (STRIX_DS41_PREFILL_LEASE_PERSIST; strix/deepseek41_prefill_lease.hpp)
+    prefill_lease::Ledger<prefill_xport::Exchange> lease;
     // row_split all-gathers on the communication stream, overlapped with independent work (default;
     // STRIX_DS41_PREFILL_ASYNC_GATHER=0: synchronous exchanges on the main stream)
     bool async_gather = true;
@@ -1344,6 +1348,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
 DevicePrefill::~DevicePrefill() {
     if (!impl_) return;
     if (impl_->prefetch.joinable()) impl_->prefetch.join();
+    try { impl_->lease.reset(); } catch (...) {}  // a resident Channel ends its progress before the streams go
     for (auto& ln : impl_->lanes) {
         if (ln.done != nullptr) (void)hipEventDestroy(ln.done);
         if (ln.stream != nullptr) (void)hipStreamDestroy(ln.stream);
@@ -2188,24 +2193,32 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         const char* value = std::getenv(name);
         return !(baseline && std::strcmp(baseline, "1") == 0) && value && std::strcmp(value, "1") == 0;
     };
-    std::unique_ptr<prefill_xport::Exchange> prefill_channel;
-    if (structure_enabled("STRIX_DS41_PREFILL_LEASE") && m.distributed() && m.task == nullptr) {
-        // The communicator and Channel must never progress the same transport
-        // together. Task scheduling can park and run other communicator users;
-        // retain its existing route until persistent ownership is qualified.
-        m.options.communicator->release_transport(st);
-        prefill_xport::Exchange::Options opt;
-        opt.rank = me;
-        opt.stream = st;
-        opt.capacity = std::size_t{16} << 20U;
-        opt.depth = 4;
-        prefill_channel = std::make_unique<prefill_xport::Exchange>(m.options.communicator->transport(), opt);
+    // The communicator and Channel must never progress the same transport together. Task scheduling can park and run
+    // other communicator users; it retains its existing route until that ownership is qualified.
+    prefill_lease::Request lease_request;
+    lease_request.requested = structure_enabled("STRIX_DS41_PREFILL_LEASE");
+    if (lease_request.requested) {
+        const char* persist = ::strix::levers::raw("STRIX_DS41_PREFILL_LEASE_PERSIST");
+        lease_request.persist = persist != nullptr && std::strcmp(persist, "1") == 0;
     }
-    if (structure_enabled("STRIX_DS41_PREFILL_LEASE"))
-        std::fprintf(stderr, "ds41 prefill lease: requested=1 effective=%u reason=%s\n", prefill_channel ? 1U : 0U,
-                     prefill_channel ? "draft-channel" : m.task ? "task-transport-ownership" : "not-distributed");
+    lease_request.distributed = m.distributed();
+    lease_request.task = m.task != nullptr;
+    const auto lease_decision = prefill_lease::resolve(lease_request);
+    prefill_lease::Scope<prefill_xport::Exchange> lease_scope(m.lease);  // yields after the Channel's users below are gone
+    prefill_xport::Exchange* const prefill_channel = m.lease.acquire(
+        lease_decision, [&] { m.options.communicator->release_transport(st); },
+        [&] {
+            prefill_xport::Exchange::Options opt;
+            opt.rank = me;
+            opt.stream = st;
+            opt.capacity = std::size_t{16} << 20U;
+            opt.depth = 4;
+            return std::make_unique<prefill_xport::Exchange>(m.options.communicator->transport(), opt);
+        });
+    if (lease_decision.requested)
+        std::fprintf(stderr, "ds41 prefill lease: requested=1 effective=%u reason=%s\n", prefill_channel ? 1U : 0U, lease_decision.reason);
     prefill_xport::Runtime prefill_runtime;
-    prefill_xport::Communicator prefill_wire(m.options.communicator, prefill_channel.get(), prefill_runtime);
+    prefill_xport::Communicator prefill_wire(m.options.communicator, prefill_channel, prefill_runtime);
     using PrefillRawCommunicator = prefill_xport::Communicator;
     using PrefillRawExchange = xport::Ds41RawSlotsExchange<PrefillRawCommunicator, hipStream_t, dist::Tag>;
     using PrefillStagedRawExchange = xport::Ds41RawSlotsStagedExchange<PrefillRawCommunicator, hipStream_t, dist::Tag>;
@@ -4185,6 +4198,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     if (gseed_rows != 0U)
         for (std::uint32_t j = 0; j < 3U; ++j) assemble_group_seed(j);
     prefill_wire.drain(); // validates every receipt before run state is published
+    lease_scope.drained();  // the communicator owns the transport again; a persistent Channel stays resident, idle
     m.seed_rows = defer ? 0U : seed_n;
     m.seed_first = P0 + seed_begin;
     check(hipStreamSynchronize(st), "prefill");

@@ -819,6 +819,35 @@ top_k = 1
 }
 } // namespace
 
+// Shares may follow the ranks' measured speeds, and a fraction list names every rank. The optional prefill stage map
+// is checked against the declared layer count at inspection, vectors included.
+void asymmetric_shares_and_stage_costs() {
+    const std::string head = "[multi_device]\nversion = 1\n[multi_device.forms.tensor]\nranks = 2\n";
+    for (const char* mode : {"'auto'", "'rank-speed'", "[0.56, 0.44]"})
+        require(policy(head + "expert_shares = " + mode + "\n").forms.contains(md::Form::tensor),
+                std::string("expert_shares = ") + mode + " parses");
+    refuses([&] { (void)policy(head + "expert_shares = 'fastest'\n"); }, "\"auto\", \"rank-speed\" or an array of fractions");
+    refuses([&] { (void)policy(head + "expert_shares = [0.4, 0.3, 0.3]\n"); }, "one fraction per rank (2)");
+    refuses([] { (void)policy("[multi_device]\nversion = 1\n[multi_device.forms.tensor]\nranks = 3\n"
+                              "expert_shares = [0.5, 0.5]\n"); }, "one fraction per rank (3)");
+    require(policy("[multi_device]\nversion = 1\n[multi_device.forms.tensor]\nexpert_shares = [0.4, 0.3, 0.3]\n"
+                   "ranks = 3\n").forms.at(md::Form::tensor).ranks == 3, "the share count is checked after every key");
+
+    const std::string map = "[dims]\nlayers = 4\n[multi_device]\nversion = 1\n[multi_device.prefill_stage_map]\n"
+                            "virtual_stages = 2\nmin_layers = 1\nmax_windows = 4\n";
+    (void)policy(map + "layer_ms_per_row = [1, 1, 1, 1]\n");
+    (void)policy(map + "layer_cost_ms_per_row = [[1, 0, 1], [1, 0, 1], [1, 0, 1], [0, 2, 1]]\n"
+                       "layer_ms_per_pair = [0, 0, 0, 0.001]\nrank_speed = [1.0, 0.8]\n");
+    refuses([&] { (void)policy(map + "layer_ms_per_row = [1, 1, 1]\n"); },
+            "multi_device: prefill_stage_map: pair stage policy: layer_ms_per_row needs one cost per model layer");
+    refuses([&] { (void)policy(map + "layer_cost_ms_per_row = [[1, 0, 1], [1, 0, 1], [1, 0, 1], [0, 0, 0]]\n"); },
+            "not all zero");
+    refuses([&] { (void)policy(map + "layer_ms_per_row = [1, 1, 1, 1]\nrank_speed = [1.0]\n"); }, "one speed per rank");
+    // Without a declared layer count the binding route checks the table against the loaded model.
+    (void)policy("[multi_device]\nversion = 1\n[multi_device.prefill_stage_map]\nvirtual_stages = 2\nmin_layers = 1\n"
+                 "max_windows = 4\nlayer_ms_per_row = [1, 1, 1]\n");
+}
+
 int main(int argc, char** argv) {
     if (argc != 2) {
         std::cerr << "usage: strix-multi-device-tests SOURCE_ROOT\n";
@@ -829,6 +858,7 @@ int main(int argc, char** argv) {
     wire_tiers();
     context_bands();
     validation();
+    asymmetric_shares_and_stage_costs();
     legacy_environment(argv[1]);
     effective_wire_report();
     prefill_decode_placement();

@@ -36,6 +36,18 @@ endif()
 add_test(NAME strix-pair-disaggregate-tests COMMAND strix-pair-disaggregate-tests)
 set_tests_properties(strix-pair-disaggregate-tests PROPERTIES LABELS "cpu" TIMEOUT 60)
 
+# Planner data of the pair stage map: per-layer [gdn, qsa, moe] cost vectors, rank-speed balance and calibration.
+add_executable(strix-stage-map-policy-tests
+    ${CMAKE_CURRENT_LIST_DIR}/../tests/stage_map_policy_tests.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/../src/model_description.cpp)
+target_include_directories(strix-stage-map-policy-tests PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../include)
+target_compile_features(strix-stage-map-policy-tests PRIVATE cxx_std_20)
+if(COMMAND strix_target_warnings)
+    strix_target_warnings(strix-stage-map-policy-tests)
+endif()
+add_test(NAME strix-stage-map-policy-tests COMMAND strix-stage-map-policy-tests)
+set_tests_properties(strix-stage-map-policy-tests PROPERTIES LABELS "cpu" TIMEOUT 60)
+
 # Pin actual serialized traffic, separately from the declaration's tensor capacity estimates.
 add_executable(pair_state_serialized_tests
     ${CMAKE_CURRENT_LIST_DIR}/../tests/pair_state_serialized_tests.cpp

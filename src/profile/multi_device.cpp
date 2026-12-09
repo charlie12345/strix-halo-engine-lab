@@ -4,6 +4,7 @@
 #include "strix/pair/partition_spec.hpp"
 #include "strix/core/loop_spec.hpp"
 #include "strix/pair/placement_inputs.hpp"
+#include "strix/pair/stage_map_policy.hpp"
 #include "strix/weight_archive.hpp"
 #include "strix/weight_pack.hpp"
 
@@ -107,6 +108,7 @@ FormSpec parse_form_spec(Form form, const Value& v, const std::string& path) {
     FormSpec spec;
     spec.form = form;
     spec.ranks = form == Form::single ? 1 : 2;
+    std::optional<std::size_t> declared_shares;
     for (const auto& [key, item] : table(v, path)) {
         const auto at = path + "." + key;
         const auto allowed = [&](std::initializer_list<Form> forms) {
@@ -166,7 +168,11 @@ FormSpec parse_form_spec(Form form, const Value& v, const std::string& path) {
                     sum += *d;
                 }
                 if (list->size() < 2 || sum < 0.999 || sum > 1.001) refuse(at + " fractions must sum to 1");
-            } else if (text(item, at) != "auto") refuse(at + " must be \"auto\" or an array of fractions");
+                declared_shares = list->size();
+            // "auto": the binding's own split. "rank-speed": proportional to the ranks' measured speeds
+            // (pair::rank_speed_shares over a pair::RankSpeedCalibration), so unequal nodes share by what each does.
+            } else if (text(item, at) != "auto" && text(item, at) != "rank-speed")
+                refuse(at + " must be \"auto\", \"rank-speed\" or an array of fractions");
         } else if (key == "wire") {
             allowed({Form::layers, Form::tensor, Form::speculation, Form::hybrid_ep_tp, Form::prefill_decode});
             spec.wire = one_of(item, at, kWires);
@@ -187,6 +193,9 @@ FormSpec parse_form_spec(Form form, const Value& v, const std::string& path) {
         if (spec.fields.contains("ranks") && spec.ranks != stages) refuse(path + ".cuts must contain ranks - 1 boundaries");
         spec.ranks = stages;
     }
+    // Asymmetric shares name every rank: a short list would leave a rank without experts.
+    if (declared_shares && *declared_shares != spec.ranks)
+        refuse(path + ".expert_shares needs one fraction per rank (" + std::to_string(spec.ranks) + ")");
     if (spec.expert_schedule == ExpertSchedule::route_balanced &&
         (spec.ranks != 2 || spec.wire != "reference" || !spec.fields.contains("expert_partition")))
         refuse(path + ".expert_schedule needs two ranks, expert_ids and the reference wire");
@@ -626,6 +635,7 @@ Policy parse_policy(const model_description::ModelDescription& description) {
     std::vector<std::string> order;
     const Value::Table* regimes = nullptr;
     bool placement_keys = false;   // a section that only carries the model's legacy inventory declares no placement policy
+    bool stage_map = false;
     for (const auto& [key, item] : table(*section, "multi_device")) {
         const auto at = "multi_device." + key;
         placement_keys |= key != "legacy_env" && key != "partition" && key != "prefill_stage_map";
@@ -649,11 +659,26 @@ Policy parse_policy(const model_description::ModelDescription& description) {
                 policy.forms[*form] = parse_form_spec(*form, spec, at + "." + name);
             }
         } else if (key == "partition") (void)pair::partition::declared_spec(description);
-        // Opt-in pair prefill stage map: owned and validated by pair::read_stage_map_policy where the pair prefill
-        // binds it (its cost array is checked against the model's layer count there).
-        else if (key == "prefill_stage_map") continue;
+        // Opt-in pair prefill stage map: owned by pair::read_stage_map_policy, which the pair prefill binds. Checked
+        // below against the model's declared layer count, so a malformed cost table is refused at inspection.
+        else if (key == "prefill_stage_map") stage_map = true;
         else if (key == "regimes") regimes = &table(item, at);
         else refuse("unknown key " + at);
+    }
+    if (stage_map) {
+        const auto* layer_count = description.find("multi_device.partition.layers");
+        if (!layer_count) layer_count = description.find("dims.layers");
+        // Without a declared layer count the binding route checks the table against the loaded model.
+        if (layer_count) {
+            const auto layers = integer(*layer_count, "layers", 1, std::numeric_limits<std::uint32_t>::max());
+            try {
+                (void)pair::read_stage_map_policy(description, static_cast<std::size_t>(layers));
+            } catch (const std::invalid_argument& e) {
+                const std::string_view what = e.what();
+                if (what.starts_with("multi_device: ")) throw;
+                refuse("prefill_stage_map: " + std::string(what));
+            }
+        }
     }
     if (!placement_keys) return policy;
     if (policy.version != 1) refuse("multi_device.version = 1 is required");

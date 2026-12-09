@@ -117,6 +117,9 @@ public:
         if (drafts)
             config.max_draft_by_live = draft_rows_by_live(static_cast<std::uint32_t>(runner_.slots_capacity), wide_verify_,
                                                           class_priced_ && serve::round_class_price_enabled());
+        // The round class price is a FAST / TURBO schedule: EXACT keeps the configured step budget and the drafted
+        // depth independent of measured round walls.
+        config.round_class_price = class_priced_;
         config.price_mixed_rows = lane_spec;
         config.prompt_slice = max_positions_;
         config.prompt_share = 0;

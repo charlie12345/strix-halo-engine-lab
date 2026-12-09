@@ -23,9 +23,9 @@ inline constexpr std::uint32_t history_copy_anchor = 8U;
 // `gpu` names the history-copy drafter (the switch value predates its host evaluation, see propose_history_copy).
 enum class HistoryCopyMode { off, gpu };
 
-// Greedy lookup draft is on by default: it only proposes candidates, and the target decides every emitted token on the
-// same verify windows. STRIX_MTP_HISTORY_COPY=off is the off switch.
-inline constexpr HistoryCopyMode history_copy_default = HistoryCopyMode::gpu;
+// Greedy lookup draft is opt-in (STRIX_MTP_HISTORY_COPY=gpu): it only proposes candidates and the target decides every
+// emitted token, but no receipt yet shows it winning on a model; a measured win makes it that model's default.
+inline constexpr HistoryCopyMode history_copy_default = HistoryCopyMode::off;
 
 inline HistoryCopyMode parse_history_copy_mode(std::string_view value) {
     if (value.empty() || value == "off") return HistoryCopyMode::off;
@@ -35,8 +35,8 @@ inline HistoryCopyMode parse_history_copy_mode(std::string_view value) {
 
 enum class HistoryCopyAdmission { off, tier, route, selection, controller, gpu };
 
-// tier_admitted: EXACT, FAST and TURBO admit the drafter (proposal only, no target arithmetic changes); a tier that
-// reschedules the forward itself (QUALITY loops) declines it.
+// tier_admitted: FAST and TURBO admit the drafter. EXACT declines it until an identity receipt covers its verify
+// windows; a tier that reschedules the forward itself (QUALITY loops) declines it.
 inline constexpr HistoryCopyAdmission resolve_history_copy(HistoryCopyMode mode, bool tier_admitted,
     bool native_prefix_window, bool greedy = true, bool ordinary_controller = true) noexcept {
     if (mode == HistoryCopyMode::off) return HistoryCopyAdmission::off;

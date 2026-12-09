@@ -4535,16 +4535,19 @@ int main(int argc, char** arguments) {
         http.http_serve = true;
         using strix::lookup::HistoryCopyAdmission;
         using strix::lookup::HistoryCopyMode;
-        expect(cli.mtp.history_copy==HistoryCopyMode::gpu && mtp_history_copy_admission(cli)==HistoryCopyAdmission::gpu &&
+        expect(cli.mtp.history_copy==HistoryCopyMode::off && mtp_history_copy_admission(cli)==HistoryCopyAdmission::off &&
             mtp_history_copy_policy(cli).dump()==mtp_history_copy_policy(http).dump(),
-            "MTP history copy defaults on and resolves the same model, profile and lever in CLI and HTTP");
-        cli.product_profile.profile = http.product_profile.profile = strix::qwen::profile::Name::standard;
+            "MTP history copy defaults off and states the same record in CLI and HTTP");
+        cli.mtp.history_copy = http.mtp.history_copy = HistoryCopyMode::gpu;
         expect(mtp_history_copy_admission(cli)==HistoryCopyAdmission::gpu &&
             mtp_history_copy_policy(cli).dump()==mtp_history_copy_policy(http).dump(),
-            "MTP history copy runs in EXACT (proposal only) in CLI and HTTP");
+            "explicit MTP history copy resolves the same model, profile and lever in CLI and HTTP");
+        const auto tier = cli.product_profile.profile;
+        cli.product_profile.profile = strix::qwen::profile::Name::standard;
+        expect(mtp_history_copy_admission(cli)==HistoryCopyAdmission::tier, "MTP history copy declines EXACT");
         cli.product_profile.profile = strix::qwen::profile::Name::quality;
         expect(mtp_history_copy_admission(cli)==HistoryCopyAdmission::tier, "MTP history copy declines QUALITY loops");
-        cli.product_profile.profile = strix::qwen::profile::Name::standard;
+        cli.product_profile.profile = tier;
         cli.baseline = true;
         expect(mtp_history_copy_admission(cli)==HistoryCopyAdmission::route, "baseline restores the incumbent drafter");
         cli.baseline = false;

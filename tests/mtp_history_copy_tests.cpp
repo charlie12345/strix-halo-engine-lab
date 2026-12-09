@@ -183,10 +183,10 @@ void check_admission_and_cancel() {
     using Admission = HistoryCopyAdmission;
     require(parse_history_copy_mode("") == Mode::off && parse_history_copy_mode("off") == Mode::off &&
         parse_history_copy_mode("gpu") == Mode::gpu, "mode parser");
-    require(history_copy_default == Mode::gpu, "greedy lookup draft defaults on");
+    require(history_copy_default == Mode::off, "greedy lookup draft defaults off (opt-in STRIX_MTP_HISTORY_COPY=gpu)");
     require(resolve_history_copy(Mode::off, true, true) == Admission::off, "explicit off");
-    require(resolve_history_copy(history_copy_default, true, true) == Admission::gpu, "default admitted on an eligible route");
-    require(resolve_history_copy(Mode::gpu, false, true) == Admission::tier, "a declining tier");
+    require(resolve_history_copy(Mode::gpu, true, true) == Admission::gpu, "explicit gpu admitted on an eligible route");
+    require(resolve_history_copy(Mode::gpu, false, true) == Admission::tier, "a declining tier (EXACT, QUALITY)");
     require(resolve_history_copy(Mode::gpu, true, false) == Admission::route, "prefix window required");
     require(resolve_history_copy(Mode::gpu, true, true, false) == Admission::selection, "greedy only");
     require(resolve_history_copy(Mode::gpu, true, true, true, false) == Admission::controller, "ordinary controller only");

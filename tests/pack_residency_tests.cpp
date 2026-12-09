@@ -41,6 +41,36 @@ void test_budget_rule() {
     check(b.used() == 60U && b.admit(40U), "release returns bytes");
 }
 
+void test_capacity_plan() {
+    constexpr std::uint64_t mib = 1U << 20U;
+    PackResidencyBudget b;
+    b.defer_until_capacity();
+    b.resolve(4096U * mib, 4096U);
+    check(b.awaiting_capacity() && !b.resolved() && !b.admit(1U), "first use cannot spend pending DSpark or KV commitments");
+
+    b.resolve_capacity(2048U * mib, 1024U * mib, 768U * mib, 4096U);
+    check(b.budget() == 256U * mib, "UMA host availability and headroom cap even an explicit override");
+    check(!b.admit(256U * mib + 1U) && b.admit(256U * mib), "a whole image must fit the grant");
+    b.release(256U * mib);
+    check(b.admit(256U * mib), "failed allocation returns its grant");
+
+    b.defer_until_capacity();
+    check(!b.admit(1U), "a pending plan cannot allocate more images");
+    b.resolve_capacity(512U * mib, 4096U * mib, 512U * mib, PackResidencyBudget::kAuto);
+    check(b.budget() == b.used() && !b.admit(1U), "the device limit preserves all remaining headroom");
+    b.release(256U * mib);
+
+    const auto fresh_grant = [](std::uint64_t host_available, std::uint64_t override_mib) {
+        PackResidencyBudget fresh;
+        fresh.defer_until_capacity();
+        fresh.resolve_capacity(1024U * mib, host_available, 128U * mib, override_mib);
+        return fresh.budget();
+    };
+    check(fresh_grant(1024U * mib, PackResidencyBudget::kAuto) == 64U * mib, "automatic share still bounds the grant");
+    check(fresh_grant(0U, 128U) == 0U, "missing UMA observation declines residency");
+    check(fresh_grant(1024U * mib, 0U) == 0U, "explicit off declines even with room");
+}
+
 // Replays a decode-like schedule: `rounds` passes over `layers` matrices of `bytes` each, resident first, then two LRU
 // scratch slots (the incumbent cache). Returns the number of repacks.
 std::uint64_t replay(std::uint64_t budget_bytes, unsigned layers, unsigned rounds, std::uint64_t bytes, bool residency) {
@@ -118,6 +148,7 @@ void test_lane_admission() {
 
 int main() {
     test_budget_rule();
+    test_capacity_plan();
     test_cyclic_schedule();
     test_epoch_release();
     test_lane_admission();

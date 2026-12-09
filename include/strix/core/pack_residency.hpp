@@ -6,13 +6,14 @@
 // That suits a prompt block (one layer's launches back to back) but a decode round visits every layer once,
 // so a small slot cache misses on every layer and repacks the whole model per round. A resident table keeps
 // images keyed exactly like the scratch slots, under one process-wide byte budget:
-//   * the budget is the free device memory at first use divided by kFreeShare, or an explicit override in
-//     MiB (0 turns residency off and leaves the scratch slots as the only cache);
+//   * a capacity planner can defer residency until required allocations are funded, then cap optional
+//     images by the space left after its commitments. Unbound callers use the first-use budget.
 //   * admitted images are never evicted for another image (a cyclic layer order would make any LRU of
 //     fewer entries than layers miss on every call), so images over the budget use the scratch slots
 //     as before and the pack count never exceeds the incumbent's;
 //   * an epoch change (weights rewritten in place) makes every entry stale; the owner releases them.
 // The image is a pure function of its key, so a resident hit returns the same bytes a repack would write.
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -31,14 +32,27 @@ public:
         return override_mib > (kAuto >> 20U) ? kAuto : override_mib << 20U;
     }
     bool resolved() const noexcept { return resolved_; }
+    bool awaiting_capacity() const noexcept { return awaiting_capacity_; }
+    void defer_until_capacity() noexcept { awaiting_capacity_ = true; }
     void resolve(std::uint64_t free_bytes, std::uint64_t override_mib) noexcept {
-        if (resolved_) return;
+        if (resolved_ || awaiting_capacity_) return;
         budget_ = budget_for(free_bytes, override_mib);
         resolved_ = true;
     }
+    // Both availability readings exclude already allocated bytes. A zero reading (including unknown)
+    // grants no additional space. An explicit setting can request bytes, but cannot spend headroom.
+    void resolve_capacity(std::uint64_t device_free, std::uint64_t host_available,
+                          std::uint64_t headroom, std::uint64_t override_mib) noexcept {
+        if (!awaiting_capacity_) return;
+        const auto available = std::min(device_free, host_available);
+        const auto optional = available > headroom ? available - headroom : 0U;
+        budget_ = used_ + std::min({optional, budget_for(available, override_mib), kAuto - used_});
+        resolved_ = true;
+        awaiting_capacity_ = false;
+    }
     // Reserves `bytes` when they fit the remaining budget.
     bool admit(std::uint64_t bytes) noexcept {
-        if (!resolved_ || bytes == 0U || bytes > budget_ - used_) return false;
+        if (!resolved_ || awaiting_capacity_ || bytes == 0U || bytes > budget_ - used_) return false;
         used_ += bytes;
         return true;
     }
@@ -48,8 +62,14 @@ public:
 
 private:
     std::uint64_t budget_ = 0, used_ = 0;
-    bool resolved_ = false;
+    bool resolved_ = false, awaiting_capacity_ = false;
 };
+
+// The Q8 lane pack tables across HIP translation units draw from this same process budget.
+inline PackResidencyBudget& q8_lane_residency_budget() {
+    static PackResidencyBudget budget;
+    return budget;
+}
 
 // Resident images of one image family. Key needs operator==; base is the backend's allocation.
 template <class Key> class ResidentPackTable {

@@ -188,7 +188,7 @@ clase de ruta en solitario, como en cualquier grupo de prompts.
 
 ## Drenaje de prellenado
 
-`STRIX_SERVE_PREFILL_DRAIN=<tokens>` (0 por defecto = desactivado; el programa CUDA TURBO wide fija 8192; EXACT nunca
+`STRIX_SERVE_PREFILL_DRAIN=<tokens>` (0 por defecto = desactivado; solo opcional hasta repetir su recibo CUDA TURBO junto a los grupos de prompts; EXACT nunca
 lo usa) permite que las pasadas de prompt separadas gasten hasta ese numero de filas de prompt antes de la siguiente
 ronda de decodificacion. Sin el, un prompt que no viaja en el forward de decodificacion ni entra en un grupo recibe
 una pasada por ronda, y una rafaga de 64 peticiones necesita unas 64 rondas para llenar el cohorte. Con el, la ronda

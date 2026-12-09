@@ -212,7 +212,7 @@ route class, as in any prompt group.
 
 ## Prefill drain
 
-`STRIX_SERVE_PREFILL_DRAIN=<tokens>` (default 0 = off; the CUDA TURBO wide program binds 8192; EXACT never runs it)
+`STRIX_SERVE_PREFILL_DRAIN=<tokens>` (default 0 = off; opt-in until its CUDA TURBO receipt is retaken beside the prompt groups; EXACT never runs it)
 lets separate prompt passes spend up to that many prompt rows before the next decode round. Without it, a prompt
 that neither rides the decode forward nor joins a prompt group gets one prompt pass per decode round, so a burst of
 64 requests needs about 64 rounds to fill the cohort. With it, the decode round waits while another admitted prompt

@@ -263,11 +263,11 @@ __device__ float divide_rne(float a,float b){return a/b;}
 template<unsigned G,bool Q5K,bool A8Down,unsigned Chunk=max_hidden/256U,class View=DeviceRows,bool PackedBatches=false>
 __global__ __launch_bounds__(256) void project_window(const unsigned char* gate,const unsigned char* up,View view,DeviceCsr csr,
     unsigned rows,unsigned hidden,unsigned outputs) {
-    if constexpr(PackedBatches) {if(blockIdx.y>=csr.summary[2])return;}
+    // A dead batch block returns before the status scan; it returns in either order (moe::routed_window_block_live).
+    if(blockIdx.y>=csr.summary[2])return;
     unsigned failure=csr.summary[0];
     for(unsigned r=0;r<rows;++r)failure|=*view.status[r];
     if(failure&~projection_nonfinite)return;
-    if constexpr(!PackedBatches) {if(blockIdx.y>=csr.summary[2])return;}
     const auto [expert,begin,count]=window_batch<PackedBatches>(csr,blockIdx.y);
     __shared__ __align__(16) signed char local_codes[G][max_hidden];
     __shared__ __align__(16) float local_deltas[G][max_hidden/32U];
@@ -401,11 +401,11 @@ __device__ unsigned down_q51_word(const unsigned char* block,unsigned first) {
 template<unsigned G,bool Q5K,bool A8Down,bool PackedBatches=false>
 __global__ __launch_bounds__(256) void project_window_split(const unsigned char* gate,const unsigned char* up,DeviceRows view,DeviceCsr csr,
     unsigned rows,unsigned hidden,unsigned outputs) {
-    if constexpr(PackedBatches) {if(blockIdx.y>=csr.summary[2])return;}
+    // A dead batch block returns before the status scan; it returns in either order (moe::routed_window_block_live).
+    if(blockIdx.y>=csr.summary[2])return;
     unsigned failure=csr.summary[0];
     for(unsigned r=0;r<rows;++r)failure|=*view.status[r];
     if(failure&~projection_nonfinite)return;
-    if constexpr(!PackedBatches) {if(blockIdx.y>=csr.summary[2])return;}
     const auto [expert,begin,count]=window_batch<PackedBatches>(csr,blockIdx.y);
     __shared__ __align__(16) signed char local_codes[G][max_hidden];
     __shared__ __align__(16) float local_deltas[G][max_hidden/32U];

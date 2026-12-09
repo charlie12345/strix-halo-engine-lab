@@ -2911,6 +2911,14 @@ __global__ __launch_bounds__(256) void known_moe_q51_union_down_kernel(KnownMoeR
     const bool publish_failure = blockIdx.x == 0U && blockIdx.y == 0U;
     if constexpr (SingleRead) {
         if (blockIdx.y >= csr.header[2] && !publish_failure) return;
+    } else if (!publish_failure) {
+        // Dead blocks (batch past the live count, or row group past the batch) return before the status scan; they
+        // store nothing either way (moe::routed_window_block_live).
+        const auto live = csr.header[2];
+        if (blockIdx.y >= live) return;
+        if (!moe::routed_window_block_live(blockIdx.y, live,
+                csr.batch_begins[blockIdx.y] + (static_cast<std::uint32_t>(blockIdx.x) % groups) * G,
+                csr.batch_begins[blockIdx.y + 1U])) return;
     }
     std::uint32_t failure = csr.header[0];
     for (std::uint32_t r = 0; r < row_count; ++r) failure |= *view.status[r];

@@ -1113,12 +1113,7 @@ inline PromptRoute resolve_prompt_route(Options& candidate, const Environment& r
     for (const auto rows : prompt_route_ladder)
         if (rows <= shape.prompt_rows) { candidate.known_prefix_prefill_rows = rows; break; }
     const bool explicit_t16k = env_is(requested, "STRIX_QPF2K_T16K", "1");
-    // Explicit one-epoch prompt: with STRIX_QPF2K_T16K=1 and SCHED bit 256 (prompt packet) both requested, a prompt of
-    // 8192..16383 rows runs as ONE partial block of the T16384 owner instead of a T8192 block plus its remainder.
-    const auto requested_sched = requested.find("STRIX_QPF2K_SCHED");
-    const bool packet_epoch = explicit_t16k && shape.prompt_rows >= 8192U && requested_sched != requested.end() &&
-        (std::strtoul(requested_sched->second.c_str(), nullptr, 0) & known_prefill_sched_packet_bit) != 0UL;
-    if (shape.prompt_rows < 16384U && !packet_epoch) route.t16k_declined = "largest-request-below-16384";
+    if (shape.prompt_rows < 16384U) route.t16k_declined = "largest-request-below-16384";
     else if (!shape.t16k_allowed) route.t16k_declined = "STRIX_SERVE_T16K=0";
     else if (explicit_t16k || (!requested.contains("STRIX_QPF2K_T16K") && shape.prompt_rows >= t16k_prompt_threshold)) {
         candidate.known_prefix_prefill_rows = 16384U;

@@ -448,6 +448,36 @@ The receipt (`mode` `native-mtp-cohort-...`) reports `mtp_cohort_wall_ms`, `mtp_
 `mtp_cohort_aggregate_tokens_per_second`, cohort window counts and, per request, its replay errors, cycles,
 acceptance, window histogram, finish time, rate and generated tokens.
 
+## Shared round scratch arena
+
+`strix::session::CohortExecutionArena` (`include/strix/session/cohort_arena.hpp`)
+lays out the transient scratch of one verify round as fixed, aligned regions
+of one byte range. Its size follows the widest round (`max_verify_rows`), not
+the number of slots; per-slot memory keeps only persistent state. It is a
+shared library piece: no route binds it yet.
+
+- The engine supplies the geometry (`CohortModelArenaShape`, from the model
+  specification) and the byte budget (`CohortArenaSpec::budget_bytes`, from
+  the capacity planner). Neither has a compiled-in value. A specification
+  without a budget is rejected; `kCohortBudgetUnbounded` is the explicit
+  opt-out.
+- The base address must be aligned to `layout.base_alignment()`: the
+  strictest alignment of any present region, never below 128 bytes. The
+  constructor rejects any other address.
+- Lease and fence state is a `strix::session::PrefillArena`
+  (capacity `max_verify_rows`, lanes `max_concurrency`). `try_acquire` takes
+  the slots the round touches, and `can_retire(lane)` has the prefill arena's
+  meaning.
+- With an existing prefill arena: on disjoint storage each arena keeps its
+  own fence and nothing else is needed. When one byte range backs both, pass
+  the prefill arena's `available()` as the cohort arena's `co_owner_free`
+  and check `CohortExecutionArena::available()` before a prefill borrows.
+  Each fence must cover every access submitted to the shared range.
+- Step buffers inside one region can still be placed by launch lifetime with
+  `strix::exec::Arena`; the regions themselves are live for the whole round.
+
+Host test: `strix-cohort-arena-tests`.
+
 ## Limits
 
 - Serial prompt route: CLI benchmark mode, at most four requests of up to 4097 prompt tokens each. The tiled

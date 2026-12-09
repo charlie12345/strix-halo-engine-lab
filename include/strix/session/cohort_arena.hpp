@@ -1,17 +1,42 @@
 #pragma once
 // Shared round execution scratch arena (CohortExecutionArena) and memory-decoupling accounting.
 //
-// Decouples transient forward/verify window scratch (~2.2 GB/slot in the legacy per-slot layout)
-// from persistent per-slot state across C = 1..64 concurrent slots:
-//   - CohortExecutionArena: 1 per engine, fixed size independent of C (max_verify_rows = 64,
-//     default 1.35 GiB budget), holding transient workspaces (4-stream +128B-padded HC buffers,
-//     GDN QKVZ/core scratch, QSA query/score/union buffers, MoE A8 codes/accumulators/CSR tables,
-//     64-row logits/topk buffer, and double-buffered DeviceEpochPacket[2]).
-//   - Persistent per-slot state: only GDN recurrent matrix, conv history, device n-gram/trigram ring,
-//     slot page table, and optional leased drafter ring.
+// One arena per engine holds the transient forward / verify round scratch (hyper-connection stream
+// buffers, recurrence scratch, attention query / score / union buffers, routed-expert scratch, the
+// head logits / top-k buffer and the double-buffered round packet). Its size depends on the widest
+// verify round, never on the number of concurrent slots. Per-slot memory keeps only persistent
+// state (recurrent matrix, convolution history, lookup ring, page table, optional drafter ring).
 //
-// Backend-neutral and host-testable: strict power-of-two alignment, overflow-checked byte layout,
-// budget accounting, and RAII round-lease / fence gating.
+// Nothing here is compiled in for one model or one machine. The engine supplies
+//   - the geometry (CohortModelArenaShape, from the model specification), and
+//   - the byte budget (CohortArenaSpec::budget_bytes, from the capacity planner / configuration).
+// A spec without a declared budget is rejected; kCohortBudgetUnbounded is the explicit opt-out.
+//
+// Relation to the other arenas
+//   - strix::exec::Arena / ExecutionArenaPlan place step buffers by launch lifetime inside one
+//     alignment. Every region of this arena is live for the whole round, so no lifetime aliasing
+//     applies between regions; a region's owner may still sub-plan it with exec::Arena.
+//   - strix::session::PrefillArena is the lease / fence gate for row-scaled scratch. This class
+//     does not re-implement that gate: it owns one PrefillArena (capacity = max_verify_rows,
+//     lanes = max_concurrency) and adds only the byte layout and the base address.
+//
+// Integration contract with an existing prefill arena
+//   1. Disjoint storage (the default): the cohort arena and the prefill arena each get their own
+//      byte range from the capacity planner, each with its own fence. Nothing else is required.
+//   2. Shared storage: when one byte range backs both, pass the prefill arena's availability as
+//      `co_owner_free` (see the constructor). try_acquire() then declines while the prefill lease
+//      is borrowed or fenced, and the prefill owner must consult CohortExecutionArena::available()
+//      before its own try_acquire, as prefill_arena.hpp requires of "any other user of the same
+//      storage". Both fences must cover every access submitted to the shared range.
+//   3. Lane retirement: can_retire(lane) answers for the lanes pinned by the current round, with
+//      the same meaning as PrefillArena::can_retire.
+//   4. The base address must satisfy base_alignment(): the strictest region alignment, never
+//      below 128 bytes. A layout-only arena (base 0) hands out offsets but no addresses.
+//
+// Backend-neutral and host-testable: power-of-two alignment, overflow-checked byte layout,
+// budget accounting, and round-lease / fence gating through PrefillArena.
+
+#include "strix/session/prefill_arena.hpp"
 
 #include <algorithm>
 #include <array>
@@ -21,41 +46,43 @@
 #include <functional>
 #include <limits>
 #include <optional>
+#include <ranges>
 #include <stdexcept>
 #include <utility>
 
 namespace strix::session {
 
 enum class ArenaRegion : std::uint8_t {
-    hc_streams = 0,     // 4-stream +128B non-4K padded HyperConnections buffers
-    gdn_scratch,        // GDN QKVZ / core recurrence transient scratch
-    qsa_scratch,        // QSA query / score / block-union transient buffers
-    moe_scratch,        // MoE A8 codes / accumulators / 256-expert union CSR tables
-    head_logits_topk,   // up to 64-row LM-head logits and top-k scratch
-    epoch_packets,      // double-buffered DeviceEpochPacket[2]
+    hc_streams = 0,     // padded hyper-connection stream buffers
+    gdn_scratch,        // recurrence QKVZ / core transient scratch
+    qsa_scratch,        // attention query / score / block-union transient buffers
+    moe_scratch,        // routed-expert codes / accumulators / union CSR tables
+    head_logits_topk,   // LM-head logits and top-k scratch for the widest round
+    epoch_packets,      // double-buffered round packet
     extra,              // optional engine-declared transient round scratch
 };
 
 inline constexpr std::size_t kArenaRegions = 7U;
+// Structural limits of the round table (rows and lanes one round can name), not memory sizes.
 inline constexpr std::uint32_t kCohortMaxConcurrency = 64U;
 inline constexpr std::uint32_t kCohortMaxVerifyRows = 64U;
+// Smallest alignment any region or the base address may have.
 inline constexpr std::size_t kCohortMinAlign = 128U;
-inline constexpr std::size_t kCohortDefaultAlign = 256U;
-inline constexpr std::size_t kHcNon4kPadBytes = 128U;
-inline constexpr std::uint64_t kCohortDefaultBudgetBytes = 1449551616ULL;  // ~1.35 GiB, 256B-aligned
-inline constexpr std::uint64_t kLegacyCoupledPerSlotScratchBytes = 2200ULL * 1024ULL * 1024ULL;
+// Explicit "no byte limit" value for CohortArenaSpec::budget_bytes. Zero is "not declared".
+inline constexpr std::uint64_t kCohortBudgetUnbounded = std::numeric_limits<std::uint64_t>::max();
 
 struct ArenaRegionSpec {
     std::uint64_t bytes = 0ULL;
-    std::size_t align = 0U;  // 0 = inherit arena alignment; otherwise power-of-two >= arena alignment or clamped up
+    std::size_t align = 0U;  // 0 = inherit arena alignment; otherwise a power of two >= 128 (raised to the arena's)
 };
 
-// Engine/model-supplied transient scratch specification (fixed for the engine, independent of C).
+// Engine-supplied transient scratch specification (fixed for the engine, independent of C).
+// alignment and budget_bytes have no default: the engine declares both.
 struct CohortArenaSpec {
-    std::uint32_t max_verify_rows = kCohortMaxVerifyRows;
-    std::uint32_t max_concurrency = kCohortMaxConcurrency;
-    std::size_t alignment = kCohortDefaultAlign;
-    std::uint64_t budget_bytes = kCohortDefaultBudgetBytes;
+    std::uint32_t max_verify_rows = 0U;
+    std::uint32_t max_concurrency = 0U;
+    std::size_t alignment = 0U;
+    std::uint64_t budget_bytes = 0ULL;  // from configuration / the capacity planner; 0 is rejected
     std::array<ArenaRegionSpec, kArenaRegions> regions{};
 
     [[nodiscard]] ArenaRegionSpec& region(ArenaRegion r) {
@@ -70,28 +97,31 @@ struct CohortArenaSpec {
     }
 };
 
-// Model geometry for computing default transient round-scratch sizes across C = 1..64.
+// Model geometry for the transient round-scratch sizes. Every field comes from the model
+// specification (or the exec arena plan); a zero width leaves its region out. No model is the default.
 struct CohortModelArenaShape {
-    std::uint32_t hidden = 2048U;
-    std::uint32_t hc_streams = 4U;
-    std::uint32_t hc_rank = 256U;
-    std::uint32_t gdn_qkv_width = 6144U;
-    std::uint32_t gdn_z_width = 4096U;
-    std::uint32_t gdn_value_heads = 32U;
-    std::uint32_t gdn_head_dim = 128U;
-    std::uint32_t qsa_q_heads = 16U;
-    std::uint32_t qsa_kv_heads = 2U;
-    std::uint32_t qsa_head_dim = 256U;
-    std::uint32_t qsa_max_active_blocks = 2048U;
-    std::uint32_t moe_experts = 256U;
-    std::uint32_t moe_top_k = 8U;
-    std::uint32_t moe_intermediate = 512U;
-    std::uint32_t vocab_size = 248320U;
-    std::uint32_t max_verify_rows = kCohortMaxVerifyRows;
-    std::uint32_t max_concurrency = kCohortMaxConcurrency;
-    std::uint64_t epoch_packet_bytes = 512ULL;
-    std::uint64_t budget_bytes = kCohortDefaultBudgetBytes;
-    std::size_t alignment = kCohortDefaultAlign;
+    std::uint32_t hidden = 0U;
+    std::uint32_t hc_streams = 0U;
+    std::uint32_t hc_rank = 0U;
+    std::uint64_t hc_row_pad_bytes = 0ULL;  // row pitch padding of the stream buffers (core row layout policy)
+    std::uint32_t gdn_qkv_width = 0U;
+    std::uint32_t gdn_z_width = 0U;
+    std::uint32_t gdn_value_heads = 0U;
+    std::uint32_t gdn_head_dim = 0U;
+    std::uint32_t qsa_q_heads = 0U;
+    std::uint32_t qsa_kv_heads = 0U;
+    std::uint32_t qsa_head_dim = 0U;
+    std::uint32_t qsa_max_active_blocks = 0U;
+    std::uint32_t moe_experts = 0U;
+    std::uint32_t moe_top_k = 0U;
+    std::uint32_t moe_intermediate = 0U;
+    std::uint32_t vocab_size = 0U;
+    std::uint32_t topk_entries = 0U;  // per-row top-k scratch entries beside the logits
+    std::uint32_t max_verify_rows = 0U;
+    std::uint32_t max_concurrency = 0U;
+    std::uint64_t epoch_packet_bytes = 0ULL;
+    std::uint64_t budget_bytes = 0ULL;
+    std::size_t alignment = 0U;
 };
 
 namespace detail {
@@ -118,18 +148,20 @@ namespace detail {
 
 }  // namespace detail
 
-// Builds a CohortArenaSpec from model geometry, fixed for max_verify_rows (default 64) and independent of C.
+// Builds a CohortArenaSpec from model geometry: sized by max_verify_rows, independent of C.
 [[nodiscard]] inline CohortArenaSpec make_cohort_arena_spec(const CohortModelArenaShape& shape) {
     if (shape.hidden == 0U || shape.hc_streams == 0U || shape.max_verify_rows == 0U ||
         shape.max_verify_rows > kCohortMaxVerifyRows || shape.max_concurrency == 0U ||
         shape.max_concurrency > kCohortMaxConcurrency || shape.vocab_size == 0U ||
         !detail::is_power_of_two(shape.alignment) || shape.alignment < kCohortMinAlign)
         throw std::invalid_argument("cohort arena: invalid model shape or alignment");
+    if (shape.budget_bytes == 0ULL)
+        throw std::invalid_argument("cohort arena: budget_bytes is not declared");
 
     const std::uint64_t rows = shape.max_verify_rows;
     const std::uint64_t row_hidden_bytes = detail::checked_mul_u64(shape.hidden, sizeof(std::uint16_t));
     const std::uint64_t hc_stream_stride =
-        detail::checked_add_u64(detail::checked_mul_u64(shape.hc_streams, row_hidden_bytes), kHcNon4kPadBytes);
+        detail::checked_add_u64(detail::checked_mul_u64(shape.hc_streams, row_hidden_bytes), shape.hc_row_pad_bytes);
     const std::uint64_t hc_streams_bytes = detail::checked_add_u64(
         detail::checked_mul_u64(rows, detail::checked_mul_u64(hc_stream_stride, 2ULL)),
         detail::checked_mul_u64(rows, detail::checked_mul_u64(shape.hc_rank, sizeof(float))));
@@ -164,7 +196,7 @@ namespace detail {
 
     const std::uint64_t head_logits_bytes = detail::checked_add_u64(
         detail::checked_mul_u64(rows, detail::checked_mul_u64(shape.vocab_size, sizeof(float))),
-        detail::checked_mul_u64(rows, 1024ULL * sizeof(float)));
+        detail::checked_mul_u64(rows, detail::checked_mul_u64(shape.topk_entries, sizeof(float))));
 
     const std::uint64_t epoch_bytes = detail::checked_mul_u64(2ULL, shape.epoch_packet_bytes);
 
@@ -178,7 +210,7 @@ namespace detail {
     spec.region(ArenaRegion::qsa_scratch) = {qsa_scratch_bytes, shape.alignment};
     spec.region(ArenaRegion::moe_scratch) = {moe_scratch_bytes, shape.alignment};
     spec.region(ArenaRegion::head_logits_topk) = {head_logits_bytes, shape.alignment};
-    spec.region(ArenaRegion::epoch_packets) = {epoch_bytes, 128U};
+    spec.region(ArenaRegion::epoch_packets) = {epoch_bytes, kCohortMinAlign};
     return spec;
 }
 
@@ -199,6 +231,7 @@ public:
         : max_verify_rows_(spec.max_verify_rows),
           max_concurrency_(spec.max_concurrency),
           alignment_(spec.alignment),
+          base_alignment_(spec.alignment),
           budget_bytes_(spec.budget_bytes) {
         if (max_verify_rows_ == 0U || max_verify_rows_ > kCohortMaxVerifyRows)
             throw std::invalid_argument("cohort arena layout: max_verify_rows must be in 1..64");
@@ -206,6 +239,10 @@ public:
             throw std::invalid_argument("cohort arena layout: max_concurrency must be in 1..64");
         if (!detail::is_power_of_two(alignment_) || alignment_ < kCohortMinAlign)
             throw std::invalid_argument("cohort arena layout: alignment must be power-of-two >= 128");
+        if (budget_bytes_ == 0ULL)
+            throw std::invalid_argument(
+                "cohort arena layout: budget_bytes is not declared (configuration supplies it; "
+                "kCohortBudgetUnbounded opts out)");
 
         std::uint64_t cursor = 0ULL;
         for (std::size_t i = 0; i < kArenaRegions; ++i) {
@@ -218,6 +255,9 @@ public:
                 slices_[i] = {0ULL, 0ULL, 0ULL, effective_align, false};
                 continue;
             }
+            // An offset aligned to a region's alignment gives an aligned address only when the base is
+            // aligned to it as well, so the base requirement is the strictest present region.
+            base_alignment_ = std::max(base_alignment_, effective_align);
             const std::uint64_t start = detail::align_up_u64(cursor, effective_align);
             const std::uint64_t span = detail::align_up_u64(req.bytes, effective_align);
             cursor = detail::checked_add_u64(start, span);
@@ -225,32 +265,32 @@ public:
             used_bytes_ = detail::checked_add_u64(used_bytes_, req.bytes);
         }
         total_bytes_ = cursor == 0ULL ? 0ULL : detail::align_up_u64(cursor, alignment_);
-        if (budget_bytes_ != 0ULL && total_bytes_ > budget_bytes_)
+        if (total_bytes_ > budget_bytes_)
             throw std::invalid_argument("cohort arena layout: total_bytes exceeds budget_bytes");
     }
 
     [[nodiscard]] std::uint32_t max_verify_rows() const noexcept { return max_verify_rows_; }
     [[nodiscard]] std::uint32_t max_concurrency() const noexcept { return max_concurrency_; }
     [[nodiscard]] std::size_t alignment() const noexcept { return alignment_; }
+    // Alignment the backing base address must have: max(alignment(), every present region's alignment).
+    [[nodiscard]] std::size_t base_alignment() const noexcept { return base_alignment_; }
     [[nodiscard]] std::uint64_t budget_bytes() const noexcept { return budget_bytes_; }
+    [[nodiscard]] bool budget_bounded() const noexcept { return budget_bytes_ != kCohortBudgetUnbounded; }
     [[nodiscard]] std::uint64_t used_bytes() const noexcept { return used_bytes_; }
     [[nodiscard]] std::uint64_t total_bytes() const noexcept { return total_bytes_; }
     [[nodiscard]] std::uint64_t alignment_overhead_bytes() const noexcept { return total_bytes_ - used_bytes_; }
     [[nodiscard]] std::uint64_t remaining_budget_bytes() const noexcept {
         return budget_bytes_ > total_bytes_ ? budget_bytes_ - total_bytes_ : 0ULL;
     }
-    [[nodiscard]] bool fits_budget() const noexcept {
-        return budget_bytes_ == 0ULL || total_bytes_ <= budget_bytes_;
-    }
 
-    [[nodiscard]] bool present(ArenaRegion r) const noexcept { return slice(r).present; }
+    [[nodiscard]] bool present(ArenaRegion r) const { return slice(r).present; }
     [[nodiscard]] std::uint64_t offset(ArenaRegion r) const {
         const auto& s = slice(r);
         if (!s.present) throw std::logic_error("cohort arena layout: requested region is absent");
         return s.offset;
     }
-    [[nodiscard]] std::uint64_t size(ArenaRegion r) const noexcept { return slice(r).size; }
-    [[nodiscard]] std::size_t region_alignment(ArenaRegion r) const noexcept { return slice(r).align; }
+    [[nodiscard]] std::uint64_t size(ArenaRegion r) const { return slice(r).size; }
+    [[nodiscard]] std::size_t region_alignment(ArenaRegion r) const { return slice(r).align; }
     [[nodiscard]] const ArenaRegionSlice& slice(ArenaRegion r) const {
         const auto idx = static_cast<std::size_t>(r);
         if (idx >= kArenaRegions) throw std::out_of_range("cohort arena layout: invalid ArenaRegion");
@@ -260,7 +300,8 @@ public:
 private:
     std::uint32_t max_verify_rows_ = 0U;
     std::uint32_t max_concurrency_ = 0U;
-    std::size_t alignment_ = kCohortDefaultAlign;
+    std::size_t alignment_ = kCohortMinAlign;
+    std::size_t base_alignment_ = kCohortMinAlign;
     std::uint64_t budget_bytes_ = 0ULL;
     std::uint64_t used_bytes_ = 0ULL;
     std::uint64_t total_bytes_ = 0ULL;
@@ -269,9 +310,9 @@ private:
 
 // Persistent per-slot state breakdown (decoupled from CohortExecutionArena).
 struct PersistentSlotStateSpec {
-    std::uint64_t recurrent_state_bytes = 0ULL;     // e.g., GDN recurrent matrix (BF16 or FP32)
-    std::uint64_t conv_history_bytes = 0ULL;        // GDN / PLE 4-tap convolution history
-    std::uint64_t history_ring_bytes = 0ULL;        // device n-gram / trigram lookup ring
+    std::uint64_t recurrent_state_bytes = 0ULL;     // recurrent matrix
+    std::uint64_t conv_history_bytes = 0ULL;        // convolution history
+    std::uint64_t history_ring_bytes = 0ULL;        // device lookup ring
     std::uint64_t page_table_bytes = 0ULL;          // paged KV page table array
     std::uint64_t drafter_ring_bytes = 0ULL;        // optional leased block-drafter context ring
 
@@ -285,7 +326,9 @@ struct PersistentSlotStateSpec {
     }
 };
 
-// Explicit budget accounting verifying decoupling of shared round scratch from persistent per-slot state.
+// Budget accounting for the shared round scratch next to persistent per-slot state. The coupled
+// figure it is compared with (round scratch charged once per slot) is supplied by the caller from
+// the layout it replaces; none is compiled in.
 struct CohortMemoryBudget {
     std::uint64_t shared_arena_bytes = 0ULL;
     std::uint64_t persistent_per_slot_bytes = 0ULL;
@@ -297,55 +340,49 @@ struct CohortMemoryBudget {
         return detail::checked_add_u64(shared_arena_bytes, detail::checked_add_u64(slot_bytes, bank_bytes));
     }
 
-    [[nodiscard]] std::uint64_t legacy_coupled_bytes(
-        std::uint32_t total_slots,
-        std::uint64_t legacy_per_slot_scratch_bytes = kLegacyCoupledPerSlotScratchBytes) const {
-        const auto per_slot = detail::checked_add_u64(persistent_per_slot_bytes, legacy_per_slot_scratch_bytes);
+    [[nodiscard]] std::uint64_t coupled_bytes(std::uint32_t total_slots,
+                                              std::uint64_t coupled_per_slot_scratch_bytes) const {
+        const auto per_slot = detail::checked_add_u64(persistent_per_slot_bytes, coupled_per_slot_scratch_bytes);
         return detail::checked_mul_u64(total_slots, per_slot);
     }
 
-    [[nodiscard]] std::uint64_t saved_bytes(
-        std::uint32_t total_slots, std::uint32_t active_lanes,
-        std::uint64_t legacy_per_slot_scratch_bytes = kLegacyCoupledPerSlotScratchBytes) const {
-        const auto legacy = legacy_coupled_bytes(total_slots, legacy_per_slot_scratch_bytes);
+    [[nodiscard]] std::uint64_t saved_bytes(std::uint32_t total_slots, std::uint32_t active_lanes,
+                                            std::uint64_t coupled_per_slot_scratch_bytes) const {
+        const auto coupled = coupled_bytes(total_slots, coupled_per_slot_scratch_bytes);
         const auto decoupled = total_bytes(total_slots, active_lanes);
-        return legacy > decoupled ? legacy - decoupled : 0ULL;
+        return coupled > decoupled ? coupled - decoupled : 0ULL;
     }
 };
 
-// Engine-owned single shared round execution scratch arena (C = 1..64, max_verify_rows = 64).
-// The caller supplies the backing device/host base address (or nullptr for pure layout/accounting tests)
-// aligned to layout.alignment(), plus a completion fence proving all GPU accesses completed before reuse.
+// Engine-owned shared round execution scratch arena. The caller supplies the backing base address
+// (0 for a layout-only arena used for accounting), aligned to layout.base_alignment(), and the
+// completion fence proving every submitted access finished. Lease and fence state is a PrefillArena.
 class CohortExecutionArena {
 public:
-    using Fence = std::function<bool()>;
+    using Fence = PrefillArena::Fence;
+    // True while no other owner of the same storage holds or fences it. Empty = storage is not shared.
+    using CoOwnerFree = std::function<bool()>;
 
-    CohortExecutionArena(CohortExecutionArenaLayout layout, std::uintptr_t base_address, Fence fence)
-        : layout_(std::move(layout)), base_address_(base_address), fence_(std::move(fence)) {
-        if (!fence_) throw std::invalid_argument("cohort arena: completion fence is required");
-        if (base_address_ != 0U && (base_address_ % layout_.alignment()) != 0U)
-            throw std::invalid_argument("cohort arena: base address violates arena alignment");
-    }
+    CohortExecutionArena(CohortExecutionArenaLayout layout, std::uintptr_t base_address, Fence fence,
+                         CoOwnerFree co_owner_free = {})
+        : layout_(checked_layout(std::move(layout), base_address)),
+          base_address_(base_address),
+          gate_(layout_.max_verify_rows(), layout_.max_concurrency(), std::move(fence)),
+          co_owner_free_(std::move(co_owner_free)) {}
 
     CohortExecutionArena(const CohortExecutionArena&) = delete;
     CohortExecutionArena& operator=(const CohortExecutionArena&) = delete;
 
     class RoundLease {
     public:
-        RoundLease(RoundLease&& other) noexcept
-            : arena_(std::exchange(other.arena_, nullptr)),
-              round_id_(other.round_id_),
-              rows_(other.rows_),
-              lanes_(other.lanes_) {}
-
+        RoundLease(RoundLease&&) noexcept = default;
         RoundLease& operator=(RoundLease&&) = delete;
 
-        ~RoundLease() {
-            if (arena_) arena_->phase_ = Phase::fenced;
-        }
-
+        // For synchronous callers that already proved all accesses completed. Any other exit
+        // leaves the fence armed (PrefillArena::Lease).
         void complete() noexcept {
-            if (auto* a = std::exchange(arena_, nullptr)) a->phase_ = Phase::idle;
+            gate_.complete();
+            arena_ = nullptr;
         }
 
         [[nodiscard]] std::uint64_t round_id() const noexcept { return round_id_; }
@@ -354,6 +391,8 @@ public:
 
         [[nodiscard]] std::uintptr_t region_address(ArenaRegion region) const {
             if (!arena_) throw std::logic_error("cohort arena lease: expired lease");
+            if (arena_->base_address_ == 0U)
+                throw std::logic_error("cohort arena lease: layout-only arena has no addresses");
             const std::uint64_t off = arena_->layout_.offset(region);
             if (off > std::numeric_limits<std::uintptr_t>::max() - arena_->base_address_)
                 throw std::length_error("cohort arena lease: region address overflow");
@@ -367,30 +406,36 @@ public:
 
     private:
         friend class CohortExecutionArena;
-        RoundLease(CohortExecutionArena& arena, std::uint64_t round_id, std::uint32_t rows, std::uint32_t lanes) noexcept
-            : arena_(&arena), round_id_(round_id), rows_(rows), lanes_(lanes) {}
+        RoundLease(const CohortExecutionArena& arena, PrefillArena::Lease gate, std::uint64_t round_id,
+                   std::uint32_t rows, std::uint32_t lanes) noexcept
+            : arena_(&arena), gate_(std::move(gate)), round_id_(round_id), rows_(rows), lanes_(lanes) {}
 
-        CohortExecutionArena* arena_;
+        const CohortExecutionArena* arena_;
+        PrefillArena::Lease gate_;
         std::uint64_t round_id_;
         std::uint32_t rows_;
         std::uint32_t lanes_;
     };
 
-    [[nodiscard]] std::optional<RoundLease> try_acquire(std::uint32_t round_rows, std::uint32_t active_lanes) {
-        if (round_rows == 0U || round_rows > layout_.max_verify_rows() || active_lanes == 0U ||
-            active_lanes > layout_.max_concurrency() || !available())
-            return std::nullopt;
-        phase_ = Phase::borrowed;
+    // `lanes` names the slots the round touches (each < max_concurrency). A rejected request leaves
+    // the current lease and fence untouched.
+    template <std::ranges::forward_range Lanes>
+    [[nodiscard]] std::optional<RoundLease> try_acquire(Lanes&& lanes, std::uint32_t round_rows) {
+        if (co_owner_free_ && !co_owner_free_()) return std::nullopt;
+        const auto active = static_cast<std::uint64_t>(std::ranges::distance(lanes));
+        if (active > layout_.max_concurrency()) return std::nullopt;
+        auto gate = gate_.try_acquire(lanes, round_rows);
+        if (!gate) return std::nullopt;
+        const auto active_lanes = static_cast<std::uint32_t>(active);
         ++rounds_executed_;
         peak_round_rows_ = std::max(peak_round_rows_, round_rows);
         peak_active_lanes_ = std::max(peak_active_lanes_, active_lanes);
-        return RoundLease(*this, rounds_executed_, round_rows, active_lanes);
+        return RoundLease(*this, std::move(*gate), rounds_executed_, round_rows, active_lanes);
     }
 
-    [[nodiscard]] bool available() {
-        if (phase_ == Phase::fenced && fence_()) phase_ = Phase::idle;
-        return phase_ == Phase::idle;
-    }
+    // Own lease and fence only. A co-owner of the same storage consults this before it borrows.
+    [[nodiscard]] bool available() { return gate_.available(); }
+    [[nodiscard]] bool can_retire(std::uint32_t lane) { return gate_.can_retire(lane); }
 
     [[nodiscard]] const CohortExecutionArenaLayout& layout() const noexcept { return layout_; }
     [[nodiscard]] std::uintptr_t base_address() const noexcept { return base_address_; }
@@ -399,12 +444,21 @@ public:
     [[nodiscard]] std::uint32_t peak_active_lanes() const noexcept { return peak_active_lanes_; }
 
 private:
-    enum class Phase : std::uint8_t { idle, borrowed, fenced };
+    [[nodiscard]] static CohortExecutionArenaLayout checked_layout(CohortExecutionArenaLayout layout,
+                                                                 std::uintptr_t base_address) {
+        const std::size_t need = layout.base_alignment();
+        if (!detail::is_power_of_two(need) || need < kCohortMinAlign)
+            throw std::invalid_argument("cohort arena: layout has no valid base alignment");
+        if (base_address != 0U && (base_address & (static_cast<std::uintptr_t>(need) - 1U)) != 0U)
+            throw std::invalid_argument(
+                "cohort arena: base address violates the strictest region alignment (>= 128 bytes)");
+        return layout;
+    }
 
     CohortExecutionArenaLayout layout_;
     std::uintptr_t base_address_ = 0U;
-    Fence fence_;
-    Phase phase_ = Phase::idle;
+    PrefillArena gate_;
+    CoOwnerFree co_owner_free_;
     std::uint64_t rounds_executed_ = 0ULL;
     std::uint32_t peak_round_rows_ = 0U;
     std::uint32_t peak_active_lanes_ = 0U;

@@ -1,4 +1,5 @@
 #include "strix/device/graph_inspection.hpp"
+#include "strix/graph_ple.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/hip_serial_graph.hpp"
 #include "strix/hip_launch_context.hpp"
@@ -39,8 +40,13 @@ __global__ void validate_graph_logits(const float* values, std::uint32_t count, 
 }
 class CaptureDispatcher final : public EagerExecutionDispatcher {
 public:
-    CaptureDispatcher(const CompiledLaunchPlan& plan, std::uint32_t vocabulary) : direct_(plan), vocabulary_(vocabulary) {}
+    // `overlap` (device PLE mode with STRIX_PLE_L0_OVERLAP): the device PLE gather is forked onto its
+    // auxiliary stream before the first captured step and joined by the PLE step, as graph event edges.
+    CaptureDispatcher(const CompiledLaunchPlan& plan, std::uint32_t vocabulary, HipPleDeviceGather* overlap = nullptr,
+        const ExecutionRuntimeResources* resources = nullptr)
+        : direct_(plan), vocabulary_(vocabulary), overlap_(overlap), resources_(resources) {}
     void dispatch_kernel(const ExecutionDispatchContext& context) override {
+        enter();
         direct_.dispatch_kernel(context);
         if (context.op == SerialOp::lm_head) {
             const auto output = resolve_dispatch_write(context, 0);
@@ -51,10 +57,21 @@ public:
             hip_check(hipGetLastError(), "graph logits finite validation");
         }
     }
-    void dispatch_runtime_step(const ExecutionDispatchContext& context) override { direct_.dispatch_runtime_step(context); }
+    void dispatch_runtime_step(const ExecutionDispatchContext& context) override {
+        enter();
+        direct_.dispatch_runtime_step(context);
+    }
 private:
+    void enter() {
+        if (entered_) return;
+        entered_ = true;
+        if (overlap_ && resources_) overlap_->fork(*resources_);
+    }
     DirectLaunchDispatcher direct_;
     std::uint32_t vocabulary_;
+    HipPleDeviceGather* overlap_;
+    const ExecutionRuntimeResources* resources_;
+    bool entered_ = false;
 };
 }
 struct HipSerialGraph::Impl {
@@ -75,11 +92,33 @@ struct HipSerialGraph::Impl {
     std::array<std::uint32_t, 7> previous{}, next{};
     std::uint32_t status = 0, history_count = 0;
     std::vector<std::uint32_t> order;
+    // Device PLE mode (strix/ple_device_gather.hpp): the owner keeps its host lookup as the eager fallback
+    // and the captured PLE step runs on the device. The n-gram history is then one device buffer the graph
+    // advances in place; `history_mirrored` says it holds the bytes of `next` (the last completed replay).
+    ple_device::GraphMode ple_mode = ple_device::GraphMode::omitted;
+    PleHistoryHashContract ple_contract{};
+    bool history_mirrored = false;
+    [[nodiscard]] bool device_ple() const noexcept { return ple_mode == ple_device::GraphMode::device; }
+    // The PLE mode of the owner's resources now; throws when a captured graph may not consume them.
+    [[nodiscard]] ple_device::GraphMode assess_ple(const ExecutionRuntimeResources& resources) const {
+        if (!resources.ple_embedding_lookup && !resources.ple_history_hash_contract && !resources.ple_prefetch)
+            return ple_device::GraphMode::omitted;
+        const auto decision = assess_graph_ple_mode(resources, ple_contract, catalog->ple_device_gather() != nullptr);
+        if (decision.mode == ple_device::GraphMode::refused)
+            throw std::invalid_argument(std::string("whole graph resources must omit eager host lookup/preprocessing: ") +
+                decision.reason);
+        return decision.mode;
+    }
+    // The resources as the captured graph consumes them (graph capture and replay eligibility).
+    [[nodiscard]] ExecutionRuntimeResources graph_view(const ExecutionRuntimeResources& resources) const {
+        return device_ple() ? graph_ple_device_view(resources) : resources;
+    }
     const ExecutionRuntimeResources& current() const {
         int active = -1; hip_check(hipGetDevice(&active), "graph active device");
         if (active != device) throw std::invalid_argument("graph device changed");
         const auto& resources = owner->current();
-        const auto assessment = assess_compiled_serial_graph_replay(compiled, capture, resources, scope.arguments, 0);
+        if (assess_ple(resources) != ple_mode) throw std::invalid_argument("graph PLE mode changed");
+        const auto assessment = assess_compiled_serial_graph_replay(compiled, capture, graph_view(resources), scope.arguments, 0);
         if (!assessment.candidate_eligible) throw std::invalid_argument("graph resources/bindings changed");
         return resources;
     }
@@ -113,10 +152,16 @@ struct HipSerialGraph::Impl {
             position_state.storage != SessionStateStorage::host || position_state.bytes < 8)
             throw std::invalid_argument("graph host bookkeeping bindings changed");
         if (history_count) std::memcpy(previous.data(), reinterpret_cast<const void*>(ngram.address), history_count * 4ULL);
+        // Device-resident history: the device buffer already holds the host history when the host state is
+        // still the bytes the last completed replay produced; anything else (first replay, an eager token,
+        // a restore) uploads it as before.
+        const bool history_resident = device_ple() && history_mirrored &&
+            std::memcmp(previous.data(), next.data(), history_count * 4ULL) == 0;
+        history_mirrored = false;
         pending = true;
         hip_check(hipMemcpyAsync(reinterpret_cast<void*>(scope.arguments.memory.arena_base), input.data(), input.size(),
             hipMemcpyHostToDevice, stream), "graph input upload");
-        if (history_count) hip_check(hipMemcpyAsync(reinterpret_cast<void*>(scope.ngram_input.arena_base), previous.data(),
+        if (history_count && !history_resident) hip_check(hipMemcpyAsync(reinterpret_cast<void*>(scope.ngram_input.arena_base), previous.data(),
             history_count * 4ULL, hipMemcpyHostToDevice, stream), "graph history upload");
         hip_check(hipGraphLaunch(executable, stream), "whole serial graph replay");
         hip_check(hipMemcpyAsync(&status, reinterpret_cast<void*>(scope.status.arena_base), 4, hipMemcpyDeviceToHost, stream),
@@ -128,6 +173,7 @@ struct HipSerialGraph::Impl {
         if (status != 0) throw std::runtime_error("whole graph device validation failed");
         (void)current();
         if (history_count) std::memcpy(reinterpret_cast<void*>(ngram.address), next.data(), history_count * 4ULL);
+        history_mirrored = device_ple() && history_count != 0;
         std::memcpy(reinterpret_cast<void*>(position_state.address), &position, 8);
     }
 };
@@ -145,9 +191,13 @@ HipSerialGraph::HipSerialGraph(CompiledSerialExecution compiled, std::shared_ptr
     if(model.qwen_rotary_table != p.compiled.rotary_table)
         throw std::invalid_argument("whole graph catalog and compiled rotary allocation differ");
     const auto& resources = p.owner->current();
-    if (!resources.session_state_layout || !resources.session_state_memory || resources.ple_embedding_lookup ||
-        resources.ple_prefetch || resources.ple_history_hash_contract)
-        throw std::invalid_argument("whole graph resources must omit eager host lookup/preprocessing");
+    if (!resources.session_state_layout || !resources.session_state_memory)
+        throw std::invalid_argument("whole graph resources lack session state");
+    // Host PLE members are admitted only in device PLE mode: the captured step then reads none of them.
+    // The model's hash contract is derived once, and only for an owner that carries them.
+    if (resources.ple_embedding_lookup || resources.ple_history_hash_contract || resources.ple_prefetch)
+        p.ple_contract = build_ple_history_hash_contract(p.catalog->ple_launcher_config().model);
+    p.ple_mode = p.assess_ple(resources);
     p.catalog->register_for_compiled_execution(p.compiled, p.launchers, &resources);
     // Catalog must register the dedicated no-host-write position implementation.
     const auto* position = p.launchers.find_runtime_launcher(SerialOp::position_prepare);
@@ -226,16 +276,22 @@ HipSerialGraph::HipSerialGraph(CompiledSerialExecution compiled, std::shared_ptr
     p.scope.arguments = bind_graph_inputs(graph_input_layout(1), {p.compiled.execution_identity, base, 16, generation});
     p.scope.status = {p.compiled.execution_identity, base + 16, 4, generation};
     p.scope.ngram_input = {p.compiled.execution_identity, base + 32, 28, generation};
-    p.scope.ngram_output = {p.compiled.execution_identity, base + 64, 28, generation};
+    // Device PLE mode advances the history in place: input and output are one binding.
+    p.scope.ngram_output = p.device_ple() ? p.scope.ngram_input
+                                          : ExecutionMemoryBinding{p.compiled.execution_identity, base + 64, 28, generation};
     const auto ngram = resolve_session_state(*resources.session_state_layout, *resources.session_state_memory,
         SessionStateComponent::ngram_history);
     if (ngram.bytes > 28 || ngram.bytes % 4 || !ngram.bytes) throw std::invalid_argument("graph n-gram state exceeds fixed C1 bound");
     p.history_count = static_cast<std::uint32_t>(ngram.bytes / 4);
-    p.capture = prepare_compiled_serial_graph_capture(p.compiled, resources, p.scope.arguments, memory);
+    p.capture = prepare_compiled_serial_graph_capture(p.compiled, p.graph_view(resources), p.scope.arguments, memory);
     EagerExecutionRequest request;
     for (const auto& step : p.compiled.execution.steps) request.state.valid = request.state.valid | step.reads_state | step.writes_state;
     request.state.generations.fill(1);
-    CaptureDispatcher dispatcher(p.launches, p.scope.vocabulary_size);
+    // Device PLE mode binds the resident table (and empties a stale hot cache) before the capture begins.
+    auto* const ple_device_owner = p.device_ple() ? p.catalog->ple_device_gather() : nullptr;
+    if (ple_device_owner) ple_device_owner->prepare(resources);
+    CaptureDispatcher dispatcher(p.launches, p.scope.vocabulary_size,
+        ple_device_owner && ple_l0_overlap_enabled() ? ple_device_owner : nullptr, &resources);
     try {
         hip_check(hipStreamBeginCapture(p.stream, hipStreamCaptureModeThreadLocal), "serial graph capture begin"); p.capturing = true;
         { HipLaunchScope scope(p.scope);
@@ -246,6 +302,7 @@ HipSerialGraph::HipSerialGraph(CompiledSerialExecution compiled, std::shared_ptr
         hip_check(::strix::device::native::instantiate_segment_graph(&p.executable, p.graph, nullptr, nullptr, std::size_t{0}), "serial graph instantiate");
     } catch (...) {
         p.failed = true;
+        if (ple_device_owner) ple_device_owner->reset();
         if (p.capturing) { hipGraph_t invalid = nullptr; const auto result = hipStreamEndCapture(p.stream, &invalid);
             if (invalid && invalid != p.graph && hipGraphDestroy(invalid) != hipSuccess) p.abandoned_graph = invalid;
             p.capturing = result != hipSuccess && result != hipErrorStreamCaptureInvalidated; }
@@ -266,8 +323,8 @@ const GraphCapturePlan& HipSerialGraph::capture_plan() const noexcept { return i
 EagerExecutionResult HipSerialGraph::execute(SerialSessionContext& session, std::uint32_t token) {
     if (impl_->failed || impl_->pending) throw std::logic_error("whole graph is failed or retains a pending replay");
     const auto& resources = impl_->current();
-    const auto eligibility = assess_compiled_serial_graph_replay(impl_->compiled, impl_->capture, resources,
-        impl_->scope.arguments, session.next_position);
+    const auto eligibility = assess_compiled_serial_graph_replay(impl_->compiled, impl_->capture,
+        impl_->graph_view(resources), impl_->scope.arguments, session.next_position);
     if (!eligibility.candidate_eligible) throw std::invalid_argument("whole graph replay preflight failed");
     class ReplayDispatcher final : public EagerExecutionDispatcher {
     public:

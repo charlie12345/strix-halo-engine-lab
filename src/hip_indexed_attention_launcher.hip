@@ -12,6 +12,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 #include "attn_core/index_score_wmma.hpp"
+#include "strix/qsa_threshold_plan.hpp"
 #include "hip_qsa_score_launch.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include <iostream>
@@ -5946,6 +5947,7 @@ namespace qsa_flash {
 }
 #endif
 #include "attn_core/sparse_block_indexer_wmma.hpp"
+#include "attn_core/qsa_threshold_select.hpp"
 // STRIX_QPF2K_QSA=1 (qpf2k/attn, default off): prefill groups score the indexer blocks with qsa_flash::score_kernel
 // (one lane per block, the parked kernel's products, tree, relu sum and division: the same block scores).
 // STRIX_QPF2K_QSA_MASK (diagnostic, with STRIX_QPF2K_QSA=1) keeps only some parts: bit 0 the scorer, bit 1 (with bit 0)
@@ -8048,7 +8050,7 @@ unsigned enqueue_qsa_prefill_dense_inputs(const std::vector<QsaKnownRows<8U>>& t
 template <unsigned W>
 void enqueue_qsa_prefill_projection(const std::vector<QsaKnownRows<8U>>& tiles, std::size_t first,
     const HipIndexedAttentionLauncherConfig& config, unsigned part, QsaPrefillPool* pool = nullptr, unsigned skip_inputs = 0U,
-    const qsa_flash::ScoreGroup<W>* staged = nullptr, bool cache_only = false) {
+    const qsa_flash::ScoreGroup<W>* staged = nullptr, bool cache_only = false, bool staged_selection = false) {
     auto combined = std::make_unique<QsaKnownRows<W>>();
     combined->prefetch = tiles[first].prefetch; combined->journal = tiles[first].journal;
     for (unsigned r = 0; r < W; ++r) {
@@ -8056,7 +8058,8 @@ void enqueue_qsa_prefill_projection(const std::vector<QsaKnownRows<8U>>& tiles, 
         combined->row[r] = tile.row[r % 8U]; combined->selection[r] = tile.selection[r % 8U];
         combined->position[r] = tile.position[r % 8U];
     }
-    enqueue_qsa_known_rows<W>(*combined, config, part, pool, skip_inputs, nullptr, 0U, cache_only ? 3U : 127U, staged, false, cache_only);
+    const unsigned subparts = cache_only ? 3U : (staged_selection ? 127U & ~8U : 127U);
+    enqueue_qsa_known_rows<W>(*combined, config, part, pool, skip_inputs, nullptr, 0U, subparts, staged, false, cache_only);
 }
 // Rows r of [0, rows) at view(row 0) + r * stride, or false.
 template <class View> bool qsa_prefill_uniform(const std::vector<QsaKnownRows<8U>>& tiles, std::uint32_t rows, View&& view, std::uint64_t& stride) {
@@ -8370,7 +8373,8 @@ void enqueue_qsa_prefill_rows(const std::vector<QsaKnownRows<8U>>& tiles, const 
             QsaPrefillPool* const group_pool = part == 2U && !stores ? pool : nullptr;
             if (left >= 8U) {
                 enqueue_qsa_prefill_projection<64U>(tiles, t, config, part, group_pool, 0U,
-                    stages && !stores ? stages->slot->scores + t / 8U : nullptr, stores);
+                    stages && !stores ? stages->slot->scores + t / 8U : nullptr, stores,
+                    stages && !stores && stages->threshold_selected);
                 t += 8U;
             }
             else if (left >= 4U) { enqueue_qsa_prefill_projection<32U>(tiles, t, config, part, group_pool, 0U, nullptr, stores); t += 4U; }
@@ -8457,9 +8461,10 @@ void enqueue_qsa_prefill_rows(const std::vector<QsaKnownRows<8U>>& tiles, const 
                         // Retain the group's local stride within its disjoint reservation.
                         descriptor.maxima = descriptor.blocks ? maxima + static_cast<std::uint64_t>(g)*64U*geometry.maxima_stride : nullptr;
                     }
-                    qpf2k_stage_score_slice(stage, pool, group[0].row[0].index_dim, first_group, groups);
+                    const bool staged_selection = qpf2k_stage_score_slice(stage, pool, group[0].row[0].index_dim, first_group, groups);
                     for (std::uint32_t g=0;g<groups;++g)
-                        enqueue_qsa_prefill_projection<64U>(group,g*8U,config,2U,pool,0U,&stage.slot->scores[first_group+g]);
+                        enqueue_qsa_prefill_projection<64U>(group,g*8U,config,2U,pool,0U,
+                            &stage.slot->scores[first_group+g],false,staged_selection);
                 } else if(count==8U) enqueue_qsa_prefill_projection<64U>(group,0U,config,2U,pool);
                 else {
                     std::size_t first=0;

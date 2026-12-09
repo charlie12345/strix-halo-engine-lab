@@ -93,10 +93,19 @@ __device__ __forceinline__ void score_wmma_panel(const QsaRowsScoreViews<Rows>& 
 // (grid.y). The panel's BF16 query for every head is staged once; each wave of four reads
 // its 16 keys' B fragments from the pool into registers. Tiles, the K16 panel order, the
 // per-head ReLU and the ascending head sum are those of score_wmma_panel (same bits).
-template <unsigned Rows, bool Batch, bool Packed>
-__global__ __launch_bounds__(128) void index_score_wmma_kernel(
+namespace threshold_plan = ::strix::attn_core::qsa_threshold;
+
+enum class PanelScoreOutput { dense, sample, candidates, fallback };
+
+struct ThresholdScoreState {
+    unsigned prefix, count;
+};
+
+template <unsigned Rows, bool Batch, bool Packed, PanelScoreOutput Output>
+__device__ __forceinline__ void index_score_wmma_panel(
     QsaRowsScoreViews<Rows> single, const void* pooled_keys, std::uint32_t scored_blocks,
-    float* maxima, std::uint32_t maxima_stride, const ScoreGroup<Rows>* groups, std::uint32_t strips) {
+    float* maxima, std::uint32_t maxima_stride, const ScoreGroup<Rows>* groups, std::uint32_t strips,
+    ThresholdScoreState* states, unsigned topk) {
 #if STRIX_HAS_WMMA_BF16_W32
     using Tile = QsaPanelScoreTile;
     static_assert(Tile::panel_rows == 16U && Tile::strip_blocks == 64U && Rows % Tile::panel_rows == 0U);
@@ -110,12 +119,29 @@ __global__ __launch_bounds__(128) void index_score_wmma_kernel(
         const auto& g = groups[group];
         scored_blocks = g.blocks; maxima = g.maxima; maxima_stride = g.maxima_stride;
     }
+    unsigned extent = scored_blocks;
+    if constexpr (Output == PanelScoreOutput::sample) extent = threshold_plan::sample_count(scored_blocks);
+    if constexpr (Output == PanelScoreOutput::candidates) {
+        const unsigned sampled = threshold_plan::sample_count(scored_blocks);
+        extent = (threshold_plan::strips(scored_blocks) - threshold_plan::strips(sampled)) * Tile::strip_blocks;
+    }
     const unsigned first = blockIdx.y * strips * Tile::strip_blocks;
-    if (first >= scored_blocks) return; // uniform, before the barrier
+    if (first >= extent) return; // uniform, before the barrier
+    const unsigned tid = threadIdx.x, lane = tid % 32U, wave = tid / 32U;
+    if constexpr (Output == PanelScoreOutput::candidates || Output == PanelScoreOutput::fallback) states += group * Rows;
+    [[maybe_unused]] unsigned failed = 0U;
+    if constexpr (Output == PanelScoreOutput::fallback) {
+        const bool retry = lane < Tile::panel_rows && !threshold_plan::accepted(states[r0 + lane].count, topk);
+        failed = static_cast<unsigned>(__ballot(retry));
+        if (!failed) return; // all waves see the same 16 rows
+    }
     using bf16x16 = unsigned short __attribute__((ext_vector_type(16)));
     using f32x8 = float __attribute__((ext_vector_type(8)));
     __shared__ __align__(32) std::uint16_t query[kHeads][16][136];
-    const unsigned tid = threadIdx.x, lane = tid % 32U, wave = tid / 32U;
+    [[maybe_unused]] __shared__ unsigned cutoff[Tile::panel_rows];
+    if constexpr (Output == PanelScoreOutput::candidates) {
+        if (tid < Tile::panel_rows) cutoff[tid] = states[r0 + tid].prefix;
+    }
     // Eight FP32 values -> eight truncated BF16 values, in order (x holds values 0-3, y 4-7).
     const auto pack = [](uint4 x, uint4 y) {
         return uint4{(x.x >> 16U) | (x.y & 0xffff0000U), (x.z >> 16U) | (x.w & 0xffff0000U),
@@ -155,8 +181,11 @@ __global__ __launch_bounds__(128) void index_score_wmma_kernel(
         __builtin_memcpy(reinterpret_cast<char*>(&v) + 16U, &hi, 16U);
         return v;
     };
-    const unsigned end = first + min(strips * Tile::strip_blocks, scored_blocks - first);
-    for (unsigned base = first; base < end; base += Tile::strip_blocks) {
+    const unsigned end = first + min(strips * Tile::strip_blocks, extent - first);
+    for (unsigned logical = first; logical < end; logical += Tile::strip_blocks) {
+        unsigned base = logical;
+        if constexpr (Output == PanelScoreOutput::sample) base = threshold_plan::sample_block(logical);
+        if constexpr (Output == PanelScoreOutput::candidates) base = threshold_plan::bulk_block(logical / Tile::strip_blocks);
         // Keep the panel's A fragments in LDS: hoisting all heads x K16 of them out of the strip
         // loop would need 256 VGPRs on top of the B fragments and spill.
         asm volatile("" ::: "memory");
@@ -197,22 +226,58 @@ __global__ __launch_bounds__(128) void index_score_wmma_kernel(
         for (unsigned e = 0U; e < 8U; ++e) {
             const unsigned r = r0 + 2U * e + lane / 16U;
             const float score = total[e] / sqrtf(static_cast<float>(kDim));
-            if (b < views.blocks[r]) views.block_scores[r][b] = score;
-            if (maxima) {
-                float m = b < views.blocks[r] ? score : -INFINITY;
-                m = fmaxf(m, __shfl_xor(m, 1, 32));
-                m = fmaxf(m, __shfl_xor(m, 2, 32));
-                if ((lane & 3U) == 0U && b < views.blocks[r])
-                    maxima[static_cast<std::uint64_t>(r) * maxima_stride + b / kGroup] = m;
+            if constexpr (Output == PanelScoreOutput::sample) {
+                if (b < views.blocks[r]) views.block_scores[r][2U * threshold_plan::capacity + logical + b - base] = score;
+            } else if constexpr (Output == PanelScoreOutput::candidates) {
+                auto& state = states[r];
+                const bool keep = b < views.blocks[r] &&
+                    threshold_plan::keep(score, radix3::order_key(score), cutoff[r - r0]);
+                const unsigned half = lane & 16U;
+                const unsigned votes = static_cast<unsigned>(__ballot(keep)) & (0xffffU << half);
+                if (votes) {
+                    const unsigned leader = static_cast<unsigned>(__ffs(static_cast<int>(votes))) - 1U;
+                    unsigned start = 0U;
+                    if (lane == leader) start = atomicAdd(&state.count, static_cast<unsigned>(__popc(votes)));
+                    start = __shfl(start, static_cast<int>(leader), 32);
+                    const unsigned slot = start + static_cast<unsigned>(__popc(votes & ((1U << lane) - 1U)));
+                    if (keep && slot < threshold_plan::capacity) {
+                        views.block_scores[r][slot] = score;
+                        views.block_scores[r][threshold_plan::capacity + slot] = static_cast<float>(b);
+                    }
+                }
+            } else {
+                const bool publish = Output == PanelScoreOutput::dense || (failed & (1U << (r - r0)));
+                if (publish && b < views.blocks[r]) views.block_scores[r][b] = score;
+                if (Output == PanelScoreOutput::dense && maxima) {
+                    float m = b < views.blocks[r] ? score : -INFINITY;
+                    m = fmaxf(m, __shfl_xor(m, 1, 32));
+                    m = fmaxf(m, __shfl_xor(m, 2, 32));
+                    if ((lane & 3U) == 0U && b < views.blocks[r])
+                        maxima[static_cast<std::uint64_t>(r) * maxima_stride + b / kGroup] = m;
+                }
             }
         }
     }
 #else
     (void)single; (void)pooled_keys; (void)scored_blocks; (void)maxima; (void)maxima_stride; (void)groups; (void)strips;
+    (void)states; (void)topk;
 #if defined(__HIP_DEVICE_COMPILE__)
     __builtin_trap();
 #endif
 #endif
+}
+template <unsigned Rows, bool Batch, bool Packed>
+__global__ __launch_bounds__(128) void index_score_wmma_kernel(
+    QsaRowsScoreViews<Rows> single, const void* pooled_keys, std::uint32_t scored_blocks,
+    float* maxima, std::uint32_t maxima_stride, const ScoreGroup<Rows>* groups, std::uint32_t strips) {
+    index_score_wmma_panel<Rows, Batch, Packed, PanelScoreOutput::dense>(
+        single, pooled_keys, scored_blocks, maxima, maxima_stride, groups, strips, nullptr, 0U);
+}
+
+template <unsigned Rows, bool Packed, PanelScoreOutput Output>
+__global__ __launch_bounds__(128) void index_score_wmma_threshold_kernel(const void* keys,
+    const ScoreGroup<Rows>* groups, unsigned strips, ThresholdScoreState* states, unsigned topk) {
+    index_score_wmma_panel<Rows, true, Packed, Output>({}, keys, 0U, nullptr, 0U, groups, strips, states, topk);
 }
 template <unsigned Rows, bool Batch>
 void launch_index_score_wmma(QsaRowsScoreViews<Rows> views, const void* keys, bool packed,

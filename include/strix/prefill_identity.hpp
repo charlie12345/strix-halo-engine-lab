@@ -60,6 +60,7 @@ enum class PrefillOption : unsigned {
     gdn_gates_f16,      // Candidate FAST GDN beta/alpha gates on the shared FP16 dense core (f16_dense_tall); needs gdn_fp16_chunk
     qsa_attend_tr8,     // Candidate eight-head QSA with eight prompt rows per tile
     prompt_packet,      // FAST off-grid prompt remainder as one partial T-owner block (gate v2 FAST/TURBO PASS); the profile applies it
+    qsa_threshold,      // Sampled threshold selection for staged BF16 panel index scores
     count
 };
 
@@ -78,6 +79,7 @@ inline constexpr std::array<PrefillOptionInfo, static_cast<unsigned>(PrefillOpti
     {"gdn_gates_f16", "STRIX_PREFILL_GDN_GATES_F16", "gatef16"},
     {"qsa_attend_tr8", "STRIX_PREFILL_QSA_ATTEND_TR8", "qsa-tr8-v1"},
     {"prompt_packet", "STRIX_PREFILL_PROMPT_PACKET", "pkt-v1"},
+    {"qsa_threshold", "STRIX_PREFILL_QSA_THRESHOLD", "qsa-threshold-v1"},
 }};
 
 // Bit 6 is part of the existing GDN rev 3 identity and must stay reserved.
@@ -105,7 +107,8 @@ inline constexpr unsigned kPrefillOptionsCandidates = prefill_option_bit(Prefill
     prefill_option_bit(PrefillOption::ple_rows_f16) |
     prefill_option_bit(PrefillOption::gdn_gates_f16) |
     prefill_option_bit(PrefillOption::qsa_attend_tr8) |
-    prefill_option_bit(PrefillOption::prompt_packet);
+    prefill_option_bit(PrefillOption::prompt_packet) |
+    prefill_option_bit(PrefillOption::qsa_threshold);
 
 // Candidate index arithmetic is not qualified for MTP or nested scheduling.
 inline constexpr bool index_wmma_unqualified_route(unsigned mask, unsigned fast_components) {
@@ -141,7 +144,9 @@ inline PrefillIdentityOverride& prefill_identity_override() {
 inline unsigned normalize_prefill_options(unsigned mask) {
     if (!(mask & prefill_option_bit(PrefillOption::gdn_fp16_chunk)))
         mask &= ~(kPrefillGdnChunkRev3 | kPrefillGdnChunkRev4 | prefill_option_bit(PrefillOption::gdn_gates_f16));
-    if (!(mask & prefill_option_bit(PrefillOption::index_score_wmma))) mask &= ~kPrefillIndexScoreTall;
+    if (!(mask & prefill_option_bit(PrefillOption::index_score_wmma)))
+        mask &= ~(kPrefillIndexScoreTall | prefill_option_bit(PrefillOption::qsa_threshold));
+    if (mask & kPrefillIndexScoreTall) mask &= ~prefill_option_bit(PrefillOption::qsa_threshold);
     return mask & (kPrefillOptionsReady | kPrefillOptionsCandidates | kPrefillGdnChunkRev3 | kPrefillGdnChunkRev4 | kPrefillIndexScoreTall);
 }
 

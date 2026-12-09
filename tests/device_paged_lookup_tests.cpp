@@ -362,6 +362,19 @@ void check_retirement() {
     const auto solo = paged::retire_matched_lanes(proposals + 1, 1U);
     require(solo.matched == 0U && solo.neural_count == 1U && solo.neural[0] == 0U, "a single stream without a match drafts neurally");
     require(paged::retire_matched_lanes(proposals, 1U).matched == 1U, "a single stream with a match retires");
+    require(all.valid() && strict.valid() && solo.valid(), "retirements of up to 64 lanes are valid");
+    // 64 lanes are served; more are refused whole (no lane is silently dropped from both sets).
+    std::vector<Proposal> wide(65U);
+    for (std::uint32_t lane = 0; lane < 65U; ++lane) wide[lane].count = lane % 2U;
+    const auto full = paged::retire_matched_lanes(wide.data(), 64U);
+    require(full.valid() && full.matched == 0xaaaaaaaaaaaaaaaaULL && full.neural_count == 32U && full.neural[31] == 62U,
+        "64 lanes: each lane is matched or neural");
+    const auto refused = paged::retire_matched_lanes(wide.data(), 65U);
+    require(!refused.valid() && refused.neural_count == paged::kLaneCountRefused && refused.matched == 0U,
+        "more than 64 lanes are refused, not truncated");
+    std::vector<const paged::Slot*> slots(65U, nullptr);
+    std::vector<std::uint32_t> pending(65U), room(65U);
+    require(throws_invalid([&] { (void)paged::propose_lanes(slots, pending, room, wide); }), "the host round refuses more than 64 lanes");
 }
 
 // Periodic text (token runs, tables, repeated lines). Every source of a periodic suffix ties at the suffix cap and the
@@ -380,7 +393,7 @@ void check_periodic() {
                 std::vector<std::uint32_t> pendings(lanes, pending), room(lanes, cap);
                 std::vector<Proposal> proposals(lanes);
                 const auto retired = paged::propose_lanes(slots, pendings, room, proposals);
-                require(retired.neural_count == 0U, "periodic lanes retire from the neural drafter");
+                require(retired.valid() && retired.neural_count == 0U, "periodic lanes retire from the neural drafter");
                 for (const auto& p : proposals) {
                     check_sound(s.h, pending, cap, p);
                     require(p.count == cap, "periodic text yields the full copy at every period");
@@ -461,6 +474,39 @@ void check_arbitrary_index() {
     }
     std::cout << "arbitrary index images: " << proposals << " queries, " << matches << " verified matches\n";
     require(matches > 100U, "arbitrary images still produce verified matches");
+}
+
+// The shared commit statement of the device append: it equals the host slot and stops at the first unmapped page.
+void check_append_committed() {
+    paged::TokenArena arena(4U);
+    paged::Slot slot(arena, 4096U);
+    std::mt19937 random(5U);
+    std::vector<std::uint32_t> fresh(3000U);
+    for (auto& token : fresh) token = static_cast<std::uint32_t>(random() % 50U);
+    for (const auto token : fresh) require(slot.append(token), "host append");
+    // A device-side image: its own arena, a table with stale entries past the mapped pages (they name page 0).
+    std::vector<std::uint32_t> tokens(4U * 1024U, 0xdeadbeefU), index(paged::index_entries(slot.sets_log2()), 0U);
+    const std::uint32_t table[4] = {2U, 1U, 0U, 0U};
+    std::uint32_t size = 0;
+    for (std::uint32_t done = 0; done < 3000U; done += 250U)
+        size = paged::append_committed(tokens.data(), table, 3U, index.data(), slot.sets_log2(), size, fresh.data() + done, 250U);
+    require(size == 3000U && std::ranges::equal(index, slot.index()), "the commit statement builds the host slot's index image");
+    for (std::uint32_t p = 0; p < 3000U; ++p)
+        require(tokens[(std::size_t{table[p >> 10U]} << 10U) + (p & 1023U)] == fresh[p], "the commit statement writes the paged history");
+    // 72 tokens fit the last mapped page; the rest would go through the stale table entry into page 0.
+    const auto before = tokens;
+    const auto index_before = index;
+    size = paged::append_committed(tokens.data(), table, 3U, index.data(), slot.sets_log2(), size, fresh.data(), 500U);
+    require(size == 3072U, "the commit stops at the first unmapped position");
+    // Positions 3000 .. 3071 are the last 72 entries of arena page 0 (table[2]); position 3072 would be entry 0 of the
+    // page the stale table[3] names, which is page 0 again: the first tokens of this slot's own third page.
+    require(std::equal(tokens.begin() + 952, tokens.begin() + 1024, fresh.begin()), "the mapped tail of the page is committed");
+    require(std::equal(tokens.begin(), tokens.begin() + 952, before.begin()), "nothing is written through a stale table entry");
+    require(std::equal(tokens.begin() + 1024, tokens.end(), before.begin() + 1024), "the other pages are untouched");
+    require(paged::append_committed(tokens.data(), table, 3U, index.data(), slot.sets_log2(), size, fresh.data(), 500U) == 3072U &&
+            paged::append_committed(tokens.data(), table, 0U, index.data(), slot.sets_log2(), 0U, fresh.data(), 5U) == 0U,
+        "a slot without a mapped page commits nothing");
+    require(index != index_before, "the committed tokens were indexed");
 }
 
 void check_arena_and_rebuild() {
@@ -653,6 +699,7 @@ int main() {
         check_retirement();
         check_periodic();
         check_arbitrary_index();
+        check_append_committed();
         check_arena_and_rebuild();
         check_million_reach();
         check_capacity_retention();

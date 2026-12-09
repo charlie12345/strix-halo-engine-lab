@@ -45,6 +45,16 @@
 // emitted ids equal lookup off for any index content: the query bounds every position it takes from the index before
 // it reads history, so an arbitrary index image (never cleared, or corrupted) yields real matches or none. The index
 // reads committed tokens only: rejected drafts need no rollback.
+//
+// Verify window. The copy cap is 15 tokens up to 4 lanes and 7 beyond (copy_cap). The verify pass of the incumbent
+// lookup drafters holds 8 rows (strix/spec/lookup/index.hpp max_draft = 7), so a binding takes the 15-token cap only
+// with a verify window of 16 rows (anchor + 15) and otherwise passes room <= 7.
+//
+// Place in the lookup family. This is the paged owner of the suffix-copy drafters, not a further family beside them.
+// It is unbound and off. On the first receipt that shows it winning, the history-copy drafter
+// (strix/spec/lookup/history_copy.hpp) re-binds to this owner and its 2,048-token ring store and its own proposal
+// statements are deleted in that change set; the context and n-gram drafters (mtp_context_draft.hpp,
+// mtp_ngram_draft.hpp, index.hpp) keep their owners until their own receipts, and the same rule applies to them.
 #include "strix/session/paged_kv_pool.hpp"
 
 #include <algorithm>
@@ -65,7 +75,7 @@ namespace strix::lookup {
 
 inline constexpr std::string_view device_paged_lookup_identity = "paged-trigram-lookup-v1";
 
-// Opt-in until a receipt shows it winning on a model (as the history-copy drafter it generalises).
+// Opt-in until a receipt shows it winning on a model (the history-copy drafter then re-binds here, see above).
 enum class PagedLookupMode { off, on };
 inline constexpr PagedLookupMode paged_lookup_default = PagedLookupMode::off;
 inline PagedLookupMode parse_paged_lookup_mode(std::string_view value) {
@@ -167,6 +177,20 @@ STRIX_PAGED_LOOKUP_HD inline void index_position(std::uint32_t* index, std::uint
     if (indexed(position) && position >= 2U)
         insert(index, sets_log2, history.at(position - 2U), history.at(position - 1U), history.at(position), position);
 }
+// Commit up to `count` tokens to a slot of `size` tokens whose table maps `mapped_pages` pages: the tokens are written
+// and indexed in order. Stops at the 1 Mi bound and at the first position whose page is not mapped (a table entry past
+// the mapped pages is stale and may name another slot's page). Returns the new size.
+[[nodiscard]] STRIX_PAGED_LOOKUP_HD inline std::uint32_t append_committed(std::uint32_t* tokens,
+    const std::uint32_t* page_table, std::uint32_t mapped_pages, std::uint32_t* index, std::uint32_t sets_log2,
+    std::uint32_t size, const std::uint32_t* fresh, std::uint32_t count) noexcept {
+    for (std::uint32_t i = 0; i < count && size < kMaxHistory && (size >> kHistoryPageShift) < mapped_pages; ++i) {
+        tokens[(std::size_t{page_table[size >> kHistoryPageShift]} << kHistoryPageShift) +
+               (size & (kHistoryPageTokens - 1U))] = fresh[i];
+        ++size;
+        index_position(index, sets_log2, HistoryView{tokens, page_table, size}, size - 1U);
+    }
+    return size;
+}
 
 struct Candidate {
     std::uint32_t length = 0;  // 0: no match
@@ -243,16 +267,24 @@ STRIX_PAGED_LOOKUP_HD inline void propose(const std::uint32_t* index, std::uint3
 // Lanes whose lookup proposal is long enough leave the neural drafter's batch before it runs. One rule for a single
 // stream (lanes == 1) and for a served cohort. min_copy = 1 is the rule: a matched lane proposes min(room, cap) tokens
 // (the copy is never cut short by the committed end), so every matched lane with verify room carries a full proposal.
+// More than kMaxLanes lanes is refused whole: the result is not valid() and names no lane (neither matched nor neural).
 inline constexpr std::uint32_t kMaxLanes = 64U;
+inline constexpr std::uint32_t kLaneCountRefused = 0xffffffffU;
 struct LaneRetirement {
     std::uint64_t matched = 0;            // bit l: lane l drafts from its proposal
     std::uint32_t neural[kMaxLanes]{};    // lanes the neural drafter still serves, ascending
-    std::uint32_t neural_count = 0;
+    std::uint32_t neural_count = 0;       // kLaneCountRefused: the lane count was refused
+
+    [[nodiscard]] STRIX_PAGED_LOOKUP_HD constexpr bool valid() const noexcept { return neural_count != kLaneCountRefused; }
 };
 [[nodiscard]] STRIX_PAGED_LOOKUP_HD inline LaneRetirement retire_matched_lanes(const Proposal* proposals,
     std::uint32_t lanes, std::uint32_t min_copy = 1U) noexcept {
     LaneRetirement out;
-    for (std::uint32_t lane = 0; lane < lanes && lane < kMaxLanes; ++lane) {
+    if (lanes > kMaxLanes) {
+        out.neural_count = kLaneCountRefused;
+        return out;
+    }
+    for (std::uint32_t lane = 0; lane < lanes; ++lane) {
         if (proposals[lane].count >= min_copy && proposals[lane].count != 0U) out.matched |= std::uint64_t{1U} << lane;
         else out.neural[out.neural_count++] = lane;
     }

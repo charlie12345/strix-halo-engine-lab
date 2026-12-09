@@ -1,11 +1,12 @@
 #pragma once
 // HIP kernels of the paged-history trigram lookup (contract and statements: strix/spec/lookup/device_paged_lookup.hpp).
-// The kernels call the shared statements (index_position, evaluate, better, copy), so a device slot's index image and a
-// device proposal are the host Slot's byte for byte.
+// The kernels call the shared statements (append_committed, evaluate, better, copy), so a device slot's index image and
+// a device proposal are the host Slot's byte for byte.
 //
 // Device images, all indexed by slot:
 //   tokens        token arena (pages of 1,024 tokens)
 //   page_tables   [slots][table_stride] arena page of each 1,024 positions; the host maps pages before a launch
+//   mapped_pages  [slots] valid entries of the slot's page table; an append stops at the first unmapped position
 //   indexes       [slots][4 << sets_log2] index image (sets_log2 of the arena: sets_log2_for(slot token capacity))
 //   sizes         [slots] committed tokens
 // A query is safe for any index image (the shared evaluate bounds every position), so the images need no clearing for
@@ -24,6 +25,7 @@ namespace strix::lookup::paged::hip {
 struct DeviceSlots {
     std::uint32_t* tokens = nullptr;
     const std::uint32_t* page_tables = nullptr;
+    const std::uint32_t* mapped_pages = nullptr;
     std::uint32_t* indexes = nullptr;
     std::uint32_t* sizes = nullptr;
     std::uint32_t table_stride = kHistoryMaxPages;
@@ -62,15 +64,10 @@ __global__ __launch_bounds__(Threads) void append_kernel(AppendArgs a) {
     if (threadIdx.x != 0U) return;
     const std::uint32_t lane = blockIdx.x, slot = a.lane_slot[lane];
     const std::uint32_t* table = a.slots.page_tables + std::size_t{slot} * a.slots.table_stride;
-    std::uint32_t* index = a.slots.index(slot);
-    std::uint32_t size = a.slots.sizes[slot];
-    for (std::uint32_t i = 0; i < a.counts[lane] && size < kMaxHistory; ++i) {
-        a.slots.tokens[(std::size_t{table[size >> kHistoryPageShift]} << kHistoryPageShift) +
-                       (size & (kHistoryPageTokens - 1U))] = a.tokens[std::size_t{lane} * a.stride + i];
-        ++size;
-        index_position(index, a.slots.sets_log2, HistoryView{a.slots.tokens, table, size}, size - 1U);
-    }
-    a.slots.sizes[slot] = size;
+    const std::uint32_t mapped = a.slots.mapped_pages[slot] < a.slots.table_stride ? a.slots.mapped_pages[slot]
+                                                                                  : a.slots.table_stride;
+    a.slots.sizes[slot] = append_committed(a.slots.tokens, table, mapped, a.slots.index(slot), a.slots.sets_log2,
+        a.slots.sizes[slot], a.tokens + std::size_t{lane} * a.stride, a.counts[lane]);
 }
 
 // grid (lanes), block 32: threads 0 .. 15 evaluate one (probe, way) candidate each; thread 0 reduces them in

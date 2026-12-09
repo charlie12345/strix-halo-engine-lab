@@ -4,7 +4,7 @@
 // host's byte for byte, and every device proposal equals the host proposal (count, tokens, match length, source end).
 // A second part uploads the host images of a 1 Mi-token history (4 MiB index) and compares device queries with the
 // host; a third queries index images of arbitrary words (never cleared, and entries with position field 0 under the
-// query's own tags). No model.
+// query's own tags); a fourth appends past the mapped pages of a slot. No model.
 // Prints one PASS / FAIL line; exit 0 only on PASS (exit 77: no device (ctest skip); exit 2: runtime error).
 #include "spec/lookup/device_paged_lookup_hip.hpp"
 
@@ -60,27 +60,30 @@ bool same(const paged::Proposal& a, const paged::Proposal& b) {
            std::memcmp(a.tokens, b.tokens, a.count * sizeof(std::uint32_t)) == 0;
 }
 
-// Host slots and their device mirror: the host maps arena pages, the device receives the page tables.
+// Host slots and their device mirror: the host maps arena pages, the device receives the page tables and their lengths.
 struct Cohort {
     std::uint32_t slots, pages, sets_log2;
     paged::TokenArena arena;
     std::vector<std::unique_ptr<paged::Slot>> host;
-    DeviceBuffer<std::uint32_t> tokens, tables, indexes, sizes;
+    DeviceBuffer<std::uint32_t> tokens, tables, mapped, indexes, sizes;
 
     Cohort(std::uint32_t slot_count, std::uint32_t arena_pages, std::uint32_t slot_capacity)
         : slots(slot_count), pages(arena_pages), sets_log2(paged::sets_log2_for(slot_capacity)), arena(arena_pages),
           tokens(std::size_t{arena_pages} << paged::kHistoryPageShift), tables(std::size_t{slot_count} * paged::kHistoryMaxPages),
-          indexes(std::size_t{slot_count} * paged::index_entries(sets_log2)), sizes(slot_count) {
+          mapped(slot_count), indexes(std::size_t{slot_count} * paged::index_entries(sets_log2)), sizes(slot_count) {
         for (std::uint32_t s = 0; s < slot_count; ++s) host.push_back(std::make_unique<paged::Slot>(arena, slot_capacity));
     }
     paged::hip::DeviceSlots device() const {
-        return {tokens.data, tables.data, indexes.data, sizes.data, paged::kHistoryMaxPages, sets_log2};
+        return {tokens.data, tables.data, mapped.data, indexes.data, sizes.data, paged::kHistoryMaxPages, sets_log2};
     }
     void upload_tables() {
+        std::vector<std::uint32_t> counts(slots);
         for (std::uint32_t s = 0; s < slots; ++s) {
             const auto table = host[s]->page_table();
+            counts[s] = static_cast<std::uint32_t>(table.size());
             if (!table.empty()) tables.upload(table.data(), table.size(), std::size_t{s} * paged::kHistoryMaxPages);
         }
+        mapped.upload(counts.data(), slots);
     }
     void compare_images(const char* what) {
         const auto device_indexes = indexes.download();
@@ -266,6 +269,44 @@ void run_arbitrary_index() {
         static_cast<unsigned long long>(queries), static_cast<unsigned long long>(hits));
 }
 
+// An append past the mapped pages of its slot stops at the last mapped position: the stale table entry behind it (here
+// it names the page of the other slot) is not followed, so the other slot's committed history is unchanged.
+void run_unmapped_append() {
+    constexpr std::uint32_t kStride = 64U;
+    Cohort cohort(2U, 2U, paged::kHistoryPageTokens);
+    std::mt19937 random(59U);
+    std::vector<std::uint32_t> first(1000U), other(1024U), fresh(kStride);
+    for (auto& token : first) token = static_cast<std::uint32_t>(random() % 40U);
+    for (auto& token : other) token = static_cast<std::uint32_t>(random() % 40U);
+    for (auto& token : fresh) token = static_cast<std::uint32_t>(random() % 40U);
+    for (const auto token : first) static_cast<void>(cohort.host[0]->append(token));  // page 0, 24 positions left
+    for (const auto token : other) static_cast<void>(cohort.host[1]->append(token));  // page 1, full
+    cohort.upload_tables();  // table entry 1 of slot 0 is 0 from the buffer's memset; make it name slot 1's page
+    const std::uint32_t stale = cohort.host[1]->page_table()[0];
+    cohort.tables.upload(&stale, 1U, 1U);
+    cohort.tokens.upload(cohort.arena.data(), std::size_t{cohort.pages} << paged::kHistoryPageShift);
+    for (std::uint32_t s = 0; s < 2U; ++s) {
+        cohort.indexes.upload(cohort.host[s]->index().data(), paged::index_entries(cohort.sets_log2),
+            std::size_t{s} * paged::index_entries(cohort.sets_log2));
+        const std::uint32_t size = cohort.host[s]->size();
+        cohort.sizes.upload(&size, 1U, s);
+    }
+    const std::uint32_t zero = 0U, count = kStride;
+    DeviceBuffer<std::uint32_t> d_lane_slot(1U), d_new(kStride), d_counts(1U);
+    d_lane_slot.upload(&zero, 1U);
+    d_new.upload(fresh.data(), kStride);
+    d_counts.upload(&count, 1U);
+    paged::hip::AppendArgs append{cohort.device(), d_lane_slot.data, d_new.data, d_counts.data, kStride};
+    hok(paged::hip::enqueue_append(append, 1U, nullptr), "unmapped append launch");
+    hok(hipDeviceSynchronize(), "unmapped append sync");
+    // The host slot takes the 24 tokens that fit its page (its capacity is that page) and refuses the rest.
+    std::uint32_t taken = 0;
+    while (taken < kStride && cohort.host[0]->append(fresh[taken])) ++taken;
+    check(taken == 24U && cohort.sizes.download()[0] == paged::kHistoryPageTokens, "the device append stops at the last mapped position");
+    cohort.compare_images("an append past the mapped pages leaves both slots equal to the host");
+    std::printf("hip_device_paged_lookup_tests: unmapped append, %u of %u tokens committed\n", taken, kStride);
+}
+
 }  // namespace
 
 int main() {
@@ -280,6 +321,7 @@ int main() {
     run_cohort(8U, 3U);
     run_million();
     run_arbitrary_index();
+    run_unmapped_append();
     if (g_failures != 0) {
         std::printf("hip_device_paged_lookup_tests: FAIL (%d)\n", g_failures);
         return 1;

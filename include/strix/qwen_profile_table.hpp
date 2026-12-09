@@ -155,12 +155,11 @@ inline constexpr Lever table[] = {
      .kind = Kind::bit_changing, .ready = {true, false, true, false}, .runnable = {false, false, false, true},
      .target = "idxproj16", .off = "0", .source = "turbo ahead of qualification; changes logits",
      .provisional = {false, false, false, true}, .identity = {{{"0", "v1"}, {"1", "v1"}}}},
-    // TURBO default is the record value 0 (exact scorer; 256K TURBO record) until the repaired WMMA scorer is measured.
     {.name = "index_score_wmma", .env = "STRIX_PREFILL_INDEX_SCORE_WMMA", .option = "",
-     .value = {}, .builtin = "0",
+     .value = {"", "", "", "1"}, .builtin = "0",
      .kind = Kind::bit_changing, .ready = {true, false, true, false}, .runnable = {false, true, false, true},
      .target = "idxscore16 (=1), tall BF16 pooled idxscore16 (=2)", .off = "0",
-     .source = "explicit FAST/TURBO candidate; TURBO default held at the exact-scorer record until the kernel repair",
+     .source = "TURBO incumbent ahead of qualification; tall score is an explicit FAST/TURBO candidate",
      .provisional = {false, false, false, true}, .identity = {{{"0", "v1"}, {"1", "v1"}, {"2", "idxscore16-tall-v1"}}}},
     {.name = "qsa_attend_tr8", .env = "STRIX_PREFILL_QSA_ATTEND_TR8", .option = "",
      .value = {}, .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, false},
@@ -396,6 +395,7 @@ inline constexpr ::strix::profile::LadderRow ladder_rows[] = {
     ::strix::profile::incumbent_cell("gdn_fp16_chunk", "1", Name::turbo, ::strix::profile::kProvisionalBeforeLadder, "v1"),
     ::strix::profile::incumbent_cell("gdn_gates_f16", "1", Name::turbo, ::strix::profile::kProvisionalBeforeLadder, "v1"),
     ::strix::profile::incumbent_cell("index_proj_wmma", "1", Name::turbo, ::strix::profile::kProvisionalBeforeLadder, "v1"),
+    ::strix::profile::incumbent_cell("index_score_wmma", "1", Name::turbo, ::strix::profile::kProvisionalBeforeLadder, "v1"),
     ::strix::profile::incumbent_cell("ple_rows_f16", "1", Name::turbo, ::strix::profile::kProvisionalBeforeLadder, "v1"),
     // TURBO cap9 timing receipts (band receipts: bound per run to its own FAST reference by bind_band_receipts, so the
     // row decides only on a known execution, the declared lever chain, gfx1151 prefill and the band). Update the

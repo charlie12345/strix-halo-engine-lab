@@ -292,6 +292,7 @@ Removal candidates, not proven dead.
 | `STRIX_CPU_EXPERT_L3` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_CPU_EXPERT_READ_AHEAD` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_CTX_EXACT_MEMORY` | text | site | unclassified | `docs/engine/prefill/tiled-prefill.md` |
+| `STRIX_CUDA_ATTN_FUSED_GATE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_COHORT_HEAD_ROWS` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_CUDA_COHORT_ROWS` | number | site | unclassified | `docs/models/inkling2-mini/README.md` |
 | `STRIX_CUDA_DECODE_KEY_BLOCK` | choice | site | unclassified | **UNDOCUMENTED** |

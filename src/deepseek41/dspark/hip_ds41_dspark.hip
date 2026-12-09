@@ -164,61 +164,14 @@ __global__ __launch_bounds__(128) void draft_router_select_kernel(const float* s
 }
 
 // ---- MoE routes built on the device (build_window_routes of ds41_moe.hpp, one thread) ----
-// The union is padded to rows * top_k experts with empty entries, so launches need no host sync;
-// the window kernels skip experts without entries.
+// batch::build_lane_routes (ds41_dspark_batch_plan.hpp) at lane base 0: the union is padded to max_slots slots with
+// empty entries, so launches need no host sync; the window kernels skip experts without entries.
 __global__ void build_routes_kernel(const std::uint32_t* ids, unsigned rows, unsigned k_top, unsigned split, unsigned slot_rows,
                                     unsigned max_slots, std::uint32_t* experts_out,
                                     std::uint32_t* begins, std::uint32_t* rows_out, std::uint32_t* slots, std::uint32_t* order,
                                     std::uint32_t* low_counts) {
-    if (threadIdx.x != 0U) return;
-    const unsigned n = rows * k_top;
-    std::uint32_t uniq[64];
-    unsigned count = 0;
-    for (unsigned i = 0; i < n; ++i) {
-        const std::uint32_t e = ids[i];
-        unsigned at = 0;
-        while (at < count && uniq[at] < e) ++at;
-        if (at < count && uniq[at] == e) continue;
-        for (unsigned j = count; j > at; --j) uniq[j] = uniq[j - 1U];
-        uniq[at] = e;
-        ++count;
-    }
-    // Slots of at most `slot_rows` entries: an expert with more entries takes several consecutive
-    // slots (each entry's product is independent of the others, so the results do not change).
-    unsigned pos = 0, slot = 0;
-    begins[0] = 0;
-    for (unsigned j = 0; j < count; ++j) {
-        unsigned in_slot = 0;
-        for (unsigned i = 0; i < n; ++i)
-            if (ids[i] == uniq[j]) {
-                if (in_slot == slot_rows) {
-                    experts_out[slot] = uniq[j];
-                    begins[++slot] = pos;
-                    in_slot = 0;
-                }
-                rows_out[pos] = i / k_top; slots[pos] = i; ++pos; ++in_slot;
-            }
-        experts_out[slot] = uniq[j];
-        begins[++slot] = pos;
-    }
-    for (; slot < max_slots; ++slot) {
-        experts_out[slot] = 0U;
-        begins[slot + 1U] = pos;
-    }
-    for (unsigned r = 0; r < rows; ++r) {
-        std::uint32_t row_slots[16];
-        for (unsigned k = 0; k < k_top; ++k) row_slots[k] = r * k_top + k;
-        for (unsigned a = 1; a < k_top; ++a)
-            for (unsigned b = a; b > 0U && ids[row_slots[b - 1U]] > ids[row_slots[b]]; --b) {
-                const std::uint32_t t = row_slots[b]; row_slots[b] = row_slots[b - 1U]; row_slots[b - 1U] = t;
-            }
-        unsigned low = 0;
-        for (unsigned k = 0; k < k_top; ++k) {
-            order[r * k_top + k] = row_slots[k];
-            low += ids[row_slots[k]] < split ? 1U : 0U;
-        }
-        low_counts[r] = low;
-    }
+    if (threadIdx.x != 0U || rows * k_top > batch::lane_entries || k_top > top_k) return;  // the builder's fixed tables
+    batch::build_lane_routes(ids, 0U, rows, k_top, split, slot_rows, 0U, max_slots, experts_out, begins, rows_out, slots, order, low_counts);
 }
 
 // The same routes for every lane of a batched pass (one block per lane, one thread): lane l owns rows
@@ -749,29 +702,36 @@ struct DeviceDrafter::Impl {
     std::uint64_t memlog_stages_expected = 0;
     ~Impl() { (void)hipStreamDestroy(stream); }
 
+    // The two Q8_0 row launchers of the single and the batched draft: wide-row launches of at most R rows (activations
+    // read from memory), and one LDS-staged product launch of rows [r0, r0 + rows).
+    template <unsigned R>
+    void q8_rows(const std::uint8_t* weights, const DeviceQ8& w, std::uint32_t outputs, const std::int8_t* in_codes, const float* in_deltas,
+                 std::uint32_t rows, float* out) {
+        for (std::uint32_t r0 = 0; r0 < rows; r0 += R) {
+            const std::uint32_t n = std::min<std::uint32_t>(R, rows - r0);
+            STRIX_HIP_LAUNCH_GGL(Wave32, q8_rows_kernel<R>, dim3((outputs + 7U) / 8U), dim3(256), 0, stream, weights, w.row_bytes, w.width, outputs,
+                               reinterpret_cast<const signed char*>(in_codes) + static_cast<std::size_t>(r0) * w.width,
+                               in_deltas + static_cast<std::size_t>(r0) * (w.width / 32U), n, out + static_cast<std::size_t>(r0) * outputs);
+        }
+        check(hipGetLastError(), "q8 rows launch");
+    }
+    void q8_product(const std::uint8_t* weights, const DeviceQ8& w, std::uint32_t outputs, const std::int8_t* in_codes, const float* in_deltas,
+                    std::uint32_t r0, std::uint32_t rows, float* out) {
+        ProductView v;
+        v.weights = weights; v.expert_stride_bytes = 0; v.row_bytes = w.row_bytes; v.width = w.width; v.outputs = outputs;
+        v.experts = zero.data; v.expert_count = 1; v.codes = in_codes + static_cast<std::size_t>(r0) * w.width;
+        v.deltas = in_deltas + static_cast<std::size_t>(r0) * (w.width / 32U); v.rows = rows;
+        v.out = out + static_cast<std::size_t>(r0) * outputs;
+        enqueue_product(WeightFormat::q8_0, v, stream);
+    }
     // y[rows][outputs] = Q8_0 linear of x (A8 per row), launched in row chunks whose staged rows fit in LDS.
     void q8_linear(const DeviceQ8& w, const float* xin, std::uint32_t rows, float* out) {
         enqueue_quantize_a8(xin, w.width, rows, codes.data, deltas.data, sums.data, stream);
         const auto chunk = row_chunk(w.width);
-        if ((chunk < rows && wide_rows == 1U) || (rows > 1U && wide_rows == 2U)) {
-            for (std::uint32_t r0 = 0; r0 < rows; r0 += 8U) {
-                const std::uint32_t n = std::min(8U, rows - r0);
-                STRIX_HIP_LAUNCH_GGL(Wave32, q8_rows_kernel<8>, dim3((w.outputs + 7U) / 8U), dim3(256), 0, stream, w.bytes.data, w.row_bytes, w.width,
-                                   w.outputs, reinterpret_cast<const signed char*>(codes.data) + static_cast<std::size_t>(r0) * w.width,
-                                   deltas.data + static_cast<std::size_t>(r0) * (w.width / 32U), n,
-                                   out + static_cast<std::size_t>(r0) * w.outputs);
-            }
-            check(hipGetLastError(), "q8 rows launch");
-            return;
-        }
-        for (std::uint32_t r0 = 0; r0 < rows; r0 += chunk) {
-            ProductView v;
-            v.weights = w.bytes.data; v.expert_stride_bytes = 0; v.row_bytes = w.row_bytes; v.width = w.width; v.outputs = w.outputs;
-            v.experts = zero.data; v.expert_count = 1; v.codes = codes.data + static_cast<std::size_t>(r0) * w.width;
-            v.deltas = deltas.data + static_cast<std::size_t>(r0) * (w.width / 32U); v.rows = std::min(chunk, rows - r0);
-            v.out = out + static_cast<std::size_t>(r0) * w.outputs;
-            enqueue_product(WeightFormat::q8_0, v, stream);
-        }
+        if ((chunk < rows && wide_rows == 1U) || (rows > 1U && wide_rows == 2U))
+            return q8_rows<8>(w.bytes.data, w, w.outputs, codes.data, deltas.data, rows, out);
+        for (std::uint32_t r0 = 0; r0 < rows; r0 += chunk)
+            q8_product(w.bytes.data, w, w.outputs, codes.data, deltas.data, r0, std::min(chunk, rows - r0), out);
     }
     // STRIX_DS41_DSPARK_WIDE_ROWS: 0 = LDS-staged product in row chunks, 1 (default) = the wide-row
     // kernel when the staged rows do not fit in LDS, 2 = the wide-row kernel for every multi-row linear.
@@ -1142,26 +1102,6 @@ struct DeviceDrafter::Impl {
         swap_context(parked[active]);
         swap_context(parked[sequence]);
         active = sequence;
-    }
-    template <unsigned R>
-    void q8_rows(const std::uint8_t* weights, const DeviceQ8& w, std::uint32_t outputs, const std::int8_t* in_codes, const float* in_deltas,
-                 std::uint32_t rows, float* out) {
-        for (std::uint32_t r0 = 0; r0 < rows; r0 += R) {
-            const std::uint32_t n = std::min<std::uint32_t>(R, rows - r0);
-            STRIX_HIP_LAUNCH_GGL(Wave32, q8_rows_kernel<R>, dim3((outputs + 7U) / 8U), dim3(256), 0, stream, weights, w.row_bytes, w.width, outputs,
-                               reinterpret_cast<const signed char*>(in_codes) + static_cast<std::size_t>(r0) * w.width,
-                               in_deltas + static_cast<std::size_t>(r0) * (w.width / 32U), n, out + static_cast<std::size_t>(r0) * outputs);
-        }
-        check(hipGetLastError(), "q8 rows launch");
-    }
-    void q8_product(const std::uint8_t* weights, const DeviceQ8& w, std::uint32_t outputs, const std::int8_t* in_codes, const float* in_deltas,
-                    std::uint32_t r0, std::uint32_t rows, float* out) {
-        ProductView v;
-        v.weights = weights; v.expert_stride_bytes = 0; v.row_bytes = w.row_bytes; v.width = w.width; v.outputs = outputs;
-        v.experts = zero.data; v.expert_count = 1; v.codes = in_codes + static_cast<std::size_t>(r0) * w.width;
-        v.deltas = in_deltas + static_cast<std::size_t>(r0) * (w.width / 32U); v.rows = rows;
-        v.out = out + static_cast<std::size_t>(r0) * outputs;
-        enqueue_product(WeightFormat::q8_0, v, stream);
     }
     // y[rows][outputs] = Q8_0 linear of the rows of a pass (whole blocks): the kernel q8_linear launches for one
     // block, over parts of the pass's rows.
@@ -1611,7 +1551,18 @@ std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requ
         m.batch_rope.upload(rope.data(), rope.size(), m.stream);
         if (schedule.batched) {
             std::vector<std::uint32_t> candidates(count, 0U);
-            for (const auto& pass : schedule.passes) m.draft_pass(pass, lane_states, m.batch_tokens.data, m.batch_rope.data, m.batch_reply.data, candidates);
+            for (const auto& pass : schedule.passes) {
+                if (pass.single()) {  // one lane alone (a trailing pass): the single draft, the serial loop's own call
+                    const std::size_t i = pass.lanes.front().request;
+                    select(requests[i].sequence);
+                    const auto single = draft_impl(requests[i].token, false, nullptr, requests[i].depth, m.batch_tokens.data + i * token_words,
+                                                   m.batch_rope.data + i * rope_words, m.batch_reply.data + i);
+                    candidates[i] = single.candidates[0];
+                    ++m.bstats.single_passes;
+                    continue;
+                }
+                m.draft_pass(pass, lane_states, m.batch_tokens.data, m.batch_rope.data, m.batch_reply.data, candidates);
+            }
             for (std::size_t i = 0; i < count; ++i) std::fill_n(drafts[i].candidates.begin(), requests[i].depth, candidates[i]);
             ++m.bstats.batched_calls;
             m.bstats.passes += schedule.passes.size();

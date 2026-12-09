@@ -104,12 +104,16 @@ shared planner's window at R rows. The target decides every committed token.
   projection is read once per product launch of the pass (parts of 5 to 8 rows, the single draft's row class)
   instead of once per context, and the head once per 8 packed rows of the lanes that share a vocabulary domain.
   `STRIX_DS41_DSPARK_BATCH_WIDE=16|32` moves the projections and the head to the wide-row kernel at that row
-  count. A single request, a split head (two ranks) and host-built routes keep one draft per context; the default
-  (`0`) is one draft per context. The scratch is allocated by `set_sequences` and counted in
+  count. A single request, a call that names one sequence twice (its lanes would share that context's extra-id
+  logits), a split head (two ranks) and host-built routes keep one draft per context, and a pass left with one
+  lane (17 contexts in passes of 16) runs the single draft for it; the default (`0`) is one draft per context.
+  `batch_stats()` names the form and its reason. The Markov chain in its default candidate form still downloads
+  its counts and waits on the stream once per lane, so a pass is one forward with one wait per lane: state that
+  next to any timing of this switch. The scratch is allocated by `set_sequences` and counted in
   `DeviceDrafter::footprint`. Schedule and invariants: `ds41_dspark_batch_plan.hpp`
   (`strix-ds41-dspark-batch-plan-tests`). Identity gate: `strix-hip-ds41-dspark-tests` compares every lane's
-  tokens and confidence bits against one draft per context for both Markov forms, several passes and the wide
-  rows. Status: implemented, device gate and timing pending; not a default.
+  tokens and confidence bits against one draft per context for both Markov forms, several passes (one of them
+  16 + 1 lanes), a repeated sequence and the wide rows. Status: implemented, device gate and timing pending; not a default.
 - **Markov chain:** one fused pass per step over the vocabulary rows (one wave per row, a 16-byte load per
   lane: `markov_dot` order, lane l takes elements 8l..8l+7) with a per-block argmax and a pick kernel.
   Certified pruning by norm bounds was measured and dropped: the Markov bias is as large as the logit

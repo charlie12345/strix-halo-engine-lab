@@ -132,6 +132,10 @@ struct Pass {
     std::vector<HeadGroup> groups;     // first-lane order
     std::uint32_t rows = 0;            // lanes * block_size
     std::uint32_t head_rows = 0;       // sum of the depths
+    // A pass of one lane (the last pass of a call whose lane count is one over a multiple of the pass size) is not a
+    // batched forward: the binding runs the single draft for its request, so one lane alone is always the incumbent
+    // code, whatever the call's size.
+    [[nodiscard]] bool single() const noexcept { return lanes.size() == 1U; }
 };
 
 struct Schedule {
@@ -147,6 +151,11 @@ struct Schedule {
             throw std::invalid_argument("ds41 dspark batch plan: request outside the drafter's geometry");
     if (!config.one_pass) return s;
     if (requests.size() < 2U) { s.reason = "single-lane"; return s; }
+    // Two requests on one sequence share that context's device state (its extra-id logits, its candidate tables): a
+    // pass writes every lane's state before it reads any, so only the serial loop keeps them independent.
+    for (std::size_t i = 1; i < requests.size(); ++i)
+        for (std::size_t j = 0; j < i; ++j)
+            if (requests[i].sequence == requests[j].sequence) { s.reason = "duplicate-sequence"; return s; }
     if (eligible.world != 1U) { s.reason = "split-head"; return s; }
     if (!eligible.device_routes) { s.reason = "host-routes"; return s; }
     const std::uint32_t per_pass = std::min(config.pass_lanes, eligible.capacity);
@@ -237,6 +246,11 @@ struct WeightReads {
 [[nodiscard]] inline WeightReads batched_weight_reads(const Schedule& s, const Config& config) {
     WeightReads reads;
     for (const auto& p : s.passes) {
+        if (p.single()) {  // the single draft: one read of each, as the serial loop
+            ++reads.projection;
+            ++reads.head;
+            continue;
+        }
         reads.projection += config.wide_rows != 0U ? packed_parts(p.rows, config.wide_rows).size() : same_bucket_parts(p.rows).size();
         for (const auto& g : p.groups)
             if (g.core != 0U) reads.head += packed_parts(g.rows, config.wide_rows != 0U ? config.wide_rows : product_rows).size();
@@ -273,10 +287,14 @@ struct WeightReads {
     return 4U * e4 + e1;
 }
 
-// The routes of one lane of a pass, in the pass's row and slot indices: build_routes_kernel's result for the lane's
-// rows (ids[(row0 + r) * k_top + k]), every index shifted by the lane's base. Slots of at most slot_rows entries, the
-// lane's slots padded to max_slots with empty ones; begins[slot0 .. slot0 + max_slots] are written (the last one is
-// the next lane's first, the same value). order[r * k_top + k]: the row's slots in ascending expert id.
+// The MoE routes of one lane's rows (ids[(row0 + r) * k_top + k]), every index shifted by the lane's base; the one
+// route builder of the drafter: the single draft is the lane at row0 = 0, slot0 = 0 (build_routes_kernel), a batched
+// pass one lane per block (build_lane_routes_kernel). The union of the lane's experts in ascending id, in slots of at
+// most slot_rows entries (an expert with more entries takes several consecutive slots: each entry's product is
+// independent of the others, so the results do not change), the lane's slots padded to max_slots with empty ones, so
+// launches need no host sync. begins[slot0 .. slot0 + max_slots] are written (the last one is the next lane's first,
+// the same value). order[r * k_top + k]: the row's slots in ascending expert id. At most lane_entries selections
+// (rows * k_top) and top_k per row.
 STRIX_DS41_DSPARK_BATCH_HD inline void build_lane_routes(const std::uint32_t* ids, unsigned row0, unsigned rows, unsigned k_top, unsigned split,
                                                          unsigned slot_rows, unsigned slot0, unsigned max_slots,
                                                          std::uint32_t* experts_out, std::uint32_t* begins, std::uint32_t* rows_out,

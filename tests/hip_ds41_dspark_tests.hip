@@ -521,17 +521,21 @@ void build_batch_contexts(DeviceDrafter& device, std::uint32_t lanes, std::span<
 // one pass and several, and for the wide-row launches.
 void test_batch_one_pass(const Files& f) {
     const auto model = load_model(f);
-    const std::uint32_t lanes = 12U;
+    const std::uint32_t lanes = 17U;
     const auto hidden_rows = normal_values(static_cast<std::size_t>(136) * main_width, 1.0F, 91);
     std::vector<DeviceDrafter::DraftRequest> requests;
     for (std::uint32_t i = 0; i < lanes; ++i) requests.push_back({i, 1000U + 13U * i, 1U + i % block_size});
-    requests.push_back({0U, 4242U, block_size});  // a second, independent proposal of context 0
-    struct Arm { const char* one_pass; const char* pass_lanes; const char* wide; const char* label; };
-    const Arm arms[] = {{"0", "16", "0", "serial"}, {"1", "16", "0", "one pass"}, {"1", "5", "0", "passes of 5 lanes"},
-                        {"1", "16", "16", "wide 16"}, {"1", "16", "32", "wide 32"}};
+    // Two proposals of one context with extra ids (context 2), among others: the call must be the serial loop.
+    std::vector<DeviceDrafter::DraftRequest> repeated(requests.begin(), requests.begin() + 6);
+    repeated.push_back({2U, 4242U, block_size});
+    // single_passes: passes of one lane, which run the single draft (17 lanes in passes of 16: 16 + 1).
+    struct Arm { const char* one_pass; const char* pass_lanes; const char* wide; const char* label; std::uint64_t passes, single_passes; };
+    const Arm arms[] = {{"0", "16", "0", "serial", 0U, 0U}, {"1", "32", "0", "one pass", 1U, 0U},
+                        {"1", "16", "0", "passes of 16 + 1 lanes", 2U, 1U}, {"1", "5", "0", "passes of 5 lanes", 4U, 0U},
+                        {"1", "32", "16", "wide 16", 1U, 0U}, {"1", "32", "32", "wide 32", 1U, 0U}};
     for (const char* markov : {"full", "cand"}) {
         setenv("STRIX_DS41_DSPARK_MARKOV", markov, 1);
-        std::vector<Draft> reference;
+        std::vector<Draft> reference, reference_twice;
         for (const auto& arm : arms) {
             setenv("STRIX_DS41_DSPARK_BATCH_1PASS", arm.one_pass, 1);
             setenv("STRIX_DS41_DSPARK_BATCH_LANES", arm.pass_lanes, 1);
@@ -540,17 +544,34 @@ void test_batch_one_pass(const Files& f) {
             build_batch_contexts(device, lanes, hidden_rows, true);
             device.select(3U);
             const auto drafts = device.draft_batch(requests);
+            const auto stats_all = device.batch_stats();
+            const auto twice = device.draft_batch(repeated);
+            const std::string twice_reason = device.batch_stats().reason;
             const auto single = device.draft_batch(std::span(requests).first(1U));  // one request: always the single draft
             const auto stats = device.batch_stats();
             const bool batched = arm.one_pass[0] == '1';
             const std::string label = std::string("batched draft, markov ") + markov + ", " + arm.label;
             report(label + ": form (batched calls " + std::to_string(stats.batched_calls) + ", serial " + std::to_string(stats.serial_calls) +
                        ", passes " + std::to_string(stats.passes) + ", reason " + stats.reason + ")",
-                   stats.batched_calls == (batched ? 1U : 0U) && stats.serial_calls == (batched ? 1U : 2U) && device.selected() == 3U ? 0U : 1U);
+                   stats.batched_calls == (batched ? 1U : 0U) && stats.serial_calls == (batched ? 2U : 3U) && stats.passes == arm.passes &&
+                           stats.single_passes == arm.single_passes && stats_all.reason == std::string(batched ? "one-pass" : "off") &&
+                           twice_reason == (batched ? "duplicate-sequence" : "off") && device.selected() == 3U
+                       ? 0U
+                       : 1U);
             if (!batched) {
                 reference = drafts;
+                reference_twice = twice;
                 continue;
             }
+            std::size_t twice_bad = 0;
+            for (std::size_t i = 0; i < repeated.size(); ++i) {
+                twice_bad += twice[i].tokens[0] != reference_twice[i].tokens[0] ? 1U : 0U;
+                for (std::uint32_t j = 0; j < repeated[i].depth; ++j) {
+                    twice_bad += twice[i].tokens[j + 1U] != reference_twice[i].tokens[j + 1U] ? 1U : 0U;
+                    twice_bad += std::memcmp(&twice[i].confidence[j], &reference_twice[i].confidence[j], sizeof(float)) != 0 ? 1U : 0U;
+                }
+            }
+            report(label + ": a repeated sequence = one draft per context (reason " + twice_reason + ")", twice_bad);
             std::size_t bad = 0;
             for (std::size_t i = 0; i < requests.size(); ++i) {
                 bad += drafts[i].tokens[0] != reference[i].tokens[0] ? 1U : 0U;

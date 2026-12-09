@@ -3,6 +3,7 @@
 // draft's builder, and the scratch size. No device.
 #include "strix/deepseek41/dspark/ds41_dspark_batch_plan.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <random>
@@ -190,11 +191,36 @@ void test_plan() {
             const std::uint32_t kind = draw(rng, 6U);
             const std::uint32_t core = kind == 0U ? 0U : kind == 1U ? 32768U : kind == 2U ? 65536U : vocab;
             const std::uint32_t extras = core == 0U ? 1U + draw(rng, 100U) : (draw(rng, 4U) == 0U && core != vocab ? 1U + draw(rng, 5000U) : 0U);
-            requests[i] = {draw(rng, lanes), 1U + draw(rng, block_size), core, extras};  // duplicate sequences are independent lanes
+            requests[i] = {lanes - 1U - i, 1U + draw(rng, block_size), core, extras};  // any order, every sequence once
         }
         const std::uint32_t pass_lanes = 2U + draw(rng, 47U);
         const auto s = batch::plan(requests, batch::Config{true, pass_lanes, 0U}, batch::Eligibility{1U, true, 48U});
         check_schedule(requests, s, pass_lanes);
+    }
+
+    // a repeated sequence: two lanes of one context share its device state (extra-id logits), so the call is the
+    // serial loop, wherever the repeat is and whatever the domains
+    for (const std::uint32_t lanes : {2U, 3U, 17U, 48U})
+        for (std::uint32_t repeat = 1; repeat < lanes; repeat += std::max(1U, lanes / 5U)) {
+            auto requests = uniform(lanes, 2U, 32768U, repeat % 2U);
+            requests[repeat].sequence = requests[repeat / 2U].sequence;
+            const auto s = batch::plan(requests, on, batch::Eligibility{1U, true, 48U});
+            EXPECT(!s.batched && s.passes.empty() && std::string(s.reason) == "duplicate-sequence");
+        }
+    EXPECT(std::string(batch::plan(uniform(2U, 2U), on, ok).reason) == "one-pass");
+
+    // a pass left with one lane is marked as the single draft; no other pass is
+    for (std::uint32_t lanes = 2; lanes <= 64U; ++lanes)
+        for (const std::uint32_t pass_lanes : {2U, 5U, 16U, 48U}) {
+            const auto s = batch::plan(uniform(lanes, 3U), batch::Config{true, pass_lanes, 0U}, batch::Eligibility{1U, true, 48U});
+            EXPECT(s.batched);
+            for (std::size_t i = 0; i < s.passes.size(); ++i)
+                EXPECT(s.passes[i].single() == (i + 1U == s.passes.size() && lanes % pass_lanes == 1U));
+        }
+    {
+        const auto s = batch::plan(uniform(17U, block_size), on, ok);  // 16 + 1
+        EXPECT(s.passes.size() == 2U && !s.passes[0].single() && s.passes[1].single());
+        EXPECT(s.passes[1].lanes.front().request == 16U && s.passes[1].lanes.front().sequence == 16U);
     }
 }
 
@@ -210,6 +236,13 @@ void test_weight_reads() {
         EXPECT(batch::batched_weight_reads(batch::plan(requests, wide, batch::Eligibility{1U, true, 16U}), wide) ==
                (batch::WeightReads{2U, 1U}));  // 40 rows in 32 + 8
     }
+    // a one-lane pass is the single draft: one read of each, as the serial loop
+    {
+        const auto requests = uniform(17U, 1U, 0U, 7U);  // extra ids only: no core head rows in the batched pass
+        const batch::Config on{true, 16U, 0U};
+        const auto reads = batch::batched_weight_reads(batch::plan(requests, on, batch::Eligibility{1U, true, 16U}), on);
+        EXPECT(reads == (batch::WeightReads{10U + 1U, 0U + 1U}));  // 80 rows in 10 parts of 8, then the single draft
+    }
     // never more passes over a tensor than the serial loop
     for (std::uint32_t lanes = 2; lanes <= 64U; ++lanes)
         for (std::uint32_t depth = 1; depth <= block_size; ++depth)
@@ -223,7 +256,8 @@ void test_weight_reads() {
             }
 }
 
-// build_routes_kernel of hip_ds41_dspark.hip (the single draft's builder), on the host.
+// The single draft's route tables, written out independently of batch::build_lane_routes (build_routes_kernel of
+// hip_ds41_dspark.hip is that builder at lane base 0; this is the reference both forms are held to).
 struct Routes {
     std::vector<std::uint32_t> experts, begins, rows, slots, order, low;
 };

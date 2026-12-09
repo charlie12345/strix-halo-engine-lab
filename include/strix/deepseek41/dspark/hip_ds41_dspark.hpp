@@ -91,12 +91,14 @@ public:
     // STRIX_DS41_DSPARK_BATCH_1PASS=1 (default 0, read at construction): two or more requests run as one batched
     // forward per pass of STRIX_DS41_DSPARK_BATCH_LANES contexts (ds41_dspark_batch_plan.hpp: the stateless
     // operations once over every lane's rows, attention and the Markov chain per lane), the same tokens and confidence
-    // bits as one draft per context. A single request, a split head or host-built routes keep one draft per context.
+    // bits as one draft per context. A single request, a repeated sequence, a split head or host-built routes keep
+    // one draft per context, and a pass left with one lane runs the single draft for it.
     [[nodiscard]] std::vector<Draft> draft_batch(std::span<const DraftRequest> requests);
     // What draft_batch did: calls that ran batched / one draft per context, the passes and lanes of the batched
-    // calls, and why the last call took its form (ds41_dspark_batch_plan.hpp Schedule::reason).
+    // calls, how many of those passes had one lane and ran the single draft, and why the last call took its form
+    // (ds41_dspark_batch_plan.hpp Schedule::reason).
     struct BatchStats {
-        std::uint64_t batched_calls = 0, serial_calls = 0, passes = 0, lanes = 0;
+        std::uint64_t batched_calls = 0, serial_calls = 0, passes = 0, lanes = 0, single_passes = 0;
         const char* reason = "off";
     };
     [[nodiscard]] BatchStats batch_stats() const noexcept;

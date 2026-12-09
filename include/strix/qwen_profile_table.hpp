@@ -257,12 +257,13 @@ inline constexpr Lever table[] = {
      // =1 under EXACT keeps the reference bits (unchanged READY behaviour).
      .exact_reference = "1"},
     // Prompt packet (gate v2 FAST PASS and TURBO PASS): the off-grid prompt remainder as one partial T-owner block.
-    // The builtin is the tail ladder; FAST (and TURBO, which contains it) apply the packet where the timing rows below
-    // cover the regime. EXACT and quality leave it alone (their identity bytes are unchanged); the drivers also gate
-    // it on a fast prefill component (prompt_packet_admitted).
+    // The builtin is the tail ladder. FAST (TURBO contains it) is the target column, pending its sealed promotion entry
+    // (tools/strix-gate/promote.py band: frozen plan, witness, gate v2 --promotion, ABBA); until then it runs only as
+    // an explicit unqualified row under --allow-pending. EXACT and quality leave it alone (identity bytes unchanged);
+    // the drivers also gate it on a fast prefill component (prompt_packet_admitted).
     {.name = "prompt_packet", .env = "STRIX_PREFILL_PROMPT_PACKET", .option = "",
      .value = {"", "1", "", ""}, .builtin = "0", .kind = Kind::bit_changing,
-     .ready = {true, true, true, true}, .runnable = {false, true, false, true},
+     .ready = {true, false, true, false}, .runnable = {false, true, false, true},
      .target = "one partial T-owner block for the off-grid prompt remainder", .off = "0",
      .source = "native prefill identity registry candidate and its route/master admission", .identity = {{{"0", "v1"}, {"1", "pkt-v1"}}}},
     {.name = "moe_small", .env = "STRIX_QPF2K_MOE_SMALL", .option = "",
@@ -366,12 +367,6 @@ inline constexpr std::array<::strix::profile::GateRecord, 4> turbo_gates{{
 inline constexpr double kCap9Speedup8k = 4020.9 / 3919.3;
 inline constexpr double kCap9Speedup32k = 16140.4 / 15846.1;
 inline constexpr double kCap9Noise = 0.01;
-// Prompt packet, 11,664-token prompt: FAST Q4_K -5.2 % prefill wall (speedup 1 / 0.948); TURBO measured -6.2 % Q4_K,
-// -7.0 % UD on the same arm.
-inline constexpr double kPromptPacketSpeedupFast = 1.0549;
-inline constexpr double kPromptPacketNoise = 0.03;
-inline constexpr std::string_view kPromptPacketReceiptFast =
-    "prompt packet 11,664 tokens Q4_K FAST: -5.2 % prefill wall vs the ladder; gate v2 FAST PASS (8 windows, 956 rows/class)";
 inline constexpr std::string_view kCap9Receipt8k =
     "eng_land Q-CAP 11-24 bin 88ce20962408081f p8192 FAST 4020.9 ms -> cap9 3919.3 ms (+2.6 %, 4/4 valid); "
     "main ca2de6ae8 re-measure cap9 3937.4 ms; lower edge (integration head 2019eacec5, bin fb814e2f1dba372a, "
@@ -423,12 +418,5 @@ inline constexpr ::strix::profile::LadderRow ladder_rows[] = {
      .device = "gfx1151", .min_context = 8193, .max_context = 32768, .min_lanes = 1, .max_lanes = 1,
      .speedup = kCap9Speedup32k, .noise = kCap9Noise, .receipt = kCap9Receipt32k, .identity = "route-prune-v1", .band_bound = true,
      .band_evidence = {{8193, 32768}, {8192}, "Composite gate at 8K; no 32K gate length cited.", false}},
-    // Prompt packet timing receipt (k-allin63 matrix, single request, gfx1151, explicit arm vs the incumbent ladder at
-    // 11,664 prompt tokens with the T8192 owner; gate v2 FAST PASS and TURBO PASS). TURBO contains the FAST cell.
-    // Prompts in the band without an off-grid remainder run the same plan. The noise bound is the 3-way interleave
-    // spread of the 32K arms (about 3 %).
-    {.lever = "prompt_packet", .value = "1", .tier = Name::fast, .phase = ::strix::profile::Phase::prefill,
-     .device = "gfx1151", .min_context = 8193, .max_context = 16383, .min_lanes = 1, .max_lanes = 1,
-     .speedup = kPromptPacketSpeedupFast, .noise = kPromptPacketNoise, .receipt = kPromptPacketReceiptFast, .identity = "pkt-v1"},
     // Sealed mixed Q4 decode rows are bound here by promotion ID.
 };

@@ -123,7 +123,8 @@ void product() {
                       !exported.contains("STRIX_QWEN_PROFILE_OWNED_cohort_exact_batch"),
                   "every profile leaves the builtin cohort union in place (CLI and HTTP share the builtin)");
             check(r.qualification() == (provisional ? "qualification in progress: qsa_budget,moe_route_bf16,gdn_fp16_chunk" : "qualified"), "qualification names applied provisional rows");
-            check(r.entries.size() == (profile == pr::Name::fast ? 6U : 2U) + kHeldRows,
+            // FAST also lists the prompt packet, pending its promotion entry.
+            check(r.entries.size() == (profile == pr::Name::fast ? 7U : 2U) + kHeldRows,
                 "fast carries the product rows; EXACT and quality only the FP16 prefill off rows (plus the incumbent-held rows)");
             const auto json = strix::serve::parse_json_unique(r.json());
             check(json.find("profile")->as_string() == pr::name(profile), "JSON profile name");
@@ -192,7 +193,7 @@ void product() {
                 lever.name == "hc_down_i8" || lever.name == "q8_decode_layout" || lever.name == "decode_iu4" ||
                 lever.name == "index_score_wmma" || lever.name == "qsa_attend_tr8" || lever.name == "qsa_union_cap" ||
                 lever.name == "integer_lm_head" || lever.name == "moe_h32_image" || lever.name == "moe_expert_gemm" ||
-                lever.name == "moe_wmma_bf16" || exact_off),
+                lever.name == "moe_wmma_bf16" || lever.name == "prompt_packet" || exact_off),
             "FAST table lists runnable prefill and decode candidates: " + std::string(lever.name));
         check(!lever.provisional[0] && !lever.provisional[2] &&
             lever.provisional[1] == (lever.name == "qsa_budget" || lever.name == "moe_route_bf16" || lever.name == "gdn_fp16_chunk"),

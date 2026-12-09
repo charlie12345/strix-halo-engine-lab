@@ -176,6 +176,11 @@ inline unsigned resolve_prefill_options(Get get, bool exact = false, unsigned di
     const char* master = get("STRIX_PREFILL_EXACT_FP16");
     if (exact || envcfg::parse_flag(master, false, EnvFlagMatch::exact)) return 0U;
     unsigned mask = kPrefillOptionsReady & ~disabled;
+    // STRIX_QPF2K_SCHED bit 256 is the historical spelling of the prompt packet: it requests the candidate (the same
+    // admission, identity and OFF controls apply; STRIX_PREFILL_PROMPT_PACKET=0 or the master still win).
+    if (const char* sched = get("STRIX_QPF2K_SCHED"); sched && (std::strtoul(sched, nullptr, 0) & 256UL) != 0UL &&
+        !(disabled & prefill_option_bit(PrefillOption::prompt_packet)))
+        mask |= prefill_option_bit(PrefillOption::prompt_packet);
     for (unsigned i = 0; i < kPrefillOptions.size(); ++i) {
         const char* value = get(kPrefillOptions[i].env.data());
         const auto bit = prefill_option_bit(i);

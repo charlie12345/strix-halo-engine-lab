@@ -99,6 +99,45 @@ void test_choose() {
     check(c.depth == 1U && std::string(c.reason) == "class-measure", "widths are priced separately");
 }
 
+// The served C8 code rounds of pi-rowsprice-t1 (N8ea): class 1 at 81.1 (cold), 73.3, 69.5 ms; the class 3 probe at
+// 142.2 ms (cold) and 123-131 ms on every later 32-row round. One cold probe must not price class 3 out.
+void test_cold_first_round() {
+    RoundClassPrices prices;
+    check(prices.quote(8U, 0U, 1U) == 0.0, "an unobserved class has no quote");
+    prices.observe(8U, 0U, 1U, 81.1);
+    prices.observe(8U, 0U, 1U, 73.3);
+    check(std::abs(prices.quote(8U, 0U, 1U) - 73.3) < 1e-9, "a quote is the lower of its first two rounds");
+    prices.observe(8U, 0U, 1U, 69.5);
+    check(std::abs(prices.quote(8U, 0U, 1U) - 72.35) < 1e-9, "then it follows the EWMA (1/4)");
+    const std::vector<double> young_tried{4.0}, young_kept{4.0};
+    auto c = prices.choose(8U, 0U, cohort(8U, young_tried, young_kept), 0.8, 2.0);
+    check(c.depth == 3U && c.probe && std::string(c.reason) == "class-probe", "code probes class 3");
+    prices.observe(8U, 0U, 3U, 142.2);
+    // after the probe every lane kept its three drafts: 29.4 expected ids at class 3 against 15.5 at class 1; the cold
+    // probe quote (142.2 ms) loses to class 1 (72.35 ms) by 3.4 %, inside the 1.2x cold excess
+    const std::vector<double> code_tried{4.0, 1.0, 1.0}, code_kept{4.0, 1.0, 1.0};
+    const auto code = cohort(8U, code_tried, code_kept);
+    c = prices.choose(8U, 0U, code, 0.8, 2.0);
+    check(c.depth == 3U && c.probe && std::string(c.reason) == "class-confirm", "a cold-quoted class is measured again");
+    c = prices.choose(8U, 0U, code, 0.8, 2.0);
+    check(c.depth == 1U && !c.probe, "the confirmation is not repeated before it is observed");
+    prices.unprobe(8U, 0U, 3U);
+    c = prices.choose(8U, 0U, code, 0.8, 2.0);
+    check(c.depth == 3U && std::string(c.reason) == "class-confirm", "an unpriced confirmation may run again");
+    prices.observe(8U, 0U, 3U, 127.9);
+    check(std::abs(prices.quote(8U, 0U, 3U) - 127.9) < 1e-9, "the warm round replaces the cold probe");
+    c = prices.choose(8U, 0U, code, 0.8, 2.0);
+    check(c.depth == 3U && !c.probe && std::string(c.reason) == "class-priced", "code takes class 3 at its warm wall");
+    // prose against the same quotes: no confirmation (class 3 loses by more than the cold excess)
+    RoundClassPrices other;
+    other.observe(8U, 0U, 1U, 69.9);
+    other.observe(8U, 0U, 1U, 69.9);
+    other.observe(8U, 0U, 3U, 142.2);
+    const std::vector<double> prose_tried{20.0, 1.0, 1.0}, prose_kept{14.0, 0.0, 0.0};
+    c = other.choose(8U, 0U, cohort(8U, prose_tried, prose_kept), 0.8, 2.0);
+    check(c.depth == 1U && !c.probe, "prose spends no confirmation round");
+}
+
 // next id from the lane's own context; a context starting at >= vocab is "prose": the fake drafter is always wrong.
 std::uint32_t next_id(const std::vector<std::uint32_t>& ctx, std::uint32_t vocab) {
     const std::uint32_t a = ctx.empty() ? 0U : ctx.back();
@@ -271,6 +310,7 @@ int main() {
     test_class_depths();
     test_lane_tokens();
     test_choose();
+    test_cold_first_round();
     test_decoder_binding();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";

@@ -18,6 +18,12 @@
 // even at `probe_ratio` times the quoted class's wall and every lane has first-draft samples: there are no periodic
 // re-probes. A quote of another context band transfers by the ratio of a class quoted in both bands.
 //
+// The first round of a shape at a (width, band, class) carries one-off costs (first launch of that row shape, cold
+// buffers): served C8 code measured the 32-row class at 142 ms on its probe and 123-131 ms on every later round, and
+// the 16-row class at 81 ms then 63-69 ms. A quote is therefore the lower of its first two rounds before it follows the
+// EWMA, and a deeper class quoted from that single cold round is measured once more when it would win at the cold
+// excess (kRoundClassColdRatio) below its quote: one cold probe no longer prices a class out.
+//
 // Scheduling only: greedy verify keeps the target's tokens at every depth, so ids do not depend on the choice.
 // STRIX_SERVE_ROUND_CLASS_PRICE=0 restores drafting to the structural room with post-draft row buying.
 
@@ -52,6 +58,9 @@ inline constexpr lever::Decl round_class_price_lever{
 inline constexpr double kRoundClassProbeRatio = 1.75;
 // First-draft observations every lane needs before a deeper class may be measured (no probe on the prior alone).
 inline constexpr double kRoundClassProbeSamples = 2.0;
+// Largest measured excess of a shape's first round over its later rounds (served C8: 81/67 ms at 16 rows, 142-147/127
+// ms at 32 rows): a class quoted from one round is re-measured only when it would win within this factor.
+inline constexpr double kRoundClassColdRatio = 1.2;
 
 struct RoundClassLane {
     std::span<const double> tried;  // tried[d]: verified drafts at depth d (0 = first draft)
@@ -117,11 +126,24 @@ public:
             const double t = tokens(depths[i]);
             if (t * best.ms > best.tokens * ms) best = {depths[i], false, ms, t, "class-priced"};
         }
+        const bool sampled = std::ranges::all_of(lanes, [](const RoundClassLane& lane) {
+            return !lane.tried.empty() && lane.tried.front() >= kRoundClassProbeSamples;
+        });
+        // A deeper class quoted from its one (cold) round that loses, but would win at kRoundClassColdRatio below its
+        // quote: measure it once more (its quote becomes the lower of the two rounds).
+        for (std::size_t i = 1U; sampled && i <= deepest; ++i) {
+            const Key key{width, band, depths[i]};
+            const auto own = quotes_.find(key);
+            if (depths[i] == best.depth || own == quotes_.end() || own->second.samples != 1U || confirmed_.contains(key))
+                continue;
+            const double t = tokens(depths[i]);
+            if (kRoundClassColdRatio * t * best.ms > best.tokens * own->second.ms) {
+                confirmed_.insert(key);
+                return {depths[i], true, own->second.ms, t, "class-confirm"};
+            }
+        }
         const auto next = deepest + 1U;
-        if (next < depths.size() && !probed_.contains({width, band, depths[next]}) &&
-            std::ranges::all_of(lanes, [](const RoundClassLane& lane) {
-                return !lane.tried.empty() && lane.tried.front() >= kRoundClassProbeSamples;
-            })) {
+        if (next < depths.size() && !probed_.contains({width, band, depths[next]}) && sampled) {
             const double bound = probe_ratio * quote(width, band, depths[deepest]);
             const double t = tokens(depths[next]);
             if (t * best.ms > best.tokens * bound) {
@@ -132,22 +154,31 @@ public:
         return best;
     }
 
-    // A probe round that could not be priced (a graph capture round): its class may be measured again.
-    void unprobe(std::uint32_t width, std::size_t band, std::uint32_t depth) { probed_.erase({width, band, depth}); }
+    // A probe or confirmation round that could not be priced (a graph capture round): its class may be measured again.
+    void unprobe(std::uint32_t width, std::size_t band, std::uint32_t depth) {
+        probed_.erase({width, band, depth});
+        confirmed_.erase({width, band, depth});
+    }
 
     // One whole round of `depth` at this width and band (draft + verify + commit wall, ms).
     void observe(std::uint32_t width, std::size_t band, std::uint32_t depth, double ms) {
         if (!(ms > 0.0) || !std::isfinite(ms) || depth == 0U) return;
-        auto& estimate = quotes_[{width, band, depth}];
-        // A round far above its class (a page-migration or eviction stall) is not a price of the shape.
-        if (estimate > 0.0 && ms > kOutlier * estimate) return;
-        estimate += (estimate > 0.0 ? 0.25 : 1.0) * (ms - estimate);
+        auto& quote = quotes_[{width, band, depth}];
+        if (quote.samples == 0U) {
+            quote = {ms, 1U};
+        } else if (quote.samples == 1U) {
+            // the first round of a shape is cold: the quote is the lower of the first two
+            quote = {std::min(quote.ms, ms), 2U};
+        } else if (ms <= kOutlier * quote.ms) {
+            // a round far above its class (a page-migration or eviction stall) is not a price of the shape
+            quote.ms += 0.25 * (ms - quote.ms);
+        }
     }
 
     // The class's wall at this width and band: its own quote, else another band's quote scaled by a class quoted in
     // both bands (nearest band first, lower first); 0 = unquoted.
     [[nodiscard]] double quote(std::uint32_t width, std::size_t band, std::uint32_t depth) const {
-        if (const auto own = quotes_.find({width, band, depth}); own != quotes_.end()) return own->second;
+        if (const auto own = quotes_.find({width, band, depth}); own != quotes_.end()) return own->second.ms;
         for (std::size_t distance = 1U; distance <= kMaxBandDistance; ++distance) {
             for (const bool lower : {true, false}) {
                 if (lower && distance > band) continue;
@@ -158,7 +189,8 @@ public:
                 for (auto it = quotes_.lower_bound({width, band, 0U});
                      it != quotes_.end() && std::get<0>(it->first) == width && std::get<1>(it->first) == band; ++it) {
                     const auto ref = quotes_.find({width, other, std::get<2>(it->first)});
-                    if (ref != quotes_.end() && ref->second > 0.0) return there->second * it->second / ref->second;
+                    if (ref != quotes_.end() && ref->second.ms > 0.0)
+                        return there->second.ms * it->second.ms / ref->second.ms;
                 }
             }
         }
@@ -169,8 +201,12 @@ private:
     using Key = std::tuple<std::uint32_t, std::size_t, std::uint32_t>;  // width, context band, depth
     static constexpr double kOutlier = 4.0;
     static constexpr std::size_t kMaxBandDistance = 8U;
-    std::map<Key, double> quotes_;
-    std::set<Key> probed_;
+    struct Quote {
+        double ms = 0.0;
+        std::uint32_t samples = 0U;  // rounds observed (2 = the cold first round settled)
+    };
+    std::map<Key, Quote> quotes_;
+    std::set<Key> probed_, confirmed_;
 };
 
 }  // namespace strix::serve

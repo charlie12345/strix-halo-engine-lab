@@ -6313,12 +6313,12 @@ std::atomic<std::uint64_t> c1_pair_launches{0};
 bool launch_inject_hyper_mix_c1(const ExecutionDispatchContext& inject_context, void* inject_user,
     const ExecutionDispatchContext& mix_context, void* mix_user) {
     if (inject_context.logical_rows != 1U || mix_context.logical_rows != 1U || hip_graph_status() ||
-        (current_hip_launch_context() && current_hip_launch_context()->graph_capture)) return false;
+        (current_hip_launch_context() && current_hip_launch_context()->graph_capture)) return folded_decline("one-row pair: captured or multirow");
     // launch_hyper_mix's persistent one-row form replaces the normalisation launch: keep that route whole.
     static const bool persistent = strix::envcfg::flag("STRIX_HC_PERSISTENT", false);
-    if (persistent) return false;
+    if (persistent) return folded_decline("one-row pair: persistent HC form");
     HipInjectStepView inject{};
-    if (!hip_inject_step_view(inject_context, inject_user, inject)) return false;
+    if (!hip_inject_step_view(inject_context, inject_user, inject)) return folded_decline("one-row pair: distinct stream storage");
     const auto prepared = prepare_hyper_mix(mix_context, mix_user);
     const auto& config = *prepared.config;
     const auto& elementwise = *inject.config;
@@ -6327,7 +6327,7 @@ bool launch_inject_hyper_mix_c1(const ExecutionDispatchContext& inject_context, 
         elementwise.activation != config.activation || elementwise.hidden_size != config.hidden_size ||
         elementwise.hc_count != config.hc_count || config.hidden_size != kInjectNormHidden ||
         config.hc_count != kInjectNormStreams || inject.output != reinterpret_cast<const void*>(prepared.input.address))
-        return false;
+        return folded_decline("one-row pair: route, shape or streams differ");
     const std::uint64_t value = config.activation == HipActivationStorage::bf16 ? 2U : 4U;
     const std::uint64_t width = static_cast<std::uint64_t>(config.hidden_size) * config.hc_count;
     const auto at = [](const void* pointer) { return reinterpret_cast<std::uintptr_t>(pointer); };
@@ -6340,7 +6340,7 @@ bool launch_inject_hyper_mix_c1(const ExecutionDispatchContext& inject_context, 
     const auto* streams = inject.output;
     if (overlap(streams, width * value, inject.hidden, config.hidden_size * value) ||
         overlap(streams, width * value, inject.weights, config.hc_count * 4ULL) ||
-        (inject.hyper != streams && overlap(streams, width * value, inject.hyper, width * value))) return false;
+        (inject.hyper != streams && overlap(streams, width * value, inject.hyper, width * value))) return folded_decline("one-row pair: streams alias an input");
     auto temporary = *prepared.temporary;
     const auto* scratch = reinterpret_cast<const void*>(temporary.address);
     if (overlap(scratch, temporary.bytes, inject.hidden, config.hidden_size * value) ||
@@ -6367,8 +6367,10 @@ bool launch_inject_hyper_mix_c1(const ExecutionDispatchContext& inject_context, 
     };
     if (config.activation == HipActivationStorage::bf16) launch.template operator()<std::uint16_t>();
     else if (config.activation == HipActivationStorage::fp32) launch.template operator()<float>();
-    else return false;
-    c1_pair_launches.fetch_add(1U, std::memory_order_relaxed);
+    else return folded_decline("one-row pair: activation storage");
+    if (c1_pair_launches.fetch_add(1U, std::memory_order_relaxed) == 0U && ::strix::levers::raw("STRIX_WINDOW_FOLD_VERBOSE"))
+        std::fprintf(stderr, "one-row inject + HC pair taken (first)
+");
     return true;
 }
 [[maybe_unused]] const bool c1_inject_mix_pair_registered =

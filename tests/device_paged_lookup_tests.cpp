@@ -151,8 +151,8 @@ void check_constants() {
             paged_lookup_default == PagedLookupMode::off, "mode");
 }
 
-// The index is sized from the slot's token capacity: 4 bytes of index per token of capacity, a power of two of sets,
-// 16 KiB at the least and 4 MiB at the most.
+// The index is sized from the slot's token capacity: a power of two of sets, 4 bytes of index per token at a
+// power-of-two capacity and up to just under 8 in between, 16 KiB at the least and 4 MiB at the most.
 void check_index_sizing() {
     constexpr std::uint32_t KiB = 1024U;
     struct Case {
@@ -170,7 +170,9 @@ void check_index_sizing() {
         const paged::Slot slot(arena, c.capacity);
         require(slot.sets_log2() == c.sets_log2 && slot.index().size_bytes() == c.bytes && slot.capacity() == c.capacity,
             "a slot's index image has the size of its capacity");
-        if (c.capacity >= 4096U) require(c.bytes == 4U * std::bit_ceil(c.capacity), "4 bytes of index per token of capacity");
+        if (c.capacity >= 4096U)
+            require(c.bytes == 4U * std::bit_ceil(c.capacity) && c.bytes >= 4U * std::uint64_t{c.capacity} &&
+                    c.bytes < 8U * std::uint64_t{c.capacity}, "4 to just under 8 bytes of index per token of capacity");
     }
     require(paged::sets_log2_for(std::uint64_t{1U} << 40U) == 18U, "the set count is bounded at 2^18");
     require(paged::valid_sets_log2(10U) && paged::valid_sets_log2(18U) && !paged::valid_sets_log2(9U) && !paged::valid_sets_log2(19U),

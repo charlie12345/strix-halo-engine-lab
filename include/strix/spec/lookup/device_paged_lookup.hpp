@@ -1,7 +1,9 @@
 #pragma once
 // Paged-history trigram lookup drafter: a per-slot 4-way set-associative trigram index over the committed tokens of
-// one stream, held in pages up to 1 Mi tokens. The index is sized from the slot's token capacity (4 bytes of index per
-// token of capacity). One set of statements for the host and for the device kernels
+// one stream, held in pages up to 1 Mi tokens. The index is sized from the slot's token capacity: the set count is the
+// capacity / 4 rounded up to a power of two (2^10 .. 2^18 sets of 16 bytes), so the index costs 4 bytes per token of
+// capacity at a power-of-two capacity and up to just under 8 in between (4,097 tokens: 32 KiB), never less than
+// 16 KiB nor more than 4 MiB. One set of statements for the host and for the device kernels
 // (src/spec/lookup/device_paged_lookup_hip.hpp); every statement is integer arithmetic, so the two agree bit for bit.
 //
 // History. Committed tokens only (prompt + verified output), position p at tokens[page_table[p >> 10] * 1024 + p % 1024].
@@ -121,7 +123,8 @@ static_assert(kMaxHistory <= kPositionMask);
     x ^= x >> 15U;
     return x;
 }
-// Index size of a slot arena whose slots hold at most `capacity_tokens` tokens: one way per indexed position.
+// Index size of a slot arena whose slots hold at most `capacity_tokens` tokens: at least one way per indexed position
+// (exactly one at a power-of-two capacity; the set count rounds up, so up to just under two in between).
 [[nodiscard]] STRIX_PAGED_LOOKUP_HD constexpr std::uint32_t sets_log2_for(std::uint64_t capacity_tokens) noexcept {
     std::uint32_t log2 = kMinSetsLog2;
     while (log2 < kMaxSetsLog2 && (std::uint64_t{kStride} << log2) < capacity_tokens) ++log2;

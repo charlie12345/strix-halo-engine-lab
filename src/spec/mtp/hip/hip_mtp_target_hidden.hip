@@ -102,6 +102,7 @@ struct HipMtpTargetHidden::Impl {
     std::shared_ptr<TokenSampler> sampler;
     std::vector<float> sampled_logits;
     std::function<void(std::uint64_t, std::span<const float>)> session_logits;
+    HipMtpTargetStepObserver step_observer; // set_step_observer: every step of every row, after it is enqueued
     std::unique_ptr<HipTokenSamplerDevice> device_sampler; // sampling-v1 on the GPU (STRIX_SAMPLE_HOST=1: host)
     ExecutionMemoryBinding deferred_status;
     std::uint64_t status_lease=0;
@@ -368,6 +369,7 @@ HipMtpTargetHiddenTicket HipMtpTargetHidden::execute_serial_unselected(
         Tap(Impl& o,DirectLaunchDispatcher& n,MtpDeviceView d,std::uint64_t p,std::uint64_t e,const ExecutionMemoryBinding* m)
             :owner(o),next(n),destination(d),position(p),identity(e),memory(m){}
         void after(const ExecutionDispatchContext& c) {
+            if(owner.step_observer) owner.step_observer(c);
             if(c.step_id!=owner.tap_step) return;
             if(captured || c.execution_identity!=identity ||
                c.position!=position || c.logical_rows!=1 || c.op!=SerialOp::mlp_inject ||
@@ -474,6 +476,10 @@ void HipMtpTargetHidden::set_session_logits_observer(std::function<void(std::uin
     // Clearing is also allowed during failure unwind, before captured callback locals expire.
     if(observer && (impl_->busy || impl_->failed)) throw std::invalid_argument("session logits observer needs idle target");
     impl_->session_logits=std::move(observer);
+}
+void HipMtpTargetHidden::set_step_observer(HipMtpTargetStepObserver observer) {
+    if(observer && (impl_->busy || impl_->failed)) throw std::invalid_argument("MTP target step observer needs an idle target");
+    impl_->step_observer=std::move(observer);
 }
 void HipMtpTargetHidden::set_token_sampler(std::shared_ptr<TokenSampler> sampler) {
     auto& i=*impl_;

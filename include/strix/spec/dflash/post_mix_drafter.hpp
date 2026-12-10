@@ -16,11 +16,19 @@
 //
 // A plane that cannot serve a draft (a position without its taps, a value that does not store finite, the capacity)
 // closes with a reason and no draft is produced from it.
+//
+// Speculation (block_proposer()): the same drafter as the external proposal source of a greedy verify window
+// (spec::BlockProposer through spec::dflash::BlockProposalController, strix/spec/dflash/block_proposal.hpp). The
+// target computes rows ahead of its frontier (a verify window of 1 + candidates rows); capture() stores them and the
+// proposer commits the plane by the target's frontier at each cycle, so the taps of the accepted tail are the ones the
+// next proposal reads. A drafter serves one of the two arms: observe() or block_proposer(), never both.
 // Home: shared (strix::spec::dflash).
 #include "strix/engine_profile.hpp"
+#include "strix/spec/dflash/block_proposal.hpp"
 #include "strix/spec/dflash/dflash_drafter.hpp"
 #include "strix/spec/dflash/packed_projector.hpp"
 #include "strix/spec/dflash/shortlist_head.hpp"
+#include "strix/spec/verify/block_proposer.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -148,9 +156,15 @@ public:
     // Before the target computes `token` at `position` (generated = the id was chosen by the target, not supplied).
     void observe(std::uint32_t token, std::uint64_t position, bool generated);
     [[nodiscard]] const PostMixShadowStats& stats() const noexcept;
+    // The speculation arm: the proposer a verify-window owner binds (the same object on every call). Its first call
+    // fixes the arm; observe() then throws, as block_proposer() does after observe().
+    [[nodiscard]] std::shared_ptr<spec::BlockProposer> block_proposer();
+    // Rounds of the speculation arm (empty record before block_proposer()).
+    [[nodiscard]] BlockProposalStats block_stats() const;
 
 private:
     struct Impl;
+    friend struct SpeculationOps;  // the speculation arm's drafter operations (post_mix_drafter.hip)
     std::unique_ptr<Impl> impl_;
 };
 

@@ -56,6 +56,10 @@ struct HipMtpTargetDeferredConfig {
 // Optional host selection is per-call and never retained by the producer. The
 // callback sees a fully validated finite row and replaces the actual ticket token.
 using HipMtpHostRowSelector = std::function<std::uint32_t(std::span<const float>)>;
+// Read-only observer of the producer's serial rows: called after each step of each row is enqueued, on the calling
+// thread inside the row's launch scope (hip_execution_stream() is the producer stream). It may enqueue copies of the
+// step's outputs on that stream; it must not write target state (a block drafter's post-mix taps, for example).
+using HipMtpTargetStepObserver = std::function<void(const ExecutionDispatchContext&)>;
 
 // Serialized eager target producer. Owns its stream and bounded capture slots;
 // direct dispatch uses that stream through the existing native launch scope.
@@ -108,6 +112,8 @@ public:
         const HipMtpHostRowSelector& host_selector={});
     // Opt-in raw completed-head observer for session qualification (serial and adopted tiled terminal rows).
     void set_session_logits_observer(std::function<void(std::uint64_t, std::span<const float>)>);
+    // Serial rows only (verify windows and prompt blocks have their own step observers). Set or cleared while idle.
+    void set_step_observer(HipMtpTargetStepObserver);
     // Sampled decoding (temperature > 0): set once; later serial rows select by it.
     void set_token_sampler(std::shared_ptr<TokenSampler>);
     // Serving several requests on one producer: the sampler of the next request (null: first-max), on an idle

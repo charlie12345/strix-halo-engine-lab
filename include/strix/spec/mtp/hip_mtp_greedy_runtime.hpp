@@ -5,6 +5,7 @@
 #include "strix/spec/lookup/mtp_ngram_draft.hpp"
 #include "strix/spec/lookup/mtp_frame_draft.hpp"
 #include "strix/spec/mtp/mtp_shared_execution_witness.hpp"
+#include "strix/spec/verify/block_proposer.hpp"
 #include "strix/spec/lookup/history_copy.hpp"
 #include "strix/spec/lookup/paged_lookup_draft.hpp"
 #include "strix/spec/dflash/burst_depth.hpp"
@@ -73,6 +74,14 @@ public:
     void enable_frame_draft(std::span<const std::uint32_t> prompt,MtpFrameDraftConfig config);
     [[nodiscard]] const MtpFrameDraftStats* frame_stats() const noexcept;
     [[nodiscard]] bool enable_history_copy(std::span<const std::uint32_t> prompt);
+    // External block proposals (strix/spec/verify/block_proposer.hpp): before each greedy cycle with the window
+    // verifier, `proposer` may supply the candidates (up to the cycle's draft depth). A non-empty proposal replaces
+    // the cycle's predictor chain and context sources, as a gated context span does (no predictor forward; the
+    // predictor reconciles from the committed rows); the window verifies every row, so each emitted id is the
+    // target's selection. The proposer hears every committed cycle and every failed one. Null unbinds; idle only.
+    void set_block_proposer(std::shared_ptr<spec::BlockProposer> proposer);
+    // The open (or last) cycle's candidates came from the block proposer.
+    [[nodiscard]] bool block_proposed_cycle() const noexcept;
     [[nodiscard]] const lookup::HistoryCopyStats* history_copy_stats() const noexcept;
     // Opt-in paged-history trigram lookup drafter (strix/spec/lookup/paged_lookup_draft.hpp, STRIX_PAGED_TRIGRAM_LOOKUP):
     // the request takes one slot of the shared owner with `prompt` as its history and asks it before the history-copy

@@ -1,12 +1,21 @@
 #pragma once
-// --dflash DIR on the Qwen single-request serial route: the shared block drafter (spec::dflash::PostMixDrafter) reads
-// stream 0 of the post-mix residual of the drafter's capture layers, taken after each tapped layer's MLP injection,
-// and the model's resident Q8_0 token embedding and output head in place (no BF16 copy of either table).
+// --dflash DIR on Qwen: the shared block drafter (spec::dflash::PostMixDrafter) reads stream 0 of the post-mix
+// residual of the drafter's capture layers, taken after each tapped layer's MLP injection, and the model's resident
+// Q8_0 token embedding and output head in place (no BF16 copy of either table). Two arms:
 //
-// This binding is the acceptance arm: the drafter proposes at every round anchor and the proposal is compared with
-// the ids the target then commits by itself. No target row reads a draft, so the generated ids are those of the same
-// command without --dflash; the record (one `strix-dflash-shadow/v1` line on the error stream) is the accepted length
-// per round of the fixed-depth loop. A verify window that spends the proposal is not bound here.
+// - speculation (--dflash-speculate; the default with --dflash under --profile fast / turbo on the MTP route): the
+//   drafter is the external block proposal source of the MTP route's greedy cycles
+//   (HipMtpGreedyRuntime::set_block_proposer). Before each cycle it proposes up to block - 1 ids after the pending
+//   id; the route's verify window (HipMtpWindowVerifier: the same 2/4/8-row owners, deferred GDN rows, prefix
+//   acceptance and checkpoint restore as MTP drafts) evaluates [pending, proposal...] in one target pass and commits
+//   1 + accepted rows. Every emitted id is the target's own greedy selection, so the generated ids equal those of the
+//   same command without --dflash. The taps of every target row the request computes reach the plane: serial rows of
+//   the target producer, every verify-window row and every tiled prompt block row; the plane commits by the target's
+//   frontier at each cycle, so the next proposal reads the taps of the accepted tail. A cycle the drafter cannot
+//   serve (a plane without the anchor's taps, a sampled or constrained request) runs the route's own drafts.
+// - acceptance (--dflash-score-only; the default otherwise): the serial route (--no-mtp). The drafter proposes at
+//   every round anchor and the proposal is compared with the ids the target then commits by itself; no target row
+//   reads a draft.
 //
 // Model-specific content of this file: which serial step carries the post-mix residual (the expanded-hidden write of
 // mlp_inject), the two tensor names, and the shortlist policy values of the model file. Every kernel is shared.
@@ -21,31 +30,149 @@
 #include "strix/model_runtime_binding.hpp"
 #include "strix/spec/dflash/dflash_drafter.hpp"
 #include "strix/spec/dflash/post_mix_drafter.hpp"
+#include "strix/spec/mtp/hip_mtp_window_verifier.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace strix::qwen_dflash {
 
-// Requests the acceptance arm cannot serve are refused before any device work.
-inline void validate(const decode_cli::Options& o) {
-    if (o.dflash_directory.empty()) {
-        if (!o.dflash_rot_lut_pack.empty()) throw std::invalid_argument("--dflash-rot-lut: requires --dflash DIR");
-        return;
-    }
-    if (o.http_serve) throw std::invalid_argument("--dflash: the acceptance arm is a single-request command line route");
-    if (o.mtp.enabled) throw std::invalid_argument("--dflash: pass --no-mtp (the block drafter is not a verify-window arm yet)");
-    if (o.execution.mode != DecodeExecutionMode::eager)
-        throw std::invalid_argument("--dflash: eager execution only (a replayed graph carries no taps)");
-    if (o.generate_tokens == 0U) throw std::invalid_argument("--dflash: requires --generate N");
+enum class Arm : std::uint8_t { none, acceptance, speculation };
+
+// The arm a command runs, from its options alone.
+[[nodiscard]] inline Arm arm(const decode_cli::Options& o) {
+    if (o.dflash_directory.empty()) return Arm::none;
+    if (o.dflash_score_only) return Arm::acceptance;
+    if (o.dflash_speculate) return Arm::speculation;
+    using Tier = decltype(o.product_profile.profile);
+    const auto tier = o.product_profile.profile;
+    return (tier == Tier::fast || tier == Tier::turbo) && o.mtp.enabled ? Arm::speculation : Arm::acceptance;
+}
+[[nodiscard]] inline const char* arm_name(Arm a) noexcept {
+    return a == Arm::speculation ? "speculation" : a == Arm::acceptance ? "acceptance" : "none";
 }
 
-// The tap after each tapped layer's MLP injection; every other step passes through untouched.
+// Option settlement before the MTP route is validated and its owners are built: the speculation arm withdraws the
+// default wide copy cycle (its wide forward runs on prompt-block owners outside the verify window, so its rows would
+// reach the target without their drafter taps). An explicit --mtp-copy-wide-rows is refused by validate().
+inline void resolve(decode_cli::Options& o) {
+    if (arm(o) != Arm::speculation) return;
+    if (o.mtp.copy_wide_default || o.mtp.copy_wide_auto)
+        decode_cli::withdraw_mtp_copy_wide(o, "--dflash speculation: the block drafter supplies the verify windows");
+}
+
+// Requests an arm cannot serve are refused by name before any device work.
+inline void validate(const decode_cli::Options& o) {
+    const auto a = arm(o);
+    if (a == Arm::none) {
+        if (!o.dflash_rot_lut_pack.empty()) throw std::invalid_argument("--dflash-rot-lut: requires --dflash DIR");
+        if (o.dflash_speculate || o.dflash_score_only)
+            throw std::invalid_argument("--dflash-speculate / --dflash-score-only: require --dflash DIR");
+        return;
+    }
+    if (a == Arm::acceptance) {
+        if (o.http_serve)
+            throw std::invalid_argument("--dflash: the acceptance arm is a single-request command line route "
+                                        "(--dflash-speculate serves HTTP on the MTP route)");
+        if (o.mtp.enabled)
+            throw std::invalid_argument("--dflash: the acceptance arm runs on the serial route: pass --no-mtp, or "
+                                        "--dflash-speculate for the verify-window arm");
+        if (o.execution.mode != DecodeExecutionMode::eager)
+            throw std::invalid_argument("--dflash: eager execution only (a replayed graph carries no taps)");
+        if (o.generate_tokens == 0U) throw std::invalid_argument("--dflash: requires --generate N");
+        return;
+    }
+    if (!o.mtp.enabled)
+        throw std::invalid_argument("--dflash-speculate: the verify window is the MTP route's (drop --no-mtp, or pass "
+                                    "--dflash-score-only for the acceptance arm)");
+    if (o.mtp.window_rows == 0U)
+        throw std::invalid_argument("--dflash-speculate: the MTP route has no verify window (--mtp-window-rows)");
+    if (decode_cli::mtp_sampling(o.mtp))
+        throw std::invalid_argument("--dflash-speculate: greedy decoding only (sampled cycles keep the MTP drafts)");
+    if (!o.mtp.copy_wide_rows.empty())
+        throw std::invalid_argument("--dflash-speculate: drop --mtp-copy-wide-rows (wide rows carry no drafter taps)");
+    if (!o.mtp.cohort.empty())
+        throw std::invalid_argument("--dflash-speculate: --mtp-cohort lanes own their target producers; serve the "
+                                    "cohort over HTTP (slot 0 carries the drafter)");
+    if (!o.http_serve && o.generate_tokens == 0U) throw std::invalid_argument("--dflash: requires --generate N");
+}
+
+namespace detail {
+
+[[nodiscard]] inline const std::uint8_t* q8_table(const ModelManifest& manifest, const ModelRuntimeBinding& residency,
+                                                  const ModelContract& model, std::string_view name) {
+    for (std::size_t i = 0U; i < manifest.tensors.size(); ++i) {
+        const auto& tensor = manifest.tensors[i];
+        if (tensor.name != name) continue;
+        const auto* bound = find_runtime_tensor_binding(residency, static_cast<std::uint32_t>(i));
+        const auto bytes = model.vocab_size * (model.hidden_size / 32U * 34U);
+        if (tensor.ggml_type != 8U || model.hidden_size % 32U != 0U ||
+            tensor.source_q8_layout != q8_decode::Layout::native || !bound || bound->address == 0U ||
+            bound->bytes < bytes || bound->storage == RuntimeTensorStorage::remote)
+            throw std::invalid_argument("--dflash: " + std::string(name) + " is not a resident native Q8_0 "
+                                        "[vocab][hidden] matrix in this pack");
+        return reinterpret_cast<const std::uint8_t*>(bound->address);
+    }
+    throw std::invalid_argument("--dflash: the pack has no " + std::string(name));
+}
+
+// The optional rot-lut images, admitted against the drafter's own config and checkpoint digest.
+[[nodiscard]] inline std::unique_ptr<dflash_rot_lut::Projector> projector(const decode_cli::Options& o) {
+    if (o.dflash_rot_lut_pack.empty()) return {};
+    const std::filesystem::path directory(o.dflash_directory);
+    return std::make_unique<dflash_rot_lut::Projector>(o.dflash_rot_lut_pack, directory / "model.safetensors",
+                                                       spec::dflash::open_asset(directory).config);
+}
+
+[[nodiscard]] inline spec::dflash::PostMixDrafterBinding binding(const decode_cli::Options& o, const ModelContract& model,
+    const ModelManifest& manifest, const ModelRuntimeBinding& residency, spec::dflash::PackedProjector* held) {
+    constexpr auto limit = std::numeric_limits<std::uint32_t>::max();
+    if (model.hidden_size > limit || model.hc_count > limit || model.hidden_layers > limit ||
+        model.vocab_size > limit || o.context_tokens > limit)
+        throw std::invalid_argument("--dflash: the model exceeds the drafter's ranges");
+    spec::dflash::PostMixDrafterBinding b;
+    b.directory = o.dflash_directory;
+    b.projector = held;
+    b.tier = o.product_profile.profile;
+    b.hidden = static_cast<std::uint32_t>(model.hidden_size);
+    b.streams = static_cast<std::uint32_t>(model.hc_count);
+    b.target_layers = static_cast<std::uint32_t>(model.hidden_layers);
+    b.vocab = static_cast<std::uint32_t>(model.vocab_size);
+    b.max_positions = static_cast<std::uint32_t>(o.context_tokens);
+    b.embed_q8 = q8_table(manifest, residency, model, "token_embd.weight");
+    b.embed_rows = b.vocab;
+    b.head_q8 = q8_table(manifest, residency, model, "output.weight");
+    // Shortlist head policy of the model file ([drafter.policy.block_shortlist]); other models leave it unset.
+    if (model.name == model_data::qwen4_35b_a3b::name) {
+        namespace policy = model_data::qwen4_35b_a3b::drafter::policy::block_shortlist;
+        b.shortlist.vocab = b.vocab;
+        b.shortlist.static_rows = static_cast<std::uint32_t>(policy::static_rows);
+        b.shortlist.dynamic_rows = static_cast<std::uint32_t>(policy::dynamic_rows);
+        b.shortlist.control[0] = {static_cast<std::uint32_t>(policy::control_begin),
+                                  static_cast<std::uint32_t>(policy::control_end)};
+        b.shortlist.control_ranges = 1U;
+        b.pressure = {static_cast<unsigned>(policy::miss_window), static_cast<unsigned>(policy::miss_trigger)};
+    }
+    return b;
+}
+
+[[nodiscard]] inline std::string tap_layers(const spec::dflash::Config& c) {
+    std::string layers;
+    for (const auto layer : c.target_layers) layers += (layers.empty() ? "" : ",") + std::to_string(layer);
+    return layers;
+}
+
+}  // namespace detail
+
+// The tap after each tapped layer's MLP injection; every other step passes through untouched (acceptance arm).
 class TapStage final : public EagerExecutionDispatcher {
 public:
     TapStage(EagerExecutionDispatcher& next, spec::dflash::PostMixDrafter& drafter, std::uint64_t row_elements)
@@ -81,19 +208,18 @@ private:
     std::uint64_t row_elements_;
 };
 
+// The acceptance arm on the serial route.
 class Binding {
 public:
     Binding(const decode_cli::Options& o, const ModelContract& model, const ModelManifest& manifest,
             const ModelRuntimeBinding& residency, EagerExecutionDispatcher& next)
-        : prompt_rows_(o.tokens.size()), projector_(projector(o)),
-          drafter_(binding(o, model, manifest, residency, projector_.get())),
+        : prompt_rows_(o.tokens.size()), projector_(detail::projector(o)),
+          drafter_(detail::binding(o, model, manifest, residency, projector_.get())),
           stage_(next, drafter_, model.hidden_size * model.hc_count) {
         const auto& c = drafter_.config();
-        std::string layers;
-        for (const auto layer : c.target_layers) layers += (layers.empty() ? "" : ",") + std::to_string(layer);
         std::cerr << "strix-dflash-binding/v1 arm=acceptance layers=" << c.layers << " block=" << c.block
-                  << " causal=" << (c.causal_block ? 1 : 0) << " taps=" << layers << " tap_point=post_mix_stream0"
-                  << " embedding=q8_0-in-place head=q8_0-in-place projections="
+                  << " causal=" << (c.causal_block ? 1 : 0) << " taps=" << detail::tap_layers(c)
+                  << " tap_point=post_mix_stream0 embedding=q8_0-in-place head=q8_0-in-place projections="
                   << (projector_ ? projector_->identity() : std::string_view("bf16")) << '\n';
     }
     ~Binding() {
@@ -111,67 +237,122 @@ public:
     void committed(std::uint64_t position) { drafter_.commit(position); }
 
 private:
-    [[nodiscard]] static const std::uint8_t* q8_table(const ModelManifest& manifest, const ModelRuntimeBinding& residency,
-                                                      const ModelContract& model, std::string_view name) {
-        for (std::size_t i = 0U; i < manifest.tensors.size(); ++i) {
-            const auto& tensor = manifest.tensors[i];
-            if (tensor.name != name) continue;
-            const auto* bound = find_runtime_tensor_binding(residency, static_cast<std::uint32_t>(i));
-            const auto bytes = model.vocab_size * (model.hidden_size / 32U * 34U);
-            if (tensor.ggml_type != 8U || model.hidden_size % 32U != 0U ||
-                tensor.source_q8_layout != q8_decode::Layout::native || !bound || bound->address == 0U ||
-                bound->bytes < bytes || bound->storage == RuntimeTensorStorage::remote)
-                throw std::invalid_argument("--dflash: " + std::string(name) + " is not a resident native Q8_0 "
-                                            "[vocab][hidden] matrix in this pack");
-            return reinterpret_cast<const std::uint8_t*>(bound->address);
-        }
-        throw std::invalid_argument("--dflash: the pack has no " + std::string(name));
-    }
-
-    // The optional rot-lut images, admitted against the drafter's own config and checkpoint digest.
-    [[nodiscard]] static std::unique_ptr<dflash_rot_lut::Projector> projector(const decode_cli::Options& o) {
-        if (o.dflash_rot_lut_pack.empty()) return {};
-        const std::filesystem::path directory(o.dflash_directory);
-        return std::make_unique<dflash_rot_lut::Projector>(o.dflash_rot_lut_pack, directory / "model.safetensors",
-                                                           spec::dflash::open_asset(directory).config);
-    }
-
-    [[nodiscard]] static spec::dflash::PostMixDrafterBinding binding(const decode_cli::Options& o, const ModelContract& model,
-        const ModelManifest& manifest, const ModelRuntimeBinding& residency, spec::dflash::PackedProjector* held) {
-        constexpr auto limit = std::numeric_limits<std::uint32_t>::max();
-        if (model.hidden_size > limit || model.hc_count > limit || model.hidden_layers > limit ||
-            model.vocab_size > limit || o.context_tokens > limit)
-            throw std::invalid_argument("--dflash: the model exceeds the drafter's ranges");
-        spec::dflash::PostMixDrafterBinding b;
-        b.directory = o.dflash_directory;
-        b.projector = held;
-        b.tier = o.product_profile.profile;
-        b.hidden = static_cast<std::uint32_t>(model.hidden_size);
-        b.streams = static_cast<std::uint32_t>(model.hc_count);
-        b.target_layers = static_cast<std::uint32_t>(model.hidden_layers);
-        b.vocab = static_cast<std::uint32_t>(model.vocab_size);
-        b.max_positions = static_cast<std::uint32_t>(o.context_tokens);
-        b.embed_q8 = q8_table(manifest, residency, model, "token_embd.weight");
-        b.embed_rows = b.vocab;
-        b.head_q8 = q8_table(manifest, residency, model, "output.weight");
-        // Shortlist head policy of the model file ([drafter.policy.block_shortlist]); other models leave it unset.
-        if (model.name == model_data::qwen4_35b_a3b::name) {
-            namespace policy = model_data::qwen4_35b_a3b::drafter::policy::block_shortlist;
-            b.shortlist.vocab = b.vocab;
-            b.shortlist.static_rows = static_cast<std::uint32_t>(policy::static_rows);
-            b.shortlist.dynamic_rows = static_cast<std::uint32_t>(policy::dynamic_rows);
-            b.shortlist.control[0] = {static_cast<std::uint32_t>(policy::control_begin),
-                                      static_cast<std::uint32_t>(policy::control_end)};
-            b.shortlist.control_ranges = 1U;
-            b.pressure = {static_cast<unsigned>(policy::miss_window), static_cast<unsigned>(policy::miss_trigger)};
-        }
-        return b;
-    }
-
     std::size_t prompt_rows_;
     std::unique_ptr<dflash_rot_lut::Projector> projector_;  // outlives the drafter that reads it
     spec::dflash::PostMixDrafter drafter_;
     TapStage stage_;
+};
+
+// The speculation arm on the MTP route: the proposer of the request's greedy cycles and the taps of every target row
+// of the request's state (bind() hands them to the MTP bridge's parents). A row context that does not have the
+// tapped form is never thrown into the target's execution: the arm stops taking taps, the plane then misses a
+// committed position and closes, and the cycles run the route's own drafts.
+class Speculation {
+public:
+    using RowContext = std::function<ExecutionDispatchContext(std::uint32_t)>;
+
+    Speculation(const decode_cli::Options& o, const ModelContract& model, const ModelManifest& manifest,
+                const ModelRuntimeBinding& residency, const CompiledSerialExecution& compiled)
+        : projector_(detail::projector(o)), drafter_(detail::binding(o, model, manifest, residency, projector_.get())),
+          proposer_(drafter_.block_proposer()), row_elements_(model.hidden_size * model.hc_count),
+          capacity_(o.context_tokens) {
+        const auto& steps = compiled.execution.steps;
+        for (std::size_t i = 0U; i < steps.size(); ++i)
+            if (steps[i].op == SerialOp::mlp_inject && steps[i].layer && drafter_.taps(*steps[i].layer))
+                tap_steps_.push_back(i);
+        const auto& c = drafter_.config();
+        if (tap_steps_.size() != c.target_layers.size())
+            throw std::invalid_argument("--dflash: a capture layer has no MLP injection step in the serial plan");
+        std::cerr << "strix-dflash-binding/v1 arm=speculation layers=" << c.layers << " block=" << c.block
+                  << " max_candidates=" << c.block - 1U << " causal=" << (c.causal_block ? 1 : 0)
+                  << " taps=" << detail::tap_layers(c)
+                  << " tap_point=post_mix_stream0 tap_rows=serial,window,prompt-block"
+                  << " verify=mtp-window embedding=q8_0-in-place head=q8_0-in-place projections="
+                  << (projector_ ? projector_->identity() : std::string_view("bf16")) << '\n';
+    }
+    ~Speculation() {
+        try {
+            std::cerr << "strix-dflash-speculation/v1 " << drafter_.block_stats().json();
+            if (!broken_.empty()) std::cerr << " taps_stopped=\"" << broken_ << '"';
+            std::cerr << '\n';
+        } catch (...) {
+        }
+    }
+    Speculation(const Speculation&) = delete;
+    Speculation& operator=(const Speculation&) = delete;
+
+    // The MTP bridge's parents of this request's state (decode_cli::MtpDecodeTargetParents): the proposer, the
+    // serial-row observer, the verify-window installer and the tiled prompt's block-row taps.
+    template <class Parents>
+    void bind(Parents& parents) {
+        parents.block_draft.proposer = proposer_;
+        parents.block_draft.serial = [this](const ExecutionDispatchContext& c) { tap(c); };
+        parents.block_draft.windows = [this](HipMtpWindowVerifier& verifier) { observe(verifier); };
+        parents.tiled.tap_steps = [this](std::size_t step) {
+            return std::binary_search(tap_steps_.begin(), tap_steps_.end(), step);
+        };
+        parents.tiled.tap_rows = [this](std::size_t, const RowContext& row, std::uint32_t rows) { tap_rows(row, rows); };
+    }
+
+    // Every owner of a verify-window verifier: each row of a tapped step (a cohort member's rows end where its
+    // session's rows do).
+    void observe(HipMtpWindowVerifier& verifier) {
+        for (const auto& owner : verifier.window_owners()) {
+            const auto rows = owner->logical_rows();
+            owner->set_window_step_observer([this, rows](std::size_t, const RowContext& row) { tap_rows(row, rows); });
+        }
+    }
+
+    [[nodiscard]] const spec::dflash::PostMixDrafter& drafter() const noexcept { return drafter_; }
+
+private:
+    [[nodiscard]] bool tapped(const ExecutionDispatchContext& c) const noexcept {
+        return c.op == SerialOp::mlp_inject && c.layer && drafter_.taps(*c.layer);
+    }
+    void stop(const char* reason) noexcept {
+        if (broken_.empty()) broken_ = reason;
+    }
+    // One computed row of a tapped step.
+    void tap(const ExecutionDispatchContext& c) noexcept {
+        if (!broken_.empty() || !tapped(c)) return;
+        if (c.position >= capacity_) return;  // past the context: never committed
+        if (c.logical_rows != 1U || c.writes.size() != 1U ||
+            c.writes.front().buffer.buffer_class != ExecutionBufferClass::expanded_hidden)
+            return stop("a tapped MLP injection does not write one expanded hidden row");
+        try {
+            const auto row = resolve_dispatch_write(c, 0);
+            const auto element = row.bytes / row_elements_;
+            if (row.bytes % row_elements_ != 0U || (element != 2U && element != 4U))
+                return stop("a post-mix row is neither BF16 nor FP32");
+            drafter_.capture(*c.layer, reinterpret_cast<const void*>(row.address), static_cast<unsigned>(element),
+                             c.position, hip_execution_stream());
+        } catch (const std::exception&) {
+            stop("a tap copy failed");
+        }
+    }
+    void tap_rows(const RowContext& row, std::uint32_t rows) noexcept {
+        if (!broken_.empty()) return;
+        for (std::uint32_t r = 0U; r < rows; ++r) {
+            ExecutionDispatchContext c;
+            try {
+                c = row(r);
+            } catch (const std::invalid_argument&) {
+                return;  // past the rows of this session (a cohort member)
+            } catch (const std::exception&) {
+                return stop("a window row context is unreadable");
+            }
+            if (!tapped(c)) return;  // one step per call: an untapped step has no tapped row
+            tap(c);
+        }
+    }
+
+    std::unique_ptr<dflash_rot_lut::Projector> projector_;  // outlives the drafter that reads it
+    spec::dflash::PostMixDrafter drafter_;
+    std::shared_ptr<spec::BlockProposer> proposer_;
+    std::uint64_t row_elements_;
+    std::uint64_t capacity_;
+    std::vector<std::size_t> tap_steps_;  // ascending serial step indices of the tapped injections
+    std::string broken_;
 };
 
 }  // namespace strix::qwen_dflash

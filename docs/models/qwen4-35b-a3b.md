@@ -72,29 +72,73 @@ Evidence for these combinations is **pending integrated run**. Use the
 [optimization catalog](../optimizations.md#qwen4-weight-packs) for runtime controls and the
 [gate methodology](../methodology.md#tiers-and-gate-v2) for qualification.
 
-## Block drafter acceptance arm
+## Block drafter
 
 `--dflash DIR` on `strix-hip-decode-token` loads the block-diffusion drafter declared in
-`[drafter.policy]` of the model file (`config.json` and `model.safetensors` in `DIR`) and
-measures how many of its proposed tokens the target then commits. The engine never fetches
-the drafter.
+`[drafter.policy]` of the model file (`config.json` and `model.safetensors` in `DIR`). The
+engine never fetches the drafter. It has two arms.
+
+| Arm | Selected by | Route | Effect |
+|---|---|---|---|
+| speculation | `--dflash-speculate`, or `--dflash` under `--profile fast` / `turbo` (and no `--profile`) on the MTP route | MTP verify window, CLI and HTTP | each target pass commits `1 + accepted` tokens |
+| acceptance | `--dflash-score-only`, or `--dflash` under `--profile exact` / `quality` | serial (`--no-mtp`), CLI only | proposals scored, never verified |
 
 ```sh
-strix-hip-decode-token MODEL.gguf $(cat prompt.ids) --generate 256 --no-mtp --dflash DIR
+# speculation (MTP route, drafter bundle beside the model)
+strix-hip-decode-token MODEL.gguf $(cat prompt.ids) --generate 256 --dflash DIR
+# acceptance arm, for an A/B of the same proposals without a verify window
+strix-hip-decode-token MODEL.gguf $(cat prompt.ids) --generate 256 --no-mtp --dflash DIR --dflash-score-only
 ```
 
-Status: implemented, compiled, not yet run on a device. No acceptance or speed number is
-published for it.
+Status: implemented, compiled and host-tested; not yet run on a device. No acceptance or speed
+number is published for either arm.
 
-- The arm does not change generated tokens. No target row reads a draft; the proposal is
-  compared with the ids the target commits by itself. A verify window that spends the
-  proposal is not bound.
+Both arms keep the generated tokens. Every emitted id is the target's own greedy selection, so
+the ids equal those of the same command without `--dflash`.
+
+### Speculation arm
+
+- Before each greedy cycle the drafter proposes up to `block - 1` (7) ids after the pending id
+  (`HipMtpGreedyRuntime::set_block_proposer`, `strix/spec/verify/block_proposer.hpp`). The
+  route's own verify window evaluates `[pending, proposal...]` in one target pass. That window
+  uses the same 2/4/8-row owners, deferred GDN rows, prefix acceptance and checkpoint restore as
+  MTP drafts. The cycle commits the accepted prefix plus the target's next id. A proposal
+  replaces the cycle's MTP chain and context sources; the MTP predictor still reconciles from
+  the committed rows. A cycle the drafter cannot serve runs the MTP drafts: a plane short of
+  the anchor, a sampled request, a JSON-constrained request or a drafter failure.
+- Taps reach the committed plane from every target row the request computes: serial rows of
+  the target producer (`HipMtpTargetHidden::set_step_observer`), every verify-window row (the
+  window owners' step observers) and every tiled prompt block row. The plane holds rows ahead
+  of the frontier. At each cycle it commits by the target's frontier and drops the rejected
+  rows (`spec::dflash::PostMixTapLedger`). The next proposal therefore reads the taps of the
+  accepted tail.
+- The window is sized from the proposals' learned per-row acceptance (external rows of the
+  window controller).
+- HTTP: slot 0 (the server's own request state) carries the drafter. The other slots and their
+  cohort windows keep the MTP drafts, and a request served from the prefix cache starts without
+  prompt taps, so its cycles keep the MTP drafts.
+- Refused by name: `--no-mtp` (use `--dflash-score-only`), sampling, `--mtp-copy-wide-rows`,
+  `--mtp-cohort`. The default wide copy cycle is withdrawn under this arm because its rows
+  carry no drafter taps.
+- Record at exit: `strix-dflash-speculation/v1`. It reports rounds, proposed, verified,
+  accepted and emitted ids, restarts, declined and foreign cycles, the accepted-length
+  histogram, tokens per round, and the reason proposals stopped, if any.
+
+### Acceptance arm
+
+- No target row reads a draft; the proposal is compared with the ids the target commits by
+  itself.
 - It is a single-request, eager, serial route: pass `--no-mtp`. HTTP serving and replayed
   graphs are refused by name.
+- Every prompt position needs its taps, so a prompt that does not run through the serial token
+  route closes the tap plane with a reason and no draft is produced.
+- Record at exit: `strix-dflash-shadow/v1`. It reports rounds, the accepted-length histogram,
+  tokens per round, draft wall time per round, and the reason the plane closed, if any.
+
+### Common to both arms
+
 - Taps are stream 0 of the post-mix residual of the drafter's capture layers, taken after
-  each tapped layer's MLP injection. Every prompt position needs its taps, so a prompt
-  that does not run through the serial token route closes the tap plane with a reason and
-  no draft is produced.
+  each tapped layer's MLP injection.
 - The drafter reads the pack's Q8_0 `token_embd.weight` and `output.weight` in place. A
   pack that stores either table in another format is refused.
 - `STRIX_DFLASH_SHORTLIST_HEAD` (off by default) uses the draft values of
@@ -103,9 +147,9 @@ published for it.
   coded from `DIR/model.safetensors` (admitted by checkpoint digest; a layer is replaced
   whole). Calls of up to 16 rows use the integer evaluation, wider calls the FP16 tile
   step; these are two numerical identities of the drafter, not of the target.
+- Record at start: `strix-dflash-binding/v1` (arm, layers, block, taps, table and projection
+  forms).
 
-Records on the error stream: `strix-dflash-binding/v1` (layers, block, taps, table and
-projection forms) at start and `strix-dflash-shadow/v1` (rounds, accepted-length histogram,
-tokens per round, draft wall time per round, the reason the plane closed, if any) at exit.
-Home: `src/spec/dflash` (drafter, tap target, round bookkeeping); `apps/qwen_dflash_binding.hpp`
-holds only the tapped serial step and the two tensor names.
+Home: `src/spec/dflash` (drafter, tap target, tap ledger, proposal controller),
+`src/spec/mtp` (block proposer hook, serial step observer); `apps/qwen_dflash_binding.hpp`
+holds only the tapped step, the two tensor names and the arm selection.

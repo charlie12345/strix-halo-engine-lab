@@ -27,6 +27,7 @@
 #include "strix/batch_service_handoff.hpp"
 #include "strix/batch_nested_prefill.hpp"
 #include "mtp_prompt_phase.hpp"
+#include "strix/spec/verify/block_proposer.hpp"
 #include "strix/execution_telemetry.hpp"
 #include "strix/known_prefill_limits.hpp"
 #include "strix/levers.hpp"
@@ -400,10 +401,24 @@ struct MtpDecodeTargetParents final {
         std::shared_ptr<HipKnownPrefixWindow> group_owner;
         // STRIX_PROMPT_WINDOW=1: the request's window verifier, which runs the serial suffix as known-row windows.
         HipMtpWindowVerifier* window = nullptr;
+        // Optional further taps of the block rows (a block drafter's post-mix taps, block_draft below): the serial
+        // step indices it reads (the block observer also runs on them) and the reader of a block's rows at such a
+        // step. Unset: the block observer reads the MTP tap step only.
+        std::function<bool(std::size_t)> tap_steps;
+        std::function<void(std::size_t,const std::function<ExecutionDispatchContext(std::uint32_t)>&,std::uint32_t)> tap_rows;
         // Pair MTP handoff: the link the pair startup boundary admitted (owned by the caller; the handoff takes it for
         // its final bilateral vote and the pipe). Null or empty: the boundary agreed a solo route.
         std::unique_ptr<qwen_pp::PairTransport>* pair_link = nullptr;
     } tiled;
+    // A block drafter bound as the external proposal source of this state's greedy cycles
+    // (HipMtpGreedyRuntime::set_block_proposer; apps/qwen_dflash_binding.hpp, --dflash): the proposer and the taps
+    // of every target row of this state (serial rows of the target producer, the verify windows' rows; the tiled
+    // prompt's block rows through tiled.tap_rows). Unset: no proposer and no tap. Greedy unconstrained cycles only.
+    struct BlockDraft {
+        std::shared_ptr<spec::BlockProposer> proposer;
+        HipMtpTargetStepObserver serial;
+        std::function<void(HipMtpWindowVerifier&)> windows;
+    } block_draft;
     // Set: serve requests after the calibration replay instead of the command-line request.
     MtpDecodeServe serve;
     // Set: batched decoding after the calibration replay. This request's state is slot 0; batch_slots are
@@ -870,6 +885,7 @@ public:
     // The step observer of a block: copies every row's wide hidden state (the MTP target tap) out of the arena.
     [[nodiscard]] HipKnownPrefixWindow::PrefillStepObserver block_observer(std::uint32_t rows) {
         return [this,rows](std::size_t step,const std::function<ExecutionDispatchContext(std::uint32_t)>& row) {
+            if(tiled_.tap_rows && tiled_.tap_steps && tiled_.tap_steps(step)) tiled_.tap_rows(step,row,rows);
             if(step!=tap_) return;
             const auto stream=hip_execution_stream();
             const struct TapTimer {double& total;std::chrono::steady_clock::time_point t0=std::chrono::steady_clock::now();
@@ -1296,7 +1312,8 @@ private:
         auto& owner=*block.owner;
         before_writer(owner.producer_stream());
         // The tap observer reads the tap step only (STRIX_QPF2K_HC prefill folds stay on for the other steps).
-        owner.set_prefill_step_observer(block_observer(block.rows),[tap=tap_](std::size_t step){return step==tap;});
+        owner.set_prefill_step_observer(block_observer(block.rows),[tap=tap_,extra=tiled_.tap_steps](std::size_t step){
+            return step==tap || (extra && extra(step));});
         const auto t0=std::chrono::steady_clock::now();
         try {
             std::vector<float> logits;
@@ -3241,6 +3258,9 @@ private:
             s.greedy = std::make_unique<HipMtpGreedyRuntime>(s.runtime, qualified_, activated_, s.target, *s.session,
                 s.parents->resources, *s.dispatcher, s.parents);
             if (s.window) s.greedy->use_window_verifier(s.window);
+            // Slot 0 carries the state the block drafter taps (parents.block_draft); the other slots draft by themselves.
+            if (s.window && !s.request.constraint && s.parents->block_draft.proposer)
+                s.greedy->set_block_proposer(s.parents->block_draft.proposer);
             if (m.draft_chain) {
                 s.greedy->set_draft_min_probability(mtp_draft_min_probability(m));
                 if (!s.request.constraint) s.greedy->set_draft_confidence_depth(m.confidence_depth);
@@ -3696,6 +3716,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
     if(deferred_status)d1={r.session_state_layout,&generations};
     auto target=HipMtpTargetHidden::create(model,compiled,actual.memory,actual.model,actual.allocator,
         retained_rows,m.target_capture_bytes,d1);
+    if(parents->block_draft.serial) target->set_step_observer(parents->block_draft.serial);
     if(serial_split)target->set_prompt_execution(*parents->prompt.compiled);
     // Sampled decoding: the final prompt row and every generated row select by the sampler;
     // earlier prompt rows keep first-max selection (their predictions are never emitted).
@@ -3710,6 +3731,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
     if(m.window_rows && !dump && (!options.session_mtp_fixed || options.http_serve)) {
         if(!make_window)throw std::invalid_argument("MTP requested target window has no actual prepared native factory");
         window=make_window(target);
+        if(window && parents->block_draft.windows) parents->block_draft.windows(*window);
         if(!window || window->target_owner()!=target || window->logical_rows()!=m.window_rows)
             throw std::invalid_argument("MTP target window factory returned incompatible actual owner");
     }
@@ -4079,6 +4101,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         if(q.constraint && !route.mtp && window && window->pending_window())window->flush_pending_window();
                         if(q.constraint)q.constraint->set_execution(route.mtp?"mtp-host":"serial-host",route.fallback?route.fallback:"");
                         if((!q.constraint || route.mtp) && window)greedy.use_window_verifier(window);
+                        if(!q.constraint && window && parents->block_draft.proposer) greedy.set_block_proposer(parents->block_draft.proposer);
                         if(m.draft_chain)greedy.set_draft_min_probability(mtp_draft_min_probability(m));
                         if(!q.constraint)greedy.set_draft_confidence_depth(m.confidence_depth);
                         // n-gram extension per request (D-055): the request's "ngram_draft" (true = on where admissible,
@@ -4790,6 +4813,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             },parents->retire_prompt,allocate_window);
         HipMtpGreedyRuntime greedy(runtime,qualified,activated,target,session,r,dispatcher,parents);
         if(window && !qualify)greedy.use_window_verifier(window);
+        if(window && !qualify && parents->block_draft.proposer) greedy.set_block_proposer(parents->block_draft.proposer);
         if(m.draft_chain)greedy.set_draft_min_probability(mtp_draft_min_probability(m));
         greedy.set_draft_confidence_depth(m.confidence_depth);
         greedy.set_depth_grouping(!sampler && m.decode_policy.group_by_depth);

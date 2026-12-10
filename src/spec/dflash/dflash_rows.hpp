@@ -381,7 +381,7 @@ struct TopMergeRows {
 };
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
-__global__ __launch_bounds__(TopMergeRows::threads) void top_merge_rows_kernel(TopMergeRows merge) {
+[[maybe_unused]] static __global__ __launch_bounds__(TopMergeRows::threads) void top_merge_rows_kernel(TopMergeRows merge) {
     __shared__ float level1[TopMergeRows::threads * kMaxTopK];
     __shared__ std::uint32_t level1_ids[TopMergeRows::threads * kMaxTopK];
     __shared__ float level2[TopMergeTail::local_lists * kMaxTopK];

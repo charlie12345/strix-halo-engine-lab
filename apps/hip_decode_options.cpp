@@ -377,6 +377,12 @@ Options parse_options(
             options.dflash_directory = argv[++index];
             continue;
         }
+        if (argument == "--dflash-speculate" || argument == "--dflash-score-only") {
+            if (options.dflash_speculate || options.dflash_score_only)
+                throw std::invalid_argument("duplicate or conflicting --dflash-speculate / --dflash-score-only");
+            (argument == "--dflash-speculate" ? options.dflash_speculate : options.dflash_score_only) = true;
+            continue;
+        }
         if (argument == "--dflash-rot-lut") {
             if (!options.dflash_rot_lut_pack.empty() || index + 1 >= argc || std::string_view(argv[index + 1]).empty())
                 throw std::invalid_argument("duplicate or missing --dflash-rot-lut value");

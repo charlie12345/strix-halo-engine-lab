@@ -5,12 +5,16 @@
 // head read the Q8_0 blocks in place, row_ops::Q8EmbedBlock / Q8HeadRows).
 //
 // The state object owns what the drafter reads and the target does not keep: the committed tap plane
-// (BF16 [position][taps * hidden], flat) and its failure word. A target writes it one position at a time:
-//   capture(layer, rows, element_bytes, position, stream)   stream 0 of the layer's post-mix row, for every tapped layer
-//   commit(position)                                         the position is committed; its taps are complete
-// A position that is committed without all of its taps, a gap in the positions or a value that does not store finite
-// closes the plane (closed() names the reason) and the drafter is not built over it: a draft is never produced from
-// taps that are not the committed ones.
+// (BF16 [position][taps * hidden], flat) and its failure word. A target writes it per computed row and commits it by
+// its frontier (the bookkeeping is spec::dflash::PostMixTapLedger, strix/spec/dflash/post_mix_ledger.hpp):
+//   capture(layer, rows, element_bytes, position, stream)   stream 0 of the layer's post-mix row, for every tapped layer;
+//                                                            rows ahead of the frontier (a verify window, a prompt
+//                                                            block) are stored and wait for their commit
+//   commit(position) / commit_through(end)                   the target committed the position / every position below
+//                                                            `end`; positions after `end` are dropped
+// A position that is committed without all of its taps or a value that does not store finite closes the plane until
+// the next sequence (closed() names the reason) and no draft is read from it: a draft is never produced from taps
+// that are not the committed ones.
 //
 // Model facts (hidden, streams, layer count, vocabulary, the two tables, the plane capacity, the shortlist policy)
 // come from the binding; nothing of one model is compiled in. HIP only.
@@ -18,6 +22,7 @@
 #include "spec/dflash/dflash_resident.hpp"
 #include "serve/resident_dense_rows.hpp"
 #include "strix/spec/dflash/packed_projector.hpp"
+#include "strix/spec/dflash/post_mix_ledger.hpp"
 #include "strix/spec/dflash/shortlist_head.hpp"
 
 #include <cstdint>
@@ -48,7 +53,8 @@ public:
     PostMixState(PostMixFacts facts, Stream stream)
         : facts_(std::move(facts)),
           contract_(TargetTapContract::post_mix_stream0(facts_.hidden, facts_.streams, facts_.tap_layers)),
-          stream_(stream), plane_(plane_elements(facts_, contract_)), failure_(1U) {
+          stream_(stream), plane_(plane_elements(facts_, contract_)), failure_(1U),
+          ledger_(contract_.tap_count(), facts_.max_positions) {
         if (facts_.tap_layers.size() > 32U) throw std::invalid_argument("post-mix taps: more than 32 tapped layers");
         device_ops::gpu::clear(failure_.data(), sizeof(unsigned), stream_);
     }
@@ -57,54 +63,45 @@ public:
     [[nodiscard]] const TargetTapContract& contract() const noexcept { return contract_; }
     [[nodiscard]] Stream stream() const noexcept { return stream_; }
     [[nodiscard]] bool taps(std::uint32_t layer) const noexcept { return contract_.tap_index(layer).has_value(); }
-    [[nodiscard]] std::uint64_t committed() const noexcept { return committed_; }
-    [[nodiscard]] const std::string& closed() const noexcept { return closed_; }
+    [[nodiscard]] std::uint64_t committed() const noexcept { return ledger_.committed(); }
+    [[nodiscard]] const std::string& closed() const noexcept { return ledger_.closed(); }
 
     // Stream 0 of one post-mix row of `layer` at `position`, enqueued on `producer` (the stream that wrote the row).
     // element_bytes: 2 = BF16 rows (bit copy), 4 = FP32 rows (RNE).
     void capture(std::uint32_t layer, const void* mixed, unsigned element_bytes, std::uint64_t position, Stream producer) {
-        if (!closed_.empty()) return;
         const auto index = contract_.tap_index(layer);
         if (!index) throw std::invalid_argument("post-mix taps: the layer is not tapped");
-        if (position < committed_) {  // a rewound target: the plane keeps the positions before it
-            committed_ = position;
-            pending_ = 0U;
-        }
-        if (position != committed_) return close("a position was computed without its predecessor's taps");
-        if (position >= facts_.max_positions) return close("the tap plane capacity is exhausted");
-        if (element_bytes == sizeof(std::uint16_t)) {
-            launch(tap_copy(layer, static_cast<const std::uint16_t*>(mixed), position), producer);
-        } else if (element_bytes == sizeof(float)) {
-            launch(tap_copy(layer, static_cast<const float*>(mixed), position), producer);
-        } else {
+        if (element_bytes != sizeof(std::uint16_t) && element_bytes != sizeof(float))
             throw std::invalid_argument("post-mix taps: rows are neither BF16 nor FP32");
-        }
-        pending_ |= 1U << *index;
+        const auto verdict = ledger_.capture(*index, position);
+        if (verdict == PostMixTapLedger::Capture::ignore) return;
+        // A new sequence: a failure of the previous one does not close this one. The clear precedes the copy on the
+        // producer stream.
+        if (verdict == PostMixTapLedger::Capture::restart) device_ops::gpu::clear(failure_.data(), sizeof(unsigned), producer);
+        if (element_bytes == sizeof(std::uint16_t))
+            launch(tap_copy(layer, static_cast<const std::uint16_t*>(mixed), position), producer);
+        else
+            launch(tap_copy(layer, static_cast<const float*>(mixed), position), producer);
     }
 
     // `position` is committed by the target: every tapped layer must have been captured for it.
-    void commit(std::uint64_t position) {
-        if (!closed_.empty()) return;
-        if (position != committed_) return close("a committed position has no taps");
-        const auto all = contract_.tap_count() == 32U ? ~0U : (1U << contract_.tap_count()) - 1U;
-        if (pending_ != all) return close("a committed position misses a tapped layer");
-        pending_ = 0U;
-        ++committed_;
-    }
+    void commit(std::uint64_t position) { (void)ledger_.commit(position); }
+    // Every position below `end` is committed; positions after it are dropped. False: the plane is closed.
+    bool commit_through(std::uint64_t end) { return ledger_.commit_through(end); }
 
     // Reads the failure word (a synchronizing read on the drafter's stream): a tap that did not store finite closes
     // the plane.
     [[nodiscard]] bool healthy() {
-        if (!closed_.empty()) return false;
+        if (!ledger_.closed().empty()) return false;
         unsigned failure = 0U;
         device_ops::gpu::copy(&failure, failure_.data(), sizeof(failure), device_ops::gpu::device_to_host, stream_);
         device_ops::gpu::synchronize(stream_);
-        if (failure != 0U) close("a tap value does not store finite");
-        return closed_.empty();
+        if (failure != 0U) ledger_.close("a tap value does not store finite");
+        return ledger_.closed().empty();
     }
 
     [[nodiscard]] std::span<const std::uint16_t> committed_taps() const {
-        return {plane_.data(), static_cast<std::size_t>(committed_) * contract_.tap_width()};
+        return {plane_.data(), static_cast<std::size_t>(ledger_.committed()) * contract_.tap_width()};
     }
 
     // The target's own tables, lent in place.
@@ -151,10 +148,6 @@ private:
     void launch(const target_tap::PostMixStream0Launch<Source>& copy, Stream producer) {
         device_ops::transform(copy.elements, copy.copy, producer, "post-mix target tap");
     }
-    void close(const char* reason) {
-        if (closed_.empty()) closed_ = reason;
-    }
-
     PostMixFacts facts_;
     TargetTapContract contract_;
     Stream stream_;
@@ -163,9 +156,7 @@ private:
     std::unique_ptr<device_ops::gpu::Buffer<std::uint16_t>> head_bf16_;
     row_ops::Q8Rows embed_{}, head_{};
     serve::DeviceSideStream side_;
-    std::uint64_t committed_ = 0U;
-    std::uint32_t pending_ = 0U;
-    std::string closed_;
+    PostMixTapLedger ledger_;
 };
 
 // The handle the resident drafter owns (the Target adapter concept of dflash_resident.hpp).

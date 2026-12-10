@@ -58,6 +58,7 @@
 #include "moe_core/route_validation.hpp"
 #include "strix/moe/exact_grouped_workspace.hpp"
 #include "strix/moe/exact_rows_plan.hpp"
+#include "strix/moe_rot_lut_rows_plan.hpp"
 #include "strix/moe/wave_rows.hpp"
 #include "strix/hip_qwen_moe_prepared.hpp"
 #include "strix/deferred_moe_status.hpp"
@@ -4806,8 +4807,7 @@ bool rot_lut_window_layer(std::span<const ExecutionDispatchContext> rows, const 
     const char* why = !config.deferred_moe_status || config.activation != HipActivationStorage::bf16 ?
             "phase=window the step is not a BF16 deferred-status step" :
         config.hidden_size % kExactOut || config.intermediate_size % kExactOut ? "phase=window geometry outside the exact union" :
-        known_window_cohort_active() ? (n < 4U || n > kCohortOperatorMaxRows ? "phase=cohort a union outside 4 .. 128 rows" : nullptr) :
-        n != 2U && n != 4U && n != 8U ? "phase=window a window outside R2 / R4 / R8" : nullptr;
+        moe_rot_lut_rows::row_count_refusal(n, known_window_cohort_active());  // any cohort union of 4 .. 128 rows
     if (why) {
         hip_rot_lut::record_site_decline("routed_experts", why);
         return false;
@@ -4916,6 +4916,12 @@ void a8_serial_rows_enqueue(std::span<const ExecutionDispatchContext> rows, cons
 // fused = false is the schedule before it (STRIX_ROT_LUT_ROWS_FUSED=0, same bits): gate and up in two launches, the
 // family's activation kernel, the down that walks the touched experts in every block of a row band, the family's
 // commit kernel.
+// Any row count the union admits runs these launches: an expert holding more than 32 pairs (a cohort above 32 rows)
+// is walked in further 32-pair passes inside the same kernels (strix/moe_rot_lut_rows_plan.hpp states the passes, the
+// grids and the scratch; the launches below are that plan).
+static_assert(moe_rot_lut_rows::kPass == kRotLutRowsPass && moe_rot_lut_rows::kThreads == kThreads &&
+              moe_rot_lut_rows::kDownOutputs == kRotLutRowsDownOutputs && moe_rot_lut_rows::kTile == weight::rot_lut::kTile &&
+              moe_rot_lut_rows::kCohortMaxRows == kCohortOperatorMaxRows);
 bool rot_lut_rows_fused() {
     static const bool fused = strix::envcfg::flag("STRIX_ROT_LUT_ROWS_FUSED", true);
     return fused;
@@ -4926,18 +4932,17 @@ void rot_lut_rows_enqueue(const RotLutRoutedBanks& banks, std::uint32_t H, std::
     const Addr<float>& slots, const Addr<float>& accumulation, const Addr<std::uint16_t>& output,
     const std::uint32_t* touched_list, const q51_known_rows::Summary* summary, const std::uint32_t* offsets,
     const std::uint32_t* pairs, const std::uint32_t* status, hipStream_t stream, bool fused) {
-    const std::size_t pair_count = static_cast<std::size_t>(active) * K;
+    const auto step = moe_rot_lut_rows::fused_step(H, I, E, K, active, count);
+    const auto grid = [](moe_rot_lut_rows::Grid g) { return dim3(g.x, g.y); };
     // The fused down keeps one FP32 row of H per pair (the plain step's down rows, for every row of the step).
-    const auto ws = hip_rot_lut::workspace(stream,
-        std::max(hip_rot_lut::a8_code_words(active, H), hip_rot_lut::a8_code_words(pair_count, I)),
-        std::max(hip_rot_lut::a8_scales(active, H), hip_rot_lut::a8_scales(pair_count, I)), fused ? pair_count * H : 0U);
+    const auto ws = hip_rot_lut::workspace(stream, step.code_words, step.scales, fused ? step.out_floats : 0U);
     auto* codes = reinterpret_cast<core::iu4r_a8::ActivationWords*>(ws.codes);
     const RotLutRowsInput staged{codes, ws.scales};
     const auto bank = [](const hip_rot_lut::BoundMatrix& m) { return RotLutRowsBank{m.view.tiles, m.view.row_scale, m.tables}; };
-    STRIX_HIP_LAUNCH_GGL(Wave32, rot_lut_rows_stage_hidden_kernel<Addr>, dim3(H / weight::rot_lut::kTile, active), dim3(32U), 0,
+    STRIX_HIP_LAUNCH_GGL(Wave32, rot_lut_rows_stage_hidden_kernel<Addr>, grid(step.stage_hidden), dim3(32U), 0,
         stream, hidden, H, codes, ws.scales);
     check_hip(hipGetLastError(), "rot-lut routed rows input stage");
-    const dim3 project_grid((I + 7U) / 8U, std::min(E, active * K));
+    const dim3 project_grid = grid(step.project);
     if (fused) {
 #define STRIX_ROT_LUT_ROWS_GLU(gate_bits, up_bits) \
     STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(rot_lut_rows_glu_kernel<gate_bits, up_bits, Addr>), project_grid, \
@@ -4966,13 +4971,12 @@ void rot_lut_rows_enqueue(const RotLutRoutedBanks& banks, std::uint32_t H, std::
             dim3(kThreads), 0, stream, slots, K, I, status);
         check_hip(hipGetLastError(), "rot-lut routed rows activation");
     }
-    STRIX_HIP_LAUNCH_GGL(Wave32, rot_lut_rows_stage_slots_kernel<Addr>, dim3(I / weight::rot_lut::kTile, active * K), dim3(32U), 0,
+    STRIX_HIP_LAUNCH_GGL(Wave32, rot_lut_rows_stage_slots_kernel<Addr>, grid(step.stage_slots), dim3(32U), 0,
         stream, exact_read_view(slots), K, I, codes, ws.scales, status);
     check_hip(hipGetLastError(), "rot-lut routed rows activation stage");
-    const dim3 commit_grid((H + kThreads - 1U) / kThreads, count);
+    const dim3 commit_grid = grid(step.commit);
     if (fused) {
-        constexpr std::uint32_t block_outputs = 8U * kRotLutRowsDownOutputs;
-        const dim3 down_grid((H + block_outputs - 1U) / block_outputs, std::min(E, active * K));
+        const dim3 down_grid = grid(step.down);
         if (banks.down->view.bits == 4U)
             STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(rot_lut_rows_down_by_expert_kernel<4U>), down_grid, dim3(kThreads), 0,
                 stream, bank(*banks.down), staged, I, H, touched_list, summary, offsets, pairs, ws.out, status);

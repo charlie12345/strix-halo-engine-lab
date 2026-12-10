@@ -1065,16 +1065,7 @@ bool launch_rot_lut_head_rows(const Input* const* hidden, float* const* logits, 
     if (hip_rot_lut::bound_count() == 0U) return false;
     const auto bound = hip_rot_lut::find_bound(weights, vocab, hidden_size);
     if (!bound) return false;
-    for (std::size_t first = 0; first < rows; first += hip_rot_lut::kMaxBoundRows) {
-        const auto n = static_cast<unsigned>(std::min<std::size_t>(hip_rot_lut::kMaxBoundRows, rows - first));
-        hip_rot_lut::RowPointers in{};
-        hip_rot_lut::OutPointers out{};
-        for (unsigned r = 0; r < n; ++r) {
-            in.row[r] = hidden[first + r];
-            out.row[r] = logits[first + r];
-        }
-        check_hip(hip_rot_lut::project_rows(*bound, in, sizeof(Input) == 2U, out, n, stream), "HIP rot-lut LM head rows");
-    }
+    check_hip(hip_rot_lut::project_rows_any(*bound, hidden, logits, rows, stream), "HIP rot-lut LM head rows");
     hip_rot_lut::head_launches.fetch_add(1U, std::memory_order_relaxed);
     return true;
 }

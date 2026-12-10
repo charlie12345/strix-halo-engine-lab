@@ -29,6 +29,13 @@ int main() {
         {4U, 4U, 2048U, 512U, 8U, 8U, 5U, true},    // every expert in every row: 5 pairs, one more than a lane group
         {4U, 4U, 2048U, 512U, 8U, 8U, 40U, true},   // 40 pairs per expert: two passes
         {4U, 4U, 2048U, 512U, 12U, 8U, 128U, true}, // two down bands
+        // Wide cohorts (more than 32 rows): experts walked in several 32-pair passes of the same kernels.
+        {4U, 4U, 2048U, 512U, 48U, 8U, 33U, true},  // one row over a pass
+        {4U, 4U, 2048U, 512U, 48U, 8U, 48U, true},
+        {4U, 6U, 2048U, 512U, 48U, 8U, 64U, true},
+        {4U, 4U, 2048U, 512U, 24U, 8U, 96U, true},  // 32 pairs per expert on average: full and ragged passes
+        {6U, 6U, 2048U, 512U, 256U, 8U, 128U, true},  // every expert of a wide bank, four pairs on average
+        {4U, 4U, 2048U, 512U, 16U, 16U, 128U, true},  // 128 pairs per expert: four full passes
         {6U, 6U, 2048U, 512U, 24U, 8U, 16U, true},
         {6U, 6U, 2048U, 512U, 24U, 8U, 8U, false},
         {4U, 6U, 2048U, 512U, 24U, 8U, 32U, true},

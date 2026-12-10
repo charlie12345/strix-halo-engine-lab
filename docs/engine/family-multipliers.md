@@ -36,7 +36,7 @@ the run computes on a route that cannot honor it is refused by name instead.
 | Inkling 2 Mini (`src/inkling2/inkling2_mini_multipliers.hpp`) | refused by name: the resident decoder has no reader of the shared 64-token pages | chain arms of the command line and of the lone served lane | verified; head, dense and expert classes declined |
 | Nemotron 3.5 Bolt E4B (`src/gemma4/engine/multipliers.hpp`) | refused by name: no decode attention launcher reads the shared pages | the DFlash draft session of the run, whichever arm holds it | refused by name: no binding |
 | Hy4 (`src/hy4/hy4_rot_lut.hpp`) | refused by name: the forward reads its contiguous KV | declined by record: no arm takes the shared gear or the lookup stream | verified; head, dense and expert classes declined; a split GGUF is refused |
-| ERNIE (`include/strix/ernie/rot_lut.hpp`) | refused by name: the forward reads its contiguous KV | declined by record: the `--draft` arms are the engine's own | verified; head, dense and expert classes declined |
+| ERNIE (`include/strix/ernie/rot_lut.hpp`) | refused by name: the forward reads its contiguous KV | declined by record: the `--draft` arms are the engine's own | verified; head class consumed on the rank that owns the whole head (device receipt and gate pending); dense and expert classes declined; the tensor-parallel pair declines every class |
 | DeepSeek-V4.1 (`src/deepseek41_pair_defaults.cpp`) | refused by name | declined by record | refused by name: its rot-lut matrices come from the [hybrid overlay](hybrid-rot-lut-overlay.md) |
 | GLM-5.3 (`src/glm/load/glm_rank_defaults.hpp`) | refused by name | declined by record | refused by name: hybrid overlay |
 | MiniMax-M3.1 (`src/minimax/engine/mm_defaults.cpp`) | refused by name | declined by record | refused by name: hybrid overlay |
@@ -87,12 +87,21 @@ a baseline run or a tier below the pack's first gate, a pack coded from another 
 the family's naming map does not declare, an expert entry of a tensor that is not a routed bank, and
 an entry whose checkpoint source differs from the bytes the pack was coded from.
 
-Each family declares the stage classes its forward executes from a pack (`stage_forms`). None does
-yet, so a bound pack is verified and every class it covers is recorded as a decline
-(`lever=STRIX_ROT_LUT_PACK:head|dense|moe`); nothing is uploaded and the forward is unchanged. The
-receipt line states the pack identity and, per class, the entry count and `consumed` or `declined`.
-A family turns a class on by binding the shared launcher through `hip_rot_lut_family.hpp` in that
-stage and passing its device receipt and quality gate; the pack then enters the run's identity.
+Each family declares the stage classes its forward executes from a pack (`stage_forms`). A class
+with no form is verified and recorded as a decline (`lever=STRIX_ROT_LUT_PACK:head|dense|moe`);
+nothing of it is uploaded and that stage is unchanged. The receipt line states the pack identity
+and, per class, the entry count and `consumed` or `declined`. A family turns a class on by binding
+the shared launcher through `hip_rot_lut_family.hpp` in that stage and passing its device receipt
+and quality gate; the pack then enters the run's identity.
+
+ERNIE declares the head class. With a pack that holds `lm_head.weight`, every head launch (decode,
+verify and the last prompt row) on one node and on rank 1 of the layer pair evaluates the integer
+form of the pack entry (`project_rows`) on the normalised rows, and greedy picks take the first
+maximum of those scores (the screened head reads the BF16 matrix and steps aside). Rank 0 of the
+layer pair uploads nothing. The drafter keeps its checkpoint head. Dense and routed entries of the
+same pack stay declined, and the tensor-parallel pair declines every class by name. The form
+compiles on the device target; its device execution receipt and gate v2 verdict are pending, so it
+is an explicit experiment: nothing runs unless `STRIX_ROT_LUT_PACK` is set.
 
 #### Sibling discovery
 

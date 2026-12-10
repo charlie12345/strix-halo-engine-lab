@@ -16,12 +16,14 @@
 #include "ernie/hip/device_weights.hpp"
 #include "ops/norm/rms_bf16_rows.hpp"
 #include "strix/hc/hc_ref.hpp"
+#include "strix/hip_rot_lut_family.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -126,11 +128,26 @@ public:
         if (screen) build_screen(max_rows);
     }
     [[nodiscard]] unsigned vocab() const { return vocab_; }
+    // The vocabulary projection from a bound rot-lut matrix (strix/hip_rot_lut_family.hpp; ernie/hip/rot_lut_device.hpp):
+    // rows() then evaluates the integer form of the pack entry on the same normalised rows, in place of the BF16
+    // lm_head sweep, and tokens() declines (the screen is a plane of the BF16 matrix). The logits carry the pack's
+    // numerical identity for every launch of this head. The view must stay resident while the head launches.
+    void bind_rot_lut(Weights& w, const ::strix::hip_rot_lut::MatrixView& view) {
+        if (view.rows != vocab_ || view.columns != kHidden)
+            throw std::invalid_argument("ERNIE head: the rot-lut matrix is not this head's vocabulary x hidden");
+        namespace rl = ::strix::hip_rot_lut;
+        rot_lut_scratch_.codes = static_cast<std::uint32_t*>(w.allocate(sizeof(std::uint32_t) * rl::a8_code_words(max_rows_, kHidden)));
+        rot_lut_scratch_.scales = static_cast<float*>(w.allocate(sizeof(float) * rl::a8_scales(max_rows_, kHidden)));
+        rot_lut_ = view;
+    }
+    [[nodiscard]] bool rot_lut_bound() const { return rot_lut_.rows != 0U; }
     // streams [rows][4][4096] -> logits [rows][vocab] after MultiMax (device, logits()).
     hipError_t rows(const float* streams, unsigned rows, hipStream_t s) const {
         if (rows == 0U || rows > max_rows_) return hipErrorInvalidValue;
         hipError_t e = prepare(streams, rows, s);
-        if (e == hipSuccess) e = linear<true>(lm_head_, row_, logits_, rows, s);
+        if (e == hipSuccess)
+            e = rot_lut_bound() ? ::strix::hip_rot_lut::family::project_rows(rot_lut_, row_, rows, rot_lut_scratch_, logits_, s)
+                                : linear<true>(lm_head_, row_, logits_, rows, s);
         if (e == hipSuccess) e = core::enqueue_logit_hinges(rows, vocab_, logits_, hinges_, false, s);
         return e;
     }
@@ -141,7 +158,7 @@ public:
     // (core/screened_head.hpp). Waits for the device. False (ids unset): no screen, too many rows, or a non-finite
     // status; the caller then runs rows() and first_argmax.
     bool tokens(const float* streams, unsigned rows, std::span<std::uint32_t> ids, hipStream_t s) const {
-        if (!screen_ || rows == 0U || rows > screen_->max_lanes() || ids.size() < rows) return false;
+        if (rot_lut_bound() || !screen_ || rows == 0U || rows > screen_->max_lanes() || ids.size() < rows) return false;
         check(prepare(streams, rows, s), "head mix");
         check(screen_->enqueue_lanes(row_, rows, kHidden, reply_device_, s), "screened head");
         check(hipStreamSynchronize(s), "screened head sync");
@@ -195,6 +212,8 @@ private:
     float* partial_ = nullptr;
     float* row_ = nullptr;
     float* logits_ = nullptr;
+    ::strix::hip_rot_lut::MatrixView rot_lut_{};                  // rows == 0: the BF16 lm_head
+    ::strix::hip_rot_lut::family::DecodeScratch rot_lut_scratch_{};
     std::unique_ptr<Screen> screen_;
     std::unique_ptr<HipGreedyRowsReply, HostFree> replies_;
     HipGreedyRowsReply* reply_device_ = nullptr;

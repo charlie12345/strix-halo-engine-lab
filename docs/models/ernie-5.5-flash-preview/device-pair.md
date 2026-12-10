@@ -4,8 +4,15 @@ ERNIE 5.5 Flash Preview runs on the two Strix Halo nodes as a layer pair: rank 0
 owns the embedding and layers [0,22), rank 1 owns layers [22,43) and the head
 (final hyper-connection, final RMS, MultiMax, BF16 vocabulary projection). The
 seam is four FP32 residual streams per row (65,536 B) over the shared pair link.
-The default tier is EXACT. The native rank and server use the same profile resolver.
-FAST and TURBO leave the decoded-tile candidate off unless it is explicitly enabled.
+The model preset is FAST. The native rank and server use the same profile resolver.
+FAST and TURBO carry the prefill tiles (`--decoded-tile`, `--prompt-e4m3-f16`, `--index-bf16`) as provisional
+cells of the profile table. A bit-changing cell runs only where a timing receipt of this engine covers
+the regime; none is registered yet, so every tier resolves the checkpoint-order rows and the effective
+configuration lists one decline per cell. `--allow-pending` (`STRIX_ERNIE_PROFILE_ALLOW_PENDING=1`) runs the
+three as one benchmark arm; an explicit `1` runs that tile alone. EXACT keeps the checkpoint-order rows and
+refuses an explicit `1`. Each tile has its own off switch (`0` as the option value, or `STRIX_DECODED_TILE=0`,
+`STRIX_ERNIE_PROMPT_E4M3_F16=0`, `STRIX_ERNIE_HIP_INDEX_BF16=0`). Their gate v2 verdict and timing receipts
+are pending.
 
 ## Pair session protocol
 
@@ -60,9 +67,12 @@ run every request one at a time.
 The model drafter uses slot 0 when it is the only live request. Set
 `STRIX_MTP=0` on both ranks for target-only decoding or pass `--no-mtp`.
 
-Use `--greedy-id-only 1` in the family arguments to try the native ID-only
-wire for greedy HTTP requests. Sampled requests still receive scores. The
-default is `0` pending the device A/B. `--draft-depth N` caps draft proposals
+Greedy HTTP requests use the native ID-only wire by default
+(`--greedy-id-only 1`): rank 1 picks the first maximum of the same score row and
+returns the token id instead of the score row. Sampled requests still receive
+scores. Pass `--greedy-id-only 0` in the family arguments, or set
+`STRIX_ERNIE_GREEDY_ID_ONLY=0`, to restore the score wire. The device A/B of
+the two wires is pending. `--draft-depth N` caps draft proposals
 to 0–7 tokens, with 0 disabling drafting. `--window-costs` supplies measured
 half-window costs to the shared pipeline selector. With no costs, the solver
 uses `--prefill-window`.
@@ -91,7 +101,34 @@ there, startup prints `ernie: prefix_cache off (world 2)` (a warning when `--pre
 enables bounded RAM snapshots for requests with a `session` ID, and the shared session CLI moves a snapshot to disk
 (`--session-prompt PROMPT.u32 --session-save DIR`, then `--session-load DIR --session-suffix SUFFIX.u32 --session-output
 OUT`). Reuse restarts at a 128-row compressor boundary and replays the tail; the DSpark taps of slot zero are not restored.
-Both options, and the exact-KV requirement (no `--decoded-tile`), apply to `--world 1` only.
+Both options, and the exact-KV requirement (no `--decoded-tile`), apply to `--world 1` only. While either is
+active, a prefill tile admitted as a provisional tier cell is declined on that node by name.
+An explicit `--decoded-tile 1` keeps its effect and reports reuse off.
+
+## Tensor-parallel pair over HTTP (`--pair-layout tensor`)
+
+`strix-serve --model ernie-5.5-flash-preview --asset MODEL_DIR -- --rank R --pair-layout tensor` serves the
+tensor-parallel pair: both ranks load their halves of all 43 layers and join their rows, and every HTTP request
+runs as the native tensor-parallel request of the rank binary (the shared cohort and the drafter on rank 0 over
+the speculative pair round, rank 1 following the same prompt and rounds). Pass the option on both ranks;
+`--tp` and `--layer-cut` are accepted spellings. The route serves one lane (`--slots 1`, selected when
+`--slots` is not given), keeps the whole head on both ranks, and serves greedy ids, final scores and sampled
+rows. `--pair-layout auto` takes it when the launch has one lane and only compatible options, and keeps the
+layer pair otherwise. `--pair-layout layer-cut` is the default: more than one lane, `--decoded-tile`, an
+expert pack, the integer prefill tiles and explicit prompt windows all belong to the layer pair, and an
+explicit tensor request with one of them is refused at startup. The effective configuration reports
+`pair_layout`.
+
+Wide prompt steps on this layout (the native rank and the server) run up to 1,024 rows per step: whole
+128-row attention pieces, then a tail of fewer than 128 rows as its own step. `STRIX_ERNIE_TP_PREFILL_ROWS`
+sets the bound (a multiple of 128 in 128..1024) and `128` restores one attention piece per step; the ranks
+compare the value after the link opens and refuse a pair that disagrees. At 1,024 rows the join buffers of a
+rank take 504 MiB of device memory (63 MiB at 128) and one join message is 42 MiB.
+`STRIX_ERNIE_TP_PREFILL_WIDE=0` keeps 16-row steps.
+
+The served tensor route, the 1,024-row bound and the decode tile default below are covered by host tests and
+compile on the device target. Their two-rank device identity (token ids against the layer pair, prefill
+witness `STRIX_ERNIE_TP_PREFILL_WITNESS=1` at 128 and 1,024 rows) and timing receipts are pending.
 
 ## Limits (labelled)
 
@@ -144,11 +181,13 @@ A served receipt (the same chats through `/v1/completions`) is pending.
 
 ## Packed HTTP decode qualification
 
-`strix-serve --model ernie-5.5-flash-preview --asset MODEL_DIR -- --rank R --ctx 8192 --slots 8 --pair-decode-batch on`
-enables packed decode on the pair. Both ranks use the same flag, context and slot count. Prefill uses
+`strix-serve --model ernie-5.5-flash-preview --asset MODEL_DIR -- --rank R --ctx 8192 --slots 8`
+runs packed decode on the pair: `--pair-decode-batch` is on by default for `--world 2` with two or more
+slots. Both ranks use the same flag, context and slot count and agree the plan in the cohort hello. Prefill uses
 the layer pipeline. A plain decode round packs one target row per live request, with each row using
 its own resident KV history. A lone request uses the same forward as the serial path. Use
-`--pair-decode-batch off` (the default) for the incumbent per-lane forward.
+`--pair-decode-batch off` on both ranks for the incumbent per-lane forward. The device identity and
+throughput receipts of the packed default are pending.
 With packed decode, `--pair-decode-shape` on rank 0 sets how a step's rows reach the ranks. `grouped`
 (the default) sends one packed round. `rotated` splits the rows into two cohorts balanced by context
 and issues both before reading either reply. Rank 0 then runs the second cohort's layers while rank 1

@@ -16,6 +16,7 @@
 #include <string_view>
 #include <memory>
 #include <optional>
+#include <ostream>
 #include <vector>
 
 #include "strix/ernie/draft.hpp"
@@ -125,13 +126,15 @@ struct Settings {
     std::uint32_t draft_depth = kVerifyRows - 1U;
     bool decoded_tile = false;
     bool prompt_e4m3_f16 = false;
+    bool index_bf16 = false;                 // BF16 tensor index scores on flash prefill launches (needs decoded_tile)
     bool expert_grouping = true;
-    bool greedy_id_only = false;
+    bool greedy_id_only = true;
     bool window_given = false;
     std::string expert_pack;
     PrefillIu4 prefill_iu4;                  // STRIX_MOE_EXPERT_GEMM=w4a4 (fast/turbo): routed layers on the grouped W4A4 prefill, by the a4 policy
     profile::Resolution product;
 
+    // index_bf16 changes rows only under decoded_tile (the flash attend), so it adds no case here.
     [[nodiscard]] bool approximate_prefill() const noexcept { return decoded_tile || prompt_e4m3_f16 || prefill_iu4.any(); }
     std::uint32_t window = kDefaultWindow;   // --prefill-window N: prompt window rows (the lead's choice, sent to rank 1)
     // --window-costs R:MS[,R:MS...]: measured half-window (one stage, one window) ms per window width on this deployment;
@@ -179,14 +182,39 @@ inline void resolve_profile(std::vector<std::string>& args, Settings& settings, 
         throw std::invalid_argument("--draft-depth must be 0.." + std::to_string(kVerifyRows - 1U));
     settings.decoded_tile = boolean("decoded_tile");
     settings.prompt_e4m3_f16 = boolean("prompt_e4m3_f16");
+    settings.index_bf16 = boolean("index_bf16");
     settings.expert_grouping = boolean("expert_grouping");
     if (settings.decoded_tile && settings.product.profile != profile::Name::fast && !settings.product.is_turbo())
         throw std::invalid_argument("decoded_tile requires --profile fast or turbo");
     if (settings.prompt_e4m3_f16 && settings.product.profile != profile::Name::fast && !settings.product.is_turbo())
         throw std::invalid_argument("prompt_e4m3_f16 requires --profile fast or turbo");
+    if (settings.index_bf16 && settings.product.profile != profile::Name::fast && !settings.product.is_turbo())
+        throw std::invalid_argument("index_bf16 requires --profile fast or turbo");
     settings.greedy_id_only = boolean("greedy_id_only");
     settings.product.weights.require_honoured();
     static_assert(kDefaultWindow == 2048U && kVerifyRows == 8U);  // ERNIE profile builtin values
+}
+
+// The FAST / TURBO prefill tiles a column selected ahead of qualification (profile::Status::provisional) run on the
+// routes that keep no incumbent-row contract. A route that needs the incumbent rows (exact KV retention on one node,
+// the tensor-parallel pair) declines them by name and runs the checkpoint-order arithmetic. An explicit setting
+// (option or environment) and an --allow-pending run are the operator's choice and are never declined here.
+// Returns whether any cell was declined; every decline is one strix-decline/v1 record of the resolution.
+inline bool decline_provisional_prefill(Settings& settings, std::string_view reason, std::ostream& log) {
+    if (settings.product.allow_pending) return false;
+    bool declined = false;
+    const auto drop = [&](std::string_view name, bool& flag) {
+        const auto* entry = settings.product.find(name);
+        if (!flag || entry == nullptr || entry->lever == nullptr || entry->status != profile::Status::provisional) return;
+        flag = false;
+        declined = true;
+        settings.product.decline({std::string(entry->lever->env), entry->value, std::string(entry->lever->builtin),
+                                  profile::DeclineOrigin::backend, {}, std::string(reason)}, log);
+    };
+    drop("decoded_tile", settings.decoded_tile);
+    drop("prompt_e4m3_f16", settings.prompt_e4m3_f16);
+    drop("index_bf16", settings.index_bf16);
+    return declined;
 }
 
 // Call after consuming pair options so inspection and execution validate the same expert storage.
@@ -287,7 +315,8 @@ using ::strix::pair::rank_layout_name;
 using ::strix::pair::resolve_rank_layout;
 
 // CLI ranks agree the explicit E4M3 and W4A4 arithmetic in the layout hello. The HTTP layer pair
-// uses the same word in agree_cohort. Legacy decoded_tile admission stays with the layout resolver.
+// uses the same word in agree_cohort. Legacy decoded_tile admission stays with the layout resolver; the hello carries
+// pair_arithmetic below, which adds the tiles and the rot-lut pack to this word.
 [[nodiscard]] inline std::uint64_t prompt_program(const Settings& settings) {
     std::string identity;
     if (settings.prompt_e4m3_f16) {
@@ -301,6 +330,22 @@ using ::strix::pair::resolve_rank_layout;
         identity += "+w4a4-r128-g32-v1:" + std::to_string(settings.prefill_iu4.gate_up) +
                     ":" + std::to_string(settings.prefill_iu4.down);
     return identity.empty() ? 0U : ::strix::pair::prompt_program_word(identity);
+}
+
+// The arithmetic word both ranks agree before either loads a prompt: the prompt program above, the resolved
+// decoded_tile and index_bf16 cells (index_bf16 only acts under decoded_tile) and the tag of a bound rot-lut pack
+// (rot_lut_family::Binding::summary.tag: identity '@' content digest; empty: no pack). A pair with none of the three
+// sends prompt_program unchanged, so the incumbent hello keeps its bytes. Ranks that resolved different cells, or bound
+// different packs (or only one of them bound a pack), are refused by agree_rank_layout / agree_cohort.
+[[nodiscard]] inline std::uint64_t pair_arithmetic(const Settings& settings, std::string_view rot_lut_tag = {}) {
+    const auto program = prompt_program(settings);
+    const bool index_bf16 = settings.decoded_tile && settings.index_bf16;
+    if (!settings.decoded_tile && !index_bf16 && rot_lut_tag.empty()) return program;
+    std::string identity = "ernie-pair-arithmetic-v1|program=" + std::to_string(program);
+    if (settings.decoded_tile) identity += "|decoded_tile";
+    if (index_bf16) identity += "|index_bf16";
+    if (!rot_lut_tag.empty()) identity += "|rot-lut=" + std::string(rot_lut_tag);
+    return ::strix::pair::prompt_program_word(identity);
 }
 
 template <class Link>
@@ -349,8 +394,9 @@ using ::strix::pair::layers::receive_value;
 using ::strix::pair::layers::send_value;
 
 // Both peers must allocate the same number of histories, enforce the same
-// context ceiling and run the same prompt program (prompt_program; folded into
-// the protocol word, so a pair at the incumbent program sends the same bytes).
+// context ceiling and run the same arithmetic (pair_arithmetic: prompt program,
+// prefill tiles and rot-lut pack; folded into the protocol word, so a pair at
+// the incumbent arithmetic sends the same bytes).
 // Check the plan before either peer accepts a prompt.
 template <class Link>
 void agree_cohort(Link& link, unsigned rank, std::uint32_t slots, std::uint32_t context,
@@ -369,7 +415,8 @@ void agree_cohort(Link& link, unsigned rank, std::uint32_t slots, std::uint32_t 
         receive_value(link, peer);
         send_value(link, local);
     }
-    if (local != peer) throw std::runtime_error("ernie pair: serve protocol, prompt program, slots or context differ between ranks");
+    if (local != peer) throw std::runtime_error("ernie pair: serve protocol, pair arithmetic (prompt program, decoded_tile, "
+                                                "index_bf16 or rot-lut pack), slots or context differ between ranks");
 }
 
 inline void check_window(std::uint32_t window) {

@@ -7,9 +7,11 @@
 //   head    Module::lm_head, the vocabulary matrix only (its multimax parameters are not matrices)
 //   dense   Module::dense_mlp and Module::shared_expert
 //   moe     Module::routed_expert (one tensor per expert and projection in this checkpoint)
-// Stage forms: none yet. The ERNIE forward evaluates these stages from its checkpoint-order images; a bound pack is
-// verified and every stage class is recorded as a decline until a stage binds the shared launcher
-// (strix/hip_rot_lut_family.hpp) with its device receipt and gate.
+// Stage forms: head. The vocabulary projection of every head launch evaluates the pack entry through the shared device
+// binding (strix/hip_rot_lut_family.hpp project_rows; ernie/hip/rot_lut_device.hpp) on the ranks that own the whole
+// head. dense and moe have no form: a bound pack is verified and those classes are recorded as declines (the dense
+// rows need a BF16 store epilogue on the family launch, the routed bank a routed launch). The head form compiles on the
+// device target; its device receipt and gate v2 verdict are pending, and nothing runs unless STRIX_ROT_LUT_PACK is set.
 #include "strix/ernie/inventory.hpp"
 #include "strix/family_unbound_levers.hpp"
 #include "strix/weight/rot_lut_family.hpp"
@@ -26,7 +28,7 @@ namespace strix::ernie {
 namespace rot_lut_family = ::strix::weight::rot_lut::family;
 
 inline constexpr std::string_view kRotLutFamily = "ernie";
-inline constexpr unsigned kRotLutStageForms = 0U;
+inline constexpr unsigned kRotLutStageForms = rot_lut_family::stage_bit(rot_lut_family::Stage::head);
 
 [[nodiscard]] inline std::optional<rot_lut_family::Stage> rot_lut_stage(const Inventory& schema, std::string_view tensor) {
     using rot_lut_family::Stage;

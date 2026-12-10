@@ -5,7 +5,7 @@
 if(TARGET strix_serve AND TARGET strix_session_runtime AND NOT TARGET strix_ernie_session_service)
     add_library(strix_ernie_session_service STATIC "${_strix_session_root}/src/ernie/serve/session_service.cpp")
     target_include_directories(strix_ernie_session_service PUBLIC "${_strix_session_root}/src")
-    target_link_libraries(strix_ernie_session_service PUBLIC strix_session_runtime strix_serve)
+    target_link_libraries(strix_ernie_session_service PUBLIC strix_session_runtime strix_serve strix-weight)
     # one resident shared cohort serves the requests (src/serve/cohort_session.cpp, cmake/servespec/p7_cohort_decode.cmake)
     if(TARGET strix_cohort_session)
         target_link_libraries(strix_ernie_session_service PUBLIC strix_cohort_session)

@@ -14,6 +14,8 @@
 //                  decoded_tile (STRIX_DECODED_TILE=1, pending gate v2; EXACT never sets it): launches of more than 16
 //                  rows of an e4m3_b128 / mxfp4_b32 matrix run the shared projection tile instead
 //                  (core/decoded_f16_staging.hpp: x in FP16, one WMMA chain per block group; bit-changing).
+//                  The pair resolver (strix/profiles/ernie.hpp) passes its FAST / TURBO values; a caller without a
+//                  resolver (fixtures, the TP rank) reads the explicit environment switches, default off.
 // Activations are FP32 rows [rows][inputs] -> [rows][outputs]; RoundBf16 stores BF16-rounded values (the host's
 // B(Linear) store on decoder states).
 #include "core/decoded_f16_staging.hpp"
@@ -80,8 +82,9 @@ public:
 
     explicit Weights(const std::string& dir, CheckpointReadPolicy policy = {}, const std::string& expert_pack = {},
                      bool decoded_tile = env_flag_default_off("STRIX_DECODED_TILE"), bool expert_grouping = true,
-                     bool prompt_e4m3_f16 = false)
-        : decoded_tile_(decoded_tile), expert_grouping_(expert_grouping), prompt_e4m3_f16_(prompt_e4m3_f16) {
+                     bool prompt_e4m3_f16 = false, bool index_bf16 = env_flag_default_off("STRIX_ERNIE_HIP_INDEX_BF16"))
+        : decoded_tile_(decoded_tile), expert_grouping_(expert_grouping), prompt_e4m3_f16_(prompt_e4m3_f16),
+          index_bf16_(index_bf16) {
         Inventory inventory;
         if (const auto status = inspect_weights(dir, inventory); !status)
             throw std::runtime_error("ERNIE device inventory: " + status.detail);
@@ -225,6 +228,8 @@ public:
 
     [[nodiscard]] bool decoded_tile() const { return decoded_tile_; }
     [[nodiscard]] bool grouped_experts() const { return decoded_tile_ && expert_grouping_; }
+    // BF16 tensor scores of the MLA sparse index (index_bf16): only launches that take the flash attend read it.
+    [[nodiscard]] bool index_bf16() const { return decoded_tile_ && index_bf16_; }
 
     void* allocate(std::size_t bytes) {
         void* p = nullptr;
@@ -250,7 +255,7 @@ private:
             throw std::runtime_error("ERNIE device: row window outside " + name);
         return it->second;
     }
-    bool decoded_tile_, expert_grouping_, prompt_e4m3_f16_;
+    bool decoded_tile_, expert_grouping_, prompt_e4m3_f16_, index_bf16_;
     std::map<std::string, const float*> vectors_;
     std::vector<void*> owned_;
     std::size_t bytes_ = 0;

@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2058. Undocumented: 945. Unreferenced candidates: 201.
+Switches: 2059. Undocumented: 940. Unreferenced candidates: 198.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -58,11 +58,8 @@ Removal candidates, not proven dead.
 - `STRIX_ENGRAM_STAGGER`
 - `STRIX_ENGRAM_WINDOW_READ`
 - `STRIX_ERNIE_EXPERT_GROUPING`
-- `STRIX_ERNIE_GREEDY_ID_ONLY`
 - `STRIX_ERNIE_PAIR_PROFILE`
 - `STRIX_ERNIE_TP_HEAD_SPLIT`
-- `STRIX_ERNIE_TP_PREFILL_WIDE`
-- `STRIX_ERNIE_TP_PREFILL_WITNESS`
 - `STRIX_EXPERT_REFILL_SHARED_ROWS`
 - `STRIX_EXPERT_ROW_WEIGHTED_REFILL`
 - `STRIX_G4_PAIR_PROFILE`
@@ -337,7 +334,7 @@ Removal candidates, not proven dead.
 | `STRIX_CYCLE_LOG` | text | site | diagnostic | `docs/engine/speculative/mtp-cost-tables.md` |
 | `STRIX_CYCLE_TIMING` | text | site | diagnostic | `docs/getting-started/engine-reference.md` |
 | `STRIX_CYCLE_TIMING_SLOW` | text | site | diagnostic | **UNDOCUMENTED** |
-| `STRIX_DECODED_TILE` | flag | off | profile | **UNDOCUMENTED** |
+| `STRIX_DECODED_TILE` | flag | off | profile | `docs/models/ernie-5.5-flash-preview/device-pair.md` |
 | `STRIX_DECODE_ADVANCE_TRACE` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_DECODE_ATTN_ROW_SHARE` | flag | on | unclassified | `docs/models/qwen3.8-27b/README.md` |
 | `STRIX_DECODE_FUSE` | flag | on | unclassified | `docs/optimizations.json` |
@@ -652,15 +649,16 @@ Removal candidates, not proven dead.
 | `STRIX_ERNIE_DRAFT_DEPTH` | text | site | profile | **UNDOCUMENTED** |
 | `STRIX_ERNIE_DSPARK_HOST_TAPS` | flag | off | unclassified | `docs/models/ernie-5.5-flash-preview/engine-bind.md` |
 | `STRIX_ERNIE_EXPERT_GROUPING` | text | site | profile | **UNDOCUMENTED** |
-| `STRIX_ERNIE_GREEDY_ID_ONLY` | text | site | profile | **UNDOCUMENTED** |
-| `STRIX_ERNIE_HIP_INDEX_BF16` | flag | off | unclassified | `docs/optimizations.md` |
+| `STRIX_ERNIE_GREEDY_ID_ONLY` | text | site | profile | `docs/models/ernie-5.5-flash-preview/device-pair.md` |
+| `STRIX_ERNIE_HIP_INDEX_BF16` | flag | off | profile | `docs/models/ernie-5.5-flash-preview/device-pair.md` |
 | `STRIX_ERNIE_PAIR_PROFILE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_ERNIE_PREFILL_IU4_LAYER` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_ERNIE_PROMPT_E4M3_F16` | text | site | profile | **UNDOCUMENTED** |
-| `STRIX_ERNIE_TP_DECODE_TILES` | flag | off | unclassified | `docs/models/ernie-5.5-flash-preview/engine-bind.md` |
+| `STRIX_ERNIE_PROMPT_E4M3_F16` | text | site | profile | `docs/models/ernie-5.5-flash-preview/device-pair.md` |
+| `STRIX_ERNIE_TP_DECODE_TILES` | flag | on | unclassified | `docs/models/ernie-5.5-flash-preview/engine-bind.md` |
 | `STRIX_ERNIE_TP_HEAD_SPLIT` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_ERNIE_TP_PREFILL_WIDE` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_ERNIE_TP_PREFILL_WITNESS` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_ERNIE_TP_PREFILL_ROWS` | integer | site | unclassified | `docs/models/ernie-5.5-flash-preview/device-pair.md` |
+| `STRIX_ERNIE_TP_PREFILL_WIDE` | flag | on | unclassified | `docs/models/ernie-5.5-flash-preview/device-pair.md` |
+| `STRIX_ERNIE_TP_PREFILL_WITNESS` | flag | off | unclassified | `docs/models/ernie-5.5-flash-preview/device-pair.md` |
 | `STRIX_EXPERIMENTAL_MALL_Q2_DOWN_NT` | flag | off | unclassified | `docs/ds41-mall-policy.md` |
 | `STRIX_EXPERIMENTAL_MALL_SHARED_DOWN_NT` | flag | off | unclassified | `docs/qwen-mall-policy.md` |
 | `STRIX_EXPERT_MULTIROW_FIRST` | flag | off | unclassified | `docs/optimizations.md` |

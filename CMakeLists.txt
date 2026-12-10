@@ -6039,8 +6039,8 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         # ERNIE serve device binding: the pair session protocol over the same HipRank as the native rank; linked into the
         # serve shell by cmake/StrixErnieServe.cmake
         add_library(strix_ernie_hip_session STATIC src/ernie/serve/hip_session.hip)
-        target_link_libraries(strix_ernie_hip_session PUBLIC strix_ernie_engine strix_hc strix_tiled_core
-            strix_dist strix_serve strix_hip_runtime)
+        target_link_libraries(strix_ernie_hip_session PUBLIC strix_tp_xport strix_ernie_engine strix_hc strix_tiled_core
+            strix_dist strix_serve strix_hip_runtime)  # strix_tp_xport: the pair gather of --pair-layout tensor
         target_include_directories(strix_ernie_hip_session PUBLIC include src)
         strix_target_warnings(strix_ernie_hip_session)
         target_compile_options(strix_ernie_hip_session PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math)

@@ -77,7 +77,7 @@ void check_description(const char* file) {
     require(std::get<std::string>(field("presets.default")) == "fast" &&
             std::get<std::string>(field("presets.fast.levers")) == "fast" &&
             std::get<std::string>(field("presets.turbo.levers")) == "turbo", "unexpected preset");
-    require(kDefaultProfile == profile::parse("fast") && kProfileEngine.table.size() == 7U &&
+    require(kDefaultProfile == profile::parse("fast") && kProfileEngine.table.size() == 8U &&
             kProfileEngine.turbo_version == "ernie-turbo-v1", "unexpected profile declaration");
 }
 

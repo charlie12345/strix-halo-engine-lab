@@ -15,19 +15,36 @@
 namespace strix::ernie {
 
 inline const profile::Name kDefaultProfile = profile::parse(model_data::ernie_5_5_flash_preview::presets::default_);
+// The prefill tiles (decoded_tile, prompt_e4m3_f16, index_bf16) are FAST / TURBO cells of this table (value 1,
+// `provisional`). The shared ladder rule runs a bit-changing cell only where a timing receipt of this engine covers
+// the regime: Engine::ladder holds none, so every tier still resolves the checkpoint-order prefill and records one
+// decline per cell; --allow-pending (STRIX_ERNIE_PROFILE_ALLOW_PENDING=1) runs them to collect that receipt. EXACT
+// never selects them and refuses an explicit 1; each keeps its option and environment off switch (0). A route that
+// needs the incumbent rows declines admitted provisional cells by name (pair::decline_provisional_prefill). Set
+// `ready` (and drop `provisional`) with the gate v2 and timing receipts of the tree being merged.
 inline constexpr profile::Lever kProfileRows[] = {
     {.name = "decoded_tile", .env = "STRIX_DECODED_TILE", .option = "--decoded-tile",
      .value = {"", "1", "", ""}, .builtin = "0", .kind = profile::Kind::bit_changing,
      .runnable = {false, true, false, true}, .target = "", .off = "0",
      .source = "Shared decoded linear, grouped MXFP4 and flash attention; ERNIE quality and timing gates pending",
+     .provisional = {false, true, false, true},
      .identity = {{{"0", "ernie-checkpoint-order-v1"}, {"1", "ernie-decoded-tile-v1"}}},
      .env_flag_match = EnvFlagMatch::exact},
     {.name = "prompt_e4m3_f16", .env = "STRIX_ERNIE_PROMPT_E4M3_F16", .option = "--prompt-e4m3-f16",
-     .value = {}, .builtin = "0", .kind = profile::Kind::bit_changing, .runnable = {false, true, false, true},
-     .target = "", .off = "0",
+     .value = {"", "1", "", ""}, .builtin = "0", .kind = profile::Kind::bit_changing,
+     .runnable = {false, true, false, true}, .target = "", .off = "0",
      .source = "Explicit E4M3 projection tiles (rank-local, layer cut and TP; both ranks agree its program word); "
                "quality and timing pending",
+     .provisional = {false, true, false, true},
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "e4m3-prompt-f16-v1"}}},
+     .env_flag_match = EnvFlagMatch::exact, .omit_builtin_ladder = true},
+    {.name = "index_bf16", .env = "STRIX_ERNIE_HIP_INDEX_BF16", .option = "--index-bf16",
+     .value = {"", "1", "", ""}, .builtin = "0", .kind = profile::Kind::bit_changing,
+     .runnable = {false, true, false, true}, .target = "", .off = "0",
+     .source = "BF16 tensor scores of the MLA sparse index on prefill launches that take the flash attend "
+               "(decoded_tile); quality and timing pending",
+     .provisional = {false, true, false, true},
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "ernie-index-bf16-tensor-v1"}}},
      .env_flag_match = EnvFlagMatch::exact, .omit_builtin_ladder = true},
     {.name = "expert_grouping", .env = "STRIX_ERNIE_EXPERT_GROUPING", .option = "--expert-grouping",
      .value = {}, .builtin = "1", .kind = profile::Kind::bit_changing, .target = "", .off = "0",
@@ -47,8 +64,9 @@ inline constexpr profile::Lever kProfileRows[] = {
      .source = "Shared lane verify budget; 0 disables drafts",
      .identity = {{{"7", "ernie-draft-depth-v1"}, {"0", "ernie-draft-off-v1"}}}},
     {.name = "greedy_id_only", .env = "STRIX_ERNIE_GREEDY_ID_ONLY", .option = "--greedy-id-only",
-     .value = {}, .builtin = "0", .kind = profile::Kind::exact, .target = "", .off = "0",
-     .source = "Serve uses the native pair ID path for greedy requests; device A/B pending",
+     .value = {}, .builtin = "1", .kind = profile::Kind::exact, .target = "", .off = "0",
+     .source = "Serve uses the native pair ID path for greedy requests (the follower picks the first maximum of the "
+               "same score row); 0 restores the score wire. Device A/B pending",
      .identity = {{{"0", "ernie-pair-score-wire-v1"}, {"1", "ernie-pair-id-wire-v1"}}},
      .env_flag_match = EnvFlagMatch::exact},
 };

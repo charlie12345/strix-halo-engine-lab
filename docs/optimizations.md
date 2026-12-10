@@ -121,6 +121,19 @@ communicator. Unset or empty leaves the mask at zero. Joint calibration also
 requires `STRIX_DIST_USB4_CALIBRATE=joint` and eligible links. Native timing and
 qualification are pending for the new serving cells.
 [Resolver](../src/minimax/engine/mm_defaults.cpp) · [Parity cases](../tests/serve_cli_parity_tests.cpp).
+<a id="usb4-host-transport-opt-ins"></a>
+### USB4 pair transport opt-ins (single CRC, pipelined chunks, weighted parts)
+Explicit switches on the shared pair transport, all off by default until a two-node receipt
+qualifies them: `STRIX_DIST_SINGLE_CRC=1` and `STRIX_DIST_HOST_PIPELINED=1` (one CRC pass and
+unacknowledged-at-return chunks in the chunked host pipeline, sealed per collective),
+`STRIX_DIST_USB4_SMALL_RESEND=0` and `STRIX_DIST_USB4_EAGER_OWN=1` (small messages without a
+copy, links owned by the eager loop), `STRIX_DIST_USB4_FAST_CABLE_FIRST=1`,
+`STRIX_DIST_USB4_CALIBRATE=joint`, `STRIX_DIST_USB4_CABLE_CEILING=N` (per mille),
+`STRIX_DIST_ROUTE=auto_loaded` with `STRIX_DIST_ROUTE_LOAD`, `STRIX_DIST_GPU_WEIGHTED=1`,
+`STRIX_DIST_GPU_SCATTER_FENCE=release` and, only with it, `STRIX_DIST_GPU_EVENT_WITNESS=0`.
+Both ranks set the same values. Delivered bytes are unchanged; a frame lost in any pipelined
+chunk is repaired (host fixtures). Native timing and qualification are pending.
+[Switch table](engine/transport/communicator.md#host-transport-integrity-single-crc-and-pipelined-chunks) · [Fixtures](../tests/dist_exchange_contract_tests.cpp).
 <a id="glm-pair-idle-quiesce"></a>
 ### GLM pair idle receive retirement
 With a live GPU-direct link, both GLM serving ranks retire queued device

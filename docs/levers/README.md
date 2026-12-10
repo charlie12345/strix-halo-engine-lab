@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2015. Undocumented: 949. Unreferenced candidates: 202.
+Switches: 2019. Undocumented: 949. Unreferenced candidates: 202.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -392,31 +392,35 @@ Removal candidates, not proven dead.
 | `STRIX_DIST_GPU_PREPOST` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_GPU_QUEUE_LEAN` | flag | on | unclassified | `docs/engine/transport/usb4-gpu-queue-integration.md` |
 | `STRIX_DIST_GPU_RX_LEAD_US` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_DIST_GPU_SCATTER_FENCE` | text | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_GPU_SPIN_US` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DIST_GPU_TIMING` | text | site | diagnostic | **UNDOCUMENTED** |
-| `STRIX_DIST_GPU_WEIGHTED` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_DIST_GPU_WEIGHTED` | flag | off | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_HOST_CHUNK_BYTES` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_DIST_HOST_CRC_OVERLAP` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_DIST_HOST_D2H_KERNEL_BYTES` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_DIST_HOST_PIPELINED` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_DIST_HOST_PIPELINED` | flag | off | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_LATENCY_TRACE` | text | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_DIST_PROGRESS_CPU` | text | site | unclassified | `docs/engine/transport/staged-readiness.md` |
 | `STRIX_DIST_PROGRESS_SPIN_US` | text | site | unclassified | `docs/engine/transport/staged-readiness.md` |
 | `STRIX_DIST_ROUTE` | text | site | unclassified | `docs/coord/transport-routing.md` |
-| `STRIX_DIST_SINGLE_CRC` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_DIST_ROUTE_LOAD` | text | site | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_DIST_SINGLE_CRC` | flag | off | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_SPIN_US` | number | site | unclassified | `docs/engine/transport/staged-readiness.md` |
 | `STRIX_DIST_STAGED_READY_BYTES` | text | site | unclassified | `docs/README.md` |
 | `STRIX_DIST_STAGING` | text | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_DIST_TRACE` | text | site | diagnostic | **UNDOCUMENTED** |
+| `STRIX_DIST_USB4_CABLE_CEILING` | number | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_USB4_CALIBRATE` | text | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_USB4_DEBUG` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_DIST_USB4_EAGER` | text | site | unclassified | `docs/decisions/decision-register.md` |
+| `STRIX_DIST_USB4_EAGER_OWN` | flag | off | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_USB4_EXCLUDE` | text | site | unclassified | `docs/engine/transport/communicator.md` |
-| `STRIX_DIST_USB4_FAST_CABLE_FIRST` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_DIST_USB4_FAST_CABLE_FIRST` | flag | off | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_USB4_INTEGRITY` | flag | on | unclassified | `docs/coord/transport-routing.md` |
 | `STRIX_DIST_USB4_LAYOUT` | text | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_USB4_MIN_PART` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_DIST_USB4_SMALL_RESEND` | flag | off | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_DIST_USB4_SMALL_RESEND` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_USB4_SPIN` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_DIST_USB4_STREAMS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DIST_USB4_TIMEOUT_MS` | text | site | unclassified | `docs/decisions/decision-register.md` |

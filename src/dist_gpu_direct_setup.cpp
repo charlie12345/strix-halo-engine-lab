@@ -277,11 +277,13 @@ std::unique_ptr<DeviceExchange> usb4_gpu_direct(const Usb4AutoOptions& options, 
         for (const auto& u : unpaired) why += "; unpaired: " + u;
         fail(why + ". Streams enter gpu_direct mode through their configfs attribute (root), which this code never writes.");
     }
-    // 4b. Part weights: the raw link rate of each pair's cable (this rank's sysfs, through the host streams of the same
-    //     XDomain), in the agreed pair order. Both ranks swap them and keep them only when they are the same on both
-    //     sides; otherwise (or with a rate unknown) every link gets weight 0, the equal parts of before.
+    // 4b. Part weights (STRIX_DIST_GPU_WEIGHTED=1, opt-in; unset: equal parts, the incumbent): the raw link rate of
+    //     each pair's cable (this rank's sysfs, through the host streams of the same XDomain), in the agreed pair
+    //     order. Both ranks swap them and keep them only when they are the same on both sides; otherwise (a rate
+    //     unknown, or the switch set on one rank only) every link gets weight 0 and the parts stay equal.
+    const bool weighted = strix::envcfg::flag("STRIX_DIST_GPU_WEIGHTED", false);
     std::vector<std::uint32_t> weights;
-    std::string weight_text = "weights";
+    std::string weight_text = weighted ? "weights" : "weights off";
     for (const auto& p : pairs) {
         double gbps = 0.0;
         for (const auto& s : topology.streams)
@@ -311,6 +313,7 @@ std::unique_ptr<DeviceExchange> usb4_gpu_direct(const Usb4AutoOptions& options, 
     o.epoch = epoch;
     o.pool_identity = pool_identity;
     o.timeout = setup.timeout;
+    o.weighted = weighted;
     auto exchange = gpu_direct_exchange(std::move(links), o);
     (void)swap_text(control, "armed"); // both ranks imported and armed before the first exchange
     if (receipt) *receipt = text.str() + "; " + exchange->name();

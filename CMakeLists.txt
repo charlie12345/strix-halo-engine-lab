@@ -870,6 +870,18 @@ if(BUILD_TESTING)
     target_compile_features(strix-dist-link-cost-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-dist-link-cost-tests)
     add_test(NAME strix-dist-link-cost-tests COMMAND strix-dist-link-cost-tests)
+    # GPU-direct part geometry (equal and link-rate weighted cuts) and the pure USB4 pairing / route-calibration rules:
+    # header-only arithmetic, no stream and no device.
+    add_executable(strix-dist-gpu-direct-parts-tests tests/dist_gpu_direct_parts_tests.cpp)
+    target_include_directories(strix-dist-gpu-direct-parts-tests PRIVATE include)
+    target_compile_features(strix-dist-gpu-direct-parts-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-dist-gpu-direct-parts-tests)
+    add_test(NAME strix-dist-gpu-direct-parts-tests COMMAND strix-dist-gpu-direct-parts-tests)
+    add_executable(strix-dist-pairing-rules-tests tests/dist_pairing_rules_tests.cpp)
+    target_include_directories(strix-dist-pairing-rules-tests PRIVATE src)
+    target_compile_features(strix-dist-pairing-rules-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-dist-pairing-rules-tests)
+    add_test(NAME strix-dist-pairing-rules-tests COMMAND strix-dist-pairing-rules-tests)
 
     add_executable(strix-device-profile-host-tests tests/device_profile_host_tests.cpp src/device_profile.cpp)
     target_include_directories(strix-device-profile-host-tests PRIVATE include)

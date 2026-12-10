@@ -6,8 +6,8 @@ namespace strix::dist {
 // Two dedicated coherent cache lines, never overlaid with a payload or its trailer.
 // CPU prepares ready/done before exposing a view; the last GPU block resets its
 // cacheable counter before publishing done (no memset/event per exchange).
-// `done` is stored by the device (system-scope release) while the CPU spins on it; `ready` is stored by the CPU and
-// loaded by the device. On one line each store took the line from the other side's reader; each has its own.
+// `done` is stored by the device (system-scope release) while the CPU spins on it, and cleared by the CPU when it
+// prepares the next view; `ready` is stored by the CPU and loaded by the device. On one line each store took the line from the other side's reader; each has its own.
 struct alignas(64) StagedReady {
     alignas(64) std::uint64_t done = 0;
     alignas(64) std::uint64_t ready = 0;

@@ -18,7 +18,8 @@
 // acknowledged: in the caller's buffer while the call lasts, then (if the peer has not acknowledged it within a short
 // linger, i.e. the peer is not receiving yet) in a copy, so `send` keeps its meaning (it returns when the bytes are
 // handed over, not when the peer has read them). A piece that needs more than `attempts` resends is a hard error,
-// and so is damage to a small message sent without a copy when nothing was retained (see begin_send).
+// and so is damage to a small message sent without a copy (see begin_send). A message is never sent without a copy
+// behind pieces that are still resendable: everything from the oldest unacknowledged retained piece on can be sent again.
 //
 // Threads: at most one sending and one receiving thread per link (the transport's contract), and either may pump the
 // other direction (a sender reads ACKs, a receiver writes ACKs). Locks: no thread ever blocks on tx_mutex_ or rx_mutex_
@@ -173,8 +174,10 @@ struct ExchangeDigests {
 class VerifiedExchange {
 public:
     // exchange() / exchange_eager() (eager_bytes as there, 0: none) that also reports the digests of `out` and `in`.
+    // `resendable`: `out` is kept until acknowledged whatever the transport's small-message policy (a record that
+    // closes a run of chunks must be as repairable as the chunks).
     virtual void exchange_verified(std::span<const std::byte> out, std::span<std::byte> in, std::size_t eager_bytes,
-                                   ExchangeDigests* digests) = 0;
+                                   ExchangeDigests* digests, bool resendable) = 0;
     // The same exchange for a run of bulk chunks: it returns when `out` is handed to the driver and `in` has arrived,
     // without waiting for the peer's acknowledgement of `out`. `out` is not copied: it must stay unchanged until
     // settle_pipelined() returns. `last`: no further chunk follows before the settle (its acknowledgement is not delayed).
@@ -276,20 +279,19 @@ public:
 
     // ---- Stepping interface (the transport's eager loop drives several links on one thread) ----
 
-    // Queues a message. Pieces go out with flag_ack (kept until acknowledged) when `retain` is set or when earlier
-    // pieces are still unacknowledged (their numbers must stay resendable in one run); otherwise without, and the
-    // caller's buffer is only read until send_written() (damage to such a piece is reported, not repaired).
+    // Queues a message. Pieces go out with flag_ack (kept until acknowledged) when `retain` is set or when a retained
+    // message is still queued ahead (the pieces from the oldest unacknowledged one on must stay resendable as one run: a
+    // resend round or a damage report that starts in a retained chunk also covers what follows it); otherwise without,
+    // and the caller's buffer is only read until send_written() (damage to such a piece is reported, not repaired).
     // `copy`: keep a copy at once (the caller's buffer is released when the call returns); without it a retained
     // message stays in the caller's buffer until keep_copies() (the blocking send does that before it returns).
     //
     // A message that is not retained is never copied. Alone on the link and at most one piece long it does not enter
-    // the queue either (the unit is built straight from the caller's buffer). Behind unacknowledged pieces it is queued
-    // only to keep the piece numbers in one run: once written its bytes are the caller's again, a resend after a silent
-    // acknowledgement clock skips it (the peer has it, or asks for it and gets the named error), and damage reported
-    // at or before it is a hard error.
+    // the queue either (the unit is built straight from the caller's buffer). A message not asked to be retained that
+    // arrives behind a retained one is retained with a copy taken here (it is small: the eager path), as before.
     void begin_send(std::span<const std::byte> message, bool retain, bool copy = false) {
         std::lock_guard lock(tx_mutex_);
-        begin_send_locked(message, retain, copy, false);
+        begin_send_locked(message, retain, copy, false, false);
     }
     // Every piece of the last begun message was handed to the driver at least once.
     [[nodiscard]] bool send_written() {
@@ -452,7 +454,7 @@ public:
             l_->tx_mutex_.unlock();
         }
         void begin_send(std::span<const std::byte> message, bool retain, bool copy) {
-            if (owned_) l_->begin_send_locked(message, retain, copy, false);
+            if (owned_) l_->begin_send_locked(message, retain, copy, false, false);
             else l_->begin_send(message, retain, copy);
         }
         void begin_receive(std::span<std::byte> message) {
@@ -499,7 +501,7 @@ public:
             if (clock::now() >= linger_end) {
                 std::lock_guard lock(tx_mutex_);
                 if (retained_bytes() + message.size() <= opt_.retain_cap) {
-                    keep_copies();
+                    keep_copies(false);
                     break;
                 }
             }
@@ -507,7 +509,9 @@ public:
         }
         std::lock_guard lock(tx_mutex_);
         release_acked();
-        keep_copies();  // whatever is still user-backed (acknowledged meanwhile or not) must not outlive the call
+        // Whatever of this call is still user-backed (acknowledged meanwhile or not) must not outlive it. Pipelined
+        // chunks queued ahead are not this call's: they stay in their owner's slab until settle() (never copied here).
+        keep_copies(false);
     }
     void receive(std::span<std::byte> message) {
         if (message.empty()) return;
@@ -521,15 +525,15 @@ public:
         }
     }
     // A bulk chunk of a run: returns once every piece is handed to the driver, without the acknowledgement wait of
-    // send() and without a copy. The message stays resendable from the caller's buffer, which must not change until
-    // settle() returns. Its acknowledgement rides on the peer's next unit (flag_lazy) unless this is the `last` chunk
-    // before the settle.
+    // send() and without a copy. The message stays resendable from the caller's buffer (pinned there: no later call
+    // on this link copies it), which must not change until settle() returns. Its acknowledgement rides on the peer's
+    // next unit (flag_lazy) unless this is the `last` chunk before the settle.
     void send_pipelined(std::span<const std::byte> message, bool last) {
         if (message.empty()) return;
         const auto use = hold();
         {
             std::lock_guard lock(tx_mutex_);
-            begin_send_locked(message, true, false, !last);
+            begin_send_locked(message, true, false, !last, true);
         }
         auto deadline = clock::now() + opt_.timeout;
         while (!send_written()) wait_round(false, deadline, "write");
@@ -553,7 +557,9 @@ public:
         }
         std::lock_guard lock(tx_mutex_);
         release_acked();
-        keep_copies();  // nothing is left once every piece was acknowledged; never leave a reference behind
+        // Every piece is acknowledged. A chunk can still be queued for the length of one unit (a resend of it is being
+        // written): that remainder is copied, so nothing refers to the caller's buffer after this returns.
+        keep_copies(true);
     }
     // Something for the transport's service thread: retained pieces (ACKs to read, a lost tail to resend), control
     // units to write, or a resend the peer asked for. A link whose send side is held is being driven: not now.
@@ -637,7 +643,7 @@ private:
         std::span<const std::byte> data;
         std::vector<std::byte> owned;
         bool ack = false, user = false, lazy = false;
-        bool spent = false;  // sent without a copy behind unacknowledged pieces and written: only its numbers remain
+        bool pinned = false;  // a pipelined chunk: stays in the caller's buffer until settle() (keep_copies(false) skips it)
     };
     struct TxUnit {
         std::array<Unit, 2> heads{};  // [0] a lazy ACK riding in front (when nheads == 2), then the unit's header
@@ -657,7 +663,9 @@ private:
     }
 
     // ---- send side (tx_mutex_ held) ----
-    void begin_send_locked(std::span<const std::byte> message, bool retain, bool copy, bool lazy_retained) {
+    // `lazy_retained`, `pinned`: send_pipelined() (the acknowledgement may ride on the peer's next unit; the message is
+    // never copied before settle()).
+    void begin_send_locked(std::span<const std::byte> message, bool retain, bool copy, bool lazy_retained, bool pinned) {
         sent_through_target_ = next_seq_;
         tx_digest_ = 0;
         tx_digest_first_ = tx_digest_next_ = tx_digest_end_ = next_seq_;
@@ -667,6 +675,16 @@ private:
         release_acked();
         const std::uint64_t pieces = (message.size() + opt_.piece - 1U) / opt_.piece;
         tx_digest_end_ = next_seq_ + pieces;
+        // Behind a retained message that is still queued (unacknowledged, or its acknowledgement not yet seen) nothing
+        // goes out unretained: a damage report or a resend round that starts in that message runs through this one too,
+        // and it must be there to send again. The copy is taken now; nobody waits for its acknowledgement here.
+        bool behind_retained = false;
+        if (!retain)
+            for (const auto& q : queue_) behind_retained |= q.ack;
+        if (behind_retained) {
+            retain = true;
+            copy = true;
+        }
         if (!retain && !copy && pieces == 1U && queue_.empty() && send_seq_ == next_seq_ && !direct_on_) {
             direct_ = message;  // step_tx builds the unit at its next unit boundary, after pending control
             direct_seq_ = next_seq_;
@@ -682,13 +700,14 @@ private:
         m.user = true;
         m.data = message;
         m.lazy = (copy && retain) || lazy_retained;  // eager copies and pipelined chunks: the call returns once written
+        m.pinned = pinned;
         if (retain && copy) {  // a small resendable message: keep a copy now (the caller's buffer is released at return)
             m.owned.assign(message.begin(), message.end());
             m.data = m.owned;
             m.user = false;
+            m.pinned = false;
             tally(counters_.retained, m.data.size());
         }
-        if (!m.ack) ++unretained_queued_;
         next_seq_ += m.pieces;
         sent_through_target_ = next_seq_;
         if (m.ack) retained_end_ = next_seq_;
@@ -727,10 +746,12 @@ private:
             if (!m.user) total += m.data.size();
         return total;
     }
-    // Copies every user-backed message still queued (the caller's buffer is about to be released).
-    void keep_copies() {
+    // Copies every user-backed message still queued (the caller's buffer is about to be released). Pinned messages
+    // (pipelined chunks) belong to another caller's buffer, which outlives this call: only settle() (`unpin`) takes them.
+    void keep_copies(bool unpin) {
         for (auto& m : queue_) {
-            if (!m.user) continue;
+            if (!m.user || (m.pinned && !unpin)) continue;
+            m.pinned = false;
             const auto* old_begin = m.data.data();
             m.owned.assign(m.data.begin(), m.data.end());
             m.data = m.owned;
@@ -755,18 +776,7 @@ private:
             // Pieces without flag_ack leave once written (nothing will acknowledge them alone).
             if (!(written && (!m.ack ? true : acked >= end))) break;
             for (auto it = attempts_.begin(); it != attempts_.end() && it->first < end;) it = attempts_.erase(it);
-            if (!m.ack) --unretained_queued_;
             queue_.pop_front();
-        }
-        if (unretained_queued_ == 0U) return;
-        // Written without a copy, behind pieces that still wait for their acknowledgement: the caller's buffer is the
-        // caller's again from here on (send_written() turns true under this same lock). Only the numbers stay queued.
-        for (auto& m : queue_) {
-            const auto end = m.first + m.pieces;
-            if (m.ack || m.spent || written_through_ < end || (cur_.busy && cur_.data && cur_.seq < end)) continue;
-            m.data = {};
-            m.user = false;
-            m.spent = true;
         }
     }
     const TxMessage* find(std::uint64_t seq) const {
@@ -888,16 +898,11 @@ private:
                 if (from < next_seq_ && !find(from)) fail_unrepairable(from);
                 if (from < next_seq_) {
                     const auto* m = find(from);
-                    if (damage) {
-                        // The peer accepted nothing from `from` on: a message sent without a copy at or after it is gone.
-                        for (const auto& q : queue_)
-                            if (!q.ack && q.first + q.pieces > from && q.first < send_seq_) fail_unrepairable(std::max(from, q.first));
-                        if (!m->ack) fail_unrepairable(from);
-                        if (++attempts_[from] > opt_.attempts)
-                            fail(piece_text(from) + " still damaged after " + std::to_string(opt_.attempts) + " resends (the link loses data steadily)");
-                    } else if (!m->ack && !m->spent) {
-                        fail_unrepairable(from);
-                    }
+                    // Everything from `from` on is sent again. A retained message only has retained messages behind it
+                    // (begin_send_locked), so the whole span is resendable when its first piece is.
+                    if (!m->ack) fail_unrepairable(from);
+                    if (damage && ++attempts_[from] > opt_.attempts)
+                        fail(piece_text(from) + " still damaged after " + std::to_string(opt_.attempts) + " resends (the link loses data steadily)");
                 }
                 Unit u;
                 u.kind = kind_resync;
@@ -907,7 +912,7 @@ private:
                 if (from < send_seq_) {
                     std::uint64_t bytes = 0, pieces = 0;
                     for (auto s = from; s < send_seq_; ++s)
-                        if (const auto* m = find(s); m && !m->spent) {
+                        if (const auto* m = find(s)) {
                             bytes += piece_span(*m, s).size();
                             ++pieces;
                         }
@@ -936,10 +941,6 @@ private:
             if (send_seq_ < next_seq_) {
                 const auto* m = find(send_seq_);
                 if (!m) fail("internal: " + piece_text(send_seq_) + " is not queued");
-                if (m->spent) {  // a resend round passes a message sent without a copy: the peer has it, or asks and fails
-                    send_seq_ = m->first + m->pieces;
-                    continue;
-                }
                 const auto payload = piece_span(*m, send_seq_);
                 Unit u;
                 u.kind = kind_data;
@@ -1412,7 +1413,6 @@ private:
     std::span<const std::byte> direct_;  // a one-piece message that goes out without a queue entry (begin_send_locked)
     std::uint64_t direct_seq_ = 0;
     bool direct_on_ = false;
-    std::size_t unretained_queued_ = 0;  // queued messages without flag_ack (behind unacknowledged pieces)
     std::uint64_t retained_end_ = 0;     // one past the last piece sent with flag_ack
     // digest of the last begun message: pieces [first, end), folded through next
     std::uint64_t tx_digest_first_ = 0, tx_digest_next_ = 0, tx_digest_end_ = 0;

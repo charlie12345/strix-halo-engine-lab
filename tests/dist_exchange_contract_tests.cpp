@@ -633,6 +633,7 @@ class LinkFault final : public Transport, public link::VerifiedExchange {
     long seen_ = 0;
 public:
     std::atomic<unsigned> pipelined{0}, verified{0}, settles{0};
+    std::atomic<int> lose_last_chunk{0};  // > 0: the link loses a piece of that many last chunks (one each)
     LinkFault(std::unique_ptr<Transport> inner, long bend_at)
         : inner_(std::move(inner)), links_(dynamic_cast<link::VerifiedExchange*>(inner_.get())), bend_at_(bend_at) {
         if (!links_) throw std::logic_error("LinkFault needs a transport with integrity links");
@@ -645,13 +646,17 @@ public:
     std::string state() const override { return inner_->state(); }
     void abort(const std::string& reason) override { inner_->abort(reason); }
     void exchange_verified(std::span<const std::byte> out, std::span<std::byte> in, std::size_t eager_bytes,
-                           link::ExchangeDigests* digests) override {
+                           link::ExchangeDigests* digests, bool resendable) override {
         ++verified;
-        links_->exchange_verified(out, in, eager_bytes, digests);
+        links_->exchange_verified(out, in, eager_bytes, digests, resendable);
         bend(digests);
     }
     void exchange_pipelined(std::span<const std::byte> out, std::span<std::byte> in, bool last, link::ExchangeDigests* digests) override {
         ++pipelined;
+        if (last && lose_last_chunk.load() > 0) {
+            --lose_last_chunk;
+            arm_usb4_integrity_fault(*inner_, Usb4IntegrityFault::lost_piece);
+        }
         links_->exchange_pipelined(out, in, last, digests);
         bend(digests);
     }
@@ -670,6 +675,7 @@ struct LinkPairOptions {
     long bend_rank1_at = -1;  // LinkFault on both ranks; rank 1 misreports this digest
     long flip_rank1_at = -1;  // Counting on both ranks (the links are hidden); rank 1's received message `at` is damaged
     std::chrono::milliseconds timeout{20000};  // per-stream no-progress limit
+    std::function<void(unsigned)> before_rank;  // runs before rank r's transport and communicator are built (its environment)
 };
 // Two communicators over two socket-pair streams each, under the USB4 host transport with its integrity links.
 std::array<std::unique_ptr<Communicator>, 2> link_pair(std::size_t max_bytes, const LinkPairOptions& o, std::array<LinkFault*, 2>* faults = nullptr) {
@@ -682,6 +688,7 @@ std::array<std::unique_ptr<Communicator>, 2> link_pair(std::size_t max_bytes, co
     }
     std::array<std::unique_ptr<Communicator>, 2> ranks;
     for (unsigned r = 0; r < 2U; ++r) {
+        if (o.before_rank) o.before_rank(r);
         auto host = usb4_host_descriptors(fds[r], {"s0", "s1"}, {3U, 2U}, 4096, o.timeout);
         const Group group{r, 2U, 1U, 0x7465737400000002ULL};
         if (o.flip_rank1_at >= 0) {
@@ -724,33 +731,68 @@ void pipeline_over_links() {
     if (std::signal(SIGPIPE, SIG_IGN) == SIG_ERR) expect(false, "ignore SIGPIPE");
     const std::size_t chunk = std::size_t{1} << 20U, n = 2U * chunk + 12345U;
     setenv("STRIX_DIST_HOST_CHUNK_BYTES", "1048576", 1);
-    const auto variant = [&](const char* label, const char* single, const char* pipelined) {
-        if (single) setenv("STRIX_DIST_SINGLE_CRC", single, 1);
-        if (pipelined) setenv("STRIX_DIST_HOST_PIPELINED", pipelined, 1);
+    const auto set = [](const char* name, bool on) {
+        if (on) setenv(name, "1", 1);
+        else unsetenv(name);
+    };
+    const auto variant = [&](const char* label, bool single, bool pipelined, const char* eager = nullptr) {
+        set("STRIX_DIST_SINGLE_CRC", single);
+        set("STRIX_DIST_HOST_PIPELINED", pipelined);
+        if (eager) setenv("STRIX_DIST_USB4_EAGER", eager, 1);
         std::array<LinkFault*, 2> faults{};
         auto ranks = link_pair(n, {}, &faults);
         const auto errors = run_links(ranks, [&](unsigned r, Communicator& c) { bulk_round(r, c, n); });
         expect(errors[0].empty() && errors[1].empty(), std::string("pipeline over links (") + label + "): " + errors[0] + " / " + errors[1]);
-        const bool want_single = !single, want_pipelined = !pipelined;
         // per rank: 2 collectives x 3 chunks; single CRC adds one seal per collective on the verified path
         const unsigned chunks = faults[0]->pipelined.load(), verified = faults[0]->verified.load(), settles = faults[0]->settles.load();
-        expect(chunks == (want_pipelined ? 6U : 0U), std::string(label) + ": pipelined chunk exchanges " + std::to_string(chunks));
-        expect(settles == (want_pipelined ? 2U : 0U), std::string(label) + ": one settle per collective, " + std::to_string(settles));
-        expect(verified == (want_single ? (want_pipelined ? 2U : 8U) : 0U), std::string(label) + ": verified exchanges " + std::to_string(verified));
+        expect(chunks == (pipelined ? 6U : 0U), std::string(label) + ": pipelined chunk exchanges " + std::to_string(chunks));
+        expect(settles == (pipelined ? 2U : 0U), std::string(label) + ": one settle per collective, " + std::to_string(settles));
+        expect(verified == (single ? (pipelined ? 2U : 8U) : 0U), std::string(label) + ": verified exchanges " + std::to_string(verified));
         const auto state = ranks[0]->transport().state();
         expect(state.find("usb4 integrity: clean") != std::string::npos, std::string(label) + ": links clean: " + state);
         unsetenv("STRIX_DIST_SINGLE_CRC");
         unsetenv("STRIX_DIST_HOST_PIPELINED");
+        unsetenv("STRIX_DIST_USB4_EAGER");
     };
-    variant("single CRC + pipelined (default)", nullptr, nullptr);
-    variant("two-pass + pipelined", "0", nullptr);
-    variant("single CRC, acknowledged chunks", nullptr, "0");
-    variant("two-pass, acknowledged chunks", "0", "0");
-    {  // plain transport object (no wrapper): the default path end to end
+    variant("two-pass, acknowledged chunks (default)", false, false);
+    variant("single CRC + pipelined", true, true);
+    variant("two-pass + pipelined", false, true);
+    variant("single CRC, acknowledged chunks", true, false);
+    variant("single CRC + pipelined, no eager path", true, true, "0");
+    {  // plain transport object (no wrapper): the default path end to end, then both opt-in forms
         auto ranks = link_pair(n, {});
         const auto errors = run_links(ranks, [&](unsigned r, Communicator& c) { bulk_round(r, c, n); });
-        expect(errors[0].empty() && errors[1].empty(), "pipeline over links (plain): " + errors[0] + " / " + errors[1]);
+        expect(errors[0].empty() && errors[1].empty(), "pipeline over links (plain, default): " + errors[0] + " / " + errors[1]);
     }
+    {
+        set("STRIX_DIST_SINGLE_CRC", true);
+        set("STRIX_DIST_HOST_PIPELINED", true);
+        auto ranks = link_pair(n, {});
+        const auto errors = run_links(ranks, [&](unsigned r, Communicator& c) { bulk_round(r, c, n); });
+        expect(errors[0].empty() && errors[1].empty(), "pipeline over links (plain, single CRC + pipelined): " + errors[0] + " / " + errors[1]);
+    }
+    // A piece of the last pipelined chunk is lost on rank 0's first stream. The last chunk here is one piece per
+    // stream, so the only unit behind the lost piece is the collective's seal: the peer asks for the piece again when
+    // the seal arrives, and both are resent. Repaired with small messages kept (default) and with them sent without a
+    // copy (STRIX_DIST_USB4_SMALL_RESEND=0, where the seal used to go unretained and the request ended the transport),
+    // on the eager path and on the stream threads.
+    for (const char* small_resend : {"0", "1"})
+        for (const char* eager : {static_cast<const char*>(nullptr), "0"}) {
+            const std::string label = std::string("lost piece in the last pipelined chunk (small resend ") + small_resend + (eager ? ", eager 0)" : ")");
+            set("STRIX_DIST_SINGLE_CRC", true);
+            set("STRIX_DIST_HOST_PIPELINED", true);
+            setenv("STRIX_DIST_USB4_SMALL_RESEND", small_resend, 1);
+            if (eager) setenv("STRIX_DIST_USB4_EAGER", eager, 1);
+            std::array<LinkFault*, 2> faults{};
+            auto ranks = link_pair(n, {}, &faults);
+            faults[0]->lose_last_chunk = 2;  // both collectives of the round
+            const auto errors = run_links(ranks, [&](unsigned r, Communicator& c) { bulk_round(r, c, n); });
+            expect(errors[0].empty() && errors[1].empty(), label + ": " + errors[0] + " / " + errors[1]);
+            const auto state = ranks[0]->transport().state();
+            expect(faults[0]->lose_last_chunk.load() == 0 && state.find("REPAIRED") != std::string::npos, label + ": the loss was repaired: " + state);
+            unsetenv("STRIX_DIST_USB4_SMALL_RESEND");
+            unsetenv("STRIX_DIST_USB4_EAGER");
+        }
     {  // rank 1's fold of the second chunk disagrees with what rank 0 sent: the seal fails the collective by name
         LinkPairOptions o;
         o.bend_rank1_at = 1;
@@ -759,6 +801,31 @@ void pipeline_over_links() {
         expect(errors[1].find("collective seal") != std::string::npos, "a collective digest that differs from the seal is named: " + errors[1]);
         expect(!errors[0].empty(), "the peer of a failed seal stops too: " + errors[0]);
     }
+    unsetenv("STRIX_DIST_SINGLE_CRC");
+    unsetenv("STRIX_DIST_HOST_PIPELINED");
+    // One rank runs the single-CRC contract, the other does not (no pairing here to refuse it): named on the exchange
+    // thread at the first chunk, with the CRC stages inline and on their own workers (STRIX_DIST_HOST_CRC_OVERLAP=1),
+    // acknowledged and pipelined chunks, and neither rank left waiting for the no-progress limit.
+    for (const bool overlap : {false, true})
+        for (const bool pipelined : {false, true})
+            for (const unsigned single_rank : {0U, 1U}) {
+                const std::string label = std::string("single-CRC mismatch (rank ") + std::to_string(single_rank) + " only" +
+                                          (overlap ? ", CRC workers" : "") + (pipelined ? ", pipelined)" : ")");
+                set("STRIX_DIST_HOST_CRC_OVERLAP", overlap);
+                set("STRIX_DIST_HOST_PIPELINED", pipelined);
+                LinkPairOptions o;
+                o.before_rank = [&](unsigned r) { set("STRIX_DIST_SINGLE_CRC", r == single_rank); };
+                auto ranks = link_pair(n, o);
+                const auto t0 = std::chrono::steady_clock::now();
+                const auto errors = run_links(ranks, [&](unsigned r, Communicator& c) { bulk_round(r, c, n); });
+                const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+                const auto named = [](const std::string& e) { return e.find("disagree on the single-CRC contract") != std::string::npos; };
+                expect(!errors[0].empty() && !errors[1].empty() && (named(errors[0]) || named(errors[1])), label + ": " + errors[0] + " / " + errors[1]);
+                expect(ms < 10000, label + ": stopped at the first chunk, not at the no-progress limit (" + std::to_string(ms) + " ms)");
+                unsetenv("STRIX_DIST_SINGLE_CRC");
+                unsetenv("STRIX_DIST_HOST_CRC_OVERLAP");
+                unsetenv("STRIX_DIST_HOST_PIPELINED");
+            }
     {  // links hidden behind a wrapper: the two-pass contract stays and catches damage above the links
         LinkPairOptions o;
         o.flip_rank1_at = 1;

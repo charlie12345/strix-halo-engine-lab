@@ -3,6 +3,7 @@
 #include "strix/dist/deadline.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/dist/gpu_direct_copy.hpp"
+#include "strix/dist/gpu_direct_parts.hpp"
 
 #include <algorithm>
 #include <array>
@@ -98,13 +99,35 @@ bool lazy_tx() {
     static const bool on = strix::envcfg::flag("STRIX_DIST_GPU_LAZY_TX", true);
     return on;
 }
-// STRIX_DIST_GPU_EVENT_WITNESS (default 1, the incumbent): confirm the scatter's `produced` record with its HIP
-// event before SUBMIT. =0 skips the event query: the release-ordered record is then the only witness. Kept on until a
-// device soak qualifies =0: the TX arena is hipMalloc (coarse-grained) memory, which an in-kernel system-scope release
-// does not write back from the device L2 on every target, while the end-of-kernel release behind the event does (a
-// slot read too early fails the peer's header checksum by name, never silently).
+// STRIX_DIST_GPU_SCATTER_FENCE (unset or "seq_cst": the incumbent; "release": opt-in). The incumbent scatter fences
+// thread 0's wave of each block at system scope (seq_cst). "release" selects the form in which every wave of every
+// block completes its own slot stores with a release fence before the block is counted (dist_gpu_direct_copy.hip).
+// Not measured on a device: off until a pair receipt.
+GpuDirectScatterFence scatter_fence() {
+    static const GpuDirectScatterFence form = [] {
+        const char* v = strix::envcfg::text("STRIX_DIST_GPU_SCATTER_FENCE");
+        const std::string text = v ? v : "";
+        if (text.empty() || text == "seq_cst") return GpuDirectScatterFence::block_seq_cst;
+        if (text == "release") return GpuDirectScatterFence::wave_release;
+        throw std::invalid_argument("STRIX_DIST_GPU_SCATTER_FENCE: seq_cst (default) or release");
+    }();
+    return form;
+}
+// STRIX_DIST_GPU_EVENT_WITNESS (default 1, the incumbent): confirm the scatter's `produced` record with its HIP event
+// before SUBMIT. =0 skips the event query, and is admitted only with STRIX_DIST_GPU_SCATTER_FENCE=release: in the
+// incumbent scatter only one wave per block is fenced, so `produced` alone does not order every slot store, and the
+// end of the kernel behind the event is what does. What =0 leaves unproven even with the release form: the TX arena is
+// ordinary device memory, the generated code of either fence form holds no cache write-back instruction, and whether
+// the controller's DMA sees a slot at the `produced` store has not been measured (a slot read too early fails the
+// peer's header checksum by name, never silently). It stays on until a loaded device soak says otherwise.
 bool event_witness() {
-    static const bool on = strix::envcfg::flag("STRIX_DIST_GPU_EVENT_WITNESS", true);
+    static const bool on = [] {
+        const bool wanted = strix::envcfg::flag("STRIX_DIST_GPU_EVENT_WITNESS", true);
+        if (!wanted && scatter_fence() != GpuDirectScatterFence::wave_release)
+            throw std::invalid_argument("STRIX_DIST_GPU_EVENT_WITNESS=0 needs STRIX_DIST_GPU_SCATTER_FENCE=release (the incumbent scatter "
+                                        "fences one wave per block: only its event orders every slot store)");
+        return wanted;
+    }();
     return on;
 }
 
@@ -225,6 +248,8 @@ public:
     GpuDirectExchange(std::vector<GpuDirectLink> links, GpuDirectOptions options) : options_(options) {
         if (links.empty() || links.size() > 8U) throw std::invalid_argument("gpu-direct: one to eight streams");
         if (!options_.epoch || !options_.pool_identity) throw std::invalid_argument("gpu-direct: the epoch and pool identity must be peer-agreed and nonzero");
+        (void)scatter_fence();  // a bad value or an unsound pair of switches is refused here, before any stream is armed
+        (void)event_witness();
         for (auto& l : links) {
             Link link;
             link.name = l.name;
@@ -367,35 +392,13 @@ public:
         }
         trace_ = trace;
     }
-    // Rings, wire and payload parts of an exchange of `bytes` (the rule of start()).
-    struct Geometry {
-        std::size_t bytes = 0, used = 0;
-        std::array<std::pair<std::size_t, std::size_t>, 8> parts{}, wire{};
-        [[nodiscard]] bool same(const Geometry& o) const {
-            return bytes == o.bytes && used == o.used && std::equal(wire.begin(), wire.begin() + used, o.wire.begin());
-        }
-    };
+    // Rings, wire and payload parts of an exchange of `bytes` (the rule of start(): gpu_direct_geometry()).
+    using Geometry = GpuDirectGeometry;
     Geometry geometry(std::size_t bytes, unsigned rings) const {
-        Geometry g;
-        g.bytes = bytes;
-        // The wire message is the payload (zero-padded to whole 4-byte words) followed by the 64-byte header; it is
-        // split over the streams at 64-byte boundaries, and the header travels at the end of the last part.
-        const std::size_t padded = (bytes + 3U) / 4U * 4U, wire = padded + gpu_direct_header_bytes;
-        // A requested ring count (the router's) is raised to the fewest rings whose slots hold the message.
-        const std::size_t fit = (wire + capacity_ - 1U) / capacity_;
-        std::size_t used = rings ? std::clamp<std::size_t>(std::max<std::size_t>(rings, fit), 1U, links_.size())
-                                 : std::clamp<std::size_t>(wire / options_.min_part, 1U, links_.size());
-        // The header (and at least one payload byte) must lie wholly in the last part.
-        while (used > 1U && part_stride(wire, used) * (used - 1U) + gpu_direct_header_bytes + 4U > wire) --used;
-        g.used = used;
-        for (std::size_t j = 0; j < used; ++j) g.wire[j] = part(wire, j, used);
-        if (const auto w = weighted_parts(wire, used)) g.wire = *w;
-        for (std::size_t j = 0; j < used; ++j) g.parts[j] = g.wire[j];
-        for (std::size_t j = 0; j < used; ++j)
-            if (g.wire[j].second == 0U || g.wire[j].second > capacity_)
-                throw std::logic_error("gpu-direct: part " + std::to_string(j) + " of " + std::to_string(wire) + " wire bytes does not fit a slot");
-        g.parts[used - 1U].second -= gpu_direct_header_bytes + (padded - bytes); // payload bytes of the last part
-        return g;
+        std::array<std::uint32_t, gpu_direct_max_links> weights{};
+        for (std::size_t j = 0; j < links_.size(); ++j) weights[j] = links_[j].weight;
+        return gpu_direct_geometry(bytes, rings, std::span<const std::uint32_t>(weights.data(), links_.size()), capacity_, options_.min_part,
+                                   options_.weighted);
     }
     void expect_next(std::size_t bytes, unsigned rings) override { hint_bytes_ = bytes; hint_rings_ = rings; }
     bool use_direction(ExchangeDirection direction) override { next_direction_ = direction; return true; }
@@ -503,7 +506,7 @@ public:
                 parts.bytes[j] = current_.parts[j].second;
             }
             if (timing_) check(hipEventRecord(t_scatter0_, stream), "timing event");
-            enqueue_scatter(parts, local, current_.identity, scratch_, produced_device_, stream);
+            enqueue_scatter(parts, local, current_.identity, scratch_, produced_device_, stream, scatter_fence());
             if (timing_) check(hipEventRecord(t_scatter1_, stream), "timing event");
             check(hipEventRecord(send_ready_[slot], stream), "producer event");
             trace("start: scatter enqueued, streams", current_.sequence, used);
@@ -609,7 +612,9 @@ public:
     }
     // The incumbent text when the parts are equal (so ranks of either build agree); otherwise the weights in link order.
     [[nodiscard]] std::string split_rule() const {
-        if (!strix::envcfg::flag("STRIX_DIST_GPU_WEIGHTED", true) || !weighted(links_.size())) return "equal-64B-ceil";
+        std::array<std::uint32_t, gpu_direct_max_links> weights{};
+        for (std::size_t j = 0; j < links_.size(); ++j) weights[j] = links_[j].weight;
+        if (!options_.weighted || !gpu_direct_weights_differ(std::span<const std::uint32_t>(weights.data(), links_.size()))) return "equal-64B-ceil";
         std::string rule = "weighted-64B-floor";
         for (std::size_t j = 0; j < links_.size(); ++j) rule += (j ? "/" : " ") + std::to_string(links_[j].weight);
         return rule;
@@ -758,44 +763,6 @@ private:
         Geometry geometry;
         std::array<std::uint64_t, 8> ring_sequence{};
     };
-    // Part j of `used` equal parts at 64-byte boundaries: every part but the last is ceil(bytes / used) rounded up
-    // to 64, so no part exceeds the slot when bytes <= used x slot (the slot is whole frames).
-    static std::size_t part_stride(std::size_t bytes, std::size_t used) { return ((bytes + used - 1U) / used + 63U) & ~std::size_t{63}; }
-    static std::pair<std::size_t, std::size_t> part(std::size_t bytes, std::size_t j, std::size_t used) {
-        const auto stride = part_stride(bytes, used);
-        const auto begin = std::min(bytes, stride * j), end = j + 1U == used ? bytes : std::min(bytes, stride * (j + 1U));
-        return {begin, end - begin};
-    }
-    // The links' weights, when every one of the first `used` has one and they are not all equal (STRIX_DIST_GPU_WEIGHTED=0:
-    // never): part j ends at wire * (w_0 + .. + w_j) / total, rounded down to 64 bytes; the last part takes the rest.
-    // A cut that leaves a part empty, larger than a slot, or a last part too short for the header and one payload word
-    // keeps the equal parts (the same decision on both ranks: it depends only on the agreed weights and the size).
-    [[nodiscard]] std::optional<std::array<std::pair<std::size_t, std::size_t>, 8>> weighted_parts(std::size_t wire, std::size_t used) const {
-        static const bool on = strix::envcfg::flag("STRIX_DIST_GPU_WEIGHTED", true);
-        if (!on || used < 2U || !weighted(used)) return std::nullopt;
-        std::uint64_t total = 0;
-        for (std::size_t j = 0; j < used; ++j) total += links_[j].weight;
-        std::array<std::pair<std::size_t, std::size_t>, 8> out{};
-        std::uint64_t through = 0;
-        std::size_t begin = 0;
-        for (std::size_t j = 0; j < used; ++j) {
-            through += links_[j].weight;
-            const std::size_t end = j + 1U == used ? wire : static_cast<std::size_t>(static_cast<std::uint64_t>(wire) * through / total) & ~std::size_t{63};
-            if (end <= begin || end - begin > capacity_) return std::nullopt;
-            out[j] = {begin, end - begin};
-            begin = end;
-        }
-        if (out[used - 1U].second < gpu_direct_header_bytes + 4U) return std::nullopt;
-        return out;
-    }
-    [[nodiscard]] bool weighted(std::size_t used) const noexcept {
-        bool differ = false;
-        for (std::size_t j = 0; j < used; ++j) {
-            if (links_[j].weight == 0U) return false;
-            differ |= links_[j].weight != links_[0].weight;
-        }
-        return differ;
-    }
     // A failed exchange: say why, stop every queue (the peer's pending operations fail instead of waiting for
     // their deadline) and release the stream waiting on the flag with the failure value, which makes the gather
     // kernel trap before any later work can consume the data.
@@ -928,11 +895,11 @@ private:
         }
         // TX: the producer copy is complete as seen by the CPU before the controller may read the slot.
         const auto t0 = std::chrono::steady_clock::now();
-        // Poll the scatter's host-mapped record (no HIP call). The scatter's last block stores it after a system-scope
-        // release that follows every block's own system-scope release of its slot words and the header's
-        // (dist_gpu_direct_copy.hip), so seeing x.sequence there is the witness that the slot is complete as the
-        // controller reads it, wherever that release reaches memory. STRIX_DIST_GPU_EVENT_WITNESS=0 drops the producer
-        // event query that follows (a HIP runtime call, its lock shared with the caller's launches): see event_witness().
+        // Poll the scatter's host-mapped record (no HIP call), then confirm with the producer event. The record is
+        // stored by the scatter's last block after the header; in the incumbent scatter it does not order the slot
+        // stores of every wave, the event (the end of the kernel) does. STRIX_DIST_GPU_EVENT_WITNESS=0 drops the event
+        // query (a HIP runtime call, its lock shared with the caller's launches) and is admitted only with the scatter
+        // form whose every wave releases its stores before the record: see event_witness().
         if (x.tx) {
             const auto produced = [&] { return __atomic_load_n(produced_, __ATOMIC_ACQUIRE) >= x.sequence; };
             if (!dist::wait_until(deadline, produced, [&] { check_cancelled(); return false; }, [] { relax(); }))

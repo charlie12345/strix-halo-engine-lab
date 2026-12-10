@@ -8,6 +8,7 @@
 #include "strix/dist/host_copy.hpp"
 #include "strix/dist/transport_spec.hpp"
 #include "dist_crc32c_parallel.hpp"
+#include "dist_pairing_rules.hpp"
 #include "dist_crc32c_vector.hpp"
 #include "dist_latency_trace.hpp"
 #include "dist_stream_link.hpp"
@@ -380,6 +381,15 @@ using link::errno_text;  // the stream errors read the same on the raw and the i
 bool usb4_integrity_wanted() {
     return strix::envcfg::flag("STRIX_DIST_USB4_INTEGRITY", true, strix::EnvFlagMatch::exact);
 }
+// STRIX_DIST_SINGLE_CRC=1 (opt-in; unset: the two-pass payload CRC, the incumbent): the chunked host pipeline takes
+// the CRC-32C of each chunk from the links' piece CRCs and closes a collective with a seal (Communicator::Pipeline).
+// Both ranks must set it the same: the USB4 pairing refuses a mismatch by name, and the first chunk does where there
+// was no pairing.
+bool single_crc_wanted() { return strix::envcfg::flag("STRIX_DIST_SINGLE_CRC", false); }
+// STRIX_DIST_HOST_PIPELINED=1 (opt-in; unset: every chunk is an acknowledged exchange, the incumbent).
+bool host_pipelined_wanted() { return strix::envcfg::flag("STRIX_DIST_HOST_PIPELINED", false); }
+constexpr const char* single_crc_mismatch = "the ranks disagree on the single-CRC contract (STRIX_DIST_SINGLE_CRC must match on both ranks)";
+
 link::Options usb4_link_options(std::chrono::milliseconds timeout) {
     link::Options o;
     o.timeout = timeout;
@@ -516,9 +526,9 @@ public:
     // link::VerifiedExchange: the same exchanges, with the CRC-32C of each whole message folded from the piece CRCs of
     // the streams' links (digests_of) instead of a second pass over the buffers.
     void exchange_verified(std::span<const std::byte> out, std::span<std::byte> in, std::size_t eager_bytes,
-                           link::ExchangeDigests* digests) override {
+                           link::ExchangeDigests* digests, bool resendable) override {
         if (out.size() != in.size()) fail("usb4 exchange: both directions carry the same size");
-        run(&out, &in, nullptr, nullptr, small_spin_ && xport::SmallProgress::eligible(out.size()), eager_bytes);
+        run(&out, &in, nullptr, nullptr, small_spin_ && xport::SmallProgress::eligible(out.size()), eager_bytes, Bulk::none, resendable);
         if (digests) *digests = digests_of(out.size());
     }
     // A bulk chunk of a run on the stream threads: each writer returns once its part is handed to the driver (no wait for
@@ -827,9 +837,9 @@ private:
     // on_wire (if any) runs once, in the first pass after which every write is handed to the driver (the reads then wait
     // for the peer), or at the end.
     void eager(const std::span<const std::byte>* out, const std::span<std::byte>* in, std::size_t used, void (*on_wire)(void*) = nullptr,
-               void* context = nullptr, bool small_ordered = false) {
+               void* context = nullptr, bool small_ordered = false, bool resendable = false) {
         if (integrity_) {
-            eager_links(out, in, used, on_wire, context, small_ordered);
+            eager_links(out, in, used, on_wire, context, small_ordered, resendable);
             return;
         }
         std::array<std::span<const std::byte>, 8> wpart{};
@@ -924,19 +934,23 @@ private:
     }
     // The eager path over the integrity links: the same single-thread loop, in units. No acknowledgement wait: a small
     // message is copied, handed to the driver and the call returns; its ACK is read by a later call (Link::service).
+    // `resendable`: this message is kept (a copy) until acknowledged even with STRIX_DIST_USB4_SMALL_RESEND=0.
     void eager_links(const std::span<const std::byte>* out, const std::span<std::byte>* in, std::size_t used, void (*on_wire)(void*),
-                     void* context, bool small_ordered) {
+                     void* context, bool small_ordered, bool resendable = false) {
         std::array<bool, 8> wbusy{}, rbusy{};
         std::size_t open = 0, wopen = 0;
-        // The service thread keeps off these links until the call returns (no heap: the guards live in this frame). An
-        // exchange is this thread sending and receiving, so it is each link's only data thread: it takes the link
-        // outright (Link::Exclusive) and then moves the message without a lock, a queue entry or a copy. A one-way call
-        // may run beside the opposite direction's thread (a mux reader and its senders): it stays a plain user.
+        const bool keep = small_resend_ || resendable;
+        // The service thread keeps off these links until the call returns (no heap: the guards live in this frame).
+        // STRIX_DIST_USB4_EAGER_OWN=1 (opt-in): an exchange is this thread sending and receiving, so it is each link's
+        // only data thread: it takes the link outright (Link::Exclusive) and then moves the message without taking a
+        // lock again. A one-way call may run beside the opposite direction's thread (a mux reader and its senders): it
+        // stays a plain user, and so does every call with the switch unset (the incumbent: every step takes the locks).
+        const bool own_links = eager_own_ && out != nullptr && in != nullptr;
         std::array<std::optional<link::Link::Exclusive>, 8> own;
         const auto release_all = [&]() noexcept {
             for (std::size_t k = 0; k < used; ++k) own[k]->release();
         };
-        for (std::size_t k = 0; k < used; ++k) own[k].emplace(*links_[k], out != nullptr && in != nullptr);
+        for (std::size_t k = 0; k < used; ++k) own[k].emplace(*links_[k], own_links);
         for (std::size_t k = 0; k < used; ++k) {
             auto& st = stats_[k];
             if (out) {
@@ -944,7 +958,7 @@ private:
                 st.want_w.store(piece.size(), std::memory_order_relaxed);
                 st.done_w.store(0, std::memory_order_relaxed);
                 if (!piece.empty()) {
-                    on_link(k, [&] { own[k]->begin_send(piece, small_resend_, small_resend_); });
+                    on_link(k, [&] { own[k]->begin_send(piece, keep, keep); });
                     wbusy[k] = true;
                     ++open;
                     ++wopen;
@@ -1018,7 +1032,7 @@ private:
                 ~Reacquire() {
                     for (std::size_t i = 0; wanted && i < count; ++i) (void)guards[i]->acquire();
                 }
-            } reacquire{own, used, out != nullptr && in != nullptr};
+            } reacquire{own, used, own_links};
             const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
             auto slice = static_cast<int>(std::clamp<long long>(left, 0, 20));
             std::size_t n = 0, foreign = used;
@@ -1108,7 +1122,8 @@ private:
         fail_text(k, "usb4 stream " + names_[k] + ": " + what);
     }
     void run(const std::span<const std::byte>* out, const std::span<std::byte>* in, void (*on_wire)(void*) = nullptr,
-             void* context = nullptr, bool small_ordered = false, std::size_t eager_hint = 0, Bulk bulk = Bulk::none) {
+             void* context = nullptr, bool small_ordered = false, std::size_t eager_hint = 0, Bulk bulk = Bulk::none,
+             bool resendable = false) {
         if (poisoned_.load(std::memory_order_acquire)) {
             std::lock_guard lock(root_mutex_);
             fail("usb4 host transport: unusable after an earlier stream failure (" + (poison_.empty() ? root_ : poison_) + ")");
@@ -1125,7 +1140,7 @@ private:
                 eager_bytes_.fetch_add(size, std::memory_order_relaxed);
             }
             try {
-                eager(out, in, used, on_wire, context, small_ordered);
+                eager(out, in, used, on_wire, context, small_ordered, resendable);
                 return;
             } catch (...) {
                 if (!aborted_.load(std::memory_order_acquire))
@@ -1216,10 +1231,13 @@ private:
     std::chrono::milliseconds timeout_;
     bool integrity_ = true;
     std::vector<std::unique_ptr<link::Link>> links_;
-    // Eager (small) messages go without a copy (default since w5): damage to them is detected (header CRC, sequence,
-    // payload CRC-32C) and fails the transport by name instead of being repaired; each one saves a heap copy of at most
-    // the eager limit and an ACK unit. STRIX_DIST_USB4_SMALL_RESEND=1 restores the copy and the repair.
-    const bool small_resend_ = strix::envcfg::flag("STRIX_DIST_USB4_SMALL_RESEND", false);
+    // STRIX_DIST_USB4_SMALL_RESEND=0 (opt-in; default 1, the incumbent): eager (small) messages go without a copy.
+    // Damage to them is then detected (header CRC, sequence, payload CRC-32C) and fails the transport by name instead
+    // of being repaired; each one saves a heap copy of at most the eager limit and an ACK unit. A small message behind
+    // unacknowledged resendable pieces (a pipelined chunk) is kept with a copy whatever this says (Link::begin_send).
+    const bool small_resend_ = strix::envcfg::flag("STRIX_DIST_USB4_SMALL_RESEND", true);
+    // STRIX_DIST_USB4_EAGER_OWN=1 (opt-in; default 0, the incumbent): see eager_links().
+    const bool eager_own_ = strix::envcfg::flag("STRIX_DIST_USB4_EAGER_OWN", false);
     std::thread servicer_;
     std::mutex servicer_mutex_;
     std::atomic<bool> servicer_stop_{false};
@@ -1359,6 +1377,7 @@ struct Plan {
 static_assert(sizeof(Plan) == 128);
 constexpr std::uint32_t plan_joint = 1U;
 constexpr std::uint32_t plan_integrity_off = 2U;  // rank 0 runs without per-stream integrity (STRIX_DIST_USB4_INTEGRITY=0)
+constexpr std::uint32_t plan_single_crc = 4U;     // rank 0 runs the single-CRC pipeline contract (STRIX_DIST_SINGLE_CRC=1)
 
 template <class T> std::uint32_t body_crc(const T& value) {
     return crc32c(std::span<const std::byte>(reinterpret_cast<const std::byte*>(&value), offsetof(T, crc)));
@@ -1735,7 +1754,10 @@ bool same_plan(const Plan& a, const Plan& b) {
 }
 // Rank 0 sends the plan on its first stream; rank 1 echoes it after checking it.
 // With an integrity link the plan travels in its units (the probe already used that stream's sequence).
-void agree(int fd, std::uint32_t rank, Plan& plan, link::Link* l = nullptr) {
+// `single_crc`: this rank's STRIX_DIST_SINGLE_CRC. Rank 0 states it in the plan's flags (the caller set it), rank 1 in
+// pad[0] of its echo (v3 plans; zero when unset, so the bytes of an all-incumbent pairing are unchanged); each rank
+// refuses a peer that says otherwise, by name, before any collective runs.
+void agree(int fd, std::uint32_t rank, Plan& plan, link::Link* l = nullptr, bool single_crc = false) {
     plan.crc = body_crc(plan);
     const auto put = [&](const Plan& p) {
         if (!l) return write_plan(fd, p);
@@ -1748,15 +1770,21 @@ void agree(int fd, std::uint32_t rank, Plan& plan, link::Link* l = nullptr) {
         l->receive(std::span<std::byte>(reinterpret_cast<std::byte*>(&got), sizeof(got)));
         return check_plan(got, version);
     };
+    const bool contract = plan.version != 2U;  // v2 plans carry neither flags nor the echo word
     if (rank == 0U) {
         put(plan);
-        if (!same_plan(get(plan.version), plan)) fail("usb4 pairing: the peer did not echo the plan");
+        const auto echo = get(plan.version);
+        if (!same_plan(echo, plan)) fail("usb4 pairing: the peer did not echo the plan");
+        if (contract && (echo.pad[0] != 0U) != single_crc) fail(std::string("usb4 pairing: ") + single_crc_mismatch);
     } else {
         const auto theirs = get(plan.version);
         bool ok = theirs.count == plan.count;
         for (std::uint32_t i = 0; ok && i < plan.count; ++i) ok = theirs.index[i] == plan.index[i];
-        put(theirs);
+        Plan echo = theirs;
+        if (contract) echo.pad[0] = single_crc ? 1U : 0U;
+        put(echo);
         if (!ok) fail("usb4 pairing: the two ranks disagree on the streams");
+        if (contract && ((theirs.flags & plan_single_crc) != 0U) != single_crc) fail(std::string("usb4 pairing: ") + single_crc_mismatch);
         plan = theirs;
     }
 }
@@ -2137,19 +2165,21 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
         plan.version = hs.version;
         std::size_t plan_stream = accepted[0];
         if (hs.role == 0U) {
-            // Fastest cable first (default since w5; STRIX_DIST_USB4_FAST_CABLE_FIRST=0: rank 0's stream order): the
-            // striping order below starts with the first cable of this order, so a message on one stream (and the first
-            // of every k-stream subset) takes the cable with the higher link rate (sysfs, rank 0's view). Rank 1 keeps the
-            // order of this plan, so both ranks agree whatever their own sysfs says. Equal rates keep the index order.
-            if (strix::envcfg::flag("STRIX_DIST_USB4_FAST_CABLE_FIRST", true)) {
-                std::map<std::string, double> cable_gbps;
+            // STRIX_DIST_USB4_FAST_CABLE_FIRST=1 (opt-in; unset: rank 0's stream order, the incumbent): fastest cable
+            // first. The striping order below starts with the first cable of this order, so a message on one stream (and
+            // the first of every k-stream subset) takes the cable with the higher link rate (sysfs, rank 0's view). Rank 1
+            // keeps the order of this plan, so both ranks agree whatever their own sysfs says. Equal rates keep the
+            // index order (rules::fastest_cable_first).
+            if (strix::envcfg::flag("STRIX_DIST_USB4_FAST_CABLE_FIRST", false)) {
+                std::vector<std::string> cable;
+                std::vector<double> gbps;
                 for (const auto i : accepted) {
-                    auto& g = cable_gbps[candidates[i].info.xdomain];
-                    g = std::max(g, candidates[i].info.link_gbps);
+                    cable.push_back(candidates[i].info.xdomain);
+                    gbps.push_back(candidates[i].info.link_gbps);
                 }
-                std::stable_sort(accepted.begin(), accepted.end(), [&](std::size_t a, std::size_t b) {
-                    return cable_gbps[candidates[a].info.xdomain] > cable_gbps[candidates[b].info.xdomain];
-                });
+                std::vector<std::size_t> sorted;
+                for (const auto position : rules::fastest_cable_first(cable, gbps)) sorted.push_back(accepted[position]);
+                accepted = std::move(sorted);
                 plan_stream = accepted[0];
             }
             plan.count = static_cast<std::uint32_t>(accepted.size());
@@ -2304,16 +2334,13 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
                 explicit_weights = true;
             }
             if (const char* t = strix::envcfg::text("STRIX_DIST_USB4_STREAMS"); transport_has(options.transport_capabilities, usb4_stream_table) && t && *t) parse_stream_table(t, weights.streams_up_to, weights.streams_count);
-            // Default joint since w5 wherever the route admits it and the open probe runs (probe_bytes != 0):
-            // STRIX_DIST_USB4_CALIBRATE=cable (any value but "joint") keeps the per-cable weights; =joint asks for it
-            // even without the open probe, as before.
-            const char* c = strix::envcfg::text("STRIX_DIST_USB4_CALIBRATE");
-            const bool joint = c && *c ? std::string(c) == "joint" : options.probe_bytes != 0U;
-            if (transport_has(options.transport_capabilities, usb4_joint_calibration) && joint && !explicit_weights && accepted.size() > 1U)
+            if (const char* c = strix::envcfg::text("STRIX_DIST_USB4_CALIBRATE"); transport_has(options.transport_capabilities, usb4_joint_calibration) && c && std::string(c) == "joint" && !explicit_weights && accepted.size() > 1U)
                 weights.flags |= plan_joint;
+            if (weights.version != 2U && single_crc_wanted()) weights.flags |= plan_single_crc;  // v2 plans carry no flags
         }
         link::Link* plan_link = integrity ? link_of.at(fds[0]) : nullptr;
-        agree(fds[0], hs.role, weights, plan_link);
+        const bool single_crc = single_crc_wanted();
+        agree(fds[0], hs.role, weights, plan_link, single_crc);
         if (weights.flags & plan_joint) {
             const std::size_t total = std::max<std::size_t>(options.probe_bytes, std::size_t{16} << 20U) * order.size();
             const auto barrier = [&] { token_exchange(fds[0], "usb4 joint probe barrier"); };
@@ -2334,24 +2361,21 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
                     const double gbps = static_cast<double>(parts[k]) * 8.0 / times[k][1] / 1e9;  // median of 3, one direction
                     weights.weight[k] = std::max<std::uint32_t>(1U, static_cast<std::uint32_t>(gbps * 1000.0));
                 }
-                // The streams of a cable cannot carry more than the cable: a measurement above 93 % of its link rate
-                // (a short probe that mostly filled buffers) is scaled back, so it cannot pull the split off the
-                // cables' real ratio. A cable without a known link rate keeps what was measured.
-                for (const auto& x : order) {
-                    std::uint64_t cable_sum = 0;
-                    double cap = 0.0;
-                    for (std::size_t k = 0; k < accepted.size(); ++k)
-                        if (const auto& info = candidates[accepted[k]].info; info.xdomain == x) {
-                            cable_sum += weights.weight[k];
-                            cap = static_cast<double>(info.link_gbps) * 930.0;
-                        }
-                    if (cap < 1.0 || static_cast<double>(cable_sum) <= cap) continue;
-                    for (std::size_t k = 0; k < accepted.size(); ++k)
-                        if (candidates[accepted[k]].info.xdomain == x)
-                            weights.weight[k] = std::max<std::uint32_t>(
-                                1U, static_cast<std::uint32_t>(static_cast<double>(weights.weight[k]) * cap / static_cast<double>(cable_sum)));
+                // STRIX_DIST_USB4_CABLE_CEILING=N (opt-in, per mille of the cable's link rate; unset or 0: no ceiling, the
+                // incumbent): the streams of a cable cannot carry more than the cable, so a measurement above the
+                // ceiling (a short probe that mostly filled buffers) is scaled back and cannot pull the split off the
+                // cables' real ratio. The ceiling is the operator's declaration for the link's line coding; none is
+                // compiled in. A cable without a known link rate keeps what was measured (rules::apply_cable_ceiling).
+                if (const auto ceiling = strix::envcfg::number<std::uint32_t>("STRIX_DIST_USB4_CABLE_CEILING", 0U, 0U, 1000U)) {
+                    std::vector<std::string> cable;
+                    std::vector<double> gbps;
+                    for (const auto i : accepted) {
+                        cable.push_back(candidates[i].info.xdomain);
+                        gbps.push_back(candidates[i].info.link_gbps);
+                    }
+                    rules::apply_cable_ceiling(std::span<std::uint32_t>(weights.weight, accepted.size()), cable, gbps, ceiling);
                 }
-                agree(fds[0], hs.role, weights, plan_link);  // rank 0's measurement decides
+                agree(fds[0], hs.role, weights, plan_link, single_crc);  // rank 0's measurement decides
             }
         }
         std::vector<std::string> names;
@@ -2443,14 +2467,17 @@ public:
 // carries the unchanged payload CRC plus the complete collective identity and its
 // offset/total/version; a failed chunk never becomes visible to a consumer kernel.
 //
-// Over a transport whose links verify every piece in place (link::VerifiedExchange, verifies_delivery()):
-//  - single CRC (STRIX_DIST_SINGLE_CRC=0: off): the chunk payloads are not read a second time. The links already
+// Over a transport whose links verify every piece in place (link::VerifiedExchange, verifies_delivery()), two opt-in
+// forms (both off unless set: the incumbent reads every chunk payload for its CRC on both ranks and acknowledges
+// every chunk):
+//  - single CRC (STRIX_DIST_SINGLE_CRC=1): the chunk payloads are not read a second time. The links already
 //    computed the CRC-32C of every piece over these same staging buffers and delivered only pieces whose CRC and
 //    sequence matched; their folded digests give the CRC-32C of each whole chunk message, and the collective ends with
 //    a seal exchange that compares the CRC-32C of everything this rank received with what the peer says it sent
-//    (and the identity of the collective). Chunk trailers carry trailer_link_digest instead of a payload CRC; both
-//    ranks must agree (a mismatch is a named error at the first chunk).
-//  - pipelined chunks (STRIX_DIST_HOST_PIPELINED=0: off): a chunk's exchange returns when its bytes are handed to
+//    (and the identity of the collective). The seal is sent resendable whatever the small-message policy. Chunk
+//    trailers carry trailer_link_digest instead of a payload CRC; both ranks must agree (the USB4 pairing refuses a
+//    mismatch; without a pairing it is a named error on the exchange thread at the first chunk).
+//  - pipelined chunks (STRIX_DIST_HOST_PIPELINED=1): a chunk's exchange returns when its bytes are handed to
 //    the driver and the peer's chunk has arrived, without the wait for the peer's acknowledgement; the staging slab
 //    stays resendable in place and the collective settles once, after its last chunk.
 inline constexpr std::uint32_t trailer_link_digest = 4U;  // Trailer::flags: the payload CRC is the links' folded digest
@@ -2497,8 +2524,8 @@ public:
     Pipeline(std::size_t bytes, std::size_t size, bool overlap_default, Transport* transport)
         : chunk(size), capacity(bytes), crc_overlap_default(overlap_default) {
         if (transport && transport->verifies_delivery()) links = dynamic_cast<link::VerifiedExchange*>(transport);
-        single_crc = links && strix::envcfg::flag("STRIX_DIST_SINGLE_CRC", true);
-        pipelined = links && strix::envcfg::flag("STRIX_DIST_HOST_PIPELINED", true);
+        single_crc = links && single_crc_wanted();
+        pipelined = links && host_pipelined_wanted();
         const auto count = (capacity - 1U) / chunk + 1U;
         const auto allocation = capacity + count * sizeof(Trailer);
         try {
@@ -2621,9 +2648,9 @@ Communicator::Communicator(Group group, std::unique_ptr<Transport> transport, st
     // A deferred CRC hands the payload over before it is checked: only over a transport that verified the bytes
     // already (both ranks agree, the integrity mode is in the pairing plan). Otherwise each payload is checked first.
     if (!transport_->verifies_delivery()) crc_defer_ = false;
-    {  // default 4 MiB chunks (1 MiB before the pipelined chunks: =1048576 restores it); =0: one piece
+    {  // default 1 MiB chunks (w5); =0: one piece
         const char* v = strix::envcfg::text("STRIX_DIST_HOST_CHUNK_BYTES");
-        const auto chunk = v && *v ? static_cast<std::size_t>(std::stoull(v)) : (transport_has(group_.transport_capabilities, host_chunk_default) ? std::size_t{4} << 20U : std::size_t{0});
+        const auto chunk = v && *v ? static_cast<std::size_t>(std::stoull(v)) : (transport_has(group_.transport_capabilities, host_chunk_default) ? std::size_t{1048576} : std::size_t{0});
         if (chunk && (chunk < 65536U || chunk > (16U << 20U) || chunk % 64U))
             throw std::invalid_argument("STRIX_DIST_HOST_CHUNK_BYTES: 0 or a multiple of 64 in [65536,16777216]");
         if (chunk && max_bytes_ > chunk) pipeline_ = std::make_unique<Pipeline>(max_bytes_, chunk, transport_has(group_.transport_capabilities, host_crc_overlap_default), transport_.get());
@@ -2747,18 +2774,30 @@ void Communicator::configure_routes() {
         routes_ = {Route{max_bytes_, false, 0}, Route{SIZE_MAX, true, 0}};
         return;
     }
-    // auto_loaded: the same measurement as auto, taken in the regime the routes are used in. A memory-read load
-    // runs on the device meanwhile (large exchanges overlap prefill compute, and the paths lose different amounts of
-    // their idle rate under it), and the small grid points leave a 200 us idle gap before each timed exchange (decode
-    // exchanges come after a compute gap, not back to back). Both ranks run it (each loads its own device).
+    // auto_loaded (opt-in): the same measurement as auto, taken in the regime the routes are used in. A memory-read
+    // load runs on the device meanwhile (large exchanges overlap prefill compute, and the paths lose different amounts
+    // of their idle rate under it), and the small grid points leave an idle gap before each timed exchange (decode
+    // exchanges come after a compute gap, not back to back). Both ranks run it (each loads its own device), with the
+    // same load: its size, batch, workgroups and gap are the operator's declaration for the pair's devices
+    // (STRIX_DIST_ROUTE_LOAD, rules::parse_route_load); none of them is compiled in, and the ranks' table messages
+    // carry the mode and the regime, so a rank calibrated otherwise is refused by name.
     const bool loaded = mode == "auto_loaded";
     if (mode != "auto" && !loaded) {
         set_routes(mode);
         return;
     }
+    rules::RouteLoad regime;
+    if (loaded) {
+        const char* declared = strix::envcfg::text("STRIX_DIST_ROUTE_LOAD");
+        if (!declared || !*declared)
+            throw std::invalid_argument("STRIX_DIST_ROUTE=auto_loaded needs the load declared for this pair's devices: "
+                                        "STRIX_DIST_ROUTE_LOAD=ring=BYTES,passes=N,blocks=N,gap_us=N,gap_up_to=BYTES (the same on both ranks)");
+        regime = rules::parse_route_load(declared);
+    }
+    const std::string calibration = loaded ? mode + " " + regime.text() : mode;
     struct RouteLoad {
-        const std::size_t bytes = std::size_t{128} << 20U;  // larger than the caches: every pass reads DRAM
-        const unsigned passes = 32U, blocks = 24U;          // launches per batch; workgroups per launch
+        std::size_t bytes = 0;            // the buffer every pass reads
+        unsigned passes = 0, blocks = 0;  // launches per batch; workgroups per launch
         hipStream_t stream{};
         void *ring = nullptr, *sink = nullptr;
         std::array<hipEvent_t, 2> tail{};
@@ -2797,7 +2836,12 @@ void Communicator::configure_routes() {
             if (stream) (void)hipStreamDestroy(stream);
         }
     } load;
-    if (loaded) load.start();
+    if (loaded) {
+        load.bytes = static_cast<std::size_t>(regime.ring_bytes);
+        load.passes = regime.passes;
+        load.blocks = regime.blocks;
+        load.start();
+    }
     routes_ = {Route{SIZE_MAX, true, 0}};
     std::vector<std::size_t> grid;
     for (std::size_t g : {std::size_t{64}, std::size_t{1024}, std::size_t{4096}, std::size_t{20480}, std::size_t{65536}, std::size_t{163840},
@@ -2828,8 +2872,8 @@ void Communicator::configure_routes() {
                 check(hipStreamSynchronize(s), "route calibration");
                 if (loaded) {
                     load.feed();
-                    if (g <= 163840U)
-                        for (const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(200);
+                    if (g <= regime.gap_up_to)
+                        for (const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(regime.gap_us);
                              std::chrono::steady_clock::now() < until;)
                             cpu_relax();
                 }
@@ -2860,12 +2904,17 @@ void Communicator::configure_routes() {
     (void)hipStreamDestroy(s);
     // The lower endpoint's table, as a fixed-size message (both endpoints send the same size).
     std::vector<std::byte> out(1024), in(1024);
-    const auto mine = table.str();
+    // A plain `auto` calibration sends its table alone (the incumbent bytes); a loaded one states its mode and regime.
+    const auto mine = rules::route_table_message(calibration, table.str());
     if (mine.size() >= out.size()) throw std::logic_error("route table too long");
     std::memcpy(out.data(), mine.data(), mine.size());
     transport_->exchange(out, in);
-    const auto* peer = reinterpret_cast<const char*>(in.data());
-    routes_ = parse_routes(group_.link_rank() == 0U ? mine : std::string(peer, strnlen(peer, in.size())));
+    const auto* peer_text = reinterpret_cast<const char*>(in.data());
+    const auto peer = rules::parse_route_table_message(std::string(peer_text, strnlen(peer_text, in.size())));
+    if (peer.mode != calibration)
+        throw std::runtime_error("dist routes: the ranks calibrated differently (this rank: " + calibration + "; peer: " + peer.mode +
+                                 "): STRIX_DIST_ROUTE and STRIX_DIST_ROUTE_LOAD must match on both ranks");
+    routes_ = parse_routes(group_.link_rank() == 0U ? table.str() : peer.table);
     for (const auto& r : routes_)
         if (!r.direct && r.up_to > max_bytes_) throw std::runtime_error("route table sends " + std::to_string(r.up_to) + " B over the host path (max " +
                                                                          std::to_string(max_bytes_) + ")");
@@ -3313,8 +3362,7 @@ void Communicator::start_pipeline(hipStream_t stream, const void* local, std::si
             peer.request != sent.request || peer.bytes != n || peer.rank != group_.peer_rank() || peer.tag != sent.tag || peer.layer != sent.layer ||
             !std::equal(std::begin(peer.reserved), std::end(peer.reserved), std::begin(sent.reserved)))
             throw std::runtime_error("dist pipeline: peer chunk identity/offset/geometry mismatch");
-        if (q.single_crc != ((peer.flags & trailer_link_digest) != 0U))
-            throw std::runtime_error("dist pipeline: the ranks disagree on the single-CRC contract (STRIX_DIST_SINGLE_CRC)");
+        if (q.single_crc != ((peer.flags & trailer_link_digest) != 0U)) throw std::runtime_error(std::string("dist pipeline: ") + single_crc_mismatch);
         // Single CRC: every piece of this chunk was checked in place by its link before the exchange returned (CRC-32C
         // and sequence); the whole collective is compared once more at its seal.
         if (!q.single_crc && peer.crc32c != crc32c({q.receive + slot, n})) throw std::runtime_error("dist pipeline: payload CRC mismatch");
@@ -3398,11 +3446,20 @@ void Communicator::start_pipeline(hipStream_t stream, const void* local, std::si
             link::ExchangeDigests digests;
             peer_wait_.measure(tag_.kind, [&] {
                 if (q.pipelined) q.links->exchange_pipelined(out, in, at + q.chunk >= bytes_, q.single_crc ? &digests : nullptr);
-                else if (q.single_crc) q.links->exchange_verified(out, in, 0, &digests);
+                else if (q.single_crc) q.links->exchange_verified(out, in, 0, &digests, false);
                 else transport_->exchange(out, in);
             });
             q.wire += std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
             latency::mark("chunk_transport_end", at);
+            if (k == 0U && q.links) {
+                // Both ranks must run the same contract. The first chunk says which the peer runs (its trailer was
+                // verified by the links); a mismatch stops both ranks here, by name, on the exchange thread: the
+                // single-CRC rank would otherwise wait in a seal exchange the other rank never starts.
+                Trailer first;
+                std::memcpy(&first, q.receive + slot + n, sizeof(first));
+                if (first.magic == trailer_magic && q.single_crc != ((first.flags & trailer_link_digest) != 0U))
+                    throw std::runtime_error(std::string("dist pipeline: ") + single_crc_mismatch);
+            }
             if (q.single_crc) {
                 // A link without a complete digest (it cannot happen on a healthy stream) costs the pass it saved:
                 // the seal always compares exact CRC-32Cs.
@@ -3428,7 +3485,9 @@ void Communicator::start_pipeline(hipStream_t stream, const void* local, std::si
             seal.bytes = bytes_; seal.rank = group_.rank; seal.tag = tag_.kind; seal.layer = tag_.layer;
             seal.flags = trailer_link_digest; seal.crc32c = sent_crc;
             seal.reserved[0] = pipeline_seal_record; seal.reserved[1] = chunks; seal.reserved[2] = bytes_; seal.reserved[3] = q.chunk;
-            q.links->exchange_verified(std::as_bytes(std::span(&seal, 1)), std::as_writable_bytes(std::span(&peer, 1)), 0, nullptr);
+            // Resendable whatever STRIX_DIST_USB4_SMALL_RESEND says: with pipelined chunks the seal follows chunks that
+            // are not acknowledged yet, and a lost frame in one of them is repaired by sending it and the seal again.
+            q.links->exchange_verified(std::as_bytes(std::span(&seal, 1)), std::as_writable_bytes(std::span(&peer, 1)), 0, nullptr, true);
             if (peer.magic != trailer_magic || peer.epoch != seal.epoch || peer.plan != seal.plan || peer.sequence != seal.sequence ||
                 peer.request != seal.request || peer.bytes != seal.bytes || peer.rank != group_.peer_rank() || peer.tag != seal.tag ||
                 peer.layer != seal.layer || peer.flags != seal.flags ||

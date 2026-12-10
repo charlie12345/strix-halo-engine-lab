@@ -56,7 +56,7 @@ full-workload gate; confirmed in a combined measurement.
 | setting | default | qualification effect |
 |---|---|---|
 | `STRIX_DIST_CRC_PARALLEL`, `STRIX_DIST_HOST_CRC_OVERLAP` | on | hp: R6 -1.37 %, N8 -1.77 %, TTFT 2K/8K/32K -1.15/-1.24/-0.89 % |
-| `STRIX_DIST_HOST_CHUNK_BYTES` | 4194304 with pipelined single-CRC chunks, pending its pair qualification (`=1048576`: the qualified 1 MiB; `=0`: one piece) | part of hp (qualified at 1048576) |
+| `STRIX_DIST_HOST_CHUNK_BYTES` | 1048576 (`=0`: one piece) | part of hp |
 | `STRIX_DS41_ENGRAM_PAYLOAD_CACHE` | on (`_MIB` caps the budget) | TTFT -0.66/-1.17/-1.63 %, decode equal |
 | `STRIX_DS41_ENGRAM_F16_PF` | on for prefill Engram pieces of 32..8192 rows except 49..64 (full aligned F16 view; `=0` off, read per call) | 48 x 64 tile with next-slab register prefetch, bit-identical to enqueue_f16_rows for finite F16 weights; isolated projection 0.86x at 512-4096 rows (1024: 88.1 -> 75.8 ms), 0.87x at 8192, 0.87x / 0.94x at 128 / 256, 0.54x at 32; with the exact fused multiply-add on, every piece uses 48 x 64 (1056 / 2048 rows up to -3.8 % vs 48 x 32); separate-only pieces <= 2048 rows use a 48 x 32 512-thread tile (1056 / 2048 rows 0.998x / 0.992x of 48 x 64; `STRIX_DS41_ENGRAM_PF_TILE=48` / `=48x32` force a tile) |
 | `STRIX_DS41_ENGRAM_PF_FMA` | on for prefill Engram pieces on the 48 x 64 tile (every admitted row count; not under graph capture, on the per-thread default stream, or with `STRIX_DS41_ENGRAM_PF_TILE=24` / `=48x32`; `=0` off, read per call) | exact fused multiply-add for finite F16 weights x BF16 inputs that are zero or 2^-100 <= |x| < 2^101 (a per-call scan routes any other input to the separate form; bit-identical); isolated 8192-row projection 642.9 -> 613.6 ms (-4.5 %) |

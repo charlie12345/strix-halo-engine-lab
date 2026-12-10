@@ -7056,6 +7056,18 @@ void qsa_window_select_witness(unsigned rows, bool committed) {
     if (!printed.exchange(true))
         std::fprintf(stderr, "qsa window select maxima rows=%u storage=%s\n", rows, committed ? "committed-scratch" : "window-pool");
 }
+// A requested window selection that cannot run is a recorded decline (strix-decline/v1, process log), never a silent
+// fallback: the committed pool's selector scratch holds maxima_stride() group maxima per row, and a context with more
+// 4-block groups than that keeps select_rows_kernel (same set, order and -inf writes). Recorded once per process, at
+// the first window that exceeds the stride; the reason names the stride only, so growing contexts add no records.
+void qsa_window_select_declined(unsigned rows, std::uint32_t groups, std::uint32_t stride) {
+    static std::atomic<bool> recorded{false};
+    if (recorded.exchange(true)) return;
+    static_cast<void>(strix::profile::record_decline({"STRIX_QSA_WINDOW_SELECT", "1", "select_rows_kernel",
+        strix::profile::DeclineOrigin::backend, "phase=verify-window rows=" + std::to_string(rows),
+        "context block groups exceed the committed pool's maxima stride " + std::to_string(stride) +
+        " (first declined at " + std::to_string(groups) + " groups)"}, std::cerr));
+}
 template <unsigned Rows>
 void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexedAttentionLauncherConfig& config,
     unsigned parts = 7U, QsaPrefillPool* pool = nullptr, unsigned skip_inputs = 0U,
@@ -7546,7 +7558,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
                 window_select_lease = config.committed_pool->selector_lease(stream);
                 window_maxima = window_select_lease->scratch();
                 window_maxima_stride = config.committed_pool->maxima_stride();
-            }
+            } else qsa_window_select_declined(Rows, groups, config.committed_pool->maxima_stride());
         } else if (config.window_pool) {
             window_maxima = qsa_window_pool_maxima(*config.window_pool, Rows * groups);
             window_maxima_stride = groups;

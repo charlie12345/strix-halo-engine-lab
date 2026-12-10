@@ -980,6 +980,29 @@ struct HipKnownPrefixWindow::Impl {
                 pp_seam_tokens.size() != seam_tokens.size() || !std::equal(pp_seam_tokens.begin(), pp_seam_tokens.end(), seam_tokens.begin())) {
                 throw std::invalid_argument("layer-split resume requires the same owner's saved tile, tokens and position");
             }
+            // Resolve every row before the fence: the dispatch contexts and the three buffer addresses of a row are
+            // host arena views (no device read, no stream work), so the host builds them while the device is still
+            // running the frame's kernels instead of after it has gone idle. Nothing is enqueued here; the copies
+            // below stay behind the fence, in the same order on the same stream.
+            const std::array<std::size_t, 3> seam_lengths{
+                seam_geometry.hc_bytes(), seam_geometry.attention_bytes(), seam_geometry.coefficient_bytes()};
+            std::array<std::vector<std::uintptr_t>, 3> seam_rows_at;
+            for (auto& addresses : seam_rows_at) addresses.reserve(seam_rows);
+            for (std::uint32_t seam_row = 0; seam_row < seam_rows; ++seam_row) {
+                const auto hc_dispatch = hc_context(seam_row);
+                const auto inject_dispatch = inject_context(seam_row);
+                if (hc_dispatch.op != seam_op)
+                    throw std::invalid_argument("PP seam requires one hyperconnection mix boundary for every row");
+                const std::array<ExecutionBufferAddress, 3> seam_sources{
+                    resolve_dispatch_read(hc_dispatch, 0), resolve_dispatch_write(hc_dispatch, 0),
+                    resolve_dispatch_read(inject_dispatch, 2)};
+                for (std::size_t seam_part = 0; seam_part < seam_sources.size(); ++seam_part) {
+                    const auto& seam_source = seam_sources[seam_part];
+                    if (!seam_source.address || seam_source.bytes < seam_lengths[seam_part])
+                        throw std::invalid_argument("layer-split seam buffer is smaller than its wire component");
+                    seam_rows_at[seam_part].push_back(seam_source.address);
+                }
+            }
             // Fence detached producers before packing a slot. layer-split remains synchronous;
             // pair prefill copies its immutable snapshot on the separate per-slot stream.
             auto* const pair_timeline = pair_frame ? pair_context.timeline : nullptr;
@@ -991,38 +1014,21 @@ struct HipKnownPrefixWindow::Impl {
             if (pair_timeline) pair_timeline->add_since(pair_row, qwen_pp::pt_seam_fence, pair_fence_start);
             const auto pair_pack_start = pair_timeline ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const auto seam_stream = hip_execution_stream();
-            // Pair seam: resolve every row first; a component whose rows sit at one constant device stride is moved
-            // with one strided copy (same bytes, same order on the stream) instead of seam_rows small copies.
-            std::array<std::vector<std::uintptr_t>, 3> seam_rows_at;
+            // Pair seam: a component whose rows sit at one constant device stride is moved with one strided copy
+            // (same bytes, same order on the stream) instead of seam_rows small copies.
             const bool seam_batched = pair_frame && pair_frame->staging && seam_rows > 1U;
-            if (seam_batched) for (auto& addresses : seam_rows_at) addresses.reserve(seam_rows);
-            for (std::uint32_t seam_row = 0; seam_row < seam_rows; ++seam_row) {
-                const auto hc_dispatch = hc_context(seam_row);
-                const auto inject_dispatch = inject_context(seam_row);
-                if (hc_dispatch.op != seam_op)
-                    throw std::invalid_argument("PP seam requires one hyperconnection mix boundary for every row");
-                const std::array<ExecutionBufferAddress, 3> seam_sources{
-                    resolve_dispatch_read(hc_dispatch, 0), resolve_dispatch_write(hc_dispatch, 0),
-                    resolve_dispatch_read(inject_dispatch, 2)};
-                const std::array<std::size_t, 3> seam_lengths{
-                    seam_geometry.hc_bytes(), seam_geometry.attention_bytes(), seam_geometry.coefficient_bytes()};
+            if (!seam_batched) for (std::uint32_t seam_row = 0; seam_row < seam_rows; ++seam_row) {
                 std::size_t seam_offset = static_cast<std::size_t>(seam_row) * seam_geometry.row_bytes();
-                for (std::size_t seam_part = 0; seam_part < seam_sources.size(); ++seam_part) {
-                    const auto& seam_source = seam_sources[seam_part];
-                    if (!seam_source.address || seam_source.bytes < seam_lengths[seam_part])
-                        throw std::invalid_argument("layer-split seam buffer is smaller than its wire component");
+                for (std::size_t seam_part = 0; seam_part < seam_rows_at.size(); ++seam_part) {
                     auto* seam_host = (pair_frame ? pair_frame->payload.data() : pp_seam_bytes.data()) + seam_offset;
-                    auto* seam_device = reinterpret_cast<void*>(seam_source.address);
-                    if (seam_batched) seam_rows_at[seam_part].push_back(seam_source.address);
-                    else if (pair_frame && pair_frame->staging) pair_frame->staging->copy(save, seam_offset, seam_device, seam_lengths[seam_part]);
+                    auto* seam_device = reinterpret_cast<void*>(seam_rows_at[seam_part][seam_row]);
+                    if (pair_frame && pair_frame->staging) pair_frame->staging->copy(save, seam_offset, seam_device, seam_lengths[seam_part]);
                     else if (save) hip_check(hipMemcpyAsync(seam_host, seam_device, seam_lengths[seam_part], hipMemcpyDeviceToHost, seam_stream), "layer-split save seam");
                     else hip_check(hipMemcpyAsync(seam_device, seam_host, seam_lengths[seam_part], hipMemcpyHostToDevice, seam_stream), "layer-split load seam");
                     seam_offset += seam_lengths[seam_part];
                 }
             }
             if (seam_batched) {
-                const std::array<std::size_t, 3> seam_lengths{
-                    seam_geometry.hc_bytes(), seam_geometry.attention_bytes(), seam_geometry.coefficient_bytes()};
                 std::size_t seam_part_offset = 0;
                 for (std::size_t seam_part = 0; seam_part < seam_rows_at.size(); ++seam_part) {
                     const auto& addresses = seam_rows_at[seam_part];

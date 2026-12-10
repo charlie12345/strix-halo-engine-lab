@@ -9,9 +9,16 @@ namespace strix::qsa_cache_only {
 
 // STRIX_QSA_CACHE_ONLY (default on; =0, the baseline, STRIX_QPF2K_DEFAULTS=0 or a GSQ model keep the full step): the known
 // prefill runtime marks the last layer's indexed-attention step of a headless block that stops after it (STRIX_PREFILL_PIPE
-// bit 64, no step observer), or the prefix rows of the final block's terminal-row QSA cone (opt-in STRIX_QSA_FINAL_CONE=1).
-// Nothing reads those rows' attention outputs, so the QSA prefill launcher writes only the layer's persistent
-// state: the required input projections (index_k, k, v), the k norm and rotation, and the raw index-key / KV append.
+// bit 64, no observer of the dropped tail), or the prefix rows of the final block's terminal-row QSA cone (opt-in
+// STRIX_QSA_FINAL_CONE=1). Nothing reads those rows' attention outputs, so the QSA prefill launcher writes only the layer's
+// persistent state: the required input projections (index_k, k, v), the k norm and rotation, and the raw index-key / KV append.
+//
+// Where it executes: target-only routes (--no-mtp / STRIX_MTP=0). On the default route the drafter is bound and its
+// MTP tap observes the last MLP injection of every prefill block, which sits in the tail this cut would drop, so the
+// step is never marked there and the full step runs: "default on" is the switch's value, not a statement that the
+// default command executes it. STRIX_QSA_CACHE_ONLY_SKIP_Q and STRIX_QSA_FINAL_CONE below inherit the same condition
+// (the terminal-row cone stops at the observed tap, not at the indexed-attention step). No receipt or estimate for
+// the default command may credit any of the three.
 inline bool enabled() noexcept { return qpf2k::long_context_item_enabled("STRIX_QSA_CACHE_ONLY"); }
 
 // QSA input projection matrix bitmask matching {index_q, index_k, q, k, v}.

@@ -900,7 +900,8 @@ std::vector<float> Engine::Impl::prefill_out_logits(std::size_t want) {
     std::vector<float> out(nr * vn);
     for (std::size_t r0 = 0; r0 < nr; r0 += kGatherRows) {
         const std::size_t n = std::min(kGatherRows, nr - r0);
-        lib.mm(head, src + r0 * kHidden, logits, n, false);
+        if (!hybrid_head_rows(src + r0 * kHidden, n, logits, ::strix::weight::hybrid_rot_lut::Pass::prefill, nullptr))
+            lib.mm(head, src + r0 * kHidden, logits, n, false);
         hip_ok(hipMemcpy(out.data() + r0 * vn, logits, n * vn * 4, hipMemcpyDeviceToHost), "out logits copy");
     }
     return out;

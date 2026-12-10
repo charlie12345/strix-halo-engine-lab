@@ -46,6 +46,8 @@
 #include "glm/engine/glm_fast_i4_defaults.hpp"
 #include "glm/engine/glm_fast_i4_pack.hpp"
 #include "glm/engine/glm_sp4_attn.hpp"
+#include "glm/load/glm_hybrid_rot_lut.hpp"
+#include "strix/hip_hybrid_rot_lut_overlay.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/weight/lowbit_pack.hpp"
 #include "core/host_free_memory.hpp"
@@ -495,6 +497,18 @@ struct Engine::Impl {
 
     void load_hc(LayerW& w, unsigned l);
     void bind_sp4_decode();
+    // STRIX_HYBRID_ROT_LUT_PACK (strix/weight/hybrid_rot_lut_overlay.hpp, glm/load/glm_hybrid_rot_lut.hpp): this rank's
+    // vocabulary slice of a rot-lut head next to the EXL3 image. Off (the default): hybrid_head is empty and run_head is
+    // the trellis head call, unchanged. The routed experts are never in the overlay.
+    ::strix::hip_rot_lut::HybridDevice hybrid;
+    ::strix::hip_rot_lut::HybridDevice::HeadWindow hybrid_head{};
+    void bind_hybrid_rot_lut();
+    // Head of `count` final-normed rows: [count][kHidden] FP32 -> out [count][vocab_n].
+    void run_head(const float* in, float* out, unsigned count, hipStream_t s,
+                  ::strix::weight::hybrid_rot_lut::Pass pass = ::strix::weight::hybrid_rot_lut::Pass::decode) {
+        if (hybrid_head && hybrid.launch(hybrid_head.view, hybrid_head.role, pass, in, count, out, s)) return;
+        lib.run(head, in, out, count, s);
+    }
     void bind_hc_bank();
     glm::pf::HcProjection hc_projection(const HcSite& site) const { return glm::pf::HcProjection(opt.prefill_hc_wmma, site.fn16); }
     void load_dsa(LayerW& w, const std::string& a);
@@ -727,7 +741,7 @@ struct Engine::Impl {
         const std::size_t begin = std::max(first, dump.first);
         for (std::size_t pos = begin; pos < end; pos += dump.block) {
             const auto count = static_cast<unsigned>(std::min(dump.block, end - pos));
-            lib.run(head, normalized(pos - first, count), logits, count, stream);
+            run_head(normalized(pos - first, count), logits, count, stream, ::strix::weight::hybrid_rot_lut::Pass::prefill);
             hip_ok(hipMemcpyAsync(dump.logits.data() + (pos - dump.first) * vocab_n, logits,
                                   std::size_t{count} * vocab_n * sizeof(float), hipMemcpyDeviceToHost, stream),
                    "score logits");

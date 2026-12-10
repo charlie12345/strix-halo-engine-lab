@@ -456,6 +456,7 @@ LoadReport Engine::Impl::load() {
     lib.release_staging();
     alloc();
     load_sp4_decode();
+    load_hybrid_rot_lut(v0);
     if (const char* mo = strix::envcfg::text("STRIX_MM_MOMENTS_OUT"); mo != nullptr && *mo != '\0' && opt.rank == 0)
         mom_tap = std::make_unique<sp4attn::MomentTap>(mo, kP, kLayers, kHidden);
     require_invariant_dense();  // reject an unexecutable identity before receipts or inference
@@ -899,6 +900,29 @@ void Engine::Impl::load_sp4_decode() {
     std::printf("mm rank %u: decode-sp4 on (attention %s, head %s; pack %s, identity %s, +%.3f GiB resident next to the trellis image)\n",
                 opt.rank, sp4_attn_on ? "yes" : "no", sp4_head_on ? "yes" : "no", path.c_str(), id_hex.c_str(),
                 static_cast<double>(at) / 1073741824.0);
+    std::fflush(stdout);
+}
+
+// ---- STRIX_HYBRID_ROT_LUT_PACK: this rank's vocabulary slice of the overlay's head (shared contract and launch) --------
+// Every refusal is a strix-decline/v1 record of the shared contract; the incumbent head then serves every pass.
+void Engine::Impl::load_hybrid_rot_lut(std::uint64_t vocab_first) {
+    namespace hy = ::strix::weight::hybrid_rot_lut;
+    const hy::Request& request = hy::process_request();
+    if (!request.on() || !resident.head) return;
+    const std::string regime = ::strix::profile::decline_regime("load", 0U, 0U, {}, opt.rank);
+    if (sp4_head_on) {  // one decode image of the head at a time: the SP4 head was bound first
+        (void)::strix::profile::record_decline(hy::decline_of(request.pack, ::strix::profile::DeclineOrigin::conflict, regime,
+            "STRIX_MM_DECODE_SP4 already serves the head on this rank"), std::cerr);
+        return;
+    }
+    hybrid = ::strix::hip_rot_lut::HybridDevice::open(minimax::hybrid_rot_lut::kFamily, request, regime,
+                                                      static_cast<unsigned>(kGatherRows), std::cerr);
+    hybrid_head = hybrid.head_window(kVocab, kHidden, vocab_first, vn, std::cerr);
+    if (!hybrid_head) return;
+    std::printf("mm rank %u: hybrid rot-lut head on (%s, vocabulary [%llu, +%llu), serves %s, +%.3f GiB resident next to the "
+                "trellis image; routed experts unchanged)\n", opt.rank, hybrid.tag().c_str(),
+                static_cast<unsigned long long>(vocab_first), static_cast<unsigned long long>(vn),
+                std::string(hy::role_name(hybrid_head.role)).c_str(), static_cast<double>(hybrid.device_bytes()) / 1073741824.0);
     std::fflush(stdout);
 }
 

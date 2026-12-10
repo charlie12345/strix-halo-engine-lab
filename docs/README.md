@@ -145,6 +145,7 @@ work as it stood on their date; documents marked **Superseded** name their repla
 - [Paged KV and paged lookup binding](engine/paged-kv-binding.md): Opt-in switches, tier gates and identities of the paged KV pool and the paged trigram lookup, and the engine binding layers.
 - [Burst depth, paged lookup decode binding and the block drafter contract](engine/speculative/burst-depth-and-block-drafter-contract.md): Opt-in draft sources and schedules of the greedy decode route, their model declarations and tier gates.
 - [Engine multipliers on the model families](engine/family-multipliers.md): Opt-in family bindings of the paged KV switch, the burst gear, the paged lookup and the rot-lut pack, with their refusals and declines.
+- [Hybrid rot-lut overlay](engine/hybrid-rot-lut-overlay.md): Opt-in sidecar pack for the head, dense, shared-expert and drafter matrices of the large routed MoE families; routed experts keep their resident storage.
 - [Multi-row verify window: design and status](engine/speculative/verify-window-plan.md): Multi-row verify window design and status: profiling motivation, design, result, kernel work packages.
 
 ## Engine: scheduling

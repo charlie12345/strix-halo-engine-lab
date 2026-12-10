@@ -1,0 +1,79 @@
+# Hybrid rot-lut overlay
+
+Status: opt-in candidate arm. Host contract and its tests pass; every touched HIP unit compiles. No device run, no
+quality gate and no timing exist yet, so no profile column names it and nothing is on by default.
+
+The large routed MoE families keep their routed expert banks on the storage they load them in. The overlay replaces
+only the resident form of non-routed matrices with entries of a checked rot-lut pack
+(`rot-lut4-g32-v1` / `rot-lut6-g32-v1`, [pack loader](../../include/strix/weight/rot_lut_pack.hpp)).
+
+| Pack role | Matrices | In the overlay |
+|---|---|---|
+| `head` | vocabulary projection | yes |
+| `dense` | attention projections, dense FFN layers | yes |
+| `shared-expert` | the always-on expert of a MoE layer | yes |
+| `drafter` | a matrix read by draft passes only | yes, the target verifies every draft |
+| `expert` / `routed-expert` | routed expert banks | never: the pack is refused as a whole |
+
+Home: [contract](../../include/strix/weight/hybrid_rot_lut_overlay.hpp) (backend neutral) and
+[device half](../../include/strix/hip_hybrid_rot_lut_overlay.hpp) (HIP launches of the shared rot-lut launcher; no
+kernel of its own). A family supplies a tensor naming map and the matrices it has a launch site for.
+
+## Switches
+
+All are unset by default. Unset means the incumbent path, byte for byte.
+
+| Switch | Value | Meaning |
+|---|---|---|
+| `STRIX_HYBRID_ROT_LUT_PACK` | path | The pack. Unset, empty or `0`: off. |
+| `STRIX_HYBRID_ROT_LUT_CHECKPOINT` | 64 hex | SHA-256 of the source checkpoint the pack was coded from (its build receipt). Required. |
+| `STRIX_HYBRID_ROT_LUT_PACK_ID` | 64 hex | Pinned content identity of the pack. Optional. |
+| `STRIX_HYBRID_ROT_LUT_ROLES` | list | Any of `head,dense,shared-expert,drafter`. Default: all four. |
+| `STRIX_HYBRID_ROT_LUT_WIDE` | `off`, `f16` | `f16`: draft and prefill passes of 17 rows or more use the FP16 evaluation. Default `off`. |
+| `STRIX_HYBRID_ROT_LUT_EXACT_OPT_IN` | `0`, `1` | `1`: admit the overlay under the EXACT or quality profile as an explicit candidate arm. |
+| `STRIX_HYBRID_ROT_LUT_TIER` | `exact`, `fast`, `turbo`, `baseline` | The tier of the run. The family's defaults resolver exports it; unset is `exact`. |
+
+A parameter set without the pack, an unknown value, or a preset tier that differs from the resolved one is refused
+with the variable's name.
+
+## Admission
+
+1. Tier. A pack of 6-bit entries only needs FAST or TURBO. A pack with a 4-bit entry needs TURBO. EXACT and quality
+   need the explicit opt-in; the run then has the pack's identity, not EXACT. A baseline run refuses the overlay.
+2. Binding. The pack must be the checked container version, bound to the stated checkpoint digest and, when pinned,
+   to the stated content identity. Each bound matrix verifies its payload digest when it is mapped.
+3. Roles. Every entry must be a matrix of the family, labelled with the role the family gives it, with `K % 256 == 0`
+   and the declared shape. A head may also be labelled `drafter`: it then serves draft passes only. One routed bank,
+   router, norm or foreign tensor refuses the whole pack.
+4. Launch sites. A selected role without a launch site stays on its incumbent storage, with one record per role.
+
+Every refusal is one `strix-decline/v1` record with lever `hybrid_rot_lut` and effective value `incumbent`. Nothing
+is half bound.
+
+## Evaluations
+
+| Pass | Rows | Evaluation |
+|---|---|---|
+| decode, verify | any | integer (`rows_valu` up to 4 rows, `tile_iu8` up to 64; wider passes are cut into 64-row launches) |
+| draft, prefill | below 17, or wide route off | integer |
+| draft, prefill | 17 or more, wide route `f16` | FP16 (`tile_f16`), its own numerical identity |
+
+Decode and verify always use the integer evaluation, so a verify window reproduces the decode bits.
+
+## Family bindings
+
+| Family | Naming map | Launch site today |
+|---|---|---|
+| DeepSeek-V4.1 | [ds41_hybrid_rot_lut.hpp](../../include/strix/ds41_hybrid_rot_lut.hpp) | head, in the device forward (one rank and the pair) |
+| GLM-5.3 | [glm_hybrid_rot_lut.hpp](../../src/glm/load/glm_hybrid_rot_lut.hpp) | head, target and MTP draft head passes |
+| MiniMax-M3.1 | [mm_hybrid_rot_lut.hpp](../../src/minimax/engine/mm_hybrid_rot_lut.hpp) | head, target tiles, draft logits and prefill logits |
+
+Each rank launches its vocabulary slice as a row window of the one resident head. The dense and shared-expert roles
+are admitted by the contract and stay on their incumbent storage until their sites bind the shared launch. The
+DeepSeek serving batch forward has no head site yet and records a decline when the pack is requested.
+
+## Qualification still owed
+
+- Device parity and timing of the head site on each family (no-model bench first, then a model run).
+- Gate v2 on the pack arm against the exact path of the same engine, with the held-out manifests the pack was built
+  with. Until a gate verdict and a measured gain exist the overlay stays opt-in.

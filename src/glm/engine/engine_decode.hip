@@ -492,7 +492,8 @@ void Engine::Impl::enqueue_head(unsigned rows, unsigned* flags, unsigned flag_st
         }
         // The head workspace holds decode_rows rows; a wider verify runs it in row slices.
         ::strix::serve::for_each_row_tile(rows, decode_rows, [&](unsigned first, unsigned count) {
-            lib.run(head, key.input + std::size_t{first} * kHidden, logits + std::size_t{first} * vocab_n, count, stream);
+            run_head(key.input + std::size_t{first} * kHidden, logits + std::size_t{first} * vocab_n, count, stream,
+                     draft ? ::strix::weight::hybrid_rot_lut::Pass::draft : ::strix::weight::hybrid_rot_lut::Pass::decode);
         });
         D::argmax(logits, vocab_n, vocab0, amv, ami, flags, rows, stream, flag_stride);
     };

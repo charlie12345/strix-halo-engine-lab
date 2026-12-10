@@ -146,6 +146,18 @@ SITE_TIERS = {
     # A rot-lut pack changes the bits of every stage that consumes it: a 6-bit pack needs FAST or TURBO, a pack with
     # a 4-bit entry TURBO (tier_refusal in strix/weight/rot_lut_family.hpp). Listed at the lowest admitting tier.
     "STRIX_ROT_LUT_PACK": "fast",
+    # docs/engine/hybrid-rot-lut-overlay.md, include/strix/weight/hybrid_rot_lut_overlay.hpp. Opt-in candidate arm
+    # (unset: off). The pack and its parameters are listed at the lowest tier that admits a pack without the explicit
+    # opt-in (a 6-bit pack under FAST; tier_refusal() refuses a 4-bit entry below TURBO and everything under baseline).
+    "STRIX_HYBRID_ROT_LUT_PACK": "fast",
+    "STRIX_HYBRID_ROT_LUT_CHECKPOINT": "fast",
+    "STRIX_HYBRID_ROT_LUT_PACK_ID": "fast",
+    "STRIX_HYBRID_ROT_LUT_ROLES": "fast",
+    "STRIX_HYBRID_ROT_LUT_WIDE": "fast",
+    # The explicit candidate arm under the EXACT / quality profile: the run then has the pack's identity, not EXACT.
+    "STRIX_HYBRID_ROT_LUT_EXACT_OPT_IN": "fast",
+    # The tier word a family resolver exports for the engine's load; it selects nothing by itself.
+    "STRIX_HYBRID_ROT_LUT_TIER": "exact",
 }
 
 

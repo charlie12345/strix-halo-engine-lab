@@ -297,7 +297,7 @@ std::uint32_t Engine::Impl::prefill_chunked(std::uint32_t slot, std::span<const 
     const unsigned last = static_cast<unsigned>(rows.size() - 1);
     D::hc_final(X + static_cast<std::size_t>(last) * kHc * kHidden, hfin, 1, stream);
     D::GlmNorm::run(hfin, final_norm, D::WType::BF16, kHidden, kEps, hidden, 1, stream);
-    lib.run(head, hidden, logits, 1, stream);
+    run_head(hidden, logits, 1, stream, ::strix::weight::hybrid_rot_lut::Pass::prefill);
     D::argmax(logits, vocab_n, vocab0, amv, ami, flag, 1, stream);
     xch->argmax(amv, ami, flag, 1, stream);
     check_flag("head");
@@ -510,7 +510,7 @@ bool Engine::Impl::prefill_mtp_advance(std::uint32_t n, Exchange::MergeCtl& ctl,
         if (last != 0)
             hip_ok(hipMemcpyAsync(hidden, hidden + static_cast<std::size_t>(last) * kHidden, kHidden * 4,
                                   hipMemcpyDeviceToDevice, stream), "MTP prefill last hidden");
-        lib.run(head, hidden, logits, 1, stream);
+        run_head(hidden, logits, 1, stream, ::strix::weight::hybrid_rot_lut::Pass::prefill);
         D::argmax(logits, vocab_n, vocab0, amv, ami, flag, 1, stream);
         xch->argmax(amv, ami, flag, 1, stream);
         check_flag("head");
@@ -640,7 +640,7 @@ std::vector<Engine::MtpPrefillOut> Engine::Impl::prefill_mtp_group(std::span<con
             if (last != 0)
                 hip_ok(hipMemcpyAsync(hidden, hidden + static_cast<std::size_t>(last) * kHidden, kHidden * 4,
                                       hipMemcpyDeviceToDevice, stream), "MTP group last hidden");
-            lib.run(head, hidden, logits, 1, stream);
+            run_head(hidden, logits, 1, stream, ::strix::weight::hybrid_rot_lut::Pass::prefill);
             D::argmax(logits, vocab_n, vocab0, amv, ami, flag, 1, stream);
             xch->argmax(amv, ami, flag, 1, stream);
             check_flag("head");

@@ -1,6 +1,7 @@
 #include "batch_forward_impl.hpp"
 #include "xport/decode_eager.hpp"
 #include "strix/profile/decline.hpp"
+#include "strix/weight/hybrid_rot_lut_overlay.hpp"
 #include <iostream>
 
 namespace strix::deepseek41 {
@@ -686,6 +687,12 @@ BatchForward::BatchForward(const std::filesystem::path& gguf, const BatchForward
             m.device_sampler = std::make_unique<HipTokenSamplerDevice>(c.vocab_size, max_rows);
             m.workspace += HipTokenSamplerDevice::scratch_bytes(c.vocab_size, max_rows);
         }
+    }
+    if (strix::weight::hybrid_rot_lut::process_request().on()) {
+        namespace hy = strix::weight::hybrid_rot_lut;
+        (void)strix::profile::record_decline(hy::decline_of(hy::process_request().pack, strix::profile::DeclineOrigin::backend,
+            strix::profile::decline_regime("load", 0U, 0U, {}, options.rank),
+            "the deepseek41 batch forward has no hybrid head launch site: the model's head serves every lane"), std::cerr);
     }
     if (m.headout) {
         m.head_rows = Dev<float>(m.trellis_head.size() * W * m.trellis_head.front().first.count);

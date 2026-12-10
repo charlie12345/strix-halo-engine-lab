@@ -1,6 +1,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/ds41_fast_profile.hpp"
 #include "strix/ds41_decode_xport.hpp"
+#include "strix/ds41_hybrid_rot_lut.hpp"
 #include <map>
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "strix/deepseek41_pair_profile_table.hpp"
@@ -484,6 +485,14 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_
     };
     const auto notice = [&](const std::string& s) { r.notices.push_back(std::string("deepseek41 defaults: ") + s); };
     const bool baseline = set(env("STRIX_DS41_BASELINE")) && !zero(env("STRIX_DS41_BASELINE"));
+    {   // Hybrid sidecar overlay (STRIX_HYBRID_ROT_LUT_PACK, strix/weight/hybrid_rot_lut_overlay.hpp): opt-in, off when
+        // unset. The shared resolver with this run's tier, for one rank and for the pair alike; the device forward opens
+        // the pack and gates it with the tier exported here (its load writes the decline record of a refused tier).
+        namespace hy = strix::weight::hybrid_rot_lut;
+        const hy::Resolution hybrid = hy::resolve(strix::ds41::hybrid_rot_lut::kFamily, env, r.profile->profile, baseline);
+        if (!hybrid.tier_export.empty()) put(hy::kTierEnv, hybrid.tier_export);
+        if (hybrid.request.on() || hybrid.decline) notice(hy::describe(strix::ds41::hybrid_rot_lut::kFamily, hybrid));
+    }
     bool automatic_cohort = false;
     if (app == App::serve) {
         const auto route = last_value(user, "--serve-route");

@@ -3107,6 +3107,15 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-family-multipliers-tests)
     add_test(NAME strix-family-multipliers-tests COMMAND strix-family-multipliers-tests)
     set_tests_properties(strix-family-multipliers-tests PROPERTIES LABELS "cpu")
+    # Hybrid sidecar overlay (strix/weight/hybrid_rot_lut_overlay.hpp): switches, tier rule, pass routing and the pack
+    # admission of the DeepSeek-V4.1, GLM-5.3 and MiniMax-M3.1 bindings (routed experts stay on their resident storage).
+    add_executable(strix-hybrid-rot-lut-overlay-tests tests/hybrid_rot_lut_overlay_tests.cpp)
+    target_include_directories(strix-hybrid-rot-lut-overlay-tests PRIVATE src include)
+    target_link_libraries(strix-hybrid-rot-lut-overlay-tests PRIVATE strix-weight Threads::Threads)
+    strix_target_warnings(strix-hybrid-rot-lut-overlay-tests)
+    target_compile_options(strix-hybrid-rot-lut-overlay-tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
+    add_test(NAME strix-hybrid-rot-lut-overlay-tests COMMAND strix-hybrid-rot-lut-overlay-tests)
+    set_tests_properties(strix-hybrid-rot-lut-overlay-tests PROPERTIES LABELS "cpu")
     # The coded image does not depend on the instruction set: the bench built with FMA available (-march=haswell) writes
     # the same image and factor hashes as the baseline build. x86-64 GNU-compatible hosts whose CPU runs AVX2 + FMA.
     if(NOT MSVC AND NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|X86_64|x64")
@@ -5592,8 +5601,14 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     # of a pack entry, and the binding registry the shared families consult (strix/hip_rot_lut_binding.hpp). Its own
     # library, model-agnostic: an engine links it and offers its matrices; with no pack bound every family keeps its
     # incumbent launch. Its bench and the Qwen decoder's opt-in --dflash-rot-lut drafter images link it as well; no
-    # default route launches it.
-    add_library(strix_hip_rot_lut STATIC src/hip_rot_lut_launcher.hip src/hip_rot_lut_binding.hip)
+    # default route launches it. It also holds the device half of the hybrid sidecar overlay
+    # (strix/hip_hybrid_rot_lut_overlay.hpp): the engines that bind the overlay link it; with the overlay switches unset
+    # nothing of it runs.
+    # The overlay's device half is host code over the HIP runtime: compiled as HIP like the launcher, so the target's
+    # wave32 / denormal options and the HIP platform macros apply to both sources.
+    set_source_files_properties(src/hip_hybrid_rot_lut_overlay.cpp PROPERTIES LANGUAGE HIP)
+    add_library(strix_hip_rot_lut STATIC src/hip_rot_lut_launcher.hip src/hip_rot_lut_binding.hip
+        src/hip_hybrid_rot_lut_overlay.cpp)
     target_include_directories(strix_hip_rot_lut PUBLIC src include PRIVATE "${STRIX_HIP_INCLUDE_DIR}")
     target_compile_options(strix_hip_rot_lut PRIVATE
         -O3 ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
@@ -8694,6 +8709,8 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     target_link_libraries(strix_ds41_device_forward PUBLIC strix_ds41_prepared_load strix_ds41_layer_hip strix_ds41_attention_hip strix_ds41_runtime strix_dist
         strix_ds41_native_fp8 strix_ds41_pipeline strix_ds41_trellis_hip)
     target_include_directories(strix_ds41_device_forward PUBLIC include "${STRIX_HIP_INCLUDE_DIR}")
+    # STRIX_HYBRID_ROT_LUT_PACK: the shared overlay launch of the head (strix/hip_hybrid_rot_lut_overlay.hpp).
+    target_link_libraries(strix_ds41_device_forward PUBLIC strix_hip_rot_lut)
     list(APPEND strix_ds41_hip_targets strix_ds41_device_forward)
     add_executable(strix-deepseek41-lockstep apps/deepseek41_lockstep_main.cpp)
     target_link_libraries(strix-deepseek41-lockstep PRIVATE strix_ds41_device_forward)
@@ -9749,6 +9766,7 @@ if(STRIX_FAMILY_MINIMAX)
                 src/minimax/attn/msa_fused.hip src/minimax/attn/index_proj.hip src/minimax/xfer/minimax_xfer.hip)
             target_link_libraries(strix_minimax_engine PUBLIC strix_state_cache strix_xport strix_minimax_assets strix_minimax_defaults strix_minimax_msa_hip strix_minimax_moe_opt_hip strix_minimax_pfx strix_dist strix_deploy strix_engine_deploy "${strix_minimax_trellis_lib}")
             target_link_libraries(strix_minimax_engine PRIVATE strix_core)
+            target_link_libraries(strix_minimax_engine PUBLIC strix_hip_rot_lut)  # STRIX_HYBRID_ROT_LUT_PACK: the shared overlay launch
             target_include_directories(strix_minimax_engine PUBLIC include src "${STRIX_HIP_INCLUDE_DIR}"
                 PRIVATE "${STRIX_MINIMAX_TRELLIS_DIR}/include")
             set_target_properties(strix_minimax_engine PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
@@ -10070,6 +10088,7 @@ if(STRIX_FAMILY_GLM5)
             target_compile_definitions(strix_glm5_kernels PRIVATE STRIX_GLM_FAST_I4_CORE=1)
             target_link_libraries(strix_glm5_engine PUBLIC strix_xport strix_glm5_kernels strix_glm5_model_description strix_dist strix_deploy "${strix_glm5_trellis_lib}")
             target_link_libraries(strix_glm5_engine PUBLIC strix-weight)  # STRIX_GLM_DECODE_SP4: the transcoded pack reader
+            target_link_libraries(strix_glm5_engine PUBLIC strix_hip_rot_lut)  # STRIX_HYBRID_ROT_LUT_PACK: the shared overlay launch
             target_sources(strix_glm5_engine PRIVATE src/glm/load/glm_rank_plan.cpp)
             set_source_files_properties(src/glm/engine/glm_kvshard.hip PROPERTIES
                 COMPILE_OPTIONS "-Werror;-Wshadow;-Wsign-conversion;-Wunused-function;-Wcuda-compat")

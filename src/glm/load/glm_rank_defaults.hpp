@@ -12,6 +12,8 @@
 #include <strix/weight/family.hpp>
 
 #include "glm_model_facts.hpp"
+#include "glm_hybrid_rot_lut.hpp"
+#include <iostream>
 #include "glm/engine/glm_kvshard_layout.hpp"
 #include "glm/prefill/glm_pf_variants.hpp"
 #include "glm/prefill/glm_pf_capacity_policy.hpp"
@@ -303,6 +305,9 @@ struct Effective {
     // for CLI and serve. Both defaults are the incumbent path; the wire identity is empty at f32.
     strix::xport::PairWire decode_wire;
     strix::xport::PairRunAhead pair_run_ahead;
+    // Hybrid sidecar overlay (STRIX_HYBRID_ROT_LUT_PACK, strix/weight/hybrid_rot_lut_overlay.hpp): opt-in, off when
+    // unset. The shared resolver applies the tier rule for one rank and for the pair alike; the engine opens the pack.
+    strix::weight::hybrid_rot_lut::Resolution hybrid_rot_lut;
     ModelFacts head;
     bool mtp_spec_candidate = false;
     unsigned kmax = 3;
@@ -624,6 +629,8 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
         route.replicated_check = env_is(env, strix::pair::kReplicatedStateEnv, "1");
         e.pair_run_ahead = strix::xport::resolve_pair_run_ahead(kRunAhead, env(kRunAhead.env.data()), route);
     }
+    e.hybrid_rot_lut = strix::weight::hybrid_rot_lut::resolve(hybrid_rot_lut::kFamily, env,
+        e.product ? e.product->profile : strix::profile::Name::standard, e.baseline);
     e.xch = r.xch;
     const bool g3_only = r.g3 && !r.decode_or_batch && r.idcheck == 0;
     const bool smoke_head = env_is(env, "STRIX_GLM_SMOKE_HEAD", "1");
@@ -777,6 +784,10 @@ inline void apply_env(const Effective& e, const std::function<void(const char*, 
         if (v.source == "explicit") continue;
         if (v.source == "baseline" || it.app_sets) setenv_if_unset(it.env, v.value.c_str());
     }
+    // The engine reads the overlay switches at load; the tier it gates them with is the one resolved here.
+    if (!e.hybrid_rot_lut.tier_export.empty())
+        setenv_if_unset(strix::weight::hybrid_rot_lut::kTierEnv, e.hybrid_rot_lut.tier_export.c_str());
+    if (e.hybrid_rot_lut.decline) (void)strix::profile::record_decline(*e.hybrid_rot_lut.decline, std::cerr);
     if (e.product) strix::profile::apply(*e.product, [&](const char* key, const char* value) {
         // Profile-owned WMMA lives on the request's submission thread only.
         if (std::string_view(key) != "STRIX_GLM_PF_WMMA") setenv_if_unset(key, value);
@@ -847,6 +858,8 @@ inline std::string print(const Effective& e, bool include_asset_receipt = true) 
     s += std::string("effective decode-wire=") + e.decode_wire.name() + " (" + e.decode_wire.reason +
          (e.decode_wire.packed() ? "; identity " + e.decode_wire.identity : std::string()) + ")\n";
     s += std::string("effective pair-run-ahead=") + (e.pair_run_ahead.on ? "1" : "0") + " (" + e.pair_run_ahead.reason + ")\n";
+    if (e.hybrid_rot_lut.request.on() || e.hybrid_rot_lut.decline)  // unset: the effective text is unchanged
+        s += "effective " + strix::weight::hybrid_rot_lut::describe(hybrid_rot_lut::kFamily, e.hybrid_rot_lut) + "\n";
     line("max-rows", e.max_rows);
     if (max_rows_auto(e)) s += "effective max-rows-admission=startup-admission-and-rank-min (8192 candidate, 4096 fallback)\n";
     s += "effective xch=" + e.xch + "\n";

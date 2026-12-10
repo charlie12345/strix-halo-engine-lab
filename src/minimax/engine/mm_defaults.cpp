@@ -12,6 +12,7 @@
 #include "minimax/engine/mm_fast_i4.hpp"
 #include "minimax/engine/mm_profile_table.hpp"
 #include "minimax/engine/mm_sp4_attn.hpp"
+#include "minimax/engine/mm_hybrid_rot_lut.hpp"
 #include "minimax/engine/route_identity.hpp"
 #include "core/layer_set.hpp"
 #include "moe_core/grouped_policy.hpp"
@@ -547,6 +548,12 @@ xport::SplitFramePolicy split_frame_policy() {
     return policy;
 }
 
+strix::weight::hybrid_rot_lut::Resolution hybrid_rot_lut(const Lookup& env) {
+    const char* const word = env(kProductProfileEnv);
+    const auto tier = word != nullptr && *word != '\0' && profile::is_name(word) ? profile::parse(word) : profile::Name::standard;
+    return strix::weight::hybrid_rot_lut::resolve(strix::minimax::hybrid_rot_lut::kFamily, env, tier, baseline(env));
+}
+
 void apply() {
     std::lock_guard<std::mutex> g(g_mutex);
     if (g_applied) return;
@@ -556,6 +563,12 @@ void apply() {
         if (r.source == Source::env) continue;
         if (export_env(r.item->env, r.value.c_str(), 0) == 0) strix::envcfg::note_default_export(r.item->env, r.value.c_str());
         g_exported.insert(r.item->env);
+    }
+    {   // The engine reads the overlay switches at load; the tier it gates them with is the one resolved here.
+        const auto hybrid = hybrid_rot_lut(env);
+        if (!hybrid.tier_export.empty())
+            (void)export_env(strix::weight::hybrid_rot_lut::kTierEnv, hybrid.tier_export.c_str(), 0);
+        if (hybrid.decline) (void)profile::record_decline(*hybrid.decline, std::cerr);
     }
     if (baseline(env))
         std::printf("minimax defaults: %s=1, the %zu optimization items are off (an explicit item value wins)\n", kBaselineEnv,
@@ -802,6 +815,8 @@ std::string effective_config(const Cli& cli, const Lookup& env) {
       << (dense_tail_fixed(env) ? "/dense-gate/up/down" : "") << "\n";
     o << "build.gu4_scalar=" << (STRIX_MM_GU4_SCALAR ? "on" : "off") << "\n";
     for (const Resolved& r : resolve(env)) o << r.item->env << "=" << r.value << "\n";
+    if (const auto hybrid = hybrid_rot_lut(env); hybrid.request.on() || hybrid.decline)  // unset: the text is unchanged
+        o << strix::weight::hybrid_rot_lut::describe(strix::minimax::hybrid_rot_lut::kFamily, hybrid) << "\n";
     {   // FAST prefill profile rows (default OFF): the same resolution the engine, the cache identity and the ranks use.
         const auto pf = prefill_policy(env);
         const auto pr = profile_resolution(env, cli.rank);

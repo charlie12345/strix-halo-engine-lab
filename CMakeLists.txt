@@ -2924,6 +2924,7 @@ if(BUILD_TESTING)
     # gates, slot lifecycle, lane retirement, and the end-to-end scenario for every bound mode with the lookup on and off.
     add_executable(strix-paged-engine-binding-tests tests/paged_engine_binding_tests.cpp)
     target_include_directories(strix-paged-engine-binding-tests PRIVATE include src tests)
+    target_link_libraries(strix-paged-engine-binding-tests PRIVATE strix_levers_registry)
     target_compile_features(strix-paged-engine-binding-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-paged-engine-binding-tests)
     add_test(NAME strix-paged-engine-binding-tests COMMAND strix-paged-engine-binding-tests)

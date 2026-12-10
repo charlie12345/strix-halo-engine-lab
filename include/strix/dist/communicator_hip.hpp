@@ -30,7 +30,8 @@ public:
     // before sending; the copy into `remote` is enqueued on `stream` (later work on the stream sees it),
     // and the CPU waits for that copy before the receive buffer is used again by the next exchange. Both
     // ranks pass the same size and tag.
-    // STRIX_DIST_HOST_CHUNK_BYTES=N (default 0) pipelines full-host messages above N
+    // STRIX_DIST_HOST_CHUNK_BYTES=N (default 4194304 where the transport declares chunks, else 0) pipelines full-host
+    // messages above N
     // on separate copy streams, with an independently checked trailer per chunk.
     // Both ranks must use the same N; direct/mixed routes and staged exchanges keep
     // their existing protocol. No consumer work is released after a failed chunk.

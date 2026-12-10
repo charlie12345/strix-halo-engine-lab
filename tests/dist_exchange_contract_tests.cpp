@@ -731,13 +731,16 @@ void pipeline_over_links() {
     if (std::signal(SIGPIPE, SIG_IGN) == SIG_ERR) expect(false, "ignore SIGPIPE");
     const std::size_t chunk = std::size_t{1} << 20U, n = 2U * chunk + 12345U;
     setenv("STRIX_DIST_HOST_CHUNK_BYTES", "1048576", 1);
-    const auto set = [](const char* name, bool on) {
-        if (on) setenv(name, "1", 1);
-        else unsetenv(name);
-    };
-    const auto variant = [&](const char* label, bool single, bool pipelined, const char* eager = nullptr) {
-        set("STRIX_DIST_SINGLE_CRC", single);
-        set("STRIX_DIST_HOST_PIPELINED", pipelined);
+    // Both forms are on by default: an arm states its value explicitly ("1" / "0"), `defaults` leaves both unset.
+    const auto set = [](const char* name, bool on) { setenv(name, on ? "1" : "0", 1); };
+    const auto variant = [&](const char* label, bool single, bool pipelined, const char* eager = nullptr, bool defaults = false) {
+        if (defaults) {
+            unsetenv("STRIX_DIST_SINGLE_CRC");
+            unsetenv("STRIX_DIST_HOST_PIPELINED");
+        } else {
+            set("STRIX_DIST_SINGLE_CRC", single);
+            set("STRIX_DIST_HOST_PIPELINED", pipelined);
+        }
         if (eager) setenv("STRIX_DIST_USB4_EAGER", eager, 1);
         std::array<LinkFault*, 2> faults{};
         auto ranks = link_pair(n, {}, &faults);
@@ -754,27 +757,30 @@ void pipeline_over_links() {
         unsetenv("STRIX_DIST_HOST_PIPELINED");
         unsetenv("STRIX_DIST_USB4_EAGER");
     };
-    variant("two-pass, acknowledged chunks (default)", false, false);
+    variant("single CRC + pipelined (default, both unset)", true, true, nullptr, true);
+    variant("two-pass, acknowledged chunks (both =0, the earlier default)", false, false);
     variant("single CRC + pipelined", true, true);
     variant("two-pass + pipelined", false, true);
     variant("single CRC, acknowledged chunks", true, false);
     variant("single CRC + pipelined, no eager path", true, true, "0");
-    {  // plain transport object (no wrapper): the default path end to end, then both opt-in forms
+    {  // plain transport object (no wrapper): the default path end to end (single CRC + pipelined), then both off
         auto ranks = link_pair(n, {});
         const auto errors = run_links(ranks, [&](unsigned r, Communicator& c) { bulk_round(r, c, n); });
         expect(errors[0].empty() && errors[1].empty(), "pipeline over links (plain, default): " + errors[0] + " / " + errors[1]);
     }
     {
-        set("STRIX_DIST_SINGLE_CRC", true);
-        set("STRIX_DIST_HOST_PIPELINED", true);
+        set("STRIX_DIST_SINGLE_CRC", false);
+        set("STRIX_DIST_HOST_PIPELINED", false);
         auto ranks = link_pair(n, {});
         const auto errors = run_links(ranks, [&](unsigned r, Communicator& c) { bulk_round(r, c, n); });
-        expect(errors[0].empty() && errors[1].empty(), "pipeline over links (plain, single CRC + pipelined): " + errors[0] + " / " + errors[1]);
+        expect(errors[0].empty() && errors[1].empty(), "pipeline over links (plain, two-pass + acknowledged): " + errors[0] + " / " + errors[1]);
+        set("STRIX_DIST_SINGLE_CRC", true);
+        set("STRIX_DIST_HOST_PIPELINED", true);
     }
     // A piece of the last pipelined chunk is lost on rank 0's first stream. The last chunk here is one piece per
     // stream, so the only unit behind the lost piece is the collective's seal: the peer asks for the piece again when
-    // the seal arrives, and both are resent. Repaired with small messages kept (default) and with them sent without a
-    // copy (STRIX_DIST_USB4_SMALL_RESEND=0, where the seal used to go unretained and the request ended the transport),
+    // the seal arrives, and both are resent. Repaired with small messages kept (=1) and with them sent without a
+    // copy (STRIX_DIST_USB4_SMALL_RESEND=0, the default, where the seal used to go unretained and the request ended the transport),
     // on the eager path and on the stream threads.
     for (const char* small_resend : {"0", "1"})
         for (const char* eager : {static_cast<const char*>(nullptr), "0"}) {

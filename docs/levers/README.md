@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2051. Undocumented: 948. Unreferenced candidates: 201.
+Switches: 2051. Undocumented: 947. Unreferenced candidates: 201.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -377,7 +377,7 @@ Removal candidates, not proven dead.
 | `STRIX_DFLASH_SPLIT_HALF` | text | site | profile | `docs/engine/speculative/block-drafter-levers.md` |
 | `STRIX_DFLASH_SPLIT_KV` | flag | on | unclassified | `docs/engine/speculative/block-drafter-levers.md` |
 | `STRIX_DFLASH_STAGED_LANE_GRAPH` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_DFLASH_TOPK_ONEPASS` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_DFLASH_TOPK_ONEPASS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DISPATCH_FUSE` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_DISPATCH_KEEPALIVE_US` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DIST_ASYNC_START` | text | site | unclassified | `docs/engine/optimization-table.md` |
@@ -388,7 +388,7 @@ Removal candidates, not proven dead.
 | `STRIX_DIST_GPU_BLOCK_WAIT` | text | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_GPU_CHUNK_OVERLAP` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DIST_GPU_DEBUG` | flag | off | diagnostic | **UNDOCUMENTED** |
-| `STRIX_DIST_GPU_EVENT_WITNESS` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_DIST_GPU_EVENT_WITNESS` | flag | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_GPU_LAZY_TX` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_GPU_PREPOST` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_GPU_QUEUE_LEAN` | flag | on | unclassified | `docs/engine/transport/usb4-gpu-queue-integration.md` |
@@ -396,17 +396,17 @@ Removal candidates, not proven dead.
 | `STRIX_DIST_GPU_SCATTER_FENCE` | text | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_GPU_SPIN_US` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DIST_GPU_TIMING` | text | site | diagnostic | **UNDOCUMENTED** |
-| `STRIX_DIST_GPU_WEIGHTED` | flag | off | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_DIST_GPU_WEIGHTED` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_HOST_CHUNK_BYTES` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_DIST_HOST_CRC_OVERLAP` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_DIST_HOST_D2H_KERNEL_BYTES` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_DIST_HOST_PIPELINED` | flag | off | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_DIST_HOST_PIPELINED` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_LATENCY_TRACE` | text | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_DIST_PROGRESS_CPU` | text | site | unclassified | `docs/engine/transport/staged-readiness.md` |
 | `STRIX_DIST_PROGRESS_SPIN_US` | text | site | unclassified | `docs/engine/transport/staged-readiness.md` |
 | `STRIX_DIST_ROUTE` | text | site | unclassified | `docs/coord/transport-routing.md` |
 | `STRIX_DIST_ROUTE_LOAD` | text | site | unclassified | `docs/engine/transport/communicator.md` |
-| `STRIX_DIST_SINGLE_CRC` | flag | off | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_DIST_SINGLE_CRC` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_SPIN_US` | number | site | unclassified | `docs/engine/transport/staged-readiness.md` |
 | `STRIX_DIST_STAGED_READY_BYTES` | text | site | unclassified | `docs/README.md` |
 | `STRIX_DIST_STAGING` | text | site | unclassified | `docs/decisions/decision-register.md` |
@@ -415,13 +415,13 @@ Removal candidates, not proven dead.
 | `STRIX_DIST_USB4_CALIBRATE` | text | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_USB4_DEBUG` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_DIST_USB4_EAGER` | text | site | unclassified | `docs/decisions/decision-register.md` |
-| `STRIX_DIST_USB4_EAGER_OWN` | flag | off | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_DIST_USB4_EAGER_OWN` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_USB4_EXCLUDE` | text | site | unclassified | `docs/engine/transport/communicator.md` |
-| `STRIX_DIST_USB4_FAST_CABLE_FIRST` | flag | off | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_DIST_USB4_FAST_CABLE_FIRST` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_USB4_INTEGRITY` | flag | on | unclassified | `docs/coord/transport-routing.md` |
 | `STRIX_DIST_USB4_LAYOUT` | text | site | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_USB4_MIN_PART` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_DIST_USB4_SMALL_RESEND` | flag | on | unclassified | `docs/engine/transport/communicator.md` |
+| `STRIX_DIST_USB4_SMALL_RESEND` | flag | off | unclassified | `docs/engine/transport/communicator.md` |
 | `STRIX_DIST_USB4_SPIN` | flag | off | unclassified | `docs/optimizations.md` |
 | `STRIX_DIST_USB4_STREAMS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DIST_USB4_TIMEOUT_MS` | text | site | unclassified | `docs/decisions/decision-register.md` |
@@ -1032,7 +1032,7 @@ Removal candidates, not proven dead.
 | `STRIX_HCW_NORMFREE` | flag | off | unclassified | `docs/reference/qwen-yarn-host-table.md` |
 | `STRIX_HCW_NORMFREE_CHECK` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_HCW_OUTPUT` | text | site | unclassified | `docs/engine/prefill/prefill-numerical-profile.md` |
-| `STRIX_HC_C1_INJECT_NORM` | flag | off | exact | `docs/optimizations.md` |
+| `STRIX_HC_C1_INJECT_NORM` | flag | on | exact | `docs/optimizations.md` |
 | `STRIX_HC_COHORT_WMMA` | flag | off | fast | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_HC_LANE_CHAIN_REGS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HC_LANE_RING` | flag | on | unclassified | **UNDOCUMENTED** |
@@ -1794,7 +1794,7 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_MOE_DEFAULTED` | text | site | unclassified | `docs/reference/qwen-yarn-host-table.md` |
 | `STRIX_QPF2K_MOE_DIRECT_B` | flag | off | profile | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_MOE_DOWN_LDS_EPI` | text | site | profile | `docs/engine/optimization-table.md` |
-| `STRIX_QPF2K_MOE_FUSED_INJECT` | flag | off | exact | **UNDOCUMENTED** |
+| `STRIX_QPF2K_MOE_FUSED_INJECT` | flag | on | exact | `docs/optimizations.md` |
 | `STRIX_QPF2K_MOE_HDR` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_MOE_LAG` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_MOE_MC` | text | site | unclassified | `docs/engine/optimization-table.md` |
@@ -1970,7 +1970,7 @@ Removal candidates, not proven dead.
 | `STRIX_QWEN_DECODE_IU4` | text | site | profile | `docs/engine/lowbit-calibration.md` |
 | `STRIX_QWEN_DECODE_Q4` | text | site | profile | `docs/engine/lowbit-calibration.md` |
 | `STRIX_QWEN_DECODE_Q6P` | text | site | profile | **UNDOCUMENTED** |
-| `STRIX_QWEN_DESCRIBED_MODELS` | text | site | unclassified | `docs/engine/serve/two-node.md` |
+| `STRIX_QWEN_DESCRIBED_MODELS` | text | site | unclassified | `docs/models/qwen4-35b-a3b.md` |
 | `STRIX_QWEN_FLASH_SPEC_OFF` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_QWEN_HC_Q4_PACK` | text | site | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
 | `STRIX_QWEN_HEAD_Q4` | text | site | profile | `docs/engine/serving/serving.md` |

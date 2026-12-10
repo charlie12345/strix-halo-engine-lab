@@ -122,17 +122,20 @@ requires `STRIX_DIST_USB4_CALIBRATE=joint` and eligible links. Native timing and
 qualification are pending for the new serving cells.
 [Resolver](../src/minimax/engine/mm_defaults.cpp) · [Parity cases](../tests/serve_cli_parity_tests.cpp).
 <a id="usb4-host-transport-opt-ins"></a>
-### USB4 pair transport opt-ins (single CRC, pipelined chunks, weighted parts)
-Explicit switches on the shared pair transport, all off by default until a two-node receipt
-qualifies them: `STRIX_DIST_SINGLE_CRC=1` and `STRIX_DIST_HOST_PIPELINED=1` (one CRC pass and
-unacknowledged-at-return chunks in the chunked host pipeline, sealed per collective),
+### USB4 pair transport defaults (single CRC, pipelined chunks, weighted parts)
+Switches on the shared pair transport. On by default since their two-node USB4 device receipt
+(clean link integrity, identical tokens, a faster handoff): `STRIX_DIST_SINGLE_CRC=1` and
+`STRIX_DIST_HOST_PIPELINED=1` (one CRC pass and unacknowledged-at-return chunks in the chunked
+host pipeline, sealed per collective), `STRIX_DIST_HOST_CHUNK_BYTES=4194304`,
 `STRIX_DIST_USB4_SMALL_RESEND=0` and `STRIX_DIST_USB4_EAGER_OWN=1` (small messages without a
 copy, links owned by the eager loop), `STRIX_DIST_USB4_FAST_CABLE_FIRST=1`,
-`STRIX_DIST_USB4_CALIBRATE=joint`, `STRIX_DIST_USB4_CABLE_CEILING=N` (per mille),
-`STRIX_DIST_ROUTE=auto_loaded` with `STRIX_DIST_ROUTE_LOAD`, `STRIX_DIST_GPU_WEIGHTED=1`,
-`STRIX_DIST_GPU_SCATTER_FENCE=release` and, only with it, `STRIX_DIST_GPU_EVENT_WITNESS=0`.
+`STRIX_DIST_GPU_WEIGHTED=1`, `STRIX_DIST_GPU_SCATTER_FENCE=release` and, only with it,
+`STRIX_DIST_GPU_EVENT_WITNESS=0`. Each one has its off switch (`=0`, `SMALL_RESEND=1`,
+`HOST_CHUNK_BYTES=1048576`, `SCATTER_FENCE=seq_cst`). Still explicit opt-ins:
+`STRIX_DIST_USB4_CALIBRATE=joint`, `STRIX_DIST_USB4_CABLE_CEILING=N` (per mille) and
+`STRIX_DIST_ROUTE=auto_loaded` with `STRIX_DIST_ROUTE_LOAD`.
 Both ranks set the same values. Delivered bytes are unchanged; a frame lost in any pipelined
-chunk is repaired (host fixtures). Native timing and qualification are pending.
+chunk is repaired (host fixtures).
 [Switch table](engine/transport/communicator.md#host-transport-integrity-single-crc-and-pipelined-chunks) · [Fixtures](../tests/dist_exchange_contract_tests.cpp).
 
 <a id="pair-exchange-adapter"></a>
@@ -1819,13 +1822,20 @@ Three EXACT levers, each bitwise its incumbent path:
 
 `STRIX_HC_LOADS_AHEAD=1` selects the HIP norm and lane-chain output loads-ahead schedule for admitted widths; it
 defaults to 0.
-`STRIX_HC_C1_INJECT_NORM=1` (default 0, exact schedule; pending its device identity receipt) lets the one-row eager
+`STRIX_HC_C1_INJECT_NORM` (default 1, exact schedule, same tokens on the device identity receipt; `=0` restores the
+separate steps) lets the one-row eager
 loops hand an HC inject step and the HC mix that reads its streams to the backend as one pair
 (`include/strix/step_fold.hpp`). HIP runs the existing inject + normalization kernel of the window fold at one row (its
 width a trait of the shared HC geometry list, so Qwen4 and Flash-Next both bind),
 then the incumbent split-K projection and output with the normalization already stored: one launch fewer per
 admitted site (80 per Qwen4 token), same expressions and order. Captured, persistent (`STRIX_HC_PERSISTENT=1`),
 deferred-norm, distinct-stream-storage and telemetry-observed dispatch keep the separate launches.
+`STRIX_QPF2K_MOE_FUSED_INJECT` (PF-2; default 1, exact schedule, identical tokens on the device receipt; `=0`
+restores the standalone routed merge) arms the grouped full-T K-quant prompt MoE step so its top-k routed merge is
+formed by the consumer: the folded HC inject prologue (merge + shared add + HC inject + inverse RMS in one launch)
+or, where no such fold runs, the combine (merge + shared add), so the routed rows are never written and read back
+(`include/strix/moe_routed_merge.hpp`). An observed or multi-reader routed step, a multi-pass step, the exact
+chain and unadmitted geometries keep the earlier step and record a `strix-decline/v1` line.
 `STRIX_MOE_WAVE_AHEAD` (default on; exact) selects the shared loads-ahead trait for admitted Q4_K and Q5_1 wave rows
 in decode and grouped verification and for the Q5_1 slot-parallel raw dots of the A8 gate/up route (whole 256-feature
 chunks): a wave issues the packed codes, scales and activations of several chunks before the first FMA, then applies

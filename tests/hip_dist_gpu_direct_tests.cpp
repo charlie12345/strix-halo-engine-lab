@@ -268,7 +268,7 @@ make_pair(std::vector<std::unique_ptr<FakeWire>>& wires, Rank& r0, Rank& r1, std
     }
     strix::dist::GpuDirectOptions o;
     o.epoch = 7; o.pool_identity = 9; o.timeout = timeout;
-    o.weighted = weights != nullptr;  // the opt-in cut (STRIX_DIST_GPU_WEIGHTED=1 in usb4_gpu_direct)
+    o.weighted = weights != nullptr;  // the weighted cut (STRIX_DIST_GPU_WEIGHTED, default 1 in usb4_gpu_direct)
     return {strix::dist::gpu_direct_exchange(std::move(links[0]), o), strix::dist::gpu_direct_exchange(std::move(links[1]), o)};
 }
 

@@ -27,6 +27,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <exception>
@@ -569,9 +570,28 @@ void test_dead_direction() {
     std::printf("  dead direction: %lld ms: %s | %s\n", static_cast<long long>(ms), errors[0].substr(0, 140).c_str(), errors[1].substr(0, 140).c_str());
 }
 
-// STRIX_DIST_USB4_SMALL_RESEND=0 (opt-in): damage in a small message sent without a copy is detected and named, not delivered.
-void test_small_damage() {
-    ::setenv("STRIX_DIST_USB4_SMALL_RESEND", "0", 1);
+// Sets (or, with a null value, unsets) a variable for a scope and restores what was there before: the suite runs once
+// under the defaults (small messages without a copy, eager ownership) and once under their off switches.
+struct EnvScope {
+    std::string name;
+    std::optional<std::string> before;
+    EnvScope(const char* variable, const char* value) : name(variable) {
+        if (const char* old = std::getenv(variable)) before = old;
+        if (value) ::setenv(variable, value, 1);
+        else ::unsetenv(variable);
+    }
+    ~EnvScope() {
+        if (before) ::setenv(name.c_str(), before->c_str(), 1);
+        else ::unsetenv(name.c_str());
+    }
+    EnvScope(const EnvScope&) = delete;
+    EnvScope& operator=(const EnvScope&) = delete;
+};
+
+// STRIX_DIST_USB4_SMALL_RESEND=0 (the default; `value` null runs it unset): damage in a small message sent without a
+// copy is detected and named, not delivered.
+void test_small_damage(const char* value = "0") {
+    const EnvScope small("STRIX_DIST_USB4_SMALL_RESEND", value);
     std::array<bool, 2> bad{};
     const auto errors = run_pair(1, {{Fault::damage, 64 + 500, 0, 0}}, [&](dist::Transport& t, int r) {
         const auto a = pattern(1000, 5), b = pattern(1000, 6);
@@ -582,7 +602,6 @@ void test_small_damage() {
     require(!bad[0] && !bad[1], "small damage: never delivered silently");
     const bool named = errors[0].find("not repairable") != std::string::npos || errors[1].find("not repairable") != std::string::npos;
     require(named, "small damage: named as not repairable: " + errors[0] + " / " + errors[1]);
-    ::unsetenv("STRIX_DIST_USB4_SMALL_RESEND");
 }
 
 // Size disagreement between the ranks is a named error (the peer's size is in the unit).
@@ -599,7 +618,7 @@ void test_size_mismatch() {
 
 // Random faults (kinds, directions, streams, offsets) over two rounds of traffic on four streams: every run either
 // delivers every byte exactly or fails by name (here: always repaired, a handful of faults never exhausts the resends).
-// repair = false is the opt-in small-message contract (STRIX_DIST_USB4_SMALL_RESEND=0: no copy, no resend): a fault that
+// repair = false is the default small-message contract (STRIX_DIST_USB4_SMALL_RESEND=0: no copy, no resend): a fault that
 // lands in a small unit may stop the run, by name; it never delivers a wrong byte.
 void test_random(unsigned seed, bool repair = true) {
     std::uint32_t x = seed * 747796405U + 2891336453U;
@@ -759,8 +778,10 @@ void test_pipelined_transport(const char* what, std::vector<Fault> faults, bool 
 // messages sent without a copy (STRIX_DIST_USB4_SMALL_RESEND=0) the seal used to go unretained behind the chunk, and
 // the peer's request then ended the transport ("not repairable") although the chunk was still in the slab.
 void test_pipelined_last_chunk_loss(const char* what, dist::Usb4IntegrityFault fault, const char* small_resend, const char* eager) {
-    if (small_resend) ::setenv("STRIX_DIST_USB4_SMALL_RESEND", small_resend, 1);
-    if (eager) ::setenv("STRIX_DIST_USB4_EAGER", eager, 1);
+    // A null value keeps what the caller's scope set (or the default): the scopes only apply a stated value.
+    std::optional<EnvScope> small, eager_path;
+    if (small_resend) small.emplace("STRIX_DIST_USB4_SMALL_RESEND", small_resend);
+    if (eager) eager_path.emplace("STRIX_DIST_USB4_EAGER", eager);
     const std::size_t chunk = (std::size_t{1} << 20U) + 128U, chunks = 4U, tail = 20000U;
     std::array<bool, 2> bad{};
     std::string state;
@@ -792,8 +813,6 @@ void test_pipelined_last_chunk_loss(const char* what, dist::Usb4IntegrityFault f
             if (peer[0] != received || peer[1] != sent) bad[rank] = true;
         }
     }, &state);
-    ::unsetenv("STRIX_DIST_USB4_SMALL_RESEND");
-    ::unsetenv("STRIX_DIST_USB4_EAGER");
     require(errors[0].empty() && errors[1].empty(), std::string(what) + ": " + errors[0] + " / " + errors[1]);
     require(!bad[0] && !bad[1], std::string(what) + ": the fault was applied, bytes and collective digests equal");
     require(state.find("REPAIRED") != std::string::npos, std::string(what) + ": the repair is counted: " + state);
@@ -1020,6 +1039,33 @@ int main() {
     ::setenv("STRIX_DIST_USB4_ACK_MS", "300", 1);
     ::setenv("STRIX_DIST_USB4_RESENDS", "3", 1);
     test_unit_format();
+    // The defaults (nothing set): small messages go without a copy (STRIX_DIST_USB4_SMALL_RESEND=0) and an exchange
+    // owns its links (STRIX_DIST_USB4_EAGER_OWN=1). Bulk damage is repaired, small damage is named, pipelined chunks
+    // and their seal stay repairable.
+    std::printf("defaults (small resend 0, eager ownership 1):\n");
+    test_pair_abort();
+    test_clean();
+    test_repaired("default: drop mid message 0->1", {Fault::drop, 3u << 20, 0, 0});
+    test_repaired("default: drop mid message 1->0 stream 1", {Fault::drop, 2u << 20, 1, 1});
+    test_repaired("default: damage payload byte", {Fault::damage, (1u << 20) + 12345, 0, 0});
+    test_repaired("default: duplicate frame", {Fault::duplicate, (2u << 20) + 7, 0, 1});
+    test_eager_poll_ownership();
+    test_concurrent_eager();
+    test_symmetric_sends();
+    test_small_damage(nullptr);
+    for (unsigned seed = 1; seed <= 12; ++seed) test_random(seed, false);
+    test_verified_digests("default: verified digests (clean)", {});
+    test_verified_digests("default: verified digests (damage payload)", {{Fault::damage, (2u << 20) + 4321, 1, 1}});
+    test_pipelined_transport("default: pipelined chunks (clean)", {}, false);
+    test_pipelined_transport("default: pipelined chunks (drop mid chunk)", {{Fault::drop, (1u << 20) + 5000, 0, 0}}, true);
+    for (const auto fault : {dist::Usb4IntegrityFault::lost_piece, dist::Usb4IntegrityFault::bad_crc})
+        test_pipelined_last_chunk_loss(fault == dist::Usb4IntegrityFault::lost_piece ? "default: last chunk lost piece, eager seal"
+            : "default: last chunk bad CRC, eager seal", fault, nullptr, nullptr);
+    // The off switches (STRIX_DIST_USB4_SMALL_RESEND=1, STRIX_DIST_USB4_EAGER_OWN=0: the earlier defaults) for the rest
+    // of the suite; its inner scopes turn each default back on.
+    std::printf("off switches (small resend 1, eager ownership 0):\n");
+    const EnvScope earlier_small("STRIX_DIST_USB4_SMALL_RESEND", "1");
+    const EnvScope earlier_own("STRIX_DIST_USB4_EAGER_OWN", "0");
     test_pair_abort();
     test_exchange_callback_failure();
     test_threaded_worker_deadline();
@@ -1028,7 +1074,7 @@ int main() {
     std::printf("repairs:\n");
     test_repaired("drop mid message 0->1", {Fault::drop, 3u << 20, 0, 0});
     test_repaired("drop mid message 1->0 stream 1", {Fault::drop, 2u << 20, 1, 1});
-    // Small messages are kept until acknowledged by default (STRIX_DIST_USB4_SMALL_RESEND=1): damage to one is repaired.
+    // Small messages are kept until acknowledged with STRIX_DIST_USB4_SMALL_RESEND=1: damage to one is repaired.
     test_repaired("drop first small unit", {Fault::drop, 10, 0, 0});
     test_repaired("damage small payload", {Fault::damage, 64 + 30, 1, 0});
     test_repaired("damage payload byte", {Fault::damage, (1u << 20) + 12345, 0, 0});
@@ -1044,25 +1090,29 @@ int main() {
     test_small_damage();
     test_size_mismatch();
     for (unsigned seed = 1; seed <= 12; ++seed) test_random(seed);
-    ::setenv("STRIX_DIST_USB4_SMALL_RESEND", "0", 1);
-    for (unsigned seed = 1; seed <= 12; ++seed) test_random(seed, false);
-    ::unsetenv("STRIX_DIST_USB4_SMALL_RESEND");
-    // The opt-in eager ownership (STRIX_DIST_USB4_EAGER_OWN=1: Link::Exclusive) runs the same protocol underneath.
-    std::printf("eager ownership (opt-in):\n");
-    ::setenv("STRIX_DIST_USB4_EAGER_OWN", "1", 1);
-    test_clean();
-    test_repaired("own: drop first small unit", {Fault::drop, 10, 0, 0});
-    test_repaired("own: drop mid message 0->1", {Fault::drop, 3u << 20, 0, 0});
-    test_eager_poll_ownership();
-    test_concurrent_eager();
-    for (unsigned seed = 1; seed <= 6; ++seed) test_random(seed);
-    ::setenv("STRIX_DIST_USB4_SMALL_RESEND", "0", 1);
-    test_small_damage();
-    for (unsigned seed = 1; seed <= 6; ++seed) test_random(seed, false);
-    ::unsetenv("STRIX_DIST_USB4_SMALL_RESEND");
-    test_verified_digests("own: verified digests (clean)", {});
-    test_verified_digests("own: verified digests (damage payload)", {{Fault::damage, (2u << 20) + 4321, 1, 1}});
-    ::unsetenv("STRIX_DIST_USB4_EAGER_OWN");
+    {
+        const EnvScope small("STRIX_DIST_USB4_SMALL_RESEND", "0");
+        for (unsigned seed = 1; seed <= 12; ++seed) test_random(seed, false);
+    }
+    // The eager ownership (STRIX_DIST_USB4_EAGER_OWN=1, the default: Link::Exclusive) runs the same protocol underneath,
+    // here with small messages kept.
+    std::printf("eager ownership (small resend 1):\n");
+    {
+        const EnvScope own("STRIX_DIST_USB4_EAGER_OWN", "1");
+        test_clean();
+        test_repaired("own: drop first small unit", {Fault::drop, 10, 0, 0});
+        test_repaired("own: drop mid message 0->1", {Fault::drop, 3u << 20, 0, 0});
+        test_eager_poll_ownership();
+        test_concurrent_eager();
+        for (unsigned seed = 1; seed <= 6; ++seed) test_random(seed);
+        {
+            const EnvScope small("STRIX_DIST_USB4_SMALL_RESEND", "0");
+            test_small_damage();
+            for (unsigned seed = 1; seed <= 6; ++seed) test_random(seed, false);
+        }
+        test_verified_digests("own: verified digests (clean)", {});
+        test_verified_digests("own: verified digests (damage payload)", {{Fault::damage, (2u << 20) + 4321, 1, 1}});
+    }
     std::printf("digests and pipelined chunks:\n");
     test_crc_fold();
     test_verified_digests("verified digests (clean)", {});
@@ -1075,12 +1125,13 @@ int main() {
     for (const auto fault : {dist::Usb4IntegrityFault::lost_piece, dist::Usb4IntegrityFault::bad_crc}) {
         const std::string kind = fault == dist::Usb4IntegrityFault::lost_piece ? "lost piece" : "bad CRC";
         test_pipelined_last_chunk_loss(("last chunk " + kind + ", eager seal, small resend 0").c_str(), fault, "0", nullptr);
-        test_pipelined_last_chunk_loss(("last chunk " + kind + ", eager seal, defaults").c_str(), fault, nullptr, nullptr);
+        test_pipelined_last_chunk_loss(("last chunk " + kind + ", eager seal, small resend 1").c_str(), fault, "1", nullptr);
         test_pipelined_last_chunk_loss(("last chunk " + kind + ", stream-thread seal (eager 0)").c_str(), fault, "0", "0");
     }
-    ::setenv("STRIX_DIST_USB4_EAGER_OWN", "1", 1);
-    test_pipelined_last_chunk_loss("last chunk lost piece, owned eager seal, small resend 0", dist::Usb4IntegrityFault::lost_piece, "0", nullptr);
-    ::unsetenv("STRIX_DIST_USB4_EAGER_OWN");
+    {
+        const EnvScope own("STRIX_DIST_USB4_EAGER_OWN", "1");
+        test_pipelined_last_chunk_loss("last chunk lost piece, owned eager seal, small resend 0", dist::Usb4IntegrityFault::lost_piece, "0", nullptr);
+    }
     test_link_pipelined_no_copy();
     test_link_send_keeps_pipelined_in_place();
     test_link_resend_behind_chunk();

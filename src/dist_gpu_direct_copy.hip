@@ -22,7 +22,8 @@ __device__ __forceinline__ unsigned long long mix(unsigned w, unsigned long long
 // Blocks x parts; the last block to finish (over the whole grid) handles the header.
 // WaveRelease (scatter only, GpuDirectScatterFence::wave_release): every wave of every block completes its slot stores
 // with a release fence before the block's reduction, so each block's count in `blocks_done`, and with it the last
-// block's `produced` store, follows every slot store of the grid. Without it (the incumbent form) only the wave of
+// block's `produced` store, follows every slot store of the grid. It is the default form
+// (STRIX_DIST_GPU_SCATTER_FENCE=seq_cst selects the other). Without it (the seq_cst form) only the wave of
 // thread 0 of each block fences (seq_cst, system scope); the other waves' stores are ordered by the end of the kernel,
 // which the caller's producer event observes.
 template <bool Scatter, bool Vector, bool WaveRelease>

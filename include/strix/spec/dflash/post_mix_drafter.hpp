@@ -1,8 +1,9 @@
 #pragma once
 // The resident block drafter (spec::dflash::Resident) over a post-mix tap target
 // (src/spec/dflash/post_mix_target.hpp), behind a host interface: an entry point that owns a target whose tap point
-// is TargetTapPoint::post_mix_stream0 and whose embedding and head are resident GGML Q8_0 matrices binds the drafter
-// without compiling a device kernel. The kernels are the shared drafter's, instantiated once in
+// is one of the shared TargetTapPoint rows (PostMixDrafterBinding::tap_point, stream 0 of the post-mix rows unless
+// declared otherwise) and whose embedding and head are resident GGML Q8_0 matrices binds the drafter without
+// compiling a device kernel. The kernels are the shared drafter's, instantiated once in
 // src/spec/dflash/post_mix_drafter.hip. HIP only.
 //
 // Lifecycle of one sequence, all on the caller's thread:
@@ -28,6 +29,7 @@
 #include "strix/spec/dflash/dflash_drafter.hpp"
 #include "strix/spec/dflash/packed_projector.hpp"
 #include "strix/spec/dflash/shortlist_head.hpp"
+#include "strix/spec/target_tap.hpp"
 #include "strix/spec/verify/block_proposer.hpp"
 
 #include <algorithm>
@@ -46,6 +48,9 @@ struct PostMixDrafterBinding {
     profile::Name tier = profile::Name::standard;
     std::uint32_t hidden = 0U, streams = 0U, target_layers = 0U, vocab = 0U;
     std::uint32_t max_positions = 0U;      // capacity of the committed tap plane
+    // Which H-wide row of a tapped layer the drafter was trained on (strix/spec/target_tap.hpp): stream 0 of the
+    // post-mix rows, their mean over the streams, or the next layer's collapsed block input.
+    spec::TargetTapPoint tap_point = spec::TargetTapPoint::post_mix_stream0;
     // The target's own tables on the device, GGML Q8_0 [rows][hidden] (34 bytes per 32 values).
     const std::uint8_t* embed_q8 = nullptr;
     std::uint32_t embed_rows = 0U;
@@ -149,8 +154,10 @@ public:
 
     [[nodiscard]] const Config& config() const noexcept;
     [[nodiscard]] bool taps(std::uint32_t layer) const noexcept;
-    // Stream 0 of the post-mix row [streams][hidden] of `layer` at `position`, enqueued on `producer` (the stream
-    // that wrote the row; nullptr: the default stream). element_bytes: 2 = BF16, 4 = FP32.
+    [[nodiscard]] spec::TargetTapPoint tap_point() const noexcept;
+    // The tap row of `layer` at `position` from its source row, enqueued on `producer` (the stream that wrote the
+    // row; nullptr: the default stream): the post-mix row [streams][hidden] of `layer` for the post-mix points, the
+    // block input row [hidden] of layer + 1 for block_input. element_bytes: 2 = BF16, 4 = FP32.
     void capture(std::uint32_t layer, const void* mixed, unsigned element_bytes, std::uint64_t position, void* producer);
     void commit(std::uint64_t position);
     // Before the target computes `token` at `position` (generated = the id was chosen by the target, not supplied).

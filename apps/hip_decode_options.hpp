@@ -876,6 +876,9 @@ struct Options {
     bool dflash_speculate = false;
     // --dflash-score-only: the acceptance arm (proposals scored, never verified); the serial route (--no-mtp).
     bool dflash_score_only = false;
+    // --dflash-tap stream0|mean|block-input: which H-wide row of a tapped layer the drafter reads
+    // (strix/spec/target_tap.hpp; qwen_dflash_binding.hpp). Empty: stream0, the incumbent.
+    std::string dflash_tap;
     // Set by the engine setup when the serving route can run image prompts: resolves a request's virtual ids into
     // vocabulary ids and returns the backend's image prompt of that request (vision::plan_image_prompt; open on the
     // calling thread, or deferred for the batch runner).

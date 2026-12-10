@@ -132,9 +132,40 @@ void test_invalid_gqa_geometries() {
     }
 }
 
+// is_causal with a sliding window: block row r is a decoder row at position anchor + r, so its window is its own
+// (keys position - window + 1 .. position). The plan binds the per-query form for a causal config even when the
+// row-window switch is off; a bidirectional config keeps the anchored form.
+void test_causal_block_plans_row_window() {
+    using namespace strix::spec::dflash;
+    auto c = make_base_config();
+    c.heads = 16U;
+    c.kv_heads = 2U;
+    c.block = 8U;
+    c.window = 2048U;
+    const ResidentPlan anchored(c, 98304U, 256U, 16U, false);
+    check(!anchored.row_window && anchored.attention_window() == 2047U,
+          "a bidirectional block keeps the anchored window (preceding keys)");
+    c.causal_block = true;
+    const ResidentPlan causal(c, 98304U, 256U, 16U, false);
+    check(causal.row_window && causal.attention_window() == 2048U, "a causal block plans the per-query window");
+    namespace mask = strix::attn_core::mask;
+    constexpr unsigned anchor = 5000U;
+    bool per_query = true, anchored_extra = false;
+    for (unsigned row = 0U; row < c.block; ++row) {
+        const auto range = mask::block_causal_row_range(anchor, c.block, row, causal.attention_window(), causal.row_window);
+        // 2,048 keys ending at the row's own position.
+        per_query = per_query && range.end == anchor + row + 1U && range.end - range.begin == c.window;
+        const auto old = mask::block_causal_row_range(anchor, c.block, row, anchored.attention_window(), false);
+        anchored_extra = anchored_extra || old.end - old.begin > c.window;
+    }
+    check(per_query, "every causal row sees exactly its own window");
+    check(anchored_extra, "the anchored bound would exceed a row's window past the first row");
+}
+
 }  // namespace
 
 int main() {
+    test_causal_block_plans_row_window();
     test_gqa4_inkling_plan();
     test_gqa8_qwen4_plan();
     test_invalid_gqa_geometries();

@@ -144,7 +144,8 @@ require_width_identity = true
 [drafter.policy]
 served_speculation_floor = true
 # Block-diffusion drafter of this checkpoint (DFlash 2; the shared drafter of src/spec/dflash): a directory with
-# config.json + model.safetensors, 5 layers, taps = stream 0 of the post-mix residual of layers 19, 23, 27, 31, 35,
+# config.json + model.safetensors, 5 layers, taps = one H-wide row of the residual after layers 19, 23, 27, 31, 35
+# (--dflash-tap stream0 | mean | block-input; stream0 by default, the trained row is not yet established on a device),
 # causal block rows. Bound by --dflash DIR (apps/qwen_dflash_binding.hpp) as the external block proposal source of
 # the MTP route's greedy verify windows (speculation arm: --dflash-speculate, the default under the fast and turbo
 # profiles), or as the acceptance arm of the serial route (--dflash-score-only). It is not one of `arms`: the MTP

@@ -1,7 +1,14 @@
 #pragma once
-// --dflash DIR on Qwen: the shared block drafter (spec::dflash::PostMixDrafter) reads stream 0 of the post-mix
-// residual of the drafter's capture layers, taken after each tapped layer's MLP injection, and the model's resident
-// Q8_0 token embedding and output head in place (no BF16 copy of either table). Two arms:
+// --dflash DIR on Qwen: the shared block drafter (spec::dflash::PostMixDrafter) reads one H-wide row of the residual
+// of each of the drafter's capture layers and the model's resident Q8_0 token embedding and output head in place (no
+// BF16 copy of either table). The target carries hc_count residual streams, so "the hidden state after layer L" has
+// more than one H-wide reading; --dflash-tap names the one the plane stores (spec::TargetTapPoint):
+//   stream0       stream 0 of the residual after layer L's MLP injection (the default, the incumbent);
+//   mean          the mean over the streams of that residual;
+//   block-input   the collapsed row layer L + 1 feeds its first block (its attention input mix of that residual);
+//                 acceptance arm only.
+// The checkpoint was trained on one of them and its publisher's capture code is not public: the acceptance arm
+// (--dflash-score-only) is the device measurement that tells them apart. Two arms:
 //
 // - speculation (--dflash-speculate; the default with --dflash under --profile fast / turbo on the MTP route): the
 //   drafter is the external block proposal source of the MTP route's greedy cycles
@@ -17,8 +24,9 @@
 //   every round anchor and the proposal is compared with the ids the target then commits by itself; no target row
 //   reads a draft.
 //
-// Model-specific content of this file: which serial step carries the post-mix residual (the expanded-hidden write of
-// mlp_inject), the two tensor names, and the shortlist policy values of the model file. Every kernel is shared.
+// Model-specific content of this file: which serial step carries each tap row (the expanded-hidden write of
+// mlp_inject; the hidden write of the next layer's attn_hyper_mix for block-input), the two tensor names, and the
+// shortlist policy values of the model file. Every kernel is shared.
 #include "dflash_rot_lut_projector.hpp"
 #include "hip_decode_options.hpp"
 #include "strix/dispatch_resources.hpp"
@@ -39,6 +47,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -60,6 +69,13 @@ enum class Arm : std::uint8_t { none, acceptance, speculation };
     return a == Arm::speculation ? "speculation" : a == Arm::acceptance ? "acceptance" : "none";
 }
 
+// --dflash-tap: the row of a tapped layer the plane stores (the parser admits only these names).
+[[nodiscard]] inline spec::TargetTapPoint tap_point(const decode_cli::Options& o) noexcept {
+    if (o.dflash_tap == "mean") return spec::TargetTapPoint::post_mix_stream_mean;
+    if (o.dflash_tap == "block-input") return spec::TargetTapPoint::block_input;
+    return spec::TargetTapPoint::post_mix_stream0;
+}
+
 // Option settlement before the MTP route is validated and its owners are built: the speculation arm withdraws the
 // default wide copy cycle (its wide forward runs on prompt-block owners outside the verify window, so its rows would
 // reach the target without their drafter taps). An explicit --mtp-copy-wide-rows is refused by validate().
@@ -76,6 +92,7 @@ inline void validate(const decode_cli::Options& o) {
         if (!o.dflash_rot_lut_pack.empty()) throw std::invalid_argument("--dflash-rot-lut: requires --dflash DIR");
         if (o.dflash_speculate || o.dflash_score_only)
             throw std::invalid_argument("--dflash-speculate / --dflash-score-only: require --dflash DIR");
+        if (!o.dflash_tap.empty()) throw std::invalid_argument("--dflash-tap: requires --dflash DIR");
         return;
     }
     if (a == Arm::acceptance) {
@@ -93,6 +110,9 @@ inline void validate(const decode_cli::Options& o) {
     if (!o.mtp.enabled)
         throw std::invalid_argument("--dflash-speculate: the verify window is the MTP route's (drop --no-mtp, or pass "
                                     "--dflash-score-only for the acceptance arm)");
+    if (tap_point(o) == spec::TargetTapPoint::block_input)
+        throw std::invalid_argument("--dflash-tap block-input: the acceptance arm only (--no-mtp --dflash-score-only); "
+                                    "the verify window and the tiled prompt bind the MLP injection rows");
     if (o.mtp.window_rows == 0U)
         throw std::invalid_argument("--dflash-speculate: the MTP route has no verify window (--mtp-window-rows)");
     if (decode_cli::mtp_sampling(o.mtp))
@@ -147,6 +167,7 @@ namespace detail {
     b.target_layers = static_cast<std::uint32_t>(model.hidden_layers);
     b.vocab = static_cast<std::uint32_t>(model.vocab_size);
     b.max_positions = static_cast<std::uint32_t>(o.context_tokens);
+    b.tap_point = tap_point(o);
     b.embed_q8 = q8_table(manifest, residency, model, "token_embd.weight");
     b.embed_rows = b.vocab;
     b.head_q8 = q8_table(manifest, residency, model, "output.weight");
@@ -172,40 +193,87 @@ namespace detail {
 
 }  // namespace detail
 
-// The tap after each tapped layer's MLP injection; every other step passes through untouched (acceptance arm).
+// The serial step that carries a tap row, by the drafter's tap point: the MLP injection of a tapped layer (its one
+// write is the layer's post-mix residual [streams][hidden]), or for block_input the attention input mix of the layer
+// after a tapped one (its first write is that layer's collapsed block input [hidden]).
+class TapSite {
+public:
+    TapSite(const spec::dflash::PostMixDrafter& drafter, std::uint64_t hidden, std::uint64_t streams)
+        : drafter_(drafter), block_input_(drafter.tap_point() == spec::TargetTapPoint::block_input),
+          row_elements_(block_input_ ? hidden : hidden * streams) {}
+
+    // The capture layer whose tap row this step writes (nullopt: the step carries no tap).
+    template <class Layer>
+    [[nodiscard]] std::optional<std::uint32_t> capture_layer(SerialOp op, const Layer& layer) const noexcept {
+        if (!layer) return std::nullopt;
+        const auto at = static_cast<std::uint32_t>(*layer);
+        if (!block_input_) return op == SerialOp::mlp_inject && drafter_.taps(at) ? std::optional(at) : std::nullopt;
+        return op == SerialOp::attn_hyper_mix && at != 0U && drafter_.taps(at - 1U) ? std::optional(at - 1U)
+                                                                                     : std::nullopt;
+    }
+    [[nodiscard]] std::optional<std::uint32_t> capture_layer(const ExecutionDispatchContext& c) const noexcept {
+        return capture_layer(c.op, c.layer);
+    }
+    // The step's writes have the tapped form: one row, the tap row first.
+    [[nodiscard]] bool writes_tap_row(const ExecutionDispatchContext& c) const {
+        const auto buffer = block_input_ ? ExecutionBufferClass::hidden : ExecutionBufferClass::expanded_hidden;
+        return c.logical_rows == 1U && c.writes.size() == (block_input_ ? 2U : 1U) &&
+               c.writes.front().buffer.buffer_class == buffer;
+    }
+    // Bytes per element of the resolved tap row (0: neither BF16 nor FP32 rows of this width).
+    [[nodiscard]] unsigned element_bytes(std::uint64_t row_bytes) const noexcept {
+        const auto element = row_bytes / row_elements_;
+        return row_bytes % row_elements_ == 0U && (element == 2U || element == 4U) ? static_cast<unsigned>(element) : 0U;
+    }
+    [[nodiscard]] const char* name() const noexcept { return spec::target_tap_point_name(drafter_.tap_point()); }
+    [[nodiscard]] bool block_input() const noexcept { return block_input_; }
+
+private:
+    const spec::dflash::PostMixDrafter& drafter_;
+    bool block_input_;
+    std::uint64_t row_elements_;
+};
+
+// The tap after each tap-carrying step; every other step passes through untouched (acceptance arm).
 class TapStage final : public EagerExecutionDispatcher {
 public:
-    TapStage(EagerExecutionDispatcher& next, spec::dflash::PostMixDrafter& drafter, std::uint64_t row_elements)
-        : next_(next), drafter_(drafter), row_elements_(row_elements) {}
+    TapStage(EagerExecutionDispatcher& next, spec::dflash::PostMixDrafter& drafter, std::uint64_t hidden,
+             std::uint64_t streams)
+        : next_(next), drafter_(drafter), site_(drafter, hidden, streams) {}
 
     void dispatch_kernel(const ExecutionDispatchContext& ctx) override {
         next_.dispatch_kernel(ctx);
-        if (!tapped(ctx)) return;
-        if (ctx.logical_rows != 1U || ctx.writes.size() != 1U ||
-            ctx.writes.front().buffer.buffer_class != ExecutionBufferClass::expanded_hidden)
-            throw std::logic_error("--dflash: the tapped MLP injection does not write one expanded hidden row");
-        const auto row = resolve_dispatch_write(ctx, 0);
-        const auto element = row.bytes / row_elements_;
-        if (row.bytes % row_elements_ != 0U || (element != 2U && element != 4U))
-            throw std::logic_error("--dflash: the post-mix row is neither BF16 nor FP32");
-        drafter_.capture(*ctx.layer, reinterpret_cast<const void*>(row.address), static_cast<unsigned>(element),
-                         ctx.position, hip_execution_stream());
+        tap(ctx);
     }
-    void dispatch_runtime_step(const ExecutionDispatchContext& ctx) override { next_.dispatch_runtime_step(ctx); }
-    // A folded pair may not materialise the first step's row: a tapped injection runs as its own step.
+    // The MLP injection is a kernel step (the incumbent tap); the input mix of block_input may be a runtime step.
+    void dispatch_runtime_step(const ExecutionDispatchContext& ctx) override {
+        next_.dispatch_runtime_step(ctx);
+        if (site_.block_input()) tap(ctx);
+    }
+    // A folded pair may not materialise a step's row: a tap-carrying step runs as its own step.
     bool dispatch_kernel_pair(const ExecutionDispatchContext& a, const ExecutionDispatchContext& b) override {
-        if (tapped(a) || tapped(b)) return false;
+        if (site_.capture_layer(a) || site_.capture_layer(b)) return false;
         return next_.dispatch_kernel_pair(a, b);
     }
 
+    [[nodiscard]] const TapSite& site() const noexcept { return site_; }
+
 private:
-    [[nodiscard]] bool tapped(const ExecutionDispatchContext& ctx) const noexcept {
-        return ctx.op == SerialOp::mlp_inject && ctx.layer && drafter_.taps(*ctx.layer);
+    void tap(const ExecutionDispatchContext& ctx) {
+        const auto layer = site_.capture_layer(ctx);
+        if (!layer) return;
+        if (!site_.writes_tap_row(ctx))
+            throw std::logic_error("--dflash: the tap-carrying step does not write one row of the tapped form");
+        const auto row = resolve_dispatch_write(ctx, 0);
+        const auto element = site_.element_bytes(row.bytes);
+        if (element == 0U) throw std::logic_error("--dflash: the tap row is neither BF16 nor FP32");
+        drafter_.capture(*layer, reinterpret_cast<const void*>(row.address), element, ctx.position,
+                         hip_execution_stream());
     }
 
     EagerExecutionDispatcher& next_;
     spec::dflash::PostMixDrafter& drafter_;
-    std::uint64_t row_elements_;
+    TapSite site_;
 };
 
 // The acceptance arm on the serial route.
@@ -215,11 +283,12 @@ public:
             const ModelRuntimeBinding& residency, EagerExecutionDispatcher& next)
         : prompt_rows_(o.tokens.size()), projector_(detail::projector(o)),
           drafter_(detail::binding(o, model, manifest, residency, projector_.get())),
-          stage_(next, drafter_, model.hidden_size * model.hc_count) {
+          stage_(next, drafter_, model.hidden_size, model.hc_count) {
         const auto& c = drafter_.config();
         std::cerr << "strix-dflash-binding/v1 arm=acceptance layers=" << c.layers << " block=" << c.block
                   << " causal=" << (c.causal_block ? 1 : 0) << " taps=" << detail::tap_layers(c)
-                  << " tap_point=post_mix_stream0 embedding=q8_0-in-place head=q8_0-in-place projections="
+                  << " tap_point=" << stage_.site().name()
+                  << " embedding=q8_0-in-place head=q8_0-in-place projections="
                   << (projector_ ? projector_->identity() : std::string_view("bf16")) << '\n';
     }
     ~Binding() {
@@ -254,19 +323,18 @@ public:
     Speculation(const decode_cli::Options& o, const ModelContract& model, const ModelManifest& manifest,
                 const ModelRuntimeBinding& residency, const CompiledSerialExecution& compiled)
         : projector_(detail::projector(o)), drafter_(detail::binding(o, model, manifest, residency, projector_.get())),
-          proposer_(drafter_.block_proposer()), row_elements_(model.hidden_size * model.hc_count),
+          proposer_(drafter_.block_proposer()), site_(drafter_, model.hidden_size, model.hc_count),
           capacity_(o.context_tokens) {
         const auto& steps = compiled.execution.steps;
         for (std::size_t i = 0U; i < steps.size(); ++i)
-            if (steps[i].op == SerialOp::mlp_inject && steps[i].layer && drafter_.taps(*steps[i].layer))
-                tap_steps_.push_back(i);
+            if (site_.capture_layer(steps[i].op, steps[i].layer)) tap_steps_.push_back(i);
         const auto& c = drafter_.config();
         if (tap_steps_.size() != c.target_layers.size())
             throw std::invalid_argument("--dflash: a capture layer has no MLP injection step in the serial plan");
         std::cerr << "strix-dflash-binding/v1 arm=speculation layers=" << c.layers << " block=" << c.block
                   << " max_candidates=" << c.block - 1U << " causal=" << (c.causal_block ? 1 : 0)
                   << " taps=" << detail::tap_layers(c)
-                  << " tap_point=post_mix_stream0 tap_rows=serial,window,prompt-block"
+                  << " tap_point=" << site_.name() << " tap_rows=serial,window,prompt-block"
                   << " verify=mtp-window embedding=q8_0-in-place head=q8_0-in-place projections="
                   << (projector_ ? projector_->identity() : std::string_view("bf16")) << '\n';
     }
@@ -307,7 +375,7 @@ public:
 
 private:
     [[nodiscard]] bool tapped(const ExecutionDispatchContext& c) const noexcept {
-        return c.op == SerialOp::mlp_inject && c.layer && drafter_.taps(*c.layer);
+        return site_.capture_layer(c).has_value();
     }
     void stop(const char* reason) noexcept {
         if (broken_.empty()) broken_ = reason;
@@ -316,16 +384,13 @@ private:
     void tap(const ExecutionDispatchContext& c) noexcept {
         if (!broken_.empty() || !tapped(c)) return;
         if (c.position >= capacity_) return;  // past the context: never committed
-        if (c.logical_rows != 1U || c.writes.size() != 1U ||
-            c.writes.front().buffer.buffer_class != ExecutionBufferClass::expanded_hidden)
-            return stop("a tapped MLP injection does not write one expanded hidden row");
         try {
+            if (!site_.writes_tap_row(c)) return stop("a tap-carrying step does not write one row of the tapped form");
             const auto row = resolve_dispatch_write(c, 0);
-            const auto element = row.bytes / row_elements_;
-            if (row.bytes % row_elements_ != 0U || (element != 2U && element != 4U))
-                return stop("a post-mix row is neither BF16 nor FP32");
-            drafter_.capture(*c.layer, reinterpret_cast<const void*>(row.address), static_cast<unsigned>(element),
-                             c.position, hip_execution_stream());
+            const auto element = site_.element_bytes(row.bytes);
+            if (element == 0U) return stop("a tap row is neither BF16 nor FP32");
+            drafter_.capture(*site_.capture_layer(c), reinterpret_cast<const void*>(row.address), element, c.position,
+                             hip_execution_stream());
         } catch (const std::exception&) {
             stop("a tap copy failed");
         }
@@ -349,9 +414,9 @@ private:
     std::unique_ptr<dflash_rot_lut::Projector> projector_;  // outlives the drafter that reads it
     spec::dflash::PostMixDrafter drafter_;
     std::shared_ptr<spec::BlockProposer> proposer_;
-    std::uint64_t row_elements_;
+    TapSite site_;
     std::uint64_t capacity_;
-    std::vector<std::size_t> tap_steps_;  // ascending serial step indices of the tapped injections
+    std::vector<std::size_t> tap_steps_;  // ascending serial step indices of the tap-carrying steps
     std::string broken_;
 };
 

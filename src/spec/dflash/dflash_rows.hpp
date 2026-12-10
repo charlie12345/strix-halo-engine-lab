@@ -567,30 +567,50 @@ struct Q8EmbedBlocks {
     }
 };
 
-// Raw head logits of `rows` hidden rows against a Q8_0 head: element i = (row, id), logits[row][id] =
-// sum over the 32-value blocks, in block order, of scale_b * (sum_c code_c * x_c in column order). One statement on
-// the host and the device; the order is fixed, so the bits do not depend on the launch shape.
+// Raw head logits of `count` hidden rows against a Q8_0 head, one element per token id: logits[row][id] =
+// sum over the 32-value blocks, in block order, of scale_b * (sum_c code_c * x_c in column order). An element reads
+// its head row once and accumulates every hidden row of the launch from it, so a call streams the table once
+// whatever its row count (an element per (row, id) streamed it once per row: 7 passes over a 540 MB head for a
+// block of 8). Each (row, id) keeps the statement above, its order and its operand types, so the logits do not
+// depend on how the rows are grouped into launches. Launch: head.rows elements; count in [1, kRows] (more rows take
+// further launches, q8_head_launches below).
+// Every loop bound is a constant: an element always accumulates kRows rows (a row past `count` re-reads the last
+// live row and is not stored), so the 32 codes of a block and the kRows chains over them are straight-line code
+// with the accumulators in registers. A run-time row count in the inner loop compiles to one waited load per value.
 struct Q8HeadRows {
+    static constexpr unsigned kRows = 8U;  // hidden rows of one launch: accumulators one element keeps in registers
     Q8Rows head;
-    const float* rows;           // [row][head.width]
-    float* logits;               // [row][head.rows]
-    STRIX_DFLASH_HD void operator()(std::size_t i) const {
-        const auto row = i / head.rows;
-        const auto id = static_cast<std::uint32_t>(i % head.rows);
-        const auto* x = rows + row * head.width;
-        const auto* block = head.bytes + std::size_t{id} * (std::size_t{head.width} / 32U * 34U);
-        float sum = 0.0F;
-        for (std::uint32_t b = 0U; b < head.width / 32U; ++b, block += 34U, x += 32U) {
-            float part = 0.0F;
-            for (std::uint32_t c = 0U; c < 32U; ++c) {
-                const int code = block[2U + c] < 128U ? block[2U + c] : int(block[2U + c]) - 256;
-                part += float(code) * x[c];
+    const float* rows;           // [count][head.width]
+    float* logits;               // [count][head.rows]
+    unsigned count;
+    STRIX_DFLASH_HD void operator()(std::size_t id) const {
+        const auto* block = head.bytes + id * (std::size_t{head.width} / 32U * 34U);
+        const float* x[kRows];
+        for (unsigned r = 0U; r < kRows; ++r) x[r] = rows + std::size_t{r < count ? r : count - 1U} * head.width;
+        float sum[kRows] = {};
+        for (std::uint32_t b = 0U; b < head.width / 32U; ++b, block += 34U) {
+            float code[32];
+            for (std::uint32_t c = 0U; c < 32U; ++c)
+                code[c] = float(block[2U + c] < 128U ? int(block[2U + c]) : int(block[2U + c]) - 256);
+            const float scale = weight::ieee_half::decode(weight::ggml_exact::load16(block));
+            for (unsigned r = 0U; r < kRows; ++r) {
+                const auto* v = x[r] + std::size_t{b} * 32U;
+                float part = 0.0F;
+                for (std::uint32_t c = 0U; c < 32U; ++c) part += code[c] * v[c];
+                sum[r] += scale * part;
             }
-            sum += weight::ieee_half::decode(weight::ggml_exact::load16(block)) * part;
         }
-        logits[i] = sum;
+        for (unsigned r = 0U; r < kRows; ++r)
+            if (r < count) logits[std::size_t{r} * head.rows + id] = sum[r];
     }
 };
+
+// The launches of a head call over `count` hidden rows: launch(first_row, rows_of_this_launch), in row order.
+template <class Launch>
+constexpr void q8_head_launches(unsigned count, Launch&& launch) {
+    for (unsigned first = 0U; first < count; first += Q8HeadRows::kRows)
+        launch(first, count - first < Q8HeadRows::kRows ? count - first : Q8HeadRows::kRows);
+}
 
 // A Q8_0 table as BF16 rows (RNE of each decoded value): the image a BF16-only consumer of the same table reads.
 struct Q8RowsToBf16 {

@@ -35,7 +35,10 @@ public:
                  bool query_window, unsigned context_rows = 0U)
         : block(c.block), window(c.window),
           group(c.kv_heads != 0U && c.heads % c.kv_heads == 0U ? c.heads / c.kv_heads : 0U),
-          row_window(query_window || c.window == 1U) {
+          // A causal block (Config::causal_block) is a sliding-window decoder: each row's window ends at its own
+          // position, so its context bound is the per-query one (the host reference's, dflash_drafter.cpp). The
+          // anchored form would hand block row r the r keys before its window once the context exceeds the window.
+          row_window(query_window || c.window == 1U || c.causal_block) {
         constexpr auto max = std::numeric_limits<unsigned>::max();
         context_chunk = std::min(std::max(max_context_chunk, context_rows), dense_rows);
         if (block < 2U || block > dense_rows || window == 0U || window > max - block ||

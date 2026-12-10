@@ -52,9 +52,11 @@ enum class Tier : std::uint32_t { exact = 0, fast = 1, turbo = 2 };
 }
 // Unset and empty are the default (off); anything else must be one of the five names.
 [[nodiscard]] constexpr Mode parse_mode(std::string_view value) {
-    if (value.empty()) return kModeDefault;
-    for (std::uint32_t m = 0; m < kModeCount; ++m)
-        if (value == mode_name(static_cast<Mode>(m))) return static_cast<Mode>(m);
+    if (value.empty() || value == "off") return Mode::off;
+    if (value == "exact_bf16") return Mode::exact_bf16;
+    if (value == "fast_f16v") return Mode::fast_f16v;
+    if (value == "fast_hybrid_int8") return Mode::fast_hybrid_int8;
+    if (value == "turbo_int8") return Mode::turbo_int8;
     throw std::invalid_argument(
         "paged KV mode must be off, exact_bf16, fast_f16v, fast_hybrid_int8 or turbo_int8");
 }

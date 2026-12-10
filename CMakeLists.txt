@@ -2796,6 +2796,14 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-paged-kv-pool-tests)
     add_test(NAME strix-paged-kv-pool-tests COMMAND strix-paged-kv-pool-tests)
     set_tests_properties(strix-paged-kv-pool-tests PROPERTIES LABELS "cpu;session;exactness")
+    # Hybrid sink + recent BF16 / int8-middle page policy of the paged KV pool (strix/session/paged_kv_hybrid_pool.hpp,
+    # attn_core/paged_kv_hybrid.hpp): window arithmetic, page / byte budget, demotion, draft rollback, rewind, value range.
+    add_executable(strix-paged-kv-hybrid-tests tests/paged_kv_hybrid_tests.cpp)
+    target_include_directories(strix-paged-kv-hybrid-tests PRIVATE include src)
+    target_compile_features(strix-paged-kv-hybrid-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-paged-kv-hybrid-tests)
+    add_test(NAME strix-paged-kv-hybrid-tests COMMAND strix-paged-kv-hybrid-tests)
+    set_tests_properties(strix-paged-kv-hybrid-tests PROPERTIES LABELS "cpu;session")
     # Paged-history trigram lookup drafter (strix/spec/lookup/device_paged_lookup.hpp): query vs exhaustive scan and
     # set model, copy bounds, lane retirement, 1 Mi-token histories.
     add_executable(strix-device-paged-lookup-tests tests/device_paged_lookup_tests.cpp)
@@ -5461,12 +5469,12 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         strix_target_warnings(strix-hip-select-radix3-tests)
         add_test(NAME strix-hip-select-radix3-tests COMMAND strix-hip-select-radix3-tests)
         set_tests_properties(strix-hip-select-radix3-tests PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;attn;exactness")
-        # Device fixtures of the block-tiled paged KV kernels (src/attn_core/paged_kv_block_tiled.hpp) and of the paged
-        # trigram lookup kernels (src/spec/lookup/device_paged_lookup_hip.hpp) against their host references, byte for
-        # byte. Off until their first device build is recorded (-DSTRIX_BUILD_PAGED_KV_LOOKUP_FIXTURES=ON); exit 77 = no device.
+        # Device fixtures of the block-tiled paged KV kernels (src/attn_core/paged_kv_block_tiled.hpp), of the hybrid
+        # sink + recent page policy kernels (src/attn_core/paged_kv_hybrid.hpp) and of the paged trigram lookup kernels
+        # (src/spec/lookup/device_paged_lookup_hip.hpp) against their host references, byte for byte. Off until their first device build is recorded (-DSTRIX_BUILD_PAGED_KV_LOOKUP_FIXTURES=ON); exit 77 = no device.
         option(STRIX_BUILD_PAGED_KV_LOOKUP_FIXTURES "Build the paged KV / paged lookup HIP device fixtures" OFF)
         if(STRIX_BUILD_PAGED_KV_LOOKUP_FIXTURES)
-            foreach(fixture hip-paged-kv-block-tiled hip-device-paged-lookup)
+            foreach(fixture hip-paged-kv-block-tiled hip-paged-kv-hybrid hip-device-paged-lookup)
                 string(REPLACE "-" "_" fixture_source "${fixture}")
                 add_executable(strix-${fixture}-tests tests/${fixture_source}_tests.hip)
                 set_target_properties(strix-${fixture}-tests PROPERTIES

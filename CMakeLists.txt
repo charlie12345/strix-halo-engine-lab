@@ -1822,6 +1822,15 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-screened-head-tests)
     add_test(NAME strix-screened-head-tests COMMAND strix-screened-head-tests)
     set_tests_properties(strix-screened-head-tests PROPERTIES LABELS "cpu;exactness" TIMEOUT 600)
+    # Proposal-only drafter admission (strix/profile/proposal_only_admission.hpp): the class table, the resolver and
+    # a host oracle of the three invariants through the shared token decision rules.
+    add_executable(strix-proposal-only-admission-tests tests/proposal_only_admission_tests.cpp)
+    target_include_directories(strix-proposal-only-admission-tests PRIVATE include)
+    target_link_libraries(strix-proposal-only-admission-tests PRIVATE strix_token_sampling)
+    target_compile_features(strix-proposal-only-admission-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-proposal-only-admission-tests)
+    add_test(NAME strix-proposal-only-admission-tests COMMAND strix-proposal-only-admission-tests)
+    set_tests_properties(strix-proposal-only-admission-tests PROPERTIES LABELS "cpu;profile" TIMEOUT 300)
     # Launch contract of one screened-head enqueue (INT8 packed and BF16 heads at K 2304, lane limits, named faults).
     add_executable(strix-screened-head-launch-plan-tests tests/screened_head_launch_plan_tests.cpp)
     target_include_directories(strix-screened-head-launch-plan-tests PRIVATE src include)

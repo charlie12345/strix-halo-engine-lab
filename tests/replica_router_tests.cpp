@@ -162,6 +162,80 @@ void session_stickiness() {
     router.finished(0, request("y", "conv-1"));
 }
 
+// Two session ids that share a table slot must not replace each other, a control request never writes a binding
+// and a deleted session is forgotten.
+void session_table() {
+    // A table of 8 slots holds 8 sessions, whatever their hashes (direct-mapped, 8 ids in 8 slots collide).
+    ReplicaRouter router(2, 8, 64);
+    std::vector<std::string> ids;
+    for (int i = 0; i < 8; ++i) ids.push_back("conversation-" + std::to_string(i));
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        // Steer session i to replica i % 2 by load.
+        const std::vector<ReplicaState> steer{replica(i % 2 ? 4 : 0), replica(i % 2 ? 0 : 4)};
+        require(router.place(request("turn 1", ids[i]), steer) == i % 2, "a new session is placed by load");
+        router.finished(i % 2, request("turn 1", ids[i]));
+    }
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        // The load now points the other way: only the binding can return the session to its replica.
+        const std::vector<ReplicaState> opposite{replica(i % 2 ? 0 : 4), replica(i % 2 ? 4 : 0)};
+        require(router.place(request("turn 2", ids[i]), opposite) == i % 2 && router.last_reason() == RouteReason::session,
+            "every session of a full table still returns to its replica");
+        router.finished(i % 2, request("turn 2", ids[i]));
+        require(router.session_replica(ids[i]) == i % 2, "the binding is readable");
+    }
+    // A ninth session takes the place of the least recently used one, not of an arbitrary hash neighbour.
+    const std::vector<ReplicaState> idle{replica(0), replica(0)};
+    require(router.place(request("turn 3", ids[0]), idle) == 0, "session 0 is used again");
+    router.finished(0, request("turn 3", ids[0]));
+    require(router.place(request("new", "conversation-8"), idle) == 0, "a ninth session");
+    router.finished(0, request("new", "conversation-8"));
+    require(router.session_replica(ids[1]) == kNoReplica && router.session_replica(ids[0]) == 0 &&
+            router.session_replica("conversation-8") == 0, "the least recently used binding gives way");
+    for (std::size_t i = 2; i < ids.size(); ++i)
+        require(router.session_replica(ids[i]) == i % 2, "the other bindings are untouched");
+
+    // A control request follows a binding and never writes or moves one.
+    ReplicaRouter control_router(2, 64, 64);
+    auto command = request("", "ghost");
+    command.holds_slot = false;
+    require(control_router.place(command, idle) == 0 && control_router.last_reason() == RouteReason::load,
+        "a command for an unknown session is placed by load");
+    require(control_router.session_replica("ghost") == kNoReplica, "and leaves no binding (the worker may answer 404)");
+    std::vector<ReplicaState> states{replica(3), replica(0)};
+    require(control_router.place(request("hello", "ghost"), states) == 1, "the session's first generation is placed by load");
+    control_router.finished(1, request("hello", "ghost"));
+    states = {replica(0), replica(3)};
+    require(control_router.place(command, states) == 1 && control_router.last_reason() == RouteReason::session,
+        "a command follows the binding a generation made");
+    require(control_router.place(command, states, 0b10) == 0 && control_router.session_replica("ghost") == 1,
+        "a command that had to go elsewhere does not move the binding");
+    // Nor does a control request record its body as a cached prompt.
+    const auto body = prompt('T', 4, 'T', 4);
+    auto tokenize = request(body);
+    tokenize.holds_slot = false;
+    const auto at = control_router.place(tokenize, states);
+    require(at < 2 && control_router.matching_blocks(body, at) == 0, "a control request leaves no prefix behind");
+
+    // Front-end bindings: a session command that succeeded binds, a delete releases.
+    control_router.bind_session("restored", 1);
+    require(control_router.place(request("r", "restored"), states) == 1 && control_router.last_reason() == RouteReason::session,
+        "a bound session is followed");
+    control_router.finished(1, request("r", "restored"));
+    control_router.release_session("restored");
+    require(control_router.session_replica("restored") == kNoReplica &&
+            control_router.place(request("r", "restored"), states) == 0 && control_router.last_reason() == RouteReason::load,
+        "a released session is placed like a new one");
+    control_router.finished(0, request("r", "restored"));
+    control_router.bind_session("out of range", 7);
+    control_router.bind_session("", 0);
+    require(control_router.session_replica("out of range") == kNoReplica && control_router.session_replica("") == kNoReplica,
+        "invalid bindings are ignored");
+    // forget() drops the bindings of one replica only.
+    control_router.forget(1);
+    require(control_router.session_replica("ghost") == kNoReplica && control_router.session_replica("restored") == 0,
+        "a restarted replica loses its sessions, the other keeps its own");
+}
+
 // One conversation: `blocks` full 64-byte blocks, every one unique to (id, block).
 std::string conversation(std::size_t id, std::size_t blocks) {
     std::string out;
@@ -1217,6 +1291,7 @@ int main() {
         work_aware_placement();
         test_pair_capacity();
         session_stickiness();
+        session_table();
         chain_survives_overwritten_blocks();
         prefix_affinity();
         unhealthy_and_excluded();

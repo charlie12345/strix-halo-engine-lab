@@ -44,6 +44,18 @@ sin esquema. Un ámbito numérico es el índice de la interfaz local.
 3. Si no, la réplica menos ocupada (`slots_busy + queue_depth` del `GET /api/status` de cada réplica, y las
    peticiones que este router colocó en ella y aún no han terminado).
 
+Sesiones. Una generación vincula su sesión a la réplica donde se ejecuta; la tabla guarda `--affinity-entries`
+sesiones en conjuntos de ocho, y una sesión nueva sustituye a la menos usada recientemente de su conjunto solo
+cuando el conjunto está lleno. Las peticiones de control nunca vinculan ni mueven una sesión: una orden de sesión
+(`checkpoint`, `park`, `resume`) sigue el vínculo, y la que una réplica responde con éxito vincula la sesión a esa
+réplica (así aprende un router reiniciado dónde vive una sesión); una orden respondida con 404 no vincula nada.
+`DELETE /v1/sessions/<id>` se envía a todas las réplicas sanas, porque una sesión que se movió mientras su réplica
+estaba fuera existe en las dos. La respuesta es un éxito si alguna réplica la borró (primero la del vínculo); si
+no, la respuesta de esa réplica; si no, la primera. `X-Strix-Fanout` lleva el número de réplicas que respondieron.
+Una réplica que no está sana en ese momento no recibe el borrado y conserva su copia. Los vínculos viven en la
+memoria del router: tras reiniciarlo, una sesión se localiza de nuevo con su siguiente orden respondida con éxito,
+o se coloca por carga.
+
 Una réplica que deja de responder, o que informa `failed` o `draining`, no recibe nada nuevo. Una petición solo se
 mueve a otra réplica cuando la conexión fue rechazada, antes de enviar un solo byte; después, un fallo se devuelve al
 cliente (502, o un stream que acaba sin su terminador) y nunca se reintenta, así que nada se genera dos veces.
@@ -139,7 +151,8 @@ en pasos del 5 % y más slots, y por último un turno rotatorio.
 Solo las peticiones de generación (`POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`,
 `/v1/sessions/<id>/generate`, `/api/chat`, `/api/generate`) ocupan un slot. Cualquier otra petición
 (`GET /v1/models`, capacidades, estadísticas de caché, tokenize, órdenes y borrados de sesión) se reenvía al momento
-y ni cuenta para el tope ni espera por él.
+y ni cuenta para el tope ni espera por él. Una petición de control tampoco anota nada: ni un vínculo de sesión ni
+su cuerpo como prompt en caché.
 
 Con todos los workers en su tope, una petición de generación espera a que termine otra: como mucho `--max-queued N`
 peticiones (por defecto cuatro veces los slots de los workers sanos, `0` = sin cola) durante como mucho
@@ -154,10 +167,12 @@ tiempo máximo, así que un prompt muy largo no queda sin servir tras un flujo c
 
 - `GET /health`: 200 mientras haya al menos una réplica sana.
 - `GET /router/status`: por réplica, salud, capacidad, peticiones en curso, ambos libros y ambos estimadores, y cómo
-  se colocaron las peticiones (`by_session`, `by_prefix`, `by_load`); la política activa (`work_policy`,
+  se colocaron las peticiones (`by_session`, `by_prefix`, `by_load`, `by_fanout` para los borrados de sesión); la
+  política activa (`work_policy`,
   `idle_peer_guard`, `slot_cap`, `cohort_dilation`) y los contadores de la cola (`queued`, `queued_total`,
   `queue_timeouts`, `queue_rejected`, `unplaced`, `unmeasured_generations`).
-- Cada respuesta reenviada lleva `X-Strix-Replica: <índice>`.
+- Cada respuesta reenviada lleva `X-Strix-Replica: <índice>`; la respuesta a un borrado de sesión lleva además
+  `X-Strix-Fanout: <réplicas que respondieron>`.
 
 ## Opciones
 

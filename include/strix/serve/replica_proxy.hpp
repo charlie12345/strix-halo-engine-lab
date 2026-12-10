@@ -4,6 +4,7 @@
 // goes and passes the request and its response through unchanged. Model-agnostic: response bytes are never changed.
 // With the priced policy it reads the SSE framing of generation streams to time their token events.
 
+#include "strix/serve/http_client.hpp"
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/serve/replica_router.hpp"
@@ -82,6 +83,11 @@ public:
     void refresh();
 
     // HttpHandler body. Routes owned by the router: GET /router/status, GET /health and /v1/health.
+    // A session delete (DELETE /v1/sessions/<id>) is sent to every healthy replica: a session that moved while its
+    // holder was away, or that an earlier router placed elsewhere, can exist on more than one worker. The answer
+    // relayed is a success when any replica deleted it (the holder's first), else the holder's, else the first;
+    // `X-Strix-Fanout` carries the number of replicas that answered. A session command a replica answers with
+    // success binds the session to it; no other control request binds or moves a session.
     // Everything else is forwarded to one replica. Only generation requests hold a worker slot: with the slot cap on
     // and every worker at its cap a generation waits for a completion (bounded by max_queued and queue_timeout_ms,
     // then 503 with Retry-After), behind the requests already waiting; control requests are forwarded at once. A
@@ -97,7 +103,10 @@ public:
     [[nodiscard]] Json status() const;
 
 private:
-    struct Counters { std::uint64_t forwarded = 0, failed = 0, by_session = 0, by_prefix = 0, by_load = 0, refused = 0, unverified = 0; };
+    struct Counters {
+        std::uint64_t forwarded = 0, failed = 0, by_session = 0, by_prefix = 0, by_load = 0, refused = 0, unverified = 0;
+        std::uint64_t by_fanout = 0;   // session deletes sent here as one of every healthy replica
+    };
     struct Placed {
         std::size_t replica = kNoReplica;
         std::uint64_t generation = 0;
@@ -106,6 +115,14 @@ private:
         bool stale = false;   // a queued attempt whose turn ended before it could place (capacity changed)
     };
     void forward(const HttpRequest& request, HttpResponseWriter& response);
+    void delete_session(const HttpRequest& request, HttpResponseWriter& response, std::string_view session);
+    // The request as it leaves for `replica`: hop-by-hop headers dropped, dispatch-time admission headers added.
+    [[nodiscard]] HttpClientRequest outgoing(const HttpRequest& request, std::size_t replica,
+        const std::string& expect_worker) const;
+    // A worker that refused or did not verify a placement, or failed after the request left: out of rotation until
+    // the next status sweep admits it again. No-op when the slot's worker or health changed since `generation`.
+    // Caller holds mutex_; returns whether the quarantine was applied.
+    bool quarantine(std::size_t replica, std::uint64_t generation);
     // `turn`: the admission queue's turn of a waiting request. Its placement happens only while that turn is current.
     Placed place(const RouteRequest& route, std::uint64_t excluded, std::optional<std::uint64_t> turn = {});
     void capacity_changed();  // caller holds mutex_: wakes the admission queue in step with the change

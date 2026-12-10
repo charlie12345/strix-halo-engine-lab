@@ -44,6 +44,17 @@ A numeric scope is the local interface index.
 3. Otherwise the least busy replica (`slots_busy + queue_depth` from each replica's `GET /api/status`, and the
    requests this router placed there and has not finished).
 
+Sessions. A generation binds its session to the replica it runs on; the table holds `--affinity-entries`
+sessions in sets of eight, and a new session replaces the least recently used one of its set only when the set is
+full. Control requests never bind or move a session: a session command (`checkpoint`, `park`, `resume`) follows
+the binding, and one that a replica answers with success binds the session there (this is how a restarted router
+learns where a session lives); a command answered 404 binds nothing. `DELETE /v1/sessions/<id>` is sent to every
+healthy replica, because a session that moved while its replica was away exists on both. The answer is a success
+if any replica deleted it (the binding replica's first), else that replica's answer, else the first one;
+`X-Strix-Fanout` carries the number of replicas that answered. A replica that is not healthy at that moment is
+not reached and keeps its copy. Bindings live in the router's memory: after a router restart a session is found
+again by its next successful command, or placed by load.
+
 A replica that stops answering, or reports `failed` or `draining`, receives nothing new. A request is moved to
 another replica only when its connection was refused, before any byte was sent; after that a failure is returned to
 the client (502, or a stream that ends without its terminator) and never retried, so nothing is generated twice.
@@ -133,7 +144,8 @@ more slots, then round robin.
 Only generation requests (`POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`,
 `/v1/sessions/<id>/generate`, `/api/chat`, `/api/generate`) hold a slot. Every other request (`GET /v1/models`,
 capabilities, cache statistics, tokenize, session commands and deletes) is forwarded at once and neither counts
-toward the cap nor waits for it.
+toward the cap nor waits for it. Such a control request also records nothing: neither a session binding nor its
+body as a cached prompt.
 
 With every worker at its cap a generation request waits for a completion: at most `--max-queued N` requests
 (default four times the healthy workers' slots, `0` = no queue) for at most `--queue-timeout-ms N` (default 30000),
@@ -147,10 +159,12 @@ half of its timeout, so a very long prompt is not starved by a steady stream of 
 
 - `GET /health`: 200 while at least one replica is healthy.
 - `GET /router/status`: per replica health, capacity, requests in flight, both ledgers and both estimators, and how
-  requests were placed (`by_session`, `by_prefix`, `by_load`); the active policy (`work_policy`, `idle_peer_guard`,
+  requests were placed (`by_session`, `by_prefix`, `by_load`, `by_fanout` for session deletes); the active policy
+  (`work_policy`, `idle_peer_guard`,
   `slot_cap`, `cohort_dilation`) and the queue counters (`queued`, `queued_total`, `queue_timeouts`,
   `queue_rejected`, `unplaced`, `unmeasured_generations`).
-- Every forwarded response carries `X-Strix-Replica: <index>`.
+- Every forwarded response carries `X-Strix-Replica: <index>`; the answer to a session delete also carries
+  `X-Strix-Fanout: <replicas that answered>`.
 
 ## Options
 

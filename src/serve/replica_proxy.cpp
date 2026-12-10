@@ -131,6 +131,27 @@ ReplicaRouterOptions router_options(const ReplicaProxyConfig& config) {
     return options;
 }
 
+// The id of `DELETE /v1/sessions/<id>`, else empty.
+std::string_view session_delete_id(const HttpRequest& request) {
+    constexpr std::string_view sessions = "/v1/sessions/";
+    const std::string_view path = request.path;
+    if (request.method != "DELETE" || !path.starts_with(sessions)) return {};
+    const auto id = path.substr(sessions.size());
+    return id.find('/') == std::string_view::npos ? id : std::string_view{};
+}
+
+// A session command (`POST /v1/sessions/<id>/checkpoint|park|resume`): its success shows where the session lives.
+bool session_command_route(const HttpRequest& request) {
+    constexpr std::string_view sessions = "/v1/sessions/";
+    const std::string_view path = request.path;
+    if (request.method != "POST" || !path.starts_with(sessions)) return false;
+    const auto tail = path.substr(sessions.size());
+    const auto slash = tail.find('/');
+    if (slash == std::string_view::npos || slash == 0U) return false;
+    const auto op = tail.substr(slash + 1U);
+    return op == "checkpoint" || op == "park" || op == "resume";
+}
+
 // Requests that run a generation on the worker and so occupy one of its slots. Everything else the proxy forwards
 // (model list, capabilities, cache statistics, tokenize, session commands and deletes) is a control request.
 bool generation_route(const HttpRequest& request) {
@@ -386,6 +407,7 @@ Json ReplicaProxy::status() const {
         row.set("by_session", Json(counters_[r].by_session));
         row.set("by_prefix", Json(counters_[r].by_prefix));
         row.set("by_load", Json(counters_[r].by_load));
+        row.set("by_fanout", Json(counters_[r].by_fanout));
         replicas.as_array().push_back(std::move(row));
     }
     Json out = Json::object();
@@ -451,9 +473,140 @@ ReplicaProxy::Placed ReplicaProxy::place(const RouteRequest& route, std::uint64_
     return placed;
 }
 
+HttpClientRequest ReplicaProxy::outgoing(const HttpRequest& request, std::size_t replica,
+    const std::string& expect_worker) const {
+    HttpClientRequest out;
+    out.host = config_.replicas[replica].host;
+    out.port = config_.replicas[replica].port;
+    if (!connect_hosts_.empty()) out.connect_host = connect_hosts_[replica];
+    out.method = request.method;
+    out.target = request.target.empty() ? request.path : request.target;
+    out.body = request.body;
+    out.connect_timeout_ms = config_.connect_timeout_ms;
+    out.idle_timeout_ms = config_.idle_timeout_ms;
+    for (const auto& h : request.headers)
+        if (!hop_by_hop(h.first) && h.first != kExpectWorkerHeader && h.first != kExpectExecutionHeader)
+            out.headers.push_back(h);
+    // Dispatch-time admission: the worker that accepts this connection checks that it is the instance placed
+    // here and executes the admitted identity, and refuses (409 + x-strix-refusal) before any work otherwise.
+    // This covers a restart or replacement at the same socket between status sweeps.
+    if (!expect_worker.empty()) out.headers.emplace_back(std::string(kExpectWorkerHeader), expect_worker);
+    if (!admitted_execution_.empty()) out.headers.emplace_back(std::string(kExpectExecutionHeader), admitted_execution_);
+    return out;
+}
+
+bool ReplicaProxy::quarantine(std::size_t replica, std::uint64_t generation) {
+    if (generations_[replica] != generation) return false;
+    states_[replica].healthy = false;
+    ++generations_[replica];
+    router_.forget(replica);
+    return true;
+}
+
+void ReplicaProxy::delete_session(const HttpRequest& request, HttpResponseWriter& response, std::string_view session) {
+    struct Target {
+        std::size_t replica;
+        std::uint64_t generation;
+        std::string expect_worker;
+    };
+    std::vector<Target> targets;
+    std::size_t holder = kNoReplica;
+    {
+        const std::lock_guard lock(mutex_);
+        holder = router_.session_replica(session);
+        for (std::size_t r = 0; r < states_.size(); ++r)
+            if (states_[r].healthy) targets.push_back({r, generations_[r], states_[r].worker_instance_id});
+    }
+    if (targets.empty()) {
+        ++unplaced_;
+        response.send(503, "application/json", error_body("overloaded_error", "no healthy replica"), {{"Retry-After", "1"}});
+        return;
+    }
+    struct Answer {
+        std::size_t replica = kNoReplica;
+        int status = 0;
+        std::string content_type, body;
+        std::vector<std::pair<std::string, std::string>> headers;
+    };
+    std::vector<Answer> answers;
+    std::string failure;
+    // One replica after the other, to the end: a client that leaves does not stop a delete half way.
+    for (const auto& target : targets) {
+        const auto out = outgoing(request, target.replica, target.expect_worker);
+        Answer answer;
+        answer.replica = target.replica;
+        bool refused = false, unverified = false;
+        HttpClientSink sink;
+        sink.on_head = [&](const HttpClientHead& head) {
+            answer.status = head.status;
+            if (head.status == 409 && head.header(kRefusalHeader) == kRefusalWorkerIdentity) {
+                refused = true;
+                return true;
+            }
+            if (!target.expect_worker.empty() && head.status >= 200 && head.status < 300 &&
+                head.header(kAdmittedWorkerHeader) != target.expect_worker) {
+                unverified = true;
+                return false;
+            }
+            answer.content_type = head.header("content-type");
+            for (const auto& h : head.headers)
+                if (!hop_by_hop(h.first) && h.first != "content-type" && h.first != "x-accel-buffering")
+                    answer.headers.push_back(h);
+            return true;
+        };
+        sink.on_data = [&](std::string_view data) {
+            if (!refused && !unverified) answer.body.append(data);
+            return true;
+        };
+        const auto result = http_exchange(out, sink);
+        const std::lock_guard lock(mutex_);
+        auto& counters = counters_[target.replica];
+        if (refused || unverified) {
+            (void)quarantine(target.replica, target.generation);
+            ++(refused ? counters.refused : counters.unverified);
+            continue;
+        }
+        if (!result.ok) {
+            (void)quarantine(target.replica, target.generation);
+            ++counters.failed;
+            if (failure.empty()) failure = "replica " + std::to_string(target.replica) + " failed: " + result.error;
+            continue;
+        }
+        ++counters.forwarded;
+        ++counters.by_fanout;
+        answers.push_back(std::move(answer));
+    }
+    const auto success = [](const Answer& a) { return a.status >= 200 && a.status < 300; };
+    const auto settled = [&](const Answer& a) { return success(a) || a.status == 404; };
+    // The binding goes once the session is gone from its holder (deleted, or not there). A holder that did not
+    // answer keeps it, so the session's remaining state stays reachable; a holder that left the rotation lost its
+    // bindings already.
+    bool holder_pending = false;
+    for (const auto& target : targets) holder_pending |= target.replica == holder;
+    for (const auto& a : answers) if (a.replica == holder && settled(a)) holder_pending = false;
+    if (!holder_pending) router_.release_session(session);
+    if (answers.empty()) {
+        response.send(502, "application/json", error_body("api_error", failure.empty() ? "no replica answered" : failure));
+        return;
+    }
+    const Answer* relayed = nullptr;
+    for (const auto& a : answers) if (success(a) && (!relayed || a.replica == holder)) relayed = &a;
+    for (const auto& a : answers) if (!relayed && a.replica == holder) relayed = &a;
+    if (!relayed) relayed = &answers.front();
+    auto headers = relayed->headers;
+    headers.emplace_back("X-Strix-Replica", std::to_string(relayed->replica));
+    headers.emplace_back("X-Strix-Fanout", std::to_string(answers.size()));
+    response.send(relayed->status, relayed->content_type.empty() ? "application/octet-stream" : relayed->content_type,
+        relayed->body, headers);
+}
+
 void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& response) {
     RouteKeyStorage storage;
     auto route = route_request_from_http(request.path, request.header("x-session-id"), request.body, storage);
+    if (const auto session = session_delete_id(request); !session.empty()) {
+        delete_session(request, response, session);
+        return;
+    }
     const bool generates_tokens = generation_route(request);
     // Only a generation occupies a worker slot: control requests are outside the cap and the admission queue.
     route.holds_slot = generates_tokens;
@@ -529,23 +682,7 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
             }
             ~Placement() { release(); }
         } placement{*this, replica, route};
-        HttpClientRequest out;
-        out.host = config_.replicas[replica].host;
-        out.port = config_.replicas[replica].port;
-        if (!connect_hosts_.empty()) out.connect_host = connect_hosts_[replica];
-        out.method = request.method;
-        out.target = request.target.empty() ? request.path : request.target;
-        out.body = request.body;
-        out.connect_timeout_ms = config_.connect_timeout_ms;
-        out.idle_timeout_ms = config_.idle_timeout_ms;
-        for (const auto& h : request.headers)
-            if (!hop_by_hop(h.first) && h.first != kExpectWorkerHeader && h.first != kExpectExecutionHeader)
-                out.headers.push_back(h);
-        // Dispatch-time admission: the worker that accepts this connection checks that it is the instance placed
-        // here and executes the admitted identity, and refuses (409 + x-strix-refusal) before any work otherwise.
-        // This covers a restart or replacement at the same socket between status sweeps.
-        if (!expect_worker.empty()) out.headers.emplace_back(std::string(kExpectWorkerHeader), expect_worker);
-        if (!admitted_execution_.empty()) out.headers.emplace_back(std::string(kExpectExecutionHeader), admitted_execution_);
+        const HttpClientRequest out = outgoing(request, replica, expect_worker);
 
         // Streams (SSE, or any body without a length) pass through as they arrive; a body with a Content-Length is
         // delivered whole, so the client sees the same bytes and the same framing a replica would send.
@@ -632,11 +769,7 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
             // execution. Nothing of this attempt reached the client, so another replica may take the request.
             {
                 const std::lock_guard lock(mutex_);
-                if (generations_[replica] == generation) {
-                    states_[replica].healthy = false;
-                    ++generations_[replica];
-                    router_.forget(replica);
-                }
+                (void)quarantine(replica, generation);
                 ++(refused ? counters_[replica].refused : counters_[replica].unverified);
             }
             excluded |= 1ULL << replica;
@@ -650,12 +783,7 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
 #endif
             {
                 const std::lock_guard lock(mutex_);
-                if (generations_[replica] == generation) {
-                    states_[replica].healthy = false;
-                    ++generations_[replica];
-                    router_.forget(replica);
-                    if (!result.request_sent) ++counters_[replica].failed;
-                }
+                if (quarantine(replica, generation) && !result.request_sent) ++counters_[replica].failed;
             }
             // A different replica can take the request only if no bytes reached this one.
             if (!result.request_sent) {
@@ -672,6 +800,12 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
             else if (reason == RouteReason::prefix) ++c.by_prefix;
             else ++c.by_load;
             if (!result.ok && !result.cancelled) ++c.failed;
+            // A session command the worker carried out shows where the session lives (a router that restarted, or
+            // whose binding was replaced, learns it again here). A refused command, or one for a session the
+            // worker does not have (404), binds nothing.
+            if (result.ok && status >= 200 && status < 300 && !route.session_key.empty() &&
+                session_command_route(request) && generations_[replica] == generation)
+                router_.bind_session(route.session_key, replica);
         }
         if (streaming) {
             // A stream cut by the replica ends here; the missing terminator tells the client it is incomplete.

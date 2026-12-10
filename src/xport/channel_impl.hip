@@ -403,8 +403,8 @@ void Channel<Traits>::begin_replay(Replay& replay, std::size_t messages) {
     replay.owner = this;
     replay.phase = replay_phase();
     // A split head / fold requested before the boundary belongs to the round's first message: send() records it,
-    // and a later replay must find the same request pending (prepare_replay).
-    replay.carry = ReplayCarry{head_next_, fold_next_, fold_elems_next_, jobs_posted_};
+    // end_replay() makes it pending again, and a replay must find the same request pending (prepare_replay).
+    replay.carry = ReplayCarry{head_next_, fold_next_, fold_elems_next_};
     // The following graph nodes need only a device-memory load for their
     // sequence. Acquire the host's epoch once at the start of the graph.
     hipLaunchKernelGGL(load_replay_base, dim3(1), dim3(1), 0, options_.stream,
@@ -415,18 +415,19 @@ void Channel<Traits>::begin_replay(Replay& replay, std::size_t messages) {
 
 template<class Traits>
 void Channel<Traits>::end_replay() noexcept {
+    // The request pending when the recording began is pending again, whatever the recording body consumed or left:
+    // prepare_replay() takes it on success, and a round that is not launched (the body threw, or the prepare declined)
+    // leaves it for the eager fallback, which then sends the same split / folded frame as the peer.
+    if (recording_ != nullptr) recording_->carry.restore(head_next_, fold_next_, fold_elems_next_);
     recording_ = nullptr;
-    head_next_ = 0;
-    fold_next_ = RowFold::none;
-    fold_elems_next_ = 0;
 }
 
 template<class Traits>
 bool Channel<Traits>::prepare_replay(const Replay& replay, std::size_t messages) {
     check();
-    // The pending split head / fold is the one the round was recorded with, or the recording itself consumed it
-    // (nothing was posted since): either way the round's first message is the recorded one.
-    const bool carried = replay.carry.admits(head_next_, fold_next_, fold_elems_next_, jobs_posted_);
+    // The pending split head / fold is the one the round was recorded with (end_replay() restored it after the
+    // recording): the round's first message is the recorded one.
+    const bool carried = replay.carry.admits(head_next_, fold_next_, fold_elems_next_);
     if (recording_ || prepared_ || next_ != received_ || !carried ||
         replay.owner != this || replay.phase != replay_phase() || replay.jobs.size() != messages ||
         replay.received != messages || messages == 0 || next_ >= kTerminalRx - messages)

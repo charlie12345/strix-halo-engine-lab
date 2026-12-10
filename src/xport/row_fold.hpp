@@ -108,21 +108,24 @@ struct RowFoldShape {
 }
 
 // A split head / fold requested before a recorded round begins belongs to the round's first message. The recording
-// keeps it; a replay of the round is admitted when the same request is pending again (the head producer and its
-// publication run outside the graph on every step), or when nothing is pending and nothing was posted since the
-// recording itself consumed the request (`recorded_at` == the host job count: the round is replayed at the boundary
-// it was recorded at).
+// keeps it, and when the recording ends (launched or not) the request is pending again: a replay of the round is
+// admitted only with that same request pending (the head producer and its publication run outside the graph on every
+// step), and a round that does not launch leaves it for the eager fallback, which then sends the split / folded frame.
 struct ReplayCarry {
     std::size_t head = 0;
     RowFold fold = RowFold::none;
     std::size_t fold_elems = 0;
-    std::uint64_t recorded_at = ~std::uint64_t{0};
-    [[nodiscard]] constexpr bool admits(std::size_t pending_head, RowFold pending_fold, std::size_t pending_fold_elems,
-                                        std::uint64_t jobs_posted) const noexcept {
-        const bool same = pending_head == head && pending_fold == fold &&
-                          (pending_fold == RowFold::none || pending_fold_elems == fold_elems);
-        const bool consumed = pending_head == 0 && pending_fold == RowFold::none && recorded_at == jobs_posted;
-        return same || consumed;
+    [[nodiscard]] constexpr bool admits(std::size_t pending_head, RowFold pending_fold,
+                                        std::size_t pending_fold_elems) const noexcept {
+        return pending_head == head && pending_fold == fold &&
+               (pending_fold == RowFold::none || pending_fold_elems == fold_elems);
+    }
+    // The end of the recording (Channel::end_replay): the carried request is pending again, whatever the recording
+    // consumed, so a declined prepare or a recording that threw leaves it for the eager fallback.
+    constexpr void restore(std::size_t& pending_head, RowFold& pending_fold, std::size_t& pending_fold_elems) const noexcept {
+        pending_head = head;
+        pending_fold = fold;
+        pending_fold_elems = fold_elems;
     }
 };
 

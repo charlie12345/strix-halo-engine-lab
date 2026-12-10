@@ -5,6 +5,7 @@
 //   - every wire format: rank 0 and rank 1 hold the same sum bit for bit, on the device join's reference
 //     (exchange_peer_sum) and on the progress thread's fold (fold_rows), and both equal a scalar oracle that widens with
 //     the format's decode and adds once. f32 leaves the partial's bytes untouched and is the plain FP32 sum.
+//   - a split head / fold carried by a recorded round stays pending when the round does not launch.
 //   - a subnormal-scale group decodes to the two-rounding word on every path (a recorded contraction witness).
 //   - a split-producer chunk frame with a block-aligned head carries, per scale group, the values of the unsplit
 //     message, and folds into the chunk-major layout its consumers index.
@@ -477,24 +478,62 @@ void requests() {
     static_assert(x::row_fold_head_elems(RowFold::sum_i6b64_to_f32, 52) == 64 && x::row_fold_head_elems(RowFold::sum_i6b64_to_f32, 53) == ~std::size_t{0});
 
     // A round recorded with nothing pending replays only with nothing pending.
-    constexpr x::ReplayCarry plain{0, RowFold::none, 0, 100};
-    static_assert(plain.admits(0, RowFold::none, 0, 100) && plain.admits(0, RowFold::none, 0, 345));
-    static_assert(!plain.admits(8192, RowFold::none, 0, 345) && !plain.admits(0, RowFold::sum_f32, 0, 345));
-    // A round recorded with a split head and a fold pending: right after the recording nothing is pending (it consumed
-    // them); every later replay needs the same request, and a different or missing one falls back.
-    constexpr x::ReplayCarry carried{2176, RowFold::sum_i8b64_to_f32, 4096, 100};
-    static_assert(carried.admits(0, RowFold::none, 0, 100));
-    static_assert(carried.admits(2176, RowFold::sum_i8b64_to_f32, 4096, 100));
-    static_assert(carried.admits(2176, RowFold::sum_i8b64_to_f32, 4096, 345));
-    static_assert(!carried.admits(0, RowFold::none, 0, 345));
-    static_assert(!carried.admits(2176, RowFold::none, 0, 345));
-    static_assert(!carried.admits(1088, RowFold::sum_i8b64_to_f32, 4096, 345));
-    static_assert(!carried.admits(2176, RowFold::sum_i8b64_to_f32, 8192, 345));
-    static_assert(!carried.admits(2176, RowFold::sum_i4b64_to_f32, 4096, 345));
-    constexpr x::ReplayCarry head_only{8192, RowFold::none, 0, 7};
-    static_assert(head_only.admits(8192, RowFold::none, 0, 9) && head_only.admits(8192, RowFold::none, 77, 9));
-    static_assert(!head_only.admits(0, RowFold::none, 0, 9) && head_only.admits(0, RowFold::none, 0, 7));
+    constexpr x::ReplayCarry plain{0, RowFold::none, 0};
+    static_assert(plain.admits(0, RowFold::none, 0) && plain.admits(0, RowFold::none, 345));
+    static_assert(!plain.admits(8192, RowFold::none, 0) && !plain.admits(0, RowFold::sum_f32, 0));
+    // A round recorded with a split head and a fold pending: the recording restores them when it ends, so every
+    // replay, the first one included, needs the same request pending; a different or missing one falls back.
+    constexpr x::ReplayCarry carried{2176, RowFold::sum_i8b64_to_f32, 4096};
+    static_assert(carried.admits(2176, RowFold::sum_i8b64_to_f32, 4096));
+    static_assert(!carried.admits(0, RowFold::none, 0));
+    static_assert(!carried.admits(2176, RowFold::none, 0));
+    static_assert(!carried.admits(1088, RowFold::sum_i8b64_to_f32, 4096));
+    static_assert(!carried.admits(2176, RowFold::sum_i8b64_to_f32, 8192));
+    static_assert(!carried.admits(2176, RowFold::sum_i4b64_to_f32, 4096));
+    constexpr x::ReplayCarry head_only{8192, RowFold::none, 0};
+    static_assert(head_only.admits(8192, RowFold::none, 0) && head_only.admits(8192, RowFold::none, 77));
+    static_assert(!head_only.admits(0, RowFold::none, 0));
 }
+
+// The life of a split head / fold carried by a recorded round, on Channel's request fields: begin_replay() records
+// the pending request, the recording's first send() consumes it, end_replay() restores it from the carry, and a
+// prepare_replay() that declines (or a recording that throws) leaves it for the eager fallback. Both ranks then send
+// the same frame whichever of them replays: the trailer's split flag and the fold agree.
+struct Pending {
+    std::size_t head = 0;
+    RowFold fold = RowFold::none;
+    std::size_t fold_elems = 0;
+};
+struct SentFrame {
+    std::size_t head = 0;
+    RowFold fold = RowFold::none;
+    std::size_t fold_elems = 0;
+    bool operator==(const SentFrame&) const = default;
+};
+SentFrame take(Pending& p) {  // send(): the job takes the request, nothing stays pending
+    const SentFrame job{p.head, p.fold, p.fold_elems};
+    p = Pending{};
+    return job;
+}
+void carried_request_survives_decline() {
+    for (const bool restore : {true, false}) {  // false: the former end_replay(), which zeroed the request
+        Pending pending{2176, RowFold::sum_i8b64_to_f32, 4096};  // split_head() + fold_next() before the boundary
+        const x::ReplayCarry carry{pending.head, pending.fold, pending.fold_elems};  // begin_replay()
+        const SentFrame recorded = take(pending);                                      // the recording's first send()
+        if (restore) carry.restore(pending.head, pending.fold, pending.fold_elems);   // end_replay()
+        else pending = Pending{};
+        // The peer's prepare admits the round and replays the recorded frame; this rank's prepare declines (its job
+        // queue or ring is short), so it runs the step eagerly with whatever is pending.
+        const bool admitted = carry.admits(pending.head, pending.fold, pending.fold_elems);
+        const SentFrame eager = take(pending);
+        if (restore) {
+            expect(admitted && eager == recorded && eager.head == 2176, "carry: the eager fallback sends the split, folded frame");
+        } else {  // the control: with the request dropped the two ranks disagree (a spurious identity failure)
+            expect(!admitted && eager.head == 0 && !(eager == recorded), "carry: control without restore differs");
+        }
+    }
+}
+
 
 }  // namespace
 
@@ -509,6 +548,7 @@ int main() {
         aligned_heads();
         split_frames();
         requests();
+        carried_request_survives_decline();
     } catch (const std::exception& e) {
         std::cerr << "xport row fold tests: " << e.what() << "\n";
         return 1;

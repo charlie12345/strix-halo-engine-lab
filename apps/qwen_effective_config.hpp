@@ -235,6 +235,10 @@ inline Environment requested_prefill_environment() {
     auto env = requested_prefill_environment([](const char* name) { return ::strix::envcfg::text(name); });
     if (const char* value = ::strix::envcfg::text("STRIX_QWEN_HC_Q4_PACK"); value && *value)
         env.emplace("STRIX_QWEN_HC_Q4_PACK", value);
+    if (const char* value = ::strix::envcfg::text("STRIX_ROT_LUT_PACK"); value && *value)
+        env.emplace("STRIX_ROT_LUT_PACK", value);
+    if (const char* value = ::strix::envcfg::text("STRIX_ROT_LUT_SOURCE"); value && *value)
+        env.emplace("STRIX_ROT_LUT_SOURCE", value);
     return env;
 }
 // Launch/copy organizations only, never arithmetic. The LM-head pair schedules the virtual Q8 LM head, which is a
@@ -900,6 +904,47 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
         if (!qwen_decode_q4_cli(o) || o.mtp.enabled || o.qwen_decode_q6p || o.turbo.active() || !o.qwen_decode_q4_pack.empty())
             throw std::invalid_argument("decode Q4 calibration needs native Q8_0 and eager single-request serial decode");
         o.qwen_decode_q4_tap = it->second;
+    }
+    // rot-lut pack (strix/rot_lut_manifest_plan.hpp, family sites strix/qwen_rot_lut.hpp): opt-in weights of the head,
+    // the routed and shared experts and the dense decode projections. Never a default; EXACT and quality refuse it.
+    // The route is the one the calibrated decode copies run on, with no other low-bit weight source beside it. The
+    // pack content identity enters the profile fingerprint, so caches never mix two packs or a pack and none.
+    {
+        const auto pick = [&](const std::string& cli, std::string_view name) {
+            if (!cli.empty()) return cli;
+            const auto it = request.environment.find(std::string(name));
+            return it == request.environment.end() ? std::string() : it->second;
+        };
+        const auto pack = pick(request.options.rot_lut_request.pack, strix::rot_lut_manifest::kPackEnv);
+        const auto source = pick(request.options.rot_lut_request.source, strix::rot_lut_manifest::kSourceEnv);
+        if (pack.empty()) {
+            if (!source.empty()) throw std::invalid_argument("--rot-lut-source / STRIX_ROT_LUT_SOURCE requires a rot-lut pack");
+        } else {
+            if (strix::rot_lut_manifest::tier_of(strix::profile::name(o.product_profile.profile)) == strix::weight::rot_lut::Tier::exact)
+                throw std::invalid_argument("a rot-lut pack changes bits: it binds only under --profile fast or turbo "
+                                            "(unset --rot-lut-pack / STRIX_ROT_LUT_PACK)");
+            const auto tap = result.environment.find("STRIX_IU4_TAP_DIR");
+            std::string other;
+            for (const auto& [on, name] : {std::pair<bool, const char*>{o.turbo.active(), "turbo weights"},
+                     {o.qwen_decode_q6p, "decode_q6p"}, {o.qwen_decode_iu4, "decode_iu4"}, {o.qwen_head_q4, "head_q4"},
+                     {!o.qwen_decode_q4_pack.empty(), "a decode Q4 pack"}, {!o.qwen_decode_q4_tap.empty(), "a decode Q4 tap"},
+                     {tap != result.environment.end() && !tap->second.empty(), "a calibration tap"}})
+                if (on) other += std::string(other.empty() ? "" : ", ") + name;
+            if (!other.empty())
+                throw std::invalid_argument("rot-lut pack: another low-bit weight source is on (" + other + "); turn it off");
+            if (!exact_defaults || !qwen_decode_q4_cli(o, true, true) || request.paired_prefill || resident_layer_pair(o) ||
+                !o.image_rows.empty())
+                throw std::invalid_argument("rot-lut pack requires FAST or TURBO native weights on eager HIP text decode "
+                                            "(CLI, single HTTP or shared HTTP cohorts)");
+            if (!std::filesystem::is_regular_file(pack)) throw std::invalid_argument("rot-lut pack is missing: " + pack);
+            if (!source.empty() && !std::filesystem::is_regular_file(source))
+                throw std::invalid_argument("rot-lut source checkpoint is missing: " + source);
+            o.rot_lut_pack = pack;
+            o.rot_lut_source = source.empty() ? o.model_path : source;
+            o.product_profile.rot_lut_pack_identity = model_content_identity_hex(pack_content_identity(pack));
+            if (o.product_profile.is_turbo())
+                result.environment[std::string(strix::profile::turbo::kCacheNamespaceEnv)] = o.product_profile.cache_namespace();
+        }
     }
     if (result.options.eager_code_load && !result.environment.contains("HIP_ENABLE_DEFERRED_LOADING"))
         result.environment["HIP_ENABLE_DEFERRED_LOADING"] = "0";
@@ -3264,6 +3309,9 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
     out << "\"kv\":" << o.kv.json() << ',';
     if (o.qwen_hc_q4_only)
         out << "\"hc_q4_pack_identity\":\"" << o.product_profile.decode_q4_pack_identity << "\",";
+    if (!o.rot_lut_pack.empty())
+        out << "\"rot_lut_pack\":{\"identity\":\"" << o.product_profile.rot_lut_pack_identity << "\",\"source\":\""
+            << (o.rot_lut_source == o.model_path ? "model" : "checkpoint") << "\"},";
     if (o.mtp.ngram_lookup_first) out << "\"mtp_ngram_draft_mode\":\"first\",";
     if (o.mtp.decode_policy.proposal_vocabulary_rows || o.mtp.decode_policy.confidence_cut) {
         out << "\"mtp_decode_policy\":{\"vocabulary_rows\":" << o.mtp.decode_policy.proposal_vocabulary_rows

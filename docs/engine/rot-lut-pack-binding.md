@@ -1,0 +1,110 @@
+# rot-lut pack binding
+
+Status: **opt-in draft, default OFF.** The binding compiles and its host contract is tested; device execution,
+the FAST / TURBO quality gates and timing are not run yet. No default, preset or EXACT path changes: without the
+switch every launcher takes its incumbent path and the registry lookup is a single empty-table test.
+
+A rot-lut pack is a checked low-bit pack (`strix-lowbit-pack/v3`) whose entries are `rot-lut4-g32-v1` or
+`rot-lut6-g32-v1` matrices, written by `strix-rot-lut-pack-build` from a checkpoint and a plan. The binding layer
+makes such a pack resident and lets the shared kernel families evaluate the bound matrices in place of the stored
+weights during decode.
+
+## Switches
+
+| Switch | Environment | Meaning |
+|---|---|---|
+| `--rot-lut-pack PACK` | `STRIX_ROT_LUT_PACK` | Pack to bind. Unset = off. |
+| `--rot-lut-source CHECKPOINT` | `STRIX_ROT_LUT_SOURCE` | The checkpoint file the pack was built from, when it is not the served model file (for example a pack built from the BF16 checkpoint and served with the Q8_0 file). Default: the model file. |
+
+The command line wins over the environment. Both forms `--rot-lut-pack PACK` and `--rot-lut-pack=PACK` are read.
+The switches are server-level: `strix-hip-decode-token` and the HTTP server resolve them through the same code at
+startup; restart to change them.
+
+## Admission
+
+The request is refused at startup, by name, when any of these holds:
+
+- The tier is EXACT (no pack binds under `--profile exact`). A pack holding only 6-bit entries asks for the FAST
+  gate; a pack with any 4-bit entry asks for the TURBO gate and is refused under `--profile fast`.
+- Another low-bit weight source is on (turbo weights, the decode Q6P / IU4 / Q4 packs or taps, the Q4 head,
+  a calibration tap). The sources are mutually exclusive.
+- The route is not the plain default decode organization (paired prefill, a resident layer pair, image rows).
+- The pack does not open, is not bound to the digest of the source checkpoint, names a tensor the model family does
+  not offer, disagrees with a tensor shape, holds part of an expert bank, or holds part of a routed group
+  (gate, up and down banks of one block bind together or not at all).
+
+A pack may cover any subset of the offered matrices; the others keep their stored weights.
+
+## What a bound matrix serves
+
+| Site | Width used by the Qwen plan | Decode rows served | Kept on stored weights |
+|---|---|---|---|
+| Vocabulary head | 4-bit | single row, known windows, served cohorts | fused greedy head forms fall back to the unfused launch |
+| Routed experts (gate, up, down banks) | 4-bit | single row (per-token chain); decode windows and served cohorts of 2 to 128 rows (grouped step, below) | A8 expert configurations, full-T prefill |
+| Shared expert, dense projections of the q8-rows family | 6-bit | 1 to 16 rows | paired-store forms, more than 16 rows, prefill |
+
+Prompt prefill always evaluates the stored weights. A site that cannot be served while a pack is bound keeps its
+incumbent weights and writes one `strix-decline/v1` record (`lever=rot_lut_pack`) with the site and the reason.
+The integer evaluation of 1 to 4 rows and of 5 to 64 rows is the same arithmetic, so a matrix has one numerical
+identity across the single-row, window and cohort forms.
+
+## Routed experts in windows and cohorts
+
+A decode window or a served cohort round runs the routed experts of a bound layer as one grouped step on the plan
+of the exact window union (touched experts, pair lists, status), in `src/moe_core/hip_moe_rot_lut_rows.inc`:
+
+| Launch | Grid | Work |
+|---|---|---|
+| plan | the union's own | touched experts and their (row, slot) pairs |
+| input stage | (hidden / 256, rows) | A8 codes and scales of every row, once per step |
+| gate, up | (intermediate / 8, touched experts) each | one wave per output row of a touched expert |
+| activation | the family's kernel | every pair's [gate, up] slot |
+| activation stage | (intermediate / 256, pairs) | A8 codes and scales of every pair's activation row |
+| down | (hidden / 8, row bands) | every touched expert's rows, then each row's slot-ordered sum |
+| commit | the family's kernel | BF16 rows |
+
+- The launch count does not depend on the number of rows or touched experts: no launch per expert.
+- Single read: a wave decodes each tile of its matrix row once and applies it to every pair of the expert, in passes
+  of at most 32 pairs (gate and up keep one running sum per lane; down keeps the pair sums of its row band in LDS).
+  In a step of up to 32 rows every touched expert is read once per matrix. The down kernel keeps one band of up to
+  64 rows per block; a wider step walks the touched experts once per band.
+- One identity: each (pair, output) value is the lane schedule of the per-token chain on the same staged row (the
+  same tile step and fold order), and the activation and accumulation chains are the family's. A row has the same
+  bits as a single token, in a window and in a cohort of any size.
+- Pairs run in unrolled groups of four inside a pass; a position past the pass repeats the group's first pair and
+  stores nothing. The group size is a compile-time constant of the trait and is not tuned on the device yet.
+
+The binding is to the exact routed profile (no A8 expert arithmetic configured), which is the route a pack is
+admitted on. An A8 expert configuration is a different numerical profile and keeps its incumbent kernels, with one
+decline record.
+
+Device parity fixture: `strix-hip-moe-rot-lut-rows-probe-tests` compares the grouped step with the per-token chain
+of every row byte for byte on random banks (windows of 2, 4 and 8 rows, cohorts of 8 to 32 and 128 rows, both
+widths). It needs a device and is not run yet.
+
+## Identity and receipts
+
+- The pack content identity is folded into the profile fingerprint, the execution identity and the prefix-cache
+  key (a third owner role), so bound and unbound runs never share cached state.
+- `--print-effective-config` reports `rot_lut_pack` with the identity and whether the source is the model or a
+  separate checkpoint. The startup stream and the optimization receipt carry the plan: tag, tier, bound matrices per
+  site, weights and device bytes.
+- The device copies are admitted against available UMA / GTT before upload and appear in the owner inventory under
+  `rot_lut_pack`.
+
+## Binding another model
+
+The layer is model-agnostic. `strix/weight/rot_lut_binding.hpp` plans pack entries against a list of model matrices
+(name, site, shape, expert count, routed group); `strix/hip_rot_lut_binding.hpp` holds the device registry the shared
+launchers consult, keyed by the device address of the tensor a matrix replaces; `strix/rot_lut_manifest_plan.hpp` and
+`strix/hip_rot_lut_manifest_binding.hpp` do the plan and the upload for any GGUF-manifest engine. A model family
+supplies one classifier function that names the site of each of its tensors (the Qwen one is
+`strix/qwen_rot_lut.hpp`) and offers only tensors whose decode sites are wired.
+
+## Open gates
+
+Native execution on the device (including the grouped rows probe above), bitwise agreement of the bound kernels
+with the host reference on the model's matrices, the FAST gate for 6-bit packs and the TURBO gate for 4-bit packs, the complete-workload check and the
+no-model and model timing. Until they pass the binding stays opt-in and carries no performance claim.
+
+Home: shared (`include/strix/weight`, `src/weight`, `src/core/lowprec_hip`, HIP backend binding).

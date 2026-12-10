@@ -90,6 +90,8 @@ struct Resolution {
     std::string decode_q4_pack_identity{};
     // Content identity of the calibrated decode_iu4 pack (STRIX_QWEN_DECODE_IU4_PACK; empty = load-time rounding).
     std::string decode_iu4_pack_identity{};
+    // Content identity of a bound rot-lut pack (STRIX_ROT_LUT_PACK; empty = none).
+    std::string rot_lut_pack_identity{};
     bool is_turbo() const { return profile == Name::turbo; }
     std::string versioned() const { return is_turbo() ? std::string(kTurboVersion) : std::string(name(profile)); }
     // Effective lever values (not how they were set), as in the shared strix::profile::Resolution::fingerprint().
@@ -99,6 +101,7 @@ struct Resolution {
         h = ::strix::host_fnv::field(h, weights.identity());
         if (!decode_q4_pack_identity.empty()) h = ::strix::host_fnv::field(h, decode_q4_pack_identity);
         if (!decode_iu4_pack_identity.empty()) h = ::strix::host_fnv::field(h, "decode_iu4_pack:" + decode_iu4_pack_identity);
+        if (!rot_lut_pack_identity.empty()) h = ::strix::host_fnv::field(h, "rot_lut_pack:" + rot_lut_pack_identity);
         if (onfly.rotated_a8) h = ::strix::host_fnv::field(h, ::strix::core::iu4r_a8::kIdentity);
         for (const auto& entry : entries) {
             if (entry.lever->omit_builtin_ladder && entry.value == entry.lever->builtin) continue;

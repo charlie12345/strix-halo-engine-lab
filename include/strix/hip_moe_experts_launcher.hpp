@@ -247,4 +247,31 @@ struct Result {
 [[nodiscard]] Result run(const Case& c, std::uint64_t seed);
 }  // namespace moe_wave_rows_probe
 
+// Grouped rot-lut rows probe: the rot-lut weight-operand trait of the exact window union
+// (src/moe_core/hip_moe_rot_lut_rows.inc) against the plain step of every row (the per-token rot-lut chain of the
+// routed experts), on random banks, rows and routes on the current device. Every [gate | up] slot after the
+// activation and every FP32 accumulation must agree byte for byte: one identity for a token, a window and a cohort.
+namespace moe_rot_lut_rows_probe {
+struct Case {
+    std::uint32_t gate_up_bits = 4;  // 4 or 6 (rot-lut4-g32-v1 / rot-lut6-g32-v1)
+    std::uint32_t down_bits = 4;
+    std::uint32_t hidden = 0;        // multiples of 256
+    std::uint32_t intermediate = 0;
+    std::uint32_t experts = 0;
+    std::uint32_t top_k = 0;         // distinct experts per row
+    std::uint32_t rows = 0;          // rows of the step (1 .. the cohort operator's row limit)
+    bool cohort = false;             // independent row bases (the cohort address form) instead of strided rows
+};
+struct Result {
+    std::uint32_t status = 0;         // the plan's status word (0 = valid routes)
+    std::uint32_t touched = 0;        // touched experts of the step
+    std::uint32_t maximum_pairs = 0;  // pairs of the most used expert
+    std::uint64_t slot_bytes = 0;
+    std::uint64_t slot_differing_bytes = 0;
+    std::uint64_t output_bytes = 0;
+    std::uint64_t output_differing_bytes = 0;
+};
+[[nodiscard]] Result run(const Case& c, std::uint64_t seed);
+}  // namespace moe_rot_lut_rows_probe
+
 }  // namespace strix

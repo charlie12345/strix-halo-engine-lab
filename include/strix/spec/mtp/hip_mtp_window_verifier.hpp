@@ -151,7 +151,7 @@ public:
     // The next verify(): candidates from `first` on come from another proposal source with these
     // per-row acceptance estimates (conditional on the earlier rows). They size the window like draft
     // rows but never enter the draft calibration (min-p controller only). Cleared by verify().
-    void set_external_rows(std::size_t first,std::span<const double> acceptance);
+    void set_external_rows(std::size_t first,std::span<const double> acceptance,bool block_pass=false);
     // Clears external rows a cohort verification left (verify_cohort calibrates with them but does not clear).
     void clear_external_rows() noexcept;
     // Setup only: every owner's window admission at the session's current frontier, so the

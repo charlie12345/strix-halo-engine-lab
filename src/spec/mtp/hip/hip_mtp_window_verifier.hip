@@ -1266,14 +1266,14 @@ void HipMtpWindowVerifier::skip_cycle_sample() {
 }
 bool HipMtpWindowVerifier::failed() const noexcept {return impl_->failed || (impl_->checkpoint && impl_->checkpoint->failed());}
 std::uint64_t HipMtpWindowVerifier::retained_payload_bytes() const noexcept {return impl_->retained;}
-void HipMtpWindowVerifier::set_external_rows(std::size_t first,std::span<const double> acceptance) {
+void HipMtpWindowVerifier::set_external_rows(std::size_t first,std::span<const double> acceptance,bool block_pass) {
     auto& i=*impl_;
     require(!i.busy && i.minp,"MTP window verifier external rows are set between prefix cycles");
     if (i.survival) {
         i.external_first=first;
         i.external.assign(acceptance.begin(),acceptance.end());
     }
-    i.minp->set_external_rows(first,acceptance);
+    i.minp->set_external_rows(first,acceptance,block_pass);
     if(i.depth)i.depth->set_external_rows(first,acceptance);
 }
 void HipMtpWindowVerifier::clear_external_rows() noexcept {

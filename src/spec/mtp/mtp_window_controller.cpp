@@ -12,6 +12,10 @@
 #include <utility>
 
 namespace strix {
+bool mtp_external_width_adapt_default() {
+    static const bool on=envcfg::flag("STRIX_DFLASH_WIDTH_ADAPT",true,EnvFlagMatch::exact);
+    return on;
+}
 void MtpWindowCostEstimate::add(double ms) {
     if(model_==Model::legacy) {
         constexpr double alpha=0.25;
@@ -47,8 +51,10 @@ std::size_t bin(float p) {return std::min<std::size_t>(9U,static_cast<std::size_
 void MtpMinPWindowController::begin_session() {
     std::vector<std::uint32_t> rows;
     for(const auto& o:owners_) rows.push_back(o.rows);
+    const bool external_adaptive=external_adaptive_;
     *this=MtpMinPWindowController(std::move(rows),min_probability_,model_,reprobe_cycles_,timing_independent_,
         price_draft_,seed_short_prompt_costs_);
+    external_adaptive_=external_adaptive;
 }
 bool MtpMinPWindowController::set_price_draft_steps(bool enabled,bool seed_short_prompt_costs) {
     enabled=enabled && !timing_independent_;
@@ -128,8 +134,9 @@ void MtpMinPWindowController::calibrate(std::span<const float> p,std::size_t acc
         if(j>=external_first_ && j-external_first_<external_.size())continue;
         const auto b=bin(p[j]);tested_[b]+=1.0;if(j<accepted_drafts)accepted_[b]+=1.0;}
 }
-void MtpMinPWindowController::set_external_rows(std::size_t first,std::span<const double> acceptance) {
+void MtpMinPWindowController::set_external_rows(std::size_t first,std::span<const double> acceptance,bool block_pass) {
     external_first_=first;external_.assign(acceptance.begin(),acceptance.end());
+    external_pass_=block_pass && first==0U && !external_.empty();
 }
 // Expected emitted tokens of an R-row prefix window when draft j is accepted
 // with its calibrated probability, given that every earlier draft was accepted.
@@ -184,6 +191,56 @@ bool MtpMinPWindowController::implausible(const Owner& o) const {
     return std::any_of(owners_.begin(),owners_.end(),[&](const Owner& m){
         return m.rows>o.rows && m.cost.samples() && !m.cost.provisional() && m.cost.value()<o.cost.value();});
 }
+double MtpMinPWindowController::external_cost(std::size_t owner) const noexcept {
+    const auto& o=owners_[owner];
+    if(external_clean(o)) return o.cost.value();
+    // The clean owners around it, nearest first (owners_ ascends by rows).
+    const Owner *below=nullptr,*below2=nullptr,*above=nullptr,*above2=nullptr;
+    for(const auto& m:owners_) {
+        if(&m==&o || !external_clean(m)) continue;
+        if(m.rows<o.rows) {below2=below;below=&m;}
+        else if(!above) above=&m;
+        else if(!above2) above2=&m;
+    }
+    const auto line=[&](const Owner& a,const Owner& b) { // a.rows < b.rows; a wider window never costs less
+        const auto slope=std::max(0.0,(b.cost.value()-a.cost.value())/static_cast<double>(b.rows-a.rows));
+        return a.cost.value()+slope*(static_cast<double>(o.rows)-static_cast<double>(a.rows));
+    };
+    const auto shape=[&](const Owner& m) {
+        return m.cost.value()*(1.0+external_row_share*(static_cast<double>(o.rows)-1.0))/
+            (1.0+external_row_share*(static_cast<double>(m.rows)-1.0));
+    };
+    double inferred=0.0;
+    if(below && above) inferred=line(*below,*above);
+    else if(below && below2) inferred=line(*below2,*below);
+    // Below every clean owner the line may not undercut half of the row-share shape (a steep pair of samples).
+    else if(above && above2) inferred=std::max(line(*above,*above2),0.5*shape(*above));
+    else if(below) inferred=shape(*below);
+    else if(above) inferred=shape(*above);
+    // Its one sample (seeded costs) may carry the window's first touch: it only ever lowers the inference.
+    if(o.cost.samples()) return inferred>0.0?std::min(o.cost.value(),inferred):o.cost.value();
+    return inferred;
+}
+std::size_t MtpMinPWindowController::choose_external(std::span<const float> p,std::size_t cap,
+    std::span<const std::uint8_t> fits) const {
+    std::size_t widest=serial;
+    for(std::size_t o=cap+1U;o-->0;) if(fits[o]) {widest=o;break;}
+    if(widest==serial) return serial;
+    // Warm-up: the source's acceptance is its prior and the later rows are unmeasured until a wide window ran.
+    if(external_cycles_<=external_warm_cycles) return widest;
+    const bool measured=std::any_of(owners_.begin(),owners_.end(),[this](const Owner& o){return external_clean(o);});
+    std::size_t best=widest;double best_rate=-1.0;
+    for(std::size_t o=0;o<=cap;++o) {
+        if(!fits[o]) continue;
+        // No clean sample anywhere: the row share ranks the owners (a common scale cancels in the comparison).
+        const auto ms=measured?external_cost(o):1.0+external_row_share*(static_cast<double>(owners_[o].rows)-1.0);
+        if(!(ms>0.0)) continue;
+        // Ties keep the wider window: the same rate with more tokens per cycle.
+        const auto rate=expected_tokens(owners_[o].rows,p)/ms;
+        if(rate>=best_rate) {best=o;best_rate=rate;}
+    }
+    return best;
+}
 std::size_t MtpMinPWindowController::choose(std::span<const float> p,std::size_t candidates,std::span<const std::uint8_t> fits,double paid_draft_ms) {
     if(fits.size()!=owners_.size()) throw std::invalid_argument("MTP window controller fits mask differs from its owners");
     const auto n=owners_.size();
@@ -199,7 +256,9 @@ std::size_t MtpMinPWindowController::choose(std::span<const float> p,std::size_t
     }
     ++choices_;
     const auto use=[&](std::size_t o){if(o!=serial) owners_[o].last_used=choices_;return o;};
-    if(!seed_short_prompt_costs_ && model_==MtpWindowCostEstimate::Model::robust && reprobe_cycles_) {
+    const bool external_block = external_first_ == 0U && !external_.empty();
+    const bool adaptive_block = external_block && external_pass_ && external_adaptive_;
+    if(!adaptive_block && !seed_short_prompt_costs_ && model_==MtpWindowCostEstimate::Model::robust && reprobe_cycles_) {
         for(std::size_t o=n;o-->0;) {
             auto& owner=owners_[o];
             if(fits[o] && (!price_draft_ || candidates+1U>=owner.rows) && choices_-owner.last_used>owner.interval && implausible(owner)) {
@@ -207,7 +266,6 @@ std::size_t MtpMinPWindowController::choose(std::span<const float> p,std::size_t
             }
         }
     }
-    const bool external_block = external_first_ == 0U && !external_.empty();
     std::uint32_t want=1;
     if(external_block) {
         want = static_cast<std::uint32_t>(candidates + 1U);
@@ -223,6 +281,12 @@ std::size_t MtpMinPWindowController::choose(std::span<const float> p,std::size_t
     // So is an owner whose robust estimate is one timed sample: one slow first sample must not rank it out.
     // An external block proposer (already drafted in one pass) probes each unmeasured fitting width once
     // so the synthetic +25%/row short-prompt prior cannot lock it onto the narrowest owner forever.
+    if(adaptive_block) {
+        // One pass already drafted every row: the owners it can fill are ranked by tokens per ms at clean costs.
+        ++external_cycles_;
+        if(const auto chosen=choose_external(p,cap,fits);chosen!=serial) return use(chosen);
+        return use(largest());
+    }
     if(external_block) {
         for(std::size_t o=cap+1U; o-->0;)
             if(fits[o] && (!owners_[o].cost.samples() || single_sample(owners_[o]))) return use(o);

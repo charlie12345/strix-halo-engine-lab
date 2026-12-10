@@ -1964,7 +1964,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
                 if (!enabled) throw std::invalid_argument("temperature requires a GLM cohort with sampled G2 MTP");
                 req.sampler_options = sampler_options;
             };
-            hooks.withdraw = [&ops](std::uint64_t request) { ops.cohort_embeds.erase(request); };
+            hooks.withdraw = [&ops](std::uint64_t req_id) { ops.cohort_embeds.erase(req_id); };
             hooks.annotate = [&ops](const sv::GenerationJob&, const sv::CohortResult& result, sv::GenerationStats&) {
                 ops.cohort_embeds.erase(result.id);
                 if (result.lane < ops.cohort_slot_embeds.size()) ops.cohort_slot_embeds[result.lane].reset();

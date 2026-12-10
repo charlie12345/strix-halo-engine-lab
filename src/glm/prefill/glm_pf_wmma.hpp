@@ -37,7 +37,14 @@ namespace strix::glm::pf::wmma_x {
 class ProfileScope {
 public:
     explicit ProfileScope(bool on) {
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdangling-pointer"
+#endif
         if (!explicit_switch()) scope_.emplace(request_levers(on));
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
     }
 private:
     std::optional<levers::RequestScope> scope_;

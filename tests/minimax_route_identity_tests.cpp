@@ -483,6 +483,11 @@ void config_receipts() {
                 defaults.find("serve.dspark_inflight=4\n") != std::string::npos &&
                 defaults.find("serve.dspark_grouped=1\n") != std::string::npos,
                 "MiniMax serving defaults admit lane speculation with grouped drafts");
+        for (const char* lane : {"0", "plain", "1"}) {
+            options = {{"STRIX_MM_SERVE_LANE_SPEC", lane}};
+            require(effective_config(pair, env).find("serve.lane_spec_reason=") == std::string::npos,
+                    "an explicit MiniMax lane mode under the default regime records no regime decline");
+        }
         options = {{sv::kPairLaneSpecRegimeEnv, "0"}, {sv::kDrafterInflightEnv, "0"}};
         const auto legacy = effective_config(pair, env);
         require(legacy.find("serve.lane_spec=") == std::string::npos &&

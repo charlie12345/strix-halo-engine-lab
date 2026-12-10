@@ -180,9 +180,10 @@ jobs:
             --junit host-ctest-junit.xml --stage host \
             --output host-ctest-evidence.json
 
-      # Host profile checks that the default host build does not contain: the MiniMax route-identity census
-      # (STRIX_FAMILY_MINIMAX is OFF above), the generated optimization table and the other profile tests of
-      # tests/engine_profile_host. Audit selectors before updating a stale MiniMax source receipt.
+      # Host profile checks of tests/engine_profile_host: the generated optimization table, the other profile tests
+      # and the MiniMax route-identity census. STRIX_FAMILY_MINIMAX is ON by default, so the host build above also
+      # runs that census; this standalone project keeps it independent of the root configure. Audit selectors
+      # before updating a stale MiniMax source receipt.
       - name: Host profile checks and MiniMax source audit
         shell: bash
         run: |

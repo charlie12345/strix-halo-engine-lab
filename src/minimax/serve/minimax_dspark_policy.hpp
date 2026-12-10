@@ -67,7 +67,9 @@ template <class Env>
     const bool regime_default = (regime == nullptr || *regime == '\0') && !serve_baseline(env);
     const char* lane_value = env(kLaneSpecEnv);
     auto lanes = sv::opt_in_pair_lane_spec(kLaneSpecEnv, lane_value, regime_default ? "1" : regime, refusal);
-    if (regime_default && (lane_value == nullptr || *lane_value == '\0')) lanes.refusal = nullptr;
+    // A refusal is a decline of a regime the operator asked for. Under the default nobody asked: an unavailable
+    // drafter or an explicit STRIX_MM_SERVE_LANE_SPEC (0, plain or 1) is the selection itself, not a decline.
+    if (regime_default) lanes.refusal = nullptr;
     const auto configured = lanes.mode == sv::PairLaneSpec::legacy ? dspark::parse_inflight(inflight) :
         dspark::parse_inflight(inflight, sv::kPairLaneSpecSlots, slots);
     const auto cap = sv::pair_drafter_inflight_cap(env(sv::kDrafterInflightEnv));

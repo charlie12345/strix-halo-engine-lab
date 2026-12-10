@@ -235,7 +235,7 @@
 {"src/minimax/serve/minimax_cohort.hpp", 0x07a8357004633b11ULL},
 {"src/minimax/serve/minimax_control.hpp", 0x29ef699d2e8c9faeULL},
 {"src/minimax/serve/minimax_device_draft.hpp", 0xf0f26f40397e9f4aULL},
-{"src/minimax/serve/minimax_dspark_policy.hpp", 0xf8a70f109d2845fbULL},
+{"src/minimax/serve/minimax_dspark_policy.hpp", 0xec9bf4d69738e395ULL},
 {"src/minimax/serve/minimax_lead.hpp", 0x9196446cb8fa41e2ULL},
 {"src/minimax/serve/minimax_observe.cpp", 0x933258e594e930cdULL},
 {"src/minimax/serve/minimax_observe.hpp", 0x6bc1e0c60cbe8fd7ULL},

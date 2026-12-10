@@ -1822,6 +1822,14 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-screened-head-tests)
     add_test(NAME strix-screened-head-tests COMMAND strix-screened-head-tests)
     set_tests_properties(strix-screened-head-tests PROPERTIES LABELS "cpu;exactness" TIMEOUT 600)
+    # Exact top-k through approximate scores (src/core/exact_boundary_rescore.hpp): the band contract against a brute
+    # force, the screened head with a coded (A8) activation and sparse block selection through a chained scorer.
+    add_executable(strix-exact-boundary-rescore-tests tests/exact_boundary_rescore_tests.cpp)
+    target_include_directories(strix-exact-boundary-rescore-tests PRIVATE src include)
+    target_compile_features(strix-exact-boundary-rescore-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-exact-boundary-rescore-tests)
+    add_test(NAME strix-exact-boundary-rescore-tests COMMAND strix-exact-boundary-rescore-tests)
+    set_tests_properties(strix-exact-boundary-rescore-tests PROPERTIES LABELS "cpu;exactness" TIMEOUT 600)
     # Proposal-only drafter admission (strix/profile/proposal_only_admission.hpp): the class table, the resolver and
     # a host oracle of the three invariants through the shared token decision rules.
     add_executable(strix-proposal-only-admission-tests tests/proposal_only_admission_tests.cpp)

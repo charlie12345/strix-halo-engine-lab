@@ -90,8 +90,10 @@ strix-hip-decode-token MODEL.gguf $(cat prompt.ids) --generate 256 --dflash DIR
 strix-hip-decode-token MODEL.gguf $(cat prompt.ids) --generate 256 --no-mtp --dflash DIR --dflash-score-only
 ```
 
-Status: implemented, compiled and host-tested; not yet run on a device. No acceptance or speed
-number is published for either arm.
+Status: implemented, compiled and host-tested. The tap row the checkpoint was trained on is
+**not established** (see [tap point](#tap-point)): no acceptance or speed number is published
+for either arm, and the speculation arm should stay explicit until the acceptance arm has named
+the tap point on a device.
 
 Both arms keep the generated tokens. Every emitted id is the target's own greedy selection, so
 the ids equal those of the same command without `--dflash`.
@@ -137,18 +139,43 @@ the ids equal those of the same command without `--dflash`.
 
 ### Common to both arms
 
-- Taps are stream 0 of the post-mix residual of the drafter's capture layers, taken after
-  each tapped layer's MLP injection.
+- Taps are one H-wide row per capture layer; `--dflash-tap` names it (default `stream0`, see
+  [tap point](#tap-point)).
 - The drafter reads the pack's Q8_0 `token_embd.weight` and `output.weight` in place. A
-  pack that stores either table in another format is refused.
+  pack that stores either table in another format is refused. The head reads the table once
+  per call (one launch scores every proposal row of a block), not once per proposal row.
 - `STRIX_DFLASH_SHORTLIST_HEAD` (off by default) uses the draft values of
   `[drafter.policy.block_shortlist]`; they have no device receipt.
 - `--dflash-rot-lut PACK` replaces the drafter's projection matrices with rot-lut images
   coded from `DIR/model.safetensors` (admitted by checkpoint digest; a layer is replaced
   whole). Calls of up to 16 rows use the integer evaluation, wider calls the FP16 tile
   step; these are two numerical identities of the drafter, not of the target.
-- Record at start: `strix-dflash-binding/v1` (arm, layers, block, taps, table and projection
-  forms).
+- Record at start: `strix-dflash-binding/v1` (arm, layers, block, taps, `tap_point`, table and
+  projection forms).
+
+### Tap point
+
+The target carries four residual streams, so "the hidden state after layer L" has more than one
+H-wide reading. The drafter was trained on one of them, and the capture code of its publisher is
+not public. `--dflash-tap` selects the row the tap plane stores:
+
+| `--dflash-tap` | Row stored for capture layer L | Arms |
+|---|---|---|
+| `stream0` (default) | stream 0 of the residual after layer L's MLP injection | both |
+| `mean` | mean over the four streams of that residual (a sum differs by a constant factor, which the drafter's `hidden_norm` removes) | both |
+| `block-input` | the collapsed row layer L + 1 feeds its first block (its attention input mix of that residual) | acceptance |
+
+The capture ids keep the "after layer L" reading in every form. Settle the point with the
+acceptance arm, one run per value on the same prompt and pack, and compare `tokens_per_round`
+and the accepted-length histogram of `strix-dflash-shadow/v1`:
+
+```sh
+strix-hip-decode-token MODEL.gguf $(cat prompt.ids) --generate 256 --no-mtp --dflash DIR --dflash-score-only --dflash-tap mean
+```
+
+`block-input` reads a step the serial route may fold or run as a runtime step; if its row is not
+materialised the plane closes with a reason and the record shows no rounds. A point that is not
+the trained one changes proposals only: generated ids are the target's in every form.
 
 Home: `src/spec/dflash` (drafter, tap target, tap ledger, proposal controller),
 `src/spec/mtp` (block proposer hook, serial step observer); `apps/qwen_dflash_binding.hpp`

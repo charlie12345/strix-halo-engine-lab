@@ -6161,16 +6161,21 @@ void qpf2k_index_score_wmma_witness() {
 // FAST/TURBO candidate STRIX_PREFILL_INDEX_SCORE_WMMA=3|4, kPrefillIndexScoreChain) or the K16-sum idxscore16.
 // Schedule: STRIX_QSA_INDEX_PAIRED=1 runs two query panels per CTA on one strip's B fragments with ping-pong A
 // fragments (EXACT schedule change: the same bits as the single schedule for either accumulate form); default single
-// until its no-model and prefill receipts land.
+// until its no-model and prefill receipts land. The exact long-context exclusions (baseline, STRIX_QPF2K_DEFAULTS=0,
+// GSQ checkpoints) keep it single, as they do STRIX_QSA_WINDOW_SELECT.
 qsa_flash::score_form::Form qpf2k_index_score_form() {
-    static const bool paired = strix::envcfg::flag("STRIX_QSA_INDEX_PAIRED", false);
+    static const bool requested = strix::envcfg::flag("STRIX_QSA_INDEX_PAIRED", false);
+    const bool paired = requested && qpf2k::long_context_item_enabled("STRIX_QSA_INDEX_PAIRED");
     const auto form = strix::attn_core::qsa_index_score::resolve((prefill_options_active() & kPrefillIndexScoreChain) != 0U,
         paired);
     if (form.accumulate == qsa_flash::score_form::Accumulate::chained || paired) {
         static const bool once = [&] {
-            std::fprintf(stderr, "qpf2k index_score_wmma form accumulate=%s schedule=%s\n",
-                form.accumulate == qsa_flash::score_form::Accumulate::chained ? "chained (idxscore16c-v1)" : "k16-sum",
-                paired ? "paired" : "single");
+            // Panels per CTA by group height: a 16-row group has one panel, so it keeps the single geometry.
+            namespace sf = qsa_flash::score_form;
+            std::fprintf(stderr, "qpf2k index_score_wmma form accumulate=%s schedule=%s panels/cta rows16=%u rows32=%u rows64=%u\n",
+                form.accumulate == sf::Accumulate::chained ? "chained (idxscore16c-v1)" : "k16-sum",
+                paired ? "paired" : "single", sf::panels_per_cta(16U, form.schedule), sf::panels_per_cta(32U, form.schedule),
+                sf::panels_per_cta(64U, form.schedule));
             return true;
         }();
         (void)once;

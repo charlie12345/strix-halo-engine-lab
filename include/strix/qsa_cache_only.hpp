@@ -28,11 +28,13 @@ static_assert((kCacheOnlyRequiredInputs | kCacheOnlySkippedInputs) == kAllInputM
               (kCacheOnlyRequiredInputs & kCacheOnlySkippedInputs) == 0U);
 
 // STRIX_QSA_CACHE_ONLY_SKIP_Q (opt-in: default OFF, =1 requests it; needs STRIX_QSA_CACHE_ONLY, so the baseline,
-// STRIX_QPF2K_DEFAULTS=0 and a GSQ owner keep it off). Contract only: it states which input matrices a cache-only
-// step may leave unprojected (Q and idxQ, kCacheOnlySkippedInputs). No launcher binds the mask yet, so setting the
-// switch changes no launch today; a launcher that binds it does so behind this same switch. It stays opt-in, and
-// in the numerical cache identity, until a same-build device receipt shows the persistent K/V and raw index keys
-// bit-identical with it on.
+// STRIX_QPF2K_DEFAULTS=0 and a GSQ owner keep it off): a cache-only step leaves Q and idxQ unprojected
+// (kCacheOnlySkippedInputs). The Qwen QSA prefill launcher binds the mask (enqueue_qsa_prefill_rows): the two
+// matrices are left out of every input site and marked done for the row groups, so index_k, k and v run in sites
+// with fewer segments (the per-output arithmetic of a segment does not depend on its neighbours; the index key
+// alone is the form short rows already take under STRIX_QSA_SKIP_INDEX_Q). It stays opt-in, and in the numerical
+// cache identity, until a same-build device receipt shows the persistent K/V and raw index keys bit-identical
+// with it on.
 inline bool skip_queries_enabled() noexcept {
     static const bool requested = envcfg::flag("STRIX_QSA_CACHE_ONLY_SKIP_Q", false);
     return requested && enabled();

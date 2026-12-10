@@ -161,8 +161,35 @@ function(strix_check_kernel_scratch target)
     add_custom_command(TARGET ${target} POST_BUILD
         COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_SOURCE_DIR}/tools/check_kernel_scratch.py --quiet
             --allowance ${CMAKE_SOURCE_DIR}/tools/kernel_scratch_allowance.txt
-            --known ${CMAKE_SOURCE_DIR}/tools/kernel_scratch_known.txt ${toolchain_known} $<TARGET_FILE:${target}>
+            --known ${CMAKE_SOURCE_DIR}/tools/kernel_scratch_known.txt
+            --known ${CMAKE_SOURCE_DIR}/tools/kernel_scratch_known_models.txt ${toolchain_known} $<TARGET_FILE:${target}>
         COMMENT "Kernel scratch/spill check: ${target}" VERBATIM)
+endfunction()
+# The sibling model binaries of tools/kernel_scratch_targets.txt (every blocking line beyond the three Qwen targets,
+# which are checked where they are defined). The CI step "Kernel scratch budget" checks the whole list on its image's
+# compiler; this option adds the same check to a local build of those targets. OFF by default: their records in
+# tools/kernel_scratch_known_models.txt are measured on the CI image only, so a build with another ROCm first records
+# its own (STRIX_KERNEL_SCRATCH_TOOLCHAIN_KNOWN).
+option(STRIX_CHECK_KERNEL_SCRATCH_MODELS "With STRIX_CHECK_KERNEL_SCRATCH: also check the sibling model binaries of tools/kernel_scratch_targets.txt" OFF)
+function(strix_check_kernel_scratch_manifest)
+    if(NOT STRIX_CHECK_KERNEL_SCRATCH OR NOT STRIX_CHECK_KERNEL_SCRATCH_MODELS)
+        return()
+    endif()
+    set(checked_in_place strix-hip-decode-token strix-hip-qwen35-decode strix-hip-qwen35-spec)
+    file(STRINGS "${CMAKE_SOURCE_DIR}/tools/kernel_scratch_targets.txt" lines)
+    foreach(line IN LISTS lines)
+        string(REGEX REPLACE "#.*$" "" line "${line}")
+        string(STRIP "${line}" line)
+        if(line STREQUAL "")
+            continue()
+        endif()
+        string(REGEX REPLACE "[ \t]+" ";" fields "${line}")
+        list(GET fields 0 target)
+        list(GET fields 2 mode)
+        if(mode STREQUAL "blocking" AND TARGET ${target} AND NOT target IN_LIST checked_in_place)
+            strix_check_kernel_scratch(${target})
+        endif()
+    endforeach()
 endfunction()
 # HIP always contains both prefill workspace forms. The launch policies select
 # BF16 through STRIX_QPF2K_COMPACT_INPUTS or STRIX_GDN_PREFILL_BF16_WORKSPACE.
@@ -10672,3 +10699,5 @@ if(STRIX_ENABLE_HIP_RUNTIME AND BUILD_TESTING AND STRIX_FAMILY_QWEN35_HIP
         strix-hip-moe-f16x-kquant-prefill-tests
         strix-hip-dense-f16-tiled-tests)
 endif()
+# After every target exists.
+strix_check_kernel_scratch_manifest()

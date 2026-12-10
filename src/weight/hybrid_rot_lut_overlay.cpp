@@ -1,0 +1,133 @@
+#include "strix/weight/hybrid_rot_lut_overlay.hpp"
+
+#include <utility>
+
+namespace strix::weight::hybrid_rot_lut {
+namespace {
+
+std::string hex16(const Digest256& d) {
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string s;
+    for (std::size_t i = 0; i < 8U; ++i) {
+        s.push_back(digits[d.bytes[i] >> 4U]);
+        s.push_back(digits[d.bytes[i] & 15U]);
+    }
+    return s;
+}
+
+}  // namespace
+
+Overlay Overlay::open(const Family& family, const Request& request, std::string_view regime, std::ostream& log) {
+    Overlay off;
+    if (!request.on()) return off;
+    const auto decline = [&](profile::DeclineOrigin origin, std::string reason) {
+        static_cast<void>(profile::record_decline(decline_of(request.pack, origin, regime, std::move(reason)), log));
+        return Overlay{};
+    };
+    if (family.classify == nullptr) return decline(profile::DeclineOrigin::backend, "the family declares no tensor roles");
+    if (auto refusal = tier_refusal(request); !refusal.empty()) {
+        // The record a family resolver writes for the same request (no regime): the two collapse in the process log.
+        static_cast<void>(profile::record_decline(
+            decline_of(request.pack, profile::DeclineOrigin::resolver, {}, std::move(refusal)), log));
+        return off;
+    }
+    if (!request.checkpoint)
+        return decline(profile::DeclineOrigin::load, std::string("no checkpoint digest (") + kCheckpointEnv +
+                                                         "): the pack cannot be bound to the loaded checkpoint");
+    Overlay out;
+    if (const auto status = rot_lut::open_pack(request.pack, *request.checkpoint, out.pack_, out.summary_,
+                                               request.pin ? &*request.pin : nullptr);
+        !status) {
+        const char* what = status.code == Error::stale_source ? "the pack is not bound to this checkpoint or pinned identity: "
+                                                              : "the pack is not an admissible rot-lut pack: ";
+        return decline(profile::DeclineOrigin::load, what + status.detail);
+    }
+    if (auto refusal = tier_refusal(request, out.summary_.first_gate); !refusal.empty())
+        return decline(profile::DeclineOrigin::resolver, out.summary_.tag + ": " + std::move(refusal));
+    // Exact role admission: every entry is a matrix of this family, labelled with the role the family gives it, and
+    // none is a routed bank. One entry outside the rule refuses the pack: nothing is half bound.
+    for (const auto& e : out.pack_->entries()) {
+        const Site site = family.classify(e.tensor);
+        const Role label = parse_role(e.coding.role);
+        if (site.role == Role::routed_expert || label == Role::routed_expert)
+            return decline(profile::DeclineOrigin::load, e.tensor + ": routed experts keep their " +
+                                                             std::string(family.routed_storage) +
+                                                             " resident storage; the overlay admits no entry for one");
+        if (site.role == Role::unknown)
+            return decline(profile::DeclineOrigin::load, e.tensor + ": not a matrix of " + std::string(family.name));
+        // A head matrix may be coded for the drafter only; every other label must be the family's role.
+        const bool drafter_of_head = label == Role::drafter && site.role == Role::head;
+        if (label != site.role && !drafter_of_head)
+            return decline(profile::DeclineOrigin::load, e.tensor + ": pack role '" + e.coding.role + "' is not the family role '" +
+                                                             std::string(role_name(site.role)) + "'");
+        if (e.columns == 0U || e.columns % 256U != 0U)
+            return decline(profile::DeclineOrigin::load, e.tensor + ": K = " + std::to_string(e.columns) + " is not a multiple of 256");
+        if ((site.rows != 0U && site.rows != e.rows) || (site.columns != 0U && site.columns != e.columns))
+            return decline(profile::DeclineOrigin::load,
+                           e.tensor + ": pack shape " + std::to_string(e.rows) + " x " + std::to_string(e.columns) +
+                               " is not the checkpoint's " + std::to_string(site.rows) + " x " + std::to_string(site.columns));
+        if (site.role == Role::head)
+            for (const auto& other : out.sites_)
+                if (other.family_role == Role::head)
+                    return decline(profile::DeclineOrigin::load, e.tensor + ": the pack codes more than one vocabulary head (" +
+                                                                     other.tensor + ")");
+        AdmittedSite admitted;
+        admitted.tensor = e.tensor;
+        admitted.role = label;
+        admitted.family_role = site.role;
+        admitted.bits = rot_lut_bits(e.storage);
+        admitted.rows = static_cast<std::uint32_t>(e.rows);
+        admitted.columns = static_cast<std::uint32_t>(e.columns);
+        admitted.bound = (request.roles & mask(label)) != 0U && family.launches(site.role, label);
+        out.sites_.push_back(std::move(admitted));
+    }
+    out.request_ = request;
+    out.family_ = std::string(family.name);
+    out.routed_storage_ = std::string(family.routed_storage);
+    out.regime_ = std::string(regime);
+    // A selected role without a launch site in this build keeps its incumbent matrices: one record per role.
+    for (const Role role : {Role::head, Role::dense, Role::shared_expert, Role::drafter}) {
+        if ((request.roles & mask(role)) == 0U) continue;
+        bool unbound = false;
+        for (const auto& site : out.sites_) unbound = unbound || (site.role == role && !site.bound);
+        if (unbound)
+            static_cast<void>(profile::record_decline(
+                decline_of(std::string(role_name(role)) + "@" + out.summary_.tag, profile::DeclineOrigin::backend, regime,
+                           "role " + std::string(role_name(role)) + " has no " + std::string(family.name) +
+                               " launch site in this build for a matrix of the pack: it stays on the incumbent storage"),
+                log));
+    }
+    return out;
+}
+
+const AdmittedSite* Overlay::find(std::string_view tensor) const noexcept {
+    for (const auto& site : sites_)
+        if (site.tensor == tensor) return &site;
+    return nullptr;
+}
+
+const AdmittedSite* Overlay::head() const noexcept {
+    for (const auto& site : sites_)
+        if (site.family_role == Role::head) return &site;
+    return nullptr;
+}
+
+Status Overlay::bind(const AdmittedSite& site, rot_lut::PackMatrix& out) const {
+    if (!pack_) return {Error::malformed, "hybrid rot-lut overlay is off"};
+    return rot_lut::bind_matrix(*pack_, site.tensor, out);
+}
+
+std::string Overlay::describe() const {
+    if (!on()) return "hybrid_rot_lut off";
+    std::string out = "hybrid_rot_lut family=" + family_ + " tag=" + summary_.tag + " tier=" +
+                      std::string(tier_word(request_.tier)) + " routed=" + routed_storage_ + " content=" +
+                      hex16(pack_->identity()) + " sites=";
+    for (std::size_t i = 0; i < sites_.size(); ++i) {
+        const auto& s = sites_[i];
+        out += (i == 0U ? "" : ",") + std::string(role_name(s.role)) + ":" + s.tensor + "(" + std::to_string(s.bits) + "b," +
+               (s.bound ? "bound" : "incumbent") + ")";
+    }
+    return out;
+}
+
+}  // namespace strix::weight::hybrid_rot_lut

@@ -133,6 +133,18 @@ SITE_TIERS = {
     # Drafts only (the target verifies every token); FAST and TURBO admit it, EXACT declines it until an identity
     # receipt covers its verify windows (the rule of the suffix-copy family it owns).
     "STRIX_PAGED_TRIGRAM_LOOKUP": "fast",
+    # docs/engine/hybrid-rot-lut-overlay.md, include/strix/weight/hybrid_rot_lut_overlay.hpp. Opt-in candidate arm
+    # (unset: off). The pack and its parameters are listed at the lowest tier that admits a pack without the explicit
+    # opt-in (a 6-bit pack under FAST; tier_refusal() refuses a 4-bit entry below TURBO and everything under baseline).
+    "STRIX_HYBRID_ROT_LUT_PACK": "fast",
+    "STRIX_HYBRID_ROT_LUT_CHECKPOINT": "fast",
+    "STRIX_HYBRID_ROT_LUT_PACK_ID": "fast",
+    "STRIX_HYBRID_ROT_LUT_ROLES": "fast",
+    "STRIX_HYBRID_ROT_LUT_WIDE": "fast",
+    # The explicit candidate arm under the EXACT / quality profile: the run then has the pack's identity, not EXACT.
+    "STRIX_HYBRID_ROT_LUT_EXACT_OPT_IN": "fast",
+    # The tier word a family resolver exports for the engine's load; it selects nothing by itself.
+    "STRIX_HYBRID_ROT_LUT_TIER": "exact",
 }
 
 

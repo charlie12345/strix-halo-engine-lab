@@ -143,6 +143,7 @@ work as it stood on their date; documents marked **Superseded** name their repla
 - [Observed prompt lookup depth](engine/speculative/prompt-lookup-adaptive.md): --prompt-lookup-adaptive: bounded depth policy (0-2) for prompt lookup by observed cost.
 - [Prompt lookup](engine/speculative/prompt-lookup.md): Explicit occupied-KV snapshot format for the lookup route.
 - [Paged KV and paged lookup binding](engine/paged-kv-binding.md): Opt-in switches, tier gates and identities of the paged KV pool and the paged trigram lookup, and the engine binding layers.
+- [Hybrid rot-lut overlay](engine/hybrid-rot-lut-overlay.md): Opt-in sidecar pack for the head, dense, shared-expert and drafter matrices of the large routed MoE families; routed experts keep their resident storage.
 - [Multi-row verify window: design and status](engine/speculative/verify-window-plan.md): Multi-row verify window design and status: profiling motivation, design, result, kernel work packages.
 
 ## Engine: scheduling

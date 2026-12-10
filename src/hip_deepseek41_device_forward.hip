@@ -20,6 +20,8 @@
 #include "strix/ds41_trellis.hpp"
 #include "strix/ds41_trellis_group.hpp"
 #include "strix/ds41_weight_overlay.hpp"
+#include "strix/ds41_hybrid_rot_lut.hpp"
+#include "strix/hip_hybrid_rot_lut_overlay.hpp"
 #include "strix/ds41_engram_tp.hpp"
 #include "strix/ds41_touch_batch.hpp"
 #include "strix/ds41_exact_flags.hpp"
@@ -40,6 +42,7 @@
 #include <bit>
 #include <chrono>
 #include <cstdio>
+#include <iostream>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -277,6 +280,17 @@ struct DeviceForward::Impl {
     // contiguous rows, so the library writes in place and R5..7 go as 8 rows) instead of logits; R1 writes logits in place.
     // head_rows_valid: the last head step went to head_rows (argmax and device_logits_rows read it from there).
     bool headout = false, head_rows_valid = false;
+    // STRIX_HYBRID_ROT_LUT_PACK (strix/weight/hybrid_rot_lut_overlay.hpp, strix/ds41_hybrid_rot_lut.hpp): the vocabulary
+    // slices this process computes as row windows of a rot-lut head next to the model's own head. Empty (the default):
+    // the head step is the incumbent one, unchanged. It writes like HEADOUT (R1 in logits, R > 1 contiguous rows in
+    // head_rows). The routed expert banks are never in the overlay.
+    strix::hip_rot_lut::HybridDevice hybrid;
+    std::vector<std::pair<ds41::VocabSlice, strix::hip_rot_lut::HybridDevice::HeadWindow>> hybrid_head;
+    // The slices of a head step that went to head_rows.
+    [[nodiscard]] std::size_t head_row_slices() const noexcept { return hybrid_head.empty() ? trellis_head.size() : hybrid_head.size(); }
+    [[nodiscard]] const ds41::VocabSlice& head_row_slice(std::size_t k) const noexcept {
+        return hybrid_head.empty() ? trellis_head[k].first : hybrid_head[k].first;
+    }
     [[nodiscard]] std::pair<const float*, std::size_t> logits_rows(std::uint32_t slice_first, std::uint32_t vocab) const;
     [[nodiscard]] const ds41::TrellisSite* trellis_site(const std::string& name) const {
         const auto it = trellis_sites.find(name);
@@ -906,7 +920,32 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     m.high = Dev<float>(W * H);
     m.h = Dev<float>(W * H);
     m.logits = Dev<float>(W * c.vocab_size);  // [row][vocab]
-    if (m.headout) m.head_rows = Dev<float>(m.trellis_head.size() * W * m.trellis_head.front().first.count);
+    if (options.head && strix::weight::hybrid_rot_lut::process_request().on()) {
+        namespace hy = strix::weight::hybrid_rot_lut;
+        // Every refusal is a strix-decline/v1 record of the shared contract; the incumbent head then serves the step.
+        const std::string regime = strix::profile::decline_regime("load", 0U, 0U, {}, options.rank);
+        m.hybrid = strix::hip_rot_lut::HybridDevice::open(ds41::hybrid_rot_lut::kFamily, hy::process_request(), regime,
+                                                          static_cast<unsigned>(W), std::cerr);
+        for (std::uint32_t r = 0; r < 2U && m.hybrid.on(); ++r) {
+            if (m.distributed() && r != options.rank) continue;
+            const auto sl = ds41::vocab_slice(c.vocab_size, 2U, r);
+            const auto window = m.hybrid.head_window(c.vocab_size, H, sl.first, sl.count, std::cerr);
+            if (!window) {  // nothing is half bound
+                m.hybrid_head.clear();
+                break;
+            }
+            m.hybrid_head.emplace_back(sl, window);
+        }
+        if (!m.hybrid_head.empty()) {
+            for (auto& s : m.plan.steps)
+                if (s.op == Op::head) s.identity = "hybrid:" + m.hybrid.tag() + ":head";
+            std::fprintf(stderr, "deepseek41 device forward: hybrid rot-lut head on (%s, %zu vocabulary slice(s), +%.3f GiB "
+                                 "resident next to the model's head; routed experts unchanged)\n",
+                         m.hybrid.tag().c_str(), m.hybrid_head.size(), static_cast<double>(m.hybrid.device_bytes()) / 1073741824.0);
+        }
+    }
+    if (!m.hybrid_head.empty()) m.head_rows = Dev<float>(m.hybrid_head.size() * W * m.hybrid_head.front().first.count);
+    else if (m.headout) m.head_rows = Dev<float>(m.trellis_head.size() * W * m.trellis_head.front().first.count);
     const std::size_t cols = m.model.engram.rows_per_token();
     m.erows = Dev<std::uint8_t>(std::size_t{m.model.engram.layer_ids.size()} * W * cols * 264U);
     check(strix::host_pin::allocate(reinterpret_cast<void**>(&m.erows_pinned), m.erows.n, hipHostMallocDefault), "engram staging");
@@ -1030,8 +1069,8 @@ DeviceForward::~DeviceForward() {
 const float* DeviceForward::device_logits() const noexcept { return impl_->logits.p; }
 std::pair<const float*, std::size_t> DeviceForward::Impl::logits_rows(std::uint32_t slice_first, std::uint32_t vocab) const {
     if (head_rows_valid)
-        for (std::size_t k = 0; k < trellis_head.size(); ++k)
-            if (const auto& sl = trellis_head[k].first; sl.first == slice_first) return {head_rows.p + k * max_window_rows * sl.count, sl.count};
+        for (std::size_t k = 0; k < head_row_slices(); ++k)
+            if (const auto& sl = head_row_slice(k); sl.first == slice_first) return {head_rows.p + k * max_window_rows * sl.count, sl.count};
     return {logits.p + slice_first, vocab};
 }
 DeviceForward::LogitsRows DeviceForward::device_logits_rows(std::uint32_t first) const {
@@ -1320,8 +1359,8 @@ std::vector<float> DeviceForward::window_logits() {
     if (R == 0U || !m.options.head) throw std::logic_error("deepseek41 device forward: window_logits needs a step with the head");
     auto all = download(m.logits.p, std::size_t{R} * V, m.stream);
     if (m.head_rows_valid)  // trellis head with HEADOUT at R > 1: this process's slices are in head_rows ([slice][row][count])
-        for (std::size_t k = 0; k < m.trellis_head.size(); ++k) {
-            const auto& sl = m.trellis_head[k].first;
+        for (std::size_t k = 0; k < m.head_row_slices(); ++k) {
+            const auto& sl = m.head_row_slice(k);
             const auto rows = download(m.head_rows.p + k * max_window_rows * sl.count, std::size_t{R} * sl.count, m.stream);
             for (std::uint32_t r = 0; r < R; ++r)
                 std::copy_n(rows.data() + std::size_t{r} * sl.count, sl.count, all.data() + std::size_t{r} * V + sl.first);
@@ -2942,7 +2981,15 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                 ds41::enqueue_rms_norm(m.h.p, m.devf("output_norm.weight"), R, H, H, 1e-20F, m.h.p, st);
                 ds41::enqueue_quantize_a8(m.h.p, H, R, m.site_codes.p, m.site_deltas.p, m.site_sums.p, st);
             }
-            if (!m.trellis_head.empty() && m.headout) {  // same rows and bits, no staging (R1 in place, R > 1 to head_rows)
+            if (!m.hybrid_head.empty()) {  // the overlay's head: integer evaluation of the final-normed FP32 rows
+                m.head_rows_valid = R > 1U;
+                for (std::size_t k = 0; k < m.hybrid_head.size(); ++k) {
+                    const auto& [sl, slice_head] = m.hybrid_head[k];
+                    float* y = m.head_rows_valid ? m.head_rows.p + k * max_window_rows * sl.count : m.logits.p + sl.first;
+                    if (!m.hybrid.launch(slice_head.view, slice_head.role, strix::weight::hybrid_rot_lut::Pass::decode, m.h.p, R, y, st))
+                        throw std::logic_error("deepseek41 device forward: the bound hybrid head declined a target pass");
+                }
+            } else if (!m.trellis_head.empty() && m.headout) {  // same rows and bits, no staging (R1 in place, R > 1 to head_rows)
                 m.head_rows_valid = R > 1U;
                 for (std::size_t k = 0; k < m.trellis_head.size(); ++k) {
                     const auto& [sl, site] = m.trellis_head[k];

@@ -11,6 +11,7 @@
 // explicit per-item value still wins in both modes. apply() exports each unset item's resolved value into the process
 // environment, so the readers in the engine, the exchange modules and the dist layer see exactly what
 // --print-effective-config prints.
+#include "strix/weight/hybrid_rot_lut_overlay.hpp"
 #include "strix/pair/regime.hpp"
 #include <cstdint>
 #include <cstddef>
@@ -164,6 +165,11 @@ void check_peer(const profile::Resolution& mine, const std::function<void(const 
 // device or assets. Runtime callers must supply measured identities/digests before
 // emitting witness(); startup and effective_config() do not emit a witness.
 profile::ExecutionReceipt host_receipt(const Lookup& env);
+
+// Hybrid sidecar overlay (STRIX_HYBRID_ROT_LUT_PACK, strix/weight/hybrid_rot_lut_overlay.hpp): opt-in, off when unset.
+// The shared resolver with this family's tier (STRIX_MM_PRODUCT_PROFILE) and baseline switch, for one rank and for the
+// pair alike. apply() exports the tier the engine gates the pack with and records a tier decline.
+strix::weight::hybrid_rot_lut::Resolution hybrid_rot_lut(const Lookup& env);
 
 // Process environment, once per process: exports every unset item's resolved value (no overwrite) and prints one line
 // when the baseline switch is on.

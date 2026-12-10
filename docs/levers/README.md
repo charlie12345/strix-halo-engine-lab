@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2033. Undocumented: 947. Unreferenced candidates: 201.
+Switches: 2040. Undocumented: 947. Unreferenced candidates: 201.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1174,6 +1174,13 @@ Removal candidates, not proven dead.
 | `STRIX_HY4_VERIFY_COMBINE_FUSE` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_VERIFY_Q8_GLU` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_VERIFY_WINDOW` | flag | on | unclassified | `docs/models/hy4-flash/README.md` |
+| `STRIX_HYBRID_ROT_LUT_CHECKPOINT` | text | site | fast | `docs/engine/hybrid-rot-lut-overlay.md` |
+| `STRIX_HYBRID_ROT_LUT_EXACT_OPT_IN` | text | site | fast | `docs/engine/hybrid-rot-lut-overlay.md` |
+| `STRIX_HYBRID_ROT_LUT_PACK` | text | site | fast | `docs/engine/hybrid-rot-lut-overlay.md` |
+| `STRIX_HYBRID_ROT_LUT_PACK_ID` | text | site | fast | `docs/engine/hybrid-rot-lut-overlay.md` |
+| `STRIX_HYBRID_ROT_LUT_ROLES` | text | site | fast | `docs/engine/hybrid-rot-lut-overlay.md` |
+| `STRIX_HYBRID_ROT_LUT_TIER` | text | site | exact | `docs/engine/hybrid-rot-lut-overlay.md` |
+| `STRIX_HYBRID_ROT_LUT_WIDE` | text | site | fast | `docs/engine/hybrid-rot-lut-overlay.md` |
 | `STRIX_IDX_WMMA` | text | site | unclassified | `docs/optimizations.md` |
 | `STRIX_IDX_WMMA_AUDIT` | text | site | unclassified | `docs/optimizations.md` |
 | `STRIX_IDX_WMMA_SPLIT` | text | site | unclassified | **UNDOCUMENTED** |

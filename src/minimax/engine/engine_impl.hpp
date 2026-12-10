@@ -61,6 +61,8 @@
 #include "minimax/engine/mm_defaults.hpp"
 #include "minimax/engine/mm_moment_tap.hpp"
 #include "minimax/engine/mm_sp4_attn.hpp"
+#include "minimax/engine/mm_hybrid_rot_lut.hpp"
+#include "strix/hip_hybrid_rot_lut_overlay.hpp"
 #include "core/resident_q8_rows.hpp"
 #include "strix/weight/lowbit_pack.hpp"
 #include "strix/deploy/device.hpp"
@@ -1307,7 +1309,19 @@ struct Engine::Impl {
     void sp4_qkv(const Sp4Layer& s, const float* x, unsigned rows, float* qo, float* ko, float* vo);
     void sp4_one(const strix::weight::ResidentMatrixView& m, unsigned outputs, const float* x, unsigned rows, float* out,
                  hipStream_t stream = nullptr);
-    void enqueue_head_tiles(const float* rows_in, std::size_t n, float* out, std::size_t tile_rows, hipStream_t stream);
+    // STRIX_HYBRID_ROT_LUT_PACK (strix/weight/hybrid_rot_lut_overlay.hpp, mm_hybrid_rot_lut.hpp): this rank's vocabulary
+    // slice of a rot-lut head next to the EXL3 image. Off (the default): hybrid_head is empty and every head call is the
+    // incumbent one, unchanged. The routed experts are never in the overlay.
+    ::strix::hip_rot_lut::HybridDevice hybrid;
+    ::strix::hip_rot_lut::HybridDevice::HeadWindow hybrid_head{};
+    void load_hybrid_rot_lut(std::uint64_t vocab_first);
+    // True when the overlay's head ran the pass ([count][kHidden] FP32 -> y [count][vn]); false: the caller's head runs.
+    bool hybrid_head_rows(const float* x, std::size_t count, float* y, ::strix::weight::hybrid_rot_lut::Pass pass,
+                          hipStream_t stream) {
+        return hybrid_head && hybrid.launch(hybrid_head.view, hybrid_head.role, pass, x, static_cast<unsigned>(count), y, stream);
+    }
+    void enqueue_head_tiles(const float* rows_in, std::size_t n, float* out, std::size_t tile_rows, hipStream_t stream,
+                            ::strix::weight::hybrid_rot_lut::Pass pass = ::strix::weight::hybrid_rot_lut::Pass::decode);
     void head_decode(const float* rows_in, std::size_t n);
 
     std::vector<std::uint32_t> head_argmax(const float* rows_in, std::size_t n);

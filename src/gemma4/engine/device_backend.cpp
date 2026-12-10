@@ -70,7 +70,8 @@ private:
 class DeviceBackend final : public Backend {
 public:
     DeviceBackend(const ModelManifest& model, RopeTables tables, bool inspect, NativeInputContinuation continuation,
-                  DecodeAttentionBands bands, prefill::LowBit low_bit, bool packed_ple)
+                  DecodeAttentionBands bands, prefill::LowBit low_bit, bool packed_ple,
+                  std::shared_ptr<const weight::rot_lut::family::Binding> rot_lut)
         : bands_(bands ? std::make_shared<const DecodeAttentionBands>(std::move(bands)) : nullptr),
           config_(model.config), host_embedding_(bind_host_weights(model).embedding), host_head_(bind_host_weights(model).head), metadata_(strix::serve::Json::object()) {
         metadata_.set("backend","gfx1151-device"); metadata_.set("identity",model.identity);
@@ -94,7 +95,14 @@ public:
         // Prompt prefill: exact or a8 many-row chunks match their decode linears;
         // EXL3 packs keep their identity's core order.
         // STRIX_G4_PREFILL_EXACT_MANYROW=0 keeps the passes.
-        const bool many_row = enabled("STRIX_G4_PREFILL_EXACT_MANYROW");
+        const bool rot_lut_on = rot_lut && rot_lut->enabled();
+        if (rot_lut_on && (low_bit != prefill::LowBit::off || packed_ple || continuation != NativeInputContinuation::off))
+            throw std::invalid_argument("Gemma4 rot-lut requires decode-frame prefill and continuation off");
+        if (rot_lut_on) {
+            metadata_.set("rot_lut",rot_lut->receipt("gemma4"));
+            metadata_.set("rot_lut_qualification","pending-device-and-model-gates");
+        }
+        const bool many_row = !rot_lut_on && enabled("STRIX_G4_PREFILL_EXACT_MANYROW");
         const bool low_bit_requested = low_bit != prefill::LowBit::off;
         if (low_bit_requested && !many_row)
             throw std::invalid_argument("Gemma4 low-bit prefill requires many-row prefill");
@@ -167,8 +175,9 @@ public:
         if (!inspect) {
             gpu::DeviceOptions options; options.identity = selected && *selected ? selected : arithmetic_id;
             options.decode_attention_bands = bool(bands_);
+            options.rot_lut = rot_lut;
             target_ = std::make_unique<gpu::DeviceTarget>(bind_host_weights(model),tables,options);
-            if (a8_route && target_->stats().identity != a8::arithmetic_id)
+            if (a8_route && !target_->stats().a8)
                 throw std::logic_error("a8 prefill requires g4-a8-v1 decode");
             if (many_row) {
                 prefill_ = std::make_unique<prefill::DevicePrefill>(target_->borrow_device_weights(),tables,
@@ -188,7 +197,7 @@ public:
         // Report the identity the device resolved (STRIX_G4_IDENTITY may select g4-a8-v1), not the static model one.
         if (target_) metadata_.set("identity",target_->stats().identity);
         else metadata_.set("identity",decode_identity);
-        prefill_matches_decode_ = !low_bit_requested && decode_attention == "exact" &&
+        prefill_matches_decode_ = !rot_lut_on && !low_bit_requested && decode_attention == "exact" &&
                                   ((linears == prefill::Linears::exact && decode_identity != a8::arithmetic_id) ||
                                    (linears == prefill::Linears::a8 && decode_identity == a8::arithmetic_id));
         if (prefill_ && prefill_->stats().linears != linears)
@@ -317,6 +326,10 @@ public:
         return out;
     }
     bool head_logits(std::span<const float> hidden, std::vector<float>& logits) override {
+        if (target_ && target_->stats().identity.find("+rot-lut:") != std::string::npos) {
+            target_->head_logits(hidden,logits);
+            return true;
+        }
         if (!target_ || hidden.size() != config_.hidden) return false;
         const auto head = target_->resident_head();
         // The decode target's head on one row: the same linear and softcap bytes.
@@ -461,8 +474,9 @@ private:
 };
 }
 std::unique_ptr<Backend> make_device_backend(const ModelManifest& model, RopeTables tables, bool inspect, NativeInputContinuation continuation,
-    DecodeAttentionBands bands, prefill::LowBit low_bit, bool packed_ple) {
-    return std::make_unique<DeviceBackend>(model,tables,inspect,continuation,std::move(bands),low_bit,packed_ple);
+    DecodeAttentionBands bands, prefill::LowBit low_bit, bool packed_ple,
+    std::shared_ptr<const weight::rot_lut::family::Binding> rot_lut) {
+    return std::make_unique<DeviceBackend>(model,tables,inspect,continuation,std::move(bands),low_bit,packed_ple,std::move(rot_lut));
 }
 DraftFactory device_drafts(const dflash::Weights& weights, dflash::RopeView rope, LinearView embedding,
     Backend* backend, bool prepare, LinearView head) {

@@ -7,6 +7,8 @@
 #include "gemma4/eagle/session.hpp"
 #include "gemma4/prefill/low_bit.hpp"
 #include "gemma4/eagle/mtp/session.hpp"
+#include "strix/weight/rot_lut_family.hpp"
+#include <memory>
 
 namespace strix::gemma4::engine {
 
@@ -96,7 +98,8 @@ enum class NativeInputContinuation { off, exact_g4_v1 };
 // largest context and every stream binds its own form (empty: the process form, STRIX_G4_DECODE_ATTN).
 std::unique_ptr<Backend> make_device_backend(const ModelManifest& model, RopeTables tables, bool inspect = false,
     NativeInputContinuation continuation = NativeInputContinuation::off, DecodeAttentionBands bands = {},
-    prefill::LowBit low_bit = prefill::LowBit::off, bool packed_ple = false);
+    prefill::LowBit low_bit = prefill::LowBit::off, bool packed_ple = false,
+    std::shared_ptr<const weight::rot_lut::family::Binding> rot_lut = {});
 DraftFactory device_drafts(const dflash::Weights& weights, dflash::RopeView rope, LinearView embedding,
     Backend* backend = nullptr, bool prepare = true, LinearView head = {});
 #endif

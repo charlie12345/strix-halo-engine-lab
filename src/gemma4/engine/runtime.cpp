@@ -6,6 +6,7 @@
 #include "deployment.hpp"
 #include "lookup.hpp"
 #include "multipliers.hpp"
+#include "rot_lut.hpp"
 #include "gemma4/exl3/pack.hpp"
 #include "gemma4/exl3/format.hpp"
 #include "gemma4/features/features.hpp"
@@ -388,6 +389,15 @@ Runtime::Runtime(const Options& o) {
     manifest = !o.exl3_arm.empty() ? exl3::load_arm(o.exl3_arm, o.model) :
         o.model.extension() == ".gguf" ? load_gguf_model(o.model) : load_safetensors_model(o.model);
     rope = load_rope_tables(o.rope); manifest.rope_hash = rope.view.hash;
+    // The CLI and HTTP share admission and device residency. Inspection never opens a pack or initializes HIP.
+    std::shared_ptr<const weight::rot_lut::family::Binding> rot_lut;
+    if (!rot_lut_family::pack_from_environment().empty()) {
+        if (o.backend != "device" || pair_route_selected())
+            throw std::invalid_argument("STRIX_ROT_LUT_PACK: Gemma4 requires the single-device HIP backend");
+        if (!o.inspect)
+            rot_lut = std::make_shared<const rot_lut_family::Binding>(
+                bind_rot_lut_pack(o.model, !o.exl3_arm.empty(), o.profile.name, std::cerr));
+    }
     if (o.deployment_context) {
         if (o.deployment_context > manifest.config.max_positions) throw std::invalid_argument("context exceeds native limit");
         manifest.config.max_positions = o.deployment_context;
@@ -419,12 +429,14 @@ Runtime::Runtime(const Options& o) {
 #endif
     else {
 #ifdef STRIX_GEMMA4_DEVICE_BACKEND
-        backend = make_device_backend(manifest,rope.view,o.inspect,NativeInputContinuation::off,o.decode_bands,low_bit,packed_ple);
+        backend = make_device_backend(manifest,rope.view,o.inspect,NativeInputContinuation::off,o.decode_bands,low_bit,packed_ple,rot_lut);
 #else
         throw std::invalid_argument("device backend is not built");
 #endif
     }
     auto metadata = strix::serve::Json::object();
+    if (o.inspect && !rot_lut_family::pack_from_environment().empty())
+        metadata.set("rot_lut_admission","pending-inspection; pack unopened, no device work");
     if (!o.exl3_arm.empty()) {
         metadata.set("exl3_identity", exl3::active_identity());
         metadata.set("exl3_identity_selection", exl3::forced_version() ? "forced" : "auto");

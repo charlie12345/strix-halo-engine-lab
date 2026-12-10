@@ -48,3 +48,24 @@ otherwise the request starts fresh. A byte budget never changes context or slots
 route. Automatic route promotion is pending complete serving tests. Thinking
 budget continuation, complete-turn caching, input continuation and feature
 exports retain their existing route contracts.
+
+## Explicit rot-lut projections
+
+`STRIX_ROT_LUT_PACK` binds a checked pack from the loaded checkpoint on the
+single-device HIP route, shared by CLI and HTTP. Unset opens no pack. The tied
+token embedding matrix supplies the vocabulary head; embedding lookup keeps
+checkpoint rows. Layer attention, FFN and per-layer input projections bind dense
+stages. Norms, scalars and embedding lookup tables are excluded.
+
+The shared family owns pack admission, upload, activation packing and integer
+projection launches. Covered matrices bypass incumbent fused linear forms so
+every packed head/dense entry is consumed. The effective numerical identity
+includes the pack tag. Six-bit packs require FAST/TURBO; any four-bit entry
+requires TURBO. EXACT and quality refuse packs.
+
+This binding is an explicit qualification candidate. It uses bounded decode
+frames for prompt ingestion. Many-row prefill, native continuation, prefix
+reuse, paired execution and EXL3 arms are excluded. Inspection opens no pack and
+reports admission pending. Host tests exercise naming, stage coverage, tier
+admission, stale packs and refusals; native projection, graph replay, model
+fidelity and complete-workload gates remain unrun on this change.

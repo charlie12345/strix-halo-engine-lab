@@ -165,8 +165,11 @@ public:
         check_slot(slot);
         if constexpr (requires { ops_.state_bytes_upto(slot, rows); ops_.prefix_store_allowed(rows); ops_.prefix_state_bound(rows); }) {
             settle_keeps();
+            // A trunk prefilled under the WMMA identity never enters the exact-identity prompt home: the decoder's own
+            // selection decides, independent of the caller's admission hook.
             if (purpose != ::strix::serve::CohortBackend::LaneStatePurpose::prompt || rows != pos_[slot] ||
-                rows % restore_alignment() != 0U || !ops_.prefix_store_allowed(ops_.prefix_state_bound(rows)))
+                prefill_wmma_[slot] || rows % restore_alignment() != 0U ||
+                !ops_.prefix_store_allowed(ops_.prefix_state_bound(rows)))
                 return {};
             auto image = std::make_shared<const PromptState>(PromptState{rows, ops_.state_bytes_upto(slot, rows)});
             return {image, image->bytes.size()};

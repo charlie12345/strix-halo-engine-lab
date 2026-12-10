@@ -1070,7 +1070,9 @@ void seeded_draft_pricing() {
 struct RetentionEngine : GroupEngine {
     using GroupEngine::GroupEngine;
     bool allow_store = true;
+    bool wmma = false;
     unsigned media_calls = 0;
+    bool select_turbo_prefill(std::uint64_t, unsigned, bool, std::uint32_t, std::uint32_t) const { return wmma; }
     std::uint64_t bound_request = 0;
     void bind_cohort_slot(std::uint32_t, std::uint64_t request, std::span<const std::uint32_t>) {
         bound_request = request;
@@ -1144,6 +1146,15 @@ void prompt_retention_and_media_binding() {
         engine.allow_store = true;
         check(!backend->capture_lane(0U, 10U, sv::CohortBackend::LaneStatePurpose::prompt).owner,
               "unaligned prompt frontiers do not capture state");
+        // The decoder's own selection keeps a WMMA-arithmetic trunk out of the exact-identity home.
+        engine.wmma = true;
+        backend->prefill(2U, first.prompt, true);
+        check(!backend->capture_lane(2U, 8U, sv::CohortBackend::LaneStatePurpose::prompt).owner,
+              "a WMMA-prefilled trunk declines capture at the decoder boundary");
+        engine.wmma = false;
+        backend->prefill(3U, first.prompt, true);
+        check(backend->capture_lane(3U, 8U, sv::CohortBackend::LaneStatePurpose::prompt).owner != nullptr,
+              "the same aligned frontier captures under the exact arithmetic");
     }
 }
 

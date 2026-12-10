@@ -2895,6 +2895,46 @@ __device__ __forceinline__ float known_moe_reduce_leaves(float (&leaf)[8]) {
 #undef STRIX_KNOWN_MOE_DPP_INTO
 #undef STRIX_KNOWN_MOE_DPP
 
+// The Q5_1 down body shared by the staged and the singleton forms: chunks outer, outputs inner, rows innermost.
+// Per (row, output) the lane leaves, the x * coefficient expression, the ascending chunk order and the +0 seed are
+// one expression tree; the row source (the LDS tile or the row itself) only supplies the eight values per chunk.
+// A macro, not a function: the staged expansion is token for token the incumbent loop, so the incumbent kernels keep
+// their exact machine code (an inline function form changed their schedule). FENCE_ closes each output: empty for
+// the staged forms; the singleton form passes a scheduling barrier so the compiler cannot hoist every chunk's
+// decoded coefficients ahead of the arithmetic (a barrier changes the schedule only, never an operand or expression).
+#define STRIX_KNOWN_MOE_Q51_DOWN_ROWS(G_, ROWS_, HEADER_, PACKED_, X0_, X1_, FENCE_) \
+_Pragma("unroll") \
+        for (unsigned k = 0; k < chunks; ++k) { \
+            const auto feature = 256U * k + 8U * lane; \
+            if (feature >= intermediate_size) continue; \
+            float xs[G_][8]; \
+_Pragma("unroll") \
+            for (unsigned a = 0; a < G_; ++a) if (a < ROWS_) { \
+                const float4 x0 = X0_; \
+                const float4 x1 = X1_; \
+                xs[a][0] = x0.x; xs[a][1] = x0.y; xs[a][2] = x0.z; xs[a][3] = x0.w; \
+                xs[a][4] = x1.x; xs[a][5] = x1.y; xs[a][6] = x1.z; xs[a][7] = x1.w; \
+            } \
+_Pragma("unroll") \
+            for (unsigned o = 0; o < Outs; ++o) { \
+                const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(HEADER_[o][k].x & 65535U))); \
+                const float m = __half2float(__ushort_as_half(static_cast<unsigned short>(HEADER_[o][k].x >> 16U))); \
+                const auto high_bits = (HEADER_[o][k].y >> (8U * quarter)) & 255U; \
+                float coefficient[8]; \
+_Pragma("unroll") \
+                for (unsigned j = 0; j < 8U; ++j) { \
+                    const auto byte = ((j < 4U ? PACKED_[o][k].x : PACKED_[o][k].y) >> (8U * (j % 4U))) & 255U; \
+                    const auto low = (byte >> shift) & 15U, high = (high_bits >> j) & 1U; \
+                    coefficient[j] = d * static_cast<float>(low | (high << 4U)) + m; \
+                } \
+_Pragma("unroll") \
+                for (unsigned a = 0; a < G_; ++a) if (a < ROWS_) \
+_Pragma("unroll") \
+                    for (unsigned j = 0; j < 8U; ++j) partial[a][o][j] += xs[a][j] * coefficient[j]; \
+                FENCE_ \
+            } \
+        }
+
 // One block per (CSR batch, 8*Outs outputs, group of G batch rows); row groups
 // are the fastest grid index so siblings re-reading a slice hit L2. Each wave
 // loads its Outs packed Q5_1 rows once, decodes every coefficient once and
@@ -2904,9 +2944,12 @@ __device__ __forceinline__ float known_moe_reduce_leaves(float (&leaf)[8]) {
 // projection-stage status into the summary (the incumbent status kernel); the
 // success path stores nothing before its loads, so batch metadata stays
 // scalar and the staged rows are requested ahead of the weights.
-// Singleton (single-read only): a batch of one assignment (moe::routed_window_singleton) is not staged. Each lane
-// reads its 8 values per chunk of that row's intermediate from the row itself, so the block has no LDS copy and no
-// barrier; the values and every expression after them are the staged form's.
+// Singleton (single-read only): a batch of one assignment (moe::routed_window_singleton) is not staged. It runs the
+// shared body STRIX_KNOWN_MOE_Q51_DOWN_ROWS with one row whose 8 values per chunk come from the row itself, so the
+// block has no LDS copy and no barrier; the values and every expression after them are the staged form's by
+// construction. The branch comes before the staged form's shared memory, indices and weight loads, and the path
+// computes its own: with shared ones ahead of the branch the decode and the addresses were computed once for both paths
+// and kept live in the staged loop (249 VGPR, occupancy 5).
 template <unsigned G, unsigned Outs, bool SingleRead = false, bool Singleton = false>
 __global__ __launch_bounds__(256) void known_moe_q51_union_down_kernel(KnownMoeRowsDevice view, KnownMoeCsrDevice csr,
     std::uint32_t row_count, std::uint32_t groups, const void* weights,
@@ -2947,6 +2990,41 @@ __global__ __launch_bounds__(256) void known_moe_q51_union_down_kernel(KnownMoeR
     const auto end = batch.begin + batch.count;
     const auto first_group = batch.begin + group;
     if (first_group >= end) return;
+    if constexpr (Singleton) {
+        if (moe::routed_window_singleton(batch.count)) {
+            // One row, before the staged form's shared memory and indices: the path computes its own (the staged
+            // expressions) from an opaque copy of the thread index (same value, no instruction), so no index, address
+            // or weight is computed once for both paths and kept live in the staged loop.
+            unsigned thread = threadIdx.x;
+            asm volatile("" : "+v"(thread));
+            const auto lane = thread % 32U;
+            const auto first = (tile * 8U + thread / 32U) * Outs;
+            constexpr unsigned chunks = 3U;
+            const auto blocks_per_row = intermediate_size / 32U, quarter = lane % 4U, shift = quarter >= 2U ? 4U : 0U;
+            const auto* base = static_cast<const unsigned char*>(weights);
+            uint2 header[Outs][chunks], packed[Outs][chunks];
+#pragma unroll
+            for (unsigned o = 0; o < Outs; ++o)
+#pragma unroll
+                for (unsigned k = 0; k < chunks; ++k) if (256U * k + 8U * lane < intermediate_size) {
+                    const auto* block = base + ((static_cast<std::uint64_t>(batch.expert) * hidden_size + first + o) * blocks_per_row + 8U * k + lane / 4U) * 24U;
+                    header[o][k] = *reinterpret_cast<const uint2*>(block);
+                    packed[o][k] = *reinterpret_cast<const uint2*>(block + 8U + 8U * (quarter & 1U));
+                }
+            const float* row = view.intermediates[csr.rows[batch.begin]] +
+                static_cast<std::uint64_t>(csr.slots[batch.begin]) * 2U * intermediate_size;
+            float partial[1][Outs][8] = {};
+            STRIX_KNOWN_MOE_Q51_DOWN_ROWS(1U, 1U, header, packed, *reinterpret_cast<const float4*>(row + feature),
+                *reinterpret_cast<const float4*>(row + feature + 4U), __builtin_amdgcn_sched_barrier(0);)
+            auto* target = view.rawdots[csr.rows[batch.begin]] + static_cast<std::uint64_t>(csr.slots[batch.begin]) * hidden_size + first;
+#pragma unroll
+            for (unsigned o = 0; o < Outs; ++o) {
+                const float sum = known_moe_reduce_leaves(partial[0][o]);
+                if (lane == 0U) target[o] = sum;
+            }
+            return;
+        }
+    }
     __shared__ __align__(16) float staged[G][768]; // intermediate_size <= 768, admitted by the host
     const auto vector = 4U * static_cast<std::uint32_t>(threadIdx.x);
     const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U;
@@ -2967,48 +3045,12 @@ __global__ __launch_bounds__(256) void known_moe_q51_union_down_kernel(KnownMoeR
             }
     };
     if constexpr (SingleRead) load_weights();
-    if constexpr (Singleton) {
-        if (moe::routed_window_singleton(batch.count)) {
-            // One row: no staged copy and no barrier. Per output the lane leaves, the x * coefficient expression, the
-            // chunk order, the +0 seed and the reduction tree are those of the staged loop below. Each output's chain
-            // is independent, so the outputs run one after another (eight live partials instead of 8 * Outs).
-            const float* row = view.intermediates[csr.rows[batch.begin]] +
-                static_cast<std::uint64_t>(csr.slots[batch.begin]) * 2U * intermediate_size;
-            float4 x[chunks][2];
-#pragma unroll
-            for (unsigned k = 0; k < chunks; ++k) if (256U * k + 8U * lane < intermediate_size) {
-                x[k][0] = *reinterpret_cast<const float4*>(row + 256U * k + 8U * lane);
-                x[k][1] = *reinterpret_cast<const float4*>(row + 256U * k + 8U * lane + 4U);
-            }
-            auto* target = view.rawdots[csr.rows[batch.begin]] + static_cast<std::uint64_t>(csr.slots[batch.begin]) * hidden_size + first;
-#pragma unroll
-            for (unsigned o = 0; o < Outs; ++o) {
-                float partial[8] = {};
-#pragma unroll
-                for (unsigned k = 0; k < chunks; ++k) {
-                    if (256U * k + 8U * lane >= intermediate_size) continue;
-                    const float xs[8] = {x[k][0].x, x[k][0].y, x[k][0].z, x[k][0].w, x[k][1].x, x[k][1].y, x[k][1].z, x[k][1].w};
-                    const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(header[o][k].x & 65535U)));
-                    const float m = __half2float(__ushort_as_half(static_cast<unsigned short>(header[o][k].x >> 16U)));
-                    const auto high_bits = (header[o][k].y >> (8U * quarter)) & 255U;
-                    float coefficient[8];
-#pragma unroll
-                    for (unsigned j = 0; j < 8U; ++j) {
-                        const auto byte = ((j < 4U ? packed[o][k].x : packed[o][k].y) >> (8U * (j % 4U))) & 255U;
-                        const auto low = (byte >> shift) & 15U, high = (high_bits >> j) & 1U;
-                        coefficient[j] = d * static_cast<float>(low | (high << 4U)) + m;
-                    }
-#pragma unroll
-                    for (unsigned j = 0; j < 8U; ++j) partial[j] += xs[j] * coefficient[j];
-                }
-                const float sum = known_moe_reduce_leaves(partial);
-                if (lane == 0U) target[o] = sum;
-            }
-            return;
-        }
-    }
+    auto staged_first = first_group;
+    // Singleton form only, no instruction: past the branch above the compiler would know count >= 2 and specialize
+    // the staged loop; an opaque start keeps it the incumbent loop.
+    if constexpr (Singleton) asm volatile("" : "+s"(staged_first));
 #pragma unroll 1
-    for (auto begin = first_group; begin < end; begin += G) {
+    for (auto begin = staged_first; begin < end; begin += G) {
         const auto count = end - begin;
         float4 row_vector[G];
 #pragma unroll
@@ -3021,36 +3063,8 @@ __global__ __launch_bounds__(256) void known_moe_q51_union_down_kernel(KnownMoeR
             *reinterpret_cast<float4*>(&staged[a][vector]) = row_vector[a];
         __syncthreads();
         float partial[G][Outs][8] = {};
-#pragma unroll
-        for (unsigned k = 0; k < chunks; ++k) {
-            const auto feature = 256U * k + 8U * lane;
-            if (feature >= intermediate_size) continue;
-            float xs[G][8];
-#pragma unroll
-            for (unsigned a = 0; a < G; ++a) if (a < count) {
-                const float4 x0 = *reinterpret_cast<const float4*>(&staged[a][feature]);
-                const float4 x1 = *reinterpret_cast<const float4*>(&staged[a][feature + 4U]);
-                xs[a][0] = x0.x; xs[a][1] = x0.y; xs[a][2] = x0.z; xs[a][3] = x0.w;
-                xs[a][4] = x1.x; xs[a][5] = x1.y; xs[a][6] = x1.z; xs[a][7] = x1.w;
-            }
-#pragma unroll
-            for (unsigned o = 0; o < Outs; ++o) {
-                const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(header[o][k].x & 65535U)));
-                const float m = __half2float(__ushort_as_half(static_cast<unsigned short>(header[o][k].x >> 16U)));
-                const auto high_bits = (header[o][k].y >> (8U * quarter)) & 255U;
-                float coefficient[8];
-#pragma unroll
-                for (unsigned j = 0; j < 8U; ++j) {
-                    const auto byte = ((j < 4U ? packed[o][k].x : packed[o][k].y) >> (8U * (j % 4U))) & 255U;
-                    const auto low = (byte >> shift) & 15U, high = (high_bits >> j) & 1U;
-                    coefficient[j] = d * static_cast<float>(low | (high << 4U)) + m;
-                }
-#pragma unroll
-                for (unsigned a = 0; a < G; ++a) if (a < count)
-#pragma unroll
-                    for (unsigned j = 0; j < 8U; ++j) partial[a][o][j] += xs[a][j] * coefficient[j];
-            }
-        }
+        STRIX_KNOWN_MOE_Q51_DOWN_ROWS(G, count, header, packed, *reinterpret_cast<const float4*>(&staged[a][feature]),
+            *reinterpret_cast<const float4*>(&staged[a][feature + 4U]), )
 #pragma unroll
         for (unsigned a = 0; a < G; ++a) if (a < count) {
             auto* target = view.rawdots[csr.rows[begin + a]] + static_cast<std::uint64_t>(csr.slots[begin + a]) * hidden_size + first;
@@ -3065,6 +3079,8 @@ __global__ __launch_bounds__(256) void known_moe_q51_union_down_kernel(KnownMoeR
         if (count > G) __syncthreads();
     }
 }
+
+#undef STRIX_KNOWN_MOE_Q51_DOWN_ROWS
 
 // Incumbent ordered merge and BF16 finite scan for every row in one launch.
 // header[0] already holds every pre-merge status (down kernel block (0,0)).
@@ -4571,13 +4587,17 @@ void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispat
         else exact_known_rows_enqueue(config, x, count, 0U);
     };
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
-    // A8 envelope union step scope (q51_known_rows::a8_envelope_step_in_scope): opt-in STRIX_PROMPT_A8_ENVELOPE_MIN_ROWS
-    // (1 = steps of more than 64 rows keep the envelope); a step below it runs the serial A8 row launcher.
-    static const auto a8_envelope_min = q51_known_rows::a8_envelope_min_rows(
-        strix::envcfg::integer("STRIX_PROMPT_A8_ENVELOPE_MIN_ROWS", 0));
-    if (x.a8_rows && !q51_known_rows::a8_envelope_step_in_scope(count, a8_envelope_min)) {
-        declined();
-        return;
+    // A8 envelope union step scope (q51_known_rows::a8_envelope_step_in_scope): the plan's recorded scope
+    // (CompiledKnownPrefixPrefill::a8_envelope_min_rows, opt-in STRIX_PROMPT_A8_ENVELOPE_MIN_ROWS); a step below it runs
+    // the serial A8 row launcher. A scope that differs from the process scope fails closed: the plan identity and the
+    // route receipt would name another form.
+    if (x.a8_rows) {
+        if (config.a8_envelope_min_rows != q51_known_rows::a8_envelope_min_rows_requested())
+            throw std::logic_error("A8 envelope union step: the plan's step scope differs from the process scope");
+        if (!q51_known_rows::a8_envelope_step_in_scope(count, config.a8_envelope_min_rows)) {
+            declined();
+            return;
+        }
     }
     auto p = kquant_prompt_rows(config, x, count);
     const bool native_h32 = moe_core::h32::paired(p.gate_type, p.up_type, p.down_type);

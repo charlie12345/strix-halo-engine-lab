@@ -1570,6 +1570,7 @@ struct HipKnownPrefixWindow::Impl {
         routed_config.prefill_f16wmma=(config.fast_prefill_components & kFastPrefillMoe) != 0U;
         routed_config.prefill_moe_route_bf16=(config.fast_prefill_components & kFastPrefillMoeRouteBF16) != 0U;
         routed_config.prompt_kquant_wmma=(config.fast_prefill_components & kFastPrefillMoeKQuant) != 0U;
+        routed_config.a8_envelope_min_rows=prefill?prefill->a8_envelope_min_rows:0U;
         routed_config.prompt_kquant_bf16_code=(config.fast_prefill_components & kFastPrefillMoeBf16Code) != 0U;
         routed_config.prompt_kquant_bf16_activation=(config.fast_prefill_components & kFastPrefillMoeKQuantBf16Activation) != 0U;
         routed_config.prompt_kquant_wmma_bf16=(config.fast_prefill_components & kFastPrefillMoeKQuantBF16) != 0U;
@@ -1577,7 +1578,9 @@ struct HipKnownPrefixWindow::Impl {
             (config.fast_prefill_components & kFastPrefillMoeH32Image) != 0U;
 #if defined(STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME)
         // Its scratch and pools for the full-T rows, reserved here under the setup guard (the steps only check them).
+        // A scoped A8 envelope plan whose T is below the scope never runs the envelope: nothing to reserve.
         if(routed_config.prompt_kquant_wmma && prefill && prefill->logical_rows>=16U &&
+           (!prefill->a8_envelope_union || known_prefill_a8_envelope_runs(*prefill)) &&
            kquant_prompt_runtime_admitted(window.h32_routed_union, strix::q4k_a8_runtime_enabled()) &&
            moe_q4k_a8::kquant_f16_geometry_supported({routed_config.hidden_size,routed_config.intermediate_size,
                routed_config.expert_count,routed_config.top_k}))
@@ -1646,6 +1649,8 @@ struct HipKnownPrefixWindow::Impl {
         // fast-geometry list and split-K wide rows (else the generic HC path, unchanged).
         hyper_config.fast_prefill_wmma=(config.fast_prefill_components & kFastPrefillHc) != 0U ||
             capability_f16(kFastPrefillCapHc);
+        // Decode cohorts take the bit-changing prompt WMMA forms only in a FAST or TURBO run (STRIX_HC_COHORT_WMMA).
+        hyper_config.cohort_wmma_tier=config.product_tier_fast;
         hyper_config.prefill_q8_bf16 = capability_f16(kFastPrefillCapHc) && capability_f16(kFastPrefillCapQ8Bf16);
         hyper_config.prefill_hc_recompute_default = prefill.has_value() && config.prefill_hc_recompute_default;
         if (prefill.has_value() && hyper_config.fast_prefill_wmma) {
@@ -1779,9 +1784,10 @@ struct HipKnownPrefixWindow::Impl {
         static const std::uint32_t lean=[]{const char* v=::strix::qpf2k::raw("STRIX_LM_HEAD_ROWS_LEAN");
             return v&&(v[0]=='1'||v[0]=='2')?static_cast<std::uint32_t>(v[0]-'0'):0U;}();
         head_config.rows_lean=qpf2k::suppressed(qpf2k::Item::rows_lean)?0U:lean;
-        // The A8 WMMA cohort head changes bits: only a window whose profile already runs a FAST prefill component
-        // (EXACT resolves every one off) may admit it, and only with STRIX_LM_HEAD_COHORT_A8_WMMA=1.
-        head_config.cohort_rows_a8_wmma=config.fast_prefill_components!=0U;
+        // The A8 WMMA cohort head changes bits: only a window of a run whose resolved product tier is FAST or TURBO
+        // (HipLauncherCatalogConfig::product_tier_fast, from the shared profile resolver) may admit it, and only with
+        // STRIX_LM_HEAD_COHORT_A8_WMMA=1. A cohort admits the wide head only when every member agrees (cohort_wide_step).
+        head_config.cohort_rows_a8_wmma=config.product_tier_fast;
         const auto variant=window.logical_rows==2U?KnownWindowR2Variant::lm_head_q8_prefetch8_rows2_v1:
             window.logical_rows==4U?KnownWindowR2Variant::lm_head_q8_prefetch8_rows4_v1:KnownWindowR2Variant::lm_head_q8_prefetch8_rows8_v1;
         rows_entries.push_back({variant,this,
@@ -2289,12 +2295,14 @@ struct HipKnownPrefixWindow::Impl {
             if(!joint && cohort_step_rows()!=16U) return false;
             // Split-K with lane-chain output (one 32-row table), or the exact R <= 8 rows (no split-K, EXACT): whole
             // sessions in 8-row window launches, each row in its R1 expression order (hyper_mix_known_window_cohort_launch).
-            // The launch takes the lead's configuration, so every member must resolve the same form.
+            // The launch takes the lead's configuration, so every member must resolve the same form, including the
+            // tier-gated cohort WMMA admission (fast_prefill_wmma, cohort_wmma_tier).
             for(const auto& m:members) {
                 const auto& config=m.impl->hyper_for(m.run->step_rows(i));
                 const auto& lead=members[0].impl->hyper_for(members[0].run->step_rows(i));
                 if((config.splitk_projection && !config.lane_chain_output) || config.splitk_projection!=lead.splitk_projection ||
-                    config.lane_chain_output!=lead.lane_chain_output) return false;
+                    config.lane_chain_output!=lead.lane_chain_output || config.fast_prefill_wmma!=lead.fast_prefill_wmma ||
+                    config.cohort_wmma_tier!=lead.cohort_wmma_tier) return false;
             }
             return cohort_wide_enabled("hyper");
         case KnownWindowStepMode::r2_shared_q8:
@@ -2307,7 +2315,13 @@ struct HipKnownPrefixWindow::Impl {
             // 16 / 32-row tiles: dense A8 projections or the exact Q8 wide forms (gdn_row_span_cohort_enqueue).
             for (const auto& m : members) if (!gdn_wide_rows(m.impl->gdn_row_span_config.gdn)) return false;
             return cohort_wide_enabled("gdn");
-        case KnownWindowStepMode::lm_head_rows: return cohort_wide_enabled("head");
+        case KnownWindowStepMode::lm_head_rows:
+            // The wide head runs with the lead's head configuration: every member must admit the same cohort forms
+            // (the A8 WMMA head changes bits; a member whose run is not FAST or TURBO must not receive it).
+            for (const auto& m : members)
+                if (m.impl->head_config.cohort_rows_a8_wmma != members[0].impl->head_config.cohort_rows_a8_wmma ||
+                    m.impl->head_config.rows_lean != members[0].impl->head_config.rows_lean) return false;
+            return cohort_wide_enabled("head");
         case KnownWindowStepMode::inject_rows: return cohort_wide_enabled("inject");
         case KnownWindowStepMode::moe_combine_rows:
             // Every member above admitted the independent elementwise step.

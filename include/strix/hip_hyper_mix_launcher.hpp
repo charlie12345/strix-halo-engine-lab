@@ -13,6 +13,9 @@
 #include <string_view>
 #include <vector>
 
+// The HIP stream handle type (hipStream_t is ihipStream_t*), declared so host-only includers need no HIP header.
+struct ihipStream_t;
+
 namespace strix {
 
 // Process scratch: reserve the largest compiled T on the owning device before launches. q8_injection: also the FP32
@@ -72,6 +75,9 @@ struct HipHyperMixLauncherConfig {
     bool prefetch_hc_projection_next_tile = false;
     // fast-prefill-f16wmma-v1: the wide prefill rows run the FP16 WMMA projection/output kernels (prefill only).
     bool fast_prefill_wmma = false;
+    // The run's resolved product tier is FAST or TURBO (HipLauncherCatalogConfig::product_tier_fast): required, beside
+    // fast_prefill_wmma and STRIX_HC_COHORT_WMMA=1, before a decode cohort takes the bit-changing prompt WMMA forms.
+    bool cohort_wmma_tier = false;
     bool prefill_q8_bf16 = false;
     std::shared_ptr<const HipHcDownBank> prefill_down_i8;
     std::shared_ptr<const HipHcPrefillWeightBank> prefill_weight_bank;
@@ -158,6 +164,24 @@ void hyper_mix_known_prefill_rows_preflight(std::span<const ExecutionDispatchCon
     const HipHyperMixLauncherConfig& config);
 void hyper_mix_known_window_cohort_launch(std::span<const std::span<const ExecutionDispatchContext>> segments,
     const HipHyperMixLauncherConfig& config);
+// Owner-scoped workspace of the decode cohort HC WMMA step (STRIX_HC_COHORT_WMMA=1): the FP16 weight packs, the low
+// image, the overflow word, the FP32 injection expansion, the low-producer receipt and the uniform-pitch staging image
+// of one cohort, sized for the largest cohort round of the largest compiled WMMA geometry and allocated once at cohort
+// setup. The cohort owner (the stream its windows share) holds it and releases it, after draining that stream, before
+// the stream itself; HipLaunchContext::hc_cohort_wmma names it to the launcher. Prefill keeps its own process scratch,
+// so a cohort round and a prompt on another stream never share device scratch or host receipts. Defined in the HC
+// prefill translation unit.
+class HipHcCohortWmmaWorkspace;
+struct HipHcCohortWmmaWorkspaceRelease {
+    void operator()(HipHcCohortWmmaWorkspace* workspace) const noexcept;
+};
+using HipHcCohortWmmaWorkspaceOwner = std::unique_ptr<HipHcCohortWmmaWorkspace, HipHcCohortWmmaWorkspaceRelease>;
+// The lever (read once per process): cohort owners reserve the workspace only when it is requested.
+[[nodiscard]] bool hc_cohort_wmma_requested();
+// Device bytes of one workspace (the receipt the owner reports at setup).
+[[nodiscard]] std::uint64_t hc_cohort_wmma_workspace_bytes();
+// Allocates and initializes one workspace whose launches are ordered on `stream` (the cohort's shared stream).
+[[nodiscard]] HipHcCohortWmmaWorkspaceOwner make_hc_cohort_wmma_workspace(ihipStream_t* stream);
 void hyper_mix_known_prefill_rows_launch(std::span<const ExecutionDispatchContext> rows,
     const HipHyperMixLauncherConfig& config);
 // Prefill, STRIX_QPF2K_HC bits 1 / 2 (fast prefill profile): the full-T inject rows step that writes this HC step's input

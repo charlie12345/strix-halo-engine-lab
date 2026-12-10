@@ -1,6 +1,7 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/levers.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/prefill_moe_policy.hpp"
@@ -41,6 +42,8 @@
 #include <type_traits>
 #include <utility>
 #include <cstdio>
+#include <iostream>
+#include <string>
 #include <vector>
 #include <cstdlib>
 #include <cstring>
@@ -412,6 +415,73 @@ __global__ __launch_bounds__(256) void project_window_split(const unsigned char*
     for(unsigned r=0;r<rows;++r)failure|=*view.status[r];
     if(failure&~projection_nonfinite)return;
     const auto [expert,begin,count]=window_batch<PackedBatches>(csr,blockIdx.y);
+    if constexpr(Singleton) {
+        if(moe::routed_window_singleton(count)) {
+            // One row (count == 1): its codes, sums and deltas straight from the row, the staged loop's weight loads,
+            // pair order and epilogue. A separate path that returns: nothing of it stays live across the staged form
+            // (a shared m loop or prelude kept its values live there and spilled). The row operands stream
+            // one block ahead and a scheduling barrier closes each block, so the compiler cannot hoist every block's
+            // operands next to the register-resident weights. The path comes before the staged form's shared memory and
+            // indices and computes its own from an opaque copy of the thread index (same value, no instruction), so no
+            // index or weight offset is computed once for both paths and kept live in the staged form (that spilled).
+            unsigned thread=threadIdx.x;
+            asm volatile("" : "+v"(thread));
+            const unsigned lane=thread&31U,c=lane&7U,p=c/2U,h=c&1U,wave=thread/32U;
+            const unsigned out=blockIdx.x*32U+wave*4U+lane/8U,blocks=hidden/256U;
+            constexpr unsigned block_bytes=Q5K?176U:144U;
+            const auto offset=(static_cast<unsigned long long>(expert)*outputs+out)*blocks*block_bytes;
+            const unsigned g0=2U*p,g1=g0+1U;
+            constexpr unsigned max_blocks=max_hidden/256U;
+            const auto r=csr.rows[begin];
+            const signed char* codes=view.codes[r];const float* deltas=view.deltas[r];const int* sums=view.sums[r];
+            struct Operands{int4 a0,a1;int s0,s1;float d0,d1;};
+            const auto operands=[&](unsigned b){
+                return Operands{*reinterpret_cast<const int4*>(codes+b*256U+p*64U+h*16U),
+                    *reinterpret_cast<const int4*>(codes+b*256U+p*64U+32U+h*16U),
+                    sums[b*8U+g0],sums[b*8U+g1],deltas[b*8U+g0],deltas[b*8U+g1]};
+            };
+            float direct_acc[2]={};
+#pragma unroll 1
+            for(unsigned m=0;m<2U;++m) {
+                const unsigned char* w=(m==0U?gate:up)+offset;
+                uint4 staged_weights[Q5K?3U:2U][max_blocks];
+#pragma unroll
+                for(unsigned b=0;b<max_blocks;++b)if(b<blocks) {
+                    const auto* packed=w+b*block_bytes;
+                    staged_weights[0][b]=*reinterpret_cast<const uint4*>(packed);
+                    staged_weights[1][b]=*reinterpret_cast<const uint4*>(packed+(Q5K?48U:16U)+c*16U);
+                    if constexpr(Q5K)staged_weights[2][b]=*reinterpret_cast<const uint4*>(packed+16U+h*16U);
+                }
+                Operands next{};
+                if(blocks!=0U)next=operands(0U);
+                float acc=0.0F;
+#pragma unroll
+                for(unsigned b=0;b<max_blocks;++b)if(b<blocks) {
+                    const Operands now=next;
+                    if(b+1U<blocks)next=operands(b+1U);
+                    float pair;
+                    if constexpr(Q5K)pair=paired_q5k(staged_weights[0][b],staged_weights[1][b],staged_weights[2][b],p,
+                        now.a0,now.a1,now.s0,now.s1,now.d0,now.d1);
+                    else pair=paired(coefficient(staged_weights[0][b],staged_weights[1][b],p),now.a0,now.a1,
+                        now.s0,now.s1,now.d0,now.d1);
+                    acc=acc+pair;
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+                acc=acc+__shfl_xor(acc,2,32);
+                acc=acc+__shfl_xor(acc,4,32);
+                direct_acc[m]=acc;
+            }
+            // The staged epilogue of the one (row, slot), from the registers of the lanes that hold the results.
+            if(c==0U) {
+                const auto slot=csr.slots[begin];
+                const float g=direct_acc[0],u=direct_acc[1];
+                const float silu=(g/(1.0F+expf(-g)))*u;
+                view.output[r][(slot*2U)*outputs+out]=silu;view.output[r][(slot*2U+1U)*outputs+out]=u;
+                if(nonfinite(g)||nonfinite(u)||nonfinite(silu))atomicOr(view.status[r],projection_nonfinite);
+            }
+            return;
+        }
+    }
     __shared__ __align__(16) signed char local_codes[G][max_hidden];
     __shared__ __align__(16) float local_deltas[G][max_hidden/32U];
     __shared__ __align__(16) int local_sums[G][max_hidden/32U];
@@ -423,9 +493,6 @@ __global__ __launch_bounds__(256) void project_window_split(const unsigned char*
     const unsigned g0=2U*p,g1=g0+1U;
     constexpr unsigned max_blocks=max_hidden/256U;
     static_assert(G==4U || G==8U);
-    bool direct=false;
-    if constexpr(Singleton)direct=moe::routed_window_singleton(count);
-    float direct_acc[2]={};
 #pragma unroll 1
     for(unsigned m=0;m<2U;++m) {
         const unsigned char* w=(m==0U?gate:up)+offset;
@@ -436,29 +503,6 @@ __global__ __launch_bounds__(256) void project_window_split(const unsigned char*
             staged_weights[0][b]=*reinterpret_cast<const uint4*>(packed);
             staged_weights[1][b]=*reinterpret_cast<const uint4*>(packed+(Q5K?48U:16U)+c*16U);
             if constexpr(Q5K)staged_weights[2][b]=*reinterpret_cast<const uint4*>(packed+16U+h*16U);
-        }
-        if constexpr(Singleton) {
-            if(direct) {
-                // One row (count == 1): its codes, sums and deltas straight from the row, the staged loop's pair order.
-                const auto r=csr.rows[begin];
-                const signed char* codes=view.codes[r];const float* deltas=view.deltas[r];const int* sums=view.sums[r];
-                float acc=0.0F;
-#pragma unroll
-                for(unsigned b=0;b<max_blocks;++b)if(b<blocks) {
-                    const int4 a0=*reinterpret_cast<const int4*>(codes+b*256U+p*64U+h*16U);
-                    const int4 a1=*reinterpret_cast<const int4*>(codes+b*256U+p*64U+32U+h*16U);
-                    float pair;
-                    if constexpr(Q5K)pair=paired_q5k(staged_weights[0][b],staged_weights[1][b],staged_weights[2][b],p,a0,a1,
-                        sums[b*8U+g0],sums[b*8U+g1],deltas[b*8U+g0],deltas[b*8U+g1]);
-                    else pair=paired(coefficient(staged_weights[0][b],staged_weights[1][b],p),a0,a1,
-                        sums[b*8U+g0],sums[b*8U+g1],deltas[b*8U+g0],deltas[b*8U+g1]);
-                    acc=acc+pair;
-                }
-                acc=acc+__shfl_xor(acc,2,32);
-                acc=acc+__shfl_xor(acc,4,32);
-                direct_acc[m]=acc;
-                continue;
-            }
         }
         for(unsigned group=0;group<count;group+=G) {
             __syncthreads();
@@ -492,17 +536,6 @@ __global__ __launch_bounds__(256) void project_window_split(const unsigned char*
             if(c==0U)tile[m][group+a][out%32U]=acc[a];
         }
         }
-    }
-    if(direct) {
-        // The staged epilogue of the one (row, slot), from the registers of the lanes that hold the results.
-        if(c==0U) {
-            const auto r=csr.rows[begin],slot=csr.slots[begin];
-            const float g=direct_acc[0],u=direct_acc[1];
-            const float silu=(g/(1.0F+expf(-g)))*u;
-            view.output[r][(slot*2U)*outputs+out]=silu;view.output[r][(slot*2U+1U)*outputs+out]=u;
-            if(nonfinite(g)||nonfinite(u)||nonfinite(silu))atomicOr(view.status[r],projection_nonfinite);
-        }
-        return;
     }
     __syncthreads();
     for(unsigned group=0;group<count;group+=G) {
@@ -1914,6 +1947,21 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
         constexpr bool table_rows=std::is_same_v<View,DeviceRowsTable>;
         if constexpr(!table_rows) {
             if(window.single_read) {
+                // The 16-row step's G16 / G8 gate/up forms take precedence over the singleton gate/up form (same bits;
+                // the down kernel keeps the singleton form). Say once which gate/up form ran, so a receipt of the
+                // singleton arm names the effective form (strix-decline/v1), and once when the singleton form ran.
+                if(window.singleton_direct && step16 && r16_project_g!=4U) {
+                    static std::atomic<bool> noted{false};
+                    if(!noted.exchange(true))
+                        ::strix::profile::record_decline({"STRIX_MOE_WINDOW_SINGLETON","1",
+                            std::string("gate/up project_window G")+std::to_string(r16_project_g)+" (down: singleton)",
+                            ::strix::profile::DeclineOrigin::backend,"",
+                            "STRIX_MOE_R16_PROJECT_G selects the 16-row step's gate/up form"},std::cerr);
+                } else if(window.singleton_direct) {
+                    static std::atomic<bool> witnessed{false};
+                    if(!witnessed.exchange(true))
+                        std::fprintf(stderr,"moe-window-singleton active gate/up=singleton down=singleton rows=%u\n",count);
+                }
                 if(step16 && r16_project_g==16U) {
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_window<16U,false,false,max_hidden/256U,View,true>),
                         project_grid,dim3(256),0,stream,gate,up,view,p.csr,count,request.shape.hidden,request.shape.rows);

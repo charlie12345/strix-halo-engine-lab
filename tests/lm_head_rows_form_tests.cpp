@@ -188,6 +188,26 @@ int main() {
             expect(low_bit ? quarters == 0U : quarters == total / 32U + (total % 32U > 16U ? 1U : 0U),
                 "one window_quarters piece per 32 rows and for a tail above 16 rows");
         }
+    // Head reads per cohort head (one per launch) at the odd row counts of the device bench: one window_quarters
+    // launch covers at most 32 rows (four 8-row windows), so 33..64 rows read the head twice; the A8 WMMA head reads it
+    // once per 64 rows. 33 = 32 + 1, 49 = 32 + 17 and 63 = 32 + 31 split as such.
+    struct HeadReads { std::uint32_t rows, one_pass, a8; std::uint32_t first, second; };
+    for (const auto& c : {HeadReads{17U, 1U, 1U, 17U, 0U}, HeadReads{20U, 1U, 1U, 20U, 0U}, HeadReads{25U, 1U, 1U, 25U, 0U},
+             HeadReads{31U, 1U, 1U, 31U, 0U}, HeadReads{32U, 1U, 1U, 32U, 0U}, HeadReads{33U, 2U, 1U, 32U, 1U},
+             HeadReads{49U, 2U, 1U, 32U, 17U}, HeadReads{63U, 2U, 1U, 32U, 31U}, HeadReads{64U, 2U, 1U, 32U, 32U}}) {
+        std::uint32_t done = 0U, launches = 0U, pieces[2] = {0U, 0U};
+        while (done < c.rows) {
+            const auto n = strix::lm_head_next_piece_rows(one_pass(c.rows - done, 2048U, kDevice), false);
+            if (n == 0U) break;
+            if (launches < 2U) pieces[launches] = n;
+            ++launches;
+            done += n;
+        }
+        expect(done == c.rows && launches == c.one_pass && pieces[0] == c.first && pieces[1] == c.second,
+            "one-pass head: 17..32 rows in one launch, 33..64 rows in two (32 + the rest)");
+        expect((c.rows + strix::lm_head_cohort_a8_launch_rows - 1U) / strix::lm_head_cohort_a8_launch_rows == c.a8,
+            "A8 WMMA head: one launch per 64 rows");
+    }
     for (std::uint32_t live = 17U; live <= 32U; ++live)
         for (const std::uint32_t cols : {1U, 2U})
             for (const std::uint32_t vocab : {1U, 15U, 16U, 255U, 256U, 257U, 1000U})

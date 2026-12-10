@@ -22,11 +22,15 @@
 //                  vocabulary row from memory once. Four windows of BF16 rows do not fit a block's shared memory, so
 //                  the block restages one pair of windows per vocabulary group and runs the window piece's body on
 //                  each window; per row the leaf, lane-tree and local-tree DAG is the window piece's, so the logits
-//                  are the window pieces' bits. A last window with fewer rows stores only its live rows. Opt-in
-//                  (one_pass_enabled) until a device receipt: unmeasured.
+//                  are the window pieces' bits. A last window with fewer rows stores only its live rows. One launch
+//                  covers at most 32 rows: a cohort head of 33..64 rows is two launches (32 + the rest), so it reads
+//                  the head twice. Opt-in (one_pass_enabled) until a device receipt: unmeasured.
 // A8 WMMA cohort head (lm_head_cohort_a8_wmma_admitted): FAST / TURBO only, a different numerical identity. A cohort
 // of 17..128 rows runs on the shared dense Q8_0 x A8 integer tile family in launches of up to 64 rows (one read of the
-// head per launch); every row of the cohort takes it, so a row's bits do not depend on its place in the cohort.
+// head per launch); every row of the cohort takes it, so a row's bits do not depend on its place in the cohort or on
+// the tile and padding rows of its launch. They do depend on the cohort size: 16 rows or fewer keep the float pieces,
+// so the CLI (no cohort) and a served cohort of 17 rows or more give different logits for the same request. The
+// regime of the lever is "cohort head rows >= 17" and its quality gate must run in that regime.
 #include <cstdint>
 
 namespace strix {
@@ -97,8 +101,9 @@ inline constexpr std::uint32_t lm_head_one_pass_windows = 4U;
     return remaining < piece ? remaining : piece;
 }
 
-// A8 WMMA cohort head. `enabled` is the backend lever, `tier_admits` the FAST / TURBO signal of the launcher
-// configuration (EXACT never sets it). A registered low-bit head copy keeps its own route; the dense A8 tile needs
+// A8 WMMA cohort head. `enabled` is the backend lever, `tier_admits` the run's resolved FAST / TURBO product tier
+// (HipLauncherCatalogConfig::product_tier_fast through HipLmHeadLauncherConfig::cohort_rows_a8_wmma; EXACT and
+// quality never set it), agreed by every member of a cohort. A registered low-bit head copy keeps its own route; the dense A8 tile needs
 // whole 64-feature block pairs and dword-aligned Q8_0 rows.
 inline constexpr std::uint32_t lm_head_cohort_a8_min_rows = 17U, lm_head_cohort_a8_launch_rows = 64U;
 [[nodiscard]] constexpr bool lm_head_cohort_a8_wmma_admitted(std::uint32_t rows, std::uint32_t hidden, bool enabled,

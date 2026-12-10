@@ -683,14 +683,15 @@ float* hcw_injection_scratch(bool setup = false) {
     return static_cast<float*>(pool.get(hcw_injection_floats(HcPromptGeometries{}) * sizeof(float),
         "HC WMMA rows: FP32 injection scratch", setup));
 }
-// The FP32 injection weights of a WMMA call: the tensor itself (FP32), or its per-call FP32 expansion (Q8_0).
+// The FP32 injection weights of a WMMA call: the tensor itself (FP32), or its per-call FP32 expansion (Q8_0) into
+// `into` (an owner's buffer of hcw_injection_floats floats) or, when null, the prefill injection scratch.
 const void* hcw_injection_f32(const void* inject, std::uint32_t type, std::uint64_t streams, std::uint64_t width,
-    hipStream_t stream) {
+    hipStream_t stream, float* into = nullptr) {
     if (!inject || type == 0U) return inject;
     if (type != 8U || width % 32U || streams * width > hcw_injection_floats(HcPromptGeometries{}))
         throw std::invalid_argument("HC WMMA rows: injection weights must be FP32 or Q8_0 of a compiled geometry");
     const auto blocks = static_cast<std::uint32_t>(streams * width / 32U);
-    auto* out = hcw_injection_scratch();
+    auto* out = into ? into : hcw_injection_scratch();
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, hcw_unpack_injection_kernel, dim3((blocks + 255U) / 256U), dim3(256U), 0, stream,
         static_cast<const unsigned char*>(inject), out, blocks);
     check_hip(hipGetLastError(), "HC WMMA rows: injection expansion launch");

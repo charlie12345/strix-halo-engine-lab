@@ -237,8 +237,9 @@ constexpr std::uint32_t splitk_outputs_per_block(std::uint32_t count, bool force
 //   wmma_output      the resolved output form is a WMMA output (the FP32 lane-chain output keeps the incumbent);
 //   q8_weights       Q8_0 down / up weights of the geometry at the alignment the WMMA forms read;
 //   diagnostic_forms a check mode or an alternative storage form of the WMMA route is selected;
-//   captured         the launch is recorded for replay (the staging image is owned per stream, not per recording);
-//   scratch_ready    the WMMA scratch reserved at setup holds this many rows (execution never grows it).
+//   captured         the launch is recorded for replay (the staging image is the cohort owner's, not per recording);
+//   scratch_ready    the cohort owner reserved its own WMMA workspace at setup, ordered on the launch stream
+//                    (HipHcCohortWmmaWorkspace; never the prefill scratch, and execution never allocates).
 inline constexpr std::uint32_t kCohortWmmaMinRows = 12U;
 struct CohortWmmaQuery {
     std::uint32_t rows = 0;

@@ -59,10 +59,17 @@ per-row prompt route (`moe_union=a8-envelope-gate-v2-pending`).
 `STRIX_PROMPT_A8_ENVELOPE_MIN_ROWS` (default `0`, every step) scopes that union
 by step size: `1` keeps the envelope for prompt steps of more than 64 rows and
 sends smaller steps to the per-row A8 launcher, whose bits are the A8 column's
-own; a larger value sets the first row count that keeps the envelope. Short
-served prompts pay the envelope's per-expert cost for one or two rows per
-expert. The switch stays opt-in until its served receipt, and the scope must
-enter the prompt numerical identity before it becomes a default.
+own; a larger value sets the first row count that keeps the envelope. Full-T
+prompt steps are whole multiples of 8 rows, so a value that is not a multiple
+of 8 acts as the next one (65 keeps steps of 72 rows and more). Short served
+prompts pay the envelope's per-expert cost for one or two rows per expert.
+The known prefill plan records the scope: a plan whose T is below it names the
+serial A8 rows in its numerical identity instead of the envelope, a scoped
+plan that can run the envelope hashes the scope next to it, and the launcher
+refuses a step whose plan scope differs from the process scope. The prompt
+capability receipt reports `moe_union=a8-envelope-scoped
+a8_envelope_min_rows=N a8_envelope_below=a8-rows`. The switch stays opt-in
+until its served receipt.
 
 The `moe_route_bf16` request (`--prefill-moe-route-bf16`,
 `STRIX_QPF2K_MOE_ROUTE_BF16`, on by default in the FAST profile row) also

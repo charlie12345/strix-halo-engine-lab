@@ -3,6 +3,7 @@
 #include "strix/execution_memory.hpp"
 #include "strix/known_prefill_limits.hpp"
 #include "strix/cohort_step_plan.hpp"
+#include "strix/env_flags.hpp"
 #include <cstdint>
 #include <cstddef>
 #include <memory>
@@ -108,6 +109,8 @@ inline constexpr std::uint32_t a8_envelope_scoped_min_rows = 65U;
 }
 // STRIX_PROMPT_A8_ENVELOPE_MIN_ROWS: unset or <= 0 = every step (the incumbent), 1 = the scoped value, any larger
 // value = that many rows (bounded by the largest prompt step, so the envelope can also be withdrawn entirely).
+// Full-T prompt steps are whole multiples of 8 rows (16..prefill_max_rows), so a value that is not a multiple of 8
+// acts as the next multiple of 8: 65 (the scoped value) keeps steps of 72 rows and more.
 [[nodiscard]] constexpr std::uint32_t a8_envelope_min_rows(int value) noexcept {
     if (value <= 0) return 0U;
     if (value == 1) return a8_envelope_scoped_min_rows;
@@ -116,6 +119,13 @@ inline constexpr std::uint32_t a8_envelope_scoped_min_rows = 65U;
 static_assert(a8_envelope_step_in_scope(8U, a8_envelope_min_rows(0)) && !a8_envelope_step_in_scope(64U, a8_envelope_min_rows(1)) &&
               a8_envelope_step_in_scope(72U, a8_envelope_min_rows(1)) && !a8_envelope_step_in_scope(prefill_max_rows, a8_envelope_min_rows(1 << 30)),
               "the scoped A8 envelope keeps steps of more than 64 rows only");
+// The one reader of STRIX_PROMPT_A8_ENVELOPE_MIN_ROWS (read once per process). The known prefill plan records it
+// (CompiledKnownPrefixPrefill::a8_envelope_min_rows, part of the numerical identity), the route receipt reports it and
+// the launcher enforces the plan's value, so all three name the form that runs.
+[[nodiscard]] inline std::uint32_t a8_envelope_min_rows_requested() {
+    static const std::uint32_t value = a8_envelope_min_rows(envcfg::integer("STRIX_PROMPT_A8_ENVELOPE_MIN_ROWS", 0));
+    return value;
+}
 struct PrefillCsrInventory { std::uint64_t fixed=0, variants=0; };
 inline PrefillCsrInventory prefill_csr_inventory(std::uint32_t rows,
     std::uint32_t experts, std::uint32_t top_k) {

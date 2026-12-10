@@ -46,7 +46,11 @@ completion event after the select launch, so the next holder still waits for
 those reads; the attention parts of the window run outside it). Owners of `STRIX_QKERN_QSA_PERSISTENT=1`
 window pools use that pool's maxima buffer instead. Rows at or under top-k
 select densely and write no maxima. The window prints
-`qsa window select maxima` once. `STRIX_QSA_MTP_POOL_CHECK=1` compares every
+`qsa window select maxima` once. A context with more 4-block groups than the
+committed scratch's row stride keeps `select_rows_kernel`; that is recorded
+once as a `strix-decline/v1` line (`lever=STRIX_QSA_WINDOW_SELECT`,
+`origin=backend`), so a receipt shows where the selection did not run.
+`STRIX_QSA_MTP_POOL_CHECK=1` compares every
 row's selected list and post-selection scores with `select_blocks_kernel`.
 
 The fallback window pool (`STRIX_QKERN_QSA_PERSISTENT=1` with

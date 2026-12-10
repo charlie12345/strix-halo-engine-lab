@@ -7056,6 +7056,18 @@ void qsa_window_select_witness(unsigned rows, bool committed) {
     if (!printed.exchange(true))
         std::fprintf(stderr, "qsa window select maxima rows=%u storage=%s\n", rows, committed ? "committed-scratch" : "window-pool");
 }
+// A requested window selection that cannot run is a recorded decline (strix-decline/v1, process log), never a silent
+// fallback: the committed pool's selector scratch holds maxima_stride() group maxima per row, and a context with more
+// 4-block groups than that keeps select_rows_kernel (same set, order and -inf writes). Recorded once per process, at
+// the first window that exceeds the stride; the reason names the stride only, so growing contexts add no records.
+void qsa_window_select_declined(unsigned rows, std::uint32_t groups, std::uint32_t stride) {
+    static std::atomic<bool> recorded{false};
+    if (recorded.exchange(true)) return;
+    static_cast<void>(strix::profile::record_decline({"STRIX_QSA_WINDOW_SELECT", "1", "select_rows_kernel",
+        strix::profile::DeclineOrigin::backend, "phase=verify-window rows=" + std::to_string(rows),
+        "context block groups exceed the committed pool's maxima stride " + std::to_string(stride) +
+        " (first declined at " + std::to_string(groups) + " groups)"}, std::cerr));
+}
 template <unsigned Rows>
 void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexedAttentionLauncherConfig& config,
     unsigned parts = 7U, QsaPrefillPool* pool = nullptr, unsigned skip_inputs = 0U,
@@ -7546,7 +7558,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
                 window_select_lease = config.committed_pool->selector_lease(stream);
                 window_maxima = window_select_lease->scratch();
                 window_maxima_stride = config.committed_pool->maxima_stride();
-            }
+            } else qsa_window_select_declined(Rows, groups, config.committed_pool->maxima_stride());
         } else if (config.window_pool) {
             window_maxima = qsa_window_pool_maxima(*config.window_pool, Rows * groups);
             window_maxima_stride = groups;
@@ -8085,7 +8097,7 @@ std::vector<QsaKnownRows<8U>> prepare_qsa_prefill_rows(std::span<const Execution
 // (each row's outputs depend only on its own codes and deltas), so the rows get the same bits.
 template <unsigned W>
 unsigned enqueue_qsa_prefill_dense_inputs(const std::vector<QsaKnownRows<8U>>& tiles, std::size_t first,
-    const HipIndexedAttentionLauncherConfig& config) {
+    const HipIndexedAttentionLauncherConfig& config, unsigned skip = 0U) {
     const auto& a = tiles[first].row[0];
     const auto& tensors = a.tensors;
     const std::array<const TensorPair*, 5> matrices{&tensors.index_q, &tensors.index_k, &tensors.q, &tensors.k, &tensors.v};
@@ -8099,7 +8111,8 @@ unsigned enqueue_qsa_prefill_dense_inputs(const std::vector<QsaKnownRows<8U>>& t
         auto site = std::make_unique<QsaInputRowsSite<W>>();
         unsigned mask = 0U, compact_segments = 0U;
         for (unsigned m = begin; m < end; ++m) {
-            if (matrices[m]->manifest->ggml_type != 8U) continue;
+            // skip: matrices a cache-only step leaves unprojected (their segment is not in the site).
+            if (((skip >> m) & 1U) || matrices[m]->manifest->ggml_type != 8U) continue;
             const auto g = site->segments.count++;
             if (a.workspace.compact_qsa_inputs && m >= 2U) compact_segments |= 1U << g;
             site->segments.weights[g] = reinterpret_cast<const unsigned char*>(matrices[m]->runtime->address);
@@ -8147,7 +8160,8 @@ template <class View> bool qsa_prefill_uniform(const std::vector<QsaKnownRows<8U
 // STRIX_QPF2K_DENSE=1, part 1: the Q8_0 input matrices of the rows the 256/128-row launches of projections(1) would take
 // (FP16 when dense_f16_prefill and not g64) in one tiled launch; then the 64-row groups of those rows run the other
 // (BF16 indexer) matrices with the Q8_0 ones skipped, as after the 256-row launches. Returns the rows done (0: not taken).
-std::uint32_t enqueue_qsa_prefill_tiled_inputs(const std::vector<QsaKnownRows<8U>>& tiles, const HipIndexedAttentionLauncherConfig& config) {
+std::uint32_t enqueue_qsa_prefill_tiled_inputs(const std::vector<QsaKnownRows<8U>>& tiles, const HipIndexedAttentionLauncherConfig& config,
+    unsigned skip = 0U) {
     const bool code_epoch = q8_rows::tiled::bf16_code_epoch(config.prefill_q8_bf16);
     if ((config.prefill_q8_bf16 && !code_epoch) || !q8_rows::tiled::site_enabled(4U) ||
         !config.dense_f16_prefill || config.dense_g64_prefill || config.prefill_g64_in) return 0U;
@@ -8166,7 +8180,8 @@ std::uint32_t enqueue_qsa_prefill_tiled_inputs(const std::vector<QsaKnownRows<8U
     if (!qsa_prefill_uniform(tiles, rows, [](const auto& row) { return reinterpret_cast<const void*>(row.input.address); }, si)) return 0U;
     unsigned mask = 0U;
     for (unsigned m = 0; m < 5U; ++m) {
-        if (matrices[m]->manifest->ggml_type != 8U) continue;
+        // skip: matrices a cache-only step leaves unprojected (their segment is not in the site).
+        if (((skip >> m) & 1U) || matrices[m]->manifest->ggml_type != 8U) continue;
         std::uint64_t s = 0;
         const auto target = targets[m];
         if (!qsa_prefill_uniform(tiles, rows, [target](const auto& row) { return static_cast<const void*>(row.workspace.*target); }, s) ||
@@ -8188,8 +8203,8 @@ std::uint32_t enqueue_qsa_prefill_tiled_inputs(const std::vector<QsaKnownRows<8U
         q8_rows::tiled::launch_prefill_operand(form, rows, hip_execution_stream(), code_epoch);
     });
     check_hip(hipGetLastError(), "QSA prefill tiled input projection launch");
-    if (mask != 0x1fU)
-        for (std::uint32_t r = 0; r < rows; r += 64U) enqueue_qsa_prefill_projection<64U>(tiles, r / 8U, config, 1U, nullptr, mask);
+    if ((mask | skip) != 0x1fU)
+        for (std::uint32_t r = 0; r < rows; r += 64U) enqueue_qsa_prefill_projection<64U>(tiles, r / 8U, config, 1U, nullptr, mask | skip);
     return rows;
 }
 // STRIX_QPF2K_DENSE=1, part 4: the output projection of the rows projections(4) gives to its >= 32-row groups (FP16 when
@@ -8371,6 +8386,10 @@ void enqueue_qsa_prefill_rows(const std::vector<QsaKnownRows<8U>>& tiles, const 
     // STRIX_QSA_CACHE_ONLY (see strix/qsa_cache_only.hpp): the input projections exactly as below (their launch routes
     // depend on the full matrix set), then per group only the k norm/rope and the raw index-key / KV append.
     const bool cache_only = cache_only_step && mode == 0U;
+    // STRIX_QSA_CACHE_ONLY_SKIP_Q=1 (opt-in): the cache-only step's dead matrices (Q and index-Q, bits of the
+    // {index_q, index_k, q, k, v} order). They are left out of every input site and marked done for the groups, so
+    // index_k, k and v keep the launch ladder; a site with fewer segments runs the same per-output arithmetic. 0 = all.
+    const unsigned input_skip = qsa_cache_only::active_input_skip_mask(cache_only);
     static_cast<void>(qsa_group_rope_table());
     // Pooled block keys (STRIX_QSA_PREFILL_POOLED=0 keeps block_score_rows_kernel): one device
     // buffer for the context's blocks, reused by every layer's call on the execution stream.
@@ -8423,19 +8442,20 @@ void enqueue_qsa_prefill_rows(const std::vector<QsaKnownRows<8U>>& tiles, const 
             // Part 1 only (the pool is part 2's). The capability FP16 family also takes 32-row input launches
             // (launch_dense_f16), so every 32-row group of its rows has FP16 inputs.
             const auto wide_inputs = [&]<unsigned W>() {
-                const auto mask = enqueue_qsa_prefill_dense_inputs<W>(tiles, t, config);
+                const auto mask = enqueue_qsa_prefill_dense_inputs<W>(tiles, t, config, input_skip);
                 if (!mask) return false;
-                if (mask != 0x1fU) {
+                if ((mask | input_skip) != 0x1fU) {
                     if constexpr (W >= 64U)
-                        for (unsigned g = 0; g < W / 64U; ++g) enqueue_qsa_prefill_projection<64U>(tiles, t + 8U * g, config, part, nullptr, mask);
-                    else enqueue_qsa_prefill_projection<W>(tiles, t, config, part, nullptr, mask);
+                        for (unsigned g = 0; g < W / 64U; ++g)
+                            enqueue_qsa_prefill_projection<64U>(tiles, t + 8U * g, config, part, nullptr, mask | input_skip);
+                    else enqueue_qsa_prefill_projection<W>(tiles, t, config, part, nullptr, mask | input_skip);
                 }
                 t += W / 8U;
                 return true;
             };
             // STRIX_QPF2K_DENSE=1: one tiled launch for the rows of the 256/128-row input launches / >= 32-row output groups.
             if (t == 0U && part == 1U && wide_rows)
-                if (const auto done = enqueue_qsa_prefill_tiled_inputs(tiles, config)) { t = done / 8U; continue; }
+                if (const auto done = enqueue_qsa_prefill_tiled_inputs(tiles, config, input_skip)) { t = done / 8U; continue; }
             if (t == 0U && part == 4U)
                 if (const auto done = enqueue_qsa_prefill_tiled_output(tiles, config)) { t = done / 8U; continue; }
             if (part == 1U && wide_rows && left >= 32U && wide_inputs.template operator()<256U>()) continue;
@@ -8445,16 +8465,17 @@ void enqueue_qsa_prefill_rows(const std::vector<QsaKnownRows<8U>>& tiles, const 
             // Cache-only part 2: no pool, staged scores or score source (the groups stop after their appends).
             const bool stores = cache_only && part == 2U;
             QsaPrefillPool* const group_pool = part == 2U && !stores ? pool : nullptr;
+            const unsigned group_skip = part == 1U ? input_skip : 0U;
             if (left >= 8U) {
-                enqueue_qsa_prefill_projection<64U>(tiles, t, config, part, group_pool, 0U,
+                enqueue_qsa_prefill_projection<64U>(tiles, t, config, part, group_pool, group_skip,
                     stages && !stores ? stages->slot->scores + t / 8U : nullptr, stores,
                     stages && !stores && stages->threshold_selected);
                 t += 8U;
             }
-            else if (left >= 4U) { enqueue_qsa_prefill_projection<32U>(tiles, t, config, part, group_pool, 0U, nullptr, stores); t += 4U; }
-            else if (left >= 2U) { enqueue_qsa_prefill_projection<16U>(tiles, t, config, part, group_pool, 0U, nullptr, stores); t += 2U; }
+            else if (left >= 4U) { enqueue_qsa_prefill_projection<32U>(tiles, t, config, part, group_pool, group_skip, nullptr, stores); t += 4U; }
+            else if (left >= 2U) { enqueue_qsa_prefill_projection<16U>(tiles, t, config, part, group_pool, group_skip, nullptr, stores); t += 2U; }
             else {
-                enqueue_qsa_known_rows<8U>(tiles[t], config, part, nullptr, 0U, nullptr, 0U, stores ? 3U : 127U, nullptr, false, stores);
+                enqueue_qsa_known_rows<8U>(tiles[t], config, part, nullptr, group_skip, nullptr, 0U, stores ? 3U : 127U, nullptr, false, stores);
                 t += 1U;
             }
         }
@@ -8481,7 +8502,8 @@ void enqueue_qsa_prefill_rows(const std::vector<QsaKnownRows<8U>>& tiles, const 
         projections(2U);
         static std::atomic<unsigned> reported{0};
         if (reported.fetch_add(1U) == 0U)
-            std::fprintf(stderr, "QSA prefill cache-only: headless last-layer step, %zu rows\n", tiles.size() * 8U);
+            std::fprintf(stderr, "QSA prefill cache-only: headless last-layer step, %zu rows%s\n", tiles.size() * 8U,
+                input_skip ? ", Q and index-Q projections skipped" : "");
         return;
     }
     // STRIX_QSA_ATTEND_BATCH=1: every group's union/attend of part 2 in one launch pair (see QsaFastBatch).

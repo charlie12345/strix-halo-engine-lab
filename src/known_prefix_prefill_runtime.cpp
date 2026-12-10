@@ -223,18 +223,24 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
     static const bool skip_final_mix=[]{const char* v=::strix::qpf2k::raw("STRIX_PREFILL_PIPE");return v&&(std::strtoul(v,nullptr,0)&4UL)!=0UL;}();
     std::size_t headless_from=steps-1U-(skip_final_mix&&!strix::qpf2k::suppressed(strix::qpf2k::Item::pipe)&&steps>=2U&&serial.execution.steps[steps-2U].op==SerialOp::final_hyper_mix&&
         serial.execution.steps[steps-2U].writes_state==PersistentState::none?1U:0U);
-    // STRIX_PREFILL_PIPE bit 64: with no step observer, a headless block stops after its last persistent-state write
-    // (the last layer's KV/recurrent update): the rest of that layer, the final mix and the head feed nothing the
-    // session keeps, and the next block starts from its own embeddings.
+    // STRIX_PREFILL_PIPE bit 64: when no step observer reads the tail, a headless block stops after its last
+    // persistent-state write (the last layer's KV/recurrent update): the rest of that layer, the final mix and the
+    // head feed nothing the session keeps, and the next block starts from its own embeddings. An observer with an
+    // after_step_observes predicate blocks the cut only when it reads one of the steps the cut would drop (the MTP
+    // tap, the last MLP injection, is one); an observer without a predicate reads every step.
     static const bool skip_tail=[]{const char* v=::strix::qpf2k::raw("STRIX_PREFILL_PIPE");return v&&(std::strtoul(v,nullptr,0)&64UL)!=0UL;}();
-    if(skip_tail&&!strix::qpf2k::suppressed(strix::qpf2k::Item::pipe)&&headless&&!hooks.after_step) {
+    const auto tail_observed=[&](std::size_t s) {return hooks.after_step&&(!hooks.after_step_observes||hooks.after_step_observes(s));};
+    if(skip_tail&&!strix::qpf2k::suppressed(strix::qpf2k::Item::pipe)&&headless) {
         std::size_t last_write=0;
         for(std::size_t i=0;i<steps;++i) if(serial.execution.steps[i].writes_state!=PersistentState::none) last_write=i;
-        if(last_write+1U<headless_from) headless_from=last_write+1U;
+        bool dropped_observed=false;
+        for(std::size_t i=last_write+1U;i<headless_from&&!dropped_observed;++i) dropped_observed=tail_observed(i);
+        if(last_write+1U<headless_from&&!dropped_observed) headless_from=last_write+1U;
     }
-    // STRIX_QSA_CACHE_ONLY: when that cut leaves an indexed-attention step last, only its persistent writes are needed.
+    // STRIX_QSA_CACHE_ONLY: when that cut leaves an indexed-attention step last, only its persistent writes are needed
+    // (its attention output is not computed, so the step itself must be unobserved).
     std::size_t cache_only_step=SIZE_MAX;
-    if(headless&&!hooks.after_step&&headless_from>=1U&&headless_from<steps&&
+    if(headless&&headless_from>=1U&&headless_from<steps&&!tail_observed(headless_from-1U)&&
         serial.execution.steps[headless_from-1U].op==SerialOp::indexed_attention&&
         plan.tile8.mode[headless_from-1U]==KnownWindowStepMode::qsa_rows&&strix::qsa_cache_only::enabled())
         cache_only_step=headless_from-1U;

@@ -4530,26 +4530,41 @@ bool qpf2k_core_fits(std::uint32_t blocks) {
     // Opt 6 (post-order tree) for the 4-column core and for the dispatched kernels (Nan 1 / 2); Opt 2 for the default Nan 3
     constexpr unsigned Waves = Cc == 4U ? 2U : kQpf2kCoreWaves, Chunk = Rows != 0U ? Rows : Cc == 4U ? 4U : 8U,
         Opt = (Cc == 4U || Nan == 1U || Nan == 2U ? 6U : 2U) | OptBits;
-    static const bool fits = [&] {
-        int device = 0, cooperative = 0, units = 0, per_unit = 0;
-        if (hipGetDevice(&device) != hipSuccess) return false;
-        if (hipDeviceGetAttribute(&cooperative, hipDeviceAttributeCooperativeLaunch, device) != hipSuccess || !cooperative) return false;
-        if (hipDeviceGetAttribute(&units, hipDeviceAttributeMultiprocessorCount, device) != hipSuccess) return false;
-        if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_unit,
+    // As qpf2k_kr_fits: the device capacity of this kernel form is cached once per process and every call's block
+    // count is admitted against it (owners may alternate models with different value-head counts). An unknown
+    // capacity declines without a line, as before; the residency line is printed once per distinct block count.
+    struct Capacity { int units = 0, per_unit = 0; std::uint64_t blocks = 0U; };
+    static const Capacity capacity = [] {
+        Capacity c;
+        int device = 0, cooperative = 0;
+        if (hipGetDevice(&device) != hipSuccess) return Capacity{};
+        if (hipDeviceGetAttribute(&cooperative, hipDeviceAttributeCooperativeLaunch, device) != hipSuccess || !cooperative) return Capacity{};
+        if (hipDeviceGetAttribute(&c.units, hipDeviceAttributeMultiprocessorCount, device) != hipSuccess) return Capacity{};
+        if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&c.per_unit,
                 reinterpret_cast<const void*>(&qpf2k_gdn::gdn_core_kernel<S, 4U, Cc, Waves, Chunk, Opt, false, Lean, Nan, F16, Compact>),
-                static_cast<int>(Waves * 32U), 0) != hipSuccess) return false;
-        if (units < 1 || per_unit < 1) return false;
-        const auto grid = ops::recur::gdn_core::core_grid(static_cast<std::uint64_t>(units) * static_cast<std::uint64_t>(per_unit),
-            blocks, qpf2k_gdn_coop_launch(), qpf2k_gdn_core_pairwise());
-        const bool ok = grid != ops::recur::gdn_core::CoreGrid::declined;
+                static_cast<int>(Waves * 32U), 0) != hipSuccess) return Capacity{};
+        if (c.units < 1 || c.per_unit < 1) return Capacity{};
+        c.blocks = static_cast<std::uint64_t>(c.units) * static_cast<std::uint64_t>(c.per_unit);
+        return c;
+    }();
+    if (capacity.blocks == 0U) return false;
+    const auto grid = ops::recur::gdn_core::core_grid(capacity.blocks, blocks, qpf2k_gdn_coop_launch(), qpf2k_gdn_core_pairwise());
+    const bool ok = grid != ops::recur::gdn_core::CoreGrid::declined;
+    static std::mutex printed_mutex;
+    static std::vector<std::uint32_t> printed;
+    bool first = false;
+    {
+        const std::lock_guard<std::mutex> lock(printed_mutex);
+        first = std::find(printed.begin(), printed.end(), blocks) == printed.end();
+        if (first) printed.push_back(blocks);
+    }
+    if (first)
         std::fprintf(stderr, "QPF2K GDN core residency (%u columns per lane group, nan %u%s%s): units %d blocks/unit %d need %u -> %s\n", Cc,
             Nan, Rows != 16U ? "" : (OptBits & 2048U) != 0U ? ", chunk 16 single stage unpadded" : ", chunk 16 single stage",
-            Compact ? ", BF16 workspace" : "", units, per_unit, blocks,
+            Compact ? ", BF16 workspace" : "", capacity.units, capacity.per_unit, blocks,
             grid == ops::recur::gdn_core::CoreGrid::pairwise ? "fused core (pairwise grid: more blocks than fit at once)"
             : ok ? "fused core" : Rows == 16U ? "not this variant" : "unfused kernels");
-        return ok;
-    }();
-    return fits;
+    return ok;
 }
 // The decay-NaN dispatch core (lean, 2 columns, Nan 1 / 2) in the workspace format of the call. The BF16 workspace
 // (STRIX_GDN_PREFILL_BF16_WORKSPACE, opt-in) is instantiated for these cores only, the default parts route; under it

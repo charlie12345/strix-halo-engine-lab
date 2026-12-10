@@ -21,9 +21,12 @@ bool qpf2k_hc_out16_vec8() {
     return on && strix::qpf2k::long_context_item_enabled("STRIX_QPF2K_HC_OUT16_VEC8");
 }
 
-template <typename Storage, bool Recompute = false, class G = HcwGeometry>
+// Vec8 is a trait of the recompute epilogue, not a launch argument: as a runtime branch it sat inside the default
+// kernel too and cost that kernel 80 bytes of scratch (gfx1151 ISA). Vec8 = false is the scalar-load kernel alone.
+template <typename Storage, bool Recompute = false, class G = HcwGeometry, bool Vec8 = false>
 __global__ __launch_bounds__(128) void qpf2k_hc_out16_kernel(HyperWideRows rows, const unsigned char* __restrict__ up,
-    const _Float16* __restrict__ low16, unsigned hidden, [[maybe_unused]] bool vec8_recompute = false) {
+    const _Float16* __restrict__ low16, unsigned hidden) {
+    static_assert(Recompute || !Vec8, "vec8 is a form of the recompute epilogue");
     using H = HcwShape<G>;
     constexpr unsigned Pitch = G::stage_pitch, Band = 16U;
     __shared__ __align__(16) _Float16 bs[2][128U * Pitch];
@@ -89,16 +92,10 @@ __global__ __launch_bounds__(128) void qpf2k_hc_out16_kernel(HyperWideRows rows,
             // ordering points: loads interleaved with them were each waited for alone (one memory latency per value).
             unsigned raw[2][2][8];
             float inverse[2][8];
-            if (vec8_recompute && Stage::aligned_for_vec8(reinterpret_cast<std::uintptr_t>(rows.recompute_input),
-                                                          rows.recompute_stride, hidden)) {
+            const bool staged = Vec8 && Stage::aligned_for_vec8(reinterpret_cast<std::uintptr_t>(rows.recompute_input),
+                                                                rows.recompute_stride, hidden);
+            if (staged) {
                 const unsigned vec_feat0 = fb * Stage::features + Stage::load_feature0(tid);
-                uint4 loaded[Stage::iters];
-#pragma unroll
-                for (unsigned q = 0; q < Stage::iters; ++q) {
-                    const unsigned r_local = Stage::load_row(tid, q);
-                    const auto* input = wide_row(rows.recompute_input, rows.recompute_stride, min(row0 + r_local, rows.count - 1U));
-                    loaded[q] = *reinterpret_cast<const uint4*>(input + s * hidden + vec_feat0);
-                }
 #pragma unroll
                 for (unsigned t = 0; t < 2U; ++t)
 #pragma unroll
@@ -108,10 +105,14 @@ __global__ __launch_bounds__(128) void qpf2k_hc_out16_kernel(HyperWideRows rows,
                 __syncthreads();
                 auto* stage_u16 = reinterpret_cast<std::uint16_t*>(bs[0]);
                 const unsigned stage_feat0 = Stage::load_feature0(tid);
+                // Each vector goes from its global load to its LDS slot. Holding the four of them in an array across
+                // the barrier put them in scratch (80 bytes, gfx1151 ISA); the loads are still independent.
 #pragma unroll
                 for (unsigned q = 0; q < Stage::iters; ++q) {
                     const unsigned r_local = Stage::load_row(tid, q);
-                    *reinterpret_cast<uint4*>(stage_u16 + r_local * Stage::pitch + stage_feat0) = loaded[q];
+                    const auto* input = wide_row(rows.recompute_input, rows.recompute_stride, min(row0 + r_local, rows.count - 1U));
+                    *reinterpret_cast<uint4*>(stage_u16 + r_local * Stage::pitch + stage_feat0) =
+                        *reinterpret_cast<const uint4*>(input + s * hidden + vec_feat0);
                 }
                 __syncthreads();
 #pragma unroll

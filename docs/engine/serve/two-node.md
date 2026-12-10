@@ -19,7 +19,7 @@ the remainder. It keeps the requested context and slots fixed.
 | `auto` | Run an independent replica on every node that can hold the whole model. In a mixed pair, the fitting node runs its replica and the other node is idle. If neither fits, consider the engine's split route and require its assigned owners to fit on both nodes. An engine without a split route reports that the whole model fits on neither node. |
 | `replica` | Require an available whole-model worker and a fitting footprint. Each admitted worker serves requests independently. |
 | `split` | Require the engine's bound tensor, expert or stage partition to fit on both nodes. |
-| `disaggregate` | Request separate prefill and decode ownership with state handoff. The current Qwen and DeepSeek bindings refuse this value with `disaggregate executor unavailable` until the same handoff is available in both generation and HTTP. See [prefill handoff](#prefill-handoff). |
+| `disaggregate` | Prefill an admitted prompt on both nodes and hand the state to rank 0, which serves HTTP and decodes alone. Requires the whole model to fit on both nodes. Qwen binds it for HTTP serving; DeepSeek refuses it with `disaggregate executor unavailable`. See [prefill handoff](#prefill-handoff). |
 
 Pass the same `--pair-mode` value on both ranks. The ranks compare the request,
 the selected execution (pack, tier, numerical profile, bit-changing prefill
@@ -229,15 +229,117 @@ request again. Run the same build on the router and both workers.
 
 ## Prefill handoff
 
-`disaggregate` is reserved for prefill on one owner with decode on another.
-The two Qwen ranks can already split one CLI prompt across both nodes and hand
-the occupied state to rank 0
-([pair prefill](../prefill/pair-prefill.md)). HTTP serving does not run that
-route yet. A replica would have to accept a prefill job from its peer while it
-serves its own requests. The destination would reserve a slot and commit KV,
-index, recurrent, PLE and MTP state and the first decode input. Until then,
-the selector refuses `disaggregate` and the router serves each prompt on its
-replica.
+`--pair-mode=disaggregate` runs the [pair prefill](../prefill/pair-prefill.md)
+behind an HTTP listener. Both ranks load the whole model. Rank 0 owns the
+listener, the local prompts and every decode step. For a prompt the pair rule
+admits, both ranks prefill it over a whole-layer cut. Rank 0 runs the layers
+before the cut and rank 1 runs the remaining layers and the head. Rank 1 then
+hands its layer state and the terminal logits to rank 0. Rank 0 runs any
+serial prompt rows and the decode on the whole model. The CLI handoff and the
+HTTP route use the same shared transfer, `qwen_pp::handoff_overlap`.
+
+On each host, set `RANK` to that host's rank and start the same command:
+
+```sh
+strix-hip-decode-token ./qwen4.gguf --rank "$RANK" --transport usb4auto \
+    --profile exact --pair-mode=disaggregate --http-serve --http-batch 0 --no-mtp \
+    --context 65536 \
+    --known-prefix-window --known-prefix-full-rows --known-prefix-prefill-rows 2048
+```
+
+Send requests to the rank 0 listener. Rank 1 serves no HTTP. It waits for jobs
+and exits when rank 0 shuts down.
+
+### Admission
+
+The pair-mode decision binds the executor only for HTTP serving within this
+envelope:
+
+- one request at a time (`--http-batch 0`) with greedy decoding;
+- target-only decoding (`--no-mtp`; the drafter default is off for this route,
+  and an explicit MTP option is refused);
+- a tiled prefill plan with terminal logits;
+- the eager target route with native rotary;
+- fresh text prompts: no sessions, state import, prompt lookup, vision or
+  explicit prefix cache.
+
+The automatic prefix cache declines with `cache-conflicting-owner`. The ledger
+charges each rank for the whole model, the serial state reservation and the
+seam staging of the pair prefill. The MTP serving bridge is not charged.
+Both ranks must fit, and the decision never lowers the context or slot count.
+A launch outside the envelope is refused on both ranks. The reason is appended
+to `disaggregate executor unavailable`, for example
+`disaggregate executor unavailable: HTTP disaggregate decodes target-only;
+pass --no-mtp`. A CLI launch is refused with the name of the
+[pair prefill launch](#qwen4-replicas-and-paired-prefill)
+(`STRIX_QWEN_PF_PIPE=1 STRIX_QWEN_PF_PIPE_DECODE=1`). That launch remains the
+single-prompt CLI route. `--print-effective-config` with `--deploy FILE`
+reports the decision as described in [receipts](#receipts-and-inspection).
+
+### Routes, framing and failures
+
+Rank 0 routes each request through the shared contract in
+`strix/pair/disaggregate_serve.hpp`:
+
+| Request | Route |
+| --- | --- |
+| The pair rule admits the prompt | `paired`: both ranks prefill, then rank 1 hands its state to rank 0. |
+| The pair rule keeps the prompt on one node | `local`, with the reason the rule gives (for example `single-short`). |
+| A prefix-cache hit | `local` (`prefix-cache-hit`). The Qwen route has no prefix-cache owner yet. |
+| The pair link has failed or the pair is closed | `local` (`pair-link-lost` or `pair-closed`). |
+
+The pair rule is the `choose_prompt_route` rule of the CLI route, applied to
+the served tile size. Without a measured cost bucket, it pairs a prompt only
+from a 28,672-row tiled prefix. A local request never writes to the link, so
+local work never blocks rank 1. Rank 0 logs one line per request:
+`qwen-disaggregate request route=... reason=... rows=... paired-rows=...`.
+
+Each paired job starts with a 64-byte frame carrying a sequence number and a
+prompt hash, followed by the prompt. Rank 1 refuses a skipped sequence, a hash
+mismatch, a job outside the context or an unknown frame. Rank 1 acknowledges
+each job after the handoff completes, so the next request starts on a quiet
+link. Rank 0 sends an idle frame every 15 seconds while the link is idle, so
+the transport timeout stays bounded.
+
+Between the job frame and the acknowledgement, a rank that fails aborts the
+link before it rethrows. Its peer stops with that cause instead of waiting.
+The failed request returns an error. Rank 1 exits with the failure. Rank 0
+keeps serving and routes every later prompt locally. On shutdown, rank 0 sends
+a shutdown frame and rank 1 exits with status 0. If rank 0 exits without
+sending it, the next receive on rank 1 fails and rank 1 exits with the cause.
+Before the first job, both ranks compare a hello that carries the layer cut,
+the state layout, the prefill execution and kernel identities, the vocabulary
+and the native-tile-tail setting.
+
+The executor reuses the link on which both ranks agreed the decision. It does
+not open a second connection. This link moves seam pieces through host
+staging. `STRIX_QWEN_PF_PIPE_CUT` pins the whole-layer cut, as it does for the
+CLI pair prefill. `GET /v1/capabilities` reports the deployment as
+`strix-pair-disaggregate/v1`: the pair-mode decision, the cut, the counts of
+paired, local and failed requests, and the link state.
+
+### Exactness and qualification
+
+A paired prompt runs the same tiled cursor, native seam bytes and native state
+bytes as the local route. Its tokens are intended to match the local route of
+the same binary in the same tier. The reference is the local path of this route
+(greedy, target-only), not the MTP serving route. Host checks
+(`strix-pair-disaggregate-serve-tests`, `strix-qwen-pair-mode-disaggregate-tests`)
+cover admission, inspection, routes, framing, keepalive, shutdown and abort
+symmetry. Two-node device qualification is pending: the token, logit and state
+digests of paired requests against local ones, and the device seam route. No
+timing is claimed.
+
+### Other families
+
+DeepSeek V4.1 does not bind the handoff executor and refuses `disaggregate`.
+Inkling 2 Mini has a two-rank prefill binary (`strix-inkling2-mini-pair`) for
+one CLI prompt. In that binary, stage 0 relays its state to stage 1, and stage 1
+decodes. The Inkling HTTP worker is a single-node service with no pair link.
+Its model description declares no `prefill_decode` form, so
+`strix-serve --pair-mode=disaggregate` refuses it by name. An Inkling HTTP
+binding can reuse the shared contract with its `prefill_relay` route as the
+paired prefill. In that binding, the head rank must own decode and the listener.
 
 ## Pair options by executable
 
@@ -246,7 +348,7 @@ executable's `--help` for the values it accepts.
 
 | Option | Where and what it controls |
 | --- | --- |
-| `--pair-mode auto\|replica\|split\|disaggregate` | Startup selection on the native HIP route, through one resolver in `strix run\|serve` and `strix-serve`. Qwen and DeepSeek V4.1 read the option and decide on the engine's own memory ledger; Qwen's server config also accepts `pair_mode`. Every other family is resolved from its `[multi_device]` declaration: `replica` (and `auto`) starts the plain whole-model worker and writes a `pair-mode` receipt, for use behind [strix-router](../../router.md); a family that declares no such form is refused by name; `split` and `disaggregate` go to the planner's admission. |
+| `--pair-mode auto\|replica\|split\|disaggregate` | Startup selection on the native HIP route, through one resolver in `strix run\|serve` and `strix-serve`. Qwen and DeepSeek V4.1 read the option and decide on the engine's own memory ledger; Qwen's server config also accepts `pair_mode`, and Qwen HTTP binds `disaggregate` ([prefill handoff](#prefill-handoff)). Every other family is resolved from its `[multi_device]` declaration: `replica` (and `auto`) starts the plain whole-model worker and writes a `pair-mode` receipt, for use behind [strix-router](../../router.md); a family that declares no such form is refused by name; `split` and `disaggregate` go to the planner's admission. |
 | `--pair-form auto\|single\|replica\|layer-pair-serve\|tp2-resident` | Qwen resident layout and session ownership. See [resident pair forms](../prefill/pair-prefill.md#resident-pair-forms-after-the-prefill) for restrictions. |
 | `--pair-cut L` | Qwen3.8 dense and Hy4 HTTP layer seam. Rank 0 owns layers through `L-1` and rank 1 starts at `L`. |
 | `--pair-placement layers\|tensor` | Hy4 rank decode placement. Sets layer ownership or tensor sharding. |
@@ -285,7 +387,8 @@ probe replaces its manifest entry. An inspection without two valid device
 observations reports `pending`; live startup obtains the peer's measurement.
 
 Compare `requested`, `preferred`, `effective` and `reason`, then verify
-`context`, `slots` and each node's `role`. Under `nodes[].whole` or
+`context`, `slots` and each node's `role` (`replica`, `split`, `idle`, or for
+`disaggregate` `handoff-decode` on rank 0 and `handoff-prefill` on rank 1). Under `nodes[].whole` or
 `nodes[].split`, confirm `free_bytes` covers `required_bytes + margin_bytes`
 where `fits` is true. The same object lists weights, KV, workspace, staging
 and free bytes left after admission. The split executor's `connected` and

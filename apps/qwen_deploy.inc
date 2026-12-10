@@ -5,6 +5,9 @@ struct QwenDeployment {
     std::string effective_json;
     std::unique_ptr<strix::dist::Transport> pair_link;
     std::string execution_identity;  // published on the HTTP status for replica admission
+    // --pair-mode=disaggregate: the control link both ranks agreed the decision on, kept for the handoff executor
+    // (no second connection between the agreement and the first job).
+    std::unique_ptr<strix::dist::Transport> handoff_link;
     static unsigned rank() {
         const char* r = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_RANK");
         return r && std::string_view(r) == "1" ? 1U : 0U;
@@ -17,7 +20,7 @@ struct QwenDeployment {
     static WholeOwners whole_owners(const strix::decode_cli::EffectiveConfig& effective,
         const strix::ModelContract& model, const strix::ModelManifest& manifest,
         const strix::decode_cli::PrefillMemory& memory, const auto& compile_owners, bool pipeline,
-        bool invalid_single = false) {
+        bool invalid_single = false, bool http_handoff = false) {
         namespace dp = strix::deploy;
         namespace dc = strix::decode_cli;
         const auto& o = effective.options;
@@ -29,7 +32,8 @@ struct QwenDeployment {
         if (o.rotary.mode() != strix::RotaryMode::native || o.residency != strix::HipModelResidencyMode::registered_file_mapping ||
             o.execution.mode != strix::DecodeExecutionMode::eager)
             refusal = "Qwen deployment: rotary/copy/graph owner envelope not bound; use native registered eager route";
-        if (pipeline && o.http_serve) refusal = "Qwen pipeline is a CLI prefill/handoff route; HTTP pipeline is unavailable";
+        if (pipeline && o.http_serve && !http_handoff)
+            refusal = "Qwen pipeline is a CLI prefill/handoff route; HTTP pipeline is unavailable";
         if (refusal.empty() && !o.known_prefix_prefill_rows)
             refusal = "Qwen deployment requires tiled prefill; route declined: " + effective.reason;
         if (refusal.empty()) try {
@@ -60,7 +64,8 @@ struct QwenDeployment {
                 }
             // external_host/device describe aliases of owners already in this
             // registry; do not charge their aggregate again.
-            if (o.http_serve) {
+            // The HTTP handoff executor serves the serial target session (no MTP bridge, one slot).
+            if (o.http_serve && !http_handoff) {
                 dc::validate_http_serving_memory(o,memory);
                 const auto serving = memory.serving ? memory.serving(o) : dc::HttpServingMemory{};
                 f.extra.emplace_back("http_bridge_shared", std::max(serving.shared_host, serving.shared_device));
@@ -77,7 +82,8 @@ struct QwenDeployment {
                 f.staging = dp::checked_add(f.staging, dc::qwen_http_batch_staging_reserve(o, model,
                     strix::build_serial_session_state_layout(model, state_request)));
             }
-            const auto cache = o.http_serve && o.prefix_cache ? std::max<std::uint64_t>(o.prefix_cache_host_bytes, 4ULL<<30) : o.prefix_cache_host_bytes;
+            const auto cache = o.http_serve && o.prefix_cache && !http_handoff ?
+                std::max<std::uint64_t>(o.prefix_cache_host_bytes, 4ULL<<30) : o.prefix_cache_host_bytes;
             f.extra.emplace_back("prefix_cache_upper_bound", cache);
             // Bound capture/replacement staging by complete existing state
             // reservations; this includes both checkpoint images and controls.
@@ -96,7 +102,7 @@ struct QwenDeployment {
         const strix::ModelContract& model, const strix::ModelManifest& manifest,
         const strix::decode_cli::PrefillMemory& memory, const auto& compile_owners,
         std::string_view execution, const std::optional<strix::pair::PlanGeometry>& planned = std::nullopt,
-        const strix::deploy::Plan* refused_plan = nullptr) {
+        const strix::deploy::Plan* refused_plan = nullptr, std::unique_ptr<strix::dist::Transport>* handoff_link = nullptr) {
         namespace dp = strix::deploy;
         namespace pair = strix::pair;
         // A refused deployment plan refuses every mode (cx-pairrev3 HIGH 2). Inspection reports it; a live rank opens
@@ -118,15 +124,22 @@ struct QwenDeployment {
         const auto slots = planned ? planned->slots : (o.http_serve ? std::max(o.http_batch_cap, 1U) : 1U);
         const auto spec = o.deployment_spec ? *o.deployment_spec : dp::Spec{};
         const auto local = dp::probe_device();
+        // disaggregate: each rank holds the whole model for its own prefill stage and decode, and charges the seam
+        // staging of the pair prefill instead of the MTP serving bridge (the handoff executor serves the serial target).
+        const bool handoff = o.pair_mode == pair::StartupMode::disaggregate;
         const auto [f, slot_retained, slot_peak, slot_state, refusal] =
-            whole_owners(effective, model, manifest, memory, compile_owners, false);
+            whole_owners(effective, model, manifest, memory, compile_owners, handoff, false, handoff);
         const strix::qwen::deployment::Provider provider(f, context, slots, "replica",
             std::string(strix::profile::name(o.product_profile.profile)), refusal, slot_retained, slot_peak, slot_state);
         pair::ModeInventory inventory{
             [&](unsigned node) { return provider.footprint(spec, {"replica", {"native", "native"}, context, slots, 2}, node); },
             {}, true, {}, false};
+        const auto handoff_refusal = handoff ? strix::decode_cli::disaggregate_executor_refusal(o) : std::string{};
+        inventory.disaggregate_bound = handoff && handoff_refusal.empty();
         const auto decide = [&](const auto& devices) {
-            return pair::resolve_mode(*o.pair_mode, devices, context, slots, pair::mode_margin(spec), inventory);
+            auto decision = pair::resolve_mode(*o.pair_mode, devices, context, slots, pair::mode_margin(spec), inventory);
+            pair::name_unbound_handoff(decision, handoff_refusal);
+            return decision;
         };
         const auto* topology = strix::device::resolved_process_topology();
         if (topology && topology->size() != 2U && strix::device::topology_declared())
@@ -142,6 +155,7 @@ struct QwenDeployment {
             inventory.whole = pair::exchange_mode_owners(local_rank, inventory.whole, exchange);
             auto decision = decide(devices);
             pair::agree_mode(decision, execution, exchange);
+            if (decision.effective == pair::StartupMode::disaggregate && handoff_link) *handoff_link = std::move(link);
             return decision;
         } catch (const std::exception& e) {
             try { link->abort_pair({local_rank, pair::FailureReason::protocol}, e.what()); } catch (...) {}
@@ -175,7 +189,8 @@ struct QwenDeployment {
         if (!spec.nodes) spec.nodes = spec.devices.empty() ? (topology == "single" ? 1 : 2) : static_cast<std::uint32_t>(spec.devices.size());
         auto [f, slot_retained, slot_peak, slot_state, refusal] =
             whole_owners(effective, model, manifest, memory, compile_owners, pipeline,
-                         topology == "single" && (spec.nodes != 1 || spec.devices.size() > 1));
+                         topology == "single" && (spec.nodes != 1 || spec.devices.size() > 1),
+                         dc::disaggregate_http_requested(o));
         const auto local = dp::probe_device();
         std::uint32_t max_slots = 1;
         if (dc::ordinary_http_batch_slots(o) && slot_retained) {

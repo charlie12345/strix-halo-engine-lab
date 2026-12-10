@@ -127,9 +127,12 @@ Options parse_options(
         // Shared default resolution; this engine declares an exact, faster path that needs a drafter bundle.
         constexpr strix::session::SpeculationCapability capability{"qwen",true,true,true,true};
         strix::session::SpeculationRequest speculation;
-        const bool pair_owns_route = pair_form && deploy::resident::split_state(*pair_form);
+        // The serial pair HTTP executors (resident layer pair, HTTP --pair-mode=disaggregate) decode target-only.
+        const bool pair_owns_route = (pair_form && deploy::resident::split_state(*pair_form)) ||
+            (http_serve && pair_mode == pair::StartupMode::disaggregate);
         if (pair_owns_route && (explicit_mtp || !bundle.empty()))
-            throw std::invalid_argument("resident pair currently requires target-only generation");
+            throw std::invalid_argument(std::string(pair_form ? "resident pair" : "--pair-mode=disaggregate") +
+                                        " currently requires target-only generation");
         speculation.cli_opt_out=no_mtp || pair_owns_route;
         speculation.environment=parse_options_speculation_environment();
         speculation.baseline=baseline;
@@ -1791,7 +1794,7 @@ Options parse_options(
     // Baseline keeps the same semantic validators as historical argv resolution.
     validate_model_copy_cli(options);
     if (!options.print_model_graph && !options.print_plan && options.tokens.empty() && options.serving_prefix_files.empty() &&
-        !(options.http_serve && resident_pair_requested(options)) &&
+        !(options.http_serve && serial_pair_http(options)) &&
         options.reference_path.empty()) {
         throw std::invalid_argument(
             "at least one token id or --reference is required");

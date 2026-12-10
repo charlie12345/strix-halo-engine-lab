@@ -8,6 +8,7 @@
 #include "inkling2_mini_drafters.hpp"
 #include "strix/spec/lane/lane_speculation.hpp"
 #include "inkling2_mini_resident_cohort.hpp"
+#include "inkling2_mini_multipliers.hpp"
 #include "inkling2_mini_serve_lanes.hpp"
 #include "inkling2_mini_serve_options.hpp"
 #include "inkling2_mini_weight_device.hpp"
@@ -403,6 +404,14 @@ inline MiniServeCohort make_mini_device_cohort(
                         block_arm.wins_ties, opt.tier, slot_cap, mixed_dspark, mixed_dflash, served_block && resident_draft,
                         lane_policy.round_proposer && model_round, opt.weight_options.tier.env, adaptive_draft);
                 });
+            // The shared engine multipliers (inkling2_mini_multipliers.hpp), all opt-in: the paged KV switch is
+            // refused by name (no paged reader on this decoder), a rot-lut pack is verified and its stage classes
+            // declined, and the draft multipliers decorate the lone lane's chain arms.
+            static_cast<void>(mini_require_paged_kv(opt.tier));
+            static_cast<void>(mini_bind_rot_lut_pack(opt.checkpoint, opt.tier, std::cerr));
+            if (binding)
+                binding->bind_draft_multipliers(mini_multiplier_request(opt.tier, "serve-lane", binding->block_rows(),
+                    opt.context, decoder->max_verify_rows()), std::cerr);
             if (spec_blocked && opt.speculation) windows_declined = "split round uses one row per lane";
             cohort_window_program = lane_policy.round_proposer && (mixed_dflash || mixed_dspark) &&
                 decoder->bind_cohort_window_program();

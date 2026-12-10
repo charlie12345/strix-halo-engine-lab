@@ -1,0 +1,70 @@
+#pragma once
+// ERNIE binding of the shared rot-lut family contract (strix/weight/rot_lut_family.hpp): the tensor naming map and the
+// stage forms of this engine. Everything else (the switch, the pack admission, the tier gate, the checks of every
+// entry, the declines) is the shared binding. Host-only.
+//
+// Naming map: the checkpoint schema (strix/ernie/inventory.hpp) classifies every tensor by module, so the map is
+//   head    Module::lm_head, the vocabulary matrix only (its multimax parameters are not matrices)
+//   dense   Module::dense_mlp and Module::shared_expert
+//   moe     Module::routed_expert (one tensor per expert and projection in this checkpoint)
+// Stage forms: none yet. The ERNIE forward evaluates these stages from its checkpoint-order images; a bound pack is
+// verified and every stage class is recorded as a decline until a stage binds the shared launcher
+// (strix/hip_rot_lut_family.hpp) with its device receipt and gate.
+#include "strix/ernie/inventory.hpp"
+#include "strix/weight/rot_lut_family.hpp"
+
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <ostream>
+#include <string>
+#include <string_view>
+
+namespace strix::ernie {
+
+namespace rot_lut_family = ::strix::weight::rot_lut::family;
+
+inline constexpr std::string_view kRotLutFamily = "ernie";
+inline constexpr unsigned kRotLutStageForms = 0U;
+
+[[nodiscard]] inline std::optional<rot_lut_family::Stage> rot_lut_stage(const Inventory& schema, std::string_view tensor) {
+    using rot_lut_family::Stage;
+    const auto found = schema.tensors.find(tensor);
+    if (found == schema.tensors.end()) return std::nullopt;
+    const auto& entry = found->second;
+    // Matrices only: the scale planes of a matrix share its module and are not evaluated on their own.
+    if (entry.drafter || entry.shape.size() != 2U || entry.shape[1] == 0U) return std::nullopt;
+    const bool codes = entry.wire_dtype == "BF16" || entry.wire_dtype == "F8_E4M3" || entry.wire_dtype == "I8";
+    if (!codes) return std::nullopt;
+    switch (entry.module) {
+        case Module::lm_head: return Stage::head;
+        case Module::dense_mlp:
+        case Module::shared_expert: return Stage::dense;
+        case Module::routed_expert: return Stage::moe;
+        default: return std::nullopt;
+    }
+}
+
+[[nodiscard]] inline rot_lut_family::Request rot_lut_request(profile::Name tier, std::string pack) {
+    rot_lut_family::Request request;
+    request.family = kRotLutFamily;
+    request.pack = std::move(pack);
+    request.tier = tier;
+    request.stage_forms = kRotLutStageForms;
+    request.classify = [schema = std::make_shared<const Inventory>(checkpoint_schema_inventory())](std::string_view tensor) {
+        return rot_lut_stage(*schema, tensor);
+    };
+    return request;
+}
+
+// The launch-time binding for the checkpoint directory this engine loads. Off (nothing read) unless STRIX_ROT_LUT_PACK
+// is set.
+[[nodiscard]] inline rot_lut_family::Binding bind_rot_lut_pack(const std::filesystem::path& checkpoint, profile::Name tier,
+    std::ostream& log, const std::string& pack = rot_lut_family::pack_from_environment()) {
+    if (pack.empty()) return {};
+    auto binding = rot_lut_family::bind_pack(rot_lut_request(tier, pack), checkpoint.string(), log);
+    log << binding.receipt(kRotLutFamily) << '\n';
+    return binding;
+}
+
+}  // namespace strix::ernie

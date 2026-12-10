@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2033. Undocumented: 947. Unreferenced candidates: 201.
+Switches: 2035. Undocumented: 947. Unreferenced candidates: 201.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -251,6 +251,7 @@ Removal candidates, not proven dead.
 | `STRIX_BITCALC_CASES` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_BITCALC_FORCE_TOKENS` | text | site | unclassified | `docs/getting-started/engine-reference.md` |
 | `STRIX_BITCALC_LOGITS_OUT` | text | site | unclassified | `docs/getting-started/engine-reference.md` |
+| `STRIX_BLOCK_DRAFT_BURST` | flag | off | fast | `docs/engine/family-multipliers.md` |
 | `STRIX_CALIB_EXPERT_MOMENTS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_CALIB_MOMENTS` | text | site | unclassified | `docs/engine/lowbit-calibration.md` |
 | `STRIX_COHORT_AB` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
@@ -1556,10 +1557,10 @@ Removal candidates, not proven dead.
 | `STRIX_MTP_WINDOW_COST` | text | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_PAGED_ATTN_METADATA` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_PAGED_KV_FUSED_STORE` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_PAGED_KV_MODE` | choice | site | exact | `docs/engine/paged-kv-binding.md` |
+| `STRIX_PAGED_KV_MODE` | choice | site | exact | `docs/engine/family-multipliers.md` |
 | `STRIX_PAGED_KV_RECENT_PAGES` | number | site | fast | `docs/engine/paged-kv-binding.md` |
 | `STRIX_PAGED_KV_SINK_PAGES` | number | site | fast | `docs/engine/paged-kv-binding.md` |
-| `STRIX_PAGED_TRIGRAM_LOOKUP` | flag | off | fast | `docs/engine/paged-kv-binding.md` |
+| `STRIX_PAGED_TRIGRAM_LOOKUP` | flag | off | fast | `docs/engine/family-multipliers.md` |
 | `STRIX_PAIR_DECODE_RELAY` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_PAIR_FAILURE_NOTICE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_PAIR_LANE_OVERLAP` | flag | on | unclassified | `docs/models/ernie-5.5-flash-preview/device-pair.md` |
@@ -2014,6 +2015,7 @@ Removal candidates, not proven dead.
 | `STRIX_RESIDENT_VERIFY_HEAD_ROWS` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_RESIDUAL_BANK_BATCH` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_RESIDUAL_CONTROLLER_FUSED` | flag | on | unclassified | `docs/models/inkling2-mini/README.md` |
+| `STRIX_ROT_LUT_PACK` | text | site | fast | `docs/engine/family-multipliers.md` |
 | `STRIX_ROUTER_CHUNK256` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_ROUTER_LOADERS16` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_ROUTER_ONE_ROW_WIDE` | flag | on | unclassified | **UNDOCUMENTED** |

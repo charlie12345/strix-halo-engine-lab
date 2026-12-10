@@ -13,6 +13,7 @@
 #include "inkling2/inkling2_mini_program_cuda.hpp"
 #endif
 #include "inkling2/inkling2_mini_drafters.hpp"
+#include "inkling2/inkling2_mini_multipliers.hpp"
 #include "inkling2/inkling2_mini_verify_cost.hpp"
 #include "inkling2/inkling2_mini_draft_model.hpp"
 #include "spec/verify/resident_block_pass.hpp"
@@ -242,6 +243,7 @@ public:
                       << dflash_->config().layers << " window " << dflash_->config().window << " selector top-k "
                       << dflash_->config().selector_top_k << '\n';
         }
+        bind_multipliers(load);
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
         // The speculator's one-row steps on the CUDA step program (the program route's forms and fusion) over this
         // decoder's own state: same KV / histories / DSpark taps, so drafting passes on the resident verify windows
@@ -317,6 +319,7 @@ public:
         if (decoder_.window_programs())
             std::cerr << "inkling2 verify window programs captured " << decoder_.window_program_captures() << '\n';
         resident_owner_.report(adaptive_draft_.enabled() ? "adaptive" : can_resident_dflash() ? "dflash" : "dspark");
+        if (multipliers_) std::cerr << multipliers_->stats_line() << '\n';
         dump_taps();
     }
     DeviceCliDecoder(const DeviceCliDecoder&) = delete;
@@ -326,7 +329,8 @@ public:
         // Provenance: the prompt is registered as a window before its rows are captured, every captured row counts
         // against it, and the window closes with the prefill (the packer refuses windows shared with held-out sets).
         if (calibration_) decoder_.set_calibration_window(calibration_->add_window(ids));
-        if (!taps_path_.empty()) prompt_ids_.assign(ids.begin(), ids.end());
+        if (!taps_path_.empty() || (multipliers_ && multipliers_->wants_prompt()))
+            prompt_ids_.assign(ids.begin(), ids.end());
         const auto next = decoder_.prefill(ids, logits);
         if (calibration_) {
             decoder_.set_calibration_window(std::nullopt);
@@ -382,6 +386,9 @@ public:
 
     exec::ResidentDraftVerifyOutput resident_speculation_step(std::uint32_t anchor, std::uint32_t first,
         std::uint32_t room, std::uint32_t eos, TokenSampler* sampler) override {
+        // The resident device round drafts and verifies without the chain arms: the draft multipliers do not run here.
+        if (multipliers_)
+            multipliers_->decline_route("resident-block", "the resident device round drafts without the chain arms", std::cerr);
         return resident_owner_.step_with_drafters(decoder_, can_resident_dflash() ? dflash_.get() : nullptr,
             drafter_ ? &*drafter_ : nullptr, adaptive_draft_, anchor, first, room,
             std::span(&eos, 1U), sampler, served_block_verify_);
@@ -425,21 +432,51 @@ public:
     std::vector<ChainArm> chain_arms(std::uint32_t anchor, std::uint32_t position) override {
         if (drafter_) drafter_->start(anchor, position);
         if (dflash_) dflash_->start(anchor, position);
-        return mini_draft_arms(drafter_ ? &*drafter_ : nullptr, dflash_.get(), block_wins_ties_,
-                              kMiniBuildBackend == "hip");
+        auto arms = mini_draft_arms(drafter_ ? &*drafter_ : nullptr, dflash_.get(), block_wins_ties_,
+                                    kMiniBuildBackend == "hip");
+        if (multipliers_) {
+            multipliers_->begin(anchor, position, prompt_ids_);
+            multipliers_->apply(arms, dflash_.get());
+        }
+        return arms;
     }
 
     spec::ChainDrafter* chain_drafter(std::uint32_t anchor, std::uint32_t position) override {
+        spec::ChainDrafter* chain = nullptr;
         if (dflash_) {
             dflash_->start(anchor, position);
-            return dflash_.get();
+            chain = dflash_.get();
+        } else if (drafter_) {
+            drafter_->start(anchor, position);
+            chain = &*drafter_;
         }
-        if (!drafter_) return nullptr;
-        drafter_->start(anchor, position);
-        return &*drafter_;
+        if (chain == nullptr || !multipliers_) return chain;
+        multipliers_->begin(anchor, position, prompt_ids_);
+        return multipliers_->wrap(chain, chain == dflash_.get());
     }
 
 private:
+    // The shared engine multipliers of this load (inkling2_mini_multipliers.hpp), all opt-in: unset, nothing is built
+    // and every route is the incumbent. STRIX_PAGED_KV_MODE is refused by name (no paged reader on this decoder);
+    // STRIX_BLOCK_DRAFT_BURST / STRIX_PAGED_TRIGRAM_LOOKUP decorate the chain arms of the auto route;
+    // STRIX_ROT_LUT_PACK is verified against the checkpoint and its stage classes declined (no stage form yet).
+    void bind_multipliers(const serve::SerialGenerationLoad& load) {
+        static_cast<void>(mini_require_paged_kv(tier_));
+        static_cast<void>(mini_bind_rot_lut_pack(load.checkpoint, tier_, std::cerr));
+        auto& owner = multipliers_.emplace(mini_multiplier_request(tier_, "cli", dflash_ ? dflash_->config().block : 0U,
+            load.positions, decoder_.max_verify_rows()), std::cerr);
+        if (!owner.active()) {
+            multipliers_.reset();
+            return;
+        }
+        std::cerr << owner.describe() << '\n';
+        // The SCL controller asks for one draft per row through chain_drafter: it reschedules the forward.
+        if (load.scl) {
+            owner.decline_route("scl", "the SCL controller reschedules the forward", std::cerr);
+            multipliers_.reset();
+        }
+    }
+
     // File: "INKTAPS1", u32 positions, u32 row width (taps x hidden), u32 prompt ids, u32 0, the prompt ids (u32), then
     // the BF16 tap rows [position][tap][hidden] of every committed position (the generated ids are the CLI's output).
     void dump_taps() noexcept {
@@ -475,6 +512,7 @@ private:
     spec::EngineVerifyTarget<MiniResidentDecoder> target_{decoder_};
     std::optional<MiniResidentDSpark> drafter_;
     std::unique_ptr<MiniResidentDFlash> dflash_;
+    std::optional<spec::multipliers::DraftMultipliers> multipliers_;  // unset: both draft multipliers off
     spec::ResidentBlockOwner resident_owner_;
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
     std::optional<MiniCudaProgramDecoder> plain_;  // after decoder_: destroyed first (it holds the decoder)

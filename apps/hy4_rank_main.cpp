@@ -17,6 +17,7 @@
 #include "strix/profile/split_phase_cost.hpp"
 #include "strix/session/kv_form_matrix.hpp"
 #include "hy4/hip/hy4_hip_rows.hpp"
+#include "hy4/hy4_rot_lut.hpp"
 #include "hy4/hy4_speculation.hpp"
 #include "device/hip_cost_identity.hpp"
 #include "strix/gguf_reader.hpp"
@@ -917,6 +918,9 @@ int run(int argc, char** argv) {
                             promotion_execution, tp_rank >= 0};
     const auto resolved = hp::resolve(regime, inputs);
     const auto& profile = resolved->resolution;
+    // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against the GGUF and its stage classes
+    // are declined by name, since no stage of this forward binds a rot-lut form yet (hy4/hy4_rot_lut.hpp).
+    if (!print_config) static_cast<void>(strix::hy4::bind_rot_lut_pack(o.parts, profile.profile, std::cerr));
     const auto load_profile = strix::hy4::forward_profile(profile);
     o.prompt_q8_f16 = load_profile.prompt_q8_f16;
     o.prefill_expert_a8 = resolved->prefill_expert_a8;

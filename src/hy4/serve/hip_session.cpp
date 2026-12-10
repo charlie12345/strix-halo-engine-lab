@@ -4,6 +4,7 @@
 #include "hy4/hip/cohort_backend.hpp"
 #include "hy4/hip/hy4_hip_forward.hpp"
 #include "hy4/hip/hy4_hip_rows.hpp"
+#include "hy4/hy4_rot_lut.hpp"
 #include "hy4/hy4_speculation.hpp"
 #include "strix/profiles/hy4.hpp"
 #include "strix/serve/co_forward_policy.hpp"
@@ -522,6 +523,9 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     native.context = static_cast<std::uint32_t>(context);
     native.verify_rows = rows::kMaxVerifyRows;
     for (const auto& part : weight_pack::gguf_parts(options.gguf)) native.parts.emplace_back(part);
+    // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against the GGUF and its stage classes
+    // are declined by name, since no stage of this forward binds a rot-lut form yet (hy4/hy4_rot_lut.hpp).
+    static_cast<void>(::strix::hy4::bind_rot_lut_pack(native.parts, resolved->resolution.profile, std::cerr));
     const auto load_profile = forward_profile(resolved->resolution);
     native.prompt_rows = options.prompt_rows.value_or(load_profile.prompt_rows.value_or(native.prompt_rows));
     native.head_q8 = options.head_q8.value_or(load_profile.head_q8.value_or(native.head_q8));

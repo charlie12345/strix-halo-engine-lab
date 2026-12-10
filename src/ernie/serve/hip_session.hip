@@ -2,6 +2,7 @@
 #include "ernie/hip/dspark/ernie_dspark_binding.hpp"
 #include "ernie/serve/session_service.hpp"
 #include "strix/ernie/pair_speculation.hpp"
+#include "strix/ernie/rot_lut.hpp"
 #include "strix/ernie/serve_slots.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/pair/lane_overlap.hpp"
@@ -13,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -300,6 +302,9 @@ private:
 }  // namespace
 
 SessionAssets load_hip_service(const Options& options, const TokenSamplerOptions&) {
+    // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against this rank's checkpoint and its
+    // stage classes are declined by name, since no stage of this forward binds a rot-lut form yet (strix/ernie/rot_lut.hpp).
+    static_cast<void>(bind_rot_lut_pack(options.pair.model, options.pair.product.profile, std::cerr));
     if (options.world == 1U) return load_local_service(options);
     SessionAssets assets;
     if (options.pair.rank == 1U) {

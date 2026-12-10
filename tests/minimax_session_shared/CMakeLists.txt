@@ -99,6 +99,9 @@ target_include_directories(minimax_replay_family PUBLIC "${MM_SOURCE_ROOT}/inclu
 target_compile_features(minimax_replay_family PUBLIC cxx_std_20)
 target_compile_definitions(minimax_replay_family PUBLIC STRIX_SERVE_QUEUE_TEST=1)
 target_link_libraries(minimax_replay_family PUBLIC Threads::Threads)
+# The queue captures the startup levers (strix::levers::capture_process reads the registry table).
+include("${REPO_ROOT}/cmake/StrixLeversRegistry.cmake")
+target_link_libraries(minimax_replay_family PUBLIC strix_levers_registry)
 if(WIN32)
     target_compile_definitions(minimax_replay_family PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
     target_link_libraries(minimax_replay_family PUBLIC ws2_32)

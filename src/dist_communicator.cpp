@@ -2137,6 +2137,21 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
         plan.version = hs.version;
         std::size_t plan_stream = accepted[0];
         if (hs.role == 0U) {
+            // Fastest cable first (default since w5; STRIX_DIST_USB4_FAST_CABLE_FIRST=0: rank 0's stream order): the
+            // striping order below starts with the first cable of this order, so a message on one stream (and the first
+            // of every k-stream subset) takes the cable with the higher link rate (sysfs, rank 0's view). Rank 1 keeps the
+            // order of this plan, so both ranks agree whatever their own sysfs says. Equal rates keep the index order.
+            if (strix::envcfg::flag("STRIX_DIST_USB4_FAST_CABLE_FIRST", true)) {
+                std::map<std::string, double> cable_gbps;
+                for (const auto i : accepted) {
+                    auto& g = cable_gbps[candidates[i].info.xdomain];
+                    g = std::max(g, candidates[i].info.link_gbps);
+                }
+                std::stable_sort(accepted.begin(), accepted.end(), [&](std::size_t a, std::size_t b) {
+                    return cable_gbps[candidates[a].info.xdomain] > cable_gbps[candidates[b].info.xdomain];
+                });
+                plan_stream = accepted[0];
+            }
             plan.count = static_cast<std::uint32_t>(accepted.size());
             for (std::size_t k = 0; k < accepted.size(); ++k) plan.index[k] = candidates[accepted[k]].info.rank0_index;
             if (plan.version != 2U && !usb4_integrity_wanted()) plan.flags |= plan_integrity_off;  // v2 plans carry no flags
@@ -2289,7 +2304,12 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
                 explicit_weights = true;
             }
             if (const char* t = strix::envcfg::text("STRIX_DIST_USB4_STREAMS"); transport_has(options.transport_capabilities, usb4_stream_table) && t && *t) parse_stream_table(t, weights.streams_up_to, weights.streams_count);
-            if (const char* c = strix::envcfg::text("STRIX_DIST_USB4_CALIBRATE"); transport_has(options.transport_capabilities, usb4_joint_calibration) && c && std::string(c) == "joint" && !explicit_weights && accepted.size() > 1U)
+            // Default joint since w5 wherever the route admits it and the open probe runs (probe_bytes != 0):
+            // STRIX_DIST_USB4_CALIBRATE=cable (any value but "joint") keeps the per-cable weights; =joint asks for it
+            // even without the open probe, as before.
+            const char* c = strix::envcfg::text("STRIX_DIST_USB4_CALIBRATE");
+            const bool joint = c && *c ? std::string(c) == "joint" : options.probe_bytes != 0U;
+            if (transport_has(options.transport_capabilities, usb4_joint_calibration) && joint && !explicit_weights && accepted.size() > 1U)
                 weights.flags |= plan_joint;
         }
         link::Link* plan_link = integrity ? link_of.at(fds[0]) : nullptr;
@@ -2313,6 +2333,23 @@ std::unique_ptr<Transport> usb4_host_auto(const Usb4AutoOptions& options, Usb4To
                     std::sort(times[k].begin(), times[k].end());
                     const double gbps = static_cast<double>(parts[k]) * 8.0 / times[k][1] / 1e9;  // median of 3, one direction
                     weights.weight[k] = std::max<std::uint32_t>(1U, static_cast<std::uint32_t>(gbps * 1000.0));
+                }
+                // The streams of a cable cannot carry more than the cable: a measurement above 93 % of its link rate
+                // (a short probe that mostly filled buffers) is scaled back, so it cannot pull the split off the
+                // cables' real ratio. A cable without a known link rate keeps what was measured.
+                for (const auto& x : order) {
+                    std::uint64_t cable_sum = 0;
+                    double cap = 0.0;
+                    for (std::size_t k = 0; k < accepted.size(); ++k)
+                        if (const auto& info = candidates[accepted[k]].info; info.xdomain == x) {
+                            cable_sum += weights.weight[k];
+                            cap = static_cast<double>(info.link_gbps) * 930.0;
+                        }
+                    if (cap < 1.0 || static_cast<double>(cable_sum) <= cap) continue;
+                    for (std::size_t k = 0; k < accepted.size(); ++k)
+                        if (candidates[accepted[k]].info.xdomain == x)
+                            weights.weight[k] = std::max<std::uint32_t>(
+                                1U, static_cast<std::uint32_t>(static_cast<double>(weights.weight[k]) * cap / static_cast<double>(cable_sum)));
                 }
                 agree(fds[0], hs.role, weights, plan_link);  // rank 0's measurement decides
             }

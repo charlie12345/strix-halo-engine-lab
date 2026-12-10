@@ -182,6 +182,7 @@
 {"STRIX_DIST_USB4_DEBUG", "flag", "off", "diagnostic", ""},
 {"STRIX_DIST_USB4_EAGER", "text", "site", "unclassified", "docs/decisions/decision-register.md"},
 {"STRIX_DIST_USB4_EXCLUDE", "text", "site", "unclassified", "docs/engine/transport/communicator.md"},
+{"STRIX_DIST_USB4_FAST_CABLE_FIRST", "flag", "on", "unclassified", ""},
 {"STRIX_DIST_USB4_INTEGRITY", "flag", "on", "unclassified", "docs/coord/transport-routing.md"},
 {"STRIX_DIST_USB4_LAYOUT", "text", "site", "unclassified", "docs/engine/transport/communicator.md"},
 {"STRIX_DIST_USB4_MIN_PART", "text", "site", "unclassified", ""},

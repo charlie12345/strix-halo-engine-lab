@@ -45,7 +45,9 @@ the run computes on a route that cannot honor it is refused by name instead.
 Every row is one rule for the family's command line and its server: the answer is given where the
 family resolves its launch (its defaults resolver, or the load hook both entry points call). A cell
 that says refused or declined without a binding of its own answers through
-`include/strix/family_unbound_levers.hpp`: a set switch is never ignored. The CUDA entry points
+`include/strix/family_unbound_levers.hpp`: a set switch is never ignored. For `STRIX_ROT_LUT_PACK`
+the refusal is for a value that names a pack: the opt-out (`0` / `off` / `false` / `no` / `none`)
+passes through, and `auto` is a decline record under FAST / TURBO, never a refusal. The CUDA entry points
 (DeepSeek-V4.1 replica, Qwen) and the dense Qwen3.8-27B engine do not read these switches; the
 Inkling 2 Mini binding is one file for its HIP and CUDA backends.
 

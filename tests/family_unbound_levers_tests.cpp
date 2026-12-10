@@ -93,6 +93,32 @@ void test_shared() {
     check(contains(refusal_of([&] { static_cast<void>(fu::resolve(kOverlay, lookup(pack), Name::turbo, false)); }),
               "its rot-lut matrices come from STRIX_HYBRID_ROT_LUT_PACK"),
         "the refusal names the family's overlay switch");
+    // The opt-out spellings are the incumbent path (nothing refused, nothing recorded) on every tier.
+    for (const char* off : {"0", "off", "OFF", "Off", "false", "no", "none", "None"}) {
+        const Env opt_out{{"STRIX_ROT_LUT_PACK", off}};
+        for (const fu::Route& route : {kNone, kOverlay})
+            for (const Name tier : {Name::standard, Name::fast, Name::turbo, Name::quality})
+                for (const bool baseline : {false, true})
+                    check(fu::resolve(route, lookup(opt_out), tier, baseline).empty(), "a rot-lut opt-out is not refused");
+    }
+    // `auto` never refuses a start: one record where discovery would have looked, nothing elsewhere.
+    const Env discover{{"STRIX_ROT_LUT_PACK", "auto"}};
+    for (const Name tier : {Name::fast, Name::turbo}) {
+        const auto looked = fu::resolve(kNone, lookup(discover), tier, false);
+        check(looked.declines.size() == 1U && looked.declines[0].lever == "STRIX_ROT_LUT_PACK" &&
+                  looked.declines[0].requested == "auto" && looked.declines[0].effective == "incumbent" &&
+                  contains(looked.declines[0].regime, "family-x") && contains(fu::describe(looked), "STRIX_ROT_LUT_PACK"),
+            "rot-lut auto on a family without the binding is one recorded decline");
+        check(fu::resolve(kNone, lookup(discover), tier, true).empty(), "rot-lut auto in a baseline run: nothing");
+    }
+    for (const Name tier : {Name::standard, Name::quality})
+        check(fu::resolve(kNone, lookup(discover), tier, false).empty(), "rot-lut auto on a tier discovery does not look at: nothing");
+    // A word that only resembles a spelling is a pack path and is refused as one.
+    for (const char* path : {"offf", "auto.pack", "AUTO", "/m/off"}) {
+        const Env named{{"STRIX_ROT_LUT_PACK", path}};
+        check(contains(refusal_of([&] { static_cast<void>(fu::resolve(kNone, lookup(named), Name::turbo, false)); }), "refused"),
+            "a pack path that resembles a spelling is still refused by name");
+    }
 
     // Draft multipliers: recorded, never thrown; one record per set switch.
     const Env drafts{{"STRIX_BLOCK_DRAFT_BURST", "1"}, {"STRIX_PAGED_TRIGRAM_LOOKUP", "1"}};

@@ -10,8 +10,12 @@
 // switch, or the run reports nothing and computes the incumbent path under a setting that asked for another one. This
 // header is that answer, one rule for every family and for its command line and its server alike:
 //   - a switch that would change what the run computes (the KV store, the weights) is refused by name
-//     (std::invalid_argument): a bound STRIX_PAGED_KV_MODE on a route with no paged reader, STRIX_ROT_LUT_PACK on a
-//     family with no rot-lut family binding;
+//     (std::invalid_argument): a bound STRIX_PAGED_KV_MODE on a route with no paged reader, a STRIX_ROT_LUT_PACK
+//     that names a pack on a family with no rot-lut family binding;
+//   - a STRIX_ROT_LUT_PACK that names no pack is never a refusal: the explicit opt-out (`0` / `off` / `false` /
+//     `no` / `none`, any case) is the incumbent path and resolves to nothing, and `auto` (look for a pack beside the
+//     checkpoint) is one strix-decline/v1 record under FAST / TURBO and nothing on a tier, or in a baseline run,
+//     where discovery does not look;
 //   - a switch that only changes how drafts are proposed (the target verifies every row) is recorded as a
 //     strix-decline/v1 record and the incumbent drafter runs: STRIX_BLOCK_DRAFT_BURST, STRIX_PAGED_TRIGRAM_LOOKUP.
 // Malformed values are rejected with the variable's name by the owners' own parsers. With every switch unset the
@@ -26,6 +30,7 @@
 #include "strix/spec/draft/draft_multipliers.hpp"
 #include "strix/weight/rot_lut_family.hpp"
 
+#include <cstddef>
 #include <functional>
 #include <ostream>
 #include <stdexcept>
@@ -56,6 +61,24 @@ struct Resolution {
 
 namespace detail {
 [[nodiscard]] inline bool is_set(const char* value) noexcept { return value != nullptr && value[0] != '\0'; }
+// The STRIX_ROT_LUT_PACK values that name no pack: the off spellings (0, off, false, no, none; any case) and `auto`.
+// Local on purpose: the rule holds with and without the owner's own spellings of the switch in the tree.
+enum class RotLutWord { pack, off, automatic };
+[[nodiscard]] constexpr RotLutWord rot_lut_word(std::string_view value) noexcept {
+    const auto same = [value](std::string_view word) {
+        if (value.size() != word.size()) return false;
+        for (std::size_t i = 0; i < word.size(); ++i) {
+            const char c = value[i];
+            if ((c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c) != word[i]) return false;
+        }
+        return true;
+    };
+    if (same("0") || same("off") || same("false") || same("no") || same("none")) return RotLutWord::off;
+    return value == "auto" ? RotLutWord::automatic : RotLutWord::pack;
+}
+[[nodiscard]] constexpr bool is_rot_lut_off_or_auto(std::string_view value) noexcept {
+    return rot_lut_word(value) != RotLutWord::pack;
+}
 }  // namespace detail
 
 // Pure: the refusal (thrown) or the decline records of the set switches `route` does not bind.
@@ -66,8 +89,17 @@ namespace detail {
             paged_levers::kv_policy_from(env(paged_levers::kModeEnv), env(paged_levers::kSinkEnv),
                 env(paged_levers::kRecentEnv)),
             tier, baseline, paged_levers::FamilyRoute{route.route, false}));
+    const std::string regime = "family=" + std::string(route.family) + " route=" + route.route;
     if (!route.rot_lut_pack) {
-        if (const char* pack = env(weight::rot_lut::family::kPackEnv); detail::is_set(pack)) {
+        const char* pack = env(weight::rot_lut::family::kPackEnv);
+        if (detail::is_set(pack) && detail::is_rot_lut_off_or_auto(pack)) {
+            // The opt-out is the incumbent path. `auto` asked for a look this family cannot take: recorded where
+            // discovery would have looked (FAST / TURBO, not a baseline run), never a refusal of the start.
+            if (detail::rot_lut_word(pack) == detail::RotLutWord::automatic && !baseline &&
+                (tier == profile::Name::fast || tier == profile::Name::turbo))
+                out.declines.push_back({weight::rot_lut::family::kPackEnv, "auto", "incumbent", profile::DeclineOrigin::backend,
+                    regime, "the family binds no rot-lut family pack on this route"});
+        } else if (detail::is_set(pack)) {
             std::string why = std::string(weight::rot_lut::family::kPackEnv) + "=" + pack + " refused: " +
                               std::string(route.family) + " binds no rot-lut family pack on route " + route.route;
             if (route.rot_lut_owner != nullptr)
@@ -75,7 +107,6 @@ namespace detail {
             throw std::invalid_argument(why);
         }
     }
-    const std::string regime = "family=" + std::string(route.family) + " route=" + route.route;
     if (!route.burst_gear &&
         spec::multipliers::burst_mode_from(env(spec::multipliers::kBurstEnv)) == spec::multipliers::BurstMode::on)
         out.declines.push_back({spec::multipliers::kBurstEnv, "1", "0", profile::DeclineOrigin::backend, regime,

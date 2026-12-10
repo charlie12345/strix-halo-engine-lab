@@ -571,7 +571,6 @@ std::string unbound_levers_text(const Lookup& env) { return strix::family_unboun
 void apply() {
     std::lock_guard<std::mutex> g(g_mutex);
     if (g_applied) return;
-    g_applied = true;
     const Lookup env = process_env;
     for (const Resolved& r : resolve(env)) {
         if (r.source == Source::env) continue;
@@ -586,6 +585,8 @@ void apply() {
     }
     // The shared multipliers this engine does not bind: refused by name or recorded, never ignored.
     strix::family_unbound::record(unbound_levers(env), std::cerr);
+    // Applied only once nothing above refused: a caller that catches a refusal and calls again is refused again.
+    g_applied = true;
     if (baseline(env))
         std::printf("minimax defaults: %s=1, the %zu optimization items are off (an explicit item value wins)\n", kBaselineEnv,
                     std::size(kItems));

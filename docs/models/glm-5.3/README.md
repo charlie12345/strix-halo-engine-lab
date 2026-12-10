@@ -348,8 +348,11 @@ dNLL -0.0013 (se 0.0009), route-flip ratio 1.05. The band receipt is the lower o
 measured 31,258-token prompt (55.006 to 35.552 s against FAST); that row is CLI-only:
 the server asks the ladder only for a fresh whole prompt (no decoding cohort, so the
 engine cuts it into 8,192-row pieces as the CLI does) up to the FAST band's own upper
-edge (the band row's data). Prompts below 1,024 tokens and other prompts above
-8,192 tokens keep the exact cores; a served prompt above the band says so in its line
+edge (the band row's data). Prompts of 8,193-131,072 tokens are a declared provisional
+band, not a qualified one: `--allow-pending` (FAST or TURBO) runs the bundle there as an
+unqualified benchmark arm in any `--capacity` that holds the prompt, and the row sealed
+as `glm-pair-pf-wmma-long-fast` will make it the FAST and TURBO default. Prompts below
+1,024 tokens and other prompts above 8,192 tokens keep the exact cores; a served prompt above the band says so in its line
 (`outside measured execution: prompt above the FAST band`).
 
 Other executions use the FAST route, including host-only inspection, memory

@@ -60,6 +60,8 @@ inline void report_prefill_wmma(unsigned rank, const Request& r, const Effective
     // and the whole-prompt route of the entry point).
     const char* why = selected && row && row->status == strix::profile::Status::explicit_env
         ? "explicit opt-in; wider qualification not implied"
+        : selected && row && row->status == strix::profile::Status::unqualified
+        ? "provisional long band: unqualified benchmark opt-in (--allow-pending)"
         : selected ? "matched 8060S USB4 TP2 ladder row"
         : !work.pair_ready && work.prompt > kPrefillBandMaxPrompt ? "outside measured execution: prompt above the FAST band"
         : !work.pair_ready ? "outside measured execution: pair device / link / layout / prompt route"

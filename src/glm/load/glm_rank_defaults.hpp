@@ -434,9 +434,22 @@ inline strix::profile::JointWorkload prefill_workload(const PrefillWork& work) {
     return {work.prompt, work.capacity, work.lanes, work.rows, work.rows, 1, 0, work.generated};
 }
 
+// The slot capacity is storage this adapter reserves for the request (the prompt and its generation budget): it
+// changes no prefill arithmetic, and the scratch layout it admits is part of `settings`. The promotion key therefore
+// spells it `context=request`, and a sealed band decides every capacity that holds the prompt.
 inline std::string prefill_promotion_execution(const PrefillWork& work, std::string_view settings) {
     return strix::profile::ladder_promotion_execution(
-        {"hip", work.product, prefill_workload(work), settings, work.scope});
+        {"hip", work.product, prefill_workload(work), settings, work.scope},
+        strix::profile::PromotionCapacity::request_sized);
+}
+
+// The declared provisional long band of pf_wmma (glm_pair_profile_table.hpp): one prompt of the band on the measured
+// chunk and lane count of a voted pair, under --allow-pending of a lossy profile (the benchmark arm is the FAST cell;
+// TURBO nests it). The capacity is not a coordinate.
+inline bool provisional_prefill_band(const Request& r, const PrefillWork& work) {
+    return r.product.allow_pending &&
+        (r.product.profile == strix::profile::Name::fast || r.product.profile == strix::profile::Name::turbo) &&
+        work.pair_ready && work.lanes == 1U && work.rows == kTurboPrefillRows && long_prefill_band(work.prompt);
 }
 
 inline std::optional<strix::profile::Resolution> resolve_product(const Request& r, const EnvGet& env, bool baseline,
@@ -474,13 +487,15 @@ inline std::optional<strix::profile::Resolution> resolve_product(const Request& 
         }
     }
     // pf_wmma is profile-owned per prompt (select_prefill_wmma opens the bundle in a ProfileScope; the switch is never
-    // exported), and that selection admits no --allow-pending run. The shared benchmark opt-in of an unmeasured regime
-    // would only rename the cell in the receipt: report the exact cores that run. STRIX_GLM_PF_WMMA=1 forces the bundle.
+    // exported). The shared benchmark opt-in does not know the regime, so it opens the cell only inside the declared
+    // provisional band, where the bundle then runs stamped unqualified. Anywhere else it would only rename the cell in
+    // the receipt: report the exact cores that run. STRIX_GLM_PF_WMMA=1 forces the bundle.
+    const bool provisional = provisional_prefill_band(r, work);
     for (auto& entry : product.entries) {
-        if (entry.lever->name != "pf_wmma" || entry.status != strix::profile::Status::unqualified) continue;
+        if (entry.lever->name != "pf_wmma" || entry.status != strix::profile::Status::unqualified || provisional) continue;
         entry.value = std::string(entry.lever->builtin);
         entry.status = strix::profile::Status::builtin;
-        entry.reason = "per-prompt cell: the benchmark opt-in does not open it";
+        entry.reason = "per-prompt cell: the benchmark opt-in opens it only in the provisional long band";
         entry.ladder.clear();
         entry.ladder_lowered = false;
     }
@@ -516,9 +531,11 @@ inline std::optional<strix::profile::Resolution> resolve_product(const Request& 
 
 // The ordinary pair workload of a lossy profile (FAST or TURBO): the only requests whose prefill the ladder rows of
 // pf_wmma can decide per prompt. Anything else keeps the startup resolution (the exact cores unless switched explicitly).
+// --allow-pending keeps that workload: the shared benchmark arm opens FAST cells only, and the FAST column proposes no
+// other prefill arithmetic (fast_column_prefill_is_bundle), so the rows still decide each prompt and the provisional
+// long band opens the same bundle (resolve_product keeps the benchmark cell there and nowhere else).
 inline bool ordinary_lossy_prefill(const Request& r, const Effective& e) {
     return (r.product.profile == strix::profile::Name::fast || r.product.profile == strix::profile::Name::turbo) &&
-        !r.product.allow_pending &&
         !e.baseline && r.world == 2 && r.xch == "comm" && r.decode && !r.reference_gate &&
         !r.mem_plan && r.idcheck == 0 && e.prefill == "gemv" && e.identity.value == "r1b" &&
         e.mtp_spec.value == "1" && e.decode_xch.value == "xfer" && e.kmax == 3 && e.adaptive &&
@@ -553,14 +570,18 @@ inline bool measured_prefill_switches(const Effective& e, const EnvGet& env) {
 
 // Called for a whole prompt, after pair agreement and the final chunk/layout admission. The composition, the chunk and
 // the lane count are part of the receipt key. Structural admission does not impose the old 8K/single-lane ceiling;
-// automatic selection still needs a matching receipt. Explicit 1 can exercise unqualified regimes; 0 always wins.
+// automatic selection still needs a matching receipt. Explicit 1 can exercise unqualified regimes, and so can
+// --allow-pending of a lossy profile inside the provisional long band (stamped unqualified); 0 always wins.
 inline bool select_prefill_wmma(const Request& r, const Effective& e, const EnvGet& env, const PrefillWork& work) {
     if (!work.pair_ready || !ordinary_lossy_prefill(r, e) || !measured_prefill_switches(e, env) ||
         work.prompt < kPrefillMinPrompt || work.rows == 0U || work.lanes == 0U)
         return false;
     const auto product = resolve_product(r, env, e.baseline, work);
     const auto* wmma = product->find("pf_wmma");
-    return (wmma->status == strix::profile::Status::set || wmma->status == strix::profile::Status::explicit_env) && wmma->value == "1" &&
+    using strix::profile::Status;
+    const bool admitted = wmma->status == Status::set || wmma->status == Status::explicit_env ||
+        (wmma->status == Status::unqualified && provisional_prefill_band(r, work));
+    return admitted && wmma->value == "1" &&
         product->find("mla_wmma")->value == "1" && product->find("kda_wmma")->value == "1" &&
         product->find("attn_wmma")->value == "1";
 }

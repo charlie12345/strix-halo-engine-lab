@@ -85,9 +85,13 @@ inline constexpr std::string_view kTurboPrefillSettings =
 // The same execution on the original full scratch arena (storage only; STRIX_GLM_PF_SCRATCH auto picks it when it fits).
 inline constexpr std::string_view kFullScratchPrefillSettings =
     "tp2-usb4-host-2x2x40-r1b-gemv-exl3-pipeline2-full-qwin0-mtp-wmma-x3-mla-kda-attn16";
-inline constexpr std::uint64_t kTurboPrefillCapacity = 36864;
+// The measured prefill chunk and the generation budget of the timed runs. The slot capacity is not a coordinate of
+// the band admission: storage reserved beyond the prompt changes no prefill arithmetic, and the admitted scratch
+// layout is spelled in the settings above.
 inline constexpr unsigned kTurboPrefillRows = 8192, kTurboPrefillGenerated = 64;
 
+// The recorded key of the one measured TURBO point (its capture ran 31,258 prompt tokens in a 36,864-position slot;
+// a literal key decides exactly the execution it records). The long band below is keyed without the capacity.
 #define STRIX_GLM_TURBO_ARM(prompt) \
     "ladder-arm/v4;exec/v1 backend=hip device=gfx1151/Radeon-8060S prompt=" prompt \
     " context=36864 lanes=1 chunk=8192 prefill_rows=8192 decode_rows=1 verify_rows=0 generated=64" \
@@ -113,16 +117,18 @@ inline constexpr std::string_view kFastGatePfWmma2k =
     "(null 0.00001), top-1 0.9995, dNLL -0.00038 (se 0.00016), free route-flip ratio 1.07; every window passes.";
 inline constexpr strix::profile::FastGate fast_gates[] = {{"pf_wmma", "1", kFastGatePfWmma}};
 
-// Kernel admission has no 8K prompt or single-lane ceiling: longer prompts run in admitted chunks. The rows below
-// describe qualification, not kernel limits. Unmeasured lengths/lane counts require an explicit PF_WMMA=1 until
-// their scoped compiler/native/fidelity/workload receipts are sealed; never stretch an 8K receipt to label them PASS.
+// Kernel admission has no 8K prompt, single-lane or capacity ceiling: longer prompts run in admitted chunks. The rows
+// below describe qualification, not kernel limits. Unmeasured lengths/lane counts run the bundle only by an explicit
+// PF_WMMA=1 or, inside the declared long band below, as the --allow-pending benchmark arm, until their scoped
+// compiler/native/fidelity/workload receipts are sealed; never stretch an 8K receipt to label them PASS.
 inline constexpr std::uint64_t kPrefillMinPrompt = 1024;
 // A prompt inside the FAST band: the startup pair vote probes whether the measured bundle can run at all.
 inline constexpr std::uint64_t kPrefillProbePrompt = 8192;
 
 // TURBO: one fresh request at a time on the USB4 pair, ratio = the lower of the two observed TURBO/FAST throughput
 // ratios with a conservative 10% margin. Inside the FAST band the FAST cell runs the bundle and TURBO nests it (its
-// former 8,108-token receipt, measured against the exact cores, is superseded there by the band row).
+// former 8,108-token receipt, measured against the exact cores, is superseded there by the band row). Above the FAST
+// band TURBO has this one measured point; the sealed long-band promotion (kLongPrefillPromotion) supersedes it.
 inline constexpr strix::profile::LadderRow product_ladder_rows[] = {
     {"pf_wmma", "1", strix::profile::Name::turbo, strix::profile::Phase::prefill, kTurboPrefillDevice,
      31258, 31258, 1, 1, 1.54, 0.10, "GLM pair 32K TURBO vs FAST, docs/models/glm-5.3/README.md",
@@ -131,7 +137,7 @@ inline constexpr strix::profile::LadderRow product_ladder_rows[] = {
     // FAST band receipt (LadderRow::band_bound: bound per run to its own reference by profile::bind_band_receipts, so it
     // decides only a known pair execution). Band: the gate windows are 8,192 tokens; the 8K band below them follows the
     // shared band convention (2,049..8,192; 1,024..2,048 is the short row, with its own 1K-2K gate). Prompts of fewer than 1,024 tokens and above 8,192 keep the exact prefill
-    // cores until a replay gate covers them (32K stays TURBO). Ratio: the lower observed 8K EXACT -> bundle ratio
+    // cores until a replay gate covers them (kLongPrefill* below). Ratio: the lower observed 8K EXACT -> bundle ratio
     // (11-19 G1 cold 12.319 -> 8.227 s x1.497; warm 655 -> 1,000 tok/s x1.53; glm_fast SE2/SF2 cold 604.1 -> 991.8
     // tok/s x1.64), 10 % margin. Lower edge timed on the pair CLI (ABBA, cold prefill): 2,049 x1.37, 4,096 x1.47
     // (both above 1 + noise) -> the edge stays at 2,049.
@@ -158,6 +164,35 @@ inline constexpr strix::profile::LadderRow product_ladder_rows[] = {
 inline constexpr std::uint64_t kPrefillBandMaxPrompt = strix::profile::band_max_context(
     product_ladder_rows, "pf_wmma", strix::profile::Phase::prefill, kTurboPrefillDevice, /*include_promotions=*/false);
 static_assert(kPrefillBandMaxPrompt >= kPrefillProbePrompt, "the startup probe prompt lies inside the FAST band");
+
+// Provisional long band of pf_wmma (a declaration, not a receipt): prompts above the sealed FAST bands, up to 131,072
+// tokens, on the measured chunk and one lane. The kernels admit it; its gate v2 replay windows and its band timing are
+// the qualification in progress. Until the promotion below is sealed and bound in product_ladder_rows:
+//   --profile fast | turbo           the exact prefill cores (TURBO keeps its one measured point, the literal row);
+//   --profile fast --allow-pending   the bundle per prompt, as the shared unqualified benchmark arm (receipt stamped;
+//                                    --profile turbo --allow-pending nests that FAST cell);
+//   STRIX_GLM_PF_WMMA=1 / 0          explicit, as everywhere; --profile exact never runs it.
+// The band is keyed on the prompt, the lanes and the chunk. Its promotion key spells the capacity `context=request`
+// (rank_defaults::prefill_promotion_execution), so one sealed row decides every --capacity that holds the prompt.
+// Seal from the key a plain --profile fast run reports: --allow-pending also opens the decode proposals of the FAST
+// column, which are cells of that key. TURBO nests the sealed FAST row.
+inline constexpr std::string_view kLongPrefillPromotion = "glm-pair-pf-wmma-long-fast";
+inline constexpr std::uint64_t kLongPrefillMinPrompt = kPrefillBandMaxPrompt + 1, kLongPrefillMaxPrompt = 131072;
+[[nodiscard]] constexpr bool long_prefill_band(std::uint64_t prompt) noexcept {
+    return prompt >= kLongPrefillMinPrompt && prompt <= kLongPrefillMaxPrompt;
+}
+// Besides pf_wmma the FAST column proposes decode work only (decode_sp4), and the benchmark arm opens FAST cells only,
+// so the prefill composition that --allow-pending runs in the long band is the gated bundle. A prefill proposal added
+// to the FAST column is gated with the band or kept out of it.
+[[nodiscard]] constexpr bool fast_column_prefill_is_bundle() noexcept {
+    constexpr auto fast = static_cast<std::size_t>(strix::profile::Name::fast);
+    for (const auto& lever : product_profile_table)
+        if (lever.name != "pf_wmma" && lever.name != "decode_sp4" && !lever.value[fast].empty() &&
+            lever.value[fast] != lever.builtin)
+            return false;
+    return true;
+}
+static_assert(fast_column_prefill_is_bundle(), "a FAST-column prefill proposal changes the long band's composition");
 inline const strix::profile::Engine product_profile_engine{"glm-pair", "", product_profile_table, false, "glm-turbo-v1",
                                                            {}, {}, product_ladder_rows};
 

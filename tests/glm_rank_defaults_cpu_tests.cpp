@@ -458,11 +458,12 @@ void test_mtp_default() {
     CHECK(on.mtp.value == "1" && on.spec.value == "1" && on.mtp_spec.value == "1");
     CHECK(on.prefill == "gemv" && on.kmax == 3 && on.adaptive);
     CHECK(rd::print(on).find("effective mtp-bootstrap=chunked") != std::string::npos);
-    // pf_wmma per prompt (glm_pair_profile_table.hpp): the FAST band row 2,049..8,192 and the TURBO literal row at
-    // 31,258, both for the measured pair execution only (8,192-row chunk, one lane, routed scratch).
+    // pf_wmma per prompt (glm_pair_profile_table.hpp): the FAST band rows 1,024..8,192, the TURBO literal row at
+    // 31,258 and the provisional long band, all for the measured pair execution only (8,192-row chunk, one lane).
     {
         struct Work {
             bool pair = true;
+            // The capacity of the one recorded TURBO capture: only that literal key reads it.
             std::uint64_t prompt = 8192, capacity = 36864;
             unsigned rows = rd::kTurboPrefillRows, lanes = 1;
         };
@@ -512,11 +513,80 @@ void test_mtp_default() {
             CHECK(served.pair_ready && served.promotion_only && served.lanes == wide.lanes);
             CHECK(!rd::serve_prefill_work(true, false, length, wide.capacity, wide.rows, 64U, true).pair_ready);
         }
+        // The sealed FAST bands do not read the capacity: the same prompts resolve the same cell in any slot size,
+        // and --allow-pending keeps them (the benchmark arm is a superset of FAST).
+        const Args pending{"--allow-pending"};
+        for (const std::uint64_t capacity : {16384ULL, 65536ULL, 131072ULL, 200000ULL})
+            for (const std::uint64_t length : {1024ULL, 2048ULL, 2049ULL, 8192ULL}) {
+                Work banded = prompt(length);
+                banded.capacity = capacity;
+                CHECK(band("fast", banded));
+                CHECK(band("turbo", banded));
+                CHECK(band("fast", banded, pending));
+                CHECK(!band("exact", banded));
+                CHECK(!band("fast", banded, {}, {{"STRIX_GLM_PF_WMMA", "0"}}));
+            }
+        // Provisional long band 8,193..131,072 (kLongPrefill*): not keyed on the capacity. --allow-pending runs the
+        // bundle as the unqualified benchmark arm (the FAST cell; TURBO nests it) in any slot that holds the prompt;
+        // plain FAST and TURBO keep the exact cores until the promotion is sealed; EXACT, --baseline and 0 always win.
+        static_assert(rd::kLongPrefillMinPrompt == rd::kPrefillBandMaxPrompt + 1 && rd::kLongPrefillMaxPrompt == 131072);
+        static_assert(!rd::long_prefill_band(8192) && rd::long_prefill_band(8193) && rd::long_prefill_band(131072) &&
+                      !rd::long_prefill_band(131073));
+        const bool sealed_long = std::any_of(std::begin(rd::product_ladder_rows), std::end(rd::product_ladder_rows),
+            [](const auto& row) { return row.promotion == rd::kLongPrefillPromotion; });
+        for (const std::uint64_t length : {8193ULL, 16384ULL, 31258ULL, 32768ULL, 65536ULL, 131072ULL})
+            for (const std::uint64_t capacity : {40960ULL, 65536ULL, 131072ULL, 135168ULL, 200000ULL}) {
+                if (capacity < length + rd::kTurboPrefillGenerated) continue;
+                Work longer = prompt(length);
+                longer.capacity = capacity;
+                CHECK(band("fast", longer, pending));
+                CHECK(band("fast", longer) == sealed_long);
+                CHECK(band("turbo", longer) == sealed_long);
+                CHECK(band("turbo", longer, pending));  // TURBO nests the FAST benchmark cell
+                CHECK(!band("turbo", longer, pending, {{"STRIX_GLM_PF_WMMA", "0"}}));
+                CHECK(!band("exact", longer));
+                CHECK(!band("exact", longer, {}, {{"STRIX_GLM_PF_WMMA", "0"}}));
+                CHECK(!band("fast", longer, pending, {{"STRIX_GLM_PF_WMMA", "0"}}));
+                CHECK(!band("fast", longer, {"--allow-pending", "--baseline"}));
+                CHECK(band("fast", longer, {}, {{"STRIX_GLM_PF_WMMA", "1"}}));
+            }
+        {
+            const auto request = rd::scan(cat(cat(kDeploy, kDecodeWork), {"--profile", "fast", "--allow-pending"}));
+            const Env none;
+            const auto cell = [&](std::uint64_t length, std::uint64_t capacity, unsigned rows, unsigned lanes) {
+                const rd::PrefillWork work{true, length, capacity, rows, lanes, rd::kTurboPrefillGenerated, true};
+                const auto product = rd::resolve_product(request, getter(none), false, work);
+                return std::pair{product->find("pf_wmma")->value, product->find("pf_wmma")->status};
+            };
+            using strix::profile::Status;
+            CHECK(cell(65536, 131072, rd::kTurboPrefillRows, 1) == std::pair{std::string("1"), Status::unqualified});
+            CHECK(cell(8192, 131072, rd::kTurboPrefillRows, 1) == std::pair{std::string("1"), Status::set});
+            // Outside the declared band the benchmark opt-in opens nothing: below it, above it, another chunk or lanes.
+            CHECK(cell(512, 131072, rd::kTurboPrefillRows, 1) == std::pair{std::string("0"), Status::builtin});
+            CHECK(cell(131073, 200000, rd::kTurboPrefillRows, 1) == std::pair{std::string("0"), Status::builtin});
+            CHECK(cell(65536, 131072, 4096, 1) == std::pair{std::string("0"), Status::builtin});
+            CHECK(cell(65536, 131072, rd::kTurboPrefillRows, 2) == std::pair{std::string("0"), Status::builtin});
+        }
+        Work outside = prompt(1020);
+        CHECK(!band("fast", outside, pending));
+        outside = prompt(rd::kLongPrefillMaxPrompt + 1);
+        outside.capacity = 200000;
+        CHECK(!band("fast", outside, pending));
+        outside = prompt(65536);
+        outside.capacity = 131072;
+        outside.rows = 4096;
+        CHECK(!band("fast", outside, pending));
+        outside.rows = rd::kTurboPrefillRows;
+        outside.lanes = 2;
+        CHECK(!band("fast", outside, pending));
+        outside.lanes = 1;
+        outside.pair = false;
+        CHECK(!band("fast", outside, pending));
     }
     // A real seal supplies the native product, pack, link and scratch used by this test. Before the
     // seal, spelling the same execution key is available to the campaign and leaves FAST pending.
     {
-        constexpr std::string_view id = "glm-pair-pf-wmma-long-fast";
+        constexpr std::string_view id = rd::kLongPrefillPromotion;
         const auto row = std::find_if(std::begin(rd::product_ladder_rows), std::end(rd::product_ladder_rows),
                                       [id](const auto& candidate) { return candidate.promotion == id; });
         const bool sealed = row != std::end(rd::product_ladder_rows);
@@ -526,7 +596,7 @@ void test_mtp_default() {
         const auto reference = sealed ? strix::profile::band_reference(row->over) : strix::profile::BandReference{};
         constexpr std::string_view device_field = " device=";
         constexpr std::string_view pack_field = " settings=pack=";
-        rd::PrefillWork work = rd::single_lane_prefill(true, 8193, rd::kTurboPrefillCapacity,
+        rd::PrefillWork work = rd::single_lane_prefill(true, 8193, 65536,
                                                        rd::kTurboPrefillRows, rd::kTurboPrefillGenerated);
         if (sealed) {
             const auto device_at = reference.product.find(device_field);
@@ -556,12 +626,25 @@ void test_mtp_default() {
             CHECK(!select("exact", work));
             CHECK(!select("fast", work, {{"STRIX_GLM_PF_WMMA", "0"}}));
         }
-        work.prompt = 32769;
+        // The promotion key spells the capacity `context=request`: every slot that holds the prompt shares the key,
+        // and a slot that does not hold it has none.
+        const auto key = [&](std::uint64_t prompt, std::uint64_t capacity) {
+            auto run = work;
+            run.prompt = prompt;
+            run.capacity = capacity;
+            return rd::prefill_promotion_execution(run, rd::prefill_settings(run.link, run.routed_scratch));
+        };
+        CHECK(!key(16384, 36864).empty() && key(16384, 36864) == key(16384, 65536) && key(16384, 65536) == key(16384, 200000));
+        CHECK(key(16384, 65536).find(" prompt=16384 context=request lanes=1 chunk=8192 prefill_rows=8192 ") != std::string::npos);
+        CHECK(key(131072, 135168) == key(131072, 200000) && key(131072, 135168) != key(16384, 135168));
+        CHECK(key(16384, 16383).empty());
+        work.prompt = rd::kLongPrefillMaxPrompt + 1;
+        work.capacity = 200000;
         CHECK(!select("fast", work));
         work.prompt = 32768;
         auto mismatch = work;
-        ++mismatch.capacity;
-        CHECK(!select("fast", mismatch));
+        mismatch.capacity = 65536;  // not a coordinate of the key
+        CHECK(select("fast", mismatch) == sealed);
         mismatch = work;
         --mismatch.generated;
         CHECK(!select("fast", mismatch));

@@ -8,7 +8,7 @@ endif()
 if(NOT TARGET strix-glm5-cohort-tests)
     strix_servespec_host_test(NAME strix-glm5-cohort-tests
         SOURCES tests/glm_cohort_decoder_tests.cpp
-        LIBS strix_serve Threads::Threads)
+        LIBS strix_cohort_session strix_serve Threads::Threads)
     if(TARGET strix-glm5-cohort-tests)
         target_include_directories(strix-glm5-cohort-tests PRIVATE "${CMAKE_SOURCE_DIR}/src")
         set_tests_properties(strix-glm5-cohort-tests PROPERTIES LABELS "cpu;glm;serve")

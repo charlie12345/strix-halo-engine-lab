@@ -10049,7 +10049,7 @@ if(STRIX_FAMILY_GLM5)
             add_test(NAME strix-glm5-serve-cpu-tests COMMAND strix-glm5-serve-cpu-tests)
             # GLM through the shared multi-request decoder (glm_cohort_decoder.hpp) on a fake engine (host-only)
             add_executable(strix-glm5-cohort-tests tests/glm_cohort_decoder_tests.cpp)
-            target_link_libraries(strix-glm5-cohort-tests PRIVATE strix_serve strix_glm5_host strix_core Threads::Threads)
+            target_link_libraries(strix-glm5-cohort-tests PRIVATE strix_cohort_session strix_serve strix_glm5_host strix_core Threads::Threads)
             target_include_directories(strix-glm5-cohort-tests PRIVATE src include)
             target_compile_features(strix-glm5-cohort-tests PRIVATE cxx_std_20)
             strix_target_warnings(strix-glm5-cohort-tests)
@@ -10827,7 +10827,7 @@ if(STRIX_FAMILY_HY4)
     target_include_directories(strix_hy4_hip PUBLIC include src "${STRIX_HIP_INCLUDE_DIR}")
     target_compile_options(strix_hy4_hip PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off
         -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
-    target_link_libraries(strix_hy4_hip PUBLIC strix_hy4_ref strix_hip_runtime strix_q4k_a8_hip_probe strix_engram strix_ds41_hip)
+    target_link_libraries(strix_hy4_hip PUBLIC strix_hy4_ref strix_hip_runtime strix_hip_rot_lut strix_q4k_a8_hip_probe strix_engram strix_ds41_hip)
     target_link_libraries(strix_hy4_hip PRIVATE strix_state_cache strix_tiled_core)  # state image files; head Q8_0 transcode
     target_link_libraries(strix_hy4_hip PRIVATE strix_hy4_dfly_ref strix_spec strix_hip_token_sampling)  # DFly2 drafter pack (host) + its block preset
     target_link_libraries(strix_hy4_hip PRIVATE strix-weight)  # decode_q6 ":gptq": calibration moments (calib provenance)

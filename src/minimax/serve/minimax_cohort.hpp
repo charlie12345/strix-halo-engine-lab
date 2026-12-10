@@ -152,8 +152,9 @@ public:
     }
 
     // Per-request words (both ranks): word 0 = the request asks for a drafter context (drafter_trait); word 1 = that
-    // context yields to a resident prefix (a prompt beyond one engine chunk restores its reuse-aligned prefix and
-    // decodes without the context, as the private lead admits a context only for a prompt with no cached tokens).
+    // context yields to a resident prefix (a prompt beyond one engine chunk, or of at least kPrefixYieldRows rows,
+    // restores its reuse-aligned prefix and decodes without the context, as the private lead admits a context only
+    // for a prompt with no cached tokens). Without a resident prefix a yielding request opens its context as before.
     void bind_slot(std::uint32_t slot, std::uint64_t /*request_id*/, std::span<const std::uint32_t> traits) {
         check_slot(slot);
         wants_[slot] = !traits.empty() && traits[0] != 0U;
@@ -843,6 +844,11 @@ std::uint64_t follow(Native& native, Engine& engine, std::uint32_t lanes, Option
 // structural prior (dspark::AutoRequest)
 // promotes the prompt. The concurrency part (in-flight cap, retire on a later admission) is the decoder's, from the
 // replicated calls. prompt_text decodes the prompt for the structural features (empty = no features).
+// A prompt of at least this many rows that asks for a drafter context yields it to a resident prefix (trait word 1):
+// a later turn of a chat restores its retained rows and decodes without the context instead of running a cold
+// prefill for the taps. Shorter prompts keep the context (their cold prefill is one short pass).
+inline constexpr std::uint64_t kPrefixYieldRows = 128;
+
 struct DrafterPolicy {
     dspark::Mode mode = dspark::Mode::off;
     dspark::Prior prior = dspark::Prior::structural_v1;
@@ -850,6 +856,7 @@ struct DrafterPolicy {
     std::uint32_t inflight = 0;   // Options::drafter_inflight
     bool live_gate = false;       // the route picks each round's drafts from observed acceptance (probe-v1 prose)
     std::uint64_t chunk_rows = 0; // the engine's prefill chunk: a longer prompt's context yields to a resident prefix
+                                  // (so does every prompt of at least kPrefixYieldRows rows)
     std::uint64_t max_rows = 0;   // longest prompt that may hold a context: the context capacity by default (the prefill
                                   // streams each chunk's taps), the engine's prefill chunk with
                                   // STRIX_MM_SERVE_DSPARK_LONG=0 (longer prompts then keep the grouped prefill, no taps)
@@ -897,7 +904,9 @@ struct DrafterPolicy {
         // named requests decode without the device drafter (as the private session cache: restores keep the lane)
         const bool named = !job.session.empty() || !job.session_id.empty();
         const bool context = !named && drafter_trait(drafter, job, capacity);
-        if (context && drafter.chunk_rows != 0U && job.prompt.size() > drafter.chunk_rows) request.traits = {1U, 1U};
+        const bool yields = context && ((drafter.chunk_rows != 0U && job.prompt.size() > drafter.chunk_rows) ||
+                                        job.prompt.size() >= kPrefixYieldRows);
+        if (yields) request.traits = {1U, 1U};
         else request.traits = {context ? 1U : 0U};
     };
     hooks.idle = std::move(idle);

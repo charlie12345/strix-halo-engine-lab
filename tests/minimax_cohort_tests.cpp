@@ -918,7 +918,21 @@ void admission_hooks() {
         long_hooks.prepare(ok, short_request);
         check(long_request.traits == std::vector<std::uint32_t>{1U, 1U} &&
                   short_request.traits == std::vector<std::uint32_t>{1U},
-              "hooks: only a context beyond one chunk yields to a resident prefix (trait word 1)");
+              "hooks: a multi-chunk context yields while a prompt below the row threshold keeps its context");
+        // Inside one chunk: a prompt of at least kPrefixYieldRows rows yields too (a chat turn restores its prefix).
+        auto wide = streamed;
+        wide.max_rows = 300U;
+        wide.chunk_rows = 300U;
+        sv::GenerationJob turn_job, brief_job;
+        turn_job.prompt.assign(static_cast<std::size_t>(mc::kPrefixYieldRows), 1U);
+        brief_job.prompt.assign(static_cast<std::size_t>(mc::kPrefixYieldRows - 1U), 1U);
+        const auto wide_hooks = mc::session_hooks(400, false, {}, wide, [] {});
+        sv::CohortRequest turn_request, brief_request;
+        wide_hooks.prepare(turn_job, turn_request);
+        wide_hooks.prepare(brief_job, brief_request);
+        check(turn_request.traits == std::vector<std::uint32_t>{1U, 1U} &&
+                  brief_request.traits == std::vector<std::uint32_t>{1U},
+              "hooks: a one-chunk prompt yields to a resident prefix from kPrefixYieldRows rows");
     }
     hooks.idle();
     check(idled && hooks.idle_interval == std::chrono::milliseconds(1000), "hooks: the idle heartbeat is bound");

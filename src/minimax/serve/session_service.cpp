@@ -198,6 +198,7 @@ ServePreparation prepare_serve(const std::vector<std::string>& arguments) {
     namespace kvp = strix::session::kv_precision;
     const auto kv_request = kvp::extract(argc, argv.data());
     // Preserve resolver precedence and its pre-device effective-config exit.
+    (void)defaults::apply_implicit_profile("serve", argc, argv.data());  // no --profile: the model's preset
     const bool print_config = defaults::print_or_apply("serve", argc, argv.data());
     p.kv = defaults::rank_kv_resolution(kv_request, strix::envcfg::text);
     if (print_config) { p.exit_code = 0; return p; }

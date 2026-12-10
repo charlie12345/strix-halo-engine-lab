@@ -921,6 +921,24 @@ std::string effective_config(const Cli& cli, const Lookup& env) {
     return o.str();
 }
 
+bool apply_implicit_profile(const std::string& app, int argc, char** argv) {
+    if (const char* word = process_env(kProductProfileEnv); word != nullptr && *word != '\0') return false;
+    if (baseline(process_env) ||
+        strix::envcfg::parse_flag(process_env("STRIX_BASELINE"), false, strix::EnvFlagMatch::exact) ||
+        route::fp32_profile(process_env("STRIX_MM_PREFILL_IDENTITY")))
+        return false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view a = argv[i];
+        // any '--profile' token is the user's (a product word, or the old timing-session spelling)
+        if (a == "--baseline" || a == "--profile" || a.starts_with("--profile=")) return false;
+    }
+    if (export_env(kProductProfileEnv, kImplicitProductProfile, 1) != 0)
+        throw std::runtime_error("cannot export the MiniMax default profile");
+    std::fprintf(stderr, "strix-minimax-%s: no --profile: the %s preset (--profile exact or --baseline keeps the exact tier)\n",
+                 app.c_str(), kImplicitProductProfile);
+    return true;
+}
+
 bool print_or_apply(const std::string& app, int argc, char** argv) {
     std::vector<std::string> args;
     bool print = false;

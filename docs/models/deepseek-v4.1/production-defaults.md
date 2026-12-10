@@ -216,10 +216,16 @@ with the pair's normal completions endpoint.
 this switch. `--import-timeout-ms` bounds the wait from enqueue to the commit vote (default 300000). The producer's
 arithmetic identity is separate from the import protocol and requires its own qualification.
 
+With `--vision`, omitted `--prefill-rows` resolves to an explicit 512 rows and prints a startup notice.
+An explicit numeric value is preserved; explicit `--prefill-rows auto` with vision is still refused.
+
 ## Product profiles
 
 Use the same `--profile exact|fast|turbo` on both ranks. `exact` (also `default`)
-keeps the production arithmetic above. FAST (the implicit model preset) selects the D1
+keeps the production arithmetic above. `strix-deepseek41-serve` with no `--profile`
+resolves FAST and says so at startup; `--profile exact`, `--baseline` or `STRIX_DS41_BASELINE=1`
+keeps the exact tier, and the rank, batch and prefill tools stay exact without a word.
+FAST (the implicit model preset) selects the D1
 prefill composition, per request, for prompts of 4,096-8,192 and 8,193-32,768 tokens on
 the gfx1151 pair with one lane, and, on top of an admitted D1 request of 8,128-8,192
 tokens, the bounded decoder replay R=512. Held-out gate v2 passed for D1 in the 8K and

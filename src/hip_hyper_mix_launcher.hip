@@ -7526,8 +7526,11 @@ bool hyper_mix_cohort_wmma_launch(const HyperCohortWmmaStep& step, const HipHype
     if (!hc::cohort_wmma_admitted(query)) {
         if (query.requested && !owner) {
             static std::atomic<bool> noted{false};
-            if (!noted.exchange(true))
+            if (!noted.exchange(true)) {
                 std::fprintf(stderr, "hc-cohort-wmma declined: the cohort owner reserved no HC WMMA workspace\n");
+                strix::profile::record_decline({"STRIX_HC_COHORT_WMMA", "1", "incumbent HC cohort forms",
+                    strix::profile::DeclineOrigin::backend, {}, "the cohort owner reserved no HC WMMA workspace"}, std::cerr);
+            }
         }
         return false;
     }
@@ -7940,7 +7943,10 @@ float* qpf2k_hc_workspace(hipStream_t stream, std::uint64_t bytes) {
     }
     return static_cast<float*>(b.memory);
 }
+// The reason of this thread's last folded-launch decline (static text): the PF-2 owner states it in its own decline.
+thread_local const char* qpf2k_last_decline = nullptr;
 bool qpf2k_decline(const char* why) {
+    qpf2k_last_decline = why;
     if (::strix::levers::raw("STRIX_QPF2K_HC_VERBOSE")) std::fprintf(stderr, "qpf2k HC fold declined: %s\n", why);
     return false;
 }
@@ -7972,6 +7978,7 @@ bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatc
     const std::function<float*(std::uint64_t)>& reserve_workspace, bool private_combined_row,
     const HcRoutedMergeHandoff* routed_merge) {
     require_canonical_residual(config, "folded prefill rows");
+    qpf2k_last_decline = nullptr;
     const bool combine = !combine_rows.empty(), capability = static_cast<bool>(reserve_workspace);
     const bool supported_form = capability ? hc_prompt_wmma_geometry(config.hidden_size, config.hc_count, config.lowrank) :
         (config.hidden_size == kInjectNormHidden && config.hc_count == kInjectNormStreams && fast_output_kernel() == 1U);
@@ -8189,6 +8196,7 @@ bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatc
     return true;
 }
 std::uint64_t hip_hyper_mix_testing_prefill_folds() { return qpf2k_folds.load(); }
+const char* hyper_mix_prefill_fold_decline_reason() noexcept { return qpf2k_last_decline; }
 
 void testing::enqueue_wide_hyper_rows_test(const HipHyperMixLauncherConfig& config, const WideHyperRowsTestViews& views,
     unsigned projection_kernel, unsigned output_kernel, hipStream_t stream) {

@@ -4660,6 +4660,23 @@ bool moe_experts_known_prefill_deferred_merge_flush() {
     return false;
 #endif
 }
+const char* moe_experts_known_prefill_deferred_merge_combine(const void* shared, std::uint64_t shared_stride,
+    const void* routed, std::uint64_t routed_stride, void* combined, std::uint64_t combined_stride, std::uint32_t rows) {
+#ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
+    const auto* merge = moe_q4k_a8::known_rows::kquant_prompt_deferred_merge();
+    if (!merge) return "no merge is pending";
+    const auto* status = merge->status_or;
+    if (const char* why = moe_q4k_a8::known_rows::kquant_prompt_combine_deferred_merge(shared, shared_stride, routed,
+            routed_stride, combined, combined_stride, rows))
+        return why;
+    // Publishes the step status after the fused combine's merge, as the standalone merge's owner does.
+    if (status) enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);
+    return nullptr;
+#else
+    (void)shared; (void)shared_stride; (void)routed; (void)routed_stride; (void)combined; (void)combined_stride; (void)rows;
+    return "the K-quant prompt runtime is not built";
+#endif
+}
 void moe_experts_known_prefill_deferred_merge_drop() noexcept {
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
     (void)moe_q4k_a8::known_rows::kquant_prompt_drop_deferred_merge();

@@ -73,9 +73,44 @@ constexpr bool handoff_matches(const DeferredMerge& d, const void* routed, std::
         fused_inject_admitted(d.rows, rows, d.top_k, hidden);
 }
 
-// One pending deferred merge (the pass scratch holds one pass). Exactly one of fused() / flush() / drop() ends a
-// pending merge: fused() after the HC prologue ran it, flush() when the caller launches the standalone merge instead
-// (returns its operands), drop() when the run failed and its rows are abandoned.
+// The MoE combine may take the descriptor instead (merge + shared add in one launch, the combined row written, the
+// routed row never written or read): the same view rule as the HC step, since both replace the combine's routed read.
+constexpr bool combine_matches(const DeferredMerge& d, const void* routed, std::uint64_t routed_stride,
+    std::uint32_t rows, std::uint32_t hidden) {
+    return handoff_matches(d, routed, routed_stride, rows, hidden);
+}
+
+// Who forms a deferred merge. The owner asks in this order: the folded HC prologue (merge + shared add + HC inject +
+// inverse RMS, one launch), then the combine (merge + shared add, one launch; the inject + HC fold may still start at
+// the inject step), then the standalone merge (the incumbent launches, the routed row written and read back).
+enum class MergeTaker : std::uint8_t { standalone, hc_prologue, combine };
+constexpr MergeTaker merge_taker(bool hc_prologue_took, bool combine_took) {
+    return hc_prologue_took ? MergeTaker::hc_prologue : combine_took ? MergeTaker::combine : MergeTaker::standalone;
+}
+constexpr const char* merge_taker_name(MergeTaker taker) {
+    return taker == MergeTaker::hc_prologue ? "fused-hc" : taker == MergeTaker::combine ? "fused-combine" : "standalone";
+}
+
+// Execution witness of the PF-2 binding in one prefill owner: routed full-T steps seen with the switch on, steps the
+// owner armed, merges the pass left pending, and who formed each pending merge. deferred == hc_prologue + combine +
+// standalone once every block completed; a run where PF-2 fires has hc_prologue + combine > 0.
+struct FusedInjectCounts {
+    std::uint64_t routed_steps = 0, armed = 0, deferred = 0, hc_prologue = 0, combine = 0, standalone = 0;
+    constexpr void took(MergeTaker taker) noexcept {
+        ++(taker == MergeTaker::hc_prologue ? hc_prologue : taker == MergeTaker::combine ? combine : standalone);
+    }
+    [[nodiscard]] constexpr std::uint64_t fused() const noexcept { return hc_prologue + combine; }
+    [[nodiscard]] constexpr bool settled() const noexcept { return deferred == hc_prologue + combine + standalone; }
+    constexpr FusedInjectCounts since(const FusedInjectCounts& before) const noexcept {
+        return {routed_steps - before.routed_steps, armed - before.armed, deferred - before.deferred,
+                hc_prologue - before.hc_prologue, combine - before.combine, standalone - before.standalone};
+    }
+};
+
+// One pending deferred merge (the pass scratch holds one pass). Exactly one of fused() / combined() / flush() / drop()
+// ends a pending merge: fused() after the HC prologue ran it, combined() after the fused combine ran it, flush() when
+// the caller launches the standalone merge instead (returns its operands), drop() when the run failed and its rows are
+// abandoned.
 class DeferredMergeSlot {
 public:
     [[nodiscard]] constexpr const DeferredMerge* pending() const noexcept { return held_ ? &merge_ : nullptr; }
@@ -87,11 +122,13 @@ public:
         return true;
     }
     constexpr bool fused() noexcept { return end(fused_); }
+    constexpr bool combined() noexcept { return end(combined_); }
     // The operands to launch as the standalone merge, or nullptr when nothing is pending.
     constexpr const DeferredMerge* flush() noexcept { return end(flushed_) ? &merge_ : nullptr; }
     constexpr bool drop() noexcept { return end(dropped_); }
     [[nodiscard]] constexpr std::uint64_t deferred_count() const noexcept { return deferred_; }
     [[nodiscard]] constexpr std::uint64_t fused_count() const noexcept { return fused_; }
+    [[nodiscard]] constexpr std::uint64_t combined_count() const noexcept { return combined_; }
     [[nodiscard]] constexpr std::uint64_t flushed_count() const noexcept { return flushed_; }
     [[nodiscard]] constexpr std::uint64_t dropped_count() const noexcept { return dropped_; }
 
@@ -103,7 +140,7 @@ private:
     }
     DeferredMerge merge_{};
     bool held_ = false;
-    std::uint64_t deferred_ = 0, fused_ = 0, flushed_ = 0, dropped_ = 0;
+    std::uint64_t deferred_ = 0, fused_ = 0, combined_ = 0, flushed_ = 0, dropped_ = 0;
 };
 
 #undef STRIX_MOE_MERGE_HD

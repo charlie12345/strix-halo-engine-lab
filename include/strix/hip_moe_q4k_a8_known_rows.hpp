@@ -296,6 +296,13 @@ void enqueue_kquant_prompt(const KQuantPromptRows&, hipStream_t);
 bool kquant_prompt_deferred_merge_fused() noexcept;    // the fused HC prologue ran it
 bool kquant_prompt_flush_deferred_merge();             // launches the standalone merge on the pass's stream
 bool kquant_prompt_drop_deferred_merge() noexcept;     // the run failed: its rows are abandoned
+// The combine takes the pending merge: one launch of routed top-k merge + shared add on the pass's stream writes the
+// combined BF16 rows (the bits of the standalone merge followed by the combine kernel) and ends the pending merge; the
+// routed rows are neither written nor read. `routed` is the combine's routed read view, which must be the view the
+// merge was deferred for; the combined rows may be the shared rows themselves. Returns nullptr when launched, else
+// the reason (static text; nothing enqueued, the merge stays pending).
+[[nodiscard]] const char* kquant_prompt_combine_deferred_merge(const void* shared, std::uint64_t shared_stride,
+    const void* routed, std::uint64_t routed_stride, void* combined, std::uint64_t combined_stride, unsigned rows);
 std::array<std::uint64_t, 2> prefill_test_image_generations();
 void prefill_test_poison_da16(hipStream_t stream, unsigned rows);
 // qpf2k/moe-mi test hooks: STRIX_QPF2K_MOE_SMALL override (batches with <= rows assignments take the depth-3 body; 0 = off,

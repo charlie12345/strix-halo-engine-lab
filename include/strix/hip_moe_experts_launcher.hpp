@@ -165,10 +165,17 @@ void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispat
 // PF-2 routed merge handoff (strix/moe_routed_merge.hpp). After moe_experts_known_prefill_exact_rows_launch with
 // prompt_defer_routed_merge, the step's merge may be pending: its routed rows are unwritten and its status unpublished.
 // The owner ends it before anything reads those rows: _fused after qpf2k's folded HC prologue ran it (publishes the
-// step status), _flush to launch the standalone merge and publish (the incumbent order), _drop when the run failed.
+// step status), _combine after the fused MoE combine ran it (below), _flush to launch the standalone merge and publish
+// (the incumbent order), _drop when the run failed.
 [[nodiscard]] const moe_merge::DeferredMerge* moe_experts_known_prefill_deferred_merge() noexcept;
 void moe_experts_known_prefill_deferred_merge_fused();
 bool moe_experts_known_prefill_deferred_merge_flush();
+// The combine step takes the pending merge: one launch of routed top-k merge + shared add writes the combined rows
+// (the bits of the standalone merge followed by the combine launch; src/moe_core/routed_merge_combine.inc) and the
+// step status is published. The views are the combine's own (shared, routed, output; row r at base + r * stride).
+// Returns nullptr when launched; otherwise the reason (static text), with nothing enqueued and the merge still pending.
+[[nodiscard]] const char* moe_experts_known_prefill_deferred_merge_combine(const void* shared, std::uint64_t shared_stride,
+    const void* routed, std::uint64_t routed_stride, void* combined, std::uint64_t combined_stride, std::uint32_t rows);
 void moe_experts_known_prefill_deferred_merge_drop() noexcept;
 // The routed rows step with the MoE-combine rows step that follows it folded into the commit
 // (STRIX_WINDOW_COMMIT_COMBINE=1): `combine_*` are the combine step's admitted views (shared, routed, output),

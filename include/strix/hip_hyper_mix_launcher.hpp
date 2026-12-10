@@ -209,6 +209,9 @@ bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatc
     const std::function<float*(std::uint64_t)>& reserve_workspace = {}, bool private_combined_row = false,
     const HcRoutedMergeHandoff* routed_merge = nullptr);
 std::uint64_t hip_hyper_mix_testing_prefill_folds();
+// Why this thread's last hyper_mix_known_prefill_rows_launch_folded call returned false (static text; nullptr after a
+// call that launched, or before any call). The PF-2 owner states it when the fold does not take a routed merge.
+[[nodiscard]] const char* hyper_mix_prefill_fold_decline_reason() noexcept;
 
 class HipHyperMixLauncherBundle {
 public:

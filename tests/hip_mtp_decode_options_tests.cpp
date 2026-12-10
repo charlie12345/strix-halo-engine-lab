@@ -58,6 +58,21 @@ strix::decode_cli::Options parse(std::vector<std::string> args){
     std::vector<char*> argv;for(auto& value:args)argv.push_back(value.data());
     return strix::decode_cli::parse_options(static_cast<int>(argv.size()),argv.data());
 }
+void graph_off_contract() {
+    Env window("STRIX_MTP_WINDOW_GRAPH", "1"), accept("STRIX_MTP_COHORT_ACCEPT_GRAPH", "1"),
+        dflash("STRIX_DFLASH_GRAPH", "1");
+    const auto off = parse({"decoder", "target.gguf", "1", "--execution-mode", "graph", "--no-graph"});
+    require(off.execution.mode == strix::DecodeExecutionMode::eager, "--no-graph restores serial eager execution");
+    require(std::string_view(strix::levers::raw("STRIX_MTP_WINDOW_GRAPH")) == "0" &&
+        std::string_view(strix::levers::raw("STRIX_MTP_COHORT_ACCEPT_GRAPH")) == "0" &&
+        std::string_view(strix::levers::raw("STRIX_DFLASH_GRAPH")) == "0",
+        "--no-graph overrides explicit MTP and DFlash graph controls");
+    const auto reversed = parse({"decoder", "target.gguf", "1", "--no-graph", "--execution-mode", "graph"});
+    require(reversed.execution.mode == strix::DecodeExecutionMode::eager, "--no-graph wins in either argv order");
+    const auto plain = parse({"decoder", "target.gguf", "1", "--no-graph"});
+    require(!plain.route_owned && !plain.route_owned_beyond_mtp,
+        "--no-graph preserves automatic route ownership");
+}
 std::vector<std::string> request(){
     const std::string sha(64,'1');
     return {"decoder","target.gguf","1","2","3","--generate","512","--mtp",
@@ -1093,5 +1108,6 @@ int main(){try{
     depth_policy_options_contract();
     draft_profile_min_p_contract();
     draft_source_options_contract();
+    graph_off_contract();
     return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

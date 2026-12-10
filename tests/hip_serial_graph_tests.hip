@@ -1,5 +1,7 @@
 #include "strix/serial_graph_split.hpp"
 #include "strix/hip_serial_graph.hpp"
+#include "strix/hip_rot_lut_binding.hpp"
+#include "strix/device/graph_inspection.hpp"
 #include "strix/hip_runtime_allocator.hpp"
 #include "strix/model_tensor_index.hpp"
 #include "strix/serial_prefix_cache.hpp"
@@ -19,6 +21,39 @@ namespace {
 void check(hipError_t e,const char* operation){if(e!=hipSuccess)throw std::runtime_error(std::string(operation)+": "+hipGetErrorString(e));}
 void expect(bool value,const char* message){if(!value)throw std::runtime_error(message);}
 template<class F>void rejects(F f,const char* message){bool rejected=false;try{f();}catch(const std::exception&){rejected=true;}expect(rejected,message);}
+void workspace_capture_guard() {
+    hipStream_t stream = nullptr;
+    check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "workspace test stream");
+    const auto ws = strix::hip_rot_lut::workspace(stream, 16U, 16U, 16U);
+    check(hipMemsetAsync(ws.codes, 0x7f, 64U, stream), "workspace test seed");
+    check(hipStreamSynchronize(stream), "workspace test seed completion");
+    hipGraph_t graph = nullptr;
+    check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "workspace test capture");
+    const auto captured = strix::hip_rot_lut::workspace(stream, 16U, 16U, 16U);
+    expect(captured.codes == ws.codes && captured.scales == ws.scales && captured.out == ws.out,
+        "reserved workspace addresses stay fixed during capture");
+    rejects([&] { (void)strix::hip_rot_lut::workspace(stream, 4096U, 16U, 16U); },
+        "workspace growth refuses before hipMalloc during capture");
+    rejects([&] { (void)strix::hip_rot_lut::prepare_graph_workspace(stream, 1U, 1U, UINT64_MAX); },
+        "workspace preparation refuses a captured stream");
+    check(hipMemsetAsync(captured.codes, 0, 64U, stream), "workspace test recorded write");
+    check(hipStreamEndCapture(stream, &graph), "workspace test capture remains usable after refusal");
+    std::array<std::uint32_t, 16> values{};
+    check(hipMemcpy(values.data(), ws.codes, 64U, hipMemcpyDeviceToHost), "workspace test before replay");
+    expect(std::all_of(values.begin(), values.end(), [](auto value) { return value == 0x7f7f7f7fU; }),
+        "capture did not execute its write");
+    hipGraphExec_t executable = nullptr;
+    check(strix::device::native::instantiate_segment_graph(&executable, graph, nullptr, nullptr, std::size_t{0}),
+        "workspace test instantiate");
+    check(hipGraphLaunch(executable, stream), "workspace test replay");
+    check(hipStreamSynchronize(stream), "workspace test replay completion");
+    check(hipMemcpy(values.data(), ws.codes, 64U, hipMemcpyDeviceToHost), "workspace test after replay");
+    expect(std::all_of(values.begin(), values.end(), [](auto value) { return value == 0U; }),
+        "replay executes the recorded workspace write");
+    check(hipGraphExecDestroy(executable), "workspace test executable destroy");
+    check(hipGraphDestroy(graph), "workspace test graph destroy");
+    check(hipStreamDestroy(stream), "workspace test stream destroy");
+}
 strix::ModelContract model(){
     auto m=strix::ModelContract::qwen38_flash_next();m.vocab_size=128;m.hidden_size=128;m.max_position_embeddings=64;
     m.hidden_layers=2;m.full_attention_interval=2;m.full_attention_layers=1;m.gdn_layers=1;
@@ -365,5 +400,5 @@ int main(int argc,char** argv)try{
     int count=0;if(hipGetDeviceCount(&count)!=hipSuccess||count==0){std::cout<<"SKIP: gfx1151 unavailable\n";return 77;}
     check(hipSetDevice(0),"full graph fixture device");hipDeviceProp_t properties{};check(hipGetDeviceProperties(&properties,0),"full graph fixture properties");
     const std::string architecture=properties.gcnArchName;if(architecture.substr(0,architecture.find(':'))!="gfx1151"){std::cout<<"SKIP: gfx1151 unavailable\n";return 77;}
-    run();return 0;
+    workspace_capture_guard();run();return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

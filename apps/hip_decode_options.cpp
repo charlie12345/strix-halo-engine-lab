@@ -92,7 +92,7 @@ Options parse_options(
                     leading=false;
                     http_serve |= arg=="--http-serve";
                     plain &= sample_flag || draft_policy_flag || arg.starts_with("--context=") || arg=="--unqualified-context" ||
-                        arg=="--dflash-speculate" ||
+                        arg=="--dflash-speculate" || arg=="--no-graph" ||
                         strix::session::speculation_neutral_inline_option(arg) || strix::onfly_i4::weight_format_inline_option(arg) ||
                         strix::rot_lut_manifest::inline_option(arg) ||
                         arg=="--print-effective-config" || arg=="--mtp-bundle" || arg.starts_with("--mtp-bundle=");
@@ -291,6 +291,7 @@ Options parse_options(
     }
 
     Options options;
+    bool graph_disabled = false;
     options.pair_form = pair_form;
     options.pair_mode = pair_mode;
     if (const char* value = ::strix::levers::raw("STRIX_PRINT_MODEL_GRAPH")) options.print_model_graph = std::string_view(value) == "1";
@@ -509,7 +510,7 @@ Options parse_options(
         // --kv is the shared KV precision toggle (strix/session/kv_precision.hpp), not a route: it keeps the automatic
         // organization (the TURBO 8-bit tier default resolves the same run without the flag).
         if (argument.starts_with("--") && argument != "--generate" && !argument.starts_with("--generate=") &&
-            argument != "--kv" && !argument.starts_with("--kv=") &&
+            argument != "--kv" && !argument.starts_with("--kv=") && argument != "--no-graph" &&
             argument != "--context" && !argument.starts_with("--context=") && argument != "--unqualified-context" &&
             !argument.starts_with("--optimization-profile") && argument != "--prefill-moe-route-bf16" &&
             !argument.starts_with("--numerical-profile") &&
@@ -1558,6 +1559,12 @@ Options parse_options(
             continue;
         }
 
+        if (argument == "--no-graph") {
+            if (!execution_option_names.insert(argument).second)
+                throw std::invalid_argument("duplicate --no-graph option");
+            graph_disabled = true;
+            continue;
+        }
         if (argument == "--execution-mode" || argument == "--integer-lm-head" ||
             argument == "--graph-workspace-bytes" || argument == "--graph-executable-bytes" ||
             argument == "--graph-capture-peak-bytes" || argument == "--graph-budget-bytes" ||
@@ -1811,6 +1818,14 @@ Options parse_options(
                 token));
     }
 
+    // The explicit off switch wins independently of argv order, before execution-mode admission.
+    // Shared MTP graph readers cache at first use, after startup option resolution.
+    if (graph_disabled) {
+        options.execution.mode = DecodeExecutionMode::eager;
+        for (const char* key : {"STRIX_MTP_WINDOW_GRAPH", "STRIX_MTP_COHORT_ACCEPT_GRAPH", "STRIX_DFLASH_GRAPH"})
+            if (!levers::publish_and_export(key, "0"))
+                throw std::runtime_error("--no-graph: cannot publish graph off control");
+    }
     validate_release_manifest(options);
 
     // Baseline keeps the same semantic validators as historical argv resolution.

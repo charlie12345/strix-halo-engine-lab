@@ -4,6 +4,7 @@
 #include "strix/hip_serial_graph.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_qwen_rotary_table.hpp"
+#include "strix/hip_rot_lut_binding.hpp"
 #include "strix/serial_graph_split.hpp"
 #include "strix/runtime_launchers.hpp"
 #include "strix/dispatch_resources.hpp"
@@ -119,6 +120,7 @@ struct HipSerialGraph::Impl {
     std::array<std::byte, 16> input{};
     std::array<std::uint32_t, 7> previous{}, next{};
     std::uint32_t status = 0, history_count = 0;
+    std::uint64_t rot_lut_generation = 0U;
     std::vector<std::uint32_t> order;
     // Device PLE mode (strix/ple_device_gather.hpp): the owner keeps its host lookup as the eager fallback
     // and the captured PLE step runs on the device. The n-gram history is then one device buffer the graph
@@ -154,6 +156,8 @@ struct HipSerialGraph::Impl {
         return device_ple() || host_prefix() ? graph_ple_device_view(resources) : resources;
     }
     const ExecutionRuntimeResources& current() const {
+        if (rot_lut_generation == 0U || rot_lut_generation != hip_rot_lut::binding_generation())
+            throw std::invalid_argument("graph bound rot-lut registry changed");
         int active = -1; hip_check(hipGetDevice(&active), "graph active device");
         if (active != device) throw std::invalid_argument("graph device changed");
         const auto& resources = owner->current();
@@ -354,6 +358,20 @@ HipSerialGraph::HipSerialGraph(CompiledSerialExecution compiled, std::shared_ptr
         memory.workspace_bytes_per_instance < scratch_bytes ||
         actual_bytes - 16 > memory.workspace_bytes_per_instance - scratch_bytes)
         throw std::invalid_argument("graph retained scratch/auxiliary capacity exceeds admission");
+    // Bound dense and routed stages lazily grow a per-stream workspace in eager execution.
+    // Reserve it before capture without executing a token; never allocate in a captured launcher.
+    // This charge shares the existing explicit workspace ceiling, rather than borrowing headroom.
+    p.rot_lut_generation = hip_rot_lut::binding_generation();
+    if (p.rot_lut_generation == 0U) throw std::invalid_argument("graph rot-lut registry epoch exhausted");
+    if (hip_rot_lut::bound_count() != 0U) {
+        if (model.num_experts_per_token > hip_rot_lut::kMaxRoutedSlots)
+            throw std::invalid_argument("graph rot-lut routed slots exceed binding capacity");
+        const auto remaining_workspace = memory.workspace_bytes_per_instance - scratch_bytes - (actual_bytes - 16U);
+        (void)hip_rot_lut::prepare_graph_workspace(p.stream, 1U,
+            static_cast<unsigned>(model.num_experts_per_token), remaining_workspace);
+    }
+    if (p.rot_lut_generation != hip_rot_lut::binding_generation())
+        throw std::invalid_argument("graph bound rot-lut registry changed during preparation");
     const auto generation = reserve_generation();
     const auto base = reinterpret_cast<std::uintptr_t>(p.auxiliary);
     p.scope.stream = p.stream; p.scope.graph_capture = true;
@@ -389,6 +407,8 @@ HipSerialGraph::HipSerialGraph(CompiledSerialExecution compiled, std::shared_ptr
         if (ple_device_owner && ple_device_owner->forked())
             throw std::runtime_error("device PLE fork was not joined by the PLE step");
         hip_check(hipStreamEndCapture(p.stream, &p.graph), "serial graph capture end"); p.capturing = false;
+        if (p.rot_lut_generation != hip_rot_lut::binding_generation())
+            throw std::invalid_argument("graph bound rot-lut registry changed during capture");
         std::size_t nodes = 0; hip_check(hipGraphGetNodes(p.graph, nullptr, &nodes), "serial graph node inventory");
         if (!nodes || p.order.size() != p.compiled.execution.steps.size()) throw std::runtime_error("whole graph capture has missing work");
         p.routes = dispatcher.take_routes();

@@ -1266,7 +1266,7 @@
 {"STRIX_MTP_CHAIN_COPY", "text", "site", "unclassified", ""},
 {"STRIX_MTP_CHAIN_SHADOW", "flag", "on", "unclassified", ""},
 {"STRIX_MTP_COHORT_ACCEPT", "flag", "off", "unclassified", ""},
-{"STRIX_MTP_COHORT_ACCEPT_GRAPH", "flag", "off", "unclassified", ""},
+{"STRIX_MTP_COHORT_ACCEPT_GRAPH", "flag", "off", "unclassified", "docs/architecture/04-execution-and-graphs.md"},
 {"STRIX_MTP_CONTROLLER", "text", "site", "unclassified", "docs/README.md"},
 {"STRIX_MTP_DECODE_CONFIDENCE", "flag", "on", "unclassified", "docs/engine/speculative/mtp-native-cli.md"},
 {"STRIX_MTP_DECODE_POLICY", "flag", "off", "unclassified", "docs/engine/speculative/mtp-native-cli.md"},

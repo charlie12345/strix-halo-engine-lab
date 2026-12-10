@@ -11,6 +11,8 @@
 // Compiled only into translation units that define STRIX_Q8_ROWS_ROT_LUT (the engine launchers that link the
 // binding); every other includer of hip_q8_rows_gemv.hpp is unchanged.
 // Included from hip_q8_rows_gemv.hpp (namespace strix::q8_rows).
+static_assert(kMaxSegments <= hip_rot_lut::kMaxBoundSegments,
+    "graph workspace preparation must cover every combined dense segment");
 
 template <class Site>
 __global__ __launch_bounds__(32) void rot_lut_stage_kernel(Site site, core::iu4r_a8::ActivationWords* codes, float* scales) {

@@ -2310,6 +2310,12 @@ void yarn_lever_admission_tests(const gguf::FileInfo& info, const ModelManifest&
     for (const char* value : {"0", "1"})
         expect(yarn_environment_refusal({{"STRIX_MTP_DEVICE_HANDOFF", value}}, 2).empty(), "YaRN classifies the MTP device handoff switch");
     expect(!yarn_environment_refusal({{"STRIX_MTP_DEVICE_HANDOFF", "2"}}, 2).empty(), "YaRN device handoff values stay bounded");
+    // --no-graph exports all three graph switches as 0: YaRN admits that restoration and nothing else for the two new keys.
+    expect(yarn_environment_refusal({{"STRIX_MTP_WINDOW_GRAPH", "0"}, {"STRIX_MTP_COHORT_ACCEPT_GRAPH", "0"},
+        {"STRIX_DFLASH_GRAPH", "0"}}, 2).empty(), "YaRN admits the environment --no-graph exports");
+    for (const char* name : {"STRIX_MTP_COHORT_ACCEPT_GRAPH", "STRIX_DFLASH_GRAPH"})
+        expect(yarn_environment_refusal({{name, "1"}}, 2).find(name) != std::string::npos,
+            "YaRN keeps the unaudited graph arms refused by name");
     {
         Options plain, mtp;
         mtp.mtp.enabled = true;

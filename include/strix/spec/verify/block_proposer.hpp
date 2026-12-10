@@ -12,7 +12,12 @@
 //                                            at `position` (= the session frontier: every row below it is committed)
 //   committed(cycle)                         after the cycle published its rows (also after a cycle the proposer did
 //                                            not draft: its emitted ids still move the sequence)
-//   abandoned()                              the cycle failed or was refused; nothing it drafted was committed
+//   abandoned()                              the cycle failed or was refused; nothing it drafted was committed, and
+//                                            the owner's request ends with it
+// Between requests of a served lane:
+//   begin_sequence()                         the owner's state was reset for another request; whatever the proposer
+//                                            learned from the previous sequence does not describe this one, also
+//                                            when the new sequence starts at the position the previous one ended
 // Home: shared (strix::spec).
 #include <cstdint>
 #include <span>
@@ -46,6 +51,8 @@ public:
     virtual void propose(std::uint32_t pending, std::uint64_t position, std::uint32_t depth, BlockProposal& out) = 0;
     virtual void committed(const BlockCycle& cycle) = 0;
     virtual void abandoned() noexcept = 0;
+    // Optional: a proposer without per-sequence state has nothing to forget.
+    virtual void begin_sequence() noexcept {}
 };
 
 // The accepted length of a greedy window: leading candidates equal to the selection of the row before them.

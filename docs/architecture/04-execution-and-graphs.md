@@ -53,7 +53,8 @@ residency and exclude concurrent rebinding until graph destruction. These checks
 establish model qualification or enable a new graph default.
 The Qwen CLI accepts `--no-graph`: it selects eager serial execution and publishes zero
 for `STRIX_MTP_WINDOW_GRAPH`, `STRIX_MTP_COHORT_ACCEPT_GRAPH` and `STRIX_DFLASH_GRAPH` before their first read.
-The off switch wins over `--execution-mode graph` in either argument order.
+The off switch wins over `--execution-mode graph` in either argument order, and drops the four
+graph memory ceilings of the command with it. A YaRN run admits the three zero values.
 
 
 ## Buffer lifetime planning

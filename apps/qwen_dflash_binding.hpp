@@ -464,6 +464,8 @@ public:
     template <class Parents>
     void bind(Parents& parents) {
         parents.block_draft.proposer = proposer_;
+        // The binding's decision (speculation arm, not --baseline, STRIX_DFLASH_WIDTH_ADAPT) as the proposer holds it.
+        parents.block_draft.width_adapt = drafter_.block_stats().adaptive;
         parents.block_draft.serial = [this](const ExecutionDispatchContext& c) { taps_.tap(c); };
         parents.block_draft.windows = [this](HipMtpWindowVerifier& verifier) { observe(verifier); };
         parents.tiled.tap_steps = [this](std::size_t step) {

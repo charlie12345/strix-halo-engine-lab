@@ -1283,6 +1283,9 @@ void HipMtpWindowVerifier::clear_external_rows() noexcept {
     if(i.minp)i.minp->clear_external_rows();
     if(i.depth)i.depth->clear_external_rows();
 }
+void HipMtpWindowVerifier::set_external_width_adapt(bool enabled) noexcept {
+    if(impl_->minp)impl_->minp->set_external_adaptive(enabled);
+}
 bool HipMtpWindowVerifier::worth_drafting(std::span<const float> probabilities,std::span<const float> runner_ups,
     std::uint32_t max_draft_steps) const {
     if(impl_->depth)return impl_->depth->worth_drafting(probabilities);

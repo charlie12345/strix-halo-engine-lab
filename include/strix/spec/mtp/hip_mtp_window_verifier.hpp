@@ -154,6 +154,10 @@ public:
     void set_external_rows(std::size_t first,std::span<const double> acceptance,bool block_pass=false);
     // Clears external rows a cohort verification left (verify_cohort calibrates with them but does not clear).
     void clear_external_rows() noexcept;
+    // Width choice of external block passes (MtpMinPWindowController::set_external_adaptive). The binding of the
+    // block proposer states it, so the proposer and the window owner adapt together or not at all: off restores
+    // the incumbent probe of every unmeasured width. Kept across begin_session().
+    void set_external_width_adapt(bool enabled) noexcept;
     // Setup only: every owner's window admission at the session's current frontier, so the
     // first window of each owner does not pay it inside the generation loop.
     void prepare_admission(const SerialSessionContext& session);

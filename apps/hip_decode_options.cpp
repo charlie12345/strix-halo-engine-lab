@@ -1822,6 +1822,10 @@ Options parse_options(
     // Shared MTP graph readers cache at first use, after startup option resolution.
     if (graph_disabled) {
         options.execution.mode = DecodeExecutionMode::eager;
+        // The graph ceilings belong to the mode they bound: eager admission refuses them, so a complete graph
+        // command with --no-graph appended would otherwise be rejected instead of switched off.
+        options.execution.graph_workspace_bytes = options.execution.graph_executable_bytes = 0;
+        options.execution.graph_capture_peak_bytes = options.execution.graph_budget_bytes = 0;
         for (const char* key : {"STRIX_MTP_WINDOW_GRAPH", "STRIX_MTP_COHORT_ACCEPT_GRAPH", "STRIX_DFLASH_GRAPH"})
             if (!levers::publish_and_export(key, "0"))
                 throw std::runtime_error("--no-graph: cannot publish graph off control");

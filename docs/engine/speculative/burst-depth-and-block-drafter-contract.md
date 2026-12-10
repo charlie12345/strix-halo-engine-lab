@@ -79,8 +79,9 @@ drafter serves keep the incumbent window choice.
 
 On the Qwen block arm, adaptation also enables the source's logistic width cut after its cost
 model has observed a verify launch. An explicit `STRIX_MTP_BURST_DEPTH=0` disables that cut;
-`=1` retains its ordinary admission. Baseline disables block adaptation. The chained MTP
-drafter's burst default remains off.
+`=1` retains its ordinary admission. Baseline disables block adaptation in both halves: the
+source keeps the route's depth and every cycle, and the window owner returns to the incumbent
+choice. The chained MTP drafter's burst default remains off.
 
 - **Window choice.** The window owners the proposal can fill are ranked by expected tokens per
   millisecond. The expected tokens are the source's own per-row acceptance; the cost of an owner
@@ -98,6 +99,9 @@ drafter's burst default remains off.
   route's own drafts in tokens per millisecond. After a short warm-up the route's drafter is
   probed for a few cycles; the faster arm keeps the cycles and the other is probed again at a
   doubling interval. A new sequence starts with the block source.
+- **Sequence start.** A served request and the request after an abandoned cycle start from the
+  configured prior: block source, gear B8 and no acceptance history, also when the request
+  begins at the position the previous one ended.
 
 The exit record `strix-dflash-speculation/v1` carries an `adaptive` object (rounds per gear,
 cycles left to the route's drafter, switches, probes and both measured rates) when the switch

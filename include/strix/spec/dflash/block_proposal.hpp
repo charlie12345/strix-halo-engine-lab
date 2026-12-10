@@ -253,9 +253,8 @@ public:
                 return enter(Mode::owner, hold_);
         }
     }
-    // The sequence was abandoned or restarted elsewhere: the next cycle is not a sample of either arm.
-    void untimed() noexcept { untimed_ = std::max<std::uint32_t>(untimed_, 1U); }
-    // Another sequence (the next request of a served lane): its text is judged afresh, block source first.
+    // Another sequence (the next request of a served lane, or the one after an abandoned cycle): its text is
+    // judged afresh, block source first.
     void restart() noexcept {
         mode_ = Mode::block;
         block_ = owner_ = Arm{};
@@ -339,7 +338,8 @@ public:
         drafted_ = false;
         if (stats_.failed || depth == 0U) return decline({});
         // Reset before arbitration and depth selection: a new request must not inherit the previous
-        // request's owner arm, B4 gear or acceptance history even for its first proposal.
+        // request's owner arm, B4 gear or acceptance history even for its first proposal. The owner states a new
+        // request (begin_sequence) and an abandoned one (abandoned); the position test covers an owner that does not.
         if (adaptation_.enabled && timed_ && position != last_end_) restart_adaptation();
         bool gear_limited = false;
         // The owner's arm holds the cycles (or is being probed): its own drafts run this one.
@@ -424,11 +424,24 @@ public:
         }
     }
 
+    // The owner's request ends with an abandoned cycle (a failed cycle, a refused selection), so the next proposal
+    // belongs to another sequence wherever it starts: the arm, the gear and the acceptance are forgotten here, not
+    // left to the position test of propose(), which an abandoned cycle (no commit to compare against) cannot arm.
     void abandoned() noexcept override {
         drafted_ = false;
         synced_ = false;
         timed_ = false;
-        if (arbiter_) arbiter_->untimed();
+        if (adaptation_.enabled) restart_adaptation();
+    }
+
+    // Another request on this lane (spec::BlockProposer::begin_sequence): the drafter restarts at its first
+    // proposal and the adaptive width starts from its configured prior, also when the request begins at the
+    // position the previous one ended.
+    void begin_sequence() noexcept override {
+        drafted_ = false;
+        synced_ = false;
+        timed_ = false;
+        if (adaptation_.enabled) restart_adaptation();
     }
 
     [[nodiscard]] const BlockProposalStats& stats() const noexcept { return stats_; }
@@ -437,7 +450,11 @@ public:
 private:
     void restart_adaptation() noexcept {
         if (gear_) gear_->reset();
-        if (arbiter_) arbiter_->restart();
+        if (arbiter_) {
+            arbiter_->restart();
+            stats_.block_tokens_per_ms = stats_.owner_tokens_per_ms = 0.0;
+            stats_.arm = SourceArbiter::mode_name(arbiter_->mode());
+        }
         // Reuse the allocated row storage; no allocation in this noexcept path.
         rows_.reset();
         timed_ = false;

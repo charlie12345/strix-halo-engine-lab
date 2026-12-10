@@ -71,6 +71,11 @@ inline constexpr std::array yarn_environment_rules{
     // inert and admitted; yarn_mtp_environment_refusal refuses "1" with --mtp until the YaRN reader-ticket lifetime across its deferred completion is audited.
     YarnEnvironmentRule{"STRIX_MTP_DEVICE_HANDOFF", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_WINDOW_GRAPH", YarnEnvironmentClass::nonrotary, "0|1"},
+    // --no-graph exports these two with the window graph switch above (apps/hip_decode_options.cpp). OFF keeps the
+    // eager launches of the cohort acceptance and of the block drafter; neither graph was audited for YaRN, so only
+    // the restoration is admitted.
+    YarnEnvironmentRule{"STRIX_MTP_COHORT_ACCEPT_GRAPH", YarnEnvironmentClass::off_switch, "0"},
+    YarnEnvironmentRule{"STRIX_DFLASH_GRAPH", YarnEnvironmentClass::off_switch, "0"},
     YarnEnvironmentRule{"STRIX_MTP_RESIDENT_WINDOW", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_DEVICE_ACCEPT", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_CONTINUATION", YarnEnvironmentClass::nonrotary, "0|1"},

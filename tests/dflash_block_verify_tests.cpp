@@ -849,6 +849,78 @@ void controller_hooks() {
     check(out.tokens.empty(), "hooks: a stopped source proposes nothing");
 }
 
+// A new request never inherits the previous request's arm, gear or acceptance: after an abandoned cycle (whose
+// request ends there) and at an explicit sequence start, also when the next request begins at the position the
+// previous one ended, where the position rule of propose() sees one continuing sequence.
+void adaptive_sequence_reset() {
+    using Mode = strix::spec::dflash::SourceArbiter::Mode;
+    strix::spec::dflash::BlockAdaptation adaptation;
+    adaptation.enabled = true;
+    adaptation.burst = burst_policy();
+    adaptation.warm_rounds = 6U;  // the gear reaches B4 (fourth short round) before the owner's first probe
+    enum class Start { continued, abandoned, sequence };
+    for (const auto start : {Start::continued, Start::abandoned, Start::sequence}) {
+        BlockProposalController<HookOps> c(HookOps{}, adaptation);
+        double now = 1000.0;
+        c.set_clock([&now] { return now; });
+        BlockProposal out;
+        std::uint64_t position = 100U;
+        const std::vector<std::uint32_t> one{9U}, four{9U, 9U, 9U, 9U};
+        // Every block is rejected at row 0 (1 id a cycle); the owner's own drafts publish 4 ids in the same time.
+        for (unsigned cycle = 0U; cycle < 40U; ++cycle) {
+            if (c.gear_block() == 4U && c.arbiter()->mode() == Mode::owner) break;
+            c.propose(9U, position, 7U, out);
+            const bool ours = !out.tokens.empty();
+            const auto& emitted = ours ? one : four;
+            now += 1.0;
+            c.committed(BlockCycle{9U, position, emitted, static_cast<std::uint32_t>(out.tokens.size()), 0U, ours});
+            position += emitted.size();
+        }
+        check(c.gear_block() == 4U && c.arbiter()->mode() == Mode::owner && c.row_acceptance().at(0U) < 0.3 &&
+                  c.stats().arm == "owner",
+              "sequence: a text the block source misses ends in B4 with the owner's arm and a low acceptance");
+        if (start == Start::abandoned) c.abandoned();
+        if (start == Start::sequence) c.begin_sequence();
+        const auto restarts = c.stats().restarts;
+        // The next proposal is asked exactly where the last commit ended.
+        c.propose(9U, position, 7U, out);
+        if (start == Start::continued) {
+            check(out.tokens.empty() && c.gear_block() == 4U && c.arbiter()->mode() == Mode::owner,
+                  "sequence: the same sequence keeps what it learned");
+            continue;
+        }
+        const char* const what = start == Start::abandoned
+            ? "sequence: an abandoned cycle forgets the arm, the gear and the acceptance"
+            : "sequence: a new sequence at the old end forgets the arm, the gear and the acceptance";
+        check(c.arbiter()->mode() == Mode::block && c.gear_block() == 8U && c.stats().arm == "block" &&
+                  c.stats().block_tokens_per_ms == 0.0 && c.stats().owner_tokens_per_ms == 0.0,
+              what);
+        check(out.tokens.size() == 7U && out.acceptance.size() == 7U && out.acceptance[0] > 0.599 &&
+                  out.acceptance[0] < 0.601 && out.acceptance[6] > 0.599 && out.acceptance[6] < 0.601,
+              "sequence: its first proposal has the B8 depth at the prior acceptance");
+        check(c.stats().restarts == restarts + 1U, "sequence: the drafter restarts at its anchor");
+        // The fresh arbiter warms up again: the six rounds of this sequence all go to the block source.
+        for (unsigned round = 0U; round < 5U; ++round) {
+            now += 1.0;
+            c.committed(BlockCycle{9U, position, four, 7U, 3U, true});
+            position += four.size();
+            c.propose(9U, position, 7U, out);
+            check(!out.tokens.empty(), "sequence: the block source keeps its warm rounds");
+        }
+    }
+    // Off: nothing adaptive exists, and both calls leave the fixed-prior acceptance as it was.
+    BlockProposalController<HookOps> off(HookOps{});
+    BlockProposal out;
+    off.propose(9U, 10U, 7U, out);
+    const std::vector<std::uint32_t> one{9U};
+    off.committed(BlockCycle{9U, 10U, one, 7U, 0U, true});
+    const auto learned = off.row_acceptance().at(0U);
+    off.abandoned();
+    off.begin_sequence();
+    check(learned < 0.6 && off.row_acceptance().at(0U) == learned && off.arbiter() == nullptr && off.gear_block() == 0U,
+          "sequence: without the adaptive width the incumbent acceptance is kept");
+}
+
 }  // namespace
 
 int main() {
@@ -863,6 +935,7 @@ int main() {
     adaptive_acceptance();
     adaptive_arbiter();
     adaptive_identity();
+    adaptive_sequence_reset();
     if (failures != 0) {
         std::fprintf(stderr, "dflash block verify tests: %d failure(s)\n", failures);
         return 1;

@@ -172,7 +172,8 @@ __global__ __launch_bounds__(256) void rot_lut_rows_down_kernel(RotLutRowsBank b
     for (std::uint32_t r = band_begin; r < band_end; ++r) {
         const float* w = route_weights.at(r, 0U);
         float current = 0.0F;
-        for (std::uint32_t s = 0; s < top_k; ++s) current = current + sums[(r - band_begin) * top_k + s] * w[s];
+        for (std::uint32_t s = 0; s < top_k; ++s)
+            current = __fadd_rn(current, __fmul_rn(sums[(r - band_begin) * top_k + s], w[s]));
         accumulation.at(r, 0U)[out] = current;
     }
 }

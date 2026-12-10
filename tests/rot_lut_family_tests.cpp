@@ -414,6 +414,17 @@ void test_families(const std::string& dir) {
         check(!strix::hy4::bind_rot_lut_pack(one, Name::fast, out).enabled(), "Hy4 launch hook: off by default");
         check(contains(refusal_of([&] { static_cast<void>(strix::hy4::bind_rot_lut_pack(two, Name::fast, out, path)); }), "2 GGUF parts"),
             "Hy4 launch hook: a split checkpoint is refused by name");
+        // The off spellings bind nothing on any part count; `auto` on a split checkpoint declines, never throws.
+        for (const char* off : {"0", "off", "OFF", "false", "no", "none"})
+            check(!strix::hy4::bind_rot_lut_pack(two, Name::fast, out, off).enabled() &&
+                      !strix::hy4::bind_rot_lut_pack(one, Name::fast, out, off).enabled(),
+                "Hy4 launch hook: an off spelling binds nothing");
+        std::ostringstream split;
+        check(!strix::hy4::bind_rot_lut_pack(two, Name::fast, split, "auto").enabled() && contains(split.str(), "2 GGUF parts"),
+            "Hy4 launch hook: auto on a split checkpoint is a recorded decline");
+        std::ostringstream quiet;
+        check(!strix::hy4::bind_rot_lut_pack(two, Name::standard, quiet, "auto").enabled() && quiet.str().empty(),
+            "Hy4 launch hook: auto on a split checkpoint is silent on a tier discovery does not look at");
     }
     // ERNIE: real schema names.
     {

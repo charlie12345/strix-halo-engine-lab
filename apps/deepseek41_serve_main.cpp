@@ -873,6 +873,17 @@ public:
         }
         return ok;
     }
+    // Teardown: a persistent prefill lease's Channel leaves the pair transport first, explicitly, before the caches and
+    // the prefill go (and always before the communicator that owns the transport, which outlives this object).
+    ~SlotPrefill() {
+        if (!prefill_) return;
+        try {
+            prefill_->release_lease();
+        } catch (...) {  // a task still open: the prefill's destructor drops the Channel once the task is gone
+        }
+    }
+    SlotPrefill(const SlotPrefill&) = delete;
+    SlotPrefill& operator=(const SlotPrefill&) = delete;
     [[nodiscard]] bool has_cache() const noexcept { return cache_ != nullptr; }
     void set_moe_chunk_rows(std::uint32_t r) noexcept { moe_chunk_rows_ = r; }
     [[nodiscard]] std::uint64_t weight_bytes() const noexcept { return prefill_->weight_bytes(); }  // loaded (owned) by the prefill

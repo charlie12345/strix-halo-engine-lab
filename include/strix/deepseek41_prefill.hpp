@@ -359,6 +359,11 @@ public:
     // > 1 a cone run computes no teacher rows, only its last row's logits: the quality runner's gate mode prefills with
     // the cone and teacher-forces the continuation (extend) without it.
     void set_cone(bool on);
+    // Drops the Channel a persistent transport lease keeps between runs (STRIX_DS41_PREFILL_LEASE_PERSIST): its progress
+    // thread ends and its slots leave the transport. Call it before the communicator's transport is rebuilt, reconnected
+    // or torn down while this prefill lives; the destructor does the same. The peer learns of it at the next leased run
+    // and starts a fresh Channel with this rank. Not during a task (std::logic_error). Nothing to do without one.
+    void release_lease();
     // Re-resolve the per-object STRIX_DS41_PREFILL_* / DENSE_* switches from the current environment and the construction options (resident runner arms); allocation and weight-layout switches are not touched.
     void apply_levers();
     // The whole prompt from position 0 (a fresh sequence).

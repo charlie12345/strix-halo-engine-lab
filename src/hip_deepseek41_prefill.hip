@@ -1348,7 +1348,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
 DevicePrefill::~DevicePrefill() {
     if (!impl_) return;
     if (impl_->prefetch.joinable()) impl_->prefetch.join();
-    try { impl_->lease.reset(); } catch (...) {}  // a resident Channel ends its progress before the streams go
+    (void)impl_->lease.reset_if_idle();  // a resident Channel ends its progress before the streams go
     for (auto& ln : impl_->lanes) {
         if (ln.done != nullptr) (void)hipEventDestroy(ln.done);
         if (ln.stream != nullptr) (void)hipStreamDestroy(ln.stream);
@@ -1542,6 +1542,9 @@ struct PrefillTask::State {
         if (!ok) {
             m->cancel_broken = true;  // the sequence's state is partial
             m->defer_next = 0;
+            // an error path: a resident Channel of an earlier leased run is dropped too (the peer is told at the next
+            // leased run and starts fresh with this rank)
+            (void)m->lease.reset_if_idle();
             try {
                 drain();
             } catch (...) {
@@ -1698,6 +1701,11 @@ void DevicePrefill::apply_levers() {
     if (o.fast_attention && o.fast_attention_flash) m.prepare_flash_mirrors();
     m.options = o;
     m.broken = true;  // like set_precision_for_new_sequence: the next run() starts a new sequence
+}
+
+void DevicePrefill::release_lease() {
+    if (impl_->task) throw std::logic_error("deepseek41 prefill: release_lease during a prefill task");
+    impl_->lease.reset();
 }
 
 void DevicePrefill::set_dense_select(bool on) {
@@ -2204,19 +2212,39 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     lease_request.distributed = m.distributed();
     lease_request.task = m.task != nullptr;
     const auto lease_decision = prefill_lease::resolve(lease_request);
+    // Pair the two ranks' Channels before the transport changes hands (strix/deepseek41_prefill_lease.hpp): each offers
+    // the generation it could reuse on this transport, stream and rank; both reuse it only if both offer the same one,
+    // else both make the next generation (also the Channel's wire epoch). One control exchange per leased run.
+    const prefill_lease::Binding lease_binding{&m.options.communicator->transport(), st, me};
+    prefill_lease::Offer lease_peer;
+    if (lease_decision.effective) {
+        const auto mine = m.lease.offer(lease_decision, lease_binding).wire();
+        std::array<std::uint64_t, 3> other{};
+        try {
+            m.options.communicator->exchange_host(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(other)),
+                                                  dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x6C736531U, P0});
+        } catch (...) {
+            (void)m.lease.reset_if_idle();  // the pair's state is unknown: never reuse this Channel
+            throw;
+        }
+        lease_peer = prefill_lease::Offer::from_wire(other);
+    }
     prefill_lease::Scope<prefill_xport::Exchange> lease_scope(m.lease);  // yields after the Channel's users below are gone
     prefill_xport::Exchange* const prefill_channel = m.lease.acquire(
-        lease_decision, [&] { m.options.communicator->release_transport(st); },
-        [&] {
+        lease_decision, lease_peer, [&] { m.options.communicator->release_transport(st); },
+        [&](std::uint64_t generation) {
             prefill_xport::Exchange::Options opt;
             opt.rank = me;
+            opt.epoch = generation;  // a stale peer Channel is refused by its first trailer, not by the drain deadline
             opt.stream = st;
             opt.capacity = std::size_t{16} << 20U;
             opt.depth = 4;
             return std::make_unique<prefill_xport::Exchange>(m.options.communicator->transport(), opt);
         });
     if (lease_decision.requested)
-        std::fprintf(stderr, "ds41 prefill lease: requested=1 effective=%u reason=%s\n", prefill_channel ? 1U : 0U, lease_decision.reason);
+        std::fprintf(stderr, "ds41 prefill lease: requested=1 effective=%u reason=%s%s%s generation=%llu\n", prefill_channel ? 1U : 0U,
+                     lease_decision.reason, prefill_channel ? " pairing=" : "", prefill_channel ? m.lease.last_pairing().reason : "",
+                     static_cast<unsigned long long>(m.lease.generation()));
     prefill_xport::Runtime prefill_runtime;
     prefill_xport::Communicator prefill_wire(m.options.communicator, prefill_channel, prefill_runtime);
     using PrefillRawCommunicator = prefill_xport::Communicator;

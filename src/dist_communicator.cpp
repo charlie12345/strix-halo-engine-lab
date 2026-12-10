@@ -4,6 +4,7 @@
 #include "strix/hip_check.hpp"
 #include "strix/pinned_host.hpp"
 #include "strix/dist/gpu_direct.hpp"
+#include "strix/dist/gpu_direct_copy.hpp"  // enqueue_read_test: the load of STRIX_DIST_ROUTE=auto_loaded
 #include "strix/dist/host_copy.hpp"
 #include "strix/dist/transport_spec.hpp"
 #include "dist_crc32c_parallel.hpp"
@@ -2709,10 +2710,57 @@ void Communicator::configure_routes() {
         routes_ = {Route{max_bytes_, false, 0}, Route{SIZE_MAX, true, 0}};
         return;
     }
-    if (mode != "auto") {
+    // auto_loaded: the same measurement as auto, taken in the regime the routes are used in. A memory-read load
+    // runs on the device meanwhile (large exchanges overlap prefill compute, and the paths lose different amounts of
+    // their idle rate under it), and the small grid points leave a 200 us idle gap before each timed exchange (decode
+    // exchanges come after a compute gap, not back to back). Both ranks run it (each loads its own device).
+    const bool loaded = mode == "auto_loaded";
+    if (mode != "auto" && !loaded) {
         set_routes(mode);
         return;
     }
+    struct RouteLoad {
+        const std::size_t bytes = std::size_t{128} << 20U;  // larger than the caches: every pass reads DRAM
+        const unsigned passes = 32U, blocks = 24U;          // launches per batch; workgroups per launch
+        hipStream_t stream{};
+        void *ring = nullptr, *sink = nullptr;
+        std::array<hipEvent_t, 2> tail{};
+        std::array<bool, 2> queued{};
+        bool on = false;
+        void start() {
+            check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "route load stream");
+            check(hipMalloc(&ring, bytes), "route load buffer");
+            check(hipMalloc(&sink, 64U), "route load sink");
+            check(hipMemsetAsync(ring, 0x3C, bytes, stream), "route load buffer");
+            for (auto& e : tail) check(hipEventCreateWithFlags(&e, hipEventDisableTiming), "route load event");
+            on = true;
+            feed();
+        }
+        // Two batches are kept queued: a batch that finished is queued again, so the device never runs out of load
+        // during a timed exchange (a batch is tens of milliseconds, the longest grid point a few).
+        void feed() {
+            if (!on) return;
+            for (std::size_t i = 0; i < tail.size(); ++i) {
+                if (queued[i]) {
+                    const auto e = hipEventQuery(tail[i]);
+                    if (e == hipErrorNotReady) continue;
+                    check(e, "route load");
+                }
+                for (unsigned pass = 0; pass < passes; ++pass) enqueue_read_test(ring, ring, bytes, 1, blocks, sink, stream);
+                check(hipEventRecord(tail[i], stream), "route load event");
+                queued[i] = true;
+            }
+        }
+        ~RouteLoad() {
+            if (stream) (void)hipStreamSynchronize(stream);
+            for (auto e : tail)
+                if (e) (void)hipEventDestroy(e);
+            if (ring) (void)hipFree(ring);
+            if (sink) (void)hipFree(sink);
+            if (stream) (void)hipStreamDestroy(stream);
+        }
+    } load;
+    if (loaded) load.start();
     routes_ = {Route{SIZE_MAX, true, 0}};
     std::vector<std::size_t> grid;
     for (std::size_t g : {std::size_t{64}, std::size_t{1024}, std::size_t{4096}, std::size_t{20480}, std::size_t{65536}, std::size_t{163840},
@@ -2741,6 +2789,13 @@ void Communicator::configure_routes() {
             std::vector<double> t;
             for (unsigned k = 0; k < iterations + 2U; ++k) {
                 check(hipStreamSynchronize(s), "route calibration");
+                if (loaded) {
+                    load.feed();
+                    if (g <= 163840U)
+                        for (const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(200);
+                             std::chrono::steady_clock::now() < until;)
+                            cpu_relax();
+                }
                 const auto t0 = std::chrono::steady_clock::now();
                 const Tag tag{static_cast<std::uint32_t>(TagKind::control), 0xCA11U, round++};
                 if (c.direct) {

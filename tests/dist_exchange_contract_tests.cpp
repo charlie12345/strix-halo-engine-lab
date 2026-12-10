@@ -54,6 +54,8 @@ namespace strix::dist {
 void enqueue_host_d2h_copy(void* mapped_host, const void* device, std::size_t bytes, hipStream_t) {
     std::memcpy(mapped_host, device, bytes);
 }
+// The route calibration's load kernel (STRIX_DIST_ROUTE=auto_loaded) has no host form: nothing to read here.
+void enqueue_read_test(const void*, void*, std::size_t, int, unsigned, void*, hipStream_t) {}
 } // namespace strix::dist
 
 namespace {

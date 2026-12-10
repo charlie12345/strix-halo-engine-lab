@@ -433,6 +433,10 @@ struct HttpServer::Impl {
             }
             // The body may take one more second per started MiB on top of the request deadline (>= 1 MiB/s).
             if (deadline) *deadline += std::chrono::seconds(static_cast<long>((length + (1U << 20U) - 1U) >> 20U));
+            // Validate framing and reserve capacity first, then unblock clients waiting to send their body.
+            if (length > 0U && std::any_of(request.headers.begin(), request.headers.end(), [](const auto& h) {
+                    return h.first == "expect" && lower(h.second) == "100-continue";
+                }) && !connection.send_all("HTTP/1.1 100 Continue\r\n\r\n")) return;
             while (buffer.size() < length) {
                 const auto read = receive();
                 if (read == Read::late) { too_late(); return; }

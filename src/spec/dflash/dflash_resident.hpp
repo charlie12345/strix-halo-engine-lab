@@ -2808,12 +2808,12 @@ private:
                                   unary_.data(), cand_.data()}, stream_, "DFlash top-k merge");
     }
 
-    // STRIX_DFLASH_TOPK_ONEPASS (exact, default OFF): HIP runs row_ops::TopOnePass (scan + merge, one launch), CUDA
-    // runs TopChunks + TopMergeRows. Bitwise equal to the staged path (tests/spec_dflash_rows_tests.cpp,
-    // tests/hip_dflash_topk_onepass_tests.hip). Read once, one receipt line.
+    // STRIX_DFLASH_TOPK_ONEPASS (exact, default ON; =0 restores the staged merge): HIP runs row_ops::TopOnePass
+    // (scan + merge, one launch), CUDA runs TopChunks + TopMergeRows. Bitwise equal to the staged path
+    // (tests/spec_dflash_rows_tests.cpp, tests/hip_dflash_topk_onepass_tests.hip). Read once, one receipt line.
     [[nodiscard]] static bool topk_onepass() {
         static const bool on = [] {
-            const bool v = envcfg::flag("STRIX_DFLASH_TOPK_ONEPASS", false, EnvFlagMatch::exact);
+            const bool v = envcfg::flag("STRIX_DFLASH_TOPK_ONEPASS", true, EnvFlagMatch::exact);
             std::fprintf(stderr, "strix-dflash-topk/v1 onepass=%u\n", v ? 1U : 0U);
             return v;
         }();

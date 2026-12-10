@@ -288,7 +288,7 @@ struct KQuantPromptRows {
 void reserve_kquant_prompt(unsigned rows, unsigned hidden, unsigned intermediate, unsigned experts, unsigned top_k,
     bool compact_bf16 = false, bool compact_activation = false);
 void enqueue_kquant_prompt(const KQuantPromptRows&, hipStream_t);
-// PF-2: STRIX_QPF2K_MOE_FUSED_INJECT (governed flag, default off, read once).
+// PF-2: STRIX_QPF2K_MOE_FUSED_INJECT (governed flag, default on, =0 off, read once).
 [[nodiscard]] bool kquant_prompt_fused_inject_enabled();
 // The merge the last enqueue_kquant_prompt left unlaunched (null: none). Its operands stay valid until the next
 // enqueue_kquant_prompt; exactly one of the three calls below ends it (each returns whether one was pending).

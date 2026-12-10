@@ -510,12 +510,13 @@ void test_terminal_paths() {
     auto r = at(s, "requests").as_array()[0];
     check(at(r, "status").as_string() == "error" && at(r, "error").as_string() == "engine failure" && at(r, "stop_reason").as_string().empty(),
           "error record");
-    // engine error, stream: an error event before the final chunk, no second response
+    // engine error, stream: content, the error event, [DONE]; no finish_reason chunk, no second response
     rig.engine.next({{5}, "engine failure"});
     Writer b;
     rig.api.handle(post("/v1/chat/completions", kChat + R"(,"stream":true})"), b);
     const auto ev = b.events();
-    check(ev.size() == 4U && at(at(ev[1], "error"), "message").as_string() == "engine failure", "stream error event");
+    check(ev.size() == 3U && at(at(ev[1], "error"), "message").as_string() == "engine failure" && ev[2].is_null(),
+          "stream error event, then [DONE]");
     check(b.status == 200 && b.body.empty(), "no second response after the stream started");
     // stream start fails: cancelled record
     rig.engine.next({{5, 6, kEos}});

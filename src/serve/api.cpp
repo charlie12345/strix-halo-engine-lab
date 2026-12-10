@@ -424,6 +424,8 @@ public:
         writer_.send(status, type, body, headers);
     }
     bool begin_stream(int status, std::string_view type, const Headers& headers = {}) override {
+        // Even a throwing writer may already have sent SSE headers. Let the server close that connection.
+        stream_started_ = true;
         const bool ok = writer_.begin_stream(status, type, headers);
         if (!ok) scope_.observation.delivered = false;
         return ok;
@@ -436,12 +438,14 @@ public:
     }
     void end_stream() override { if (scope_.observation.delivered) writer_.end_stream(); }
     bool client_gone() const override { return writer_.client_gone(); }
+    bool stream_started() const noexcept { return stream_started_; }
     void add_response_header(std::string name, std::string value) override {
         writer_.add_response_header(std::move(name), std::move(value));
     }
 private:
     HttpResponseWriter& writer_;
     ApiRequestScope& scope_;
+    bool stream_started_ = false;
 };
 template<class F> decltype(auto) family_call(F&& f, bool legacy_errors = false) {
     try { return f(); }
@@ -2122,11 +2126,13 @@ struct ApiService::Impl {
             Json detail = Json::object(); detail.set("message", Json(outcome.error)); detail.set("type", Json("server_error"));
             error.set("error", std::move(detail));
             if (config.session_error_envelope && named_session(body)) { const auto failure=session_failure(outcome.error); error=session_error(failure.code,outcome.error); }
+            if (spec) error.set("strix", receipt(&outcome, note, body, limit, sampling_params, spec));
             writer.write("data: " + error.dump() + "\n\n");
-            if (config.compact_chat_envelope && !config.timed_completion_envelope) {
-                writer.write("data: [DONE]\n\n");response.end_stream();finish_entry(entry,outcome);return;
-            }
-        } else if (splitter.saw_tools() || (outcome.family && !outcome.streamed_tools && outcome.family->parsed.tool_calls.size())) {
+            // A failed stream ends with its error event: no finish_reason chunk, which a client would read as a
+            // complete (or merely truncated) answer.
+            writer.write("data: [DONE]\n\n");response.end_stream();finish_entry(entry,outcome);return;
+        }
+        if (splitter.saw_tools() || (outcome.family && !outcome.streamed_tools && outcome.family->parsed.tool_calls.size())) {
             const auto parsed = parsed_output(outcome, prompt);
             if (parsed.tool_calls.size()) {
                 auto calls = tool_calls_json(parsed.tool_calls);
@@ -2575,13 +2581,16 @@ struct ApiService::Impl {
             finish_entry(entry, outcome);
             return;
         }
-        // An engine failure is an error event on every envelope, as on chat: without it the terminal chunk reads as a
-        // normal completion (an "error" finish is public "length").
         if (!outcome.error.empty()) {
+            // Every engine: a failed stream ends with its error event and no finish_reason chunk.
             Json detail=Json::object(); detail.set("message",Json(outcome.error)); detail.set("type",Json("server_error"));
             Json error=Json::object(); error.set("error",std::move(detail));
             if (config.session_error_envelope && named_session(body)) { const auto failure=session_failure(outcome.error); error=session_error(failure.code,outcome.error); }
             writer.write("data: "+error.dump()+"\n\n");
+            writer.write("data: [DONE]\n\n");
+            response.end_stream();
+            finish_entry(entry, outcome);
+            return;
         }
         writer.write("data: " + chunk("", Json(outcome.finish == "cancelled" ? "stop" : outcome.finish), true, &outcome).dump() + "\n\n");
         if (config.timed_completion_envelope && include_usage) {
@@ -2830,7 +2839,7 @@ struct ApiService::Impl {
         };
         auto outcome = drive(ticket, stops, [&](const std::string& text) { return send_deltas(splitter.push(text)); },
             [&] { return !response.client_gone(); }, [&] { return writer.idle(*ticket); }, spec, send_deltas);
-        if (named_session(body) && !outcome.error.empty()) {
+        if (!outcome.error.empty()) {  // every request, named session or not: an error event, no message_stop
             auto error = stream_error(outcome, true);
             if (config.stream_receipts || spec) error.set("strix", receipt(&outcome, note, body, limit, sampling_params, spec));
             writer.write("event: error\ndata: " + error.dump() + "\n\n");
@@ -3216,11 +3225,14 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
         } else throw ApiError(404, impl.config.timed_completion_envelope ? "server_error" : "not_found_error",
             std::string(impl.config.timed_completion_envelope ? "no route " : "unknown route ") + request.path);
     } catch (const ollama::RequestError& e) {
+        if (response.stream_started()) throw;
         if (e.status() >= 500 && e.status() != 501) impl.record(RecentRequest{"", request.path, "error", unix_now()});
         response.send(e.status(), "application/json", ollama::error_body(e.what()));
     } catch (const SessionApiError& e) {
+        if (response.stream_started()) throw;
         response.send(e.status,"application/json",session_error(e.code,e.what()).dump());
     } catch (const ApiError& e) {
+        if (response.stream_started()) throw;
         RecentRequest entry{"", request.path, "error", unix_now()};
         if (e.status() >= 500) {
             impl.record(entry);
@@ -3229,6 +3241,7 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
         }
         response.send(e.status(), "application/json", error_body(e));
     } catch (const std::exception& e) {
+        if (response.stream_started()) throw;
         impl.record(RecentRequest{"", request.path, "error", unix_now()});
         std::fprintf(stderr, "strix-http-error/v1 status=500 path=%s error=%s\n", request.path.c_str(), e.what());
         response.send(500, "application/json", error_body(ApiError(500, anthropic ? "api_error" : "server_error", e.what())));

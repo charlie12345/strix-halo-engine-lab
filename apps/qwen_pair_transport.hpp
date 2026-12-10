@@ -41,7 +41,9 @@ private:
         options.usb.rank = rank;
         options.spellings = {"usb4auto", "usb4gpu", "usb4-auto", false, false, false};
         const char* value = transport ? transport : ::strix::levers::raw("STRIX_QWEN_PF_PIPE_TRANSPORT");
-        std::string spec = value ? value : "usb4gpu";
+        // Unset on a USB4 pair: the striped host path (usb4auto), the route of the two-node device receipt and the
+        // default the deployment and resident bindings already resolve; --transport usb4gpu selects the device exchange.
+        std::string spec = value ? value : "usb4auto";
         if (host_only && spec == "usb4gpu") spec = "usb4auto";
         if (spec == "tcp") {
             const char* peer = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_PEER");

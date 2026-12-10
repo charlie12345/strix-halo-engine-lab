@@ -1536,6 +1536,8 @@ static int run_decode_entry(
     strix::q8_weight_projection_organization::validate_decode_layout(strix::qwen::profile::q8_layout(options.product_profile),
         planes4_tensors, options.residency == strix::HipModelResidencyMode::resident_copy);
     auto model = strix::qwen_description::resolve_described_model(info);
+    // The served model name is the resolved contract's unless --http-model-id states one.
+    if (!options.http_model_id_explicit) options.http_model_id = std::string(model.name);
     strix::decode_cli::resolve_mtp_decode_policies(options, model);
     // Opt-in KV identity: every state size, layout/execution identity and launcher derives from it.
     model.attention_kv_storage = options.attention_kv_storage;
@@ -6987,6 +6989,7 @@ static int run_decode_entry(
                 pair_cut_text.c_str(), pair_cut_env ? "explicit" : (pair_cost_env ? "cost-model" :
                     strix::qwen_pp::default_cut_is_measured(pair_geometry)
                         ? (pair_policy && pair_policy->half_cut.on ? "measured-default-half" : "measured-default")
+                        : strix::qwen_pp::default_whole_cut_is_measured(pair_geometry) ? "measured-default"
                         : "geometry-scaled-default"),
                 static_cast<unsigned long long>(pair_bucket), pair_prediction.a * static_cast<double>(options.tokens.size()),
                 pair_prediction.b * static_cast<double>(options.tokens.size()), pair_cost_env ? "compute-only" : "unavailable");

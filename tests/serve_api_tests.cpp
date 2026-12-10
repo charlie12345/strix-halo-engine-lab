@@ -157,6 +157,7 @@ public:
         const auto ids = tokenizer_->encode(script, true);
         GenerationStats stats;
         stats.prompt_tokens = job.prompt.size();
+        if (prompt.find("BAD_RECEIPT") != std::string::npos) stats.engine_extra.emplace_back("broken", "{");
         stats.sampling = "greedy";
         std::optional<strix::TokenSampler> sampler;
         std::vector<float> logits;
@@ -1547,6 +1548,27 @@ int main(int argc, char** argv) try {
             return raw;
         };
         {
+            // The body is deliberately withheld until the interim response arrives. Mixed-case headers/values
+            // must work, and the final reply must leave HTTP keep-alive framing intact for the next request.
+            const TestSocket fd = connect_local();
+            const std::string head = "POST /ok HTTP/1.1\r\nHost: x\r\neXpEcT: 100-CoNtInUe\r\nContent-Length: 5\r\n\r\n";
+            (void)socket_send(fd, head.data(), head.size(), MSG_NOSIGNAL);
+            std::string interim;
+            char byte = 0;
+            while (!interim.ends_with("\r\n\r\n") && interim.size() < 4096U && ::recv(fd, &byte, 1, 0) == 1)
+                interim.push_back(byte);
+            check(interim == "HTTP/1.1 100 Continue\r\n\r\n", "100 Continue arrives before the request body");
+            if (interim == "HTTP/1.1 100 Continue\r\n\r\n") {
+                const std::string rest = "helloGET /ok HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+                (void)socket_send(fd, rest.data(), rest.size(), MSG_NOSIGNAL);
+                const auto raw = read_all(fd);
+                const auto first = raw.find("HTTP/1.1 200 OK");
+                check(first != std::string::npos && raw.find("HTTP/1.1 200 OK", first + 1U) != std::string::npos,
+                      "100 Continue preserves the final response and next request");
+            }
+            close_socket(fd);
+        }
+        {
             const TestSocket fd = connect_local();
             const std::string partial = "GET /ok HTTP/1.1\r\nHo";
             (void)socket_send(fd, partial.data(), partial.size(), MSG_NOSIGNAL);
@@ -1832,6 +1854,40 @@ int main(int argc, char** argv) try {
     std::thread http_thread([&] { server.serve(); });
     std::thread engine_thread([&] { queue.run(engine); });
     const std::string auth = "Authorization: Bearer secret\r\n";
+    {
+        // A terminal receipt parse throws inside ApiService after SSE headers. The API must let the server close
+        // the connection, rather than swallowing the exception and answering a pipelined request inside the SSE.
+        for (const auto* path : {"/v1/completions", "/v1/chat/completions", "/v1/messages"}) {
+            const TestSocket fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            sockaddr_in address{};
+            address.sin_family = AF_INET;
+            address.sin_port = htons(port);
+            ::inet_pton(AF_INET, "127.0.0.1", &address.sin_addr);
+            check(::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0, "API exception client connects");
+            set_receive_timeout(fd, 3);
+            const std::string body = std::string_view(path) == "/v1/completions"
+                ? R"({"prompt":"BAD_RECEIPT","stream":true,"max_tokens":4})"
+                : R"({"messages":[{"role":"user","content":"BAD_RECEIPT"}],"stream":true,"max_tokens":4})";
+            const std::string requests = std::string("POST ") + path + " HTTP/1.1\r\nHost: x\r\n" + auth
+                + "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body
+                + "GET /health HTTP/1.1\r\nHost: x\r\n" + auth + "\r\n";
+            (void)socket_send(fd, requests.data(), requests.size(), MSG_NOSIGNAL);
+            std::string raw;
+            char buffer[4096];
+            bool eof = false;
+            for (;;) {
+                const auto n = ::recv(fd, buffer, sizeof(buffer), 0);
+                if (n <= 0) { eof = n == 0; break; }
+                raw.append(buffer, static_cast<std::size_t>(n));
+            }
+            close_socket(fd);
+            const auto first = raw.find("HTTP/1.1 200 OK");
+            check(eof && first != std::string::npos && raw.find("HTTP/1.1 ", first + 1U) == std::string::npos &&
+                  raw.find("text/event-stream") != std::string::npos && !raw.ends_with("0\r\n\r\n"),
+                  std::string(path) + " API stream exception closes without reusing the connection");
+        }
+        check(http(port, "GET", "/health", "", auth).status == 200, "server survives API stream exceptions");
+    }
     {   // a handler failure keeps the UTF-8 text of its message and blanks control bytes in the 500 body
         const auto reply = http(port, "GET", "/v1/capabilities", "", auth + "X-Test-Config: throw-utf8\r\n");
         check(reply.status == 500 && reply.body.find("handler failed: caf\xc3\xa9 !") != std::string::npos,
@@ -2275,6 +2331,8 @@ int main(int argc, char** argv) try {
             if (failed) {
                 const auto events = sse_data(http(port, "POST", "/v1/chat/completions", chat.dump(), quiet).body);
                 verdict(events.back(), "failed");
+                check(at(events.back(), "error").is_object() && !events.back().find("choices"),
+                      "constraint failure retains its verdict on the error event without a finish chunk");
             }
         }
         for (const auto& headers : {auth, mode}) {
@@ -3180,8 +3238,8 @@ int main(int argc, char** argv) try {
             check(ignored.status == baseline.status && stable(ignored.body) == stable(baseline.body),
                 "disabled session field changed response bytes");
         }
-        // Unnamed streams keep the public-main wire: their code path is unchanged, and
-        // enabling session support must not change a single event (ids/timestamps aside).
+        // Enabling session support must not change unnamed stream events (ids/timestamps aside),
+        // including failures that end with an error instead of a success terminal.
         // Event lines and [DONE] verbatim; each JSON payload without its per-request ids,
         // timestamps and timing receipts, at any depth (message_start nests its message id).
         const std::function<void(Json&)> strip_volatile = [&](Json& value) {
@@ -3233,11 +3291,25 @@ int main(int argc, char** argv) try {
                 int errors = 0;
                 for (const auto& event : sse_data(wire.body)) if (const auto* error = event.find("error")) {
                     ++errors;
-                    check(error->dump() == R"({"message":"scripted failure","type":"server_error"})" &&
-                        !event.find("strix"), "unnamed chat / completions error retains exact legacy payload");
+                    if (messages)
+                        check(at(*error, "message").as_string() == "scripted failure" && at(*error, "type").as_string() == "api_error" &&
+                            at(event, "type").as_string() == "error", "unnamed messages error event payload");
+                    else
+                        check(error->dump() == R"({"message":"scripted failure","type":"server_error"})" &&
+                            !event.find("strix"), "unnamed chat/completions error retains exact legacy payload");
                 }
-                // An engine failure is reported on both OpenAI routes (completions used to end as a "length" finish).
-                check(errors == (failure && !messages ? 1 : 0), "unnamed OpenAI stream reports an engine failure once");
+                // Every route reports a failed stream: one error event and no success terminal after it.
+                check(errors == (failure ? 1 : 0), "unnamed endpoint emits exactly one error event on failure");
+                if (failure) {
+                    for (const auto& event : sse_data(wire.body))
+                        if (const auto* choices = event.find("choices")) for (const auto& choice : choices->as_array())
+                            check(at(choice, "finish_reason").is_null(), "no finish reason on a failed unnamed stream");
+                    check(wire.body.find("event: message_stop") == std::string::npos &&
+                        wire.body.find("event: message_delta") == std::string::npos &&
+                        (!messages || wire.body.find("event: error\n") != std::string::npos) &&
+                        (messages || stable_wire(wire.body).ends_with("data: [DONE]\n\n")),
+                        "failed unnamed stream ends with its error event");
+                }
             }
             }
         }

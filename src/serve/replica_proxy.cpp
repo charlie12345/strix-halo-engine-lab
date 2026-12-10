@@ -270,8 +270,30 @@ ReplicaState ReplicaProxy::probe(std::size_t replica, const std::string& connect
     request.idle_timeout_ms = config_.status_timeout_ms;
     std::string body;
     const auto result = http_fetch(request, body);
-    if (result.ok && result.head.status == 200)
-        if (auto parsed = replica_state_from_status(body)) return std::move(*parsed);
+    if (result.ok && result.head.status == 200) {
+        if (auto parsed = replica_state_from_status(body)) {
+            // Legacy status writers publish the context only through the model list. A missing model list is
+            // harmless: placement falls back to the published KV pool size.
+            if (parsed->healthy && parsed->context_tokens == 0U &&
+                (parsed->kv_bytes_per_token != 0U || config_.kv_bytes_per_token != 0U)) {
+                request.target = "/v1/models";
+                const auto models_result = http_fetch(request, body);
+                if (models_result.ok && models_result.head.status == 200) try {
+                    const auto models = parse_json(body);
+                    if (const auto* data = models.find("data"); data && data->is_array())
+                        for (const auto& model : data->as_array())
+                            if (const auto* context = model.find("context_length"); context && context->is_number()) {
+                                const double n = context->as_double();
+                                if (n >= 1.0 && n <= static_cast<double>(UINT32_MAX)) {
+                                    const auto limit = static_cast<std::uint64_t>(n);
+                                    parsed->context_tokens = parsed->context_tokens ? std::min(parsed->context_tokens, limit) : limit;
+                                }
+                            }
+                } catch (const std::exception&) { /* Optional metadata; the KV pool remains the fallback. */ }
+            }
+            return std::move(*parsed);
+        }
+    }
     return {};
 }
 
@@ -462,7 +484,7 @@ void ReplicaProxy::handle(const HttpRequest& request, HttpResponseWriter& respon
     forward(request, response);
 }
 
-ReplicaProxy::Placed ReplicaProxy::place(const RouteRequest& route, std::uint64_t excluded,
+ReplicaProxy::Placed ReplicaProxy::place(RouteRequest& route, std::uint64_t excluded,
     std::optional<std::uint64_t> turn) {
     // Selection also publishes affinity. Order both with refresh's health and affinity updates.
     const std::lock_guard lock(mutex_);
@@ -476,6 +498,7 @@ ReplicaProxy::Placed ReplicaProxy::place(const RouteRequest& route, std::uint64_
     placed.replica = router_.place(route, states_, excluded);
     placed.reason = router_.last_reason();
     if (placed.replica != kNoReplica) {
+        route.kv_bytes_required = estimated_kv_bytes(route, states_[placed.replica]);
         placed.generation = generations_[placed.replica];
         placed.expect_worker = states_[placed.replica].worker_instance_id;
     }
@@ -633,10 +656,7 @@ void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& respo
             max_queued = static_cast<std::size_t>(4U * slots);
         }
     }
-    if (generates_tokens && kv_per_token != 0U) {
-        const auto rows = std::max<std::uint64_t>(1U, route.estimated_tokens);
-        route.kv_bytes_required = rows > UINT64_MAX / kv_per_token ? UINT64_MAX : rows * kv_per_token;
-    }
+    if (generates_tokens) route.kv_bytes_per_token = kv_per_token;
     std::uint64_t excluded = 0;
     for (;;) {
 #ifdef STRIX_REPLICA_PROXY_TEST_PAUSE

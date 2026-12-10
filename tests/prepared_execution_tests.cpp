@@ -1155,8 +1155,8 @@ void arena_state_only_and_lifetime() {
 
 } // namespace
 
-// STRIX_HC_C1_INJECT_NORM (main sets it): each one-row inject + HC mix pair is offered to the dispatcher once,
-// in plan order, by both eager loops. A taken pair completes both steps with the contexts the single dispatches
+// STRIX_HC_C1_INJECT_NORM (default on; the test runs on the default): each one-row inject + HC mix pair is offered
+// to the dispatcher once, in plan order, by both eager loops. A taken pair completes both steps with the contexts the single dispatches
 // would carry; a declined pair runs both steps one by one. Results, order and contexts equal the reference.
 struct PairTrace final : strix::EagerExecutionDispatcher {
     Trace inner;
@@ -1218,11 +1218,6 @@ void inject_mix_pairs() {
         [](std::size_t) { return true; }), "a multi-row request offered a one-row pair");
 }
 int main() try {
-#ifdef _WIN32
-    _putenv_s("STRIX_HC_C1_INJECT_NORM", "1");
-#else
-    setenv("STRIX_HC_C1_INJECT_NORM", "1", 1);
-#endif
     static_assert(!std::is_copy_constructible_v<strix::PreparedEagerExecution> &&
                   !std::is_move_constructible_v<strix::PreparedEagerExecution>);
     static_assert(std::is_same_v<decltype(std::declval<const strix::PreparedEagerExecution&>().compiled()),

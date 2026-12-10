@@ -1,7 +1,7 @@
 # Descriptive checkpoint template. Same operator graph as models/qwen3.8-flash-next.toml (GDN x3 + QSA, hyper-connections,
 # PLE n-gram layer, indexer, routed + shared experts, one MTP layer); only the dimensions below differ. The Qwen adapter
-# owns formulas, tensor-name mapping and state transitions; this file supplies shapes only. Admission of this contract is
-# opt-in (STRIX_QWEN_DESCRIBED_MODELS=qwen4-35b-a3b) until the reference goldens pass; no qualified lever applies to it.
+# owns formulas, tensor-name mapping and state transitions; this file supplies shapes only. HIP admits this contract by
+# default (strix/described_admission.hpp); CUDA keeps the opt-in STRIX_QWEN_DESCRIBED_MODELS=qwen4-35b-a3b.
 schema = "strix-model/v1"
 name = "qwen4-35b-a3b"
 

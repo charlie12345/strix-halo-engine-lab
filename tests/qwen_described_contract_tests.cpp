@@ -1,6 +1,7 @@
 // Described Qwen contracts: Qwen4-35B-A3B is the Flash Next operator graph with other dimensions (models/*.toml).
 // Checks: (1) the Flash Next contract is unchanged; (2) the 35B-A3B contract equals its description and config;
 // (3) layer cadence; (4) GGUF header resolution; (5) opt-in admission and receipt; (6) the registry select key.
+#include "strix/described_admission.hpp"
 #include "strix/model_contract.hpp"
 #include "strix/model_description.hpp"
 #include "strix/model_registry.hpp"
@@ -174,15 +175,31 @@ void admission() {
     const auto q = ModelContract::qwen4_35b_a3b();
     const auto f = ModelContract::qwen38_flash_next();
     check(strix::admit_described_qwen_contract(f, nullptr).empty(), "flash next needs no switch");
-    const auto refusal = strix::admit_described_qwen_contract(q, nullptr);
-    check(refusal.find("STRIX_QWEN_DESCRIBED_MODELS=qwen4-35b-a3b") != std::string::npos, "default OFF names the switch");
-    check(!strix::admit_described_qwen_contract(q, "").empty(), "empty switch refuses");
-    check(!strix::admit_described_qwen_contract(q, "qwen4").empty(), "prefix does not admit");
-    check(strix::admit_described_qwen_contract(q, "qwen4-35b-a3b").empty(), "switch admits");
-    check(strix::admit_described_qwen_contract(q, "other,qwen4-35b-a3b").empty(), "comma list admits");
+    // Qwen4 is on the HIP default list: no switch, an empty switch or an unrelated list all admit it.
+    check(strix::hip_described_model_default_admitted("qwen4-35b-a3b") &&
+          !strix::hip_described_model_default_admitted("qwen4") &&
+          !strix::hip_described_model_default_admitted("qwen3.8-flash-next"), "HIP default list is exact names");
+    check(strix::admit_described_qwen_contract(q, nullptr).empty(), "qwen4 needs no switch");
+    check(strix::admit_described_qwen_contract(q, "").empty(), "empty switch still admits qwen4");
+    check(strix::admit_described_qwen_contract(q, "other").empty(), "an unrelated list still admits qwen4");
+    check(strix::admit_described_qwen_contract(q, "qwen4-35b-a3b").empty(), "the earlier switch value still admits");
+    // A described contract outside the default list keeps the opt-in switch (exact name, comma list).
+    auto other = q;
+    other.name = "qwen-described-x";
+    const auto refusal = strix::admit_described_qwen_contract(other, nullptr);
+    check(refusal.find("STRIX_QWEN_DESCRIBED_MODELS=qwen-described-x") != std::string::npos, "unlisted names the switch");
+    check(!strix::admit_described_qwen_contract(other, "").empty(), "empty switch refuses an unlisted contract");
+    check(!strix::admit_described_qwen_contract(other, "qwen-described").empty(), "prefix does not admit");
+    check(strix::admit_described_qwen_contract(other, "qwen-described-x").empty(), "switch admits");
+    check(strix::admit_described_qwen_contract(other, "other,qwen-described-x").empty(), "comma list admits");
+    check(strix::described_qwen_contract_receipt(other).find("unqualified (opt-in)") != std::string::npos,
+          "an unlisted contract's receipt states the opt-in");
+    // The CUDA rule is unchanged: the switch only.
+    check(!strix::described_model_admitted("qwen4-35b-a3b", nullptr) &&
+          strix::described_model_admitted("qwen4-35b-a3b", "qwen4-35b-a3b"), "CUDA keeps the explicit switch");
     const auto receipt = strix::described_qwen_contract_receipt(q);
     check(receipt.find("qwen4-35b-a3b") != std::string::npos && receipt.find("hidden 2048") != std::string::npos &&
-          receipt.find("experts 256 top_k 8") != std::string::npos && receipt.find("unqualified") != std::string::npos,
+          receipt.find("experts 256 top_k 8") != std::string::npos && receipt.find("admitted (default)") != std::string::npos,
           "receipt states name, dimensions and admission: " + receipt);
 }
 

@@ -39,6 +39,7 @@ struct ReplicaState {
     // Published by the worker in its status capacity (`kv_bytes_per_token`, `kv_bytes_total`); 0 = not published.
     std::uint64_t kv_bytes_per_token = 0;
     std::uint64_t kv_bytes_total = 0;
+    std::uint64_t context_tokens = 0; // published context limit; 0 = unknown
 };
 
 struct RouteRequest {
@@ -55,7 +56,12 @@ struct RouteRequest {
     bool holds_slot = true;
     // Media parts of the request (inline payloads and remote image parts), each priced at kRouteMediaTokenEstimate.
     std::uint64_t media_parts = 0;
+    // Estimated credit: clamp to the selected worker's context or pool before reserving. The front end records
+    // the selected byte count in kv_bytes_required for finished(), so a later status refresh cannot change it.
+    std::uint64_t kv_bytes_per_token = 0;
 };
+
+[[nodiscard]] std::uint64_t estimated_kv_bytes(const RouteRequest& request, const ReplicaState& worker) noexcept;
 
 inline constexpr std::size_t kNoReplica = static_cast<std::size_t>(-1);
 

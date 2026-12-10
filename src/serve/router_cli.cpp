@@ -36,7 +36,7 @@ RouterCommandLine parse_router_command_line(std::span<const std::string_view> ar
     // Explicit policy switches, applied over the preset after the whole line is read.
     std::optional<WorkPolicy> work;
     std::optional<bool> guard, cap;
-    bool kv_given = false, preset_given = false;
+    bool kv_given = false, preset_given = false, idle_given = false;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string_view arg = args[i];
         if (arg == "--help" || arg == "-h") { c.help = true; return c; }
@@ -75,7 +75,10 @@ RouterCommandLine parse_router_command_line(std::span<const std::string_view> ar
             c.preset = router_options::parse_preset(value);
         } else if (name == "--poll-ms") c.poll_ms = static_cast<int>(number(name, value, 10, 60000));
         else if (name == "--connect-timeout-ms") proxy.connect_timeout_ms = static_cast<int>(number(name, value, 1, 600000));
-        else if (name == "--idle-timeout-s") proxy.idle_timeout_ms = static_cast<int>(number(name, value, 0, 86400) * 1000);
+        else if (name == "--idle-timeout-s") {
+            idle_given = true;
+            proxy.idle_timeout_ms = static_cast<int>(number(name, value, 0, 86400) * 1000);
+        }
         else if (name == "--block-bytes") proxy.block_bytes = static_cast<std::size_t>(number(name, value, 16, 1 << 20));
         else if (name == "--kv-bytes-per-token") {
             kv_given = true;
@@ -107,6 +110,7 @@ RouterCommandLine parse_router_command_line(std::span<const std::string_view> ar
     }
     // The preset first, then every switch the command line states.
     if (c.preset == router_options::Preset::optimal) {
+        if (!idle_given) proxy.idle_timeout_ms = 60000;
         proxy.work = WorkPolicy::priced;
         proxy.idle_peer_guard = true;
         proxy.slot_cap = true;
@@ -138,6 +142,7 @@ Json router_policy_json(const RouterCommandLine& command) {
     out.set("max_queued", p.max_queued == ReplicaProxyConfig::kAutoMaxQueued ? Json("auto")
         : Json(static_cast<std::uint64_t>(p.max_queued)));
     out.set("queue_timeout_ms", Json(static_cast<std::uint64_t>(p.queue_timeout_ms)));
+    out.set("idle_timeout_ms", Json(static_cast<std::uint64_t>(p.idle_timeout_ms)));
     out.set("queue_aging_tokens_per_ms", Json(p.queue_aging_tokens_per_ms));
     out.set("block_bytes", Json(static_cast<std::uint64_t>(p.block_bytes)));
     out.set("affinity_entries", Json(static_cast<std::uint64_t>(p.affinity_entries)));
@@ -153,21 +158,22 @@ std::string_view router_usage() noexcept {
         "  --pair                    route a model across exactly two running replicas\n"
         "  --print-effective-config  print the resolved placement policy (and, with --description, the replica\n"
         "                            admission) without connecting to the workers\n"
-        "  --preset optimal|incumbent  policy preset (default incumbent). optimal = --work-aware=priced\n"
+        "  --preset optimal|incumbent  policy preset (default optimal). optimal = --work-aware=priced\n"
         "                            --idle-peer-guard --slot-cap and the workers' published KV credit while every\n"
-        "                            healthy worker publishes one. An explicit switch below wins over the preset\n"
-        "  --work-aware[=tokens]     place by outstanding token estimates (opt-in)\n"
+        "                            healthy worker publishes one; incumbent = the earlier counting placement.\n"
+        "                            An explicit switch below wins over the preset\n"
+        "  --work-aware[=tokens]     place by outstanding token estimates\n"
         "  --work-aware=priced       place by expected milliseconds: prefill and decode ledgers priced with live\n"
-        "                            time-to-first-token and per-event estimates from SSE streams (opt-in)\n"
-        "  --no-work-aware           count requests (default)\n"
-        "  --idle-peer-guard         an idle replica takes a shared-prefix request from a busy one (opt-in;\n"
-        "                            --no-idle-peer-guard = default)\n"
+        "                            time-to-first-token and per-event estimates from SSE streams (default)\n"
+        "  --no-work-aware           count requests (the incumbent preset)\n"
+        "  --idle-peer-guard         an idle replica takes a shared-prefix request from a busy one (default;\n"
+        "                            --no-idle-peer-guard = off)\n"
         "  --guard-min-prefix-tokens N  shortest matched prefix a busy replica keeps despite an idle peer (default 0:\n"
         "                            one --block-bytes block with --work-aware=priced, 16 blocks otherwise)\n"
         "  --guard-cost-ratio X      priced: ... while its prefill-side cost is below X times the idle peer's\n"
         "                            (default 0.85; the decode both would pay is not compared)\n"
         "  --slot-cap                never place more generations on a worker than its slots_total; the rest wait\n"
-        "                            in the admission queue (opt-in; --no-slot-cap = default)\n"
+        "                            in the admission queue (default; --no-slot-cap = off)\n"
         "  --max-queued N            requests that may wait for a slot, 0 = none (default: 4 x healthy slots)\n"
         "  --queue-timeout-ms N      longest wait for a slot before 503 + Retry-After (default 30000)\n"
         "  --queue-aging-tokens-per-ms X  queue order: prompt tokens minus X per waited ms (default 8); a short\n"
@@ -177,8 +183,9 @@ std::string_view router_usage() noexcept {
         "  --estimator-warmup-samples N  samples discarded after a start, replacement or recovery (default 1)\n"
         "  --estimator-stale-placements N  placements after which an unsampled estimate is retried, 0 = never\n"
         "                            (default 32)\n"
-        "  --kv-bytes-per-token N|worker  KV reserved per estimated token; 0 = none (default); worker = the\n"
-        "                            value the workers publish in their status capacity (opt-in), none when\n"
+        "  --kv-bytes-per-token N|worker  KV reserved per estimated token; 0 = none; worker = the\n"
+        "                            value the workers publish in their status capacity (the default preset\n"
+        "                            uses it only while every healthy worker publishes one), none when\n"
         "                            they publish none\n"
         "  --poll-ms N               status poll period per replica set (default 250)\n"
         "  --connect-timeout-ms N    connect timeout to a replica (default 2000)\n"
@@ -195,7 +202,7 @@ std::string_view router_usage() noexcept {
         "forwards every option above except --listen, --replica, --pair, --description, --profile and\n"
         "--print-effective-config, which the launcher sets.\n"
         "Placement: named session, then longest shared prompt prefix (unless that replica is more than one\n"
-        "request busier), then least busy. The opt-in policies above change the last two steps.\n"
+        "request busier), then least busy. The placement policies above change the last two steps.\n"
         "Router routes: GET /router/status, GET /health.\n";
 }
 

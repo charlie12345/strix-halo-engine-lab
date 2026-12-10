@@ -1382,6 +1382,32 @@ void published_capacity() {
     const auto route = route_request_from_http("/v1/chat/completions", "", body, storage);
     require(route.prompt_tokens == storage.prompt.size() / 4 && route.prompt_tokens >= 100 &&
             route.estimated_tokens == route.prompt_tokens + 100, "a request is split into its prompt and its output");
+    const auto image_request = [](std::size_t bytes) {
+        return R"({"messages":[{"role":"user","content":[{"type":"text","text":"describe this image"},{"type":"image_url","image_url":{"url":"data:image/png;base64,)"
+            + std::string(bytes, 'A') + R"("}}]}],"max_tokens":64})";
+    };
+    const auto small_image = route_request_from_http("/v1/chat/completions", "", image_request(4), storage).prompt_tokens;
+    const auto large_image = route_request_from_http("/v1/chat/completions", "", image_request(2U << 20U), storage).prompt_tokens;
+    // Integration of the media digest key with this check: the payload is a digest in the key (its decimal byte count
+    // is the only size-dependent text) and each image is priced at kRouteMediaTokenEstimate.
+    require(large_image >= small_image && large_image - small_image <= 2U && large_image < 1024U &&
+            storage.prompt.size() < 4096U && storage.prompt.find("strix-media:") != std::string::npos,
+            "image data is a digest in affinity keys and does not inflate text token estimates");
+    const auto context_status = replica_state_from_status(R"({"context_tokens":4096,"capacity":{"slots_total":1}})");
+    require(context_status && context_status->context_tokens == 4096U, "published context is read from status");
+    RouteRequest huge;
+    huge.estimated_tokens = 65536;
+    huge.kv_bytes_per_token = 100;
+    ReplicaState limit;
+    limit.context_tokens = 4096;
+    limit.kv_bytes_total = 819200;
+    require(estimated_kv_bytes(huge, limit) == 409600U, "published context caps oversized generation credit");
+    limit.context_tokens = 0;
+    require(estimated_kv_bytes(huge, limit) == 819200U, "pool size caps credit when context is unknown");
+    limit.kv_bytes_total = 0;
+    require(estimated_kv_bytes(huge, limit) == 6553600U, "unknown limits retain the full credit");
+    huge.estimated_tokens = UINT64_MAX;
+    require(estimated_kv_bytes(huge, limit) == UINT64_MAX, "credit multiplication saturates on overflow");
     require(route_reason_name(RouteReason::saturated) == "saturated", "reason name");
 }
 

@@ -1307,6 +1307,15 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         const Environment serve_env{{"STRIX_SERVE_T16K","0"}};
         const auto served=resolve({parse(serve_args),serve_env},memory);
         validate_effective_startup(served);
+        // The served model name: unset, the launcher takes the resolved contract's name (so a Qwen4 file is served
+        // as qwen4-35b-a3b); --http-model-id states one and is kept.
+        expect(!served.options.http_model_id_explicit, "no --http-model-id: the launcher names the resolved contract");
+        {
+            auto named_args=serve_args;
+            named_args.insert(named_args.end(),{"--http-model-id","my-label"});
+            const auto named=parse(named_args);
+            expect(named.http_model_id_explicit && named.http_model_id=="my-label", "--http-model-id is explicit and kept");
+        }
         const auto pair=numerical_profile_pair(served.options);
         expect(mtp_tiled_prompt(dump.options) && dump.options.known_prefix_prefill_rows==8192U &&
             numerical_profile_pair(dump.options).decode==pair.decode && pair.decode==dense_a8_profile &&

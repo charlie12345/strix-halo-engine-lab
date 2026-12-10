@@ -61,7 +61,10 @@ def run(router, description, a, b, refusal=None, pair=False):
         cmd.append("--pair")
         inspected = subprocess.run(cmd + ["--print-effective-config"], check=True, capture_output=True, text=True)
         assert json.loads(inspected.stdout)["pair_decode"] == "replica", inspected.stdout
-        assert json.loads(inspected.stdout)["router"]["policy_preset"] == "incumbent", inspected.stdout
+        assert json.loads(inspected.stdout)["router"]["policy_preset"] == "optimal", inspected.stdout
+        incumbent = subprocess.run(cmd + ["--preset", "incumbent", "--print-effective-config"], check=True,
+                                   capture_output=True, text=True)
+        assert json.loads(incumbent.stdout)["router"]["policy_preset"] == "incumbent", incumbent.stdout
     with (tempfile.TemporaryFile(mode="w+", encoding="utf-8", dir=description.parent) as log,
           subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT) as proc):
         def output():
@@ -138,11 +141,22 @@ def refused(router, a, b, needle, *flags):
 
 
 def policy_switches(router, a, b):
-    """The policies without a device qualification are opt-in; each has an on and an off switch."""
+    """The default is the optimal preset; --preset incumbent restores the counting placement; each policy has an on
+    and an off switch."""
     default = router_status(router, a, b)
-    assert default["work_policy"] == "count" and "work_aware" not in default, default
-    assert default["slot_cap"] is False and default["idle_peer_guard"] is False, default
-    assert default["cohort_dilation"] == 0 and default["estimator_source"] == "off", default
+    assert default["policy_preset"] == "optimal" and default["work_policy"] == "priced", default
+    assert default["slot_cap"] is True and default["idle_peer_guard"] is True, default
+    assert default["kv_reservation"] == "worker-if-every-worker-publishes", default
+    assert default["cohort_dilation"] == 0, default
+
+    incumbent = router_status(router, a, b, "--preset", "incumbent")
+    assert incumbent["work_policy"] == "count" and "work_aware" not in incumbent, incumbent
+    assert incumbent["slot_cap"] is False and incumbent["idle_peer_guard"] is False, incumbent
+    assert incumbent["cohort_dilation"] == 0 and incumbent["estimator_source"] == "off", incumbent
+    assert incumbent["policy_preset"] == "incumbent" and incumbent["kv_reservation"] == "off", incumbent
+    no_switches = router_status(router, a, b, "--no-work-aware", "--no-slot-cap", "--no-idle-peer-guard")
+    assert no_switches["work_policy"] == "count" and no_switches["slot_cap"] is False, no_switches
+    assert no_switches["idle_peer_guard"] is False and no_switches["policy_preset"] == "optimal", no_switches
 
     opted = router_status(router, a, b, "--work-aware=priced", "--slot-cap", "--idle-peer-guard",
                           "--cohort-dilation", "0.03", "--guard-min-prefix-tokens", "1024", "--guard-cost-ratio", "0.9",
@@ -170,7 +184,6 @@ def policy_switches(router, a, b):
     assert "kv_bytes_per_token" not in optimal, optimal  # these workers publish no KV layout
     trimmed = router_status(router, a, b, "--no-slot-cap", "--preset=optimal")
     assert trimmed["slot_cap"] is False and trimmed["work_policy"] == "priced", trimmed
-    assert default["policy_preset"] == "incumbent" and default["kv_reservation"] == "off", default
     shown = subprocess.run([router, "--replica", f"http://127.0.0.1:{a.server_port}",
                             "--replica", f"http://127.0.0.1:{b.server_port}", "--preset", "optimal",
                             "--print-effective-config"], check=True, capture_output=True, text=True, timeout=10)

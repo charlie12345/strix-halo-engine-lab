@@ -829,7 +829,10 @@ struct Options {
     bool http_anthropic_thinking_budget_enforce = false;  // --http-anthropic-thinking-budget enforce|note
     std::uint32_t http_port = 8080;
     std::string http_bind = "127.0.0.1";
+    // The served model name (/api/status, /v1/models, receipts). Without --http-model-id the launcher replaces this
+    // Flash Next name by the described contract the model file resolves to (ModelContract::name).
     std::string http_model_id = "qwen3.8-flash-next";
+    bool http_model_id_explicit = false;
     // Per idle, already built slot. Includes only the target KV allocation.
     std::optional<std::uint64_t> http_slot_kv_bytes{};
     std::string http_api_key_file;

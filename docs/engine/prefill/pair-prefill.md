@@ -145,6 +145,10 @@ The default cut is now **23** (`cut-source=measured-default`); `STRIX_QWEN_PF_PI
 restores the even split. Cut sweep (logits bitwise equal to the single-node prefill in every
 arm): 32K 24: 12.44/12.51/12.50 s, 23: 12.08, 22: 12.31, 21: 12.63/12.65, 20: 13.00;
 128K 24: 49.36/50.15 s, 23: 47.55/47.53.
+The 40-layer contract (Qwen4) defaults to the even whole cut **20** (also `cut-source=measured-default`): its
+two-node device receipt measured it faster than the depth-scaled cut 19 at 32K and 128K with tokens identical to
+one node. `STRIX_QWEN_PF_PIPE_CUT=19` restores the scaled cut. Unset, the pair transport is the USB4 host path
+(`usb4auto`); `--transport usb4gpu` selects the device exchange.
 
 Stage accounting. Stage B's host thread returns from a chunk ahead of the device, and the
 device tail of each chunk (150-170 ms with 4,096-row chunks) used to drain inside the wait for

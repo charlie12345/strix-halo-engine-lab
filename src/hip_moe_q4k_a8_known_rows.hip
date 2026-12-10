@@ -4252,7 +4252,7 @@ void enqueue_kquant_prompt(const KQuantPromptRows& p,hipStream_t stream) {
     }
 }
 bool kquant_prompt_fused_inject_enabled() {
-    static const bool on=strix::envcfg::flag("STRIX_QPF2K_MOE_FUSED_INJECT",false,strix::EnvFlagMatch::exact);
+    static const bool on=strix::envcfg::flag("STRIX_QPF2K_MOE_FUSED_INJECT",true,strix::EnvFlagMatch::exact);
     return on;
 }
 const moe_merge::DeferredMerge* kquant_prompt_deferred_merge() noexcept {return kquant_prompt_deferred().slot.pending();}

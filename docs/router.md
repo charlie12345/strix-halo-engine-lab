@@ -60,8 +60,9 @@ another replica only when its connection was refused, before any byte was sent; 
 the client (502, or a stream that ends without its terminator) and never retried, so nothing is generated twice.
 
 KV capacity: generation requests reserve `estimated tokens x KV bytes per token` on the replica they are placed on
-until they complete, against that worker's reported `kv_bytes_free`. Reservation is opt-in: by default
-(`--kv-bytes-per-token 0`) KV capacity is left out of placement. `--kv-bytes-per-token N` sets the bytes per token;
+until they complete, against that worker's reported `kv_bytes_free`. By default (the `optimal` preset, below)
+the published worker credit is reserved while every healthy worker publishes one; `--kv-bytes-per-token 0` (and
+`--preset incumbent`) leaves KV capacity out of placement. `--kv-bytes-per-token N` sets the bytes per token;
 `--kv-bytes-per-token worker` takes the value a worker publishes in its status capacity (`kv_bytes_per_token`, the
 largest among healthy replicas) and reserves nothing while none publishes one. A worker publishes
 `kv_bytes_per_token` and `kv_bytes_total` beside `kv_bytes_free` when it serves from a shared KV pool: the pool's
@@ -72,34 +73,35 @@ worker). The estimate includes the request's `max_tokens`, so with reservation o
 worker's free KV is answered 503. A named session receives a retryable 503 while its healthy holder
 lacks room.
 
-## Opt-in policies
+## Placement policies
 
-The policies below are implemented and covered by host tests. They have no device qualification yet, so each one is
-**off by default** and has its own switch; the default placement above is the incumbent one. Enabling one of them
-changes only where and when a request is forwarded, never what a worker computes.
+The policies below are covered by host tests and by a two-node device receipt. The default preset (`optimal`)
+turns on priced work, the idle-peer guard and the slot cap; each one keeps its own off switch, and
+`--preset incumbent` restores the earlier placement as a whole. A policy changes only where and when a request is
+forwarded, never what a worker computes.
 
-| Switch | Off (default) | On |
+| Switch | Off (`--preset incumbent`) | On |
 |---|---|---|
 | `--work-aware` / `--work-aware=tokens` | count requests | sum of outstanding token estimates per replica (the earlier meaning of `--work-aware`) |
 | `--work-aware=priced` | count requests | expected milliseconds from two ledgers and two live estimators (below) |
 | `--idle-peer-guard` | a busy replica keeps a shared-prefix request | an idle replica takes it, unless the busy replica is still clearly cheaper (below) |
 | `--slot-cap` | forward past a worker's `slots_total` | never place more generation requests on a worker than its `slots_total`; the rest wait in the admission queue |
 
-`--no-work-aware`, `--no-idle-peer-guard` and `--no-slot-cap` state the defaults explicitly.
+`--no-work-aware`, `--no-idle-peer-guard` and `--no-slot-cap` turn one policy of the default preset off.
 
-### One switch: `--preset optimal`
+### One switch: `--preset optimal` (the default)
 
 `--preset optimal` turns on the three policies above together: `--work-aware=priced --idle-peer-guard --slot-cap`.
 It also uses the KV credit that the workers publish (`--kv-bytes-per-token worker`), but only while **every**
 healthy worker publishes `kv_bytes_per_token` and `kv_bytes_free`. If any worker publishes neither, the router
 reserves no KV. This differs from an explicit `worker`, which never chooses a worker whose free KV is unknown.
-`--preset incumbent` (the default) names the default placement explicitly.
+`--preset incumbent` restores the earlier placement: count requests, no guard, no slot cap, no KV reservation.
 
 An explicit switch of the same policy overrides the preset, wherever it appears on the command line.
 `--preset optimal --no-slot-cap` gives the preset without the cap.
 `--preset optimal --kv-bytes-per-token 0` gives the preset without KV reservation, and
-`--kv-bytes-per-token worker` restores the stricter explicit meaning. The preset is opt-in. The default stays
-`incumbent` until a two-node device receipt qualifies the preset. `GET /router/status` and `--print-effective-config`
+`--kv-bytes-per-token worker` restores the stricter explicit meaning. The preset is the default since a two-node
+device receipt qualified it; `--preset incumbent` is its off switch. `GET /router/status` and `--print-effective-config`
 report `policy_preset` and `kv_reservation` (`off`, `config`, `worker` or `worker-if-every-worker-publishes`). At
 startup the router prints the resolved policy as one `strix-router policy {...}` line.
 
@@ -235,15 +237,15 @@ resolves them with the same resolver as the single-request CLI of its family.
 `--block-bytes` (1024), `--affinity-entries` (4096), `--max-connections` (256), `--status-target` (`/api/status`),
 `--description` (none: no admission check), `--profile` (the model's `presets.default`),
 `--kv-bytes-per-token` (0 = no KV reservation; `worker` = the workers' published value), `--preset`
-(`incumbent`), and the policy switches of the section above. Value options also accept `--name=value`.
+(`optimal`), and the policy switches of the section above. Value options also accept `--name=value`.
 `--print-effective-config` prints the resolved policy as `router` (with `--description`, beside the replica
 admission) and starts nothing.
 
 ## Roll back
 
 Stop `strix-router` and point clients at one node's server again. Nothing on the nodes was changed. To return to
-the default placement without stopping clients for long, restart the router without the opt-in switches (or
-without `--preset optimal`).
+the earlier placement without stopping clients for long, restart the router with `--preset incumbent` (or with the
+`--no-*` switch of one policy).
 
 ## Limits
 

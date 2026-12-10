@@ -1048,7 +1048,7 @@ Options parse_options(
                 if (options.http_sse_keepalive < 0.0) throw std::invalid_argument("HTTP SSE keepalive must be >= 0");
             } else if (argument == "--http-port") options.http_port = u32("HTTP port");
             else if (argument == "--http-bind") options.http_bind = value;
-            else if (argument == "--http-model-id") options.http_model_id = value;
+            else if (argument == "--http-model-id") { options.http_model_id = value; options.http_model_id_explicit = true; }
             else if (argument == "--release-manifest") options.release_manifest = value;
             else if (argument == "--http-api-key-file") options.http_api_key_file = value;
             else if (argument == "--http-sampling") options.http_sampling = value;

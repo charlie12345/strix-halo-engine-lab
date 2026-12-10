@@ -1,5 +1,6 @@
 // strix-router command line (strix/serve/router_cli.hpp, strix/serve/router_options.hpp): the policy preset, the
-// precedence of explicit switches over it, the incumbent defaults, and the one option table the launchers forward.
+// precedence of explicit switches over it, the optimal default and the incumbent opt-out, and the one option table
+// the launchers forward.
 
 #include "strix/serve/router_cli.hpp"
 #include "strix/serve/router_options.hpp"
@@ -37,19 +38,50 @@ void refuses(F&& fn, std::string_view needle, const std::string& what) {
     require(false, what + ": accepted");
 }
 
-void incumbent_default() {
+void optimal_default() {
+    // No switch: the optimal preset (promoted by the two-node device receipt), identical to stating it.
     const auto c = parse({});
-    require(c.preset == router_options::Preset::incumbent && c.proxy.policy_preset == "incumbent", "default preset");
-    require(c.proxy.work == WorkPolicy::count && !c.proxy.idle_peer_guard && !c.proxy.slot_cap &&
-            !c.proxy.kv_from_workers && !c.proxy.kv_require_every_worker && c.proxy.kv_bytes_per_token == 0U,
-            "no switch: the incumbent placement, byte for byte the earlier defaults");
+    require(c.preset == router_options::Preset::optimal && c.proxy.policy_preset == "optimal", "default preset");
+    require(c.proxy.work == WorkPolicy::priced && c.proxy.idle_peer_guard && c.proxy.slot_cap &&
+            c.proxy.kv_from_workers && c.proxy.kv_require_every_worker && c.proxy.kv_bytes_per_token == 0U,
+            "no switch: the optimal placement");
     require(c.server.port == 8090 && c.server.max_connections == 256U && c.poll_ms == 250, "listener defaults");
-    const auto explicit_incumbent = parse({"--preset", "incumbent"});
-    require(explicit_incumbent.proxy.work == WorkPolicy::count && !explicit_incumbent.proxy.slot_cap,
-            "--preset incumbent states the default");
+    require(c.proxy.idle_timeout_ms == 60000 && c.proxy.queue_timeout_ms == 180000, "bounded silence and generation-sized queue wait");
     const auto json = router_policy_json(c);
-    require(json.find("work_policy")->as_string() == "count" && json.find("kv_reservation")->as_string() == "off" &&
-            json.find("policy_preset")->as_string() == "incumbent", "effective policy reports the default");
+    require(json.find("work_policy")->as_string() == "priced" &&
+            json.find("kv_reservation")->as_string() == "worker-if-every-worker-publishes" &&
+            json.find("policy_preset")->as_string() == "optimal", "effective policy reports the default");
+    require(parse({"--preset", "default"}).preset == router_options::Preset::optimal, "--preset default names it");
+    require(json.find("idle_timeout_ms")->as_int() == 60000 && json.find("queue_timeout_ms")->as_int() == 180000,
+            "effective policy reports both timeouts");
+    for (const auto& args : {std::vector<std::string_view>{"--idle-timeout-s", "0", "--preset", "optimal"},
+                             std::vector<std::string_view>{"--preset", "optimal", "--idle-timeout-s", "0"}})
+        require(parse(args).proxy.idle_timeout_ms == 0, "explicit zero disables the idle deadline in either order");
+    require(parse({"--idle-timeout-s", "12"}).proxy.idle_timeout_ms == 12000, "explicit idle deadline wins");
+    // Each policy keeps its own off switch over the default preset.
+    const auto off = parse({"--no-work-aware", "--no-idle-peer-guard", "--no-slot-cap", "--kv-bytes-per-token", "0"});
+    require(off.preset == router_options::Preset::optimal && off.proxy.work == WorkPolicy::count &&
+            !off.proxy.idle_peer_guard && !off.proxy.slot_cap && !off.proxy.kv_from_workers,
+            "the off switches restore the counting placement without naming a preset");
+}
+
+void explicit_incumbent() {
+    // --preset incumbent: the earlier placement, byte for byte the earlier defaults.
+    for (const auto& spelling : {std::vector<std::string_view>{"--preset", "incumbent"},
+                                 std::vector<std::string_view>{"--preset=incumbent"}}) {
+        const auto c = parse(spelling);
+        require(c.preset == router_options::Preset::incumbent && c.proxy.policy_preset == "incumbent",
+                "incumbent preset");
+        require(c.proxy.idle_timeout_ms == 0, "incumbent retains the unlimited idle deadline");
+        require(c.proxy.work == WorkPolicy::count && !c.proxy.idle_peer_guard && !c.proxy.slot_cap &&
+                !c.proxy.kv_from_workers && !c.proxy.kv_require_every_worker && c.proxy.kv_bytes_per_token == 0U,
+                "--preset incumbent: count requests, no guard, no cap, no KV reservation");
+        const auto json = router_policy_json(c);
+        require(json.find("work_policy")->as_string() == "count" && json.find("kv_reservation")->as_string() == "off" &&
+                json.find("policy_preset")->as_string() == "incumbent", "effective policy reports incumbent");
+    }
+    const auto priced = parse({"--preset", "incumbent", "--work-aware=priced"});
+    require(priced.proxy.work == WorkPolicy::priced && !priced.proxy.slot_cap, "an explicit switch wins over incumbent");
 }
 
 void optimal_preset() {
@@ -138,7 +170,8 @@ void one_table() {
 
 int main() {
     try {
-        incumbent_default();
+        optimal_default();
+        explicit_incumbent();
         optimal_preset();
         values_and_errors();
         one_table();
@@ -147,6 +180,6 @@ int main() {
         return 1;
     }
     if (failures) return 1;
-    std::cout << "router cli: incumbent default, optimal preset and explicit-switch precedence, one option table\n";
+    std::cout << "router cli: optimal default, incumbent preset and explicit-switch precedence, one option table\n";
     return 0;
 }

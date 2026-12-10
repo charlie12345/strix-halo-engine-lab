@@ -114,7 +114,7 @@ struct ModelContract {
 
     [[nodiscard]] static ModelContract qwen38_flash_next();
     // Same operator graph, smaller dimensions (models/qwen4-35b-a3b.toml, bound from its generated header).
-    // Admission is opt-in: see admit_described_qwen_contract.
+    // Admitted by default on HIP (strix/described_admission.hpp): see admit_described_qwen_contract.
     [[nodiscard]] static ModelContract qwen4_35b_a3b();
     // Every described contract of the Qwen adapter, Flash Next first (the default when nothing else matches).
     [[nodiscard]] static std::vector<ModelContract> described_qwen_contracts();
@@ -144,8 +144,9 @@ struct ModelContract {
     [[nodiscard]] std::string validate() const;
 };
 
-// Opt-in admission of a described contract other than Flash Next: STRIX_QWEN_DESCRIBED_MODELS is a comma list of
-// description names (default empty = only Flash Next is admitted, as before). Returns an empty string when admitted,
+// Admission of a described contract other than Flash Next: the HIP default list (strix/described_admission.hpp,
+// qwen4-35b-a3b) needs no switch; STRIX_QWEN_DESCRIBED_MODELS is a comma list of further description names
+// (default empty). Returns an empty string when admitted,
 // else the refusal text naming the switch.
 [[nodiscard]] std::string admit_described_qwen_contract(const ModelContract& model, const char* switch_value);
 // One startup receipt line for the resolved contract (name, architecture, the dimensions that differ between

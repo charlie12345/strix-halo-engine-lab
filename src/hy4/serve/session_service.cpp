@@ -123,6 +123,7 @@ Options parse_options(std::span<const std::string> arguments) {
     o.mixed_rounds = sv::resolve_served_mixed_rounds("STRIX_HY4_LANE_SPEC", "STRIX_HY4_ROUND_PROPOSER");
     o.lane_speculation = o.mixed_rounds.enabled;
     std::vector<std::string> args(arguments.begin(), arguments.end());
+    apply_model_preset(args);  // no --profile: the model preset (FAST), as the native rank and `strix run`
     const auto overrides = take_profile_options(args, o.profile);
     o.prompt_rows = overrides.prompt_rows;
     o.head_q8 = overrides.head_q8;
@@ -401,7 +402,8 @@ const char* usage() {
            "  --ctx N                   context cap (default: the pack's context_length)\n"
            "  --max-tokens N            default reply cap (default 4096)\n"
            "  --model-id NAME           model id reported by the API (default hy4-flash)\n"
-           "  --profile exact|fast|turbo  execution tier\n"
+           "  --profile exact|fast|turbo  execution tier (none: the FAST preset; exact: the reference)\n"
+           "  --baseline                use exact when no execution tier is given\n"
            "  --kv native|bf16          use the native BF16 latent KV cache\n"
            "  --prompt-rows N --head-q8 0|1  explicit profile overrides\n"
            "  --no-mtp                  plain decode instead of the exact speculative default (also STRIX_MTP=0)\n"

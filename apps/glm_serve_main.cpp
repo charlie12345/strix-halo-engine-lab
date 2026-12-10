@@ -21,7 +21,8 @@
 //   decode step, default 512; with nothing decoding the whole prompt in one call; 0 = always whole, the OFF switch) --prefill-chunk-mtp 0|1 (chunk MTP-bootstrap prompts too, default 1)
 //   --heartbeat-ms MS (idle heartbeat, default 1000)
 //   --identity / --prefill / --max-rows / --decode-xch / --baseline / --print-effective-config as strix-glm5-rank
-//   --profile default|fast|quality [--allow-pending]: product profile, as strix-glm5-rank (shared resolver)
+//   --profile exact|fast|quality|turbo [--allow-pending]: product profile, as strix-glm5-rank (shared resolver); none:
+//   the model's FAST preset (rd::with_model_preset), --baseline keeps the old path
 //   rank 0: --host ADDR (127.0.0.1) --port P (8080) --model-id ID --max-tokens N (default max_tokens) --api-key-file F
 //   rank 0: --selftest N [--selftest-tokens M] [--selftest-long L (multi-chunk prompt tokens, default 2048; 0 = skip the
 //           interleave levels)] [--selftest-skip-basic (only the long-prompt reference and the staggered arms)]: no HTTP; N built-in prompts at once, then each alone (C=1), then the
@@ -1331,7 +1332,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             else if (a == "--profile" || a.rfind("--profile=", 0) == 0) {
                 const std::string name = a == "--profile" ? next() : a.substr(10);
                 if (!strix::profile::is_name(name))
-                    throw std::invalid_argument("--profile must be exact (default), fast, quality or turbo (got '" + name + "')");
+                    throw std::invalid_argument("--profile must be exact, fast (default), quality or turbo (got '" + name + "')");
                 rank_args.push_back("--profile");
                 rank_args.push_back(name);
             }
@@ -1421,6 +1422,8 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         // Engine configuration: the rank app's resolution of a normal decode (MTP self-speculation and its exact chunked
         // bootstrap when the model has a complete MTP head; STRIX_GLM_SERVE_MTP=0 resolves as --mtp-spec 0). Automatic
         // max-rows runs the CLI's load-time admission (rd::admit_auto_rows) and a row merge between the two ranks.
+        // No tier word: the model preset (FAST), the same rule as strix-glm5-rank (--baseline keeps the old path).
+        rank_args = rd::with_model_preset(std::move(rank_args), rd::process_env());
         const auto request = rd::scan(rd::serve_request_args(rank_args, serve_mtp));
         auto eff = rd::resolve(request, rd::process_env(), rd::probe_model_mtp(argv[1]));
         const auto tier = eff.product ? eff.product->profile : strix::profile::Name::standard;
@@ -1917,12 +1920,13 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             sv::GenerationQueue queue(64);
             sv::CohortSessionHooks hooks;
             hooks.embed_rows = !vision_file.empty();
-            hooks.prepare = [&ops, enabled = cc.sampled_windows, sampler_options, lanes = cc.slots, chunk = cc.prefill_chunk]
+            hooks.prepare = [&ops, enabled = cc.sampled_windows, sampler_options, chunk = cc.prefill_chunk]
                 (const sv::GenerationJob& job, sv::CohortRequest& req) {
                 // A profile-owned WMMA prompt and an exact prompt are different state identities. Until a cache
                 // identity binds that per-prompt selection, use cold execution for either side of such a reuse.
+                // The lane count is the decoder's own (one prompt prefilled alone), not the cohort's slot capacity.
                 if (strix::glm::pf::wmma_x::enabled() ||
-                    ops.select_turbo_prefill(job.prompt.size(), job.max_tokens, true, lanes, chunk))
+                    ops.select_turbo_prefill(job.prompt.size(), job.max_tokens, true, gs::kPromptPrefillLanes, chunk))
                     req.reuse = req.retain = false;
                 if (job.embeds) {
                     req.reuse = req.retain = false;  // virtual handles belong to this media request only

@@ -63,6 +63,10 @@ using ::strix::serve::SlotRows;
 // experts once anyway (union of 8-of-288 routes), so grouping such prompts reads them once for all members.
 inline constexpr std::uint32_t kGroupShortRows = 257U;
 
+// Workload lanes of prefill_slot_first: one prompt prefilled alone (the lane count of the prefill receipt key, as
+// rank_defaults::single_lane_prefill). The slot capacity of the cohort is reserved storage, not a prefill lane.
+inline constexpr std::uint32_t kPromptPrefillLanes = 1U;
+
 // Verify rows of one spec_stage call: per row the merged greedy id and the non-finite flag (0 = finite).
 struct SpecStageOut {
     std::vector<std::uint32_t> id, flag;
@@ -208,10 +212,13 @@ public:
         if (end > total) throw std::logic_error("GLM cohort decoder: prompt piece past the prompt");
         if (first) {
             prefill_wmma_[slot] = false;
-            if constexpr (requires { ops_.select_turbo_prefill(total, 0U, true, cfg_.slots, cfg_.prefill_chunk); }) {
+            // This call prefills one prompt alone in its passes: one workload lane. The reserved slot capacity
+            // (cfg_.slots) is not a lane, and the grouped route (prefill_group_first) never asks.
+            if constexpr (requires { ops_.select_turbo_prefill(total, 0U, true, kPromptPrefillLanes, cfg_.prefill_chunk); }) {
                 const auto generated = static_cast<unsigned>(std::min<std::uint64_t>(
                     prompt_positions_ > total ? prompt_positions_ - total : 0U, UINT32_MAX));
-                prefill_wmma_[slot] = ops_.select_turbo_prefill(total, generated, true, cfg_.slots, cfg_.prefill_chunk);
+                prefill_wmma_[slot] =
+                    ops_.select_turbo_prefill(total, generated, true, kPromptPrefillLanes, cfg_.prefill_chunk);
             }
         }
         const pf::wmma_x::ProfileScope arithmetic(prefill_wmma_[slot]);

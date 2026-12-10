@@ -245,6 +245,25 @@ inline bool baseline_requested(const Request& r, const EnvGet& env) {
     return r.baseline_flag || env_is(env, "STRIX_GLM_BASELINE", "1");
 }
 
+// The tier of a product launch that names none: the model preset (models/glm-5.3-flash.toml presets.default), as
+// `strix run` resolves it. strix-glm5-rank and strix-glm5-serve apply it at their argument boundary, before scan();
+// scan() and the shared resolver keep their own default column, so a request built in code resolves as written.
+// Kept as written: an explicit tier word (a bare --profile is the kernel-timing switch, not a tier), --baseline /
+// STRIX_GLM_BASELINE=1 (the old path of every item) and the gate / measurement modes, which own their reference path.
+inline constexpr std::string_view kImplicitProfile = "fast";
+inline std::vector<std::string> with_model_preset(std::vector<std::string> args, const EnvGet& env) {
+    if (env_is(env, "STRIX_GLM_BASELINE", "1")) return args;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string_view a = args[i];
+        if (a == "--baseline" || a == "--g3" || a == "--idcheck" || is_reference_gate(args[i])) return args;
+        if (a == "--profile" && i + 1 < args.size() && strix::profile::is_name(args[i + 1])) return args;
+        if (a.starts_with("--profile=") && strix::profile::is_name(a.substr(10U))) return args;
+    }
+    args.emplace_back("--profile");
+    args.emplace_back(kImplicitProfile);
+    return args;
+}
+
 // Exact chunked prefill is also available with MTP fill for normal self-speculation. Gate and legacy MTP-only modes
 // keep reference prefill; r1b-all, G3/smoke and --idcheck retain their existing exclusions.
 inline std::string resolve_prefill_auto(bool mtp, bool spec, bool g3_only, bool smoke_head, bool /*mem_plan*/, bool r1b_all,

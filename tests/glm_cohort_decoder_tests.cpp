@@ -1072,7 +1072,11 @@ struct RetentionEngine : GroupEngine {
     bool allow_store = true;
     bool wmma = false;
     unsigned media_calls = 0;
-    bool select_turbo_prefill(std::uint64_t, unsigned, bool, std::uint32_t, std::uint32_t) const { return wmma; }
+    mutable std::uint32_t selection_lanes = 0;
+    bool select_turbo_prefill(std::uint64_t, unsigned, bool, std::uint32_t lanes, std::uint32_t) const {
+        selection_lanes = lanes;
+        return wmma;
+    }
     std::uint64_t bound_request = 0;
     void bind_cohort_slot(std::uint32_t, std::uint64_t request, std::span<const std::uint32_t>) {
         bound_request = request;
@@ -1151,6 +1155,8 @@ void prompt_retention_and_media_binding() {
         backend->prefill(2U, first.prompt, true);
         check(!backend->capture_lane(2U, 8U, sv::CohortBackend::LaneStatePurpose::prompt).owner,
               "a WMMA-prefilled trunk declines capture at the decoder boundary");
+        check(cfg.slots == 64U && engine.selection_lanes == 1U,
+              "a lone prompt asks for the single-lane prefill row in a 64-slot cohort (capacity is not a lane)");
         engine.wmma = false;
         backend->prefill(3U, first.prompt, true);
         check(backend->capture_lane(3U, 8U, sv::CohortBackend::LaneStatePurpose::prompt).owner != nullptr,

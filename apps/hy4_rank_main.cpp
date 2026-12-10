@@ -1376,9 +1376,18 @@ int run(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     try {
+        // No --profile: the model preset (FAST), spelled once here so the KV tier word and the profile resolver agree.
+        std::vector<std::string> words(argv, argv + argc);
+        strix::hy4::apply_model_preset(words);
+        std::vector<char*> word_pointers;
+        word_pointers.reserve(words.size() + 1U);
+        for (auto& word : words) word_pointers.push_back(word.data());
+        word_pointers.push_back(nullptr);
+        int word_count = static_cast<int>(words.size());
         // --kv through the shared KV form registry (bf16 latent native; other forms refused with their table state).
-        (void)strix::session::kv_forms::bind_main(argc, argv, strix::session::kv_forms::Engine::hy4, strix::session::kv_forms::Backend::hip);
-        return run(argc, argv);
+        (void)strix::session::kv_forms::bind_main(word_count, word_pointers.data(), strix::session::kv_forms::Engine::hy4,
+                                                  strix::session::kv_forms::Backend::hip);
+        return run(word_count, word_pointers.data());
     } catch (const std::exception& error) {
         std::cerr << "strix-hy4-rank: " << error.what() << "\n";
         return 1;

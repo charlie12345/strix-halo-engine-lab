@@ -133,6 +133,22 @@ void option_tests() {
     check(refused({"--ctx"}), "missing value refused");
     check(refused({"--max-tokens", "0"}), "zero max tokens refused");
     check(refused({"--ctx", "-1"}), "negative ctx refused");
+    using Args = std::vector<std::string>;
+    for (const auto* tier : {"exact", "standard", "quality", "fast", "turbo"}) {
+        for (auto preset_args : {Args{"--profile", tier}, Args{std::string("--profile=") + tier}}) {
+            const auto explicit_args = preset_args;
+            strix::hy4::apply_model_preset(preset_args);
+            check(preset_args == explicit_args, "the launch boundary preserves every explicit tier spelling");
+        }
+    }
+    for (auto preset_args : {Args{"--gate-ref"}, Args{"--teacher", "tokens.u32"}}) {
+        const auto reference_args = preset_args;
+        strix::hy4::apply_model_preset(preset_args);
+        check(preset_args == reference_args, "reference capture retains its BASE tier");
+    }
+    check(h::parse_options(Args{"--baseline"}).profile.profile == strix::profile::Name::standard &&
+              h::parse_options(Args{"--baseline", "--profile", "turbo"}).profile.profile == strix::profile::Name::turbo,
+          "baseline keeps exact unless the launch explicitly selects a tier");
     check(o.dfly.empty(), "automatic DFly2 discovery without --dfly");
     check(h::parse_options(std::vector<std::string>{"--dfly", "beside"}).dfly == "beside", "--dfly beside parsed");
     check(h::parse_options(std::vector<std::string>{"--dfly", "d.safetensors"}).dfly == "d.safetensors", "--dfly FILE parsed");
@@ -160,8 +176,15 @@ void option_tests() {
           "the EXACT layer pair keeps its inputs (no recorded override)");
     check(refused({"--slots", "8", "--pair-cut", "21", "--rank", "0", "--profile", "exact", "--prompt-rows", "2048"}),
           "the EXACT layer pair refuses prompt windows");
-    check(refused({"--slots", "8", "--pair-cut", "21", "--rank", "0", "--prompt-rows", "2048"}),
-          "the layer pair without a tier word is EXACT: prompt windows refused");
+    // No tier word is the model preset (FAST, models/hy4-flash.toml presets.default), as `strix run` resolves it.
+    const auto preset_pair = h::parse_options(std::vector<std::string>{
+        "--slots", "8", "--pair-cut", "21", "--rank", "0", "--prompt-rows", "2048"});
+    check(preset_pair.profile.profile == strix::profile::Name::fast && preset_pair.prompt_rows == 2048U &&
+              head_setting(preset_pair) == "0",
+          "the layer pair without a tier word resolves the FAST preset: prompt windows with the exact head");
+    check(h::parse_options(std::vector<std::string>{}).profile.profile == strix::profile::Name::fast &&
+              h::parse_options(std::vector<std::string>{"--profile=exact"}).profile.profile == strix::profile::Name::standard,
+          "an omitted tier is the FAST preset and an explicit tier is kept");
     for (const char* tier : {"fast", "turbo"}) {
         const auto windows = h::parse_options(std::vector<std::string>{
             "--slots", "8", "--pair-cut", "21", "--rank", "1", "--profile", tier, "--prompt-rows", "2048"});
@@ -184,9 +207,12 @@ void option_tests() {
           "the layer pair keeps its slot, rank and tier requirements");
     // Tensor pair: one slot and plain decode in every tier; the tier, the prompt window and the head copy are the
     // one-node cells (as the native rank's --tp-rank).
-    const auto tp_exact = h::parse_options(std::vector<std::string>{"--tp2", "--rank", "0"});
-    check(tp_exact.tensor_pair && !tp_exact.profile.profile && !tp_exact.prompt_rows && !tp_exact.head_q8,
-          "the default tensor pair keeps the EXACT inputs");
+    const auto tp_exact = h::parse_options(std::vector<std::string>{"--tp2", "--rank", "0", "--profile", "exact"});
+    check(tp_exact.tensor_pair && tp_exact.profile.profile == strix::profile::Name::standard && !tp_exact.prompt_rows &&
+              !tp_exact.head_q8,
+          "the EXACT tensor pair keeps the EXACT inputs");
+    check(h::parse_options(std::vector<std::string>{"--tp2", "--rank", "0"}).profile.profile == strix::profile::Name::fast,
+          "the tensor pair without a tier word resolves the FAST preset");
     const auto tp_fast = h::parse_options(std::vector<std::string>{
         "--tp2", "--rank", "1", "--profile", "fast", "--prompt-rows", "4096", "--head-q8", "1", "--dfly", "off"});
     check(tp_fast.tensor_pair && tp_fast.profile.profile == strix::profile::Name::fast && tp_fast.prompt_rows == 4096U &&
@@ -294,6 +320,7 @@ void shell_tests(const std::filesystem::path& root) {
         api.capabilities_extra(capabilities);
         const auto* advertised = capabilities.find("kv");
 
+        strix::hy4::apply_model_preset(args);  // the native rank's argument boundary
         args.insert(args.begin(), "strix-hy4-rank");
         std::vector<char*> rank_argv;
         for (auto& arg : args) rank_argv.push_back(arg.data());
@@ -326,10 +353,12 @@ void shell_tests(const std::filesystem::path& root) {
         const auto served = invoke(argv, factories);
         check(served.code == 0 && served.out == cli, "CLI = serve effective config: " + served.out + " vs " + cli);
     }
-    for (const auto* tier : {"exact", "fast", "turbo"}) {
+    for (const auto* tier : {"", "exact", "fast", "turbo"}) {
         namespace hp = strix::hy4::profile;
-        const std::vector<std::string> switches{"--profile", tier, "--prompt-rows", "2048", "--prompt-rows=0", "--head-q8=0"};
+        std::vector<std::string> switches{"--prompt-rows", "2048", "--prompt-rows=0", "--head-q8=0"};
+        if (*tier != '\0') switches.insert(switches.end(), {"--profile", tier});
         auto rank_args = switches;
+        strix::hy4::apply_model_preset(rank_args);
         strix::profile::Inputs rank;
         const auto native_overrides = strix::hy4::take_profile_options(rank_args, rank);
         check(rank_args.empty() && native_overrides.prompt_rows == 0U && native_overrides.head_q8 == false,

@@ -2,13 +2,17 @@
 // coupled sampled-MTP verify. The RX poll state machine is the production one.
 // Then the replay epoch ring (strix/dist/replay_ring.hpp) and the run-ahead driver of recorded rounds
 // (strix/serve/pair_forward_graph.hpp): the ledgers are the production ones, the device and the stream are modelled.
+// The run-ahead bound goes through the production submission protocol (exec::submit_graph) and admission rule
+// (dist::await_replay_admission) with a lagging progress count.
 #include "glm/xfer/glm_traits.hpp"
 #include "strix/dist/replay_ring.hpp"
+#include "strix/exec/graph_submission.hpp"
 #include "strix/serve/pair_forward_graph.hpp"
 #include "xport/channel_wait.hpp"
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <deque>
@@ -243,7 +247,7 @@ bool ring_run_ahead() {
             ok &= model.prepare(91);
             stream.push_back(model.submit(91));
         }
-        ok &= !model.prepare(91) && model.ledger.outstanding(model.done.load()) == 2;  // the third waits for a completion
+        ok &= !model.prepare(91) && model.ledger.outstanding(model.done.load()) == 2;  // the ledger alone refuses a third
         model.run(stream.front());
         stream.pop_front();
         ok &= model.prepare(91);                                                        // epoch 0 complete: epoch 2 admitted
@@ -437,6 +441,107 @@ bool forward_run_ahead() {
     return ok;
 }
 
+// The run-ahead bound inside the real submission protocol (exec::submit_graph). The owner's ledger counts rounds it
+// harvested from the stream; the progress worker counts a round only after its last job and seal, so it may lag. A
+// prepare that declined at the bound made submit_graph retire the recorded program for good (failed, never replayed
+// again); Channel::prepare_replay now waits for the completion through dist::await_replay_admission instead.
+bool replay_bound_waits() {
+    using namespace std::chrono_literals;
+    namespace d = strix::dist;
+    constexpr std::uint64_t kQueue = 512, kMessages = 91;
+    bool ok = true;
+    for (const bool waits : {true, false}) {  // false: the former decline at the bound (control)
+        d::ReplayRing ring;
+        std::uint64_t jobs_posted = 0;
+        std::atomic<std::uint64_t> done{0};
+        struct Program {
+            bool installed = true, failed = false;
+            unsigned launches = 0;
+        } program;
+        std::atomic<bool> stop{false};
+        const auto publish = [&] {
+            if (!waits) {
+                const std::uint64_t completed = done.load(std::memory_order_acquire);
+                if (!ring.can_prepare(completed)) return false;
+                (void)ring.prepare(jobs_posted, kMessages, completed);
+                return true;
+            }
+            const auto admission = d::await_replay_admission(
+                ring, jobs_posted, kQueue, kMessages, std::chrono::steady_clock::now() + 10s,
+                [&] { return done.load(std::memory_order_acquire); }, [&] { return stop.load(std::memory_order_acquire); },
+                [] { std::this_thread::yield(); });
+            if (admission == d::ReplayAdmission::never) return false;
+            if (admission != d::ReplayAdmission::admitted) throw std::runtime_error("replay admission timed out");
+            (void)ring.prepare(jobs_posted, kMessages, done.load(std::memory_order_acquire));
+            return true;
+        };
+        const auto submit = [&] {
+            return strix::exec::submit_graph(!program.installed, [] { return true; }, publish, [&] {
+                jobs_posted += kMessages + 1U;  // the round and its seal
+                ring.launch(jobs_posted);
+                ++program.launches;
+            }, [&] { program.installed = false; program.failed = true; });
+        };
+        ok &= submit() && submit();  // two rounds in flight; the worker has completed none of their jobs
+        // The owner harvested round 0 from the stream; the worker completes its last job and seal only a little later.
+        std::jthread worker([&] {
+            std::this_thread::sleep_for(20ms);
+            done.store(kMessages + 1U, std::memory_order_release);
+        });
+        const bool third = submit();
+        worker.join();
+        if (waits) {
+            ok &= third && !program.failed && program.launches == 3 && ring.launched() == 3;
+        } else {  // the control: the declined prepare discarded the recorded program
+            ok &= !third && program.failed && program.launches == 2;
+        }
+    }
+    {   // what still refuses a round: a round larger than the queue (never) and progress that does not come (timeout)
+        d::ReplayRing ring;
+        const auto never = [] { return false; };
+        const auto pause = [] { std::this_thread::yield(); };
+        ok &= d::await_replay_admission(ring, 0, kQueue, kQueue, std::chrono::steady_clock::now() + 1s, [] { return std::uint64_t{0}; },
+                                        never, pause) == d::ReplayAdmission::never;
+        ok &= d::await_replay_admission(ring, 0, kQueue, kMessages, std::chrono::steady_clock::now(), [] { return std::uint64_t{0}; },
+                                        never, pause) == d::ReplayAdmission::admitted;
+        // the job queue full of incomplete jobs, no completion arrives: a deadline, reported as such
+        ok &= d::await_replay_admission(ring, kQueue - kMessages, kQueue, kMessages, std::chrono::steady_clock::now() + 5ms,
+                                        [] { return std::uint64_t{0}; }, never, pause) == d::ReplayAdmission::timed_out;
+        (void)ring.prepare(0, kMessages, 0);
+        ok &= d::await_replay_admission(ring, 0, kQueue, kMessages, std::chrono::steady_clock::now() + 1s, [] { return std::uint64_t{0}; },
+                                        never, pause) == d::ReplayAdmission::never;  // an epoch half published
+    }
+    std::printf("%s: run-ahead bound with lagging progress: the third round waits and replays (control: discarded)\n",
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+// A harvest that throws leaves its round in the ledger (token kept), for every driver that retires.
+bool harvest_throw_keeps_round() {
+    using Epochs = sv::PairForwardEpochs<unsigned>;
+    bool ok = true;
+    Epochs epochs;
+    const sv::PairForwardStep step{1, 45, true, false};
+    (void)epochs.launch(step, 7U);
+    (void)epochs.launch(step, 8U);
+    bool fail_next = true;
+    std::vector<unsigned> harvested;
+    const auto harvest = [&](const Epochs::Epoch& epoch) {
+        if (fail_next) {
+            fail_next = false;
+            throw std::runtime_error("harvest failed");
+        }
+        harvested.push_back(epoch.token);
+    };
+    ok &= throws<std::runtime_error>([&] { sv::retire_pair_forward(epochs, harvest); });
+    ok &= epochs.in_flight() == 2 && epochs.oldest() != nullptr && epochs.oldest()->token == 7U && harvested.empty();
+    sv::retire_pair_forward(epochs, harvest);  // the retry finds both rounds, in launch order
+    ok &= epochs.in_flight() == 0 && harvested == std::vector<unsigned>{7U, 8U};
+    ok &= throws<std::logic_error>([&] { sv::retire_oldest_pair_forward(epochs, harvest); });
+    std::printf("%s: a throwing harvest keeps its round in the ledger\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -444,7 +549,9 @@ int main() {
     const bool ahead = ring_run_ahead();
     const bool stress = ring_stress();
     const bool forward = forward_run_ahead();
-    if (!(ledger && ahead && stress && forward)) return 1;
+    const bool bound = replay_bound_waits();
+    const bool harvest = harvest_throw_keeps_round();
+    if (!(ledger && ahead && stress && forward && bound && harvest)) return 1;
     const bool rows3 = paired_verify(3, 20, 1, false);
     const bool rows4 = paired_verify(4, 6, 0, false);
     const bool host_abort = paired_verify(4, 6, 0, true);

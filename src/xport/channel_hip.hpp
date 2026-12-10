@@ -229,6 +229,10 @@ public:
         } restore{*this};
         work();
     }
+    // Publishes the round's sequence base. Returns false only when the round cannot replay at this boundary (another
+    // phase, request or message count than recorded; a round larger than the job queue); the caller then runs the step
+    // eagerly and may discard the recording. A shortage of progress completions (job queue room, the run-ahead bound
+    // of the replay ring) is waited out for up to options().timeout, never declined; a deadline there is a failure.
     [[nodiscard]] bool prepare_replay(const Replay& replay, std::size_t messages);
     // Submitted rounds whose jobs the progress thread has not completed (at most dist::kReplayRunAhead), and the
     // number of rounds submitted so far. A caller that retires rounds late reads its result when this count drops.

@@ -14,8 +14,11 @@
 //
 // The ledger below is the host half: admission, the word of the next epoch and the completion bound of each epoch. It
 // holds no device state and no atomics; the owner passes the progress worker's completion count.
+#include "strix/dist/deadline.hpp"
+
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -95,5 +98,30 @@ private:
     std::uint64_t next_ = 0;
     bool prepared_ = false;
 };
+
+// Admission of a recorded round of `messages` jobs on a host job queue of `queue` slots, `jobs_posted` jobs posted.
+// Only two causes refuse a round for good: the round (with its CRC seal) does not fit the queue at all, or an epoch is
+// already half published. A shortage of completions is never a refusal: the queue lacks room for the round and its
+// seal, or kReplayRunAhead epochs still have jobs the progress worker has not completed. The owner's own bound counts
+// rounds it has harvested from the device stream, and the worker counts a round only after its last job and seal, so
+// the worker may lag a harvested round by those jobs. A refused prepare makes the caller discard its recorded graph
+// for good (exec::submit_graph retires it), so the shortage is waited out, polling `done()` (the worker's completion
+// count) until `deadline`; `stop()` ends the wait early (it may throw the owner's failure instead).
+enum class ReplayAdmission : std::uint8_t {
+    admitted = 0,   // the ring may prepare the epoch now
+    never = 1,      // the round cannot be prepared at this boundary: the caller falls back (and may discard the graph)
+    timed_out = 2,  // completions did not arrive by the deadline (or stop() ended the wait): a transport failure
+};
+template <class Done, class Stop, class Pause>
+[[nodiscard]] ReplayAdmission await_replay_admission(const ReplayRing& ring, std::uint64_t jobs_posted, std::uint64_t queue,
+                                                     std::uint64_t messages, std::chrono::steady_clock::time_point deadline,
+                                                     Done&& done, Stop&& stop, Pause&& pause) {
+    if (ring.prepared() || messages == 0 || messages >= queue) return ReplayAdmission::never;
+    const auto ready = [&] {
+        const std::uint64_t completed = done();
+        return jobs_posted - completed < queue - messages && ring.can_prepare(completed);
+    };
+    return wait_until(deadline, ready, stop, pause) ? ReplayAdmission::admitted : ReplayAdmission::timed_out;
+}
 
 }  // namespace strix::dist

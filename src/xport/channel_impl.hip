@@ -431,15 +431,18 @@ bool Channel<Traits>::prepare_replay(const Replay& replay, std::size_t messages)
         replay.owner != this || replay.phase != replay_phase() || replay.jobs.size() != messages ||
         replay.received != messages || messages == 0 || next_ >= kTerminalRx - messages)
         return false;
-    const auto queue = job_capacity();
-    const auto done = done_.load(std::memory_order_acquire);
-    const auto outstanding = jobs_posted_ - done;
-    // Leave room for the eventual CRC seal.
-    if (messages >= queue || outstanding >= queue - messages) return false;
-    // At most dist::kReplayRunAhead rounds in flight: the ring word of this epoch is then no longer awaited by the
-    // device (its previous owner, four epochs back, has completed).
-    if (!replay_ring_.can_prepare(done)) return false;
-    const auto epoch = replay_ring_.prepare(next_, messages, done);
+    // Room for the round and its eventual CRC seal, and at most dist::kReplayRunAhead rounds in flight: the ring word
+    // of this epoch is then no longer awaited by the device (its previous owner, four epochs back, has completed). A
+    // shortage of completions is waited out, never declined: a declined prepare discards the recorded graph for good,
+    // and an owner that harvested its oldest round from the stream may be ahead of the progress thread by that round's
+    // last jobs and seal.
+    const auto admission = dist::await_replay_admission(
+        replay_ring_, jobs_posted_, job_capacity(), messages, Clock::now() + options_.timeout,
+        [&] { return done_.load(std::memory_order_acquire); }, [&] { check(); return false; }, [] { _mm_pause(); });
+    if (admission == dist::ReplayAdmission::never) return false;
+    if (admission != dist::ReplayAdmission::admitted)
+        fail("xport: replay round: the progress thread did not complete the oldest round in time", pair::FailureReason::deadline);
+    const auto epoch = replay_ring_.prepare(next_, messages, done_.load(std::memory_order_acquire));
     __atomic_store_n(&flags_host_[dist::replay_ring_word(kReplayBase, epoch.id)], next_, __ATOMIC_RELEASE);
     head_next_ = 0;
     fold_next_ = RowFold::none;

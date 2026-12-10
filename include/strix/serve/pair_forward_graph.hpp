@@ -157,24 +157,38 @@ private:
     std::uint64_t launched_ = 0, retired_ = 0;
 };
 
+// Harvests the oldest round in flight, then retires it. The round stays in the ledger while `harvest` runs, so a
+// harvest that throws leaves its token (pinned reply, commit record) with the owner, who may retry or release it.
+template <class Token, class Harvest>
+void retire_oldest_pair_forward(PairForwardEpochs<Token>& epochs, Harvest&& harvest) {
+    const auto* oldest = epochs.oldest();
+    if (oldest == nullptr) throw std::logic_error("pair forward: no round in flight");
+    harvest(*oldest);
+    (void)epochs.retire();
+}
+
 // Completes every round in flight, oldest first. `harvest(epoch)` waits for that round's exchanges and consumes its
 // result. Call it before any work that is not a recorded round (an eager step, a prefill, a control exchange).
 template <class Token, class Harvest>
 void retire_pair_forward(PairForwardEpochs<Token>& epochs, Harvest&& harvest) {
-    while (epochs.in_flight() != 0) harvest(epochs.retire());
+    while (epochs.in_flight() != 0) retire_oldest_pair_forward(epochs, harvest);
 }
 
 // run_pair_forward with late retirement. The round of this step is launched while up to kPairForwardRunAhead - 1
 // earlier rounds are still in flight; only when the bound is reached is the oldest one harvested first. Returns
 // false, with nothing launched and the ledger unchanged apart from those harvests, when the step cannot run as a
 // recorded round: the owner then retires the rounds in flight (retire_pair_forward) and runs the step eagerly.
+//
+// A round's result must be copied out by the round's own nodes (or read by its harvest before the round two launches
+// later): with two rounds in flight the next round reuses the exchange's `depth` TX / RX / fold slots, and the
+// exchange's last_local() / last_folded() name the newest submitted round, not the one being harvested.
 template <class Graph, class Exchange, class Stream, class Token, class Ready, class BindKey, class Recording,
           class Enqueue, class Head, class Harvest>
 bool run_pair_forward_ahead(Graph& graph, Exchange& exchange, Stream stream, const ForwardGraphDiagnostics& diagnostics,
                             PairForwardStep step, PairForwardState state, const DecodeGraphStats& stats,
                             PairForwardEpochs<Token>& epochs, Token token, Ready&& ready, BindKey&& bind_key,
                             Recording&& recording, Enqueue&& enqueue, Head&& head, Harvest&& harvest) {
-    while (!epochs.can_launch()) harvest(epochs.retire());
+    while (!epochs.can_launch()) retire_oldest_pair_forward(epochs, harvest);
     if (!run_pair_forward(graph, exchange, stream, diagnostics, step, state, stats, std::forward<Ready>(ready),
                           std::forward<BindKey>(bind_key), std::forward<Recording>(recording),
                           std::forward<Enqueue>(enqueue), std::forward<Head>(head)))

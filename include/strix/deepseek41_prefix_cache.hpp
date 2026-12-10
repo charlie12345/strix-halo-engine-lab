@@ -91,6 +91,7 @@ struct PrefixCacheStats {
     std::uint64_t bytes = 0, blocks = 0, snapshots = 0;
     std::uint64_t lookups = 0, hits = 0, hit_tokens = 0, inserts = 0, evicted_snapshots = 0, evicted_blocks = 0, refused = 0;
     std::uint64_t capture_checks = 0, capture_bypasses = 0, capture_predicted_peak = 0, host_ceiling_bytes = 0;
+    std::uint64_t ram_dropped = 0;  // RAM snapshots removed by forget()
     std::uint64_t export_bytes = 0, export_inrun = 0, export_run = 0, export_handoff = 0, export_session = 0;
     std::uint64_t row_layers = 0, planned_splits = 0;
     // two-rank lockstep repairs (serving): inserts one rank stored and withdrew, prompts whose snapshots both dropped
@@ -178,8 +179,9 @@ public:
     // load() + use().
     [[nodiscard]] AttentionState state(std::span<const std::uint32_t> tokens, std::uint32_t position, std::uint64_t key,
                                        std::uint8_t route = 0);
-    // Drops the disk entries of the blocks of tokens[0, position) (and their snapshots, and what hangs below them):
-    // after a failed read, on both ranks.
+    // Drops the entries of the blocks of tokens[0, position) (and their snapshots, and what hangs below them) from the
+    // RAM tier and the disk tier: after a failed read or a lookup the ranks do not share, on both ranks.  The next
+    // lookup of that prefix is a miss whichever tier held it (stats: ram_dropped snapshots, disk_dropped entries).
     void forget(std::span<const std::uint32_t> tokens, std::uint32_t position, std::uint8_t route = 0);
     // Inserts what `s` (an exported state at a block boundary, s.tokens its prompt, s.next_token its greedy token) adds:
     // the blocks the cache lacks and the snapshot at s.position (an existing one is only made most recently used), in

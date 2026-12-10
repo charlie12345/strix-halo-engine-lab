@@ -160,7 +160,8 @@ struct TjValue {
     bool boolean = false;
     std::string text;  // string value or number source
     std::vector<TjValue> array;
-    std::vector<std::pair<std::string, TjValue>> object;
+    struct Member;
+    std::vector<Member> object;
 
     [[nodiscard]] bool is_null() const { return kind == Kind::null; }
     [[nodiscard]] bool is_bool() const { return kind == Kind::boolean; }
@@ -170,8 +171,8 @@ struct TjValue {
     [[nodiscard]] bool as_bool() const { expect(Kind::boolean); return boolean; }
     [[nodiscard]] const std::string& as_string() const { expect(Kind::string); return text; }
     [[nodiscard]] const std::vector<TjValue>& as_array() const { expect(Kind::array); return array; }
-    [[nodiscard]] const std::vector<std::pair<std::string, TjValue>>& as_object() const { expect(Kind::object); return object; }
-    [[nodiscard]] std::size_t size() const { return kind == Kind::array ? array.size() : object.size(); }
+    [[nodiscard]] const std::vector<Member>& as_object() const { expect(Kind::object); return object; }
+    [[nodiscard]] std::size_t size() const;
     [[nodiscard]] std::int64_t as_int() const {
         expect(Kind::number);
         std::int64_t v = 0;
@@ -180,15 +181,21 @@ struct TjValue {
             throw std::runtime_error("minimax tokenizer: JSON number is not an integer");
         return v;
     }
-    [[nodiscard]] const TjValue* find(std::string_view key) const {
-        if (kind != Kind::object) return nullptr;
-        for (const auto& [k, v] : object) if (k == key) return &v;
-        return nullptr;
-    }
+    [[nodiscard]] const TjValue* find(std::string_view key) const;
     void expect(Kind k) const {
         if (kind != k) throw std::runtime_error("minimax tokenizer: unexpected JSON type in tokenizer.json");
     }
 };
+struct TjValue::Member {
+    std::string first;
+    TjValue second;
+};
+std::size_t TjValue::size() const { return kind == Kind::array ? array.size() : object.size(); }
+const TjValue* TjValue::find(std::string_view key) const {
+    if (kind != Kind::object) return nullptr;
+    for (const auto& [k, v] : object) if (k == key) return &v;
+    return nullptr;
+}
 
 class TjParser {
 public:
@@ -280,7 +287,7 @@ private:
                 skip();
                 auto key = string();
                 if (!eat(':')) fail("expected ':'");
-                v.object.emplace_back(std::move(key), parse(depth + 1U));
+                v.object.push_back({std::move(key), parse(depth + 1U)});
             } while (eat(','));
             if (!eat('}')) fail("expected '}'");
         } else if (c == '[') {

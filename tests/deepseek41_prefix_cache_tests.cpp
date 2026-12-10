@@ -550,6 +550,94 @@ void test_disk() {
 // filed under the chain of its prompt's pin. A lookup with the same pin reuses the state (a cache hit; load hands the
 // pin back for the continuation), a lookup with another pin misses it (never a mixed-route state), both pins of the same
 // tokens coexist without sharing a block, and pin 0 keeps the historical keys (EXACT unchanged). RAM and disk.
+// forget() heals a divergence in either tier: after it the prefix is a miss in RAM and on disk, so two ranks that
+// both forget a key agree again whichever tier held it (a RAM-only entry used to survive and differ on every lookup).
+void test_forget_both_tiers() {
+    std::mt19937 rng(41);
+    const auto a = random_tokens(1024, rng);
+    auto b = a;  // shares a's first block, then differs
+    for (std::size_t i = 256; i < b.size(); ++i) b[i] = static_cast<std::uint32_t>(rng() % 129280U);
+    const auto c = random_tokens(512, rng);  // unrelated
+    {
+        ds::PrefixCache cache(ram_options(0U));  // RAM tier only
+        expect(cache.insert(synthetic(a, 512U), 0U) && cache.insert(synthetic(a, 768U), 0U), "forget: a stored at two boundaries");
+        expect(cache.insert(synthetic(b, 512U), 0U) && cache.insert(synthetic(c, 512U), 0U), "forget: b and c stored");
+        const auto before = cache.stats();
+        expect(cache.lookup(a).resume == 768U && cache.lookup(b).resume == 512U, "forget: RAM hits before");
+        cache.forget(a, 768U);
+        const auto la = cache.lookup(a);
+        expect(la.resume == 0U && la.shared == 0U && la.key == 0U, "forget: the RAM entry is gone (miss, no shared blocks)");
+        const auto lb = cache.lookup(b);
+        expect(lb.resume == 0U && lb.shared == 0U, "forget: what hangs below a forgotten block goes with it");
+        expect(cache.lookup(c).resume == 512U, "forget: an unrelated prefix stays");
+        const auto after = cache.stats();
+        expect(after.ram_dropped == 3U && after.snapshots == 1U && after.blocks == 2U, "forget: three RAM snapshots dropped, c's remain");
+        ds::PrefixCache only(ram_options(0U));
+        expect(only.insert(synthetic(c, 512U), 0U), "forget: reference cache holds c alone");
+        expect(after.bytes < before.bytes && after.bytes == only.stats().bytes, "forget: the RAM charge is released exactly");
+        expect(after.evicted_snapshots == before.evicted_snapshots, "forget: not counted as an eviction");
+        cache.forget(a, 768U);  // idempotent: the retry loop of a difference ends
+        expect(cache.stats().ram_dropped == 3U && cache.lookup(a).resume == 0U, "forget: a second forget changes nothing");
+        expect(cache.insert(synthetic(a, 768U), 0U) && cache.lookup(a).resume == 768U, "forget: the prefix can be stored again");
+        const auto s = cache.state(a, 768U, cache.lookup(a).key);
+        expect(s.position == 768U && s.layers.size() == synthetic(a, 768U).layers.size(), "forget: the new entry loads");
+        // a position below one block names no block: nothing is forgotten
+        cache.forget(a, 255U);
+        expect(cache.lookup(a).resume == 768U, "forget: a position inside the first block forgets nothing");
+        // another route pin is another chain
+        cache.forget(a, 768U, 1U);
+        expect(cache.lookup(a).resume == 768U, "forget: a different route pin leaves this one");
+    }
+    {
+        // two "ranks": rank 0 holds a RAM entry rank 1 lacks; both forget; both miss (the difference does not repeat)
+        ds::PrefixCache r0(ram_options(0U)), r1(ram_options(0U));
+        expect(r0.insert(synthetic(a, 512U), 0U), "forget: rank 0 stored");
+        expect(r0.lookup(a).resume != r1.lookup(a).resume, "forget: the ranks differ");
+        r0.forget(a, 512U);
+        r1.forget(a, 512U);
+        const auto x = r0.lookup(a), y = r1.lookup(a);
+        expect(x.resume == y.resume && x.shared == y.shared && x.key == y.key && x.resume == 0U, "forget: both ranks take the miss");
+    }
+    {
+        // a state leased by a reader outlives the forget
+        ds::PrefixCache cache(ram_options(0U));
+        expect(cache.insert(synthetic(a, 512U), 0U), "forget: stored for the lease");
+        const auto key = cache.lookup(a).key;
+        const auto held = cache.load(a, 512U, key);
+        cache.forget(a, 512U);
+        const auto want = synthetic(a, 512U);
+        bool same = held.position == want.position && held.layers.size() == want.layers.size();
+        for (std::size_t l = 0; same && l < want.layers.size(); ++l)
+            same = held.layers[l].ring == want.layers[l].ring && held.layers[l].kv == want.layers[l].kv;
+        expect(same, "forget: a loaded state keeps its bytes");
+    }
+    {
+        // both tiers: the entry is in RAM and on disk; forget clears both, and a restart finds nothing
+        const auto dir = fs::temp_directory_path() / ("strix-ds41-forget-" + std::to_string(std::random_device{}()));
+        fs::remove_all(dir);
+        auto o = ram_options(0U);
+        o.dir = dir;
+        {
+            ds::PrefixCache cache(o);
+            expect(cache.insert(synthetic(a, 512U), 0U) && cache.insert(synthetic(c, 512U), 0U), "forget: stored in both tiers");
+            cache.flush();
+            expect(cache.stats().snapshots == 2U && cache.stats().disk_snapshots == 2U, "forget: two snapshots per tier");
+            cache.forget(a, 512U);
+            const auto st = cache.stats();
+            expect(st.snapshots == 1U && st.disk_snapshots == 1U && st.ram_dropped == 1U && st.disk_dropped == 2U,
+                   "forget: one snapshot left in each tier");
+            expect(cache.lookup(a).resume == 0U && cache.lookup(a).shared == 0U, "forget: a miss in both tiers");
+            expect(cache.lookup(c).resume == 512U, "forget: the other prefix stays in both tiers");
+            cache.flush();
+        }
+        {
+            ds::PrefixCache cache(o);
+            expect(cache.lookup(a).resume == 0U && cache.lookup(c).resume == 512U, "forget: the files went too");
+        }
+        fs::remove_all(dir);
+    }
+}
+
 void test_route_pin() {
     std::mt19937 rng(43);
     const auto dir = fresh_dir("route-pin");
@@ -1005,6 +1093,7 @@ int main() {
     test_pieces();
     test_runs();
     test_disk();
+    test_forget_both_tiers();
     test_route_pin();
     test_continuation_decline();
     test_namespace();

@@ -176,6 +176,7 @@ Options parse_options(std::span<const std::string> arguments) {
             const auto& mode = value();
             if (mode != "on" && mode != "off") throw std::invalid_argument("--prefix-cache needs on or off");
             o.prefix_reuse = mode == "on";
+            o.prefix_reuse_given = true;
         } else if (a == "--pair-decode-batch") {
             const auto& mode = value();
             if (mode != "on" && mode != "off") throw std::invalid_argument(a + " needs on or off");
@@ -258,11 +259,39 @@ std::string tokenizer_path(const Options& options) {
     return options.pair.model + "/tokenizer.json";
 }
 
+PrefixCacheStatus prefix_cache_status(const Options& options) {
+    if (!options.prefix_reuse) return {false, false, "off (--prefix-cache off)"};
+    if (options.world != 1U)
+        return {false, true, "off (world 2): the layer pair restarts its attention caches for every request"};
+    if (options.pair.approximate_prefill())
+        return {false, true, "off (approximate prefill): reuse needs exact KV rows"};
+    return {true, false, "on"};
+}
+
+std::string prefix_cache_notice(const Options& options) {
+    const auto status = prefix_cache_status(options);
+    if (!status.ignored) return {};
+    std::string line = options.prefix_reuse_given ? "ernie: warning: --prefix-cache on has no effect: prefix_cache "
+                                                  : "ernie: prefix_cache ";
+    return line + status.reason;
+}
+
+sv::Json prefix_cache_capability(const Options& options) {
+    const auto status = prefix_cache_status(options);
+    auto cache = sv::Json::object();
+    cache.set("active", sv::Json(status.active));
+    cache.set("reason", sv::Json(std::string(status.reason)));
+    return cache;
+}
+
 sv::Json effective_config(const Options& options) {
     auto values = sv::Json::object();
     values.set("world", sv::Json(std::uint64_t{options.world}));
     values.set("session_cache_mb", sv::Json(std::uint64_t{options.session_cache_mb}));
-    values.set("prefix_cache", sv::Json(options.world == 1U && options.prefix_reuse && !options.pair.approximate_prefill()));
+    const auto prefix_cache = prefix_cache_status(options);
+    values.set("prefix_cache", sv::Json(prefix_cache.active));
+    values.set("prefix_cache_reason", sv::Json(std::string(prefix_cache.reason)));
+    values.set("prefix_cache_requested", entry(sv::Json(options.prefix_reuse), options.prefix_reuse_given ? "cli" : "builtin"));
     values.set("prefill_program", sv::Json(std::to_string(pair::prompt_program(options.pair))));
     if (options.pair.prefill_iu4.any()) {
         values.set("prefill_iu4_layers", entry(sv::Json(std::uint64_t{options.pair.prefill_iu4.gate_up}), "env"));
@@ -353,7 +382,9 @@ void bind_api(sv::ApiConfig& config, const Options& options, std::shared_ptr<con
     config.strict_context_limit = true;
     config.capabilities_extra = [batch = options.pair_decode_batch, shape = options.pair_decode_shape,
                                  slots = options.slots, world = options.world,
-                                 lane_spec = options.lane_speculation, kv = sv::parse_json(options.kv.json())](sv::Json& out) {
+                                 lane_spec = options.lane_speculation, kv = sv::parse_json(options.kv.json()),
+                                 prefix_cache = prefix_cache_capability(options)](sv::Json& out) {
+        out.set("prefix_cache", prefix_cache);
         out.set("pair_decode_batch", sv::Json(batch));
         out.set("pair_decode_shape", sv::Json(shape));
         out.set("kv", kv);
@@ -366,7 +397,8 @@ void bind_api(sv::ApiConfig& config, const Options& options, std::shared_ptr<con
 const char* usage() {
     return "ernie family options (strix-serve --model ernie-5.5-flash-preview --asset RANK_DIR -- OPTIONS):\n"
            "  --world 1|2               one node with the whole model, or the layer pair (default 2)\n"
-           "  --prefix-cache on|off     aligned resident prompt and reply reuse, --world 1 (default on)\n"
+           "  --prefix-cache on|off     aligned resident prompt and reply reuse, --world 1 (default on); --world 2\n"
+           "                            keeps nothing between requests and reports prefix_cache off (world 2)\n"
            "  --session-cache-mb N      bounded host RAM for named sessions, --world 1 (default 0)\n"
            "  --session-prompt FILE | --session-load DIR  run a named-session CLI test and exit\n"
            "  --session-save DIR       save the first turn of the session CLI\n"
@@ -430,6 +462,7 @@ void install_session_service(sv::ServiceFactories& factories, SessionAssetLoader
         pair::resolve_settings(p.options.pair);
         if (!loader) throw std::runtime_error("ernie device binding requires a build with the ERNIE HIP rank");
         session::kv_precision::emit_receipt(p.options.kv);
+        if (const auto notice = prefix_cache_notice(p.options); !notice.empty()) std::cerr << notice << '\n';
         auto assets = loader(p.options, s.sampler_options);
         if (p.options.pair.rank == 1U) {
             if (!assets.follow) throw std::logic_error("incomplete ERNIE follower assets");

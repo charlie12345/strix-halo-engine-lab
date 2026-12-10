@@ -33,6 +33,7 @@ inline constexpr std::uint32_t kCohortSlots = 8U;
 struct Options {
     std::uint32_t world = 2U;                // --world 1|2: one node (the whole model) or the layer pair
     bool prefix_reuse = true;                // --prefix-cache on|off (--world 1 only)
+    bool prefix_reuse_given = false;         // --prefix-cache was on the command line
     std::uint32_t session_cache_mb = 0U;
     std::optional<sv::CohortCliOptions> session_cli;
     pair::Settings pair;                    // --rank / --model / --port / --ctx (the native rank's parser)
@@ -59,6 +60,18 @@ struct Options {
 [[nodiscard]] std::string tokenizer_path(const Options&);
 // The effective values, each with its origin, plus the context limits (labelled) and the levers where serving differs.
 [[nodiscard]] sv::Json effective_config(const Options&);
+// Whether aligned prompt and reply reuse runs on this route, and why not when it does not. The layer pair (--world 2)
+// carries nothing between requests, so --prefix-cache on (the default) has no effect there: `ignored` says the option
+// asked for reuse the route cannot give. Effective config and /v1/capabilities report it; prefix_cache_notice is the
+// startup line (empty when reuse runs or was switched off by the operator).
+struct PrefixCacheStatus {
+    bool active = false;
+    bool ignored = false;
+    const char* reason = "";
+};
+[[nodiscard]] PrefixCacheStatus prefix_cache_status(const Options&);
+[[nodiscard]] std::string prefix_cache_notice(const Options&);
+[[nodiscard]] sv::Json prefix_cache_capability(const Options&);  // the prefix_cache object of /v1/capabilities
 // Fills the family hooks of the shared HTTP layer from the options (shared chat binding first).
 void bind_api(sv::ApiConfig&, const Options&, std::shared_ptr<const sv::BpeTokenizer>);
 [[nodiscard]] const char* usage();

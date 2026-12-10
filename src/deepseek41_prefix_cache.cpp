@@ -1457,10 +1457,23 @@ void PrefixCache::forget(std::span<const std::uint32_t> tokens, std::uint32_t po
     const std::uint32_t B = options_.block;
     std::uint64_t key = prefix_root(route);
     std::vector<std::uint64_t> path;
+    std::vector<ModelContentIdentity> ram;
     for (std::uint32_t k = 0; std::size_t{k + 1U} * B <= std::min<std::size_t>(position, tokens.size()); ++k) {
         key = chain(key, tokens.subspan(std::size_t{k} * B, B));
         if (disk_.contains(key)) path.push_back(key);
+        ram.push_back(ram_id(key));
     }
+    // RAM tier: every snapshot whose chain passes through a forgotten block goes, the same set the disk sweep below
+    // drops (the blocks and what hangs below them).  The owner releases the blocks no remaining snapshot holds, so a
+    // following lookup of this prefix is a miss in both tiers on every rank that forgot it; a state still leased by a
+    // reader stays valid until that reader lets go.
+    if (!ram.empty())
+        stats_.ram_dropped += owner_->remove(scope_, [&](const PrefixCacheCheckpoint& c) {
+            if (!c.chain_retention || c.segments.empty()) return false;
+            for (auto n = c.segments.front(); n; n = n->ancestor)
+                if (n->block_index < ram.size() && n->digest == ram[static_cast<std::size_t>(n->block_index)]) return true;
+            return false;
+        });
     for (const auto k : path) {
         ++stats_.disk_dropped;
         remove_disk(k);

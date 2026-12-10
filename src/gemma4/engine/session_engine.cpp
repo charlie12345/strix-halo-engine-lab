@@ -94,14 +94,17 @@ struct SessionEngine::Impl {
         }
         ~Guard(){flag.clear();}
     };
-    const bool continuation, has_drafts;
+    // continuation: input lanes (append / resume), which take no drafter. turns: terminal commit and complete-turn
+    // snapshots, which a bound drafter does not prevent (the finished request's drafter is released at the commit and
+    // a restored follow-up seeds a fresh one).
+    const bool continuation, has_drafts, turns;
     const bool decode_states;
     const std::size_t chunk;
     // Destroy the store first: its release hooks still need lanes and compute.
     std::unique_ptr<session::KvStore> kv;
     Impl(engine::Backend& b,DraftFactory d,std::shared_ptr<CostModel> costs,std::mutex& m,
          std::size_t slots,std::size_t limit,std::size_t budget)
-        : backend(b),compute(backend,d,std::move(costs)),mutex(m),lanes(slots),continuation(b.input_continuation_supported() && !d),has_drafts(bool(d)),decode_states(b.prefill_matches_decode()),chunk(b.prefill_chunk_rows()) {
+        : backend(b),compute(backend,d,std::move(costs)),mutex(m),lanes(slots),continuation(b.input_continuation_supported() && !d),has_drafts(bool(d)),turns(b.input_continuation_supported()),decode_states(b.prefill_matches_decode()),chunk(b.prefill_chunk_rows()) {
         require(slots > 0 && slots <= (continuation ? kDecodePassRows : coordinator_slots()),
                 "Gemma4 slot count exceeds grouped planner capacity");
         compute.set_prefill_limit(limit);compute.set_prefill_budget(budget);
@@ -139,7 +142,8 @@ struct SessionEngine::Impl {
                 prefix->tokens.size()>=l.request.prompt.size() || !prefix->state ||
                 prefix->state->frontier()!=prefix->tokens.size() ||
                 !std::equal(prefix->tokens.begin(),prefix->tokens.end(),l.request.prompt.begin())) return false;
-            if(prefix->purpose==PrefixSnapshot::Purpose::complete_turn) {
+            // "DFlash on" needs a drafter to seed at the restored frontier; with none bound the request cannot run.
+            if(prefix->purpose==PrefixSnapshot::Purpose::complete_turn && !has_drafts) {
                 const auto* forced=strix::envcfg::lookup_unrecorded("STRIX_G4_DFLASH");
                 if(l.request.dflash==DraftMode::on || (l.request.dflash==DraftMode::automatic &&
                     forced && std::string_view(forced)=="on")) return false;
@@ -167,7 +171,7 @@ struct SessionEngine::Impl {
     }
     bool reusable(const PrefixSnapshot& p) const {
         if(p.purpose==PrefixSnapshot::Purpose::complete_turn)
-            return continuation && backend.input_continuation_supported() &&
+            return turns && backend.input_continuation_supported() &&
                 p.identity==backend.identity().dump() && bool(p.retained_bytes());
         return decode_states || (p.prefill_written && chunk && p.tokens.size()%chunk==0);
     }
@@ -228,8 +232,8 @@ bool SessionEngine::cache_candidate(session::KvHandle h){Impl::Guard guard(impl_
 void SessionEngine::commit_pending(session::KvHandle& h) {
     Impl::Guard guard(impl_->in_flight);auto& l=impl_->lane(h);
     (void)impl_->kv->consumed(h); // rejects quarantined handles before physical inspection
-    require(impl_->continuation && impl_->backend.input_continuation_supported(),
-        "Gemma4 terminal commit unsupported for configured backend/drafter");
+    require(impl_->turns && impl_->backend.input_continuation_supported(),
+        "Gemma4 terminal commit unsupported for configured backend");
     require(l.started && !l.cancellation.stop_requested(),"terminal commit requires uncancelled admitted lane");
     impl_->check_frontier(l);std::lock_guard lock(impl_->mutex);
     const auto& result=impl_->compute.result(h.slot);
@@ -238,6 +242,8 @@ void SessionEngine::commit_pending(session::KvHandle& h) {
     if(impl_->compute.sealed_turn(h.slot)) {impl_->compute.commit_pending(h.slot);return;}
     const auto anchor=impl_->kv->pending(h);
     impl_->kv->reserve_consumed(h,std::size_t(anchor.has_value()));
+    // The finished request's drafter goes first: it has no place in the rollback checkpoint or in the kept turn.
+    impl_->compute.retire_draft(h.slot);
     const auto before=l;const auto checkpoint=impl_->compute.capture_lane(h.slot);
     try {
         impl_->compute.commit_pending(h.slot);
@@ -251,7 +257,7 @@ void SessionEngine::commit_pending(session::KvHandle& h) {
 }
 bool SessionEngine::turn_cache_candidate(session::KvHandle h) {
     Impl::Guard guard(impl_->in_flight);auto& l=impl_->lane(h);(void)impl_->kv->consumed(h);
-    if(!impl_->continuation || !impl_->backend.input_continuation_supported() || !l.started ||
+    if(!impl_->turns || !impl_->backend.input_continuation_supported() || !l.started ||
         l.cancellation.stop_requested()) return false;
     impl_->check_frontier(l);std::lock_guard lock(impl_->mutex);
     if(!impl_->compute.sealed_turn(h.slot)) return false;
@@ -262,13 +268,13 @@ bool SessionEngine::turn_cache_candidate(session::KvHandle h) {
 std::optional<std::uint64_t> SessionEngine::turn_retained_bound(session::KvHandle h) const {
     require(!impl_->in_flight.test(),"in-flight turn sizing");
     const auto& l=impl_->lane(h);
-    if(!impl_->continuation || !impl_->backend.input_continuation_supported() || !l.started ||
+    if(!impl_->turns || !impl_->backend.input_continuation_supported() || !l.started ||
         l.cancellation.stop_requested()) return {};
     impl_->check_frontier(l);std::lock_guard lock(impl_->mutex);
     return impl_->compute.turn_retained_bound(h.slot);
 }
 std::optional<std::uint64_t> SessionEngine::turn_work_bound() const {
-    if(impl_->in_flight.test() || !impl_->continuation || !impl_->backend.input_continuation_supported()) return {};
+    if(impl_->in_flight.test() || !impl_->turns || !impl_->backend.input_continuation_supported()) return {};
     std::lock_guard lock(impl_->mutex); // native capacity is mutable between passes
     return impl_->compute.turn_work_bound();
 }
@@ -439,7 +445,7 @@ session::Capabilities SessionEngine::caps() const {session::Capabilities c;c.max
     c.max_slots=std::uint32_t(impl_->lanes.size());c.max_batch=c.max_slots;
     c.prefix_cache=impl_->decode_states || impl_->chunk!=0;c.mixed_advance=true;
     c.external_append=c.lane_resume=impl_->continuation;
-    c.turn_commit=impl_->continuation && impl_->backend.input_continuation_supported();
+    c.turn_commit=impl_->turns && impl_->backend.input_continuation_supported();
     c.lane_cancellation=true;c.temperature=c.top_p=c.top_k=c.min_p=c.seed=supports_sampling();c.speculative=impl_->has_drafts;return c;}
 void SessionEngine::cancel_lane(session::KvHandle& h){Impl::Guard guard(impl_->in_flight);(void)impl_->kv->consumed(h);require(impl_->lane(h).started,"unstarted lane cancellation");
     std::lock_guard lock(impl_->mutex);impl_->compute.cancel(h.slot);}

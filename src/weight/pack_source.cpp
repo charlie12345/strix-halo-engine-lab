@@ -225,7 +225,7 @@ Status PackMatrixSource::bind(const PackCheckpoint& checkpoint, const RawTensor&
     if (logical_rows > limit / logical_columns) return {Error::unsupported_shape, tensor.name + ": matrix size overflow"};
     PackMatrixSource result{Encoding::bf16, static_cast<std::size_t>(logical_rows), static_cast<std::size_t>(logical_columns),
                             tensor.payload, {}};
-    constexpr std::uint32_t kGgmlQ8_0 = 8U;
+    constexpr std::uint32_t kGgmlQ8_0 = 8U, kGgmlBF16 = 30U;
     if (tensor.wire_dtype.empty() && tensor.wire_type == kGgmlQ8_0) {  // GGUF Q8_0 (index_gguf leaves wire_dtype empty)
         if (result.columns % 32U != 0U || tensor.payload.range.bytes != result.rows * (result.columns / 32U) * 34U)
             return {Error::malformed, tensor.name + ": Q8_0 payload disagrees with its shape"};
@@ -243,8 +243,9 @@ Status PackMatrixSource::bind(const PackCheckpoint& checkpoint, const RawTensor&
             return {Error::malformed, tensor.name + ": incompatible or missing _scale_inv tensor"};
         result.encoding = mxfp4 ? Encoding::mxfp4 : Encoding::fp8_block;
         result.scales = scale->payload;
-    } else if (tensor.wire_dtype != "BF16") {
-        return {Error::unknown_format, tensor.name + ": expected BF16, MXFP4, block E4M3 or GGUF Q8_0"};
+    } else if (tensor.wire_dtype != "BF16" && !(tensor.wire_dtype.empty() && tensor.wire_type == kGgmlBF16)) {
+        // GGUF BF16 (index_gguf leaves wire_dtype empty) is the same little-endian payload as a safetensors BF16 matrix.
+        return {Error::unknown_format, tensor.name + ": expected BF16, MXFP4, block E4M3 or GGUF Q8_0 / BF16"};
     }
     out = std::move(result);
     return ok;

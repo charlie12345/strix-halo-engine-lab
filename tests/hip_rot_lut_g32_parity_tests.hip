@@ -226,6 +226,15 @@ bool run(unsigned width, unsigned outputs, const rl::Header<Bits>& header, std::
     kr::IntegerArgs<Bits> integer{tiles.device, row_scale.device, rl::device_table(header), codes.device, scales.device,
                                   out_tile.device, outputs, kIntegerInputs, width};
     bool host_equal = true, ragged = true;
+    // The tensor schedule loads a group's words as aligned words: tiles off a 4-byte boundary are refused on every
+    // device, before the capability check and without a launch. The lane schedule has no such precondition.
+    bool aligned = true;
+    for (const std::size_t offset : {std::size_t{1}, std::size_t{2}, std::size_t{3}}) {
+        auto p = integer;
+        p.tiles = tiles.device + offset;
+        aligned = aligned && kr::launch_tile_iu8(p, nullptr) == hipErrorInvalidValue;
+    }
+    if (!aligned) std::printf("FAIL tile_iu8 accepts tiles that are not 4-byte aligned (lut%u K=%u)\n", Bits, width);
     if (tensor) {
         if (!ok(kr::launch_integer(integer, nullptr), "tile_iu8 M=64") || !ok(hipDeviceSynchronize(), "sync") || !out_tile.down())
             return false;
@@ -327,7 +336,7 @@ bool run(unsigned width, unsigned outputs, const rl::Header<Bits>& header, std::
     for (const unsigned inputs : {1U, 16U, 17U, 37U, 64U, 65U, 113U})
         if (!compare_waves(inputs, 0U)) return false;
 
-    const bool all = pack && pack16 && host_equal && ragged && lanes && f16 && waves_equal;
+    const bool all = pack && pack16 && aligned && host_equal && ragged && lanes && f16 && waves_equal;
     std::printf("%s rot-lut%u-g32 K=%u outputs=%u tiles=%u inputs=%u: pack=bitwise M1..4==M5..64==host bitwise, "
                 "f16 waves 1/2/4/8==reference bitwise, f16 worst %.3g of |sum|\n",
                 all ? "PASS" : "FAIL", Bits, width, outputs, outputs * blocks, kInputs, worst);

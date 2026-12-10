@@ -75,7 +75,9 @@ struct PackF16Args {
 // Integer evaluations. out[input * outputs + output].
 template <unsigned Bits>
 struct IntegerArgs {
-    const std::uint8_t* tiles;                 // outputs rows of width / 256 tiles (4-byte aligned)
+    // outputs rows of width / 256 tiles. The tensor schedule needs the address 4-byte aligned (GroupWords);
+    // launch_tile_iu8 refuses any other. The lane schedule reads through unaligned word loads.
+    const std::uint8_t* tiles;
     const float* row_scale;                    // outputs
     fmt::DeviceTable<Bits> table;              // weight::rot_lut::device_table(header)
     const iu4r_a8::ActivationWords* codes;     // PackA8Args::codes
@@ -102,8 +104,8 @@ struct LoadWord {
     __device__ __forceinline__ std::uint32_t operator()(const std::uint8_t* p) const { return load_word(p); }
 };
 // The storage of K32 group g of a tile in registers: its four code words from one 16-byte load and, lut6, the two
-// words of its high plane from one 8-byte load. Tiles are 4-byte aligned (IntegerArgs::tiles; every field of a tile
-// is), which is what makes each a single load.
+// words of its high plane from one 8-byte load. Tile and field offsets are multiples of 4, so every group is 4-byte
+// aligned exactly when IntegerArgs::tiles is, which launch_tile_iu8 checks; that is what makes each a single load.
 template <unsigned Bits>
 struct GroupWords {
     std::uint32_t low[4];
@@ -192,6 +194,10 @@ __global__ __launch_bounds__(32) void tile_iu8(IntegerArgs<Bits> p) {
         const std::uint8_t* tile = row + static_cast<std::size_t>(block) * S::tile_bytes;
         const std::uint32_t tiers = load_word(tile + S::tier_offset);
         Float8 tile_sum{};
+        // One loop body for the eight K32 groups. Left to itself hipcc unrolls this loop completely (sixteen tensor
+        // operations in line), which about doubles the live vector registers and takes the kernel from 16 waves per
+        // SIMD to 9; the rolled body is also the shorter code.
+#pragma unroll 1
         for (unsigned g = 0; g < fmt::kGroups; ++g) {
             // Rows outside the matrix read row 0 (always present): no branch and no mask in the K loop. An element of
             // the integer product depends on its own output and input row only and an integer sum cannot fault, so
@@ -337,10 +343,12 @@ inline hipError_t launch_rows_valu(const IntegerArgs<Bits>& p, hipStream_t strea
     return hipGetLastError();
 }
 // The tensor schedule for any number of rows (the fixture also runs it at M = 1 .. 4 against the lane schedule).
+// hipErrorInvalidValue for tiles that are not 4-byte aligned (the kernel loads a group's words as aligned words).
 // hipErrorNotSupported, and no launch, on a device without the RDNA3-layout tensor instructions.
 template <unsigned Bits>
 inline hipError_t launch_tile_iu8(const IntegerArgs<Bits>& p, hipStream_t stream) {
     if (!shape_admitted(p.outputs, p.inputs, p.width)) return hipErrorInvalidValue;
+    if ((reinterpret_cast<std::uintptr_t>(p.tiles) & 3U) != 0U) return hipErrorInvalidValue;
     if (!tensor_schedules_available()) return hipErrorNotSupported;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, tile_iu8<Bits>, dim3((p.outputs + 15U) / 16U, (p.inputs + 15U) / 16U), dim3(32U), 0U, stream, p);
     return hipGetLastError();

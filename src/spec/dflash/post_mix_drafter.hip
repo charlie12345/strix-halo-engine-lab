@@ -139,10 +139,20 @@ struct WidthStats {
 };
 
 struct PostMixDrafter::Impl {
+    // The adaptive width of the speculation arm: the model's gears on this route when the planner policy is bound.
+    [[nodiscard]] static BlockAdaptation adaptation_of(const PostMixDrafterBinding& b) {
+        BlockAdaptation out;
+        out.enabled = b.width_adapt;
+        if (b.width_adapt && b.width_planner) {
+            out.burst = b.width_planner->burst;
+            out.max_block = b.width_planner->block;
+        }
+        return out;
+    }
     explicit Impl(const PostMixDrafterBinding& b)
         : config(admitted_config(b)), state(make_state(b, config)),
           drafter(PostMixTarget{state}, b.directory, b.tier, {}, 1U, 0U, 0U, lever_lookup(b)),
-          shadow(config.block - 1U), width_cut(b.width_cut),
+          shadow(config.block - 1U), width_cut(b.width_cut), adaptation(adaptation_of(b)),
           head_name(b.head != nullptr ? std::string(b.head->identity())
                                       : std::string(post_mix_table_name(b.head_ggml_type)) + "-in-place") {}
 
@@ -168,6 +178,7 @@ struct PostMixDrafter::Impl {
     std::uint64_t fed_end = 0U;      // the frontier the shortlist head's feed has reached
     bool fed = false;
     bool width_cut = false;
+    BlockAdaptation adaptation;      // block_proposer(): the controller's adaptive width
     double draft_ms = 0.0;           // wall of the last draft (enqueue + id read), for the planner's cost model
     WidthStats width;
     std::string head_name;
@@ -308,7 +319,8 @@ std::shared_ptr<spec::BlockProposer> PostMixDrafter::block_proposer() {
         if (self.started || self.shadow.stats().rounds != 0U)
             throw std::logic_error("post-mix drafter: the acceptance arm owns this drafter");
         if (self.config.block < 2U) throw std::invalid_argument("post-mix drafter: a block of one row proposes nothing");
-        self.speculation = std::make_shared<BlockProposalController<SpeculationOps>>(SpeculationOps{&self});
+        self.speculation = std::make_shared<BlockProposalController<SpeculationOps>>(SpeculationOps{&self},
+                                                                                       self.adaptation);
     }
     return self.speculation;
 }

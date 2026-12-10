@@ -1340,7 +1340,7 @@ static int run_decode_entry(
             "  --release-manifest FILE (HTTP only, no multi-input modes; verify assets rooted beside FILE)\n"
             "  --prefetch-q8-qsa-input (opt-in exact-tree Q8 input projections)\n"
             "  --prefetch-q8-shared-expert (opt-in exact-tree Q8 gate/up/down)\n"
-            "  --execution-mode eager|graph (default eager)\n"
+            "  --execution-mode eager|graph (default eager); --no-graph disables serial/MTP/DFlash replay\n"
             "  --deferred-moe-status (owned eager C1 completion before token publication)\n"
             "  --graph-workspace-bytes BYTES --graph-executable-bytes BYTES\n"
             "  --graph-capture-peak-bytes BYTES --graph-budget-bytes BYTES\n"

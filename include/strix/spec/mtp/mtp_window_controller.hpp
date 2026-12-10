@@ -20,6 +20,9 @@ namespace strix {
 [[nodiscard]] constexpr bool mtp_seeded_minp(bool fast_or_turbo, bool baseline, std::string_view controller) noexcept {
     return fast_or_turbo && !baseline && (controller.empty() || controller == "seeded-minp");
 }
+// Adaptive verify width of an external block proposal (STRIX_DFLASH_WIDTH_ADAPT, default on; 0 restores the probe
+// of every unmeasured width and the ranking by each owner's own samples). Read once per process.
+[[nodiscard]] bool mtp_external_width_adapt_default();
 // Cost estimate of one window owner (or of a serial row per emitted token), from cycle wall-time samples.
 // legacy: EMA (alpha 0.25), each sample capped at twice the estimate; the first sample sets it.
 // robust: the last 8 samples; with fewer than 3 the minimum (a provisional estimate a single slow sample cannot
@@ -69,8 +72,27 @@ public:
     void calibrate(std::span<const float> p,std::size_t accepted_drafts,std::size_t verified_rows);
     // Candidate rows from `first` on come from another proposal source (context n-grams) with these
     // acceptance estimates: they size the window like draft rows, never enter the calibration.
-    void set_external_rows(std::size_t first,std::span<const double> acceptance);
-    void clear_external_rows() noexcept {external_first_=serial;external_.clear();}
+    // block_pass: every candidate of the cycle comes from one pass of an external block source (a block drafter),
+    // which is what the adaptive width below prices; a copy span from row 0 is not one.
+    void set_external_rows(std::size_t first,std::span<const double> acceptance,bool block_pass=false);
+    void clear_external_rows() noexcept {external_first_=serial;external_.clear();external_pass_=false;}
+    // A cycle whose candidates all come from one external block pass (external rows from row 0, block_pass). With the adaptive
+    // width on, choose() ranks the owners the proposal can fill by expected tokens per ms, where the expected tokens
+    // are the source's own per-row acceptance and the ms of an owner is:
+    //   its own estimate once it holds a clean sample (two samples under the seeded costs, whose first sample
+    //   carries the window's first touch; one otherwise: an owner's untimed first window absorbs it);
+    //   else the line through the clean owners around it (the nearest two on one side when it lies outside them);
+    //   else, with one clean owner, that owner's cost scaled by a row share of external_row_share per row.
+    // While no owner holds a clean sample the row share alone ranks them (only the ratio of two costs matters).
+    // The first external_warm_cycles such cycles of a session take the widest owner the proposal fills: the source's
+    // acceptance is still its prior, and a wide window is what measures the later rows. From then on a narrower or
+    // wider owner is taken when its rate, at its inferred cost, beats the others, and its own samples then replace
+    // the inference. No owner is probed for its own sake, so a text the source follows keeps its widest window from
+    // the first cycle, and a text it follows badly is cut on the third.
+    static constexpr double external_row_share=0.10;
+    static constexpr std::uint64_t external_warm_cycles=2;
+    void set_external_adaptive(bool enabled) noexcept {external_adaptive_=enabled;}
+    [[nodiscard]] bool external_adaptive() const noexcept {return external_adaptive_;}
     // Wall time from the previous verified cycle to the end of this one (owner or `serial`, emitted > 0).
     // An owner's first window pays one-time admission and first touch: it is not a sample.
     void observe(std::size_t owner,std::size_t emitted,double ms,
@@ -118,6 +140,11 @@ private:
     // Robust model, exactly one timed sample: the estimate is that sample alone.
     [[nodiscard]] bool single_sample(const Owner& o) const noexcept {
         return !seed_short_prompt_costs_ && model_==MtpWindowCostEstimate::Model::robust && o.cost.samples()==1U;}
+    // External block cycles (see set_external_adaptive).
+    [[nodiscard]] bool external_clean(const Owner& o) const noexcept {
+        return o.cost.samples()>=(seed_short_prompt_costs_?2U:1U);}
+    [[nodiscard]] double external_cost(std::size_t owner) const noexcept;
+    [[nodiscard]] std::size_t choose_external(std::span<const float> p,std::size_t cap,std::span<const std::uint8_t> fits) const;
     std::vector<Owner> owners_;
     MtpWindowCostEstimate serial_,draft_step_;
     double serial_prior_=0.0;
@@ -125,6 +152,8 @@ private:
     MtpWindowCostEstimate::Model model_;
     float min_probability_;
     bool timing_independent_=false,price_draft_=false,seed_short_prompt_costs_=false;
+    bool external_adaptive_=mtp_external_width_adapt_default(),external_pass_=false;
+    std::uint64_t external_cycles_=0; // external block cycles this session has chosen for
     std::uint64_t reprobe_cycles_,choices_=0;
     std::array<double,10> tested_{},accepted_{};
     std::size_t external_first_=serial;

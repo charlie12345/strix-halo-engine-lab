@@ -4,7 +4,9 @@ Three opt-in pieces of the greedy speculative decode route. Each one changes whi
 drafted or how many are verified; the target verifies every row, so the emitted ids equal the
 route without it. All are off by default, admitted by FAST and TURBO only, and declined by name
 (one `strix-decline/v1` record) on any other tier or route. EXACT and baseline runs keep their
-bits: nothing here is read on those paths.
+bits: nothing here is read on those paths. The [adaptive width](#adaptive-width-of-a-block-proposal)
+of a block drafter's cycles is a fourth piece with its own rule: it is on by default wherever a
+block drafter is bound and has an off switch.
 
 | switch | values | default | tiers | needs |
 |---|---|---|---|---|
@@ -65,6 +67,49 @@ drafter alike.
 The policy is model data (`[drafter.policy.burst]`). Every model binds it the same way from its
 generated constants: `STRIX_MODEL_BURST_DEPTH_POLICY(strix::model_data::<model>)`. Startup prints
 `strix-burst-depth/v1`. A model without the table declines the switch with reason `policy`.
+
+## Adaptive width of a block proposal
+
+`STRIX_DFLASH_WIDTH_ADAPT` (flag, default `1`; `0` restores the incumbent choice) sizes the verify
+window of a cycle whose candidates come from one pass of an external block drafter
+(`include/strix/spec/dflash/block_proposal.hpp`, `block-width-adapt-v1`, and
+`MtpMinPWindowController`). It is scheduling only: the target verifies every row, so the emitted
+ids equal the route with the switch off. A copy span from row 0 and every cycle the route's own
+drafter serves keep the incumbent window choice.
+
+On the Qwen block arm, adaptation also enables the source's logistic width cut after its cost
+model has observed a verify launch. An explicit `STRIX_MTP_BURST_DEPTH=0` disables that cut;
+`=1` retains its ordinary admission. Baseline disables block adaptation in both halves: the
+source keeps the route's depth and every cycle, and the window owner returns to the incumbent
+choice. The chained MTP drafter's burst default remains off.
+
+- **Window choice.** The window owners the proposal can fill are ranked by expected tokens per
+  millisecond. The expected tokens are the source's own per-row acceptance; the cost of an owner
+  is its measured cycle time, or the line through the measured owners around it, or one measured
+  owner scaled by a per-row share. The first two block cycles of a session take the widest owner
+  the proposal fills, which measures the later rows; no owner is probed for its own sake after
+  that.
+- **Recent acceptance.** The per-row counts forget at a fixed rate per round, and a row nobody
+  reached lately takes the pooled rate of the rows that were. A text the drafter follows badly is
+  cut to a narrow window on the third cycle; a text it follows keeps the widest window.
+- **Gears.** With `[drafter.policy.burst]` in the model specification, the lane's gear B in
+  {4, 8, 16} bounds one pass to B - 1 ids, inside the drafter's block and the route's widest
+  window. A route whose widest window has 8 rows drafts B16 as B8.
+- **Source arbitration.** The wall time from commit to commit prices the block source and the
+  route's own drafts in tokens per millisecond. After a short warm-up the route's drafter is
+  probed for a few cycles; the faster arm keeps the cycles and the other is probed again at a
+  doubling interval. A new sequence starts with the block source.
+- **Sequence start.** A served request and the request after an abandoned cycle start from the
+  configured prior: block source, gear B8 and no acceptance history, also when the request
+  begins at the position the previous one ended.
+
+The exit record `strix-dflash-speculation/v1` carries an `adaptive` object (rounds per gear,
+cycles left to the route's drafter, switches, probes and both measured rates) when the switch
+is on. Host fixtures: `tests/mtp_window_controller_tests.cpp` and
+`tests/dflash_block_verify_tests.cpp` assert token identity with a synthetic target through
+windows of 4, 8 and 16 rows. The live Qwen verifier still admits 2/4/8-row owners; the fixtures
+do not establish native B16 support. Compiler, native token/logit/state identity and timing
+qualification of the new adaptive default remain pending.
 
 ## Block drafter checkpoint contract
 

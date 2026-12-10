@@ -28,17 +28,37 @@
 // cycle, a frontier that moved by itself) leaves it out of step, and its next proposal restarts it at the then
 // pending id. A proposal is never made from a plane that does not reach the anchor: then the cycle is the owner's.
 //
+// Adaptive width (BlockAdaptation, block-width-adapt-v1; off unless the binding enables it). Three host rules on top
+// of the synchronisation above, none of which can change an emitted id:
+//   - acceptance that follows the text: the per-row counts forget (acceptance_keep per round) and a row nobody reached
+//     lately falls back to the pooled rate of the rows that were, so the window owner's width choice
+//     (MtpMinPWindowController, external rows) moves within a few rounds of the text changing;
+//   - burst gears: the lane's gear B in {4, 8, 16} (AsymmetricBurstController, the model's [drafter.policy.burst])
+//     bounds the ids one pass proposes to B - 1, further bounded by the drafter's block and by the depth the route
+//     asks for (its widest verify window). A route whose widest window has 8 rows drafts B16 as B8;
+//   - source arbitration (SourceArbiter): the wall time from commit to commit prices this source's rounds and the
+//     owner's own rounds (tokens per ms, EMA). After a few rounds of its own the source leaves the owner a short probe;
+//     the faster arm then keeps the cycles and the other is probed again at a doubling interval. A text the block
+//     drafter follows badly is therefore decoded by the owner's drafts instead of by wide, mostly rejected windows.
+//
 // EXACT: a proposal only sets how many rows a verify window commits; the emitted ids are the target's selections.
 // Home: shared (strix::spec::dflash).
 #include "strix/spec/verify/block_proposer.hpp"
+#include "strix/spec/verify_width_optimizer.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <functional>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -56,6 +76,15 @@ struct BlockProposalStats {
     std::vector<std::uint64_t> accepted_histogram;  // [accepted] -> rounds, 0 .. max depth
     std::string closed;               // the last reason a proposal was declined (empty: none)
     bool failed = false;              // the drafter threw: no further proposal
+    // Adaptive width (BlockAdaptation); all zero when it is off.
+    bool adaptive = false;
+    std::uint64_t gear_rounds[3]{};   // proposals drafted in B4, B8, B16
+    std::uint64_t gear_limited = 0U;  // proposals the gear shortened below the route's depth
+    std::uint64_t yielded = 0U;       // cycles the arbiter left to the owner's drafts (also counted in `declined`)
+    std::uint64_t switches = 0U;      // arbiter decisions that moved the cycles to the other arm
+    std::uint64_t probes = 0U;        // probes of the arm that does not hold the cycles
+    double block_tokens_per_ms = 0.0, owner_tokens_per_ms = 0.0;  // the arbiter's estimates (0: not measured)
+    std::string_view arm = "block";   // the arm that holds the cycles
 
     [[nodiscard]] double tokens_per_round() const noexcept {
         return rounds == 0U ? 0.0 : static_cast<double>(emitted) / static_cast<double>(rounds);
@@ -71,48 +100,259 @@ struct BlockProposalStats {
         char number[64];
         std::snprintf(number, sizeof number, "%.4f", tokens_per_round());
         out += std::string("],\"tokens_per_round\":") + number + ",\"failed\":" + (failed ? "true" : "false") +
-               ",\"closed\":\"" + closed + "\"}";
+               ",\"closed\":\"" + closed + "\"";
+        if (adaptive) {
+            char rates[96];
+            std::snprintf(rates, sizeof rates, "\"block_tokens_per_ms\":%.5f,\"owner_tokens_per_ms\":%.5f",
+                          block_tokens_per_ms, owner_tokens_per_ms);
+            out += ",\"adaptive\":{\"gear_rounds\":[" + std::to_string(gear_rounds[0]) + "," +
+                   std::to_string(gear_rounds[1]) + "," + std::to_string(gear_rounds[2]) + "],\"gear_limited\":" +
+                   std::to_string(gear_limited) + ",\"arm\":\"" + std::string(arm) + "\",\"yielded\":" +
+                   std::to_string(yielded) + ",\"switches\":" + std::to_string(switches) + ",\"probes\":" +
+                   std::to_string(probes) + "," + rates + "}";
+        }
+        out += "}";
         return out;
     }
 };
 
 // Per-row acceptance of the proposals, conditional on the earlier rows accepted: the window owner sizes its window
 // with it (external rows). Starts at `prior` with `weight` pseudo-rows per row.
+// keep < 1: every observed round first scales the counts by `keep`, so the estimate follows the recent rounds (about
+// 1 / (1 - keep) of them). pooled: a row's pseudo-rows carry the pooled rate of every reached row instead of the
+// fixed prior, so the rows behind a row that keeps failing (never reached, hence never counted) are not priced at
+// the prior: the expected length of a window follows the observed geometric rate.
 class RowAcceptance {
 public:
-    RowAcceptance(std::uint32_t rows, double prior = 0.6, double weight = 2.0)
-        : reached_(rows, 0.0), accepted_(rows, 0.0), prior_(prior), weight_(weight) {}
+    RowAcceptance(std::uint32_t rows, double prior = 0.6, double weight = 2.0, double keep = 1.0, bool pooled = false)
+        : reached_(rows, 0.0), accepted_(rows, 0.0), prior_(prior), weight_(weight),
+          keep_(keep > 0.0 && keep < 1.0 ? keep : 1.0), pooled_(pooled) {}
     [[nodiscard]] double at(std::uint32_t row) const noexcept {
-        if (row >= reached_.size()) return prior_;
-        return (accepted_[row] + prior_ * weight_) / (reached_[row] + weight_);
+        const double base = pooled_ ? pooled() : prior_;
+        if (row >= reached_.size()) return base;
+        return (accepted_[row] + base * weight_) / (reached_[row] + weight_);
+    }
+    // The rate over every reached row, with the prior's pseudo-rows.
+    [[nodiscard]] double pooled() const noexcept {
+        return (sum_accepted_ + prior_ * weight_) / (sum_reached_ + weight_);
+    }
+    void reset() noexcept {
+        std::fill(reached_.begin(), reached_.end(), 0.0);
+        std::fill(accepted_.begin(), accepted_.end(), 0.0);
+        sum_reached_ = sum_accepted_ = 0.0;
     }
     // `verified` rows were evaluated and the leading `accepted` of them matched.
     void observe(std::uint32_t verified, std::uint32_t accepted) noexcept {
+        if (keep_ < 1.0) {
+            for (std::size_t j = 0U; j < reached_.size(); ++j) {
+                reached_[j] *= keep_;
+                accepted_[j] *= keep_;
+            }
+            sum_reached_ *= keep_;
+            sum_accepted_ *= keep_;
+        }
         const auto rows = std::min<std::size_t>(verified, reached_.size());
         for (std::size_t j = 0U; j < rows; ++j) {
             reached_[j] += 1.0;
-            if (j < accepted) accepted_[j] += 1.0;
-            else break;  // later rows were not conditioned on an accepted predecessor
+            sum_reached_ += 1.0;
+            if (j < accepted) {
+                accepted_[j] += 1.0;
+                sum_accepted_ += 1.0;
+            } else {
+                break;  // later rows were not conditioned on an accepted predecessor
+            }
         }
     }
 
 private:
     std::vector<double> reached_, accepted_;
-    double prior_, weight_;
+    double prior_, weight_, keep_;
+    bool pooled_;
+    double sum_reached_ = 0.0, sum_accepted_ = 0.0;
+};
+
+inline constexpr std::string_view block_width_adapt_identity = "block-width-adapt-v1";
+
+// Adaptive width of a block proposal source (see the header). Off by default: a controller built without it keeps
+// the fixed prior, the route's depth and every cycle. The thresholds are scheduling constants of the shared
+// controller, not of one model or machine: they count rounds and compare two measured rates.
+struct BlockAdaptation {
+    bool enabled = false;
+    // The model's burst gears ([drafter.policy.burst]); unset: the proposals keep the depth the route asks for.
+    std::optional<BurstHysteresisConfig> burst;
+    std::uint32_t max_block = kVerifyOptMaxBlock;  // largest gear the model's drafter is trained for
+    double acceptance_keep = 0.75;   // RowAcceptance keep
+    bool arbitrate = true;           // SourceArbiter
+    double rate_alpha = 0.34;        // EMA of an arm's tokens and ms per cycle
+    std::uint32_t warm_rounds = 3U;  // rounds of this source before the owner's first probe
+    std::uint32_t probe_rounds = 4U; // cycles of a probe; the first one after a switch is not timed
+    std::uint32_t hold_rounds = 24U; // cycles the faster arm keeps before the other is probed again
+    std::uint32_t hold_max = 192U;   // the interval doubles up to this while the probe keeps losing
+    double margin = 1.05;            // the owner's arm takes the cycles only when it is this much faster
+};
+
+// Which draft source runs the cycles of a lane: this block source or the window owner's own drafts. Both arms are
+// priced by what they delivered: emitted ids over the wall time from the previous commit to the cycle's commit.
+class SourceArbiter {
+public:
+    enum class Mode : std::uint8_t { block, owner_probe, owner, block_probe };
+
+    explicit SourceArbiter(const BlockAdaptation& config)
+        : alpha_(config.rate_alpha > 0.0 && config.rate_alpha <= 1.0 ? config.rate_alpha : 0.34),
+          warm_(std::max(config.warm_rounds, 1U)), probe_(std::max(config.probe_rounds, 2U)),
+          hold_base_(std::max(config.hold_rounds, 1U)), hold_max_(std::max(config.hold_max, config.hold_rounds)),
+          margin_(config.margin >= 1.0 ? config.margin : 1.0), hold_(hold_base_) {}
+
+    [[nodiscard]] Mode mode() const noexcept { return mode_; }
+    // The block source drafts the next cycle.
+    [[nodiscard]] bool block_turn() const noexcept { return mode_ == Mode::block || mode_ == Mode::block_probe; }
+    [[nodiscard]] double block_rate() const noexcept { return block_.rate(); }
+    [[nodiscard]] double owner_rate() const noexcept { return owner_.rate(); }
+    [[nodiscard]] std::uint64_t switches() const noexcept { return switches_; }
+    [[nodiscard]] std::uint64_t probes() const noexcept { return probes_; }
+
+    // One committed cycle. ours: the block source drafted it; emitted: ids it published; ms: wall time since the
+    // previous commit of the same sequence (<= 0: not timed).
+    void observe(bool ours, std::size_t emitted, double ms) noexcept {
+        if (emitted == 0U) return;
+        const bool timed = ms > 0.0 && std::isfinite(ms) && untimed_ == 0U;
+        if (untimed_ != 0U) --untimed_;
+        if (timed) (ours ? block_ : owner_).add(static_cast<double>(emitted), ms, alpha_);
+        switch (mode_) {
+            case Mode::block:
+                if (!ours) return;  // a cycle the source could not serve is no judgement of it
+                if (++block_rounds_ < warm_) return;
+                if (!owner_probed_) return enter(Mode::owner_probe, probe_);
+                if (block_.samples != 0U && owner_.samples != 0U && owner_.rate() > margin_ * block_.rate()) {
+                    ++switches_;
+                    hold_ = hold_base_;
+                    return enter(Mode::owner, hold_);
+                }
+                if (++held_ >= hold_) return enter(Mode::owner_probe, probe_);
+                return;
+            case Mode::owner_probe:
+                if (--left_ != 0U) return;
+                if (owner_.samples != 0U && block_.samples != 0U && owner_.rate() > margin_ * block_.rate()) {
+                    ++switches_;
+                    hold_ = hold_base_;
+                    return enter(Mode::owner, hold_);
+                }
+                hold_ = std::min<std::uint64_t>(hold_ * 2U, hold_max_);
+                return enter(Mode::block, 0U);
+            case Mode::owner:
+                if (--left_ != 0U) return;
+                return enter(Mode::block_probe, probe_);
+            case Mode::block_probe:
+                if (--left_ != 0U) return;
+                if (block_.samples != 0U && block_.rate() * margin_ >= owner_.rate()) {
+                    ++switches_;
+                    hold_ = hold_base_;
+                    return enter(Mode::block, 0U);
+                }
+                hold_ = std::min<std::uint64_t>(hold_ * 2U, hold_max_);
+                return enter(Mode::owner, hold_);
+        }
+    }
+    // Another sequence (the next request of a served lane, or the one after an abandoned cycle): its text is
+    // judged afresh, block source first.
+    void restart() noexcept {
+        mode_ = Mode::block;
+        block_ = owner_ = Arm{};
+        block_rounds_ = left_ = held_ = 0U;
+        hold_ = hold_base_;
+        untimed_ = 0U;
+        owner_probed_ = false;
+    }
+
+    [[nodiscard]] static constexpr std::string_view mode_name(Mode mode) noexcept {
+        switch (mode) {
+            case Mode::block: return "block";
+            case Mode::owner_probe: return "owner-probe";
+            case Mode::owner: return "owner";
+            case Mode::block_probe: return "block-probe";
+        }
+        return "block";
+    }
+
+private:
+    struct Arm {
+        double tokens = 0.0, ms = 0.0;
+        std::uint64_t samples = 0U;
+        void add(double emitted, double wall, double alpha) noexcept {
+            tokens = samples ? tokens + alpha * (emitted - tokens) : emitted;
+            ms = samples ? ms + alpha * (wall - ms) : wall;
+            ++samples;
+        }
+        [[nodiscard]] double rate() const noexcept { return samples && ms > 0.0 ? tokens / ms : 0.0; }
+    };
+    void enter(Mode mode, std::uint64_t cycles) noexcept {
+        // A probe measures its arm afresh, and the first cycle after any change of arm carries the other arm's
+        // tail (the drafter's restart, the owner's cold chain): it is not a sample.
+        if (mode == Mode::owner_probe) {
+            owner_ = Arm{};
+            owner_probed_ = true;
+        }
+        if (mode == Mode::block_probe) block_ = Arm{};
+        if (mode == Mode::owner_probe || mode == Mode::block_probe) ++probes_;
+        const bool was_block = block_turn();
+        mode_ = mode;
+        left_ = cycles;
+        held_ = 0U;
+        if (was_block != block_turn()) untimed_ = 1U;
+    }
+
+    double alpha_;
+    std::uint64_t warm_, probe_, hold_base_, hold_max_;
+    double margin_;
+    Mode mode_ = Mode::block;
+    Arm block_, owner_;
+    std::uint64_t block_rounds_ = 0U, left_ = 0U, held_ = 0U, hold_, switches_ = 0U, probes_ = 0U;
+    std::uint32_t untimed_ = 0U;
+    bool owner_probed_ = false;
 };
 
 template <class Ops>
 class BlockProposalController final : public spec::BlockProposer {
 public:
-    explicit BlockProposalController(Ops ops) : ops_(std::move(ops)), rows_(ops_.max_depth()) {
+    explicit BlockProposalController(Ops ops, const BlockAdaptation& adaptation = {})
+        : ops_(std::move(ops)), adaptation_(adaptation),
+          rows_(ops_.max_depth(), 0.6, 2.0, adaptation.enabled ? adaptation.acceptance_keep : 1.0, adaptation.enabled) {
         stats_.accepted_histogram.assign(std::size_t{ops_.max_depth()} + 1U, 0U);
+        stats_.adaptive = adaptation_.enabled;
+        if (adaptation_.enabled && adaptation_.burst) gear_.emplace(*adaptation_.burst);
+        if (adaptation_.enabled && adaptation_.arbitrate) arbiter_.emplace(adaptation_);
     }
+
+    // The wall clock of the arbiter's cycle samples in ms (tests supply their own).
+    void set_clock(std::function<double()> now_ms) { now_ms_ = std::move(now_ms); }
+    [[nodiscard]] const SourceArbiter* arbiter() const noexcept { return arbiter_ ? &*arbiter_ : nullptr; }
+    // B of the lane's gear, bounded by the model's largest block (0: no gear is bound).
+    [[nodiscard]] std::uint32_t gear_block() const noexcept {
+        return gear_ ? std::min(gear_->block_size(), std::max(adaptation_.max_block, 2U)) : 0U;
+    }
+    [[nodiscard]] const RowAcceptance& row_acceptance() const noexcept { return rows_; }
 
     void propose(std::uint32_t pending, std::uint64_t position, std::uint32_t depth,
                  spec::BlockProposal& out) override {
         out.clear();
         drafted_ = false;
         if (stats_.failed || depth == 0U) return decline({});
+        // Reset before arbitration and depth selection: a new request must not inherit the previous
+        // request's owner arm, B4 gear or acceptance history even for its first proposal. The owner states a new
+        // request (begin_sequence) and an abandoned one (abandoned); the position test covers an owner that does not.
+        if (adaptation_.enabled && timed_ && position != last_end_) restart_adaptation();
+        bool gear_limited = false;
+        // The owner's arm holds the cycles (or is being probed): its own drafts run this one.
+        if (arbiter_ && !arbiter_->block_turn()) {
+            ++stats_.yielded;
+            return decline({});
+        }
+        // The gear bounds the pass: B - 1 ids, inside the drafter's block and the route's depth.
+        if (gear_) {
+            const auto bound = gear_block() - 1U;
+            gear_limited = bound < std::min(depth, ops_.max_depth());
+            depth = std::min(depth, bound);
+        }
         try {
             if (!ops_.commit_through(position)) return decline(ops_.closed());
             if (!synced_ || anchor_ != position) {
@@ -129,6 +369,10 @@ public:
         }
         if (out.tokens.size() > depth) out.tokens.resize(depth);
         if (out.tokens.empty()) return decline("the drafter proposed nothing");
+        if (gear_) {
+            ++stats_.gear_rounds[gear_->gear() == BurstGear::b4 ? 0U : gear_->gear() == BurstGear::b8 ? 1U : 2U];
+            if (gear_limited) ++stats_.gear_limited;
+        }
         out.acceptance.resize(out.tokens.size());
         for (std::uint32_t j = 0U; j < out.tokens.size(); ++j) out.acceptance[j] = rows_.at(j);
         drafted_ = true;
@@ -139,6 +383,7 @@ public:
     void committed(const spec::BlockCycle& cycle) override {
         const bool ours = drafted_ && cycle.proposed;
         drafted_ = false;
+        observe_arms(cycle, ours);
         report_ids(cycle);
         if (ours) report_round(cycle);
         if (!ours) {
@@ -153,6 +398,8 @@ public:
         stats_.emitted += cycle.emitted.size();
         ++stats_.accepted_histogram[std::min<std::size_t>(cycle.accepted, stats_.accepted_histogram.size() - 1U)];
         rows_.observe(cycle.verified, cycle.accepted);
+        if (gear_ && !cycle.emitted.empty())
+            (void)gear_->observe_round(static_cast<std::uint32_t>(std::min<std::size_t>(cycle.emitted.size(), 0xffffU)));
         if (!synced_ || anchor_ != cycle.position || cycle.emitted.empty()) {
             synced_ = false;
             return;
@@ -177,15 +424,70 @@ public:
         }
     }
 
+    // The owner's request ends with an abandoned cycle (a failed cycle, a refused selection), so the next proposal
+    // belongs to another sequence wherever it starts: the arm, the gear and the acceptance are forgotten here, not
+    // left to the position test of propose(), which an abandoned cycle (no commit to compare against) cannot arm.
     void abandoned() noexcept override {
         drafted_ = false;
         synced_ = false;
+        timed_ = false;
+        if (adaptation_.enabled) restart_adaptation();
+    }
+
+    // Another request on this lane (spec::BlockProposer::begin_sequence): the drafter restarts at its first
+    // proposal and the adaptive width starts from its configured prior, also when the request begins at the
+    // position the previous one ended.
+    void begin_sequence() noexcept override {
+        drafted_ = false;
+        synced_ = false;
+        timed_ = false;
+        if (adaptation_.enabled) restart_adaptation();
     }
 
     [[nodiscard]] const BlockProposalStats& stats() const noexcept { return stats_; }
     [[nodiscard]] Ops& ops() noexcept { return ops_; }
 
 private:
+    void restart_adaptation() noexcept {
+        if (gear_) gear_->reset();
+        if (arbiter_) {
+            arbiter_->restart();
+            stats_.block_tokens_per_ms = stats_.owner_tokens_per_ms = 0.0;
+            stats_.arm = SourceArbiter::mode_name(arbiter_->mode());
+        }
+        // Reuse the allocated row storage; no allocation in this noexcept path.
+        rows_.reset();
+        timed_ = false;
+    }
+    // The arbiter's sample of a committed cycle: the wall time since the previous commit, when that commit ended
+    // where this cycle began (the same sequence, nothing in between).
+    // A cycle that does not begin where the previous commit ended belongs to another sequence (the next request of
+    // a served lane): its text is judged afresh, so the gear returns to B8 and the arbiter to the block source.
+    void observe_arms(const spec::BlockCycle& cycle, bool ours) noexcept {
+        const bool followed = timed_;
+        const bool continued = followed && cycle.position == last_end_;
+        if (adaptation_.enabled && followed && !continued) restart_adaptation();
+        timed_ = !cycle.emitted.empty();
+        last_end_ = cycle.position + cycle.emitted.size();
+        if (!arbiter_) return;
+        double now = 0.0;
+        try {
+            now = now_ms_ ? now_ms_()
+                          : std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count();
+        } catch (...) {
+            timed_ = false;
+            return;
+        }
+        const double ms = continued ? now - last_ms_ : -1.0;
+        last_ms_ = now;
+        arbiter_->observe(ours, cycle.emitted.size(), ms);
+        stats_.switches = arbiter_->switches();
+        stats_.probes = arbiter_->probes();
+        stats_.block_tokens_per_ms = arbiter_->block_rate();
+        stats_.owner_tokens_per_ms = arbiter_->owner_rate();
+        stats_.arm = SourceArbiter::mode_name(arbiter_->mode());
+    }
     // The optional operations. A failure of one never reaches the target's cycle: it stops this source.
     void report_ids(const spec::BlockCycle& cycle) noexcept {
         if constexpr (requires(Ops& ops) { ops.committed_ids(cycle.position, cycle.emitted); }) {
@@ -226,7 +528,14 @@ private:
     }
 
     Ops ops_;
+    BlockAdaptation adaptation_;
     RowAcceptance rows_;
+    std::optional<AsymmetricBurstController> gear_;
+    std::optional<SourceArbiter> arbiter_;
+    std::function<double()> now_ms_;
+    bool timed_ = false;
+    double last_ms_ = 0.0;
+    std::uint64_t last_end_ = 0U;
     BlockProposalStats stats_;
     bool synced_ = false, drafted_ = false;
     std::uint64_t anchor_ = 0U;

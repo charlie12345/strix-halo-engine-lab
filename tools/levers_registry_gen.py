@@ -137,6 +137,9 @@ SITE_TIERS = {
     # docs/engine/speculative/burst-depth-and-block-drafter-contract.md. Opt-in draft schedule and checkpoint check of
     # the greedy verify-window route (default off / unset): drafts only, FAST and TURBO admit them, EXACT declines.
     "STRIX_MTP_BURST_DEPTH": "fast",
+    # Same document: default-on width choice of an external block drafter's cycles (=0 off). Scheduling only: the
+    # emitted ids are the target's on every tier.
+    "STRIX_DFLASH_WIDTH_ADAPT": "exact",
     "STRIX_BLOCK_DRAFTER_FILE": "fast",
     # Compares every device proposal of the paged lookup with the host statement (instrumentation).
     "STRIX_PAGED_TRIGRAM_LOOKUP_ORACLE": "diagnostic",

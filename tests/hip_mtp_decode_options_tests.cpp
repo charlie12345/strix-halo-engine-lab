@@ -58,6 +58,39 @@ strix::decode_cli::Options parse(std::vector<std::string> args){
     std::vector<char*> argv;for(auto& value:args)argv.push_back(value.data());
     return strix::decode_cli::parse_options(static_cast<int>(argv.size()),argv.data());
 }
+void graph_off_contract() {
+    Env window("STRIX_MTP_WINDOW_GRAPH", "1"), accept("STRIX_MTP_COHORT_ACCEPT_GRAPH", "1"),
+        dflash("STRIX_DFLASH_GRAPH", "1");
+    const auto off = parse({"decoder", "target.gguf", "1", "--execution-mode", "graph", "--no-graph"});
+    require(off.execution.mode == strix::DecodeExecutionMode::eager, "--no-graph restores serial eager execution");
+    require(std::string_view(strix::levers::raw("STRIX_MTP_WINDOW_GRAPH")) == "0" &&
+        std::string_view(strix::levers::raw("STRIX_MTP_COHORT_ACCEPT_GRAPH")) == "0" &&
+        std::string_view(strix::levers::raw("STRIX_DFLASH_GRAPH")) == "0",
+        "--no-graph overrides explicit MTP and DFlash graph controls");
+    const auto reversed = parse({"decoder", "target.gguf", "1", "--no-graph", "--execution-mode", "graph"});
+    require(reversed.execution.mode == strix::DecodeExecutionMode::eager, "--no-graph wins in either argv order");
+    // A complete graph command (resident model, four ceilings) is valid by itself; the switch appended or
+    // prepended turns it off instead of tripping the eager refusal of graph ceilings.
+    const std::vector<std::string> graph_command{"decoder", "target.gguf", "1", "--execution-mode", "graph",
+        "--residency", "copy", "--graph-workspace-bytes", "1", "--graph-executable-bytes", "1",
+        "--graph-capture-peak-bytes", "1", "--graph-budget-bytes", "3"};
+    const auto graph_on = parse(graph_command);
+    require(graph_on.execution.mode == strix::DecodeExecutionMode::graph && graph_on.execution.graph_budget_bytes == 3U,
+        "the graph command with its four ceilings is admitted without the switch");
+    for (const bool first : {false, true}) {
+        auto args = graph_command;
+        args.insert(first ? args.begin() + 3 : args.end(), "--no-graph");
+        const auto ceilings = parse(args);
+        require(ceilings.execution.mode == strix::DecodeExecutionMode::eager &&
+            !ceilings.execution.graph_workspace_bytes && !ceilings.execution.graph_executable_bytes &&
+            !ceilings.execution.graph_capture_peak_bytes && !ceilings.execution.graph_budget_bytes &&
+            ceilings.residency == graph_on.residency,
+            "--no-graph switches off a graph command that carries its four ceilings");
+    }
+    const auto plain = parse({"decoder", "target.gguf", "1", "--no-graph"});
+    require(!plain.route_owned && !plain.route_owned_beyond_mtp,
+        "--no-graph preserves automatic route ownership");
+}
 std::vector<std::string> request(){
     const std::string sha(64,'1');
     return {"decoder","target.gguf","1","2","3","--generate","512","--mtp",
@@ -1093,5 +1126,6 @@ int main(){try{
     depth_policy_options_contract();
     draft_profile_min_p_contract();
     draft_source_options_contract();
+    graph_off_contract();
     return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

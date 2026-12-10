@@ -34,6 +34,7 @@ namespace strix::hip_rot_lut {
 inline constexpr unsigned kMaxBoundRows = 64U;   // input rows of one bound launch (a decode window or cohort piece)
 inline constexpr unsigned kMaxRoutedSlots = 16U; // routed experts of one token
 inline constexpr unsigned kTableWords = 8U;      // level table words of one expert (four used at 4 bits)
+inline constexpr unsigned kMaxBoundSegments = 5U; // projections combined by a dense-row site
 
 // A registered matrix. A bank is one matrix of experts x expert_rows rows; `tables` holds kTableWords words per
 // expert on the device (every expert of a bank carries its own level table).
@@ -73,6 +74,15 @@ struct Workspace {
     float* out = nullptr;
 };
 [[nodiscard]] Workspace workspace(hipStream_t stream, std::size_t code_words, std::size_t scale_count, std::size_t out_floats);
+
+// Monotonic registry epoch, including unbinds. Zero means exhausted: a graph must refuse it.
+// Trusted graph owners exclude concurrent rebinding and retain the actual Residency until graph destruction.
+[[nodiscard]] std::uint64_t binding_generation() noexcept;
+// Before capture, reserve this stream's worst-case bound dense/routed workspace inside the caller's
+// remaining workspace budget. Returns its native allocation extent (zero with no bindings).
+// No kernels, synchronization or device-to-host copies. workspace() refuses growth during capture.
+[[nodiscard]] std::uint64_t prepare_graph_workspace(hipStream_t stream, unsigned rows,
+    unsigned routed_slots, std::uint64_t byte_budget);
 
 // Rows where the caller keeps them. bf16 = true: 16-bit rows holding the high half of the FP32 pattern (the engines'
 // activation storage); false: FP32 rows.

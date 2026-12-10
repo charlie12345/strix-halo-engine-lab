@@ -10,7 +10,10 @@
 //     evaluates [pending, proposal...], commits the accepted prefix plus the target's next id and rolls the rest back
 //     (the HipMtpWindowVerifier contract), against target-only greedy decoding. Rejections at row 0, row 1, row k and
 //     full-block acceptance, EOS inside a window, the token budget, cycles the proposer declines and a plane that
-//     closes. Every commit also checks that the plane holds exactly the serial taps of the committed rows.
+//     closes. Every commit also checks that the plane holds exactly the serial taps of the committed rows;
+//   - the adaptive width (BlockAdaptation, block-width-adapt-v1): recent row acceptance, the burst gears B4 / B8 / B16
+//     bounding one pass, the arbitration between the block source and the owner's own drafts on a test clock, and
+//     the same greedy token identity with all of it on, through windows of 4, 8 and 16 rows.
 #include "strix/spec/dflash/block_proposal.hpp"
 #include "strix/spec/dflash/post_mix_ledger.hpp"
 #include "strix/spec/verify/block_proposer.hpp"
@@ -294,12 +297,25 @@ struct RunResult {
     strix::spec::dflash::BlockProposalStats stats;
     std::uint64_t mismatches = 0U;
     std::uint64_t restarts = 0U;
+    std::uint64_t cycles = 0U, widest = 0U;  // committed cycles; the most candidates one window verified
+    double ms = 0.0;                         // test clock at the end (adaptive runs)
+};
+
+// The adaptive width of a run: the controller's configuration, the drafter's depth (block - 1) and the drafts the
+// owner makes by itself in a cycle the proposer leaves to it (the route's own drafter: a few ids, a wrong second id
+// every `owner_wrong_every` such cycles). The test clock charges a window 28 + 2 ms per row, the block pass 6 ms and
+// an owner draft 3 ms per id.
+struct Adaptive {
+    strix::spec::dflash::BlockAdaptation adaptation;
+    std::uint32_t depth = 7U;
+    std::uint32_t owner_drafts = 0U;
+    std::uint32_t owner_wrong_every = 0U;
 };
 
 // The greedy cycle loop: the proposer first, the owner's own (empty) drafts when it declines.
 RunResult run_speculative(std::span<const std::uint32_t> prompt, std::size_t generate, Script script, bool eos,
                           bool replay_serial, std::optional<std::uint64_t> drop_tap_at = std::nullopt,
-                          std::uint32_t window_rows = 8U) {
+                          std::uint32_t window_rows = 8U, const Adaptive* adaptive = nullptr) {
     Plane plane;
     Owner owner;
     owner.plane = &plane;
@@ -316,7 +332,11 @@ RunResult run_speculative(std::span<const std::uint32_t> prompt, std::size_t gen
     ops.plane = &plane;
     ops.target = &owner.target;
     ops.script = &script;
-    BlockProposalController<Ops> proposer(ops);
+    if (adaptive) ops.depth = adaptive->depth;
+    BlockProposalController<Ops> proposer(ops, adaptive ? adaptive->adaptation : strix::spec::dflash::BlockAdaptation{});
+    double now = 1000.0;
+    proposer.set_clock([&now] { return now; });
+    std::uint64_t owner_cycles = 0U, widest = 0U;
     std::vector<std::uint32_t> stream{prompt_rows.back().selection};
     BlockProposal proposal;
     while (stream.size() < generate && stream.back() != kEos) {
@@ -332,15 +352,34 @@ RunResult run_speculative(std::span<const std::uint32_t> prompt, std::size_t gen
         if (proposal.tokens.size() > depth || proposal.acceptance.size() != proposal.tokens.size())
             check(false, "loop: a proposal exceeds its depth or misses its acceptance");
         const bool proposed = !proposal.tokens.empty();
+        // A cycle the proposer leaves to the owner: the owner's own drafts (the true continuation, at times wrong).
+        std::vector<std::uint32_t> candidates = proposal.tokens;
+        if (!proposed && adaptive && adaptive->owner_drafts != 0U) {
+            ++owner_cycles;
+            const bool wrong = adaptive->owner_wrong_every != 0U && owner_cycles % adaptive->owner_wrong_every == 0U;
+            auto copy = owner.target;
+            std::uint32_t input = pending;
+            for (std::uint32_t j = 0U; j < std::min(adaptive->owner_drafts, depth); ++j) {
+                const auto r = copy.row(copy.state, input, copy.kv.size(), copy.kv);
+                copy.state = r.state;
+                copy.kv.push_back(input);
+                candidates.push_back(wrong && j == 1U ? (r.selection + 1U) % (kVocab - 1U) : r.selection);
+                input = r.selection;
+            }
+        }
+        widest = std::max<std::uint64_t>(widest, candidates.size());
         std::uint32_t accepted = 0U;
-        auto emitted = owner.verify(pending, proposal.tokens, budget, accepted);
+        auto emitted = owner.verify(pending, candidates, budget, accepted);
+        now += 28.0 + 2.0 * static_cast<double>(1U + candidates.size()) +
+               (proposed ? 6.0 : 3.0 * static_cast<double>(candidates.size()));
         proposer.committed(BlockCycle{pending, position, emitted,
-                                      static_cast<std::uint32_t>(proposal.tokens.size()), accepted, proposed});
+                                      static_cast<std::uint32_t>(candidates.size()), accepted, proposed});
         stream.insert(stream.end(), emitted.begin(), emitted.end());
         ++owner.cycles;
     }
     // The pending id is never computed: the reference stream ends at the same id.
-    return {stream, owner.target.forwards, proposer.stats(), plane.mismatches, proposer.ops().restarts};
+    return {stream, owner.target.forwards, proposer.stats(), plane.mismatches, proposer.ops().restarts,
+            owner.cycles, widest, now - 1000.0};
 }
 
 std::vector<std::uint32_t> prompt_ids() {
@@ -458,6 +497,210 @@ void controller_rules() {
     check(rows.at(0U) < before && rows.at(1U) == before, "controller: row 0 learns, unreached rows keep the prior");
     for (int i = 0; i < 40; ++i) rows.observe(4U, 4U);
     check(rows.at(3U) > 0.9, "controller: accepted rows raise their estimate");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Adaptive width (BlockAdaptation).
+strix::spec::BurstHysteresisConfig burst_policy() {
+    strix::spec::BurstHysteresisConfig burst;  // the values of a block-16 drafter policy
+    burst.b8_to_b16_promote = 6U;
+    burst.b16_hold_min = 5U;
+    burst.b4_enter_ema = 1.8;
+    burst.b4_recover_min = 3U;
+    burst.ema_alpha = 0.25;
+    burst.initial_ema = 3.0;
+    return burst;
+}
+
+void adaptive_acceptance() {
+    using strix::spec::dflash::RowAcceptance;
+    // Recent rounds: four rejections at row 0 price every row low (the later rows were never reached: they take the
+    // pooled rate, not the prior), and a text that turns easy is followed within a dozen rounds.
+    RowAcceptance recent(8U, 0.6, 2.0, 0.75, true);
+    for (int i = 0; i < 4; ++i) recent.observe(7U, 0U);
+    check(recent.at(0U) < 0.3 && recent.at(5U) < 0.45 && recent.at(5U) == recent.pooled(),
+          "adaptive: rejected rounds lower the reached row and the rows behind it");
+    for (int i = 0; i < 12; ++i) recent.observe(7U, 7U);
+    check(recent.at(0U) > 0.85 && recent.at(6U) > 0.85, "adaptive: a dozen full blocks restore every row");
+    // The fixed prior with unbounded memory does neither.
+    RowAcceptance fixed(8U);
+    for (int i = 0; i < 20; ++i) fixed.observe(7U, 0U);
+    check(fixed.at(5U) == 0.6, "adaptive: without it an unreached row keeps the prior");
+    for (int i = 0; i < 12; ++i) fixed.observe(7U, 7U);
+    check(fixed.at(0U) < 0.5, "adaptive: without it twenty old rounds outweigh twelve recent ones");
+}
+
+void adaptive_arbiter() {
+    using strix::spec::dflash::BlockAdaptation;
+    using strix::spec::dflash::SourceArbiter;
+    using Mode = SourceArbiter::Mode;
+    const BlockAdaptation config;
+    {
+        // A text the block source follows badly: 1 id per 50 ms against the owner's 4 ids per 45 ms.
+        SourceArbiter a(config);
+        a.observe(true, 1U, -1.0);  // the first cycle of a sequence is not timed
+        a.observe(true, 1U, 50.0);
+        check(a.mode() == Mode::block && a.block_turn(), "arbiter: the block source warms up first");
+        a.observe(true, 1U, 50.0);
+        check(a.mode() == Mode::owner_probe && !a.block_turn() && a.probes() == 1U,
+              "arbiter: after its warm rounds the owner is probed");
+        a.observe(false, 4U, 45.0);
+        check(a.owner_rate() == 0.0, "arbiter: the first cycle after a change of arm is not a sample");
+        for (int i = 0; i < 3; ++i) a.observe(false, 4U, 45.0);
+        check(a.mode() == Mode::owner && a.switches() == 1U && a.owner_rate() > 4.0 * a.block_rate(),
+              "arbiter: the faster owner arm takes the cycles");
+        int held = 0;
+        while (a.mode() == Mode::owner && held < 1000) {
+            a.observe(false, 4U, 45.0);
+            ++held;
+        }
+        check(held == 24 && a.mode() == Mode::block_probe && a.block_turn(), "arbiter: the block source is probed after the hold");
+        for (int i = 0; i < 4; ++i) a.observe(true, 1U, 50.0);
+        check(a.mode() == Mode::owner && a.switches() == 1U, "arbiter: a losing probe returns the cycles");
+        held = 0;
+        while (a.mode() == Mode::owner && held < 1000) {
+            a.observe(false, 4U, 45.0);
+            ++held;
+        }
+        check(held == 48, "arbiter: the interval to the next probe doubles");
+        // The text turns easy: the probe wins and the block source takes the cycles back.
+        for (int i = 0; i < 4; ++i) a.observe(true, 8U, 50.0);
+        check(a.mode() == Mode::block && a.switches() == 2U, "arbiter: a winning probe moves the cycles back");
+        a.restart();
+        check(a.mode() == Mode::block && a.block_rate() == 0.0 && a.owner_rate() == 0.0, "arbiter: a new sequence starts afresh");
+    }
+    {
+        // A text it follows: 8 ids per 50 ms. One short probe of the owner, then the interval doubles.
+        SourceArbiter a(config);
+        a.observe(true, 8U, -1.0);
+        a.observe(true, 8U, 50.0);
+        a.observe(true, 8U, 50.0);
+        for (int i = 0; i < 4; ++i) a.observe(false, 4U, 45.0);
+        check(a.mode() == Mode::block && a.switches() == 0U, "arbiter: a slower owner arm leaves the cycles with the block source");
+        int held = 0;
+        while (a.mode() == Mode::block && held < 1000) {
+            a.observe(true, 8U, 50.0);
+            ++held;
+        }
+        check(held == 48 && a.probes() == 2U, "arbiter: the owner is probed again after a doubled interval");
+        // Cycles the source could not serve, untimed cycles and empty cycles never move the arms.
+        SourceArbiter b(config);
+        for (int i = 0; i < 20; ++i) b.observe(false, 4U, 45.0);
+        b.observe(true, 0U, 50.0);
+        check(b.mode() == Mode::block && b.probes() == 0U, "arbiter: foreign and empty cycles are no judgement of the source");
+    }
+}
+
+void adaptive_identity() {
+    const auto prompt = prompt_ids();
+    {
+        // Burst: a drafter of block 16 on a 16-row window. The first pass is B8, a full block promotes to B16.
+        constexpr std::size_t generate = 256U;
+        const auto reference = greedy_reference(prompt, generate, false);
+        Adaptive wide;
+        wide.adaptation.enabled = true;
+        wide.adaptation.arbitrate = false;
+        wide.adaptation.burst = burst_policy();
+        wide.depth = 15U;
+        const auto run = run_speculative(prompt, generate, Script{}, false, false, std::nullopt, 16U, &wide);
+        check(run.stream == reference && run.mismatches == 0U, "burst: B16 windows equal target-only greedy");
+        check(run.stats.gear_rounds[1] == 1U && run.stats.gear_rounds[0] == 0U && run.stats.gear_rounds[2] >= 11U,
+              "burst: one B8 pass, then B16");
+        check(run.widest == 15U && run.stats.tokens_per_round() > 12.0, "burst: 1 + 15 ids per window");
+        check(run.stats.accepted_histogram.size() == 16U && run.stats.accepted_histogram[15] >= 10U,
+              "burst: full blocks of 15 accepted proposals");
+        // The same drafter on the 8-row route: B16 is drafted as the 7 ids the route verifies.
+        const auto route = run_speculative(prompt, generate, Script{}, false, false, std::nullopt, 8U, &wide);
+        check(route.stream == reference && route.widest == 7U && route.stats.gear_limited == 0U,
+              "burst: the route bounds the pass");
+        check(run.ms < 0.70 * route.ms, "burst: the 16-row route spends under 0.70x the 8-row time on the same text");
+        // Off: the proposals keep the route depth and nothing adaptive is recorded.
+        const auto off = run_speculative(prompt, generate, Script{}, false, false);
+        check(off.stream == reference && !off.stats.adaptive && off.stats.json().find("adaptive") == std::string::npos &&
+                  run.stats.json().find("\"adaptive\":{\"gear_rounds\":[0,1,") != std::string::npos,
+              "burst: the record names the gears only when the adaptive width is on");
+        // Low acceptance: the moving average drops the gear to B4 (3 proposals a pass) on the fourth round.
+        Script hard;
+        for (int i = 0; i < 400; ++i) hard.wrong_at.push_back(0U);
+        const auto cut = run_speculative(prompt, 120U, hard, false, false, std::nullopt, 16U, &wide);
+        check(cut.stream == greedy_reference(prompt, 120U, false) && cut.mismatches == 0U,
+              "cut: B4 windows equal target-only greedy");
+        check(cut.stats.gear_rounds[1] == 4U && cut.stats.gear_rounds[2] == 0U && cut.stats.gear_rounds[0] + 4U == cut.stats.rounds,
+              "cut: four B8 rounds, then B4");
+        // The token budget shortens the last passes of the run, so the counts are bounded from both sides.
+        const auto full_cut = 4U * 7U + (cut.stats.rounds - 4U) * 3U;
+        check(cut.stats.proposed <= full_cut && cut.stats.proposed + 6U >= full_cut &&
+                  cut.stats.gear_limited + 3U >= cut.stats.rounds,
+              "cut: three proposals a pass from the fifth round on");
+    }
+    {
+        // Arbitration, prose: every block is rejected at row 0; the owner's own three drafts are right. The owner
+        // arm takes the cycles on the first probe and the ids stay the target's.
+        constexpr std::size_t generate = 300U;
+        const auto reference = greedy_reference(prompt, generate, false);
+        Script hard;
+        for (int i = 0; i < 400; ++i) hard.wrong_at.push_back(0U);
+        Adaptive arm;
+        arm.adaptation.enabled = true;
+        arm.owner_drafts = 3U;
+        Adaptive fixed = arm;
+        fixed.adaptation.arbitrate = false;
+        for (const bool replay : {false, true}) {
+            const auto run = run_speculative(prompt, generate, hard, false, replay, std::nullopt, 8U, &arm);
+            check(run.stream == reference && run.mismatches == 0U, "arbiter: a run the owner arm decodes equals target-only greedy");
+            check(run.stats.switches == 1U && run.stats.yielded > 4U * run.stats.rounds && run.stats.rounds <= 12U,
+                  "arbiter: the owner's drafts hold the cycles of a text the block source misses");
+            check(run.stats.yielded <= run.stats.declined && run.stats.foreign >= run.stats.yielded,
+                  "arbiter: a yielded cycle is a declined and foreign one");
+            const auto stuck = run_speculative(prompt, generate, hard, false, replay, std::nullopt, 8U, &fixed);
+            check(stuck.stream == reference && stuck.stats.yielded == 0U && run.ms < 0.5 * stuck.ms,
+                  "arbiter: under half the time of the block source alone on that text");
+        }
+        // Code: every block is right. One probe of the owner, which loses; the block source keeps the cycles.
+        const auto code = run_speculative(prompt, generate, Script{}, false, false, std::nullopt, 8U, &arm);
+        check(code.stream == reference && code.stats.switches == 0U && code.stats.yielded == 4U && code.stats.arm == "block",
+              "arbiter: a text the block source follows costs one probe of four cycles");
+        const auto alone = run_speculative(prompt, generate, Script{}, false, false, std::nullopt, 8U, &fixed);
+        check(code.ms < 1.08 * alone.ms, "arbiter: that probe costs under 8 % on 300 ids");
+        // The text turns easy after four proposals: the probe of the block source wins the cycles back.
+        Script turn;
+        for (int i = 0; i < 4; ++i) turn.wrong_at.push_back(0U);
+        const auto back = run_speculative(prompt, generate, turn, false, false, std::nullopt, 8U, &arm);
+        check(back.stream == reference && back.stats.switches == 2U && back.stats.arm == "block",
+              "arbiter: a text that turns easy returns to the block source");
+        // The text turns hard after twelve: the next probe of the owner takes them.
+        Script worse;
+        for (int i = 0; i < 12; ++i) worse.wrong_at.push_back(std::nullopt);
+        for (int i = 0; i < 400; ++i) worse.wrong_at.push_back(0U);
+        const auto away = run_speculative(prompt, 600U, worse, false, false, std::nullopt, 8U, &arm);
+        check(away.stream == greedy_reference(prompt, 600U, false) && away.stats.switches == 1U &&
+                  away.stats.arm != "block",
+              "arbiter: a text that turns hard moves to the owner's drafts");
+    }
+    {
+        // Everything on, through an EOS: gears, arbitration, owner drafts that are wrong every third cycle, mixed
+        // rejections, windows of 4, 8 and 16 rows, prefix and replayed commits.
+        constexpr std::size_t generate = 400U;
+        const auto reference = greedy_reference(prompt, generate, true);
+        for (const std::uint32_t rows : {4U, 8U, 16U})
+            for (const std::uint32_t every : {0U, 2U, 3U, 5U}) {
+                Script script;
+                for (std::uint32_t i = 0U; i < 400U; ++i)
+                    script.wrong_at.push_back(every != 0U && i % every == 0U ? std::optional<std::uint32_t>(i % 4U)
+                                                                             : std::nullopt);
+                Adaptive all;
+                all.adaptation.enabled = true;
+                all.adaptation.burst = burst_policy();
+                all.depth = 15U;
+                all.owner_drafts = 3U;
+                all.owner_wrong_every = 3U;
+                const auto run = run_speculative(prompt, generate, script, true, every == 3U, std::nullopt, rows, &all);
+                check(run.stream == reference, "adaptive: every gear, arm and window width equals target-only greedy");
+                check(run.mismatches == 0U && run.stats.closed.empty() && !run.stats.failed,
+                      "adaptive: committed taps are the serial taps");
+                check(run.widest < rows, "adaptive: no window exceeds its route");
+            }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -606,6 +849,78 @@ void controller_hooks() {
     check(out.tokens.empty(), "hooks: a stopped source proposes nothing");
 }
 
+// A new request never inherits the previous request's arm, gear or acceptance: after an abandoned cycle (whose
+// request ends there) and at an explicit sequence start, also when the next request begins at the position the
+// previous one ended, where the position rule of propose() sees one continuing sequence.
+void adaptive_sequence_reset() {
+    using Mode = strix::spec::dflash::SourceArbiter::Mode;
+    strix::spec::dflash::BlockAdaptation adaptation;
+    adaptation.enabled = true;
+    adaptation.burst = burst_policy();
+    adaptation.warm_rounds = 6U;  // the gear reaches B4 (fourth short round) before the owner's first probe
+    enum class Start { continued, abandoned, sequence };
+    for (const auto start : {Start::continued, Start::abandoned, Start::sequence}) {
+        BlockProposalController<HookOps> c(HookOps{}, adaptation);
+        double now = 1000.0;
+        c.set_clock([&now] { return now; });
+        BlockProposal out;
+        std::uint64_t position = 100U;
+        const std::vector<std::uint32_t> one{9U}, four{9U, 9U, 9U, 9U};
+        // Every block is rejected at row 0 (1 id a cycle); the owner's own drafts publish 4 ids in the same time.
+        for (unsigned cycle = 0U; cycle < 40U; ++cycle) {
+            if (c.gear_block() == 4U && c.arbiter()->mode() == Mode::owner) break;
+            c.propose(9U, position, 7U, out);
+            const bool ours = !out.tokens.empty();
+            const auto& emitted = ours ? one : four;
+            now += 1.0;
+            c.committed(BlockCycle{9U, position, emitted, static_cast<std::uint32_t>(out.tokens.size()), 0U, ours});
+            position += emitted.size();
+        }
+        check(c.gear_block() == 4U && c.arbiter()->mode() == Mode::owner && c.row_acceptance().at(0U) < 0.3 &&
+                  c.stats().arm == "owner",
+              "sequence: a text the block source misses ends in B4 with the owner's arm and a low acceptance");
+        if (start == Start::abandoned) c.abandoned();
+        if (start == Start::sequence) c.begin_sequence();
+        const auto restarts = c.stats().restarts;
+        // The next proposal is asked exactly where the last commit ended.
+        c.propose(9U, position, 7U, out);
+        if (start == Start::continued) {
+            check(out.tokens.empty() && c.gear_block() == 4U && c.arbiter()->mode() == Mode::owner,
+                  "sequence: the same sequence keeps what it learned");
+            continue;
+        }
+        const char* const what = start == Start::abandoned
+            ? "sequence: an abandoned cycle forgets the arm, the gear and the acceptance"
+            : "sequence: a new sequence at the old end forgets the arm, the gear and the acceptance";
+        check(c.arbiter()->mode() == Mode::block && c.gear_block() == 8U && c.stats().arm == "block" &&
+                  c.stats().block_tokens_per_ms == 0.0 && c.stats().owner_tokens_per_ms == 0.0,
+              what);
+        check(out.tokens.size() == 7U && out.acceptance.size() == 7U && out.acceptance[0] > 0.599 &&
+                  out.acceptance[0] < 0.601 && out.acceptance[6] > 0.599 && out.acceptance[6] < 0.601,
+              "sequence: its first proposal has the B8 depth at the prior acceptance");
+        check(c.stats().restarts == restarts + 1U, "sequence: the drafter restarts at its anchor");
+        // The fresh arbiter warms up again: the six rounds of this sequence all go to the block source.
+        for (unsigned round = 0U; round < 5U; ++round) {
+            now += 1.0;
+            c.committed(BlockCycle{9U, position, four, 7U, 3U, true});
+            position += four.size();
+            c.propose(9U, position, 7U, out);
+            check(!out.tokens.empty(), "sequence: the block source keeps its warm rounds");
+        }
+    }
+    // Off: nothing adaptive exists, and both calls leave the fixed-prior acceptance as it was.
+    BlockProposalController<HookOps> off(HookOps{});
+    BlockProposal out;
+    off.propose(9U, 10U, 7U, out);
+    const std::vector<std::uint32_t> one{9U};
+    off.committed(BlockCycle{9U, 10U, one, 7U, 0U, true});
+    const auto learned = off.row_acceptance().at(0U);
+    off.abandoned();
+    off.begin_sequence();
+    check(learned < 0.6 && off.row_acceptance().at(0U) == learned && off.arbiter() == nullptr && off.gear_block() == 0U,
+          "sequence: without the adaptive width the incumbent acceptance is kept");
+}
+
 }  // namespace
 
 int main() {
@@ -617,6 +932,10 @@ int main() {
     identity_full_blocks();
     identity_eos_and_narrow_windows();
     identity_closed_plane();
+    adaptive_acceptance();
+    adaptive_arbiter();
+    adaptive_identity();
+    adaptive_sequence_reset();
     if (failures != 0) {
         std::fprintf(stderr, "dflash block verify tests: %d failure(s)\n", failures);
         return 1;

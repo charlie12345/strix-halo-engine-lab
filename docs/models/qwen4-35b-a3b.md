@@ -167,7 +167,16 @@ the ids equal those of the same command without `--dflash`.
   policy values have no device receipt of the gain yet.
 - The speculation arm binds the width planner of `[drafter.policy.burst]`: each round's
   verify width is planned from the pass's own selector probabilities and recorded; the plan
-  shortens the proposal only under `STRIX_MTP_BURST_DEPTH=1`.
+  shortens the proposal automatically with adaptive width after observing a verify cost.
+  Explicit `STRIX_MTP_BURST_DEPTH=0` disables this logistic cut; `=1` requests it through
+  its ordinary tier/route admission. Baseline keeps adaptation off.
+- The speculation arm sizes each block cycle's verify window adaptively
+  (`STRIX_DFLASH_WIDTH_ADAPT`, default on, `0` restores the incumbent choice; see
+  [adaptive width](../engine/speculative/burst-depth-and-block-drafter-contract.md#adaptive-width-of-a-block-proposal)):
+  recent per-row acceptance, the burst gears of `[drafter.policy.burst]` and the arbitration
+  between the block drafter and the MTP drafts by measured tokens per millisecond. The route's
+  widest verify window has 8 rows, so the B16 gear drafts 7 ids there. B16 policy coverage
+  in host fixtures does not establish a native 16-row verifier or device token parity.
 - Every one of these changes proposals only: generated ids are the target's own.
 - Record at exit: `strix-dflash-head/v1` (the head, shortlist passes, full passes and the
   reason of each fallback, hit rate, planned and applied width cuts, block rows tapped).

@@ -416,6 +416,9 @@ struct MtpDecodeTargetParents final {
     // prompt's block rows through tiled.tap_rows). Unset: no proposer and no tap. Greedy unconstrained cycles only.
     struct BlockDraft {
         std::shared_ptr<spec::BlockProposer> proposer;
+        // The proposer adapts its width (block-width-adapt-v1). The window owner's width choice for these cycles
+        // follows it (HipMtpWindowVerifier::set_external_width_adapt), so --baseline restores both halves.
+        bool width_adapt = false;
         HipMtpTargetStepObserver serial;
         std::function<void(HipMtpWindowVerifier&)> windows;
     } block_draft;
@@ -2266,6 +2269,7 @@ private:
         s.parents->tiled.reset_state();
         *s.session = s.parents->tiled.fresh;
         if (s.window) s.window->begin_session();
+        if (s.parents->block_draft.proposer) s.parents->block_draft.proposer->begin_sequence();
         s.target->replace_token_sampler({});
         // Predictor priming and cache checkpoints use the configured draft identity for every prompt.
         enable_draft_(*s.runtime, s.request.prompt, s.request.sampler);
@@ -2817,6 +2821,7 @@ private:
         if(s.parents->resources.qsa_committed_pool) s.parents->resources.qsa_committed_pool->begin_epoch();
         s.parents->tiled.reset_state();*s.session=s.parents->tiled.fresh;
         if(s.window) s.window->begin_session();
+        if(s.parents->block_draft.proposer) s.parents->block_draft.proposer->begin_sequence();
         s.runtime=std::make_shared<HipMtpRuntime>(s.native);
         s.prefilling=false;s.active=false;s.result.finish="cancelled";
         end_prefix_entries(s);
@@ -3259,8 +3264,10 @@ private:
                 s.parents->resources, *s.dispatcher, s.parents);
             if (s.window) s.greedy->use_window_verifier(s.window);
             // Slot 0 carries the state the block drafter taps (parents.block_draft); the other slots draft by themselves.
-            if (s.window && !s.request.constraint && s.parents->block_draft.proposer)
+            if (s.window && !s.request.constraint && s.parents->block_draft.proposer) {
+                s.window->set_external_width_adapt(s.parents->block_draft.width_adapt);
                 s.greedy->set_block_proposer(s.parents->block_draft.proposer);
+            }
             if (m.draft_chain) {
                 s.greedy->set_draft_min_probability(mtp_draft_min_probability(m));
                 if (!s.request.constraint) s.greedy->set_draft_confidence_depth(m.confidence_depth);
@@ -4053,6 +4060,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         parents->tiled.reset_state();
                         session=parents->tiled.fresh;
                         if(window)window->begin_session();
+                        if(parents->block_draft.proposer)parents->block_draft.proposer->begin_sequence();
                         target->replace_token_sampler({});
                         // Keep predictor priming/checkpoints identical under the shared cache identity.
                         if(parents->tiled.cache) parents->tiled.cache->set_retention(
@@ -4101,7 +4109,10 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         if(q.constraint && !route.mtp && window && window->pending_window())window->flush_pending_window();
                         if(q.constraint)q.constraint->set_execution(route.mtp?"mtp-host":"serial-host",route.fallback?route.fallback:"");
                         if((!q.constraint || route.mtp) && window)greedy.use_window_verifier(window);
-                        if(!q.constraint && window && parents->block_draft.proposer) greedy.set_block_proposer(parents->block_draft.proposer);
+                        if(!q.constraint && window && parents->block_draft.proposer) {
+                            window->set_external_width_adapt(parents->block_draft.width_adapt);
+                            greedy.set_block_proposer(parents->block_draft.proposer);
+                        }
                         if(m.draft_chain)greedy.set_draft_min_probability(mtp_draft_min_probability(m));
                         if(!q.constraint)greedy.set_draft_confidence_depth(m.confidence_depth);
                         // n-gram extension per request (D-055): the request's "ngram_draft" (true = on where admissible,
@@ -4813,7 +4824,10 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             },parents->retire_prompt,allocate_window);
         HipMtpGreedyRuntime greedy(runtime,qualified,activated,target,session,r,dispatcher,parents);
         if(window && !qualify)greedy.use_window_verifier(window);
-        if(window && !qualify && parents->block_draft.proposer) greedy.set_block_proposer(parents->block_draft.proposer);
+        if(window && !qualify && parents->block_draft.proposer) {
+            window->set_external_width_adapt(parents->block_draft.width_adapt);
+            greedy.set_block_proposer(parents->block_draft.proposer);
+        }
         if(m.draft_chain)greedy.set_draft_min_probability(mtp_draft_min_probability(m));
         greedy.set_draft_confidence_depth(m.confidence_depth);
         greedy.set_depth_grouping(!sampler && m.decode_policy.group_by_depth);

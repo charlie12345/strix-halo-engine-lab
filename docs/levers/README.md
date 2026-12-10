@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2062. Undocumented: 934. Unreferenced candidates: 198.
+Switches: 2063. Undocumented: 933. Unreferenced candidates: 197.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -132,7 +132,6 @@ Removal candidates, not proven dead.
 - `STRIX_MOE_R1_WIDE_ROWS`
 - `STRIX_MOE_ROUTE_INLINE`
 - `STRIX_MTP_COHORT_ACCEPT`
-- `STRIX_MTP_COHORT_ACCEPT_GRAPH`
 - `STRIX_MTP_DIAG_ROWS`
 - `STRIX_MTP_FLASH_CONFIDENCE`
 - `STRIX_MTP_FLASH_VOCAB`
@@ -375,6 +374,7 @@ Removal candidates, not proven dead.
 | `STRIX_DFLASH_SPLIT_KV` | flag | on | unclassified | `docs/engine/speculative/block-drafter-levers.md` |
 | `STRIX_DFLASH_STAGED_LANE_GRAPH` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DFLASH_TOPK_ONEPASS` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_DFLASH_WIDTH_ADAPT` | flag | on | exact | `docs/engine/speculative/burst-depth-and-block-drafter-contract.md` |
 | `STRIX_DISPATCH_FUSE` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_DISPATCH_KEEPALIVE_US` | text | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DIST_ASYNC_START` | text | site | unclassified | `docs/engine/optimization-table.md` |
@@ -1494,7 +1494,7 @@ Removal candidates, not proven dead.
 | `STRIX_MTP_CHAIN_COPY` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MTP_CHAIN_SHADOW` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_MTP_COHORT_ACCEPT` | flag | off | unclassified | **UNDOCUMENTED** |
-| `STRIX_MTP_COHORT_ACCEPT_GRAPH` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_MTP_COHORT_ACCEPT_GRAPH` | flag | off | unclassified | `docs/architecture/04-execution-and-graphs.md` |
 | `STRIX_MTP_CONTROLLER` | text | site | unclassified | `docs/README.md` |
 | `STRIX_MTP_DECODE_CONFIDENCE` | flag | on | unclassified | `docs/engine/speculative/mtp-native-cli.md` |
 | `STRIX_MTP_DECODE_POLICY` | flag | off | unclassified | `docs/engine/speculative/mtp-native-cli.md` |

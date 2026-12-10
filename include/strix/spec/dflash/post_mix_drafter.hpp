@@ -97,6 +97,10 @@ struct PostMixDrafterBinding {
     // the plan is recorded and the proposal keeps its drafted depth).
     std::optional<WidthPlannerConfig> width_planner;
     bool width_cut = false;
+    // Adaptive width of the speculation arm (block_proposal.hpp, block-width-adapt-v1): recent per-row acceptance,
+    // the burst gears of `width_planner` (when it is set) bounding the ids one pass proposes, and the arbitration
+    // between this source and the window owner's own drafts by measured tokens per ms. Scheduling only.
+    bool width_adapt = false;
     // Optional images of the drafter's projection matrices (packed_projector.hpp), owned by the caller and alive for
     // the drafter's lifetime. nullptr: the drafter uploads and runs its BF16 matrices.
     PackedProjector* projector = nullptr;

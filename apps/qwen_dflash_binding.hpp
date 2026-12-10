@@ -42,6 +42,7 @@
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_rot_lut_binding.hpp"
 #include "strix/hip_rot_lut_draft_head.hpp"
+#include "strix/levers.hpp"
 #include "strix/model_contract.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/model_manifest.hpp"
@@ -51,6 +52,7 @@
 #include "strix/spec/dflash/post_mix_drafter.hpp"
 #include "strix/spec/dflash/post_mix_ledger.hpp"
 #include "strix/spec/mtp/hip_mtp_window_verifier.hpp"
+#include "strix/spec/mtp/mtp_window_controller.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -262,6 +264,14 @@ struct Held {
             b.width_planner = spec::dflash::burst_planner_config(*policy, proposal_route(o));
             b.width_cut = decode_cli::mtp_burst_depth_admission(o, true) == spec::dflash::BurstDepthAdmission::on;
         }
+    // The adaptive width of the speculation arm (STRIX_DFLASH_WIDTH_ADAPT, default on; the same switch as the window
+    // controller's width choice for these cycles): the gears of the policy above, recent acceptance and the
+    // arbitration with the route's own drafts. Scheduling only: the target verifies every row.
+    b.width_adapt = arm(o) == Arm::speculation && !o.baseline && mtp_external_width_adapt_default();
+    // The block arm has already paid for its entire pass. Its own logistic width cut is automatic
+    // with adaptation; an explicit burst control (including =0) still owns that decision.
+    if (b.width_adapt && b.width_planner && levers::raw("STRIX_MTP_BURST_DEPTH") == nullptr)
+        b.width_cut = true;
     return b;
 }
 
@@ -455,6 +465,8 @@ public:
     template <class Parents>
     void bind(Parents& parents) {
         parents.block_draft.proposer = proposer_;
+        // The binding's decision (speculation arm, not --baseline, STRIX_DFLASH_WIDTH_ADAPT) as the proposer holds it.
+        parents.block_draft.width_adapt = drafter_.block_stats().adaptive;
         parents.block_draft.serial = [this](const ExecutionDispatchContext& c) { taps_.tap(c); };
         parents.block_draft.windows = [this](HipMtpWindowVerifier& verifier) { observe(verifier); };
         parents.tiled.tap_steps = [this](std::size_t step) {

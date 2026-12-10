@@ -658,7 +658,8 @@ void HipMtpGreedyRuntime::draft_end() {
             if (i.frame) (void)i.frame->begin_cycle(pending,{},0,0,unused);
             if (i.ngram) (void)i.ngram->begin_cycle(pending,{},0,0,unused);
             if (i.context) (void)i.context->begin_cycle_view(pending,{},0,0,unused);
-            i.window->set_external_rows(0U,i.ngram_acceptance);
+            // A block proposer's cycle is one block pass: the window controller may size it adaptively.
+            i.window->set_external_rows(0U,i.ngram_acceptance,i.ds.block_first);
             i.external_first=0U;
             i.cohort_external=true;
             host_phase_mark("2 draft chain");

@@ -10,9 +10,12 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <unordered_map>
@@ -30,6 +33,12 @@ static_assert(kMaxBoundRows == kb::kMaxBoundRows && kTableWords == kb::kBoundTab
 struct Registry {
     std::mutex mutex;
     std::unordered_map<const void*, std::shared_ptr<const BoundMatrix>> matrices;
+    std::atomic<std::uint64_t> generation{1U};
+    // Called with mutex held; exhaustion is latched so no old graph can become current again.
+    void changed() noexcept {
+        const auto old = generation.load(std::memory_order_relaxed);
+        generation.store(old == 0U || old == UINT64_MAX ? 0U : old + 1U, std::memory_order_release);
+    }
 };
 Registry& registry() {
     static Registry r;
@@ -51,7 +60,16 @@ Workspaces& workspaces() {
     static Workspaces w;
     return w;
 }
-constexpr std::size_t align16(std::size_t n) noexcept { return (n + 15U) & ~std::size_t{15}; }
+std::size_t workspace_sum(std::size_t a, std::size_t b) {
+    if (b > std::numeric_limits<std::size_t>::max() - a)
+        throw std::overflow_error("rot-lut workspace size overflow");
+    return a + b;
+}
+std::size_t workspace_bytes(std::size_t n) {
+    if (n > (std::numeric_limits<std::size_t>::max() - 15U) / 4U)
+        throw std::overflow_error("rot-lut workspace size overflow");
+    return (n * 4U + 15U) & ~std::size_t{15};
+}
 
 bool single_row_bound(const void* original, std::uint32_t width, std::uint32_t outputs) noexcept {
     return find_bound(original, outputs, width) != nullptr;
@@ -114,12 +132,18 @@ void record_site_decline(std::string_view site, std::string_view reason) {
 }
 
 Workspace workspace(hipStream_t stream, std::size_t code_words, std::size_t scale_count, std::size_t out_floats) {
-    const std::size_t code_bytes = align16(code_words * sizeof(std::uint32_t)), scale_bytes = align16(scale_count * sizeof(float));
-    const std::size_t need = code_bytes + scale_bytes + align16(out_floats * sizeof(float));
+    const auto code_bytes = workspace_bytes(code_words), scale_bytes = workspace_bytes(scale_count);
+    const auto need = workspace_sum(workspace_sum(code_bytes, scale_bytes), workspace_bytes(out_floats));
+    if (need == 0U) return {};
     auto& w = workspaces();
     const std::lock_guard lock(w.mutex);
     auto& arena = w.current[stream];
     if (arena.bytes < need) {
+        // Only growth needs a HIP query: ordinary warm launches retain the incumbent host path.
+        hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+        hip_check(hipStreamIsCapturing(stream, &capture), "rot-lut workspace capture query");
+        if (capture != hipStreamCaptureStatusNone)
+            throw std::invalid_argument("rot-lut workspace must be reserved before graph capture");
         void* fresh = nullptr;
         hip_check(hipMalloc(&fresh, need), "rot-lut binding workspace allocation");
         if (arena.base) w.retired.push_back(arena.base);
@@ -128,6 +152,54 @@ Workspace workspace(hipStream_t stream, std::size_t code_words, std::size_t scal
     auto* base = static_cast<std::uint8_t*>(arena.base);
     return {reinterpret_cast<std::uint32_t*>(base), reinterpret_cast<float*>(base + code_bytes),
             reinterpret_cast<float*>(base + code_bytes + scale_bytes)};
+}
+
+std::uint64_t binding_generation() noexcept {
+    return registry().generation.load(std::memory_order_acquire);
+}
+
+std::uint64_t prepare_graph_workspace(hipStream_t stream, unsigned rows, unsigned routed_slots,
+    std::uint64_t byte_budget) {
+    if (rows == 0U || rows > kMaxBoundRows || routed_slots == 0U || routed_slots > kMaxRoutedSlots)
+        throw std::invalid_argument("rot-lut graph workspace shape exceeds bound launch limits");
+    hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
+    hip_check(hipStreamIsCapturing(stream, &capture), "rot-lut graph workspace preparation query");
+    if (capture != hipStreamCaptureStatusNone)
+        throw std::invalid_argument("rot-lut graph workspace preparation requires an uncaptured stream");
+    std::size_t codes = 0U, scales = 0U, outputs = 0U;
+    std::array<std::size_t, kMaxBoundSegments> largest{};
+    {
+        auto& r = registry();
+        const std::lock_guard lock(r.mutex);
+        for (const auto& entry : r.matrices) {
+            const auto& m = *entry.second;
+            const auto inputs = std::size_t{rows} * (m.experts > 1U ? routed_slots : 1U);
+            codes = std::max(codes, a8_code_words(inputs, m.view.columns));
+            scales = std::max(scales, a8_scales(inputs, m.view.columns));
+            outputs = std::max(outputs, inputs * m.expert_rows);
+            if (m.experts == 1U) {
+                // A dense site can combine several matrices. Sum the largest admitted segments,
+                // independent of registration order, to bound its contiguous staging output.
+                std::size_t value = m.expert_rows;
+                for (auto& slot : largest) if (value > slot) std::swap(value, slot);
+            }
+        }
+    }
+    std::size_t dense_outputs = 0U;
+    for (const auto value : largest) dense_outputs = workspace_sum(dense_outputs, value);
+    if (dense_outputs > std::numeric_limits<std::size_t>::max() / rows)
+        throw std::overflow_error("rot-lut graph workspace output overflow");
+    outputs = std::max(outputs, dense_outputs * rows);
+    const auto need = workspace_sum(workspace_sum(workspace_bytes(codes), workspace_bytes(scales)), workspace_bytes(outputs));
+    if (need == 0U) return 0U;
+    if (need > byte_budget) throw std::invalid_argument("rot-lut graph workspace exceeds admission");
+    const auto reserved = workspace(stream, codes, scales, outputs);
+    hipDeviceptr_t allocation{};
+    std::size_t bytes = 0U;
+    hip_check(hipMemGetAddressRange(&allocation, &bytes, reinterpret_cast<hipDeviceptr_t>(reserved.codes)),
+        "rot-lut graph workspace extent");
+    if (bytes > byte_budget) throw std::invalid_argument("rot-lut graph native workspace exceeds admission");
+    return bytes;
 }
 
 hipError_t stage_rows(const RowPointers& input, bool bf16, unsigned rows, unsigned width, std::uint32_t* codes, float* scales,
@@ -339,6 +411,7 @@ void Residency::bind(std::span<const void* const> originals) {
             if (!r.matrices.emplace(originals[i], uploaded_[i]).second)
                 throw std::invalid_argument("rot-lut binding: matrix " + std::to_string(i) +
                                             " replaces a tensor that is already bound");
+            r.changed();
         }
         uploaded_[i].reset();
         copies_[i].original = originals[i];
@@ -363,9 +436,11 @@ Residency::~Residency() {
         const std::lock_guard lock(r.mutex);
         for (const auto& c : copies_) {
             if (!c.original) continue;
-            if (r.matrices.erase(c.original) != 0U &&
-                detail::bound_matrices.fetch_sub(1U, std::memory_order_relaxed) == 1U)
-                q6p::set_single_row_binding(nullptr);
+            if (r.matrices.erase(c.original) != 0U) {
+                r.changed();
+                if (detail::bound_matrices.fetch_sub(1U, std::memory_order_relaxed) == 1U)
+                    q6p::set_single_row_binding(nullptr);
+            }
         }
     }
     // Queued kernels may still read the copies and the workspaces.

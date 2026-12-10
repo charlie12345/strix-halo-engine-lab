@@ -245,7 +245,7 @@ include(cmake/StrixStateCache.cmake)
 include(cmake/StrixSpec.cmake)
 # Shared block-diffusion drafter (DFlash family) host reference: the drafter's config.json as data, its safetensors
 # file, the forward over the target's committed taps (include/strix/spec/dflash/dflash_drafter.hpp).
-add_library(strix_spec_dflash STATIC src/spec/dflash/dflash_drafter.cpp)
+add_library(strix_spec_dflash STATIC src/spec/dflash/dflash_drafter.cpp src/spec/dflash/block_drafter_gguf.cpp)
 target_include_directories(strix_spec_dflash PRIVATE src)
 target_link_libraries(strix_spec_dflash PUBLIC strix_spec strix-weight strix_serve_json Threads::Threads PRIVATE strix_token_sampling)
 strix_target_warnings(strix_spec_dflash)
@@ -2912,6 +2912,25 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-paged-engine-binding-tests)
     add_test(NAME strix-paged-engine-binding-tests COMMAND strix-paged-engine-binding-tests)
     set_tests_properties(strix-paged-engine-binding-tests PROPERTIES LABELS "cpu;session;spec;exactness")
+    # The decode binding of the paged lookup (strix/spec/lookup/paged_lookup_draft.hpp) over a recording device: every
+    # proposal against the host statement, the cohort prefetch, the queued appends, device retirement, rewind.
+    add_executable(strix-paged-lookup-draft-tests tests/paged_lookup_draft_tests.cpp)
+    target_include_directories(strix-paged-lookup-draft-tests PRIVATE include)
+    target_compile_features(strix-paged-lookup-draft-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-paged-lookup-draft-tests)
+    add_test(NAME strix-paged-lookup-draft-tests COMMAND strix-paged-lookup-draft-tests)
+    set_tests_properties(strix-paged-lookup-draft-tests PROPERTIES LABELS "cpu;spec;exactness" TIMEOUT 30)
+    # Burst depth selector and the block drafter checkpoint contract: the model declarations (specification against
+    # the generated constants), the gear / cut rounds, the checkpoint check and the GGUF directory reader.
+    foreach(drafter_contract_test IN ITEMS dflash_burst_depth block_drafter_contract)
+        string(REPLACE "_" "-" drafter_contract_target "strix-${drafter_contract_test}-tests")
+        add_executable(${drafter_contract_target} tests/${drafter_contract_test}_tests.cpp)
+        target_link_libraries(${drafter_contract_target} PRIVATE strix_spec_dflash strix_model_description strix_model_data)
+        target_compile_definitions(${drafter_contract_target} PRIVATE STRIX_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+        strix_target_warnings(${drafter_contract_target})
+        add_test(NAME ${drafter_contract_target} COMMAND ${drafter_contract_target})
+        set_tests_properties(${drafter_contract_target} PROPERTIES LABELS "cpu;spec;model" TIMEOUT 30)
+    endforeach()
     add_executable(strix-spec-device-window-accept-tests tests/spec_device_window_accept_tests.cpp)
     target_include_directories(strix-spec-device-window-accept-tests PRIVATE include)
     target_compile_features(strix-spec-device-window-accept-tests PRIVATE cxx_std_20)
@@ -5648,9 +5667,15 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         if(STRIX_BUILD_PAGED_KV_LOOKUP_FIXTURES)
             # hip-paged-engine-binding: the engine binding scenario (tests/attn_core/paged_engine_binding_scenario.hpp)
             # with every piece of page work and every lookup round repeated on the device.
-            foreach(fixture hip-paged-kv-block-tiled hip-paged-kv-hybrid hip-device-paged-lookup hip-paged-engine-binding)
+            # hip-mtp-paged-lookup: the HIP device of the shared draft owner (src/spec/mtp/hip/hip_mtp_paged_lookup.hip)
+            # with the oracle on: every device proposal of one-lane and eight-lane rounds against the host statement.
+            foreach(fixture hip-paged-kv-block-tiled hip-paged-kv-hybrid hip-device-paged-lookup hip-paged-engine-binding
+                    hip-mtp-paged-lookup)
                 string(REPLACE "-" "_" fixture_source "${fixture}")
                 add_executable(strix-${fixture}-tests tests/${fixture_source}_tests.hip)
+                if(fixture STREQUAL "hip-mtp-paged-lookup")
+                    target_sources(strix-${fixture}-tests PRIVATE src/spec/mtp/hip/hip_mtp_paged_lookup.hip)
+                endif()
                 set_target_properties(strix-${fixture}-tests PROPERTIES
                     HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
                 target_include_directories(strix-${fixture}-tests PRIVATE include src tests "${STRIX_HIP_INCLUDE_DIR}")
@@ -6267,6 +6292,7 @@ int main() { return 0; }"
         src/spec/mtp/hip/hip_mtp_window_verifier.hip
         src/spec/mtp/hip/hip_mtp_device_accept.hip
         src/spec/mtp/hip/hip_mtp_history_copy.hip
+        src/spec/mtp/hip/hip_mtp_paged_lookup.hip
         src/spec/mtp/hip/hip_mtp_target_hidden.hip
         src/spec/mtp/hip/hip_mtp_greedy_runtime.hip
         src/qwen35/mtp/hip_mtp_asset_loader.hip
@@ -6342,7 +6368,9 @@ int main() { return 0; }"
         target_compile_definitions(strix_hip_runtime PUBLIC STRIX_HAS_EXPERIMENTAL_DENSE_TRELLIS=1)
     endif()
     target_compile_features(strix_hip_runtime PUBLIC cxx_std_20)
-    target_link_libraries(strix_hip_runtime PUBLIC strix-weight strix_exec_catalog)
+    # strix_spec_dflash: the block drafter checkpoint contract and its GGUF directory reader (the decode bridge checks
+    # --block-drafter-file against the model's contract at startup).
+    target_link_libraries(strix_hip_runtime PUBLIC strix-weight strix_exec_catalog strix_spec_dflash)
     target_compile_definitions(strix_hip_runtime PUBLIC STRIX_DPP_REDUCE=$<BOOL:${STRIX_DPP_REDUCE}>)
     # Host-side redirects only: SDK declarations are included before macros;
     # kernels are never counted as submits by this observer.

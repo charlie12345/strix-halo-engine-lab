@@ -102,6 +102,54 @@ std::vector<std::string> experts_request(){
         "--model-copy-payload-bytes","24656","--model-retained-budget","131072",
         "--model-setup-peak-budget","131072","--coalesce-gap","0"};
 }
+// Paged lookup, burst depth and the block drafter checkpoint file: off by default, read from their governed
+// switches, admitted by FAST / TURBO and declined by EXACT (docs/engine/speculative/burst-depth-and-block-drafter-contract.md).
+void draft_source_options_contract(){
+    using namespace strix::decode_cli;
+    namespace paged=strix::lookup::paged_engine;
+    using strix::spec::dflash::BurstDepthAdmission;
+    {
+        const auto off=parse(request());
+        require(off.mtp.paged_lookup==strix::lookup::PagedLookupMode::off && !off.mtp.paged_lookup_oracle &&
+            !off.mtp.burst_depth && off.mtp.block_drafter.empty(),"draft sources default off");
+        require(mtp_paged_lookup_admission(off)==paged::Admission::off,"paged lookup admission defaults off");
+        require(mtp_burst_depth_admission(off,true)==BurstDepthAdmission::off,"burst depth admission defaults off");
+        require(mtp_paged_lookup_policy(off).dump().find("\"admitted\":false")!=std::string::npos &&
+            mtp_burst_depth_policy(off).dump().find("\"admitted\":false")!=std::string::npos &&
+            mtp_block_drafter_policy(off).dump().find("\"requested\":false")!=std::string::npos,"draft source policies report off");
+    }
+    {
+        auto args=request();args.insert(args.end(),{"--block-drafter-file","block.gguf"});
+        require(parse(args).mtp.block_drafter=="block.gguf","block drafter file from the command line");
+        args.insert(args.end(),{"--block-drafter-file","other.gguf"});reject(args,"block drafter file named twice");
+        args=request();args.push_back("--block-drafter-file");reject(args,"block drafter file needs a value");
+        Env file("STRIX_BLOCK_DRAFTER_FILE","env.gguf");
+        require(parse(request()).mtp.block_drafter=="env.gguf","block drafter file from the environment");
+        args=request();args.insert(args.end(),{"--block-drafter-file","block.gguf"});
+        require(parse(args).mtp.block_drafter=="block.gguf","the command line names the block drafter file first");
+    }
+    {
+        // STRIX_PAGED_TRIGRAM_LOOKUP is read once per process (strix::paged_levers::lookup_mode): requested here by field.
+        Env oracle("STRIX_PAGED_TRIGRAM_LOOKUP_ORACLE","1"),burst("STRIX_MTP_BURST_DEPTH","1");
+        auto fast=parse(request());
+        require(fast.mtp.paged_lookup_oracle && fast.mtp.burst_depth,"draft source switches are read");
+        fast.mtp.paged_lookup=strix::lookup::PagedLookupMode::on;
+        require(mtp_paged_lookup_admission(fast)!=paged::Admission::off &&
+            mtp_burst_depth_admission(fast,true)!=BurstDepthAdmission::off,"a requested draft source is resolved");
+        require(mtp_burst_depth_admission(fast,false)!=BurstDepthAdmission::on,
+            "burst depth needs the model's [drafter.policy.burst]");
+        auto args=request();args.insert(args.end(),{"--profile","exact"});
+        auto exact=parse(args);exact.mtp.paged_lookup=strix::lookup::PagedLookupMode::on;
+        require(mtp_paged_lookup_admission(exact)!=paged::Admission::on &&
+            mtp_burst_depth_admission(exact,true)!=BurstDepthAdmission::on,"EXACT declines the draft sources");
+        require(mtp_block_drafter_policy(exact).dump().find("\"tier_admitted\":false")!=std::string::npos,
+            "EXACT declines a block drafter file");
+        std::cout<<"draft sources fast: lookup="<<paged::admission_name(mtp_paged_lookup_admission(fast))<<" burst="
+                 <<strix::spec::dflash::burst_depth_admission_name(mtp_burst_depth_admission(fast,true))<<" exact: lookup="
+                 <<paged::admission_name(mtp_paged_lookup_admission(exact))<<" burst="
+                 <<strix::spec::dflash::burst_depth_admission_name(mtp_burst_depth_admission(exact,true))<<'\n';
+    }
+}
 void expert_copy_cli_contract(){
     using namespace strix;
     using namespace strix::decode_cli;
@@ -1044,5 +1092,6 @@ int main(){try{
     expert_copy_cli_contract();
     depth_policy_options_contract();
     draft_profile_min_p_contract();
+    draft_source_options_contract();
     return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

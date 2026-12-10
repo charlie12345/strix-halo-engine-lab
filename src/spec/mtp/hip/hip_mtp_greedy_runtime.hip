@@ -171,7 +171,7 @@ struct HipMtpGreedyRuntime::Impl {
     // A draft chain between draft_begin and draft_end (begin_cycle_draft runs all phases in order).
     struct DraftState {
         std::uint32_t depth=0,pending=0;bool cost_model=false,survival=false,full_chain=false,open=false,copy_first=false;
-        bool history_first=false,cohort_lookup_hit=false;
+        bool history_first=false,cohort_lookup_hit=false,paged_first=false;
         // Candidate rows this cycle could hold whatever the drafted depth (window, budget, context and retained
         // rows): the room of a cohort cycle's context extension (extend_cohort_drafts).
         std::uint32_t room=0;
@@ -182,6 +182,17 @@ struct HipMtpGreedyRuntime::Impl {
     std::unique_ptr<MtpFrameDraft> frame; // strict tool-call frames (batch runner default on; before the n-gram extension)
     std::unique_ptr<MtpContextDraft> context; // opt-in replacement of `ngram`, or beside it when context_observe
     std::unique_ptr<HipMtpHistoryCopy> history_copy;
+    // Paged-history trigram lookup (shared owner, this request's slot) and the burst depth selector; both opt-in.
+    std::shared_ptr<lookup::paged_engine::PagedLookupDraft> paged;
+    std::optional<std::uint32_t> paged_slot;
+    std::unique_ptr<spec::dflash::BurstDepthSelector> burst;
+    std::uint32_t burst_position=0;double burst_draft_ms=-1.0; // the open cycle's anchor position / draft wall
+    std::chrono::steady_clock::time_point burst_verify_start{}; // end of the open cycle's draft phase
+    // Lanes of the cohort round that prefetched this slot's row (hip_mtp_paged_lookup_prefetch); 1: none.
+    std::uint32_t paged_round_lanes=1U;
+    ~Impl() {
+        if(paged && paged_slot) try {paged->close(*paged_slot);} catch(...) {}
+    }
     bool context_observe=false; // the context drafter only learns and proposes wide cycles
     bool context_first=false;
     bool cohort_lookup_first=false;
@@ -287,6 +298,68 @@ bool HipMtpGreedyRuntime::enable_history_copy(std::span<const std::uint32_t> pro
 const lookup::HistoryCopyStats* HipMtpGreedyRuntime::history_copy_stats() const noexcept {
     return impl_->history_copy?&impl_->history_copy->stats():nullptr;
 }
+bool HipMtpGreedyRuntime::enable_paged_lookup(std::shared_ptr<lookup::paged_engine::PagedLookupDraft> owner,
+    std::span<const std::uint32_t> prompt) {
+    auto& i=*impl_;
+    require(!i.busy && !i.cycled && !i.paged_slot,"MTP paged lookup must bind before the first cycle");
+    if (!owner || !i.window || i.window->survival_controller() || hip_mtp_full_chain_diagnostic() ||
+        i.target->token_sampler() || !i.mtp->draft_head()) return false;
+    const auto slot=owner->open(prompt);
+    if (!slot) return false;
+    i.paged=std::move(owner);i.paged_slot=slot;
+    return true;
+}
+lookup::paged_engine::PagedLookupDraft* HipMtpGreedyRuntime::paged_lookup() const noexcept {
+    return impl_->paged_slot?impl_->paged.get():nullptr;
+}
+std::optional<std::uint32_t> HipMtpGreedyRuntime::paged_lookup_slot() const noexcept {return impl_->paged_slot;}
+std::optional<lookup::paged_engine::Lane> HipMtpGreedyRuntime::paged_lookup_lane(const HipMtpTargetHiddenTicket& initial,
+    std::uint32_t rows,std::uint32_t budget,std::span<const std::uint32_t> eos) const {
+    const auto& i=*impl_;
+    if(!i.paged || !i.paged_slot || !initial.valid() || !rows || !budget) return std::nullopt;
+    const auto pending=initial.predicted_token();
+    if(std::find(eos.begin(),eos.end(),pending)!=eos.end()) return std::nullopt;
+    // An upper bound of the lane's draft room: propose() clips the row to the depth draft_begin resolves.
+    return lookup::paged_engine::Lane{*i.paged_slot,pending,
+        lookup::paged_engine::lane_room(rows,lookup::paged::kMaxHistory,budget),eos};
+}
+bool HipMtpGreedyRuntime::enable_burst_depth(const spec::dflash::BurstDepthPolicy& policy) {
+    auto& i=*impl_;
+    require(!i.busy && !i.cycled && !i.burst,"MTP burst depth must bind before the first cycle");
+    if (!i.window || i.window->survival_controller() || hip_mtp_full_chain_diagnostic() ||
+        i.target->token_sampler() || !i.mtp->draft_head() || i.cycle_depth_policy().fixed()) return false;
+    spec::dflash::BurstDepthRoute route;
+    route.lanes=1U; // one selector per request: its own lane gear and its own solo cost table
+    route.verify_widths.push_back(1U);
+    for(const auto& owner:i.window->window_owners())
+        if(owner && owner->logical_rows()>route.verify_widths.back() && owner->logical_rows()<=i.window->max_admitted_rows())
+            route.verify_widths.push_back(owner->logical_rows());
+    if(route.verify_widths.back()<2U) return false;
+    i.burst=std::make_unique<spec::dflash::BurstDepthSelector>(policy,route);
+    return true;
+}
+const spec::dflash::BurstDepthSelector* HipMtpGreedyRuntime::burst_depth() const noexcept {return impl_->burst.get();}
+void HipMtpGreedyRuntime::note_paged_lookup_round(std::uint32_t lanes) noexcept {
+    impl_->paged_round_lanes=std::max(lanes,1U);
+}
+void hip_mtp_paged_lookup_prefetch(std::span<const HipMtpGreedyCohortMember> members,std::span<const std::uint32_t> rows) {
+    lookup::paged_engine::PagedLookupDraft* owner=nullptr;
+    std::vector<lookup::paged_engine::Lane> lanes;
+    std::vector<HipMtpGreedyRuntime*> bound;
+    for(std::size_t k=0;k<members.size();++k) {
+        const auto& c=members[k];
+        if(!c.runtime || !c.initial) continue;
+        auto* const theirs=c.runtime->paged_lookup();
+        if(!theirs || (owner && theirs!=owner)) continue;
+        const auto lane=c.runtime->paged_lookup_lane(*c.initial,rows.size()==1U?rows[0]:rows[k],c.budget,c.eos);
+        if(!lane) continue;
+        owner=theirs;lanes.push_back(*lane);bound.push_back(c.runtime);
+    }
+    if(lanes.size()<2U) return;
+    owner->prefetch(lanes);
+    // The lanes read their row at the copy cap of this round's width, with or without a live device.
+    for(auto* const runtime:bound) runtime->note_paged_lookup_round(static_cast<std::uint32_t>(lanes.size()));
+}
 const MtpContextDraftStats* HipMtpGreedyRuntime::context_stats() const noexcept {
     return impl_->context?&impl_->context->stats():nullptr;
 }
@@ -382,6 +455,9 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
     if(i.depth_max)limit=std::min(limit,i.depth_max);
     const auto depth_policy=i.cycle_depth_policy();
     limit=depth_policy.cap(limit);
+    // Burst depth (opt-in): the lane's gear bounds the predictor drafts of this cycle; an ending cycle drafts nothing.
+    if(i.burst && std::find(eos.begin(),eos.end(),initial.predicted_token())==eos.end())
+        limit=i.burst->draft_limit(0U,limit);
     const auto sampler=i.target->token_sampler();
     const auto confidence_depth=sampler?spec::MtpConfidenceDepth{}:i.confidence_depth;
     const auto depth=confidence_depth.limit(static_cast<std::uint32_t>(std::min<std::uint64_t>(
@@ -443,6 +519,18 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
            i.mtp->draft_head()) {
             i.candidates=i.context->chain_first(pending,depth,i.ngram_acceptance);
             i.ds.copy_first=!i.candidates.empty();
+        }
+        const auto paged_lanes=std::exchange(i.paged_round_lanes,1U);
+        if (i.paged_slot && allow_history_copy && !i.ds.cohort_lookup_hit) {
+            // The copy may fill the rows this cycle can verify (the caller's row cap, the window, the budget and
+            // the context): the predictor's own depth caps do not bound a copy.
+            const auto copy=i.paged->propose(*i.paged_slot,pending,std::min(room,max_candidates),eos,
+                i.ds.copy_first || (i.frame && i.frame->may_preempt_history_copy(pending)),paged_lanes);
+            if (copy.count) {
+                i.candidates.assign(copy.tokens,copy.tokens+copy.count);
+                i.ngram_acceptance.assign(copy.count,1.0); // a scheduling hint only: the target verifies every row
+                i.ds.paged_first=i.ds.history_first=i.ds.copy_first=true;
+            }
         }
         if (i.history_copy && allow_history_copy && !i.ds.cohort_lookup_hit) {
             const auto copy=i.history_copy->propose(pending,depth,eos,
@@ -510,6 +598,25 @@ void HipMtpGreedyRuntime::draft_end() {
         if(i.mtp->draft_head() && !i.ds.copy_first){
             const auto p=i.mtp->draft_probabilities();i.probabilities.assign(p.begin(),p.end());
             const auto q=i.mtp->draft_runner_up_probabilities();i.runner_ups.assign(q.begin(),q.end());
+        }
+        if(i.burst) {
+            i.burst_position=static_cast<std::uint32_t>(std::min<std::uint64_t>(i.session->next_position,0xffffffffU));
+            // The drafter pass is priced only when the predictor ran (a copy-first cycle has no forward).
+            i.burst_draft_ms=i.mtp->draft_head() && !i.ds.copy_first && !i.candidates.empty()
+                ? std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-i.ds.start).count() : -1.0;
+            // Logistic-survival Dinkelbach cut of a solo cost-model cycle: the leading predictor drafts worth their
+            // verify rows. A cohort round keeps its batch window controller's cut.
+            if(cost_model && !survival && !full_chain && !i.ds.copy_first && i.mtp->draft_head() &&
+               !i.candidates.empty() && i.probabilities.size()==i.candidates.size()) {
+                const std::size_t kept=i.burst->verify_drafts(0U,i.probabilities,
+                    i.runner_ups.size()==i.probabilities.size()?std::span<const float>(i.runner_ups):std::span<const float>{},
+                    i.burst_position);
+                if(kept<i.candidates.size()) {
+                    i.candidates.resize(kept);i.probabilities.resize(kept);
+                    if(i.runner_ups.size()>kept) i.runner_ups.resize(kept);
+                }
+            }
+            i.burst_verify_start=std::chrono::steady_clock::now();
         }
         if (i.ds.history_first) {
             // Initialise the incumbent sources' pending token without learning from a copy proposal.
@@ -743,6 +850,7 @@ void HipMtpGreedyRuntime::fail_cycle() noexcept {
     auto& i=*impl_;
     if(i.cohort_external && i.window){i.window->clear_external_rows();i.cohort_external=false;}
     if(i.history_copy) i.history_copy->cancel();
+    if(i.paged_slot) i.paged->cancel(*i.paged_slot);
     i.mtp->cancel();i.next_device_seed={};i.previous_feedback={};
     i.failed=true;i.busy=false;poison_draft_proposal_state(i.draft);
 }
@@ -780,6 +888,7 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::finish_cycle(const HipMtpTargetHidd
             require(out.selection_receipt && out.selection_receipt->size()==out.emitted_tokens.size(),"MTP failure receipt length differs");
             if(i.cohort_external){i.window->clear_external_rows();i.cohort_external=false;}
             if(i.history_copy) i.history_copy->cancel();
+            if(i.paged_slot) i.paged->cancel(*i.paged_slot);
             i.busy=false;return out;
         }
         require((verified.discarded_slot==verified.committed_rows.empty()) &&
@@ -841,6 +950,17 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::finish_cycle(const HipMtpTargetHidd
         }
         if(i.history_copy) i.history_copy->finish(initial.predicted_token(),out.emitted_tokens,
             verified.verified_candidates,out.accepted_candidates);
+        if(i.paged_slot) i.paged->finish(*i.paged_slot,initial.predicted_token(),out.emitted_tokens,
+            i.ds.paged_first?verified.verified_candidates:0U,i.ds.paged_first?out.accepted_candidates:0U);
+        if(i.burst && !out.emitted_tokens.empty()) {
+            // The gear moves on every completed round; the costs learn from a solo cycle's own verify launch only
+            // (a cohort launch is shared by its lanes).
+            const bool priced=i.ds.cost_model && out.target_window_rows!=0U;
+            i.burst->observe_round(0U,static_cast<std::uint32_t>(out.emitted_tokens.size()),
+                priced?out.target_window_rows:0U,i.burst_position,
+                priced?std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-i.burst_verify_start).count():-1.0,
+                priced?i.burst_draft_ms:-1.0);
+        }
         i.busy=false;return out;
     } catch(...) {fail_cycle();throw;}
 }
@@ -916,6 +1036,7 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::finish_wide_cycle(const HipMtpTarge
         if(i.ngram) i.ngram->finish_cycle(out.emitted_tokens);
         if(i.frame) i.frame->finish_cycle(out.emitted_tokens);
         if(i.history_copy) i.history_copy->finish(initial.predicted_token(),out.emitted_tokens,0U,0U);
+        if(i.paged_slot) i.paged->finish(*i.paged_slot,initial.predicted_token(),out.emitted_tokens,0U,0U);
         i.candidates.clear();
         i.wide_open=false;i.busy=false;return out;
     } catch(...) {fail_cycle();throw;}
@@ -1467,6 +1588,7 @@ std::vector<HipMtpGreedyCycleResult> joint_cycle(std::span<const HipMtpGreedyCoh
     std::vector<std::uint32_t> executed(members.size(),0U); // predictor steps launched (paid), before extension
     std::vector<HipMtpGreedyCycleResult> out(members.size());
     try {
+        hip_mtp_paged_lookup_prefetch(members,plan);
         for(std::size_t k=0;k<members.size();++k) {
             const auto& c=members[k];
             static_cast<void>(c.runtime->draft_begin(*c.initial,plan[k]?plan[k]-1U:0U,c.budget,c.eos,false,true,members.size()>1U));
@@ -1640,6 +1762,7 @@ std::vector<MtpSharedExecutionCycle> cohort_draft_phase(std::span<const HipMtpGr
     static const bool interleave=strix::envcfg::flag("STRIX_COHORT_DRAFT_INTERLEAVE", true);
     const bool interleaved=interleave && !known_window_cohort_feature_off("draft");
     ServeDraftScope serve_draft;
+    hip_mtp_paged_lookup_prefetch(members,std::span<const std::uint32_t>(&cap,1U));
     for(std::size_t m=0;m<members.size();++m) {
         const auto& c=members[m];
         require(c.runtime && c.initial && c.runtime->window_verifier(),"MTP cohort cycle requires window-verified greedy runtimes");

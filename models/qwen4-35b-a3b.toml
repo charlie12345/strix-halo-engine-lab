@@ -154,6 +154,48 @@ served_speculation_floor = true
 [drafter.policy.fixed_depth_rows]
 hip = 512
 
+# Burst depth selector of the MTP chain (strix/spec/dflash/burst_depth.hpp, burst-depth-b4-b8-b16-dinkelbach-v1):
+# the lane's gear B in {4, 8, 16} bounds the predictor drafts of a cycle (B - 1), and in a solo cost-model cycle the
+# logistic-survival Dinkelbach cut keeps the leading drafts worth their verify rows. Drafts only: the target verifies
+# every row, so the emitted ids do not depend on it. Opt-in (STRIX_MTP_BURST_DEPTH=1, FAST and TURBO, greedy window
+# routes); EXACT never binds it. The gear is bounded by the route's widest verify launch: the HIP route admits windows
+# of up to 8 rows, so B16 drafts as B8 there until a 16-row window is admitted. The thresholds and the cost shape are
+# starting values with no device receipt: the first measured verify launch scales the shape, and the lever stays
+# opt-in until a C1 and a C8 receipt show a gain.
+[drafter.policy.burst]
+max_block = 16
+b8_to_b16_promote = 6
+b16_hold_min = 5
+b4_enter_ema = 1.8
+b4_recover_min = 3
+ema_alpha = 0.25
+initial_ema = 3.0
+tail_step_slope = 0.05
+context_block_tokens = 1024
+cost_ema_alpha = 0.2
+cost_ctx_anchors = [0, 4, 16, 64, 256, 1024]
+cost_shape = [1.0, 0.12, 0.004, 0.25, 0.05]
+
+# Contract of a block drafter checkpoint for this target (strix/spec/dflash/block_drafter_contract.hpp,
+# block-drafter-gguf-contract-v1): one GGUF file with the drafter's config.json text under strix.dflash.config and the
+# drafter's tensors. --block-drafter-file FILE (STRIX_BLOCK_DRAFTER_FILE) checks a file against it at startup: a file that
+# differs is refused with every difference named. No block drafter checkpoint is published for this target at the
+# time of writing: the values follow the published DFlash 2 drafter of the Flash Next sibling (five layers, five
+# evenly spaced taps, block 8) on this target's 40 layers, and are the one place to change when a checkpoint ships
+# with other taps. The HIP decode route has no resident block drafter binding yet: an admitted file is reported and
+# declined by name (route-unbound) and the MTP drafter keeps running.
+[drafter.policy.block_contract]
+family = "dflash2"
+layers = 5
+tap_layers = [4, 12, 20, 28, 36]
+tap_point = "adapter_plane"
+linear_storage = "q8_0"
+kv_storage = "f16"
+block_rows = [8, 16]
+shortlist_static_rows = 32768
+shortlist_dynamic_rows = 4096
+shortlist_control = [248044, 248320]
+
 # FAST gate v2 receipt for the explicit STRIX_QWEN_LEVER_CAPABILITY=fast column. Column: A8 routed gate/up +
 # grouped Q5_1 down and split-K HC decode (Mode::fast), FP16 eight-head prefill
 # attention, capability prompt FP16 program. Gate (tools/strix-gate/README.md "FAST gate v2", class rule): HIP gfx1151,

@@ -52,6 +52,8 @@ The resolver is `include/strix/paged_levers.hpp`; the resolved values are record
 | statements and HIP launches of that page work | `src/attn_core/paged_kv_engine_exec.hpp` |
 | lookup admission, sizing, history lifecycle, lane retirement | `include/strix/spec/lookup/paged_lookup_engine_adapter.hpp` |
 | HIP mirror of the lookup images | `src/spec/lookup/paged_lookup_engine_hip.hpp` |
+| lookup decode binding (owner, slots, queued appends, device seam) | `include/strix/spec/lookup/paged_lookup_draft.hpp` |
+| HIP device of that owner | `src/spec/mtp/hip/hip_mtp_paged_lookup.hip` |
 
 ### KV lifecycle
 

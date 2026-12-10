@@ -52,6 +52,8 @@
 #include "strix/spec/verify/wide_window.hpp"
 #include "strix/spec/mtp/mtp_depth_window_controller.hpp"
 #include "strix/spec/lookup/history_copy.hpp"
+#include "strix/paged_levers.hpp"
+#include "strix/profiles/qwen_drafter.hpp"
 #include "strix/spec/mtp/mtp_depth_window_controller.hpp"
 #include "strix/spec/mtp/mtp_decode_policy.hpp"
 #include "strix/spec/mtp/mtp_depth_policy.hpp"
@@ -217,6 +219,14 @@ struct MtpCliOptions {
     // Greedy lookup draft (history copy): opt-in, STRIX_MTP_HISTORY_COPY=gpu (FAST / TURBO greedy native windows).
     lookup::HistoryCopyMode history_copy=lookup::history_copy_default;
     bool history_copy_ordinary_controller=true;
+    // Opt-in draft sources and schedules of the greedy window route (FAST / TURBO; drafts only, the target verifies
+    // every row): the paged-history trigram lookup (STRIX_PAGED_TRIGRAM_LOOKUP=1), the burst depth selector
+    // (STRIX_MTP_BURST_DEPTH=1, the model's [drafter.policy.burst]) and a block drafter checkpoint checked against
+    // the model's [drafter.policy.block_contract] (--block-drafter-file FILE.gguf / STRIX_BLOCK_DRAFTER_FILE).
+    lookup::PagedLookupMode paged_lookup=lookup::paged_lookup_default;
+    bool paged_lookup_oracle=false; // STRIX_PAGED_TRIGRAM_LOOKUP_ORACLE=1 (diagnostic): device rows against the host statement
+    bool burst_depth=false;
+    std::string block_drafter;
     // =ctx / =copy (experimental, never by default): the context drafter (strix/mtp_context_draft.hpp) replaces
     // the extension, required like =on; copy also lets long context spans replace confident drafts.
     bool ngram_context=false,ngram_copy_edit=false;
@@ -864,10 +874,55 @@ struct Options {
 // Qualification only: the bound production MTP command, independent of the
 // storage/certificate identity. Q4 weights derive from the pinned sidecar bytes;
 // auto vocabulary contents are checked separately before constructing FAMILY.
+// The greedy verify-window route the opt-in draft sources bind (history copy, paged lookup, burst depth).
+inline bool mtp_draft_source_window(const Options& o) noexcept {
+    return o.mtp.enabled && o.mtp.draft_chain && o.mtp.window_prefix && o.mtp.window_rows &&
+        !o.baseline && !o.mtp.metadata_only && o.mtp.golden_dump.empty() && o.rotary.mode()!=RotaryMode::yarn;
+}
+inline lookup::paged_engine::Admission mtp_paged_lookup_admission(const Options& o) noexcept {
+    return lookup::paged_engine::resolve(o.mtp.paged_lookup,
+        paged_levers::lookup_tier_admitted(o.product_profile.profile,o.baseline),mtp_draft_source_window(o),
+        o.mtp.window_rows,!mtp_sampling(o.mtp),o.mtp.history_copy_ordinary_controller);
+}
+inline serve::Json mtp_paged_lookup_policy(const Options& o) {
+    const auto admission=mtp_paged_lookup_admission(o);
+    auto json=serve::Json::object();
+    json.set("requested",serve::Json(o.mtp.paged_lookup==lookup::PagedLookupMode::on?"on":"off"));
+    json.set("admitted",serve::Json(admission==lookup::paged_engine::Admission::on));
+    json.set("reason",serve::Json(std::string(lookup::paged_engine::admission_name(admission))));
+    json.set("identity",serve::Json(std::string(lookup::device_paged_lookup_identity)));
+    return json;
+}
+// `model_declares`: the contract has a [drafter.policy.burst] (strix::qwen::drafter::burst_depth_policy).
+inline spec::dflash::BurstDepthAdmission mtp_burst_depth_admission(const Options& o,bool model_declares) noexcept {
+    return spec::dflash::resolve_burst_depth(o.mtp.burst_depth,
+        paged_levers::lookup_tier_admitted(o.product_profile.profile,o.baseline),mtp_draft_source_window(o),
+        !mtp_sampling(o.mtp),o.mtp.history_copy_ordinary_controller,model_declares);
+}
+// The model is not known where the effective configuration is printed: `reason` on is "on where the model declares
+// [drafter.policy.burst]"; the bound route records the model's own answer (startup line, decline record).
+inline serve::Json mtp_burst_depth_policy(const Options& o) {
+    const auto admission=mtp_burst_depth_admission(o,true);
+    auto json=serve::Json::object();
+    json.set("requested",serve::Json(o.mtp.burst_depth));
+    json.set("admitted",serve::Json(admission==spec::dflash::BurstDepthAdmission::on));
+    json.set("reason",serve::Json(std::string(spec::dflash::burst_depth_admission_name(admission))));
+    json.set("needs",serve::Json("drafter.policy.burst"));
+    json.set("identity",serve::Json(std::string(spec::dflash::burst_depth_identity)));
+    return json;
+}
+inline serve::Json mtp_block_drafter_policy(const Options& o) {
+    auto json=serve::Json::object();
+    json.set("requested",serve::Json(!o.mtp.block_drafter.empty()));
+    json.set("tier_admitted",serve::Json(paged_levers::lookup_tier_admitted(o.product_profile.profile,o.baseline)));
+    json.set("needs",serve::Json("drafter.policy.block_contract"));
+    json.set("contract",serve::Json(std::string(spec::dflash::block_drafter_contract_identity)));
+    return json;
+}
+
 inline lookup::HistoryCopyAdmission mtp_history_copy_admission(const Options& o) noexcept {
     const auto tier=o.product_profile.profile;
-    const bool native_window=o.mtp.enabled && o.mtp.draft_chain && o.mtp.window_prefix && o.mtp.window_rows &&
-        !o.baseline && !o.mtp.metadata_only && o.mtp.golden_dump.empty() && o.rotary.mode()!=RotaryMode::yarn;
+    const bool native_window=mtp_draft_source_window(o);
     return lookup::resolve_history_copy(o.mtp.history_copy,
         tier==decltype(o.product_profile.profile)::fast || tier==decltype(o.product_profile.profile)::turbo,
         native_window,!mtp_sampling(o.mtp),o.mtp.history_copy_ordinary_controller);
@@ -1735,7 +1790,8 @@ inline void validate_mtp_pair_handoff_request(const Options& o) {
     static constexpr std::string_view skip[]{"--prompt-ids", "--seqs-file", "--json", "--qual-dump", "--session-dump",
         "--state-out", "--logprob-token", "--chat-logits", "--http-api-key-file", "--http-bind", "--http-model-id",
         "--http-max-connections", "--http-max-queue", "--http-sse-keepalive", "--http-sse-progress-interval",
-        "--http-stream-receipts", "--mtp-ngram-draft", "--mtp-copy-wide-rows", "--image-rows", "--vision"};
+        "--http-stream-receipts", "--mtp-ngram-draft", "--mtp-copy-wide-rows", "--image-rows", "--vision",
+        "--block-drafter-file"};
     for (const auto s : skip) if (s == name) return false;
     return true;
 }
@@ -3502,6 +3558,12 @@ inline Options parse_options(
             options.image_rows.emplace_back(argv[++index]);
             continue;
         }
+        if (argument == "--block-drafter-file") {
+            if (!options.mtp.block_drafter.empty() || index + 1 >= argc || std::string_view(argv[index + 1]).empty())
+                throw std::invalid_argument("duplicate or missing --block-drafter-file value");
+            options.mtp.block_drafter = argv[++index];
+            continue;
+        }
         if (argument == "--vision") {
             if (!options.vision_projector.empty() || index + 1 >= argc || std::string_view(argv[index + 1]).empty())
                 throw std::invalid_argument("duplicate or missing --vision value");
@@ -5195,7 +5257,14 @@ inline Options parse_options(
     // contract whose rows families qualify (capability_prompt_candidate); the qualified Flash Next content never enters.
     if (const char* history = strix::envcfg::lookup_unrecorded("STRIX_MTP_HISTORY_COPY"))
         options.mtp.history_copy = lookup::parse_history_copy_mode(history);
-    if (options.mtp.history_copy==lookup::HistoryCopyMode::gpu) {
+    options.mtp.paged_lookup = paged_levers::lookup_mode();
+    options.mtp.paged_lookup_oracle = strix::envcfg::flag("STRIX_PAGED_TRIGRAM_LOOKUP_ORACLE", false);
+    options.mtp.burst_depth = strix::envcfg::flag("STRIX_MTP_BURST_DEPTH", false);
+    if (options.mtp.block_drafter.empty())
+        if (const char* file = strix::envcfg::text("STRIX_BLOCK_DRAFTER_FILE"); file != nullptr && file[0] != 0)
+            options.mtp.block_drafter = file;
+    if (options.mtp.history_copy==lookup::HistoryCopyMode::gpu || options.mtp.paged_lookup==lookup::PagedLookupMode::on ||
+        options.mtp.burst_depth) {
         const char* controller=strix::envcfg::lookup_unrecorded("STRIX_MTP_CONTROLLER");
         options.mtp.history_copy_ordinary_controller=(!controller || std::string_view(controller)!="survival") &&
             !strix::envcfg::flag("STRIX_MTP_DIAG_FULL_CHAIN",false);

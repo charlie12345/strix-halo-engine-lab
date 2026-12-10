@@ -3028,6 +3028,15 @@ if(BUILD_TESTING)
     target_compile_options(strix-rot-lut-calib-stream-host-tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
     add_test(NAME strix-rot-lut-calib-stream-host-tests COMMAND strix-rot-lut-calib-stream-host-tests)
     set_tests_properties(strix-rot-lut-calib-stream-host-tests PROPERTIES LABELS "cpu")
+    # rot-lut matrices in the shared low-bit pack container: registration, entry rules, coding hook, loader, identity.
+    add_executable(strix-rot-lut-pack-host-tests tests/rot_lut_pack_host_tests.cpp)
+    target_include_directories(strix-rot-lut-pack-host-tests PRIVATE src include)
+    target_link_libraries(strix-rot-lut-pack-host-tests PRIVATE strix-weight Threads::Threads)
+    strix_target_warnings(strix-rot-lut-pack-host-tests)
+    # The coder's sums choose stored bytes (strix/weight/host_rot_lut_calib.hpp).
+    target_compile_options(strix-rot-lut-pack-host-tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
+    add_test(NAME strix-rot-lut-pack-host-tests COMMAND strix-rot-lut-pack-host-tests)
+    set_tests_properties(strix-rot-lut-pack-host-tests PROPERTIES LABELS "cpu")
     # The coded image does not depend on the instruction set: the bench built with FMA available (-march=haswell) writes
     # the same image and factor hashes as the baseline build. x86-64 GNU-compatible hosts whose CPU runs AVX2 + FMA.
     if(NOT MSVC AND NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|X86_64|x64")

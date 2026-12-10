@@ -22,7 +22,10 @@ std::span<const FormatDescriptor> packed_formats() {
   strixpack_descriptor<4>(kSP4WeightStorage,"derived-sp4"),
   strixpack_descriptor<3>(kSP3WeightStorage,"derived-sp3"),
   strixpack_descriptor<2>(kSP2WeightStorage,"derived-sp2"),
-  descriptor(kSP4TWeightStorage,"derived-sp4t",quantized_linear,false,fixed<128,68,32>)
+  descriptor(kSP4TWeightStorage,"derived-sp4t",quantized_linear,false,fixed<128,68,32>),
+  // One 256-weight tile of a row; the FP32 row scales are a separate plane (strix/weight/rot_lut_pack.hpp).
+  descriptor(kRotLut4G32WeightStorage,"derived-rot-lut4-g32",quantized_linear,false,fixed<256,132,32>),
+  descriptor(kRotLut6G32WeightStorage,"derived-rot-lut6-g32",quantized_linear,false,fixed<256,196,32>)
  };
  return formats;
 }

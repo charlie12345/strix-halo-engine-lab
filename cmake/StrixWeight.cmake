@@ -5,6 +5,7 @@ add_library(strix-weight STATIC
     ${STRIX_WEIGHT_ROOT}/src/weight/host_q8.cpp
     ${STRIX_WEIGHT_ROOT}/src/core/strixpack_cpu.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/lowbit_pack.cpp
+    ${STRIX_WEIGHT_ROOT}/src/weight/rot_lut_pack.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/pack_source.cpp
     ${STRIX_WEIGHT_ROOT}/src/weight/pack_plan.cpp
     ${STRIX_WEIGHT_ROOT}/src/moe_core/grouped_sp3_repack.cpp

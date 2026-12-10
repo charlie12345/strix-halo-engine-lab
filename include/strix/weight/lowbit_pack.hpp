@@ -8,6 +8,10 @@
 // A Strix entry appends a tenth field in hex: its 16-byte sp::Header, including
 // the table and base. The native fixed-table SP4 load exposes the base as the
 // matrix outer exponent. Host grouped loads use the complete header.
+// A rot-lut entry (strix.rot_lut4_g32 / strix.rot_lut6_g32) puts its own tensor header in that field instead (16 or
+// 40 bytes in hex: version, bits, tier group, flags, tile, three zero bytes, the level table). Its payload is the row
+// scales (rows x FP32 LE) followed by the tiles. Such entries are read through open_host / inspect only;
+// strix/weight/rot_lut_pack.hpp is their loader.
 #include "strix/weight/admission.hpp"
 #include "strix/weight/host_lowbit.hpp"
 #include "strix/weight/registry.hpp"
@@ -46,6 +50,7 @@ struct LowbitPackEntry {
     std::uint64_t offset{}, bytes{};
     Digest256 source{};  // PackMatrixSource fingerprint (raw SHA-256 for BF16)
     std::optional<sp::Header> sp_header{};  // Strix pack storages only
+    std::vector<std::uint8_t> rot_lut_header{};  // rot-lut storages only: the validated tensor header bytes
     PackCoding coding{};
     Digest256 payload{};
     unsigned group_size{};
@@ -56,6 +61,11 @@ struct LowbitPackEntry {
 // lowbit_header_defect: empty when `header` is admissible for `storage`, otherwise the first violated rule.
 [[nodiscard]] bool lowbit_storage_has_header(FormatId storage) noexcept;
 [[nodiscard]] std::string lowbit_header_defect(FormatId storage, const std::optional<sp::Header>& header);
+// The same for the tensor header of a rot-lut storage (exact size, version, bit width, tier group, tile, reserved bytes
+// and a strictly increasing level table in [1, 127]); a storage of another family admits no such header.
+[[nodiscard]] std::string rot_lut_header_defect(FormatId storage, std::span<const std::uint8_t> header);
+// Payload bytes of a rows x columns rot-lut matrix: rows FP32 row scales and rows * columns / 256 tiles.
+[[nodiscard]] Status rot_lut_payload_bytes(FormatId storage, std::uint64_t rows, std::uint64_t columns, std::uint64_t& bytes);
 
 class LowbitPackWriter {
 public:
@@ -68,7 +78,8 @@ public:
     ~LowbitPackWriter();
     void add(std::string tensor, FormatId storage, std::uint64_t rows, std::uint64_t columns,
              const Digest256& source, std::vector<std::uint8_t> bytes,
-             std::optional<sp::Header> sp_header = std::nullopt, PackCoding coding = {});
+             std::optional<sp::Header> sp_header = std::nullopt, PackCoding coding = {},
+             std::vector<std::uint8_t> rot_lut_header = {});
     Status write(const std::string& path) const;
     Status finish();
 

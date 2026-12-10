@@ -181,6 +181,17 @@ STRIX_EXCHANGE_HD constexpr std::size_t exchange_segment_bytes(ExchangeFormat f,
     return dist::block_partials::blocks(elems) * (dist::block_partials::kScaleBytes + bits * dist::block_partials::kValues / 8U);
 }
 
+// Admission of a message to the device pack / join kernels (exchange_join_hip.hpp). The 16-bit and FP32 kernels move
+// whole 4-value packets: their messages are multiples of four values; a block format pads its last scale group. A
+// join of a folded exchange reads the FP32 fold slot but is admitted by the message's own wire format (the slot holds
+// exactly that many values, so its last packet may be short).
+STRIX_EXCHANGE_HD constexpr bool exchange_elems_admitted(ExchangeFormat f, std::size_t elems) noexcept {
+    return elems != 0 && (exchange_block_bits(f) != 0 || elems % dist::block_partials::kPacketValues == 0);
+}
+// A pack in a format that substitutes what it cannot carry must count those values (the count is the only signal that
+// the exchange has to be discarded): every format but f32, which carries every word.
+STRIX_EXCHANGE_HD constexpr bool exchange_pack_counts_invalid(ExchangeFormat f) noexcept { return f != ExchangeFormat::f32; }
+
 // A split-producer chunk frame (xport/split_frame.hpp) of rows x width values with the head at `head_cols`: the head
 // part is its own wire segment and the tail part another, each packed from its first value. With head_cols a multiple
 // of the scale group (64) no scale is shared between the two parts, and when the tail is whole groups as well the two

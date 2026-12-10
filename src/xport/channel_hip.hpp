@@ -190,6 +190,8 @@ public:
     // worth it only when the tail's compute time exceeds that round (multi-row decode, see xport/split_frame.hpp).
     [[nodiscard]] ProducerTarget head_target();
     void split_head(std::size_t head, Publish how);
+    // A split_head() is pending for the next send() (a producer that writes the whole message itself must refuse it).
+    [[nodiscard]] bool split_pending() const noexcept { return head_next_ != 0; }
     static constexpr std::uint16_t kTrailerSplit = 0x8000;
     static_assert(((Traits::kDeferred | Traits::kPrevious) & (kTrailerSplit | kTrailerBusy)) == 0);
     static_assert((kTrailerSplit & kTrailerBusy) == 0);

@@ -5,7 +5,8 @@
 //   - every wire format: rank 0 and rank 1 hold the same sum bit for bit, on the device join's reference
 //     (exchange_peer_sum) and on the progress thread's fold (fold_rows), and both equal a scalar oracle that widens with
 //     the format's decode and adds once. f32 leaves the partial's bytes untouched and is the plain FP32 sum.
-//   - a split head / fold carried by a recorded round stays pending when the round does not launch.
+//   - a split head / fold carried by a recorded round stays pending when the round does not launch; the device join /
+//     pack admission rules; a split pack is the bytes of the unsplit message.
 //   - a subnormal-scale group decodes to the two-rounding word on every path (a recorded contraction witness).
 //   - a split-producer chunk frame with a block-aligned head carries, per scale group, the values of the unsplit
 //     message, and folds into the chunk-major layout its consumers index.
@@ -534,6 +535,42 @@ void carried_request_survives_decline() {
     }
 }
 
+// Device pack / join admission (exchange_join_hip.hpp) on the host rules it uses.
+void packed_rules() {
+    // A folded block-format message need not be a multiple of four values: the join is admitted by the wire format
+    // and reads the fold slot's exactly `elems` values (the FP32 packet rule would refuse 65).
+    static_assert(x::exchange_elems_admitted(Format::i8b64, 65) && !x::exchange_elems_admitted(Format::f32, 65));
+    static_assert(x::exchange_elems_admitted(Format::f32, 64) && !x::exchange_elems_admitted(Format::bf16, 66));
+    static_assert(!x::exchange_elems_admitted(Format::i4b64, 0));
+    constexpr std::size_t capacity = 4U * 4096U * 4U;
+    static_assert(x::row_fold_request_elems(RowFold::sum_i8b64_to_f32, 65, 136, 0, capacity) == 65);
+    static_assert(x::exchange_payload_bytes(Format::i8b64, 1, 65) == 136);
+    // Every lossy format must count what it cannot carry; f32 carries every word.
+    static_assert(!x::exchange_pack_counts_invalid(Format::f32));
+    for (const Format f : kFormats)
+        expect(x::exchange_pack_counts_invalid(f) == (f != Format::f32), std::string("invalid counter rule ") + x::exchange_format_name(f));
+    // send_packed's split frame: the head segment and the tail segment, each packed from its first value, are the
+    // bytes of the unsplit message in every format (the head is whole scale groups), so join_packed reads it.
+    Random rng;
+    for (const Format f : kFormats) {
+        for (const std::size_t elems : {std::size_t{128}, std::size_t{200}, std::size_t{256}, std::size_t{4096}}) {
+            if (!x::exchange_elems_admitted(f, elems)) continue;
+            const auto values = partial(rng, elems, f);
+            const auto whole = pack(f, values);
+            for (std::size_t head = bp::kValues; head < elems; head += bp::kValues) {
+                if (!x::exchange_split_aligned(elems, head)) continue;
+                const std::vector<float> h(values.begin(), values.begin() + static_cast<std::ptrdiff_t>(head));
+                const std::vector<float> t(values.begin() + static_cast<std::ptrdiff_t>(head), values.end());
+                auto frame = pack(f, h);
+                const auto tail = pack(f, t);
+                expect(frame.size() == x::exchange_segment_bytes(f, head), "split pack: head segment bytes");
+                frame.insert(frame.end(), tail.begin(), tail.end());
+                expect(frame == whole, std::string("split pack equals the unsplit message ") + x::exchange_format_name(f) +
+                                           " elems " + std::to_string(elems) + " head " + std::to_string(head));
+            }
+        }
+    }
+}
 
 }  // namespace
 
@@ -549,6 +586,7 @@ int main() {
         split_frames();
         requests();
         carried_request_survives_decline();
+        packed_rules();
     } catch (const std::exception& e) {
         std::cerr << "xport row fold tests: " << e.what() << "\n";
         return 1;

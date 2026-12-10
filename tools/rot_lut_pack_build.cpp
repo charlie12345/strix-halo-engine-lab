@@ -275,7 +275,7 @@ rl::family::Classifier classifier_of(const std::string& family, const wei::PackC
     if (family == "generic") return [](std::string_view tensor) { return ap::generic_stage(tensor); };
     if (family == "dflash") return [](std::string_view tensor) { return ap::dflash_stage(tensor); };
     if (family == "hy4") return strix::hy4::rot_lut_request(Name::turbo, {}).classify;
-    if (family == "inkling2-mini") return strix::inkling2::mini_rot_lut_request(Name::turbo, {}).classify;
+    if (family == "inkling2-mini") return strix::inkling2::mini_rot_lut_request(Name::turbo, {}, true).classify;
     if (family == "ernie") return strix::ernie::rot_lut_request(Name::turbo, {}).classify;
     if (family == "qwen")
         return [&checkpoint](std::string_view tensor) -> std::optional<rl::family::Stage> {

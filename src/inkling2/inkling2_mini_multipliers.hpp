@@ -95,7 +95,7 @@ inline constexpr std::string_view kMiniRotLutHeadTensor = "model.llm.unembed.wei
 
 // `hip`: the build's backend (the stage forms are the HIP forward's).
 [[nodiscard]] inline weight::rot_lut::family::Request mini_rot_lut_request(profile::Name tier, std::string pack,
-                                                                           bool hip) {
+                                                                           bool hip = true) {
     weight::rot_lut::family::Request request;
     request.family = kMiniMultiplierFamily;
     request.pack = std::move(pack);

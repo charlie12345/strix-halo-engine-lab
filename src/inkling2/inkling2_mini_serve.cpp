@@ -459,7 +459,15 @@ public:
           }(), [&] {
               serve::CohortSessionHooks hooks;
               hooks.embed_rows = device_.media && device_.backend->supports_embed_rows();
-              hooks.validate = [](const serve::GenerationJob& job) {
+              // The image placeholder is one reserved vocabulary token. An image request never submits it: the shared
+              // media layer replaces every placeholder with the virtual ids of its rows before the job is queued. A
+              // prompt that still holds it is literal request text (a text-only request, where no media check runs),
+              // which the HTTP render would frame as an image without rows, so it is refused.
+              const auto image_token = tokenizer_->find(device_.media ? device_.media->adapter().placeholder()
+                                                                      : std::string(serve::kInkling2ImagePlaceholder));
+              hooks.validate = [image_token](const serve::GenerationJob& job) {
+                  if (std::ranges::find(job.prompt, image_token) != job.prompt.end())
+                      throw std::invalid_argument("Inkling prompt text holds the reserved image placeholder");
                   if (job.copy_rows) throw std::invalid_argument("Inkling serving does not support copy_rows");
                   if (job.window_rows) throw std::invalid_argument("Inkling serving does not support window_rows");
                   if (job.prompt.size() < 2 ||

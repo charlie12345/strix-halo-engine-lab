@@ -13,9 +13,11 @@ embedding normalization and the selected slot's KV and recurrent state.
 The table remains live until slot release. Supplied-row requests bypass token-only
 prefix and conversation retention, whose entries do not own embedding leases.
 They use one-row target decode. While a table is bound, the backend declines
-grouped, mixed and verify-window prompt execution; ordinary prompt pieces remain
-available alongside decoding lanes. Text requests without a table retain their
-existing decoder calls.
+grouped and mixed prompt execution; ordinary prompt pieces remain available
+alongside decoding lanes. The prompt-window route is declined per lane: the lane
+that holds the table reports a one-row window and refuses `begin_prompt_window`,
+while a text lane admitted beside it keeps the window it was certified for. Text
+requests without a table retain their existing decoder calls.
 
 Host fixtures cover slot selection, chunk cuts, payload resolution, missing
 handles and release before slot reuse. Device token/logit/state parity and the

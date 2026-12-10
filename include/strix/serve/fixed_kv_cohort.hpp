@@ -1214,15 +1214,16 @@ public:
     }
 
     // Prompt windows: a decoder that starts a fresh sequence without rows serves prompts as kept windows of its
-    // mixed verify (the same pass, so a window's bits are its lone window's).
+    // mixed verify (the same pass, so a window's bits are its lone window's). A lane that holds supplied embedding
+    // rows declines for itself only (its max_window is one row, so the scheduler never routes it to windows); the
+    // text lanes admitted beside it keep the window route they were certified for.
     [[nodiscard]] bool supports_prompt_windows() const override {
-        if (has_embed_lanes()) return false;
         if constexpr (kPromptWindows) return max_batch_verify_rows() >= 2U;
         else return false;
     }
 
     [[nodiscard]] bool begin_prompt_window(std::uint32_t lane) override {
-        if (has_embed_lanes()) return false;
+        if (lane < lane_embeds_.size() && lane_embeds_[lane]) return false;
         if constexpr (kPromptWindows) {
             if (lane >= lanes_) return false;
             discard_staged();  // before any backend work, as prefill does

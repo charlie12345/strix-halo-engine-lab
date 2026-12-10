@@ -136,6 +136,16 @@ bool check_http_image_frames() {
     try { (void)render_inkling2_http_chat(source); return false; }
     catch (const ChatTemplateError&) {}
     const auto text = parse_json(R"([{"role":"user","content":"hello"}])");
+    // Only a part that is exactly the placeholder (what the media normalizer writes) is an image frame. Text that
+    // merely contains it stays a text frame; the service refuses the reserved token in a prompt without rows.
+    const auto holds = parse_json(R"([{"role":"user","content":[{"type":"text","text":"see <|unused_200054|> here"}]}])");
+    const auto plain = parse_json(R"([{"role":"user","content":"<|unused_200054|>"}])");
+    for (const auto* literal : {&holds, &plain}) {
+        const auto rendered = render_inkling2_http_chat(*literal, {}, Json("none"));
+        if (rendered.find("<|content_image|>") != std::string::npos ||
+            !matches("HTTP literal placeholder text", rendered, render_inkling2_chat(*literal, {}, Json("none"))))
+            return false;
+    }
     return matches("HTTP text unchanged", render_inkling2_http_chat(text), render_inkling2_chat(text));
 }
 

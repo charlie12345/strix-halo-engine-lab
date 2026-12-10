@@ -695,7 +695,9 @@ image frames match the CLI. The shared fixed-KV cohort resolves image rows separ
 slot and prompt slice and splices them through the resident decoder's existing supplied-row
 arithmetic. Image requests use target-only decode and do not retain virtual IDs in conversation
 or prefix caches. While an image lane is live, grouped and mixed prompt passes are declined;
-text-only execution keeps its existing path. The host fixtures exercise this wiring; their execution
+text-only execution keeps its existing path. The image placeholder `<|unused_200054|>` is reserved:
+a prompt that still holds it after media expansion (literal text of a text-only request) is refused
+with HTTP 400 and is never rendered as an image frame without rows. The host fixtures exercise this wiring; their execution
 and native CLI/HTTP image token and state checks await the unified build. Device qualification is pending.
 
 HIP resolves `STRIX_INK_VERIFY_ROWS=2` under EXACT, FAST and TURBO using the existing exact

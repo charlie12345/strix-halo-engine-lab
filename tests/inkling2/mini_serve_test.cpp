@@ -487,6 +487,11 @@ void http_media() {
             const auto text = request("/v1/chat/completions",
                 R"({"messages":[{"role":"user","content":"aa"}],"temperature":0,"max_tokens":2})");
             require(text.status == 200 && spliced == (loaded ? 4U : 0U), "text after image reused its table");
+            // The placeholder as literal text of a text-only request has no rows behind it: refused, never an image.
+            const auto literal = request("/v1/chat/completions",
+                R"({"messages":[{"role":"user","content":"ab"}],"temperature":0,"max_tokens":2})");
+            require(literal.status == (loaded ? 400 : 200) && spliced == (loaded ? 4U : 0U),
+                    "a literal image placeholder in a text-only request must be refused");
         } catch (...) {
             service->runtime().shutdown();
             owner.join();

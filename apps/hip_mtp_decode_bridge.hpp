@@ -4357,8 +4357,17 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                     if(checkpoint) {} // the command-line continuation
                     else if(named_turn) {
                         try {
-                            checkpoint=store->matching(q.session_id,full_key,q.cache_retention != serve::CacheRetention::no_store);
-                            if (!checkpoint) out.cache_refusal="session-no-compatible-checkpoint";
+                            // No anchor state is captured on this path yet, so the lookup is the reply-end frontier
+                            // alone; a stored frontier the prompt leaves (a re-rendered reply) is named apart from
+                            // a session that holds nothing.
+                            auto found=store->lookup(q.session_id,full_key,q.cache_retention != serve::CacheRetention::no_store,false);
+                            checkpoint=std::move(found.checkpoint);
+                            if (!checkpoint) {
+                                out.cache_refusal=found.diverged?"session-frontier-diverged":"session-no-compatible-checkpoint";
+                                if (found.diverged)
+                                    std::cerr<<"session frontier diverged: the prompt repeats "<<found.common<<" of "<<found.frontier
+                                        <<" stored tokens (full prefill)\n";
+                            }
                         } catch (const PrefixCacheFatalError&) {
                             throw;
                         } catch (const std::exception&) {

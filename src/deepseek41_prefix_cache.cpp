@@ -1094,9 +1094,13 @@ std::uint64_t PrefixCache::snapshot_bytes(const AttentionState& s, std::uint32_t
 }
 
 bool PrefixCache::insert(const AttentionState& s, std::uint64_t logits_fnv, std::uint32_t kv_from) {
+    return insert_tiers(s, logits_fnv, kv_from).any();
+}
+
+PrefixInsertResult PrefixCache::insert_tiers(const AttentionState& s, std::uint64_t logits_fnv, std::uint32_t kv_from) {
     namespace attn = ds41::attn;
     const std::uint32_t B = options_.block;
-    if (s.position == 0U || s.position % B != 0U || s.tokens.size() != s.position || kv_from % B != 0U || kv_from > s.position) return false;
+    if (s.position == 0U || s.position % B != 0U || s.tokens.size() != s.position || kv_from % B != 0U || kv_from > s.position) return {};
     set_layout(s);
     if (s.layers.size() != layout_.size()) throw std::invalid_argument("deepseek41 prefix cache: layer count differs from the cache's");
     for (std::size_t l = 0; l < layout_.size(); ++l) {
@@ -1115,7 +1119,39 @@ bool PrefixCache::insert(const AttentionState& s, std::uint64_t logits_fnv, std:
     const bool ram = insert_ram(s, logits_fnv, kv_from, keys);
     const bool disk = has_disk() && insert_disk(s, logits_fnv, kv_from, keys);
     if (ram || disk) ++stats_.inserts;
-    return ram || disk;
+    return {ram, disk};
+}
+
+void PrefixCache::withdraw(const AttentionState& s, bool ram, bool disk) {
+    const std::uint32_t B = options_.block;
+    if (s.position == 0U || s.position % B != 0U || s.tokens.size() != s.position) return;
+    std::uint64_t key = prefix_root(s.prompt_route);
+    for (std::uint32_t k = 0; k < s.position / B; ++k) key = chain(key, std::span<const std::uint32_t>(s.tokens).subspan(std::size_t{k} * B, B));
+    if (ram) {
+        const auto id = ram_id(key);
+        (void)owner_->remove(scope_, [&](const PrefixCacheCheckpoint& c) { return c.chain_retention && c.digest == id; });
+    }
+    if (disk && has_disk())
+        if (const auto it = disk_.find(key); it != disk_.end() && it->second->snapshot) {
+            ++stats_.disk_dropped;
+            drop_disk_snapshot(*it->second);
+            prune_disk(key);
+        }
+}
+
+void PrefixCache::drop(std::span<const std::uint32_t> tokens, std::uint32_t position, std::uint8_t route) {
+    const std::uint32_t B = options_.block;
+    std::uint64_t key = prefix_root(route);
+    std::vector<ModelContentIdentity> ids;
+    for (std::uint32_t k = 0; std::size_t{k + 1U} * B <= std::min<std::size_t>(position, tokens.size()); ++k) {
+        key = chain(key, tokens.subspan(std::size_t{k} * B, B));
+        ids.push_back(ram_id(key));
+    }
+    if (!ids.empty())
+        (void)owner_->remove(scope_, [&](const PrefixCacheCheckpoint& c) {
+            return c.chain_retention && std::find(ids.begin(), ids.end(), c.digest) != ids.end();
+        });
+    if (has_disk()) forget(tokens, position, route);
 }
 
 bool PrefixCache::insert_ram(const AttentionState& s, std::uint64_t logits_fnv, std::uint32_t kv_from, const std::vector<std::uint64_t>& keys) {
@@ -1152,7 +1188,11 @@ bool PrefixCache::insert_ram(const AttentionState& s, std::uint64_t logits_fnv, 
     cp->identity=ram_id(0); cp->digest=ram_id(keys.back()); cp->position=s.position; cp->block_rows=B;
     cp->segments.push_back(tip); cp->charge=snap_charge; cp->fixed.bytes=fixed_payload;
     cp->retention.scope=scope_; cp->retention.max_bytes=options_.budget_bytes?options_.budget_bytes:UINT64_MAX;
-    const bool ok=owner_->retain_chain(cp,[&](PrefixCacheCheckpoint& target,const PrefixCacheAllocator& allocate) {
+    // An allocation the host could not give is this tier's refusal, not the end of the prefill: the two ranks
+    // compare the outcome and keep the entry only when both stored it (retain_chain leaves the tier unchanged).
+    bool ok=false;
+    try {
+    ok=owner_->retain_chain(cp,[&](PrefixCacheCheckpoint& target,const PrefixCacheAllocator& allocate) {
         for(auto& n:fresh) {
             n->payload=allocate(block_payload);
             auto* out=n->payload.data.get();
@@ -1172,6 +1212,8 @@ bool PrefixCache::insert_ram(const AttentionState& s, std::uint64_t logits_fnv, 
             put(&rn,8); put(&cn,8); put(&cv,8); put(l.ring.data(),l.ring.size()); put(l.carry.data(),l.carry.size()*4);
         }
     });
+    } catch(const PrefixCacheAllocationFailure&) { ok=false; }
+    catch(const std::bad_alloc&) { ok=false; }
     if(ok) ++clock_; else ++stats_.refused;
     return ok;
 }

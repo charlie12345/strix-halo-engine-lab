@@ -1317,7 +1317,9 @@ messages: `message_start.message`; responses: `response.created`; completions: t
 whether or not `stream_options.include_usage` is set. `GET /v1/capabilities` (`"object":"strix.capabilities"`,
 `"version":1`) lists what the server executes and marks every feature it does not as `false`; its
 `capabilities_id` is a hash of the document. `sampling.defaults` reports each effective server default
-with its `value` and `source` (`server` or `builtin`), and `sampling.seed_echo: true` advertises seed receipts.
+with its `value` and `source` (`server` or `builtin`), and `sampling.seed_echo: true` advertises seed receipts. `sampling.omitted_seed` states the seed of a sampled request
+that names none: `random` (a fresh seed per request, echoed as `strix.seed` with `strix.seed_source: "random"`),
+`fixed` (seed 0, `STRIX_SERVE_RANDOM_SEED=0`) or `server` (a configured default seed).
 
 While a stream waits for tokens (queued, during a long prefill, between decode steps) and nothing was written for
 `--http-sse-keepalive` seconds, the server writes the SSE comment `: keepalive`, which clients ignore and proxies

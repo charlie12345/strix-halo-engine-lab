@@ -92,14 +92,20 @@ The request identity is 1 for every request. A client that wants distinct stream
 
 `STRIX_SAMPLING_REQUEST_IDENTITY=counter` is retired and refused at startup: it numbered server requests in
 admission order, so the same request with the same seed drew different tokens depending on what arrived before it.
-An omitted seed is 0 on both entry points. An omitted temperature keeps each entry point's existing contract: an
+An omitted seed is 0 on the command line. An HTTP request with `temperature > 0`, no `seed` and no server default
+seed draws a fresh seed per request and echoes it (`strix.seed`, `strix.seed_source: "random"`); the echoed seed sent
+back as `seed` replays the request. `STRIX_SERVE_RANDOM_SEED=0` keeps seed 0 for an omitted seed (`seed_source:
+"fixed"`), and `sampling.omitted_seed` in `/v1/capabilities` states which applies (`random`, `fixed` or `server`). An
+explicit seed, 0 included, is never replaced. An omitted temperature keeps each entry point's existing contract: an
 HTTP request without `temperature` is greedy whatever filters it carries; the shared serial command line samples a
 filter alone (`--top-k`, `--top-p`, `--min-p`) at temperature 1; the Qwen MTP command line decodes filters without
 `--mtp-sample-temperature` greedy, as HTTP. Send the temperature explicitly to get the same tokens from every entry point.
 Filters are tested after narrowing to float, so `top_p = 0.999999999` is no filter. Qwen has no server-only sampling
 defaults (the `--http-default-*` flags are retired and refused). A server with policy `reject` answers a positive
 temperature with HTTP 400 "sampling is refused on this server"; policy `greedy` runs it greedy and says so
-(`downgrade` in `/v1/capabilities`). Explicit temperature 0 selects greedy even with filters. With `--http-sampling`
+(`downgrade` in `/v1/capabilities`). `reject` is the shared default: a server that names no policy and cannot sample
+answers 400, and `greedy` comes only from an operator flag (the DeepSeek staged-tail and pipeline-front routes take
+`--http-sampling reject|greedy`, default `reject`). Explicit temperature 0 selects greedy even with filters. With `--http-sampling`
 omitted, Qwen HTTP resolves the policy from the admitted route: `sample` on the cohort runner (two or more admitted
 slots on the automatic route, `--http-batch N` or `--deploy`), `greedy` on the single runner, the policies an omitted
 flag always had. An explicit `--http-sampling sample` is a startup requirement: if measured capacity selects the

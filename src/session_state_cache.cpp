@@ -150,6 +150,9 @@ static std::string numerical_config(std::string_view cli, const RotaryIdentity& 
         // State-file I/O mode (page cache, read-ahead, streamed verification): same bytes.
         if (value.starts_with("STRIX_SESSION_DIRECT_IO=") || value.starts_with("STRIX_SESSION_READAHEAD=") ||
             value.starts_with("STRIX_SESSION_CHUNKED=")) return;
+        // Stderr observers: the serve receipt lines (timers, counters, the sampler's draw digest) and the slot
+        // construction timers print what ran and decide nothing. Every other variable stays bound.
+        if (value.starts_with("STRIX_SERVE_RECEIPT=") || value.starts_with("STRIX_HTTP_SLOT_TIMING=")) return;
         for (const auto prefix : {"STRIX_", "HIP_", "HSA_", "AMD_", "ROCR_", "GPU_"})
             if (value.starts_with(prefix)) {
                 const auto it = std::find_if(replace.begin(), replace.end(), [&](const std::string& r) {

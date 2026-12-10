@@ -2,6 +2,7 @@
 #include "strix/dist/transport.hpp"
 #include "strix/serve/secure_equal.hpp"
 #include "strix/levers.hpp"
+#include "strix/env_flags.hpp"
 
 #include <condition_variable>
 
@@ -70,6 +71,13 @@ std::string random_id(std::string_view prefix) {
     std::snprintf(buffer, sizeof(buffer), "%016llx%08llx", static_cast<unsigned long long>(rng()),
         static_cast<unsigned long long>(rng() & 0xffffffffULL));
     return std::string(prefix) + buffer;
+}
+// A fresh seed for a sampled request that named none: in the request field's range [0, INT64_MAX].
+std::uint64_t fresh_request_seed() {
+    static std::mutex mutex;
+    static std::mt19937_64 rng{std::random_device{}()};
+    const std::lock_guard lock(mutex);
+    return rng() & static_cast<std::uint64_t>(INT64_MAX);
 }
 std::int64_t unix_now() {
     return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -628,6 +636,7 @@ struct ApiService::Impl {
         catch (const std::invalid_argument& e) { throw ApiError(500, "server_error", std::string("media expansion failed: ") + e.what()); }
         prompt.stable_prefix = static_cast<std::uint32_t>(expanded.map_offset(prompt.stable_prefix));
         prompt.message_starts.clear(); // text-only proof ends when virtual rows are spliced in
+        prompt.session_anchor = 0;
         prompt.tokens = std::move(expanded.tokens);
         prompt.embeds = std::make_shared<const session::EmbedTable>(std::move(leases));
         req.table = prompt.embeds;
@@ -709,6 +718,7 @@ struct ApiService::Impl {
         sampling.set("filters", std::move(filters));
         sampling.set("defaults", resolve_filters(Json::object()).filters);
         sampling.set("seed_echo", Json(engine_samples && config.stream_receipts));
+        sampling.set("omitted_seed", Json(config.default_seed ? "server" : random_omitted_seed() ? "random" : "fixed"));
         sampling.set("filters_applied", Json(engine_samples ? "positive_temperature_only" : "unavailable"));
         out.set("sampling", std::move(sampling));
         Json stream = Json::object(); stream.set("sse", Json(true));
@@ -881,10 +891,16 @@ struct ApiService::Impl {
     struct ResolvedSampling : SamplingParameters {
         Json filters = Json::object();
         bool requested_sample = false;
+        const char* seed_source = "request"; // request | server (default_seed) | random | fixed (omitted)
     };
     static std::uint64_t unsigned_integer(const Json& value, const char* field, std::uint64_t maximum) {
         try { return serve::unsigned_integer(value, field, maximum); }
         catch (const RequestFieldError& e) { throw ApiError(400, "invalid_request_error", e.what(), e.param); }
+    }
+    // The omitted seed of a sampled request: fresh per request unless the service or the process pins it.
+    bool random_omitted_seed() const {
+        static const bool process_random = envcfg::flag("STRIX_SERVE_RANDOM_SEED", true, EnvFlagMatch::exact);
+        return config.random_omitted_seed && process_random && !config.default_seed;
     }
     ResolvedSampling resolve_filters(const Json& body) const {
         ResolvedSampling s;
@@ -918,9 +934,9 @@ struct ApiService::Impl {
     ResolvedSampling sampling(const Json& body, std::string& note, bool allow_constraints = false) const {
         refuse_unexecuted(body, allow_constraints);
         auto s = resolve_filters(body);
-        if (config.default_seed) { s.seed = *config.default_seed; s.seeded = true; }
+        if (config.default_seed) { s.seed = *config.default_seed; s.seeded = true; s.seed_source = "server"; }
         if (const auto* seed = body.find("seed"); seed && !seed->is_null()) {
-            s.seed = unsigned_integer(*seed, "seed", INT64_MAX); s.seeded = true;
+            s.seed = unsigned_integer(*seed, "seed", INT64_MAX); s.seeded = true; s.seed_source = "request";
         }
         if (s.requested_sample && !engine_samples) {
             note = "temperature ignored: this engine decodes greedy (exact)";
@@ -942,9 +958,13 @@ struct ApiService::Impl {
             if (!(static_cast<float>(s.min_p) < 1.0F)) throw ApiError(400, "invalid_request_error", "min_p is too close to 1 to sample with", "min_p");
         }
         if (s.temperature > 0.0 && !s.seeded) {
-            // The same omitted seed as the CLI. Entropy here made identical HTTP
-            // requests differ even when all declared sampling levers were equal.
-            s.seed = TokenSamplingPolicy{}.seed;
+            // No seed in the request and none configured: a fresh one per request, so a repeated ("regenerate")
+            // request draws other uniforms. It is echoed (strix.seed, seed_source "random") and replays the request
+            // exactly when sent back. random_omitted_seed = false / STRIX_SERVE_RANDOM_SEED=0 keeps the command
+            // line's omitted seed instead. An explicit seed and temperature 0 never reach this branch.
+            const bool random = random_omitted_seed();
+            s.seed = random ? fresh_request_seed() : TokenSamplingPolicy{}.seed;
+            s.seed_source = random ? "random" : "fixed";
             s.seeded = true;
         }
         return s;
@@ -1137,6 +1157,20 @@ struct ApiService::Impl {
             }
             std::reverse(out.message_starts.begin(), out.message_starts.end());
         }
+        // the session anchor: the same messages rendered without the generation header, when both sides of that
+        // seam tokenize as they do in the prompt (a text prompt of a request that names a session)
+        if (config.session_anchor && input.add_generation_prompt && (!api_media || api_media->items.empty()))
+            if (const auto* session = body.find("session"); session && session->is_string()) {
+                ChatTemplateInput head = input;
+                head.add_generation_prompt = false;
+                const MessageStartIdentity identity{"session-anchor", {}};
+                try {
+                    const auto history = config.chat_renderer ? config.chat_renderer(head) : render_chat_template(head);
+                    if (const auto cut = message_start(text, out.tokens, history, identity, identity,
+                            [&](std::string_view part) { return tokenizer->encode(part, true); }))
+                        out.session_anchor = *cut;
+                } catch (const ChatTemplateError&) {}
+            }
         // the stable prefix: the leading system messages and the tools rendered alone, when their tokens begin the prompt
         std::size_t lead = 0;
         while (lead + 1U < normalized.size()) {
@@ -1571,7 +1605,8 @@ struct ApiService::Impl {
 
     std::shared_ptr<GenerationTicket> submit(std::vector<std::uint32_t> prompt, std::uint32_t max_tokens, const ResolvedSampling& sampling,
         const Json& body, std::uint32_t stable_prefix = 0, std::shared_ptr<const ConstraintSpec> spec = {},
-        std::shared_ptr<GenerationContext> context = {}, std::vector<std::uint32_t> message_starts = {}) {
+        std::shared_ptr<GenerationContext> context = {}, std::vector<std::uint32_t> message_starts = {},
+        std::uint32_t session_anchor = 0) {
         const levers::RequestScope lever_scope(*queue.request_levers(), levers::RequestScope::Layer::startup);
         if (sampling.requested_sample && !engine_samples && config.sampling_policy == "reject")
             throw ApiError(400, "invalid_request_error", "sampling is refused on this server (sampling policy reject): send temperature 0 and no top_k, top_p or min_p", "temperature");
@@ -1605,6 +1640,7 @@ struct ApiService::Impl {
         job.stable_prefix = stable_prefix;
         job.prefix_intermediate_limit = config.prefix_intermediate_limit;
         job.message_starts = std::move(message_starts);
+        job.session_anchor = session_anchor;  // cleared below unless the job is a named-session turn
         job.max_tokens = max_tokens;
         job.stop_tokens = config.stop_tokens;
         job.sampling = sampling;
@@ -1667,6 +1703,7 @@ struct ApiService::Impl {
         if (!job.session_id.empty() && (job.ngram_draft.value_or(false) || job.tool_draft.value_or(false) ||
             job.ngram_peers.value_or(false) || job.draft_depth_max || job.copy_rows || job.window_rows))
             throw ApiError(400, "invalid_request_error", "session mode requires its fixed draft policy; request draft overrides are unsupported");
+        if (job.session_id.empty()) job.session_anchor = 0;
         if (api_request_scope) {
             job.client_gone = [connection = api_request_scope->connection] { return connection->gone(); };
             if (config.prepare_job) family_call([&] { config.prepare_job(api_request_scope->request, body, job); });
@@ -1838,7 +1875,10 @@ struct ApiService::Impl {
             selection && selection->transform.active() ? "greedy-logit-transform-v1" : "greedy";
         out.set("sampling_effective", Json(effective));
         out.set("filters", resolved.filters);
-        if (resolved.temperature > 0.0) out.set("seed", Json(resolved.seed));
+        if (resolved.temperature > 0.0) {
+            out.set("seed", Json(resolved.seed));
+            out.set("seed_source", Json(resolved.seed_source));
+        }
         out.set("max_tokens_effective", Json(static_cast<std::uint64_t>(limit)));
         const auto* requested = body.find("max_completion_tokens");
         if (!requested || requested->is_null()) requested = body.find("max_tokens");
@@ -1961,7 +2001,7 @@ struct ApiService::Impl {
         const auto spec = constraint(body, prompt, sampling_params, stops, limit);
         const auto initial_receipt = config.stream_receipts || spec ? receipt(nullptr, note, body, limit, sampling_params, spec) : Json();
         auto ticket = submit(prompt.tokens, limit, sampling_params, body, prompt.stable_prefix, spec, prompt.context,
-                             std::move(prompt.message_starts));
+                             std::move(prompt.message_starts), prompt.session_anchor);
         queue_headers(response, *ticket);
         const auto id = completion_id(config.chat_id_prefix);
         const auto created = unix_now();
@@ -2294,7 +2334,7 @@ struct ApiService::Impl {
         const auto limit = max_tokens(chat, prompt.tokens.size());
         const auto spec = constraint(body, prompt, params, stops, limit, true);
         auto ticket = submit(prompt.tokens, limit, params, chat, prompt.stable_prefix, spec, prompt.context,
-                             std::move(prompt.message_starts));
+                             std::move(prompt.message_starts), prompt.session_anchor);
         const auto id = config.timed_completion_envelope ? completion_id("resp_") : random_id("resp_");
         const auto created = unix_now();
         RecentRequest entry{id, "responses", "ok", created};
@@ -2676,7 +2716,7 @@ struct ApiService::Impl {
         const auto spec = constraint(chat, prompt, sampling_params, stops, limit);
         const auto initial_receipt = config.stream_receipts || spec ? receipt(nullptr, note, body, limit, sampling_params, spec) : Json();
         auto ticket = submit(prompt.tokens, limit, sampling_params, body, prompt.stable_prefix, spec, prompt.context,
-                             std::move(prompt.message_starts));
+                             std::move(prompt.message_starts), prompt.session_anchor);
         queue_headers(response, *ticket);
         const auto id = config.timed_completion_envelope ? completion_id("msg_") : random_id("msg_");
         RecentRequest entry{id, "messages", "ok", unix_now()};

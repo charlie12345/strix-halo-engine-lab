@@ -1,6 +1,7 @@
 // Native ABI doubles in this translation unit are host control evidence only.
 #include "strix/deepseek41/dspark/deepseek41_batch_dspark.hpp"
 #include "strix/deepseek41_prefill.hpp"
+#include "strix/deepseek41_prefix_lockstep.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "strix/deepseek41_session_cache.hpp"
 #include "strix/deepseek41_serve_sched.hpp"
@@ -256,6 +257,7 @@ public:
     strix::deepseek41::PrefixLookup lookup(const std::vector<unsigned>&,bool=false){return {};}
     bool prepare(const std::vector<unsigned>&,const strix::deepseek41::PrefixLookup&){return true;}
     void forget(const std::vector<unsigned>&,const strix::deepseek41::PrefixLookup&){}
+    strix::deepseek41::PrefixLookup settle(const std::vector<unsigned>&,const strix::deepseek41::PrefixLookup& hit,std::uint32_t,std::uint32_t){return hit;}
     bool admit(unsigned,bool=true){return false;}
     std::unique_ptr<Task> begin(unsigned s,const std::vector<unsigned>& p,const strix::deepseek41::PrefixLookup&,bool,unsigned=0,std::shared_ptr<const strix::session::EmbedTable> embeds={},bool=false,strix::TokenSampler* =nullptr){witness::check(!embeds,"text fixture prefill begin received image");witness::record("prefill begin "+std::to_string(s));return std::make_unique<Task>(s,p);}
     PrefillOutcome run(unsigned s,const std::vector<unsigned>& p,const strix::deepseek41::PrefixLookup&,bool,unsigned=0,std::shared_ptr<const strix::session::EmbedTable> embeds={},bool=false,strix::TokenSampler* =nullptr){witness::check(!embeds,"text fixture prefill run received image");Task t(s,p);return t.finish();}

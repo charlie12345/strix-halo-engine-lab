@@ -150,6 +150,7 @@ The tables below list the curated flags. The full list of environment variables 
 | `--known-prefix-*` | qwen | auto | Budgets for the known-prefix cache. | Lower with less memory. |
 | `--prefix-cache on\|off` | qwen-rtx | on | Prefix cache. | Off when VRAM is tight. |
 | `--no-prefix-cache`, `--no-prefix-disk`, `--prefix-cache-mb`, `--prefix-cache-dir` | deepseek serve | on | Prefix cache in RAM and on disk. | Smaller `--prefix-cache-mb` with less memory; move `--prefix-cache-dir` to fast storage. |
+| `--prefix-cache-ceiling-mb` | deepseek serve | 1024 MiB or `--prefix-cache-mb` | Host cache all servers of one user on a host may reserve; a request that does not fit fails at startup. | Raise it when two ranks share one host (at least twice `--prefix-cache-mb`). |
 | `--capacity`, `--slots` | minimax / deepseek serve | per model | Context per slot and number of slots. | Fewer slots or less capacity with less memory. |
 | `--prefill-rows auto\|N` | deepseek serve | `auto` | Prefill piece size that fits both ranks after weights and drafter. | Set `N` when auto refuses, or to trade memory for prefill speed. |
 

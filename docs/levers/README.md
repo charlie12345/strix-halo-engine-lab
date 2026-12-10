@@ -7,7 +7,13 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
+<<<<<<< HEAD
 Switches: 2025. Undocumented: 948. Unreferenced candidates: 202.
+||||||| parent of 9862d38935 (cache & temperature reliability (C1/C3/C5/S1/S2/M1): lockstep prefix commit, safe OOM refusal, random omitted HTTP seed, session-store hygiene)
+Switches: 1978. Undocumented: 953. Unreferenced candidates: 203.
+=======
+Switches: 1979. Undocumented: 953. Unreferenced candidates: 203.
+>>>>>>> 9862d38935 (cache & temperature reliability (C1/C3/C5/S1/S2/M1): lockstep prefix commit, safe OOM refusal, random omitted HTTP seed, session-store hygiene)
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -2134,6 +2140,7 @@ Removal candidates, not proven dead.
 | `STRIX_SERVE_PROMPT_PIECES` | number | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_SERVE_PROMPT_SHARE` | number | site | unclassified | `docs/models/inkling2-mini/README.md` |
 | `STRIX_SERVE_QUALIFIED_SCHEDULE` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_SERVE_RANDOM_SEED` | flag | on | unclassified | `docs/engine/decode/sampled-decoding.md` |
 | `STRIX_SERVE_RECEIPT` | flag | off | unclassified | `docs/engine/serving/cycle-receipt.md` |
 | `STRIX_SERVE_RESIDENT_DRAFT_OVER_LOOKUP` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_RESIDENT_ESCAPE` | flag | off | unclassified | **UNDOCUMENTED** |

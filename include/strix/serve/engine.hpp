@@ -192,6 +192,10 @@ struct GenerationJob {
     // chat requests: the prompt's first tokens that render the system prompt and the tools (a prefix every turn of the
     // conversation, and often other conversations, repeat: a prefix cache may snapshot there); 0: none known
     std::uint32_t stable_prefix = 0;
+    // named chat sessions (ApiConfig::session_anchor): the prompt's tokens before its generation header, proven
+    // against the prompt's own ids. The next turn's prompt repeats them whatever the reply re-renders to (reasoning
+    // the client does not send back, stripped whitespace), so a session engine may keep its state there; 0: none
+    std::uint32_t session_anchor = 0;
     // Snapshot publication hints. The engine still checks its capture geometry,
     // restore identity, cache permissions and the committed frontier.
     std::optional<std::uint64_t> prefix_intermediate_limit = {};

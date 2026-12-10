@@ -4,16 +4,25 @@
 //
 //   strix-rot-lut-pack-build --weights CHECKPOINT --plan PLAN --out PACK
 //       [--moments FILE]... [--heldout MANIFEST]... [--damp 0.005] [--sweeps 3] [--no-feedback] [--no-refit]
-//       [--threads N] [--report TSV]
+//       [--no-factor-cache] [--threads N] [--report TSV]
 //   strix-rot-lut-pack-build --inspect PACK [--weights CHECKPOINT]
 //
 // CHECKPOINT: a safetensors or GGUF file, a checkpoint directory or its index (strix/weight/pack_source.hpp); a
 // matrix is any source that reader decodes (BF16, Q8_0, an expert of a bank as BANK#EXPERT, ...).
 // PLAN: one matrix per line, '#' starts a comment:
-//       TENSOR BITS ROLE [INPUT|-] [iso-var=ALPHA]
+//       TENSOR BITS ROLE [INPUT|-] [iso-var=ALPHA] [cone=POOLED[:TAU]]
 //   BITS 4 or 6; ROLE a single-token label of the site (dense, head, expert-gate, ...); INPUT the name of the
 //   matrix's input in one of the --moments files (strix-calib-moments/v4, full layout), "-" or absent for the plain
-//   squared error; iso-var=ALPHA applies the output-variance correction to the row scales (the vocabulary head).
+//   squared error; iso-var=ALPHA applies the output-variance correction to the row scales (the vocabulary head),
+//   within the coder's bounds.
+//   cone=POOLED[:TAU] codes a routed expert (BANK#EXPERT): INPUT names the moments of the rows routed to that expert,
+//   each row scaled by its router weight when it was captured, POOLED the moments of every input row of the bank in
+//   the same file; the expert's moments are shrunk towards the pooled ones with strength TAU rows (default by width:
+//   512 from K = 2048, 128 below), so a rarely routed expert codes against the pool. An INPUT without rows takes the
+//   pool.
+// Matrices that read the same INPUT of a file share one inverse factor (it depends on the moments and --damp only):
+// it is built at the first of them and released after the last. --no-factor-cache builds one per matrix instead; the
+// pack bytes are the same either way.
 // --moments needs at least one --heldout gate manifest: statistics whose windows overlap the held-out windows are
 // refused (strix/weight/calib_provenance.hpp), so a pack built here can be judged on that gate set.
 // Order of the entries: the matrices that read statistics, grouped by --moments file in the order given and in plan
@@ -34,6 +43,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -50,9 +60,9 @@ namespace wei = strix::weight;
 namespace rl = strix::weight::rot_lut;
 
 struct PlanLine {
-    std::string tensor, role, input;
+    std::string tensor, role, input, cone;  // cone: the pooled input of a routed expert, or empty
     unsigned bits = 0;
-    std::optional<double> iso_var;
+    std::optional<double> iso_var, tau;
     bool done = false;
 };
 
@@ -60,13 +70,15 @@ struct Args {
     std::string weights, plan, out, inspect, report;
     std::vector<std::string> moments, heldout;
     rl::build::Recipe recipe;
+    bool factor_cache = true;
 };
 
 constexpr const char* kUsage =
     "usage: strix-rot-lut-pack-build --weights CHECKPOINT --plan PLAN --out PACK [--moments FILE]... "
-    "[--heldout MANIFEST]... [--damp D] [--sweeps N] [--no-feedback] [--no-refit] [--threads N] [--report TSV]\n"
+    "[--heldout MANIFEST]... [--damp D] [--sweeps N] [--no-feedback] [--no-refit] [--no-factor-cache] [--threads N] "
+    "[--report TSV]\n"
     "       strix-rot-lut-pack-build --inspect PACK [--weights CHECKPOINT]\n"
-    "plan line: TENSOR BITS ROLE [INPUT|-] [iso-var=ALPHA]";
+    "plan line: TENSOR BITS ROLE [INPUT|-] [iso-var=ALPHA] [cone=POOLED[:TAU]]";
 
 [[noreturn]] void usage(const std::string& why) { throw std::invalid_argument(why + "\n" + kUsage); }
 
@@ -98,6 +110,7 @@ Args parse(int argc, char** argv) {
         else if (key == "--threads") a.recipe.threads = static_cast<unsigned>(number(key, value(), 1.0, 1024.0));
         else if (key == "--no-feedback") a.recipe.options.feedback = false;
         else if (key == "--no-refit") a.recipe.options.refit = false;
+        else if (key == "--no-factor-cache") a.factor_cache = false;
         else usage("unknown argument " + key);
     }
     if (!a.inspect.empty()) {
@@ -135,7 +148,7 @@ std::vector<PlanLine> read_plan(const std::string& path) {
         const auto bad = [&](const std::string& why) {
             throw std::runtime_error(path + ":" + std::to_string(number_of_line) + ": " + why);
         };
-        if (f.size() < 3U || f.size() > 5U) bad("expected TENSOR BITS ROLE [INPUT|-] [iso-var=ALPHA]");
+        if (f.size() < 3U || f.size() > 6U) bad("expected TENSOR BITS ROLE [INPUT|-] [iso-var=ALPHA] [cone=POOLED[:TAU]]");
         PlanLine line;
         line.tensor = f[0];
         if (f[1] != "4" && f[1] != "6") bad("BITS must be 4 or 6");
@@ -143,16 +156,23 @@ std::vector<PlanLine> read_plan(const std::string& path) {
         line.role = f[2];
         if (!label(line.role)) bad("ROLE must be a label of [a-z0-9_.@-], at most 64 characters");
         for (std::size_t i = 3; i < f.size(); ++i) {
-            constexpr std::string_view iso = "iso-var=";
+            constexpr std::string_view iso = "iso-var=", cone = "cone=";
             if (f[i].starts_with(iso)) {
                 if (line.iso_var) bad("iso-var given twice");
                 line.iso_var = number("iso-var", f[i].substr(iso.size()), 0.0, 1.0);
+            } else if (f[i].starts_with(cone)) {
+                if (!line.cone.empty()) bad("cone given twice");
+                const auto colon = f[i].find(':', cone.size());
+                line.cone = f[i].substr(cone.size(), colon == std::string::npos ? colon : colon - cone.size());
+                if (line.cone.empty() || line.cone == "-") bad("cone needs the name of the pooled input");
+                if (colon != std::string::npos) line.tau = number("cone tau", f[i].substr(colon + 1U), 0.0, 1.0e9);
             } else if (i == 3U) {
                 if (f[i] != "-") line.input = f[i];
             } else {
                 bad("unexpected field " + f[i]);
             }
         }
+        if (!line.cone.empty() && line.input.empty()) bad("cone needs INPUT, the moments of the expert's own rows");
         if (!names.insert(line.tensor).second) bad("duplicate tensor " + line.tensor);
         plan.push_back(std::move(line));
     }
@@ -215,6 +235,16 @@ struct Statistics {
     wei::Digest256 digest{};
 };
 
+// The inverse factors of one statistics file that later plan lines will read again: built at the first use of an
+// input, dropped after its last. Without the cache every matrix builds its own (uses stays empty).
+struct FactorCache {
+    struct Slot {
+        std::shared_ptr<const rl::calib::Factor> factor;
+        std::size_t uses = 0;  // plan lines still to code against this input
+    };
+    std::map<std::string, Slot> inputs;
+};
+
 Statistics read_statistics(const std::string& path, const wei::calib::Provenance& heldout) {
     std::shared_ptr<const wei::Source> file;
     if (const auto status = wei::open_source(path, file); !status)
@@ -257,7 +287,7 @@ int build(const Args& a) {
         report << "tensor\trole\tbits\trows\tcolumns\tinput\tbits_per_weight\trel_weight_error\trel_output_error\n";
     }
 
-    const auto code = [&](PlanLine& line, const Statistics* statistics) {
+    const auto code = [&](PlanLine& line, const Statistics* statistics, FactorCache* cache) {
         wei::PackMatrixSource source;
         if (const auto status = wei::resolve_pack_matrix(checkpoint, line.tensor, source); !status)
             throw std::runtime_error(line.tensor + ": " + status.detail);
@@ -267,18 +297,56 @@ int build(const Args& a) {
         rl::build::Recipe recipe = a.recipe;
         recipe.bits = line.bits;
         recipe.iso_var = line.iso_var;
-        std::vector<double> moments;
+        std::shared_ptr<const rl::calib::Factor> factor;
         wei::Digest256 calibration{};
+        bool factor_reused = false;
+        double tau = 0.0;
         if (statistics) {
-            const auto* input = statistics->set.find(line.input);
-            if (input->layout != wei::calib::MomentLayout::full || input->width != source.columns)
-                throw std::runtime_error(line.tensor + ": input " + line.input + " needs full moments of width " +
-                                         std::to_string(source.columns));
-            wei::calib::require_rows(*input, "calibration");
-            moments = input->h;
-            calibration = rl::build::calibration_identity(statistics->digest, line.input, recipe);
+            const auto full = [&](const std::string& name) {
+                const auto* input = statistics->set.find(name);
+                if (!input) throw std::runtime_error(line.tensor + ": input " + name + " is not in the statistics file of " + line.input);
+                if (input->layout != wei::calib::MomentLayout::full || input->width != source.columns)
+                    throw std::runtime_error(line.tensor + ": input " + name + " needs full moments of width " +
+                                             std::to_string(source.columns));
+                return input;
+            };
+            const auto* input = full(line.input);
+            if (!line.cone.empty()) {
+                // A routed expert: its own moments (none when no row was routed to it) shrunk towards the bank's.
+                const auto* pooled = full(line.cone);
+                wei::calib::require_rows(*pooled, "calibration");
+                tau = line.tau.value_or(rl::calib::cone_tau(source.columns));
+                auto moments = rl::build::cone_moments(input->rows != 0U ? input->h : std::vector<double>{}, input->rows, pooled->h,
+                                                       source.columns, tau, recipe.damp);
+                factor = std::make_shared<const rl::calib::Factor>(
+                    rl::build::make_factor(std::move(moments), source.columns, 0.0, recipe.threads));
+                const rl::build::Cone cone{line.cone, tau};
+                calibration = rl::build::calibration_identity(statistics->digest, line.input, recipe, &cone);
+            } else {
+                wei::calib::require_rows(*input, "calibration");
+                if (cache) {
+                    const auto slot = cache->inputs.find(line.input);
+                    if (slot != cache->inputs.end()) {
+                        if (slot->second.factor) {
+                            factor = slot->second.factor;
+                            factor_reused = true;
+                        } else {
+                            factor = std::make_shared<const rl::calib::Factor>(
+                                rl::build::make_factor(input->h, source.columns, recipe.damp, recipe.threads));
+                            slot->second.factor = factor;
+                        }
+                        if (--slot->second.uses == 0U) cache->inputs.erase(slot);
+                    }
+                }
+                if (!factor) {
+                    factor = std::make_shared<const rl::calib::Factor>(
+                        rl::build::make_factor(input->h, source.columns, recipe.damp, recipe.threads));
+                }
+                calibration = rl::build::calibration_identity(statistics->digest, line.input, recipe);
+            }
         }
-        auto coded = rl::build::code_matrix(w, source.rows, source.columns, std::move(moments), recipe);
+        auto coded = rl::build::code_matrix(w, source.rows, source.columns, factor.get(), recipe);
+        factor.reset();
         std::printf("{\"tensor\":\"%s\",\"role\":\"%s\",\"identity\":\"%s\",\"outputs\":%zu,\"inputs\":%zu,"
                     "\"bits_per_weight\":%.4f,\"payload_bytes\":%zu,\"table\":[",
                     json(line.tensor).c_str(), line.role.c_str(), std::string(rl::identity_of(line.bits)).c_str(), coded.rows,
@@ -286,8 +354,9 @@ int build(const Args& a) {
         for (std::size_t i = 0; i < coded.table.size(); ++i) std::printf("%s%d", i ? "," : "", coded.table[i]);
         std::printf("],\"input\":\"%s\",\"relative_weight_error\":%.6e", json(line.input).c_str(), coded.relative_weight_error);
         if (coded.calibrated)
-            std::printf(",\"damp\":%g,\"factor_identity_error\":%.3e,\"relative_output_error\":%.6e", recipe.damp,
-                        coded.factor_identity_error, coded.relative_output_error);
+            std::printf(",\"damp\":%g,\"factor_identity_error\":%.3e,\"factor_reused\":%s,\"relative_output_error\":%.6e",
+                        recipe.damp, coded.factor_identity_error, factor_reused ? "true" : "false", coded.relative_output_error);
+        if (!line.cone.empty()) std::printf(",\"cone\":\"%s\",\"cone_tau\":%g", json(line.cone).c_str(), tau);
         if (recipe.iso_var) std::printf(",\"iso_var_alpha\":%g,\"iso_var_mean_factor\":%.6f", *recipe.iso_var, coded.iso_var_mean_factor);
         std::printf("}\n");
         std::fflush(stdout);
@@ -308,14 +377,22 @@ int build(const Args& a) {
         for (const auto& manifest : a.heldout) heldout.add_manifest(manifest);
         for (const auto& path : a.moments) {
             const Statistics statistics = read_statistics(path, heldout);
+            // An input read by more than one matrix of this file keeps its factor until the last of them.
+            FactorCache cache;
+            if (a.factor_cache) {
+                for (const auto& line : plan)
+                    if (!line.done && !line.input.empty() && line.cone.empty() && statistics.set.find(line.input))
+                        ++cache.inputs[line.input].uses;
+                std::erase_if(cache.inputs, [](const auto& entry) { return entry.second.uses < 2U; });
+            }
             for (auto& line : plan)
-                if (!line.done && !line.input.empty() && statistics.set.find(line.input)) code(line, &statistics);
+                if (!line.done && !line.input.empty() && statistics.set.find(line.input)) code(line, &statistics, &cache);
         }
     }
     for (auto& line : plan) {
         if (line.done) continue;
         if (!line.input.empty()) throw std::runtime_error(line.tensor + ": no --moments file holds input " + line.input);
-        code(line, nullptr);
+        code(line, nullptr, nullptr);
     }
     if (const auto status = writer.finish(); !status) throw std::runtime_error(status.detail);
     if (report.is_open()) {

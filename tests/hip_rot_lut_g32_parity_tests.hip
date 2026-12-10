@@ -2,8 +2,10 @@
 //   byte select    the device instruction == the contract's selector rule for every selector 0 .. 15 (the 16-entry
 //                  codebook decode stands on selectors 8 .. 15), on sources that tell every selector from every other;
 //   input pack     device A8 codes / scales and FP16 rows == the host reference, bit for bit;
-//   integer        rows_valu (M = 1 .. 4) == tile_iu8 (M = 5 .. 64) == the host reference, bit for bit, for every
-//                  input row against every output of >= 1000 random tiles per width, both bit widths;
+//   integer        rows_valu (M = 1 .. 4) == tile_iu8_multi (1 .. 4 input tiles per workgroup and two workgroups along
+//                  the rows: M = 1, 2, 3, 4, 5, 16, 17, 33, 64, 96) == the one-wave reference kernel below == the host
+//                  reference, bit for bit, for every input row against every output of >= 1000 random tiles per
+//                  width, both bit widths; a launch writes its own rows and nothing else;
 //   FP16           tile_f16 with 1, 2, 4 and 8 waves == the one-wave reference kernel below, bit for bit, and that
 //                  result within a bound of the double reference of the same FP16 operands.
 // On a device without the RDNA3-layout tensor instructions the tensor schedules are not launched: the fixture checks
@@ -170,10 +172,66 @@ __global__ __launch_bounds__(32) void reference_tile_f16(kr::F16Args p) {
     }
 }
 
-// tensor = the device runs tile_iu8 and tile_f16 (kr::tensor_schedules_available()).
+// The integer tensor schedule as one wave per 16 x 16 output tile that reads and decodes its own stored words from
+// global memory and converts every group sum with the integer conversion: the plain statement of the identity that
+// tile_iu8_multi must reproduce with its staged words, its half-wave decode and its exact group float.
+template <unsigned Bits>
+__global__ __launch_bounds__(32) void reference_tile_iu8(kr::IntegerArgs<Bits> p) {
+    using S = rl::Storage<Bits>;
+    const unsigned lane = threadIdx.x, lane_column = lane % 16U, lane_row = lane / 16U;
+    const unsigned output = blockIdx.x * 16U + lane_column, input = blockIdx.y * 16U + lane_column;
+    const unsigned first_input = blockIdx.y * 16U + lane_row;
+    const unsigned blocks = p.width / rl::kTile;
+    const bool has_output = output < p.outputs, has_input = input < p.inputs;
+    const std::uint8_t* row = p.tiles + static_cast<std::size_t>(has_output ? output : 0U) * S::row_bytes(p.width);
+    const auto* codes = p.codes + static_cast<std::size_t>(has_input ? input : 0U) * (p.width / 8U);
+    const float row_scale = p.row_scale[has_output ? output : 0U];
+    kr::Float8 acc{};
+    for (unsigned block = 0; block < blocks; ++block) {
+        const std::uint8_t* tile = row + static_cast<std::size_t>(block) * S::tile_bytes;
+        const std::uint32_t tiers = kr::load_word(tile + S::tier_offset);
+        kr::Float8 tile_sum{};
+#pragma unroll 1
+        for (unsigned g = 0; g < rl::kGroups; ++g) {
+            std::uint32_t low[4], high[2] = {0U, 0U};
+            __builtin_memcpy(low, tile + 16U * g, sizeof(low));
+            if constexpr (Bits == 6U) __builtin_memcpy(high, tile + S::low_bytes + 8U * g, sizeof(high));
+            strix::core::iu8_wmma::Accumulator sum{};
+#pragma unroll
+            for (unsigned step = 0; step < 2U; ++step) {
+                const unsigned word = 2U * step;
+                const rl::LevelWords w0 = rl::decode_group_word(low, high, word, p.table);
+                const rl::LevelWords w1 = rl::decode_group_word(low, high, word + 1U, p.table);
+                const auto a0 = codes[block * 32U + 4U * g + word], a1 = codes[block * 32U + 4U * g + word + 1U];
+                const strix::core::iu8_wmma::Fragment b{__builtin_bit_cast(int, w0.even), __builtin_bit_cast(int, w0.odd),
+                                                        __builtin_bit_cast(int, w1.even), __builtin_bit_cast(int, w1.odd)};
+                const strix::core::iu8_wmma::Fragment a{__builtin_bit_cast(int, a0.even), __builtin_bit_cast(int, a0.odd),
+                                                        __builtin_bit_cast(int, a1.even), __builtin_bit_cast(int, a1.odd)};
+                sum = strix::core::iu8_wmma::signed_k16(a, b, sum);
+            }
+            const unsigned tier = (tiers >> (4U * g)) & 15U;
+#pragma unroll
+            for (unsigned e = 0; e < 8U; ++e) tile_sum[e] = rl::fold_group(tier, sum[e], tile_sum[e]);
+        }
+#pragma unroll
+        for (unsigned e = 0; e < 8U; ++e) {
+            const unsigned m = first_input + 2U * e;
+            acc[e] = rl::fold_tile(tile_sum[e], row_scale, p.scales[static_cast<std::size_t>(m < p.inputs ? m : 0U) * blocks + block], acc[e]);
+        }
+    }
+    if (!has_output) return;
+#pragma unroll
+    for (unsigned e = 0; e < 8U; ++e) {
+        const unsigned m = first_input + 2U * e;
+        if (m < p.inputs) p.out[static_cast<std::size_t>(m) * p.outputs + output] = acc[e];
+    }
+}
+
+// tensor = the device runs tile_iu8_multi and tile_f16 (kr::tensor_schedules_available()).
 template <unsigned Bits>
 bool run(unsigned width, unsigned outputs, const rl::Header<Bits>& header, std::mt19937& rng, bool tensor) {
-    constexpr unsigned kInputs = 128U, kIntegerInputs = kr::kMaxRowsInteger;
+    // kIntegerInputs: more than one workgroup of 64 input rows, the second one ragged (rows 64 .. 95 of 64 .. 127).
+    constexpr unsigned kInputs = 128U, kIntegerInputs = 96U;
     const unsigned blocks = width / rl::kTile;
     // Random tiles: every code and tier pattern is admissible, so the bytes are drawn directly.
     rl::Image<Bits> image(header, outputs, width);
@@ -235,9 +293,12 @@ bool run(unsigned width, unsigned outputs, const rl::Header<Bits>& header, std::
         aligned = aligned && kr::launch_tile_iu8(p, nullptr) == hipErrorInvalidValue;
     }
     if (!aligned) std::printf("FAIL tile_iu8 accepts tiles that are not 4-byte aligned (lut%u K=%u)\n", Bits, width);
+    bool multi = true;
     if (tensor) {
-        if (!ok(kr::launch_integer(integer, nullptr), "tile_iu8 M=64") || !ok(hipDeviceSynchronize(), "sync") || !out_tile.down())
-            return false;
+        // The one-wave reference kernel on all rows against the level-table host reference ...
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, reference_tile_iu8<Bits>, dim3((outputs + 15U) / 16U, (kIntegerInputs + 15U) / 16U), dim3(32U),
+                             0U, nullptr, integer);
+        if (!ok(hipGetLastError(), "reference_tile_iu8") || !ok(hipDeviceSynchronize(), "sync") || !out_tile.down()) return false;
         for (std::size_t m0 = 0; host_equal && m0 < kIntegerInputs; m0 += 16U)
             for (std::size_t n0 = 0; host_equal && n0 < outputs; n0 += 16U) {
                 float reference[256];
@@ -246,16 +307,32 @@ bool run(unsigned width, unsigned outputs, const rl::Header<Bits>& header, std::
                     for (std::size_t n = n0; host_equal && n < std::min<std::size_t>(outputs, n0 + 16U); ++n)
                         host_equal = same_bits(out_tile.host[m * outputs + n], reference[(m - m0) * 16U + (n - n0)]);
             }
-        if (!host_equal) std::printf("FAIL tile_iu8 M=64 differs from the host reference (lut%u K=%u)\n", Bits, width);
-        for (const unsigned inputs : {5U, 17U, 33U}) {
+        if (!host_equal) std::printf("FAIL reference_tile_iu8 differs from the host reference (lut%u K=%u)\n", Bits, width);
+        // ... and tile_iu8_multi against it at every number of input tiles per workgroup (1 .. 4), at ragged row counts
+        // and over two workgroups along the rows. A launch writes rows [0, inputs) and nothing beyond them.
+        for (const unsigned inputs : {1U, 2U, 3U, 4U, 5U, 16U, 17U, 33U, 48U, 64U, 65U, 96U}) {
             auto p = integer;
             p.inputs = inputs;
             p.out = out_rows.device;
-            if (!ok(kr::launch_integer(p, nullptr), "tile_iu8 ragged") || !ok(hipDeviceSynchronize(), "sync") || !out_rows.down())
+            std::fill(out_rows.host.begin(), out_rows.host.end(), -1.0F);
+            if (!out_rows.up() || !ok(kr::launch_tile_iu8(p, nullptr), "tile_iu8_multi") || !ok(hipDeviceSynchronize(), "sync") ||
+                !out_rows.down())
+                return false;
+            bool equal = std::memcmp(out_rows.host.data(), out_tile.host.data(), std::size_t{inputs} * outputs * sizeof(float)) == 0;
+            for (std::size_t i = std::size_t{inputs} * outputs; equal && i < out_rows.host.size(); ++i) equal = out_rows.host[i] == -1.0F;
+            if (!equal) std::printf("FAIL tile_iu8_multi inputs=%u != one-wave reference (lut%u K=%u)\n", inputs, Bits, width);
+            multi = multi && equal;
+        }
+        // The dispatcher: the lane schedule up to kLaneScheduleRows rows, the tensor schedule above, the same bits.
+        for (const unsigned inputs : {kr::kLaneScheduleRows, kr::kLaneScheduleRows + 1U, kr::kMaxRowsValu + 1U}) {
+            auto p = integer;
+            p.inputs = inputs;
+            p.out = out_rows.device;
+            if (!ok(kr::launch_integer(p, nullptr), "launch_integer") || !ok(hipDeviceSynchronize(), "sync") || !out_rows.down())
                 return false;
             ragged = ragged && std::memcmp(out_rows.host.data(), out_tile.host.data(), std::size_t{inputs} * outputs * sizeof(float)) == 0;
         }
-        if (!ragged) std::printf("FAIL tile_iu8 depends on the row count (lut%u K=%u)\n", Bits, width);
+        if (!ragged) std::printf("FAIL launch_integer depends on the schedule it picks (lut%u K=%u)\n", Bits, width);
     } else {
         // No tensor schedule on this device: both tensor launchers must refuse with an error code and launch nothing,
         // and the lane schedule below is compared with the host statement of the same identity instead.
@@ -267,7 +344,7 @@ bool run(unsigned width, unsigned outputs, const rl::Header<Bits>& header, std::
             for (std::size_t n = 0; n < outputs; ++n) out_tile.host[m * outputs + n] = rl::reference_dot_lanes(image, n, reference_pack, m);
     }
 
-    // Lane schedule: M = 1 for every input row, then M = 2, 3, 4 on consecutive rows; each against the tensor result
+    // Lane schedule: M = 1 for every input row, then M = 2, 3, 4 on consecutive rows; each against the tensor reference
     // (the host reference where the device has no tensor schedule).
     bool lanes = true;
     for (unsigned rows = 1U; rows <= kr::kMaxRowsValu; ++rows)
@@ -277,7 +354,7 @@ bool run(unsigned width, unsigned outputs, const rl::Header<Bits>& header, std::
             p.codes = codes.device + std::size_t{first} * (width / 8U);
             p.scales = scales.device + std::size_t{first} * blocks;
             p.out = out_rows.device + std::size_t{first} * outputs;
-            if (!ok(kr::launch_integer(p, nullptr), "rows_valu")) return false;
+            if (!ok(kr::launch_rows_valu(p, nullptr), "rows_valu")) return false;
             if (first + 2U * rows > kIntegerInputs) {
                 if (!ok(hipDeviceSynchronize(), "sync") || !out_rows.down()) return false;
                 const std::size_t count = std::size_t{first + rows} * outputs;
@@ -336,8 +413,8 @@ bool run(unsigned width, unsigned outputs, const rl::Header<Bits>& header, std::
     for (const unsigned inputs : {1U, 16U, 17U, 37U, 64U, 65U, 113U})
         if (!compare_waves(inputs, 0U)) return false;
 
-    const bool all = pack && pack16 && aligned && host_equal && ragged && lanes && f16 && waves_equal;
-    std::printf("%s rot-lut%u-g32 K=%u outputs=%u tiles=%u inputs=%u: pack=bitwise M1..4==M5..64==host bitwise, "
+    const bool all = pack && pack16 && aligned && host_equal && multi && ragged && lanes && f16 && waves_equal;
+    std::printf("%s rot-lut%u-g32 K=%u outputs=%u tiles=%u inputs=%u: pack=bitwise rows_valu M1..4==tile_iu8_multi M1..96==host bitwise, "
                 "f16 waves 1/2/4/8==reference bitwise, f16 worst %.3g of |sum|\n",
                 all ? "PASS" : "FAIL", Bits, width, outputs, outputs * blocks, kInputs, worst);
     return all;

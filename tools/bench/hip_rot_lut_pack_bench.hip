@@ -15,11 +15,13 @@
 // Per matrix, on the first --check-rows outputs (default 512) and on the last 16:
 //   input packs    device A8 codes / scales and FP16 rows == the host reference, bit for bit;
 //   row decode     rows_valu at M = 1, 2, 3, 4 == the host reference, bit for bit;
-//   batch decode   tile_iu8 at M = 64 == the host reference and == itself at M = 5, 17, 33, bit for bit; `integer`
-//                  takes the lane schedule up to 4 rows and the tensor schedule above;
+//   batch decode   tile_iu8 at M = 96 (two workgroups along the rows) == the host reference and == itself at M = 1, 2,
+//                  3, 4, 5, 16, 17, 33, 48, 64, 65 (every number of input tiles per workgroup), bit for bit;
+//                  `integer` takes the lane schedule up to kLaneScheduleRows rows and the tensor schedule above;
 //   prefill        tile_f16 at M = 96 within (K + 4) 2^-24 of the absolute sum of the double reference.
-// Then, unless --no-timing, the whole matrix is timed: rows_valu M = 1 and 4, tile_iu8 M = 16 and 64, tile_f16
-// M = 128, best and median of --iterations launches (default 20) after one discarded launch, device-synchronised.
+// Then, unless --no-timing, the whole matrix is timed: rows_valu M = 1, 3 and 4, tile_iu8 M = 4, 16, 32, 48, 64 and
+// 128, tile_f16 M = 16, 32, 64 and 128 (the row counts on both sides of each schedule crossover), best and median of
+// --iterations launches (default 20) after one discarded launch, device-synchronised.
 // These are no-model kernel times of one matrix on the device this runs on: state the device, its power state and
 // the kernel with them. One JSON line per matrix, one for the pack. Exit 0 = every check passed, 1 = a check failed,
 // 77 = no HIP device. On a device without the tensor schedules their launchers must refuse; the lines say "skipped".
@@ -50,7 +52,7 @@ namespace rl = strix::weight::rot_lut;
 namespace dev = strix::hip_rot_lut;
 using strix::hip_check;
 
-constexpr unsigned kIntegerRows = 64U, kF16Rows = 96U, kTimedF16Rows = 128U;
+constexpr unsigned kIntegerRows = 64U, kBatchRows = 96U, kF16Rows = 96U, kTimedF16Rows = 128U;
 
 struct Options {
     std::string pack, weights, synthetic;
@@ -102,10 +104,10 @@ void check_window(const rl::Image<Bits>& image, const dev::MatrixView& whole, st
         v.dispatch = false;
         return;
     }
-    Mirror<float> out(std::size_t{kF16Rows} * count), other(std::size_t{kIntegerRows} * count);
+    Mirror<float> out(std::size_t{std::max(kF16Rows, kBatchRows)} * count), other(std::size_t{kBatchRows} * count);
     // Host statement of the integer identity for the window.
-    std::vector<float> reference(std::size_t{kIntegerRows} * count);
-    for (std::size_t m0 = 0; m0 < kIntegerRows; m0 += 16U)
+    std::vector<float> reference(std::size_t{kBatchRows} * count);
+    for (std::size_t m0 = 0; m0 < kBatchRows; m0 += 16U)
         for (std::size_t n0 = 0; n0 < count; n0 += 16U) {
             float tile[256];
             rl::reference_tile16(image, first + n0, reference_pack, m0, tile);
@@ -124,9 +126,9 @@ void check_window(const rl::Image<Bits>& image, const dev::MatrixView& whole, st
         const std::size_t covered = std::size_t{kIntegerRows / rows * rows} * count;
         for (std::size_t i = 0; v.rows && i < covered; ++i) v.rows = same_bits(out.host[i], reference[i]);
     }
-    // `integer` at 3 rows is the lane schedule; 5 rows must be refused by rows_valu.
+    // 5 rows must be refused by rows_valu, and a row count beyond the grid by tile_iu8.
     v.dispatch = v.dispatch && dev::rows_valu(view, codes, scales, 5U, out.device, nullptr) == hipErrorInvalidValue &&
-                 dev::tile_iu8(view, codes, scales, kIntegerRows + 1U, out.device, nullptr) == hipErrorInvalidValue &&
+                 dev::tile_iu8(view, codes, scales, dev::kMaxRowsInteger + 1U, out.device, nullptr) == hipErrorInvalidValue &&
                  dev::integer(view, codes, scales, 0U, out.device, nullptr) == hipErrorInvalidValue;
     if (!tensor) {
         v.refusal = v.refusal && dev::tile_iu8(view, codes, scales, kIntegerRows, out.device, nullptr) == hipErrorNotSupported &&
@@ -134,18 +136,24 @@ void check_window(const rl::Image<Bits>& image, const dev::MatrixView& whole, st
         return;
     }
     // Batch decode.
-    hip_check(dev::tile_iu8(view, codes, scales, kIntegerRows, other.device, nullptr), "tile_iu8");
+    hip_check(dev::tile_iu8(view, codes, scales, kBatchRows, other.device, nullptr), "tile_iu8");
     hip_check(hipDeviceSynchronize(), "sync");
     other.down();
     for (std::size_t i = 0; v.tile && i < reference.size(); ++i) v.tile = same_bits(other.host[i], reference[i]);
-    for (const unsigned rows : {1U, 5U, 17U, 33U}) {
-        hip_check(rows == 1U ? dev::tile_iu8(view, codes, scales, rows, out.device, nullptr)
-                             : dev::integer(view, codes, scales, rows, out.device, nullptr),
-                  "tile_iu8 ragged");
+    for (const unsigned rows : {1U, 2U, 3U, 4U, 5U, 16U, 17U, 33U, 48U, 64U, 65U}) {
+        hip_check(dev::tile_iu8(view, codes, scales, rows, out.device, nullptr), "tile_iu8 ragged");
         hip_check(hipDeviceSynchronize(), "sync");
         out.down();
         v.ragged = v.ragged && std::memcmp(out.host.data(), other.host.data(), std::size_t{rows} * count * sizeof(float)) == 0;
     }
+    // `integer` on both sides of its crossover, and with the crossover moved by the caller: the same bits.
+    for (const unsigned lane_rows : {dev::kLaneScheduleRows, dev::kMaxRowsValu, 0U})
+        for (const unsigned rows : {dev::kLaneScheduleRows, dev::kMaxRowsValu, dev::kMaxRowsValu + 1U}) {
+            hip_check(dev::integer(view, codes, scales, rows, out.device, nullptr, lane_rows), "integer");
+            hip_check(hipDeviceSynchronize(), "sync");
+            out.down();
+            v.dispatch = v.dispatch && std::memcmp(out.host.data(), other.host.data(), std::size_t{rows} * count * sizeof(float)) == 0;
+        }
     // Prefill.
     hip_check(dev::tile_f16(view, input16, kF16Rows, out.device, nullptr), "tile_f16");
     hip_check(hipDeviceSynchronize(), "sync");
@@ -243,10 +251,10 @@ bool qualify(const rl::PackMatrix& matrix, const Options& options, bool tensor) 
                 static_cast<unsigned long long>(device.device_bytes()), head + (head < matrix.rows ? std::min<std::uint32_t>(16U, matrix.rows - head) : 0U),
                 v.pack ? "bitwise" : "FAIL", v.rows && v.dispatch ? "bitwise" : "FAIL");
     if (tensor)
-        std::printf("\"tile_iu8_m64\":\"%s\",\"tile_iu8_ragged\":\"%s\",\"tile_f16_m96\":\"%s\",\"tile_f16_worst_of_abs_sum\":%.3e",
+        std::printf("\"tile_iu8_m96\":\"%s\",\"tile_iu8_ragged\":\"%s\",\"tile_f16_m96\":\"%s\",\"tile_f16_worst_of_abs_sum\":%.3e",
                     v.tile ? "bitwise" : "FAIL", v.ragged ? "bitwise" : "FAIL", v.f16 ? "within-bound" : "FAIL", v.f16_worst);
     else
-        std::printf("\"tile_iu8_m64\":\"skipped\",\"tile_f16_m96\":\"skipped\",\"tensor_launchers_refuse\":%s", v.refusal ? "true" : "false");
+        std::printf("\"tile_iu8_m96\":\"skipped\",\"tile_f16_m96\":\"skipped\",\"tensor_launchers_refuse\":%s", v.refusal ? "true" : "false");
 
     if (options.timing && v.all()) {
         Mirror<float> out(std::size_t{kTimedF16Rows} * matrix.rows);
@@ -255,18 +263,19 @@ bool qualify(const rl::PackMatrix& matrix, const Options& options, bool tensor) 
             std::printf(",\"%s_m%u_ms\":{\"best\":%.4f,\"median\":%.4f,\"weight_gb_per_s\":%.2f}", name, rows, t.best_ms, t.median_ms,
                         gigabytes / (t.best_ms * 1e-3));
         };
-        for (const unsigned rows : {1U, 4U})
+        for (const unsigned rows : {1U, 3U, 4U})
             report("rows_valu", rows, time_launch(options.iterations, [&] {
                        return dev::rows_valu(view, codes.device, scales.device, rows, out.device, nullptr);
                    }));
         if (tensor) {
-            for (const unsigned rows : {16U, 64U})
+            for (const unsigned rows : {4U, 16U, 32U, 48U, 64U, kTimedF16Rows})
                 report("tile_iu8", rows, time_launch(options.iterations, [&] {
                            return dev::tile_iu8(view, codes.device, scales.device, rows, out.device, nullptr);
                        }));
-            report("tile_f16", kTimedF16Rows, time_launch(options.iterations, [&] {
-                       return dev::tile_f16(view, input16.device, kTimedF16Rows, out.device, nullptr);
-                   }));
+            for (const unsigned rows : {16U, 32U, 64U, kTimedF16Rows})
+                report("tile_f16", rows, time_launch(options.iterations, [&] {
+                           return dev::tile_f16(view, input16.device, rows, out.device, nullptr);
+                       }));
         }
     }
     std::printf(",\"verdict\":\"%s\"}\n", v.all() ? "PASS" : "FAIL");

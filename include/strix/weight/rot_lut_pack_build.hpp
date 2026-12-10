@@ -10,8 +10,18 @@
 // contraction off). One matrix is resident at a time, so a pack of any size is written in the memory of its
 // largest matrix.
 //
+// The inverse factor of an input's moments depends on the moments and the damping only, and costs O(K^3): matrices
+// that read the same input (the q, k and v projections of a layer, the gate and up of an MLP) share one. make_factor
+// builds it and the code_matrix overload that takes a factor codes against it; the bytes are those of the overload
+// that takes the moments.
+// A routed expert codes against its own squared-gate moments shrunk towards the bank's pooled moments
+// (calib::shrink_cone_moments, the statement calib::RoutedConeMoments accumulates for): cone_moments takes both from a
+// statistics file's layout.
+//
 // calibration_identity is the calibration digest of an entry: zero for a matrix coded without statistics, otherwise
-// the hash of the statistics file digest, the input name and every recipe value that reaches the bytes.
+// the hash of the statistics file digest, the input name, the cone (pooled input and tau) when there is one, and every
+// recipe value that reaches the bytes. Its tag names the coder generation: @2 is the coder with the start-scale
+// search, the nearest-level guard, the joint tier refit, the weighted table fit and the bounded iso-var correction.
 // Home: shared (host packing).
 #include "core/iu4r.hpp"
 #include "core/sha256.hpp"
@@ -59,7 +69,10 @@ namespace detail {
 template <unsigned Bits>
 CodedMatrix code(const float* w_rot, std::size_t n, std::size_t k, const calib::Factor* factor, const Recipe& recipe) {
     const double* h = factor ? factor->h.data() : nullptr;
-    const auto header = calib::fit_table<Bits>(w_rot, n, k);
+    // The table is fitted under the input energies the coder weighs its errors with.
+    std::vector<double> diagonal(factor ? k : 0U);
+    for (std::size_t j = 0; j < diagonal.size(); ++j) diagonal[j] = factor->h[j * k + j];
+    const auto header = calib::fit_table<Bits>(w_rot, n, k, 6U, calib::kTableSampleRows, factor ? diagonal.data() : nullptr, recipe.threads);
     auto image = calib::quantise<Bits>(w_rot, n, k, header, factor, nullptr, recipe.options, recipe.threads);
     CodedMatrix out;
     out.bits = Bits;
@@ -97,34 +110,64 @@ CodedMatrix code(const float* w_rot, std::size_t n, std::size_t k, const calib::
 
 }  // namespace detail
 
-// w: rows x columns in the source basis; rotated in place. moments: empty, or columns x columns with the lower
-// triangle filled (the layout of calib::InputMoments::h, full), in the source basis. Throws on a shape the format does
-// not admit, on non-finite weights and when the inverse factor of the moments fails its identity check.
-inline CodedMatrix code_matrix(std::vector<float>& w, std::size_t rows, std::size_t columns, std::vector<double> moments,
+// The verified inverse factor of an input's moments for this recipe. moments: columns x columns with the lower triangle
+// filled (the layout of calib::InputMoments::h, full), in the source basis. damp: relative to the mean diagonal; 0 for
+// moments that are already damped (cone_moments). Deterministic: the same factor for any thread count.
+inline calib::Factor make_factor(std::vector<double> moments, std::size_t columns, double damp, unsigned threads = 1U) {
+    if (!admits(columns) || moments.size() != columns * columns)
+        throw std::invalid_argument("rot-lut pack: moments must be full, width x width");
+    core::iu4r::rotate_moments(moments, columns);
+    return calib::verified_inverse_factor(std::move(moments), columns, damp, threads);
+}
+
+// Moments of one routed expert for make_factor(..., damp = 0): the expert's own squared-gate moments over own_rows rows
+// (empty: an expert that received none takes the pool) shrunk towards the pooled moments of the bank's input with
+// strength tau, unit mean diagonal plus damp. Both full, lower triangle filled, source basis.
+inline std::vector<double> cone_moments(const std::vector<double>& own, std::uint64_t own_rows, const std::vector<double>& pooled,
+                                        std::size_t columns, double tau, double damp) {
+    return calib::shrink_cone_moments(own, own_rows, pooled, columns, tau, damp);
+}
+
+// w: rows x columns in the source basis; rotated in place. factor: null for the plain squared error, or make_factor of
+// the input's moments (its damping is the factor's own; recipe.damp is not read). Throws on a shape the format does not
+// admit and on non-finite weights.
+inline CodedMatrix code_matrix(std::vector<float>& w, std::size_t rows, std::size_t columns, const calib::Factor* factor,
                                const Recipe& recipe) {
     if (recipe.bits != 4U && recipe.bits != 6U) throw std::invalid_argument("rot-lut pack: bits must be 4 or 6");
     if (rows == 0U || rows > 0xffffffffU || columns > 0xffffffffU || !admits(columns) || w.size() != rows * columns)
         throw std::invalid_argument("rot-lut pack: rows > 0 and a width that is a positive multiple of 256");
-    if (!moments.empty() && moments.size() != columns * columns)
-        throw std::invalid_argument("rot-lut pack: moments must be full, width x width");
+    if (factor && factor->k != columns) throw std::invalid_argument("rot-lut pack: factor width");
     for (const float v : w)
         if (!std::isfinite(v)) throw std::invalid_argument("rot-lut pack: non-finite source weight");
     core::iu4r::rotate_rows(w.data(), rows, columns);
-    std::optional<calib::Factor> factor;
-    if (!moments.empty()) {
-        core::iu4r::rotate_moments(moments, columns);
-        factor = calib::verified_inverse_factor(std::move(moments), columns, recipe.damp, recipe.threads);
-    }
-    const calib::Factor* f = factor ? &*factor : nullptr;
-    return recipe.bits == 4U ? detail::code<4>(w.data(), rows, columns, f, recipe)
-                             : detail::code<6>(w.data(), rows, columns, f, recipe);
+    return recipe.bits == 4U ? detail::code<4>(w.data(), rows, columns, factor, recipe)
+                             : detail::code<6>(w.data(), rows, columns, factor, recipe);
 }
 
-// Calibration digest of an entry coded with statistics: `statistics` is the SHA-256 of the statistics file and
-// `input` the name of the input whose moments were used.
-inline Digest256 calibration_identity(const Digest256& statistics, std::string_view input, const Recipe& recipe) {
+// The same from the moments themselves: empty, or columns x columns with the lower triangle filled, in the source
+// basis, damped by recipe.damp. Also throws when the inverse factor of the moments fails its identity check.
+inline CodedMatrix code_matrix(std::vector<float>& w, std::size_t rows, std::size_t columns, std::vector<double> moments,
+                               const Recipe& recipe) {
+    if (!moments.empty() && moments.size() != columns * columns)
+        throw std::invalid_argument("rot-lut pack: moments must be full, width x width");
+    if (moments.empty()) return code_matrix(w, rows, columns, static_cast<const calib::Factor*>(nullptr), recipe);
+    if (!admits(columns)) throw std::invalid_argument("rot-lut pack: rows > 0 and a width that is a positive multiple of 256");
+    const calib::Factor factor = make_factor(std::move(moments), columns, recipe.damp, recipe.threads);
+    return code_matrix(w, rows, columns, &factor, recipe);
+}
+
+// The cone of a routed expert's entry: the pooled input its own moments were shrunk towards, and the strength.
+struct Cone {
+    std::string_view pooled_input;
+    double tau = 0.0;
+};
+
+// Calibration digest of an entry coded with statistics: `statistics` is the SHA-256 of the statistics file, `input` the
+// name of the input whose moments were used and `cone` (optional) the pooled input and strength they were shrunk with.
+inline Digest256 calibration_identity(const Digest256& statistics, std::string_view input, const Recipe& recipe,
+                                      const Cone* cone = nullptr) {
     core::Sha256 hash;
-    constexpr std::string_view tag = "strix-rot-lut-pack-calibration@1";
+    constexpr std::string_view tag = "strix-rot-lut-pack-calibration@2";
     hash.update(tag.data(), tag.size());
     hash.update(statistics.bytes.data(), statistics.bytes.size());
     const auto number = [&hash](std::uint64_t v) {
@@ -141,6 +184,19 @@ inline Digest256 calibration_identity(const Digest256& statistics, std::string_v
     number(recipe.options.cd_sweeps);
     number(recipe.iso_var ? 1U : 0U);
     number(std::bit_cast<std::uint64_t>(recipe.iso_var.value_or(0.0)));
+    number(recipe.options.joint_tiers ? 1U : 0U);
+    number(recipe.options.scale_points);
+    number(recipe.options.rtn_guard ? 1U : 0U);
+    number(recipe.options.frozen_guard ? 1U : 0U);
+    number(calib::kTableSampleRows);
+    number(std::bit_cast<std::uint64_t>(calib::kIsoVarMin));
+    number(std::bit_cast<std::uint64_t>(calib::kIsoVarMax));
+    number(cone ? 1U : 0U);
+    if (cone) {
+        number(cone->pooled_input.size());
+        hash.update(cone->pooled_input.data(), cone->pooled_input.size());
+        number(std::bit_cast<std::uint64_t>(cone->tau));
+    }
     return {hash.finish()};
 }
 

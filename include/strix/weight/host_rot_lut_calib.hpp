@@ -6,21 +6,36 @@
 //
 // Pieces, each usable alone:
 //   fit_table                 the per-tensor level table: a generalised-Gaussian Lloyd-Max grid whose shape matches the
-//                             kurtosis of the group-normalised weights, then least-squares level updates on the rows.
+//                             kurtosis of the group-normalised weights, then least-squares level updates on sampled
+//                             rows (512 by default, spread evenly over the rows ordered by norm), weighted by the
+//                             input energies diag(H') when they are given.
 //   verified_inverse_factor   damped H', its upper factor U (H'^-1 = U^T U) and the checked identity
 //                             max |U^T U H' - I| < 1e-5 (throws otherwise: a transposed or ill-conditioned factor never
-//                             reaches the coder).
-//   quantise                  per row: (A) error-fed coding in ascending K through U (each input's rounding error is
-//                             fed forward to the inputs not yet coded), the tier of a group chosen when the group is
-//                             reached; (B) the closed-form H'-weighted refit of the row scale and of
-//                             every group tier; (C) coordinate descent sweeps in descending input energy, each step
-//                             accepted only when it lowers the output error. (B) and (C) alternate cd_sweeps times and
-//                             the output error never rises from one stage to the next (RowTrace records it).
+//                             reaches the coder). An input that never fired (zero diagonal) takes the mean diagonal
+//                             of the inputs that did, so it neither vanishes nor raises the damping of the others.
+//   quantise                  per row: (S) the start scale, the best of scale_points values from peak / top level
+//                             down to 2^-1/2 of it under the diagonal-weighted nearest-level error (a smaller scale
+//                             clips the peak and tightens the grid of every group); (A) error-fed coding in ascending
+//                             K through U (each input's rounding error is fed forward to the inputs not yet coded),
+//                             the tier of a group chosen when the group is reached; the nearest-level coding at the
+//                             same scale and at peak / top level are coded too and the start is the one with the
+//                             least output error (rtn_guard: the result is never worse than plain nearest-level
+//                             coding); (B) the closed-form H'-weighted refit of the row scale and the joint refit of
+//                             every group: for each of the sixteen tiers the group's 32 codes are picked again
+//                             against the output error and the exact change of the error decides; (C) coordinate
+//                             descent sweeps in descending input energy, each step accepted only when it lowers the
+//                             output error. (B) and (C) alternate cd_sweeps times and the output error never rises
+//                             from one stage to the next (RowTrace records it). The joint refit takes the larger
+//                             first step but its stages can settle above those of the refit that keeps the codes, so
+//                             the row runs both from the same start and keeps the lower one (frozen_guard: no row
+//                             ends above the code-keeping refit; the stages of a row cost twice).
 //   RoutedConeMoments         per-expert moments of a routed bank, weighted by the squared gate, shrunk towards the
 //                             bank's pooled moments: H_e = n / (n + tau) H~_e + tau / (n + tau) H~_pool + damp I, with
 //                             H~ scaled to a unit mean diagonal. Any bank (gate, up or down) feeds it its own inputs.
 //   iso_var_factor            the row-scale correction (w^T H w / q^T H q)^(alpha / 2) restoring the output variance
-//                             of a coded row (the vocabulary head).
+//                             of a coded row (the vocabulary head); iso_var_head applies it within
+//                             [kIsoVarMin, kIsoVarMax], so a row whose energies are poorly estimated moves its logit
+//                             by a bounded factor.
 //   stream_routed_bank        the same moments for a bank too large to hold at once: expert windows sized from a byte
 //                             budget that also reserves the inverse factor's working set, the calibration rows replayed
 //                             once per window (each replay checked against the first by row count and checksum), one
@@ -66,6 +81,21 @@ using lowbit::gptq::detail::parallel_for;
 inline constexpr double kIdentityBound = 1.0e-5;
 inline constexpr double kDefaultDamp = 0.005;
 inline constexpr double kIsoVarAlpha = 0.75;
+// Bounds of the row-scale correction iso_var_head applies.
+inline constexpr double kIsoVarMin = 0.98, kIsoVarMax = 1.12;
+// Start scales of a row, as factors of peak / top level: 2^(-i / 16), i = 0 .. 8 (a quarter of a tier step apart, down
+// to half an octave of clipping). Literals, so the stored bytes do not depend on a library's power function.
+inline constexpr unsigned kMaxScalePoints = 9U;
+inline constexpr double kScaleSteps[kMaxScalePoints] = {1.0,
+                                                        0.9576032806985737,
+                                                        0.9170040432046712,
+                                                        0.8781260801866497,
+                                                        0.8408964152537145,
+                                                        0.8052451659746271,
+                                                        0.7711054127039704,
+                                                        0.7384130729697497,
+                                                        0.7071067811865476};
+inline constexpr std::size_t kTableSampleRows = 512U;
 
 // Shrinkage strength of a routed bank by input width (rows of the bank's own input that count as much as the pool).
 constexpr double cone_tau(std::size_t k) noexcept { return k >= 2048U ? 512.0 : 128.0; }
@@ -162,7 +192,7 @@ struct Factor {
     std::size_t k = 0;
     std::vector<double> h;           // damped moments, full and symmetric
     std::vector<double> u;           // upper, h^-1 = u^T u
-    std::vector<std::uint8_t> dead;  // inputs with a zero diagonal before damping
+    std::vector<std::uint8_t> dead;  // inputs with a zero diagonal before damping (given the live mean diagonal)
     double identity_error = 0.0;     // max |u^T u h - I|
 };
 
@@ -175,23 +205,31 @@ constexpr std::uint64_t inverse_factor_bytes(std::size_t k, unsigned threads = 1
 }
 
 // h: k x k with the lower triangle filled. damp is relative to the mean diagonal (0 for moments already damped).
+// An input whose diagonal is zero never fired in the calibration rows: it takes the mean diagonal of the inputs that
+// did (1 when none did), so the mean the damping is relative to is that of the live inputs. A constant in its place
+// would set the damping of every live input by the scale of that constant instead of by the data.
 inline Factor verified_inverse_factor(std::vector<double> h, std::size_t k, double damp = kDefaultDamp, unsigned threads = 1U,
                                       double bound = kIdentityBound) {
     if (k == 0U || h.size() != k * k) throw std::invalid_argument("rot-lut calib: moments must be K x K");
     Factor f;
     f.k = k;
     f.dead.assign(k, 0U);
-    double mean = 0.0;
+    double live_sum = 0.0;
+    std::size_t live = 0;
     for (std::size_t i = 0; i < k; ++i) {
         for (std::size_t j = 0; j < i; ++j) h[j * k + i] = h[i * k + j];
         if (h[i * k + i] == 0.0) {
-            h[i * k + i] = 1.0;
             f.dead[i] = 1U;
+        } else {
+            live_sum += h[i * k + i];
+            ++live;
         }
-        mean += h[i * k + i];
     }
-    mean /= static_cast<double>(k);
-    for (std::size_t i = 0; i < k; ++i) h[i * k + i] += damp * mean;
+    const double mean = live != 0U ? live_sum / static_cast<double>(live) : 1.0;
+    for (std::size_t i = 0; i < k; ++i) {
+        if (f.dead[i]) h[i * k + i] = mean;
+        h[i * k + i] += damp * mean;
+    }
     f.h = h;
     core::gptq::cholesky_lower(h, k);  // h = L L^T
     // Column c of L^-1 (rows >= c), contiguous; then h^-1[i][j] = sum over p >= max(i, j) of Linv[p][i] Linv[p][j].
@@ -254,6 +292,48 @@ inline Factor verified_inverse_factor(std::vector<double> h, std::size_t k, doub
     return f;
 }
 
+namespace detail {
+// The shrunk, damped moments of one expert: own(i, j) and pool(i, j) read the lower triangles (j <= i) of the expert's
+// raw squared-gate moments (not read when has_own is false) and of the bank's pooled moments; rows = the expert's row
+// count. Full, symmetric, unit mean diagonal before the damp term. One statement for every layout of the two inputs.
+template <class Own, class Pool>
+inline std::vector<double> shrink_cone(std::size_t k, bool has_own, std::uint64_t rows, const Own& own, const Pool& pool,
+                                       double tau, double damp) {
+    if (!(tau >= 0.0) || !(damp >= 0.0)) throw std::invalid_argument("rot-lut calib: tau and damp must be >= 0");
+    double pool_sum = 0.0, own_sum = 0.0;
+    for (std::size_t i = 0; i < k; ++i) pool_sum += pool(i, i);
+    const double pool_mean = pool_sum / static_cast<double>(k);
+    if (!(pool_mean > 0.0)) throw std::runtime_error("rot-lut calib: routed bank pooled moments are zero");
+    if (has_own)
+        for (std::size_t i = 0; i < k; ++i) own_sum += own(i, i);
+    const double raw_mean = has_own ? own_sum / static_cast<double>(k) : 0.0;
+    const double n = raw_mean > 0.0 ? static_cast<double>(rows) : 0.0;
+    const double share = n + tau > 0.0 ? n / (n + tau) : 0.0;
+    const double a = raw_mean > 0.0 ? share / raw_mean : 0.0, b = (1.0 - share) / pool_mean;
+    std::vector<double> h(k * k);
+    for (std::size_t i = 0; i < k; ++i)
+        for (std::size_t j = 0; j <= i; ++j) {
+            const double v = (a != 0.0 ? a * own(i, j) : 0.0) + b * pool(i, j);
+            h[i * k + j] = h[j * k + i] = v;
+        }
+    for (std::size_t i = 0; i < k; ++i) h[i * k + i] += damp;
+    return h;
+}
+}  // namespace detail
+
+// The same shrinkage from moments already accumulated as full k x k matrices with the lower triangle filled (the layout
+// of a calibration statistics file): `own` the expert's squared-gate moments over `rows` rows (empty: an expert that
+// got none), `pooled` the moments of every input row of the bank. Pass the result to verified_inverse_factor with
+// damp = 0.
+inline std::vector<double> shrink_cone_moments(const std::vector<double>& own, std::uint64_t rows, const std::vector<double>& pooled,
+                                               std::size_t k, double tau, double damp = kDefaultDamp) {
+    if (k == 0U || pooled.size() != k * k || (!own.empty() && own.size() != k * k))
+        throw std::invalid_argument("rot-lut calib: cone moments must be K x K");
+    return detail::shrink_cone(
+        k, !own.empty(), rows, [&own, k](std::size_t i, std::size_t j) { return own[i * k + j]; },
+        [&pooled, k](std::size_t i, std::size_t j) { return pooled[i * k + j]; }, tau, damp);
+}
+
 // Per-expert squared-gate moments of one routed bank with shrinkage towards the bank's pooled moments. Raw and pooled
 // moments are packed lower triangles allocated on the first row (an expert that gets none holds nothing). Only the
 // experts of the current window [first, first + count) are kept; the default window is the whole bank.
@@ -313,29 +393,10 @@ public:
         require_window(expert);
         if (released_[expert - first_]) throw std::logic_error("rot-lut calib: expert already released");
         if (pooled_rows_ == 0U) throw std::runtime_error("rot-lut calib: routed bank without pooled rows");
-        if (!(tau >= 0.0) || !(damp >= 0.0)) throw std::invalid_argument("rot-lut calib: tau and damp must be >= 0");
-        const auto mean_diagonal = [this](const std::vector<double>& h) {
-            double sum = 0.0;
-            for (std::size_t i = 0; i < k_; ++i) sum += h[detail::tri(i) + i];
-            return sum / static_cast<double>(k_);
-        };
-        const double pool_mean = mean_diagonal(pooled_);
-        if (!(pool_mean > 0.0)) throw std::runtime_error("rot-lut calib: routed bank pooled moments are zero");
         const auto& raw = raw_[expert - first_];
-        const double raw_mean = raw.empty() ? 0.0 : mean_diagonal(raw);
-        const double n = raw_mean > 0.0 ? static_cast<double>(count_[expert - first_]) : 0.0;
-        const double own = n + tau > 0.0 ? n / (n + tau) : 0.0;
-        const double a = raw_mean > 0.0 ? own / raw_mean : 0.0, b = (1.0 - own) / pool_mean;
-        std::vector<double> h(k_ * k_);
-        for (std::size_t i = 0; i < k_; ++i) {
-            const std::size_t at = detail::tri(i);
-            for (std::size_t j = 0; j <= i; ++j) {
-                const double v = (a != 0.0 ? a * raw[at + j] : 0.0) + b * pooled_[at + j];
-                h[i * k_ + j] = h[j * k_ + i] = v;
-            }
-        }
-        for (std::size_t i = 0; i < k_; ++i) h[i * k_ + i] += damp;
-        return h;
+        return detail::shrink_cone(
+            k_, !raw.empty(), count_[expert - first_], [&raw](std::size_t i, std::size_t j) { return raw[detail::tri(i) + j]; },
+            [this](std::size_t i, std::size_t j) { return pooled_[detail::tri(i) + j]; }, tau, damp);
     }
 
 private:
@@ -575,13 +636,17 @@ inline Header<Bits> integer_table(const std::vector<double>& magnitudes) {
 // Row coder.
 
 struct Options {
-    bool feedback = true;     // (A) needs a Factor
-    bool refit = true;        // (B)
-    unsigned cd_sweeps = 3U;  // (C), each preceded by (B)
+    bool feedback = true;        // (A) needs a Factor
+    bool refit = true;           // (B)
+    unsigned cd_sweeps = 3U;     // (C), each preceded by (B)
+    bool joint_tiers = true;     // (B) re-picks a group's codes for every candidate tier; false: the codes stay
+    unsigned scale_points = kMaxScalePoints;  // (S) start scales tried, 1 .. kMaxScalePoints; 1 = peak / top level
+    bool rtn_guard = true;       // (A) starts from the nearest-level coding when its output error is the lower one
+    bool frozen_guard = true;    // (B) with joint_tiers: the row is also refitted with the codes kept, the lower one stays
 };
 
 // Output error (q - w)^T H (q - w) of one row after each stage: after the coding pass, then after every refit and
-// every descent sweep in turn. Never increasing.
+// every descent sweep in turn. Never increasing. Under frozen_guard the stages are those of the refit the row kept.
 struct RowTrace {
     std::vector<double> error;
 };
@@ -597,7 +662,11 @@ public:
     RowCoder(const Header<Bits>& header, std::size_t k, const Factor* factor, const double* diagonal,
              const std::vector<std::uint32_t>& order, const Options& options)
         : levels_(header), k_(k), factor_(factor), diagonal_(diagonal), order_(order), options_(options),
-          w_(k), work_(k), level_(k), error_(k), g_(k), a_(k), ha_(k), index_(k), tier_(k / kGroup) {}
+          w_(k), work_(k), level_(k), error_(k), g_(k), a_(k), ha_(k), kept_g_(k), start_g_(k), index_(k), tier_(k / kGroup),
+          kept_index_(k), kept_tier_(k / kGroup), start_index_(k), start_tier_(k / kGroup) {
+        if (options.scale_points == 0U || options.scale_points > kMaxScalePoints)
+            throw std::invalid_argument("rot-lut calib: scale_points must be 1 .. 9");
+    }
 
     void run(const float* source, std::uint8_t* tiles, float& row_scale, RowTrace* trace) {
         double peak = 0.0;
@@ -606,28 +675,63 @@ public:
             if (!std::isfinite(w_[j])) throw std::invalid_argument("rot-lut calib: non-finite weight");
             peak = std::max(peak, std::fabs(w_[j]));
         }
-        scale_ = static_cast<float>(peak / levels_.value[Levels<Bits>::count - 1U]);
+        const auto full_scale = static_cast<float>(peak / levels_.value[Levels<Bits>::count - 1U]);
+        scale_ = full_scale;
         if (trace) trace->error.clear();
         if (peak == 0.0 || !(scale_ > 0.0F)) {  // an all-zero (or underflowing) row: scale 0 codes every weight as 0
             scale_ = 0.0F;
             std::fill(index_.begin(), index_.end(), static_cast<std::uint8_t>(S::levels));
             std::fill(tier_.begin(), tier_.end(), std::uint8_t{0});
         } else {
-            code_pass();
+            const bool feedback = options_.feedback && factor_ != nullptr;
+            scale_ = start_scale(full_scale);
+            const float start = scale_;
+            code_pass(feedback);
             gradient();
+            if (options_.rtn_guard) {
+                // The nearest-level coding at the start scale (when the pass above fed errors forward) and at
+                // peak / top level (when the search moved the scale): whichever has the least output error is the
+                // start, so nothing below can end above plain nearest-level coding.
+                if (feedback) keep_better_nearest(start);
+                if (start != full_scale) keep_better_nearest(full_scale);
+            }
             if (trace) trace->error.push_back(error());
-            for (unsigned sweep = 0; sweep < options_.cd_sweeps || (sweep == 0U && options_.refit); ++sweep) {
-                if (options_.refit) {
-                    refit_scale();
-                    refit_tiers();
-                    refit_scale();
-                    gradient();
-                    if (trace) trace->error.push_back(error());
+            if (options_.refit && options_.joint_tiers && options_.frozen_guard) {
+                // Both refits descend from the same start and neither path bounds the other: the joint refit takes
+                // the larger first step and can settle where the code-keeping one still descends. The row keeps the
+                // joint result unless the code-keeping stages end strictly lower, so no row ends above either.
+                start_index_ = index_;
+                start_tier_ = tier_;
+                start_g_ = g_;
+                const float start_scale_value = scale_;
+                const double start_energy = energy_;
+                RowTrace joint_trace, frozen_trace;
+                stages(true, trace ? &joint_trace : nullptr);
+                gradient();  // the energy from the codes, not the running sum of the accepted changes
+                kept_index_ = index_;
+                kept_tier_ = tier_;
+                const float joint_scale = scale_;
+                const double joint_energy = energy_;
+                index_ = start_index_;
+                tier_ = start_tier_;
+                g_ = start_g_;
+                scale_ = start_scale_value;
+                energy_ = start_energy;
+                stages(false, trace ? &frozen_trace : nullptr);
+                gradient();
+                const bool frozen_wins = energy_ < joint_energy;
+                if (!frozen_wins) {
+                    index_.swap(kept_index_);
+                    tier_.swap(kept_tier_);
+                    scale_ = joint_scale;
+                    energy_ = joint_energy;
                 }
-                if (sweep < options_.cd_sweeps) {
-                    descend();
-                    if (trace) trace->error.push_back(error());
+                if (trace) {
+                    const auto& taken = frozen_wins ? frozen_trace.error : joint_trace.error;
+                    trace->error.insert(trace->error.end(), taken.begin(), taken.end());
                 }
+            } else {
+                stages(options_.joint_tiers, trace);
             }
         }
         row_scale = scale_;
@@ -638,6 +742,23 @@ public:
     }
 
 private:
+    // (B) and (C) in turn from the current state; `joint` selects the tier refit of (B).
+    void stages(bool joint, RowTrace* trace) {
+        for (unsigned sweep = 0; sweep < options_.cd_sweeps || (sweep == 0U && options_.refit); ++sweep) {
+            if (options_.refit) {
+                refit_scale();
+                if (joint) refit_tiers();
+                else refit_tiers_frozen();
+                refit_scale();
+                gradient();
+                if (trace) trace->error.push_back(error());
+            }
+            if (sweep < options_.cd_sweeps) {
+                descend();
+                if (trace) trace->error.push_back(error());
+            }
+        }
+    }
     [[nodiscard]] double weight(std::size_t j) const noexcept {
         return factor_ ? factor_->h[j * k_ + j] : diagonal_ ? diagonal_[j] : 1.0;
     }
@@ -652,12 +773,13 @@ private:
             y[i] += a * weight(i);
         }
     }
-    // Tier of a group for the given (error-updated) values: least diagonal-weighted error, ties to the larger scale.
-    [[nodiscard]] std::uint8_t choose_tier(const double* values, std::size_t first) const noexcept {
+    // Tier of a group for the given (error-updated) values under row scale `scale`: least diagonal-weighted error of
+    // the nearest levels, ties to the larger scale. error (optional) receives that least error.
+    [[nodiscard]] std::uint8_t choose_tier(const double* values, std::size_t first, double scale, double* error = nullptr) const noexcept {
         double best = HUGE_VAL;
         std::uint8_t tier = 0;
         for (unsigned t = 0; t < kTiers; ++t) {
-            const double s = static_cast<double>(scale_) * static_cast<double>(tier_value(t));
+            const double s = scale * static_cast<double>(tier_value(t));
             double e = 0.0;
             for (std::size_t j = first; j < first + kGroup; ++j) {
                 const double d = values[j] - s * levels_.value[levels_.nearest(values[j] / s)];
@@ -668,14 +790,54 @@ private:
                 tier = static_cast<std::uint8_t>(t);
             }
         }
+        if (error) *error = best;
         return tier;
     }
-    // (A): ascending K; with a factor the rounding error of each column moves onto the columns not coded yet.
-    void code_pass() {
+    // (S): the start scale. Every candidate is judged by the diagonal-weighted error of nearest-level coding with the
+    // best tier per group; the largest scale wins a tie. A scale below peak / top level clips the largest weights to
+    // the top level and moves the grid of every group by a fraction of a tier step.
+    [[nodiscard]] float start_scale(float full_scale) const noexcept {
+        float best_scale = full_scale;
+        double best = HUGE_VAL;
+        for (unsigned i = 0; i < options_.scale_points; ++i) {
+            const auto candidate = static_cast<float>(static_cast<double>(full_scale) * kScaleSteps[i]);
+            if (!(candidate > 0.0F)) break;
+            double total = 0.0;
+            for (std::size_t first = 0; first < k_; first += kGroup) {
+                double e = 0.0;
+                (void)choose_tier(w_.data(), first, static_cast<double>(candidate), &e);
+                total += e;
+            }
+            if (total < best) {
+                best = total;
+                best_scale = candidate;
+            }
+        }
+        return best_scale;
+    }
+    // Codes the row again with nearest levels at `scale`; the state before the call comes back unless the new coding
+    // has the strictly lower output error.
+    void keep_better_nearest(float scale) {
+        kept_index_ = index_;
+        kept_tier_ = tier_;
+        kept_g_ = g_;
+        const float kept_scale = scale_;
+        const double kept_energy = energy_;
+        scale_ = scale;
+        code_pass(false);
+        gradient();
+        if (energy_ < kept_energy) return;
+        index_.swap(kept_index_);
+        tier_.swap(kept_tier_);
+        g_.swap(kept_g_);
+        scale_ = kept_scale;
+        energy_ = kept_energy;
+    }
+    // (A): ascending K; with feedback the rounding error of each column moves onto the columns not coded yet.
+    void code_pass(bool feedback) {
         work_ = w_;
-        const bool feedback = options_.feedback && factor_ != nullptr;
         for (std::size_t i = 0; i < k_; ++i) {
-            if (i % kGroup == 0U) tier_[i / kGroup] = choose_tier(work_.data(), i);
+            if (i % kGroup == 0U) tier_[i / kGroup] = choose_tier(work_.data(), i, static_cast<double>(scale_));
             const double s = sigma(i / kGroup);
             index_[i] = static_cast<std::uint8_t>(levels_.nearest(work_[i] / s));
             if (!feedback) continue;
@@ -724,9 +886,82 @@ private:
         energy_ += delta;
         scale_ = next;
     }
-    // (B) tiers: for one group with levels u, E(alpha) = const + 2 s alpha u^T H r + s^2 alpha^2 u^T H u, r the error
-    // without the group. All sixteen tiers are evaluated; the current one stays unless another is strictly lower.
+    // (B) tiers. Joint: for every candidate tier of a group the 32 codes are picked again, in ascending K, each one
+    // the level that lowers the output error most given the codes already picked (the two levels around the
+    // unconstrained optimum of that coordinate; the error is a parabola in it, so one of them is the best level).
+    // A coordinate step by delta changes the error by 2 delta r + delta^2 H_jj with r the current gradient of that
+    // coordinate, so the sum over the group is the exact change of the output error for that tier and those codes.
+    // The current tier is tried first (there the steps can only lower the error) and another tier replaces it only
+    // when strictly lower: the group never ends above where it started.
     void refit_tiers() {
+        const double s = static_cast<double>(scale_);
+        if (!(s > 0.0)) return;
+        std::array<double, kGroup * kGroup> block{};  // H over the group, row a at kGroup a
+        std::array<double, kGroup> r{}, q0{}, delta{}, best_delta{};
+        std::array<std::uint8_t, kGroup> pick{}, best_pick{};
+        for (std::size_t g = 0; g < k_ / kGroup; ++g) {
+            const std::size_t first = g * kGroup;
+            const double current = s * static_cast<double>(tier_value(tier_[g]));
+            for (unsigned a = 0; a < kGroup; ++a) q0[a] = current * levels_.value[index_[first + a]];
+            if (factor_)
+                for (unsigned a = 0; a < kGroup; ++a)
+                    for (unsigned b = 0; b < kGroup; ++b) block[a * kGroup + b] = factor_->h[(first + a) * k_ + first + b];
+            double best = 0.0;
+            bool found = false;
+            std::uint8_t best_tier = tier_[g];
+            for (unsigned n = 0; n < kTiers; ++n) {
+                const unsigned t = n == 0U ? tier_[g] : n <= tier_[g] ? n - 1U : n;
+                const double sig = s * static_cast<double>(tier_value(t));
+                for (unsigned a = 0; a < kGroup; ++a) r[a] = g_[first + a];
+                double change = 0.0;
+                for (unsigned a = 0; a < kGroup; ++a) {
+                    const std::size_t j = first + a;
+                    const double hjj = weight(j);
+                    unsigned choice = 0;
+                    double step = 0.0, step_change = HUGE_VAL;
+                    if (hjj > 0.0) {
+                        const unsigned lo = levels_.below((q0[a] - r[a] / hjj) / sig);
+                        for (unsigned candidate = lo; candidate <= lo + 1U; ++candidate) {
+                            const double d = sig * levels_.value[candidate] - q0[a];
+                            const double c = 2.0 * d * r[a] + d * d * hjj;
+                            if (c < step_change) {
+                                step_change = c;
+                                step = d;
+                                choice = candidate;
+                            }
+                        }
+                    } else {  // an input without energy: the nearest level of the weight itself
+                        choice = levels_.nearest(w_[j] / sig);
+                        step = sig * levels_.value[choice] - q0[a];
+                        step_change = 2.0 * step * r[a];
+                    }
+                    pick[a] = static_cast<std::uint8_t>(choice);
+                    delta[a] = step;
+                    change += step_change;
+                    if (factor_ && step != 0.0)
+                        for (unsigned b = a + 1U; b < kGroup; ++b) r[b] += step * block[a * kGroup + b];
+                }
+                if (change < best) {
+                    best = change;
+                    best_tier = static_cast<std::uint8_t>(t);
+                    best_pick = pick;
+                    best_delta = delta;
+                    found = true;
+                }
+            }
+            if (!found) continue;
+            for (unsigned a = 0; a < kGroup; ++a) {
+                if (best_delta[a] != 0.0) axpy_row(best_delta[a], first + a, g_);
+                index_[first + a] = best_pick[a];
+            }
+            tier_[g] = best_tier;
+            energy_ += best;
+        }
+    }
+    // (B) tiers with the codes kept: for one group with levels u, E(alpha) = const + 2 s alpha u^T H r +
+    // s^2 alpha^2 u^T H u, r the error without the group. All sixteen tiers are evaluated; the current one stays unless
+    // another is strictly lower.
+    void refit_tiers_frozen() {
         const double s = static_cast<double>(scale_);
         for (std::size_t g = 0; g < k_ / kGroup; ++g) {
             const std::size_t first = g * kGroup;
@@ -787,8 +1022,8 @@ private:
     const double* diagonal_;
     const std::vector<std::uint32_t>& order_;
     Options options_;
-    std::vector<double> w_, work_, level_, error_, g_, a_, ha_;
-    std::vector<std::uint8_t> index_, tier_;
+    std::vector<double> w_, work_, level_, error_, g_, a_, ha_, kept_g_, start_g_;
+    std::vector<std::uint8_t> index_, tier_, kept_index_, kept_tier_, start_index_, start_tier_;
     float scale_ = 0.0F;
     double energy_ = 0.0;
 };
@@ -836,17 +1071,41 @@ inline double output_error(const float* w, const float* q, std::size_t k, const 
 }
 
 // Level table for a tensor. Start: the Lloyd-Max grid of the generalised Gaussian whose kurtosis is that of the
-// weights divided by the RMS of their 32-group. Then `iterations` rounds of: code sampled rows under the plain squared
-// error, replace every magnitude by its least-squares value, renormalise to 127. The table with the least error wins.
+// weights divided by the RMS of their 32-group. Then `iterations` rounds of: code sampled rows, replace every magnitude
+// by its least-squares value, renormalise to 127. The table with the least error wins.
+// Sample: every row when there are at most sample_rows, otherwise sample_rows rows spread evenly over the rows ordered
+// by their norm (ties in row order), so small and large rows are represented as they occur and a fixed stride cannot
+// land on a periodic structure of the matrix. diagonal (optional, k input energies, diag(H') of the rotated moments):
+// the rows are coded and the levels fitted under that weighting, i.e. under the diagonal of the output error the
+// coder minimises; null = the plain squared error. The result does not depend on threads.
 template <unsigned Bits>
 inline Header<Bits> fit_table(const float* w_rot, std::size_t n, std::size_t k, unsigned iterations = 6U,
-                              std::size_t sample_rows = 128U) {
+                              std::size_t sample_rows = kTableSampleRows, const double* diagonal = nullptr, unsigned threads = 1U) {
     using S = Storage<Bits>;
     if (!w_rot || n == 0U || !admits(k)) throw std::invalid_argument("rot-lut calib: table fit needs n x k rows, K % 256 == 0");
-    const std::size_t stride = std::max<std::size_t>(1U, n / std::max<std::size_t>(1U, sample_rows));
+    if (sample_rows == 0U) throw std::invalid_argument("rot-lut calib: table fit needs at least one sample row");
+    std::vector<std::size_t> chosen;
+    if (n <= sample_rows) {
+        chosen.resize(n);
+        std::iota(chosen.begin(), chosen.end(), std::size_t{0});
+    } else {
+        std::vector<double> norm(n, 0.0);
+        parallel_for(n, threads, [&](std::size_t r) {
+            double sum = 0.0;
+            for (std::size_t j = 0; j < k; ++j) sum += static_cast<double>(w_rot[r * k + j]) * static_cast<double>(w_rot[r * k + j]);
+            norm[r] = sum;
+        });
+        std::vector<std::size_t> order(n);
+        std::iota(order.begin(), order.end(), std::size_t{0});
+        std::stable_sort(order.begin(), order.end(), [&norm](std::size_t x, std::size_t y) { return norm[x] < norm[y]; });
+        // The middle of each of sample_rows equal strata of the order; then back to row order.
+        for (std::size_t i = 0; i < sample_rows; ++i) chosen.push_back(order[(2U * i + 1U) * n / (2U * sample_rows)]);
+        std::sort(chosen.begin(), chosen.end());
+    }
     std::vector<float> rows;
-    for (std::size_t r = 0; r < n; r += stride) rows.insert(rows.end(), w_rot + r * k, w_rot + (r + 1U) * k);
-    const std::size_t count = rows.size() / k;
+    rows.reserve(chosen.size() * k);
+    for (const std::size_t r : chosen) rows.insert(rows.end(), w_rot + r * k, w_rot + (r + 1U) * k);
+    const std::size_t count = chosen.size();
     double m2 = 0.0, m4 = 0.0, used = 0.0;
     for (std::size_t first = 0; first < rows.size(); first += kGroup) {
         double energy = 0.0;
@@ -868,20 +1127,38 @@ inline Header<Bits> fit_table(const float* w_rot, std::size_t n, std::size_t k, 
     Options options;
     options.feedback = false;
     options.cd_sweeps = 1U;
+    options.frozen_guard = false;  // the levels are fitted on the joint coding alone, as before the guard
     for (unsigned it = 0; it <= iterations; ++it) {
-        const auto image = quantise<Bits>(rows.data(), count, k, header, nullptr, nullptr, options);
-        std::array<double, S::levels> num{}, den{};
-        double error = 0.0;
-        for (std::size_t r = 0; r < count; ++r)
+        const auto image = quantise<Bits>(rows.data(), count, k, header, nullptr, diagonal, options, threads);
+        // Per-row sums, then the rows in order: the same additions for any thread count.
+        std::vector<std::array<double, S::levels>> row_num(count), row_den(count);
+        std::vector<double> row_error(count, 0.0);
+        parallel_for(count, threads, [&](std::size_t r) {
+            std::array<double, S::levels> num{}, den{};
+            double error = 0.0;
             for (std::size_t j = 0; j < k; ++j) {
                 const unsigned code = image.code(r, j);
                 const double s = static_cast<double>(image.row_scale[r]) * static_cast<double>(tier_value(image.tier(r, j)));
                 const double w = static_cast<double>(rows[r * k + j]);
                 const double d = s * static_cast<double>(header.level(code)) - w;
-                error += d * d;
-                num[code & S::index_mask] += std::fabs(w) * s;
-                den[code & S::index_mask] += s * s;
+                const double weight = diagonal ? diagonal[j] : 1.0;
+                error += weight * d * d;
+                num[code & S::index_mask] += weight * std::fabs(w) * s;
+                den[code & S::index_mask] += weight * s * s;
             }
+            row_num[r] = num;
+            row_den[r] = den;
+            row_error[r] = error;
+        });
+        std::array<double, S::levels> num{}, den{};
+        double error = 0.0;
+        for (std::size_t r = 0; r < count; ++r) {
+            error += row_error[r];
+            for (unsigned i = 0; i < S::levels; ++i) {
+                num[i] += row_num[r][i];
+                den[i] += row_den[r][i];
+            }
+        }
         if (error < best_error) {
             best_error = error;
             best = header;
@@ -904,16 +1181,21 @@ inline double iso_var_factor(const float* w, const float* q, std::size_t k, cons
     if (!(ew > 0.0) || !(eq > 0.0)) return 1.0;
     return std::pow(ew / eq, 0.5 * alpha);
 }
-// Applies iso_var_factor to every row scale of an image of w_rot. Returns the mean factor.
+// Applies iso_var_factor, limited to [low, high], to every row scale of an image of w_rot. Returns the mean applied
+// factor. The limits bound what one row can do to its logit: the two energies of a rarely used row are estimated from
+// few calibration rows, and an unbounded factor there moves the output distribution more than the coding error it
+// was meant to correct. The coder's own scale refit already minimises the output error, so the correction is small on
+// a well-estimated row (the mean factor says how often the limits bind when it sits at one of them).
 template <unsigned Bits>
 inline double iso_var_head(Image<Bits>& image, const float* w_rot, const double* h, double alpha = kIsoVarAlpha,
-                           unsigned threads = 1U) {
+                           unsigned threads = 1U, double low = kIsoVarMin, double high = kIsoVarMax) {
+    if (!(low > 0.0) || !(low <= 1.0) || !(high >= 1.0)) throw std::invalid_argument("rot-lut calib: iso-var limits must hold 1");
     const std::size_t n = image.rows, k = image.columns;
     std::vector<double> factors(n, 1.0);
     parallel_for(n, threads, [&](std::size_t row) {
         std::vector<float> q(k);
         image.dequantise_row(row, q.data());
-        factors[row] = iso_var_factor(w_rot + row * k, q.data(), k, h, alpha);
+        factors[row] = std::min(high, std::max(low, iso_var_factor(w_rot + row * k, q.data(), k, h, alpha)));
         image.row_scale[row] = static_cast<float>(static_cast<double>(image.row_scale[row]) * factors[row]);
     });
     return std::accumulate(factors.begin(), factors.end(), 0.0) / static_cast<double>(n);

@@ -18,7 +18,8 @@ namespace {
 namespace fmt = weight::rot_lut;
 namespace kr = core::rot_lut_g32;
 
-static_assert(kMaxRowsValu == kr::kMaxRowsValu && kMaxRowsInteger == kr::kMaxRowsInteger);
+static_assert(kMaxRowsValu == kr::kMaxRowsValu && kMaxRowsInteger == kr::kMaxRowsInteger &&
+              kLaneScheduleRows == kr::kLaneScheduleRows);
 // The A8 pack is exchanged as plain 32-bit words: two per K8 word, even bytes then odd bytes.
 static_assert(sizeof(core::iu4r_a8::ActivationWords) == 2U * sizeof(std::uint32_t) &&
               alignof(core::iu4r_a8::ActivationWords) == alignof(std::uint32_t));
@@ -73,14 +74,13 @@ std::vector<std::uint16_t> describe(const weight::rot_lut::PackMatrix& matrix, M
 
 DeviceMatrix::DeviceMatrix(DeviceMatrix&& other) noexcept
     : view_(std::exchange(other.view_, {})), payload_(std::exchange(other.payload_, nullptr)),
-      lut_(std::exchange(other.lut_, nullptr)), bytes_(std::exchange(other.bytes_, 0U)) {}
+      bytes_(std::exchange(other.bytes_, 0U)) {}
 
 DeviceMatrix& DeviceMatrix::operator=(DeviceMatrix&& other) noexcept {
     if (this != &other) {
         release();
         view_ = std::exchange(other.view_, {});
         payload_ = std::exchange(other.payload_, nullptr);
-        lut_ = std::exchange(other.lut_, nullptr);
         bytes_ = std::exchange(other.bytes_, 0U);
     }
     return *this;
@@ -90,8 +90,7 @@ DeviceMatrix::~DeviceMatrix() { release(); }
 
 void DeviceMatrix::release() noexcept {
     if (payload_) (void)hipFree(payload_);
-    if (lut_) (void)hipFree(lut_);
-    payload_ = lut_ = nullptr;
+    payload_ = nullptr;
     view_ = {};
     bytes_ = 0U;
 }
@@ -108,15 +107,18 @@ DeviceMatrix DeviceMatrix::upload(const weight::rot_lut::PackMatrix& matrix) {
     out.view_.columns = matrix.columns;
     const std::vector<std::uint16_t> lut = matrix.bits == 4U ? describe<4>(matrix, out.view_) : describe<6>(matrix, out.view_);
     const std::size_t payload_bytes = matrix.row_scales.size() + matrix.tiles.size(), lut_bytes = lut.size() * sizeof(std::uint16_t);
-    hip_check(hipMalloc(&out.payload_, payload_bytes), "rot-lut matrix allocation");
-    hip_check(hipMalloc(&out.lut_, lut_bytes), "rot-lut FP16 table allocation");
+    // One allocation: the payload as stored, then the FP16 table on its own 64-byte boundary (the table is read by
+    // every prefill workgroup; it shares the matrix's mapping and lifetime, not a second allocation).
+    const std::size_t lut_offset = (payload_bytes + 63U) / 64U * 64U;
+    hip_check(hipMalloc(&out.payload_, lut_offset + lut_bytes), "rot-lut matrix allocation");
+    auto* base = static_cast<std::uint8_t*>(out.payload_);
     // The payload is stored as the device reads it: one copy, no host transformation.
-    hip_check(hipMemcpy(out.payload_, matrix.row_scales.data(), payload_bytes, hipMemcpyHostToDevice), "rot-lut matrix upload");
-    hip_check(hipMemcpy(out.lut_, lut.data(), lut_bytes, hipMemcpyHostToDevice), "rot-lut FP16 table upload");
+    hip_check(hipMemcpy(base, matrix.row_scales.data(), payload_bytes, hipMemcpyHostToDevice), "rot-lut matrix upload");
+    hip_check(hipMemcpy(base + lut_offset, lut.data(), lut_bytes, hipMemcpyHostToDevice), "rot-lut FP16 table upload");
     out.view_.row_scale = static_cast<const float*>(out.payload_);
-    out.view_.tiles = static_cast<const std::uint8_t*>(out.payload_) + matrix.row_scales.size();
-    out.view_.fp16_lut = static_cast<const std::uint16_t*>(out.lut_);
-    out.bytes_ = payload_bytes + lut_bytes;
+    out.view_.tiles = base + matrix.row_scales.size();
+    out.view_.fp16_lut = reinterpret_cast<const std::uint16_t*>(base + lut_offset);
+    out.bytes_ = lut_offset + lut_bytes;
     return out;
 }
 
@@ -145,9 +147,9 @@ hipError_t tile_iu8(const MatrixView& m, const std::uint32_t* codes, const float
 }
 
 hipError_t integer(const MatrixView& m, const std::uint32_t* codes, const float* scales, unsigned inputs, float* out,
-                   hipStream_t stream) {
-    return inputs <= kMaxRowsValu ? rows_valu(m, codes, scales, inputs, out, stream)
-                                  : tile_iu8(m, codes, scales, inputs, out, stream);
+                   hipStream_t stream, unsigned lane_rows) {
+    const unsigned limit = !kr::tensor_schedules_available() || lane_rows > kMaxRowsValu ? kMaxRowsValu : lane_rows;
+    return inputs <= limit ? rows_valu(m, codes, scales, inputs, out, stream) : tile_iu8(m, codes, scales, inputs, out, stream);
 }
 
 hipError_t tile_f16(const MatrixView& m, const std::uint16_t* input, unsigned inputs, float* out, hipStream_t stream,

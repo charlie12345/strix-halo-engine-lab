@@ -9,9 +9,11 @@
 #include "hy4/hy4_rot_lut.hpp"
 #include "inkling2/inkling2_mini_multipliers.hpp"
 #include "strix/ernie/rot_lut.hpp"
+#include "strix/weight/rot_lut_auto_plan.hpp"
 #include "strix/weight/rot_lut_family.hpp"
 #include "strix/weight/rot_lut_pack_build.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -464,6 +466,221 @@ void test_families(const std::string& dir) {
     }
 }
 
+// ---- sibling discovery and the one-command plan -----------------------------------------------------------------------
+// A two-dimensional BF16 safetensors file of `tensors` (name, source) at `path`.
+void write_safetensors(const std::string& path, const std::vector<std::pair<std::string, const SourceMatrix*>>& tensors) {
+    std::string header = "{";
+    std::size_t offset = 0;
+    for (const auto& [name, matrix] : tensors) {
+        if (header.size() > 1U) header += ",";
+        header += "\"" + name + "\":{\"dtype\":\"BF16\",\"shape\":[" + std::to_string(matrix->rows) + "," +
+                  std::to_string(matrix->columns) + "],\"data_offsets\":[" + std::to_string(offset) + "," +
+                  std::to_string(offset + matrix->bf16.size()) + "]}";
+        offset += matrix->bf16.size();
+    }
+    header += "}";
+    while (header.size() % 8U != 0U) header += ' ';
+    std::FILE* file = std::fopen(path.c_str(), "wb");
+    check(file != nullptr, "open the safetensors fixture");
+    if (!file) return;
+    std::uint64_t length = header.size();
+    unsigned char prefix[8];
+    for (unsigned i = 0; i < 8U; ++i) prefix[i] = static_cast<unsigned char>((length >> (8U * i)) & 0xffU);
+    bool ok = std::fwrite(prefix, 1, 8, file) == 8U && std::fwrite(header.data(), 1, header.size(), file) == header.size();
+    for (const auto& [name, matrix] : tensors)
+        ok = ok && std::fwrite(matrix->bf16.data(), 1, matrix->bf16.size(), file) == matrix->bf16.size();
+    ok = std::fclose(file) == 0 && ok;
+    check(ok, "write the safetensors fixture");
+}
+
+void touch(const std::filesystem::path& path, std::string_view bytes = "not a pack") {
+    std::FILE* file = std::fopen(path.string().c_str(), "wb");
+    if (!file) return;
+    static_cast<void>(std::fwrite(bytes.data(), 1, bytes.size(), file));
+    static_cast<void>(std::fclose(file));
+}
+
+void test_switch_words() {
+    for (const char* off : {"0", "off", "OFF", "false", "no", "None"}) check(fam::pack_switch_off(off), "off spellings");
+    check(!fam::pack_switch_off("") && !fam::pack_switch_off("auto") && !fam::pack_switch_off("/m/off.pack") &&
+              !fam::pack_switch_off("offf"),
+        "a path or auto is not an off spelling");
+    check(fam::pack_switch_auto("auto") && !fam::pack_switch_auto("") && !fam::pack_switch_auto("off"), "auto spelling");
+    // The process environment of this test leaves the switch unset: a family that asks for discovery reads auto.
+    check(fam::pack_request_from_environment() == fam::kAutoPack, "unset switch: discovery request is auto");
+}
+
+void test_sibling_candidates(const std::filesystem::path& root) {
+    namespace fs = std::filesystem;
+    const auto dir = root / "candidates";
+    fs::create_directories(dir / "ckpt");
+    touch(dir / "model.safetensors");
+    touch(dir / "model.rotlut46.pack");
+    touch(dir / "model.rotlut-pack");
+    touch(dir / "model.safetensors.rotlut-pack");
+    touch(dir / "a-neighbour.rotlut-pack");
+    touch(dir / "unrelated.pack");
+    fs::create_directories(dir / "dir.rotlut-pack");  // not a regular file
+    const auto found = fam::sibling_pack_candidates((dir / "model.safetensors").string());
+    const std::vector<std::string> expected{(dir / "model.rotlut-pack").string(), (dir / "model.rotlut46.pack").string(),
+        (dir / "model.safetensors.rotlut-pack").string(), (dir / "a-neighbour.rotlut-pack").string()};
+    check(found == expected, "candidates of a checkpoint file: stem, stem 4+6, file name, then neighbours by name");
+    // A checkpoint directory (and its index JSON) looks beside the directory and inside it.
+    touch(dir / "ckpt.rotlut-pack");
+    touch(dir / "ckpt" / "ckpt.rotlut-pack");
+    touch(dir / "ckpt" / "model.safetensors.index.json", "{}");
+    const auto by_dir = fam::sibling_pack_candidates((dir / "ckpt").string());
+    check(!by_dir.empty() && by_dir.front() == (dir / "ckpt.rotlut-pack").string() &&
+              std::ranges::find(by_dir, (dir / "ckpt" / "ckpt.rotlut-pack").string()) != by_dir.end(),
+        "candidates of a checkpoint directory");
+    check(fam::sibling_pack_candidates((dir / "ckpt" / "model.safetensors.index.json").string()) == by_dir,
+        "an index JSON stands for its directory");
+    check(fam::sibling_pack_candidates("").empty() && fam::sibling_pack_candidates((root / "absent" / "m.gguf").string()).empty(),
+        "no checkpoint path, or an absent directory: no candidate");
+}
+
+void test_discovery(const std::filesystem::path& root) {
+    namespace fs = std::filesystem;
+    namespace ap = strix::weight::rot_lut::auto_plan;
+    const auto dir = root / "discovery";
+    fs::create_directories(dir);
+    const auto head = make_source(16U, 256U, 41U), dense = make_source(16U, 256U, 42U), expert = make_source(8U, 256U, 43U);
+    const auto checkpoint_path = (dir / "tiny.safetensors").string();
+    write_safetensors(checkpoint_path, {{"lm_head.weight", &head}, {"model.layers.0.mlp.experts.0.up_proj.weight", &expert},
+                                           {"model.layers.0.self_attn.q_proj.weight", &dense}});
+    wei::PackCheckpoint opened;
+    check(static_cast<bool>(wei::PackCheckpoint::open(checkpoint_path, opened)), "open the safetensors fixture");
+    Checkpoint checkpoint;
+    check(static_cast<bool>(opened.digest(checkpoint.digest)), "hash the safetensors fixture");
+
+    // The one-command plan of the fixture (generic naming map), 4+6 and 6.
+    const auto plan46 = ap::make(opened, [](std::string_view t) { return ap::generic_stage(t); });
+    check(plan46.lines.size() == 3U && plan46.lines[0].tensor == "lm_head.weight" && plan46.lines[0].bits == 6U &&
+              plan46.lines[1].tensor == "model.layers.0.self_attn.q_proj.weight" && plan46.lines[1].bits == 6U &&
+              plan46.lines[2].role == "expert" && plan46.lines[2].bits == 4U && plan46.skipped.empty() &&
+              plan46.weights == 16U * 256U * 2U + 8U * 256U && plan46.payload_bytes != 0U,
+        "auto plan 4+6: head and dense 6-bit, routed 4-bit, head first");
+    ap::Options all6;
+    all6.mix = ap::Mix::lut6;
+    const auto plan6 = ap::make(opened, [](std::string_view t) { return ap::generic_stage(t); }, all6);
+    check(plan6.lines.size() == 3U && std::ranges::all_of(plan6.lines, [](const ap::Line& l) { return l.bits == 6U; }) &&
+              plan6.payload_bytes > plan46.payload_bytes,
+        "auto plan 6: every matrix 6-bit");
+    check(ap::text(plan46).find("lm_head.weight 6 head\n") != std::string::npos, "auto plan text is the --plan form");
+    check(ap::parse_mix("4+6") == ap::Mix::lut4_6 && ap::parse_mix("6") == ap::Mix::lut6 && ap::parse_mix("4") == ap::Mix::lut4 &&
+              !ap::parse_mix("5") && ap::mix_name(ap::Mix::lut4_6) == "4+6",
+        "mix words");
+    check(ap::generic_stage("blk.3.ffn_up_exps.weight") == fam::Stage::moe && ap::generic_stage("output.weight") == fam::Stage::head &&
+              ap::generic_stage("blk.3.attn_q.weight") == fam::Stage::dense && !ap::generic_stage("blk.3.attn_norm.weight") &&
+              !ap::generic_stage("token_embd.weight") && !ap::generic_stage("blk.3.ffn_gate_inp.weight") &&
+              !ap::generic_stage("model.layers.0.mlp.gate.bias"),
+        "generic naming map");
+    check(ap::dflash_layer("layers.3.mlp.down_proj.weight") == 3U && !ap::dflash_layer("layers.x.mlp.down_proj.weight") &&
+              !ap::dflash_layer("layers.3.mlp.router.weight") && ap::dflash_stage("fc.weight") == fam::Stage::dense &&
+              !ap::dflash_stage("candidate_selector.weight"),
+        "drafter naming map");
+    check(ap::default_output(checkpoint_path) == (dir / "tiny.rotlut-pack").string(), "default output is the sibling name");
+
+    // Packs beside the checkpoint: a 6-bit one (FAST) and a 4+6 one (TURBO only).
+    const auto lut6 = (dir / "tiny.rotlut-pack").string(), mixed = (dir / "tiny.rotlut46.pack").string();
+    check(write_pack(lut6, checkpoint, {{"lm_head.weight", "head", &head, 6U},
+              {"model.layers.0.self_attn.q_proj.weight", "dense", &dense, 6U}}),
+        "write the sibling 6-bit pack");
+    const auto classify = [](std::string_view t) { return ap::generic_stage(t); };
+    const unsigned forms = fam::stage_bit(fam::Stage::head) | fam::stage_bit(fam::Stage::dense) | fam::stage_bit(fam::Stage::moe);
+
+    std::size_t hashed = 0;
+    const fam::CheckpointDigest counted = [&](wei::Digest256& out) {
+        ++hashed;
+        out = checkpoint.digest;
+        return wei::Status{wei::Error::ok, {}};
+    };
+    {
+        std::ostringstream log;
+        for (const auto tier : {Name::standard, Name::quality}) {
+            const auto none = fam::discover_sibling_pack(checkpoint_path, tier, log, counted, "test");
+            check(!none.found() && none.candidates == 0U, "EXACT / quality: discovery never looks");
+        }
+        check(hashed == 0U && log.str().empty(), "EXACT: nothing hashed, nothing logged");
+        const auto fast = fam::discover_sibling_pack(checkpoint_path, Name::fast, log, counted, "test");
+        check(fast.found() && fast.pack == lut6 && fast.summary.identity == "rot-lut6-g32-v1" && hashed == 1U &&
+                  contains(log.str(), "strix-rot-lut-pack-discovery/v1 family=test pack=") &&
+                  contains(log.str(), "result=found") && contains(log.str(), "off_switch=STRIX_ROT_LUT_PACK=off"),
+            "FAST: the verified 6-bit sibling is found, the checkpoint hashed once");
+    }
+    // A stale sibling (coded from another checkpoint) is skipped, never thrown.
+    {
+        Checkpoint other;
+        other.digest = checkpoint_identity("another checkpoint");
+        const auto stale = (dir / "a-stale.rotlut-pack").string();
+        check(write_pack(stale, other, {{"lm_head.weight", "head", &head, 6U}}), "write a stale neighbour pack");
+        touch(dir / "b-junk.rotlut-pack");
+        std::ostringstream log;
+        hashed = 0;
+        const auto fast = fam::discover_sibling_pack(checkpoint_path, Name::fast, log, counted, "test");
+        check(fast.found() && fast.pack == lut6 && hashed == 1U, "a stale and a junk neighbour do not hide the verified pack");
+        check(contains(log.str(), "b-junk.rotlut-pack result=skipped"), "a junk neighbour is skipped by name");
+        static_cast<void>(fs::remove(lut6));
+        std::ostringstream alone;
+        const auto stale_only = fam::discover_sibling_pack(checkpoint_path, Name::turbo, alone, counted, "test");
+        check(!stale_only.found() && contains(alone.str(), "a-stale.rotlut-pack result=skipped") &&
+                  contains(alone.str(), "another checkpoint"),
+            "a stale pack alone is skipped with its reason");
+        static_cast<void>(fs::remove(stale));
+        static_cast<void>(fs::remove(dir / "b-junk.rotlut-pack"));
+    }
+    // A 4+6 sibling: TURBO binds it, FAST declines it with a recorded decline.
+    check(write_pack(mixed, checkpoint, {{"lm_head.weight", "head", &head, 6U},
+              {"model.layers.0.mlp.experts.0.up_proj.weight", "moe", &expert, 4U}}),
+        "write the sibling 4+6 pack");
+    {
+        std::ostringstream log;
+        const auto before = declines();
+        hashed = 0;
+        const auto fast = fam::discover_sibling_pack(checkpoint_path, Name::fast, log, counted, "test");
+        check(!fast.found() && hashed == 0U && declines() == before + 1U && contains(log.str(), "turbo only"),
+            "FAST: a 4-bit sibling is declined by record, the checkpoint is not hashed");
+        const auto turbo = fam::discover_sibling_pack(checkpoint_path, Name::turbo, log, counted, "test");
+        check(turbo.found() && turbo.pack == mixed && turbo.summary.identity == "rot-lut4+6-g32-v1",
+            "TURBO: the 4+6 sibling is found");
+    }
+    // The engine entry (checkpoint path): auto binds the sibling end to end; off spellings, EXACT and baseline do not.
+    {
+        std::ostringstream log;
+        const auto bound = fam::bind_pack(request_of("test", "auto", Name::turbo, forms, classify), checkpoint_path, log);
+        check(bound.enabled() && bound.summary.identity == "rot-lut4+6-g32-v1" && bound.consumes(fam::Stage::head) &&
+                  bound.consumes(fam::Stage::moe) && bound.matrices.size() == 2U,
+            "auto under TURBO binds the verified sibling through the family request");
+        for (const char* off : {"off", "0"})
+            check(!fam::bind_pack(request_of("test", off, Name::turbo, forms, classify), checkpoint_path, log).enabled(),
+                "an off spelling binds nothing");
+        check(!fam::bind_pack(request_of("test", "", Name::turbo, forms, classify), checkpoint_path, log).enabled(),
+            "an empty request binds nothing");
+        const auto log_before = log.str();
+        check(!fam::bind_pack(request_of("test", "auto", Name::standard, forms, classify), checkpoint_path, log).enabled() &&
+                  log.str() == log_before,
+            "auto under EXACT binds nothing and logs nothing");
+        auto baseline = request_of("test", "auto", Name::turbo, forms, classify);
+        baseline.baseline = true;
+        check(!fam::bind_pack(baseline, checkpoint_path, log).enabled() && log.str() == log_before,
+            "auto in a baseline run binds nothing");
+        check(contains(refusal_of([&] {
+                  static_cast<void>(fam::bind_pack(request_of("test", "auto", Name::turbo, forms, classify), checkpoint.digest,
+                      checkpoint.resolver(), log));
+              }), "needs the checkpoint path"),
+            "auto without a checkpoint path is refused by name");
+        // A sibling the family's naming map does not admit is declined, and the incumbent runs.
+        const auto before = declines();
+        const auto unmapped = fam::bind_pack(request_of("test", "auto", Name::turbo, forms, {}), checkpoint_path, log);
+        check(!unmapped.enabled() && declines() == before + 1U && contains(log.str(), "does not bind"),
+            "a sibling that does not bind is a recorded decline, not a refusal");
+        // A checkpoint with no pack beside it is never opened.
+        check(!fam::bind_pack(request_of("test", "auto", Name::turbo, forms, classify), (root / "absent" / "x.gguf").string(), log)
+                   .enabled(),
+            "auto with nothing beside the checkpoint binds nothing");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -475,6 +692,9 @@ int main() {
         test_family_maps();
         test_contract(dir.string());
         test_families(dir.string());
+        test_switch_words();
+        test_sibling_candidates(dir);
+        test_discovery(dir);
     } catch (const std::exception& error) {
         ++g_failures;
         std::fprintf(stderr, "FAIL: exception: %s\n", error.what());

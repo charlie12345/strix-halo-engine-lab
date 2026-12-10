@@ -4,8 +4,22 @@
 // banks. Host side, any model and backend; the device half is strix/hip_rot_lut_family.hpp.
 //
 //   STRIX_ROT_LUT_PACK   path of a checked pack (strix-lowbit-pack/v3) built by strix-rot-lut-pack-build from the
-//                        checkpoint the engine loads. Unset (default): nothing is opened and the engine is the
-//                        incumbent path, byte for byte.
+//                        checkpoint the engine loads. `0` / `off`: no pack, and no look beside the checkpoint.
+//                        `auto`: the verified pack that sits beside the checkpoint under FAST / TURBO (below), for
+//                        every family that binds through bind_pack(request, checkpoint_path, log). Unset: a family
+//                        that reads pack_request_from_environment() discovers as for `auto`; a family that reads
+//                        pack_from_environment() opens nothing and is the incumbent path, byte for byte.
+//
+// Sibling discovery (discover_sibling_pack). Placing a pack beside the checkpoint is the opt-in, as a drafter bundle
+// beside a model is: no switch is needed. Candidates, in order: <stem>.rotlut-pack, <stem>.rotlut46.pack,
+// <file name>.rotlut-pack, then every other *.rotlut-pack / *.rotlut46.pack of the checkpoint's directory by name.
+// A candidate binds only when it opens as a rot-lut pack, the tier admits its first gate (6-bit only: FAST or TURBO;
+// any 4-bit entry: TURBO) and its checkpoint digest equals the SHA-256 of the checkpoint (hashed once, and only when
+// a candidate survived the index checks). EXACT, the default profile, quality and a baseline run never look. A
+// discovered pack is never a refusal: one that does not verify or bind is skipped with one discovery line (and a
+// strix-decline/v1 record when the tier or the family's naming map kept it out) and the incumbent weights run.
+// Discovery is admission, not qualification: the pack's gate verdict and timing receipt are still the builder's to
+// produce (AGENTS.md "Performance tiers").
 //
 // What a family supplies (and nothing else): its tensor naming map, as a classifier from a checkpoint tensor name to
 // the stage class that tensor feeds (head / dense / moe), and the set of stage classes its forward can evaluate from a
@@ -33,8 +47,10 @@
 #include "strix/weight/pack_source.hpp"
 #include "strix/weight/rot_lut_pack.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -47,6 +63,26 @@
 namespace strix::weight::rot_lut::family {
 
 inline constexpr const char* kPackEnv = "STRIX_ROT_LUT_PACK";
+// Request::pack value that asks for sibling discovery (also the meaning of STRIX_ROT_LUT_PACK=auto).
+inline constexpr std::string_view kAutoPack = "auto";
+inline constexpr std::string_view kPackSuffix = ".rotlut-pack", kPack46Suffix = ".rotlut46.pack";
+inline constexpr std::string_view kDiscoveryReceipt = "strix-rot-lut-pack-discovery/v1";
+// Directory entries looked at by one discovery (a model directory is not a pack store).
+inline constexpr std::size_t kSiblingScanLimit = 4096U, kSiblingCandidateLimit = 32U;
+
+// True for the explicit off spellings of the switch: 0, off, false, no, none (any case).
+[[nodiscard]] constexpr bool pack_switch_off(std::string_view value) noexcept {
+    const auto same = [value](std::string_view word) {
+        if (value.size() != word.size()) return false;
+        for (std::size_t i = 0; i < word.size(); ++i) {
+            const char c = value[i];
+            if ((c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c) != word[i]) return false;
+        }
+        return true;
+    };
+    return same("0") || same("off") || same("false") || same("no") || same("none");
+}
+[[nodiscard]] constexpr bool pack_switch_auto(std::string_view value) noexcept { return value == kAutoPack; }
 
 // Stage class of a matrix: which evaluation of the forward it feeds.
 enum class Stage : std::uint8_t { head, dense, moe };
@@ -173,7 +209,9 @@ struct Binding {
 [[nodiscard]] inline Binding bind_pack(const Request& request, const Digest256& checkpoint, const SourceResolver& source,
     std::ostream& log) {
     Binding out;
-    if (request.pack.empty()) return out;
+    if (request.pack.empty() || pack_switch_off(request.pack)) return out;
+    if (pack_switch_auto(request.pack))
+        throw std::invalid_argument(std::string(kPackEnv) + "=auto needs the checkpoint path (sibling discovery)");
     const std::string name(request.family);
     if (request.baseline) throw std::invalid_argument(tier_refusal("turbo", request.pack, request.tier, true));
     if (!request.classify) throw std::invalid_argument(name + ": no rot-lut tensor naming map");
@@ -220,30 +258,200 @@ struct Binding {
     return out;
 }
 
-// The binding for an engine that loads `checkpoint_path` (a safetensors or GGUF file, a checkpoint directory or its
-// index: weight::PackCheckpoint). Off without reading anything when the request names no pack. The checkpoint digest
-// is a full read of the checkpoint, paid only by a run that sets the switch.
-[[nodiscard]] inline Binding bind_pack(const Request& request, const std::string& checkpoint_path, std::ostream& log) {
-    if (request.pack.empty()) return {};
-    if (request.baseline) throw std::invalid_argument(tier_refusal("turbo", request.pack, request.tier, true));
-    PackCheckpoint checkpoint;
-    if (const auto status = PackCheckpoint::open(checkpoint_path, checkpoint); !status)
-        throw std::invalid_argument(std::string(kPackEnv) + ": index " + checkpoint_path + ": " + status.detail);
-    Digest256 digest{};
-    if (const auto status = checkpoint.digest(digest); !status)
-        throw std::invalid_argument(std::string(kPackEnv) + ": checkpoint digest: " + status.detail);
-    return bind_pack(request, digest, [&checkpoint](std::string_view tensor, PackMatrixSource& out) {
-        return resolve_pack_matrix(checkpoint, tensor, out);
-    }, log);
+// ---- sibling discovery ----------------------------------------------------------------------------------------------
+// The pack file names discovery looks for beside `checkpoint_path` (a checkpoint file, a checkpoint directory or its
+// index JSON), existing regular files only, in binding order; names only, nothing is opened. Never throws.
+[[nodiscard]] inline std::vector<std::string> sibling_pack_candidates(const std::string& checkpoint_path) {
+    namespace fs = std::filesystem;
+    std::vector<std::string> out;
+    if (checkpoint_path.empty()) return out;
+    std::error_code ec;
+    fs::path input(checkpoint_path);
+    // An index JSON stands for its directory, as PackCheckpoint::open reads it.
+    if (input.extension() == ".json" && input.has_filename()) input = input.has_parent_path() ? input.parent_path() : fs::path(".");
+    const bool directory = fs::is_directory(input, ec);
+    if (directory && !input.has_filename()) input = input.parent_path();  // "ckpt/" names the directory "ckpt"
+    const fs::path scan = directory ? input : (input.has_parent_path() ? input.parent_path() : fs::path("."));
+    const fs::path beside = directory ? (input.has_parent_path() ? input.parent_path() : fs::path(".")) : scan;
+    const auto add = [&](const fs::path& candidate) {
+        std::error_code status;
+        if (out.size() >= kSiblingCandidateLimit || !fs::is_regular_file(candidate, status)) return;
+        auto text = candidate.string();
+        if (std::ranges::find(out, text) == out.end()) out.push_back(std::move(text));
+    };
+    const std::string file = input.filename().string(), stem = input.stem().string();
+    if (!stem.empty() && stem != "." && stem != "..") {
+        add(beside / (stem + std::string(kPackSuffix)));
+        add(beside / (stem + std::string(kPack46Suffix)));
+        if (file != stem) add(beside / (file + std::string(kPackSuffix)));
+        if (directory) {  // a pack kept inside the checkpoint directory under the directory's name
+            add(input / (file + std::string(kPackSuffix)));
+            add(input / (file + std::string(kPack46Suffix)));
+        }
+    }
+    // Directory-adjacent packs under any other name: the checkpoint digest decides, the name only orders them.
+    std::vector<std::string> others;
+    std::size_t seen = 0;
+    for (fs::directory_iterator it(scan, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end;
+         it.increment(ec)) {
+        if (++seen > kSiblingScanLimit) break;
+        const auto name = it->path().filename().string();
+        if (name.ends_with(kPackSuffix) || name.ends_with(kPack46Suffix)) others.push_back(it->path().string());
+    }
+    std::ranges::sort(others);
+    for (const auto& other : others) add(other);
+    return out;
 }
 
-// The switch (read once per process, recorded for --print-effective-config). Empty: off.
+// SHA-256 of the checkpoint a discovery verifies against; called at most once, and only for a surviving candidate.
+using CheckpointDigest = std::function<Status(Digest256& out)>;
+
+struct Discovery {
+    std::string pack;                       // empty: nothing verified beside the checkpoint
+    PackSummary summary{};                  // of `pack`
+    std::optional<Digest256> checkpoint{};  // set when the checkpoint was hashed
+    std::size_t candidates = 0;             // files looked at
+    [[nodiscard]] bool found() const noexcept { return !pack.empty(); }
+};
+
+// The verified pack beside `checkpoint_path` that `tier` admits, or nothing. `digest` supplies the checkpoint's
+// SHA-256 (default: a PackCheckpoint read of `checkpoint_path`). Index checks come first, the checkpoint hash once
+// and last. One kDiscoveryReceipt line per skipped candidate and one for the result go to `log`; a candidate the tier
+// keeps out is also a strix-decline/v1 record. Never throws for a file it finds.
+[[nodiscard]] inline Discovery discover_sibling_pack(const std::string& checkpoint_path, profile::Name tier,
+    std::ostream& log, const CheckpointDigest& digest = {}, std::string_view family = {}) {
+    Discovery out;
+    if (tier != profile::Name::fast && tier != profile::Name::turbo) return out;
+    const auto candidates = sibling_pack_candidates(checkpoint_path);
+    out.candidates = candidates.size();
+    if (candidates.empty()) return out;
+    const std::string who = family.empty() ? std::string() : " family=" + std::string(family);
+    const auto skip = [&](const std::string& path, std::string_view reason) {
+        log << kDiscoveryReceipt << who << " pack=" << path << " result=skipped reason=\"" << reason << "\"\n";
+    };
+    struct Open {
+        std::string path;
+        Digest256 checkpoint{};
+        PackSummary summary;
+    };
+    std::vector<Open> admitted;
+    for (const auto& path : candidates) {
+        try {
+            LowbitPack pack;
+            if (const auto status = LowbitPack::inspect(path, pack); !status) {
+                skip(path, status.detail);
+                continue;
+            }
+            PackSummary summary;
+            if (const auto status = summarise(pack, summary); !status) {
+                skip(path, status.detail);
+                continue;
+            }
+            if (!tier_refusal(summary.first_gate, summary.tag, tier, false).empty()) {
+                // Recorded: a pack the user placed and the tier does not run is not off in silence.
+                profile::record_decline({std::string(kPackEnv), summary.tag, "incumbent", profile::DeclineOrigin::resolver,
+                    {}, "sibling pack " + path + " holds a 4-bit entry: it binds under --profile turbo only"}, log);
+                continue;
+            }
+            admitted.push_back({path, pack.checkpoint(), std::move(summary)});
+        } catch (const std::exception& error) {
+            skip(path, error.what());
+        }
+    }
+    if (admitted.empty()) return out;
+    Digest256 checkpoint{};
+    try {
+        Status status{};
+        if (digest) {
+            status = digest(checkpoint);
+        } else {
+            PackCheckpoint opened;
+            status = PackCheckpoint::open(checkpoint_path, opened);
+            if (status) status = opened.digest(checkpoint);
+        }
+        if (!status) {
+            skip(admitted.front().path, "checkpoint digest: " + status.detail);
+            return out;
+        }
+    } catch (const std::exception& error) {
+        skip(admitted.front().path, std::string("checkpoint digest: ") + error.what());
+        return out;
+    }
+    out.checkpoint = checkpoint;
+    for (auto& candidate : admitted) {
+        if (candidate.checkpoint.bytes != checkpoint.bytes) {
+            skip(candidate.path, "coded from another checkpoint (stale, or a neighbour's pack)");
+            continue;
+        }
+        out.pack = std::move(candidate.path);
+        out.summary = std::move(candidate.summary);
+        log << kDiscoveryReceipt << who << " pack=" << out.pack << " result=found identity=" << out.summary.tag
+            << " first_gate=" << out.summary.first_gate << " off_switch=" << kPackEnv << "=off\n";
+        break;
+    }
+    return out;
+}
+
+// The binding for an engine that loads `checkpoint_path` (a safetensors or GGUF file, a checkpoint directory or its
+// index: weight::PackCheckpoint).
+//   request.pack empty or an off spelling   off, nothing is read
+//   request.pack a path                     the explicit switch: every refusal of the header comment throws
+//   request.pack "auto"                     sibling discovery under FAST / TURBO; nothing is read on another tier or
+//                                           in a baseline run, and a pack that does not bind is declined, not thrown
+// The checkpoint digest is a full read of the checkpoint, paid only by a run that names a pack or has one beside it.
+[[nodiscard]] inline Binding bind_pack(const Request& request, const std::string& checkpoint_path, std::ostream& log) {
+    if (request.pack.empty() || pack_switch_off(request.pack)) return {};
+    const bool discover = pack_switch_auto(request.pack);
+    if (discover && (request.baseline || (request.tier != profile::Name::fast && request.tier != profile::Name::turbo)))
+        return {};
+    if (request.baseline) throw std::invalid_argument(tier_refusal("turbo", request.pack, request.tier, true));
+    PackCheckpoint checkpoint;
+    Digest256 digest{};
+    const auto open = [&]() -> Status {
+        if (const auto status = PackCheckpoint::open(checkpoint_path, checkpoint); !status)
+            return {status.code, "index " + checkpoint_path + ": " + status.detail};
+        if (const auto status = checkpoint.digest(digest); !status)
+            return {status.code, "checkpoint digest: " + status.detail};
+        return {};
+    };
+    const SourceResolver source = [&checkpoint](std::string_view tensor, PackMatrixSource& out) {
+        return resolve_pack_matrix(checkpoint, tensor, out);
+    };
+    if (!discover) {
+        if (const auto status = open(); !status) throw std::invalid_argument(std::string(kPackEnv) + ": " + status.detail);
+        return bind_pack(request, digest, source, log);
+    }
+    // Names first: a checkpoint with no pack beside it is never opened or hashed here.
+    if (sibling_pack_candidates(checkpoint_path).empty()) return {};
+    const auto found = discover_sibling_pack(checkpoint_path, request.tier, log, [&](Digest256& out) {
+        const auto status = open();
+        out = digest;
+        return status;
+    }, request.family);
+    if (!found.found()) return {};
+    Request bound = request;
+    bound.pack = found.pack;
+    try {
+        return bind_pack(bound, digest, source, log);
+    } catch (const std::invalid_argument& error) {
+        profile::record_decline({std::string(kPackEnv), found.summary.tag, "incumbent", profile::DeclineOrigin::load, {},
+            "sibling pack " + found.pack + " does not bind: " + error.what()}, log);
+        return {};
+    }
+}
+
+// The switch (read once per process, recorded for --print-effective-config). Empty: unset.
 [[nodiscard]] inline const std::string& pack_from_environment() {
     static const std::string path = [] {
         const char* value = envcfg::text("STRIX_ROT_LUT_PACK");
         return std::string(value != nullptr ? value : "");
     }();
     return path;
+}
+// The same switch for a family that binds a sibling pack by default: unset reads as "auto" (kAutoPack).
+[[nodiscard]] inline const std::string& pack_request_from_environment() {
+    static const std::string request = pack_from_environment().empty() ? std::string(kAutoPack) : pack_from_environment();
+    return request;
 }
 
 }  // namespace strix::weight::rot_lut::family

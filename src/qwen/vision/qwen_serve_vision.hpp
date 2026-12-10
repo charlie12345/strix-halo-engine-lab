@@ -78,8 +78,7 @@ using ServeVisionBackend = std::function<std::unique_ptr<vision::EncoderBackend>
         const bool warm_up = envcfg::flag("STRIX_VISION_WARMUP", true);
         const vision::PrepareReport r = vision::prepare_backend(*st->adapter, *st->encoder, st->weights, warm_up);
         const std::string warm = warm_up ? std::to_string(r.warmup_rows) + " rows " + std::to_string(static_cast<long>(r.warmup_ms)) + " ms" : "off";
-        std::fprintf(stderr, "vision: tower prepared at start: %zu projector panels, workspace for %u rows (%.0f ms); warm-up %s
-",
+        std::fprintf(stderr, "vision: tower prepared at start: %zu projector panels, workspace for %u rows (%.0f ms); warm-up %s\n",
                      r.linears, r.reserved_rows, r.prepare_ms, warm.c_str());
     }
     st->cache = std::make_unique<vision::EmbedCache>(vision::EmbedCache::budget_from_env());

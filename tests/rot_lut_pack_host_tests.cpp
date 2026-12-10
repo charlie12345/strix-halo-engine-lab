@@ -1,5 +1,6 @@
 // rot-lut4-g32-v1 / rot-lut6-g32-v1 in the shared low-bit pack container: registration, entry encoding, the coding
-// hook (bytes independent of the thread count), the loader's admission rules and the pack identity.
+// hook (bytes independent of the thread count, a factor shared by the matrices of one input, the cone of a routed
+// expert, the calibration identity), the loader's admission rules and the pack identity.
 #include "strix/weight/pack_source.hpp"
 #include "strix/weight/resolve.hpp"
 #include "strix/weight/rot_lut_pack.hpp"
@@ -36,7 +37,7 @@ void check(bool ok, const char* what) {
 struct SourceMatrix {
     std::size_t rows = 0, columns = 0;
     std::vector<std::uint8_t> bf16;
-    wei::PackMatrixSource source;
+    wei::PackMatrixSource source{};  // value-initialised: the scale plane of a BF16 source must be empty
     wei::Digest256 digest{};
     std::vector<float> values;  // decoded (exact widening)
 };
@@ -213,6 +214,75 @@ void test_coding_hook(const SourceMatrix& a, const SourceMatrix& b) {
     const auto one = code(b, 6U, 1U, h), many = code(b, 6U, 4U, h);
     check(one.entry.payload == many.entry.payload && one.entry.header == many.entry.header, "calibrated coding: bytes independent of threads");
     check(one.calibrated && one.factor_identity_error < rl::calib::kIdentityBound, "inverse factor verified");
+    // One factor for every matrix that reads the same input: the bytes of coding each from the moments.
+    {
+        rl::build::Recipe recipe;
+        const auto c = make_source(23U, b.columns, 13U);
+        const auto shared = rl::build::make_factor(h, b.columns, recipe.damp, 3U);
+        bool same = true;
+        for (const unsigned bits : {4U, 6U})
+            for (const SourceMatrix* m : {&b, &c}) {
+                recipe.bits = bits;
+                recipe.threads = bits == 4U ? 1U : 4U;
+                std::vector<float> w = m->values;
+                const auto from_factor = rl::build::code_matrix(w, m->rows, m->columns, &shared, recipe);
+                const auto from_moments = code(*m, bits, 2U, h);
+                same = same && from_factor.entry.payload == from_moments.entry.payload && from_factor.entry.header == from_moments.entry.header &&
+                       from_factor.calibrated && from_factor.factor_identity_error == from_moments.factor_identity_error &&
+                       from_factor.relative_output_error == from_moments.relative_output_error;
+            }
+        check(same, "shared factor: the bytes and errors of one factor per matrix");
+        std::vector<float> w = a.values;
+        check(throws_invalid([&] { (void)rl::build::code_matrix(w, a.rows, a.columns, &shared, recipe); }), "a factor of another width is refused");
+        check(throws_invalid([&] { (void)rl::build::make_factor(h, b.columns + 256U, recipe.damp); }), "moments of another width are refused");
+    }
+    // A routed expert: its own moments shrunk towards the pool; without rows of its own, the pool.
+    {
+        rl::build::Recipe recipe;
+        recipe.bits = 4U;
+        const auto own = make_moments(b.columns, 40U, 78U);
+        const double tau = rl::calib::cone_tau(b.columns);
+        const auto with_rows = rl::build::make_factor(rl::build::cone_moments(own, 40U, h, b.columns, tau, recipe.damp), b.columns, 0.0);
+        const auto without = rl::build::make_factor(rl::build::cone_moments({}, 0U, h, b.columns, tau, recipe.damp), b.columns, 0.0);
+        std::vector<float> w1 = b.values, w2 = b.values, w3 = b.values;
+        const auto cone = rl::build::code_matrix(w1, b.rows, b.columns, &with_rows, recipe);
+        const auto pool = rl::build::code_matrix(w2, b.rows, b.columns, &without, recipe);
+        const auto plain = rl::build::code_matrix(w3, b.rows, b.columns, static_cast<const rl::calib::Factor*>(nullptr), recipe);
+        check(cone.calibrated && pool.calibrated && cone.entry.payload != pool.entry.payload && pool.entry.payload != plain.entry.payload,
+              "cone moments reach the coded bytes");
+        check(cone.factor_identity_error < rl::calib::kIdentityBound && cone.relative_output_error > 0.0, "cone factor verified");
+        // Unit mean diagonal plus the damp term, whatever the scale of the rows.
+        double trace = 0.0;
+        const auto shrunk = rl::build::cone_moments(own, 40U, h, b.columns, tau, recipe.damp);
+        for (std::size_t i = 0; i < b.columns; ++i) trace += shrunk[i * b.columns + i];
+        check(std::fabs(trace / static_cast<double>(b.columns) - (1.0 + recipe.damp)) < 1e-9, "cone moments: unit mean diagonal plus damp");
+    }
+    // The calibration identity covers the input, the cone and every coder option that reaches the bytes.
+    {
+        const wei::Digest256 statistics = checkpoint_identity();
+        const rl::build::Recipe base;
+        const auto id = rl::build::calibration_identity(statistics, "x", base);
+        const rl::build::Cone cone{"pool", 128.0}, other_pool{"pool2", 128.0}, other_tau{"pool", 512.0};
+        const auto with_cone = rl::build::calibration_identity(statistics, "x", base, &cone);
+        bool distinct = !(id == rl::build::calibration_identity(statistics, "y", base)) && !(id == with_cone) &&
+                        !(with_cone == rl::build::calibration_identity(statistics, "x", base, &other_pool)) &&
+                        !(with_cone == rl::build::calibration_identity(statistics, "x", base, &other_tau));
+        for (unsigned option = 0; option < 7U; ++option) {
+            rl::build::Recipe changed = base;
+            if (option == 0U) changed.options.joint_tiers = false;
+            if (option == 1U) changed.options.scale_points = 1U;
+            if (option == 2U) changed.options.rtn_guard = false;
+            if (option == 3U) changed.options.cd_sweeps = 5U;
+            if (option == 4U) changed.damp = 0.01;
+            if (option == 5U) changed.iso_var = 0.75;
+            if (option == 6U) changed.options.frozen_guard = false;
+            distinct = distinct && !(id == rl::build::calibration_identity(statistics, "x", changed));
+        }
+        rl::build::Recipe threads = base;
+        threads.threads = 7U;
+        check(distinct && id == rl::build::calibration_identity(statistics, "x", threads),
+              "calibration identity: input, cone and coder options change it, the thread count does not");
+    }
     const auto plain = code(b, 6U, 2U);
     check(one.entry.payload != plain.entry.payload, "moments reach the bytes");
     check(one.relative_output_error > 0.0 && one.relative_output_error < 0.004, "calibrated output error");

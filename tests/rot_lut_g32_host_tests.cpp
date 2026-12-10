@@ -1,9 +1,12 @@
 // Host tests: strix/weight/formats/rot_lut_g32.hpp (rot-lut4-g32-v1 / rot-lut6-g32-v1 storage, header, image and the
-// reference evaluations) and strix/weight/host_rot_lut_calib.hpp (table fit, verified factor, row coder, routed-cone
-// moments, output-variance correction).
+// reference evaluations), strix/weight/formats/rot_lut_tile_plan.hpp (the stage maps of the integer tensor schedule and
+// its host statement against the two references) and strix/weight/host_rot_lut_calib.hpp (table fit, verified factor
+// and its dead inputs, row coder with the start-scale search, the nearest-level guard and the joint tier refit,
+// routed-cone moments, bounded output-variance correction).
 #include "core/iu4_gptq.hpp"
 #include "core/iu4r.hpp"
 #include "strix/weight/formats/rot_lut_g32.hpp"
+#include "strix/weight/formats/rot_lut_tile_plan.hpp"
 #include "strix/weight/host_rot_lut_calib.hpp"
 
 #include <algorithm>
@@ -20,6 +23,7 @@ namespace {
 
 namespace rl = strix::weight::rot_lut;
 namespace calib = strix::weight::rot_lut::calib;
+namespace plan = strix::weight::rot_lut::tile_plan;
 namespace iu4r = strix::core::iu4r;
 
 int failures = 0;
@@ -344,6 +348,110 @@ template <unsigned Bits> void schedule_identity(std::mt19937& rng) {
 }
 
 // Weight error against uniform IU4 g64 (one FP16 scale per 64, 4.25 bit / weight) in the same rotated basis.
+// The stage maps of the tensor schedule: every stored word and every activation fragment of a phase is staged exactly
+// once, a lane reads back the two K8 words of its own K16 step, and the exact group float is the conversion.
+void tile_plan_maps() {
+    bool low = true, high = true;
+    std::array<unsigned, 16U * plan::kPhaseLowWords> low_hits{};
+    std::array<unsigned, 16U * plan::kPhaseHighWords> high_hits{};
+    for (unsigned lane = 0; lane < 32U; ++lane) {
+        for (unsigned i = 0; i < plan::kLowLoads; ++i) {
+            const auto at = plan::low_load(lane, i);
+            low = low && at.row < 16U && at.word < plan::kPhaseLowWords;
+            if (low) ++low_hits[at.row * plan::kPhaseLowWords + at.word];
+        }
+        for (unsigned i = 0; i < plan::kHighLoads; ++i) {
+            const auto at = plan::high_load(lane, i);
+            high = high && at.row < 16U && at.word < plan::kPhaseHighWords;
+            if (high) ++high_hits[at.row * plan::kPhaseHighWords + at.word];
+        }
+    }
+    for (const unsigned n : low_hits) low = low && n == 1U;
+    for (const unsigned n : high_hits) high = high && n == 1U;
+    check(low, "tile plan: a wave stages every low word of its 16 rows once per phase");
+    check(high, "tile plan: a wave stages every high word of its 16 rows once per phase");
+    // A load instruction of a wave reads consecutive addresses: lanes in ascending order walk one row pair (quad).
+    bool coalesced = true;
+    for (unsigned i = 0; i < plan::kLowLoads; ++i)
+        for (unsigned lane = 1; lane < 32U; ++lane) {
+            const auto a = plan::low_load(lane - 1U, i), b = plan::low_load(lane, i);
+            coalesced = coalesced && (b.row == a.row ? b.word == a.word + 1U : b.row == a.row + 1U && b.word == 0U && a.word == 15U);
+        }
+    check(coalesced, "tile plan: the lanes of a weight load read ascending words of adjacent rows");
+    for (unsigned tm = 1; tm <= plan::kMaxInputTiles; ++tm) {
+        std::vector<unsigned> hits(16U * tm * plan::kPhaseFragments, 0U);
+        bool ok = true;
+        for (unsigned thread = 0; thread < plan::kThreads; ++thread)
+            for (unsigned i = 0; i < tm; ++i) {
+                const auto at = plan::fragment_load(thread, i);
+                ok = ok && at.row < 16U * tm && at.fragment < plan::kPhaseFragments;
+                if (ok) ++hits[at.row * plan::kPhaseFragments + at.fragment];
+            }
+        for (const unsigned n : hits) ok = ok && n == 1U;
+        check(ok, "tile plan: the group stages every activation fragment once per phase");
+    }
+    bool read = true;
+    for (unsigned lane = 0; lane < 32U; ++lane)
+        for (unsigned g = 0; g < plan::kPhaseGroups; ++g) {
+            // K8 words 4 g + 2 step, + 1 of the phase; their half-words share one word of the high plane.
+            read = read && plan::lane_low_word(lane, g) == 4U * g + 2U * (lane / 16U) &&
+                   plan::lane_high_word(lane, g) == plan::lane_low_word(lane, g) / 2U;
+        }
+    check(read, "tile plan: lanes 0..15 read K16 step 0 of a group and lanes 16..31 step 1");
+    bool exact = true;
+    for (int d = -plan::kGroupDotBound; d <= plan::kGroupDotBound; ++d) {
+        const float magic = plan::group_dot_float(d), converted = static_cast<float>(d);
+        exact = exact && std::memcmp(&magic, &converted, sizeof(float)) == 0;
+    }
+    const float zero = plan::group_dot_float(0);
+    check(exact && !std::signbit(zero), "tile plan: the magic-offset float of every possible group sum is its conversion, bit for bit");
+    check(plan::stage_bytes<4>(4U) == 12544U && plan::stage_bytes<6>(4U) == 14592U, "tile plan: stage bytes");
+}
+
+// tile_iu8_multi's schedule (the host statement that fills and reads the stages through the plan maps) is the integer
+// identity for every number of input tiles per workgroup, ragged rows and outputs, and two workgroups along the rows.
+template <unsigned Bits> void tile_plan_identity(std::mt19937& rng) {
+    struct Shape {
+        std::size_t outputs, k;
+    };
+    // 77 = one full workgroup and one with a 13-row wave and three waves outside the matrix; 19 = one ragged group.
+    for (const Shape shape : {Shape{77U, 512U}, Shape{19U, 256U}, Shape{64U, 256U}}) {
+        constexpr std::size_t kMost = 96;
+        rl::Image<Bits> image(ramp_header<Bits>(), shape.outputs, shape.k);
+        std::uniform_real_distribution<float> scale(0.5e-3F, 4.0e-3F);
+        for (auto& b : image.tiles) b = static_cast<std::uint8_t>(rng());  // every code and tier pattern is admissible
+        for (auto& v : image.row_scale) v = scale(rng);
+        std::normal_distribution<float> nd(0.0F, 1.25F);
+        std::vector<float> x(kMost * shape.k);
+        for (auto& v : x) v = nd(rng);
+        for (std::size_t j = 0; j < 256U; ++j) x[5U * shape.k + j] = 0.0F;  // one all-zero block
+        iu4r::rotate_rows(x.data(), kMost, shape.k);
+        const auto all = rl::pack_activations(x.data(), kMost, shape.k);
+        bool tensor = true, lanes = true;
+        for (const std::size_t m : {1U, 2U, 3U, 4U, 5U, 16U, 17U, 33U, 64U, 96U}) {
+            const auto pack = rl::pack_activations(x.data(), m, shape.k);
+            const auto out = plan::reference_tile_multi(image, pack);
+            tensor = tensor && out.size() == m * shape.outputs;
+            for (std::size_t m0 = 0; tensor && m0 < m; m0 += 16U)
+                for (std::size_t n0 = 0; tensor && n0 < shape.outputs; n0 += 16U) {
+                    float tile[256];
+                    rl::reference_tile16(image, n0, pack, m0, tile);
+                    for (std::size_t r = m0; r < std::min(m, m0 + 16U); ++r)
+                        for (std::size_t c = n0; c < std::min(shape.outputs, n0 + 16U); ++c)
+                            tensor = tensor && std::memcmp(&out[r * shape.outputs + c], &tile[(r - m0) * 16U + (c - n0)], sizeof(float)) == 0;
+                }
+            // Against the lane schedule on the rows of the larger pack: a row's result does not depend on the launch.
+            for (std::size_t r = 0; lanes && r < m; r += (m > 8U ? 7U : 1U))
+                for (std::size_t c = 0; lanes && c < shape.outputs; ++c) {
+                    const float lane = rl::reference_dot_lanes(image, c, all, r);
+                    lanes = lanes && std::memcmp(&out[r * shape.outputs + c], &lane, sizeof(float)) == 0;
+                }
+        }
+        check(tensor, "tile_iu8_multi schedule == reference_tile16 at M = 1, 2, 3, 4, 5, 16, 17, 33, 64, 96, bit for bit");
+        check(lanes, "tile_iu8_multi schedule == lane schedule, whatever the row count of the launch");
+    }
+}
+
 void error_against_uniform(std::mt19937& rng) {
     namespace gptq = strix::core::gptq;
     for (const bool heavy : {false, true}) {
@@ -422,6 +530,190 @@ void inverse_identity(std::mt19937& rng) {
     for (std::size_t i = 0; i < k; ++i)
         for (std::size_t j = 0; j <= i; ++j) singular[i * k + j] = 1.0;  // rank one
     check(throws([&] { (void)calib::verified_inverse_factor(singular, k, 0.0); }), "a singular matrix without damp throws");
+}
+
+// An input that never fired takes the mean diagonal of the inputs that did: the damping of the live inputs follows
+// the data, whatever its scale.
+void dead_channels(std::mt19937& rng) {
+    constexpr std::size_t k = 256, rows = 700;
+    constexpr std::size_t dead[] = {3U, 77U, 200U, 255U};
+    auto x = rotated_inputs(rows, k, rng);
+    // Activations far below 1. The moments are sums over the rows, not means: at 1e-4 the live diagonal is about
+    // 1e-4 (700 rows of variance near 20, times 1e-8), so a constant diagonal of 1 would be thousands of times theirs.
+    for (auto& v : x) v *= 1.0e-4F;
+    for (std::size_t r = 0; r < rows; ++r)
+        for (const std::size_t d : dead) x[r * k + d] = 0.0F;
+    const auto h = moments(x, rows, k);
+    double live_sum = 0.0;
+    for (std::size_t i = 0; i < k; ++i) live_sum += h[i * k + i];
+    const double live_mean = live_sum / static_cast<double>(k - std::size(dead));
+    const auto factor = calib::verified_inverse_factor(h, k);
+    bool flags = true, diagonal = true;
+    for (std::size_t i = 0; i < k; ++i) {
+        const bool is_dead = std::find(std::begin(dead), std::end(dead), i) != std::end(dead);
+        flags = flags && (factor.dead[i] != 0U) == is_dead;
+        const double expected = (is_dead ? live_mean : h[i * k + i]) + calib::kDefaultDamp * live_mean;
+        diagonal = diagonal && std::fabs(factor.h[i * k + i] - expected) <= 1e-12 * expected;
+    }
+    check(flags, "dead inputs: exactly the zero-diagonal inputs are flagged");
+    check(diagonal, "dead inputs take the live mean diagonal and the damping is relative to it");
+    check(live_mean < 1.0e-3 && factor.identity_error < calib::kIdentityBound, "dead inputs: the factor of small moments is verified");
+    // The damping a live input receives is kDefaultDamp of the live mean, not of a mean pulled up by unit entries.
+    double worst = 0.0;
+    for (std::size_t i = 0; i < k; ++i)
+        if (!factor.dead[i]) worst = std::max(worst, (factor.h[i * k + i] - h[i * k + i]) / live_mean);
+    check(std::fabs(worst - calib::kDefaultDamp) < 1e-9, "dead inputs do not inflate the damping of the live ones");
+    // Scale invariance: the same rows times a constant give the same dead set and a factor scaled by its inverse.
+    auto x4 = x;
+    for (auto& v : x4) v *= 4.0F;
+    const auto scaled = calib::verified_inverse_factor(moments(x4, rows, k), k);
+    bool invariant = scaled.dead == factor.dead;
+    for (std::size_t i = 0; invariant && i < k; ++i)
+        invariant = std::fabs(scaled.u[i * k + i] * 4.0 - factor.u[i * k + i]) <= 1e-9 * std::fabs(factor.u[i * k + i]);
+    check(invariant, "dead inputs: the factor scales with the data (no absolute constant in it)");
+    const std::vector<double> none(k * k, 0.0);
+    const auto all_dead = calib::verified_inverse_factor(none, k);
+    check(std::fabs(all_dead.h[0] - (1.0 + calib::kDefaultDamp)) < 1e-15, "moments without any live input code as the identity");
+}
+
+// The start-scale search, the nearest-level guard and the joint tier refit.
+void coder_stages(std::mt19937& rng) {
+    constexpr std::size_t k = 512, n = 20, rows = 1500;
+    const auto x = rotated_inputs(rows, k, rng);
+    const auto factor = calib::verified_inverse_factor(moments(x, rows, k), k);
+    const auto w = rotated_weights(n, k, rng, true);
+    const double* h = factor.h.data();
+    const auto row_errors = [&](const std::vector<float>& q, const double* weights) {
+        std::vector<double> e(n);
+        for (std::size_t r = 0; r < n; ++r) e[r] = calib::output_error(w.data() + r * k, q.data() + r * k, k, weights);
+        return e;
+    };
+    const auto total = [](const std::vector<double>& e) {
+        double sum = 0.0;
+        for (const double v : e) sum += v;
+        return sum;
+    };
+    for (const unsigned bits : {4U, 6U}) {
+        const auto code = [&](const calib::Options& options, const calib::Factor* f, std::vector<calib::RowTrace>* traces = nullptr) {
+            if (bits == 4U) return dequantise(calib::quantise<4>(w.data(), n, k, calib::fit_table<4>(w.data(), n, k), f, nullptr, options, 2U, traces));
+            return dequantise(calib::quantise<6>(w.data(), n, k, calib::fit_table<6>(w.data(), n, k), f, nullptr, options, 2U, traces));
+        };
+        // Plain nearest-level coding at peak / top level: the baseline nothing may end above.
+        calib::Options nearest;
+        nearest.feedback = nearest.refit = nearest.joint_tiers = nearest.rtn_guard = false;
+        nearest.cd_sweeps = 0U;
+        nearest.scale_points = 1U;
+        const auto e_nearest = row_errors(code(nearest, &factor), h);
+        // Joint refit against the refit that keeps the codes, everything else equal: the joint refit alone, and the
+        // default, which runs both stages from the same start and keeps the lower row.
+        calib::Options frozen, joint, joint_alone;
+        frozen.joint_tiers = false;
+        joint_alone.frozen_guard = false;
+        std::vector<calib::RowTrace> frozen_trace, joint_trace, alone_trace;
+        const auto q_frozen = code(frozen, &factor, &frozen_trace);
+        const auto q_alone = code(joint_alone, &factor, &alone_trace);
+        const auto q_joint = code(joint, &factor, &joint_trace);
+        const auto e_frozen = row_errors(q_frozen, h), e_alone = row_errors(q_alone, h), e_joint = row_errors(q_joint, h);
+        bool monotone = true, first_refit = true, guarded = true, never_above = true, picks_one = true;
+        std::size_t kept_frozen = 0;
+        for (std::size_t r = 0; r < n; ++r) {
+            for (const auto* trace : {&joint_trace[r].error, &alone_trace[r].error}) {
+                monotone = monotone && trace->size() == 7U;
+                for (std::size_t i = 1; monotone && i < trace->size(); ++i)
+                    monotone = (*trace)[i] <= (*trace)[i - 1U] * (1.0 + 1e-12) + 1e-300;
+            }
+            // Both start from the same coding pass; the first refit is where the two differ.
+            const auto& e = alone_trace[r].error;
+            first_refit = first_refit && frozen_trace[r].error[0] == e[0] && e[1] <= frozen_trace[r].error[1] * (1.0 + 1e-12);
+            guarded = guarded && e_joint[r] <= e_nearest[r] * (1.0 + 1e-6) && e_frozen[r] <= e_nearest[r] * (1.0 + 1e-6);
+            // The guarded row is one of the two rows, bit for bit, and the one with the lower output error.
+            const auto same = [&](const std::vector<float>& other) {
+                return std::equal(q_joint.begin() + static_cast<std::ptrdiff_t>(r * k), q_joint.begin() + static_cast<std::ptrdiff_t>((r + 1U) * k),
+                                  other.begin() + static_cast<std::ptrdiff_t>(r * k));
+            };
+            picks_one = picks_one && (same(q_alone) || same(q_frozen));
+            kept_frozen += same(q_frozen) && !same(q_alone) ? 1U : 0U;
+            never_above = never_above && e_joint[r] <= std::min(e_frozen[r], e_alone[r]) * (1.0 + 1e-9);
+        }
+        std::printf("rot-lut%u output error: nearest %.4e, frozen-code tier refit %.4e, joint tier refit alone %.4e (%+.1f %% against frozen), "
+                    "guarded %.4e (%.1f %% below frozen, %zu of %zu rows keep the frozen-code stages)\n",
+                    bits, total(e_nearest), total(e_frozen), total(e_alone), 100.0 * (total(e_alone) / total(e_frozen) - 1.0), total(e_joint),
+                    100.0 * (1.0 - total(e_joint) / total(e_frozen)), kept_frozen, n);
+        check(monotone, "joint tier refit: the output error never rises across the stages");
+        check(first_refit, "joint tier refit: the first refit ends at or below the refit that keeps the codes, every row");
+        check(picks_one, "joint tier refit: every guarded row is the joint row or the frozen-code row, bit for bit");
+        check(never_above, "joint tier refit: no row ends above the refit that keeps the codes, nor above the joint refit alone");
+        check(total(e_joint) < total(e_frozen) && total(e_joint) <= total(e_alone), "joint tier refit lowers the output error of the matrix");
+        check(guarded, "no row ends above plain nearest-level coding");
+        // The guard on its own: error feedback and the scale search switched on one at a time over the baseline.
+        for (const bool feedback : {false, true})
+            for (const unsigned points : {1U, 5U, calib::kMaxScalePoints}) {
+                calib::Options o = nearest;
+                o.feedback = feedback;
+                o.scale_points = points;
+                o.rtn_guard = true;
+                const auto e = row_errors(code(o, &factor), h);
+                bool ok = true;
+                for (std::size_t r = 0; r < n; ++r) ok = ok && e[r] <= e_nearest[r] * (1.0 + 1e-9);
+                check(ok, "nearest-level guard: the start never has more output error than plain nearest-level coding");
+            }
+        // Under the plain squared error the search criterion is the error itself: more start scales never lose a row.
+        calib::Options one = nearest, nine = nearest;
+        nine.scale_points = calib::kMaxScalePoints;
+        const auto e_one = row_errors(code(one, nullptr), nullptr), e_nine = row_errors(code(nine, nullptr), nullptr);
+        bool searched = true;
+        for (std::size_t r = 0; r < n; ++r) searched = searched && e_nine[r] <= e_one[r] * (1.0 + 1e-9);
+        std::printf("rot-lut%u weight error, nearest levels: start scale peak / top %.4e, best of 9 %.4e (%.1f %% lower)\n", bits,
+                    total(e_one), total(e_nine), 100.0 * (1.0 - total(e_nine) / total(e_one)));
+        check(searched && total(e_nine) < total(e_one), "start-scale search lowers the nearest-level error and loses no row");
+    }
+    calib::Options bad;
+    bad.scale_points = 0U;
+    check(throws([&] { (void)calib::quantise<4>(w.data(), n, k, rl::Lut4Header{rl::kVersion, 0, rl::kDefaultLut4Table}, nullptr, nullptr, bad); }),
+          "a start-scale count outside 1 .. 9 is refused");
+}
+
+// The table fit: sampled rows by norm, weighted by the input energies, independent of the thread count.
+void table_fit(std::mt19937& rng) {
+    constexpr std::size_t k = 256, n = 700;  // more rows than the sample
+    const auto w = rotated_weights(n, k, rng, true);
+    std::vector<double> diagonal(k);
+    for (std::size_t j = 0; j < k; ++j) diagonal[j] = j % 32U < 8U ? 40.0 : 0.25;  // a few inputs carry the output energy
+    const std::vector<double> ones(k, 1.0);
+    for (const unsigned bits : {4U, 6U}) {
+        const auto weighted_error = [&](const auto& header) {
+            const auto image = calib::quantise(w.data(), n, k, header, nullptr, diagonal.data(), {}, 2U);
+            const auto q = dequantise(image);
+            double sum = 0.0;
+            for (std::size_t i = 0; i < n * k; ++i) {
+                const double d = static_cast<double>(q[i]) - static_cast<double>(w[i]);
+                sum += diagonal[i % k] * d * d;
+            }
+            return sum;
+        };
+        const auto run = [&](auto plain, auto same, auto unit, auto weighted, auto threaded, auto small, auto all) {
+            check(*weighted.invalid() == '\0' && *plain.invalid() == '\0', "table fit: valid tables");
+            check(plain.table == unit.table, "table fit: unit input energies are the plain squared error");
+            check(weighted.table == threaded.table && plain.table == same.table, "table fit independent of the thread count");
+            check(small.table == all.table, "table fit: a matrix within the sample uses every row");
+            const double e_plain = weighted_error(plain), e_weighted = weighted_error(weighted);
+            std::printf("rot-lut%u table fit, energy-weighted coding error: plain table %.4e, weighted table %.4e\n", bits, e_plain, e_weighted);
+            check(e_weighted <= e_plain * 1.01, "table fitted under the input energies codes no worse under them");
+        };
+        if (bits == 4U)
+            run(calib::fit_table<4>(w.data(), n, k), calib::fit_table<4>(w.data(), n, k, 6U, calib::kTableSampleRows, nullptr, 3U),
+                calib::fit_table<4>(w.data(), n, k, 6U, calib::kTableSampleRows, ones.data()),
+                calib::fit_table<4>(w.data(), n, k, 6U, calib::kTableSampleRows, diagonal.data()),
+                calib::fit_table<4>(w.data(), n, k, 6U, calib::kTableSampleRows, diagonal.data(), 4U),
+                calib::fit_table<4>(w.data(), 40U, k, 6U, 40U), calib::fit_table<4>(w.data(), 40U, k, 6U, 4000U));
+        else
+            run(calib::fit_table<6>(w.data(), n, k), calib::fit_table<6>(w.data(), n, k, 6U, calib::kTableSampleRows, nullptr, 3U),
+                calib::fit_table<6>(w.data(), n, k, 6U, calib::kTableSampleRows, ones.data()),
+                calib::fit_table<6>(w.data(), n, k, 6U, calib::kTableSampleRows, diagonal.data()),
+                calib::fit_table<6>(w.data(), n, k, 6U, calib::kTableSampleRows, diagonal.data(), 4U),
+                calib::fit_table<6>(w.data(), 40U, k, 6U, 40U), calib::fit_table<6>(w.data(), 40U, k, 6U, 4000U));
+    }
+    check(throws([&] { (void)calib::fit_table<4>(w.data(), n, k, 6U, 0U); }), "table fit refuses an empty sample");
 }
 
 void coder_monotone(std::mt19937& rng) {
@@ -548,6 +840,33 @@ void routed_cone(std::mt19937& rng) {
           "tau = 0 keeps the expert's own normalised moments");
 }
 
+// The cone shrinkage from full moment matrices (the layout of a statistics file) is the accumulator's, bit for bit.
+void cone_from_full_moments(std::mt19937& rng) {
+    constexpr std::size_t k = 256, rows = 500;
+    const auto x = rotated_inputs(rows, k, rng);
+    calib::RoutedConeMoments bank(3U, k);
+    std::vector<double> own, pooled;
+    std::uniform_real_distribution<double> gate(0.05, 0.6);
+    std::uint64_t routed = 0;
+    for (std::size_t r = 0; r < rows; ++r) {
+        bank.add_pooled(x.data() + r * k);
+        calib::accumulate_weighted(x.data() + r * k, k, 1.0, pooled);
+        if (r % 9U == 0U) {
+            const double g = gate(rng);
+            bank.add_routed(1U, g, x.data() + r * k);
+            calib::accumulate_weighted(x.data() + r * k, k, g * g, own);
+            ++routed;
+        }
+    }
+    const double tau = calib::cone_tau(k);
+    check(calib::shrink_cone_moments(own, routed, pooled, k, tau) == bank.shrunk(1U, tau), "cone from full moments == accumulator, an expert with rows");
+    check(calib::shrink_cone_moments({}, 0U, pooled, k, tau) == bank.shrunk(2U, tau), "cone from full moments == accumulator, an expert without rows");
+    check(throws([&] { (void)calib::shrink_cone_moments(own, routed, std::vector<double>(k * k, 0.0), k, tau); }) &&
+              throws([&] { (void)calib::shrink_cone_moments(own, routed, pooled, k + 1U, tau); }) &&
+              throws([&] { (void)calib::shrink_cone_moments(own, routed, pooled, k, -1.0); }),
+          "cone from full moments refuses zero pooled moments, a wrong width and a negative tau");
+}
+
 void iso_var(std::mt19937& rng) {
     constexpr std::size_t k = 256, n = 12, rows = 600;
     const auto x = rotated_inputs(rows, k, rng);
@@ -559,7 +878,8 @@ void iso_var(std::mt19937& rng) {
     for (const double alpha : {1.0, calib::kIsoVarAlpha}) {
         auto image = calib::quantise<4>(w.data(), n, k, header, &factor);
         const auto before = dequantise(image);
-        const double mean = calib::iso_var_head(image, w.data(), factor.h.data(), alpha, 2U);
+        // Limits far apart: the correction itself.
+        const double mean = calib::iso_var_head(image, w.data(), factor.h.data(), alpha, 2U, 1.0e-6, 1.0e6);
         const auto after = dequantise(image);
         bool ok = std::isfinite(mean) && mean > 0.5 && mean < 2.0;
         for (std::size_t r = 0; r < n; ++r) {
@@ -568,6 +888,30 @@ void iso_var(std::mt19937& rng) {
             ok = ok && std::fabs(std::log(now / was) - alpha * std::log(target / was)) < 1e-4;
         }
         check(ok, alpha == 1.0 ? "alpha = 1 restores the output variance" : "alpha = 0.75 restores three quarters (log scale)");
+    }
+    // The applied correction is bounded: rows coded far too small or too large move by the limit, the others as before.
+    {
+        auto image = calib::quantise<4>(w.data(), n, k, header, &factor);
+        image.row_scale[1] *= 0.5F;   // wants a factor near 2
+        image.row_scale[2] *= 1.25F;  // wants a factor near 0.8
+        auto unbounded = image;
+        const auto scales = image.row_scale;
+        (void)calib::iso_var_head(unbounded, w.data(), factor.h.data(), 1.0, 1U, 1.0e-6, 1.0e6);
+        const double mean = calib::iso_var_head(image, w.data(), factor.h.data(), 1.0, 2U);
+        bool ok = mean >= calib::kIsoVarMin && mean <= calib::kIsoVarMax;
+        for (std::size_t r = 0; r < n; ++r) {
+            const double wanted = static_cast<double>(unbounded.row_scale[r]) / static_cast<double>(scales[r]);
+            const double applied = static_cast<double>(image.row_scale[r]) / static_cast<double>(scales[r]);
+            const double expected = std::min(calib::kIsoVarMax, std::max(calib::kIsoVarMin, wanted));
+            ok = ok && std::fabs(applied - expected) < 1e-6;
+        }
+        const double low = static_cast<double>(image.row_scale[2]) / static_cast<double>(scales[2]);
+        const double high = static_cast<double>(image.row_scale[1]) / static_cast<double>(scales[1]);
+        check(ok && std::fabs(high - calib::kIsoVarMax) < 1e-6 && std::fabs(low - calib::kIsoVarMin) < 1e-6,
+              "iso-var correction applied within [0.98, 1.12], every row");
+        check(throws([&] { (void)calib::iso_var_head(image, w.data(), factor.h.data(), 1.0, 1U, 1.1, 1.2); }) &&
+                  throws([&] { (void)calib::iso_var_head(image, w.data(), factor.h.data(), 1.0, 1U, 0.9, 0.95); }),
+              "iso-var limits that exclude 1 are refused");
     }
     check(calib::iso_var_factor(zero.data(), zero.data(), k, nullptr) == 1.0, "zero rows leave the scale alone");
     const float p[4] = {0.5F, 0.25F, 0.25F, 0.0F};
@@ -587,10 +931,17 @@ int main() {
     activation_pack(rng);
     schedule_identity<4>(rng);
     schedule_identity<6>(rng);
+    tile_plan_maps();
+    tile_plan_identity<4>(rng);
+    tile_plan_identity<6>(rng);
     error_against_uniform(rng);
     inverse_identity(rng);
+    dead_channels(rng);
     coder_monotone(rng);
+    coder_stages(rng);
+    table_fit(rng);
     routed_cone(rng);
+    cone_from_full_moments(rng);
     iso_var(rng);
     if (failures == 0) std::printf("rot_lut_g32_host_tests: all passed\n");
     return failures == 0 ? 0 : 1;

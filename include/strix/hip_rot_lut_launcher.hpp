@@ -4,8 +4,9 @@
 // behind one compiled translation unit (src/hip_rot_lut_launcher.hip), so a host-compiled owner can launch them.
 //
 //   rows_valu   row decode: 1 .. 4 input rows, one wave per output (every wave32 device);
-//   tile_iu8    batch decode: 1 .. 64 input rows through the signed 8-bit tensor step, bitwise equal to rows_valu on
-//               the same rows (one identity; the schedule follows the row count in `integer`);
+//   tile_iu8    batch decode: any number of input rows through the signed 8-bit tensor step (tile_iu8_multi: 64
+//               outputs x up to 64 input rows per workgroup, the weights decoded once for all its input rows), bitwise
+//               equal to rows_valu on the same rows (one identity; the schedule follows the row count in `integer`);
 //   tile_f16    prefill: any number of rows through the FP16 tensor step, its own numerical identity.
 // The integer evaluations read the A8 input pack (pack_a8), the FP16 one the FP16 pack (pack_f16); both packs rotate
 // every 256-block of the input once, outside any output loop.
@@ -31,7 +32,10 @@
 
 namespace strix::hip_rot_lut {
 
-inline constexpr unsigned kMaxRowsValu = 4U, kMaxRowsInteger = 64U;
+// kMaxRowsValu: rows of one row-decode launch. kMaxRowsInteger: rows of one batch-decode launch. kLaneScheduleRows:
+// the default row count up to which `integer` takes the row decode (one identity either way, so the value is a
+// schedule choice: an owner that has timed both on its matrices passes its own).
+inline constexpr unsigned kMaxRowsValu = 4U, kMaxRowsInteger = 65535U, kLaneScheduleRows = 3U;
 
 // What a launch reads. Device pointers; `table` holds the byte-select codebook words of the level table (four words
 // for 4 bits, eight for 6) and `fp16_lut` the 16 << bits FP16 weights of the prefill evaluation.
@@ -64,7 +68,7 @@ struct MatrixView {
 };
 
 // A matrix resident on the current device: one allocation holding the entry payload as stored (row scales, then
-// tiles) and one for the FP16 table. Move-only; frees on destruction.
+// tiles) followed by the FP16 table at the next 64-byte boundary. Move-only; frees on destruction.
 class DeviceMatrix {
 public:
     DeviceMatrix() = default;
@@ -84,7 +88,6 @@ private:
     void release() noexcept;
     MatrixView view_{};
     void* payload_ = nullptr;
-    void* lut_ = nullptr;
     std::uint64_t bytes_ = 0;
 };
 
@@ -103,10 +106,11 @@ private:
 [[nodiscard]] hipError_t rows_valu(const MatrixView& matrix, const std::uint32_t* codes, const float* scales,
                                    unsigned inputs, float* out, hipStream_t stream);  // inputs 1 .. 4
 [[nodiscard]] hipError_t tile_iu8(const MatrixView& matrix, const std::uint32_t* codes, const float* scales,
-                                  unsigned inputs, float* out, hipStream_t stream);   // inputs 1 .. 64
-// rows_valu for 1 .. 4 rows, tile_iu8 for 5 .. 64: the same bits either way.
+                                  unsigned inputs, float* out, hipStream_t stream);   // inputs 1 .. kMaxRowsInteger
+// rows_valu up to lane_rows rows (at most kMaxRowsValu), tile_iu8 above: the same bits either way. On a device without
+// the tensor schedules, up to kMaxRowsValu rows take rows_valu whatever lane_rows is.
 [[nodiscard]] hipError_t integer(const MatrixView& matrix, const std::uint32_t* codes, const float* scales,
-                                 unsigned inputs, float* out, hipStream_t stream);
+                                 unsigned inputs, float* out, hipStream_t stream, unsigned lane_rows = kLaneScheduleRows);
 
 // FP16 evaluation of `inputs` FP16 rows (pack_f16). waves = 0 picks the workgroup size from the row count; the
 // result does not depend on it.

@@ -7,6 +7,7 @@
 //   Gemma4    src/gemma4/engine/multipliers.hpp: the DraftSession decorator around a DFlash-shaped session
 // Prints one PASS / FAIL line; exit 0 only on PASS.
 #include "gemma4/engine/multipliers.hpp"
+
 #include "inkling2/inkling2_mini_multipliers.hpp"
 #include "strix/paged_levers.hpp"
 #include "strix/spec/draft/draft_multipliers.hpp"
@@ -15,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -476,13 +478,60 @@ public:
     std::unique_ptr<g4::DraftSession> clone(g4::StreamState&) const override {
         return std::make_unique<FakeSession>(stream_, good_, nullptr);
     }
-    std::vector<std::uint32_t> windows;
+    // Round offers (the cohort decoder's queued proposals): accepted only when `queues` is set.
+    bool enqueue_proposal(const strix::serve::CohortProposal& lane) override {
+        if (!queues) return false;
+        queued_ = lane;
+        rooms.push_back(lane.room);
+        return true;
+    }
+    RoundProposal finish_proposal() override {
+        const auto lane = queued_.value();
+        queued_.reset();
+        return {{propose(lane.pending, lane.position), lane.room, lane.room, false}, 0.0};
+    }
+    void discard() noexcept override { queued_.reset(); }
+    std::vector<std::uint32_t> windows, rooms;
+    bool queues = false;
 
 private:
     const Stream& stream_;
     std::uint32_t good_;
     std::uint64_t* proposals_;
+    std::optional<strix::serve::CohortProposal> queued_;
 };
+
+// The cohort decoder's round over a session: the offer is queued (enqueue_proposal, or the model-only form), read
+// back (finish_proposal), verified, staged and published. A declined offer falls back to the scalar proposal.
+std::vector<std::uint32_t> g4_round_decode(const Stream& stream, g4::DraftSession& session, std::uint64_t start,
+    std::uint32_t tokens, bool model_only, std::uint64_t* rounds = nullptr) {
+    std::vector<std::uint32_t> out;
+    std::uint64_t position = start;
+    while (out.size() < tokens) {
+        strix::serve::CohortProposal lane;
+        lane.room = 7U;
+        lane.position = position;
+        lane.pending = stream.at(position);
+        const bool queued = model_only ? session.enqueue_model_proposal(lane) : session.enqueue_proposal(lane);
+        const auto draft = queued ? session.finish_proposal().draft
+                                  : session.propose_admitted(lane.pending, position, lane.room, true);
+        std::uint32_t accepted = 0;
+        while (accepted < draft.window && draft.tokens[accepted] == stream.at(position + 1U + accepted)) ++accepted;
+        std::vector<std::uint32_t> emitted;
+        std::vector<std::uint64_t> positions;
+        for (std::uint32_t i = 0; i <= accepted; ++i) {
+            emitted.push_back(stream.at(position + 1U + i));
+            positions.push_back(position + i);
+        }
+        session.stage_rows({}, {}, emitted, positions);
+        session.publish();
+        out.insert(out.end(), emitted.begin(), emitted.end());
+        position += emitted.size();
+        if (rounds) ++*rounds;
+    }
+    out.resize(tokens);
+    return out;
+}
 
 // The coordinator's decode cycle over a session: propose, verify the greedy prefix, stage and publish the committed rows.
 std::vector<std::uint32_t> g4_decode(const Stream& stream, g4::DraftSession& session, std::uint64_t start, std::uint32_t tokens,
@@ -595,6 +644,59 @@ void test_gemma4() {
         const auto draft = session->propose_admitted(stream.at(start), start, 7U, false);
         session->discard();
         check(draft.window == 3U, "Gemma4 burst: the window a pass is asked for is the gear's");
+    }
+
+    // The cohort round (queued offers): the same gear and lookup, the same ids.
+    for (const bool model_only : {false, true}) {
+        FakeSession plain(stream, 3U, nullptr);
+        const auto reference = g4_decode(stream, plain, start, 144U);
+        std::uint64_t proposals = 0, rounds = 0;
+        FakeSession* raw = nullptr;
+        const g4::DraftFactory model = [&]() -> std::unique_ptr<g4::DraftSession> {
+            auto made_session = std::make_unique<FakeSession>(stream, 3U, &proposals);
+            made_session->queues = true;
+            raw = made_session.get();
+            return made_session;
+        };
+        const auto session = gm::multiplier_factory(model, on)();
+        auto* decorated = dynamic_cast<gm::MultiplierSession*>(session.get());
+        if (!decorated || !raw) { check(false, "Gemma4 round: an admitted plan decorates the session"); return; }
+        std::vector<std::uint64_t> positions;
+        for (std::uint64_t p = 0; p < start; ++p) positions.push_back(p);
+        session->stage_rows({}, {}, prompt.subspan(1U), positions);
+        session->publish();
+        check(g4_round_decode(stream, *session, start, 144U, model_only, &rounds) == reference,
+            "Gemma4 round: queued offers emit the model drafter's ids");
+        check(decorated->gear()->stats().rounds == rounds, "Gemma4 round: the gear sees every queued round");
+        if (model_only)
+            check(proposals == rounds && decorated->stream()->stats().lane_hits == 0U,
+                "Gemma4 round: a model-only offer always reaches the model");
+        else
+            check(proposals < rounds && decorated->stream()->stats().lane_hits != 0U,
+                "Gemma4 round: the lookup answers queued offers without a drafter pass");
+    }
+    {   // Burst only, queued: a collapsed drafter is offered B4 rooms; a declined queue falls back and stays exact.
+        gm::Plan plan;
+        plan.burst = true;
+        FakeSession* raw = nullptr;
+        bool queues = true;
+        const g4::DraftFactory model = [&]() -> std::unique_ptr<g4::DraftSession> {
+            auto made_session = std::make_unique<FakeSession>(stream, 0U, nullptr);
+            made_session->queues = queues;
+            raw = made_session.get();
+            return made_session;
+        };
+        FakeSession plain(stream, 0U, nullptr);
+        const auto reference = g4_decode(stream, plain, start, 48U);
+        auto session = gm::multiplier_factory(model, plan)();
+        check(g4_round_decode(stream, *session, start, 48U, false) == reference, "Gemma4 round burst: equal ids");
+        check(raw != nullptr && raw->rooms.front() == 7U && raw->rooms.back() == 3U,
+            "Gemma4 round burst: rejected rounds lower the queued room to B4");
+        queues = false;
+        session = gm::multiplier_factory(model, plan)();
+        check(g4_round_decode(stream, *session, start, 48U, false) == reference && raw->rooms.empty() &&
+                  raw->windows.back() == 3U,
+            "Gemma4 round burst: a declined queue keeps the scalar offer and its gear");
     }
 }
 

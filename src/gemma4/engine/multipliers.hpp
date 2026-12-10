@@ -15,9 +15,11 @@
 // the switches unset multiplier_factory returns the inner factory itself: the incumbent path, pointer for pointer.
 // Drafts only: the target transaction verifies every row, so greedy ids equal the run without them.
 //
-// Not decorated: the enqueued cohort proposal (enqueue_proposal / finish_proposal: a native round submitted before the
-// lane waits) and the array forms propose / propose_window, which have no channel for a shorter window. Those rounds
-// pass through and the gear ignores them.
+// The enqueued cohort proposal (enqueue_proposal / enqueue_model_proposal / finish_proposal: a native round submitted
+// before the lane waits, the shared cohort decoder's round at several live lanes) is decorated as the scalar offers
+// are: the gear bounds the room the inner session is asked for and, on the hybrid offer, a paged-history match is the
+// lane's reply without a drafter pass (the model-only offer keeps the model). Not decorated: the array forms propose
+// / propose_window, which have no channel for a shorter window. Those rounds pass through and the gear ignores them.
 #include "gemma4/dflash/dflash.hpp"
 #include "gemma4/engine/coordinator.hpp"
 #include "strix/paged_levers.hpp"
@@ -99,15 +101,12 @@ public:
         if (auto copy = from_lookup(anchor, position, depth)) return *copy;
         return inner_->propose_confident(anchor, position, depth, config);
     }
-    bool enqueue_proposal(const strix::serve::CohortProposal& lane) override {
-        ours_ = false;
-        return inner_->enqueue_proposal(lane);
+    bool enqueue_proposal(const strix::serve::CohortProposal& lane) override { return enqueue(lane, false); }
+    bool enqueue_model_proposal(const strix::serve::CohortProposal& lane) override { return enqueue(lane, true); }
+    RoundProposal finish_proposal() override {
+        if (auto copy = std::exchange(queued_copy_, std::nullopt)) return {*copy, 0.0};
+        return inner_->finish_proposal();
     }
-    bool enqueue_model_proposal(const strix::serve::CohortProposal& lane) override {
-        ours_ = false;
-        return inner_->enqueue_model_proposal(lane);
-    }
-    RoundProposal finish_proposal() override { return inner_->finish_proposal(); }
 
     void attach(StreamState& state) override { inner_->attach(state); }
     [[nodiscard]] HiddenDemand hidden_demand() const override { return inner_->hidden_demand(); }
@@ -152,6 +151,7 @@ public:
     void discard() noexcept override {
         inner_->discard();
         staged_.clear();
+        queued_copy_.reset();
         if (gear_) gear_->cancel();
         ours_ = served_ = false;
     }
@@ -198,6 +198,26 @@ private:
         served_ = false;
         return gear_ && k != 0U ? gear_->draft(k) : k;
     }
+    // A round offer: the gear's room, then the lookup's copy (hybrid offers only) or the inner session's queue. An
+    // offer the inner session declines is not this session's round (the caller falls back to the scalar offer).
+    bool enqueue(const strix::serve::CohortProposal& lane, bool model_only) {
+        queued_copy_.reset();
+        auto bounded = lane;
+        bounded.room = begin(lane.room);
+        if (!model_only && lane.output == strix::serve::CohortOutput::greedy) {
+            if (auto copy = from_lookup(lane.pending, lane.position, bounded.room)) {
+                queued_copy_ = std::move(copy);
+                return true;
+            }
+        }
+        const bool queued = bounded.room != 0U &&
+            (model_only ? inner_->enqueue_model_proposal(bounded) : inner_->enqueue_proposal(bounded));
+        if (!queued) {
+            if (gear_) gear_->cancel();
+            ours_ = false;
+        }
+        return queued;
+    }
     std::optional<Confident> from_lookup(std::uint32_t anchor, std::uint64_t position, std::uint32_t depth) {
         if (!stream_ || depth == 0U) return std::nullopt;
         const auto copy = stream_->propose(anchor, position, std::min(depth, dflash::max_drafts));
@@ -215,6 +235,7 @@ private:
     std::unique_ptr<spec::multipliers::PagedLookupStream> stream_;
     std::vector<std::uint32_t> staged_;
     std::uint64_t staged_position_ = 0;
+    std::optional<Confident> queued_copy_;  // a round offer the lookup answered (finish_proposal returns it)
     bool ours_ = false, served_ = false;
 };
 

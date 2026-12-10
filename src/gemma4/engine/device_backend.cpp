@@ -46,7 +46,8 @@ public:
     std::uint64_t frontier() const override { return state_.frontier(); }
     std::string digest() const override { return state_.digest(); }
     std::optional<std::uint64_t> retained_bytes() const override {
-        const auto p=native_payload();return p?std::optional<std::uint64_t>(p->total()):std::nullopt;
+        const auto payload=state_.memory_payload();
+        return payload ? std::optional<std::uint64_t>(payload->total()+sizeof(DeviceState)) : std::nullopt;
     }
     std::optional<memory::Payload> native_payload() const override {
         // Legacy default callers retain their historical estimate-only receipt

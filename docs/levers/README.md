@@ -817,11 +817,11 @@ Removal candidates, not proven dead.
 | `STRIX_G4_ROW_PREFETCH` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_SEEDED_RSQRT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_SERVE_BATCH` | flag | on | profile | `docs/measured-gains.es.md` |
-| `STRIX_G4_SERVE_COHORT` | flag | off | unclassified | `docs/engine/speculative/dflash-gemma4.md` |
+| `STRIX_G4_SERVE_COHORT` | flag | off | unclassified | `docs/engine/gemma4-parity-bindings.md` |
 | `STRIX_G4_SERVE_PREFILL_PER_STEP` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_SERVE_PREFILL_ROWS` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_G4_SERVE_PREFIX` | flag | on | unclassified | `docs/engine/gemma4-continuation.md` |
-| `STRIX_G4_SERVE_PREFIX_MB` | text | site | unclassified | `docs/models/nemotron-3.5-bolt-e4b/README.es.md` |
+| `STRIX_G4_SERVE_PREFIX_MB` | text | site | unclassified | `docs/engine/gemma4-parity-bindings.md` |
 | `STRIX_G4_SERVE_SLOTS` | text | site | unclassified | `docs/models/nemotron-3.5-bolt-e4b/README.es.md` |
 | `STRIX_G4_SERVE_STRICT_FIELDS` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_G4_SHARED_WEIGHTS` | text | site | unclassified | `docs/engine/speculative/dflash-gemma4.md` |

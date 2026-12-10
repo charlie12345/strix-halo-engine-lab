@@ -27,3 +27,24 @@ The host regression cases cover wide passes, score ordering, split verification
 and profile admission. Compiler, native token/logit/state identity and workload
 gates for the changed tree remain required; these contracts claim no new speed
 measurement or device qualification.
+
+## Cohort service
+
+The opt-in cohort route binds the shared decoder, phase-program co-forward,
+burst gearbox and paged lookup through family hooks. Draft offers retain their
+queued submission and bounded window. `dflash` accepts `on`, `auto` and `off`.
+`STRIX_SERVE_CO_FORWARD=1` requests the shared FAST/TURBO phase program; EXACT
+keeps it off. Burst and paged lookup retain their shared explicit controls,
+`STRIX_BLOCK_DRAFT_BURST` and `STRIX_PAGED_TRIGRAM_LOOKUP`.
+
+`STRIX_G4_SERVE_PREFIX` defaults on for batched serving. Retention uses at most
+16 entries and `STRIX_G4_SERVE_PREFIX_MB` MiB (default 4096). The adapter retains
+only states whose backend prefill matches decode and whose complete payload is
+known. Reuse requires a matching committed token prefix and a seedable drafter;
+otherwise the request starts fresh. A byte budget never changes context or slots.
+
+`--serve-route cohort` or `STRIX_G4_SERVE_COHORT=1` selects this route;
+`--serve-route coordinator` or `STRIX_G4_SERVE_COHORT=0` preserves the incumbent
+route. Automatic route promotion is pending complete serving tests. Thinking
+budget continuation, complete-turn caching, input continuation and feature
+exports retain their existing route contracts.

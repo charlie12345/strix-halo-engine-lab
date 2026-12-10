@@ -92,6 +92,31 @@ public:
     // true when the factory's sessions draft at more than one live stream (MTP); DFlash drafts at C1 only.
     [[nodiscard]] bool multi_stream_drafts() const { return multi_stream_; }
 
+    // Retained prefixes (FixedKvCohort restore / capture, the shared decoder's CohortRequest::reuse / retain): the
+    // committed state of a finished request is kept (a StreamState fork, LRU within max_entries and max_bytes) and a
+    // later prompt that starts with exactly those tokens begins from a fork of it (a conversation's next turn).
+    // Exactness: a retained state holds decode rows, and a later prompt's solo run would write the same positions with
+    // prefill_rows, so a state is retained only where the backend's prefill rows equal its decode rows
+    // (Backend::prefill_matches_decode); elsewhere capture keeps nothing and every request prefills its whole prompt.
+    // A drafter is seeded at the restored frontier (DraftSession::seed); one that cannot be seeded declines the
+    // restore and the request starts fresh. Disabled (the default of this class): restore returns 0, capture keeps
+    // nothing: the incumbent calls.
+    struct PrefixPolicy {
+        bool enabled = false;
+        std::size_t max_entries = 16;
+        std::uint64_t max_bytes = 0;
+    };
+    struct PrefixStats {
+        std::uint64_t restored = 0, restored_rows = 0, missed = 0, declined = 0, captured = 0, skipped = 0, evicted = 0;
+        std::uint64_t bytes = 0;
+        std::size_t entries = 0;
+    };
+    void set_prefix_policy(const PrefixPolicy& policy);
+    [[nodiscard]] const PrefixPolicy& prefix_policy() const noexcept { return prefix_; }
+    [[nodiscard]] const PrefixStats& prefix_stats() const noexcept { return prefix_stats_; }
+    [[nodiscard]] std::uint64_t restore_slot(std::uint32_t slot, std::span<const std::uint32_t> prompt);
+    void capture_slot(std::uint32_t slot, std::span<const std::uint32_t> committed);
+
     // Diagnostics (host tests): backend calls this adapter issued.
     struct Calls {
         std::uint64_t forward = 0, forward_rows = 0, prefill = 0, prefill_rows = 0, prefill_batch = 0;
@@ -102,7 +127,11 @@ public:
 
 private:
     struct Slot;
+    struct Retained;
     Slot& slot(std::uint32_t index);
+    void bind_draft(Slot& s);
+    void keep_hidden(Slot& s, std::span<const float> row);
+    void evict_prefixes();
     [[nodiscard]] std::uint32_t proposal_room(const Slot& slot, std::uint32_t room) const;
     void start(Slot& s);
     void prompt_rows(Slot& s, std::size_t count);
@@ -128,6 +157,9 @@ private:
     ForwardResult staged_;
     std::vector<std::uint32_t> staged_picks_;
     Calls calls_;
+    PrefixPolicy prefix_;
+    PrefixStats prefix_stats_;
+    std::vector<Retained> retained_;  // most recently used first
 };
 
 using Gemma4Cohort = strix::serve::FixedKvCohort<Gemma4CohortDecoder>;

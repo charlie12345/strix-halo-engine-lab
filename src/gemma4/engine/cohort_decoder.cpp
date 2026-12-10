@@ -75,6 +75,10 @@ struct Gemma4CohortDecoder::Slot {
     std::size_t staged_row = 0;
     std::uint64_t staged_position = 0;
     std::uint32_t staged_rows = 0;
+    // The final hidden row of the last committed position, kept while the drafter reads hidden rows (a retained
+    // prefix seeds the next drafter with it).
+    std::vector<float> last_hidden;
+    bool restored = false;  // started from a retained prefix: the first prefill call continues it
     void reset() {
         tx.reset();
         if (draft) draft->discard();
@@ -84,7 +88,16 @@ struct Gemma4CohortDecoder::Slot {
         has_pending = false;
         proposal.reset();
         staged_rows = 0;
+        last_hidden.clear();
+        restored = false;
     }
+};
+
+struct Gemma4CohortDecoder::Retained {
+    std::vector<std::uint32_t> tokens;        // the committed tokens [0, F)
+    std::shared_ptr<const StreamState> state; // a fork at F
+    std::vector<float> hidden;                // the final hidden row of position F - 1 (empty: not kept)
+    std::uint64_t bytes = 0;
 };
 
 Gemma4CohortDecoder::Gemma4CohortDecoder(Backend& backend, DraftFactory drafts, std::uint32_t draft_k)
@@ -146,13 +159,121 @@ void Gemma4CohortDecoder::start(Slot& s) {
     s.state = backend_.create_stream(prompt + s.max_tokens);
     require(s.state && s.state->frontier() == 0U, "backend must provide a fresh stream");
     s.state->bind_request(prompt, 1U);
+    bind_draft(s);
+}
+
+void Gemma4CohortDecoder::bind_draft(Slot& s) {
     if (device_drafts() && !s.sampled && s.mode != DraftMode::off && dflash::enabled_from_environment()) s.draft = drafts_();
     if (s.draft) s.draft->attach(*s.state);
 }
 
+void Gemma4CohortDecoder::keep_hidden(Slot& s, std::span<const float> row) {
+    if (prefix_.enabled && demand(s.draft.get()) != HiddenDemand::none) s.last_hidden.assign(row.begin(), row.end());
+}
+
+void Gemma4CohortDecoder::set_prefix_policy(const PrefixPolicy& policy) {
+    prefix_ = policy;
+    if (!prefix_.enabled) retained_.clear();
+    evict_prefixes();
+}
+
+void Gemma4CohortDecoder::evict_prefixes() {
+    std::uint64_t bytes = 0;
+    std::size_t keep = 0;
+    for (; keep < retained_.size() && keep < prefix_.max_entries; ++keep) {
+        if (retained_[keep].bytes > prefix_.max_bytes - bytes) break;
+        bytes += retained_[keep].bytes;
+    }
+    prefix_stats_.evicted += retained_.size() - keep;
+    retained_.resize(keep);
+    prefix_stats_.bytes = bytes;
+    prefix_stats_.entries = keep;
+}
+
+std::uint64_t Gemma4CohortDecoder::restore_slot(std::uint32_t index, std::span<const std::uint32_t> prompt) {
+    auto& s = slot(index);
+    if (!prefix_.enabled || !s.bound || !backend_.prefill_matches_decode()) return 0U;
+    contract(std::equal(prompt.begin(), prompt.end(), s.prompt.begin(), s.prompt.end()),
+             "Gemma4 cohort: a restore of another prompt than the slot's request");
+    // The longest retained prefix that leaves the last prompt row to a prefill or decode call.
+    std::size_t best = retained_.size();
+    for (std::size_t i = 0; i < retained_.size(); ++i) {
+        const auto& tokens = retained_[i].tokens;
+        if (tokens.size() + 1U > prompt.size() || !std::equal(tokens.begin(), tokens.end(), prompt.begin())) continue;
+        if (best == retained_.size() || tokens.size() > retained_[best].tokens.size()) best = i;
+    }
+    if (best == retained_.size()) {
+        ++prefix_stats_.missed;
+        return 0U;
+    }
+    const auto rows = retained_[best].tokens.size();
+    s.reset();
+    const auto request = static_cast<std::uint32_t>(s.prompt.size());
+    auto state = retained_[best].state->fork(request + s.max_tokens);
+    if (!state || state->frontier() != rows) {
+        ++prefix_stats_.declined;
+        return 0U;
+    }
+    s.generation = ++generation_;
+    s.state = std::move(state);
+    s.state->bind_request(request, 1U);
+    bind_draft(s);
+    if (s.draft) {
+        // The drafter must hold exactly the context of the restored rows; one that cannot be seeded starts fresh.
+        const bool wants_hidden = demand(s.draft.get()) != HiddenDemand::none;
+        const auto& hidden = retained_[best].hidden;
+        if ((wants_hidden && hidden.empty()) ||
+            !s.draft->seed(std::span<const std::uint32_t>(s.prompt).first(rows + 1U),
+                           wants_hidden ? std::span<const float>(hidden) : std::span<const float>{})) {
+            s.reset();
+            ++prefix_stats_.declined;
+            return 0U;
+        }
+        if (wants_hidden) s.last_hidden = hidden;
+    }
+    s.processed = rows;
+    s.restored = true;
+    if (s.processed + 1U == s.prompt.size()) {
+        s.pending = s.prompt.back();
+        s.has_pending = true;
+    }
+    std::rotate(retained_.begin(), retained_.begin() + static_cast<std::ptrdiff_t>(best),
+                retained_.begin() + static_cast<std::ptrdiff_t>(best) + 1);
+    ++prefix_stats_.restored;
+    prefix_stats_.restored_rows += rows;
+    return rows;
+}
+
+void Gemma4CohortDecoder::capture_slot(std::uint32_t index, std::span<const std::uint32_t> committed) {
+    auto& s = slot(index);
+    if (!prefix_.enabled) return;
+    const auto skip = [&] { ++prefix_stats_.skipped; };
+    // Decode rows stand in for a later prompt's prefill rows only where the two are the same bytes.
+    if (!backend_.prefill_matches_decode() || !s.state || s.tx) return skip();
+    const auto rows = s.state->frontier();
+    if (rows == 0U || committed.size() < rows) return skip();
+    const bool wants_hidden = demand(s.draft.get()) != HiddenDemand::none;
+    if (wants_hidden && s.last_hidden.empty()) return skip();
+    auto state = s.state->fork(static_cast<std::uint32_t>(rows));
+    if (!state) return skip();
+    // A state that cannot state its bytes is not charged to a budget, so it is not kept.
+    const auto payload = state->retained_bytes();
+    if (!payload || *payload > prefix_.max_bytes) return skip();
+    Retained entry;
+    entry.tokens.assign(committed.begin(), committed.begin() + static_cast<std::ptrdiff_t>(rows));
+    entry.state = std::move(state);
+    if (wants_hidden) entry.hidden = s.last_hidden;
+    entry.bytes = *payload + entry.tokens.size() * sizeof(std::uint32_t) + entry.hidden.size() * sizeof(float);
+    std::erase_if(retained_, [&](const Retained& other) { return other.tokens == entry.tokens; });
+    retained_.insert(retained_.begin(), std::move(entry));
+    ++prefix_stats_.captured;
+    evict_prefixes();
+}
+
 void Gemma4CohortDecoder::prefill_slot(std::uint32_t index, std::span<const std::uint32_t> tokens, bool first) {
     auto& s = slot(index);
-    if (first) start(s);
+    if (first && !s.restored) start(s);
+    s.restored = false;
     contract(bool(s.state), "Gemma4 cohort: prefill of a slot that has not started");
     contract(s.processed + tokens.size() + 1U <= s.prompt.size() &&
                  std::equal(tokens.begin(), tokens.end(), s.prompt.begin() + static_cast<std::ptrdiff_t>(s.processed)),
@@ -224,6 +345,7 @@ void Gemma4CohortDecoder::finish_chunk(Slot& s, KvTxn& tx, const PrefillRows& ro
         staged += count;
     };
     if (s.draft) stage();
+    if (hidden && hidden_rows.size() >= width) keep_hidden(s, hidden_rows.last(width));
     tx.commit(n);
     if (s.draft) {
         s.draft->publish();
@@ -253,6 +375,7 @@ void Gemma4CohortDecoder::prompt_pass(Slot& s, std::size_t n) {
         next.push_back(s.prompt[s.processed + r + 1U]);
     }
     if (s.draft) stage_context(s, out, 0, n, next, positions);
+    if (hidden) keep_hidden(s, std::span<const float>(out.hidden).last(std::size_t(backend_.config().hidden)));
     tx->commit(n);
     if (s.draft) s.draft->publish();
     s.processed += n;
@@ -374,6 +497,10 @@ void Gemma4CohortDecoder::decode_slots(std::span<const std::uint32_t> slots, std
     for (std::size_t row = 0; row < slots.size(); ++row) {
         auto& s = slot(slots[row]);
         if (s.draft) stage_context(s, out, row, 1U, top.subspan(row, 1U), std::span(positions).subspan(row, 1U));
+        if (demand(s.draft.get()) != HiddenDemand::none) {
+            const auto width = std::size_t(backend_.config().hidden);
+            keep_hidden(s, std::span<const float>(out.hidden).subspan(row * width, width));
+        }
         txs[row]->commit(1U);
         txs[row].reset();
         if (s.draft) s.draft->publish();
@@ -450,6 +577,10 @@ void Gemma4CohortDecoder::commit_slot_rows(std::span<const strix::serve::SlotRow
         for (std::uint32_t r = 0; r < kept; ++r) positions.push_back(s.staged_position + r);
         const auto next = std::span<const std::uint32_t>(staged_picks_).subspan(s.staged_row, kept);
         if (s.draft) stage_context(s, staged_, s.staged_row, kept, next, positions);
+        if (demand(s.draft.get()) != HiddenDemand::none) {
+            const auto width = std::size_t(backend_.config().hidden);
+            keep_hidden(s, std::span<const float>(staged_.hidden).subspan((s.staged_row + kept - 1U) * width, width));
+        }
         s.tx->commit(kept);
         s.tx.reset();
         if (s.draft) s.draft->publish();
@@ -478,7 +609,7 @@ void Gemma4CohortDecoder::propose_slots(std::span<const strix::serve::CohortProp
         lane.room = proposal_room(s, lane.room);
         if (!lane.room || lane.output != strix::serve::CohortOutput::greedy ||
             lane.position != s.state->frontier() || lane.pending != s.pending) continue;
-        offers[count++] = {s.draft.get(), lane, true};
+        offers[count++] = {s.draft.get(), lane, false};
     }
     strix::serve::collect_host_draft_round(std::span(offers).first(count), std::span(replies).first(count));
     for (std::size_t i = 0; i < count; ++i) {
@@ -538,7 +669,8 @@ void Gemma4CohortDecoder::prefill_slots(std::span<const strix::serve::CohortProm
     const bool group_requested = strix::serve::prefill_group_auto_requested();
     for (const auto& member : members) {
         auto& s = slot(member.lane);
-        if (member.first) start(s);
+        if (member.first && !s.restored) start(s);
+        s.restored = false;
         contract(bool(s.state), "Gemma4 cohort: grouped prefill of a slot that has not started");
         const auto n = prompt_chunk_rows(s.prompt.size(), s.processed, s.state->frontier(), chunk_);
         const bool one_chunk = member.first && n == member.tokens.size() && n > 8U && used + n <= chunk_ &&

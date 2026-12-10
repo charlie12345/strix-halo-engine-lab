@@ -198,7 +198,9 @@ struct PreparedBf16StepPolicy : Policy {
         const std::uint32_t* device_position;
     };
 
-    __device__ static unsigned bind_device_step(Args& args) {
+    // Always inlined, as every bind_device_step(Args&) of this header: the kernel passes its own by-value Args by
+    // reference, so an outlined call would keep the whole Args in private memory (see PreparedBf16StepEpiloguePolicy).
+    __device__ __forceinline__ static unsigned bind_device_step(Args& args) {
         args.first_position = *args.device_position;
         return step_key_splits(args.first_position, args.rows, args.window, args.split_fill);
     }
@@ -271,7 +273,9 @@ struct PreparedBf16BlockPolicy : Policy {
         return block_key_split_plan(args.first_position, args.rows, args.window, RowWindow);
     }
 
-    __device__ static unsigned bind_device_step(Args& args) {
+    // Always inlined (the drafter block replays of DFlash and DSpark bind through here): same reason as the step
+    // policies above.
+    __device__ __forceinline__ static unsigned bind_device_step(Args& args) {
         if (args.position) args.first_position = *args.position;
         if (!Policy::valid(args)) return 0U;
         if constexpr (Split) return key_split_plan(args).splits;

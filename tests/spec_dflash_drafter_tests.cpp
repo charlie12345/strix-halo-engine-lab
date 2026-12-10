@@ -372,7 +372,7 @@ void resident_round_launch_plan() {
           "context pass rows: incumbent 256, widened up to the target's dense rows");
     check(ResidentPlan(c, 200058U, 128U, row_ops::kMaxTopK, true, 512U).context_chunk == 128U,
           "a widened pass never exceeds the dense rows");
-    for (const auto [lanes, launches] : {std::pair{1U, 2U}, std::pair{16U, 2U}, std::pair{17U, 2U},
+    for (const auto& [lanes, launches] : {std::pair{1U, 2U}, std::pair{16U, 2U}, std::pair{17U, 2U},
                                          std::pair{64U, 2U}, std::pair{65U, 4U}})
         check(ResidentPlan::attention_launches(lanes) == launches, "block store + flash launches per layer");
     // `lanes` lanes share `rows` newly committed rows (first lanes take the remainder), each from its own frontier.

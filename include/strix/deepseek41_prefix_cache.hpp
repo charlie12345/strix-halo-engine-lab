@@ -57,6 +57,9 @@
 // The disk tier keeps this: index updates happen at the call (not when a write completes); after a restart the ranks
 // exchange inventory() and keep the common entries (retain); a read that fails on either rank makes both forget() the
 // path and run the prompt as a miss (load() does not change the cache; use() does, after both ranks agree).
+// What the calls cannot keep equal is a local resource failure (an allocation the other rank got): the ranks exchange
+// each insert's outcome per tier and each lookup's result, and settle on the entry both hold or on a miss for both
+// (strix/deepseek41_prefix_lockstep.hpp: insert_tiers / withdraw / drop are its primitives).
 namespace strix::deepseek41 {
 
 #ifdef STRIX_DS41_PREFIX_IO_TESTING
@@ -88,8 +91,11 @@ struct PrefixCacheStats {
     std::uint64_t bytes = 0, blocks = 0, snapshots = 0;
     std::uint64_t lookups = 0, hits = 0, hit_tokens = 0, inserts = 0, evicted_snapshots = 0, evicted_blocks = 0, refused = 0;
     std::uint64_t capture_checks = 0, capture_bypasses = 0, capture_predicted_peak = 0, host_ceiling_bytes = 0;
+    std::uint64_t ram_dropped = 0;  // RAM snapshots removed by forget()
     std::uint64_t export_bytes = 0, export_inrun = 0, export_run = 0, export_handoff = 0, export_session = 0;
     std::uint64_t row_layers = 0, planned_splits = 0;
+    // two-rank lockstep repairs (serving): inserts one rank stored and withdrew, prompts whose snapshots both dropped
+    std::uint64_t lockstep_withdrawals = 0, lockstep_drops = 0;
     // disk tier
     std::uint64_t disk_bytes = 0, disk_blocks = 0, disk_snapshots = 0;
     std::uint64_t disk_hits = 0, disk_evicted_snapshots = 0, disk_evicted_blocks = 0, disk_refused = 0, disk_dropped = 0;
@@ -120,6 +126,13 @@ struct PrefixDiskItem {
     std::uint32_t kind = 0, depth = 0;
     std::uint64_t digest = 0;
     friend bool operator==(const PrefixDiskItem&, const PrefixDiskItem&) = default;
+};
+
+// What an insert stored, per tier (PrefixCache::insert_tiers): the two ranks compare it.
+struct PrefixInsertResult {
+    bool ram = false, disk = false;
+    [[nodiscard]] bool any() const noexcept { return ram || disk; }
+    friend bool operator==(const PrefixInsertResult&, const PrefixInsertResult&) = default;
 };
 
 // A file of the disk tier could not be read or did not verify.
@@ -166,8 +179,9 @@ public:
     // load() + use().
     [[nodiscard]] AttentionState state(std::span<const std::uint32_t> tokens, std::uint32_t position, std::uint64_t key,
                                        std::uint8_t route = 0);
-    // Drops the disk entries of the blocks of tokens[0, position) (and their snapshots, and what hangs below them):
-    // after a failed read, on both ranks.
+    // Drops the entries of the blocks of tokens[0, position) (and their snapshots, and what hangs below them) from the
+    // RAM tier and the disk tier: after a failed read or a lookup the ranks do not share, on both ranks.  The next
+    // lookup of that prefix is a miss whichever tier held it (stats: ram_dropped snapshots, disk_dropped entries).
     void forget(std::span<const std::uint32_t> tokens, std::uint32_t position, std::uint8_t route = 0);
     // Inserts what `s` (an exported state at a block boundary, s.tokens its prompt, s.next_token its greedy token) adds:
     // the blocks the cache lacks and the snapshot at s.position (an existing one is only made most recently used), in
@@ -176,6 +190,16 @@ public:
     // kv_from is not inserted. Evicts least recently used snapshots to stay within each budget; false when neither tier
     // took it (it cannot fit, or the position is not a block boundary).
     bool insert(const AttentionState& s, std::uint64_t logits_fnv, std::uint32_t kv_from = 0);
+    // insert(), with the outcome of each tier. A RAM allocation that fails is a refusal of that tier (counted in
+    // stats().refused), not an exception: the cache is unchanged by it apart from the room already made.
+    PrefixInsertResult insert_tiers(const AttentionState& s, std::uint64_t logits_fnv, std::uint32_t kv_from = 0);
+    // Takes back an insert the peer rank could not make: the snapshot at s.position leaves the named tiers, with the
+    // blocks only it needed. A tier that does not hold it is left alone.
+    void withdraw(const AttentionState& s, bool ram, bool disk);
+    // Every snapshot at a block boundary of tokens[0, position) leaves both tiers, with the blocks only they needed
+    // (the disk entries of the path as forget() drops them): after the ranks found other entries for one prompt.
+    // Blocks a deeper or branching snapshot still needs stay; a later insert completes what a rank lacks.
+    void drop(std::span<const std::uint32_t> tokens, std::uint32_t position, std::uint8_t route = 0);
     // Deepest block boundary <= position whose blocks of tokens are held by every tier (a session snapshot's kv_from).
     [[nodiscard]] std::uint32_t covered(std::span<const std::uint32_t> tokens, std::uint32_t position, std::uint8_t route = 0) const;
     void clear();      // both tiers (the files are deleted)

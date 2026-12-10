@@ -17,6 +17,11 @@ struct ServeCapacity {
     // Unknown is null, never an invented amount of allocatable KV memory.
     std::optional<std::uint64_t> kv_bytes_free;
     std::uint64_t queue_depth = 0;
+    // The layout of the KV store kv_bytes_free counts: the bytes one context position takes in it and its size.
+    // A replica router that reserves KV per estimated token reads them (strix-router --kv-bytes-per-token worker).
+    // 0 = not published. The status carries them only beside a kv_bytes_free: a credit per token without a free
+    // amount to spend it against would make every placement look too large.
+    std::uint64_t kv_bytes_per_token = 0, kv_bytes_total = 0;
 };
 
 // Reports only the KV allocations of usable, materialized slots. Lazy growth is not a KV credit.
@@ -26,6 +31,19 @@ struct ServeCapacity {
     const auto idle = slots > running ? slots - running : 0U;
     if (kv_bytes_per_slot && (idle == 0U || *kv_bytes_per_slot <= UINT64_MAX / idle))
         capacity.kv_bytes_free = idle * *kv_bytes_per_slot;
+    return capacity;
+}
+
+// A worker whose slots share one KV pool of `pool_positions` positions in `pool_bytes` bytes: the pool's free bytes
+// and its layout. The bytes per position are rounded up (and include the pool's own slack), so the credit a router
+// reserves for a token is never below what the token takes. A pool without positions publishes no layout.
+[[nodiscard]] inline ServeCapacity pooled_kv_capacity(std::uint64_t slots, std::uint64_t running, std::uint64_t queued,
+    std::uint64_t pool_free_bytes, std::uint64_t pool_bytes, std::uint64_t pool_positions) {
+    ServeCapacity capacity{slots, running, pool_free_bytes, queued};
+    if (pool_positions != 0U && pool_bytes != 0U) {
+        capacity.kv_bytes_per_token = pool_bytes / pool_positions + (pool_bytes % pool_positions != 0U ? 1U : 0U);
+        capacity.kv_bytes_total = pool_bytes;
+    }
     return capacity;
 }
 

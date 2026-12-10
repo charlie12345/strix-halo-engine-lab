@@ -68,6 +68,9 @@ struct Command {
     std::optional<profile::multi_device::Decision> placement = {};   // also set when a native --profile skips the preset
     std::string backend = {};   // the route's backend (hip | cuda)
     bool native_resolution = false;
+    // --pair-mode the launcher resolved for a family whose engine does not read the option (strix-pair-mode/v1,
+    // the receipt strix-serve writes for the same request). Unset when the engine or strix-serve resolves it.
+    std::optional<serve::Json> pair_mode = {};
 };
 using ExecutableExists = std::function<bool(const std::filesystem::path&)>;
 

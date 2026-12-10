@@ -123,6 +123,16 @@ SITE_TIERS = {
     "STRIX_HC_COHORT_WMMA": "fast",
     # docs/engine/prefill/teacher-forced-tiled-prefill.md: step scope of the FAST A8 envelope union.
     "STRIX_PROMPT_A8_ENVELOPE_MIN_ROWS": "fast",
+    # docs/engine/paged-kv-binding.md, include/strix/paged_levers.hpp. Opt-in candidates (default off / unset).
+    # The mode is listed at the lowest tier that admits a bound value (exact_bf16, a permutation of the canonical
+    # BF16 rows); kv_tier_refusal() refuses fast_f16v / fast_hybrid_int8 below FAST and turbo_int8 below TURBO.
+    "STRIX_PAGED_KV_MODE": "exact",
+    # Parameters of fast_hybrid_int8 only; both enter its identity (kv-int8-hybrid-s<S>-r<R>-v1).
+    "STRIX_PAGED_KV_SINK_PAGES": "fast",
+    "STRIX_PAGED_KV_RECENT_PAGES": "fast",
+    # Drafts only (the target verifies every token); FAST and TURBO admit it, EXACT declines it until an identity
+    # receipt covers its verify windows (the rule of the suffix-copy family it owns).
+    "STRIX_PAGED_TRIGRAM_LOOKUP": "fast",
 }
 
 

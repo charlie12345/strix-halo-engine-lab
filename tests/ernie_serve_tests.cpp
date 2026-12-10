@@ -118,6 +118,37 @@ void shell_tests(const std::filesystem::path& root) {
     check(local.code == 0 && contains(local.out, "\"world\":1") && contains(local.out, "\"http_slots\":{\"value\":8") &&
           contains(local.out, "\"prefix_cache\":false") && contains(local.out, "\"rank\":{\"value\":0"),
           "local HTTP route resolves rank and slots: " + local.out + local.error);
+    check(contains(local.out, "\"prefix_cache_reason\":\"off (--prefix-cache off)\"") &&
+          contains(local.out, "\"prefix_cache_requested\":{\"value\":false,\"origin\":\"cli\"}"),
+          "an operator's --prefix-cache off is reported as such: " + local.out);
+    // The layer pair keeps nothing between requests: --prefix-cache on (the default) is reported off with its reason,
+    // an explicit "on" gets a warning line, and reuse that runs or was switched off by the operator gets no line.
+    const auto pair_cache = invoke({"serve", "--registry-root", r, "--model", model, "--", "--print-effective-config"}, host);
+    check(pair_cache.code == 0 && contains(pair_cache.out, "\"world\":2") && contains(pair_cache.out, "\"prefix_cache\":false") &&
+          contains(pair_cache.out, "\"prefix_cache_reason\":\"off (world 2)") &&
+          contains(pair_cache.out, "\"prefix_cache_requested\":{\"value\":true,\"origin\":\"builtin\"}"),
+          "the pair reports prefix_cache off with its reason: " + pair_cache.out + pair_cache.error);
+    {
+        const auto pair_default = e::parse_options(std::vector<std::string>{});
+        const auto pair_on = e::parse_options(std::vector<std::string>{"--world", "2", "--prefix-cache", "on"});
+        const auto pair_off = e::parse_options(std::vector<std::string>{"--world", "2", "--prefix-cache", "off"});
+        const auto one = e::parse_options(std::vector<std::string>{"--world", "1", "--profile", "exact"});
+        const auto status = e::prefix_cache_status(pair_on);
+        check(!status.active && status.ignored && contains(status.reason, "off (world 2)"), "the pair cannot honour --prefix-cache on");
+        check(contains(e::prefix_cache_notice(pair_default), "ernie: prefix_cache off (world 2)") &&
+              !contains(e::prefix_cache_notice(pair_default), "warning"), "the pair's default gets the startup line");
+        check(contains(e::prefix_cache_notice(pair_on), "warning: --prefix-cache on has no effect") &&
+              contains(e::prefix_cache_notice(pair_on), "off (world 2)"), "an explicit --prefix-cache on gets the warning");
+        check(e::prefix_cache_notice(pair_off).empty() && !e::prefix_cache_status(pair_off).ignored &&
+              contains(e::effective_config(pair_off).dump(), "\"prefix_cache_reason\":\"off (--prefix-cache off)\""),
+              "--prefix-cache off on the pair is the operator's choice: no line");
+        check(e::prefix_cache_status(one).active && e::prefix_cache_notice(one).empty() &&
+              contains(e::effective_config(one).dump(), "\"prefix_cache\":true") &&
+              contains(e::effective_config(one).dump(), "\"prefix_cache_reason\":\"on\""), "one node keeps reuse on, no line");
+        const auto caps = e::prefix_cache_capability(pair_on).dump();
+        check(contains(caps, "{\"active\":false,\"reason\":\"off (world 2)"), "capabilities name the inactive prefix cache: " + caps);
+        check(contains(e::prefix_cache_capability(one).dump(), "{\"active\":true,\"reason\":\"on\"}"), "capabilities name the active one");
+    }
     const auto native_kv = invoke({"serve", "--registry-root", r, "--model", model, "--",
                                    "--profile", "fast", "--kv=bf16", "--print-effective-config"}, host);
     check(native_kv.code == 0 && contains(native_kv.out, "\"kv\":{\"precision\":\"bf16\",\"native\":\"bf16\",\"source\":\"explicit\"") &&
@@ -312,6 +343,9 @@ void prefill_identity_binding() {
           "rank and HTTP resolve and report the same W4A4 masks and program");
     check(contains(e::effective_config(fast).dump(), "\"prefix_cache\":false"),
           "W4A4 disables reuse from exact prefixes");
+    check(contains(e::effective_config(fast).dump(), "\"prefix_cache_reason\":\"off (approximate prefill)") &&
+          contains(e::prefix_cache_notice(fast), "warning: --prefix-cache on has no effect"),
+          "W4A4 names why reuse is off");
 
     bool refused = false;
     try {

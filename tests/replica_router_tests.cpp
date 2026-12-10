@@ -162,6 +162,157 @@ void session_stickiness() {
     router.finished(0, request("y", "conv-1"));
 }
 
+// Two session ids that share a table slot must not replace each other, a control request never writes a binding
+// and a deleted session is forgotten.
+void session_table() {
+    // A table of 8 slots holds 8 sessions, whatever their hashes (direct-mapped, 8 ids in 8 slots collide).
+    ReplicaRouter router(2, 8, 64);
+    std::vector<std::string> ids;
+    for (int i = 0; i < 8; ++i) ids.push_back("conversation-" + std::to_string(i));
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        // Steer session i to replica i % 2 by load.
+        const std::vector<ReplicaState> steer{replica(i % 2 ? 4 : 0), replica(i % 2 ? 0 : 4)};
+        require(router.place(request("turn 1", ids[i]), steer) == i % 2, "a new session is placed by load");
+        router.finished(i % 2, request("turn 1", ids[i]));
+    }
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        // The load now points the other way: only the binding can return the session to its replica.
+        const std::vector<ReplicaState> opposite{replica(i % 2 ? 0 : 4), replica(i % 2 ? 4 : 0)};
+        require(router.place(request("turn 2", ids[i]), opposite) == i % 2 && router.last_reason() == RouteReason::session,
+            "every session of a full table still returns to its replica");
+        router.finished(i % 2, request("turn 2", ids[i]));
+        require(router.session_replica(ids[i]) == i % 2, "the binding is readable");
+    }
+    // A ninth session takes the place of the least recently used one, not of an arbitrary hash neighbour.
+    const std::vector<ReplicaState> idle{replica(0), replica(0)};
+    require(router.place(request("turn 3", ids[0]), idle) == 0, "session 0 is used again");
+    router.finished(0, request("turn 3", ids[0]));
+    require(router.place(request("new", "conversation-8"), idle) == 0, "a ninth session");
+    router.finished(0, request("new", "conversation-8"));
+    require(router.session_replica(ids[1]) == kNoReplica && router.session_replica(ids[0]) == 0 &&
+            router.session_replica("conversation-8") == 0, "the least recently used binding gives way");
+    for (std::size_t i = 2; i < ids.size(); ++i)
+        require(router.session_replica(ids[i]) == i % 2, "the other bindings are untouched");
+
+    // A control request follows a binding and never writes or moves one.
+    ReplicaRouter control_router(2, 64, 64);
+    auto command = request("", "ghost");
+    command.holds_slot = false;
+    require(control_router.place(command, idle) == 0 && control_router.last_reason() == RouteReason::load,
+        "a command for an unknown session is placed by load");
+    require(control_router.session_replica("ghost") == kNoReplica, "and leaves no binding (the worker may answer 404)");
+    std::vector<ReplicaState> states{replica(3), replica(0)};
+    require(control_router.place(request("hello", "ghost"), states) == 1, "the session's first generation is placed by load");
+    control_router.finished(1, request("hello", "ghost"));
+    states = {replica(0), replica(3)};
+    require(control_router.place(command, states) == 1 && control_router.last_reason() == RouteReason::session,
+        "a command follows the binding a generation made");
+    require(control_router.place(command, states, 0b10) == 0 && control_router.session_replica("ghost") == 1,
+        "a command that had to go elsewhere does not move the binding");
+    // Nor does a control request record its body as a cached prompt.
+    const auto body = prompt('T', 4, 'T', 4);
+    auto tokenize = request(body);
+    tokenize.holds_slot = false;
+    const auto at = control_router.place(tokenize, states);
+    require(at < 2 && control_router.matching_blocks(body, at) == 0, "a control request leaves no prefix behind");
+
+    // Front-end bindings: a session command that succeeded binds, a delete releases.
+    control_router.bind_session("restored", 1);
+    require(control_router.place(request("r", "restored"), states) == 1 && control_router.last_reason() == RouteReason::session,
+        "a bound session is followed");
+    control_router.finished(1, request("r", "restored"));
+    control_router.release_session("restored");
+    require(control_router.session_replica("restored") == kNoReplica &&
+            control_router.place(request("r", "restored"), states) == 0 && control_router.last_reason() == RouteReason::load,
+        "a released session is placed like a new one");
+    control_router.finished(0, request("r", "restored"));
+    control_router.bind_session("out of range", 7);
+    control_router.bind_session("", 0);
+    require(control_router.session_replica("out of range") == kNoReplica && control_router.session_replica("") == kNoReplica,
+        "invalid bindings are ignored");
+    // forget() drops the bindings of one replica only.
+    control_router.forget(1);
+    require(control_router.session_replica("ghost") == kNoReplica && control_router.session_replica("restored") == 0,
+        "a restarted replica loses its sessions, the other keeps its own");
+}
+
+// One conversation: `blocks` full 64-byte blocks, every one unique to (id, block).
+std::string conversation(std::size_t id, std::size_t blocks) {
+    std::string out;
+    for (std::size_t b = 0; b < blocks; ++b) {
+        std::string block = "conv " + std::to_string(id) + " block " + std::to_string(b) + " ";
+        block.resize(64, static_cast<char>('a' + (id + b) % 26));
+        out += block;
+    }
+    return out;
+}
+
+// The prefix table is direct-mapped and every request writes all its blocks, so under concurrent traffic some
+// blocks of a long conversation are always replaced by other prompts. The deepest recorded block proves the whole
+// prefix; a replaced block in front of it must not end the match.
+void chain_survives_overwritten_blocks() {
+    {
+        // One conversation, and unrelated traffic until its first block is gone while a deeper one is still there.
+        ReplicaRouter router(2, 64, 64);
+        const auto base = conversation(1000, 24);
+        std::vector<ReplicaState> states{replica(1), replica(0)};
+        require(router.place(request(base), states) == 1, "the conversation starts on replica 1");
+        router.finished(1, request(base));
+        require(router.matching_blocks(base, 1) == 24, "every block recorded");
+        states = {replica(0), replica(4)};
+        // A hole: a block whose slot another prompt took, in front of a block that is still recorded.
+        const auto hole = [&] {
+            const std::size_t deepest = router.matching_blocks(base, 1);
+            for (std::size_t d = 1; d < deepest; ++d)
+                if (router.matching_blocks(base.substr(0, d * 64), 1) != d) return deepest >= 12;
+            return false;
+        };
+        bool punched = false;
+        for (std::size_t other = 0; other < 64 && !punched; ++other) {
+            const auto noise = conversation(2000 + other, 1);
+            require(router.place(request(noise), states) == 0, "unrelated traffic goes to replica 0");
+            router.finished(0, request(noise));
+            punched = hole();
+        }
+        require(punched, "unrelated prompts replaced a block of the conversation and left a deeper one");
+        // The next turn: the same conversation plus two new blocks, both replicas equally loaded.
+        const auto next = base + conversation(1001, 2);
+        states = {replica(0), replica(0)};
+        require(router.place(request(next), states) == 1 && router.last_reason() == RouteReason::prefix,
+            "the turn returns to the replica that holds the conversation although a block in front of its deepest one was replaced");
+        router.finished(1, request(next));
+        require(router.matching_blocks(next, 1) == 26 && router.matching_blocks(next, 0) == 0, "and the chain is whole again");
+    }
+    // 64 interleaved conversations of 200 blocks each in the default 4096-slot table (12800 blocks for 4096 slots):
+    // every follow-up turn returns to the replica of its previous turn.
+    for (const WorkPolicy policy : {WorkPolicy::count, WorkPolicy::tokens, WorkPolicy::priced}) {
+        ReplicaRouterOptions options;
+        options.block_bytes = 64;
+        options.work = policy;
+        ReplicaRouter router(2, options);
+        constexpr std::size_t conversations = 64, blocks = 200;
+        std::vector<std::string> text(conversations);
+        const std::vector<ReplicaState> idle{replica(0), replica(0)};
+        for (std::size_t c = 0; c < conversations; ++c) {
+            text[c] = conversation(c, blocks);
+            const std::vector<ReplicaState> steer{replica(c % 2 ? 2 : 0), replica(c % 2 ? 0 : 2)};
+            require(router.place(request(text[c]), steer) == c % 2, "first turn placed by load");
+            router.finished(c % 2, request(text[c]));
+        }
+        std::size_t replaced = 0;
+        for (std::size_t c = 0; c < conversations; ++c)
+            replaced += router.matching_blocks(text[c].substr(0, 64), c % 2) == 0 ? 1U : 0U;
+        require(replaced >= conversations / 4, "the table is under pressure: many first blocks were replaced");
+        for (std::size_t turn = 1; turn <= 3; ++turn)
+            for (std::size_t c = 0; c < conversations; ++c) {
+                text[c] += conversation(1000 * turn + c, 2);
+                require(router.place(request(text[c]), idle) == c % 2 && router.last_reason() == RouteReason::prefix,
+                    "a long conversation keeps its replica under concurrent traffic");
+                router.finished(c % 2, request(text[c]));
+            }
+    }
+}
+
 void prefix_affinity() {
     ReplicaRouter router(2, 1024, 64);
     const auto base = prompt('A', 4, 'A', 4);
@@ -437,17 +588,85 @@ void idle_peer_guard() {
         "a long cached prefix on a decoding replica beats an idle peer");
     router.finished(0, job(third));
 
-    // A short prefix (512 tokens matched) is not worth a 2-vs-0 split.
+    // A short conversation (512 of its 768 prompt tokens cached) on a decoding replica stays warm too: the busy
+    // replica prefills 256 tokens, the idle one all 768. No fixed token count decides this any more.
     const std::string small_a = std::string(2 * 1024, 's') + std::string(1024, 'a');
     const std::string small_b = std::string(2 * 1024, 's') + std::string(1024, 'b');
-    ReplicaRouter second_router(2, options);
+    {
+        ReplicaRouter warm(2, options);
+        require(warm.place(job(small_a), states) == 0, "short conversation starts on replica 0");
+        // Still prefilling: its prompt is not cached yet, the idle peer takes the next request of the burst.
+        require(warm.place(job(small_b), states) == 1 && warm.last_reason() == RouteReason::load,
+            "a short shared prefix behind an unfinished prefill goes to the idle peer (no 2-vs-0)");
+        warm.finished(1, job(small_b));
+        warm.forget(1);
+        warm.first_token(0, job(small_a), 0.0);
+        require(warm.place(job(small_b), states) == 0 && warm.last_reason() == RouteReason::prefix,
+            "a short cached conversation is not thrown away for an idle peer");
+    }
+    // A prefix that is a small part of the prompt (a shared system prompt: 2 of 20 blocks) saves little: idle peer.
+    {
+        const std::string system_a = std::string(2 * 1024, 's') + std::string(18 * 1024, 'a');
+        const std::string system_b = std::string(2 * 1024, 's') + std::string(18 * 1024, 'b');
+        ReplicaRouter shared(2, options);
+        require(shared.place(job(system_a), states) == 0, "first request with the shared system prompt");
+        shared.first_token(0, job(system_a), 0.0);
+        require(shared.place(job(system_b), states) == 1 && shared.last_reason() == RouteReason::load,
+            "a short shared system prompt is not worth a 2-vs-0 split");
+    }
+    // A deployment may still state a minimum (--guard-min-prefix-tokens): below it the idle peer takes the request.
+    auto floor = options;
+    floor.guard_min_prefix_tokens = 4096;
+    ReplicaRouter second_router(2, floor);
     require(second_router.place(job(small_a), states) == 0, "short conversation starts on replica 0");
     second_router.first_token(0, job(small_a), 0.0);
     require(second_router.place(job(small_b), states) == 1 && second_router.last_reason() == RouteReason::load,
-        "below the prefix minimum the idle peer takes the request");
+        "below a stated prefix minimum the idle peer takes the request");
     // With both busy the guard is silent and the ordinary affinity rule applies again.
     require(second_router.place(job(small_b), states) == 1 && second_router.last_reason() == RouteReason::prefix,
         "no idle peer: prefix affinity as before");
+
+    // A warm 30k-token conversation with max_tokens 8192, at speeds where decode dominates the request (prefill
+    // 0.5 ms per token, decode 20 ms per token: 15 s of prefill against 164 s of decode). Replica 0 holds the
+    // conversation and decodes another request; replica 1 is idle. The decode is paid on either replica, so only
+    // the prefill decides: the warm replica keeps the turn. Priced as a whole request the ratio was 0.96 and the
+    // conversation moved to the idle peer on every turn, re-prefilling 30k tokens each time.
+    for (const double dilation : {0.0, 0.045}) {
+        auto priced = options;
+        priced.cohort_dilation = dilation;
+        ReplicaRouter long_router(2, priced);
+        std::vector<ReplicaState> measured{worker(16), worker(16)};
+        for (auto& state : measured) { state.ewma_prefill_ms_per_ktok = 500.0; state.ewma_ms_per_token = 20.0; }
+        const std::string history(30000 * 4, 'h');
+        const auto turn = [&](char tail) { return history + std::string(1024, tail); };
+        const std::string turn1 = turn('1'), turn2 = turn('2'), turn3 = turn('3'), unrelated(8 * 1024, 'u');
+        require(long_router.place(job(turn1, 8192), measured) == 0, "the conversation starts on replica 0");
+        long_router.first_token(0, job(turn1, 8192));
+        long_router.finished(0, job(turn1, 8192));
+        require(long_router.place(job(unrelated, 8192), measured, 0b10) == 0, "another request decodes on replica 0");
+        long_router.first_token(0, job(unrelated, 8192));
+        require(long_router.place(job(turn2, 8192), measured) == 0 && long_router.last_reason() == RouteReason::prefix,
+            "a warm conversation with a large max_tokens stays on its replica despite an idle peer");
+        long_router.first_token(0, job(turn2, 8192));
+        long_router.finished(0, job(unrelated, 8192));   // replica 0 now decodes the conversation's own last turn
+        require(long_router.place(job(turn3, 8192), measured) == 0 && long_router.last_reason() == RouteReason::prefix,
+            "and so does its next turn");
+        require(long_router.matching_blocks(turn3, 1) == 0, "the idle peer never re-prefilled the conversation");
+    }
+    // What differs still decides: a holder whose decode is much slower than the idle peer's loses the turn.
+    {
+        ReplicaRouter slow(2, options);
+        std::vector<ReplicaState> measured{worker(16), worker(16)};
+        measured[0].ewma_prefill_ms_per_ktok = measured[1].ewma_prefill_ms_per_ktok = 500.0;
+        measured[0].ewma_ms_per_token = 40.0;
+        measured[1].ewma_ms_per_token = 20.0;
+        const std::string history(8 * 1024, 'h');
+        const std::string turn1 = history + std::string(1024, '1'), turn2 = history + std::string(1024, '2');
+        require(slow.place(job(turn1, 8192), measured, 0b10) == 0, "the conversation starts on the slow replica");
+        slow.first_token(0, job(turn1, 8192));
+        require(slow.place(job(turn2, 8192), measured) == 1 && slow.last_reason() == RouteReason::load,
+            "a cached prompt does not hold a long generation on a replica that decodes at half the speed");
+    }
 
     // Guard off: the incumbent choice (affinity to the busy holder).
     options.idle_peer_guard = false;
@@ -457,12 +676,20 @@ void idle_peer_guard() {
     require(unguarded.place(job(small_b), states) == 0 && unguarded.last_reason() == RouteReason::prefix,
         "the guard has its own switch");
 
-    // The counting policy takes the guard as an option too (prefix minimum only: it prices nothing).
+    // The counting policy takes the guard as an option too. It sees no phase and prices nothing, so a matched
+    // prefix minimum is its whole test: 16 blocks unless the deployment states one.
     options.work = WorkPolicy::count;
     options.idle_peer_guard = true;
     ReplicaRouter counted(2, options);
     require(counted.place(job(small_a), states) == 0 && counted.place(job(small_b), states) == 1,
-        "guard with the counting policy");
+        "guard with the counting policy: 2 matched blocks are below its 16-block minimum");
+    ReplicaRouter counted_long(2, options);
+    require(counted_long.place(job(first), states) == 0 && counted_long.place(job(third), states) == 0 &&
+            counted_long.last_reason() == RouteReason::prefix, "32 matched blocks are above it");
+    options.guard_min_prefix_tokens = 256;
+    ReplicaRouter counted_low(2, options);
+    require(counted_low.place(job(small_a), states) == 0 && counted_low.place(job(small_b), states) == 0,
+        "a stated minimum replaces the default of the counting policy");
 }
 
 void slot_cap() {
@@ -1064,6 +1291,8 @@ int main() {
         work_aware_placement();
         test_pair_capacity();
         session_stickiness();
+        session_table();
+        chain_survives_overwritten_blocks();
         prefix_affinity();
         unhealthy_and_excluded();
         status_and_request_parsing();

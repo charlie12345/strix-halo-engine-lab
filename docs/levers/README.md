@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2025. Undocumented: 948. Unreferenced candidates: 202.
+Switches: 2033. Undocumented: 947. Unreferenced candidates: 201.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -202,7 +202,6 @@ Removal candidates, not proven dead.
 - `STRIX_SERVE_HOST_TIMING`
 - `STRIX_SERVE_KV_RELEASE_LOADED_MS`
 - `STRIX_SERVE_LOCAL_SLOT_PROPOSALS`
-- `STRIX_SERVE_PAIR_FORWARD_GRAPH`
 - `STRIX_SERVE_PLAIN_ROW_PLAN`
 - `STRIX_SERVE_PREFILL_ROUTE_LOOKAHEAD`
 - `STRIX_SERVE_PROMPT_ORDER`
@@ -903,6 +902,7 @@ Removal candidates, not proven dead.
 | `STRIX_GLM_MTP_DIRECT_HANDOFF` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_GLM_MTP_PINNED_REPLY` | flag | off | operational | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_GLM_OOM_SCORE_ADJ` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_GLM_PAIR_RUN_AHEAD` | text | site | profile | `docs/optimizations.md` |
 | `STRIX_GLM_PF_ATTN_QWIN` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_GLM_PF_ATTN_WMMA` | text | site | unclassified | `docs/models/glm-5.3/README.es.md` |
 | `STRIX_GLM_PF_ATTN_WMMA_T` | text | site | unclassified | `docs/optimizations.md` |
@@ -999,6 +999,7 @@ Removal candidates, not proven dead.
 | `STRIX_GLM_WD_SWAP_GIB` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GLM_WS_GUARD` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GLM_XB_PUBLISH` | text | site | unclassified | `docs/engine/optimization-table.md` |
+| `STRIX_GLM_XPORT_FMT` | text | site | profile | `docs/optimizations.md` |
 | `STRIX_GPU_PROBE` | text | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_GPU_PROFILE_DIR` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GSQ_PREFILL_F16` | text | site | profile | `docs/gsq-speed-profile.md` |
@@ -1248,6 +1249,7 @@ Removal candidates, not proven dead.
 | `STRIX_LOWBIT_FOLDED_SCALE` | text | site | profile | `docs/optimizations.json` |
 | `STRIX_LOWBIT_PACK` | text | site | unclassified | `docs/engine/lowbit-calibration.md` |
 | `STRIX_LOWBIT_ROWS_SELECT` | text | site | profile | `docs/optimizations.json` |
+| `STRIX_MINIMAX_XPORT_FMT` | text | site | profile | `docs/optimizations.md` |
 | `STRIX_MMATTN_INDEX_GRID` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MMATTN_PROJ_LDS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MMATTN_PROJ_RING` | text | site | unclassified | **UNDOCUMENTED** |
@@ -1554,6 +1556,10 @@ Removal candidates, not proven dead.
 | `STRIX_MTP_WINDOW_COST` | text | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_PAGED_ATTN_METADATA` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_PAGED_KV_FUSED_STORE` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_PAGED_KV_MODE` | choice | site | exact | `docs/engine/paged-kv-binding.md` |
+| `STRIX_PAGED_KV_RECENT_PAGES` | number | site | fast | `docs/engine/paged-kv-binding.md` |
+| `STRIX_PAGED_KV_SINK_PAGES` | number | site | fast | `docs/engine/paged-kv-binding.md` |
+| `STRIX_PAGED_TRIGRAM_LOOKUP` | flag | off | fast | `docs/engine/paged-kv-binding.md` |
 | `STRIX_PAIR_DECODE_RELAY` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_PAIR_FAILURE_NOTICE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_PAIR_LANE_OVERLAP` | flag | on | unclassified | `docs/models/ernie-5.5-flash-preview/device-pair.md` |
@@ -2123,7 +2129,7 @@ Removal candidates, not proven dead.
 | `STRIX_SERVE_OLLAMA` | flag | on | unclassified | `docs/engine/serving/ollama-api.md` |
 | `STRIX_SERVE_PACK_PROMPT_CHUNKS` | flag | site | unclassified | `docs/optimizations.json` |
 | `STRIX_SERVE_PAGED_PREFIX` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_SERVE_PAIR_FORWARD_GRAPH` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_SERVE_PAIR_FORWARD_GRAPH` | flag | on | unclassified | `docs/optimizations.md` |
 | `STRIX_SERVE_PLAIN_ROW_PLAN` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_PREFILL_GROUP` | text | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SERVE_PREFILL_GROUP_ROWS` | text | site | unclassified | **UNDOCUMENTED** |
@@ -2134,6 +2140,7 @@ Removal candidates, not proven dead.
 | `STRIX_SERVE_PROMPT_PIECES` | number | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_SERVE_PROMPT_SHARE` | number | site | unclassified | `docs/models/inkling2-mini/README.md` |
 | `STRIX_SERVE_QUALIFIED_SCHEDULE` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_SERVE_RANDOM_SEED` | flag | on | unclassified | `docs/engine/decode/sampled-decoding.md` |
 | `STRIX_SERVE_RECEIPT` | flag | off | unclassified | `docs/engine/serving/cycle-receipt.md` |
 | `STRIX_SERVE_RESIDENT_DRAFT_OVER_LOOKUP` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_RESIDENT_ESCAPE` | flag | off | unclassified | **UNDOCUMENTED** |

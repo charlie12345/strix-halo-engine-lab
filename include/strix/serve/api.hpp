@@ -95,6 +95,7 @@ struct ApiChatPrompt {
     std::shared_ptr<const session::EmbedTable> embeds = {};
     bool tools_off = false;  // tool_choice "none" (set by the shared layer): a call the model still emits is withheld
     std::vector<std::uint32_t> message_starts = {}; // proven against the final text/tokenizer binding
+    std::uint32_t session_anchor = 0;               // GenerationJob::session_anchor
 };
 
 // Terminal domain data is frozen after the accepted ticket finishes. Hooks never
@@ -126,9 +127,10 @@ struct ApiConfig {
     // like "none", they turn thinking off for the output parse; the effort itself still reaches the renderer.
     std::vector<std::string> thinking_off_efforts;
     std::string api_key;                     // empty: no authentication
-    // Requests with temperature > 0 on an engine without sampling: "greedy" runs them greedy and
-    // says so in the response, "reject" answers 400.
-    std::string sampling_policy = "greedy";
+    // Requests with temperature > 0 on an engine without sampling: "reject" (default) answers 400 naming the
+    // field; "greedy" is the explicit server-side fallback that runs them greedy and says so in the response
+    // (strix.sampling_requested / sampling_effective / note). A route sets "greedy" only from an operator flag.
+    std::string sampling_policy = "reject";
     std::optional<double> default_temperature, default_top_p, default_min_p;
     // Serial-generation families infer sampling from non-neutral filters when temperature is omitted.
     bool infer_filter_temperature = false;
@@ -184,6 +186,9 @@ struct ApiConfig {
     std::function<std::string(const ChatTemplateInput&)> chat_renderer;
     std::optional<std::uint64_t> prefix_intermediate_limit = {};
     std::uint32_t prefix_mark_block = 0; // 0: no verified message cuts requested by the engine
+    // The engine keeps a second session state before the generation header (GenerationJob::session_anchor): chat
+    // requests that name a session carry that mark. Off: no mark is computed and jobs are as before.
+    bool session_anchor = false;
     std::string prefix_mark_salt = {};  // renderer/cache namespace of this binding, when one is assigned
     std::function<AssistantOutput(const std::string& text, bool thinking, const Json& tools)> output_parser;
     std::string tool_call_marker = "<tool_call>";  // streaming: content from this marker on is kept for the tool parse
@@ -215,6 +220,11 @@ struct ApiConfig {
     std::function<void(const HttpRequest&, const Json&)> validate_request = {};
     std::function<void(const HttpRequest&, const Json&, GenerationJob&)> prepare_job = {};
     std::optional<std::uint64_t> default_seed = {};
+    // A sampled request (temperature > 0) without "seed" and without default_seed: true (default) draws a fresh
+    // seed per request, echoed as strix.seed with strix.seed_source "random", so a repeated request differs and the
+    // echoed seed replays it exactly; false keeps the command line's omitted seed (0). STRIX_SERVE_RANDOM_SEED=0
+    // selects false process-wide. An explicit seed (0 included) and temperature 0 are never affected.
+    bool random_omitted_seed = true;
     double maximum_temperature = 2.0;
     bool float_sampling_parameters = false;
     bool strict_context_limit = false;

@@ -127,9 +127,11 @@ public:
             // Appends leave the previous checkpoint's borrowed prefix intact.
             // Keep it if the replacement cannot fit alongside the other lanes.
             if (bytes == 0U || charge > budget || other_bytes > budget - charge) return;
-            forget_resident(lane);
+            // Capture before the lane's previous checkpoint goes: a capture that throws or returns another size
+            // stores nothing, and then the previous checkpoint must still be there.
             auto state = backend_.capture_lane_checkpoint(lane, key.size());
             if (state.size() != bytes) return;
+            forget_resident(lane);
             KeepCandidate candidate{lane_id, identity(lane), KeepKind::prompt_end,
                                     {key.begin(), key.end()}, key.size(), bytes};
             if (!cache_.prepare(std::move(candidate), std::move(state))) return;
@@ -154,6 +156,10 @@ public:
         (void)cache_.erase(id(lane), KeepEvict::replaced);
     }
 
+    // Kept entries and their charged bytes (paged home: shared prefix images; lane home: lane checkpoints).
+    [[nodiscard]] std::size_t entries() const noexcept { return paged_ ? paged_->size() : cache_.size(); }
+    [[nodiscard]] std::uint64_t retained_bytes() const noexcept { return paged_ ? paged_->bytes() : cache_.bytes(); }
+
 private:
     class PagedEntries {
     public:
@@ -176,8 +182,26 @@ private:
         void touch(std::uint64_t id) {
             lru_.splice(lru_.end(), lru_, entries_.at(id));
         }
-        bool make_room(std::uint64_t charge) {
-            if (charge > budget_) return false;
+        // A charge above the whole budget can never be kept; nothing is evicted to find that out.
+        [[nodiscard]] bool admits(std::uint64_t charge) const noexcept { return charge <= budget_; }
+        [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
+        [[nodiscard]] std::uint64_t bytes() const noexcept { return bytes_; }
+        // The caller holds the captured image. Everything that can refuse or throw (the directory seal, the list
+        // node, the map node) happens before the first eviction, so a failed insert leaves the kept entries as they
+        // were; the evictions and the publication that follow cannot fail.
+        bool insert(std::span<const std::uint32_t> tokens, std::uint64_t charge,
+                    std::unique_ptr<const CohortPrefixImage> image) {
+            if (!image || charge > budget_) return false;
+            const auto id = index_.seal({}, tokens);
+            if (id == 0U) return false;
+            std::list<Entry> node;
+            try {
+                node.push_back({id, charge, std::move(image)});
+                entries_.emplace(id, node.begin());
+            } catch (...) {
+                index_.withdraw(id);
+                throw;
+            }
             while (bytes_ > budget_ - charge) {
                 const auto& entry = lru_.front();
                 index_.withdraw(entry.id);
@@ -185,25 +209,9 @@ private:
                 bytes_ -= entry.charge;
                 lru_.pop_front();
             }
-            return true;
-        }
-        void insert(std::span<const std::uint32_t> tokens, std::uint64_t charge,
-                    std::unique_ptr<const CohortPrefixImage> image) {
-            const auto id = index_.seal({}, tokens);
-            if (id == 0U) return;
-            try {
-                lru_.push_back({id, charge, std::move(image)});
-                try {
-                    entries_.emplace(id, std::prev(lru_.end()));
-                } catch (...) {
-                    lru_.pop_back();
-                    throw;
-                }
-            } catch (...) {
-                index_.withdraw(id);
-                throw;
-            }
+            lru_.splice(lru_.end(), node);
             bytes_ += charge;
+            return true;
         }
 
     private:
@@ -225,9 +233,10 @@ private:
         const auto bytes = backend_.lane_prefix_bytes(lane, key.size());
         if (bytes == 0U) return;
         const auto charge = PagedEntries::charge(bytes, key.size());
-        if (!paged_->make_room(charge)) return;
+        if (!paged_->admits(charge)) return;
+        // Capture first, evict after: a capture that returns nothing or throws leaves every warm entry in place.
         if (auto image = backend_.capture_lane_prefix(lane, key.size()))
-            paged_->insert(key, charge, std::move(image));
+            (void)paged_->insert(key, charge, std::move(image));
     }
 
     [[nodiscard]] std::uint64_t restore_alignment() const {

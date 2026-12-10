@@ -322,6 +322,7 @@ public:
 
     // Lane state (shared KV home): a copy of the lane's first `rows` committed ids; live / peak count this rank's shares.
     bool lane_state = false, refuse_lane_restore = false;
+    std::uint64_t lane_share_scale = 1;  // this rank's share bytes per row word (an uneven layer cut: ranks differ)
     std::shared_ptr<std::uint64_t> live = std::make_shared<std::uint64_t>(0);
     std::uint64_t peak_live = 0;
     bool lane_state_supported() const override { return lane_state; }
@@ -340,7 +341,7 @@ public:
             });
         log.push_back("Ls" + std::to_string(lane) + ":" + std::to_string(rows) + ":" +
                       std::to_string(static_cast<std::uint32_t>(purpose)));
-        return {copy, rows * 4U};
+        return {copy, rows * 4U * lane_share_scale};
     }
     bool restore_lane(std::uint32_t lane, const strix::session::RankState& state, std::uint64_t rows) override {
         if (refuse_lane_restore) return false;  // no state change, nothing logged
@@ -975,7 +976,168 @@ void run_lane_home(bool local_ops) {
           name + ": rank 1 drops the shares rank 0 evicts (peak " + std::to_string(be1.peak_live) + " vs " +
               std::to_string(peak0) + ")");
 }
+
+// A rank 1 install refusal is not a failure of the pair: rank 0 returns its lane to a fresh, bound one, the request
+// prefills from row 0 on both ranks with the solo ids, and the pair keeps serving (the next follow-up restores again).
+void run_lane_peer_refusal(bool local_ops) {
+    const std::string name = std::string("lane peer refusal (") + (local_ops ? "local" : "sent") + ")";
+    const std::uint32_t vocab = 23, lanes = 2, rows = 8;
+    Pair link;
+    FakeBackend be0(lanes, rows, vocab), be1(lanes, rows, vocab);
+    be0.lane_state = be1.lane_state = true;
+    ReplicaOptions options;
+    options.local_ops = local_ops;
+    Follower follower;
+    follower.start(be1, link.t1, options);
+    const auto make = [](std::uint64_t id, std::vector<std::uint32_t> prompt, std::uint32_t max_tokens) {
+        CohortRequest r;
+        r.id = id;
+        r.prompt = std::move(prompt);
+        r.max_tokens = max_tokens;
+        return r;
+    };
+    std::vector<std::uint32_t> p;
+    for (std::uint32_t k = 0; k < 20; ++k) p.push_back((k * 7U + 3U) % vocab);
+    CohortResult a, b, c;
+    std::vector<std::uint32_t> next, third;
+    ReplicaLaneStats stats;
+    std::uint64_t installs0 = 0;
+    {
+        ReplicatedCohort rep(be0, link.t0, options);
+        CohortRetention ret;
+        ret.identity = {"fake-model", "exact", "fake-lane-rows-v1", 1};
+        ret.policy.max_entries = 4;
+        ret.policy.max_bytes = 1U << 20;
+        CohortLaneStore home(rep, ret);
+        CohortConfig cfg;
+        cfg.context_draft = false;
+        cfg.prompt_slice = 8;
+        cfg.lane_home = &home;
+        CohortDecoder dec(rep, cfg);
+        const auto run_one = [&dec](CohortRequest r) {
+            const auto id = r.id;
+            dec.submit(std::move(r));
+            dec.run();
+            for (auto& res : dec.take_finished())
+                if (res.id == id) return res;
+            throw std::runtime_error("request did not finish");
+        };
+        a = run_one(make(1, p, 6));
+        next = p;
+        next.insert(next.end(), a.ids.begin(), a.ids.end());
+        for (std::uint32_t k = 0; k < 5; ++k) next.push_back((k * 3U + 2U) % vocab);
+        be1.refuse_lane_restore = true;  // rank 1 declines the share rank 0 installs
+        b = run_one(make(2, next, 7));
+        be1.refuse_lane_restore = false;
+        installs0 = static_cast<std::uint64_t>(
+            std::ranges::count_if(be0.log, [](const std::string& s) { return s.rfind("Lr", 0) == 0; }));
+        third = next;
+        third.insert(third.end(), b.ids.begin(), b.ids.end());
+        for (std::uint32_t k = 0; k < 4; ++k) third.push_back((k * 5U + 1U) % vocab);
+        c = run_one(make(3, third, 6));
+        stats = rep.lane_state_stats();
+        rep.close();
+    }
+    follower.thread.join();
+    check(follower.error.empty() && !follower.protocol_error, name + ": the pair kept running (" + follower.error + ")");
+    check(a.error.empty() && a.ids == solo(make(1, p, 6), vocab), name + ": first request == solo");
+    check(installs0 >= 1U, name + ": rank 0 had installed its share");
+    check(b.error.empty() && b.ids == solo(make(2, next, 7), vocab), name + ": the declined follow-up == solo");
+    check(b.restored == 0U, name + ": the declined follow-up prefilled from row 0 (" + std::to_string(b.restored) + ")");
+    check(stats.peer_refused >= 1U, name + ": the declined install is counted");
+    check(c.error.empty() && c.ids == solo(make(3, third, 6), vocab), name + ": the next follow-up == solo");
+    check(c.restored != 0U, name + ": the next follow-up restores again (" + std::to_string(c.restored) + ")");
+    check(be0.state() == be1.state(), name + ": per-lane state equal on both ranks");
+    check(std::ranges::count_if(be1.log, [](const std::string& s) { return s.rfind("Lr", 0) == 0; }) >= 1,
+          name + ": rank 1 installed the later share");
+    check(be0.releases == be1.releases && be0.binds == be1.binds, name + ": the undo replayed on rank 1");
+}
 #endif  // STRIX_TEST_LANE_HOME
+
+// Lane state budget: rank 0 announces its home's byte budget, rank 1 bounds ITS shares with it (an uneven cut: rank
+// 1's share of a state is `scale` times rank 0's), least recently used first, and reports what it gave up. Rank 0 then
+// declines the restore of such a state before either rank installs anything; no ProtocolError, the pair keeps running.
+void run_lane_budget(bool local_ops, std::uint64_t scale, std::uint64_t budget) {
+    const std::string name = "lane budget (" + std::string(local_ops ? "local" : "sent") + ", x" + std::to_string(scale) +
+                             ", " + std::to_string(budget) + " B)";
+    const std::uint32_t vocab = 23, lanes = 2, rows = 8;
+    const std::uint64_t share1 = rows * 4U * scale;       // rank 1's bytes per state
+    const std::uint64_t fit = budget == 0U ? 5U : std::min<std::uint64_t>(5U, budget / share1);  // states rank 1 keeps
+    Pair link;
+    FakeBackend be0(lanes, rows, vocab), be1(lanes, rows, vocab);
+    be0.lane_state = be1.lane_state = true;
+    be1.lane_share_scale = scale;
+    ReplicaOptions options;
+    options.local_ops = local_ops;
+    options.lane_state_budget_bytes = budget;
+    ReplicaOptions follower_options;  // rank 1 is told the budget; its own field stays unset
+    follower_options.local_ops = local_ops;
+    Follower follower;
+    follower.start(be1, link.t1, follower_options);
+    std::vector<std::uint32_t> tokens;
+    for (std::uint32_t k = 0; k < rows; ++k) tokens.push_back((k * 3U + 1U) % vocab);
+    const auto installs = [](const FakeBackend& be) {
+        return std::ranges::count_if(be.log, [](const std::string& s) { return s.rfind("Lr", 0) == 0; });
+    };
+    {
+        ReplicatedCohort rep(be0, link.t0, options);
+        rep.prefill(0U, tokens, true);
+        std::vector<strix::session::RankState> states;
+        for (std::uint32_t i = 0; i < 5U; ++i)
+            states.push_back(rep.capture_lane(0U, rows, CohortBackend::LaneStatePurpose::prompt));
+        rep.keepalive();
+        rep.keepalive();  // rank 1's report of the last capture rides on the block after it
+        const auto held = rep.lane_state_stats();
+        check(held.budget_bytes == budget, name + ": the budget is the announced one");
+        check(held.peer_entries == fit && held.peer_bytes == fit * share1,
+              name + ": rank 1 holds " + std::to_string(fit) + " shares (" + std::to_string(held.peer_entries) + ", " +
+                  std::to_string(held.peer_bytes) + " B)");
+        check(budget == 0U || held.peer_bytes <= budget, name + ": rank 1 stays within the budget");
+        check(held.peer_evicted == 5U - fit, name + ": rank 1 reported the shares it gave up");
+        // the oldest states went on rank 1: their restore is declined before rank 0 installs
+        const auto rounds = rep.rounds();
+        for (std::uint64_t i = 0; i + fit < 5U; ++i)
+            check(!rep.restore_lane(1U, states[static_cast<std::size_t>(i)], rows), name + ": a given-up state is declined");
+        check(installs(be0) == 0, name + ": a declined restore installs nothing on rank 0");
+        check(rep.rounds() == rounds, name + ": a declined restore sends nothing");
+        check(rep.lane_state_stats().declined == 5U - fit, name + ": declined restores are counted");
+        if (fit != 0U) {
+            // the newest state is held by both ranks and installs on both
+            check(rep.restore_lane(1U, states.back(), rows), name + ": a held state restores");
+            check(installs(be0) == 1, name + ": rank 0 installed it");
+            rep.release(1U);
+            if (fit >= 2U && fit < 5U) {
+                // least recently used first: states[3] is older in use than the restored states[4]
+                states.push_back(rep.capture_lane(0U, rows, CohortBackend::LaneStatePurpose::prompt));
+                check(!rep.restore_lane(1U, states[3], rows), name + ": the least recently used share went next");
+                check(rep.restore_lane(1U, states[4], rows), name + ": the recently restored share stayed");
+                rep.release(1U);
+            }
+        }
+        // a view is a borrowed read of the live lane: never charged, never given up
+        const auto before = rep.lane_state_stats().peer_evicted;
+        {
+            const auto view = rep.capture_lane(0U, rows, CohortBackend::LaneStatePurpose::view);
+            rep.keepalive();
+            rep.keepalive();
+            check(rep.lane_state_stats().peer_evicted == before, name + ": a view is not charged to the budget");
+        }
+        states.clear();  // rank 0's home drops every state: rank 1 forgets them, given up or not
+        rep.keepalive();
+        rep.keepalive();
+        check(rep.lane_state_stats().peer_entries == 0U && rep.lane_state_stats().peer_bytes == 0U,
+              name + ": rank 1 holds nothing after the drops");
+        rep.release(0U);
+        rep.close();
+    }
+    follower.thread.join();
+    check(follower.error.empty() && !follower.protocol_error, name + ": rank 1 finished cleanly (" + follower.error + ")");
+    check(*be1.live == 0U, name + ": no share left on rank 1");
+    check(installs(be1) == installs(be0), name + ": rank 1 installed exactly what rank 0 installed");
+    if (budget != 0U)
+        check(be1.peak_live <= std::max<std::uint64_t>(fit, 1U) + 2U,
+              name + ": rank 1's table stayed bounded (peak " + std::to_string(be1.peak_live) + ")");
+}
 
 // Prompt rows inside the decode forward replicate as ONE call per forward: rank 1 appends the same pieces and runs
 // the same verify rows; ids == solo, and the prompts that arrive while lanes decode take no prefill call.
@@ -1740,7 +1902,15 @@ int main() {
     run_lane_files();
     run_resident_conversation(true);
     run_resident_conversation(false);
+    run_lane_peer_refusal(true);
+    run_lane_peer_refusal(false);
 #endif
+    for (const bool local_ops : {true, false}) {
+        run_lane_budget(local_ops, 1U, 0U);     // no budget: rank 1 keeps what rank 0's home holds
+        run_lane_budget(local_ops, 4U, 300U);   // uneven cut: two of rank 1's shares fit
+        run_lane_budget(local_ops, 4U, 100U);   // not one share fits: every restore is declined, the pair runs on
+        run_lane_budget(local_ops, 1U, 4096U);  // ample budget: nothing is given up
+    }
     run_tamper();
     Pair wire;
     run_score_reads(wire.t0, wire.t1);

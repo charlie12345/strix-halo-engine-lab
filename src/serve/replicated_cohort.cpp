@@ -3,17 +3,22 @@
 #include "strix/spec/verify/pair_round.hpp"
 
 #include "strix/pair/lockstep.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/session/kv.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
+#include <cstdio>
+#include <deque>
 #include <exception>
+#include <iostream>
 #include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 
@@ -30,6 +35,20 @@ enum Word : std::uint32_t {
     kWInline,        // first inline payload word
 };
 constexpr std::uint32_t kInlineWords = kReplicaBlockWords - kWInline;
+// Rank 1's block (op kOpNone) reports its lane state table in the words rank 0's block uses for the call: what it
+// holds, the handles it gave up to stay within the announced budget (rank 0 then declines their restore before it
+// installs anything), and whether it declined the install of the message before. A rank 1 without a table sends
+// zeros, which read as "nothing to report".
+enum FeedbackWord : std::uint32_t {
+    kFHandles = kWArg,       // handles listed from kWInline (two words each)
+    kFFlags = kWFlag,        // kFbMore | kFbRefused
+    kFBytesLo = kWRecords,   // bytes of the shares rank 1 holds under the budget
+    kFBytesHi = kWDeferred,
+    kFEntries = kWPayload,   // shares rank 1 holds
+};
+constexpr std::uint32_t kFbMore = 1U;     // more given-up handles follow in the next block
+constexpr std::uint32_t kFbRefused = 2U;  // rank 1 declined the lane state install of the message before
+constexpr std::uint32_t kFeedbackHandles = kInlineWords / 2U;
 // Verify group rows word: the rows, and the group's score-read flag (CohortGroup::reads_scores) in the high bit.
 constexpr std::uint32_t kGroupRead = 0x80000000U;
 
@@ -60,11 +79,14 @@ enum Record : std::uint32_t {
     kRecCommit = 1, kRecRelease = 2, kRecCapture = 3, kRecRestore = 4, kRecBind = 5, kRecControl = 6,
     kRecLaneCapture = 7, kRecLaneRestore = 8, kRecLaneDrop = 9,
     // lane state files: handle lo, handle hi, path bytes, path packed 4 bytes per word (little-endian)
-    kRecLaneSave = 10, kRecLaneLoad = 11, kRecDiscardVerify = 12, kRecSelectedCommit = 13
+    kRecLaneSave = 10, kRecLaneLoad = 11, kRecDiscardVerify = 12, kRecSelectedCommit = 13,
+    // rank 0's lane state budget (ReplicaOptions::lane_state_budget_bytes) for rank 1's shares: bytes lo, bytes hi.
+    // Sent once, before any lane state record, and only when a budget is set.
+    kRecLaneBudget = 14
 };
 constexpr std::uint32_t kReqFirst = 1U, kReqFinal = 2U, kReqAttached = 4U, kReqPrompt = 8U, kReqCheckpoint = 16U;
 constexpr std::size_t kReqHeadWords = 5U;
-constexpr std::uint32_t kLaneCaptureWords = 6U, kLaneRestoreWords = 5U, kLaneDropWords = 2U;
+constexpr std::uint32_t kLaneCaptureWords = 6U, kLaneRestoreWords = 5U, kLaneDropWords = 2U, kLaneBudgetWords = 2U;
 
 using Block = std::array<std::uint32_t, kReplicaBlockWords>;
 
@@ -178,6 +200,12 @@ struct ReplicatedCohort::LaneShare {
 ReplicatedCohort::ReplicatedCohort(CohortBackend& local, dist::Transport& link, ReplicaOptions options)
     : local_(local), lane_drops_(std::make_shared<LaneDrops>()), link_(link), options_(options) {
     check_replica_link(link_, options_.frame_words);
+    lane_stats_.budget_bytes = options_.lane_state_budget_bytes;
+    if (options_.lane_state_budget_bytes != 0U) {  // leads the first message: rank 1 bounds its table from the start
+        const std::uint32_t head[kLaneBudgetWords] = {lo(options_.lane_state_budget_bytes),
+                                                      hi(options_.lane_state_budget_bytes)};
+        defer(kRecLaneBudget, head, {});
+    }
 }
 
 ReplicatedCohort::~ReplicatedCohort() {
@@ -280,6 +308,7 @@ void ReplicatedCohort::send(std::uint32_t op, std::uint32_t arg, std::uint32_t f
         link_.exchange(std::as_bytes(std::span(out)), std::as_writable_bytes(std::span(in)));
         const auto peer = get_header(in);
         pair::check_pair(mine, peer);
+        absorb_lane_feedback(in);
         std::vector<std::uint32_t> frame;
         for (std::size_t at = inline_n; at < payload;) {
             const std::size_t n = std::min<std::size_t>(payload - at, options_.frame_words);
@@ -297,8 +326,41 @@ void ReplicatedCohort::send(std::uint32_t op, std::uint32_t arg, std::uint32_t f
     }
     deferred_.clear();
     deferred_records_ = 0;
+    if (lane_records_deferred_) {  // rank 1 applies them in this round and reports in the block of the next one
+        lane_records_deferred_ = false;
+        lane_feedback_due_ = true;
+        lane_feedback_round_ = round_ + 1U;
+    }
     ++round_;
 }
+
+// Rank 1's report in its block of this round: everything it applied through the round before.
+void ReplicatedCohort::absorb_lane_feedback(std::span<const std::uint32_t> in) {
+    const std::uint32_t handles = in[kFHandles], flags = in[kFFlags];
+    if (handles > kFeedbackHandles || (flags & ~(kFbMore | kFbRefused)) != 0U)
+        throw pair::ProtocolError("cohort replica: bad lane state report from rank 1");
+    for (std::uint32_t i = 0; i < handles; ++i) {
+        const std::uint64_t handle = join(in[kWInline + 2U * i], in[kWInline + 2U * i + 1U]);
+        // a share rank 0 already dropped needs no mark (handles are never reused)
+        if (lane_live_.count(handle) != 0U && peer_absent_.insert(handle).second) ++lane_stats_.peer_evicted;
+    }
+    peer_more_ = (flags & kFbMore) != 0U;
+    if ((flags & kFbRefused) != 0U) peer_refused_ = true;
+    lane_stats_.peer_bytes = join(in[kFBytesLo], in[kFBytesHi]);
+    lane_stats_.peer_entries = in[kFEntries];
+    if (lane_feedback_due_ && round_ >= lane_feedback_round_ && !peer_more_) lane_feedback_due_ = false;
+}
+
+// Whether rank 1 still holds its share of `handle`. Rank 1 gives a share up only to stay within the announced budget
+// and only while it applies a capture or a load, so once every such record is delivered and answered the marks are
+// complete: at most two control messages, and none when no budget is set (rank 1 then keeps every share).
+bool ReplicatedCohort::peer_holds_lane_state(std::uint64_t handle) {
+    if (options_.lane_state_budget_bytes == 0U) return true;
+    while (lane_records_deferred_ || lane_feedback_due_) send(kOpFlush, 0U, 0U, {});
+    return peer_absent_.count(handle) == 0U;
+}
+
+ReplicaLaneStats ReplicatedCohort::lane_state_stats() const noexcept { return lane_stats_; }
 
 void ReplicatedCohort::prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) {
     send(kOpPrefill, lane, first ? 1U : 0U, tokens);
@@ -455,6 +517,8 @@ void ReplicatedCohort::defer_drops() {
     for (const auto h : handles) {
         const std::uint32_t head[kLaneDropWords] = {lo(h), hi(h)};
         defer(kRecLaneDrop, head, {});
+        lane_live_.erase(h);
+        peer_absent_.erase(h);
     }
 }
 
@@ -487,6 +551,9 @@ void ReplicatedCohort::save_lane_state(const session::RankState& state, const st
     const auto* share = static_cast<const LaneShare*>(state.owner.get());
     if (share == nullptr || share->drops != lane_drops_)
         throw std::logic_error("cohort replica: save_lane_state of a state this cohort did not capture");
+    // not offered (the contract's throw) when rank 1 gave its share up: half a state on disk could never be loaded
+    if (!peer_holds_lane_state(share->handle))
+        throw std::runtime_error("cohort replica: rank 1 no longer holds its share of this lane state");
     local_.save_lane_state(share->local, file + ".r0");
     const auto words = path_words(share->handle, file);
     defer(kRecLaneSave, words, {});
@@ -498,6 +565,8 @@ session::RankState ReplicatedCohort::load_lane_state(const std::string& file) {
     const std::uint64_t handle = ++next_lane_handle_;
     const auto words = path_words(handle, file);
     defer(kRecLaneLoad, words, {});
+    lane_live_.insert(handle);
+    lane_records_deferred_ = true;
     const std::uint64_t bytes = mine.bytes;
     return {std::make_shared<const LaneShare>(std::move(mine), handle, lane_drops_), bytes};
 }
@@ -512,8 +581,10 @@ session::RankState ReplicatedCohort::capture_lane(std::uint32_t lane, std::uint6
     if (options_.local_ops) {
         mine = local_.capture_lane(lane, rows, purpose);
         defer(kRecLaneCapture, head, {});
+        lane_records_deferred_ = true;
     } else {  // an engine whose capture talks to the other rank: rank 1 enters it with rank 0
         defer(kRecLaneCapture, head, {});
+        lane_records_deferred_ = true;
         send(kOpFlush, 0U, 0U, {});
         try {
             mine = local_.capture_lane(lane, rows, purpose);
@@ -524,6 +595,7 @@ session::RankState ReplicatedCohort::capture_lane(std::uint32_t lane, std::uint6
         }
     }
     const std::uint64_t bytes = mine.bytes;
+    lane_live_.insert(handle);
     return {std::make_shared<const LaneShare>(std::move(mine), handle, lane_drops_), bytes};
 }
 
@@ -533,11 +605,35 @@ bool ReplicatedCohort::restore_lane(std::uint32_t lane, const session::RankState
     const auto* share = static_cast<const LaneShare*>(state.owner.get());
     if (share == nullptr || share->drops != lane_drops_)
         throw std::logic_error("cohort replica: restore_lane of a state this cohort did not capture");
+    // Rank 1 gave its share up to stay within the budget: declined before either rank installs anything.
+    if (!peer_holds_lane_state(share->handle)) {
+        ++lane_stats_.declined;
+        return false;
+    }
     if (!local_.restore_lane(lane, share->local, rows)) return false;  // nothing sent: both lanes as they were
     const std::uint32_t head[kLaneRestoreWords] = {lane, lo(rows), hi(rows), lo(share->handle), hi(share->handle)};
     defer(kRecLaneRestore, head, {});
-    if (!options_.local_ops) send(kOpFlush, 0U, 0U, {});
-    return true;
+    // Rank 1 installs its share now and answers in its next block, so the outcome is known before the lane's next
+    // row: two control messages per restored request, none per decode step.
+    peer_refused_ = false;
+    send(kOpFlush, 0U, 0U, {});
+    send(kOpFlush, 0U, 0U, {});
+    if (!peer_refused_) return true;
+    // Rank 1 declined a state rank 0 installed (its lane is untouched). Rank 0's lane goes back to a fresh one the
+    // documented way, release and the request's binding again, replayed on rank 1 like any other call; the caller
+    // sees a declined restore and prefills from row 0 on both ranks.
+    peer_refused_ = false;
+    ++lane_stats_.peer_refused;
+    strix::profile::record_decline(
+        {"cohort-replica-lane-restore", "restore", "prefill-from-row-0", strix::profile::DeclineOrigin::backend, {},
+         "cohort replica: rank 1 declined a lane state install (lane " + std::to_string(lane) +
+             "); the request prefills from row 0 on both ranks"},
+        std::cerr);
+    Bind bound;
+    if (lane < binds_.size()) bound = binds_[lane];
+    release(lane);
+    if (bound.bound) bind_lane(lane, bound.request_id, bound.traits);
+    return false;
 }
 
 std::uint64_t ReplicatedCohort::restore(std::uint32_t lane, std::span<const std::uint32_t> prompt) {
@@ -566,6 +662,10 @@ void ReplicatedCohort::capture(std::uint32_t lane, std::span<const std::uint32_t
 
 void ReplicatedCohort::bind_lane(std::uint32_t lane, std::uint64_t request_id, std::span<const std::uint32_t> traits) {
     check_open();
+    if (lane >= binds_.size()) binds_.resize(std::size_t{lane} + 1U);
+    binds_[lane].bound = true;
+    binds_[lane].request_id = request_id;
+    binds_[lane].traits.assign(traits.begin(), traits.end());
     if (options_.local_ops) local_.bind_lane(lane, request_id, traits);
     const std::uint32_t head[3] = {lane, lo(request_id), hi(request_id)};
     defer(kRecBind, head, traits);
@@ -682,6 +782,7 @@ void ReplicatedCohort::prefill_request(std::uint32_t lane, std::span<const std::
 
 void ReplicatedCohort::release(std::uint32_t lane) {
     if (lane < prompt_sent_.size()) prompt_sent_[lane] = 0U;
+    if (lane < binds_.size()) binds_[lane].bound = false;
     if (aborted_) {  // nothing to tell a dead peer; rank 0's lane is still freed
         local_.release(lane);
         return;
@@ -717,12 +818,64 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
     std::vector<CohortProposal> proposals;
     std::vector<CohortSample> samples;
     std::vector<TokenSampler> samplers;
-    std::map<std::uint64_t, session::RankState> lane_states;  // rank 1's shares of rank 0's captured lane states
+    // Rank 1's shares of rank 0's captured lane states. Rank 0's home decides what is kept; with a budget announced
+    // (kRecLaneBudget) rank 1 also bounds the bytes of its own shares, least recently used first, and reports the
+    // handles it gave up so rank 0 declines their restore. Views are borrowed reads of a live lane and are not charged.
+    struct LaneEntry {
+        session::RankState state;
+        std::uint64_t used = 0;
+        bool charged = false;
+    };
+    std::map<std::uint64_t, LaneEntry> lane_states;
+    std::set<std::uint64_t> lane_given_up;       // handles rank 0 still names whose share went here
+    std::deque<std::uint64_t> lane_report;       // given-up handles not yet in a block
+    std::uint64_t lane_budget = 0, lane_bytes = 0, lane_tick = 0;
+    bool lane_refused = false;                   // the install of the message before was declined here
+    const auto give_up = [&](std::uint64_t handle) {
+        lane_given_up.insert(handle);
+        lane_report.push_back(handle);
+    };
+    const auto shrink_lane_states = [&](std::uint64_t keep) {
+        while (lane_budget != 0U && lane_bytes > lane_budget) {
+            auto victim = lane_states.end();
+            for (auto it = lane_states.begin(); it != lane_states.end(); ++it)
+                if (it->second.charged && it->first != keep &&
+                    (victim == lane_states.end() || it->second.used < victim->second.used))
+                    victim = it;
+            if (victim == lane_states.end()) break;
+            lane_bytes -= victim->second.state.bytes;
+            give_up(victim->first);
+            lane_states.erase(victim);
+        }
+    };
+    const auto keep_lane_state = [&](std::uint64_t handle, session::RankState state, bool charged) {
+        if (charged && lane_budget != 0U && state.bytes > lane_budget) {  // can never fit: not kept
+            give_up(handle);
+            return;
+        }
+        if (charged) lane_bytes += state.bytes;
+        lane_states.emplace(handle, LaneEntry{std::move(state), ++lane_tick, charged});
+        shrink_lane_states(handle);
+    };
     std::vector<std::vector<std::uint32_t>> lane_prompts;     // kOpPrefillRequest: the lanes' whole prompts
     try {
         for (;;) {
             const auto mine = header_for(round, 1U);
             put_header(out, mine, kOpNone);
+            {
+                const auto listed = static_cast<std::uint32_t>(std::min<std::size_t>(lane_report.size(), kFeedbackHandles));
+                for (std::uint32_t i = 0; i < listed; ++i) {
+                    out[kWInline + 2U * i] = lo(lane_report.front());
+                    out[kWInline + 2U * i + 1U] = hi(lane_report.front());
+                    lane_report.pop_front();
+                }
+                out[kFHandles] = listed;
+                out[kFFlags] = (lane_report.empty() ? 0U : kFbMore) | (lane_refused ? kFbRefused : 0U);
+                out[kFBytesLo] = lo(lane_bytes);
+                out[kFBytesHi] = hi(lane_bytes);
+                out[kFEntries] = static_cast<std::uint32_t>(std::min<std::size_t>(lane_states.size(), 0xffffffffU));
+                lane_refused = false;
+            }
             link.exchange(std::as_bytes(std::span(out)), std::as_writable_bytes(std::span(in)));
             pair::check_pair(mine, get_header(in));
             const std::uint32_t op = in[kWOp], words = in[kWPayload], deferred = in[kWDeferred];
@@ -770,10 +923,12 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                     const std::size_t n = records[at + 1U];
                     if (kind == kRecBind && n < 3U) throw pair::ProtocolError("cohort replica: short record");
                     at += 2U + n;
-                } else if (kind == kRecLaneCapture || kind == kRecLaneRestore || kind == kRecLaneDrop) {
+                } else if (kind == kRecLaneCapture || kind == kRecLaneRestore || kind == kRecLaneDrop ||
+                           kind == kRecLaneBudget) {
                     const std::size_t n = records[at + 1U];
                     const std::size_t want = kind == kRecLaneCapture   ? kLaneCaptureWords
                                              : kind == kRecLaneRestore ? kLaneRestoreWords
+                                             : kind == kRecLaneBudget  ? kLaneBudgetWords
                                                                        : kLaneDropWords;
                     if (n != want) throw pair::ProtocolError("cohort replica: bad lane state record");
                     if (kind == kRecLaneCapture && at + 6U <= records.size() &&
@@ -897,15 +1052,32 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                 } else if (records[at] == kRecLaneCapture) {
                     const auto r = records.subspan(at + 2U, kLaneCaptureWords);
                     const std::uint64_t handle = join(r[4], r[5]);
-                    if (lane_states.count(handle) != 0U) throw pair::ProtocolError("cohort replica: lane state handle reused");
-                    lane_states.emplace(handle, local.capture_lane(r[0], join(r[1], r[2]), static_cast<CohortBackend::LaneStatePurpose>(r[3])));
+                    if (lane_states.count(handle) != 0U || lane_given_up.count(handle) != 0U)
+                        throw pair::ProtocolError("cohort replica: lane state handle reused");
+                    const auto purpose = static_cast<CohortBackend::LaneStatePurpose>(r[3]);
+                    keep_lane_state(handle, local.capture_lane(r[0], join(r[1], r[2]), purpose),
+                                    purpose != CohortBackend::LaneStatePurpose::view);
                     at += 2U + kLaneCaptureWords;
+                } else if (records[at] == kRecLaneBudget) {
+                    lane_budget = join(records[at + 2U], records[at + 3U]);
+                    shrink_lane_states(0U);
+                    at += 2U + kLaneBudgetWords;
                 } else if (records[at] == kRecLaneRestore) {
                     const auto r = records.subspan(at + 2U, kLaneRestoreWords);
-                    const auto it = lane_states.find(join(r[3], r[4]));
-                    if (it == lane_states.end()) throw pair::ProtocolError("cohort replica: restore of an unknown lane state");
-                    if (!local.restore_lane(r[0], it->second, join(r[1], r[2])))
-                        throw pair::ProtocolError("cohort replica: rank 1 refused a lane state rank 0 installed");
+                    const std::uint64_t handle = join(r[3], r[4]);
+                    const auto it = lane_states.find(handle);
+                    // A share given up here, or an install this backend declines, leaves rank 1's lane untouched: the
+                    // answer goes back in the next block and rank 0 returns its lane to a fresh one. Only a handle rank
+                    // 0 never captured is a protocol error.
+                    if (it == lane_states.end()) {
+                        if (lane_given_up.count(handle) == 0U)
+                            throw pair::ProtocolError("cohort replica: restore of an unknown lane state");
+                        lane_refused = true;
+                    } else if (!local.restore_lane(r[0], it->second.state, join(r[1], r[2]))) {
+                        lane_refused = true;
+                    } else {
+                        it->second.used = ++lane_tick;
+                    }
                     at += 2U + kLaneRestoreWords;
                 } else if (records[at] == kRecLaneSave || records[at] == kRecLaneLoad) {
                     const std::size_t n = records[at + 1U];
@@ -915,21 +1087,28 @@ std::uint64_t follow_cohort(CohortBackend& local, dist::Transport& link, Replica
                     if (records[at] == kRecLaneSave) {
                         const auto it = lane_states.find(handle);
                         if (it == lane_states.end()) throw pair::ProtocolError("cohort replica: save of an unknown lane state");
-                        local.save_lane_state(it->second, file);
+                        local.save_lane_state(it->second.state, file);
+                        it->second.used = ++lane_tick;
                     } else {
-                        if (lane_states.count(handle) != 0U) throw pair::ProtocolError("cohort replica: lane state handle reused");
+                        if (lane_states.count(handle) != 0U || lane_given_up.count(handle) != 0U)
+                            throw pair::ProtocolError("cohort replica: lane state handle reused");
                         session::RankState loaded;
                         try {
                             loaded = local.load_lane_state(file);
                         } catch (const std::exception& ex) {
                             throw pair::ProtocolError(std::string("cohort replica: rank 1 cannot read its lane state share: ") + ex.what());
                         }
-                        lane_states.emplace(handle, std::move(loaded));
+                        keep_lane_state(handle, std::move(loaded), true);
                     }
                     at += 2U + n;
                 } else if (records[at] == kRecLaneDrop) {
-                    if (lane_states.erase(join(records[at + 2U], records[at + 3U])) == 0U)
+                    const std::uint64_t handle = join(records[at + 2U], records[at + 3U]);
+                    if (const auto it = lane_states.find(handle); it != lane_states.end()) {
+                        if (it->second.charged) lane_bytes -= it->second.state.bytes;
+                        lane_states.erase(it);
+                    } else if (lane_given_up.erase(handle) == 0U) {
                         throw pair::ProtocolError("cohort replica: drop of an unknown lane state");
+                    }
                     at += 2U + kLaneDropWords;
                 } else {
                     local.release(records[at + 1U]);

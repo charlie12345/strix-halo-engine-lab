@@ -134,6 +134,45 @@ copy, links owned by the eager loop), `STRIX_DIST_USB4_FAST_CABLE_FIRST=1`,
 Both ranks set the same values. Delivered bytes are unchanged; a frame lost in any pipelined
 chunk is repaired (host fixtures). Native timing and qualification are pending.
 [Switch table](engine/transport/communicator.md#host-transport-integrity-single-crc-and-pipelined-chunks) · [Fixtures](../tests/dist_exchange_contract_tests.cpp).
+
+<a id="pair-exchange-adapter"></a>
+### Pair exchange adapter: join wire format and late round retirement
+The shared adapter ([host half](../src/xport/pair_exchange_adapter.hpp),
+[device half](../src/xport/pair_exchange_adapter_hip.hpp)) resolves one wire-format switch per
+engine for the TP2 joins and, for engines that record their decode rounds, one switch for late
+round retirement. All three switches are off by default and unset keeps the incumbent path, its
+identity and its rank fingerprint.
+
+| Switch | Values | Scope | Class |
+|---|---|---|---|
+| `STRIX_GLM_XPORT_FMT` | `f32` (default), `bf16`, `i8b64`, `i4b64` | GLM decode joins on the Xfer exchange of a two-rank run | `f32` EXACT; `bf16` FAST; `i8b64`, `i4b64` TURBO |
+| `STRIX_GLM_PAIR_RUN_AHEAD` | `0` (default), `1` | GLM recorded decode rounds | EXACT schedule |
+| `STRIX_MINIMAX_XPORT_FMT` | `f32` (default), `bf16`, `i8b64`, `i4b64` | MiniMax prefill attention and MoE joins on the PFX route | `f32` EXACT; `bf16` FAST; `i8b64`, `i4b64` TURBO |
+
+A packed format changes bits. It is refused under the default profile, under a baseline and below
+the tier in the table, and it never degrades silently. Both ranks sum the two wire payloads in
+rank order, so they hold identical state in every format. A value the format cannot carry is
+counted on the device and the step is discarded with an error. The GLM route hash and the
+effective configuration (`decode-wire`, `pair-run-ahead`) carry a packed format and an active
+late retirement; nothing is appended at the defaults.
+
+On GLM a packed wire runs the unfused join: the engine keeps its FP32 partial, the shared pack
+kernel writes the TX slot and the shared peer-sum kernel writes the sum, followed by the separate
+hyper-connection expand. `STRIX_GLM_PAIR_RUN_AHEAD=1` launches a recorded round while the previous
+one is still unverified. The identity, size and CRC verdict of a round is then read during the
+next round, or at the next eager exchange, instead of before the round's own tokens. It declines
+with a reason when the forward graph is off (`STRIX_SERVE_PAIR_FORWARD_GRAPH=0`), on the Comm
+decode exchange and with `STRIX_PAIR_STATE_DIGEST=1`.
+
+`STRIX_MINIMAX_XPORT_FMT` selects the format that the packed prefill route already runs, so a
+value has the policy, cache identity and fingerprint of the same `STRIX_TP2_EXCHANGE_FMT` value.
+Setting both switches to different formats is refused.
+
+Status: host checks and a `gfx1151` compile only. The quality gate of each packed format and
+every pair timing are pending; no gain is qualified.
+[GLM resolver](../src/glm/load/glm_rank_defaults.hpp) ·
+[MiniMax resolver](../src/minimax/engine/mm_defaults.cpp) ·
+[Host checks](../tests/xport_pair_exchange_adapter_tests.cpp).
 <a id="glm-pair-idle-quiesce"></a>
 ### GLM pair idle receive retirement
 With a live GPU-direct link, both GLM serving ranks retire queued device

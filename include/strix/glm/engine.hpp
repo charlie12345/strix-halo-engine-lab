@@ -393,6 +393,13 @@ struct Options {
     // Split-producer chunk frames of the decode exchanges (xport::SplitFramePolicy, resolved once by apps/glm_rank_defaults.hpp
     // for CLI and serve): mode 0 automatic (rows >= split_frame_crossover), 1 off (default), 2 on.
     unsigned split_frame_mode = 1, split_frame_crossover = 4;
+    // Decode-join wire format of the Xfer decode exchange (xport::ExchangeFormat value, resolved by
+    // xport/pair_exchange_adapter.hpp in glm_rank_defaults.hpp: STRIX_GLM_XPORT_FMT). 0 = f32, the exact incumbent
+    // path; a packed format is a FAST / TURBO opt-in with its identity. pair_run_ahead (STRIX_GLM_PAIR_RUN_AHEAD=1):
+    // recorded decode rounds are verified while the next round runs (exact schedule). Both default off.
+    std::uint32_t decode_wire_format = 0;
+    std::string decode_wire_identity;
+    bool pair_run_ahead = false;
     bool decode_xfer = true;             // TP2 decode/verify transport, including wide replay.
                                          // STRIX_GLM_DECODE_XCH=comm|xfer overrides this option on both ranks.
                                          // STRIX_GLM_SPEC_XCH=comm keeps Verify/MTP on Comm (default xfer).

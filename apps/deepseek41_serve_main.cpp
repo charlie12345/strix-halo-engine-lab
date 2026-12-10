@@ -22,10 +22,12 @@
 //       [--http-max-connections 64] [--http-responses on|off] [--http-capabilities on|off]
 //       [--http-stream-receipts on|off] [--http-sse-keepalive 10] [--model-id deepseek-v4.1-flash] [--default-max-tokens 1024]
 //       [--default-thinking off|on] (chat mode of requests that set neither enable_thinking nor thinking.type)
+//       [--http-sampling reject|greedy] (a route that only decodes greedy, the staged tail: a request with
+//        temperature > 0 answers 400 (reject, default) or runs greedy and says so in its strix block (greedy))
 //       [--connect-timeout 60] [--peer-timeout 60]
 //       [--serve-route auto|native|cohort] [--prefill-path rows|device] [--prefill-rows 4096] [--prefill-min 0]
 //       [--vision VISION.gguf]
-//       [--prefix-cache-mb 512] [--prefix-block 256] [--prefix-reserve-mb 8192] [--import-parked 1] [--import-timeout-ms 300000]
+//       [--prefix-cache-mb 512] [--prefix-cache-ceiling-mb M] [--prefix-block 256] [--prefix-reserve-mb 8192] [--import-parked 1] [--import-timeout-ms 300000]
 //       [--prefix-cache-dir DIR [--prefix-cache-disk-mb 0]] [--prefix-before-tail] [--prefix-session-snapshots]
 //       [--cache-profile agent|off] [--no-prefix-cache] [--no-prefix-disk] [--no-prefix-before-tail]
 //       [--no-prefix-session-snapshots] [--prefix-inrun-snapshots [--prefix-inrun-reach 0]] [--no-prefix-inrun-snapshots] (agent default)
@@ -140,6 +142,7 @@
 #include "strix/deepseek41_plan.hpp"
 #include "strix/deepseek41_serve_cache_policy.hpp"
 #include "strix/deepseek41_cache_lease.hpp"
+#include "strix/deepseek41_prefix_lockstep.hpp"
 #include "strix/deepseek41_session_cache.hpp"
 #include "strix/serve/session_api.hpp"
 #include "strix/serve/session_reservation.hpp"
@@ -234,6 +237,7 @@ struct Args : strix::deepseek41::ServeCachePolicy {
     std::uint32_t default_max_tokens = 1024;
     bool http_responses = true, http_capabilities = true, http_stream_receipts = true;  // ApiConfig defaults (on)
     bool default_thinking = false;  // --default-thinking: chat mode unless the request enables thinking
+    bool http_sampling_greedy = false;  // --http-sampling greedy: a greedy-only route downgrades temperature > 0 instead of 400
     double http_sse_progress_interval = 1.0;
     double http_sse_keepalive = 10.0;                                                    // seconds, 0: off
     std::uint32_t import_parked = 1;  // imported states parked in slots at most (POST /admin/import-state)
@@ -808,8 +812,13 @@ public:
             state_bytes_per_token_ = strix::deepseek41::build_decode_plan(fwd.model(), 0U, a.layers, false, false).state_bytes_per_token + 4U;
             strix::deepseek41::PrefixCacheOptions co;
             co.block = a.prefix_block;
-            host_lease_ = std::make_unique<strix::deepseek41::PrefixHostLease>(a.prefix_cache_mb);
+            // The configured size or a startup error that names the holder: never a smaller or an empty cache
+            // (a zero budget made every capture vote decline on both ranks with only a bypass line to show for it).
+            host_lease_ = std::make_unique<strix::deepseek41::PrefixHostLease>(a.prefix_cache_mb, std::filesystem::path{}, a.prefix_ceiling_mb);
+            host_lease_->require("rank " + std::to_string(rank) + ": --prefix-cache-mb " + std::to_string(a.prefix_cache_mb) +
+                                 " (--prefix-cache-mb 0 or --no-prefix-cache runs without the cache)");
             host_budget_mb_ = host_lease_->budget_mb();
+            std::fprintf(stderr, "rank %u: %s\n", rank, host_lease_->describe().c_str());
             co.budget_bytes = std::max<std::uint64_t>(1U, host_budget_mb_ << 20U);
             if (!a.prefix_dir.empty()) {
                 // one directory per namespace: states of another configuration (or of code without a namespace) are never read
@@ -899,6 +908,7 @@ public:
         st.export_bytes = export_bytes_; st.export_inrun = exports_[0]; st.export_run = exports_[1];
         st.export_handoff = exports_[2]; st.export_session = exports_[3];
         st.row_layers = row_layers_; st.planned_splits = planned_splits_;
+        st.lockstep_withdrawals = insert_withdrawals_; st.lockstep_drops = lookup_drops_;
         return st;
     }
     [[nodiscard]] bool has_disk() const noexcept { return cache_ && cache_->has_disk(); }
@@ -949,6 +959,40 @@ public:
         loaded_ = {};
         cache_->forget(prompt, hit.resume, prompt_route(prompt));
     }
+    // After both ranks' lookups of `prompt` and their vote words (strix/deepseek41_prefix_lockstep.hpp): the hit both
+    // continue with. Other entries on the two ranks, or a file one rank cannot read: the same repair on both ranks and
+    // a miss for both, never an exception on one of them.
+    strix::deepseek41::PrefixLookup settle(std::span<const std::uint32_t> prompt, const strix::deepseek41::PrefixLookup& hit,
+                                           std::uint32_t mine, std::uint32_t peer) {
+        namespace ds = strix::deepseek41;
+        const auto verdict = ds::prefix_lookup_verdict(mine, peer);
+        if (verdict != ds::PrefixLookupVerdict::keep) {
+            loaded_ = {};
+            if (verdict == ds::PrefixLookupVerdict::drop) {
+                ++lookup_drops_;
+                std::fprintf(stderr, "prefix cache: the ranks hold other entries for a prompt of %zu tokens (this rank resumes at %u): "
+                                     "its snapshots dropped on both ranks, run as a miss\n", prompt.size(), hit.resume);
+            }
+        }
+        return ds::settle_prefix_lookup(*cache_, prompt, prompt_route(prompt), hit, mine, peer);
+    }
+    // Every insert of a prefill or session state: both ranks send what their tiers stored and a tier keeps the
+    // snapshot only when both stored it (a host allocation one rank did not get no longer leaves the caches apart).
+    bool store_lockstep(const strix::deepseek41::AttentionState& s, std::uint64_t logits_fnv, std::uint32_t kv_from = 0U) {
+        namespace ds = strix::deepseek41;
+        const auto mine = cache_->insert_tiers(s, logits_fnv, kv_from);
+        const auto both = ds::lockstep_insert(*cache_, s, mine, [&](std::uint64_t word) {
+            std::array<std::uint64_t, 1> out{word}, in{};
+            fwd_.exchange_host(std::as_bytes(std::span(out)), std::as_writable_bytes(std::span(in)));
+            return in[0];
+        });
+        if (both != mine) {
+            ++insert_withdrawals_;
+            std::fprintf(stderr, "prefix cache: the snapshot at %u was stored by this rank only (ram %d, disk %d; both ranks ram %d, disk %d): withdrawn\n",
+                         s.position, mine.ram ? 1 : 0, mine.disk ? 1 : 0, both.ram ? 1 : 0, both.disk ? 1 : 0);
+        }
+        return both.any();
+    }
     [[nodiscard]] std::uint64_t disk_bytes() const noexcept { return disk_bytes_; }
     [[nodiscard]] double disk_seconds() const noexcept { return disk_seconds_; }
 
@@ -994,7 +1038,7 @@ public:
             st.tokens = h;
             st.next_token = last_out_[slot];
             record_export(st, 3);
-            const bool ok = cache_->insert(st, 0U, from);
+            const bool ok = store_lockstep(st, 0U, from);
             std::fprintf(stderr, "session snapshot slot %u at %u (KV from %u): %s in %.3f s\n", slot, p, from, ok ? "inserted" : "refused",
                          std::chrono::duration<double>(Clock::now() - t0).count());
         }
@@ -1151,7 +1195,7 @@ public:
                 s.tokens.assign(prompt_.begin(), prompt_.begin() + end);
                 s.next_token = r_.next_token;
                 sp_.record_export(s, 1);
-                out_.inserted += sp_.cache_->insert(s, fnv_floats(r_.logits)) ? 1U : 0U;
+                out_.inserted += sp_.store_lockstep(s, fnv_floats(r_.logits)) ? 1U : 0U;
                 out_.insert_seconds += std::chrono::duration<double>(Clock::now() - ti).count();
             }
             if (sp_.cache_ && insert_)
@@ -1162,7 +1206,7 @@ public:
                     s.tokens.assign(prompt_.begin(), prompt_.begin() + p);
                     s.next_token = strix::deepseek41::kPrefixUnknownNextToken;
                     sp_.record_export(s, 0);
-                    out_.inserted += sp_.cache_->insert(s, 0U) ? 1U : 0U;
+                    out_.inserted += sp_.store_lockstep(s, 0U) ? 1U : 0U;
                     out_.insert_seconds += std::chrono::duration<double>(Clock::now() - ti).count();
                 }
             out_.prefill_seconds += std::chrono::duration<double>(Clock::now() - t1).count();
@@ -1212,7 +1256,7 @@ public:
                 sp_.record_export(state_, 2);
                 if (sp_.cache_ && insert_ && total() % sp_.a_.prefix_block == 0U) {
                     const auto ti = Clock::now();
-                    out_.inserted += sp_.cache_->insert(state_, out_.logits) ? 1U : 0U;
+                    out_.inserted += sp_.store_lockstep(state_, out_.logits) ? 1U : 0U;
                     final_insert = std::chrono::duration<double>(Clock::now() - ti).count();
                     out_.insert_seconds += final_insert;
                     out_.prefill_seconds += final_insert;
@@ -1343,7 +1387,7 @@ public:
             double ins = 0.0;
             if (cache_ && insert[i] && prompt.size() % a_.prefix_block == 0U) {
                 const auto ti = Clock::now();
-                o.inserted += cache_->insert(state, o.logits) ? 1U : 0U;
+                o.inserted += store_lockstep(state, o.logits) ? 1U : 0U;
                 ins = std::chrono::duration<double>(Clock::now() - ti).count();
                 o.insert_seconds = ins;
                 o.prefill_seconds += ins;
@@ -1366,6 +1410,7 @@ private:
     BatchForward& fwd_;
     std::unique_ptr<strix::deepseek41::PrefixHostLease> host_lease_;
     std::uint64_t host_budget_mb_ = 0, capture_checks_ = 0, capture_bypasses_ = 0, capture_peak_ = 0;
+    std::uint64_t insert_withdrawals_ = 0, lookup_drops_ = 0;  // lockstep repairs (settle / store_lockstep)
     std::uint64_t state_bytes_per_token_ = 0;  // exported attention state per position, token id included (admit())
     const bool diagnostics_ = ::strix::levers::raw("STRIX_DS41_PREFIX_DIAGNOSTICS") && std::string_view(::strix::levers::raw("STRIX_DS41_PREFIX_DIAGNOSTICS")) == "1";
     std::array<std::uint64_t, 4> exports_{};
@@ -2036,20 +2081,20 @@ void follow(const Args& initial, BatchForward& fwd, strix::dist::Communicator& c
             // image prompts skip the prefix cache on both ranks (no hit, no insert)
             const bool sample = (c.pflags & kPrefillSample) != 0U;
             auto hit = image ? strix::deepseek41::PrefixLookup{} : prefill->lookup(prompt, sample);
-            if (hit.resume != c.presume || hit.shared != c.pshared || hit.key != c.pkey)
-                throw std::runtime_error("prefix cache: rank 1 holds other entries than rank 0 (resume " + std::to_string(hit.resume) + " vs " +
-                                         std::to_string(c.presume) + ")");
+            // Another entry than rank 0 announced is not an error of this rank: both ranks are told, both drop the
+            // prompt's snapshots and both run it as a miss (this rank threw here while rank 0 waited for it).
+            const bool same = strix::deepseek41::prefix_lookup_same(hit, c.presume, c.pshared, c.pkey);
             dog.pause(true);  // a long prompt's prefill is one round
-            const bool ok = image || prefill->prepare(prompt, hit);
-            if (hit.disk) {  // all or nothing: both ranks read their files
+            const bool ok = image || !same || prefill->prepare(prompt, hit);
+            if (!image && prefill->has_cache()) {  // every cached prefill: the same entry on both ranks, or the same miss
                 Control ack;
                 ack.command = static_cast<std::uint32_t>(Command::prefill);
-                ack.pflags = ok ? 0U : 2U;
-                const auto peer = exchange(fwd, ack);
-                if (!ok || (peer.pflags & 2U) != 0U) {
-                    prefill->forget(prompt, hit);
-                    hit = strix::deepseek41::PrefixLookup{};
-                }
+                ack.pflags = strix::deepseek41::prefix_lookup_vote(ok, same);
+                const auto peer = exchange(fwd, ack);  // the peer may still be reading its files: the watchdog stays paused
+                hit = prefill->settle(prompt, hit, ack.pflags, peer.pflags);
+            } else if (!same) {
+                throw std::runtime_error("prefix cache: rank 0 announced a hit (resume " + std::to_string(c.presume) +
+                                         ") for a prompt this rank does not cache");
             }
             const bool capture = !image && prefill->has_cache() && hit.resume < c.plen && c.plen >= a.prefix_block;
             const bool insert = capture && prefill->admit(c.plen, (c.pflags & 1U) != 0U);
@@ -2478,7 +2523,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
     config.default_max_tokens = a.default_max_tokens;
     config.default_thinking = a.default_thinking;  // --default-thinking (off: chat mode unless the request enables thinking)
     const bool engine_samples = stage == nullptr;
-    config.sampling_policy = engine_samples ? "sampling-v1" : "greedy";
+    config.sampling_policy = engine_samples ? "sampling-v1" : a.http_sampling_greedy ? "greedy" : "reject";
     config.responses = a.http_responses;
     config.capabilities = a.http_capabilities;
     config.stream_receipts = a.http_stream_receipts;
@@ -2537,11 +2582,15 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
     }
     serve::GenerationQueue queue(a.max_queue);
     // The execution this worker serves (replica router admission, dispatch check): equal on equal launches.
-    bind_worker_status(config.deployment, a, execution_identity(a), [&] {
+    // With a KV pool the status also carries the pool's layout (its size and its bytes per pooled position), which a
+    // replica router started with --kv-bytes-per-token worker reserves against kv_bytes_free.
+    const std::uint64_t kv_pool_bytes = a.pool != 0U ? fwd.pool_bytes() : 0U;
+    bind_worker_status(config.deployment, a, execution_identity(a), [&, kv_pool_bytes] {
         const auto q = queue.snapshot();
         const std::lock_guard lock(state.mutex);
-        return serve::ServeCapacity{a.slots, state.busy,
-            a.pool ? std::optional<std::uint64_t>{state.kv_bytes_free} : std::nullopt, q.queued};
+        if (a.pool != 0U)
+            return serve::pooled_kv_capacity(a.slots, state.busy, q.queued, state.kv_bytes_free, kv_pool_bytes, a.pool);
+        return serve::ServeCapacity{a.slots, state.busy, std::nullopt, q.queued};
     });
     config.on_drain = [&] {
         state.draining.store(true);
@@ -2650,6 +2699,8 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
             pc.set("planned_cache_splits", serve::Json(cs.planned_splits));
             pc.set("capture_checks", serve::Json(cs.capture_checks));
             pc.set("capture_bypasses", serve::Json(cs.capture_bypasses));
+            pc.set("lockstep_withdrawals", serve::Json(cs.lockstep_withdrawals));
+            pc.set("lockstep_drops", serve::Json(cs.lockstep_drops));
             pc.set("capture_predicted_peak_bytes", serve::Json(cs.capture_predicted_peak));
             pc.set("host_ceiling_bytes", serve::Json(cs.host_ceiling_bytes));
             pc.set("refused", serve::Json(cs.refused));
@@ -3333,16 +3384,13 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
         dog.pause(true);
         bool disk_failed = false;
         const bool ok = image || prefill->prepare(prompt, hit);
-        if (hit.disk) {  // all or nothing: both ranks read their files
+        if (!image && prefill->has_cache()) {  // every cached prefill: the same entry on both ranks, or the same miss
             Control ack;
             ack.command = static_cast<std::uint32_t>(Command::prefill);
-            ack.pflags = ok ? 0U : 2U;
-            const auto answer = exchange(fwd, ack);
-            if (!ok || (answer.pflags & 2U) != 0U) {
-                prefill->forget(prompt, hit);
-                hit = strix::deepseek41::PrefixLookup{};
-                disk_failed = true;
-            }
+            ack.pflags = strix::deepseek41::prefix_lookup_vote(ok, true);
+            const auto answer = exchange(fwd, ack);  // the peer may still be reading its files: the watchdog stays paused
+            disk_failed = strix::deepseek41::prefix_lookup_verdict(ack.pflags, answer.pflags) == strix::deepseek41::PrefixLookupVerdict::forget;
+            hit = prefill->settle(prompt, hit, ack.pflags, answer.pflags);
         }
         const bool capture = !image && prefill->has_cache() && hit.resume < prompt.size() && prompt.size() >= a.prefix_block;
         insert = capture && prefill->admit(static_cast<std::uint32_t>(prompt.size()), insert);
@@ -5294,6 +5342,11 @@ static int serve_main(int argc, char** argv, const strix::serve::ServiceFactory:
             const auto v = next();
             if (v != "on" && v != "off") throw std::invalid_argument(s + " requires on|off");
             a.default_thinking = v == "on";
+        }
+        else if (s == "--http-sampling") {
+            const auto v = next();
+            if (v != "reject" && v != "greedy") throw std::invalid_argument(s + " requires reject|greedy");
+            a.http_sampling_greedy = v == "greedy";
         }
         else if (s == "--http-responses" || s == "--http-capabilities" || s == "--http-stream-receipts") {
             const auto v = next();

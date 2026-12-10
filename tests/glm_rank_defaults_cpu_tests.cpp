@@ -262,6 +262,57 @@ void test_item_off_switches() {
         CHECK(served.split_frame.value == sf.split_frame.value && served.split_policy.mode == sf.split_policy.mode &&
               served.split_policy.crossover == sf.split_policy.crossover);
     }
+    {   // Decode-join wire format and late round retirement (xport/pair_exchange_adapter.hpp): both default to the
+        // incumbent path, print one line each, and resolve alike for CLI and serve.
+        using strix::xport::ExchangeFormat;
+        const auto d = resolve(plain, {});
+        CHECK(!d.decode_wire.packed() && d.decode_wire.identity.empty() && !d.pair_run_ahead.on);
+        CHECK(rd::print(d).find("effective decode-wire=f32 (default (exact FP32 partials))\n") != std::string::npos);
+        CHECK(rd::print(d).find("effective pair-run-ahead=0 (default (every round retired before its result))\n") != std::string::npos);
+        const auto f32 = resolve(plain, {{"STRIX_GLM_XPORT_FMT", "f32"}, {"STRIX_GLM_PAIR_RUN_AHEAD", "0"}});
+        CHECK(!f32.decode_wire.packed() && f32.decode_wire.identity.empty() && !f32.pair_run_ahead.on);
+        const auto refused = [&](const Args& args, const Env& env) {
+            try { (void)resolve(args, env); } catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        const Args fast = cat(plain, {"--profile", "fast"}), turbo = cat(plain, {"--profile", "turbo"});
+        const auto bf = resolve(fast, {{"STRIX_GLM_XPORT_FMT", "bf16"}});
+        CHECK(bf.decode_wire.format == ExchangeFormat::bf16 && bf.decode_wire.identity == "glm-xjoin-bf16-rne-v1");
+        CHECK(rd::print(bf).find("effective decode-wire=bf16 (explicit bf16 under fast (bit-changing, gate required); identity "
+                                 "glm-xjoin-bf16-rne-v1)\n") != std::string::npos);
+        CHECK(resolve(turbo, {{"STRIX_GLM_XPORT_FMT", "bf16"}}).decode_wire.format == ExchangeFormat::bf16);
+        CHECK(resolve(turbo, {{"STRIX_GLM_XPORT_FMT", "i8b64"}}).decode_wire.identity == "glm-xjoin-i8b64-maxabs-v1");
+        CHECK(resolve(turbo, {{"STRIX_GLM_XPORT_FMT", "i4b64"}}).decode_wire.format == ExchangeFormat::i4b64);
+        // A bit-changing wire never runs where it was not asked for by tier, under a baseline, or off the Xfer pair route.
+        for (const char* packed : {"bf16", "i8b64", "i4b64"}) {
+            CHECK(refused(plain, {{"STRIX_GLM_XPORT_FMT", packed}}));
+            CHECK(refused(cat(turbo, {"--baseline"}), {{"STRIX_GLM_XPORT_FMT", packed}}));
+            CHECK(refused(turbo, {{"STRIX_GLM_XPORT_FMT", packed}, {"STRIX_GLM_DECODE_XCH", "comm"}}));
+            CHECK(refused(cat(turbo, {"--decode-xch", "comm"}), {{"STRIX_GLM_XPORT_FMT", packed}}));
+        }
+        CHECK(refused(fast, {{"STRIX_GLM_XPORT_FMT", "i8b64"}}) && refused(fast, {{"STRIX_GLM_XPORT_FMT", "i4b64"}}));
+        CHECK(refused(turbo, {{"STRIX_GLM_XPORT_FMT", "f16"}}) && refused(turbo, {{"STRIX_GLM_XPORT_FMT", "i6b64"}}));
+        // Late retirement is an exact schedule: every profile may ask for it; routes that cannot retire late decline
+        // with a reason instead of failing.
+        for (const Args& args : {plain, fast, turbo}) {
+            const auto on = resolve(args, {{"STRIX_GLM_PAIR_RUN_AHEAD", "1"}});
+            CHECK(on.pair_run_ahead.on && !on.decode_wire.packed());
+            CHECK(rd::print(on).find("effective pair-run-ahead=1 (explicit 1") != std::string::npos);
+        }
+        const auto comm = resolve(plain, {{"STRIX_GLM_PAIR_RUN_AHEAD", "1"}, {"STRIX_GLM_DECODE_XCH", "comm"}});
+        CHECK(!comm.pair_run_ahead.on && comm.pair_run_ahead.reason.rfind("declined: ", 0) == 0);
+        const auto eager = resolve(plain, {{"STRIX_GLM_PAIR_RUN_AHEAD", "1"}, {"STRIX_SERVE_PAIR_FORWARD_GRAPH", "0"}});
+        CHECK(!eager.pair_run_ahead.on && eager.pair_run_ahead.reason.find("not recorded rounds") != std::string::npos);
+        const auto digest = resolve(plain, {{"STRIX_GLM_PAIR_RUN_AHEAD", "1"}, {strix::pair::kReplicatedStateEnv, "1"}});
+        CHECK(!digest.pair_run_ahead.on && digest.pair_run_ahead.reason.find("replicated-state") != std::string::npos);
+        CHECK(refused(plain, {{"STRIX_GLM_PAIR_RUN_AHEAD", "yes"}}));
+        const Env both{{"STRIX_GLM_XPORT_FMT", "i8b64"}, {"STRIX_GLM_PAIR_RUN_AHEAD", "1"}};
+        const auto cli = resolve(turbo, both);
+        const auto served = rd::resolve_serve(turbo, false, getter(both));
+        CHECK(cli.decode_wire.packed() && cli.pair_run_ahead.on);
+        CHECK(served.decode_wire.format == cli.decode_wire.format && served.decode_wire.identity == cli.decode_wire.identity &&
+              served.pair_run_ahead.on == cli.pair_run_ahead.on);
+    }
     // auto-prefill exclusions (unchanged rules)
     CHECK(resolve(cat(plain, {"--spec", "1"}), {}).prefill == "ref");
     CHECK(resolve(cat(plain, {"--idcheck", "32"}), {}).prefill == "ref");

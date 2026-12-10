@@ -39,6 +39,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -75,7 +76,15 @@ STRIX_ROT_LUT_HD constexpr std::uint32_t tier_bits(unsigned t) noexcept {
 }
 static_assert(tier_bits(0U) == 0x3f800000U && tier_bits(1U) == 0x3f5744fdU && tier_bits(2U) == 0x3f3504f3U &&
               tier_bits(3U) == 0x3f1837f0U && tier_bits(4U) == 0x3f000000U && tier_bits(15U) == 0x3d9837f0U);
-STRIX_ROT_LUT_HD constexpr float tier_value(unsigned t) noexcept { return __builtin_bit_cast(float, tier_bits(t)); }
+template <class To, class From>
+STRIX_ROT_LUT_HD constexpr To bit_cast_hd(const From& value) noexcept {
+#if defined(_MSC_VER) && !defined(__clang__)
+    return std::bit_cast<To>(value);
+#else
+    return __builtin_bit_cast(To, value);
+#endif
+}
+STRIX_ROT_LUT_HD constexpr float tier_value(unsigned t) noexcept { return bit_cast_hd<float>(tier_bits(t)); }
 
 template <unsigned Bits>
 struct Storage {
@@ -397,7 +406,7 @@ struct Image {
         };
         put32(rows);
         put32(columns);
-        for (const float s : row_scale) put32(__builtin_bit_cast(std::uint32_t, s));
+        for (const float s : row_scale) put32(bit_cast_hd<std::uint32_t>(s));
         for (const std::uint8_t b : tiles) *p++ = b;
         return out;
     }
@@ -421,7 +430,7 @@ struct Image {
         if (in.size() - fixed != payload) return "rot-lut image size does not match its shape";
         Image image(h, n, k);
         for (auto& s : image.row_scale) {
-            s = __builtin_bit_cast(float, get32());
+            s = bit_cast_hd<float>(get32());
             if (!std::isfinite(s)) return "rot-lut row scale not finite";
         }
         for (auto& b : image.tiles) b = *p++;

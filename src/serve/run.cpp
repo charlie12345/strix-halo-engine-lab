@@ -3,6 +3,7 @@
 #include "strix/profile/all_on.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/profile/loop.hpp"
+#include "strix/profile/pair_mode.hpp"
 #include "strix/serve/run.hpp"
 #include "strix/serve/prefix_mark_options.hpp"
 #include "strix/serve/serve_config.hpp"
@@ -45,73 +46,6 @@ std::string text(const model_description::ModelDescription& d, const char* key) 
     return *s;
 }
 
-// Families whose engine reads --pair-mode and resolves it on its own memory ledger: the option is forwarded and
-// nothing about their launch changes. Every other family is resolved by the shell from its [multi_device] data.
-constexpr std::string_view kEnginePairMode[] = {"qwen", "deepseek41"};
-
-// --pair-mode for a family whose engine does not read it. replica (and auto, which has no other candidate without an
-// engine ledger): the model must declare and resolve the replica form for two devices; the worker then starts as the
-// ordinary whole-model server it is and strix-router holds the pair, so nothing is added to the launch. split and
-// disaggregate become the model's declared two-device form in the placement query, and the planner's admission
-// decides (inspection prints the plan; a launch runs only a form an engine executes). Returns the receipt of a
-// mode the shell resolved completely, or nothing when the placement query carries it.
-std::optional<Json> shell_pair_mode(pair::StartupMode requested, const ServiceSelection& selection,
-                                    std::optional<profile::Name> tier, profile::multi_device::Query& placement) {
-    namespace md = profile::multi_device;
-    const auto policy = md::parse_policy(selection.description);
-    const auto refuse = [&](const std::string& why) {
-        throw std::invalid_argument("--pair-mode " + std::string(pair::mode_name(requested)) + ": family '" +
-                                    selection.model.family + "' (" + selection.model.name + ") " + why);
-    };
-    const auto mode = requested == pair::StartupMode::automatic ? pair::StartupMode::replica : requested;
-    if (mode == pair::StartupMode::replica) {
-        if (!policy.forms.contains(md::Form::replica))
-            refuse(policy.version == 0
-                ? "declares no replica form: its description has no [multi_device] placement, so no two-worker run "
-                  "is declared for it"
-                : "declares no replica form in [multi_device]; its declared forms start through --placement or the "
-                  "family launcher");
-        std::string rule;
-        try {
-            const auto decision = profile::resolve_replica_router(selection.description, tier, 2, true).placement;
-            rule = decision.rule + ": " + decision.reason;
-        } catch (const std::invalid_argument& e) { refuse(std::string("cannot run as two replicas: ") + e.what()); }
-        auto receipt = Json::object();
-        receipt.set("schema", Json("strix-pair-mode/v1"));
-        receipt.set("requested", Json(std::string(pair::mode_name(requested))));
-        receipt.set("preferred", Json("replica"));
-        receipt.set("effective", Json("replica"));
-        receipt.set("reason", Json("declared replica form: a whole-model worker behind strix-router (" +
-                                   rule + ")"));
-        receipt.set("resolved_by", Json("strix-serve"));
-        receipt.set("family", Json(selection.model.family));
-        return receipt;
-    }
-    if (mode == pair::StartupMode::disaggregate) {
-        if (!policy.forms.contains(md::Form::prefill_decode))
-            refuse("declares no prefill_decode form in [multi_device]");
-        placement.placement = md::Form::prefill_decode;
-    } else {
-        constexpr md::Form split_forms[] = {md::Form::hybrid_ep_tp, md::Form::tensor, md::Form::layers,
-                                            md::Form::rotated, md::Form::grouped, md::Form::rows};
-        const auto is_split = [&](md::Form form) { return std::ranges::find(split_forms, form) != std::end(split_forms); };
-        // The planner's own choice for two devices when it is a split form, else the first declared one. The
-        // question is asked with the launch's own inputs (asset, ready requests, prompt rows, execution), so the
-        // form chosen here is the one the final query selects for the same pair.
-        md::Query two = placement;
-        two.placement.reset();
-        two.devices = 2;
-        if (tier) two.tier = *tier;
-        std::optional<md::Form> form;
-        if (const auto chosen = md::resolve(selection.description, policy, two).form; is_split(chosen)) form = chosen;
-        for (const auto candidate : split_forms)
-            if (!form && policy.forms.contains(candidate)) form = candidate;
-        if (!form) refuse("declares no split form in [multi_device]");
-        placement.placement = *form;
-    }
-    placement.devices = std::max<std::uint32_t>(placement.devices, 2U);
-    return std::nullopt;
-}
 }
 int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& out,
         std::ostream& error, const ServeShell& shell) {
@@ -344,13 +278,17 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                 throw std::invalid_argument("--pair-mode requires the native HIP route");
             if (request.placement.placement || device_count.value_or(1U) > 1)
                 throw std::invalid_argument("--pair-mode selects placement; omit --placement and --device-count");
-            if (std::ranges::find(kEnginePairMode, selection.model.family) != std::end(kEnginePairMode))
+            // One resolver with the strix launcher (strix/profile/pair_mode.hpp): an engine that reads the option
+            // receives it; every other family is resolved from its [multi_device] declaration.
+            if (profile::engine_reads_pair_mode(selection.model.family))
                 selection.arguments.emplace_back(pair::mode_argument(*pair_mode));
             else if (std::ranges::any_of(selection.arguments, pair::is_mode_option))
                 throw std::invalid_argument("duplicate --pair-mode");
             else {
                 request.placement.asset = request.asset;
-                pair_receipt = shell_pair_mode(*pair_mode, selection, request.tier, request.placement);
+                pair_receipt = profile::resolve_launcher_pair_mode(*pair_mode,
+                    {selection.model.family, selection.model.name}, selection.description, request.tier,
+                    request.placement, "strix-serve");
             }
         }
         profile::multi_device::configure_topology(request.placement, request.topology, device_count, request.rank, selection.arguments);

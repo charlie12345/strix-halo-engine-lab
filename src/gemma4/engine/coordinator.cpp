@@ -227,7 +227,8 @@ std::uint32_t CostModel::choose(std::size_t streams, std::uint32_t max_k, std::u
     return chosen;
 }
 struct Coordinator::Slot {
-    [[nodiscard]] std::optional<std::uint64_t> retained_bytes() const;
+    // without_draft: the size the slot has once its drafter is retired (retire_draft), for a finished turn.
+    [[nodiscard]] std::optional<std::uint64_t> retained_bytes(bool without_draft = false) const;
     Request request;
     Result out;
     bool input_mode = false, retained = false, sealed = false;
@@ -240,6 +241,8 @@ struct Coordinator::Slot {
     std::uint32_t input_capacity = 0;
     std::unique_ptr<StreamState> state;
     std::unique_ptr<DraftSession> draft;
+    // The receipt keys of a retired drafter (retire_draft): the finished request still reports them.
+    std::optional<Json> draft_report;
     std::size_t prompt_processed = 0;
     std::uint64_t generation = 0;
     bool dflash_enabled = false;
@@ -255,7 +258,7 @@ struct Coordinator::Slot {
         auto copy = std::make_unique<Slot>();
         copy->request=request; copy->out=this->out; copy->prompt_processed=prompt_processed;
         copy->input_mode=input_mode; copy->retained=retained; copy->consumed=consumed;
-        copy->sealed=sealed;
+        copy->sealed=sealed; copy->draft_report=draft_report;
         copy->sampler=sampler; copy->sampler_initialized=sampler_initialized; copy->input_capacity=input_capacity;
         copy->input=input; copy->input_offset=input_offset; copy->pending=pending;
         copy->final_logits=final_logits; copy->final_taps=final_taps;
@@ -292,14 +295,20 @@ void retained_string(std::uint64_t& total,const std::string& text) {
     }
 }
 }
-std::optional<std::uint64_t> Coordinator::Slot::retained_bytes() const {
-    if(draft || !out.prefill_levers.empty() || !state) return {};
+std::optional<std::uint64_t> Coordinator::Slot::retained_bytes(bool without_draft) const {
+    if((draft && !without_draft) || !out.prefill_levers.empty() || !state) return {};
     const auto physical=state->retained_bytes();if(!physical) return {};
     std::uint64_t total=sizeof(Slot);retained_add(total,*physical);
     for(const auto* v:{&request.prompt,&request.stop_ids,&out.ids,&consumed,&input})
         retained_add(total,v->capacity(),sizeof(std::uint32_t));
     for(const auto* v:{&final_logits,&final_taps,&last_hidden})retained_add(total,v->capacity(),sizeof(float));
     for(const auto* str:{&out.error,&out.digest,&out.prefill_taps,&workload})retained_string(total,*str);
+    if(draft_report || (draft && without_draft)) {
+        // The retired drafter's receipt keys stay with the slot.
+        Json report=Json::object();
+        if(draft_report) report=*draft_report; else draft->report(report);
+        retained_add(total,report.dump().size(),4);
+    }
     return total;
 }
 std::optional<std::uint64_t> PrefixSnapshot::retained_bytes() const {
@@ -329,8 +338,11 @@ std::size_t Coordinator::submit_at(std::size_t slot, Request r, std::shared_ptr<
             "emission hook (quality capture) needs greedy plain decode: temperature 0, dflash off, no restored prefix");
     require(r.prompt.size() <= c.max_positions && r.max_tokens <= c.max_positions-r.prompt.size(), "request exceeds context capacity");
     for (const auto id : r.prompt) require(id < c.vocab, "prompt token outside vocabulary");
+    // A complete turn restores under a bound drafter too: the request gets a fresh drafter seeded at the restored
+    // frontier below (DraftSession::seed), exactly as for a prompt prefix. Only "DFlash on" with no drafter to seed
+    // stays refused.
     if(prefix && prefix->purpose==PrefixSnapshot::Purpose::complete_turn)
-        require(backend_.input_continuation_supported() && !drafts_ && r.dflash!=DraftMode::on &&
+        require(backend_.input_continuation_supported() && (drafts_ || r.dflash!=DraftMode::on) &&
             prefix->identity==backend_.identity().dump(),"unsupported complete-turn restore identity/drafter");
     require(slot < coordinator_slots() && slot <= slots_.size(), "invalid explicit stream slot");
     require(slot == slots_.size() || slots_[slot]->out.status != Status::running, "cannot replace a live stream lease");
@@ -371,8 +383,12 @@ std::size_t Coordinator::submit_at(std::size_t slot, Request r, std::shared_ptr<
     if (prefix) {
         const auto F = prefix->tokens.size();
         // The drafter must hold exactly the context of the restored rows; one that cannot be seeded gets a fresh stream.
-        if (s->draft && ((s->draft->hidden_demand() != HiddenDemand::none) != !prefix->hidden.empty() ||
-                !s->draft->seed({prompt.data(),F+1},prefix->hidden))) {
+        // A complete turn always carries the final hidden row: a drafter that reads none is seeded without it.
+        const bool wants_hidden = s->draft && s->draft->hidden_demand() != HiddenDemand::none;
+        const bool turn = prefix->purpose==PrefixSnapshot::Purpose::complete_turn;
+        if (s->draft && ((turn ? wants_hidden && prefix->hidden.empty() : wants_hidden != !prefix->hidden.empty()) ||
+                !s->draft->seed({prompt.data(),F+1},
+                    wants_hidden ? std::span<const float>(prefix->hidden) : std::span<const float>{}))) {
             s->draft.reset();
             s->state = backend_.create_stream(admitted);
             s->state->bind_request(std::uint32_t(prompt.size()), lanes);
@@ -382,6 +398,7 @@ std::size_t Coordinator::submit_at(std::size_t slot, Request r, std::shared_ptr<
             if (s->draft) s->draft->attach(*s->state);
             if (s->draft && confidence_.enabled()) s->confidence = s->draft->resolve_confidence(confidence_);
             s->out.digest = s->state->digest();
+            s->out.prefix_decline = "the drafter cannot be seeded at the restored frontier";
         } else {
             s->prompt_processed = F;
             s->out.cached_tokens = F;
@@ -450,14 +467,30 @@ void Coordinator::resume(std::size_t slot) {
     s.out.status=Status::running; s.out.digest.clear();s.sealed=false;
 }
 bool Coordinator::sealed_turn(std::size_t slot) const { return slots_.at(slot)->sealed; }
+// The drafter of a finished request holds the context of the rows it staged. It never sees the terminal row the commit
+// writes, it cannot be copied into a rollback checkpoint, and its lane never decodes again (only input lanes resume,
+// and they have no drafter). So the turn's end releases it: staged work is dropped, its receipt keys are kept, and a
+// follow-up restored from this turn starts a fresh drafter seeded at the restored frontier (submit_at).
+void Coordinator::retire_draft(std::size_t slot) {
+    auto& s=*slots_.at(slot);
+    if(!s.draft) return;
+    require(!s.input_mode && (s.out.status==Status::stopped || s.out.status==Status::length) && s.out.error.empty(),
+        "only a finished request releases its drafter");
+    Json report=Json::object();
+    s.draft->report(report);
+    s.draft->discard();
+    s.draft_report=std::move(report);
+    s.draft.reset();
+}
 void Coordinator::commit_pending(std::size_t slot) {
     auto& s=*slots_.at(slot);
-    require(backend_.input_continuation_supported() && !drafts_ && !s.draft,
-        "terminal commit requires supported backend without configured drafter");
+    require(backend_.input_continuation_supported() && (!s.input_mode || (!drafts_ && !s.draft)),
+        "terminal commit requires supported backend; an input lane takes no drafter");
     require(s.state && (s.out.status==Status::stopped || s.out.status==Status::length) && s.out.error.empty() &&
         (!s.input_mode || !input_remaining(slot)),"terminal commit requires successful quiescent turn");
     require(s.out.frontier==s.state->frontier(),"terminal physical frontier mismatch");
     if(s.sealed) return;
+    retire_draft(slot);
     const auto anchor=pending(slot);
     if(!anchor) {s.sealed=true;return;}
     require(s.out.frontier<backend_.config().max_positions,"pending anchor exceeds admitted context");
@@ -528,10 +561,11 @@ std::optional<std::uint64_t> Coordinator::captured_lane_bytes(const std::shared_
 }
 std::optional<std::uint64_t> Coordinator::turn_retained_bound(std::size_t slot) const {
     const auto& s=*slots_.at(slot);
-    if(!backend_.input_continuation_supported() || drafts_ || s.draft || !s.state ||
+    if(!backend_.input_continuation_supported() || (s.input_mode && (drafts_ || s.draft)) || !s.state ||
         !s.out.prefill_levers.empty() || !s.out.error.empty() ||
         (s.out.status!=Status::stopped && s.out.status!=Status::length)) return {};
-    const auto complete=s.retained_bytes();if(!complete) return {};
+    // A finished request's drafter is released by the commit (retire_draft): size the slot as it is kept.
+    const auto complete=s.retained_bytes(true);if(!complete) return {};
     if(!turn_work_bound()) return {};
     // The same complete query sizes live state and rollback copies. This
     // deliberately overbounds the smaller prompt-purpose payload as well.
@@ -559,7 +593,8 @@ std::optional<std::uint64_t> Coordinator::turn_work_bound() const {
     // No proven eager-vector growth bound for other standard libraries.
     return {};
 #else
-    if(!backend_.input_continuation_supported() || drafts_) return {};
+    // One final target row: the bound is the target's, whether or not a drafter is configured.
+    if(!backend_.input_continuation_supported()) return {};
     // HostTarget's worker geometry stays host-only. Native implementations
     // supply their own resolved allocation/capacity bound below.
     const auto identity=backend_.identity();
@@ -612,7 +647,7 @@ std::shared_ptr<PrefixSnapshot> Coordinator::snapshot(std::size_t slot) const {
 }
 std::shared_ptr<PrefixSnapshot> Coordinator::turn_snapshot(std::size_t slot) const {
     const auto& s=*slots_.at(slot);
-    require(backend_.input_continuation_supported() && !drafts_ && s.sealed &&
+    require(backend_.input_continuation_supported() && !s.draft && s.sealed &&
         (s.out.status==Status::stopped || s.out.status==Status::length) && s.out.error.empty() && !pending(slot),
         "complete-turn candidate requires supported sealed turn");
     // Unknown device payload accounting must decline before making a copy.
@@ -1350,6 +1385,7 @@ Json Coordinator::receipt(std::size_t slot) const {
     if (multi_.config().enabled) j.set("multistream_evidence",multi_.receipt());
     j.set("acceptance",acceptance);
     if (s.draft) s.draft->report(j);
+    else if (s.draft_report) for (const auto& [key,value] : s.draft_report->as_object()) j.set(key,value);
     if (!r.prefill_levers.empty()) {
         auto levers = Json::object();
         for (const auto& [name,chunks] : r.prefill_levers) levers.set(name,chunks);
@@ -1357,6 +1393,7 @@ Json Coordinator::receipt(std::size_t slot) const {
     }
     if (!r.prefill_taps.empty()) j.set("prefill_taps",r.prefill_taps);
     if (r.cached_tokens) j.set("cached_tokens",r.cached_tokens);
+    if (r.prefix_decline) j.set("prefix_decline",std::string(r.prefix_decline));
     timings.set("prefill_ms",r.prefill_ms); timings.set("decode_ms",r.decode_ms); timings.set("draft_ms",r.draft_ms); timings.set("context_ms",r.context_ms);
     timings.set("verify_ms",r.verify_ms); timings.set("commit_ms",r.commit_ms);
     if (r.prefill_calls) timings.set("prefill_host_ms",r.prefill_host_ms);

@@ -543,7 +543,8 @@ int main() {
             set(saved ? saved->c_str() : nullptr);
         }
         for(const auto* key:{"STRIX_PREFIX_CACHE_INFLIGHT","STRIX_PREFIX_CACHE_DISK","STRIX_PREFIX_CACHE_DURABLE","STRIX_PREFIX_FAIR_RECLAIM_IDLE",
-                "STRIX_SESSION_DIRECT_IO","STRIX_SESSION_READAHEAD","STRIX_SESSION_CHUNKED"}) {
+                "STRIX_SESSION_DIRECT_IO","STRIX_SESSION_READAHEAD","STRIX_SESSION_CHUNKED",
+                "STRIX_SERVE_RECEIPT","STRIX_HTTP_SLOT_TIMING"}) {
             EnvGuard restore_operational_env(key);
             const char* previous=std::getenv(key);
             const std::optional<std::string> saved=previous?std::optional<std::string>{previous}:std::nullopt;
@@ -557,6 +558,22 @@ int main() {
             set(nullptr);const auto absent=strix::session_numerical_config("same CLI");
             set("0");check(absent==strix::session_numerical_config("same CLI"),"operational off must preserve numerical signature");
             set("1");check(absent==strix::session_numerical_config("same CLI"),"operational on must preserve numerical signature");
+            set(saved ? saved->c_str() : nullptr);
+        }
+        // Scheduling and device selection are not observers: they stay in the signature.
+        for(const auto* key:{"STRIX_BATCH_SERVICE_MS","ROCR_VISIBLE_DEVICES","GPU_DEVICE_ORDINAL","STRIX_SERVE_RECEIPT_TEST"}) {
+            EnvGuard restore_bound_env(key);
+            const char* previous=std::getenv(key);
+            const std::optional<std::string> saved=previous?std::optional<std::string>{previous}:std::nullopt;
+            const auto set=[&](const char* value) {
+#ifdef _WIN32
+                check(_putenv_s(key,value?value:"")==0,"bound environment update");
+#else
+                check((value?setenv(key,value,1):unsetenv(key))==0,"bound environment update");
+#endif
+            };
+            set(nullptr);const auto absent=strix::session_numerical_config("same CLI");
+            set("1");check(absent!=strix::session_numerical_config("same CLI"),"a variable that is not an observer left the numerical signature");
             set(saved ? saved->c_str() : nullptr);
         }
         for (const char* key : {"STRIX_QPF2K_T16K", "STRIX_QPF2K_INDEX_BATCH", "STRIX_EAGER_CODE_LOAD", "HIP_ENABLE_DEFERRED_LOADING", "STRIX_QPF2K_EARLY_SETUP", "STRIX_QPF2K_HC_LOWBAND", "STRIX_QPF2K_COMPACT_IMAGES", "STRIX_QSA_CACHE_ONLY", "STRIX_PREFILL_FINAL_CONE", "STRIX_HOST_WAIT",

@@ -83,7 +83,11 @@ runs all 43 layers and the head; one cohort round is one grouped device pass: th
 KV history and positions, the FFN and the head share the packed rows. Prompts that fit one native window share a pass
 (`STRIX_SERVE_PREFILL_GROUP=auto|0`). The pair keeps the per-lane protocol above; it is not changed by this mode.
 
-`--prefix-cache on|off` (default on) keeps aligned resident prompt and committed reply prefixes. `--session-cache-mb N`
+`--prefix-cache on|off` (default on) keeps aligned resident prompt and committed reply prefixes on one node
+(`--world 1`, exact KV rows). The layer pair (`--world 2`) carries nothing between requests: the option has no effect
+there, startup prints `ernie: prefix_cache off (world 2)` (a warning when `--prefix-cache on` was given), and
+`--print-effective-config` (`prefix_cache`, `prefix_cache_reason`, `prefix_cache_requested`) and `/v1/capabilities`
+(`prefix_cache.active`, `prefix_cache.reason`) report it. `--session-cache-mb N`
 enables bounded RAM snapshots for requests with a `session` ID, and the shared session CLI moves a snapshot to disk
 (`--session-prompt PROMPT.u32 --session-save DIR`, then `--session-load DIR --session-suffix SUFFIX.u32 --session-output
 OUT`). Reuse restarts at a 128-row compressor boundary and replays the tail; the DSpark taps of slot zero are not restored.

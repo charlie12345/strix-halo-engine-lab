@@ -83,6 +83,10 @@ void deployment_status(Json& status, const DeploymentCallbacks& callbacks,
     capacity.set("slots_busy", Json(c.slots_busy));
     capacity.set("kv_bytes_free", c.kv_bytes_free ? Json(*c.kv_bytes_free) : Json());
     capacity.set("queue_depth", Json(c.queue_depth));
+    if (c.kv_bytes_free && c.kv_bytes_per_token != 0U) {
+        capacity.set("kv_bytes_per_token", Json(c.kv_bytes_per_token));
+        if (c.kv_bytes_total != 0U) capacity.set("kv_bytes_total", Json(c.kv_bytes_total));
+    }
     status.set("capacity", std::move(capacity));
     status.set("worker_instance_id", Json(worker_instance_id()));
     if (callbacks.execution_identity) status.set("execution_identity", Json(callbacks.execution_identity()));

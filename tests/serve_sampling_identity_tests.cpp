@@ -186,6 +186,8 @@ int main() try {
     sv::GenerationQueue queue;
     sv::ApiConfig config;
     config.model_id = "host-test";
+    // Parity with CLI's fixed default seed (S2 random-seed default is tested in serve_api_tests).
+    config.random_omitted_seed = false;
     sv::ApiService api(config, sv::ApiTokenizerBinding(std::make_shared<Tokenizer>()), queue, 256, true);
     std::jthread worker([&](std::stop_token stop) {
         const std::stop_callback shutdown(stop, [&] { queue.shutdown(); });

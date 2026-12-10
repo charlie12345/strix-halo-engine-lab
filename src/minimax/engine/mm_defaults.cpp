@@ -115,14 +115,36 @@ std::vector<Resolved> resolve(const Lookup& env) {
     return out;
 }
 
+const char* prefill_wire_request(const Lookup& env) {
+    const char* const shared = env(strix::xport::kExchangeFormatEnv);
+    const char* const own = env(kPrefillWire.env.data());
+    if (own == nullptr || *own == '\0') return shared;
+    const char* const word = env(kProductProfileEnv);
+    const auto tier = word != nullptr && *word != '\0' && profile::is_name(word) ? profile::parse(word) : profile::Name::standard;
+    const bool base = baseline(env) || strix::envcfg::parse_flag(env("STRIX_BASELINE"), false, strix::EnvFlagMatch::exact);
+    const auto wire = strix::xport::resolve_pair_wire(kPrefillWire, own, tier, base);
+    if (shared != nullptr && *shared != '\0' && std::string_view(shared) != wire.name())
+        throw std::invalid_argument(std::string(kPrefillWire.env) + "=" + wire.name() + " and " + strix::xport::kExchangeFormatEnv +
+                                    "=" + shared + " name different wire formats for the same prefill joins");
+    return wire.name();  // static storage
+}
+
 namespace {
 // The product profile word's resolution for the startup-scoped switches (strict: an unknown word throws; else it is
-// ignored, as prefill_policy() always did).
+// ignored, as prefill_policy() always did). The tp2_exchange_fmt row reads the one prefill wire request, so a format
+// selected by STRIX_MINIMAX_XPORT_FMT enters the fingerprint exactly as the same value of STRIX_TP2_EXCHANGE_FMT.
 profile::Resolution resolve_startup_profile(const Lookup& env, const Lookup& settings, bool strict) {
     profile::Inputs in;
     if (const char* name = env(kProductProfileEnv); name != nullptr && *name != 0 && (strict || profile::is_name(name)))
         in.profile = profile::parse(name);
-    in.env = settings;
+    const char* const own = env(kPrefillWire.env.data());
+    if (own == nullptr || *own == '\0') {
+        in.env = settings;
+    } else {
+        in.env = [settings, wire = prefill_wire_request(env)](const char* key) {
+            return std::strcmp(key, strix::xport::kExchangeFormatEnv) == 0 ? wire : settings(key);
+        };
+    }
     return profile::resolve(profile_engine(), in);
 }
 }  // namespace
@@ -256,7 +278,7 @@ PrefillPolicy prefill_policy(const Lookup& env) {
     }
     // Shared TP2 exchange format: an explicit f16 is its own named FAST policy (tp2-xchg-f16-v0), like an explicit
     // FAST member; the exact baseline (STRIX_MM_BASELINE=1) refuses it (fail closed) and no profile selects it.
-    const char* const format_env = env(strix::xport::kExchangeFormatEnv);
+    const char* const format_env = prefill_wire_request(env);  // STRIX_MINIMAX_XPORT_FMT, else STRIX_TP2_EXCHANGE_FMT
     const auto requested_format = strix::xport::parse_exchange_format(format_env);
     const bool block_format = xport::exchange_block_bits(requested_format) != 0;
     const std::string policy_name = block_format
@@ -278,6 +300,8 @@ PrefillPolicy prefill_policy(const Lookup& env) {
     }
     p.exchange_fmt = xf.format;
     p.exchange_fmt_reason = xf.reason;
+    if (const char* own = env(kPrefillWire.env.data()); own != nullptr && *own != '\0')
+        p.exchange_fmt_reason += std::string("; ") + std::string(kPrefillWire.env);
     if (xf.format != strix::xport::ExchangeFormat::f32) {
         if (!p.policies.empty()) p.policies += '+';
         p.policies += policy_name;

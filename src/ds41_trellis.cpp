@@ -334,7 +334,7 @@ bool dense_full_from_env() {
 }
 
 std::uint64_t fnv1a(const std::string& s, std::uint64_t h = 14695981039346656037ULL) {
-    for (const unsigned char c : s) h = (h ^ c) * 1099511628211ULL;
+    for (const char c : s) h = (h ^ static_cast<unsigned char>(c)) * 1099511628211ULL;
     return h;
 }
 

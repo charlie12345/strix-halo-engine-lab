@@ -70,6 +70,11 @@ strix_servespec_host_test(NAME strix-slot-windows-tests
 strix_servespec_host_test(NAME strix-cohort-lane-hooks-tests
     SOURCES tests/cohort_lane_hooks_tests.cpp
     LIBS strix_serve)
+# Conversation lane home (lane checkpoints and the paged prefix home): a failed capture stores nothing and evicts
+# nothing (capture first, room second).
+strix_servespec_host_test(NAME strix-conversation-lane-cache-tests
+    SOURCES tests/conversation_lane_cache_tests.cpp
+    LIBS strix_serve)
 # Prompt rows inside the decode forward (CohortBackend::forward_prompt_rows / verify_with_prompts) over a fake engine:
 # ids == solo with the hook on or off, rows within the backend's limits, short prompts take no pass of their own.
 strix_servespec_host_test(NAME strix-cohort-forward-prompts-tests

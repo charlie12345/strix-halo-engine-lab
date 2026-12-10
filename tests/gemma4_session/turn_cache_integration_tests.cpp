@@ -154,7 +154,7 @@ public:
         }
         auto out=target().forward_rows(physical);
         CHECK(out.logits.size()==out.rows*out.vocab);
-        for(const auto& r:rows)log.rows.push_back({r.position,r.token,{out.logits.begin()+r.output_row*out.vocab,out.logits.begin()+(r.output_row+1)*out.vocab}});
+        for(const auto& r:rows)log.rows.push_back({r.position,r.token,{out.logits.begin()+std::ptrdiff_t(r.output_row*out.vocab),out.logits.begin()+std::ptrdiff_t((r.output_row+1)*out.vocab)}});
         if(log.calls==log.fail_call){log.failed=true;throw std::runtime_error("injected final target failure");}
         return out;
     }
@@ -336,8 +336,10 @@ void causal(const g::ModelManifest& m,g::RopeTables t,const g::serve::Adapter& a
         if(mode==19)backend.log.unknown_bytes=true;
         e::DraftFactory drafts;if(mode==13)drafts=[] {return std::unique_ptr<e::DraftSession>{};};
         e::Api api(backend,tok,drafts,e::DraftMode::off,"model",{}, {},e::Api::Owner::standalone,config);
-        auto b=body();const auto j=response(http(api,b));CHECK(api.runtime().cache_entries()==0);
-        causal(m,t,adapter,b,j,backend.log,0,0,false);
+        // A configured drafter (mode 13) is not a refusal: the finished request lane commits and its turn is kept.
+        const bool kept=mode==13;
+        auto b=body();const auto j=response(http(api,b));CHECK(api.runtime().cache_entries()==(kept?1U:0U));
+        causal(m,t,adapter,b,j,backend.log,0,0,kept);
         if(mode>=14)CHECK(backend.log.forks==0); // no rollback/candidate/install copy before admission
     }
     environment("STRIX_G4_SERVE_PREFIX","1");

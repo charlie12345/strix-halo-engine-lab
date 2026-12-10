@@ -13,6 +13,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -141,6 +142,9 @@ struct FakeReplica {
     std::atomic<int> slots_total{4};
     std::atomic<long long> kv_free{-1};        // -1: null (unknown)
     std::atomic<long long> kv_per_token{0};    // > 0: published in the status capacity
+    // > 0: the status is written by the worker's own status writer (deployment_status) from a KV pool of
+    // `pool_positions` positions in `pool_bytes` bytes, kv_free of them free.
+    std::atomic<long long> pool_bytes{0}, pool_positions{0};
     // POST /v1/completions: `paced_events` SSE events `pace_ms` apart; the stream stays open while `hold` is set.
     std::atomic<int> paced_events{6}, pace_ms{4};
     std::atomic<bool> hold{false};
@@ -151,6 +155,16 @@ struct FakeReplica {
     std::atomic<bool> preamble{false}, hold_prefill{false};
     std::atomic<int> prefill_ms{0};
     std::atomic<int> models_served{0};
+    // Set: the worker keeps named sessions as a real one does. A chat completion with X-Session-Id creates the
+    // session, POST /v1/sessions/<id>/resume and DELETE /v1/sessions/<id> answer 404 for a session it does not hold.
+    std::atomic<bool> track_sessions{false};
+    std::mutex sessions_mutex;
+    std::set<std::string> sessions;
+    std::atomic<int> session_deletes{0};
+    bool holds(const std::string& id) {
+        const std::lock_guard lock(sessions_mutex);
+        return sessions.contains(id);
+    }
     std::mutex order_mutex;
     std::vector<std::string> order;   // X-Tag of every /v1/completions request, in the order the worker took them
     std::string last_auth;
@@ -161,6 +175,23 @@ struct FakeReplica {
     void worker_stream(const HttpRequest& q, HttpResponseWriter& r);
 
     void handle(const HttpRequest& q, HttpResponseWriter& r) {
+        if (q.method == "GET" && q.path == "/api/status" && pool_positions.load() > 0) {
+            strix::serve::DeploymentCallbacks callbacks;
+            callbacks.capacity_provider = [this] {
+                return strix::serve::pooled_kv_capacity(static_cast<std::uint64_t>(slots_total.load()),
+                    static_cast<std::uint64_t>(busy.load()), 0U, static_cast<std::uint64_t>(kv_free.load()),
+                    static_cast<std::uint64_t>(pool_bytes.load()), static_cast<std::uint64_t>(pool_positions.load()));
+            };
+            strix::serve::GenerationQueue queue;
+            Json status = Json::object();
+            status.set("state", Json("ready"));
+            strix::serve::deployment_status(status, callbacks, queue, 0);
+            queue.shutdown();
+            // One process hosts every fake worker: each one names its own instance, as separate processes would.
+            status.set("worker_instance_id", Json(worker_id.load() ? worker_id.load() : name.c_str()));
+            r.send(200, "application/json", status.dump());
+            return;
+        }
         if (q.method == "GET" && q.path == "/api/status") {
             const auto* id = worker_id.load();
             r.send(200, "application/json", std::string("{\"state\":\"") + (draining ? "draining" : "ready")
@@ -174,7 +205,7 @@ struct FakeReplica {
             return;
         }
         if (q.method == "GET" && q.path == "/v1/models") { ++models_served; r.send(200, "application/json", "{\"data\":[\"" + name + "\"]}"); return; }
-        if (q.method == "DELETE" && q.path.starts_with("/v1/sessions/")) { r.send(200, "application/json", "{\"deleted\":\"" + name + "\"}"); return; }
+        if (!track_sessions && q.method == "DELETE" && q.path.starts_with("/v1/sessions/")) { r.send(200, "application/json", "{\"deleted\":\"" + name + "\"}"); return; }
         // Authentication first, as api.cpp checks the key before the worker guard (no admission header on a 401).
         if (const auto* key = api_key.load(); key && q.header("authorization") != std::string("Bearer ") + key) {
             r.send(401, "application/json", "{\"error\":\"unauthorized\"}");
@@ -192,6 +223,22 @@ struct FakeReplica {
             if (!q.header(strix::serve::kExpectWorkerHeader).empty())
                 r.add_response_header(std::string(strix::serve::kAdmittedWorkerHeader), id ? id : "");
         }
+        if (track_sessions && q.path.starts_with("/v1/sessions/")) {
+            auto session = q.path.substr(13);
+            const bool command = session.ends_with("/resume");
+            if (command) session.resize(session.size() - 7U);
+            const std::lock_guard lock(sessions_mutex);
+            if (q.method == "DELETE") ++session_deletes;
+            const bool known = q.method == "DELETE" ? sessions.erase(session) != 0U : command && sessions.contains(session);
+            if (known) r.send(200, "application/json", "{\"session\":\"" + session + "\",\"replica\":\"" + name + "\"}");
+            else r.send(404, "application/json", "{\"error\":{\"code\":\"session_not_found\",\"replica\":\"" + name + "\"}}");
+            return;
+        }
+        if (track_sessions && q.path == "/v1/chat/completions")
+            if (const auto session = q.header("x-session-id"); !session.empty()) {
+                const std::lock_guard lock(sessions_mutex);
+                sessions.insert(session);
+            }
         ++generations;
         last_auth = q.header("authorization");
         if (q.path == "/v1/responses" || q.path == "/v1/messages" ||
@@ -1153,6 +1200,133 @@ void worker_published_kv() {
     status = pinned.status();
     require(number(status, "kv_bytes_per_token") == 1.0 &&
             status.find("kv_bytes_per_token_source")->as_string() == "config", "the explicit value wins");
+
+    // End to end with the worker's own status writer: two workers with a KV pool of 1000 positions in 352500 bytes
+    // (353 bytes per position, rounded up). The request below is about 560 estimated tokens, about 198 KB of KV.
+    FakeReplica c("C"), d("D");
+    c.pool_bytes = d.pool_bytes = 352500;
+    c.pool_positions = d.pool_positions = 1000;
+    c.worker_id = "worker-c";
+    d.worker_id = "worker-d";
+    c.kv_free = 100000;      // too little
+    d.kv_free = 352500;
+    ReplicaProxyConfig pooled;
+    pooled.replicas = {{"127.0.0.1", c.served.port}, {"127.0.0.1", d.served.port}};
+    pooled.kv_from_workers = true;
+    ReplicaProxy pool_proxy(pooled);
+    pool_proxy.refresh();
+    require(pool_proxy.states()[0].healthy && pool_proxy.states()[0].kv_bytes_per_token == 353 &&
+            pool_proxy.states()[0].kv_bytes_total == 352500 && pool_proxy.states()[0].capacity.kv_bytes_free == 100000U,
+        "the router reads the layout the worker's status writer published");
+    Served pool_front([&](const HttpRequest& q, HttpResponseWriter& r) { pool_proxy.handle(q, r); });
+    status = router_status(pool_front.port);
+    require(number(status, "kv_bytes_per_token") == 353.0 &&
+            status.find("kv_bytes_per_token_source")->as_string() == "worker", "and adopts it as the KV credit per token");
+    for (int i = 0; i < 2; ++i) {
+        const auto r = http_fetch(to(pool_front.port, "POST", "/v1/completions", prompt), body);
+        require(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") == "1",
+            "the published credit keeps the request off the worker whose pool is too full");
+    }
+    d.kv_free = 50000;
+    pool_proxy.refresh();
+    const auto full = http_fetch(to(pool_front.port, "POST", "/v1/completions", prompt), body);
+    require(full.head.status == 503 && body.find("KV capacity") != std::string::npos, "both pools too full: 503");
+}
+
+// A session can exist on more than one worker (it moved while its holder was away). Its delete reaches every
+// healthy replica; a session command binds a session only where it succeeded; a command for a session a worker does
+// not hold binds nothing.
+void session_delete_fanout() {
+    FakeReplica a("A"), b("B");
+    a.track_sessions = b.track_sessions = true;
+    a.worker_id = "worker-a";
+    b.worker_id = "worker-b";
+    ReplicaProxyConfig config;
+    config.replicas = {{"127.0.0.1", a.served.port}, {"127.0.0.1", b.served.port}};
+    ReplicaProxy proxy(config);
+    proxy.admit_distinct_workers();   // dispatch-time admission is on: every forwarded request is verified
+    proxy.refresh();
+    Served front([&](const HttpRequest& q, HttpResponseWriter& r) { proxy.handle(q, r); });
+    std::string body;
+    const std::string plain = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    const auto generate = [&](const char* session) {
+        auto q = to(front.port, "POST", "/v1/chat/completions", plain);
+        q.headers = {{"X-Session-Id", session}};
+        const auto r = http_fetch(q, body);
+        require(r.ok && r.head.status == 200, "session generation");
+        return r.head.header("x-strix-replica");
+    };
+    const auto direct = [&](FakeReplica& worker, std::string method, const std::string& target) {
+        std::string answer;
+        const auto r = http_fetch(to(worker.served.port, std::move(method), target), answer);
+        require(r.ok, "direct worker request");
+        return r.head.status;
+    };
+
+    // The session starts on B, then moves to A while B is away. B comes back still holding its copy.
+    a.busy = 2; b.busy = 0;
+    proxy.refresh();
+    require(generate("conv-9") == "1" && b.holds("conv-9") && !a.holds("conv-9"), "the session starts on replica 1");
+    b.draining = true;
+    proxy.refresh();
+    require(generate("conv-9") == "0" && a.holds("conv-9"), "its holder is away: the session moves to replica 0");
+    b.draining = false;
+    a.busy = 0;
+    proxy.refresh();
+    require(a.holds("conv-9") && b.holds("conv-9") && proxy.states()[0].healthy && proxy.states()[1].healthy,
+        "after the move the session exists on both workers");
+
+    auto r = http_fetch(to(front.port, "DELETE", "/v1/sessions/conv-9"), body);
+    require(r.ok && r.head.status == 200 && r.head.header("x-strix-fanout") == "2" &&
+            r.head.header("x-strix-replica") == "0" && body.find("\"replica\":\"A\"") != std::string::npos,
+        "the delete is answered by the holder and reached both replicas");
+    require(!a.holds("conv-9") && !b.holds("conv-9") && a.session_deletes == 1 && b.session_deletes == 1,
+        "the session is gone from every healthy replica, not only from the one the router chose");
+    require(direct(a, "POST", "/v1/sessions/conv-9/resume") == 404 && direct(b, "POST", "/v1/sessions/conv-9/resume") == 404,
+        "each replica, asked directly, no longer knows the session");
+    require(proxy.states()[0].healthy && proxy.states()[1].healthy, "a verified fan-out quarantines nobody");
+    r = http_fetch(to(front.port, "DELETE", "/v1/sessions/conv-9"), body);
+    require(r.ok && r.head.status == 404 && r.head.header("x-strix-fanout") == "2",
+        "a delete of a session no replica holds is the workers' 404");
+    auto status = router_status(front.port);
+    for (const auto& row : status.find("replicas")->as_array())
+        require(number(row, "by_fanout") == 2.0 && number(row, "unverified_at_dispatch") == 0.0, "fan-out is counted per replica");
+    // The binding went with the session: its next request is placed like a new one.
+    a.busy = 3; b.busy = 0;
+    proxy.refresh();
+    require(generate("conv-9") == "1", "a deleted session is not pinned to its former replica");
+
+    // A session only B holds (a router that restarted knows nothing about it). A command sent to the replica that
+    // does not hold it is answered 404 and binds nothing; the generation that follows is placed by load.
+    {
+        const std::lock_guard lock(b.sessions_mutex);
+        b.sessions.insert("parked");
+    }
+    a.busy = 0; b.busy = 3;
+    proxy.refresh();
+    r = http_fetch(to(front.port, "POST", "/v1/sessions/parked/resume", "{}"), body);
+    require(r.ok && r.head.status == 404 && r.head.header("x-strix-replica") == "0", "the command reached the replica without the session");
+    a.busy = 3; b.busy = 0;
+    proxy.refresh();
+    r = http_fetch(to(front.port, "POST", "/v1/sessions/parked/resume", "{}"), body);
+    require(r.ok && r.head.status == 200 && r.head.header("x-strix-replica") == "1",
+        "a 404 from a control request left no binding behind: the command is placed again, by load");
+    // The command that succeeded bound the session: its generation returns to B whatever the load.
+    a.busy = 0; b.busy = 3;
+    proxy.refresh();
+    require(generate("parked") == "1", "a session command that succeeded binds the session to its replica");
+
+    // One replica away: the delete reaches the healthy one and says how many answered.
+    require(generate("solo") == "0", "a new session on the idle replica");
+    b.draining = true;
+    proxy.refresh();
+    r = http_fetch(to(front.port, "DELETE", "/v1/sessions/solo"), body);
+    require(r.ok && r.head.status == 200 && r.head.header("x-strix-fanout") == "1" && !a.holds("solo"),
+        "with one healthy replica the delete goes to that one");
+    a.draining = true;
+    proxy.refresh();
+    r = http_fetch(to(front.port, "DELETE", "/v1/sessions/solo"), body);
+    require(r.ok && r.head.status == 503, "no healthy replica: the delete is refused, not dropped");
 }
 
 void run() {
@@ -1303,7 +1477,8 @@ int main(int argc, char** argv) {
             selected != "unpinned-response" && selected != "execution-admission" && selected != "dispatch-admission" &&
             selected != "legacy-worker" && selected != "auth-error" && selected != "live-estimators" &&
             selected != "slot-cap-queue" && selected != "published-kv" && selected != "incumbent-defaults" &&
-            selected != "sse-token-events" && selected != "prefill-comments" && selected != "queue-order"))
+            selected != "sse-token-events" && selected != "prefill-comments" && selected != "queue-order" &&
+            selected != "session-fanout"))
             throw std::invalid_argument("unknown replica proxy test selector");
         if (selected.empty() || selected == "scoped-alias") scoped_alias();
         if (selected.empty() || selected == "scoped-uri") scoped_uri();
@@ -1325,6 +1500,7 @@ int main(int argc, char** argv) {
         if (selected.empty() || selected == "queue-order") queue_keeps_arrival_order();
         if (selected.empty() || selected == "slot-cap-queue") slot_cap_queue();
         if (selected.empty() || selected == "published-kv") worker_published_kv();
+        if (selected.empty() || selected == "session-fanout") session_delete_fanout();
         if (selected.empty()) run();
     } catch (const std::exception& e) {
         std::cerr << "replica_proxy_tests: " << e.what() << "\n";

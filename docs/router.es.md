@@ -37,9 +37,24 @@ sin esquema. Un ámbito numérico es el índice de la interfaz local.
 1. Una sesión con nombre (`/v1/sessions/<id>/...`, cabecera `X-Session-Id` o campo `session_id` del cuerpo) vuelve a
    la réplica que la tiene.
 2. Si no, la réplica que ya vio el tramo inicial más largo del prompt (hashes de bloques de 1 KiB), salvo que esté
-   más de una petición más ocupada que la otra.
+   más de una petición más ocupada que la otra. El hash de cada bloque cubre todo el prompt hasta él, así que basta
+   el bloque más profundo que el router aún tiene anotado: una conversación larga conserva su réplica aunque otro
+   tráfico sustituya algunos de sus bloques anteriores en la tabla (`--affinity-entries` entradas; un prompt más
+   nuevo sustituye a uno más antiguo).
 3. Si no, la réplica menos ocupada (`slots_busy + queue_depth` del `GET /api/status` de cada réplica, y las
    peticiones que este router colocó en ella y aún no han terminado).
+
+Sesiones. Una generación vincula su sesión a la réplica donde se ejecuta; la tabla guarda `--affinity-entries`
+sesiones en conjuntos de ocho, y una sesión nueva sustituye a la menos usada recientemente de su conjunto solo
+cuando el conjunto está lleno. Las peticiones de control nunca vinculan ni mueven una sesión: una orden de sesión
+(`checkpoint`, `park`, `resume`) sigue el vínculo, y la que una réplica responde con éxito vincula la sesión a esa
+réplica (así aprende un router reiniciado dónde vive una sesión); una orden respondida con 404 no vincula nada.
+`DELETE /v1/sessions/<id>` se envía a todas las réplicas sanas, porque una sesión que se movió mientras su réplica
+estaba fuera existe en las dos. La respuesta es un éxito si alguna réplica la borró (primero la del vínculo); si
+no, la respuesta de esa réplica; si no, la primera. `X-Strix-Fanout` lleva el número de réplicas que respondieron.
+Una réplica que no está sana en ese momento no recibe el borrado y conserva su copia. Los vínculos viven en la
+memoria del router: tras reiniciarlo, una sesión se localiza de nuevo con su siguiente orden respondida con éxito,
+o se coloca por carga.
 
 Una réplica que deja de responder, o que informa `failed` o `draining`, no recibe nada nuevo. Una petición solo se
 mueve a otra réplica cuando la conexión fue rechazada, antes de enviar un solo byte; después, un fallo se devuelve al
@@ -49,9 +64,13 @@ Capacidad de KV: las peticiones de generación reservan `tokens estimados x byte
 donde se colocan hasta que terminan, contra el `kv_bytes_free` que informa ese worker. La reserva es opcional: por
 defecto (`--kv-bytes-per-token 0`) la capacidad de KV no interviene en la colocación. `--kv-bytes-per-token N` fija
 los bytes por token; `--kv-bytes-per-token worker` toma el valor que un worker publica en la capacidad de su estado
-(`kv_bytes_per_token`, el mayor entre las réplicas sanas) y no reserva nada mientras ninguno lo publique. El router
-lee ese campo; ningún worker lo publica todavía. La estimación incluye el `max_tokens` de la petición, así que con
-la reserva activa una petición mayor que el KV libre de todos los workers recibe un 503. Una sesión con nombre
+(`kv_bytes_per_token`, el mayor entre las réplicas sanas) y no reserva nada mientras ninguno lo publique. Un worker
+publica `kv_bytes_per_token` y `kv_bytes_total` junto a `kv_bytes_free` cuando sirve desde un pool de KV
+compartido: el tamaño del pool y sus bytes por posición, redondeados hacia arriba (el servidor de DeepSeek V4.1
+arrancado con `pool_positions`). Un worker que no informa KV libre no publica ninguno de los dos, y con la reserva
+activa nunca se elige un worker cuyo KV libre se desconoce, así que usa `worker` solo cuando todas las réplicas
+publican los tres campos (consulta `GET /api/status` en un worker). La estimación incluye el `max_tokens` de la
+petición, así que con la reserva activa una petición mayor que el KV libre de todos los workers recibe un 503. Una sesión con nombre
 recibe un 503 reintentable mientras su réplica, sana, no tenga sitio.
 
 ## Políticas opcionales
@@ -65,10 +84,30 @@ calcula un worker.
 |---|---|---|
 | `--work-aware` / `--work-aware=tokens` | cuenta peticiones | suma de las estimaciones de tokens pendientes por réplica (el significado anterior de `--work-aware`) |
 | `--work-aware=priced` | cuenta peticiones | milisegundos esperados a partir de dos libros y dos estimadores en vivo (abajo) |
-| `--idle-peer-guard` | una réplica ocupada conserva una petición con prefijo compartido | una réplica libre la toma, salvo que el prefijo coincidente tenga al menos `--guard-min-prefix-tokens` (4096) y la ocupada siga siendo más barata por `--guard-cost-ratio` (0.85) |
+| `--idle-peer-guard` | una réplica ocupada conserva una petición con prefijo compartido | una réplica libre la toma, salvo que la ocupada siga siendo claramente más barata (abajo) |
 | `--slot-cap` | reenvía por encima del `slots_total` de un worker | nunca coloca más generaciones en un worker que su `slots_total`; el resto espera en la cola de admisión |
 
 `--no-work-aware`, `--no-idle-peer-guard` y `--no-slot-cap` declaran los valores por defecto de forma explícita.
+
+### Guarda de réplica libre (`--idle-peer-guard`)
+
+Una réplica ocupada que tiene el prefijo de una petición la cede a una réplica libre, salvo que conservarla sea
+claramente más barato.
+
+- Con `--work-aware=priced` se comparan las dos réplicas en lo que las distingue: el prefill que la petición tiene
+  por delante en la réplica ocupada más la parte de su propio prompt que no está en caché allí, el término de
+  cohorte y cualquier diferencia de velocidad de decode. El decode que ambas pagarían por igual queda fuera. La
+  réplica ocupada conserva la petición mientras ese coste sea menor que `--guard-cost-ratio` (0.85) veces el de la
+  libre. Así, una conversación cuyo prompt está en caché sigue en su réplica sea cual sea su `max_tokens`, una
+  petición detrás de un prefill sin terminar del mismo prefijo va a la réplica libre (dos peticiones de una ráfaga
+  caen una en cada una) y un prefijo que es una parte pequeña del prompt (un prompt de sistema compartido) no
+  retiene la petición.
+- Con las políticas de conteo y de suma de tokens el router no ve ni fase ni precio: la réplica ocupada conserva
+  la petición solo cuando el prefijo coincidente tiene al menos 16 bloques (4096 tokens estimados con el tamaño de
+  bloque por defecto).
+- `--guard-min-prefix-tokens N` fija el prefijo coincidente más corto que conserva una réplica ocupada, en ambos
+  casos. El valor por defecto `0` escala con `--block-bytes`: un bloque con la política por precio, 16 bloques con
+  las demás.
 
 ### Colocación por precio (`--work-aware=priced`)
 
@@ -112,7 +151,8 @@ en pasos del 5 % y más slots, y por último un turno rotatorio.
 Solo las peticiones de generación (`POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`,
 `/v1/sessions/<id>/generate`, `/api/chat`, `/api/generate`) ocupan un slot. Cualquier otra petición
 (`GET /v1/models`, capacidades, estadísticas de caché, tokenize, órdenes y borrados de sesión) se reenvía al momento
-y ni cuenta para el tope ni espera por él.
+y ni cuenta para el tope ni espera por él. Una petición de control tampoco anota nada: ni un vínculo de sesión ni
+su cuerpo como prompt en caché.
 
 Con todos los workers en su tope, una petición de generación espera a que termine otra: como mucho `--max-queued N`
 peticiones (por defecto cuatro veces los slots de los workers sanos, `0` = sin cola) durante como mucho
@@ -127,10 +167,12 @@ tiempo máximo, así que un prompt muy largo no queda sin servir tras un flujo c
 
 - `GET /health`: 200 mientras haya al menos una réplica sana.
 - `GET /router/status`: por réplica, salud, capacidad, peticiones en curso, ambos libros y ambos estimadores, y cómo
-  se colocaron las peticiones (`by_session`, `by_prefix`, `by_load`); la política activa (`work_policy`,
+  se colocaron las peticiones (`by_session`, `by_prefix`, `by_load`, `by_fanout` para los borrados de sesión); la
+  política activa (`work_policy`,
   `idle_peer_guard`, `slot_cap`, `cohort_dilation`) y los contadores de la cola (`queued`, `queued_total`,
   `queue_timeouts`, `queue_rejected`, `unplaced`, `unmeasured_generations`).
-- Cada respuesta reenviada lleva `X-Strix-Replica: <índice>`.
+- Cada respuesta reenviada lleva `X-Strix-Replica: <índice>`; la respuesta a un borrado de sesión lleva además
+  `X-Strix-Fanout: <réplicas que respondieron>`.
 
 ## Opciones
 

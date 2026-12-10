@@ -88,7 +88,8 @@ ReplicaRouter::ReplicaRouter(std::size_t replicas, const ReplicaRouterOptions& o
     : options_(options), priced_(options.work == WorkPolicy::priced), inflight_(replicas, 0),
       inflight_tokens_(options.work != WorkPolicy::count ? replicas : 0U, 0), reserved_kv_bytes_(replicas, 0),
       ewma_decode_(replicas), ewma_prefill_(replicas),
-      sessions_(options.affinity_entries), chains_(options.affinity_entries) {
+      sessions_(options.affinity_entries), chains_(options.affinity_entries),
+      session_ways_(std::clamp<std::size_t>(options.affinity_entries, 1U, kSessionWays)) {
     if (replicas == 0 || replicas > kMaxReplicas) throw std::invalid_argument("replica router: 1..64 replicas");
     if (options.affinity_entries == 0) throw std::invalid_argument("replica router: affinity_entries must be positive");
     if (options.block_bytes == 0) throw std::invalid_argument("replica router: block_bytes must be positive");
@@ -109,6 +110,43 @@ template<class F> void ReplicaRouter::for_each_block(std::string_view prompt, F&
         h = fnv(h, prompt.substr(at, options_.block_bytes));
         if (!visit(mix(h))) return;
     }
+}
+
+std::uint64_t ReplicaRouter::session_hash(std::string_view session_key) noexcept {
+    return mix(fnv(kFnvOffset, session_key));
+}
+
+// First slot of the key's set. The table is sets of session_ways_ slots; slots past the last whole set stay unused.
+std::size_t ReplicaRouter::session_set(std::uint64_t key) const noexcept {
+    return static_cast<std::size_t>(key % (sessions_.size() / session_ways_)) * session_ways_;
+}
+
+const ReplicaRouter::Session* ReplicaRouter::find_session(std::uint64_t key) const noexcept {
+    const std::size_t first = session_set(key);
+    for (std::size_t way = 0; way < session_ways_; ++way) {
+        const Session& slot = sessions_[first + way];
+        if (slot.key == key && slot.replica_plus_one != 0U) return &slot;
+    }
+    return nullptr;
+}
+
+void ReplicaRouter::bind_session_slot(std::uint64_t key, std::size_t replica) noexcept {
+    const std::size_t first = session_set(key);
+    Session* target = nullptr;
+    for (std::size_t way = 0; way < session_ways_ && !target; ++way)
+        if (sessions_[first + way].key == key && sessions_[first + way].replica_plus_one != 0U)
+            target = &sessions_[first + way];
+    for (std::size_t way = 0; way < session_ways_ && !target; ++way)
+        if (sessions_[first + way].replica_plus_one == 0U) target = &sessions_[first + way];
+    if (!target) {
+        // The set is full: the slot unused for the longest (distance on the wrapping clock) gives way.
+        target = &sessions_[first];
+        for (std::size_t way = 1; way < session_ways_; ++way) {
+            Session& slot = sessions_[first + way];
+            if (session_clock_ - slot.used > session_clock_ - target->used) target = &slot;
+        }
+    }
+    *target = Session{key, static_cast<std::uint32_t>(replica + 1U), ++session_clock_};
 }
 
 std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const ReplicaState> states) {
@@ -305,12 +343,10 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
 
     std::size_t chosen = kNoReplica;
     RouteReason reason = RouteReason::load;
-    Session* session = nullptr;
     std::uint64_t session_key = 0;
     if (!request.session_key.empty()) {
-        session_key = mix(fnv(kFnvOffset, request.session_key));
-        session = &sessions_[session_key % sessions_.size()];
-        if (session->key == session_key && session->replica_plus_one != 0) {
+        session_key = session_hash(request.session_key);
+        if (const Session* session = find_session(session_key)) {
             const std::size_t holder = session->replica_plus_one - 1U;
             if (holder < n && states[holder].healthy && !((excluded >> holder) & 1U)) {
                 if (!usable(holder)) return refused(waits_for_capacity(holder));
@@ -320,18 +356,21 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
         }
     }
     if (chosen == kNoReplica) {
-        // Per replica: number of leading blocks recorded for it.
-        std::uint64_t alive = 0;
-        for (std::size_t r = 0; r < n; ++r) if (usable(r)) alive |= 1ULL << r;
-        std::array<std::uint32_t, kMaxReplicas> blocks{};
+        // Per replica: the depth of the deepest block recorded for it. The key of a block is the hash of the whole
+        // prefix up to it, so a recorded block proves every block before it: a slot that another prompt took in
+        // between (the table is direct-mapped) is passed over and the scan goes on to the deeper blocks.
+        std::uint64_t usable_mask = 0;
+        for (std::size_t r = 0; r < n; ++r) if (usable(r)) usable_mask |= 1ULL << r;
+        std::array<std::size_t, kMaxReplicas> blocks{};
         std::uint64_t best_mask = 0;
-        std::size_t depth = 0;
+        std::size_t depth = 0, at = 0;
         for_each_block(request.prompt_bytes, [&](std::uint64_t key) {
+            ++at;
             const Chain& c = chains_[key % chains_.size()];
-            alive &= c.key == key ? c.mask : 0;
-            if (!alive) return false;
-            best_mask = alive; ++depth;
-            for (std::size_t r = 0; r < n; ++r) if ((alive >> r) & 1U) ++blocks[r];
+            const std::uint64_t holders = c.key == key ? c.mask & usable_mask : 0U;
+            if (!holders) return true;
+            best_mask = holders; depth = at;
+            for (std::size_t r = 0; r < n; ++r) if ((holders >> r) & 1U) blocks[r] = at;
             return true;
         });
         if (depth != 0) {
@@ -340,6 +379,8 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
                                          static_cast<double>(request.prompt_bytes.size()));
             };
             const auto priced = [&](std::size_t r) { return cost(r, fraction(r)); };
+            // The request's own decode with no cohort: paid wherever the request runs.
+            const auto own_decode = [&](std::size_t r) { return output * decode_cost[r]; };
             std::size_t best = kNoReplica;
             for (std::size_t r = 0; r < n; ++r) {
                 if (!((best_mask >> r) & 1U)) continue;
@@ -359,8 +400,19 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
                 }
                 if (peer != kNoReplica) {
                     const double matched = static_cast<double>(prefill_work(request)) * fraction(best);
-                    keep = matched >= static_cast<double>(options_.guard_min_prefix_tokens) &&
-                           (!priced_ || priced(best) < options_.guard_cost_ratio * priced(peer));
+                    const std::uint64_t block_tokens = std::max<std::uint64_t>(options_.block_bytes / 4U, 1U);
+                    const std::uint64_t minimum =
+                        options_.guard_min_prefix_tokens != ReplicaRouterOptions::kGuardPrefixAuto
+                            ? options_.guard_min_prefix_tokens
+                            : priced_ ? block_tokens : ReplicaRouterOptions::kGuardCountingBlocks * block_tokens;
+                    keep = matched >= static_cast<double>(minimum);
+                    if (keep && priced_) {
+                        // Only what differs between the two replicas is compared. The decode both would pay is the
+                        // same milliseconds on either side and pulls the ratio toward 1: with it, a large output
+                        // limit alone moved a conversation off its cached prompt.
+                        const double common = std::min(own_decode(best), own_decode(peer));
+                        keep = priced(best) - common < options_.guard_cost_ratio * (priced(peer) - common);
+                    }
                 }
             }
             if (keep) { chosen = best; reason = RouteReason::prefix; }
@@ -383,13 +435,18 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
                     if (estimate->passed_over < options_.estimator_stale_placements) ++estimate->passed_over;
             }
     }
-    if (session) *session = Session{session_key, static_cast<std::uint32_t>(chosen + 1U)};
-    for_each_block(request.prompt_bytes, [&](std::uint64_t key) {
-        Chain& c = chains_[key % chains_.size()];
-        if (c.key != key) c = Chain{key, 0};
-        c.mask |= 1ULL << chosen;
-        return true;
-    });
+    // Only a generation leaves state on the worker: it binds its session and records its prompt. A control request
+    // (a session command, a tokenize call) follows the binding and the prefix it finds and writes neither, so a
+    // command for an unknown session, or one that had to go to another replica, cannot move a session's binding.
+    if (holds) {
+        if (session_key != 0U) bind_session_slot(session_key, chosen);
+        for_each_block(request.prompt_bytes, [&](std::uint64_t key) {
+            Chain& c = chains_[key % chains_.size()];
+            if (c.key != key) c = Chain{key, 0};
+            c.mask |= 1ULL << chosen;
+            return true;
+        });
+    }
     last_reason_ = reason;
     return chosen;
 }
@@ -449,6 +506,28 @@ void ReplicaRouter::forget(std::size_t replica) noexcept {
     ewma_decode_[replica] = ewma_prefill_[replica] = Estimate{};   // unmeasured, and warming up again
 }
 
+void ReplicaRouter::bind_session(std::string_view session_key, std::size_t replica) noexcept {
+    const std::lock_guard lock(mutex_);
+    if (session_key.empty() || replica >= inflight_.size()) return;
+    bind_session_slot(session_hash(session_key), replica);
+}
+
+void ReplicaRouter::release_session(std::string_view session_key) noexcept {
+    const std::lock_guard lock(mutex_);
+    if (session_key.empty()) return;
+    const std::uint64_t key = session_hash(session_key);
+    const std::size_t first = session_set(key);
+    for (std::size_t way = 0; way < session_ways_; ++way)
+        if (sessions_[first + way].key == key) sessions_[first + way] = Session{};
+}
+
+std::size_t ReplicaRouter::session_replica(std::string_view session_key) const noexcept {
+    const std::lock_guard lock(mutex_);
+    if (session_key.empty()) return kNoReplica;
+    const Session* session = find_session(session_hash(session_key));
+    return session ? session->replica_plus_one - 1U : kNoReplica;
+}
+
 std::uint64_t ReplicaRouter::prefill_tokens_inflight(std::size_t replica) const noexcept {
     const std::lock_guard lock(mutex_);
     return replica < inflight_tokens_.size() ? inflight_tokens_[replica] : 0;
@@ -477,11 +556,11 @@ RouteReason ReplicaRouter::last_reason() const noexcept {
 std::size_t ReplicaRouter::matching_blocks(std::string_view prompt_bytes, std::size_t replica) const noexcept {
     const std::lock_guard lock(mutex_);
     if (replica >= inflight_.size()) return 0;
-    std::size_t depth = 0;
+    std::size_t depth = 0, at = 0;
     for_each_block(prompt_bytes, [&](std::uint64_t key) {
+        ++at;
         const Chain& c = chains_[key % chains_.size()];
-        if (c.key != key || !((c.mask >> replica) & 1U)) return false;
-        ++depth;
+        if (c.key == key && ((c.mask >> replica) & 1U)) depth = at;
         return true;
     });
     return depth;

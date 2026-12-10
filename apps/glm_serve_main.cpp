@@ -1485,6 +1485,9 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         opt.decode_xfer = eff.decode_xch.value == "xfer";
         opt.split_frame_mode = static_cast<unsigned>(eff.split_policy.mode);
         opt.split_frame_crossover = static_cast<unsigned>(eff.split_policy.crossover);
+        opt.decode_wire_format = static_cast<std::uint32_t>(eff.decode_wire.format);
+        opt.decode_wire_identity = eff.decode_wire.identity;
+        opt.pair_run_ahead = eff.pair_run_ahead.on;
         std::string prefill_mode = eff.prefill;
         if (prefill_mode != "ref" && prefill_mode != "gemv" && prefill_mode != "wmma")
             throw std::invalid_argument("prefill must resolve to ref, gemv or wmma");

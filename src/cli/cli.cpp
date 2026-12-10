@@ -5,6 +5,7 @@
 #include "strix/profile/all_on.hpp"
 #include "strix/serve/prefix_mark_options.hpp"
 #include "strix/profile/loop.hpp"
+#include "strix/profile/pair_mode.hpp"
 #include "detail.hpp"
 
 #include <algorithm>
@@ -24,7 +25,8 @@ constexpr std::string_view usage =
     "             [--asset PATH] [--device-count N] [--concurrency N] [--placement FORM]\n"
     "             (placement: single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode)\n"
     "             [--topology FILE] [--rank R] [--placement-prompt-rows N] [--kv PRECISION] [--native-profile]\n"
-    "             [--pair-mode auto|replica|split|disaggregate]\n"
+    "             [--pair-mode auto|replica|split|disaggregate] (native HIP route of every family: the engine's\n"
+    "              own ledger where it reads the option, the model's [multi_device] declaration otherwise)\n"
     "             Family pair options: --pair-form --pair-cut --pair-placement --pair-split-tail\n"
     "                                  --pair-receipt --pair-timing --pair-port --pair-mbps --pair-decode-batch\n"
     "             [--print-effective-config] [--dry-run] [-- ENGINE_ARGS]\n"
@@ -331,12 +333,29 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
             rest.emplace_back(session::kv_precision::kOption);
             rest.emplace_back(req.kv.native ? "native" : session::kv_precision::word(*req.kv.value));
         }
+        const bool hy4_rank = route.binary == "strix-hy4-rank";
+        const bool hy4_shell = route.binary == "strix-serve";
+        // --pair-mode through the resolver strix-serve uses (strix/profile/pair_mode.hpp), so both launchers give
+        // one outcome for every family: forwarded to an engine that reads the option, resolved from the model's
+        // [multi_device] declaration otherwise (replica: the plain worker and a receipt; split and disaggregate:
+        // the declared form in the placement query, admitted by the planner), or refused by name.
+        std::optional<serve::Json> pair_receipt;
+        std::optional<profile::multi_device::Query> pair_query;
         if (!req.pair_mode.empty()) {
-            if (route.backend != "hip" || (entry.family != "qwen" && entry.family != "deepseek41"))
-                invalid("--pair-mode requires a native HIP Qwen or DeepSeek V4.1 route");
+            if (route.backend != "hip") invalid("--pair-mode requires the native HIP route");
             if (!req.placement.empty() || req.device_count > 1)
                 invalid("--pair-mode selects placement; omit --placement and --device-count");
-            rest.emplace_back(pair::mode_argument(pair::parse_mode(req.pair_mode)));
+            const auto mode = pair::parse_mode(req.pair_mode);
+            if (profile::engine_reads_pair_mode(entry.family)) rest.emplace_back(pair::mode_argument(mode));
+            else if (std::ranges::any_of(rest, pair::is_mode_option)) invalid("duplicate --pair-mode");
+            else {
+                if (!description)
+                    invalid("--pair-mode for family '" + entry.family + "' is resolved from its model description");
+                pair_query = placement;
+                pair_query->asset = asset;
+                pair_receipt = profile::resolve_launcher_pair_mode(mode, {entry.family, entry.name}, *description,
+                                                                   req.profile, *pair_query, "strix");
+            }
         }
         if (!req.rank.empty()) {
             if (route.pair == Route::positional) rest.insert(rest.begin(), req.rank);
@@ -348,15 +367,18 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
             if (world > 2 && route.pair != Route::none && !req.dry_run)
                 invalid("this native route executes two ranks");
         }
-        const bool hy4_rank = route.binary == "strix-hy4-rank";
-        const bool hy4_shell = route.binary == "strix-serve";
-        auto query = placement;
+        auto query = pair_query ? *pair_query : placement;
         query.asset = asset;
-        const bool native_pair = hy4_rank && query.devices == 2 &&
+        // The rank's own pair launch is asked for with --device-count / --placement; a form --pair-mode wrote into
+        // the query goes to the planner's admission like on strix-serve.
+        const bool native_pair = !pair_query && hy4_rank && query.devices == 2 &&
             (!query.placement || query.placement == profile::multi_device::Form::layers ||
              query.placement == profile::multi_device::Form::tensor);
         Command cmd{executable, {}};
         cmd.backend = std::string(route.backend);
+        // strix-serve resolves the option itself (same resolver) and writes the receipt; every other worker binary
+        // starts unchanged and the launcher writes it.
+        if (!hy4_shell) cmd.pair_mode = std::move(pair_receipt);
         if (hy4_shell) cmd.args.insert(cmd.args.end(), {"--model", entry.id});
         if (!route.model_flag.empty()) cmd.args.emplace_back(route.model_flag);
         cmd.args.push_back(std::move(asset));
@@ -388,6 +410,7 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
             if (req.placement_prompt_rows)
                 cmd.args.insert(cmd.args.end(), {"--placement-prompt-rows", std::to_string(*req.placement_prompt_rows)});
             if (!req.placement.empty()) cmd.args.insert(cmd.args.end(), {"--placement", req.placement});
+            if (!req.pair_mode.empty()) cmd.args.emplace_back(pair::mode_argument(pair::parse_mode(req.pair_mode)));
             if (req.print_effective_config) cmd.args.emplace_back("--print-effective-config");
             cmd.args.emplace_back("--");
             cmd.args.insert(cmd.args.end(), rest.begin(), rest.end());
@@ -460,6 +483,8 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
         req.args = std::move(local.args);
         if (req.backend.empty()) req.backend = std::move(local.backend);
     }
+    if (!req.pair_mode.empty() && req.asset.empty() && req.args.empty() && alias(entry, req.model))
+        invalid("--pair-mode requires an engine asset");
     auto query = placement_query(req);
     if (query.topology && query.asset.empty()) {
         if (!alias(entry, req.model)) query.asset = req.model;
@@ -482,6 +507,10 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
     if (!req.print_effective_config && !req.dry_run) profile::loop::admit(loop);
     auto command = resolve(req, entries, support::load(data / "support/matrix.toml"), probes, bin, exists, description);
     if (command.preset && loop.reported()) command.preset->config.set("loop", loop.json());
+    // A pair mode the launcher resolved leaves its receipt on every path, as strix-serve does: a member of the
+    // effective configuration this launcher prints, else a `pair-mode {...}` line in front of what follows.
+    const bool pair_member = command.pair_mode && command.preset && req.print_effective_config;
+    if (pair_member) command.preset->config.set("pair_mode", *command.pair_mode);
     if (entry.family == "hy4_flash") {
         if (req.verb == Verb::serve) command.args.insert(command.args.begin(), {"--registry-root", data.string()});
         else command.args.insert(command.args.end(), {"--pair-model", (data / entry.description).string()});
@@ -493,6 +522,8 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
                                               req.all_on_band, out, !req.dry_run, command.args));
     if (command.preset && req.print_effective_config)
         out << command.preset->config.dump() << '\n' << std::flush;
+    if (command.pair_mode && !pair_member)
+        out << (req.dry_run ? "# pair-mode " : "pair-mode ") << command.pair_mode->dump() << '\n' << std::flush;
     if (req.dry_run) {
         if (req.prefix_intermediate_limit)
             out << "# " << serve::kPrefixIntermediateEnv << '=' << *req.prefix_intermediate_limit << '\n';

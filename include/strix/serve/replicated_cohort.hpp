@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <set>
 #include <span>
 #include <vector>
 
@@ -60,6 +61,19 @@ struct ReplicaOptions {
     // Prompt sampling can still be collective.
     bool window_scores_on_lead = false;
     bool local_slot_proposal_rounds = false;  // split-owner backends that can omit the peer when all drafts are local
+    // Rank 0: the byte budget of the lane state home (the value its CohortLaneStore budgets rank 0's shares with).
+    // Rank 0 announces it and rank 1 bounds the bytes of ITS shares with the same value, so one setting governs both
+    // ranks and the two cannot be started with different budgets. 0 = rank 1 keeps every share rank 0's home holds
+    // (bounded only by the home's entry count). Rank 1 ignores its own copy of this field.
+    std::uint64_t lane_state_budget_bytes = 0;
+};
+
+// Rank 0's view of the pair's lane states (ReplicatedCohort::lane_state_stats): the announced budget, what rank 1
+// reported holding in its last block, the shares rank 1 gave up to stay within the budget, the restores rank 0
+// declined for that reason before installing anything, and the installs rank 1 declined after rank 0 installed.
+struct ReplicaLaneStats {
+    std::uint64_t budget_bytes = 0, peer_bytes = 0, peer_entries = 0;
+    std::uint64_t peer_evicted = 0, declined = 0, peer_refused = 0;
 };
 
 // Rank 0 side. Forwards every query to `local`; mirrors every state change to rank 1.
@@ -174,10 +188,14 @@ public:
     // capture_lane captures its lane and returns a state that names a handle; the capture rides on the next message
     // like capture(), and rank 1 captures the same lane at the same point of the call sequence into its handle table.
     // restore_lane installs rank 0's share and, when it succeeds, rank 1 installs the share of the same handle before
-    // the next call (a missing handle or a refused install on rank 1 is a ProtocolError: both shares were captured from
-    // the same lane at the same point). A refused rank 0 install sends nothing (both lanes stay as they were). When rank
-    // 0 drops a state (the home evicts it) the handle's drop rides on the next message, so rank 1 holds exactly the
-    // states rank 0's home holds. bytes are rank 0's share (each rank's memory holds its own share).
+    // the next call and answers in its next control block. A refused rank 0 install sends nothing (both lanes stay as
+    // they were). A refused rank 1 install is not a failure of the pair: rank 0 returns its lane to a fresh one
+    // (release, then the request's binding again, replayed on rank 1) and restore_lane returns false, so the request
+    // prefills from row 0 on both ranks. Only a handle rank 0 never captured is a ProtocolError. When rank 0 drops a
+    // state (the home evicts it) the handle's drop rides on the next message. bytes are rank 0's share (each rank's
+    // memory holds its own share): rank 0's home bounds rank 0's shares, and with ReplicaOptions::lane_state_budget_bytes
+    // rank 1 bounds its own shares with the same value, least recently used first. A share rank 1 gave up is reported
+    // in its block; restore_lane and save_lane_state then decline that state before either rank touches a lane.
     [[nodiscard]] bool lane_state_supported() const override;
     [[nodiscard]] session::RankState capture_lane(std::uint32_t lane, std::uint64_t rows,
                                                   LaneStatePurpose purpose) override;
@@ -220,6 +238,7 @@ public:
     // link, so a CohortDecoder fails each request as a backend failure and keeps running.
     void close();
     [[nodiscard]] std::uint64_t rounds() const noexcept { return round_; }  // control messages sent
+    [[nodiscard]] ReplicaLaneStats lane_state_stats() const noexcept;
 
 private:
     void abort_replica(const char* reason) noexcept;
@@ -227,6 +246,8 @@ private:
     void send(std::uint32_t op, std::uint32_t arg, std::uint32_t flag, std::span<const std::uint32_t> body);
     void defer(std::uint32_t kind, std::span<const std::uint32_t> head, std::span<const std::uint32_t> body);
     void defer_drops();  // the handles of dropped lane states, as records
+    void absorb_lane_feedback(std::span<const std::uint32_t> block);  // rank 1's lane state report
+    [[nodiscard]] bool peer_holds_lane_state(std::uint64_t handle);    // after rank 1 answered every capture / load
 
     // Handles of lane states rank 0 dropped since the last message (filled by the states' owners when they go), and
     // the owner of one captured state (rank 0's share plus its handle).
@@ -244,6 +265,18 @@ private:
     std::vector<std::uint8_t> prompt_sent_;  // prefill_request: the follower holds the lane's whole prompt
     std::vector<CohortGroup> read_groups_;  // verify groups as both ranks run them (every group read)
     std::uint64_t round_ = 0;
+    // Lane states: the handles rank 0's home holds, those of them rank 1 gave up, the request binding of each lane (a
+    // declined rank 1 install frees and rebinds the lane), and how far rank 1's report is behind the records sent.
+    struct Bind {
+        bool bound = false;
+        std::uint64_t request_id = 0;
+        std::vector<std::uint32_t> traits;
+    };
+    std::set<std::uint64_t> lane_live_, peer_absent_;
+    std::vector<Bind> binds_;
+    ReplicaLaneStats lane_stats_{};
+    std::uint64_t lane_feedback_round_ = 0;  // the round whose block answers the last capture / load sent
+    bool lane_records_deferred_ = false, lane_feedback_due_ = false, peer_more_ = false, peer_refused_ = false;
     bool closed_ = false;
     bool aborted_ = false;  // closed by a failure (abort_replica), not by close()
 };

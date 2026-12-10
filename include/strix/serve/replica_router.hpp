@@ -80,12 +80,21 @@ struct ReplicaRouterOptions {
     std::size_t block_bytes = 1024;
     WorkPolicy work = WorkPolicy::count;
     bool prefer_capacity = false;
-    // A replica with nothing in flight takes a request from a busy replica that holds its prefix, unless the matched
-    // prefix is at least guard_min_prefix_tokens and the busy replica is still cheaper by guard_cost_ratio.
+    // A replica with nothing in flight takes a request from a busy replica that holds its prefix, unless the busy
+    // replica is still clearly cheaper. Priced policy: the costs that differ between the two (the prefill still
+    // ahead of the request plus its own unmatched prompt, the cohort term, a slower decode) are compared, holder
+    // below guard_cost_ratio times the idle peer; the decode both would pay alike is left out, so a large output
+    // limit does not hide a cached prompt. The other policies see no phase, so they keep a busy holder only for a
+    // matched prefix of at least guard_min_prefix_tokens.
     bool idle_peer_guard = false;
     // Never place more slot-holding requests on a replica than its slots_total.
     bool slot_cap = false;
-    std::uint64_t guard_min_prefix_tokens = 4096;
+    // Shortest matched prefix (estimated tokens, bytes / 4) a busy holder keeps. kGuardPrefixAuto scales with the
+    // block size: one block for the priced policy (the shortest prefix the router recognises; its cost comparison
+    // decides), kGuardCountingBlocks blocks for the counting and token-sum policies.
+    static constexpr std::uint64_t kGuardPrefixAuto = 0;
+    static constexpr std::uint64_t kGuardCountingBlocks = 16;
+    std::uint64_t guard_min_prefix_tokens = kGuardPrefixAuto;
     double guard_cost_ratio = 0.85;
     // Marginal decode slowdown per request already in the replica's cohort: a property of one engine on one device,
     // so it is supplied by the deployment. 0 = neutral (decode is priced without a cohort term; equal costs then go
@@ -105,9 +114,12 @@ struct ReplicaRouterOptions {
 };
 
 // Policy order:
-//  1. a named session goes to the replica that holds it (while that replica is healthy);
-//  2. the replica with the longest matching chain of prompt block hashes, unless its load exceeds the least loaded
-//     healthy replica by more than one request (and, with the idle-peer guard, unless another replica is idle);
+//  1. a named session goes to the replica that holds it (while that replica is healthy). Only a request that holds
+//     a slot (a generation) binds or moves a session; a control request follows the binding and never writes one;
+//  2. the replica recorded for the deepest block of the prompt's hash chain, unless its load exceeds the least
+//     loaded healthy replica by more than one request (and, with the idle-peer guard, unless another replica is
+//     idle). The hash of a block covers every block before it, so one recorded block proves the whole prefix up to
+//     it: blocks whose table slot was taken by another prompt in between do not end the match;
 //  3. least load. Counting policy: then more reported KV and slots when prefer_capacity is enabled, then lower
 //     ewma_ms_per_token, then lower index. Priced policy: lowest expected milliseconds
 //       J(r) = (prefill_inflight[r] + (1 - prefix_fraction[r]) * prompt) * prefill_ms_per_ktok[r] / 1000
@@ -117,10 +129,14 @@ struct ReplicaRouterOptions {
 // Load = max(slots_busy + queue_depth as reported, requests this router placed there and has not finished): the
 // second term covers placements made between two status reads.
 // Unhealthy replicas are never chosen; with none healthy place() returns kNoReplica and records nothing.
-// Thread-safe. Memory is fixed at construction (two direct-mapped tables of affinity_entries slots).
+// Thread-safe. Memory is fixed at construction: affinity_entries prefix slots (direct-mapped, a newer prompt
+// replaces an older one) and affinity_entries session slots in sets of kSessionWays (a new session takes a free
+// slot of its set, else replaces the set's least recently used one), so two session ids that share a set do not
+// replace each other.
 class ReplicaRouter {
 public:
     static constexpr std::size_t kMaxReplicas = 64;
+    static constexpr std::size_t kSessionWays = 8;
     // The counting policy: no guard, no slot cap; token sums when work_aware.
     explicit ReplicaRouter(std::size_t replicas, std::size_t affinity_entries = 4096, std::size_t block_bytes = 1024,
         bool work_aware = false, bool prefer_capacity = false);
@@ -146,6 +162,14 @@ public:
     // A replica restarted or went away: drop the sessions, prefix chains and speed estimates recorded for it.
     void forget(std::size_t replica) noexcept;
 
+    // The session is known to live on `replica` (a session command it answered with success): later requests of
+    // the session return there. For front ends; place() binds the session of every generation itself.
+    void bind_session(std::string_view session_key, std::size_t replica) noexcept;
+    // The session was deleted: its next request is placed like a new one.
+    void release_session(std::string_view session_key) noexcept;
+    // The replica bound to the session, or kNoReplica.
+    [[nodiscard]] std::size_t session_replica(std::string_view session_key) const noexcept;
+
     [[nodiscard]] std::size_t replicas() const noexcept { return inflight_.size(); }
     // Requests placed and not finished (each holds one decode slot from placement to completion).
     [[nodiscard]] std::uint64_t inflight(std::size_t replica) const noexcept;
@@ -155,13 +179,20 @@ public:
     [[nodiscard]] double ewma_ms_per_token(std::size_t replica) const noexcept;
     [[nodiscard]] double ewma_prefill_ms_per_ktok(std::size_t replica) const noexcept;
     [[nodiscard]] RouteReason last_reason() const noexcept;
-    // Number of leading full prompt blocks recorded for `replica` (test and status aid).
+    // Number of leading full prompt blocks proven for `replica`: the depth of the deepest block recorded for it
+    // (test and status aid).
     [[nodiscard]] std::size_t matching_blocks(std::string_view prompt_bytes, std::size_t replica) const noexcept;
 
 private:
-    struct Session { std::uint64_t key = 0; std::uint32_t replica_plus_one = 0; };
+    struct Session { std::uint64_t key = 0; std::uint32_t replica_plus_one = 0, used = 0; };
     struct Chain { std::uint64_t key = 0; std::uint64_t mask = 0; };
     template<class F> void for_each_block(std::string_view prompt, F&& visit) const;
+    // Caller holds mutex_. The set of a session key; its slot in that set (or nullptr); bind: its slot, a free one
+    // or the least recently used of the set.
+    [[nodiscard]] static std::uint64_t session_hash(std::string_view session_key) noexcept;
+    [[nodiscard]] std::size_t session_set(std::uint64_t key) const noexcept;
+    [[nodiscard]] const Session* find_session(std::uint64_t key) const noexcept;
+    void bind_session_slot(std::uint64_t key, std::size_t replica) noexcept;
     // One speed estimate of one replica: its value, the samples offered since the last reset and the placements
     // that passed the replica over since its last accepted sample.
     struct Estimate { double value = 0.0; std::uint32_t offered = 0, passed_over = 0; };
@@ -178,6 +209,8 @@ private:
     std::vector<Estimate> ewma_decode_, ewma_prefill_;
     std::vector<Session> sessions_;
     std::vector<Chain> chains_;
+    std::size_t session_ways_ = 1;
+    std::uint32_t session_clock_ = 0;   // advances on every session use; compared by distance, so it may wrap
     std::size_t cursor_ = 0;
     RouteReason last_reason_ = RouteReason::none;
 };

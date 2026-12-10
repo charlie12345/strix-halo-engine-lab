@@ -12,6 +12,8 @@
 #include "glm_xfer.hpp"
 #include "strix/glm/engine.hpp"
 #include "strix/serve/pair_forward_exchange.hpp"
+#include "strix/serve/pair_forward_graph.hpp"
+#include "xport/pair_exchange_adapter_hip.hpp"
 
 #include <array>
 #include <atomic>
@@ -81,6 +83,31 @@ public:
     bool prepare_run_ahead(hipStream_t s);
     void enqueue_argmax(float* value, std::uint32_t* id, const unsigned* nonfinite, unsigned rows, hipStream_t s);
     void retire_forward();
+
+    // ---- Decode-join wire format and late round retirement (xport/pair_exchange_adapter.hpp) ----
+    // Both are fixed before the first exchange (bind_wire / bind_run_ahead throw afterwards). The defaults, f32 and
+    // off, are the paths above with nothing added.
+    //
+    // A packed wire (STRIX_GLM_XPORT_FMT, FAST / TURBO): reduce() packs the partial into the TX slot and the shared
+    // peer-sum kernel writes widen(rank 0) + widen(rank 1) back; the fused boundary and the producer slots answer
+    // "not provided", so the engine runs reduce + hc_expand on its own partial buffer. complete() reads the
+    // invalid-value counter of the step's pack kernels and throws when a value could not be carried.
+    void bind_wire(const strix::xport::PairWire& wire);
+    [[nodiscard]] strix::xport::ExchangeFormat wire_format() const noexcept { return join_.format(); }
+    // Late retirement (STRIX_GLM_PAIR_RUN_AHEAD=1, an EXACT schedule): a recorded round is launched with
+    // serve::run_pair_forward_ahead; its exchanges are verified (identity, size, CRC seal) while the next round
+    // runs, by settle_forward(), instead of before its own result is read. launch_forward() advances the step of a
+    // round launched that way; check_forward() is the cheap verdict available with the round's own readback (a failed
+    // exchange so far, the invalid counter). complete() verifies every round in flight.
+    using ForwardEpochs = ::strix::serve::PairForwardEpochs<std::uint64_t>;  // token: the round's step number
+    void bind_run_ahead(bool on);
+    [[nodiscard]] bool pair_run_ahead() const noexcept { return run_ahead_; }
+    [[nodiscard]] ForwardEpochs& forward_epochs() noexcept { return epochs_; }
+    [[nodiscard]] std::uint64_t forward_step() const noexcept { return step_; }
+    void harvest_forward(const ForwardEpochs::Epoch& epoch);
+    void launch_forward();
+    void settle_forward();
+    void check_forward();
     struct VerifyFrame {
         std::byte* local;
         ProducerTarget publish;
@@ -99,8 +126,10 @@ public:
                 exchange.layer_ = layer;
                 exchange.produced_ = nullptr;
                 exchange.split_cols_ = 0;
+                exchange.recording_forward_ = false;
             }
         } restore{*this, layer_};
+        recording_forward_ = true;
         xf_->record_replay(replay, messages, work);
     }
     [[nodiscard]] bool prepare_forward(const ForwardReplay& replay, std::size_t messages) {
@@ -123,6 +152,7 @@ public:
     // The engine seam's hook (Exchange::fused_boundary, added by the integrator): always the fused form here.
     bool fused_boundary(const float* part, const float* X, const float* mix, float* Xout, unsigned* flag, unsigned rows,
                         hipStream_t s) override {
+        if (join_.packed()) return false;  // a packed wire: the engine runs reduce (packed join) + hc_expand
         boundary(part, X, mix, Xout, flag, rows, s);
         return true;
     }
@@ -161,6 +191,9 @@ private:
     void boundary_rows(const float* part, const float* X, const float* mix, float* Xout, unsigned* flags,
                        unsigned rows, unsigned flag_stride, hipStream_t s);
     Exchanger& ensure(hipStream_t s);
+    Exchanger& raw_channel(hipStream_t s);
+    void drain_checked();
+    void reduce_packed(Exchanger& x, float* p, unsigned rows, const Tag& tag);
     std::unique_ptr<dist::Transport> owned_;
     dist::Transport* transport_ = nullptr;
     std::uint32_t rank_ = 0;
@@ -173,6 +206,10 @@ private:
     const float* produced_ = nullptr;  // the TX slot handed out by producer_slot() for the next boundary
     float* bracket_ = nullptr;  // [frame_rows][4][4096], allocated on first boundary()
     bool kwait_ = true, use_bracket_ = false;
+    strix::xport::hip::PackedPairJoin join_;  // f32: unused (no counter, no kernel)
+    bool run_ahead_ = false;
+    bool recording_forward_ = false;  // inside record_forward(): the round's own calls never settle older rounds
+    ForwardEpochs epochs_;
     static inline std::atomic<bool> fold_enabled_{true};
 };
 

@@ -338,6 +338,9 @@ struct Result {
     std::uint64_t multistream_auto_cycles = 0, multistream_auto_proposals = 0;
     std::uint32_t multistream_auto_max_window = 0; // largest auto window drafted while >1 stream was live
     std::uint64_t cached_tokens = 0; // prompt rows restored from a prefix snapshot instead of prefilled
+    // Why an offered prefix snapshot was not restored (the request then prefilled from row 0); null when none was
+    // offered or it was restored. A static string: the receipt names it as prefix_decline.
+    const char* prefix_decline = nullptr;
     std::uint64_t prefill_frontier = 0; // rows [0, prefill_frontier) were all written by prefill_rows
     // Drafter-confidence-gated C1 cycles (STRIX_G4_MTP_CONF): cycles, depths drafted, drafted depths not verified.
     std::uint64_t confidence_cycles = 0, confidence_drafted = 0, confidence_unverified = 0;
@@ -391,6 +394,9 @@ public:
     // Quiescent successful terminal transition; caller protects the complete
     // slot with capture_lane/restore_lane through logical publication too.
     void commit_pending(std::size_t slot);
+    // Releases the drafter of a finished (stopped / length) request lane, keeping its receipt keys. commit_pending
+    // does it; a caller that takes a rollback checkpoint of the lane first calls it before the checkpoint.
+    void retire_draft(std::size_t slot);
     [[nodiscard]] bool sealed_turn(std::size_t slot) const;
     [[nodiscard]] std::shared_ptr<PrefixSnapshot> turn_snapshot(std::size_t slot) const;
     [[nodiscard]] bool input_mode(std::size_t slot) const;

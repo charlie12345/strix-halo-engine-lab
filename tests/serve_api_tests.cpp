@@ -112,6 +112,7 @@ public:
     std::vector<std::string> constraint_execution_routes() const override { return {"serial-host"}; }
     GenerationStats generate(GenerationJob& job) override {
         last_retention.store(job.cache_retention);
+        last_session_anchor.store(job.session_anchor);
         { const std::lock_guard lock(mutex_); prompts_.push_back({job.prompt, job.stable_prefix}); sampling_.push_back(job.sampling); }
         if (job.sampling.temperature > 0 && job.constraint) return sampled_selection(job);
         if (job.constraint && !job.constraint->program && !job.constraint->thinking) return scored(job);
@@ -194,6 +195,7 @@ public:
     }
     std::uint64_t context_tokens() const override { return 4096; }
     std::atomic<CacheRetention> last_retention{CacheRetention::server_policy};
+    std::atomic<std::uint32_t> last_session_anchor{0};
     std::atomic<int> calls{0}, cancelled{0};
     using Captured = std::pair<std::vector<std::uint32_t>, std::uint32_t>;
     std::vector<SamplingParameters> sampling() { const std::lock_guard lock(mutex_); return sampling_; }
@@ -1201,6 +1203,7 @@ void test_sampled_api(const std::shared_ptr<const BpeTokenizer>& tokenizer) {
     GenerationQueue queue;
     ApiConfig config;
     config.model_id = "test-model";
+    config.sampling_policy = "greedy"; // this fixture pins the explicit downgrade fallback (the default is reject)
     config.stop_tokens = {tokenizer->find("<|im_end|>"), tokenizer->find("<|endoftext|>")};
     config.engine_constraints = engine.supports_constraints();
     config.engine_thinking_budget = engine.supports_thinking_budget();
@@ -1346,11 +1349,16 @@ void test_sampled_api(const std::shared_ptr<const BpeTokenizer>& tokenizer) {
     scored.set("seed", Json(38));
     check(at(at(run(scored, enabled), "strix"), "token_ids").dump() != first_ids, "different seeds change sampled IDs");
     scored.set("seed", Json());
-    const auto default_ids = at(at(run(scored, enabled), "strix"), "token_ids").dump();
-    check(engine.sampling().back().seed == strix::TokenSamplingPolicy{}.seed, "omitted HTTP seed equals CLI default");
-    check(at(at(run(scored, enabled), "strix"), "token_ids").dump() == default_ids, "omitted seed repeats IDs");
+    const auto drawn_reply = run(scored, enabled);
+    const auto drawn_ids = at(at(drawn_reply, "strix"), "token_ids").dump();
+    const auto drawn_seed = static_cast<std::uint64_t>(at(at(drawn_reply, "strix"), "seed").as_int());
+    check(engine.sampling().back().seed == drawn_seed, "omitted HTTP seed submits and echoes its drawn seed");
+    scored.set("seed", Json(static_cast<std::int64_t>(drawn_seed)));
+    check(at(at(run(scored, enabled), "strix"), "token_ids").dump() == drawn_ids, "echoed omitted seed replays IDs");
     scored.set("seed", Json(0));
-    check(at(at(run(scored, enabled), "strix"), "token_ids").dump() == default_ids, "omitted seed equals explicit zero");
+    const auto zero_ids = at(at(run(scored, enabled), "strix"), "token_ids").dump();
+    check(engine.sampling().back().seed == strix::TokenSamplingPolicy{}.seed, "explicit zero HTTP seed equals CLI default");
+    check(at(at(run(scored, enabled), "strix"), "token_ids").dump() == zero_ids, "explicit zero seed repeats IDs");
     scored.set("temperature", Json(0));
     check(at(at(run(scored, enabled), "strix"), "token_ids").dump() ==
         at(at(run(scored, unavailable), "strix"), "token_ids").dump(), "temperature zero preserves greedy IDs with sampled capabilities enabled");
@@ -1706,6 +1714,7 @@ int main(int argc, char** argv) try {
     GenerationQueue queue;
     ApiConfig config;
     config.model_id = "test-model";
+    config.sampling_policy = "greedy"; // this fixture pins the explicit downgrade fallback (the default is reject)
     config.http_slots = 9;
     config.capabilities_extra=[](Json& out) {
         strix::decode_cli::Options modes;
@@ -1746,6 +1755,8 @@ int main(int argc, char** argv) try {
     session_mirror->publish(startup_store.snapshot(),parse_json(startup_store.command("stats","","")));
     session_config.state_cache_stats=[session_mirror] {return session_mirror->read();};
     ApiService session_api(session_config, tokenizer, queue, engine.context_tokens(), false);
+    auto anchor_config = session_config; anchor_config.session_anchor = true;
+    ApiService anchor_api(anchor_config, tokenizer, queue, engine.context_tokens(), false);
     auto constrained_session_config = constrained_config; constrained_session_config.sessions_enabled = true;
     constrained_session_config.stream_receipts = true;
     ApiService constrained_session_api(constrained_session_config, tokenizer, queue, engine.context_tokens(), false);
@@ -1771,6 +1782,13 @@ int main(int argc, char** argv) try {
     ApiService defaults_api(defaults_config, tokenizer, queue, engine.context_tokens(), true);
     auto reject_config = config; reject_config.sampling_policy = "reject"; reject_config.responses = false;
     ApiService reject_api(reject_config, tokenizer, queue, engine.context_tokens(), false);
+    // What an adopter that names no policy gets: the ApiConfig default on an engine that cannot sample.
+    auto default_policy_config = config; default_policy_config.sampling_policy = ApiConfig{}.sampling_policy;
+    ApiService default_policy_api(default_policy_config, tokenizer, queue, engine.context_tokens(), false);
+    auto fixed_seed_config = defaults_config; fixed_seed_config.random_omitted_seed = false;
+    ApiService fixed_seed_api(fixed_seed_config, tokenizer, queue, engine.context_tokens(), true);
+    auto server_seed_config = defaults_config; server_seed_config.default_seed = 91;
+    ApiService server_seed_api(server_seed_config, tokenizer, queue, engine.context_tokens(), true);
     std::atomic<bool> rendered_thinking{false};
     auto thinking_config = config;
     thinking_config.chat_renderer = [&](const ChatTemplateInput& input) {
@@ -1791,6 +1809,7 @@ int main(int argc, char** argv) try {
         else if (mode == "thinking-on") thinking_on_api.handle(r, w);
         else if (r.header("x-test-sessions") == "1" && mode == "constraints") constrained_session_api.handle(r, w);
         else if (r.header("x-test-sessions") == "1") session_api.handle(r, w);
+        else if (r.header("x-test-sessions") == "anchor") anchor_api.handle(r, w);
         else if (mode == "constraints") constrained_api.handle(r, w);
         else if (mode == "constraints-greedy") constrained_greedy_api.handle(r, w);
         else if (mode == "constraints-quiet") constrained_quiet_api.handle(r, w);
@@ -1801,6 +1820,9 @@ int main(int argc, char** argv) try {
         else if (mode == "defaults") defaults_api.handle(r, w);
         else if (mode == "sample") sample_api.handle(r, w);
         else if (mode == "reject") reject_api.handle(r, w);
+        else if (mode == "default-policy") default_policy_api.handle(r, w);
+        else if (mode == "fixed-seed") fixed_seed_api.handle(r, w);
+        else if (mode == "server-seed") server_seed_api.handle(r, w);
         else if (mode == "throw-utf8") throw std::runtime_error("handler failed: caf\xc3\xa9\x01!");
         else if (mode == "throw-bad-utf8") throw std::runtime_error("handler failed: \xff\xc3(\xe2\x82 end");
         else api.handle(r, w);
@@ -2284,8 +2306,41 @@ int main(int argc, char** argv) try {
         filters_equal(receipt, "server", 0.7, 20, 0.9, 0.1);
         const auto captured = engine.sampling().back();
         check(captured.temperature == 0.7 && captured.top_k == 20 && captured.top_p == 0.9 && captured.min_p == 0.1, "engine receives server filters");
-        check(captured.seeded && captured.seed == strix::TokenSamplingPolicy{}.seed &&
-              captured.seed == static_cast<std::uint64_t>(at(receipt, "seed").as_int()), "API uses and echoes the CLI default seed");
+        // S2: an omitted seed at temperature > 0 is fresh per request, echoed, and replays exactly when sent back.
+        check(captured.seeded && captured.seed == static_cast<std::uint64_t>(at(receipt, "seed").as_int()) &&
+              at(receipt, "seed_source").as_string() == "random", "API submits and echoes the drawn seed");
+        {
+            std::set<std::uint64_t> drawn{captured.seed};
+            for (int k = 0; k < 7; ++k) {
+                const auto again = parse_json(request("", "defaults").body);
+                const auto seed = static_cast<std::uint64_t>(at(at(again, "strix"), "seed").as_int());
+                check(engine.sampling().back().seed == seed && seed <= static_cast<std::uint64_t>(INT64_MAX), "regenerate: echoed seed is the submitted one, in range");
+                drawn.insert(seed);
+            }
+            check(drawn.size() >= 7, "regenerate: repeated unseeded sampled requests draw fresh seeds");
+            const auto replay = parse_json(request(",\"seed\":" + std::to_string(captured.seed), "defaults").body);
+            check(engine.sampling().back().seed == captured.seed && at(at(replay, "strix"), "seed_source").as_string() == "request" &&
+                  static_cast<std::uint64_t>(at(at(replay, "strix"), "seed").as_int()) == captured.seed, "the echoed seed replays the request");
+            for (int k = 0; k < 3; ++k) {  // an explicit seed 0 is a seed, never replaced
+                const auto zero = parse_json(request(",\"seed\":0", "defaults").body);
+                check(engine.sampling().back().seeded && engine.sampling().back().seed == 0 && at(at(zero, "strix"), "seed").as_int() == 0 &&
+                      at(at(zero, "strix"), "seed_source").as_string() == "request", "explicit seed 0 stays deterministic");
+            }
+            for (int k = 0; k < 3; ++k) {  // the off switch: the omitted seed of the command line
+                const auto fixed = parse_json(request("", "fixed-seed").body);
+                check(engine.sampling().back().seed == strix::TokenSamplingPolicy{}.seed && at(at(fixed, "strix"), "seed_source").as_string() == "fixed" &&
+                      static_cast<std::uint64_t>(at(at(fixed, "strix"), "seed").as_int()) == strix::TokenSamplingPolicy{}.seed, "random_omitted_seed off keeps the CLI default seed");
+                const auto configured = parse_json(request("", "server-seed").body);
+                check(engine.sampling().back().seed == 91 && at(at(configured, "strix"), "seed_source").as_string() == "server", "a configured default seed is never replaced");
+            }
+            const auto greedy = parse_json(request(",\"temperature\":0", "defaults").body);
+            check(!at(greedy, "strix").find("seed") && !at(greedy, "strix").find("seed_source") && engine.sampling().back().temperature == 0.0 &&
+                  !engine.sampling().back().seeded, "temperature 0 draws no seed");
+            const auto caps = [&](const std::string& mode) {
+                return at(at(parse_json(http(port, "GET", "/v1/capabilities", "", auth + "X-Test-Config: " + mode + "\r\n").body), "sampling"), "omitted_seed").as_string();
+            };
+            check(caps("defaults") == "random" && caps("fixed-seed") == "fixed" && caps("server-seed") == "server", "capabilities state the omitted-seed policy");
+        }
         const auto explicit_values = parse_json(request(",\"temperature\":0.5,\"top_k\":5,\"top_p\":0.8,\"min_p\":0.2,\"seed\":42", "defaults").body);
         filters_equal(at(explicit_values, "strix"), "request", 0.5, 5, 0.8, 0.2);
         check(at(at(explicit_values, "strix"), "seed").as_int() == 42 && engine.sampling().back().seed == 42, "explicit seed echoed and submitted");
@@ -2391,7 +2446,7 @@ int main(int argc, char** argv) try {
         Json canonical = Json::object();
         for (const auto& [key, value] : doc.as_object()) if (key != "capabilities_id") canonical.set(key, value);
         std::uint64_t hash = 14695981039346656037ULL;
-        for (const unsigned char c : canonical.dump()) { hash ^= c; hash *= 1099511628211ULL; }
+        for (const char c : canonical.dump()) { hash ^= static_cast<unsigned char>(c); hash *= 1099511628211ULL; }
         char hex[17]; std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(hash));
         check(id == hex, "capabilities FNV-1a canonical dump");
         for (const char* path : {"/api/status", "/health"})
@@ -2433,6 +2488,38 @@ int main(int argc, char** argv) try {
               "reject server refuses a positive temperature with the stable reason");
         const auto before = engine.prompts().size();
         check(http(port, "POST", "/v1/chat/completions", R"({"messages":[{"role":"user","content":"Hi"}],"temperature":1})", auth + "X-Test-Config: reject\r\n").status == 400 && engine.prompts().size() == before, "sampling reject semantics unchanged");
+        // S1: with no policy named, a positive temperature on an engine that cannot sample is a 400 on every
+        // generation route (never a 200 with greedy text); greedy requests still run; the fallback is explicit.
+        check(ApiConfig{}.sampling_policy == "reject", "the default sampling policy rejects");
+        const auto default_policy = auth + "X-Test-Config: default-policy\r\n";
+        check(at(at(parse_json(http(port, "GET", "/v1/capabilities", "", default_policy).body), "sampling"), "positive_temperature").as_string() == "reject",
+              "default policy capabilities state reject");
+        for (const auto& [path, body] : std::vector<std::pair<std::string, std::string>>{
+                {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"Hi"}],"max_tokens":1,"temperature":0.7})"},
+                {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"Hi"}],"max_tokens":1,"temperature":0.7,"stream":true})"},
+                {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"Hi"}],"max_tokens":1,"temperature":0.7,"seed":3})"},
+                {"/v1/completions", R"({"prompt":"hello","max_tokens":1,"temperature":1})"},
+                {"/v1/responses", R"({"input":"Hi","max_output_tokens":1,"temperature":0.2})"},
+                {"/v1/messages", R"({"messages":[{"role":"user","content":"Hi"}],"max_tokens":1,"temperature":1})"}}) {
+            const auto prompts_before = engine.prompts().size();
+            const auto answer = http(port, "POST", path, body, default_policy);
+            check(answer.status == 400 && engine.prompts().size() == prompts_before, "default policy: positive temperature is a 400 before any engine work on " + path);
+            const auto error = at(parse_json(answer.body), "error").dump();
+            check(error.find("sampling is refused on this server") != std::string::npos && error.find("temperature") != std::string::npos,
+                  "default policy: the 400 names the reason and the field on " + path);
+        }
+        {
+            const auto prompts_before = engine.prompts().size();
+            const auto greedy = http(port, "POST", "/v1/chat/completions", R"({"messages":[{"role":"user","content":"Hi"}],"max_tokens":1,"temperature":0})", default_policy);
+            check(greedy.status == 200 && engine.prompts().size() == prompts_before + 1 && engine.sampling().back().temperature == 0.0, "default policy: temperature 0 still runs");
+            const auto omitted = http(port, "POST", "/v1/chat/completions", R"({"messages":[{"role":"user","content":"Hi"}],"max_tokens":1})", default_policy);
+            check(omitted.status == 200 && at(at(parse_json(omitted.body), "strix"), "sampling_effective").as_string() == "greedy", "default policy: omitted temperature still runs greedy");
+            // the explicit fallback (this fixture's base policy) states the downgrade in the strix block of a 200
+            const auto fallback = parse_json(http(port, "POST", "/v1/chat/completions", R"({"messages":[{"role":"user","content":"Hi"}],"max_tokens":1,"temperature":0.7})", auth + "X-Test-Config: quiet\r\n").body);
+            check(at(at(fallback, "strix"), "sampling_requested").as_string() == "sample" && at(at(fallback, "strix"), "sampling_effective").as_string() == "greedy" &&
+                  at(at(fallback, "strix"), "note").as_string() == "temperature ignored: this engine decodes greedy (exact)" && engine.sampling().back().temperature == 0.0,
+                  "explicit greedy fallback states requested vs effective sampling");
+        }
         const auto off = auth + "X-Test-Config: off\r\n";
         check(http(port, "GET", "/v1/capabilities", "", off).status == 404, "capabilities off");
         check(http(port, "POST", "/v1/responses", "{}", off).status == 404, "responses off");
@@ -3154,6 +3241,28 @@ int main(int argc, char** argv) try {
             }
         }
         const auto session_auth = auth + "X-Test-Sessions: 1\r\n";
+        {
+            // The session anchor (ApiConfig::session_anchor): a named chat turn carries the token count of its prompt
+            // without the generation header, and the next turn's prompt repeats those tokens whatever the reply
+            // renders to. No mark without a session name, on a raw prompt, or on a server that did not ask for it.
+            const auto anchor_auth = auth + "X-Test-Sessions: anchor\r\n";
+            const std::string first = R"("messages":[{"role":"user","content":"Hello"}],"max_tokens":1)";
+            const std::string second = R"("messages":[{"role":"user","content":"Hello"},{"role":"assistant","content":"He"},{"role":"user","content":"Hell"}],"max_tokens":1)";
+            check(http(port,"POST","/v1/chat/completions","{"+first+R"(,"session":"anchor_a"})",anchor_auth).status==200,"anchored session turn runs");
+            const auto anchor=engine.last_session_anchor.load();
+            const auto turn1=engine.prompts().back().first;
+            check(anchor!=0U && anchor<turn1.size(),"a named chat turn carries its session anchor before the generation header");
+            check(http(port,"POST","/v1/chat/completions","{"+second+R"(,"session":"anchor_a"})",anchor_auth).status==200,"anchored follow-up runs");
+            const auto turn2=engine.prompts().back().first;
+            check(engine.last_session_anchor.load()>anchor && turn2.size()>anchor &&
+                  std::equal(turn1.begin(),turn1.begin()+anchor,turn2.begin()),"the next turn's prompt repeats the tokens before the anchor");
+            check(http(port,"POST","/v1/chat/completions","{"+first+"}",anchor_auth).status==200 && engine.last_session_anchor.load()==0U,
+                  "no session name: no anchor");
+            check(http(port,"POST","/v1/completions",R"({"prompt":[1,2],"max_tokens":1,"session":"anchor_b"})",anchor_auth).status==200 &&
+                  engine.last_session_anchor.load()==0U,"a raw prompt has no anchor");
+            check(http(port,"POST","/v1/chat/completions","{"+first+R"(,"session":"anchor_c"})",session_auth).status==200 &&
+                  engine.last_session_anchor.load()==0U,"a server that keeps no anchors computes none");
+        }
         const auto budget=http(port,"POST","/v1/completions",
             R"({"prompt":[1,2],"max_tokens":1,"session":"budget_refusal"})",session_auth);
         check(budget.status==507 && at(at(parse_json(budget.body),"error"),"code").as_string()=="session_budget",

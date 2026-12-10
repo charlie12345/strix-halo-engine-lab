@@ -77,7 +77,8 @@ copy and widen replay cones; admission and in-run capture are not free on misses
 | `--no-prefix-before-tail` | Disable the optional edited-tail checkpoint. |
 | `--no-prefix-session-snapshots` | Disable captures during decode. |
 | `--no-prefix-inrun-snapshots` | Disable in-run captures; with retention enabled the explicit legacy piece planner may add splits. |
-| `--prefix-cache-mb M`, `--prefix-reserve-mb M`, `--prefix-block B` | Explicit host ceiling, reserve and token block size. |
+| `--prefix-cache-mb M`, `--prefix-reserve-mb M`, `--prefix-block B` | Explicit host ceiling, reserve and token block size. The size is reserved in full or startup fails with the reason (the lease line on stderr names the grant); it is never reduced. |
+| `--prefix-cache-ceiling-mb M` | Host cache this user's servers on one host may reserve together. Omitted: 1024 MiB, or `--prefix-cache-mb` when that is larger. Two ranks on one host that each want M MiB need a ceiling of at least 2 M. |
 | `--prefix-inrun-reach N` | Explicit distance limit; 0 never adds reach splits. Nonzero values keep legacy reach behavior. |
 | `--prefix-cache-dir DIR` | Explicit disk opt-in. No directory means no writer or startup scan. |
 | `--prefix-cache-disk-mb M` | Explicit per-tier ceiling; **0 means unlimited per tier**, never disk OFF. Without a directory, this explicit opt-in resolves `$STRIX_DS41_PREFIX_DIR`, then `$HOME/.cache/strix/ds41-prefix`. |

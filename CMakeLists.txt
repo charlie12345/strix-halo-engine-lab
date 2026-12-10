@@ -583,6 +583,11 @@ add_executable(strix-bf16-rot-lut-pack tools/bf16_rot_lut_pack.cpp)
 target_link_libraries(strix-bf16-rot-lut-pack PRIVATE strix-weight Threads::Threads)
 target_include_directories(strix-bf16-rot-lut-pack PRIVATE src include)
 strix_target_warnings(strix-bf16-rot-lut-pack)
+# Matrices of a checkpoint (+ optional input moments) -> one checked pack of rot-lut4-g32-v1 / rot-lut6-g32-v1 entries.
+add_executable(strix-rot-lut-pack-build tools/rot_lut_pack_build.cpp)
+target_link_libraries(strix-rot-lut-pack-build PRIVATE strix-weight Threads::Threads)
+target_include_directories(strix-rot-lut-pack-build PRIVATE src include)
+strix_target_warnings(strix-rot-lut-pack-build)
 # Coder timing on synthetic rows (factor + coding seconds, image hash): no model, no device.
 add_executable(strix-rot-lut-calib-bench EXCLUDE_FROM_ALL tools/bench/rot_lut_calib_bench.cpp)
 target_include_directories(strix-rot-lut-calib-bench PRIVATE src include)
@@ -611,12 +616,14 @@ if(MSVC)
     target_compile_options(strix-moe-expert-refit PRIVATE /fp:strict)
     target_compile_options(strix-pack PRIVATE /fp:strict)
     target_compile_options(strix-bf16-rot-lut-pack PRIVATE /fp:strict)
+    target_compile_options(strix-rot-lut-pack-build PRIVATE /fp:strict)
     target_compile_options(strix-rot-lut-calib-bench PRIVATE /fp:strict)
 else()
     target_compile_options(strix-lowbit-calib-pack PRIVATE -ffp-contract=off)
     target_compile_options(strix-moe-expert-refit PRIVATE -ffp-contract=off)
     target_compile_options(strix-pack PRIVATE -ffp-contract=off)
     target_compile_options(strix-bf16-rot-lut-pack PRIVATE -ffp-contract=off)
+    target_compile_options(strix-rot-lut-pack-build PRIVATE -ffp-contract=off)
     target_compile_options(strix-rot-lut-calib-bench PRIVATE -ffp-contract=off)
 endif()
 if(BUILD_TESTING)
@@ -1642,6 +1649,11 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-xport-minimax-wire-tests)
     add_test(NAME strix-xport-minimax-wire-tests COMMAND strix-xport-minimax-wire-tests)
     set_tests_properties(strix-xport-minimax-wire-tests PROPERTIES LABELS "cpu;xport;exactness")
+    add_executable(strix-xport-pair-exchange-adapter-tests tests/xport_pair_exchange_adapter_tests.cpp)
+    target_link_libraries(strix-xport-pair-exchange-adapter-tests PRIVATE strix_xport)
+    strix_target_warnings(strix-xport-pair-exchange-adapter-tests)
+    add_test(NAME strix-xport-pair-exchange-adapter-tests COMMAND strix-xport-pair-exchange-adapter-tests)
+    set_tests_properties(strix-xport-pair-exchange-adapter-tests PROPERTIES LABELS "cpu;xport;exactness")
     include(cmake/StrixMoePairGather.cmake)
     add_executable(strix-moe-grouped-prefill-host-tests tests/moe_grouped_prefill_host_tests.cpp)
     target_include_directories(strix-moe-grouped-prefill-host-tests PRIVATE src include)
@@ -2903,6 +2915,15 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-device-paged-lookup-tests)
     add_test(NAME strix-device-paged-lookup-tests COMMAND strix-device-paged-lookup-tests)
     set_tests_properties(strix-device-paged-lookup-tests PROPERTIES LABELS "cpu;spec;exactness")
+    # Engine binding of the paged KV pool and the paged trigram lookup (strix/paged_levers.hpp,
+    # strix/attn_core/paged_kv_engine_adapter.hpp, strix/spec/lookup/paged_lookup_engine_adapter.hpp): switches and tier
+    # gates, slot lifecycle, lane retirement, and the end-to-end scenario for every bound mode with the lookup on and off.
+    add_executable(strix-paged-engine-binding-tests tests/paged_engine_binding_tests.cpp)
+    target_include_directories(strix-paged-engine-binding-tests PRIVATE include src tests)
+    target_compile_features(strix-paged-engine-binding-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-paged-engine-binding-tests)
+    add_test(NAME strix-paged-engine-binding-tests COMMAND strix-paged-engine-binding-tests)
+    set_tests_properties(strix-paged-engine-binding-tests PROPERTIES LABELS "cpu;session;spec;exactness")
     add_executable(strix-spec-device-window-accept-tests tests/spec_device_window_accept_tests.cpp)
     target_include_directories(strix-spec-device-window-accept-tests PRIVATE include)
     target_compile_features(strix-spec-device-window-accept-tests PRIVATE cxx_std_20)
@@ -3028,6 +3049,15 @@ if(BUILD_TESTING)
     target_compile_options(strix-rot-lut-calib-stream-host-tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
     add_test(NAME strix-rot-lut-calib-stream-host-tests COMMAND strix-rot-lut-calib-stream-host-tests)
     set_tests_properties(strix-rot-lut-calib-stream-host-tests PROPERTIES LABELS "cpu")
+    # rot-lut matrices in the shared low-bit pack container: registration, entry rules, coding hook, loader, identity.
+    add_executable(strix-rot-lut-pack-host-tests tests/rot_lut_pack_host_tests.cpp)
+    target_include_directories(strix-rot-lut-pack-host-tests PRIVATE src include)
+    target_link_libraries(strix-rot-lut-pack-host-tests PRIVATE strix-weight Threads::Threads)
+    strix_target_warnings(strix-rot-lut-pack-host-tests)
+    # The coder's sums choose stored bytes (strix/weight/host_rot_lut_calib.hpp).
+    target_compile_options(strix-rot-lut-pack-host-tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
+    add_test(NAME strix-rot-lut-pack-host-tests COMMAND strix-rot-lut-pack-host-tests)
+    set_tests_properties(strix-rot-lut-pack-host-tests PROPERTIES LABELS "cpu")
     # The coded image does not depend on the instruction set: the bench built with FMA available (-march=haswell) writes
     # the same image and factor hashes as the baseline build. x86-64 GNU-compatible hosts whose CPU runs AVX2 + FMA.
     if(NOT MSVC AND NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|X86_64|x64")
@@ -5495,6 +5525,30 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         -fhip-fp32-correctly-rounded-divide-sqrt)
     set_target_properties(strix_tiled_core PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
     target_link_libraries(strix_tiled_core PUBLIC "${STRIX_HIP_RUNTIME_LIBRARY}")
+    # Compiled launches of rot-lut4-g32-v1 / rot-lut6-g32-v1 matrices (row decode, batch decode, prefill) and the upload
+    # of a pack entry. Its own library: nothing links it but its bench, so no engine binary or default changes.
+    add_library(strix_hip_rot_lut STATIC src/hip_rot_lut_launcher.hip)
+    target_include_directories(strix_hip_rot_lut PUBLIC src include PRIVATE "${STRIX_HIP_INCLUDE_DIR}")
+    target_compile_options(strix_hip_rot_lut PRIVATE
+        -O3 ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
+    set_target_properties(strix_hip_rot_lut PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+    target_link_libraries(strix_hip_rot_lut PUBLIC strix-weight "${STRIX_HIP_RUNTIME_LIBRARY}")
+    strix_target_warnings(strix_hip_rot_lut)
+    # Device qualification and timing of a rot-lut pack through that launcher (no model); --synthetic is its fixture.
+    add_executable(strix-hip-rot-lut-pack-bench tools/bench/hip_rot_lut_pack_bench.hip)
+    set_target_properties(strix-hip-rot-lut-pack-bench PROPERTIES
+        HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+    target_include_directories(strix-hip-rot-lut-pack-bench PRIVATE include src "${STRIX_HIP_INCLUDE_DIR}")
+    target_compile_options(strix-hip-rot-lut-pack-bench PRIVATE -fno-fast-math -ffp-contract=off)
+    target_link_libraries(strix-hip-rot-lut-pack-bench PRIVATE strix_hip_rot_lut)
+    strix_target_warnings(strix-hip-rot-lut-pack-bench)
+    if(BUILD_TESTING)
+        add_test(NAME strix-hip-rot-lut-pack-bench-synthetic
+                 COMMAND ${CMAKE_COMMAND} -DBENCH=$<TARGET_FILE:strix-hip-rot-lut-pack-bench>
+                         -DDIR=${CMAKE_CURRENT_BINARY_DIR}/rot-lut-pack-synthetic
+                         -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/RotLutPackSynthetic.cmake)
+        set_tests_properties(strix-hip-rot-lut-pack-bench-synthetic PROPERTIES LABELS "hip;core" SKIP_REGULAR_EXPRESSION "SKIP no HIP device")
+    endif()
 
     add_executable(strix-inkling2-mini-hip apps/inkling2_mini_hip.hip)
     target_link_libraries(strix-inkling2-mini-hip PRIVATE strix_tiled_core strix_hip_runtime strix_inkling2_mini_checkpoint strix_core strix_serve strix_device_hip
@@ -5637,12 +5691,14 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         # (src/spec/lookup/device_paged_lookup_hip.hpp) against their host references, byte for byte. Off until their first device build is recorded (-DSTRIX_BUILD_PAGED_KV_LOOKUP_FIXTURES=ON); exit 77 = no device.
         option(STRIX_BUILD_PAGED_KV_LOOKUP_FIXTURES "Build the paged KV / paged lookup HIP device fixtures" OFF)
         if(STRIX_BUILD_PAGED_KV_LOOKUP_FIXTURES)
-            foreach(fixture hip-paged-kv-block-tiled hip-paged-kv-hybrid hip-device-paged-lookup)
+            # hip-paged-engine-binding: the engine binding scenario (tests/attn_core/paged_engine_binding_scenario.hpp)
+            # with every piece of page work and every lookup round repeated on the device.
+            foreach(fixture hip-paged-kv-block-tiled hip-paged-kv-hybrid hip-device-paged-lookup hip-paged-engine-binding)
                 string(REPLACE "-" "_" fixture_source "${fixture}")
                 add_executable(strix-${fixture}-tests tests/${fixture_source}_tests.hip)
                 set_target_properties(strix-${fixture}-tests PROPERTIES
                     HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-                target_include_directories(strix-${fixture}-tests PRIVATE include src "${STRIX_HIP_INCLUDE_DIR}")
+                target_include_directories(strix-${fixture}-tests PRIVATE include src tests "${STRIX_HIP_INCLUDE_DIR}")
                 target_compile_options(strix-${fixture}-tests PRIVATE
                     -O3 ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
                 target_link_libraries(strix-${fixture}-tests PRIVATE "${STRIX_HIP_RUNTIME_LIBRARY}")

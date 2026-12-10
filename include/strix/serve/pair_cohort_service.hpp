@@ -24,7 +24,7 @@ public:
                       CohortSessionHooks hooks, ReplicaOptions options, ApiConfig api,
                       Tokenizer tokenizer, std::size_t max_queue,
                       std::function<bool()> stopping = {}, std::shared_ptr<void> owner = {})
-        : owner_(std::move(owner)), replica_(backend, link, std::move(options)), queue_(max_queue),
+        : owner_(std::move(owner)), replica_(backend, link, with_lane_budget(std::move(options), hooks)), queue_(max_queue),
           session_(queue_, replica_, std::move(scheduling), with_heartbeat(std::move(hooks))),
           api_(configure(std::move(api)), std::move(tokenizer), queue_, backend.max_positions(),
                backend.supports_final_logits() || backend.samples_on_device()),
@@ -48,7 +48,20 @@ public:
         return receipt;
     }
 
+    // Rank 0's view of the pair's lane states: rank 1's reported shares, evictions and declined installs.
+    [[nodiscard]] ReplicaLaneStats lane_state_stats() const noexcept { return replica_.lane_state_stats(); }
+
 private:
+    // The home's byte bound (the engine's retention setting on rank 0) is the pair's lane state budget: rank 0
+    // announces it and rank 1 bounds its own shares with it, so the setting needs to be given on rank 0 only and the
+    // ranks cannot disagree. An engine that set ReplicaOptions::lane_state_budget_bytes itself keeps its value.
+    [[nodiscard]] static ReplicaOptions with_lane_budget(ReplicaOptions options, const CohortSessionHooks& hooks) {
+        const auto bytes = hooks.retention.policy.max_bytes;
+        if (options.lane_state_budget_bytes == 0U && hooks.retention.identity.known() && bytes != UINT64_MAX)
+            options.lane_state_budget_bytes = bytes;
+        return options;
+    }
+
     CohortSessionHooks with_heartbeat(CohortSessionHooks hooks) {
         hooks.idle = [this, idle = std::move(hooks.idle)] {
             replica_.keepalive();

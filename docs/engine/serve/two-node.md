@@ -230,7 +230,7 @@ executable's `--help` for the values it accepts.
 
 | Option | Where and what it controls |
 | --- | --- |
-| `--pair-mode auto\|replica\|split\|disaggregate` | HIP Qwen and DeepSeek V4.1 startup selection. Qwen's server config also accepts `pair_mode`. |
+| `--pair-mode auto\|replica\|split\|disaggregate` | Startup selection on the native HIP route, through one resolver in `strix run\|serve` and `strix-serve`. Qwen and DeepSeek V4.1 read the option and decide on the engine's own memory ledger; Qwen's server config also accepts `pair_mode`. Every other family is resolved from its `[multi_device]` declaration: `replica` (and `auto`) starts the plain whole-model worker and writes a `pair-mode` receipt, for use behind [strix-router](../../router.md); a family that declares no such form is refused by name; `split` and `disaggregate` go to the planner's admission. |
 | `--pair-form auto\|single\|replica\|layer-pair-serve\|tp2-resident` | Qwen resident layout and session ownership. See [resident pair forms](../prefill/pair-prefill.md#resident-pair-forms-after-the-prefill) for restrictions. |
 | `--pair-cut L` | Qwen3.8 dense and Hy4 HTTP layer seam. Rank 0 owns layers through `L-1` and rank 1 starts at `L`. |
 | `--pair-placement layers\|tensor` | Hy4 rank decode placement. Sets layer ownership or tensor sharding. |

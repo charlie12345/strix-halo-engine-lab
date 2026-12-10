@@ -90,6 +90,7 @@ Las tablas listan los flags seleccionados. La lista completa de variables de ent
 | `--known-prefix-*` | qwen | auto | Presupuestos de la caché de prefijos conocidos. | Más bajo con menos memoria. |
 | `--prefix-cache on\|off` | qwen-rtx | on | Caché de prefijos. | Off cuando la VRAM va justa. |
 | `--no-prefix-cache`, `--no-prefix-disk`, `--prefix-cache-mb`, `--prefix-cache-dir` | deepseek serve | on | Caché de prefijos en RAM y en disco. | `--prefix-cache-mb` menor con menos memoria; `--prefix-cache-dir` en almacenamiento rápido. |
+| `--prefix-cache-ceiling-mb` | deepseek serve | 1024 MiB o `--prefix-cache-mb` | Caché de host que pueden reservar en total los servidores de un usuario en una máquina; una petición que no cabe falla al arrancar. | Súbelo cuando dos rangos comparten máquina (al menos el doble de `--prefix-cache-mb`). |
 | `--capacity`, `--slots` | minimax / deepseek serve | según modelo | Contexto por slot y número de slots. | Menos slots o menos capacidad con menos memoria. |
 | `--prefill-rows auto\|N` | deepseek serve | `auto` | Tamaño de pieza de prefill que cabe en los dos ranks tras pesos y drafter. | Fija `N` cuando auto se niega, o para cambiar memoria por velocidad de prefill. |
 

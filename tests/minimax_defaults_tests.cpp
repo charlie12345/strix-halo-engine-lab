@@ -1286,6 +1286,84 @@ void test_tp2_exchange_format() {
     }
 }
 
+// STRIX_MINIMAX_XPORT_FMT (xport/pair_exchange_adapter.hpp): the engine switch selects the format the packed prefill
+// route already runs, so every value has the policy, cache identity and fingerprint of the same STRIX_TP2_EXCHANGE_FMT
+// value; unset changes nothing; the tier, the baseline and a disagreeing second switch refuse.
+void test_xport_format() {
+    using strix::xport::ExchangeFormat;
+    constexpr const char* own = "STRIX_MINIMAX_XPORT_FMT";
+    constexpr const char* shared = "STRIX_TP2_EXCHANGE_FMT";
+    const auto fp = [](const EnvMap& m) { return md::profile_resolution(lookup(m)).fingerprint(); };
+    const auto refused = [](const EnvMap& m) {
+        try {
+            (void)md::prefill_policy(lookup(m));
+            (void)md::profile_resolution(lookup(m));
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    check(std::string_view(md::kPrefillWire.env) == own && md::kPrefillWire.engine == "minimax", "xport fmt: binding row");
+    const EnvMap off;
+    check(md::prefill_wire_request(lookup(off)) == nullptr, "xport fmt: unset reads nothing");
+    for (const char* profile : {"", "fast", "turbo"}) {
+        EnvMap base;
+        if (*profile != 0) base[md::kProductProfileEnv] = profile;
+        auto f32 = base;
+        f32[own] = "f32";
+        const auto p = md::prefill_policy(lookup(f32));
+        check(p.exchange_fmt == ExchangeFormat::f32 && md::prefill_identity(lookup(f32)) == md::prefill_identity(lookup(base)) &&
+                  fp(f32) == fp(base) && p.policies == md::prefill_policy(lookup(base)).policies,
+              "xport fmt: explicit f32 keeps the identity, the fingerprint and the policies");
+    }
+    struct Row {
+        const char* value;
+        ExchangeFormat format;
+        const char* profile;
+    };
+    for (const Row& row : {Row{"bf16", ExchangeFormat::bf16, "fast"}, Row{"bf16", ExchangeFormat::bf16, "turbo"},
+                           Row{"i8b64", ExchangeFormat::i8b64, "turbo"}, Row{"i4b64", ExchangeFormat::i4b64, "turbo"}}) {
+        const EnvMap mine{{own, row.value}, {md::kProductProfileEnv, row.profile}};
+        const EnvMap theirs{{shared, row.value}, {md::kProductProfileEnv, row.profile}};
+        const auto a = md::prefill_policy(lookup(mine));
+        const auto b = md::prefill_policy(lookup(theirs));
+        check(a.exchange_fmt == row.format && a.exchange_fmt == b.exchange_fmt && a.policies == b.policies,
+              std::string("xport fmt: same format and policy as the shared switch: ") + row.value);
+        check(md::prefill_identity(lookup(mine)) == md::prefill_identity(lookup(theirs)),
+              std::string("xport fmt: same cache identity as the shared switch: ") + row.value);
+        check(fp(mine) == fp(theirs) && fp(mine) != fp(EnvMap{{md::kProductProfileEnv, row.profile}}),
+              std::string("xport fmt: same fingerprint as the shared switch, not the default's: ") + row.value);
+        check(std::string_view(md::prefill_wire_request(lookup(mine))) == row.value, "xport fmt: the one request");
+        const auto cfg = md::effective_config(md::Cli{}, lookup(mine));
+        check(cfg.find(std::string("prefill.tp2_exchange_fmt=") + row.value + " (explicit " + row.value) != std::string::npos &&
+                  cfg.find("; STRIX_MINIMAX_XPORT_FMT)") != std::string::npos,
+              std::string("xport fmt: effective-config names the format and the switch: ") + row.value);
+        auto agree = mine;
+        agree[shared] = row.value;
+        check(md::prefill_policy(lookup(agree)).exchange_fmt == row.format && fp(agree) == fp(mine),
+              "xport fmt: both switches with one value agree");
+        auto differ = mine;
+        differ[shared] = std::string_view(row.value) == "bf16" ? "f16" : "bf16";
+        check(refused(differ), "xport fmt: two switches naming different formats refuse");
+        auto base = mine;
+        base["STRIX_MM_BASELINE"] = "1";
+        check(refused(base), "xport fmt: the baseline refuses a packed wire");
+        auto global = mine;
+        global["STRIX_BASELINE"] = "1";
+        check(refused(global), "xport fmt: the shared baseline refuses a packed wire");
+    }
+    for (const EnvMap& bad : {EnvMap{{own, "bf16"}}, EnvMap{{own, "i8b64"}, {md::kProductProfileEnv, "fast"}},
+                              EnvMap{{own, "i4b64"}, {md::kProductProfileEnv, "fast"}},
+                              EnvMap{{own, "bf16"}, {md::kProductProfileEnv, "quality"}},
+                              EnvMap{{own, "f16"}, {md::kProductProfileEnv, "turbo"}},
+                              EnvMap{{own, "i6b64"}, {md::kProductProfileEnv, "turbo"}},
+                              EnvMap{{own, "BF16"}, {md::kProductProfileEnv, "turbo"}},
+                              EnvMap{{own, "f32"}, {shared, "f16"}},
+                              EnvMap{{own, "i8b64"}, {md::kProductProfileEnv, "turbo"}, {"STRIX_MM_PFX", "off"}},
+                              EnvMap{{own, "i8b64"}, {md::kProductProfileEnv, "turbo"}, {"STRIX_MM_PF_INTERLEAVE", "comm"}}})
+        check(refused(bad), "xport fmt: refused (tier, unlisted format, disagreeing switch, route without PFX)");
+}
+
 void test_declines() {
     using strix::profile::DeclineOrigin;
     const EnvMap conflict{{md::kProductProfileEnv, "fast"}, {"STRIX_MM_PF_MSA_REWORK", "0"},
@@ -1344,6 +1422,7 @@ int main(int argc, char** argv) {
         test_fast_prefill_profile();
         test_fast_product_profile_bundle();
         test_tp2_exchange_format();
+        test_xport_format();
         test_declines();
         test_router_wmma();
         test_turbo_product_profile();

@@ -19,7 +19,7 @@ inline Startup open(dist::Transport& transport, std::uint32_t rank, unsigned row
                     bool load_by_default, bool enable_by_default) {
     const char* requested = envcfg::text("STRIX_MM_PFX");
     const std::string_view mode = requested ? requested : "";
-    if (envcfg::text(xport::kExchangeFormatEnv) != nullptr) {
+    if (defaults::prefill_wire_request(envcfg::text) != nullptr) {  // either switch of the prefill wire format
         const auto format = defaults::prefill_policy(envcfg::text).exchange_fmt;
         if (xport::exchange_block_bits(format) != 0) load_by_default = enable_by_default = true;
     }

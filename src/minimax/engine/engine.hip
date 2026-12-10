@@ -546,7 +546,7 @@ void Engine::Impl::route_levers() const {
               index_wmma ? rr::Reason::selected : rr::Reason::disabled);
     rr::lever("minimax.prefill_identity", fp32_prefill ? "fp32" : "default", fp32_prefill ? "fp32" : "default");
     {  // shared TP2 exchange format (one resolver: defaults::prefill_policy)
-        const char* xfmt = strix::envcfg::text(strix::xport::kExchangeFormatEnv);
+        const char* xfmt = defaults::prefill_wire_request(strix::envcfg::text);  // either switch, as resolved
         rr::lever("minimax.tp2_exchange_fmt", xfmt != nullptr && *xfmt != 0 ? xfmt : "default", strix::xport::exchange_format_name(pf_fmt),
                   pf_fmt != strix::xport::ExchangeFormat::f32 ? rr::Reason::selected : rr::Reason::disabled);
     }

@@ -25,6 +25,7 @@
 #include "strix/session/kv_precision.hpp"
 #include "xport/split_frame.hpp"
 #include "xport/exchange_format.hpp"
+#include "xport/pair_exchange_adapter.hpp"
 
 
 namespace strix::minimax::defaults {
@@ -99,6 +100,17 @@ struct PrefillPolicy {
     strix::xport::ExchangeFormat exchange_fmt = strix::xport::ExchangeFormat::f32;
     std::string exchange_fmt_reason;
 };
+// STRIX_MINIMAX_XPORT_FMT (xport/pair_exchange_adapter.hpp, the per-engine switch of the shared pair adapter): the wire
+// format of the TP2 prefill joins (the attention and the MoE partial of every layer), f32 | bf16 | i8b64 | i4b64,
+// default f32. It selects the format the packed prefill route already runs, so a value has the policy, the cache
+// identity and the rank fingerprint of the same value of STRIX_TP2_EXCHANGE_FMT (same kernels, same bits). bf16 needs
+// --profile fast or turbo, the block formats turbo; a baseline refuses both.
+inline constexpr strix::xport::PairWireBinding kPrefillWire{
+    .engine = "minimax", .env = "STRIX_MINIMAX_XPORT_FMT", .formats = strix::xport::kPairJoinFormats};
+// The one request for the prefill wire format: the engine switch when it is set, else STRIX_TP2_EXCHANGE_FMT (nullptr:
+// neither is set). Throws std::invalid_argument for a value the binding does not run, a tier or a baseline that does
+// not admit it, and when the two switches name different formats.
+const char* prefill_wire_request(const Lookup& env);
 // Static execution guards, also used by the engine receipt after runtime control changes.
 const char* msa_flash_decline_reason(bool rework, bool fused, unsigned layers);
 PrefillPolicy prefill_policy(const Lookup& env);

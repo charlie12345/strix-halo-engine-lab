@@ -7,13 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-<<<<<<< HEAD
-Switches: 2025. Undocumented: 948. Unreferenced candidates: 202.
-||||||| parent of 9862d38935 (cache & temperature reliability (C1/C3/C5/S1/S2/M1): lockstep prefix commit, safe OOM refusal, random omitted HTTP seed, session-store hygiene)
-Switches: 1978. Undocumented: 953. Unreferenced candidates: 203.
-=======
-Switches: 1979. Undocumented: 953. Unreferenced candidates: 203.
->>>>>>> 9862d38935 (cache & temperature reliability (C1/C3/C5/S1/S2/M1): lockstep prefix commit, safe OOM refusal, random omitted HTTP seed, session-store hygiene)
+Switches: 2026. Undocumented: 948. Unreferenced candidates: 202.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).

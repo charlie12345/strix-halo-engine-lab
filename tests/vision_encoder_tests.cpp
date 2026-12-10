@@ -325,7 +325,7 @@ void test_embed_norm() {
 }
 
 // qk_norm: one block without rotary positions against a direct FP64 computation (each head's q and k normed over
-// head_dim before the scores), for both norm kinds. The device plans refuse the option.
+// head_dim before the scores), for both norm kinds. The HIP plan takes the option (test_validate).
 void test_qk_norm() {
     for (const auto norm : {EncoderConfig::Norm::layernorm, EncoderConfig::Norm::rmsnorm}) {
         EncoderConfig c = base_config();
@@ -400,9 +400,100 @@ void test_qk_norm() {
     c.heads = 2;  // head dimension 64: a shape the device plan takes
     std::string why;
     CHECK(hip_supported(c, &why));
+    // Per-head q/k norm is a step of the HIP runner: the plan takes it and counts its four head_dim vectors per block.
+    const EncoderPlan without = plan(c, 16, 1);
     c.qk_norm = true;
-    CHECK(!hip_supported(c, &why) && why.find("q/k norm") != std::string::npos);
-    CHECK(throws([&] { (void)plan(c, 16, 1); }));
+    CHECK(hip_supported(c, &why));
+    const EncoderPlan with = plan(c, 16, 1);
+    CHECK(with.weight_bytes == without.weight_bytes + std::size_t{c.layers} * 4U * layout::aligned(std::size_t{c.head_dim()} * 4U));
+    CHECK(with.workspace_bytes() == without.workspace_bytes());
+    // Keys in storage order are stored once: the K / V^T buffers of the plan shrink, nothing else moves.
+    EncoderOptions rotated, storage;
+    rotated.forms = storage.forms = EncoderForms{};
+    storage.forms.key_range = true;
+    const EncoderPlan pr = plan(c, 1521, 1, rotated), ps = plan(c, 1521, 1, storage);
+    CHECK(ps.workspace_bytes() < pr.workspace_bytes() && ps.weight_bytes == pr.weight_bytes);
+    CHECK(layout::key_slots(1521U, false) == layout::key_slots(1521U) && layout::key_slots(1521U, true) == 1536U &&
+          layout::key_slots(16U, true) == 16U && layout::key_slots(1U, true) == 16U);
+}
+
+// Encoder::effective_arithmetic: every option that changes the rows changes the string, so two runners with other
+// bits never share an EmbedCache entry; the strings of the incumbent option sets are the recorded ones.
+struct NamedBackend final : EncoderBackend {
+    ReferenceEncoder* ref = nullptr;
+    const char* name = "";
+    float bias = 0.0F;  // stands for the other arithmetic: the rows differ
+    int encodes = 0;
+    EncoderOutput encode(const PatchGrid& g, const PositionInputs& p) override {
+        ++encodes;
+        EncoderOutput o = ref->encode(g, p);
+        for (float& v : o.hidden) v += bias;
+        return o;
+    }
+    void linear(const Tensor& w, const Tensor& b, const float* x, std::size_t rows, float* y) override { ref->linear(w, b, x, rows, y); }
+    const char* arithmetic() const override { return name; }
+};
+void test_arithmetic_identity() {
+    const bool device = Encoder::project_device();
+    EncoderOptions o;
+    o.forms = EncoderForms{};  // the incumbent forms, whatever the environment of this process says
+    o.attention_terms = 1U;
+    CHECK(std::strcmp(Encoder::effective_arithmetic(o), device ? "vision-f16-v1-project-device-f64-v1" : "vision-f16-v1") == 0);
+    o.attention_terms = 2U;
+    CHECK(std::strcmp(Encoder::effective_arithmetic(o), device ? "vision-f16-attn2-v1-project-device-f64-v1" : "vision-f16-attn2-v1") == 0);
+    // Forms that keep the bits keep the identity.
+    EncoderOptions same = o;
+    same.forms.hilo = same.forms.mlp_pair = same.forms.norm_wave = same.forms.column_fast = true;
+    same.mlp_workspace_bytes = 1U << 20U;
+    CHECK(Encoder::effective_arithmetic(same) == Encoder::effective_arithmetic(o));
+    // Every combination of the options that change bits has its own string (the pointer is interned).
+    std::vector<std::string> seen;
+    for (const unsigned terms : {1U, 2U})
+        for (const bool split : {false, true})
+            for (const bool keys : {false, true})
+                for (const bool packed : {false, true}) {
+                    EncoderOptions v;
+                    v.forms = EncoderForms{};
+                    v.attention_terms = terms;
+                    v.split_activations = split;
+                    v.forms.key_range = keys;
+                    v.forms.packed_project = packed;
+                    const char* const name = Encoder::effective_arithmetic(v);
+                    CHECK(name == Encoder::effective_arithmetic(v));
+                    const std::string s = name;
+                    CHECK((s.find("-split-v1") != std::string::npos) == split);
+                    CHECK((s.find("-keys-v1") != std::string::npos) == keys);
+                    CHECK((s.find("-packed-v1") != std::string::npos) == (packed && device));
+                    CHECK((s.find("attn2") != std::string::npos) == (terms == 2U));
+                    if (packed && !device) continue;  // the host projector graph: the same rows as without it
+                    CHECK(std::find(seen.begin(), seen.end(), s) == seen.end());
+                    seen.push_back(s);
+                }
+    CHECK(seen.size() == (device ? 16U : 8U));
+
+    // The regression: a runner with split activations and one without produce other rows and used to report the same
+    // arithmetic, so the second one was served the first one's cached rows.
+    EncoderConfig cfg = base_config();
+    Tower t = make_tower(cfg, 73, 12);
+    ToyAdapter adapter(t);
+    ReferenceEncoder ref(cfg, t.w);
+    EncoderOptions plain = o, split = o;
+    split.split_activations = true;
+    NamedBackend a, b;
+    a.ref = b.ref = &ref;
+    a.name = Encoder::effective_arithmetic(plain);
+    b.name = Encoder::effective_arithmetic(split);
+    b.bias = 0.25F;
+    CHECK(std::strcmp(a.name, b.name) != 0);
+    EmbedCache cache;
+    const PatchGrid g = make_grid(cfg, 2, 3, 74);
+    Digest d{};
+    d[3] = 4;
+    const CachedEncode first = encode_cached(adapter, a, t.w, &cache, d, g);
+    const CachedEncode other = encode_cached(adapter, b, t.w, &cache, d, g);
+    CHECK(!first.hit && !other.hit && b.encodes == 1 && other.rows != first.rows && other.rows->bf16 != first.rows->bf16);
+    const CachedEncode again_a = encode_cached(adapter, a, t.w, &cache, d, g), again_b = encode_cached(adapter, b, t.w, &cache, d, g);
+    CHECK(again_a.hit && again_a.rows == first.rows && again_b.hit && again_b.rows == other.rows && a.encodes == 1 && b.encodes == 1);
 }
 
 void test_single_row() {
@@ -638,6 +729,7 @@ void test_plan() {
         EncoderOptions one, two;
         one.attention_terms = 1U;
         two.attention_terms = 2U;
+        one.forms = two.forms = EncoderForms{};  // the rotated key window, whatever this process's environment says
         const std::size_t kv = strix::vision::layout::aligned(std::size_t{3072} * 16U * 64U * 2U);  // plan's slot bound: (2 x 1521 + 15 + 15) & ~15
         CHECK(plan(c, 1521, 1, two).fixed_bytes == plan(c, 1521, 1, one).fixed_bytes + 2U * kv);
     }
@@ -1195,6 +1287,7 @@ int main(int argc, char** argv) {
         test_attention_terms();
         test_cache();
         test_encode_cached();
+        test_arithmetic_identity();
         test_merge_project();
         test_merge_project_overflow();
         test_resident_owner();

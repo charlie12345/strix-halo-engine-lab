@@ -6,10 +6,12 @@
 #include "encoder_layout.hpp"
 #include "strix/env_flags.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace strix::vision {
@@ -19,10 +21,32 @@ bool Encoder::project_device() {
     return on;
 }
 
+bool Encoder::project_packed_device() { return EncoderForms::from_env().packed_project; }
+
+const char* Encoder::effective_arithmetic(const EncoderOptions& o) {
+    // One interned string per option set (32 of them), built once: the pointers stay valid for the process.
+    static const std::array<std::string, 32> names = [] {
+        std::array<std::string, 32> table;
+        for (unsigned i = 0; i < table.size(); ++i) {
+            std::string& s = table[i];
+            s = (i & 1U) ? kArithmeticAttn2 : kArithmetic;
+            if (i & 2U) s += "-split-v1";
+            if (i & 4U) s += "-keys-v1";
+            if (i & 8U) s += "-project-device-f64-v1";
+            if (i & 16U) s += "-packed-v1";
+        }
+        return table;
+    }();
+    const bool device = project_device();
+    const unsigned index = (o.attention_terms == 2U ? 1U : 0U) | (o.split_activations ? 2U : 0U) | (o.forms.key_range ? 4U : 0U) |
+                           (device ? 8U : 0U) | (device && o.forms.packed_project ? 16U : 0U);
+    return names[index].c_str();
+}
+
 const char* Encoder::effective_arithmetic(unsigned attention_terms) {
-    const bool two = attention_terms == 2U;
-    if (project_device()) return two ? "vision-f16-attn2-v1-project-device-f64-v1" : "vision-f16-v1-project-device-f64-v1";
-    return two ? kArithmeticAttn2 : kArithmetic;
+    EncoderOptions o;
+    o.attention_terms = attention_terms;
+    return effective_arithmetic(o);
 }
 
 layout::ProjectorGeometry layout::merge_geometry(unsigned grid_h, unsigned grid_w, unsigned ratio) {

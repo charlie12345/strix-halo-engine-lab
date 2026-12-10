@@ -259,6 +259,8 @@ vision::ResizeRule VisionAdapter::resize() const {
     return r;
 }
 
+bool VisionAdapter::device_resident_hidden() const { return vision::Encoder::project_packed_device(); }
+
 unsigned VisionAdapter::max_encoder_rows() const {
     const std::uint64_t rows = std::uint64_t{recipe_.max_tokens} * config_.merge * config_.merge;
     return rows > 0x7FFFFFFFULL ? 0U : static_cast<unsigned>(rows);

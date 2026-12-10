@@ -4,6 +4,9 @@
 // output bytes. `--bench OFF_REFERENCE` checks tail linears against a separate OFF capture and adds a forward of a
 // 32 x 1024 tower (SwiGLU 2816, 1,521 patches) with its time.
 // Capture with both STRIX_F16_DENSE_TAIL=0 and STRIX_VISION_GEMM_EPILOGUE=0 using --bench-save-reference FILE.
+// `--forms-gate`: every EncoderForms switch against the incumbent form on the same towers (the bit-keeping forms
+// byte for byte, the other two under the reference gate) and per-head q/k norm against the host reference. A switch
+// has no device receipt until this mode has passed on a node.
 #include "strix/vision/embed_cache.hpp"
 
 #include "vision_encoder_toy.hpp"
@@ -204,6 +207,188 @@ void bench(std::istream* reference, std::ostream* save) {
     }
 }
 
+// ---- EncoderForms gate ----------------------------------------------------------------------------------------------
+
+struct FormRun {
+    EncoderOutput out;
+    std::vector<float> linear;  // a projector-style linear through the runner (rows 129, in 1024, n 272)
+    std::string arithmetic;
+};
+FormRun run_forms(const Case& k, Tower& t, const PatchGrid& g, const PositionInputs& p, const EncoderForms& forms, unsigned terms) {
+    EncoderOptions opt;
+    opt.split_activations = k.split;
+    opt.attention_terms = terms;
+    opt.mlp_workspace_bytes = std::size_t{1} << 20U;
+    opt.forms = forms;
+    Encoder enc(k.cfg, opt);
+    enc.load(t.w);
+    FormRun r;
+    r.out = enc.encode(g, p);
+    dense_fixture::require(enc.encode(g, p).hidden == r.out.hidden, "a form is not repeatable");
+    r.arithmetic = enc.arithmetic();
+    vision_toy::Rng rng{4411U};
+    const unsigned in = 1024, n = 272, rows = 129;
+    std::vector<float> w(std::size_t{n} * in), b(n), x(std::size_t{rows} * in);
+    for (auto& v : w) v = rng.next() * 0.05F;
+    for (auto& v : b) v = rng.next();
+    for (auto& v : x) v = rng.next() * 3.0F;
+    r.linear.assign(std::size_t{rows} * n, -7.0F);
+    enc.linear(Tensor{w.data(), Tensor::Type::f32, n, in}, Tensor{b.data(), Tensor::Type::f32, n, 1}, x.data(), rows, r.linear.data());
+    return r;
+}
+bool same_bits(const FormRun& a, const FormRun& b) {
+    const auto eq = [](const std::vector<float>& x, const std::vector<float>& y) {
+        return x.size() == y.size() && (x.empty() || std::memcmp(x.data(), y.data(), x.size() * 4U) == 0);
+    };
+    if (!eq(a.out.hidden, b.out.hidden) || !eq(a.linear, b.linear) || a.out.taps.size() != b.out.taps.size()) return false;
+    for (std::size_t i = 0; i < a.out.taps.size(); ++i)
+        if (!eq(a.out.taps[i], b.out.taps[i])) return false;
+    return true;
+}
+bool forms_gate(const std::vector<Case>& cases) {
+    bool ok = true;
+    std::uint64_t seed = 301;
+    for (const auto& k : cases) {
+        seed += 11U;
+        Tower t = make_tower(k.cfg, seed, 48);
+        const PatchGrid g = make_grid(k.cfg, k.gh, k.gw, seed + 1U, k.tiles);
+        const PositionInputs p = default_positions(k.cfg, t.w, g);
+        const EncoderOutput want = reference_encode(k.cfg, t.w, g, p);
+        for (const unsigned terms : {1U, 2U}) {
+            const FormRun base = run_forms(k, t, g, p, EncoderForms{}, terms);
+            // Forms that keep every bit: one at a time, then together.
+            struct Named {
+                const char* name;
+                EncoderForms f;
+            };
+            std::vector<Named> same(5);
+            same[0].name = "hilo";
+            same[0].f.hilo = true;
+            same[1].name = "mlp_pair";
+            same[1].f.mlp_pair = true;
+            same[2].name = "norm_wave";
+            same[2].f.norm_wave = true;
+            same[3].name = "column_fast";
+            same[3].f.column_fast = true;
+            same[4].name = "all-four";
+            same[4].f.hilo = same[4].f.mlp_pair = same[4].f.norm_wave = same[4].f.column_fast = true;
+            for (const auto& s : same) {
+                const FormRun r = run_forms(k, t, g, p, s.f, terms);
+                const bool pass = same_bits(r, base) && r.arithmetic == base.arithmetic;
+                std::printf("FORM %-22s terms %u %-12s bits %s fnv %016llx\n", k.name, terms, s.name, pass ? "EQUAL" : "DIFFER", hash_of(r.out));
+                ok = ok && pass;
+            }
+            // Keys in storage order: other bits under the reference gate, its own identity, the linears untouched.
+            EncoderForms keys;
+            keys.key_range = true;
+            const FormRun kr = run_forms(k, t, g, p, keys, terms);
+            Score worst = score(kr.out.hidden, want.hidden, g.rows, k.cfg.width);
+            bool pass = worst.pass() && kr.arithmetic != base.arithmetic && kr.linear == base.linear && kr.out.taps.size() == want.taps.size();
+            for (std::size_t i = 0; pass && i < want.taps.size(); ++i) pass = score(kr.out.taps[i], want.taps[i], g.rows, k.cfg.width).pass();
+            const Score to_base = score(kr.out.hidden, base.out.hidden, g.rows, k.cfg.width);
+            std::printf("FORM %-22s terms %u %-12s cos min %.6f relL2 %.5f (to the rotated form: cos min %.6f relL2 %.6f) %s  %s\n", k.name, terms,
+                        "key_range", worst.cos_min, worst.rel_l2, to_base.cos_min, to_base.rel_l2, kr.arithmetic.c_str(), pass ? "PASS" : "FAIL");
+            ok = ok && pass;
+        }
+    }
+    return ok;
+}
+// Per-head q/k norm on the runner against the host reference, both norm kinds, rotary and learned positions, every
+// head width, a tiled grid; and with every bit-keeping form on (the same bytes).
+bool qk_norm_gate() {
+    using C = EncoderConfig;
+    std::vector<Case> cases;
+    cases.push_back({"qk-d64-rms-rope", tower(128, 2, 352, C::Norm::rmsnorm, C::Mlp::swiglu, C::Pos::rope2d, 14), 13, 13, 1, false});
+    cases.push_back({"qk-d72-ln-tanh-both", tower(144, 2, 538, C::Norm::layernorm, C::Mlp::gelu_tanh, C::Pos::rope2d_plus_learned, 16), 10, 14, 1, false});
+    cases.push_back({"qk-d80-ln-gelu-tiles", tower(400, 5, 640, C::Norm::layernorm, C::Mlp::gelu, C::Pos::learned_interp, 14), 9, 8, 3, false});
+    cases.push_back({"qk-d64-rms-heads9", tower(576, 9, 1152, C::Norm::rmsnorm, C::Mlp::swiglu, C::Pos::rope2d, 14), 7, 9, 1, true});
+    bool ok = true;
+    std::uint64_t seed = 701;
+    for (auto& k : cases) {
+        k.cfg.qk_norm = true;
+        seed += 5U;
+        for (const unsigned terms : {1U, 2U}) ok = run(k, seed, terms) && ok;
+        Tower t = make_tower(k.cfg, seed, 48);
+        const PatchGrid g = make_grid(k.cfg, k.gh, k.gw, seed + 1U, k.tiles);
+        const PositionInputs p = default_positions(k.cfg, t.w, g);
+        EncoderForms all;
+        all.hilo = all.mlp_pair = all.norm_wave = all.column_fast = true;
+        const bool pass = same_bits(run_forms(k, t, g, p, all, 2U), run_forms(k, t, g, p, EncoderForms{}, 2U));
+        std::printf("FORM %-22s q/k norm with the bit-keeping forms: bits %s\n", k.name, pass ? "EQUAL" : "DIFFER");
+        ok = ok && pass;
+    }
+    return ok;
+}
+// Packed-cell merge projector on the device (EncoderForms::packed_project): host rows and resident rows give the same
+// bytes, and those are the host graph's rows under the reference gate (the activation is the device's FP64 evaluation;
+// equal BF16 bytes are reported, not required). Without the form a resident output is refused by name.
+bool packed_gate() {
+    using C = EncoderConfig;
+    if (!Encoder::project_device()) {
+        std::puts("FORM packed_project: skipped (STRIX_VISION_PROJECT_DEVICE=0, the host graph)");
+        return true;
+    }
+    auto cfg = tower(128, 2, 352, C::Norm::rmsnorm, C::Mlp::swiglu, C::Pos::rope2d, 1);
+    Tower t = make_tower(cfg, 803);
+    constexpr unsigned ratio = 2, mid = 150, out = 48;
+    std::vector<float> w1(std::size_t{mid} * cfg.width * ratio * ratio), w2(std::size_t{out} * mid), b1(mid), b2(out);
+    vision_toy::Rng rng{804};
+    for (float& v : w1) v = rng.next() * 0.03125F;
+    for (float& v : w2) v = rng.next() * 0.25F;
+    for (float& v : b1) v = rng.next();
+    for (float& v : b2) v = rng.next();
+    MergeProjector m;
+    m.ratio = ratio;
+    m.layout = MergeProjector::Layout::packed_cells;
+    m.w1 = Tensor{w1.data(), Tensor::Type::f32, mid, std::size_t{cfg.width} * ratio * ratio};
+    m.b1 = Tensor{b1.data(), Tensor::Type::f32, mid, 1};
+    m.w2 = Tensor{w2.data(), Tensor::Type::f32, out, mid};
+    m.b2 = Tensor{b2.data(), Tensor::Type::f32, out, 1};
+    bool ok = true;
+    for (const bool split : {false, true})
+        for (const unsigned offset : {0U, 1U}) {
+            EncoderOptions on, off;
+            on.split_activations = off.split_activations = split;
+            on.forms = off.forms = EncoderForms{};
+            on.forms.packed_project = true;
+            Encoder dev(cfg, on), host(cfg, off);
+            dev.load(t.w);
+            host.load(t.w);
+            constexpr unsigned gh = 6, gw = 10;
+            auto grid = make_grid(cfg, gh, gw, 805);
+            if (offset) {  // one leading non-image row: the projector skips it
+                grid = make_grid(cfg, 1U, gh * gw + 1U, 806);
+            }
+            const auto pos = default_positions(cfg, t.w, grid);
+            const auto rows_host = host.encode(grid, pos);
+            const auto resident = dev.encode_for_projection(grid, pos);
+            m.row_offset = offset;
+            for (const Activation act : {Activation::gelu, Activation::gelu_tanh, Activation::silu}) {
+                m.act = act;
+                const unsigned tokens = m.tokens(gh, gw);
+                std::vector<float> want(std::size_t{tokens} * out), from_host(want.size()), from_device(want.size());
+                host.merge_project(rows_host, gh, gw, m, want.data());  // the host graph through the runner's linears
+                dev.merge_project(rows_host, gh, gw, m, from_host.data());
+                dev.merge_project(resident, gh, gw, m, from_device.data());
+                const Score s = score(from_host, want, tokens, out);
+                const bool equal_inputs = std::memcmp(from_host.data(), from_device.data(), want.size() * 4U) == 0;
+                const bool bf16_equal = to_bf16_rows(from_host.data(), from_host.size()) == to_bf16_rows(want.data(), want.size());
+                bool refused = false;
+                try {
+                    host.merge_project(resident, gh, gw, m, from_device.data());
+                } catch (const std::exception&) {
+                    refused = true;  // another runner's resident rows, and the form is off there
+                }
+                const bool pass = s.pass() && equal_inputs && refused && std::strcmp(dev.arithmetic(), host.arithmetic()) != 0;
+                std::printf("FORM packed_project split %d offset %u act %d cos min %.6f relL2 %.6f resident==host-rows %d bf16==host-graph %d %s\n",
+                            split ? 1 : 0, offset, static_cast<int>(act), s.cos_min, s.rel_l2, equal_inputs ? 1 : 0, bf16_equal ? 1 : 0,
+                            pass ? "PASS" : "FAIL");
+                ok = ok && pass;
+            }
+        }
+    return ok;
+}
+
 // Explicit qualification gate, separate from the reference-quality test. Run --projector-gate in fresh processes
 // with STRIX_VISION_PROJECT_DEVICE=0 and =1; an equality pass alone does not qualify the candidate as a default.
 // The oracle is the host activation graph using the same device linears; compare final stored BF16 bytes.
@@ -267,8 +452,9 @@ int main(int argc, char** argv) {
     }
     const bool with_bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
     const bool save_bench = argc > 1 && std::strcmp(argv[1], "--bench-save-reference") == 0;
-    if (argc != 1 && (!(with_bench || save_bench) || argc != 3)) {
-        std::fprintf(stderr, "usage: %s [--bench OFF_REFERENCE | --bench-save-reference OFF_REFERENCE]\n", argv[0]);
+    const bool forms = argc == 2 && std::strcmp(argv[1], "--forms-gate") == 0;
+    if (argc != 1 && !forms && (!(with_bench || save_bench) || argc != 3)) {
+        std::fprintf(stderr, "usage: %s [--forms-gate | --projector-gate | --bench OFF_REFERENCE | --bench-save-reference OFF_REFERENCE]\n", argv[0]);
         return 1;
     }
     std::vector<Case> cases;
@@ -290,6 +476,28 @@ int main(int argc, char** argv) {
     clamp.cfg.swiglu_gate_first = false;
     clamp.cfg.rope_pairing = C::RopePairing::adjacent;
     cases.push_back(clamp);
+    if (forms) {
+        try {
+            // The split operand on every shape of the store (remainder tiles, tiled attention, clamp, gate order).
+            std::vector<Case> all = cases;
+            for (const std::size_t i : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{7}}) {
+                Case s = cases[i];
+                s.split = true;
+                all.push_back(s);
+            }
+            Case wide{"d64-rms-swiglu-2304", tower(1152, 18, 2304, C::Norm::rmsnorm, C::Mlp::swiglu, C::Pos::rope2d, 14), 9, 9, 1, false};
+            all.push_back(wide);  // 144 output tiles of the pair store: 18 full work-groups, no remainder
+            wide.name = "d64-rms-swiglu-2304-s";
+            wide.split = true;
+            all.push_back(wide);
+            const bool a = forms_gate(all), b = qk_norm_gate(), c = packed_gate();
+            std::puts(a && b && c ? "vision-forms-gate: PASS" : "vision-forms-gate: FAIL");
+            return a && b && c ? 0 : 1;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "vision-forms-gate: FAIL %s\n", e.what());
+            return 1;
+        }
+    }
     bool ok = true;
     try {
         std::ifstream reference;

@@ -27,6 +27,9 @@ constexpr std::size_t aligned(std::size_t bytes) { return (bytes + kAlign - 1U) 
 constexpr unsigned head_pad(unsigned d) { return d == 64U ? 64U : d == 72U || d == 80U ? 80U : 0U; }
 // Logical key positions backed for one tile of n rows (mask::bidir_capacity).
 constexpr unsigned key_slots(unsigned n) { return (2U * n + 15U) & ~15U; }
+// Key slots of one tile: the rotated window backs 2 n logical positions, keys in storage order (EncoderForms::key_range)
+// the n keys once; both end on a whole 16-key tile.
+constexpr unsigned key_slots(unsigned n, bool storage_order) { return storage_order ? (n + 15U) & ~15U : key_slots(n); }
 constexpr std::size_t panel_bytes(std::size_t out, std::size_t in) {
     return aligned(std::size_t{round_up(static_cast<unsigned>(out), kGemmOut)} * round_up(static_cast<unsigned>(in), kGemmIn) * 2U) +
            aligned(std::size_t{round_up(static_cast<unsigned>(out), kGemmOut)} * 4U);
@@ -111,6 +114,7 @@ inline std::size_t weight_bytes(const EncoderConfig& c) {
     std::size_t b = panel_bytes(c.width, c.patch_dim());
     b += std::size_t{c.layers} * (panel_bytes(3U * c.width, c.width) + panel_bytes(c.width, c.width) + panel_bytes(c.mlp_out(), c.width) +
                                   panel_bytes(c.width, c.mlp_width) + 4U * aligned(std::size_t{c.width} * 4U));
+    if (c.qk_norm) b += std::size_t{c.layers} * 4U * aligned(std::size_t{c.head_dim()} * 4U);  // q / k norm weight and bias
     if (c.embed_norm) b += 2U * aligned(std::size_t{c.width} * 4U);
     if (c.final_norm) b += 2U * aligned(std::size_t{c.width} * 4U);
     return b;

@@ -85,7 +85,7 @@ HybridDevice HybridDevice::load(const hy::Overlay& overlay, unsigned max_rows, s
         if (out.matrices_.empty()) return HybridDevice{};  // the role records of Overlay::open already say why
         out.max_rows_ = max_rows;
         out.wide_ = overlay.request().wide;
-        const unsigned integer_rows = std::min(max_rows, kMaxRowsInteger);
+        const unsigned integer_rows = std::min(max_rows, hy::kIntegerRows);
         const std::size_t code_bytes = a8_code_words(integer_rows, out.width_) * sizeof(std::uint32_t);
         const std::size_t scale_bytes = a8_scales(integer_rows, out.width_) * sizeof(float);
         hip_check(hipMalloc(reinterpret_cast<void**>(&out.codes_), code_bytes), "input code allocation");
@@ -156,7 +156,7 @@ bool HybridDevice::launch(const MatrixView& view, hy::Role role, hy::Pass pass, 
         hip_check(tile_f16(view, fp16_, rows, out, stream), "FP16 evaluation");
         return true;
     }
-    const unsigned tile = std::min(max_rows_, kMaxRowsInteger);
+    const unsigned tile = std::min(max_rows_, hy::kIntegerRows);
     for (unsigned first = 0; first < rows; first += tile) {
         const unsigned count = std::min(tile, rows - first);
         hip_check(pack_a8(input + std::size_t{first} * view.columns, count, view.columns, codes_, scales_, stream),

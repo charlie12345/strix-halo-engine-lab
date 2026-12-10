@@ -99,7 +99,7 @@ enum class Pass : std::uint8_t { decode, verify, draft, prefill };
 enum class Evaluation : std::uint8_t { incumbent, integer, f16 };
 enum class WideRoute : std::uint8_t { off, f16 };
 
-inline constexpr unsigned kIntegerRows = 64U;   // rows of one integer launch (hip_rot_lut::kMaxRowsInteger)
+inline constexpr unsigned kIntegerRows = 64U;   // rows of one integer launch of the overlay (at most hip_rot_lut::kMaxRowsInteger)
 inline constexpr unsigned kWideFromRows = 17U;  // first row count the FP16 evaluation takes when the wide route is on
 
 // What a pass of `rows` input rows runs on a bound matrix of `role`.

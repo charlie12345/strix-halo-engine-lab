@@ -16,7 +16,7 @@
 //
 // A view may be cut with MatrixView::window (a rank's vocabulary slice of the head). The input packs are one scratch
 // per object: one launch at a time, on any stream, like the owner's own activation buffers. A pass wider than
-// kMaxRowsInteger is cut into integer launches of that many rows (the same bits as one row at a time).
+// weight::hybrid_rot_lut::kIntegerRows is cut into integer launches of that many rows (the same bits as one row at a time).
 // Off costs one pointer test at the site and nothing at load.
 // Home: shared (HIP backend launch).
 #include "strix/hip_rot_lut_launcher.hpp"
@@ -31,7 +31,8 @@
 
 namespace strix::hip_rot_lut {
 
-static_assert(weight::hybrid_rot_lut::kIntegerRows == kMaxRowsInteger, "the route's integer window is the launcher's");
+// The overlay keeps its own integer window (the rows its input packs are sized for); the launcher admits wider batches.
+static_assert(weight::hybrid_rot_lut::kIntegerRows <= kMaxRowsInteger, "the route's integer window fits one launcher batch");
 
 class HybridDevice {
 public:

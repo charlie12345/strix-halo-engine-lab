@@ -678,7 +678,7 @@ void Engine::Impl::bind_hybrid_rot_lut() {
     if (!request.on() || head.prepared == nullptr || lib.planning()) return;
     const std::string regime = ::strix::profile::decline_regime("load", 0U, 0U, {}, opt.rank);
     hybrid = ::strix::hip_rot_lut::HybridDevice::open(glm::hybrid_rot_lut::kFamily, request, regime,
-                                                      ::strix::hip_rot_lut::kMaxRowsInteger, std::cerr);
+                                                      hy::kIntegerRows, std::cerr);
     hybrid_head = hybrid.head_window(kVocab, kHidden, vocab0, vocab_n, std::cerr);
     if (!hybrid_head) return;
     std::printf("rank %u: hybrid rot-lut head on (%s, vocabulary [%u, +%u), serves %s, +%.3f GiB resident next to the trellis "

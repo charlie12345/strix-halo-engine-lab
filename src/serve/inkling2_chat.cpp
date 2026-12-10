@@ -185,6 +185,31 @@ std::string render_inkling2_chat(const Json& messages, const Json& tools, const 
     return out;
 }
 
+std::string render_inkling2_http_chat(const Json& messages, const Json& tools, const Json& reasoning_effort) {
+    if (!messages.is_array()) return render_inkling2_chat(messages, tools, reasoning_effort);
+    auto normalized = Json::array();
+    for (const auto& message : messages.as_array()) {
+        const auto* content = message.find("content");
+        if (!content || !content->is_array()) { normalized.push(message); continue; }
+        auto parts = Json::array();
+        for (const auto& part : content->as_array()) {
+            const auto* type = part.find("type");
+            if (type && type->is_string() &&
+                (type->as_string() == "image" || type->as_string() == "input_image" || type->as_string() == "image_url"))
+                raise("Inkling image input requires loaded vision weights and projector");
+            const auto* text = part.find("text");
+            if (type && type->is_string() && type->as_string() == "text" && text && text->is_string() &&
+                text->as_string() == kInkling2ImagePlaceholder)
+                parts.push(Json(Json::Object{{"type", Json("image")}}));
+            else parts.push(part);
+        }
+        Json copy(Json::Object(message.as_object()));
+        copy.set("content", std::move(parts));
+        normalized.push(std::move(copy));
+    }
+    return render_inkling2_chat(normalized, tools, reasoning_effort, true);
+}
+
 namespace {
 std::string render_request(std::string_view json, bool images) {
     const auto request = parse_request_json(json);

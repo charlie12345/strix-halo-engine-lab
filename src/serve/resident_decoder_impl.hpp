@@ -187,18 +187,42 @@ template <class Binding>
 unsigned ResidentDecoder<Binding>::prefill_spliced(std::span<const unsigned> prompt, const session::EmbedSplice& splice,
                                std::span<float> logits) {
     if (splice.empty()) return prefill(prompt, logits);
-    backend_.programs().abandon_step_capture();
-    auto& state = slots_.front()->state();
-    validate_inputs(state, prompt, logits);
-    splice.validate(prompt.size(), Model::hidden_width);
+    return append_provided_rows(slots_.front()->state(), prompt, splice, true,
+                                served_cli_route_ ? call_tail_rows(prompt.size()) : tail_rows_, logits);
+}
+
+template <class Binding>
+unsigned ResidentDecoder<Binding>::append_provided_rows(AppendState& state, std::span<const unsigned> ids,
+                                                       const session::EmbedSplice& splice, bool project, unsigned tail,
+                                                       std::span<float> logits) {
+    validate_inputs(state, ids, logits);
+    splice.validate(ids.size(), Model::hidden_width);
     if (splice.format != session::EmbedRowFormat::bf16)
         throw std::invalid_argument("resident decoder: provided rows must be BF16");
-    return state.append_sequence(prompt, [&](std::span<const unsigned> chunk, bool last) {
-        // The chunk's first prompt row from the chunk itself, not from what the session committed so far.
-        const auto first = static_cast<std::uint64_t>(chunk.data() - prompt.data());
-        const auto part = splice.slice(first, first + chunk.size());
-        return append(state, chunk, last, last ? logits : std::span<float>{}, ResidentAppendKind::prefill, {}, &part);
-    }, prefill_rows_, served_cli_route_ ? call_tail_rows(prompt.size()) : tail_rows_);
+    backend_.programs().abandon_step_capture();
+    return state.append_sequence(ids, [&](std::span<const unsigned> chunk, bool last) {
+        const auto begin = static_cast<std::uint64_t>(chunk.data() - ids.data());
+        const auto part = splice.slice(begin, begin + chunk.size());
+        return append(state, chunk, last && project, last && project ? logits : std::span<float>{},
+                      ResidentAppendKind::prefill, {}, &part);
+    }, prefill_rows_, tail);
+}
+
+template <class Binding>
+unsigned ResidentDecoder<Binding>::prefill_slot_spliced(unsigned slot, std::span<const unsigned> ids,
+                                                       bool first, bool final, const session::EmbedSplice& splice) {
+    if (splice.empty()) {
+        if (prefill_emits_first()) return prefill_slot_piece(slot, ids, first, final);
+        prefill_slot(slot, ids, first);
+        return 0U;
+    }
+    if (first) reset_slot(slot);
+    const bool project = prefill_emits_first() && (final || !served_cli_route_);
+    const auto tail = prefill_emits_first() ? (served_cli_route_ ? call_tail_rows(ids.size()) : tail_rows_) : 0U;
+    last_logit_rows_ = 0U;
+    const auto token = append_provided_rows(slots_.at(slot)->state(), ids, splice, project, tail);
+    last_logit_rows_ = project ? 1U : 0U;
+    return token;
 }
 
 template <class Binding>

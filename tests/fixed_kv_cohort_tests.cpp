@@ -65,6 +65,77 @@ struct GreedyDecoder {
     }
 };
 
+// The shared HTTP bridge resolves supplied rows on each independent slot and each prompt slice.
+struct SpliceDecoder : GreedyDecoder {
+    static constexpr unsigned embed_width() { return 3U; }
+    struct Piece { unsigned lane; bool first, final; std::vector<std::uint32_t> ids; std::vector<std::uint16_t> rows; };
+    std::vector<Piece> pieces;
+    bool fail_splice = false;
+    unsigned prefill_slot_spliced(unsigned lane, std::span<const unsigned> ids, bool first, bool final,
+                                  const strix::session::EmbedSplice& splice) {
+        if (fail_splice) throw std::runtime_error("injected splice failure");
+        Piece piece{lane, first, final, {ids.begin(), ids.end()}, {}};
+        for (const auto& segment : splice.segments)
+            piece.rows.insert(piece.rows.end(), segment.data, segment.data + segment.rows * splice.width);
+        pieces.push_back(std::move(piece));
+        return 0U;
+    }
+};
+
+void test_embedding_rows() {
+    using namespace strix;
+    session::EmbedInterner interner;
+    session::EmbedRows rows;
+    rows.digest[0] = 9U;
+    rows.rows = 2U;
+    rows.width = 3U;
+    rows.real_token_id = 7U;
+    rows.data = {1U, 2U, 3U, 4U, 5U, 6U};
+    const auto lease = interner.intern(std::move(rows));
+    const auto ids = lease.ids();
+    auto table = std::make_shared<const session::EmbedTable>(std::vector{lease});
+    auto decoder = std::make_unique<SpliceDecoder>();
+    auto* observed = decoder.get();
+    FixedKvCohort<SpliceDecoder> backend(std::move(decoder), 64U, 2U, 2U);
+    check(backend.supports_embed_rows(), "spliced decoder advertises supplied rows");
+    backend.bind_lane_embeds(1U, table);
+    const std::array first{5U, ids[0]};
+    const std::array second{ids[1], 6U};
+    backend.prefill_request(1U, first, true, {4U, 8U, false});
+    check(backend.max_window(1U) == 1U && !backend.lane_speculation_ready(1U),
+          "partial image prefill keeps its supplied-row guard");
+    observed->fail_splice = true;
+    check(throws([&] { backend.prefill_request(1U, second, false, {4U, 8U, true}); }) &&
+              backend.max_window(1U) == 1U, "failed final image prefill retains the table");
+    observed->fail_splice = false;
+    backend.prefill_request(1U, second, false, {4U, 8U, true});
+    check(observed->pieces.size() == 2U && observed->pieces[0].lane == 1U && observed->pieces[0].first &&
+              !observed->pieces[0].final && !observed->pieces[1].first && observed->pieces[1].final,
+          "supplied rows preserve slot and slice boundaries");
+    check(observed->pieces[0].ids == std::vector<unsigned>({5U, 7U}) &&
+              observed->pieces[1].ids == std::vector<unsigned>({7U, 6U}) &&
+              observed->pieces[0].rows == std::vector<std::uint16_t>({1U, 2U, 3U}) &&
+              observed->pieces[1].rows == std::vector<std::uint16_t>({4U, 5U, 6U}),
+          "virtual rows resolve to the right payload across chunk boundaries");
+    backend.prefill(1U, std::array{1U, 2U}, false);
+    check(observed->pieces.size() == 2U && observed->prefilled == std::vector<unsigned>({2U}),
+          "completed image prefill drops its table before the request is released");
+    observed->prefilled.clear();
+    backend.prefill(0U, std::array{1U, 2U}, true);
+    check(observed->prefilled == std::vector<unsigned>({1U}), "text lane retains its existing call");
+    auto wrong = std::make_shared<const session::EmbedTable>();
+    backend.bind_lane_embeds(0U, wrong);
+    check(throws([&] { backend.prefill(0U, first, true); }), "unbound virtual handle refuses before decoder work");
+    backend.release(1U);
+    backend.release(0U);
+    check(backend.co_forward_prompt_eligible({}) == false, "plain backend remains without co-forward");
+    backend.prefill(1U, std::array{1U, 2U}, true);
+    check(observed->pieces.size() == 2U, "released lane drops its table before text reuse");
+    FixedKvCohort<GreedyDecoder> plain(std::make_unique<GreedyDecoder>(), 64U, 2U, 2U);
+    check(!plain.supports_embed_rows() && throws([&] { plain.bind_lane_embeds(0U, table); }),
+          "a decoder without splicing refuses supplied rows");
+}
+
 // Sampling-capable decoder: row r of the last window holds logits {r, lane, r, lane}.
 struct LogitsDecoder : GreedyDecoder {
     bool supported = true;
@@ -2069,6 +2140,60 @@ void test_prompt_window_roles() {
     cohort.commit(plain_keep);
 }
 
+// Supplied embedding rows decline the prompt-window route for their own lane only: a text lane admitted beside an
+// image lane keeps the window the scheduler certified from max_window(lane).
+struct PromptRoleSpliceDecoder : PromptRoleDecoder {
+    static constexpr unsigned embed_width() { return 3U; }
+    unsigned prefill_slot_spliced(unsigned lane, std::span<const unsigned> ids, bool first, bool,
+                                  const strix::session::EmbedSplice&) {
+        prefill_slot(lane, ids, first);
+        return 0U;
+    }
+};
+
+void test_prompt_window_beside_embedding_lane() {
+    using namespace strix;
+    session::EmbedInterner interner;
+    session::EmbedRows rows;
+    rows.digest[0] = 11U;
+    rows.rows = 1U;
+    rows.width = 3U;
+    rows.real_token_id = 7U;
+    rows.data = {1U, 2U, 3U};
+    const auto lease = interner.intern(std::move(rows));
+    auto table = std::make_shared<const session::EmbedTable>(std::vector{lease});
+    auto decoder = std::make_unique<PromptRoleSpliceDecoder>();
+    auto* raw = decoder.get();
+    FixedKvCohort<PromptRoleSpliceDecoder> cohort(std::move(decoder), 64U, 12U, 4U);
+    check(cohort.supports_embed_rows() && cohort.supports_prompt_windows(),
+          "embedding lane: the decoder serves supplied rows and prompt windows");
+    cohort.bind_lane_embeds(1U, table);
+    for (std::uint32_t lane = 0; lane < 3U; ++lane) {
+        const std::uint32_t prompt[] = {31U + lane, 32U, 33U};
+        cohort.prefill_request(lane, prompt, true, {6U, 8U, lane != 1U});
+    }
+    check(cohort.supports_prompt_windows(), "embedding lane: the backend keeps its prompt-window capability");
+    check(cohort.max_window(1U) == 1U && !cohort.begin_prompt_window(1U),
+          "embedding lane: the image lane itself declines a prompt window");
+    check(cohort.max_window(3U) == 4U && cohort.begin_prompt_window(3U),
+          "embedding lane: a text lane beside it keeps its certified prompt window");
+    // The round of test_prompt_window_roles, with the image lane on one target row.
+    CohortGroup groups[] = {{0U, 3U, false}, {1U, 1U, false}, {2U, 2U, false}, {3U, 4U, false}};
+    groups[3].prompt_window = true;
+    const std::uint32_t tokens[] = {30U, 35U, 34U, 30U, 31U, 32U, 40U, 41U, 42U, 43U};
+    std::uint32_t top[10] = {};
+    cohort.verify(groups, tokens, top);
+    check(raw->passes == 1U && raw->stage_roles.size() == 1U &&
+              raw->stage_roles.front() == std::vector<std::uint32_t>{3U},
+          "embedding lane: the text lane's prompt window is staged beside the image lane");
+    const std::uint32_t keep[] = {1U, 1U, 1U, 4U};
+    cohort.commit(keep);
+    const auto image_ids = lease.ids();
+    cohort.prefill_request(1U, image_ids, false, {6U, 8U, true});
+    check(cohort.max_window(1U) == 4U && cohort.begin_prompt_window(1U),
+          "embedding lane: completed image prefill restores prompt windows before release");
+}
+
 void test_round_slot_hooks() {
     // Without the round hooks: CohortBackend defaults (no round sampling; the default sample_round = sample_final).
     {
@@ -2349,6 +2474,7 @@ int main() {
     test_sampled_logits();
     test_score_reads();
     test_unannotated_groups_read();
+    test_embedding_rows();
     test_prefill_emits_first();
     test_prefill_route_selected();
     test_prompt_group();
@@ -2360,6 +2486,7 @@ int main() {
     test_lane_binding();
     test_mixed_switches_default_off();
     test_prompt_window_roles();
+    test_prompt_window_beside_embedding_lane();
     test_mixed_pass();
     test_mixed_scores();
     test_request_score_readers();

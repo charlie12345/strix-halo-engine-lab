@@ -18,6 +18,11 @@ extern const BpeTokenizer::HfIdentity inkling2_mini_tokenizer_identity;
 
 inline constexpr std::string_view kInkling2ImagePlaceholder = "<|unused_200054|>";
 
+// HTTP media normalization replaces each loaded image part with one placeholder text part. Restore its model
+// frame before rendering. Raw image parts still refuse when no loaded adapter normalized them.
+[[nodiscard]] std::string render_inkling2_http_chat(const Json& messages, const Json& tools = {},
+                                                   const Json& reasoning_effort = {});
+
 // The reasoning effort a request renders with: its own reasoning_effort when present and not null, else the model's
 // chat default (models/inkling2-mini.toml [chat] reasoning_effort, "none" = the served effort). The one resolver of the
 // command line (render_inkling2_chat_request) and the server (inkling2_mini_serve.cpp prepare_chat).

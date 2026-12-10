@@ -1,6 +1,9 @@
 #include "inkling2_mini_serve_device.hpp"
 #include "strix/serve/hip_grouped_moe_default.hpp"
 #include "strix/device/cuda_enumerator.hpp"
+#if defined(STRIX_INKLING2_MEDIA)
+#include "inkling2_mini_media.hpp"
+#endif
 
 namespace strix::inkling2 {
 
@@ -23,7 +26,17 @@ MiniServeCohort make_mini_cuda_cohort(const MiniServeOptions& opt) {
         opt.wide_grouped_moe, opt.cuda_fixed_grouped_moe, envcfg::text(serve::kHipWideGroupedSwitch.data()),
         !opt.expert_batch_decode_flag && !opt.route_prune && opt.integer_projection.decode_moe == MiniIntegerMode::off,
         lowprec::capabilities(device), kMiniWideGroupedMoe, std::cerr);
-    return make_mini_device_cohort(opt, *bound, "CUDA", cold_layers, grouped);
+    std::shared_ptr<serve::SerialMediaInput> media;
+#if defined(STRIX_INKLING2_MEDIA)
+    if (opt.vision)
+        media = open_mini_http_media(opt.checkpoint, resolve_mini_profile(opt.weight_options, true), std::cerr);
+#endif
+    MiniServeCohort cohort;
+    const auto load = [&] { cohort = make_mini_device_cohort(opt, *bound, "CUDA", cold_layers, grouped); };
+    if (media) media->load_checkpoint(opt.checkpoint, load);
+    else load();
+    cohort.media = std::move(media);
+    return cohort;
 }
 
 } // namespace strix::inkling2

@@ -393,6 +393,10 @@ public:
     // channel profile only in the embed_norm gain. Text rows keep their arithmetic; an empty splice is prefill().
     [[nodiscard]] unsigned prefill_spliced(std::span<const unsigned> prompt, const session::EmbedSplice& splice,
                                    std::span<float> logits = {});
+    // The same supplied-row arithmetic on an independent serving slot and bounded prompt piece.
+    [[nodiscard]] unsigned prefill_slot_spliced(unsigned slot, std::span<const unsigned> ids, bool first, bool final,
+                                               const session::EmbedSplice& splice);
+    [[nodiscard]] static constexpr unsigned embed_width() noexcept { return Model::hidden_width; }
 
     [[nodiscard]] unsigned decode(unsigned token, std::span<float> logits = {}) try {
         auto& state = slots_.front()->state();
@@ -3091,6 +3095,10 @@ private:
             return append(state, chunk, project, project ? logits : std::span<float>{});
         }, prefill_rows_, served_cli_route_ ? call_tail_rows(prompt.size()) : tail_rows_);
     }
+
+    unsigned append_provided_rows(AppendState& state, std::span<const unsigned> ids,
+                                   const session::EmbedSplice& splice, bool project, unsigned tail,
+                                   std::span<float> logits = {});
 
     // Tail rows one prefill call of `rows` rows absorbs (Model::call_tail_rows within the admitted capacity).
     [[nodiscard]] unsigned call_tail_rows(std::size_t rows) const noexcept {

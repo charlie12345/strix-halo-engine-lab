@@ -12,6 +12,7 @@
 #include "strix/serve/row_budget.hpp"
 #include "strix/serve/resident_decode_step.hpp"
 #include "strix/spec/dflash/rot_lut_pack_option.hpp"
+#include "strix/serve/serial_generation_cli.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -23,6 +24,7 @@
 namespace strix::inkling2 {
 
 struct MiniServeOptions {
+    bool vision = true;  // --no-vision skips the tower before slot sizing
     std::string checkpoint;
     std::string tokenizer;
     std::string devices_path;
@@ -238,6 +240,7 @@ struct MiniServeCohort {
     // STRIX_ROT_LUT_PACK: the tag of the pack whose vocabulary head the decoder projects (arithmetic identity '@' pack
     // content identity). Empty: the checkpoint's own head. Part of the worker execution identity.
     std::string rot_lut_head{};
+    std::shared_ptr<serve::SerialMediaInput> media{};
 };
 
 // On the HIP CLI route a server reservation only sizes the resident workspaces.

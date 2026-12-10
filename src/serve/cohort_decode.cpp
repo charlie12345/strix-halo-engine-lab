@@ -501,9 +501,24 @@ struct CohortDecoder::Lane {
     std::unique_ptr<MtpContextDraft> drafter;
     bool draft_prompt_indexed = false;
     bool round_draft_bound = false;
+    [[nodiscard]] std::vector<std::uint32_t> draft_prompt() const {
+        auto tokens = request.prompt;
+        if (request.embeds) {
+            // Draft histories contain vocabulary IDs, never process-local image handles. The target's
+            // prompt and leases stay intact for replay; its image prefix is already represented by KV.
+            for (auto& token : tokens) {
+                if (!session::is_embed_id(token)) continue;
+                const auto* rows = request.embeds->find(session::embed_handle(token));
+                if (!rows) throw std::logic_error("cohort decoder: unbound image row in draft history");
+                token = rows->real_token_id;
+            }
+        }
+        return tokens;
+    }
     void index_draft_prompt() {
         // begin_cycle appends the pending row, which the split route holds back from prefill.
-        const std::span<const std::uint32_t> prompt(request.prompt);
+        const auto text_prompt = request.embeds ? draft_prompt() : std::vector<std::uint32_t>{};
+        const std::span<const std::uint32_t> prompt(request.embeds ? text_prompt : request.prompt);
         drafter->reset(prompt.first(prompt.size() - (whole ? 0U : 1U)));
         draft_prompt_indexed = true;
     }
@@ -1926,6 +1941,9 @@ std::optional<std::uint64_t> CohortDecoder::reserved_bytes(const CohortRequest& 
 }
 
 void CohortDecoder::submit(CohortRequest request) {
+    // Runtime prefix/snapshot stores do not own embedding leases. Supplied rows live with this request only;
+    // reusing token-only checkpoint keys across an interner epoch would alias another image.
+    if (request.embeds) request.reuse = request.retain = request.retain_resident_reply = false;
     // Admission allocates everything this request's completion needs: room for its result (finished_ keeps the
     // capacity, take_finished) and in the drain buffer (drain_finished swaps the two, so both hold the outstanding
     // count), and its failure text. An allocation failure here throws before anything is queued.
@@ -2459,11 +2477,12 @@ void CohortDecoder::admit() {
             catch (const std::bad_alloc&) {}  // the existing incremental vector can still serve this request
         }
         if (!l.request.traits.empty()) backend_.bind_lane(index, l.request.id, l.request.traits);
+        if (l.request.embeds) backend_.bind_lane_embeds(index, l.request.embeds);
         if (!l.request.cache_conversation.empty())
             backend_.bind_cache_conversation(index, l.request.cache_conversation, l.request.retain);
         if (l.sampler) backend_.bind_sampler(index, l.sampler);
         l.round_draft_bound = false;
-        if (config_.lane_speculation.round_proposer && !config_.deterministic_mixed_rounds &&
+        if (!l.request.embeds && config_.lane_speculation.round_proposer && !config_.deterministic_mixed_rounds &&
             !config_.admission_first_drafts && !step_scratch_->startup_pricing && !step_scratch_->startup_trial && !l.request.selection &&
             (!l.sampler || l.sampled_drafts) && token_limit(l.request) > 1U) {
             backend_.admit_round_draft_lane(index);
@@ -4166,6 +4185,13 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         lane_regime->selector.end_pass_count(lane_arm, step_emitted, ms);
         lane_arm = spec::ArmSelector::kNone;
     };
+    // Supplied rows need solo target prefill, including native cycles that bypass max_window(). Once the
+    // prefix is in KV, its lane and concurrent text lanes can use ordinary text decode and speculation.
+    const bool supplied_rows = std::ranges::any_of(plan.decode_lanes, [&](auto id) {
+        const auto& lane = *lanes_[id];
+        return lane.request.embeds && (lane.prompt_left() != 0U || session::is_embed_id(lane.pending));
+    });
+    speculate = speculate && !supplied_rows;
     const bool batch_speculate = batch_policy && speculate;
     // A native round drafter already supplies a batch through propose_round.
     // Other backends collect the persistent lane speculators' model jobs here.
@@ -4183,7 +4209,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             backend_, id, lane_speculation, lane_spec_rows_, l.sampler.get(), startup);
         if (!sp->active()) {
             // the stream is the prompt then the emitted ids; its last token is the pending one (not committed)
-            std::vector<std::uint32_t> stream = l.request.prompt;
+            std::vector<std::uint32_t> stream = l.draft_prompt();
             stream.insert(stream.end(), l.result.ids.begin(), l.result.ids.end());
             if (stream.size() != l.position + 1U || stream.back() != l.pending)
                 throw std::logic_error("cohort decoder: lane speculation out of step with the lane");
@@ -4210,7 +4236,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const bool resident_scope = speculate && !batch_policy && live_lanes == 1U && !any_ride;
     // A lone lane with nothing riding its step: the backend's own single-request cycle (native_cycle), and on the
     // native route the shared native lane.
-    const bool lone_scope = live_lanes == 1U && !any_ride && !(admission_first && hold_round_drafts);
+    const bool lone_scope = !supplied_rows && live_lanes == 1U && !any_ride && !(admission_first && hold_round_drafts);
     const bool native_scope = lone_scope && resolve_decode_route(config_.decode_route, live_lanes) == DecodeRoute::native;
     const auto native_rows = native_scope ? std::min(decode_tokens, backend_.rows_per_forward()) : 0U;
     bool scalar_plain_round = false;

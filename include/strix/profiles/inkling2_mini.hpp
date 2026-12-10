@@ -309,8 +309,8 @@ inline constexpr std::string_view kMiniScreenedHead = "inkling2-mini-screened-he
 // nobody reads (verify windows, served cohorts whose groups declare no score read) take the lanes form of the EXACT
 // screened head (BF16). Level 2 is the EXACT default since the gfx1151 identity + timing receipt in the row;
 // STRIX_INK_VERIFY_ROWS=0 / 1 restores the incumbent, through the one resolver the CLI, the gate and the server share.
-// FAST / TURBO keep builtin 0 until the two sealed CUDA promotions (data/profile/promotion-receipts.json) are re-captured:
-// their keys spell every lever of this table at its FAST value (inkling2-mini-verify-rows@1=0{v1}).
+// HIP FAST / TURBO also select level 2 through kMiniHipProfile. CUDA keeps builtin 0: its sealed promotion keys
+// spell inkling2-mini-verify-rows@1=0{v1}, and its decoder declines this HIP-only lever.
 inline constexpr std::string_view kMiniVerifyRows = "inkling2-mini-verify-rows@1";
 // Exact lever, builtin auto: the default of every tier, and the legacy identity (omit_builtin_fingerprint: only an explicit
 // off is fingerprinted; receipts in its source). Greedy speculation, exact by construction (a drafted row is committed
@@ -1000,6 +1000,38 @@ inline constexpr profile::Engine kMiniProfileWithoutSerialGate = [] {
     engine.ladder = kMiniLadderWithoutSerialGate;
     return engine;
 }();
+// Backend-specific defaults of the same lever family. Do not change the CUDA table or its sealed promotion keys
+// to promote a HIP-only exact schedule. Explicit 0/1/2 still take precedence in the shared resolver.
+inline constexpr auto kMiniHipLevers = [] {
+    auto table = kMiniLevers;
+    for (auto& row : table) {
+        if (row.name != kMiniVerifyRows) continue;
+        row.value[static_cast<unsigned>(profile::Name::fast)] = "2";
+        row.ready[static_cast<unsigned>(profile::Name::fast)] = true;
+    }
+    return table;
+}();
+inline constexpr profile::Engine kMiniHipProfile = [] {
+    auto engine = kMiniProfile;
+    engine.table = kMiniHipLevers;
+    return engine;
+}();
+inline constexpr profile::Engine kMiniHipProfileWithoutSerialGate = [] {
+    auto engine = kMiniProfileWithoutSerialGate;
+    engine.table = kMiniHipLevers;
+    return engine;
+}();
+inline const profile::Engine& mini_backend_profile(const profile::Engine& engine, std::string_view backend) {
+    if (backend == "hip" && engine.tag == kMiniProfile.tag) {
+        // Both profiles share the model tag. Select the serial-gate variant by its declared
+        // identity, so copies and wrappers keep the same backend defaults and gate scope.
+        const bool serial_gate = std::ranges::any_of(engine.ladder, [](const auto& row) {
+            return row.identity == kMiniSp4GateFastBand.identity;
+        });
+        return serial_gate ? kMiniHipProfile : kMiniHipProfileWithoutSerialGate;
+    }
+    return engine;
+}
 // Phase programs use the bound prefill and decode identities: prompt rows ride in the decode forward
 // (serve.chunked-prefill). FAST / TURBO columns are provisional startup cells on CUDA (kMiniCoForwardCudaReceipt);
 // HIP keeps the scheduling trial explicit pending mixed-workload receipts.
@@ -1082,6 +1114,11 @@ inline constexpr auto kMiniSp3Levers = [] {
     std::ranges::copy(kMiniLevers, levers.begin());
     levers.back() = kMiniExpertsSp3Lever;
     return levers;
+}();
+inline constexpr auto kMiniHipSp3Levers = [] {
+    auto table = kMiniSp3Levers;
+    std::ranges::copy(kMiniHipLevers, table.begin());
+    return table;
 }();
 inline constexpr auto kMiniSp3Profile = [] {
     auto engine = kMiniProfile;

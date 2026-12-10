@@ -31,11 +31,12 @@ bool rejects(const Call& call, std::string_view expected) {
     return false;
 }
 
-void write_tower(const std::filesystem::path& path, const ink::VisionSpec& spec) {
+void write_tower(const std::filesystem::path& path, const ink::VisionSpec& spec, bool missing_projector = false) {
     auto header = serve::Json::object();
     std::string data;
     std::uint32_t seed = 7;
     for (const auto& tensor : ink::vision_tensor_specs(spec)) {
+        if (missing_projector && tensor.name == "model.visual.proj_out.weight") continue;
         auto dims = serve::Json::array();
         std::size_t count = 1;
         for (const auto dim : tensor.extents) {
@@ -164,6 +165,29 @@ void test_serial_rgba() {
         shard.string()));
     require(incumbent_receipt.str() == "image identity " + legacy_serial->adapter().identity() + "\n",
             "the incumbent image run prints only its image identity");
+    std::ostringstream http_receipt;
+    const auto http = ink::open_mini_http_media(shard.string(), text_tier(profile::Name::fast, nullptr), http_receipt, spec);
+    require(http && http->adapter().identity() == legacy_serial->adapter().identity(), "HTTP and CLI bind the same tower recipe");
+    std::shared_ptr<const weight::Source> http_shard;
+    http->load_checkpoint(shard.string(), [&] {
+        require(static_cast<bool>(weight::open_source(shard.string(), http_shard)), "HTTP LM opens the pinned tower shard");
+    });
+    require(rejects([&] { http->load_checkpoint(shard.string(), [] {}); }, "did not load"), "HTTP requires the shared shard load");
+    const auto partial = fixture.path / "partial.safetensors";
+    write_tower(partial, spec, true);
+    require(rejects([&] { (void)ink::open_mini_http_media(partial.string(), text_tier(profile::Name::fast, nullptr), http_receipt, spec); },
+                    "proj_out"), "a partial projector is a startup error, never a text-only fallback");
+    const auto text_only = fixture.path / "text-only.safetensors";
+    {
+        const std::string header = R"({"model.text":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}})";
+        std::ofstream out(text_only, std::ios::binary);
+        const auto size = static_cast<std::uint64_t>(header.size());
+        for (unsigned shift = 0; shift < 64U; shift += 8U) out.put(static_cast<char>((size >> shift) & 0xffU));
+        out << header;
+        out.put(0); out.put(0);
+    }
+    require(!ink::open_mini_http_media(text_only.string(), text_tier(profile::Name::fast, nullptr), http_receipt, spec),
+            "text-only checkpoint keeps the HTTP image refusal");
     // The opened input keys the handles it read (the CLI refuses those files as outputs) and the language model
     // loads from that same opened shard: while it loads, open_source of the checkpoint name returns the held file even
     // after the name was replaced, and a load that does not open the name is refused.
@@ -216,6 +240,43 @@ void test_serial_rgba() {
     require(!item.bytes.empty(), "read RGBA fixture");
     const auto span = bridge.encode(item, 4096);
     auto legacy_span = legacy_serial->adapter().encode(item, 4096);
+    std::vector<std::uint16_t> http_rows;
+    {
+        const auto first = http->adapter().encode(item, 4096);
+        require(!first.cache_hit, "first HTTP image runs the tower");
+        http_rows = first.lease.rows().data;
+    }  // no live request lease: the next turn must use EmbedCache
+    {
+        const auto repeated = http->adapter().encode(item, 4096);
+        require(repeated.cache_hit && repeated.lease.rows().data == http_rows,
+                "HTTP image cache survives the previous turn's leases");
+    }
+    const auto uncached = ink::open_mini_http_media(shard.string(), text_tier(profile::Name::fast, nullptr),
+                                                    http_receipt, spec, 0U);
+    { const auto first = uncached->adapter().encode(item, 4096); require(!first.cache_hit, "uncached first encode"); }
+    require(!uncached->adapter().encode(item, 4096).cache_hit, "zero cache cap keeps HTTP re-encoding explicit");
+    auto truncated = item;
+    truncated.bytes.resize(33U);  // PNG geometry survives; pixel decoding would fail
+    truncated.digest[0] = 17U;
+    require(rejects([&] { (void)http->adapter().encode(truncated, 0U); }, "request has room for 0"),
+            "HTTP row budget refusal precedes pixel decoding");
+
+    const auto changed = fixture.path / "changed.safetensors";
+    write_tower(changed, spec);
+    {
+        std::fstream file(changed, std::ios::binary | std::ios::in | std::ios::out);
+        file.seekg(-1, std::ios::end);
+        char byte = 0;
+        file.get(byte);
+        file.seekp(-1, std::ios::end);
+        file.put(static_cast<char>(static_cast<unsigned char>(byte) ^ 1U));
+        require(static_cast<bool>(file), "change one tensor byte without changing checkpoint size");
+    }
+    require(std::filesystem::file_size(changed) == std::filesystem::file_size(shard), "equal-size checkpoint fixture");
+    const auto changed_media = ink::open_mini_http_media(changed.string(), text_tier(profile::Name::fast, nullptr),
+                                                        http_receipt, spec);
+    require(changed_media->adapter().identity() != http->adapter().identity(),
+            "equal-size checkpoints with different tensor contents have different cache identities");
 
     weight::TensorLookup lookup;
     const auto specs = ink::vision_tensor_specs(spec);

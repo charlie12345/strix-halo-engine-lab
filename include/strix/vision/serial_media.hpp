@@ -9,9 +9,11 @@
 #include "strix/session/embed_rows.hpp"
 #include "strix/vision/adapter.hpp"
 #include "strix/vision/api_media.hpp"
+#include "strix/vision/embed_cache.hpp"
 #include "strix/vision/lookup_weights.hpp"
 #include "strix/weight/tensor_access.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -38,7 +40,8 @@ class SerialMedia final : public serve::SerialMediaInput {
 public:
     using BackendFactory = std::function<std::unique_ptr<EncoderBackend>(const EncoderConfig&, const EncoderWeights&)>;
 
-    SerialMedia(std::unique_ptr<VisionAdapter> adapter, SerialMediaSpec spec, const BackendFactory& make_backend)
+    SerialMedia(std::unique_ptr<VisionAdapter> adapter, SerialMediaSpec spec, const BackendFactory& make_backend,
+                std::size_t cache_bytes = 0U)
         : spec_(std::move(spec)), adapter_(std::move(adapter)), source_(lookup_) {
         if (!adapter_ || !make_backend) throw std::invalid_argument("serial media: adapter and backend are required");
         const weight::TensorSchema schema{weight::Container::safetensors, spec_.schema_version, spec_.tensors,
@@ -55,7 +58,8 @@ public:
         options.max_rows = adapter_->resize().max_rows;
         options.lm_width = spec_.lm_width;
         options.axes = spec_.axes;
-        bridge_.emplace(*adapter_, *backend_, weights_, nullptr, interner_, std::move(options));
+        if (cache_bytes != 0U) cache_ = std::make_unique<EmbedCache>(cache_bytes);
+        bridge_.emplace(*adapter_, *backend_, weights_, cache_.get(), interner_, std::move(options));
     }
 
     [[nodiscard]] serve::ApiMediaAdapter& adapter() override { return *bridge_; }
@@ -72,6 +76,7 @@ private:
     EncoderWeights weights_;
     std::unique_ptr<EncoderBackend> backend_;
     session::EmbedInterner interner_;
+    std::unique_ptr<EmbedCache> cache_;
     std::optional<ApiMediaBridge> bridge_;
 };
 

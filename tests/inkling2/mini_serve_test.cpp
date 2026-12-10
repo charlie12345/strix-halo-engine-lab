@@ -396,6 +396,118 @@ struct Writer final : sv::HttpResponseWriter {
     bool client_gone() const override { return false; }
 };
 
+// Production MiniService + shared API normalization + fixed-KV splice path; only tower math is a fixture.
+void http_media() {
+    struct Decoder : FixtureDecoder {
+        explicit Decoder(unsigned& count) : FixtureDecoder(false), rows(count) {}
+        static constexpr unsigned embed_width() { return mini::kHiddenWidth; }
+        unsigned prefill_slot_spliced(unsigned lane, std::span<const unsigned> ids, bool first, bool,
+                                      const strix::session::EmbedSplice& splice) {
+            for (const auto& segment : splice.segments) {
+                require(segment.data[0] == 17U, "HTTP lost the image row payload");
+                rows += segment.rows;
+            }
+            for (const auto id : ids) require(!strix::session::is_embed_id(id), "virtual ID reached token lookup");
+            prefill_slot(lane, ids, first);
+            return 0U;
+        }
+        unsigned& rows;
+    };
+    struct Media : sv::SerialMediaInput, sv::ApiMediaAdapter {
+        strix::session::EmbedInterner interner;
+        sv::ApiMediaAdapter& adapter() override { return *this; }
+        std::string identity() const override { return "inkling-http-fixture/v1"; }
+        std::string placeholder() const override { return "b"; }
+        std::uint32_t max_rows() const override { return 2U; }
+        sv::ApiMediaSpan encode(const sv::media::MediaItem&, std::uint32_t budget) override {
+            require(budget >= 2U, "HTTP row budget");
+            strix::session::EmbedRows rows;
+            rows.digest[0] = 1U;
+            rows.rows = 2U;
+            rows.width = mini::kHiddenWidth;
+            rows.real_token_id = 0U;
+            rows.data.assign(2U * mini::kHiddenWidth, 17U);
+            auto lease = interner.intern(std::move(rows));
+            sv::ApiMediaSpan span;
+            span.layout = lease.ids();
+            span.lease = std::move(lease);
+            return span;
+        }
+    };
+    constexpr std::string_view image_request = R"({"messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="}}]}],"temperature":0,"max_tokens":2})";
+    for (const bool available : {false, true}) for (const bool disabled : {false, true}) {
+        const bool loaded = available && !disabled;
+        unsigned spliced = 0U;
+        const auto create = [&](const mini::MiniServeOptions& opt) {
+            require(opt.vision != disabled, "HTTP vision opt-out reaches the backend before loading");
+            mini::MiniServeCohort device;
+            device.backend = std::make_unique<sv::FixedKvCohort<Decoder>>(std::make_unique<Decoder>(spliced), 32U, 2U, 2U);
+            if (loaded) device.media = std::make_shared<Media>();
+            return device;
+        };
+        sv::ServiceFactories factories;
+        mini::install_mini_service(factories, {create, create}, [](const std::string&) {
+            return sv::BpeTokenizer::from_parts({"a", "b", "c", "d"}, {1, 1, 1, 1}, {}, "o200k");
+        }, [](const sv::Json& messages, const sv::Json&, const sv::Json&) {
+            std::string out = "a";
+            const auto& content = *messages.as_array().back().find("content");
+            if (content.is_string()) out += content.as_string();
+            else for (const auto& part : content.as_array()) {
+                const auto* type = part.find("type");
+                if (!type || type->as_string() != "text")
+                    throw sv::ChatTemplateError("image input requires loaded vision weights and projector");
+                out += part.find("text")->as_string();
+            }
+            return out + "c";
+        });
+        sv::ServiceSelection selection;
+        selection.model.name = "inkling2-mini";
+        selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", "exact",
+                               "--speculation", "off", "--context", "32", "--prefill-rows", "4"};
+        if (disabled) selection.arguments.emplace_back("--no-vision");
+        auto service = factories.find("inkling2")->create(selection);
+        std::exception_ptr failure;
+        std::thread owner([&] { try { service->runtime().run(); } catch (...) { failure = std::current_exception(); } });
+        try {
+            const auto request = [&](std::string_view path, std::string_view body) {
+                sv::HttpRequest req;
+                req.method = body.empty() ? "GET" : "POST";
+                req.target = req.path = path;
+                req.body = body;
+                Writer reply;
+                service->handle(req, reply);
+                return reply;
+            };
+            const auto caps = request("/v1/capabilities", {});
+            require(caps.status == 200 && (caps.body.find("inkling-http-fixture/v1") != std::string::npos) == loaded,
+                    "HTTP advertises images only with a loaded adapter");
+            for (unsigned repeat = 0; repeat < 2U; ++repeat) {
+                const auto reply = request("/v1/chat/completions", image_request);
+                require(reply.status == (loaded ? 200 : 400), "HTTP image acceptance does not match loaded weights");
+                if (!loaded) require(reply.body.find(disabled ? "disabled" : "loaded vision") != std::string::npos,
+                                     "HTTP reports the image admission refusal reason");
+            }
+            require(spliced == (loaded ? 4U : 0U), "HTTP failed to splice both rows on repeated requests");
+            const auto text = request("/v1/chat/completions",
+                R"({"messages":[{"role":"user","content":"aa"}],"temperature":0,"max_tokens":2})");
+            require(text.status == 200 && spliced == (loaded ? 4U : 0U), "text after image reused its table");
+            // The placeholder as literal text of a text-only request has no rows behind it: refused, never an image.
+            const auto literal = request("/v1/chat/completions",
+                R"({"messages":[{"role":"user","content":"ab"}],"temperature":0,"max_tokens":2})");
+            require(literal.status == (loaded ? 400 : 200) && spliced == (loaded ? 4U : 0U),
+                    "a literal image placeholder in a text-only request must be refused");
+        } catch (...) {
+            service->runtime().shutdown();
+            owner.join();
+            if (failure) std::rethrow_exception(failure);
+            throw;
+        }
+        service->runtime().shutdown();
+        owner.join();
+        if (failure) std::rethrow_exception(failure);
+    }
+}
+
 // Each pick depends on the append-only prefix, the wrapped SWA ring and
 // the convolution history. Restoring only the frontier changes the picks.
 class ConversationFixture {
@@ -1460,6 +1572,38 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                             lane.probe_loss == loaded->probe_loss && !mini::mini_served_lane_speculation(false, 0.0, 8U).enabled,
                         "the serve factory forwards the admitted speculative width and the CLI's probe loss");
             }
+        }
+    }
+    for (const auto* backend : {"hip", "cuda"}) {
+        for (const auto* tier : {"fast", "turbo"}) {
+            for (const auto* value : {static_cast<const char*>(nullptr), "0", "1", "2"}) {
+                const PresetEnvRestore restore;
+                set_env("STRIX_INK_VERIFY_ROWS", value);
+                selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", backend, "--profile", tier};
+                const auto cli = parse_cli(tier, backend);
+                const auto service = factory->create(selection);
+                const unsigned expected = value ? static_cast<unsigned>(value[0] - '0')
+                    : std::string_view(backend) == "hip" ? 2U : 0U;
+                require(service && loaded && mini::mini_verify_rows(cli.tier) == expected &&
+                            loaded->verify_rows == mini::mini_speculation_verify_rows(expected, loaded->speculation),
+                        "CLI/HTTP HIP FAST/TURBO default level 2, CUDA unchanged, explicit 0/1/2 win");
+            }
+        }
+    }
+    set_env("STRIX_INK_VERIFY_ROWS", nullptr);
+    for (const auto* backend : {"hip", "cuda"}) {
+        for (const auto* tier : {"fast", "turbo"}) {
+            const PresetEnvRestore restore;
+            selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", backend, "--profile", tier,
+                                   "--kv", "native", "--conversation-cache-bytes", "4096"};
+            bool refused = false;
+            try { factory->validate(selection); }
+            catch (const std::invalid_argument& error) {
+                refused = std::string_view(error.what()).find("checkpoint keys contain no arithmetic identity") != std::string_view::npos;
+            }
+            require(refused, "native KV does not make request-dependent arithmetic safe for conversation checkpoints");
+            selection.arguments.back() = "0";
+            factory->validate(selection);
         }
     }
     for (const auto* directory : {"", "DRAFTER_DIR"}) {
@@ -2823,6 +2967,7 @@ void small_specification_does_not_bind_mini(const std::string& root) {
 }
 
 int main(int argc, char** argv) try {
+    http_media();
     preset_members_admitted(false);
     preset_members_admitted(true);
     preset_gate_band();

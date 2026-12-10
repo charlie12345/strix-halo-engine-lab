@@ -67,6 +67,10 @@ official `tokenizer.json` defaults to the checkpoint directory. Supply
 `--tokenize FILE` to print raw-text token IDs without loading model weights.
 Chat files may carry images as base64 `image_url` parts; see
 [Inkling 2 Mini image input](../../engine/vision-adapters.md#inkling-2-mini).
+HTTP serving accepts `--no-vision` to skip loading the image tower before slot sizing.
+Its image embedding cache defaults to 256 MiB and keys rows by checkpoint content,
+recipe and encoder arithmetic. Completed image prefill releases the cohort's supplied-row
+guard; subsequent text decode can use the normal speculative and grouped scheduling routes.
 
 Generation defaults to greedy selection and can emit one FP32 prompt logits row
 with `--logits FILE`. The file appears only when the run succeeds (a failed run leaves none) and an existing file
@@ -680,3 +684,36 @@ The [HIP qualification runbook](hip-qualification.md) records the per-gate statu
 profile checks and measurement table.
 
 Tracking #909 for Mini and #908 for Small.
+
+### HTTP image binding and checkpoint admission
+
+When the checkpoint contains its vision tower and projector, the HTTP service binds the same
+`MiniMediaInput` and vision recipe as the serial CLI. HIP uses `vision::Encoder`; CUDA uses
+`vision::CudaEncoder`. The tower loads before slot admission, so its resident allocation is
+included in the available-memory decision. Tower and language-model loads share the opened
+checkpoint shard. A text-only checkpoint retains the image-input HTTP 400; a partial or malformed
+tower fails startup rather than advertising an unusable image adapter.
+
+Image parts use the shared HTTP media normalizer, row budgets and embedding leases. The model's
+image frames match the CLI. The shared fixed-KV cohort resolves image rows separately for each
+slot and prompt slice and splices them through the resident decoder's existing supplied-row
+arithmetic. Image requests use target-only decode and do not retain virtual IDs in conversation
+or prefix caches. While an image lane is live, grouped and mixed prompt passes are declined;
+text-only execution keeps its existing path. The image placeholder `<|unused_200054|>` is reserved:
+a prompt that still holds it after media expansion (literal text of a text-only request) is refused
+with HTTP 400 and is never rendered as an image frame without rows. The host fixtures exercise this wiring; their execution
+and native CLI/HTTP image token and state checks await the unified build. Device qualification is pending.
+
+HIP resolves `STRIX_INK_VERIFY_ROWS=2` under EXACT, FAST and TURBO using the existing exact
+screened-head schedule and its recorded gfx1151 identity evidence. Explicit `0` restores the
+builtin selection (a speculating run still requires level `1`, row verification without the lanes pick). CUDA FAST/TURBO retain
+their existing values and sealed promotion keys; the CUDA decoder declines the HIP-only lever.
+
+Conversation checkpoints still require `--profile exact`, including when FAST/TURBO requests
+`--kv native`. This is an arithmetic-identity restriction, not a claim that BF16 storage differs:
+the served prefill policy selects MoE, FP8-attention and dense-projection arithmetic using each
+request's prompt length and position extent. Conversation checkpoint lookup uses token prefixes
+and lane identity without that selected arithmetic identity. A prefix produced under one route
+could therefore be restored under another. Compact KV and paged layouts add separate admission
+guards. Widening admission requires route-aware keys or a certified fixed prefill route plus
+same-build token/logit/state checks; matching KV storage alone is insufficient.

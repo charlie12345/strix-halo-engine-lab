@@ -2699,11 +2699,7 @@ void Communicator::resize_bytes(std::size_t bytes, bool grow_pipeline) {
     for (auto& r : routes_) if (!r.direct && r.up_to == old_bytes) r.up_to = bytes;
 }
 
-const Route& Communicator::route(std::size_t bytes) const {
-    for (const auto& r : routes_)
-        if (bytes <= r.up_to) return r;
-    return routes_.back();
-}
+const Route& Communicator::route(std::size_t bytes) const { return routes_[route_index(routes_, bytes)]; }
 std::string Communicator::route_text() const {
     std::ostringstream out;
     for (std::size_t i = 0; i < routes_.size(); ++i) {

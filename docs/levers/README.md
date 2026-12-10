@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2047. Undocumented: 948. Unreferenced candidates: 201.
+Switches: 2048. Undocumented: 948. Unreferenced candidates: 201.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1756,6 +1756,7 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_GDN_CORE16_FORM` | choice | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_GDN_CORE16_MIN_ROWS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_GDN_CORE16_RASTER` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_QPF2K_GDN_CORE_PAIRWISE` | flag | off | unclassified | `docs/engine/prefill/known-prefix-prefill.md` |
 | `STRIX_QPF2K_GDN_FP16_CHUNK` | text | site | profile | `docs/engine/kernels/gdn-fp16-chunk.md` |
 | `STRIX_QPF2K_GDN_GATES_BATCH` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_GDN_KR_G` | text | site | unclassified | **UNDOCUMENTED** |

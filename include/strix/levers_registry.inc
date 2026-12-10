@@ -1527,6 +1527,7 @@
 {"STRIX_QPF2K_GDN_CORE16_FORM", "choice", "site", "unclassified", ""},
 {"STRIX_QPF2K_GDN_CORE16_MIN_ROWS", "text", "site", "unclassified", ""},
 {"STRIX_QPF2K_GDN_CORE16_RASTER", "text", "site", "unclassified", ""},
+{"STRIX_QPF2K_GDN_CORE_PAIRWISE", "flag", "off", "unclassified", "docs/engine/prefill/known-prefix-prefill.md"},
 {"STRIX_QPF2K_GDN_FP16_CHUNK", "text", "site", "profile", "docs/engine/kernels/gdn-fp16-chunk.md"},
 {"STRIX_QPF2K_GDN_GATES_BATCH", "flag", "off", "unclassified", "docs/engine/optimization-table.md"},
 {"STRIX_QPF2K_GDN_KR_G", "text", "site", "unclassified", ""},

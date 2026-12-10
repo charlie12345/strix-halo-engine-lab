@@ -6387,6 +6387,10 @@ int main() { return 0; }"
     )
     target_sources(strix_hip_runtime PRIVATE "${strix_hyper_mix_prefill_tu}")
     set_source_files_properties("${strix_hyper_mix_prefill_tu}" PROPERTIES COMPILE_DEFINITIONS STRIX_HYPER_MIX_PREFILL_TU=1)
+    # Build time only: src/hip_moe_experts_launcher.hip compiles as seven TUs of this target (parts 0..6 of
+    # STRIX_MOE_EXPERTS_PART; the head of that file lists them). Same flags, same kernels, one owner part per kernel.
+    include(cmake/StrixTuParts.cmake)
+    strix_tu_parts(strix_hip_runtime src/hip_moe_experts_launcher.hip STRIX_MOE_EXPERTS_PART 6)
     if(STRIX_ENABLE_EXPERIMENTAL_DENSE_TRELLIS)
         target_compile_definitions(strix_hip_runtime PUBLIC STRIX_HAS_EXPERIMENTAL_DENSE_TRELLIS=1)
     endif()

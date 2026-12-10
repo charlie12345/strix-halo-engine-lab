@@ -16,6 +16,7 @@ __global__ void exact_grouped_count_kernel(Addr<const std::uint32_t> routes, Add
 // wave scan of the lane sums, then the lane's own prefix walk. Integer sums, so the offsets equal the serial walk's
 // whatever the grouping. cursor may alias counts (window rows): every lane reads its counts in the first pass, the
 // scan's shuffles order all those reads before any store, and the second pass reads each count before its own store.
+#if !defined(STRIX_MOE_EXACT_GROUPED_SCAN_ELSEWHERE)  // an includer built as several TUs defines this kernel in one of them
 __global__ void exact_grouped_scan_kernel(const std::uint32_t* counts, std::uint32_t experts, std::uint32_t* offsets,
     std::uint32_t* cursor) {
     if (blockIdx.x != 0U || threadIdx.x >= 32U) return;
@@ -33,6 +34,7 @@ __global__ void exact_grouped_scan_kernel(const std::uint32_t* counts, std::uint
     for (auto e = first; e < last; ++e) { const auto n = counts[e]; offsets[e] = sum; cursor[e] = sum; sum += n; }
     if (lane == 31U) offsets[experts] = inclusive;
 }
+#endif
 template <template <class> class Addr>
 __global__ void exact_grouped_fill_kernel(Addr<const std::uint32_t> routes, std::uint32_t rows, std::uint32_t top_k,
     std::uint32_t* cursor, std::uint32_t* pairs, const std::uint32_t* status) {

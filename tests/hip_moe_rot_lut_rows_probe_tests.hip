@@ -1,6 +1,7 @@
 // Grouped rot-lut rows probe: a window or cohort step of routed experts on bound rot-lut banks
 // (src/moe_core/hip_moe_rot_lut_rows.inc) against the plain step of every row; every case must report 0 differing
-// bytes. Shapes: Qwen4 (H 2048, I 512, top-8) at the window sizes (2, 4, 8 strided rows) and the cohort rounds
+// bytes, between the grouped step and the plain step and between the plain step's fused and separate gate / up /
+// activation launches. Shapes: Qwen4 (H 2048, I 512, top-8) at the window sizes (2, 4, 8 strided rows) and the cohort rounds
 // (8 .. 16 and 17 .. 32 rows, independent row bases), both widths and mixed widths, few experts (every expert holds
 // more pairs than one lane group and than one pass), and a step wider than one down band.
 #include "strix/hip_moe_experts_launcher.hpp"
@@ -38,14 +39,17 @@ int main() {
         for (const auto& c : cases) {
             const auto r = strix::moe_rot_lut_rows_probe::run(c, seed++);
             const bool ok = r.status == 0U && r.slot_bytes != 0U && r.output_bytes != 0U && r.slot_differing_bytes == 0U &&
-                r.output_differing_bytes == 0U;
+                r.output_differing_bytes == 0U && r.unfused_slot_differing_bytes == 0U && r.unfused_output_differing_bytes == 0U;
             failures += ok ? 0 : 1;
             std::printf("moe-rot-lut-rows probe gate_up_bits=%u down_bits=%u H=%u I=%u E=%u K=%u rows=%u addr=%s status=%u "
-                "touched=%u max_pairs=%u slot_bytes=%llu differing_bytes=%llu output_bytes=%llu differing_bytes=%llu %s\n",
+                "touched=%u max_pairs=%u slot_bytes=%llu differing_bytes=%llu output_bytes=%llu differing_bytes=%llu "
+                "unfused_slot_differing=%llu unfused_output_differing=%llu %s\n",
                 c.gate_up_bits, c.down_bits, c.hidden, c.intermediate, c.experts, c.top_k, c.rows, c.cohort ? "cohort" : "strided",
                 r.status, r.touched, r.maximum_pairs, static_cast<unsigned long long>(r.slot_bytes),
                 static_cast<unsigned long long>(r.slot_differing_bytes), static_cast<unsigned long long>(r.output_bytes),
-                static_cast<unsigned long long>(r.output_differing_bytes), ok ? "PASS" : "FAIL");
+                static_cast<unsigned long long>(r.output_differing_bytes),
+                static_cast<unsigned long long>(r.unfused_slot_differing_bytes),
+                static_cast<unsigned long long>(r.unfused_output_differing_bytes), ok ? "PASS" : "FAIL");
         }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "moe-rot-lut-rows probe error: %s\n", e.what());

@@ -202,6 +202,27 @@ hipError_t routed_gate_up(const BoundMatrix& gate, const BoundMatrix& up, const 
     return launch_routed(up, routes, slots, ws.codes, 0U, ws.scales, 0U, slot_base + gate.expert_rows, slot_stride, stream);
 }
 
+hipError_t routed_gate_up_activation(const BoundMatrix& gate, const BoundMatrix& up, const void* hidden, bool bf16,
+                                     const std::uint32_t* routes, unsigned slots, float* slot_base, std::size_t slot_stride,
+                                     const std::uint32_t* status, hipStream_t stream) {
+    if (!matrix_admitted(gate) || !matrix_admitted(up) || !hidden || !routes || !slot_base || slots == 0U ||
+        slots > kMaxRoutedSlots || gate.view.columns != up.view.columns || gate.expert_rows != up.expert_rows ||
+        gate.experts != up.experts || gate.view.bits != up.view.bits || slot_stride < 2U * std::size_t{gate.expert_rows})
+        return hipErrorInvalidValue;
+    const unsigned width = gate.view.columns;
+    const auto ws = workspace(stream, a8_code_words(1U, width), a8_scales(1U, width), 0U);
+    RowPointers input{};
+    input.row[0] = hidden;
+    if (const auto e = stage_rows(input, bf16, 1U, width, ws.codes, ws.scales, stream); e != hipSuccess) return e;
+    const kb::RoutedGluArgs args{gate.view.tiles, gate.view.row_scale, gate.tables, up.view.tiles, up.view.row_scale, up.tables,
+                                 routes, reinterpret_cast<const ActivationWords*>(ws.codes), ws.scales, status, slot_base,
+                                 slot_stride, gate.expert_rows, gate.experts, width};
+    const dim3 grid(gate.expert_rows, slots);
+    if (gate.view.bits == 4U) STRIX_HIP_LAUNCH_GGL(Wave32, kb::routed_glu_valu<4U>, grid, dim3(32U), 0U, stream, args);
+    else STRIX_HIP_LAUNCH_GGL(Wave32, kb::routed_glu_valu<6U>, grid, dim3(32U), 0U, stream, args);
+    return hipGetLastError();
+}
+
 hipError_t routed_down(const BoundMatrix& down, const float* slot_base, std::size_t slot_stride, const std::uint32_t* routes,
                        const float* route_weights, unsigned slots, float* accumulation, hipStream_t stream) {
     if (!matrix_admitted(down) || !slot_base || !routes || !route_weights || !accumulation || slots == 0U ||

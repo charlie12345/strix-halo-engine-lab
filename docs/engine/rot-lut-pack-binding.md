@@ -40,8 +40,8 @@ A pack may cover any subset of the offered matrices; the others keep their store
 | Site | Width used by the Qwen plan | Decode rows served | Kept on stored weights |
 |---|---|---|---|
 | Vocabulary head | 4-bit | single row, known windows, served cohorts | fused greedy head forms fall back to the unfused launch |
-| Routed experts (gate, up, down banks) | 4-bit | single row (per-token chain); decode windows and served cohorts of 2 to 128 rows (grouped step, below) | A8 expert configurations, full-T prefill |
-| Shared expert, dense projections of the q8-rows family | 6-bit | 1 to 16 rows | paired-store forms, more than 16 rows, prefill |
+| Routed experts (gate, up, down banks) | 4-bit | single row (per-token chain); decode windows and served cohorts of 2 to 128 rows (grouped step, below), under the exact and the A8 expert configurations | full-T prefill, prompt rows under the reference scope |
+| Shared expert, dense projections of the q8-rows family | 6-bit | 1 to 64 rows | paired-store forms, more than 64 rows, prefill |
 
 Prompt prefill always evaluates the stored weights. A site that cannot be served while a pack is bound keeps its
 incumbent weights and writes one `strix-decline/v1` record (`lever=rot_lut_pack`) with the site and the reason.
@@ -74,13 +74,22 @@ of the exact window union (touched experts, pair lists, status), in `src/moe_cor
 - Pairs run in unrolled groups of four inside a pass; a position past the pass repeats the group's first pair and
   stores nothing. The group size is a compile-time constant of the trait and is not tuned on the device yet.
 
-The binding is to the exact routed profile (no A8 expert arithmetic configured), which is the route a pack is
-admitted on. An A8 expert configuration is a different numerical profile and keeps its incumbent kernels, with one
-decline record.
+An explicitly bound pack takes precedence over the A8 expert arithmetic: under an A8 expert configuration a layer
+whose three banks are bound runs the pack on the plain step and runs its decode windows and cohort unions as the
+grouped step above (same retained union workspace; the rows are viewed without the A8 operands), instead of the A8
+union. A layer the pack cannot serve there (a cohort union outside 4 to 128 rows, a window outside R2 / R4 / R8, no
+[gate, up] slots in the step's temporary) keeps the A8 kernels with one decline record.
+
+The plain step evaluates gate, up and the family's activation in one launch after the input stage
+(`routed_glu_valu` in `src/core/lowprec_hip/rot_lut_bound_kernels.hpp`): the two routed chains of an output share one
+read of the activation words, and lane 0 stores the activation where the gate went and the up value after it, the
+bytes of the separate gate, up and activation launches (the gate stays raw while the step's status reports an invalid
+route, as the separate activation leaves it). A gate / up bank pair of two widths keeps the separate launches.
 
 Device parity fixture: `strix-hip-moe-rot-lut-rows-probe-tests` compares the grouped step with the per-token chain
 of every row byte for byte on random banks (windows of 2, 4 and 8 rows, cohorts of 8 to 32 and 128 rows, both
-widths). It needs a device and is not run yet.
+widths), and the per-token chain's fused gate / up / activation launch with its separate launches. It needs a device
+and is not run yet.
 
 ## Identity and receipts
 

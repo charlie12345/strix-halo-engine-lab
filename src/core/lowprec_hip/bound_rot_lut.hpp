@@ -6,7 +6,7 @@
 //   hip_rot_lut::integer_rows    per segment: rows_valu for 1 .. 4 rows, tile_iu8 above (one identity);
 //   rot_lut_store_kernel<Site>   Site::store(out, row, value) for every element: the site's own epilogue.
 // Not taken by head-input and paired-store sites (their store reads more than one projection result), by sites wider
-// than kMaxBoundRows rows (prompt rows and wide unions keep the stored weights), or while a graph emitter names its
+// than kMaxBoundRows (64) rows (wider prompt rows and unions keep the stored weights), or while a graph emitter names its
 // kernels through the INT4 launch observer. Such a launch of a bound matrix is one strix-decline/v1 row per site form.
 // Compiled only into translation units that define STRIX_Q8_ROWS_ROT_LUT (the engine launchers that link the
 // binding); every other includer of hip_q8_rows_gemv.hpp is unchanged.

@@ -2033,11 +2033,11 @@ void lm_head_known_window_rows_launch(std::span<const ExecutionDispatchContext> 
     for (std::size_t r = 0; r < rows.size(); ++r)
         lowbit_iu4::tap_input(p.weights, p.views.input[r], h, true, stream);
     if (rot_lut_head_bound(p.weights, h, v)) {
-        // Every window and cohort piece on the pack evaluation (launch_lm_head_rows_up_to_16 takes it).
-        for (std::size_t first = 0; first < rows.size(); first += hip_rot_lut::kMaxBoundRows) {
-            const auto n = static_cast<unsigned>(std::min<std::size_t>(hip_rot_lut::kMaxBoundRows, rows.size() - first));
-            launch_lm_head_rows_up_to_16(n, p.piece(first, n), p.weights, h, v, stream);
-        }
+        // Every window and cohort row on the pack evaluation straight from the host row table, in launches of
+        // hip_rot_lut::kMaxBoundRows rows (tile_iu8_multi: one weight read per 64 rows; each row's logits the bits of
+        // the one-row launch).
+        if (!launch_rot_lut_head_rows(p.input.data(), p.output.data(), rows.size(), p.weights, h, v, stream))
+            throw std::logic_error("known-window rot-lut LM head rows: the bound head disappeared");
         check_hip(hipGetLastError(), "known-window rot-lut LM head rows launch");
         return;
     }

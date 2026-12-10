@@ -489,7 +489,7 @@ int main(int argc,char** argv) try {
     if(argc==3&&std::string_view(argv[1])=="single-read-window") {
         const auto count=static_cast<unsigned>(std::stoul(argv[2]));
         require(count==16U||count==32U,"single-read fixture rows must be 16 or 32");
-        const bool packed=envcfg::flag("STRIX_MOE_WINDOW_SINGLE_READ",true);  // the launcher default
+        const bool packed=envcfg::flag("STRIX_MOE_WINDOW_SINGLE_READ",false);  // the launcher default
         // The launcher's singleton form (single-read only): the receipt names whether the arm ran it.
         const bool singleton=packed&&envcfg::flag("STRIX_MOE_WINDOW_SINGLETON",false);
         require(!moe_q4k_a8::wmma_window_enabled(),"single-read fixture requires the float window");

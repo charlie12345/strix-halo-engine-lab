@@ -3410,8 +3410,9 @@ void known_moe_rows_enqueue(std::span<const ExecutionDispatchContext> rows,
     }
     const auto& first = *p.rows[0].quantized;
     if (first.a8_down_request) { window.down_type = first.a8_down_request->weight_type; window.down_weights = p.a8_down[0].weights; }
-    // Default on for admitted 16/32-row float windows (served C8 union faster, ids equal); =0 restores the G2 grid.
-    static const bool single_read = envcfg::flag("STRIX_MOE_WINDOW_SINGLE_READ", true);
+    // Opt-in (STRIX_MOE_WINDOW_SINGLE_READ=1) for admitted 16/32-row float windows until it is qualified on this
+    // tree (device identity, then timing); off keeps the G2 grid.
+    static const bool single_read = envcfg::flag("STRIX_MOE_WINDOW_SINGLE_READ", false);
     window.single_read = single_read && moe::routed_window_single_read_supported(
         count, !first.a8_down_request, moe_q4k_a8::wmma_window_enabled());
     // Opt-in (STRIX_MOE_WINDOW_SINGLETON=1) until the device identity and timing receipt: single-read batches of one
@@ -4640,9 +4641,9 @@ bool moe_experts_known_window_wmma_q51_cohort(const HipMoeExpertsLauncherConfig&
 }
 bool moe_experts_known_window_q51_cohort(const HipMoeExpertsLauncherConfig& config, std::size_t rows) {
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
-    // Default on since dead routed blocks skip the status scan (served C8 faster, ids equal);
-    // STRIX_MOE_COHORT_UNION_CSR=0 restores per-chunk routed experts.
-    static const bool csr = strix::envcfg::flag("STRIX_MOE_COHORT_UNION_CSR", true, strix::EnvFlagMatch::exact);
+    // Opt-in (STRIX_MOE_COHORT_UNION_CSR=1) until the served C8 round is measured again on this tree; off keeps
+    // per-chunk routed experts.
+    static const bool csr = strix::envcfg::flag("STRIX_MOE_COHORT_UNION_CSR", false, strix::EnvFlagMatch::exact);
     const bool profile = config.q4k_a8g32_gate_up && config.grouped_exact_q51_down && config.q51_slot_parallel_down &&
         config.deferred_moe_status && config.activation==HipActivationStorage::bf16 &&
         !config.a8_down_q51 && !config.a8_down_q80;

@@ -101,6 +101,11 @@ struct PostMixDrafterBinding {
     // the burst gears of `width_planner` (when it is set) bounding the ids one pass proposes, and the arbitration
     // between this source and the window owner's own drafts by measured tokens per ms. Scheduling only.
     bool width_adapt = false;
+    // Pass carry of the speculation arm (block_proposal.hpp, block-pass-carry-v1): with `width_adapt` and the gears
+    // of `width_planner`, one pass drafts the gear's ids and the ids past the route's widest verify window are the
+    // next cycle's candidates when the window accepted every id and the target's next id is the drafted one.
+    // Scheduling only. Off: a pass drafts what one window takes.
+    bool pass_carry = false;
     // Optional images of the drafter's projection matrices (packed_projector.hpp), owned by the caller and alive for
     // the drafter's lifetime. nullptr: the drafter uploads and runs its BF16 matrices.
     PackedProjector* projector = nullptr;

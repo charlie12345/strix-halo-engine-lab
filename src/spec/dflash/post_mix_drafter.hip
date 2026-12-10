@@ -150,6 +150,7 @@ struct PostMixDrafter::Impl {
         if (b.width_adapt && b.width_planner) {
             out.burst = b.width_planner->burst;
             out.max_block = b.width_planner->block;
+            out.carry = b.pass_carry;
         }
         return out;
     }
@@ -228,7 +229,11 @@ void SpeculationOps::draft(std::uint32_t depth, std::vector<std::uint32_t>& out)
     ++self->width.planned;
     // At least one proposal: a round without one is left to the owner's drafts and costs the drafter its step.
     const auto keep = std::max<std::size_t>(1U, std::min<std::size_t>(plan.width.draft_count, out.size()));
-    if (keep >= out.size()) return;
+    // The plan prices one verify launch of the route, so it never keeps more than the route's widest window. A pass
+    // that drafted past that window (the pass carry of block_proposal.hpp) is cut only when the plan shortens the
+    // window itself; a plan that keeps the whole window leaves the ids past it to the controller.
+    const std::size_t window = planner.config().solo_verify_rows - 1U;
+    if (keep >= std::min(out.size(), std::max<std::size_t>(window, 1U))) return;
     ++self->width.would_cut;
     self->width.rows_cut += out.size() - keep;
     if (!self->width_cut) return;

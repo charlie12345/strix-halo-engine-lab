@@ -176,6 +176,11 @@ the ids equal those of the same command without `--dflash`.
   between the block drafter and the MTP drafts by measured tokens per millisecond. The route's
   widest verify window has 8 rows, so the B16 gear drafts 7 ids there. B16 policy coverage
   in host fixtures does not establish a native 16-row verifier or device token parity.
+- `STRIX_DFLASH_PASS_CARRY=1` (opt-in, default off) lets the B16 gear draft its 15 ids in one
+  pass on that route: the window verifies 7 and, when it accepts them all and the target's next
+  id is the drafted one, the next window verifies the other 7 with no second pass
+  ([pass carry](../engine/speculative/burst-depth-and-block-drafter-contract.md#pass-carry)).
+  Both launches are the route's 8-row owner. No device receipt exists yet.
 - Every one of these changes proposals only: generated ids are the target's own.
 - Record at exit: `strix-dflash-head/v1` (the head, shortlist passes, full passes and the
   reason of each fallback, hit rate, planned and applied width cuts, block rows tapped).

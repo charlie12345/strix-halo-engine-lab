@@ -23,6 +23,9 @@ namespace strix {
 // Adaptive verify width of an external block proposal (STRIX_DFLASH_WIDTH_ADAPT, default on; 0 restores the probe
 // of every unmeasured width and the ranking by each owner's own samples). Read once per process.
 [[nodiscard]] bool mtp_external_width_adapt_default();
+// Pass carry of an external block proposal source (STRIX_DFLASH_PASS_CARRY, default off): a drafter pass wider than
+// the route's widest verify window keeps its remaining ids for the next cycle (strix/spec/dflash/block_proposal.hpp).
+[[nodiscard]] bool mtp_external_pass_carry_default();
 // Cost estimate of one window owner (or of a serial row per emitted token), from cycle wall-time samples.
 // legacy: EMA (alpha 0.25), each sample capped at twice the estimate; the first sample sets it.
 // robust: the last 8 samples; with fewer than 3 the minimum (a provisional estimate a single slow sample cannot

@@ -145,4 +145,44 @@ struct UploadDecision {
     return {UploadOrder::before_model, "fits before the model"};
 }
 
+// How the pack file is read for the device copies.
+struct UploadOptions {
+    // Release the page cache of the pack file as its matrices reach the device and when the upload ends
+    // (STRIX_ROT_LUT_RELEASE_PAGE_CACHE, default on). Hints only: the copies and their checks are the same.
+    bool release_page_cache = true;
+};
+
+// What a bound pack holds beside its model, in bytes: the device copies, the pack file they were read from and how
+// much of that file's page cache was released after the copies, and the stored tensors the copies stand in for.
+// Stored tensors are released only where no site reads them; prompt rows read every bound tensor today, so
+// stored_released_bytes is 0 and the stored tensors stay registered (strix/hip_rot_lut_manifest_binding.hpp).
+struct ResidencyAccount {
+    std::uint64_t pack_device_bytes = 0;
+    std::uint64_t pack_file_bytes = 0, pack_cache_released_bytes = 0;
+    std::uint64_t stored_resident_bytes = 0, stored_released_bytes = 0;
+
+    // Page cache the pack file may still hold after the upload.
+    [[nodiscard]] constexpr std::uint64_t pack_cache_kept_bytes() const noexcept {
+        return pack_file_bytes > pack_cache_released_bytes ? pack_file_bytes - pack_cache_released_bytes : 0U;
+    }
+    // Device-visible bytes of the bound sites while serving: the pack copies and the stored tensors beside them.
+    [[nodiscard]] constexpr std::uint64_t device_visible_bytes() const noexcept {
+        return pack_device_bytes > UINT64_MAX - stored_resident_bytes ? UINT64_MAX : pack_device_bytes + stored_resident_bytes;
+    }
+    // Host memory the upload gives back (reclaimable page cache), and device-visible memory it gives back.
+    [[nodiscard]] constexpr std::uint64_t host_saved_bytes() const noexcept {
+        return pack_cache_released_bytes < pack_file_bytes ? pack_cache_released_bytes : pack_file_bytes;
+    }
+    [[nodiscard]] constexpr std::uint64_t device_saved_bytes() const noexcept { return stored_released_bytes; }
+};
+// The one-line accounting of the startup stream.
+[[nodiscard]] inline std::string residency_line(const ResidencyAccount& a) {
+    const auto n = [](std::uint64_t v) { return std::to_string(v); };
+    return "rot-lut residency: pack device bytes " + n(a.pack_device_bytes) + "; pack file bytes " + n(a.pack_file_bytes) +
+           ", page cache released " + n(a.host_saved_bytes()) + ", kept " + n(a.pack_cache_kept_bytes()) +
+           "; stored tensors resident " + n(a.stored_resident_bytes) + " (prompt rows and unserved sites read them), released " +
+           n(a.stored_released_bytes) + "; device-visible " + n(a.device_visible_bytes()) + "; saved host " +
+           n(a.host_saved_bytes()) + ", device " + n(a.device_saved_bytes());
+}
+
 }  // namespace strix::rot_lut_manifest

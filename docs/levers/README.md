@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2051. Undocumented: 948. Unreferenced candidates: 201.
+Switches: 2052. Undocumented: 948. Unreferenced candidates: 201.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -2028,6 +2028,7 @@ Removal candidates, not proven dead.
 | `STRIX_RESIDUAL_BANK_BATCH` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_RESIDUAL_CONTROLLER_FUSED` | flag | on | unclassified | `docs/models/inkling2-mini/README.md` |
 | `STRIX_ROT_LUT_PACK` | text | site | fast | `docs/engine/family-multipliers.md` |
+| `STRIX_ROT_LUT_RELEASE_PAGE_CACHE` | flag | on | unclassified | `docs/engine/rot-lut-pack-binding.md` |
 | `STRIX_ROT_LUT_ROWS_FUSED` | flag | on | unclassified | `docs/engine/rot-lut-pack-binding.md` |
 | `STRIX_ROT_LUT_SOURCE` | text | site | unclassified | `docs/engine/rot-lut-pack-binding.md` |
 | `STRIX_ROT_LUT_UPLOAD_EARLY` | flag | on | unclassified | `docs/engine/rot-lut-pack-binding.md` |

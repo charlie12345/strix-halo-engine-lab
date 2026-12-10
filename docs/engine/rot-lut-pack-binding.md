@@ -135,7 +135,26 @@ pages (an invalidated registration evicts the queues of the process until it is 
 both fit, or with `STRIX_ROT_LUT_UPLOAD_EARLY=0`, the pack is uploaded after the model as before, behind the same
 admission check. The startup stream prints the order and its reason, and the receipt carries `upload_order`
 (`before_model` or `after_model`). Same copies, same registry and same bits in either order; the effect on queue
-evictions is not measured yet.
+evictions is not measured yet. The early order is the default whenever a pack is bound.
+
+Page cache of the pack file. Reading the pack leaves the whole file in the page cache: a second host copy of the
+bytes the device copies hold. The upload therefore maps, checks and copies one matrix at a time and releases that
+matrix's pages once it is on the device; the closing identity scan releases behind itself, and the file is released
+whole when the upload ends. In the early order the cache is gone before the model is registered. These are cache
+hints (`madvise` and `posix_fadvise`): no stored byte, copy, check or result changes, and
+`STRIX_ROT_LUT_RELEASE_PAGE_CACHE=0` keeps the cache as before. The stored model tensors are not part of this: they
+are the model's registered backing and prompt rows read them (table above), so none is released.
+
+The startup stream closes the binding with one accounting line, and the receipt carries the same sizes
+(`resident_bytes`, `stored_resident_bytes`, `stored_released_bytes`, `pack_file_bytes`,
+`page_cache_released_bytes`):
+
+```text
+rot-lut residency: pack device bytes D; pack file bytes F, page cache released R, kept F-R; stored tensors
+resident S (prompt rows and unserved sites read them), released 0; device-visible D+S; saved host R, device 0
+```
+
+`released` counts the bytes the kernel accepted the hint for, not pages observed leaving the cache.
 
 ## Identity and receipts
 

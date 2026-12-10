@@ -22,6 +22,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -146,6 +147,12 @@ public:
     //   bind:   registers copy i under originals[i], in target order. Throws std::invalid_argument when the count
     //           differs, an address is null or already bound, or the object was bound before.
     [[nodiscard]] static std::shared_ptr<Residency> upload(std::span<const BindTarget> targets, std::string tag);
+    //   upload, one target at a time: target(i) is asked for once copy i - 1 is on the device and done(i) runs once
+    //           copy i is (the host bytes of target i are not read after it; `done` may be empty). An owner that
+    //           reads its pack from a file maps, copies and releases one matrix at a time this way, so the host
+    //           never holds the pages of the whole pack beside its device copies. Same copies in the same order.
+    [[nodiscard]] static std::shared_ptr<Residency> upload(std::size_t count, const std::function<BindTarget(std::size_t)>& target,
+                                                           const std::function<void(std::size_t)>& done, std::string tag);
     void bind(std::span<const void* const> originals);
 
     [[nodiscard]] const std::vector<Copy>& copies() const noexcept { return copies_; }
@@ -155,6 +162,7 @@ public:
     [[nodiscard]] static std::string launch_counts_json();
 
 private:
+    void append(const BindTarget& target);  // the device copy of one target (upload)
     std::vector<Copy> copies_;
     std::vector<std::shared_ptr<const BoundMatrix>> uploaded_;  // copy i between upload and bind
     std::uint64_t bytes_ = 0;

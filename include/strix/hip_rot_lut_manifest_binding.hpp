@@ -13,6 +13,13 @@
 // address) and bind_manifest_pack registers them once the binding does. load_manifest_pack is both, after the model:
 // the order before. rot_lut_manifest::upload_order decides (STRIX_ROT_LUT_UPLOAD_EARLY=0 keeps the order before).
 // Same copies, same registry, same bits in either order.
+//
+// Page cache. Reading the pack fills the page cache with the whole file, a second host copy of what the device then
+// holds. With UploadOptions::release_page_cache (the default; STRIX_ROT_LUT_RELEASE_PAGE_CACHE=0 keeps the cache) the
+// upload maps, checks, copies and releases one matrix at a time, the closing identity scan releases behind itself, and
+// the file is released whole at the end: the cache the pack leaves is gone before the model is registered (early
+// order) or before the engine's next reservations (late order). Hints only: no stored byte, copy or check changes.
+// The stored model tensors are not released: they are the model's registered backing and prompt rows read them.
 // Home: shared (HIP backend binding).
 #include "strix/hip_rot_lut_binding.hpp"
 #include "strix/model_runtime_binding.hpp"
@@ -35,11 +42,18 @@ public:
     std::uint64_t stored_bytes = 0;
     rot_lut_manifest::UploadOrder order = rot_lut_manifest::UploadOrder::after_model;
     double seconds = 0.0;
+    // The pack file read for the copies, and the bytes of it whose page cache was released after them.
+    std::uint64_t pack_file_bytes = 0, page_cache_released_bytes = 0;
 
+    // The byte accounting of this binding (rot_lut_manifest::residency_line prints it).
+    [[nodiscard]] rot_lut_manifest::ResidencyAccount account() const noexcept {
+        return {device_bytes, pack_file_bytes, page_cache_released_bytes, stored_bytes, 0U};
+    }
     // The device copies as owner views (category "rot_lut_pack") pinned by `owner`, which must be this object.
     [[nodiscard]] UmaOwnerInventory owner_inventory(std::shared_ptr<const ManifestResidency> owner) const;
     // `  "rot_lut_pack":{...},\n`: the plan receipt plus the resident matrices, their device bytes, the bytes of the
-    // stored tensors that stay resident beside them, the upload order and the upload time.
+    // stored tensors that stay resident beside them (and of those released: none), the pack file bytes and the bytes
+    // of its page cache released, the upload order and the upload time.
     [[nodiscard]] std::string receipt_json() const;
 };
 
@@ -51,11 +65,14 @@ public:
     std::vector<std::string> names;           // its name, for the refusals of bind_manifest_pack
     std::string tag, content_identity, plan_receipt;
     double seconds = 0.0;
+    std::uint64_t pack_file_bytes = 0, page_cache_released_bytes = 0;
 };
+using rot_lut_manifest::UploadOptions;
 
 // Throws std::invalid_argument when a pack entry fails its checks or the pack changed while it was read,
 // std::runtime_error on a HIP failure. The pack file is read here (every planned payload is verified).
-[[nodiscard]] std::shared_ptr<ManifestUpload> upload_manifest_pack(const rot_lut_manifest::Plan& plan);
+[[nodiscard]] std::shared_ptr<ManifestUpload> upload_manifest_pack(const rot_lut_manifest::Plan& plan,
+                                                                   UploadOptions options = {});
 // Registers the copies under the device addresses `binding` gives their tensors (`order` is recorded in the
 // receipt). Throws std::invalid_argument when the binding has no resident tensor for a planned matrix.
 [[nodiscard]] std::shared_ptr<const ManifestResidency> bind_manifest_pack(
@@ -63,6 +80,7 @@ public:
     rot_lut_manifest::UploadOrder order = rot_lut_manifest::UploadOrder::before_model);
 // Both, against an existing binding (the tensors are checked before the pack is read).
 [[nodiscard]] std::shared_ptr<const ManifestResidency> load_manifest_pack(const rot_lut_manifest::Plan& plan,
-                                                                          const ModelRuntimeBinding& binding);
+                                                                          const ModelRuntimeBinding& binding,
+                                                                          UploadOptions options = {});
 
 }  // namespace strix::hip_rot_lut

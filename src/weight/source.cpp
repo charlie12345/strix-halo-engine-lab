@@ -120,6 +120,26 @@ public:
         (void)range;
 #endif
     }
+    std::uint64_t release(ByteRange range) const noexcept override {
+#if defined(__linux__)
+        if (range.offset > size_ || range.bytes > size_ - range.offset) return 0;
+        const long page_size = ::sysconf(_SC_PAGESIZE);
+        if (page_size <= 0) return 0;
+        const auto pages = whole_pages(range, static_cast<std::uint64_t>(page_size));
+        if (pages.bytes == 0U) return 0;
+        std::shared_ptr<const FileMap> mapping;
+        try { const std::lock_guard lock(mutex_); mapping = mapping_; } catch (...) { return 0; }
+        // A shared read-only file mapping: the pages are found in the file again on the next access.
+        if (mapping && mapping->valid())
+            (void)::madvise(const_cast<std::uint8_t*>(mapping->data()) + pages.offset, static_cast<std::size_t>(pages.bytes),
+                            MADV_DONTNEED);
+        return ::posix_fadvise(fileno(file_), static_cast<off_t>(pages.offset), static_cast<off_t>(pages.bytes),
+                               POSIX_FADV_DONTNEED) == 0 ? pages.bytes : 0;
+#else
+        (void)range;
+        return 0;
+#endif
+    }
     std::string shard_name() const override { return shard_; }
     Status read(ByteRange range,std::span<Byte> out) const override {
         if (range.offset>size_ || range.bytes>size_-range.offset || range.bytes!=out.size())
@@ -201,6 +221,7 @@ public:
     Digest256 identity() const override{return source_->identity();}
     std::string shard_name() const override{return shard_;}
     void discard(ByteRange range) const noexcept override{source_->discard(range);}
+    std::uint64_t release(ByteRange range) const noexcept override{return source_->release(range);}
     const Source& inner() const noexcept { return *source_; }
 };
 class MemorySource final : public Source {

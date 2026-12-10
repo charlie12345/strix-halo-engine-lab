@@ -113,8 +113,16 @@ public:
     // V2 header/payload hash, or the V3 declared whole-file digest (verify_identity checks it).
     [[nodiscard]] const Digest256& identity() const { return identity_; }
     [[nodiscard]] const Digest256& checkpoint() const { return checkpoint_; }
-    // Re-read the same opened source after staging to confirm the admitted content.
-    [[nodiscard]] Status verify_identity() const;
+    // Re-read the same opened source after staging to confirm the admitted content. release_cache: the scan leaves
+    // no page cache behind it (Source::release in windows as it advances; the same digest).
+    [[nodiscard]] Status verify_identity(bool release_cache = false) const;
+    // Bytes of the opened pack file (0: not opened).
+    [[nodiscard]] std::uint64_t file_bytes() const noexcept { return file_ ? file_->size() : 0U; }
+    // Page-cache hints for payload that was copied to its consumer (Source::release): one entry's payload, or the
+    // whole file. They return the bytes the hint was accepted for. Nothing stored changes; a later map_tensor reads
+    // the file again (the entry's digest check ran once and is not repeated).
+    std::uint64_t release_tensor(std::string_view tensor) const noexcept;
+    std::uint64_t release_file() const noexcept;
     // Buffered integrity scan keeps the process working set independent of pack size.
     [[nodiscard]] Status verify_payloads() const;
     // No entry for the tensor: ok with nullopt. An entry that disagrees with the request or the complete source

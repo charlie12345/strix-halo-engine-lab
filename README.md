@@ -446,6 +446,9 @@ models do not take images yet. Details: [image input](docs/engine/vision.md).
 - Every default has a measured gain and an off switch ([optimizations](docs/optimizations.md)).
 - Adding a model: [docs/engine/adding-a-model.md](docs/engine/adding-a-model.md).
 - Map of the shared cores and which model uses each: [docs/engine/shared-cores.md](docs/engine/shared-cores.md).
+- Native low-bit weight format for Strix Halo: [rot-lut4 / rot-lut6](docs/formats/rot-lut.md) (rotated rows, per-matrix
+  level table, quarter-octave tiers, checkpoint-bound packs). Pack tools and kernels are in place; engine binding and
+  the quality gate are pending.
 
 ## Documentation
 
@@ -454,6 +457,7 @@ models do not take images yet. Details: [image input](docs/engine/vision.md).
 | Start | [getting started](docs/getting-started/README.md) · [engine reference](docs/getting-started/engine-reference.md) · [reproduce](docs/reproduce.md) |
 | Models | [Qwen Flash-Next](docs/models/qwen3.8/README.md) · [Qwen 27B](docs/models/qwen3.8-27b/README.md) · [Hy4-flash](docs/models/hy4-flash/README.md) · [DeepSeek](docs/models/deepseek-v4.1/README.md) · [MiniMax](docs/models/minimax-m3.1/README.md) · [GLM](docs/models/glm-5.3/README.md) · [Nemotron](docs/models/nemotron-3.5-bolt-e4b/README.md) · [MiniMax H3](docs/models/minimax-h3/README.md) · [families](docs/models/model-families.md) |
 | Pair and serving | [pair](docs/pair.md) · [pair setup](docs/pair-setup.md) · [serving](docs/serving.md) · [discrete GPU](docs/discrete-gpu.md) |
+| Weight formats | [rot-lut4 / rot-lut6](docs/formats/rot-lut.md) · [weight formats](docs/engine/weight-formats.md) · [trellis (EXL3) codec](docs/engine/kernels/trellis-codec.md) · [calibrated low-bit packs](docs/engine/lowbit-calibration.md) |
 | Switches | [toggles](docs/toggles.md) · [optimizations](docs/optimizations.md) ([JSON](docs/optimizations.json)) |
 | Numbers | [performance](docs/performance.md) · [measured gains](docs/measured-gains.md) · [methodology](docs/methodology.md) |
 | Internals | [architecture](docs/architecture/README.md) · [shared cores](docs/engine/shared-cores.md) · [decision register](docs/decisions/decision-register.md) · [implementation status](docs/reference/implementation-status.md) · [sources](docs/reference/sources-ledger.md) |

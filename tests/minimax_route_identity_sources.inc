@@ -333,7 +333,7 @@
 {"src/moe_core/hip_moe_prefill_g3.inc", 0xd907dfa8b0d46c6bULL},
 {"src/moe_core/hip_moe_prefill_p1.inc", 0xa7428979e4d58c7dULL},
 {"src/moe_core/hip_moe_prefill_p1da16.inc", 0x091be5b8b77cbcb5ULL},
-{"src/moe_core/hip_moe_rot_lut_rows.inc", 0xee76bd0e967a7e87ULL},
+{"src/moe_core/hip_moe_rot_lut_rows.inc", 0x59403dcce039f891ULL},
 {"src/moe_core/hip_moe_wave_rows.inc", 0x99ca9d8d275fd565ULL},
 {"src/moe_core/hip_prefill_wide_tile.hpp", 0xe73a5c4cfe08b98eULL},
 {"src/moe_core/int4_layer_policy.hpp", 0x907bf99b08c9a6d6ULL},

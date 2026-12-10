@@ -2980,6 +2980,40 @@ static int run_decode_entry(
     };
     std::optional<strix::serve::MemoryCensus> census_before_load;
     if (serve_census_on) census_before_load = serve_census("before_load", {});
+    // rot-lut pack (--rot-lut-pack, strix/hip_rot_lut_manifest_binding.hpp): planned against the manifest (family
+    // sites: strix/qwen_rot_lut.hpp). Its device copies need no model address, so they are made here, before the
+    // model is registered, when the pack and the model backing both fit the observed headroom
+    // (rot_lut_manifest::upload_order; STRIX_ROT_LUT_UPLOAD_EARLY=0 keeps the upload after the model): the largest
+    // allocation beside the model then never reclaims or compacts memory under registered model pages. The copies
+    // are registered under their tensors' addresses further down, in the place the upload had before.
+    std::optional<strix::rot_lut_manifest::Plan> rot_lut_plan;
+    std::shared_ptr<strix::hip_rot_lut::ManifestUpload> rot_lut_upload;
+    if (!options.rot_lut_pack.empty()) {
+        if (strix::model_content_identity_hex(strix::pack_content_identity(options.rot_lut_pack)) !=
+                options.product_profile.rot_lut_pack_identity)
+            throw std::invalid_argument("rot-lut pack changed after profile resolution");
+        strix::weight::Digest256 checkpoint{};
+        checkpoint.bytes = strix::sha256_file_content(options.rot_lut_source, strix::FileHashPolicy::cached).bytes;
+        rot_lut_plan = strix::rot_lut_manifest::plan(manifest, &strix::qwen_rot_lut_site, options.rot_lut_pack, checkpoint,
+            strix::rot_lut_manifest::tier_of(strix::profile::name(options.product_profile.profile)));
+        strix::rot_lut_manifest::UploadFacts facts;
+        facts.early_requested = strix::envcfg::flag("STRIX_ROT_LUT_UPLOAD_EARLY", true);
+        facts.pack_device_bytes = rot_lut_plan->binding.device_bytes;
+        const auto backing = strix::plan_hip_model_residency_reservation(mapped, manifest, residency_policy);
+        facts.model_backing_bytes = backing.registered_alias_bytes > UINT64_MAX - backing.copied_reserved_bytes ?
+            UINT64_MAX : backing.registered_alias_bytes + backing.copied_reserved_bytes;
+        strix::decode_cli::PrefillCapabilities caps;
+        const auto free = strix::decode_cli::observe_prefill_memory(caps);
+        facts.host_available = free.available;
+        facts.device_limit = free.gtt_limit;
+        facts.device_used = free.gtt_used;
+        const auto decision = strix::rot_lut_manifest::upload_order(facts);
+        std::cerr << "rot-lut pack upload: " << strix::rot_lut_manifest::upload_order_name(decision.order) << " ("
+                  << decision.reason << "), " << facts.pack_device_bytes << " device bytes, model backing "
+                  << facts.model_backing_bytes << " bytes\n";
+        if (decision.order == strix::rot_lut_manifest::UploadOrder::before_model)
+            rot_lut_upload = strix::hip_rot_lut::upload_manifest_pack(*rot_lut_plan);
+    }
     auto model_owner = std::make_shared<strix::HipModelResidency>(
         strix::HipModelResidency::create(mapped_owner, manifest, generations, residency_policy));
     auto& model_residency = *model_owner;
@@ -3149,29 +3183,25 @@ static int run_decode_entry(
         views.insert(views.end(), inventory.pinned_views.begin(), inventory.pinned_views.end());
         shared_model_inventory = strix::build_uma_owner_inventory(views);
     }
-    // rot-lut pack (--rot-lut-pack, strix/hip_rot_lut_manifest_binding.hpp): planned against the manifest (family
-    // sites: strix/qwen_rot_lut.hpp), admitted against shared storage like the copies above, then uploaded and
-    // registered before any kernel plan. The stored tensors stay resident: prompt rows and unserved sites read them.
+    // rot-lut pack (planned above): admitted against shared storage like the copies above, then registered before any
+    // kernel plan -- the copies made before the model, or uploaded here when they were not. The stored tensors stay
+    // resident: prompt rows and unserved sites read them (stored_resident_bytes in the receipt).
     std::shared_ptr<const strix::hip_rot_lut::ManifestResidency> rot_lut_owner;
-    if (!options.rot_lut_pack.empty()) {
-        if (strix::model_content_identity_hex(strix::pack_content_identity(options.rot_lut_pack)) !=
-                options.product_profile.rot_lut_pack_identity)
-            throw std::invalid_argument("rot-lut pack changed after profile resolution");
-        strix::weight::Digest256 checkpoint{};
-        checkpoint.bytes = strix::sha256_file_content(options.rot_lut_source, strix::FileHashPolicy::cached).bytes;
-        const auto plan = strix::rot_lut_manifest::plan(manifest, &strix::qwen_rot_lut_site, options.rot_lut_pack, checkpoint,
-            strix::rot_lut_manifest::tier_of(strix::profile::name(options.product_profile.profile)));
+    if (rot_lut_plan) {
+        const auto& plan = *rot_lut_plan;
         (void)strix::plan_uma_reservation_growth(shared_model_inventory, plan.binding.device_bytes, 0U,
             {options.model_retained_budget, options.model_setup_peak_budget});
-        {
+        if (rot_lut_upload) {
+            rot_lut_owner = strix::hip_rot_lut::bind_manifest_pack(std::move(rot_lut_upload), model_residency.binding());
+        } else {
             strix::decode_cli::PrefillCapabilities caps;
             const auto free = strix::decode_cli::observe_prefill_memory(caps);
             if ((free.available && plan.binding.device_bytes > *free.available) ||
                 (free.gtt_limit && free.gtt_used && (*free.gtt_used > *free.gtt_limit ||
                     plan.binding.device_bytes > *free.gtt_limit - *free.gtt_used)))
                 throw std::runtime_error("rot-lut pack matrices exceed available UMA/GTT");
+            rot_lut_owner = strix::hip_rot_lut::load_manifest_pack(plan, model_residency.binding());
         }
-        rot_lut_owner = strix::hip_rot_lut::load_manifest_pack(plan, model_residency.binding());
         const auto inventory = rot_lut_owner->owner_inventory(rot_lut_owner);
         auto views = shared_model_inventory.pinned_views;
         views.insert(views.end(), inventory.pinned_views.begin(), inventory.pinned_views.end());
@@ -3184,7 +3214,10 @@ static int run_decode_entry(
         loaded_owner_content.push_back(loaded);
         std::cerr << "rot-lut pack " << rot_lut_owner->tag << " (" << strix::weight::rot_lut::tier_name(plan.tier) << "): "
                   << rot_lut_owner->matrices << " matrices, " << rot_lut_owner->device_bytes << " device bytes in "
-                  << rot_lut_owner->seconds << " s; " << plan.receipt << "\n";
+                  << rot_lut_owner->seconds << " s (" << strix::rot_lut_manifest::upload_order_name(rot_lut_owner->order)
+                  << "); the stored tensors they replace stay resident for prompt rows and unserved sites: "
+                  << rot_lut_owner->stored_bytes << " bytes; " << plan.receipt << "\n";
+        rot_lut_plan.reset();
     }
     if (options.qwen_head_q4) {
         const auto& h = *onfly_i4_owner;

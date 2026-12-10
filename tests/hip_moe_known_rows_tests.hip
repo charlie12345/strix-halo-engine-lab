@@ -1,4 +1,7 @@
 #include "strix/known_window_cohort.hpp"
+#include "strix/cohort_step_plan.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/moe/routed_window_batch.hpp"
 #include "strix/dispatch_resources.hpp"
 #include "strix/execution_arena.hpp"
 #include "strix/execution_io.hpp"
@@ -263,7 +266,7 @@ template<unsigned H,unsigned E,unsigned I=640U,unsigned K=10U> struct Fixture {
             require(got==static_cast<std::uint16_t>(b>>16U),"commit + combine row differs from BF16(shared + routed)");
         }
     }
-    void check_csr() const {
+    void check_csr(bool packed_batches=false, unsigned batch_cap=0U) const {
         // The host planner forbids duplicates within one routing row, while
         // the incumbent native kernel admits them. Treat each assignment as
         // one planner row, then restore the original row/slot coordinates.
@@ -276,7 +279,8 @@ template<unsigned H,unsigned E,unsigned I=640U,unsigned K=10U> struct Fixture {
         };
         word(0,0U);word(4,plan.distinct_experts);
         std::vector<unsigned> batch_experts,batch_begins;
-        for(unsigned e=0;e<E;++e)for(auto a=plan.expert_offsets[e];a<plan.expert_offsets[e+1U];a+=rows.size()) {
+        const auto cap=batch_cap?batch_cap:rows.size();
+        for(unsigned e=0;e<E;++e)for(auto a=plan.expert_offsets[e];a<plan.expert_offsets[e+1U];a+=cap) {
             batch_experts.push_back(e);batch_begins.push_back(static_cast<unsigned>(a));
         }
         batch_begins.push_back(static_cast<unsigned>(selected.size()));word(8,static_cast<unsigned>(batch_experts.size()));
@@ -287,16 +291,21 @@ template<unsigned H,unsigned E,unsigned I=640U,unsigned K=10U> struct Fixture {
                 for(unsigned s=0;s<K;++s)if(selected[r*K+s]==e){found=true;++count;}
                 if(found)++unique;
             }
-            if(unique){++row_hist[unique-1U];duplicates+=count-unique;maximum=std::max(maximum,count);}
+            if(unique){++row_hist[std::min(8U,unique)-1U];duplicates+=count-unique;maximum=std::max(maximum,count);}
         }
-        for(unsigned b=0;b<batch_experts.size();++b)++batch_hist[batch_begins[b+1U]-batch_begins[b]-1U];
+        for(unsigned b=0;b<batch_experts.size();++b)++batch_hist[std::min(8U,batch_begins[b+1U]-batch_begins[b])-1U];
         word(12,static_cast<unsigned>(selected.size()));word(16,duplicates);word(20,maximum);
         word(24,static_cast<unsigned>(rows.size()));word(28,1U);
         for(unsigned n=0;n<8U;++n){word(32U+n*4U,row_hist[n]);word(64U+n*4U,batch_hist[n]);word(96U+n*4U,0U);}
         for(unsigned e=0;e<=E;++e)word(l.offsets+e*4U,static_cast<std::uint32_t>(plan.expert_offsets[e]));
         for(unsigned t=0;t<plan.touched_experts.size();++t)word(l.touched+t*4U,plan.touched_experts[t]);
         for(unsigned a=0;a<plan.assignments;++a) {word(l.rows+a*4U,plan.assignment_rows[a]/K);word(l.slots+a*4U,plan.assignment_rows[a]%K);}
-        for(unsigned b=0;b<batch_experts.size();++b)word(l.batch_experts+b*4U,batch_experts[b]);
+        for(unsigned b=0;b<batch_experts.size();++b) {
+            const auto begin=batch_begins[b];
+            const auto expert=packed_batches?moe::pack_routed_window_batch(
+                {batch_experts[b],begin,batch_begins[b+1U]-begin}):batch_experts[b];
+            word(l.batch_experts+b*4U,expert);
+        }
         for(unsigned b=0;b<batch_begins.size();++b)word(l.batch_begins+b*4U,batch_begins[b]);
         for(std::size_t b=0;b<bytes.size();++b)if(!written[b])require(bytes[b]==std::byte{0xa5},"CSR padding or unused assignment changed");
     }
@@ -475,6 +484,25 @@ void a8_fixture(unsigned count,Profile profile) {
     f.readonly_and_guards();
 }
 int main(int argc,char** argv) try {
+    if(argc==3&&std::string_view(argv[1])=="single-read-window") {
+        const auto count=static_cast<unsigned>(std::stoul(argv[2]));
+        require(count==16U||count==32U,"single-read fixture rows must be 16 or 32");
+        const bool packed=envcfg::flag("STRIX_MOE_WINDOW_SINGLE_READ",false);
+        require(!moe_q4k_a8::wmma_window_enabled(),"single-read fixture requires the float window");
+        const auto cap=count==16U&&cohort_step_rows()==16U?16U:8U;
+        Fixture<2048U,256U,512U,8U> f(count,true);
+        for(unsigned mode:{0U,1U,2U,4U,5U}) {
+            f.prepare(mode);
+            const auto serial=f.run(false);
+            require(f.run(true)==serial,"single-read window arena differs from the serial routed experts");
+            f.check_csr(packed,cap);
+            check_active(f,count-3U);
+        }
+        for(unsigned mode:{0U,1U,2U}) f.reject_device(mode);
+        f.readonly_and_guards();
+        std::cout<<"ROUTED_WINDOW_DEVICE PASS rows="<<count<<" packed="<<packed<<" modes=5 failures=3\n";
+        return 0;
+    }
     if(argc==4&&std::string_view(argv[1])=="wmma-window") {
         const auto count=static_cast<unsigned>(std::stoul(argv[2]));
         const auto profile=parse_profile(argv[3]);

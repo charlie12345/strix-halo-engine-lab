@@ -5539,7 +5539,8 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     set_target_properties(strix_tiled_core PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
     target_link_libraries(strix_tiled_core PUBLIC "${STRIX_HIP_RUNTIME_LIBRARY}")
     # Compiled launches of rot-lut4-g32-v1 / rot-lut6-g32-v1 matrices (row decode, batch decode, prefill) and the upload
-    # of a pack entry. Its own library: nothing links it but its bench, so no engine binary or default changes.
+    # of a pack entry. Its own library: its bench and the Qwen decoder's opt-in --dflash-rot-lut drafter images link it;
+    # no default route launches it.
     add_library(strix_hip_rot_lut STATIC src/hip_rot_lut_launcher.hip)
     target_include_directories(strix_hip_rot_lut PUBLIC src include PRIVATE "${STRIX_HIP_INCLUDE_DIR}")
     target_compile_options(strix_hip_rot_lut PRIVATE
@@ -6673,7 +6674,8 @@ int main() { return 0; }"
         # Same link closure as strix-hip-decode-token: the runner compiles the same main.
         target_link_libraries(strix-hip-mtp-model-qualification PRIVATE
             strix_hip_runtime strix_mtp_projection_component_fixtures strix_serve strix_serve_json strix_assets
-            strix_qwen_model_description strix_device_profile strix_native_batch_owner)
+            strix_qwen_model_description strix_device_profile strix_native_batch_owner
+            strix_spec_dflash_post_mix_hip strix_hip_rot_lut)
         # Large state snapshots are diagnostic-only. Prefer the system SHA-256
         # provider when available; the portable digest remains the fallback.
         find_package(OpenSSL QUIET COMPONENTS Crypto)

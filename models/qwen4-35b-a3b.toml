@@ -143,6 +143,13 @@ require_width_identity = true
 # identical (scheduling only). EXACT never floors. STRIX_SERVE_SPEC_FLOOR=0 is the off switch.
 [drafter.policy]
 served_speculation_floor = true
+# Block-diffusion drafter of this checkpoint (DFlash 2; the shared drafter of src/spec/dflash): a directory with
+# config.json + model.safetensors, 5 layers, taps = stream 0 of the post-mix residual of layers 19, 23, 27, 31, 35,
+# causal block rows. Bound as the acceptance arm of the serial command line route only (--dflash DIR,
+# apps/qwen_dflash_binding.hpp): its proposals are scored against the ids the target commits and no verify window
+# spends them, so it is not one of `arms`. Never fetched by the engine.
+block_drafter = "dflash2"
+block_drafter_repo = "RadixArk/Qwen4-35B-A3B-Dflash2"
 
 # Fixed served depth band (serve::FixedServeDepth, CohortConfig::fixed_depth_rows), HIP FAST/TURBO: a batched round
 # whose fixed shape fits these rows offers every live lane its structural depth, with no price or floor (the engine
@@ -153,6 +160,18 @@ served_speculation_floor = true
 # STRIX_SERVE_FIXED_DEPTH=0 is the off switch (1 = every width). EXACT never.
 [drafter.policy.fixed_depth_rows]
 hip = 512
+
+# Shortlist head of the block drafter (STRIX_DFLASH_SHORTLIST_HEAD, off by default): the ids below static_rows, the
+# control range and dynamic_rows hot-rare slots are scored instead of the 248,320-row head; a lane that misses
+# miss_trigger times in miss_window committed ids returns to the full head. Draft values without a device receipt:
+# the control range is declared from the end-of-sequence id up and has not been checked against the tokenizer.
+[drafter.policy.block_shortlist]
+static_rows = 98304
+dynamic_rows = 4096
+control_begin = 248044
+control_end = 248320
+miss_window = 64
+miss_trigger = 4
 
 # FAST gate v2 receipt for the explicit STRIX_QWEN_LEVER_CAPABILITY=fast column. Column: A8 routed gate/up +
 # grouped Q5_1 down and split-K HC decode (Mode::fast), FP16 eight-head prefill

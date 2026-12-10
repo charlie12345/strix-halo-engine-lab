@@ -794,7 +794,7 @@ struct HipMtpRuntime::Impl {
     bool prime_rows_ready() {
         if(prime_scratch) return true;
         if(prime_unavailable) return false;
-        static const auto batch=static_cast<std::uint32_t>(std::clamp(envcfg::integer("STRIX_MTP_PRIME_BATCH",64),8,128));
+        static const auto batch=static_cast<std::uint32_t>(std::clamp(envcfg::integer("STRIX_MTP_PRIME_BATCH",128),8,128));
         const auto l=prime_layout();unsigned char* raw=nullptr;
         auto capacity=batch;
         if(hipMalloc(reinterpret_cast<void**>(&raw),capacity*l.bytes)!=hipSuccess || !raw) {
@@ -972,10 +972,17 @@ bool HipMtpRuntime::prime_hidden_rows_submit(const QualifiedMtpDraftPlan& plan,c
     const auto wide=p.owner->view(HipMtpBuffer::wide_current);
     p.validation.emplace(p.owner->admit_native_entry());
     try {
+        // Boundary preflight: the invariant conditions (stream state, buffer geometry, tensor validity)
+        // are identical for every row; only position and token vary, and those are bounds-checked below.
+        // A full preflight at the first and last positions validates the entire position range.
+        // STRIX_MTP_PRIME_VALIDATE=full restores per-row preflight for diagnostics.
+        static const bool full_validate=[]{const char* v=envcfg::text("STRIX_MTP_PRIME_VALIDATE");return v && std::strcmp(v,"full")==0;}();
+        p.preflight(p.next_source,next_tokens[0],true,true);
+        if(hidden.size()>1U && !full_validate) p.preflight(p.next_source+hidden.size()-1U,next_tokens[hidden.size()-1U],true,true);
         for(std::size_t i=0;i<hidden.size();++i) {
             require(hidden[i].address && hidden[i].bytes==wide.bytes && next_tokens[i]<p.owner->model().vocab_size &&
                 p.next_source+i+1U<p.owner->context_capacity(),"MTP hidden priming row is invalid");
-            p.preflight(p.next_source+i,next_tokens[i],true,true);
+            if(full_validate && i>0U) p.preflight(p.next_source+i,next_tokens[i],true,true);
         }
         p.owner->mark_submitted();
     } catch(...) {p.validation.reset();throw;}

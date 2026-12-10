@@ -514,17 +514,85 @@ void idle_peer_guard() {
         "a long cached prefix on a decoding replica beats an idle peer");
     router.finished(0, job(third));
 
-    // A short prefix (512 tokens matched) is not worth a 2-vs-0 split.
+    // A short conversation (512 of its 768 prompt tokens cached) on a decoding replica stays warm too: the busy
+    // replica prefills 256 tokens, the idle one all 768. No fixed token count decides this any more.
     const std::string small_a = std::string(2 * 1024, 's') + std::string(1024, 'a');
     const std::string small_b = std::string(2 * 1024, 's') + std::string(1024, 'b');
-    ReplicaRouter second_router(2, options);
+    {
+        ReplicaRouter warm(2, options);
+        require(warm.place(job(small_a), states) == 0, "short conversation starts on replica 0");
+        // Still prefilling: its prompt is not cached yet, the idle peer takes the next request of the burst.
+        require(warm.place(job(small_b), states) == 1 && warm.last_reason() == RouteReason::load,
+            "a short shared prefix behind an unfinished prefill goes to the idle peer (no 2-vs-0)");
+        warm.finished(1, job(small_b));
+        warm.forget(1);
+        warm.first_token(0, job(small_a), 0.0);
+        require(warm.place(job(small_b), states) == 0 && warm.last_reason() == RouteReason::prefix,
+            "a short cached conversation is not thrown away for an idle peer");
+    }
+    // A prefix that is a small part of the prompt (a shared system prompt: 2 of 20 blocks) saves little: idle peer.
+    {
+        const std::string system_a = std::string(2 * 1024, 's') + std::string(18 * 1024, 'a');
+        const std::string system_b = std::string(2 * 1024, 's') + std::string(18 * 1024, 'b');
+        ReplicaRouter shared(2, options);
+        require(shared.place(job(system_a), states) == 0, "first request with the shared system prompt");
+        shared.first_token(0, job(system_a), 0.0);
+        require(shared.place(job(system_b), states) == 1 && shared.last_reason() == RouteReason::load,
+            "a short shared system prompt is not worth a 2-vs-0 split");
+    }
+    // A deployment may still state a minimum (--guard-min-prefix-tokens): below it the idle peer takes the request.
+    auto floor = options;
+    floor.guard_min_prefix_tokens = 4096;
+    ReplicaRouter second_router(2, floor);
     require(second_router.place(job(small_a), states) == 0, "short conversation starts on replica 0");
     second_router.first_token(0, job(small_a), 0.0);
     require(second_router.place(job(small_b), states) == 1 && second_router.last_reason() == RouteReason::load,
-        "below the prefix minimum the idle peer takes the request");
+        "below a stated prefix minimum the idle peer takes the request");
     // With both busy the guard is silent and the ordinary affinity rule applies again.
     require(second_router.place(job(small_b), states) == 1 && second_router.last_reason() == RouteReason::prefix,
         "no idle peer: prefix affinity as before");
+
+    // A warm 30k-token conversation with max_tokens 8192, at speeds where decode dominates the request (prefill
+    // 0.5 ms per token, decode 20 ms per token: 15 s of prefill against 164 s of decode). Replica 0 holds the
+    // conversation and decodes another request; replica 1 is idle. The decode is paid on either replica, so only
+    // the prefill decides: the warm replica keeps the turn. Priced as a whole request the ratio was 0.96 and the
+    // conversation moved to the idle peer on every turn, re-prefilling 30k tokens each time.
+    for (const double dilation : {0.0, 0.045}) {
+        auto priced = options;
+        priced.cohort_dilation = dilation;
+        ReplicaRouter long_router(2, priced);
+        std::vector<ReplicaState> measured{worker(16), worker(16)};
+        for (auto& state : measured) { state.ewma_prefill_ms_per_ktok = 500.0; state.ewma_ms_per_token = 20.0; }
+        const std::string history(30000 * 4, 'h');
+        const auto turn = [&](char tail) { return history + std::string(1024, tail); };
+        const std::string turn1 = turn('1'), turn2 = turn('2'), turn3 = turn('3'), unrelated(8 * 1024, 'u');
+        require(long_router.place(job(turn1, 8192), measured) == 0, "the conversation starts on replica 0");
+        long_router.first_token(0, job(turn1, 8192));
+        long_router.finished(0, job(turn1, 8192));
+        require(long_router.place(job(unrelated, 8192), measured, 0b10) == 0, "another request decodes on replica 0");
+        long_router.first_token(0, job(unrelated, 8192));
+        require(long_router.place(job(turn2, 8192), measured) == 0 && long_router.last_reason() == RouteReason::prefix,
+            "a warm conversation with a large max_tokens stays on its replica despite an idle peer");
+        long_router.first_token(0, job(turn2, 8192));
+        long_router.finished(0, job(unrelated, 8192));   // replica 0 now decodes the conversation's own last turn
+        require(long_router.place(job(turn3, 8192), measured) == 0 && long_router.last_reason() == RouteReason::prefix,
+            "and so does its next turn");
+        require(long_router.matching_blocks(turn3, 1) == 0, "the idle peer never re-prefilled the conversation");
+    }
+    // What differs still decides: a holder whose decode is much slower than the idle peer's loses the turn.
+    {
+        ReplicaRouter slow(2, options);
+        std::vector<ReplicaState> measured{worker(16), worker(16)};
+        measured[0].ewma_prefill_ms_per_ktok = measured[1].ewma_prefill_ms_per_ktok = 500.0;
+        measured[0].ewma_ms_per_token = 40.0;
+        measured[1].ewma_ms_per_token = 20.0;
+        const std::string history(8 * 1024, 'h');
+        const std::string turn1 = history + std::string(1024, '1'), turn2 = history + std::string(1024, '2');
+        require(slow.place(job(turn1, 8192), measured, 0b10) == 0, "the conversation starts on the slow replica");
+        slow.first_token(0, job(turn1, 8192));
+        require(slow.place(job(turn2, 8192), measured) == 1 && slow.last_reason() == RouteReason::load,
+            "a cached prompt does not hold a long generation on a replica that decodes at half the speed");
+    }
 
     // Guard off: the incumbent choice (affinity to the busy holder).
     options.idle_peer_guard = false;
@@ -534,12 +602,20 @@ void idle_peer_guard() {
     require(unguarded.place(job(small_b), states) == 0 && unguarded.last_reason() == RouteReason::prefix,
         "the guard has its own switch");
 
-    // The counting policy takes the guard as an option too (prefix minimum only: it prices nothing).
+    // The counting policy takes the guard as an option too. It sees no phase and prices nothing, so a matched
+    // prefix minimum is its whole test: 16 blocks unless the deployment states one.
     options.work = WorkPolicy::count;
     options.idle_peer_guard = true;
     ReplicaRouter counted(2, options);
     require(counted.place(job(small_a), states) == 0 && counted.place(job(small_b), states) == 1,
-        "guard with the counting policy");
+        "guard with the counting policy: 2 matched blocks are below its 16-block minimum");
+    ReplicaRouter counted_long(2, options);
+    require(counted_long.place(job(first), states) == 0 && counted_long.place(job(third), states) == 0 &&
+            counted_long.last_reason() == RouteReason::prefix, "32 matched blocks are above it");
+    options.guard_min_prefix_tokens = 256;
+    ReplicaRouter counted_low(2, options);
+    require(counted_low.place(job(small_a), states) == 0 && counted_low.place(job(small_b), states) == 0,
+        "a stated minimum replaces the default of the counting policy");
 }
 
 void slot_cap() {

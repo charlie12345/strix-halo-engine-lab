@@ -67,10 +67,27 @@ changes only where and when a request is forwarded, never what a worker computes
 |---|---|---|
 | `--work-aware` / `--work-aware=tokens` | count requests | sum of outstanding token estimates per replica (the earlier meaning of `--work-aware`) |
 | `--work-aware=priced` | count requests | expected milliseconds from two ledgers and two live estimators (below) |
-| `--idle-peer-guard` | a busy replica keeps a shared-prefix request | an idle replica takes it, unless the matched prefix is at least `--guard-min-prefix-tokens` (4096) and the busy replica is still cheaper by `--guard-cost-ratio` (0.85) |
+| `--idle-peer-guard` | a busy replica keeps a shared-prefix request | an idle replica takes it, unless the busy replica is still clearly cheaper (below) |
 | `--slot-cap` | forward past a worker's `slots_total` | never place more generation requests on a worker than its `slots_total`; the rest wait in the admission queue |
 
 `--no-work-aware`, `--no-idle-peer-guard` and `--no-slot-cap` state the defaults explicitly.
+
+### Idle-peer guard (`--idle-peer-guard`)
+
+A busy replica that holds a request's prefix gives the request to an idle replica unless keeping it is clearly
+cheaper.
+
+- With `--work-aware=priced` the two replicas are compared on what differs between them: the prefill still ahead of
+  the request on the busy replica plus the part of its own prompt that is not cached there, the cohort term and any
+  difference in decode speed. The decode both would pay alike is left out. The busy replica keeps the request while
+  that cost is below `--guard-cost-ratio` (0.85) times the idle replica's. So a conversation whose prompt is cached
+  stays on its replica whatever its `max_tokens`, a request behind an unfinished prefill of the same prefix goes to
+  the idle replica (two requests of a burst land one on each), and a prefix that is a small part of the prompt (a
+  shared system prompt) does not hold a request.
+- With the counting and token-sum policies the router sees neither phase nor price: the busy replica keeps the
+  request only when the matched prefix is at least 16 blocks (4096 estimated tokens at the default block size).
+- `--guard-min-prefix-tokens N` states the shortest matched prefix a busy replica keeps, for either case. The
+  default `0` scales with `--block-bytes`: one block with the priced policy, 16 blocks otherwise.
 
 ### Priced placement (`--work-aware=priced`)
 

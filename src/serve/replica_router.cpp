@@ -343,6 +343,8 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
                                          static_cast<double>(request.prompt_bytes.size()));
             };
             const auto priced = [&](std::size_t r) { return cost(r, fraction(r)); };
+            // The request's own decode with no cohort: paid wherever the request runs.
+            const auto own_decode = [&](std::size_t r) { return output * decode_cost[r]; };
             std::size_t best = kNoReplica;
             for (std::size_t r = 0; r < n; ++r) {
                 if (!((best_mask >> r) & 1U)) continue;
@@ -362,8 +364,19 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
                 }
                 if (peer != kNoReplica) {
                     const double matched = static_cast<double>(prefill_work(request)) * fraction(best);
-                    keep = matched >= static_cast<double>(options_.guard_min_prefix_tokens) &&
-                           (!priced_ || priced(best) < options_.guard_cost_ratio * priced(peer));
+                    const std::uint64_t block_tokens = std::max<std::uint64_t>(options_.block_bytes / 4U, 1U);
+                    const std::uint64_t minimum =
+                        options_.guard_min_prefix_tokens != ReplicaRouterOptions::kGuardPrefixAuto
+                            ? options_.guard_min_prefix_tokens
+                            : priced_ ? block_tokens : ReplicaRouterOptions::kGuardCountingBlocks * block_tokens;
+                    keep = matched >= static_cast<double>(minimum);
+                    if (keep && priced_) {
+                        // Only what differs between the two replicas is compared. The decode both would pay is the
+                        // same milliseconds on either side and pulls the ratio toward 1: with it, a large output
+                        // limit alone moved a conversation off its cached prompt.
+                        const double common = std::min(own_decode(best), own_decode(peer));
+                        keep = priced(best) - common < options_.guard_cost_ratio * (priced(peer) - common);
+                    }
                 }
             }
             if (keep) { chosen = best; reason = RouteReason::prefix; }

@@ -80,12 +80,21 @@ struct ReplicaRouterOptions {
     std::size_t block_bytes = 1024;
     WorkPolicy work = WorkPolicy::count;
     bool prefer_capacity = false;
-    // A replica with nothing in flight takes a request from a busy replica that holds its prefix, unless the matched
-    // prefix is at least guard_min_prefix_tokens and the busy replica is still cheaper by guard_cost_ratio.
+    // A replica with nothing in flight takes a request from a busy replica that holds its prefix, unless the busy
+    // replica is still clearly cheaper. Priced policy: the costs that differ between the two (the prefill still
+    // ahead of the request plus its own unmatched prompt, the cohort term, a slower decode) are compared, holder
+    // below guard_cost_ratio times the idle peer; the decode both would pay alike is left out, so a large output
+    // limit does not hide a cached prompt. The other policies see no phase, so they keep a busy holder only for a
+    // matched prefix of at least guard_min_prefix_tokens.
     bool idle_peer_guard = false;
     // Never place more slot-holding requests on a replica than its slots_total.
     bool slot_cap = false;
-    std::uint64_t guard_min_prefix_tokens = 4096;
+    // Shortest matched prefix (estimated tokens, bytes / 4) a busy holder keeps. kGuardPrefixAuto scales with the
+    // block size: one block for the priced policy (the shortest prefix the router recognises; its cost comparison
+    // decides), kGuardCountingBlocks blocks for the counting and token-sum policies.
+    static constexpr std::uint64_t kGuardPrefixAuto = 0;
+    static constexpr std::uint64_t kGuardCountingBlocks = 16;
+    std::uint64_t guard_min_prefix_tokens = kGuardPrefixAuto;
     double guard_cost_ratio = 0.85;
     // Marginal decode slowdown per request already in the replica's cohort: a property of one engine on one device,
     // so it is supplied by the deployment. 0 = neutral (decode is priced without a cohort term; equal costs then go

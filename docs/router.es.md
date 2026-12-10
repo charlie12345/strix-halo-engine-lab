@@ -68,10 +68,30 @@ calcula un worker.
 |---|---|---|
 | `--work-aware` / `--work-aware=tokens` | cuenta peticiones | suma de las estimaciones de tokens pendientes por réplica (el significado anterior de `--work-aware`) |
 | `--work-aware=priced` | cuenta peticiones | milisegundos esperados a partir de dos libros y dos estimadores en vivo (abajo) |
-| `--idle-peer-guard` | una réplica ocupada conserva una petición con prefijo compartido | una réplica libre la toma, salvo que el prefijo coincidente tenga al menos `--guard-min-prefix-tokens` (4096) y la ocupada siga siendo más barata por `--guard-cost-ratio` (0.85) |
+| `--idle-peer-guard` | una réplica ocupada conserva una petición con prefijo compartido | una réplica libre la toma, salvo que la ocupada siga siendo claramente más barata (abajo) |
 | `--slot-cap` | reenvía por encima del `slots_total` de un worker | nunca coloca más generaciones en un worker que su `slots_total`; el resto espera en la cola de admisión |
 
 `--no-work-aware`, `--no-idle-peer-guard` y `--no-slot-cap` declaran los valores por defecto de forma explícita.
+
+### Guarda de réplica libre (`--idle-peer-guard`)
+
+Una réplica ocupada que tiene el prefijo de una petición la cede a una réplica libre, salvo que conservarla sea
+claramente más barato.
+
+- Con `--work-aware=priced` se comparan las dos réplicas en lo que las distingue: el prefill que la petición tiene
+  por delante en la réplica ocupada más la parte de su propio prompt que no está en caché allí, el término de
+  cohorte y cualquier diferencia de velocidad de decode. El decode que ambas pagarían por igual queda fuera. La
+  réplica ocupada conserva la petición mientras ese coste sea menor que `--guard-cost-ratio` (0.85) veces el de la
+  libre. Así, una conversación cuyo prompt está en caché sigue en su réplica sea cual sea su `max_tokens`, una
+  petición detrás de un prefill sin terminar del mismo prefijo va a la réplica libre (dos peticiones de una ráfaga
+  caen una en cada una) y un prefijo que es una parte pequeña del prompt (un prompt de sistema compartido) no
+  retiene la petición.
+- Con las políticas de conteo y de suma de tokens el router no ve ni fase ni precio: la réplica ocupada conserva
+  la petición solo cuando el prefijo coincidente tiene al menos 16 bloques (4096 tokens estimados con el tamaño de
+  bloque por defecto).
+- `--guard-min-prefix-tokens N` fija el prefijo coincidente más corto que conserva una réplica ocupada, en ambos
+  casos. El valor por defecto `0` escala con `--block-bytes`: un bloque con la política por precio, 16 bloques con
+  las demás.
 
 ### Colocación por precio (`--work-aware=priced`)
 

@@ -47,8 +47,12 @@ struct ReplicaProxyConfig {
     bool kv_from_workers = false;  // opt-in; a non-zero kv_bytes_per_token wins over the published value
     bool idle_peer_guard = false;  // an idle replica takes a request from a busy replica that holds its prefix
     bool slot_cap = false;         // never forward more generation requests to a worker than its slots_total
-    std::uint64_t guard_min_prefix_tokens = 4096;  // idle-peer guard: shortest matched prefix a busy holder keeps
-    double guard_cost_ratio = 0.85;                // ... and only while it is cheaper than the idle peer by this
+    // Idle-peer guard: shortest matched prefix (estimated tokens) a busy holder keeps. 0 = by block size: one block
+    // with the priced policy, whose cost comparison decides; 16 blocks with the others, which have no other test.
+    std::uint64_t guard_min_prefix_tokens = ReplicaRouterOptions::kGuardPrefixAuto;
+    // Priced policy: the holder keeps the request while what it costs there beyond the decode both replicas would
+    // pay (prefill ahead of it, its unmatched prompt, the cohort term) is below this times the idle peer's.
+    double guard_cost_ratio = 0.85;
     // Decode slowdown per request already decoding on a replica (priced policy). A device property: 0 unless the
     // deployment states it.
     double cohort_dilation = 0.0;

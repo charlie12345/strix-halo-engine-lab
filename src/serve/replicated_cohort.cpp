@@ -3,6 +3,7 @@
 #include "strix/spec/verify/pair_round.hpp"
 
 #include "strix/pair/lockstep.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/session/kv.hpp"
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <deque>
 #include <exception>
+#include <iostream>
 #include <limits>
 #include <map>
 #include <memory>
@@ -622,9 +624,11 @@ bool ReplicatedCohort::restore_lane(std::uint32_t lane, const session::RankState
     // sees a declined restore and prefills from row 0 on both ranks.
     peer_refused_ = false;
     ++lane_stats_.peer_refused;
-    std::fprintf(stderr,
-                 "cohort replica: rank 1 declined a lane state install (lane %u); the request prefills from row 0 on both ranks\n",
-                 lane);
+    strix::profile::record_decline(
+        {"cohort-replica-lane-restore", "restore", "prefill-from-row-0", strix::profile::DeclineOrigin::backend, {},
+         "cohort replica: rank 1 declined a lane state install (lane " + std::to_string(lane) +
+             "); the request prefills from row 0 on both ranks"},
+        std::cerr);
     Bind bound;
     if (lane < binds_.size()) bound = binds_[lane];
     release(lane);

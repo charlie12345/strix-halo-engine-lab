@@ -619,7 +619,7 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
             if (!options.image_request_scope) throw std::invalid_argument("--vision: this serving route takes no image rows");
             vision_stack = qwen_vision::make_serve_vision_stack(options.vision_projector,
                 [&tokenizer](const std::string& text) { return tokenizer->encode(text); }, options.image_hidden,
-                config.vision.media.limits, options.image_tower_backend);
+                config.vision.media.limits, options.image_tower_backend, true);
             config.vision.adapters = {vision_stack->bridge};
             // Cached image prefixes are keyed by content (vision::image_cache_key), never by virtual ids: an interner
             // epoch change withdraws nothing.
@@ -991,7 +991,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
             if (!options.image_request_scope) throw std::invalid_argument("--vision: this serving route takes no image rows");
             vision_stack = qwen_vision::make_serve_vision_stack(options.vision_projector,
                 [&tokenizer](const std::string& text) { return tokenizer->encode(text); }, options.image_hidden,
-                config.vision.media.limits, options.image_tower_backend);
+                config.vision.media.limits, options.image_tower_backend, true);
             config.vision.adapters = {vision_stack->bridge};
             config.vision.on_epoch = [](std::uint64_t) {};  // content keys (vision::image_cache_key): nothing to withdraw
             std::fprintf(stderr, "vision: Qwen image input on the %s route (%s tower)\n",

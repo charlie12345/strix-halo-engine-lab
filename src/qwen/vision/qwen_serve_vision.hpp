@@ -7,6 +7,7 @@
 // virtual ids through vision::plan_image_prompt and runs it under the backend's image prompt hooks.
 #include "qwen/vision/qwen_image_binding.hpp"
 #include "qwen/vision/qwen_vision.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/serve/media.hpp"
 #include "strix/session/embed_rows.hpp"
@@ -16,6 +17,7 @@
 #include "strix/vision/gguf_weights.hpp"
 
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -48,9 +50,13 @@ using ServeVisionBackend = std::function<std::unique_ptr<vision::EncoderBackend>
 
 // encode(text) -> ids with special tokens parsed (the server's tokenizer). Throws on any refusal (the server then
 // does not start).
+// prepare_device: a device tower pays the first image's first-use costs at start (vision::prepare_backend: projector
+// panels, the workspace of the largest admitted image and, STRIX_VISION_WARMUP default 1, one grey image through
+// the whole encode path, outside the embed cache). The rows of a request are the same either way.
 [[nodiscard]] inline std::unique_ptr<ServeVisionStack> make_serve_vision_stack(
     const std::filesystem::path& file, const std::function<std::vector<std::uint32_t>(const std::string&)>& encode,
-    std::uint32_t lm_hidden, const serve::media::Limits& limits, const ServeVisionBackend& make_backend = {}) {
+    std::uint32_t lm_hidden, const serve::media::Limits& limits, const ServeVisionBackend& make_backend = {},
+    bool prepare_device = false) {
     const LanguageBinding lm = qwen4_35b_a3b_binding();
     if (lm_hidden != lm.hidden) throw std::invalid_argument("--vision: the served model is not the bound Qwen4 width");
     auto st = std::make_unique<ServeVisionStack>(vision::GgufWeights{file, vision_gguf_limits()});
@@ -66,7 +72,16 @@ using ServeVisionBackend = std::function<std::unique_ptr<vision::EncoderBackend>
     st->adapter->bind(st->source, st->weights);
     const vision::EncoderConfig cfg = st->adapter->config();
     if (make_backend) st->encoder = make_backend(cfg, st->weights);
+    const bool device_tower = st->encoder != nullptr;
     if (!st->encoder) st->encoder = std::make_unique<vision::ReferenceEncoder>(cfg, st->weights);
+    if (device_tower && prepare_device) {
+        const bool warm_up = envcfg::flag("STRIX_VISION_WARMUP", true);
+        const vision::PrepareReport r = vision::prepare_backend(*st->adapter, *st->encoder, st->weights, warm_up);
+        const std::string warm = warm_up ? std::to_string(r.warmup_rows) + " rows " + std::to_string(static_cast<long>(r.warmup_ms)) + " ms" : "off";
+        std::fprintf(stderr, "vision: tower prepared at start: %zu projector panels, workspace for %u rows (%.0f ms); warm-up %s
+",
+                     r.linears, r.reserved_rows, r.prepare_ms, warm.c_str());
+    }
     st->cache = std::make_unique<vision::EmbedCache>(vision::EmbedCache::budget_from_env());
     vision::ApiMediaOptions o;
     o.placeholder = kImageText;

@@ -98,6 +98,15 @@ bool lazy_tx() {
     static const bool on = strix::envcfg::flag("STRIX_DIST_GPU_LAZY_TX", true);
     return on;
 }
+// STRIX_DIST_GPU_EVENT_WITNESS (default 1, the incumbent): confirm the scatter's `produced` record with its HIP
+// event before SUBMIT. =0 skips the event query: the release-ordered record is then the only witness. Kept on until a
+// device soak qualifies =0: the TX arena is hipMalloc (coarse-grained) memory, which an in-kernel system-scope release
+// does not write back from the device L2 on every target, while the end-of-kernel release behind the event does (a
+// slot read too early fails the peer's header checksum by name, never silently).
+bool event_witness() {
+    static const bool on = strix::envcfg::flag("STRIX_DIST_GPU_EVENT_WITNESS", true);
+    return on;
+}
 
 // Experiment (STRIX_DIST_GPU_AWAKE_CPUS=1,4,5): one thread pinned to each listed CPU spins while exchanges are
 // active (within 20 ms of the last start), so the cores that service the controller's interrupts stay out of deep
@@ -881,13 +890,17 @@ private:
         }
         // TX: the producer copy is complete as seen by the CPU before the controller may read the slot.
         const auto t0 = std::chrono::steady_clock::now();
-        // Poll the scatter's host-mapped record (no HIP call), then confirm with the producer event (C-1 witness).
+        // Poll the scatter's host-mapped record (no HIP call). The scatter's last block stores it after a system-scope
+        // release that follows every block's own system-scope release of its slot words and the header's
+        // (dist_gpu_direct_copy.hip), so seeing x.sequence there is the witness that the slot is complete as the
+        // controller reads it, wherever that release reaches memory. STRIX_DIST_GPU_EVENT_WITNESS=0 drops the producer
+        // event query that follows (a HIP runtime call, its lock shared with the caller's launches): see event_witness().
         if (x.tx) {
             const auto produced = [&] { return __atomic_load_n(produced_, __ATOMIC_ACQUIRE) >= x.sequence; };
             if (!dist::wait_until(deadline, produced, [&] { check_cancelled(); return false; }, [] { relax(); }))
                 throw std::runtime_error("gpu-direct: the producer copy did not complete in time");
             if (trace_) times_.produced = trace_wall_ns();
-            spin_event(send_ready_[x.slot], "the producer copy", deadline);
+            if (event_witness()) spin_event(send_ready_[x.slot], "the producer copy", deadline);
             trace("transfer: producer copy complete", x.sequence);
         }
         if (x.has_next) {

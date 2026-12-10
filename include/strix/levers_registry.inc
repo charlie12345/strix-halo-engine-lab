@@ -157,6 +157,7 @@
 {"STRIX_DIST_GPU_BLOCK_WAIT", "text", "site", "unclassified", "docs/engine/transport/communicator.md"},
 {"STRIX_DIST_GPU_CHUNK_OVERLAP", "flag", "on", "unclassified", ""},
 {"STRIX_DIST_GPU_DEBUG", "flag", "off", "diagnostic", ""},
+{"STRIX_DIST_GPU_EVENT_WITNESS", "flag", "on", "unclassified", ""},
 {"STRIX_DIST_GPU_LAZY_TX", "flag", "on", "unclassified", "docs/engine/transport/communicator.md"},
 {"STRIX_DIST_GPU_PREPOST", "flag", "on", "unclassified", "docs/engine/transport/communicator.md"},
 {"STRIX_DIST_GPU_QUEUE_LEAN", "flag", "on", "unclassified", "docs/engine/transport/usb4-gpu-queue-integration.md"},

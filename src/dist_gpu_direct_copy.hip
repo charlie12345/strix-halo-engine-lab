@@ -94,8 +94,11 @@ __global__ __launch_bounds__(threads) void exchange_kernel(GpuDirectParts parts,
     if (threadIdx.x != 0) return;
     atomicAdd(&scratch->sum, block_sum[0]);
     // System scope on the scatter: the last block's `produced` store then implies that every block's slot writes are
-    // visible outside the GPU (the controller reads the slots).
-    if constexpr (Scatter) __threadfence_system();
+    // visible outside the GPU (the controller reads the slots). A release fence is all that needs: it completes this
+    // block's stores at system scope. __threadfence_system() is seq_cst, which also invalidates the compute unit's
+    // and the shader array's caches under every other wave resident there (include/strix/dist/staged_ready_hip.hpp,
+    // the lean publication, measured the same difference).
+    if constexpr (Scatter) __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
     else __threadfence();
     const unsigned total = gridDim.x * gridDim.y;
     if (atomicAdd(&scratch->blocks_done, 1U) + 1U != total) return;
@@ -116,9 +119,9 @@ __global__ __launch_bounds__(threads) void exchange_kernel(GpuDirectParts parts,
         header->tag = id.tag;
         header->layer = id.layer;
         header->reserved = 0;
-        __threadfence_system();
-        // The CPU polls this (host-mapped) instead of querying the producer event in a loop: no HIP call while the
-        // caller's thread launches work. The event is still checked once before SUBMIT.
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");  // the header is complete at system scope before `produced` says so
+        // The CPU polls this (host-mapped) instead of querying the producer event: no HIP call while the caller's
+        // thread launches work. The event is still checked once before SUBMIT unless STRIX_DIST_GPU_EVENT_WITNESS=0.
         if (produced) *reinterpret_cast<volatile unsigned long long*>(produced) = id.sequence;
     } else {
         const GpuDirectHeader h = *header;

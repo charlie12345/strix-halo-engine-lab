@@ -46,11 +46,18 @@ void optimal_default() {
             c.proxy.kv_from_workers && c.proxy.kv_require_every_worker && c.proxy.kv_bytes_per_token == 0U,
             "no switch: the optimal placement");
     require(c.server.port == 8090 && c.server.max_connections == 256U && c.poll_ms == 250, "listener defaults");
+    require(c.proxy.idle_timeout_ms == 60000 && c.proxy.queue_timeout_ms == 180000, "bounded silence and generation-sized queue wait");
     const auto json = router_policy_json(c);
     require(json.find("work_policy")->as_string() == "priced" &&
             json.find("kv_reservation")->as_string() == "worker-if-every-worker-publishes" &&
             json.find("policy_preset")->as_string() == "optimal", "effective policy reports the default");
     require(parse({"--preset", "default"}).preset == router_options::Preset::optimal, "--preset default names it");
+    require(json.find("idle_timeout_ms")->as_int() == 60000 && json.find("queue_timeout_ms")->as_int() == 180000,
+            "effective policy reports both timeouts");
+    for (const auto& args : {std::vector<std::string_view>{"--idle-timeout-s", "0", "--preset", "optimal"},
+                             std::vector<std::string_view>{"--preset", "optimal", "--idle-timeout-s", "0"}})
+        require(parse(args).proxy.idle_timeout_ms == 0, "explicit zero disables the idle deadline in either order");
+    require(parse({"--idle-timeout-s", "12"}).proxy.idle_timeout_ms == 12000, "explicit idle deadline wins");
     // Each policy keeps its own off switch over the default preset.
     const auto off = parse({"--no-work-aware", "--no-idle-peer-guard", "--no-slot-cap", "--kv-bytes-per-token", "0"});
     require(off.preset == router_options::Preset::optimal && off.proxy.work == WorkPolicy::count &&
@@ -65,6 +72,7 @@ void explicit_incumbent() {
         const auto c = parse(spelling);
         require(c.preset == router_options::Preset::incumbent && c.proxy.policy_preset == "incumbent",
                 "incumbent preset");
+        require(c.proxy.idle_timeout_ms == 0, "incumbent retains the unlimited idle deadline");
         require(c.proxy.work == WorkPolicy::count && !c.proxy.idle_peer_guard && !c.proxy.slot_cap &&
                 !c.proxy.kv_from_workers && !c.proxy.kv_require_every_worker && c.proxy.kv_bytes_per_token == 0U,
                 "--preset incumbent: count requests, no guard, no cap, no KV reservation");

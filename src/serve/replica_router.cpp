@@ -55,7 +55,28 @@ std::uint64_t json_u64(const Json* value) {
     return d <= 0 ? 0 : d >= 18446744073709549568.0 ? ~0ULL : static_cast<std::uint64_t>(d);
 }
 
+// Retain the full bytes for prefix affinity, but embedded image payloads are not text tokens.
+std::size_t prompt_text_bytes(std::string_view prompt) {
+    std::size_t bytes = prompt.size();
+    for (std::size_t at = 0; (at = prompt.find("\"data:image/", at)) != std::string_view::npos;) {
+        const auto end = prompt.find('"', at + 1U);
+        if (end == std::string_view::npos) break;
+        if (at == 0U || prompt[at - 1U] != '\\') bytes -= end - at - 1U;
+        at = end + 1U;
+    }
+    return bytes;
+}
+
 } // namespace
+
+std::uint64_t estimated_kv_bytes(const RouteRequest& request, const ReplicaState& worker) noexcept {
+    if (request.kv_bytes_per_token == 0U) return request.kv_bytes_required;
+    auto rows = std::max<std::uint64_t>(1U, request.estimated_tokens);
+    if (worker.context_tokens != 0U) rows = std::min(rows, worker.context_tokens);
+    else if (worker.kv_bytes_total != 0U)
+        rows = std::min(rows, std::max<std::uint64_t>(1U, worker.kv_bytes_total / request.kv_bytes_per_token));
+    return rows > UINT64_MAX / request.kv_bytes_per_token ? UINT64_MAX : rows * request.kv_bytes_per_token;
+}
 
 std::string_view route_reason_name(RouteReason reason) noexcept {
     switch (reason) {
@@ -174,10 +195,11 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
         return !options_.slot_cap || !holds || load(r) < states[r].capacity.slots_total;
     };
     const auto kv_fits = [&](std::size_t r, bool without_own_reservations) {
-        if (request.kv_bytes_required == 0U || !holds) return true;
+        const auto required = estimated_kv_bytes(request, states[r]);
+        if (required == 0U || !holds) return true;
         const auto free = states[r].capacity.kv_bytes_free.value_or(0U);
         const auto held = without_own_reservations ? 0U : std::min(free, reserved_kv_bytes_[r]);
-        return request.kv_bytes_required <= free - held;
+        return required <= free - held;
     };
     const auto usable = [&](std::size_t r) { return candidate(r) && slot_free(r) && kv_fits(r, false); };
     // Healthy, and only work already admitted stands in the way: a completion can make it usable.
@@ -425,7 +447,7 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
 
     if (holds) {
         ++inflight_[chosen];
-        reserved_kv_bytes_[chosen] += request.kv_bytes_required;
+        reserved_kv_bytes_[chosen] += estimated_kv_bytes(request, states[chosen]);
         if (work_aware) inflight_tokens_[chosen] += priced_ ? prefill_work(request) : incoming;
         // The estimates of an idle replica that this placement passed over grow one step older.
         if (priced_ && options_.estimator_stale_placements != 0U)
@@ -571,6 +593,7 @@ std::optional<ReplicaState> replica_state_from_status(std::string_view status_js
     try { status = parse_json(status_json); } catch (const std::exception&) { return std::nullopt; }
     if (!status.is_object()) return std::nullopt;
     ReplicaState out;
+    out.context_tokens = json_u64(status.find("context_tokens"));
     const Json* instance = status.find("worker_instance_id");
     if (instance && instance->is_string()) out.worker_instance_id = instance->as_string();
     const Json* execution = status.find("execution_identity");
@@ -625,7 +648,7 @@ RouteRequest route_request_from_http(std::string_view path, std::string_view ses
     RouteRequest out;
     out.session_key = storage.session;
     out.prompt_bytes = storage.prompt;
-    out.estimated_tokens = out.prompt_tokens = storage.prompt.size() / 4U;
+    out.estimated_tokens = out.prompt_tokens = prompt_text_bytes(storage.prompt) / 4U;
     if (is_json) {
         for (const char* key : {"max_completion_tokens", "max_output_tokens", "max_tokens"}) {
             const auto count = json_u64(parsed.find(key));

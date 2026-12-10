@@ -36,7 +36,7 @@ RouterCommandLine parse_router_command_line(std::span<const std::string_view> ar
     // Explicit policy switches, applied over the preset after the whole line is read.
     std::optional<WorkPolicy> work;
     std::optional<bool> guard, cap;
-    bool kv_given = false, preset_given = false;
+    bool kv_given = false, preset_given = false, idle_given = false;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string_view arg = args[i];
         if (arg == "--help" || arg == "-h") { c.help = true; return c; }
@@ -75,7 +75,10 @@ RouterCommandLine parse_router_command_line(std::span<const std::string_view> ar
             c.preset = router_options::parse_preset(value);
         } else if (name == "--poll-ms") c.poll_ms = static_cast<int>(number(name, value, 10, 60000));
         else if (name == "--connect-timeout-ms") proxy.connect_timeout_ms = static_cast<int>(number(name, value, 1, 600000));
-        else if (name == "--idle-timeout-s") proxy.idle_timeout_ms = static_cast<int>(number(name, value, 0, 86400) * 1000);
+        else if (name == "--idle-timeout-s") {
+            idle_given = true;
+            proxy.idle_timeout_ms = static_cast<int>(number(name, value, 0, 86400) * 1000);
+        }
         else if (name == "--block-bytes") proxy.block_bytes = static_cast<std::size_t>(number(name, value, 16, 1 << 20));
         else if (name == "--kv-bytes-per-token") {
             kv_given = true;
@@ -107,6 +110,7 @@ RouterCommandLine parse_router_command_line(std::span<const std::string_view> ar
     }
     // The preset first, then every switch the command line states.
     if (c.preset == router_options::Preset::optimal) {
+        if (!idle_given) proxy.idle_timeout_ms = 60000;
         proxy.work = WorkPolicy::priced;
         proxy.idle_peer_guard = true;
         proxy.slot_cap = true;
@@ -138,6 +142,7 @@ Json router_policy_json(const RouterCommandLine& command) {
     out.set("max_queued", p.max_queued == ReplicaProxyConfig::kAutoMaxQueued ? Json("auto")
         : Json(static_cast<std::uint64_t>(p.max_queued)));
     out.set("queue_timeout_ms", Json(static_cast<std::uint64_t>(p.queue_timeout_ms)));
+    out.set("idle_timeout_ms", Json(static_cast<std::uint64_t>(p.idle_timeout_ms)));
     out.set("queue_aging_tokens_per_ms", Json(p.queue_aging_tokens_per_ms));
     out.set("block_bytes", Json(static_cast<std::uint64_t>(p.block_bytes)));
     out.set("affinity_entries", Json(static_cast<std::uint64_t>(p.affinity_entries)));

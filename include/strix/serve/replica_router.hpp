@@ -39,6 +39,7 @@ struct ReplicaState {
     // Published by the worker in its status capacity (`kv_bytes_per_token`, `kv_bytes_total`); 0 = not published.
     std::uint64_t kv_bytes_per_token = 0;
     std::uint64_t kv_bytes_total = 0;
+    std::uint64_t context_tokens = 0; // published context limit; 0 = unknown
 };
 
 struct RouteRequest {
@@ -53,7 +54,12 @@ struct RouteRequest {
     // request (model list, capabilities, a session command): it is placed by the same affinity and load rules, but
     // it neither counts toward nor waits on the slot cap, reserves no KV and enters no ledger.
     bool holds_slot = true;
+    // Estimated credit: clamp to the selected worker's context or pool before reserving. The front end records
+    // the selected byte count in kv_bytes_required for finished(), so a later status refresh cannot change it.
+    std::uint64_t kv_bytes_per_token = 0;
 };
+
+[[nodiscard]] std::uint64_t estimated_kv_bytes(const RouteRequest& request, const ReplicaState& worker) noexcept;
 
 inline constexpr std::size_t kNoReplica = static_cast<std::size_t>(-1);
 

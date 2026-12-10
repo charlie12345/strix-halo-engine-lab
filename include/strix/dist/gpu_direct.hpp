@@ -119,6 +119,10 @@ struct GpuDirectLink {
     transport::GpuQueueIo io;
     transport::GpuQueueExpected expected; // identity, ring frames, depth, terminal mode
     GpuDirectArena arena;
+    // Relative rate of this stream's cable (Mb/s of the raw link; 0: unknown). With a nonzero weight on every link the
+    // parts of a message are cut in proportion (64-byte boundaries), so a faster cable carries the larger part; both
+    // ranks must pass the same weights in the same (agreed) link order. Unknown or all equal: equal parts.
+    std::uint32_t weight = 0;
 };
 
 struct GpuDirectOptions {

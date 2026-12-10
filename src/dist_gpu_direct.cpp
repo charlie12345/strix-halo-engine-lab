@@ -228,6 +228,7 @@ public:
         for (auto& l : links) {
             Link link;
             link.name = l.name;
+            link.weight = l.weight;
             link.tx = static_cast<std::byte*>(l.arena.tx);
             link.rx = static_cast<std::byte*>(l.arena.rx);
             link.queue = std::make_unique<LinuxGpuQueue>(std::move(l.io), l.expected);
@@ -387,10 +388,9 @@ public:
         // The header (and at least one payload byte) must lie wholly in the last part.
         while (used > 1U && part_stride(wire, used) * (used - 1U) + gpu_direct_header_bytes + 4U > wire) --used;
         g.used = used;
-        for (std::size_t j = 0; j < used; ++j) {
-            g.wire[j] = part(wire, j, used);
-            g.parts[j] = g.wire[j];
-        }
+        for (std::size_t j = 0; j < used; ++j) g.wire[j] = part(wire, j, used);
+        if (const auto w = weighted_parts(wire, used)) g.wire = *w;
+        for (std::size_t j = 0; j < used; ++j) g.parts[j] = g.wire[j];
         for (std::size_t j = 0; j < used; ++j)
             if (g.wire[j].second == 0U || g.wire[j].second > capacity_)
                 throw std::logic_error("gpu-direct: part " + std::to_string(j) + " of " + std::to_string(wire) + " wire bytes does not fit a slot");
@@ -605,7 +605,14 @@ public:
     [[nodiscard]] std::string parameters() const override {
         return "wire 1 (one 64-byte header after the payload, position-weighted word checksum) links " + std::to_string(links_.size()) +
                " depth " + std::to_string(depth_) + " slot " + std::to_string(capacity_) + " min_part " + std::to_string(options_.min_part) +
-               " split equal-64B-ceil terminal " + std::to_string(terminal_);
+               " split " + split_rule() + " terminal " + std::to_string(terminal_);
+    }
+    // The incumbent text when the parts are equal (so ranks of either build agree); otherwise the weights in link order.
+    [[nodiscard]] std::string split_rule() const {
+        if (!strix::envcfg::flag("STRIX_DIST_GPU_WEIGHTED", true) || !weighted(links_.size())) return "equal-64B-ceil";
+        std::string rule = "weighted-64B-floor";
+        for (std::size_t j = 0; j < links_.size(); ++j) rule += (j ? "/" : " ") + std::to_string(links_[j].weight);
+        return rule;
     }
     [[nodiscard]] std::string link_name(std::size_t j) const override { return links_.at(j).name; }
     std::vector<std::string> hello(const std::vector<std::string>& mine, std::chrono::milliseconds timeout) override {
@@ -730,6 +737,7 @@ private:
         std::vector<std::optional<GpuQueueOperation>> tx_ops, rx_ops;
         std::unique_ptr<std::atomic<bool>[]> tx_free;
         std::uint64_t next_sequence = 1; // this ring's operations (both directions), increasing with no gaps
+        std::uint32_t weight = 0;        // GpuDirectLink::weight (moves with the link through reorder / keep)
     };
     struct Exchange {
         std::uint64_t index = 0, sequence = 0;
@@ -757,6 +765,36 @@ private:
         const auto stride = part_stride(bytes, used);
         const auto begin = std::min(bytes, stride * j), end = j + 1U == used ? bytes : std::min(bytes, stride * (j + 1U));
         return {begin, end - begin};
+    }
+    // The links' weights, when every one of the first `used` has one and they are not all equal (STRIX_DIST_GPU_WEIGHTED=0:
+    // never): part j ends at wire * (w_0 + .. + w_j) / total, rounded down to 64 bytes; the last part takes the rest.
+    // A cut that leaves a part empty, larger than a slot, or a last part too short for the header and one payload word
+    // keeps the equal parts (the same decision on both ranks: it depends only on the agreed weights and the size).
+    [[nodiscard]] std::optional<std::array<std::pair<std::size_t, std::size_t>, 8>> weighted_parts(std::size_t wire, std::size_t used) const {
+        static const bool on = strix::envcfg::flag("STRIX_DIST_GPU_WEIGHTED", true);
+        if (!on || used < 2U || !weighted(used)) return std::nullopt;
+        std::uint64_t total = 0;
+        for (std::size_t j = 0; j < used; ++j) total += links_[j].weight;
+        std::array<std::pair<std::size_t, std::size_t>, 8> out{};
+        std::uint64_t through = 0;
+        std::size_t begin = 0;
+        for (std::size_t j = 0; j < used; ++j) {
+            through += links_[j].weight;
+            const std::size_t end = j + 1U == used ? wire : static_cast<std::size_t>(static_cast<std::uint64_t>(wire) * through / total) & ~std::size_t{63};
+            if (end <= begin || end - begin > capacity_) return std::nullopt;
+            out[j] = {begin, end - begin};
+            begin = end;
+        }
+        if (out[used - 1U].second < gpu_direct_header_bytes + 4U) return std::nullopt;
+        return out;
+    }
+    [[nodiscard]] bool weighted(std::size_t used) const noexcept {
+        bool differ = false;
+        for (std::size_t j = 0; j < used; ++j) {
+            if (links_[j].weight == 0U) return false;
+            differ |= links_[j].weight != links_[0].weight;
+        }
+        return differ;
     }
     // A failed exchange: say why, stop every queue (the peer's pending operations fail instead of waiting for
     // their deadline) and release the stream waiting on the flag with the failure value, which makes the gather

@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2011. Undocumented: 951. Unreferenced candidates: 202.
+Switches: 2012. Undocumented: 952. Unreferenced candidates: 202.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -394,6 +394,7 @@ Removal candidates, not proven dead.
 | `STRIX_DIST_GPU_RX_LEAD_US` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DIST_GPU_SPIN_US` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DIST_GPU_TIMING` | text | site | diagnostic | **UNDOCUMENTED** |
+| `STRIX_DIST_GPU_WEIGHTED` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_DIST_HOST_CHUNK_BYTES` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_DIST_HOST_CRC_OVERLAP` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_DIST_HOST_D2H_KERNEL_BYTES` | text | site | unclassified | **UNDOCUMENTED** |

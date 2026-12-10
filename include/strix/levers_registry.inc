@@ -164,6 +164,7 @@
 {"STRIX_DIST_GPU_RX_LEAD_US", "text", "site", "unclassified", ""},
 {"STRIX_DIST_GPU_SPIN_US", "text", "site", "unclassified", ""},
 {"STRIX_DIST_GPU_TIMING", "text", "site", "diagnostic", ""},
+{"STRIX_DIST_GPU_WEIGHTED", "flag", "on", "unclassified", ""},
 {"STRIX_DIST_HOST_CHUNK_BYTES", "text", "site", "unclassified", "docs/engine/optimization-table.md"},
 {"STRIX_DIST_HOST_CRC_OVERLAP", "text", "site", "unclassified", "docs/engine/optimization-table.md"},
 {"STRIX_DIST_HOST_D2H_KERNEL_BYTES", "text", "site", "unclassified", ""},

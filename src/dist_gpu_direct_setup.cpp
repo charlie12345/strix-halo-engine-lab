@@ -15,6 +15,7 @@
 #include <thread>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <array>
 #include <cstring>
@@ -276,17 +277,33 @@ std::unique_ptr<DeviceExchange> usb4_gpu_direct(const Usb4AutoOptions& options, 
         for (const auto& u : unpaired) why += "; unpaired: " + u;
         fail(why + ". Streams enter gpu_direct mode through their configfs attribute (root), which this code never writes.");
     }
+    // 4b. Part weights: the raw link rate of each pair's cable (this rank's sysfs, through the host streams of the same
+    //     XDomain), in the agreed pair order. Both ranks swap them and keep them only when they are the same on both
+    //     sides; otherwise (or with a rate unknown) every link gets weight 0, the equal parts of before.
+    std::vector<std::uint32_t> weights;
+    std::string weight_text = "weights";
+    for (const auto& p : pairs) {
+        double gbps = 0.0;
+        for (const auto& s : topology.streams)
+            if (s.xdomain == p.local.xdomain) gbps = std::max(gbps, s.link_gbps);
+        weights.push_back(static_cast<std::uint32_t>(std::lround(gbps * 1000.0)));
+        weight_text += ' ' + std::to_string(weights.back());
+    }
+    if (swap_text(control, weight_text) != weight_text) std::fill(weights.begin(), weights.end(), 0U);
     // 5. Open, check the endpoint identity, export arenas, then import and arm (inside gpu_direct_exchange).
     std::vector<GpuDirectLink> links;
     std::ostringstream text;
     text << "gpu-direct: " << pairs.size() << " stream(s), epoch " << std::hex << epoch << std::dec;
     std::uint64_t generation = 1;
-    for (const auto& p : pairs) {
+    for (std::size_t j = 0; j < pairs.size(); ++j) {
+        const auto& p = pairs[j];
         auto opened = open_link(p.local, options, setup, generation);
         auto& q = opened.query;
         auto link = std::move(opened.link);
+        link.weight = weights[j];
         generation += 2U;
-        text << "; " << p.local.key << ' ' << p.local.device << " <-> peer " << p.peer_xdomain << '/' << p.local.stream << " (" << q.ring_frames << " frames)";
+        text << "; " << p.local.key << ' ' << p.local.device << " <-> peer " << p.peer_xdomain << '/' << p.local.stream << " (" << q.ring_frames
+             << " frames, weight " << link.weight << ")";
         links.push_back(std::move(link));
     }
     for (const auto& u : unpaired) text << "; not used: " << u;

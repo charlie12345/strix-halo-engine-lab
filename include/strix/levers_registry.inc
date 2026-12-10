@@ -559,7 +559,7 @@
 {"STRIX_G4_PREFILL_CHUNK", "text", "site", "unclassified", ""},
 {"STRIX_G4_PREFILL_DECODE24", "text", "site", "unclassified", "docs/measured-gains.es.md"},
 {"STRIX_G4_PREFILL_DEFER_DRAFT_HIDDEN", "flag", "on", "unclassified", ""},
-{"STRIX_G4_PREFILL_DEFER_GROUPED_HIDDEN", "flag", "on", "unclassified", ""},
+{"STRIX_G4_PREFILL_DEFER_GROUPED_HIDDEN", "flag", "off", "unclassified", ""},
 {"STRIX_G4_PREFILL_DEFER_HEAD", "text", "site", "unclassified", ""},
 {"STRIX_G4_PREFILL_DIRECT", "text", "site", "unclassified", ""},
 {"STRIX_G4_PREFILL_DRAFT_TAIL", "flag", "on", "unclassified", ""},

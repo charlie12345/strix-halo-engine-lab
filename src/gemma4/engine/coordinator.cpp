@@ -872,8 +872,9 @@ bool Coordinator::advance_bounded(std::span<const LaneAdvance> lanes, bool subse
                 // A shared call narrows its layers only when no member reads its last row: grouped members defer
                 // the final last-committed hidden to the anchor's decode row (prefill_row_liveness.hpp). Such a lane
                 // has no prompt-frontier hidden, so snapshot() declines its prefix candidate (needs_hidden).
-                // Off: STRIX_G4_PREFILL_DEFER_GROUPED_HIDDEN=0 (grouped members keep the full stack, as before).
-                static const bool defer_grouped = strix::env_flag_default_on("STRIX_G4_PREFILL_DEFER_GROUPED_HIDDEN");
+                // Opt-in until a device receipt measures it: STRIX_G4_PREFILL_DEFER_GROUPED_HIDDEN=1. Unset or 0,
+                // grouped members keep the full stack (the incumbent schedule).
+                static const bool defer_grouped = strix::env_flag_default_off("STRIX_G4_PREFILL_DEFER_GROUPED_HIDDEN");
                 if (defer_grouped && call.size() > 1)
                     for (auto& c : call)
                         c.hidden = prefill_liveness::grouped_prompt_chunk_hidden_demand(c.hidden,1,defer_hidden,call.size());

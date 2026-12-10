@@ -122,14 +122,15 @@ the drafter's state before it proposes. Set `STRIX_G4_PREFILL_DEFER_DRAFT_HIDDEN
 at startup to request the hidden row per chunk. Backend identity reports
 `prefill_defer_draft_hidden`; request receipts count `defer_draft_hidden` chunks.
 
-A prompt's final chunk that shares a prefill call with other prompts also defers
-its MTP hidden row. A pass of several prompts keeps only one tolerant tail row,
-so a read member would make every row run the whole stack. The anchor's decode
-row then supplies the drafter's first hidden row, and that lane's first decode
-step has no proposal. Ids and committed K/V are unchanged. Such a lane has no
-prompt-frontier hidden row, so it offers no prefix-cache candidate. Set
-`STRIX_G4_PREFILL_DEFER_GROUPED_HIDDEN=0` at startup to keep the full stack for
-grouped members.
+With `STRIX_G4_PREFILL_DEFER_GROUPED_HIDDEN=1` at startup (default off, no
+device measurement yet), a prompt's final chunk that shares a prefill call with
+other prompts also defers its MTP hidden row. A pass of several prompts keeps
+only one tolerant tail row, so a read member makes every row run the whole
+stack. With the switch on, the anchor's decode row supplies the drafter's first
+hidden row, and that lane's first decode step has no proposal. Ids and
+committed K/V are unchanged. Such a lane has no prompt-frontier hidden row, so
+it offers no prefix-cache candidate. Unset or `0`, grouped members keep the
+full stack.
 
 Canonical attention evaluates the whole chunk with the kernels in
 `canonical.hip`, byte-identical to the target's `gpu::attention` called row by

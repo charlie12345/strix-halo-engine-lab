@@ -13,6 +13,7 @@
 #include "minimax/engine/mm_profile_table.hpp"
 #include "minimax/engine/mm_sp4_attn.hpp"
 #include "minimax/engine/mm_hybrid_rot_lut.hpp"
+#include "strix/family_unbound_levers.hpp"
 #include "minimax/engine/route_identity.hpp"
 #include "core/layer_set.hpp"
 #include "moe_core/grouped_policy.hpp"
@@ -548,16 +549,28 @@ xport::SplitFramePolicy split_frame_policy() {
     return policy;
 }
 
-strix::weight::hybrid_rot_lut::Resolution hybrid_rot_lut(const Lookup& env) {
+namespace {
+profile::Name product_tier(const Lookup& env) {
     const char* const word = env(kProductProfileEnv);
-    const auto tier = word != nullptr && *word != '\0' && profile::is_name(word) ? profile::parse(word) : profile::Name::standard;
-    return strix::weight::hybrid_rot_lut::resolve(strix::minimax::hybrid_rot_lut::kFamily, env, tier, baseline(env));
+    return word != nullptr && *word != '\0' && profile::is_name(word) ? profile::parse(word) : profile::Name::standard;
 }
+// This engine binds none of the shared family multipliers: its rot-lut matrices come from the hybrid overlay.
+constexpr strix::family_unbound::Route kUnboundLevers{"minimax", "pair rank engine", false, false, false, false,
+                                                      strix::weight::hybrid_rot_lut::kPackEnv};
+strix::family_unbound::Resolution unbound_levers(const Lookup& env) {
+    return strix::family_unbound::resolve(kUnboundLevers, env, product_tier(env), baseline(env));
+}
+}  // namespace
+
+strix::weight::hybrid_rot_lut::Resolution hybrid_rot_lut(const Lookup& env) {
+    return strix::weight::hybrid_rot_lut::resolve(strix::minimax::hybrid_rot_lut::kFamily, env, product_tier(env), baseline(env));
+}
+
+std::string unbound_levers_text(const Lookup& env) { return strix::family_unbound::describe(unbound_levers(env)); }
 
 void apply() {
     std::lock_guard<std::mutex> g(g_mutex);
     if (g_applied) return;
-    g_applied = true;
     const Lookup env = process_env;
     for (const Resolved& r : resolve(env)) {
         if (r.source == Source::env) continue;
@@ -570,6 +583,10 @@ void apply() {
             (void)export_env(strix::weight::hybrid_rot_lut::kTierEnv, hybrid.tier_export.c_str(), 0);
         if (hybrid.decline) (void)profile::record_decline(*hybrid.decline, std::cerr);
     }
+    // The shared multipliers this engine does not bind: refused by name or recorded, never ignored.
+    strix::family_unbound::record(unbound_levers(env), std::cerr);
+    // Applied only once nothing above refused: a caller that catches a refusal and calls again is refused again.
+    g_applied = true;
     if (baseline(env))
         std::printf("minimax defaults: %s=1, the %zu optimization items are off (an explicit item value wins)\n", kBaselineEnv,
                     std::size(kItems));
@@ -817,6 +834,7 @@ std::string effective_config(const Cli& cli, const Lookup& env) {
     for (const Resolved& r : resolve(env)) o << r.item->env << "=" << r.value << "\n";
     if (const auto hybrid = hybrid_rot_lut(env); hybrid.request.on() || hybrid.decline)  // unset: the text is unchanged
         o << strix::weight::hybrid_rot_lut::describe(strix::minimax::hybrid_rot_lut::kFamily, hybrid) << "\n";
+    o << unbound_levers_text(env);  // unset: nothing
     {   // FAST prefill profile rows (default OFF): the same resolution the engine, the cache identity and the ranks use.
         const auto pf = prefill_policy(env);
         const auto pr = profile_resolution(env, cli.rank);

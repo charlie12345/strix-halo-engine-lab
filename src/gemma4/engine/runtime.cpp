@@ -534,6 +534,7 @@ Runtime::Runtime(const Options& o) {
     // or recorded. STRIX_PAGED_KV_MODE is refused by name (no decode attention launcher reads the shared pages);
     // STRIX_BLOCK_DRAFT_BURST / STRIX_PAGED_TRIGRAM_LOOKUP wrap the DFlash session of this run, whichever arm holds it.
     if (!o.inspect) static_cast<void>(multipliers::require_paged_kv(o.profile.name));
+    if (!o.inspect) multipliers::require_unbound_levers(o.profile.name, std::cerr);  // STRIX_ROT_LUT_PACK: refused by name
     if (auto asked = multipliers::request(o.profile.name, o.backend);
         asked.burst != strix::spec::multipliers::BurstMode::off || asked.lookup != strix::lookup::PagedLookupMode::off) {
         const auto* primary = metadata.find("draft_kind");

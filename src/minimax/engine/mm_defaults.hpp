@@ -171,6 +171,11 @@ profile::ExecutionReceipt host_receipt(const Lookup& env);
 // pair alike. apply() exports the tier the engine gates the pack with and records a tier decline.
 strix::weight::hybrid_rot_lut::Resolution hybrid_rot_lut(const Lookup& env);
 
+// The shared family multipliers this engine does not bind (strix/family_unbound_levers.hpp): a set
+// STRIX_PAGED_KV_MODE or STRIX_ROT_LUT_PACK is refused by name (std::invalid_argument), a set STRIX_BLOCK_DRAFT_BURST
+// or STRIX_PAGED_TRIGRAM_LOOKUP is one strix-decline/v1 line each. Empty when none is set. apply() records them.
+std::string unbound_levers_text(const Lookup& env);
+
 // Process environment, once per process: exports every unset item's resolved value (no overwrite) and prints one line
 // when the baseline switch is on.
 void apply();

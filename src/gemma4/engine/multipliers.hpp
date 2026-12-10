@@ -20,6 +20,7 @@
 // pass through and the gear ignores them.
 #include "gemma4/dflash/dflash.hpp"
 #include "gemma4/engine/coordinator.hpp"
+#include "strix/family_unbound_levers.hpp"
 #include "strix/paged_levers.hpp"
 #include "strix/spec/draft/draft_multipliers.hpp"
 
@@ -43,6 +44,14 @@ inline constexpr paged_levers::FamilyRoute kPagedKvRoute{"gemma4 decode attentio
 inline session::paged_kv::ModePolicy require_paged_kv(profile::Name tier,
     const paged_levers::KvPolicy& policy = paged_levers::kv_policy()) {
     return paged_levers::require_family_kv(policy, tier, false, kPagedKvRoute);
+}
+
+// STRIX_ROT_LUT_PACK has no binding on this engine (strix/family_unbound_levers.hpp): a set pack is refused by name.
+// The paged KV switch and the draft multipliers are this file's own bindings.
+inline constexpr family_unbound::Route kUnboundLevers{kFamily, "gemma4 forward", true, false, true, true, nullptr};
+inline void require_unbound_levers(profile::Name tier, std::ostream& log,
+    const family_unbound::Lookup& env = family_unbound::process_env()) {
+    family_unbound::require(kUnboundLevers, env, tier, false, log);
 }
 
 // What a run admitted, resolved once at startup (the declines are recorded there).

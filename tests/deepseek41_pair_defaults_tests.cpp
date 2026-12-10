@@ -1113,12 +1113,55 @@ void test_prompt_q8_layer_window() {
               "prompt Q8 FP16 admission equals the approximate-layer window, layer " + std::to_string(layer));
 }
 
+// The shared family multipliers this engine does not bind (strix/family_unbound_levers.hpp): one resolver for the
+// rank, the batch, the prefill and the server, so a set switch is refused by name or recorded for all of them.
+void test_unbound_levers() {
+    for (const auto& rc : receipts) {
+        const auto name = std::string(pd::app_name(rc.app));
+        World plain_world;
+        const auto plain_run = plain_world.run(rc.app, plain(rc));
+        check(plain_run.declines.empty() && pd::describe(rc.app, plain_run).find("strix-decline/v1") == std::string::npos,
+              name + ": unset multipliers leave the resolution unchanged");
+        World drafts;
+        drafts.env["STRIX_BLOCK_DRAFT_BURST"] = "1";
+        drafts.env["STRIX_PAGED_TRIGRAM_LOOKUP"] = "1";
+        const auto declined = drafts.run(rc.app, plain(rc));
+        check(declined.declines.size() == 2U && declined.args == plain_run.args && declined.set_env == plain_run.set_env,
+              name + ": the draft switches are declined and change nothing else");
+        const std::string text = pd::describe(rc.app, declined);
+        check(text.find("decline strix-decline/v1 lever=STRIX_BLOCK_DRAFT_BURST requested=1 effective=0 origin=backend "
+                        "regime=\"family=deepseek41 route=device forward\"") != std::string::npos &&
+                  text.find("decline strix-decline/v1 lever=STRIX_PAGED_TRIGRAM_LOOKUP requested=1 effective=0 origin=backend "
+                            "regime=\"family=deepseek41 route=device forward\"") != std::string::npos,
+              name + ": the effective config states the declines");
+        const auto refusal = [&](const char* key, const char* value) -> std::string {
+            World w;
+            w.env[key] = value;
+            try {
+                (void)w.run(rc.app, plain(rc));
+            } catch (const std::invalid_argument& e) {
+                return e.what();
+            }
+            return {};
+        };
+        for (const char* mode : {"exact_bf16", "fast_f16v", "fast_hybrid_int8", "turbo_int8"})
+            check(refusal("STRIX_PAGED_KV_MODE", mode).find(std::string("STRIX_PAGED_KV_MODE=") + mode) != std::string::npos,
+                  name + ": paged KV " + mode + " is refused by name");
+        const std::string pack = refusal("STRIX_ROT_LUT_PACK", "/packs/x.pack");
+        check(pack.find("STRIX_ROT_LUT_PACK=/packs/x.pack refused: deepseek41 binds no rot-lut family pack") != std::string::npos &&
+                  pack.find("STRIX_HYBRID_ROT_LUT_PACK") != std::string::npos,
+              name + ": a rot-lut family pack is refused and the overlay switch is named");
+        check(refusal("STRIX_PAGED_KV_MODE", "off").empty(), name + ": paged KV off passes");
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--print-effective-config") {
         pd::Effective effective(pd::App::serve, argc, argv, {});
         return 1;  // Inspection must exit successfully before returning here.
     }
     test_pending_weights_inspection();
+    test_unbound_levers();
     test_decode_xport();
     test_equivalence();
     test_serve_route();

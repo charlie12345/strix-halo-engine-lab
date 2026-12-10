@@ -305,6 +305,8 @@ SessionAssets load_hip_service(const Options& options, const TokenSamplerOptions
     // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against this rank's checkpoint and its
     // stage classes are declined by name, since no stage of this forward binds a rot-lut form yet (strix/ernie/rot_lut.hpp).
     static_cast<void>(bind_rot_lut_pack(options.pair.model, options.pair.product.profile, std::cerr));
+    // The other shared multipliers (paged KV, burst gear, paged lookup) have no binding here: refused or recorded.
+    require_unbound_levers(options.pair.product.profile, std::cerr);
     if (options.world == 1U) return load_local_service(options);
     SessionAssets assets;
     if (options.pair.rank == 1U) {

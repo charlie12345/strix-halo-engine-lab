@@ -2,6 +2,7 @@
 #include "strix/ds41_fast_profile.hpp"
 #include "strix/ds41_decode_xport.hpp"
 #include "strix/ds41_hybrid_rot_lut.hpp"
+#include "strix/family_unbound_levers.hpp"
 #include <map>
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "strix/deepseek41_pair_profile_table.hpp"
@@ -493,6 +494,13 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_
         if (!hybrid.tier_export.empty()) put(hy::kTierEnv, hybrid.tier_export);
         if (hybrid.request.on() || hybrid.decline) notice(hy::describe(strix::ds41::hybrid_rot_lut::kFamily, hybrid));
     }
+    {   // The shared family multipliers this engine does not bind (strix/family_unbound_levers.hpp): a set
+        // STRIX_PAGED_KV_MODE or STRIX_ROT_LUT_PACK is refused by name here, for the rank and the server alike; a set
+        // STRIX_BLOCK_DRAFT_BURST or STRIX_PAGED_TRIGRAM_LOOKUP is a decline the process side records.
+        static constexpr strix::family_unbound::Route route{"deepseek41", "device forward", false, false, false, false,
+                                                             strix::weight::hybrid_rot_lut::kPackEnv};
+        r.declines = strix::family_unbound::resolve(route, env, r.profile->profile, baseline).declines;
+    }
     bool automatic_cohort = false;
     if (app == App::serve) {
         const auto route = last_value(user, "--serve-route");
@@ -694,6 +702,7 @@ std::string describe(App app, const Resolved& r) {
       << "session directory " << r.session.directory << "\n"
       << "session reason " << r.session.reason << "\n";
     for (const auto& n : r.notices) o << "notice " << n << '\n';
+    for (const auto& d : r.declines) o << "decline " << strix::profile::decline_line(d) << '\n';
     return o.str();
 }
 
@@ -775,6 +784,7 @@ Effective::Effective(App app, int& argc, char**& argv, const Build& build) {
         std::exit(0);
     }
     for (const auto& n : r.notices) std::cerr << n << '\n';
+    for (const auto& d : r.declines) (void)strix::profile::record_decline(d, std::cerr);
     // Receipt line on stderr (stdout stays the app's own, e.g. --describe-json); the serve also reports it in its
     // capabilities.
     std::cerr << "profile " << profile_json_storage() << '\n';

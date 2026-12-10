@@ -69,7 +69,13 @@ of the exact window union (touched experts, pair lists, status), in `src/moe_cor
 - Loads ahead: the storage words of the next tiles are issued before the first of them is decoded (two tiles of each
   of gate and up; four tiles of down, two rows of a 512-wide bank), then applied in order.
 - An expert with one pair runs the per-token chain itself (every lane on that pair, no lane permute). Otherwise the
-  pairs run in whole unrolled groups of four inside a pass, then one by one.
+  pairs run in whole unrolled groups of two inside a pass, then one by one.
+- Scalars: what the lanes of a wave share is one scalar in the fused kernels: the wave's output row (so its matrix
+  rows, row scales and tile addresses) and a pair's staged row and prior sum, read from the lane that owns the pair.
+  Weight and activation loads take a scalar base and the lane offset, and no address is held once per lane. The
+  compiler reports 67 to 71 vector registers for the gate / up / activation kernel and 53 to 58 for the down kernel
+  (gfx1151, no scratch, no spill), inside the register budget of the device's full wave occupancy; before, 142 to 146
+  and 103 to 108. The values and their order are unchanged.
 - One identity: each (pair, output) value is the lane schedule of the per-token chain on the same staged row (the
   same tile step and fold order), and the activation and accumulation are the per-token chain's statements
   (`routed_glu`, `routed_accumulate_step` in `src/core/lowprec_hip/rot_lut_bound_kernels.hpp`), neither contracted: the
@@ -101,6 +107,35 @@ of every row byte for byte on random banks (windows of 2, 4 and 8 rows, cohorts 
 widths, gate and up banks of two widths, single-pair experts), in both schedules of the grouped step; it also compares
 the fused sum-and-commit rows with the family's commit kernel, and the per-token chain's fused gate / up / activation
 launch with its separate launches. It needs a device; the fused schedule is not run on a device yet.
+
+## Residency of the stored weights and upload order
+
+A bound matrix replaces its tensor at the decode sites listed above; it does not replace the tensor. The stored
+tensors of the bound matrices stay device-resident (registered with the model, as without a pack), because routes
+of the same session read them:
+
+| Reader of the stored tensor | Tensors |
+|---|---|
+| Prompt prefill (every prompt MoE form, the shared expert and dense prompt rows) | routed banks, shared expert, dense |
+| Rows under the reference scope and a calibration tap | every bound tensor |
+| A decode step the pack declines (table above, one `strix-decline/v1` record each) | the declining site's tensor |
+| The speculative drafter that shares the target's head | vocabulary head |
+
+A served run therefore holds the pack next to the complete stored model, and the receipt states both sizes:
+`resident_bytes` (the pack's device copies) and `stored_resident_bytes` (the stored tensors those copies stand in
+for at decode, still resident). Leaving the stored routed banks unregistered is correct only when no route of the
+session reads them, which requires prompt prefill and the declined decode steps of a bound layer to evaluate the pack.
+That is a numerical change of the prompt rows with its own gates and is not part of this binding.
+
+Upload order. The pack is the largest allocation beside the model. Its device copies need no model address, so they
+are made before the model is registered when the pack and the model backing both fit the observed host and device
+headroom, and are registered under their tensors' addresses once the model binding exists. Memory the allocation and
+the pack file's page cache displace is then found while nothing is registered, instead of under registered model
+pages (an invalidated registration evicts the queues of the process until it is revalidated). When the two do not
+both fit, or with `STRIX_ROT_LUT_UPLOAD_EARLY=0`, the pack is uploaded after the model as before, behind the same
+admission check. The startup stream prints the order and its reason, and the receipt carries `upload_order`
+(`before_model` or `after_model`). Same copies, same registry and same bits in either order; the effect on queue
+evictions is not measured yet.
 
 ## Identity and receipts
 

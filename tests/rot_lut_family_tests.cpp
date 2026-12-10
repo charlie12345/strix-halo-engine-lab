@@ -438,9 +438,13 @@ void test_families(const std::string& dir) {
         Checkpoint checkpoint;
         checkpoint.digest = checkpoint_identity("ernie");
         const auto path = dir + "/ernie.pack";
+        const std::vector<Planned> ernie_items{
+            {head_name, "head", &head, 6U},
+            {dense_name, "dense", &dense, 6U},
+            {expert_name, "moe", &bank, 6U},
+        };
         check(!head_name.empty() && !dense_name.empty() && !expert_name.empty() &&
-                  write_pack(path, checkpoint, {{head_name, "head", &head, 6U}, {dense_name, "dense", &dense, 6U},
-                      {expert_name, "moe", &bank, 6U}}),
+                  write_pack(path, checkpoint, ernie_items),
             "write the ERNIE pack");
         std::ostringstream out;
         const auto bound = fam::bind_pack(ernie::rot_lut_request(Name::turbo, path), checkpoint.digest, checkpoint.resolver(), out);

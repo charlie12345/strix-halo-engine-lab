@@ -368,6 +368,18 @@ Options parse_options(
             options.mtp.block_drafter = argv[++index];
             continue;
         }
+        if (argument == "--dflash") {
+            if (!options.dflash_directory.empty() || index + 1 >= argc || std::string_view(argv[index + 1]).empty())
+                throw std::invalid_argument("duplicate or missing --dflash value");
+            options.dflash_directory = argv[++index];
+            continue;
+        }
+        if (argument == "--dflash-rot-lut") {
+            if (!options.dflash_rot_lut_pack.empty() || index + 1 >= argc || std::string_view(argv[index + 1]).empty())
+                throw std::invalid_argument("duplicate or missing --dflash-rot-lut value");
+            options.dflash_rot_lut_pack = argv[++index];
+            continue;
+        }
         if (argument == "--vision") {
             if (!options.vision_projector.empty() || index + 1 >= argc || std::string_view(argv[index + 1]).empty())
                 throw std::invalid_argument("duplicate or missing --vision value");

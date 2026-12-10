@@ -1,0 +1,228 @@
+#pragma once
+// Resident target adapter for a model whose drafter taps are stream 0 of the post-mix hidden rows of some layers
+// (spec::TargetTapPoint::post_mix_stream0) and whose embedding and head are GGML Q8_0 matrices already resident on
+// the device. The adapter lends those bytes: no BF16 copy of either table is made (the embedding rows and the full
+// head read the Q8_0 blocks in place, row_ops::Q8EmbedBlock / Q8HeadRows).
+//
+// The state object owns what the drafter reads and the target does not keep: the committed tap plane
+// (BF16 [position][taps * hidden], flat) and its failure word. A target writes it one position at a time:
+//   capture(layer, rows, element_bytes, position, stream)   stream 0 of the layer's post-mix row, for every tapped layer
+//   commit(position)                                         the position is committed; its taps are complete
+// A position that is committed without all of its taps, a gap in the positions or a value that does not store finite
+// closes the plane (closed() names the reason) and the drafter is not built over it: a draft is never produced from
+// taps that are not the committed ones.
+//
+// Model facts (hidden, streams, layer count, vocabulary, the two tables, the plane capacity, the shortlist policy)
+// come from the binding; nothing of one model is compiled in. HIP only.
+// Home: shared (src/spec/dflash).
+#include "spec/dflash/dflash_resident.hpp"
+#include "serve/resident_dense_rows.hpp"
+#include "strix/spec/dflash/packed_projector.hpp"
+#include "strix/spec/dflash/shortlist_head.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace strix::spec::dflash {
+
+struct PostMixFacts {
+    std::uint32_t hidden = 0U, streams = 0U, target_layers = 0U, vocab = 0U;
+    std::vector<std::uint32_t> tap_layers;     // the drafter's capture layers, in plane order
+    std::uint32_t max_positions = 0U;          // capacity of the flat tap plane
+    unsigned dense_rows = 16U;                 // rows of one dense launch (the tight-row height)
+    // Shortlist head policy of the model (STRIX_DFLASH_SHORTLIST_HEAD). Unset: the lever is refused by name.
+    shortlist::Geometry shortlist{};
+    shortlist::PressureConfig pressure{};
+    // Optional images of the drafter's projection matrices, owned by the binding (nullptr: the BF16 weights).
+    PackedProjector* projector = nullptr;
+};
+
+class PostMixState {
+    using Stream = device_ops::gpu::Stream;
+
+public:
+    PostMixState(PostMixFacts facts, Stream stream)
+        : facts_(std::move(facts)),
+          contract_(TargetTapContract::post_mix_stream0(facts_.hidden, facts_.streams, facts_.tap_layers)),
+          stream_(stream), plane_(plane_elements(facts_, contract_)), failure_(1U) {
+        if (facts_.tap_layers.size() > 32U) throw std::invalid_argument("post-mix taps: more than 32 tapped layers");
+        device_ops::gpu::clear(failure_.data(), sizeof(unsigned), stream_);
+    }
+
+    [[nodiscard]] const PostMixFacts& facts() const noexcept { return facts_; }
+    [[nodiscard]] const TargetTapContract& contract() const noexcept { return contract_; }
+    [[nodiscard]] Stream stream() const noexcept { return stream_; }
+    [[nodiscard]] bool taps(std::uint32_t layer) const noexcept { return contract_.tap_index(layer).has_value(); }
+    [[nodiscard]] std::uint64_t committed() const noexcept { return committed_; }
+    [[nodiscard]] const std::string& closed() const noexcept { return closed_; }
+
+    // Stream 0 of one post-mix row of `layer` at `position`, enqueued on `producer` (the stream that wrote the row).
+    // element_bytes: 2 = BF16 rows (bit copy), 4 = FP32 rows (RNE).
+    void capture(std::uint32_t layer, const void* mixed, unsigned element_bytes, std::uint64_t position, Stream producer) {
+        if (!closed_.empty()) return;
+        const auto index = contract_.tap_index(layer);
+        if (!index) throw std::invalid_argument("post-mix taps: the layer is not tapped");
+        if (position < committed_) {  // a rewound target: the plane keeps the positions before it
+            committed_ = position;
+            pending_ = 0U;
+        }
+        if (position != committed_) return close("a position was computed without its predecessor's taps");
+        if (position >= facts_.max_positions) return close("the tap plane capacity is exhausted");
+        if (element_bytes == sizeof(std::uint16_t)) {
+            launch(tap_copy(layer, static_cast<const std::uint16_t*>(mixed), position), producer);
+        } else if (element_bytes == sizeof(float)) {
+            launch(tap_copy(layer, static_cast<const float*>(mixed), position), producer);
+        } else {
+            throw std::invalid_argument("post-mix taps: rows are neither BF16 nor FP32");
+        }
+        pending_ |= 1U << *index;
+    }
+
+    // `position` is committed by the target: every tapped layer must have been captured for it.
+    void commit(std::uint64_t position) {
+        if (!closed_.empty()) return;
+        if (position != committed_) return close("a committed position has no taps");
+        const auto all = contract_.tap_count() == 32U ? ~0U : (1U << contract_.tap_count()) - 1U;
+        if (pending_ != all) return close("a committed position misses a tapped layer");
+        pending_ = 0U;
+        ++committed_;
+    }
+
+    // Reads the failure word (a synchronizing read on the drafter's stream): a tap that did not store finite closes
+    // the plane.
+    [[nodiscard]] bool healthy() {
+        if (!closed_.empty()) return false;
+        unsigned failure = 0U;
+        device_ops::gpu::copy(&failure, failure_.data(), sizeof(failure), device_ops::gpu::device_to_host, stream_);
+        device_ops::gpu::synchronize(stream_);
+        if (failure != 0U) close("a tap value does not store finite");
+        return closed_.empty();
+    }
+
+    [[nodiscard]] std::span<const std::uint16_t> committed_taps() const {
+        return {plane_.data(), static_cast<std::size_t>(committed_) * contract_.tap_width()};
+    }
+
+    // The target's own tables, lent in place.
+    void bind_tables(row_ops::Q8Rows embed, row_ops::Q8Rows head) {
+        if (!embed.valid() || !head.valid() || embed.width != facts_.hidden || head.width != facts_.hidden ||
+            embed.rows < facts_.vocab || head.rows != facts_.vocab)
+            throw std::invalid_argument("post-mix target: the Q8_0 embedding or head is not [vocab][hidden]");
+        embed_ = embed;
+        head_ = head;
+    }
+    [[nodiscard]] bool tables_bound() const noexcept { return embed_.valid() && head_.valid(); }
+    [[nodiscard]] row_ops::Q8Rows embed() const noexcept { return embed_; }
+    [[nodiscard]] row_ops::Q8Rows head() const noexcept { return head_; }
+
+    // BF16 image of the head for the shortlist kernel, built on first use (the lever is off by default; this is the
+    // one BF16 table the binding ever holds, and only while the lever asks for it).
+    [[nodiscard]] const std::uint16_t* shortlist_head_table() {
+        if (!facts_.shortlist.valid() || !head_.valid()) return nullptr;
+        if (!head_bf16_) {
+            const auto elements = std::size_t{head_.rows} * head_.width;
+            head_bf16_ = std::make_unique<device_ops::gpu::Buffer<std::uint16_t>>(elements);
+            device_ops::transform(elements, row_ops::Q8RowsToBf16{head_, head_bf16_->data()}, stream_,
+                                  "post-mix target shortlist head image");
+        }
+        return head_bf16_->data();
+    }
+
+    [[nodiscard]] serve::DeviceSideStream& side_stream() noexcept { return side_; }
+
+private:
+    [[nodiscard]] static std::size_t plane_elements(const PostMixFacts& facts, const TargetTapContract& contract) {
+        contract.validate(facts.target_layers);
+        if (facts.vocab == 0U || facts.max_positions == 0U || facts.dense_rows == 0U)
+            throw std::invalid_argument("post-mix target: unset vocabulary, plane capacity or dense rows");
+        return std::size_t{facts.max_positions} * contract.tap_width();
+    }
+    template <class Source>
+    [[nodiscard]] target_tap::PostMixStream0Launch<Source> tap_copy(std::uint32_t layer, const Source* mixed,
+                                                                    std::uint64_t position) {
+        return target_tap::copy_post_mix_stream0(contract_, facts_.target_layers, layer, mixed, 1U, plane_.data(),
+                                                 position, 0U, failure_.data());
+    }
+    template <class Source>
+    void launch(const target_tap::PostMixStream0Launch<Source>& copy, Stream producer) {
+        device_ops::transform(copy.elements, copy.copy, producer, "post-mix target tap");
+    }
+    void close(const char* reason) {
+        if (closed_.empty()) closed_ = reason;
+    }
+
+    PostMixFacts facts_;
+    TargetTapContract contract_;
+    Stream stream_;
+    device_ops::gpu::Buffer<std::uint16_t> plane_;
+    device_ops::gpu::Buffer<unsigned> failure_;
+    std::unique_ptr<device_ops::gpu::Buffer<std::uint16_t>> head_bf16_;
+    row_ops::Q8Rows embed_{}, head_{};
+    serve::DeviceSideStream side_;
+    std::uint64_t committed_ = 0U;
+    std::uint32_t pending_ = 0U;
+    std::string closed_;
+};
+
+// The handle the resident drafter owns (the Target adapter concept of dflash_resident.hpp).
+class PostMixTarget {
+public:
+    explicit PostMixTarget(std::shared_ptr<PostMixState> state) : state_(std::move(state)) {
+        if (!state_ || !state_->tables_bound()) throw std::invalid_argument("post-mix target: the tables are not bound");
+    }
+
+    [[nodiscard]] device_ops::gpu::Stream stream() const { return state_->stream(); }
+    [[nodiscard]] unsigned max_rows() const { return state_->facts().dense_rows; }
+    void dense(const float* input, unsigned width, unsigned rows, std::span<const core::Bf16RowProjection> projections,
+               device_ops::gpu::Stream stream) {
+        const serve::ResidentDensePolicy policy{};
+        for (unsigned first = 0U; first < rows;) {  // tight-row slices; each writes the same row image
+            const auto take = std::min(rows - first, max_rows());
+            slice_.assign(projections.begin(), projections.end());
+            for (std::size_t i = 0U; i < slice_.size(); ++i)
+                slice_[i].output = projections[i].output + std::size_t{first} * projections[i].outputs;
+            device_ops::check(serve::enqueue_resident_hip_dense(policy, input + std::size_t{first} * width, width, take,
+                                                                slice_, max_outputs(projections), stream),
+                              "post-mix target dense rows");
+            first += take;
+        }
+    }
+    [[nodiscard]] serve::DeviceSideStream& side_stream() const noexcept { return state_->side_stream(); }
+    [[nodiscard]] row_ops::Q8Rows embed_q8() const { return state_->embed(); }
+    [[nodiscard]] const std::uint16_t* embed_table() const { return nullptr; }  // unused: embed_q8() is the table
+    [[nodiscard]] const std::uint16_t* embed_norm() const { return nullptr; }
+    [[nodiscard]] static float embed_eps() { return 0.0F; }
+    void head(const float* rows, unsigned count, float* logits) {
+        const auto head = state_->head();
+        device_ops::transform(std::size_t{count} * head.rows, row_ops::Q8HeadRows{head, rows, logits}, stream(),
+                              "post-mix target Q8_0 head rows");
+    }
+    [[nodiscard]] unsigned vocab_out() const { return state_->facts().vocab; }
+    [[nodiscard]] std::span<const std::uint16_t> committed_taps() const { return state_->committed_taps(); }
+    [[nodiscard]] TargetTapContract tap_contract() const { return state_->contract(); }
+
+    [[nodiscard]] shortlist::Geometry shortlist_geometry() const {
+        auto geometry = state_->facts().shortlist;
+        geometry.vocab = vocab_out();
+        return geometry;
+    }
+    [[nodiscard]] shortlist::PressureConfig shortlist_pressure() const { return state_->facts().pressure; }
+    [[nodiscard]] const std::uint16_t* shortlist_head_table() const { return state_->shortlist_head_table(); }
+    [[nodiscard]] PackedProjector* draft_projector() const noexcept { return state_->facts().projector; }
+
+private:
+    [[nodiscard]] static unsigned max_outputs(std::span<const core::Bf16RowProjection> projections) {
+        unsigned outputs = 1U;
+        for (const auto& projection : projections) outputs = std::max(outputs, projection.outputs);
+        return outputs;
+    }
+
+    std::shared_ptr<PostMixState> state_;
+    std::vector<core::Bf16RowProjection> slice_;
+};
+
+}  // namespace strix::spec::dflash

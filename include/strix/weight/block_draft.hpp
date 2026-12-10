@@ -11,14 +11,23 @@ struct BlockDraftConfig {
     std::uint32_t hidden{}, intermediate{}, layers{}, heads{}, kv_heads{}, head_dim{}, vocab{};
     std::uint32_t block{}, group{}, taps{}, rank{}, top_k{}, window{}, mask{};
     std::vector<std::uint32_t> target_layers;
-    double epsilon{}, theta{}, softcap{};
+    double epsilon{}, theta{}, softcap{};  // softcap 0: final_logit_softcapping null, the selector applies no cap
     bool post_softcap = true;
+    // is_causal: block row r attends the context and block rows 0 .. r (false: every block row).
+    bool causal = false;
+    // Root num_target_layers when the config states it; 0 when it is null or absent. The capture ids are then
+    // bounded by the target depth the binding supplies (validate_block_capture_layers).
+    std::uint32_t declared_target_layers{};
 };
 using DraftShapes = std::map<std::string, std::vector<std::uint64_t>>;
 BlockDraftConfig parse_block_draft_config(std::string_view json);
 DraftShapes block_draft_shapes(const BlockDraftConfig&);
 // Throws when the parsed geometry cannot bind to the version-one candidate adapter.
 void validate_block_candidate_geometry(const BlockDraftConfig&);
+// Throws unless every capture id names a layer boundary of a target with `target_layers` layers (ids 0 ..
+// target_layers) and agrees with num_target_layers when the config states one. The parser cannot run this check
+// for a config whose num_target_layers is null: the binding that knows the target does.
+void validate_block_capture_layers(const BlockDraftConfig&, std::uint32_t target_layers);
 
 struct BlockDraftCheckpoint {
     BlockDraftConfig config;

@@ -61,6 +61,16 @@ inline constexpr std::int64_t shortlist_static_rows = 32768;
 inline constexpr std::int64_t tap_layers[] = {4, 12, 20, 28, 36};
 inline constexpr std::string_view tap_point = "adapter_plane";
 } // namespace block_contract
+inline constexpr std::string_view block_drafter = "dflash2";
+inline constexpr std::string_view block_drafter_repo = "RadixArk/Qwen4-35B-A3B-Dflash2";
+namespace block_shortlist {
+inline constexpr std::int64_t control_begin = 248044;
+inline constexpr std::int64_t control_end = 248320;
+inline constexpr std::int64_t dynamic_rows = 4096;
+inline constexpr std::int64_t miss_trigger = 4;
+inline constexpr std::int64_t miss_window = 64;
+inline constexpr std::int64_t static_rows = 98304;
+} // namespace block_shortlist
 namespace burst {
 inline constexpr std::int64_t b16_hold_min = 5;
 inline constexpr double b4_enter_ema = 0x1.ccccccccccccdp+0 /* 1.8 */;

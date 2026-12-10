@@ -2,6 +2,7 @@
 #include "strix/profile/decline.hpp"
 #include "strix/q4k_a8_runtime.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
+#include "qwen_dflash_binding.hpp"
 #include "strix/qwen/prefill_allocation.hpp"
 #include "strix/qwen_fused_rows.hpp"
 #include "strix/qwen_weight_packs.hpp"
@@ -4019,9 +4020,18 @@ static int run_decode_entry(
     std::unique_ptr<strix::GenerationOutputDispatcher> output_dispatcher;
     if (strix::decode_cli::needs_generation_output_dispatcher(options))
         output_dispatcher = std::make_unique<strix::GenerationOutputDispatcher>(native_dispatcher, compiled);
-    strix::EagerExecutionDispatcher& dispatcher = output_dispatcher
+    strix::EagerExecutionDispatcher& target_dispatcher = output_dispatcher
         ? static_cast<strix::EagerExecutionDispatcher&>(*output_dispatcher)
         : native_dispatcher;
+    // --dflash DIR: the block drafter's acceptance arm (qwen_dflash_binding.hpp). Without the option nothing is
+    // built and the serial steps keep their dispatcher.
+    std::unique_ptr<strix::qwen_dflash::Binding> dflash_binding;
+    strix::qwen_dflash::validate(options);
+    if (!options.dflash_directory.empty()) {
+        dflash_binding = std::make_unique<strix::qwen_dflash::Binding>(options, model, manifest,
+            model_residency.binding(), target_dispatcher);
+    }
+    strix::EagerExecutionDispatcher& dispatcher = dflash_binding ? dflash_binding->dispatcher() : target_dispatcher;
     std::unique_ptr<strix::HipSerialGraph> graph;
     if (graph_mode) {
         strix::GraphMemoryRequest graph_memory;
@@ -5904,6 +5914,8 @@ static int run_decode_entry(
     std::uint64_t input_access_epoch = 1;
     const std::function<void(std::uint32_t)> execute_native_token = [&](std::uint32_t token) {
         strix::decode_cli::check_yarn_memory();
+        const auto dflash_position = session.next_position;
+        if (dflash_binding) dflash_binding->before_token(token, dflash_position);
         auto correlation = strix::current_execution_correlation();
         correlation.position = session.next_position;
         correlation.execution_identity = compiled.execution_identity;
@@ -5959,6 +5971,7 @@ static int run_decode_entry(
             check_hip(hipDeviceSynchronize(), "native token original-device completion");
             original_work_device->require_original();
         }
+        if (dflash_binding && session.next_position == dflash_position + 1U) dflash_binding->committed(dflash_position);
         strix::decode_cli::check_yarn_memory();
     };
 

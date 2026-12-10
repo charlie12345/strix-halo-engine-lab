@@ -71,3 +71,41 @@ PLE lookup for its Q8_0 table.
 Evidence for these combinations is **pending integrated run**. Use the
 [optimization catalog](../optimizations.md#qwen4-weight-packs) for runtime controls and the
 [gate methodology](../methodology.md#tiers-and-gate-v2) for qualification.
+
+## Block drafter acceptance arm
+
+`--dflash DIR` on `strix-hip-decode-token` loads the block-diffusion drafter declared in
+`[drafter.policy]` of the model file (`config.json` and `model.safetensors` in `DIR`) and
+measures how many of its proposed tokens the target then commits. The engine never fetches
+the drafter.
+
+```sh
+strix-hip-decode-token MODEL.gguf $(cat prompt.ids) --generate 256 --no-mtp --dflash DIR
+```
+
+Status: implemented, compiled, not yet run on a device. No acceptance or speed number is
+published for it.
+
+- The arm does not change generated tokens. No target row reads a draft; the proposal is
+  compared with the ids the target commits by itself. A verify window that spends the
+  proposal is not bound.
+- It is a single-request, eager, serial route: pass `--no-mtp`. HTTP serving and replayed
+  graphs are refused by name.
+- Taps are stream 0 of the post-mix residual of the drafter's capture layers, taken after
+  each tapped layer's MLP injection. Every prompt position needs its taps, so a prompt
+  that does not run through the serial token route closes the tap plane with a reason and
+  no draft is produced.
+- The drafter reads the pack's Q8_0 `token_embd.weight` and `output.weight` in place. A
+  pack that stores either table in another format is refused.
+- `STRIX_DFLASH_SHORTLIST_HEAD` (off by default) uses the draft values of
+  `[drafter.policy.block_shortlist]`; they have no device receipt.
+- `--dflash-rot-lut PACK` replaces the drafter's projection matrices with rot-lut images
+  coded from `DIR/model.safetensors` (admitted by checkpoint digest; a layer is replaced
+  whole). Calls of up to 16 rows use the integer evaluation, wider calls the FP16 tile
+  step; these are two numerical identities of the drafter, not of the target.
+
+Records on the error stream: `strix-dflash-binding/v1` (layers, block, taps, table and
+projection forms) at start and `strix-dflash-shadow/v1` (rounds, accepted-length histogram,
+tokens per round, draft wall time per round, the reason the plane closed, if any) at exit.
+Home: `src/spec/dflash` (drafter, tap target, round bookkeeping); `apps/qwen_dflash_binding.hpp`
+holds only the tapped serial step and the two tensor names.

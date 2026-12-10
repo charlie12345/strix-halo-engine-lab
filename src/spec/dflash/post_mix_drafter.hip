@@ -1,0 +1,110 @@
+// The one instantiation of the resident block drafter over a post-mix tap target
+// (strix/spec/dflash/post_mix_drafter.hpp). Every kernel here is a shared drafter kernel; the target adapter lends
+// its Q8_0 tables and the committed tap plane. Home: shared (src/spec/dflash).
+#include "strix/hip/legacy_intrinsics.hpp"
+#include "strix/hip/legacy_launch.hpp"
+#include "strix/spec/dflash/post_mix_drafter.hpp"
+
+#include "spec/dflash/post_mix_target.hpp"
+
+#include <chrono>
+#include <stdexcept>
+#include <utility>
+
+namespace strix::spec::dflash {
+
+namespace {
+
+using Stream = device_ops::gpu::Stream;
+
+[[nodiscard]] Stream native(void* stream) noexcept { return static_cast<Stream>(stream); }
+
+// The drafter's config against the target it is bound to, before any device memory is taken.
+[[nodiscard]] Config admitted_config(const PostMixDrafterBinding& b) {
+    const auto asset_config = open_asset(b.directory).config;
+    if (b.hidden == 0U || b.streams == 0U || b.target_layers == 0U || b.vocab == 0U || b.max_positions == 0U)
+        throw std::invalid_argument("post-mix drafter: unset target facts");
+    if (asset_config.hidden != b.hidden || asset_config.vocab != b.vocab)
+        throw std::invalid_argument("post-mix drafter: the drafter's hidden width or vocabulary is not the target's");
+    if (asset_config.mask_token >= b.embed_rows)
+        throw std::invalid_argument("post-mix drafter: the mask token has no row in the target's embedding");
+    // A capture id names a layer whose post-mix row is taken: it must be one of the target's layers.
+    for (const auto layer : asset_config.target_layers)
+        if (layer >= b.target_layers)
+            throw std::invalid_argument("post-mix drafter: a capture id is outside the target's layers");
+    return asset_config;
+}
+
+[[nodiscard]] std::shared_ptr<PostMixState> make_state(const PostMixDrafterBinding& b, const Config& config) {
+    PostMixFacts facts;
+    facts.hidden = b.hidden;
+    facts.streams = b.streams;
+    facts.target_layers = b.target_layers;
+    facts.vocab = b.vocab;
+    facts.tap_layers.assign(config.target_layers.begin(), config.target_layers.end());
+    facts.max_positions = b.max_positions;
+    facts.shortlist = b.shortlist;
+    facts.pressure = b.pressure;
+    facts.projector = b.projector;
+    auto state = std::make_shared<PostMixState>(std::move(facts), native(b.stream));
+    state->bind_tables({b.embed_q8, b.embed_rows, b.hidden}, {b.head_q8, b.vocab, b.hidden});
+    return state;
+}
+
+}  // namespace
+
+struct PostMixDrafter::Impl {
+    explicit Impl(const PostMixDrafterBinding& b)
+        : config(admitted_config(b)), state(make_state(b, config)),
+          drafter(PostMixTarget{state}, b.directory, b.tier), shadow(config.block - 1U) {}
+
+    Config config;
+    std::shared_ptr<PostMixState> state;
+    Resident<PostMixTarget> drafter;
+    PostMixShadow shadow;
+    bool started = false;
+    std::vector<std::uint32_t> none;
+};
+
+PostMixDrafter::PostMixDrafter(const PostMixDrafterBinding& binding) : impl_(std::make_unique<Impl>(binding)) {}
+PostMixDrafter::~PostMixDrafter() = default;
+
+const Config& PostMixDrafter::config() const noexcept { return impl_->config; }
+bool PostMixDrafter::taps(std::uint32_t layer) const noexcept { return impl_->state->taps(layer); }
+
+void PostMixDrafter::capture(std::uint32_t layer, const void* mixed, unsigned element_bytes, std::uint64_t position,
+                             void* producer) {
+    impl_->state->capture(layer, mixed, element_bytes, position, native(producer));
+}
+
+void PostMixDrafter::commit(std::uint64_t position) { impl_->state->commit(position); }
+
+void PostMixDrafter::observe(std::uint32_t token, std::uint64_t position, bool generated) {
+    auto& self = *impl_;
+    auto& stats = self.shadow.stats();
+    if (!stats.closed.empty()) return;
+    // A draft reads the plane of every position below this one: all of them committed with their taps, finite.
+    const bool round = generated || self.shadow.open();
+    if (round && (!self.state->healthy() || self.state->committed() != position)) {
+        stats.closed = !self.state->closed().empty() ? self.state->closed()
+                                                    : std::string("the committed taps do not reach the anchor");
+        return;
+    }
+    self.shadow.observe(token, position, generated,
+        [&](std::uint32_t anchor, std::uint64_t at, std::uint32_t depth, std::vector<std::uint32_t>& out) {
+            if (at > UINT32_MAX) throw std::invalid_argument("post-mix drafter: the position exceeds the drafter's range");
+            const auto begin = std::chrono::steady_clock::now();
+            if (!self.started || self.shadow.restarted()) {
+                self.drafter.restart_sequence();
+                self.drafter.start(anchor, static_cast<std::uint32_t>(at));
+                self.started = true;
+            }
+            self.drafter.draft(self.none, depth, out);
+            stats.draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+        },
+        [&](std::span<const std::uint32_t> emitted) { self.drafter.accept(emitted); });
+}
+
+const PostMixShadowStats& PostMixDrafter::stats() const noexcept { return impl_->shadow.stats(); }
+
+}  // namespace strix::spec::dflash

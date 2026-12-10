@@ -3170,6 +3170,19 @@ if(BUILD_TESTING)
     target_compile_features(strix-dflash-resident-plan-gqa-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-dflash-resident-plan-gqa-tests)
     add_test(NAME strix-dflash-resident-plan-gqa-tests COMMAND strix-dflash-resident-plan-gqa-tests)
+    add_executable(strix-dflash-causal-block-tests tests/dflash_causal_block_tests.cpp)
+    target_include_directories(strix-dflash-causal-block-tests PRIVATE include src)
+    target_link_libraries(strix-dflash-causal-block-tests PRIVATE strix_spec_dflash strix_block_candidate strix_core)
+    strix_target_warnings(strix-dflash-causal-block-tests)
+    if(NOT MSVC)
+        target_compile_options(strix-dflash-causal-block-tests PRIVATE -fno-fast-math -ffp-contract=off)
+    endif()
+    add_test(NAME strix-dflash-causal-block-tests COMMAND strix-dflash-causal-block-tests)
+    add_executable(strix-dflash-post-mix-shadow-tests tests/dflash_post_mix_shadow_tests.cpp)
+    target_include_directories(strix-dflash-post-mix-shadow-tests PRIVATE include src)
+    target_link_libraries(strix-dflash-post-mix-shadow-tests PRIVATE strix_spec_dflash)
+    strix_target_warnings(strix-dflash-post-mix-shadow-tests)
+    add_test(NAME strix-dflash-post-mix-shadow-tests COMMAND strix-dflash-post-mix-shadow-tests)
     add_executable(strix-verify-width-optimizer-tests tests/verify_width_optimizer_tests.cpp)
     target_include_directories(strix-verify-width-optimizer-tests PRIVATE include)
     target_compile_features(strix-verify-width-optimizer-tests PRIVATE cxx_std_20)
@@ -5560,7 +5573,8 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     # Compiled launches of rot-lut4-g32-v1 / rot-lut6-g32-v1 matrices (row decode, batch decode, prefill), the upload
     # of a pack entry, and the binding registry the shared families consult (strix/hip_rot_lut_binding.hpp). Its own
     # library, model-agnostic: an engine links it and offers its matrices; with no pack bound every family keeps its
-    # incumbent launch.
+    # incumbent launch. Its bench and the Qwen decoder's opt-in --dflash-rot-lut drafter images link it as well; no
+    # default route launches it.
     add_library(strix_hip_rot_lut STATIC src/hip_rot_lut_launcher.hip src/hip_rot_lut_binding.hip)
     target_include_directories(strix_hip_rot_lut PUBLIC src include PRIVATE "${STRIX_HIP_INCLUDE_DIR}")
     target_compile_options(strix_hip_rot_lut PRIVATE
@@ -5591,6 +5605,20 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     target_compile_options(strix-inkling2-mini-hip PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math
         -fdenormal-fp-math=ieee -fhip-fp32-correctly-rounded-divide-sqrt)
     set_target_properties(strix-inkling2-mini-hip PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+
+    # Resident block drafter over a post-mix tap target (strix/spec/dflash/post_mix_drafter.hpp): the one HIP
+    # instantiation of the shared drafter for a target that lends Q8_0 tables. An entry point binds it through the host
+    # interface and compiles no drafter kernel itself.
+    add_library(strix_spec_dflash_post_mix_hip STATIC src/spec/dflash/post_mix_drafter.hip)
+    target_include_directories(strix_spec_dflash_post_mix_hip PUBLIC include PRIVATE src "${STRIX_HIP_INCLUDE_DIR}")
+    target_link_libraries(strix_spec_dflash_post_mix_hip PUBLIC strix_spec_dflash
+        PRIVATE strix_tiled_core strix_hip_runtime strix_core strix_serve strix_device_hip strix_draft_runner
+        strix_hip_token_sampling)
+    strix_target_warnings(strix_spec_dflash_post_mix_hip)
+    target_compile_options(strix_spec_dflash_post_mix_hip PRIVATE -O3 -mno-wavefrontsize64 -ffp-contract=off -fno-fast-math
+        -fdenormal-fp-math=ieee -fhip-fp32-correctly-rounded-divide-sqrt)
+    set_target_properties(strix_spec_dflash_post_mix_hip PROPERTIES
+        HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
 
     # Inkling 2 Mini pair route: prefill on two ranks (visit cut), state relay, decode on one (strix/pair/first_token.hpp).
     add_executable(strix-inkling2-mini-pair apps/inkling2_mini_pair_main.hip)
@@ -6703,7 +6731,8 @@ int main() { return 0; }"
         # Same link closure as strix-hip-decode-token: the runner compiles the same main.
         target_link_libraries(strix-hip-mtp-model-qualification PRIVATE
             strix_hip_runtime strix_mtp_projection_component_fixtures strix_serve strix_serve_json strix_assets
-            strix_qwen_model_description strix_device_profile strix_native_batch_owner)
+            strix_qwen_model_description strix_device_profile strix_native_batch_owner
+            strix_spec_dflash_post_mix_hip strix_hip_rot_lut)
         # Large state snapshots are diagnostic-only. Prefer the system SHA-256
         # provider when available; the portable digest remains the fallback.
         find_package(OpenSSL QUIET COMPONENTS Crypto)

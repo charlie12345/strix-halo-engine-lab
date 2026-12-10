@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2039. Undocumented: 948. Unreferenced candidates: 198.
+Switches: 2039. Undocumented: 948. Unreferenced candidates: 201.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -78,6 +78,7 @@ Removal candidates, not proven dead.
 - `STRIX_GLM_SP4_PACK`
 - `STRIX_GPU_PROFILE_DIR`
 - `STRIX_H3_W4A8_LUT`
+- `STRIX_HC_WIDE_PROJECTION_WAVES`
 - `STRIX_HIP_BF16_FEW_ROWS`
 - `STRIX_HIP_MOE_BATCH_ROWS`
 - `STRIX_HIP_MOE_NVFP4_WIDTH_TILE`
@@ -136,6 +137,8 @@ Removal candidates, not proven dead.
 - `STRIX_MTP_COHORT_ACCEPT`
 - `STRIX_MTP_COHORT_ACCEPT_GRAPH`
 - `STRIX_MTP_DIAG_ROWS`
+- `STRIX_MTP_FLASH_CONFIDENCE`
+- `STRIX_MTP_FLASH_VOCAB`
 - `STRIX_MTP_VERIFY_WIDTH_PROOF`
 - `STRIX_MTP_WIDE_ANCHOR`
 - `STRIX_PAGED_KV_FUSED_STORE`

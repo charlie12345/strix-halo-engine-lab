@@ -864,6 +864,12 @@ struct Options {
     std::vector<std::string> image_rows;
     // --vision MMPROJ.gguf (--http-serve): image_url content parts through the shared media bridge (Qwen4 projector).
     std::string vision_projector;
+    // --dflash DIR: the block drafter's directory (config.json + model.safetensors) for the acceptance arm of the
+    // serial route (qwen_dflash_binding.hpp). Empty: no drafter is loaded, no tap is taken, no step is wrapped.
+    std::string dflash_directory;
+    // --dflash-rot-lut PACK: rot-lut images of the drafter's projection matrices, coded from DIR/model.safetensors
+    // (dflash_rot_lut_projector.hpp). Empty: the drafter's BF16 matrices.
+    std::string dflash_rot_lut_pack;
     // Set by the engine setup when the serving route can run image prompts: resolves a request's virtual ids into
     // vocabulary ids and returns the backend's image prompt of that request (vision::plan_image_prompt; open on the
     // calling thread, or deferred for the batch runner).

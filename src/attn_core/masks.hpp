@@ -50,6 +50,15 @@ STRIX_ATTN_MASK_HD constexpr Range block_row_range(unsigned anchor, unsigned row
     return {lo < anchor ? lo : anchor, anchor + rows};
 }
 
+// Causal block: the lower bound of the bidirectional forms above (per-query window or the anchored one), while a
+// query stops at its own position, so block row r sees block rows 0 .. r only. The caller admits anchor + rows and
+// row < rows.
+STRIX_ATTN_MASK_HD constexpr Range block_causal_row_range(unsigned anchor, unsigned rows, unsigned row, unsigned window,
+                                                          bool row_window) {
+    const Range whole = row_window ? block_row_range(anchor, rows, row, window) : block_range(anchor, rows, window);
+    return {whole.begin, anchor + row + 1U};
+}
+
 // The first query has the earliest lower bound. Its range is the union of
 // all rows' ranges and bounds both the key tiles and the cache they need.
 STRIX_ATTN_MASK_HD constexpr Range block_tile_range(unsigned anchor, unsigned rows, unsigned window, bool row_window) {

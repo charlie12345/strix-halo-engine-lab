@@ -84,6 +84,11 @@ function(strix_link_qwen_serve)
         target_compile_options(strix_qwen_hip_decode PRIVATE
             "SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/include/strix/hip_runtime_telemetry.hpp\"")
         strix_target_warnings(strix_qwen_hip_decode)
+        # --dflash DIR (apps/qwen_dflash_binding.hpp): the shared block drafter behind its host interface.
+        # --dflash-rot-lut PACK (apps/dflash_rot_lut_projector.hpp) binds the compiled rot-lut unit.
+        if(TARGET strix_spec_dflash_post_mix_hip)
+            target_link_libraries(strix_qwen_hip_decode PRIVATE strix_spec_dflash_post_mix_hip strix_hip_rot_lut)
+        endif()
         strix_heavy_compile_targets(strix_qwen_hip_decode)  # created after the deferred heavy list ran
         target_link_libraries(strix_qwen_serve_options PRIVATE strix_hip_runtime)
         target_link_libraries(strix-hip-decode-token PRIVATE strix_qwen_hip_decode)

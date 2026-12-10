@@ -27,6 +27,10 @@ std::uint32_t integer(const serve::Json& j, const char* key, bool zero = false) 
     if (v < (zero ? 0 : 1) || v > 1048576) throw std::invalid_argument("block draft: invalid extent");
     return static_cast<std::uint32_t>(v);
 }
+bool present(const serve::Json& j, const char* key) {
+    const auto* p = j.find(key);
+    return p && !p->is_null();
+}
 double positive(const serve::Json& j, const char* key) {
     const auto v = field(j, key).as_double();
     if (!std::isfinite(v) || v <= 0) throw std::invalid_argument("block draft: invalid scalar");
@@ -45,13 +49,19 @@ BlockDraftConfig parse_block_draft_config(std::string_view json) {
     c.block = integer(d, "block_size"); c.group = integer(d, "conv_group_size");
     c.taps = integer(d, "conv_kernel_size"); c.rank = integer(d, "selector_rank");
     c.top_k = integer(d, "selector_top_k"); c.mask = integer(d, "mask_token_id", true);
-    c.epsilon = positive(root, "rms_norm_eps"); c.softcap = positive(d, "final_logit_softcapping");
+    c.epsilon = positive(root, "rms_norm_eps");
+    // null: no cap (softcap 0). A stated cap is positive and finite.
+    c.softcap = present(d, "final_logit_softcapping") ? positive(d, "final_logit_softcapping") : 0.0;
     const auto& rope = field(root, "rope_parameters");
     c.theta = positive(rope, "rope_theta");
-    const auto mode = field(d, "selector_softcap_mode").as_string();
-    if (mode != "after_correction" && mode != "before_correction")
-        throw std::invalid_argument("block draft: unknown selector softcap mode");
-    c.post_softcap = mode == "after_correction";
+    // Absent: the published default (cap before the correction), as spec::dflash::Config reads it.
+    c.post_softcap = false;
+    if (present(d, "selector_softcap_mode")) {
+        const auto mode = field(d, "selector_softcap_mode").as_string();
+        if (mode != "after_correction" && mode != "before_correction")
+            throw std::invalid_argument("block draft: unknown selector softcap mode");
+        c.post_softcap = mode == "after_correction";
+    }
     // Either location may carry a scale and neither has precedence: every value present must be unit.
     for (const auto* name : {"input_embedding_scale", "output_multiplier"})
         for (const auto* object : {&d, &root})
@@ -59,7 +69,15 @@ BlockDraftConfig parse_block_draft_config(std::string_view json) {
                 throw std::invalid_argument("block draft: non-unit embedding/head scale is unsupported");
     if (const auto* dropout = root.find("attention_dropout"); dropout && dropout->as_double() != 0.0)
         throw std::invalid_argument("block draft: inference dropout must be zero");
-    if (field(root, "attention_bias").as_bool() || field(root, "is_causal").as_bool() ||
+    // Arithmetic the reference does not implement is refused, never ignored: null or absent is the default.
+    for (const auto* name : {"attention_value_scale", "projector_type"})
+        for (const auto* object : {&d, &root})
+            if (present(*object, name)) throw std::invalid_argument("block draft: unsupported projector or value scale");
+    for (const auto* object : {&d, &root})
+        if (present(*object, "attention_sink_bias") && field(*object, "attention_sink_bias").as_bool())
+            throw std::invalid_argument("block draft: attention sink bias is unsupported");
+    c.causal = field(root, "is_causal").as_bool();
+    if (field(root, "attention_bias").as_bool() ||
         field(root, "hidden_act").as_string() != "silu" ||
         field(root, "dtype").as_string() != "bfloat16" ||
         field(rope, "rope_type").as_string() != "default")
@@ -68,10 +86,19 @@ BlockDraftConfig parse_block_draft_config(std::string_view json) {
     if (types.size() != c.layers) throw std::invalid_argument("block draft: layer_types size");
     for (const auto& type : types)
         if (type.as_string() != "sliding_attention") throw std::invalid_argument("block draft: layer type");
-    const auto target_layers = integer(root, "num_target_layers");
+    // null or absent: the config does not state the target depth; validate_block_capture_layers bounds the ids
+    // with the target of the binding. The two locations may both carry it and must then agree.
+    for (const auto* object : {&root, &d})
+        if (present(*object, "num_target_layers")) {
+            const auto stated = integer(*object, "num_target_layers");
+            if (c.declared_target_layers != 0U && c.declared_target_layers != stated)
+                throw std::invalid_argument("block draft: num_target_layers differs between its two locations");
+            c.declared_target_layers = stated;
+        }
     for (const auto& id : field(d, "target_layer_ids").as_array()) {
         const auto n = id.as_int();
-        if (n < 0 || n > target_layers || (!c.target_layers.empty() && n <= c.target_layers.back()))
+        if (n < 0 || n > 1048576 || (c.declared_target_layers != 0U && n > c.declared_target_layers) ||
+            (!c.target_layers.empty() && n <= c.target_layers.back()))
             throw std::invalid_argument("block draft: capture ids must be ordered, unique and in range");
         c.target_layers.push_back(static_cast<std::uint32_t>(n));
     }
@@ -114,6 +141,13 @@ void validate_block_candidate_geometry(const BlockDraftConfig& c) {
             return id > std::numeric_limits<std::uint16_t>::max();
         }))
         throw std::invalid_argument("candidate block: capture id limit");
+}
+
+void validate_block_capture_layers(const BlockDraftConfig& c, std::uint32_t target_layers) {
+    if (target_layers == 0U || (c.declared_target_layers != 0U && c.declared_target_layers != target_layers))
+        throw std::invalid_argument("block draft: num_target_layers of the config is not the target depth");
+    if (c.target_layers.empty() || c.target_layers.back() > target_layers)
+        throw std::invalid_argument("block draft: a capture id is outside the target layers");
 }
 
 Status index_block_draft(std::shared_ptr<const Source> source, std::string_view json, BlockDraftCheckpoint& out) {

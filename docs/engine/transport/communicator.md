@@ -98,14 +98,21 @@ numbers that change between boots. `usb4_host_auto` builds the pairing at startu
 3. **Rejection with reasons.** Streams that do not complete are closed and listed in the receipt (no answer,
    one direction only, reopen count, last error). Streams answered by a different peer process, or by a process
    with the same rank, fail the pairing: two jobs or two rank-0 processes are on the link.
-4. **Order and plan.** Accepted streams are ordered by rank 0's stream index. Rank 0 completes a stream only on
-   rank 1's acknowledgement, so its set is a subset of rank 1's; rank 0 sends its set on its first stream,
-   rank 1 finds it, keeps exactly that set (closing any extra stream) and echoes it.
+4. **Order and plan.** Accepted streams are ordered by rank 0's stream index, then (rank 0,
+   `STRIX_DIST_USB4_FAST_CABLE_FIRST`, default 1) the streams of the cable with the higher sysfs link rate come
+   first; equal rates keep the index order. Rank 0 completes a stream only on rank 1's acknowledgement, so its set
+   is a subset of rank 1's; rank 0 sends its set (in that order) on its first stream, rank 1 finds it, keeps
+   exactly that set in the plan's order (closing any extra stream) and echoes it. The striping order alternates
+   cables starting with the plan's first cable, so a one-stream message takes the faster cable.
 5. **Per-cable capacity.** The streams of one cable (one XDomain) are measured together with a short exchange
    in both directions (16 MiB by default, a 64-byte barrier on the cable before each of five repetitions, the
    median after a warm-up, contents checked). The measured
-   rate in Mb/s, shared equally among the cable's streams, becomes the integer striping weight. Rank 0's
-   measurement decides and travels in a second plan. With `probe_bytes = 0` the weights come from the link rate.
+   rate in Mb/s, shared equally among the cable's streams, becomes the integer striping weight. With the probe
+   on and more than one stream, the weights are then measured again with every cable at once
+   (`STRIX_DIST_USB4_CALIBRATE`: unset = joint whenever the probe runs, `joint` = always, any other value = the
+   per-cable weights); the streams of one cable never get more than 93 % of its link rate in total (a cable without a
+   known rate keeps its measurement). Rank 0's measurement decides and travels in a second plan. With
+   `probe_bytes = 0` the weights come from the link rate.
 6. **Receipt.** `Usb4Topology::receipt()` lists, per stream, the local key and device, domain, port, cable label,
    link rate, the peer's device and index, the cable's measured rate and the weight, and every candidate not
    used with its reason. The two-node fixtures print it at startup.
@@ -120,6 +127,41 @@ What the stream service could expose to make this simpler (none of it is require
 - the XDomain link state and lanes in the layout file, refreshed on hot-plug, with a generation counter;
 - an rx polling mode (`rx_napi`/`spin_us`) as a per-open option, so a job can choose it without module
   parameters.
+
+## Host transport integrity, single CRC and pipelined chunks
+
+With per-stream integrity on (`STRIX_DIST_USB4_INTEGRITY`, default 1) every piece of every stream carries a
+sequence number and the CRC-32C of its payload (the vector provider from 1 KiB where the CPU has it), checked by
+the receiving link in the posted buffer before the piece counts as delivered. Each link also folds those piece CRCs
+into the CRC-32C of the whole message it moved (one carry-less multiply per piece, no second pass), and the
+transport folds the streams' digests in message order (`link::VerifiedExchange`, `link::ExchangeDigests`).
+
+- **Small messages** (the eager path) go without a copy by default (`STRIX_DIST_USB4_SMALL_RESEND`, default 0):
+  damage to one is detected and fails the transport by name instead of being resent. `=1` keeps a copy of each
+  small message and repairs it. A message behind unacknowledged pieces is never copied either: once written it
+  keeps only its piece numbers. The eager loop owns each link outright for the exchange (`Link::Exclusive`, try-lock
+  only, no heap allocation) and gives the links back before it sleeps in `poll()`.
+- **Single CRC in the chunked host pipeline** (`STRIX_DIST_SINGLE_CRC`, default 1, only over a transport that
+  verifies delivery): chunk trailers carry a flag instead of a payload CRC and the staging buffers are not read a
+  second time. The collective ends with a seal unit each way whose CRC is the CRC-32C of everything the rank sent
+  (every chunk with its trailer, in order); the peer compares it with the digest of what its links accepted. Both
+  ranks must agree on the switch (a mismatch is a named error at the first chunk). `=0` restores the payload CRC of
+  every chunk on both sides.
+- **Pipelined chunks** (`STRIX_DIST_HOST_PIPELINED`, default 1, same condition): a chunk's exchange returns once
+  its bytes are handed to the driver and the peer's chunk has arrived, without waiting for the acknowledgement;
+  the staging slab stays resendable in place, and the collective settles once after its last chunk. `=0` waits for
+  every chunk's acknowledgement.
+- **Chunk size** (`STRIX_DIST_HOST_CHUNK_BYTES`): 4 MiB by default where the route enables chunking
+  (`=1048576` restores the earlier 1 MiB; `=0` one piece).
+- **Loaded route calibration** (`STRIX_DIST_ROUTE=auto_loaded`, opt in): the `auto` size-grid measurement taken
+  while a memory-read load runs on each rank's device, with a 200 us idle gap before each timed exchange of at
+  most 160 KiB. The default stays `table`.
+
+GPU-direct parts follow the cable weights when they are known (`GpuDirectLink::weight`, the sysfs link rate of
+each pair's cable, exchanged with the peer and used only when both ranks agree; `STRIX_DIST_GPU_WEIGHTED=0`: equal
+parts). A weighted cut that would overflow a slot keeps the equal parts. The scatter publishes its record with a
+system-scope release fence; `STRIX_DIST_GPU_EVENT_WITNESS` (default 1) still confirms the producer event before
+SUBMIT, and `=0` relies on the record alone (pending device qualification: the TX arena is coarse-grained).
 
 ## GPU-direct exchanges (`gpu_direct.hpp`)
 

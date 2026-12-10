@@ -29,7 +29,10 @@ UmaOwnerInventory ManifestResidency::owner_inventory(std::shared_ptr<const Manif
 std::string ManifestResidency::receipt_json() const {
     return "  \"rot_lut_pack\":{\"plan\":" + plan_receipt + ",\"resident_matrices\":" + std::to_string(matrices) +
            ",\"resident_bytes\":" + std::to_string(device_bytes) + ",\"stored_resident_bytes\":" +
-           std::to_string(stored_bytes) + ",\"upload_order\":\"" + std::string(rot_lut_manifest::upload_order_name(order)) +
+           std::to_string(stored_bytes) + ",\"stored_released_bytes\":0,\"pack_file_bytes\":" +
+           std::to_string(pack_file_bytes) + ",\"page_cache_released_bytes\":" +
+           std::to_string(page_cache_released_bytes) + ",\"page_cache_release_kind\":\"drop_hint\",\"upload_order\":\"" +
+           std::string(rot_lut_manifest::upload_order_name(order)) +
            "\",\"upload_seconds\":" + std::to_string(seconds) + "},\n";
 }
 
@@ -65,31 +68,40 @@ std::shared_ptr<ManifestUpload> describe(const rot_lut_manifest::Plan& plan) {
     return upload;
 }
 
-void upload_into(ManifestUpload& upload, const rot_lut_manifest::Plan& plan) {
+void upload_into(ManifestUpload& upload, const rot_lut_manifest::Plan& plan, UploadOptions options) {
     const auto begin = std::chrono::steady_clock::now();
-    std::vector<BindTarget> targets;
-    targets.reserve(plan.binding.matrices.size());
-    for (const auto& bound : plan.binding.matrices) {
-        BindTarget target;
-        target.site = bound.site;
-        target.experts.resize(bound.entries.size());
+    const auto& matrices = plan.binding.matrices;
+    // Verify the whole-file digest before uploading, without dropping the pages it warms. Per-entry digests do not
+    // cover the header and alignment gaps. Releasing matrices before a closing whole-file scan forces a cold reread.
+    // This pass may cache the full pack; the upload below hints each matrix away as its device copy grows.
+    if (const auto status = plan.pack->verify_identity(false); !status)
+        throw std::invalid_argument("rot-lut pack changed before upload: " + status.detail);
+    const auto target = [&](std::size_t i) {
+        const auto& bound = matrices[i];
+        BindTarget out;
+        out.site = bound.site;
+        out.experts.resize(bound.entries.size());
         for (std::size_t e = 0; e < bound.entries.size(); ++e)
-            if (const auto status = weight::rot_lut::bind_matrix(*plan.pack, bound.entries[e], target.experts[e]); !status)
+            if (const auto status = weight::rot_lut::bind_matrix(*plan.pack, bound.entries[e], out.experts[e]); !status)
                 throw std::invalid_argument("rot-lut pack: " + bound.entries[e] + ": " + status.detail);
-        targets.push_back(std::move(target));
-    }
-    upload.residency = Residency::upload(targets, plan.summary.tag);
-    // The file read above is the file whose identity the plan quoted.
-    if (const auto status = plan.pack->verify_identity(); !status)
-        throw std::invalid_argument("rot-lut pack changed during upload: " + status.detail);
+        return out;
+    };
+    const auto done = [&](std::size_t i) {
+        if (!options.release_page_cache) return;
+        for (const auto& entry : matrices[i].entries) (void)plan.pack->release_tensor(entry);
+    };
+    upload.residency = Residency::upload(matrices.size(), target, done, plan.summary.tag);
+    upload.pack_file_bytes = plan.pack->file_bytes();
+    // The header, the alignment gaps and whatever an earlier scan of the file left (profile resolution, admission).
+    if (options.release_page_cache) upload.page_cache_released_bytes = plan.pack->release_file();
     upload.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
 }
 
 }  // namespace
 
-std::shared_ptr<ManifestUpload> upload_manifest_pack(const rot_lut_manifest::Plan& plan) {
+std::shared_ptr<ManifestUpload> upload_manifest_pack(const rot_lut_manifest::Plan& plan, UploadOptions options) {
     auto upload = describe(plan);
-    upload_into(*upload, plan);
+    upload_into(*upload, plan, options);
     return upload;
 }
 
@@ -113,16 +125,18 @@ std::shared_ptr<const ManifestResidency> bind_manifest_pack(std::shared_ptr<Mani
     owner->plan_receipt = upload->plan_receipt;
     owner->matrices = originals.size();
     owner->device_bytes = owner->residency->device_bytes();
+    owner->pack_file_bytes = upload->pack_file_bytes;
+    owner->page_cache_released_bytes = upload->page_cache_released_bytes;
     owner->order = order;
     owner->seconds = upload->seconds + std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
     return owner;
 }
 
 std::shared_ptr<const ManifestResidency> load_manifest_pack(const rot_lut_manifest::Plan& plan,
-                                                            const ModelRuntimeBinding& binding) {
+                                                            const ModelRuntimeBinding& binding, UploadOptions options) {
     auto upload = describe(plan);
     (void)planned_tensors(upload->tensor_index, upload->names, binding);  // refuse before the pack is read
-    upload_into(*upload, plan);
+    upload_into(*upload, plan, options);
     return bind_manifest_pack(std::move(upload), binding, rot_lut_manifest::UploadOrder::after_model);
 }
 

@@ -22,6 +22,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -92,6 +93,41 @@ struct OutPointers {
 // (directly when the rows are consecutive in memory, through one copy launch otherwise).
 [[nodiscard]] hipError_t project_rows(const BoundMatrix& matrix, const RowPointers& input, bool bf16, const OutPointers& output,
                                       unsigned rows, hipStream_t stream);
+// Pieces of a projection of any row count: piece `index` holds rows [first, first + count) (count == 0: no such
+// piece). Every piece but the last is a full launch of kMaxBoundRows rows.
+struct RowPiece {
+    std::size_t first = 0;
+    unsigned count = 0;
+};
+[[nodiscard]] constexpr std::size_t row_pieces(std::size_t rows) noexcept { return rows / kMaxBoundRows + (rows % kMaxBoundRows != 0U ? 1U : 0U); }
+[[nodiscard]] constexpr RowPiece row_piece(std::size_t rows, std::size_t index) noexcept {
+    if (index >= row_pieces(rows)) return {};
+    const std::size_t first = index * kMaxBoundRows, left = rows - first;
+    return {first, static_cast<unsigned>(left < kMaxBoundRows ? left : kMaxBoundRows)};
+}
+// project_rows for any row count (a wide cohort, a prompt chunk): the rows in pieces of kMaxBoundRows through the same
+// launches, in row order on `stream`. Each row's outputs are the bits of its one-row launch, so the pieces change no
+// value; no kernel, scratch class or identity is added (the stream's workspace is that of one full piece). Input is a
+// BF16 (16-bit) or FP32 row type. rows == 0 launches nothing.
+template <class Input>
+[[nodiscard]] hipError_t project_rows_any(const BoundMatrix& matrix, const Input* const* input, float* const* output,
+                                          std::size_t rows, hipStream_t stream) {
+    static_assert(sizeof(Input) == 2U || sizeof(Input) == 4U);
+    for (std::size_t p = 0; p < row_pieces(rows); ++p) {
+        const auto piece = row_piece(rows, p);
+        RowPointers in{};
+        OutPointers out{};
+        for (unsigned r = 0; r < piece.count; ++r) {
+            in.row[r] = input[piece.first + r];
+            out.row[r] = output[piece.first + r];
+        }
+        if (const auto e = project_rows(matrix, in, sizeof(Input) == 2U, out, piece.count, stream); e != hipSuccess) return e;
+    }
+    return hipSuccess;
+}
+static_assert(row_pieces(0U) == 0U && row_pieces(1U) == 1U && row_pieces(64U) == 1U && row_pieces(65U) == 2U &&
+              row_pieces(4096U) == 64U && row_piece(65U, 0U).count == 64U && row_piece(65U, 1U).first == 64U &&
+              row_piece(65U, 1U).count == 1U && row_piece(65U, 2U).count == 0U && row_piece(128U, 1U).count == 64U);
 
 // Routed experts of one token. routes[slot] selects the expert of each of `slots` slots on the device; an index
 // outside the bank reads expert 0 (the family's own route check reports it; nothing is read out of bounds).
@@ -146,6 +182,12 @@ public:
     //   bind:   registers copy i under originals[i], in target order. Throws std::invalid_argument when the count
     //           differs, an address is null or already bound, or the object was bound before.
     [[nodiscard]] static std::shared_ptr<Residency> upload(std::span<const BindTarget> targets, std::string tag);
+    //   upload, one target at a time: target(i) is asked for once copy i - 1 is on the device and done(i) runs once
+    //           copy i is (the host bytes of target i are not read after it; `done` may be empty). An owner that
+    //           reads its pack from a file maps, copies and releases one matrix at a time this way, so the host
+    //           never holds the pages of the whole pack beside its device copies. Same copies in the same order.
+    [[nodiscard]] static std::shared_ptr<Residency> upload(std::size_t count, const std::function<BindTarget(std::size_t)>& target,
+                                                           const std::function<void(std::size_t)>& done, std::string tag);
     void bind(std::span<const void* const> originals);
 
     [[nodiscard]] const std::vector<Copy>& copies() const noexcept { return copies_; }
@@ -155,6 +197,7 @@ public:
     [[nodiscard]] static std::string launch_counts_json();
 
 private:
+    void append(const BindTarget& target);  // the device copy of one target (upload)
     std::vector<Copy> copies_;
     std::vector<std::shared_ptr<const BoundMatrix>> uploaded_;  // copy i between upload and bind
     std::uint64_t bytes_ = 0;

@@ -260,53 +260,70 @@ std::shared_ptr<const Residency> Residency::load(std::span<const BindTarget> tar
 std::shared_ptr<Residency> Residency::upload(std::span<const BindTarget> targets, std::string tag) {
     auto owner = std::make_shared<Residency>();
     owner->tag_ = std::move(tag);
-    for (const auto& target : targets) {
-        if (target.experts.empty()) throw std::invalid_argument("rot-lut binding: a target needs its pack matrices");
-        const auto& first = target.experts.front();
-        const auto experts = static_cast<std::uint32_t>(target.experts.size());
-        if ((first.bits != 4U && first.bits != 6U) || first.rows == 0U || !fmt::admits(first.columns) ||
-            first.rows > 0xffffffffU / experts)
-            throw std::invalid_argument("rot-lut binding: " + first.tensor + " is outside the launch contract");
-        const std::size_t scale_bytes = std::size_t{first.rows} * 4U, tile_bytes = std::size_t{first.rows} * first.row_bytes();
-        for (const auto& m : target.experts)
-            if (m.bits != first.bits || m.rows != first.rows || m.columns != first.columns ||
-                m.row_scales.size() != scale_bytes || m.tiles.size() != tile_bytes)
-                throw std::invalid_argument("rot-lut binding: " + m.tensor + " differs from the first expert of its bank");
-        // One allocation: the row scales of every expert, then the tiles of every expert (both planes 4-byte aligned),
-        // then the level tables.
-        const std::size_t tables_at = experts * (scale_bytes + tile_bytes);
-        const std::size_t bytes = tables_at + std::size_t{experts} * kTableWords * sizeof(std::uint32_t);
-        std::vector<std::uint32_t> tables(std::size_t{experts} * kTableWords);
-        void* device = nullptr;
-        hip_check(hipMalloc(&device, bytes), "rot-lut binding matrix allocation");
-        owner->copies_.push_back({nullptr, device, bytes});  // owned from here on; registered by bind
-        owner->bytes_ += bytes;
-        auto* base = static_cast<std::uint8_t*>(device);
-        for (std::uint32_t e = 0; e < experts; ++e) {
-            const auto& m = target.experts[e];
-            if (m.bits == 4U) table_words<4U>(m, tables.data() + std::size_t{e} * kTableWords);
-            else table_words<6U>(m, tables.data() + std::size_t{e} * kTableWords);
-            hip_check(hipMemcpy(base + e * scale_bytes, m.row_scales.data(), scale_bytes, hipMemcpyHostToDevice),
-                      "rot-lut binding row-scale upload");
-            hip_check(hipMemcpy(base + experts * scale_bytes + e * tile_bytes, m.tiles.data(), tile_bytes, hipMemcpyHostToDevice),
-                      "rot-lut binding tile upload");
+    for (const auto& target : targets) owner->append(target);
+    return owner;
+}
+
+std::shared_ptr<Residency> Residency::upload(std::size_t count, const std::function<BindTarget(std::size_t)>& target,
+                                             const std::function<void(std::size_t)>& done, std::string tag) {
+    if (!target) throw std::invalid_argument("rot-lut binding: an upload needs its targets");
+    auto owner = std::make_shared<Residency>();
+    owner->tag_ = std::move(tag);
+    for (std::size_t i = 0; i < count; ++i) {
+        {
+            const BindTarget next = target(i);
+            owner->append(next);  // hipMemcpy from host memory returns when the bytes are on the device
         }
-        hip_check(hipMemcpy(base + tables_at, tables.data(), tables.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice),
-                  "rot-lut binding table upload");
-        auto bound = std::make_shared<BoundMatrix>();
-        bound->view.bits = first.bits;
-        bound->view.rows = experts * first.rows;
-        bound->view.columns = first.columns;
-        bound->view.row_scale = reinterpret_cast<const float*>(base);
-        bound->view.tiles = base + experts * scale_bytes;
-        for (unsigned i = 0; i < kTableWords; ++i) bound->view.table[i] = tables[i];
-        bound->experts = experts;
-        bound->expert_rows = first.rows;
-        bound->tables = reinterpret_cast<const std::uint32_t*>(base + tables_at);
-        bound->site = target.site;
-        owner->uploaded_.push_back(std::move(bound));
+        if (done) done(i);
     }
     return owner;
+}
+
+void Residency::append(const BindTarget& target) {
+    if (target.experts.empty()) throw std::invalid_argument("rot-lut binding: a target needs its pack matrices");
+    const auto& first = target.experts.front();
+    const auto experts = static_cast<std::uint32_t>(target.experts.size());
+    if ((first.bits != 4U && first.bits != 6U) || first.rows == 0U || !fmt::admits(first.columns) ||
+        first.rows > 0xffffffffU / experts)
+        throw std::invalid_argument("rot-lut binding: " + first.tensor + " is outside the launch contract");
+    const std::size_t scale_bytes = std::size_t{first.rows} * 4U, tile_bytes = std::size_t{first.rows} * first.row_bytes();
+    for (const auto& m : target.experts)
+        if (m.bits != first.bits || m.rows != first.rows || m.columns != first.columns ||
+            m.row_scales.size() != scale_bytes || m.tiles.size() != tile_bytes)
+            throw std::invalid_argument("rot-lut binding: " + m.tensor + " differs from the first expert of its bank");
+    // One allocation: the row scales of every expert, then the tiles of every expert (both planes 4-byte aligned),
+    // then the level tables.
+    const std::size_t tables_at = experts * (scale_bytes + tile_bytes);
+    const std::size_t bytes = tables_at + std::size_t{experts} * kTableWords * sizeof(std::uint32_t);
+    std::vector<std::uint32_t> tables(std::size_t{experts} * kTableWords);
+    void* device = nullptr;
+    hip_check(hipMalloc(&device, bytes), "rot-lut binding matrix allocation");
+    copies_.push_back({nullptr, device, bytes});  // owned from here on; registered by bind
+    bytes_ += bytes;
+    auto* base = static_cast<std::uint8_t*>(device);
+    for (std::uint32_t e = 0; e < experts; ++e) {
+        const auto& m = target.experts[e];
+        if (m.bits == 4U) table_words<4U>(m, tables.data() + std::size_t{e} * kTableWords);
+        else table_words<6U>(m, tables.data() + std::size_t{e} * kTableWords);
+        hip_check(hipMemcpy(base + e * scale_bytes, m.row_scales.data(), scale_bytes, hipMemcpyHostToDevice),
+                  "rot-lut binding row-scale upload");
+        hip_check(hipMemcpy(base + experts * scale_bytes + e * tile_bytes, m.tiles.data(), tile_bytes, hipMemcpyHostToDevice),
+                  "rot-lut binding tile upload");
+    }
+    hip_check(hipMemcpy(base + tables_at, tables.data(), tables.size() * sizeof(std::uint32_t), hipMemcpyHostToDevice),
+              "rot-lut binding table upload");
+    auto bound = std::make_shared<BoundMatrix>();
+    bound->view.bits = first.bits;
+    bound->view.rows = experts * first.rows;
+    bound->view.columns = first.columns;
+    bound->view.row_scale = reinterpret_cast<const float*>(base);
+    bound->view.tiles = base + experts * scale_bytes;
+    for (unsigned i = 0; i < kTableWords; ++i) bound->view.table[i] = tables[i];
+    bound->experts = experts;
+    bound->expert_rows = first.rows;
+    bound->tables = reinterpret_cast<const std::uint32_t*>(base + tables_at);
+    bound->site = target.site;
+    uploaded_.push_back(std::move(bound));
 }
 
 void Residency::bind(std::span<const void* const> originals) {

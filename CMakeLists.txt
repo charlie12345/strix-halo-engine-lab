@@ -3096,6 +3096,13 @@ if(BUILD_TESTING)
     target_compile_options(strix-rot-lut-binding-host-tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
     add_test(NAME strix-rot-lut-binding-host-tests COMMAND strix-rot-lut-binding-host-tests)
     set_tests_properties(strix-rot-lut-binding-host-tests PROPERTIES LABELS "cpu")
+    # Launch plan of the grouped rot-lut routed rows (strix/moe_rot_lut_rows_plan.hpp): admitted row counts, the
+    # 32-pair passes that tile any row count, grids and scratch of a step.
+    add_executable(strix-moe-rot-lut-rows-plan-tests tests/moe_rot_lut_rows_plan_tests.cpp)
+    target_include_directories(strix-moe-rot-lut-rows-plan-tests PRIVATE include)
+    strix_target_warnings(strix-moe-rot-lut-rows-plan-tests)
+    add_test(NAME strix-moe-rot-lut-rows-plan-tests COMMAND strix-moe-rot-lut-rows-plan-tests)
+    set_tests_properties(strix-moe-rot-lut-rows-plan-tests PROPERTIES LABELS "cpu")
     # The model-family rot-lut binding (strix/weight/rot_lut_family.hpp) and the Hy4, ERNIE and Inkling 2 naming maps:
     # default off, the named refusals, per-stage declines, one real pack through each family's request.
     add_executable(strix-rot-lut-family-tests tests/rot_lut_family_tests.cpp)

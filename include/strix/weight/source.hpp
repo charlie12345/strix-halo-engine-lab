@@ -27,7 +27,20 @@ struct Source {
   virtual std::string shard_name() const { return {}; }
   // Optional positioned-I/O cache hint; it never changes the stored bytes.
   virtual void discard(ByteRange) const noexcept {}
+  // discard for a range that was read through map(): the whole pages inside the range leave the mapping first (a
+  // mapped page is not dropped by the positioned hint), then the cache. A later access reads the file again; the
+  // stored bytes never change. Returns the bytes the cache hint was accepted for (0: not a file, or no such hint).
+  virtual std::uint64_t release(ByteRange) const noexcept { return 0; }
 };
+// The whole pages inside `range` (page a power of two): what a page-cache hint may name without touching a page the
+// range shares with its neighbours. Empty when the range holds no whole page.
+[[nodiscard]] constexpr ByteRange whole_pages(ByteRange range, std::uint64_t page) noexcept {
+    if (page == 0U || (page & (page - 1U)) != 0U || range.bytes == 0U || range.offset > UINT64_MAX - range.bytes ||
+        range.offset > UINT64_MAX - (page - 1U))
+        return {0U, 0U};
+    const std::uint64_t first = (range.offset + page - 1U) & ~(page - 1U), last = (range.offset + range.bytes) & ~(page - 1U);
+    return first < last ? ByteRange{first, last - first} : ByteRange{0U, 0U};
+}
 Digest256 digest_bytes(std::span<const Byte>);
 Status open_source(const std::string&, std::shared_ptr<const Source>&, std::string shard = {});
 Status open_source_path(const std::filesystem::path&, std::shared_ptr<const Source>&, std::string shard = {});

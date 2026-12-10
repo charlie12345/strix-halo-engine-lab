@@ -46,7 +46,10 @@ A pack may cover any subset of the offered matrices; the others keep their store
 Prompt prefill always evaluates the stored weights. A site that cannot be served while a pack is bound keeps its
 incumbent weights and writes one `strix-decline/v1` record (`lever=rot_lut_pack`) with the site and the reason.
 The integer evaluation of 1 to 4 rows and of 5 to 64 rows is the same arithmetic, so a matrix has one numerical
-identity across the single-row, window and cohort forms.
+identity across the single-row, window and cohort forms. One dense launch takes up to 64 rows;
+`hip_rot_lut::project_rows_any` runs any row count as pieces of 64 through the same launches (each row's values are
+those of its one-row launch; the stream's scratch is that of one piece). The vocabulary head uses it. The compiled
+q8-rows sites above 64 rows are prompt rows and keep the stored weights, as the table says.
 
 ## Routed experts in windows and cohorts
 
@@ -66,6 +69,13 @@ of the exact window union (touched experts, pair lists, status), in `src/moe_cor
 - Single read: a wave decodes each tile of its matrix row once and applies it to every pair of the expert, in passes
   of at most 32 pairs (one running sum per lane, in registers; no LDS). Every touched expert is read once per matrix
   and step, whatever the row count. Gate and up share one read of a pair's activation words.
+- Any row count: the kernels hold no row limit. A cohort above 32 rows only makes some experts hold more than 32
+  pairs, which the same kernels walk in further 32-pair passes inside the launch: no second kernel, no extra launch,
+  no LDS, the same grids. Only the step's scratch grows, linearly with the rows (A8 codes and scales of the pairs,
+  one FP32 down row per pair). `include/strix/moe_rot_lut_rows_plan.hpp` states the admitted row counts, the passes,
+  the grids and the scratch of a step; the launcher binds those values and `strix-moe-rot-lut-rows-plan-tests`
+  checks on the host that every pair of a step of 1 to 128 rows is stored by exactly one pass and lane. What bounds
+  a step is the union that feeds it (one R2 / R4 / R8 window, or a cohort union of 4 to 128 rows).
 - Loads ahead: the storage words of the next tiles are issued before the first of them is decoded (two tiles of each
   of gate and up; four tiles of down, two rows of a 512-wide bank), then applied in order.
 - An expert with one pair runs the per-token chain itself (every lane on that pair, no lane permute). Otherwise the
@@ -103,7 +113,7 @@ bytes of the separate gate, up and activation launches (the gate stays raw while
 route, as the separate activation leaves it). A gate / up bank pair of two widths keeps the separate launches.
 
 Device parity fixture: `strix-hip-moe-rot-lut-rows-probe-tests` compares the grouped step with the per-token chain
-of every row byte for byte on random banks (windows of 2, 4 and 8 rows, cohorts of 8 to 32 and 128 rows, both
+of every row byte for byte on random banks (windows of 2, 4 and 8 rows, cohorts of 8 to 32 rows and wide cohorts of 33, 48, 64, 96 and 128 rows, both
 widths, gate and up banks of two widths, single-pair experts), in both schedules of the grouped step; it also compares
 the fused sum-and-commit rows with the family's commit kernel, and the per-token chain's fused gate / up / activation
 launch with its separate launches. It needs a device; the fused schedule is not run on a device yet.
@@ -135,7 +145,26 @@ pages (an invalidated registration evicts the queues of the process until it is 
 both fit, or with `STRIX_ROT_LUT_UPLOAD_EARLY=0`, the pack is uploaded after the model as before, behind the same
 admission check. The startup stream prints the order and its reason, and the receipt carries `upload_order`
 (`before_model` or `after_model`). Same copies, same registry and same bits in either order; the effect on queue
-evictions is not measured yet.
+evictions is not measured yet. The early order is the default whenever a pack is bound.
+
+Page cache of the pack file. Reading the pack leaves the whole file in the page cache: a second host copy of the
+bytes the device copies hold. The upload therefore maps, checks and copies one matrix at a time and releases that
+matrix's pages once it is on the device; the closing identity scan releases behind itself, and the file is released
+whole when the upload ends. In the early order the cache is gone before the model is registered. These are cache
+hints (`madvise` and `posix_fadvise`): no stored byte, copy, check or result changes, and
+`STRIX_ROT_LUT_RELEASE_PAGE_CACHE=0` keeps the cache as before. The stored model tensors are not part of this: they
+are the model's registered backing and prompt rows read them (table above), so none is released.
+
+The startup stream closes the binding with one accounting line, and the receipt carries the same sizes
+(`resident_bytes`, `stored_resident_bytes`, `stored_released_bytes`, `pack_file_bytes`,
+`page_cache_released_bytes`):
+
+```text
+rot-lut residency: pack device bytes D; pack file bytes F, page cache released R, kept F-R; stored tensors
+resident S (prompt rows and unserved sites read them), released 0; device-visible D+S; saved host R, device 0
+```
+
+`released` counts the bytes the kernel accepted the hint for, not pages observed leaving the cache.
 
 ## Identity and receipts
 

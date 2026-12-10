@@ -1,7 +1,8 @@
 // rot-lut pack binding (strix/weight/rot_lut_binding.hpp, strix/rot_lut_manifest_plan.hpp): tier admission, the
 // entry-to-matrix plan (plain matrices, banks, routed groups and every refusal), the receipt, the manifest plan of a
-// GGUF family on packs written here (the Qwen sites of strix/qwen_rot_lut.hpp), the switch spellings and the order
-// of the pack upload relative to the model residency.
+// GGUF family on packs written here (the Qwen sites of strix/qwen_rot_lut.hpp), the switch spellings, the order
+// of the pack upload relative to the model residency, the release of the pack file's page cache and the byte
+// accounting of a bound pack.
 #include "strix/qwen_rot_lut.hpp"
 #include "strix/rot_lut_manifest_plan.hpp"
 #include "strix/weight/pack_source.hpp"
@@ -10,6 +11,7 @@
 #include "strix/weight/rot_lut_pack.hpp"
 #include "strix/weight/rot_lut_pack_build.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -20,6 +22,10 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -335,6 +341,103 @@ std::string refusal(const Fn& fn) {
     return {};
 }
 
+// The page-cache hints of an uploaded pack (LowbitPack::release_tensor / release_file / verify_identity(true)): whole
+// pages inside the named range only, and the pack reads back the same bytes afterwards.
+void test_page_cache_release(const man::Plan& plan) {
+    std::uint64_t page = 0;
+#if defined(__linux__)
+    page = static_cast<std::uint64_t>(::sysconf(_SC_PAGESIZE));
+#endif
+    const auto& pack = *plan.pack;
+    check(pack.file_bytes() != 0U, "an opened pack knows its file size");
+    bool exact = true, reread = true;
+    std::uint64_t payload = 0;
+    for (const auto& bound : plan.binding.matrices)
+        for (const auto& name : bound.entries) {
+            const auto* e = pack.entry(name);
+            if (!e) { exact = false; continue; }
+            payload += e->bytes;
+            rl::PackMatrix before;
+            if (!rl::bind_matrix(pack, name, before)) { exact = false; continue; }
+            const std::vector<std::uint8_t> tiles(before.tiles.begin(), before.tiles.end());
+            const auto released = pack.release_tensor(name);
+            exact = exact && released == wei::whole_pages({e->offset, e->bytes}, page).bytes && released <= e->bytes;
+            // The mapping that was released still reads the stored bytes, and a new binding passes its checks.
+            reread = reread && std::equal(tiles.begin(), tiles.end(), before.tiles.begin());
+            rl::PackMatrix after;
+            reread = reread && static_cast<bool>(rl::bind_matrix(pack, name, after)) &&
+                     std::equal(tiles.begin(), tiles.end(), after.tiles.begin()) && after.payload.bytes == before.payload.bytes;
+        }
+    check(exact, "an entry releases exactly the whole pages inside its payload");
+    check(reread, "a released entry reads back the same bytes");
+    check(pack.release_tensor("no.such.tensor") == 0U, "an unknown tensor releases nothing");
+    check(static_cast<bool>(pack.verify_identity(true)), "the releasing identity scan gives the same verdict");
+    check(static_cast<bool>(pack.verify_identity()), "and the plain scan after it");
+    const auto whole = pack.release_file();
+    check(whole == wei::whole_pages({0U, pack.file_bytes()}, page).bytes && whole <= pack.file_bytes(),
+          "the file releases its whole pages");
+    check(static_cast<bool>(pack.verify_identity(true)) && rl::hex(pack.identity()) == plan.content_identity,
+          "a released pack keeps its identity");
+#if defined(__linux__)
+    check(payload == 0U || whole != 0U, "the hint is accepted on Linux");
+#else
+    check(whole == 0U, "no page-cache hint outside Linux");
+#endif
+}
+
+void test_whole_pages() {
+    using wei::whole_pages;
+    constexpr std::uint64_t k = 4096U;
+    static_assert(whole_pages({0U, 0U}, k).bytes == 0U && whole_pages({0U, k - 1U}, k).bytes == 0U);
+    static_assert(whole_pages({0U, k}, k).offset == 0U && whole_pages({0U, k}, k).bytes == k);
+    static_assert(whole_pages({1U, 2U * k}, k).offset == k && whole_pages({1U, 2U * k}, k).bytes == k);
+    static_assert(whole_pages({k, 3U * k + 5U}, k).offset == k && whole_pages({k, 3U * k + 5U}, k).bytes == 3U * k);
+    static_assert(whole_pages({k - 1U, 2U}, k).bytes == 0U);  // straddles a boundary, holds no whole page
+    static_assert(whole_pages({0U, k}, 0U).bytes == 0U && whole_pages({0U, k}, 3000U).bytes == 0U);  // not a page size
+    static_assert(whole_pages({UINT64_MAX - 1U, 8U}, k).bytes == 0U && whole_pages({UINT64_MAX - 8U, 8U}, k).bytes == 0U);
+    // Neighbouring payloads never lose a shared page to the other's release.
+    bool disjoint = true;
+    for (std::uint64_t a = 0; a < 3U * k; a += 517U)
+        for (std::uint64_t n = 1; n < 3U * k; n += 911U) {
+            const auto p = whole_pages({a, n}, k);
+            disjoint = disjoint && (p.bytes == 0U || (p.offset >= a && p.offset + p.bytes <= a + n && p.offset % k == 0U && p.bytes % k == 0U));
+        }
+    check(disjoint, "whole_pages stays inside its range on page boundaries");
+}
+
+// The byte accounting of a bound pack (rot_lut_manifest::ResidencyAccount) and its startup line.
+void test_residency_account() {
+    using man::ResidencyAccount;
+    constexpr std::uint64_t gib = 1ULL << 30U;
+    // A hypothetical pack beside stored tensors, with an accepted drop hint covering the whole file.
+    constexpr ResidencyAccount served{17U * gib, 17U * gib + 4096U, 17U * gib + 4096U, 33U * gib, 0U};
+    static_assert(served.pack_cache_kept_bytes() == 0U && served.host_saved_bytes() == 17U * gib + 4096U);
+    static_assert(served.device_visible_bytes() == 50U * gib && served.device_saved_bytes() == 0U);
+    // Release switched off: no drop hints; the whole file may stay cached.
+    constexpr ResidencyAccount kept{17U * gib, 17U * gib + 4096U, 0U, 33U * gib, 0U};
+    static_assert(kept.pack_cache_kept_bytes() == 17U * gib + 4096U && kept.host_saved_bytes() == 0U);
+    // A hint for more than the file never counts more than the file; sums saturate.
+    constexpr ResidencyAccount odd{UINT64_MAX, 10U, 99U, 2U, 0U};
+    static_assert(odd.host_saved_bytes() == 10U && odd.pack_cache_kept_bytes() == 0U && odd.device_visible_bytes() == UINT64_MAX);
+    const auto line = man::residency_line(served);
+    check(line.find("pack device bytes " + std::to_string(17U * gib)) != std::string::npos &&
+              line.find("page cache drop-hinted " + std::to_string(17U * gib + 4096U) +
+                        ", unhinted 0 (residency unmeasured)") != std::string::npos &&
+              line.find("stored tensors resident " + std::to_string(33U * gib)) != std::string::npos &&
+              line.find("released 0; device-visible " + std::to_string(50U * gib)) != std::string::npos &&
+              line.find("saved device 0") != std::string::npos && line.find("saved host") == std::string::npos &&
+              line.find('\n') == std::string::npos,
+          "the residency line states every size once, on one line");
+    check(man::residency_line(kept).find("page cache drop-hinted 0, unhinted " + std::to_string(17U * gib + 4096U)) != std::string::npos,
+          "the line of a kept cache");
+    // Defaults: early upload and page-cache release are on; each has its off switch at the entry point.
+    static_assert(man::UploadFacts{}.early_requested && man::UploadOptions{}.release_page_cache);
+    man::UploadFacts facts;  // nothing known about free memory: the default order
+    facts.pack_device_bytes = 1U;
+    facts.model_backing_bytes = 1U;
+    check(man::upload_order(facts).order == man::UploadOrder::before_model, "a bound pack uploads before the model by default");
+}
+
 void test_manifest_plan(const std::string& dir) {
     const auto manifest = qwen_like_manifest();
     const auto model = man::model_matrices(manifest, &strix::qwen_rot_lut_site);
@@ -390,6 +493,7 @@ void test_manifest_plan(const std::string& dir) {
                      matrix.tiles.size() == std::size_t{bound.rows} * matrix.row_bytes();
         }
     check(mapped, "every planned entry binds with the planned shape");
+    test_page_cache_release(plan);
 
     const auto fast = refusal([&] { (void)man::plan(manifest, &strix::qwen_rot_lut_site, mixed, checkpoint, rl::Tier::fast); });
     check(fast.find("turbo") != std::string::npos, "FAST refuses the 4+6 pack and names TURBO");
@@ -486,6 +590,8 @@ int main() {
         test_qwen_sites();
         test_manifest_plan(dir.string());
         test_upload_order();
+        test_whole_pages();
+        test_residency_account();
     } catch (const std::exception& e) {
         ++failures;
         std::cerr << "FAIL: exception: " << e.what() << '\n';

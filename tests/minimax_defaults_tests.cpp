@@ -559,11 +559,11 @@ void test_serve_preflight() {
     const EnvMap none;
     const auto defaults = lines(md::effective_config(cli, lookup(none)));
     for (const char* line : {"serve.sched=interleave", "serve.service_ms=250", "serve.gap_ms=1500",
-                             "serve.short_first=1", "serve.nest=1", "serve.dspark_mode=auto", "serve.dspark_effective=per_request_if_assets", "serve.dspark_prior=structural-v1", "dspark.prior=structural-v1", "serve.dspark_inflight=1"})
+                             "serve.short_first=1", "serve.nest=1", "serve.dspark_mode=auto", "serve.dspark_effective=per_request_if_assets", "serve.dspark_prior=probe-v1", "dspark.prior=probe-v1", "serve.dspark_inflight=8"})
         check(defaults.count(line) == 1, std::string("resolved policy: ") + line);
     const EnvMap explicit_inflight = {{"STRIX_MM_SERVE_DSPARK_INFLIGHT", "8"}};
     check(lines(md::effective_config(cli, lookup(explicit_inflight))).count("serve.dspark_inflight=8") == 1,
-          "eight DSpark contexts remain an explicit opt-in");
+          "explicit eight-context cap matches the model default");
     const EnvMap prior_env = {{"STRIX_MM_DSPARK_PRIOR", "unqualified-v1"}};
     check(lines(md::effective_config(cli, lookup(prior_env))).count("serve.dspark_reason=plain:prior_unqualified") == 1, "prior env fallback");
     for (const char* app : {"serve", "rank"}) {
@@ -605,6 +605,58 @@ void test_serve_preflight() {
 }
 
 // Last: changes the process environment.
+void test_implicit_profile() {
+    const char* keys[] = {md::kProductProfileEnv, md::kBaselineEnv, "STRIX_BASELINE", "STRIX_MM_PREFILL_IDENTITY"};
+    EnvMap saved;
+    for (const char* key : keys) {
+        if (const char* value = std::getenv(key)) saved.emplace(key, value);
+        (void)::unsetenv(key);
+    }
+    const auto run = [](const std::string& app, std::vector<std::string> args) {
+        args.insert(args.begin(), "strix-minimax-" + app);
+        std::vector<char*> argv;
+        for (auto& arg : args) argv.push_back(arg.data());
+        return md::apply_implicit_profile(app, static_cast<int>(argv.size()), argv.data());
+    };
+    check(md::profile_resolution(lookup({})).profile == strix::profile::Name::standard,
+          "low-level resolution keeps the exact column without a profile input");
+    for (const char* app : {"rank", "serve"}) {
+        check(run(app, {"M"}), std::string(app) + ": no profile selects the model preset");
+        check(std::string(std::getenv(md::kProductProfileEnv)) == "fast",
+              std::string(app) + ": the native entry exports FAST");
+        check(!run(app, {"M"}), "an inherited product word is retained");
+        (void)::unsetenv(md::kProductProfileEnv);
+        for (const char* word : {"exact", "default", "standard", "fast", "turbo"}) {
+            check(!run(app, {"M", "--profile", word}) && std::getenv(md::kProductProfileEnv) == nullptr,
+                  std::string("explicit split profile stays with the parser: ") + word);
+            check(!run(app, {"M", std::string("--profile=") + word}) && std::getenv(md::kProductProfileEnv) == nullptr,
+                  std::string("explicit attached profile stays with the parser: ") + word);
+        }
+        check(!run(app, {"M", "--baseline"}), "CLI baseline keeps the exact tier");
+        for (const auto& [key, value] : EnvMap{{md::kBaselineEnv, "1"}, {"STRIX_BASELINE", "1"},
+                                              {"STRIX_MM_PREFILL_IDENTITY", "fp32"}}) {
+            (void)::setenv(key.c_str(), value.c_str(), 1);
+            check(!run(app, {"M"}) && std::getenv(md::kProductProfileEnv) == nullptr,
+                  "explicit reference control keeps the exact tier: " + key);
+            (void)::unsetenv(key.c_str());
+        }
+        (void)::setenv(md::kProductProfileEnv, "exact", 1);
+        check(!run(app, {"M"}) && std::string(std::getenv(md::kProductProfileEnv)) == "exact",
+              "inherited exact profile is retained");
+        (void)::unsetenv(md::kProductProfileEnv);
+#ifndef _WIN32
+        (void)::setenv(md::kProductProfileEnv, "", 1);
+        check(run(app, {"M"}) && std::string(std::getenv(md::kProductProfileEnv)) == "fast",
+              "an empty inherited product word resolves FAST");
+        (void)::unsetenv(md::kProductProfileEnv);
+#endif
+    }
+    for (const char* key : keys) {
+        if (const auto it = saved.find(key); it != saved.end()) (void)::setenv(key, it->second.c_str(), 1);
+        else (void)::unsetenv(key);
+    }
+}
+
 void test_apply() {
     (void)::setenv("STRIX_SESSION_DISK", "0", 1); // CPU checks never create user cache directories.
     for (const md::Item& it : md::items()) (void)::unsetenv(it.env);
@@ -1458,6 +1510,7 @@ int main(int argc, char** argv) {
         test_session_inspection();
         test_session_defaults();
         test_session_startup();
+        test_implicit_profile();
         test_apply();
         test_entry_points_host_defaults();
         test_split_frame();

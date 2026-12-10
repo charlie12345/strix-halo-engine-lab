@@ -114,7 +114,8 @@ struct World {
     std::uint64_t usable = UINT64_MAX;  // MemAvailable - host floor; UINT64_MAX leaves the probe unset
 
     pd::Resolved run(pd::App app, const std::vector<std::string>& args,
-                     const strix::session::kv_precision::Request& kv_request = {}) const {
+                     const strix::session::kv_precision::Request& kv_request = {},
+                     std::optional<strix::profile::Name> implicit_profile = {}) const {
         pd::Probe p;
         p.available_memory = [this] { return memory; };
         if (usable != UINT64_MAX) p.usable_memory = [this] { return usable; };
@@ -130,7 +131,7 @@ struct World {
         return pd::resolve(app, args, [this](const char* n) -> const char* {
             const auto it = env.find(n);
             return it == env.end() ? nullptr : it->second.c_str();
-        }, p, build, kv_request);
+        }, p, build, kv_request, implicit_profile);
     }
 };
 
@@ -827,6 +828,59 @@ void test_profile() {
         bool threw = false;
         try { (void)w.run(pd::App::rank, {MODEL, "--profile", "fast", "--profile", "default"}); } catch (const std::invalid_argument&) { threw = true; }
         check(threw, "duplicate --profile is an argument error");
+    }
+    {
+        // The serve entry's implicit preset (Effective): no word resolves as '--profile fast'; an explicit word and
+        // the baseline switch keep their tier.
+        const World w;
+        const std::vector<std::string> plain{MODEL, "--rank", "0", "--transport", "usb4auto"};
+        auto fast_args = plain;
+        fast_args.insert(fast_args.end(), {"--profile", "fast"});
+        const auto implicit = w.run(pd::App::serve, plain, {}, pd::kImplicitServeProfile);
+        const auto fast = w.run(pd::App::serve, fast_args);
+        check(implicit.profile->profile == pr::Name::fast && implicit.profile->fingerprint() == fast.profile->fingerprint() &&
+                  implicit.args == fast.args && implicit.set_env == fast.set_env,
+              "serve: no --profile resolves the FAST preset");
+        check(w.run(pd::App::serve, plain).profile->profile == pr::Name::standard, "resolve: no implicit preset, no tier change");
+        for (const char* word : {"exact", "default"}) {
+            auto args = plain;
+            args.insert(args.end(), {"--profile", word});
+            check(w.run(pd::App::serve, args, {}, pd::kImplicitServeProfile).profile->profile == pr::Name::standard,
+                  "serve: an explicit exact column wins over the implicit preset");
+        }
+        auto base_world = w;
+        base_world.env["STRIX_DS41_BASELINE"] = "1";
+        check(base_world.run(pd::App::serve, plain, {}, pd::kImplicitServeProfile).profile->profile == pr::Name::standard,
+              "serve: the baseline switch keeps the exact tier");
+        auto baseline_args = plain;
+        baseline_args.push_back("--baseline");
+        base_world.env["STRIX_DS41_BASELINE"] = "0";
+        const auto cli_base = base_world.run(pd::App::serve, baseline_args, {}, pd::kImplicitServeProfile);
+        check(cli_base.profile->profile == pr::Name::standard && !has_arg(cli_base, "--baseline") &&
+                  env_of(cli_base).at("STRIX_DS41_BASELINE") == "1",
+              "serve: CLI baseline overrides an inherited OFF and is consumed before app parsing");
+        // --vision: the default piece is explicit (the app refuses --prefill-rows auto beside --vision).
+        const auto rows_of = [](const pd::Resolved& r) {
+            std::string out;
+            for (std::size_t i = 0; i + 1U < r.args.size(); ++i)
+                if (r.args[i] == "--prefill-rows") out = r.args[i + 1U];
+            return out;
+        };
+        auto vision_args = plain;
+        vision_args.insert(vision_args.end(), {"--vision", "vision.bin"});
+        check(rows_of(w.run(pd::App::serve, plain)) == "auto", "serve: --prefill-rows auto by default");
+        check(rows_of(w.run(pd::App::serve, vision_args)) == "512",
+              "serve: --vision takes an explicit default piece");
+        vision_args.insert(vision_args.end(), {"--prefill-rows", "auto"});
+        check(rows_of(w.run(pd::App::serve, vision_args)) == "auto",
+              "serve: an explicit --prefill-rows stays the user's beside --vision");
+        vision_args.back() = "1024";
+        const auto explicit_rows = w.run(pd::App::serve, vision_args);
+        check(rows_of(explicit_rows) == "1024", "serve: an explicit numeric vision piece wins over defaults");
+        const auto implicit_rows = w.run(pd::App::serve, {MODEL, "--vision", "vision.bin"});
+        check(std::any_of(implicit_rows.notices.begin(), implicit_rows.notices.end(), [](const auto& n) {
+                  return n.find("--vision: --prefill-rows 512 instead of auto") != std::string::npos;
+              }), "serve: the implicit vision fallback is explained");
     }
     {
         static constexpr std::array<pr::Lever, 3> table{{

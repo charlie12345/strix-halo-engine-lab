@@ -494,6 +494,29 @@ void pair_round_pricing() {
 void pair_lane_regime() {
     constexpr std::uint64_t capacity = 256;
     const ScopedEnv live_limit("STRIX_SERVE_LANE_SPEC_MAX_LIVE", nullptr);
+    for (const auto slots : {2U, 4U, 8U}) {
+        const auto defaults = [](const char*) -> const char* { return nullptr; };
+        const auto selected = ms::pair_draft_policy(defaults, slots, ds::Mode::automatic, ds::Prior::probe_v1, true);
+        check(selected.lanes.mode == sv::PairLaneSpec::speculate && selected.lanes.regime &&
+                  selected.inflight == slots && ms::serve_grouped_draft(nullptr, false),
+              "serving defaults retain every admitted lane context and group draft blocks");
+        for (const auto* control : {sv::kPairLaneSpecRegimeEnv, ms::kLaneSpecEnv, "STRIX_MM_BASELINE", "STRIX_BASELINE"}) {
+            const auto disabled = [control](const char* key) -> const char* {
+                if (std::string_view(key) != control) return nullptr;
+                return std::string_view(control).ends_with("BASELINE") ? "1" : "0";
+            };
+            check(ms::pair_draft_policy(disabled, slots, ds::Mode::automatic, ds::Prior::probe_v1, true).lanes.mode ==
+                      sv::PairLaneSpec::legacy,
+                  "serving lane policy honors each opt-out and baseline");
+        }
+        check(!ms::serve_grouped_draft("0", false) && !ms::serve_grouped_draft(nullptr, true) &&
+                  ms::serve_long_prompt_contexts(nullptr, false) && !ms::serve_long_prompt_contexts("0", false) &&
+                  !ms::serve_long_prompt_contexts(nullptr, true) && !ms::serve_append_sync(nullptr, false) &&
+                  ms::serve_append_sync("1", false) && ms::serve_append_sync(nullptr, true) &&
+                  ms::pair_draft_policy(defaults, slots, ds::Mode::automatic, ds::Prior::probe_v1, false).lanes.mode ==
+                      sv::PairLaneSpec::legacy,
+              "grouped drafting opts out independently and missing assets retain the legacy route");
+    }
     const auto legacy = mc::config(capacity, true, 4U);
     check(legacy.max_draft_by_live == std::vector<std::uint32_t>{legacy.max_draft, legacy.max_draft, 0U} &&
           !legacy.exact_schedule, "unset uses the incumbent MiniMax schedule");
@@ -879,6 +902,38 @@ void admission_hooks() {
     sv::CohortRequest asked;
     drafting.prepare(ok, asked);
     check(asked.traits == std::vector<std::uint32_t>{1U}, "hooks: prepare carries the drafter prior as trait word 0");
+    {
+        // Prompts beyond one engine chunk: a context while the policy's row limit admits them (the serving default
+        // passes the context capacity; STRIX_MM_SERVE_DSPARK_LONG=0 passes the chunk), marked as yielding to a prefix.
+        sv::GenerationJob long_job;
+        long_job.prompt.assign(80U, 1U);
+        check(!mc::drafter_trait(on, long_job, 200), "drafter: the one-chunk limit keeps a longer prompt plain");
+        auto streamed = on;
+        streamed.max_rows = 200U;
+        streamed.chunk_rows = 64U;
+        check(mc::drafter_trait(streamed, long_job, 200), "drafter: a prompt of several chunks may hold a context");
+        const auto long_hooks = mc::session_hooks(200, false, {}, streamed, [] {});
+        sv::CohortRequest long_request, short_request;
+        long_hooks.prepare(long_job, long_request);
+        long_hooks.prepare(ok, short_request);
+        check(long_request.traits == std::vector<std::uint32_t>{1U, 1U} &&
+                  short_request.traits == std::vector<std::uint32_t>{1U},
+              "hooks: a multi-chunk context yields while a prompt below the row threshold keeps its context");
+        // Inside one chunk: a prompt of at least kPrefixYieldRows rows yields too (a chat turn restores its prefix).
+        auto wide = streamed;
+        wide.max_rows = 300U;
+        wide.chunk_rows = 300U;
+        sv::GenerationJob turn_job, brief_job;
+        turn_job.prompt.assign(static_cast<std::size_t>(mc::kPrefixYieldRows), 1U);
+        brief_job.prompt.assign(static_cast<std::size_t>(mc::kPrefixYieldRows - 1U), 1U);
+        const auto wide_hooks = mc::session_hooks(400, false, {}, wide, [] {});
+        sv::CohortRequest turn_request, brief_request;
+        wide_hooks.prepare(turn_job, turn_request);
+        wide_hooks.prepare(brief_job, brief_request);
+        check(turn_request.traits == std::vector<std::uint32_t>{1U, 1U} &&
+                  brief_request.traits == std::vector<std::uint32_t>{1U},
+              "hooks: a one-chunk prompt yields to a resident prefix from kPrefixYieldRows rows");
+    }
     hooks.idle();
     check(idled && hooks.idle_interval == std::chrono::milliseconds(1000), "hooks: the idle heartbeat is bound");
     const auto config = mc::config(4096, false);
@@ -1159,6 +1214,42 @@ void decoder_contract() {
           "decoder: a group sets every member's frontier; its score rows are the members in order");
 }
 
+// A context that yields to a resident prefix (bind_slot word 1): the prompt restores its reuse-aligned prefix and decodes
+// without the context; a context that does not yield restores nothing and is opened by the cold prefill.
+void yielding_context() {
+    FakeEngine engine(0, false, nullptr, 64);
+    engine.has_drafter = true;
+    auto options = opts(64, false, 1U);
+    options.reuse_rows = 4U;
+    mc::Decoder<FakeEngine> decoder(engine, options);
+    decoder.allocate_slots(2U);
+    const std::vector<std::uint32_t> first{1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U};
+    auto next = first;
+    next.push_back(11U);
+    next.push_back(12U);
+    const std::uint32_t plain[] = {0U}, context[] = {1U}, yielding[] = {1U, 1U};
+    decoder.bind_slot(0U, 1U, plain);
+    (void)decoder.prefill_slot_first(0U, first, true);
+    decoder.capture_slot(0U, first);
+    decoder.release_slot(0U);
+    decoder.bind_slot(0U, 2U, context);
+    check(decoder.restore_slot(0U, next) == 0U, "decoder: a context that does not yield restores no prefix");
+    (void)decoder.prefill_slot_first(0U, next, true);
+    check(decoder.context(0U) && decoder.taps(), "decoder: the cold prefill opens the context");
+    decoder.capture_slot(0U, next);
+    decoder.release_slot(0U);
+    decoder.bind_slot(0U, 3U, yielding);
+    check(decoder.restore_slot(0U, next) == 8U, "decoder: a yielding context restores the reuse-aligned prefix");
+    (void)decoder.prefill_slot_first(0U, std::span(next).subspan(8U), false);
+    check(!decoder.context(0U) && !decoder.taps() && decoder.frontier(0U) == next.size(),
+          "decoder: the restored prompt decodes without a context");
+    decoder.release_slot(0U);
+    decoder.bind_slot(1U, 4U, yielding);
+    check(decoder.restore_slot(1U, next) == 0U, "decoder: no resident prefix, nothing to yield to");
+    (void)decoder.prefill_slot_first(1U, next, true);
+    check(decoder.context(1U), "decoder: a yielding context without a resident prefix is opened");
+}
+
 // The route's default by slots (record route of served B=1 decode: the private lead's lane speculator, DSpark block
 // + lookup). A one-slot server must not take the cohort route unless STRIX_MM_SERVE_COHORT=1 asks for it.
 void default_route_by_slots() {
@@ -1177,6 +1268,7 @@ int main() {
     wide_score_rows();
     default_route_by_slots();
     decoder_contract();
+    yielding_context();
     pair_grouped();
     pair_prefix_reuse();
     admission_hooks();

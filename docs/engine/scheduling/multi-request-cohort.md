@@ -36,18 +36,20 @@ contain little-endian token IDs. `--max-tokens` limits each request and the
 CLI writes a JSON array of ID receipts in input order. The follower keeps
 its usual service command.
 
-`STRIX_SERVE_MIXED_ROUNDS=1` enables the shared pair price comparison for
-MiniMax when the drafter and cohort are admitted. It compares the predicted
+The shared pair price comparison is the MiniMax serving default when the drafter
+and cohort are admitted (`STRIX_SERVE_MIXED_ROUNDS=0`, `STRIX_MM_SERVE_LANE_SPEC=0` or
+`STRIX_MM_BASELINE=1` keep the legacy schedule; pair timing of the default is pending). It compares the predicted
 tokens per millisecond of plain anchors and packed windows, charging each
 physical verify pass, including the tail. The exact schedule uses frozen
 inputs. After measuring the admitted pack, attach `--pair-round-costs FILE.json`
 on the lead to bind `verify_ms` (indexed by physical rows minus one, zero for
 unmeasured rows), `draft_block_ms` per packed projection, and
 `draft_depth_ms` per proposal/reply depth. `STRIX_MM_SERVE_LANE_SPEC=0`, `plain`, or `1` explicitly requests
-the legacy, wide plain, or packed schedule. `STRIX_MM_SERVE_DSPARK_GROUPED=1` groups the
-draft head's output and the vocabulary shard replies; it is opt-in until a matched pair
-receipt qualifies it. The default keeps per-block head scratch copies and
-per-lane candidate readback, so `=0` / `=1` is an A/B on the same packed schedule. Use the
+the legacy, wide plain, or packed schedule. `STRIX_MM_SERVE_DSPARK_GROUPED` defaults
+on outside baseline mode (`=0` opts out), grouping the draft head's output and vocabulary
+shard replies. Its matched-pair native qualification remains pending. The off arm
+keeps per-block head scratch copies and per-lane candidate readback, so `=0` / `=1`
+is an A/B on the same packed schedule. Use the
 same settings on both ranks. Startup prints the admitted verify width and
 draft caps. The packed draft receipt counts candidate readback fences and
 pair exchanges.

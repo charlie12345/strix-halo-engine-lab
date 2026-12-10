@@ -212,8 +212,13 @@ std::span<const strix::profile::DefaultItem> default_items();
 // ds41-expert-tp2-i1152-v1), assets and lineage; unresolved fields stay empty.
 strix::profile::ExecutionReceipt host_receipt(App app, const Resolved& resolved,
                                              strix::profile::NumericalIdentity identity = {});
+// The tier strix-deepseek41-serve resolves with no --profile word: models/deepseek-v4.1-flash.toml presets.default.
+// The measurement apps (rank, batch, prefill) keep the exact tier without a word.
+inline constexpr strix::profile::Name kImplicitServeProfile = strix::profile::Name::fast;
+// implicit_profile: the tier of a run with no --profile word and no STRIX_DS41_BASELINE (unset: the exact tier).
 Resolved resolve(App app, const std::vector<std::string>& args, const Getenv& env, const Probe& probe, const Build& build,
-                 const strix::session::kv_precision::Request& kv_request = {});
+                 const strix::session::kv_precision::Request& kv_request = {},
+                 std::optional<strix::profile::Name> implicit_profile = {});
 // The printed form of --print-effective-config: "app", then every set/unset variable and argument, one per line.
 std::string describe(App app, const Resolved& r);
 

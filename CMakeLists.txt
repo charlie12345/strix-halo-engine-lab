@@ -117,7 +117,7 @@ option(STRIX_ENABLE_HIP_RUNTIME "Build optional HIP allocation/runtime support" 
 option(STRIX_FAMILY_DEEPSEEK41 "Build the deepseek41 model family module" ON)
 option(STRIX_FAMILY_QWEN35 "Build the qwen35 (Qwen3.8-27B dense) model family module" ON)
 option(STRIX_FAMILY_QWEN35_HIP "Build the qwen35 dense (Qwen3.8-27B) HIP decode app" OFF)
-option(STRIX_FAMILY_MINIMAX "Build the experimental minimax-m3 bring-up modules (MSA host reference)" OFF)
+option(STRIX_FAMILY_MINIMAX "Build the minimax-m3 model family modules, apps and tests" ON)
 option(STRIX_ENABLE_CUDA_DS41 "Build the deepseek41 CUDA backend (sm_120 / sm_89 / sm_86) and its tests" OFF)
 option(STRIX_ENABLE_CUDA_TRELLIS "Build experimental compressed-weight CUDA linear kernels and probes" OFF)
 option(STRIX_DS41_TAP_CAPTURE "Build the host-forward capture tool of the deepseek41 CUDA checks (host only)" OFF)

@@ -114,6 +114,7 @@ public:
         live_.assign(lanes, false);
         context_.assign(lanes, false);
         wants_.assign(lanes, false);
+        yields_.assign(lanes, false);
         retained_.assign(lanes, {});
         prefilled_.assign(lanes, 0U);
         restored_.assign(lanes, 0U);
@@ -129,7 +130,8 @@ public:
     std::uint64_t restore_slot(std::uint32_t slot, std::span<const std::uint32_t> prompt) {
         check_slot(slot);
         restored_[slot] = 0U;
-        if (options_.reuse_rows == 0U || prompt.size() < 2U || (wants_[slot] && drafter_enabled())) return 0U;
+        const bool wants = wants_[slot] && drafter_enabled();
+        if (options_.reuse_rows == 0U || prompt.size() < 2U || (wants && !yields_[slot])) return 0U;
         const auto& kept = retained_[slot];
         const std::size_t limit = std::min<std::size_t>({kept.size(), prompt.size() - 1U,
                                                          static_cast<std::size_t>(prefilled_[slot])});
@@ -138,6 +140,7 @@ public:
         n -= n % options_.reuse_rows;
         if (n == 0U) return 0U;
         resolve_stage();
+        if (wants) wants_[slot] = false;  // word 1: the restored prompt decodes without a context
         restored_[slot] = n;
         frontier_[slot] = n;
         return n;
@@ -148,10 +151,14 @@ public:
         retained_[slot].assign(committed.begin(), committed.end());
     }
 
-    // Per-request words (both ranks): word 0 = the request asks for a drafter context (drafter_trait).
+    // Per-request words (both ranks): word 0 = the request asks for a drafter context (drafter_trait); word 1 = that
+    // context yields to a resident prefix (a prompt beyond one engine chunk, or of at least kPrefixYieldRows rows,
+    // restores its reuse-aligned prefix and decodes without the context, as the private lead admits a context only
+    // for a prompt with no cached tokens). Without a resident prefix a yielding request opens its context as before.
     void bind_slot(std::uint32_t slot, std::uint64_t /*request_id*/, std::span<const std::uint32_t> traits) {
         check_slot(slot);
         wants_[slot] = !traits.empty() && traits[0] != 0U;
+        yields_[slot] = traits.size() > 1U && traits[1] != 0U;
     }
 
     // The whole prompt in one engine prefill call. Bounded pieces beside decoding lanes step the same engine task
@@ -589,7 +596,8 @@ public:
         if constexpr (requires { native_.import_state(0U, std::uint64_t{}, std::uint64_t{}, std::span<const std::uint8_t>{}); }) {
             restored_[slot] = 0U;
             if (options_.reuse_rows == 0U || rows == 0U || rows % options_.reuse_rows != 0U ||
-                rows + 1U >= options_.capacity || (wants_[slot] && drafter_enabled()) || !state.owner)
+                rows + 1U >= options_.capacity || (wants_[slot] && drafter_enabled() && !yields_[slot]) ||
+                !state.owner)
                 return false;
             const auto* image = static_cast<const SlotImage*>(state.owner.get());
             // only rows a prefill wrote: decode rows are not the cold prefill's bits, so ids would not equal the cold run
@@ -603,6 +611,7 @@ public:
             // before any row reads them); the slot's frontier is `rows`
             native_.import_state(slot, rows, bytes->size() / row_bytes, std::span<const std::uint8_t>(*bytes));
             retained_[slot].clear();
+            wants_[slot] = false;  // a restored prompt holds no context (a yielding request; otherwise already false)
             restored_[slot] = rows;
             frontier_[slot] = rows;
             written_[slot] = rows;
@@ -617,6 +626,7 @@ public:
         frontier_[slot] = 0U;
         live_[slot] = false;
         wants_[slot] = false;
+        yields_[slot] = false;
         draft_ready_[slot] = false;
         if (context_[slot]) {
             retire(std::uint64_t{1} << slot);
@@ -684,6 +694,7 @@ private:
     std::vector<std::uint64_t> frontier_;          // committed positions per slot
     std::vector<std::uint32_t> pending_;           // the greedy pick at the frontier (the drafter's anchor)
     std::vector<bool> live_, context_, wants_;     // lane holds a request / a drafter context / asked for one
+    std::vector<bool> yields_;                     // the asked context yields to a resident prefix (bind_slot word 1)
     std::vector<std::vector<std::uint32_t>> retained_;  // the slot's committed inputs at its last capture
     std::vector<std::uint64_t> prefilled_;         // rows the slot's last prefill wrote, cut to the reuse alignment
     std::vector<std::uint64_t> written_;           // rows of the slot a prefill wrote (from 0, through its last prefill)
@@ -829,15 +840,26 @@ std::uint64_t follow(Native& native, Engine& engine, std::uint32_t lanes, Option
 }
 
 // Rank 0's drafter admission prior, as the private lead's (minimax_lead.hpp admit): mode on asks for a context for every
-// greedy one-chunk prompt with room for the block; auto asks only where the frozen structural prior (dspark::AutoRequest)
+// greedy prompt of at most DrafterPolicy::max_rows rows with room for the block; auto asks only where the frozen
+// structural prior (dspark::AutoRequest)
 // promotes the prompt. The concurrency part (in-flight cap, retire on a later admission) is the decoder's, from the
 // replicated calls. prompt_text decodes the prompt for the structural features (empty = no features).
+// A prompt of at least this many rows that asks for a drafter context yields it to a resident prefix (trait word 1):
+// a later turn of a chat restores its retained rows and decodes without the context instead of running a cold
+// prefill for the taps. Shorter prompts keep the context (their cold prefill is one short pass).
+inline constexpr std::uint64_t kPrefixYieldRows = 128;
+
 struct DrafterPolicy {
     dspark::Mode mode = dspark::Mode::off;
     dspark::Prior prior = dspark::Prior::structural_v1;
     bool assets = false;          // a drafter is loaded (both ranks)
     std::uint32_t inflight = 0;   // Options::drafter_inflight
-    std::uint64_t max_rows = 0;   // the engine's prefill chunk: longer prompts keep the grouped prefill (no taps)
+    bool live_gate = false;       // the route picks each round's drafts from observed acceptance (probe-v1 prose)
+    std::uint64_t chunk_rows = 0; // the engine's prefill chunk: a longer prompt's context yields to a resident prefix
+                                  // (so does every prompt of at least kPrefixYieldRows rows)
+    std::uint64_t max_rows = 0;   // longest prompt that may hold a context: the context capacity by default (the prefill
+                                  // streams each chunk's taps), the engine's prefill chunk with
+                                  // STRIX_MM_SERVE_DSPARK_LONG=0 (longer prompts then keep the grouped prefill, no taps)
     std::function<std::string(const std::vector<std::uint32_t>&)> prompt_text;
 };
 
@@ -848,11 +870,12 @@ struct DrafterPolicy {
     const bool room = prompt + dspark::block + 1U < capacity;
     if (p.mode == dspark::Mode::on) return prompt <= p.max_rows && room;
     dspark::Features structure;
-    if (p.prior == dspark::Prior::structural_v1 && prompt <= p.max_rows && prompt < dspark::long_prompt_tokens &&
+    if (p.prior != dspark::Prior::unqualified_v1 && prompt <= p.max_rows && prompt < dspark::long_prompt_tokens &&
         p.prompt_text)
         structure = dspark::features(p.prompt_text(job.prompt));
     dspark::AutoRequest request;
-    request.admit({p.mode, p.assets, 0U, false, prompt, p.max_rows, job.max_tokens, room, p.prior, structure});
+    request.admit({p.mode, p.assets, 0U, false, prompt, p.max_rows, job.max_tokens, room, p.prior, structure,
+                   p.live_gate});
     return request.state == dspark::AutoRequest::State::active;
 }
 
@@ -880,7 +903,11 @@ struct DrafterPolicy {
         request.context_tokens = static_cast<std::uint32_t>(capacity - job.prompt.size());
         // named requests decode without the device drafter (as the private session cache: restores keep the lane)
         const bool named = !job.session.empty() || !job.session_id.empty();
-        request.traits = {!named && drafter_trait(drafter, job, capacity) ? 1U : 0U};
+        const bool context = !named && drafter_trait(drafter, job, capacity);
+        const bool yields = context && ((drafter.chunk_rows != 0U && job.prompt.size() > drafter.chunk_rows) ||
+                                        job.prompt.size() >= kPrefixYieldRows);
+        if (yields) request.traits = {1U, 1U};
+        else request.traits = {context ? 1U : 0U};
     };
     hooks.idle = std::move(idle);
     hooks.idle_interval = std::chrono::milliseconds(1000);  // the private lead's idle heartbeat

@@ -63,6 +63,7 @@ struct Policy : ms::RequestPolicy {
     ds::Prior dspark_prior = ds::Prior::structural_v1;
     std::uint32_t inflight = static_cast<std::uint32_t>(ms::draft_data::inflight);  // maximum live requests with DSpark contexts
     std::uint32_t draft_slots = 8;  // at most this many slots draft in one cycle
+    std::uint64_t context_rows = 0;  // longest prompt that may hold a DSpark context (0 = one engine chunk, max_rows)
     bool lookup = ms::draft_data::lookup;             // prompt-lookup windows (STRIX_MM_LOOKUP at startup; /admin/sched "lookup")
     std::uint64_t epoch = 0;      // bumped by every change (the lead resets its cost tables / gates)
 };
@@ -700,7 +701,8 @@ private:
                            (pol_.dspark_mode == ds::Mode::on || pol_.dspark_prior != ds::Prior::unqualified_v1) &&
                            inflight() + 1 <= pol_.inflight && !nested &&
                            (lease.stats.cached_tokens == 0 || pol_.dspark_mode == ds::Mode::on) &&
-                           prompt.size() <= max_rows_ && prompt.size() + ds::block + 1 < capacity_ &&
+                           prompt.size() <= (pol_.context_rows != 0 ? pol_.context_rows : max_rows_) &&
+                           prompt.size() + ds::block + 1 < capacity_ &&
                            t->job.max_tokens > 2;
         if (wants && !taps_ && !eng_.prefill_open() && parked_slot_ >= slots_) {
             Control c; c.command = static_cast<std::uint32_t>(Command::taps); c.pflags = 1;

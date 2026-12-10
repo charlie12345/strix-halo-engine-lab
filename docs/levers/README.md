@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2060. Undocumented: 936. Unreferenced candidates: 198.
+Switches: 2062. Undocumented: 934. Unreferenced candidates: 198.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -431,7 +431,7 @@ Removal candidates, not proven dead.
 | `STRIX_DRAFT_SELECTOR_W6_TILED` | flag | off | unclassified | `docs/optimizations.json` |
 | `STRIX_DRAFT_W6` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_DRAFT_W8A8_BAND` | flag | on | unclassified | `docs/optimizations.json` |
-| `STRIX_DS41_ATTN_A8` | flag | off | unclassified | `docs/models/deepseek-v4.1/trellis-k5-v1.md` |
+| `STRIX_DS41_ATTN_A8` | flag | on | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_ATTN_LDS_SWIZZLE` | flag | on | unclassified | `docs/ds41-exact-memory-options.md` |
 | `STRIX_DS41_ATTN_LEAN` | text | site | unclassified | `docs/models/deepseek-v4.1/README.es.md` |
 | `STRIX_DS41_ATTN_LIVE_CHUNKS` | flag | on | unclassified | `docs/engine/optimization-table.md` |
@@ -567,7 +567,7 @@ Removal candidates, not proven dead.
 | `STRIX_DS41_PREFILL_HC_COLLAPSE` | flag | on | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_PREFILL_HC_FUSE` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_DS41_PREFILL_JOINT` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_DS41_PREFILL_JOINT_LAYER` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_DS41_PREFILL_JOINT_LAYER` | flag | on | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_DS41_PREFILL_JOINT_LAYER_ROWS` | number | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_PREFILL_JOINT_MAX_ROWS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_DS41_PREFILL_LEASE_PERSIST` | text | site | unclassified | `docs/toggles.es.md` |
@@ -1318,7 +1318,7 @@ Removal candidates, not proven dead.
 | `STRIX_MM_ATTEND_DIET` | flag | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_MM_ATTN` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MM_ATTN_PREFILL` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_MM_BASELINE` | flag | off | unclassified | `docs/engine/serving/serving.md` |
+| `STRIX_MM_BASELINE` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_MM_COPY_VERIFY_ROWS` | choice | site | unclassified | `docs/optimizations.md` |
 | `STRIX_MM_DRAFT_AB` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MM_DRAFT_HEAD` | text | site | unclassified | **UNDOCUMENTED** |
@@ -1393,15 +1393,17 @@ Removal candidates, not proven dead.
 | `STRIX_MM_QUALITY_SELECT` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MM_SELECT_ONCE` | flag | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_MM_SEL_CHECK_LEN` | text | site | diagnostic | **UNDOCUMENTED** |
+| `STRIX_MM_SERVE_APPEND_SYNC` | text | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_MM_SERVE_COHORT` | flag | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_MM_SERVE_CONVERSATION` | flag | off | unclassified | `docs/engine/serving/conversation-keep.md` |
 | `STRIX_MM_SERVE_DRAFT_SLOTS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MM_SERVE_DSPARK` | flag | off | unclassified | `docs/engine/optimization-table.md` |
-| `STRIX_MM_SERVE_DSPARK_GROUPED` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
+| `STRIX_MM_SERVE_DSPARK_GROUPED` | text | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
+| `STRIX_MM_SERVE_DSPARK_LONG` | text | site | unclassified | `docs/engine/serving/dspark-auto-qualification.md` |
 | `STRIX_MM_SERVE_DSPARK_STAGE` | text | site | unclassified | `docs/measured-gains.es.md` |
 | `STRIX_MM_SERVE_GAP_MS` | text | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_MM_SERVE_NEST` | text | site | unclassified | `docs/engine/optimization-table.md` |
-| `STRIX_MM_SERVE_PFX` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_MM_SERVE_PFX` | flag | site | unclassified | `docs/engine/serving/serving.md` |
 | `STRIX_MM_SERVE_PREFIX` | flag | off | unclassified | `docs/engine/serving/conversation-keep.md` |
 | `STRIX_MM_SERVE_SCHED` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_MM_SERVE_SERVICE_MS` | text | site | unclassified | `docs/engine/optimization-table.md` |
@@ -2100,7 +2102,7 @@ Removal candidates, not proven dead.
 | `STRIX_SERVE_CO_FORWARD_LANE_SPECULATION` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_CYCLE_PACK` | text | site | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_SERVE_DECODE_ADVANCE` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_SERVE_DEFER_UNSHARED_PREFILL_SNAPSHOTS` | flag | off | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
+| `STRIX_SERVE_DEFER_UNSHARED_PREFILL_SNAPSHOTS` | flag | site | unclassified | `docs/models/deepseek-v4.1/production-defaults.md` |
 | `STRIX_SERVE_DEFER_WIDE_DRAFT_CONTEXT` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_DENSE_VERIFY_BUCKETS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_SERVE_DETERMINISTIC_MIXED_ROUNDS` | flag | site | unclassified | **UNDOCUMENTED** |

@@ -117,7 +117,8 @@ turns the bundle off. Server timing and same-identity native checks are pending.
 `STRIX_MM_USB4_CAPS` accepts `streams,joint,ready,deferred-crc,chunks,crc-overlap,gpu-lean`
 as comma-separated explicit capabilities on negotiated USB4 transports. Rank and
 serve report the same effective mask and supply it to both the opener and the
-communicator. Unset or empty leaves the mask at zero. Joint calibration also
+communicator. Unset selects every capability on a negotiated USB4 transport;
+`none`, an empty value or the baseline leave the mask at zero. Joint calibration also
 requires `STRIX_DIST_USB4_CALIBRATE=joint` and eligible links. Native timing and
 qualification are pending for the new serving cells.
 [Resolver](../src/minimax/engine/mm_defaults.cpp) · [Parity cases](../tests/serve_cli_parity_tests.cpp).
@@ -3614,18 +3615,23 @@ and as `capabilities.prefix_cache` in `/api/status`.
 
 **Engine:** `minimax`. **Control:** `STRIX_MM_SERVE_DSPARK`; `--dspark-mode`. **Default:** auto.
 
-The frozen default prior `structural-v1` promotes eligible C1 JSON/code markers and prompts
+The frozen prior `structural-v1` promotes eligible C1 JSON/code markers and prompts
 of at least 6551 tokens into the legacy automatic controller. Other prose stays plain without
-neural probes. `STRIX_MM_DSPARK_PRIOR=unqualified-v1` or `--dspark-prior unqualified-v1`
+neural probes. The server's default prior is `probe-v1`: the same structural cells, and prose also
+gets a context on a route whose rounds are chosen from observed acceptance (the shared lane
+speculation regime, the default where the pair can draft); elsewhere it equals `structural-v1`.
+Prompts above one prefill chunk keep a context (the prefill streams each chunk's taps;
+`STRIX_MM_SERVE_DSPARK_LONG=0` restores the one-chunk limit). `STRIX_MM_DSPARK_PRIOR=structural-v1`
+restores the frozen prior. `STRIX_MM_DSPARK_PRIOR=unqualified-v1` or `--dspark-prior unqualified-v1`
 restores conservative plain admission. Thresholds and route reasons are documented in the
 qualification contract. Serve node qualification under the pre-registered not-slower rule
 (same load, mode switched per request): JSON -34.6 %, code -17.5 % wall time, Spanish prose and
 English story plain and not slower, identical generated tokens in every class; long prompts on
-serve stay plain (above max_rows).
+serve used the earlier one-chunk limit in that measurement; the new defaults have no native timing claim.
 
-- **Preconditions:** Local compatible assets, C1, no queued competitor or competing prefill, room for the block. Grouped trailing taps remain unqualified; grouped serve prompts stay plain. No request-local net-saving exit exists yet; promoted requests retain legacy control.
+- **Preconditions:** Local compatible assets, room for the block, context capacity and the admitted lane schedule. Context-bearing prompts stream taps chunk-serial; grouped trailing taps remain unqualified. The legacy cohort schedule keeps its one-context auto limit; the shared regime prices rounds within its live-width limit.
 - **Compatibility:** `1|on` selects the legacy serve controller; rank `auto:legacy`, `auto:nogate` and `fixed:K` remain explicit. Serve still uses full Markov; candidate resolver items apply to rank neural policies.
-- **Off switch:** `STRIX_MM_SERVE_DSPARK=0`, `--dspark-mode off`, `/admin/sched` `dspark:false` or `dspark_mode:"off"`. Baseline supplies 0 unless overridden. `STRIX_MM_SERVE_DSPARK_INFLIGHT=0` prevents legacy context admission; the cap otherwise defaults to 1.
+- **Off switch:** `STRIX_MM_SERVE_DSPARK=0`, `--dspark-mode off`, `/admin/sched` `dspark:false` or `dspark_mode:"off"`. Baseline supplies 0 unless overridden. `STRIX_MM_SERVE_DSPARK_INFLIGHT=0` prevents legacy context admission; the cap otherwise defaults to 8 (`=1` restores one context; on the legacy cohort schedule auto still keeps one).
 - **Qualification:** [Contracts and paired protocol](engine/serving/dspark-auto-qualification.md). A paired 95% interval wholly slower rejects a selected regime; a straddling interval is not proof of equivalence. No minimum percentage gain veto.
 - **Implementation:** [Resolver](../src/minimax/engine/mm_defaults.cpp), [host admission](../src/minimax/dspark/minimax_auto.hpp), [CPU tests](../tests/minimax_auto_tests.cpp).
 
@@ -4060,17 +4066,17 @@ Mode 10 runs the chunk loop inside each block: the block list and the per-chunk 
 
 <a id="mm-usb4-caps"></a>
 
-### USB4 transport capabilities (opt-in)
+### USB4 transport capabilities
 
-**Engine:** `minimax`. **Control:** `STRIX_MM_USB4_CAPS`. **Default:** off (unset).
+**Engine:** `minimax`. **Control:** `STRIX_MM_USB4_CAPS`. **Default:** all capabilities on a negotiated USB4 transport.
 
 Comma list of `streams`, `joint`, `ready`, `deferred-crc`, `chunks`, `crc-overlap`, `gpu-lean` (stream table, joint calibration, staged readiness, deferred CRC, host chunk default, host CRC overlap default, GPU queue lean). The selection travels in the CRC-covered pairing hello/plan version field, with no extra frame or byte.
 
 - **Preconditions:** USB4 transport; both ranks set the same list. Applies to `strix-minimax-rank` and the serve path.
-- **Automatic selection:** None; unset or empty keeps the previous pairing.
-- **Fallback notice:** None; a rank mismatch, an unknown or empty name, or a non-USB4 transport is refused.
-- **Exactness evidence:** Not qualified as a default; off by default.
-- **Off switch:** Leave `STRIX_MM_USB4_CAPS` unset or empty.
+- **Automatic selection:** Unset selects every capability on `usb4-auto` / `usb4gpu` and none on other transports.
+- **Fallback notice:** None; a rank mismatch, an unknown name, or an explicit list on a non-USB4 transport is refused.
+- **Exactness evidence:** Transport organization only, no arithmetic; host parity of the rank and serve masks. Pair identity and timing of the full mask are pending.
+- **Off switch:** `STRIX_MM_USB4_CAPS=none` (or empty); `STRIX_MM_BASELINE=1`.
 - **Measured gain:** Not stated here.
 - **Implementation / evidence:** [MiniMax README](models/minimax-m3.1/README.md#minimax-pair)
 

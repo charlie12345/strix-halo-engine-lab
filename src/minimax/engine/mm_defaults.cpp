@@ -653,12 +653,22 @@ Cli parse_cli(const std::string& app, const std::vector<std::string>& args) {
 
 std::uint16_t transport_capabilities(const std::string& transport, const Lookup& env) {
     const char* setting = env("STRIX_MM_USB4_CAPS");
-    const auto bits = dist::parse_transport_capabilities(setting ? setting : "");
-    if (bits != 0) {
+    const auto negotiated = [&] {
         const auto kind = dist::parse_transport(transport, dist::pair_transport).kind;
-        if (kind != dist::TransportKind::usb4_auto && kind != dist::TransportKind::usb4_gpu)
-            throw std::invalid_argument("STRIX_MM_USB4_CAPS requires negotiated usb4-auto or usb4gpu transport");
-    }
+        return kind == dist::TransportKind::usb4_auto || kind == dist::TransportKind::usb4_gpu;
+    };
+    // Unset on a negotiated USB4 transport: every capability, the pairing the other pair engines open (transport
+    // organization only: stream table, joint calibration, staged readiness, deferred CRC, host chunks, CRC overlap, GPU
+    // queue lean; no arithmetic). An explicit list selects exactly its names; `none`, an empty value or baseline mode
+    // keep the capability-free pairing. Both ranks resolve the same mask or the pairing is refused.
+    if (setting == nullptr)
+        return !baseline(env) && !strix::envcfg::parse_flag(env("STRIX_BASELINE"), false, strix::EnvFlagMatch::exact) &&
+                       !transport.empty() && negotiated()
+                   ? dist::all_transport_capabilities : std::uint16_t{0};
+    if (std::string_view(setting) == "none" || std::string_view(setting) == "0") return 0;
+    const auto bits = dist::parse_transport_capabilities(setting);
+    if (bits != 0 && !negotiated())
+        throw std::invalid_argument("STRIX_MM_USB4_CAPS requires negotiated usb4-auto or usb4gpu transport");
     return bits;
 }
 
@@ -874,7 +884,9 @@ std::string effective_config(const Cli& cli, const Lookup& env) {
     }
     o << "STRIX_MM_PF_ASYNC_MIN_ROWS=" << pf_async_min_rows(env("STRIX_MM_PF_ASYNC_MIN_ROWS")) << "\n";
     o << "STRIX_MM_PF_DENSE_TAIL_FIXED=" << (dense_tail_fixed(env) ? 1 : 0) << "\n";
-    const auto prior = dspark::parse_prior(cli.dspark_prior.empty() ? env("STRIX_MM_DSPARK_PRIOR") : cli.dspark_prior.c_str());
+    const char* const prior_value = cli.dspark_prior.empty() ? env("STRIX_MM_DSPARK_PRIOR") : cli.dspark_prior.c_str();
+    const auto prior = cli.app == "serve" ? dspark::serve_prior(prior_value, serve::serve_baseline(env))
+                                          : dspark::parse_prior(prior_value);
     o << "dspark.prior=" << dspark::prior_name(prior) << "\n";
     if (cli.app == "serve") {
         const auto policy = serve_policy(env);
@@ -884,23 +896,23 @@ std::string effective_config(const Cli& cli, const Lookup& env) {
             if (std::strcmp(r.item->env, "STRIX_MM_SERVE_DSPARK") == 0) mode = r.value;
         const auto requested = dspark::parse_mode(mode);
         namespace sv = ::strix::serve;
-        const bool inspect_drafter = cli.slots >= 2U && (envcfg::parse_flag(env(sv::kPairLaneSpecRegimeEnv), false) ||
-            sv::pair_drafter_inflight_cap(env(sv::kDrafterInflightEnv)) != 0U);
-        const auto draft = serve::pair_draft_policy(env, cli.slots, requested, prior, inspect_drafter &&
+        const auto draft = serve::pair_draft_policy(env, cli.slots, requested, prior,
             !serve::serve_draft_dir(cli.model_dir, cli.dspark_dir, cli.dspark_exl3, requested).empty());
         const auto lane_spec = draft.lanes.mode;
         const bool plain_lane_spec = lane_spec == sv::PairLaneSpec::plain;
         const bool legacy_lane_spec = lane_spec == sv::PairLaneSpec::legacy;
         o << "serve.dspark_mode=" << dspark::mode_name(requested) << "\n"
-          << "serve.dspark_effective=" << (plain_lane_spec ? "plain" : requested == dspark::Mode::on ? "on_if_assets" : requested == dspark::Mode::automatic && prior == dspark::Prior::structural_v1 ? "per_request_if_assets" : "plain") << "\n"
+          << "serve.dspark_effective=" << (plain_lane_spec ? "plain" : requested == dspark::Mode::on ? "on_if_assets" : requested == dspark::Mode::automatic && prior != dspark::Prior::unqualified_v1 ? "per_request_if_assets" : "plain") << "\n"
           << "serve.dspark_reason=" << (plain_lane_spec ? "pair_plain" : requested == dspark::Mode::automatic ? (prior == dspark::Prior::unqualified_v1 ? "plain:prior_unqualified" : "auto:per_request") :
                                         requested == dspark::Mode::off ? "plain:off" : "legacy") << "\n"
           << "serve.dspark_inflight=" << (plain_lane_spec ? 0U : draft.inflight) << "\n"
-          << "serve.dspark_prior=" << dspark::prior_name(prior) << "\n";
+          << "serve.dspark_prior=" << dspark::prior_name(prior) << "\n"
+          << "serve.dspark_long=" << serve::serve_long_prompt_contexts(env("STRIX_MM_SERVE_DSPARK_LONG"), serve::serve_baseline(env)) << "\n"
+          << "serve.append_sync=" << serve::serve_append_sync(env("STRIX_MM_SERVE_APPEND_SYNC"), serve::serve_baseline(env)) << "\n";
         if (!legacy_lane_spec) o << "serve.lane_spec=" << sv::pair_lane_spec_name(lane_spec) << "\n";
         if (draft.lanes.regime) o << "serve.lane_spec_policy=regime\n";
         if (lane_spec == sv::PairLaneSpec::speculate)
-            o << "serve.dspark_grouped=" << envcfg::parse_flag(env("STRIX_MM_SERVE_DSPARK_GROUPED"), false, EnvFlagMatch::exact) << "\n";
+            o << "serve.dspark_grouped=" << serve::serve_grouped_draft(env("STRIX_MM_SERVE_DSPARK_GROUPED"), serve::serve_baseline(env)) << "\n";
         if (draft.lanes.refusal) o << "serve.lane_spec_reason=" << draft.lanes.refusal << "\n";
         if (draft.cap != 0U)
             o << "serve.drafter_inflight_cap=" << draft.cap << "\n"
@@ -925,6 +937,24 @@ std::string effective_config(const Cli& cli, const Lookup& env) {
     }
     o << strix::weight::family_plan_notice(cli.weight_plans);
     return o.str();
+}
+
+bool apply_implicit_profile(const std::string& app, int argc, char** argv) {
+    if (const char* word = process_env(kProductProfileEnv); word != nullptr && *word != '\0') return false;
+    if (baseline(process_env) ||
+        strix::envcfg::parse_flag(process_env("STRIX_BASELINE"), false, strix::EnvFlagMatch::exact) ||
+        route::fp32_profile(process_env("STRIX_MM_PREFILL_IDENTITY")))
+        return false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view a = argv[i];
+        // any '--profile' token is the user's (a product word, or the old timing-session spelling)
+        if (a == "--baseline" || a == "--profile" || a.starts_with("--profile=")) return false;
+    }
+    if (export_env(kProductProfileEnv, kImplicitProductProfile, 1) != 0)
+        throw std::runtime_error("cannot export the MiniMax default profile");
+    std::fprintf(stderr, "strix-minimax-%s: no --profile: the %s preset (--profile exact or --baseline keeps the exact tier)\n",
+                 app.c_str(), kImplicitProductProfile);
+    return true;
 }
 
 bool print_or_apply(const std::string& app, int argc, char** argv) {

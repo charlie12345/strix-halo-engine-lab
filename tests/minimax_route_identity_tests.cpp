@@ -478,9 +478,21 @@ void config_receipts() {
             const auto it = options.find(key);
             return it == options.end() ? nullptr : it->second.c_str();
         };
-        const auto legacy = effective_config(pair, empty);
+        const auto defaults = effective_config(pair, empty);
+        require(defaults.find("serve.lane_spec_policy=regime\n") != std::string::npos &&
+                defaults.find("serve.dspark_inflight=4\n") != std::string::npos &&
+                defaults.find("serve.dspark_grouped=1\n") != std::string::npos,
+                "MiniMax serving defaults admit lane speculation with grouped drafts");
+        for (const char* lane : {"0", "plain", "1"}) {
+            options = {{"STRIX_MM_SERVE_LANE_SPEC", lane}};
+            require(effective_config(pair, env).find("serve.lane_spec_reason=") == std::string::npos,
+                    "an explicit MiniMax lane mode under the default regime records no regime decline");
+        }
         options = {{sv::kPairLaneSpecRegimeEnv, "0"}, {sv::kDrafterInflightEnv, "0"}};
-        require(effective_config(pair, env) == legacy, "explicit OFF preserves MiniMax effective config byte for byte");
+        const auto legacy = effective_config(pair, env);
+        require(legacy.find("serve.lane_spec=") == std::string::npos &&
+                legacy.find("serve.dspark_inflight=8\n") != std::string::npos,
+                "explicit OFF restores the legacy lane policy and model context cap");
         options[sv::kPairLaneSpecRegimeEnv] = "1";
         options[sv::kDrafterInflightEnv] = "2";
         const auto on = effective_config(pair, env);

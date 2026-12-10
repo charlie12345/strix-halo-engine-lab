@@ -216,10 +216,16 @@ with the pair's normal completions endpoint.
 this switch. `--import-timeout-ms` bounds the wait from enqueue to the commit vote (default 300000). The producer's
 arithmetic identity is separate from the import protocol and requires its own qualification.
 
+With `--vision`, omitted `--prefill-rows` resolves to an explicit 512 rows and prints a startup notice.
+An explicit numeric value is preserved; explicit `--prefill-rows auto` with vision is still refused.
+
 ## Product profiles
 
 Use the same `--profile exact|fast|turbo` on both ranks. `exact` (also `default`)
-keeps the production arithmetic above. FAST (the implicit model preset) selects the D1
+keeps the production arithmetic above. `strix-deepseek41-serve` with no `--profile`
+resolves FAST and says so at startup; `--profile exact`, `--baseline` or `STRIX_DS41_BASELINE=1`
+keeps the exact tier, and the rank, batch and prefill tools stay exact without a word.
+FAST (the implicit model preset) selects the D1
 prefill composition, per request, for prompts of 4,096-8,192 and 8,193-32,768 tokens on
 the gfx1151 pair with one lane, and, on top of an admitted D1 request of 8,128-8,192
 tokens, the bounded decoder replay R=512. Held-out gate v2 passed for D1 in the 8K and
@@ -230,13 +236,16 @@ prefill CLI and the HTTP server enter the same admission: the server sends a fre
 text prompt run as one piece to it whatever its slot count. Pieces cut for prefix-cache
 snapshots, continuations, image rows, group passes and a server with a disk tier
 (prefix cache or session directory) keep the previous route. For a fresh text prompt
-already planned as one piece, the native server can defer optional agent checkpoints
-with `STRIX_SERVE_DEFER_UNSHARED_PREFILL_SNAPSHOTS=1` on both ranks. It defers capture
-only when both ranks admit the whole-prompt profile and the prompt has neither an
-observed shared prefix nor a declared stable prefix of at least one cache block.
-Explicit capture settings keep their checkpoints. Deferral skips that prompt's
-cache writes, trading cache population for first-request latency. It is off by
-default pending served qualification.
+already planned as one piece, the native server defers optional agent checkpoints by
+default. It defers capture only when both ranks admit the whole-prompt profile and the
+prompt has neither an observed shared prefix nor a declared stable prefix of at least one
+cache block. Explicit capture settings keep their checkpoints. Deferral skips that prompt's
+cache writes, trading cache population for first-request latency.
+`STRIX_SERVE_DEFER_UNSHARED_PREFILL_SNAPSHOTS=0` on both ranks (or `STRIX_DS41_BASELINE=1`)
+keeps the checkpoints; served qualification of the default is pending.
+The bitwise schedules `STRIX_DS41_ATTN_A8` (attention A8 hand-off in decode) and
+`STRIX_DS41_PREFILL_JOINT_LAYER` (joint routed-MoE pass of layers with at most 1,024 rows) are
+on by default with `=0` and the baseline as off switches; their pair identity run is pending.
 TURBO inherits admitted FAST. IU4 has no TURBO cell (measured slower). Explicit arithmetic switches still opt
 into experiments. Startup inspection reports D1 and R=512 pending because the prompt is
 unknown.

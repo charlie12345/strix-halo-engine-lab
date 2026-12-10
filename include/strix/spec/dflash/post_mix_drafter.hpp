@@ -106,6 +106,9 @@ struct PostMixDrafterBinding {
     // next cycle's candidates when the window accepted every id and the target's next id is the drafted one.
     // Scheduling only. Off: a pass drafts what one window takes.
     bool pass_carry = false;
+    // Model policy cap for a carried pass (anchor included), independent of the verify route's block.
+    // 0: use the checkpoint's native block. The admitted checkpoint always bounds the pass too.
+    std::uint32_t pass_max_block = 0U;
     // Optional images of the drafter's projection matrices (packed_projector.hpp), owned by the caller and alive for
     // the drafter's lifetime. nullptr: the drafter uploads and runs its BF16 matrices.
     PackedProjector* projector = nullptr;

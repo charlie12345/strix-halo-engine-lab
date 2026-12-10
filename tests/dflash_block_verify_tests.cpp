@@ -610,8 +610,8 @@ void adaptive_identity() {
         wide.depth = 15U;
         const auto run = run_speculative(prompt, generate, Script{}, false, false, std::nullopt, 16U, &wide);
         check(run.stream == reference && run.mismatches == 0U, "burst: B16 windows equal target-only greedy");
-        check(run.stats.gear_rounds[1] == 1U && run.stats.gear_rounds[0] == 0U && run.stats.gear_rounds[2] >= 11U,
-              "burst: one B8 pass, then B16");
+        check(run.stats.gear_rounds[1] >= 1U && run.stats.gear_rounds[0] == 0U && run.stats.gear_rounds[2] >= 11U,
+              "burst: B8 first and for shortened passes, otherwise B16");
         check(run.widest == 15U && run.stats.tokens_per_round() > 12.0, "burst: 1 + 15 ids per window");
         check(run.stats.accepted_histogram.size() == 16U && run.stats.accepted_histogram[15] >= 10U,
               "burst: full blocks of 15 accepted proposals");
@@ -619,11 +619,13 @@ void adaptive_identity() {
         const auto route = run_speculative(prompt, generate, Script{}, false, false, std::nullopt, 8U, &wide);
         check(route.stream == reference && route.widest == 7U && route.stats.gear_limited == 0U,
               "burst: the route bounds the pass");
+        check(route.stats.gear_rounds[2] == 0U && route.stats.gear_rounds[1] == route.stats.rounds,
+              "burst: 7-id passes never count as B16");
         check(run.ms < 0.70 * route.ms, "burst: the 16-row route spends under 0.70x the 8-row time on the same text");
         // Off: the proposals keep the route depth and nothing adaptive is recorded.
         const auto off = run_speculative(prompt, generate, Script{}, false, false);
         check(off.stream == reference && !off.stats.adaptive && off.stats.json().find("adaptive") == std::string::npos &&
-                  run.stats.json().find("\"adaptive\":{\"gear_rounds\":[0,1,") != std::string::npos,
+                  run.stats.json().find("\"adaptive\":{\"gear_rounds\":[0,") != std::string::npos,
               "burst: the record names the gears only when the adaptive width is on");
         // Low acceptance: the moving average drops the gear to B4 (3 proposals a pass) on the fourth round.
         Script hard;
@@ -753,6 +755,55 @@ void promote(BlockProposalController<CarryOps>& c) {
     const auto emitted = run_of(100U, 8U);
     c.committed(BlockCycle{1U, 10U, emitted, 7U, 7U, true});
     check(c.gear_block() == 16U, "carry: a full window promotes the gear to B16");
+}
+
+void pass_carry_route_bound() {
+    auto adaptation = carry_adaptation(true);
+    adaptation.max_block = 8U;
+    adaptation.pass_max_block = 16U;
+    BlockProposalController<CarryOps> c(CarryOps{}, adaptation);
+    promote(c);
+    check(c.window_block() == 8U && c.pass_block() == 16U,
+          "carry route: the R8 cap leaves the B16 pass available");
+    BlockProposal out;
+    c.ops().next_id = 200U;
+    const auto passes = c.ops().drafts;
+    // Even an over-wide request cannot widen this route beyond seven candidates.
+    c.propose(107U, 18U, 15U, out);
+    check(c.ops().last_k == 15U && c.ops().drafts == passes + 1U && out.tokens == run_of(200U, 7U) &&
+              c.stats().gear_rounds[2] == 1U,
+          "carry route: one pass drafts 15 ids and cycle one serves only 7");
+    auto emitted = run_of(200U, 8U);
+    c.committed(BlockCycle{107U, 18U, emitted, 7U, 7U, true});
+    check(c.carry_waiting() == 7U, "carry route: the committed first window arms a nonempty tail");
+    c.propose(207U, 26U, 7U, out);
+    check(out.tokens == run_of(208U, 7U) && c.stats().carried == 1U && c.stats().carried_ids == 7U &&
+              c.ops().drafts == passes + 1U && c.stats().gear_rounds[2] == 1U,
+          "carry route: cycle two serves the tail with zero extra drafter passes");
+    emitted = run_of(208U, 8U);
+    c.committed(BlockCycle{207U, 26U, emitted, 7U, 7U, true});
+    check(c.carry_waiting() == 0U && c.stats().carry_dropped == 0U,
+          "carry route: both windows consume the pass without dropping ids");
+
+    // A separate pass cap has no effect when carry is off.
+    adaptation.carry = false;
+    BlockProposalController<CarryOps> off(CarryOps{}, adaptation);
+    off.propose(1U, 10U, 15U, out);
+    check(out.tokens.size() == 7U && off.ops().last_k == 7U && off.gear_block() == 8U,
+          "carry route: off retains the R8 pass bound");
+
+    adaptation.carry = true;
+    for (const auto cap : {0U, 8U}) {
+        adaptation.pass_max_block = cap;
+        BlockProposalController<CarryOps> capped(CarryOps{}, adaptation);
+        capped.propose(1U, 10U, 7U, out);
+        emitted = run_of(100U, 8U);
+        capped.committed(BlockCycle{1U, 10U, emitted, 7U, 7U, true});
+        capped.propose(107U, 18U, 7U, out);
+        check(capped.gear_block() == 8U && capped.ops().last_k == 7U && capped.carry_waiting() == 0U &&
+                  capped.stats().gear_rounds[2] == 0U,
+              "carry route: inherited and explicit B8 pass caps cannot draft or count B16");
+    }
 }
 
 void pass_carry_rules() {
@@ -1177,6 +1228,7 @@ int main() {
     adaptive_arbiter();
     adaptive_identity();
     adaptive_sequence_reset();
+    pass_carry_route_bound();
     pass_carry_rules();
     pass_carry_identity();
     if (failures != 0) {

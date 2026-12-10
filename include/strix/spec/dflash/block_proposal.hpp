@@ -87,7 +87,7 @@ struct BlockProposalStats {
     bool failed = false;              // the drafter threw: no further proposal
     // Adaptive width (BlockAdaptation); all zero when it is off.
     bool adaptive = false;
-    std::uint64_t gear_rounds[3]{};   // proposals drafted in B4, B8, B16
+    std::uint64_t gear_rounds[3]{};   // B4 / B8 / B16 passes; a shortened B16 pass counts as B8
     std::uint64_t gear_limited = 0U;  // proposals the gear shortened below the route's depth
     std::uint64_t yielded = 0U;       // cycles the arbiter left to the owner's drafts (also counted in `declined`)
     std::uint64_t switches = 0U;      // arbiter decisions that moved the cycles to the other arm
@@ -201,7 +201,8 @@ struct BlockAdaptation {
     bool enabled = false;
     // The model's burst gears ([drafter.policy.burst]); unset: the proposals keep the depth the route asks for.
     std::optional<BurstHysteresisConfig> burst;
-    std::uint32_t max_block = kVerifyOptMaxBlock;  // largest gear the model's drafter is trained for
+    std::uint32_t max_block = kVerifyOptMaxBlock;  // largest block the verify route admits
+    std::uint32_t pass_max_block = 0U;  // largest drafter/model pass block; 0 inherits max_block (carry only)
     double acceptance_keep = 0.75;   // RowAcceptance keep
     bool arbitrate = true;           // SourceArbiter
     double rate_alpha = 0.34;        // EMA of an arm's tokens and ms per cycle
@@ -352,9 +353,17 @@ public:
     // The wall clock of the arbiter's cycle samples in ms (tests supply their own).
     void set_clock(std::function<double()> now_ms) { now_ms_ = std::move(now_ms); }
     [[nodiscard]] const SourceArbiter* arbiter() const noexcept { return arbiter_ ? &*arbiter_ : nullptr; }
-    // B of the lane's gear, bounded by the model's largest block (0: no gear is bound).
+    // B of the lane's gear, bounded by the pass when carrying, otherwise by the verify route (0: no gear).
     [[nodiscard]] std::uint32_t gear_block() const noexcept {
+        return carry_ ? pass_block() : window_block();
+    }
+    [[nodiscard]] std::uint32_t window_block() const noexcept {
         return gear_ ? std::min(gear_->block_size(), std::max(adaptation_.max_block, 2U)) : 0U;
+    }
+    [[nodiscard]] std::uint32_t pass_block() const noexcept {
+        const auto limit = carry_ && adaptation_.pass_max_block != 0U
+            ? adaptation_.pass_max_block : adaptation_.max_block;
+        return gear_ ? std::min(gear_->block_size(), std::max(limit, 2U)) : 0U;
     }
     [[nodiscard]] const RowAcceptance& row_acceptance() const noexcept { return rows_; }
     // Ids of the last pass that wait for the next cycle (0: none; the next cycle drafts).
@@ -383,9 +392,10 @@ public:
         // the route's depth bounds the window only: the pass keeps the gear's ids and the rest waits (below).
         std::uint32_t pass = depth;
         if (gear_) {
-            const auto bound = gear_block() - 1U;
-            gear_limited = bound < std::min(depth, ops_.max_depth());
-            depth = std::min(depth, bound);
+            const auto bound = pass_block() - 1U;
+            const auto window_bound = window_block() - 1U;
+            gear_limited = window_bound < std::min(depth, ops_.max_depth());
+            depth = std::min(depth, window_bound);
             pass = carry_ ? std::max(depth, std::min(bound, ops_.max_depth())) : depth;
         }
         // The ids the previous pass drafted after this pending id: the cycle's candidates, with no pass. The drafter
@@ -430,7 +440,8 @@ public:
             out.tokens.resize(depth);
         }
         if (gear_) {
-            ++stats_.gear_rounds[gear_->gear() == BurstGear::b4 ? 0U : gear_->gear() == BurstGear::b8 ? 1U : 2U];
+            const auto drafted = std::min(pass, ops_.max_depth());
+            ++stats_.gear_rounds[gear_->gear() == BurstGear::b4 ? 0U : drafted >= 15U ? 2U : 1U];
             if (gear_limited) ++stats_.gear_limited;
         }
         out.acceptance.resize(out.tokens.size());

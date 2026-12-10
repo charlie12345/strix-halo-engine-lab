@@ -57,8 +57,8 @@ inline constexpr std::int64_t layers = 5;
 inline constexpr std::string_view linear_storage = "q8_0";
 inline constexpr std::int64_t shortlist_control[] = {248044, 248320};
 inline constexpr std::int64_t shortlist_dynamic_rows = 4096;
-inline constexpr std::int64_t shortlist_static_rows = 32768;
-inline constexpr std::int64_t tap_layers[] = {4, 12, 20, 28, 36};
+inline constexpr std::int64_t shortlist_static_rows = 98304;
+inline constexpr std::int64_t tap_layers[] = {19, 23, 27, 31, 35};
 inline constexpr std::string_view tap_point = "adapter_plane";
 } // namespace block_contract
 inline constexpr std::string_view block_drafter = "dflash2";

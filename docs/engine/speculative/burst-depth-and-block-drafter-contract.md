@@ -119,6 +119,11 @@ block cycle: the gear bounds the ids of one drafter pass, the route bounds the i
 window. With the switch on, a pass drafts the gear's ids even where the route's widest window is
 narrower, and the ids past the window wait.
 
+`BlockAdaptation::max_block` caps the verify window. Its separate `pass_max_block` caps a carried
+pass (zero inherits `max_block`); the resident binding bounds it by the checkpoint's native block
+and the model's burst policy, independently of the route's widest verify launch. A B16 round is
+counted only for a pass that drafts 15 ids; a B16 gear shortened to one R8 window counts as B8.
+
 - The waiting ids become the next cycle's candidates, with no drafter pass, only when the window
   verified and accepted every id it was given and the target's own next id equals the id the pass
   drafted at that row. They are then exactly what the pass proposed after the new pending id.

@@ -261,6 +261,7 @@ struct Held {
     if (arm(o) == Arm::speculation && o.mtp.window_rows >= 2U)
         if (const auto policy = qwen::drafter::burst_depth_policy(model.name)) {
             b.width_planner = spec::dflash::burst_planner_config(*policy, proposal_route(o));
+            b.pass_max_block = policy->max_block;
             b.width_cut = decode_cli::mtp_burst_depth_admission(o, true) == spec::dflash::BurstDepthAdmission::on;
         }
     // The adaptive width of the speculation arm (STRIX_DFLASH_WIDTH_ADAPT, default on; the same switch as the window

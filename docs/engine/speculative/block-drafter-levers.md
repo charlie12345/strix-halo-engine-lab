@@ -37,6 +37,18 @@ policy. The adapter supplies them through `shortlist_geometry()`, `shortlist_pre
 nothing is compiled in. The serve layer must also report each lane's prompt and committed ids
 (`observe_prompt_tokens`, `observe_committed_tokens`). Otherwise the lane's pass holds the full head (`unfed`).
 
+A model may declare the lever on by default (`default_on` of its `[drafter.policy.block_shortlist]`). The binding
+then answers the unset switch with `1` under FAST and TURBO when its rows are available
+(`profile::drafter::with_shortlist_default`); `STRIX_DFLASH_SHORTLIST_HEAD=0` restores the full head, and EXACT and
+the other tiers never take the default. The resident decoder's drafter (`spec::dflash::Resident`, the Inkling 2
+binding) uses the table form over the target's BF16 head on HIP. It scores the lone chain pass of the command line
+and of the one-lane served route through the shortlist; its batched cohort passes and the resident device round
+keep the full head. On the chain route the feed is the same on both entry points. The command line reports the
+prompt ids at prefill; the server's lone lane reports its whole stream before each chain start and resume
+(`CohortBackend::lane_observe_stream`, forwarded by the lane binding). The drafter then reports the ids of every
+round it accepts or follows. A pass whose anchor does not continue the reported stream leaves the lane unfed, so
+its passes hold the full head until the stream is reported again.
+
 An adapter may supply the plane form instead of a head table (`shortlist_plane_bind()`, `shortlist_plane_update()`,
 `head_shortlist()`): it scores the candidates with its own head into the logit plane and masks every other id, and
 the pass ranks the plane with the top-k of a full pass. A candidate's logit is then the adapter's full-head logit of

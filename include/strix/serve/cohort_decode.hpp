@@ -769,6 +769,11 @@ public:
                                                                       std::uint64_t /*position*/) {
         return {};
     }
+    // The lane's token stream at a speculation start or resume: every id up to and including the anchor, in order
+    // (the prompt and what the lane committed since). Told before lane_chain_arms / lane_chain_drafter at the same
+    // points, so a drafter that keeps a view of the lane's ids (a shortlist head's hot-rare table) follows the stream
+    // on the lone-lane route as it does on the command line. Default: ignored.
+    virtual void lane_observe_stream(std::uint32_t /*lane*/, std::span<const std::uint32_t> /*stream*/) {}
     // Execute all offered model jobs synchronously. The default runs each chain on its own.
     virtual void draft_chains(std::span<const CohortChainDraft> jobs);
     // The engine's speculator data (arbiter windows, hybrid, chain seeds, clock) and cost seeds (verify walls, chain

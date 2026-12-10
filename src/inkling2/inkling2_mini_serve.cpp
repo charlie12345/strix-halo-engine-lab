@@ -131,6 +131,8 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         else if (name == "--dflash") {
             out.dflash_off = spec::drafter_option_off(name, value);
             out.dflash = out.dflash_off ? std::string{} : value;
+        } else if (name == dflash_rot_lut::kPackOption) {
+            dflash_rot_lut::take_pack_option(out.dflash_rot_lut, value);
         } else if (name == "--dspark") {
             out.dspark_off = spec::drafter_option_off(name, value);
             out.dspark = out.dspark_off ? std::string{} : value;

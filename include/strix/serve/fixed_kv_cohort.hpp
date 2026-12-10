@@ -120,6 +120,8 @@ public:
     virtual ~FixedKvLaneBinding() = default;
     [[nodiscard]] virtual spec::ChainDrafter* chain_drafter(std::uint32_t lane, std::uint32_t anchor,
                                                             std::uint64_t position) = 0;
+    // The lane's token stream at a chain start or resume (CohortBackend::lane_observe_stream). Default: ignored.
+    virtual void observe_stream(std::uint32_t /*lane*/, std::span<const std::uint32_t> /*stream*/) {}
     // Several drafters under the shared selector (CohortBackend::lane_chain_arms); empty = chain_drafter alone.
     [[nodiscard]] virtual std::vector<spec::ChainArm> chain_arms(std::uint32_t /*lane*/, std::uint32_t /*anchor*/,
                                                                  std::uint64_t /*position*/) {
@@ -1435,6 +1437,9 @@ public:
         require_prefill_idle();
         discard_decode_advance();
         return lanes_binding_->chain_drafter(lane, anchor, position);
+    }
+    void lane_observe_stream(std::uint32_t lane, std::span<const std::uint32_t> stream) override {
+        if (lanes_binding_) lanes_binding_->observe_stream(lane, stream);
     }
     [[nodiscard]] std::vector<spec::ChainArm> lane_chain_arms(std::uint32_t lane, std::uint32_t anchor,
                                                               std::uint64_t position) override {

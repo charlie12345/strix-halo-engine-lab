@@ -11,6 +11,7 @@
 #include "strix/serve/prefill_group.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/serve/resident_decode_step.hpp"
+#include "strix/spec/dflash/rot_lut_pack_option.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -103,6 +104,8 @@ struct MiniServeOptions {
     // line's speculator step while one lane is live, the model's DSpark sidecar on slot 0's taps).
     std::string dflash, dspark;
     bool dflash_off = false, dspark_off = false;
+    // --dflash-rot-lut PACK|off: rot-lut images of the block drafter's projections (unset: discovery, FAST / TURBO)
+    dflash_rot_lut::PackRequest dflash_rot_lut;
     bool speculation_requested = false;
     bool speculation = false;
     // The resolved backend's [drafter.policy.probe_loss] row (mini_probe_loss), the command line's value for that backend.

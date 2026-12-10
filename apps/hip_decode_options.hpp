@@ -869,7 +869,7 @@ struct Options {
     // serial route (qwen_dflash_binding.hpp). Empty: no drafter is loaded, no tap is taken, no step is wrapped.
     std::string dflash_directory;
     // --dflash-rot-lut PACK: rot-lut images of the drafter's projection matrices, coded from DIR/model.safetensors
-    // (dflash_rot_lut_projector.hpp). Empty: the drafter's BF16 matrices.
+    // (strix/spec/dflash/rot_lut_projector.hpp). Empty: the drafter's BF16 matrices.
     std::string dflash_rot_lut_pack;
     // --dflash-speculate: the drafter's block feeds the MTP route's verify window (speculation arm; every emitted id
     // stays the target's greedy selection). Default with --dflash under --profile fast / turbo on the MTP route.

@@ -184,7 +184,8 @@ public:
                      bool expert_width_route = false, std::string_view cost_device = {},
                      CliGroupedMoeRequest grouped_moe = {}, const profile::Lookup& tier_env = {},
                      bool route_ksplit = false, std::string_view hip_decode_wmma_unset = "0",
-                     spec::AdaptiveDraftPolicy adaptive_draft = {}, [[maybe_unused]] bool decode_step_attention = false)
+                     spec::AdaptiveDraftPolicy adaptive_draft = {}, [[maybe_unused]] bool decode_step_attention = false,
+                     const dflash_rot_lut::PackRequest& dflash_rot_lut = {})
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
                    load.verify_rows > kMiniMaxVerifyRows &&
@@ -234,6 +235,15 @@ public:
         std::cerr << "Inkling verify_rows " << mini_verify_rows_name(levers.verify_rows, verify_rows);
         if (load.verify_rows > 1U) std::cerr << " window_rows " << decoder_.max_verify_rows();
         std::cerr << '\n';
+        // The shared engine multipliers that bind to the decoder itself, before a drafter or a program records its
+        // head: STRIX_PAGED_KV_MODE is refused by name (no paged reader on this decoder), STRIX_ROT_LUT_PACK binds
+        // the pack's vocabulary head on HIP (the other stage classes are declined by record), and the block drafter
+        // gets its rot-lut images (--dflash-rot-lut, or the pack beside the drafter) and shortlist head rows.
+        static_cast<void>(mini_require_paged_kv(tier_));
+        mini_bind_rot_lut_head(decoder_,
+            mini_bind_rot_lut_pack(load.checkpoint, tier_, std::cerr, kMiniBuildBackend == "hip"), std::cerr);
+        mini_bind_draft(decoder_, dflash_rot_lut, dflash ? std::filesystem::path(dflash) : std::filesystem::path{}, tier,
+                        std::cerr);
         if (dspark) drafter_.emplace(decoder_, load.positions, dspark);
         // The block-diffusion drafter (--dflash DIR): the shared device forward over the same tap plane.
         if (dflash) {
@@ -331,6 +341,8 @@ public:
         if (calibration_) decoder_.set_calibration_window(calibration_->add_window(ids));
         if (!taps_path_.empty() || (multipliers_ && multipliers_->wants_prompt()))
             prompt_ids_.assign(ids.begin(), ids.end());
+        // The shortlist head's hot-rare table follows the stream from the prompt on (a no-op while it is not bound).
+        if (dflash_) dflash_->observe_prompt_tokens(0U, std::span<const std::uint32_t>(ids.data(), ids.size()));
         const auto next = decoder_.prefill(ids, logits);
         if (calibration_) {
             decoder_.set_calibration_window(std::nullopt);
@@ -456,13 +468,11 @@ public:
     }
 
 private:
-    // The shared engine multipliers of this load (inkling2_mini_multipliers.hpp), all opt-in: unset, nothing is built
-    // and every route is the incumbent. STRIX_PAGED_KV_MODE is refused by name (no paged reader on this decoder);
-    // STRIX_BLOCK_DRAFT_BURST / STRIX_PAGED_TRIGRAM_LOOKUP decorate the chain arms of the auto route;
-    // STRIX_ROT_LUT_PACK is verified against the checkpoint and its stage classes declined (no stage form yet).
+    // The draft multipliers of this load (inkling2_mini_multipliers.hpp), opt-in: unset, nothing is built and every
+    // route is the incumbent. STRIX_BLOCK_DRAFT_BURST / STRIX_PAGED_TRIGRAM_LOOKUP decorate the chain arms of the auto
+    // route. The multipliers that bind to the decoder (paged KV refusal, rot-lut pack, drafter images) are bound in
+    // the constructor, before the drafters.
     void bind_multipliers(const serve::SerialGenerationLoad& load) {
-        static_cast<void>(mini_require_paged_kv(tier_));
-        static_cast<void>(mini_bind_rot_lut_pack(load.checkpoint, tier_, std::cerr));
         auto& owner = multipliers_.emplace(mini_multiplier_request(tier_, "cli", dflash_ ? dflash_->config().block : 0U,
             load.positions, decoder_.max_verify_rows()), std::cerr);
         if (!owner.active()) {
@@ -692,6 +702,7 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
     }
     std::unique_ptr<MiniResidentDFlash> draft;
     if (options.dflash) {
+        mini_bind_draft(decoder, options.dflash_rot_lut, options.dflash, options.tier.profile, std::cerr);
         draft = std::make_unique<MiniResidentDFlash>(MiniDFlashTarget{decoder}, options.dflash, options.tier.profile,
             strix::spec::dflash::BlockSplitQualification{}, 1U, 0U, 0U, options.weights.tier.env);
         std::cerr << "strix-dflash-gate/v1 scores first-proposal-preselector\n";
@@ -891,6 +902,7 @@ int main(int argc, char** argv) {
                   << " MODEL_FILE_OR_DIR (TOKEN [TOKEN ...] | --prompt TEXT | --messages FILE) [--tokenizer FILE]"
                      " [--prefill-chunk N] [--packed-decode | --expert-batch-decode] [--generate N] [--logits FILE]"
                      " [--speculation off|auto|verify|lookup] [--dspark FILE|off] [--dflash DIR|off]"
+                     " [--dflash-rot-lut PACK|off]"
                      " [--step-graph | --no-step-graph"
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
                      " | --step-program (default for decode)"
@@ -1196,7 +1208,8 @@ int main(int argc, char** argv) {
                             loaded->scope.cost_device,
                             cli::cli_grouped_moe_request(options.tier, hip_moe_fp16, loaded->scope.device_class,
                                 options.cuda_fixed_grouped_bound), options.weights.tier.env, route_ksplit,
-                            mini_hip_decode_wmma_unset(options.tier), adaptive_draft, options.decode_step.attention);
+                            mini_hip_decode_wmma_unset(options.tier), adaptive_draft, options.decode_step.attention,
+                            options.dflash_rot_lut);
                         const auto slots = capacity_probe && mode.paged ? candidate->resident_paged_kv_slots() : 1U;
                         return serve::ChunkAdmission<std::unique_ptr<cli::DeviceCliDecoder>>{std::move(candidate), slots};
                     });

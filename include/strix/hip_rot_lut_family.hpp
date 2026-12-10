@@ -10,6 +10,8 @@
 //   project_rows                  decode: pack_a8 of 1 .. 64 FP32 input rows, then the integer evaluation (rows_valu up
 //                                 to 4 rows, tile_iu8 beyond: the same bits either way).
 //   project_prefill               prefill: pack_f16, then the FP16 tensor evaluation (its own numerical identity).
+//   RowsStage                     the decode scratch of one stage site, owned for the site's life, and project_rows
+//                                 over any row count in pieces the scratch (and the device's schedules) take.
 //
 // Opt-in and default off: nothing here runs unless STRIX_ROT_LUT_PACK names a pack the family binding admitted. The
 // launches return the HIP status of the launcher (hipErrorNotSupported, and no launch, for a tensor schedule on a
@@ -18,7 +20,9 @@
 #include "strix/hip_rot_lut_launcher.hpp"
 #include "strix/weight/rot_lut_family.hpp"
 
+#include <algorithm>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -113,5 +117,78 @@ struct DecodeScratch {
     if (const auto status = pack_f16(input, rows, matrix.columns, packed, stream); status != hipSuccess) return status;
     return tile_f16(matrix, packed, rows, out, stream);
 }
+
+// The decode scratch of one stage site: the A8 packs of up to `capacity` input rows of `width` values, allocated once
+// and kept at the same device addresses until the stage is destroyed, so a launch recorded in a replayed program keeps
+// reading the words it was recorded with. project() evaluates any row count in pieces of `capacity` rows (pieces of
+// kMaxRowsValu rows on a device without the tensor schedules): a row's bits do not depend on the piece it falls in
+// (rows_valu and tile_iu8 are one identity). One launch sequence at a time, on the caller's stream. Move-only.
+class RowsStage {
+public:
+    RowsStage() = default;
+    // Throws std::invalid_argument for a width that is not a positive multiple of 256 or a zero capacity, and
+    // std::runtime_error on a HIP allocation failure.
+    RowsStage(unsigned width, unsigned capacity) : width_(width), capacity_(capacity) {
+        if (width == 0U || width % 256U != 0U || capacity == 0U || capacity > kMaxRowsInteger)
+            throw std::invalid_argument("rot-lut rows stage: the input is not rows of 256-blocks");
+        void* codes = nullptr;
+        void* scales = nullptr;
+        if (hipMalloc(&codes, a8_code_words(capacity, width) * sizeof(std::uint32_t)) != hipSuccess ||
+            hipMalloc(&scales, a8_scales(capacity, width) * sizeof(float)) != hipSuccess) {
+            if (codes) (void)hipFree(codes);
+            throw std::runtime_error("rot-lut rows stage: device allocation of the A8 input packs failed");
+        }
+        scratch_ = {static_cast<std::uint32_t*>(codes), static_cast<float*>(scales)};
+        if (!tensor_schedules_refusal().empty()) piece_ = std::min(capacity_, kMaxRowsValu);
+        else piece_ = capacity_;
+    }
+    RowsStage(RowsStage&& other) noexcept { *this = std::move(other); }
+    RowsStage& operator=(RowsStage&& other) noexcept {
+        if (this != &other) {
+            release();
+            scratch_ = std::exchange(other.scratch_, {});
+            width_ = std::exchange(other.width_, 0U);
+            capacity_ = std::exchange(other.capacity_, 0U);
+            piece_ = std::exchange(other.piece_, 0U);
+        }
+        return *this;
+    }
+    RowsStage(const RowsStage&) = delete;
+    RowsStage& operator=(const RowsStage&) = delete;
+    ~RowsStage() { release(); }
+
+    [[nodiscard]] unsigned width() const noexcept { return width_; }
+    [[nodiscard]] unsigned capacity() const noexcept { return capacity_; }
+    [[nodiscard]] std::uint64_t device_bytes() const noexcept {
+        return a8_code_words(capacity_, width_) * sizeof(std::uint32_t) + a8_scales(capacity_, width_) * sizeof(float);
+    }
+
+    // out[input * matrix.rows + output] for `rows` FP32 input rows [rows][width()]. hipErrorInvalidValue for a
+    // matrix of another width or an unallocated stage.
+    [[nodiscard]] hipError_t project(const MatrixView& matrix, const float* input, unsigned rows, float* out,
+                                     hipStream_t stream) const {
+        if (piece_ == 0U || matrix.columns != width_ || matrix.rows == 0U || rows == 0U || input == nullptr ||
+            out == nullptr)
+            return hipErrorInvalidValue;
+        for (unsigned first = 0U; first < rows;) {
+            const unsigned take = std::min(rows - first, piece_);
+            if (const auto status = project_rows(matrix, input + std::size_t{first} * width_, take, scratch_,
+                                                 out + std::size_t{first} * matrix.rows, stream);
+                status != hipSuccess)
+                return status;
+            first += take;
+        }
+        return hipSuccess;
+    }
+
+private:
+    void release() noexcept {
+        if (scratch_.codes) (void)hipFree(scratch_.codes);
+        if (scratch_.scales) (void)hipFree(scratch_.scales);
+        scratch_ = {};
+    }
+    DecodeScratch scratch_{};
+    unsigned width_ = 0U, capacity_ = 0U, piece_ = 0U;
+};
 
 }  // namespace strix::hip_rot_lut::family

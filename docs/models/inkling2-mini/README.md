@@ -186,6 +186,33 @@ projection pass up to the target's dense rows, so a wide cohort's committed
 taps project in one pass. It is off by default and refused under EXACT until a
 device receipt decides it.
 
+On HIP in FAST and TURBO the block drafter scores its lone chain pass over the
+shortlist head of `[drafter.policy.block_shortlist]` (98,304 static ids, the
+control range and 4,096 hot-rare slots) instead of every id; a miss window
+returns a pass to the full head. `STRIX_DFLASH_SHORTLIST_HEAD=0` restores the
+full head on every pass. Proposals and acceptance can change, generated ids
+are the target's. The policy has no device receipt of the gain on this model
+yet.
+
+`--dflash-rot-lut PACK` (command line and server, HIP) replaces the block
+drafter's projection matrices with rot-lut images coded from the drafter's
+own `model.safetensors`; a pack that does not admit is refused by name.
+Without the option, FAST and TURBO look for `*.rotlut-pack` files inside the
+drafter directory, or beside it when it holds none, and bind the first one
+coded from the drafter's checkpoint; other packs are skipped and, when none
+admits, one decline is recorded and the drafter keeps its BF16 matrices.
+`--dflash-rot-lut off` skips the search. EXACT never searches. The startup
+line `strix-dflash-rot-lut-pack/v1` names the source, the pack and its
+identity. Calls of up to 16 rows use the integer evaluation, wider calls
+the FP16 tile step; both are identities of the drafter, not of the target.
+
+`STRIX_ROT_LUT_PACK=FILE` (FAST or TURBO by the pack's tier rule, HIP) makes
+the resident forward evaluate the vocabulary head from the pack on the
+command line and on the server
+([family bindings](../../engine/family-multipliers.md#rot-lut-pack)). Its
+dense and expert entries are verified and declined by record. It changes
+target logits, is off unless set, and has no quality-gate verdict yet.
+
 Set `STRIX_DFLASH_ROW_WINDOW=1` to use the DFlash 2 host reference's
 sliding context on CUDA and HIP. For anchor `A`, block length `R`, and
 nonzero window `W`, row `r` sees keys in

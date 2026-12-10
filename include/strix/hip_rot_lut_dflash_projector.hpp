@@ -1,10 +1,9 @@
 #pragma once
-// --dflash-rot-lut PACK: optional rot-lut4-g32-v1 / rot-lut6-g32-v1 images of the block drafter's projection matrices
-// (strix/weight/rot_lut_pack.hpp), behind the drafter's PackedProjector interface
+// The device half of --dflash-rot-lut: optional rot-lut4-g32-v1 / rot-lut6-g32-v1 images of the block drafter's
+// projection matrices (strix/weight/rot_lut_pack.hpp), behind the drafter's PackedProjector interface
 // (strix/spec/dflash/packed_projector.hpp) and launched through the compiled rot-lut unit
 // (strix/hip_rot_lut_launcher.hpp). The pack is a sidecar coded from the drafter's own checkpoint: admission compares
 // the checkpoint digest, and the entries replace the BF16 matrices they name, which the drafter then does not upload.
-// Without the option nothing here is built and the drafter runs its BF16 weights.
 //
 // Schedule by the rows of one call (the input rows M of the projection):
 //   M <= kRotLutIntegerRows   pack_a8 once per distinct input, then the integer evaluation per matrix
@@ -17,8 +16,12 @@
 // Admission: every entry of the pack names fc.weight or a layer linear of the config with that matrix's shape, and a
 // layer is replaced whole (all seven linears) or not at all. Anything else is refused at load.
 //
-// This file lives with the entry point because it binds a compiled launcher; it holds no kernel and nothing of one
-// model (the shapes come from the drafter's config). HIP only.
+// An entry point does not build this directly: strix/spec/dflash/rot_lut_projector.hpp opens it from the resolved
+// --dflash-rot-lut choice (the named pack or one discovered beside the drafter).
+//
+// It binds a compiled launcher (the unit that includes it links strix_hip_rot_lut); it holds no kernel and nothing
+// of one model (the shapes come from the drafter's config). HIP only. Home: shared (strix::dflash_rot_lut), beside
+// the other device halves of the rot-lut launcher (strix/hip_rot_lut_family.hpp, strix/hip_rot_lut_binding.hpp).
 #include "strix/hip_rot_lut_launcher.hpp"
 #include "strix/spec/dflash/dflash_drafter.hpp"
 #include "strix/spec/dflash/linears.hpp"
@@ -32,6 +35,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <memory>
+#include <ostream>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -64,16 +68,26 @@ struct Shape {
 
 class Projector final : public spec::dflash::PackedProjector {
 public:
-    // pack: the sidecar; checkpoint: the drafter's model.safetensors the pack was coded from.
-    Projector(const std::filesystem::path& pack_path, const std::filesystem::path& checkpoint_path,
-              const spec::dflash::Config& config)
-        : layers_(config.layers) {
-        if (const auto refusal = hip_rot_lut::tensor_schedules_refusal(); !refusal.empty())
-            throw std::invalid_argument("--dflash-rot-lut: " + std::string(refusal));
+    // SHA-256 of the drafter checkpoint a pack must have been coded from (a full read of that file).
+    [[nodiscard]] static weight::Digest256 checkpoint_digest(const std::filesystem::path& checkpoint_path) {
         weight::Digest256 checkpoint{};
         weight::PackCheckpoint file;
         require(weight::PackCheckpoint::open(checkpoint_path.string(), file));
         require(file.digest(checkpoint));
+        return checkpoint;
+    }
+
+    // pack: the sidecar; checkpoint: the drafter's model.safetensors the pack was coded from.
+    Projector(const std::filesystem::path& pack_path, const std::filesystem::path& checkpoint_path,
+              const spec::dflash::Config& config)
+        : Projector(pack_path, checkpoint_digest(checkpoint_path), config) {}
+
+    // The same admission against an already computed checkpoint digest (several candidate packs, one read).
+    Projector(const std::filesystem::path& pack_path, const weight::Digest256& checkpoint,
+              const spec::dflash::Config& config)
+        : layers_(config.layers) {
+        if (const auto refusal = hip_rot_lut::tensor_schedules_refusal(); !refusal.empty())
+            throw std::invalid_argument("--dflash-rot-lut: " + std::string(refusal));
         std::shared_ptr<const weight::LowbitPack> pack;
         require(weight::rot_lut::open_pack(pack_path.string(), checkpoint, pack, summary_));
         for (const auto& entry : pack->entries()) {

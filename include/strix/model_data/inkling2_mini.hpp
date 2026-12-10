@@ -57,6 +57,15 @@ inline constexpr std::string_view block_drafter_repo = "incoai/Inkling-2-Mini-DF
 namespace block_lead {
 inline constexpr double cuda = 0x1p+1 /* 2 */;
 } // namespace block_lead
+namespace block_shortlist {
+inline constexpr std::int64_t control_begin = 199998;
+inline constexpr std::int64_t control_end = 200058;
+inline constexpr bool default_on = true;
+inline constexpr std::int64_t dynamic_rows = 4096;
+inline constexpr std::int64_t miss_trigger = 4;
+inline constexpr std::int64_t miss_window = 64;
+inline constexpr std::int64_t static_rows = 98304;
+} // namespace block_shortlist
 namespace block_wins_ties {
 inline constexpr bool exact = true;
 inline constexpr bool fast = true;

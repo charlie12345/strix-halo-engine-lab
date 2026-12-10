@@ -56,13 +56,9 @@ static_assert(requires(const PostMixTarget& target) {
     geometry.vocab = b.vocab;
     const bool by_default = b.shortlist_default && tiered && geometry.valid() && b.pressure.window != 0U &&
                             b.pressure.window_miss_trigger != 0U;
-    return [by_default](const char* key) -> const char* {
-        const char* value = profile::environment(profile::Lookup{}, key);
-        if (by_default && (value == nullptr || *value == '\0') &&
-            std::string_view(key) == profile::drafter::kShortlistHeadEnv)
-            return "1";
-        return value;
-    };
+    // b.tier is FAST or TURBO whenever by_default holds, so the shared rule adds nothing to this binding's own.
+    return profile::drafter::with_shortlist_default(
+        [](const char* key) { return profile::environment(profile::Lookup{}, key); }, b.tier, by_default);
 }
 
 // The drafter's config against the target it is bound to, before any device memory is taken.

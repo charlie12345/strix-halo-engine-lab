@@ -193,7 +193,17 @@ void test_family_maps() {
               !ink::mini_rot_lut_stage("model.llm.layers.5.mlp.experts.w2_weight_scale") &&
               !ink::mini_rot_lut_stage("model.llm.layers.a.attn.wq_du.weight") && !ink::mini_rot_lut_stage("model.llm.norm.weight"),
         "Inkling2: the embedding, the router, scale planes and norms have no stage");
-    check(ink::kMiniRotLutStageForms == 0U, "Inkling2 declares no rot-lut stage form yet");
+    check(ink::kMiniRotLutStageForms == fam::stage_bit(Stage::head) && ink::kMiniRotLutStageForms != 0U,
+        "Inkling2 declares the head stage form and no other");
+    check(ink::mini_rot_lut_stage_forms(true) == ink::kMiniRotLutStageForms && ink::mini_rot_lut_stage_forms(false) == 0U,
+        "Inkling2: the stage forms are the HIP forward's");
+    check(ink::mini_rot_lut_stage(ink::kMiniRotLutHeadTensor) == Stage::head, "Inkling2: the head tensor is a head stage");
+    {
+        const auto policy = ink::mini_shortlist_policy();
+        check(policy.default_on && policy.geometry.valid() && policy.geometry.static_rows == 98304U &&
+                  policy.geometry.vocab == 200058U && policy.pressure.window != 0U,
+            "Inkling2 declares its shortlist head rows");
+    }
 
     // ERNIE (the checkpoint schema classifies every tensor).
     namespace ernie = strix::ernie;
@@ -442,6 +452,7 @@ void test_families(const std::string& dir) {
     // Inkling 2 Mini.
     {
         namespace ink = strix::inkling2;
+        using fam::Stage;
         Checkpoint checkpoint;
         checkpoint.digest = checkpoint_identity("inkling2");
         const auto path = dir + "/inkling2.pack";
@@ -449,14 +460,29 @@ void test_families(const std::string& dir) {
                   {"model.llm.layers.2.attn.wo_ud.weight", "dense", &dense, 6U},
                   {"model.llm.layers.2.mlp.experts.w2_weight#5", "moe", &bank, 6U}}),
             "write the Inkling2 pack");
+        // HIP: the head is consumed by the forward; the dense and expert entries are bound and declined by name.
         std::ostringstream out;
-        const auto bound = fam::bind_pack(ink::mini_rot_lut_request(Name::fast, path), checkpoint.digest, checkpoint.resolver(), out);
+        const auto bound = fam::bind_pack(ink::mini_rot_lut_request(Name::fast, path, true), checkpoint.digest,
+                                          checkpoint.resolver(), out);
         check(bound.enabled() && bound.bound[0] == 1U && bound.bound[1] == 1U && bound.bound[2] == 1U &&
-                  bound.find_expert("model.llm.layers.2.mlp.experts.w2_weight", 5U) != nullptr &&
-                  contains(out.str(), "inkling2-mini has no rot-lut"),
-            "Inkling2 binds head, dense and expert entries and declines its stages by name");
+                  bound.find_expert("model.llm.layers.2.mlp.experts.w2_weight", 5U) != nullptr,
+            "Inkling2 binds head, dense and expert entries");
+        check(bound.consumes(Stage::head) && !bound.consumes(Stage::dense) && !bound.consumes(Stage::moe),
+            "Inkling2 (HIP): the forward consumes the head and no other stage");
+        check(bound.find(std::string(ink::kMiniRotLutHeadTensor)) != nullptr, "Inkling2: the head entry is found by its tensor");
+        check(contains(out.str(), "inkling2-mini has no rot-lut dense") && contains(out.str(), "inkling2-mini has no rot-lut moe") &&
+                  !contains(out.str(), "inkling2-mini has no rot-lut head"),
+            "Inkling2 (HIP) declines the dense and expert stages by name, never the head");
         check(contains(bound.receipt(ink::kMiniMultiplierFamily), "family=inkling2-mini effective=bound"), "Inkling2 receipt");
-        check(!ink::mini_bind_rot_lut_pack("/no/such/checkpoint", Name::fast, out).enabled(), "Inkling2 launch hook: off by default");
+        // Another backend: no stage form, every stage declined.
+        std::ostringstream other;
+        const auto unbound = fam::bind_pack(ink::mini_rot_lut_request(Name::fast, path, false), checkpoint.digest,
+                                            checkpoint.resolver(), other);
+        check(unbound.enabled() && !unbound.consumes(Stage::head) && !unbound.consumes(Stage::dense) &&
+                  !unbound.consumes(Stage::moe) && contains(other.str(), "inkling2-mini has no rot-lut head"),
+            "Inkling2 (other backend) declines every stage by name");
+        check(!ink::mini_bind_rot_lut_pack("/no/such/checkpoint", Name::fast, out, true, {}).enabled(),
+            "Inkling2 launch hook: off by default");
     }
 }
 

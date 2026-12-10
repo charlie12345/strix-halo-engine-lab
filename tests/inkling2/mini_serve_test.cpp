@@ -1104,6 +1104,38 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                 installed.arguments.back() = "off";
                 require(factory->create(installed) && loaded && loaded->dspark_off && loaded->dspark.empty(),
                         "server accepts --dspark off");
+                // --dflash-rot-lut PACK | off: one parser contract for the command line and the server.
+                for (const std::string value : {"drafter.rotlut-pack", "off"}) {
+                    auto packed = selection;
+                    packed.root = root.string();
+                    packed.arguments = {"--backend", backend, "--profile", tier, "--checkpoint", directory.string(),
+                                        "--dflash-rot-lut", value};
+                    std::vector<std::string> packed_cli{"mini", directory.string(), "1", "--generate", "2",
+                                                        "--profile", tier, "--dflash-rot-lut", value};
+                    std::vector<char*> packed_argv;
+                    for (auto& argument : packed_cli) packed_argv.push_back(argument.data());
+                    const auto parsed =
+                        mini::cli::parse(static_cast<int>(packed_argv.size()), packed_argv.data(), family, backend);
+                    require(factory->create(packed) && loaded &&
+                            loaded->dflash_rot_lut.off == (value == "off") &&
+                            loaded->dflash_rot_lut.path == (value == "off" ? std::string() : value) &&
+                            parsed.dflash_rot_lut.off == loaded->dflash_rot_lut.off &&
+                            parsed.dflash_rot_lut.path == loaded->dflash_rot_lut.path,
+                            "CLI and server parse the same --dflash-rot-lut value");
+                }
+                {
+                    auto repeated = selection;
+                    repeated.root = root.string();
+                    repeated.arguments = {"--backend", backend, "--profile", tier, "--checkpoint", directory.string(),
+                                          "--dflash-rot-lut", "a.rotlut-pack", "--dflash-rot-lut", "off"};
+                    bool refused = false;
+                    try {
+                        (void)factory->create(repeated);
+                    } catch (const std::exception&) {
+                        refused = true;
+                    }
+                    require(refused, "server refuses a repeated --dflash-rot-lut");
+                }
             }
         }
         fs::current_path(original_cwd);

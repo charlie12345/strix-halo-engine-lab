@@ -56,6 +56,8 @@
 #include "strix/exec/verify_program.hpp"
 #include "strix/session/kv.hpp"
 #include "strix/session/slot_rows.hpp"
+#include "strix/spec/dflash/packed_projector.hpp"
+#include "strix/spec/dflash/shortlist_head.hpp"
 #include "strix/spec/round_receipt.hpp"
 #include "strix/spec/verify/resident_block_policy.hpp"
 
@@ -138,6 +140,7 @@ class ResidentDecoder {
     using MutableRows = std::span<float>;
 
 public:
+    using ModelBinding = Binding;  // the model the shared binders of this decoder read constants from
     using HeadSelection = typename Model::HeadSelection;
     using LowBitRows = typename Model::LowBitRows;
     using TensorFormats = typename Model::TensorFormats;
@@ -254,6 +257,55 @@ public:
         head_ = {false, HeadReason::kv_slot};
         std::cerr << Model::log_name << " head " << Model::head_field(head_) << '\n';
     }
+#if defined(__HIPCC__)
+    // A vocabulary head evaluated from images this decoder does not own (a bound rot-lut family pack,
+    // serve/resident_rot_lut_head.hpp). `project` enqueues the raw FP32 products of `rows` input rows
+    // [rows][hidden_width] against the head rows [0, outputs): out[row * outputs + id]; the decoder keeps its own
+    // epilogue (the BF16 boundary and softcap of core::enqueue_bf16_head_softcap) and row pitch. Every head
+    // projection of the decoder then runs it (project_tensor_head is the one dispatch of the full-score routes): the
+    // screened plane and the low-bit rescore read the stored head, so both are released and every pick takes the
+    // full scores. Its own numerical identity (`identity`), never the incumbent's; opt-in, bound once at load before
+    // a drafter or a program records the head.
+    struct HeadOverlay {
+        std::function<hipError_t(const float* input, unsigned rows, unsigned outputs, float* out, hipStream_t stream)>
+            project;
+        std::string identity;
+    };
+    void bind_head_overlay(HeadOverlay overlay) {
+        if (!overlay.project || overlay.identity.empty())
+            throw std::invalid_argument("resident decoder: a head overlay needs its launch and its identity");
+        backend_.programs().abandon_capture();
+        backend_.programs().invalidate_width_graphs();
+        screened_graph_ = false;
+        screen_.reset();
+        rescore_.reset();
+        // The lanes picks screen through the plane just released (admit_lanes_pick needs it from here on).
+        verify_lanes_pick_ = false;
+        served_lanes_pick_ = false;
+        head_ = {false, HeadReason::hip_binding};
+        head_overlay_.emplace(std::move(overlay));
+        std::cerr << Model::log_name << " head " << Model::head_field(head_) << " overlay " << head_overlay_->identity
+                  << '\n';
+    }
+    // Empty: the decoder's own head.
+    [[nodiscard]] std::string_view head_overlay_identity() const noexcept {
+        return head_overlay_ ? std::string_view(head_overlay_->identity) : std::string_view{};
+    }
+#endif
+    // Block-drafter bindings the target lends its drafters (spec::ResidentDFlashTarget reads them, so the command
+    // line and every served lane binding get the same ones): optional images of the drafter's projection matrices
+    // (strix/spec/dflash/packed_projector.hpp; kept here, so they outlive every drafter of this target) and the
+    // model's shortlist head policy (strix/spec/dflash/shortlist_head.hpp; an unset geometry leaves
+    // STRIX_DFLASH_SHORTLIST_HEAD refused). Bound once at load, before a drafter is built.
+    struct DraftBindings {
+        std::shared_ptr<spec::dflash::PackedProjector> projector;
+        spec::dflash::shortlist::Geometry shortlist{};
+        spec::dflash::shortlist::PressureConfig pressure{};
+        bool shortlist_default = false;  // the model's [drafter.policy.block_shortlist] default_on
+    };
+    void bind_draft(DraftBindings bindings) noexcept { draft_bindings_ = std::move(bindings); }
+    [[nodiscard]] const DraftBindings& draft_bindings() const noexcept { return draft_bindings_; }
+
     // Greedy picks that ran screened so far (both routes; the CUDA step program counts its screened steps here).
     [[nodiscard]] std::uint64_t screened_picks() const noexcept { return screened_picks_; }
     // Verify rows level 2: multi-row picks that ran through the lanes screened head (cohorts and verify windows), and the
@@ -2704,6 +2756,33 @@ private:
 
     bool project_tensor_head(const float* input, unsigned rows, std::span<float> output,
                              unsigned pitch, bool softcap, bool report = true, bool allow_short_w8a8 = true) {
+#if defined(__HIPCC__)
+        if (head_overlay_) {
+            // The overlay head: `pitch` consecutive head rows per input row (the pad outputs of a pitched row are
+            // stored vocabulary rows nobody reads, as in the incumbent pitched head), then the decoder's epilogue.
+            // A score span that ends at the last row's live outputs takes that row at the live width.
+            const auto elements = ::strix::head::logit_rows_elements(rows, Model::output_vocabulary, pitch);
+            if (rows == 0U || pitch < Model::output_vocabulary || output.size() < elements)
+                throw std::invalid_argument("invalid overlay head output extent");
+            const bool padded = output.size() >= std::size_t{rows} * pitch;
+            const unsigned whole = padded ? rows : rows - 1U;
+            float* const last = output.data() + std::size_t{whole} * pitch;
+            const auto stream = stream_.get();
+            if (whole != 0U) backend_.check(head_overlay_->project(input, whole, pitch, output.data(), stream));
+            if (!padded)
+                backend_.check(head_overlay_->project(input + std::size_t{whole} * Model::hidden_width, 1U,
+                                                      Model::output_vocabulary, last, stream));
+            if (softcap) {
+                if (whole != 0U)
+                    backend_.check(core::enqueue_bf16_head_softcap(whole, pitch, output.data(), Model::logit_softcap, stream));
+                if (!padded)
+                    backend_.check(core::enqueue_bf16_head_softcap(1U, Model::output_vocabulary, last, Model::logit_softcap,
+                                                                   stream));
+            }
+            if (report && softcap) note_resident_head(ResidentHeadPath::tensor, rows, 1U, " activation=a8 overlay=1");
+            return true;
+        }
+#endif
         if (head_policy().choose(rows, allow_short_w8a8) == ResidentHeadChoice::incumbent) return false;
         const bool short_w8a8 = allow_short_w8a8 && head_policy().short_w8a8(rows);
         if (output.size() < ::strix::head::logit_rows_elements(rows, Model::output_vocabulary, pitch))
@@ -3267,10 +3346,12 @@ private:
 #if defined(__HIPCC__)
     // Rescore of the decode-only low-bit head's score rows (set at construction; empty: the scores stay as computed).
     std::optional<core::hip_screened_head::ResidentRescore> rescore_;
+    std::optional<HeadOverlay> head_overlay_;  // bind_head_overlay
     void rescore_head_scores(const float* input, unsigned rows, float* scores, unsigned pitch) {
         if (rescore_) backend_.check(rescore_->enqueue(input, rows, Model::hidden_width, scores, pitch, stream_.get()));
     }
 #endif
+    DraftBindings draft_bindings_{};  // bind_draft
     PlainRowRoute plain_row_;  // set_plain_row_route: the speculator's one-row steps (empty: this decoder's decode)
     unsigned cohort_tap_rows_ = 0U;
     unsigned cohort_draft_slots_ = 0U;

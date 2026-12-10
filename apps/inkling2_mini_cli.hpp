@@ -6,6 +6,7 @@
 #include "inkling2/inkling2_mini_weight_options.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/exec/route_capabilities.hpp"
+#include "strix/spec/dflash/rot_lut_pack_option.hpp"
 #include "strix/spec/verify/resident_block_policy.hpp"
 #include "strix/serve/serial_generation_cli.hpp"
 #include "strix/session/gate_order_null.hpp"
@@ -32,6 +33,8 @@ struct Options {
     bool dspark_off{};  // --dspark off: no drafter, not even the model's sidecar under auto
     const char* dflash{};  // --dflash PATH: drafter directory or checkpoint with an embedded drafter
     bool dflash_off{};     // --dflash off: no block drafter, not even the registry's directory beside the model
+    // --dflash-rot-lut PACK|off: rot-lut images of the block drafter's projections (unset: discovery, FAST / TURBO)
+    dflash_rot_lut::PackRequest dflash_rot_lut;
     const char* gate_manifest{};
     const char* gate_out{};
     const char* gate_arm{};
@@ -71,6 +74,10 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
                 const char* dir = value();
                 options.dflash_off = spec::drafter_option_off(argument, dir);
                 options.dflash = options.dflash_off ? nullptr : dir;
+                return true;
+            }
+            if (argument == dflash_rot_lut::kPackOption && native) {
+                dflash_rot_lut::take_pack_option(options.dflash_rot_lut, value());
                 return true;
             }
             if (argument == "--kv-host-tail") {
@@ -255,7 +262,8 @@ inline StepProgramOptions extract_step_program(std::vector<char*>& args) {
     constexpr std::string_view value_options[]{
         "--generate", "--logits", "--temperature", "--top-k", "--top-p", "--min-p", "--seed", "--prompt", "--messages",
         "--tokenize", "--tokenizer", "--prefill-chunk", "--profile", "--gate-manifest", "--gate-out",
-        "--gate-arm", "--gate-rows", "--gate-mode", "--dspark", "--dflash", "--speculation", "--scl", "--kv", "--kv-host-tail",
+        "--gate-arm", "--gate-rows", "--gate-mode", "--dspark", "--dflash", "--dflash-rot-lut", "--speculation", "--scl",
+        "--kv", "--kv-host-tail",
     };
     StepProgramOptions options;
     auto output = args.begin() + 2;
@@ -371,9 +379,9 @@ inline CudaStepRoute resolve_cuda_step_route(const Options& options, const StepP
     require_mini_expert_consumer(options.tier, true, false);
     if (options.gate_order_null)
         throw std::invalid_argument("--gate-order-null requires resident replay with --step-graph or --no-step-graph");
-    if (options.dspark || options.dflash)
-        throw std::invalid_argument("CUDA step program does not support --dspark / --dflash; choose resident replay "
-                                    "with --step-graph or --no-step-graph");
+    if (options.dspark || options.dflash || options.dflash_rot_lut.named())
+        throw std::invalid_argument("CUDA step program does not support --dspark / --dflash / --dflash-rot-lut; choose "
+                                    "resident replay with --step-graph or --no-step-graph");
     const auto selected = std::span{&kProgramDecoder, 1U};
     const auto can_verify = exec::resolve_decode_route(selected, {.verifier = true, .sampled_verifier = sampled});
     if ((requested_mode == Mode::verify || requested_mode == Mode::lookup) && !can_verify)

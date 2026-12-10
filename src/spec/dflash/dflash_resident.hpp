@@ -1007,7 +1007,9 @@ private:
         // entry point's lookup; an explicit 1 the tier, backend or sibling lever does not admit is refused there.
         split_half_ = resolve_split_half(tier, env);
         ragged_head_ = profile::drafter::ragged_head(tier, env);
-        if (profile::drafter::shortlist_head(tier, kHipDrafter, env)) bind_shortlist_head();
+        if (profile::drafter::shortlist_head(tier, kHipDrafter, shortlist_lookup(tier, env))) bind_shortlist_head();
+        if constexpr (requires(const Target& bound) { { bound.shortlist_chain_feed() } -> std::convertible_to<bool>; })
+            chain_feed_ = target_.shortlist_chain_feed();
 #if defined(__HIPCC__)
         if (tier == profile::Name::fast || tier == profile::Name::turbo) {
             static const bool fused = envcfg::flag("STRIX_HIP_DFLASH_TOPK_FUSED", true, EnvFlagMatch::exact);
@@ -1119,6 +1121,10 @@ public:
         if (!shortlist_) return;
         shortlist_->head.observe_prompt(slot, ids);
         shortlist_->fed.at(slot) = 1U;
+        if (slot == solo_slot_) {  // a new sequence: no frontier to compare yet
+            chain_frontier_.reset();
+            chain_gap_ = false;
+        }
 #endif
     }
     // ids: what the target committed for the slot since its last draft pass, in stream order.
@@ -2150,7 +2156,16 @@ public:
             throw;
         }
     }
-    void accept(std::span<const std::uint32_t> emitted) override { controller_.accept(emitted); }
+    void accept(std::span<const std::uint32_t> emitted) override {
+        // Chain-driven feed of the shortlist head (a target adapter whose owners drive this drafter through the
+        // ChainDrafter interface only, shortlist_chain_feed()): the emitted ids are the solo slot's committed ids,
+        // of this drafter's round or of a round it follows (another arm's), so the frontier advances by each report.
+        if (chain_feed_ && shortlist_head_bound()) {
+            if (!chain_gap_) observe_committed_tokens(solo_slot_, emitted);
+            if (chain_frontier_) *chain_frontier_ += static_cast<std::uint32_t>(emitted.size());
+        }
+        controller_.accept(emitted);
+    }
     [[nodiscard]] bool defer_draft() noexcept override { return controller_.defer_draft(); }
     void price_verify(const Arbiter& arbiter, std::uint64_t context, double draft_ms) override {
         controller_.price_verify(arbiter, context, draft_ms);
@@ -3654,6 +3669,29 @@ private:
 #endif
     }
 
+    // The lever lookup of this binding: the entry point's, with the shortlist default of a target adapter that declares
+    // one (shortlist_default_on(): the model's policy and a head this drafter can score).
+    [[nodiscard]] profile::Lookup shortlist_lookup([[maybe_unused]] profile::Name tier, const profile::Lookup& env) const {
+        if constexpr (requires(const Target& target) { { target.shortlist_default_on() } -> std::convertible_to<bool>; })
+            return profile::drafter::with_shortlist_default(env, tier, kHipDrafter && target_.shortlist_default_on());
+        else
+            return env;
+    }
+
+    // Chain feed only: a solo pass whose anchor is not where the reported ids lead (the last pass's anchor plus every
+    // id reported since) followed commits this drafter was not told about, so the slot is unfed from there and its
+    // passes hold the full head until the next prompt feeds it again.
+    void note_chain_frontier([[maybe_unused]] std::uint32_t position) {
+#if defined(__HIPCC__)
+        if (!chain_feed_ || !shortlist_) return;
+        if (chain_frontier_ && *chain_frontier_ != position) {
+            chain_gap_ = true;
+            shortlist_->fed.at(solo_slot_) = 0U;
+        }
+        chain_frontier_ = position;
+#endif
+    }
+
     void bind_shortlist_head() {
 #if defined(__HIPCC__)
         if constexpr (requires(Target& target, std::span<const shortlist::TailUpdate> updates, const float* rows,
@@ -3801,6 +3839,7 @@ private:
             throw std::invalid_argument("invalid resident DFlash block");
         const bool fuse_tail = fused_top_k_ && device_ops::TopMergeTail::admits(ChainDraftWidthScope::live_lanes(), k);
         // A shortlist pass is eager: the captured graphs hold the full head only.
+        note_chain_frontier(anchor.position);
         const bool shortlist_pass = shortlist_solo_pass(anchor.token);
         if (shortlist_pass || !try_graph(anchor.token, anchor.position, k, fuse_tail)) {
             prepare_context(anchor.position);
@@ -3873,6 +3912,9 @@ private:
 #endif
     const unsigned lane_slots_;
     const unsigned batch_lanes_;
+    bool chain_feed_ = false;                      // accept() feeds the shortlist head (shortlist_chain_feed)
+    std::optional<std::uint32_t> chain_frontier_;  // anchor position the reported ids lead to (set by a solo pass)
+    bool chain_gap_ = false;                       // the reports missed commits: unfed until the next prompt
     const bool managed_round_;
     const bool early_lane_reply_;
     const bool indirect_replay_;

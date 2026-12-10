@@ -33,7 +33,7 @@
 // Model-specific content of this file: which serial step carries each tap row (the expanded-hidden write of
 // mlp_inject; the hidden write of the next layer's attn_hyper_mix for block-input), the two tensor names, and the
 // policy values of the model file (tap row, shortlist head, burst policy). Every kernel is shared.
-#include "dflash_rot_lut_projector.hpp"
+#include "strix/spec/dflash/rot_lut_projector.hpp"
 #include "hip_decode_options.hpp"
 #include "qwen_dflash_taps.hpp"
 #include "strix/dispatch_resources.hpp"
@@ -188,7 +188,8 @@ struct Held {
 [[nodiscard]] inline std::unique_ptr<dflash_rot_lut::Projector> projector(const decode_cli::Options& o) {
     if (o.dflash_rot_lut_pack.empty()) return {};
     const std::filesystem::path directory(o.dflash_directory);
-    return std::make_unique<dflash_rot_lut::Projector>(o.dflash_rot_lut_pack, directory / "model.safetensors",
+    return std::make_unique<dflash_rot_lut::Projector>(std::filesystem::path(o.dflash_rot_lut_pack),
+                                                       directory / "model.safetensors",
                                                        spec::dflash::open_asset(directory).config);
 }
 

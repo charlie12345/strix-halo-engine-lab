@@ -35,6 +35,7 @@ static_assert(strix::gdn_row_span_cohort_max_segments >= strix::kCohortOperatorM
 #include "ops/recur/gated_delta_prologue.hpp"
 #include "ops/recur/gated_delta_projection_tile.hpp"
 #include "ops/recur/gated_delta_chunk_plan.hpp"
+#include "ops/recur/gated_delta_core_grid.hpp"
 #include "ops/recur/gated_delta_rows.hpp"
 #include "ops/recur/gated_delta_step.hpp"
 #include "ops/recur/gated_delta_input16_rows.hpp"
@@ -4483,6 +4484,19 @@ void qpf2k_core_launch(const void* kernel, std::uint32_t blocks, unsigned thread
         ? hipLaunchCooperativeKernel(kernel, dim3(blocks), dim3(threads), args, 0, stream)
         : hipLaunchKernel(kernel, dim3(blocks), dim3(threads), args, 0, stream), what);
 }
+// STRIX_QPF2K_GDN_CORE_PAIRWISE=1 (default OFF) requests pairwise grid admission of the fused core
+// (ops/recur/gated_delta_core_grid.hpp): on a plain launch the grid may exceed the co-resident capacity, because a
+// block only ever waits for the other half of its value head and arrival tickets make the halves consecutive. A model
+// with more value heads than half the capacity (two blocks per head) otherwise runs the unfused row kernels. Same
+// kernels and per-row arithmetic as a whole-grid launch. It stays opt-in until a same-build device receipt shows
+// logits and state bit-identical to the unfused kernels and an ABAB shows a win. Off under the baseline and
+// STRIX_QPF2K_DEFAULTS=0; the cooperative launch (STRIX_QPF2K_GDN_COOP_LAUNCH=1) and the witness core keep
+// whole-grid admission.
+bool qpf2k_gdn_core_pairwise() {
+    static const bool on = strix::envcfg::flag("STRIX_QPF2K_GDN_CORE_PAIRWISE", false) &&
+        qpf2k::long_context_item_enabled("STRIX_QPF2K_GDN_CORE_PAIRWISE", false);
+    return on;
+}
 // Keep the historical admission in both modes so only the launch call changes. Capacity (co-resident blocks)
 // is computed once per process (one device per engine process) and compared with every call's block count.
 template <GdnRecurrentStorage S, unsigned G, unsigned Opt = kQpf2kKrOpt<G>, bool F16 = false>
@@ -4525,10 +4539,14 @@ bool qpf2k_core_fits(std::uint32_t blocks) {
                 reinterpret_cast<const void*>(&qpf2k_gdn::gdn_core_kernel<S, 4U, Cc, Waves, Chunk, Opt, false, Lean, Nan, F16, Compact>),
                 static_cast<int>(Waves * 32U), 0) != hipSuccess) return false;
         if (units < 1 || per_unit < 1) return false;
-        const bool ok = static_cast<std::uint64_t>(units) * static_cast<std::uint64_t>(per_unit) >= blocks;
+        const auto grid = ops::recur::gdn_core::core_grid(static_cast<std::uint64_t>(units) * static_cast<std::uint64_t>(per_unit),
+            blocks, qpf2k_gdn_coop_launch(), qpf2k_gdn_core_pairwise());
+        const bool ok = grid != ops::recur::gdn_core::CoreGrid::declined;
         std::fprintf(stderr, "QPF2K GDN core residency (%u columns per lane group, nan %u%s%s): units %d blocks/unit %d need %u -> %s\n", Cc,
             Nan, Rows != 16U ? "" : (OptBits & 2048U) != 0U ? ", chunk 16 single stage unpadded" : ", chunk 16 single stage",
-            Compact ? ", BF16 workspace" : "", units, per_unit, blocks, ok ? "fused core" : Rows == 16U ? "not this variant" : "unfused kernels");
+            Compact ? ", BF16 workspace" : "", units, per_unit, blocks,
+            grid == ops::recur::gdn_core::CoreGrid::pairwise ? "fused core (pairwise grid: more blocks than fit at once)"
+            : ok ? "fused core" : Rows == 16U ? "not this variant" : "unfused kernels");
         return ok;
     }();
     return fits;

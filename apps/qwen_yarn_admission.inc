@@ -279,6 +279,8 @@ inline constexpr std::array yarn_environment_rules{
     // output/core16 tiled prefix. Load width and launch routing only, no rotary site.
     YarnEnvironmentRule{"STRIX_QPF2K_HC_OUT16_VEC8", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_QPF2K_GDN_OUT_TILED_PREFIX", YarnEnvironmentClass::nonrotary, "0|1"},
+    // Opt-in grid admission of the fused GDN core (how many value heads run at once); recurrence only, no rotary site.
+    YarnEnvironmentRule{"STRIX_QPF2K_GDN_CORE_PAIRWISE", YarnEnvironmentClass::nonrotary, "0|1"},
     // Scratch placement only (setup reservation vs first-use allocation); the copied bytes are the same.
     YarnEnvironmentRule{"STRIX_QPF2K_HC_UPCOPY_SETUP", YarnEnvironmentClass::off_switch, "0|1"},
     // HC_LOW32=1 keeps the FP32 low tail store an out16 projection skips by default (no reader; same bits either way);

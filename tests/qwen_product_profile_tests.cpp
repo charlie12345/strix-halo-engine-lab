@@ -935,6 +935,82 @@ void decode_iu4_opt_in() {
     check(!threw, "TURBO on another model never refuses the start over decode_iu4");
     decode_iu4_turbo_pack();
 }
+// rot-lut pack (--rot-lut-pack / STRIX_ROT_LUT_PACK, strix/rot_lut_manifest_plan.hpp): never a default, the command
+// line wins over the environment, EXACT refuses it, another low-bit weight source beside it is refused, and the pack
+// content identity enters the profile fingerprint.
+void rot_lut_pack_opt_in() {
+    const auto dir = std::filesystem::temp_directory_path() / ("strix-rot-lut-option-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir);
+    const auto file = [&](const char* name, std::string_view bytes) {
+        const auto path = (dir / name).string();
+        std::ofstream(path, std::ios::binary) << bytes;
+        return path;
+    };
+    const auto pack_a = file("a.rotlut-pack", "pack a"), pack_b = file("b.rotlut-pack", "pack b");
+    const auto source = file("source.gguf", "checkpoint");
+    const Env none;
+    const auto fast = pr::resolve(pr::Name::fast, {{}, lookup(none)});
+    const auto with = [&](std::vector<std::string> extra, const pr::Resolution& profile) {
+        std::vector<std::string> args{"decoder", "model.gguf", "1"};
+        args.insert(args.end(), extra.begin(), extra.end());
+        auto options = parse(args);
+        options.generate_tokens = 32U;  // a decode run: the pack's route decodes tokens (as decode_iu4_opt_in)
+        options.product_profile = profile;
+        return options;
+    };
+    const auto off = dc::initialize_prefill_config({with({}, fast), {}});
+    check(off.options.rot_lut_pack.empty() && off.options.rot_lut_source.empty() &&
+              off.options.product_profile.rot_lut_pack_identity.empty() &&
+              off.options.product_profile.fingerprint() == fast.fingerprint(),
+          "no switch, no rot-lut pack and the fingerprint of the tier");
+    const auto cli = dc::initialize_prefill_config({with({"--rot-lut-pack", pack_a}, fast), {}});
+    check(cli.options.rot_lut_pack == pack_a && cli.options.rot_lut_source == "model.gguf" &&
+              cli.options.product_profile.rot_lut_pack_identity.size() == 64U &&
+              cli.options.product_profile.fingerprint() != fast.fingerprint(),
+          "the command line binds the pack to the model file and changes the fingerprint");
+    const auto inline_form = dc::initialize_prefill_config({with({"--rot-lut-pack=" + pack_a, "--rot-lut-source=" + source}, fast), {}});
+    check(inline_form.options.rot_lut_pack == pack_a && inline_form.options.rot_lut_source == source &&
+              inline_form.options.product_profile.fingerprint() == cli.options.product_profile.fingerprint(),
+          "the = form reads the same pack; the source checkpoint is not part of the pack identity");
+    const Env env_b{{"STRIX_ROT_LUT_PACK", pack_b}, {"STRIX_ROT_LUT_SOURCE", source}};
+    const auto env = dc::initialize_prefill_config({with({}, fast), env_b});
+    check(env.options.rot_lut_pack == pack_b && env.options.rot_lut_source == source &&
+              env.options.product_profile.rot_lut_pack_identity != cli.options.product_profile.rot_lut_pack_identity &&
+              env.options.product_profile.fingerprint() != cli.options.product_profile.fingerprint(),
+          "the environment names a pack; two packs never share a fingerprint");
+    const auto both = dc::initialize_prefill_config({with({"--rot-lut-pack", pack_a}, fast), env_b});
+    check(both.options.rot_lut_pack == pack_a, "the command line wins over the environment");
+    const auto turbo = pr::resolve(pr::Name::turbo, {{}, lookup(none)});
+    check(dc::initialize_prefill_config({with({"--rot-lut-pack", pack_a}, turbo), {}}).options.rot_lut_pack == pack_a,
+          "TURBO admits the switch");
+    // `standard` is the EXACT tier (--profile exact); quality is EXACT plus depth.
+    for (const auto exact_tier : {pr::Name::standard, pr::Name::quality})
+        refuses([&] { (void)dc::initialize_prefill_config({with({"--rot-lut-pack", pack_a}, pr::resolve(exact_tier, {{}, lookup(none)})), {}}); },
+                "binds only under --profile fast or turbo");
+    refuses([&] { (void)dc::initialize_prefill_config({with({"--rot-lut-source", source}, fast), {}}); }, "requires a rot-lut pack");
+    refuses([&] { (void)dc::initialize_prefill_config({with({"--rot-lut-pack", (dir / "none.pack").string()}, fast), {}}); },
+            "rot-lut pack is missing");
+    refuses([&] { (void)dc::initialize_prefill_config(
+                      {with({"--rot-lut-pack", pack_a, "--rot-lut-source", (dir / "none.gguf").string()}, fast), {}}); },
+            "source checkpoint is missing");
+    {
+        auto batch = with({"--rot-lut-pack", pack_a}, fast);
+        batch.serve_route = "private";
+        batch.http_serve = true;
+        batch.http_batch = 4U;
+        refuses([&] { (void)dc::initialize_prefill_config({batch, {}}); }, "rot-lut pack requires");
+        auto baseline = with({"--rot-lut-pack", pack_a}, fast);
+        baseline.baseline = true;
+        refuses([&] { (void)dc::initialize_prefill_config({baseline, {}}); }, "rot-lut pack requires");
+    }
+    {
+        const Env tap{{"STRIX_IU4_TAP_DIR", dir.string()}};
+        refuses([&] { (void)dc::initialize_prefill_config({with({"--rot-lut-pack", pack_a}, fast), tap}); },
+                "another low-bit weight source is on (a calibration tap)");
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
 int main(int argc, char** argv) try {
 #ifndef _WIN32
     if (argc == 2 && std::string_view(argv[1]) == "--restart-child") return restart_child();
@@ -943,7 +1019,7 @@ int main(int argc, char** argv) try {
     (void)argc; (void)argv;
 #endif
     product(); resolver(); provisional_resolution(); cli_and_receipts(); q6p_promotion(); native_switch_and_yarn(); declined_provenance(); identity();
-    residual_precision_routes(); decode_iu4_opt_in();
+    residual_precision_routes(); decode_iu4_opt_in(); rot_lut_pack_opt_in();
     std::cout << checks << " profile checks passed\n";
     return 0;
 } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

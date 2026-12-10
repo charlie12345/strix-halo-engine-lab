@@ -9,7 +9,7 @@
 //
 // CHECKPOINT: a safetensors or GGUF file, a checkpoint directory or its index (strix/weight/pack_source.hpp); a
 // matrix is any source that reader decodes (BF16, Q8_0, an expert of a bank as BANK#EXPERT, ...).
-// PLAN: one matrix per line, '#' starts a comment:
+// PLAN: one matrix per line; '#' in column 0 or after white space starts a comment (BANK#EXPERT keeps its '#'):
 //       TENSOR BITS ROLE [INPUT|-] [iso-var=ALPHA] [cone=POOLED[:TAU]]
 //   BITS 4 or 6; ROLE a single-token label of the site (dense, head, expert-gate, ...); INPUT the name of the
 //   matrix's input in one of the --moments files (strix-calib-moments/v4, full layout), "-" or absent for the plain
@@ -36,7 +36,6 @@
 #include "strix/weight/rot_lut_pack_build.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -135,12 +134,12 @@ std::vector<PlanLine> read_plan(const std::string& path) {
     std::set<std::string> names;
     std::string text;
     for (std::size_t number_of_line = 1; std::getline(in, text); ++number_of_line) {
-        for (std::size_t pos = 0; (pos = text.find('#', pos)) != std::string::npos; ++pos) {
-            if (pos == 0 || std::isspace(static_cast<unsigned char>(text[pos - 1]))) {
-                text.resize(pos);
+        // A comment starts at a '#' in column 0 or after white space; BANK#EXPERT keeps its '#'.
+        for (auto hash = text.find('#'); hash != std::string::npos; hash = text.find('#', hash + 1U))
+            if (hash == 0U || text[hash - 1U] == ' ' || text[hash - 1U] == '	') {
+                text.resize(hash);
                 break;
             }
-        }
         std::istringstream fields(text);
         std::vector<std::string> f;
         for (std::string field; fields >> field;) f.push_back(field);

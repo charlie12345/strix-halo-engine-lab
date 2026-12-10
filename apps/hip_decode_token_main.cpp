@@ -56,6 +56,8 @@
 #include "strix/hip_qwen_router_bf16.hpp"
 #include "strix/hip_qwen_onfly_i4.hpp"
 #include "strix/hip_lowbit_iu4_copies.hpp"
+#include "strix/hip_rot_lut_manifest_binding.hpp"
+#include "strix/qwen_rot_lut.hpp"
 #include "strix/hip_onfly_q6p.hpp"
 #include <map>
 #include "strix/qwen_router_bf16.hpp"
@@ -1978,7 +1980,9 @@ static int run_decode_entry(
     deployment.execution_identity = admitted_content + "|" + std::string(strix::profile::name(options.product_profile.profile)) +
         "|" + std::to_string(strix::numerical_profile_pair_identity(strix::decode_cli::numerical_profile_pair(options))) +
         "|" + std::to_string(effective.prefill_option_mask) + "|" + options.product_profile.decode_q4_pack_identity +
-        "|kv" + std::to_string(static_cast<unsigned>(options.attention_kv_storage));
+        "|kv" + std::to_string(static_cast<unsigned>(options.attention_kv_storage)) +
+        (options.product_profile.rot_lut_pack_identity.empty() ? std::string() :
+            "|rot-lut" + options.product_profile.rot_lut_pack_identity);
     std::optional<strix::pair::ModeDecision> pair_decision;
     if (options.pair_mode) {
         // One admitted plan for inspection and execution: with --deploy the plan resolves first (inspection devices
@@ -3130,6 +3134,43 @@ static int run_decode_entry(
         auto views = shared_model_inventory.pinned_views;
         views.insert(views.end(), inventory.pinned_views.begin(), inventory.pinned_views.end());
         shared_model_inventory = strix::build_uma_owner_inventory(views);
+    }
+    // rot-lut pack (--rot-lut-pack, strix/hip_rot_lut_manifest_binding.hpp): planned against the manifest (family
+    // sites: strix/qwen_rot_lut.hpp), admitted against shared storage like the copies above, then uploaded and
+    // registered before any kernel plan. The stored tensors stay resident: prompt rows and unserved sites read them.
+    std::shared_ptr<const strix::hip_rot_lut::ManifestResidency> rot_lut_owner;
+    if (!options.rot_lut_pack.empty()) {
+        if (strix::model_content_identity_hex(strix::pack_content_identity(options.rot_lut_pack)) !=
+                options.product_profile.rot_lut_pack_identity)
+            throw std::invalid_argument("rot-lut pack changed after profile resolution");
+        strix::weight::Digest256 checkpoint{};
+        checkpoint.bytes = strix::sha256_file_content(options.rot_lut_source, strix::FileHashPolicy::cached).bytes;
+        const auto plan = strix::rot_lut_manifest::plan(manifest, &strix::qwen_rot_lut_site, options.rot_lut_pack, checkpoint,
+            strix::rot_lut_manifest::tier_of(strix::profile::name(options.product_profile.profile)));
+        (void)strix::plan_uma_reservation_growth(shared_model_inventory, plan.binding.device_bytes, 0U,
+            {options.model_retained_budget, options.model_setup_peak_budget});
+        {
+            strix::decode_cli::PrefillCapabilities caps;
+            const auto free = strix::decode_cli::observe_prefill_memory(caps);
+            if ((free.available && plan.binding.device_bytes > *free.available) ||
+                (free.gtt_limit && free.gtt_used && (*free.gtt_used > *free.gtt_limit ||
+                    plan.binding.device_bytes > *free.gtt_limit - *free.gtt_used)))
+                throw std::runtime_error("rot-lut pack matrices exceed available UMA/GTT");
+        }
+        rot_lut_owner = strix::hip_rot_lut::load_manifest_pack(plan, model_residency.binding());
+        const auto inventory = rot_lut_owner->owner_inventory(rot_lut_owner);
+        auto views = shared_model_inventory.pinned_views;
+        views.insert(views.end(), inventory.pinned_views.begin(), inventory.pinned_views.end());
+        shared_model_inventory = strix::build_uma_owner_inventory(views);
+        optimization_profile_receipt += rot_lut_owner->receipt_json();
+        // The prefix cache key folds the loaded pack as a third owner role (after the overlay and the decode Q4 pack).
+        strix::ModelContentIdentity loaded;
+        loaded.bytes = plan.pack->identity().bytes;
+        if (loaded_owner_content.empty()) loaded_owner_content.resize(2U);
+        loaded_owner_content.push_back(loaded);
+        std::cerr << "rot-lut pack " << rot_lut_owner->tag << " (" << strix::weight::rot_lut::tier_name(plan.tier) << "): "
+                  << rot_lut_owner->matrices << " matrices, " << rot_lut_owner->device_bytes << " device bytes in "
+                  << rot_lut_owner->seconds << " s; " << plan.receipt << "\n";
     }
     if (options.qwen_head_q4) {
         const auto& h = *onfly_i4_owner;
@@ -4755,6 +4796,7 @@ static int run_decode_entry(
                         if (!loaded_owner_content.empty()) {
                             if (loaded_owner_content[1].valid()) assets[3] = loaded_owner_content[1];
                             assets.push_back(loaded_owner_content[0].valid() ? loaded_owner_content[0] : absent);
+                            if (loaded_owner_content.size() > 2U) assets.push_back(loaded_owner_content[2]);  // rot-lut pack
                         }
                         prefix_cache_identity = strix::prefix_cache_contract_identity(prefix_cache_identity,
                             2U*static_cast<std::uint64_t>(options.cache_activation->runner)+options.http_serve,

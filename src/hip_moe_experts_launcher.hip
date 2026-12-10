@@ -33,7 +33,9 @@
 #include "strix/iq4_nl.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "core/lowprec_hip/iu4r_row_dot.hpp"
+#include "core/lowprec_hip/rot_lut_bound_kernels.hpp"
 #include "strix/q6p_registry.hpp"
+#include "strix/hip_rot_lut_binding.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include "strix/numeric/bf16_bits.hpp"
@@ -1337,6 +1339,65 @@ void launch_h256_routed_rows(const HipMoeExpertsLauncherConfig& c, const H256Rou
 }
 #endif
 
+// Routed banks of a bound rot-lut pack (strix/hip_rot_lut_binding.hpp). The plan binds the three banks of a layer
+// together, so a registered gate implies up and down. The evaluation writes the family's [gate | up] slots, which exist
+// only with the wave-rows workspace. It binds the exact routed profile (moe_exact_window_rows_profile): the plain step
+// here, and decode windows and cohorts as the grouped trait of the exact union (exact_rot_lut_rows_enqueue). An A8
+// configuration is another numerical profile with its own operand and union forms and keeps its incumbent launch for
+// the plain step and the windows alike. Every such layer is one strix-decline/v1 row.
+struct RotLutRoutedBanks {
+    std::shared_ptr<const hip_rot_lut::BoundMatrix> gate, up, down;
+    explicit operator bool() const { return static_cast<bool>(gate); }
+};
+bool rot_lut_routed_bound(const HipMoeExpertsLauncherConfig& c, const RoutedTensors& t) {
+    if (hip_rot_lut::bound_count() == 0U || t.fused_gate_up) return false;
+    return hip_rot_lut::find_bound(reinterpret_cast<const void*>(t.gate.runtime->address), c.intermediate_size, c.hidden_size,
+        c.expert_count) != nullptr;
+}
+RotLutRoutedBanks rot_lut_routed_banks(const HipMoeExpertsLauncherConfig& c, const RoutedTensors& t,
+    const ExecutionBufferAddress& temporary) {
+    if (!rot_lut_routed_bound(c, t)) return {};
+    const auto find = [&](const RuntimeTensorBinding* b, unsigned rows, unsigned columns) {
+        return hip_rot_lut::find_bound(reinterpret_cast<const void*>(b->address), rows, columns, c.expert_count);
+    };
+    RotLutRoutedBanks banks{find(t.gate.runtime, c.intermediate_size, c.hidden_size),
+        find(t.up.runtime, c.intermediate_size, c.hidden_size), find(t.down.runtime, c.hidden_size, c.intermediate_size)};
+    const auto slot_bytes = wave_rows_slots_offset(c.intermediate_size, c.hidden_size) +
+        2ULL * c.top_k * c.intermediate_size * sizeof(float);
+    const char* why = !banks.gate || !banks.up || !banks.down ? "the gate, up and down banks are not all bound" :
+        c.q4k_a8g32_gate_up || c.q5k_a8g32_gate_up || c.a8_down_q51 || c.a8_down_q80 || c.grouped_exact_q51_down ||
+            c.q51_slot_parallel_down ? "the A8 expert configuration owns the plain step and its windows" :
+        !c.wave_rows ? "no wave-rows slot workspace in this configuration" :
+        c.top_k == 0U || c.top_k > hip_rot_lut::kMaxRoutedSlots ? "more routed slots than one pack launch takes" :
+        temporary.bytes < slot_bytes ? "the temporary of the step holds no [gate | up] slots" : nullptr;
+    if (why) {
+        hip_rot_lut::record_site_decline("routed_experts", why);
+        return {};
+    }
+    return banks;
+}
+
+template <typename Storage>
+void launch_rot_lut_routed_rows(const HipMoeExpertsLauncherConfig& c, const RotLutRoutedBanks& banks, const Storage* input,
+    const std::uint32_t* routes, const float* route_weights, float* slots, float* output, const std::uint32_t* status) {
+    const auto I = c.intermediate_size, K = c.top_k;
+    const auto stream = hip_execution_stream();
+    const std::size_t stride = 2ULL * I;
+    check_hip(hip_rot_lut::routed_gate_up(*banks.gate, *banks.up, input, sizeof(Storage) == 2U, routes, K, slots, stride, stream),
+        "HIP rot-lut routed expert gate/up");
+    // The family's own activation on the [gate | up] slots.
+#if STRIX_MOE_EXPERTS_IN(0)
+    STRIX_HIP_LAUNCH_GGL(Wave32, batched_routed_activation_kernel, dim3((I + kThreads - 1U) / kThreads, K), dim3(kThreads), 0,
+        stream, slots, I, status);
+#else  // part 6 (the grouped rows probe): the kernel is part 0's
+    moe_experts_tu::launch_batched_routed_activation(dim3((I + kThreads - 1U) / kThreads, K), stream, slots, I, status);
+#endif
+    check_hip(hipGetLastError(), "HIP rot-lut routed expert activation");
+    check_hip(hip_rot_lut::routed_down(*banks.down, slots, stride, routes, route_weights, K, output, stream),
+        "HIP rot-lut routed expert down");
+    hip_rot_lut::routed_launches.fetch_add(1U, std::memory_order_relaxed);
+}
+
 #if STRIX_MOE_EXPERTS_OUT(0)
 template <typename Storage>
 void launch_typed(const HipMoeExpertsLauncherConfig& config, const ExecutionBufferAddress& hidden,
@@ -1388,10 +1449,15 @@ void launch_typed(
 
     // moe-wave-rows: the per-slot sequence as three launches over all slots (gate+up, activation, ordered down);
     // the slot workspace follows the incumbent's [2I gate/up | H accumulation | status] block (wave_rows_slots_offset).
-    const bool wave_rows = h256 || (config.wave_rows && !tensors.fused_gate_up &&
+    const auto rot_lut = h256 ? RotLutRoutedBanks{} : rot_lut_routed_banks(config, tensors, temporary);
+    const bool wave_rows = h256 || rot_lut || (config.wave_rows && !tensors.fused_gate_up &&
         moe_core::moe_wave_rows_triplet(tensors.gate.manifest->ggml_type, tensors.up.manifest->ggml_type,
             tensors.down.manifest->ggml_type));
-    if (h256) {
+    if (rot_lut) {
+        auto* slots = reinterpret_cast<float*>(temporary.address +
+            wave_rows_slots_offset(config.intermediate_size, config.hidden_size));
+        launch_rot_lut_routed_rows(config, rot_lut, input, routes, weights, slots, accumulation, status);
+    } else if (h256) {
         auto* slots = reinterpret_cast<float*>(temporary.address +
             wave_rows_slots_offset(config.intermediate_size, config.hidden_size));
         launch_h256_routed_rows(config, h256, input, workspace, routes, weights, slots, accumulation, status);
@@ -2618,6 +2684,8 @@ void launch_moe_experts(const ExecutionDispatchContext& context, void* user_data
     const auto h256 = h256_routed_banks(config, prepared.tensors);
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
     if (prepared.quantized && !h256) {
+        // A bound rot-lut layer under an A8 configuration keeps the A8 launch (rot_lut_routed_banks records why).
+        (void)rot_lut_routed_banks(config, prepared.tensors, prepared.temporary);
         if (config.activation == HipActivationStorage::bf16)
             launch_q4k_a8_typed<std::uint16_t>(config, prepared.route_indices,
                 prepared.route_weights, prepared.output, prepared.temporary, prepared.tensors, *prepared.quantized);
@@ -4694,6 +4762,7 @@ ExactKnownRows<Addr> prepare_exact_known_rows(std::span<const ExecutionDispatchC
     return out;
 }
 #include "moe_core/hip_moe_exact_rows.inc"
+#include "moe_core/hip_moe_rot_lut_rows.inc"
 // The window union plan (Summary, status, counts / touched list, offsets, pair lists of q51_known_rows::ExactUnionLayout):
 // one exact_rows_plan_kernel block, or the clear + count + scan + fill + summary dispatches (STRIX_MOE_EXACT_PLAN_FUSED=0,
 // and every step past the block's pair budget or a narrow step over 8 rows). Same plan words either way.
@@ -4782,11 +4851,100 @@ void a8_serial_rows_enqueue(std::span<const ExecutionDispatchContext> rows, cons
     for (const auto& row : rows) launch_moe_experts(row, const_cast<HipMoeExpertsLauncherConfig*>(&config));
     enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);
 }
+// A window or cohort step of a layer whose banks are a bound rot-lut pack (rot_lut_routed_banks), as the grouped
+// rot-lut trait of the exact union (moe_core/hip_moe_rot_lut_rows.inc): the union plan of the wave chain (same plan
+// words and status), one A8 stage of the step's rows, gate and up grouped by touched expert, the family's activation,
+// one A8 stage of the pairs' activation rows, the grouped down with each row's slot-ordered sum, and the commit. The
+// launch count does not depend on the row or expert count; every touched expert's rows are read once per matrix (no
+// launch per expert, no walk per pair). Each row's values are the bits of its plain step
+// (launch_rot_lut_routed_rows): the same stage, tile step and fold order, the same activation and accumulation chain.
+template <template <class> class Addr>
+void rot_lut_rows_enqueue(const RotLutRoutedBanks& banks, std::uint32_t H, std::uint32_t I, std::uint32_t E, std::uint32_t K,
+    std::uint32_t active, const Addr<const std::uint16_t>& hidden, const Addr<const float>& weights, const Addr<float>& slots,
+    const Addr<float>& accumulation, const std::uint32_t* touched_list, const q51_known_rows::Summary* summary,
+    const std::uint32_t* offsets, const std::uint32_t* pairs, const std::uint32_t* status, hipStream_t stream) {
+    const std::size_t pair_count = static_cast<std::size_t>(active) * K;
+    const auto ws = hip_rot_lut::workspace(stream,
+        std::max(hip_rot_lut::a8_code_words(active, H), hip_rot_lut::a8_code_words(pair_count, I)),
+        std::max(hip_rot_lut::a8_scales(active, H), hip_rot_lut::a8_scales(pair_count, I)), 0U);
+    auto* codes = reinterpret_cast<core::iu4r_a8::ActivationWords*>(ws.codes);
+    const RotLutRowsInput staged{codes, ws.scales};
+    const auto bank = [](const hip_rot_lut::BoundMatrix& m) { return RotLutRowsBank{m.view.tiles, m.view.row_scale, m.tables}; };
+    STRIX_HIP_LAUNCH_GGL(Wave32, rot_lut_rows_stage_hidden_kernel<Addr>, dim3(H / weight::rot_lut::kTile, active), dim3(32U), 0,
+        stream, hidden, H, codes, ws.scales);
+    check_hip(hipGetLastError(), "rot-lut routed rows input stage");
+    const dim3 project_grid((I + 7U) / 8U, std::min(E, active * K));
+    const auto project = [&](const hip_rot_lut::BoundMatrix& m, std::uint32_t role_offset) {
+        if (m.view.bits == 4U)
+            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(rot_lut_rows_project_kernel<4U, Addr>), project_grid, dim3(kThreads), 0,
+                stream, bank(m), staged, H, I, K, role_offset, touched_list, summary, offsets, pairs, slots, status);
+        else
+            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(rot_lut_rows_project_kernel<6U, Addr>), project_grid, dim3(kThreads), 0,
+                stream, bank(m), staged, H, I, K, role_offset, touched_list, summary, offsets, pairs, slots, status);
+    };
+    project(*banks.gate, 0U);
+    project(*banks.up, I);
+    check_hip(hipGetLastError(), "rot-lut routed rows gate/up");
+    STRIX_HIP_LAUNCH_GGL(Wave32, exact_grouped_activation_kernel<Addr>, dim3((I + kThreads - 1U) / kThreads, active * K),
+        dim3(kThreads), 0, stream, slots, K, I, status);
+    check_hip(hipGetLastError(), "rot-lut routed rows activation");
+    STRIX_HIP_LAUNCH_GGL(Wave32, rot_lut_rows_stage_slots_kernel<Addr>, dim3(I / weight::rot_lut::kTile, active * K), dim3(32U), 0,
+        stream, exact_read_view(slots), K, I, codes, ws.scales, status);
+    check_hip(hipGetLastError(), "rot-lut routed rows activation stage");
+    const auto band = exact_down_band_rows(active, K);
+    const dim3 down_grid((H + 7U) / 8U, (active + band - 1U) / band);
+    const auto sum_bytes = 8U * band * K * static_cast<unsigned>(sizeof(float));
+    if (banks.down->view.bits == 4U)
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(rot_lut_rows_down_kernel<4U, Addr>), down_grid, dim3(kThreads), sum_bytes,
+            stream, bank(*banks.down), staged, weights, K, I, H, touched_list, summary, offsets, pairs, active, band,
+            accumulation, status);
+    else
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(rot_lut_rows_down_kernel<6U, Addr>), down_grid, dim3(kThreads), sum_bytes,
+            stream, bank(*banks.down), staged, weights, K, I, H, touched_list, summary, offsets, pairs, active, band,
+            accumulation, status);
+    check_hip(hipGetLastError(), "rot-lut routed rows down");
+}
+template <template <class> class Addr>
+bool exact_rot_lut_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const ExactKnownRows<Addr>& x, std::uint32_t count,
+    std::uint32_t active) {
+    if (hip_rot_lut::bound_count() == 0U || x.rows.empty() || !rot_lut_routed_bound(config, x.rows.front().tensors)) return false;
+    // One layer: every row has the tensors of row 0 (prepare_exact_known_rows); each row owns its slot workspace.
+    const auto banks = rot_lut_routed_banks(config, x.rows.front().tensors, x.rows.front().temporary);
+    if (!banks) return false;
+    const std::uint32_t H = config.hidden_size, I = config.intermediate_size, K = config.top_k, E = config.expert_count;
+    const auto slot_bytes = wave_rows_slots_offset(I, H) + 2ULL * K * I * sizeof(float);
+    for (std::uint32_t r = 1; r < active; ++r)
+        if (x.rows[r].temporary.bytes < slot_bytes) {
+            hip_rot_lut::record_site_decline("routed_experts", "a row of the step holds no [gate | up] slots");
+            return false;
+        }
+    const auto stream = hip_execution_stream();
+    check_hip(hipPeekAtLastError(), "known-window rot-lut routed rows stale error");
+    const auto at = [&](std::uint64_t offset) { return reinterpret_cast<std::uint32_t*>(x.arena + offset); };
+    auto* status = at(x.layout.status);
+    constexpr bool wide = std::is_same_v<Addr<float>, ExactCohortAddr<float>>;
+    exact_rows_plan<wide>(active, x.routes, x.weights, K, E, count, active, x.arena, x.layout, stream,
+        "known-window rot-lut routed rows clear", "known-window rot-lut routed rows summary");
+    rot_lut_rows_enqueue<Addr>(banks, H, I, E, K, active, x.hidden, x.weights, x.slots, x.accumulation, at(x.layout.counts),
+        reinterpret_cast<const q51_known_rows::Summary*>(x.arena), at(x.layout.offsets), at(x.layout.pairs), status, stream);
+    STRIX_HIP_LAUNCH_GGL(Wave32, exact_rows_commit_kernel<Addr>, dim3((H + kThreads - 1U) / kThreads, count), dim3(kThreads), 0,
+        stream, exact_read_view(x.accumulation), x.output, H, active, status);
+    check_hip(hipGetLastError(), "known-window rot-lut routed rows commit");
+    enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);
+    hip_rot_lut::routed_launches.fetch_add(1U, std::memory_order_relaxed);
+    return true;
+}
 template <template <class> class Addr>
 void exact_known_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const ExactKnownRows<Addr>& x, std::uint32_t count,
-    std::uint32_t active) {
+    std::uint32_t active, bool prefill = false) {
     if (!active) active = count;
     if (active > count) throw std::invalid_argument("known-window routed rows active count exceeds the window");
+    // Decode windows and cohorts read a bound rot-lut layer through the grouped trait of this union (the plain step's
+    // bits). A full-T prompt step keeps the stored experts (prompt rows read the stored weights): recorded once.
+    if (prefill) {
+        if (hip_rot_lut::bound_count() != 0U && !x.rows.empty() && rot_lut_routed_bound(config, x.rows.front().tensors))
+            hip_rot_lut::record_site_decline("routed_experts", "phase=prefill full-T step runs the stored experts");
+    } else if (exact_rot_lut_rows_enqueue(config, x, count, active)) return;
     if constexpr (std::is_same_v<Addr<float>, ExactAddr<float>>) {
         if (!x.wave) { exact_serial_rows_enqueue(config, x, count, active); return; }
     }
@@ -5001,7 +5159,7 @@ void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispat
     // envelope union step.
     const auto declined = [&] {
         if (x.a8_rows) a8_serial_rows_enqueue(rows, config, x, count);
-        else exact_known_rows_enqueue(config, x, count, 0U);
+        else exact_known_rows_enqueue(config, x, count, 0U, true);
     };
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
     // A8 envelope union step scope (q51_known_rows::a8_envelope_step_in_scope): the plan's recorded scope
@@ -5858,6 +6016,168 @@ Result run(const Case& c, std::uint64_t seed) {
     return c.bf16_input ? run_typed<std::uint16_t>(c, rng) : run_typed<float>(c, rng);
 }
 }  // namespace moe_wave_rows_probe
+
+// Grouped rot-lut rows probe (strix/hip_moe_experts_launcher.hpp): random banks, rows and routes on the current
+// device; the plain step of every row (launch_rot_lut_routed_rows) against one grouped step of all rows
+// (rot_lut_rows_enqueue on the union plan), byte for byte.
+namespace moe_rot_lut_rows_probe {
+namespace {
+struct Rng {
+    std::uint64_t s;
+    std::uint32_t next() noexcept { s = s * 6364136223846793005ULL + 1442695040888963407ULL; return static_cast<std::uint32_t>(s >> 33U); }
+    float unit() noexcept { return static_cast<float>(next() & 0xFFFFFFU) / 8388608.0F - 1.0F; }
+};
+struct Owned {
+    std::vector<void*> blocks;
+    Owned() = default;
+    Owned(const Owned&) = delete;
+    Owned& operator=(const Owned&) = delete;
+    ~Owned() { for (void* b : blocks) static_cast<void>(hipFree(b)); }
+    void* bytes(std::size_t n, int fill) {
+        void* d = nullptr;
+        check_hip(hipMalloc(&d, n == 0U ? 1U : n), "rot-lut rows probe allocation");
+        blocks.push_back(d);
+        check_hip(hipMemset(d, fill, n), "rot-lut rows probe fill");
+        return d;
+    }
+    void* upload(const void* host, std::size_t n) {
+        void* d = bytes(n, 0);
+        check_hip(hipMemcpy(d, host, n, hipMemcpyHostToDevice), "rot-lut rows probe upload");
+        return d;
+    }
+};
+std::uint64_t differing(const void* a, const void* b, std::size_t n) {
+    std::vector<unsigned char> x(n), y(n);
+    check_hip(hipMemcpy(x.data(), a, n, hipMemcpyDeviceToHost), "rot-lut rows probe download");
+    check_hip(hipMemcpy(y.data(), b, n, hipMemcpyDeviceToHost), "rot-lut rows probe download");
+    std::uint64_t d = 0;
+    for (std::size_t i = 0; i < n; ++i) d += x[i] != y[i];
+    return d;
+}
+}  // namespace
+Result run(const Case& c, std::uint64_t seed) {
+    namespace fmt = weight::rot_lut;
+    const std::uint32_t H = c.hidden, I = c.intermediate, E = c.experts, K = c.top_k, R = c.rows;
+    const auto bits_ok = [](std::uint32_t b) { return b == 4U || b == 6U; };
+    if (!bits_ok(c.gate_up_bits) || !bits_ok(c.down_bits) || !fmt::admits(H) || !fmt::admits(I) || E == 0U || K == 0U ||
+        K > E || K > hip_rot_lut::kMaxRoutedSlots || R == 0U || R > kCohortOperatorMaxRows)
+        throw std::invalid_argument("rot-lut rows probe case outside the trait's contract");
+    Rng rng{seed};
+    Owned owned;
+    // A bank of random storage: any code, tier and table word is a defined operand, and both arms decode the same bytes.
+    const auto bank = [&](std::uint32_t bits, std::uint32_t outputs, std::uint32_t columns) {
+        const std::size_t row_bytes = static_cast<std::size_t>(bits == 4U ? fmt::Lut4Storage::row_bytes(columns) :
+            fmt::Lut6Storage::row_bytes(columns));
+        std::vector<std::uint8_t> tiles(static_cast<std::size_t>(E) * outputs * row_bytes);
+        for (auto& b : tiles) b = static_cast<std::uint8_t>(rng.next());
+        std::vector<float> scale(static_cast<std::size_t>(E) * outputs);
+        for (auto& v : scale) v = 0.0005F * (rng.unit() + 1.5F);
+        std::vector<std::uint32_t> tables(static_cast<std::size_t>(E) * hip_rot_lut::kTableWords);
+        for (auto& w : tables) w = rng.next() ^ (rng.next() << 16U);
+        auto m = std::make_shared<hip_rot_lut::BoundMatrix>();
+        m->view.bits = bits;
+        m->view.rows = E * outputs;
+        m->view.columns = columns;
+        m->view.tiles = static_cast<const std::uint8_t*>(owned.upload(tiles.data(), tiles.size()));
+        m->view.row_scale = static_cast<const float*>(owned.upload(scale.data(), scale.size() * sizeof(float)));
+        for (unsigned i = 0; i < hip_rot_lut::kTableWords; ++i) m->view.table[i] = tables[i];
+        m->experts = E;
+        m->expert_rows = outputs;
+        m->tables = static_cast<const std::uint32_t*>(owned.upload(tables.data(), tables.size() * sizeof(std::uint32_t)));
+        return std::shared_ptr<const hip_rot_lut::BoundMatrix>(std::move(m));
+    };
+    RotLutRoutedBanks banks;
+    banks.gate = bank(c.gate_up_bits, I, H);
+    banks.up = bank(c.gate_up_bits, I, H);
+    banks.down = bank(c.down_bits, H, I);
+    std::vector<std::uint16_t> hidden(static_cast<std::size_t>(R) * H);
+    for (auto& v : hidden) {
+        const float f = rng.unit();
+        std::uint32_t pattern;
+        std::memcpy(&pattern, &f, sizeof(pattern));
+        v = static_cast<std::uint16_t>(pattern >> 16U);
+    }
+    std::vector<std::uint32_t> routes;
+    for (std::uint32_t r = 0; r < R; ++r) {
+        const auto first = routes.size();
+        while (routes.size() < first + K) {
+            const auto e = rng.next() % E;
+            if (std::find(routes.begin() + static_cast<std::ptrdiff_t>(first), routes.end(), e) == routes.end()) routes.push_back(e);
+        }
+    }
+    std::vector<float> route_weights(static_cast<std::size_t>(R) * K);
+    for (auto& w : route_weights) w = 0.5F * (rng.unit() + 1.0F);
+    const std::size_t slot_floats = 2ULL * K * I, slot_bytes = static_cast<std::size_t>(R) * slot_floats * sizeof(float);
+    const std::size_t out_bytes = static_cast<std::size_t>(R) * H * sizeof(float);
+    const auto* d_hidden = static_cast<const std::uint16_t*>(owned.upload(hidden.data(), hidden.size() * sizeof(std::uint16_t)));
+    const auto* d_routes = static_cast<const std::uint32_t*>(owned.upload(routes.data(), routes.size() * sizeof(std::uint32_t)));
+    const auto* d_weights = static_cast<const float*>(owned.upload(route_weights.data(), route_weights.size() * sizeof(float)));
+    auto* ref_slots = static_cast<float*>(owned.bytes(slot_bytes, 0x7F));
+    auto* grouped_slots = static_cast<float*>(owned.bytes(slot_bytes, 0xFF));
+    auto* ref_out = static_cast<float*>(owned.bytes(out_bytes, 0));  // the plain step adds to its cleared accumulation
+    auto* grouped_out = static_cast<float*>(owned.bytes(out_bytes, 0xFF));
+    auto* status = static_cast<std::uint32_t*>(owned.bytes(sizeof(std::uint32_t), 0));
+    auto* counts = static_cast<std::uint32_t*>(owned.bytes((E + 1U) * sizeof(std::uint32_t), 0));
+    auto* offsets = static_cast<std::uint32_t*>(owned.bytes((E + 1U) * sizeof(std::uint32_t), 0));
+    auto* pairs = static_cast<std::uint32_t*>(owned.bytes(static_cast<std::size_t>(R) * K * sizeof(std::uint32_t), 0));
+    auto* summary = static_cast<q51_known_rows::Summary*>(owned.bytes(sizeof(q51_known_rows::Summary), 0));
+    const auto stream = hip_execution_stream();
+    HipMoeExpertsLauncherConfig config;
+    config.hidden_size = H;
+    config.intermediate_size = I;
+    config.expert_count = E;
+    config.top_k = K;
+    for (std::uint32_t r = 0; r < R; ++r)
+        launch_rot_lut_routed_rows<std::uint16_t>(config, banks, d_hidden + static_cast<std::size_t>(r) * H, d_routes + r * K,
+            d_weights + r * K, ref_slots + r * slot_floats, ref_out + static_cast<std::size_t>(r) * H, status);
+    const auto grouped = [&]<template <class> class Addr>(const Addr<const std::uint16_t>& hidden_at,
+        const Addr<const std::uint32_t>& route_at, const Addr<const float>& weight_at, const Addr<float>& slots_at,
+        const Addr<float>& out_at) {
+        exact_grouped_lists(R, K, E, route_at, weight_at, status, counts, counts, offsets, pairs, stream);
+        STRIX_HIP_LAUNCH_GGL(Wave32, exact_rows_summary_kernel<true>, dim3(1), dim3(32), 0, stream, offsets, pairs, E, K, R, R,
+            status, summary, counts);
+        check_hip(hipGetLastError(), "rot-lut rows probe plan");
+        rot_lut_rows_enqueue<Addr>(banks, H, I, E, K, R, hidden_at, weight_at, slots_at, out_at, counts, summary, offsets, pairs,
+            status, stream);
+    };
+    if (c.cohort) {
+        // Independent row bases in reversed order: the row index of the plan is not the memory order.
+        ExactCohortAddr<const std::uint16_t> hidden_at{};
+        ExactCohortAddr<const std::uint32_t> route_at{};
+        ExactCohortAddr<const float> weight_at{};
+        ExactCohortAddr<float> slots_at{}, out_at{};
+        route_at.slot = weight_at.slot = 1U;
+        slots_at.slot = 2ULL * I;
+        for (std::uint32_t r = 0; r < R; ++r) {
+            const std::size_t source = R - 1U - r;
+            hidden_at.base[r] = d_hidden + source * H;
+            route_at.base[r] = d_routes + source * K;
+            weight_at.base[r] = d_weights + source * K;
+            slots_at.base[r] = grouped_slots + source * slot_floats;
+            out_at.base[r] = grouped_out + source * H;
+        }
+        grouped(hidden_at, route_at, weight_at, slots_at, out_at);
+    } else {
+        grouped(ExactAddr<const std::uint16_t>{d_hidden, H, 0U}, ExactAddr<const std::uint32_t>{d_routes, K, 1U},
+            ExactAddr<const float>{d_weights, K, 1U}, ExactAddr<float>{grouped_slots, slot_floats, 2ULL * I},
+            ExactAddr<float>{grouped_out, H, 0U});
+    }
+    check_hip(hipStreamSynchronize(stream), "rot-lut rows probe drain");
+    Result result;
+    q51_known_rows::Summary plan{};
+    std::uint32_t bad = 0;
+    check_hip(hipMemcpy(&plan, summary, sizeof(plan), hipMemcpyDeviceToHost), "rot-lut rows probe summary");
+    check_hip(hipMemcpy(&bad, status, sizeof(bad), hipMemcpyDeviceToHost), "rot-lut rows probe status");
+    result.status = bad;
+    result.touched = plan.touched;
+    result.maximum_pairs = plan.maximum_assignments;
+    result.slot_bytes = slot_bytes;
+    result.slot_differing_bytes = differing(ref_slots, grouped_slots, slot_bytes);
+    result.output_bytes = out_bytes;
+    result.output_differing_bytes = differing(ref_out, grouped_out, out_bytes);
+    return result;
+}
+}  // namespace moe_rot_lut_rows_probe
 #endif  // part 6
 } // namespace strix
 #if defined(STRIX_MOE_EXPERTS_PART)

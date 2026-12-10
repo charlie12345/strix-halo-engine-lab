@@ -43,6 +43,7 @@
 #include "strix/qwen35/mtp/mtp_draft_profiles.hpp"
 #include "strix/onfly_i4.hpp"
 #include "strix/qwen_onfly_i4.hpp"
+#include "strix/rot_lut_manifest_plan.hpp"
 #include "strix/moe_w4a4_images.hpp"
 #include "strix/moe/h32_image.hpp"
 #include "qwen_mtp_bundle.hpp"
@@ -456,6 +457,10 @@ struct Options {
     std::string qwen_decode_f32_residual_route, qwen_decode_f32_residual_reason;
     std::string qwen_decode_q4_pack, qwen_decode_q4_tap;
     bool qwen_hc_q4_only = false;
+    // rot-lut pack (strix/rot_lut_manifest_plan.hpp): as typed (CLI) and as resolved by initialize_prefill_config
+    // (CLI + environment; rot_lut_source is the checkpoint the pack is bound to, the model file unless given).
+    strix::rot_lut_manifest::Request rot_lut_request;
+    std::string rot_lut_pack, rot_lut_source;
     // TURBO+ onfly INT4 weights: as typed (CLI) and as resolved by initialize_prefill_config (CLI + environment).
     strix::onfly_i4::Request turbo_request;
     strix::onfly_i4::Resolved turbo;

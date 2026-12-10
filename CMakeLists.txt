@@ -3062,6 +3062,15 @@ if(BUILD_TESTING)
     target_compile_options(strix-rot-lut-pack-host-tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
     add_test(NAME strix-rot-lut-pack-host-tests COMMAND strix-rot-lut-pack-host-tests)
     set_tests_properties(strix-rot-lut-pack-host-tests PROPERTIES LABELS "cpu")
+    # rot-lut pack binding: tier admission, entry-to-matrix plan (banks, routed groups, refusals), receipt, the
+    # manifest plan of a GGUF family (Qwen sites) on a pack written here, and the switch spellings.
+    add_executable(strix-rot-lut-binding-host-tests tests/rot_lut_binding_host_tests.cpp)
+    target_include_directories(strix-rot-lut-binding-host-tests PRIVATE src include)
+    target_link_libraries(strix-rot-lut-binding-host-tests PRIVATE strix-weight Threads::Threads)
+    strix_target_warnings(strix-rot-lut-binding-host-tests)
+    target_compile_options(strix-rot-lut-binding-host-tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
+    add_test(NAME strix-rot-lut-binding-host-tests COMMAND strix-rot-lut-binding-host-tests)
+    set_tests_properties(strix-rot-lut-binding-host-tests PROPERTIES LABELS "cpu")
     # The coded image does not depend on the instruction set: the bench built with FMA available (-march=haswell) writes
     # the same image and factor hashes as the baseline build. x86-64 GNU-compatible hosts whose CPU runs AVX2 + FMA.
     if(NOT MSVC AND NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|X86_64|x64")
@@ -5529,9 +5538,11 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         -fhip-fp32-correctly-rounded-divide-sqrt)
     set_target_properties(strix_tiled_core PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
     target_link_libraries(strix_tiled_core PUBLIC "${STRIX_HIP_RUNTIME_LIBRARY}")
-    # Compiled launches of rot-lut4-g32-v1 / rot-lut6-g32-v1 matrices (row decode, batch decode, prefill) and the upload
-    # of a pack entry. Its own library: nothing links it but its bench, so no engine binary or default changes.
-    add_library(strix_hip_rot_lut STATIC src/hip_rot_lut_launcher.hip)
+    # Compiled launches of rot-lut4-g32-v1 / rot-lut6-g32-v1 matrices (row decode, batch decode, prefill), the upload
+    # of a pack entry, and the binding registry the shared families consult (strix/hip_rot_lut_binding.hpp). Its own
+    # library, model-agnostic: an engine links it and offers its matrices; with no pack bound every family keeps its
+    # incumbent launch.
+    add_library(strix_hip_rot_lut STATIC src/hip_rot_lut_launcher.hip src/hip_rot_lut_binding.hip)
     target_include_directories(strix_hip_rot_lut PUBLIC src include PRIVATE "${STRIX_HIP_INCLUDE_DIR}")
     target_compile_options(strix_hip_rot_lut PRIVATE
         -O3 ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
@@ -6354,7 +6365,12 @@ int main() { return 0; }"
         src/hip_moe_overlap_dispatcher.hip
         src/hip_shared_expert_launcher.hip
         src/core/lowprec_hip/dense_trellis.hip
+        src/hip_rot_lut_manifest_binding.cpp
     )
+    # rot-lut pack binding (--rot-lut-pack, opt-in): the head, routed-expert and q8_rows launchers of this runtime ask
+    # the shared registry before their incumbent launch (STRIX_Q8_ROWS_ROT_LUT compiles the q8_rows hook into them).
+    target_link_libraries(strix_hip_runtime PUBLIC strix_hip_rot_lut)
+    target_compile_definitions(strix_hip_runtime PRIVATE STRIX_Q8_ROWS_ROT_LUT=1)
     # HIP backend core, model-agnostic: logprob partials of device rows (strix/logprob_partials.hpp); its own small
     # library so any engine binds it without the whole runtime (DS41 batch forward, the runtime's own users).
     add_library(strix_hip_logprob STATIC src/hip_logprob_partials.hip)
@@ -6933,6 +6949,13 @@ int main() { return 0; }"
         target_link_libraries(strix-hip-moe-wave-rows-probe-tests PRIVATE strix_hip_runtime)
         strix_target_warnings(strix-hip-moe-wave-rows-probe-tests)
         add_test(NAME strix-hip-moe-wave-rows-probe-tests COMMAND strix-hip-moe-wave-rows-probe-tests)
+        # Grouped rot-lut rows (moe_core/hip_moe_rot_lut_rows.inc): a window or cohort step against the plain step of
+        # every row, byte for byte, on random banks (device test).
+        add_executable(strix-hip-moe-rot-lut-rows-probe-tests tests/hip_moe_rot_lut_rows_probe_tests.hip)
+        set_target_properties(strix-hip-moe-rot-lut-rows-probe-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_link_libraries(strix-hip-moe-rot-lut-rows-probe-tests PRIVATE strix_hip_runtime)
+        strix_target_warnings(strix-hip-moe-rot-lut-rows-probe-tests)
+        add_test(NAME strix-hip-moe-rot-lut-rows-probe-tests COMMAND strix-hip-moe-rot-lut-rows-probe-tests)
         add_executable(strix-hip-lane-chain-hyper-projection-tests tests/hip_lane_chain_hyper_projection_tests.hip)
         set_target_properties(strix-hip-lane-chain-hyper-projection-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         target_link_libraries(strix-hip-lane-chain-hyper-projection-tests PRIVATE strix_hip_runtime)

@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2034. Undocumented: 948. Unreferenced candidates: 198.
+Switches: 2036. Undocumented: 948. Unreferenced candidates: 198.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -136,8 +136,6 @@ Removal candidates, not proven dead.
 - `STRIX_MTP_COHORT_ACCEPT`
 - `STRIX_MTP_COHORT_ACCEPT_GRAPH`
 - `STRIX_MTP_DIAG_ROWS`
-- `STRIX_MTP_FLASH_CONFIDENCE`
-- `STRIX_MTP_FLASH_VOCAB`
 - `STRIX_MTP_VERIFY_WIDTH_PROOF`
 - `STRIX_MTP_WIDE_ANCHOR`
 - `STRIX_PAGED_KV_FUSED_STORE`
@@ -146,6 +144,7 @@ Removal candidates, not proven dead.
 - `STRIX_PAIR_SEAM_RECHECK`
 - `STRIX_PREFILL_INTERMEDIATE_FALLBACK`
 - `STRIX_PREFILL_LONGEST_FIRST`
+- `STRIX_PREFILL_MOE_BF16_CODE_TILE`
 - `STRIX_PREFILL_PLE_FUSED_HISTORY`
 - `STRIX_PREFILL_POST_CONV_RESIDUAL`
 - `STRIX_PROBE_DIAG`
@@ -157,6 +156,7 @@ Removal candidates, not proven dead.
 - `STRIX_QPF2K_GDN_CORE16_FORM`
 - `STRIX_QPF2K_GDN_CORE16_MIN_ROWS`
 - `STRIX_QPF2K_GDN_CORE16_RASTER`
+- `STRIX_QPF2K_MOE_SKEW128`
 - `STRIX_QRTX_DENSE_CARVEOUT`
 - `STRIX_QRTX_DENSE_T2_NS`
 - `STRIX_QRTX_GDN_REPLAY`
@@ -2012,6 +2012,8 @@ Removal candidates, not proven dead.
 | `STRIX_RESIDENT_VERIFY_HEAD_ROWS` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_RESIDUAL_BANK_BATCH` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_RESIDUAL_CONTROLLER_FUSED` | flag | on | unclassified | `docs/models/inkling2-mini/README.md` |
+| `STRIX_ROT_LUT_PACK` | text | site | unclassified | `docs/engine/rot-lut-pack-binding.md` |
+| `STRIX_ROT_LUT_SOURCE` | text | site | unclassified | `docs/engine/rot-lut-pack-binding.md` |
 | `STRIX_ROUTER_CHUNK256` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_ROUTER_LOADERS16` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_ROUTER_ONE_ROW_WIDE` | flag | on | unclassified | **UNDOCUMENTED** |

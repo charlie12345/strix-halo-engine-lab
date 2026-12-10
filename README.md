@@ -2,40 +2,361 @@
 
 [English](README.md) · [Español](README.es.md)
 
-Strix runs inference on one AMD Strix Halo node or two nodes linked by USB4, with optional NVIDIA RTX routes.
-Placement uses declared or measured memory and bandwidth. The device catalog includes a Gorgon Halo 192 GiB
-profile with adjustable rank budgets and bandwidth calibration pending. [Device topology and rank placement](docs/engine/topology.md) · [Two-node inference](docs/engine/serve/two-node.md).
-It runs Qwen3.8-Flash-Next, DeepSeek V4.1 Flash, MiniMax M3.1 Flash and GLM-5.3 Flash in production.
-Additional routes cover Qwen3.8-27B, Hy4-flash, Inkling 2 Mini, ERNIE 5.5 Flash Preview,
-Nemotron 3.5 Bolt E4B, MiniMax H3 (audio + video) and MiniMax-H3-Image (text to image).
-Models declare their forward pass, tensor roles, state and drafters as specifications on the shared core.
-Each generation path binds its model's drafter by default. Compatible assets and target verification
-determine whether a request can draft. The shared cohort decoder schedules independent request
-lanes and selects among the proposal arms a route binds.
-[Model specifications](docs/model-specification.md) · [Cohort serving](docs/engine/scheduling/multi-request-cohort.md#shared-serving-decoder) ·
-[KV state](docs/architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
+<!-- DRAFT (Wave 5E README overhaul). Publish only after the Wave 5E branches named in the checklist are on main
+     and the final campaign has replaced every "pending" cell marked FINAL_CAMPAIGN. -->
 
-Qwen3.8-27B and Hy4-flash can split pair prefill by layer while keeping tensor-parallel decode. The shared
-low-precision contract binds storage formats and device capabilities to backend kernels. EXACT preserves the
-declared reference bits. FAST is the default production profile and enables gains that pass gate v2.
-Select `--profile turbo` to add the qualified TURBO gains. Each profile enables its levers automatically
-when their runtime guards pass. Individual lever switches only turn levers off.
-[Pair prefill](docs/engine/prefill/pair-prefill.md#layer-split-prefill-before-tensor-parallel-decode) ·
-[Low-precision operations](docs/architecture/06-quantization-and-numerics.md#shared-low-precision-operations) ·
-[Tiers and gate v2](docs/methodology.md#tiers-and-gate-v2).
+Strix is a native inference engine for AMD Strix Halo (`gfx1151`, ROCm/HIP), on one node or on two nodes linked
+by USB4. It also has CUDA routes for NVIDIA RTX, and a Metal backend at reference stage (compile-only, no model
+bound yet; see the [support matrix](docs/support-matrix.md)). Every model runs on one shared core: the same
+kernels, loaders, KV state, speculation, serving and transport, with the model written as a specification.
 
-The [adaptive depth and SCL options](docs/quality/adaptive-depth.md) default to off.
-They use shared plans and model-declared settings. The default preserves each model's
-native depth, including Inkling 2 Mini's trained loop.
-[Q-gate](docs/quality/q-gate.md) evaluates explicit quality modes against paired controls.
+The default is the fast path. An option that passes its gate and shows a measured gain is on by default in
+the regime where it was measured, so a plain command needs no environment variables. The switches turn things off.
 
-The [Qwen4 GGUF converter](tools/qwen4/convert.py) builds a target and can emit a separate MTP sidecar.
+- **Models.** Qwen4-35B-A3B, DeepSeek V4.1 Flash, MiniMax M3.1 Flash, GLM-5.3 Flash, ERNIE 5.5 Flash Preview,
+  Inkling 2 Mini, Nemotron 3.5 Bolt E4B (Gemma 4 engine) and Hy4-flash, each with a CLI and an OpenAI-compatible
+  HTTP server. Qwen3.8-Flash-Next, Qwen3.8-27B, MiniMax H3 (audio + video) and MiniMax-H3-Image (text to image)
+  are also bound. [Model catalog](#models).
+- **Specifications.** Models declare their forward pass, tensor roles, state and drafters on the shared core.
+  Each generation path binds its model's drafter by default; compatible assets and target verification decide
+  whether a request can draft. [Model specifications](docs/model-specification.md) ·
+  [Cohort serving](docs/engine/scheduling/multi-request-cohort.md#shared-serving-decoder) ·
+  [KV state](docs/architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
+- **Placement.** Placement uses declared or measured memory and bandwidth. The device catalog includes a Gorgon
+  Halo 192 GiB profile with adjustable rank budgets; its bandwidth calibration is pending.
+  [Device topology and rank placement](docs/engine/topology.md) · [Two-node inference](docs/engine/serve/two-node.md).
+- **Tiers.** EXACT preserves the declared reference bits. FAST is the default production profile and enables the
+  gains that pass gate v2. `--profile turbo` adds the qualified TURBO gains.
+  [Tiers and gate v2](docs/methodology.md#tiers-and-gate-v2) ·
+  [Low-precision operations](docs/architecture/06-quantization-and-numerics.md#shared-low-precision-operations).
+
+## Defaults and how to turn them off
+
+Each profile enables its levers automatically when their runtime guards pass. Nothing has to be switched on.
+
+| To get | Use |
+| --- | --- |
+| The bitwise reference of the engine | `--profile exact` |
+| Every optional item off | `--baseline` or the engine's baseline variable (`STRIX_BASELINE=1` for Qwen) |
+| One lever off | Its own switch set to `0`, for example `STRIX_HC_C1_INJECT_NORM=0` ([toggles](docs/toggles.md), [lever inventory](docs/levers/README.md)) |
+| Plain decode without a drafter | `--no-mtp` or `STRIX_MTP=0` (same tokens, one at a time) |
+| The previous router placement | `strix-router --preset incumbent`, or a single rule off with `--no-work-aware`, `--no-idle-peer-guard`, `--no-slot-cap` |
+| The previous pair-prefill cut or transport | `STRIX_QWEN_PF_PIPE_CUT=19`, `--transport usb4gpu` or `--transport tcp` |
+| What a command will run, without running it | `--print-effective-config` |
+
+Three things stay opt-in because their gates have not run. They are listed so nobody assumes otherwise.
+
+- rot-lut packs change bits. A 6-bit pack asks for the FAST gate and a pack with any 4-bit entry asks for the
+  TURBO gate, so `rot_lut4+6` binds under `--profile turbo`. EXACT never binds a pack.
+- Captured-graph decode is `--execution-mode graph`. The default is `eager`.
+- The [adaptive depth and SCL options](docs/quality/adaptive-depth.md) default to off and keep each model's
+  native depth, including Inkling 2 Mini's trained loop. [Q-gate](docs/quality/q-gate.md) evaluates them.
+
+## Quick start
+
+### Build
+
+One node. You need the ROCm toolchain, the model GGUF and a `prompt.ids` file from the tokenizer.
+
+```bash
+git clone https://github.com/hyukudan/strix-halo-engine-lab.git
+cd strix-halo-engine-lab
+export PATH=/opt/rocm/core-10.1/bin:$PATH
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1151 \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/core-10.1/bin/amdclang++ \
+  -DSTRIX_ENABLE_HIP_RUNTIME=ON \
+  -DSTRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON \
+  -DSTRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE=ON \
+  -DSTRIX_USE_OPENSSL_SHA256=ON -DBUILD_TESTING=ON
+ninja -C build strix-hip-decode-token strix strix-serve strix-router strix-rot-lut-pack-build
+```
+
+### Qwen4-35B-A3B on one node
+
+Build the GGUF and its MTP sidecar from the BF16 release with the [Qwen4 converter](tools/qwen4/convert.py)
+(`--mtp-out FILE`). The [pack guide](docs/models/qwen4-35b-a3b.md) lists the packs.
+
+```bash
+# CLI: no environment variables
+./build/strix-hip-decode-token qwen4-35b-a3b-q4_k.gguf $(cat prompt.ids) --generate 256
+
+# OpenAI-compatible server
+./build/strix-serve --model qwen4-35b-a3b --asset qwen4-35b-a3b-q4_k.gguf --port 8080
+curl http://localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages": [{"role": "user", "content": "Hello"}], "max_tokens": 128}'
+```
+
+- The run prints a JSON receipt with token IDs and timing. `--print-effective-config` prints the resolved
+  configuration before any device work.
+- With the [MTP sidecar](docs/engine/speculative/mtp-native-cli.md#default-mtp-drafter-bundle) beside the model
+  the command decodes with exact MTP speculation. Without it the command decodes the same tokens one at a time.
+- The HIP build admits `qwen4-35b-a3b` directly, and the server reports that model id. The CUDA build still
+  needs `STRIX_QWEN_DESCRIBED_MODELS=qwen4-35b-a3b`.
+- `GET /v1/capabilities` describes what the server executes. A generation field the server does not execute is
+  refused with a 400 that names it. [Serving](docs/engine/serving/serving.md).
+
+### DFlash2 block drafter
+
+`--dflash DIR` loads the block drafter declared in the model specification. The target still verifies every
+token, so the emitted tokens are those of the same command without the drafter.
+
+```bash
+./build/strix-hip-decode-token qwen4-35b-a3b-q4_k.gguf $(cat prompt.ids) --generate 256 --dflash DFLASH_DIR
+```
+
+A rot-lut pack of the drafter that sits beside it is found and bound at startup. `--dflash-rot-lut PACK` names
+one and `--dflash-rot-lut off` binds none. The shortlist head is on under FAST and TURBO
+(`STRIX_DFLASH_SHORTLIST_HEAD=0` restores the full head).
+[Block drafter levers](docs/engine/speculative/block-drafter-levers.md).
+
+### rot-lut packs in one command
+
+[rot-lut](docs/formats/rot-lut.md) is the engine's own 4-bit and 6-bit weight format for `gfx1151`.
+One command codes a checkpoint: routed experts at 4 bits, dense layers and the head at 6 bits.
+
+```bash
+./build/strix-rot-lut-pack-build --weights MODEL.gguf --auto 4+6 --family qwen   --dflash DRAFTER.safetensors            # writes MODEL.rotlut-pack and the drafter pack beside their files
+./build/strix-hip-decode-token MODEL.gguf $(cat prompt.ids) --generate 256 --profile turbo   --rot-lut-pack MODEL.rotlut-pack
+```
+
+- The pack is bound to the digest of the checkpoint it was coded from. A stale pack is skipped with a named
+  record and never stops a startup.
+- `STRIX_ROT_LUT_PACK=auto` finds the sibling pack (`<stem>.rotlut-pack` first) under FAST and TURBO for the
+  families on the shared family binding (ERNIE, Hy4-flash, Inkling 2 Mini). Qwen takes `--rot-lut-pack`.
+- Model quality under gate v2 is pending for every pack, so no pack is a default yet.
+  [Pack binding](docs/engine/rot-lut-pack-binding.md) ·
+  [one-command build](docs/formats/rot-lut.md#one-command-build---auto).
+
+### Two nodes over USB4
+
+**Replicas behind the router.** When the model fits one node, run one server per node and put `strix-router` in
+front. The router starts with the `optimal` preset: priced placement, the idle-peer guard, the slot cap and
+the workers' published KV credit.
+
+```bash
+# on each node
+./build/strix-serve --model qwen4-35b-a3b --asset qwen4-35b-a3b-q4_k.gguf --bind 0.0.0.0 --port 8080
+# on the node clients talk to
+./build/strix-router --listen 0.0.0.0:8090 --replica http://NODE_A:8080 --replica http://NODE_B:8080
+```
+
+**Paired prefill.** Two nodes cooperate on one long prompt and decode continues on rank 0. Run the same binary,
+model and prompt on both nodes, with `R` set to `0` and `1`.
+
+```bash
+STRIX_QWEN_PF_PIPE=1 STRIX_QWEN_PF_PIPE_DECODE=1 \
+  ./build/strix-hip-decode-token qwen4-35b-a3b-q4_k.gguf $(cat prompt.ids) --generate 256 --rank "$R"
+```
+
+The 40-layer model is cut at layer 20 and the stages talk over `usb4auto`. The USB4 host path sends pipelined
+4 MiB chunks under one CRC, and GPU-direct exchanges are weighted by measured cable rate.
+[Pair prefill](docs/engine/prefill/pair-prefill.md) · [router](docs/router.md) ·
+[transport](docs/engine/transport/communicator.md) · [pair setup](docs/pair-setup.md).
+
+**Pair-only models (DeepSeek).** Two nodes with 128 GB each and two USB4 cables. Run on both nodes, with
+`--rank 1` and the other address on the second one:
+
+```bash
+scripts/pair/ds41-pair init --rank 0 --peer user@node-b --model-dir /path/to/models
+scripts/pair/ds41-pair check && scripts/pair/ds41-pair driver && scripts/pair/ds41-pair build && scripts/pair/ds41-pair fetch
+scripts/pair/ds41-pair run --both    # rank 0 only
+scripts/pair/ds41-pair smoke         # rank 0 only
+```
+
+The script prints root steps and never runs them silently. Details: [pair setup](docs/pair-setup.md).
+
+### Every model
+
+`strix-serve --model NAME` starts the configured server and `strix run --model NAME` generates from the CLI.
+FAST is the default profile, so `--profile fast` in the commands below is optional. For the short commands, put
+the local asset and launch arguments in `launch/NAME.toml` in your working directory, one file per model on
+each node. Paths in the file are relative to the working directory.
+
+```toml
+# launch/qwen4-35b-a3b.toml
+[serve]
+asset = "MODEL.gguf"
+
+[run]
+asset = "MODEL.gguf"
+args = ["--prompt-ids", "prompt.ids", "--generate", "256"]
+```
+
+An optional `backend = "hip"` or `backend = "cuda"` selects a backend. For a pair, put the rank and transport
+options in `args` on each node. `--print-effective-config` before `--` prints the selected lever column, weight
+formats, KV policy and drafter declaration, then exits.
+
+| Model | Device | Serve | CLI |
+|---|---|---|---|
+| Qwen3.8 Flash Next | Strix, one node | `strix-serve --model qwen3.8-flash-next --profile fast --asset MODEL.gguf -- --prompt-ids calibration.ids --generate 64` ([calibration prompt](docs/models/qwen3.8/README.md#serving-quick-start)) | `strix run qwen3.8-flash-next --profile fast --asset MODEL.gguf -- --prompt-ids prompt.ids --generate 256` |
+| Qwen3.8 Flash Next | Strix pair | Pair CLI | `strix run qwen3.8-flash-next --profile fast --asset MODEL.gguf -- --prompt-ids prompt.ids --generate 256 --deploy deploy.toml --rank R --transport usb4auto` |
+| Qwen3.8 Flash Next | RTX, Windows | `strix-serve --model qwen3.8-flash-next --profile fast --backend cuda --asset MODEL.gguf -- --tables TABLES --rope-table rope_cs.bin` | — |
+| Qwen3.8-27B | Strix, one node | — | `strix run qwen3.8-27b --profile fast --asset MODEL.gguf -- --prompt-ids @prompt.ids --gen 256` |
+| Qwen3.8-27B | Strix pair | — | `strix run qwen3.8-27b --profile fast --asset MODEL.gguf -- --prompt-ids @prompt.ids --gen 256 --tp-rank R --tp-transport usb4auto` |
+| Qwen3.8-27B | RTX, Windows | — | `strix run qwen3.8-27b --profile fast --backend cuda --asset MODEL.gguf -- --prompt-ids IDS --n-gen 256` |
+| DeepSeek V4.1 Flash | Strix pair | `strix-serve --model deepseek-v4.1-flash --profile fast --asset MODEL.gguf -- --rank R --transport usb4auto` | `strix run deepseek-v4.1-flash --profile fast --asset MODEL.gguf -- --rank R --transport usb4auto` |
+| DeepSeek V4.1 Flash | RTX, Windows | Imported-state worker | `strix run deepseek-v4.1-flash --profile fast --backend cuda --asset MODEL.gguf -- --receipt RECEIPT.json --import-state STATE.bin --ref GREEDY.log` |
+| MiniMax M3.1 Flash | Strix pair | `strix-serve --model minimax-m3.1-flash --profile fast --asset MODEL_DIR -- --rank R --transport usb4-auto` | `strix run minimax-m3.1-flash --profile fast --asset MODEL_DIR -- R usb4-auto OUTPUT_DIR` |
+| GLM-5.3 Flash | Strix pair | `strix-serve --model glm-5.3-flash --profile fast --asset MODEL_DIR -- --world 2 --rank R --transport usb4-auto` | `strix run glm-5.3-flash --profile fast --asset MODEL_DIR -- --world 2 --rank R --transport usb4-auto --prompt PROMPT.u32 --decode 64` |
+| Nemotron 3.5 Bolt E4B | Strix, one node | `strix-serve --model nemotron-3.5-bolt-e4b --profile fast --asset MODEL.gguf -- --rope-tables TABLES --tokenizer tokenizer.json` | `strix run nemotron-3.5-bolt-e4b --profile fast --asset MODEL.gguf -- --rope-tables TABLES --ids prompt.ids --max-tokens 256` |
+| Hy4 Flash | Strix, one node | Host inspection | `strix run hy4-flash --profile fast --asset PART1.gguf -- PART2.gguf --ids-file prompt.ids --gen 256` |
+| Hy4 Flash | Strix pair | Host inspection | `strix run hy4-flash --profile fast --asset PART1.gguf -- PART2.gguf --ids-file prompt.ids --gen 256 --rank R --transport usb4auto` |
+
+Run pair commands on both nodes and substitute `0` and `1` for `R`. The Qwen Flash Next pair command
+uses a deployment file declaring a pipeline. Dashes indicate unavailable launcher routes.
+Hy4 CLI receipts use BASE as the device reference. Required build targets and sidecar assets
+are listed in the engine guides. [Getting started](docs/getting-started/README.md)
+
+KV precision follows the tier. Qwen3.8-27B HIP decode CLIs select Int8G16 KV in FAST. HIP TURBO selects
+Int4G16 and can be overridden with `--kv int8` or `--kv bf16`. Dense Qwen CUDA selects E4M3 KV in admitted
+TURBO regimes. DeepSeek keeps its model-defined KV in every tier.
+[KV defaults and qualification](docs/architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
+
+## What Wave 5E added to the shared core
+
+Each item lives in the shared code, so every model that binds the family gets it.
+
+| Area | What it is | State |
+| --- | --- | --- |
+| rot-lut4 / rot-lut6 | Rotated rows, a per-matrix level table and quarter-octave scales, at 4 or 6 bits per weight. Fused routed-MoE kernels use 67–71 and 53–58 vector registers and reach the device's full 16-wave occupancy with no scratch and no spills. The pack's page cache is released after upload. | Kernels match the host reference bitwise. Binding is opt-in; gate v2 pending. [Format](docs/formats/rot-lut.md) |
+| DFlash2 | Block drafter on the target's tapped rows, with a rot-lut4 drafter pack, a shortlist head over 98,304 static ids plus control ids, and a width planner that picks the verify width from observed round time and acceptance. | Target verification is exact. The planner's cut is opt-in (`STRIX_MTP_BURST_DEPTH=1`). [Contract](docs/engine/speculative/burst-depth-and-block-drafter-contract.md) |
+| MTP and DSpark | Exact self-speculation from a sidecar, bound by default on every generation path that has the assets. | Default. [Speculative decoding](docs/architecture/09-speculative-decoding.md) |
+| USB4 transport | Pipelined 4 MiB host chunks under a single CRC, fastest cable first, GPU-direct exchanges weighted by cable rate, automatic pairing. | Default, each with its own off switch. [Communicator](docs/engine/transport/communicator.md) |
+| `strix-router` | One engine per node behind one address. The `optimal` preset places by priced work and published KV credit. Inline images enter the routing key as a digest. | Default preset. [Router](docs/router.md) |
+| Vision tower | One `vision::Encoder` for every family; a model supplies only an adapter. Host preprocessing is threaded and device buffers come from a shared scratch pool. | Served on the DeepSeek pair. Other bindings await their device run. [Image input](docs/engine/vision.md) |
+| Sibling pack discovery | One rule finds `<stem>.rotlut-pack` beside a checkpoint, a checkpoint directory or an index file, and checks the digest once. | On request (`STRIX_ROT_LUT_PACK=auto`). [Family bindings](docs/engine/family-multipliers.md) |
+
+<a id="models"></a>
+
+## Model catalog
+
+The eight flagship models, with what each route does today. "Bound" means the code path exists and passes its
+host tests; it becomes "qualified" after its device run and gate.
+
+| Model | Topology | CLI | HTTP | Drafter | Image input | rot-lut binding |
+| --- | --- | --- | --- | --- | --- | --- |
+| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1 node, replicas behind the router, or paired prefill | Yes | Yes | MTP by default; DFlash2 with `--dflash` | Bound (`--vision FILE`); device run pending | Routed experts, dense and head |
+| [DeepSeek V4.1 Flash](docs/models/deepseek-v4.1/README.md) | USB4 pair; RTX standalone | Yes | Yes | DSpark | Served on the pair (`--vision`) | Head (hybrid overlay) |
+| [MiniMax M3.1 Flash](docs/models/minimax-m3.1/README.md) | USB4 pair, TP2 | Yes | Yes, eight contexts | DSpark | No | Not bound |
+| [GLM-5.3 Flash](docs/models/glm-5.3/README.md) | USB4 pair, TP2 | Yes | Yes, cohort | MTP | Bound on the cohort (`--vision`); tower on the host | Hybrid overlay |
+| [ERNIE 5.5 Flash Preview](docs/models/ernie-5.5-flash-preview/device-pair.md) | USB4 pair | Yes | Yes | Automatic when admitted | No | Head |
+| [Inkling 2 Mini](docs/models/inkling2-mini/README.md) | 1 node (HIP or CUDA), or replicas | Yes | Yes | Auto (MTP, DFlash2) | Bound on CLI and HTTP with one adapter; device run pending | Head and DFlash2 drafter |
+| [Nemotron 3.5 Bolt E4B](docs/models/nemotron-3.5-bolt-e4b/README.md) (Gemma 4 engine) | 1 node; opt-in pair prefill | Yes | Yes | MTP | No | Head and dense projections |
+| [Hy4-flash](docs/models/hy4-flash/README.md) | 1 node or USB4 pair | Yes | Yes on one node; the tensor pair serves one slot | Drafter | No | Head |
+
+With matching request inputs, model, backend, tier and lever values, the CLI and the server resolve through the
+same code and must produce the same output. Qwen3.8-27B and Hy4-flash can split pair prefill by layer while
+keeping tensor-parallel decode
+([pair prefill](docs/engine/prefill/pair-prefill.md#layer-split-prefill-before-tensor-parallel-decode)).
+
+### Weights, memory and profiles
+
+`fast` selects qualified options for the regime. `quality` uses a higher-precision pack where one exists.
+
+| Model | Single / pair | Profiles | Memory | Weights |
+|---|---|---|---|---|
+| Qwen4-35B-A3B (Q4_K GGUF and other packs) | single, two replicas behind the router, or paired prefill | FAST model preset, EXACT reference, TURBO packs | fits whole on one 128 GiB node | built locally with the [Qwen4 converter](tools/qwen4/convert.py); [pack guide](docs/models/qwen4-35b-a3b.md) |
+| Qwen3.8-Flash-Next (UD-Q4_K_XL) | single, two replicas behind a router or opt-in pair prefill | MTP with drafter bundle; automatic prefill; `fast` | 111 GB weights on a 128 GB node | [UD-Q4_K_XL GGUF](https://huggingface.co/hyukudan/Qwen3.8-Flash-Next-GGUF-mirror) (mirror of `unsloth`, read as published); [distilled Q8_0 MTP draft head](https://huggingface.co/hyukudan/Qwen3.8-Flash-Next-MTP-distillG-Q8_0) |
+| Qwen3.8-27B (IU4 GGUF) | single or TP pair, opt-in HIP build | FAST model preset, EXACT reference, route-specific TURBO | 128 GB per node | [GGUF contract](docs/models/qwen3.8-27b/README.md) |
+| Hy4-flash (Q4_K_M GGUF) | single or USB4 pair, experimental HIP build | FAST default; BASE reference | 128 GB per node | [two-part GGUF](docs/models/hy4-flash/README.md#pack) |
+| DeepSeek V4.1 Flash (2-bit experts, 6.5-bit trellis dense) | pair over USB4 | FAST model preset, EXACT reference | 2 x 128 GB | [expert GGUF](https://huggingface.co/hyukudan/deepseek-v4.1-flash-gguf-mirror), [dense overlay](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1017-strix-dense-U6), [trellis packs](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1017-strix-trellis-EXL3) |
+| MiniMax M3.1 Flash (EXL3 3.06 bpw) | pair TP2 | FAST model preset, EXACT reference | 2 x 128 GB | [EXL3 3.06 bpw](https://huggingface.co/hyukudan/MiniMax-M3.1-Flash-EXL3-EAQ-v1-3.06-bpw-mirror) (mirror of `Mia-AiLab`, with our EXL3 draft); [draft source](https://huggingface.co/hyukudan/MiniMax-M3.1-Flash-DFlash2-mirror) |
+| GLM-5.3 Flash (EXL3 4.05 bpw) | pair TP2 | FAST model preset, EXACT reference, TURBO with admitted WMMA prefill | 2 x 128 GB | [EXL3 4.05 bpw](https://huggingface.co/hyukudan/GLM-5.3-Flash-exl3-mirror) (mirror of `turboderp`) |
+| Inkling 2 Mini | single HIP or CUDA, or served replicas | EXACT model preset, FAST and TURBO by regime | Budget at load | [Checkpoint and route details](docs/models/inkling2-mini/README.md) |
+| ERNIE 5.5 Flash Preview | HIP pair | EXACT model preset, automatic admitted drafting | Budget per rank | [Pair and assets](docs/models/ernie-5.5-flash-preview/device-pair.md) |
+| Nemotron 3.5 Bolt E4B (Q4_K_M; EXL3 for `quality`) | single, opt-in build; opt-in pair prefill (`STRIX_G4_PAIR=1`) | exact default; `fast`; `quality` | 128 GB per node | official Q4_K_M GGUF (not mirrored by us); [EXL3 pack](https://huggingface.co/hyukudan/Nemotron-3.5-Bolt-E4B-EXL3); [MTP drafter](https://huggingface.co/hyukudan/Nemotron-3.5-Bolt-E4B-MTP-Drafter) |
+| MiniMax H3 (audio + video) | single or pair, opt-in build | dense reference; FAST levers each with its own flag | 128 GB per node | not published by us; upstream [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3/tree/54472221d27c695fca9621b0c3ed52f06c4af707) ([files](docs/models/minimax-h3/README.md#install-and-run)) |
+| MiniMax-H3-Image (int8 or W4A8) | single or pair (`strix-h3-image`), opt-in build | GPU VAE; `--parallel sequence` for one image, `request` for several | 128 GB per node | not published by us; upstream [Comfy-Org/MiniMax-H3-Image](https://huggingface.co/Comfy-Org/MiniMax-H3-Image/tree/0bb149f51e3156ed4b90dd45d5620346bfe1df8f) |
+
+Our weights on Hugging Face: [huggingface.co/hyukudan](https://huggingface.co/hyukudan). Mirrors keep the upstream files; revisions, file names and licenses: [models and provenance](docs/reproduce.md#models-and-provenance).
+
+<a id="discrete-gpu"></a>
+
+Optional RTX PRO 6000 (96 GB) routes: DeepSeek standalone, DeepSeek RTX + pair, Qwen prefill offload, Qwen serve and
+GLM on one card (draft). See [using a discrete GPU](docs/discrete-gpu.md).
+
+Every switch, its default and when other hardware wants a different value: [toggles](docs/toggles.md).
+Optional quality levers (off by default, EXACT unchanged): [adaptive depth and selective lookahead](docs/quality/adaptive-depth.md).
 
 ## Results
 
 The Strix Halo measurements use Ryzen AI Max+ 395 nodes with Radeon 8060S graphics, 128 GB per node and
 factory power limits. A pair uses two nodes linked by USB4. Each table identifies its measured build. See
 the [methodology](docs/methodology.md) and [performance ledger](docs/records/best_on_record.md).
+
+### Wave 5E receipts (Qwen4-35B-A3B, before merge)
+
+These rows were measured on the Wave 5E integration tree, before it merged, on one or two Strix Halo nodes.
+The power state, the running kernel and `amdgpu.iommu_perfopt` were not recorded with them. The final campaign
+on `main` replaces every row; until then they describe that tree only.
+
+| What | Hardware | Baseline | Wave 5E | Change | Check |
+| --- | --- | ---: | ---: | ---: | --- |
+| Paired prefill, 32,768-token prompt, cut 20 over `usb4auto` | USB4 pair | — | 6.339 s (5,169 tok/s) | — | Tokens identical to one node |
+| Paired prefill, 131,072-token prompt, cut 20 over `usb4auto` | USB4 pair | — | 25.376 s (5,165 tok/s) | — | Tokens identical to one node |
+| Pair handoff, 32K prompt | USB4 pair | 0.2186 s | 0.2049 s | −6.3 % | 0 transport errors, tokens identical |
+| Pair handoff, 128K prompt | USB4 pair | 0.7386 s | 0.7256 s | −1.8 % | 0 transport errors, tokens identical |
+| Router, 16 concurrent mixed requests, `optimal` against `incumbent`, interleaved | 2 replicas | 129.8 tok/s | 140.6 tok/s (peak 157.6) | +8.3 % | 0 errors; placement 9/9 against 10/8 |
+| Router, TTFT p50, same run | 2 replicas | 8.07 s | 6.64 s | −17.7 % (cold start −45.8 %) | — |
+| C1 decode, HC inject-norm fold, interleaved | 1 node | 48.07 tok/s | 48.43 tok/s | +0.7 % | 128/128 tokens equal |
+| Prefill, fused MoE inject (PF-2) | 1 node | 10,049 ms | 9,971 ms | −0.8 % | Tokens identical |
+| Routed MoE step, 16 rows, `rot_lut4+6` against `Q4_K_A8` | 1 node | 60.95 ms | 56.12 ms | −7.9 % | Step timing only; no model gate |
+| Routed MoE step, 32 rows, `rot_lut4+6` against `Q4_K_A8` | 1 node | 117.33 ms | 103.58 ms | −11.7 % | Step timing only; no model gate |
+| DFlash2 draft, one round, rot-lut4 drafter with the shortlist head | 1 node | 8.6 ms | 3.9 ms | −55 % | 256/256 tokens equal to the run without the drafter |
+
+One-node prefill on an earlier Wave 5E build, for scale: 32K in 10.05 s (3,261 tok/s), 64K in 21.43 s
+(3,058 tok/s), 128K in 45.57 s (2,876 tok/s). The pair-to-one-node ratio is taken in the final campaign, on one
+build.
+
+Two limits of these receipts. The rot-lut rows time a kernel step, not a served model: `rot_lut4+6` changes
+bits and its gate v2 verdict is pending. Served C8 with a bound pack still showed 7.9–11.2 s of device memory
+evictions in that tree, and the fix for them is unmeasured.
+
+### Final campaign on `main` (pending)
+
+One clean run of the whole catalog on merged `main` fills this table. Every cell is empty until then. Class,
+power state, kernel and `amdgpu.iommu_perfopt` are recorded with each number.
+
+Measured on <!-- FINAL_CAMPAIGN: build_sha -->pending, <!-- FINAL_CAMPAIGN: date -->pending.
+
+Qwen4-35B-A3B, one node unless marked.
+
+| Measurement | Code | JSON | Prose |
+| --- | ---: | ---: | ---: |
+| C1 decode, MTP (tok/s) | <!-- FINAL_CAMPAIGN: qwen4_c1_mtp_code_toks -->pending | <!-- FINAL_CAMPAIGN: qwen4_c1_mtp_json_toks -->pending | <!-- FINAL_CAMPAIGN: qwen4_c1_mtp_prose_toks -->pending |
+| C1 decode, DFlash2 with B16 (tok/s) | <!-- FINAL_CAMPAIGN: qwen4_c1_dflash2_b16_code_toks -->pending | <!-- FINAL_CAMPAIGN: qwen4_c1_dflash2_b16_json_toks -->pending | <!-- FINAL_CAMPAIGN: qwen4_c1_dflash2_b16_prose_toks -->pending |
+| C1 decode, captured graph (tok/s) | <!-- FINAL_CAMPAIGN: qwen4_c1_graph_code_toks -->pending | <!-- FINAL_CAMPAIGN: qwen4_c1_graph_json_toks -->pending | <!-- FINAL_CAMPAIGN: qwen4_c1_graph_prose_toks -->pending |
+| C8 served, `Q4_K_A8` (tok/s) | <!-- FINAL_CAMPAIGN: qwen4_c8_q4ka8_code_toks -->pending | <!-- FINAL_CAMPAIGN: qwen4_c8_q4ka8_json_toks -->pending | <!-- FINAL_CAMPAIGN: qwen4_c8_q4ka8_prose_toks -->pending |
+| C8 served, `rot_lut4+6` under TURBO (tok/s) | <!-- FINAL_CAMPAIGN: qwen4_c8_rotlut46_code_toks -->pending | <!-- FINAL_CAMPAIGN: qwen4_c8_rotlut46_json_toks -->pending | <!-- FINAL_CAMPAIGN: qwen4_c8_rotlut46_prose_toks -->pending |
+
+| Measurement | Value |
+| --- | ---: |
+| C8 served with `rot_lut4+6`, device memory eviction time (s) | <!-- FINAL_CAMPAIGN: qwen4_c8_rotlut46_eviction_s -->pending |
+| `rot_lut4+6` gate v2 verdict under TURBO | <!-- FINAL_CAMPAIGN: qwen4_rotlut46_gate_v2_turbo -->pending |
+| Routed MoE step, 8 / 16 / 32 rows, `rot_lut4+6` (ms) | <!-- FINAL_CAMPAIGN: qwen4_rotlut46_rows8_16_32_ms -->pending |
+| Routed MoE step, 8 / 16 / 32 rows, `Q4_K_A8` (ms) | <!-- FINAL_CAMPAIGN: qwen4_q4ka8_rows8_16_32_ms -->pending |
+| Prefill, one node, 32K / 64K / 128K (tok/s) | <!-- FINAL_CAMPAIGN: qwen4_pf_1x_32k_64k_128k_toks -->pending |
+| Prefill, USB4 pair, 32K / 64K / 128K (tok/s) | <!-- FINAL_CAMPAIGN: qwen4_pf_2x_32k_64k_128k_toks -->pending |
+| Prefill, pair-to-one-node ratio, 32K / 64K / 128K | <!-- FINAL_CAMPAIGN: qwen4_pf_2x_over_1x_ratio -->pending |
+| Router, two replicas, C16 aggregate (tok/s) and TTFT p50 (s) | <!-- FINAL_CAMPAIGN: qwen4_router_c16_toks_ttft -->pending |
+| Vision tower on the GPU, one image encode (ms) | <!-- FINAL_CAMPAIGN: vision_gpu_encode_ms -->pending |
+
+The other flagship models, FAST with default settings.
+
+| Model | Hardware | C1 decode (tok/s) | C8 served (tok/s) | Prefill 32K (tok/s) |
+| --- | --- | ---: | ---: | ---: |
+| DeepSeek V4.1 Flash | USB4 pair | <!-- FINAL_CAMPAIGN: ds41_c1_toks -->pending | <!-- FINAL_CAMPAIGN: ds41_c8_toks -->pending | <!-- FINAL_CAMPAIGN: ds41_pf_32k_toks -->pending |
+| MiniMax M3.1 Flash | USB4 pair | <!-- FINAL_CAMPAIGN: minimax_c1_toks -->pending | <!-- FINAL_CAMPAIGN: minimax_c8_toks -->pending | <!-- FINAL_CAMPAIGN: minimax_pf_32k_toks -->pending |
+| GLM-5.3 Flash | USB4 pair | <!-- FINAL_CAMPAIGN: glm_c1_toks -->pending | <!-- FINAL_CAMPAIGN: glm_c8_toks -->pending | <!-- FINAL_CAMPAIGN: glm_pf_32k_toks -->pending |
+| ERNIE 5.5 Flash Preview | USB4 pair | <!-- FINAL_CAMPAIGN: ernie_c1_toks -->pending | <!-- FINAL_CAMPAIGN: ernie_c8_toks -->pending | <!-- FINAL_CAMPAIGN: ernie_pf_32k_toks -->pending |
+| Hy4-flash | 1 node | <!-- FINAL_CAMPAIGN: hy4_c1_toks -->pending | <!-- FINAL_CAMPAIGN: hy4_c8_toks -->pending | <!-- FINAL_CAMPAIGN: hy4_pf_32k_toks -->pending |
+| Nemotron 3.5 Bolt E4B (Gemma 4 engine) | 1 node | <!-- FINAL_CAMPAIGN: gemma4_c1_toks -->pending | <!-- FINAL_CAMPAIGN: gemma4_c8_toks -->pending | <!-- FINAL_CAMPAIGN: gemma4_pf_32k_toks -->pending |
+| Inkling 2 Mini | 1 node | <!-- FINAL_CAMPAIGN: inkling2_c1_toks -->pending | <!-- FINAL_CAMPAIGN: inkling2_c8_toks -->pending | <!-- FINAL_CAMPAIGN: inkling2_pf_32k_toks -->pending |
+
+### Merged-main results, 2026-11-30
+
+The tables below are the last receipts taken on merged `main`. They predate Wave 5E and the Qwen4 binding.
 
 ### Strix Halo (HIP)
 
@@ -298,130 +619,12 @@ workspace and supported weight formats/topologies before loading. See
 [deployment on different hardware](docs/deployment.md) for inspection, TOML examples,
 orchestrator APIs and current integration limits, including pending INT4 runtimes.
 
-## Quick start
-
-`strix-serve --model NAME` starts the configured server. Use `strix run --model NAME` for CLI
-generation. Use `--profile exact` for the bitwise reference or `--profile turbo` for the TURBO set.
-TURBO inherits the FAST levers. Qwen3.8-27B HIP decode CLIs select Int8G16 KV in FAST.
-The incoming HIP TURBO option selects Int4G16 and can be overridden with `--kv int8`
-or `--kv bf16`. Dense Qwen CUDA selects E4M3 KV in admitted TURBO regimes and has
-separate READY four-bit options. DeepSeek keeps its model-defined KV in every tier.
-[KV defaults and qualification](docs/architecture/07-state-kv-and-recurrence.md#shared-kv-and-tier-policy).
-
-For the short commands, put the local asset and launch arguments in
-`launch/NAME.toml` in your working directory. Use one file per model on each node.
-The paths in the file are relative to the working directory.
-
-```toml
-# launch/qwen3.8-flash-next.toml
-[serve]
-asset = "MODEL.gguf"
-
-[run]
-asset = "MODEL.gguf"
-args = ["--prompt-ids", "prompt.ids", "--generate", "256"]
-```
-
-An optional `backend = "hip"` or `backend = "cuda"` selects a backend.
-For a pair, put the rank and transport options in `args` on each node.
-Alternatively, supply the asset and native arguments on the command line as shown below.
-Add `--print-effective-config` before `--` to print the selected lever column, weight formats,
-KV policy and drafter declaration, then exit. When an asset is configured or supplied,
-the native resolver also prints its effective settings using the startup inputs it has.
-
-| Model | Device | Serve | CLI |
-|---|---|---|---|
-| Qwen3.8 Flash Next | Strix, one node | `strix-serve --model qwen3.8-flash-next --profile fast --asset MODEL.gguf -- --prompt-ids calibration.ids --generate 64` ([calibration prompt](docs/models/qwen3.8/README.md#serving-quick-start)) | `strix run qwen3.8-flash-next --profile fast --asset MODEL.gguf -- --prompt-ids prompt.ids --generate 256` |
-| Qwen3.8 Flash Next | Strix pair | Pair CLI | `strix run qwen3.8-flash-next --profile fast --asset MODEL.gguf -- --prompt-ids prompt.ids --generate 256 --deploy deploy.toml --rank R --transport usb4auto` |
-| Qwen3.8 Flash Next | RTX, Windows | `strix-serve --model qwen3.8-flash-next --profile fast --backend cuda --asset MODEL.gguf -- --tables TABLES --rope-table rope_cs.bin` | — |
-| Qwen3.8-27B | Strix, one node | — | `strix run qwen3.8-27b --profile fast --asset MODEL.gguf -- --prompt-ids @prompt.ids --gen 256` |
-| Qwen3.8-27B | Strix pair | — | `strix run qwen3.8-27b --profile fast --asset MODEL.gguf -- --prompt-ids @prompt.ids --gen 256 --tp-rank R --tp-transport usb4auto` |
-| Qwen3.8-27B | RTX, Windows | — | `strix run qwen3.8-27b --profile fast --backend cuda --asset MODEL.gguf -- --prompt-ids IDS --n-gen 256` |
-| DeepSeek V4.1 Flash | Strix pair | `strix-serve --model deepseek-v4.1-flash --profile fast --asset MODEL.gguf -- --rank R --transport usb4auto` | `strix run deepseek-v4.1-flash --profile fast --asset MODEL.gguf -- --rank R --transport usb4auto` |
-| DeepSeek V4.1 Flash | RTX, Windows | Imported-state worker | `strix run deepseek-v4.1-flash --profile fast --backend cuda --asset MODEL.gguf -- --receipt RECEIPT.json --import-state STATE.bin --ref GREEDY.log` |
-| MiniMax M3.1 Flash | Strix pair | `strix-serve --model minimax-m3.1-flash --profile fast --asset MODEL_DIR -- --rank R --transport usb4-auto` | `strix run minimax-m3.1-flash --profile fast --asset MODEL_DIR -- R usb4-auto OUTPUT_DIR` |
-| GLM-5.3 Flash | Strix pair | `strix-serve --model glm-5.3-flash --profile fast --asset MODEL_DIR -- --world 2 --rank R --transport usb4-auto` | `strix run glm-5.3-flash --profile fast --asset MODEL_DIR -- --world 2 --rank R --transport usb4-auto --prompt PROMPT.u32 --decode 64` |
-| Nemotron 3.5 Bolt E4B | Strix, one node | `strix-serve --model nemotron-3.5-bolt-e4b --profile fast --asset MODEL.gguf -- --rope-tables TABLES --tokenizer tokenizer.json` | `strix run nemotron-3.5-bolt-e4b --profile fast --asset MODEL.gguf -- --rope-tables TABLES --ids prompt.ids --max-tokens 256` |
-| Hy4 Flash | Strix, one node | Host inspection | `strix run hy4-flash --profile fast --asset PART1.gguf -- PART2.gguf --ids-file prompt.ids --gen 256` |
-| Hy4 Flash | Strix pair | Host inspection | `strix run hy4-flash --profile fast --asset PART1.gguf -- PART2.gguf --ids-file prompt.ids --gen 256 --rank R --transport usb4auto` |
-
-Run pair commands on both nodes and substitute `0` and `1` for `R`. The Qwen Flash Next pair command
-uses a deployment file declaring a pipeline. Dashes indicate unavailable launcher routes.
-Hy4 CLI receipts use BASE as the device reference. Required build targets and sidecar assets
-are listed in the engine guides. [Getting started](docs/getting-started/README.md)
-
-### Native build and launch
-
-One node. You need the ROCm toolchain, the model GGUF and a `prompt.ids` file from the tokenizer.
-
-```bash
-git clone https://github.com/hyukudan/strix-halo-engine-lab.git
-cd strix-halo-engine-lab
-export PATH=/opt/rocm/core-10.1/bin:$PATH
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_HIP_ARCHITECTURES=gfx1151 \
-  -DCMAKE_HIP_COMPILER=/opt/rocm/core-10.1/bin/amdclang++ \
-  -DSTRIX_ENABLE_HIP_RUNTIME=ON \
-  -DSTRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON \
-  -DSTRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE=ON \
-  -DSTRIX_USE_OPENSSL_SHA256=ON -DBUILD_TESTING=ON
-ninja -C build strix-hip-decode-token
-./build/strix-hip-decode-token Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf $(cat prompt.ids) --generate 256
-```
-
-The run prints a JSON receipt with token IDs and timing. Add `--print-effective-config` to see the resolved
-configuration before any device work. With the [drafter bundle](docs/engine/speculative/mtp-native-cli.md#default-mtp-drafter-bundle)
-beside the model this command decodes with exact MTP speculation; without it, or with
-`--no-mtp` / `STRIX_MTP=0`, it decodes the same tokens one at a time.
-
-Pair (DeepSeek). Two nodes with 128 GB each and two USB4 cables. Run on both nodes, with `--rank 1` and the other
-address on the second one:
-
-```bash
-scripts/pair/ds41-pair init --rank 0 --peer user@node-b --model-dir /path/to/models
-scripts/pair/ds41-pair check && scripts/pair/ds41-pair driver && scripts/pair/ds41-pair build && scripts/pair/ds41-pair fetch
-scripts/pair/ds41-pair run --both    # rank 0 only
-scripts/pair/ds41-pair smoke         # rank 0 only
-```
-
-The script prints root steps and never runs them silently. Details: [pair setup](docs/pair-setup.md).
-Every engine's build and launch command: [getting started](docs/getting-started/README.md).
-
-<a id="models"></a>
-
-## Model matrix
-
-`fast` selects qualified options for the regime. `quality` uses a higher-precision pack where one exists.
-
-| Model | Single / pair | Profiles | Memory | Weights |
-|---|---|---|---|---|
-| Qwen3.8-Flash-Next (UD-Q4_K_XL) | single, two replicas behind a router or opt-in pair prefill | MTP with drafter bundle; automatic prefill; `fast` | 111 GB weights on a 128 GB node | [UD-Q4_K_XL GGUF](https://huggingface.co/hyukudan/Qwen3.8-Flash-Next-GGUF-mirror) (mirror of `unsloth`, read as published); [distilled Q8_0 MTP draft head](https://huggingface.co/hyukudan/Qwen3.8-Flash-Next-MTP-distillG-Q8_0) |
-| Qwen3.8-27B (IU4 GGUF) | single or TP pair, opt-in HIP build | FAST model preset, EXACT reference, route-specific TURBO | 128 GB per node | [GGUF contract](docs/models/qwen3.8-27b/README.md) |
-| Hy4-flash (Q4_K_M GGUF) | single or USB4 pair, experimental HIP build | FAST default; BASE reference | 128 GB per node | [two-part GGUF](docs/models/hy4-flash/README.md#pack) |
-| DeepSeek V4.1 Flash (2-bit experts, 6.5-bit trellis dense) | pair over USB4 | FAST model preset, EXACT reference | 2 x 128 GB | [expert GGUF](https://huggingface.co/hyukudan/deepseek-v4.1-flash-gguf-mirror), [dense overlay](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1017-strix-dense-U6), [trellis packs](https://huggingface.co/hyukudan/DeepSeek-V4.1-Flash-1017-strix-trellis-EXL3) |
-| MiniMax M3.1 Flash (EXL3 3.06 bpw) | pair TP2 | FAST model preset, EXACT reference | 2 x 128 GB | [EXL3 3.06 bpw](https://huggingface.co/hyukudan/MiniMax-M3.1-Flash-EXL3-EAQ-v1-3.06-bpw-mirror) (mirror of `Mia-AiLab`, with our EXL3 draft); [draft source](https://huggingface.co/hyukudan/MiniMax-M3.1-Flash-DFlash2-mirror) |
-| GLM-5.3 Flash (EXL3 4.05 bpw) | pair TP2 | FAST model preset, EXACT reference, TURBO with admitted WMMA prefill | 2 x 128 GB | [EXL3 4.05 bpw](https://huggingface.co/hyukudan/GLM-5.3-Flash-exl3-mirror) (mirror of `turboderp`) |
-| Inkling 2 Mini | single HIP or CUDA, or served replicas | EXACT model preset, FAST and TURBO by regime | Budget at load | [Checkpoint and route details](docs/models/inkling2-mini/README.md) |
-| ERNIE 5.5 Flash Preview | HIP pair | EXACT model preset, automatic admitted drafting | Budget per rank | [Pair and assets](docs/models/ernie-5.5-flash-preview/device-pair.md) |
-| Nemotron 3.5 Bolt E4B (Q4_K_M; EXL3 for `quality`) | single, opt-in build; opt-in pair prefill (`STRIX_G4_PAIR=1`) | exact default; `fast`; `quality` | 128 GB per node | official Q4_K_M GGUF (not mirrored by us); [EXL3 pack](https://huggingface.co/hyukudan/Nemotron-3.5-Bolt-E4B-EXL3); [MTP drafter](https://huggingface.co/hyukudan/Nemotron-3.5-Bolt-E4B-MTP-Drafter) |
-| MiniMax H3 (audio + video) | single or pair, opt-in build | dense reference; FAST levers each with its own flag | 128 GB per node | not published by us; upstream [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3/tree/54472221d27c695fca9621b0c3ed52f06c4af707) ([files](docs/models/minimax-h3/README.md#install-and-run)) |
-| MiniMax-H3-Image (int8 or W4A8) | single or pair (`strix-h3-image`), opt-in build | GPU VAE; `--parallel sequence` for one image, `request` for several | 128 GB per node | not published by us; upstream [Comfy-Org/MiniMax-H3-Image](https://huggingface.co/Comfy-Org/MiniMax-H3-Image/tree/0bb149f51e3156ed4b90dd45d5620346bfe1df8f) |
-
-Our weights on Hugging Face: [huggingface.co/hyukudan](https://huggingface.co/hyukudan). Mirrors keep the upstream files; revisions, file names and licenses: [models and provenance](docs/reproduce.md#models-and-provenance).
-
-<a id="discrete-gpu"></a>
-
-Optional RTX PRO 6000 (96 GB) routes: DeepSeek standalone, DeepSeek RTX + pair, Qwen prefill offload, Qwen serve and
-GLM on one card (draft). See [using a discrete GPU](docs/discrete-gpu.md).
-
-Every switch, its default and when other hardware wants a different value: [toggles](docs/toggles.md).
-Optional quality levers (off by default, EXACT unchanged): [adaptive depth and selective lookahead](docs/quality/adaptive-depth.md).
-
 ## Image input
 
-DeepSeek V4.1 on the two-node pair accepts images in OpenAI-style chat completions. Add an `image_url` part to a user
-message. It is off by default: start the server with `--vision <vision GGUF>` on rank 0, together with
-`--prefill-path device`.
+One shared vision runtime serves every family, and a model supplies only an adapter. DeepSeek V4.1 on the
+two-node pair is the route that has run on the device. It accepts images in OpenAI-style chat completions: add
+an `image_url` part to a user message. It is off by default. Start the server with `--vision <vision GGUF>` on
+rank 0, together with `--prefill-path device`.
 
 ```bash
 curl http://localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
@@ -430,8 +633,11 @@ curl http://localhost:8080/v1/chat/completions -H 'Content-Type: application/jso
     {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}]}]}'
 ```
 
-Limits: PNG and JPEG only; images over the row budget, video, and image requests with `session_id` are refused. Other
-models do not take images yet. Details: [image input](docs/engine/vision.md).
+Limits: PNG and JPEG only; images over the row budget, video, and image requests with `session_id` are refused.
+`strix-serve --vision FILE` passes the tower to the Qwen4, GLM-5.3 and Inkling 2 Mini servers. Those bindings
+pass their host tests and still need their device run, so treat them as drafts. MiniMax, ERNIE, Nemotron and
+Hy4-flash do not take images. Details: [image input](docs/engine/vision.md) ·
+[adapters](docs/engine/vision-adapters.md).
 
 ## How it works
 
@@ -443,20 +649,20 @@ models do not take images yet. Details: [image input](docs/engine/vision.md).
   Wide verify and prefill use the matrix-core and integer paths ([regime rule](docs/toggles.md#the-regime-rule)).
 - Verified speculation includes a per-regime drafter selector on eligible routes. See the [drafter selector](docs/architecture/09-speculative-decoding.md#per-regime-drafter-selector) and [tier defaults](docs/toggles.md#profiles-and-automatic-admission).
 - The pair uses direct USB4 for tensor parallelism (TP2) or a layer pipeline depending on the engine ([pair](docs/pair.md)).
-- Every default has a measured gain and an off switch ([optimizations](docs/optimizations.md)).
+- Every default-on lever has an off switch, and its evidence is recorded ([optimizations](docs/optimizations.md)).
 - Adding a model: [docs/engine/adding-a-model.md](docs/engine/adding-a-model.md).
 - Map of the shared cores and which model uses each: [docs/engine/shared-cores.md](docs/engine/shared-cores.md).
 - Native low-bit weight format for Strix Halo: [rot-lut4 / rot-lut6](docs/formats/rot-lut.md) (rotated rows, per-matrix
-  level table, quarter-octave tiers, checkpoint-bound packs). Pack tools and kernels are in place; engine binding and
-  the quality gate are pending.
+  level table, quarter-octave tiers, checkpoint-bound packs). Pack tools, kernels and opt-in engine bindings are in
+  place; the quality gate is pending.
 
 ## Documentation
 
 | Topic | Docs |
 |---|---|
 | Start | [getting started](docs/getting-started/README.md) · [engine reference](docs/getting-started/engine-reference.md) · [reproduce](docs/reproduce.md) |
-| Models | [Qwen Flash-Next](docs/models/qwen3.8/README.md) · [Qwen 27B](docs/models/qwen3.8-27b/README.md) · [Hy4-flash](docs/models/hy4-flash/README.md) · [DeepSeek](docs/models/deepseek-v4.1/README.md) · [MiniMax](docs/models/minimax-m3.1/README.md) · [GLM](docs/models/glm-5.3/README.md) · [Nemotron](docs/models/nemotron-3.5-bolt-e4b/README.md) · [MiniMax H3](docs/models/minimax-h3/README.md) · [families](docs/models/model-families.md) |
-| Pair and serving | [pair](docs/pair.md) · [pair setup](docs/pair-setup.md) · [serving](docs/serving.md) · [discrete GPU](docs/discrete-gpu.md) |
+| Models | [Qwen4](docs/models/qwen4-35b-a3b.md) · [Inkling 2 Mini](docs/models/inkling2-mini/README.md) · [ERNIE](docs/models/ernie-5.5-flash-preview/device-pair.md) · [Qwen Flash-Next](docs/models/qwen3.8/README.md) · [Qwen 27B](docs/models/qwen3.8-27b/README.md) · [Hy4-flash](docs/models/hy4-flash/README.md) · [DeepSeek](docs/models/deepseek-v4.1/README.md) · [MiniMax](docs/models/minimax-m3.1/README.md) · [GLM](docs/models/glm-5.3/README.md) · [Nemotron](docs/models/nemotron-3.5-bolt-e4b/README.md) · [MiniMax H3](docs/models/minimax-h3/README.md) · [families](docs/models/model-families.md) |
+| Pair and serving | [pair](docs/pair.md) · [router](docs/router.md) · [two-node inference](docs/engine/serve/two-node.md) · [pair setup](docs/pair-setup.md) · [serving](docs/serving.md) · [discrete GPU](docs/discrete-gpu.md) |
 | Weight formats | [rot-lut4 / rot-lut6](docs/formats/rot-lut.md) · [weight formats](docs/engine/weight-formats.md) · [trellis (EXL3) codec](docs/engine/kernels/trellis-codec.md) · [calibrated low-bit packs](docs/engine/lowbit-calibration.md) |
 | Switches | [toggles](docs/toggles.md) · [optimizations](docs/optimizations.md) ([JSON](docs/optimizations.json)) |
 | Numbers | [performance](docs/performance.md) · [measured gains](docs/measured-gains.md) · [methodology](docs/methodology.md) |

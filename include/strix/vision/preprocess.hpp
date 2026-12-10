@@ -114,6 +114,28 @@ struct Patches {  // [grid_h * grid_w][3 * temporal * patch * patch]; feature or
 
 // Runs fn(0..count-1) on up to max_threads host threads (0 = hardware concurrency, capped at count). The first
 // exception thrown by fn is rethrown after every worker has stopped.
+// A call made from inside a parallel_for / parallel_rows worker runs on the calling thread (no nested fan-out).
 void parallel_for(std::size_t count, unsigned max_threads, const std::function<void(std::size_t)>& fn);
+
+// fn(begin, end) over disjoint ranges that cover [0, count), on up to preprocess_threads() host threads; one call
+// fn(0, count) when count * work_per_item is under 2^18 units per thread or the cap is 1. For passes whose every
+// output element is computed from the inputs alone (resize rows, normalisation, patch rows): the values cannot depend
+// on the split, so the result is bit-identical to the single-threaded pass.
+void parallel_rows(std::size_t count, std::size_t work_per_item, const std::function<void(std::size_t, std::size_t)>& fn);
+
+// Host threads of the preprocessing passes on this thread: the ThreadCap in scope, else the hardware concurrency
+// (at most 16).
+[[nodiscard]] unsigned preprocess_threads() noexcept;
+// Scoped cap of the calling thread's preprocessing fan-out (1 = single-threaded; 0 = no cap).
+class ThreadCap {
+public:
+    explicit ThreadCap(unsigned threads) noexcept;
+    ~ThreadCap();
+    ThreadCap(const ThreadCap&) = delete;
+    ThreadCap& operator=(const ThreadCap&) = delete;
+
+private:
+    unsigned previous_;
+};
 
 }  // namespace strix::vision

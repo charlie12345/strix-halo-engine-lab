@@ -154,23 +154,26 @@ Image resize(const Image& im, int ow, int oh, Resampler r) {
         mid.width = ow;
         mid.height = ih;
         mid.rgb.resize(std::size_t(ow) * std::size_t(ih) * 3);
-        for (int y = 0; y < ih; ++y) {
-            const std::uint8_t* row = im.rgb.data() + std::size_t(y) * std::size_t(iw) * 3;
-            std::uint8_t* out = mid.rgb.data() + std::size_t(y) * std::size_t(ow) * 3;
-            for (int xx = 0; xx < ow; ++xx, out += 3) {
-                const std::int32_t* k = c.weight.data() + std::size_t(xx) * std::size_t(c.ksize);
-                const std::uint8_t* p = row + std::size_t(c.first[std::size_t(xx)]) * 3;
-                std::int32_t s0 = 1 << (kPrecisionBits - 1), s1 = s0, s2 = s0;
-                for (int x = 0, n = c.count[std::size_t(xx)]; x < n; ++x, p += 3) {
-                    s0 += p[0] * k[x];
-                    s1 += p[1] * k[x];
-                    s2 += p[2] * k[x];
+        // Rows are independent (integer arithmetic per output sample): any split of the rows gives the same bytes.
+        parallel_rows(std::size_t(ih), std::size_t(ow) * std::size_t(c.ksize) * 3, [&](std::size_t y0, std::size_t y1) {
+            for (std::size_t y = y0; y < y1; ++y) {
+                const std::uint8_t* row = im.rgb.data() + y * std::size_t(iw) * 3;
+                std::uint8_t* out = mid.rgb.data() + y * std::size_t(ow) * 3;
+                for (int xx = 0; xx < ow; ++xx, out += 3) {
+                    const std::int32_t* k = c.weight.data() + std::size_t(xx) * std::size_t(c.ksize);
+                    const std::uint8_t* p = row + std::size_t(c.first[std::size_t(xx)]) * 3;
+                    std::int32_t s0 = 1 << (kPrecisionBits - 1), s1 = s0, s2 = s0;
+                    for (int x = 0, n = c.count[std::size_t(xx)]; x < n; ++x, p += 3) {
+                        s0 += p[0] * k[x];
+                        s1 += p[1] * k[x];
+                        s2 += p[2] * k[x];
+                    }
+                    out[0] = clip8(s0);
+                    out[1] = clip8(s1);
+                    out[2] = clip8(s2);
                 }
-                out[0] = clip8(s0);
-                out[1] = clip8(s1);
-                out[2] = clip8(s2);
             }
-        }
+        });
         src = &mid;
     }
     if (oh == ih) return *src;
@@ -180,18 +183,20 @@ Image resize(const Image& im, int ow, int oh, Resampler r) {
     dst.height = oh;
     dst.rgb.resize(std::size_t(ow) * std::size_t(oh) * 3);
     const std::size_t stride = std::size_t(ow) * 3;
-    std::vector<std::int32_t> acc(stride);
-    for (int yy = 0; yy < oh; ++yy) {
-        const std::int32_t* k = c.weight.data() + std::size_t(yy) * std::size_t(c.ksize);
-        std::fill(acc.begin(), acc.end(), 1 << (kPrecisionBits - 1));
-        const std::uint8_t* p = src->rgb.data() + std::size_t(c.first[std::size_t(yy)]) * stride;
-        for (int y = 0, n = c.count[std::size_t(yy)]; y < n; ++y, p += stride) {
-            const std::int32_t w = k[y];
-            for (std::size_t i = 0; i < stride; ++i) acc[i] += p[i] * w;
+    parallel_rows(std::size_t(oh), stride * std::size_t(c.ksize), [&](std::size_t y0, std::size_t y1) {
+        std::vector<std::int32_t> acc(stride);  // one accumulator row per range
+        for (std::size_t yy = y0; yy < y1; ++yy) {
+            const std::int32_t* k = c.weight.data() + yy * std::size_t(c.ksize);
+            std::fill(acc.begin(), acc.end(), 1 << (kPrecisionBits - 1));
+            const std::uint8_t* p = src->rgb.data() + std::size_t(c.first[yy]) * stride;
+            for (int y = 0, n = c.count[yy]; y < n; ++y, p += stride) {
+                const std::int32_t w = k[y];
+                for (std::size_t i = 0; i < stride; ++i) acc[i] += p[i] * w;
+            }
+            std::uint8_t* out = dst.rgb.data() + yy * stride;
+            for (std::size_t i = 0; i < stride; ++i) out[i] = clip8(acc[i]);
         }
-        std::uint8_t* out = dst.rgb.data() + std::size_t(yy) * stride;
-        for (std::size_t i = 0; i < stride; ++i) out[i] = clip8(acc[i]);
-    }
+    });
     return dst;
 }
 
@@ -222,17 +227,19 @@ std::vector<float> resize_bilinear_f32(const float* rgb, int h, int w, int oh, i
     if (rgb == nullptr || h <= 0 || w <= 0 || oh <= 0 || ow <= 0) bad("bilinear resize arguments");
     const auto th = taps(h, oh), tw = taps(w, ow);
     std::vector<float> out(std::size_t(oh) * std::size_t(ow) * 3);
-    for (int y = 0; y < oh; ++y)
-        for (int x = 0; x < ow; ++x)
-            for (int c = 0; c < 3; ++c) {
-                const auto at = [&](int yy, int xx) {
-                    return rgb[(std::size_t(yy) * std::size_t(w) + std::size_t(xx)) * 3 + std::size_t(c)];
-                };
-                const std::size_t sy = std::size_t(y), sx = std::size_t(x);
-                const float r0 = at(th.i0[sy], tw.i0[sx]) * tw.w0[sx] + at(th.i0[sy], tw.i1[sx]) * tw.w1[sx];
-                const float r1 = at(th.i1[sy], tw.i0[sx]) * tw.w0[sx] + at(th.i1[sy], tw.i1[sx]) * tw.w1[sx];
-                out[(sy * std::size_t(ow) + sx) * 3 + std::size_t(c)] = r0 * th.w0[sy] + r1 * th.w1[sy];
-            }
+    parallel_rows(std::size_t(oh), std::size_t(ow) * 12, [&](std::size_t y0, std::size_t y1) {
+        for (std::size_t sy = y0; sy < y1; ++sy)
+            for (int x = 0; x < ow; ++x)
+                for (int c = 0; c < 3; ++c) {
+                    const auto at = [&](int yy, int xx) {
+                        return rgb[(std::size_t(yy) * std::size_t(w) + std::size_t(xx)) * 3 + std::size_t(c)];
+                    };
+                    const std::size_t sx = std::size_t(x);
+                    const float r0 = at(th.i0[sy], tw.i0[sx]) * tw.w0[sx] + at(th.i0[sy], tw.i1[sx]) * tw.w1[sx];
+                    const float r1 = at(th.i1[sy], tw.i0[sx]) * tw.w0[sx] + at(th.i1[sy], tw.i1[sx]) * tw.w1[sx];
+                    out[(sy * std::size_t(ow) + sx) * 3 + std::size_t(c)] = r0 * th.w0[sy] + r1 * th.w1[sy];
+                }
+    });
     return out;
 }
 

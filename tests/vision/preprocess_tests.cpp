@@ -4,6 +4,7 @@
 
 #include "strix/vision/preprocess.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -12,6 +13,8 @@
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -434,6 +437,104 @@ void identity_tests() {
 
 }  // namespace
 
+// The threaded passes against the single-threaded ones, bit for bit: resize (both axes, each filter, up and down),
+// the float bilinear resize, the three normalisations and patchify, at sizes that do split across threads; a nested
+// call stays on its caller's thread and an exception of one range is rethrown.
+void threading_tests() {
+    Image big;
+    big.width = 1531;
+    big.height = 1117;
+    big.rgb.resize(big.pixels() * 3);
+    std::uint32_t x = 12345U;
+    for (auto& v : big.rgb) {
+        x = x * 1664525U + 1013904223U;
+        v = std::uint8_t(x >> 24U);
+    }
+    const auto with_threads = [](unsigned threads, const auto& fn) {
+        const ThreadCap cap(threads);
+        return fn();
+    };
+    check(with_threads(1, [] { return preprocess_threads(); }) == 1U && with_threads(7, [] { return preprocess_threads(); }) == 7U &&
+              preprocess_threads() >= 1U,
+          "thread cap is scoped");
+    struct Target { int w, h; };
+    for (const Filter f : {Filter::bilinear, Filter::bicubic, Filter::lanczos})
+        for (const bool antialias : {true, false})
+            for (const Target t : {Target{1022, 742}, Target{2044, 1484}, Target{1531, 700}, Target{448, 1117}, Target{97, 53}}) {
+                const Resampler r{f, antialias};
+                const Image one = with_threads(1, [&] { return resize(big, t.w, t.h, r); });
+                for (const unsigned threads : {2U, 3U, 8U, 0U}) {
+                    const Image many = with_threads(threads, [&] { return resize(big, t.w, t.h, r); });
+                    check(same(one, many), "threaded resize equals single-threaded " + std::to_string(t.w) + "x" + std::to_string(t.h) +
+                                               " threads " + std::to_string(threads));
+                }
+            }
+    const std::array<float, 3> mean{0.48145466F, 0.4578275F, 0.40821073F}, stdv{0.26862954F, 0.26130258F, 0.27577711F};
+    const auto bits = [](const std::vector<float>& a, const std::vector<float>& b) {
+        return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](float p, float q) {
+            return std::bit_cast<std::uint32_t>(p) == std::bit_cast<std::uint32_t>(q);
+        });
+    };
+    const Image canvas = with_threads(1, [&] { return resize(big, 1456, 1008, Resampler{}); });  // multiples of 28
+    const auto n1 = with_threads(1, [&] { return normalize(canvas, mean, stdv); });
+    const auto d1 = with_threads(1, [&] { return normalize_div255(canvas, mean, stdv, true); });
+    const auto b1 = with_threads(1, [&] { return resize_bilinear_f32(n1.data(), canvas.height, canvas.width, 777, 1333); });
+    auto i1 = n1;
+    with_threads(1, [&] { normalize_inplace(i1, mean, stdv); return 0; });
+    for (const PatchSpec spec : {PatchSpec{14, 2, 2}, PatchSpec{14, 1, 1}, PatchSpec{28, 1, 2}}) {
+        const float* frame = n1.data();
+        const Patches p1 = with_threads(1, [&] { return patchify(std::span<const float* const>(&frame, 1), canvas.height, canvas.width, spec); });
+        for (const unsigned threads : {2U, 5U, 0U}) {
+            const Patches pn = with_threads(threads, [&] { return patchify(std::span<const float* const>(&frame, 1), canvas.height, canvas.width, spec); });
+            check(pn.grid_h == p1.grid_h && pn.grid_w == p1.grid_w && pn.feature == p1.feature && bits(pn.data, p1.data),
+                  "threaded patchify equals single-threaded, patch " + std::to_string(spec.patch) + " threads " + std::to_string(threads));
+        }
+    }
+    for (const unsigned threads : {2U, 5U, 0U}) {
+        check(bits(with_threads(threads, [&] { return normalize(canvas, mean, stdv); }), n1), "threaded normalize");
+        check(bits(with_threads(threads, [&] { return normalize_div255(canvas, mean, stdv, true); }), d1), "threaded normalize_div255");
+        check(bits(with_threads(threads, [&] { return resize_bilinear_f32(n1.data(), canvas.height, canvas.width, 777, 1333); }), b1),
+              "threaded float bilinear resize");
+        auto in = n1;
+        with_threads(threads, [&] { normalize_inplace(in, mean, stdv); return 0; });
+        check(bits(in, i1), "threaded normalize_inplace");
+    }
+    // Ranges are disjoint and cover [0, count) exactly once; small work stays on one call.
+    for (const std::size_t count : {std::size_t{1}, std::size_t{7}, std::size_t{1000}, std::size_t{4099}}) {
+        std::vector<std::atomic<int>> seen(count);
+        std::atomic<int> calls{0};
+        with_threads(8, [&] {
+            parallel_rows(count, std::size_t{1} << 20U, [&](std::size_t b, std::size_t e) {
+                ++calls;
+                for (std::size_t i = b; i < e; ++i) ++seen[i];
+            });
+            return 0;
+        });
+        bool once = true;
+        for (const auto& s : seen) once = once && s.load() == 1;
+        check(once && calls.load() == int(std::min<std::size_t>(count, 8U)), "parallel_rows covers every item once");
+    }
+    int small_calls = 0;
+    parallel_rows(1000, 1, [&](std::size_t b, std::size_t e) { small_calls += b == 0 && e == 1000 ? 1 : 100; });
+    check(small_calls == 1, "small work is one call on the caller's thread");
+    // Nested fan-out runs on the worker that asked for it.
+    std::atomic<int> nested_ranges{0};
+    parallel_for(4, 4, [&](std::size_t) {
+        parallel_rows(64, std::size_t{1} << 20U, [&](std::size_t b, std::size_t e) { nested_ranges += b == 0 && e == 64 ? 1 : 100; });
+    });
+    check(nested_ranges.load() == 4, "nested parallel_rows does not fan out again");
+    bool thrown = false;
+    try {
+        const ThreadCap cap(4);
+        parallel_rows(64, std::size_t{1} << 20U, [&](std::size_t b, std::size_t) {
+            if (b != 0) throw std::runtime_error("range failed");
+        });
+    } catch (const std::runtime_error&) {
+        thrown = true;
+    }
+    check(thrown, "an exception of one range is rethrown");
+}
+
 int main(int argc, char** argv) {
 #if defined(_MSC_VER)
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
@@ -451,6 +552,7 @@ int main(int argc, char** argv) {
         target_tests();
         patch_tests();
         identity_tests();
+        threading_tests();
     } catch (const std::exception& e) {
         std::printf("FAIL: unexpected exception: %s\n", e.what());
         ++g_failures;

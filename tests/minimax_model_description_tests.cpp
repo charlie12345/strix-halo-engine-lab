@@ -72,7 +72,7 @@ void parser_tests() {
     for (const char* bad : {"x=1\nx=2", "[x]\na=1\n[x]\nb=2", "x=1\n[x]\na=2", "x.a=1\nx=2", "[x.a]\nb=1\n[x]\na=2",
                             "x=", "x=01", "x=1.", "x=.1", "x=1e", "x=1e+", "x=nan", "x=inf", "x=1e999", "x=9223372036854775808",
                             "x=0x10", "x=1_000", "x=tru", "x=\"bad\\q\"", "x=\"end", "x=[1", "x=[,1]", "x=[1 2]", "x=1 junk", "x={a=1,a=2}", "x={a=1,}",
-                            "[[x]]", "[x] junk", "[x", "x..a=1", ".x=1", "x.=1", "\"x\"=1", "x=\"a\"\nx.a=2"})
+                            "[[x]]", "[x] junk", "[x", "x..a=1", ".x=1", "x.=1", "\"\"=1", "'x'=1\nx=2", "x=\"a\"\nx.a=2"})
         refuses<std::invalid_argument>([&] { (void)md::parse(std::string("schema=\"strix-model/v1\"\n") + bad); }, "model description");
 }
 std::map<std::string, md::Value> flatten(const md::ModelDescription& model) {

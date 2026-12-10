@@ -31,9 +31,22 @@ curl http://localhost:8080/v1/chat/completions -H 'Content-Type: application/jso
 
 ## GLM-5.3 Flash
 
-The image tower is a separate GGUF projector file (`clip.projector_type = glm5v`, FP32 / FP16 / BF16 storage). It
-runs on the CPU, on the shared FP32 host reference, ahead of the run: `strix-glm5-vision` writes the projected rows
-of an image to an embed rows file, and both ranks read that file, so they splice the same bytes.
+The image tower is a separate GGUF projector file (`clip.projector_type = glm5v`, FP32 / FP16 / BF16 storage). For
+a command-line run it is encoded ahead of the run: `strix-glm5-vision` (CPU, the shared FP32 host reference) writes
+the projected rows of an image to an embed rows file, and both ranks read that file, so they splice the same bytes.
+
+Tower placement (one shared rule, `include/strix/vision/tower_backend.hpp`):
+
+| Where | When | Rows identity |
+|---|---|---|
+| Shared FP32 host reference (CPU) | the exact profile (the default), `--profile quality`, `--baseline`, `STRIX_VISION_CPU=1`, a build without the HIP runner, a tower shape the runner does not take | `vision-ref-f32` |
+| Shared HIP runner (`vision::Encoder`, class FAST) | `strix-glm5-serve --profile fast` or `turbo` on a HIP build; `strix-glm5-vision-hip` | `vision-f16-v1` |
+
+The device tower is not bitwise the host reference. It has no device receipt for this family yet (see
+[gate status](vision-adapters.md#gate-status)); `STRIX_VISION_CPU=1` restores the host reference. The embed cache key
+and the rows file carry the identity, so rows of the two towers are never mixed. The server's startup line and
+`--print-effective-config` state the placement, its reason and the identity; a device tower's planned bytes are
+held back from rank 0's load admission.
 
 ```sh
 # 1. one image -> its rows (host only, no GPU; prints the number of rows)
@@ -117,6 +130,7 @@ Decode: 39-41 tok/s.
 |---|---|---|
 | `--vision FILE` | off | Server flag, rank 0 only. Needs `--prefill-path device`. |
 | `STRIX_VISION_RESIDENT` | 1 | `1`: the tower is uploaded at start; `0`: on the first image. |
+| `STRIX_VISION_CPU` | 0 | GLM: `1` keeps the image tower on the shared FP32 host reference where a device tower would run. |
 | `STRIX_VISION_CACHE_MIB` | 256 | Embed cache size; `0` disables storing. |
 
 See [toggles](../toggles.md).

@@ -4,8 +4,10 @@
 // rotary positions and a clamped SwiGLU MLP over 2x2-ordered patches, then a projector (2x2 merge linear, linear,
 // LayerNorm, GELU, clamped SwiGLU MLP) into the language width. This file declares only what is specific to the
 // family: the file contract, the tensor names, the canvas rule, the projector, the span and the identity that keys
-// caches. Every tower computation runs in the shared encoder (strix/vision/encoder.hpp, host reference: the device
-// towers refuse per-head q/k norm) and the shared preprocessing (strix/vision/preprocess.hpp).
+// caches. Every tower computation runs in the shared encoder (strix/vision/encoder.hpp: the FP32 host reference or
+// the HIP runner, which takes per-head q/k norm; the CUDA tower refuses it) and the shared preprocessing
+// (strix/vision/preprocess.hpp). The projector's own steps (merge, norm, activations) run on the host through
+// DenseOps::linear on either backend.
 //
 // Provenance: the file contract (metadata keys, tensor names) is that of the format's writer, see the GLM-5.3 Flash
 // image tower row of docs/reference/sources-ledger.md. No source is copied.
@@ -115,6 +117,9 @@ public:
     // Image rows of a width x height image: (canvas / cell) squared per axis, as layout() will state them.
     std::uint64_t rows_for_size(int width, int height) const override;
     std::vector<std::pair<vision::Tensor, vision::Tensor>> projector_linears() const override;
+    // The projector's merge, norm and activations run on the host (project_f32) and only its linears reach the
+    // backend: the device runner's identity must not claim a device projector chain.
+    vision::EncoderOptions device_options() const override;
     unsigned max_encoder_rows() const override;
 
     // The canvas and the image inside it. Each canvas side is the image side rounded up to a multiple of the cell

@@ -169,6 +169,7 @@ The tables below list the curated flags. The full list of environment variables 
 | `--profile exact\|fast` | qwen (27B HIP decode and spec apps) | `exact` (= `default`) | Tier word; `exact` changes nothing. `fast` selects 64-row FAST wide prefill windows once its composite gate passes; until then it is pending (reported, not applied) unless `--allow-pending`. `--wide N` / `--prefill-rows N` win over the word. | Pair app: not bound (its `--wide 512` is already the FAST class). |
 | `--vision FILE` | deepseek serve (rank 0) | off | Image input: loads the vision GGUF and accepts `image_url` parts. Needs `--prefill-path device`. [Image input](engine/vision.md). | - |
 | `STRIX_VISION_RESIDENT` | deepseek serve | 1 | `1`: the image tower is uploaded at start; `0`: on the first image. | `0` to keep the memory free until an image arrives. |
+| `STRIX_VISION_CPU` | glm serve (rank 0), `strix-glm5-vision-hip` | 0 | `1`: the image tower runs on the shared FP32 host reference (`vision-ref-f32`) where the device tower (`--profile fast` / `turbo`, class FAST) would run. [Image input](engine/vision.md#glm-53-flash). | `1` to restore the reference rows. |
 | `STRIX_VISION_CACHE_MIB` | deepseek serve | 256 | Size of the image embed cache in MiB; `0` disables storing. | Larger when the same images repeat. |
 
 ### Decode, MTP and DSpark

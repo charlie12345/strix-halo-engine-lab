@@ -208,7 +208,8 @@ public:
     ReferenceEncoder(EncoderConfig, const EncoderWeights&, ReferenceRounding = {});  // the weights outlive the encoder
     EncoderOutput encode(const PatchGrid&, const PositionInputs&) override;
     void linear(const Tensor& w, const Tensor& bias, const float* x, std::size_t rows, float* y) override;
-    const char* arithmetic() const override { return rounding_.any() ? "vision-ref-f32-rounded" : "vision-ref-f32"; }
+    static constexpr const char* kArithmetic = "vision-ref-f32";  // the FP32 oracle (no diagnostic rounding)
+    const char* arithmetic() const override { return rounding_.any() ? "vision-ref-f32-rounded" : kArithmetic; }
 
 private:
     EncoderConfig cfg_;
@@ -268,6 +269,11 @@ struct EncoderOptions {
     // forms.packed_project that layout runs the host graph, so effective_arithmetic() leaves the device projector
     // suffix out. A family with the raster projector keeps false.
     bool packed_cell_projector = false;
+    // The family's projector never calls merge_project(): its own steps run on the host and only its linears go
+    // through DenseOps::linear() (the GLM projector: merge, norm, activations on the host). Identity only (no kernel
+    // reads it): no device projector chain runs for such a family, so effective_arithmetic() leaves both projector
+    // suffixes out whatever the projector switches say.
+    bool host_projector = false;
 };
 // Device bytes of one tower, exact for the runner: what a family reports to its memory budget before admission.
 struct EncoderPlan {
@@ -316,7 +322,8 @@ public:
     static bool project_packed_device();
     // Identity of everything that changes the rows this runner produces: the attention terms (1 or 2), split
     // activations ("-split-v1"), the key order ("-keys-v1"), the projector placement ("-project-device-f64-v1", only
-    // when the device chain runs: not for a packed-cell projector on the host graph) and the
+    // when the device chain runs: not for a packed-cell projector on the host graph, never for a family whose
+    // projector runs its own host steps, EncoderOptions::host_projector) and the
     // packed-cell device projector ("-packed-v1"). Two option sets with other bits never share a string, so they
     // never share an EmbedCache key. The strings of the incumbent option sets without split activations are
     // unchanged. The pointer stays valid for the process. Also available in host-only builds.

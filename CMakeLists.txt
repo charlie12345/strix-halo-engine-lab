@@ -8764,7 +8764,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         src/deepseek41/serve/batch_forward_load.hip
         src/deepseek41/serve/batch_forward_verify.hip)
     target_link_libraries(strix_ds41_batch_forward PUBLIC strix_hip_logprob strix_hip_token_sampling PRIVATE strix_core)
-    target_link_libraries(strix_ds41_batch_forward PUBLIC strix_ds41_xport strix_ds41_prepared_load strix_ds41_layer_hip strix_ds41_attention_hip strix_ds41_runtime strix_dist strix_ds41_trellis_hip strix_ds41_pipeline)
+    target_link_libraries(strix_ds41_batch_forward PUBLIC strix_ds41_xport strix_ds41_prepared_load strix_ds41_layer_hip strix_ds41_attention_hip strix_ds41_runtime strix_dist strix_ds41_trellis_hip strix_ds41_pipeline strix_hip_rot_lut)
     target_include_directories(strix_ds41_batch_forward PUBLIC include "${STRIX_HIP_INCLUDE_DIR}")
     list(APPEND strix_ds41_hip_targets strix_ds41_batch_forward)
     add_executable(strix-deepseek41-batch apps/deepseek41_batch_main.cpp)

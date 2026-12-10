@@ -48,7 +48,10 @@ with identical ids. `=0` restores the separate launches. `STRIX_HIP_STEP_PROLOGU
 grouped glue into the step. Its fused kernel called the step binding out of line, which kept the kernel arguments in
 private memory. On gfx1151 it used 256 VGPRs and 480 bytes of scratch, and decode with it was 6.8 % slower. With the
 binding inlined, the kernel uses 244 VGPRs and no scratch, and every other kernel compiles to the same instructions.
-The prologue stays opt-in until a device A/B measures it.
+The device A/B on that kernel (gfx1151, EXACT, p5k prompt, 256 generated tokens, identical ids and logits) still
+loses: 8,669.4 ms with the prologue against 8,506.9 ms without, +1.9 %. The cause is the grouped glue, which runs
+serially in every work-group of the fused flash (`src/attn_core/prepared_gqa_glue_hip.hpp`). The prologue stays
+default off.
 
 ### Inkling 2 Mini HIP split residual schedule (turbo-wide plain, same bits)
 

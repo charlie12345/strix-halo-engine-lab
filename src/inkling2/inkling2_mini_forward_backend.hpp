@@ -2479,8 +2479,11 @@ private:
     mini_gpu::Buffer<unsigned> step_merge_tickets_{kKvHeads};
     // attention step prologue (one-row step, with the epilogue): the grouped glue inside the step's flash
     // (attn_core::PreparedGqaGlueDeferral); the clipped query and relative features go to these buffers.
-    // Default OFF pending its device A/B: the fused flash spilled on gfx1151 (256 VGPR, 480 B scratch; EXACT p5k
-    // decode +6.8 %) until bind_device_step was force-inlined (244 VGPR, no scratch, other kernels unchanged).
+    // Default OFF, measured: the fused flash spilled on gfx1151 (256 VGPR, 480 B scratch; EXACT p5k decode +6.8 %)
+    // until bind_device_step was force-inlined (244 VGPR, no scratch, other kernels unchanged). With the binding
+    // inlined its device A/B still loses: 8,669.4 vs 8,506.9 ms, +1.9 % (EXACT p5k, 256 tokens, same ids and
+    // logits). Cause: the grouped glue runs serially in every work-group of the fused flash
+    // (attn_core/prepared_gqa_glue_hip.hpp).
     // STRIX_HIP_STEP_PROLOGUE=1 opts in (the grouped glue launch otherwise).
     bool step_prologue_switch_ = env_flag_default_off("STRIX_HIP_STEP_PROLOGUE");
     mini_gpu::Buffer<float> step_query_{kQueryWidth};

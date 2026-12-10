@@ -3,7 +3,8 @@
 The Qwen4 converter takes a local BF16 release directory and writes a GGUF target.
 Use `--mtp-out FILE` to emit a separate MTP drafter. Keep the matching drafter with
 the selected target and check the effective configuration before comparing CLI and HTTP.
-Described-model loading uses `STRIX_QWEN_DESCRIBED_MODELS=qwen4-35b-a3b` where required.
+The HIP route admits this model without a switch, and its HTTP server reports the model name `qwen4-35b-a3b`
+(`--http-model-id NAME` overrides it). CUDA builds still require `STRIX_QWEN_DESCRIBED_MODELS=qwen4-35b-a3b`.
 See [two-node inference](../engine/serve/two-node.md#qwen4-replicas-and-paired-prefill)
 for replica admission and paired prefill.
 

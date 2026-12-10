@@ -61,8 +61,9 @@ mueve a otra réplica cuando la conexión fue rechazada, antes de enviar un solo
 cliente (502, o un stream que acaba sin su terminador) y nunca se reintenta, así que nada se genera dos veces.
 
 Capacidad de KV: las peticiones de generación reservan `tokens estimados x bytes de KV por token` en la réplica
-donde se colocan hasta que terminan, contra el `kv_bytes_free` que informa ese worker. La reserva es opcional: por
-defecto (`--kv-bytes-per-token 0`) la capacidad de KV no interviene en la colocación. `--kv-bytes-per-token N` fija
+donde se colocan hasta que terminan, contra el `kv_bytes_free` que informa ese worker. Por defecto (el preset `optimal`, abajo) se
+reserva el crédito publicado por los workers mientras todos los workers sanos lo publiquen;
+`--kv-bytes-per-token 0` (y `--preset incumbent`) deja la capacidad de KV fuera de la colocación. `--kv-bytes-per-token N` fija
 los bytes por token; `--kv-bytes-per-token worker` toma el valor que un worker publica en la capacidad de su estado
 (`kv_bytes_per_token`, el mayor entre las réplicas sanas) y no reserva nada mientras ninguno lo publique. Un worker
 publica `kv_bytes_per_token` y `kv_bytes_total` junto a `kv_bytes_free` cuando sirve desde un pool de KV
@@ -73,35 +74,35 @@ publican los tres campos (consulta `GET /api/status` en un worker). La estimaci�
 petición, así que con la reserva activa una petición mayor que el KV libre de todos los workers recibe un 503. Una sesión con nombre
 recibe un 503 reintentable mientras su réplica, sana, no tenga sitio.
 
-## Políticas opcionales
+## Políticas de colocación
 
-Las políticas siguientes están implementadas y cubiertas por pruebas de host. Aún no tienen cualificación en
-dispositivo, así que cada una está **desactivada por defecto** y tiene su propio interruptor; la colocación por
-defecto de arriba es la vigente. Activar una solo cambia dónde y cuándo se reenvía una petición, nunca lo que
-calcula un worker.
+Las políticas siguientes están cubiertas por pruebas de host y por un recibo de dispositivo de dos nodos. El preset
+por defecto (`optimal`) activa el trabajo por precio, la guarda de réplica libre y el tope de slots; cada una
+conserva su propio interruptor de apagado, y `--preset incumbent` recupera la colocación anterior completa. Una
+política solo cambia dónde y cuándo se reenvía una petición, nunca lo que calcula un worker.
 
-| Interruptor | Desactivado (por defecto) | Activado |
+| Interruptor | Desactivado (`--preset incumbent`) | Activado |
 |---|---|---|
 | `--work-aware` / `--work-aware=tokens` | cuenta peticiones | suma de las estimaciones de tokens pendientes por réplica (el significado anterior de `--work-aware`) |
 | `--work-aware=priced` | cuenta peticiones | milisegundos esperados a partir de dos libros y dos estimadores en vivo (abajo) |
 | `--idle-peer-guard` | una réplica ocupada conserva una petición con prefijo compartido | una réplica libre la toma, salvo que la ocupada siga siendo claramente más barata (abajo) |
 | `--slot-cap` | reenvía por encima del `slots_total` de un worker | nunca coloca más generaciones en un worker que su `slots_total`; el resto espera en la cola de admisión |
 
-`--no-work-aware`, `--no-idle-peer-guard` y `--no-slot-cap` declaran los valores por defecto de forma explícita.
+`--no-work-aware`, `--no-idle-peer-guard` y `--no-slot-cap` apagan una política del preset por defecto.
 
-### Un solo interruptor: `--preset optimal`
+### Un solo interruptor: `--preset optimal` (por defecto)
 
 `--preset optimal` activa a la vez las tres políticas de arriba: `--work-aware=priced --idle-peer-guard --slot-cap`.
 También usa el crédito de KV que publican los workers (`--kv-bytes-per-token worker`), pero solo mientras **todos**
 los workers sanos publiquen `kv_bytes_per_token` y `kv_bytes_free`. Si algún worker no publica ninguno de los dos,
 el router no reserva KV. Esto difiere de un `worker` explícito, que nunca elige un worker cuya KV libre se desconoce.
-`--preset incumbent` (el valor por defecto) nombra de forma explícita la colocación por defecto.
+`--preset incumbent` recupera la colocación anterior: cuenta peticiones, sin guarda, sin tope y sin reserva de KV.
 
 Un interruptor explícito de la misma política prevalece sobre el preset, en cualquier posición de la línea de
 órdenes. `--preset optimal --no-slot-cap` da el preset sin el tope.
 `--preset optimal --kv-bytes-per-token 0` da el preset sin reserva de KV, y
-`--kv-bytes-per-token worker` recupera el significado explícito más estricto. El preset es opcional. El valor por
-defecto sigue siendo `incumbent` hasta que un recibo de dispositivo de dos nodos cualifique el preset.
+`--kv-bytes-per-token worker` recupera el significado explícito más estricto. El preset es el valor por
+defecto desde que un recibo de dispositivo de dos nodos lo cualificó; `--preset incumbent` es su apagado.
 `GET /router/status` y `--print-effective-config` informan de `policy_preset` y `kv_reservation` (`off`, `config`,
 `worker` o `worker-if-every-worker-publishes`). Al arrancar, el router imprime la política resuelta en una línea
 `strix-router policy {...}`.
@@ -244,15 +245,15 @@ resuelve con el mismo resolver que la CLI de una sola petición de su familia.
 (0 = sin límite), `--block-bytes` (1024), `--affinity-entries` (4096), `--max-connections` (256),
 `--status-target` (`/api/status`), `--description` (ninguna: sin comprobación de admisión), `--profile` (el
 `presets.default` del modelo), `--kv-bytes-per-token` (0 = sin reserva de KV; `worker` = el valor publicado por los workers),
-`--preset` (`incumbent`) y los interruptores de política de la sección anterior. Las opciones con valor aceptan
+`--preset` (`optimal`) y los interruptores de política de la sección anterior. Las opciones con valor aceptan
 también `--nombre=valor`. `--print-effective-config` imprime la política resuelta como `router` (con
 `--description`, junto a la admisión de réplicas) y no arranca nada.
 
 ## Vuelta atrás
 
 Para `strix-router` y apunta los clientes de nuevo al servidor de un nodo. En los nodos no se cambió nada. Para
-volver a la colocación por defecto, reinicia el router sin los interruptores opcionales (o sin
-`--preset optimal`).
+volver a la colocación anterior, reinicia el router con `--preset incumbent` (o con el interruptor `--no-*` de
+una política).
 
 ## Límites
 

@@ -38,7 +38,7 @@ constexpr bool fused_inject_admitted(std::uint32_t pass_rows, std::uint32_t inje
     return top_k != 0U && hidden % 256U == 0U && inject_rows != 0U && inject_rows <= pass_rows;
 }
 
-// ---- PF-2 caller binding (STRIX_QPF2K_MOE_FUSED_INJECT=1, EXACT schedule, default off) ----
+// ---- PF-2 caller binding (STRIX_QPF2K_MOE_FUSED_INJECT, EXACT schedule, default on, =0 off) ----
 // A K-quant prompt pass that the prefill owner armed leaves its merge unlaunched and publishes this descriptor: the
 // operands of the standalone merge (the pass scratch's route slots, row statuses and CSR summary, a pass-owned copy of
 // the route weights) plus the routed row view the merge would have written. The folded HC inject + norm step that reads

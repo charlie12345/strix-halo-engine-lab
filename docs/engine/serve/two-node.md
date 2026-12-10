@@ -43,7 +43,6 @@ that host's rank and start its worker. Select a positive `--http-batch` cap
 for batched workers, or `--http-batch 0` for one serial request slot.
 
 ```sh
-export STRIX_QWEN_DESCRIBED_MODELS=qwen4-35b-a3b
 strix-serve --model qwen4-35b-a3b --asset ./qwen4.gguf --profile exact \
     --rank "$RANK" --pair-mode=auto --bind 0.0.0.0 --port 8080 \
     -- --transport usb4auto --context 8192 --http-batch 0
@@ -57,10 +56,10 @@ replica uses that worker's URL. The idle rank exits after its receipt.
 strix serve qwen4-35b-a3b --pair --replica http://NODE0:8080 --replica http://NODE1:8080 --port 9000
 ```
 
-The recommended two-node router launch adds the router policy preset. `--preset optimal` sets priced
+The two-node router launch uses the router policy preset `optimal` by default; the commands below state it. `--preset optimal` sets priced
 placement, the idle-peer guard, the slot cap and the workers' published KV credit, used only while every worker
-publishes it. The preset is opt-in. The default router placement is unchanged until a two-node device receipt
-qualifies the preset. Router options are forwarded from either launcher; see
+publishes it. A two-node device receipt qualified the preset as the default; `--preset incumbent` restores the
+earlier counting placement. Router options are forwarded from either launcher; see
 [launching from strix serve](../../router.md#launching-from-strix-serve---pair-and-strix-serve---pair):
 
 ```sh

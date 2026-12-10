@@ -10,12 +10,13 @@
 // standard-library only so the launcher library can validate names without linking the router.
 //
 // Presets (`--preset NAME`, also `--preset=NAME`):
-//   incumbent  the default placement: count requests, no idle-peer guard, no slot cap, no KV reservation.
-//   optimal    --work-aware=priced --idle-peer-guard --slot-cap, and the KV credit the workers publish, adopted only
+//   incumbent  the earlier placement: count requests, no idle-peer guard, no slot cap, no KV reservation.
+//   optimal    the default: --work-aware=priced --idle-peer-guard --slot-cap, and the KV credit the workers
+//              publish, adopted only
 //              while every healthy worker publishes it (`--kv-bytes-per-token worker` restricted so that a worker
 //              without a published layout is never excluded). An explicit switch of the same policy wins over the
 //              preset whatever its position on the command line, so `--preset optimal --no-slot-cap` is the preset
-//              without the cap. Opt-in: the default stays `incumbent` until a two-node device receipt promotes it.
+//              without the cap. `--preset incumbent` (and each `--no-*` switch) restores the earlier placement.
 
 #include <cstdint>
 #include <optional>
@@ -79,8 +80,8 @@ enum class Preset : std::uint8_t { incumbent, optimal };
 }
 
 [[nodiscard]] inline Preset parse_preset(std::string_view word) {
-    if (word == "optimal") return Preset::optimal;
-    if (word == "incumbent" || word == "default") return Preset::incumbent;
+    if (word == "optimal" || word == "default") return Preset::optimal;
+    if (word == "incumbent") return Preset::incumbent;
     throw std::invalid_argument("--preset: expected optimal or incumbent");
 }
 

@@ -122,6 +122,11 @@ reparto par 24/24 es la etapa más lenta. El corte predeterminado es ahora **23*
 de cortes (logits iguales bit a bit al prellenado en un nodo en todos los brazos): 32K 24:
 12.44/12.51/12.50 s, 23: 12.08, 22: 12.31, 21: 12.63/12.65, 20: 13.00; 128K 24: 49.36/50.15 s,
 23: 47.55/47.53.
+El contrato de 40 capas (Qwen4) usa por defecto el corte entero par **20** (también
+`cut-source=measured-default`): su recibo de dispositivo de dos nodos lo midió más rápido que el corte escalado 19
+a 32K y 128K, con tokens idénticos a un nodo. `STRIX_QWEN_PF_PIPE_CUT=19` restaura el corte escalado. Sin fijar,
+el transporte del par es la ruta host USB4 (`usb4auto`); `--transport usb4gpu` selecciona el intercambio de
+dispositivo.
 
 Contabilidad de etapas. El hilo de host de la etapa B vuelve de cada fragmento antes que el
 dispositivo, y la cola de dispositivo de cada fragmento (150-170 ms con fragmentos de 4,096

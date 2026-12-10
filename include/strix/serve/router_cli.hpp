@@ -24,7 +24,7 @@ struct RouterCommandLine {
     bool explicit_replica = false; // --placement replica
     bool print = false;            // --print-effective-config
     bool help = false;
-    router_options::Preset preset = router_options::Preset::incumbent;
+    router_options::Preset preset = router_options::Preset::optimal;
 };
 
 // Parses argv[1..] (`args` excludes the program name). The preset fills every policy whose own switch was not given;

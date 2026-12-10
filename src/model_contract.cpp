@@ -1,5 +1,7 @@
 #include "strix/model_contract.hpp"
 
+#include "strix/described_admission.hpp"
+
 #include "strix/model/bind.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/recurrent_state_policy.hpp"
@@ -82,7 +84,7 @@ std::optional<ModelContract> ModelContract::described_qwen_contract(std::string_
 }
 
 std::string admit_described_qwen_contract(const ModelContract& model, const char* switch_value) {
-    if (model.is_qwen38_flash_next()) return {};
+    if (model.is_qwen38_flash_next() || hip_described_model_default_admitted(model.name)) return {};
     std::string_view list = switch_value ? std::string_view(switch_value) : std::string_view{};
     while (!list.empty()) {
         const auto comma = list.find(',');
@@ -104,7 +106,8 @@ std::string described_qwen_contract_receipt(const ModelContract& m) {
         " experts " + std::to_string(m.num_experts) + " top_k " + std::to_string(m.num_experts_per_token) +
         " ffn " + std::to_string(m.moe_intermediate_size) + "/" + std::to_string(m.shared_expert_intermediate_size) +
         " ple_dim " + std::to_string(m.ple_head_dim()) + " max_pos " + std::to_string(m.max_position_embeddings) +
-        (m.is_qwen38_flash_next() ? " qualified" : " unqualified (opt-in)");
+        (m.is_qwen38_flash_next() ? " qualified"
+            : hip_described_model_default_admitted(m.name) ? " admitted (default)" : " unqualified (opt-in)");
 }
 
 std::string ModelContract::validate() const {

@@ -41,12 +41,21 @@ inline std::uint32_t validate_cut(std::uint32_t cut, const LegalCuts& legal,
 // half cut 23.5 wins below 64K context and loses at 128K: qwen.pair_half_cut (below) picks it per prompt.
 inline constexpr std::uint32_t measured_default_cut = 23U;
 // Default cut of a geometry. Flash Next (48 x 2560 x 4): the measured cut 23 (24 when 23 is not legal), unchanged.
-// Any other depth: the legal cut nearest round(23 L / 48) (ties to the lower layer), the measured balance point
+// 40 layers: the measured cut 20 (below). Any other depth: the legal cut nearest round(23 L / 48) (ties to the lower
+// layer), the measured balance point
 // scaled to the depth (same layer pattern; a prediction until that model's pair receipt; the cost model overrides).
 inline bool default_cut_is_measured(const PairGeometry& geometry) { return geometry == PairGeometry::flash_next(); }
+// The 40-layer contract (Qwen4): the two-node device receipt measured the even whole cut 20 faster than the scaled 19
+// at 32K and 128K with identical tokens, so 20 is its default (nearest legal cut when 20 is not one);
+// STRIX_QWEN_PF_PIPE_CUT=19 restores the scaled cut. It stays a whole cut: the half cut is a Flash Next measurement.
+inline constexpr std::uint32_t measured_default_cut_layers40 = 20U;
+inline bool default_whole_cut_is_measured(const PairGeometry& geometry) {
+    return default_cut_is_measured(geometry) || geometry.layers == 40U;
+}
 inline std::uint32_t default_cut(const LegalCuts& legal, const PairGeometry& geometry = PairGeometry::flash_next()) {
     if (default_cut_is_measured(geometry)) return legal[measured_default_cut] ? measured_default_cut : 24U;
-    const auto target = (2U * measured_default_cut * geometry.layers + 48U) / 96U;
+    const auto target = geometry.layers == 40U ? measured_default_cut_layers40
+        : (2U * measured_default_cut * geometry.layers + 48U) / 96U;
     for (std::uint32_t distance = 0; distance < geometry.layers; ++distance) {
         if (distance < target && legal[target - distance]) return target - distance;
         if (target + distance < geometry.layers && legal[target + distance]) return target + distance;

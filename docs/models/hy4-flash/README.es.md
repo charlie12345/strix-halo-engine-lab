@@ -141,8 +141,20 @@ decodificación TP con la caché de cada rango y las entradas del predictor list
 
 Antes de la primera colectiva los dos rangos intercambian su decisión de colocación (la forma y un hash de la
 referencia del recibo medido) y ambos se niegan a arrancar si difieren, por ejemplo cuando solo un rango recibió el
-recibo de despliegue. La colocación en par (capas o tensor) es una función de `strix-hy4-rank`: el servidor HTTP
-(`strix-serve --model hy4_flash`) sirve en un nodo y nunca resuelve una colocación en par.
+recibo de despliegue. El servidor HTTP (`strix-serve --model hy4_flash`) sirve en un nodo, en un par por capas
+explícito (`--pair-cut L --rank 0|1`, de 2 a 8 slots, cabeza exacta) o en un par tensorial explícito
+(`--tp2 --rank 0|1`, un slot, decodificación plana); nunca elige la colocación por sí mismo. En el par por capas,
+`--profile fast|turbo` con `--prompt-rows R` (o la proyección Q8 FP16 explícita del prompt) ejecuta el prompt en ventanas; EXACT y el
+FAST por defecto conservan las filas de verificación. En el par tensorial, `--profile fast|turbo`, `--prompt-rows R`
+y `--head-q8 0|1` resuelven las celdas de un nodo, igual que `--tp-rank`; MTP y DFly2 siguen en `strix-hy4-rank`.
+La ruta FAST / TURBO del servidor en par tensorial solo tiene comprobaciones de host y compilación `gfx1151`: su
+ejecución en par y sus tiempos están pendientes. Con más de un slot en un nodo, el resolvedor declina `pf_mha`
+(sus filas de halo son de una sola secuencia) y su activación explícita se rechaza al arrancar.
+`--prefix-cache-mb` y `--sessions` solo existen en el par por capas.
+
+`STRIX_ROT_LUT_PACK=PACK` (sin definir por defecto) enlaza un pack rot-lut comprobado: el forward de Hy4 consume la
+clase de cabeza (`output.weight`) mediante el lanzador compartido en un nodo y en el par por capas; las clases densas
+y de expertos quedan declinadas. Es un borrador explícito: sin ejecución en dispositivo, puerta de calidad ni tiempos.
 
 ## Medidas
 

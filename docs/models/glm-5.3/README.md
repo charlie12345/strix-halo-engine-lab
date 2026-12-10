@@ -27,7 +27,30 @@ arithmetic does not become a CUDA default. The RTX producer defaults to
 `--hc-projection packed` in every tier. Prefill, decode and verification use the
 same packed identity. Use `--hc-projection serial` to select the earlier serial
 identity. Enable the shared HIP pair cohort on both ranks with
-`STRIX_GLM_SERVE_COHORT=1` for admitted text requests.
+`STRIX_GLM_SERVE_COHORT=1` (or `--cohort`) for admitted text and image requests.
+
+The cohort route binds `--vision` through the same media bridge, provided rows and
+pair embed frames as the lead route. Image prompts run independently through the
+chunked prefill seam and never reuse or retain prefix snapshots. With vision
+loaded, grouped prompt passes are disabled so each chunk has its own splice.
+Import, self-test and serial modes still use the lead route.
+
+`--prefix-cache-gib` also bounds the cohort's shared KV home and the follower's
+retained shares; `0` disables retention. The GLM binding retains only chunk-aligned
+prompt trunk snapshots, under the host pressure guard. Restores install the whole
+snapshot into a fresh slot and re-seed MTP from the prompt suffix. Reply state and
+profile-selected WMMA prompt state are not retained. These new cohort bindings
+still need native pair token/logit/state checks; host fixtures do not qualify them.
+
+WMMA admission has no structural 8K prompt or single-lane ceiling. Explicit
+`STRIX_GLM_PF_WMMA=1` can exercise 16K/32K and wider served regimes using admitted
+chunks; `=0` restores the exact cores. Automatic FAST selection retains the sealed
+receipt bands above until each wider execution has its own compiler, native,
+fidelity and workload evidence. An 8K receipt does not qualify 32K or a wider
+cohort. EXACT keeps the incumbent arithmetic. `STRIX_GLM_XPORT_FMT=bf16` remains
+an explicit FAST/TURBO wire identity (`f32` restores the incumbent), and
+`STRIX_GLM_PAIR_RUN_AHEAD=1` remains explicit and plain-decode-only (`=0` off):
+verify reply/checkpoint lifetimes have no late-retirement binding yet.
 
 Eligible greedy pair CLI and server requests can use context lookup with bundled
 MTP. The RTX decode service also offers MTP self-speculation and lookup under the

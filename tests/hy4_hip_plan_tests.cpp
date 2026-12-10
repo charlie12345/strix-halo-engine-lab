@@ -447,6 +447,51 @@ void check_profile_pf_mha() {
         }
     std::string ex;
     CHECK(run(hp::Device::unknown, one, 17, nullptr, &ex) == "0/pending" && ex.empty());
+    // Slots (the server's --slots): pf_mha's halo rows are one sequence's, so above one slot the FAST cell is declined
+    // by name and nothing is exported (Forward::configure_slots would refuse the forward); an explicit 1 is refused,
+    // an explicit 0 and the other FAST cells are untouched, and EXACT does not see the field.
+    const auto slots_run = [](std::uint32_t slots, const char* tier, const char* env, std::string* exported, std::string* reason,
+                              std::uint64_t* fingerprint, std::string* width) {
+        sp::Inputs in;
+        in.env = [env](const char* k) -> const char* { return std::strcmp(k, "STRIX_HY4_PF_MHA") == 0 ? env : nullptr; };
+        std::vector<std::string> args{"--profile", tier};
+        sp::take_options(hp::engine(), args, in);
+        hp::Regime r;
+        r.device = hp::Device::gfx1151;
+        r.topology = hp::Topology::one_node;
+        r.prompt_tokens = 4095;
+        r.slots = slots;
+        const auto res = hp::resolve(r, in);
+        exported->clear();
+        sp::apply(res->resolution, [exported](const char* k, const char* v) {
+            if (std::strcmp(k, "STRIX_HY4_PF_MHA") == 0) *exported = v;
+            return true;
+        });
+        const auto* e = res->find("pf_mha");
+        *reason = e->reason;
+        *fingerprint = res->resolution.fingerprint();
+        *width = res->find("prompt_rows")->value + "/" + res->find("head_q8")->value;
+        return e->value + "/" + sp::status_name(e->status);
+    };
+    std::string reason, width;
+    std::uint64_t lone = 0, wide = 0;
+    CHECK(slots_run(1U, "fast", nullptr, &ex, &reason, &lone, &width) == "1/profile" && ex == "1" && width == "4096/1");
+    for (const std::uint32_t slots : {2U, 8U, 32U}) {
+        CHECK(slots_run(slots, "fast", nullptr, &ex, &reason, &wide, &width) == "0/pending" && ex.empty());
+        CHECK(reason.find("slots share one forward") != std::string::npos);
+        CHECK(width == "4096/1");  // the window and the head copy keep their FAST cells
+        CHECK(wide != lone);       // another arithmetic than the one-slot FAST composition: another fingerprint
+        CHECK(slots_run(slots, "fast", "0", &ex, &reason, &wide, &width) == "0/off" && ex.empty());
+        bool refused = false;
+        try {
+            (void)slots_run(slots, "fast", "1", &ex, &reason, &wide, &width);
+        } catch (const std::invalid_argument& error) {
+            refused = std::string_view(error.what()).find("requires one slot") != std::string_view::npos;
+        }
+        CHECK(refused);
+    }
+    CHECK(slots_run(1U, "exact", nullptr, &ex, &reason, &lone, &width) == "0/builtin" && ex.empty());
+    CHECK(slots_run(8U, "exact", nullptr, &ex, &reason, &wide, &width) == "0/builtin" && ex.empty() && wide == lone);
 }
 
 void check_indexer_binding() {

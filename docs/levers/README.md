@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2060. Undocumented: 937. Unreferenced candidates: 198.
+Switches: 2060. Undocumented: 936. Unreferenced candidates: 198.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -902,7 +902,7 @@ Removal candidates, not proven dead.
 | `STRIX_GLM_MTP_DIRECT_HANDOFF` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_GLM_MTP_PINNED_REPLY` | flag | off | operational | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_GLM_OOM_SCORE_ADJ` | text | site | unclassified | **UNDOCUMENTED** |
-| `STRIX_GLM_PAIR_RUN_AHEAD` | text | site | profile | `docs/optimizations.md` |
+| `STRIX_GLM_PAIR_RUN_AHEAD` | text | site | profile | `docs/models/glm-5.3/README.md` |
 | `STRIX_GLM_PF_ATTN_QWIN` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_GLM_PF_ATTN_WMMA` | text | site | unclassified | `docs/models/glm-5.3/README.es.md` |
 | `STRIX_GLM_PF_ATTN_WMMA_T` | text | site | unclassified | `docs/optimizations.md` |
@@ -999,7 +999,7 @@ Removal candidates, not proven dead.
 | `STRIX_GLM_WD_SWAP_GIB` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GLM_WS_GUARD` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GLM_XB_PUBLISH` | text | site | unclassified | `docs/engine/optimization-table.md` |
-| `STRIX_GLM_XPORT_FMT` | text | site | profile | `docs/optimizations.md` |
+| `STRIX_GLM_XPORT_FMT` | text | site | profile | `docs/models/glm-5.3/README.md` |
 | `STRIX_GPU_PROBE` | text | site | diagnostic | **UNDOCUMENTED** |
 | `STRIX_GPU_PROFILE_DIR` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_GSQ_PREFILL_F16` | text | site | profile | `docs/gsq-speed-profile.md` |
@@ -1160,7 +1160,7 @@ Removal candidates, not proven dead.
 | `STRIX_HY4_DFLY_SPARSE` | flag | site | unclassified | `models/hy4-flash.toml` |
 | `STRIX_HY4_MOE_ROUTE_BF16` | text | site | profile | `docs/optimizations.json` |
 | `STRIX_HY4_PF_A8_PRODUCER` | flag | on | profile | **UNDOCUMENTED** |
-| `STRIX_HY4_PF_MHA` | flag | off | profile | **UNDOCUMENTED** |
+| `STRIX_HY4_PF_MHA` | flag | off | profile | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_PF_STORE_EPILOGUE` | flag | on | profile | `docs/optimizations.json` |
 | `STRIX_HY4_PF_TRACE` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_HY4_PROMPT_KV_WIDE` | flag | on | unclassified | **UNDOCUMENTED** |

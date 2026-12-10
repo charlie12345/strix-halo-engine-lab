@@ -44,7 +44,9 @@ __global__ __launch_bounds__(kJoinThreads) void exchange_pack_kernel(PackArgs a)
     bool invalid = false;
     for (std::size_t p = static_cast<std::size_t>(blockIdx.x) * kJoinThreads + threadIdx.x; p < packets; p += stride) {
         float values[kExchangePacket];
+#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
 #pragma unroll
+#endif
         for (unsigned i = 0; i < kExchangePacket; ++i) {
             const std::size_t e = p * kExchangePacket + i;
             values[i] = e < a.elems ? a.source[e] : 0.0F;  // padding of the last scale group
@@ -83,7 +85,9 @@ __global__ __launch_bounds__(kJoinThreads) void exchange_peer_sum_kernel(PeerSum
             // of four): the short last packet reads only the values inside the slot.
             if constexpr (Format == ExchangeFormat::f32) {
                 if ((p + 1U) * kExchangePacket > a.elems) {
+#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
 #pragma unroll
+#endif
                     for (unsigned i = 0; i < kExchangePacket; ++i) {
                         const std::size_t e = p * kExchangePacket + i;
                         sum[i] = e < a.elems ? static_cast<const float*>(a.rank0)[e] : 0.0F;
@@ -97,7 +101,9 @@ __global__ __launch_bounds__(kJoinThreads) void exchange_peer_sum_kernel(PeerSum
         } else {
             load_peer_sum<Format>(in_head ? a.rank0 : tail0, in_head ? a.rank1 : tail1, at, sum);
         }
+#if defined(__clang__) || defined(__HIP_DEVICE_COMPILE__)
 #pragma unroll
+#endif
         for (unsigned i = 0; i < kExchangePacket; ++i) {
             const std::size_t e = p * kExchangePacket + i;
             if (e < a.elems) a.out[e] = a.base != nullptr ? rank_order_sum(a.base[e], sum[i]) : sum[i];

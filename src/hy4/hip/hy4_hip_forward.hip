@@ -62,6 +62,7 @@
 #include "strix/hip_generation_output.hpp"
 #include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/hip_lm_head_launcher.hpp"
+#include "strix/hip_rot_lut_family.hpp"
 #include "strix/spec/mtp/hip_mtp_draft_head.hpp"
 #include "xport/bf16_wire_hip.hpp"
 #include "xport/tp_join_bf16_hip.hpp"
@@ -310,6 +311,13 @@ struct Forward::Impl {
 
     // batched prompt (prompt_rows > 0): [rows][...] workspaces of one window; attn_k_b re-laid 256 wide per layer
     std::uint32_t rmax = 0;
+    // STRIX_ROT_LUT_PACK head stage (ForwardOptions::rot_lut; shared launcher strix/hip_rot_lut_family.hpp): the resident
+    // output.weight matrix, the view the head launches read and the A8 input pack scratch of up to rot_rows input rows.
+    std::shared_ptr<const strix::weight::rot_lut::family::Binding> rot_binding;
+    strix::hip_rot_lut::family::DevicePack rot_pack;
+    strix::hip_rot_lut::MatrixView rot_head{};
+    strix::hip_rot_lut::family::DecodeScratch rot_scratch{};
+    std::uint32_t rot_rows = 0;
     bool head_q8_on = false;                // options.head_q8 (FAST row head_q8 of strix/profiles/hy4.hpp)
     const std::uint8_t* head_q8 = nullptr;  // Q8_0 copy of output.weight read by linear("output.weight") (decode / drafter)
     // TURBO decode_iu4 (strix/profiles/hy4.hpp): calibrated IU4 g64 copies of the admitted Q8_0 projection classes, from the
@@ -780,10 +788,40 @@ struct Forward::Impl {
         if (round) glu::launch_epilogue<glu::Round::bf16>(y, bias, outputs, outputs, y, s);
         check(hipGetLastError(), "linear epilogue launch");
     }
+    // STRIX_ROT_LUT_PACK head stage: uploads the pack's output.weight matrix when the binding consumes the head class and
+    // this rank holds the head, and sizes the input pack scratch for the widest head pass (one step row, the verify
+    // rows). A pack that does not cover the head, or a stage without the head, leaves the incumbent head in place.
+    void build_rot_lut() {
+        namespace fam = strix::weight::rot_lut::family;
+        if (!rot_binding || !rot_binding->consumes(fam::Stage::head) || last != c.layers || w.find("output.weight") == w.end())
+            return;
+        if (rot_binding->find("output.weight") == nullptr) return;
+        rot_pack = strix::hip_rot_lut::family::DevicePack::upload(*rot_binding);
+        rot_head = rot_pack.view("output.weight");
+        if (rot_head.rows != c.vocab || rot_head.columns != c.hidden || c.hidden % 256U != 0U)
+            throw std::runtime_error("hy4 hip forward: rot-lut head matrix is not [vocab][hidden] of this pack");
+        rot_rows = std::max<std::uint32_t>(1U, vr.max);
+        rot_scratch.codes = alloc<std::uint32_t>(strix::hip_rot_lut::a8_code_words(rot_rows, c.hidden));
+        rot_scratch.scales = alloc<float>(strix::hip_rot_lut::a8_scales(rot_rows, c.hidden));
+        report.queue_line += "decode head rot-lut identity=" + rot_pack.tag() + " rows=" + std::to_string(rot_head.rows) +
+                             " bits=" + std::to_string(rot_head.bits) + " device_GiB=" +
+                             std::to_string(static_cast<double>(rot_pack.device_bytes()) / 1073741824.0) + "\n";
+    }
+    // The head of R input rows from the rot-lut matrix: y[R][vocab] (tight rows). False when `name` is not the bound
+    // head. The integer evaluation is one identity for every row count, so a verify row carries the step's bits.
+    bool rot_head_rows(const std::string& name, const float* x, std::uint32_t width, std::uint32_t outputs, std::uint32_t R,
+                       float* y, bool round, const float* bias) {
+        if (rot_head.rows == 0U || name != "output.weight") return false;
+        if (width != rot_head.columns || outputs != rot_head.rows || R == 0U || R > rot_rows || round || bias != nullptr)
+            throw std::runtime_error("hy4 hip forward: rot-lut head outside its contract");
+        check(strix::hip_rot_lut::family::project_rows(rot_head, x, R, rot_scratch, y, s), "rot-lut head");
+        return true;
+    }
     // FAST weights.head.q8_0@1: the BF16 output head gets a Q8_0 copy at load (shared transcode core::convert_bf16_q8_0,
     // ggml quantize_row_q8_0_ref rule, host reference core/iu4_onfly.hpp) that linear("output.weight") reads through the
     // q8 rows form: the decode head and the drafter head. The prompt windows and the verify rows keep the BF16 bytes.
     void build_head_q8() {
+        if (rot_head.rows != 0U) return;  // the rot-lut head replaces the decode head: no Q8_0 copy is made
         if (!head_q8_on || w.find("output.weight") == w.end()) return;
         const auto& tw = t("output.weight");
         if (tw.type != 30U || tw.dims.size() != 2U || tw.dims[0] % 32U) throw std::runtime_error("hy4 head q8: BF16 [K % 32] head");
@@ -1138,6 +1176,7 @@ struct Forward::Impl {
     }
     void linear(const std::string& name, const float* x, std::uint32_t width, std::uint32_t outputs, float* y, bool round = true,
                 const float* bias = nullptr) {
+        if (rot_head_rows(name, x, width, outputs, 1U, y, round, bias)) return;
         const auto& tw = t(name);
         if (head_q8 != nullptr && name == "output.weight") {
             if (tw.dims.at(0) != width) throw std::runtime_error("hy4 hip forward: shape of " + name);
@@ -1181,6 +1220,11 @@ struct Forward::Impl {
         const auto& tw = t(name);
         if (tw.dims.at(0) != width || tw.bytes != row_bytes(tw.type, width) * outputs || r.first + r.count > outputs)
             throw std::runtime_error("hy4 hip forward: shape of " + name);
+        if (rot_head.rows != 0U && name == "output.weight") {  // one node: the whole range (enable_tp refuses the pack)
+            if (r.first != 0U || r.count != outputs) throw std::logic_error("hy4 hip forward: rot-lut head under a row share");
+            static_cast<void>(rot_head_rows(name, x, width, outputs, 1U, y, round, nullptr));
+            return;
+        }
         // The step() decode head reads its vocabulary rows here (whole range on one node, a half under TP): the FAST head copy
         // applies to it exactly as to linear("output.weight").
         const bool q8_head = head_q8 != nullptr && name == "output.weight";
@@ -3023,6 +3067,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     if (o.verify_rows > verify_limit) throw std::invalid_argument("hy4 hip forward: verify rows exceed the arena");
     impl_->vr.max = o.verify_rows;
     impl_->head_q8_on = o.head_q8;
+    impl_->rot_binding = o.rot_lut;
     impl_->iu4_set = o.decode_iu4;
     impl_->pf_expert_a8 = o.prefill_expert_a8;
     impl_->pf_w4a4 = o.prefill_moe_w4a4;
@@ -3035,6 +3080,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     check(hipStreamCreateWithFlags(&impl_->s, hipStreamNonBlocking), "stream");
     impl_->load(o.parts);
     impl_->allocate();
+    impl_->build_rot_lut();
     impl_->build_head_q8();
     impl_->build_iu4();
     impl_->build_q6();
@@ -3165,6 +3211,8 @@ void Forward::enable_tp(std::uint32_t rank, TpGather gather) {
     if (im.first != 0U || im.last != c.layers) throw std::logic_error("hy4 hip forward: tensor parallelism needs a whole-model rank");
     if (!im.iu4.copies.empty())  // the rank's row shares are not the registered whole tensors: they would read Q8_0 silently
         throw std::logic_error("hy4 hip forward: decode_iu4 copies are one node / layer split only (tensor-parallel rows unbound)");
+    if (im.rot_head.rows != 0U)  // the head launch reads the whole matrix: a vocabulary half is not a bound form
+        throw std::logic_error("hy4 hip forward: the rot-lut head is one node / layer split only (tensor-parallel rows unbound)");
     if (!im.q6.copies.empty())  // same rule as decode_iu4: a row share is not a registered whole tensor
         throw std::logic_error("hy4 hip forward: decode_q6 copies are one node / layer split only (tensor-parallel rows unbound)");
     // the joins assume the flash presets (32 indexed / 64 sliding heads), the combine's 16 x 1536 slot rows and even

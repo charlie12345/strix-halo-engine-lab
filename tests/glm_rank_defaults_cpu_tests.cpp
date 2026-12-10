@@ -496,6 +496,22 @@ void test_mtp_default() {
         CHECK(!band("fast", w));
         CHECK(!band("fast", prompt(8192), {"--baseline"}));
         CHECK(!band("fast", prompt(8192), {}, {{"STRIX_GLM_PF_WMMA", "0"}}));
+        // Kernel admission is distinct from automatic qualification: explicit WMMA can run longer/multi-lane
+        // workloads without pretending the 8K C1 receipt qualifies them. EXACT and each opt-out still win.
+        for (const auto length : {16384U, 32768U, 65536U}) {
+            Work wide = prompt(length);
+            wide.capacity = length + 4096U;
+            wide.rows = 512U;
+            wide.lanes = 8U;
+            CHECK(band("fast", wide, {}, {{"STRIX_GLM_PF_WMMA", "1"}}));
+            CHECK(!band("fast", wide, {}, {{"STRIX_GLM_PF_WMMA", "0"}}));
+            CHECK(!band("fast", wide));  // wider automatic promotion awaits its own sealed evidence
+            CHECK(!band("exact", wide));
+            const auto served = rd::serve_prefill_work(true, true, length, wide.capacity, wide.rows, 64U,
+                                                      true, rd::kMeasuredPrefillLayouts[0], {}, wide.lanes);
+            CHECK(served.pair_ready && served.promotion_only && served.lanes == wide.lanes);
+            CHECK(!rd::serve_prefill_work(true, false, length, wide.capacity, wide.rows, 64U, true).pair_ready);
+        }
     }
     // A real seal supplies the native product, pack, link and scratch used by this test. Before the
     // seal, spelling the same execution key is available to the campaign and leaves FAST pending.

@@ -113,8 +113,11 @@ inline constexpr std::string_view kFastGatePfWmma2k =
     "(null 0.00001), top-1 0.9995, dNLL -0.00038 (se 0.00016), free route-flip ratio 1.07; every window passes.";
 inline constexpr strix::profile::FastGate fast_gates[] = {{"pf_wmma", "1", kFastGatePfWmma}};
 
-// A prompt inside the FAST band: the startup pair vote asks whether this execution can run the bundle at all; each
-// prompt is then decided by the rows below (select_prefill_wmma).
+// Kernel admission has no 8K prompt or single-lane ceiling: longer prompts run in admitted chunks. The rows below
+// describe qualification, not kernel limits. Unmeasured lengths/lane counts require an explicit PF_WMMA=1 until
+// their scoped compiler/native/fidelity/workload receipts are sealed; never stretch an 8K receipt to label them PASS.
+inline constexpr std::uint64_t kPrefillMinPrompt = 1024;
+// A prompt inside the FAST band: the startup pair vote probes whether the measured bundle can run at all.
 inline constexpr std::uint64_t kPrefillProbePrompt = 8192;
 
 // TURBO: one fresh request at a time on the USB4 pair, ratio = the lower of the two observed TURBO/FAST throughput

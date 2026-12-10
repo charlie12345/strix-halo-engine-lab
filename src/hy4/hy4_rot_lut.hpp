@@ -8,13 +8,17 @@
 //   dense   blk.L.attn_output.weight, blk.L.ffn_{gate,up,down}.weight, the shared expert blk.L.ffn_{gate,up,down}_shexp.weight
 //           and the latent projections blk.L.ffn_routed_{down,up}.weight
 //   moe     the routed banks blk.L.ffn_{gate,up,down}_exps.weight (whole, or BANK#EXPERT entries)
-// Stage forms: none yet. The Hy4 forward evaluates its head, dense and expert stages from its own images; a bound
-// pack is verified and every stage class is recorded as a decline until a stage binds the shared launcher
-// (strix/hip_rot_lut_family.hpp) with its device receipt and gate.
+// Stage forms: head. The HIP forward of a rank that holds the head evaluates its decode head (step, verify rows, the
+// prompt's last row) from the pack's output.weight matrix through the shared launcher (strix/hip_rot_lut_family.hpp
+// project_rows; no kernel of its own), one node and the layer split; tensor-parallel ranks refuse a pack that covers
+// the head. Draft: explicit opt-in only (STRIX_ROT_LUT_PACK, tier-gated by the pack's first gate), no device receipt
+// or gate yet. The dense and routed classes keep their own images (their launches fuse the BF16 store and A8
+// producer epilogues, which the shared launcher has no trait for): a bound pack records them as declines.
 #include "strix/family_unbound_levers.hpp"
 #include "strix/weight/rot_lut_family.hpp"
 
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <ostream>
 #include <span>
@@ -27,7 +31,7 @@ namespace strix::hy4 {
 namespace rot_lut_family = ::strix::weight::rot_lut::family;
 
 inline constexpr std::string_view kRotLutFamily = "hy4-flash";
-inline constexpr unsigned kRotLutStageForms = 0U;
+inline constexpr unsigned kRotLutStageForms = rot_lut_family::stage_bit(rot_lut_family::Stage::head);
 
 [[nodiscard]] inline std::optional<rot_lut_family::Stage> rot_lut_stage(std::string_view tensor) {
     using rot_lut_family::Stage;
@@ -78,6 +82,21 @@ inline constexpr unsigned kRotLutStageForms = 0U;
     auto binding = rot_lut_family::bind_pack(rot_lut_request(tier, pack), parts.front().string(), log);
     log << binding.receipt(kRotLutFamily) << '\n';
     return binding;
+}
+
+// The binding a forward consumes (ForwardOptions::rot_lut): null when the switch is unset, so nothing is read and the
+// forward is the incumbent one.
+[[nodiscard]] inline std::shared_ptr<const rot_lut_family::Binding> forward_rot_lut_pack(
+    std::span<const std::filesystem::path> parts, ::strix::profile::Name tier, std::ostream& log,
+    const std::string& pack = rot_lut_family::pack_from_environment()) {
+    auto binding = bind_rot_lut_pack(parts, tier, log, pack);
+    if (!binding.enabled()) return nullptr;
+    return std::make_shared<const rot_lut_family::Binding>(std::move(binding));
+}
+// What a consumed pack adds to an execution identity (replica admission, pair agreement): empty when no stage reads it.
+[[nodiscard]] inline std::string rot_lut_route(const rot_lut_family::Binding* binding) {
+    if (binding == nullptr || !binding->consumes(rot_lut_family::Stage::head)) return {};
+    return "|rot-lut-head=" + binding->summary.tag;
 }
 
 // The shared multipliers this engine has no binding for (strix/family_unbound_levers.hpp): a bound

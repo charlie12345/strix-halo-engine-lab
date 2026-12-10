@@ -324,12 +324,12 @@ struct PairAssets {
 // Replica router admission (serve::worker_execution_identity): every GGUF part (the pair hello's model identity), the
 // requested profile, the resolution fingerprint and the route, so two workers admit each other only on equal tokens.
 std::string router_identity(const Options& options, const ModelContentIdentity& model, std::uint64_t profile,
-                            const std::string& route) {
+                            const std::string& route, const std::string& rot_lut = {}) {
     char fingerprint[17];
     std::snprintf(fingerprint, sizeof fingerprint, "%016llx", static_cast<unsigned long long>(profile));
     return sv::worker_execution_identity("hy4", model_content_identity_hex(model),
         options.profile.profile ? ::strix::profile::name(*options.profile.profile) : "default",
-        std::string("profile=") + fingerprint + "|route=" + route);
+        std::string("profile=") + fingerprint + "|route=" + route + rot_lut);
 }
 
 SessionAssets load_pair_service(const Options& options, const PackFacts& pack, hb::ForwardOptions native,
@@ -389,7 +389,8 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
     api.status_slots = options.slots;
     {
         const auto id = router_identity(options, model, profile, "layers:" + std::to_string(options.pair_cut) + ":rows:" +
-                                                                 std::to_string(prompt_rows));
+                                                                 std::to_string(prompt_rows),
+                                        ::strix::hy4::rot_lut_route(native.rot_lut.get()));
         api.deployment.execution_identity = [id] { return id; };
     }
     api.request_timings = true;
@@ -462,7 +463,10 @@ SessionAssets load_tensor_service(const Options& options, const PackFacts& pack,
     auto& transport = local->gather->transport();
     const dist::PairAbortOnUnwind abort(&transport, rank);
     local->forward.enable_tp(rank, {&local->gather->link(), &core::StagedTpGatherHip::Link::fn});
-    std::cout << "hy4 serve tp2 rank=" << rank << " route=staged slots=1 speculation=off\n";
+    std::cout << "hy4 serve tp2 rank=" << rank << " route=staged slots=1 speculation=off prompt="
+              << (local->options.prompt_rows != 0U ? "windows rows=" + std::to_string(local->options.prompt_rows)
+                                                   : std::string("verify-rows"))
+              << " head=" << (local->options.head_q8 ? "q8" : "exact") << '\n';
     SessionAssets assets;
     const sv::ReplicaOptions replica{};  // the TP head already gathers complete logits on both ranks
     if (rank == 1U) {
@@ -518,14 +522,20 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     const auto topology = options.pair_cut ? hp::Topology::pair : hp::Topology::one_node;
     hp::Regime regime{hp::device_of(prop.gcnArchName), topology, context - 1U};
     regime.tensor_split = options.tensor_pair;  // the same admission as the native rank's --tp-rank
+    regime.slots = options.slots;  // above one slot pf_mha is declined in the resolver (one sequence's halo rows)
     const auto resolved = hp::resolve(regime, options.profile);
+    if (!hp::pf_mha_slot_decline(*resolved).empty())
+        ::strix::profile::record_decline({"STRIX_HY4_PF_MHA", "1", "0", ::strix::profile::DeclineOrigin::backend,
+            ::strix::profile::decline_regime("prefill", context, options.slots), "hy4-slots-share-one-forward"}, std::cerr);
     hb::ForwardOptions native;
     native.context = static_cast<std::uint32_t>(context);
     native.verify_rows = rows::kMaxVerifyRows;
     for (const auto& part : weight_pack::gguf_parts(options.gguf)) native.parts.emplace_back(part);
-    // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against the GGUF and its stage classes
-    // are declined by name, since no stage of this forward binds a rot-lut form yet (hy4/hy4_rot_lut.hpp).
-    static_cast<void>(::strix::hy4::bind_rot_lut_pack(native.parts, resolved->resolution.profile, std::cerr));
+    // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against the GGUF; the forward consumes
+    // the head class and the other stage classes are declined by name (hy4/hy4_rot_lut.hpp).
+    native.rot_lut = ::strix::hy4::forward_rot_lut_pack(native.parts, resolved->resolution.profile, std::cerr);
+    if (options.tensor_pair && native.rot_lut && native.rot_lut->consumes(::strix::hy4::rot_lut_family::Stage::head))
+        throw std::invalid_argument("--tp2 does not bind the rot-lut head (STRIX_ROT_LUT_PACK): one node or --pair-cut");
     // The other shared multipliers (paged KV, burst gear, paged lookup) have no binding here: refused or recorded.
     ::strix::hy4::require_unbound_levers(resolved->resolution.profile, std::cerr);
     const auto load_profile = forward_profile(resolved->resolution);
@@ -578,7 +588,8 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
         std::vector<ModelContentFile> files;
         for (std::size_t i = 0; i < native.parts.size(); ++i) files.push_back({std::to_string(i), native.parts[i]});
         execution_identity = router_identity(options, build_model_content_identity(files),
-                                             resolved->resolution.fingerprint(), "one-node");
+                                             resolved->resolution.fingerprint(), "one-node",
+                                             ::strix::hy4::rot_lut_route(native.rot_lut.get()));
     }
     auto tokenizer = std::make_shared<sv::BpeApiTokenizer>(sv::BpeTokenizer::load_gguf(options.gguf));
     if (options.slots > 1U) {  // DFly2's rows alias one sequence's caches: the slots draft with the MTP chain per lane

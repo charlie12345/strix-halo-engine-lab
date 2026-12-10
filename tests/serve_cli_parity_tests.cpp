@@ -344,9 +344,11 @@ void ernie() {
 void hy4() {
     namespace h = strix::hy4;
     namespace hp = h::profile;
-    for (const auto* tier : {"exact", "fast", "turbo"}) {
-        const std::vector<std::string> args{"--profile", tier, "--prompt-rows", "2048", "--head-q8=0"};
+    for (const auto* tier : {"", "exact", "fast", "turbo"}) {
+        std::vector<std::string> args{"--prompt-rows", "2048", "--head-q8=0"};
+        if (*tier != '\0') args.insert(args.end(), {"--profile", tier});
         auto rank_args = args;
+        h::apply_model_preset(rank_args);
         ::strix::profile::Inputs cli;
         const auto rank_overrides = h::take_profile_options(rank_args, cli);
         auto http = h::serve::parse_options(args);
@@ -399,18 +401,21 @@ void glm() {
             if (const auto at = v.rfind(" ("); at != std::string::npos && !v.empty() && v.back() == ')') v.erase(at);
         return c;
     };
-    for (const char* profile : {"exact", "fast", "turbo", "quality"})
+    for (const char* profile : {"", "exact", "fast", "turbo", "quality"})
     for (const bool complete : {false, true}) for (const bool opt_out : {false, true}) {
         auto profile_request = request;
-        profile_request.insert(profile_request.end(), {"--profile", profile});
+        if (*profile != '\0') profile_request.insert(profile_request.end(), {"--profile", profile});
         rd::ModelFacts facts;
         facts.mtp_present = facts.mtp_complete = complete;
         facts.reason = complete ? "complete" : "missing mtp.safetensors";
         auto cli_args = profile_request;
         cli_args.insert(cli_args.end(), {"--decode", "64"});
         if (opt_out) cli_args.push_back("--no-mtp");
-        const auto cli = rd::resolve(rd::scan(cli_args), none, facts);
-        const auto server = rd::resolve_serve(profile_request, !opt_out, none, facts);
+        const auto cli = rd::resolve(rd::scan(rd::with_model_preset(cli_args, none)), none, facts);
+        const auto server = rd::resolve_serve(rd::with_model_preset(profile_request, none), !opt_out, none, facts);
+        if (*profile == '\0')
+            check(cli.product->profile == strix::profile::Name::fast && server.product->profile == strix::profile::Name::fast,
+                  "GLM rank and serve apply the FAST preset when no tier is given");
         const std::string expected = complete && !opt_out ? "1" : "0";
         check(cli.mtp_spec.value == expected && server.mtp_spec.value == expected &&
               cli.mtp.value == expected && server.mtp.value == expected && server.prefill == "gemv",

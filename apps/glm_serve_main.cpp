@@ -21,7 +21,8 @@
 //   decode step, default 512; with nothing decoding the whole prompt in one call; 0 = always whole, the OFF switch) --prefill-chunk-mtp 0|1 (chunk MTP-bootstrap prompts too, default 1)
 //   --heartbeat-ms MS (idle heartbeat, default 1000)
 //   --identity / --prefill / --max-rows / --decode-xch / --baseline / --print-effective-config as strix-glm5-rank
-//   --profile default|fast|quality [--allow-pending]: product profile, as strix-glm5-rank (shared resolver)
+//   --profile exact|fast|quality|turbo [--allow-pending]: product profile, as strix-glm5-rank (shared resolver); none:
+//   the model's FAST preset (rd::with_model_preset), --baseline keeps the old path
 //   rank 0: --host ADDR (127.0.0.1) --port P (8080) --model-id ID --max-tokens N (default max_tokens) --api-key-file F
 //   rank 0: --selftest N [--selftest-tokens M] [--selftest-long L (multi-chunk prompt tokens, default 2048; 0 = skip the
 //           interleave levels)] [--selftest-skip-basic (only the long-prompt reference and the staggered arms)]: no HTTP; N built-in prompts at once, then each alone (C=1), then the
@@ -125,6 +126,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -232,7 +234,8 @@ struct EngineOps {
     // batched self-speculation: per slot drafter state; its drafter rows live in Engine::mtp_hidden(slot) row hp_row
     std::vector<gs::SlotSpec> spec;
     std::vector<unsigned> hp_row;
-    std::uint32_t prefix_restored = 0, prefix_bootstrap_pending = 0;
+    static_assert(sv::kPairLaneSpecSlots <= 64U);
+    std::uint64_t prefix_restored = 0, prefix_bootstrap_pending = 0;
     // per slot: the prompt tokens (both ranks see the same chunks), the shared arbiter's lookup context
     std::vector<std::vector<std::uint32_t>> context{};
     std::size_t sampling_vocab = 0;
@@ -242,6 +245,24 @@ struct EngineOps {
     gs::PromptEmbeds embeds{&strix::dist::crc32c};
     std::vector<std::uint32_t> real_tokens{};
     bool batch_mtp_catchup = false;
+    std::map<std::uint64_t, std::shared_ptr<const strix::session::EmbedTable>> cohort_embeds{};
+    std::vector<std::shared_ptr<const strix::session::EmbedTable>> cohort_slot_embeds{};
+    void bind_cohort_slot(std::uint32_t slot, std::uint64_t request, std::span<const std::uint32_t>) {
+        if (control.rank != 0U) return;
+        const auto found = cohort_embeds.find(request);
+        cohort_slot_embeds.at(slot) = found == cohort_embeds.end() ? nullptr : found->second;
+    }
+    std::uint32_t cohort_prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens,
+                                 std::uint64_t position, bool last, bool mtp) {
+        if (!gs::PromptEmbeds::holds_virtual_ids(tokens))
+            return mtp ? prefill_mtp(slot, tokens, position, last) : prefill(slot, tokens, position);
+        std::vector<std::uint32_t> ids(tokens.begin(), tokens.end());
+        if (control.rank == 0U) bind_embeds(cohort_slot_embeds.at(slot));
+        if (!cohort_channel) throw std::logic_error("GLM cohort media: no control channel");
+        gs::embed_frame_round(*this, *cohort_channel, ids, control.rank == 0U, policy.capacity,
+                              policy.capacity - position - ids.size());
+        return mtp ? prefill_mtp(slot, ids, position, last) : prefill(slot, ids, position);
+    }
     sv::HipDraftContextRows draft_context_rows{};
     void bind_embeds(std::shared_ptr<const strix::session::EmbedTable> table) { embeds.bind(std::move(table)); }
     std::vector<std::byte> embed_frame(std::span<const std::uint32_t> ids) { return embeds.frame(ids); }
@@ -269,8 +290,8 @@ struct EngineOps {
     }
     void reset(std::uint32_t slot) {
         plain_call();
-        prefix_restored &= ~(1U << slot);
-        prefix_bootstrap_pending &= ~(1U << slot);
+        prefix_restored &= ~(std::uint64_t{1} << slot);
+        prefix_bootstrap_pending &= ~(std::uint64_t{1} << slot);
         eng.reset(slot);
         spec.at(slot) = {};
         if (policy.spec_arbiter) context.at(slot).clear();  // the lookup index never carries another request's tokens
@@ -294,8 +315,8 @@ struct EngineOps {
         hp_row.at(slot) = 0;
         // lookup context: the restored prefix tokens are not known here; the index restarts at the suffix
         if (policy.spec_arbiter) context.at(slot).clear();
-        prefix_restored |= 1U << slot;
-        prefix_bootstrap_pending |= 1U << slot;
+        prefix_restored |= std::uint64_t{1} << slot;
+        prefix_bootstrap_pending |= std::uint64_t{1} << slot;
         eng.restore_state(slot, bytes, p);
     }
     std::uint32_t prefill(std::uint32_t slot, std::span<const std::uint32_t> tokens, std::uint64_t pos0) {
@@ -585,9 +606,10 @@ struct EngineOps {
             throw std::logic_error("idle transport quiesce requires live GPU-direct");
         idle_communicator->quiesce(nullptr);
     }
-    std::function<bool(std::uint64_t, unsigned, bool)> turbo_prefill_policy{};
-    bool select_turbo_prefill(std::uint64_t tokens, unsigned generated, bool fresh) const {
-        return turbo_prefill_policy && turbo_prefill_policy(tokens, generated, fresh);
+    std::function<bool(std::uint64_t, unsigned, bool, unsigned, unsigned)> turbo_prefill_policy{};
+    bool select_turbo_prefill(std::uint64_t tokens, unsigned generated, bool fresh,
+                              unsigned lanes = 1U, unsigned rows = 0U) const {
+        return turbo_prefill_policy && turbo_prefill_policy(tokens, generated, fresh, lanes, rows);
     }
     std::uint32_t prefill_turbo(std::uint32_t slot, std::span<const std::uint32_t> tokens) {
         if (!turbo_prefill_pair)
@@ -609,7 +631,7 @@ struct EngineOps {
             control.cycle = control.step = 0;
             spec.at(slot) = {};
             hp_row.at(slot) = 0;
-            prefix_bootstrap_pending &= ~(1U << slot);
+            prefix_bootstrap_pending &= ~(std::uint64_t{1} << slot);
         }
         tokens = provide(tokens, true);
         remember(slot, tokens, pos0);
@@ -683,7 +705,7 @@ struct EngineOps {
             if (((prefix_bootstrap_pending >> slot) & 1U) != 0U) {
                 spec.at(slot) = {};
                 hp_row.at(slot) = 0;
-                prefix_bootstrap_pending &= ~(1U << slot);
+                prefix_bootstrap_pending &= ~(std::uint64_t{1} << slot);
             }
             remember(slot, prompts[i], 0);
             members[i] = ge::Engine::GroupPrompt{slot, prompts[i]};
@@ -736,7 +758,7 @@ struct EngineOps {
                 control.cycle = control.step = 0;
                 spec.at(slot) = {};
                 hp_row.at(slot) = 0;
-                prefix_bootstrap_pending &= ~(1U << slot);
+                prefix_bootstrap_pending &= ~(std::uint64_t{1} << slot);
             }
             if (pos0 == 0) {  // a new prompt: as sp::bootstrap
                 control.calibration = sp::Calibration{};
@@ -1267,7 +1289,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         bool serial = false, print_config = false, short_first = true;
         // --cohort (or STRIX_GLM_SERVE_COHORT=1, both ranks): serve through the shared multi-request decoder
         // (glm_cohort_decoder.hpp) instead of the lead's own scheduler. Text requests, with sampling on G2 MTP.
-        // Import, vision, prefix cache and self-test use the lead route.
+        // Import and self-test use the lead route. Media and prefix snapshots also bind the shared cohort.
         bool cohort_route = false;
         int short_first_flag = -1;  // --short-first on|off (-1: unset); overrides STRIX_GLM_SERVE_SHORT_FIRST
         // RTX prefill route: every rank receives its hand-off on --import-listen; rank 0 asks the RTX producer
@@ -1310,7 +1332,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             else if (a == "--profile" || a.rfind("--profile=", 0) == 0) {
                 const std::string name = a == "--profile" ? next() : a.substr(10);
                 if (!strix::profile::is_name(name))
-                    throw std::invalid_argument("--profile must be exact (default), fast, quality or turbo (got '" + name + "')");
+                    throw std::invalid_argument("--profile must be exact, fast (default), quality or turbo (got '" + name + "')");
                 rank_args.push_back("--profile");
                 rank_args.push_back(name);
             }
@@ -1400,6 +1422,8 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         // Engine configuration: the rank app's resolution of a normal decode (MTP self-speculation and its exact chunked
         // bootstrap when the model has a complete MTP head; STRIX_GLM_SERVE_MTP=0 resolves as --mtp-spec 0). Automatic
         // max-rows runs the CLI's load-time admission (rd::admit_auto_rows) and a row merge between the two ranks.
+        // No tier word: the model preset (FAST), the same rule as strix-glm5-rank (--baseline keeps the old path).
+        rank_args = rd::with_model_preset(std::move(rank_args), rd::process_env());
         const auto request = rd::scan(rd::serve_request_args(rank_args, serve_mtp));
         auto eff = rd::resolve(request, rd::process_env(), rd::probe_model_mtp(argv[1]));
         const auto tier = eff.product ? eff.product->profile : strix::profile::Name::standard;
@@ -1668,6 +1692,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         ops.batch_mtp_catchup = batch_mtp_catchup;
         ops.spec.assign(opt.slots, {});
         ops.hp_row.assign(opt.slots, 0);
+        ops.cohort_slot_embeds.resize(opt.slots);
         ops.world = opt.world;
         ops.digest_mtp_loaded = opt.mtp;
         ops.idle_communicator = comm.get();
@@ -1689,9 +1714,10 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
                                                   rd::kTurboPrefillGenerated, rd::routed_prefill_scratch(), pair_link, promotion);
         ops.turbo_prefill_pair = rd::select_prefill_wmma(request, eff, rd::process_env(), probe);
         if (rd::ordinary_lossy_prefill(request, eff) && !strix::glm::pf::wmma_x::enabled()) {
-            ops.turbo_prefill_policy = [&](std::uint64_t prompt, unsigned generated, bool fresh) {
-                const auto work = rd::serve_prefill_work(ops.turbo_prefill_pair, fresh, prompt, opt.capacity, opt.max_rows,
-                                                         generated, rd::routed_prefill_scratch(), pair_link, promotion);
+            ops.turbo_prefill_policy = [&](std::uint64_t prompt, unsigned generated, bool fresh, unsigned lanes, unsigned rows) {
+                const auto work = rd::serve_prefill_work(ops.turbo_prefill_pair, fresh, prompt, opt.capacity,
+                                                         rows != 0U ? rows : opt.max_rows,
+                                                         generated, rd::routed_prefill_scratch(), pair_link, promotion, lanes);
                 const bool selected = rd::select_prefill_wmma(request, eff, rd::process_env(), work);
                 rd::report_prefill_wmma(opt.rank, request, eff, rd::process_env(), work, selected);
                 return selected;
@@ -1805,8 +1831,8 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         if (cohort_route) {
             // The shared multi-request decoder (CohortDecoder) over the GLM decoder adapter; on a pair rank 0 replicates
             // every backend call to rank 1 (ReplicatedCohort / follow_cohort): every engine call is collective.
-            if (!import_listen.empty() || !vision_file.empty() || selftest > 0 || import_gate_on || serial)
-                throw std::invalid_argument("--cohort serves text requests only: no --import-listen, --vision, --selftest, "
+            if (!import_listen.empty() || selftest > 0 || import_gate_on || serial)
+                throw std::invalid_argument("--cohort does not support --import-listen, --selftest, "
                                             "--import-gate or --serial on this route");
             gs::CohortDecoderConfig cc;
             cc.slots = opt.slots;
@@ -1821,6 +1847,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
                                                          strix::EnvFlagMatch::exact);
             cc.draft_lookahead = cohort_draft_lookahead;
             cc.prefill_chunk = prefill_chunk;
+            cc.media = !vision_file.empty();
             if (defer_regime != 0U && comm)
                 hello.identity_hash = gs::fnv1a64(&defer_regime, sizeof defer_regime, hello.identity_hash);
             cc.sampled_windows = ch.hello(hello, sampling_vote && cc.mtp && eff.sampled_mtp.on(),
@@ -1863,6 +1890,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             replica.local_ops = true;
             replica.collective_reads = true;  // propose runs drafter forwards on both ranks
             replica.window_scores_on_lead = cc.sampled_windows;
+            replica.lane_state_budget_bytes = prefix_cache_bytes;
             const bool gpu_direct = comm && comm->device_exchange();
             if (gpu_direct) replica.on_keepalive = [&ops] { ops.quiesce_idle(); };
             std::printf("rank %u: cohort route (shared decoder) slots %u kmax %u chunk %u mtp %d packed-mtp %s\n",
@@ -1891,11 +1919,34 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             ops.sampling_vocab = tokenizer->vocab_size();
             sv::GenerationQueue queue(64);
             sv::CohortSessionHooks hooks;
-            hooks.prepare = [enabled = cc.sampled_windows, sampler_options](const sv::GenerationJob& job, sv::CohortRequest& req) {
+            hooks.embed_rows = !vision_file.empty();
+            hooks.prepare = [&ops, enabled = cc.sampled_windows, sampler_options, chunk = cc.prefill_chunk]
+                (const sv::GenerationJob& job, sv::CohortRequest& req) {
+                // A profile-owned WMMA prompt and an exact prompt are different state identities. Until a cache
+                // identity binds that per-prompt selection, use cold execution for either side of such a reuse.
+                // The lane count is the decoder's own (one prompt prefilled alone), not the cohort's slot capacity.
+                if (strix::glm::pf::wmma_x::enabled() ||
+                    ops.select_turbo_prefill(job.prompt.size(), job.max_tokens, true, gs::kPromptPrefillLanes, chunk))
+                    req.reuse = req.retain = false;
+                if (job.embeds) {
+                    req.reuse = req.retain = false;  // virtual handles belong to this media request only
+                    ops.cohort_embeds[req.id] = job.embeds;
+                }
                 if (job.sampling.temperature == 0.0) return;
                 if (!enabled) throw std::invalid_argument("temperature requires a GLM cohort with sampled G2 MTP");
                 req.sampler_options = sampler_options;
             };
+            hooks.withdraw = [&ops](std::uint64_t request) { ops.cohort_embeds.erase(request); };
+            hooks.annotate = [&ops](const sv::GenerationJob&, const sv::CohortResult& result, sv::GenerationStats&) {
+                ops.cohort_embeds.erase(result.id);
+                if (result.lane < ops.cohort_slot_embeds.size()) ops.cohort_slot_embeds[result.lane].reset();
+            };
+            if (prefix_cache_bytes != 0U) {
+                hooks.retention.identity = {std::to_string(hello.model_hash), std::to_string(hello.identity_hash),
+                                             "glm-prompt-trunk-v1", 1U};  // the replica owns both rank shares
+                hooks.retention.policy.max_bytes = prefix_cache_bytes;
+                hooks.retention.policy.max_entries = 64U;
+            }
             if (pair) {
                 hooks.idle = [&pair, &ops, gpu_direct] {
                     pair->keepalive();
@@ -1928,7 +1979,15 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
                     sv::trace_pair_lane_ids(job.prompt, result);
                 };
             sv::CohortSession cohort(queue, *served, std::move(scheduling), std::move(hooks));
+            std::unique_ptr<gs::VisionStack> cohort_vision;
             sv::ApiConfig config;
+            if (comm) config.pair_transport = &comm->transport();
+            if (!vision_file.empty()) {
+                cohort_vision = gs::make_vision_stack(vision_file,
+                    [&tokenizer](const std::string& text) { return tokenizer->encode(text, true); }, config.vision.media.limits);
+                config.vision.adapters = {cohort_vision->bridge};
+                config.vision.on_epoch = [](std::uint64_t) {};
+            }
             config.model_id = model_id;
             config.default_max_tokens = max_tokens;
             config.http_slots = opt.slots;

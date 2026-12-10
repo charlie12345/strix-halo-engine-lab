@@ -918,9 +918,13 @@ int run(int argc, char** argv) {
                             promotion_execution, tp_rank >= 0};
     const auto resolved = hp::resolve(regime, inputs);
     const auto& profile = resolved->resolution;
-    // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against the GGUF and its stage classes
-    // are declined by name, since no stage of this forward binds a rot-lut form yet (hy4/hy4_rot_lut.hpp).
-    if (!print_config) static_cast<void>(strix::hy4::bind_rot_lut_pack(o.parts, profile.profile, std::cerr));
+    // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against the GGUF; the forward consumes
+    // the head class and the other stage classes are declined by name (hy4/hy4_rot_lut.hpp).
+    if (!print_config) {
+        o.rot_lut = strix::hy4::forward_rot_lut_pack(o.parts, profile.profile, std::cerr);
+        if (tp_rank >= 0 && o.rot_lut && o.rot_lut->consumes(strix::hy4::rot_lut_family::Stage::head))
+            throw std::invalid_argument("--tp-rank does not bind the rot-lut head (STRIX_ROT_LUT_PACK): one node or the layer pair");
+    }
     // The other shared multipliers (paged KV, burst gear, paged lookup) have no binding here: refused or recorded.
     if (!print_config) strix::hy4::require_unbound_levers(profile.profile, std::cerr);
     const auto load_profile = strix::hy4::forward_profile(profile);
@@ -1374,9 +1378,18 @@ int run(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     try {
+        // No --profile: the model preset (FAST), spelled once here so the KV tier word and the profile resolver agree.
+        std::vector<std::string> words(argv, argv + argc);
+        strix::hy4::apply_model_preset(words);
+        std::vector<char*> word_pointers;
+        word_pointers.reserve(words.size() + 1U);
+        for (auto& word : words) word_pointers.push_back(word.data());
+        word_pointers.push_back(nullptr);
+        int word_count = static_cast<int>(words.size());
         // --kv through the shared KV form registry (bf16 latent native; other forms refused with their table state).
-        (void)strix::session::kv_forms::bind_main(argc, argv, strix::session::kv_forms::Engine::hy4, strix::session::kv_forms::Backend::hip);
-        return run(argc, argv);
+        (void)strix::session::kv_forms::bind_main(word_count, word_pointers.data(), strix::session::kv_forms::Engine::hy4,
+                                                  strix::session::kv_forms::Backend::hip);
+        return run(word_count, word_pointers.data());
     } catch (const std::exception& error) {
         std::cerr << "strix-hy4-rank: " << error.what() << "\n";
         return 1;

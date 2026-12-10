@@ -11,7 +11,7 @@
 // tools/bench/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0x07cc515da9c82130ULL},
+{"CMakeLists.txt", 0x64c036c7e492ca2bULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x997404365e785b25ULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -56,7 +56,7 @@
 {"include/strix/serve/cohort_window_plan.hpp", 0xd1e46116891645f2ULL},
 {"include/strix/serve/decode_route.hpp", 0x29be0ae034b0d35cULL},
 {"include/strix/serve/engine.hpp", 0x537696f2aca60803ULL},
-{"include/strix/serve/fixed_kv_cohort.hpp", 0x3e2060510b6edb6bULL},
+{"include/strix/serve/fixed_kv_cohort.hpp", 0x11ffc4053136c2acULL},
 {"include/strix/serve/forward_graphs.hpp", 0x5c264afcbc5a1485ULL},
 {"include/strix/serve/mixed_prompt_windows.hpp", 0xe2b659c64bdfa3efULL},
 {"include/strix/serve/pair_lane_spec.hpp", 0x4cdb4dca71e14207ULL},
@@ -378,7 +378,7 @@
 {"src/moe_core/slot_owner_join.hpp", 0x7f24317cb1a9bc75ULL},
 {"src/moe_core/split_trellis_kernels.hpp", 0xa7a1618abe954b34ULL},
 {"src/moe_core/wave_raw_decode.hpp", 0x7449077ef52d323aULL},
-{"src/serve/cohort_decode.cpp", 0xf576a1542de08697ULL},
+{"src/serve/cohort_decode.cpp", 0xca7ba9b9d3ae5906ULL},
 {"src/serve/cohort_lane_store.cpp", 0x065fdaa78a1478e9ULL},
 {"src/serve/cohort_passes.cpp", 0xa3835a5cd68821d5ULL},
 {"src/serve/cohort_session.cpp", 0xa15ae2b88fb0526fULL},
@@ -428,8 +428,8 @@
 {"src/xport/device_crc32c.hpp", 0xd03f95cfa599d987ULL},
 {"src/xport/ds41_adapter.hpp", 0xc12c5b651906dc98ULL},
 {"src/xport/exchange_format.hpp", 0xe9bc3ca275dbcf94ULL},
-{"src/xport/exchange_format_hip.hpp", 0x6df877620b4da2efULL},
-{"src/xport/exchange_join_hip.hpp", 0xd2e9390b0a036375ULL},
+{"src/xport/exchange_format_hip.hpp", 0xd0d14b44988bfe59ULL},
+{"src/xport/exchange_join_hip.hpp", 0xbbf9a783747c5455ULL},
 {"src/xport/failure_log.hpp", 0x763ccf736466b978ULL},
 {"src/xport/framed_exchange.hpp", 0xdbb896d8223a1c6bULL},
 {"src/xport/half_sum_wire.hpp", 0x63275ac8e3bc3cd1ULL},

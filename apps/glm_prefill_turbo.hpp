@@ -53,9 +53,14 @@ inline bool routed_prefill_scratch() { return strix::glm::pf::capacity_layout().
 inline void report_prefill_wmma(unsigned rank, const Request& r, const Effective& e, const EnvGet& env,
                                 const PrefillWork& work, bool selected) {
     const char* profile = r.product.profile ? strix::profile::name(*r.product.profile) : "default";
+    const auto product = work.pair_ready && ordinary_lossy_prefill(r, e)
+        ? resolve_product(r, env, e.baseline, work) : std::nullopt;
+    const auto* row = product ? product->find("pf_wmma") : nullptr;
     // The first unmet condition of select_prefill_wmma, in its order (the pair_ready vote folds device, link, layout
     // and the whole-prompt route of the entry point).
-    const char* why = selected ? "matched 8060S USB4 TP2 ladder row"
+    const char* why = selected && row && row->status == strix::profile::Status::explicit_env
+        ? "explicit opt-in; wider qualification not implied"
+        : selected ? "matched 8060S USB4 TP2 ladder row"
         : !work.pair_ready && work.prompt > kPrefillBandMaxPrompt ? "outside measured execution: prompt above the FAST band"
         : !work.pair_ready ? "outside measured execution: pair device / link / layout / prompt route"
         : !ordinary_lossy_prefill(r, e) ? "outside measured execution: not the ordinary pair workload"
@@ -66,8 +71,6 @@ inline void report_prefill_wmma(unsigned rank, const Request& r, const Effective
                  rank, profile, static_cast<unsigned long long>(work.prompt), work.rows,
                  work.routed_scratch ? "routed" : "full", selected ? "wmma" : "exact-cores", why);
     if (!work.pair_ready || !ordinary_lossy_prefill(r, e)) return;
-    const auto product = resolve_product(r, env, e.baseline, work);
-    const auto* row = product ? product->find("pf_wmma") : nullptr;
     if (row != nullptr && !row->ladder.empty()) std::fprintf(stderr, "rank %u %s\n", rank, row->ladder.c_str());
     // The promotion key this prompt ran under (tools/strix-gate/promote.py drafts the manifest entry from it).
     if (product && !work.scope.pack_sha256.empty()) std::fprintf(stderr, "profile %s\n", product->json().c_str());

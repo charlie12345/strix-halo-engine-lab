@@ -205,6 +205,20 @@ void test_glm_product_profiles() {
         try { (void)rd::scan(invalid); } catch (const std::invalid_argument&) { refused = true; }
         CHECK(refused);
     }
+    // The apps' argument boundary: a launch with no tier word resolves the model preset (FAST), as an explicit
+    // '--profile fast' does. scan() itself keeps the default column (plain above).
+    using Args = std::vector<std::string>;
+    CHECK(rd::kImplicitProfile == "fast");
+    CHECK((rd::with_model_preset({"--decode", "64"}, empty) == Args{"--decode", "64", "--profile", "fast"}));
+    CHECK(rd::print(rd::resolve(rd::scan(rd::with_model_preset({"--decode", "64"}, empty)), empty)) == rd::print(fast));
+    // The bare kernel-timing switch is not a tier word.
+    CHECK(rd::scan(rd::with_model_preset({"--profile", "--decode", "64"}, empty)).product.profile == profile::Name::fast);
+    for (const auto& kept : {Args{"--profile", "exact", "--decode", "64"}, Args{"--profile", "standard"},
+                             Args{"--profile=quality"}, Args{"--profile", "fast"}, Args{"--decode", "64", "--profile=turbo"},
+                             Args{"--decode", "64", "--baseline"}, Args{"--g4", "8"}, Args{"--idcheck", "2"},
+                             Args{"--g3", "tokens.u32"}})
+        CHECK(rd::with_model_preset(kept, empty) == kept);
+    CHECK((rd::with_model_preset({"--decode", "64"}, lookup(baseline_env)) == Args{"--decode", "64"}));
 }
 
 // The MTP default goes through the shared speculation resolver with GLM's precedence kept: --no-mtp / STRIX_MTP=0

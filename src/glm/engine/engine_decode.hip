@@ -117,23 +117,30 @@ bool Engine::Impl::try_pair_forward(xfer::XferExchange& exchange, std::span<cons
     auto diagnostics = forward_diagnostics(native_step_paths && moe_fast && boundary_fused && !units.active && !kv_shard);
     diagnostics.workspace_guard = strix::envcfg::lookup_unrecorded("STRIX_GLM_WS_GUARD") != nullptr;
     const auto width = static_cast<unsigned>(rows.size());
-    return ::strix::serve::run_pair_forward(pair_graphs, exchange, stream, diagnostics,
-        {width, layers_count, spec != nullptr, defer_layer_flag}, {X, X2, cur_layer, xb_publish_count}, decode_graph_stats,
-        [&] {
-            if (!pair_moe_warm)
-                pair_moe_warm = std::ranges::none_of(layers, [&](const LayerW& w) {
-                    return !w.mtp && w.moe && moe->warm_bytes(w.moew) != 0;
-                });
-            return pair_moe_warm;
-        },
-        [&](PairGraphBinding& key, unsigned phase) { return bind_pair_forward_key(key, phase, rows, spec); },
-        [&](bool active) { lib.recording_forward(active); },
-        enqueue,
-        [&] {
-            enqueue_head(width, spec ? spec->row_flag : flag, spec ? 1U : 0U);
-            if (spec) enqueue_pair_verify(exchange, width, *spec);
-            else exchange.enqueue_argmax(amv, ami, flag, width, stream);
-        });
+    const ::strix::serve::PairForwardStep step{width, layers_count, spec != nullptr, defer_layer_flag};
+    const ::strix::serve::PairForwardState state{X, X2, cur_layer, xb_publish_count};
+    const auto ready = [&] {
+        if (!pair_moe_warm)
+            pair_moe_warm = std::ranges::none_of(layers, [&](const LayerW& w) {
+                return !w.mtp && w.moe && moe->warm_bytes(w.moew) != 0;
+            });
+        return pair_moe_warm;
+    };
+    const auto bind_key = [&](PairGraphBinding& key, unsigned phase) { return bind_pair_forward_key(key, phase, rows, spec); };
+    const auto recording = [&](bool active) { lib.recording_forward(active); };
+    const auto head_work = [&] {
+        enqueue_head(width, spec ? spec->row_flag : flag, spec ? 1U : 0U);
+        if (spec) enqueue_pair_verify(exchange, width, *spec);
+        else exchange.enqueue_argmax(amv, ami, flag, width, stream);
+    };
+    // STRIX_GLM_PAIR_RUN_AHEAD=1: a plain decode round is launched while the previous one is still unverified and
+    // enters the exchange's ledger; step() verifies the older round during this one. Verify rounds retire as before.
+    if (exchange.pair_run_ahead() && spec == nullptr)
+        return ::strix::serve::run_pair_forward_ahead(pair_graphs, exchange, stream, diagnostics, step, state, decode_graph_stats,
+            exchange.forward_epochs(), exchange.forward_step(), ready, bind_key, recording, enqueue, head_work,
+            [&](const xfer::XferExchange::ForwardEpochs::Epoch& epoch) { exchange.harvest_forward(epoch); });
+    return ::strix::serve::run_pair_forward(pair_graphs, exchange, stream, diagnostics, step, state, decode_graph_stats,
+                                            ready, bind_key, recording, enqueue, head_work);
 }
 
 // sp != nullptr: speculative verify rows (one slot): checkpoints go to sp->row_flag[r], nothing throws here.
@@ -516,6 +523,7 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows, const p
         for (const Row& r : rows)
             if (pending.at(r.slot) > 0) flush(r.slot);
     xfer::XferExchange* ahead_xch = nullptr;
+    xfer::XferExchange* ahead_round = nullptr;  // this step's round was launched with late retirement
     if (!stage && R <= decode_rows && run_ahead_requested && decode_xch && native_step_paths && moe_fast && attn->publishes() && defer_layer_flag &&
         !profiling && !kv_shard && !layer_dump && null_layer < 0 && !strix::moe_core::route_tap_active() &&
         strix::envcfg::lookup_unrecorded("STRIX_GLM_KVSHARD_DUMP") == nullptr) {
@@ -559,8 +567,20 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows, const p
         }
         if (!paired_graph) enqueue_local_head();
         if (decode_overlap) decode_overlap->prepare_next();
-        if (paired_graph) static_cast<xfer::XferExchange&>(*xch).retire_forward();
-        else xch->argmax(amv, ami, flag, R, stream);  // the sticky flag travels with the head exchange
+        if (paired_graph) {
+            auto& paired = static_cast<xfer::XferExchange&>(*xch);
+            if (paired.pair_run_ahead()) {
+                // The round is in the exchange's ledger: its step advances now, the round before it is verified
+                // while this one runs, and this one by the next step (or by the exchange's complete()).
+                paired.launch_forward();
+                paired.settle_forward();
+                ahead_round = &paired;
+            } else {
+                paired.retire_forward();
+            }
+        } else {
+            xch->argmax(amv, ami, flag, R, stream);  // the sticky flag travels with the head exchange
+        }
     }
     std::vector<std::uint32_t> out(R);
     const char* where = defer_layer_flag ? "layers / head" : "head";
@@ -579,6 +599,9 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows, const p
         mark(segHead);
         read_decisions(out, ami, "tokens out", "step sync");
     }
+    // The round's stream work is complete: an exchange that failed so far, or a pack that could not carry a value,
+    // throws here, before the tokens leave. Its CRC seal is checked by the next step.
+    if (ahead_round) ahead_round->check_forward();
     check_peer_finite(out, "head");
     collect();
     ++prof.calls;

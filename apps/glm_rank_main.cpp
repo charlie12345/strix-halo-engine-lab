@@ -344,6 +344,9 @@ int main(int argc, char** argv) {
         if (eff.decode_xch.source == "baseline") opt.decode_xfer = false;
         opt.split_frame_mode = static_cast<unsigned>(eff.split_policy.mode);
         opt.split_frame_crossover = static_cast<unsigned>(eff.split_policy.crossover);
+        opt.decode_wire_format = static_cast<std::uint32_t>(eff.decode_wire.format);
+        opt.decode_wire_identity = eff.decode_wire.identity;
+        opt.pair_run_ahead = eff.pair_run_ahead.on;
         if (eff.baseline) std::printf("baseline: default-on optimizations off (old path), explicit settings kept\n");
         prefill_mode = eff.prefill_requested.value;
         if (prefill_mode != "ref" && prefill_mode != "gemv" && prefill_mode != "wmma" && prefill_mode != "auto")
@@ -494,6 +497,8 @@ int main(int argc, char** argv) {
             if (xch_kind == "xfer") {  // the module owns the transport; no Communicator (Options::external_exchange)
                 if (opt.spec) throw std::invalid_argument("--xch xfer has no speculative merge yet: use --xch comm with --spec 1");
                 xfer_exchange = std::make_shared<strix::glm::xfer::XferExchange>(std::move(transport), opt.rank, 8U);
+                if (eff.decode_wire.packed()) xfer_exchange->bind_wire(eff.decode_wire);
+                if (eff.pair_run_ahead.on) xfer_exchange->bind_run_ahead(true);
                 opt.external_exchange = true;
                 std::printf("connected: rank %u exchange xfer %.1f s\n", opt.rank, secs(t_start, Clock::now()));
             } else {

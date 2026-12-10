@@ -567,7 +567,15 @@ Engine::Impl::Impl(Options o, dist::Communicator* c, const pair::TpBinding* stag
     if (opt.world == 2 && comm != nullptr && !opt.external_exchange && opt.decode_xfer) {
         const unsigned rows = ::strix::serve::pair_forward_graph_enabled()
             ? std::clamp(opt.step_rows, decode_rows, exec::kCohortTableMaxRows) : decode_rows;
-        decode_xch = std::make_shared<xfer::XferExchange>(comm->transport(), opt.rank, rows);
+        auto decode = std::make_shared<xfer::XferExchange>(comm->transport(), opt.rank, rows);
+        if (opt.decode_wire_format != 0U) {
+            strix::xport::PairWire wire;
+            wire.format = static_cast<strix::xport::ExchangeFormat>(opt.decode_wire_format);
+            wire.identity = opt.decode_wire_identity;
+            decode->bind_wire(wire);
+        }
+        if (opt.pair_run_ahead) decode->bind_run_ahead(true);
+        decode_xch = std::move(decode);
     }
     if (kv_shard) bind_shard_exchange();
     pf = reference_prefill();

@@ -25,8 +25,10 @@
 #include <string>
 #include "strix/glm_pair_profile_table.hpp"
 #include "strix/glm/pair_collectives.hpp"
+#include "strix/pair/replicated_state.hpp"
 #include "strix/spec/draft/speculation_default.hpp"
 #include "strix/token_sampling.hpp"
+#include "xport/pair_exchange_adapter.hpp"
 #include "xport/split_frame.hpp"
 
 #include <cstdint>
@@ -296,6 +298,11 @@ struct Effective {
     // Resolved here once for CLI and serve (one resolver); the engine decides per step with split_policy.on(rows).
     strix::xport::SplitFramePolicy split_policy;
     Value split_frame;
+    // Decode-join wire format (STRIX_GLM_XPORT_FMT = f32 | bf16 | i8b64 | i4b64, default f32) and late retirement of
+    // recorded rounds (STRIX_GLM_PAIR_RUN_AHEAD = 0 | 1, default 0), resolved by xport/pair_exchange_adapter.hpp once
+    // for CLI and serve. Both defaults are the incumbent path; the wire identity is empty at f32.
+    strix::xport::PairWire decode_wire;
+    strix::xport::PairRunAhead pair_run_ahead;
     ModelFacts head;
     bool mtp_spec_candidate = false;
     unsigned kmax = 3;
@@ -603,6 +610,20 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
         if (e.baseline && !explicit_switch) e.split_policy.mode = strix::xport::SplitFramePolicy::Mode::off;
         e.split_frame = {e.split_policy.describe(), explicit_switch ? "explicit" : e.baseline ? "baseline" : "default"};
     }
+    {   // Decode joins: a packed wire is an explicit FAST / TURBO opt-in on the Xfer decode exchange of a pair.
+        static constexpr strix::xport::PairWireBinding kDecodeWire{
+            .engine = "glm", .env = "STRIX_GLM_XPORT_FMT", .formats = strix::xport::kPairJoinFormats};
+        static constexpr strix::xport::PairRunAheadBinding kRunAhead{.env = "STRIX_GLM_PAIR_RUN_AHEAD"};
+        const auto tier = e.product ? e.product->profile : strix::profile::Name::standard;
+        e.decode_wire = strix::xport::resolve_pair_wire(kDecodeWire, env(kDecodeWire.env.data()), tier, e.baseline);
+        if (e.decode_wire.packed() && (r.world != 2 || e.decode_xch.value != "xfer"))
+            throw std::invalid_argument(std::string("STRIX_GLM_XPORT_FMT=") + e.decode_wire.name() +
+                                        " needs the Xfer decode exchange of a two-rank run (--world 2, decode-xch xfer)");
+        strix::xport::PairRunAheadRoute route;
+        route.recorded_rounds = r.world == 2 && e.decode_xch.value == "xfer" && !env_is(env, "STRIX_SERVE_PAIR_FORWARD_GRAPH", "0");
+        route.replicated_check = env_is(env, strix::pair::kReplicatedStateEnv, "1");
+        e.pair_run_ahead = strix::xport::resolve_pair_run_ahead(kRunAhead, env(kRunAhead.env.data()), route);
+    }
     e.xch = r.xch;
     const bool g3_only = r.g3 && !r.decode_or_batch && r.idcheck == 0;
     const bool smoke_head = env_is(env, "STRIX_GLM_SMOKE_HEAD", "1");
@@ -823,6 +844,9 @@ inline std::string print(const Effective& e, bool include_asset_receipt = true) 
          "; serving-only: sampled requests through MTP; the rank command line decodes greedy, inapplicable there)\n";
     line("decode-xch", e.decode_xch);
     line("split-frame", e.split_frame);
+    s += std::string("effective decode-wire=") + e.decode_wire.name() + " (" + e.decode_wire.reason +
+         (e.decode_wire.packed() ? "; identity " + e.decode_wire.identity : std::string()) + ")\n";
+    s += std::string("effective pair-run-ahead=") + (e.pair_run_ahead.on ? "1" : "0") + " (" + e.pair_run_ahead.reason + ")\n";
     line("max-rows", e.max_rows);
     if (max_rows_auto(e)) s += "effective max-rows-admission=startup-admission-and-rank-min (8192 candidate, 4096 fallback)\n";
     s += "effective xch=" + e.xch + "\n";

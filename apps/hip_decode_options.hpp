@@ -877,8 +877,13 @@ struct Options {
     // --dflash-score-only: the acceptance arm (proposals scored, never verified); the serial route (--no-mtp).
     bool dflash_score_only = false;
     // --dflash-tap stream0|mean|block-input: which H-wide row of a tapped layer the drafter reads
-    // (strix/spec/target_tap.hpp; qwen_dflash_binding.hpp). Empty: stream0, the incumbent.
+    // (strix/spec/target_tap.hpp; qwen_dflash_binding.hpp). Empty: the model's declared row
+    // ([drafter.policy] block_drafter_tap), stream0 for a model that declares none.
     std::string dflash_tap;
+    // --dflash-head auto|stored: the head the drafter scores its proposal rows through. auto (and empty): the image
+    // the target bound for its own output head when there is one (rot-lut pack), otherwise the stored head read in
+    // place. stored: always the stored head. Drafts only: the target verifies every emitted id.
+    std::string dflash_head;
     // Set by the engine setup when the serving route can run image prompts: resolves a request's virtual ids into
     // vocabulary ids and returns the backend's image prompt of that request (vision::plan_image_prompt; open on the
     // calling thread, or deferred for the batch runner).

@@ -390,6 +390,13 @@ Options parse_options(
             options.dflash_tap = argv[++index];
             continue;
         }
+        if (argument == "--dflash-head") {
+            const std::string_view value = index + 1 < argc ? std::string_view(argv[index + 1]) : std::string_view();
+            if (!options.dflash_head.empty() || (value != "auto" && value != "stored"))
+                throw std::invalid_argument("duplicate --dflash-head, or a value that is not auto or stored");
+            options.dflash_head = argv[++index];
+            continue;
+        }
         if (argument == "--dflash-rot-lut") {
             if (!options.dflash_rot_lut_pack.empty() || index + 1 >= argc || std::string_view(argv[index + 1]).empty())
                 throw std::invalid_argument("duplicate or missing --dflash-rot-lut value");

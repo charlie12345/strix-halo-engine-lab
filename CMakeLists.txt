@@ -3209,6 +3209,13 @@ if(BUILD_TESTING)
     target_link_libraries(strix-dflash-post-mix-shadow-tests PRIVATE strix_spec_dflash)
     strix_target_warnings(strix-dflash-post-mix-shadow-tests)
     add_test(NAME strix-dflash-post-mix-shadow-tests COMMAND strix-dflash-post-mix-shadow-tests)
+    # Which target rows of a Qwen request reach the block drafter's tap plane (apps/qwen_dflash_taps.hpp): the tap
+    # step of each tap point (block-input included) on serial, verify-window and tiled prompt block rows. Host only.
+    add_executable(strix-qwen-dflash-taps-tests tests/qwen_dflash_taps_tests.cpp)
+    target_include_directories(strix-qwen-dflash-taps-tests PRIVATE include apps)
+    target_compile_features(strix-qwen-dflash-taps-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-qwen-dflash-taps-tests)
+    add_test(NAME strix-qwen-dflash-taps-tests COMMAND strix-qwen-dflash-taps-tests)
     add_executable(strix-dflash-block-verify-tests tests/dflash_block_verify_tests.cpp)
     target_include_directories(strix-dflash-block-verify-tests PRIVATE include)
     target_compile_features(strix-dflash-block-verify-tests PRIVATE cxx_std_20)

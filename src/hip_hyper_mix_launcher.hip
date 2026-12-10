@@ -7527,7 +7527,9 @@ bool hyper_mix_cohort_wmma_launch(const HyperCohortWmmaStep& step, const HipHype
         if (query.requested && !owner) {
             static std::atomic<bool> noted{false};
             if (!noted.exchange(true))
-                std::fprintf(stderr, "hc-cohort-wmma declined: the cohort owner reserved no HC WMMA workspace\n");
+                strix::profile::record_decline({"STRIX_HC_COHORT_WMMA", "1", "0", strix::profile::DeclineOrigin::memory, {},
+                                                "the cohort owner reserved no HC WMMA workspace"},
+                                               std::cerr);
         }
         return false;
     }

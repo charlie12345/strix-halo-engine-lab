@@ -1,11 +1,5 @@
-#if defined(__HIPCC__)
-#define STRIX_INK_PACKED_MOE(name) name
-#else
-#define STRIX_INK_PACKED_MOE(name) MiniForwardBackend::name
-#endif
-
     template <class Tail>
-    void STRIX_INK_PACKED_MOE(enqueue_packed_decode)(unsigned layer, unsigned rows, MiniConstRows input,
+    void MiniForwardBackend::enqueue_packed_decode(unsigned layer, unsigned rows, MiniConstRows input,
 #if defined(__HIPCC__)
                                MiniMutableRows logits,
 #else
@@ -56,7 +50,7 @@
     }
 
     template <unsigned TopK, class Tail>
-    void STRIX_INK_PACKED_MOE(enqueue_packed_experts)(unsigned layer, unsigned rows, MiniConstRows input, MiniMutableRows output,
+    void MiniForwardBackend::enqueue_packed_experts(unsigned layer, unsigned rows, MiniConstRows input, MiniMutableRows output,
                                 const unsigned* ids, const float* route_weights, std::span<const MiniMoeExpert> matrices,
                                 unsigned* failure, [[maybe_unused]] const Tail& tail,
                                 const moe_core::microscaled_r1::ExpertBatchDecodeWorkspace& scratch) {
@@ -156,5 +150,3 @@
             check(launch([&]<MatrixFormat F>() { return decode::launch<F, TopK>(args, stream_); }));
         }
     }
-
-#undef STRIX_INK_PACKED_MOE

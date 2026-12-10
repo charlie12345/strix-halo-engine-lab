@@ -139,6 +139,14 @@ public:
     // Uploads and registers every target. Throws std::invalid_argument for a target the launch contract does not
     // admit (mixed widths or shapes inside a bank, an address registered twice) and std::runtime_error on a HIP failure.
     [[nodiscard]] static std::shared_ptr<const Residency> load(std::span<const BindTarget> targets, std::string tag);
+    // The two halves of load, for an owner that makes the pack resident before the tensors it replaces have their
+    // device addresses (strix/hip_rot_lut_manifest_binding.hpp: the pack before the model's registration).
+    //   upload: the device copies of every target (BindTarget::original is not read); nothing is registered, no
+    //           launcher sees them, copies()[i].original is null.
+    //   bind:   registers copy i under originals[i], in target order. Throws std::invalid_argument when the count
+    //           differs, an address is null or already bound, or the object was bound before.
+    [[nodiscard]] static std::shared_ptr<Residency> upload(std::span<const BindTarget> targets, std::string tag);
+    void bind(std::span<const void* const> originals);
 
     [[nodiscard]] const std::vector<Copy>& copies() const noexcept { return copies_; }
     [[nodiscard]] std::uint64_t device_bytes() const noexcept { return bytes_; }
@@ -148,6 +156,7 @@ public:
 
 private:
     std::vector<Copy> copies_;
+    std::vector<std::shared_ptr<const BoundMatrix>> uploaded_;  // copy i between upload and bind
     std::uint64_t bytes_ = 0;
     std::string tag_;
 };

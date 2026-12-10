@@ -235,6 +235,9 @@ struct MiniServeCohort {
     std::optional<session::kv_precision::Resolution> kv{};
     std::shared_ptr<const serve::LaneDepthCalibration> scalar_depth_calibration{};
     spec::AdaptiveDraftPolicy adaptive_draft{};
+    // STRIX_ROT_LUT_PACK: the tag of the pack whose vocabulary head the decoder projects (arithmetic identity '@' pack
+    // content identity). Empty: the checkpoint's own head. Part of the worker execution identity.
+    std::string rot_lut_head{};
 };
 
 // On the HIP CLI route a server reservation only sizes the resident workspaces.

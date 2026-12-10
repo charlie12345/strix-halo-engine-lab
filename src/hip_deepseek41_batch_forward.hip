@@ -77,6 +77,10 @@ std::uint64_t row_bytes(ds41::WeightFormat f, std::uint32_t width) {
 std::string BatchForward::trellis_identity() const { return impl_->trellis_announced; }
 std::uint64_t BatchForward::trellis_bytes() const noexcept { return impl_->trellis_device; }
 std::uint64_t BatchForward::trellis_library_bytes() const noexcept { return impl_->trellis_library; }
+std::string BatchForward::hybrid_head_identity() const {
+    if (!impl_->hybrid_head.empty()) return impl_->hybrid.tag();
+    return strix::weight::hybrid_rot_lut::process_request().on() ? "declined" : "none";
+}
 
 std::string BatchForward::overlay_description() const {
     if (!impl_->overlay) return {};

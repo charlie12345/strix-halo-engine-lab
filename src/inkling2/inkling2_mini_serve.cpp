@@ -502,6 +502,9 @@ private:
             values.set("speculation", serve::Json(std::string(mini_served_speculation_name(opt))));
             values.set("weights", serve::Json(std::string(device_.weights.storage.name) + "." +
                 std::to_string(static_cast<std::uint64_t>(device_.weights.storage.revision)) + "/" + std::string(device_.weights.head_storage.name)));
+            // The bound STRIX_ROT_LUT_PACK head computes other logits than the checkpoint's own: workers with
+            // different packs, or pack against none, are not equal. Absent without a pack (that identity is unchanged).
+            if (!device_.rot_lut_head.empty()) values.set("rot_lut_head", serve::Json(device_.rot_lut_head));
             const auto text = values.dump();
             serve::bind_worker_execution_identity(config.deployment, "inkling2",
                 model_content_identity_hex(pack_content_identity(opt.checkpoint)), mini_profile_name(opt.tier),

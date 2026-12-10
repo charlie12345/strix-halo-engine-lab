@@ -830,7 +830,9 @@ inline MiniServeCohort make_mini_device_cohort(
         : nullptr;
     return {std::move(cohort), weights, std::move(projected_bias_dispatches), chunk_rows, pieces, served_route,
             admitted_lane_policy, std::move(selected_kv.precision), std::move(scalar_depth_calibration),
-            lanes_bound ? adaptive_draft : spec::AdaptiveDraftPolicy{}};
+            lanes_bound ? adaptive_draft : spec::AdaptiveDraftPolicy{},
+            rot_lut_pack && rot_lut_pack->consumes(weight::rot_lut::family::Stage::head) ? rot_lut_pack->summary.tag
+                                                                                         : std::string{}};
 }
 
 } // namespace strix::inkling2

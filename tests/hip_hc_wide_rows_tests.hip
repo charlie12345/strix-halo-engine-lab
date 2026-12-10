@@ -482,12 +482,13 @@ void compare_inject_norm(std::uint32_t rows, bool combine, bool in_place, unsign
 // the K-quant prompt merge (a test-local copy of its arithmetic: fmaf over k ascending from 0, its BF16 rule, its
 // zeroing / status rules) writing the routed row, then the combine inject norm. Every written byte (streams,
 // combined, normalized, INT8 down operands) and the reported status must match.
-// form 0: FP32 slots; 1: FP32 slots, H32 experts (zeroing); 2: BF16 route slots (zeroing).
+// form 0: FP32 slots; 1: FP32 slots, H32 experts (zeroing); 2: BF16 route slots (zeroing); 3: BF16 route slots on
+// an H32 checkpoint (zeroing; the standalone dispatch runs merge<true, uint16_t>).
 void compare_inject_merge_norm(std::uint32_t rows, unsigned form, bool in_place, unsigned flavor, std::uint32_t top_k,
     hipStream_t stream, const strix::HipHyperMixLauncherConfig& geometry, bool down_i8 = false) {
     const auto hidden_size = geometry.hidden_size, streams = geometry.hc_count;
     const auto width = hidden_size * streams;
-    const bool bf16_slots = form == 2U, h32 = form == 1U, zeroing = strix::moe_merge::zeroing_form(h32, bf16_slots);
+    const bool bf16_slots = form >= 2U, h32 = form == 1U || form == 3U, zeroing = strix::moe_merge::zeroing_form(h32, bf16_slots);
     std::mt19937 rng(4242U + rows * 3U + form * 7U + flavor * 11U + top_k);
     std::normal_distribution<float> normal(0.0F, 1.0F);
     const auto bf16 = [](float v) {
@@ -1553,11 +1554,12 @@ int main(int argc, char** argv) try {
         compare_inject_norm(24U, true, true, 3U, stream, qwen4, true);
         compare_inject_norm(264U, true, false, 2U, stream, qwen4, true);
         for (const std::uint32_t rows : {16U, 264U})
-            for (unsigned form = 0; form < 3U; ++form)
+            for (unsigned form = 0; form < 4U; ++form)
                 for (unsigned flavor = 0; flavor < 4U; ++flavor)
                     compare_inject_merge_norm(rows, form, flavor % 2U == 1U, flavor, 8U, stream, qwen4);
         compare_inject_merge_norm(24U, 2U, true, 3U, 1U, stream, qwen4, true);
         compare_inject_merge_norm(40U, 1U, false, 1U, 8U, stream, qwen4, true);
+        compare_inject_merge_norm(40U, 3U, true, 1U, 8U, stream, qwen4, true);
         check(hipStreamDestroy(stream), "stream");
         return 0;
     }
@@ -1596,7 +1598,7 @@ int main(int argc, char** argv) try {
                     for (unsigned flavor = 0; flavor < 5U; ++flavor) compare_inject_norm(rows, combine, in_place, flavor, stream);
         compare_inject_norm(8192U, true, true, 2U, stream);
         compare_inject_norm(8192U, false, true, 0U, stream);
-        for (unsigned form = 0; form < 3U; ++form)
+        for (unsigned form = 0; form < 4U; ++form)
             for (unsigned flavor = 0; flavor < 4U; ++flavor)
                 compare_inject_merge_norm(40U, form, flavor % 2U == 0U, flavor, flavor == 2U ? 1U : 8U, stream, config(true));
         // Non-finite scales and inputs: the qpf2k output against the wide2 output it replaces (same chains, so NaN payloads too).

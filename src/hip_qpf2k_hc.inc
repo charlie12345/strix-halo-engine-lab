@@ -754,7 +754,7 @@ void qpf2k_launch_inject_norm(const Qpf2kInjectNormRows& a, bool combine,
 // packets, same bits).
 void qpf2k_launch_inject_merge_norm(const Qpf2kInjectNormRows& a, const Qpf2kRoutedMergeRows& m,
     const HipHyperMixLauncherConfig& config, hipStream_t stream) {
-    if (!m.rawdots || !m.weights || !m.top_k || (m.bf16_slots && m.h32))
+    if (!m.rawdots || !m.weights || !m.top_k)
         throw std::invalid_argument("HC inject merge operands invalid");
     const auto launch = [&]<class G>() {
         const auto form = [&]<class Merge>() {
@@ -768,6 +768,8 @@ void qpf2k_launch_inject_merge_norm(const Qpf2kInjectNormRows& a, const Qpf2kRou
             else if (a.down_codes) go.template operator()<false, true>();
             else go.template operator()<false>();
         };
+        // BF16 route slots (with or without H32 experts): H32 only selects the zeroing rules, which BF16 slots already
+        // imply, so the standalone merge<true, uint16_t> and merge<false, uint16_t> store the same bits.
         if (m.bf16_slots) form.template operator()<Qpf2kMergeForm<std::uint16_t, false>>();
         else if (m.h32) form.template operator()<Qpf2kMergeForm<float, true>>();
         else form.template operator()<Qpf2kMergeForm<float, false>>();

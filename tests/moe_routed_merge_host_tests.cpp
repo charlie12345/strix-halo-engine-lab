@@ -80,6 +80,9 @@ void loop_interchange() {
 void forms_and_admission() {
     require(!mm::zeroing_form(false, false) && mm::zeroing_form(true, false) && mm::zeroing_form(false, true) &&
             mm::zeroing_form(true, true), "zeroing forms");
+    // H32 checkpoint with BF16 route slots: the standalone merge<true, uint16_t> applies exactly the zeroing rules of
+    // merge<false, uint16_t>, so the fused hook routes it to the BF16 form.
+    require(mm::zeroing_form(true, true) == mm::zeroing_form(false, true), "H32 + BF16 slots is the BF16 zeroing form");
     require(mm::projection_nonfinite == 8U && mm::status_words_per_row == 64U, "status layout");
     require(mm::fused_inject_admitted(4096U, 4096U, 8U, 2048U), "full pass admitted");
     require(mm::fused_inject_admitted(4096U, 17U, 8U, 2560U), "partial rows admitted");

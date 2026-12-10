@@ -22,6 +22,7 @@
 #include "strix/serve/model_sampling.hpp"
 #include "strix/spec/lane/lane_speculation.hpp"
 #include "strix/serve/resident_kv.hpp"
+#include "strix/session/embed_splice.hpp"
 #include "strix/spec/verify/resident_block_policy.hpp"
 
 #include <algorithm>
@@ -225,7 +226,8 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     }
     out.integer_projection = mini_integer_selection(resolution);
     if (out.conversation_cache_bytes != 0U && out.tier != profile::Name::standard)
-        throw std::invalid_argument("Inkling conversation cache requires --profile exact");
+        throw std::invalid_argument("Inkling conversation cache requires --profile exact: FAST/TURBO prefill arithmetic "
+                                    "can vary by request, but checkpoint keys contain no arithmetic identity (even with --kv native)");
     out.kv_paged = mini_preset_kv_paged(serve_preset, resolved.backend, out.tier, out.kv_host_tail_rows, kv_request,
                                         out.decode_step.paged_default(kv_request));
     out.kv = resolve_mini_kv(out.tier, kv_request, resolved.backend, out.kv_paged);
@@ -456,15 +458,25 @@ public:
               return config;
           }(), [&] {
               serve::CohortSessionHooks hooks;
+              hooks.embed_rows = device_.media && device_.backend->supports_embed_rows();
               hooks.validate = [](const serve::GenerationJob& job) {
                   if (job.copy_rows) throw std::invalid_argument("Inkling serving does not support copy_rows");
                   if (job.window_rows) throw std::invalid_argument("Inkling serving does not support window_rows");
                   if (job.prompt.size() < 2 ||
-                      std::ranges::any_of(job.prompt, [](auto id) { return id >= kVocabulary; }))
+                      std::ranges::any_of(job.prompt, [](auto id) { return id >= kVocabulary && !session::is_embed_id(id); }))
                       throw std::invalid_argument("invalid Inkling prompt");
+                  if (job.embeds) {
+                      job.embeds->validate(job.prompt);
+                      (void)session::resolve_embed_run(job.prompt, job.embeds, {kHiddenWidth});
+                      if (session::is_embed_id(job.prompt.back()))
+                          throw std::invalid_argument("Inkling image prompt requires a final text token");
+                  } else if (std::ranges::any_of(job.prompt, session::is_embed_id)) {
+                      throw std::invalid_argument("Inkling virtual prompt IDs require embedding rows");
+                  }
               };
-              hooks.prepare = [sampler = selection.sampler_options](const serve::GenerationJob&, serve::CohortRequest& request) {
+              hooks.prepare = [sampler = selection.sampler_options](const serve::GenerationJob& job, serve::CohortRequest& request) {
                   request.sampler_options = sampler;
+                  request.embeds = job.embeds;
               };
               return hooks;
           }()),
@@ -541,6 +553,11 @@ private:
             value.set("speculation", serve::Json(speculation));
         };
         config.model_id = selection.model.name;
+        if (device_.media && device_.backend->supports_embed_rows()) {
+            config.vision.adapters.emplace_back(device_.media, &device_.media->adapter());
+            // Image requests never retain virtual IDs in runtime caches; in-flight requests hold their own leases.
+            config.vision.on_epoch = [](std::uint64_t) {};
+        }
         if (device_.backend->supports_final_logits())
             serve::apply_model_sampling_defaults(config, selection.description);
         config.default_thinking = false;
@@ -595,7 +612,7 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
     install_mini_service(factories, std::move(backends), [](const std::string& path) {
         return serve::BpeTokenizer::load_hf_json(path, serve::inkling2_mini_tokenizer_identity);
     }, [](const serve::Json& messages, const serve::Json& tools, const serve::Json& reasoning_effort) {
-        return serve::render_inkling2_chat(messages, tools, reasoning_effort);  // HTTP: text only, image parts refused
+        return serve::render_inkling2_http_chat(messages, tools, reasoning_effort);
     });
 }
 

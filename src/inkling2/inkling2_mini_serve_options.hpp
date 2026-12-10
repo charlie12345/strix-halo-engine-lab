@@ -12,6 +12,7 @@
 #include "strix/serve/row_budget.hpp"
 #include "strix/serve/resident_decode_step.hpp"
 #include "strix/spec/dflash/rot_lut_pack_option.hpp"
+#include "strix/serve/serial_generation_cli.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -235,6 +236,7 @@ struct MiniServeCohort {
     std::optional<session::kv_precision::Resolution> kv{};
     std::shared_ptr<const serve::LaneDepthCalibration> scalar_depth_calibration{};
     spec::AdaptiveDraftPolicy adaptive_draft{};
+    std::shared_ptr<serve::SerialMediaInput> media{};
 };
 
 // On the HIP CLI route a server reservation only sizes the resident workspaces.

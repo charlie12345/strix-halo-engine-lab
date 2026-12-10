@@ -1441,7 +1441,7 @@ void test_all_on_records() {
 
 // The narrow expert image row: bit-changing, off in EXACT, pending (off) in FAST and TURBO until its gate and served
 // receipt; an explicit STRIX_MOE_EXPERTS_NVFP4=1 opts in (unqualified), 0 is the off switch, other values are refused.
-// The verify rows row: an exact lever, opt-in (off in every tier, builtin the per-row incumbent), bound to the engine,
+// The verify rows row: exact, default level 2 on HIP in EXACT/FAST/TURBO; CUDA keeps its sealed FAST/TURBO values.
 // switchable by STRIX_INK_VERIFY_ROWS, refused on a malformed value, and reaching the decoder through the one helper.
 // The block-candidate row follows the image recipe.
 void test_verify_rows() {
@@ -1455,7 +1455,7 @@ void test_verify_rows() {
         require(row.value[column] == (column == 0U ? "2" : "") && row.ready[column] == (column == 0U) &&
                     !row.provisional[column] && row.runnable[column],
                 "the EXACT column selects the lanes pick level (gfx1151 identity receipt); FAST / TURBO wait for the "
-                "re-sealed CUDA promotion keys");
+                "re-sealed CUDA promotion keys (HIP binds its own table below)");
     const auto in = [](profile::Name tier, const char* value) {
         profile::Inputs inputs;
         inputs.profile = tier;
@@ -1477,6 +1477,24 @@ void test_verify_rows() {
                 FakeDecoder decoder;
                 require(mini::configure_mini_decoder(decoder, resolved).verify_rows == expected &&
                             decoder.verify == expected, "the resolved verify rows lever reaches the decoder");
+            }
+        }
+    }
+    for (const auto* backend : {"hip", "cuda"}) {
+        for (const auto tier : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
+            for (const auto* value : {static_cast<const char*>(nullptr), "0", "1", "2"}) {
+                options.tier = in(tier, value);
+                options.tier.backend = backend;
+                const unsigned expected = value ? static_cast<unsigned>(value[0] - '0')
+                    : std::string_view(backend) == "hip" || tier == profile::Name::standard ? 2U : 0U;
+                for (const bool native : {false, true}) {
+                    const auto resolved = mini::resolve_mini_profile(options, native);
+                    require(mini::mini_verify_rows(resolved) == expected,
+                            "HIP defaults level 2 in EXACT/FAST/TURBO; CUDA promotion values and explicit opt-outs stay intact");
+                    FakeDecoder decoder;
+                    require(mini::configure_mini_decoder(decoder, resolved).verify_rows == expected && decoder.verify == expected,
+                            "backend default reaches the shared decoder binder");
+                }
             }
         }
     }

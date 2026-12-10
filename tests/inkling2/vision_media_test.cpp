@@ -31,11 +31,12 @@ bool rejects(const Call& call, std::string_view expected) {
     return false;
 }
 
-void write_tower(const std::filesystem::path& path, const ink::VisionSpec& spec) {
+void write_tower(const std::filesystem::path& path, const ink::VisionSpec& spec, bool missing_projector = false) {
     auto header = serve::Json::object();
     std::string data;
     std::uint32_t seed = 7;
     for (const auto& tensor : ink::vision_tensor_specs(spec)) {
+        if (missing_projector && tensor.name == "model.visual.proj_out.weight") continue;
         auto dims = serve::Json::array();
         std::size_t count = 1;
         for (const auto dim : tensor.extents) {
@@ -164,6 +165,29 @@ void test_serial_rgba() {
         shard.string()));
     require(incumbent_receipt.str() == "image identity " + legacy_serial->adapter().identity() + "\n",
             "the incumbent image run prints only its image identity");
+    std::ostringstream http_receipt;
+    const auto http = ink::open_mini_http_media(shard.string(), text_tier(profile::Name::fast, nullptr), http_receipt, spec);
+    require(http && http->adapter().identity() == legacy_serial->adapter().identity(), "HTTP and CLI bind the same tower recipe");
+    std::shared_ptr<const weight::Source> http_shard;
+    http->load_checkpoint(shard.string(), [&] {
+        require(static_cast<bool>(weight::open_source(shard.string(), http_shard)), "HTTP LM opens the pinned tower shard");
+    });
+    require(rejects([&] { http->load_checkpoint(shard.string(), [] {}); }, "did not load"), "HTTP requires the shared shard load");
+    const auto partial = fixture.path / "partial.safetensors";
+    write_tower(partial, spec, true);
+    require(rejects([&] { (void)ink::open_mini_http_media(partial.string(), text_tier(profile::Name::fast, nullptr), http_receipt, spec); },
+                    "proj_out"), "a partial projector is a startup error, never a text-only fallback");
+    const auto text_only = fixture.path / "text-only.safetensors";
+    {
+        const std::string header = R"({"model.text":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}})";
+        std::ofstream out(text_only, std::ios::binary);
+        const auto size = static_cast<std::uint64_t>(header.size());
+        for (unsigned shift = 0; shift < 64U; shift += 8U) out.put(static_cast<char>((size >> shift) & 0xffU));
+        out << header;
+        out.put(0); out.put(0);
+    }
+    require(!ink::open_mini_http_media(text_only.string(), text_tier(profile::Name::fast, nullptr), http_receipt, spec),
+            "text-only checkpoint keeps the HTTP image refusal");
     // The opened input keys the handles it read (the CLI refuses those files as outputs) and the language model
     // loads from that same opened shard: while it loads, open_source of the checkpoint name returns the held file even
     // after the name was replaced, and a load that does not open the name is refused.

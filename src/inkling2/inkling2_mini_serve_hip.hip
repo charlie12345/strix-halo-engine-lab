@@ -3,6 +3,9 @@
 #include "inkling2_mini_serve_device.hpp"
 #include "strix/serve/hip_grouped_moe_default.hpp"
 #include "strix/device/hip_gate.hpp"
+#if defined(STRIX_INKLING2_MEDIA)
+#include "inkling2_mini_media.hpp"
+#endif
 
 namespace strix::inkling2 {
 
@@ -36,8 +39,19 @@ MiniServeCohort make_mini_hip_cohort(const MiniServeOptions& requested) {
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires an RDNA3 or RDNA3.5 HIP device");
     if (wide && !packed)
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires packed HIP decode");
-    return make_mini_device_cohort(opt, bound, "HIP", 0U, lowprec::bind_hip_grouped_fp16(
-        wide ? grouped : lowprec::ExpertBatchDecodeCapability{}, opt.hip_moe_fp16, bound.visible.arch, std::cerr));
+    std::shared_ptr<serve::SerialMediaInput> media;
+#if defined(STRIX_INKLING2_MEDIA)
+    media = open_mini_http_media(opt.checkpoint, tier, std::cerr);
+#endif
+    MiniServeCohort cohort;
+    const auto load = [&] {
+        cohort = make_mini_device_cohort(opt, bound, "HIP", 0U, lowprec::bind_hip_grouped_fp16(
+            wide ? grouped : lowprec::ExpertBatchDecodeCapability{}, opt.hip_moe_fp16, bound.visible.arch, std::cerr));
+    };
+    if (media) media->load_checkpoint(opt.checkpoint, load);
+    else load();
+    cohort.media = std::move(media);
+    return cohort;
 }
 
 } // namespace strix::inkling2

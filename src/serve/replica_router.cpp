@@ -55,6 +55,100 @@ std::uint64_t json_u64(const Json* value) {
     return d <= 0 ? 0 : d >= 18446744073709549568.0 ? ~0ULL : static_cast<std::uint64_t>(d);
 }
 
+// ---- media payloads in the routing key ----------------------------------------------------------------------------
+// An inline image (a base64 data URL, or an Anthropic base64 source) is megabytes of text that a worker turns into a
+// few hundred embedding rows. In the routing key it is replaced by a digest of its bytes, so the key keeps the
+// identity of the image (equal images still share a prefix) without its length.
+
+bool data_url(std::string_view s) noexcept {
+    if (!s.starts_with("data:")) return false;
+    const auto comma = s.find(',');
+    return comma != std::string_view::npos && comma <= 256U && s.substr(0, comma).ends_with(";base64");
+}
+
+// A long string of base64 characters only (no space, no punctuation of text): a bare encoded payload.
+bool opaque_payload(std::string_view s) noexcept {
+    if (s.size() < 4096U) return false;
+    for (const char c : s) {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' ||
+                        c == '=' || c == '-' || c == '_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+void append_hex(std::string& out, std::uint64_t v) {
+    static constexpr char digits[] = "0123456789abcdef";
+    for (unsigned shift = 64U; shift != 0U; shift -= 4U) out.push_back(digits[(v >> (shift - 4U)) & 15U]);
+}
+
+// Two independent 64-bit FNV-1a chains (different offsets) and the byte count: a routing identity, not a security hash.
+void append_media_digest(std::string& out, std::string_view payload) {
+    std::uint64_t a = kFnvOffset, b = kFnvOffset ^ 0x9e3779b97f4a7c15ULL;
+    for (const char c : payload) {
+        const auto byte = static_cast<unsigned char>(c);
+        a = (a ^ byte) * kFnvPrime;
+        b = (b ^ static_cast<std::uint64_t>(byte + 0x100U)) * kFnvPrime;
+    }
+    std::string text = "strix-media:";
+    append_hex(text, mix(a));
+    append_hex(text, mix(b));
+    text += ':';
+    text += std::to_string(payload.size());
+    append_json_string(out, text);
+}
+
+struct MediaCount {
+    std::uint64_t inline_payloads = 0;  // replaced by a digest
+    std::uint64_t remote_parts = 0;     // image parts that carry no inline payload (a remote URL, a file id)
+};
+
+bool image_part_type(std::string_view type) noexcept {
+    return type == "image_url" || type == "input_image" || type == "image";
+}
+
+// Json::dump() of `v` with every inline media payload replaced by its digest. Bytes equal dump() when there is none.
+void dump_route_key(const Json& v, std::string& out, MediaCount& media, unsigned depth = 0U) {
+    if (v.is_string()) {
+        if (!data_url(v.as_string()) && !opaque_payload(v.as_string())) { append_json_string(out, v.as_string()); return; }
+        ++media.inline_payloads;
+        append_media_digest(out, v.as_string());
+        return;
+    }
+    if (depth >= 128U || (!v.is_array() && !v.is_object())) { out += v.dump(); return; }
+    if (v.is_array()) {
+        out.push_back('[');
+        bool first = true;
+        for (const Json& item : v.as_array()) {
+            if (!first) out.push_back(',');
+            first = false;
+            dump_route_key(item, out, media, depth + 1U);
+        }
+        out.push_back(']');
+        return;
+    }
+    const Json* type = v.find("type");
+    const bool base64_source = type && type->is_string() && type->as_string() == "base64";
+    const bool image_part = type && type->is_string() && image_part_type(type->as_string());
+    const std::uint64_t before = media.inline_payloads;
+    out.push_back('{');
+    bool first = true;
+    for (const auto& [name, member] : v.as_object()) {
+        if (!first) out.push_back(',');
+        first = false;
+        append_json_string(out, name);
+        out.push_back(':');
+        if (base64_source && name == "data" && member.is_string()) {  // {"type":"base64","media_type":..,"data":..}
+            ++media.inline_payloads;
+            append_media_digest(out, member.as_string());
+        } else {
+            dump_route_key(member, out, media, depth + 1U);
+        }
+    }
+    out.push_back('}');
+    if (image_part && media.inline_payloads == before) ++media.remote_parts;
+}
+
 } // namespace
 
 std::string_view route_reason_name(RouteReason reason) noexcept {
@@ -604,6 +698,7 @@ RouteRequest route_request_from_http(std::string_view path, std::string_view ses
     if (storage.session.empty()) storage.session = std::string(session_header);
     Json parsed;
     bool is_json = false;
+    MediaCount media;
     if (!body.empty()) {
         try { parsed = parse_json(body); is_json = parsed.is_object(); } catch (const std::exception&) {}
     }
@@ -615,9 +710,14 @@ RouteRequest route_request_from_http(std::string_view path, std::string_view ses
             }
         // Prompt order of the rendered request: tools and system come before the turns. The canonical dump makes
         // two requests that share leading messages share leading bytes, whatever the client's member order.
+        // A short body that names neither "base64" nor an image part carries no media: the plain dump, as before.
+        const bool may_hold_media = body.size() >= 4096U || body.find("base64") != std::string_view::npos ||
+                                    body.find("image") != std::string_view::npos;
         for (const char* name : {"tools", "system", "instructions", "messages", "input", "prompt"}) {
             const Json* v = parsed.find(name);
-            if (v && !v->is_null()) storage.prompt += v->dump();
+            if (!v || v->is_null()) continue;
+            if (may_hold_media) dump_route_key(*v, storage.prompt, media);
+            else storage.prompt += v->dump();
         }
     } else {
         storage.prompt.assign(body);
@@ -625,7 +725,11 @@ RouteRequest route_request_from_http(std::string_view path, std::string_view ses
     RouteRequest out;
     out.session_key = storage.session;
     out.prompt_bytes = storage.prompt;
-    out.estimated_tokens = out.prompt_tokens = storage.prompt.size() / 4U;
+    // Text at four bytes a token; a media part at a fixed row estimate (its digest placeholder adds a few text tokens).
+    const std::uint64_t media_parts = media.inline_payloads + media.remote_parts;
+    out.media_parts = media_parts;
+    out.estimated_tokens = out.prompt_tokens = storage.prompt.size() / 4U +
+        std::min<std::uint64_t>(media_parts, std::numeric_limits<std::uint32_t>::max()) * kRouteMediaTokenEstimate;
     if (is_json) {
         for (const char* key : {"max_completion_tokens", "max_output_tokens", "max_tokens"}) {
             const auto count = json_u64(parsed.find(key));

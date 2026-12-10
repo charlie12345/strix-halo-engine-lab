@@ -16,6 +16,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 
 namespace strix::vision {
@@ -33,10 +34,24 @@ void parallel_for(std::size_t n, std::size_t work_per_item, const std::function<
         fn(0, n);
         return;
     }
-    std::vector<std::thread> pool;
-    pool.reserve(workers);
-    for (std::size_t t = 0; t < workers; ++t) pool.emplace_back([&, t] { fn(n * t / workers, n * (t + 1U) / workers); });
-    for (auto& th : pool) th.join();
+    // The started threads are joined on every way out, so a thread that cannot start (std::system_error) never
+    // destroys a joinable thread (std::terminate); the ranges it and the later ones would have run, run here.
+    struct Joined {
+        std::vector<std::thread> threads;
+        ~Joined() {
+            for (auto& th : threads)
+                if (th.joinable()) th.join();
+        }
+    } pool;
+    pool.threads.reserve(workers);
+    std::size_t started = 0;
+    try {
+        for (; started < workers; ++started)
+            pool.threads.emplace_back([&fn, n, workers, t = started] { fn(n * t / workers, n * (t + 1U) / workers); });
+    } catch (const std::system_error&) {
+        fn(n * started / workers, n);  // disjoint from the started ranges: the split cannot change a value
+    }
+    for (auto& th : pool.threads) th.join();
 }
 
 void check(const Tensor& t, std::size_t rows, std::size_t cols, const char* name, bool required = true) {
@@ -265,16 +280,16 @@ bool hip_supported(const EncoderConfig& c, std::string* why) {
     }
     if (!layout::head_pad(c.head_dim())) return no("head dimension must be 64, 72 or 80");
     if (c.heads > 64U) return no("more than 64 heads");
-    if (c.qk_norm) return no("per-head q/k norm runs on the host reference only");
-    return true;
+    return true;  // per-head q/k norm included (encoder.hip qk_norm_kernel)
 }
 
 EncoderPlan plan(const EncoderConfig& c, unsigned rows, unsigned tiles, const EncoderOptions& opt) {
     std::string why;
     if (!hip_supported(c, &why)) bad(why);
     if (!rows || !tiles || tiles > rows) bad("plan rows / tiles");
-    // Upper bound of the key slots for `tiles` tiles covering `rows` rows: each tile rounds up by at most 15.
-    const std::uint64_t slots = (2ULL * rows + 15ULL * tiles + 15ULL) & ~15ULL;
+    // Upper bound of the key slots for `tiles` tiles covering `rows` rows: each tile rounds up by at most 15. Keys in
+    // storage order (EncoderForms::key_range) are stored once, the rotated window twice.
+    const std::uint64_t slots = ((opt.forms.key_range ? 1ULL : 2ULL) * rows + 15ULL * tiles + 15ULL) & ~15ULL;
     if (slots > std::numeric_limits<unsigned>::max()) bad("too many rows");
     const auto g = layout::geometry(c, rows, static_cast<unsigned>(slots), opt);
     EncoderPlan p;
@@ -291,6 +306,21 @@ unsigned attention_terms_from_env() {
     // encode, and the device gate re-check still fails on preprocessing; 2 stays opt-in until that gate passes.
     static const unsigned terms = envcfg::number<unsigned>("STRIX_VISION_ATTN_TERMS", 1U, 1U, 2U);
     return terms;
+}
+
+EncoderForms EncoderForms::from_env() {
+    // Read once: the forms of a process do not change under a running server (cache identity, receipts).
+    static const EncoderForms forms = [] {
+        EncoderForms f;
+        f.hilo = envcfg::flag("STRIX_VISION_HILO", false);
+        f.mlp_pair = envcfg::flag("STRIX_VISION_MLP_PAIR", false);
+        f.norm_wave = envcfg::flag("STRIX_VISION_NORM_WAVE", false);
+        f.column_fast = envcfg::flag("STRIX_VISION_COLUMN_FAST", false);
+        f.key_range = envcfg::flag("STRIX_VISION_KEY_RANGE", false);
+        f.packed_project = envcfg::flag("STRIX_VISION_PROJECT_PACKED", false);
+        return f;
+    }();
+    return forms;
 }
 
 bool resident_from_env() {

@@ -1,6 +1,8 @@
 // Per-row rotary table override (strix/hip_rotary_rows.hpp HipRotaryRows / ScopedHipRotaryRows).
 #include "strix/hip_rotary_rows.hpp"
 
+#include "strix/hip_scratch_pool.hpp"
+
 #include <hip/hip_runtime.h>
 
 #include <limits>
@@ -52,26 +54,33 @@ HipRotaryRows::HipRotaryRows(std::span<const std::array<std::int64_t, 3>> positi
             if (v < 0 || v > (std::int64_t{1} << 24)) throw std::invalid_argument("rotary rows: position out of the exact FP32 range");
     rows_ = static_cast<std::uint32_t>(positions.size());
     const auto h = static_cast<hipStream_t>(stream);
-    check(hipMalloc(&positions_, positions.size_bytes()), "allocation");
+    // Both buffers come from the shared scratch pool (reused capacity: no allocation per request in the steady state).
+    auto& pool = hip_scratch::pool();
+    positions_ = pool.acquire(positions.size_bytes());
+    cs_ = positions_ ? pool.acquire(std::size_t{rows_} * 32U * sizeof(float2)) : nullptr;
     try {
-        check(hipMalloc(&cs_, std::uint64_t{rows_} * 32ULL * sizeof(float2)), "allocation");
+        if (positions_ == nullptr || cs_ == nullptr) check(hipErrorOutOfMemory, "allocation");
         check(hipMemcpyAsync(positions_, positions.data(), positions.size_bytes(), hipMemcpyHostToDevice, h), "upload");
         hipLaunchKernelGGL(rotary_rows_kernel, dim3(rows_), dim3(32), 0, h, static_cast<const std::int64_t*>(positions_), map,
                            rotary_dim, theta, static_cast<float2*>(cs_));
         check(hipGetLastError(), "launch");
-        check(hipStreamSynchronize(h), "synchronize");  // the host span may go away after the constructor
+        // This stream only: the host span may go away after the constructor and the table must be complete for its
+        // readers. The positions buffer has no reader after this wait.
+        check(hipStreamSynchronize(h), "synchronize");
     } catch (...) {
-        if (cs_) (void)hipFree(cs_);
-        (void)hipFree(positions_);
+        (void)hipStreamSynchronize(h);  // nothing of a failed build is still queued on its stream
+        pool.release(cs_);
+        pool.release(positions_);
+        cs_ = positions_ = nullptr;
         throw;
     }
 }
 
 HipRotaryRows::~HipRotaryRows() {
-    // Readers run on streams the scope's owner drains before the table goes (eager only).
-    (void)hipDeviceSynchronize();
-    if (cs_) (void)hipFree(cs_);
-    if (positions_) (void)hipFree(positions_);
+    // The table may still be read by launches queued on its owner's streams: the pool keeps a returned buffer out of
+    // use until a device drain (strix/hip_scratch_pool.hpp), so no device-wide synchronisation runs here.
+    hip_scratch::pool().release(cs_);
+    hip_scratch::pool().release(positions_);
 }
 
 ScopedHipRotaryRows::ScopedHipRotaryRows(const HipRotaryRows& rows) {

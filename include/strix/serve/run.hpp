@@ -107,6 +107,7 @@ struct ServeShell {
         std::vector<std::string> pair_replicas{};
         profile::multi_device::Query placement;   // --device-count N / --placement FORM (tier set by the resolver)
         std::optional<std::uint64_t> prefix_intermediate_limit = {};
+        std::string vision = {};                   // --vision FILE: the engine's image projector file
     };
     std::string registry_root = ".";
     std::function<int(const ServiceSelection&, const NativeRequest&, std::ostream&)> launch;

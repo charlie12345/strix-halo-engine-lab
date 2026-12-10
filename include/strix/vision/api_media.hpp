@@ -8,8 +8,12 @@
 // A repeated image (same SHA-256 of its bytes) costs no decode, resize or patchify (V7 gap (b)): a live lease in the
 // interner, or a cached encode whose span layout this bridge already holds, is used directly.
 //
-// Not thread-safe by itself: one ApiService calls encode() one request at a time (ApiMediaAdapter contract); the
-// bridge serialises its own calls with a mutex so a second caller is safe too.
+// encode() may be called from several request threads. The bridge serialises its own state and the encoder backend
+// with a mutex, and releases it for the host stage of a new image (probe, decode, resize, patchify, layout): those
+// read the request's bytes and call only const members of the adapter (rows_for_size, patches, layout), which an
+// adapter must therefore keep free of shared mutable state. Concurrent requests with new images preprocess in
+// parallel and queue only for the device encode; two requests that bring the same new image both preprocess it and
+// the second takes the first one's rows from the EmbedCache.
 
 #include "strix/serve/api.hpp"
 #include "strix/session/embed_rows.hpp"
@@ -74,7 +78,8 @@ private:
     ApiMediaOptions options_;
     ColorPolicy color_;
     std::string identity_;
-    mutable std::mutex mutex_;
+    mutable std::mutex mutex_;        // known_, started_, the backend and the interner calls
+    mutable std::mutex stats_mutex_;  // stats_ (also counted from the unlocked host stage)
     bool started_ = false;
     std::map<session::EmbedDigest, Known> known_;  // bounded: cleared when it exceeds kKnownCap entries
     Stats stats_;

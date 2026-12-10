@@ -1093,3 +1093,14 @@ _ZN5strix9attn_core5dense21flash_prepared_blocksINS_4spec6dflash10device_ops24Hi
 _ZN5strix9attn_core5dense21flash_prepared_blocksINS_4spec6dflash10device_ops24HipCausalAttentionPolicyILj8ELb0EEELb1EEEvNS1_16PreparedBf16ArgsENS_4attn5lanes11LaneBlockOfILj64EEEjNSA_19DeviceLanePositionsENSA_16DeviceLaneCachesE 68 # Wave 5E ROCm 7.2.4, causal block twin of the HipAttentionPolicy line (private=68 vgpr_spill=32 sgpr_spill=0)
 _ZN5strix9attn_core5dense21flash_prepared_blocksINS_4spec6dflash10device_ops24HipCausalAttentionPolicyILj8ELb1EEELb0EEEvNS1_16PreparedBf16ArgsENS_4attn5lanes11LaneBlockOfILj64EEEjNSA_19DeviceLanePositionsENSA_16DeviceLaneCachesE 36 # Wave 5E ROCm 7.2.4, causal block twin of the HipAttentionPolicy line (private=36 vgpr_spill=16 sgpr_spill=0)
 _ZN5strix9attn_core5dense21flash_prepared_blocksINS_4spec6dflash10device_ops24HipCausalAttentionPolicyILj8ELb1EEELb1EEEvNS1_16PreparedBf16ArgsENS_4attn5lanes11LaneBlockOfILj64EEEjNSA_19DeviceLanePositionsENSA_16DeviceLaneCachesE 36 # Wave 5E ROCm 7.2.4, causal block twin of the HipAttentionPolicy line (private=36 vgpr_spill=16 sgpr_spill=0)
+# Vision tower forms on the shared tall core (src/vision/encoder.hip), from the hip-offline-build record of the change
+# that adds them (comment: private / VGPR spills / SGPR spills). The 16-tile forms are the body of gemm_kernel<16>
+# above (column-fast grid, pair store) and carry its 1616 B. The hi/lo forms (STRIX_VISION_HILO,
+# STRIX_VISION_MLP_PAIR with a split operand; opt-in) hold a low chain beside every high chain and spill: a register
+# fix is owed before either switch is timed, and these lines are lowered or deleted with it.
+_ZN5strix6vision12_GLOBAL__N_116gemm_form_kernelILj16ELb0EEEvNS1_8GemmArgsE 1616 # 1616/823/0, gemm_kernel<16> body on the column-fast grid
+_ZN5strix6vision12_GLOBAL__N_111pair_kernelILj16ELb0EEEvNS1_8PairArgsE 1616 # 1616/831/0, gemm_kernel<16> body with the SwiGLU pair store
+_ZN5strix6vision12_GLOBAL__N_116gemm_form_kernelILj4ELb1EEEvNS1_8GemmArgsE 480 # 480/231/0, hi/lo: 4 high + 4 low chains
+_ZN5strix6vision12_GLOBAL__N_111pair_kernelILj4ELb1EEEvNS1_8PairArgsE 496 # 496/259/0, hi/lo pair store: 4 high + 4 low chains
+_ZN5strix6vision12_GLOBAL__N_116gemm_form_kernelILj2ELb1EEEvNS1_8GemmArgsE 120 # 120/57/0, hi/lo: 2 high + 2 low chains
+_ZN5strix6vision12_GLOBAL__N_111pair_kernelILj2ELb1EEEvNS1_8PairArgsE 128 # 128/59/0, hi/lo pair store: 2 high + 2 low chains

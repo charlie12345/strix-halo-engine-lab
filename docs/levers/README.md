@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2052. Undocumented: 948. Unreferenced candidates: 201.
+Switches: 2058. Undocumented: 946. Unreferenced candidates: 201.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -2262,10 +2262,16 @@ Removal candidates, not proven dead.
 | `STRIX_TRELLIS_WMMA_TILED_FUSED_MIN_BLOCKS` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_VISION_ATTN_TERMS` | number | site | unclassified | `docs/engine/vision-adapters.md` |
 | `STRIX_VISION_CACHE_MIB` | text | site | unclassified | `docs/engine/vision.es.md` |
+| `STRIX_VISION_COLUMN_FAST` | flag | off | unclassified | `docs/engine/vision-adapters.md` |
 | `STRIX_VISION_GEMM_EPILOGUE` | flag | on | unclassified | `docs/optimizations.md` |
-| `STRIX_VISION_PROJECT_DEVICE` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_VISION_HILO` | flag | off | unclassified | `docs/engine/vision-adapters.md` |
+| `STRIX_VISION_KEY_RANGE` | flag | off | unclassified | `docs/engine/vision-adapters.md` |
+| `STRIX_VISION_MLP_PAIR` | flag | off | unclassified | `docs/engine/vision-adapters.md` |
+| `STRIX_VISION_NORM_WAVE` | flag | off | unclassified | `docs/engine/vision-adapters.md` |
+| `STRIX_VISION_PROJECT_DEVICE` | flag | on | unclassified | `docs/engine/vision-adapters.md` |
+| `STRIX_VISION_PROJECT_PACKED` | flag | off | unclassified | `docs/engine/vision-adapters.md` |
 | `STRIX_VISION_RESIDENT` | text | site | unclassified | `docs/engine/vision.es.md` |
-| `STRIX_VISION_WARMUP` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_VISION_WARMUP` | flag | on | unclassified | `docs/engine/vision-adapters.md` |
 | `STRIX_VRAM_BUDGET_GIB` | text | site | unclassified | `docs/engine/memory/expert-residency.md` |
 | `STRIX_WEIGHTS_COARSE_GRAINED` | text | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_WEIGHT_DIRS` | text | site | unclassified | `docs/models/deepseek-v4.1/rtx-standalone.md` |

@@ -5833,7 +5833,9 @@ static int run_decode_entry(
                 -> std::unique_ptr<strix::vision::EncoderBackend> {
                 std::string why;
                 if (!strix::vision::hip_supported(c, &why)) throw std::runtime_error("--vision: tower not supported on the device: " + why);
-                auto e = std::make_unique<strix::vision::Encoder>(c);
+                strix::vision::EncoderOptions vision_tower_options;
+                vision_tower_options.packed_cell_projector = true;  // the Qwen merger: the arithmetic identity states the projector that runs
+                auto e = std::make_unique<strix::vision::Encoder>(c, vision_tower_options);
                 e->load(w);
                 return e;
             };

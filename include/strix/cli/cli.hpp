@@ -44,6 +44,9 @@ struct Request {
     // serve --pair: strix-router options given before `--` (strix/serve/router_options.hpp), e.g. --preset optimal.
     std::vector<std::string> router_args{};
     std::optional<std::uint64_t> prefix_intermediate_limit = {};
+    // run/serve --vision FILE: the model's image projector file. Forwarded to the selected engine as its own
+    // `--vision FILE` option (to strix-serve as the shell option); an engine without image input refuses it by name.
+    std::string vision = {};
 };
 
 enum class Platform { linux_host, windows_host, macos_host, other };

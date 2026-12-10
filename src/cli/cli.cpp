@@ -30,6 +30,7 @@ constexpr std::string_view usage =
     "              own ledger where it reads the option, the model's [multi_device] declaration otherwise)\n"
     "             Family pair options: --pair-form --pair-cut --pair-placement --pair-split-tail\n"
     "                                  --pair-receipt --pair-timing --pair-port --pair-mbps --pair-decode-batch\n"
+    "             [--vision FILE] (image input: the model's projector file, passed to the engine as --vision FILE)\n"
     "             [--print-effective-config] [--dry-run] [-- ENGINE_ARGS]\n"
     "             (serve also takes --host H, --port P and --prefix-cache-intermediate-limit N)\n"
     "       strix serve MODEL --pair --replica URL --replica URL [--profile exact|fast|turbo] [--bind ADDRESS] [--port N]\n"
@@ -231,6 +232,7 @@ Request parse(const std::vector<std::string>& args) {
             r.profile = profile::parse_tier(arg == "--profile" ? std::string_view(value()) : std::string_view(arg).substr(10));
         else if (launch && session::kv_precision::take(arg, value, r.kv)) {}
         else if (launch && arg == "--asset" && r.asset.empty()) r.asset = value();
+        else if (launch && arg == "--vision" && r.vision.empty()) r.vision = value();
         else if (launch && pair::is_mode_option(arg)) {
             std::optional<pair::StartupMode> mode;
             if (!r.pair_mode.empty()) invalid("duplicate --pair-mode");
@@ -343,6 +345,11 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
         }
         const bool hy4_rank = route.binary == "strix-hy4-rank";
         const bool hy4_shell = route.binary == "strix-serve";
+        // --vision FILE: the engine's own option, once. strix-serve takes it as its shell option (below).
+        if (!req.vision.empty()) {
+            if (std::ranges::find(rest, "--vision") != rest.end()) invalid("duplicate --vision");
+            if (!hy4_shell) rest.insert(rest.end(), {"--vision", req.vision});
+        }
         // --pair-mode through the resolver strix-serve uses (strix/profile/pair_mode.hpp), so both launchers give
         // one outcome for every family: forwarded to an engine that reads the option, resolved from the model's
         // [multi_device] declaration otherwise (replica: the plain worker and a receipt; split and disaggregate:
@@ -423,6 +430,7 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
             // effective configuration, so the shell receives the request unchanged.
             if (!req.loop.empty()) cmd.args.insert(cmd.args.end(), {"--loop", req.loop});
             if (!req.loop_exit.empty()) cmd.args.insert(cmd.args.end(), {"--loop-exit", req.loop_exit});
+            if (!req.vision.empty()) cmd.args.insert(cmd.args.end(), {"--vision", req.vision});
             if (req.print_effective_config) cmd.args.emplace_back("--print-effective-config");
             cmd.args.emplace_back("--");
             cmd.args.insert(cmd.args.end(), rest.begin(), rest.end());
@@ -468,7 +476,7 @@ int launch(const Request& request, const std::vector<model_registry::Entry>& ent
             !req.rank.empty() || req.native_profile || req.kv.given() || req.all_on ||
             !req.all_on_band.empty() || !req.loop.empty() || !req.loop_exit.empty() ||
             req.device_count > 1U || req.concurrency > 1U || req.placement_prompt_rows ||
-            (!req.placement.empty() && req.placement != "replica") || req.prefix_intermediate_limit)
+            (!req.placement.empty() && req.placement != "replica") || req.prefix_intermediate_limit || !req.vision.empty())
             invalid("--pair routes to running workers. Specify engine options when launching the workers");
         // Router options (before or after `--`): one table with strix-router, which checks their values. An explicit
         // --placement replica is the router's admission of a model that declares the form without defaulting to it.

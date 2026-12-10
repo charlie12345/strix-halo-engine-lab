@@ -41,20 +41,31 @@ ApiMediaBridge::ApiMediaBridge(VisionAdapter& adapter, EncoderBackend& backend, 
 }
 
 ApiMediaBridge::Stats ApiMediaBridge::stats() const {
-    const std::lock_guard lock(mutex_);
+    const std::lock_guard lock(stats_mutex_);
     return stats_;
 }
 
 serve::ApiMediaSpan ApiMediaBridge::encode(const serve::media::MediaItem& item, std::uint32_t row_budget) {
-    const std::lock_guard lock(mutex_);
+    // The mutex guards the bridge state (known_, stats_, started_) and the encoder backend. It is released for the
+    // host stage of a miss (probe, decode, resize, patchify, layout), which reads only the request's bytes and the
+    // adapter's const recipe: concurrent requests with new images preprocess in parallel and queue only for the device.
+    std::unique_lock lock(mutex_);
     session::EmbedDigest digest{};
     static_assert(sizeof(item.digest) == sizeof(digest), "media digest is a SHA-256");
     std::copy(std::begin(item.digest), std::end(item.digest), digest.begin());
     const auto t0 = Clock::now();
     const auto budget = std::min(row_budget, options_.max_rows);
-    const auto over_budget = [&](std::size_t rows) {
+    const auto refused = [&] {
+        const std::lock_guard count(stats_mutex_);
         ++stats_.refused;
+    };
+    const auto over_budget = [&](std::size_t rows) {
+        refused();
         throw serve::media::MediaError(400, "image needs " + std::to_string(rows) + " rows; the request has room for " + std::to_string(budget), "image");
+    };
+    const auto bump = [&](std::uint64_t Stats::* field) {
+        const std::lock_guard count(stats_mutex_);
+        ++(stats_.*field);
     };
     serve::ApiMediaSpan span;
     session::EmbedLease lease;
@@ -63,11 +74,11 @@ serve::ApiMediaSpan ApiMediaBridge::encode(const serve::media::MediaItem& item, 
         if (known->second.layout.role.size() > budget) over_budget(known->second.layout.role.size());
         lease = interner_.find(digest);
         if (lease) {
-            ++stats_.lease_hits;
+            bump(&Stats::lease_hits);
         } else if (cache_) {
             if (const auto rows = cache_->find(identity_, digest)) {
                 lease = interner_.intern(span_embed_rows(known->second.layout, *rows, digest, options_.axes));
-                ++stats_.cache_hits;
+                bump(&Stats::cache_hits);
             }
         }
         if (lease) {
@@ -81,6 +92,7 @@ serve::ApiMediaSpan ApiMediaBridge::encode(const serve::media::MediaItem& item, 
         // Geometry first: a request whose row budget cannot hold the image is refused from the encoded header, before the
         // image is decoded or any canvas or patch grid is built. Only inside the decode limits (an image over them is
         // refused by decode() as before) and only for an adapter that states its rows.
+        lock.unlock();  // host stage: no bridge state and no device from here to the re-lock
         if (item.bytes.size() <= options_.limits.max_bytes) {
             std::uint64_t rows = 0;
             try {
@@ -91,7 +103,7 @@ serve::ApiMediaSpan ApiMediaBridge::encode(const serve::media::MediaItem& item, 
                     rows = adapter_.rows_for_size(turned ? info.height : info.width, turned ? info.width : info.height);
                 }
             } catch (const ImageError& e) {
-                ++stats_.refused;
+                refused();
                 refuse_image(e);
             }
             if (rows > budget) over_budget(static_cast<std::size_t>(rows));
@@ -101,7 +113,7 @@ serve::ApiMediaSpan ApiMediaBridge::encode(const serve::media::MediaItem& item, 
             image = decode(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(item.bytes.data()),
                                                        item.bytes.size()), options_.limits, color_);
         } catch (const ImageError& e) {
-            ++stats_.refused;
+            refused();
             refuse_image(e);
         }
         const PatchGrid grid = adapter_.patches(image);
@@ -111,26 +123,34 @@ serve::ApiMediaSpan ApiMediaBridge::encode(const serve::media::MediaItem& item, 
         k.layout = adapter_.layout(grid);
         if (k.layout.role.size() > budget) over_budget(k.layout.role.size());
         span.preprocess_ms = ms_since(t0);
-        if (!started_) {
-            try {
-                if (options_.on_first_encode) options_.on_first_encode();
-            } catch (...) {
-                if (options_.on_first_encode_failure) options_.on_first_encode_failure();
-                throw;
+        lock.lock();  // the device stage and the bridge state: one request at a time
+        // Another request with the same image may have encoded it while this one was in the unlocked host stage: its
+        // lease serves this request too (encode_cached() asks the cache, but a bridge without a cache has only this).
+        lease = interner_.find(digest);
+        if (lease) {
+            span.cache_hit = true;
+            bump(&Stats::lease_hits);
+        } else {
+            if (!started_) {
+                try {
+                    if (options_.on_first_encode) options_.on_first_encode();
+                } catch (...) {
+                    if (options_.on_first_encode_failure) options_.on_first_encode_failure();
+                    throw;
+                }
+                started_ = true;
             }
-            started_ = true;
+            const auto t1 = Clock::now();
+            auto encoded = encode_cached(adapter_, backend_, weights_, cache_, digest, grid);
+            span.encode_ms = ms_since(t1);
+            if (!encoded.rows || encoded.rows->width != options_.lm_width)
+                throw std::runtime_error("vision media bridge: the adapter's rows do not have the LM width");
+            lease = interner_.intern(span_embed_rows(k.layout, *encoded.rows, digest, options_.axes));
+            span.cache_hit = encoded.hit;
+            bump(encoded.hit ? &Stats::cache_hits : &Stats::encodes);
         }
-        const auto t1 = Clock::now();
-        auto encoded = encode_cached(adapter_, backend_, weights_, cache_, digest, grid);
-        span.encode_ms = ms_since(t1);
-        if (!encoded.rows || encoded.rows->width != options_.lm_width)
-            throw std::runtime_error("vision media bridge: the adapter's rows do not have the LM width");
-        lease = interner_.intern(span_embed_rows(k.layout, *encoded.rows, digest, options_.axes));
-        span.cache_hit = encoded.hit;
         span.grid_h = k.grid_h;
         span.grid_w = k.grid_w;
-        if (encoded.hit) ++stats_.cache_hits;
-        else ++stats_.encodes;
         if (known_.size() >= kKnownCap) known_.clear();
         known_[digest] = std::move(k);
     }

@@ -16,6 +16,7 @@
 // An empty plan opens nothing and holds nothing (text runs unchanged).
 #include "strix/hip_embedding_launcher.hpp"
 #include "strix/hip_rotary_rows.hpp"
+#include "strix/hip_scratch_pool.hpp"
 #include "strix/vision/image_prompt.hpp"
 #include "strix/vision/image_scope.hpp"
 
@@ -92,10 +93,13 @@ public:
         if (resident() || released_ || until_ == 0) return;
         if (!positions_.empty())
             rotary_ = std::make_unique<HipRotaryRows>(positions_, axis_.axis, axis_.theta, axis_.rotary_dim, nullptr);
+        // Device rows from the shared scratch pool (reused capacity: no allocation per request in the steady state).
+        // The copy is synchronous on purpose: the rows are read by launches on streams this object does not know, so
+        // they must be on the device when materialize() returns, and the host copy is dropped right below.
         const auto bytes = rows_.size() * sizeof(std::uint16_t);
-        if (hipMalloc(&device_rows_, bytes) != hipSuccess ||
-            hipMemcpy(device_rows_, rows_.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) {
-            if (device_rows_) (void)hipFree(device_rows_);
+        device_rows_ = hip_scratch::pool().acquire(bytes);
+        if (device_rows_ == nullptr || hipMemcpy(device_rows_, rows_.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) {
+            hip_scratch::pool().release(device_rows_);
             device_rows_ = nullptr;
             rotary_.reset();
             throw std::runtime_error("image prompt: device upload of the image rows");
@@ -116,8 +120,10 @@ public:
         if (active() && position >= until_) release();
         return active();
     }
-    // Closes the scopes open on this thread and frees the device resources after a device drain, unless another
-    // thread still holds them open (then nothing is freed and the result is false).
+    // Closes the scopes open on this thread and gives the device resources back to the scratch pool, unless another
+    // thread still holds them open (then nothing is given back and the result is false). The pool keeps a returned
+    // buffer out of use until a device drain (strix/hip_scratch_pool.hpp), so launches of this request that are still
+    // queued read valid rows; no device-wide synchronisation runs here.
     bool try_release() noexcept {
         HipImageScope::leave(*this);
         if (uses_.load() != 0U) return false;
@@ -166,11 +172,10 @@ private:
     void free_device() noexcept {
         resident_.store(false);
         if (device_rows_) {
-            (void)hipDeviceSynchronize();
-            (void)hipFree(device_rows_);
+            hip_scratch::pool().release(device_rows_);  // parked until a drain: queued readers stay valid
             device_rows_ = nullptr;
         }
-        rotary_.reset();  // drains the device before the table goes
+        rotary_.reset();  // its table is parked in the pool the same way
     }
 
     std::uint64_t until_ = 0;

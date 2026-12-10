@@ -344,6 +344,7 @@ void ReplicaProxy::refresh() {
 
 std::uint64_t ReplicaProxy::kv_bytes_per_token() const {
     if (config_.kv_bytes_per_token != 0U) return config_.kv_bytes_per_token;
+    if (!config_.kv_from_workers) return 0;  // a published value reserves nothing until the deployment opts in
     // Workers of one admitted execution publish one layout; the largest value is the safe credit otherwise.
     std::uint64_t published = 0;
     for (const auto& state : states_) if (state.healthy) published = std::max(published, state.kv_bytes_per_token);

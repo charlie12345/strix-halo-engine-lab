@@ -46,9 +46,13 @@ another replica only when its connection was refused, before any byte was sent; 
 the client (502, or a stream that ends without its terminator) and never retried, so nothing is generated twice.
 
 KV capacity: generation requests reserve `estimated tokens x KV bytes per token` on the replica they are placed on
-until they complete, against that worker's reported `kv_bytes_free`. The bytes per token are the value the workers
-publish in their status capacity (`kv_bytes_per_token`); `--kv-bytes-per-token N` overrides it. With neither, KV
-capacity is left out of placement. A named session receives a retryable 503 while its healthy holder lacks room.
+until they complete, against that worker's reported `kv_bytes_free`. Reservation is opt-in: by default
+(`--kv-bytes-per-token 0`) KV capacity is left out of placement. `--kv-bytes-per-token N` sets the bytes per token;
+`--kv-bytes-per-token worker` takes the value a worker publishes in its status capacity (`kv_bytes_per_token`, the
+largest among healthy replicas) and reserves nothing while none publishes one. The router reads that field; no
+worker publishes it yet. The estimate includes the request's `max_tokens`, so with reservation on, a request larger
+than every worker's free KV is answered 503. A named session receives a retryable 503 while its healthy holder
+lacks room.
 
 ## Opt-in policies
 
@@ -129,7 +133,7 @@ half of its timeout, so a very long prompt is not starved by a steady stream of 
 `--poll-ms` (status poll period, default 250), `--connect-timeout-ms` (2000), `--idle-timeout-s` (0 = none),
 `--block-bytes` (1024), `--affinity-entries` (4096), `--max-connections` (256), `--status-target` (`/api/status`),
 `--description` (none: no admission check), `--profile` (the model's `presets.default`),
-`--kv-bytes-per-token` (0 = the workers' published value), and the policy switches of the section above.
+`--kv-bytes-per-token` (0 = no KV reservation; `worker` = the workers' published value), and the policy switches of the section above.
 
 ## Roll back
 

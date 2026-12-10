@@ -49,8 +49,9 @@ void usage() {
         "  --estimator-warmup-samples N  samples discarded after a start, replacement or recovery (default 1)\n"
         "  --estimator-stale-placements N  placements after which an unsampled estimate is retried, 0 = never\n"
         "                            (default 32)\n"
-        "  --kv-bytes-per-token N    KV reserved per estimated token; 0 = the value the workers publish in\n"
-        "                            their status capacity, none when they publish none (default 0)\n"
+        "  --kv-bytes-per-token N|worker  KV reserved per estimated token; 0 = none (default); worker = the\n"
+        "                            value the workers publish in their status capacity (opt-in), none when\n"
+        "                            they publish none\n"
         "  --poll-ms N               status poll period per replica set (default 250)\n"
         "  --connect-timeout-ms N    connect timeout to a replica (default 2000)\n"
         "  --idle-timeout-s N        longest silence accepted from a replica, 0 = none (default 0)\n"
@@ -131,8 +132,11 @@ int main(int argc, char** argv) {
             else if (arg == "--connect-timeout-ms") proxy_config.connect_timeout_ms = static_cast<int>(number(arg, value, 1, 600000));
             else if (arg == "--idle-timeout-s") proxy_config.idle_timeout_ms = static_cast<int>(number(arg, value, 0, 86400) * 1000);
             else if (arg == "--block-bytes") proxy_config.block_bytes = static_cast<std::size_t>(number(arg, value, 16, 1 << 20));
-            else if (arg == "--kv-bytes-per-token") proxy_config.kv_bytes_per_token =
-                static_cast<std::uint64_t>(number(arg, value, 0, std::numeric_limits<long long>::max()));
+            else if (arg == "--kv-bytes-per-token") {
+                proxy_config.kv_from_workers = value == "worker";
+                proxy_config.kv_bytes_per_token = proxy_config.kv_from_workers ? 0U :
+                    static_cast<std::uint64_t>(number(arg, value, 0, std::numeric_limits<long long>::max()));
+            }
             else if (arg == "--max-queued") proxy_config.max_queued = static_cast<std::size_t>(number(arg, value, 0, 1 << 24));
             else if (arg == "--queue-timeout-ms") proxy_config.queue_timeout_ms = static_cast<int>(number(arg, value, 0, 3600000));
             else if (arg == "--queue-aging-tokens-per-ms") proxy_config.queue_aging_tokens_per_ms = real(arg, value, 0.0, 1e9);

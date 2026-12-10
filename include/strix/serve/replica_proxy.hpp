@@ -41,9 +41,10 @@ struct ReplicaProxyConfig {
     // opt-in until a device run qualifies them.
     WorkPolicy work = WorkPolicy::count;
     bool pair = false;  // use the pair capacity tie-break and report the active serving form
-    // KV bytes reserved per estimated token at placement. 0 = the value the workers publish in their status
-    // capacity (`kv_bytes_per_token`); with neither, no KV is reserved.
+    // KV bytes reserved per estimated token at placement. 0 (default) = no KV is reserved, unless
+    // kv_from_workers adopts the value the workers publish in their status capacity (`kv_bytes_per_token`).
     std::uint64_t kv_bytes_per_token = 0;
+    bool kv_from_workers = false;  // opt-in; a non-zero kv_bytes_per_token wins over the published value
     bool idle_peer_guard = false;  // an idle replica takes a request from a busy replica that holds its prefix
     bool slot_cap = false;         // never forward more generation requests to a worker than its slots_total
     std::uint64_t guard_min_prefix_tokens = 4096;  // idle-peer guard: shortest matched prefix a busy holder keeps

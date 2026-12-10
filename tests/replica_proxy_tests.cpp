@@ -1102,14 +1102,32 @@ void queue_keeps_arrival_order() {
             a.peak == 1 && b.peak == 1, "every waiter was admitted once, inside the cap");
 }
 
-// The KV credit per token comes from the workers' status; --kv-bytes-per-token stays as the explicit override.
+// The KV credit per token comes from the workers' status only when the deployment opts in
+// (--kv-bytes-per-token worker); a number stays the explicit override; by default nothing is reserved.
 void worker_published_kv() {
     FakeReplica a("A"), b("B");
     a.kv_per_token = b.kv_per_token = 100;
-    a.kv_free = 10'000;       // room for 100 tokens
-    b.kv_free = 10'000'000;
     ReplicaProxyConfig config;
     config.replicas = {{"127.0.0.1", a.served.port}, {"127.0.0.1", b.served.port}};
+    {
+        // Default: a published layout is reported per replica and reserves nothing, however little KV is free.
+        a.kv_free = 0;
+        b.kv_free = 0;
+        ReplicaProxy incumbent(config);
+        incumbent.refresh();
+        require(incumbent.states()[0].kv_bytes_per_token == 100, "status carries the published layout by default too");
+        Served front([&](const HttpRequest& q, HttpResponseWriter& r) { incumbent.handle(q, r); });
+        const auto status = router_status(front.port);
+        require(status.find("kv_bytes_per_token") == nullptr && status.find("kv_bytes_per_token_source") == nullptr,
+                "a published value is not adopted without the opt-in");
+        std::string body;
+        const auto r = http_fetch(to(front.port, "POST", "/v1/completions",
+            "{\"prompt\":\"" + std::string(2000, 'k') + "\",\"max_tokens\":4000000000,\"stream\":true}"), body);
+        require(r.ok && r.head.status == 200, "no KV reservation by default: a large max_tokens is still placed");
+    }
+    a.kv_free = 10'000;       // room for 100 tokens
+    b.kv_free = 10'000'000;
+    config.kv_from_workers = true;
     ReplicaProxy proxy(config);
     proxy.refresh();
     require(proxy.states()[0].kv_bytes_per_token == 100, "status carries the published layout");

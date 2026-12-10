@@ -46,10 +46,13 @@ mueve a otra réplica cuando la conexión fue rechazada, antes de enviar un solo
 cliente (502, o un stream que acaba sin su terminador) y nunca se reintenta, así que nada se genera dos veces.
 
 Capacidad de KV: las peticiones de generación reservan `tokens estimados x bytes de KV por token` en la réplica
-donde se colocan hasta que terminan, contra el `kv_bytes_free` que informa ese worker. Los bytes por token son el
-valor que los workers publican en la capacidad de su estado (`kv_bytes_per_token`); `--kv-bytes-per-token N` lo
-sustituye. Sin ninguno de los dos, la capacidad de KV no interviene en la colocación. Una sesión con nombre recibe un
-503 reintentable mientras su réplica, sana, no tenga sitio.
+donde se colocan hasta que terminan, contra el `kv_bytes_free` que informa ese worker. La reserva es opcional: por
+defecto (`--kv-bytes-per-token 0`) la capacidad de KV no interviene en la colocación. `--kv-bytes-per-token N` fija
+los bytes por token; `--kv-bytes-per-token worker` toma el valor que un worker publica en la capacidad de su estado
+(`kv_bytes_per_token`, el mayor entre las réplicas sanas) y no reserva nada mientras ninguno lo publique. El router
+lee ese campo; ningún worker lo publica todavía. La estimación incluye el `max_tokens` de la petición, así que con
+la reserva activa una petición mayor que el KV libre de todos los workers recibe un 503. Una sesión con nombre
+recibe un 503 reintentable mientras su réplica, sana, no tenga sitio.
 
 ## Políticas opcionales
 
@@ -134,7 +137,7 @@ tiempo máximo, así que un prompt muy largo no queda sin servir tras un flujo c
 `--poll-ms` (periodo de sondeo del estado, 250 por defecto), `--connect-timeout-ms` (2000), `--idle-timeout-s`
 (0 = sin límite), `--block-bytes` (1024), `--affinity-entries` (4096), `--max-connections` (256),
 `--status-target` (`/api/status`), `--description` (ninguna: sin comprobación de admisión), `--profile` (el
-`presets.default` del modelo), `--kv-bytes-per-token` (0 = el valor publicado por los workers) y los interruptores
+`presets.default` del modelo), `--kv-bytes-per-token` (0 = sin reserva de KV; `worker` = el valor publicado por los workers) y los interruptores
 de política de la sección anterior.
 
 ## Vuelta atrás

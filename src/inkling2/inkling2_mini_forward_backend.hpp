@@ -83,10 +83,6 @@ using serve::kResidentLaneDraftTaps;
 
 namespace mini_gpu = device::native;
 
-#if defined(__HIPCC__)
-#include "inkling2_mini_forward_attention_adapter.inc"
-#endif
-
 class MiniForwardBackend {
 public:
 #if defined(__HIPCC__)
@@ -1433,16 +1429,10 @@ private:
     // Key / value convolution tape of a staged append (bound only for verify windows), or none.
     static float* tape_rows(std::span<float> tape) { return tape.empty() ? nullptr : tape.data(); }
 
-#if defined(__HIPCC__)
-    void attention_grouped(LayerVisit visit, const MiniResidentAttentionGroup* single,
-                           std::span<const MiniResidentAttentionGroup> groups,
-                           MiniConstRows query, MiniConstRows key, MiniConstRows value, MiniMutableRows output)
-#include "inkling2_mini_forward_attention_grouped.inc"
-#else
+    // Defined out of line, once per backend (inkling2_mini_forward_attention_{hip.hip,cuda.cu}).
     void attention_grouped(LayerVisit visit, const MiniResidentAttentionGroup* single,
                            std::span<const MiniResidentAttentionGroup> groups,
                            MiniConstRows query, MiniConstRows key, MiniConstRows value, MiniMutableRows output);
-#endif
 
 public:
     void convolve(LayerVisit visit, MiniConvolutionStream path, MiniConstRows input,
@@ -1578,12 +1568,8 @@ public:
 #endif
     }
 
-#if defined(__HIPCC__)
-    void moe(LayerVisit visit, MiniConstRows input, MiniMutableRows output)
-#include "inkling2_mini_forward_moe.inc"
-#else
+    // Defined out of line, once per backend (inkling2_mini_forward_decode_{hip.hip,cuda.cu}).
     void moe(LayerVisit visit, MiniConstRows input, MiniMutableRows output);
-#endif
 
     // Visit cut, site moe_tail (both backends, one shared body): a decode window of one sequence whose grouped combine
     // runs, in its own launch, the MoE post convolution with its tape store, its history commit and the residual add
@@ -2011,14 +1997,9 @@ public:
 #endif
 
 private:
-#if defined(__HIPCC__)
-    template <class Tail>
-    void moe_with(LayerVisit visit, MiniConstRows input, MiniMutableRows output, const Tail& tail)
-#include "inkling2_mini_forward_moe_with.inc"
-#else
+    // Defined in the decode translation unit of each backend, which instantiates it for every tail in use.
     template <class Tail>
     void moe_with(LayerVisit visit, MiniConstRows input, MiniMutableRows output, const Tail& tail);
-#endif
 
 private:
     template <class Config>
@@ -2295,8 +2276,15 @@ private:
         return flags.first((1U + route_flag_rows_) * kLogicalVisits);
     }
 
+    // Packed MoE (inkling2_mini_forward_packed_moe.inc), defined in the decode translation unit of each backend.
 #if defined(__HIPCC__)
-#include "inkling2_mini_forward_packed_moe.inc"
+    template <class Tail>
+    void enqueue_packed_decode(unsigned layer, unsigned rows, MiniConstRows input, MiniMutableRows logits, MiniConstRows bias,
+                               MiniMutableRows output, MiniMoeResidentRouteBuffers route,
+                               std::span<const MiniMoeExpert> matrices, unsigned* failure,
+                               std::span<const std::uint16_t> router, moe_core::RoutePrune prune,
+                               unsigned* packed_ids, float* packed_weights, const Tail& tail,
+                               const moe_core::microscaled_r1::ExpertBatchDecodeWorkspace& scratch);
 #else
     template <class Tail>
     void enqueue_packed_decode(unsigned layer, unsigned rows, MiniConstRows input, MiniConstRows logits, MiniConstRows bias,
@@ -2304,13 +2292,13 @@ private:
                                std::span<const MiniMoeExpert> matrices, unsigned* failure, moe_core::RoutePrune prune,
                                unsigned* packed_ids, float* packed_weights, const Tail& tail,
                                const moe_core::microscaled_r1::ExpertBatchDecodeWorkspace& scratch);
+#endif
 
     template <unsigned TopK, class Tail>
     void enqueue_packed_experts(unsigned layer, unsigned rows, MiniConstRows input, MiniMutableRows output,
                                 const unsigned* ids, const float* route_weights, std::span<const MiniMoeExpert> matrices,
                                 unsigned* failure, [[maybe_unused]] const Tail& tail,
                                 const moe_core::microscaled_r1::ExpertBatchDecodeWorkspace& scratch);
-#endif
 
 #if defined(__HIPCC__)
     // One launch per pass for every pass 1-2 controller message (2 x kMiniMessageQueryRows single-query readouts of

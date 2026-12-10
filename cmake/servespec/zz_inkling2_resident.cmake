@@ -26,8 +26,21 @@ if(TARGET strix-inkling2-mini-cuda)
 endif()
 
 if(TARGET strix-inkling2-mini-hip)
-    add_library(strix_inkling2_resident_hip STATIC src/inkling2/inkling2_mini_resident_instantiations.hip)
     get_target_property(_ink_resident_hip_options strix-inkling2-mini-hip COMPILE_OPTIONS)
+    # MiniForwardBackend's grouped attention and MoE bodies, compiled once (the HIP twin of
+    # strix_inkling2_mini_forward_cuda). Host launch code: the kernels are instantiations of the shared families,
+    # built with the command line's compile options.
+    add_library(strix_inkling2_mini_forward_hip STATIC
+        src/inkling2/inkling2_mini_forward_attention_hip.hip
+        src/inkling2/inkling2_mini_forward_decode_hip.hip)
+    set_target_properties(strix_inkling2_mini_forward_hip PROPERTIES
+        HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+    target_include_directories(strix_inkling2_mini_forward_hip PRIVATE src)
+    target_compile_options(strix_inkling2_mini_forward_hip PRIVATE ${_ink_resident_hip_options})
+    target_link_libraries(strix_inkling2_mini_forward_hip PRIVATE strix_inkling2_mini_checkpoint
+        strix_hip_runtime strix_embed_splice_hip strix_serve)
+
+    add_library(strix_inkling2_resident_hip STATIC src/inkling2/inkling2_mini_resident_instantiations.hip)
     set_target_properties(strix_inkling2_resident_hip PROPERTIES
         HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
     target_include_directories(strix_inkling2_resident_hip PRIVATE src)

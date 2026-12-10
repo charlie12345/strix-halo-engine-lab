@@ -140,6 +140,12 @@ SITE_TIERS = {
     "STRIX_BLOCK_DRAFTER_FILE": "fast",
     # Compares every device proposal of the paged lookup with the host statement (instrumentation).
     "STRIX_PAGED_TRIGRAM_LOOKUP_ORACLE": "diagnostic",
+    # docs/engine/family-multipliers.md. Opt-in candidates (default off / unset), bound by the model families.
+    # The burst gear changes the draft depth only (the target verifies every token); FAST and TURBO admit it.
+    "STRIX_BLOCK_DRAFT_BURST": "fast",
+    # A rot-lut pack changes the bits of every stage that consumes it: a 6-bit pack needs FAST or TURBO, a pack with
+    # a 4-bit entry TURBO (tier_refusal in strix/weight/rot_lut_family.hpp). Listed at the lowest admitting tier.
+    "STRIX_ROT_LUT_PACK": "fast",
 }
 
 

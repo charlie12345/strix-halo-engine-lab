@@ -5,6 +5,7 @@
 #endif
 #include "deployment.hpp"
 #include "lookup.hpp"
+#include "multipliers.hpp"
 #include "gemma4/exl3/pack.hpp"
 #include "gemma4/exl3/format.hpp"
 #include "gemma4/features/features.hpp"
@@ -527,6 +528,24 @@ Runtime::Runtime(const Options& o) {
             metadata.set("draft_kind","dflash");
             drafts = std::move(block);
             block = {};
+        }
+    }
+    // The shared engine multipliers (multipliers.hpp), all opt-in: with the switches unset nothing is resolved, wrapped
+    // or recorded. STRIX_PAGED_KV_MODE is refused by name (no decode attention launcher reads the shared pages);
+    // STRIX_BLOCK_DRAFT_BURST / STRIX_PAGED_TRIGRAM_LOOKUP wrap the DFlash session of this run, whichever arm holds it.
+    if (!o.inspect) static_cast<void>(multipliers::require_paged_kv(o.profile.name));
+    if (auto asked = multipliers::request(o.profile.name, o.backend);
+        asked.burst != strix::spec::multipliers::BurstMode::off || asked.lookup != strix::lookup::PagedLookupMode::off) {
+        const auto* primary = metadata.find("draft_kind");
+        auto* dflash_arm = block ? &block : drafts && primary && primary->as_string() == "dflash" ? &drafts : nullptr;
+        if (dflash_arm == nullptr) asked.drafter_block = 0U;  // no block drafter: the burst declines by name
+        const auto plan = multipliers::resolve(asked, std::cerr);
+        if (dflash_arm != nullptr && plan.active()) {
+            *dflash_arm = multipliers::multiplier_factory(std::move(*dflash_arm), plan);
+            strix::serve::Json admitted;
+            admitted.set("burst", plan.burst);
+            admitted.set("paged_lookup", plan.lookup);
+            metadata.set("draft_multipliers", admitted);
         }
     }
     // The same request-owned copy arm is available to the CLI, server and pair decode.

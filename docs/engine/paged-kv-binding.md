@@ -4,6 +4,9 @@ Status: the binding layer and its switches exist; no launcher reads them yet. Ev
 opt-in and unset by default, so a run without them is the incumbent path, byte for byte. The host
 suite and the HIP fixture cover the binding with no model; no device receipt, gate or timing exists.
 
+The model families that bind these switches, and what each route refuses or declines by name, are
+listed in [engine multipliers on the model families](family-multipliers.md).
+
 ## Switches
 
 | switch | values | default | tier |

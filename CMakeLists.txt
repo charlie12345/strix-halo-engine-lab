@@ -3090,6 +3090,23 @@ if(BUILD_TESTING)
     target_compile_options(strix-rot-lut-binding-host-tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
     add_test(NAME strix-rot-lut-binding-host-tests COMMAND strix-rot-lut-binding-host-tests)
     set_tests_properties(strix-rot-lut-binding-host-tests PROPERTIES LABELS "cpu")
+    # The model-family rot-lut binding (strix/weight/rot_lut_family.hpp) and the Hy4, ERNIE and Inkling 2 naming maps:
+    # default off, the named refusals, per-stage declines, one real pack through each family's request.
+    add_executable(strix-rot-lut-family-tests tests/rot_lut_family_tests.cpp)
+    target_include_directories(strix-rot-lut-family-tests PRIVATE src include tests)
+    target_link_libraries(strix-rot-lut-family-tests PRIVATE strix_ernie_inventory strix-weight Threads::Threads)
+    strix_target_warnings(strix-rot-lut-family-tests)
+    target_compile_options(strix-rot-lut-family-tests PRIVATE $<IF:$<CXX_COMPILER_ID:MSVC>,/fp:strict,-ffp-contract=off>)
+    add_test(NAME strix-rot-lut-family-tests COMMAND strix-rot-lut-family-tests)
+    set_tests_properties(strix-rot-lut-family-tests PROPERTIES LABELS "cpu")
+    # The shared draft multipliers (strix/spec/draft/draft_multipliers.hpp: burst gear, paged lookup stream, chain
+    # decorators, declines), the family paged-KV refusal and the Inkling 2 and Nemotron adapters, with no model.
+    add_executable(strix-family-multipliers-tests tests/family_multipliers_tests.cpp)
+    target_include_directories(strix-family-multipliers-tests PRIVATE src include tests)
+    target_link_libraries(strix-family-multipliers-tests PRIVATE strix_serve_json strix-weight Threads::Threads)
+    strix_target_warnings(strix-family-multipliers-tests)
+    add_test(NAME strix-family-multipliers-tests COMMAND strix-family-multipliers-tests)
+    set_tests_properties(strix-family-multipliers-tests PROPERTIES LABELS "cpu")
     # The coded image does not depend on the instruction set: the bench built with FMA available (-march=haswell) writes
     # the same image and factor hashes as the baseline build. x86-64 GNU-compatible hosts whose CPU runs AVX2 + FMA.
     if(NOT MSVC AND NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|X86_64|x64")
@@ -5668,6 +5685,18 @@ if(STRIX_ENABLE_HIP_RUNTIME)
             -O3 ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
         target_link_libraries(strix-hip-rot-lut-g32-parity-tests PRIVATE "${STRIX_HIP_RUNTIME_LIBRARY}")
         strix_target_warnings(strix-hip-rot-lut-g32-parity-tests)
+        # Device half of the model-family rot-lut binding (strix/hip_rot_lut_family.hpp): consumed classes only,
+        # expert views, both calls bitwise equal to the shared launcher called directly (GPU).
+        add_executable(strix-hip-rot-lut-family-tests tests/hip_rot_lut_family_tests.hip tests/rot_lut_family_fixture.cpp)
+        set_target_properties(strix-hip-rot-lut-family-tests PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_include_directories(strix-hip-rot-lut-family-tests PRIVATE include src tests "${STRIX_HIP_INCLUDE_DIR}")
+        # The device options belong to the HIP unit; the pack coder of the fixture is host code without contraction.
+        set_source_files_properties(tests/hip_rot_lut_family_tests.hip PROPERTIES COMPILE_OPTIONS
+            "-O3;${STRIX_HIP_WAVE32_FLAG};-fno-fast-math;-ffp-contract=off;-fdenormal-fp-math=ieee")
+        set_source_files_properties(tests/rot_lut_family_fixture.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+        target_link_libraries(strix-hip-rot-lut-family-tests PRIVATE strix_hip_rot_lut Threads::Threads)
+        strix_target_warnings(strix-hip-rot-lut-family-tests)
         # Lossless banded BF16 rows (bf16_band128) against plain BF16 through the same tight-row sweep: bits + GB/s (GPU).
         add_executable(strix-hip-bf16-band-rows-fixture tests/hip_bf16_band_rows_fixture.hip)
         set_target_properties(strix-hip-bf16-band-rows-fixture PROPERTIES

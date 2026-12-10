@@ -23,6 +23,7 @@
 #include "core/sha256.hpp"
 #include "strix/ernie/inventory.hpp"
 #include "strix/ernie/pair_speculation.hpp"
+#include "strix/ernie/rot_lut.hpp"
 #include "strix/pair/link.hpp"
 
 #include <hip/hip_runtime.h>
@@ -35,6 +36,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <iostream>
 #include <map>
 #include <span>
 #include <sstream>
@@ -711,6 +713,9 @@ int run(int argc, char** argv) {
         throw std::invalid_argument("usage: --rank 0|1 --model DIR [--profile exact|fast|turbo] [--kv native|bf16] [--expert-pack FILE]"
                                     " [--tp|--layer-cut] [--draft auto|off|lookup|dspark] [--generate N] [--chat P.u32[:E.u32]]...");
 
+    // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against this rank's checkpoint and its
+    // stage classes are declined by name, since no stage of this forward binds a rot-lut form yet (strix/ernie/rot_lut.hpp).
+    static_cast<void>(strix::ernie::bind_rot_lut_pack(settings.model, settings.product.profile, std::cerr));
     pr::resolve_settings(settings);
     for (const auto& c : chats)
         if (c.prompt.empty() || c.prompt.size() + generate > settings.context)

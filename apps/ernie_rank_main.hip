@@ -488,7 +488,8 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
     const auto t_load = clock_type::now();
     const unsigned prefill_rows = dev::TpRank::prefill_rows_from_env();
     dev::TpRank device(rank, settings.model, settings.context, strix::pair::GatherFn{&late, &LateGather::fn}, stream,
-                       speculate, plan.wide_prefill, plan.split_head, settings.prompt_e4m3_f16, prefill_rows);
+                       speculate, plan.wide_prefill, plan.split_head, settings.prompt_e4m3_f16, prefill_rows,
+                       settings.decoded_tile, settings.index_bf16);
     dev::StepClock prefill_clock;
     const bool profile_prefill = strix::env_flag_default_off("STRIX_ERNIE_PAIR_PROFILE");
     if (profile_prefill) device.profile_prefill(&prefill_clock);
@@ -738,7 +739,9 @@ int run(int argc, char** argv) {
                          (settings.draft_depth != 0U && pr::draft_mode(settings) != "off"),
             .split_head = strix::envcfg::flag("STRIX_ERNIE_TP_HEAD_SPLIT", true),
             .context = settings.context,
-            .prompt_program = pr::prompt_program(settings),
+            // Prompt program, resolved prefill tiles and the bound rot-lut pack: ranks that differ refuse the hello.
+            .prompt_program = pr::pair_arithmetic(settings, rot_lut.enabled() ? std::string_view(rot_lut.summary.tag)
+                                                                              : std::string_view{}),
         };
         const char* tp_transport = layout == pr::RankLayout::tensor ? strix::envcfg::text("STRIX_TP_TRANSPORT") : nullptr;
         const auto t_link = clock_type::now();
@@ -754,7 +757,10 @@ int run(int argc, char** argv) {
             const bool program_before = settings.prompt_e4m3_f16;
             (void)pr::decline_provisional_prefill(settings, "the tensor-parallel pair runs the checkpoint-order rows",
                                                   std::cerr);
-            std::printf("rank%u pair arithmetic=checkpoint-order%s%s\n", rank,
+            // The line states what TpRank is handed below (the resolved cells), not the environment.
+            std::printf("rank%u pair arithmetic=%s%s%s%s\n", rank,
+                        settings.decoded_tile ? "decoded-tile" : "checkpoint-order",
+                        settings.decoded_tile && settings.index_bf16 ? " index=bf16" : "",
                         program_before && !settings.prompt_e4m3_f16 ? " provisional_prefill=incumbent" : "",
                         settings.prompt_e4m3_f16 ? " prompt=e4m3-prompt-f16-v1" : "");
             dev::decline_rot_lut_route(rot_lut, "the tensor-parallel pair has no rot-lut stage form", std::cerr);

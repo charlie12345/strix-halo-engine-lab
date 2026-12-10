@@ -417,8 +417,41 @@ void served_pair_contract() {
               pipe.box[1].empty(), "refused calls frame nothing to rank 1");
         slots.release_slot(0U);  // nothing open: no message
         check(pipe.box[1].empty(), "releasing an idle lane sends nothing");
+        check(slots.healthy(), "refused arguments leave the pair healthy");
     }
     check(pipe.box[1].size() == sizeof(pr::RequestHeader), "shutdown sends exactly the done header");
+    {
+        struct BrokenTp : FakeTp {
+            std::uint32_t step(std::span<const std::uint32_t>, unsigned) {
+                throw std::runtime_error("injected TP device failure");
+            }
+        } broken_device;
+        Pipe broken;
+        auto broken_host = broken.end(0U);
+        pr::TpServeSlots<BrokenTp, Pipe::End> slots(broken_device, broken_host, {}, {}, "off", 16U, false);
+        slots.bind_slot(0U, 0U, std::array{0U});
+        check(slots.healthy() && refuses([&] { (void)slots.prefill_slot_first(0U, std::array{1U, 2U}, true); }) &&
+                  !slots.healthy(), "a TP device exception permanently clears readiness");
+        const auto framed = broken.box[1].size();
+        check(refuses([&] { (void)slots.prefill_slot_first(0U, std::array{1U, 2U}, true); }) &&
+                  !slots.healthy() && broken.box[1].size() == framed,
+              "a failed TP pair refuses later prompts without framing more work");
+    }
+    {
+        // Readiness: an aborted pair is unhealthy for good, refuses the next prompt and frames nothing at shutdown.
+        Pipe broken;
+        auto broken_host = broken.end(0U);
+        {
+            ServedSlots slots(device, broken_host, swap.side(0U), {}, "off", 16U, false);
+            const std::vector<std::uint32_t> prompt{1U, 2U};
+            check(slots.healthy(), "a fresh pair is healthy");
+            slots.abort();
+            slots.abort();
+            check(!slots.healthy() && refuses([&] { (void)slots.prefill_slot_first(0U, prompt, true); }) && !slots.healthy(),
+                  "an aborted pair reports unhealthy and refuses the next prompt");
+        }
+        check(broken.box[1].empty(), "a failed pair sends no done header");
+    }
     Pipe::End follow = pipe.end(1U);
     std::vector<std::uint32_t> prompt;
     unsigned budget = 0;

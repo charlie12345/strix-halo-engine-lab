@@ -315,7 +315,8 @@ using ::strix::pair::rank_layout_name;
 using ::strix::pair::resolve_rank_layout;
 
 // CLI ranks agree the explicit E4M3 and W4A4 arithmetic in the layout hello. The HTTP layer pair
-// uses the same word in agree_cohort. Legacy decoded_tile admission stays with the layout resolver.
+// uses the same word in agree_cohort. Legacy decoded_tile admission stays with the layout resolver; the hello carries
+// pair_arithmetic below, which adds the tiles and the rot-lut pack to this word.
 [[nodiscard]] inline std::uint64_t prompt_program(const Settings& settings) {
     std::string identity;
     if (settings.prompt_e4m3_f16) {
@@ -329,6 +330,22 @@ using ::strix::pair::resolve_rank_layout;
         identity += "+w4a4-r128-g32-v1:" + std::to_string(settings.prefill_iu4.gate_up) +
                     ":" + std::to_string(settings.prefill_iu4.down);
     return identity.empty() ? 0U : ::strix::pair::prompt_program_word(identity);
+}
+
+// The arithmetic word both ranks agree before either loads a prompt: the prompt program above, the resolved
+// decoded_tile and index_bf16 cells (index_bf16 only acts under decoded_tile) and the tag of a bound rot-lut pack
+// (rot_lut_family::Binding::summary.tag: identity '@' content digest; empty: no pack). A pair with none of the three
+// sends prompt_program unchanged, so the incumbent hello keeps its bytes. Ranks that resolved different cells, or bound
+// different packs (or only one of them bound a pack), are refused by agree_rank_layout / agree_cohort.
+[[nodiscard]] inline std::uint64_t pair_arithmetic(const Settings& settings, std::string_view rot_lut_tag = {}) {
+    const auto program = prompt_program(settings);
+    const bool index_bf16 = settings.decoded_tile && settings.index_bf16;
+    if (!settings.decoded_tile && !index_bf16 && rot_lut_tag.empty()) return program;
+    std::string identity = "ernie-pair-arithmetic-v1|program=" + std::to_string(program);
+    if (settings.decoded_tile) identity += "|decoded_tile";
+    if (index_bf16) identity += "|index_bf16";
+    if (!rot_lut_tag.empty()) identity += "|rot-lut=" + std::string(rot_lut_tag);
+    return ::strix::pair::prompt_program_word(identity);
 }
 
 template <class Link>
@@ -377,8 +394,9 @@ using ::strix::pair::layers::receive_value;
 using ::strix::pair::layers::send_value;
 
 // Both peers must allocate the same number of histories, enforce the same
-// context ceiling and run the same prompt program (prompt_program; folded into
-// the protocol word, so a pair at the incumbent program sends the same bytes).
+// context ceiling and run the same arithmetic (pair_arithmetic: prompt program,
+// prefill tiles and rot-lut pack; folded into the protocol word, so a pair at
+// the incumbent arithmetic sends the same bytes).
 // Check the plan before either peer accepts a prompt.
 template <class Link>
 void agree_cohort(Link& link, unsigned rank, std::uint32_t slots, std::uint32_t context,
@@ -397,7 +415,8 @@ void agree_cohort(Link& link, unsigned rank, std::uint32_t slots, std::uint32_t 
         receive_value(link, peer);
         send_value(link, local);
     }
-    if (local != peer) throw std::runtime_error("ernie pair: serve protocol, prompt program, slots or context differ between ranks");
+    if (local != peer) throw std::runtime_error("ernie pair: serve protocol, pair arithmetic (prompt program, decoded_tile, "
+                                                "index_bf16 or rot-lut pack), slots or context differ between ranks");
 }
 
 inline void check_window(std::uint32_t window) {

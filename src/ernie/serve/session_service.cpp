@@ -1,11 +1,12 @@
 #include "ernie/serve/session_service.hpp"
 
 #include "strix/serve/serial_session_owner.hpp"
-#include "strix/ernie/inventory.hpp"
+#include "strix/ernie/rot_lut.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/serve/deployment.hpp"
 #include "strix/session/kv_form_matrix.hpp"
+#include "strix/weight/rot_lut_family.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -70,6 +71,12 @@ class LeaderService final : public sv::SessionService {
     static sv::ApiConfig api_config(const Options& options, const LeaderAssets& assets, const sv::CohortSession& session) {
         sv::ApiConfig config;
         bind_api(config, options, assets.tokenizer);
+        if (assets.rot_lut) {
+            config.capabilities_extra = [extra = std::move(config.capabilities_extra), rot_lut = *assets.rot_lut](sv::Json& out) {
+                if (extra) extra(out);
+                out.set("rot_lut", rot_lut);
+            };
+        }
         session.configure_api(config);
         config.sessions_enabled = static_cast<bool>(assets.turn);
         bind_router_identity(config, options);
@@ -100,7 +107,12 @@ public:
     }
     std::optional<int> startup() override { return startup_; }
     sv::SessionRuntime& runtime() override { return owner_.session().runtime(); }
-    void handle(const sv::HttpRequest& r, sv::HttpResponseWriter& w) override { api_.handle(r, w); }
+    void handle(const sv::HttpRequest& r, sv::HttpResponseWriter& w) override {
+        // The provider latches a broken pair. Set the API state before handling each request, including concurrent
+        // health probes, so /health returns 503 as soon as the pair has failed.
+        if (assets_.healthy && !assets_.healthy()) api_.set_state("failed");
+        api_.handle(r, w);
+    }
 };
 
 class FollowerService final : public sv::SessionService {
@@ -319,6 +331,59 @@ sv::Json prefix_cache_capability(const Options& options) {
     return cache;
 }
 
+sv::Json rot_lut_status(const Options& options, const std::string& pack, const rot_lut_family::Binding* bound) {
+    auto out = sv::Json::object();
+    out.set("tag", sv::Json());  // no identity until a pack index or a verified binding supplies it
+    out.set("switch", sv::Json(std::string(::strix::weight::rot_lut::family::kPackEnv)));
+    out.set("requested", sv::Json(!pack.empty()));
+    const auto state = [&](const char* status, std::string reason) {
+        out.set("status", sv::Json(status));
+        out.set("reason", sv::Json(std::move(reason)));
+    };
+    if (pack.empty()) {
+        state("off", "no pack requested: the incumbent weights");
+        return out;
+    }
+    out.set("pack", sv::Json(pack));
+    ::strix::weight::LowbitPack index;
+    ::strix::weight::rot_lut::PackSummary summary;
+    bool head = false;
+    if (bound != nullptr) {
+        summary = bound->summary;
+        head = bound->consumes(rot_lut_family::Stage::head);
+    } else {
+        if (const auto status = ::strix::weight::LowbitPack::inspect(pack, index); !status) {
+            state("refused", status.detail);
+            return out;
+        }
+        if (const auto status = ::strix::weight::rot_lut::summarise(index, summary); !status) {
+            state("refused", status.detail);
+            return out;
+        }
+        const auto schema = checkpoint_schema_inventory();
+        for (const auto& matrix : index.entries())
+            if (rot_lut_stage(schema, matrix.tensor) == rot_lut_family::Stage::head) head = true;
+    }
+    out.set("tag", sv::Json(summary.tag));
+    out.set("verified", sv::Json(bound != nullptr));
+    out.set("first_gate", sv::Json(std::string(summary.first_gate)));
+    const auto tier = options.pair.product.profile;
+    if (const auto refusal = rot_lut_family::tier_refusal(summary.first_gate, summary.tag, tier, false); !refusal.empty()) {
+        state("refused", refusal);
+    } else if (options.world == 2U && options.tensor_pair) {
+        state("declined", "the tensor-parallel pair has no rot-lut stage form: every stage stays on the incumbent weights");
+    } else if (!head) {
+        state("declined", "the pack has no head entry; dense and moe have no rot-lut stage form");
+    } else {
+        // The head form only: the rank that owns the whole head evaluates the vocabulary projection from the pack.
+        state(bound != nullptr ? "bound" : "pending-load",
+              bound != nullptr ? "verified head pack agreed between ranks" : "index inspected; checkpoint and payload verification pending load");
+        out.set("stage", sv::Json("head"));
+        out.set("bound_rank", sv::Json(std::uint64_t{options.world == 1U ? 0U : 1U}));
+    }
+    return out;
+}
+
 sv::Json effective_config(const Options& options) {
     auto values = sv::Json::object();
     values.set("world", sv::Json(std::uint64_t{options.world}));
@@ -332,6 +397,8 @@ sv::Json effective_config(const Options& options) {
     values.set("decoded_tile", sv::Json(options.pair.decoded_tile));
     values.set("prompt_e4m3_f16", sv::Json(options.pair.prompt_e4m3_f16));
     values.set("index_bf16", sv::Json(options.pair.decoded_tile && options.pair.index_bf16));
+    // A bound rot-lut pack changes every logit of the head: the route's status is part of the effective config.
+    values.set("rot_lut", rot_lut_status(options, ::strix::weight::rot_lut::family::pack_from_environment()));
     if (options.pair.prefill_iu4.any()) {
         values.set("prefill_iu4_layers", entry(sv::Json(std::uint64_t{options.pair.prefill_iu4.gate_up}), "env"));
         values.set("prefill_iu4_down_layers", entry(sv::Json(std::uint64_t{options.pair.prefill_iu4.down}), "env"));
@@ -424,8 +491,11 @@ void bind_api(sv::ApiConfig& config, const Options& options, std::shared_ptr<con
     config.capabilities_extra = [batch = options.pair_decode_batch, shape = options.pair_decode_shape,
                                  slots = options.slots, world = options.world,
                                  lane_spec = options.lane_speculation, kv = sv::parse_json(options.kv.json()),
-                                 prefix_cache = prefix_cache_capability(options)](sv::Json& out) {
+                                 prefix_cache = prefix_cache_capability(options),
+                                 rot_lut = rot_lut_status(options,
+                                     ::strix::weight::rot_lut::family::pack_from_environment())](sv::Json& out) {
         out.set("prefix_cache", prefix_cache);
+        out.set("rot_lut", rot_lut);
         out.set("pair_decode_batch", sv::Json(batch));
         out.set("pair_decode_shape", sv::Json(shape));
         out.set("kv", kv);

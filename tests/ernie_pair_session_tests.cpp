@@ -1521,6 +1521,45 @@ void prompt_program_pair() {
             legacy = seen == before;
         });
     check(legacy, "the incumbent program sends the same cohort bytes as before");
+
+    // The arithmetic word of the hello: the prompt program plus the resolved prefill tiles and the rot-lut pack tag.
+    pr::Settings plain;
+    check(pr::pair_arithmetic(plain) == pr::prompt_program(plain) && pr::pair_arithmetic(plain) == 0U,
+          "the incumbent arithmetic is the incumbent program word: the hello keeps its bytes");
+    auto tile = plain;
+    tile.decoded_tile = true;
+    auto tile_index = tile;
+    tile_index.index_bf16 = true;
+    auto index_only = plain;
+    index_only.index_bf16 = true;
+    const auto packed = pr::pair_arithmetic(plain, "rot-lut6-g32-v1@0123456789abcdef");
+    const std::array words{pr::pair_arithmetic(tile), pr::pair_arithmetic(tile_index), packed,
+                           pr::pair_arithmetic(plain, "rot-lut6-g32-v1@fedcba9876543210"),
+                           pr::pair_arithmetic(tile, "rot-lut6-g32-v1@0123456789abcdef")};
+    for (std::size_t a = 0; a < words.size(); ++a) {
+        check(words[a] != 0U, "a tile or a pack is never the incumbent word");
+        for (std::size_t b = a + 1U; b < words.size(); ++b)
+            check(words[a] != words[b], "decoded_tile, index_bf16 and the pack tag each change the arithmetic word");
+    }
+    check(pr::pair_arithmetic(index_only) == 0U, "index_bf16 without decoded_tile runs the incumbent rows");
+    check(pr::prompt_program(tile) == 0U, "decoded_tile keeps the incumbent prompt program word");
+    for (const auto& [mine, peer] : {std::pair{tile, plain}, std::pair{tile_index, tile}}) {
+        auto offer_lead = lead, offer_follow = follow;
+        offer_lead.prompt_program = pr::pair_arithmetic(mine);
+        offer_follow.prompt_program = pr::pair_arithmetic(peer);
+        check(pair_refuses<std::invalid_argument>(
+                  [&](MemLink& link) { (void)pr::agree_rank_layout(link, 0U, offer_lead); },
+                  [&](MemLink& link) { (void)pr::agree_rank_layout(link, 1U, offer_follow); }),
+              "ranks with different prefill tiles refuse the layout hello before loading");
+    }
+    check(pair_refuses<std::runtime_error>(
+              [&](MemLink& link) { pr::agree_cohort(link, 0U, slots, pr::kContextLimit, true, false, 0U); },
+              [&](MemLink& link) { pr::agree_cohort(link, 1U, slots, pr::kContextLimit, true, false, packed); }),
+          "a rot-lut pack bound on rank 1 alone is refused by the HTTP layer pair");
+    check(!pair_refuses<std::runtime_error>(
+              [&](MemLink& link) { pr::agree_cohort(link, 0U, slots, pr::kContextLimit, true, false, packed); },
+              [&](MemLink& link) { pr::agree_cohort(link, 1U, slots, pr::kContextLimit, true, false, packed); }),
+          "the same pack on both ranks is accepted");
 }
 
 void options() {
@@ -1649,6 +1688,19 @@ void options() {
         check(tile_values(parse({"--profile", "exact", kTileOptions[i], "0"})) == all_off &&
               tile_values(parse({"--profile", "exact", "--allow-pending"})) == all_off,
               "EXACT accepts the explicit off value and the opt-in changes nothing there");
+    }
+    {
+        const auto env = [](const char* key) -> const char* {
+            const std::string_view name(key);
+            return name == "STRIX_DECODED_TILE" || name == "STRIX_ERNIE_HIP_INDEX_BF16" ? "1" : nullptr;
+        };
+        std::vector<std::string> args{"--profile", "fast", "--allow-pending", "--decoded-tile", "0", "--index-bf16", "0"};
+        pr::Settings resolved;
+        pr::resolve_profile(args, resolved, env);
+        check(!resolved.decoded_tile && !resolved.index_bf16 &&
+                  resolved.product.find("decoded_tile")->status == strix::profile::Status::off &&
+                  resolved.product.find("index_bf16")->status == strix::profile::Status::off,
+              "explicit CLI off overrides exported tile flags in the Settings handed to TpRank");
     }
     {
         // A route that keeps the incumbent rows declines the cells a tier column admitted as provisional (the state a

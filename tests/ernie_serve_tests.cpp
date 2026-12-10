@@ -7,6 +7,7 @@
 // with pair::cohort_config) on a host pair-slot fixture, with and without lone-lane speculation.
 #include "ernie/serve/session_service.hpp"
 #include "strix/ernie/pair_speculation.hpp"
+#include "strix/ernie/rot_lut.hpp"
 #include "strix/env_arms.hpp"
 #include "strix/profile/decline.hpp"
 
@@ -154,6 +155,40 @@ void shell_tests(const std::filesystem::path& root) {
         check(tiles(parse({"--allow-pending", "--decoded-tile", "0"})) == std::array{false, true, true} &&
                   contains(e::effective_config(parse({"--allow-pending", "--decoded-tile", "0"})).dump(), "\"index_bf16\":false"),
               "index_bf16 has no effect without the flash attend and is reported so");
+        // The rot-lut route of the effective config: no pack requested, no I/O.
+        check(contains(bench_config, "\"rot_lut\":{") && contains(bench_config, "\"requested\":false") &&
+                  contains(e::rot_lut_status(bench, "").dump(), "\"status\":\"off\""),
+              "the effective config reports the rot-lut route, off without a pack: " + bench_config);
+        {
+            namespace family = strix::ernie::rot_lut_family;
+            family::Binding bound;
+            bound.pack = std::make_shared<const strix::weight::LowbitPack>();
+            bound.summary.tag = "rot-lut6-g32-v1@0123456789abcdef";
+            bound.summary.first_gate = "fast";
+            bound.stage_forms = family::stage_bit(family::Stage::head);
+            bound.bound[static_cast<std::size_t>(family::Stage::head)] = 1U;
+            const auto layer = e::rot_lut_status(bench, "head.pack", &bound).dump();
+            const auto node = e::rot_lut_status(parse({"--world", "1"}), "head.pack", &bound).dump();
+            const auto tensor = e::rot_lut_status(parse({"--pair-layout", "tensor"}), "head.pack", &bound).dump();
+            const auto exact = e::rot_lut_status(pair_exact, "head.pack", &bound).dump();
+            check(contains(layer, "\"status\":\"bound\"") && contains(layer, "\"stage\":\"head\"") &&
+                      contains(layer, "\"bound_rank\":1") && contains(layer, "\"pack\":\"head.pack\"") &&
+                      contains(layer, "\"tag\":\"rot-lut6-g32-v1@0123456789abcdef\"") && contains(layer, "\"verified\":true") &&
+                      contains(node, "\"bound_rank\":0") && contains(tensor, "\"status\":\"declined\"") &&
+                      contains(exact, "\"status\":\"refused\""),
+                  "a requested pack reports its stage and rank, the tensor pair's decline and the EXACT refusal: " + layer +
+                      tensor + exact);
+            bound.summary.first_gate = "turbo";
+            check(contains(e::rot_lut_status(bench, "head.pack", &bound).dump(), "\"status\":\"refused\""),
+                  "a 4-bit pack is refused under FAST");
+            bound.summary.first_gate = "fast";
+            bound.bound[static_cast<std::size_t>(family::Stage::head)] = 0U;
+            check(contains(e::rot_lut_status(bench, "dense.pack", &bound).dump(), "\"status\":\"declined\""),
+                  "a pack without a consumed head never reports a bound head");
+            check(contains(e::rot_lut_status(bench, (root / "missing.pack").string()).dump(), "\"status\":\"refused\"") &&
+                      contains(e::rot_lut_status(bench, "").dump(), "\"tag\":null"),
+                  "a missing pack is refused and an absent pack has no tag");
+        }
         const auto one = parse({"--world", "1"});
         check(tiles(one) == off && e::prefix_cache_status(one).active &&
                   contains(e::effective_config(one).dump(), "\"prefix_cache\":true"),

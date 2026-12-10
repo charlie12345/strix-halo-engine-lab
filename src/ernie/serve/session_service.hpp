@@ -18,9 +18,12 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <span>
 #include <string>
+
+namespace strix::weight::rot_lut::family { struct Binding; }
 
 namespace strix::ernie::serve_engine {
 
@@ -86,6 +89,12 @@ struct PrefixCacheStatus {
 [[nodiscard]] PrefixCacheStatus prefix_cache_status(const Options&);
 [[nodiscard]] std::string prefix_cache_notice(const Options&);
 [[nodiscard]] sv::Json prefix_cache_capability(const Options&);  // the prefix_cache object of /v1/capabilities
+// The rot_lut object of the effective config and /v1/capabilities for a requested pack path (STRIX_ROT_LUT_PACK; empty:
+// off): whether a pack is requested, the stage this route evaluates from it and the rank that binds it, or the decline
+// / refusal by name. Inspection reads the pack index only; checkpoint and payload verification remain load-time gates.
+// A loaded service supplies its verified binding so capabilities report the actual tag and consumed stage.
+[[nodiscard]] sv::Json rot_lut_status(const Options&, const std::string& pack,
+                                    const ::strix::weight::rot_lut::family::Binding* bound = nullptr);
 // Fills the family hooks of the shared HTTP layer from the options (shared chat binding first).
 void bind_api(sv::ApiConfig&, const Options&, std::shared_ptr<const sv::BpeTokenizer>);
 [[nodiscard]] const char* usage();
@@ -102,6 +111,10 @@ struct LeaderAssets {
     std::chrono::microseconds arrival_gather{sv::CohortSessionHooks::kArrivalGather};
     bool greedy_id_only = true;    // greedy requests read the follower's ids, not its score rows (--greedy-id-only 0)
     std::function<void()> abort;   // a failed request leaves the pair link out of step: stop it (optional)
+    // Readiness of the pair behind the backend (optional; any thread): false once a pair step failed and the link was
+    // aborted. The leader then answers /health with "failed" (503) instead of staying "ok" while every request throws.
+    std::function<bool()> healthy;
+    std::optional<sv::Json> rot_lut;  // verified load-time status for /v1/capabilities
 };
 struct SessionAssets {
     LeaderAssets leader;                 // rank 0

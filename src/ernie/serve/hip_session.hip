@@ -13,6 +13,7 @@
 #include "strix/serve/co_forward_policy.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +31,11 @@ namespace {
 using Rank = device::HipRank;
 using Link = ::strix::dist::Transport;
 using Slot = pair::PairSlot<Rank, Link>;
+
+// The tag of the bound rot-lut pack as both ranks agree it in the pair hello (pair::pair_arithmetic); empty: no pack.
+[[nodiscard]] std::string_view rot_lut_tag(const rot_lut_family::Binding& pack) {
+    return pack.enabled() ? std::string_view(pack.summary.tag) : std::string_view{};
+}
 
 // One node (--world 1): the resident rank holds all 43 layers and the head, owns its drafter binding, and serves the
 // shared cohort through pair::LocalSlots (grouped rounds, per-slot KV).
@@ -62,6 +68,7 @@ public:
 
 SessionAssets load_local_service(const Options& options, const rot_lut_family::Binding& pack) {
     SessionAssets assets;
+    assets.leader.rot_lut = rot_lut_status(options, rot_lut_family::pack_from_environment(), &pack);
     const auto context = std::min(options.pair.context, pair::kContextMax);
     const auto grouping = sv::PrefillGroupPolicy::from_process_env(sv::PrefillGroupPolicy::Mode::automatic,
         pair::kMaxRows + 1U);
@@ -111,7 +118,7 @@ SessionAssets load_local_service(const Options& options, const rot_lut_family::B
 
 class ResidentSlots {
 public:
-    explicit ResidentSlots(const Options& options)
+    ResidentSlots(const Options& options, const rot_lut_family::Binding& pack)
         : rank_(options.pair, {}, options.slots),
           link_(::strix::pair::open_link(0U, "ERNIE", options.pair.port)),
           settings_(options.pair),
@@ -121,7 +128,7 @@ public:
           shapes_(pair::parse_decode_shape(options.pair_decode_shape).value(), kDecodeRowsInvariant) {
         if (drafted_rounds_) windows_.configure(options.slots, settings_.context, max_mixed_rows());
         pair::agree_cohort(*link_, 0U, options.slots, settings_.context, grouped_, drafted_rounds_,
-                           pair::prompt_program(settings_));
+                           pair::pair_arithmetic(settings_, rot_lut_tag(pack)));
     }
     ~ResidentSlots() {
         if (shapes_.mode() != pair::DecodeShapeMode::grouped)
@@ -133,6 +140,8 @@ public:
     }
 
     [[nodiscard]] std::string_view mode() const { return mode_; }
+    // False once a pair step failed and the link was aborted (any thread; the service reports it on /health).
+    [[nodiscard]] bool healthy() const noexcept { return !failed_.load(std::memory_order_acquire); }
     void allocate_slots(std::uint32_t slots) const {
         if (slots != lanes_.size()) throw std::logic_error("ernie serve: inconsistent slot plan");
     }
@@ -270,8 +279,7 @@ public:
         lanes_.at(lane).slot.value().propose(anchor, depth, out);
     }
     void abort() {
-        if (failed_) return;
-        failed_ = true;
+        if (failed_.exchange(true, std::memory_order_acq_rel)) return;
         link_->abort("ernie serve cohort stopped");
     }
 
@@ -300,7 +308,7 @@ private:
     static constexpr bool kDecodeRowsInvariant = true;
     pair::PairDecodeShapes shapes_;
     unsigned chats_ = 0;
-    bool failed_ = false;
+    std::atomic<bool> failed_{false};  // owner thread writes, /health reads (healthy)
 };
 
 // The tensor-parallel pair behind HTTP (--pair-layout tensor): both ranks hold all 43 layers of one lane and join
@@ -311,7 +319,9 @@ private:
     return options.pair.draft_depth == 0U ? std::string("off") : std::string(pair::draft_mode(options.pair));
 }
 
-[[nodiscard]] pair::RankOptions tp_offer(const Options& options) {
+// The offer carries the pair arithmetic word (prompt program, resolved prefill tiles, rot-lut pack tag): the TP pair
+// evaluates no rot-lut stage, but ranks that bound different packs still refuse the hello.
+[[nodiscard]] pair::RankOptions tp_offer(const Options& options, const rot_lut_family::Binding& pack) {
     return {
         .layout = pair::RankLayout::tensor,
         .tensor_supported = true,
@@ -320,7 +330,7 @@ private:
         .speculate = true,  // the pair round with a complete head, with or without a drafter
         .split_head = false,
         .context = options.pair.context,
-        .prompt_program = pair::prompt_program(options.pair),
+        .prompt_program = pair::pair_arithmetic(options.pair, rot_lut_tag(pack)),
     };
 }
 
@@ -340,8 +350,8 @@ struct TpAssets {
     device::TpPairRank tp;
     std::optional<device::RankDsparkBinding<device::TpRank>> draft;
 
-    explicit TpAssets(const Options& options)
-        : draft_mode(tp_draft_mode(options)), tp(options.pair, tp_offer(options), draft_mode != "off") {
+    TpAssets(const Options& options, const rot_lut_family::Binding& pack)
+        : draft_mode(tp_draft_mode(options)), tp(options.pair, tp_offer(options, pack), draft_mode != "off") {
         if (draft_mode != "off") draft.emplace(tp.rank(), draft_mode);
     }
 };
@@ -349,20 +359,21 @@ struct TpAssets {
 // TpAssets is the first base: constructed before and destroyed after the slot provider that references it.
 class TpResident : private TpAssets, public pair::TpServeSlots<device::TpRank, Link> {
 public:
-    explicit TpResident(const Options& options)
-        : TpAssets(options),
+    TpResident(const Options& options, const rot_lut_family::Binding& pack)
+        : TpAssets(options, pack),
           pair::TpServeSlots<device::TpRank, Link>(tp.rank(), tp.host(), tp.exchange(),
                                                     draft ? draft->hooks() : pair::FollowerDraft{}, draft_mode,
                                                     std::min(options.pair.context, pair::kContextMax), !tp.plan().split_head) {}
     [[nodiscard]] device::TpPairRank& pair_rank() { return tp; }
 };
 
-SessionAssets load_tp_service(const Options& options) {
+SessionAssets load_tp_service(const Options& options, const std::shared_ptr<const rot_lut_family::Binding>& pack) {
     SessionAssets assets;
+    assets.leader.rot_lut = rot_lut_status(options, rot_lut_family::pack_from_environment(), pack.get());
     const auto context = std::min(options.pair.context, pair::kContextMax);
     if (options.pair.rank == 1U) {
-        assets.follow = [options, context] {
-            device::TpPairRank tp(options.pair, tp_offer(options), false);
+        assets.follow = [options, context, pack] {
+            device::TpPairRank tp(options.pair, tp_offer(options, *pack), false);
             print_tp_ready(options, tp, "follow");
             std::uint64_t requests = 0;
             try {
@@ -376,7 +387,7 @@ SessionAssets load_tp_service(const Options& options) {
         };
         return assets;
     }
-    auto slots = std::make_unique<TpResident>(options);
+    auto slots = std::make_unique<TpResident>(options, *pack);
     auto* const resident = slots.get();
     print_tp_ready(options, resident->pair_rank(), resident->mode());
     auto backend = std::make_unique<sv::FixedKvCohort<TpResident>>(std::move(slots), context, pair::kVerifyRows, 1U);
@@ -390,6 +401,7 @@ SessionAssets load_tp_service(const Options& options) {
         options.pair.product.profile == profile::Name::standard, nullptr, "dspark-serial-pair-proposal-executor");
     assets.leader.config.trace_steps = envcfg::flag("STRIX_COHORT_TRACE_STEPS", false);
     assets.leader.abort = [resident] { resident->abort(); };
+    assets.leader.healthy = [resident] { return resident->healthy(); };  // a failed TP step: /health reports failed
     return assets;
 }
 
@@ -404,9 +416,10 @@ SessionAssets load_hip_service(const Options& options, const TokenSamplerOptions
     if (options.world == 1U) return load_local_service(options, *pack);
     if (options.tensor_pair) {
         device::decline_rot_lut_route(*pack, "the tensor-parallel pair has no rot-lut stage form", std::cerr);
-        return load_tp_service(options);
+        return load_tp_service(options, pack);
     }
     SessionAssets assets;
+    assets.leader.rot_lut = rot_lut_status(options, rot_lut_family::pack_from_environment(), pack.get());
     if (options.pair.rank == 1U) {
         assets.follow = [options, pack] {
             device::HipRank rank(options.pair, {}, options.slots);
@@ -416,7 +429,8 @@ SessionAssets load_hip_service(const Options& options, const TokenSamplerOptions
                                         options.lane_speculation ? options.slots : 1U);
             auto link = ::strix::pair::open_link(1U, "ERNIE", options.pair.port);
             pair::agree_cohort(*link, 1U, options.slots, options.pair.context,
-                               options.pair_decode_batch, options.lane_speculation, pair::prompt_program(options.pair));
+                               options.pair_decode_batch, options.lane_speculation,
+                               pair::pair_arithmetic(options.pair, rot_lut_tag(*pack)));
             std::printf("ernie rank 1 ready layers [%u, %u) device GiB=%.2f\n", rank.first(), rank.last(),
                         double(rank.weights().device_bytes()) / 1073741824.0);
             std::fflush(stdout);
@@ -435,7 +449,7 @@ SessionAssets load_hip_service(const Options& options, const TokenSamplerOptions
         return assets;
     }
     const auto context = std::min(options.pair.context, pair::kContextMax);
-    auto slot = std::make_unique<ResidentSlots>(options);
+    auto slot = std::make_unique<ResidentSlots>(options, *pack);
     auto* const resident = slot.get();
     const auto rows = options.lane_speculation ? pair::serve_verify_rows(options.slots) : pair::kVerifyRows;
     auto backend = std::make_unique<sv::FixedKvCohort<ResidentSlots>>(std::move(slot), context, rows,
@@ -458,6 +472,7 @@ SessionAssets load_hip_service(const Options& options, const TokenSamplerOptions
     assets.leader.config.trace_steps = envcfg::flag("STRIX_COHORT_TRACE_STEPS", false);
     if (options.pair_decode_batch) assets.leader.arrival_gather = sv::CohortSessionHooks::kArrivalGather;
     assets.leader.abort = [resident] { resident->abort(); };
+    assets.leader.healthy = [resident] { return resident->healthy(); };
     std::printf("ernie rank 0 ready context %u slots %u\n", context, options.slots);
     std::fflush(stdout);
     return assets;

@@ -8,6 +8,7 @@
 
 #include "strix/ernie/tp_speculation.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <exception>
 #include <optional>
@@ -40,6 +41,10 @@ public:
 
     [[nodiscard]] std::string_view mode() const { return mode_; }
     [[nodiscard]] std::uint64_t requests() const { return chats_; }
+    // Readiness of the pair: false from the first failed step (or abort) on. A failed step leaves the two ranks at
+    // different rows and the link aborted, so the provider never recovers; the service reports it on /health so a
+    // router stops placing requests here. Safe from any thread.
+    [[nodiscard]] bool healthy() const noexcept { return !failed_.load(std::memory_order_acquire); }
     void allocate_slots(std::uint32_t slots) const {
         if (slots != 1U) throw std::logic_error("ernie tp serve: the tensor pair serves one lane");
     }
@@ -109,8 +114,7 @@ public:
         open().propose(anchor, depth, out);
     }
     void abort() {
-        if (failed_) return;
-        failed_ = true;
+        if (failed_.exchange(true, std::memory_order_acq_rel)) return;
         if constexpr (requires { host_.abort("ernie tp serve cohort stopped"); }) host_.abort("ernie tp serve cohort stopped");
     }
 
@@ -150,7 +154,8 @@ private:
     FollowerDraft draft_;
     std::string mode_;
     std::uint32_t context_;
-    bool scores_, scored_ = false, failed_ = false;
+    bool scores_, scored_ = false;
+    std::atomic<bool> failed_{false};  // the owner thread writes, /health reads (healthy)
     std::uint64_t chats_ = 0;
     std::optional<Slot> slot_;
 };

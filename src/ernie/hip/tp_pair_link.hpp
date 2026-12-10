@@ -63,7 +63,8 @@ public:
             const unsigned prefill_rows = TpRank::prefill_rows_from_env();
             rank_ = std::make_unique<TpRank>(settings.rank, settings.model, settings.context,
                                              ::strix::pair::GatherFn{&late_, &LateGather::fn}, stream_, drafter,
-                                             plan_.wide_prefill, plan_.split_head, settings.prompt_e4m3_f16, prefill_rows);
+                                             plan_.wide_prefill, plan_.split_head, settings.prompt_e4m3_f16, prefill_rows,
+                                             settings.decoded_tile, settings.index_bf16);
             gather_ = std::make_unique<xport::tp_gather::HipPairGather>(
                 std::move(opened), settings.rank, TpRank::gather_bytes(plan_.wide_prefill, prefill_rows), stream_,
                 plan_.channel);

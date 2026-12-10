@@ -67,6 +67,7 @@
 #include "strix/hip_launcher_catalog.hpp"
 #include "strix/hip_gdn_islands.hpp"
 #include "strix/hip_known_prefix_window.hpp"
+#include "strix/hip_hyper_mix_launcher.hpp"
 #include "strix/hip_known_prompt_backend.hpp"
 #include "strix/qwen35/lookup/hip_prompt_lookup_runtime.hpp"
 #include "strix/hip_serving_greedy_backend.hpp"
@@ -659,15 +660,38 @@ private:
 };
 
 // One stream shared by the window owners of every request of an MTP cohort (a cohort window
-// interleaves their steps); destroyed after the last owner that borrows it.
+// interleaves their steps); destroyed after the last owner that borrows it. It is the cohort owner: with
+// hc_cohort_wmma (STRIX_HC_COHORT_WMMA=1 in a FAST or TURBO run) it also holds the cohort's own HC WMMA workspace,
+// reserved here at cohort setup and released, after the stream drained, before the stream.
 class SharedWindowStream final {
 public:
-    SharedWindowStream() { check_hip(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create cohort window stream"); }
-    ~SharedWindowStream() { if (stream && hipStreamDestroy(stream) != hipSuccess) std::_Exit(3); }
+    explicit SharedWindowStream(bool hc_cohort_wmma = false) {
+        check_hip(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create cohort window stream");
+        if (!hc_cohort_wmma) return;
+        try {
+            hc_wmma = strix::make_hc_cohort_wmma_workspace(stream);
+        } catch (...) {
+            if (hipStreamDestroy(stream) != hipSuccess) std::_Exit(3);
+            throw;
+        }
+        static std::once_flag noted;
+        std::call_once(noted, [] {
+            std::cerr << "hc-cohort-wmma workspace " << strix::hc_cohort_wmma_workspace_bytes() << " bytes per cohort owner\n";
+        });
+    }
+    ~SharedWindowStream() {
+        hc_wmma.reset();
+        if (stream && hipStreamDestroy(stream) != hipSuccess) std::_Exit(3);
+    }
     SharedWindowStream(const SharedWindowStream&) = delete;
     SharedWindowStream& operator=(const SharedWindowStream&) = delete;
     hipStream_t stream = nullptr;
+    strix::HipHcCohortWmmaWorkspaceOwner hc_wmma;
 };
+// The cohort owner reserves the HC WMMA workspace only where the cohort form can run (lever on, FAST or TURBO run).
+[[nodiscard]] bool cohort_hc_wmma_workspace(const strix::HipLauncherCatalogConfig& config) {
+    return strix::hc_cohort_wmma_requested() && config.product_tier_fast;
+}
 
 // A separate physical window arena and completion record. Serial D1 keeps its
 // existing shadow transaction; known pairs never call its begin/complete path.
@@ -706,7 +730,10 @@ public:
             throw std::invalid_argument("known prompt memory requires current nonempty bindings");
         try {
             guard_->run([&] {
-                if (shared_stream_) scope.stream = shared_stream_->stream;
+                if (shared_stream_) {
+                    scope.stream = shared_stream_->stream;
+                    scope.hc_cohort_wmma = shared_stream_->hc_wmma.get();
+                }
                 else check_hip(hipStreamCreateWithFlags(&scope.stream, hipStreamNonBlocking), "create known-prompt stream");
                 check_hip(hipMalloc(&arena_, static_cast<std::size_t>(scratch.arena_bytes)), "allocate known-prompt arena");
                 scratch.arena_base = reinterpret_cast<std::uintptr_t>(arena_);
@@ -5195,7 +5222,7 @@ static int run_decode_entry(
         };
         const bool tiled_route = strix::decode_cli::mtp_tiled_prompt(options);
         if (!options.mtp.cohort.empty() && !tiled_route) {
-            const auto window_stream = std::make_shared<const SharedWindowStream>();
+            const auto window_stream = std::make_shared<const SharedWindowStream>(cohort_hc_wmma_workspace(catalog_config));
             std::vector<std::unique_ptr<CohortStack>> stacks;
             std::vector<strix::decode_cli::MtpCohortRequest> requests;
             requests.push_back({parents, &session, &direct_dispatcher, options.tokens, options.mtp.golden,
@@ -5600,7 +5627,7 @@ static int run_decode_entry(
                 << (batch_slots - eager_slots) << " on demand)\n";
         }
         if (batch_slots) {
-            batch_stream = std::make_shared<const SharedWindowStream>();
+            batch_stream = std::make_shared<const SharedWindowStream>(cohort_hc_wmma_workspace(catalog_config));
             const auto build_slot = [&, batch_stream](strix::qpf2k::PrefillConstruction construction) -> strix::decode_cli::MtpBatchSlotSetup {
                 const auto slot = batch_stacks.size() + 1U;
                 const auto built = std::chrono::steady_clock::now();

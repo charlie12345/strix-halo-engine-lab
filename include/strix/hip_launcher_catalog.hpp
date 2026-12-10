@@ -96,6 +96,10 @@ struct HipLauncherCatalogConfig {
     // Fast prefill profile components (kFastPrefill* bits; zero for every other profile): the prefill
     // launchers' HC (hyper_mix), dense (GDN/QSA/shared expert) and routed MoE arithmetic.
     std::uint32_t fast_prefill_components = 0;
+    // The run's resolved product tier (strix::profile through the Qwen lever tier) is FAST or TURBO, the tiers that
+    // may change bits. EXACT and quality never set it. Opt-in bit-changing cohort forms (the A8 WMMA cohort head, the
+    // HC cohort WMMA) are admitted only with it, never by inference from other components.
+    bool product_tier_fast = false;
     // The fast prefill QSA component also runs on kv-int8-tok-v1 (its int8 loaders; the option resolver sets it with
     // STRIX_QSA_FAST_INT8=1 or the TURBO int8 KV default). Without it an int8 cache takes the precise prefill attention.
     bool qsa_fast_int8 = false;

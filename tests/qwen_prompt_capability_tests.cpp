@@ -19,6 +19,7 @@
 #include "strix/known_prefix_prefill.hpp"
 #include "strix/known_window_geometry.hpp"
 #include "strix/q4k_a8_runtime.hpp"
+#include "strix/q51_known_rows.hpp"
 #include "strix/numeric/bf16_bits.hpp"
 #include "strix/numeric/f16_bits.hpp"
 #include "strix/shared_serving_geometry.hpp"
@@ -920,6 +921,18 @@ int main() try {
                 !qwen_lever::prompt_a8_envelope_gated(qwen_lever::Tier::exact, receipt) &&
                 !qwen_lever::prompt_a8_envelope_gated(qwen_lever::Tier::quality, receipt),
                 "A8 envelope gate receipt: FAST and TURBO, never EXACT or quality");
+        // Step scope of the gated union (STRIX_PROMPT_A8_ENVELOPE_MIN_ROWS): off keeps every step, the scoped value keeps
+        // steps of more than 64 rows, and smaller steps run the per-row A8 launcher.
+        for (const std::uint32_t rows : {8U, 16U, 64U, 72U, 2048U}) {
+            expect(q51_known_rows::a8_envelope_step_in_scope(rows, q51_known_rows::a8_envelope_min_rows(0)) &&
+                q51_known_rows::a8_envelope_step_in_scope(rows, q51_known_rows::a8_envelope_min_rows(-3)),
+                "A8 envelope scope off: every prompt step keeps the envelope");
+            expect(q51_known_rows::a8_envelope_step_in_scope(rows, q51_known_rows::a8_envelope_min_rows(1)) == (rows > 64U),
+                "A8 envelope scoped: only steps of more than 64 rows keep the envelope");
+            expect(q51_known_rows::a8_envelope_step_in_scope(rows, q51_known_rows::a8_envelope_min_rows(16)) == (rows >= 16U) &&
+                !q51_known_rows::a8_envelope_step_in_scope(rows, q51_known_rows::a8_envelope_min_rows(1 << 30)),
+                "A8 envelope scope: an explicit row count, bounded by the largest prompt step");
+        }
         // The A8 envelope union auto-selects the envelope at every prompt length; other files keep the 8K regime.
         for (const std::uint64_t n : {1ULL, 2048ULL, 8191ULL, 8192ULL, 32768ULL}) {
             const auto judged = qwen_lever::prompt_moe_wmma_auto_tokens(n, true);
@@ -1211,6 +1224,23 @@ int main() try {
         expect(known_prefill_moe_rows(plan, true, false, false, true) == KnownPrefillMoeRows::grouped &&
             known_prefill_moe_rows(plan, true, false, false, false) == KnownPrefillMoeRows::grouped,
             "A8 envelope union takes the full-T grouped entry");
+        // Step scope (STRIX_PROMPT_A8_ENVELOPE_MIN_ROWS): a plan whose T is below the scope keeps the full-T grouped
+        // entry (its steps run the A8 row launcher) but never runs the envelope, so its identity does not name it.
+        const auto saved_rows = plan.logical_rows;
+        plan.a8_envelope_min_rows = q51_known_rows::a8_envelope_min_rows(1);
+        plan.logical_rows = 64U;
+        expect(!known_prefill_a8_envelope_runs(plan) &&
+            known_prefill_moe_rows(plan, true, false, false, true) == KnownPrefillMoeRows::grouped,
+            "A8 envelope scope: a 64-row plan keeps the grouped entry and runs the A8 row launcher only");
+        plan.logical_rows = 72U;
+        expect(known_prefill_a8_envelope_runs(plan), "A8 envelope scope: a 72-row plan runs the envelope");
+        plan.a8_envelope_min_rows = 0U;
+        plan.logical_rows = 16U;
+        expect(known_prefill_a8_envelope_runs(plan), "A8 envelope scope off: every plan runs the envelope");
+        plan.a8_envelope_union = false;
+        expect(!known_prefill_a8_envelope_runs(plan), "no A8 envelope union, no envelope");
+        plan.a8_envelope_union = true;
+        plan.logical_rows = saved_rows;
         expect(known_prefill_moe_rows(plan, false, false, false, true) == KnownPrefillMoeRows::tiled &&
             known_prefill_moe_rows(plan, true, true, false, true) == KnownPrefillMoeRows::a8_csr,
             "STRIX_PREFILL_FULL_MOE=0 and the A8 CSR profile keep their routes");

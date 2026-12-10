@@ -50,6 +50,10 @@ struct HipMoeExpertsLauncherConfig {
     // kFastPrefillMoeKQuant (FAST opt-in, unqualified): the full-T exact prefill rows step runs the K-quant FP16 WMMA
     // envelope (known_rows::enqueue_kquant_prompt) on the same rows, admission and status publication.
     bool prompt_kquant_wmma = false;
+    // The known prefill plan's A8 envelope step scope (CompiledKnownPrefixPrefill::a8_envelope_min_rows, 0 = every
+    // step): an A8 envelope union step of fewer rows runs the serial A8 launcher. The launcher refuses a value that
+    // differs from the process scope (q51_known_rows::a8_envelope_min_rows_requested).
+    std::uint32_t a8_envelope_min_rows = 0;
     bool prompt_kquant_bf16_code = false;
     bool prompt_kquant_bf16_activation = false;
     bool prompt_kquant_wmma_bf16 = false;

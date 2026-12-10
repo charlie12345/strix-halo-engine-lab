@@ -115,6 +115,14 @@ SITE_TIERS = {
     "STRIX_HC_LOADS_AHEAD": "exact",
     "STRIX_HC_C1_INJECT_NORM": "exact",
     "STRIX_MOE_WAVE_AHEAD": "exact",
+    # docs/engine/scheduling/multi-request-cohort.md: opt-in cohort forms. The singleton batch and the one-pass head
+    # keep every operand, expression and order; the A8 head and the WMMA HC step change bits.
+    "STRIX_MOE_WINDOW_SINGLETON": "exact",
+    "STRIX_LM_HEAD_COHORT_ONE_PASS": "exact",
+    "STRIX_LM_HEAD_COHORT_A8_WMMA": "fast",
+    "STRIX_HC_COHORT_WMMA": "fast",
+    # docs/engine/prefill/teacher-forced-tiled-prefill.md: step scope of the FAST A8 envelope union.
+    "STRIX_PROMPT_A8_ENVELOPE_MIN_ROWS": "fast",
 }
 
 

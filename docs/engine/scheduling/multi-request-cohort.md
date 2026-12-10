@@ -201,8 +201,63 @@ before promotion.
   into one round union when the WMMA form above is off. The union runs the
   expert-grouped CSR body each chunk owner already runs, so every touched
   expert is read once per round instead of once per chunk, with the same
-  per-row arithmetic and the same token IDs. It is off because the served C8
-  rounds measured slower with it.
+  per-row arithmetic and the same token IDs. Blocks of the routed window
+  without work (a batch past the live count or a row group past its batch)
+  return before the row status scan on every route, switch on or off. The
+  union stays opt-in until its device identity and the served C8 timing are
+  recorded on the tree that serves; off runs per-chunk routed experts.
+- `STRIX_MOE_WINDOW_SINGLE_READ=1` (default off) runs admitted 16- and 32-row
+  float routed windows with one block per CSR batch that reads its Q5_1 down
+  slice once for every row group of the batch, and the matching gate/up
+  schedule. Per-row arithmetic and slot order are unchanged. It stays opt-in
+  under the same two receipts; off runs the grid with one block per possible
+  row group.
+- `STRIX_MOE_WINDOW_SINGLETON` (default off; it acts only on single-read
+  windows, so it also needs `STRIX_MOE_WINDOW_SINGLE_READ=1`) lets a
+  single-read batch of one assignment, an expert routed by one row of the
+  round, skip the staged copy:
+  each lane reads its operands from the row and the gate/up results stay in
+  registers until the SiLU store, so the block has no shared-memory copy and
+  no barrier. Operands, expressions and their order are the staged form's;
+  the down form runs the staged body itself (one shared macro body, one row).
+  Each form branches before its weight loads, so nothing of the singleton path
+  stays live in the staged loop: down 199 VGPR, no scratch, occupancy 7 (the
+  incumbent's occupancy); gate/up keeps the incumbent's 256 VGPR, occupancy 5.
+  With `STRIX_MOE_R16_PROJECT_G=8|16` a 16-row step keeps that gate/up form and
+  says so once (strix-decline/v1); otherwise stderr prints
+  `moe-window-singleton active` once. Classified exact pending its device
+  identity receipt. It stays opt-in until that receipt and its timing receipt.
+- `STRIX_LM_HEAD_COHORT_ONE_PASS` (default off) runs a cohort head piece of
+  17 to 32 rows as one launch that reads each vocabulary row from memory once.
+  One launch covers at most 32 rows (four 8-row windows): a 64-row cohort head
+  is two launches and reads the head twice.
+  Four windows of BF16 rows do not fit a block's shared memory, so the block
+  restages one pair of windows per vocabulary group and runs the window
+  piece's body on each window. Every logit keeps the window piece's
+  expression order. Classified exact pending its device identity receipt; it
+  stays opt-in until that receipt and its timing receipt. The fused greedy
+  launch declines such a piece and the separate greedy launch reads the logits.
+- `STRIX_LM_HEAD_COHORT_A8_WMMA` (default off, FAST and TURBO runs only: the
+  resolved product tier, never inferred from other components) runs a cohort
+  head of 17 to 128 rows on the shared dense Q8_0 by A8 integer tile family in
+  launches of up to 64 rows, one read of the head per launch. A cohort takes it
+  only when every member admits it. It changes bits and has no quality gate
+  yet, so it stays opt-in. A row's logits then depend on the cohort size
+  (16 rows or fewer stay float), so its regime is "cohort head rows >= 17" and
+  its gate must run there. A registered low-bit head copy keeps its own route.
+- `STRIX_HC_COHORT_WMMA` (default off, FAST and TURBO runs only, every member
+  of the cohort agreeing) runs the hyper-connection step of a decode cohort
+  round of 12 or more rows on the prompt WMMA projection and output forms. The
+  rows of several sessions are normalized into one uniform-pitch staging
+  image, the WMMA forms run on that image, and one copy launch per 32 rows
+  stores each row's output and injection values. The staging image, weight
+  packs, low image, injection expansion and low-producer receipt belong to the
+  cohort: the cohort owner (the stream its windows share) reserves them once at
+  setup and releases them with itself, so a prompt prefilled on another stream
+  never shares them and the decode path never allocates. Normalized values keep their bits; low, injection and
+  output values take the WMMA arithmetic. It changes bits and has no quality
+  gate yet, so it stays opt-in; a round it does not admit runs the split-K
+  and lane-chain forms.
 - `STRIX_MTP_DRAFT_BATCH_SPLIT` (default on) partitions a served draft round
   above eight members into balanced physical batches when the shared draft
   batch is enabled. Every member keeps its own draft state and order, and

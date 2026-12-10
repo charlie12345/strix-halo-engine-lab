@@ -1,6 +1,7 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/levers.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/prefill_moe_policy.hpp"
@@ -17,6 +18,7 @@
 #include "core/lowprec_hip/q8_wmma_operand.hpp"
 #include "strix/moe_route_bf16.hpp"
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
+#include "strix/moe/routed_window_batch.hpp"
 #include "moe_core/hip_h32.hpp"
 #include "strix/moe_a8_down_contract.hpp"
 #include "strix/qpf2k_defaults.hpp"
@@ -40,6 +42,8 @@
 #include <type_traits>
 #include <utility>
 #include <cstdio>
+#include <iostream>
+#include <string>
 #include <vector>
 #include <cstdlib>
 #include <cstring>
@@ -87,6 +91,14 @@ struct DeviceCsr {
     unsigned* summary; unsigned* offsets; unsigned* touched;
     unsigned* rows; unsigned* slots; unsigned* experts; unsigned* begins;
 };
+template<bool PackedBatches>
+__device__ __forceinline__ moe::RoutedWindowBatch window_batch(const DeviceCsr& csr, unsigned index) {
+    if constexpr(PackedBatches) return moe::unpack_routed_window_batch(csr.experts[index]);
+    else {
+        const unsigned begin=csr.begins[index];
+        return {csr.experts[index],begin,csr.begins[index+1U]-begin};
+    }
+}
 using strix::hip_check;
 __device__ int dot(int a,unsigned b,int acc) {
     return STRIX_HIP_SUDOT4(true,a,false,static_cast<int>(b),acc,false);
@@ -251,13 +263,15 @@ __device__ float divide_rne(float a,float b){return a/b;}
 // the serial A8 down activation quantizer on the block's 32-output group.
 // Chunk: Q4_K K blocks held in registers at once (fewer lets more waves stay resident;
 // each accumulator still adds its blocks in ascending order).
-template<unsigned G,bool Q5K,bool A8Down,unsigned Chunk=max_hidden/256U,class View=DeviceRows>
+template<unsigned G,bool Q5K,bool A8Down,unsigned Chunk=max_hidden/256U,class View=DeviceRows,bool PackedBatches=false>
 __global__ __launch_bounds__(256) void project_window(const unsigned char* gate,const unsigned char* up,View view,DeviceCsr csr,
     unsigned rows,unsigned hidden,unsigned outputs) {
+    // A dead batch block returns before the status scan; it returns in either order (moe::routed_window_block_live).
+    if(blockIdx.y>=csr.summary[2])return;
     unsigned failure=csr.summary[0];
     for(unsigned r=0;r<rows;++r)failure|=*view.status[r];
-    if((failure&~projection_nonfinite)||blockIdx.y>=csr.summary[2])return;
-    const auto begin=csr.begins[blockIdx.y],count=csr.begins[blockIdx.y+1U]-begin,expert=csr.experts[blockIdx.y];
+    if(failure&~projection_nonfinite)return;
+    const auto [expert,begin,count]=window_batch<PackedBatches>(csr,blockIdx.y);
     __shared__ __align__(16) signed char local_codes[G][max_hidden];
     __shared__ __align__(16) float local_deltas[G][max_hidden/32U];
     __shared__ __align__(16) int local_sums[G][max_hidden/32U];
@@ -387,13 +401,87 @@ __device__ unsigned down_q51_word(const unsigned char* block,unsigned first) {
     return result;
 }
 // Opt-in R16 projection: G-row activation staging, one weight load per expert batch.
-template<unsigned G,bool Q5K,bool A8Down>
+// Singleton (packed float batches): a batch of one assignment (moe::routed_window_singleton) stages nothing. Each
+// lane reads its two code words, sums and deltas per block from the row, and the two lane-0 results stay in
+// registers until the SiLU store, so the block has no LDS and no barrier. Operands, pair order and the epilogue
+// expression are the staged form's.
+template<unsigned G,bool Q5K,bool A8Down,bool PackedBatches=false,bool Singleton=false>
 __global__ __launch_bounds__(256) void project_window_split(const unsigned char* gate,const unsigned char* up,DeviceRows view,DeviceCsr csr,
     unsigned rows,unsigned hidden,unsigned outputs) {
+    static_assert(!Singleton||(PackedBatches&&!A8Down),"the singleton form belongs to the single-read float batches");
+    // A dead batch block returns before the status scan; it returns in either order (moe::routed_window_block_live).
+    if(blockIdx.y>=csr.summary[2])return;
     unsigned failure=csr.summary[0];
     for(unsigned r=0;r<rows;++r)failure|=*view.status[r];
-    if((failure&~projection_nonfinite)||blockIdx.y>=csr.summary[2])return;
-    const auto begin=csr.begins[blockIdx.y],count=csr.begins[blockIdx.y+1U]-begin,expert=csr.experts[blockIdx.y];
+    if(failure&~projection_nonfinite)return;
+    const auto [expert,begin,count]=window_batch<PackedBatches>(csr,blockIdx.y);
+    if constexpr(Singleton) {
+        if(moe::routed_window_singleton(count)) {
+            // One row (count == 1): its codes, sums and deltas straight from the row, the staged loop's weight loads,
+            // pair order and epilogue. A separate path that returns: nothing of it stays live across the staged form
+            // (a shared m loop or prelude kept its values live there and spilled). The row operands stream
+            // one block ahead and a scheduling barrier closes each block, so the compiler cannot hoist every block's
+            // operands next to the register-resident weights. The path comes before the staged form's shared memory and
+            // indices and computes its own from an opaque copy of the thread index (same value, no instruction), so no
+            // index or weight offset is computed once for both paths and kept live in the staged form (that spilled).
+            unsigned thread=threadIdx.x;
+            asm volatile("" : "+v"(thread));
+            const unsigned lane=thread&31U,c=lane&7U,p=c/2U,h=c&1U,wave=thread/32U;
+            const unsigned out=blockIdx.x*32U+wave*4U+lane/8U,blocks=hidden/256U;
+            constexpr unsigned block_bytes=Q5K?176U:144U;
+            const auto offset=(static_cast<unsigned long long>(expert)*outputs+out)*blocks*block_bytes;
+            const unsigned g0=2U*p,g1=g0+1U;
+            constexpr unsigned max_blocks=max_hidden/256U;
+            const auto r=csr.rows[begin];
+            const signed char* codes=view.codes[r];const float* deltas=view.deltas[r];const int* sums=view.sums[r];
+            struct Operands{int4 a0,a1;int s0,s1;float d0,d1;};
+            const auto operands=[&](unsigned b){
+                return Operands{*reinterpret_cast<const int4*>(codes+b*256U+p*64U+h*16U),
+                    *reinterpret_cast<const int4*>(codes+b*256U+p*64U+32U+h*16U),
+                    sums[b*8U+g0],sums[b*8U+g1],deltas[b*8U+g0],deltas[b*8U+g1]};
+            };
+            float direct_acc[2]={};
+#pragma unroll 1
+            for(unsigned m=0;m<2U;++m) {
+                const unsigned char* w=(m==0U?gate:up)+offset;
+                uint4 staged_weights[Q5K?3U:2U][max_blocks];
+#pragma unroll
+                for(unsigned b=0;b<max_blocks;++b)if(b<blocks) {
+                    const auto* packed=w+b*block_bytes;
+                    staged_weights[0][b]=*reinterpret_cast<const uint4*>(packed);
+                    staged_weights[1][b]=*reinterpret_cast<const uint4*>(packed+(Q5K?48U:16U)+c*16U);
+                    if constexpr(Q5K)staged_weights[2][b]=*reinterpret_cast<const uint4*>(packed+16U+h*16U);
+                }
+                Operands next{};
+                if(blocks!=0U)next=operands(0U);
+                float acc=0.0F;
+#pragma unroll
+                for(unsigned b=0;b<max_blocks;++b)if(b<blocks) {
+                    const Operands now=next;
+                    if(b+1U<blocks)next=operands(b+1U);
+                    float pair;
+                    if constexpr(Q5K)pair=paired_q5k(staged_weights[0][b],staged_weights[1][b],staged_weights[2][b],p,
+                        now.a0,now.a1,now.s0,now.s1,now.d0,now.d1);
+                    else pair=paired(coefficient(staged_weights[0][b],staged_weights[1][b],p),now.a0,now.a1,
+                        now.s0,now.s1,now.d0,now.d1);
+                    acc=acc+pair;
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+                acc=acc+__shfl_xor(acc,2,32);
+                acc=acc+__shfl_xor(acc,4,32);
+                direct_acc[m]=acc;
+            }
+            // The staged epilogue of the one (row, slot), from the registers of the lanes that hold the results.
+            if(c==0U) {
+                const auto slot=csr.slots[begin];
+                const float g=direct_acc[0],u=direct_acc[1];
+                const float silu=(g/(1.0F+expf(-g)))*u;
+                view.output[r][(slot*2U)*outputs+out]=silu;view.output[r][(slot*2U+1U)*outputs+out]=u;
+                if(nonfinite(g)||nonfinite(u)||nonfinite(silu))atomicOr(view.status[r],projection_nonfinite);
+            }
+            return;
+        }
+    }
     __shared__ __align__(16) signed char local_codes[G][max_hidden];
     __shared__ __align__(16) float local_deltas[G][max_hidden/32U];
     __shared__ __align__(16) int local_sums[G][max_hidden/32U];
@@ -1763,6 +1851,11 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
     const auto active_rows = active ? active : count;
     const bool wmma = wmma_window_enabled() && (a8 || !wide) && wmma_window_supported(request.shape.hidden, request.shape.rows,
         active_rows, request.gate_type, request.up_type, window.down_type);
+    if(window.single_read && (!moe::routed_window_single_read_supported(count,!a8,wmma) ||
+        request.gate_type!=12U || request.up_type!=12U))
+        throw std::invalid_argument("single-read window requires narrow Q4_K gate/up and float down");
+    if(window.singleton_direct && !window.single_read)
+        throw std::invalid_argument("the singleton form requires the single-read window");
     if(wmma) hip::arch::require_current_device(hip::arch::LaunchRequirement::Rdna3Layout);
     static const unsigned r16_project_g=[] {
         const char* value=::strix::levers::raw("STRIX_MOE_R16_PROJECT_G");
@@ -1785,7 +1878,8 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
         // Float Q5_1 down stages a bounded number of assignments per CTA.
         // Repeated expert slots can outnumber live rows in an uncapped batch.
         const auto batch_cap=step16?16U:8U;
-        enqueue_prologue(request,v,count,clear_words,stream,active,wmma?wmma_batch:a8?batch_cap:std::min(batch_cap,live_rows));
+        enqueue_prologue(request,v,count,clear_words,stream,active,wmma?wmma_batch:a8?batch_cap:std::min(batch_cap,live_rows),
+            window.single_read);
     } else {
         // Wide cohort union: every row column into the workspace table region (q51_known_rows::ScratchLayout::tables),
         // then the narrow launches' kernels over the device columns.
@@ -1851,6 +1945,40 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
             return;
         }
         constexpr bool table_rows=std::is_same_v<View,DeviceRowsTable>;
+        if constexpr(!table_rows) {
+            if(window.single_read) {
+                // The 16-row step's G16 / G8 gate/up forms take precedence over the singleton gate/up form (same bits;
+                // the down kernel keeps the singleton form). Say once which gate/up form ran, so a receipt of the
+                // singleton arm names the effective form (strix-decline/v1), and once when the singleton form ran.
+                if(window.singleton_direct && step16 && r16_project_g!=4U) {
+                    static std::atomic<bool> noted{false};
+                    if(!noted.exchange(true))
+                        ::strix::profile::record_decline({"STRIX_MOE_WINDOW_SINGLETON","1",
+                            std::string("gate/up project_window G")+std::to_string(r16_project_g)+" (down: singleton)",
+                            ::strix::profile::DeclineOrigin::backend,"",
+                            "STRIX_MOE_R16_PROJECT_G selects the 16-row step's gate/up form"},std::cerr);
+                } else if(window.singleton_direct) {
+                    static std::atomic<bool> witnessed{false};
+                    if(!witnessed.exchange(true))
+                        std::fprintf(stderr,"moe-window-singleton active gate/up=singleton down=singleton rows=%u\n",count);
+                }
+                if(step16 && r16_project_g==16U) {
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_window<16U,false,false,max_hidden/256U,View,true>),
+                        project_grid,dim3(256),0,stream,gate,up,view,p.csr,count,request.shape.hidden,request.shape.rows);
+                } else if(step16 && r16_project_g==8U) {
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_window_split<8U,false,false,true>),
+                        project_grid,dim3(256),0,stream,gate,up,view,p.csr,count,request.shape.hidden,request.shape.rows);
+                } else if(window.singleton_direct) {
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_window_split<4U,false,false,true,true>),
+                        project_grid,dim3(256),0,stream,gate,up,view,p.csr,count,request.shape.hidden,request.shape.rows);
+                } else {
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_window_split<4U,false,false,true>),
+                        project_grid,dim3(256),0,stream,gate,up,view,p.csr,count,request.shape.hidden,request.shape.rows);
+                }
+                hip_check(hipGetLastError(),"A8 window single-read gate/up");
+                return;
+            }
+        }
         // Keep the full-owner group sizes. Padded float R4/R8 with at most
         // two live rows can reuse the R2 form after the prologue caps batches.
         const auto by_width=[&](auto&& body) {

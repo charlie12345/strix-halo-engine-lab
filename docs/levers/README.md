@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 2019. Undocumented: 948. Unreferenced candidates: 202.
+Switches: 2025. Undocumented: 948. Unreferenced candidates: 202.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -1030,6 +1030,7 @@ Removal candidates, not proven dead.
 | `STRIX_HCW_NORMFREE_CHECK` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_HCW_OUTPUT` | text | site | unclassified | `docs/engine/prefill/prefill-numerical-profile.md` |
 | `STRIX_HC_C1_INJECT_NORM` | flag | off | exact | `docs/optimizations.md` |
+| `STRIX_HC_COHORT_WMMA` | flag | off | fast | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_HC_LANE_CHAIN_REGS` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HC_LANE_RING` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_HC_LANE_SPLIT` | integer | site | unclassified | `docs/decisions/decision-register.md` |
@@ -1231,8 +1232,10 @@ Removal candidates, not proven dead.
 | `STRIX_IU4_SCALAR_X` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_IU4_TAP_DIR` | text | site | unclassified | `docs/engine/lowbit-calibration.md` |
 | `STRIX_KNOWN_PREFIX_DEVICE_GREEDY` | flag | on | unclassified | **UNDOCUMENTED** |
+| `STRIX_LM_HEAD_COHORT_A8_WMMA` | flag | off | fast | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_LM_HEAD_COHORT_HALVES` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_LM_HEAD_COHORT_LEAN` | flag | off | unclassified | `docs/engine/optimization-table.md` |
+| `STRIX_LM_HEAD_COHORT_ONE_PASS` | flag | off | exact | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_LM_HEAD_COHORT_WINDOW_PIECES` | flag | on | unclassified | `docs/getting-started/engine-reference.md` |
 | `STRIX_LM_HEAD_FUSED_GREEDY` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_LM_HEAD_ROWS_GREEDY` | flag | on | unclassified | `docs/getting-started/engine-reference.md` |
@@ -1469,6 +1472,8 @@ Removal candidates, not proven dead.
 | `STRIX_MOE_W4A4_ARM` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_MOE_W4A4_IMAGE` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_MOE_W4A4_SMOOTH` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
+| `STRIX_MOE_WINDOW_SINGLETON` | flag | off | exact | `docs/engine/scheduling/multi-request-cohort.md` |
+| `STRIX_MOE_WINDOW_SINGLE_READ` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_MOE_WINDOW_WMMA` | flag | off | unclassified | `docs/engine/scheduling/multi-request-cohort.md` |
 | `STRIX_MTP_ACTIVE_ROWS` | number | site | unclassified | `docs/decisions/decision-register.md` |
 | `STRIX_MTP_BATCH_JOINT` | flag | off | unclassified | `docs/README.md` |
@@ -1668,6 +1673,7 @@ Removal candidates, not proven dead.
 | `STRIX_PROBE_STAGED` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_PROBE_STAGED_READY` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_PROBE_SYNC` | flag | on | diagnostic | `docs/engine/transport/communicator.md` |
+| `STRIX_PROMPT_A8_ENVELOPE_MIN_ROWS` | integer | site | fast | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_PROMPT_BATCH` | flag | on | unclassified | `docs/README.md` |
 | `STRIX_PROMPT_BATCH_AUTO` | text | site | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_PROMPT_BATCH_AUTO_QUEUE` | text | site | unclassified | `docs/engine/prefill/prompt-batch.md` |

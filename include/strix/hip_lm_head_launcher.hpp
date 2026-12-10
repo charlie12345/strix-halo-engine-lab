@@ -24,6 +24,9 @@ struct HipLmHeadLauncherConfig {
     // Known-window rows kernel: 0 = staged rows kernel, 1/2 = lean rows kernel with 1/2 logits
     // per wave (same per-logit arithmetic and trees; STRIX_LM_HEAD_ROWS_LEAN).
     std::uint32_t rows_lean = 0;
+    // FAST / TURBO only (the tier resolver sets it; EXACT never does): cohort heads of 17..128 rows may run on the
+    // shared dense Q8_0 x A8 integer tile family when STRIX_LM_HEAD_COHORT_A8_WMMA=1 (bit-changing, default off).
+    bool cohort_rows_a8_wmma = false;
 };
 
 // Dense rows GEMV through the head family's weight traits, raw device pointers (no execution contract):

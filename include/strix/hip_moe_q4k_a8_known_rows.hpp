@@ -73,7 +73,8 @@ struct PrologueRowsTable {
 // failures are only in row status: consumers must check status as well.
 // active (0 = rows): only the first active rows enter the expert union (CSR); the rest are still cleared,
 // route-checked and quantized.
-void enqueue_prologue(const Request&, const PrologueRows&, unsigned rows, unsigned clear_words, hipStream_t, unsigned active = 0, unsigned batch_cap = 8);
+void enqueue_prologue(const Request&, const PrologueRows&, unsigned rows, unsigned clear_words, hipStream_t,
+    unsigned active = 0, unsigned batch_cap = 8, bool packed_batches = false);
 // The same prologue over a wide cohort union's device tables (rows up to max_cohort_union_rows).
 void enqueue_prologue(const Request&, const PrologueRowsTable&, unsigned rows, unsigned clear_words, hipStream_t, unsigned active = 0, unsigned batch_cap = 8);
 // Window-owned rows: route weights and the per-row FP32 region zeroed by the
@@ -84,6 +85,8 @@ struct WindowRows {
     std::uint32_t down_type = 0;
     DeviceBytes down_weights{};
     std::array<DeviceBytes, max_cohort_union_rows> down_codes{}, down_deltas{}, down_sums{}, rawdots{};
+    bool single_read = false; // Narrow Q4_K gate/up with the float Q5_1 down consumer.
+    bool singleton_direct = false; // single_read only: one-assignment batches read their row directly (same bits).
 };
 // Complete window producer: one prologue launch (rows plus the device CSR
 // build into the workspace: complete stable (row,slot) grouping, so no

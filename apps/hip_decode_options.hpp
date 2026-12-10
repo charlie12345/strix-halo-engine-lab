@@ -19,6 +19,7 @@
 #include "qwen_prefill_options.hpp"
 #include "strix/decode_execution_options.hpp"
 #include "strix/known_prefill_limits.hpp"
+#include "strix/q51_known_rows.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include "strix/ple_reclaim.hpp"
 #include "strix/decode_numerical_profile.hpp"
@@ -5518,7 +5519,13 @@ inline OptimizationProfileResolution resolve_capability_profile(
             qsa_shape::prefill_eight_heads(model.attention_heads, model.kv_heads, model.head_dim);
         result.prompt_capability_receipt = qwen_lever::prompt_receipt(true, prompt, options.prompt_grouped_moe);
         if (a8_envelope_pending) result.prompt_capability_receipt += " moe_union=a8-envelope-gate-v2-pending";
-        if (options.prompt_grouped_moe && a8)   // declined rows: the A8 row launcher
+        // Step scope (STRIX_PROMPT_A8_ENVELOPE_MIN_ROWS, the same reader as the known prefill plan): a scoped union
+        // runs the envelope only on full-T steps of at least that many rows and the A8 row launcher below it.
+        const std::uint32_t a8_envelope_min_rows = q51_known_rows::a8_envelope_min_rows_requested();
+        if (options.prompt_grouped_moe && a8 && a8_envelope_min_rows != 0U)
+            result.prompt_capability_receipt += " moe_union=a8-envelope-scoped a8_envelope_min_rows=" +
+                std::to_string(a8_envelope_min_rows) + " a8_envelope_below=a8-rows";
+        else if (options.prompt_grouped_moe && a8)   // declined rows: the A8 row launcher
             result.prompt_capability_receipt += auto_wmma && a8_union_envelope ?
                 " moe_union=a8-envelope moe_wmma_regime=a8-all-lengths" : " moe_union=a8-envelope";
         if (options.prompt_grouped_moe && a8 && a8_envelope_gate)

@@ -5511,6 +5511,30 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         -fhip-fp32-correctly-rounded-divide-sqrt)
     set_target_properties(strix_tiled_core PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
     target_link_libraries(strix_tiled_core PUBLIC "${STRIX_HIP_RUNTIME_LIBRARY}")
+    # Compiled launches of rot-lut4-g32-v1 / rot-lut6-g32-v1 matrices (row decode, batch decode, prefill) and the upload
+    # of a pack entry. Its own library: nothing links it but its bench, so no engine binary or default changes.
+    add_library(strix_hip_rot_lut STATIC src/hip_rot_lut_launcher.hip)
+    target_include_directories(strix_hip_rot_lut PUBLIC src include PRIVATE "${STRIX_HIP_INCLUDE_DIR}")
+    target_compile_options(strix_hip_rot_lut PRIVATE
+        -O3 ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
+    set_target_properties(strix_hip_rot_lut PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+    target_link_libraries(strix_hip_rot_lut PUBLIC strix-weight "${STRIX_HIP_RUNTIME_LIBRARY}")
+    strix_target_warnings(strix_hip_rot_lut)
+    # Device qualification and timing of a rot-lut pack through that launcher (no model); --synthetic is its fixture.
+    add_executable(strix-hip-rot-lut-pack-bench tools/bench/hip_rot_lut_pack_bench.hip)
+    set_target_properties(strix-hip-rot-lut-pack-bench PROPERTIES
+        HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+    target_include_directories(strix-hip-rot-lut-pack-bench PRIVATE include src "${STRIX_HIP_INCLUDE_DIR}")
+    target_compile_options(strix-hip-rot-lut-pack-bench PRIVATE -fno-fast-math -ffp-contract=off)
+    target_link_libraries(strix-hip-rot-lut-pack-bench PRIVATE strix_hip_rot_lut)
+    strix_target_warnings(strix-hip-rot-lut-pack-bench)
+    if(BUILD_TESTING)
+        add_test(NAME strix-hip-rot-lut-pack-bench-synthetic
+                 COMMAND ${CMAKE_COMMAND} -DBENCH=$<TARGET_FILE:strix-hip-rot-lut-pack-bench>
+                         -DDIR=${CMAKE_CURRENT_BINARY_DIR}/rot-lut-pack-synthetic
+                         -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/RotLutPackSynthetic.cmake)
+        set_tests_properties(strix-hip-rot-lut-pack-bench-synthetic PROPERTIES LABELS "hip;core" SKIP_REGULAR_EXPRESSION "SKIP no HIP device")
+    endif()
 
     add_executable(strix-inkling2-mini-hip apps/inkling2_mini_hip.hip)
     target_link_libraries(strix-inkling2-mini-hip PRIVATE strix_tiled_core strix_hip_runtime strix_inkling2_mini_checkpoint strix_core strix_serve strix_device_hip

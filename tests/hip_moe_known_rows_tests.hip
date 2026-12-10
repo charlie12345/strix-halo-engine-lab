@@ -11,6 +11,7 @@
 #include "strix/hip_setup_quiescence.hpp"
 #include "strix/deferred_moe_status.hpp"
 #include "strix/moe_plan.hpp"
+#include "strix/moe_q4k_a8_contract.hpp"
 #include "q51_grouped_down_oracle.hpp"
 
 #include <hip/hip_runtime.h>

@@ -8,6 +8,7 @@
 
 #include "strix/env_flags.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/session/embed_splice.hpp"
 #include "strix/serve/mixed_forward.hpp"
 #include "strix/session/prefill_arena.hpp"
 #include "strix/serve/lane_state_file.hpp"
@@ -673,6 +674,15 @@ public:
         if (first && lane < generations_.size()) generations_[lane] = {};
         if (prefill_policy_) prefill_policy_(*decoder_, scope, first);
         withdraw();  // a prefill call replaces the decoder's score rows: no verify window stays readable
+        if constexpr (kEmbedRows) {
+            if (lane < lane_embeds_.size() && lane_embeds_[lane]) {
+                const auto run = session::resolve_embed_run(tokens, lane_embeds_[lane], {Decoder::embed_width()});
+                prefill_top_ = decoder_->prefill_slot_spliced(lane, run.tokens, first, scope.final, run.splice);
+                if (lease) lease->complete();
+                if (emits_first_ && scope.final) prefill_lane_ = lane;
+                return;
+            }
+        }
         if constexpr (kEmitsFirst) {
             if (emits_first_) {
                 // The window is now this lane's prefill at row 0.
@@ -700,6 +710,7 @@ public:
     // Grouped whole prompts: emits-first decoders through prefill_group_first (capacity capped at the lanes), plain-route
     // decoders through prefill_slots; else the backend defaults (no grouping, the solo loop).
     [[nodiscard]] PrefillGroupCapacity prompt_group_capacity() const override {
+        if (has_embed_lanes()) return PrefillGroupCapacity::refused("embedding-rows-solo-prefill");
         if constexpr (kStepped) {
             // one resumable prefill task per engine: a group never runs while a lane's prompt task is open
             if (emits_first_ && stepped_.any_open()) return PrefillGroupCapacity::refused("stepped-prompt-open");
@@ -738,6 +749,9 @@ public:
         return prompt_route_class(rows);
     }
     void prefill_group(std::span<const CohortPrompt> members) override {
+        if (has_embed_lanes()) {
+            throw std::invalid_argument("fixed KV cohort: embedding rows require independent prompt pieces");
+        }
         if constexpr (kGroups) {
             if (emits_first_) {
                 auto lease = lease_prefill_group(members);
@@ -813,6 +827,7 @@ public:
     [[nodiscard]] PhaseProgram phase_program() const override { return phase_; }
 
     [[nodiscard]] ForwardPromptRows forward_prompt_rows() const override {
+        if (has_embed_lanes()) return {};
         if constexpr (kCoForward) {
             if (emits_first_ && lanes_ > 1U) return decoder_->co_forward_limits();
         } else {
@@ -822,11 +837,13 @@ public:
     }
 
     [[nodiscard]] bool co_forward_prompt_eligible(const CohortPrefillScope& scope) const override {
+        if (has_embed_lanes()) return false;
         if constexpr (kCoForward) return decoder_->co_forward_prompt_eligible(scope);
         return phase_.enabled;
     }
 
     [[nodiscard]] std::size_t packable_prompt_prefix(std::span<const CohortPrompt> members) const override {
+        if (has_embed_lanes()) return 0U;
         if constexpr (kPackedPromptPieces)
             return phase_prompt_prefix(members, prompt_group_capacity().single_pass());
         return 0U;
@@ -1180,6 +1197,7 @@ public:
 
     // The most rows (pending token plus drafts) of a lane's group: the decoder's window bound, else one row.
     [[nodiscard]] std::uint32_t max_window(std::uint32_t lane) const override {
+        if (lane < lane_embeds_.size() && lane_embeds_[lane]) return 1U;
         if constexpr (kWindows || kMixed) {
             const auto cap = std::max<std::uint32_t>(decoder_->max_slot_window(), 1U);
             if constexpr (requires(const Decoder& decoder) { decoder.max_slot_window(lane); })
@@ -1198,11 +1216,13 @@ public:
     // Prompt windows: a decoder that starts a fresh sequence without rows serves prompts as kept windows of its
     // mixed verify (the same pass, so a window's bits are its lone window's).
     [[nodiscard]] bool supports_prompt_windows() const override {
+        if (has_embed_lanes()) return false;
         if constexpr (kPromptWindows) return max_batch_verify_rows() >= 2U;
         else return false;
     }
 
     [[nodiscard]] bool begin_prompt_window(std::uint32_t lane) override {
+        if (has_embed_lanes()) return false;
         if constexpr (kPromptWindows) {
             if (lane >= lanes_) return false;
             discard_staged();  // before any backend work, as prefill does
@@ -1455,6 +1475,7 @@ public:
         if (lanes_binding_) lanes_binding_->seed(drafter);
     }
     [[nodiscard]] bool lane_speculation_ready(std::uint32_t lane) const override {
+        if (lane < lane_embeds_.size() && lane_embeds_[lane]) return false;
         return lanes_binding_ ? lanes_binding_->ready(lane) : CohortBackend::lane_speculation_ready(lane);
     }
 
@@ -1509,6 +1530,7 @@ public:
             if (staged_) pending_releases_.push_back(lane);  // released once the stage is resolved
             else release_slot(lane);
         }
+        if (lane < lane_embeds_.size()) lane_embeds_[lane].reset();
     }
 
     // A decoder with propose_slot may still decline at run time (device_drafts() const -> bool, e.g. no drafter loaded).
@@ -1850,6 +1872,17 @@ public:
         }
     }
 
+    [[nodiscard]] bool supports_embed_rows() const override { return kEmbedRows; }
+    void bind_lane_embeds(std::uint32_t lane, std::shared_ptr<const session::EmbedTable> table) override {
+        if constexpr (kEmbedRows) {
+            if (lane >= lanes_) throw std::invalid_argument("fixed KV cohort: invalid embedding lane");
+            if (lane_embeds_.empty()) lane_embeds_.resize(lanes_);
+            lane_embeds_[lane] = std::move(table);
+        } else {
+            CohortBackend::bind_lane_embeds(lane, std::move(table));
+        }
+    }
+
     void bind_lane(std::uint32_t lane, std::uint64_t request_id, std::span<const std::uint32_t> traits) override {
         if constexpr (kBinds) {
             before_work();
@@ -2008,6 +2041,14 @@ private:
         { decoder.prefill_slot_first(std::uint32_t{}, tokens, bool{}) } -> std::convertible_to<std::uint32_t>;
     };
     static constexpr bool kStepped = kEmitsFirst && SteppedPromptDecoder<Decoder>;
+    static constexpr bool kEmbedRows = requires(Decoder& decoder, std::span<const std::uint32_t> tokens,
+                                               const session::EmbedSplice& splice) {
+        { Decoder::embed_width() } -> std::convertible_to<unsigned>;
+        { decoder.prefill_slot_spliced(0U, tokens, true, true, splice) } -> std::convertible_to<unsigned>;
+    };
+    [[nodiscard]] bool has_embed_lanes() const {
+        return std::ranges::any_of(lane_embeds_, [](const auto& table) { return static_cast<bool>(table); });
+    }
     static constexpr bool kPlainPrefill = requires(Decoder& decoder, std::span<const std::uint32_t> tokens) {
         decoder.prefill_slot(std::uint32_t{}, tokens, bool{});
     };
@@ -3009,6 +3050,7 @@ private:
     // emits-first: the lane of the last prefill call and its first id, valid until the next backend call; kept apart
     // from the verify window, so a commit right after a prefill is refused.
     std::uint32_t prefill_lane_ = kNoLane, prefill_top_ = 0;
+    std::vector<std::shared_ptr<const session::EmbedTable>> lane_embeds_;
     SteppedPrompts stepped_;  // kStepped: the lanes' open whole-prompt tasks and held continuations
     // The last grouped prefill: member lanes in score row order (kNoLane = released since) and their first ids.
     std::vector<std::uint32_t> group_lanes_, group_tops_, group_slots_;

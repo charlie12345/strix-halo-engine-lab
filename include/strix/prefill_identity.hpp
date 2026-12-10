@@ -86,6 +86,12 @@ inline constexpr std::array<PrefillOptionInfo, static_cast<unsigned>(PrefillOpti
 inline constexpr unsigned kPrefillGdnChunkRev3 = 1U << 6U;
 inline constexpr unsigned kPrefillGdnChunkRev4 = 1U << 30U;
 inline constexpr unsigned kPrefillIndexScoreTall = 1U << 31U;
+// Variant bits of governed candidates (never set without their option bit; normalize_prefill_options clears them):
+// STRIX_PREFILL_INDEX_SCORE_WMMA=3 (panel) / 4 (tall): native C-chained K16 WMMA accumulation, identity idxscore16c-v1
+// (FAST/TURBO candidate); STRIX_PREFILL_QSA_THRESHOLD=2: per-row mixed-band threshold slices, qsa-threshold-mixed-v1
+// (same selections as the dense route; a candidate of the qsa_threshold option).
+inline constexpr unsigned kPrefillIndexScoreChain = 1U << 29U;
+inline constexpr unsigned kPrefillQsaThresholdMixed = 1U << 28U;
 inline constexpr unsigned gdn_chunk_revision(unsigned mask) {
     if (mask & kPrefillGdnChunkRev4) return 4U;
     return mask & kPrefillGdnChunkRev3 ? 3U : 2U;
@@ -98,7 +104,7 @@ inline constexpr unsigned prefill_option_bit(PrefillOption option) {
 }
 static_assert(prefill_option_bit(PrefillOption::qsa_attend_tr8) == (1U << 7U));
 static_assert(prefill_option_bit(PrefillOption::prompt_packet) == (1U << 8U));
-static_assert(static_cast<unsigned>(PrefillOption::count) < 30U);
+static_assert(static_cast<unsigned>(PrefillOption::count) < 27U); // option bits stay below the variant bits 28..31
 // Only qualified options join the default mask. Candidates require an explicit opt-in.
 inline constexpr unsigned kPrefillOptionsReady = prefill_option_bit(PrefillOption::hc_output_wmma);
 inline constexpr unsigned kPrefillOptionsCandidates = prefill_option_bit(PrefillOption::index_proj_wmma) |
@@ -145,9 +151,11 @@ inline unsigned normalize_prefill_options(unsigned mask) {
     if (!(mask & prefill_option_bit(PrefillOption::gdn_fp16_chunk)))
         mask &= ~(kPrefillGdnChunkRev3 | kPrefillGdnChunkRev4 | prefill_option_bit(PrefillOption::gdn_gates_f16));
     if (!(mask & prefill_option_bit(PrefillOption::index_score_wmma)))
-        mask &= ~(kPrefillIndexScoreTall | prefill_option_bit(PrefillOption::qsa_threshold));
+        mask &= ~(kPrefillIndexScoreTall | kPrefillIndexScoreChain | prefill_option_bit(PrefillOption::qsa_threshold));
     if (mask & kPrefillIndexScoreTall) mask &= ~prefill_option_bit(PrefillOption::qsa_threshold);
-    return mask & (kPrefillOptionsReady | kPrefillOptionsCandidates | kPrefillGdnChunkRev3 | kPrefillGdnChunkRev4 | kPrefillIndexScoreTall);
+    if (!(mask & prefill_option_bit(PrefillOption::qsa_threshold))) mask &= ~kPrefillQsaThresholdMixed;
+    return mask & (kPrefillOptionsReady | kPrefillOptionsCandidates | kPrefillGdnChunkRev3 | kPrefillGdnChunkRev4 |
+        kPrefillIndexScoreTall | kPrefillIndexScoreChain | kPrefillQsaThresholdMixed);
 }
 
 // Command line: --prefill-exact-fp16 and --prefill-disable a,b. Call before the first prefill (the mask is read per call).
@@ -192,12 +200,18 @@ inline unsigned resolve_prefill_options(Get get, bool exact = false, unsigned di
         const bool gdn = i == static_cast<unsigned>(PrefillOption::gdn_fp16_chunk);
         const bool rev3 = gdn && value && std::string_view(value) == "3";
         const bool rev4 = gdn && value && std::string_view(value) == "4";
-        const bool tall = i == static_cast<unsigned>(PrefillOption::index_score_wmma) && value && std::string_view(value) == "2";
-        if (value && (std::string_view(value) == "1" || rev3 || rev4 || tall) && (kPrefillOptionsCandidates & bit) && !(disabled & bit)) {
+        const bool score = i == static_cast<unsigned>(PrefillOption::index_score_wmma) && value;
+        const bool tall = score && (std::string_view(value) == "2" || std::string_view(value) == "4");
+        const bool chain = score && (std::string_view(value) == "3" || std::string_view(value) == "4");
+        const bool mixed = i == static_cast<unsigned>(PrefillOption::qsa_threshold) && value && std::string_view(value) == "2";
+        if (value && (std::string_view(value) == "1" || rev3 || rev4 || tall || chain || mixed) && (kPrefillOptionsCandidates & bit) &&
+            !(disabled & bit)) {
             mask |= bit;
             if (rev3) mask |= kPrefillGdnChunkRev3;
             if (rev4) mask |= kPrefillGdnChunkRev4;
             if (tall) mask |= kPrefillIndexScoreTall;
+            if (chain) mask |= kPrefillIndexScoreChain;
+            if (mixed) mask |= kPrefillQsaThresholdMixed;
         }
         if (!envcfg::parse_flag(value, true, EnvFlagMatch::exact)) mask &= ~bit;
     }
@@ -272,8 +286,12 @@ inline std::string prefill_identity_name(unsigned mask, std::uint32_t qsa_budget
                 name += "gdnchunk16c64-v1";
             else if (i == static_cast<unsigned>(PrefillOption::gdn_fp16_chunk) && (mask & kPrefillGdnChunkRev3))
                 name += "gdnchunk16r3";
+            else if (i == static_cast<unsigned>(PrefillOption::index_score_wmma) && (mask & kPrefillIndexScoreChain))
+                name += mask & kPrefillIndexScoreTall ? "idxscore16c-tall-v1" : "idxscore16c-v1";
             else if (i == static_cast<unsigned>(PrefillOption::index_score_wmma) && (mask & kPrefillIndexScoreTall))
                 name += "idxscore16-tall-v1";
+            else if (i == static_cast<unsigned>(PrefillOption::qsa_threshold) && (mask & kPrefillQsaThresholdMixed))
+                name += "qsa-threshold-mixed-v1";
             else name += kPrefillOptions[i].tag;
         }
     if (qsa_budget) name += "+qsab" + std::to_string(qsa_budget);

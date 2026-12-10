@@ -42,8 +42,16 @@ NUMERICAL_TIERS = {"exact", "fast", "turbo"}
 SITE_TIERS = {
     # docs/engine/serving/serving.md: native EXACT R1 scratch is reused after completion.
     "STRIX_MTP_SERIAL_SCRATCH_POOL": "exact",
+    # docs/measured-gains.md (Nemotron: paired multiply-add issue in the exact rows tiles): issue schedule only, the
+    # same products and ascending additions per accumulator; rows-linear device gate and committed digests equal.
+    "STRIX_G4_ROWS_VOPD": "exact",
     # tests/hip_q8_rows_projection_tests.hip shared_down_short_k_fixture: the K=512 rows schedule equals the generic one.
     "STRIX_Q8_ROWS_SHORT_K": "exact",
+    # docs/engine/prefill/index-score-wmma.md: the paired index-score schedule has the single schedule's bits.
+    "STRIX_QSA_INDEX_PAIRED": "exact",
+    # docs/engine/qsa-committed-pool.md: window maxima selection (select_row_body) and packed BF16 window-pool keys.
+    "STRIX_QSA_WINDOW_SELECT": "exact",
+    "STRIX_QSA_WINDOW_POOL_BF16": "exact",
     # C1 schedule candidates preserve the bound projection's reduction order.
     "STRIX_Q8_C1_HEAD": "exact",
     "STRIX_Q8_C1_HC": "exact",
@@ -59,6 +67,20 @@ SITE_TIERS = {
     "STRIX_COHORT_EXACT_WEIGHT_REUSE": "exact",
     # docs/getting-started/engine-reference.md: GDN window columns retain identical outputs and state.
     "STRIX_GDN_ROW_SPAN_COLUMNS": "exact",
+    # tests/recur_gdn_commit_span_tests.cpp: every unit runs once and each head's update is the per-layer commit's;
+    # device comparison: STRIX_GDN_COMMIT_SPANS_CHECK.
+    "STRIX_GDN_COMMIT_SPANS": "exact",
+    "STRIX_GDN_COMMIT_SPANS_LAYERS": "exact",
+    "STRIX_GDN_COMMIT_SPANS_GROUPS": "exact",
+    # docs/engine/recurrent-state.md: a 16-bit stored recurrent state changes bits (FAST and TURBO admit it); the
+    # window rounding cadence of that state trades more bits and is refused outside TURBO
+    # (include/strix/recurrent_state_policy.hpp require_recurrent_state_tier).
+    "STRIX_RECURRENT_STATE": "fast",
+    "STRIX_RECURRENT_STATE_ACCUM": "turbo",
+    # tests/recur_gdn_out_prologue_tests.cpp: the 4-lane norm is the serial halving tree; device comparison:
+    # STRIX_QPF2K_GDN_OUT_PROLOGUE_CHECK.
+    "STRIX_QPF2K_GDN_OUT_PROLOGUE": "exact",
+    "STRIX_QPF2K_GDN_OUT_PROLOGUE_BYTES": "exact",
     # docs/decisions/decision-register.md X-007: bit-exact split-K normalized rows.
     "STRIX_HC_ROWS_FUSED_NORM": "exact",
     # docs/optimizations.md#qwen-qsa: exact stages and batch scheduling.
@@ -91,6 +113,7 @@ SITE_TIERS = {
     # docs/optimizations.md: the CUDA GQA batch requires the TURBO W8A8 row-band image.
     "STRIX_CUDA_GQA_WIDE_PROJECTION_BATCH": "turbo",
     "STRIX_HC_LOADS_AHEAD": "exact",
+    "STRIX_HC_C1_INJECT_NORM": "exact",
     "STRIX_MOE_WAVE_AHEAD": "exact",
 }
 

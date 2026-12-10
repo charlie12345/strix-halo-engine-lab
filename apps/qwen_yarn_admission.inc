@@ -37,12 +37,15 @@ inline constexpr std::array yarn_environment_rules{
     // Bundle scheduling and projection controls add no rotary work.
     // Route validation separately excludes unqualified MTP arithmetic.
     YarnEnvironmentRule{"STRIX_QPF2K_T16K", YarnEnvironmentClass::nonrotary, ""},
+    YarnEnvironmentRule{"STRIX_QPF2K_T16K_SINGLE_PASS", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_QPF2K_INDEX_BATCH", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_QPF2K_EARLY_SETUP", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_EAGER_CODE_LOAD", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"HIP_ENABLE_DEFERRED_LOADING", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_PREFILL_INDEX_PROJ_WMMA", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_PREFILL_INDEX_SCORE_WMMA", YarnEnvironmentClass::nonrotary, ""},
+    // Paired index-score schedule: same score bits as the single schedule (docs/engine/prefill/index-score-wmma.md).
+    YarnEnvironmentRule{"STRIX_QSA_INDEX_PAIRED", YarnEnvironmentClass::nonrotary, "0|1"},
     // Candidate ON paths have not been audited for YaRN; OFF preserves existing arithmetic.
     YarnEnvironmentRule{"STRIX_PREFILL_PLE_ROWS_F16", YarnEnvironmentClass::off_switch, "0"},
     YarnEnvironmentRule{"STRIX_PREFILL_GDN_GATES_F16", YarnEnvironmentClass::off_switch, "0"},
@@ -178,6 +181,10 @@ inline constexpr std::array yarn_environment_rules{
     // Last-layer cache-only QSA step (strix/qsa_cache_only.hpp): its only rotary site is the k norm/rope of the
     // full step (norm_rope group/wave/per-set kernels under with_qwen_rotary) with the q / index-query heads left out.
     YarnEnvironmentRule{"STRIX_QSA_CACHE_ONLY", YarnEnvironmentClass::nonrotary, ""},
+    // Opt-in forms of that same cache-only step (the terminal-row cone launches it on a row prefix; the query skip
+    // names the q / index-query projections it may leave out): the same k norm/rope site, classified like the step.
+    YarnEnvironmentRule{"STRIX_QSA_FINAL_CONE", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_QSA_CACHE_ONLY_SKIP_Q", YarnEnvironmentClass::nonrotary, "0|1"},
     // Compact tiled-prefill memory controls choose where scores, maxima, rounded output images and terminal logits live; the score ring and
     // stage split reuse the same table-bound norm/RoPE, pool and scorer launches, so they add no rotary site.
     YarnEnvironmentRule{"STRIX_QPF2K_COMPACT_IMAGES", YarnEnvironmentClass::nonrotary, ""},
@@ -232,6 +239,10 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_QSA_POOL_SLAB", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_QSA_POOL_PACKED", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_QSA_WINDOW_POOLED", YarnEnvironmentClass::nonrotary, "0|1"},
+    // Window maxima selection and packed BF16 window-pool keys: selection over already-scored rows and a storage
+    // form of the already-rotated pooled keys (docs/engine/qsa-committed-pool.md).
+    YarnEnvironmentRule{"STRIX_QSA_WINDOW_SELECT", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_QSA_WINDOW_POOL_BF16", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_QSA_WINDOW_GROUPED", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_QSA_PREFILL_POOLED", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_QSA_POOLED_CHECK", YarnEnvironmentClass::nonrotary, "0|1"},
@@ -260,6 +271,14 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_PREFILL_MOE_MERGE_VEC", YarnEnvironmentClass::off_switch, "0|1"},
     YarnEnvironmentRule{"STRIX_QPF2K_WMMA_PIN", YarnEnvironmentClass::off_switch, "0|1"},
     YarnEnvironmentRule{"STRIX_QPF2K_HC_UPCOPY", YarnEnvironmentClass::off_switch, "0|1"},
+    // Residency-cached HC down/up weight packs: exact, no rotary work.
+    YarnEnvironmentRule{"STRIX_QPF2K_HC_WEIGHT_CACHE", YarnEnvironmentClass::off_switch, "0|1"},
+    // The cache's declared byte budget: an admission figure only.
+    YarnEnvironmentRule{"STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES", YarnEnvironmentClass::nonrotary, ""},
+    // Opt-in (code default OFF, "1" requests) until a device receipt: coalesced vec8 HC recompute loads and the GDN
+    // output/core16 tiled prefix. Load width and launch routing only, no rotary site.
+    YarnEnvironmentRule{"STRIX_QPF2K_HC_OUT16_VEC8", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_QPF2K_GDN_OUT_TILED_PREFIX", YarnEnvironmentClass::nonrotary, "0|1"},
     // Scratch placement only (setup reservation vs first-use allocation); the copied bytes are the same.
     YarnEnvironmentRule{"STRIX_QPF2K_HC_UPCOPY_SETUP", YarnEnvironmentClass::off_switch, "0|1"},
     // HC_LOW32=1 keeps the FP32 low tail store an out16 projection skips by default (no reader; same bits either way);

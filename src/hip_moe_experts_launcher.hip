@@ -6,6 +6,8 @@
 #include "strix/weight/decoder_format.hpp"
 #include "strix/iq4_nl.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
+#include "core/lowprec_hip/iu4r_row_dot.hpp"
+#include "strix/q6p_registry.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include "strix/numeric/bf16_bits.hpp"
@@ -1121,6 +1123,49 @@ void enqueue_deferred_moe_status(const std::uint32_t* local, DeferredMoeDomain d
     check_hip(hipGetLastError(),"publish deferred MoE first-error record");
 }
 
+struct H256RoutedBanks {
+    std::shared_ptr<const q6p::iu4::Tensor> gate, up, down;
+    explicit operator bool() const { return static_cast<bool>(gate); }
+};
+
+H256RoutedBanks h256_routed_banks(const HipMoeExpertsLauncherConfig& c, const RoutedTensors& t) {
+    if (t.fused_gate_up) return {};
+    const auto find = [&](const RuntimeTensorBinding* b, unsigned rows, unsigned columns) {
+        return q6p::iu4::find_q4_g64_h256(reinterpret_cast<const void*>(b->address), rows, columns, c.expert_count);
+    };
+    auto gate = find(t.gate.runtime, c.intermediate_size, c.hidden_size);
+    if (!gate) return {};
+    auto up = find(t.up.runtime, c.intermediate_size, c.hidden_size);
+    auto down = find(t.down.runtime, c.hidden_size, c.intermediate_size);
+    if (!up || !down || !c.wave_rows || c.hidden_size + c.hidden_size / 64ULL > 8ULL * c.intermediate_size)
+        throw std::invalid_argument("H256 A8 experts require three calibrated banks and the wave-rows workspace");
+    return {std::move(gate), std::move(up), std::move(down)};
+}
+
+template <typename Storage>
+void launch_h256_routed_rows(const HipMoeExpertsLauncherConfig& c, const H256RoutedBanks& banks,
+    const Storage* input, float* activation, const std::uint32_t* routes, const float* route_weights,
+    float* slots, float* output, const std::uint32_t* status) {
+    const auto H = c.hidden_size, I = c.intermediate_size, K = c.top_k, E = c.expert_count;
+    const auto stream = hip_execution_stream();
+    STRIX_HIP_LAUNCH_GGL(Wave32, wave_rows_stage_h256_a8_kernel<Storage>,
+        dim3(H / 256U), dim3(32), 0, stream, input, 0U, activation, 0U, H, status);
+    STRIX_HIP_LAUNCH_GGL(Wave32,
+        HIP_KERNEL_NAME(wave_rows_gate_up_kernel<1U, float, WeightKind::q4_k, false, kWaveLeafH256A8>),
+        dim3((I + 7U) / 8U, K), dim3(kThreads), 0, stream, activation, routes, banks.gate->base, banks.up->base,
+        H, I, E, slots, status);
+    // Each slot's unused up half is large enough for its A8 codes and scales.
+    STRIX_HIP_LAUNCH_GGL(Wave32, wave_rows_stage_h256_a8_kernel<float>,
+        dim3(I / 256U, K), dim3(32), 0, stream, slots, 2U * I, slots + I,
+        2U * I * static_cast<unsigned>(sizeof(float)), I, status);
+    STRIX_HIP_LAUNCH_GGL(Wave32,
+        HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<1U, WeightKind::q4_k, false, kWaveLeafH256A8>),
+        dim3((H + 7U) / 8U), dim3(kThreads), 0, stream, slots, routes, route_weights, K, banks.down->base,
+        I, H, E, output, status);
+    check_hip(hipGetLastError(), "HIP H256 A8 routed expert rows");
+    q6p::iu4::h256_a8_expert_launches.fetch_add(1U, std::memory_order_relaxed);
+}
+
 template <typename Storage>
 void launch_typed(
     const HipMoeExpertsLauncherConfig& config,
@@ -1129,7 +1174,8 @@ void launch_typed(
     const ExecutionBufferAddress& route_weights,
     const ExecutionBufferAddress& output,
     const ExecutionBufferAddress& temporary,
-    const RoutedTensors& tensors, const std::uint32_t* producer_status = nullptr) {
+    const RoutedTensors& tensors, const std::uint32_t* producer_status = nullptr,
+    const H256RoutedBanks& h256 = {}) {
     const auto* input =
         reinterpret_cast<const Storage*>(
             hidden.address);
@@ -1162,10 +1208,14 @@ void launch_typed(
 
     // moe-wave-rows: the per-slot sequence as three launches over all slots (gate+up, activation, ordered down);
     // the slot workspace follows the incumbent's [2I gate/up | H accumulation | status] block (wave_rows_slots_offset).
-    const bool wave_rows = config.wave_rows && !tensors.fused_gate_up &&
+    const bool wave_rows = h256 || (config.wave_rows && !tensors.fused_gate_up &&
         moe_core::moe_wave_rows_triplet(tensors.gate.manifest->ggml_type, tensors.up.manifest->ggml_type,
-            tensors.down.manifest->ggml_type);
-    if (wave_rows) {
+            tensors.down.manifest->ggml_type));
+    if (h256) {
+        auto* slots = reinterpret_cast<float*>(temporary.address +
+            wave_rows_slots_offset(config.intermediate_size, config.hidden_size));
+        launch_h256_routed_rows(config, h256, input, workspace, routes, weights, slots, accumulation, status);
+    } else if (wave_rows) {
         const bool dot2 = wave_rows_dot2(config, tensors);
         auto* slots = reinterpret_cast<float*>(temporary.address +
             wave_rows_slots_offset(config.intermediate_size, config.hidden_size));
@@ -2308,8 +2358,9 @@ void launch_moe_experts(const ExecutionDispatchContext& context, void* user_data
     if (context.logical_rows == 0U) return;
     const auto prepared = prepare_moe_experts(context, user_data, true);
     const auto& config = *prepared.config;
+    const auto h256 = h256_routed_banks(config, prepared.tensors);
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
-    if (prepared.quantized) {
+    if (prepared.quantized && !h256) {
         if (config.activation == HipActivationStorage::bf16)
             launch_q4k_a8_typed<std::uint16_t>(config, prepared.route_indices,
                 prepared.route_weights, prepared.output, prepared.temporary, prepared.tensors, *prepared.quantized);
@@ -2317,12 +2368,12 @@ void launch_moe_experts(const ExecutionDispatchContext& context, void* user_data
                 prepared.route_weights, prepared.output, prepared.temporary, prepared.tensors, *prepared.quantized);
         return;
     }
-    if (config.q4k_a8g32_gate_up && config.q4k_a8_stats && !wave_rows_dot2(config, prepared.tensors))
+    if (!h256 && config.q4k_a8g32_gate_up && config.q4k_a8_stats && !wave_rows_dot2(config, prepared.tensors))
         config.q4k_a8_stats->legacy_q5k_submissions.fetch_add(1,std::memory_order_relaxed);
 #endif
     const auto invoke = [&]<typename Storage>() {
         launch_typed<Storage>(config, prepared.hidden, prepared.route_indices,
-            prepared.route_weights, prepared.output, prepared.temporary, prepared.tensors, prepared.producer_status);
+            prepared.route_weights, prepared.output, prepared.temporary, prepared.tensors, prepared.producer_status, h256);
     };
     switch (config.activation) {
     case HipActivationStorage::bf16: invoke.template operator()<std::uint16_t>(); return;
@@ -3060,7 +3111,7 @@ KnownMoeRowsPrepared prepare_known_moe_rows(std::span<const ExecutionDispatchCon
     // Other row counts are cohort unions across several windows.
     if (rows.size() != 2U && rows.size() != 4U && rows.size() != 8U &&
         !(moe_core::decode_cohort_union_rows(rows.size(), kKnownMoeWideRows) && known_window_cohort_active() &&
-          (config.a8_down_q51 || config.a8_down_q80 || moe_experts_known_window_wmma_q51_cohort(config, rows.size()))))
+          (config.a8_down_q51 || config.a8_down_q80 || moe_experts_known_window_q51_cohort(config, rows.size()))))
         throw std::invalid_argument("known-window routed rows require R2/R4/R8 or an A8 cohort union (4..128 rows)");
     const auto layout = q51_known_rows::scratch_layout(static_cast<std::uint32_t>(rows.size()),
         config.expert_count, config.top_k);
@@ -4455,6 +4506,20 @@ bool moe_experts_known_window_wmma_q51_cohort(const HipMoeExpertsLauncherConfig&
         !config.a8_down_q51 && !config.a8_down_q80 && rows<=moe_q4k_a8::known_rows::max_union_rows &&
         rows%2U==0U && moe_q4k_a8::wmma_window_shape(config.hidden_size,config.intermediate_size,
             static_cast<unsigned>(rows)) && moe_q4k_a8::wmma_window_enabled();
+#else
+    (void)config; (void)rows;
+    return false;
+#endif
+}
+bool moe_experts_known_window_q51_cohort(const HipMoeExpertsLauncherConfig& config, std::size_t rows) {
+#ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
+    // Opt-in (STRIX_MOE_COHORT_UNION_CSR=1): served C8 measured slower with the union (k-c8l15 T1), ids equal.
+    static const bool csr = strix::envcfg::flag("STRIX_MOE_COHORT_UNION_CSR", false, strix::EnvFlagMatch::exact);
+    const bool profile = config.q4k_a8g32_gate_up && config.grouped_exact_q51_down && config.q51_slot_parallel_down &&
+        config.deferred_moe_status && config.activation==HipActivationStorage::bf16 &&
+        !config.a8_down_q51 && !config.a8_down_q80;
+    return profile && moe_core::decode_cohort_float_union_body(rows, moe_q4k_a8::known_rows::max_union_rows,
+        moe_experts_known_window_wmma_q51_cohort(config, rows), csr) != moe_core::DecodeCohortUnionBody::none;
 #else
     (void)config; (void)rows;
     return false;

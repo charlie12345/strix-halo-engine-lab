@@ -32,42 +32,116 @@ without this field can still be used without `--description`.
 For scoped IPv6 endpoints, write `http://[fe80::1%25eth0]:8080` as a URI or `[fe80::1%eth0]:8080` as a bare endpoint.
 A numeric scope is the local interface index.
 
-## Placement
+## Placement (default)
 
 1. A named session (`/v1/sessions/<id>/...`, header `X-Session-Id`, or body field `session_id`) returns to the
    replica that holds it.
 2. Otherwise the replica that already saw the longest leading part of the prompt (hashes of 1 KiB blocks), unless it
-   is more than one slot busier than the other.
-3. Otherwise the least busy replica (`slots_busy + queue_depth` from each replica's `GET /api/status`).
+   is more than one request busier than the other.
+3. Otherwise the least busy replica (`slots_busy + queue_depth` from each replica's `GET /api/status`, and the
+   requests this router placed there and has not finished).
 
 A replica that stops answering, or reports `failed` or `draining`, receives nothing new. A request is moved to
 another replica only when its connection was refused, before any byte was sent; after that a failure is returned to
 the client (502, or a stream that ends without its terminator) and never retried, so nothing is generated twice.
 
-`--kv-bytes-per-token N` reserves estimated KV capacity for generation requests
-until forwarding completes. This option uses each worker's reported `kv_bytes_free`
-and the router's outstanding reservations. A named session receives a retryable
-503 while its healthy holder lacks room. The default of zero leaves KV capacity
-out of placement.
+KV capacity: generation requests reserve `estimated tokens x KV bytes per token` on the replica they are placed on
+until they complete, against that worker's reported `kv_bytes_free`. Reservation is opt-in: by default
+(`--kv-bytes-per-token 0`) KV capacity is left out of placement. `--kv-bytes-per-token N` sets the bytes per token;
+`--kv-bytes-per-token worker` takes the value a worker publishes in its status capacity (`kv_bytes_per_token`, the
+largest among healthy replicas) and reserves nothing while none publishes one. The router reads that field; no
+worker publishes it yet. The estimate includes the request's `max_tokens`, so with reservation on, a request larger
+than every worker's free KV is answered 503. A named session receives a retryable 503 while its healthy holder
+lacks room.
+
+## Opt-in policies
+
+The policies below are implemented and covered by host tests. They have no device qualification yet, so each one is
+**off by default** and has its own switch; the default placement above is the incumbent one. Enabling one of them
+changes only where and when a request is forwarded, never what a worker computes.
+
+| Switch | Off (default) | On |
+|---|---|---|
+| `--work-aware` / `--work-aware=tokens` | count requests | sum of outstanding token estimates per replica (the earlier meaning of `--work-aware`) |
+| `--work-aware=priced` | count requests | expected milliseconds from two ledgers and two live estimators (below) |
+| `--idle-peer-guard` | a busy replica keeps a shared-prefix request | an idle replica takes it, unless the matched prefix is at least `--guard-min-prefix-tokens` (4096) and the busy replica is still cheaper by `--guard-cost-ratio` (0.85) |
+| `--slot-cap` | forward past a worker's `slots_total` | never place more generation requests on a worker than its `slots_total`; the rest wait in the admission queue |
+
+`--no-work-aware`, `--no-idle-peer-guard` and `--no-slot-cap` state the defaults explicitly.
+
+### Priced placement (`--work-aware=priced`)
+
+Each replica has a prefill ledger (prompt tokens placed whose first token has not arrived) and a decode ledger
+(requests in flight). A request goes to the replica with the lowest
+
+```
+J(r) = (prefill_inflight[r] + (1 - cached_fraction[r]) * prompt) * prefill_ms_per_ktok[r] / 1000
+     + (1 + cohort_dilation * decode_slots[r]) * output * ms_per_token[r]
+```
+
+Equal costs go to the replica with fewer requests in flight, then (pair launches) more free KV in 5 % steps and
+more slots, then round robin.
+
+- `--cohort-dilation X` is the decode slowdown per request already decoding on the replica. It is a property of
+  one engine on one device, so the router carries no value for it: the default is `0` (decode is priced without a
+  cohort term) and a deployment that has measured it states it.
+- The two speeds are measured by the router on SSE generation streams (`text/event-stream`). The first **token
+  event** of a stream moves its prompt from the prefill ledger to decode and gives one time-to-first-token sample;
+  the span from the first to the last token event over the token events in between gives one per-event sample.
+  A token event is an SSE event that carries output: an event named `*.delta` or `content_block_delta`, or an
+  unnamed `data:` chunk whose `choices[].delta` holds non-empty `content`, `reasoning_content`, `reasoning` or
+  `tool_calls`, or whose `choices[].text` is non-empty. Comment frames (`: progress {...}`, `: keepalive`), the
+  events a worker sends before prefill ends (`response.created`, `response.in_progress`, `message_start`, the empty
+  first chunk) and `[DONE]` are neither a first token nor counted. One event can carry several tokens, so the
+  per-event estimate compares replicas that run the same execution; it is not a tokens-per-second figure.
+- A generation request that is not an SSE stream (`"stream": false`, or a line-delimited stream) is placed and
+  holds its slot, but gives no sample and stays in the prefill ledger until it completes.
+  `GET /router/status` counts these as `unmeasured_generations`.
+- A replica's first sample after the router starts, after the worker is replaced and after it returns to health is
+  discarded (`--estimator-warmup-samples N`, default 1): the first request after a load is not a speed.
+- An estimate that receives no new sample ages: after `--estimator-stale-placements N` (default 32) placements on
+  other replicas while this one was idle it is priced like the fastest replica again, so it receives a request and
+  that request's sample replaces the old estimate. One bad sample can therefore not keep a replica out of
+  rotation. `0` never ages an estimate.
+
+### Slot cap and admission queue (`--slot-cap`)
+
+Only generation requests (`POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`,
+`/v1/sessions/<id>/generate`, `/api/chat`, `/api/generate`) hold a slot. Every other request (`GET /v1/models`,
+capabilities, cache statistics, tokenize, session commands and deletes) is forwarded at once and neither counts
+toward the cap nor waits for it.
+
+With every worker at its cap a generation request waits for a completion: at most `--max-queued N` requests
+(default four times the healthy workers' slots, `0` = no queue) for at most `--queue-timeout-ms N` (default 30000),
+then `503` with `Retry-After`. While requests are waiting, a new request joins the queue behind them instead of
+taking a freed slot directly. The queue serves the shortest prompt first, and every waited millisecond counts as
+`--queue-aging-tokens-per-ms X` (default 8) fewer tokens. The head start of a short prompt is bounded by half the
+queue timeout, whatever the prompt lengths: a request can be overtaken only by requests that arrive in the first
+half of its timeout, so a very long prompt is not starved by a steady stream of short ones.
 
 ## Check
 
 - `GET /health`: 200 while at least one replica is healthy.
-- `GET /router/status`: per replica health, capacity, requests in flight, and how requests were placed
-  (`by_session`, `by_prefix`, `by_load`).
+- `GET /router/status`: per replica health, capacity, requests in flight, both ledgers and both estimators, and how
+  requests were placed (`by_session`, `by_prefix`, `by_load`); the active policy (`work_policy`, `idle_peer_guard`,
+  `slot_cap`, `cohort_dilation`) and the queue counters (`queued`, `queued_total`, `queue_timeouts`,
+  `queue_rejected`, `unplaced`, `unmeasured_generations`).
 - Every forwarded response carries `X-Strix-Replica: <index>`.
 
 ## Options
 
 `--poll-ms` (status poll period, default 250), `--connect-timeout-ms` (2000), `--idle-timeout-s` (0 = none),
 `--block-bytes` (1024), `--affinity-entries` (4096), `--max-connections` (256), `--status-target` (`/api/status`),
-`--description` (none: no admission check), `--profile` (the model's `presets.default`).
+`--description` (none: no admission check), `--profile` (the model's `presets.default`),
+`--kv-bytes-per-token` (0 = no KV reservation; `worker` = the workers' published value), and the policy switches of the section above.
 
 ## Roll back
 
-Stop `strix-router` and point clients at one node's server again. Nothing on the nodes was changed.
+Stop `strix-router` and point clients at one node's server again. Nothing on the nodes was changed. To return to
+the default placement without stopping clients for long, restart the router without the opt-in switches.
 
 ## Limits
 
-No TLS and no authentication of its own: bind it to a trusted interface, as with the servers. Responses are passed
-through, not inspected, so per-token speed of a replica is not used for placement yet.
+No TLS and no authentication of its own: bind it to a trusted interface, as with the servers. Response bodies are
+passed through unchanged; with `--work-aware=priced` the router reads the SSE framing of generation streams to time
+token events, and nothing else.

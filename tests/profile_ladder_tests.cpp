@@ -2015,6 +2015,62 @@ void minimax_i4_binding() {
 
 }  // namespace
 
+// Band refinement (LadderRow::refines): FAST "a8" runs over the builtin in 1..8,192; the TURBO value "a4", measured over
+// "a8", refines the FAST cell in 2,048..4,096. FAST runs "a4" only there and only where "a8" itself runs; TURBO (its
+// column "a4" judged over the FAST cell) nests it. A slower, other-identity or unrunnable refinement changes nothing.
+void band_refinement() {
+    p::LadderRow base{kLever, "a8", p::Name::fast, p::Phase::decode, "dev", 1, 8192, 1, 1, 1.25, 0.02, "r/base"};
+    base.identity = "v1";
+    base.band_bound = true;
+    base.band_evidence.timed = {1, 8192};
+    p::LadderRow refine{kLever, "a4", p::Name::fast, p::Phase::decode, "dev", 2048, 4096, 1, 1, 1.10, 0.02, "r/refine"};
+    refine.identity = "v1";
+    refine.band_bound = true;
+    refine.band_evidence.timed = {2048, 4096};
+    refine.refines = "a8";
+    const auto engine_of = [](std::span<const p::LadderRow> ladder, std::span<const p::Lever> table) {
+        return p::Engine{"refine-test", "", table, false, "refine-test-v1", {}, {}, ladder};
+    };
+    const auto cells = [&](std::span<const p::LadderRow> ladder, std::span<const p::Lever> table, std::uint64_t context) {
+        const auto engine = engine_of(ladder, table);
+        const p::Regime run{p::Phase::decode, context, 1, "dev", kExec};
+        return std::pair{std::string(resolve(engine, p::Name::fast, run).find(kLever)->value),
+                         std::string(resolve(engine, p::Name::turbo, run).find(kLever)->value)};
+    };
+    const std::array rows{base, refine};
+    require(p::ladder_defect(engine_of(rows, kRows)).empty(), "a band refinement of the FAST cell to the TURBO cell is valid");
+    for (const auto context : {1ULL, 2047ULL, 2048ULL, 4096ULL, 4097ULL, 8192ULL, 8193ULL}) {
+        const bool inside = context >= 2048 && context <= 4096;
+        const std::string column = context <= 8192 ? "a8" : "off";
+        const auto [fast, turbo] = cells(rows, kRows, context);
+        require(fast == (inside ? "a4" : column), "FAST runs the refinement only inside its band");
+        require(turbo == fast, "TURBO contains the refined FAST cell");
+        const std::array plain{base};
+        require(cells(plain, kRows, context).first == column, "no refinement row: the FAST column cell is unchanged");
+        const std::array alone{refine};
+        require(cells(alone, kRows, context).first == "off", "a refinement needs its running column cell");
+        auto slower = refine;
+        slower.speedup = 0.95;
+        const std::array slow{base, slower};
+        require(cells(slow, kRows, context).first == column, "a refinement measured slower does not run");
+        auto other = refine;
+        other.identity = "v2";
+        const std::array changed{base, other};
+        require(cells(changed, kRows, context).first == column, "a refinement of another identity decides nothing");
+        auto unrunnable = kRows;
+        unrunnable[0].runnable[3] = false;
+        require(cells(rows, unrunnable, context).first == column, "a TURBO cell this build cannot run is never refined to");
+    }
+    for (int defect = 0; defect < 3; ++defect) {
+        auto bad = refine;
+        if (defect == 0) bad.value = "a6";
+        if (defect == 1) bad.tier = p::Name::turbo;
+        if (defect == 2) bad.band_bound = false;
+        const std::array broken{base, bad};
+        require(!p::ladder_defect(engine_of(broken, kRows)).empty(), "a malformed band refinement is a ladder defect");
+    }
+}
+
 void band_lower_edge() {
     p::LadderRow band{kLever, "a8", p::Name::fast, p::Phase::prefill, "dev", 1024, 8192, 1, 1, 1.25, 0.02,
                       "r/floor"};
@@ -2546,6 +2602,7 @@ int main(int argc, char** argv) try {
     dormant_measured_operand();
     band_chain();
     band_lower_edge();
+    band_refinement();
     band_max_edge();
     promotion_key();
     promoted_band();

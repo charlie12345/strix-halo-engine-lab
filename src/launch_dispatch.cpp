@@ -1,4 +1,5 @@
 #include "strix/launch_dispatch.hpp"
+#include "strix/step_fold.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -470,6 +471,16 @@ void DirectLaunchDispatcher::dispatch_kernel(
 void DirectLaunchDispatcher::dispatch_runtime_step(
     const ExecutionDispatchContext& context) {
     dispatch(context, true);
+}
+
+bool DirectLaunchDispatcher::dispatch_kernel_pair(
+    const ExecutionDispatchContext& first,
+    const ExecutionDispatchContext& second) {
+    if (telemetry_ || current_execution_telemetry()) return false;
+    const auto& a = launcher_for(first, false);
+    const auto& b = launcher_for(second, false);
+    const auto pair = step_fold::pair_launch_for(a.function, b.function);
+    return pair && pair(first, a.user_data, second, b.user_data);
 }
 
 void DirectLaunchDispatcher::dispatch(const ExecutionDispatchContext& context, bool runtime_step) {

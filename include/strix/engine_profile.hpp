@@ -437,6 +437,11 @@ struct LadderRow {
     // These rows do not depend on a request's shape or an execution key assembled after loading the weights.
     std::string_view startup_backends{};
     bool serial_only = false;  // workload receipt for a serial executor, outside resident cohort admission
+    // Band refinement (FAST only): the value of the row's own tier column the receipt was measured over (its
+    // denominator) instead of the tier below. Inside the band, where that column cell runs, `value` runs in its place
+    // (ladder_refinement()). `value` must be the lever's TURBO column value, so TURBO still contains the FAST set.
+    // Empty: an ordinary row measured over the tier below.
+    std::string_view refines{};
 };
 
 // Whether an adapter spells the promotion key (Regime::promotion_execution; it costs the pack content identity, a
@@ -1499,8 +1504,9 @@ struct LadderArms {
     [[nodiscard]] std::string promotion_over(Name tier, std::string_view lever, std::string_view candidate) const {
         return over_execution(promotion_execution, tier, lever, candidate);
     }
+    // `denominator` (non-empty: a band refinement, LadderRow::refines) replaces `lever`'s cell of the tier below.
     [[nodiscard]] std::string over_execution(std::string_view execution_key, Name tier, std::string_view lever,
-                                             std::string_view candidate) const {
+                                             std::string_view candidate, std::string_view denominator = {}) const {
         const auto at = index(lever);
         const auto& upper = values[slot(tier)];
         const auto& lower = values[slot(tier_below(tier))];
@@ -1512,7 +1518,12 @@ struct LadderArms {
         out.append(";").append(execution_key).append(";");
         bool first = true;
         for (std::size_t i = 0; i < levers.size(); ++i)
-            if (!spell_state(out, i, i < at ? upper[i] : i == at ? lower[i] : later[i], first, i != at)) return {};
+            if (!spell_state(out, i,
+                             i < at ? std::string_view(upper[i])
+                                    : i == at ? (denominator.empty() ? std::string_view(lower[i]) : denominator)
+                                              : std::string_view(later[i]),
+                             first, i != at))
+                return {};
         out.append(";candidate=");
         if (!spell(out, at, candidate)) return {};
         out.append(";tier=").append(name(tier));
@@ -1573,6 +1584,41 @@ struct NoExplicitSetting {
     return edge;
 }
 
+// Band refinement of a running FAST cell `base` (LadderRow::refines): the first refinement row value whose own receipts,
+// keyed over `base` (LadderArms::over_execution with `base` as denominator), show a gain in `regime` runs in its place.
+// The value must be the lever's TURBO column value, admitted and runnable (under measured-receipt policy: qualified,
+// as the column itself), so the TURBO cell judged over the refined FAST cell still contains it. No refinement row, or
+// none applying: std::nullopt, the column cell runs unchanged.
+template <class Row, class Admission>
+[[nodiscard]] inline std::optional<LadderCell> ladder_refinement(const Row& lever, std::span<const LadderRow> rows,
+                                                                 Name tier, const Regime& regime, const Admission& admit,
+                                                                 bool allow_pending, const LadderArms& arms,
+                                                                 std::string_view base) {
+    constexpr auto above = static_cast<unsigned>(Name::turbo);
+    if (tier != Name::fast || above >= std::size(lever.value)) return std::nullopt;
+    const auto value = lever.value[above];
+    if (value.empty() || value == base || value == lever.builtin || !lever.runnable[above]) return std::nullopt;
+    const bool refined = std::any_of(rows.begin(), rows.end(), [&](const LadderRow& row) {
+        return !row.incumbent && row.lever == lever.name && row.tier == tier && row.value == value && row.refines == base;
+    });
+    if (!refined) return std::nullopt;
+    const auto admission = admit(above);
+    const bool measured_only = regime.require_measured_receipts || recaptured_band(rows, {lever.name, value, tier, &regime});
+    if (!applied(admission) || (measured_only && !allow_pending && admission != Status::set)) return std::nullopt;
+    const std::string reference = arms.over_execution(regime.execution, tier, lever.name, value, base);
+    const std::string promotion_reference =
+        arms.over_execution(regime.promotion_execution, tier, lever.name, value, base);
+    std::string_view identity{};
+    if constexpr (requires { lever.identity; }) identity = declared_identity(lever.identity, value);
+    const auto verdict = ladder_judge(rows, lever.name, value, tier, regime, reference, identity, promotion_reference);
+    if (verdict.rung != Rung::applies || verdict.row == nullptr || verdict.row->refines != base) return std::nullopt;
+    char ratio[64];
+    std::snprintf(ratio, sizeof ratio, " x%.3f noise %.3f", verdict.row->speedup, verdict.row->noise);
+    std::string step = " " + std::string(name(tier)) + "=" + std::string(value) + " refines " + std::string(base) + " " +
+        std::string(rung_name(verdict.rung)) + ratio + " (" + std::string(verdict.row->receipt) + ")";
+    return LadderCell{value, tier, std::move(step), false, reference, true, false, promotion_reference};
+}
+
 // The cell `lever` runs in `tier` over `lower`, its resolved cell of the tier below (the same cell the tier below
 // exports, an unqualified benchmark cell included: a fallback never drops what the reference was spelled over).
 template <class Row, class Admission>
@@ -1630,7 +1676,13 @@ template <class Row, class Admission>
         step += " (" + std::string(verdict.row->receipt) + ")";
     }
     const bool measured = verdict.row != nullptr && !verdict.row->incumbent;
-    if (rung_runs(verdict.rung)) return {wanted, tier, step, false, reference, measured, false, promotion_reference};
+    if (rung_runs(verdict.rung)) {
+        if (auto refined = ladder_refinement(lever, rows, tier, regime, admit, allow_pending, arms, wanted)) {
+            refined->route = step + refined->route;
+            return *std::move(refined);
+        }
+        return {wanted, tier, step, false, reference, measured, false, promotion_reference};
+    }
     // The explicit benchmark arm can collect the evidence the default needs where no measurement decides the regime.
     // It never claims qualification, and never runs a cell measured slower or within noise.
     if (tier == Name::fast && allow_pending && !regime.resident_cohort && lever.runnable[column] &&
@@ -1738,7 +1790,8 @@ inline bool bind_band_receipts(std::vector<LadderRow>& rows, const LadderArms& a
         const auto at = arms.index(row.lever);
         const bool measured_candidate = identity_token(row.identity) && at < arms.identities.size() &&
             declared_identity(arms.identities[at], row.value) == row.identity;
-        auto over = measured_candidate ? arms.over(row.tier, row.lever, row.value) : std::string{};
+        auto over = measured_candidate
+            ? arms.over_execution(arms.execution, row.tier, row.lever, row.value, row.refines) : std::string{};
         if (over == row.compatibility_over) continue;
         if (over.empty()) row.compatibility_over = {};
         else {
@@ -2179,7 +2232,14 @@ template <class ResolveAt>
         if (!ladder_judged(*lever)) return where + ": ladder row on an exact lever (not a timed schedule)";
         if (row.tier != Name::fast && row.tier != Name::turbo) return where + ": ladder rows are fast or turbo";
         const auto cell = lever->value[value_column(*lever, row.tier)];
-        if (cell.empty() || (!row.value.empty() && row.value != cell))
+        if (!row.refines.empty()) {
+            // A band refinement refines the FAST column cell to the TURBO column value (TURBO still contains it).
+            constexpr auto above = static_cast<unsigned>(Name::turbo);
+            if (row.tier != Name::fast || row.refines != cell || above >= std::size(lever->value) ||
+                row.value.empty() || row.value != lever->value[above] || row.value == cell || row.incumbent ||
+                !row.joint.empty() || !row.promotion.empty() || !row.startup_backends.empty() || !row.band_bound)
+                return where + ": band refinement must refine the FAST cell to the TURBO cell in a measured band";
+        } else if (cell.empty() || (!row.value.empty() && row.value != cell))
             return where + ": ladder row value is not the tier's cell";
         if (row.serial_only && (row.incumbent || !row.startup_backends.empty() ||
                                 row.min_lanes != 1U || row.max_lanes != 1U))

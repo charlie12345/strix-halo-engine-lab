@@ -6,11 +6,13 @@
 #include "strix/dispatch_resources.hpp"
 #include "strix/model_tensor_index.hpp"
 #include "strix/ple_embedding_lookup.hpp"
+#include "strix/step_fold.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -1153,7 +1155,74 @@ void arena_state_only_and_lifetime() {
 
 } // namespace
 
+// STRIX_HC_C1_INJECT_NORM (main sets it): each one-row inject + HC mix pair is offered to the dispatcher once,
+// in plan order, by both eager loops. A taken pair completes both steps with the contexts the single dispatches
+// would carry; a declined pair runs both steps one by one. Results, order and contexts equal the reference.
+struct PairTrace final : strix::EagerExecutionDispatcher {
+    Trace inner;
+    bool accept = true;
+    std::size_t offered = 0, taken = 0;
+    void dispatch_kernel(const strix::ExecutionDispatchContext& context) override { inner.dispatch_kernel(context); }
+    void dispatch_runtime_step(const strix::ExecutionDispatchContext& context) override { inner.dispatch_runtime_step(context); }
+    bool dispatch_kernel_pair(const strix::ExecutionDispatchContext& a, const strix::ExecutionDispatchContext& b) override {
+        require(strix::step_fold::inject_op(a.op) && strix::step_fold::mix_op(b.op) && a.logical_rows == 1U &&
+            b.logical_rows == 1U && a.kernel_id && b.kernel_id && a.position == b.position,
+            "offered pair is not a one-row inject + HC mix");
+        ++offered;
+        if (!accept) return false;
+        inner.dispatch_kernel(a);
+        inner.dispatch_kernel(b);
+        ++taken;
+        return true;
+    }
+};
+void inject_mix_pairs() {
+    Fixture fixture;
+    strix::PreparedEagerExecution prepared(fixture.compiled, fixture.owner->resources, fixture.request, fixture.owner);
+    Trace baseline;
+    const auto reference = strix::execute_compiled_serial_eager(fixture.compiled, fixture.owner->resources, fixture.request, baseline);
+    const auto& steps = fixture.compiled.execution.steps;
+    std::size_t expected = 0;
+    for (std::size_t i = 0; i + 1U < steps.size(); ++i)
+        if (strix::step_fold::inject_op(steps[i].op) && strix::step_fold::mix_op(steps[i + 1U].op) &&
+            std::ranges::find(steps[i + 1U].dependencies, steps[i].id) != steps[i + 1U].dependencies.end()) ++expected;
+    require(expected >= 2U, "fixture plan has no adjacent inject + HC mix pairs");
+    // Same loop as the reference: every dispatch field equal, the arena included.
+    const auto same_loop_calls = [&](const Trace& trace) {
+        require(trace.calls.size() == baseline.calls.size(), "pair dispatch changed the call count");
+        for (std::size_t k = 0; k < trace.calls.size(); ++k) {
+            const auto& a = baseline.calls[k]; const auto& b = trace.calls[k];
+            require(a.step_id == b.step_id && a.op == b.op && a.layer == b.layer && a.kernel_id == b.kernel_id &&
+                same_span(a.reads, b.reads) && same_span(a.writes, b.writes) && same_span(a.temporaries, b.temporaries) &&
+                a.arena == b.arena && a.memory == b.memory && a.resources == b.resources && a.reads_state == b.reads_state &&
+                a.writes_state == b.writes_state && a.logical_rows == b.logical_rows && a.position == b.position &&
+                a.input_token_id == b.input_token_id, "pair dispatch changed a dispatch field");
+        }
+    };
+    const auto check = [&](const auto& result, const PairTrace& trace, bool accept, bool same_loop) {
+        require(trace.offered == expected && trace.taken == (accept ? expected : 0U), "pair offers differ from the plan");
+        require(result.completed_steps == reference.completed_steps && result.kernel_steps == reference.kernel_steps &&
+            result.runtime_steps == reference.runtime_steps && std::ranges::equal(result.completion_order, reference.completion_order) &&
+            result.state.generations == reference.state.generations && result.state.valid == reference.state.valid,
+            "pair dispatch changed the execution result");
+        if (same_loop) same_loop_calls(trace.inner); else same_calls(baseline, trace.inner);
+    };
+    for (const bool accept : {true, false}) {
+        PairTrace eager, prepared_trace;
+        eager.accept = prepared_trace.accept = accept;
+        check(strix::execute_compiled_serial_eager(fixture.compiled, fixture.owner->resources, fixture.request, eager), eager, accept, true);
+        check(prepared.run(fixture.owner->resources, fixture.request, prepared_trace), prepared_trace, accept, false);
+    }
+    // Two rows never pair.
+    require(!strix::step_fold::inject_mix_pair(std::span<const strix::ExecutionStep>(steps), 0U, 2U,
+        [](std::size_t) { return true; }), "a multi-row request offered a one-row pair");
+}
 int main() try {
+#ifdef _WIN32
+    _putenv_s("STRIX_HC_C1_INJECT_NORM", "1");
+#else
+    setenv("STRIX_HC_C1_INJECT_NORM", "1", 1);
+#endif
     static_assert(!std::is_copy_constructible_v<strix::PreparedEagerExecution> &&
                   !std::is_move_constructible_v<strix::PreparedEagerExecution>);
     static_assert(std::is_same_v<decltype(std::declval<const strix::PreparedEagerExecution&>().compiled()),
@@ -1168,6 +1237,7 @@ int main() try {
     arena_parity_sweeps(); arena_fork_join(); arena_context_rejections();
     arena_current_memory_and_fault_order(); arena_admission_before_ple();
     arena_preparation_rejections(); arena_state_only_and_lifetime();
+    inject_mix_pairs();
     std::cout << "prepared eager host contract fixtures passed; no native work\n";
     return 0;
 } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

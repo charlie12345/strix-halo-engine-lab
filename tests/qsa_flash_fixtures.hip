@@ -14,6 +14,8 @@
 //  G: guard boundary cases, counted per path.
 //  L: selector cases (crafted score rows; maxima from the scorer's own epilogue code) - qsa_flash::select_kernel vs
 //     select_rows_kernel, selected lists (canary-filled buffers, whole capacity) and post-selection scores bitwise.
+//  W: the same cases as 2/4/8-row verify windows: rows_maxima_kernel + select_kernel vs select_rows_kernel, plus the
+//     maxima rows against row_maxima_kernel's expression (STRIX_QSA_WINDOW_SELECT).
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "qsa_flash_prod.inc"
@@ -22,6 +24,7 @@
 #include <chrono>
 #include <algorithm>
 #include <array>
+#include <stdexcept>
 
 namespace strix {
 namespace {
@@ -261,6 +264,91 @@ static void run_select_case(const SelectCase& c, hipStream_t s, std::map<std::st
     expect(rows_sel == 0 && rows_post == 0, "selector case " + c.name);
     for (void* p : {static_cast<void*>(d_a), static_cast<void*>(d_b), static_cast<void*>(d_sa), static_cast<void*>(d_sb), static_cast<void*>(d_max),
                     static_cast<void*>(d_stats)}) check(hipFree(p), "free");
+}
+
+// W: verify-window maxima selection (STRIX_QSA_WINDOW_SELECT): rows first .. first + Rows - 1 of a selector case as a
+// 2/4/8-row window; qsa_flash::rows_maxima_kernel + select_kernel<Rows> (stride = the window pool's compact stride, or
+// the committed selector scratch's) vs select_rows_kernel<Rows>: selected lists over the whole capacity (canaries) and
+// post-selection scores bitwise. Rows at or under top-k must leave their maxima row untouched. A fresh maxima buffer is
+// filled with +inf: an uncovered read would pull a wrong group into the candidates. shared (non-null): the caller's
+// scratch-stride buffer, still holding an earlier call's maxima (stale-read check: only the written range is compared).
+constexpr std::uint32_t kMaximaCanary = 0x7f800000U;
+template <unsigned Rows>
+static void run_window_select_case(const SelectCase& c, unsigned first, bool compact, hipStream_t s, std::uint32_t budget,
+    float* shared = nullptr) {
+    const auto topk = qsa_prefill_block_topk(kTopk, kRatio, budget);
+    const std::size_t n = static_cast<std::size_t>(Rows) * 65536U;
+    auto* d_a = dalloc<float>(n); auto* d_b = dalloc<float>(n);
+    std::vector<float> host(n, bits(0x7f7fbeefU));
+    std::uint32_t groups = 1U;
+    for (unsigned r = 0; r < Rows; ++r) {
+        std::copy(c.rows[first + r].begin(), c.rows[first + r].end(), host.begin() + static_cast<std::ptrdiff_t>(r) * 65536);
+        groups = std::max(groups, (c.visible[first + r] / kRatio + qsa_flash::kGroup - 1U) / qsa_flash::kGroup);
+    }
+    const std::uint32_t stride = compact && !shared ? groups : kStride;
+    check(hipMemcpy(d_a, host.data(), n * 4, hipMemcpyHostToDevice), "h2d"); check(hipMemcpy(d_b, host.data(), n * 4, hipMemcpyHostToDevice), "h2d");
+    auto* d_sa = dalloc<std::uint32_t>(Rows * kMaxsel); auto* d_sb = dalloc<std::uint32_t>(Rows * kMaxsel);
+    check(hipMemset(d_sa, 0xAA, Rows * kMaxsel * 4), "memset"); check(hipMemset(d_sb, 0xAA, Rows * kMaxsel * 4), "memset");
+    auto* d_max = shared ? shared : dalloc<float>(static_cast<std::size_t>(Rows) * stride);
+    if (!shared) {
+        const std::vector<float> canary(static_cast<std::size_t>(Rows) * stride, bits(kMaximaCanary));
+        check(hipMemcpy(d_max, canary.data(), canary.size() * 4, hipMemcpyHostToDevice), "maxima canary");
+    }
+    QsaRowsSelectViews<Rows> va{}, vb{};
+    for (unsigned r = 0; r < Rows; ++r) {
+        va.block_scores[r] = d_a + static_cast<std::size_t>(r) * 65536U; vb.block_scores[r] = d_b + static_cast<std::size_t>(r) * 65536U;
+        va.selected[r] = d_sa + r * kMaxsel; vb.selected[r] = d_sb + r * kMaxsel; va.visible[r] = vb.visible[r] = c.visible[first + r];
+    }
+    check(hipDeviceSynchronize(), "drain");
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(select_rows_kernel<Rows>), dim3(Rows), dim3(kSelectThreads), 0, s, va, kRatio, topk);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::rows_maxima_kernel<Rows>), dim3((groups + 255U) / 256U, Rows), dim3(256), 0, s,
+        vb, kRatio, topk, d_max, stride);
+    check(hipGetLastError(), "launch"); check(hipStreamSynchronize(s), "sync");
+    std::vector<float> maxima(static_cast<std::size_t>(Rows) * stride);
+    check(hipMemcpy(maxima.data(), d_max, maxima.size() * 4, hipMemcpyDeviceToHost), "d2h");
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::select_kernel<Rows>), dim3(Rows), dim3(kSelectThreads), 0, s, vb,
+        static_cast<const float*>(d_max), stride, kRatio, topk, nullptr);
+    check(hipGetLastError(), "launch"); check(hipStreamSynchronize(s), "sync");
+    std::vector<std::uint32_t> sa(Rows * kMaxsel), sb(Rows * kMaxsel);
+    check(hipMemcpy(sa.data(), d_sa, sa.size() * 4, hipMemcpyDeviceToHost), "d2h"); check(hipMemcpy(sb.data(), d_sb, sb.size() * 4, hipMemcpyDeviceToHost), "d2h");
+    std::vector<float> pa(n), pb(n); check(hipMemcpy(pa.data(), d_a, n * 4, hipMemcpyDeviceToHost), "d2h"); check(hipMemcpy(pb.data(), d_b, n * 4, hipMemcpyDeviceToHost), "d2h");
+    std::size_t rows_sel = 0, rows_post = 0, rows_maxima = 0;
+    for (unsigned r = 0; r < Rows; ++r) {
+        rows_sel += std::memcmp(sa.data() + r * kMaxsel, sb.data() + r * kMaxsel, kMaxsel * 4) != 0;
+        rows_post += std::memcmp(pa.data() + static_cast<std::size_t>(r) * 65536U, pb.data() + static_cast<std::size_t>(r) * 65536U, 65536U * 4) != 0;
+        // row_maxima_kernel's expression on the host (fmax keeps the non-NaN operand, as fmaxf does); short rows untouched.
+        const auto blocks = c.visible[first + r] / kRatio;
+        const auto* row = host.data() + static_cast<std::size_t>(r) * 65536U;
+        bool ok = true;
+        for (std::uint32_t g = 0; g < stride && ok; ++g) {
+            const float got = maxima[static_cast<std::size_t>(r) * stride + g];
+            if (blocks <= topk || g >= (blocks + 3U) / 4U) { ok = shared || ubits(got) == kMaximaCanary; continue; }
+            float v[4];
+            for (unsigned i = 0; i < 4U; ++i) v[i] = 4U * g + i < blocks ? row[4U * g + i] : -INFINITY;
+            const float want = std::fmax(std::fmax(v[0], v[1]), std::fmax(v[2], v[3]));
+            ok = got == want || (std::isnan(got) && std::isnan(want)); // fmaxf may return either zero sign
+        }
+        rows_maxima += !ok;
+    }
+    std::printf("  W %-30s rows %u first %2u %s stride, budget %u: rows with different selections %zu, post-selection scores %zu, maxima %zu\n",
+        c.name.c_str(), Rows, first, shared ? "shared" : compact ? "compact" : "scratch", budget, rows_sel, rows_post, rows_maxima);
+    expect(rows_sel == 0 && rows_post == 0 && rows_maxima == 0, "window selector case " + c.name);
+    for (void* p : {static_cast<void*>(d_a), static_cast<void*>(d_b), static_cast<void*>(d_sa), static_cast<void*>(d_sb)}) check(hipFree(p), "free");
+    if (!shared) check(hipFree(d_max), "free");
+}
+
+// W stale reads: two windows on one scratch-stride maxima buffer (as the committed selector scratch is reused across
+// steps, layers and sessions), the longer row set then the shorter one, and the reverse, each on a fresh +inf buffer.
+template <unsigned Rows>
+static void run_window_select_stale_case(const SelectCase& longer, const SelectCase& shorter, hipStream_t s, std::uint32_t budget) {
+    for (const bool long_first : {true, false}) {
+        auto* d_max = dalloc<float>(static_cast<std::size_t>(Rows) * kStride);
+        const std::vector<float> canary(static_cast<std::size_t>(Rows) * kStride, bits(kMaximaCanary));
+        check(hipMemcpy(d_max, canary.data(), canary.size() * 4, hipMemcpyHostToDevice), "maxima canary");
+        run_window_select_case<Rows>(long_first ? longer : shorter, 0U, false, s, budget, d_max);
+        run_window_select_case<Rows>(long_first ? shorter : longer, 0U, false, s, budget, d_max);
+        check(hipFree(d_max), "free");
+    }
 }
 
 
@@ -996,6 +1084,22 @@ int main(int argc, char** argv) {
     }));
     for (const auto budget : {0U, 4U, 512U, 1536U, 2048U, 4096U})
         for (const auto& c : sel) run_select_case(c, s, paths, budget);
+    for (const auto budget : {0U, 512U, 2048U})
+        for (const auto& c : sel) {
+            run_window_select_case<2>(c, 0U, true, s, budget);
+            run_window_select_case<4>(c, 8U, false, s, budget);
+            run_window_select_case<8>(c, 56U, budget != 512U, s, budget);
+        }
+    {
+        const auto named = [&](const char* name) -> const SelectCase& {
+            for (const auto& c : sel) if (c.name == name) return c;
+            throw std::runtime_error(std::string("missing selector case ") + name);
+        };
+        for (const auto budget : {0U, 2048U}) {
+            run_window_select_stale_case<8>(named("long-65536"), named("zero-scores-long"), s, budget);
+            run_window_select_stale_case<4>(named("long-65536"), named("ties-coarse"), s, budget);
+        }
+    }
     std::printf("paths:");
     for (const auto& [k, v] : paths) std::printf(" %s=%llu", k.c_str(), static_cast<unsigned long long>(v));
     std::printf("\n");

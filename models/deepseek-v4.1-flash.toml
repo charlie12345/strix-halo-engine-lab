@@ -108,10 +108,16 @@ lookup_tokens = 65536
 # =0: window_rows). Served FAST pair, decode B=1 + C8 8x128, three A/B pairs: sixteen-row steps 65.45-65.83 tok/s at C8
 # against 67.05-68.14 with eight (B=1 equal, 56.0-56.6): at eight requests the drafter runs for every request and
 # the window controller buys almost no window, so the default stays eight.
+# physical_rows is the widest step the forward, the rank packets and the control frame carry: a step above
+# forward_rows is explicit (STRIX_DS41_BATCH_ROWS=N, a multiple of window_rows up to physical_rows) and runs one pass
+# over the weights and one exchange per join for all its rows, the row-capped kernel sites in parts of sixteen rows
+# (strix/deepseek41_batch_rows.hpp). Such a step is admitted at load against the rank's residency: the budget is what
+# the device reports, or the deployment's STRIX_DS41_RANK_BUDGET_MIB; no memory size is model data.
 [drafter.policy]
 forward_rows = 16
 default_rows = 8
 window_rows = 8
+physical_rows = 64
 
 # Launchers project these columns into the engine's native, gated registry.
 [presets]

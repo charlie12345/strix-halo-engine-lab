@@ -695,10 +695,12 @@ int run(int argc, char** argv) {
         } else throw std::invalid_argument("unknown argument " + a);
     }
     const auto kv = kvf::resolve(kvf::Engine::ernie, kvf::Backend::hip, settings.product.profile, kv_request);
+    pr::resolve_prefill_iu4(settings);
     kvp::emit_receipt(kv);
     if (print_effective_config) {
         auto config = pr::profile_json(settings);
         config.pop_back();
+        config += ",\"prefill_program\":\"" + std::to_string(pr::prompt_program(settings)) + "\"";
         config += ",\"rank_layout_requested\":\"" + std::string(pr::rank_layout_name(layout)) + "\",\"kv\":" + kv.json() + "}";
         std::printf("%s\n", config.c_str());
         return 0;
@@ -710,11 +712,6 @@ int run(int argc, char** argv) {
                                     " [--tp|--layer-cut] [--draft auto|off|lookup|dspark] [--generate N] [--chat P.u32[:E.u32]]...");
 
     pr::resolve_settings(settings);
-    const char* iu4 = strix::envcfg::text("STRIX_ERNIE_PREFILL_IU4_LAYER");
-    settings.prefill_iu4 = strix::ernie::prefill_iu4_layers(settings.product.profile, strix::moe_core::expert_gemm::override_from_env(),
-                                                            iu4 != nullptr ? iu4 : "");
-    if (settings.prefill_iu4.any() && !settings.expert_pack.empty())
-        throw std::invalid_argument("the W4A4 routed prefill (STRIX_MOE_EXPERT_GEMM=w4a4) requires checkpoint experts without a sidecar");
     for (const auto& c : chats)
         if (c.prompt.empty() || c.prompt.size() + generate > settings.context)
             throw std::invalid_argument("chat too long for --ctx " + std::to_string(settings.context));
@@ -786,6 +783,7 @@ int run(int argc, char** argv) {
     };
 
     std::fprintf(stderr, "ernie profile %s\n", pr::profile_json(settings).c_str());
+    std::fprintf(stderr, "ernie prefill_program=%llu\n", static_cast<unsigned long long>(pr::prompt_program(settings)));
     const auto t_load = clock_type::now();
     dev::HipRank device(settings, std::move(probe));
     std::printf("ernie rank %u expert_storage %s\n", rank, settings.expert_pack.empty() ? "checkpoint" : "sp2");

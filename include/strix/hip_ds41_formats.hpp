@@ -14,6 +14,13 @@ namespace strix::dist { struct ProducerStage; struct ConsumerStage; }
 namespace strix::ds41 {
 
 inline constexpr std::uint32_t product_max_rows = 8;
+// The most rows one route entry (one expert of a step) holds, and the most rows of one router / route-builder view:
+// the product kernels take an entry in parts of their row class (the same per-row arithmetic at every count) and the
+// router launches in parts of product_max_rows rows, so the bound is the widest step a forward carries.
+inline constexpr std::uint32_t route_entry_max_rows = 64;
+// Rows every route builder takes (with top_k <= 128 / rows). A view of more rows needs the compact split builder:
+// build_routes_wide_available.
+inline constexpr std::uint32_t build_routes_base_rows = 16;
 
 // Kernel forms of the decode MoE and head launches, for A/B; every form gives the same bits. 0 is the
 // original form, -1 the default. Read once from STRIX_DS41_MOE_ROUTED / _SHARED / _HEAD / _PREFILL; fixtures may
@@ -239,6 +246,11 @@ struct BuildRoutesView {
     std::uint32_t* counts = nullptr;
 };
 void enqueue_build_routes(const BuildRoutesView& view, void* stream);
+// True when enqueue_build_routes takes a view of more than build_routes_base_rows rows (up to route_entry_max_rows)
+// with this top_k over an expert interval of `expert_range` ids: the compact split builder is selected
+// (STRIX_DS41_ROUTES_FAST and STRIX_MOE_BATCH_DECODE on, at most 512 experts, top_k <= 16). It builds the same CSR and
+// order at any assignment count. A caller that plans such steps asks at load: enqueue_build_routes throws otherwise.
+[[nodiscard]] bool build_routes_wide_available(std::uint32_t top_k, std::uint32_t expert_range);
 // Select routes and build the same integer CSR in one block after the ordinary router scores.
 // Returns false without enqueueing for unsupported shapes or an explicitly selected fast router.
 // The caller owns the opt-in flag and skips enqueue_build_routes only when this returns true.

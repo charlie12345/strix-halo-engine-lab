@@ -40,6 +40,19 @@
 
 Each fold keeps the reply bits of the separate launches and has a switch to turn it off: `STRIX_HIP_TAIL_READOUT` (the next residual readout as the O-projection tail's last-block epilogue; the epilogue also stores the next layer-input norm), `STRIX_HIP_CONTROLLER_SITE` (the one-row controller site q/k/v + down -> gate as one launch), `STRIX_INK_HIP_RMS_SET` (the norms of one site as one launch; prefill), `STRIX_SCREENED_HEAD_PICK_FOLD` (the screened head pick in pass 2), `STRIX_HEAD_RESCORE_SELECT_FOLD` (the rescore select in its histogram), `STRIX_HEAD_RESCORE_SCATTER_FOLD` (the rescore scatter as the pass-2 epilogue) and `STRIX_HIP_EMBED_NORM_FOLD` (the decode embedding gather as the embed-norm prologue). `=0` restores the separate launch.
 
+`STRIX_HIP_STEP_EPILOGUE` (default on, exact) runs the captured one-row attention step with the output gate as the
+attention output store's epilogue and the split merge inside the flash. It removes the gate and combine launches. The
+fold applies only to BF16 attention layers. FAST and TURBO bind the low-bit attention pack and therefore keep
+the incumbent step. On gfx1151 with EXACT, a p5k prompt and 256 generated tokens, decode fell from 8,512 to 8,498 ms
+with identical ids. `=0` restores the separate launches. `STRIX_HIP_STEP_PROLOGUE=1` (default off) also folds the
+grouped glue into the step. Its fused kernel called the step binding out of line, which kept the kernel arguments in
+private memory. On gfx1151 it used 256 VGPRs and 480 bytes of scratch, and decode with it was 6.8 % slower. With the
+binding inlined, the kernel uses 244 VGPRs and no scratch, and every other kernel compiles to the same instructions.
+The device A/B on that kernel (gfx1151, EXACT, p5k prompt, 256 generated tokens, identical ids and logits) still
+loses: 8,669.4 ms with the prologue against 8,506.9 ms without, +1.9 %. The cause is the grouped glue, which runs
+serially in every work-group of the fused flash (`src/attn_core/prepared_gqa_glue_hip.hpp`). The prologue stays
+default off.
+
 ### Inkling 2 Mini HIP split residual schedule (turbo-wide plain, same bits)
 
 `STRIX_HIP_RESIDUAL_SPLIT=1` runs the one-row decode residual readout and the read+norm transition on eight workgroups
@@ -108,6 +121,19 @@ communicator. Unset or empty leaves the mask at zero. Joint calibration also
 requires `STRIX_DIST_USB4_CALIBRATE=joint` and eligible links. Native timing and
 qualification are pending for the new serving cells.
 [Resolver](../src/minimax/engine/mm_defaults.cpp) · [Parity cases](../tests/serve_cli_parity_tests.cpp).
+<a id="usb4-host-transport-opt-ins"></a>
+### USB4 pair transport opt-ins (single CRC, pipelined chunks, weighted parts)
+Explicit switches on the shared pair transport, all off by default until a two-node receipt
+qualifies them: `STRIX_DIST_SINGLE_CRC=1` and `STRIX_DIST_HOST_PIPELINED=1` (one CRC pass and
+unacknowledged-at-return chunks in the chunked host pipeline, sealed per collective),
+`STRIX_DIST_USB4_SMALL_RESEND=0` and `STRIX_DIST_USB4_EAGER_OWN=1` (small messages without a
+copy, links owned by the eager loop), `STRIX_DIST_USB4_FAST_CABLE_FIRST=1`,
+`STRIX_DIST_USB4_CALIBRATE=joint`, `STRIX_DIST_USB4_CABLE_CEILING=N` (per mille),
+`STRIX_DIST_ROUTE=auto_loaded` with `STRIX_DIST_ROUTE_LOAD`, `STRIX_DIST_GPU_WEIGHTED=1`,
+`STRIX_DIST_GPU_SCATTER_FENCE=release` and, only with it, `STRIX_DIST_GPU_EVENT_WITNESS=0`.
+Both ranks set the same values. Delivered bytes are unchanged; a frame lost in any pipelined
+chunk is repaired (host fixtures). Native timing and qualification are pending.
+[Switch table](engine/transport/communicator.md#host-transport-integrity-single-crc-and-pipelined-chunks) · [Fixtures](../tests/dist_exchange_contract_tests.cpp).
 <a id="glm-pair-idle-quiesce"></a>
 ### GLM pair idle receive retirement
 With a live GPU-direct link, both GLM serving ranks retire queued device
@@ -1754,6 +1780,13 @@ Three EXACT levers, each bitwise its incumbent path:
 
 `STRIX_HC_LOADS_AHEAD=1` selects the HIP norm and lane-chain output loads-ahead schedule for admitted widths; it
 defaults to 0.
+`STRIX_HC_C1_INJECT_NORM=1` (default 0, exact schedule; pending its device identity receipt) lets the one-row eager
+loops hand an HC inject step and the HC mix that reads its streams to the backend as one pair
+(`include/strix/step_fold.hpp`). HIP runs the existing inject + normalization kernel of the window fold at one row (its
+width a trait of the shared HC geometry list, so Qwen4 and Flash-Next both bind),
+then the incumbent split-K projection and output with the normalization already stored: one launch fewer per
+admitted site (80 per Qwen4 token), same expressions and order. Captured, persistent (`STRIX_HC_PERSISTENT=1`),
+deferred-norm, distinct-stream-storage and telemetry-observed dispatch keep the separate launches.
 `STRIX_MOE_WAVE_AHEAD` (default on; exact) selects the shared loads-ahead trait for admitted Q4_K and Q5_1 wave rows
 in decode and grouped verification and for the Q5_1 slot-parallel raw dots of the A8 gate/up route (whole 256-feature
 chunks): a wave issues the packed codes, scales and activations of several chunks before the first FMA, then applies

@@ -126,6 +126,10 @@ void shell_tests(const std::filesystem::path& root) {
                                     "--profile", "turbo", "--kv", "int8", "--print-effective-config"}, host);
     check(pending_kv.code == 2 && contains(pending_kv.error, "contract") && contains(pending_kv.error, "\"precision\":\"bf16\""),
           "serve refuses compact contract-only KV with the native receipt");
+    const auto fp8 = invoke({"serve", "--registry-root", r, "--model", model, "--",
+                             "--profile", "turbo", "--kv", "fp8", "--print-effective-config"}, host);
+    check(fp8.code == 2 && contains(fp8.error, "no fp8 KV path") && contains(fp8.error, "\"precision\":\"bf16\""),
+          "TURBO refuses FP8 KV until the device can execute it and reports BF16");
     const auto badlocal = invoke({"serve", "--registry-root", r, "--model", model, "--", "--world", "1", "--rank", "1"}, host);
     check(badlocal.code == 2 && contains(badlocal.error, "--world 1 needs rank 0"), "one node refuses a follower rank");
 
@@ -291,6 +295,39 @@ std::vector<std::uint32_t> served_ids(const std::vector<std::uint32_t>& prompt, 
     return all.empty() ? std::vector<std::uint32_t>{} : all[0];
 }
 
+void prefill_identity_binding() {
+    namespace env = strix::env_arms;
+    const auto arms = env::parse("iu4:STRIX_ERNIE_PREFILL_IU4_LAYER=2");
+    env::apply(arms, arms.arms.front());
+
+    std::vector<std::string> flags{"--profile", "fast"};
+    pr::Settings native;
+    pr::resolve_profile(flags, native);
+    pr::resolve_prefill_iu4(native);
+    const auto fast = e::parse_options(std::vector<std::string>{"--world", "1", "--profile", "fast", "--prefix-cache", "on"});
+    const auto program = pr::prompt_program(native);
+    check(native.prefill_iu4.gate_up_on(2U) && program != 0U && program == pr::prompt_program(fast.pair) &&
+          pr::profile_json(native) == pr::profile_json(fast.pair) &&
+          contains(e::effective_config(fast).dump(), "\"prefill_program\":\"" + std::to_string(program) + "\""),
+          "rank and HTTP resolve and report the same W4A4 masks and program");
+    check(contains(e::effective_config(fast).dump(), "\"prefix_cache\":false"),
+          "W4A4 disables reuse from exact prefixes");
+
+    bool refused = false;
+    try {
+        (void)e::parse_options(std::vector<std::string>{"--world", "1", "--profile", "fast", "--session-cache-mb", "8"});
+    } catch (const std::invalid_argument& ex) {
+        refused = contains(ex.what(), "requires exact KV rows");
+    }
+    check(refused, "W4A4 cannot enter named exact-session retention");
+    const auto exact = e::parse_options(std::vector<std::string>{"--world", "1", "--profile", "exact",
+                                                                "--prefix-cache", "on", "--session-cache-mb", "8"});
+    check(pr::prompt_program(exact.pair) == 0U && !exact.pair.prefill_iu4.any() &&
+          contains(e::effective_config(exact).dump(), "\"prefix_cache\":true"),
+          "EXACT keeps the incumbent prompt program and cache eligibility under the same override");
+    env::restore(arms);
+}
+
 void mixed_round_binding() {
     namespace env = strix::env_arms;
     auto& declines = strix::profile::process_declines();
@@ -346,6 +383,7 @@ int main() {
         std::filesystem::remove_all(root, ignored);
         shell_tests(root);
         parity_tests();
+        prefill_identity_binding();
         mixed_round_binding();
         std::filesystem::remove_all(root, ignored);
     } catch (const std::exception& ex) {

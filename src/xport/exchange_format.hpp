@@ -153,6 +153,193 @@ inline constexpr bool exchange_bf16_overflow(std::uint32_t word) noexcept {
     return magnitude >= 0x7f7f8000U && magnitude < 0x7f800000U;
 }
 
+#if defined(__HIPCC__) || defined(__CUDACC__)
+#define STRIX_EXCHANGE_HD __host__ __device__
+#else
+#define STRIX_EXCHANGE_HD
+#endif
+// The rank-order sum must stay one binary32 addition of two widened values: a widened block value ends in a multiply
+// (ratio * scale), and a contracted multiply-add would give a different sum on a path that contracts than on one that
+// does not (device consumer against the host row fold). Clang honours the pragma per expression; GCC takes the option
+// per function, so the host loops that inline these helpers carry STRIX_EXCHANGE_NO_CONTRACT themselves.
+#if defined(__clang__)
+#define STRIX_EXCHANGE_NO_CONTRACT
+#define STRIX_EXCHANGE_NO_CONTRACT_SCOPE _Pragma("clang fp contract(off)")
+#elif defined(__GNUC__)
+#define STRIX_EXCHANGE_NO_CONTRACT __attribute__((optimize("fp-contract=off")))
+#define STRIX_EXCHANGE_NO_CONTRACT_SCOPE
+#else
+#define STRIX_EXCHANGE_NO_CONTRACT
+#define STRIX_EXCHANGE_NO_CONTRACT_SCOPE
+#endif
+
+// Bytes of one wire segment of `elems` values (no overflow check: for sizes already admitted by
+// exchange_payload_bytes; usable on the device).
+STRIX_EXCHANGE_HD constexpr std::size_t exchange_segment_bytes(ExchangeFormat f, std::size_t elems) noexcept {
+    const unsigned bits = exchange_block_bits(f);
+    if (bits == 0) return elems * (f == ExchangeFormat::f32 ? 4U : 2U);
+    return dist::block_partials::blocks(elems) * (dist::block_partials::kScaleBytes + bits * dist::block_partials::kValues / 8U);
+}
+
+// Admission of a message to the device pack / join kernels (exchange_join_hip.hpp). The 16-bit and FP32 kernels move
+// whole 4-value packets: their messages are multiples of four values; a block format pads its last scale group. A
+// join of a folded exchange reads the FP32 fold slot but is admitted by the message's own wire format (the slot holds
+// exactly that many values, so its last packet may be short).
+STRIX_EXCHANGE_HD constexpr bool exchange_elems_admitted(ExchangeFormat f, std::size_t elems) noexcept {
+    return elems != 0 && (exchange_block_bits(f) != 0 || elems % dist::block_partials::kPacketValues == 0);
+}
+// A pack in a format that substitutes what it cannot carry must count those values (the count is the only signal that
+// the exchange has to be discarded): every format but f32, which carries every word.
+STRIX_EXCHANGE_HD constexpr bool exchange_pack_counts_invalid(ExchangeFormat f) noexcept { return f != ExchangeFormat::f32; }
+
+// A split-producer chunk frame (xport/split_frame.hpp) of rows x width values with the head at `head_cols`: the head
+// part is its own wire segment and the tail part another, each packed from its first value. With head_cols a multiple
+// of the scale group (64) no scale is shared between the two parts, and when the tail is whole groups as well the two
+// segments are exactly the bytes of the unsplit message.
+struct ExchangeSplit {
+    std::size_t head_bytes = 0, tail_bytes = 0;
+    [[nodiscard]] constexpr std::size_t bytes() const noexcept { return head_bytes + tail_bytes; }
+};
+[[nodiscard]] constexpr bool exchange_split_aligned(std::size_t width, std::size_t head_cols) noexcept {
+    return head_cols != 0 && head_cols < width && head_cols % dist::block_partials::kValues == 0;
+}
+[[nodiscard]] constexpr ExchangeSplit exchange_split_bytes(ExchangeFormat f, std::size_t rows, std::size_t width,
+                                                            std::size_t head_cols) {
+    if (!exchange_split_aligned(width, head_cols))
+        throw std::invalid_argument("TP2 exchange split head must be a multiple of 64 columns inside the row");
+    return {exchange_payload_bytes(f, rows, head_cols), exchange_payload_bytes(f, rows, width - head_cols)};
+}
+
+// binary32 word -> binary16 word, round to nearest even (the device packer's conversion). NaN is quieted and keeps
+// the high payload bits; it is outside the exchange contract either way.
+STRIX_EXCHANGE_HD constexpr std::uint16_t round_exchange_f16(std::uint32_t word) noexcept {
+    const auto sign = static_cast<std::uint16_t>((word >> 16U) & 0x8000U);
+    const std::uint32_t mag = word & 0x7fffffffU;
+    if (mag > 0x7f800000U) return static_cast<std::uint16_t>(sign | 0x7e00U | ((mag >> 13U) & 0x01ffU));
+    if (mag >= 0x47800000U) return static_cast<std::uint16_t>(sign | 0x7c00U);  // 2^16 and above, and infinity
+    const std::uint32_t exponent = mag >> 23U;
+    if (exponent < 102U) return sign;  // below 2^-25: zero
+    const std::uint32_t mantissa = (mag & 0x007fffffU) | 0x00800000U;
+    // Normal results drop 13 bits; subnormal results (exponent < 113) drop 126 - exponent, in units of 2^-24.
+    const std::uint32_t shift = exponent >= 113U ? 13U : 126U - exponent;
+    std::uint32_t half = exponent >= 113U ? ((exponent - 112U) << 10U) + ((mantissa & 0x007fffffU) >> 13U) : mantissa >> shift;
+    const std::uint32_t rest = mantissa & ((std::uint32_t{1} << shift) - 1U), tie = std::uint32_t{1} << (shift - 1U);
+    half += rest > tie || (rest == tie && (half & 1U) != 0U) ? 1U : 0U;  // a carry moves into the exponent, up to infinity
+    return static_cast<std::uint16_t>(sign | half);
+}
+STRIX_EXCHANGE_HD constexpr bool exchange_f16_overflow(std::uint32_t word) noexcept {
+    return (word & 0x7fffffffU) < 0x7f800000U && (round_exchange_f16(word) & 0x7fffU) == 0x7c00U;
+}
+// binary16 word -> binary32 word, exact.
+STRIX_EXCHANGE_HD constexpr std::uint32_t widen_exchange_f16_word(std::uint16_t half) noexcept {
+    const std::uint32_t sign = std::uint32_t{half & 0x8000U} << 16U, exponent = (half >> 10U) & 0x1fU;
+    std::uint32_t mantissa = half & 0x03ffU;
+    if (exponent == 0x1fU) return sign | 0x7f800000U | (mantissa != 0 ? 0x00400000U | (mantissa << 13U) : 0U);
+    if (exponent != 0) return sign | ((exponent + 112U) << 23U) | (mantissa << 13U);
+    if (mantissa == 0) return sign;
+    std::uint32_t biased = 113U;  // the leading one of a subnormal moves up to bit 10
+    while ((mantissa & 0x0400U) == 0) {
+        mantissa <<= 1U;
+        --biased;
+    }
+    return sign | (biased << 23U) | ((mantissa & 0x03ffU) << 13U);
+}
+STRIX_EXCHANGE_HD inline float widen_exchange_f16(std::uint16_t half) noexcept {
+    return dist::block_partials::word_float(widen_exchange_f16_word(half));
+}
+STRIX_EXCHANGE_HD inline float widen_exchange_bf16(std::uint16_t half) noexcept {
+    return numeric::bf16_bits::bf16_to_float(half);
+}
+
+// The one sum of an exchange in every format and on every path: rank 0's widened partial plus rank 1's, one
+// binary32 addition. Both ranks evaluate it in this order, so both hold the same bits whatever the wire format.
+STRIX_EXCHANGE_HD inline float rank_order_sum(float rank0, float rank1) noexcept {
+    STRIX_EXCHANGE_NO_CONTRACT_SCOPE
+    return rank0 + rank1;
+}
+
+// The operands of a join in rank order: rank 0's partial first on both ranks (this rank's own is `local`). Every
+// consumer, device or host, orders its two payloads through this one rule.
+template<class Payload>
+struct PeerOrder {
+    Payload rank0{};
+    Payload rank1{};
+};
+template<class Payload>
+STRIX_EXCHANGE_HD constexpr PeerOrder<Payload> peer_order(Payload local, Payload peer, unsigned rank) noexcept {
+    return rank == 0 ? PeerOrder<Payload>{local, peer} : PeerOrder<Payload>{peer, local};
+}
+
+// Host reference of the device packers: `source` FP32 values -> one wire segment of format `f`. Returns false when a
+// value cannot be carried (a nonfinite value in a block format, a finite value that rounds to an infinity in a 16-bit
+// one): the device packer counts the same inputs and the exchange is then discarded.
+inline bool pack_exchange(ExchangeFormat f, std::span<const float> source, std::span<std::byte> wire) {
+    if (wire.size() != exchange_payload_bytes(f, 1, source.size()))
+        throw std::invalid_argument("TP2 exchange pack: wire size differs from the format's");
+    using dist::block_partials::float_word;
+    bool valid = true;
+    switch (f) {
+    case ExchangeFormat::f32:
+        for (std::size_t i = 0; i < source.size(); ++i)
+            dist::block_partials::write_word<4>(wire.data() + 4U * i, float_word(source[i]));
+        return true;
+    case ExchangeFormat::f16:
+    case ExchangeFormat::bf16:
+        for (std::size_t i = 0; i < source.size(); ++i) {
+            const auto word = float_word(source[i]);
+            const bool bf = f == ExchangeFormat::bf16;
+            valid = valid && !(bf ? exchange_bf16_overflow(word) : exchange_f16_overflow(word));
+            dist::block_partials::write_word<2>(wire.data() + 2U * i, bf ? round_exchange_bf16(word) : round_exchange_f16(word));
+        }
+        return valid;
+    case ExchangeFormat::i8b64: return dist::block_partials::pack<8>(source, wire);
+    case ExchangeFormat::i6b64: return dist::block_partials::pack<6>(source, wire);
+    case ExchangeFormat::i4b64: return dist::block_partials::pack<4>(source, wire);
+    }
+    throw std::invalid_argument("TP2 exchange pack: unknown format");
+}
+
+// Host reference of the consumer's widening loads: one wire segment -> FP32.
+inline void widen_exchange(ExchangeFormat f, std::span<const std::byte> wire, std::span<float> out) {
+    if (wire.size() != exchange_payload_bytes(f, 1, out.size()))
+        throw std::invalid_argument("TP2 exchange widen: wire size differs from the format's");
+    using dist::block_partials::read_word;
+    switch (f) {
+    case ExchangeFormat::f32:
+        for (std::size_t i = 0; i < out.size(); ++i) out[i] = dist::block_partials::word_float(read_word<4>(wire.data() + 4U * i));
+        return;
+    case ExchangeFormat::f16:
+        for (std::size_t i = 0; i < out.size(); ++i)
+            out[i] = widen_exchange_f16(static_cast<std::uint16_t>(read_word<2>(wire.data() + 2U * i)));
+        return;
+    case ExchangeFormat::bf16:
+        for (std::size_t i = 0; i < out.size(); ++i)
+            out[i] = widen_exchange_bf16(static_cast<std::uint16_t>(read_word<2>(wire.data() + 2U * i)));
+        return;
+    case ExchangeFormat::i8b64: return dist::block_partials::unpack<8>(wire, out);
+    case ExchangeFormat::i6b64: return dist::block_partials::unpack<6>(wire, out);
+    case ExchangeFormat::i4b64: return dist::block_partials::unpack<4>(wire, out);
+    }
+    throw std::invalid_argument("TP2 exchange widen: unknown format");
+}
+
+// Host reference of the join: out[i] = widen(rank0)[i] + widen(rank1)[i], rank 0 first. `out` holds the element count.
+STRIX_EXCHANGE_NO_CONTRACT inline void exchange_peer_sum(ExchangeFormat f, std::span<const std::byte> rank0,
+                                                         std::span<const std::byte> rank1, std::span<float> out) {
+    STRIX_EXCHANGE_NO_CONTRACT_SCOPE
+    constexpr std::size_t kChunk = 4U * dist::block_partials::kValues;  // whole scale groups: chunks widen independently
+    float a[kChunk], b[kChunk];
+    if (rank0.size() != rank1.size() || rank0.size() != exchange_payload_bytes(f, 1, out.size()))
+        throw std::invalid_argument("TP2 exchange sum: wire sizes differ from the format's");
+    for (std::size_t first = 0; first < out.size(); first += kChunk) {
+        const std::size_t n = std::min(kChunk, out.size() - first);
+        const std::size_t at = exchange_segment_bytes(f, first), bytes = exchange_segment_bytes(f, n);
+        widen_exchange(f, rank0.subspan(at, bytes), std::span<float>(a, n));
+        widen_exchange(f, rank1.subspan(at, bytes), std::span<float>(b, n));
+        for (std::size_t i = 0; i < n; ++i) out[first + i] = rank_order_sum(a[i], b[i]);
+    }
+}
+
 // One receipt line per prefill: format, messages, bytes per message, and the mean wire ms per message of the
 // exchange module (host progress thread: header to trailer), measured by the caller.
 inline void print_exchange_receipt(unsigned rank, ExchangeFormat f, std::uint64_t messages, std::uint64_t bytes, double wire_s) {

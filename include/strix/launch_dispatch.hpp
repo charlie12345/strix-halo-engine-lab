@@ -118,6 +118,12 @@ public:
     void dispatch_runtime_step(
         const ExecutionDispatchContext& context) override;
 
+    // The registered backend pair launcher of the two steps' launchers (strix/step_fold.hpp). Declines while
+    // telemetry observes dispatch, so every observed step keeps its own record.
+    bool dispatch_kernel_pair(
+        const ExecutionDispatchContext& first,
+        const ExecutionDispatchContext& second) override;
+
     // The validated kernel launcher dispatch_kernel(context) would call, for a caller that launches several rows
     // of one step at once (rows_launch_for); null when this dispatcher reports telemetry per dispatch.
     [[nodiscard]] const CompiledStepLauncher* kernel_launcher(const ExecutionDispatchContext& context) const {

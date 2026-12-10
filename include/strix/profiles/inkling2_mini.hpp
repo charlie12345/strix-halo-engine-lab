@@ -539,7 +539,9 @@ inline constexpr std::array<profile::Lever, 50> kMiniLevers{{
      .ready = {false, true, false, true}, .runnable = {false, true, false, true}, .target = "sp4t-attn", .off = "0",
      .source = "TURBO = \"sp4t-attn-gate\" (SP4 output gate on top of sp4t-attn) in the serial decode band of "
                "kMiniSp4GateDecodeBand (gfx1151, 2,286..8,230 resident positions, one lane; TURBO gate v2 PASS, "
-               "plain decode x1.079..1.094); everywhere else the TURBO cell is the FAST cell (sp4t-attn). "
+               "plain decode x1.079..1.094); everywhere else the TURBO cell is the FAST cell. FAST refines sp4t-attn "
+               "to sp4t-attn-gate in kMiniSp4GateFastBand (gfx1151, 4,097..8,230 resident positions, one lane; gate v2 "
+               "FAST class rule: prompt <= 16K class PASS, final; profile::LadderRow::refines). "
                "Tier rule (FAST must pass gate v2; main decision 2026-12-05): FAST = \"sp4t-attn\" (SP4 attention "
                "projections + head; gate v2 FAST PASS with the v2 head rescore, 0 windows FAIL, kMiniSp4AttnGate), TURBO "
                "inherits it; explicit \"sp4t\" (head alone, kMiniSp4HeadGate) stays available. In the decode regimes of "
@@ -940,12 +942,34 @@ inline constexpr auto kMiniLadderWithoutSerialGate = [] {
     std::ranges::copy(kMiniStartupLadder, tensor);
     return ladder;
 }();
-// FAST's column is sp4t-attn. TURBO's column is sp4t-attn-gate, judged over the FAST cell: it runs only inside the
-// serial gate band (kMiniSp4GateDecodeBand) and returns sp4t-attn elsewhere. The serve route resolves without the
-// serial band (kMiniProfileWithoutSerialGate), so served decode keeps sp4t-attn in every tier.
+// FAST band refinement of the same gate arm (profile::LadderRow::refines): in the 8K gate class the FAST cell
+// sp4t-attn is refined to sp4t-attn-gate. Gate v2 FAST class rule (re-reduction of the FG spools with the current
+// gate_v2.py, 2026-12-09): prompt <= 16K class, 1,134 rows (final), PASS on replay and free-running. The 2K class
+// (free-running dNLL +0.0120) is UNRESOLVED, so 2,286..4,096 stays TURBO-only until more null arms settle it. Timing:
+// the 7,974-prompt arm of the band receipt, measured exactly over sp4t-attn (8,230 positions; the lower edge 4,097
+// has no timing of its own, so it is EDGE-TIMING PENDING and keeps its nominal band).
+inline constexpr profile::LadderRow kMiniSp4GateFastBand{
+    .lever = kMiniLowBitHead, .value = "sp4t-attn-gate", .tier = profile::Name::fast, .phase = profile::Phase::decode,
+    .device = "gfx1151", .min_context = 4097, .max_context = 8230, .min_lanes = 1, .max_lanes = 1,
+    .speedup = 1.079, .noise = 0.03,
+    .receipt = "2026-12-01 gfx1151 serial greedy, speculation off, 256 tokens, ABC/CBA. "
+               "7,974 prompt tokens. SP4 attention+head 35.18 tok/s; SP4 attention+gate+head 37.97 tok/s.",
+    .identity = "sp4t-attention-gate-head-v2", .band_bound = true,
+    .band_evidence = {{8230}, {8192},
+        "2026-12-09 Gate v2 FAST class rule (FG spools re-reduced, gate_v2.py sha256 44182f8b5a0356a8): prompt <= 16K "
+        "class, 1,134 rows, final, PASS replay and free-running; replay TOTAL KL 0.00362, top-1 0.9815, dNLL +0.00570.",
+        true, false},
+    .refines = "sp4t-attn",
+};
+// FAST's column is sp4t-attn, refined to sp4t-attn-gate in kMiniSp4GateFastBand. TURBO's column is sp4t-attn-gate,
+// judged over the FAST cell: it runs inside the serial gate band (kMiniSp4GateDecodeBand) and returns the FAST cell
+// elsewhere. The serve route resolves without the serial bands (kMiniProfileWithoutSerialGate), so served decode keeps
+// sp4t-attn in every tier.
 inline constexpr auto kMiniLadder = [] {
-    std::array<profile::LadderRow, kMiniLadderWithoutSerialGate.size() + 1U> ladder{};
-    *std::ranges::copy(kMiniLadderWithoutSerialGate, ladder.begin()).out = kMiniSp4GateDecodeBand;
+    std::array<profile::LadderRow, kMiniLadderWithoutSerialGate.size() + 2U> ladder{};
+    auto out = std::ranges::copy(kMiniLadderWithoutSerialGate, ladder.begin()).out;
+    *out++ = kMiniSp4GateDecodeBand;
+    *out = kMiniSp4GateFastBand;
     return ladder;
 }();
 

@@ -1,6 +1,7 @@
 // GLM-5.3-Flash Tier A host emulation (see glm_host.hpp; orders R1-R18 of design notes).
 // Build with -ffp-contract=off -fno-fast-math: every fmaf below is the only fused operation.
 #include "glm/host/glm_host.hpp"
+#include "strix/head_argmax.hpp"
 #include "strix/moe/route_policy.hpp"
 
 #include <algorithm>
@@ -289,14 +290,13 @@ void moe_combine(const Route& r, std::span<const float> expert_out, std::span<co
 }
 
 ArgMax argmax_local(std::span<const float> logits, std::uint32_t id0) {
-    check_finite(logits, "C5 logits");
-    ArgMax a{logits[0], id0};
-    for (std::size_t i = 1; i < logits.size(); ++i)
-        if (logits[i] > a.value) a = {logits[i], id0 + static_cast<std::uint32_t>(i)};
-    return a;
+    if (logits.empty()) throw std::invalid_argument("C5 logits: empty vocabulary slice");
+    const auto pick = strix::head_argmax::reference(logits);
+    if (pick.nonfinite != 0U) check_finite(logits, "C5 logits");
+    return {pick.value, id0 + pick.index};
 }
 ArgMax argmax_merge(ArgMax a, ArgMax b) {
-    if (b.value > a.value || (b.value == a.value && b.id < a.id)) return b;
+    if (strix::head_argmax::ordered_better(b.value, b.id, a.value, a.id)) return b;
     return a;
 }
 

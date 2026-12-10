@@ -162,6 +162,32 @@ void gdn_row_span_rows_preflight(std::span<const ExecutionDispatchContext> rows,
 void gdn_row_span_rows_launch(std::span<const ExecutionDispatchContext> rows, const HipGdnRowSpanConfig& config);
 // Commit for the layer of `row` (any R1 GDN context of that layer) on the current stream.
 void gdn_row_span_commit_launch(const ExecutionDispatchContext& row, const HipGdnRowSpanConfig& config);
+// Multi-layer, multi-span persistent commit (src/ops/recur/gated_delta_commit_span.hpp): the pending rows of several
+// (layer, session) spans in launches of up to 48 spans (every session of as many whole layers as fit) instead of one
+// launch per span; each head's update is the per-layer commit's. `spans` is layer-major (every session of the first layer,
+// then the next layer); `sessions` is the session count. A no-op for spans with no pending rows.
+struct GdnRowSpanCommitSpan {
+    GdnRowSpanLayer layer;
+    const GdnRowSpanControl* control = nullptr;
+};
+void gdn_row_span_commit_spans_enqueue(std::span<const GdnRowSpanCommitSpan> spans, std::uint32_t sessions,
+    const HipGdnLauncherConfig& config, void* stream);
+// STRIX_GDN_COMMIT_SPANS=1 (default off). The window-accumulate state cadence uses the multi-span commit regardless.
+[[nodiscard]] bool gdn_row_span_commit_spans_enabled();
+// Commit of every layer in `rows` (one R1 GDN context per layer, one session) on the current stream: the multi-span
+// commit when enabled, else gdn_row_span_commit_launch per layer.
+void gdn_row_span_commit_layers_launch(std::span<const ExecutionDispatchContext> rows, const HipGdnRowSpanConfig& config);
+// The same for several sessions (each lists the same layers in the same order): one multi-span launch covers
+// whole layers of every session.
+struct HipGdnRowSpanCommitSession {
+    std::span<const ExecutionDispatchContext> rows;
+    const HipGdnRowSpanConfig* config = nullptr;
+};
+void gdn_row_span_commit_cohort_launch(std::span<const HipGdnRowSpanCommitSession> sessions);
+// Output-norm prologue (STRIX_QPF2K_GDN_OUT_PROLOGUE): releases the side stream and events this launcher created for
+// `stream` on the current device. The owner of an execution stream calls it before destroying that stream; a no-op
+// when the route never ran on it.
+void gdn_out_prologue_release(void* stream);
 // Cohort of several sessions' windows of one layer (at most eight rows in total): each segment
 // is one session's layer state, consecutive rows and control, admitted as by gdn_row_span_enqueue.
 // The input projections, gates, gated norm and output projection run once for all rows (each
@@ -170,6 +196,9 @@ struct GdnRowSpanCohortSegment {
     GdnRowSpanLayer layer;
     std::span<const GdnRowSpanRow> rows;
     const GdnRowSpanControl* control = nullptr;
+    // Optional host snapshot of the same control word, owned by this round until enqueue returns. When set the
+    // segmented prepare and recurrence take it by value and never read the mapped word (the commit still uses `control`).
+    const GdnRowSpanControl* replay = nullptr;
 };
 void gdn_row_span_cohort_enqueue(std::span<const GdnRowSpanCohortSegment> segments, const HipGdnLauncherConfig& config,
     void* stream);
@@ -181,6 +210,7 @@ void gdn_row_span_cohort_enqueue(std::span<const GdnRowSpanCohortSegment> segmen
 struct HipGdnRowSpanCohortSegment {
     std::span<const ExecutionDispatchContext> rows;
     const HipGdnRowSpanConfig* config = nullptr;
+    const GdnRowSpanControl* replay = nullptr;
 };
 void gdn_row_span_cohort_rows_preflight(std::span<const HipGdnRowSpanCohortSegment> segments);
 void gdn_row_span_cohort_rows_launch(std::span<const HipGdnRowSpanCohortSegment> segments);

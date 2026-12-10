@@ -6,12 +6,18 @@
 namespace strix::deepseek41 {
 namespace {
 
-// The pair control frame carries sampled rows as one 32-bit wire mask (serve::sampling_row_wire_mask).
+// One definition of each row constant: the host plan (strix/deepseek41_batch_rows.hpp) names the launch parts of the
+// shared kernel sites and the widest step; the sites own the numbers.
+static_assert(batch_rows::site_part_rows == ds41::site_part_rows && batch_rows::router_part_rows == ds41::product_max_rows);
+static_assert(batch_rows::physical_rows == ds41::route_entry_max_rows && batch_rows::qualified_rows == ds41::build_routes_base_rows);
+static_assert(BatchForward::extended_max_rows == batch_rows::physical_rows);
+
+// The pair control frame carries sampled rows as one 32-bit wire mask (serve::sampling_row_wire_mask). A step wider
+// than the mask (strix/deepseek41_batch_rows.hpp) has no bit for its rows past it: they are greedy rows.
 template <class Row>
 [[nodiscard]] constexpr std::uint32_t wire_row_bit(Row row) {
     static_assert(std::is_unsigned_v<Row>);
-    if (row >= Row{32}) throw std::invalid_argument("deepseek41 batch forward: sampled row exceeds the wire mask");
-    return std::uint32_t{1} << row;
+    return batch_rows::wire_row_bit(static_cast<std::uint32_t>(row));
 }
 
 // STRIX_DS41_OB_SPLIT=K: the tensor-parallel o_b half in K column chunks, each one's exchange overlapping the next one's
@@ -384,10 +390,13 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
     if (R == 0U || R > m.row_capacity) throw std::invalid_argument("deepseek41 batch forward: rows exceed the configured step limit");
     // Doorbells on a private stream while this step is in flight (strix/device/dispatch_keepalive.hpp).
     const auto keepalive = m.keepalive ? std::optional<::strix::device::HipDispatchKeepalive::Scope>(m.keepalive->scope()) : std::nullopt;
-    static_assert(extended_max_rows < 32U);
-    const auto all_rows = wire_row_bit(R) - 1U;
+    const auto all_rows = batch_rows::wire_all_rows(R);
     if (sampled_rows != 0U && (!m.options.sampling || (sampled_rows & ~all_rows) != 0U || first_layer != 0U || front_cut != 0U))
         throw std::invalid_argument("deepseek41 batch forward: invalid sampled row mask");
+    // A forward with sampling keeps its limit at qualified_max_rows (refused at load otherwise), so this holds for
+    // every step a planner makes; a direct caller's mask is checked before any device work.
+    if (!batch_rows::sampled_rows_admitted(sampled_rows, R))
+        throw std::invalid_argument("deepseek41 batch forward: more sampled rows than one step carries");
     std::array<std::uint32_t, extended_max_rows> sample_indices{};
     std::size_t sample_count = 0;
     // segments: the runs of equal slots; a slot may hold one run only, at consecutive positions from its position
@@ -1067,7 +1076,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                             [&](const auto& peer_view) { ready_detail::scatter(peer_view, m.ekv.p + std::size_t{r0} * n, rn, n, half, other, st); });
                     }
                 } else {
-                    ds41::enqueue_f16_rows(v, st);
+                    ds41::enqueue_f16_step_rows(v, st);
                 }
                 if (exchanged) {
                     ds41::enqueue_engram_inject(stream_now(), m.ekv.p, m.devf(p + "engram_q_norm.weight"), m.devf(p + "engram_k_norm.weight"), R, H,
@@ -1086,7 +1095,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                                                                         core::tp_join::Columns{R, half, (1U - m.options.rank) * half, n});
                 check(hipGetLastError(), "engram_scatter");
             } else {
-                ds41::enqueue_f16_rows(v, st);
+                ds41::enqueue_f16_step_rows(v, st);
             }
             ds41::enqueue_engram_inject(stream_now(), m.ekv.p, m.devf(p + "engram_q_norm.weight"), m.devf(p + "engram_k_norm.weight"), R, H,
                                         1e-20F, st);
@@ -1479,10 +1488,11 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 v.out = out;
                 return v;
             };
+            // decode-step rows: a step above sixteen rows in parts of sixteen, each a narrower step's launch
             if (r.ratio == 2U)  // one launch with STRIX_DS41_F16_PAIR=1
-                ds41::enqueue_f16_rows_pair(f16_proj(p + "attn_compressor_kv.weight", m.ckv[layer].p),
-                                            f16_proj(p + "attn_compressor_gate.weight", m.cscore[layer].p), st);
-            else ds41::enqueue_f16_rows(f16_proj(p + "attn_compressor_kv.weight", m.ckv[layer].p), st);
+                ds41::enqueue_f16_step_rows_pair(f16_proj(p + "attn_compressor_kv.weight", m.ckv[layer].p),
+                                                 f16_proj(p + "attn_compressor_gate.weight", m.cscore[layer].p), st);
+            else ds41::enqueue_f16_step_rows(f16_proj(p + "attn_compressor_kv.weight", m.ckv[layer].p), st);
             std::array<attn::hip::CompressView, extended_max_rows> views{};
             std::size_t nv = 0;
             for (const auto& g : segments) {
@@ -1540,7 +1550,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                 wv.x_stride = H;
                 wv.out_stride = attn::kIdxHeads;
                 wv.out = m.iw.p;
-                ds41::enqueue_f16_rows_pair(qv, wv, st);  // one launch with STRIX_DS41_F16_PAIR=1 (F16 q_b)
+                ds41::enqueue_f16_step_rows_pair(qv, wv, st);  // one launch with STRIX_DS41_F16_PAIR=1 (F16 q_b)
             }
             std::array<attn::hip::IndexView, extended_max_rows> ivs{};
             std::array<attn::hip::SelectView, extended_max_rows> svs{}, dvs{};
@@ -2035,7 +2045,7 @@ const std::vector<std::uint32_t>& BatchForward::run_step(std::span<const BatchRo
                     }
                 }
                 if (!m.options.gather_logits) m.gather_sampled_logits(wire, indices);
-                if (sampled_rows == all_rows) break;
+                if (sample_count == R) break;
                 if (m.distributed())
                     check(hipMemsetAsync(m.cand_own.p, 0, std::size_t{R} * sizeof(ds41::ArgmaxCandidate), st), "sample candidate holes");
             }

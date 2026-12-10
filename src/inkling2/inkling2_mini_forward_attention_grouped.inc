@@ -152,7 +152,7 @@
             tensor_layer, tensor_workspace, sp4_split_k};
         const auto prepare_with = [&](const auto& body) { return body(adapter); };
         auto* operand_failure = failure;
-        // The one-row step's epilogue (STRIX_HIP_STEP_EPILOGUE=1, default off): the output gate as the attention output
+        // The one-row step's epilogue (STRIX_HIP_STEP_EPILOGUE, default on): the output gate as the attention output
         // store's epilogue and the split merge inside the flash (no gate and no combine launch); the output stage then
         // skips its gate launch (pregated). Same bits as the separate launches.
         std::optional<attn_core::dense::PreparedBf16StepEpilogue> step_epilogue;

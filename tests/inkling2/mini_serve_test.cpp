@@ -1583,11 +1583,16 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                 // FAST: SP4 attention + head (gate v2 FAST PASS, main 2026-12-05). TURBO's column is the SP4 gate arm,
                 // judged over the FAST cell: it runs in kMiniSp4GateDecodeBand (gfx1151, 2,286..8,230 positions, one
                 // lane) and the FAST cell runs elsewhere in the FAST band, with the gate arm's decline recorded.
+                // FAST refines its cell to the same gate arm in kMiniSp4GateFastBand (gfx1151, 4,097..8,230 positions,
+                // one lane; profile::LadderRow::refines). A refined cell is bound, not declined.
                 const bool turbo = std::string_view(tier) == "turbo";
-                const bool gate = turbo && c.hip && c.device == "gfx1151" && c.extent.lanes == 1U &&
-                    c.extent.context >= 2286U && c.extent.context <= 8230U;
+                const bool serial = c.hip && c.device == "gfx1151" && c.extent.lanes == 1U;
+                const bool refined = std::string_view(tier) == "fast" && serial && c.extent.context >= 4097U &&
+                    c.extent.context <= 8230U;
+                const bool gate = refined || (turbo && serial && c.extent.context >= 2286U && c.extent.context <= 8230U);
                 const std::string column = turbo ? "sp4t-attn-gate" : "sp4t-attn";
-                const std::string effective = gate ? column : c.band ? std::string("sp4t-attn") : std::string("0");
+                const std::string effective = gate ? std::string("sp4t-attn-gate")
+                                                   : c.band ? std::string("sp4t-attn") : std::string("0");
                 const auto* arm = gate ? &strix::weight::kAttentionGateHeadSP4TPolicy
                                        : &strix::weight::kAttentionHeadSP4TPolicy;
                 require(options.qualify_decode_only == expected && (options.qualify == arm) == expected &&

@@ -1538,6 +1538,17 @@ ElementwiseRowsViews inject_known_window_rows_views(std::span<const ExecutionDis
     const HipElementwiseLauncherConfig& config) {
     return elementwise_views(prepare_inject_rows(rows, config), rows.size());
 }
+bool hip_inject_step_view(const ExecutionDispatchContext& context, void* user_data, HipInjectStepView& view) {
+    if (has_distinct_streams(require_config(user_data))) return false;
+    const auto p = prepare_inject(context, user_data);
+    view.config = &p.config;
+    view.hyper = reinterpret_cast<const void*>(p.hyper.address);
+    view.hidden = reinterpret_cast<const void*>(p.hidden.address);
+    view.weights = reinterpret_cast<const float*>(p.weights.address);
+    view.output = reinterpret_cast<const void*>(p.output.address);
+    return true;
+}
+ExecutionLaunchFunction hip_inject_launch_function() noexcept { return &launch_inject; }
 ElementwiseRowsViews moe_combine_known_window_rows_views(std::span<const ExecutionDispatchContext> rows,
     const HipElementwiseLauncherConfig& config) {
     auto views = elementwise_views(prepare_combine_rows(rows, config), rows.size());

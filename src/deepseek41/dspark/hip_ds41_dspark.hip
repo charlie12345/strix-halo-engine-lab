@@ -5,6 +5,7 @@
 #include "strix/hip_argmax_core.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/deepseek41/dspark/hip_ds41_dspark.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_batch_plan.hpp"
 #include "strix/hip_stream_readback.hpp"
 #include <iostream>
 
@@ -163,62 +164,20 @@ __global__ __launch_bounds__(128) void draft_router_select_kernel(const float* s
 }
 
 // ---- MoE routes built on the device (build_window_routes of ds41_moe.hpp, one thread) ----
-// The union is padded to rows * top_k experts with empty entries, so launches need no host sync;
-// the window kernels skip experts without entries.
+// batch::build_lane_routes (ds41_dspark_batch_plan.hpp) at lane base 0: the union is padded to max_slots slots with
+// empty entries, so launches need no host sync; the window kernels skip experts without entries.
 __global__ void build_routes_kernel(const std::uint32_t* ids, unsigned rows, unsigned k_top, unsigned split, unsigned slot_rows,
                                     unsigned max_slots, std::uint32_t* experts_out,
                                     std::uint32_t* begins, std::uint32_t* rows_out, std::uint32_t* slots, std::uint32_t* order,
                                     std::uint32_t* low_counts) {
-    if (threadIdx.x != 0U) return;
-    const unsigned n = rows * k_top;
-    std::uint32_t uniq[64];
-    unsigned count = 0;
-    for (unsigned i = 0; i < n; ++i) {
-        const std::uint32_t e = ids[i];
-        unsigned at = 0;
-        while (at < count && uniq[at] < e) ++at;
-        if (at < count && uniq[at] == e) continue;
-        for (unsigned j = count; j > at; --j) uniq[j] = uniq[j - 1U];
-        uniq[at] = e;
-        ++count;
-    }
-    // Slots of at most `slot_rows` entries: an expert with more entries takes several consecutive
-    // slots (each entry's product is independent of the others, so the results do not change).
-    unsigned pos = 0, slot = 0;
-    begins[0] = 0;
-    for (unsigned j = 0; j < count; ++j) {
-        unsigned in_slot = 0;
-        for (unsigned i = 0; i < n; ++i)
-            if (ids[i] == uniq[j]) {
-                if (in_slot == slot_rows) {
-                    experts_out[slot] = uniq[j];
-                    begins[++slot] = pos;
-                    in_slot = 0;
-                }
-                rows_out[pos] = i / k_top; slots[pos] = i; ++pos; ++in_slot;
-            }
-        experts_out[slot] = uniq[j];
-        begins[++slot] = pos;
-    }
-    for (; slot < max_slots; ++slot) {
-        experts_out[slot] = 0U;
-        begins[slot + 1U] = pos;
-    }
-    for (unsigned r = 0; r < rows; ++r) {
-        std::uint32_t row_slots[16];
-        for (unsigned k = 0; k < k_top; ++k) row_slots[k] = r * k_top + k;
-        for (unsigned a = 1; a < k_top; ++a)
-            for (unsigned b = a; b > 0U && ids[row_slots[b - 1U]] > ids[row_slots[b]]; --b) {
-                const std::uint32_t t = row_slots[b]; row_slots[b] = row_slots[b - 1U]; row_slots[b - 1U] = t;
-            }
-        unsigned low = 0;
-        for (unsigned k = 0; k < k_top; ++k) {
-            order[r * k_top + k] = row_slots[k];
-            low += ids[row_slots[k]] < split ? 1U : 0U;
-        }
-        low_counts[r] = low;
-    }
+    if (threadIdx.x != 0U || rows * k_top > batch::lane_entries || k_top > top_k) return;  // the builder's fixed tables
+    batch::build_lane_routes(ids, 0U, rows, k_top, split, slot_rows, 0U, max_slots, experts_out, begins, rows_out, slots, order, low_counts);
 }
+
+// The same routes for every lane of a batched pass (one block per lane, one thread): lane l owns rows
+// [l * block_size, (l + 1) * block_size) and slots [l * lane_route_slots, (l + 1) * lane_route_slots), every index in
+// the pass's rows and slots (ds41_dspark_batch_plan.hpp build_lane_routes).
+#include "moe_core/lane_routes_kernel.inc"
 
 // ---- Q8_0 rows of a wide input: one wave per output, activations read from memory (no LDS
 // staging), the declared Q8_0 product per (row, output) ----
@@ -737,29 +696,36 @@ struct DeviceDrafter::Impl {
     std::uint64_t memlog_stages_expected = 0;
     ~Impl() { (void)hipStreamDestroy(stream); }
 
+    // The two Q8_0 row launchers of the single and the batched draft: wide-row launches of at most R rows (activations
+    // read from memory), and one LDS-staged product launch of rows [r0, r0 + rows).
+    template <unsigned R>
+    void q8_rows(const std::uint8_t* weights, const DeviceQ8& w, std::uint32_t outputs, const std::int8_t* in_codes, const float* in_deltas,
+                 std::uint32_t rows, float* out) {
+        for (std::uint32_t r0 = 0; r0 < rows; r0 += R) {
+            const std::uint32_t n = std::min<std::uint32_t>(R, rows - r0);
+            STRIX_HIP_LAUNCH_GGL(Wave32, q8_rows_kernel<R>, dim3((outputs + 7U) / 8U), dim3(256), 0, stream, weights, w.row_bytes, w.width, outputs,
+                               reinterpret_cast<const signed char*>(in_codes) + static_cast<std::size_t>(r0) * w.width,
+                               in_deltas + static_cast<std::size_t>(r0) * (w.width / 32U), n, out + static_cast<std::size_t>(r0) * outputs);
+        }
+        check(hipGetLastError(), "q8 rows launch");
+    }
+    void q8_product(const std::uint8_t* weights, const DeviceQ8& w, std::uint32_t outputs, const std::int8_t* in_codes, const float* in_deltas,
+                    std::uint32_t r0, std::uint32_t rows, float* out) {
+        ProductView v;
+        v.weights = weights; v.expert_stride_bytes = 0; v.row_bytes = w.row_bytes; v.width = w.width; v.outputs = outputs;
+        v.experts = zero.data; v.expert_count = 1; v.codes = in_codes + static_cast<std::size_t>(r0) * w.width;
+        v.deltas = in_deltas + static_cast<std::size_t>(r0) * (w.width / 32U); v.rows = rows;
+        v.out = out + static_cast<std::size_t>(r0) * outputs;
+        enqueue_product(WeightFormat::q8_0, v, stream);
+    }
     // y[rows][outputs] = Q8_0 linear of x (A8 per row), launched in row chunks whose staged rows fit in LDS.
     void q8_linear(const DeviceQ8& w, const float* xin, std::uint32_t rows, float* out) {
         enqueue_quantize_a8(xin, w.width, rows, codes.data, deltas.data, sums.data, stream);
         const auto chunk = row_chunk(w.width);
-        if ((chunk < rows && wide_rows == 1U) || (rows > 1U && wide_rows == 2U)) {
-            for (std::uint32_t r0 = 0; r0 < rows; r0 += 8U) {
-                const std::uint32_t n = std::min(8U, rows - r0);
-                STRIX_HIP_LAUNCH_GGL(Wave32, q8_rows_kernel<8>, dim3((w.outputs + 7U) / 8U), dim3(256), 0, stream, w.bytes.data, w.row_bytes, w.width,
-                                   w.outputs, reinterpret_cast<const signed char*>(codes.data) + static_cast<std::size_t>(r0) * w.width,
-                                   deltas.data + static_cast<std::size_t>(r0) * (w.width / 32U), n,
-                                   out + static_cast<std::size_t>(r0) * w.outputs);
-            }
-            check(hipGetLastError(), "q8 rows launch");
-            return;
-        }
-        for (std::uint32_t r0 = 0; r0 < rows; r0 += chunk) {
-            ProductView v;
-            v.weights = w.bytes.data; v.expert_stride_bytes = 0; v.row_bytes = w.row_bytes; v.width = w.width; v.outputs = w.outputs;
-            v.experts = zero.data; v.expert_count = 1; v.codes = codes.data + static_cast<std::size_t>(r0) * w.width;
-            v.deltas = deltas.data + static_cast<std::size_t>(r0) * (w.width / 32U); v.rows = std::min(chunk, rows - r0);
-            v.out = out + static_cast<std::size_t>(r0) * w.outputs;
-            enqueue_product(WeightFormat::q8_0, v, stream);
-        }
+        if ((chunk < rows && wide_rows == 1U) || (rows > 1U && wide_rows == 2U))
+            return q8_rows<8>(w.bytes.data, w, w.outputs, codes.data, deltas.data, rows, out);
+        for (std::uint32_t r0 = 0; r0 < rows; r0 += chunk)
+            q8_product(w.bytes.data, w, w.outputs, codes.data, deltas.data, r0, std::min(chunk, rows - r0), out);
     }
     // STRIX_DS41_DSPARK_WIDE_ROWS: 0 = LDS-staged product in row chunks, 1 (default) = the wide-row
     // kernel when the staged rows do not fit in LDS, 2 = the wide-row kernel for every multi-row linear.
@@ -904,6 +870,16 @@ struct DeviceDrafter::Impl {
         check(hipStreamSynchronize(stream), "extra rows");
     }
     std::vector<std::uint32_t> extra_ids_host_stage;
+    // Where a head chain reads its rows' logits and head inputs and leaves its tokens, Markov rows and confidence: the
+    // single draft's own buffers, or a lane's part of a batched pass.
+    struct HeadIo {
+        const float* logits;
+        std::uint32_t* tokens;
+        float* markov;
+        const float* x;
+        float* confidence_out;
+    };
+    [[nodiscard]] HeadIo own_io() const { return {logits.data, tokens.data, markov.data, x.data, confidence_out.data}; }
     // Head logits of this rank's vocabulary rows, then the Markov chain and the confidence.
     void head(std::uint32_t rows) {
         ProductView v;
@@ -919,24 +895,30 @@ struct DeviceDrafter::Impl {
             v.weights = extra_rows.data + static_cast<std::size_t>(eb) * output.row_bytes; v.outputs = ec; v.out = logits_extra.data;
             enqueue_product(WeightFormat::q8_0, v, stream);
         }
-        HeadView h{logits.data, cc, cb, logits_extra.data, ec, eb, extra_ids.data, transition_token_embedding.data, markov_head.data, tokens.data,
-                   markov.data, best_values.data, best_ids.data};
-        const std::uint32_t full_steps = mcfg.cand && cand_head(rows) ? 0U : rows;  // the candidate chain did them all
+        head_chain(rows, own_io());
+    }
+    // The Markov chain and the confidence of `rows` rows whose head logits are computed: the selected context's
+    // domain, the rows' logits, head inputs and results at `io`.
+    void head_chain(std::uint32_t rows, const HeadIo& io) {
+        const auto [cb, cc, eb, ec] = local_rows();
+        HeadView h{io.logits, cc, cb, logits_extra.data, ec, eb, extra_ids.data, transition_token_embedding.data, markov_head.data, io.tokens,
+                   io.markov, best_values.data, best_ids.data};
+        const std::uint32_t full_steps = mcfg.cand && cand_head(rows, io) ? 0U : rows;  // the candidate chain did them all
         for (std::uint32_t i = 0; i < full_steps; ++i) {
             STRIX_HIP_LAUNCH_GGL(Wave32, markov_pass_kernel, dim3(markov_blocks), dim3(256), 0, stream, h, i);
             STRIX_HIP_LAUNCH_GGL(Wave32, markov_pick_kernel, dim3(1), dim3(markov_blocks), 0, stream, h, i, world > 1U ? candidate.data : nullptr);
             if (world > 1U) {
                 exchange(stream, candidate.data, remote_candidate.data, 2U * sizeof(std::uint32_t));
-                STRIX_HIP_LAUNCH_GGL(Wave32, markov_combine_kernel, dim3(1), dim3(1), 0, stream, candidate.data, remote_candidate.data, tokens.data, i);
+                STRIX_HIP_LAUNCH_GGL(Wave32, markov_combine_kernel, dim3(1), dim3(1), 0, stream, candidate.data, remote_candidate.data, io.tokens, i);
             }
         }
         check(hipGetLastError(), "markov launch");
-        enqueue_confidence(confidence.data, x.data, markov.data, rows, confidence_out.data, stream);
+        enqueue_confidence(confidence.data, io.x, io.markov, rows, io.confidence_out, stream);
     }
     // This rank's logits of the domain positions [lo, hi) (inside local_rows()).
-    mc::TwoSegments half_view(std::uint32_t lo, std::uint32_t hi, const LocalRows& l) const {
+    mc::TwoSegments half_view(std::uint32_t lo, std::uint32_t hi, const LocalRows& l, const float* row_logits) const {
         const std::uint32_t clo = std::min(lo, core), chi = std::min(hi, core), elo = std::max(lo, core) - core, ehi = std::max(hi, core) - core;
-        return {logits.data, l.core_count, clo - l.core_base, chi - clo, clo, logits_extra.data, l.extra_count, elo - l.extra_base, extra_ids.data,
+        return {row_logits, l.core_count, clo - l.core_base, chi - clo, clo, logits_extra.data, l.extra_count, elo - l.extra_base, extra_ids.data,
                 elo, (chi - clo) + (ehi - elo)};
     }
     // H of the current domain (re-derived when the core or the extras change).
@@ -1003,7 +985,7 @@ struct DeviceDrafter::Impl {
     // The chain over the candidates (tokens[1..rows], markov[0..rows)). false: the full passes run - a half holds fewer
     // than C positions, or a row of either half has a nonfinite logit (its count is not C). Both ranks decide alike:
     // same domain, and the counts of both halves are in both ranks' payloads.
-    bool cand_head(std::uint32_t rows) {
+    bool cand_head(std::uint32_t rows, const HeadIo& io) {
         const auto size = core + static_cast<std::uint32_t>(extra_host.size()), half = (size + 1U) / 2U;
         if (size - half < mcfg.C) return false;
         cand_h(half);
@@ -1011,10 +993,10 @@ struct DeviceDrafter::Impl {
         unsigned char *own = cs.pay[0].data, *peer = cs.pay[1].data;
         const std::uint32_t mine = world == 1U ? 0U : rank, other = 1U - mine;
         if (world == 1U) {
-            cand_select(half_view(0U, half, l), rows, 0U, own);
-            cand_select(half_view(half, size, l), rows, 1U, peer);
+            cand_select(half_view(0U, half, l, io.logits), rows, 0U, own);
+            cand_select(half_view(half, size, l, io.logits), rows, 1U, peer);
         } else {
-            cand_select(rank == 0U ? half_view(0U, half, l) : half_view(half, size, l), rows, mine, own);
+            cand_select(rank == 0U ? half_view(0U, half, l, io.logits) : half_view(half, size, l, io.logits), rows, mine, own);
         }
         check(hipGetLastError(), "markov cand select");
         if (world > 1U) exchange(stream, own, peer, mc::payload_bytes(mcfg.C, block_size, cs.hmax));
@@ -1027,11 +1009,11 @@ struct DeviceDrafter::Impl {
         const auto nh_own = static_cast<std::uint32_t>(cs.hid[mine].size()), nh_peer = static_cast<std::uint32_t>(cs.hid[other].size());
         const std::uint32_t nb = (2U * mcfg.C + nh_own + nh_peer + 7U) / 8U;
         for (std::uint32_t k = 0; k < rows; ++k) {
-            STRIX_HIP_LAUNCH_GGL(Wave32, (mc::cand_kernel<mc::F16>), dim3(nb), dim3(256), 0, stream, transition_token_embedding.data, markov_head.data, tokens.data + k,
+            STRIX_HIP_LAUNCH_GGL(Wave32, (mc::cand_kernel<mc::F16>), dim3(nb), dim3(256), 0, stream, transition_token_embedding.data, markov_head.data, io.tokens + k,
                                k, block_size, own, peer, mcfg.C, cs.d_hid[mine].data, nh_own, cs.d_hid[other].data, nh_peer, cs.hmax, cs.cand.data);
-            STRIX_HIP_LAUNCH_GGL(Wave32, mc::pick_kernel, dim3(1), dim3(256), 0, stream, cs.cand.data, nb, nullptr, tokens.data + k + 1U);
+            STRIX_HIP_LAUNCH_GGL(Wave32, mc::pick_kernel, dim3(1), dim3(256), 0, stream, cs.cand.data, nb, nullptr, io.tokens + k + 1U);
         }
-        STRIX_HIP_LAUNCH_GGL(Wave32, markov_rows_kernel, dim3(rows), dim3(256), 0, stream, transition_token_embedding.data, tokens.data, markov.data);
+        STRIX_HIP_LAUNCH_GGL(Wave32, markov_rows_kernel, dim3(rows), dim3(256), 0, stream, transition_token_embedding.data, io.tokens, io.markov);
         check(hipGetLastError(), "markov cand chain");
         return true;
     }
@@ -1045,6 +1027,255 @@ struct DeviceDrafter::Impl {
         v.codes = codes.data; v.deltas = deltas.data; v.out = low.data;
         enqueue_routes_product(WeightFormat::q8_0, v, stream);
         q8_linear(s.out_b, low.data, rows, out);
+    }
+
+    // ---- batched draft (ds41_dspark_batch_plan.hpp): several contexts in one forward ----
+    batch::Config bcfg = batch::parse_config(::strix::levers::raw("STRIX_DS41_DSPARK_BATCH_1PASS"),
+                                             ::strix::levers::raw("STRIX_DS41_DSPARK_BATCH_LANES"),
+                                             ::strix::levers::raw("STRIX_DS41_DSPARK_BATCH_WIDE"));
+    DeviceDrafter::BatchStats bstats;
+    // Activations and tables of a pass of `lanes` lanes (M = lanes * block_size rows); batch::scratch_bytes is its size.
+    struct BatchScratch {
+        std::uint32_t lanes;
+        std::size_t M;
+        Buffer<float> streams, streams2, attn_mix, ffn_mix, pre_mix, identity, mix_scratch, x, xn, y, hx, hxn, qa, qan, q, o, low, kv,
+            kv_normed;
+        Buffer<std::uint8_t> block_entries;
+        Buffer<std::int8_t> codes;
+        Buffer<float> deltas;
+        Buffer<std::int32_t> sums;
+        Buffer<float> scores, route_weights;
+        Buffer<std::uint32_t> ids;
+        Buffer<std::int8_t> act_codes, shared_codes;
+        Buffer<float> act_deltas, shared_deltas;
+        Buffer<std::int32_t> act_sums, shared_sums;
+        Buffer<float> raw, shared_out;
+        Buffer<std::uint32_t> shared_experts, shared_begins, shared_rows, wo_experts, wo_begins, wo_entries;
+        Buffer<std::uint32_t> r_experts, r_begins, r_rows, r_slots, r_order, r_low;
+        Buffer<float> logits, markov, confidence;
+        explicit BatchScratch(std::uint32_t n)
+            : lanes(n), M(std::size_t{n} * block_size), streams(M * stream_width), streams2(M * stream_width), attn_mix(M * mix_count),
+              ffn_mix(M * mix_count), pre_mix(M * mix_count), identity(M * mix_count), mix_scratch(M * (mix_count + 1U)), x(M * hidden),
+              xn(M * hidden), y(M * hidden), hx(M * hidden), hxn(M * hidden), qa(M * q_rank), qan(M * q_rank), q(M * q_width),
+              o(M * q_width), low(M * o_width), kv(M * head_dim), kv_normed(M * head_dim), block_entries(M * entry_bytes),
+              codes(M * q_width), deltas(M * q_width / 32U), sums(M * q_width / 32U), scores(M * experts), route_weights(M * top_k),
+              ids(M * top_k), act_codes(M * top_k * inter), shared_codes(M * inter), act_deltas(M * top_k * inter / 32U),
+              shared_deltas(M * inter / 32U), act_sums(M * top_k * inter / 32U), shared_sums(M * inter / 32U), raw(M * top_k * hidden),
+              shared_out(M * hidden), r_experts(std::size_t{n} * batch::lane_route_slots),
+              r_begins(std::size_t{n} * batch::lane_route_slots + 1U), r_rows(M * top_k), r_slots(M * top_k), r_order(M * top_k), r_low(M),
+              logits(M * vocab), markov(M * markov_rank), confidence(M) {}
+    };
+    std::unique_ptr<BatchScratch> bs;
+    // Allocates the scratch of passes of up to `lanes` lanes (set_sequences: at load, never inside a draft).
+    void reserve_batch(std::uint32_t lanes) {
+        lanes = std::min(lanes, bcfg.pass_lanes);
+        if (!bcfg.one_pass || lanes < 2U || (bs && bs->lanes >= lanes)) return;
+        check(hipStreamSynchronize(stream), "batch scratch");
+        bs.reset();
+        bs = std::make_unique<BatchScratch>(lanes);
+        auto& b = *bs;
+        std::vector<float> ident(b.M * mix_count, 0.0F);
+        for (std::size_t r = 0; r < b.M; ++r) ident[r * mix_count] = 1.0F;
+        b.identity.upload(ident.data(), ident.size(), stream);
+        const auto shared = batch::shared_routes(lanes), wo = batch::output_routes(lanes);
+        b.shared_experts = Buffer<std::uint32_t>(shared.experts.data(), shared.experts.size());
+        b.shared_begins = Buffer<std::uint32_t>(shared.begins.data(), shared.begins.size());
+        b.shared_rows = Buffer<std::uint32_t>(shared.entries.data(), shared.entries.size());
+        b.wo_experts = Buffer<std::uint32_t>(wo.experts.data(), wo.experts.size());
+        b.wo_begins = Buffer<std::uint32_t>(wo.begins.data(), wo.begins.size());
+        b.wo_entries = Buffer<std::uint32_t>(wo.entries.data(), wo.entries.size());
+        check(hipStreamSynchronize(stream), "batch scratch");
+        std::fprintf(stderr, "ds41 dspark batch: one-pass=1 lanes=%u wide=%u scratch=%.1f MiB\n", lanes, bcfg.wide_rows,
+                     static_cast<double>(batch::scratch_bytes(lanes)) / 1048576.0);
+        memlog("batch scratch", gtt_mark, batch::scratch_bytes(lanes));
+    }
+    // The context of `sequence` becomes the active one (buffers swapped, nothing copied; kernels already enqueued keep
+    // the device pointers they were given, later work on the stream is ordered).
+    void select_context(std::uint32_t sequence) {
+        if (sequence == active) return;
+        swap_context(parked[active]);
+        swap_context(parked[sequence]);
+        active = sequence;
+    }
+    // y[rows][outputs] = Q8_0 linear of the rows of a pass (whole blocks): the kernel q8_linear launches for one
+    // block, over parts of the pass's rows.
+    void batch_q8_linear(const DeviceQ8& w, const float* xin, std::uint32_t rows, float* out) {
+        auto& b = *bs;
+        enqueue_quantize_a8(xin, w.width, rows, b.codes.data, b.deltas.data, b.sums.data, stream);
+        if (bcfg.wide_rows == 32U) return q8_rows<32>(w.bytes.data, w, w.outputs, b.codes.data, b.deltas.data, rows, out);
+        if (bcfg.wide_rows == 16U) return q8_rows<16>(w.bytes.data, w, w.outputs, b.codes.data, b.deltas.data, rows, out);
+        const auto chunk = row_chunk(w.width);
+        if ((chunk < block_size && wide_rows == 1U) || wide_rows == 2U)  // the single draft's wide-row kernel
+            return q8_rows<8>(w.bytes.data, w, w.outputs, b.codes.data, b.deltas.data, rows, out);
+        if (chunk >= block_size) {  // one staged launch per block in the single draft: parts in the same row class
+            for (const auto& part : batch::same_bucket_parts(rows)) q8_product(w.bytes.data, w, w.outputs, b.codes.data, b.deltas.data, part.first, part.rows, out);
+            return;
+        }
+        for (std::uint32_t lane0 = 0; lane0 < rows; lane0 += block_size)  // the single draft's row chunks, lane by lane
+            for (std::uint32_t r0 = 0; r0 < block_size; r0 += chunk)
+                q8_product(w.bytes.data, w, w.outputs, b.codes.data, b.deltas.data, lane0 + r0, std::min(chunk, block_size - r0), out);
+    }
+    void batch_output_projection(DeviceStage& s, std::uint32_t lanes, float* out) {
+        auto& b = *bs;
+        const std::uint32_t rows = lanes * block_size;
+        enqueue_quantize_a8(b.o.data, o_group_width, rows * o_groups, b.codes.data, b.deltas.data, b.sums.data, stream);
+        RoutesProductView v;
+        v.weights = s.out_a.bytes.data; v.expert_stride_bytes = s.out_a.row_bytes * o_rank; v.row_bytes = s.out_a.row_bytes;
+        v.width = o_group_width; v.outputs = o_rank;
+        v.routes = RoutesView{b.wo_experts.data, b.wo_begins.data, b.wo_entries.data, b.wo_entries.data, lanes * o_groups, block_size};
+        v.codes = b.codes.data; v.deltas = b.deltas.data; v.out = b.low.data;
+        enqueue_routes_product(WeightFormat::q8_0, v, stream);
+        batch_q8_linear(s.out_b, b.low.data, rows, out);
+    }
+    void batch_moe(DeviceStage& s, std::uint32_t lanes, const float* xin, float* out) {
+        auto& b = *bs;
+        const std::uint32_t rows = lanes * block_size;
+        STRIX_HIP_LAUNCH_GGL(Wave32, draft_router_scores_kernel, dim3((experts * rows + 7U) / 8U), dim3(256), 0, stream, xin, s.router.data, rows,
+                           b.scores.data);
+        STRIX_HIP_LAUNCH_GGL(Wave32, draft_router_select_kernel, dim3(rows), dim3(128), 0, stream, b.scores.data, s.bias.data, b.ids.data,
+                           b.route_weights.data);
+        check(hipGetLastError(), "router launch");
+        enqueue_quantize_a8(xin, hidden, rows, b.codes.data, b.deltas.data, b.sums.data, stream);
+        // Shared expert: one slot of block_size entries per lane (the single draft's slot).
+        const auto& st = s.shared.host;
+        RoutesView shared_routes{b.shared_experts.data, b.shared_begins.data, b.shared_rows.data, b.shared_rows.data, lanes, block_size};
+        GateUpView sgu;
+        sgu.gate = s.shared.gate.data; sgu.up = s.shared.up.data; sgu.expert_stride_bytes = st.gate_row_bytes() * st.inter;
+        sgu.row_bytes = st.gate_row_bytes(); sgu.hidden = hidden; sgu.inter = st.inter; sgu.routes = shared_routes;
+        sgu.codes = b.codes.data; sgu.deltas = b.deltas.data; sgu.limit = st.limit;
+        sgu.act_codes = b.shared_codes.data; sgu.act_deltas = b.shared_deltas.data; sgu.act_sums = b.shared_sums.data;
+        enqueue_gate_up(st.gate_up_format, sgu, stream);
+        RoutesProductView sdown;
+        sdown.weights = s.shared.down.data; sdown.expert_stride_bytes = st.down_row_bytes() * st.hidden; sdown.row_bytes = st.down_row_bytes();
+        sdown.width = st.inter; sdown.outputs = hidden; sdown.routes = shared_routes; sdown.codes = b.shared_codes.data;
+        sdown.deltas = b.shared_deltas.data; sdown.out = b.shared_out.data;
+        enqueue_routes_product(st.down_format, sdown, stream);
+        // Routed experts: every lane's own slots (its rows' selections), in one launch.
+        STRIX_HIP_LAUNCH_GGL(Wave32, build_lane_routes_kernel, dim3(lanes), dim3(32), 0, stream, b.ids.data, experts / 2U, b.r_experts.data,
+                           b.r_begins.data, b.r_rows.data, b.r_slots.data, b.r_order.data, b.r_low.data);
+        check(hipGetLastError(), "lane routes launch");
+        const std::uint32_t slots = lanes * batch::lane_route_slots;
+        const auto& t = s.routed.host;
+        GateUpView gu;
+        gu.gate = s.routed.gate.data; gu.up = s.routed.up.data; gu.expert_stride_bytes = t.gate_row_bytes() * t.inter;
+        gu.row_bytes = t.gate_row_bytes(); gu.hidden = hidden; gu.inter = t.inter;
+        gu.routes = RoutesView{b.r_experts.data, b.r_begins.data, b.r_rows.data, b.r_slots.data, slots, batch::route_slot_rows};
+        gu.codes = b.codes.data; gu.deltas = b.deltas.data; gu.limit = t.limit;
+        gu.act_codes = b.act_codes.data; gu.act_deltas = b.act_deltas.data; gu.act_sums = b.act_sums.data;
+        enqueue_gate_up(t.gate_up_format, gu, stream);
+        RoutesProductView down;
+        down.weights = s.routed.down.data; down.expert_stride_bytes = t.down_row_bytes() * hidden; down.row_bytes = t.down_row_bytes();
+        down.width = t.inter; down.outputs = hidden;
+        down.routes = RoutesView{b.r_experts.data, b.r_begins.data, b.r_slots.data, b.r_slots.data, slots, batch::route_slot_rows};
+        down.codes = b.act_codes.data; down.deltas = b.act_deltas.data; down.out = b.raw.data;
+        enqueue_routes_product(t.down_format, down, stream);
+        CombineView c;
+        c.raw = b.raw.data; c.shared = b.shared_out.data; c.weights = b.route_weights.data; c.order = b.r_order.data; c.low_counts = b.r_low.data;
+        c.rows = rows; c.top_k = top_k; c.hidden = hidden; c.out = out;
+        enqueue_combine(c, stream);
+    }
+    // What a pass needs of a lane's context, read while it is selected.
+    struct LaneState {
+        std::uint64_t first = 0, oldest = 0;
+        std::uint32_t ring_keys = 0;
+        const std::uint8_t* ring[stages] = {};
+    };
+    [[nodiscard]] LaneState lane_state() const {
+        LaneState l;
+        l.first = next;
+        l.oldest = std::max(l.first > window ? l.first - window : std::uint64_t{0}, start);
+        l.ring_keys = static_cast<std::uint32_t>(l.first - l.oldest);
+        for (std::uint32_t si = 0; si < stages; ++si) l.ring[si] = stage[si].ring.data;
+        return l;
+    }
+    // One pass: the lanes' blocks through the stages and the head. lane_tokens / lane_rope: the call's staged inputs
+    // ([request][block_size + 1] tokens, [request][block_size][rope_dim] rotary rows); replies[request] receives the
+    // lane's tokens and confidence; candidates[request] its domain size.
+    void draft_pass(const batch::Pass& pass, std::span<const LaneState> lane_states, std::uint32_t* lane_tokens, const float* lane_rope,
+                    DraftReply* replies, std::span<std::uint32_t> candidates) {
+        auto& b = *bs;
+        constexpr auto token_words = block_size + 1U;
+        const auto lanes = static_cast<std::uint32_t>(pass.lanes.size());
+        const std::uint32_t rows = pass.rows, first_request = pass.lanes.front().request;
+        const float* rope = lane_rope + std::size_t{first_request} * block_size * rope_dim;
+        for (const auto& lane : pass.lanes)
+            enqueue_embed_block(token_embd.data, lane_tokens + std::size_t{lane.request} * token_words, block_size,
+                                b.streams.data + std::size_t{lane.row0} * stream_width, stream);
+        const float* pre = b.identity.data;
+        for (std::uint32_t si = 0; si < stages; ++si) {
+            auto& s = stage[si];
+            enqueue_hc_mixes(b.streams.data, rows, s.hc_attn_fn.data, s.hc_attn_scale.data, s.hc_attn_base.data, b.mix_scratch.data,
+                             b.attn_mix.data, stream);
+            enqueue_hc_pre(b.streams.data, rows, pre, mix_count, b.x.data, stream);
+            enqueue_rms_norm(b.x.data, rows, hidden, s.attn_norm.data, b.xn.data, stream);
+            batch_q8_linear(s.q_a, b.xn.data, rows, b.qa.data);
+            enqueue_rms_norm(b.qa.data, rows, q_rank, s.q_norm.data, b.qan.data, stream);
+            batch_q8_linear(s.q_b, b.qan.data, rows, b.q.data);
+            enqueue_rope(b.q.data, rows, q_width, head_dim, rope, false, stream);
+            batch_q8_linear(s.kv, b.xn.data, rows, b.kv.data);
+            enqueue_rms_norm(b.kv.data, rows, head_dim, s.kv_norm.data, b.kv_normed.data, stream);
+            enqueue_rope(b.kv_normed.data, rows, head_dim, head_dim, rope, false, stream);
+            enqueue_fp8_entries(b.kv_normed.data, rows, b.block_entries.data, 0U, 0U, stream);
+            for (const auto& lane : pass.lanes) {  // each lane's block over its own ring
+                const auto& ls = lane_states[lane.request];
+                enqueue_block_attention(b.q.data + std::size_t{lane.row0} * q_width, block_size, ls.ring[si], ls.ring_keys, ls.oldest,
+                                        b.block_entries.data + std::size_t{lane.row0} * entry_bytes, s.sinks.data, key_scratch.data,
+                                        b.o.data + std::size_t{lane.row0} * q_width, stream);
+            }
+            enqueue_rope(b.o.data, rows, q_width, head_dim, rope, true, stream);
+            batch_output_projection(s, lanes, b.y.data);
+            enqueue_hc_post(b.y.data, b.streams.data, rows, b.attn_mix.data, b.streams2.data, stream);
+            enqueue_hc_mixes(b.streams2.data, rows, s.hc_ffn_fn.data, s.hc_ffn_scale.data, s.hc_ffn_base.data, b.mix_scratch.data,
+                             b.ffn_mix.data, stream);
+            enqueue_hc_pre(b.streams2.data, rows, b.attn_mix.data, mix_count, b.x.data, stream);
+            enqueue_rms_norm(b.x.data, rows, hidden, s.ffn_norm.data, b.xn.data, stream);
+            batch_moe(s, lanes, b.xn.data, b.y.data);
+            enqueue_hc_post(b.y.data, b.streams2.data, rows, b.ffn_mix.data, b.streams.data, stream);
+            check(hipMemcpyAsync(b.pre_mix.data, b.ffn_mix.data, std::size_t{rows} * mix_count * sizeof(float), hipMemcpyDeviceToDevice, stream),
+                  "pre mix");
+            pre = b.pre_mix.data;
+        }
+        // Head: every lane's leading `depth` rows, packed in head-group order.
+        for (const auto& lane : pass.lanes)
+            enqueue_hc_pre(b.streams.data + std::size_t{lane.row0} * stream_width, lane.depth, pre + std::size_t{lane.row0} * mix_count, mix_count,
+                           b.hx.data + std::size_t{lane.head_row0} * hidden, stream);
+        enqueue_rms_norm(b.hx.data, pass.head_rows, hidden, final_norm.data, b.hxn.data, stream);
+        enqueue_quantize_a8(b.hxn.data, hidden, pass.head_rows, b.codes.data, b.deltas.data, b.sums.data, stream);
+        for (const auto& g : pass.groups) {
+            const std::int8_t* in_codes = b.codes.data + std::size_t{g.row0} * hidden;
+            const float* in_deltas = b.deltas.data + std::size_t{g.row0} * (hidden / 32U);
+            float* out = b.logits.data + g.logit_offset;
+            // one rank: the domain's core rows are the first `core` rows of the resident head
+            if (g.core != 0U && bcfg.wide_rows == 32U) q8_rows<32>(output.bytes.data, output, g.core, in_codes, in_deltas, g.rows, out);
+            else if (g.core != 0U && bcfg.wide_rows == 16U) q8_rows<16>(output.bytes.data, output, g.core, in_codes, in_deltas, g.rows, out);
+            else if (g.core != 0U)
+                for (const auto& part : batch::packed_parts(g.rows, batch::product_rows))
+                    q8_product(output.bytes.data, output, g.core, in_codes, in_deltas, part.first, part.rows, out);
+            if (g.own_extras) {  // the lane's extra ids: its context's packed rows into its context's logits
+                const auto& lane = pass.lanes[g.lanes.front()];
+                select_context(lane.sequence);
+                const auto local = local_rows();
+                q8_product(extra_rows.data + static_cast<std::size_t>(local.extra_base) * output.row_bytes, output, local.extra_count, in_codes,
+                           in_deltas, 0U, lane.depth, logits_extra.data);
+            }
+        }
+        for (std::uint32_t i = 0; i < lanes; ++i) {
+            const auto& lane = pass.lanes[i];
+            const auto& g = pass.groups[lane.group];
+            select_context(lane.sequence);
+            std::uint32_t* lane_token = lane_tokens + std::size_t{lane.request} * token_words;
+            float* lane_markov = b.markov.data + std::size_t{lane.row0} * markov_rank;
+            float* lane_confidence = b.confidence.data + lane.row0;
+            head_chain(lane.depth, HeadIo{b.logits.data + g.logit_offset + std::size_t{lane.head_row0 - g.row0} * g.core, lane_token, lane_markov,
+                                          b.hx.data + std::size_t{lane.head_row0} * hidden, lane_confidence});
+            auto* storage = reinterpret_cast<std::byte*>(replies + lane.request);
+            check(hipMemcpyAsync(storage + offsetof(DraftReply, tokens), lane_token, (lane.depth + 1U) * sizeof(std::uint32_t),
+                                 hipMemcpyDeviceToDevice, stream), "batch draft token reply");
+            check(hipMemcpyAsync(storage + offsetof(DraftReply, confidence), lane_confidence, lane.depth * sizeof(float),
+                                 hipMemcpyDeviceToDevice, stream), "batch draft confidence reply");
+            const auto local = local_rows();
+            candidates[lane.request] = local.core_count + local.extra_count;
+        }
     }
 };
 
@@ -1143,6 +1374,7 @@ void DeviceDrafter::set_sequences(std::uint32_t count) {
     m.parked.resize(1U);  // context 0 is the active one; contexts beyond `count` are dropped
     while (m.parked.size() < count) m.parked.push_back(m.fresh_context());
     check(hipStreamSynchronize(m.stream), "sequences");
+    m.reserve_batch(count);
     if (memlog_on()) {
         const auto one = std::uint64_t{stages} * window * entry_bytes + 8192U * 4U + 8192U * m.output.row_bytes + std::uint64_t{block_size} * 8192U * 4U;
         memlog("sequence contexts", m.gtt_mark, one * (count - 1U));
@@ -1179,6 +1411,12 @@ DeviceDrafter::Footprint DeviceDrafter::footprint(const Weights& w, std::uint32_
         e4 += 4U * u64{mk.H} + 2U * ((2U * u64{mk.C} + mk.H + 7U) / 8U);
     }
     f.scratch = 4U * e4 + e1;
+    // Impl::reserve_batch: the batched forward's scratch, sized by set_sequences
+    if (const auto bc = batch::parse_config(::strix::levers::raw("STRIX_DS41_DSPARK_BATCH_1PASS"),
+                                            ::strix::levers::raw("STRIX_DS41_DSPARK_BATCH_LANES"),
+                                            ::strix::levers::raw("STRIX_DS41_DSPARK_BATCH_WIDE"));
+        bc.one_pass && std::min(sequences, bc.pass_lanes) >= 2U)
+        f.scratch += batch::scratch_bytes(std::min(sequences, bc.pass_lanes));
     // a context: the stage rings, the extra vocabulary ids / head rows and their logits (the active one lives in Impl)
     const u64 context = u64{stages} * window * entry_bytes + 8192U * 4U + 8192U * w.output.row_bytes() + B * 8192U * 4U;
     f.contexts = context * std::max<std::uint32_t>(sequences, 1U);
@@ -1188,12 +1426,9 @@ std::uint32_t DeviceDrafter::sequences() const noexcept { return impl_->parked.e
 void DeviceDrafter::select(std::uint32_t sequence) {
     auto& m = *impl_;
     if (sequence >= sequences()) throw std::invalid_argument("ds41 dspark: no such sequence context");
-    if (sequence == m.active) return;
-    // the kernels already enqueued keep the device pointers they were given; later work on the stream is ordered
-    m.swap_context(m.parked[m.active]);
-    m.swap_context(m.parked[sequence]);
-    m.active = sequence;
+    m.select_context(sequence);
 }
+DeviceDrafter::BatchStats DeviceDrafter::batch_stats() const noexcept { return impl_->bstats; }
 std::uint32_t DeviceDrafter::selected() const noexcept { return impl_->active; }
 
 std::vector<float> DeviceDrafter::main_rows(std::span<const float> main_hidden, std::uint32_t rows) {
@@ -1292,20 +1527,48 @@ std::vector<Draft> DeviceDrafter::draft_batch(std::span<const DraftRequest> requ
         check(hipMemsetAsync(m.batch_reply.data, 0, count * sizeof(Impl::DraftReply), m.stream),
               "initialize batch draft replies");
     }
+    // The schedule needs every lane's domain; the pass every lane's position and rings.
+    std::vector<batch::LaneRequest> lane_requests(count);
+    std::vector<Impl::LaneState> lane_states(count);
     for (std::size_t i = 0; i < count; ++i) {
         select(requests[i].sequence);
         tokens[i * token_words] = requests[i].token;
         tokens[(i + 1U) * token_words - 1U] = 0U;
         Impl::fill_rope(m.next, block_size, std::span(rope).subspan(i * rope_words, rope_words));
+        lane_requests[i] = {requests[i].sequence, requests[i].depth, m.core, static_cast<std::uint32_t>(m.extra_host.size())};
+        lane_states[i] = m.lane_state();
     }
+    const auto schedule = batch::plan(lane_requests, m.bcfg, batch::Eligibility{m.world, m.gpu_routes, m.bs ? m.bs->lanes : 0U});
+    m.bstats.reason = schedule.reason;
     try {
         m.batch_tokens.upload(tokens.data(), tokens.size(), m.stream);
         m.batch_rope.upload(rope.data(), rope.size(), m.stream);
-        for (std::size_t i = 0; i < count; ++i) {
-            const auto& request = requests[i];
-            select(request.sequence);
-            drafts[i] = draft_impl(request.token, false, nullptr, request.depth, m.batch_tokens.data + i * token_words,
-                                   m.batch_rope.data + i * rope_words, m.batch_reply.data + i);
+        if (schedule.batched) {
+            std::vector<std::uint32_t> candidates(count, 0U);
+            for (const auto& pass : schedule.passes) {
+                if (pass.single()) {  // one lane alone (a trailing pass): the single draft, the serial loop's own call
+                    const std::size_t i = pass.lanes.front().request;
+                    select(requests[i].sequence);
+                    const auto single = draft_impl(requests[i].token, false, nullptr, requests[i].depth, m.batch_tokens.data + i * token_words,
+                                                   m.batch_rope.data + i * rope_words, m.batch_reply.data + i);
+                    candidates[i] = single.candidates[0];
+                    ++m.bstats.single_passes;
+                    continue;
+                }
+                m.draft_pass(pass, lane_states, m.batch_tokens.data, m.batch_rope.data, m.batch_reply.data, candidates);
+            }
+            for (std::size_t i = 0; i < count; ++i) std::fill_n(drafts[i].candidates.begin(), requests[i].depth, candidates[i]);
+            ++m.bstats.batched_calls;
+            m.bstats.passes += schedule.passes.size();
+            m.bstats.lanes += count;
+        } else {
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto& request = requests[i];
+                select(request.sequence);
+                drafts[i] = draft_impl(request.token, false, nullptr, request.depth, m.batch_tokens.data + i * token_words,
+                                       m.batch_rope.data + i * rope_words, m.batch_reply.data + i);
+            }
+            ++m.bstats.serial_calls;
         }
         const auto replies = m.batch_reply.download(m.stream, count);
         for (std::size_t i = 0; i < count; ++i) {

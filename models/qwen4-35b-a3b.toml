@@ -222,6 +222,20 @@ fallback = "single"
 ranks = 2
 objective = "throughput"
 
+# Opt-in CLI pair prefill via STRIX_QWEN_MODEL_DESCRIPTION. The existing calibrated
+# link, tier and window-size checks still apply. Explicit maps/cuts take precedence.
+# Copy the incumbent per-layer row term. A measured cost bucket takes precedence.
+[multi_device.prefill_stage_map]
+virtual_stages = 3
+min_layers = 4
+max_windows = 4
+layer_ms_per_row = [
+    0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087,
+    0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087,
+    0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087,
+    0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087, 0.0087,
+]
+
 # Explicit experimental placement exposed for inspection pending the native adapter.
 [multi_device.forms.hybrid_ep_tp]
 ranks = 2

@@ -2,6 +2,7 @@
 #include "strix/spec/mtp/mtp_draft_cut.hpp"
 #include "strix/spec/mtp/mtp_draft_projections.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -46,6 +47,35 @@ struct HipMtpDraftHeadConfig {
     // from the drafter's target data and STRIX_MTP_DRAFT_Q4_ALL; proposals only.
     spec::MtpDraftProjections projections=spec::mtp_draft_projections_incumbent;
 };
+// Batch limits of HipMtpDraftHead::launch_rows. strip_size is the member capacity of one batched head launch (the
+// kernel argument block holds that many members; it equals the draft body's hip_mtp_draft_batch_rows, asserted where
+// both are visible). max_batch is how many members one launch_rows call accepts: it runs them as consecutive strips.
+inline constexpr std::uint32_t hip_mtp_draft_head_max_batch = 64U;
+inline constexpr std::uint32_t hip_mtp_draft_head_strip_size = 8U;
+
+struct HipMtpDraftHeadStrip {
+    std::uint32_t offset = 0U;
+    std::uint32_t count = 0U;
+};
+
+[[nodiscard]] constexpr bool hip_mtp_draft_head_batch_admitted(std::size_t batch_size) noexcept {
+    return batch_size != 0U && batch_size <= hip_mtp_draft_head_max_batch;
+}
+
+[[nodiscard]] constexpr std::uint32_t hip_mtp_draft_head_strip_count(std::uint32_t batch_size) noexcept {
+    return batch_size == 0U ? 0U : (batch_size + hip_mtp_draft_head_strip_size - 1U) / hip_mtp_draft_head_strip_size;
+}
+
+[[nodiscard]] constexpr HipMtpDraftHeadStrip hip_mtp_draft_head_strip(std::uint32_t batch_size,
+                                                                      std::uint32_t strip_index) noexcept {
+    // 64-bit product: a strip index past the batch can never wrap back into it.
+    const std::uint64_t first = static_cast<std::uint64_t>(strip_index) * hip_mtp_draft_head_strip_size;
+    if (first >= batch_size) return {batch_size, 0U};
+    const auto offset = static_cast<std::uint32_t>(first);
+    const std::uint32_t rem = batch_size - offset;
+    return {offset, rem < hip_mtp_draft_head_strip_size ? rem : hip_mtp_draft_head_strip_size};
+}
+
 // Draft batch admission of two heads' forms (HipMtpDraftHead::shared_rows): compact heads only, both Q4 copies or
 // both Q8_0 rows gathered from a Q8_0 head (a static prefix vocabulary keeps Q8_0 rows: Qwen4), same source, width
 // and runner-up mode. The batch then runs that form's one-token arithmetic per member (same bits).
@@ -87,11 +117,14 @@ public:
     void launch(const std::uint16_t* hidden,std::uint32_t step,void* stream);
     // Same for an FP32 hidden: rounded to BF16 (nearest even) into the head's own buffer first.
     void launch(const float* hidden,std::uint32_t step,void* stream);
-    // Multi-session draft batch. shared_rows: the number of leading compact rows holding the same ids in every
+    // Multi-session draft batch (1..max_batch, tiled in 8-row strips so n <= 8 runs one unchanged strip and n = 9..64
+    // keeps per-lane bit identity). shared_rows: the number of leading compact rows holding the same ids in every
     // head (same Q8 head, Q4 subset heads with the same hidden size and runner-up setting, no runner-up
     // diagnostic), UINT32_MAX when the heads cannot be batched. launch_rows: launch() of every head at `step`
-    // as one batch on `stream` (rows [0, shared) read once for all heads); each head's logits, slot and reply
+    // as one batch on `stream` (rows [0, shared) read once per strip); each head's logits, slot and reply
     // equal its own launch() bit for bit. Each head's previous work must be ordered before `stream`.
+    static constexpr std::uint32_t max_batch = hip_mtp_draft_head_max_batch;
+    static constexpr std::uint32_t strip_size = hip_mtp_draft_head_strip_size;
     [[nodiscard]] static std::uint32_t shared_rows(std::span<HipMtpDraftHead* const> heads);
     static void launch_rows(std::span<HipMtpDraftHead* const> heads,std::span<const std::uint16_t* const> hidden,
         std::uint32_t step,std::uint32_t shared,void* stream);
@@ -150,6 +183,9 @@ public:
     // chosen pack and core64k.bin when no pack is chosen; STRIX_MTP_DRAFT_CORE=<N>k forces core<N>k.bin.
     [[nodiscard]] static std::string resolve_vocabulary_spec(const std::string& spec,
         std::span<const std::uint32_t> prompt,std::uint32_t vocabulary,std::string& chosen);
+    // Upper bound on the ids of any resolution of `spec` (any prompt) after read_token_file, at most `vocabulary`;
+    // 0 for an empty spec. For admission charges: never throws, and an unreadable entry counts as the vocabulary.
+    [[nodiscard]] static std::uint64_t vocabulary_capacity_bound(const std::string& spec,std::uint32_t vocabulary) noexcept;
 private:
     void wait_published(std::uint32_t step,void* stream,bool or_cut) const;
     struct Impl;

@@ -196,12 +196,30 @@ before promotion.
   Q5_1 down. The separately admitted A8 down uses the integer WMMA down
   body for Q5_1 or Q8_0. The switch leaves the weight and activation policy
   selection to the existing loader and profile resolver.
+- `STRIX_MOE_COHORT_UNION_CSR=1` (default off) joins the routed experts of a
+  4–32-row decode cohort round on the A8 gate/up, ordered Q5_1 down profile
+  into one round union when the WMMA form above is off. The union runs the
+  expert-grouped CSR body each chunk owner already runs, so every touched
+  expert is read once per round instead of once per chunk, with the same
+  per-row arithmetic and the same token IDs. It is off because the served C8
+  rounds measured slower with it.
 - `STRIX_MTP_DRAFT_BATCH_SPLIT` (default on) partitions a served draft round
   above eight members into balanced physical batches when the shared draft
   batch is enabled. Every member keeps its own draft state and order, and
   every row equals its own chain bit for bit. `0` restores the earlier
   behavior: outside full rounds, a round above eight members drafts each
   lane alone.
+- `STRIX_MTP_DRAFT_BATCH_WIDE=1` (default off) lets one draft batch hold up
+  to the draft head's batch capacity (64 members) instead of eight. The draft
+  body then runs each stage as consecutive eight-row launches on the batch
+  stream, and `HipMtpDraftHead::launch_rows` takes all members in one call and
+  runs them as eight-member strips. A batch of up to eight members is one
+  strip: the same launches with the same arguments as without the switch.
+  Rows never read another row's state, so each row keeps its own chain's
+  arithmetic. The switch stays off until the device check of 9 to 64 members
+  (the draft batch verify diagnostic and the wide cases of
+  `strix-hip-mtp-draft-batch-tests`) is recorded; the split above remains the
+  default schedule.
 - `STRIX_SERVE_CYCLE_PACK=1` gathers completion records for target windows,
   predictor chains and reconciliations. A batched predictor transfers its
   stream dependency to each owner before the pack reads the status words.
@@ -429,6 +447,7 @@ tokens are compared with its own single-request run.
 | `STRIX_DENSE_A8_ROW_TILE=0\|N` | Dense A8 Q8_0 projections of 2..8 rows run the 16-row tile kernel with a partial tile (unused tile rows repeat the last real row and are never stored): one quantizer launch plus one pass over the weights; bitwise equal per row to the dot4 form. Default: on per site and row count where the tile won the warm fixture (gfx1151, us per call, dot4 vs tile): GDN and QSA output projection at 4, 5 and 8 rows (43, 46, 37 vs 36-37), QSA input at 7 and 8 (121, 128 vs 108-111), shared-expert gate+up at 5..8 (17-22 vs 18-19), shared-expert down at 6..8 (13-14 vs 12); never on the GDN input projection (231-245 vs 259-262). The table is the `a8_row_tile_rows` mask of each site type. `0` turns it off, `N` (>= 2) forces the tile for windows of N..8 rows on every site. A/B name `densetile`. |
 | `STRIX_COHORT_QSA2_MERGED=0\|1` | QSA part 2 of every cohort segment in merged launches (any segment sizes; bitwise equal). Default: automatic, merged with three or more sessions (paired, per cycle: -0.7 ms at three, -2.2 at four, -4.0 at six, -8.0 at eight) and per session with two (merged costs 1.6 ms more there). `1` forces it, `0` turns it off. Off while a QSA pool check switch is set. A/B name `qsa2`. |
 | `STRIX_COHORT_QSA2_VERIFY=0` | Exact QSA cohort tiles (more than 8 rows, no dense A8) run block scores, selection, scores, softmax and value/gate once per stage for every session (merged verify form; each session keeps its own verify window's kernels and bytes) instead of once per session after the merged prelude. Default on; `0` restores the per-session stages. A/B name `qsa2v`. See [joint serving windows](joint-serving-windows.md). |
+| `STRIX_COHORT_GDN_REPLAY_PLAN=1` | Opt-in (EXACT schedule change, off until the same-build cohort ids check passes): the round snapshots each lane's accepted-prefix control on the host once, before the first layer; the fused GDN prepare and recurrence take it by value instead of reading the mapped word per layer. Same values, same launch spans. A/B name `gdnreplay`. |
 | `STRIX_COHORT_GDN_ANYSEG=1` | Opt-in: GDN part 2 (prepare and recurrence) fused for segments of 1..8 rows, not only 2, 4 or 8; bitwise equal. A/B name `anyseg`. |
 | `STRIX_COHORT_AUTO=0` | Turns the automatic per-cycle policy off: one 8-row cohort per cycle unless the switches above are set. |
 | `STRIX_COHORT_WIDE_LOG=1` | Per cohort call (first 4, then every 256th): chunks, rows and steps run wide, per chunk and per request; at exit, calls and mean wall ms per row total, chunk count and wide or not. |
@@ -439,6 +458,36 @@ the first time its path launches, so a serve log shows which of them are engaged
 The receipt (`mode` `native-mtp-cohort-...`) reports `mtp_cohort_wall_ms`, `mtp_cohort_generated_tokens`,
 `mtp_cohort_aggregate_tokens_per_second`, cohort window counts and, per request, its replay errors, cycles,
 acceptance, window histogram, finish time, rate and generated tokens.
+
+## Shared round scratch arena
+
+`strix::session::CohortExecutionArena` (`include/strix/session/cohort_arena.hpp`)
+lays out the transient scratch of one verify round as fixed, aligned regions
+of one byte range. Its size follows the widest round (`max_verify_rows`), not
+the number of slots; per-slot memory keeps only persistent state. It is a
+shared library piece: no route binds it yet.
+
+- The engine supplies the geometry (`CohortModelArenaShape`, from the model
+  specification) and the byte budget (`CohortArenaSpec::budget_bytes`, from
+  the capacity planner). Neither has a compiled-in value. A specification
+  without a budget is rejected; `kCohortBudgetUnbounded` is the explicit
+  opt-out.
+- The base address must be aligned to `layout.base_alignment()`: the
+  strictest alignment of any present region, never below 128 bytes. The
+  constructor rejects any other address.
+- Lease and fence state is a `strix::session::PrefillArena`
+  (capacity `max_verify_rows`, lanes `max_concurrency`). `try_acquire` takes
+  the slots the round touches, and `can_retire(lane)` has the prefill arena's
+  meaning.
+- With an existing prefill arena: on disjoint storage each arena keeps its
+  own fence and nothing else is needed. When one byte range backs both, pass
+  the prefill arena's `available()` as the cohort arena's `co_owner_free`
+  and check `CohortExecutionArena::available()` before a prefill borrows.
+  Each fence must cover every access submitted to the shared range.
+- Step buffers inside one region can still be placed by launch lifetime with
+  `strix::exec::Arena`; the regions themselves are live for the whole round.
+
+Host test: `strix-cohort-arena-tests`.
 
 ## Limits
 

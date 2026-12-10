@@ -107,7 +107,8 @@ bool render(std::ostream& out, bool json) {
             field("engine", binding.engine);
             field("source", binding.source);
             field("tier", tier);
-            field("reference_tier", row.tier == p::Name::fast ? "exact" : "fast");
+            // A band refinement (LadderRow::refines) is measured over the FAST column cell, not the tier below.
+            field("reference_tier", row.tier == p::Name::fast && row.refines.empty() ? "exact" : "fast");
             field("phase", row.phase == p::Phase::prefill ? "prefill" : "decode");
             field("device", row.device);
             field("lever", row.lever);

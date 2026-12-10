@@ -1449,6 +1449,19 @@ void prompt_program_pair() {
           "defaults, EXACT and decoded_tile keep the incumbent prompt program word");
     check(word != 0U && pr::prompt_program(dense) == word && pr::prompt_program(dense_turbo) == word,
           "the explicit value carries its declared identity word in FAST and TURBO");
+    auto routed = incumbent;
+    routed.prefill_iu4 = {4U, 4U};
+    const auto routed_word = pr::prompt_program(routed);
+    check(routed.approximate_prefill() && routed_word != 0U && routed_word != word,
+          "W4A4 cannot share the incumbent or E4M3 prefill identity");
+    auto combined = dense;
+    combined.prefill_iu4 = routed.prefill_iu4;
+    const auto combined_word = pr::prompt_program(combined);
+    check(combined_word != word && combined_word != routed_word, "the prompt program includes both arithmetic choices");
+    routed.prefill_iu4.down = 0U;
+    check(pr::prompt_program(routed) != routed_word, "the W4A4 down mask participates in the identity");
+    routed.prefill_iu4 = {8U, 8U};
+    check(pr::prompt_program(routed) != routed_word, "different routed layers cannot share a W4A4 program");
     {
         const auto env = [](const char* key) -> const char* {
             return std::string_view(key) == "STRIX_ERNIE_PROMPT_E4M3_F16" ? "1" : nullptr;

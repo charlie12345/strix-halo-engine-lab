@@ -24,6 +24,15 @@ std::vector<std::uint32_t> read_one_token_file(const std::string& path,std::uint
     }
     return ids;
 }
+// The auto: selection switches, read once and shared by the resolver and its capacity bound.
+bool auto_vocabulary_policy2() {
+    static const bool policy2=[]{const char* v=::strix::levers::raw("STRIX_MTP_DRAFT_VOCAB");return v && std::string_view(v)=="2";}();
+    return policy2;
+}
+const std::string& auto_forced_core() {
+    static const std::string forced=[]{const char* v=::strix::levers::raw("STRIX_MTP_DRAFT_CORE");return std::string(v && *v?v:"");}();
+    return forced;
+}
 } // namespace
 // A comma-separated list (a core subset plus language packs) is their union in file order, first occurrence kept.
 std::string HipMtpDraftHead::resolve_vocabulary_spec(const std::string& spec,std::span<const std::uint32_t> prompt,
@@ -36,8 +45,8 @@ std::string HipMtpDraftHead::resolve_vocabulary_spec(const std::string& spec,std
     // core32k, so no row repeats the core; zh holds 32k rows), and a prompt without a pack gets core64k (the rows a
     // pack would have used go to English/code). The language is still chosen with the pack-<lang>16k.bin files.
     // STRIX_MTP_DRAFT_CORE=48k|64k|... forces the core (core<N>.bin, a prefix of the same ranking) in both cases.
-    static const bool policy2=[]{const char* v=::strix::levers::raw("STRIX_MTP_DRAFT_VOCAB");return v && std::string_view(v)=="2";}();
-    static const std::string forced=[]{const char* v=::strix::levers::raw("STRIX_MTP_DRAFT_CORE");return std::string(v && *v?v:"");}();
+    const bool policy2=auto_vocabulary_policy2();
+    const std::string& forced=auto_forced_core();
     require(forced.find('/')==std::string::npos,"STRIX_MTP_DRAFT_CORE names a core size, not a path");
     const auto core_file=[&](const std::string& size) {
         const auto path=dir+"/core"+size+".bin";
@@ -112,5 +121,51 @@ std::vector<std::uint32_t> HipMtpDraftHead::read_token_file(const std::string& p
     }
     require(!ids.empty(),"MTP draft vocabulary list names no ids");
     return ids;
+}
+namespace {
+// Ids one list entry can contribute: a range's width or a file's uint32 count. Unreadable or malformed: the vocabulary.
+std::uint64_t vocabulary_entry_bound(std::string_view entry,std::uint32_t vocabulary) noexcept {
+    try {
+        if(HipMtpDraftHead::is_vocabulary_range(entry)) return vocabulary_range_ids(entry,vocabulary).size();
+        std::ifstream in(std::string(entry),std::ios::binary|std::ios::ate);
+        if(!in.good()) return vocabulary;
+        const auto bytes=static_cast<std::uint64_t>(in.tellg());
+        return bytes && bytes%4U==0U ? std::min<std::uint64_t>(bytes/4U,vocabulary) : vocabulary;
+    } catch(...) {return vocabulary;}
+}
+std::uint64_t vocabulary_list_bound(std::string_view list,std::uint32_t vocabulary) noexcept {
+    std::uint64_t total=0;
+    for(std::size_t begin=0;begin<=list.size();) {
+        const auto end=std::min(list.find(',',begin),list.size());
+        if(end>begin) total+=vocabulary_entry_bound(list.substr(begin,end-begin),vocabulary);
+        begin=end+1U;
+    }
+    return std::min<std::uint64_t>(total,vocabulary);
+}
+} // namespace
+std::uint64_t HipMtpDraftHead::vocabulary_capacity_bound(const std::string& spec,std::uint32_t vocabulary) noexcept {
+    if(spec.empty()) return 0;
+    if(spec.rfind("auto:",0)!=0) return vocabulary_list_bound(spec,vocabulary);
+    // Every outcome of resolve_vocabulary_spec: the core alone, or core32k (or the forced core) plus one language pack.
+    try {
+        const auto dir=spec.substr(5);
+        const bool policy2=auto_vocabulary_policy2();
+        const auto& forced=auto_forced_core();
+        if(dir.empty() || forced.find('/')!=std::string::npos) return vocabulary;
+        const auto core=[&](const std::string& size) {return vocabulary_entry_bound(dir+"/core"+size+".bin",vocabulary);};
+        std::uint64_t pack=0;bool any=false;
+        static constexpr const char* languages[]={"de","es","fr","it","pt","ru","ja","zh"};
+        for(const auto* language:languages) {
+            const auto path=dir+"/pack-"+language+"16k.bin";
+            if(!std::ifstream(path,std::ios::binary)) continue;
+            any=true;
+            const auto pack2=dir+"/pack2-"+language+".bin";
+            pack=std::max(pack,policy2 && std::ifstream(pack2,std::ios::binary) ?
+                vocabulary_entry_bound(pack2,vocabulary) : vocabulary_entry_bound(path,vocabulary));
+        }
+        const auto alone=core(!forced.empty()?forced:policy2?std::string("64k"):std::string("32k"));
+        const auto with_pack=any ? core(forced.empty()?std::string("32k"):forced)+pack : 0U;
+        return std::min<std::uint64_t>(std::max(alone,with_pack),vocabulary);
+    } catch(...) {return vocabulary;}
 }
 } // namespace strix

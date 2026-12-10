@@ -80,6 +80,13 @@ public:
 
     virtual void dispatch_runtime_step(
         const ExecutionDispatchContext& context) = 0;
+
+    // Two adjacent kernel steps admitted by strix/step_fold.hpp as one backend launch sequence. Returns false
+    // before enqueueing anything when this dispatcher (or its backend) does not take the pair; the caller
+    // then dispatches both steps one by one. Returning true completes both steps.
+    virtual bool dispatch_kernel_pair(
+        const ExecutionDispatchContext&,
+        const ExecutionDispatchContext&) { return false; }
 };
 
 struct PersistentStateGenerations {

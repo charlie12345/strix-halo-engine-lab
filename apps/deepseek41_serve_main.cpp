@@ -127,6 +127,7 @@
 #include "strix/deepseek41/dspark/hip_ds41_dspark.hpp"
 #include "strix/serve/async_decode.hpp"
 #include "strix/serve/step_gap.hpp"
+#include "strix/serve/ready_warm.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_prefix_cache.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"  // mixed_row_cost_enabled: the shared pricing switch
@@ -371,7 +372,9 @@ std::uint32_t resolved_pool(const Args& a) {
 }
 
 std::uint32_t max_serve_slots(const Args& a) {
-    return a.cohort() ? BatchForward::max_slots : BatchForward::configured_row_limit();
+    // Native slots: one row each in a step, their sampled rows in the control frame's 32-bit mask.
+    return a.cohort() ? BatchForward::max_slots
+                      : std::min(BatchForward::configured_row_limit(), strix::deepseek41::batch_rows::sampled_mask_rows);
 }
 
 strix::deepseek41::BatchForwardOptions forward_options(const Args& a, strix::dist::Communicator* comm, std::uint32_t rank) {
@@ -452,6 +455,19 @@ std::uint64_t dspark_footprint_bytes(const strix::ds41::dspark::Weights& w, cons
         *detail = b;
     }
     return f.total() + staging;
+}
+// What this rank allocates on the device after the forward loads, by owner: the residency a step limit above the
+// qualified one is admitted against (BatchForward's constructor adds its own bytes and the device bytes already held).
+// The drafter on a drafting rank (its file is read here for the sizes only) and the row scratch of a device prefill of
+// a declared size; --prefill-rows auto sizes itself from the memory then free, so it is not an owner here, and the
+// prefill's own weights are known only once it loads.
+strix::deepseek41::batch_rows::Residency pending_residency(const Args& a, std::uint32_t rank) {
+    strix::deepseek41::batch_rows::Residency pending;
+    if (!a.dspark.empty() && (rank == 0U || a.dspark_ranks == 2U))
+        pending.add("drafter", dspark_footprint_bytes(strix::ds41::dspark::load_weights(a.model, a.dspark)->weights, a));
+    if (a.device_prefill && !a.prefill_rows_auto)
+        pending.add("device-prefill-scratch", strix::deepseek41::sched::prefill_piece_bytes(a.prefill_rows, a.context));
+    return pending;
 }
 // The same drop once the host copy of the drafter's weights is freed (just before READY): what the drafter keeps.
 void log_dspark_resident(std::uint32_t rank, std::uint64_t free_before, std::uint64_t free_now) {
@@ -857,6 +873,17 @@ public:
         }
         return ok;
     }
+    // Teardown: a persistent prefill lease's Channel leaves the pair transport first, explicitly, before the caches and
+    // the prefill go (and always before the communicator that owns the transport, which outlives this object).
+    ~SlotPrefill() {
+        if (!prefill_) return;
+        try {
+            prefill_->release_lease();
+        } catch (...) {  // a task still open: the prefill's destructor drops the Channel once the task is gone
+        }
+    }
+    SlotPrefill(const SlotPrefill&) = delete;
+    SlotPrefill& operator=(const SlotPrefill&) = delete;
     [[nodiscard]] bool has_cache() const noexcept { return cache_ != nullptr; }
     void set_moe_chunk_rows(std::uint32_t r) noexcept { moe_chunk_rows_ = r; }
     [[nodiscard]] std::uint64_t weight_bytes() const noexcept { return prefill_->weight_bytes(); }  // loaded (owned) by the prefill
@@ -1259,10 +1286,13 @@ public:
     }
     // One dummy prompt through the device prefill on both ranks (first launches, scratch first touch). Nothing enters
     // the prefix cache or a slot; the next run is a fresh sequence.
-    void warm(std::uint32_t rows) {
+    // band: the dummy prompt is inside the whole-prompt band and takes the served long-prompt route (run_full_prompt,
+    // the same call as a whole served piece; both ranks call it, it exchanges the admission).
+    void warm(std::uint32_t rows, bool band) {
         std::vector<std::uint32_t> dummy(std::min({rows, a_.prefill_rows, a_.context}));
         for (std::uint32_t i = 0; i < dummy.size(); ++i) dummy[i] = 1000U + i;
-        (void)prefill_->run(dummy);
+        if (band) (void)prefill_->run_full_prompt(dummy);
+        else (void)prefill_->run(dummy);
     }
     PrefillOutcome run(std::uint32_t slot, const std::vector<std::uint32_t>& prompt, const strix::deepseek41::PrefixLookup& hit, bool insert,
                        std::uint32_t stable = 0, std::shared_ptr<const strix::session::EmbedTable> embeds = {},
@@ -1440,8 +1470,9 @@ void transfer_frame(BatchForward& fwd, std::span<const std::byte> out, std::vect
 // slots (with a pool their room goes back): no step after READY creates a plan (logged at STOPPED and in the loop
 // profile). Rows never depend on other rows or on earlier steps of other slots (BatchForward's contract): no output
 // changes (qualification: ids, prefill logits and prefix hits equal with/without warm-up). Both ranks must agree (they exchange
-// the setting first). Not warmed: the prefill tile kernels (runs of >= 2048 rows), the non-direct indexer and the
-// DSpark drafter's first use.
+// the setting first). With a whole-prompt band (FAST / TURBO) the dummy device prefill is a band prompt through the
+// band route (strix/serve/ready_warm.hpp; measured before: first 7,994-token request 6.44 s, second 5.27 s). Not warmed:
+// the non-direct indexer and the DSpark drafter's first use.
 // STRIX_DS41_SERVE_WARM: default on (=0: off). With it the DSpark speculator's cost calibration is on by default too
 // (BatchSpecOptions::calib; STRIX_DS41_DSPARK_CALIB overrides): the warm-up alone gives the controller true prices
 // that the old estimator mishandles (measured: C8 after C1-C4 TTFT +15 %, prefix-hit -13 % tok/s), the calibration alone
@@ -1451,7 +1482,12 @@ bool serve_warm_on() {
     const char* env = ::strix::levers::raw("STRIX_DS41_SERVE_WARM");
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
+// The device prefill's warm prompt (strix/serve/ready_warm.hpp): the short route's 64 rows (the incumbent, and the rule
+// without a band) or, with the FAST / TURBO whole-prompt band, a dummy prompt through the band route (run_full_prompt:
+// paired D1 admission, its FAST dense / MoE / shared / Engram buffers, flash mirrors, MoE window growth, >= 2048-row
+// tiles). Cover: the MoE window cap's default (STRIX_DS41_PREFILL_MOE_WINDOW_CAP), where the window stops growing.
 constexpr std::uint32_t kWarmPrefillRows = 64;
+constexpr std::uint32_t kWarmCoverRows = 8192;
 strix::ds41::TrellisPlanStats plans_at_ready;
 
 double rss_mib() {  // this process's resident host memory (VmRSS)
@@ -1489,13 +1525,19 @@ void warm_up(const Args& a, BatchForward& fwd, SlotPrefill* prefill, const strix
         }
     }
     // the device prefill's row split needs more than 8 rows (kMinRows); a smaller limit leaves it cold
-    const std::uint32_t prefill_rows = std::min({kWarmPrefillRows, a.prefill_rows, a.context});
+    const auto band = strix::deepseek41::pair_defaults::whole_prompt_band(strix::deepseek41::pair_defaults::profile_resolution());
+    const strix::serve::ReadyWarmShape shape{band.min, band.max, std::min(a.prefill_rows, a.context), a.context, kWarmCoverRows,
+                                             kWarmPrefillRows, kMinRows};
+    const auto plan = strix::serve::ready_warm_plan(shape, strix::serve::parse_ready_warm_rows(::strix::levers::raw("STRIX_SERVE_WARM_PROMPT_ROWS")));
+    const std::uint32_t prefill_rows = plan.rows;
     const bool warm_prefill = prefill != nullptr && prefill_rows >= kMinRows;
     std::array<std::byte, 8> mine{}, peer{};
     std::memcpy(mine.data(), &rows, 4);
+    std::memcpy(mine.data() + 4, &prefill_rows, 4);  // both ranks run the same dummy prompt (the band route exchanges)
     fwd.exchange_host(mine, peer);
     dog.progress();
-    if (std::memcmp(mine.data(), peer.data(), mine.size()) != 0) poisoned(rank, "STRIX_DS41_SERVE_WARM or the step row limit differs between the ranks");
+    if (std::memcmp(mine.data(), peer.data(), mine.size()) != 0)
+        poisoned(rank, "STRIX_DS41_SERVE_WARM, STRIX_SERVE_WARM_PROMPT_ROWS or the step row limit differs between the ranks");
     if (rows != 0U) {
         const auto t0 = Clock::now();
         const auto before = strix::ds41::trellis_plan_stats();
@@ -1525,7 +1567,7 @@ void warm_up(const Args& a, BatchForward& fwd, SlotPrefill* prefill, const strix
         }
         const auto steps = strix::ds41::trellis_plan_stats();
         if (warm_prefill) {
-            prefill->warm(prefill_rows);
+            prefill->warm(prefill_rows, plan.band);
             dog.progress();
         }
         const auto after = strix::ds41::trellis_plan_stats();
@@ -1534,6 +1576,8 @@ void warm_up(const Args& a, BatchForward& fwd, SlotPrefill* prefill, const strix
                      std::chrono::duration<double>(Clock::now() - t0).count(), static_cast<unsigned long long>(after.created - before.created),
                      after.seconds - before.seconds, static_cast<unsigned long long>(steps.created - before.created),
                      (static_cast<double>(free_before) - static_cast<double>(fwd.device_memory().first)) / 1048576.0, rss_mib() - rss_before);
+        std::fprintf(stderr, "rank %u: warm prompt: rows %u route %s reason %s (band %u..%u, cover %u; STRIX_SERVE_WARM_PROMPT_ROWS=0: the 64-row short route)\n",
+                     rank, warm_prefill ? prefill_rows : 0U, plan.band ? "band" : "short", plan.reason, band.min, band.max, kWarmCoverRows);
     }
     plans_at_ready = strix::ds41::trellis_plan_stats();
     // The target (including the full KV arena), drafter, and prefill now own their memory.
@@ -4988,7 +5032,9 @@ void run_rank(Args a, std::uint32_t rank, std::unique_ptr<strix::dist::Transport
     Watchdog dog(rank, a.peer_timeout);
     dog.pause(true);  // loading the weights is not a round
     if (a.transport != "emulate") strix::core::q8_lane_residency_budget().defer_until_capacity();
-    BatchForward fwd(a.model, forward_options(a, &comm, rank));
+    auto fwd_options = forward_options(a, &comm, rank);
+    if (BatchForward::resolved_row_limit().wide()) fwd_options.resident_pending = pending_residency(a, rank);
+    BatchForward fwd(a.model, fwd_options);
     std::fprintf(stderr, "rank %u: weights %.2f GiB loaded in %.1f s, %u slots of %u positions (%.1f MiB state each), workspace %.1f MiB\n", rank,
                  static_cast<double>(fwd.weight_bytes()) / 1073741824.0, fwd.load_seconds(), a.slots, a.context,
                  static_cast<double>(fwd.state_bytes_per_slot()) / 1048576.0, static_cast<double>(fwd.workspace_bytes()) / 1048576.0);

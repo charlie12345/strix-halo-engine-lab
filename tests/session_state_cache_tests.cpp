@@ -559,7 +559,8 @@ int main() {
             set("1");check(absent==strix::session_numerical_config("same CLI"),"operational on must preserve numerical signature");
             set(saved ? saved->c_str() : nullptr);
         }
-        for (const char* key : {"STRIX_QPF2K_T16K", "STRIX_QPF2K_INDEX_BATCH", "STRIX_EAGER_CODE_LOAD", "HIP_ENABLE_DEFERRED_LOADING", "STRIX_QPF2K_EARLY_SETUP", "STRIX_QPF2K_HC_LOWBAND", "STRIX_QPF2K_COMPACT_IMAGES", "STRIX_QSA_CACHE_ONLY", "STRIX_PREFILL_FINAL_CONE", "STRIX_HOST_WAIT"}) {
+        for (const char* key : {"STRIX_QPF2K_T16K", "STRIX_QPF2K_INDEX_BATCH", "STRIX_EAGER_CODE_LOAD", "HIP_ENABLE_DEFERRED_LOADING", "STRIX_QPF2K_EARLY_SETUP", "STRIX_QPF2K_HC_LOWBAND", "STRIX_QPF2K_COMPACT_IMAGES", "STRIX_QSA_CACHE_ONLY", "STRIX_PREFILL_FINAL_CONE", "STRIX_HOST_WAIT",
+                "STRIX_QPF2K_HC_WEIGHT_CACHE", "STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES"}) {
             EnvGuard restore_startup_env(key);
             const char* old = std::getenv(key);
             const std::optional<std::string> saved = old ? std::optional<std::string>{old} : std::nullopt;
@@ -575,6 +576,26 @@ int main() {
                 set(value);
                 check(before == strix::session_numerical_config("cli"),"exact startup setting changed numerical session identity");
             }
+            set(saved ? saved->c_str() : nullptr);
+        }
+        // Opt-in schedules without a state-digest receipt stay in the identity when requested; unset and OFF do not move it.
+        for (const char* key : {"STRIX_QSA_FINAL_CONE", "STRIX_QSA_CACHE_ONLY_SKIP_Q", "STRIX_QPF2K_T16K_SINGLE_PASS",
+                "STRIX_QPF2K_HC_OUT16_VEC8", "STRIX_QPF2K_GDN_OUT_TILED_PREFIX"}) {
+            EnvGuard restore_opt_in_env(key);
+            const char* old = std::getenv(key);
+            const std::optional<std::string> saved = old ? std::optional<std::string>{old} : std::nullopt;
+            const auto set = [&](const char* value) {
+#ifdef _WIN32
+                check(_putenv_s(key,value?value:"")==0,"opt-in environment update failed");
+#else
+                check((value?setenv(key,value,1):unsetenv(key))==0,"opt-in environment update failed");
+#endif
+            };
+            set(nullptr); const auto unset = strix::session_numerical_config("cli");
+            set("0"); check(unset == strix::session_numerical_config("cli"),"an opt-in schedule set to 0 changed the numerical session identity");
+            set("1"); const auto requested = strix::session_numerical_config("cli");
+            check(unset != requested,"a requested opt-in schedule must be part of the numerical session identity");
+            check(requested.find(std::string(key)+"=1") != std::string::npos,"the requested opt-in schedule is named in the identity");
             set(saved ? saved->c_str() : nullptr);
         }
         std::filesystem::remove_all(dir);

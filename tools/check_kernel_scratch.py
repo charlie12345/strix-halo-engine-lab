@@ -21,7 +21,19 @@ Known lines: `<kernel-name> private=N vgpr_spill=N sgpr_spill=N [dynamic_stack=1
 A renamed kernel (same code, new symbol) carries `from=<old kernel-name>`: it passes when the old name is in BASE,
 is no longer listed itself, is claimed by no other line, and every value is at or below the old name's record.
 --write-known FILE writes the kernels at fault, merged (maximum per value) with --known when given.
+--known and --known-base may be repeated: the lists are one list kept in several files (a kernel in one file only), so
+the records of the sibling model binaries live in tools/kernel_scratch_known_models.txt beside the Qwen list.
+--write-new-known FILE writes only the kernels at fault that no --known file lists (a newly covered binary's baseline).
 --summary FILE appends the verdict and the failure lines as Markdown (the CI passes $GITHUB_STEP_SUMMARY).
+
+With --targets FILE (tools/kernel_scratch_targets.txt) and --tree BUILD_DIR the files are the built targets the
+manifest names, so one list decides which model binaries the check covers. Manifest lines:
+`<cmake-target> <family> <blocking|advisory>`. A blocking target that is not built fails (exit 2; --skip-missing
+skips it). An advisory target is scanned and reported per family but never fails: it is a binary whose baseline is
+not recorded yet. --family NAME (repeatable) keeps that family's targets. With --known-base, a known line absent from
+the base list is admitted once when its kernel occurs only in targets the base commit did not check as blocking
+(--targets-base FILE: the manifest at the base commit; without it the three Qwen binaries the check covered before
+the manifest existed): a newly covered binary brings its baseline, every binary already covered may only shrink.
 
 With --isa-base BASE (repeatable) it compares the machine code of every kernel in the given files against BASE
 (binaries of the base tree built with the same flags): per (target, kernel) the disassembly with addresses, encodings, symbolic
@@ -39,8 +51,10 @@ Only python3 is needed for the audit; --nt needs llvm-objdump (--objdump PATH).
 """
 
 import argparse
+import contextlib
 import csv
 import fnmatch
+import io
 import os
 import re
 import struct
@@ -262,6 +276,17 @@ def load_known(path):
         return parse_known(f)
 
 
+def load_known_files(paths):
+    """The union of several known lists; a kernel is listed in one file only."""
+    known = {}
+    for path in paths:
+        for name, values in load_known(path).items():
+            if name in known:
+                raise SystemExit("known kernel %s is listed in more than one --known file (%s)" % (name, path))
+            known[name] = values
+    return known
+
+
 def faults(rules, row):
     """[(key, value, limit)] of the row above its allowance: scratch, spills without scratch, dynamic stack, budget."""
     limit = allowed(rules, row["name"])
@@ -284,8 +309,10 @@ def uncovered(known, row, found):
     return [(k, v, limit) for k, v, limit in found if v > record.get(k, 0)]
 
 
-def known_growth(known, base):
+def known_growth(known, base, exempt=()):
     """['name: reason'] of the entries a change added to the known list or raised above the base commit's.
+
+    exempt: kernel names of newly covered binaries (newly_covered); their lines may enter the list once.
 
     A line with from=OLD is a rename: it is measured against OLD's base record, OLD must be in the base list and gone
     from this one, and no two lines may claim the same OLD (one record never funds two kernels). A rename line the
@@ -298,7 +325,8 @@ def known_growth(known, base):
             old = None  # the base already holds this rename line: an unchanged entry, held to its own base record
         if old is None:
             if name not in base:
-                out.append("%s: not in the base list" % name)
+                if name not in exempt:
+                    out.append("%s: not in the base list" % name)
                 continue
             record = base[name]
         else:
@@ -327,6 +355,111 @@ def known_line(name, values):
     if "from" in values:
         fields.append("from=%s" % values["from"])
     return "%s %s\n" % (name, " ".join(fields))
+
+
+TARGET_MODES = ("blocking", "advisory")
+# The binaries the check covered before the manifest existed: the base set when the base commit has no manifest.
+LEGACY_TARGETS = ("strix-hip-decode-token", "strix-hip-qwen35-decode", "strix-hip-qwen35-spec")
+
+
+def parse_targets(lines):
+    """[(cmake target, family, mode)] per non-comment manifest line; a target is listed once."""
+    out, seen = [], set()
+    for line in lines:
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        fields = line.split()
+        if len(fields) != 3 or fields[2] not in TARGET_MODES or fields[0] in seen:
+            raise SystemExit("target line needs `<cmake-target> <family> <%s>`, one line per target: %r"
+                             % ("|".join(TARGET_MODES), line))
+        seen.add(fields[0])
+        out.append(tuple(fields))
+    return out
+
+
+def load_targets(path):
+    with open(path, encoding="utf-8") as f:
+        return parse_targets(f)
+
+
+def resolve_target(tree, target):
+    """The built file of a CMake target in the build tree (executable, static or shared library), or None."""
+    for name in (target, target + ".exe", "lib%s.a" % target, "lib%s.so" % target):
+        path = os.path.join(tree, name)
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def newly_covered(rows, base_blocking):
+    """Kernel names that occur only in manifest targets the base commit did not check as blocking.
+
+    A row without a target (a file given on the command line) counts as already covered."""
+    new, old = set(), set()
+    for r in rows:
+        (old if r.get("target") is None or r["target"] in base_blocking else new).add(r["name"])
+    return new - old
+
+
+def family_lines(rows, failed_names, covered_names, advisory_names):
+    """One line per family: its kernels, the kernels at fault and how the baseline covers them."""
+    families = {}
+    for r in rows:
+        if r.get("family") is None:
+            continue
+        entry = families.setdefault(r["family"], {"targets": set(), "kernels": set()})
+        entry["targets"].add("%s%s" % (r["target"], "" if r["mode"] == "blocking" else " (advisory)"))
+        entry["kernels"].add(r["name"])
+    out = []
+    for family in sorted(families):
+        kernels = families[family]["kernels"]
+        out.append("family %s: %d kernels; %d failing, %d advisory, %d known within their record [%s]" % (
+            family, len(kernels), len(kernels & failed_names), len(kernels & advisory_names),
+            len(kernels & covered_names), ", ".join(sorted(families[family]["targets"]))))
+    return out
+
+
+def msgpack_pack(value):
+    """The msgpack subset of kernel metadata (maps, arrays, strings, booleans, unsigned integers): test support."""
+    if isinstance(value, bool):
+        return b"\xc3" if value else b"\xc2"
+    if isinstance(value, int):
+        if value < 0 or value > 0xFFFFFFFF:
+            raise ValueError("unsupported integer %r" % value)
+        return bytes([value]) if value <= 0x7F else b"\xce" + struct.pack(">I", value)
+    if isinstance(value, str):
+        raw = value.encode("utf-8")
+        return (bytes([0xA0 | len(raw)]) if len(raw) < 32 else b"\xda" + struct.pack(">H", len(raw))) + raw
+    if isinstance(value, dict):
+        return b"\xde" + struct.pack(">H", len(value)) + b"".join(msgpack_pack(k) + msgpack_pack(v)
+                                                                 for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return b"\xdc" + struct.pack(">H", len(value)) + b"".join(msgpack_pack(v) for v in value)
+    raise ValueError("unsupported value %r" % (value,))
+
+
+def synthetic_code_object(kernels):
+    """A minimal amdgcn ELF holding only the metadata note of the given kernels (no code): test support.
+
+    kernels: {name: {private, vgpr_spill, sgpr_spill, vgpr, sgpr, lds, dynamic_stack}} (missing values are 0)."""
+    listed = [{".name": name, ".symbol": name + ".kd",
+               ".private_segment_fixed_size": v.get("private", 0), ".uses_dynamic_stack": bool(v.get("dynamic_stack", 0)),
+               ".vgpr_spill_count": v.get("vgpr_spill", 0), ".sgpr_spill_count": v.get("sgpr_spill", 0),
+               ".vgpr_count": v.get("vgpr", 0), ".sgpr_count": v.get("sgpr", 0),
+               ".group_segment_fixed_size": v.get("lds", 0), ".wavefront_size": 5, ".max_flat_workgroup_size": 256}
+              for name, v in kernels.items()]
+    desc = msgpack_pack({"amdhsa.kernels": listed})
+    note = struct.pack("<III", 7, len(desc), NT_AMDGPU_METADATA) + b"AMDGPU\0\0" + desc + b"\0" * (-len(desc) % 4)
+    header = bytearray(64)
+    header[:8] = b"\x7fELF\x02\x01\x01\0"
+    struct.pack_into("<HHI", header, 16, 1, EM_AMDGPU, 1)
+    struct.pack_into("<Q", header, 0x28, 64 + len(note))
+    struct.pack_into("<HH", header, 0x3A, 64, 1)
+    section = bytearray(64)
+    struct.pack_into("<I", section, 4, 7)  # SHT_NOTE
+    struct.pack_into("<QQ", section, 0x18, 64, len(note))
+    return bytes(header) + note + bytes(section)
 
 
 def write_summary(path, title, verdict, lines):
@@ -487,12 +620,150 @@ def self_test():
            "planted control: one changed instruction is CHANGED")
     expect(isa_compare(base, {k: v for k, v in base.items() if k[1] != "kern"}, "k*") == [("GONE", "gfx1151", "kern")],
            "planted control: a vanished kernel is GONE")
+    failures.extend(manifest_self_test())
     for f in failures:
         print("SELF-TEST FAIL: %s" % f, file=sys.stderr)
     if not failures:
         print("kernel contract self-test PASS (allowance and budget parser, budget check, known baseline, ISA normalisation, "
-              "planted controls)")
+              "target manifest and multi-model check on synthetic code objects, planted controls)")
     return 1 if failures else 0
+
+
+def manifest_self_test():
+    """The target manifest and the multi-model check, end to end on synthetic code objects (metadata only).
+
+    Planted controls: a sibling model binary with a spilling kernel fails, and passes unseen when only the Qwen
+    family is checked (the coverage before the manifest)."""
+    failures = []
+
+    def expect(ok, what):
+        if not ok:
+            failures.append(what)
+
+    manifest = ["# comment", "strix-hip-decode-token qwen blocking", "strix-model-b inkling2 blocking  # reason",
+                "strix_model_c hy4 advisory"]
+    expect(parse_targets(manifest) == [("strix-hip-decode-token", "qwen", "blocking"),
+                                       ("strix-model-b", "inkling2", "blocking"), ("strix_model_c", "hy4", "advisory")],
+           "manifest lines")
+    for bad in (["t qwen"], ["t qwen maybe"], ["t qwen blocking extra"], ["t qwen blocking", "t hy4 advisory"]):
+        try:
+            parse_targets(bad)
+            failures.append("planted control: malformed manifest %r accepted" % bad)
+        except SystemExit:
+            pass
+    clean = {"k_dense": {"vgpr": 40, "sgpr": 20}, "k_shared": {"vgpr": 64}}
+    spilled = {"k_step_prologue_flash": {"private": 480, "vgpr_spill": 30, "vgpr": 256}}
+
+    def run(tmp, binaries, known=(), extra=(), manifest_lines=manifest):
+        """(exit code, output) of one check over a fresh build tree holding the given {target file: kernels}."""
+        tree = os.path.join(tmp, "tree%d" % len(os.listdir(tmp)))
+        os.mkdir(tree)
+        for name, kernels in binaries.items():
+            with open(os.path.join(tree, name), "wb") as f:
+                f.write(synthetic_code_object(kernels))
+        paths = {}
+        for name, lines in (("targets", manifest_lines), ("allowance", ["k_allowed 64"]), ("known", known)):
+            paths[name] = os.path.join(tree, name + ".txt")
+            with open(paths[name], "w", encoding="utf-8") as f:
+                f.write("".join(line + "\n" for line in lines))
+        argv = ["--quiet", "--allowance", paths["allowance"], "--known", paths["known"], "--targets", paths["targets"],
+                "--tree", tree]
+        for item in extra:
+            if isinstance(item, list):  # the lines of a file argument
+                path = os.path.join(tree, "extra%d.txt" % len(os.listdir(tree)))
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("".join(line + "\n" for line in item))
+                item = path
+            argv.append(item)
+        text = io.StringIO()
+        with contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
+            try:
+                code = main(argv)
+            except SystemExit as e:
+                code = e.code
+        return code, text.getvalue()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        probe = os.path.join(tmp, "probe.co")
+        with open(probe, "wb") as f:
+            f.write(synthetic_code_object(dict(clean, **spilled)))
+        rows = {r["name"]: r for r in kernel_rows(probe)}
+        expect(sorted(rows) == ["k_dense", "k_shared", "k_step_prologue_flash"] and rows["k_dense"]["vgpr"] == 40
+               and rows["k_step_prologue_flash"]["private"] == 480 and rows["k_step_prologue_flash"]["vgpr_spill"] == 30
+               and not rows["k_dense"]["dynamic_stack"], "synthetic code object round trip")
+        os.unlink(probe)
+
+        full = {"strix-hip-decode-token": clean, "strix-model-b": clean, "libstrix_model_c.a": clean}
+        code, text = run(tmp, full)
+        expect(code == 0 and "family inkling2: 2 kernels; 0 failing" in text and "family hy4:" in text
+               and "strix_model_c (advisory)" in text, "every family clean passes, one line per family")
+        planted = dict(full, **{"strix-model-b": dict(clean, **spilled)})
+        code, text = run(tmp, planted)
+        expect(code == 1 and "SCRATCH CHECK FAIL: k_step_prologue_flash private 480 B" in text
+               and "(in strix-model-b)" in text and "family inkling2: 3 kernels; 1 failing" in text,
+               "planted control: a spilling kernel of a sibling model binary fails")
+        code, text = run(tmp, planted, extra=["--family", "qwen"])
+        expect(code == 0 and "inkling2" not in text, "planted control: the Qwen-only coverage does not see it")
+        code, text = run(tmp, dict(full, **{"libstrix_model_c.a": dict(clean, **spilled)}))
+        expect(code == 0 and "SCRATCH ADVISORY: k_step_prologue_flash" in text and "1 advisory line(s)" in text
+               and "family hy4: 3 kernels; 0 failing, 1 advisory" in text, "an advisory target reports and passes")
+        code, text = run(tmp, {"strix-hip-decode-token": clean, "libstrix_model_c.a": clean})
+        expect(code == 2 and "blocking target(s) not built" in text and "strix-model-b" in text,
+               "planted control: a blocking target that is not built fails")
+        code, text = run(tmp, {"strix-hip-decode-token": clean, "libstrix_model_c.a": clean}, extra=["--skip-missing"])
+        expect(code == 0 and "strix-model-b is not built, skipped" in text, "--skip-missing skips it")
+        code, text = run(tmp, {"strix-hip-decode-token": clean, "strix-model-b": clean})
+        expect(code == 0 and "advisory target strix_model_c is not built, skipped" in text,
+               "an advisory target that is not built is skipped")
+        code, text = run(tmp, full, extra=["--family", "ernie"])
+        expect(code == 2, "planted control: an unknown family is refused")
+
+        # The baseline of a newly covered binary enters the known list once; a covered binary may only shrink.
+        record = ["k_step_prologue_flash private=480 vgpr_spill=30 sgpr_spill=0"]
+        code, text = run(tmp, planted, known=record, extra=["--known-base", []])
+        expect(code == 0 and "1 known within their record" in text, "a newly covered binary brings its baseline")
+        code, text = run(tmp, dict(planted, **{"strix-hip-decode-token": dict(clean, **spilled)}), known=record,
+                         extra=["--known-base", []])
+        expect(code == 1 and "KNOWN LIST FAIL: k_step_prologue_flash: not in the base list" in text,
+               "planted control: the same kernel in an already covered binary is growth")
+        code, text = run(tmp, planted, known=record, extra=["--known-base", [], "--targets-base", manifest])
+        expect(code == 1 and "KNOWN LIST FAIL" in text, "planted control: a binary the base already covered is growth")
+        was_advisory = [line.replace("inkling2 blocking", "inkling2 advisory") for line in manifest]
+        code, text = run(tmp, planted, known=record, extra=["--known-base", [], "--targets-base", was_advisory])
+        expect(code == 0, "an advisory target that becomes blocking brings its baseline")
+        code, text = run(tmp, full, known=record, extra=["--known-base", []])
+        expect(code == 1 and "KNOWN LIST FAIL" in text, "planted control: a line no checked binary holds is growth")
+        code, text = run(tmp, dict(planted, **{"strix-model-b": dict(clean, k_step_prologue_flash={"private": 496})}),
+                         known=record, extra=["--known-base", []])
+        expect(code == 1 and "above its known record: private 480" in text,
+               "planted control: growth above a newly recorded baseline fails")
+
+        # The sibling baseline in its own file: both files cover, the base of the first alone still admits it once,
+        # and a kernel listed twice is refused.
+        qwen_spill = {"k_qwen_old": {"private": 64, "vgpr_spill": 3}}
+        both = dict(planted, **{"strix-hip-decode-token": dict(clean, **qwen_spill)})
+        qwen_record = ["k_qwen_old private=64 vgpr_spill=3 sgpr_spill=0"]
+        code, text = run(tmp, both, known=qwen_record, extra=["--known", record, "--known-base", qwen_record])
+        expect(code == 0 and "2 known kernels within their record" in text, "two known files are one list")
+        code, text = run(tmp, both, known=qwen_record, extra=["--known", record, "--known-base", qwen_record,
+                                                             "--known-base", record, "--targets-base", manifest])
+        expect(code == 0, "both base files: nothing grew")
+        code, text = run(tmp, both, known=qwen_record, extra=["--known", record + ["k_qwen_new private=8 vgpr_spill=0 "
+                                                              "sgpr_spill=0"], "--known-base", qwen_record])
+        expect(code == 1 and "KNOWN LIST FAIL: k_qwen_new: not in the base list" in text,
+               "planted control: the second file cannot grow a covered binary's list")
+        code, text = run(tmp, both, known=qwen_record, extra=["--known", qwen_record])
+        expect(code not in (0, 1) and "more than one --known file" in str(code) + text,
+               "planted control: a kernel listed in two files is refused")
+        new_path = os.path.join(tmp, "new-known.txt")
+        code, text = run(tmp, both, known=qwen_record, extra=["--write-new-known", new_path])
+        written = ""
+        if os.path.isfile(new_path):
+            with open(new_path, encoding="utf-8") as f:
+                written = f.read()
+        expect(code == 1 and parse_known(written.splitlines()) == parse_known(record),
+               "--write-new-known writes the unlisted kernels at fault only")
+    return failures
 
 
 LOAD_RE = re.compile(r"^\s*(global_load|buffer_load|global_load_tr|flat_load)\S*\s.*\b(slc|nt)\b")
@@ -519,7 +790,7 @@ def nontemporal_loads(objdump, rows):
     return counts
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("files", nargs="*")
     ap.add_argument("--allowance", help="fail if a kernel exceeds this stored allowance")
@@ -531,19 +802,54 @@ def main():
     ap.add_argument("--quiet", action="store_true", help="print only the summary and check failures")
     ap.add_argument("--isa-base", action="append", help="base-tree binary (repeatable): fail when a matching kernel's machine code changed")
     ap.add_argument("--isa-kernels", default="*", help="fnmatch pattern of the functions --isa-base compares")
-    ap.add_argument("--known", help="known over-allowance kernels: pass while at or below their recorded values")
+    ap.add_argument("--known", action="append", default=[],
+                    help="known over-allowance kernels: pass while at or below their recorded values (repeatable: "
+                         "one list per file, a kernel in one file only)")
     ap.add_argument("--known-toolchain", action="append", default=[],
                     help="records measured on one toolchain only (repeatable): they cover kernels like --known but take no "
                          "part in the --known-base growth check or in --write-known")
-    ap.add_argument("--known-base", help="the known list at the base commit: fail when --known adds or raises an entry")
+    ap.add_argument("--known-base", action="append", default=[],
+                    help="the known list(s) at the base commit: fail when --known adds or raises an entry")
     ap.add_argument("--write-known", help="write the kernels at fault (merged with --known, maximum per value)")
+    ap.add_argument("--write-new-known", help="write only the kernels at fault that no --known file lists: the "
+                                              "baseline of a newly covered binary, to keep in its own file")
     ap.add_argument("--summary", help="append the verdict and failure lines as Markdown (e.g. $GITHUB_STEP_SUMMARY)")
     ap.add_argument("--self-test", action="store_true", help="run the built-in checks with planted controls")
-    args = ap.parse_args()
+    ap.add_argument("--targets", help="target manifest: check the built targets it names (needs --tree)")
+    ap.add_argument("--tree", help="build tree holding the manifest's targets")
+    ap.add_argument("--family", action="append", default=[], help="keep this family's manifest targets (repeatable)")
+    ap.add_argument("--targets-base", help="the manifest at the base commit (see --known-base)")
+    ap.add_argument("--skip-missing", action="store_true", help="skip manifest targets that are not built")
+    args = ap.parse_args(argv)
     if args.self_test:
         return self_test()
-    if not args.files:
+    sources = [(f, None, None, "blocking") for f in args.files]  # (file, target, family, mode)
+    if args.targets:
+        if not args.tree:
+            ap.error("--targets needs --tree")
+        manifest = load_targets(args.targets)
+        unknown = sorted(set(args.family) - {family for _, family, _ in manifest})
+        if unknown:
+            ap.error("no manifest target of family %s" % ", ".join(unknown))
+        missing = []
+        for target, family, mode in manifest:
+            if args.family and family not in args.family:
+                continue
+            path = resolve_target(args.tree, target)
+            if path is not None:
+                sources.append((path, target, family, mode))
+            elif mode == "blocking" and not args.skip_missing:
+                missing.append(target)
+            else:
+                print("scratch check: %s target %s is not built, skipped" % (mode, target))
+        if missing:
+            message = "SCRATCH CHECK FAIL: blocking target(s) not built in %s: %s" % (args.tree, ", ".join(missing))
+            print(message, file=sys.stderr)
+            write_summary(args.summary, "Kernel scratch budget", "**FAIL**: %s not built" % ", ".join(missing), [message])
+            return 2
+    if not sources:
         ap.error("no files")
+    args.files = [source[0] for source in sources]
     if args.isa_base:
         verdicts = isa_compare(isa_map(args.objdump, args.isa_base), isa_map(args.objdump, args.files), args.isa_kernels)
         count = {}
@@ -557,14 +863,21 @@ def main():
         return 1 if bad or not verdicts else 0
 
     rows = []
-    for f in args.files:
-        rows.extend(kernel_rows(f))
-    # A TU may be linked several times. Keep each distinct allowance or launch-budget observation.
+    for f, target, family, mode in sources:
+        for r in kernel_rows(f):
+            rows.append(dict(r, target=target, family=family, mode=mode))
+    all_rows = rows  # one per (file, kernel): the manifest views (family report, newly covered binaries)
+    # A TU may be linked several times. Keep each distinct allowance or launch-budget observation; it is blocking
+    # when any file that holds it is.
     unique = {}
     for r in rows:
         key = tuple(r[field] for field in ("name", "private", "dynamic_stack", "vgpr_spill", "sgpr_spill",
                                           "vgpr", "sgpr", "lds"))
-        unique.setdefault(key, r)
+        kept = unique.setdefault(key, dict(r, where=[]))
+        if r["target"] is not None and r["target"] not in kept["where"]:
+            kept["where"].append(r["target"])
+        if r["mode"] == "blocking":
+            kept["mode"] = "blocking"
     rows = sorted(unique.values(), key=lambda r: (-r["private"], -r["vgpr_spill"], r["name"]))
 
     nt = nontemporal_loads(args.objdump, rows) if args.nt else {}
@@ -606,7 +919,7 @@ def main():
 
     if args.allowance:
         rules = load_allowance(args.allowance)
-        known = load_known(args.known) if args.known else None
+        known = load_known_files(args.known) if args.known else None
         cover = known  # known + toolchain-only records (coverage only)
         if args.known_toolchain:
             cover = {name: dict(values) for name, values in (known or {}).items()}
@@ -634,7 +947,7 @@ def main():
                 failed.append((r, rest, None if cover is None else cover.get(r["name"])))
             else:
                 covered.setdefault(r["name"], []).append(r)
-        lines = []
+        lines, advisory = [], []  # advisory: the same lines for kernels that only advisory targets hold
         for r, rest, record in failed:
             scratch = [f for f in rest if f[0] not in BUDGET_KEYS]
             if cover is None:
@@ -643,17 +956,36 @@ def main():
                 tag = " [new kernel over the allowance]"
             else:
                 tag = " [above its known record: %s]" % ", ".join("%s %d" % (k, record.get(k, 0)) for k, _, _ in rest)
+            if r["where"]:
+                tag += " (in %s)" % ", ".join(r["where"])
+            blocking = r["mode"] == "blocking"
+            sink = lines if blocking else advisory
             if scratch:
-                lines.append("SCRATCH CHECK FAIL: %s private %d B (allowance %d), vgpr_spill %d, sgpr_spill %d%s%s" % (
+                sink.append("SCRATCH %s: %s private %d B (allowance %d), vgpr_spill %d, sgpr_spill %d%s%s" % (
+                    "CHECK FAIL" if blocking else "ADVISORY",
                     r["name"], r["private"], allowed(rules, r["name"]), r["vgpr_spill"], r["sgpr_spill"],
                     ", dynamic stack" if r["dynamic_stack"] else "", tag))
             for key, value, limit in (f for f in rest if f[0] in BUDGET_KEYS):
-                lines.append("BUDGET CHECK FAIL: %s %s %d (budget %d)%s" % (r["name"], key, value, limit, tag))
+                sink.append("BUDGET %s: %s %s %d (budget %d)%s" % ("CHECK FAIL" if blocking else "ADVISORY",
+                                                                  r["name"], key, value, limit, tag))
         if known is not None and args.known_base:
+            base_blocking = set(LEGACY_TARGETS)
+            if args.targets_base:
+                base_blocking = {target for target, _, mode in load_targets(args.targets_base) if mode == "blocking"}
             lines.extend("KNOWN LIST FAIL: %s (the list may only shrink)" % g
-                         for g in known_growth(known, load_known(args.known_base)))
-        for line in lines:
+                         for g in known_growth(known, load_known_files(args.known_base),
+                                               newly_covered(all_rows, base_blocking)))
+        report = family_lines(all_rows, {r["name"] for r, _, _ in failed if r["mode"] == "blocking"}, set(covered),
+                              {r["name"] for r, _, _ in failed if r["mode"] != "blocking"})
+        for line in report:
+            print(line)
+        for line in advisory + lines:
             print(line, file=sys.stderr)
+        if args.write_new_known:
+            with open(args.write_new_known, "w", encoding="utf-8", newline="\n") as out:
+                for name in sorted(at_fault):
+                    if name not in (known or {}):
+                        out.write(known_line(name, at_fault[name]))
         if args.write_known:
             merged = {name: dict(values) for name, values in (known or {}).items()}
             for name, values in at_fault.items():
@@ -668,7 +1000,7 @@ def main():
                     out.write(known_line(name, merged[name]))
         if lines:
             verdict = "**FAIL**: %d line(s); %d known kernel(s) within their record" % (len(lines), len(covered))
-            write_summary(args.summary, "Kernel scratch budget", verdict, lines)
+            write_summary(args.summary, "Kernel scratch budget", verdict, lines + report + advisory)
             return 1
         verdict = "scratch check PASS (%d kernels; %d below their allowance, %d allowance lines match no kernel" % (
             len(rows), sum(1 for r in flagged if r["private"] < allowed(rules, r["name"])),
@@ -677,9 +1009,11 @@ def main():
         if known is not None:
             verdict += "; %d known kernels within their record, %d known lines not at fault here" % (
                 len(covered), sum(1 for name in known if name not in covered))
+        if advisory:
+            verdict += "; %d advisory line(s) from targets without a recorded baseline" % len(advisory)
         verdict += ")"
         print(verdict)
-        write_summary(args.summary, "Kernel scratch budget", verdict, [])
+        write_summary(args.summary, "Kernel scratch budget", verdict, report + advisory)
     return 0
 
 

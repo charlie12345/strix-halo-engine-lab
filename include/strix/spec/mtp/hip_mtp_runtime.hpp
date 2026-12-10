@@ -165,6 +165,10 @@ public:
     // why (optional): on nullopt, the reason every member of the set declines.
     [[nodiscard]] static std::optional<std::uint32_t> draft_batch_compatible(std::span<HipMtpRuntime* const> members,
         MtpDraftBatchDecline* why=nullptr);
+    // Members one draft batch admits: hip_mtp_draft_batch_rows (one launch strip, the incumbent), or
+    // HipMtpDraftHead::max_batch under STRIX_MTP_DRAFT_BATCH_WIDE=1 (the body then runs in strips of
+    // hip_mtp_draft_batch_rows and the head takes every member in one launch_rows call).
+    [[nodiscard]] static std::uint32_t draft_batch_capacity() noexcept;
     static void draft_batch_enter(std::span<HipMtpRuntime* const> members,void* stream);
     static void draft_batch_launch(std::span<HipMtpRuntime* const> rows,void* stream,std::uint32_t shared_head_rows);
     void draft_batch_leave();

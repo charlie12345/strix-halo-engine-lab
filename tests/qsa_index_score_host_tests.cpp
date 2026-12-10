@@ -2,6 +2,8 @@
 #include "strix/prefill_identity.hpp"
 #include "strix/qsa_prefill_stage_plan.hpp"
 #include "strix/qsa_threshold_plan.hpp"
+#include "strix/qsa_index_score_form.hpp"
+#include <array>
 #include "../src/attn_core/index_score_band.hpp"
 #include "../src/attn_core/select_radix3_rule.hpp"
 #include <cstdint>
@@ -58,6 +60,52 @@ void threshold_matches_exact_topk() {
     }
     index_fixture::require(!admitted(16384U, topk) && !admitted(65537U, topk) && !admitted(65536U, 513U),
         "threshold regime limits");
+}
+
+// Mixed band (qsa-threshold-mixed-v1): slice bounds, any-admitted rule, and the exact selection of a row the cut
+// rejects (the fallback pass scores it densely, the selector runs the parallel exact selection or the identity list).
+void mixed_band_admission() {
+    using namespace strix::attn_core::qsa_threshold;
+    constexpr unsigned topk = 512U;
+    std::array<unsigned, 64> rows{};
+    for (unsigned i = 0U; i < rows.size(); ++i) rows[i] = minimum_blocks - 32U + i; // straddles the band
+    index_fixture::require(mixed_slice_admitted(minimum_blocks + 31U, topk, rows), "straddling slice admitted");
+    index_fixture::require(!std::all_of(rows.begin(), rows.end(), [](unsigned n) { return admitted(n, topk); }),
+        "v1 rule declines the straddling slice");
+    std::array<unsigned, 64> below{};
+    for (unsigned i = 0U; i < below.size(); ++i) below[i] = i % 3U ? 9000U + i : 0U; // dense and short rows only
+    index_fixture::require(!mixed_slice_admitted(9063U, topk, below), "a slice without admitted rows keeps the dense route");
+    index_fixture::require(!mixed_slice_admitted(maximum_blocks + 1U, topk, rows), "selector bitmap bound");
+    index_fixture::require(!mixed_slice_admitted(minimum_blocks + 31U, 0U, rows) &&
+        !mixed_slice_admitted(minimum_blocks + 31U, capacity / 4U + 1U, rows), "budget bounds");
+    std::array<unsigned, 64> over = rows;
+    over[3] = minimum_blocks + 40U;
+    index_fixture::require(!mixed_slice_admitted(minimum_blocks + 31U, topk, over), "row above the slice maximum");
+    index_fixture::require(mixed_slice_bounds(maximum_blocks, capacity / 4U) && !mixed_slice_bounds(maximum_blocks, 0U),
+        "slice bounds");
+    // Every admitted row of a mixed slice obeys the v1 row rule (candidate capacity, sample room in the score row).
+    for (const unsigned n : rows)
+        if (admitted(n, topk)) index_fixture::require(2U * capacity + sample_count(n) <= n, "admitted row room");
+}
+
+// Scorer forms: geometry of the paired schedule and the resolver.
+void score_forms() {
+    using namespace strix::attn_core::qsa_index_score;
+    static_assert(panels_per_cta(64U, Schedule::paired) == 2U && ctas_per_group(64U, Schedule::paired) == 2U);
+    static_assert(panels_per_cta(32U, Schedule::paired) == 2U && ctas_per_group(32U, Schedule::paired) == 1U);
+    static_assert(panels_per_cta(16U, Schedule::paired) == 1U && ctas_per_group(16U, Schedule::paired) == 1U);
+    static_assert(panels_per_cta(64U, Schedule::single) == 1U && ctas_per_group(64U, Schedule::single) == 4U);
+    static_assert(rows_per_cta(48U, Schedule::paired) == 16U, "an odd panel count keeps one panel per CTA");
+    for (const unsigned rows : {16U, 32U, 48U, 64U})
+        for (const auto schedule : {Schedule::single, Schedule::paired})
+            index_fixture::require(ctas_per_group(rows, schedule) * rows_per_cta(rows, schedule) == rows &&
+                rows_per_cta(rows, schedule) <= 32U, "CTAs cover the group once; one ballot covers a span");
+    const Form incumbent{};
+    index_fixture::require(incumbent.schedule == Schedule::single && incumbent.accumulate == Accumulate::k16_sum,
+        "default form is the incumbent idxscore16 schedule");
+    index_fixture::require(resolve(false, false).schedule == Schedule::single && resolve(true, true).schedule == Schedule::paired &&
+        resolve(true, false).accumulate == Accumulate::chained && resolve(false, true).accumulate == Accumulate::k16_sum,
+        "form resolver");
 }
 
 // Band cut (idx::band_above / band_ranks_before / band_take_valid, used by the QSA band selector instead of a second
@@ -182,6 +230,36 @@ int main() try {
     require(prefill_identity_name(tall_mask, 0U, 0U) == "fp16-v1+hcout16+idxscore16-tall-v1", "tall score tag");
     require(resolve_prefill_options(tall, false, score) == 1U && resolve_prefill_options(tall, true) == 0U,
         "tall score restores incumbent with individual and master OFF");
+    // C-chained scores (=3 panel, =4 tall): own identities, OFF precedence; the mixed threshold band (=2).
+    const auto value_of = [](const char* name, const char* value) {
+        return [name, value](const char* key) -> const char* { return std::string_view(key) == name ? value : nullptr; };
+    };
+    const auto chain_mask = 1U | score | kPrefillIndexScoreChain;
+    require(resolve_prefill_options(value_of("STRIX_PREFILL_INDEX_SCORE_WMMA", "3")) == chain_mask, "chained score variant");
+    require(prefill_identity_name(chain_mask, 0U, 0U) == "fp16-v1+hcout16+idxscore16c-v1", "chained score tag");
+    require(resolve_prefill_options(value_of("STRIX_PREFILL_INDEX_SCORE_WMMA", "4")) == (chain_mask | kPrefillIndexScoreTall),
+        "chained tall score variant");
+    require(prefill_identity_name(chain_mask | kPrefillIndexScoreTall, 0U, 0U) == "fp16-v1+hcout16+idxscore16c-tall-v1",
+        "chained tall score tag");
+    require(resolve_prefill_options(value_of("STRIX_PREFILL_INDEX_SCORE_WMMA", "3"), false, score) == 1U &&
+        resolve_prefill_options(value_of("STRIX_PREFILL_INDEX_SCORE_WMMA", "4"), true) == 0U,
+        "chained score restores incumbent with individual and master OFF");
+    require(normalize_prefill_options(1U | kPrefillIndexScoreChain) == 1U, "chain bit never outlives its option");
+    const auto threshold = prefill_option_bit(PrefillOption::qsa_threshold);
+    const auto mixed_env = [](const char* key) -> const char* {
+        const std::string_view k(key);
+        return k == "STRIX_PREFILL_INDEX_SCORE_WMMA" ? "1" : k == "STRIX_PREFILL_QSA_THRESHOLD" ? "2" : nullptr;
+    };
+    const auto mixed_mask = 1U | score | threshold | kPrefillQsaThresholdMixed;
+    require(resolve_prefill_options(mixed_env) == mixed_mask, "mixed threshold variant");
+    require(prefill_identity_name(mixed_mask, 0U, 0U) == "fp16-v1+hcout16+idxscore16+qsa-threshold-mixed-v1", "mixed tag");
+    require(resolve_prefill_options(mixed_env, false, threshold) == (1U | score) &&
+        resolve_prefill_options(mixed_env, false, score) == 1U && resolve_prefill_options(mixed_env, true) == 0U,
+        "mixed threshold restores incumbent with individual and master OFF");
+    require(normalize_prefill_options(1U | score | kPrefillQsaThresholdMixed) == (1U | score),
+        "mixed bit never outlives its option");
+    require(prefill_identity_name(1U | score | threshold, 0U, 0U) == "fp16-v1+hcout16+idxscore16+qsa-threshold-v1",
+        "v1 threshold tag unchanged");
     using Tile = QsaTallScoreTile;
     for (unsigned count : {1U, 4U, 5U, 8U, 9U}) {
         const auto tiles = Tile::group_tiles(count);
@@ -213,6 +291,9 @@ int main() try {
     require(m.rows == 2U && m.changed == 1U && m.maximum == 2U && m.mean() == 1.0, "selection statistic");
     band_cut_matches_exact_topk();
     threshold_matches_exact_topk();
+    mixed_band_admission();
+    score_forms();
+    std::cout << "QSA_INDEX_FORMS_HOST PASS chained/mixed identities, OFF precedence, paired geometry, mixed slice admission\n";
     std::cout << "QSA_THRESHOLD_HOST PASS exact selection, ties, rejected shortcuts, causal tails and tile coverage\n";
     std::cout << "PASS host controls/default identity, headwise ReLU, FP32/panel oracle, 1536 budget/ties/selection metrics, band cut\n";
     return 0;

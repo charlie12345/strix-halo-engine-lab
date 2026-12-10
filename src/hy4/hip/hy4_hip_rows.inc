@@ -51,6 +51,10 @@ struct VerifyRows {
           *acc = nullptr, *routed = nullptr, *shared = nullptr, *logits = nullptr;
     std::uint32_t *ids = nullptr, *dpos = nullptr;
     std::uint32_t *ilists = nullptr, *list_ns = nullptr;  // [max] selection list / count of the selecting rows (one launch)
+    // the selecting rows' indexer scratch (select_vrows): query [max][heads][dim], head weights [max][heads], score keys
+    // [max][group_cap], top-byte histograms [max][256]
+    float *iq = nullptr, *hwraw = nullptr;
+    std::uint32_t *skeys = nullptr, *hist0 = nullptr;
     // routed experts of the window in the shared A8 union rows form (strix/moe/expert_union.hpp): per-row A8 scratch + plan
     std::uint8_t *ucodes = nullptr, *udeltas = nullptr, *usums = nullptr, *upout = nullptr, *udcodes = nullptr,
                  *uddeltas = nullptr, *udsums = nullptr, *uplan = nullptr;
@@ -101,6 +105,8 @@ void allocate_verify() {
     vr.ckv = alloc<float>(R * row); vr.qfull = alloc<float>(R * 64U * row); vr.qt = alloc<std::uint16_t>(R * 64U * row);
     vr.olat = alloc<float>(R * 64U * c.kv_lora); vr.o = alloc<float>(R * hmax);
     vr.ilists = alloc<std::uint32_t>(R * kIndexListStride); vr.list_ns = alloc<std::uint32_t>(R);
+    vr.iq = alloc<float>(R * kIdxHeads * kIdxDim); vr.hwraw = alloc<float>(R * kIdxHeads);
+    vr.skeys = alloc<std::uint32_t>(R * std::max<std::size_t>(group_cap, 1U)); vr.hist0 = alloc<std::uint32_t>(R * 256U);
     const std::size_t ff = std::max(c.dense_ff, c.shared_ff);
     vr.g = alloc<float>(R * ff); vr.up = alloc<float>(R * ff); vr.act = alloc<float>(R * ff);
     vr.rlog = alloc<float>(R * c.experts); vr.rw = alloc<float>(R * K); vr.ids = alloc<std::uint32_t>(R * K);
@@ -282,6 +288,51 @@ void for_groups(std::uint32_t R, F&& fn) {
 }
 // Row positions of the pass on the device: the iota table for one group, the uploaded rows for several.
 const std::uint32_t* vrows_positions() const { return vr.ng > 1U ? vr.rpos_dev : iota + vr.p0; }
+// Host position of verify row i (RowBind's rule).
+std::uint32_t vrow_position(std::uint32_t i) const { return vr.ng > 1U ? vr.rpos[i] : vr.p0 + i; }
+
+using VrowsSelection = std::array<std::pair<std::uint32_t*, std::uint32_t*>, rows::kMaxVerifyRows>;
+// index_select(l, true, row slot) of the selecting verify rows [row0 + a, row0 + n) of one slot group, each stage one launch
+// over the rows (the prompt window's index_select_rows form): rows Linear q_b, rope, rows Linear head weights, histogram
+// clear, score scan over (tiles, rows), then one G6 select per run of output slots at the list stride (list_run_end).
+// Row r's output slot is the one index_select picks, taken in row order: its DFly2 capture slot, else the window's row
+// slot. A row's bits do not depend on the row count: the q8 rows Linear keeps the step's bits per row (linear_vrows), the
+// score CTA (tile, row) and the select block of a row read only that row's query, weights, keys, histogram and tpos[r].
+// sel[r] (r in [a, n)) receives the row's list / count. 6 launches per selecting row -> 5 + runs per group.
+void select_vrows(std::uint32_t l, std::uint32_t row0, std::uint32_t a, std::uint32_t n, VrowsSelection& sel) {
+    if (a >= n) return;
+    namespace rp = strix::ops::rope;
+    namespace gs = strix::attn_core::group_scan;
+    const std::uint32_t i0 = row0 + a, m = n - a;
+    std::array<gi::ListSlot, rows::kMaxVerifyRows> slots{};
+    for (std::uint32_t r = a; r < n; ++r) {
+        const std::uint32_t i = row0 + r, p = vrow_position(i);
+        if (r > a && p != vrow_position(i - 1U) + 1U)
+            throw std::logic_error("hy4 hip forward: verify rows of one group at non-consecutive positions");
+        auto out = dfly_capture_output(l, p);
+        if (out.first == ilist) out = {vr.ilists + std::size_t{i} * kIndexListStride, vr.list_ns + i};
+        sel[r] = out;
+        slots[r - a] = {reinterpret_cast<std::uintptr_t>(out.first), reinterpret_cast<std::uintptr_t>(out.second)};
+    }
+    const std::uint32_t* const tpos = vrows_positions() + i0;
+    linear_vrows(blk(l, "indexer.attn_q_b.weight"), vr.qa + std::size_t{i0} * c.q_lora, c.q_lora, kIdxHeads * kIdxDim, m, vr.iq);
+    rp::launch<rp::Round::bf16>({vr.iq, m, kIdxHeads, kIdxHeads * kIdxDim, kIdxDim, kIdxDim / 2U, kIdxDim / 4U, cos_idx, sin_idx, tpos, false}, s);
+    linear_vrows(blk(l, "indexer.proj.weight"), vr.xn + std::size_t{i0} * c.hidden, c.hidden, kIdxHeads, m, vr.hwraw, false);
+    check(hipMemsetAsync(vr.hist0, 0, std::size_t{m} * 256U * sizeof(std::uint32_t), s), "score histogram verify rows clear");
+    const unsigned P = vrows_score_groups(vrow_position(i0), m);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gs::score_kernel<ScanView>), dim3((P + gs::kThreads - 1U) / gs::kThreads, m), dim3(gs::kThreads), 0, s,
+                       ScanRows{gkeys[l], tpos}, static_cast<const float*>(vr.iq), static_cast<const float*>(vr.hwraw), vr.skeys, group_cap,
+                       vr.hist0);
+    check(hipGetLastError(), "group score verify rows launch");
+    for (std::uint32_t r = 0; r < m;) {
+        const std::uint32_t run_end = gi::list_run_end(slots.data(), r, m, kIndexListStride);
+        strix::attn_core::group_select::enqueue_select<SelectView>(strix::attn_core::group_select::PositionRows{tpos + r}, run_end - r,
+                                                                  vr.skeys + std::size_t{r} * group_cap, group_cap, vr.hist0 + std::size_t{r} * 256U,
+                                                                  sel[a + r].first, sel[a + r].second, s);
+        check(hipGetLastError(), "group select verify rows launch");
+        r = run_end;
+    }
+}
 
 
 void engram_vrows(std::uint32_t l, std::uint32_t ordinal, std::uint32_t R) {
@@ -488,15 +539,14 @@ void attention_vrows(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f
             }
             check(hipGetLastError(), "flash verify rows launch");
         }
-        // selecting rows: each row's index_select into its own slot (its DFly2 capture slot, else the window's row slot),
-        // then one flash launch per run of slots at one stride (list_run_end; bitwise one launch per row).
-        std::array<std::pair<std::uint32_t*, std::uint32_t*>, rows::kMaxVerifyRows> sel{};
+        // selecting rows: each row's selection into its own slot (its DFly2 capture slot, else the window's row slot) by
+        // one rows launch per stage (select_vrows), then one flash launch per run of slots at one stride (list_run_end;
+        // bitwise one launch per row).
+        VrowsSelection sel{};
         std::array<gi::ListSlot, rows::kMaxVerifyRows> slots{};
-        for (std::uint32_t r = fs.batched; r < n; ++r) {
-            const RowBind bind(*this, row0 + r);
-            sel[r] = index_select(l, true, {vr.ilists + std::size_t{row0 + r} * kIndexListStride, vr.list_ns + row0 + r});
+        select_vrows(l, row0, fs.batched, n, sel);
+        for (std::uint32_t r = fs.batched; r < n; ++r)
             slots[r] = {reinterpret_cast<std::uintptr_t>(sel[r].first), reinterpret_cast<std::uintptr_t>(sel[r].second)};
-        }
         for (std::uint32_t r = fs.batched; r < n;) {
             const std::uint32_t run_end = gi::list_run_end(slots.data(), r, n, kIndexListStride);
             DsaPolicy::Args a{latent[l], sel[r].first, sel[r].second, kIndexListStride, 0U, 0U, 0U, g_qt + r * frow, sinks, g_olat + r * lrow};
@@ -761,13 +811,11 @@ void attention_vrows_tp(std::uint32_t l, std::uint32_t R) {  // vr.xn -> vr.f, t
         check(hipGetLastError(), "flash verify rows launch (tp)");
     }
     // indexed rows that select: own slot per row, then one launch per run of slots (as the one-node rows form)
-    std::array<std::pair<std::uint32_t*, std::uint32_t*>, rows::kMaxVerifyRows> sel{};
+    VrowsSelection sel{};
     std::array<gi::ListSlot, rows::kMaxVerifyRows> slots{};
-    for (std::uint32_t r = split.batched; r < R; ++r) {
-        const RowBind bind(*this, r);
-        sel[r] = index_select(l, true, {vr.ilists + std::size_t{r} * kIndexListStride, vr.list_ns + r});
+    select_vrows(l, 0U, split.batched, R, sel);
+    for (std::uint32_t r = split.batched; r < R; ++r)
         slots[r] = {reinterpret_cast<std::uintptr_t>(sel[r].first), reinterpret_cast<std::uintptr_t>(sel[r].second)};
-    }
     for (std::uint32_t r = split.batched; r < R;) {
         const std::uint32_t run_end = gi::list_run_end(slots.data(), r, R, kIndexListStride);
         DsaHalfPolicy::Args a{latent[l], sel[r].first, sel[r].second, kIndexListStride, 0U, 0U, 0U, vr.qt + r * fs, sinks, vr.olat + r * ls};

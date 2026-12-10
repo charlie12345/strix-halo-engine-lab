@@ -63,6 +63,22 @@ inline constexpr lever::Decl cohort_round_draft_batch_lever{
     return enabled;
 }
 
+// STRIX_MTP_DRAFT_BATCH_WIDE: one multi-session draft batch may hold up to the draft head's batch capacity
+// (HipMtpDraftHead::max_batch) instead of one launch strip. Default OFF: the incumbent schedule (at most one strip per
+// batch, larger rounds split into balanced batches by STRIX_MTP_DRAFT_BATCH_SPLIT) stays until the device identity
+// check of the wide batch is recorded (STRIX_MTP_DRAFT_BATCH_VERIFY over 9..64 members). ON: the draft body runs
+// step k as consecutive strips on the batch stream and the head takes all members in one launch_rows call. Every row
+// keeps its own chain's arithmetic (the batch's row contract), so proposals are unchanged either way.
+[[nodiscard]] inline bool mtp_draft_batch_wide() {
+    static const bool enabled = envcfg::flag("STRIX_MTP_DRAFT_BATCH_WIDE", false);
+    return enabled;
+}
+
+// Members one draft batch admits: one launch strip, or the head's batch capacity when the wide batch is on.
+[[nodiscard]] constexpr unsigned mtp_draft_batch_capacity(bool wide, unsigned strip_rows, unsigned head_rows) noexcept {
+    return wide && head_rows > strip_rows ? head_rows : strip_rows;
+}
+
 // The private batch route's cohort cycles (hip_mtp_greedy_cohort_cycle: the CLI lockstep cohort, and the lockstep and
 // joint cycles of the HTTP private route) draft their sessions through the same multi-session batch under the same
 // lever. They carry no full-round request of their own, so the lever alone decides (two or more sessions).

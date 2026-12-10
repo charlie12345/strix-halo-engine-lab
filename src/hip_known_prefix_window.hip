@@ -1488,7 +1488,8 @@ struct HipKnownPrefixWindow::Impl {
         if(!prefill) {
             qsa_config.committed_pool=resources.qsa_committed_pool;
             const char* pool=::strix::levers::raw("STRIX_QKERN_QSA_PERSISTENT");
-            if(!qsa_config.committed_pool && pool && pool[0]=='1') qsa_config.window_pool=make_hip_qsa_window_pool();
+            if(!qsa_config.committed_pool && pool && pool[0]=='1')
+                qsa_config.window_pool=make_hip_qsa_window_pool(strix::envcfg::flag("STRIX_QSA_WINDOW_POOL_BF16",false));
         }
         if(prefill && prefill->external_qsa_score_bytes) {
             qsa_config.exact_score_owner=make_hip_qsa_exact_score_owner(model.effective_max_positions(),
@@ -1647,9 +1648,11 @@ struct HipKnownPrefixWindow::Impl {
             capability_f16(kFastPrefillCapHc);
         hyper_config.prefill_q8_bf16 = capability_f16(kFastPrefillCapHc) && capability_f16(kFastPrefillCapQ8Bf16);
         hyper_config.prefill_hc_recompute_default = prefill.has_value() && config.prefill_hc_recompute_default;
-        if (capability_f16(kFastPrefillCapHcDownI8) && hyper_config.fast_prefill_wmma) {
+        if (prefill.has_value() && hyper_config.fast_prefill_wmma) {
             HipLaunchScope launch_scope(scope);
-            hyper_config.prefill_down_i8 = prepare_hyper_mix_down_i8(resources, hyper_config, prefill->logical_rows);
+            if (capability_f16(kFastPrefillCapHcDownI8))
+                hyper_config.prefill_down_i8 = prepare_hyper_mix_down_i8(resources, hyper_config, prefill->logical_rows);
+            hyper_config.prefill_weight_bank = prepare_hyper_mix_prefill_weights(resources, hyper_config, prefill->logical_rows);
         }
         hyper_fallback=hyper_config; hyper_fallback.lane_chain_output=false;
         rows_entries.push_back({window.logical_rows==2U?KnownWindowR2Variant::hyper_mix_rows2_v1:
@@ -1742,7 +1745,8 @@ struct HipKnownPrefixWindow::Impl {
             throw std::logic_error("deferred GDN flush has not observed every GDN layer");
         {
             const HipLaunchScope active(scope);
-            for(const auto& row:gdn_commit_rows) gdn_row_span_commit_launch(row,gdn_row_span_config);
+            // One launch per layer, or the multi-layer persistent commit (STRIX_GDN_COMMIT_SPANS=1), same state bytes.
+            gdn_row_span_commit_layers_launch({gdn_commit_rows.data(),gdn_commit_rows.size()},gdn_row_span_config);
         }
         hip_check(hipStreamSynchronize(scope.stream),"complete deferred GDN commit");
         gdn_control()->pending_rows=0; gdn_deferred->pending=false;
@@ -2156,6 +2160,8 @@ struct HipKnownPrefixWindow::Impl {
         KnownWindowExecutionHooks hooks;
         std::unique_ptr<KnownWindowRun> run;
         bool begun = false, launched = false;
+        // Round plan of the GDN accepted-prefix control (STRIX_COHORT_GDN_REPLAY_PLAN): one host snapshot per round.
+        std::optional<GdnRowSpanControl> gdn_replay{};
     };
     static bool cohort_shared_mode(KnownWindowStepMode mode) noexcept {
         return mode == KnownWindowStepMode::routed_expert_union || mode == KnownWindowStepMode::hyper_mix_rows ||
@@ -2407,7 +2413,7 @@ struct HipKnownPrefixWindow::Impl {
         if (!moe_core::decode_cohort_union_rows(total, row_limit) ||
             (!exact && total <= 8U && chunks <= 1U)) return {};
         if (!exact && !lead.a8_down_q51 && !lead.a8_down_q80 &&
-            !moe_experts_known_window_wmma_q51_cohort(lead, total)) return {};
+            !moe_experts_known_window_q51_cohort(lead, total)) return {};
         return serve::plan_cohort_row_order(std::span(windows).first(members.size()));
     }
     // Only these segment launches are identical for wide and shared cohorts. The
@@ -2417,7 +2423,9 @@ struct HipKnownPrefixWindow::Impl {
         switch (window.mode[i]) {
         case KnownWindowStepMode::gdn_deferred_rows: {
             std::vector<HipGdnRowSpanCohortSegment> segments;
-            for (const auto& m : members) segments.push_back({m.run->step_rows(i), &m.impl->gdn_row_span_config});
+            segments.reserve(members.size());
+            for (const auto& m : members)
+                segments.push_back({m.run->step_rows(i), &m.impl->gdn_row_span_config, m.gdn_replay ? &*m.gdn_replay : nullptr});
             gdn_row_span_cohort_rows_launch(segments);
             for (const auto& m : members) m.impl->remember_gdn_layer(m.run->step_rows(i)[0]);
             break;
@@ -2692,8 +2700,14 @@ struct HipKnownPrefixWindow::Impl {
                 const auto row_limit = tiled_wide ? kCohortOperatorMaxRows : cohort_width_limits(tile.members.size()).joint_rows;
                 tile.union_order = cohort_round_union(tile.members, tile.end_chunk - tile.first_chunk, row_limit);
             }
+            // The previous keep decision is final here: every GDN layer of the round reads the same slot and prefix length,
+            // so plan it once per round (host snapshot passed by value) instead of once per layer on the device.
+            static const bool replay_plan_enabled = strix::envcfg::flag("STRIX_COHORT_GDN_REPLAY_PLAN", false);
+            const bool replay_plan = replay_plan_enabled && !known_window_cohort_feature_off("gdnreplay");
             for (auto& chunk : chunks) for (auto& m : chunk.members) {
                 auto& self = *m.impl;
+                m.gdn_replay.reset();
+                if (self.gdn_deferred) m.gdn_replay = recur::plan_gdn_round_control(replay_plan, *self.gdn_control());
                 self.validate_metadata();
                 m.observed = &self.prepared_capture(m.capture);
                 m.capture->begin(&self, *m.session, m.tokens);

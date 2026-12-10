@@ -69,6 +69,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_BATCH_PACKED", PrefillLeverClass::reload},
     {"STRIX_DS41_BATCH_PREFETCH", PrefillLeverClass::reload},
     {"STRIX_DS41_BATCH_QA_KV", PrefillLeverClass::reload},
+    {"STRIX_DS41_BATCH_ROWS", PrefillLeverClass::reload},  // physical step rows: sizes the batch buffers and the admission at load
     {"STRIX_DS41_BATCH_ROWS16", PrefillLeverClass::reload},
     {"STRIX_DS41_BATCH_SEGMENTS", PrefillLeverClass::reload},
     {"STRIX_DS41_BATCH_SHARED", PrefillLeverClass::reload},
@@ -187,6 +188,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_PREFILL_JOINT_LAYER_ROWS", PrefillLeverClass::reload},  // construction or capacity policy requires a fresh resident object
     {"STRIX_DS41_PREFILL_JOINT_MAX_ROWS", PrefillLeverClass::construct},
     {"STRIX_DS41_PREFILL_LEASE", PrefillLeverClass::runtime},
+    {"STRIX_DS41_PREFILL_LEASE_PERSIST", PrefillLeverClass::reload},  // the Channel kept between runs outlives an arm
     {"STRIX_DS41_PREFILL_MEM_GUARD_GIB", PrefillLeverClass::reload},  // checked once before loading
     {"STRIX_DS41_PREFILL_MOE_BAND", PrefillLeverClass::reload},
     {"STRIX_DS41_PREFILL_MOE_PASS_WINDOW", PrefillLeverClass::reload},  // startup resolver applies this policy before resident arms
@@ -223,6 +225,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_QA_KV", PrefillLeverClass::reload},
     {"STRIX_DS41_R1FUSE_QNORM_A8", PrefillLeverClass::reload},
     {"STRIX_DS41_R1FUSE_ROUTES", PrefillLeverClass::cached},
+    {"STRIX_DS41_RANK_BUDGET_MIB", PrefillLeverClass::reload},  // rank residency budget of the load-time admission
     {"STRIX_DS41_RN_SHAPE", PrefillLeverClass::cached},
     {"STRIX_DS41_RN_WIDE", PrefillLeverClass::cached},
     {"STRIX_DS41_ROUTER_BF16", PrefillLeverClass::reload},

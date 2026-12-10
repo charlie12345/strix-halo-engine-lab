@@ -63,7 +63,13 @@ inline HttpServingMemory http_mtp_memory(const Options& o, const ModelContract& 
         http_mtp_prompt_tap_double(qpf2k::has_gsq_gate(manifest))));
     const bool subset=!o.mtp.draft_vocab.empty() || o.mtp.draft_context_vocab;
     const auto subset_row=subset ? mul(model.hidden_size/32U,o.mtp.draft_q4?18U:34U) : 0U;
-    charge("draft_vocab_rows",mul(model.vocab_size,add(subset_row,77U)));
+    // Default: the full-vocabulary bound, raised to the real head when a greedy proposal head exceeds it (no configured
+    // subset). STRIX_SERVE_SLOT_EXACT=1: the largest head a request can build (draft vocabulary files + context rows).
+    const char* top2=::strix::levers::raw("STRIX_MTP_DRAFT_TOP2");
+    const auto draft_head=mtp_request_draft_head_bytes(o.mtp,static_cast<std::uint32_t>(model.vocab_size),
+        static_cast<std::uint32_t>(model.hidden_size),top2 && top2[0]!='0');
+    const auto draft_bound=mul(model.vocab_size,add(subset_row,77U));
+    charge("draft_vocab_rows",strix::serve::slot_exact() ? draft_head : std::max(draft_bound,draft_head));
     charge("selector_fixed",add(selector,4U*(11U*640U+1U)+2U*4U*10240U*4U));
     if (o.mtp.window_rows) {
         const auto sizes=o.mtp.window_rows_set.empty()?std::vector<std::uint32_t>{o.mtp.window_rows}:o.mtp.window_rows_set;

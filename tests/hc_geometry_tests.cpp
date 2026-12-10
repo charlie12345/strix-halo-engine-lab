@@ -6,6 +6,7 @@
 #include "core/hc_geometry.hpp"
 #include "core/hc_lane_chain.hpp"
 #include "core/hc_recompute.hpp"
+#include "core/hc_weight_cache.hpp"
 #include "glm/common/glm_math.hpp"
 #include "hip_hc_geometries.hpp"
 #include "strix/hc_split_geometry.hpp"
@@ -65,10 +66,42 @@ constexpr bool recompute_pack_matches() {
 
 using Prompt = strix::hc_geometries::Qwen4;
 static_assert(hc::recompute_page_pitch(Prompt::width * 2U));
+static_assert(hc::recompute_non_page_pitch(Prompt::width * 2U, 128U) == 16512U);
+static_assert(!hc::recompute_page_pitch(hc::recompute_non_page_pitch(Prompt::width * 2U, 128U)));
+static_assert(hc::recompute_non_page_pitch(Prompt::width * 2U, 256U) == 16640U &&
+              !hc::recompute_page_pitch(hc::recompute_non_page_pitch(Prompt::width * 2U, 256U)));
+static_assert(hc::recompute_non_page_pitch(Geometry::width * 2U, 128U) == 20608U &&
+              !hc::recompute_page_pitch(20608U));
+static_assert(hc::recompute_non_page_pitch(16512U, 128U) == 16512U);
+// The result is a multiple of the requested alignment whatever it is; an alignment that is
+// itself a page multiple has no non-page pitch.
+static_assert(hc::recompute_non_page_pitch(16384U, 4096U) == 0U && hc::recompute_non_page_pitch(16384U, 8192U) == 0U);
+static_assert(hc::recompute_non_page_pitch(16384U, 2048U) == 18432U && 18432U % 2048U == 0U &&
+              !hc::recompute_page_pitch(18432U));
+static_assert(hc::recompute_non_page_pitch(16384U, 0U) == 16385U && hc::recompute_non_page_pitch(16385U, 0U) == 16385U);
+static_assert(hc::recompute_non_page_pitch(16384U, 192U) % 192U == 0U &&
+              !hc::recompute_page_pitch(hc::recompute_non_page_pitch(16384U, 192U)));
 static_assert(hc::recompute_mirror_pitch((Prompt::width + Prompt::rank) * 4U, Prompt::width * 2U));
 static_assert(!hc::recompute_mirror_pitch(32768U, Prompt::width * 2U) &&
               !hc::recompute_mirror_pitch(16392U, Prompt::width * 2U) &&
               !hc::recompute_mirror_pitch(16368U, Prompt::width * 2U));
+static_assert(hc::PrefillWeightPackLayout<Prompt>::down_raw_bytes == 256ULL * 256ULL * 34ULL &&
+              hc::PrefillWeightPackLayout<Prompt>::down_pack_bytes == 256ULL * 8192ULL * 2ULL &&
+              hc::PrefillWeightPackLayout<Prompt>::up_raw_bytes == 4ULL * 2048ULL * 8ULL * 34ULL &&
+              hc::PrefillWeightPackLayout<Prompt>::slab_bytes(81U, 80U) ==
+                  81U * hc::PrefillWeightPackLayout<Prompt>::down_slot_bytes +
+                  80U * hc::PrefillWeightPackLayout<Prompt>::up_slot_bytes);
+// Weight cache admission: the budget and the free figure are both runtime inputs.
+static_assert(hc::weight_cache_admission(0U, 1U, 1U) == hc::WeightCacheAdmission::empty &&
+              hc::weight_cache_admission(4096U, 0U, ~0ULL) == hc::WeightCacheAdmission::no_budget &&
+              hc::weight_cache_admission(4097U, 4096U, ~0ULL) == hc::WeightCacheAdmission::over_budget &&
+              hc::weight_cache_admission(4096U, 4096U, 4095U) == hc::WeightCacheAdmission::over_free &&
+              hc::weight_cache_admission(4096U, 4096U, 4096U) == hc::WeightCacheAdmission::admitted);
+static_assert(hc::Out16Vec8Stage::bytes == 9216U && hc::Out16Vec8Stage::bytes <= 128U * Prompt::stage_pitch * 2U &&
+              hc::Out16Vec8Stage::aligned_for_vec8(0x1000U, 16512U, Prompt::hidden) &&
+              hc::Out16Vec8Stage::aligned_for_vec8(0x1000U, 16640U, Prompt::hidden) &&
+              !hc::Out16Vec8Stage::aligned_for_vec8(0x1008U, 16512U, Prompt::hidden) &&
+              !hc::Out16Vec8Stage::aligned_for_vec8(0x1000U, 16392U, Prompt::hidden));
 static_assert(hc::prompt_recompute_enabled(1U, true, true, false) &&
               hc::prompt_recompute_enabled(2U, true, true, true) &&
               !hc::prompt_recompute_enabled(0U, true, true, true) &&
@@ -249,6 +282,70 @@ int main() {
             expect(q4_down_admits_rows(n, 32U) && !q4_down_admits_rows(n, 32U, false) && !q4_down_admits_rows(n, 8U),
                    "Q4 HC down: cohort tile rows 9..32 take it only with the wide switch");
         expect(!q4_down_admits_rows(0U, 32U) && !q4_down_admits_rows(33U, 32U), "Q4 HC down: bounded by the row capacity");
+    }
+    // Residency-keyed HC weight cache lookup contract (src/core/hc_weight_cache.hpp).
+    {
+        int sentinel_a = 1, sentinel_b = 2;
+        const std::vector<hc::WeightBankEntry> entries{
+            {0x10000U, 7U, &sentinel_a},
+            {0x20000U, 9U, &sentinel_b},
+        };
+        expect(hc::find_weight_entry(entries, 0x10000U, 7U) == &sentinel_a, "weight cache hits matching address and generation");
+        expect(hc::find_weight_entry(entries, 0x20000U, 9U) == &sentinel_b, "weight cache hits second entry");
+        expect(hc::find_weight_entry(entries, 0x10000U, 8U) == nullptr, "weight cache rejects stale generation on reused address");
+        expect(hc::find_weight_entry(entries, 0x10000U, 0U) == nullptr, "weight cache rejects generation 0 (synthetic test seam)");
+        expect(hc::find_weight_entry(entries, 0x30000U, 7U) == nullptr, "weight cache misses unknown address");
+        const auto slab = hc::PrefillWeightPackLayout<Prompt>::slab_bytes(81U, 80U);
+        expect(hc::weight_cache_admission(slab, 0U, ~0ULL) == hc::WeightCacheAdmission::no_budget,
+               "weight cache is not built without a declared byte budget");
+        expect(hc::weight_cache_admission(slab, slab - 1U, ~0ULL) == hc::WeightCacheAdmission::over_budget &&
+                   hc::weight_cache_admission(slab, slab, slab - 1U) == hc::WeightCacheAdmission::over_free &&
+                   hc::weight_cache_admission(slab, slab, slab) == hc::WeightCacheAdmission::admitted,
+               "weight cache admits only within the declared budget and the device's free memory");
+        for (const auto a : {hc::WeightCacheAdmission::admitted, hc::WeightCacheAdmission::empty,
+                 hc::WeightCacheAdmission::no_budget, hc::WeightCacheAdmission::over_budget,
+                 hc::WeightCacheAdmission::over_free})
+            expect(hc::weight_cache_admission_reason(a)[0] != '\0', "every weight cache admission has a reason");
+    }
+    // Coalesced vec8 LDS staging equivalence for qpf2k_hc_out16_kernel (src/core/hc_recompute.hpp).
+    {
+        using Stage = hc::Out16Vec8Stage;
+        for (const unsigned rows_count : {1U, 17U, 31U, 32U, 33U}) {
+            const unsigned row0 = rows_count > 32U ? 32U : 0U;
+            std::vector<std::uint16_t> global_tile(rows_count * Stage::features);
+            for (unsigned r = 0; r < rows_count; ++r)
+                for (unsigned f = 0; f < Stage::features; ++f)
+                    global_tile[r * Stage::features + f] = static_cast<std::uint16_t>((r * 257U + f * 13U + 7U) & 0xffffU);
+            std::vector<std::uint16_t> lds(Stage::rows * Stage::pitch, 0xa5a5U);
+            // Simulate 128 threads issuing 4 coalesced vec8 (8 x u16) loads each into bs[0] LDS.
+            for (unsigned tid = 0; tid < Stage::threads; ++tid) {
+                const unsigned feat0 = Stage::load_feature0(tid);
+                for (unsigned q = 0; q < Stage::iters; ++q) {
+                    const unsigned r_local = Stage::load_row(tid, q);
+                    const unsigned r_clamped = (row0 + r_local) < rows_count ? (row0 + r_local) : (rows_count - 1U);
+                    for (unsigned k = 0; k < Stage::vec_elems; ++k)
+                        lds[r_local * Stage::pitch + feat0 + k] = global_tile[r_clamped * Stage::features + feat0 + k];
+                }
+            }
+            // Verify every thread's (t, c, e) read matches the scalar load bit-for-bit.
+            bool exact = true;
+            for (unsigned tid = 0; tid < Stage::threads && exact; ++tid) {
+                const unsigned wave = tid / 32U, lane = tid % 32U;
+                for (unsigned t = 0; t < 2U && exact; ++t)
+                    for (unsigned e = 0; e < 8U && exact; ++e) {
+                        const unsigned at = Stage::read_row(t, e, lane);
+                        const unsigned r_clamped = (row0 + at) < rows_count ? (row0 + at) : (rows_count - 1U);
+                        for (unsigned c = 0; c < 2U; ++c) {
+                            const unsigned feat = Stage::read_feature(wave, c, lane);
+                            if (lds[at * Stage::pitch + feat] != global_tile[r_clamped * Stage::features + feat]) {
+                                exact = false;
+                                break;
+                            }
+                        }
+                    }
+            }
+            expect(exact, "out16 vec8 LDS staging matches scalar recompute loads bit-for-bit including tail clamping");
+        }
     }
     if (failures != 0) return 1;
     std::puts("hc geometry tests PASS");

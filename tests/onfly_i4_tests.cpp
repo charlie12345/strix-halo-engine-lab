@@ -872,6 +872,46 @@ int main() {
         expect(q6p::iu4::tap_site_ids(site + 2, q8_types, 2U, ids) == 0U, "a site without a copy records nothing");
     }
 
+#if defined(__linux__)
+    {  // head_q4 codes the Q8_0 bytes of the model FILE at the tensor's offset (not a runtime binding address)
+        constexpr std::uint64_t rows = 3, width = 128, offset = 100, row_q8 = width / 32U * 34U;
+        std::vector<std::uint8_t> file_q8(rows * row_q8);
+        for (std::size_t b = 0; b < file_q8.size() / 34U; ++b) {
+            file_q8[b * 34U] = 0x00; file_q8[b * 34U + 1U] = static_cast<std::uint8_t>(b % 2U ? 0x3c : 0x38);  // fp16 1.0 / 0.5
+            for (std::size_t j = 0; j < 32U; ++j)
+                file_q8[b * 34U + 2U + j] = static_cast<std::uint8_t>(static_cast<std::int8_t>(((b * 37U + j * 11U) % 255U) - 127U));
+        }
+        const auto path = std::filesystem::temp_directory_path() / "strix-head-q4-from-file.bin";
+        {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            const std::vector<char> pad(offset, '\x5a'), tail(64, '\x33');
+            out.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+            out.write(reinterpret_cast<const char*>(file_q8.data()), static_cast<std::streamsize>(file_q8.size()));
+            out.write(tail.data(), static_cast<std::streamsize>(tail.size()));
+        }
+        AllocationGenerationSource generations;
+        {
+            const auto mapped = MappedModelFile::open_read_only(path, "head.bin", generations);
+            ManifestTensor head;
+            head.name = "output.weight";
+            head.dimensions = {width, rows};
+            head.ggml_type = 8U;
+            head.byte_size = file_q8.size();
+            head.absolute_offset = offset;
+            const auto coded = qwen_head_q4_from_file(mapped, head);
+            std::vector<std::uint8_t> want(weight::Q4G64Storage::row_bytes(width) * rows);
+            const auto status = weight::transcode_q8_0_lowbit(std::as_bytes(std::span(file_q8)), rows, width,
+                weight::kQ4G64WeightStorage, std::as_writable_bytes(std::span(want)));
+            expect(static_cast<bool>(status) && coded == want, "head_q4 codes the file bytes at the tensor offset");
+            head.absolute_offset = mapped.bytes() - 8U;
+            bool refused = false;
+            try { static_cast<void>(qwen_head_q4_from_file(mapped, head)); } catch (const std::out_of_range&) { refused = true; }
+            expect(refused, "a head range beyond the file is refused before any code is produced");
+        }
+        std::filesystem::remove(path);
+    }
+#endif
+
     if (failures) { std::cerr << failures << " failure(s)\n"; return 1; }
     std::cout << "onfly i4 host tests passed\n";
     return 0;

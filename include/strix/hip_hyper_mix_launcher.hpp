@@ -45,6 +45,7 @@ struct HipHyperMixArithmeticStats {
 };
 
 class HipHcDownBank;
+class HipHcPrefillWeightBank;
 
 struct HipHyperMixLauncherConfig {
     std::uint32_t hidden_size = 0;
@@ -73,6 +74,7 @@ struct HipHyperMixLauncherConfig {
     bool fast_prefill_wmma = false;
     bool prefill_q8_bf16 = false;
     std::shared_ptr<const HipHcDownBank> prefill_down_i8;
+    std::shared_ptr<const HipHcPrefillWeightBank> prefill_weight_bank;
     HipActivationStorage activation =
         HipActivationStorage::bf16;
     // Storage of the HC streams read by this mixer when it differs from `activation` (the stored output row):
@@ -87,6 +89,14 @@ struct HipHyperMixLauncherConfig {
 
 // Called on the eager prefill owner's setup stream. Tail owners share the model's bank.
 std::shared_ptr<const HipHcDownBank> prepare_hyper_mix_down_i8(const ExecutionRuntimeResources& resources,
+    const HipHyperMixLauncherConfig& config, std::uint32_t rows);
+
+// Packs HC down weights and caches HC up weights once per model residency on the eager
+// prefill setup stream, within the byte budget STRIX_QPF2K_HC_WEIGHT_CACHE_BYTES declares (unset
+// or 0: no cache, the per-call pack/copy runs). STRIX_QPF2K_HC_WEIGHT_CACHE=0, the baseline and
+// STRIX_QPF2K_DEFAULTS=0 also restore the per-call pack/copy.
+std::shared_ptr<const HipHcPrefillWeightBank> prepare_hyper_mix_prefill_weights(
+    const ExecutionRuntimeResources& resources,
     const HipHyperMixLauncherConfig& config, std::uint32_t rows);
 
 void register_hip_hyper_mix_kernel_variant(
@@ -138,6 +148,8 @@ bool hyper_mix_known_window_rows_launch_folded(const ElementwiseRowsViews* combi
     const HipElementwiseLauncherConfig& elementwise);
 // Number of folded window HC launches so far, for fixtures.
 std::uint64_t hip_hyper_mix_testing_folded_launches();
+// One-row inject + HC mix pairs taken (STRIX_HC_C1_INJECT_NORM, strix/step_fold.hpp).
+std::uint64_t hip_hyper_mix_testing_c1_pair_launches();
 // The owner-held HC workspace of the last folded launch ([8 rows][normalised row, low values] FP32), or null when it
 // worked in the arena's own workspace, for fixtures.
 const float* hip_hyper_mix_testing_folded_workspace();

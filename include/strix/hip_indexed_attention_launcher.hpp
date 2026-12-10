@@ -69,6 +69,8 @@ public:
         std::uint64_t first,std::uint32_t rows,void* stream,bool certified_prefix);
     // scratch lease serializes K1 only, not unrelated key entries; no K1 dispatch here.
     [[nodiscard]] std::unique_ptr<HipQsaCommittedAccess> selector_lease(void* stream);
+    // Floats per row of the selector lease's scratch (8 rows): the 4-block group maxima of any row the pool can score.
+    [[nodiscard]] std::uint32_t maxima_stride() const noexcept;
     void bind_domain(bool predictor,const ModelContentIdentity& content,std::uint64_t profile);
     void commit(bool predictor,std::uint64_t end);
     void invalidate(bool predictor,std::uint64_t first);
@@ -84,7 +86,8 @@ private:
 // One eager window owner's cache. The owner must invalidate it before replacing
 // its session's committed prefix (discard_deferred does this), and retain it
 // through stream drain. Rejected/window rows are invalidated from the next frontier.
-[[nodiscard]] std::shared_ptr<HipQsaWindowPool> make_hip_qsa_window_pool();
+// bf16_keys (STRIX_QSA_WINDOW_POOL_BF16=1): packed BF16 pooled keys, half the FP32 pool's bytes, same scores.
+[[nodiscard]] std::shared_ptr<HipQsaWindowPool> make_hip_qsa_window_pool(bool bf16_keys = false);
 // Serial decode pool (STRIX_QSA_DECODE_POOL): one entry per QSA layer, allocated per entry; a failed allocation leaves
 // that layer on block_score_kernel. bf16_keys selects packed-only upper halves; the CLI supplies the admitted policy.
 [[nodiscard]] std::shared_ptr<HipQsaWindowPool> make_hip_qsa_decode_pool(bool bf16_keys = false);

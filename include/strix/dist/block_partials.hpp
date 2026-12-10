@@ -13,6 +13,24 @@
 #define STRIX_BLOCK_PARTIAL_HD
 #endif
 
+// The rounding and the codec below are written as separate binary32 operations: a multiply, then a subtract or a
+// compare. A contracted multiply-subtract rounds once instead of twice and decodes a subnormal-scale group to a
+// different word (for example code 124 of i8b64 at scale word 0x000108d5: 0x00010294 plain, 0x00010293 fused), so
+// the device join, the host reference and the CPU row fold would disagree. Contraction is therefore off in these
+// bodies for every setting that honours source pragmas (-ffp-contract=off / on / fast-honor-pragmas, the HIP
+// default). Clang (device and host): a scoped pragma, the same instructions as a contraction-off translation unit.
+// GCC takes the option per function, so the attribute sits on each function.
+#if defined(__clang__)
+#define STRIX_BLOCK_PARTIAL_NO_CONTRACT
+#define STRIX_BLOCK_PARTIAL_NO_CONTRACT_SCOPE _Pragma("clang fp contract(off)")
+#elif defined(__GNUC__)
+#define STRIX_BLOCK_PARTIAL_NO_CONTRACT __attribute__((optimize("fp-contract=off")))
+#define STRIX_BLOCK_PARTIAL_NO_CONTRACT_SCOPE
+#else
+#define STRIX_BLOCK_PARTIAL_NO_CONTRACT
+#define STRIX_BLOCK_PARTIAL_NO_CONTRACT_SCOPE
+#endif
+
 namespace strix::dist::block_partials {
 
 inline constexpr unsigned kValues = 64;
@@ -55,7 +73,8 @@ STRIX_BLOCK_PARTIAL_HD inline float word_float(std::uint32_t word) {
 
 STRIX_BLOCK_PARTIAL_HD constexpr std::uint32_t magnitude(std::uint32_t word) { return word & 0x7fffffffU; }
 
-STRIX_BLOCK_PARTIAL_HD inline std::uint32_t round_positive(float value) {
+STRIX_BLOCK_PARTIAL_HD STRIX_BLOCK_PARTIAL_NO_CONTRACT inline std::uint32_t round_positive(float value) {
+    STRIX_BLOCK_PARTIAL_NO_CONTRACT_SCOPE
     const auto whole = static_cast<std::uint32_t>(value);
     return whole + (value - static_cast<float>(whole) >= 0.5F);
 }
@@ -75,7 +94,9 @@ STRIX_BLOCK_PARTIAL_HD inline std::uint32_t read_word(const std::byte* ptr) {
 // The scale word is the block maximum a, with effective step a / Q.
 // The subnormal scale case uses units of 2^-149 without FP32 denormal arithmetic.
 template<unsigned Bits>
-STRIX_BLOCK_PARTIAL_HD inline std::uint32_t encode(std::uint32_t word, std::uint32_t scale, float multiplier) {
+STRIX_BLOCK_PARTIAL_HD STRIX_BLOCK_PARTIAL_NO_CONTRACT inline std::uint32_t encode(std::uint32_t word, std::uint32_t scale,
+                                                                              float multiplier) {
+    STRIX_BLOCK_PARTIAL_NO_CONTRACT_SCOPE
     const auto mag = magnitude(word);
     if (scale == 0 || mag >= kInfinity) return 0;
     constexpr unsigned q = kMaxCode<Bits>;
@@ -88,7 +109,8 @@ STRIX_BLOCK_PARTIAL_HD inline std::uint32_t encode(std::uint32_t word, std::uint
 }
 
 template<unsigned Bits>
-STRIX_BLOCK_PARTIAL_HD inline float decode(std::uint32_t code, std::uint32_t scale) {
+STRIX_BLOCK_PARTIAL_HD STRIX_BLOCK_PARTIAL_NO_CONTRACT inline float decode(std::uint32_t code, std::uint32_t scale) {
+    STRIX_BLOCK_PARTIAL_NO_CONTRACT_SCOPE
     constexpr unsigned sign = 1U << (Bits - 1U);
     const int signed_code = static_cast<int>(code ^ sign) - static_cast<int>(sign);
     const float ratio = static_cast<float>(signed_code) / static_cast<float>(kMaxCode<Bits>);
@@ -164,3 +186,5 @@ inline void unpack(std::span<const std::byte> wire, std::span<float> output) {
 }  // namespace strix::dist::block_partials
 
 #undef STRIX_BLOCK_PARTIAL_HD
+#undef STRIX_BLOCK_PARTIAL_NO_CONTRACT
+#undef STRIX_BLOCK_PARTIAL_NO_CONTRACT_SCOPE

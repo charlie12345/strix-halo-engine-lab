@@ -161,9 +161,10 @@ inline constexpr Lever table[] = {
     {.name = "index_score_wmma", .env = "STRIX_PREFILL_INDEX_SCORE_WMMA", .option = "",
      .value = {"", "", "", "1"}, .builtin = "0",
      .kind = Kind::bit_changing, .ready = {true, false, true, false}, .runnable = {false, true, false, true},
-     .target = "idxscore16 (=1), tall BF16 pooled idxscore16 (=2)", .off = "0",
-     .source = "TURBO incumbent ahead of qualification; tall score is an explicit FAST/TURBO candidate",
-     .provisional = {false, false, false, true}, .identity = {{{"0", "v1"}, {"1", "v1"}, {"2", "idxscore16-tall-v1"}}}},
+     .target = "idxscore16 (=1), tall BF16 pooled idxscore16 (=2), C-chained idxscore16c (=3, tall =4)", .off = "0",
+     .source = "TURBO incumbent ahead of qualification; tall and C-chained scores are explicit FAST/TURBO candidates",
+     .provisional = {false, false, false, true}, .identity = {{{"0", "v1"}, {"1", "v1"}, {"2", "idxscore16-tall-v1"},
+         {"3", "idxscore16c-v1"}, {"4", "idxscore16c-tall-v1"}}}},
     {.name = "qsa_attend_tr8", .env = "STRIX_PREFILL_QSA_ATTEND_TR8", .option = "",
      .value = {}, .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, false},
      .runnable = {false, true, false, true}, .target = "eight-row group-major BF16-KV attend", .off = "0",
@@ -174,7 +175,7 @@ inline constexpr Lever table[] = {
      .value = {}, .builtin = "0", .kind = Kind::bit_changing, .ready = {true, false, true, false},
      .runnable = {false, false, false, true}, .target = "sampled threshold on staged BF16 panel index scoring", .off = "0",
      .source = "explicit TURBO candidate for wide long-context QSA; identity and timing pending",
-     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "qsa-threshold-v1"}}},
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "qsa-threshold-v1"}, {"2", "qsa-threshold-mixed-v1"}}},
      .env_flag_match = EnvFlagMatch::exact, .omit_builtin_ladder = true},
     // Explicit draft outside READY (strix/prefill_identity.hpp qsa_union_cap_active): N > 0 caps the selected union of the
     // FAST QSA prefill route and changes attention; 0 keeps the exact selection. Every N shares one implementation

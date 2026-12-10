@@ -93,6 +93,19 @@ struct ElementwiseRowsViews {
 };
 ElementwiseRowsViews inject_known_window_rows_views(std::span<const ExecutionDispatchContext> rows,
     const HipElementwiseLauncherConfig& config);
+// The buffers of one inject step as its one-step launcher admits them (user_data is that launcher's
+// configuration), for a pair consumer that runs the inject arithmetic inside its own kernel. False (nothing
+// resolved) for distinct residual stream storage.
+struct HipInjectStepView {
+    const HipElementwiseLauncherConfig* config = nullptr;
+    const void* hyper = nullptr;
+    const void* hidden = nullptr;
+    const float* weights = nullptr;
+    const void* output = nullptr;
+};
+bool hip_inject_step_view(const ExecutionDispatchContext& context, void* user_data, HipInjectStepView& view);
+// The one-step inject launcher function, the key of its pair launchers (strix/step_fold.hpp).
+ExecutionLaunchFunction hip_inject_launch_function() noexcept;
 ElementwiseRowsViews moe_combine_known_window_rows_views(std::span<const ExecutionDispatchContext> rows,
     const HipElementwiseLauncherConfig& config);
 // Prefill (STRIX_QPF2K_HC): the views of an admitted full-T inject / MoE-combine rows call (the prefill launch's

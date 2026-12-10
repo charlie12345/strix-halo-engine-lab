@@ -37,9 +37,11 @@ struct Range {
 
 constexpr Range extent(std::uintptr_t base, std::uint32_t rows, std::uint64_t stride, std::uint64_t columns,
     unsigned bytes) noexcept {
-    if (!base || !rows || !columns || stride < columns) return {};
-    const std::uint64_t elements = std::uint64_t{rows - 1U} * stride + columns;
-    if (elements > (std::numeric_limits<std::uintptr_t>::max() - base) / bytes) return {};
+    if (!base || !rows || !columns || !bytes || stride < columns) return {};
+    const auto max_elements = (std::numeric_limits<std::uintptr_t>::max() - base) / bytes;
+    const auto last_row = rows - 1U;
+    if (columns > max_elements || (last_row && stride > (max_elements - columns) / last_row)) return {};
+    const std::uint64_t elements = last_row * stride + columns;
     return {base, base + static_cast<std::uintptr_t>(elements * bytes)};
 }
 constexpr bool disjoint(Range a, Range b) noexcept {
@@ -56,7 +58,7 @@ constexpr Plan plan(std::uint32_t rows, std::uint32_t width, std::uintptr_t inpu
         count > kMaxSegments || (input | (in_stride * 2U)) % kAlignment)
         return p;
     // f16_dense_tall limit (callers check): rows * in * 4 < 2^32.
-    if (std::uint64_t{rows} * width * 4U >= (std::uint64_t{1} << 32U)) return p;
+    if (std::uint64_t{rows} * width >= (std::uint64_t{1} << 30U)) return p;
     const Range in = extent(input, rows, in_stride, width, 2U);
     if (in.last <= in.first) return p;
     std::uint32_t tiles = 0;

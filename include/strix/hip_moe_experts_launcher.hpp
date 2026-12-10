@@ -86,6 +86,9 @@ struct HipMoeExpertsLauncherConfig {
 // A8 gate/up trial with the existing ordered FP32 Q5_1 down. The tier
 // must already have admitted A8 gate/up and the slot-parallel down layout.
 [[nodiscard]] bool moe_experts_known_window_wmma_q51_cohort(const HipMoeExpertsLauncherConfig&, std::size_t rows);
+// A decode cohort union of this float-down profile: the WMMA form above, else the expert-grouped
+// CSR body of the chunk owners (<= 32 rows) when STRIX_MOE_COHORT_UNION_CSR=1 (opt-in).
+[[nodiscard]] bool moe_experts_known_window_q51_cohort(const HipMoeExpertsLauncherConfig&, std::size_t rows);
 [[nodiscard]] bool moe_experts_known_window_wmma_q51_layer(const ExecutionDispatchContext&,
                                                           const HipMoeExpertsLauncherConfig&);
 [[nodiscard]] bool moe_experts_known_window_exact_cohort_layer(

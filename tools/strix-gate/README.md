@@ -554,7 +554,12 @@ its router writes the selected ids and weights. Three environment switches drive
 - `STRIX_MOE_ROUTES_OUT=FILE` records each free-running call as consumed by the experts, including any null nudge.
   A replay arm with recording enabled captures its local routes before replay.
 - `STRIX_MOE_ROUTES_IN=FILE` replays the calls. The layer, row count and top-k of every call must match the record,
-  otherwise the run stops with an error.
+  otherwise the run stops with an error. One exception is row-sequence replay: when a call has the record's layer and
+  top-k but another row count, the arm splits the same token rows into other calls, and from there on each layer
+  replays its own row stream in order (`rechunked_calls` in the receipt). Only the reference's final layer may then be
+  a trimmed prompt tail. Its receipt counts `tail_unreferenced_rows` (arm rows left on their own routes) and
+  `tail_dropped_rows` (reference rows not replayed). `qual` reports the three counters per arm and refuses any tail
+  row above `--replay-tail-rows N` (default 0). The frozen-plan path replays call for call and refuses all three.
 - `STRIX_MOE_ROUTE_NULL=LAYER:SEED` is the one-ulp null. Every selected weight of that layer moves by one FP32 ulp, up
   or down by a seeded hash.
 - `STRIX_MOE_ROUTE_STATS=1` is a statistics mode that never changes ids or weights. It counts, per layer and per call

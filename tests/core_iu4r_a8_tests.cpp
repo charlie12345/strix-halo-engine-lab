@@ -60,6 +60,27 @@ bool scales() {
     return true;
 }
 
+// A canonical execution runs A8 on every rotated plan of a width at every row bucket, whichever reduction tag the
+// launcher instantiated: the legacy tag stands in for the canonical plan whenever both coincide.
+bool a8_admission() {
+    for (const unsigned groups : {16U, 32U, 40U, 48U, 64U, 96U}) {
+        for (unsigned r = 1; r <= 8U; ++r) {
+            const auto canonical = rows::iu4_plan(r, groups, rows::RowReduction::canonical);
+            const auto legacy = rows::iu4_plan(r, groups, rows::RowReduction::legacy);
+            const bool same = canonical.S == legacy.S && canonical.GC == legacy.GC;
+            // the canonical-tagged run always admits; the legacy-tagged run admits exactly when it is the same plan
+            if (!rows::rotated_a8_runs(r, groups, rows::RowReduction::canonical) ||
+                rows::rotated_a8_runs(r, groups, rows::RowReduction::legacy) != same)
+                return false;
+        }
+    }
+    // Qwen hidden 2048 (32 groups) and the fixture widths at rows 4 take the legacy-tagged instantiation.
+    return rows::rotated_a8_runs(4, 32U, rows::RowReduction::legacy) &&
+           rows::rotated_a8_runs(4, 40U, rows::RowReduction::legacy) &&
+           rows::rotated_a8_runs(4, 96U, rows::RowReduction::legacy) &&
+           !rows::rotated_a8_runs(1, 96U, rows::RowReduction::legacy);
+}
+
 bool identity() {
     strix::qwen::profile::Resolution profile;
     profile.onfly.source = strix::onfly_i4::Source::converted;
@@ -73,9 +94,9 @@ bool identity() {
 }  // namespace
 
 int main() {
-    if (!packed_dots() || !scales() || !identity() || a8::requested("0") || !a8::requested("1") ||
+    if (!packed_dots() || !scales() || !a8_admission() || !identity() || a8::requested("0") || !a8::requested("1") ||
         rows::ExecutionPolicy{}.rotated_a8) {
-        std::fputs("FAIL rotated IU4 A8 packing, scale schedule, identity or default admission\n", stderr);
+        std::fputs("FAIL rotated IU4 A8 packing, scale schedule, plan admission, identity or default admission\n", stderr);
         return 1;
     }
     std::puts("PASS rotated IU4 A8 packing, H256 scale schedule and separate identity");

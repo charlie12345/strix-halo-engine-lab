@@ -201,7 +201,7 @@ inline Environment requested_prefill_environment(Get get) {
             "STRIX_KNOWN_PREFIX_WINDOW", "STRIX_KNOWN_PREFIX_FULL_ROWS", "STRIX_KNOWN_PREFIX_EXPERT_UNION",
             "STRIX_KNOWN_WINDOW_ROUTER_ROWS", "STRIX_KNOWN_PREFIX_PREFILL_ROWS",
             "STRIX_RTX_EXPORT_STATE", "STRIX_QRTX_STEP_DUMP", "STRIX_PROMPT_BATCH_ROWS", "STRIX_PREFILL_LOGITS_DIGEST",
-            "STRIX_PREFILL_EXACT_FP16", "STRIX_QPF2K_T16K", "STRIX_QPF2K_CALL_COSTS", "STRIX_MODEL_COPY_ALL", "STRIX_PLE_RECLAIM_DECODE_BYTES", "STRIX_PLE_PRESTART_PROMPT", ple_paged_switch, kRecurrentStateEnv,
+            "STRIX_PREFILL_EXACT_FP16", "STRIX_QPF2K_T16K", "STRIX_QPF2K_T16K_SINGLE_PASS", "STRIX_QPF2K_CALL_COSTS", "STRIX_MODEL_COPY_ALL", "STRIX_PLE_RECLAIM_DECODE_BYTES", "STRIX_PLE_PRESTART_PROMPT", ple_paged_switch, kRecurrentStateEnv,
             "STRIX_QSA_UNION_MERGE", "STRIX_QSA_SCORE_ROWS64", "STRIX_QSA_SCORE_SPLIT_LOADS", "STRIX_QSA_INDEX_BAND", "STRIX_QSA_POOL_PACKED", "STRIX_QSA_DECODE_POOL",
             "STRIX_QSA_DECODE_SELECT", "STRIX_QSA_DECODE_POOL_BF16", "STRIX_QSA_DECODE_POOL_CHECK", "STRIX_PREFILL_MOE_MERGE_VEC", "STRIX_QSA_CACHE_ONLY", "STRIX_PREFILL_FINAL_CONE", "STRIX_HOST_WAIT", "STRIX_QWEN_ROUTER_BF16", "STRIX_Q6P",
             "STRIX_QPF2K_GDN_CHUNK16", "STRIX_QPF2K_GDN_CHUNK16_MAX_ROWS", "STRIX_QPF2K_GDN_COOP_LAUNCH",
@@ -218,7 +218,7 @@ inline Environment requested_prefill_environment(Get get) {
         if (const char* value = get(name)) env.emplace(name, value);
     for (const char* name : {"STRIX_TURBO_ONFLY_GROUPS", "STRIX_TURBO_ONFLY_KEEP_LAYERS", "STRIX_TURBO_ONFLY_SCALE",
             "STRIX_IU4_ROW_REDUCTION", "STRIX_IU4_R8_SINGLE_DECODE",
-            "STRIX_QWEN_DECODE_IU4_PACK", "STRIX_IU4R_A8"})
+            "STRIX_QWEN_DECODE_IU4_PACK", "STRIX_IU4R_A8", "STRIX_IU4R_A8_EXPERTS"})
         if (const char* value = get(name)) env.emplace(name, value);
     for (const char* name : {"STRIX_BITCALC_LOGITS_OUT", "STRIX_BITCALC_FORCE_TOKENS"})
         if (get(name)) env.emplace(name, "1");
@@ -843,6 +843,13 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
             throw std::invalid_argument("STRIX_IU4R_A8 requires decode_iu4 with a calibrated H256 pack");
         o.turbo.rotated_a8 = true;
     }
+    if (const auto it = result.environment.find("STRIX_IU4R_A8_EXPERTS");
+        it != result.environment.end() && !it->second.empty() && it->second != "0") {
+        if (it->second != "1" || !o.turbo.rotated_a8 || !o.product_profile.is_turbo() || o.http_serve ||
+            o.mtp.enabled || !qwen_decode_q4_cli(o))
+            throw std::invalid_argument("STRIX_IU4R_A8_EXPERTS=1 requires the calibrated A8 arm on eager TURBO --no-mtp CLI");
+        o.turbo.rotated_a8_experts = true;
+    }
     o.product_profile.onfly = o.turbo;
     validate_onfly_i4_routes(o);
     if (const auto* row = o.product_profile.find("decode_q4"); row && row->value == "1") {
@@ -943,9 +950,10 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
         cap != result.environment.end() && parse_qsa_union_cap(cap->second) != 0U)
         qwen::profile::require_explicit_admission(requested_tier, "qsa_union_cap", cap->second, pending_allowed,
             o.product_profile_inputs);
-    if ((result.prefill_option_mask & (kPrefillIndexScoreTall | prefill_option_bit(PrefillOption::qsa_attend_tr8))) &&
+    if ((result.prefill_option_mask & (kPrefillIndexScoreTall | kPrefillIndexScoreChain |
+            prefill_option_bit(PrefillOption::qsa_attend_tr8))) &&
         !o.product_profile.is_turbo() && o.product_profile.profile != strix::profile::Name::fast)
-        throw std::invalid_argument("tall QSA index scores and TR=8 attend require --profile fast|turbo");
+        throw std::invalid_argument("tall or C-chained QSA index scores and TR=8 attend require --profile fast|turbo");
     // Automatic YaRN MTP profiles and verified bundles retain upstream arithmetic.
     // Governed candidates remain excluded until their MTP gates pass.
     if (result.options.mtp.enabled && ((!result.options.mtp_bundle_path.empty() && !result.options.mtp_native_bundle) ||
@@ -1082,6 +1090,7 @@ struct PromptRoute {
     std::uint32_t primary_rows = 0;
     std::vector<std::uint32_t> faster_calls;
     std::optional<OptionSource> t16k_policy_source;
+    bool t16k_single_pass = false;      // STRIX_QPF2K_T16K_SINGLE_PASS=1 selected the T16384 tile for this shape
     std::string t16k_declined;          // why T16384 is not the primary tile; empty when it is
     std::string arithmetic_fallback;    // why the automatic FP16 prefill arithmetic is not selected
 };
@@ -1138,11 +1147,22 @@ inline PromptRoute resolve_prompt_route(Options& candidate, const Environment& r
     for (const auto rows : prompt_route_ladder)
         if (rows <= shape.prompt_rows) { candidate.known_prefix_prefill_rows = rows; break; }
     const bool explicit_t16k = env_is(requested, "STRIX_QPF2K_T16K", "1");
-    if (shape.prompt_rows < 16384U) route.t16k_declined = "largest-request-below-16384";
+    // Opt-in single-pass T=16384 ceiling for 8192 < M <= 16384 (STRIX_QPF2K_T16K_SINGLE_PASS=1):
+    // runs an 8K..16K prompt (e.g. 11,664 tokens) in one partial T16384 pass instead of 8192 + remainder,
+    // still honoring STRIX_QPF2K_T16K=0, STRIX_SERVE_T16K=0, and UMA/GTT fallback to T8192. Like the other exact
+    // organisation items, the baseline and STRIX_QPF2K_DEFAULTS=0 keep it off. Outside (8192, 16384] rows the
+    // switch selects nothing: a larger shape keeps the automatic rule and its reservations.
+    const bool organization_off = candidate.baseline || env_is(requested, "STRIX_BASELINE", "1") ||
+        [&] { const auto it = requested.find("STRIX_QPF2K_DEFAULTS"); return it != requested.end() && !it->second.empty() && it->second[0] == '0'; }();
+    const bool single_pass_t16k = env_is(requested, "STRIX_QPF2K_T16K_SINGLE_PASS", "1") && !organization_off &&
+        !env_is(requested, "STRIX_QPF2K_T16K", "0") &&
+        shape.prompt_rows > 8192U && shape.prompt_rows <= 16384U;
+    if (shape.prompt_rows < 16384U && !single_pass_t16k) route.t16k_declined = "largest-request-below-16384";
     else if (!shape.t16k_allowed) route.t16k_declined = "STRIX_SERVE_T16K=0";
-    else if (explicit_t16k || (!requested.contains("STRIX_QPF2K_T16K") && shape.prompt_rows >= t16k_prompt_threshold)) {
+    else if (single_pass_t16k || explicit_t16k || (!requested.contains("STRIX_QPF2K_T16K") && shape.prompt_rows >= t16k_prompt_threshold)) {
         candidate.known_prefix_prefill_rows = 16384U;
-        route.t16k_policy_source = explicit_t16k ? OptionSource::explicit_value : OptionSource::automatic;
+        route.t16k_policy_source = (single_pass_t16k || explicit_t16k) ? OptionSource::explicit_value : OptionSource::automatic;
+        route.t16k_single_pass = single_pass_t16k;
     } else route.t16k_declined = requested.contains("STRIX_QPF2K_T16K") ? "STRIX_QPF2K_T16K-disabled" :
         "largest-request-below-threshold-" + std::to_string(t16k_prompt_threshold);
     route.primary_rows = candidate.known_prefix_prefill_rows;
@@ -1305,6 +1325,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
     result.options.qsa_mtp_pool_explicit_opt_in=env_is(request.environment,"STRIX_QSA_MTP_POOL","1");
     result.gsq_owner = qpf2k::has_gsq_gate(manifest);
     if (!env_is(result.environment, "STRIX_QPF2K_T16K", "1")) result.environment.erase("STRIX_QPF2K_T16K");
+    if (!env_is(result.environment, "STRIX_QPF2K_T16K_SINGLE_PASS", "1")) result.environment.erase("STRIX_QPF2K_T16K_SINGLE_PASS");
     for (const auto& name : request.options.supplied_options) result.sources[name] = OptionSource::explicit_value;
     auto& o = result.options;
     const bool baseline = o.baseline || env_is(request.environment, "STRIX_BASELINE", "1");
@@ -2029,8 +2050,11 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
                     { total=add(total,table->second); table_steady=table->second; table_reserved=true; }
             // A wide automatic owner must leave the file-backed table resident beside every requested slot:
             // without this bound one node at context 33,280 built 3 of 4 slots and re-read part of the table.
-            // STRIX_QPF2K_T16K=1 asks for the owner explicitly and keeps the plain bound.
-            if(wide_owner && !candidate.ple_paged && !table_reserved && !env_is(requested,"STRIX_QPF2K_T16K","1"))
+            // STRIX_QPF2K_T16K=1 asks for the owner explicitly and keeps the plain bound; so does
+            // STRIX_QPF2K_T16K_SINGLE_PASS=1, but only when it is what selected this owner (route.t16k_single_pass).
+            // With that switch set and a shape the automatic rule widens, the reservation stays.
+            if(wide_owner && !candidate.ple_paged && !table_reserved && !env_is(requested,"STRIX_QPF2K_T16K","1") &&
+                !route.t16k_single_pass)
                 if(const auto table=required.organization.find("target_file_backed_unregistered_bytes");table!=required.organization.end())
                     { total=add(total,table->second); table_steady=table->second; }
             // Load peak: setup staging and the shared sidecar. The warm pass of an unreserved file-backed table only
@@ -2113,7 +2137,8 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
                 if (governed_mtp_exclusion) result.prefill_option_mask = *o.resolved_prefill_option_mask;
             } else if (!fp16_declined.empty()) arithmetic += "; automatic fp16 declined: " + fp16_declined;
             result.arithmetic_fallback = o.prefill_profile_automatic ? std::string() : fp16_declined;
-            if (rows == 16384U && !measured) result.t16k_policy_source = env_is(requested,"STRIX_QPF2K_T16K","1") ?
+            if (rows == 16384U && !measured) result.t16k_policy_source =
+                (env_is(requested,"STRIX_QPF2K_T16K","1") || route.t16k_single_pass) ?
                 OptionSource::explicit_value : OptionSource::automatic;
             // The admitted owner takes the same prefill organisation value as the single-request route.
             // STRIX_SERVE_PREFILL_ORG=0 (or the earlier rule, STRIX_SERVE_ROUTE=0) keeps the startup items only;
@@ -2751,7 +2776,7 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
         entry.reason = h32_requested ? "H32 expert image requested" : tap_requested ? "FP32 activation calibration requested"
                                                                                     : "gate v2 pending (--allow-pending runs it)";
     }
-    require_recurrent_state_tier(model.recurrent_state,proposed.options.product_profile.profile,
+    require_recurrent_state_tier(model.recurrent_state,model.recurrent_state_cadence,proposed.options.product_profile.profile,
         proposed.options.baseline || env_is(proposed.environment,"STRIX_BASELINE","1"));
     if (const auto* prune = proposed.options.product_profile.find("moe_route_prune");
         prune && prune->status == qwen::profile::Status::pending)

@@ -119,6 +119,60 @@ void check_qwen4_rows() {
     }
 }
 
+// wmma_prefix_rows: the rows a whole-call FP16 form may take are exactly the plan's leading full FP16 launches, and the
+// walk resumed there gives the plan's remaining launches (the GDN input projection's tiled prefix relies on both).
+void check_wmma_prefix() {
+    const pt::Ladder qwen4{256U, 64U, true};
+    struct Case { std::uint32_t rows; pt::Policy policy; std::uint32_t prefix; };
+    const std::vector<Case> cases{
+        {3472U, pt::Policy::exact_rows, 3456U},  // 11,664-token packet remainder: 13 x 256 + 128, then a 16-row exact launch
+        {3472U, pt::Policy::masked32, 3456U},    // the masked 16-row tail keeps its launch
+        {11664U, pt::Policy::exact_rows, 11648U}, // single-pass 11,664-token block: 11,648 tiled/core16 prefix + 16-row tail
+        {11664U, pt::Policy::masked32, 11648U},
+        {8208U, pt::Policy::exact_rows, 8192U},
+        {8192U, pt::Policy::exact_rows, 8192U},
+        {16384U, pt::Policy::exact_rows, 16384U},
+        {33U, pt::Policy::exact_rows, 32U},
+        {31U, pt::Policy::exact_rows, 0U},       // the 32-row launch would pad the partial tile
+        {16U, pt::Policy::masked32, 0U},
+    };
+    for (const auto& c : cases) {
+        const auto got = pt::wmma_prefix_rows(c.rows, qwen4, c.policy);
+        expect(got == c.prefix, "wmma prefix at " + std::to_string(c.rows) + " rows: " + std::to_string(got));
+    }
+    expect(pt::wmma_prefix_rows(4096U, pt::Ladder{256U, 64U, false}, pt::Policy::exact_rows) == 0U, "wmma prefix without f16");
+    const std::vector<pt::Ladder> ladders{{256U, 64U, true}, {128U, 64U, true}, {0U, 64U, true}, {0U, 32U, true},
+        {0U, 16U, true}, {256U, 16U, true}, {256U, 64U, false}};
+    for (const auto& ladder : ladders)
+        for (const auto policy : {pt::Policy::exact_rows, pt::Policy::masked32})
+            for (std::uint32_t rows = 1U; rows <= 2600U; ++rows) {
+                const auto prefix = pt::wmma_prefix_rows(rows, ladder, policy);
+                const auto launches = pt::plan(rows, ladder, policy);
+                std::size_t i = 0;
+                bool good = prefix <= rows && prefix % pt::kTileRows == 0U;
+                for (; i < launches.size() && launches[i].first < prefix; ++i)
+                    good = good && launches[i].wmma && !launches[i].masked() && launches[i].first + launches[i].valid <= prefix;
+                if (i < launches.size()) {
+                    const auto& stop = launches[i];
+                    good = good && stop.first == prefix && (!stop.wmma || stop.masked() || stop.first + stop.valid > rows);
+                    const std::uint32_t total = pt::tile_rows(rows);
+                    for (std::uint32_t first = prefix; first < total && good; ++i) {
+                        const auto launch = pt::next(first, total - first, ladder, policy);
+                        good = i < launches.size() && launch == launches[i];
+                        first += launch.valid;
+                    }
+                    good = good && i == launches.size();
+                } else {
+                    good = good && prefix == rows;
+                }
+                if (!good) {
+                    expect(false, "wmma prefix invariant at " + std::to_string(rows) + " rows: prefix " + std::to_string(prefix) +
+                        ", plan " + describe(launches));
+                    return;
+                }
+            }
+}
+
 // Host emulation of one launch on its nominal layout: row r reads source_row(r) and is stored only if stored_row(r).
 void check_canaries() {
     constexpr std::uint32_t width = 64U, total = 64U;
@@ -183,6 +237,7 @@ void check_identity() {
 int main() {
     check_ladders();
     check_qwen4_rows();
+    check_wmma_prefix();
     check_canaries();
     check_identity();
     if (failures) { std::cerr << failures << " failure(s)\n"; return 1; }

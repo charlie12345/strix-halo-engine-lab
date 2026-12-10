@@ -1501,7 +1501,7 @@ bool paged_c1() {
 // served wide shapes: C8 (8 rows per request) and C64 (4 rows per request), a window-1024 ring and a full layer,
 // contexts near 300 and 1100. Request positions step by 13 mod 64, so some runs cross a 64-key block edge and split.
 // Each request reads its own permuted page table over one shared K/V image.
-bool row_split_pack(unsigned timed_context = 0U, const char* output = nullptr) {
+bool row_split_pack(unsigned timed_context = 0U, const char* output = nullptr, const char* timing_arm = nullptr) {
     namespace kv_rows = strix::attn::kv_grouped_rows;
     using Split = strix::attn::DecodeRowSplit;
     constexpr unsigned heads = 24U, kv_heads = 8U, dim = 128U, bias_extent = 64U, context = 4096U, max_width = 512U;
@@ -1514,6 +1514,7 @@ bool row_split_pack(unsigned timed_context = 0U, const char* output = nullptr) {
     constexpr std::array cohorts{Cohort{8U, 8U}, Cohort{64U, 4U}};
     constexpr std::array timed_cohorts{Cohort{64U, 8U}, Cohort{64U, 1U}};
     const std::array timed_cases{Case{timed_context, 0U, timed_context}};
+    const bool timed_pack = !timing_arm || std::strcmp(timing_arm, "on") == 0;
     const auto selected_cases = output ? std::span<const Case>(timed_cases) : std::span<const Case>(cases);
     const auto& selected_cohorts = output ? timed_cohorts : cohorts;
     std::ofstream image;
@@ -1592,13 +1593,14 @@ bool row_split_pack(unsigned timed_context = 0U, const char* output = nullptr) {
             if (output && same) {
                 image.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size() * sizeof(float)));
                 // Time graph replay of the actual work and merge kernels, with startup and downloads outside the events.
+                auto& replay_output = timed_pack ? out_packed : out_rows;
                 cudaGraph_t graph = nullptr;
                 cudaGraphExec_t replay = nullptr;
                 check(cudaStreamBeginCapture(stream.get(), cudaStreamCaptureModeThreadLocal), "begin row-split capture");
-                launch(true, out_packed.data());
+                launch(timed_pack, replay_output.data());
                 check(cudaStreamEndCapture(stream.get(), &graph), "end row-split capture");
                 check(cudaGraphInstantiate(&replay, graph, 0U), "instantiate row-split capture");
-                check(cudaMemsetAsync(out_packed.data(), 0xff, b.size() * sizeof(float), stream.get()), "poison replay output");
+                check(cudaMemsetAsync(replay_output.data(), 0xff, b.size() * sizeof(float), stream.get()), "poison replay output");
                 for (unsigned warm = 0U; warm < 4U; ++warm)
                     check(cudaGraphLaunch(replay, stream.get()), "warm row-split graph");
                 constexpr unsigned rounds = 32U;
@@ -1612,10 +1614,11 @@ bool row_split_pack(unsigned timed_context = 0U, const char* output = nullptr) {
                 check(cudaGraphExecDestroy(replay), "destroy row-split replay");
                 check(cudaGraphDestroy(graph), "destroy row-split graph");
                 const auto split = Split::at(timed_context - 1U, c.window);
-                std::printf("row-split-timing ctx=%u requests=%u rows=%u splits=%u blocks=%u us=%.3f\n",
-                            timed_context, cohort.requests, cohort.rows, split.splits, split.keys.blocks,
+                const char* arm_field = !timing_arm ? "" : (timed_pack ? " pack=1" : " pack=0");
+                std::printf("row-split-timing ctx=%u requests=%u rows=%u splits=%u blocks=%u%s us=%.3f\n",
+                            timed_context, cohort.requests, cohort.rows, split.splits, split.keys.blocks, arm_field,
                             static_cast<double>(ms) * 1000.0 / rounds);
-                ok = ok && failure.download().front() == 0U && same_bytes(b, out_packed.download());
+                ok = ok && failure.download().front() == 0U && same_bytes(b, replay_output.download());
             }
         }
     }
@@ -1637,9 +1640,12 @@ int main(int argc, char** argv) {
         return paged_c1<strix::kv::Form::e4m3_e8m0_g32>() ? 0 : 1;
     if (argc > 1 && std::strcmp(argv[1], "--row-split-pack") == 0) {
         if (argc == 2) return row_split_pack() ? 0 : 1;
-        if (argc == 4 && std::strcmp(argv[2], "256") == 0) return row_split_pack(256U, argv[3]) ? 0 : 1;
-        if (argc == 4 && std::strcmp(argv[2], "600") == 0) return row_split_pack(600U, argv[3]) ? 0 : 1;
-        std::fprintf(stderr, "usage: --row-split-pack [256|600 output.f32]\n");
+        if (argc == 4 || (argc == 5 && (std::strcmp(argv[4], "on") == 0 || std::strcmp(argv[4], "off") == 0))) {
+            const char* arm = argc == 5 ? argv[4] : nullptr;
+            if (std::strcmp(argv[2], "256") == 0) return row_split_pack(256U, argv[3], arm) ? 0 : 1;
+            if (std::strcmp(argv[2], "600") == 0) return row_split_pack(600U, argv[3], arm) ? 0 : 1;
+        }
+        std::fprintf(stderr, "usage: --row-split-pack [256|600 output.f32 [on|off]]\n");
         return 2;
     }
     if (argc == 2 && std::strcmp(argv[1], "--row-split-wide") == 0)

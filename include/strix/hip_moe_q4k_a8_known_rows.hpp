@@ -229,7 +229,7 @@ DirectBFragmentResult direct_b_fragment_test(const unsigned char* raw_units,cons
 // The reference is the production header-reuse specialization at this tune.
 void prefill_project_test(const PrefillRows&, unsigned hidden, unsigned outputs,
     const unsigned char* gate,const unsigned char* up,unsigned batches,unsigned tune,
-    bool direct,hipStream_t,DirectBOperands,unsigned* arrive,uint4* image);
+    bool direct,hipStream_t,DirectBOperands,unsigned* arrive,uint4* image,bool reuse_decoded_scales=false);
 // MoE XOR rows test hook: overrides STRIX_QPF2K_MOE_XOR64 (1 = 64-assignment DA16 tune with XOR LDS rows from 3072 rows; -1 = environment).
 void set_prefill_xor64(int on);
 // Test hook: the FP16 tune of the last enqueue_prefill of this thread.

@@ -148,6 +148,10 @@ public:
 
     [[nodiscard]] const HipGdnLauncherConfig& gdn_config() const noexcept { return gdn_config_; }
 
+    // The PLE launcher's bound configuration and its device PLE owner (null in the incumbent mode).
+    [[nodiscard]] const HipPleLauncherConfig& ple_launcher_config() const noexcept { return ple_.config(); }
+    [[nodiscard]] HipPleDeviceGather* ple_device_gather() const noexcept { return ple_.device_gather(); }
+
     // Derive the closed QSA position-reader set from this catalog's owned
     // configurations and actual factories, rather than trusting arbitrary
     // identities supplied by a launch plan.

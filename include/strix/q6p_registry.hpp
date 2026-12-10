@@ -153,7 +153,7 @@ RequantStats requantize_q8_0_q6p32(const unsigned char* q8, std::uint64_t rows, 
 namespace iu4 {
 // tiled_h256: the tiled layout of W R^T (contract iu4r-h256-v1, core/iu4r.hpp): only a rows launch that rotates its input
 // reads it (find_rows); every other consumer asks for tiled / q4_g64 and never sees a rotated copy.
-enum class Layout : std::uint8_t { tiled, q4_g64, tiled_h256 };
+enum class Layout : std::uint8_t { tiled, q4_g64, tiled_h256, q4_g64_h256 };
 // Layouts the W4A16 rows kernel reads (tiled_count counts both).
 constexpr bool rows_layout(Layout layout) noexcept { return layout == Layout::tiled || layout == Layout::tiled_h256; }
 struct Tensor {
@@ -165,6 +165,7 @@ struct Tensor {
     bool count_decode_dispatch = false;
     // Also serve the one-row plain decode step (q6p::single_row_copy), not only the decode windows.
     bool single_row = false;
+    std::uint32_t experts = 1U;
 };
 void register_tensor(const void* original_address, const Tensor& tensor);
 void unregister_tensor(const void* original_address, const unsigned char* copy_address) noexcept;
@@ -172,6 +173,8 @@ void unregister_tensor(const void* original_address, const unsigned char* copy_a
 std::shared_ptr<const Tensor> find(const void* original_address, Layout layout = Layout::tiled) noexcept;
 // Row-major copies serve the compatible decode reductions. Suspended and calibration runs read their reference.
 std::shared_ptr<const Tensor> find_q4_g64(const void* original_address, std::uint32_t rows, std::uint32_t cols) noexcept;
+std::shared_ptr<const Tensor> find_q4_g64_h256(const void* original_address, std::uint32_t rows, std::uint32_t cols,
+    std::uint32_t experts = 1U) noexcept;
 // The copy the rows kernel reads (tiled or tiled_h256); the caller rotates its input when the layout is tiled_h256.
 std::shared_ptr<const Tensor> find_rows(const void* original_address) noexcept;
 // A captured rows copy (tiled or tiled_h256) is still the one registered for its original: graph replays that baked a
@@ -202,6 +205,7 @@ unsigned tap_site_ids(const unsigned char* const* weights, const std::uint32_t* 
 // while it runs (the INT4 copies are lossy by design and are never compared with the exact golden).
 inline std::atomic<std::uint64_t> launches{0};  // INT4 kernel launches issued (printed at exit by the owner)
 inline std::atomic<std::uint64_t> decode_dense_launches{0}, decode_head_launches{0}, decode_hc_launches{0};
+inline std::atomic<std::uint64_t> h256_a8_head_launches{0}, h256_a8_expert_launches{0};
 inline thread_local int suspend_depth = 0;
 [[nodiscard]] inline bool suspended() noexcept { return suspend_depth != 0; }
 struct SuspendScope {

@@ -99,6 +99,14 @@ constexpr Iu4Plan iu4_plan(unsigned rows, unsigned groups, RowReduction reductio
     if (groups == 64U) return rows >= 6U ? Iu4Plan{8U, 32U} : Iu4Plan{8U, 64U};
     return rows >= 4U ? Iu4Plan{8U, 32U} : Iu4Plan{8U, 96U};
 }
+// The rotated A8 trait runs the canonical plan with whole 256-input blocks, at least one per wave and pass. A launcher
+// instantiates the legacy-tagged plan whenever both plans coincide, so admission keys on the executed plan, never on the
+// reduction tag: otherwise A8 would run at some row buckets of a width and not at others.
+constexpr bool rotated_a8_runs(unsigned rows, unsigned groups, RowReduction instantiated) {
+    const Iu4Plan run = iu4_plan(rows, groups, instantiated);
+    const Iu4Plan canonical = iu4_plan(rows, groups, RowReduction::canonical);
+    return run.S == canonical.S && run.GC == canonical.GC && canonical.GC % 4U == 0U && canonical.GC >= 4U * canonical.S;
+}
 constexpr bool staged_single_decode_admitted(unsigned rows, unsigned groups) {
     if (rows < 7U || rows > 8U) return false;
     const auto p = iu4_plan(rows, groups);

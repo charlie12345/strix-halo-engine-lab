@@ -32,23 +32,104 @@ IDs duplicados o ausentes. Los workers anteriores que carecen de este campo func
 Para endpoints IPv6 con ámbito, usa `http://[fe80::1%25eth0]:8080` como URI o `[fe80::1%eth0]:8080` como endpoint
 sin esquema. Un ámbito numérico es el índice de la interfaz local.
 
-## Colocación
+## Colocación (por defecto)
 
 1. Una sesión con nombre (`/v1/sessions/<id>/...`, cabecera `X-Session-Id` o campo `session_id` del cuerpo) vuelve a
    la réplica que la tiene.
 2. Si no, la réplica que ya vio el tramo inicial más largo del prompt (hashes de bloques de 1 KiB), salvo que esté
-   más de un slot más ocupada que la otra.
-3. Si no, la réplica menos ocupada (`slots_busy + queue_depth` del `GET /api/status` de cada réplica).
+   más de una petición más ocupada que la otra.
+3. Si no, la réplica menos ocupada (`slots_busy + queue_depth` del `GET /api/status` de cada réplica, y las
+   peticiones que este router colocó en ella y aún no han terminado).
 
 Una réplica que deja de responder, o que informa `failed` o `draining`, no recibe nada nuevo. Una petición solo se
 mueve a otra réplica cuando la conexión fue rechazada, antes de enviar un solo byte; después, un fallo se devuelve al
 cliente (502, o un stream que acaba sin su terminador) y nunca se reintenta, así que nada se genera dos veces.
 
+Capacidad de KV: las peticiones de generación reservan `tokens estimados x bytes de KV por token` en la réplica
+donde se colocan hasta que terminan, contra el `kv_bytes_free` que informa ese worker. La reserva es opcional: por
+defecto (`--kv-bytes-per-token 0`) la capacidad de KV no interviene en la colocación. `--kv-bytes-per-token N` fija
+los bytes por token; `--kv-bytes-per-token worker` toma el valor que un worker publica en la capacidad de su estado
+(`kv_bytes_per_token`, el mayor entre las réplicas sanas) y no reserva nada mientras ninguno lo publique. El router
+lee ese campo; ningún worker lo publica todavía. La estimación incluye el `max_tokens` de la petición, así que con
+la reserva activa una petición mayor que el KV libre de todos los workers recibe un 503. Una sesión con nombre
+recibe un 503 reintentable mientras su réplica, sana, no tenga sitio.
+
+## Políticas opcionales
+
+Las políticas siguientes están implementadas y cubiertas por pruebas de host. Aún no tienen cualificación en
+dispositivo, así que cada una está **desactivada por defecto** y tiene su propio interruptor; la colocación por
+defecto de arriba es la vigente. Activar una solo cambia dónde y cuándo se reenvía una petición, nunca lo que
+calcula un worker.
+
+| Interruptor | Desactivado (por defecto) | Activado |
+|---|---|---|
+| `--work-aware` / `--work-aware=tokens` | cuenta peticiones | suma de las estimaciones de tokens pendientes por réplica (el significado anterior de `--work-aware`) |
+| `--work-aware=priced` | cuenta peticiones | milisegundos esperados a partir de dos libros y dos estimadores en vivo (abajo) |
+| `--idle-peer-guard` | una réplica ocupada conserva una petición con prefijo compartido | una réplica libre la toma, salvo que el prefijo coincidente tenga al menos `--guard-min-prefix-tokens` (4096) y la ocupada siga siendo más barata por `--guard-cost-ratio` (0.85) |
+| `--slot-cap` | reenvía por encima del `slots_total` de un worker | nunca coloca más generaciones en un worker que su `slots_total`; el resto espera en la cola de admisión |
+
+`--no-work-aware`, `--no-idle-peer-guard` y `--no-slot-cap` declaran los valores por defecto de forma explícita.
+
+### Colocación por precio (`--work-aware=priced`)
+
+Cada réplica tiene un libro de prefill (tokens de prompt colocados cuyo primer token no ha llegado) y un libro de
+decode (peticiones en curso). Una petición va a la réplica con el menor
+
+```
+J(r) = (prefill_en_curso[r] + (1 - fraccion_en_cache[r]) * prompt) * prefill_ms_por_ktok[r] / 1000
+     + (1 + cohort_dilation * slots_decode[r]) * salida * ms_por_token[r]
+```
+
+A igual coste gana la réplica con menos peticiones en curso, después (lanzamientos en par) la que tiene más KV libre
+en pasos del 5 % y más slots, y por último un turno rotatorio.
+
+- `--cohort-dilation X` es la ralentización del decode por cada petición que ya decodifica en la réplica. Es una
+  propiedad de un motor en un dispositivo, así que el router no trae ningún valor: por defecto es `0` (el decode se
+  valora sin término de cohorte) y un despliegue que la haya medido la declara.
+- Las dos velocidades las mide el router en los streams SSE de generación (`text/event-stream`). El primer **evento
+  de token** de un stream pasa su prompt del libro de prefill al de decode y da una muestra de tiempo hasta el primer
+  token; el intervalo entre el primer y el último evento de token, dividido entre los eventos intermedios, da una
+  muestra por evento. Un evento de token es un evento SSE que lleva salida: un evento llamado `*.delta` o
+  `content_block_delta`, o un trozo `data:` sin nombre cuyo `choices[].delta` contiene `content`,
+  `reasoning_content`, `reasoning` o `tool_calls` no vacíos, o cuyo `choices[].text` no está vacío. Las tramas de
+  comentario (`: progress {...}`, `: keepalive`), los eventos que un worker envía antes de terminar el prefill
+  (`response.created`, `response.in_progress`, `message_start`, el primer trozo vacío) y `[DONE]` ni son un primer
+  token ni se cuentan. Un evento puede llevar varios tokens, así que la estimación por evento compara réplicas que
+  ejecutan lo mismo; no es una cifra de tokens por segundo.
+- Una petición de generación que no es un stream SSE (`"stream": false`, o un stream delimitado por líneas) se
+  coloca y ocupa su slot, pero no da muestra y permanece en el libro de prefill hasta que termina.
+  `GET /router/status` las cuenta en `unmeasured_generations`.
+- La primera muestra de una réplica tras arrancar el router, tras sustituirse el worker y tras volver a estar sana
+  se descarta (`--estimator-warmup-samples N`, 1 por defecto): la primera petición tras una carga no es una
+  velocidad.
+- Una estimación que no recibe muestras nuevas envejece: tras `--estimator-stale-placements N` (32 por defecto)
+  colocaciones en otras réplicas mientras esta estaba libre, vuelve a valorarse como la réplica más rápida, recibe
+  una petición y la muestra de esa petición sustituye a la estimación antigua. Una sola muestra mala no puede, por
+  tanto, dejar una réplica fuera de la rotación. Con `0` una estimación no envejece nunca.
+
+### Tope de slots y cola de admisión (`--slot-cap`)
+
+Solo las peticiones de generación (`POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`,
+`/v1/sessions/<id>/generate`, `/api/chat`, `/api/generate`) ocupan un slot. Cualquier otra petición
+(`GET /v1/models`, capacidades, estadísticas de caché, tokenize, órdenes y borrados de sesión) se reenvía al momento
+y ni cuenta para el tope ni espera por él.
+
+Con todos los workers en su tope, una petición de generación espera a que termine otra: como mucho `--max-queued N`
+peticiones (por defecto cuatro veces los slots de los workers sanos, `0` = sin cola) durante como mucho
+`--queue-timeout-ms N` (30000 por defecto), y después `503` con `Retry-After`. Mientras haya peticiones esperando,
+una petición nueva entra en la cola detrás de ellas en lugar de tomar directamente un slot liberado. La cola sirve
+primero el prompt más corto, y cada milisegundo de espera cuenta como `--queue-aging-tokens-per-ms X` (8 por
+defecto) tokens menos. La ventaja de un prompt corto está acotada por la mitad del tiempo máximo de cola, sean
+cuales sean las longitudes: a una petición solo pueden adelantarla las que llegan durante la primera mitad de su
+tiempo máximo, así que un prompt muy largo no queda sin servir tras un flujo continuo de prompts cortos.
+
 ## Comprobación
 
 - `GET /health`: 200 mientras haya al menos una réplica sana.
-- `GET /router/status`: por réplica, salud, capacidad, peticiones en curso y cómo se colocaron
-  (`by_session`, `by_prefix`, `by_load`).
+- `GET /router/status`: por réplica, salud, capacidad, peticiones en curso, ambos libros y ambos estimadores, y cómo
+  se colocaron las peticiones (`by_session`, `by_prefix`, `by_load`); la política activa (`work_policy`,
+  `idle_peer_guard`, `slot_cap`, `cohort_dilation`) y los contadores de la cola (`queued`, `queued_total`,
+  `queue_timeouts`, `queue_rejected`, `unplaced`, `unmeasured_generations`).
 - Cada respuesta reenviada lleva `X-Strix-Replica: <índice>`.
 
 ## Opciones
@@ -56,13 +137,16 @@ cliente (502, o un stream que acaba sin su terminador) y nunca se reintenta, as�
 `--poll-ms` (periodo de sondeo del estado, 250 por defecto), `--connect-timeout-ms` (2000), `--idle-timeout-s`
 (0 = sin límite), `--block-bytes` (1024), `--affinity-entries` (4096), `--max-connections` (256),
 `--status-target` (`/api/status`), `--description` (ninguna: sin comprobación de admisión), `--profile` (el
-`presets.default` del modelo).
+`presets.default` del modelo), `--kv-bytes-per-token` (0 = sin reserva de KV; `worker` = el valor publicado por los workers) y los interruptores
+de política de la sección anterior.
 
 ## Vuelta atrás
 
-Para `strix-router` y apunta los clientes de nuevo al servidor de un nodo. En los nodos no se cambió nada.
+Para `strix-router` y apunta los clientes de nuevo al servidor de un nodo. En los nodos no se cambió nada. Para
+volver a la colocación por defecto, reinicia el router sin los interruptores opcionales.
 
 ## Límites
 
-Sin TLS ni autenticación propia: enlázalo a una interfaz de confianza, igual que los servidores. Las respuestas se
-reenvían sin inspeccionarlas, así que la velocidad por token de cada réplica aún no se usa para colocar.
+Sin TLS ni autenticación propia: enlázalo a una interfaz de confianza, igual que los servidores. Los cuerpos de las
+respuestas se reenvían sin cambios; con `--work-aware=priced` el router lee el entramado SSE de los streams de
+generación para cronometrar los eventos de token, y nada más.

@@ -18,14 +18,24 @@
 // acknowledged: in the caller's buffer while the call lasts, then (if the peer has not acknowledged it within a short
 // linger, i.e. the peer is not receiving yet) in a copy, so `send` keeps its meaning (it returns when the bytes are
 // handed over, not when the peer has read them). A piece that needs more than `attempts` resends is a hard error,
-// and so is damage to a small message sent without a copy when nothing was retained (see begin_send).
+// and so is damage to a small message sent without a copy (see begin_send). A message is never sent without a copy
+// behind pieces that are still resendable: everything from the oldest unacknowledged retained piece on can be sent again.
 //
 // Threads: at most one sending and one receiving thread per link (the transport's contract), and either may pump the
-// other direction (a sender reads ACKs, a receiver writes ACKs). Locks: tx_mutex_ and rx_mutex_ are never nested;
-// ctl_mutex_ is a leaf.
+// other direction (a sender reads ACKs, a receiver writes ACKs). Locks: no thread ever blocks on tx_mutex_ or rx_mutex_
+// while it holds the other; ctl_mutex_ is a leaf. Link::Exclusive (the eager loop's guard) owns both side locks at once,
+// taken with try_lock only, and then drives the whole exchange without taking any lock again.
+//
+// Message digests: every piece's CRC-32C is computed once, where the piece is sent or accepted. The link folds those
+// piece CRCs into the CRC-32C of the whole message (crc_append: one carry-less multiply per piece, no second pass over
+// the payload), so a layer above can compare whole-message checksums without reading the bytes again.
 
 #include "strix/dist/communicator.hpp"
+#include "xport/crc32c_fold.hpp"
 
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -104,6 +114,84 @@ inline bool valid(const Unit& u) noexcept {
     return u.kind != kind_data || (u.offset <= u.message && u.size <= u.message - u.offset);
 }
 
+// ---- CRC-32C of a run from the CRC-32Cs of its parts (GF(2) arithmetic modulo the Castagnoli generator) ----
+// a * b modulo the generator, reflected (bit 31 is x^0): one carry-less multiply and one CRC32 step where the CPU has
+// them, else the bit loop of xport::crc32c_multiply. Same value either way (tests compare them).
+#if defined(__x86_64__)
+__attribute__((target("pclmul,sse4.2"))) inline std::uint32_t gf_multiply_clmul(std::uint32_t a, std::uint32_t b) noexcept {
+    // The 63-bit carry-less product, moved up one bit, is a * b as a reflected 64-bit polynomial H * x^32 + L (H: the
+    // low word). CRC32 of H from a zero register is (H * x^32) mod P.
+    const __m128i product = _mm_clmulepi64_si128(_mm_cvtsi32_si128(static_cast<int>(a)), _mm_cvtsi32_si128(static_cast<int>(b)), 0x00);
+    const auto v = static_cast<std::uint64_t>(_mm_cvtsi128_si64(product)) << 1U;
+    return _mm_crc32_u32(0U, static_cast<std::uint32_t>(v)) ^ static_cast<std::uint32_t>(v >> 32U);
+}
+#endif
+inline std::uint32_t gf_multiply(std::uint32_t a, std::uint32_t b) noexcept {
+#if defined(__x86_64__)
+    static const bool fast = __builtin_cpu_supports("pclmul") && __builtin_cpu_supports("sse4.2");
+    if (fast) return gf_multiply_clmul(a, b);
+#endif
+    return xport::crc32c_multiply(a, b);
+}
+// x^(8 * bytes) modulo the generator (xport::crc32c_shift): the factor that moves a CRC past `bytes` following bytes.
+inline std::uint32_t crc_shift(std::uint64_t bytes) noexcept {
+    static const auto powers = [] {  // x^(8 * 2^i)
+        std::array<std::uint32_t, 64> t{};
+        std::uint32_t power = 0x00800000U;
+        for (auto& p : t) {
+            p = power;
+            power = xport::crc32c_multiply(power, power);
+        }
+        return t;
+    }();
+    std::uint32_t result = 0x80000000U;  // x^0
+    for (unsigned bit = 0; bytes != 0U; bytes >>= 1U, ++bit)
+        if ((bytes & 1U) != 0U) result = result == 0x80000000U ? powers[bit] : gf_multiply(result, powers[bit]);
+    return result;
+}
+// crc(A || B) from crc(A), crc(B) and shift = crc_shift(|B|).
+inline std::uint32_t crc_append(std::uint32_t head, std::uint32_t tail, std::uint32_t shift) noexcept {
+    return gf_multiply(shift, head) ^ tail;
+}
+
+// CRC-32C of part_0 || part_1 || ... from the parts' CRCs and sizes (a striped message from its streams' digests):
+// one multiply per part after the first, no payload access. Zero parts: the CRC of the empty run.
+inline std::uint32_t crc_concat(std::span<const std::uint32_t> crcs, std::span<const std::size_t> bytes) noexcept {
+    std::uint32_t crc = 0;
+    for (std::size_t k = 0; k < crcs.size(); ++k) crc = k == 0U ? crcs[k] : crc_append(crc, crcs[k], crc_shift(bytes[k]));
+    return crc;
+}
+
+// What a verified exchange knows about its two messages without reading them again: the CRC-32C of everything sent
+// and of everything received, folded from the piece CRCs the links computed over the caller's own buffers.
+struct ExchangeDigests {
+    std::uint32_t tx_crc32c = 0;
+    std::uint32_t rx_crc32c = 0;
+    bool verified = false;  // every byte went through a link in place and both digests are complete
+};
+// The part of a transport that moves messages over integrity links (the USB4 host path). A layer above finds it with
+// dynamic_cast on its Transport; a transport without it keeps the checks of that layer unchanged.
+class VerifiedExchange {
+public:
+    // exchange() / exchange_eager() (eager_bytes as there, 0: none) that also reports the digests of `out` and `in`.
+    // `resendable`: `out` is kept until acknowledged whatever the transport's small-message policy (a record that
+    // closes a run of chunks must be as repairable as the chunks).
+    virtual void exchange_verified(std::span<const std::byte> out, std::span<std::byte> in, std::size_t eager_bytes,
+                                   ExchangeDigests* digests, bool resendable) = 0;
+    // The same exchange for a run of bulk chunks: it returns when `out` is handed to the driver and `in` has arrived,
+    // without waiting for the peer's acknowledgement of `out`. `out` is not copied: it must stay unchanged until
+    // settle_pipelined() returns. `last`: no further chunk follows before the settle (its acknowledgement is not delayed).
+    virtual void exchange_pipelined(std::span<const std::byte> out, std::span<std::byte> in, bool last, ExchangeDigests* digests) = 0;
+    // Every pipelined chunk is acknowledged by the peer (or the transport failed by name): the buffers are the caller's again.
+    virtual void settle_pipelined() = 0;
+    // The owner of the pipelined buffers is about to free them: after a failure (no settle) no thread of the transport
+    // reads them once this returns.
+    virtual void release_pipelined() noexcept = 0;
+
+protected:
+    ~VerifiedExchange() = default;
+};
+
 struct Options {
     std::size_t piece = std::size_t{256} << 10U;       // payload bytes per DATA unit
     std::chrono::milliseconds timeout{120000};         // no progress at all: the peer is gone
@@ -127,11 +215,19 @@ struct PeerAbort : Error {
 // The transport was aborted (another stream failed or the owner gave up): leave at once.
 struct Stopped {};
 
+// The sending thread and the receiving thread of a link count on separate cache lines.
 struct Counters {
-    std::atomic<std::uint64_t> pieces_out{0}, pieces_in{0}, bytes_out{0}, bytes_in{0}, resends{0}, resent_bytes{0},
-        crc_failures{0}, header_failures{0}, losses{0}, gaps{0}, duplicates{0}, nacks_out{0}, nacks_in{0}, ack_timeouts{0},
-        retained{0};
+    alignas(64) std::atomic<std::uint64_t> pieces_out{0};  // the send side's line starts here
+    std::atomic<std::uint64_t> bytes_out{0}, resends{0}, resent_bytes{0}, retained{0}, ack_timeouts{0};
+    alignas(64) std::atomic<std::uint64_t> pieces_in{0};  // the receive side's lines start here
+    std::atomic<std::uint64_t> bytes_in{0}, crc_failures{0}, header_failures{0}, losses{0}, gaps{0}, duplicates{0}, nacks_out{0},
+        nacks_in{0};
 };
+static_assert(sizeof(Counters) == 192 && offsetof(Counters, pieces_in) == 64);
+// A counter with one writer at a time (its side lock is held): no locked read-modify-write on the data path.
+inline void tally(std::atomic<std::uint64_t>& counter, std::uint64_t n = 1U) noexcept {
+    counter.store(counter.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);
+}
 
 class Link {
 public:
@@ -141,6 +237,7 @@ public:
         : fd_(fd), name_(std::move(name)), opt_(options), abort_(abort) {
         if (opt_.piece == 0U || opt_.piece > (std::size_t{1} << 30U)) opt_.piece = std::size_t{256} << 10U;
         if (opt_.attempts == 0U) opt_.attempts = 1U;
+        piece_shift_ = crc_shift(opt_.piece);
         discard_.resize(std::size_t{64} << 10U);
         last_rx_ = clock::now();
         last_ack_change_ = last_rx_;
@@ -182,32 +279,19 @@ public:
 
     // ---- Stepping interface (the transport's eager loop drives several links on one thread) ----
 
-    // Queues a message. Pieces go out with flag_ack (kept until acknowledged) when `retain` is set or when earlier
-    // pieces are still unacknowledged (their numbers must stay resendable in one run); otherwise without, and the
-    // caller's buffer is only read until send_written() (damage to such a piece is reported, not repaired).
+    // Queues a message. Pieces go out with flag_ack (kept until acknowledged) when `retain` is set or when a retained
+    // message is still queued ahead (the pieces from the oldest unacknowledged one on must stay resendable as one run: a
+    // resend round or a damage report that starts in a retained chunk also covers what follows it); otherwise without,
+    // and the caller's buffer is only read until send_written() (damage to such a piece is reported, not repaired).
     // `copy`: keep a copy at once (the caller's buffer is released when the call returns); without it a retained
     // message stays in the caller's buffer until keep_copies() (the blocking send does that before it returns).
+    //
+    // A message that is not retained is never copied. Alone on the link and at most one piece long it does not enter
+    // the queue either (the unit is built straight from the caller's buffer). A message not asked to be retained that
+    // arrives behind a retained one is retained with a copy taken here (it is small: the eager path), as before.
     void begin_send(std::span<const std::byte> message, bool retain, bool copy = false) {
         std::lock_guard lock(tx_mutex_);
-        sent_through_target_ = next_seq_;
-        if (message.empty()) return;
-        TxMessage m;
-        m.first = next_seq_;
-        m.pieces = (message.size() + opt_.piece - 1U) / opt_.piece;
-        m.ack = retain || !queue_.empty();
-        m.user = true;
-        m.data = message;
-        m.lazy = m.ack && !retain;  // nobody waits in this call for the ACK of a message that is not retained by it
-        if (copy && retain) m.lazy = true;  // eager copies: the call returns once written
-        if (m.ack && (copy || !retain)) {  // a small message (or one behind unacknowledged pieces): keep a copy now
-            m.owned.assign(message.begin(), message.end());
-            m.data = m.owned;
-            m.user = false;
-            counters_.retained.fetch_add(m.data.size(), std::memory_order_relaxed);
-        }
-        next_seq_ += m.pieces;
-        sent_through_target_ = next_seq_;
-        queue_.push_back(std::move(m));
+        begin_send_locked(message, retain, copy, false, false);
     }
     // Every piece of the last begun message was handed to the driver at least once.
     [[nodiscard]] bool send_written() {
@@ -216,13 +300,22 @@ public:
     }
     void begin_receive(std::span<std::byte> message) {
         std::lock_guard lock(rx_mutex_);
-        posted_ = message;
-        posted_on_ = !message.empty();
-        posted_complete_ = message.empty();
+        begin_receive_locked(message);
     }
     [[nodiscard]] bool received() {
         std::lock_guard lock(rx_mutex_);
         return posted_complete_;
+    }
+    // CRC-32C of the last begun message, folded from its piece CRCs (computed over the caller's buffer when each piece
+    // was first built). Empty until every piece was built once.
+    [[nodiscard]] std::optional<std::uint32_t> sent_digest() {
+        std::lock_guard lock(tx_mutex_);
+        return sent_digest_locked();
+    }
+    // CRC-32C of the last received message, folded from the CRCs of the accepted pieces (computed over the posted buffer).
+    [[nodiscard]] std::optional<std::uint32_t> received_digest() {
+        std::lock_guard lock(rx_mutex_);
+        return received_digest_locked();
     }
     // One non-blocking pass over both directions. need_rx: wait for the receive side lock (a receiver); else try it.
     // Returns whether any byte moved. Sets rx_busy() when another thread holds the receive side.
@@ -236,7 +329,7 @@ public:
             else if (!lock.try_lock() && rx_busy) *rx_busy = true;
             // While another thread of this link sleeps in poll() for input, it is the only reader (bytes taken here would
             // not wake it): this thread waits for its news (bump) instead.
-            if (lock.owns_lock() && !polling_.load()) moved |= pump_rx();
+            if (lock.owns_lock() && !polling_.load()) moved |= pump_rx(false);
         }
         moved |= step_tx();
         return moved;
@@ -283,6 +376,12 @@ public:
         std::lock_guard lock(tx_mutex_);
         return !queue_.empty();
     }
+    // events() for the service thread: 0 while a caller holds the send side (it drives the link itself).
+    [[nodiscard]] short service_events() {
+        std::unique_lock lock(tx_mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) return 0;
+        return static_cast<short>(POLLIN | (tx_pending() ? POLLOUT : 0));
+    }
     [[nodiscard]] int fd() const noexcept { return fd_; }
     // A calling thread drives this link (blocking send/receive, or the eager loop) while the guard lives: the service
     // thread leaves it alone.
@@ -305,6 +404,84 @@ public:
     [[nodiscard]] Use hold() noexcept { return Use(*this); }
     [[nodiscard]] bool in_use() const noexcept { return users_.load() > 0; }
 
+    // The eager loop's guard: a Use (the service thread keeps off) that also tries to own the link outright. A thread
+    // that both sends and receives on a link is its only data thread (the contract above); with both side locks held it
+    // is the only thread in the link at all, so one exchange costs two uncontended lock acquisitions per stream
+    // (try_lock: never a wait, never a lock order) and then no lock, no queue entry and no allocation: a one-piece
+    // message goes out in one writev() from the caller's buffer and comes in with one readv() into the posted one.
+    // The same protocol code runs underneath (step_tx / pump_rx), so repair, control units and error texts are those
+    // of the shared path. When another thread is inside the link (the service pass, a poller) the guard is a plain Use
+    // and every call takes the locks as before. release() gives the locks back before the caller sleeps in poll().
+    class Exclusive {
+    public:
+        // own: try to take the link outright (an exchange); false: a plain Use (a one-way call).
+        Exclusive(Link& l, bool own) noexcept : l_(&l) {
+            l_->users_.fetch_add(1);
+            if (own) (void)acquire();
+        }
+        Exclusive(const Exclusive&) = delete;
+        Exclusive& operator=(const Exclusive&) = delete;
+        ~Exclusive() {
+            release();
+            l_->users_.fetch_sub(1);
+            l_->bump();  // a thread that waited for this one's pump now pumps itself
+        }
+        [[nodiscard]] bool owned() const noexcept { return owned_; }
+        // A service pass that started before this guard may still be inside: a few tries, then the shared path.
+        bool acquire() noexcept {
+            if (owned_) return true;
+            for (unsigned attempt = 0; attempt < 256U; ++attempt) {
+                if (l_->tx_mutex_.try_lock()) {
+                    if (l_->rx_mutex_.try_lock()) {
+                        // A thread asleep in poll() on this descriptor is its only reader (progress() keeps that rule).
+                        if (!l_->polling_.load()) return owned_ = true;
+                        l_->rx_mutex_.unlock();
+                        l_->tx_mutex_.unlock();
+                        return false;
+                    }
+                    l_->tx_mutex_.unlock();
+                }
+#if defined(__x86_64__)
+                __builtin_ia32_pause();
+#endif
+            }
+            return false;
+        }
+        void release() noexcept {
+            if (!owned_) return;
+            owned_ = false;
+            l_->rx_mutex_.unlock();
+            l_->tx_mutex_.unlock();
+        }
+        void begin_send(std::span<const std::byte> message, bool retain, bool copy) {
+            if (owned_) l_->begin_send_locked(message, retain, copy, false, false);
+            else l_->begin_send(message, retain, copy);
+        }
+        void begin_receive(std::span<std::byte> message) {
+            if (owned_) l_->begin_receive_locked(message);
+            else l_->begin_receive(message);
+        }
+        // progress_eager(): one non-blocking pass over both directions, and the acknowledgement clock when nothing moved.
+        bool progress(bool need_rx) {
+            if (!owned_) return l_->progress_eager(need_rx);
+            if (l_->abort_ && l_->abort_->load(std::memory_order_acquire)) throw Stopped{};
+            bool moved = l_->pump_rx(true);
+            moved |= l_->step_tx_locked();
+            if (!moved) l_->check_ack_timeout_locked();
+            return moved;
+        }
+        [[nodiscard]] bool send_written() { return owned_ ? l_->written_through_ >= l_->sent_through_target_ : l_->send_written(); }
+        [[nodiscard]] bool received() { return owned_ ? l_->posted_complete_ : l_->received(); }
+        [[nodiscard]] std::optional<std::uint32_t> sent_digest() { return owned_ ? l_->sent_digest_locked() : l_->sent_digest(); }
+        [[nodiscard]] std::optional<std::uint32_t> received_digest() {
+            return owned_ ? l_->received_digest_locked() : l_->received_digest();
+        }
+
+    private:
+        Link* l_;
+        bool owned_ = false;
+    };
+
     // ---- Blocking interface (stream threads, the open probe) ----
 
     // Returns once every piece is acknowledged, or after the linger with a copy of what is not (bounded by retain_cap).
@@ -324,7 +501,7 @@ public:
             if (clock::now() >= linger_end) {
                 std::lock_guard lock(tx_mutex_);
                 if (retained_bytes() + message.size() <= opt_.retain_cap) {
-                    keep_copies();
+                    keep_copies(false);
                     break;
                 }
             }
@@ -332,7 +509,9 @@ public:
         }
         std::lock_guard lock(tx_mutex_);
         release_acked();
-        keep_copies();  // whatever is still user-backed (acknowledged meanwhile or not) must not outlive the call
+        // Whatever of this call is still user-backed (acknowledged meanwhile or not) must not outlive it. Pipelined
+        // chunks queued ahead are not this call's: they stay in their owner's slab until settle() (never copied here).
+        keep_copies(false);
     }
     void receive(std::span<std::byte> message) {
         if (message.empty()) return;
@@ -345,16 +524,69 @@ public:
             if (!step_tx()) wait_io(POLLOUT, std::chrono::milliseconds(1));
         }
     }
+    // A bulk chunk of a run: returns once every piece is handed to the driver, without the acknowledgement wait of
+    // send() and without a copy. The message stays resendable from the caller's buffer (pinned there: no later call
+    // on this link copies it), which must not change until settle() returns. Its acknowledgement rides on the peer's
+    // next unit (flag_lazy) unless this is the `last` chunk before the settle.
+    void send_pipelined(std::span<const std::byte> message, bool last) {
+        if (message.empty()) return;
+        const auto use = hold();
+        {
+            std::lock_guard lock(tx_mutex_);
+            begin_send_locked(message, true, false, !last, true);
+        }
+        auto deadline = clock::now() + opt_.timeout;
+        while (!send_written()) wait_round(false, deadline, "write");
+    }
+    // Every piece handed over so far is acknowledged (a named error after the no-progress timeout): nothing of this link
+    // refers to a send_pipelined() buffer any more.
+    void settle() {
+        const auto use = hold();
+        std::uint64_t end = 0;
+        {
+            std::lock_guard lock(tx_mutex_);
+            end = retained_end_;  // a later message without flag_ack is never acknowledged on its own
+        }
+        auto deadline = clock::now() + opt_.timeout;
+        for (;;) {
+            {
+                std::lock_guard lock(ctl_mutex_);
+                if (acked_ >= end) break;
+            }
+            wait_round(false, deadline, "acknowledgement");
+        }
+        std::lock_guard lock(tx_mutex_);
+        release_acked();
+        // Every piece is acknowledged. A chunk can still be queued for the length of one unit (a resend of it is being
+        // written): that remainder is copied, so nothing refers to the caller's buffer after this returns.
+        keep_copies(true);
+    }
     // Something for the transport's service thread: retained pieces (ACKs to read, a lost tail to resend), control
-    // units to write, or a resend the peer asked for.
-    [[nodiscard]] bool needs_service() { return !in_use() && (control_pending() || retaining()); }
+    // units to write, or a resend the peer asked for. A link whose send side is held is being driven: not now.
+    [[nodiscard]] bool needs_service() {
+        if (in_use()) return false;
+        if (control_pending()) return true;
+        std::unique_lock lock(tx_mutex_, std::try_to_lock);
+        return lock.owns_lock() && !queue_.empty();
+    }
     // Non-blocking: acknowledgements and requests for retained pieces, so a peer that waits for a resend gets it even
     // when this rank's next transfers use other streams. Links a calling thread is driving are left to it (a second
     // reader would take the bytes that thread waits for in poll()).
     void service() {
-        if (in_use() || (!retaining() && !control_pending())) return;
-        (void)progress(false);
-        check_ack_timeout();
+        if (!needs_service()) return;
+        // An eager caller that arrived meanwhile owns both sides for its whole exchange: the link is left to it
+        // (try_lock, so this thread goes on to the other links instead of waiting here).
+        {
+            std::unique_lock lock(rx_mutex_, std::try_to_lock);
+            if (!lock.owns_lock()) return;
+            if (abort_ && abort_->load(std::memory_order_acquire)) throw Stopped{};
+            if (!polling_.load()) (void)pump_rx(false);
+        }
+        std::unique_lock lock(tx_mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) return;
+        if (abort_ && abort_->load(std::memory_order_acquire)) throw Stopped{};
+        (void)step_tx_locked();
+        check_ack_timeout_locked();
     }
     // Before close: give the peer the retained pieces it still needs (bounded).
     void drain(std::chrono::milliseconds budget) noexcept {
@@ -391,15 +623,16 @@ public:
             std::lock_guard lock(ctl_mutex_);
             acked = acked_;
         }
-        {
-            std::lock_guard lock(tx_mutex_);
+        // A report never waits for a thread that is driving the link (an eager exchange owns both sides).
+        if (std::unique_lock lock(tx_mutex_, std::try_to_lock); lock.owns_lock())
             out << "tx next " << next_seq_ << " cursor " << send_seq_ << " acked " << acked << " queued " << queue_.size();
-        }
-        {
-            std::lock_guard lock(rx_mutex_);
+        else
+            out << "tx next " << next_seq_ << " acked " << acked << " (send side busy)";
+        if (std::unique_lock lock(rx_mutex_, std::try_to_lock); lock.owns_lock())
             out << ", rx expected " << expected_ << " mode " << (mode_ == Mode::header ? "header" : mode_ == Mode::payload ? "payload" : "scan")
                 << (parked_ ? " parked" : "");
-        }
+        else
+            out << ", rx (receive side busy)";
         return out.str();
     }
 
@@ -410,6 +643,7 @@ private:
         std::span<const std::byte> data;
         std::vector<std::byte> owned;
         bool ack = false, user = false, lazy = false;
+        bool pinned = false;  // a pipelined chunk: stays in the caller's buffer until settle() (keep_copies(false) skips it)
     };
     struct TxUnit {
         std::array<Unit, 2> heads{};  // [0] a lazy ACK riding in front (when nheads == 2), then the unit's header
@@ -423,8 +657,73 @@ private:
 
     [[noreturn]] void fail(const std::string& what) const { throw Error("usb4 stream " + name_ + ": " + what); }
     std::string piece_text(std::uint64_t seq) const { return "piece " + std::to_string(seq); }
+    [[noreturn]] void fail_unrepairable(std::uint64_t seq) const {
+        fail("the peer lost or received damaged " + piece_text(seq) +
+             " of a small message sent without a copy (not repairable; STRIX_DIST_USB4_EAGER=0 sends every message resendable)");
+    }
 
     // ---- send side (tx_mutex_ held) ----
+    // `lazy_retained`, `pinned`: send_pipelined() (the acknowledgement may ride on the peer's next unit; the message is
+    // never copied before settle()).
+    void begin_send_locked(std::span<const std::byte> message, bool retain, bool copy, bool lazy_retained, bool pinned) {
+        sent_through_target_ = next_seq_;
+        tx_digest_ = 0;
+        tx_digest_first_ = tx_digest_next_ = tx_digest_end_ = next_seq_;
+        if (message.empty()) return;
+        // Acknowledged messages leave now: a queue that only looks busy (its ACK arrived, nothing was written since)
+        // must not make this message wait for an acknowledgement of its own.
+        release_acked();
+        const std::uint64_t pieces = (message.size() + opt_.piece - 1U) / opt_.piece;
+        tx_digest_end_ = next_seq_ + pieces;
+        // Behind a retained message that is still queued (unacknowledged, or its acknowledgement not yet seen) nothing
+        // goes out unretained: a damage report or a resend round that starts in that message runs through this one too,
+        // and it must be there to send again. The copy is taken now; nobody waits for its acknowledgement here.
+        bool behind_retained = false;
+        if (!retain)
+            for (const auto& q : queue_) behind_retained |= q.ack;
+        if (behind_retained) {
+            retain = true;
+            copy = true;
+        }
+        if (!retain && !copy && pieces == 1U && queue_.empty() && send_seq_ == next_seq_ && !direct_on_) {
+            direct_ = message;  // step_tx builds the unit at its next unit boundary, after pending control
+            direct_seq_ = next_seq_;
+            direct_on_ = true;
+            next_seq_ += 1U;
+            sent_through_target_ = next_seq_;
+            return;
+        }
+        TxMessage m;
+        m.first = next_seq_;
+        m.pieces = pieces;
+        m.ack = retain;
+        m.user = true;
+        m.data = message;
+        m.lazy = (copy && retain) || lazy_retained;  // eager copies and pipelined chunks: the call returns once written
+        m.pinned = pinned;
+        if (retain && copy) {  // a small resendable message: keep a copy now (the caller's buffer is released at return)
+            m.owned.assign(message.begin(), message.end());
+            m.data = m.owned;
+            m.user = false;
+            m.pinned = false;
+            tally(counters_.retained, m.data.size());
+        }
+        next_seq_ += m.pieces;
+        sent_through_target_ = next_seq_;
+        if (m.ack) retained_end_ = next_seq_;
+        queue_.push_back(std::move(m));
+    }
+    [[nodiscard]] std::optional<std::uint32_t> sent_digest_locked() const {
+        if (tx_digest_next_ != tx_digest_end_) return std::nullopt;
+        return tx_digest_;
+    }
+    // The CRC of a piece about to be sent joins the digest of the last begun message the first time the piece is built
+    // (a resend of it, or of an older message, changes nothing).
+    void fold_sent(std::uint64_t seq, std::uint32_t crc, std::size_t bytes) {
+        if (seq != tx_digest_next_ || seq >= tx_digest_end_) return;
+        tx_digest_ = seq == tx_digest_first_ ? crc : crc_append(tx_digest_, crc, bytes == opt_.piece ? piece_shift_ : crc_shift(bytes));
+        ++tx_digest_next_;
+    }
     bool tx_pending() const {
         return cur_.busy || send_seq_ < next_seq_ || ctl_ack_out_.load(std::memory_order_relaxed) ||
                ctl_nack_out_.load(std::memory_order_relaxed) || ctl_resend_.load(std::memory_order_relaxed);
@@ -447,21 +746,24 @@ private:
             if (!m.user) total += m.data.size();
         return total;
     }
-    // Copies every user-backed message still queued (the caller's buffer is about to be released).
-    void keep_copies() {
+    // Copies every user-backed message still queued (the caller's buffer is about to be released). Pinned messages
+    // (pipelined chunks) belong to another caller's buffer, which outlives this call: only settle() (`unpin`) takes them.
+    void keep_copies(bool unpin) {
         for (auto& m : queue_) {
-            if (!m.user) continue;
+            if (!m.user || (m.pinned && !unpin)) continue;
+            m.pinned = false;
             const auto* old_begin = m.data.data();
             m.owned.assign(m.data.begin(), m.data.end());
             m.data = m.owned;
             m.user = false;
-            counters_.retained.fetch_add(m.data.size(), std::memory_order_relaxed);
+            tally(counters_.retained, m.data.size());
             if (cur_.busy && cur_.data && !cur_.payload.empty() && cur_.payload.data() >= old_begin &&
                 cur_.payload.data() < old_begin + m.owned.size())
                 cur_.payload = std::span<const std::byte>(m.owned.data() + (cur_.payload.data() - old_begin), cur_.payload.size());
         }
     }
     void release_acked() {
+        if (queue_.empty()) return;
         std::uint64_t acked = 0;
         {
             std::lock_guard lock(ctl_mutex_);
@@ -487,14 +789,31 @@ private:
 
     void advance_written(std::uint64_t seq) {
         written_through_ = std::max(written_through_, seq + 1U);
-        if (written_through_ >= next_seq_) {
+        // The acknowledgement clock starts when the tail is written; it only runs while something is queued.
+        if (written_through_ >= next_seq_ && !queue_.empty()) {
             std::lock_guard c(ctl_mutex_);
             last_ack_change_ = clock::now();
+        }
+    }
+    // A pending lazy ACK rides in front of the DATA unit just started, in the same writev.
+    void ride_lazy_ack() {
+        if (!ctl_lazy_ack_.load(std::memory_order_acquire)) return;
+        std::lock_guard c(ctl_mutex_);
+        if (ctl_lazy_ack_.exchange(false, std::memory_order_acq_rel)) {
+            Unit a;
+            a.kind = kind_ack;
+            a.seq = lazy_value_;
+            cur_.heads[1] = cur_.heads[0];
+            cur_.heads[0] = sealed(a);
+            cur_.nheads = 2;
         }
     }
 
     bool step_tx() {
         std::lock_guard lock(tx_mutex_);
+        return step_tx_locked();
+    }
+    bool step_tx_locked() {
         bool moved = false;
         for (;;) {
             if (cur_.busy) {
@@ -525,8 +844,8 @@ private:
                 cur_.busy = false;
                 bump();  // a writer waiting for send_written() while another thread wrote its unit
                 if (cur_.data) {
-                    counters_.pieces_out.fetch_add(1, std::memory_order_relaxed);
-                    counters_.bytes_out.fetch_add(cur_.payload.size(), std::memory_order_relaxed);
+                    tally(counters_.pieces_out);
+                    tally(counters_.bytes_out, cur_.payload.size());
                     advance_written(cur_.seq);
                 }
                 release_acked();
@@ -576,14 +895,12 @@ private:
                     ctl_resend_.store(false, std::memory_order_release);
                 }
                 if (from > next_seq_) fail("the peer asks for " + piece_text(from) + ", beyond the last sent (" + std::to_string(next_seq_.load()) + ")");
-                if (from < next_seq_ && !find(from))
-                    fail("the peer lost or received damaged " + piece_text(from) +
-                         " of a small message sent without a copy (not repairable; STRIX_DIST_USB4_EAGER=0 sends every message resendable)");
+                if (from < next_seq_ && !find(from)) fail_unrepairable(from);
                 if (from < next_seq_) {
                     const auto* m = find(from);
-                    if (!m->ack)
-                        fail("the peer lost or received damaged " + piece_text(from) +
-                             " of a small message sent without a copy (not repairable; STRIX_DIST_USB4_EAGER=0 sends every message resendable)");
+                    // Everything from `from` on is sent again. A retained message only has retained messages behind it
+                    // (begin_send_locked), so the whole span is resendable when its first piece is.
+                    if (!m->ack) fail_unrepairable(from);
                     if (damage && ++attempts_[from] > opt_.attempts)
                         fail(piece_text(from) + " still damaged after " + std::to_string(opt_.attempts) + " resends (the link loses data steadily)");
                 }
@@ -593,13 +910,32 @@ private:
                 u.seq = from;
                 start_unit(sealed(u), {}, false, 0);
                 if (from < send_seq_) {
-                    std::uint64_t bytes = 0;
+                    std::uint64_t bytes = 0, pieces = 0;
                     for (auto s = from; s < send_seq_; ++s)
-                        if (const auto* m = find(s)) bytes += piece_span(*m, s).size();
-                    counters_.resends.fetch_add(send_seq_ - from, std::memory_order_relaxed);
-                    counters_.resent_bytes.fetch_add(bytes, std::memory_order_relaxed);
+                        if (const auto* m = find(s)) {
+                            bytes += piece_span(*m, s).size();
+                            ++pieces;
+                        }
+                    tally(counters_.resends, pieces);
+                    tally(counters_.resent_bytes, bytes);
                     send_seq_ = from;
                 }
+                continue;
+            }
+            if (direct_on_ && send_seq_ == direct_seq_) {
+                // A one-piece message alone on the link, not retained: the unit comes straight from the caller's buffer.
+                Unit u;
+                u.kind = kind_data;
+                u.seq = send_seq_;
+                u.message = direct_.size();
+                u.size = static_cast<std::uint32_t>(direct_.size());
+                u.payload_crc = crc32c(direct_);  // the vector (VPCLMULQDQ) provider from 1 KiB where the CPU has it
+                fold_sent(send_seq_, u.payload_crc, direct_.size());
+                start_unit(sealed(u), direct_, true, send_seq_);
+                ride_lazy_ack();
+                direct_on_ = false;
+                direct_ = {};
+                ++send_seq_;
                 continue;
             }
             if (send_seq_ < next_seq_) {
@@ -613,7 +949,8 @@ private:
                 u.message = m->data.size();
                 u.offset = (send_seq_ - m->first) * opt_.piece;
                 u.size = static_cast<std::uint32_t>(payload.size());
-                u.payload_crc = crc32c(payload);
+                u.payload_crc = crc32c(payload);  // the vector (VPCLMULQDQ) provider from 1 KiB where the CPU has it
+                fold_sent(send_seq_, u.payload_crc, payload.size());
                 const auto it = attempts_.find(send_seq_);
                 u.attempt = it == attempts_.end() ? 0U : it->second;
                 if (integrity_fault_ && m->ack) {
@@ -630,17 +967,7 @@ private:
                     u.payload_crc ^= 1U;
                 }
                 start_unit(sealed(u), payload, true, send_seq_);
-                if (ctl_lazy_ack_.load(std::memory_order_acquire)) {  // a pending lazy ACK rides in front, same writev
-                    std::lock_guard c(ctl_mutex_);
-                    if (ctl_lazy_ack_.exchange(false, std::memory_order_acq_rel)) {
-                        Unit a;
-                        a.kind = kind_ack;
-                        a.seq = lazy_value_;
-                        cur_.heads[1] = cur_.heads[0];
-                        cur_.heads[0] = sealed(a);
-                        cur_.nheads = 2;
-                    }
-                }
+                ride_lazy_ack();
                 ++send_seq_;
                 continue;
             }
@@ -662,6 +989,17 @@ private:
     }
 
     // ---- receive side (rx_mutex_ held) ----
+    void begin_receive_locked(std::span<std::byte> message) {
+        posted_ = message;
+        posted_on_ = !message.empty();
+        posted_complete_ = message.empty();
+        rx_digest_ = 0;
+        rx_digest_complete_ = message.empty();
+    }
+    [[nodiscard]] std::optional<std::uint32_t> received_digest_locked() const {
+        if (!rx_digest_complete_) return std::nullopt;
+        return rx_digest_;
+    }
     // Bytes already read but not yet parsed (after a scan) come first.
     long read_some(std::byte* into, std::size_t size) {
         if (carry_pos_ < carry_.size()) {
@@ -701,7 +1039,7 @@ private:
         scan_since_ = clock::now();
         if (++nack_rounds_ > opt_.attempts + 2U)
             fail("cannot repair " + piece_text(expected_) + " after " + std::to_string(nack_rounds_ - 1U) + " requests (last: " + why + ")");
-        counters_.nacks_out.fetch_add(1, std::memory_order_relaxed);
+        tally(counters_.nacks_out);
         std::lock_guard c(ctl_mutex_);
         nack_seq_ = expected_;
         nack_epoch_ = rx_epoch_;
@@ -716,7 +1054,7 @@ private:
                 ack_wait_ = opt_.ack;
             }
         } else if (u.kind == kind_nack) {
-            counters_.nacks_in.fetch_add(1, std::memory_order_relaxed);
+            tally(counters_.nacks_in);
             std::lock_guard c(ctl_mutex_);
             if (!ctl_resend_.load(std::memory_order_relaxed) || u.seq < resend_from_) resend_from_ = u.seq;
             resend_damage_ = true;
@@ -776,7 +1114,9 @@ private:
         }
         return moved;
     }
-    bool pump_rx() {
+    // `owner`: the caller owns the whole link (Exclusive) and waits for the posted message only: once that is complete
+    // it returns instead of asking the driver for the unit after it (a read that would come back empty).
+    bool pump_rx(bool owner) {
         bool moved = false;
         // Silence only counts while somebody watches: after a gap without pumping, the loss clocks restart.
         const auto entered = clock::now();
@@ -808,7 +1148,7 @@ private:
                 hdone_ = 0;
                 if (spec) settle_speculation(spec, spec_at);
                 if (!valid(hbuf_)) {
-                    counters_.header_failures.fetch_add(1, std::memory_order_relaxed);
+                    tally(counters_.header_failures);
                     const std::span<const std::byte> bytes(reinterpret_cast<const std::byte*>(&hbuf_) + 1, sizeof(Unit) - 1U);
                     start_scan(bytes, "bad unit header");
                     continue;
@@ -824,20 +1164,20 @@ private:
                 }
                 unit_ = hbuf_;
                 if (unit_.seq < expected_) {  // a resend of a piece already accepted (its ACK was late or lost)
-                    counters_.duplicates.fetch_add(1, std::memory_order_relaxed);
+                    tally(counters_.duplicates);
                     discarding_ = true;
                     pdone_ = 0;
                     mode_ = Mode::payload;
                     continue;
                 }
                 if (unit_.seq > expected_) {
-                    counters_.gaps.fetch_add(1, std::memory_order_relaxed);
+                    tally(counters_.gaps);
                     start_scan({}, "a piece is missing");
                     continue;
                 }
                 if (in_size_ == 0U) {
                     if (unit_.offset != 0U) {
-                        counters_.gaps.fetch_add(1, std::memory_order_relaxed);
+                        tally(counters_.gaps);
                         start_scan({}, "a message started mid-way");
                         continue;
                     }
@@ -867,8 +1207,9 @@ private:
                 continue;
             }
             const auto piece = std::span<const std::byte>(posted_.data() + unit_.offset, unit_.size);
-            if (crc32c(piece) != unit_.payload_crc) {
-                counters_.crc_failures.fetch_add(1, std::memory_order_relaxed);
+            const auto piece_crc = crc32c(piece);  // the vector (VPCLMULQDQ) provider from 1 KiB where the CPU has it
+            if (piece_crc != unit_.payload_crc) {
+                tally(counters_.crc_failures);
                 if (!(unit_.flags & flag_ack))  // the sender kept no copy: say so now instead of asking in vain
                     fail("damaged " + piece_text(unit_.seq) + " (payload CRC) of a small message sent without a copy: not repairable "
                          "(STRIX_DIST_USB4_SMALL_RESEND=0)");
@@ -877,20 +1218,26 @@ private:
             }
             ++expected_;
             nack_rounds_ = 0;
+            // The accepted piece's CRC (computed here, over the posted buffer) joins the digest of the message.
+            rx_digest_ = in_done_ == 0U ? piece_crc
+                                        : crc_append(rx_digest_, piece_crc, unit_.size == opt_.piece ? piece_shift_ : crc_shift(unit_.size));
             in_done_ += unit_.size;
-            counters_.pieces_in.fetch_add(1, std::memory_order_relaxed);
-            counters_.bytes_in.fetch_add(unit_.size, std::memory_order_relaxed);
-            if (in_done_ == in_size_) {
+            tally(counters_.pieces_in);
+            tally(counters_.bytes_in, unit_.size);
+            const bool complete = in_done_ == in_size_;
+            if (complete) {
                 in_size_ = 0;
                 in_done_ = 0;
                 posted_complete_ = true;
                 posted_on_ = false;
+                rx_digest_complete_ = true;
             }
             if (unit_.flags & flag_ack) {
                 if (unit_.flags & flag_lazy) lazy_ack();
                 else request_ack();
             }
             bump();
+            if (owner && complete && carry_pos_ >= carry_.size()) return moved;
         }
     }
     // Reads (the rest of) a unit header. With a receive posted and nothing carried over, one readv also reads what follows
@@ -933,7 +1280,7 @@ private:
             in_size_ = unit_.message;
             in_done_ = 0;
         } else if (unit_.message != in_size_ || unit_.offset != in_done_) {
-            counters_.gaps.fetch_add(1, std::memory_order_relaxed);
+            tally(counters_.gaps);
             start_scan({}, "a piece out of place");
             return false;
         }
@@ -946,7 +1293,7 @@ private:
     bool check_loss(bool moved) {
         const bool mid_unit = (mode_ == Mode::header && hdone_ > 0U) || mode_ == Mode::payload;
         if (!moved && mid_unit && clock::now() - last_rx_ > opt_.loss) {
-            counters_.losses.fetch_add(1, std::memory_order_relaxed);
+            tally(counters_.losses);
             hdone_ = 0;
             discarding_ = false;
             start_scan({}, "a unit stopped arriving (lost frame)");
@@ -975,9 +1322,16 @@ private:
             if (queue_.empty() || send_seq_ < next_seq_.load() || cur_.busy) return;
             first = queue_.front().first;  // pieces before it left the queue: written without a copy, or acknowledged
         }
+        arm_ack_resend(first);
+    }
+    void check_ack_timeout_locked() {  // tx_mutex_ held
+        if (queue_.empty() || send_seq_ < next_seq_.load() || cur_.busy) return;
+        arm_ack_resend(queue_.front().first);
+    }
+    void arm_ack_resend(std::uint64_t first) {
         std::lock_guard c(ctl_mutex_);
         if (acked_ >= next_seq_.load() || clock::now() - last_ack_change_ < ack_wait_) return;
-        counters_.ack_timeouts.fetch_add(1, std::memory_order_relaxed);
+        counters_.ack_timeouts.fetch_add(1, std::memory_order_relaxed);  // under ctl_mutex_, from either side
         last_ack_change_ = clock::now();
         ack_wait_ = std::min(ack_wait_ * 2, opt_.timeout);
         const auto from = std::max(acked_, first);
@@ -1037,23 +1391,35 @@ private:
         ctl_cv_.notify_all();
     }
 
+    // Read-mostly after construction.
     int fd_;
     std::string name_;
     Options opt_;
     const std::atomic<bool>* abort_ = nullptr;
-    Counters counters_;
+    std::uint32_t piece_shift_ = 0;  // crc_shift(opt_.piece)
+    Counters counters_;              // its own two lines (send side, receive side)
+
+    // The four zones below start on their own cache line: a link's sender and receiver are different threads on the
+    // striped path, and the control and waiting words are touched by both.
 
     // send side (tx_mutex_)
-    std::mutex tx_mutex_;
+    alignas(64) std::mutex tx_mutex_;
     std::deque<TxMessage> queue_;
     std::atomic<std::uint64_t> next_seq_{0};
     std::uint64_t send_seq_ = 0, written_through_ = 0, sent_through_target_ = 0, tx_epoch_ = 0;
     std::map<std::uint64_t, unsigned> attempts_;
     TxUnit cur_;
     clock::time_point last_tx_{};
+    std::span<const std::byte> direct_;  // a one-piece message that goes out without a queue entry (begin_send_locked)
+    std::uint64_t direct_seq_ = 0;
+    bool direct_on_ = false;
+    std::uint64_t retained_end_ = 0;     // one past the last piece sent with flag_ack
+    // digest of the last begun message: pieces [first, end), folded through next
+    std::uint64_t tx_digest_first_ = 0, tx_digest_next_ = 0, tx_digest_end_ = 0;
+    std::uint32_t tx_digest_ = 0;
 
     // control (ctl_mutex_, leaf)
-    std::mutex ctl_mutex_;
+    alignas(64) std::mutex ctl_mutex_;
     std::condition_variable ctl_cv_;
     std::atomic<bool> ctl_ack_out_{false}, ctl_nack_out_{false}, ctl_resend_{false}, ctl_lazy_ack_{false};
     std::uint64_t acked_ = 0, ack_value_ = 0, nack_seq_ = 0, nack_epoch_ = 0, resend_from_ = 0, lazy_value_ = 0;
@@ -1063,12 +1429,14 @@ private:
     std::chrono::milliseconds ack_wait_{opt_.ack};
 
     // waiting (wait_round): change counter, the poll() owner flag, sleepers on ctl_cv_, threads driving the link
-    std::atomic<std::uint64_t> gen_{0};
+    alignas(64) std::atomic<std::uint64_t> gen_{0};
     std::atomic<bool> polling_{false};
     std::atomic<int> waiters_{0}, users_{0};
 
     // receive side (rx_mutex_)
-    std::mutex rx_mutex_;
+    alignas(64) std::mutex rx_mutex_;
+    std::uint32_t rx_digest_ = 0;  // digest of the message being received (complete: of the last received one)
+    bool rx_digest_complete_ = false;
     Mode mode_ = Mode::header;
     Unit hbuf_{}, unit_{};
     std::size_t hdone_ = 0, pdone_ = 0;

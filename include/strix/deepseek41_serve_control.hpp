@@ -57,6 +57,14 @@ using Frame = pair::ControlFrame<512>;
 inline constexpr std::size_t kControlFields = offsetof(Control, extra_rows);
 static_assert(kControlFields == 512U);
 
+// Rows of the extension exchange at an agreed step row limit: the rows past max_rows up to the limit, so a limit of
+// qualified_max_rows keeps its 8-row (64-byte) extension whatever extended_max_rows is.
+[[nodiscard]] constexpr std::size_t extension_rows(std::uint32_t row_limit) noexcept {
+    return row_limit <= BatchForward::max_rows ? 0U : std::min(row_limit, BatchForward::extended_max_rows) - BatchForward::max_rows;
+}
+static_assert(extension_rows(BatchForward::qualified_max_rows) * sizeof(BatchRow) == 64U);
+static_assert(extension_rows(BatchForward::extended_max_rows) == std::size(Control{}.extra_rows));
+
 template<class Wire>
 Frame::Block exchange_frame(Control out, const pair::Lockstep& lock, Wire&& wire) {
     pair::ControlChannel::stamp(out, lock.header());
@@ -76,8 +84,10 @@ Control accept_frame(const Control& out, const Frame::Block& received, std::uint
         const auto rows = std::max(out.rows, in.rows);
         if (rows > BatchForward::extended_max_rows || rows > row_limit)
             throw pair::ProtocolError("control channel: step row limit differs");
-        if (rows > BatchForward::max_rows)
-            wire(std::as_bytes(std::span(out.extra_rows)), std::as_writable_bytes(std::span(in.extra_rows)));
+        if (rows > BatchForward::max_rows) {
+            const std::size_t extra = extension_rows(row_limit);
+            wire(std::as_bytes(std::span(out.extra_rows).first(extra)), std::as_writable_bytes(std::span(in.extra_rows).first(extra)));
+        }
     });
     return in;
 }

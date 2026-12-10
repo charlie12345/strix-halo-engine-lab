@@ -533,6 +533,92 @@ struct PackHeadRows {
     }
 };
 
+// Ragged head rows of a cohort pass: lane l proposes depth(l) rows (its live picks), packed contiguously in lane
+// order, so the head and the top-k run over total() rows instead of lanes * depth. A by-value launch argument.
+struct RaggedHeadLayout {
+    static constexpr unsigned capacity = 64U;  // lanes of one pass
+    std::uint16_t first[capacity + 1U];        // lane l's packed rows are [first[l], first[l + 1])
+    unsigned lanes;
+
+    [[nodiscard]] STRIX_DFLASH_HD unsigned total() const { return first[lanes]; }
+    [[nodiscard]] STRIX_DFLASH_HD unsigned depth(unsigned lane) const {
+        return static_cast<unsigned>(first[lane + 1U]) - static_cast<unsigned>(first[lane]);
+    }
+    // The lane that owns packed row `row` (row < total()).
+    [[nodiscard]] STRIX_DFLASH_HD unsigned lane_of(unsigned row) const {
+        unsigned lo = 0U, hi = lanes;
+        while (hi - lo > 1U) {
+            const unsigned mid = lo + (hi - lo) / 2U;
+            if (first[mid] <= row) lo = mid;
+            else hi = mid;
+        }
+        return lo;
+    }
+};
+
+// depths[l] <= max_depth rows per lane. False when the lanes or the rows do not fit the layout.
+template <class Depths>
+[[nodiscard]] inline bool make_ragged_head_layout(const Depths& depths, unsigned max_depth, RaggedHeadLayout& out) {
+    out = {};
+    unsigned total = 0U, lane = 0U;
+    for (const auto depth : depths) {
+        if (lane == RaggedHeadLayout::capacity || depth > max_depth) return false;
+        out.first[lane++] = static_cast<std::uint16_t>(total);
+        total += static_cast<unsigned>(depth);
+        if (total > 0xffffU) return false;
+    }
+    out.first[lane] = static_cast<std::uint16_t>(total);
+    out.lanes = lane;
+    return lane != 0U;
+}
+
+// PackHeadRows with a depth per lane: packed row r of lane l reads block row r + 1 of that lane's block.
+struct PackRaggedHeadRows {
+    const float* blocks;
+    float* output;
+    RaggedHeadLayout layout;
+    unsigned block, width;
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        const auto row = static_cast<unsigned>(i / width);
+        const auto lane = layout.lane_of(row);
+        const auto source = std::size_t{lane} * block + (row - layout.first[lane]) + 1U;
+        output[i] = blocks[source * width + i % width];
+    }
+};
+
+// Per-row records of the packed rows back into the uniform [lane][depth] layout the selector and the paths read.
+// Rows past a lane's depth take `fill` (finite scores and a valid id: they are never read as picks).
+template <class T>
+struct ScatterRaggedRows {
+    const T* packed;   // [layout.total()][width]
+    T* uniform;        // [lanes][depth][width]
+    RaggedHeadLayout layout;
+    unsigned depth, width;
+    T fill;
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        const auto row = static_cast<unsigned>(i / width);
+        const auto lane = row / depth, step = row % depth;
+        uniform[i] = step < layout.depth(lane)
+            ? packed[(std::size_t{layout.first[lane]} + step) * width + i % width] : fill;
+    }
+};
+
+// After the paths of a ragged pass: rows past a lane's depth (its LaneRequest::count) hold pick 0 and confidence 0,
+// as BatchPaths writes them for a lane of count 0. The scattered fill rows would otherwise carry the selector's
+// probability of a fill candidate (1 / K, or 1 with one candidate). Element i is row i of [lanes][depth].
+struct ClearDeadRows {
+    std::uint32_t* picks;
+    float* confidence;
+    RaggedHeadLayout layout;
+    unsigned depth;
+    STRIX_DFLASH_HD void operator()(std::size_t i) const {
+        const auto row = static_cast<unsigned>(i);
+        if (row % depth < layout.depth(row / depth)) return;
+        picks[i] = 0U;
+        confidence[i] = 0.0F;
+    }
+};
+
 struct AddRound {
     float* x;
     const float* branch;

@@ -73,6 +73,12 @@ struct Qpf2kInjectNormTestViews {
     bool norm_only = false;            // norm existing streams, without inject/combine
     std::int8_t* down_codes = nullptr;
     float* down_deltas = nullptr;
+    // PF-2 fused merge (qpf2k_launch_inject_merge_norm): non-null rawdots replaces `routed` by the routed top-k merge of
+    // [rows][top_k][hidden] slots (FP32, or BF16 words with rawdots_bf16) and route weights (row stride in bytes).
+    const void* rawdots = nullptr; bool rawdots_bf16 = false, merge_h32 = false;
+    const float* route_weights = nullptr; std::uint64_t route_weights_stride = 0;
+    const unsigned* merge_status = nullptr; const unsigned* merge_csr_status = nullptr; unsigned* merge_status_or = nullptr;
+    std::uint32_t top_k = 0;
 };
 void enqueue_qpf2k_inject_norm_test(const HipHyperMixLauncherConfig& config, const Qpf2kInjectNormTestViews& views, bool reference,
     hipStream_t stream);

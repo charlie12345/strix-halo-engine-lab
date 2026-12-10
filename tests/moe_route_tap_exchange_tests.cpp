@@ -92,17 +92,38 @@ int main() {
         check(route_tap_exchange(tap, c, 0, 2, 3, 10, ids.data(), w.data()), "replay reports a change");
         check(ids == ref_ids && w == ref_w, "replay writes the recorded ids and weights to the device");
         check(c.to_device_calls == 2 && c.waits == 2, "replay: one read wait + one write wait");
-        // a call whose shape differs from the record is refused before anything is written
+        // A call that is not the record's next one is refused before anything is written: the record continues with
+        // layer 1, the arm calls layer 0 again. (Another row count of the SAME layer is a split of the same token
+        // rows and replays by row sequence, below.)
         std::vector<std::uint32_t> one = {1, 2, 3};
         std::vector<float> onew = {0.2F, 0.3F, 0.5F};
         bool refused = false;
         try {
-            (void)route_tap_exchange(tap, c, 1, 1, 3, 10, one.data(), onew.data());
+            (void)route_tap_exchange(tap, c, 0, 1, 3, 10, one.data(), onew.data());
         } catch (const std::exception&) {
             refused = true;
         }
-        check(refused, "replay refuses a call with another row count than the record");
+        check(refused, "replay refuses a call of another layer than the record");
         check(one == std::vector<std::uint32_t>{1, 2, 3} && c.to_device_calls == 2, "a refused call writes nothing");
+    }
+    {  // replay by row sequence: the arm routes layer 1's two recorded rows in two one-row calls
+        RouteTapConfig cfg;
+        cfg.in_path = path;
+        RouteTap tap(cfg);
+        FakeCopier c;
+        std::vector<std::uint32_t> ids = {5, 2, 7, 1, 4, 8}, first = {1, 2, 3}, second = {1, 2, 3};
+        std::vector<float> w(6U, 0.25F), first_w(3U, 0.25F), second_w(3U, 0.25F);
+        check(route_tap_exchange(tap, c, 0, 2, 3, 10, ids.data(), w.data()), "layer 0 replays call for call");
+        check(route_tap_exchange(tap, c, 1, 1, 3, 10, first.data(), first_w.data()) &&
+                  route_tap_exchange(tap, c, 1, 1, 3, 10, second.data(), second_w.data()),
+              "a finer split of the same layer replays");
+        check(first == std::vector<std::uint32_t>(ref_ids.begin(), ref_ids.begin() + 3) &&
+                  second == std::vector<std::uint32_t>(ref_ids.begin() + 3, ref_ids.end()) && first_w[0] == ref_w[0] &&
+                  second_w[0] == ref_w[3],
+              "the split calls receive the recorded rows in order");
+        const auto receipt = tap.receipt();
+        check(receipt.find("\"complete\":true") != std::string::npos && receipt.find("\"rechunked_calls\":2") != std::string::npos,
+              "the receipt names the row-sequence calls and completes");
     }
     {  // null on layer 1 only: layer 0 untouched (no write), layer 1 weights move by one ulp, ids unchanged
         RouteTapConfig cfg;

@@ -17,6 +17,7 @@
 #include "strix/spec/mtp/hip_mtp_native_validation.hpp"
 #include "strix/spec/mtp/hip_mtp_shared_expert.hpp"
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
+#include "strix/spec/mtp/cohort_round_draft_batch.hpp"
 #include "strix/spec/mtp/hip_mtp_prime_rows.hpp"
 #include "strix/hip_shared_expert_launcher.hpp"
 #include "strix/core/mtp_launchers.hpp"
@@ -1219,11 +1220,17 @@ MtpDraftBatchDecline HipMtpRuntime::draft_batch_decline() const noexcept {
     if(p.broken) return D::broken;
     return D::none;
 }
+// One head strip is one body launch: both hold hip_mtp_draft_batch_rows members.
+static_assert(hip_mtp_draft_head_strip_size==hip_mtp_draft_batch_rows && HipMtpDraftHead::max_batch>=hip_mtp_draft_batch_rows,
+    "MTP draft head strip and draft body batch rows must agree");
+std::uint32_t HipMtpRuntime::draft_batch_capacity() noexcept {
+    return spec::mtp_draft_batch_capacity(spec::mtp_draft_batch_wide(),hip_mtp_draft_batch_rows,HipMtpDraftHead::max_batch);
+}
 std::optional<std::uint32_t> HipMtpRuntime::draft_batch_compatible(std::span<HipMtpRuntime* const> members,MtpDraftBatchDecline* why) {
     // The reason every member of a declined set records (shared-execution witness).
     const auto decline=[why](MtpDraftBatchDecline d)->std::optional<std::uint32_t> {if(why) *why=d;return std::nullopt;};
     if(members.size()<2U) return decline(MtpDraftBatchDecline::alone);
-    if(members.size()>hip_mtp_draft_batch_rows) return decline(MtpDraftBatchDecline::capacity);
+    if(members.size()>draft_batch_capacity()) return decline(MtpDraftBatchDecline::capacity);
     if(!draft_batch_env_branches()) return decline(MtpDraftBatchDecline::unsupported_branch);
     const auto& a=*members.front()->impl_;
     const auto& ta=a.owner->tensors();
@@ -1511,7 +1518,7 @@ std::uint32_t HipMtpRuntime::draft_batch_verify_check(std::span<HipMtpRuntime* c
     return differing;
 }
 void HipMtpRuntime::draft_batch_launch(std::span<HipMtpRuntime* const> rows,void* stream,std::uint32_t shared_head_rows) {
-    require(!rows.empty() && rows.size()<=hip_mtp_draft_batch_rows && stream,"MTP draft batch launch is invalid");
+    require(!rows.empty() && rows.size()<=draft_batch_capacity() && stream,"MTP draft batch launch is invalid");
     try {
         const auto n=rows.size();
         std::vector<MtpNativeContext> contexts;contexts.reserve(n);
@@ -1540,22 +1547,54 @@ void HipMtpRuntime::draft_batch_launch(std::span<HipMtpRuntime* const> rows,void
         // STRIX_MTP_DRAFT_BATCH_VERIFY: each stage's per-row state against the member's own chain at that stage.
         const bool verify=rows.front()->impl_->batch_reference.has_value();
         const auto stage=[&](unsigned s) {if(verify) draft_batch_verify_stage(rows,stream,s);};
-        launch_hip_mtp_embedding_rows(contexts,tokens,values,stream);
-        launch_hip_mtp_input_fusion_draft_rows(fusion,stream);stage(0);
-        launch_hip_mtp_hyper_mix_draft_rows(contexts,MtpHyperRole::attention,hc,stream);stage(1);
-        launch_hip_mtp_indexer_rows(contexts,stream);stage(2);
-        launch_hip_mtp_sparse_attention_draft_rows(contexts,stream);stage(3);
-        launch_hip_mtp_inject_rows(contexts,MtpInjectRole::attention,stream);stage(4);
-        launch_hip_mtp_hyper_mix_draft_rows(contexts,MtpHyperRole::mlp,hc+inject,stream);stage(5);
-        launch_hip_mtp_route_rows(contexts,stream);stage(6);
-        launch_hip_mtp_fast_moe_rows(moe,stream);stage(7);
-        launch_hip_mtp_inject_rows(contexts,MtpInjectRole::mlp,stream,!verify);
+        // The body launchers take at most hip_mtp_draft_batch_rows rows per launch. Up to that many rows this is one
+        // strip, i.e. the same launches with the same arguments as before. A wider batch (STRIX_MTP_DRAFT_BATCH_WIDE)
+        // runs each stage strip after strip on the batch stream; rows never read another row's state, so every row
+        // still equals its own chain. The head takes all rows in one call and strips them itself.
+        const auto batch_rows=static_cast<std::uint32_t>(n);
+        const auto body_strips=hip_mtp_draft_head_strip_count(batch_rows);
+        const std::span<const MtpNativeContext> all_contexts(contexts);
+        const std::span<const HipMtpInputFusionRequest> all_fusion(fusion);
+        const std::span<const HipMtpFastMoeViews> all_moe(moe);
+        const std::span<const std::uint32_t* const> all_tokens(tokens);
+        const std::span<const std::uint32_t> all_values(values);
+        const auto each_strip=[&](const auto& body_launch) {
+            for(std::uint32_t body_strip=0;body_strip<body_strips;++body_strip) {
+                const auto part=hip_mtp_draft_head_strip(batch_rows,body_strip);
+                body_launch(static_cast<std::size_t>(part.offset),static_cast<std::size_t>(part.count));
+            }
+        };
+        each_strip([&](std::size_t part_at,std::size_t part_rows) {
+            launch_hip_mtp_embedding_rows(all_contexts.subspan(part_at,part_rows),all_tokens.subspan(part_at,part_rows),all_values.subspan(part_at,part_rows),stream);});
+        each_strip([&](std::size_t part_at,std::size_t part_rows) {launch_hip_mtp_input_fusion_draft_rows(all_fusion.subspan(part_at,part_rows),stream);});
+        stage(0);
+        each_strip([&](std::size_t part_at,std::size_t part_rows) {
+            launch_hip_mtp_hyper_mix_draft_rows(all_contexts.subspan(part_at,part_rows),MtpHyperRole::attention,hc,stream);});
+        stage(1);
+        each_strip([&](std::size_t part_at,std::size_t part_rows) {launch_hip_mtp_indexer_rows(all_contexts.subspan(part_at,part_rows),stream);});
+        stage(2);
+        each_strip([&](std::size_t part_at,std::size_t part_rows) {launch_hip_mtp_sparse_attention_draft_rows(all_contexts.subspan(part_at,part_rows),stream);});
+        stage(3);
+        each_strip([&](std::size_t part_at,std::size_t part_rows) {
+            launch_hip_mtp_inject_rows(all_contexts.subspan(part_at,part_rows),MtpInjectRole::attention,stream);});
+        stage(4);
+        each_strip([&](std::size_t part_at,std::size_t part_rows) {
+            launch_hip_mtp_hyper_mix_draft_rows(all_contexts.subspan(part_at,part_rows),MtpHyperRole::mlp,hc+inject,stream);});
+        stage(5);
+        each_strip([&](std::size_t part_at,std::size_t part_rows) {launch_hip_mtp_route_rows(all_contexts.subspan(part_at,part_rows),stream);});
+        stage(6);
+        each_strip([&](std::size_t part_at,std::size_t part_rows) {launch_hip_mtp_fast_moe_rows(all_moe.subspan(part_at,part_rows),stream);});
+        stage(7);
+        each_strip([&](std::size_t part_at,std::size_t part_rows) {
+            launch_hip_mtp_inject_rows(all_contexts.subspan(part_at,part_rows),MtpInjectRole::mlp,stream,!verify);});
         if(verify) {
             stage(8);
-            launch_hip_mtp_publish_next_rows(contexts,stream);
+            each_strip([&](std::size_t part_at,std::size_t part_rows) {launch_hip_mtp_publish_next_rows(all_contexts.subspan(part_at,part_rows),stream);});
         }
         stage(9);
-        launch_hip_mtp_hyper_mix_draft_rows(contexts,MtpHyperRole::head,nullptr,stream);stage(10);
+        each_strip([&](std::size_t part_at,std::size_t part_rows) {
+            launch_hip_mtp_hyper_mix_draft_rows(all_contexts.subspan(part_at,part_rows),MtpHyperRole::head,nullptr,stream);});
+        stage(10);
         HipMtpDraftHead::launch_rows(heads,hidden,k,shared_head_rows,stream);stage(11);
         host_phase_mark("2l draft batch step launch");
     } catch(...) {

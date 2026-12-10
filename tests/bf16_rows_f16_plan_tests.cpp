@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -105,6 +106,14 @@ void refusals() {
     p.seg[0].out_stride = p.seg[0].outputs - 16U;
     refused(p, rows, width, 2U, "output pitch shorter than the outputs");
     refused(base, 1U << 20U, 1024U, 2U, "rows * width * 4 reaches 2^32");
+    Pair overflowing = pair(3U, 128U, 256U, 256U);
+    overflowing.in_stride = std::uint64_t{1} << 63U;
+    refused(overflowing, 3U, 128U, 2U, "last input row offset must not wrap to row zero");
+    const auto address_end = std::numeric_limits<std::uintptr_t>::max();
+    const auto boundary = plan::extent(address_end - 768U, 3U, 128U, 128U, 2U);
+    expect(boundary.first == address_end - 768U && boundary.last == address_end, "largest representable end admitted");
+    expect(plan::extent(address_end - 767U, 3U, 128U, 128U, 2U).last == 0U,
+           "first unrepresentable end refused");
     Pair padded = base;
     padded.in_stride = width + 64U;  // padded pitch, still aligned
     expect(plan::plan(rows, width, padded.input, padded.in_stride, padded.seg, 2U).ok, "padded aligned pitch admitted");

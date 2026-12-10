@@ -8,6 +8,24 @@
 // Occupancy target per schedule: the C32 CTA holds ~40.8 KiB of LDS (three CTAs per 128 KiB WGP = 6 waves per SIMD); the
 // C64 CTA holds ~52.5 KiB (two CTAs = 4 waves per SIMD), so its target is 4. An unreachable target of 6 is reported as
 // "failed to meet occupancy target" (an error under -Werror with ROCm 7.2.4). C32 keeps 6: same attribute, same code.
+// Chunk span of one launch. A span epilogue (RawCoreSpan: members chunk_first / chunk_count) runs chunks
+// [chunk_first, chunk_first + chunk_count) of the call and stores its raw rows in its own dense buffer; every other
+// epilogue runs every chunk into rows.core (these fold to the constants 0, n and the rows.core address).
+template <class E> __device__ __forceinline__ std::uint32_t span_first_chunk(const E& epilogue) {
+    if constexpr (requires { epilogue.chunk_first; }) return epilogue.chunk_first;
+    else return 0U;
+}
+template <class E> __device__ __forceinline__ std::uint32_t span_end_chunk(const E& epilogue, std::uint32_t n) {
+    if constexpr (requires { epilogue.chunk_count; }) return min(n, epilogue.chunk_first + epilogue.chunk_count);
+    else return n;
+}
+struct RawRowBase { float* row; std::uint64_t stride; };  // the chunk's first raw row and the floats between rows
+template <class E, unsigned C> __device__ __forceinline__ RawRowBase raw_row_base(const E& epilogue, const GdnPrefillRows& rows,
+    std::uint32_t first) {
+    if constexpr (requires { epilogue.raw; })
+        return {epilogue.raw + static_cast<std::uint64_t>(first - epilogue.chunk_first * C) * epilogue.raw_stride, epilogue.raw_stride};
+    else return {rows.core + static_cast<std::uint64_t>(first) * rows.stride, rows.stride};
+}
 template <GdnRecurrentStorage Storage, bool B16, class Epilogue = RawCore,
     strix::RecurrentStateType State = strix::RecurrentStateType::f32, unsigned C = kC>
 __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(C == kWideC ? 4 : 6))) void scan_kernel(GdnPrefillRows rows, std::uint32_t count,
@@ -90,8 +108,9 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(C == kWideC
 #pragma unroll
         for (unsigned e = 0; e < 8U; ++e)
             st[kt][e] = Codec::load(state[gwin::state_index<Storage>(head, 16U * kt + 2U * e + rh, col, kD)]);
-    if constexpr (!Wide) prefetch(0U);
-    for (std::uint32_t c = 0; c < n; ++c) {
+    const std::uint32_t c_first = span_first_chunk(epilogue), c_end = span_end_chunk(epilogue, n);
+    if constexpr (!Wide) prefetch(c_first);
+    for (std::uint32_t c = c_first; c < c_end; ++c) {
         const std::uint32_t first = c * C, m = min(C, count - first);
         if constexpr (Wide) {
             // Avoid keeping a second chunk's fragments live beside the FP32 state tiles.
@@ -219,11 +238,12 @@ __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(C == kWideC
                     for (unsigned e = 0; e < 8U; ++e) Os[(16U * rt + 2U * e + rh) * kSQ + col] = o[e];
                 }
             } else {
-                float* core = rows.core + static_cast<std::uint64_t>(first) * rows.stride + head * kD + col;
+                const RawRowBase raw = raw_row_base<Epilogue, C>(epilogue, rows, first);
+                float* core = raw.row + head * kD + col;
 #pragma unroll
                 for (unsigned e = 0; e < 8U; ++e) {
                     const unsigned r = 16U * rt + 2U * e + rh;
-                    if (r < m) core[static_cast<std::uint64_t>(r) * rows.stride] = o[e];
+                    if (r < m) core[static_cast<std::uint64_t>(r) * raw.stride] = o[e];
                 }
             }
         }

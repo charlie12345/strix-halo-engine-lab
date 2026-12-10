@@ -205,7 +205,7 @@ private:
     // measured per-step loop overhead. First use (the first step of each row count, the drafter's first call, the first
     // split round) is not a sample; a step with prompt rows is not a sample and breaks the pairs.
     bool calib_ = false, cost_log_ = false, seen_draft_ = false, seen_round_ = false;
-    std::array<bool, 64> seen_rows_{};  // a decode step of this many rows ran
+    std::array<bool, BatchForward::extended_max_rows + 1U> seen_rows_{};  // a decode step of this many rows ran
     std::array<std::uint8_t, ds41::dspark::BatchWindowController::max_requests> epoch_{};  // per slot: requests started
     std::uint64_t planned_key_ = 0;  // the step's decoding requests (slot, epoch)
     // per request set (key; 8 entries, least recently used replaced): its plain wall estimate and its last sample (a

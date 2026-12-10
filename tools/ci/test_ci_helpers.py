@@ -1,5 +1,6 @@
 """Tests of the CI helpers: change classification (ci_changes.py) and unittest sharding (unittest_shard.py)."""
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -53,7 +54,8 @@ class Classify(unittest.TestCase):
     def test_codegen_and_scratch_contract_changes_run_hip_ci(self):
         for path in ('tools/gen_q8_rows_vopd.py', 'tools/gen_ds41_qk_asm.py', 'tools/ci/check_generated_asm.py',
                      'tools/check_kernel_scratch.py', 'tools/kernel_scratch_allowance.txt',
-                     'tools/kernel_scratch_known.txt'):
+                     'tools/kernel_scratch_known.txt', 'tools/kernel_scratch_known_models.txt',
+                     'tools/kernel_scratch_targets.txt'):
             self.check([path], True, True)
 
 
@@ -106,6 +108,50 @@ class Scratch(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
             self.assertTrue(csv_path.read_text(encoding='utf-8').startswith('name,private,'))
             self.assertIn('no AMDGPU kernel metadata', summary.read_text(encoding='utf-8'))
+
+    def test_target_manifest_names_built_cmake_targets(self):
+        root = pathlib.Path(__file__).resolve().parents[2]
+        sys.path.insert(0, str(root / 'tools'))
+        try:
+            import check_kernel_scratch as scratch
+        finally:
+            sys.path.pop(0)
+        manifest = scratch.load_targets(root / 'tools/kernel_scratch_targets.txt')
+        targets = [target for target, _, _ in manifest]
+        # The binaries the check covered before the manifest stay blocking.
+        for legacy in scratch.LEGACY_TARGETS:
+            self.assertIn((legacy, 'qwen', 'blocking'), manifest)
+        families = {family for _, family, _ in manifest}
+        self.assertGreater(len(families), 3, families)  # more than the Qwen binaries: sibling model families
+        self.assertIn('inkling2', families)
+        cmake = (root / 'CMakeLists.txt').read_text(encoding='utf-8')
+        cmake += ''.join(path.read_text(encoding='utf-8') for path in sorted((root / 'cmake').glob('*.cmake')))
+        workflow = (root / '.github/workflows/ci.yml').read_text(encoding='utf-8')
+        job = workflow[workflow.index('  hip-offline-build:'):]
+        build = job[:job.index('- name: Kernel scratch budget')]
+        check = job[job.index('- name: Kernel scratch budget'):]
+        for target, _, mode in manifest:
+            with self.subTest(target=target):
+                # Defined as a CMake target, and built by the job before its scratch step reads the tree.
+                self.assertTrue(re.search(r'add_(executable|library)\(\s*%s[\s)]' % re.escape(target), cmake),
+                                'not a CMake target')
+                if mode == 'blocking':
+                    self.assertTrue(re.search(r'\s%s\s' % re.escape(target), build), 'the job does not build it')
+        self.assertIn('--targets tools/kernel_scratch_targets.txt --tree "$tree"', check)
+        self.assertIn('--known tools/kernel_scratch_known.txt --known tools/kernel_scratch_known_models.txt', check)
+        # The two lists are one list: no kernel in both, and together they parse.
+        both = scratch.load_known_files([root / 'tools/kernel_scratch_known.txt',
+                                         root / 'tools/kernel_scratch_known_models.txt'])
+        self.assertGreaterEqual(len(both), len(scratch.load_known(root / 'tools/kernel_scratch_known.txt')))
+        self.assertNotIn('"$tree/strix-hip-decode-token"', check)  # the manifest is the one list
+        self.assertEqual(len(targets), len(set(targets)))
+
+    def test_self_test_covers_the_manifest_check(self):
+        root = pathlib.Path(__file__).resolve().parents[2]
+        result = subprocess.run([sys.executable, '-I', '-B', str(root / 'tools/check_kernel_scratch.py'), '--self-test'],
+                                capture_output=True, text=True, timeout=60, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('target manifest and multi-model check', result.stdout)
 
     def test_known_list_parses_and_may_only_shrink(self):
         root = pathlib.Path(__file__).resolve().parents[2]

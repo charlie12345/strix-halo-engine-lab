@@ -13,6 +13,7 @@
 #include "moe_core/route_prune.hpp"
 #include "moe_core/kquant_block_reads.hpp"
 #include "moe_core/kquant_code_operand.hpp"
+#include "moe_core/kquant_header_scales.hpp"
 #include "core/lowprec_hip/q8_wmma_operand.hpp"
 #include "strix/moe_route_bf16.hpp"
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
@@ -55,6 +56,14 @@
 
 namespace strix::moe_q4k_a8::known_rows {
 namespace {
+// A8 gate/up epilogues of the decode window (project_window<A8Down>, project_window_split<A8Down>,
+// project_window_q20 and the iq project body without Prefill): their down kernels (down_window, down_window_q20,
+// down_window_iq) read only down_codes / down_deltas / down_sums, and a nonfinite value fails closed through status.
+// The FP32 h and u (g on the nonfinite path) these epilogues stored in `output` had no reader: 8 B per (row, slot,
+// feature) of unread traffic next to 1.25 B of codes and metadata. true restores those stores (a debugging witness,
+// not an execution route); every byte a kernel reads is the same either way. The float profile, the prompt
+// (Prefill) A8 forms, whose tests compare every written byte across forms, and the K-quant envelope keep theirs.
+inline constexpr bool a8_float_witness = false;
 HipPrefillPoolOwner& prefill_pool_owner(){static HipPrefillPoolOwner owner;return owner;}
 unsigned prefill_pool_rows(){return prefill_pool_owner().rows();}
 template<unsigned N> struct RowPointers {
@@ -341,9 +350,9 @@ __global__ __launch_bounds__(256) void project_window(const unsigned char* gate,
                     const unsigned feature=blockIdx.x*32U+lane,at=slot*2U*outputs+feature;
                     const float g=tile[0][a][lane],u=tile[1][a][lane];
                     const float hv=(g/(1.0F+expf(-g)))*u;
-                    view.output[r][at+outputs]=u;
+                    if constexpr(a8_float_witness)view.output[r][at+outputs]=u;
                     const unsigned bad=static_cast<unsigned>(__ballot(!isfinite(g)||!isfinite(u)||!isfinite(hv)));
-                    if(bad!=0){view.output[r][at]=g;if(lane==0)atomicOr(view.status[r],projection_nonfinite);continue;}
+                    if(bad!=0){if constexpr(a8_float_witness)view.output[r][at]=g;if(lane==0)atomicOr(view.status[r],projection_nonfinite);continue;}
                     float x=fabsf(hv);
                     for(int stride=16;stride!=0;stride/=2) x=fmaxf(x,strix::qwen_dpp::xor32(x, stride));
                     const bool tiny=x>0.0F && x<0x1p-119F;
@@ -352,7 +361,7 @@ __global__ __launch_bounds__(256) void project_window(const unsigned char* gate,
                     const int code=static_cast<int>(fminf(127.0F,fmaxf(-127.0F,rounded)));
                     int sum=code;
                     for(int stride=16;stride!=0;stride/=2) sum+=strix::qwen_dpp::xor32(sum, stride);
-                    view.output[r][at]=hv;
+                    if constexpr(a8_float_witness)view.output[r][at]=hv;
                     view.down_codes[r][slot*outputs+feature]=static_cast<signed char>(code);
                     if(lane==0){view.down_deltas[r][slot*(outputs/32U)+blockIdx.x]=delta;view.down_sums[r][slot*(outputs/32U)+blockIdx.x]=sum;}
                 }
@@ -463,9 +472,9 @@ __global__ __launch_bounds__(256) void project_window_split(const unsigned char*
                     const unsigned feature=blockIdx.x*32U+lane,at=slot*2U*outputs+feature;
                     const float g=tile[0][group+a][lane],u=tile[1][group+a][lane];
                     const float hv=(g/(1.0F+expf(-g)))*u;
-                    view.output[r][at+outputs]=u;
+                    if constexpr(a8_float_witness)view.output[r][at+outputs]=u;
                     const unsigned bad=static_cast<unsigned>(__ballot(!isfinite(g)||!isfinite(u)||!isfinite(hv)));
-                    if(bad!=0){view.output[r][at]=g;if(lane==0)atomicOr(view.status[r],projection_nonfinite);continue;}
+                    if(bad!=0){if constexpr(a8_float_witness)view.output[r][at]=g;if(lane==0)atomicOr(view.status[r],projection_nonfinite);continue;}
                     float x=fabsf(hv);
                     for(int stride=16;stride!=0;stride/=2) x=fmaxf(x,__shfl_xor(x,stride,32));
                     const bool tiny=x>0.0F && x<0x1p-119F;
@@ -474,7 +483,7 @@ __global__ __launch_bounds__(256) void project_window_split(const unsigned char*
                     const int code=static_cast<int>(fminf(127.0F,fmaxf(-127.0F,rounded)));
                     int sum=code;
                     for(int stride=16;stride!=0;stride/=2) sum+=__shfl_xor(sum,stride,32);
-                    view.output[r][at]=hv;
+                    if constexpr(a8_float_witness)view.output[r][at]=hv;
                     view.down_codes[r][slot*outputs+feature]=static_cast<signed char>(code);
                     if(lane==0){view.down_deltas[r][slot*(outputs/32U)+blockIdx.x]=delta;view.down_sums[r][slot*(outputs/32U)+blockIdx.x]=sum;}
                 }
@@ -633,9 +642,9 @@ __global__ __launch_bounds__(256) void project_window_q20(const unsigned char* g
             const unsigned feature=blockIdx.x*32U+lane,at=slot*2U*outputs+feature;
             const float g=tile[0][a][lane],u=tile[1][a][lane];
             const float hv=(g/(1.0F+expf(-g)))*u;
-            view.output[r][at+outputs]=u;
+            if constexpr(a8_float_witness)view.output[r][at+outputs]=u;
             const unsigned bad=static_cast<unsigned>(__ballot(!isfinite(g)||!isfinite(u)||!isfinite(hv)));
-            if(bad!=0){view.output[r][at]=g;if(lane==0)atomicOr(view.status[r],projection_nonfinite);continue;}
+            if(bad!=0){if constexpr(a8_float_witness)view.output[r][at]=g;if(lane==0)atomicOr(view.status[r],projection_nonfinite);continue;}
             float x=fabsf(hv);
             for(int stride=16;stride!=0;stride/=2) x=fmaxf(x,strix::qwen_dpp::xor32(x, stride));
             const bool tiny=x>0.0F && x<0x1p-119F;
@@ -644,7 +653,7 @@ __global__ __launch_bounds__(256) void project_window_q20(const unsigned char* g
             const int code=static_cast<int>(fminf(127.0F,fmaxf(-127.0F,rounded)));
             int sum=code;
             for(int stride=16;stride!=0;stride/=2) sum+=strix::qwen_dpp::xor32(sum, stride);
-            view.output[r][at]=hv;
+            if constexpr(a8_float_witness)view.output[r][at]=hv;
             view.down_codes[r][slot*outputs+feature]=static_cast<signed char>(code);
             if(lane==0){view.down_deltas[r][slot*(outputs/32U)+blockIdx.x]=delta;view.down_sums[r][slot*(outputs/32U)+blockIdx.x]=sum;}
         }
@@ -1011,12 +1020,13 @@ __device__ __forceinline__ void project_iq_body(const unsigned char* gate,const 
             if constexpr(Prefill){output=at(view.output,r);status=at(view.status,r);down_codes=at(view.down_codes,r);
                 down_deltas=at(view.down_deltas,r);down_sums=at(view.down_sums,r);}
             else{output=view.output[r];status=view.status[r];down_codes=view.down_codes[r];down_deltas=view.down_deltas[r];down_sums=view.down_sums[r];}
+            (void)output;   // read only by the witness stores below when the window drops them
             const unsigned feature=tile_index*32U+lane,at_slot=slot*2U*outputs+feature;
             const float g=tile[0][a][lane],u=tile[1][a][lane];
             const float hv=(g/(1.0F+expf(-g)))*u;
-            output[at_slot+outputs]=u;
+            if constexpr(a8_float_witness || Prefill)output[at_slot+outputs]=u;
             const unsigned bad=static_cast<unsigned>(__ballot(!isfinite(g)||!isfinite(u)||!isfinite(hv)));
-            if(bad!=0){output[at_slot]=g;if(lane==0){atomicOr(status,projection_nonfinite);if constexpr(Prefill)atomicOr(csr.summary,projection_nonfinite);}continue;}
+            if(bad!=0){if constexpr(a8_float_witness || Prefill)output[at_slot]=g;if(lane==0){atomicOr(status,projection_nonfinite);if constexpr(Prefill)atomicOr(csr.summary,projection_nonfinite);}continue;}
             float x=fabsf(hv);
             for(int stride=16;stride!=0;stride/=2) x=fmaxf(x,strix::qwen_dpp::xor32(x, stride));
             const bool tiny=x>0.0F && x<0x1p-119F;
@@ -1025,7 +1035,7 @@ __device__ __forceinline__ void project_iq_body(const unsigned char* gate,const 
             const int code=static_cast<int>(fminf(127.0F,fmaxf(-127.0F,rounded)));
             int sum=code;
             for(int stride=16;stride!=0;stride/=2) sum+=strix::qwen_dpp::xor32(sum, stride);
-            output[at_slot]=hv;
+            if constexpr(a8_float_witness || Prefill)output[at_slot]=hv;
             down_codes[slot*outputs+feature]=static_cast<signed char>(code);
             if(lane==0){down_deltas[slot*(outputs/32U)+tile_index]=delta;down_sums[slot*(outputs/32U)+tile_index]=sum;}
         }
@@ -3519,10 +3529,17 @@ void enqueue(const Request& request,std::span<const Bindings> rows,const q51_kno
 void set_prefill_direct_b(int on){direct_b_override()=on;}
 bool prefill_direct_b_ran(){return direct_b_ran();}
 const char* prefill_direct_b_reason(){return direct_b_reason();}
+namespace {
+struct ReuseDecodedScalesTile : F16TileX<82U,0U> {
+    static constexpr bool ReuseDecodedScales=true;
+};
+} // namespace
+
 void prefill_project_test(const PrefillRows& rows,unsigned hidden,unsigned outputs,const unsigned char* gate,
     const unsigned char* up,unsigned batches,unsigned tune,bool direct,hipStream_t stream,DirectBOperands direct_assets,
-    unsigned* arrive,uint4* image) {
+    unsigned* arrive,uint4* image,bool reuse_decoded_scales) {
     if(batches>da16_counter_words()||!arrive||!image)throw std::invalid_argument("direct B timing completion assets");
+    if(reuse_decoded_scales&&(tune!=82U||direct))throw std::invalid_argument("decoded scale reuse requires the tune 82 DA16 reference");
     const auto run=[&]<unsigned Tune>() {
         const uint4* a16=(Tune&16U)?f16_prefill_a16():nullptr;
         if(direct) {
@@ -3535,19 +3552,27 @@ void prefill_project_test(const PrefillRows& rows,unsigned hidden,unsigned outpu
             launch_prefill_direct_b<Tune,true>(dim3(outputs/DT::Outputs,batches),stream,
                 direct_assets.gate,direct_assets.up,rows,hidden,outputs,a16,arrive,image);
         } else {
-            using T=F16Tile<Tune>;
-            static bool reported=false;
-            if(!reported) {
-                prefill_resources_at(reinterpret_cast<const void*>(project_quantized_prefill_f16x_da16_mg<false,Tune>),"gate_up_q4k_da16_mg",Tune,T::Threads);
-                reported=true;
+            const auto launch=[&]<class T>(const char* description) {
+                static bool reported=false;
+                if(!reported) {
+                    prefill_resources_at(reinterpret_cast<const void*>(project_quantized_prefill_f16x_da16_mg<false,Tune,T>),description,Tune,T::Threads);
+                    reported=true;
+                }
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_da16_mg<false,Tune,T>),dim3(outputs/(T::Columns/2U),batches),dim3(T::Threads),0,stream,
+                    gate,up,rows,hidden,outputs,a16,arrive,image);
+            };
+            if constexpr(Tune==82U) {
+                if(reuse_decoded_scales) {
+                    launch.template operator()<ReuseDecodedScalesTile>("gate_up_q4k_da16_scale_reuse");
+                    return;
+                }
             }
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_da16_mg<false,Tune>),dim3(outputs/(T::Columns/2U),batches),dim3(T::Threads),0,stream,
-                gate,up,rows,hidden,outputs,a16,arrive,image);
+            launch.template operator()<F16TileX<Tune,0U>>("gate_up_q4k_da16_mg");
         }
-        hip_check(hipGetLastError(),"gate/up fixture projection");
     };
     switch(tune){case 80:run.template operator()<80>();break;case 82:run.template operator()<82>();break;
         case 88:run.template operator()<88>();break;default:throw std::invalid_argument("direct B fixture tune");}
+    hip_check(hipGetLastError(),"gate/up fixture projection");
 }
 DirectBFragmentResult direct_b_fragment_test(const unsigned char* raw,const unsigned char* packed,unsigned pairs,bool paired_planes) {
     // Keep the flattened coordinate within 32 bits above the two FP16 values.

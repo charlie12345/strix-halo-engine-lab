@@ -31,7 +31,9 @@ using mtp_draft_selector::threads;
 using mtp_draft_selector::max_slots;
 using mtp_draft_selector::Partial;
 using mtp_draft_selector::Reply;
-constexpr std::uint32_t max_batch=8;
+// Members of one batched head launch (the kernel argument arrays below). launch_rows accepts up to
+// hip_mtp_draft_head_max_batch members and runs them as consecutive strips of this size.
+constexpr std::uint32_t strip_batch=hip_mtp_draft_head_strip_size;
 // sum: sum of exp(logit - value) over the finite rows of the partial (softmax denominator at its max).
 // Armed cut of one chain: `halt` is the device copy of Reply::cut; head and argmax launches of the
 // chain exit at entry once it is set (a previous launch of the stream stored it). Disarmed: halt == nullptr.
@@ -169,18 +171,18 @@ __device__ __forceinline__ void draft_q4_head_body(const std::uint16_t* hidden,c
 // draft_q4_head), writing that session's logits[row]. Rows [shared, rows_t) of session t run the one-token
 // body on its own copy (blockIdx.y = session).
 struct DraftHeadRows {
-    const std::uint16_t* hidden[max_batch];
-    const std::uint8_t* compact[max_batch];
-    float* logits[max_batch];
-    std::uint32_t rows[max_batch];
-    const std::uint32_t* ids[max_batch];
-    Partial* partials[max_batch];
-    std::uint32_t* slots[max_batch];
-    Reply* reply[max_batch];
-    std::uint32_t* done[max_batch];
-    std::uint32_t* halt[max_batch];
-    const spec::MtpDraftSchedule* schedule[max_batch];
-    spec::MtpDraftCut cut[max_batch];
+    const std::uint16_t* hidden[strip_batch];
+    const std::uint8_t* compact[strip_batch];
+    float* logits[strip_batch];
+    std::uint32_t rows[strip_batch];
+    const std::uint32_t* ids[strip_batch];
+    Partial* partials[strip_batch];
+    std::uint32_t* slots[strip_batch];
+    Reply* reply[strip_batch];
+    std::uint32_t* done[strip_batch];
+    std::uint32_t* halt[strip_batch];
+    const spec::MtpDraftSchedule* schedule[strip_batch];
+    spec::MtpDraftCut cut[strip_batch];
 };
 template<unsigned Count>
 __global__ __launch_bounds__(256) void draft_q4_head_shared(DraftHeadRows h,std::uint32_t blocks,std::uint32_t shared) {
@@ -437,7 +439,8 @@ void HipMtpDraftHead::launch(const float* hidden,std::uint32_t step,void* stream
     launch(p.hidden16,step,stream);
 }
 std::uint32_t HipMtpDraftHead::shared_rows(std::span<HipMtpDraftHead* const> heads) {
-    require(!heads.empty() && heads.size()<=max_batch,"MTP draft head batch size is invalid");
+    require(hip_mtp_draft_head_batch_admitted(heads.size()),"MTP draft head batch size is invalid");
+    for(auto* head:heads) require(head!=nullptr,"MTP draft head batch member is null");
     const auto& a=*heads.front()->impl_;
     std::uint32_t shared=a.rows;
     for(auto* head:heads) {
@@ -452,69 +455,83 @@ std::uint32_t HipMtpDraftHead::shared_rows(std::span<HipMtpDraftHead* const> hea
 }
 void HipMtpDraftHead::launch_rows(std::span<HipMtpDraftHead* const> heads,std::span<const std::uint16_t* const> hidden,
     std::uint32_t step,std::uint32_t shared,void* stream) {
-    require(!heads.empty() && heads.size()<=max_batch && hidden.size()==heads.size() && stream,"MTP draft head batch is invalid");
+    require(hip_mtp_draft_head_batch_admitted(heads.size()) && hidden.size()==heads.size() && stream,"MTP draft head batch is invalid");
+    require(heads.front()!=nullptr,"MTP draft head batch member is null");
     const auto& a=*heads.front()->impl_;
-    DraftHeadRows h{};std::uint32_t tail_blocks=0,partial_blocks=0;
     for(std::size_t t=0;t<heads.size();++t) {
-        auto& p=*heads[t]->impl_;
+        require(heads[t]!=nullptr,"MTP draft head batch member is null");
+        const auto& p=*heads[t]->impl_;
         require(step<p.config.max_depth && p.rows && hip_mtp_draft_head_batch_forms(a.config,p.config) &&
             !p.runner_logits && p.head==a.head && shared<=p.rows && hidden[t],
             "MTP draft head batch member is incompatible");
-        h.hidden[t]=hidden[t];h.compact[t]=p.compact;h.logits[t]=p.logits;h.rows[t]=p.rows;h.ids[t]=p.ids;
-        h.partials[t]=p.partials;h.done[t]=p.done;h.slots[t]=p.slots;h.reply[t]=p.device_reply;
-        h.halt[t]=p.armed_halt();h.cut[t]=p.cut;h.schedule[t]=p.armed_schedule();
-        tail_blocks=std::max(tail_blocks,(p.rows-shared+7U)/8U);partial_blocks=std::max(partial_blocks,(p.rows-1U)/threads+1U);
     }
-    const auto s=static_cast<hipStream_t>(stream);const auto n=static_cast<unsigned>(heads.size());
+    const auto s=static_cast<hipStream_t>(stream);
+    const auto total=static_cast<std::uint32_t>(heads.size());
     const auto blocks=a.config.hidden_size/32U;
-    if(!a.config.q4) {
+    const auto strips=hip_mtp_draft_head_strip_count(total);
+    // Tiled 8-row strip dispatch: n <= 8 runs one unchanged strip (bit-identical to incumbent),
+    // and n = 9..64 tiles across <= 8-row strips while preserving DraftHeadRows kernarg size and per-lane bit identity.
+    for(std::uint32_t strip_idx=0;strip_idx<strips;++strip_idx) {
+        const auto strip=hip_mtp_draft_head_strip(total,strip_idx);
+        const auto n=strip.count;
+        DraftHeadRows h{};std::uint32_t tail_blocks=0,partial_blocks=0;
+        for(std::uint32_t t=0;t<n;++t) {
+            const auto member=strip.offset+t;
+            auto& p=*heads[member]->impl_;
+            h.hidden[t]=hidden[member];h.compact[t]=p.compact;h.logits[t]=p.logits;h.rows[t]=p.rows;h.ids[t]=p.ids;
+            h.partials[t]=p.partials;h.done[t]=p.done;h.slots[t]=p.slots;h.reply[t]=p.device_reply;
+            h.halt[t]=p.armed_halt();h.cut[t]=p.cut;h.schedule[t]=p.armed_schedule();
+            tail_blocks=std::max(tail_blocks,(p.rows-shared+7U)/8U);partial_blocks=std::max(partial_blocks,(p.rows-1U)/threads+1U);
+        }
+        if(!a.config.q4) {
         // Q8_0 compact rows: rows [0, shared) are the same bytes in every member's copy (one gather rule from one
         // head), so the shared LM-head rows kernel reads them once for every member (each member's logits are the
         // one-token launch's bits); rows [shared, rows_t) run the one-token launcher on the member's own copy.
         // The shared rows kernel has no per-member stage gate, so a member whose device cut is armed keeps its own
         // gated one-token launch over all its rows: a member already halted on the GPU never gets its logits
         // rewritten (the Q4 form gates each member inside its shared kernel).
-        bool together=false;
-        std::array<bool,max_batch> armed{},joined{};
-        for(std::size_t t=0;t<heads.size();++t) armed[t]=heads[t]->impl_->armed_halt()!=nullptr;
-        const auto m=spec::draft_q8_shared_members(std::span<const bool>(armed.data(),heads.size()),joined);
-        if(shared && m) {
-            std::array<const std::uint16_t*,max_batch> in{};std::array<float*,max_batch> logits{};std::size_t j=0;
-            for(std::size_t t=0;t<heads.size();++t)
-                if(joined[t]) {in[j]=hidden[t];logits[j]=heads[t]->impl_->logits;++j;}
-            together=launch_hip_q8_head_rows_shared(std::span<const std::uint16_t* const>(in.data(),m),
-                std::span<float* const>(logits.data(),m),a.compact,a.config.hidden_size,shared,stream);
+            bool together=false;
+            std::array<bool,strip_batch> armed{},joined{};
+            for(std::uint32_t t=0;t<n;++t) armed[t]=heads[strip.offset+t]->impl_->armed_halt()!=nullptr;
+            const auto m=spec::draft_q8_shared_members(std::span<const bool>(armed.data(),n),joined);
+            if(shared && m) {
+                std::array<const std::uint16_t*,strip_batch> in{};std::array<float*,strip_batch> logits{};std::size_t j=0;
+                for(std::uint32_t t=0;t<n;++t)
+                    if(joined[t]) {in[j]=hidden[strip.offset+t];logits[j]=heads[strip.offset+t]->impl_->logits;++j;}
+                together=launch_hip_q8_head_rows_shared(std::span<const std::uint16_t* const>(in.data(),m),
+                    std::span<float* const>(logits.data(),m),a.compact,a.config.hidden_size,shared,stream);
+            }
+            for(std::uint32_t t=0;t<n;++t) {
+                auto& p=*heads[strip.offset+t]->impl_;
+                const auto first=spec::draft_q8_member_first_row(together,joined[t],shared);
+                if(p.rows>first)
+                    launch_hip_q8_head_rows(hidden[strip.offset+t],p.compact+static_cast<std::uint64_t>(first)*p.row_bytes,p.config.hidden_size,
+                        p.rows-first,p.logits+first,stream,p.armed_halt());
+            }
+        } else if(shared) {
+            const dim3 grid((shared+7U)/8U);
+            switch(n) {
+            case 1:hipLaunchKernelGGL(HIP_KERNEL_NAME(draft_q4_head_shared<1U>),grid,dim3(256),0,s,h,blocks,shared);break;
+            case 2:hipLaunchKernelGGL(HIP_KERNEL_NAME(draft_q4_head_shared<2U>),grid,dim3(256),0,s,h,blocks,shared);break;
+            case 3:hipLaunchKernelGGL(HIP_KERNEL_NAME(draft_q4_head_shared<3U>),grid,dim3(256),0,s,h,blocks,shared);break;
+            case 4:hipLaunchKernelGGL(HIP_KERNEL_NAME(draft_q4_head_shared<4U>),grid,dim3(256),0,s,h,blocks,shared);break;
+            case 5:hipLaunchKernelGGL(HIP_KERNEL_NAME(draft_q4_head_shared<5U>),grid,dim3(256),0,s,h,blocks,shared);break;
+            case 6:hipLaunchKernelGGL(HIP_KERNEL_NAME(draft_q4_head_shared<6U>),grid,dim3(256),0,s,h,blocks,shared);break;
+            case 7:hipLaunchKernelGGL(HIP_KERNEL_NAME(draft_q4_head_shared<7U>),grid,dim3(256),0,s,h,blocks,shared);break;
+            default:hipLaunchKernelGGL(HIP_KERNEL_NAME(draft_q4_head_shared<8U>),grid,dim3(256),0,s,h,blocks,shared);break;
+            }
+            hip_check(hipGetLastError(),"MTP draft Q4 head batch (shared rows)");
         }
-        for(std::size_t t=0;t<heads.size();++t) {
-            auto& p=*heads[t]->impl_;
-            const auto first=spec::draft_q8_member_first_row(together,joined[t],shared);
-            if(p.rows>first)
-                launch_hip_q8_head_rows(hidden[t],p.compact+static_cast<std::uint64_t>(first)*p.row_bytes,p.config.hidden_size,
-                    p.rows-first,p.logits+first,stream,p.armed_halt());
+        if(a.config.q4 && tail_blocks) {
+            hipLaunchKernelGGL(draft_q4_head_tails,dim3(tail_blocks,n),dim3(256),0,s,h,blocks,shared);
+            hip_check(hipGetLastError(),"MTP draft Q4 head batch (own rows)");
         }
-    } else if(shared) {
-        const dim3 grid((shared+7U)/8U);
-        switch(n) {
-        case 1:hipLaunchKernelGGL(HIP_KERNEL_NAME(draft_q4_head_shared<1U>),grid,dim3(256),0,s,h,blocks,shared);break;
-        case 2:hipLaunchKernelGGL(HIP_KERNEL_NAME(draft_q4_head_shared<2U>),grid,dim3(256),0,s,h,blocks,shared);break;
-        case 3:hipLaunchKernelGGL(HIP_KERNEL_NAME(draft_q4_head_shared<3U>),grid,dim3(256),0,s,h,blocks,shared);break;
-        case 4:hipLaunchKernelGGL(HIP_KERNEL_NAME(draft_q4_head_shared<4U>),grid,dim3(256),0,s,h,blocks,shared);break;
-        case 5:hipLaunchKernelGGL(HIP_KERNEL_NAME(draft_q4_head_shared<5U>),grid,dim3(256),0,s,h,blocks,shared);break;
-        case 6:hipLaunchKernelGGL(HIP_KERNEL_NAME(draft_q4_head_shared<6U>),grid,dim3(256),0,s,h,blocks,shared);break;
-        case 7:hipLaunchKernelGGL(HIP_KERNEL_NAME(draft_q4_head_shared<7U>),grid,dim3(256),0,s,h,blocks,shared);break;
-        default:hipLaunchKernelGGL(HIP_KERNEL_NAME(draft_q4_head_shared<8U>),grid,dim3(256),0,s,h,blocks,shared);break;
-        }
-        hip_check(hipGetLastError(),"MTP draft Q4 head batch (shared rows)");
+        if(a.config.runner_up)
+            hipLaunchKernelGGL(draft_argmax_rows<true>,dim3(partial_blocks,n),dim3(threads),0,s,h,step);
+        else
+            hipLaunchKernelGGL(draft_argmax_rows<false>,dim3(partial_blocks,n),dim3(threads),0,s,h,step);
+        hip_check(hipGetLastError(),"MTP draft argmax batch");
     }
-    if(a.config.q4 && tail_blocks) {
-        hipLaunchKernelGGL(draft_q4_head_tails,dim3(tail_blocks,n),dim3(256),0,s,h,blocks,shared);
-        hip_check(hipGetLastError(),"MTP draft Q4 head batch (own rows)");
-    }
-    if(a.config.runner_up)
-        hipLaunchKernelGGL(draft_argmax_rows<true>,dim3(partial_blocks,n),dim3(threads),0,s,h,step);
-    else
-        hipLaunchKernelGGL(draft_argmax_rows<false>,dim3(partial_blocks,n),dim3(threads),0,s,h,step);
-    hip_check(hipGetLastError(),"MTP draft argmax batch");
 }
 const std::uint32_t* HipMtpDraftHead::device_token(std::uint32_t step) const {
     require(step<impl_->config.max_depth,"MTP draft token slot is invalid");return impl_->slots+step;

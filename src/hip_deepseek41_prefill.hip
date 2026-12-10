@@ -20,6 +20,7 @@
 #include "xport/ahead_plan.hpp"
 #include "xport/ds41_adapter.hpp"
 #include "hip_deepseek41_prefill_xport.hpp"
+#include "strix/deepseek41_prefill_lease.hpp"
 #include "core/hip_range_weight_loader.hpp"
 #include "core/tp_join_sum.hpp"
 #include "core/hip_host_ready.hpp"
@@ -425,6 +426,9 @@ struct DevicePrefill::Impl {
     // unit boundaries), and a sequence left invalid by a cancelled task (extend refused until the next run)
     PrefillTask::State* task = nullptr;
     bool broken = false, cancel_broken = false;
+    // STRIX_DS41_PREFILL_LEASE: who progresses the pair transport during a run, and the Channel kept between runs
+    // (STRIX_DS41_PREFILL_LEASE_PERSIST; strix/deepseek41_prefill_lease.hpp)
+    prefill_lease::Ledger<prefill_xport::Exchange> lease;
     // row_split all-gathers on the communication stream, overlapped with independent work (default;
     // STRIX_DS41_PREFILL_ASYNC_GATHER=0: synchronous exchanges on the main stream)
     bool async_gather = true;
@@ -1344,6 +1348,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
 DevicePrefill::~DevicePrefill() {
     if (!impl_) return;
     if (impl_->prefetch.joinable()) impl_->prefetch.join();
+    (void)impl_->lease.reset_if_idle();  // a resident Channel ends its progress before the streams go
     for (auto& ln : impl_->lanes) {
         if (ln.done != nullptr) (void)hipEventDestroy(ln.done);
         if (ln.stream != nullptr) (void)hipStreamDestroy(ln.stream);
@@ -1537,6 +1542,9 @@ struct PrefillTask::State {
         if (!ok) {
             m->cancel_broken = true;  // the sequence's state is partial
             m->defer_next = 0;
+            // an error path: a resident Channel of an earlier leased run is dropped too (the peer is told at the next
+            // leased run and starts fresh with this rank)
+            (void)m->lease.reset_if_idle();
             try {
                 drain();
             } catch (...) {
@@ -1693,6 +1701,11 @@ void DevicePrefill::apply_levers() {
     if (o.fast_attention && o.fast_attention_flash) m.prepare_flash_mirrors();
     m.options = o;
     m.broken = true;  // like set_precision_for_new_sequence: the next run() starts a new sequence
+}
+
+void DevicePrefill::release_lease() {
+    if (impl_->task) throw std::logic_error("deepseek41 prefill: release_lease during a prefill task");
+    impl_->lease.reset();
 }
 
 void DevicePrefill::set_dense_select(bool on) {
@@ -2188,24 +2201,55 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         const char* value = std::getenv(name);
         return !(baseline && std::strcmp(baseline, "1") == 0) && value && std::strcmp(value, "1") == 0;
     };
-    std::unique_ptr<prefill_xport::Exchange> prefill_channel;
-    if (structure_enabled("STRIX_DS41_PREFILL_LEASE") && m.distributed() && m.task == nullptr) {
-        // The communicator and Channel must never progress the same transport
-        // together. Task scheduling can park and run other communicator users;
-        // retain its existing route until persistent ownership is qualified.
-        m.options.communicator->release_transport(st);
-        prefill_xport::Exchange::Options opt;
-        opt.rank = me;
-        opt.stream = st;
-        opt.capacity = std::size_t{16} << 20U;
-        opt.depth = 4;
-        prefill_channel = std::make_unique<prefill_xport::Exchange>(m.options.communicator->transport(), opt);
+    // The communicator and Channel must never progress the same transport together. Task scheduling can park and run
+    // other communicator users; it retains its existing route until that ownership is qualified.
+    prefill_lease::Request lease_request;
+    lease_request.requested = structure_enabled("STRIX_DS41_PREFILL_LEASE");
+    if (lease_request.requested) {
+        const char* persist = ::strix::levers::raw("STRIX_DS41_PREFILL_LEASE_PERSIST");
+        lease_request.persist = persist != nullptr && std::strcmp(persist, "1") == 0;
     }
-    if (structure_enabled("STRIX_DS41_PREFILL_LEASE"))
-        std::fprintf(stderr, "ds41 prefill lease: requested=1 effective=%u reason=%s\n", prefill_channel ? 1U : 0U,
-                     prefill_channel ? "draft-channel" : m.task ? "task-transport-ownership" : "not-distributed");
+    lease_request.distributed = m.distributed();
+    lease_request.task = m.task != nullptr;
+    const auto lease_decision = prefill_lease::resolve(lease_request);
+    // Pair the two ranks' Channels before the transport changes hands (strix/deepseek41_prefill_lease.hpp): each offers
+    // the generation it could reuse on this transport, stream and rank; both reuse it only if both offer the same one,
+    // else both make the next generation (also the Channel's wire epoch). One control exchange per leased run.
+    // A world-1 prefill has no communicator: the binding is read only for an effective lease, never before it.
+    prefill_lease::Offer lease_peer;
+    if (lease_decision.effective) {
+        if (m.options.communicator == nullptr)
+            throw std::logic_error("deepseek41 prefill lease: an effective lease needs a communicator");
+        const prefill_lease::Binding lease_binding{&m.options.communicator->transport(), st, me};
+        const auto mine = m.lease.offer(lease_decision, lease_binding).wire();
+        std::array<std::uint64_t, 3> other{};
+        try {
+            m.options.communicator->exchange_host(std::as_bytes(std::span(mine)), std::as_writable_bytes(std::span(other)),
+                                                  dist::Tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x6C736531U, P0});
+        } catch (...) {
+            (void)m.lease.reset_if_idle();  // the pair's state is unknown: never reuse this Channel
+            throw;
+        }
+        lease_peer = prefill_lease::Offer::from_wire(other);
+    }
+    prefill_lease::Scope<prefill_xport::Exchange> lease_scope(m.lease);  // yields after the Channel's users below are gone
+    prefill_xport::Exchange* const prefill_channel = m.lease.acquire(
+        lease_decision, lease_peer, [&] { m.options.communicator->release_transport(st); },
+        [&](std::uint64_t generation) {
+            prefill_xport::Exchange::Options opt;
+            opt.rank = me;
+            opt.epoch = generation;  // a stale peer Channel is refused by its first trailer, not by the drain deadline
+            opt.stream = st;
+            opt.capacity = std::size_t{16} << 20U;
+            opt.depth = 4;
+            return std::make_unique<prefill_xport::Exchange>(m.options.communicator->transport(), opt);
+        });
+    if (lease_decision.requested)
+        std::fprintf(stderr, "ds41 prefill lease: requested=1 effective=%u reason=%s%s%s generation=%llu\n", prefill_channel ? 1U : 0U,
+                     lease_decision.reason, prefill_channel ? " pairing=" : "", prefill_channel ? m.lease.last_pairing().reason : "",
+                     static_cast<unsigned long long>(m.lease.generation()));
     prefill_xport::Runtime prefill_runtime;
-    prefill_xport::Communicator prefill_wire(m.options.communicator, prefill_channel.get(), prefill_runtime);
+    prefill_xport::Communicator prefill_wire(m.options.communicator, prefill_channel, prefill_runtime);
     using PrefillRawCommunicator = prefill_xport::Communicator;
     using PrefillRawExchange = xport::Ds41RawSlotsExchange<PrefillRawCommunicator, hipStream_t, dist::Tag>;
     using PrefillStagedRawExchange = xport::Ds41RawSlotsStagedExchange<PrefillRawCommunicator, hipStream_t, dist::Tag>;
@@ -4185,6 +4229,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     if (gseed_rows != 0U)
         for (std::uint32_t j = 0; j < 3U; ++j) assemble_group_seed(j);
     prefill_wire.drain(); // validates every receipt before run state is published
+    lease_scope.drained();  // the communicator owns the transport again; a persistent Channel stays resident, idle
     m.seed_rows = defer ? 0U : seed_n;
     m.seed_first = P0 + seed_begin;
     check(hipStreamSynchronize(st), "prefill");

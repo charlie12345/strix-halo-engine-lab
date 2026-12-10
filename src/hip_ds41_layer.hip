@@ -2306,6 +2306,26 @@ static Q8A8View checked_q8_0_a8(const Q8A8View& v) {
 }
 
 void enqueue_q8_0_a8(const Q8A8View& v, void* stream) {
+    // More than site_part_rows rows (Q8_0, packed and native FP8 rows alike: a part offsets only the activation rows
+    // and the outputs): parts, each the launch a view of only those rows makes, then the output A8 over all rows.
+    if (v.rows > site_part_rows) {
+        require(v.codes && v.deltas && v.out && v.x_stride % 32U == 0 &&
+                    (!v.a8_codes || (v.a8_deltas && v.a8_sums && !v.accumulate && v.count % 32U == 0 && v.out_stride == v.count)),
+                "Q8_0 x A8 site view: rows in parts");
+        for (std::uint32_t first = 0; first < v.rows; first += site_part_rows) {
+            Q8A8View part = v;
+            part.rows = std::min(site_part_rows, v.rows - first);
+            part.codes = v.codes + std::size_t{first} * v.x_stride;
+            part.deltas = v.deltas + std::size_t{first} * (v.x_stride / 32U);
+            part.out = v.out + std::size_t{first} * v.out_stride;
+            part.a8_codes = nullptr;
+            part.a8_deltas = nullptr;
+            part.a8_sums = nullptr;
+            enqueue_q8_0_a8(part, stream);
+        }
+        if (v.a8_codes) enqueue_quantize_a8(v.out, v.count, v.rows, v.a8_codes, v.a8_deltas, v.a8_sums, stream);
+        return;
+    }
     if (v.packed == packed_native_fp8) {
         Q8A8View view = v;
         if (!view.per_group) view.per_group = view.count;
@@ -2442,7 +2462,9 @@ bool enqueue_q8_0_a8_ready(const Q8A8View& v, dist::ProducerStage stage, void* s
 }
 
 void enqueue_q8_0_a8_pair(const Q8A8View& a, const Q8A8View& b, void* stream) {
-    if (a.packed == packed_native_fp8 || b.packed == packed_native_fp8) {  // the native FP8 kernel takes one site per launch
+    // Above site_part_rows rows each site launches in its own parts (the pair kernel holds at most 4 rows); the native
+    // FP8 kernel takes one site per launch.
+    if (a.rows > site_part_rows || b.rows > site_part_rows || a.packed == packed_native_fp8 || b.packed == packed_native_fp8) {
         enqueue_q8_0_a8(a, stream);
         enqueue_q8_0_a8(b, stream);
         return;
@@ -2471,6 +2493,10 @@ void enqueue_f16_rows(const F16RowsView& v, void* stream) {
     require((v.weight || v.weight_f8) && v.x && v.out && v.count && v.width && v.rows >= 1, "F16 rows view");
     if (v.rows > max_rows && v.rows <= 16U && f16_rows_lanes_supported(v)) {
         enqueue_f16_rows_lanes(v, stream);
+        return;
+    }
+    if (v.weight_f8 && v.rows > site_part_rows) {  // F8 rows have decode kernels only: a wide view is a step's rows
+        enqueue_f16_step_rows(v, stream);
         return;
     }
     if (v.weight_f8) {  // F8 rows: only the lanes kernel reads them
@@ -2759,6 +2785,45 @@ void enqueue_f16_rows_pair(const F16RowsView& a, const F16RowsView& b, void* str
     }
     enqueue_f16_rows(a, stream);
     enqueue_f16_rows(b, stream);
+}
+
+namespace {
+// Rows [first, first + rows) of a view (the weights and the outputs' columns are the view's own).
+F16RowsView f16_rows_part(const F16RowsView& v, std::uint32_t first, std::uint32_t rows) {
+    F16RowsView part = v;
+    part.rows = rows;
+    part.x = v.x + std::size_t{first} * v.x_stride;
+    part.out = v.out + std::size_t{first} * v.out_stride;
+    return part;
+}
+}  // namespace
+
+void enqueue_f16_step_rows(const F16RowsView& v, void* stream) {
+    if (v.rows <= site_part_rows) {
+        enqueue_f16_rows(v, stream);
+        return;
+    }
+    require((v.weight || v.weight_f8) && v.x && v.out && v.count && v.width, "F16 step rows view");
+    for (std::uint32_t first = 0; first < v.rows; first += site_part_rows)
+        enqueue_f16_rows(f16_rows_part(v, first, std::min(site_part_rows, v.rows - first)), stream);
+}
+
+void enqueue_f16_step_rows_pair(const F16RowsView& a, const F16RowsView& b, void* stream) {
+    if (a.rows != b.rows) {  // no common parts: each view alone
+        enqueue_f16_step_rows(a, stream);
+        enqueue_f16_step_rows(b, stream);
+        return;
+    }
+    if (a.rows <= site_part_rows) {
+        enqueue_f16_rows_pair(a, b, stream);
+        return;
+    }
+    require((a.weight || a.weight_f8) && a.x && a.out && a.count && a.width && (b.weight || b.weight_f8) && b.x && b.out && b.count && b.width,
+            "F16 step rows pair view");
+    for (std::uint32_t first = 0; first < a.rows; first += site_part_rows) {
+        const std::uint32_t rows = std::min(site_part_rows, a.rows - first);
+        enqueue_f16_rows_pair(f16_rows_part(a, first, rows), f16_rows_part(b, first, rows), stream);
+    }
 }
 
 void set_f16_rows_wide(bool on) { f16_rows_wide_enabled = on; }

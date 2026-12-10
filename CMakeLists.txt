@@ -3113,6 +3113,15 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-family-multipliers-tests)
     add_test(NAME strix-family-multipliers-tests COMMAND strix-family-multipliers-tests)
     set_tests_properties(strix-family-multipliers-tests PROPERTIES LABELS "cpu")
+    # The shared rule for a family with no binding of an engine multiplier (strix/family_unbound_levers.hpp): a bound
+    # paged KV mode and a rot-lut pack are refused by name, the draft switches are decline records; Hy4, ERNIE and
+    # Nemotron routes. The DeepSeek-V4.1, GLM-5.3 and MiniMax-M3.1 resolvers are covered by their defaults suites.
+    add_executable(strix-family-unbound-levers-tests tests/family_unbound_levers_tests.cpp)
+    target_include_directories(strix-family-unbound-levers-tests PRIVATE src include tests)
+    target_link_libraries(strix-family-unbound-levers-tests PRIVATE strix_serve_json strix-weight Threads::Threads)
+    strix_target_warnings(strix-family-unbound-levers-tests)
+    add_test(NAME strix-family-unbound-levers-tests COMMAND strix-family-unbound-levers-tests)
+    set_tests_properties(strix-family-unbound-levers-tests PROPERTIES LABELS "cpu")
     # Hybrid sidecar overlay (strix/weight/hybrid_rot_lut_overlay.hpp): switches, tier rule, pass routing and the pack
     # admission of the DeepSeek-V4.1, GLM-5.3 and MiniMax-M3.1 bindings (routed experts stay on their resident storage).
     add_executable(strix-hybrid-rot-lut-overlay-tests tests/hybrid_rot_lut_overlay_tests.cpp)

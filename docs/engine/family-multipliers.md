@@ -14,6 +14,7 @@ drafter block, and its tensor naming map.
 | `include/strix/spec/draft/draft_multipliers.hpp` | the burst gear, the paged lookup stream, the chain decorators and their declines |
 | `include/strix/weight/rot_lut_family.hpp` | the rot-lut pack contract of a family: tier gate, checkpoint and source verification, stage accounting |
 | `include/strix/hip_rot_lut_family.hpp` | device upload of the consumed stage classes and the calls of the shared rot-lut launcher |
+| `include/strix/family_unbound_levers.hpp` | the launch-time answer of a family for a multiplier it has no binding for: the refusal by name or the decline record |
 
 ## Switches
 
@@ -33,9 +34,20 @@ the run computes on a route that cannot honor it is refused by name instead.
 | family | paged KV | burst gear and paged lookup | rot-lut pack |
 |---|---|---|---|
 | Inkling 2 Mini (`src/inkling2/inkling2_mini_multipliers.hpp`) | refused by name: the resident decoder has no reader of the shared 64-token pages | chain arms of the command line and of the lone served lane | verified; head, dense and expert classes declined |
-| Nemotron 3.5 Bolt E4B (`src/gemma4/engine/multipliers.hpp`) | refused by name: no decode attention launcher reads the shared pages | the DFlash draft session of the run, whichever arm holds it | not bound |
-| Hy4 (`src/hy4/hy4_rot_lut.hpp`) | not bound | not bound | verified; head, dense and expert classes declined; a split GGUF is refused |
-| ERNIE (`include/strix/ernie/rot_lut.hpp`) | not bound | not bound | verified; head, dense and expert classes declined |
+| Nemotron 3.5 Bolt E4B (`src/gemma4/engine/multipliers.hpp`) | refused by name: no decode attention launcher reads the shared pages | the DFlash draft session of the run, whichever arm holds it | refused by name: no binding |
+| Hy4 (`src/hy4/hy4_rot_lut.hpp`) | refused by name: the forward reads its contiguous KV | declined by record: no arm takes the shared gear or the lookup stream | verified; head, dense and expert classes declined; a split GGUF is refused |
+| ERNIE (`include/strix/ernie/rot_lut.hpp`) | refused by name: the forward reads its contiguous KV | declined by record: the `--draft` arms are the engine's own | verified; head, dense and expert classes declined |
+| DeepSeek-V4.1 (`src/deepseek41_pair_defaults.cpp`) | refused by name | declined by record | refused by name: its rot-lut matrices come from the [hybrid overlay](hybrid-rot-lut-overlay.md) |
+| GLM-5.3 (`src/glm/load/glm_rank_defaults.hpp`) | refused by name | declined by record | refused by name: hybrid overlay |
+| MiniMax-M3.1 (`src/minimax/engine/mm_defaults.cpp`) | refused by name | declined by record | refused by name: hybrid overlay |
+| Qwen HIP decode (`apps/qwen_effective_config.hpp`) | refused by name: no launcher reads the shared pages yet | the paged lookup is bound in the MTP bridge; the shared burst gear is declined by record (the engine has its own [burst depth](speculative/burst-depth-and-block-drafter-contract.md)) | bound: [rot-lut pack binding](rot-lut-pack-binding.md) |
+
+Every row is one rule for the family's command line and its server: the answer is given where the
+family resolves its launch (its defaults resolver, or the load hook both entry points call). A cell
+that says refused or declined without a binding of its own answers through
+`include/strix/family_unbound_levers.hpp`: a set switch is never ignored. The CUDA entry points
+(DeepSeek-V4.1 replica, Qwen) and the dense Qwen3.8-27B engine do not read these switches; the
+Inkling 2 Mini binding is one file for its HIP and CUDA backends.
 
 ### Paged KV
 
@@ -85,5 +97,6 @@ stage and passing its device receipt and quality gate; the pack then enters the 
 | suite | covers |
 |---|---|
 | `strix-family-multipliers-tests` | gear transitions, both decorators, the lookup stream, equal ids with and without the multipliers, the declines, the family KV refusals, the Inkling 2 and Nemotron adapters |
+| `strix-family-unbound-levers-tests` | the shared rule of an unbound multiplier (refusals by name, decline records, malformed values, bound multipliers left to their owner) and the Hy4, ERNIE and Nemotron routes; the DeepSeek-V4.1, GLM-5.3 and MiniMax-M3.1 resolvers are covered by `strix-deepseek41-pair-defaults-tests`, `strix-glm5-rank-defaults-cpu-tests` and `strix-minimax-defaults-tests` |
 | `strix-rot-lut-family-tests` | the pack contract and its refusals, per-stage declines and receipt, the Hy4, ERNIE and Inkling 2 naming maps, one real pack through each family's request |
 | `strix-hip-rot-lut-family-tests` | device upload of the consumed classes only, expert views, both calls bitwise equal to the shared launcher called directly, the argument contract (GPU fixture, synthetic pack) |

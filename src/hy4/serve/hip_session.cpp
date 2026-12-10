@@ -526,6 +526,8 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against the GGUF and its stage classes
     // are declined by name, since no stage of this forward binds a rot-lut form yet (hy4/hy4_rot_lut.hpp).
     static_cast<void>(::strix::hy4::bind_rot_lut_pack(native.parts, resolved->resolution.profile, std::cerr));
+    // The other shared multipliers (paged KV, burst gear, paged lookup) have no binding here: refused or recorded.
+    ::strix::hy4::require_unbound_levers(resolved->resolution.profile, std::cerr);
     const auto load_profile = forward_profile(resolved->resolution);
     native.prompt_rows = options.prompt_rows.value_or(load_profile.prompt_rows.value_or(native.prompt_rows));
     native.head_q8 = options.head_q8.value_or(load_profile.head_q8.value_or(native.head_q8));

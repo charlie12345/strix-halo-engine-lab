@@ -1396,6 +1396,48 @@ void test_declines() {
     check(conflicts(md::profile_resolution(lookup(off))).empty(), "an explicit off is not a decline");
 }
 
+// The shared family multipliers this engine does not bind (strix/family_unbound_levers.hpp): the rank and the server
+// resolve through the same call, so a set switch is refused by name or recorded for both; unset, the text is unchanged.
+void test_unbound_levers() {
+    const EnvMap none;
+    check(md::unbound_levers_text(lookup(none)).empty(), "unbound levers: unset writes nothing");
+    const std::string plain = md::effective_config(md::Cli{}, lookup(none));
+    check(plain.find("strix-decline/v1") == std::string::npos, "unbound levers: unset leaves the effective config unchanged");
+    const EnvMap drafts{{"STRIX_BLOCK_DRAFT_BURST", "1"}, {"STRIX_PAGED_TRIGRAM_LOOKUP", "1"}};
+    const std::string text = md::unbound_levers_text(lookup(drafts));
+    check(text.find("lever=STRIX_BLOCK_DRAFT_BURST requested=1 effective=0 origin=backend "
+                    "regime=\"family=minimax route=pair rank engine\"") != std::string::npos &&
+              text.find("lever=STRIX_PAGED_TRIGRAM_LOOKUP requested=1 effective=0 origin=backend "
+                        "regime=\"family=minimax route=pair rank engine\"") != std::string::npos,
+          "unbound levers: the draft switches are decline records");
+    check(md::effective_config(md::Cli{}, lookup(drafts)).find(text) != std::string::npos,
+          "unbound levers: the effective config states the declines");
+    const auto refusal = [](const EnvMap& env) -> std::string {
+        try {
+            (void)md::unbound_levers_text(lookup(env));
+        } catch (const std::invalid_argument& e) {
+            return e.what();
+        }
+        return {};
+    };
+    for (const char* mode : {"exact_bf16", "fast_f16v", "fast_hybrid_int8", "turbo_int8"}) {
+        const EnvMap kv{{"STRIX_PAGED_KV_MODE", mode}, {"STRIX_MM_PRODUCT_PROFILE", "turbo"}};
+        check(refusal(kv).find("route pair rank engine reads the contiguous KV only") != std::string::npos,
+              std::string("unbound levers: paged KV ") + mode + " is refused by route name");
+    }
+    const EnvMap pack{{"STRIX_ROT_LUT_PACK", "/packs/x.pack"}};
+    check(refusal(pack).find("STRIX_ROT_LUT_PACK=/packs/x.pack refused: minimax binds no rot-lut family pack") != std::string::npos &&
+              refusal(pack).find("STRIX_HYBRID_ROT_LUT_PACK") != std::string::npos,
+          "unbound levers: a rot-lut family pack is refused and the overlay switch is named");
+    bool threw = false;
+    try {
+        (void)md::effective_config(md::Cli{}, lookup(pack));
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    check(threw, "unbound levers: the effective config refuses as the launch does");
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::cerr << "usage: " << argv[0] << " minimax_production_receipt.txt\n";
@@ -1426,6 +1468,7 @@ int main(int argc, char** argv) {
         test_declines();
         test_router_wmma();
         test_turbo_product_profile();
+        test_unbound_levers();
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";
         return 1;

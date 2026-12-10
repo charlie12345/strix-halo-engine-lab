@@ -18,6 +18,7 @@
 #include "glm/prefill/glm_pf_variants.hpp"
 #include "glm/prefill/glm_pf_capacity_policy.hpp"
 #include "strix/engine_profile.hpp"
+#include "strix/family_unbound_levers.hpp"
 #include "strix/profile/promotion_scope.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/hc/hc_coeff_bank.hpp"
@@ -45,6 +46,9 @@
 namespace strix::glm::rank_defaults {
 // KV precision (--kv, strix/session/kv_precision.hpp): the BF16 MLA latent cache is the only KV path of this engine.
 inline constexpr ::strix::session::kv_precision::Caps kKvCaps{"glm-pair", ::strix::session::kv_precision::Precision::bf16, 0U, "bf16 (MLA latent)", {}, {}};
+// This engine binds none of the shared family multipliers: its rot-lut matrices come from the hybrid overlay.
+inline constexpr ::strix::family_unbound::Route kUnboundLevers{"glm", "rank engine", false, false, false, false,
+                                                             ::strix::weight::hybrid_rot_lut::kPackEnv};
 
 using EnvGet = std::function<const char*(const char*)>;
 
@@ -308,6 +312,10 @@ struct Effective {
     // Hybrid sidecar overlay (STRIX_HYBRID_ROT_LUT_PACK, strix/weight/hybrid_rot_lut_overlay.hpp): opt-in, off when
     // unset. The shared resolver applies the tier rule for one rank and for the pair alike; the engine opens the pack.
     strix::weight::hybrid_rot_lut::Resolution hybrid_rot_lut;
+    // The shared family multipliers this engine does not bind (strix/family_unbound_levers.hpp): a set
+    // STRIX_PAGED_KV_MODE or STRIX_ROT_LUT_PACK is refused by name in resolve(); a set STRIX_BLOCK_DRAFT_BURST or
+    // STRIX_PAGED_TRIGRAM_LOOKUP is a decline record here. Empty when none is set.
+    strix::family_unbound::Resolution unbound_levers;
     ModelFacts head;
     bool mtp_spec_candidate = false;
     unsigned kmax = 3;
@@ -631,6 +639,8 @@ inline Effective resolve(const Request& r, const EnvGet& env, const ModelFacts& 
     }
     e.hybrid_rot_lut = strix::weight::hybrid_rot_lut::resolve(hybrid_rot_lut::kFamily, env,
         e.product ? e.product->profile : strix::profile::Name::standard, e.baseline);
+    e.unbound_levers = strix::family_unbound::resolve(kUnboundLevers, env,
+        e.product ? e.product->profile : strix::profile::Name::standard, e.baseline);
     e.xch = r.xch;
     const bool g3_only = r.g3 && !r.decode_or_batch && r.idcheck == 0;
     const bool smoke_head = env_is(env, "STRIX_GLM_SMOKE_HEAD", "1");
@@ -788,6 +798,7 @@ inline void apply_env(const Effective& e, const std::function<void(const char*, 
     if (!e.hybrid_rot_lut.tier_export.empty())
         setenv_if_unset(strix::weight::hybrid_rot_lut::kTierEnv, e.hybrid_rot_lut.tier_export.c_str());
     if (e.hybrid_rot_lut.decline) (void)strix::profile::record_decline(*e.hybrid_rot_lut.decline, std::cerr);
+    strix::family_unbound::record(e.unbound_levers, std::cerr);
     if (e.product) strix::profile::apply(*e.product, [&](const char* key, const char* value) {
         // Profile-owned WMMA lives on the request's submission thread only.
         if (std::string_view(key) != "STRIX_GLM_PF_WMMA") setenv_if_unset(key, value);
@@ -860,6 +871,8 @@ inline std::string print(const Effective& e, bool include_asset_receipt = true) 
     s += std::string("effective pair-run-ahead=") + (e.pair_run_ahead.on ? "1" : "0") + " (" + e.pair_run_ahead.reason + ")\n";
     if (e.hybrid_rot_lut.request.on() || e.hybrid_rot_lut.decline)  // unset: the effective text is unchanged
         s += "effective " + strix::weight::hybrid_rot_lut::describe(hybrid_rot_lut::kFamily, e.hybrid_rot_lut) + "\n";
+    for (const auto& decline : e.unbound_levers.declines)  // unset: the effective text is unchanged
+        s += "effective " + strix::profile::decline_line(decline) + "\n";
     line("max-rows", e.max_rows);
     if (max_rows_auto(e)) s += "effective max-rows-admission=startup-admission-and-rank-min (8192 candidate, 4096 fallback)\n";
     s += "effective xch=" + e.xch + "\n";

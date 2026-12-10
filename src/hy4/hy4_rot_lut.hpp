@@ -11,6 +11,7 @@
 // Stage forms: none yet. The Hy4 forward evaluates its head, dense and expert stages from its own images; a bound
 // pack is verified and every stage class is recorded as a decline until a stage binds the shared launcher
 // (strix/hip_rot_lut_family.hpp) with its device receipt and gate.
+#include "strix/family_unbound_levers.hpp"
 #include "strix/weight/rot_lut_family.hpp"
 
 #include <filesystem>
@@ -66,6 +67,16 @@ inline constexpr unsigned kRotLutStageForms = 0U;
     auto binding = rot_lut_family::bind_pack(rot_lut_request(tier, pack), parts.front().string(), log);
     log << binding.receipt(kRotLutFamily) << '\n';
     return binding;
+}
+
+// The shared multipliers this engine has no binding for (strix/family_unbound_levers.hpp): a bound
+// STRIX_PAGED_KV_MODE is refused by name (the forward reads its contiguous KV); STRIX_BLOCK_DRAFT_BURST and
+// STRIX_PAGED_TRIGRAM_LOOKUP are recorded as declines (no arm of this engine's speculation takes the shared gear or
+// the paged lookup stream). The rot-lut pack is this file's own binding. Unset: nothing happens.
+inline constexpr ::strix::family_unbound::Route kUnboundLevers{kRotLutFamily, "rank forward", false, true, false, false, nullptr};
+inline void require_unbound_levers(::strix::profile::Name tier, std::ostream& log,
+    const ::strix::family_unbound::Lookup& env = ::strix::family_unbound::process_env()) {
+    ::strix::family_unbound::require(kUnboundLevers, env, tier, false, log);
 }
 
 }  // namespace strix::hy4

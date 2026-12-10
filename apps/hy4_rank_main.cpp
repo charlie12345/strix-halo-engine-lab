@@ -921,6 +921,8 @@ int run(int argc, char** argv) {
     // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against the GGUF and its stage classes
     // are declined by name, since no stage of this forward binds a rot-lut form yet (hy4/hy4_rot_lut.hpp).
     if (!print_config) static_cast<void>(strix::hy4::bind_rot_lut_pack(o.parts, profile.profile, std::cerr));
+    // The other shared multipliers (paged KV, burst gear, paged lookup) have no binding here: refused or recorded.
+    if (!print_config) strix::hy4::require_unbound_levers(profile.profile, std::cerr);
     const auto load_profile = strix::hy4::forward_profile(profile);
     o.prompt_q8_f16 = load_profile.prompt_q8_f16;
     o.prefill_expert_a8 = resolved->prefill_expert_a8;

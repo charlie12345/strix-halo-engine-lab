@@ -1175,7 +1175,41 @@ void test_mtp_payload_digest() {
     CHECK(plain.mtp_spec.value == "0" && rd::print(plain, false).find("effective mtp-payload=") == std::string::npos);
 }
 
+// The shared family multipliers this engine does not bind (strix/family_unbound_levers.hpp), resolved by the one
+// resolver of the rank command line and the server: refused by name or recorded; unset, the text is unchanged.
+void test_unbound_levers() {
+    const Args work{"--decode", "1"};
+    const auto plain = resolve(work, {});
+    CHECK(plain.unbound_levers.empty());
+    CHECK(rd::print(plain).find("strix-decline/v1") == std::string::npos);
+    const auto drafts = resolve(work, {{"STRIX_BLOCK_DRAFT_BURST", "1"}, {"STRIX_PAGED_TRIGRAM_LOOKUP", "1"}});
+    CHECK(drafts.unbound_levers.declines.size() == 2U);
+    const std::string text = rd::print(drafts);
+    CHECK(text.find("effective strix-decline/v1 lever=STRIX_BLOCK_DRAFT_BURST requested=1 effective=0 origin=backend "
+                    "regime=\"family=glm route=rank engine\"") != std::string::npos);
+    CHECK(text.find("effective strix-decline/v1 lever=STRIX_PAGED_TRIGRAM_LOOKUP requested=1 effective=0 origin=backend "
+                    "regime=\"family=glm route=rank engine\"") != std::string::npos);
+    const auto refusal = [&](const Env& env) -> std::string {
+        try {
+            (void)resolve(work, env);
+        } catch (const std::invalid_argument& e) {
+            return e.what();
+        }
+        return {};
+    };
+    for (const char* mode : {"exact_bf16", "fast_f16v", "fast_hybrid_int8", "turbo_int8"})
+        CHECK(refusal({{"STRIX_PAGED_KV_MODE", mode}}).find(std::string("STRIX_PAGED_KV_MODE=") + mode) != std::string::npos);
+    CHECK(refusal({{"STRIX_PAGED_KV_MODE", "exact_bf16"}}).find("route rank engine reads the contiguous KV only") !=
+          std::string::npos);
+    const std::string pack = refusal({{"STRIX_ROT_LUT_PACK", "/packs/x.pack"}});
+    CHECK(pack.find("STRIX_ROT_LUT_PACK=/packs/x.pack refused: glm binds no rot-lut family pack") != std::string::npos);
+    CHECK(pack.find("STRIX_HYBRID_ROT_LUT_PACK") != std::string::npos);
+    // The server resolver is the same call.
+    CHECK(refusal({{"STRIX_PAGED_KV_MODE", "off"}}).empty());
+}
+
 int main() {
+    test_unbound_levers();
     test_sampled_mtp_admission();
     test_all_on_values_accepted();
     test_pf_variants();

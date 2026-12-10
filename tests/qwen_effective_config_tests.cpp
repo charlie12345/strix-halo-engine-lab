@@ -614,6 +614,34 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         expect(!declined_for_http,"Qwen HTTP: a drafter bundle is not declined as an explicit route");
     }
     {
+        // The shared multipliers this engine does not bind (strix/family_unbound_levers.hpp), answered by the one
+        // resolver of the command line and the server: no launcher reads the shared paged KV pool, so a bound mode is
+        // refused by name; the shared burst gear has no arm here, so its switch is a decline record.
+        const Environment base{{"STRIX_BATCH_PROMPT_SMALL","0"}};
+        const auto refusal=[&](Environment env) -> std::string {
+            env.insert(base.begin(),base.end());
+            try { (void)resolve(RequestedOptions{parse(args),env},memory); }
+            catch(const std::invalid_argument& e) { return e.what(); }
+            return {};
+        };
+        const auto declined=[](std::string_view lever) {
+            for (const auto& row : strix::profile::process_declines().snapshot())
+                if (row.lever==lever && row.regime=="family=qwen route=hip decode") return true;
+            return false;
+        };
+        expect(refusal({}).empty() && refusal({{"STRIX_PAGED_KV_MODE","off"}}).empty() &&
+            !declined("STRIX_BLOCK_DRAFT_BURST"),"Qwen unbound multipliers: unset and off change nothing");
+        for (const char* mode : {"exact_bf16","fast_f16v","fast_hybrid_int8","turbo_int8"})
+            expect(refusal({{"STRIX_PAGED_KV_MODE",mode}}).find(std::string("STRIX_PAGED_KV_MODE=")+mode)!=std::string::npos,
+                "Qwen unbound multipliers: a bound paged KV mode is refused by name");
+        expect(refusal({{"STRIX_PAGED_KV_MODE","bf16"}}).find("STRIX_PAGED_KV_MODE")!=std::string::npos,
+            "Qwen unbound multipliers: an unknown paged KV mode is rejected by name");
+        expect(refusal({{"STRIX_BLOCK_DRAFT_BURST","1"}}).empty() && declined("STRIX_BLOCK_DRAFT_BURST"),
+            "Qwen unbound multipliers: the shared burst gear is declined by record");
+        expect(refusal({{"STRIX_BLOCK_DRAFT_BURST","on"}}).find("STRIX_BLOCK_DRAFT_BURST")!=std::string::npos,
+            "Qwen unbound multipliers: a malformed burst value is rejected by name");
+    }
+    {
         // qcq: an explicit host budget + strict L0 on the HTTP batch route resolves the solo suffix class (the
         // scheduler the L0 gate below pins by env). No mode, capture, STRIX_BATCH_CACHE_SOLO=0, AUTO and the fixed
         // route keep the incumbent scheduler. One resolver: the same options reach the bridge and the identity.

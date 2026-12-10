@@ -20,6 +20,7 @@
 #include "strix/residual_precision_route.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/profile/decline.hpp"
+#include "strix/family_unbound_levers.hpp"
 #include <iostream>
 #include "strix/serve/owner_admission.hpp"
 #include "hip_decode_options.hpp"
@@ -239,6 +240,11 @@ inline Environment requested_prefill_environment() {
         env.emplace("STRIX_ROT_LUT_PACK", value);
     if (const char* value = ::strix::envcfg::text("STRIX_ROT_LUT_SOURCE"); value && *value)
         env.emplace("STRIX_ROT_LUT_SOURCE", value);
+    // The shared multipliers this engine has no binding for (strix/family_unbound_levers.hpp): the resolver answers
+    // them from this snapshot. Their owners record the typed reads; a set value is carried as written.
+    for (const char* name : {::strix::paged_levers::kModeEnv, ::strix::paged_levers::kSinkEnv, ::strix::paged_levers::kRecentEnv,
+             ::strix::spec::multipliers::kBurstEnv})
+        if (const char* value = ::strix::envcfg::lookup_unrecorded(name); value && *value) env.emplace(name, value);
     return env;
 }
 // Launch/copy organizations only, never arithmetic. The LM-head pair schedules the virtual Q8 LM head, which is a
@@ -945,6 +951,19 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
             if (o.product_profile.is_turbo())
                 result.environment[std::string(strix::profile::turbo::kCacheNamespaceEnv)] = o.product_profile.cache_namespace();
         }
+    }
+    {   // The shared multipliers this engine does not bind (strix/family_unbound_levers.hpp), for the command line and
+        // the server alike: no launcher reads the shared paged KV pool, so a bound STRIX_PAGED_KV_MODE is refused by
+        // name; no arm takes the shared burst gear (STRIX_MTP_BURST_DEPTH is this engine's own), so
+        // STRIX_BLOCK_DRAFT_BURST=1 is a decline record. The rot-lut pack and the paged lookup are bound above and in
+        // the MTP bridge. Unset: nothing is read or written.
+        static constexpr strix::family_unbound::Route route{"qwen", "hip decode", false, true, false, true, nullptr};
+        const auto get = [&](const char* name) -> const char* {
+            const auto it = request.environment.find(name);
+            return it == request.environment.end() ? nullptr : it->second.c_str();
+        };
+        strix::family_unbound::record(strix::family_unbound::resolve(route, get, o.product_profile.profile,
+            o.baseline || env_is(request.environment, "STRIX_BASELINE", "1")), std::cerr);
     }
     if (result.options.eager_code_load && !result.environment.contains("HIP_ENABLE_DEFERRED_LOADING"))
         result.environment["HIP_ENABLE_DEFERRED_LOADING"] = "0";

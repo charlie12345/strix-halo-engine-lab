@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "strix/engine_profile.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/session/kv_precision.hpp"
 
 // Two-node (TP2 pair) defaults of the deepseek41 apps: the plain invocation resolves to the measured production
@@ -99,6 +100,8 @@ struct Resolved {
     std::vector<std::pair<std::string, std::string>> set_env;  // set (they were unset)
     std::vector<std::string> unset_env;                        // a path variable given as =0: removed
     std::vector<std::string> notices;                          // one line each
+    // Set switches of shared multipliers this engine does not bind (strix/family_unbound_levers.hpp); empty when unset.
+    std::vector<strix::profile::Decline> declines;
     bool print_only = false;                                   // --print-effective-config (removed from args)
     std::optional<strix::profile::Resolution> profile;         // --profile (removed from args); always resolved
     strix::session::kv_precision::Resolution kv;

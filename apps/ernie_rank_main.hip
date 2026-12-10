@@ -716,6 +716,8 @@ int run(int argc, char** argv) {
     // STRIX_ROT_LUT_PACK (opt-in; unset: nothing is read): the pack is verified against this rank's checkpoint and its
     // stage classes are declined by name, since no stage of this forward binds a rot-lut form yet (strix/ernie/rot_lut.hpp).
     static_cast<void>(strix::ernie::bind_rot_lut_pack(settings.model, settings.product.profile, std::cerr));
+    // The other shared multipliers (paged KV, burst gear, paged lookup) have no binding here: refused or recorded.
+    strix::ernie::require_unbound_levers(settings.product.profile, std::cerr);
     pr::resolve_settings(settings);
     for (const auto& c : chats)
         if (c.prompt.empty() || c.prompt.size() + generate > settings.context)

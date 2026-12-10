@@ -155,7 +155,8 @@ public:
     [[nodiscard]] double ewma_ms_per_token(std::size_t replica) const noexcept;
     [[nodiscard]] double ewma_prefill_ms_per_ktok(std::size_t replica) const noexcept;
     [[nodiscard]] RouteReason last_reason() const noexcept;
-    // Number of leading full prompt blocks recorded for `replica` (test and status aid).
+    // Number of leading full prompt blocks proven for `replica`: the depth of the deepest block recorded for it
+    // (test and status aid).
     [[nodiscard]] std::size_t matching_blocks(std::string_view prompt_bytes, std::size_t replica) const noexcept;
 
 private:

@@ -37,7 +37,10 @@ sin esquema. Un ámbito numérico es el índice de la interfaz local.
 1. Una sesión con nombre (`/v1/sessions/<id>/...`, cabecera `X-Session-Id` o campo `session_id` del cuerpo) vuelve a
    la réplica que la tiene.
 2. Si no, la réplica que ya vio el tramo inicial más largo del prompt (hashes de bloques de 1 KiB), salvo que esté
-   más de una petición más ocupada que la otra.
+   más de una petición más ocupada que la otra. El hash de cada bloque cubre todo el prompt hasta él, así que basta
+   el bloque más profundo que el router aún tiene anotado: una conversación larga conserva su réplica aunque otro
+   tráfico sustituya algunos de sus bloques anteriores en la tabla (`--affinity-entries` entradas; un prompt más
+   nuevo sustituye a uno más antiguo).
 3. Si no, la réplica menos ocupada (`slots_busy + queue_depth` del `GET /api/status` de cada réplica, y las
    peticiones que este router colocó en ella y aún no han terminado).
 

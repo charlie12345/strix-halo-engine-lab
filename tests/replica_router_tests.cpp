@@ -162,6 +162,83 @@ void session_stickiness() {
     router.finished(0, request("y", "conv-1"));
 }
 
+// One conversation: `blocks` full 64-byte blocks, every one unique to (id, block).
+std::string conversation(std::size_t id, std::size_t blocks) {
+    std::string out;
+    for (std::size_t b = 0; b < blocks; ++b) {
+        std::string block = "conv " + std::to_string(id) + " block " + std::to_string(b) + " ";
+        block.resize(64, static_cast<char>('a' + (id + b) % 26));
+        out += block;
+    }
+    return out;
+}
+
+// The prefix table is direct-mapped and every request writes all its blocks, so under concurrent traffic some
+// blocks of a long conversation are always replaced by other prompts. The deepest recorded block proves the whole
+// prefix; a replaced block in front of it must not end the match.
+void chain_survives_overwritten_blocks() {
+    {
+        // One conversation, and unrelated traffic until its first block is gone while a deeper one is still there.
+        ReplicaRouter router(2, 64, 64);
+        const auto base = conversation(1000, 24);
+        std::vector<ReplicaState> states{replica(1), replica(0)};
+        require(router.place(request(base), states) == 1, "the conversation starts on replica 1");
+        router.finished(1, request(base));
+        require(router.matching_blocks(base, 1) == 24, "every block recorded");
+        states = {replica(0), replica(4)};
+        // A hole: a block whose slot another prompt took, in front of a block that is still recorded.
+        const auto hole = [&] {
+            const std::size_t deepest = router.matching_blocks(base, 1);
+            for (std::size_t d = 1; d < deepest; ++d)
+                if (router.matching_blocks(base.substr(0, d * 64), 1) != d) return deepest >= 12;
+            return false;
+        };
+        bool punched = false;
+        for (std::size_t other = 0; other < 64 && !punched; ++other) {
+            const auto noise = conversation(2000 + other, 1);
+            require(router.place(request(noise), states) == 0, "unrelated traffic goes to replica 0");
+            router.finished(0, request(noise));
+            punched = hole();
+        }
+        require(punched, "unrelated prompts replaced a block of the conversation and left a deeper one");
+        // The next turn: the same conversation plus two new blocks, both replicas equally loaded.
+        const auto next = base + conversation(1001, 2);
+        states = {replica(0), replica(0)};
+        require(router.place(request(next), states) == 1 && router.last_reason() == RouteReason::prefix,
+            "the turn returns to the replica that holds the conversation although a block in front of its deepest one was replaced");
+        router.finished(1, request(next));
+        require(router.matching_blocks(next, 1) == 26 && router.matching_blocks(next, 0) == 0, "and the chain is whole again");
+    }
+    // 64 interleaved conversations of 200 blocks each in the default 4096-slot table (12800 blocks for 4096 slots):
+    // every follow-up turn returns to the replica of its previous turn.
+    for (const WorkPolicy policy : {WorkPolicy::count, WorkPolicy::tokens, WorkPolicy::priced}) {
+        ReplicaRouterOptions options;
+        options.block_bytes = 64;
+        options.work = policy;
+        ReplicaRouter router(2, options);
+        constexpr std::size_t conversations = 64, blocks = 200;
+        std::vector<std::string> text(conversations);
+        const std::vector<ReplicaState> idle{replica(0), replica(0)};
+        for (std::size_t c = 0; c < conversations; ++c) {
+            text[c] = conversation(c, blocks);
+            const std::vector<ReplicaState> steer{replica(c % 2 ? 2 : 0), replica(c % 2 ? 0 : 2)};
+            require(router.place(request(text[c]), steer) == c % 2, "first turn placed by load");
+            router.finished(c % 2, request(text[c]));
+        }
+        std::size_t replaced = 0;
+        for (std::size_t c = 0; c < conversations; ++c)
+            replaced += router.matching_blocks(text[c].substr(0, 64), c % 2) == 0 ? 1U : 0U;
+        require(replaced >= conversations / 4, "the table is under pressure: many first blocks were replaced");
+        for (std::size_t turn = 1; turn <= 3; ++turn)
+            for (std::size_t c = 0; c < conversations; ++c) {
+                text[c] += conversation(1000 * turn + c, 2);
+                require(router.place(request(text[c]), idle) == c % 2 && router.last_reason() == RouteReason::prefix,
+                    "a long conversation keeps its replica under concurrent traffic");
+                router.finished(c % 2, request(text[c]));
+            }
+    }
+}
+
 void prefix_affinity() {
     ReplicaRouter router(2, 1024, 64);
     const auto base = prompt('A', 4, 'A', 4);
@@ -1064,6 +1141,7 @@ int main() {
         work_aware_placement();
         test_pair_capacity();
         session_stickiness();
+        chain_survives_overwritten_blocks();
         prefix_affinity();
         unhealthy_and_excluded();
         status_and_request_parsing();

@@ -320,18 +320,21 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
         }
     }
     if (chosen == kNoReplica) {
-        // Per replica: number of leading blocks recorded for it.
-        std::uint64_t alive = 0;
-        for (std::size_t r = 0; r < n; ++r) if (usable(r)) alive |= 1ULL << r;
-        std::array<std::uint32_t, kMaxReplicas> blocks{};
+        // Per replica: the depth of the deepest block recorded for it. The key of a block is the hash of the whole
+        // prefix up to it, so a recorded block proves every block before it: a slot that another prompt took in
+        // between (the table is direct-mapped) is passed over and the scan goes on to the deeper blocks.
+        std::uint64_t usable_mask = 0;
+        for (std::size_t r = 0; r < n; ++r) if (usable(r)) usable_mask |= 1ULL << r;
+        std::array<std::size_t, kMaxReplicas> blocks{};
         std::uint64_t best_mask = 0;
-        std::size_t depth = 0;
+        std::size_t depth = 0, at = 0;
         for_each_block(request.prompt_bytes, [&](std::uint64_t key) {
+            ++at;
             const Chain& c = chains_[key % chains_.size()];
-            alive &= c.key == key ? c.mask : 0;
-            if (!alive) return false;
-            best_mask = alive; ++depth;
-            for (std::size_t r = 0; r < n; ++r) if ((alive >> r) & 1U) ++blocks[r];
+            const std::uint64_t holders = c.key == key ? c.mask & usable_mask : 0U;
+            if (!holders) return true;
+            best_mask = holders; depth = at;
+            for (std::size_t r = 0; r < n; ++r) if ((holders >> r) & 1U) blocks[r] = at;
             return true;
         });
         if (depth != 0) {
@@ -477,11 +480,11 @@ RouteReason ReplicaRouter::last_reason() const noexcept {
 std::size_t ReplicaRouter::matching_blocks(std::string_view prompt_bytes, std::size_t replica) const noexcept {
     const std::lock_guard lock(mutex_);
     if (replica >= inflight_.size()) return 0;
-    std::size_t depth = 0;
+    std::size_t depth = 0, at = 0;
     for_each_block(prompt_bytes, [&](std::uint64_t key) {
+        ++at;
         const Chain& c = chains_[key % chains_.size()];
-        if (c.key != key || !((c.mask >> replica) & 1U)) return false;
-        ++depth;
+        if (c.key == key && ((c.mask >> replica) & 1U)) depth = at;
         return true;
     });
     return depth;

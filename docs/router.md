@@ -37,7 +37,10 @@ A numeric scope is the local interface index.
 1. A named session (`/v1/sessions/<id>/...`, header `X-Session-Id`, or body field `session_id`) returns to the
    replica that holds it.
 2. Otherwise the replica that already saw the longest leading part of the prompt (hashes of 1 KiB blocks), unless it
-   is more than one request busier than the other.
+   is more than one request busier than the other. Each block's hash covers the whole prompt up to it, so the
+   deepest block the router still has on record is enough: a long conversation keeps its replica while other
+   traffic replaces some of its earlier blocks in the table (`--affinity-entries` slots, a newer prompt replaces an
+   older one).
 3. Otherwise the least busy replica (`slots_busy + queue_depth` from each replica's `GET /api/status`, and the
    requests this router placed there and has not finished).
 

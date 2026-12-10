@@ -17,6 +17,7 @@
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/hip_onfly_q6p.hpp"
 #include "strix/qwen_allon.hpp"
+#include "strix/weight/rot_lut_family.hpp"
 #include "strix/residual_precision_route.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/profile/decline.hpp"
@@ -235,7 +236,9 @@ inline Environment requested_prefill_environment() {
     auto env = requested_prefill_environment([](const char* name) { return ::strix::envcfg::text(name); });
     if (const char* value = ::strix::envcfg::text("STRIX_QWEN_HC_Q4_PACK"); value && *value)
         env.emplace("STRIX_QWEN_HC_Q4_PACK", value);
-    if (const char* value = ::strix::envcfg::text("STRIX_ROT_LUT_PACK"); value && *value)
+    // The shared off spellings of the switch (0 / off / false / no / none) are "no pack", not a file of that name.
+    if (const char* value = ::strix::envcfg::text("STRIX_ROT_LUT_PACK");
+        value && *value && !::strix::weight::rot_lut::family::pack_switch_off(value))
         env.emplace("STRIX_ROT_LUT_PACK", value);
     if (const char* value = ::strix::envcfg::text("STRIX_ROT_LUT_SOURCE"); value && *value)
         env.emplace("STRIX_ROT_LUT_SOURCE", value);

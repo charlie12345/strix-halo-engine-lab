@@ -3234,9 +3234,10 @@ int main(int argc, char** argv) try {
                 for (const auto& event : sse_data(wire.body)) if (const auto* error = event.find("error")) {
                     ++errors;
                     check(error->dump() == R"({"message":"scripted failure","type":"server_error"})" &&
-                        !event.find("strix"), "unnamed chat error retains exact legacy payload");
+                        !event.find("strix"), "unnamed chat / completions error retains exact legacy payload");
                 }
-                check(errors == (failure && chat ? 1 : 0), "unnamed endpoint preserves legacy error event count");
+                // An engine failure is reported on both OpenAI routes (completions used to end as a "length" finish).
+                check(errors == (failure && !messages ? 1 : 0), "unnamed OpenAI stream reports an engine failure once");
             }
             }
         }

@@ -17,6 +17,7 @@
 #include <optional>
 #include <ostream>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -55,11 +56,21 @@ inline constexpr unsigned kRotLutStageForms = 0U;
     return request;
 }
 
-// The launch-time binding for the GGUF parts this engine loads. Off (nothing read) unless STRIX_ROT_LUT_PACK is set.
-// A pack is coded from one checkpoint file: a split pack is refused by name.
+// The launch-time binding for the GGUF parts this engine loads. Off (nothing read) unless STRIX_ROT_LUT_PACK is set;
+// an off spelling (`0` / `off` / ...) is off as well. A pack is coded from one checkpoint file: a named pack on a
+// split GGUF is refused by name, and `auto` on a split GGUF binds nothing (discovery never refuses a start: one
+// strix-decline/v1 record under FAST / TURBO, nothing on a tier discovery does not look at).
 [[nodiscard]] inline rot_lut_family::Binding bind_rot_lut_pack(std::span<const std::filesystem::path> parts,
     ::strix::profile::Name tier, std::ostream& log, const std::string& pack = rot_lut_family::pack_from_environment()) {
-    if (pack.empty()) return {};
+    if (pack.empty() || rot_lut_family::pack_switch_off(pack)) return {};
+    if (parts.size() != 1U && rot_lut_family::pack_switch_auto(pack)) {
+        if (tier == ::strix::profile::Name::fast || tier == ::strix::profile::Name::turbo)
+            ::strix::profile::record_decline({std::string(rot_lut_family::kPackEnv), std::string(rot_lut_family::kAutoPack),
+                "incumbent", ::strix::profile::DeclineOrigin::load, {},
+                "sibling discovery binds one checkpoint file; " + std::string(kRotLutFamily) + " was given " +
+                    std::to_string(parts.size()) + " GGUF parts"}, log);
+        return {};
+    }
     if (parts.size() != 1U)
         throw std::invalid_argument(std::string(rot_lut_family::kPackEnv) + ": a rot-lut pack binds one checkpoint file; " +
                                     std::string(kRotLutFamily) + " was given " + std::to_string(parts.size()) + " GGUF parts");

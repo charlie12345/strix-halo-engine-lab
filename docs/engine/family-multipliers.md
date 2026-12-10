@@ -22,7 +22,7 @@ drafter block, and its tensor naming map.
 | `STRIX_PAGED_KV_MODE` | see [paged KV binding](paged-kv-binding.md) | `off` | per value |
 | `STRIX_PAGED_TRIGRAM_LOOKUP` | `0`, `1` | `0` | FAST, TURBO |
 | `STRIX_BLOCK_DRAFT_BURST` | `0`, `1` | `0` | FAST, TURBO |
-| `STRIX_ROT_LUT_PACK` | path of a checked rot-lut pack | unset | FAST, TURBO (6-bit pack); TURBO (a pack with a 4-bit entry) |
+| `STRIX_ROT_LUT_PACK` | path of a checked rot-lut pack, `auto`, or `0` / `off` | unset | FAST, TURBO (6-bit pack); TURBO (a pack with a 4-bit entry) |
 
 A value other than the listed ones is refused at startup. A switch that is set but not admitted on
 the route is recorded as a `strix-decline/v1` line with its reason; a switch that would change what
@@ -79,6 +79,26 @@ yet, so a bound pack is verified and every class it covers is recorded as a decl
 receipt line states the pack identity and, per class, the entry count and `consumed` or `declined`.
 A family turns a class on by binding the shared launcher through `hip_rot_lut_family.hpp` in that
 stage and passing its device receipt and quality gate; the pack then enters the run's identity.
+
+#### Sibling discovery
+
+`STRIX_ROT_LUT_PACK=auto` asks the shared binding (`discover_sibling_pack` in
+`strix/weight/rot_lut_family.hpp`) to look beside the checkpoint instead of naming a file. Candidates,
+in order: `<stem>.rotlut-pack`, `<stem>.rotlut46.pack`, `<file name>.rotlut-pack`, then every other
+`*.rotlut-pack` / `*.rotlut46.pack` of the checkpoint's directory by name (for a checkpoint directory,
+also the same names inside it). A candidate binds only when it opens as a rot-lut pack, the tier admits
+its first gate and its checkpoint digest equals the SHA-256 of the checkpoint. The checkpoint is hashed
+once, and only when a candidate passed the index checks. EXACT, quality and a baseline run never look.
+A candidate that does not verify or bind is skipped with a `strix-rot-lut-pack-discovery/v1` line (a
+`strix-decline/v1` record when the tier or the naming map keeps it out) and the incumbent weights run:
+discovery never refuses a start. `0`, `off`, `false`, `no` or `none` bind nothing and look nowhere.
+
+A family opts into discovery when the switch is unset by reading `pack_request_from_environment()`
+(unset reads as `auto`) instead of `pack_from_environment()` (unset reads as off). No family does yet:
+while no family declares a `stage_forms` class, a discovered pack would cost a full checkpoint hash at
+startup and then be declined. A family adopts the default in the same change that turns its first
+class on. `strix-rot-lut-pack-build --auto` writes the pack under the name discovery looks for first
+([one-command build](../formats/rot-lut.md#one-command-build-auto)).
 
 ## Tests
 

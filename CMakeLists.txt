@@ -589,7 +589,8 @@ target_include_directories(strix-bf16-rot-lut-pack PRIVATE src include)
 strix_target_warnings(strix-bf16-rot-lut-pack)
 # Matrices of a checkpoint (+ optional input moments) -> one checked pack of rot-lut4-g32-v1 / rot-lut6-g32-v1 entries.
 add_executable(strix-rot-lut-pack-build tools/rot_lut_pack_build.cpp)
-target_link_libraries(strix-rot-lut-pack-build PRIVATE strix-weight Threads::Threads)
+# --family binds each family's own tensor naming map (ERNIE's reads its checkpoint schema inventory).
+target_link_libraries(strix-rot-lut-pack-build PRIVATE strix_ernie_inventory strix-weight Threads::Threads)
 target_include_directories(strix-rot-lut-pack-build PRIVATE src include)
 strix_target_warnings(strix-rot-lut-pack-build)
 # Coder timing on synthetic rows (factor + coding seconds, image hash): no model, no device.

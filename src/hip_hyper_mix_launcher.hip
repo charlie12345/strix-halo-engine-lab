@@ -6861,11 +6861,21 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
                     else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_hc_out16_inverse_reuse_kernel<float>), grid, dim3(128U), 0, stream,
                             wide, static_cast<const unsigned char*>(up16), scratch.low16, config.hidden_size);
                 } else fast_path_only("the out16 inverse reuse");
-            } else if (config.activation == HipActivationStorage::bf16)
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_hc_out16_kernel<std::uint16_t, Recompute, G>), grid, dim3(128U), 0, stream,
-                    wide, static_cast<const unsigned char*>(up16), scratch.low16, config.hidden_size, vec8);
-            else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_hc_out16_kernel<float, Recompute, G>), grid, dim3(128U), 0, stream,
-                    wide, static_cast<const unsigned char*>(up16), scratch.low16, config.hidden_size, vec8);
+            } else {
+                // The vec8 form is its own instantiation of the recompute kernel (the default kernel has no vec8 code).
+                const auto launch = [&]<typename Storage, bool Vec8>() {
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_hc_out16_kernel<Storage, Recompute, G, Vec8>), grid, dim3(128U), 0,
+                        stream, wide, static_cast<const unsigned char*>(up16), scratch.low16, config.hidden_size);
+                };
+                const auto by_storage = [&]<bool Vec8>() {
+                    if (config.activation == HipActivationStorage::bf16) launch.template operator()<std::uint16_t, Vec8>();
+                    else launch.template operator()<float, Vec8>();
+                };
+                if constexpr (Recompute) {
+                    if (vec8) by_storage.template operator()<true>();
+                    else by_storage.template operator()<false>();
+                } else by_storage.template operator()<false>();
+            }
             check_hip(hipGetLastError(), "qpf2k HC out16 launch");
             return;
         }

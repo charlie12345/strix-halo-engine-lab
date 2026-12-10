@@ -177,13 +177,7 @@ __global__ void build_routes_kernel(const std::uint32_t* ids, unsigned rows, uns
 // The same routes for every lane of a batched pass (one block per lane, one thread): lane l owns rows
 // [l * block_size, (l + 1) * block_size) and slots [l * lane_route_slots, (l + 1) * lane_route_slots), every index in
 // the pass's rows and slots (ds41_dspark_batch_plan.hpp build_lane_routes).
-__global__ void build_lane_routes_kernel(const std::uint32_t* ids, unsigned split, std::uint32_t* experts_out, std::uint32_t* begins,
-                                         std::uint32_t* rows_out, std::uint32_t* slots, std::uint32_t* order, std::uint32_t* low_counts) {
-    if (threadIdx.x != 0U) return;
-    batch::build_lane_routes(ids, blockIdx.x * block_size, block_size, top_k, split, batch::route_slot_rows,
-                             blockIdx.x * batch::lane_route_slots, batch::lane_route_slots, experts_out, begins, rows_out, slots, order,
-                             low_counts);
-}
+#include "moe_core/lane_routes_kernel.inc"
 
 // ---- Q8_0 rows of a wide input: one wave per output, activations read from memory (no LDS
 // staging), the declared Q8_0 product per (row, output) ----

@@ -1757,32 +1757,7 @@ __device__ __forceinline__ void device_ple_cached_hash_gather(const DevicePleHis
         gathered[element] = float_to_bf16(hip_ggml::q8_0_value(table, h.width, row, feature));
     }
 }
-// Device PLE hash + gather through the hot row cache.
-template <std::uint32_t TableType>
-__global__ void device_ple_hash_gather_kernel(DevicePleHistoryHash h, const void* table,
-    const std::uint32_t* token, const std::uint64_t* position, const std::uint32_t* previous,
-    std::uint16_t* gathered, std::uint32_t vocabulary, std::uint64_t context,
-    std::uint32_t* status, DevicePleHotCache cache) {
-    device_ple_cached_hash_gather<TableType, true>(h, table, token, position, previous, gathered, vocabulary, context,
-        status, &cache);
-}
-// Fill of the hot row cache from the rows the gather just produced. Runs after the gather on the same
-// stream, so no probe is concurrent with it; hot_cache_fill_stores gives every touched slot at most one
-// writer and skips a head whose probe hit (its slot already holds these bytes), so only misses store.
-// A gather that set the status (invalid input or a refused block) stores nothing.
-__global__ void device_ple_cache_fill_kernel(DevicePleHotCache cache, const std::uint16_t* gathered,
-    std::uint32_t heads, std::uint32_t width, std::uint32_t* status) {
-    if (atomicAdd(status, 0U)) return;
-    const auto element = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (element >= heads * width) return;
-    const auto head = element / width;
-    if (!ple_device::hot_cache_fill_stores(cache.row_ids, head, cache.shift)) return;
-    const auto feature = element % width;
-    const auto row = ple_device::hot_cache_fill_row(cache.row_ids[head]);
-    const auto slot = ple_device::hot_cache_slot(row, cache.shift);
-    cache.rows[slot * width + feature] = gathered[element];
-    if (feature == 0U) cache.tags[slot] = ple_device::hot_cache_tag(row);
-}
+#include "core/lowprec_hip/device_ple_cache_kernels.inc"
 __global__ void graph_ple_history_kernel(const std::uint32_t* token, const std::uint64_t* position,
     const std::uint32_t* previous, std::uint32_t* next, std::uint32_t count,
     std::uint32_t eos, std::uint32_t* status) {
@@ -2224,11 +2199,7 @@ std::atomic<std::uint64_t> next_device_gather_generation{1};
 // Fixture only (testing::set_device_ple_fork_delay): a spin ahead of the forked gather on the auxiliary
 // stream, so a replay whose main stream does not honour the join edge projects before the gather stored.
 std::atomic<std::uint32_t> device_ple_fork_delay_iterations{0};
-__global__ void device_ple_fork_delay_kernel(std::uint32_t iterations) {
-    if (blockIdx.x || threadIdx.x) return;
-    volatile std::uint32_t spin = iterations;
-    for (std::uint32_t i = 0; i < iterations; ++i) spin = spin * 1664525U + 1013904223U;
-}
+#include "core/lowprec_hip/device_ple_fork_delay.inc"
 }  // namespace
 void testing::set_device_ple_fork_delay(std::uint32_t iterations) {
     device_ple_fork_delay_iterations.store(iterations, std::memory_order_relaxed);
